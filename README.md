@@ -167,7 +167,7 @@ export OPENAI_API_KEY=sk-...
 export OPENAI_BASE_URL=https://api.deepseek.com/v1
 export OPENAI_MODEL=deepseek-v4-flash
 
-# Interactive TUI (default)
+# Interactive TUI: resume the most recent session in this directory
 nanopi
 
 # One-shot -p mode (Claude Code semantics)
@@ -187,6 +187,11 @@ nanopi --fork <id>
 
 ## CLI
 
+`nanopi` with no arguments behaves like `nanopi --continue`: it resumes the
+most recent session for the current directory, or starts a fresh one if there
+is no history. Explicit arguments keep their normal meaning; use `nanopi --`
+to start a fresh interactive session without other flags.
+
 | Flag | Default | Purpose |
 |---|---|---|
 | `--base-url` | `https://api.openai.com/v1` | OpenAI-compatible API root |
@@ -195,7 +200,7 @@ nanopi --fork <id>
 | `-m`, `--message` | (piped stdin) | User message; first positional arg also accepted. In `-p` mode, falls back to piped stdin |
 | `-p`, `--print` | false | Non-interactive mode |
 | `--output` | `text` | `-p` output: `text` \| `json` |
-| `--continue` | false | Resume the most recent session |
+| `--continue` | On only with no arguments | Resume the most recent session for this directory |
 | `--session <id>` | — | Resume by session id |
 | `--fork <id>` | — | Fork an existing session |
 | `--no-hooks` | false | Disable all hooks |
@@ -279,7 +284,9 @@ nanopi needs a model's **context window** for two things: the usage bar in the
 status line, and deciding when to auto-compact the conversation. It ships a
 built-in table of ~163 models, but that table is baked into the binary — a model
 released after your build shows `?/128.0k` and auto-compaction falls back to a
-cruder char-count heuristic.
+cruder char-count heuristic. The former footer suffix `(auto)` referred to
+automatic context compaction, not thinking effort. Compaction still runs
+automatically; the footer now shows only the context bar (when it fits) and ratio.
 
 On first interactive run nanopi writes `~/.nanopi/models.json`. Add anything it
 doesn't know to `custom`:
@@ -339,15 +346,15 @@ at the bottom of the dock, under the footer:
 
 ```
 ● main  3 agents working · Ctrl+G details
-○ yearning-dump        read raw.json                                 12s
-○ msg-framework-dev    bash cargo test                             1m05s
-○ write release notes  queued                                         0s
+⠋ Ritchie a1 · 12s    yearning-dump       read raw.json
+⠙ Hopper a2 · 1m05s   msg-framework-dev   bash cargo test
+◌ Curie a3 · 0s       write release notes  queued
 ```
 
-Each worker row shows the agent's name, its latest tool call (refreshed about
-once a second), and elapsed time. `Ctrl+G` prints the full detail — activity
+Each worker row shows elapsed time beside the name and ID, followed by the
+task and latest activity when there is room. `Ctrl+G` prints the full detail — activity
 history, turns/tokens, worktree/branch, report path — into scrollback. An
-agent disappears from the strip when it finishes; its report is delivered
+agent stays briefly in the strip after it finishes; its report is delivered
 into the conversation, which is where you read results.
 
 **<kbd>Esc</kbd> stops the orchestrator's turn, not the agents.** <kbd>Esc</kbd>
@@ -367,7 +374,9 @@ on an empty prompt (or `/agents close`) closes it, and anything printed
 meanwhile lands in your scrollback. Terminals narrower than 90 columns get
 the detail card instead. `/agents show <id|name-prefix>` prints an agent's
 detail card (state, time, model, task, recent activity, report, paths);
-`/agents list` is the plain-text version. See [docs/agents.md](docs/agents.md).
+`/agents list` is a compact summary of all agents in the current run, grouped
+into active (running or queued) and finished. Known codenames include a short
+Chinese biography. See [docs/agents.md](docs/agents.md).
 
 **One shared status check watches all running agents.** As soon as an agent
 starts, nanopi begins checking on every live agent together — never one loop
@@ -403,14 +412,15 @@ silently restricted.
 
 ## Thinking effort (`/effort`)
 
-How hard the model thinks is one setting, shown in the footer as
-`effort:<level>`:
+The footer shows an explicitly configured, supported thinking control as
+`effort:<level>` (or `thinking:<tokens>` for a token budget). It omits the
+badge when the provider gets no explicit control.
 
 | Command | Effect |
 |---|---|
 | `/effort` | Show the level and exactly what the current model receives |
 | `/effort low \| medium \| high \| xhigh \| max` | Set it, from the next turn (`minimal` also works, = `low`) |
-| `/effort auto` | Send nothing; the model uses its own default (`medium` on Claude Opus 5.5) |
+| `/effort auto` | Send no explicit thinking setting; behavior is left to the provider |
 
 Shift+Tab cycles the same levels, and `/settings` sets the default for new
 sessions. What is sent depends on the model:

@@ -28,6 +28,8 @@ use crate::agent::compact_progress::{Phase, Progress, SECTIONS};
 /// Rows the panel wants.
 pub const HEIGHT: u16 = 3;
 
+const MAX_BAR_CELLS: usize = 20;
+
 /// Cyan → blue → violet → magenta (xterm-256).
 const RAMP: [u8; 8] = [51, 45, 39, 33, 63, 99, 135, 171];
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -159,7 +161,7 @@ pub fn draw(buf: &mut Buffer, area: Rect, p: &Progress, now: Instant, queued: &s
     let edge = Style::default().fg(if done { GREEN } else { TRACK });
     let mut row1 = head;
     row1.push(Span::styled("▕", edge));
-    for (sym, st) in bar_cells(bar_w, frac, done, ms) {
+    for (sym, st) in bar_cells(bar_w.min(MAX_BAR_CELLS), frac, done, ms) {
         row1.push(Span::styled(sym, st));
     }
     row1.push(Span::styled("▏", edge));
@@ -449,6 +451,22 @@ mod tests {
         p.changes = 2;
         let s = render(&p, 1000);
         assert!(s.contains("writing changes into the library · 2 changes"), "{s}");
+    }
+
+    #[test]
+    fn compaction_track_is_capped_and_shrinks_on_narrow_docks() {
+        let t0 = Instant::now();
+        let p = Progress::new("manual", 3, 4000, t0);
+        for (width, expected_cells) in [(120, 20), (30, 12)] {
+            let area = Rect::new(0, 0, width, 1);
+            let mut buf = Buffer::empty(area);
+            draw(&mut buf, area, &p, t0 + Duration::from_millis(12_400), &Default::default());
+            let row = text(&buf);
+            let track = row.split_once('▕').unwrap().1.split_once('▏').unwrap().0;
+            assert_eq!(display_width(track), expected_cells, "{row}");
+            assert!(row.contains("12.4s"), "{row}");
+            assert_eq!(row.contains("Compacting context"), width == 120, "{row}");
+        }
     }
 
     #[test]

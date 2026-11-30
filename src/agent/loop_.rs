@@ -133,10 +133,9 @@ pub struct Agent {
     /// values the user already put in config.toml or env vars.
     pub base_url: String,
     pub api_key: String,
-    /// Cumulative token usage over the whole session — summed across
-    /// every LLM turn (including compaction summarization). Read by
-    /// the status bar; never resets except on `Agent::load_session`
-    /// (fresh Agent starts at zero).
+    /// Cumulative provider usage since this Agent was built or loaded.
+    /// Usage is not persisted in session JSONL, so both fresh and resumed
+    /// agents start at zero regardless of the size of the replayed context.
     pub usage_total: Usage,
     /// Per-turn safety limits (turn cap, token budget) and the reason
     /// the last turn stopped on one, if it did.
@@ -475,6 +474,14 @@ impl Agent {
                         history]\n\n{summary}"
                     ));
                 }
+                SessionEntry::ThinkingChange { to, .. } => match to {
+                    None => context.thinking = None,
+                    Some(level) => {
+                        if let Ok(level) = level.parse() {
+                            context.thinking = Some(level);
+                        }
+                    }
+                },
                 _ => {}
             }
         }
@@ -4684,6 +4691,23 @@ mod tests {
     }
 
     // ─────── v0.6+: compaction replay in load_session ───────
+
+    #[test]
+    fn load_session_restores_the_last_explicit_thinking_level() {
+        use crate::agent::thinking::ThinkingLevel;
+        let _home = crate::TempNanopiHome::new();
+        let cwd = tempfile::tempdir().unwrap();
+        let (path, _) = crate::session::new_session(cwd.path(), "m", "http://x").unwrap();
+        for (to, expected) in [(Some("high"), Some(ThinkingLevel::High)), (None, None)] {
+            crate::session::append_entry(&path, &SessionEntry::ThinkingChange {
+                timestamp: time::now_iso8601(),
+                from: None,
+                to: to.map(str::to_owned),
+            }).unwrap();
+            let loaded = Agent::load_session(&path, cwd.path()).unwrap();
+            assert_eq!(loaded.context.thinking, expected);
+        }
+    }
 
     /// A Compaction entry in the JSONL should collapse the earlier messages
     /// into a single summary user message on load. Tail is preserved.

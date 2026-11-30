@@ -81,7 +81,7 @@ struct Args {
     no_approve: bool,
 
     /// Resume the most recently used session for this cwd.
-    /// Falls back to a fresh session if no history exists.
+    /// The default with no arguments; starts fresh if no history exists.
     #[arg(short = 'c', long = "continue")]
     continue_session: bool,
 
@@ -335,9 +335,19 @@ fn install_parent_death_signal() -> bool {
     true
 }
 
+fn parse_startup_args<T: Into<std::ffi::OsString>>(
+    argv: impl IntoIterator<Item = T>,
+) -> Result<Args, clap::Error> {
+    let mut argv = argv.into_iter().map(Into::into).peekable();
+    let program = argv.next();
+    // Check the raw argv: even a lone `--` is an explicit invocation.
+    let default = (program.is_some() && argv.peek().is_none()).then(|| "--continue".into());
+    Args::try_parse_from(program.into_iter().chain(default).chain(argv))
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
-    let mut args = Args::parse();
+    let mut args = parse_startup_args(std::env::args_os()).unwrap_or_else(|err| err.exit());
     if let Some(action) = &args.dream_schedule {
         if let Some(home) = &args.dream_home {
             if !home.is_absolute() {
@@ -909,6 +919,33 @@ fn expand_tilde(p: &std::path::Path) -> PathBuf {
 #[cfg(test)]
 mod args_tests {
     use super::*;
+
+    #[test]
+    fn startup_resumes_only_for_no_arguments_or_explicit_continue() {
+        for argv in [&["nanopi"][..], &["nanopi", "--continue"], &["nanopi", "-c"]] {
+            assert!(parse_startup_args(argv.iter().copied()).unwrap().continue_session);
+        }
+        for argv in [
+            &["nanopi", "--"][..],
+            &["nanopi", "--", "--continue"],
+            &["nanopi", "-p", "hello"],
+            &["nanopi", "--session", "id"],
+            &["nanopi", "--model", "m"],
+            &["nanopi", "hello"],
+        ] {
+            assert!(!parse_startup_args(argv.iter().copied()).unwrap().continue_session);
+        }
+        assert_eq!(
+            parse_startup_args(["nanopi", "--", "--continue"]).unwrap().positional_message.as_deref(),
+            Some("--continue")
+        );
+        for (arg, kind) in [
+            ("--help", clap::error::ErrorKind::DisplayHelp),
+            ("--version", clap::error::ErrorKind::DisplayVersion),
+        ] {
+            assert_eq!(parse_startup_args(["nanopi", arg]).unwrap_err().kind(), kind);
+        }
+    }
 
     #[test]
     fn args_parse_child_flags() {

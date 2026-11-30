@@ -735,25 +735,14 @@ fn name_color(index: usize) -> Color {
     Color::Indexed(NAMES[index % NAMES.len()])
 }
 
-/// Width of the name column: the widest agent name (or id) drawn.
-fn who_column_width<'a>(agents: impl Iterator<Item = &'a AgentInfo>) -> usize {
-    agents
-        .map(|a| display_width(a.codename.as_deref().unwrap_or(&a.id)))
-        .max()
-        .unwrap_or(0)
-        .min(14)
-}
-
 fn spinner_color(phase: usize) -> Color {
     const RAMP: [u8; 8] = [51, 45, 39, 33, 63, 99, 135, 171];
     Color::Indexed(RAMP[phase % RAMP.len()])
 }
 
-/// One live agent row, styled and animated from `now`:
-/// ` ⠹ name      ▕██████▊░░░░░▏ 3/5   bash cargo test      1m05s`
-/// The bar is dropped below 70 columns (the count stays), the count
-/// below 45, the activity below 40.
-fn agent_row<'a>(info: &AgentInfo, who_w: usize, name_w: usize, width: usize, now: Instant, index: usize) -> ratatui::text::Line<'a> {
+/// One worker row, with its elapsed time beside the name and id. The
+/// task and progress fields are secondary when the terminal is narrow.
+fn agent_row<'a>(info: &AgentInfo, name_w: usize, width: usize, now: Instant, index: usize) -> ratatui::text::Line<'a> {
     use ratatui::style::Modifier;
     use ratatui::text::Span;
     let ms = now.saturating_duration_since(info.started).as_millis();
@@ -770,82 +759,86 @@ fn agent_row<'a>(info: &AgentInfo, who_w: usize, name_w: usize, width: usize, no
         AgentState::Completed => ("✓", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)),
         other => (glyph_for(other), style_for_state(other)),
     };
-    let elapsed = format!(" {}", format_elapsed(elapsed_secs_for(info, now)));
-    // Who: the agent's name in its own colour, its id dim beside it
-    // (the id is what tools, reports and `/agents show` use). Then the
-    // task label.
-    let who = info.codename.clone().unwrap_or_else(|| info.id.clone());
-    let who = truncate_to_width(&who, who_w);
-    let who_pad = " ".repeat(who_w.saturating_sub(display_width(&who)));
-    let id_tag = if info.codename.is_some() { format!(" {:<3}", info.id) } else { String::new() };
-    let label = if info.description.trim().is_empty() { String::new() } else { info.description.clone() };
-    let name = truncate_to_width(&label, name_w);
-    let pad = " ".repeat(name_w.saturating_sub(display_width(&name)));
-    let mut spans = vec![
-        Span::raw(" "),
-        Span::styled(glyph, glyph_style),
-        Span::raw(" "),
-        Span::styled(format!("{who}{who_pad}"), Style::default().fg(name_color(index)).add_modifier(Modifier::BOLD)),
-        Span::styled(format!("{id_tag} "), dim),
-        Span::styled(format!("{name}{pad}"), Style::default().fg(Color::White)),
-    ];
-    // An agent that just ended: how it ended, in its colour, in place of
-    // the bar and activity (a limit and its config key, or the failure).
+    let elapsed = format_elapsed(elapsed_secs_for(info, now));
+    let mut spans = Vec::new();
+    let mut room = width;
+    let mut push = |span: Span<'a>| {
+        let size = display_width(&span.content);
+        if size <= room && size > 0 {
+            room -= size;
+            spans.push(span);
+        }
+        room
+    };
+    // Reserve the id and clock before sizing the optional codename.
+    // At extreme widths drop the decorative padding and state glyph first.
+    let core_w = display_width(&info.id) + 3 + display_width(&elapsed);
+    let head_w = display_width(glyph) + 2;
+    if width >= core_w + head_w {
+        push(Span::raw(" "));
+        push(Span::styled(glyph, glyph_style));
+        push(Span::raw(" "));
+    }
+    let who_w = width.saturating_sub(core_w + head_w + 1).min(14);
+    let who = info.codename.as_deref().map(|name| truncate_to_width(name, who_w)).unwrap_or_default();
+    let who_style = Style::default().fg(name_color(index)).add_modifier(Modifier::BOLD);
+    if !who.is_empty() {
+        push(Span::styled(who, who_style));
+        push(Span::raw(" "));
+    }
+    if width < core_w {
+        // Not even the bare identity and clock fit together.
+        push(Span::styled(truncate_to_width(&format!("{} {elapsed}", info.id), width), who_style));
+        return ratatui::text::Line::from(spans);
+    }
+    push(Span::styled(info.id.clone(), if info.codename.is_some() && who_w > 0 { dim } else { who_style }));
+    let mut room = push(Span::styled(format!(" · {elapsed}"), Style::default().fg(Color::Gray)));
+    if !info.description.trim().is_empty() && room > 2 {
+        let label_w = name_w.min(room - 2);
+        let label = truncate_to_width(&info.description, label_w);
+        let pad = " ".repeat(label_w.saturating_sub(display_width(&label)));
+        room = push(Span::styled(format!("  {label}{pad}"), Style::default().fg(Color::White)));
+    }
     if info.state.is_terminal() {
-        let outcome = info.outcome.clone().unwrap_or_else(|| info.state.as_str().to_string());
+        let outcome = info.outcome.as_deref().unwrap_or_else(|| info.state.as_str());
         let colour = match info.state {
             AgentState::Completed => Color::Green,
             AgentState::LimitReached => Color::Yellow,
             AgentState::Failed => Color::Red,
             _ => Color::Gray,
         };
-        let used: usize = spans.iter().map(|s| display_width(&s.content)).sum();
-        let room = width.saturating_sub(used + 2 + display_width(&elapsed) + 1);
-        spans.push(Span::raw("  "));
-        spans.push(Span::styled(truncate_to_width(&outcome, room), Style::default().fg(colour)));
-        let used: usize = spans.iter().map(|s| display_width(&s.content)).sum();
-        if used + display_width(&elapsed) <= width {
-            spans.push(Span::raw(" ".repeat(width - used - display_width(&elapsed))));
-            spans.push(Span::styled(elapsed, dim));
+        if room > 2 {
+            push(Span::styled(format!("  {}", truncate_to_width(outcome, room - 2)), Style::default().fg(colour)));
         }
         return ratatui::text::Line::from(spans);
     }
     let total = info.total_steps();
-    let frac = info.shown_fraction(now);
-    if width >= 70 {
-        spans.push(Span::raw("  "));
+    let count = match (info.state, total) {
+        (AgentState::Queued, _) => " queued".to_string(),
+        (_, 0) => " plan…".to_string(),
+        _ => format!(" {}/{total}", info.steps_done.min(total)),
+    };
+    let count_w = display_width(&count);
+    if width >= 70 && room >= BAR_W + 4 + count_w {
+        let frac = info.shown_fraction(now);
         let edge = Style::default().fg(Color::Indexed(238));
-        spans.push(Span::styled("▕", edge));
+        push(Span::raw("  "));
+        push(Span::styled("▕", edge));
         let cells = match info.state {
             AgentState::Running => crate::mode::compact_bar::bar_cells(BAR_W, frac, false, ms),
             _ => crate::mode::compact_bar::bar_cells(BAR_W, Some(frac.unwrap_or(0.0)), false, 0),
         };
         for (sym, st) in cells {
-            spans.push(Span::styled(sym, st));
+            push(Span::styled(sym, st));
         }
-        spans.push(Span::styled("▏", edge));
+        room = push(Span::styled("▏", edge));
     }
-    if width >= 45 {
-        let label = match (info.state, total) {
-            (AgentState::Queued, _) => " queued".to_string(),
-            (_, 0) => " plan…".to_string(),
-            _ => format!(" {}/{total}", info.steps_done.min(total)),
-        };
+    if (width >= 45 || info.state == AgentState::Queued) && room >= count_w {
         let st = if total > 0 { Style::default().fg(Color::White).add_modifier(Modifier::BOLD) } else { dim };
-        spans.push(Span::styled(format!("{label:<6}"), st));
+        room = push(Span::styled(count, st));
     }
-    if width >= 40 && info.state != AgentState::Queued {
-        let used: usize = spans.iter().map(|s| display_width(&s.content)).sum();
-        let room = width.saturating_sub(used + 2 + display_width(&elapsed) + 1);
-        if room >= 6 {
-            spans.push(Span::raw("  "));
-            spans.push(Span::styled(truncate_to_width(&status_text(info), room), Style::default().fg(Color::Gray)));
-        }
-    }
-    let used: usize = spans.iter().map(|s| display_width(&s.content)).sum();
-    if used + display_width(&elapsed) <= width {
-        spans.push(Span::raw(" ".repeat(width - used - display_width(&elapsed))));
-        spans.push(Span::styled(elapsed, dim));
+    if width >= 40 && info.state != AgentState::Queued && room >= 8 {
+        push(Span::styled(format!("  {}", truncate_to_width(&status_text(info), room - 2)), Style::default().fg(Color::Gray)));
     }
     ratatui::text::Line::from(spans)
 }
@@ -888,7 +881,6 @@ pub fn draw_agents_strip(buf: &mut Buffer, area: Rect, view: &AgentsView, opts: 
         StripRow::More { .. } => None,
     });
     let name_w = name_column_width(drawn());
-    let who_w = who_column_width(drawn());
     for (i, row) in rows.iter().enumerate() {
         let y = top + step * (i as u16 + 1);
         if y >= area.y + area.height {
@@ -896,7 +888,7 @@ pub fn draw_agents_strip(buf: &mut Buffer, area: Rect, view: &AgentsView, opts: 
         }
         match row {
             StripRow::Agent(info) => {
-                buf.set_line(area.x, y, &agent_row(info, who_w, name_w, width, opts.now, i), area.width);
+                buf.set_line(area.x, y, &agent_row(info, name_w, width, opts.now, i), area.width);
             }
             StripRow::More { count, running } => {
                 let text = truncate_to_width(&format!(" {WORKER_GLYPH} +{count} more ({running} running)"), width);
@@ -969,7 +961,7 @@ mod tests {
         let rows = draw(t0);
         assert!(rows[0].trim().is_empty() && rows[2].trim().is_empty(), "{rows:#?}");
         assert!(rows[1].starts_with("● agents"), "{rows:#?}");
-        assert!(rows[3].contains("Curie a1  list_calls") && rows[3].contains("▕") && rows[3].contains("1/4"), "the name, the id, then the task: {rows:#?}");
+        assert!(rows[3].contains("Curie a1 · 0s  list_calls") && rows[3].contains("▕") && rows[3].contains("1/4"), "the name, the id, then the task: {rows:#?}");
         assert_ne!(draw(t0 + std::time::Duration::from_millis(400))[3], rows[3], "the row animates");
 
         // The next step glides in rather than jumping.
@@ -1244,14 +1236,51 @@ mod tests {
         let all = (0..area.height).map(row).collect::<Vec<_>>().join("\n");
         assert!(!all.contains("a-really-long-hidden-name"), "{all}");
         // ...so it must not push the status column rightwards either.
-        // ` ⠋ a0 x` (an unnamed agent shows its id), then the 2-space
+        // ` ⠋ a0 · 0s  x` (an unnamed agent shows its id), then the 2-space
         // gap: the bar right after.
         assert!(
-            row(1).starts_with(" ⠋ a0 x  ▕"),
+            row(1).starts_with(" ⠋ a0 · 0s  x  ▕"),
             "status column padded by an unseen name: {:?}",
             row(1)
         );
         assert!(row(3).contains("+3 more"), "{:?}", row(3));
+    }
+
+    #[test]
+    fn strip_keeps_elapsed_next_to_identity_at_all_practical_widths() {
+        let now = Instant::now();
+        let started = now - Duration::from_secs(117);
+        let d = tmp_dir();
+        let mut info = AgentInfo::new(&entry("a1", AgentState::Running, started, d.path().to_path_buf()), now);
+        info.codename = Some("Ritchie".into());
+        info.description = "优化启动与终端底栏".into();
+        info.activity = vec!["cargo test".into()];
+        for state in [AgentState::Running, AgentState::Queued, AgentState::Completed] {
+            info.state = state;
+            info.finished_seen = state.is_terminal().then_some(now - Duration::from_secs(1));
+            let expected = if state.is_terminal() { "1m56s" } else { "1m57s" };
+            for w in [240u16, 25, 16] {
+                let area = Rect::new(0, 0, w, 2);
+                let mut buf = Buffer::empty(area);
+                let view = AgentsView { agents: vec![info.clone()] };
+                draw_agents_strip(&mut buf, area, &view, &StripOpts {
+                    expanded: false, term_rows: 40, toggle_key_label: "Ctrl+G".into(), now, watch: None,
+                });
+                let rows = strip_text(&buf);
+                assert!(rows[1].contains(&format!("a1 · {expected}")), "{}", rows[1]);
+                let clock_x = rows[1].find(expected).unwrap();
+                let clock_x = display_width(&rows[1][..clock_x]);
+                assert_eq!(buf[(clock_x as u16, 1)].fg, Color::Gray);
+                if w == 240 {
+                    assert!(rows[1].contains(&format!("Ritchie a1 · {expected}  优")), "{}", rows[1]);
+                    for ch in info.description.chars() {
+                        assert!(rows[1].contains(ch), "{}", rows[1]);
+                    }
+                } else {
+                    assert!(!rows[1].contains('▕'), "{}", rows[1]);
+                }
+            }
+        }
     }
 
     #[test]

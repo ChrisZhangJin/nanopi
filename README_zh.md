@@ -154,7 +154,7 @@ export OPENAI_API_KEY=sk-...
 export OPENAI_BASE_URL=https://api.deepseek.com/v1
 export OPENAI_MODEL=deepseek-v4-flash
 
-# 交互式 TUI（默认）
+# 交互式 TUI：恢复当前目录最近一次会话
 nanopi
 
 # 一次性 -p 模式（Claude Code 语义）
@@ -174,6 +174,9 @@ nanopi --fork <id>
 
 ## 命令行参数
 
+不带任何参数的 `nanopi` 等同于 `nanopi --continue`：恢复当前目录最近一次会话，
+没有历史则新建。显式参数的含义不变；可用 `nanopi --` 启动新的交互式会话。
+
 | 参数 | 默认值 | 用途 |
 |---|---|---|
 | `--base-url` | `https://api.openai.com/v1` | OpenAI 兼容 API 根地址 |
@@ -182,7 +185,7 @@ nanopi --fork <id>
 | `-m`, `--message` | （管道 stdin） | 用户消息；第一个位置参数也可。`-p` 模式下可从管道 stdin 读取 |
 | `-p`, `--print` | false | 非交互模式 |
 | `--output` | `text` | `-p` 输出格式：`text` \| `json` |
-| `--continue` | false | 恢复最近一次会话 |
+| `--continue` | 仅无参数时默认开启 | 恢复当前目录最近一次会话 |
 | `--session <id>` | — | 按会话 id 恢复 |
 | `--fork <id>` | — | 从现有会话 fork |
 | `--no-hooks` | false | 关闭所有 hooks |
@@ -199,7 +202,9 @@ nanopi --fork <id>
 nanopi 需要知道模型的 **context window**，用途有两个：状态栏的用量进度条，
 以及判断什么时候自动压缩（auto-compact）对话。内置表里有约 163 个模型，但
 它是编进二进制的——比你这个构建更晚发布的模型会显示 `?/128.0k`，
-auto-compact 也只能退回到更粗糙的字符数阈值。
+auto-compact 也只能退回到更粗糙的字符数阈值。底栏原来的 `(auto)` 指自动压缩上下文，
+不是推理强度；现在省略这个标记，自动压缩行为不变。底栏只在服务商请求确实带有
+推理强度或预算时显示 `effort:<级别>` 或 `thinking:<token 数>`，不猜测服务商默认值。
 
 首次以交互模式启动时，nanopi 会写出 `~/.nanopi/models.json`。内置表里没有的
 模型，加到 `custom` 里即可：
@@ -250,14 +255,14 @@ agent 都在后台跑，所以编排者派完活就把这一轮还给你，而�
 
 ```
 ● main  3 agents working · Ctrl+G details
-○ yearning-dump        read raw.json                                 12s
-○ msg-framework-dev    bash cargo test                             1m05s
-○ write release notes  queued                                         0s
+⠋ Ritchie a1 · 12s    yearning-dump       read raw.json
+⠙ Hopper a2 · 1m05s   msg-framework-dev   bash cargo test
+◌ Curie a3 · 0s       write release notes  queued
 ```
 
-每一行是 agent 的名字、它最近一次工具调用（约每秒刷新一次）和已用时间。
+每行将已用时间紧跟在 agent 的名字和 ID 后面，剩余空间再显示任务和最近活动。
 `Ctrl+G` 会把完整详情——活动历史、turns/tokens、worktree/分支、report
-路径——打印到 scrollback。agent 结束后就从 strip 里消失，它的 report 会
+路径——打印到 scrollback。agent 结束后会在 strip 里短暂停留，它的 report 会
 注入到对话里，那才是看结果的地方。
 
 **<kbd>Esc</kbd> 只停编排者这一轮，不会停 agent。** <kbd>Esc</kbd>（以及流式输出
@@ -267,7 +272,8 @@ agent 都在后台跑，所以编排者派完活就把这一轮还给你，而�
 `stop_agent`、退出 nanopi。单独输入 `/agents` 会打开一个选择器，列出本次运行的所有
 agent（包括已结束的）；按 <kbd>Enter</kbd> 会把该 agent 的详情卡片（状态、耗时、模型、
 任务、最近活动、报告、路径）打印到滚动区，`/agents show <id|名字前缀>` 可直接查看某一个；
-`/agents list` 是纯文本版本。详见 [docs/agents.md](docs/agents.md)。
+`/agents list` 简洁列出本次运行的全部 agent，分为进行中（含排队）和已结束两组；
+已知代号下方附有中文人物简传。详见 [docs/agents.md](docs/agents.md)。
 
 并行写代码的 agent 可以各自用一个 git worktree（`isolation: "worktree"`），
 结束后自动合并，有冲突则升级给你处理。

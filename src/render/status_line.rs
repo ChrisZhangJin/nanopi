@@ -39,14 +39,16 @@ pub fn short_session_id(id: &str) -> String {
     id.chars().take(8).collect()
 }
 
-/// Tokens summary: `↑1.2k ↓340 R89 W12 CH27.4%`. Cache figures are
-/// omitted when zero; CH% (cache-hit rate) only when there's been at
-/// least one cache read.
+/// Tokens summary: `↑1.2k ↓340 R89 W12 CH27.4%`. Omit zero counts;
+/// CH% (cache-hit rate) appears only after at least one cache read.
 pub fn tokens_summary(u: &Usage) -> String {
-    let mut parts = vec![
-        format!("↑{}", models::fmt_tokens(u.input_tokens)),
-        format!("↓{}", models::fmt_tokens(u.output_tokens)),
-    ];
+    let mut parts = Vec::new();
+    if u.input_tokens > 0 {
+        parts.push(format!("↑{}", models::fmt_tokens(u.input_tokens)));
+    }
+    if u.output_tokens > 0 {
+        parts.push(format!("↓{}", models::fmt_tokens(u.output_tokens)));
+    }
     if u.cache_read_tokens > 0 {
         parts.push(format!("R{}", models::fmt_tokens(u.cache_read_tokens)));
     }
@@ -68,39 +70,29 @@ pub fn tokens_summary(u: &Usage) -> String {
 /// `Context::estimate_chars` value; we approximate tokens = chars/4.
 /// Full precision so callers can format `.1f` — PI-style.
 pub fn context_percent(model: &str, chars: usize) -> Option<f64> {
-    let window = models::context_window(model)? as usize;
-    let est_tokens = chars / 4;
-    let pct = (est_tokens as f64 / window as f64) * 100.0;
-    Some(pct.clamp(0.0, 999.0))
+    Some(context_usage_percent(models::context_window(model)?, chars))
 }
 
-/// Formatted context ratio string — matches PI's footer (`1.4%/205k`).
-/// When the model's window is known, shows `{:.1}%/{window}`. When unknown,
-/// falls back to DEFAULT_CONTEXT_WINDOW and shows `?/{window}` (e.g.,
-/// `?/128k`). Always returns Some(...) so the footer never hides the
-/// context segment. `(auto)` suffix appended when auto_compact is on.
-pub fn context_ratio(model: &str, chars: usize, auto_compact: bool) -> Option<String> {
-    let known_window = models::context_window(model);
-    let window = known_window.unwrap_or(DEFAULT_CONTEXT_WINDOW);
-    
-    let base = if let Some(w) = known_window {
-        // Window known: show real percentage
-        let pct = context_percent(model, chars).unwrap_or(0.0);
-        format!("{:.1}%/{}", pct, models::fmt_tokens(w))
-    } else {
-        // Window unknown: show ? instead of percentage
-        format!("?/{}", models::fmt_tokens(window))
-    };
-    
-    if auto_compact {
-        Some(format!("{} (auto)", base))
-    } else {
-        Some(base)
+fn context_usage_percent(window: u32, chars: usize) -> f64 {
+    let est_tokens = chars / 4;
+    let pct = (est_tokens as f64 / window as f64) * 100.0;
+    pct.clamp(0.0, 999.0)
+}
+
+/// Format the known context percentage and window (e.g. `1.4%/205.0k`),
+/// or show `?/128.0k` when the model's context window is unknown.
+pub fn context_status(model: &str, chars: usize) -> (Option<f64>, String) {
+    match models::context_window(model) {
+        Some(window) => {
+            let pct = context_usage_percent(window, chars);
+            (Some(pct), format!("{pct:.1}%/{}", models::fmt_tokens(window)))
+        }
+        None => (None, format!("?/{}", models::fmt_tokens(DEFAULT_CONTEXT_WINDOW))),
     }
 }
 
 /// Default width, in terminal cells, of the context usage bar.
-pub const CONTEXT_BAR_CELLS: usize = 8;
+pub const CONTEXT_BAR_CELLS: usize = 12;
 
 /// Split a context-usage bar into its filled and empty halves, so the
 /// caller can colour them separately (filled by threshold, empty dim).
@@ -110,7 +102,7 @@ pub const CONTEXT_BAR_CELLS: usize = 8;
 ///
 /// The fill is honestly rounded rather than floored-to-at-least-one: a
 /// 0.1% context shows an empty bar. Forcing a first cell would read as
-/// ~12% at the default width, and the exact figure is printed right
+/// ~8% at the default width, and the exact figure is printed right
 /// next to it anyway. Over 100% (possible before an auto-compact
 /// fires) saturates rather than overflowing.
 pub fn context_bar_parts(pct: f64, cells: usize) -> (String, String) {
@@ -169,6 +161,15 @@ mod tests {
     }
 
     #[test]
+    fn tokens_summary_omits_zero_counts_but_keeps_partial_usage() {
+        assert_eq!(tokens_summary(&Usage::default()), "");
+        assert_eq!(tokens_summary(&u(17, 0)), "↑17");
+        assert_eq!(tokens_summary(&u(0, 42)), "↓42");
+        let cache_only = Usage { cache_read_tokens: 42, ..Usage::default() };
+        assert_eq!(tokens_summary(&cache_only), "R42 CH100.0%");
+    }
+
+    #[test]
     fn tokens_summary_includes_cache() {
         let usage = Usage {
             input_tokens: 100,
@@ -198,26 +199,12 @@ mod tests {
     }
 
     #[test]
-    fn context_ratio_formatting() {
-        // 10.0% for opus 4.7 (1M window).
-        let s = context_ratio("claude-opus-4-7", 400_000, false).unwrap();
-        assert_eq!(s, "10.0%/1.0M");
-        // With auto suffix.
-        let s = context_ratio("claude-opus-4-7", 400_000, true).unwrap();
-        assert_eq!(s, "10.0%/1.0M (auto)");
-        // Small usage no longer rounds to 0.
-        let s = context_ratio("claude-opus-4-7", 12_000, false).unwrap();
-        assert_eq!(s, "0.3%/1.0M");
-    }
-
-    #[test]
-    fn context_ratio_fallback_for_unknown_model() {
-        // Unknown model: should return Some with ? and fallback window
-        let s = context_ratio("unknown-model-xyz", 50_000, false).unwrap();
-        assert_eq!(s, "?/128.0k");
-        // With auto suffix
-        let s = context_ratio("unknown-model-xyz", 50_000, true).unwrap();
-        assert_eq!(s, "?/128.0k (auto)");
+    fn context_status_formats_known_and_unknown_windows() {
+        let (pct, ratio) = context_status("claude-opus-4-7", 400_000);
+        assert_eq!(pct, Some(10.0));
+        assert_eq!(ratio, "10.0%/1.0M");
+        assert_eq!(context_status("claude-opus-4-7", 12_000).1, "0.3%/1.0M");
+        assert_eq!(context_status("unknown-model-xyz", 50_000), (None, "?/128.0k".into()));
     }
 
     #[test]

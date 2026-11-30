@@ -3,8 +3,7 @@
 //! Where [`super::agents_strip`] shows the *live* agents at a glance and
 //! forgets a finished one on the next tick, this module covers every agent of
 //! the run, finished ones included (the registry keeps them for the run):
-//! the interactive `/agents` picker, `/agents show`, and the finished block of
-//! `/agents list`.
+//! the interactive `/agents` picker, `/agents show`, and `/agents list`.
 //!
 //! Split in three layers so the interesting part is testable without a
 //! terminal, a registry or a disk:
@@ -402,25 +401,52 @@ pub fn picker_items(rows: &[AgentRow]) -> Vec<(String, String, String)> {
         .collect()
 }
 
-/// The finished agents as `/agents list` prints them, one line each, marked
-/// by their state word: `✓ a2  name  done 1m05s`.
-pub fn finished_list_lines(rows: &[AgentRow], width: usize) -> Vec<String> {
-    rows.iter()
-        .filter(|r| !r.is_live())
-        .map(|r| {
-            clip(
-                &format!(
-                    "{} {}  {}{}  {}",
-                    glyph_for(r.state),
-                    r.id,
-                    r.codename.as_deref().map(|c| format!("{c} · ")).unwrap_or_default(),
-                    r.name(),
-                    state_clock(r)
-                ),
-                width,
-            )
-        })
-        .collect()
+/// Compact `/agents list` digest. Each registry row appears in exactly one
+/// section; the detailed report and transcript stay behind `/agents show`.
+pub fn list_lines(rows: &[AgentRow], width: usize) -> Vec<ratatui::text::Line<'static>> {
+    use ratatui::style::{Color, Modifier, Style};
+    use ratatui::text::{Line, Span};
+
+    let gray = Style::default().fg(Color::Gray);
+    if rows.is_empty() {
+        return vec![Line::from(Span::styled("no agents in this run", gray))];
+    }
+    let mut out = Vec::new();
+    for (live, title, color) in [(true, "── active ──", Color::Cyan), (false, "── finished ──", Color::Green)] {
+        let mut group = rows.iter().filter(|r| r.is_live() == live).peekable();
+        if group.peek().is_none() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(Line::default());
+        }
+        out.push(Line::from(Span::styled(title, Style::default().fg(color).add_modifier(Modifier::BOLD))));
+        for r in group {
+            let id = one_line(&r.id);
+            let who = r.codename.as_deref().map(one_line).filter(|name| !name.is_empty());
+            let core = format!("{} {id} · {}", glyph_for(r.state), state_clock(r));
+            let name_room = width.saturating_sub(display_width(&core) + 1);
+            let identity = match who.as_deref() {
+                Some(name) if name_room > 0 => format!("{} {id} {} · {}", glyph_for(r.state), clip(name, name_room), state_clock(r)),
+                _ => core,
+            };
+            let task_room = width.saturating_sub(display_width(&identity) + 3).min(44);
+            let mut line = Line::from(Span::styled(identity, Style::default().add_modifier(Modifier::BOLD)));
+            if let Some(task) = r.label.as_deref().or(r.task_line.as_deref()).filter(|_| task_room > 0) {
+                line.spans.push(Span::raw(format!(" · {}", clip(&one_line(task), task_room))));
+            }
+            out.push(line);
+            if let Some(bio) = who.as_deref().and_then(crate::agent::names::biography) {
+                let indent = if width >= 8 { "    " } else { "" };
+                for line in wrap(bio, width.saturating_sub(indent.len())) {
+                    out.push(Line::from(Span::styled(format!("{indent}{line}"), gray)));
+                }
+            }
+        }
+    }
+    out.push(Line::default());
+    out.push(Line::from(Span::styled("/agents show <id> for activity and report", gray)));
+    out
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -1244,15 +1270,34 @@ mod tests {
     }
 
     #[test]
-    fn finished_list_lines_mark_only_finished_agents() {
-        let lines = finished_list_lines(
-            &[
-                row("a1", AgentState::Running, 5, None, Some("live")),
-                row("a2", AgentState::Failed, 70, Some(1), Some("broke")),
-            ],
-            80,
-        );
-        assert_eq!(lines, vec!["✗ a2  broke  failed 1m10s".to_string()]);
+    fn agent_list_groups_all_rows_once_and_leaves_details_out() {
+        assert_eq!(list_lines(&[], 80)[0].to_string(), "no agents in this run");
+        let mut live = row("a1", AgentState::Running, 117, None, Some("优化启动与终端底栏"));
+        live.codename = Some("Ritchie 2".into());
+        let mut queued = row("a2", AgentState::Queued, 5, None, Some("Turing"));
+        queued.codename = Some("Unknown codename".into());
+        let mut done = row("a3", AgentState::Completed, 70, Some(1), Some("修复测试"));
+        done.codename = Some("Curie".into());
+        let old = row("a4", AgentState::Failed, 8, Some(3), Some("Turing"));
+        let rows = [live, queued, done, old];
+        let wide = list_lines(&rows, 120).iter().map(ToString::to_string).collect::<Vec<_>>().join("\n");
+        assert!(wide.contains("a1 Ritchie 2 · running 1m57s · 优化启动与终端底栏"), "{wide}");
+        assert!(wide.contains("a2 Unknown codename · queued 5s") && wide.contains("a3 Curie · done 1m10s"), "{wide}");
+        assert!(wide.find("active").unwrap() < wide.find("a2").unwrap());
+        assert!(wide.find("a2").unwrap() < wide.find("finished").unwrap());
+        assert!(wide.find("finished").unwrap() < wide.find("a3").unwrap());
+        for id in ["a1", "a2", "a3", "a4"] {
+            assert_eq!(wide.matches(id).count(), 1, "{wide}");
+        }
+        assert!(!wide.contains("report.md") && !wide.contains("艾伦·图灵"), "{wide}");
+        let narrow = list_lines(&rows, 30).iter().map(ToString::to_string).collect::<Vec<_>>();
+        assert!(narrow.iter().any(|line| line.contains("a1") && line.ends_with("running 1m57s")));
+        let bios = narrow.iter().filter_map(|line| line.strip_prefix("    ")).collect::<Vec<_>>();
+        assert!(bios.len() > 2);
+        assert!(bios.iter().all(|line| display_width(line) <= 26));
+        let normalized = |s: &str| s.replace(' ', "");
+        let complete = ["Ritchie", "Curie"].map(|name| crate::agent::names::biography(name).unwrap()).concat();
+        assert_eq!(normalized(&bios.concat()), normalized(&complete));
     }
 
     // ── parsing ──────────────────────────────────────────────────────

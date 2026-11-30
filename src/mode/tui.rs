@@ -215,7 +215,6 @@ fn cycle_settings_row(app: &mut App, row: SettingsRow) {
                 Some(L::Max) => None,
             };
             app.settings_file.thinking_level = next;
-            app.thinking = next;
         }
         SettingsRow::HideThinking => { let c = app.settings_file.hide_thinking.unwrap_or(false); app.settings_file.hide_thinking = Some(!c); }
         SettingsRow::AutoCompact => { let c = app.settings_file.auto_compact.unwrap_or(true); app.settings_file.auto_compact = Some(!c); }
@@ -496,12 +495,6 @@ const DOCK_HEIGHT: u16 = 10; // palette(4) + status(1) + input(3) + footer(2)
 /// from this budget rather than the fixed dock height.
 const MAX_INPUT_LINES: usize = 5;
 
-/// Minimum dock width before the context usage bar is drawn. The stats
-/// row already carries tokens, cost, model, vendor and the ratio; below
-/// this the bar is the first thing to go, since the numeric percentage
-/// beside it says the same thing in fewer columns.
-const CONTEXT_BAR_MIN_COLS: u16 = 72;
-
 /// Rows a dropdown overlay needs before the agents strip is allowed to
 /// take one for itself. At the standard `DOCK_HEIGHT` the overlay gets
 /// exactly 4 (`10 - status(1) - input(3) - footer(2)`), which is under
@@ -736,6 +729,7 @@ pub async fn run_tui_mode(
     use crate::agent::build::{print_skill_diagnostics, AgentBuildInputs};
     let skill_load_for_rebuilds = skill_load.clone();
     let prompt_overrides_for_rebuilds = prompt_overrides.clone();
+    let settings_file = crate::settings_toml::load();
     let agent: Agent = if let SessionChoice::Resume(_) = &choice {
         let mut a = Agent::load_session(&session_path, &cwd)
             .map_err(|e| anyhow::anyhow!("load session: {e}"))?;
@@ -755,7 +749,7 @@ pub async fn run_tui_mode(
         print_skill_diagnostics(&diags);
         a
     } else {
-        let (a, diags) = Agent::build_fresh(AgentBuildInputs {
+        let (mut a, diags) = Agent::build_fresh(AgentBuildInputs {
             cwd: cwd.clone(),
             registry,
             provider,
@@ -775,6 +769,7 @@ pub async fn run_tui_mode(
             extensions: cfg_for_build.extensions.clone(),
         });
         print_skill_diagnostics(&diags);
+        seed_default_effort(&mut a, settings_file.thinking_level);
         a
     };
 
@@ -839,8 +834,8 @@ pub async fn run_tui_mode(
         crate::paths::history_path().unwrap_or_else(|| session_path.with_extension("history.txt")),
     );
     // v0.9.3: apply settings.toml (keybindings, hide_thinking, etc.).
-    let settings_file = crate::settings_toml::load();
     app.bindings = crate::settings_toml::bindings_from(&settings_file);
+    app.settings_file = settings_file;
     // v0.9.3: remember vendor pick for footer + future rebuilds. The
     // `config.provider` override has to be stashed on App too — every
     // later pick_vendor() (model swap, /new, /fork) reads it from there,
@@ -867,7 +862,7 @@ pub async fn run_tui_mode(
         }
     }
     let initial_vendor = crate::vendor::pick_vendor(cfg_provider.as_deref(), Some(base_url), model);
-    app.vendor_id = Some(initial_vendor.id().to_string());
+    app.set_footer_vendor(initial_vendor, base_url);
     // Prime the skills cache from the just-built agent so the very
     // first `/` palette open includes /skill:<name> entries.
     refresh_status(&mut app, &agent_slot).await;
@@ -1316,15 +1311,14 @@ struct App {
     /// `<think>` splitter (on by default), threaded to every follow-up
     /// `provider::build()` call the same way `cfg_provider` is.
     inline_think_tags: Option<bool>,
-    /// v0.9.3: id from `pick_vendor` at last Agent build. `None`
-    /// before first build; `Some("fallback")` when no signal matched.
-    /// Footer suppresses the fallback string.
-    vendor_id: Option<String>,
+    /// Vendor and resolved transport of the live provider, for the footer.
+    footer_vendor: Option<Box<dyn crate::vendor::Vendor>>,
+    footer_api_kind: crate::provider::ApiKind,
     usage: crate::event::Usage,
     context_chars: usize,
     turn_count: u32,
     /// Cached thinking level from the current Agent, for the footer.
-    /// Synced by `refresh_status` (or immediately after SetThinking).
+    /// Synced by `refresh_status` (or immediately after `/effort`).
     thinking: Option<crate::agent::thinking::ThinkingLevel>,
     /// Partial assistant text still being streamed on the "current
     /// line". Flushed to scrollback via insert_before on newline / turn
@@ -1481,6 +1475,11 @@ struct App {
 }
 
 impl App {
+    fn set_footer_vendor(&mut self, vendor: Box<dyn crate::vendor::Vendor>, base_url: &str) {
+        self.footer_api_kind = crate::provider::effective_kind(self.api_kind, Some(vendor.as_ref()), base_url);
+        self.footer_vendor = Some(vendor);
+    }
+
     fn new(
         session_id: String,
         model: String,
@@ -1507,7 +1506,8 @@ impl App {
             cfg_provider: None,
             max_replay_entries: DEFAULT_MAX_REPLAY_ENTRIES,
             inline_think_tags: None,
-            vendor_id: None,
+            footer_vendor: None,
+            footer_api_kind: crate::provider::ApiKind::Openai,
             usage: crate::event::Usage::default(),
             context_chars: 0,
             turn_count: 0,
@@ -3041,24 +3041,6 @@ fn card_line_style(kind: agent_detail::LineKind, state: crate::agent_registry::A
     }
 }
 
-/// `/agents list`'s output as `(text, dim)` lines: the live agents exactly
-/// as before, then the run's finished ones under their own heading. With
-/// nothing live the old "no running agents" line still leads.
-fn agents_list_output(live: &[String], finished: &[String]) -> Vec<(String, bool)> {
-    let mut out: Vec<(String, bool)> = Vec::new();
-    if live.is_empty() {
-        out.push(("no running agents".to_string(), true));
-    } else {
-        out.push(("── agents ──".to_string(), true));
-        out.extend(live.iter().map(|l| (l.clone(), false)));
-    }
-    if !finished.is_empty() {
-        out.push(("── finished ──".to_string(), true));
-        out.extend(finished.iter().map(|l| (l.clone(), false)));
-    }
-    out
-}
-
 /// How many agents of this run are still going (queued or running).
 fn live_agents(reg: Option<&crate::agent_registry::AgentRegistry>) -> usize {
     reg.map_or(0, |r| r.snapshot().iter().filter(|e| !e.state.is_terminal()).count())
@@ -4305,8 +4287,12 @@ async fn handle_action(
         KeyAction::SwapModel(new_model) => {
             let mut g = agent_slot.lock().await;
             if let Some(a) = g.as_mut() {
-                let new_provider =
-                    crate::provider::build(app.api_kind, &a.base_url, &a.api_key, &new_model, Some(crate::vendor::pick_vendor(app.cfg_provider.as_deref(), Some(&a.base_url), &new_model)), app.inline_think_tags);
+                let vendor = || crate::vendor::pick_vendor(app.cfg_provider.as_deref(), Some(&a.base_url), &new_model);
+                let new_provider = crate::provider::build(
+                    app.api_kind, &a.base_url, &a.api_key, &new_model, Some(vendor()), app.inline_think_tags,
+                );
+                let footer_vendor = vendor();
+                app.set_footer_vendor(footer_vendor, &a.base_url);
                 // Persist the switch. `SessionEntry::ModelChange` has
                 // existed since the session format did — replay skips
                 // it, `/export` renders it, and a roundtrip test covers
@@ -4411,6 +4397,7 @@ async fn handle_action(
                 app.saved_registry = None;
                 apply_orchestrator_mode(app, &mut new_agent, true);
             }
+            seed_default_effort(&mut new_agent, app.settings_file.thinking_level);
             swap_agent_with_reason(agent_slot, new_agent, "new").await;
             app.session_id = new_header.id.clone();
             app.usage = crate::event::Usage::default();
@@ -4822,26 +4809,10 @@ async fn handle_action(
         KeyAction::ListAgents => {
             let width = term.size().map(|r| r.width).unwrap_or(80).max(1) as usize;
             let now = std::time::Instant::now();
-            let mut finished: Vec<String> = Vec::new();
-            if let Some(reg) = crate::agent_registry::global() {
-                let snapshot = reg.snapshot();
-                app.agents_view.refresh(&snapshot, now);
-                // The strip forgets a finished agent; the registry does not.
-                let done: Vec<_> =
-                    snapshot.into_iter().filter(|e| e.state.is_terminal()).collect();
-                finished = agent_detail::finished_list_lines(
-                    &agent_detail::collect_rows(&done, now),
-                    width,
-                );
-            }
-            let live = if app.agents_view.is_empty() {
-                Vec::new()
-            } else {
-                agents_detail_block(app, width)
-            };
-            for (text, dim) in agents_list_output(&live, &finished) {
-                let style = if dim { Style::default().fg(Color::DarkGray) } else { Style::default() };
-                insert_line(term, Line::from(vec![Span::styled(text, style)]))?;
+            let snapshot = crate::agent_registry::global().map(|reg| reg.snapshot()).unwrap_or_default();
+            let rows = agent_detail::collect_rows(&snapshot, now);
+            for line in agent_detail::list_lines(&rows, width) {
+                insert_line(term, line)?;
             }
         }
         KeyAction::OpenAgentsPicker => {
@@ -6207,9 +6178,7 @@ async fn execute_fork(
     swap_agent_with_reason(agent_slot, new_agent, "fork").await;
 
     app.session_id = new_session_id.to_string();
-    app.usage = crate::event::Usage::default();
-    app.context_chars = 0;
-    app.turn_count = 0;
+    refresh_status(app, agent_slot).await;
     app.input.clear();
     if let Some(text) = fork.prefill.as_ref().filter(|s| !s.is_empty()) {
         app.input.insert_str(text);
@@ -7158,6 +7127,22 @@ fn effort_label(level: Option<crate::agent::thinking::ThinkingLevel>) -> String 
     }
 }
 
+/// Give a fresh TUI session its configured default, and record it so a
+/// later resume is independent of changes to the global setting.
+fn seed_default_effort(agent: &mut Agent, default: Option<crate::agent::thinking::ThinkingLevel>) {
+    if let Some(level) = default {
+        let _ = crate::session::append_entry(
+            &agent.session_path,
+            &crate::session::SessionEntry::ThinkingChange {
+                timestamp: crate::util::time::now_iso8601(),
+                from: None,
+                to: Some(level.to_string()),
+            },
+        );
+        agent.context.thinking = Some(level);
+    }
+}
+
 /// Set the thinking level on the agent (from the next turn), record the
 /// change in the session, and say what the model will now receive.
 /// Shared by `/effort` and Shift+Tab.
@@ -7644,7 +7629,7 @@ async fn handle_profile_use(
         }
     }
     app.model = ep.model.clone();
-    app.vendor_id = Some(vendor_id.clone());
+    app.set_footer_vendor(pick(), &ep.base_url);
     crate::tool::agent::update_launch_spec(|s| {
         s.model = Some(ep.model.clone());
         s.base_url = Some(ep.base_url.clone());
@@ -9465,28 +9450,57 @@ fn draw_dock(buf: &mut Buffer, area: Rect, app: &App) {
     }
     Paragraph::new(Line::from(l1)).render(chunks[3], buf);
 
-    // Line 2: tokens + cost + model + context ratio (PI-style)
+    Paragraph::new(stats_footer(app, chunks[4].width as usize)).render(chunks[4], buf);
+}
+
+/// Display reasoning controls from the same adapters that write the request.
+/// With no explicit setting, we don't infer a provider default.
+fn footer_effort(app: &App) -> Option<String> {
+    let level = app.thinking?;
+    let vendor = app.footer_vendor.as_deref();
+    let mut fields = serde_json::json!({});
+    let native = app.footer_api_kind == crate::provider::ApiKind::Anthropic;
+    if native {
+        crate::agent::thinking::write_anthropic(&mut fields, level, &app.model);
+    }
+    if let Some(vendor) = vendor.filter(|v| (!native || v.id() != "anthropic") && v.supports_thinking(&app.model)) {
+        if native {
+            fields.as_object_mut()?.remove("thinking");
+        }
+        vendor.write_thinking(&mut fields, level, &app.model);
+    }
+    if let Some(effort) = fields["output_config"]["effort"].as_str().or(fields["reasoning_effort"].as_str()) {
+        Some(format!("effort:{effort}"))
+    } else {
+        let budget = fields["thinking"]["budget_tokens"].as_u64()?;
+        Some(format!("thinking:{}", crate::models::fmt_tokens(budget as u32)))
+    }
+}
+
+fn stats_footer(app: &App, width: usize) -> Line<'static> {
+    use crate::render::status_line;
+
     let mut l2: Vec<Span> = Vec::new();
-    l2.push(Span::styled(
-        crate::render::status_line::tokens_summary(&app.usage),
-        Style::default().fg(Color::White),
-    ));
-    l2.push(Span::raw(" · "));
+    let tokens = status_line::tokens_summary(&app.usage);
+    if !tokens.is_empty() {
+        l2.push(Span::styled(tokens, Style::default().fg(Color::White)));
+        l2.push(Span::raw(" · "));
+    }
     l2.push(Span::styled(
         app.model.clone(),
         Style::default().fg(Color::LightBlue),
     ));
-    if let Some(lvl) = app.thinking {
+    if let Some(effort) = footer_effort(app) {
         l2.push(Span::raw(" · "));
         l2.push(Span::styled(
-            format!("effort:{}", lvl.effort()),
+            effort,
             Style::default()
                 .fg(Color::Indexed(108))
                 .add_modifier(Modifier::ITALIC),
         ));
     }
     // The vendor's id (`anthropic`) when a non-fallback vendor was chosen.
-    if let Some(vid) = app.vendor_id.as_deref() {
+    if let Some(vid) = app.footer_vendor.as_deref().map(|v| v.id()) {
         if vid != "fallback" {
             l2.push(Span::raw(" · "));
             l2.push(Span::styled(
@@ -9524,42 +9538,24 @@ fn draw_dock(buf: &mut Buffer, area: Rect, app: &App) {
                 .add_modifier(Modifier::ITALIC),
         ));
     }
-    // Context ratio (`1.4%/205k (auto)`), color-coded by usage.
-    // Auto-compact is always on today; if we add a config toggle we
-    // can wire it here.
-    if let Some(ratio) =
-        crate::render::status_line::context_ratio(&app.model, app.context_chars, true)
-    {
-        let pct = crate::render::status_line::context_percent(&app.model, app.context_chars);
-        // Only color-code when we have a real percentage (known window)
-        let color = if let Some(pct) = pct {
-            match crate::render::status_line::context_color(pct) {
-                "red" => Color::Red,
-                "yellow" => Color::Yellow,
-                _ => Color::Indexed(108),
-            }
-        } else {
-            // Unknown window: use default sage color, not misleading green
-            Color::Indexed(108)
-        };
-        l2.push(Span::raw("  "));
-        // Usage bar, when the window is known (an unknown window has no
-        // meaningful fill) and the line has room for it. This row is a
-        // non-wrapping `Paragraph`, so anything past the edge is simply
-        // cut — the bar must not be what pushes the percentage off.
-        if let Some(pct) = pct {
-            if area.width >= CONTEXT_BAR_MIN_COLS {
-                let (filled, empty) = crate::render::status_line::context_bar_parts(
-                    pct,
-                    crate::render::status_line::CONTEXT_BAR_CELLS,
-                );
-                l2.push(Span::styled(filled, Style::default().fg(color)));
-                l2.push(Span::styled(empty, Style::default().fg(Color::DarkGray)));
-                l2.push(Span::raw(" "));
-            }
-        }
-        l2.push(Span::styled(ratio, Style::default().fg(color)));
+    let (pct, ratio) = status_line::context_status(&app.model, app.context_chars);
+    let color = match pct.map(status_line::context_color) {
+        Some("red") => Color::Red,
+        Some("yellow") => Color::Yellow,
+        _ => Color::Indexed(108),
+    };
+    l2.push(Span::raw("  "));
+    // Reserve room for the numeric ratio first. If the full bar plus its
+    // separating space won't fit beside it, show only the ratio.
+    use unicode_width::UnicodeWidthStr;
+    let used: usize = l2.iter().map(|s| s.content.as_ref().width()).sum();
+    if let Some(pct) = pct.filter(|_| width >= used + ratio.width() + status_line::CONTEXT_BAR_CELLS + 1) {
+        let (filled, empty) = status_line::context_bar_parts(pct, status_line::CONTEXT_BAR_CELLS);
+        l2.push(Span::styled(filled, Style::default().fg(color)));
+        l2.push(Span::styled(empty, Style::default().fg(Color::DarkGray)));
+        l2.push(Span::raw(" "));
     }
+    l2.push(Span::styled(ratio, Style::default().fg(color)));
     if app.status == Status::Streaming {
         l2.push(Span::raw("  · "));
         l2.push(Span::styled(
@@ -9569,7 +9565,7 @@ fn draw_dock(buf: &mut Buffer, area: Rect, app: &App) {
                 .add_modifier(Modifier::ITALIC),
         ));
     }
-    Paragraph::new(Line::from(l2)).render(chunks[4], buf);
+    Line::from(l2)
 }
 
 /// Render the full tool output as an extension of the last tool card —
@@ -11986,32 +11982,6 @@ mod tests {
         assert!(open_agents_picker(Some(&reg), std::time::Instant::now()).is_ok());
     }
 
-    #[test]
-    fn list_output_keeps_the_live_format_and_appends_finished_agents() {
-        let live = vec!["○ alpha  read x   3s".to_string(), "  read x".to_string()];
-        let finished = vec!["✓ a2  done one  done 9s".to_string()];
-        assert_eq!(
-            agents_list_output(&live, &[]),
-            vec![
-                ("── agents ──".to_string(), true),
-                (live[0].clone(), false),
-                (live[1].clone(), false),
-            ],
-            "live-only output is unchanged"
-        );
-        let both = agents_list_output(&live, &finished);
-        assert_eq!(both[3], ("── finished ──".to_string(), true));
-        assert_eq!(both[4], (finished[0].clone(), false));
-        // Nothing live: the old line still leads, then what finished.
-        let only_done = agents_list_output(&[], &finished);
-        assert_eq!(only_done[0], ("no running agents".to_string(), true));
-        assert_eq!(only_done[2], (finished[0].clone(), false));
-        assert_eq!(
-            agents_list_output(&[], &[]),
-            vec![("no running agents".to_string(), true)]
-        );
-    }
-
     /// A registry with one entry per `(label, state)`, named like the strip
     /// names them, and the view the TUI would hold over it.
     fn agents_fixture(
@@ -12326,8 +12296,8 @@ mod tests {
         assert!(all.contains("● agents"), "{all}");
         assert!(all.contains("● agents  2 working"), "{all}");
         assert!(all.contains(" alpha"), "{all}");
-        assert!(all.contains("◌ a2 bravo"), "queued agents get the dim pulse; unnamed ones show their id: {all}");
-        assert!(all.contains("a1 alpha"), "{all}");
+        assert!(all.contains("◌ a2 · 0s  bravo"), "queued agents get the dim pulse; unnamed ones show their id: {all}");
+        assert!(all.contains("a1 · 0s  alpha"), "{all}");
         // The strip sits under the footer: `● agents` comes after the input
         // box and the last dock row is an agent row.
         let main_idx = rows.iter().position(|r| r.contains("● agents")).unwrap();
@@ -13563,50 +13533,60 @@ mod tests {
         rt.block_on(mcp.shutdown());
     }
 
-    /// The stats row shows a usage bar beside the context percentage,
-    /// and drops it (keeping the number) when the dock is too narrow to
-    /// carry both — the row is a non-wrapping `Paragraph`, so an
-    /// over-long line loses its tail silently.
     #[test]
-    fn status_line_shows_a_context_bar_and_drops_it_when_narrow() {
+    fn status_line_reserves_display_width_for_the_context_ratio() {
         let mut app = mkapp();
-        // A model with a known window, half consumed: ~4 of 8 cells.
-        app.model = "claude-opus-4-7".to_string();
-        app.context_chars = 2_000_000; // 500k tokens of a 1M window
+        app.model = "claude-opus-4-7".into();
+        app.context_chars = 2_000_000;
+        app.set_footer_vendor(crate::vendor::pick_vendor(None, None, &app.model), "");
+        let actual = |app: &App, w: usize| stats_footer(app, w).to_string();
+        let wide = actual(&app, 120);
+        assert!(wide.starts_with("claude-opus-4-7 · anthropic"), "{wide}");
+        assert!(wide.ends_with("██████░░░░░░ 50.0%/1.0M"), "{wide}");
+        assert!(!wide.contains("(auto)"), "{wide}");
 
-        let render = |app: &App, w: u16| -> String {
-            let area = Rect::new(0, 0, w, DOCK_HEIGHT);
-            let mut buf = Buffer::empty(area);
-            draw_dock(&mut buf, area, app);
-            (0..area.height)
-                .map(|y| (0..area.width).map(|x| buf[(x, y)].symbol()).collect::<String>())
-                .collect::<Vec<_>>()
-                .join("\n")
+        // Earlier segments get longer, so the cutoff changes.
+        app.orchestrator = false;
+        app.usage.output_tokens = 42;
+        let wide = actual(&app, 120);
+        assert!(wide.starts_with("↓42 · "), "{wide}");
+        let wide_width = agents_strip::display_width(&wide);
+        assert_eq!(actual(&app, wide_width), wide);
+        let narrow = actual(&app, wide_width - 1);
+        assert!(!narrow.contains(['█', '░']), "{narrow}");
+        assert!(narrow.ends_with("50.0%/1.0M"), "{narrow}");
+        assert!(agents_strip::display_width(&narrow) < wide_width);
+
+        app.model = "no-such-model-xyz".into();
+        let unknown = actual(&app, 120);
+        assert!(unknown.ends_with("?/128.0k") && !unknown.contains(['█', '░']), "{unknown}");
+    }
+
+    #[test]
+    fn status_line_shows_only_effective_effort_or_budget() {
+        use crate::agent::thinking::ThinkingLevel::Xhigh;
+        let mut app = mkapp();
+        let switch = |app: &mut App, model: &str| {
+            app.model = model.into();
+            app.set_footer_vendor(crate::vendor::pick_vendor(None, None, model), "");
         };
-
-        let wide = render(&app, 100);
-        assert!(wide.contains("50.0%/1.0M"), "{wide}");
-        assert!(
-            wide.contains("████░░░░"),
-            "half-full context must render a half-full bar: {wide}"
-        );
-
-        // Narrow: the number survives, the bar does not.
-        let narrow = render(&app, CONTEXT_BAR_MIN_COLS - 1);
-        assert!(
-            !narrow.contains('█') && !narrow.contains('░'),
-            "bar must drop on a narrow dock: {narrow}"
-        );
-
-        // An unknown window has no meaningful fill, so no bar at any
-        // width — but the `?/…` ratio still shows.
-        app.model = "no-such-model-xyz".to_string();
-        let unknown = render(&app, 100);
-        assert!(unknown.contains("?/"), "{unknown}");
-        assert!(
-            !unknown.contains('█') && !unknown.contains('░'),
-            "unknown window must not fake a fill level: {unknown}"
-        );
+        switch(&mut app, "claude-opus-5-5");
+        assert_eq!(footer_effort(&app), None);
+        app.thinking = Some(Xhigh);
+        assert_eq!(footer_effort(&app).as_deref(), Some("effort:xhigh"));
+        switch(&mut app, "claude-opus-4-6");
+        assert_eq!(footer_effort(&app).as_deref(), Some("effort:high"));
+        switch(&mut app, "claude-3-7-sonnet-latest");
+        assert_eq!(footer_effort(&app).as_deref(), Some("thinking:16.4k"));
+        switch(&mut app, "gpt-5");
+        assert_eq!(footer_effort(&app).as_deref(), Some("effort:high"));
+        switch(&mut app, "gpt-4o");
+        assert_eq!(footer_effort(&app), None);
+        app.api_kind = Some(crate::provider::ApiKind::Anthropic);
+        switch(&mut app, "gpt-5");
+        // This adapter writes the vendor's explicit reasoning_effort even
+        // when the chosen wire is Anthropic.
+        assert_eq!(footer_effort(&app).as_deref(), Some("effort:high"));
     }
 
     /// ORC-05: the status badge marks the deviation, not the default.

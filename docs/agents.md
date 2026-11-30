@@ -139,9 +139,9 @@ mode, worktree merge, and the dispatch/amend/stop/continue control flow.
 
 ## Inspecting agents (`/agents`)
 
-The strip drops an agent the moment it finishes. `/agents` does not: it covers
-every agent of the current run, finished ones included, for as long as the
-session lasts (the registry keeps them). All of it is read-only and works while
+The strip briefly keeps agents that just finished before dropping them.
+`/agents` covers every agent of the current run, finished ones included, for as
+long as the session lasts (the registry keeps them). All of it is read-only and works while
 a turn is streaming.
 
 - **`/agents`** opens a picker, the same widget as `/resume`: `Up`/`Down` move,
@@ -159,9 +159,11 @@ a turn is streaming.
   agent's label, role or task and must match exactly one agent of the run,
   finished or not. An ambiguous name shows nothing and lists the candidate ids;
   an unknown id or name is a one-line message.
-- **`/agents list`** is the plain-text listing: the live agents exactly as
-  `Ctrl+G` prints them, then a `── finished ──` block with the run's finished
-  agents, one line each (`✓ a2  name  done 1m05s`).
+- **`/agents list`** lists all agents in this run under `── active ──`
+  (running or queued) and `── finished ──`. Each appears once, with its ID,
+  codename if present, state, elapsed time, and a short task label. Known
+  historical codenames have a short Chinese biography on the following line.
+  Use `/agents show <id>` for recent activity, paths, and the report.
 
 The card, for an agent that failed:
 
