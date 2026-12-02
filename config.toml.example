@@ -498,6 +498,20 @@ base_url = "https://api.openai.com/v1"
 # archive_keep_days = 2     # prune agent runs older than this at
 #                           # startup; 0 disables pruning
 
+# ─── Session retention (optional) ───────────────────────────────────
+# Session transcripts in ~/.nanopi/sessions/ are append-only and a bare
+# `nanopi` resumes the cwd's last session, so they grow without bound.
+# At startup (TUI and -p) nanopi prunes them best-effort; `/sessions
+# clean` does the same on demand. Never deleted: the session in use,
+# each project's last session (the `active` index), sessions you named
+# with /name, and any file modified in the last hour.
+#
+# [session]
+# keep_days = 30            # delete sessions not modified for this many
+#                           # days; 0 disables the age rule
+# max_total_mb = 500        # then delete the oldest until the directory
+#                           # is under this many MiB; 0 disables the cap
+
 # ─── Trust default (optional) ───────────────────────────────────────
 
 # Overrides the interactive trust prompt for project-local resources.

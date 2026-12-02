@@ -215,6 +215,50 @@ to start a fresh interactive session without other flags.
 | `--foreground [id]` | — | Bring a session working in the background back to the TUI (see [Background mode](#background-mode-background-nanopi---foreground)) |
 | `--background` | — | List the sessions working in the background and exit |
 
+## Session files (`/sessions`)
+
+Every session is a JSONL file in `~/.nanopi/sessions/` (or
+`$NANOPI_HOME/sessions/`). The files are append-only, since compaction adds a
+summary and never rewrites what came before. A bare `nanopi` also resumes the
+directory's last session, so the files would otherwise grow without bound.
+
+At startup (TUI and `-p`), once the run's session is known, nanopi prunes them
+best-effort. A failure here never stops startup.
+
+1. Sessions not modified for `keep_days` days are deleted (default **30**).
+2. If the directory is still over `max_total_mb` MiB (default **500**), the
+   oldest sessions are deleted until it is under the cap.
+
+These are never deleted: the session in use, each project's last session (the
+one `nanopi` resumes), sessions you named with `/name`, and any file modified in
+the last hour (another nanopi may be writing it). Only `<id>.jsonl` regular files
+are touched; symlinks and other files are left alone. Age is the file's mtime,
+because every turn appends to the file, so a session you resume daily stays young.
+
+```toml
+[session]
+keep_days = 30       # 0 disables the age rule
+max_total_mb = 500   # 0 disables the size cap
+```
+
+In the TUI:
+
+- `/sessions` (or `/sessions list`) lists every session on this machine, newest
+  first. Each row shows the short id, size, age, a `current` / `active` /
+  `named` / `recent` marker for protected sessions, the project dir and the name.
+  A total ends the list.
+- `/sessions clean` applies the configured policy now. `--older-than <N>d`
+  deletes unprotected sessions idle for N days, and `--all-but-active` deletes
+  every unprotected session. It prints each removed session and the bytes freed.
+
+```text
+0199e3a1    1.2 MiB  just now  current  ~/workspace/nanopi
+0199d0f7  310.4 KiB        2d  active   ~/src/blog
+0199a2c4   88.0 KiB       12d  named    ~/workspace/nanopi  "retention design"
+01989b10    4.1 MiB       41d           ~/tmp/scratch
+4 session(s), 5.7 MiB total, 3 protected · policy: keep 30d, cap 500 MiB
+```
+
 ## Profiles
 
 A profile is a complete, independent global config in its own folder, so you

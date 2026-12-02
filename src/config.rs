@@ -176,6 +176,12 @@ pub struct Config {
     #[serde(default)]
     pub agent: AgentSection,
 
+    /// Session-file retention (`[session]` section), as written in the
+    /// files: every key optional so the merge is field-level. Read the
+    /// resolved policy through [`Config::session_config`].
+    #[serde(default)]
+    pub session: SessionSection,
+
     /// v0.13: feature flags still under evaluation (`[experimental]`
     /// section).
     #[serde(default)]
@@ -319,6 +325,59 @@ impl Default for AgentConfig {
             token_budget: 10_000_000,
             timeout_secs: 10_800,
             archive_keep_days: 2,
+        }
+    }
+}
+
+/// `[session]` as it appears in a config file: every key optional, so
+/// the global→project merge falls through field by field exactly like
+/// [`AgentSection`]. Resolve with [`SessionSection::resolve`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct SessionSection {
+    pub keep_days: Option<u64>,
+    pub max_total_mb: Option<u64>,
+}
+
+impl SessionSection {
+    /// Field-level merge: `b` (higher priority) wins wherever it set a
+    /// key, otherwise `a` is kept.
+    fn merge(a: Self, b: Self) -> Self {
+        Self {
+            keep_days: b.keep_days.or(a.keep_days),
+            max_total_mb: b.max_total_mb.or(a.max_total_mb),
+        }
+    }
+
+    /// Effective policy: absent keys take [`SessionConfig::default`].
+    /// Call this after merging, never before.
+    pub fn resolve(&self) -> SessionConfig {
+        let d = SessionConfig::default();
+        SessionConfig {
+            keep_days: self.keep_days.unwrap_or(d.keep_days),
+            max_total_mb: self.max_total_mb.unwrap_or(d.max_total_mb),
+        }
+    }
+}
+
+/// Resolved `[session]` retention policy for `~/.nanopi/sessions/`
+/// (see `crate::session_gc`). Both rules skip protected sessions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionConfig {
+    /// Delete session files not modified for this many days. Default
+    /// 30; 0 disables the age rule.
+    pub keep_days: u64,
+    /// After the age rule, delete the oldest sessions until the
+    /// directory totals at most this many MiB. Default 500; 0 disables
+    /// the size cap.
+    pub max_total_mb: u64,
+}
+
+impl Default for SessionConfig {
+    fn default() -> Self {
+        Self {
+            keep_days: 30,
+            max_total_mb: 500,
         }
     }
 }
@@ -561,6 +620,7 @@ impl Config {
             tool_exec_overrides: Default::default(),
             max_replay_entries: None,
             agent: AgentSection::default(),
+            session: SessionSection::default(),
             experimental: ExperimentalConfig::default(),
             sudo: crate::sudo::SudoConfig::default(),
         }
@@ -575,6 +635,12 @@ impl Config {
     /// Effective `[agent]` limits after merging, defaults filled in.
     pub fn agent_config(&self) -> AgentConfig {
         self.agent.resolve()
+    }
+
+    /// Effective `[session]` retention policy after merging, defaults
+    /// filled in.
+    pub fn session_config(&self) -> SessionConfig {
+        self.session.resolve()
     }
 }
 
@@ -822,6 +888,8 @@ fn merge(a: Config, b: Config) -> Config {
         // equal to the default) and an absent one falls through to the
         // global value instead of discarding the whole section.
         agent: AgentSection::merge(a.agent, b.agent),
+        // Same field-level merge as `[agent]`.
+        session: SessionSection::merge(a.session, b.session),
         // Field-level, not section-level: an `Option` per key means a
         // project value wins whenever the key is PRESENT, including
         // when it happens to equal the built-in default. A
@@ -1207,6 +1275,7 @@ command = "echo hi"
             tool_exec_overrides: Default::default(),
             max_replay_entries: None,
             agent: AgentSection::default(),
+            session: SessionSection::default(),
             experimental: ExperimentalConfig::default(),
             sudo: Default::default(),
         };
@@ -1226,6 +1295,7 @@ command = "echo hi"
             tool_exec_overrides: Default::default(),
             max_replay_entries: None,
             agent: AgentSection::default(),
+            session: SessionSection::default(),
             experimental: ExperimentalConfig::default(),
             sudo: Default::default(),
         };
@@ -1547,6 +1617,82 @@ command = "/bin/true"
         tmp.write(".nanopi/config.toml", "[agent]\nmax_live = 8\n");
         let c = load_config(tmp.path()).expect("project value repairs it");
         assert_eq!(agent_of(&c).max_live, 8);
+    }
+
+    // ----- [session] retention -----
+
+    #[test]
+    fn session_config_defaults() {
+        let c: Config = toml::from_str("").unwrap();
+        assert_eq!(
+            c.session_config(),
+            SessionConfig {
+                keep_days: 30,
+                max_total_mb: 500,
+            }
+        );
+        assert_eq!(Config::builtin_defaults().session_config(), SessionConfig::default());
+    }
+
+    #[test]
+    fn session_config_zero_disables_and_is_valid() {
+        let text = "[session]\nkeep_days = 0\nmax_total_mb = 0\n";
+        let c: Config = toml::from_str(text).unwrap();
+        assert_eq!(c.session_config().keep_days, 0);
+        assert_eq!(c.session_config().max_total_mb, 0);
+        let _h = crate::TempNanopiHome::new();
+        let tmp = TempDir::new();
+        tmp.write(".nanopi/config.toml", text);
+        assert!(load_config(tmp.path()).is_ok());
+    }
+
+    #[test]
+    fn session_config_negative_or_non_numeric_is_refused() {
+        for bad in ["keep_days = -1", "max_total_mb = \"big\""] {
+            let _h = crate::TempNanopiHome::new();
+            let tmp = TempDir::new();
+            tmp.write(".nanopi/config.toml", &format!("[session]\n{bad}\n"));
+            assert!(
+                matches!(load_config(tmp.path()), Err(ConfigError::Toml { .. })),
+                "{bad} must be refused"
+            );
+        }
+    }
+
+    /// `(key, built-in default, a non-default global value)` for every
+    /// `[session]` field.
+    const SESSION_FIELDS: [(&str, u64, u64); 2] = [("keep_days", 30, 7), ("max_total_mb", 500, 64)];
+
+    fn session_field(s: &SessionConfig, key: &str) -> u64 {
+        match key {
+            "keep_days" => s.keep_days,
+            "max_total_mb" => s.max_total_mb,
+            other => panic!("unknown session key {other}"),
+        }
+    }
+
+    #[test]
+    fn every_session_field_layers_independently_through_load_config() {
+        for (key, default, non_default) in SESSION_FIELDS {
+            let g = format!("[session]\n{key} = {non_default}\n");
+            let p_default = format!("[session]\n{key} = {default}\n");
+            let p_zero = format!("[session]\n{key} = 0\n");
+            let get = |c: &Config| session_field(&c.session_config(), key);
+
+            assert_eq!(get(&load_layers(Some(&g), Some(&p_default))), default, "{key}: project default wins");
+            assert_eq!(get(&load_layers(Some(&g), Some(&p_zero))), 0, "{key}: project 0 wins");
+            assert_eq!(get(&load_layers(Some(&g), Some("model = \"x\"\n"))), non_default, "{key}: global survives");
+            assert_eq!(get(&load_layers(Some(&g), None)), non_default, "{key}: global alone");
+            assert_eq!(get(&load_layers(None, Some(&g))), non_default, "{key}: project only");
+            assert_eq!(get(&load_layers(None, None)), default, "{key}: both absent");
+        }
+        // Field by field: a project that sets one key keeps the other
+        // from the global file.
+        let c = load_layers(
+            Some("[session]\nkeep_days = 7\nmax_total_mb = 64\n"),
+            Some("[session]\nkeep_days = 3\n"),
+        );
+        assert_eq!(c.session_config(), SessionConfig { keep_days: 3, max_total_mb: 64 });
     }
 
     /// Started from the home directory, `./.nanopi/config.toml` IS the

@@ -41,6 +41,7 @@ pub mod loops;
 pub mod profile;
 pub mod resources;
 pub mod session;
+pub mod session_gc;
 pub mod settings;
 pub mod settings_toml;
 pub mod agent_registry;

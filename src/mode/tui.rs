@@ -95,6 +95,11 @@ enum SlashCmd {
     Image,
     /// Print session stats (tokens, cost, model, turns) to scrollback.
     SessionInfo,
+    /// `/sessions [list] | /sessions clean [--older-than <N>d] [--all-but-active]`:
+    /// list every session file on this machine, or prune them with the
+    /// same protections as the startup prune (`crate::session_gc`).
+    /// Parsed at dispatch time by `parse_sessions_args`.
+    Sessions,
     /// Enter capture mode; next Enter sets the session's `name`.
     Name,
     /// Copy the last assistant message to the OS clipboard via OSC 52.
@@ -245,6 +250,11 @@ fn slash_items() -> Vec<MenuItem<SlashCmd>> {
             "/session",
             "Show session stats (tokens, cost)",
             SlashCmd::SessionInfo,
+        ),
+        MenuItem::new(
+            "/sessions",
+            "Session files on this machine: list (size, age, protected) | clean [--older-than <N>d] [--all-but-active]",
+            SlashCmd::Sessions,
         ),
         MenuItem::new("/name", "Set the current session's name", SlashCmd::Name),
         MenuItem::new("/copy", "Copy last assistant reply", SlashCmd::Copy),
@@ -666,6 +676,18 @@ pub async fn run_tui_mode(
         }
     };
     let _ = session::set_active_session(&cwd, &session_path);
+
+    // Session retention, best-effort, now that this run's session file
+    // is known. Runs before the terminal enters raw mode, so a debug
+    // line from it lands on a normal stderr. Never fails startup.
+    {
+        let cfg = crate::config::load_config(&cwd).unwrap_or_default().session_config();
+        let current = session_path.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            crate::session_gc::startup_prune(cfg, Some(&current))
+        })
+        .await;
+    }
 
     let provider = crate::provider::build(
         api_kind,
@@ -1759,6 +1781,12 @@ enum KeyAction {
     ApplyName(String),
     /// `/agents clean ...` parsed successfully — run the prune.
     CleanAgents(crate::archive::CleanMode),
+    /// `/sessions` / `/sessions list` — list every session file.
+    ListSessions,
+    /// `/sessions clean ...` parsed successfully — run the prune.
+    CleanSessions(SessionsClean),
+    /// `/sessions ...` with bad arguments — print usage, delete nothing.
+    SessionsUsage(String),
     /// `/agents list` — print the agents with id, name and state, the
     /// finished ones of this run marked as such.
     ListAgents,
@@ -2558,6 +2586,67 @@ const AGENTS_USAGE: &str = "Usage: /agents | /agents show <id|name-prefix> | /ag
 /agents list | /agents close | /agents stop <id|name-prefix|all> | /agents continue <id|name> [message] | \
 /agents clean [--older <days> | --keep <n>]";
 
+/// `/sessions` usage line, shown on any bad argument (strict parse:
+/// anything unrecognized deletes nothing).
+const SESSIONS_USAGE: &str = "Usage: /sessions [list] | /sessions clean [--older-than <N>d] [--all-but-active]";
+
+/// What `/sessions clean` should delete. Protected sessions (current,
+/// active, named, modified in the last hour) are kept in every mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionsClean {
+    /// No flags: the configured `[session]` policy.
+    Policy,
+    /// `--older-than <N>d`: unmodified for at least N days.
+    OlderThanDays(u64),
+    /// `--all-but-active`: every unprotected session.
+    AllButActive,
+}
+
+/// A parsed `/sessions` command.
+#[derive(Debug, PartialEq, Eq)]
+enum SessionsCmd {
+    List,
+    Clean(SessionsClean),
+}
+
+/// Parse the argument string after `/sessions`. Accepted: nothing or
+/// `list`; `clean`; `clean --older-than <N>d` (the `d` is optional, and
+/// `--older-than=<N>d` works too); `clean --all-but-active`. The two
+/// flags are mutually exclusive. Anything else is `Err(SESSIONS_USAGE)`.
+fn parse_sessions_args(arg: &str) -> Result<SessionsCmd, String> {
+    let usage = || SESSIONS_USAGE.to_string();
+    let mut parts = arg.split_whitespace();
+    match parts.next() {
+        None | Some("list") | Some("ls") => match parts.next() {
+            None => Ok(SessionsCmd::List),
+            Some(_) => Err(usage()),
+        },
+        Some("clean") => {
+            let mut mode = SessionsClean::Policy;
+            while let Some(flag) = parts.next() {
+                if mode != SessionsClean::Policy {
+                    return Err(usage());
+                }
+                let days = |v: Option<&str>| -> Result<u64, String> {
+                    let v = v.ok_or_else(usage)?;
+                    let v = v.strip_suffix('d').unwrap_or(v);
+                    v.parse::<u64>().map_err(|_| usage())
+                };
+                mode = match flag {
+                    "--all-but-active" => SessionsClean::AllButActive,
+                    "--older-than" => SessionsClean::OlderThanDays(days(parts.next())?),
+                    f => match f.strip_prefix("--older-than=") {
+                        Some(v) => SessionsClean::OlderThanDays(days(Some(v))?),
+                        None => return Err(usage()),
+                    },
+                };
+            }
+            Ok(SessionsCmd::Clean(mode))
+        }
+        _ => Err(usage()),
+    }
+}
+
 /// What `/agents continue <agent>` says when no message is given.
 const CONTINUE_DEFAULT: &str = "Continue from where you stopped: finish the remaining work of your task, then write your report.";
 
@@ -3217,6 +3306,11 @@ fn dispatch_slash(cmd: SlashCmd, arg: String) -> KeyAction {
                 KeyAction::ApplyName(arg)
             }
         }
+        SlashCmd::Sessions => match parse_sessions_args(&arg) {
+            Ok(SessionsCmd::List) => KeyAction::ListSessions,
+            Ok(SessionsCmd::Clean(mode)) => KeyAction::CleanSessions(mode),
+            Err(msg) => KeyAction::SessionsUsage(msg),
+        },
         SlashCmd::Agents => match parse_agents_args(&arg) {
             Ok(AgentsCmd::Clean(mode)) => KeyAction::CleanAgents(mode),
             Ok(AgentsCmd::Stop(target)) => KeyAction::StopAgents(target),
@@ -4752,6 +4846,94 @@ async fn handle_action(
                     )?;
                 }
             }
+        }
+        KeyAction::ListSessions | KeyAction::CleanSessions(_) => {
+            let Some(dir) = session::sessions_dir() else {
+                insert_line(
+                    term,
+                    Line::from(vec![Span::styled(
+                        "[/sessions: no home directory]",
+                        Style::default().fg(Color::Red),
+                    )]),
+                )?;
+                return Ok(());
+            };
+            // The agent is out of its slot while `/compact` runs; the
+            // app's session id still names the file in use then.
+            let current = {
+                let g = agent_slot.lock().await;
+                g.as_ref().map(|a| a.session_path.clone())
+            }
+            .or_else(|| {
+                (!app.session_id.is_empty()).then(|| dir.join(format!("{}.jsonl", app.session_id)))
+            });
+            let cfg = crate::config::load_config(&app.cwd)
+                .unwrap_or_default()
+                .session_config();
+            let home = crate::paths::home_dir();
+            let clean = match &action {
+                KeyAction::CleanSessions(m) => Some(*m),
+                _ => None,
+            };
+            // Listing reads one line per file and cleaning deletes;
+            // both stay off the event-loop task like `/agents clean`.
+            let result = tokio::task::spawn_blocking(move || -> std::io::Result<Vec<String>> {
+                use crate::session_gc as gc;
+                let now = std::time::SystemTime::now();
+                match clean {
+                    None => {
+                        let files = gc::list_at(&dir, current.as_deref(), now)?;
+                        Ok(gc::format_list(&files, now, home.as_deref(), cfg))
+                    }
+                    Some(m) => {
+                        let mode = match m {
+                            SessionsClean::Policy => gc::CleanMode::Policy(cfg),
+                            SessionsClean::OlderThanDays(d) => gc::CleanMode::OlderThanDays(d),
+                            SessionsClean::AllButActive => gc::CleanMode::AllButActive,
+                        };
+                        let report = gc::prune_at(&dir, mode, current.as_deref(), now)?;
+                        let mut lines = gc::format_report(&report, home.as_deref());
+                        lines.extend(report.errors.iter().map(|e| format!("  failed: {e}")));
+                        Ok(lines)
+                    }
+                }
+            })
+            .await
+            .unwrap_or_else(|e| Err(std::io::Error::other(format!("task panicked: {e}"))));
+            match result {
+                Ok(lines) => {
+                    let n = lines.len();
+                    for (i, l) in lines.into_iter().enumerate() {
+                        // The last line is the total / summary.
+                        let style = if i + 1 == n {
+                            Style::default().fg(Color::Indexed(108))
+                        } else {
+                            Style::default().fg(Color::DarkGray)
+                        };
+                        insert_line(term, Line::from(vec![Span::styled(l, style)]))?;
+                    }
+                }
+                Err(e) => {
+                    insert_line(
+                        term,
+                        Line::from(vec![Span::styled(
+                            format!("[/sessions failed: {e}]"),
+                            Style::default().fg(Color::Red),
+                        )]),
+                    )?;
+                }
+            }
+        }
+        KeyAction::SessionsUsage(msg) => {
+            insert_line(
+                term,
+                Line::from(vec![Span::styled(
+                    msg,
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                )]),
+            )?;
         }
         KeyAction::CleanAgents(mode) => {
             let root = crate::paths::project_agents_dir(&app.cwd);
@@ -12128,6 +12310,82 @@ mod tests {
     }
 
     #[test]
+    fn parse_sessions_args_accepts_the_documented_forms() {
+        use SessionsClean::*;
+        for (arg, want) in [
+            ("", SessionsCmd::List),
+            ("list", SessionsCmd::List),
+            ("  list  ", SessionsCmd::List),
+            ("clean", SessionsCmd::Clean(Policy)),
+            ("clean --older-than 7d", SessionsCmd::Clean(OlderThanDays(7))),
+            ("clean --older-than 7", SessionsCmd::Clean(OlderThanDays(7))),
+            ("clean --older-than=14d", SessionsCmd::Clean(OlderThanDays(14))),
+            ("clean --older-than 0d", SessionsCmd::Clean(OlderThanDays(0))),
+            ("clean --all-but-active", SessionsCmd::Clean(AllButActive)),
+        ] {
+            assert_eq!(parse_sessions_args(arg), Ok(want), "{arg:?}");
+        }
+    }
+
+    #[test]
+    fn parse_sessions_args_rejects_anything_else() {
+        for arg in [
+            "bogus",
+            "list extra",
+            "clean --older-than",
+            "clean --older-than xd",
+            "clean --older-than -3d",
+            "clean --older-than 7w",
+            "clean --keep 3",
+            "clean --all-but-active --older-than 3d",
+            "clean --older-than 3d --older-than 4d",
+            "clean junk",
+        ] {
+            assert_eq!(parse_sessions_args(arg), Err(SESSIONS_USAGE.to_string()), "{arg:?}");
+        }
+    }
+
+    #[test]
+    fn dispatch_sessions_yields_list_clean_and_usage() {
+        assert!(matches!(dispatch_slash(SlashCmd::Sessions, String::new()), KeyAction::ListSessions));
+        assert!(matches!(
+            dispatch_slash(SlashCmd::Sessions, "clean --older-than 3d".into()),
+            KeyAction::CleanSessions(SessionsClean::OlderThanDays(3))
+        ));
+        assert!(matches!(
+            dispatch_slash(SlashCmd::Sessions, "clean".into()),
+            KeyAction::CleanSessions(SessionsClean::Policy)
+        ));
+        match dispatch_slash(SlashCmd::Sessions, "nope".into()) {
+            KeyAction::SessionsUsage(msg) => assert!(msg.contains("Usage: /sessions")),
+            other => panic!("expected SessionsUsage, got {other:?}"),
+        }
+    }
+
+    /// `/sessions` sits next to `/session` and `/resume`: typing each
+    /// in full must run that command and not one of its neighbours.
+    #[test]
+    fn sessions_session_and_resume_do_not_shadow_each_other() {
+        assert!(slash_items().iter().any(|i| i.label == "/sessions"));
+        let mut app = mkapp();
+        assert!(known_command_names(&app).iter().any(|n| n == "sessions"));
+        for (text, check) in [
+            ("/sessions", (|a: &KeyAction| matches!(a, KeyAction::ListSessions)) as fn(&KeyAction) -> bool),
+            ("/sessions list", |a| matches!(a, KeyAction::ListSessions)),
+            ("/sessions clean --all-but-active", |a| {
+                matches!(a, KeyAction::CleanSessions(SessionsClean::AllButActive))
+            }),
+            ("/session", |a| matches!(a, KeyAction::ShowSessionInfo)),
+            ("/resume", |a| matches!(a, KeyAction::OpenResumePicker)),
+        ] {
+            app = mkapp();
+            seed_input(&mut app, text);
+            let got = interpret_key(&mut app, KeyEvent::from(KeyCode::Enter));
+            assert!(check(&got), "{text:?} dispatched {got:?}");
+        }
+    }
+
+    #[test]
     fn agents_in_palette() {
         assert!(slash_items().iter().any(|i| i.label == "/agents"));
     }
@@ -12208,6 +12466,9 @@ mod tests {
             "/agents",
             "/mcp",
             "/tools",
+            "/session",
+            "/sessions",
+            "/resume",
         ] {
             let mut app = mkapp();
             seed_input(&mut app, cmd);

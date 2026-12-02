@@ -186,6 +186,17 @@ pub async fn run_print_mode(
         let _ = session::set_active_session(&cwd, &session_path);
     }
 
+    // Session retention, best-effort, now that this run's session file
+    // is known (and registered in `active`, so it is protected twice).
+    // Skipped for ephemeral runs (their file is in the temp dir) and for
+    // agent children (`--session-file`): the parent TUI or `-p` run
+    // already pruned at its own startup, and a fan-out of children
+    // should not each rescan the directory.
+    if !no_session && session_file.is_none() {
+        let cfg = crate::config::load_config(&cwd).unwrap_or_default().session_config();
+        let _ = crate::session_gc::startup_prune(cfg, Some(&session_path));
+    }
+
     // Build the agent.
     let provider = crate::provider::build(
         api_kind,

@@ -197,6 +197,37 @@ nanopi --fork <id>
 | `--system-prompt <文本\|路径>` | — | 替换内置 system prompt |
 | `--append-system-prompt <文本\|路径>` | — | 追加到 system prompt 末尾（可重复） |
 
+## 会话文件（`/sessions`）
+
+每个会话是 `~/.nanopi/sessions/`（或 `$NANOPI_HOME/sessions/`）下的一个 JSONL
+文件。文件只追加不改写：压缩只追加摘要，不会改写之前的内容。不带参数的 `nanopi`
+还会恢复当前目录的上一个会话，所以如果不清理，文件会无限增长。
+
+启动时（TUI 和 `-p` 都会），在确定本次使用的会话后，nanopi 会尽力清理一次。
+清理出错不会影响启动。
+
+1. 超过 `keep_days` 天未修改的会话会被删除（默认 **30**）。
+2. 如果目录总大小仍超过 `max_total_mb` MiB（默认 **500**），从最旧的开始删，直到低于上限。
+
+以下会话永远不会被删：正在使用的会话、每个项目的上一个会话（`nanopi` 会恢复的那个）、
+用 `/name` 命名过的会话，以及最近一小时内修改过的文件（可能有另一个 nanopi 正在写）。
+只处理 `<id>.jsonl` 普通文件，符号链接和其他文件一律不碰。年龄按文件 mtime 计算：
+每一轮对话都会追加写入，所以天天恢复的会话不会被当成旧会话。
+
+```toml
+[session]
+keep_days = 30       # 0 关闭按天数清理
+max_total_mb = 500   # 0 关闭总大小上限
+```
+
+TUI 中：
+
+- `/sessions`（或 `/sessions list`）列出本机全部会话，最新的在前。每行显示短 id、
+  大小、多久前修改、受保护标记（`current` / `active` / `named` / `recent`）、项目目录和名称，
+  最后一行是合计。
+- `/sessions clean` 立即按配置的策略清理。`--older-than <N>d` 删除 N 天未动的未保护会话，
+  `--all-but-active` 删除所有未保护会话。会列出删掉的会话和释放的空间。
+
 ## 模型表（`~/.nanopi/models.json`）
 
 nanopi 需要知道模型的 **context window**，用途有两个：状态栏的用量进度条，

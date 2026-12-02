@@ -116,6 +116,7 @@ pub const RESERVED_COMMAND_NAMES: &[&str] = &[
     "resume",
     "fork",
     "session",
+    "sessions",
     "name",
     "copy",
     "export",
