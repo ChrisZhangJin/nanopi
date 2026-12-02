@@ -9466,8 +9466,10 @@ fn footer_effort(app: &App) -> Option<String> {
     if let Some(vendor) = vendor.filter(|v| (!native || v.id() != "anthropic") && v.supports_thinking(&app.model)) {
         if native {
             fields.as_object_mut()?.remove("thinking");
+            vendor.write_anthropic_thinking(&mut fields, level, &app.model);
+        } else {
+            vendor.write_thinking(&mut fields, level, &app.model);
         }
-        vendor.write_thinking(&mut fields, level, &app.model);
     }
     if let Some(effort) = fields["output_config"]["effort"].as_str().or(fields["reasoning_effort"].as_str()) {
         Some(format!("effort:{effort}"))
@@ -13582,6 +13584,19 @@ mod tests {
         assert_eq!(footer_effort(&app).as_deref(), Some("effort:high"));
         switch(&mut app, "gpt-4o");
         assert_eq!(footer_effort(&app), None);
+        app.api_kind = None;
+        let minimax_base = "https://api.minimaxi.com/anthropic";
+        let switch_minimax = |app: &mut App, model: &str| {
+            app.model = model.into();
+            app.set_footer_vendor(
+                crate::vendor::pick_vendor(None, Some(minimax_base), model),
+                minimax_base,
+            );
+        };
+        switch_minimax(&mut app, "MiniMax-M3.1-Flash");
+        assert_eq!(footer_effort(&app).as_deref(), Some("effort:xhigh"));
+        switch_minimax(&mut app, "MiniMax-M3");
+        assert_eq!(footer_effort(&app), None); // M3 has no depth control.
         app.api_kind = Some(crate::provider::ApiKind::Anthropic);
         switch(&mut app, "gpt-5");
         // This adapter writes the vendor's explicit reasoning_effort even

@@ -27,13 +27,15 @@ use crate::provider::sse::SseStream;
 /// Provider identifier constant.
 pub const ANTHROPIC_ID: &str = "anthropic";
 
+const DEFAULT_MAX_TOKENS: u32 = 4096;
+
 /// The Anthropic provider.
 pub struct AnthropicProvider {
     pub base_url: String,
     pub api_key: String,
     pub model: String,
     pub client: reqwest::Client,
-    /// v0.9.3: optional vendor for thinking-block emission. If `None`,
+    /// Optional vendor for request caps and thinking-block emission. If `None`,
     /// falls back to the legacy in-`build_request` thinking logic.
     pub vendor: Option<Box<dyn crate::vendor::Vendor>>,
 }
@@ -60,10 +62,39 @@ impl AnthropicProvider {
         self
     }
 
-    /// v0.9.3: attach a vendor for thinking-block emission.
+    /// Attach a vendor for request caps and thinking-block emission.
     pub fn with_vendor(mut self, vendor: Box<dyn crate::vendor::Vendor>) -> Self {
         self.vendor = Some(vendor);
         self
+    }
+
+    /// Final JSON sent to the Messages endpoint.
+    fn request_body(&self, ctx: &Context) -> Value {
+        let mut body = build_request(ctx, &self.model);
+        let Some(vendor) = self.vendor.as_deref() else {
+            return body;
+        };
+        let vendor_max_tokens = vendor.anthropic_max_tokens(&self.model);
+        if let Some(max_tokens) = vendor_max_tokens {
+            body["max_tokens"] = serde_json::json!(max_tokens);
+        }
+        // Vendors that handle thinking differently must not inherit the
+        // Claude thinking budget. Use the vendor cap (or legacy default)
+        // unless the vendor supplies its own cap in the thinking override.
+        if let Some(level) = ctx.thinking {
+            if vendor.id() != "anthropic" && vendor.supports_thinking(&self.model) {
+                if let Some(m) = body.as_object_mut() {
+                    m.remove("thinking");
+                    m.remove("max_tokens");
+                }
+                vendor.write_anthropic_thinking(&mut body, level, &self.model);
+                if body.get("max_tokens").is_none() {
+                    body["max_tokens"] =
+                        serde_json::json!(vendor_max_tokens.unwrap_or(DEFAULT_MAX_TOKENS));
+                }
+            }
+        }
+        body
     }
 }
 
@@ -214,7 +245,7 @@ pub fn build_request<'a>(ctx: &'a Context, model: &'a str) -> serde_json::Value 
     let mut body = json!({
         "model": model,
         "messages": messages,
-        "max_tokens": 4096,
+        "max_tokens": DEFAULT_MAX_TOKENS,
         "stream": true,
     });
     if let Some(sys) = &ctx.system {
@@ -367,24 +398,7 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
         use futures_util::StreamExt;
 
         let url = format!("{}/v1/messages", self.base_url.trim_end_matches('/'));
-        let mut body = build_request(ctx, &self.model);
-        // v0.9.3: if a vendor is attached and it wants to emit thinking
-        // differently (e.g. Minimax skips the max_tokens bump), let it
-        // overwrite the block built by `build_request`.
-        if let (Some(vendor), Some(level)) = (self.vendor.as_deref(), ctx.thinking) {
-            if vendor.id() != "anthropic" && vendor.supports_thinking(&self.model) {
-                body.as_object_mut().map(|m| {
-                    m.remove("thinking");
-                    m.remove("max_tokens");
-                });
-                vendor.write_thinking(&mut body, level, &self.model);
-                // Some transports still need max_tokens; keep the
-                // default 4096 unless the vendor already added one.
-                if body.get("max_tokens").is_none() {
-                    body["max_tokens"] = serde_json::json!(4096);
-                }
-            }
-        }
+        let body = self.request_body(ctx);
 
         // ── Retry envelope: mirrors openai.rs. Covers the HTTP open
         // (429 / 5xx / transient network / 60s send-timeout on hung
@@ -824,6 +838,97 @@ mod tests {
         assert_eq!(v["stream"], true);
         assert!(v["messages"].as_array().unwrap().len() == 1);
         assert_eq!(v["tools"][0]["name"], "bash");
+    }
+
+    #[test]
+    fn xiaomi_flash_wire_cap_survives_thinking_override() {
+        use crate::agent::thinking::ThinkingLevel;
+
+        let base = "https://token-plan-cn.xiaomimimo.com/anthropic";
+        let model = "mimo-v2.6-flash";
+        let vendor = crate::vendor::pick_vendor(None, Some(base), model);
+        assert_eq!(vendor.transport_for(base), crate::provider::ApiKind::Anthropic);
+        let provider = AnthropicProvider::new(base, "unused", model).with_vendor(vendor);
+        let mut ctx = Context::default();
+        ctx.push_user_text("hi");
+
+        let body = provider.request_body(&ctx);
+        assert_eq!(body["max_tokens"], 32_768);
+        assert!(body.get("reasoning_effort").is_none());
+        assert!(body.get("thinking").is_none());
+
+        ctx.thinking = Some(ThinkingLevel::High);
+        let body = provider.request_body(&ctx);
+        assert_eq!(body["max_tokens"], 32_768);
+        assert_eq!(body["reasoning_effort"], "high");
+        assert!(body.get("thinking").is_none());
+    }
+
+    #[test]
+    fn anthropic_wire_caps_keep_other_vendors_and_models_unchanged() {
+        use crate::agent::thinking::ThinkingLevel;
+        use crate::vendor::{AnthropicVendor, MinimaxVendor, XiaomiVendor};
+
+        let mut ctx = Context::default();
+        let anthropic = |model| {
+            AnthropicProvider::new("http://x", "unused", model)
+                .with_vendor(Box::new(AnthropicVendor))
+        };
+        let claude_budget = anthropic("claude-opus-4-5");
+        let claude_adaptive = anthropic("claude-opus-4-7");
+        let other_mimo = AnthropicProvider::new("http://x", "unused", "mimo-v2.5-pro")
+            .with_vendor(Box::new(XiaomiVendor));
+        let no_vendor = AnthropicProvider::new("http://x", "unused", "mimo-v2.6-flash");
+        assert_eq!(claude_budget.request_body(&ctx)["max_tokens"], 4096);
+        assert_eq!(claude_adaptive.request_body(&ctx)["max_tokens"], 64_000);
+        assert_eq!(other_mimo.request_body(&ctx)["max_tokens"], 4096);
+        assert_eq!(no_vendor.request_body(&ctx)["max_tokens"], 4096);
+
+        ctx.thinking = Some(ThinkingLevel::Medium);
+        let body = claude_budget.request_body(&ctx);
+        assert_eq!(body["thinking"]["budget_tokens"], 8192);
+        assert_eq!(body["max_tokens"], 8192 + 4096);
+        let body = claude_adaptive.request_body(&ctx);
+        assert_eq!(body["thinking"]["type"], "adaptive");
+        assert_eq!(body["max_tokens"], 64_000);
+        assert_eq!(other_mimo.request_body(&ctx)["max_tokens"], 4096);
+
+        let minimax = AnthropicProvider::new("http://x", "unused", "MiniMax-M2.7")
+            .with_vendor(Box::new(MinimaxVendor));
+        let body = minimax.request_body(&ctx);
+        assert_eq!(body["thinking"]["budget_tokens"], 8192);
+        assert_eq!(body["max_tokens"], 4096);
+    }
+
+    #[test]
+    fn minimax_m3_wire_uses_model_specific_adaptive_controls_and_cap() {
+        use crate::agent::thinking::ThinkingLevel;
+
+        let base = "https://api.minimaxi.com/anthropic";
+        let m3 = "MiniMax-M3";
+        let flash = "minimax-m3.1-flash";
+        for model in [m3, flash] {
+            let vendor = crate::vendor::pick_vendor(None, Some(base), model);
+            assert_eq!(vendor.transport_for(base), crate::provider::ApiKind::Anthropic);
+            let provider = AnthropicProvider::new(base, "unused", model).with_vendor(vendor);
+            let mut ctx = Context::default();
+            let body = provider.request_body(&ctx);
+            assert_eq!(body["max_tokens"], 32_768);
+            assert!(body.get("thinking").is_none());
+            assert!(body.get("output_config").is_none());
+
+            for (level, effort) in [(ThinkingLevel::Medium, "medium"), (ThinkingLevel::Xhigh, "xhigh")] {
+                ctx.thinking = Some(level);
+                let body = provider.request_body(&ctx);
+                assert_eq!(body["max_tokens"], 32_768);
+                assert_eq!(body["thinking"], json!({"type": "adaptive"}));
+                if model == flash {
+                    assert_eq!(body["output_config"], json!({"effort": effort}));
+                } else {
+                    assert!(body.get("output_config").is_none());
+                }
+            }
+        }
     }
 
     #[test]

@@ -76,7 +76,13 @@ pub trait Vendor: Send + Sync + std::fmt::Debug {
         }
     }
     fn default_base_url(&self) -> Option<&'static str> { None }
+    /// Model-specific request cap for the Anthropic Messages transport.
+    fn anthropic_max_tokens(&self, _model: &str) -> Option<u32> { None }
     fn supports_thinking(&self, _model: &str) -> bool { false }
+    /// Override thinking for the Anthropic Messages transport when its fields differ.
+    fn write_anthropic_thinking(&self, body: &mut Value, level: ThinkingLevel, model: &str) {
+        self.write_thinking(body, level, model);
+    }
     fn write_thinking(&self, body: &mut Value, level: ThinkingLevel, _model: &str) {
         body["reasoning_effort"] = json!(openai_effort_string(level));
     }

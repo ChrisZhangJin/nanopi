@@ -1,4 +1,4 @@
-//! Minimax vendor — Anthropic transport, no max_tokens bump.
+//! MiniMax vendor — dual transport with model-specific Messages controls.
 
 use super::Vendor;
 use crate::agent::thinking::ThinkingLevel;
@@ -24,6 +24,25 @@ impl Vendor for MinimaxVendor {
     /// `pick_vendor` sniffs on the substring "minimax".
     fn default_base_url(&self) -> Option<&'static str> {
         Some("https://api.minimaxi.com/anthropic")
+    }
+    fn anthropic_max_tokens(&self, model: &str) -> Option<u32> {
+        // The Messages spec recommends 128K and accepts up to 512K for
+        // these two models. Use 32K to give thinking and output room
+        // without adopting the much larger service recommendation.
+        // https://platform.minimax.io/docs/api-reference/text-chat-anthropic
+        (model.eq_ignore_ascii_case("MiniMax-M3") || model.eq_ignore_ascii_case("MiniMax-M3.1-Flash"))
+            .then_some(32_768)
+    }
+    fn write_anthropic_thinking(&self, body: &mut Value, level: ThinkingLevel, model: &str) {
+        if self.anthropic_max_tokens(model).is_some() {
+            body["thinking"] = json!({"type": "adaptive"});
+            // M3 only has an on/off control; Flash also accepts depth.
+            if model.eq_ignore_ascii_case("MiniMax-M3.1-Flash") {
+                body["output_config"] = json!({"effort": level.effort()});
+            }
+        } else {
+            self.write_thinking(body, level, model);
+        }
     }
     fn supports_thinking(&self, model: &str) -> bool {
         let m = model.to_ascii_lowercase();
