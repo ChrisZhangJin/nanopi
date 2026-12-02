@@ -4,18 +4,18 @@
 //! `max_live` hard cap and the `max_concurrency` semaphore, and provides
 //! [`ChildGuard`], which SIGKILLs a child's whole process group on drop.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::archive;
-use crate::config::AgentConfig;
+use crate::config::{AgentConfig, BudgetSection};
 
 /// Lifecycle state of a tracked child.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,6 +90,29 @@ struct Background {
     token: CancellationToken,
 }
 
+#[derive(Clone, Copy, Default)]
+struct WorkerTokens {
+    input: u64,
+    output: u64,
+    cache_read: u64,
+    cache_write: u64,
+}
+
+impl WorkerTokens {
+    fn total(self) -> u64 {
+        self.input.saturating_add(self.output)
+    }
+}
+
+#[derive(Default)]
+struct WorkerLedger {
+    usage: BTreeMap<(String, String), WorkerTokens>,
+    down_until: HashMap<String, Instant>,
+    total: u64,
+}
+
+const AUTH_COOLDOWN: Duration = Duration::from_secs(600);
+
 /// Registry of all children spawned in this nanopi run.
 pub struct AgentRegistry {
     run_id: String,
@@ -98,6 +121,9 @@ pub struct AgentRegistry {
     routed_models: Mutex<HashMap<String, (String, String)>>,
     max_live: usize,
     semaphore: Arc<Semaphore>,
+    account_semaphores: Mutex<HashMap<String, Arc<Semaphore>>>,
+    frontier_semaphore: OnceLock<Arc<Semaphore>>,
+    worker_ledger: Mutex<WorkerLedger>,
     /// Background dispatches tracked by id (CTL-01). Kept out of
     /// `AgentEntry` so the entry stays `Clone`.
     background: Mutex<HashMap<String, Background>>,
@@ -182,6 +208,9 @@ impl AgentRegistry {
             routed_models: Mutex::new(HashMap::new()),
             max_live: cfg.max_live,
             semaphore: Arc::new(Semaphore::new(cfg.max_concurrency.max(1))),
+            account_semaphores: Mutex::new(HashMap::new()),
+            frontier_semaphore: OnceLock::new(),
+            worker_ledger: Mutex::new(WorkerLedger::default()),
             background: Mutex::new(HashMap::new()),
             reports: Mutex::new(Vec::new()),
             notify_sink: Mutex::new(None),
@@ -566,6 +595,95 @@ impl AgentRegistry {
             .expect("agent semaphore never closed")
     }
 
+    /// Acquire in one order throughout this run. Dropping a queued future
+    /// releases any earlier permits, and a retry releases all of them before
+    /// going through the queue again on its newly selected route.
+    pub(crate) async fn acquire_worker(
+        &self,
+        account: Option<(&str, usize)>,
+        frontier: Option<usize>,
+    ) -> Vec<OwnedSemaphorePermit> {
+        let mut permits = vec![self.acquire_run().await];
+        if let Some((id, limit)) = account {
+            let sem = self.account_semaphores.lock().unwrap_or_else(|e| e.into_inner())
+                .entry(id.to_owned())
+                .or_insert_with(|| Arc::new(Semaphore::new(limit.clamp(1, Semaphore::MAX_PERMITS))))
+                .clone();
+            permits.push(sem.acquire_owned().await.expect("agent semaphore never closed"));
+        }
+        if let Some(limit) = frontier {
+            let sem = self.frontier_semaphore.get_or_init(|| {
+                Arc::new(Semaphore::new(limit.clamp(1, Semaphore::MAX_PERMITS)))
+            });
+            permits.push(sem.clone().acquire_owned().await.expect("agent semaphore never closed"));
+        }
+        permits
+    }
+
+    fn worker_ledger(&self) -> std::sync::MutexGuard<'_, WorkerLedger> {
+        self.worker_ledger.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn record_worker_usage(&self, account: &str, model: &str, usage: &serde_json::Value) {
+        let count = |key: &str| usage[key].as_u64().unwrap_or(0);
+        let mut ledger = self.worker_ledger();
+        let input = count("input_tokens");
+        let output = count("output_tokens");
+        ledger.total = ledger.total.saturating_add(input).saturating_add(output);
+        let row = ledger.usage.entry((account.into(), model.into())).or_default();
+        row.input = row.input.saturating_add(input);
+        row.output = row.output.saturating_add(output);
+        row.cache_read = row.cache_read.saturating_add(count("cache_read_tokens"));
+        row.cache_write = row.cache_write.saturating_add(count("cache_write_tokens"));
+    }
+
+    pub(crate) fn trip_account(&self, account: &str) {
+        self.worker_ledger().down_until.insert(account.into(), Instant::now() + AUTH_COOLDOWN);
+    }
+
+    pub(crate) fn account_down(&self, account: &str) -> bool {
+        self.worker_ledger().down_until.get(account).is_some_and(|until| *until > Instant::now())
+    }
+
+    pub(crate) fn remaining_tokens(&self, budget: &BudgetSection, account: &str, model: &str) -> Option<u64> {
+        let ledger = self.worker_ledger();
+        let key = crate::worker_routing::model_label(account, model);
+        let model_remaining = budget.per_model_tokens.as_ref().and_then(|caps| caps.get(&key))
+            .map(|cap| cap.saturating_sub(ledger.usage.get(&(account.into(), model.into())).copied().unwrap_or_default().total()));
+        let run_remaining = budget.max_tokens_per_run.map(|cap| cap.saturating_sub(ledger.total));
+        model_remaining.into_iter().chain(run_remaining).min()
+    }
+
+    pub(crate) fn worker_usage_lines(&self, budget: &BudgetSection) -> Vec<String> {
+        let ledger = self.worker_ledger();
+        let mut lines = vec![format!("Worker usage: {} tokens (input incl. cache + output); run budget remaining: {}",
+            ledger.total, budget.max_tokens_per_run.map_or_else(|| "unlimited".into(), |cap| cap.saturating_sub(ledger.total).to_string()))];
+        let mut totals = BTreeMap::new();
+        let mut model_totals = BTreeMap::new();
+        for ((account, model), row) in &ledger.usage {
+            let sum = totals.entry(account).or_insert_with(WorkerTokens::default);
+            sum.input = sum.input.saturating_add(row.input);
+            sum.output = sum.output.saturating_add(row.output);
+            sum.cache_read = sum.cache_read.saturating_add(row.cache_read);
+            sum.cache_write = sum.cache_write.saturating_add(row.cache_write);
+            model_totals.insert(crate::worker_routing::model_label(account, model), row.total());
+        }
+        let describe = |row: &WorkerTokens| format!("input {} / output {} / cache read {} / cache write {}",
+            row.input, row.output, row.cache_read, row.cache_write);
+        for (account, row) in totals {
+            lines.push(format!("{account}: {}", describe(&row)));
+            for ((_, model), row) in ledger.usage.range((account.clone(), String::new())..).take_while(|((a, _), _)| a == account) {
+                lines.push(format!("  {model}: {}", describe(row)));
+            }
+        }
+        if let Some(caps) = &budget.per_model_tokens {
+            for (id, cap) in caps {
+                lines.push(format!("{id}: model budget remaining {}", cap.saturating_sub(model_totals.get(id).copied().unwrap_or(0))));
+            }
+        }
+        lines
+    }
+
     pub(crate) fn record_route(&self, id: &str, route: crate::worker_routing::RouteRecord, routed: bool) {
         if routed {
             if let (Some(account), Some(model)) = (&route.account, &route.model) {
@@ -577,6 +695,16 @@ impl AgentRegistry {
 
     pub(crate) fn routed_model(&self, id: &str) -> Option<(String, String)> {
         self.routed_models.lock().unwrap_or_else(|e| e.into_inner()).get(id).cloned()
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn clear_pid(&self, id: &str) {
+        if let Some(e) = self.lock().iter_mut().find(|e| e.id == id) {
+            e.pid = None;
+        }
     }
 
     pub fn set_pid(&self, id: &str, pid: u32) {
@@ -824,6 +952,28 @@ mod tests {
             .unwrap();
         assert!(index.contains(&id));
         assert!(index.contains("done"));
+    }
+
+    #[tokio::test]
+    async fn m4_account_and_frontier_permits_queue_and_release() {
+        let reg = AgentRegistry::new(&cfg(8, 4));
+        let p1 = reg.acquire_worker(Some(("a", 1)), Some(1)).await;
+        let acquire = |account, frontier| tokio::time::timeout(Duration::from_millis(25), reg.acquire_worker(Some((account, 1)), frontier));
+        assert!(acquire("a", None).await.is_err(), "same account must queue");
+        assert!(acquire("b", Some(1)).await.is_err(), "other frontier must queue");
+        assert!(acquire("b", None).await.is_ok(), "non-frontier on another account is free");
+        drop(p1);
+        assert!(acquire("a", Some(1)).await.is_ok());
+    }
+
+    #[test]
+    fn m4_account_breaker_expires_and_is_per_registry() {
+        let reg = AgentRegistry::new(&cfg(8, 4));
+        reg.trip_account("a");
+        assert!(reg.account_down("a") && !reg.account_down("b"));
+        assert!(!AgentRegistry::new(&cfg(8, 4)).account_down("a"));
+        reg.worker_ledger().down_until.insert("a".into(), Instant::now());
+        assert!(!reg.account_down("a"));
     }
 
     #[tokio::test]

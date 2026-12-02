@@ -316,6 +316,8 @@ struct WireContentBlock {
 struct WireMessage {
     #[serde(default)]
     id: Option<String>,
+    #[serde(default)]
+    usage: Option<WireUsage>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -433,7 +435,7 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
                     Ok(res) => res,
                     Err(_elapsed) => {
                         if attempt >= retry.max_attempts {
-                            return Err("send timeout: no response headers after 60s".into());
+                            return Err("provider transport failed: send timeout: no response headers after 60s".into());
                         }
                         let delay = compute_delay(attempt, &retry, None, rand01());
                         crate::note!(
@@ -482,7 +484,8 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
                     let msg = super::redact_diagnostic(&e.to_string(), &self.api_key, &self.base_url);
                     let retryable = is_retryable_message(&msg);
                     if attempt >= retry.max_attempts || !retryable {
-                        return Err(msg);
+                        return Err(if e.is_builder() { format!("invalid provider request: {msg}") }
+                            else { format!("provider transport failed: {msg}") });
                     }
                     let delay = compute_delay(attempt, &retry, None, rand01());
                     crate::note!(
@@ -530,7 +533,10 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
                             attempt += 1;
                             continue 'retry;
                         }
-                        return Err(msg);
+                        return Err(match e {
+                            crate::provider::sse::SseError::Stream(_) => format!("provider transport failed: {msg}"),
+                            _ => msg,
+                        });
                     }
                 };
                 let chunk: WireEvent = match serde_json::from_str(&ev.data) {
@@ -590,6 +596,14 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
             if !started {
                 if let Some(msg) = chunk.message {
                     started = true;
+                    if let Some(u) = msg.usage {
+                        usage_local = Usage {
+                            input_tokens: u.input_tokens.saturating_add(u.cache_read_input_tokens).saturating_add(u.cache_creation_input_tokens),
+                            output_tokens: u.output_tokens,
+                            cache_read_tokens: u.cache_read_input_tokens,
+                            cache_write_tokens: u.cache_creation_input_tokens,
+                        };
+                    }
                     let id = msg.id.unwrap_or_else(|| "msg".into());
                     let _ = tx.send(AgentEvent::Start { message_id: id }).await;
                 } else {
@@ -688,12 +702,14 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
                                 _ => FinishReason::Unknown,
                             };
                             if let Some(u) = chunk.usage {
-                                usage_local = Usage {
-                                    input_tokens: u.input_tokens,
-                                    output_tokens: u.output_tokens,
-                                    cache_read_tokens: u.cache_read_input_tokens,
-                                    cache_write_tokens: u.cache_creation_input_tokens,
-                                };
+                                // Anthropic usually supplies input/cache at message_start and
+                                // cumulative output at message_delta. Some gateways send it all here.
+                                usage_local.cache_read_tokens = usage_local.cache_read_tokens.max(u.cache_read_input_tokens);
+                                usage_local.cache_write_tokens = usage_local.cache_write_tokens.max(u.cache_creation_input_tokens);
+                                usage_local.input_tokens = usage_local.input_tokens.max(u.input_tokens
+                                    .saturating_add(usage_local.cache_read_tokens)
+                                    .saturating_add(usage_local.cache_write_tokens));
+                                usage_local.output_tokens = usage_local.output_tokens.max(u.output_tokens);
                             }
                             let _ = tx
                                 .send(AgentEvent::Done {

@@ -645,8 +645,8 @@ base_url = "https://api.openai.com/v1"
 #
 # The TUI can set up cross-account worker routing on entering orchestrator
 # mode. No [workers] keeps the existing single-endpoint behavior.
-# Thinking configuration here, fallback, budget enforcement, auto-worktree
-# and verification are reserved for later releases.
+# Fallback and token budgets apply to routed workers. Thinking configuration
+# here, auto-worktree and verification are reserved for later releases.
 # These sections belong to the global profile. The only allowed project
 # override is [workers] pool: a second whitelist intersected with the
 # global pool; an empty pool allows none. account/* offers annotated models
@@ -670,8 +670,9 @@ base_url = "https://api.openai.com/v1"
 #
 # [budget]
 # max_tokens_per_run = 5_000_000
-# max_frontier_parallel = 2
-# per_model_tokens = { "anthropic/claude-opus-4-7" = 1_500_000 }
+# max_frontier_parallel = 2               # frontier workers queue; they do not downgrade
+# per_model_tokens = { "anthropic/claude-opus-4-7" = 1_500_000 }  # input+output tokens
+# Optional account limits belong in accounts.toml: [accounts.<id>] max_concurrency = 2
 #
 # [verify]
 # command = "cargo test -q"

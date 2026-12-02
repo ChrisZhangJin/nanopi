@@ -29,6 +29,10 @@ pub enum OutputFormat {
 pub struct JsonEnvelope {
     pub session_id: String,
     pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_kind: Option<crate::provider::ErrorKind>,
     pub finish_reason: String,
     pub duration_ms: u64,
     pub usage: Value,
@@ -53,6 +57,7 @@ pub struct JsonEnvelope {
 /// Child-side (`agent` process) options for print mode.
 #[derive(Debug, Clone, Default)]
 pub struct ChildOptions {
+    pub account: Option<String>,
     /// `--session-file`: exact transcript path; never the active session.
     pub session_file: Option<PathBuf>,
     /// `--max-turns`.
@@ -433,6 +438,8 @@ pub async fn run_print_mode(
                     let envelope = JsonEnvelope {
                         session_id: header.id.clone(),
                         model: model.to_string(),
+                        account: child.account.clone(),
+                        error_kind: Some(crate::provider::ErrorKind::Other),
                         finish_reason: "error".into(),
                         duration_ms: started.elapsed().as_millis() as u64,
                         usage: json!({}),
@@ -672,6 +679,7 @@ pub async fn run_print_mode(
                 answer,
                 turns,
                 tokens,
+                agent.usage_total,
                 files_changed,
                 interrupted,
                 extra_reports_appendix,
@@ -717,6 +725,7 @@ pub async fn run_print_mode(
         answer,
         turns,
         tokens,
+        usage,
         files_changed,
         interrupted,
         extra_reports_appendix,
@@ -800,6 +809,13 @@ pub async fn run_print_mode(
     // in both modes rather than bailing via `main`'s `?`, since the
     // report has already been written above and this is a clean,
     // expected exit path (D-07, Addendum 2), not a propagated error.
+    let error_kind = match &turn_result {
+        Err(crate::agent::loop_::AgentError::Provider(error)) if !interrupted => {
+            Some(crate::provider::ErrorKind::classify(error))
+        }
+        _ if interrupted || turn_result.is_err() => Some(crate::provider::ErrorKind::Other),
+        _ => None,
+    };
     let turn_error = match turn_result {
         Ok(_) if interrupted => Some("interrupted by ctrl-c while waiting for background agents".to_string()),
         Ok(_) => None,
@@ -831,9 +847,11 @@ pub async fn run_print_mode(
             let envelope = JsonEnvelope {
                 session_id: header.id.clone(),
                 model: model.to_string(),
-                finish_reason: "stop".into(),
+                account: child.account.clone(),
+                error_kind,
+                finish_reason: if turn_error.is_some() { "error" } else { "stop" }.into(),
                 duration_ms,
-                usage: json!({}),
+                usage: json!(usage),
                 // Read entries back BEFORE the ephemeral file is deleted.
                 messages: collect_messages(&session_path)?,
                 status: Some(status.to_string()),

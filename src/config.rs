@@ -792,7 +792,9 @@ pub(crate) fn project_worker_pool(cwd: &Path) -> Result<Option<WorkersSection>, 
 }
 
 fn check_account_placement(cfg: &Config, path: &Path, project: bool) -> Result<(), ConfigError> {
-    let error = if cfg.misplaced_accounts {
+    let error = if cfg.budget.as_ref().is_some_and(|b| b.max_frontier_parallel == Some(0)) {
+        Some("budget.max_frontier_parallel must be positive")
+    } else if cfg.misplaced_accounts {
         Some("account definitions belong in the global accounts.toml, not config.toml")
     } else if project && (cfg.orchestrator.is_some() || cfg.budget.is_some() || cfg.verify.is_some()
         || cfg.workers.as_ref().is_some_and(|w| w.default.is_some() || w.fallback.is_some()

@@ -940,6 +940,7 @@ async fn main() -> ExitCode {
             args.tools.clone(),
             args.no_session,
             print::ChildOptions {
+                account: Some(ep.account_id.clone()),
                 session_file: args.session_file.clone(),
                 max_turns: args.max_turns,
                 token_budget: args.token_budget,

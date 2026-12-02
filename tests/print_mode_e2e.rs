@@ -1026,6 +1026,35 @@ fn session_file_resume_appends_and_replays_history() {
 }
 
 #[test]
+fn json_envelope_reports_account_usage_and_provider_error_kind() {
+    let port = spawn_sse_server(vec![delta("content", "ok"), finish_with_usage("stop", 7, 3)]);
+    let dir = fresh_dir("envelope-usage", port);
+    let (status, v, stderr) = run_child(&dir, port, &["--account", "fixture", "go"], &[]);
+    assert!(status.success(), "{stderr}");
+    assert_eq!((v["account"].as_str(), v["usage"]["input_tokens"].as_u64(), v["usage"]["output_tokens"].as_u64()),
+        (Some("fixture"), Some(7), Some(3)), "{v}");
+    assert!(v.get("error_kind").is_none());
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().take(1) {
+            let mut stream = stream.unwrap();
+            let mut buf = [0; 4096];
+            let _ = stream.read(&mut buf);
+            let body = r#"{"error":{"message":"bad fixture credential"}}"#;
+            let _ = write!(stream, "HTTP/1.1 401 Unauthorized\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        }
+    });
+    let dir = fresh_dir("envelope-auth", port);
+    let (status, v, stderr) = run_child(&dir, port, &["--account", "fixture", "go"], &[]);
+    assert_eq!(status.code(), Some(1), "{stderr}");
+    assert_eq!((v["status"].as_str(), v["error_kind"].as_str(), v["finish_reason"].as_str()),
+        (Some("failed"), Some("auth"), Some("error")), "{v}");
+    assert!(!v.to_string().contains("not-a-real-key"));
+}
+
+#[test]
 fn limit_max_turns_reports_limit_reached() {
     let port = spawn_sse_server(vec![
         tool_call_delta(0, "c1", "ls", r#"{"path":"."}"#),

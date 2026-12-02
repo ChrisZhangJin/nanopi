@@ -1348,18 +1348,15 @@ impl Agent {
             let (cancelled, stream_result) = if let Some(ct) = cancel.as_ref() {
                 tokio::select! {
                     biased;
-                    _ = ct.cancelled() => (true, Ok(())),
-                    r = self.provider.stream_turn(&self.context, forward_tx) => {
-                        (false, r.map(|_| ()).map_err(|e| e))
-                    }
+                    _ = ct.cancelled() => (true, Ok(Usage::default())),
+                    r = self.provider.stream_turn(&self.context, forward_tx) => (false, r),
                 }
             } else {
                 (
                     false,
                     self.provider
                         .stream_turn(&self.context, forward_tx)
-                        .await
-                        .map(|_| ()),
+                        .await,
                 )
             };
 
@@ -1413,8 +1410,24 @@ impl Agent {
                 return Ok(final_text);
             }
 
-            if let Err(e) = stream_result {
-                return Err(AgentError::Provider(e.to_string()));
+            let final_usage = stream_result.map_err(AgentError::Provider)?;
+            // OpenAI may send usage in a separate chunk after finish_reason.
+            // Preserve usage from Done for adapters that only report it there.
+            let mut usage = final_usage;
+            if let Some((_, early)) = &done {
+                usage.input_tokens = usage.input_tokens.max(early.input_tokens);
+                usage.output_tokens = usage.output_tokens.max(early.output_tokens);
+                usage.cache_read_tokens = usage.cache_read_tokens.max(early.cache_read_tokens);
+                usage.cache_write_tokens = usage.cache_write_tokens.max(early.cache_write_tokens);
+            }
+            self.usage_total.input_tokens = self.usage_total.input_tokens.saturating_add(usage.input_tokens);
+            self.usage_total.output_tokens = self.usage_total.output_tokens.saturating_add(usage.output_tokens);
+            self.usage_total.cache_read_tokens = self.usage_total.cache_read_tokens.saturating_add(usage.cache_read_tokens);
+            self.usage_total.cache_write_tokens = self.usage_total.cache_write_tokens.saturating_add(usage.cache_write_tokens);
+            let call_tokens = u64::from(usage.input_tokens) + u64::from(usage.output_tokens);
+            turn_tokens = turn_tokens.saturating_add(call_tokens);
+            if run_scoped {
+                self.limits.run_tokens = self.limits.run_tokens.saturating_add(call_tokens);
             }
 
             // Normalize gateway-mangled tool names (e.g. `Bash_tool` → `bash`)
@@ -1503,7 +1516,7 @@ impl Agent {
                     });
             }
 
-            let Some((finish_reason, usage)) = done else {
+            let Some((finish_reason, _)) = done else {
                 // Stream ended without Done. If we accumulated ANY
                 // text or completed tool calls this iteration, treat
                 // that as an implicit Stop and return what we have.
@@ -1527,30 +1540,6 @@ impl Agent {
                 }
                 return Ok(final_text);
             };
-
-            // Accumulate tokens across every LLM iteration in the session.
-            self.usage_total.input_tokens = self
-                .usage_total
-                .input_tokens
-                .saturating_add(usage.input_tokens);
-            self.usage_total.output_tokens = self
-                .usage_total
-                .output_tokens
-                .saturating_add(usage.output_tokens);
-            self.usage_total.cache_read_tokens = self
-                .usage_total
-                .cache_read_tokens
-                .saturating_add(usage.cache_read_tokens);
-            self.usage_total.cache_write_tokens = self
-                .usage_total
-                .cache_write_tokens
-                .saturating_add(usage.cache_write_tokens);
-            let call_tokens = u64::from(usage.input_tokens)
-                .saturating_add(u64::from(usage.output_tokens));
-            turn_tokens = turn_tokens.saturating_add(call_tokens);
-            if run_scoped {
-                self.limits.run_tokens = self.limits.run_tokens.saturating_add(call_tokens);
-            }
 
             // Snapshot had_tool_calls before the match — `calls` is moved
             // inside the ToolCalls arm, so the TurnEnd hook below needs

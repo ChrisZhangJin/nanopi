@@ -21,7 +21,7 @@
 //! a group on cancel or timeout. Child faults are always in-band
 //! (`status: failed`), never `Err`.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -39,7 +39,8 @@ use crate::agent::brief::{render_brief_with_meta, render_report, BriefMeta, Brie
 use crate::agent::context::ToolSpec;
 use crate::account::ResolvedEndpoint;
 use crate::archive;
-use crate::worker_routing::{RouteRecord, WorkerRouting};
+use crate::worker_routing::{RouteRecord, WorkerModel, WorkerRouting};
+use crate::provider::ErrorKind;
 use crate::mode::print::JsonEnvelope;
 use crate::agent_registry::{self, AgentState, ChildGuard, AgentRegistry};
 use crate::tool::{ExecutionMode, Tool, ToolContext, ToolError, ToolOutput};
@@ -52,6 +53,8 @@ pub struct ChildLaunchSpec {
     pub parent: Option<ResolvedEndpoint>,
     pub routing: Option<Arc<WorkerRouting>>,
     pub account_key_envs: Vec<String>,
+    pub account_limits: BTreeMap<String, usize>,
+    pub budget: crate::config::BudgetSection,
     pub profile: Option<String>,
 }
 
@@ -74,6 +77,8 @@ impl ChildLaunchSpec {
     pub fn configure(&mut self, home: &Path, store: crate::account::AccountStore, cfg: &crate::config::Config, parent: ResolvedEndpoint) {
         self.profile = Some(crate::profile::current());
         self.account_key_envs = store.accounts().values().filter_map(|a| a.key_env.clone()).collect();
+        self.account_limits = store.accounts().iter().filter_map(|(id, a)| Some((id.clone(), a.max_concurrency?))).collect();
+        self.budget = cfg.budget.clone().unwrap_or_default();
         self.routing = WorkerRouting::new(home, store, cfg, &parent).map(Arc::new);
         self.parent = Some(parent);
     }
@@ -103,6 +108,11 @@ fn installed_launch_spec() -> Option<ChildLaunchSpec> {
 
 pub fn worker_routing() -> Option<Arc<WorkerRouting>> {
     LAUNCH_SPEC.read().unwrap_or_else(|e| e.into_inner()).as_ref()?.routing.clone()
+}
+
+pub(crate) fn worker_usage_lines() -> Vec<String> {
+    let budget = installed_launch_spec().map(|s| s.budget).unwrap_or_default();
+    agent_registry::global().map_or_else(|| vec!["No worker usage recorded for this run".into()], |reg| reg.worker_usage_lines(&budget))
 }
 
 /// The `agent` tool. Fields are overrides; unset ones resolve to the
@@ -1444,6 +1454,9 @@ pub(crate) struct PreparedRun {
     dir: PathBuf,
     command: Command,
     endpoint: Option<ResolvedEndpoint>,
+    policy: ChildLaunchSpec,
+    plan: Option<WorkerPlan>,
+    route_note: Option<String>,
     timeout: Duration,
     /// ISO-01: the worktree the child runs in, when isolation was
     /// requested and `git` was detected. `run_body` finishes it after
@@ -1613,6 +1626,136 @@ fn redact(text: &str, ep: &ResolvedEndpoint) -> String {
     crate::provider::redact_diagnostic(text, &ep.api_key, &ep.base_url)
 }
 
+#[derive(Clone)]
+struct WorkerPlan {
+    spec: ChildLaunchSpec,
+    program: ChildProgram,
+    cwd: PathBuf,
+    tools: Vec<String>,
+    needs: BriefNeeds,
+    fallbacks: Vec<WorkerModel>,
+}
+
+#[derive(Clone, Copy)]
+struct BriefNeeds {
+    vision: bool,
+    estimated_tokens: u64,
+}
+
+impl BriefNeeds {
+    fn new(task: &str, role: &str) -> Self {
+        // Briefs are text-only today. Recognize inline Markdown images and
+        // image data URIs; plain paths in prose don't imply an attachment.
+        Self {
+            vision: task.contains("](") && task.contains("![") || task.contains("data:image/"),
+            estimated_tokens: (task.len().saturating_add(role.len()) as u64).div_ceil(4),
+        }
+    }
+
+    fn check(self, m: &WorkerModel) -> Result<(), String> {
+        // An empty explicit list means the default worker toolset, not no tools.
+        if (self.vision && m.tags.vision == Some(false)) || m.tags.tools == Some(false) {
+            let capability = if self.vision && m.tags.vision == Some(false) { "vision" } else { "tools" };
+            return Err(format!("Worker model {} does not support required {capability}", m.id));
+        }
+        Ok(())
+    }
+
+    fn context_warning(self, m: &WorkerModel) -> Option<String> {
+        let ctx = m.context?;
+        (self.estimated_tokens.saturating_mul(5) > u64::from(ctx) * 3).then(|| {
+            format!("estimated brief context ({} tokens) exceeds 60% of {}'s context window ({ctx})", self.estimated_tokens, m.id)
+        })
+    }
+}
+
+fn worker_block(reg: &AgentRegistry, spec: &ChildLaunchSpec, account: &str, model: &str) -> Option<&'static str> {
+    if reg.account_down(account) {
+        Some("account circuit open")
+    } else if reg.remaining_tokens(&spec.budget, account, model) == Some(0) {
+        Some("budget")
+    } else {
+        None
+    }
+}
+
+impl WorkerPlan {
+    fn fallback(&mut self, reg: &AgentRegistry, reason: &str) -> Option<(ResolvedEndpoint, RouteRecord)> {
+        let (routing, parent) = (self.spec.routing.as_ref()?, self.spec.parent.as_ref()?);
+        // Recheck the target project's whitelist, even when it changed while
+        // the first child was running. Do not re-resolve any failed route.
+        let additional = crate::config::project_worker_pool(&self.cwd).ok()?;
+        while !self.fallbacks.is_empty() {
+            let m = self.fallbacks.remove(0);
+            if !routing.allows(&m, additional.as_ref()) || self.needs.check(&m).is_err()
+                || worker_block(reg, &self.spec, &m.account, &m.model).is_some()
+            {
+                continue;
+            }
+            if let Ok(ep) = routing.endpoint(parent, &m, |k| std::env::var(k).ok()) {
+                return Some((ep, RouteRecord {
+                    account: Some(m.account), model: Some(m.model), source: Some("fallback".into()), reason: Some(reason.into()),
+                }));
+            }
+        }
+        None
+    }
+
+    fn command(&self, endpoint: &ResolvedEndpoint, dir: &Path, cwd: &Path, id: &str, remaining: Option<u64>) -> Command {
+        let mut limits = self.spec.limits.clone();
+        if let Some(remaining) = remaining {
+            limits.token_budget = limits.token_budget.min(remaining);
+        }
+        let mut command = self.program.command();
+        command.args(build_child_args(&limits, dir, &self.tools, Some(endpoint))).current_dir(cwd);
+        configure_child_env(&mut command, &self.spec, Some(endpoint), id);
+        command
+    }
+
+    fn context_warning(&self, endpoint: &ResolvedEndpoint) -> Option<String> {
+        self.needs.context_warning(self.spec.routing.as_ref()?.metadata(&endpoint.account_id, &endpoint.model)?)
+    }
+}
+
+/// Preserve the brief body/amendments verbatim across a retry. A new
+/// transcript prevents replaying failed-attempt context to another account.
+fn persist_fallback_route(dir: &Path, route: &RouteRecord, previous: &ResolvedEndpoint) -> std::io::Result<()> {
+    use crate::agent::brief::{brief_write_lock, upsert_front_matter_field};
+    let _guard = brief_write_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let path = dir.join("brief.md");
+    let mut text = std::fs::read_to_string(&path)?;
+    let from = crate::worker_routing::model_label(&previous.account_id, &previous.model);
+    for (key, value) in [("account", route.account.as_deref()), ("model", route.model.as_deref()),
+        ("route_source", route.source.as_deref()), ("route_reason", route.reason.as_deref()),
+        ("route_previous", Some(from.as_str()))] {
+        if let Some(value) = value {
+            text = upsert_front_matter_field(&text, key, value)
+                .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid brief front-matter"))?;
+        }
+    }
+    super::file_state::atomic_write(&path, text.as_bytes())
+}
+
+fn archive_first_attempt(dir: &Path) -> std::io::Result<()> {
+    let archive = dir.join("first-attempt");
+    std::fs::create_dir(&archive)?;
+    // Move files only after the child and its process group are gone.
+    // If any move fails, restore files already moved and don't retry.
+    let files = ["transcript.jsonl", "report.md"];
+    let mut moved = Vec::new();
+    for file in files {
+        match std::fs::rename(dir.join(file), archive.join(file)) {
+            Ok(()) => moved.push(file),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
+            Err(e) => {
+                for file in moved { let _ = std::fs::rename(archive.join(file), dir.join(file)); }
+                return Err(e);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn prepare_run(
     l: &Launcher,
     agent: &AgentConfig,
@@ -1630,8 +1773,47 @@ fn prepare_routed_run(
     l: &Launcher, agent: &AgentConfig, task: &str, cwd: &Path, label: Option<&str>,
     name: Option<&str>, isolation: Option<&str>, choice: Option<&str>, reason: Option<&str>, role: Option<&str>,
 ) -> Result<PreparedRun, ToolOutput> {
-    let (endpoint, route) = resolve_worker_model(&l.spec, agent, cwd, choice, reason, role)?;
     let reg = &*l.registry;
+    let tools = agent.tools.clone().unwrap_or_default();
+    let mut plan = None;
+    let mut route_note = None;
+    let (endpoint, route) = if let (Some(routing), Some(parent)) = (&l.spec.routing, &l.spec.parent) {
+        let additional = crate::config::project_worker_pool(cwd).map_err(soft_error)?;
+        let (model, mut route) = routing.select(&agent.name, role, agent.model.as_deref(), choice, reason, additional.as_ref()).map_err(soft_error)?;
+        let needs = BriefNeeds::new(task, if agent.system_prompt.trim().is_empty() { &agent.description } else { &agent.system_prompt });
+        needs.check(model).map_err(soft_error)?;
+        let mut fallbacks = routing.fallbacks(model, additional.as_ref());
+        if let Some(i) = fallbacks.iter().position(|m| m.id == model.id) {
+            fallbacks.drain(..=i);
+        }
+        let mut seen = HashSet::from([model.id.as_str()]);
+        let mut worker = WorkerPlan {
+            spec: l.spec.clone(), program: l.program.clone(), cwd: cwd.into(), tools: tools.clone(), needs,
+            fallbacks: fallbacks.into_iter().filter(|m| seen.insert(m.id.as_str())).cloned().collect(),
+        };
+        let selected = if let Some(block) = worker_block(reg, &l.spec, &model.account, &model.model) {
+            let note = if block == "budget" { "downgraded: budget" } else { "fallback: account circuit open" };
+            let selected = worker.fallback(reg, note).ok_or_else(|| soft_error(format!("Cannot start {}: {block}; no eligible fallback", model.id)))?;
+            route_note = Some(note.to_owned());
+            selected
+        } else {
+            let ep = routing.endpoint(parent, model, |k| std::env::var(k).ok()).map_err(soft_error)?;
+            if let Some(reason) = route.reason.as_mut() {
+                *reason = redact(&redact(reason, parent), &ep).chars().take(200).collect();
+            }
+            (ep, route)
+        };
+        plan = Some(worker);
+        (Some(selected.0), selected.1)
+    } else {
+        let resolved = resolve_worker_model(&l.spec, agent, cwd, choice, reason, role)?;
+        if let Some(ep) = &resolved.0 {
+            if let Some(block) = worker_block(reg, &l.spec, &ep.account_id, &ep.model) {
+                return Err(soft_error(format!("Cannot start worker: {block}")));
+            }
+        }
+        resolved
+    };
     // D-07: register .nanopi/agents/ in the project .gitignore before the
     // first archive directory is created, once per cwd per process.
     ensure_gitignore_once(cwd);
@@ -1640,7 +1822,6 @@ fn prepare_routed_run(
         .reserve(&crate::paths::project_agents_dir(cwd))
         .map_err(|e| soft_error(format!("Cannot start agent {:?}: {e}", agent.name)))?;
     reg.record_route(&id, route.clone(), l.spec.routing.is_some());
-    let tools = agent.tools.clone().unwrap_or_default();
     let role = if agent.system_prompt.trim().is_empty() {
         (!agent.description.trim().is_empty()).then(|| agent.description.clone())
     } else {
@@ -1737,6 +1918,9 @@ fn prepare_routed_run(
         dir,
         command,
         endpoint,
+        policy: l.spec.clone(),
+        plan,
+        route_note,
         timeout: l.spec.limits.timeout,
         worktree,
         warning,
@@ -1755,7 +1939,10 @@ pub(crate) async fn run_body(reg: &AgentRegistry, prepared: PreparedRun) -> Tool
         id,
         dir,
         command,
-        endpoint,
+        mut endpoint,
+        policy,
+        plan,
+        route_note,
         timeout,
         worktree,
         warning,
@@ -1770,34 +1957,114 @@ pub(crate) async fn run_body(reg: &AgentRegistry, prepared: PreparedRun) -> Tool
         worktree: worktree.clone(),
     };
 
-    // Beyond max_concurrency: queue here (state stays Queued).
-    let _permit = reg.acquire_run().await;
-    reg.set_state(&id, AgentState::Running);
-
-    // Declared after `sg`, so a cancelled dispatch revokes before `sg`
-    // marks the agent Stopped (and so continuable): the other order would
-    // let a continuation's fresh grant be revoked by this one's drop.
-    // Taken here, not at dispatch, so an agent still queued behind
-    // `max_concurrency` holds no authority.
-    let grant = McpGrant::acquire(&mcp, &id);
-    let mut out = spawn_and_collect_with(command, timeout, |pid| {
-        reg.set_pid(&id, pid);
-        grant.bind(pid);
-    })
-    .await;
-    // The process is gone, so the authority goes with it — explicitly,
-    // and *before* the state below becomes terminal: from that instant a
-    // `send_message` may continue this agent and grant it afresh, and a
-    // revoke arriving afterwards would take that grant away.
-    drop(grant);
-    if let Some(ep) = &endpoint {
-        out.content = redact(&out.content, ep);
-        if let Some(meta) = &mut out.metadata {
-            for key in ["stderr_tail", "error"] {
-                if let Some(text) = meta[key].as_str() { meta[key] = json!(redact(text, ep)); }
+    let mut command = Some(command);
+    let mut plan = plan;
+    let child_cwd = worktree.as_ref().map(|w| w.path.as_path());
+    let mut retried = false;
+    let mut last_failure = None;
+    let mut switched = false;
+    let mut notes = route_note.into_iter().collect::<Vec<_>>();
+    let mut out = loop {
+        let account_limit = endpoint.as_ref().and_then(|ep| {
+            policy.account_limits.get(&ep.account_id).map(|&n| (ep.account_id.as_str(), n))
+        });
+        let frontier_limit = endpoint.as_ref().and_then(|ep| {
+            let model = policy.routing.as_ref().and_then(|r| r.metadata(&ep.account_id, &ep.model));
+            let tier = model.and_then(|m| m.tags.tier)
+                .or_else(|| crate::models::lookup(&ep.model).and_then(|m| m.metadata.tier));
+            (tier == Some(crate::models::Tier::Frontier)).then_some(policy.budget.max_frontier_parallel).flatten()
+        });
+        let permits = reg.acquire_worker(account_limit, frontier_limit).await;
+        if reg.is_closed() { break failed_output("worker registry is shutting down", ""); }
+        let mut remaining = None;
+        if let Some(ep) = &endpoint {
+            remaining = reg.remaining_tokens(&policy.budget, &ep.account_id, &ep.model);
+            if let Some(block) = worker_block(reg, &policy, &ep.account_id, &ep.model) {
+                drop(permits);
+                let note = if block == "budget" { "downgraded: budget" } else { "fallback: account circuit open" };
+                if !retried {
+                    if let Some((next, route)) = plan.as_mut().and_then(|p| p.fallback(reg, note)) {
+                        if persist_fallback_route(&dir, &route, ep).is_ok() {
+                            reg.record_route(&id, route, true);
+                            notes.push(note.into());
+                            endpoint = Some(next);
+                            switched = true;
+                            continue;
+                        }
+                    }
+                }
+                notes.push(format!("worker not started: {block}; no eligible fallback"));
+                break last_failure.unwrap_or_else(|| failed_output(&format!("worker not started: {block}"), ""));
             }
         }
-    }
+        if let (Some(plan), Some(ep)) = (&plan, &endpoint) {
+            if switched || remaining.is_some_and(|n| n < policy.limits.token_budget) {
+                command = Some(plan.command(ep, &dir, child_cwd.unwrap_or(&plan.cwd), &id, remaining));
+            }
+            if let Some(warning) = plan.context_warning(ep) {
+                notes.push(format!("Warning: {warning}"));
+            }
+        }
+        let Some(cmd) = command.take() else { unreachable!("each attempt has a command") };
+        reg.set_state(&id, AgentState::Running);
+        // No grant while queued. Revoke it before any retry or terminal state.
+        let grant = McpGrant::acquire(&mcp, &id);
+        let mut out = spawn_and_collect_with(cmd, timeout, |pid| {
+            reg.set_pid(&id, pid);
+            grant.bind(pid);
+        }).await;
+        drop(grant);
+        let kind = out.metadata.as_ref().filter(|m| m["status"] == "failed")
+            .and_then(|m| serde_json::from_value::<ErrorKind>(m["error_kind"].clone()).ok())
+            .unwrap_or(ErrorKind::Other);
+        if let Some(ep) = &endpoint {
+            out.content = redact(&out.content, ep);
+            if let Some(meta) = &mut out.metadata {
+                if meta.get("usage").is_some_and(Value::is_object) {
+                    reg.record_worker_usage(&ep.account_id, &ep.model, &meta["usage"]);
+                }
+                // Attribute usage and policy events to the launched route,
+                // not to identifiers echoed by a child process.
+                meta["account"] = json!(ep.account_id);
+                meta["model"] = json!(ep.model);
+                for key in ["stderr_tail", "error"] {
+                    if let Some(text) = meta[key].as_str() { meta[key] = json!(redact(text, ep)); }
+                }
+            }
+            if kind == ErrorKind::Auth {
+                reg.trip_account(&ep.account_id);
+                notes.push(format!("account {} circuit opened for 10 minutes", ep.account_id));
+            }
+        }
+        // Publish usage/circuit state before waking any queued child.
+        drop(permits);
+        if retried || kind == ErrorKind::Other { break out; }
+        let (Some(plan), Some(ep)) = (plan.as_mut(), endpoint.as_ref()) else { break out };
+        let kind = serde_json::to_value(kind).unwrap();
+        let note = format!("fallback: provider {} on {}", kind.as_str().unwrap_or("other"),
+            crate::worker_routing::model_label(&ep.account_id, &ep.model));
+        let Some((next, route)) = plan.fallback(reg, &note) else { break out };
+        if let Some(wt) = worktree.clone() {
+            let unchanged = tokio::task::spawn_blocking(move || crate::worktree::unchanged(&wt)).await.unwrap_or(false);
+            if !unchanged {
+                notes.push("fallback skipped: worktree changed or could not be verified clean".into());
+                break out;
+            }
+        }
+        if let Err(e) = archive_first_attempt(&dir).and_then(|()| persist_fallback_route(&dir, &route, ep)) {
+            notes.push(format!("fallback skipped: unable to preserve first attempt ({})", e.kind()));
+            break out;
+        }
+        reg.record_route(&id, route, true);
+        // The first process is gone. Stop must not target a reused pid while queued.
+        reg.clear_pid(&id);
+        reg.set_state(&id, AgentState::Queued);
+        notes.push(note);
+        last_failure = Some(out);
+        endpoint = Some(next);
+        retried = true;
+        switched = true;
+    };
 
     let status = out
         .metadata
@@ -1858,8 +2125,10 @@ pub(crate) async fn run_body(reg: &AgentRegistry, prepared: PreparedRun) -> Tool
         m["agent_id"] = json!(id);
         m["agent_dir"] = json!(dir.to_string_lossy());
     }
-    if let Some(w) = &warning {
-        out.content = format!("Warning: {w}\n\n{}", out.content);
+    if let Some(w) = warning { notes.push(format!("Warning: {w}")); }
+    if !notes.is_empty() {
+        out.content = format!("{}\n\n{}", notes.join("\n"), out.content);
+        if let Some(m) = out.metadata.as_mut() { m["route_notes"] = json!(notes); }
     }
 
     reg.set_state(&id, state);
@@ -1891,6 +2160,7 @@ pub async fn run_single(
 pub(crate) fn spawn_background(reg: &Arc<AgentRegistry>, prepared: PreparedRun) -> ToolOutput {
     let id = prepared.id.clone();
     let archive_path = prepared.archive_path();
+    let route_note = prepared.route_note.clone();
     spawn_tracked(reg, prepared, None);
     ToolOutput {
         content: json!({
@@ -1898,6 +2168,7 @@ pub(crate) fn spawn_background(reg: &Arc<AgentRegistry>, prepared: PreparedRun) 
             "state": AgentState::Queued.as_str(),
             "archive_path": archive_path,
             "note": BACKGROUND_NOTE,
+            "route_note": route_note,
         })
         .to_string(),
         is_error: false,
@@ -2029,7 +2300,10 @@ fn spawn_tracked(
         let text = std::fs::read_to_string(&report_path).unwrap_or_default();
         let text = if let Some(ep) = &endpoint { redact(&text, ep) } else { text };
         let capped = cap_report(text, &report_path);
-        let entry = AgentRegistry::report_entry(&id_task, final_state, &capped);
+        let notes = out.as_ref().and_then(|out| out.metadata.as_ref())
+            .and_then(|meta| meta["route_notes"].as_array());
+        let routed_report = notes.and_then(|_| out.as_ref()).map(|out| cap_report(out.content.clone(), &report_path));
+        let entry = AgentRegistry::report_entry(&id_task, final_state, routed_report.as_deref().unwrap_or(&capped));
         match reply {
             Some(tx) => {
                 let out = out.unwrap_or_else(|| ToolOutput {
@@ -2159,6 +2433,7 @@ pub(crate) fn prepare_continue(l: &Launcher, id: &str, dir: &Path, cwd: &Path) -
     configure_child_env(&mut command, &l.spec, endpoint.as_ref(), id);
     Ok(PreparedRun {
         id: id.to_string(), dir: dir.to_path_buf(), command, endpoint,
+        policy: l.spec.clone(), plan: None, route_note: None,
         timeout: l.spec.limits.timeout,
         worktree: None, warning: None, mcp: McpAccess::for_tools(&granted), tools_unrecovered: unrecovered,
     })
@@ -2517,6 +2792,10 @@ fn envelope_output(env: JsonEnvelope, stderr_tail: &str) -> ToolOutput {
         if let Some(m) = out.metadata.as_mut() {
             m["agent_id"] = json!(env.agent_id);
             m["report_path"] = json!(env.report_path);
+            m["model"] = json!(env.model);
+            m["account"] = json!(env.account);
+            m["error_kind"] = json!(env.error_kind);
+            m["usage"] = env.usage;
         }
         return out;
     }
@@ -2540,6 +2819,8 @@ fn envelope_output(env: JsonEnvelope, stderr_tail: &str) -> ToolOutput {
             "report_path": env.report_path,
             "session_id": env.session_id,
             "model": env.model,
+            "account": env.account,
+            "error_kind": env.error_kind,
             "finish_reason": env.finish_reason,
             "duration_ms": env.duration_ms,
             "usage": env.usage,
@@ -3474,6 +3755,143 @@ mod tests {
             },
         )
         .launcher()
+    }
+
+    #[cfg(unix)]
+    fn guarded_launcher(script: &str) -> (tempfile::TempDir, Launcher) {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("accounts.toml"), r#"
+[accounts.alpha]
+base_url = 'http://127.0.0.1:11/v1'
+key = 'm4-fake-key-alpha'
+max_concurrency = 1
+[accounts.beta]
+base_url = 'http://127.0.0.1:12/v1'
+key = 'm4-fake-key-beta'
+"#).unwrap();
+        let cfg = toml::from_str(r#"
+[orchestrator]
+model = 'alpha/gpt-5.4'
+[workers]
+default = 'alpha/gpt-5.4'
+pool = ['alpha/gpt-5.4', 'alpha/gpt-5.4-mini', 'beta/org/fallback', 'beta/org/third', 'beta/claude-opus-4-7']
+fallback = ['beta/org/fallback', 'beta/org/third']
+"#).unwrap();
+        let store = crate::account::AccountStore::load_in(home.path()).unwrap();
+        let parent = store.resolve_profile("default", &cfg, |_| None, Default::default()).unwrap();
+        let mut l = launcher(script, 8, 4);
+        l.spec.configure(home.path(), store, &cfg, parent);
+        (home, l)
+    }
+
+    #[cfg(unix)]
+    fn fake_provider(kind: &str, extra: &str) -> String {
+        let failure = json!({"session_id":"s","model":"untrusted","account":"untrusted",
+            "finish_reason":"error","duration_ms":1,"usage":{"input_tokens":3},"messages":[],
+            "status":"failed","error_kind":kind,"error":"fixture failure"});
+        format!(r#"
+            case "${{12}}" in
+                gpt-5.4)
+                    {extra}
+                    echo first-transcript > "$6"
+                    echo first-report > "$(dirname "$4")/report.md"
+                    echo '{failure}'; exit 1 ;;
+                org/fallback)
+                    test ! -e "$6" || exit 7
+                    grep -q 'fixed brief body' "$4" || exit 8
+                    echo '{OK_ENV}' ;;
+                *) exit 9 ;;
+            esac
+        "#)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn m4_rate_limit_restarts_once_with_same_brief_and_fresh_session() {
+        let (cwd, l) = guarded_launcher(&fake_provider("rate_limit", ""));
+        let out = run_single(&l, &agent_fixture(), "fixed brief body", cwd.path(), None, None, None).await;
+        assert!(!out.is_error && out.content.contains("fallback: provider rate_limit"), "{}", out.content);
+        let entries = l.registry.snapshot();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].route.account.as_deref(), Some("beta"));
+        let dir = &entries[0].dir;
+        let brief = std::fs::read_to_string(dir.join("brief.md")).unwrap();
+        assert!(brief.contains("route_source: fallback\n") && brief.contains("route_previous: alpha/gpt-5.4"));
+        assert!(dir.join("first-attempt/transcript.jsonl").exists());
+        let usage = l.registry.worker_usage_lines(&l.spec.budget).join("\n");
+        assert!(usage.contains("alpha: input 3") && !usage.contains("untrusted"), "{usage}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn m4_auth_circuit_applies_to_future_dispatch_and_fallback_runs_only_once() {
+        let (cwd, mut l) = guarded_launcher(&fake_provider("auth", ""));
+        let out = run_single(&l, &agent_fixture(), "fixed brief body", cwd.path(), None, None, None).await;
+        assert!(!out.is_error && l.registry.account_down("alpha"));
+        let out = run_single(&l, &agent_fixture(), "fixed brief body", cwd.path(), None, None, None).await;
+        assert!(!out.is_error && out.content.contains("fallback: account circuit open"));
+        // Every model fails. The third candidate must never execute.
+        let failed = r#"{"session_id":"s","model":"m","finish_reason":"error","duration_ms":0,"usage":{},"messages":[],"status":"failed","error_kind":"server"}"#;
+        l.program.leading_args[1] = format!(r#"echo "${{12}}" >> attempts; echo '{failed}'; exit 1"#);
+        let out = run_single(&l, &agent_fixture(), "fixed brief body", cwd.path(), None, None, None).await;
+        assert!(out.is_error);
+        assert_eq!(std::fs::read_to_string(cwd.path().join("attempts")).unwrap(), "org/fallback\norg/third\n");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn m4_budget_downgrades_queued_work_then_stops_at_run_cap() {
+        let success = OK_ENV.replace(r#""usage":{}"#, r#""usage":{"input_tokens":8,"output_tokens":2,"cache_read_tokens":4}"#);
+        let (cwd, mut l) = guarded_launcher(&format!("echo '{success}'"));
+        l.spec.budget = toml::from_str(r#"
+            max_tokens_per_run = 20
+            per_model_tokens = { 'alpha/gpt-5.4' = 10 }
+        "#).unwrap();
+        let cfg = agent_fixture();
+        let first = prepare_run(&l, &cfg, "job", cwd.path(), None, None, None).unwrap();
+        let queued = prepare_run(&l, &cfg, "queued job", cwd.path(), None, None, None).unwrap();
+        assert!(!run_body(&l.registry, first).await.is_error);
+        let out = run_body(&l.registry, queued).await;
+        assert!(!out.is_error && out.content.contains("downgraded: budget"), "{}", out.content);
+        assert_eq!(out.metadata.unwrap()["account"], "beta");
+        let out = run_single(&l, &cfg, "third job", cwd.path(), None, None, None).await;
+        assert!(out.is_error && out.content.contains("budget"));
+        assert_eq!(l.registry.snapshot().len(), 2);
+        let usage = l.registry.worker_usage_lines(&l.spec.budget).join("\n");
+        assert!(usage.contains("remaining: 0") && usage.contains("cache read 4"), "{usage}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn m4_worktree_dirty_blocks_provider_retry() {
+        for dirty in [false, true] {
+            let script = fake_provider("server", if dirty { "echo preserved > changed.txt" } else { "" });
+            let (cwd, l) = guarded_launcher(&script);
+            let git = |args: &[&str]| {
+                assert!(std::process::Command::new("git").current_dir(cwd.path()).args(args).status().unwrap().success());
+            };
+            git(&["init", "-q"]);
+            git(&["config", "user.name", "nanopi"]);
+            git(&["config", "user.email", "test@example.invalid"]);
+            git(&["commit", "-q", "--allow-empty", "-m", "init"]);
+            let out = run_single(&l, &agent_fixture(), "fixed brief body", cwd.path(), None, None, Some("worktree")).await;
+            assert_eq!(out.is_error, dirty, "{}", out.content);
+            assert_eq!(cwd.path().join("changed.txt").exists(), dirty);
+            assert_eq!(out.content.contains("fallback skipped: worktree changed"), dirty);
+        }
+    }
+
+    #[test]
+    fn m4_capability_checks_and_context_warning() {
+        let (_, _, _, ep) = crate::worker_routing::tests::fixture();
+        let mut model = WorkerModel { id: "tiny".into(), account: ep.account_id, model: ep.model, tags: crate::models::Tags::EMPTY, context: Some(100) };
+        model.tags.vision = Some(false);
+        assert!(BriefNeeds::new("![photo](a.png)", "").check(&model).unwrap_err().contains("vision"));
+        assert!(BriefNeeds::new("read metadata from a.png", "").check(&model).is_ok());
+        model.tags.tools = Some(false);
+        assert!(BriefNeeds::new("task", "").check(&model).unwrap_err().contains("tools"));
+        assert!(BriefNeeds::new(&"x".repeat(240), "").context_warning(&model).is_none());
+        assert!(BriefNeeds::new(&"x".repeat(241), "").context_warning(&model).unwrap().contains("60%"));
     }
 
     #[cfg(unix)]

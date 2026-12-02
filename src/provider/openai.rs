@@ -20,6 +20,8 @@ use crate::provider::think_tags::{InlineThinkSplitter, Segment};
 
 #[derive(Debug, Error)]
 pub enum OpenAiError {
+    #[error("provider transport failed: {0}")]
+    Transport(String),
     #[error("HTTP request failed: {0}")]
     Http(#[from] reqwest::Error),
     #[error("provider returned status {status}: {body}")]
@@ -111,6 +113,20 @@ struct WireUsage {
     /// OpenAI's prompt_tokens_details.cached_tokens (some providers use flat).
     #[serde(default)]
     cached_tokens: u32,
+    #[serde(default)]
+    prompt_tokens_details: Option<PromptTokensDetails>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PromptTokensDetails {
+    #[serde(default)]
+    cached_tokens: u32,
+}
+
+impl WireUsage {
+    fn cached(&self) -> u32 {
+        self.prompt_tokens_details.as_ref().map_or(self.cached_tokens, |d| d.cached_tokens)
+    }
 }
 
 /// Gateways send errors mid-stream in one of two shapes:
@@ -526,7 +542,7 @@ impl OpenAiProvider {
                         // Synthesize a retryable transport error so the
                         // existing retry/report code path handles it.
                         if attempt >= retry.max_attempts {
-                            return Err(OpenAiError::Api(
+                            return Err(OpenAiError::Transport(
                                 "send timeout: no response headers after 60s".into(),
                             ));
                         }
@@ -612,7 +628,10 @@ impl OpenAiProvider {
 
             let mut stream = Box::pin(sse);
             while let Some(event) = stream.next().await {
-                let ev = event.map_err(|e| OpenAiError::Sse(e.to_string()))?;
+                let ev = event.map_err(|e| match e {
+                    crate::provider::sse::SseError::Stream(_) => OpenAiError::Transport(e.to_string()),
+                    _ => OpenAiError::Sse(e.to_string()),
+                })?;
                 let chunk: WireChunk = serde_json::from_str(&ev.data)?;
                 if let Some(err) = chunk.error {
                     let msg = super::redact_diagnostic(err.message(), &self.api_key, &self.base_url);
@@ -727,7 +746,7 @@ impl OpenAiProvider {
                             usage_local = Usage {
                                 input_tokens: u.prompt_tokens,
                                 output_tokens: u.completion_tokens,
-                                cache_read_tokens: u.cached_tokens,
+                                cache_read_tokens: u.cached(),
                                 cache_write_tokens: 0,
                             };
                         }
@@ -743,7 +762,7 @@ impl OpenAiProvider {
                     usage_local = Usage {
                         input_tokens: u.prompt_tokens,
                         output_tokens: u.completion_tokens,
-                        cache_read_tokens: u.cached_tokens,
+                        cache_read_tokens: u.cached(),
                         cache_write_tokens: 0,
                     };
                 }
@@ -813,7 +832,12 @@ impl crate::agent::loop_::Provider for OpenAiProvider {
         // Delegate to the inherent method by UFCS to avoid name collision.
         OpenAiProvider::stream_turn(self, ctx, tx)
             .await
-            .map_err(|e| e.to_string())
+            .map_err(|e| match e {
+                OpenAiError::Http(e) if e.is_connect() || e.is_timeout() || e.is_request() && !e.is_builder() => {
+                    OpenAiError::Transport(e.to_string()).to_string()
+                }
+                e => e.to_string(),
+            })
     }
 }
 

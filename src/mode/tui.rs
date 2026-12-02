@@ -97,6 +97,7 @@ enum SlashCmd {
     Image,
     /// Print session stats (tokens, cost, model, turns) to scrollback.
     SessionInfo,
+    WorkerUsage,
     /// `/sessions [list] | /sessions clean [--older-than <N>d] [--all-but-active]`:
     /// list every session file on this machine, or prune them with the
     /// same protections as the startup prune (`crate::session_gc`).
@@ -260,6 +261,7 @@ fn slash_items() -> Vec<MenuItem<SlashCmd>> {
             "Session files on this machine: list (size, age, protected) | clean [--older-than <N>d] [--all-but-active]",
             SlashCmd::Sessions,
         ),
+        MenuItem::new("/usage", "Show worker token usage and budget remaining", SlashCmd::WorkerUsage),
         MenuItem::new("/name", "Set the current session's name", SlashCmd::Name),
         MenuItem::new("/copy", "Copy last assistant reply", SlashCmd::Copy),
         MenuItem::new(
@@ -1785,6 +1787,7 @@ enum KeyAction {
     ShowMcp,
     /// `/session`: dump usage / cost / model summary into scrollback.
     ShowSessionInfo,
+    ShowWorkerUsage,
     /// Bare `/name` — print the session's current name to scrollback.
     ShowCurrentName,
     /// `/name X` — set the session name to `X` on the header.
@@ -3325,6 +3328,7 @@ fn dispatch_slash(cmd: SlashCmd, arg: String) -> KeyAction {
         SlashCmd::ListTools => KeyAction::ShowTools,
         SlashCmd::Mcp => KeyAction::ShowMcp,
         SlashCmd::SessionInfo => KeyAction::ShowSessionInfo,
+        SlashCmd::WorkerUsage => KeyAction::ShowWorkerUsage,
         // PI's /name: bare shows current, `/name X` sets it. See
         // packages/coding-agent/src/modes/interactive/interactive-
         // mode.ts:5699-5721.
@@ -5076,6 +5080,11 @@ async fn handle_action(
                     l.text,
                     Style::default().fg(colour),
                 )]))?;
+            }
+        }
+        KeyAction::ShowWorkerUsage => {
+            for line in crate::tool::agent::worker_usage_lines() {
+                insert_line(term, Line::from(line))?;
             }
         }
         KeyAction::AgentsUsage(msg) => {
@@ -8389,10 +8398,7 @@ fn on_agent_event(term: &mut Term, app: &mut App, ev: AgentEvent) -> Result<()> 
             // tokens billed"); nanopi has no per-model pricing table
             // yet, so unlike PI this omits the `(~$0.15)` cost suffix.
             if let Some(u) = usage {
-                let billed = u.input_tokens
-                    + u.output_tokens
-                    + u.cache_read_tokens
-                    + u.cache_write_tokens;
+                let billed = u.input_tokens.saturating_add(u.output_tokens);
                 insert_line(
                     term,
                     Line::from(vec![Span::styled(
@@ -12592,6 +12598,7 @@ mod tests {
                 matches!(a, KeyAction::CleanSessions(SessionsClean::AllButActive))
             }),
             ("/session", |a| matches!(a, KeyAction::ShowSessionInfo)),
+            ("/usage", |a| matches!(a, KeyAction::ShowWorkerUsage)),
             ("/resume", |a| matches!(a, KeyAction::OpenResumePicker)),
         ] {
             app = mkapp();

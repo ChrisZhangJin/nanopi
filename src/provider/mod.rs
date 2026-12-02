@@ -8,6 +8,42 @@ pub mod think_tags;
 
 use crate::agent::loop_::Provider;
 
+/// Provider failures eligible for worker failover, serialized in print-mode JSON.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorKind {
+    RateLimit,
+    Server,
+    Auth,
+    Network,
+    #[serde(other)]
+    Other,
+}
+
+impl ErrorKind {
+    /// The Provider trait still returns a display string. Only inspect the
+    /// adapter-owned prefix, never text from an HTTP error response body.
+    pub(crate) fn classify(error: &str) -> Self {
+        for prefix in ["provider returned status ", "HTTP "] {
+            if let Some(status) = error.strip_prefix(prefix).and_then(|s| s.split_once(':')) {
+                return match status.0.parse::<u16>() {
+                    Ok(429) => Self::RateLimit,
+                    Ok(401 | 403) => Self::Auth,
+                    Ok(500..=599) => Self::Server,
+                    _ => Self::Other,
+                };
+            }
+        }
+        if error.starts_with("provider transport failed: ")
+            || error.starts_with("the response stream was closed after ")
+        {
+            Self::Network
+        } else {
+            Self::Other
+        }
+    }
+}
+
 /// Wire-protocol kind. Determines which Provider impl talks to
 /// `base_url`. Parsed from `api_kind` in config / `--api-kind` CLI
 /// flag; unrecognized inputs collapse to `Openai` (the default).
@@ -179,6 +215,17 @@ fn build_unguarded(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn error_kind_uses_adapter_status_not_response_text() {
+        assert_eq!(ErrorKind::classify("provider returned status 429: slow"), ErrorKind::RateLimit);
+        assert_eq!(ErrorKind::classify("HTTP 503: unavailable"), ErrorKind::Server);
+        assert_eq!(ErrorKind::classify("HTTP 403: forbidden"), ErrorKind::Auth);
+        assert_eq!(ErrorKind::classify("provider transport failed: connection refused"), ErrorKind::Network);
+        assert_eq!(ErrorKind::classify("HTTP 400: rate limit HTTP 401"), ErrorKind::Other);
+        assert_eq!(ErrorKind::classify("api: HTTP 429"), ErrorKind::Other);
+        assert_eq!(serde_json::from_str::<ErrorKind>("\"future\"").unwrap(), ErrorKind::Other);
+    }
 
     #[test]
     fn api_kind_parse_defaults_to_openai() {

@@ -156,6 +156,7 @@ pub enum FinishReason {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Usage {
+    /// Total input tokens, including cache reads and writes where reported.
     pub input_tokens: u32,
     pub output_tokens: u32,
     /// OpenAI cached + Anthropic cache_read.

@@ -142,6 +142,19 @@ impl WorkerRouting {
         additional: Option<&WorkersSection>,
         env: impl Fn(&str) -> Option<String>,
     ) -> Result<(ResolvedEndpoint, RouteRecord), String> {
+        let (model, route) = self.select(name, role, file, choice, reason, additional)?;
+        Ok((self.endpoint(parent, model, env)?, route))
+    }
+
+    pub(crate) fn select(
+        &self,
+        name: &str,
+        role: Option<&str>,
+        file: Option<&str>,
+        choice: Option<&str>,
+        reason: Option<&str>,
+        additional: Option<&WorkersSection>,
+    ) -> Result<(&WorkerModel, RouteRecord), String> {
         let pinned = self
             .policy
             .overrides
@@ -185,9 +198,8 @@ impl WorkerRouting {
             })
             .filter(|m| self.allows(m, additional))
             .ok_or_else(reject)?;
-        let endpoint = self.endpoint(parent, m, env)?;
         Ok((
-            endpoint,
+            m,
             RouteRecord {
                 account: Some(m.account.clone()),
                 model: Some(m.model.clone()),
@@ -198,6 +210,22 @@ impl WorkerRouting {
                     .map(str::to_owned),
             },
         ))
+    }
+
+    pub(crate) fn metadata(&self, account: &str, model: &str) -> Option<&WorkerModel> {
+        self.models.iter().find(|m| m.account == account && m.model == model)
+    }
+
+    pub(crate) fn fallbacks<'a>(
+        &'a self,
+        primary: &WorkerModel,
+        additional: Option<&WorkersSection>,
+    ) -> Vec<&'a WorkerModel> {
+        self.policy.fallback.iter().flatten().filter(|r| !r.is_wildcard())
+            .filter_map(|r| self.metadata(r.account_or(&self.default_account), r.model()))
+            .filter(|m| self.allows(m, additional)
+                && (self.policy.fallback_cross_account() || m.account == primary.account))
+            .collect()
     }
 
     pub(crate) fn resume(
@@ -216,7 +244,7 @@ impl WorkerRouting {
         self.endpoint(parent, m, env)
     }
 
-    fn endpoint(
+    pub(crate) fn endpoint(
         &self,
         parent: &ResolvedEndpoint,
         m: &WorkerModel,
@@ -234,7 +262,7 @@ impl WorkerRouting {
         }
     }
 
-    fn allows(&self, m: &WorkerModel, additional: Option<&WorkersSection>) -> bool {
+    pub(crate) fn allows(&self, m: &WorkerModel, additional: Option<&WorkersSection>) -> bool {
         self.policy
             .allows_model(&m.account, &m.model, &self.default_account)
             && additional

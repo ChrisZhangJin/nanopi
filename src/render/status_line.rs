@@ -55,9 +55,8 @@ pub fn tokens_summary(u: &Usage) -> String {
     if u.cache_write_tokens > 0 {
         parts.push(format!("W{}", models::fmt_tokens(u.cache_write_tokens)));
     }
-    // Cache-hit rate = cache_read / (cache_read + input) — proportion of
-    // tokens served from cache rather than freshly billed as input.
-    let denom = u.cache_read_tokens as u64 + u.input_tokens as u64;
+    // Input already includes the cached subset.
+    let denom = u.input_tokens.max(u.cache_read_tokens) as u64;
     if u.cache_read_tokens > 0 && denom > 0 {
         let rate = (u.cache_read_tokens as f64 / denom as f64) * 100.0;
         parts.push(format!("CH{:.1}%", rate));
@@ -172,7 +171,7 @@ mod tests {
     #[test]
     fn tokens_summary_includes_cache() {
         let usage = Usage {
-            input_tokens: 100,
+            input_tokens: 300,
             output_tokens: 50,
             cache_read_tokens: 200,
             cache_write_tokens: 30,
@@ -180,7 +179,7 @@ mod tests {
         let s = tokens_summary(&usage);
         assert!(s.contains("R200"));
         assert!(s.contains("W30"));
-        // CH = 200 / (200 + 100) = 66.7%
+        // CH = 200 / 300 = 66.7%
         assert!(s.contains("CH66.7%"), "got {s}");
     }
 

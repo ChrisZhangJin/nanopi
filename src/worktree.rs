@@ -156,6 +156,16 @@ pub fn create(root: &Path, run: &str, id: &str) -> Result<Worktree, String> {
     })
 }
 
+/// A retry is safe only if git can positively confirm the original HEAD
+/// and no staged, unstaged, untracked, or ignored changes in this checkout.
+pub(crate) fn unchanged(wt: &Worktree) -> bool {
+    let git = |args: &[&str]| Command::new("git").arg("-C").arg(&wt.path).args(args).output().ok()
+        .filter(|o| o.status.success());
+    git(&["rev-parse", "HEAD"]).is_some_and(|o| String::from_utf8_lossy(&o.stdout).trim() == wt.base)
+        && git(&["status", "--porcelain", "--untracked-files=all", "--ignored=matching", "--ignore-submodules=none"])
+            .is_some_and(|o| o.stdout.is_empty())
+}
+
 /// Finish a worktree: commit any outstanding changes, then either
 /// remove it (unchanged), merge it into the main tree (clean merge),
 /// or keep it with a conflict report (D-10, D-11, Addendum 3).

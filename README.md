@@ -379,9 +379,26 @@ The roster uses relative scores, not prices. Worker model, account, selection
 source and optional reason are visible in `/agents show <id>` and recorded in
 `brief.md`. The worker receives its selected credential through
 `OPENAI_API_KEY`, not command arguments; account `key_env` variables are
-removed from its environment. This does not sandbox files or tools. Budget
-and fallback enforcement, per-account limits and a separate judge are future
-milestones. `judge` currently behaves as `orchestrator`.
+removed from its environment. This does not sandbox files or tools.
+
+Workers queue in this order: `agent.max_concurrency`, the account's optional
+`max_concurrency`, then `budget.max_frontier_parallel` for frontier models.
+`[budget]` counts the input and output tokens that children report. Input
+already includes cache reads and writes. When a model or run budget is exhausted,
+new work and queued work use the first eligible `workers.fallback` model and the
+result says `downgraded: budget`. If the run cap or every fallback is exhausted,
+the worker is not started. Cached tokens are shown separately in `/usage`, which
+lists tokens by account and model, plus the remaining run and model budget.
+
+A worker that fails with a provider rate-limit, 5xx, auth or network error is
+started once more on the next fallback model with the same brief, and records
+`route_source: fallback` and `route_previous`. The first attempt's transcript
+and report are kept in `first-attempt/`. Fallback may cross accounts unless
+`workers.fallback_cross_account = false`. A worktree worker is not retried
+unless git confirms the checkout is unchanged. An auth failure blocks that
+account for this run for 10 minutes. Vision/tool capability conflicts are
+refused, and a brief estimated above 60% of known context gets a warning.
+`judge` currently behaves as `orchestrator`.
 
 ### Account and model commands
 
