@@ -195,8 +195,18 @@ Workflow:
          as a top-level numbered checklist so the user can see progress. \
          When dispatching more than one agent \
          that writes code in parallel, use isolation: \"worktree\" for \
-         each so their changes don't collide; merges happen \
-         automatically and conflicts are escalated to the user.
+         each so their changes don't collide, and give each task a \
+         `scope` (the path globs it will write) that does not overlap \
+         the others. If the tasks share an interface, do not start them \
+         at once: use a chain whose first step has the stronger model \
+         write the shared interface/skeleton (it merges first), then \
+         dispatch the parallel parts against it. Merges go through one \
+         queue; the configured verify command runs before each merge \
+         and once on the main tree after the batch. A worktree reported \
+         verify_failed, conflict or pending was NOT merged: tell the \
+         user; a conflict is fixed only if the user runs \
+         `/agents resolve <id>`, a pending merge waits for the user's \
+         uncommitted changes (or `/agents merge <id>`).
 5. Monitor. Agents run in the background and the user sees their live \
          status. Do not poll or wait: after dispatching, tell the user \
          what started and end your turn. Each agent's report is added to \

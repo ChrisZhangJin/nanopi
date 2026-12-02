@@ -538,8 +538,22 @@ and it is separate from any `/loop` you run. `NANOPI_GOAL_MODEL` puts the
 checks on a cheaper model of the same endpoint.
 
 Parallel agents that write code can each get their own git worktree
-(`isolation: "worktree"`), merged back automatically, with conflicts
-escalated to you.
+(`isolation: "worktree"`, or automatically with `[workers] auto_worktree =
+true`). Each parallel task may declare a `scope` (the path globs it writes);
+overlapping scopes produce a warning. Finished worktrees merge into your tree
+one at a time through a queue:
+
+- `[verify] command` runs in the worktree first; if it fails the branch is
+  kept and reported `verify_failed`. After a batch merges, the command runs
+  once more on the main tree.
+- If your tree has uncommitted changes, the merge is `pending`: it retries
+  every 15 s for `[workers] merge_wait_minutes` (default 10), and
+  `/agents merge <id>` retries it right away.
+- A real conflict aborts the merge and keeps the branch. `/agents resolve
+  <id>` dispatches a conflict-fixing agent in that worktree and then merges
+  again. It never runs unless you ask.
+
+Merges are always merge commits.
 
 To go back to the classic single-agent flow — where the main agent reads,
 edits, and runs commands itself — use `/orchestrator off` in-session, or set

@@ -10902,6 +10902,15 @@ mod tests {
     }
 
     #[test]
+    fn parse_agents_merge_and_resolve() {
+        assert!(matches!(parse_agents_args("merge a3"), Ok(AgentsCmd::Merge(q)) if q == "a3"));
+        assert!(matches!(parse_agents_args("resolve fourier"), Ok(AgentsCmd::Resolve(q)) if q == "fourier"));
+        assert!(parse_agents_args("merge").is_err());
+        assert!(parse_agents_args("resolve a1 a2").is_err());
+        assert!(AGENTS_USAGE.contains("/agents merge") && AGENTS_USAGE.contains("/agents resolve"));
+    }
+
+    #[test]
     fn agents_continue_parses_target_and_optional_message() {
         match parse_agents_args("continue a1") {
             Ok(AgentsCmd::Continue { query, message }) => assert_eq!((query.as_str(), message), ("a1", None)),

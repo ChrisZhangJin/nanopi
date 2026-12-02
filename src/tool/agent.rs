@@ -619,7 +619,9 @@ impl Tool for AgentTool {
                                 "model": model,
                                 "model_reason": model_reason,
                                 "description": {"type": "string", "description": "optional: short label (aim for 3-6 words; may be truncated if longer), shown in listings."},
-                                "name": {"type": "string", "description": "optional: the agent's name, shown to the user in place of its id: pick the one that suits the task from this session's agent names in your instructions; never reuse one."}
+                                "name": {"type": "string", "description": "optional: the agent's name, shown to the user in place of its id: pick the one that suits the task from this session's agent names in your instructions; never reuse one."},
+                                "isolation": {"type": "string", "enum": ["worktree"], "description": "optional: run this task in its own git worktree/branch; merged into the main tree through a serialized queue when it finishes."},
+                                "scope": {"type": "array", "items": {"type": "string"}, "description": "optional: path globs this task will write (e.g. [\"src/net/**\"]). Advisory: told to the agent, and overlapping scopes across the batch produce a warning."}
                             },
                             "required": ["task"]
                         }
@@ -1077,7 +1079,7 @@ async fn run_parallel(
                 .agent
                 .clone()
                 .unwrap_or_else(|| GENERAL_PURPOSE_NAME.to_string());
-            let task = item.task.clone();
+            let task = with_scope_note(&item.task, &item.scope);
             let out = run_item(l, &item, &task, scope, &run_cwd).await;
             (display, out)
         }
@@ -1091,6 +1093,18 @@ async fn run_parallel(
         out.content = format!("{}\n\n{}", notes.join("\n"), out.content);
     }
     out
+}
+
+/// Tell the agent the write scope it was given (advisory, M5).
+fn with_scope_note(task: &str, scope: &[String]) -> String {
+    if scope.is_empty() {
+        return task.to_string();
+    }
+    format!(
+        "{task}\n\nWrite scope: {}. Other agents are editing other parts of the repo in parallel; \
+         keep your edits inside this scope and say in your report if you had to go outside it.",
+        scope.iter().map(|g| format!("`{g}`")).collect::<Vec<_>>().join(", ")
+    )
 }
 
 /// Literal part of a scope glob up to its first wildcard, and whether
@@ -1220,7 +1234,7 @@ async fn run_chain_steps(
 ) -> ToolOutput {
     let mut previous = String::new();
     let mut steps: Vec<(String, ToolOutput)> = Vec::new();
-    for (i, item) in items.into_iter().enumerate() {
+    for item in items {
         let task = substitute_previous(&item.task, &previous);
         let run_cwd = resolve_cwd(base_cwd, item.cwd.as_deref());
         let display = item
@@ -1232,10 +1246,15 @@ async fn run_chain_steps(
         previous = out.content.clone();
         steps.push((display, out));
         if failed {
-            return format_chain(&steps, Some(i));
+            break;
         }
     }
-    format_chain(&steps, None)
+    let failed_at = steps.iter().position(|(_, o)| o.is_error);
+    let mut out = format_chain(&steps, failed_at);
+    if let Some(v) = batch_verify(&l.spec.merge, base_cwd, steps.iter().map(|(_, o)| o)).await {
+        out.content = format!("{v}\n\n{}", out.content);
+    }
+    out
 }
 
 /// Child argv (pure). No credentials; the transcript lives in the agent dir.
@@ -1458,6 +1477,13 @@ fn finish_worktree_and_record(dir: &Path, id: &str, wt: &crate::worktree::Worktr
 
 /// Append the outcome line to `report.md` and set `worktree_outcome:`.
 fn record_worktree_outcome(dir: &Path, wt: &crate::worktree::Worktree, outcome: &crate::worktree::WorktreeOutcome) {
+    // A late retry (the pending waiter and `/agents merge` racing) finds
+    // the worktree already gone; never let that bury a landed merge.
+    if matches!(outcome, crate::worktree::WorktreeOutcome::Error(_))
+        && matches!(recorded_worktree_outcome(dir).as_deref(), Some("merged" | "removed"))
+    {
+        return;
+    }
     let line = wt.report_line(outcome);
     let report_path = dir.join("report.md");
     if let Ok(mut f) = std::fs::OpenOptions::new()
@@ -4614,6 +4640,145 @@ fallback = ['beta/org/fallback', 'beta/org/third']
         assert!(!String::from_utf8_lossy(&branch_list.stdout).trim().is_empty(), "branch should be kept");
 
         let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    fn scoped(name: &str, scope: &[&str]) -> AgentItem {
+        let mut it = parse_item(&json!({"task": "t", "name": name}), "tasks[0]").unwrap();
+        it.scope = scope.iter().map(|s| s.to_string()).collect();
+        it
+    }
+
+    #[test]
+    fn m5_scope_parses_and_rejects_bad_shapes() {
+        let it = parse_item(&json!({"task": "t", "scope": ["src/a/**", "README.md"]}), "tasks[0]").unwrap();
+        assert_eq!(it.scope, vec!["src/a/**", "README.md"]);
+        assert!(parse_item(&json!({"task": "t", "scope": "src/**"}), "tasks[0]").unwrap_err().contains("tasks[0].scope"));
+        assert!(parse_item(&json!({"task": "t", "scope": [""]}), "tasks[0]").is_err());
+        assert!(parse_item(&json!({"task": "t", "scope": [1]}), "tasks[0]").is_err());
+        let props = &AgentTool::default().spec().parameters["properties"]["tasks"]["items"]["properties"];
+        assert_eq!(props["scope"]["type"], "array");
+        assert_eq!(props["isolation"]["enum"], json!(["worktree"]));
+        assert!(with_scope_note("do it", &["src/a/**".into()]).contains("Write scope: `src/a/**`"));
+        assert_eq!(with_scope_note("do it", &[]), "do it");
+    }
+
+    #[test]
+    fn m5_scope_overlap_is_a_pairwise_soft_warning() {
+        assert!(scopes_overlap("src/a/**", "src/a/x.rs"));
+        assert!(scopes_overlap("src/**", "src/b/**"));
+        assert!(scopes_overlap("src/a", "src/a/x.rs"));
+        assert!(scopes_overlap("./src/foo*", "src/foobar.rs"));
+        assert!(scopes_overlap("**/*.rs", "src/x.rs"));
+        assert!(!scopes_overlap("src/a/**", "src/b/**"));
+        assert!(!scopes_overlap("src/a.rs", "src/ab.rs"));
+        assert!(!scopes_overlap("src/a/**", "docs/**"));
+        let items = vec![scoped("Ada", &["src/net/**"]), scoped("Bo", &["src/ui/**"]), scoped("Cy", &["src/net/http.rs"]), scoped("Di", &[])];
+        let w = scope_overlap_warnings(&items);
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].contains("Ada") && w[0].contains("Cy") && w[0].contains("chain"), "{}", w[0]);
+    }
+
+    #[test]
+    fn m5_auto_worktree_isolates_parallel_writers_in_a_repo_only() {
+        let repo = tmp_repo("m5auto");
+        let on = MergePolicy { auto_worktree: true, ..Default::default() };
+        let mut items = vec![scoped("A", &[]), scoped("B", &[]), scoped("R", &[])];
+        items[2].tools = Some(vec!["read".into(), "grep".into()]);
+        // Off: untouched.
+        assert!(apply_auto_worktree(&MergePolicy::default(), &mut items, &repo).is_none());
+        assert!(items.iter().all(|i| i.isolation.is_none()));
+        let note = apply_auto_worktree(&on, &mut items, &repo).expect("note");
+        assert!(note.contains("2 parallel write task"), "{note}");
+        assert_eq!(items.iter().map(|i| i.isolation.is_some()).collect::<Vec<_>>(), [true, true, false]);
+        // One writer only: nothing to isolate from.
+        let mut single = vec![scoped("A", &[]), items[2].clone()];
+        assert!(apply_auto_worktree(&on, &mut single, &repo).is_none());
+        // Not a git repo: left alone.
+        let plain = tmp("m5auto-plain");
+        let mut two = vec![scoped("A", &[]), scoped("B", &[])];
+        assert!(apply_auto_worktree(&on, &mut two, &plain).is_none());
+        let _ = std::fs::remove_dir_all(&repo);
+        let _ = std::fs::remove_dir_all(&plain);
+    }
+
+    /// M5 end to end through the tool: two parallel worktree writers both
+    /// merge (serialized), the integration verify runs on the main tree.
+    /// A failing per-worktree verify keeps the branch and tells the
+    /// orchestrator `verify_failed`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn m5_parallel_worktrees_merge_then_verify_on_main_tree() {
+        let repo = tmp_repo("m5par");
+        // The child writes a file named after its agent id.
+        let script = "echo x > \"file-$NANOPI_AGENT_ID.txt\"; echo '{OK_ENV}'".replace("{OK_ENV}", OK_ENV);
+        let mut l = launcher(&script, 8, 4);
+        l.spec.merge = MergePolicy {
+            verify: Some("ls file-*.txt > /dev/null && touch .verified-$(ls file-*.txt | wc -l | tr -d ' ')".into()),
+            auto_worktree: true,
+            ..Default::default()
+        };
+        let items = vec![scoped("A", &["file-a1.txt"]), scoped("B", &["file-a2.txt"])];
+        let out = run_parallel(&l, items, AgentScope::User, &repo).await;
+        assert!(!out.is_error, "{}", out.content);
+        assert!(out.content.contains("auto_worktree: isolated 2"), "{}", out.content);
+        assert!(out.content.contains("integration verify on main tree after 2 merge(s): passed"), "{}", out.content);
+        assert!(repo.join("file-a1.txt").exists() && repo.join("file-a2.txt").exists());
+        // Verify in each worktree saw 1 file; on the main tree, 2.
+        assert!(repo.join(".verified-2").exists());
+
+        // Now a verify that always fails: nothing lands.
+        l.spec.merge.verify = Some("echo nope >&2; exit 1".into());
+        let item = scoped("C", &[]);
+        let task = item.task.clone();
+        let mut item = item;
+        item.isolation = Some("worktree".into());
+        let out = run_item(&l, &item, &task, AgentScope::User, &repo).await;
+        assert!(out.content.contains("verify_failed"), "{}", out.content);
+        assert_eq!(out.metadata.as_ref().unwrap()["worktree_outcome"], "verify_failed");
+        assert!(!repo.join("file-a3.txt").exists());
+        let dir = repo.join(".nanopi/agents").join(l.registry.run_id()).join("a3");
+        assert!(std::fs::read_to_string(dir.join("report.md")).unwrap().contains("VERIFY FAILED"));
+
+        // `/agents merge` with a passing verify lands the kept branch.
+        l.spec.merge.verify = None;
+        let (_, wt) = check_mergeable(&l.registry, "a3").unwrap();
+        let line = {
+            let out = crate::worktree::retry(&wt, "a3", &l.spec.merge.options());
+            record_worktree_outcome(&dir, &wt, &out);
+            wt.report_line(&out)
+        };
+        assert!(line.contains("merged"), "{line}");
+        assert!(repo.join("file-a3.txt").exists());
+        assert!(check_mergeable(&l.registry, "a3").unwrap_err().contains("merged"));
+        assert!(check_mergeable(&l.registry, "a1").unwrap_err().contains("merged"));
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// M5: a dirty main tree no longer counts as a conflict: the run is
+    /// recorded `pending` (no waiter when the window is zero).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn m5_dirty_main_tree_records_pending() {
+        let repo = tmp_repo("m5pend");
+        let script = "echo 'worktree change' > other.txt; echo '{OK_ENV}'".replace("{OK_ENV}", OK_ENV);
+        let l = launcher(&script, 8, 4);
+        let prepared = prepare_run(&l, &agent_fixture(), "t", &repo, None, None, Some("worktree")).unwrap();
+        std::fs::write(repo.join("README.md"), "user is editing\n").unwrap();
+        let out = run_body(&l.registry, prepared).await;
+        assert_eq!(out.metadata.as_ref().unwrap()["worktree_outcome"], "pending");
+        let dir = repo.join(".nanopi/agents").join(l.registry.run_id()).join("a1");
+        assert!(std::fs::read_to_string(dir.join("report.md")).unwrap().contains("PENDING"));
+        assert_eq!(std::fs::read_to_string(repo.join("README.md")).unwrap(), "user is editing\n");
+        assert!(!repo.join("other.txt").exists());
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn m5_resolve_brief_stays_in_the_worktree() {
+        let wt = crate::worktree::from_front_matter("/r/.nanopi/worktrees/x-a4", "nanopi/x/a4").unwrap();
+        let b = resolve_brief(&wt, "main", "CONFLICT (content): README.md", Some("cargo test -q"));
+        assert!(b.contains("git merge main") && b.contains("/r/.nanopi/worktrees/x-a4"));
+        assert!(b.contains("never edit") && b.contains("cargo test -q") && b.contains("README.md"));
     }
 
     /// ISO-02: an agent stopped mid-run (the dispatch future dropped,

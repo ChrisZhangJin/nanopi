@@ -663,7 +663,8 @@ base_url = "https://api.openai.com/v1"
 # pool = ["anthropic/*", "gateway/org/coder"]
 # fallback = ["anthropic/claude-sonnet-4-5", "gateway/org/coder"]
 # fallback_cross_account = true          # set false to restrict fallback to one account
-# auto_worktree = true
+# auto_worktree = true                  # isolate parallel write batches in git worktrees
+# merge_wait_minutes = 10                # how long a merge waits for your uncommitted edits (0 = no wait)
 #
 # [workers.overrides]
 # verifier = "gateway/org/coder"
@@ -675,4 +676,5 @@ base_url = "https://api.openai.com/v1"
 # Optional account limits belong in accounts.toml: [accounts.<id>] max_concurrency = 2
 #
 # [verify]
-# command = "cargo test -q"
+# command = "cargo test -q"             # runs in each worktree before its merge, and on the main tree after a batch
+# timeout_secs = 600
