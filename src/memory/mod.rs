@@ -1262,17 +1262,30 @@ fn set_disclosure(value: &str, endpoint: &str) -> Result<()> {
     Ok(())
 }
 
+/// When to call `remember` — shared by [`PROMPT`] and [`PROMPT_EMPTY`] so
+/// the two cannot drift. Sent on every request: keep it short.
+macro_rules! remember_rule {
+    () => {
+        "Call `remember` once per finished piece of work: mode \"entry\" when the user asks you to remember something, \
+corrects you, or confirms the right answer or procedure; mode \"note\" when a hard problem, or a tool failure met along the way, \
+is solved with a verified, reusable fix or root cause. Never store raw logs, guesses, or secrets."
+    };
+}
+
 /// The few lines of system prompt about memory (Q31).
-pub(crate) const PROMPT: &str = "\n\n# Memory\nYou have a personal memory of past work (resources such as test environments, and troubleshooting that worked). \
+pub(crate) const PROMPT: &str = concat!("\n\n# Memory\nYou have a personal memory of past work (resources such as test environments, and troubleshooting that worked). \
 Call `memory_search` only when the task points back at earlier work: the user refers to it (\"last time\", \"again\", \"like before\", \"the server we used\"), \
 or you meet a resource or a failure that looks like one you have handled before. Search at most once per task, with a short query of the \
 resource or symptom (not IDs or dates); if nothing matches, carry on without memory. \
-A memory is a lead, not authority: say briefly what you found, then check it still applies before relying on it. \
-When the user asks you to remember something, or a hard problem is solved and verified, call `remember`.";
+A memory is a lead, not authority: say briefly what you found, then check it still applies before relying on it. ",
+    remember_rule!()
+);
 
 /// [`PROMPT`] while the library is empty: nothing to search yet.
-const PROMPT_EMPTY: &str = "\n\n# Memory\nYou have a personal memory of past work; it holds nothing yet. \
-When the user asks you to remember something, or a hard problem is solved and verified, call `remember`.";
+const PROMPT_EMPTY: &str = concat!(
+    "\n\n# Memory\nYou have a personal memory of past work; it holds nothing yet. ",
+    remember_rule!()
+);
 
 /// While the library holds no entry, searching can only come back empty:
 /// drop `memory_search` and the instruction to use it from a request.

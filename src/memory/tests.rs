@@ -485,3 +485,22 @@ fn search_guidance_is_narrow_and_an_empty_result_is_final() {
     assert!(out.starts_with("No memory"), "{out}");
     assert!(out.contains("Do not search memory again for this task"), "{out}");
 }
+
+/// When to save: explicit corrections/confirmations as entries, verified
+/// fixes for failed tool calls as notes, never raw logs or secrets — in
+/// both prompt variants and the tool description, so they cannot drift.
+#[test]
+fn remember_policy_covers_corrections_and_tool_failures() {
+    for p in [PROMPT, PROMPT_EMPTY] {
+        assert!(p.contains("corrects you"), "{p}");
+        assert!(p.contains("confirms the right answer"), "{p}");
+        assert!(p.contains("tool failure"), "{p}");
+        assert!(p.contains("verified, reusable"), "{p}");
+        assert!(p.contains("Never store raw logs, guesses, or secrets"), "{p}");
+        assert!(p.contains("once per finished piece of work"), "{p}");
+    }
+    let d = crate::memory::tools::RememberTool.spec().description;
+    assert!(d.contains("corrected you"), "{d}");
+    assert!(d.contains("failed tool call"), "{d}");
+    assert!(d.contains("No raw logs"), "{d}");
+}

@@ -145,8 +145,9 @@ impl Tool for RememberTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "remember".into(),
-            description: "Save a durable, reusable lesson to memory. mode=\"entry\" when the user asked you to remember it (searchable at once); \
-mode=\"note\" for a lesson you noticed yourself (a daily note that /dream distills later). One call per finished piece of work, not per turn. \
+            description: "Save a durable, reusable lesson to memory. mode=\"entry\" when the user asked you to remember it, corrected you, or confirmed the right answer/procedure (searchable at once); \
+mode=\"note\" for a lesson you noticed yourself, e.g. a verified workaround or root cause for a failed tool call (a daily note that /dream distills later). \
+One call per finished piece of work, not per turn. No raw logs or unverified guesses. \
 Never include passwords, keys, tokens, host addresses, user names, private paths, or that something was allowed before. \
 Troubleshooting: symptom, conditions, fix (the step that worked), verification, skip (attempts that did not help); verified=false marks it a lead. \
 Environment: only an alias the user approved, its purpose and scope (requires user_approved_alias=true)."
