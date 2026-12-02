@@ -544,6 +544,10 @@ struct OrchestratorDecision {
 /// must never end up granting more. An explicit `orchestrator = true`
 /// still wins — the user named both, so honour the more specific
 /// request and say so rather than silently picking one.
+pub fn startup_orchestrator_enabled(experimental: &crate::config::ExperimentalConfig, tools_allow: &[String]) -> bool {
+    startup_orchestrator_decision(experimental, tools_allow).on
+}
+
 fn startup_orchestrator_decision(
     experimental: &crate::config::ExperimentalConfig,
     tools_allow: &[String],
@@ -714,13 +718,6 @@ pub async fn run_tui_mode(
     // without first paying for every MCP server's startup.
     let mut registry = tui_registry(&tools_allow, None).map_err(|e| anyhow::anyhow!("{e}"))?;
 
-    // Merge `<nanopi_home>/models.json` over the compiled catalogue,
-    // creating or refreshing it as needed. Must run before the Agent is
-    // built: `context_window` feeds both the status bar and
-    // auto-compaction, and a user's entry has to be in force from the
-    // first turn. Writes are allowed here (interactive); print mode
-    // passes false.
-    crate::model_catalogue::init(true);
 
     // Connect every `mcp.json` server and register their tools into the
     // standard registry. Before the Agent is built, so the tools are in
@@ -939,6 +936,7 @@ pub async fn run_tui_mode(
         // runs detached from the turn and keeps going if it is cancelled.
         reg.set_detach_foreground(true);
     }
+    if app.orchestrator { maybe_orchestrator_setup(&mut terminal, &mut app)?; }
     let mut result =
         run_app(&mut terminal, &mut app, agent_slot.clone(), &mut exit_signals).await;
     // SIGHUP means the terminal is gone, so the next draw usually fails
@@ -1268,6 +1266,7 @@ struct App {
     /// `/profile create <name>` in progress: while Some, Enter feeds the
     /// input line to the wizard and Esc / Ctrl-C cancel it.
     profile_wizard: Option<ProfileWizard>,
+    orchestrator_setup: Option<crate::wizard::OrchestratorSetup>,
     /// `/goal`: the active goal, the last one that resolved, a counter
     /// that tells a stale verdict from a current one, and the running
     /// evaluation.
@@ -1569,6 +1568,7 @@ impl App {
             capture_key_for: None,
             sudo_pending: None,
             profile_wizard: None,
+            orchestrator_setup: None,
             goal: None,
             goal_done: None,
             goal_gen: 0,
@@ -1906,7 +1906,7 @@ enum KeyAction {
 /// handled, the palette's open/closed state is re-synced against the
 /// input buffer (open ⇔ first line starts with `/`).
 fn interpret_key(app: &mut App, k: KeyEvent) -> KeyAction {
-    if app.profile_wizard.is_some() {
+    if app.profile_wizard.is_some() || app.orchestrator_setup.is_some() {
         let ctrl_c = k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL);
         if (k.code == KeyCode::Esc && k.modifiers.is_empty()) || ctrl_c {
             app.input.clear();
@@ -2569,7 +2569,7 @@ fn slash_line(input: &str) -> &str {
 /// the built-in list — mirrors PI's autocomplete provider
 /// (interactive-mode.ts:649-661).
 fn sync_palette(app: &mut App) {
-    if app.profile_wizard.is_some() {
+    if app.profile_wizard.is_some() || app.orchestrator_setup.is_some() {
         app.palette = None;
         return;
     }
@@ -3468,7 +3468,7 @@ fn apply_orchestrator_mode(app: &mut App, agent: &mut Agent, on: bool) {
 /// now.
 fn orchestrator_aware_base_prompt(agent: &Agent, orchestrator: bool) -> String {
     let tool_names = agent.registry.names();
-    crate::agent::build::compose_system_prompt_mode(
+    let mut prompt = crate::agent::build::compose_system_prompt_mode(
         &agent.cwd,
         &tool_names,
         &agent.skills,
@@ -3476,7 +3476,13 @@ fn orchestrator_aware_base_prompt(agent: &Agent, orchestrator: bool) -> String {
         &agent.prompt_overrides,
         orchestrator,
         &crate::mcp::catalogue::available(),
-    )
+    );
+    if orchestrator && tool_names.iter().any(|n| n == "agent") {
+        if let Some(routing) = crate::tool::agent::worker_routing() {
+            prompt.push_str(&crate::agent::system_prompt::worker_roster(&routing));
+        }
+    }
+    prompt
 }
 
 /// Outcome of attempting to flip `app.orchestrator`, pulled out as a pure
@@ -3793,8 +3799,8 @@ async fn run_app(
                 // ever run — would sit unheard until the user typed
                 // something, which is the silent-drop shape all over
                 // again.
-                if compacting(app) {
-                    // Nothing new starts until the pass is over.
+                if compacting(app) || app.orchestrator_setup.is_some() || app.profile_wizard.is_some() {
+                    // Nothing new starts while a modal setup or compaction is active.
                 } else if app.status != Status::Streaming && turn_task.is_none() {
                     if let Some(text) = pick_follow_up(None, &mut follow_up_slot, &mut agent_report_slot) {
                         handle_action(
@@ -3817,7 +3823,7 @@ async fn run_app(
                 // "ask"): show it and hold keys for the answer.
                 poll_sudo_request(term, app)?;
                 // /goal verdicts and retries, /loop iterations.
-                let idle = app.status != Status::Streaming && turn_task.is_none() && !compacting(app);
+                let idle = app.status != Status::Streaming && turn_task.is_none() && !compacting(app) && app.orchestrator_setup.is_none();
                 // A hand-off that waited for agents: go once everything
                 // has settled (their reports normally arrive as a turn,
                 // and that turn's end hands off; this covers the rest).
@@ -4427,7 +4433,16 @@ async fn handle_action(
                 Err(e) => command_lines(term, [format!("model: {e}")])?,
             }
         }
-        KeyAction::Account(arg) => handle_account_command(term, app, &arg).await?,
+        KeyAction::Account(arg) => {
+            let mut slot = agent_slot.lock().await;
+            let mutating = matches!(arg.split_whitespace().next(), Some("add" | "remove" | "import"));
+            if mutating && slot.is_none() {
+                command_lines(term, ["account: wait for the current turn to finish".into()])?;
+            } else {
+                let changed = handle_account_command(term, app, &arg).await?;
+                if changed { refresh_account_routing(app, slot.as_mut()); }
+            }
+        }
         KeyAction::Models(arg) => handle_models_command(term, app, &arg).await?,
         KeyAction::NewSession => {
             close_agent_panel(term, app)?;
@@ -5094,6 +5109,7 @@ async fn handle_action(
                                 .add_modifier(Modifier::ITALIC),
                         )]),
                     )?;
+                    if new_val { maybe_orchestrator_setup(term, app)?; }
                 }
                 OrchestratorToggleOutcome::RefusedBusy => {
                     drop(g);
@@ -5850,9 +5866,21 @@ async fn handle_action(
             handle_profile(term, app, agent_slot, cmd).await?;
         }
         KeyAction::ProfileWizardInput(text) => {
-            profile_wizard_input(term, app, text).await?;
+            if app.orchestrator_setup.is_some() {
+                orchestrator_setup_input(term, app, agent_slot, &text).await?;
+            } else {
+                let account_wizard = app.profile_wizard.as_ref().is_some_and(|w| w.account_home.is_some());
+                profile_wizard_input(term, app, text).await?;
+                if account_wizard && app.profile_wizard.is_none() {
+                    refresh_account_routing(app, agent_slot.lock().await.as_mut());
+                }
+            }
         }
         KeyAction::ProfileWizardCancel => {
+            if app.orchestrator_setup.take().is_some() {
+                app.status_note = None;
+                command_lines(term, ["Orchestrator setup cancelled; worker routing unchanged.".into()])?;
+            }
             if let Some(w) = app.profile_wizard.take() {
                 app.status_note = None;
                 // An untouched folder goes away; one holding a draft stays
@@ -7102,6 +7130,7 @@ async fn poll_goal_and_loop(
     }
     let modal = app.sudo_pending.is_some()
         || app.profile_wizard.is_some()
+        || app.orchestrator_setup.is_some()
         || app.summarize_task.is_some()
         || app.command_task.is_some()
         || app.pending_fork.is_some()
@@ -7568,20 +7597,98 @@ fn command_lines(term: &mut Term, lines: impl IntoIterator<Item = String>) -> Re
     Ok(())
 }
 
-async fn handle_account_command(term: &mut Term, app: &mut App, arg: &str) -> Result<()> {
+fn maybe_orchestrator_setup(term: &mut Term, app: &mut App) -> Result<()> {
+    let (Ok(cfg), Some(home)) = (crate::config::load_config(&app.cwd), crate::paths::nanopi_home()) else { return Ok(()); };
+    if !crate::wizard::needs_orchestrator_setup(&cfg) { return Ok(()); }
+    let models = crate::account::AccountStore::load_in(&home)
+        .map(|store| crate::worker_routing::discovered(&home, &store));
+    let models = match models {
+        Ok(models) if !models.is_empty() => models,
+        Ok(_) => return command_lines(term, ["Orchestrator setup: no account models available. Use /account add and /models refresh, then /orchestrator on to retry. Worker routing unchanged.".into()]),
+        Err(e) => return command_lines(term, [format!("Orchestrator setup unavailable: {e}")]),
+    };
+    command_lines(term, ["Orchestrator setup • select by number (Esc leaves worker routing unchanged)".into(),
+        "  #   account/model | tier | relative cost | speed | context | tags".into()])?;
+    command_lines(term, models.iter().enumerate().map(|(i, m)| format!("  {}. {} | {}", i + 1,
+        agents_strip::sanitize(&m.id), crate::worker_routing::describe(m))))?;
+    app.input.clear();
+    app.palette = None;
+    let setup = crate::wizard::OrchestratorSetup::new(models);
+    app.status_note = Some(format!("{} (Esc cancels)", setup.prompt()));
+    app.orchestrator_setup = Some(setup);
+    Ok(())
+}
+
+async fn orchestrator_setup_input(term: &mut Term, app: &mut App, agent: &Arc<Mutex<Option<Agent>>>, input: &str) -> Result<()> {
+    let Some(setup) = app.orchestrator_setup.as_mut() else { return Ok(()); };
+    let answers = match setup.answer(input) {
+        Ok(Some(a)) => a,
+        Ok(None) => {
+            app.status_note = Some(format!("{} (Esc cancels)", setup.prompt()));
+            return Ok(());
+        }
+        Err(e) => return command_lines(term, [e]),
+    };
+    let mut guard = agent.lock().await;
+    let Some(a) = guard.as_mut() else { return command_lines(term, ["A turn is still running; try again once it finishes.".into()]); };
+    let apply = || -> std::result::Result<_, String> {
+        use crate::{account::{AccountStore, ModelRef}, wizard};
+        let home = crate::paths::nanopi_home().ok_or("Cannot resolve nanopi home")?;
+        let profile = crate::profile::current();
+        let path = crate::profile::config_path_in(&home, &profile);
+        let store = AccountStore::load_in(&home)?;
+        let reference: ModelRef = answers.model.parse()?;
+        let cfg = crate::config::load_config(&app.cwd).map_err(|_| "Cannot load active profile")?;
+        let worker: ModelRef = answers.default.parse()?;
+        if crate::config::project_worker_pool(&app.cwd)?.is_some_and(|w| {
+            !w.allows_model(worker.account_or(""), worker.model(), reference.account_or(""))
+        }) { return Err("The current project's pool excludes the selected worker default. Esc to restart setup.".into()); }
+        let env = |k: &str| std::env::var(k).ok();
+        let mut ep = store.resolve_model(&reference, "", env)?;
+        // Resolve just the two selected endpoints, without any network probe.
+        if worker != reference { store.resolve_model(&worker, "", env)?; }
+        ep.inline_think_tags = cfg.inline_think_tags;
+        wizard::save_orchestrator_setup(&home, &path, &answers)?;
+        let cfg = crate::config::load_config(&app.cwd).map_err(|_| "Setup saved; reload the profile to apply it")?;
+        Ok((home, cfg, ep, path))
+    };
+    match apply() {
+        Ok((home, cfg, ep, path)) => {
+            app.orchestrator_setup = None;
+            app.status_note = None;
+            swap_endpoint(app, a, &ep);
+            refresh_worker_routing(&home, &cfg, &ep);
+            apply_orchestrator_mode(app, a, true);
+            command_lines(term, [format!("Orchestrator setup saved to {}", path.display())])
+        }
+        Err(e) => command_lines(term, [format!("Orchestrator setup: {e}")]),
+    }
+}
+
+fn refresh_account_routing(app: &App, agent: Option<&mut Agent>) {
+    let (Some(a), Some(home), Ok(cfg)) = (agent, crate::paths::nanopi_home(), crate::config::load_config(&app.cwd)) else { return; };
+    let Ok(store) = crate::account::AccountStore::load_in(&home) else { return; };
+    crate::tool::agent::update_launch_spec(|s| {
+        if let Some(parent) = s.parent.clone() { s.configure(&home, store, &cfg, parent); }
+    });
+    a.context.tools = a.registry.all_specs();
+    a.set_system_base(orchestrator_aware_base_prompt(a, app.orchestrator));
+}
+
+async fn handle_account_command(term: &mut Term, app: &mut App, arg: &str) -> Result<bool> {
     use crate::{account::AccountStore, account_ui, discovery, wizard};
     let Some(home) = crate::paths::nanopi_home() else {
-        return command_lines(term, ["account: cannot resolve ~/.nanopi".into()]);
+        return command_lines(term, ["account: cannot resolve ~/.nanopi".into()]).map(|_| false);
     };
     let words: Vec<_> = arg.split_whitespace().collect();
     if let ["add", id] = words.as_slice() {
-        if let Err(e) = wizard::check_new_account(&home, id) { return command_lines(term, [format!("account: {e}")]); }
+        if let Err(e) = wizard::check_new_account(&home, id) { return command_lines(term, [format!("account: {e}")]).map(|_| false); }
         let (flow, reply) = wizard::Flow::start(Default::default());
         app.profile_wizard = Some(ProfileWizard {
             name: (*id).into(), flow, target: wizard::WizardTarget::in_dir(&home),
             account_home: Some(home), prompt: String::new(),
         });
-        return profile_wizard_drive(term, app, reply).await;
+        return profile_wizard_drive(term, app, reply).await.map(|_| false);
     }
     let result: std::result::Result<Vec<String>, String> = async {
         match words.as_slice() {
@@ -7600,7 +7707,9 @@ async fn handle_account_command(term: &mut Term, app: &mut App, arg: &str) -> Re
             _ => Err("usage: /account [list | add <id> | remove <id> | test <id> | import [--dry-run]]".into()),
         }
     }.await;
-    command_lines(term, result.unwrap_or_else(|e| vec![format!("account: {e}")]))
+    let changed = result.is_ok() && matches!(words.as_slice(), ["remove", _] | ["import"]);
+    command_lines(term, result.unwrap_or_else(|e| vec![format!("account: {e}")]))?;
+    Ok(changed)
 }
 
 async fn handle_models_command(term: &mut Term, app: &App, arg: &str) -> Result<()> {
@@ -7676,8 +7785,18 @@ fn swap_endpoint(app: &mut App, a: &mut Agent, ep: &crate::account::ResolvedEndp
     a.api_key = ep.api_key.clone();
     app.model = ep.model.clone();
     app.set_footer_vendor(ep.vendor(), &ep.base_url);
-    // Worker routing is handled by a later milestone; selecting the
-    // orchestrator here does not rewrite the configured child launch spec.
+    // A session-only selection deliberately does not rewrite the worker pool or default.
+}
+
+fn refresh_worker_routing(home: &std::path::Path, cfg: &crate::config::Config, ep: &crate::account::ResolvedEndpoint) {
+    let store = crate::account::AccountStore::load_in(home).unwrap_or_default();
+    crate::tool::agent::update_launch_spec(|s| {
+        s.configure(home, store, cfg, ep.clone());
+        let limits = cfg.agent.resolve();
+        s.limits.max_turns = limits.max_turns;
+        s.limits.token_budget = limits.token_budget;
+        s.limits.timeout = std::time::Duration::from_secs(limits.timeout_secs);
+    });
 }
 
 fn profile_segment(name: &str) -> Option<String> {
@@ -7909,13 +8028,7 @@ async fn handle_profile_use(
         let mut g = agent.lock().await;
         if let Some(a) = g.as_mut() { swap_endpoint(app, a, &ep); }
     }
-    crate::tool::agent::update_launch_spec(|s| {
-        s.model = Some(ep.model.clone());
-        s.base_url = Some(ep.base_url.clone());
-        s.api_key = Some(ep.api_key.clone());
-        s.api_kind = ep.api_kind.clone();
-        s.vendor = Some(ep.vendor().id().to_owned());
-    });
+    refresh_worker_routing(home, &cfg, &ep);
     insert_line(
         term,
         Line::from(vec![Span::styled(
@@ -7925,7 +8038,9 @@ async fn handle_profile_use(
     )?;
     // Hooks, skills, extensions and the system prompt, from the new
     // profile (load_config now reads it).
-    handle_reload(term, app, agent).await
+    handle_reload(term, app, agent).await?;
+    if app.orchestrator { maybe_orchestrator_setup(term, app)?; }
+    Ok(())
 }
 
 async fn handle_reload(
@@ -9801,6 +9916,9 @@ fn stats_footer(app: &App, width: usize) -> Line<'static> {
             seg,
             Style::default().fg(Color::Yellow).add_modifier(Modifier::ITALIC),
         ));
+    }
+    if let Some(r) = app.orchestrator.then(crate::tool::agent::worker_routing).flatten() {
+        l2.push(Span::styled(format!(" · workers: {} models", r.models.len()), Style::default().fg(Color::DarkGray)));
     }
     for seg in goal_loop_segments(app, std::time::Instant::now()) {
         l2.push(Span::raw(" · "));
@@ -12600,6 +12718,7 @@ mod tests {
         )
         .unwrap();
         let entry = crate::agent_registry::AgentEntry {
+            route: Default::default(),
             id: id.to_string(),
             pid: None,
             state,
@@ -12867,6 +12986,7 @@ mod tests {
         )
         .unwrap();
         let entry = crate::agent_registry::AgentEntry {
+            route: Default::default(),
             id: "a1".into(),
             pid: None,
             state: crate::agent_registry::AgentState::Running,
@@ -12923,6 +13043,19 @@ mod tests {
     }
 
     // ─────── profiles ───────
+
+    #[test]
+    fn orchestrator_setup_owns_keys_without_opening_slash_palette() {
+        let mut app = mkapp();
+        app.orchestrator_setup = Some(crate::wizard::OrchestratorSetup::new(vec![]));
+        interpret_key(&mut app, KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+        sync_palette(&mut app);
+        assert!(app.palette.is_none());
+        assert!(matches!(interpret_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            KeyAction::ProfileWizardInput(s) if s == "/"));
+        assert!(matches!(interpret_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            KeyAction::ProfileWizardCancel));
+    }
 
     #[test]
     fn profile_slash_parses_subcommands() {

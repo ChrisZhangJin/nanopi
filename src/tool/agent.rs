@@ -37,46 +37,45 @@ use tokio_util::sync::CancellationToken;
 use crate::agent::agents::{discover_agents, AgentConfig, AgentScope, AgentSource, GENERAL_PURPOSE_NAME};
 use crate::agent::brief::{render_brief_with_meta, render_report, BriefMeta, BriefSpec, ReportMeta};
 use crate::agent::context::ToolSpec;
+use crate::account::ResolvedEndpoint;
 use crate::archive;
+use crate::worker_routing::{RouteRecord, WorkerRouting};
 use crate::mode::print::JsonEnvelope;
 use crate::agent_registry::{self, AgentState, ChildGuard, AgentRegistry};
 use crate::tool::{ExecutionMode, Tool, ToolContext, ToolError, ToolOutput};
 
-/// Provider/limit settings a child inherits from its parent (D-01).
-/// The API key travels via `OPENAI_API_KEY` only — never argv (T-01-12).
-#[derive(Debug, Clone)]
+/// Common settings plus the parent's fallback endpoint and a fixed roster
+/// snapshot. Every actual child gets its own resolved endpoint at dispatch.
+#[derive(Clone, Default)]
 pub struct ChildLaunchSpec {
-    pub model: Option<String>,
-    pub base_url: Option<String>,
-    pub api_kind: Option<String>,
-    pub api_key: Option<String>,
-    /// Parent's resolved project trust: `--approve` / `--distrust`, so the
-    /// child never prompts.
+    pub limits: ChildLimits,
+    pub parent: Option<ResolvedEndpoint>,
+    pub routing: Option<Arc<WorkerRouting>>,
+    pub account_key_envs: Vec<String>,
+    pub profile: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ChildLimits {
     pub trust: Option<bool>,
     pub max_turns: u32,
     pub token_budget: u64,
     pub timeout: Duration,
-    /// The active provider's vendor id (`vendor::Vendor::id()`), used by
-    /// [`validate_model`] to reject inline model overrides from a
-    /// different vendor (D-05). `None`/`"fallback"` means "accept any
-    /// registry-known model" (custom endpoint, catalogue doesn't apply).
-    pub vendor: Option<String>,
 }
 
-impl Default for ChildLaunchSpec {
+impl Default for ChildLimits {
     fn default() -> Self {
         let c = crate::config::AgentConfig::default();
-        Self {
-            model: None,
-            base_url: None,
-            api_kind: None,
-            api_key: None,
-            trust: None,
-            max_turns: c.max_turns,
-            token_budget: c.token_budget,
-            timeout: Duration::from_secs(c.timeout_secs),
-            vendor: None,
-        }
+        Self { trust: None, max_turns: c.max_turns, token_budget: c.token_budget, timeout: Duration::from_secs(c.timeout_secs) }
+    }
+}
+
+impl ChildLaunchSpec {
+    pub fn configure(&mut self, home: &Path, store: crate::account::AccountStore, cfg: &crate::config::Config, parent: ResolvedEndpoint) {
+        self.profile = Some(crate::profile::current());
+        self.account_key_envs = store.accounts().values().filter_map(|a| a.key_env.clone()).collect();
+        self.routing = WorkerRouting::new(home, store, cfg, &parent).map(Arc::new);
+        self.parent = Some(parent);
     }
 }
 
@@ -100,6 +99,10 @@ pub fn update_launch_spec(f: impl FnOnce(&mut ChildLaunchSpec)) {
 
 fn installed_launch_spec() -> Option<ChildLaunchSpec> {
     LAUNCH_SPEC.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+pub fn worker_routing() -> Option<Arc<WorkerRouting>> {
+    LAUNCH_SPEC.read().unwrap_or_else(|e| e.into_inner()).as_ref()?.routing.clone()
 }
 
 /// The `agent` tool. Fields are overrides; unset ones resolve to the
@@ -191,6 +194,7 @@ struct AgentItem {
     role: Option<String>,
     tools: Option<Vec<String>>,
     model: Option<String>,
+    model_reason: Option<String>,
     description: Option<String>,
     /// The agent's name for people (`agent::names`).
     name: Option<String>,
@@ -253,6 +257,7 @@ fn parse_item(it: &Value, prefix: &str) -> Result<AgentItem, String> {
     let cwd = opt_str_field(it, prefix, "cwd")?;
     let role = opt_str_field(it, prefix, "role")?;
     let model = opt_str_field(it, prefix, "model")?;
+    let model_reason = opt_str_field(it, prefix, "model_reason")?;
     let description = opt_str_field(it, prefix, "description")?;
     let name = opt_str_field(it, prefix, "name")?;
     let isolation = opt_str_field(it, prefix, "isolation")?;
@@ -301,6 +306,7 @@ fn parse_item(it: &Value, prefix: &str) -> Result<AgentItem, String> {
         role,
         tools,
         model,
+        model_reason,
         description,
         name,
         isolation,
@@ -476,7 +482,10 @@ impl Tool for AgentTool {
     }
 
     fn spec(&self) -> ToolSpec {
-        ToolSpec {
+        let routing = self.spec.as_ref().map_or_else(worker_routing, |s| s.routing.clone());
+        let model = worker_model_schema(routing.as_deref());
+        let model_reason = json!({"type":"string", "maxLength":200, "description":"Optional brief reason for choosing this worker model."});
+        let mut spec = ToolSpec {
             name: "agent".into(),
             description: concat!(
                 "Delegate independent or exploratory work, or reads that would flood ",
@@ -523,10 +532,8 @@ impl Tool for AgentTool {
                         "items": {"type": "string"},
                         "description": "optional: exactly these tools (by name); `agent` is never allowed."
                     },
-                    "model": {
-                        "type": "string",
-                        "description": "optional: model id; must be served by the active provider; defaults to yours."
-                    },
+                    "model": model,
+                    "model_reason": model_reason,
                     "description": {
                         "type": "string",
                         "description": "optional: short label (aim for 3-6 words; may be truncated if longer), shown in listings."
@@ -551,7 +558,8 @@ impl Tool for AgentTool {
                                 "cwd": {"type": "string", "description": "Optional working directory for this agent."},
                                 "role": {"type": "string", "description": "optional: role prompt for this agent (added to the general-purpose prompt, or replacing a named agent's prompt)."},
                                 "tools": {"type": "array", "items": {"type": "string"}, "description": "optional: exactly these tools (by name); `agent` is never allowed."},
-                                "model": {"type": "string", "description": "optional: model id; must be served by the active provider; defaults to yours."},
+                                "model": model,
+                                "model_reason": model_reason,
                                 "description": {"type": "string", "description": "optional: short label (aim for 3-6 words; may be truncated if longer), shown in listings."},
                                 "name": {"type": "string", "description": "optional: the agent's name, shown to the user in place of its id: pick the one that suits the task from this session's agent names in your instructions; never reuse one."}
                             },
@@ -569,7 +577,8 @@ impl Tool for AgentTool {
                                 "cwd": {"type": "string", "description": "Optional working directory for this agent."},
                                 "role": {"type": "string", "description": "optional: role prompt for this agent (added to the general-purpose prompt, or replacing a named agent's prompt)."},
                                 "tools": {"type": "array", "items": {"type": "string"}, "description": "optional: exactly these tools (by name); `agent` is never allowed."},
-                                "model": {"type": "string", "description": "optional: model id; must be served by the active provider; defaults to yours."},
+                                "model": model,
+                                "model_reason": model_reason,
                                 "description": {"type": "string", "description": "optional: short label (aim for 3-6 words; may be truncated if longer), shown in listings."},
                                 "name": {"type": "string", "description": "optional: the agent's name, shown to the user in place of its id: pick the one that suits the task from this session's agent names in your instructions; never reuse one."}
                             },
@@ -591,7 +600,15 @@ impl Tool for AgentTool {
                     }
                 }
             }),
+        };
+        if routing.is_none() {
+            let p = &mut spec.parameters["properties"];
+            p.as_object_mut().unwrap().remove("model_reason");
+            for list in ["tasks", "chain"] {
+                p[list]["items"]["properties"].as_object_mut().unwrap().remove("model_reason");
+            }
         }
+        spec
     }
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
@@ -789,6 +806,22 @@ fn validate_tools_with(tools: &[String], mcp_available: &[String]) -> Result<Vec
     Ok(out)
 }
 
+fn worker_model_schema(routing: Option<&WorkerRouting>) -> Value {
+    match routing {
+        None => json!({"type":"string", "description":"optional: model id; must be served by the active provider; defaults to yours."}),
+        Some(r) => {
+            let description = if r.mode == crate::config::RoutingMode::Fixed {
+                "Fixed routing ignores this field; omit it."
+            } else { "Optional account/model from the worker roster; omit for the default." };
+            let ids = r.ids();
+            // An empty JSON Schema enum is invalid; there are no legal
+            // explicit choices in this case.
+            if ids.is_empty() { json!({"type":"string", "not": {}, "description":description}) }
+            else { json!({"type":"string", "enum":ids, "description":description}) }
+        }
+    }
+}
+
 /// Validate an inline `model` override before spawn (D-05 safe
 /// default): the parent's own configured model is always accepted
 /// (case-insensitive); otherwise the model must be a known id served by
@@ -799,7 +832,7 @@ fn validate_tools_with(tools: &[String], mcp_available: &[String]) -> Result<Vec
 /// Assumption: nanopi config is single-provider, so "a provider
 /// configured for that vendor" can only be the one currently active —
 /// there is no multi-provider routing to fall back to.
-fn validate_model(
+fn validate_legacy_model(
     model: &str,
     parent_model: Option<&str>,
     parent_vendor: Option<&str>,
@@ -855,7 +888,7 @@ fn build_item_config(
         is_builtin,
         item.role.as_deref(),
         item.tools.clone(),
-        item.model.as_deref(),
+        if l.spec.routing.is_none() { item.model.as_deref() } else { None },
     );
     // Pre-spawn validation (D-04/D-05): only for inline overrides — an
     // agent file's own tools/model are unchanged behaviour (DYN-03).
@@ -865,8 +898,9 @@ fn build_item_config(
             Err(e) => return Err(soft_error(e)),
         }
     }
-    if let Some(model) = &item.model {
-        if let Err(e) = validate_model(model, l.spec.model.as_deref(), l.spec.vendor.as_deref()) {
+    if let Some(model) = item.model.as_ref().filter(|_| l.spec.routing.is_none()) {
+        let vendor = l.spec.parent.as_ref().map(|p| p.vendor());
+        if let Err(e) = validate_legacy_model(model, l.spec.parent.as_ref().map(|p| p.model.as_str()), vendor.as_ref().map(|v| v.id())) {
             return Err(soft_error(e));
         }
     }
@@ -891,30 +925,11 @@ async fn run_item(
         Ok(cfg) => cfg,
         Err(soft) => return soft,
     };
-    if l.registry.detach_foreground() {
-        return match prepare_run(
-            l,
-            &cfg,
-            task,
-            run_cwd,
-            item.description.as_deref(),
-            item.name.as_deref(),
-            item.isolation.as_deref(),
-        ) {
-            Ok(prepared) => spawn_detached(&l.registry, prepared).result().await,
-            Err(soft) => soft,
-        };
+    match prepare_routed_run(l, &cfg, task, run_cwd, item.description.as_deref(), item.name.as_deref(), item.isolation.as_deref(), item.model.as_deref(), item.model_reason.as_deref(), item.role.as_deref()) {
+        Ok(prepared) if l.registry.detach_foreground() => spawn_detached(&l.registry, prepared).result().await,
+        Ok(prepared) => run_body(&l.registry, prepared).await,
+        Err(soft) => soft,
     }
-    run_single(
-        l,
-        &cfg,
-        task,
-        run_cwd,
-        item.description.as_deref(),
-        item.name.as_deref(),
-        item.isolation.as_deref(),
-    )
-    .await
 }
 
 /// `background: true` counterpart to [`run_item`]: identical
@@ -931,15 +946,7 @@ fn run_item_background(
         Ok(cfg) => cfg,
         Err(soft) => return soft,
     };
-    match prepare_run(
-        l,
-        &cfg,
-        task,
-        run_cwd,
-        item.description.as_deref(),
-        item.name.as_deref(),
-        item.isolation.as_deref(),
-    ) {
+    match prepare_routed_run(l, &cfg, task, run_cwd, item.description.as_deref(), item.name.as_deref(), item.isolation.as_deref(), item.model.as_deref(), item.model_reason.as_deref(), item.role.as_deref()) {
         Ok(prepared) => spawn_background(&l.registry, prepared),
         Err(soft) => soft,
     }
@@ -1073,13 +1080,9 @@ async fn run_chain_steps(
     format_chain(&steps, None)
 }
 
-/// Child argv (pure). Never contains the API key (T-01-12) and never
-/// `--no-session`: the transcript lives in the agent dir (D-03).
+/// Child argv (pure). No credentials; the transcript lives in the agent dir.
 pub fn build_child_args(
-    spec: &ChildLaunchSpec,
-    dir: &Path,
-    tools: &[String],
-    agent_model: Option<&str>,
+    limits: &ChildLimits, dir: &Path, tools: &[String], endpoint: Option<&ResolvedEndpoint>,
 ) -> Vec<String> {
     // T-04-06: a control tool name can never reach a child, however it
     // got into `tools` (defense in depth on top of `validate_tools`,
@@ -1099,23 +1102,20 @@ pub fn build_child_args(
         "--session-file".into(),
         dir.join("transcript.jsonl").to_string_lossy().into_owned(),
         "--max-turns".into(),
-        spec.max_turns.to_string(),
+        limits.max_turns.to_string(),
         "--token-budget".into(),
-        spec.token_budget.to_string(),
+        limits.token_budget.to_string(),
     ];
-    if let Some(m) = agent_model.or(spec.model.as_deref()) {
-        a.extend(["--model".into(), m.to_string()]);
-    }
-    if let Some(u) = &spec.base_url {
-        a.extend(["--base-url".into(), u.clone()]);
-    }
-    if let Some(k) = &spec.api_kind {
-        a.extend(["--api-kind".into(), k.clone()]);
+    if let Some(ep) = endpoint {
+        let kind = match ep.effective_kind() { crate::provider::ApiKind::Openai => "openai", crate::provider::ApiKind::Anthropic => "anthropic" };
+        a.extend(["--model".into(), ep.model.clone(), "--base-url".into(), ep.base_url.clone(),
+            "--api-kind".into(), kind.into(), "--provider".into(), ep.vendor().id().into(),
+            "--account".into(), ep.account_id.clone()]);
     }
     if !tools.is_empty() {
         a.extend(["--tools".into(), tools.join(",")]);
     }
-    match spec.trust {
+    match limits.trust {
         Some(true) => a.push("--approve".into()),
         Some(false) | None => a.push("--distrust".into()),
     }
@@ -1123,16 +1123,17 @@ pub fn build_child_args(
 }
 
 /// Child environment additions (pure).
-pub fn build_child_env(spec: &ChildLaunchSpec, agent_id: &str) -> Vec<(String, String)> {
+pub fn build_child_env(endpoint: Option<&ResolvedEndpoint>, agent_id: &str) -> Vec<(String, String)> {
     let mut e = vec![
         ("NANOPI_AGENT_ID".to_string(), agent_id.to_string()),
+        ("NANOPI_ROLE".into(), "worker".into()),
         (
             "NANOPI_PARENT_PID".to_string(),
             std::process::id().to_string(),
         ),
     ];
-    if let Some(k) = &spec.api_key {
-        e.push(("OPENAI_API_KEY".to_string(), k.clone()));
+    if let Some(ep) = endpoint {
+        e.push(("OPENAI_API_KEY".to_string(), ep.api_key.clone()));
     }
     // Every child gets the path, granted or not: the parent decides who
     // may do what at the handshake (`mcp::ipc`), and a child with no grant
@@ -1184,11 +1185,16 @@ pub fn child_env_removals(referenced: &[String], sets: &[(String, String)]) -> V
 /// the names the loaded `mcp.json` references. Every child spawn goes
 /// through here (`prepare_run`, `prepare_continue`), so a new spawn site
 /// cannot forget one half.
-fn configure_child_env(command: &mut Command, spec: &ChildLaunchSpec, id: &str) {
-    let sets = build_child_env(spec, id);
+fn configure_child_env(command: &mut Command, spec: &ChildLaunchSpec, endpoint: Option<&ResolvedEndpoint>, id: &str) {
+    let sets = build_child_env(endpoint, id);
     for name in child_env_removals(&crate::mcp::credentials::referenced_env_names(), &sets) {
         command.env_remove(name);
     }
+    // Account credential names are removed even if they would be kept for
+    // MCP (PATH, NANOPI_*, etc.). OPENAI_API_KEY is always cleared first.
+    for name in &spec.account_key_envs { command.env_remove(name); }
+    command.env_remove("OPENAI_API_KEY");
+    command.env(crate::profile::ENV, spec.profile.clone().unwrap_or_else(crate::profile::current));
     command
         .envs(sets)
         // CTL-06 T-04-06-04: a child never joins its parent's run — if it
@@ -1437,6 +1443,7 @@ pub(crate) struct PreparedRun {
     id: String,
     dir: PathBuf,
     command: Command,
+    endpoint: Option<ResolvedEndpoint>,
     timeout: Duration,
     /// ISO-01: the worktree the child runs in, when isolation was
     /// requested and `git` was detected. `run_body` finishes it after
@@ -1574,6 +1581,38 @@ fn names_in_use(reg: &AgentRegistry, except: &str) -> Vec<String> {
         .collect()
 }
 
+fn resolve_worker_model(
+    spec: &ChildLaunchSpec, agent: &AgentConfig, cwd: &Path, choice: Option<&str>, reason: Option<&str>, role: Option<&str>,
+) -> Result<(Option<ResolvedEndpoint>, RouteRecord), ToolOutput> {
+    if let (Some(routing), Some(parent)) = (&spec.routing, &spec.parent) {
+        let restriction = crate::config::project_worker_pool(cwd).map_err(soft_error)?;
+        let (ep, mut route) = routing.resolve(parent, &agent.name, role, agent.model.as_deref(), choice, reason,
+            restriction.as_ref(), |k| std::env::var(k).ok()).map_err(soft_error)?;
+        if let Some(reason) = route.reason.as_mut() {
+            *reason = redact(&redact(reason, parent), &ep).chars().take(200).collect();
+        }
+        return Ok((Some(ep), route));
+    }
+    let endpoint = spec.parent.clone().map(|mut p| {
+        if let Some(model) = &agent.model {
+            // Preserve legacy vendor pinning even with a different inline model.
+            p.provider = Some(p.vendor().id().into());
+            p.model = model.clone();
+        }
+        p
+    });
+    let route = RouteRecord {
+        account: endpoint.as_ref().map(|p| p.account_id.clone()),
+        model: endpoint.as_ref().map(|p| p.model.clone()).or_else(|| agent.model.clone()),
+        source: None, reason: None,
+    };
+    Ok((endpoint, route))
+}
+
+fn redact(text: &str, ep: &ResolvedEndpoint) -> String {
+    crate::provider::redact_diagnostic(text, &ep.api_key, &ep.base_url)
+}
+
 fn prepare_run(
     l: &Launcher,
     agent: &AgentConfig,
@@ -1583,6 +1622,15 @@ fn prepare_run(
     name: Option<&str>,
     isolation: Option<&str>,
 ) -> Result<PreparedRun, ToolOutput> {
+    prepare_routed_run(l, agent, task, cwd, label, name, isolation, None, None, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_routed_run(
+    l: &Launcher, agent: &AgentConfig, task: &str, cwd: &Path, label: Option<&str>,
+    name: Option<&str>, isolation: Option<&str>, choice: Option<&str>, reason: Option<&str>, role: Option<&str>,
+) -> Result<PreparedRun, ToolOutput> {
+    let (endpoint, route) = resolve_worker_model(&l.spec, agent, cwd, choice, reason, role)?;
     let reg = &*l.registry;
     // D-07: register .nanopi/agents/ in the project .gitignore before the
     // first archive directory is created, once per cwd per process.
@@ -1591,6 +1639,7 @@ fn prepare_run(
     let (id, dir) = reg
         .reserve(&crate::paths::project_agents_dir(cwd))
         .map_err(|e| soft_error(format!("Cannot start agent {:?}: {e}", agent.name)))?;
+    reg.record_route(&id, route.clone(), l.spec.routing.is_some());
     let tools = agent.tools.clone().unwrap_or_default();
     let role = if agent.system_prompt.trim().is_empty() {
         (!agent.description.trim().is_empty()).then(|| agent.description.clone())
@@ -1635,7 +1684,7 @@ fn prepare_run(
             task: task.to_string(),
             role,
             tools: tools.clone(),
-            model: agent.model.clone().or_else(|| l.spec.model.clone()),
+            model: route.model.clone(),
         },
         &BriefMeta {
             id: id.clone(),
@@ -1646,6 +1695,7 @@ fn prepare_run(
             name: Some(crate::agent::names::choose(name, &names_in_use(reg, &id))),
             worktree: worktree.as_ref().map(|w| w.path.to_string_lossy().into_owned()),
             branch: worktree.as_ref().map(|w| w.branch.clone()),
+            route,
         },
     );
     if let Err(e) = write_private(&dir.join("brief.md"), &brief) {
@@ -1674,19 +1724,20 @@ fn prepare_run(
     let mut command = l.program.command();
     command
         .args(build_child_args(
-            &l.spec,
+            &l.spec.limits,
             &dir,
             &tools,
-            agent.model.as_deref(),
+            endpoint.as_ref(),
         ))
         .current_dir(&child_cwd);
-    configure_child_env(&mut command, &l.spec, &id);
+    configure_child_env(&mut command, &l.spec, endpoint.as_ref(), &id);
 
     Ok(PreparedRun {
         id,
         dir,
         command,
-        timeout: l.spec.timeout,
+        endpoint,
+        timeout: l.spec.limits.timeout,
         worktree,
         warning,
         mcp,
@@ -1704,6 +1755,7 @@ pub(crate) async fn run_body(reg: &AgentRegistry, prepared: PreparedRun) -> Tool
         id,
         dir,
         command,
+        endpoint,
         timeout,
         worktree,
         warning,
@@ -1738,6 +1790,14 @@ pub(crate) async fn run_body(reg: &AgentRegistry, prepared: PreparedRun) -> Tool
     // `send_message` may continue this agent and grant it afresh, and a
     // revoke arriving afterwards would take that grant away.
     drop(grant);
+    if let Some(ep) = &endpoint {
+        out.content = redact(&out.content, ep);
+        if let Some(meta) = &mut out.metadata {
+            for key in ["stderr_tail", "error"] {
+                if let Some(text) = meta[key].as_str() { meta[key] = json!(redact(text, ep)); }
+            }
+        }
+    }
 
     let status = out
         .metadata
@@ -1775,6 +1835,7 @@ pub(crate) async fn run_body(reg: &AgentRegistry, prepared: PreparedRun) -> Tool
 
     let report = dir.join("report.md");
     if let Ok(text) = std::fs::read_to_string(&report) {
+        let text = endpoint.as_ref().map_or_else(|| text.clone(), |ep| redact(&text, ep));
         let text = cap_report(text, &report);
         out.content = if out.is_error {
             format!("{}\n\n--- report.md ---\n{text}", out.content)
@@ -1934,6 +1995,7 @@ fn spawn_tracked(
 ) {
     let id = prepared.id.clone();
     let dir = prepared.dir.clone();
+    let endpoint = prepared.endpoint.clone();
 
     let token = CancellationToken::new();
     let reg_task = Arc::clone(reg);
@@ -1965,6 +2027,7 @@ fn spawn_tracked(
         };
         let report_path = dir_task.join("report.md");
         let text = std::fs::read_to_string(&report_path).unwrap_or_default();
+        let text = if let Some(ep) = &endpoint { redact(&text, ep) } else { text };
         let capped = cap_report(text, &report_path);
         let entry = AgentRegistry::report_entry(&id_task, final_state, &capped);
         match reply {
@@ -2056,7 +2119,7 @@ fn recover_tools(dir: &Path) -> Option<Vec<String>> {
 /// `session::open_or_create_at`), brief.md re-read as the task (it now
 /// carries the amendment appended by the caller). Pure apart from
 /// reading `l`'s resolved spec/program.
-pub(crate) fn prepare_continue(l: &Launcher, id: &str, dir: &Path, cwd: &Path) -> PreparedRun {
+pub(crate) fn prepare_continue(l: &Launcher, id: &str, dir: &Path, cwd: &Path) -> Result<PreparedRun, String> {
     // A continued agent is spawned afresh, so it needs its `--tools` again
     // — without them it is launched with the default set, which widens a
     // restricted agent — and, for MCP tools, its grant again too (`run_body`
@@ -2078,21 +2141,27 @@ pub(crate) fn prepare_continue(l: &Launcher, id: &str, dir: &Path, cwd: &Path) -
             None => (Vec::new(), Vec::new(), true),
         },
     };
+    let endpoint = if let Some((account, model)) = l.registry.routed_model(id) {
+        let routing = l.spec.routing.as_ref().ok_or("The active profile no longer enables worker routing")?;
+        let parent = l.spec.parent.as_ref().ok_or("No active worker endpoint")?;
+        let restriction = crate::config::project_worker_pool(cwd)?;
+        Some(routing.resume(parent, &account, &model, restriction.as_ref(), |k| std::env::var(k).ok())?)
+    } else if l.spec.routing.is_some() {
+        let (ep, route) = resolve_worker_model(&l.spec, &AgentConfig::general_purpose(), cwd, None, None, None)
+            .map_err(|soft| soft.content)?;
+        l.registry.record_route(id, route, true);
+        ep
+    } else { l.spec.parent.clone() };
     let mut command = l.program.command();
     command
-        .args(build_child_args(&l.spec, dir, &tools, None))
+        .args(build_child_args(&l.spec.limits, dir, &tools, endpoint.as_ref()))
         .current_dir(cwd);
-    configure_child_env(&mut command, &l.spec, id);
-    PreparedRun {
-        id: id.to_string(),
-        dir: dir.to_path_buf(),
-        command,
-        timeout: l.spec.timeout,
-        worktree: None,
-        warning: None,
-        mcp: McpAccess::for_tools(&granted),
-        tools_unrecovered: unrecovered,
-    }
+    configure_child_env(&mut command, &l.spec, endpoint.as_ref(), id);
+    Ok(PreparedRun {
+        id: id.to_string(), dir: dir.to_path_buf(), command, endpoint,
+        timeout: l.spec.limits.timeout,
+        worktree: None, warning: None, mcp: McpAccess::for_tools(&granted), tools_unrecovered: unrecovered,
+    })
 }
 
 /// Continue a finished agent in the background under the same id
@@ -2102,6 +2171,7 @@ pub(crate) fn prepare_continue(l: &Launcher, id: &str, dir: &Path, cwd: &Path) -
 pub(crate) fn spawn_continue_background(reg: &Arc<AgentRegistry>, prepared: PreparedRun) {
     let id = prepared.id.clone();
     let dir = prepared.dir.clone();
+    let endpoint = prepared.endpoint.clone();
     let prev_report = std::fs::read_to_string(dir.join("report.md")).ok();
 
     let token = CancellationToken::new();
@@ -2135,6 +2205,7 @@ pub(crate) fn spawn_continue_background(reg: &Arc<AgentRegistry>, prepared: Prep
             }
         }
         let text = std::fs::read_to_string(&report_path).unwrap_or_default();
+        let text = if let Some(ep) = &endpoint { redact(&text, ep) } else { text };
         let capped = cap_report(text, &report_path);
         reg_task.push_report(&id_task, final_state, &capped);
     });
@@ -2171,9 +2242,6 @@ impl ChildProgram {
     pub fn command(&self) -> Command {
         let mut c = Command::new(&self.program);
         c.args(&self.leading_args);
-        // A child loads the same profile as its parent, including one
-        // picked with `--profile` or switched to with `/profile use`.
-        c.env(crate::profile::ENV, crate::profile::current());
         c
     }
 }
@@ -2514,7 +2582,7 @@ mod tests {
 
         let dir = tmp.path().join("a1");
         std::fs::create_dir_all(&dir).unwrap();
-        let continued = prepare_continue(&l, "a1", &dir, tmp.path());
+        let continued = prepare_continue(&l, "a1", &dir, tmp.path()).unwrap();
         let envs2: Vec<_> = continued.command.as_std().get_envs().collect();
         assert!(
             envs2.iter().any(|(k, v)| *k == "NANOPI_RUN_ID" && v.is_none()),
@@ -2551,6 +2619,57 @@ mod tests {
         // contain a replacement character from a bad cut.
         assert!(!capped.contains('\u{FFFD}'));
         assert!(capped.contains("report truncated"));
+    }
+
+    #[test]
+    fn roster_and_all_schema_shapes_share_exactly_the_same_ids() {
+        let (home, store, cfg, ep) = crate::worker_routing::tests::fixture();
+        let mut spec = ChildLaunchSpec::default();
+        spec.configure(home.path(), store, &cfg, ep);
+        let r = spec.routing.clone().unwrap();
+        let tool = AgentTool { spec: Some(spec), ..Default::default() };
+        let schema = tool.spec().parameters;
+        let p = &schema["properties"];
+        for p in [p, &p["tasks"]["items"]["properties"], &p["chain"]["items"]["properties"]] {
+            assert_eq!(p["model"]["enum"], json!(r.ids()));
+            assert_eq!(p["model_reason"]["maxLength"], 200);
+        }
+        let prompt = crate::agent::system_prompt::worker_roster(&r);
+        let ids: Vec<_> = prompt.lines().filter_map(|l| l.strip_prefix('`')?.split_once("` | ").map(|(id, _)| id)).collect();
+        assert_eq!(ids, r.ids());
+        assert!(!prompt.contains("fixture-alpha") && !prompt.contains("127.0.0.1"));
+    }
+
+    #[test]
+    fn child_injects_only_selected_credential_and_strips_account_env_names() {
+        let (home, store, cfg, ep) = crate::worker_routing::tests::fixture();
+        let mut spec = ChildLaunchSpec::default();
+        spec.configure(home.path(), store, &cfg, ep.clone());
+        let (routed, _) = spec.routing.as_ref().unwrap().resolve(&ep, "worker", None, None,
+            Some("beta/org/custom"), None, None, crate::worker_routing::tests::key).unwrap();
+        let mut cmd = Command::new("unused");
+        cmd.env("ALPHA_TEST_TOKEN", "fixture-alpha").env("BETA_TEST_TOKEN", "fixture-beta");
+        configure_child_env(&mut cmd, &spec, Some(&routed), "a1");
+        let env: std::collections::BTreeMap<_, _> = cmd.as_std().get_envs().map(|(k,v)| (k.to_str().unwrap(), v.map(|v| v.to_str().unwrap()))).collect();
+        assert_eq!(env["ALPHA_TEST_TOKEN"], None);
+        assert_eq!(env["BETA_TEST_TOKEN"], None);
+        assert_eq!(env["OPENAI_API_KEY"], Some("fixture-beta"));
+        assert_eq!(env["NANOPI_ROLE"], Some("worker"));
+        let argv = build_child_args(&spec.limits, home.path(), &[], Some(&routed)).join(" ");
+        assert!(argv.contains("--model org/custom --base-url http://127.0.0.1:12/v1 --api-kind anthropic --provider anthropic --account beta"));
+        assert!(!argv.contains("fixture-"));
+    }
+
+    #[tokio::test]
+    async fn out_of_pool_is_soft_and_does_not_reserve_an_agent() {
+        let (home, store, cfg, ep) = crate::worker_routing::tests::fixture();
+        let mut spec = ChildLaunchSpec::default();
+        spec.configure(home.path(), store, &cfg, ep);
+        let reg = AgentRegistry::new(&Default::default());
+        let tool = AgentTool::with_parts(reg.clone(), spec, ChildProgram::default());
+        let out = tool.execute(json!({"task":"test", "model":"beta/not-allowed"}), &ToolContext { cwd: home.path().into() }).await.unwrap();
+        assert!(out.is_error && out.content.contains("beta/org/custom"));
+        assert!(reg.snapshot().is_empty());
     }
 
     #[test]
@@ -2858,27 +2977,27 @@ mod tests {
 
     #[test]
     fn validate_model_parent_model_always_ok() {
-        assert!(validate_model("some-weird-model", Some("some-weird-model"), Some("anthropic")).is_ok());
+        assert!(validate_legacy_model("some-weird-model", Some("some-weird-model"), Some("anthropic")).is_ok());
     }
 
     #[test]
     fn validate_model_known_model_same_vendor_ok_other_vendor_errors() {
-        assert!(validate_model("claude-opus-4-7", Some("other"), Some("anthropic")).is_ok());
-        let err = validate_model("claude-opus-4-7", Some("other"), Some("deepseek")).unwrap_err();
+        assert!(validate_legacy_model("claude-opus-4-7", Some("other"), Some("anthropic")).is_ok());
+        let err = validate_legacy_model("claude-opus-4-7", Some("other"), Some("deepseek")).unwrap_err();
         assert!(err.contains("anthropic"), "{err}");
         assert!(err.contains("deepseek"), "{err}");
     }
 
     #[test]
     fn validate_model_unknown_id_lists_vendor_models() {
-        let err = validate_model("no-such-model-xyz", Some("other"), Some("anthropic")).unwrap_err();
+        let err = validate_legacy_model("no-such-model-xyz", Some("other"), Some("anthropic")).unwrap_err();
         assert!(err.contains("anthropic"), "{err}");
     }
 
     #[test]
     fn validate_model_no_or_fallback_vendor_accepts_any_known_model() {
-        assert!(validate_model("claude-opus-4-7", Some("other"), None).is_ok());
-        assert!(validate_model("claude-opus-4-7", Some("other"), Some("fallback")).is_ok());
+        assert!(validate_legacy_model("claude-opus-4-7", Some("other"), None).is_ok());
+        assert!(validate_legacy_model("claude-opus-4-7", Some("other"), Some("fallback")).is_ok());
     }
 
     #[tokio::test]
@@ -2959,6 +3078,7 @@ mod tests {
                 role: None,
                 tools: None,
                 model: None,
+                model_reason: None,
                 description: None,
                 isolation: None,
                 name: None,
@@ -2985,6 +3105,7 @@ mod tests {
                 role: None,
                 tools: None,
                 model: None,
+                model_reason: None,
                 description: None,
                 isolation: None,
                 name: None,
@@ -3247,27 +3368,26 @@ mod tests {
 
     // ── Task 2: registry, agent dir, brief, argv/env ──
 
-    fn spec_fixture() -> ChildLaunchSpec {
-        ChildLaunchSpec {
-            model: Some("M".into()),
-            base_url: Some("U".into()),
-            api_kind: Some("K".into()),
-            api_key: Some("sk-SECRET-123".into()),
-            trust: Some(false),
-            ..ChildLaunchSpec::default()
+    fn endpoint_fixture(model: &str) -> ResolvedEndpoint {
+        ResolvedEndpoint {
+            model: model.into(), base_url: "U".into(), api_kind: Some("openai".into()),
+            api_key: "sk-SECRET-123".into(), account_id: "fixture".into(), provider: Some("deepseek".into()),
+            inline_think_tags: None, legacy_inline_key: false,
         }
     }
 
     #[test]
     fn build_child_args_contract() {
         let dir = Path::new("/tmp/agents/run/a1");
-        let a = build_child_args(&spec_fixture(), dir, &["a".into(), "b".into()], None);
+        let a = build_child_args(&ChildLimits::default(), dir, &["a".into(), "b".into()], Some(&endpoint_fixture("M")));
         let j = a.join(" ");
         assert!(j.starts_with("-p --output json --brief /tmp/agents/run/a1/brief.md --session-file /tmp/agents/run/a1/transcript.jsonl --max-turns 200 --token-budget 10000000"), "{j}");
         for want in [
             "--model M",
             "--base-url U",
-            "--api-kind K",
+            "--api-kind openai",
+            "--provider deepseek",
+            "--account fixture",
             "--tools a,b",
             "--distrust",
         ] {
@@ -3275,7 +3395,7 @@ mod tests {
         }
         assert!(!a.iter().any(|x| x == "--no-session"));
         // agent model overrides the inherited one
-        let a = build_child_args(&spec_fixture(), dir, &[], Some("X"));
+        let a = build_child_args(&ChildLimits::default(), dir, &[], Some(&endpoint_fixture("X")));
         assert!(a.join(" ").contains("--model X"));
         assert!(!a.iter().any(|x| x == "--tools"));
     }
@@ -3287,7 +3407,7 @@ mod tests {
     fn build_child_args_strips_control_tools() {
         let dir = Path::new("/tmp/agents/run/a1");
         let a = build_child_args(
-            &spec_fixture(),
+            &ChildLimits::default(),
             dir,
             &["read".into(), "send_message".into(), "stop_agent".into(), "list_agents".into()],
             None,
@@ -3301,7 +3421,7 @@ mod tests {
 
     #[test]
     fn no_key_in_argv() {
-        let a = build_child_args(&spec_fixture(), Path::new("/d"), &[], None);
+        let a = build_child_args(&ChildLimits::default(), Path::new("/d"), &[], Some(&endpoint_fixture("M")));
         assert!(
             !a.iter().any(|x| x.contains("SECRET")),
             "api key must not contain argv: {a:?}"
@@ -3310,7 +3430,7 @@ mod tests {
 
     #[test]
     fn build_child_env_sets_ids_and_key() {
-        let e = build_child_env(&spec_fixture(), "a7");
+        let e = build_child_env(Some(&endpoint_fixture("M")), "a7");
         let get = |k: &str| e.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
         assert_eq!(get("NANOPI_AGENT_ID").as_deref(), Some("a7"));
         assert_eq!(
@@ -3347,7 +3467,7 @@ mod tests {
         };
         AgentTool::with_parts(
             AgentRegistry::new(&cfg),
-            spec_fixture(),
+            ChildLaunchSpec { parent: Some(endpoint_fixture("M")), ..Default::default() },
             ChildProgram {
                 program: "sh".into(),
                 leading_args: vec!["-c".into(), script.into()],
@@ -3663,6 +3783,7 @@ mod tests {
             role: None,
             tools: Some(vec!["nope".into()]),
             model: None,
+            model_reason: None,
             description: None,
             isolation: None,
             name: None,
@@ -3680,6 +3801,7 @@ mod tests {
             role: None,
             tools: None,
             model: Some("no-such-model-xyz".into()),
+            model_reason: None,
             description: None,
             isolation: None,
             name: None,
@@ -3921,7 +4043,7 @@ mod tests {
                 "a1",
                 &cwd.join(".nanopi/agents").join(l.registry.run_id()).join("a1"),
                 &cwd,
-            );
+            ).unwrap();
             let out = run_body(&l.registry, again).await;
             assert!(!out.is_error, "{}", out.content);
 
@@ -3988,7 +4110,7 @@ mod tests {
         /// process-wide launcher it cannot be given.
         fn continue_it(l: &Launcher, cwd: &Path, id: &str) -> PreparedRun {
             l.registry.reactivate(id).ok();
-            prepare_continue(l, id, &dir(l, cwd, id), cwd)
+            prepare_continue(l, id, &dir(l, cwd, id), cwd).unwrap()
         }
 
         /// Another process of the same run: same agent dirs on disk,
@@ -4290,7 +4412,7 @@ mod tests {
 
             // What `send_message` does for a finished agent.
             w.l.registry.reactivate("a1").unwrap();
-            let again = prepare_continue(&w.l, "a1", &w.dir("a1"), &w.cwd);
+            let again = prepare_continue(&w.l, "a1", &w.dir("a1"), &w.cwd).unwrap();
             assert_eq!(again.mcp.tools, vec![TOOL.to_string()]);
             one_run(&w, "a1", again).await;
 
@@ -4315,7 +4437,7 @@ mod tests {
             assert!(prepared.mcp.tools.is_empty());
             drop(prepared);
             w.l.registry.reactivate("a1").ok();
-            let again = prepare_continue(&w.l, "a1", &w.dir("a1"), &w.cwd);
+            let again = prepare_continue(&w.l, "a1", &w.dir("a1"), &w.cwd).unwrap();
             assert!(again.mcp.tools.is_empty());
             let args: Vec<String> = again
                 .command
@@ -4340,7 +4462,7 @@ mod tests {
             let text = std::fs::read_to_string(&brief).unwrap();
             std::fs::write(&brief, text.replace("tools: read, grep", &format!("tools: read, {TOOL}"))).unwrap();
             w.l.registry.reactivate("a1").ok();
-            let again = prepare_continue(&w.l, "a1", &w.dir("a1"), &w.cwd);
+            let again = prepare_continue(&w.l, "a1", &w.dir("a1"), &w.cwd).unwrap();
             assert!(again.mcp.tools.is_empty(), "{:?}", again.mcp.tools);
             w.finish().await;
         }

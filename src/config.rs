@@ -781,6 +781,16 @@ pub fn load_config_from(global_path: Option<&Path>, cwd: &Path) -> Result<Config
     Ok(merged)
 }
 
+/// A dispatch may change cwd. Apply that project's restriction in addition
+/// to (never instead of) the profile and the starting project's pool.
+pub(crate) fn project_worker_pool(cwd: &Path) -> Result<Option<WorkersSection>, String> {
+    let path = cwd.join(".nanopi/config.toml");
+    if !path.exists() || is_home_config(&path) { return Ok(None); }
+    let cfg = load_one(&path).map_err(|_| "Cannot read dispatch project's worker restrictions")?;
+    check_account_placement(&cfg, &path, true).map_err(|_| "Invalid dispatch project worker restrictions")?;
+    Ok(cfg.workers)
+}
+
 fn check_account_placement(cfg: &Config, path: &Path, project: bool) -> Result<(), ConfigError> {
     let error = if cfg.misplaced_accounts {
         Some("account definitions belong in the global accounts.toml, not config.toml")

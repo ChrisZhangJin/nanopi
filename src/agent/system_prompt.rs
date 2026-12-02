@@ -218,6 +218,22 @@ Current working directory: {cwd_str}"
     )
 }
 
+/// Render the same stable roster used to enumerate the agent tool's models.
+pub fn worker_roster(routing: &crate::worker_routing::WorkerRouting) -> String {
+    use std::fmt::Write;
+    let mut out = format!("\n\nWorker models (default `{}`):\n\nmodel | tier | cost score | speed score | context | tags\n--- | --- | --- | --- | --- | ---\n", routing.default_id);
+    for (i, m) in routing.models.iter().enumerate() {
+        let detail = if i < 12 { crate::worker_routing::describe(m) } else { "– | – | – | – | –".into() };
+        let _ = writeln!(out, "`{}` | {detail}", m.id);
+    }
+    if routing.mode == crate::config::RoutingMode::Fixed {
+        out.push_str("Fixed routing: omit `model`; configured agent pins and the worker default decide.\n");
+    } else {
+        out.push_str("Choose the cheapest model that can reliably do the job (cost scores are relative, not prices). Reserve frontier models for hard, ambiguous, or high-risk work. Use `model_reason` to briefly explain an explicit choice; omit `model` for the default.\n");
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

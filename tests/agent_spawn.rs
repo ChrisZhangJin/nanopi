@@ -131,6 +131,18 @@ fn finish(reason: &str) -> String {
     format!(r#"{{"id":"x","choices":[{{"index":0,"delta":{{}},"finish_reason":"{reason}"}}]}}"#)
 }
 
+fn local_launch(port: u16) -> ChildLaunchSpec {
+    ChildLaunchSpec {
+        parent: Some(nanopi::account::ResolvedEndpoint {
+            model: "fake-model".into(), base_url: format!("http://127.0.0.1:{port}"),
+            api_kind: Some("openai".into()), api_key: "not-a-real-key".into(), account_id: "fixture".into(),
+            provider: None, inline_think_tags: None, legacy_inline_key: false,
+        }),
+        limits: nanopi::tool::agent::ChildLimits { trust: Some(false), timeout: std::time::Duration::from_secs(60), ..Default::default() },
+        ..Default::default()
+    }
+}
+
 #[tokio::test]
 async fn spawn_real_child() {
     let port = spawn_sse_server(vec![delta("- [x] task — CHILD-ANSWER"), finish("stop")]);
@@ -139,20 +151,12 @@ async fn spawn_real_child() {
     let home = cwd.join("home");
     std::fs::create_dir_all(&home).unwrap();
 
-    let spec = ChildLaunchSpec {
-        model: Some("fake-model".into()),
-        base_url: Some(format!("http://127.0.0.1:{port}")),
-        api_kind: Some("openai".into()),
-        api_key: Some("not-a-real-key".into()),
-        trust: Some(false),
-        timeout: std::time::Duration::from_secs(60),
-        ..ChildLaunchSpec::default()
-    };
+    let spec = local_launch(port);
 
     // Contract sanity on the pure builders the launcher uses.
-    let argv = build_child_args(&spec, &cwd, &[], None);
+    let argv = build_child_args(&spec.limits, &cwd, &[], spec.parent.as_ref());
     assert!(!argv.iter().any(|a| a.contains("not-a-real-key")));
-    let env = build_child_env(&spec, "a1");
+    let env = build_child_env(spec.parent.as_ref(), "a1");
     assert!(env
         .iter()
         .any(|(k, v)| k == "OPENAI_API_KEY" && v == "not-a-real-key"));
@@ -221,15 +225,7 @@ async fn background_dispatch_does_not_block_caller() {
     let home = cwd.join("home");
     std::fs::create_dir_all(&home).unwrap();
 
-    let spec = ChildLaunchSpec {
-        model: Some("fake-model".into()),
-        base_url: Some(format!("http://127.0.0.1:{port}")),
-        api_kind: Some("openai".into()),
-        api_key: Some("not-a-real-key".into()),
-        trust: Some(false),
-        timeout: std::time::Duration::from_secs(60),
-        ..ChildLaunchSpec::default()
-    };
+    let spec = local_launch(port);
     let program = ChildProgram {
         program: PathBuf::from("env"),
         leading_args: vec![
@@ -286,15 +282,7 @@ async fn continue_finished_agent_same_id() {
     let home = cwd.join("home");
     std::fs::create_dir_all(&home).unwrap();
 
-    let spec = ChildLaunchSpec {
-        model: Some("fake-model".into()),
-        base_url: Some(format!("http://127.0.0.1:{port}")),
-        api_kind: Some("openai".into()),
-        api_key: Some("not-a-real-key".into()),
-        trust: Some(false),
-        timeout: std::time::Duration::from_secs(60),
-        ..ChildLaunchSpec::default()
-    };
+    let spec = local_launch(port);
     let program = ChildProgram {
         program: PathBuf::from("env"),
         leading_args: vec![
@@ -330,15 +318,7 @@ async fn continue_finished_agent_same_id() {
     let args = serde_json::json!({"id": "a1", "message": "do more, hit the new port"});
     // Point this agent's next run at port2 by rewriting the spec baked
     // into the shared Launcher (re-create the tool with the new port).
-    let spec2 = ChildLaunchSpec {
-        model: Some("fake-model".into()),
-        base_url: Some(format!("http://127.0.0.1:{port2}")),
-        api_kind: Some("openai".into()),
-        api_key: Some("not-a-real-key".into()),
-        trust: Some(false),
-        timeout: std::time::Duration::from_secs(60),
-        ..ChildLaunchSpec::default()
-    };
+    let spec2 = local_launch(port2);
     nanopi::tool::agent::set_launch_spec(spec2);
 
     let out = ctl_tool.execute(args, &ctx).await.expect("send_message");
@@ -387,15 +367,7 @@ async fn continue_finished_agent_from_earlier_process() {
     let home = cwd.join("home");
     std::fs::create_dir_all(&home).unwrap();
 
-    let spec = ChildLaunchSpec {
-        model: Some("fake-model".into()),
-        base_url: Some(format!("http://127.0.0.1:{port}")),
-        api_kind: Some("openai".into()),
-        api_key: Some("not-a-real-key".into()),
-        trust: Some(false),
-        timeout: std::time::Duration::from_secs(60),
-        ..ChildLaunchSpec::default()
-    };
+    let spec = local_launch(port);
     let program = ChildProgram {
         program: PathBuf::from("env"),
         leading_args: vec![
@@ -436,15 +408,7 @@ async fn continue_finished_agent_from_earlier_process() {
     );
 
     let port2 = spawn_sse_server(vec![delta("- [x] task — SECOND-ANSWER"), finish("stop")]);
-    let spec2 = ChildLaunchSpec {
-        model: Some("fake-model".into()),
-        base_url: Some(format!("http://127.0.0.1:{port2}")),
-        api_kind: Some("openai".into()),
-        api_key: Some("not-a-real-key".into()),
-        trust: Some(false),
-        timeout: std::time::Duration::from_secs(60),
-        ..ChildLaunchSpec::default()
-    };
+    let spec2 = local_launch(port2);
     nanopi::tool::agent::set_launch_spec(spec2);
 
     let ctl_tool = SendMessageTool::with_registry(reg_b.clone());
@@ -514,6 +478,7 @@ fn write_fixture_brief(dir: &std::path::Path, id: &str, state: &str) {
             model: None,
         },
         &BriefMeta {
+            route: Default::default(),
             id: id.into(),
             state: state.into(),
             started: "now".into(),
@@ -872,4 +837,56 @@ fn print_mode_ignores_orchestrator_config() {
         "orchestrator mode ignored"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn routed_real_child_uses_worker_account_instead_of_profile_endpoint() {
+    let port = spawn_sse_server(vec![delta("WORKER-ACCOUNT-ANSWER"), finish("stop")]);
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path();
+    let home = cwd.join("global");
+    std::fs::create_dir_all(&home).unwrap();
+    // This closed loopback endpoint is only the orchestrator's. The routed
+    // process must use the selected worker's server and never resolve alpha.
+    let offline = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let offline_port = offline.local_addr().unwrap().port();
+    drop(offline);
+    std::fs::write(home.join("accounts.toml"), format!(r#"
+[accounts.alpha]
+base_url = 'http://127.0.0.1:{offline_port}/v1'
+vendor = 'openai'
+key_env = 'ROUTING_TEST_ALPHA_NOT_SET'
+[accounts.beta]
+base_url = 'http://127.0.0.1:{port}/v1'
+vendor = 'openai'
+key = 'loopback-beta-fixture'
+"#)).unwrap();
+    let config = r#"
+[orchestrator]
+model = 'alpha/fake-orchestrator'
+[workers]
+default = 'alpha/fake-orchestrator'
+pool = ['alpha/fake-orchestrator', 'beta/org/fake-worker']
+"#;
+    std::fs::write(home.join("config.toml"), config).unwrap();
+    let cfg = toml::from_str(config).unwrap();
+    let store = nanopi::account::AccountStore::load_in(&home).unwrap();
+    let parent = store.resolve_profile("default", &cfg, |_| Some("loopback-alpha-fixture".into()), Default::default()).unwrap();
+    let mut spec = local_launch(port);
+    spec.configure(&home, store, &cfg, parent);
+    spec.profile = Some("default".into());
+    let program = ChildProgram {
+        program: "env".into(),
+        leading_args: vec![format!("HOME={}", home.display()), format!("NANOPI_HOME={}", home.display()), env!("CARGO_BIN_EXE_nanopi").into()],
+    };
+    let reg = AgentRegistry::with_run_id(&AgentLimits::default(), "m3-test-run".into());
+    let tool = AgentTool::with_parts(reg.clone(), spec, program);
+    let out = tool.execute(serde_json::json!({"task":"fixture", "model":"beta/org/fake-worker", "model_reason":"needs a fixture model", "background":false}), &ToolContext { cwd: cwd.into() }).await.unwrap();
+    assert!(!out.is_error && out.content.contains("WORKER-ACCOUNT-ANSWER"), "{}", out.content);
+    let entry = &reg.snapshot()[0];
+    assert_eq!(entry.route.account.as_deref(), Some("beta"));
+    let brief = std::fs::read_to_string(entry.dir.join("brief.md")).unwrap();
+    assert!(brief.contains("model: org/fake-worker\n"));
+    assert!(brief.contains("account: beta\nroute_source: orchestrator\nroute_reason: needs a fixture model\n"));
+    assert!(!brief.contains("loopback-beta-fixture") && !out.content.contains("loopback-beta-fixture"));
 }

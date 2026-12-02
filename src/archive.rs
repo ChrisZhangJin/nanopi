@@ -540,6 +540,7 @@ mod tests {
             model: None,
         };
         let meta = BriefMeta {
+            route: Default::default(),
             id: id.into(),
             state: state.into(),
             started: "2026-10-04T10:00:00+08:00".into(),

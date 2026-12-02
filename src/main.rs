@@ -114,6 +114,14 @@ struct Args {
     #[arg(long = "api-kind", value_name = "KIND")]
     api_kind: Option<String>,
 
+    /// Override provider/vendor detection.
+    #[arg(long, value_name = "VENDOR")]
+    provider: Option<String>,
+
+    /// Account label for an explicit endpoint (does not select credentials).
+    #[arg(long, value_name = "ID")]
+    account: Option<String>,
+
     /// Load a skill file or directory (repeatable). Additive:
     /// still loads even when `--no-skills` is set.
     /// Mirrors PI's `--skill` (`pi/packages/coding-agent/src/cli/args.ts:156`).
@@ -565,12 +573,15 @@ async fn main() -> ExitCode {
         return ExitCode::from(2);
     }
 
+    // A routed worker receives its complete endpoint from its owner. Do
+    // not import legacy keys, load accounts, or resolve profile credentials.
+    let worker = is_agent_mode(&args) && std::env::var("NANOPI_ROLE").as_deref() == Ok("worker");
     // Pick the config profile before anything reads config (the wizard
     // included, so `nanopi --profile work init` configures `work`).
     if let Some(home) = nanopi::paths::nanopi_home() {
-        let report = nanopi::migration::migrate_in(&home, false);
-        for note in report.notes.into_iter().chain(report.errors) {
-            eprintln!("nanopi: {note}");
+        if !worker {
+            let report = nanopi::migration::migrate_in(&home, false);
+            for note in report.notes.into_iter().chain(report.errors) { eprintln!("nanopi: {note}"); }
         }
         // `nanopi --profile NAME init` configures NAME, creating its
         // folder first when it is new (it has no config.toml yet, so the
@@ -625,6 +636,15 @@ async fn main() -> ExitCode {
         }
     };
 
+    let non_interactive = args.print || !std::io::stdin().is_terminal();
+    let setup_home = (!non_interactive && !is_agent_mode(&args)
+        && tui::startup_orchestrator_enabled(&cfg.experimental, &args.tools)
+        && wizard::needs_orchestrator_setup(&cfg)).then(nanopi::paths::nanopi_home).flatten();
+    let setup_models = setup_home.as_ref().and_then(|home| {
+        let store = AccountStore::load_in(home).ok()?;
+        Some(nanopi::worker_routing::discovered(home, &store))
+    }).unwrap_or_default();
+
     // First-run fallthrough: if the user provided no CLI creds, no env
     // creds, and no on-disk config, launch the wizard and then re-load
     // the config so the rest of main.rs can pick up the freshly-written
@@ -642,7 +662,7 @@ async fn main() -> ExitCode {
     let base_missing = args.base_url.is_none()
         && std::env::var("OPENAI_BASE_URL").is_err()
         && cfg.base_url.is_none();
-    if model_missing && key_missing && base_missing {
+    if !worker && setup_models.is_empty() && model_missing && key_missing && base_missing {
         eprintln!("nanopi: no config found — launching first-run wizard (Ctrl-C to abort)");
         if let Err(e) = wizard::run_wizard(false).await {
             eprintln!("error: {e:#}");
@@ -665,7 +685,7 @@ async fn main() -> ExitCode {
         api_key: args.api_key.clone().or_else(|| env("OPENAI_API_KEY")),
         api_kind: args.api_kind.clone(),
     };
-    let store = match nanopi::paths::nanopi_home().as_deref().map(AccountStore::load_in) {
+    let store = if worker { AccountStore::default() } else { match nanopi::paths::nanopi_home().as_deref().map(AccountStore::load_in) {
         Some(Ok(store)) => store,
         Some(Err(e)) if cfg.named_model().is_some() => {
             eprintln!("error: {e}");
@@ -676,21 +696,43 @@ async fn main() -> ExitCode {
             AccountStore::default()
         }
         None => AccountStore::default(),
+    }};
+    let resolved = if worker {
+        match (args.model.clone(), args.base_url.clone(), env("OPENAI_API_KEY")) {
+            (Some(model), Some(base_url), Some(api_key)) => Ok(nanopi::account::ResolvedEndpoint {
+                account_id: args.account.clone().unwrap_or_else(|| "@worker".into()), model, base_url, api_key,
+                provider: args.provider.clone(), api_kind: args.api_kind.clone(),
+                inline_think_tags: cfg.inline_think_tags, legacy_inline_key: false,
+            }),
+            _ => Err("worker launch requires an explicit model, base URL and injected key".into()),
+        }
+    } else {
+        store.resolve_profile(&nanopi::profile::current(), &cfg, env, overrides).or_else(|err| {
+            if args.model.is_some() || args.base_url.is_some() || args.api_key.is_some() { return Err(err); }
+            // A profile with only configured accounts can reach setup before
+            // it has a saved orchestrator. This is a local resolution only.
+            setup_models.iter().find_map(|m| {
+                let reference = nanopi::discovery::model_ref(&m.account, &m.model)?;
+                store.resolve_model(&reference, "", env).ok()
+            }).ok_or(err)
+        })
     };
-    let ep = match store.resolve_profile(&nanopi::profile::current(), &cfg, env, overrides) {
+    let mut ep = match resolved {
         Ok(ep) => ep,
         Err(e) => {
             eprintln!("error: {e}");
             return ExitCode::from(2);
         }
     };
+    if let Some(provider) = &args.provider { ep.provider = Some(provider.clone()); }
+    if let Some(account) = &args.account { ep.account_id = account.clone(); }
     if ep.legacy_inline_key {
         eprintln!("⚠ api_key is inline in config.toml — consider api_key_file or OPENAI_API_KEY env var to avoid accidental commits");
     }
     let startup_vendor = ep.vendor();
-    let model = ep.model;
-    let base_url = ep.base_url;
-    let api_key = ep.api_key;
+    let model = ep.model.clone();
+    let base_url = ep.base_url.clone();
+    let api_key = ep.api_key.clone();
     let api_kind_raw = ep.api_kind.as_deref();
 
     let approve = if args.approve {
@@ -751,7 +793,7 @@ async fn main() -> ExitCode {
     // quietly rerouted the request to `/chat/completions`.
     let effective_kind =
         provider::effective_kind(api_kind, Some(startup_vendor.as_ref()), &base_url);
-    if matches!(effective_kind, provider::ApiKind::Anthropic) {
+    if !worker && matches!(effective_kind, provider::ApiKind::Anthropic) {
         eprintln!(
             "• api_kind = anthropic — talking to {}/v1/messages",
             base_url.trim_end_matches('/')
@@ -761,7 +803,7 @@ async fn main() -> ExitCode {
     // usually a mistake (e.g. `api_kind = "openai"` against a
     // `/anthropic` base_url). We honor the config — it's explicit — but
     // say so, because the failure mode downstream is a bare 404.
-    if let Some(k) = api_kind {
+    if let Some(k) = api_kind.filter(|_| !worker) {
         let vendor_says = startup_vendor.transport_for(&base_url);
         if vendor_says != k {
             eprintln!(
@@ -801,25 +843,24 @@ async fn main() -> ExitCode {
         }
     }
 
-    nanopi::tool::agent::set_launch_spec(nanopi::tool::agent::ChildLaunchSpec {
-        model: Some(model.clone()),
-        base_url: Some(base_url.clone()),
-        api_kind: api_kind_raw.map(str::to_string),
-        api_key: Some(api_key.clone()),
-        trust: Some(project_trusted),
-        max_turns: agent_limits.max_turns,
-        token_budget: agent_limits.token_budget,
-        timeout: std::time::Duration::from_secs(agent_limits.timeout_secs),
-        vendor: Some(startup_vendor.id().to_string()),
-    });
+    let mut launch = nanopi::tool::agent::ChildLaunchSpec {
+        limits: nanopi::tool::agent::ChildLimits {
+            trust: Some(project_trusted), max_turns: agent_limits.max_turns,
+            token_budget: agent_limits.token_budget, timeout: std::time::Duration::from_secs(agent_limits.timeout_secs),
+        },
+        ..Default::default()
+    };
+    if !worker {
+        nanopi::model_catalogue::init(!non_interactive);
+        launch.configure(&nanopi::paths::nanopi_home().unwrap_or_default(), store.clone(), &cfg, ep.clone());
+    }
+    nanopi::tool::agent::set_launch_spec(launch);
 
     // The TUI needs a real terminal. `-p` is the explicit non-interactive
     // mode, but a piped invocation (`echo "..." | nanopi`) implies the
     // same thing — before, that case fell through to the rustyline mode;
     // now it routes here rather than letting ratatui fail against a pipe
     // with a bare "No such device or address".
-    let non_interactive = args.print || !std::io::stdin().is_terminal();
-
     // Per-command sudo policy for the bash tool. Probed once, before any
     // prompt is composed, so the system prompt and the gate agree.
     {
@@ -905,6 +946,7 @@ async fn main() -> ExitCode {
                 brief: args.brief.clone(),
                 agent_id: std::env::var("NANOPI_AGENT_ID").ok(),
                 agent_mode,
+                routed_child: worker,
                 worker: worker_state.clone(),
             },
         );
@@ -991,6 +1033,8 @@ fn is_init_subcommand(args: &Args) -> bool {
         && args.fork_id.is_none()
         && args.model.is_none()
         && args.base_url.is_none()
+        && args.provider.is_none()
+        && args.account.is_none()
         && args.api_key.is_none()
         && args.system_prompt.is_none()
         && args.append_system_prompt.is_empty()

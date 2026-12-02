@@ -1029,3 +1029,130 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 }
+
+/// Four-step, offline setup for the active profile. Account numbers stay
+/// stable throughout the flow even when discovery refreshes in the background.
+pub struct OrchestratorSetup {
+    pub models: Vec<crate::worker_routing::WorkerModel>,
+    orchestrator: Option<usize>,
+    default: Option<usize>,
+    pool: Option<Vec<usize>>,
+}
+
+pub struct OrchestratorAnswers {
+    pub model: String,
+    pub default: String,
+    pub pool: Vec<String>,
+    pub routing: &'static str,
+}
+
+pub fn needs_orchestrator_setup(cfg: &crate::config::Config) -> bool {
+    cfg.workers.is_none() && cfg.orchestrator.as_ref().is_none_or(|o| o.legacy_compat)
+}
+
+impl OrchestratorSetup {
+    pub fn new(models: Vec<crate::worker_routing::WorkerModel>) -> Self {
+        Self { models, orchestrator: None, default: None, pool: None }
+    }
+
+    pub fn prompt(&self) -> &'static str {
+        if self.orchestrator.is_none() { "Orchestrator model number" }
+        else if self.default.is_none() { "Worker default model number" }
+        else if self.pool.is_none() { "Worker pool numbers (comma or space separated; Enter = default only)" }
+        else { "Routing: 1 = orchestrator chooses (default), 2 = fixed" }
+    }
+
+    pub fn answer(&mut self, answer: &str) -> Result<Option<OrchestratorAnswers>, String> {
+        let answer = answer.trim();
+        let index = |s: &str| s.parse::<usize>().ok().and_then(|n| n.checked_sub(1)).filter(|n| *n < self.models.len())
+            .ok_or_else(|| format!("Enter a model number from 1 to {}", self.models.len()));
+        if self.orchestrator.is_none() {
+            self.orchestrator = Some(index(answer)?);
+        } else if self.default.is_none() {
+            self.default = Some(index(answer)?);
+        } else if self.pool.is_none() {
+            let mut pool = answer.split(|c: char| c == ',' || c.is_whitespace()).filter(|s| !s.is_empty()).map(index).collect::<Result<Vec<_>, _>>()?;
+            pool.push(self.default.unwrap());
+            pool.sort_unstable();
+            pool.dedup();
+            self.pool = Some(pool);
+        } else {
+            let routing = match answer {
+                "" | "1" | "orchestrator" => "orchestrator",
+                "2" | "fixed" => "fixed",
+                _ => return Err("Choose 1 (orchestrator) or 2 (fixed)".into()),
+            };
+            return Ok(Some(OrchestratorAnswers {
+                model: self.models[self.orchestrator.unwrap()].id.clone(),
+                default: self.models[self.default.unwrap()].id.clone(),
+                pool: self.pool.as_ref().unwrap().iter().map(|&i| self.models[i].id.clone()).collect(),
+                routing,
+            }));
+        }
+        Ok(None)
+    }
+}
+
+/// Preserve comments, unrelated settings and any earlier backups (including
+/// migration's). Validate before atomic publication; never follow symlinks.
+pub fn save_orchestrator_setup(home: &Path, path: &Path, a: &OrchestratorAnswers) -> Result<(), String> {
+    std::fs::create_dir_all(home).map_err(|_| "Cannot create the nanopi directory")?;
+    let _lock = crate::migration::lock_accounts(home).map_err(|_| "Cannot lock the active profile")?;
+    let original = match path.symlink_metadata() {
+        Ok(m) if m.is_file() => Some(std::fs::read_to_string(path).map_err(|_| "Cannot read active profile")?),
+        Ok(_) => return Err("Active profile must be a regular file, not a symlink".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => return Err("Cannot inspect active profile".into()),
+    };
+    let text = original.as_deref().unwrap_or("");
+    let cfg: crate::config::Config = toml::from_str(text).map_err(|_| "Invalid active profile TOML")?;
+    if !needs_orchestrator_setup(&cfg) { return Err("The profile already configures routing; no changes saved".into()); }
+    use toml_edit::{value, Array, DocumentMut, Item, Table};
+    let mut doc = text.parse::<DocumentMut>().map_err(|_| "Invalid active profile TOML")?;
+    let mut orch = Table::new();
+    orch["model"] = value(&a.model);
+    orch["routing"] = value(a.routing);
+    let mut workers = Table::new();
+    workers["default"] = value(&a.default);
+    workers["pool"] = value(a.pool.iter().map(String::as_str).collect::<Array>());
+    doc["orchestrator"] = Item::Table(orch);
+    doc["workers"] = Item::Table(workers);
+    let text = doc.to_string();
+    toml::from_str::<crate::config::Config>(&text).map_err(|_| "Invalid orchestrator setup")?;
+    if let Some(original) = original {
+        crate::migration::backup_preserving_existing(path, &original).map_err(|_| "Cannot back up active profile")?;
+    }
+    crate::migration::publish(path, &text, true).map_err(|_| "Cannot save active profile".into())
+}
+
+#[cfg(test)]
+mod orchestrator_setup_tests {
+    use super::*;
+
+    #[test]
+    fn wizard_saves_only_active_profile_and_keeps_backup() {
+        let (home, store, _, _) = crate::worker_routing::tests::fixture();
+        let mut flow = OrchestratorSetup::new(crate::worker_routing::discovered(home.path(), &store));
+        assert!(flow.answer("0").is_err());
+        let n = |id| (flow.models.iter().position(|m| m.id == id).unwrap() + 1).to_string();
+        let (alpha, beta) = (n("alpha/gpt-5.4"), n("beta/claude-sonnet-4-5"));
+        assert!(flow.answer(&alpha).unwrap().is_none());
+        assert!(flow.answer(&beta).unwrap().is_none());
+        assert!(flow.answer(&format!("{alpha},{alpha}")).unwrap().is_none());
+        let answers = flow.answer("2").unwrap().unwrap();
+        let path = crate::profile::config_path_in(home.path(), "work");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let original = "# keep this comment\n[agent]\nmax_turns = 12\n[orchestrator]\nlegacy_compat = true\nmodel='alpha/gpt-5.4'\n";
+        std::fs::write(&path, original).unwrap();
+        save_orchestrator_setup(home.path(), &path, &answers).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let cfg: crate::config::Config = toml::from_str(&text).unwrap();
+        assert!(text.contains("# keep this comment") && !text.contains("legacy_compat"));
+        assert_eq!(cfg.agent.max_turns, Some(12));
+        assert_eq!(cfg.routing_mode(), crate::config::RoutingMode::Fixed);
+        assert_eq!(cfg.workers.unwrap().pool.unwrap().len(), 2);
+        assert_eq!(std::fs::read_to_string(path.with_extension("toml.bak")).unwrap(), original);
+        assert!(!home.path().join("config.toml").exists());
+        assert!(save_orchestrator_setup(home.path(), &path, &answers).is_err());
+    }
+}

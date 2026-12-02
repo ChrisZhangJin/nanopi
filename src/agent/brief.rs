@@ -38,6 +38,7 @@ fn escape_body(text: &str) -> String {
 /// Front-matter metadata rendered ahead of a brief body (D-02).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BriefMeta {
+    pub route: crate::worker_routing::RouteRecord,
     pub id: String,
     pub state: String,
     pub started: String,
@@ -105,6 +106,14 @@ pub fn render_brief_with_meta(spec: &BriefSpec, meta: &BriefMeta) -> String {
     }
     if let Some(b) = meta.branch.as_deref() {
         fm.push_str(&format!("branch: {}\n", fm_value(b)));
+    }
+    for (key, value) in [("account", &meta.route.account), ("route_source", &meta.route.source), ("route_reason", &meta.route.reason)] {
+        if let Some(value) = value {
+            let value = if key == "route_reason" {
+                value.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect()
+            } else { fm_value(value) };
+            fm.push_str(&format!("{key}: {value}\n"));
+        }
     }
     fm.push_str(&format!("---\n\n{}", render_brief(spec)));
     fm
@@ -610,6 +619,7 @@ mod tests {
 
     fn meta() -> BriefMeta {
         BriefMeta {
+            route: Default::default(),
             id: "a1".into(),
             state: "queued".into(),
             started: "2026-10-04T10:00:00+08:00".into(),

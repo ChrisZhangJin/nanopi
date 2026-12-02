@@ -273,7 +273,7 @@ fn apply_one(
     // then profile last. A failed profile rewrite cannot break legacy startup.
     backup(&import.path, &import.original).map_err(|e| format!("cannot back up profile: {e}"))?;
     if let Some(s) = previous {
-        backup_accounts(accounts_path, s)
+        backup_preserving_existing(accounts_path, s)
             .map_err(|e| format!("cannot back up accounts.toml: {e}"))?;
     }
     let target = home.join(key);
@@ -340,8 +340,8 @@ fn backup(path: &Path, body: &str) -> io::Result<()> {
     publish(&path, body, false)
 }
 
-/// Do not overwrite older backups when a later import changes the same table.
-pub(crate) fn backup_accounts(path: &Path, body: &str) -> io::Result<()> {
+/// Do not overwrite older backups when rewriting the same config again.
+pub(crate) fn backup_preserving_existing(path: &Path, body: &str) -> io::Result<()> {
     match backup(path, body) {
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
             let numbered = path.with_extension(format!("toml.{}", crate::util::uuid::v7()));

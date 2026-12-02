@@ -552,6 +552,7 @@ impl OpenAiProvider {
                     let body_text = resp.text().await.unwrap_or_default();
                     let clean =
                         extract_error_message(&body_text).unwrap_or_else(|| body_text.clone());
+                    let clean = super::redact_diagnostic(&clean, &self.api_key, &self.base_url);
                     let retryable = crate::provider::retry::is_retryable_status(status.as_u16())
                         || crate::provider::retry::is_retryable_message(&clean);
                     if attempt >= retry.max_attempts || !retryable {
@@ -578,10 +579,10 @@ impl OpenAiProvider {
                     continue 'retry;
                 }
                 Err(e) => {
-                    let msg = e.to_string();
+                    let msg = super::redact_diagnostic(&e.to_string(), &self.api_key, &self.base_url);
                     let retryable = crate::provider::retry::is_retryable_message(&msg);
                     if attempt >= retry.max_attempts || !retryable {
-                        return Err(OpenAiError::Http(e));
+                        return Err(OpenAiError::Http(e.without_url()));
                     }
                     let delay =
                         crate::provider::retry::compute_delay(attempt, &retry, None, rand01());
@@ -598,7 +599,7 @@ impl OpenAiProvider {
                 }
             };
 
-            let byte_stream = resp.bytes_stream().map_err(|e| OpenAiError::Http(e));
+            let byte_stream = resp.bytes_stream().map_err(|e| OpenAiError::Http(e.without_url()));
             let sse = SseStream::new(byte_stream);
 
             let mut pending: std::collections::HashMap<u32, PendingToolCall> = Default::default();
@@ -614,7 +615,7 @@ impl OpenAiProvider {
                 let ev = event.map_err(|e| OpenAiError::Sse(e.to_string()))?;
                 let chunk: WireChunk = serde_json::from_str(&ev.data)?;
                 if let Some(err) = chunk.error {
-                    let msg = err.message().to_string();
+                    let msg = super::redact_diagnostic(err.message(), &self.api_key, &self.base_url);
                     // Retryable mid-stream error BEFORE we sent anything
                     // to `tx` → back to the top of 'retry.
                     if !started

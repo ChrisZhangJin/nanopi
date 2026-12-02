@@ -54,6 +54,7 @@ pub mod subscriber;
 pub mod sudo;
 pub mod trust;
 pub mod wizard;
+pub mod worker_routing;
 pub mod worktree;
 
 pub mod agent;

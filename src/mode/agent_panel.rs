@@ -99,6 +99,7 @@ pub fn recent(n: usize) -> Vec<Recorded> {
 pub struct PanelView {
     pub id: String,
     pub label: Option<String>,
+    model: Option<String>,
     transcript: PathBuf,
     /// (length, mtime) of the transcript when last read.
     seen: Option<(u64, Option<SystemTime>)>,
@@ -120,6 +121,7 @@ impl PanelView {
         let mut v = Self {
             id: entry.id.clone(),
             label,
+            model: entry.route.short_model().map(super::agents_strip::sanitize),
             transcript: entry.dir.join("transcript.jsonl"),
             seen: None,
             lines: Vec::new(),
@@ -143,6 +145,9 @@ impl PanelView {
             changed |= e.state != self.state || e.finished != self.finished;
             self.state = e.state;
             self.finished = e.finished;
+            let model = e.route.short_model().map(super::agents_strip::sanitize);
+            changed |= model != self.model;
+            self.model = model;
         }
         let meta = std::fs::metadata(&self.transcript).ok();
         let key = meta.map(|m| (m.len(), m.modified().ok()));
@@ -228,7 +233,8 @@ fn style_of(kind: LineKind, state: AgentState) -> Style {
 pub fn title(v: &PanelView, now: Instant) -> String {
     let secs = v.finished.unwrap_or(now).saturating_duration_since(v.started).as_secs();
     let label = v.label.as_deref().map(|l| format!(" {l}")).unwrap_or_default();
-    format!(" {}{} · {} · {} · read-only ", v.id, label, v.state.as_str(), format_elapsed(secs))
+    let model = v.model.as_deref().map(|m| format!(" · {}", truncate_to_width(m, 25))).unwrap_or_default();
+    format!(" {}{}{model} · {} · {} · read-only ", v.id, label, v.state.as_str(), format_elapsed(secs))
 }
 
 /// Draw the panel into `area` (border included).
@@ -345,6 +351,7 @@ mod tests {
 
     fn entry(dir: &std::path::Path, state: AgentState) -> AgentEntry {
         AgentEntry {
+            route: Default::default(),
             id: "a1".into(),
             pid: None,
             state,

@@ -313,6 +313,7 @@ mod tests {
         .unwrap();
         let now = Instant::now();
         let entry = |id: &str, dir: &std::path::Path, state| AgentEntry {
+            route: Default::default(),
             id: id.into(),
             pid: None,
             state,

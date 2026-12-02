@@ -1,0 +1,454 @@
+//! A profile's immutable worker roster. Discovery describes models; only
+//! the configured pool and project intersection grant permission to route to them.
+use std::{collections::BTreeMap, path::Path};
+
+use crate::{
+    account::{AccountStore, ModelRef, ResolvedEndpoint},
+    config::{Config, RoutingMode, WorkersSection},
+    discovery,
+    models::{Tags, Tier},
+};
+
+#[derive(Clone, Debug)]
+pub struct WorkerModel {
+    pub id: String,
+    pub account: String,
+    pub model: String,
+    pub tags: Tags,
+    pub context: Option<u32>,
+}
+
+#[derive(Clone)]
+pub struct WorkerRouting {
+    store: AccountStore,
+    policy: WorkersSection,
+    default_account: String,
+    pub mode: RoutingMode,
+    pub models: Vec<WorkerModel>,
+    pub default_id: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RouteRecord {
+    pub account: Option<String>,
+    pub model: Option<String>,
+    pub source: Option<String>,
+    pub reason: Option<String>,
+}
+
+impl RouteRecord {
+    pub fn short_model(&self) -> Option<&str> {
+        self.model
+            .as_deref()
+            .map(|s| s.rsplit('/').next().unwrap_or(s))
+    }
+}
+
+pub fn model_label(account: &str, model: &str) -> String {
+    if account.starts_with('@') {
+        model.into()
+    } else {
+        format!("{account}/{model}")
+    }
+}
+
+pub fn discovered(home: &Path, store: &AccountStore) -> Vec<WorkerModel> {
+    discovery::snapshots(home, store, None)
+        .unwrap_or_default()
+        .iter()
+        .flat_map(|list| {
+            list.models.iter().filter_map(|m| {
+                let id = discovery::model_ref(&list.account, &m.id)?.to_string();
+                Some(WorkerModel {
+                    id,
+                    account: list.account.clone(),
+                    model: m.id.clone(),
+                    tags: list.metadata(m),
+                    context: list.context_window(m),
+                })
+            })
+        })
+        .collect()
+}
+
+impl WorkerRouting {
+    pub fn new(
+        home: &Path,
+        store: AccountStore,
+        cfg: &Config,
+        parent: &ResolvedEndpoint,
+    ) -> Option<Self> {
+        let policy = cfg.workers.clone()?;
+        let default_account = cfg
+            .named_model()
+            .and_then(ModelRef::account)
+            .unwrap_or(&parent.account_id)
+            .to_owned();
+        let mode = cfg.routing_mode();
+        let default_id = policy.default.as_ref().map_or_else(
+            || model_label(&parent.account_id, &parent.model),
+            |m| model_label(m.account_or(&default_account), m.model()),
+        );
+        let mut models = BTreeMap::new();
+        let mut insert = |m: WorkerModel| {
+            if policy.allows_model(&m.account, &m.model, &default_account) {
+                models.entry(m.id.clone()).or_insert(m);
+            }
+        };
+        for m in discovered(home, &store) {
+            if m.tags != Tags::EMPTY {
+                insert(m);
+            }
+        }
+        // An exact pin is deliberate opt-in, including opaque/custom models
+        // not present in a cache. A wildcard alone never opts them in.
+        let pinned = policy
+            .pool
+            .iter()
+            .flatten()
+            .chain(policy.default.iter())
+            .chain(policy.overrides.iter().flat_map(|o| o.values()));
+        for r in pinned.filter(|r| !r.is_wildcard()) {
+            let account = r.account_or(&default_account);
+            if store.accounts().contains_key(account) || account == parent.account_id {
+                insert(catalogue_model(account, r.model()));
+            }
+        }
+        if default_id == model_label(&parent.account_id, &parent.model) {
+            insert(catalogue_model(&parent.account_id, &parent.model));
+        }
+        Some(Self {
+            store,
+            policy,
+            default_account,
+            mode,
+            models: models.into_values().collect(),
+            default_id,
+        })
+    }
+
+    pub fn ids(&self) -> Vec<&str> {
+        self.models.iter().map(|m| m.id.as_str()).collect()
+    }
+
+    pub fn resolve(
+        &self,
+        parent: &ResolvedEndpoint,
+        name: &str,
+        role: Option<&str>,
+        file: Option<&str>,
+        choice: Option<&str>,
+        reason: Option<&str>,
+        additional: Option<&WorkersSection>,
+        env: impl Fn(&str) -> Option<String>,
+    ) -> Result<(ResolvedEndpoint, RouteRecord), String> {
+        let pinned = self
+            .policy
+            .overrides
+            .as_ref()
+            .and_then(|m| m.get(name).or_else(|| m.get(role?)));
+        let (raw, source) = if let Some(m) = pinned {
+            (m.to_string(), "override")
+        } else if let Some(m) = file {
+            (m.to_owned(), "agent_file")
+        } else if let Some(m) = choice.filter(|_| self.mode != RoutingMode::Fixed) {
+            (m.to_owned(), "orchestrator")
+        } else {
+            (self.default_id.clone(), "default")
+        };
+        let reject = || {
+            let ids = self
+                .models
+                .iter()
+                .filter(|m| self.allows(m, additional))
+                .map(|m| m.id.as_str())
+                .collect::<Vec<_>>();
+            format!(
+                "Worker model is not available in the pool. Allowed models: {}",
+                if ids.is_empty() {
+                    "(none)".into()
+                } else {
+                    ids.join(", ")
+                }
+            )
+        };
+        // Match canonical IDs first, then support a bare ID on the profile's
+        // orchestrator account (including implicit legacy accounts).
+        let m = self
+            .models
+            .iter()
+            .find(|m| m.id == raw)
+            .or_else(|| {
+                self.models.iter().find(|m| {
+                    !raw.contains('/') && m.account == self.default_account && m.model == raw
+                })
+            })
+            .filter(|m| self.allows(m, additional))
+            .ok_or_else(reject)?;
+        let endpoint = self.endpoint(parent, m, env)?;
+        Ok((
+            endpoint,
+            RouteRecord {
+                account: Some(m.account.clone()),
+                model: Some(m.model.clone()),
+                source: Some(source.into()),
+                reason: (source == "orchestrator")
+                    .then_some(reason)
+                    .flatten()
+                    .map(str::to_owned),
+            },
+        ))
+    }
+
+    pub(crate) fn resume(
+        &self,
+        parent: &ResolvedEndpoint,
+        account: &str,
+        model: &str,
+        additional: Option<&WorkersSection>,
+        env: impl Fn(&str) -> Option<String>,
+    ) -> Result<ResolvedEndpoint, String> {
+        let m = self
+            .models
+            .iter()
+            .find(|m| m.account == account && m.model == model && self.allows(m, additional))
+            .ok_or("The original worker route is no longer in the active pool")?;
+        self.endpoint(parent, m, env)
+    }
+
+    fn endpoint(
+        &self,
+        parent: &ResolvedEndpoint,
+        m: &WorkerModel,
+        env: impl Fn(&str) -> Option<String>,
+    ) -> Result<ResolvedEndpoint, String> {
+        if parent.account_id == m.account && m.account.starts_with('@') {
+            Ok(ResolvedEndpoint {
+                model: m.model.clone(),
+                ..parent.clone()
+            })
+        } else {
+            let r = discovery::model_ref(&m.account, &m.model)
+                .ok_or("Invalid worker model reference")?;
+            self.store.resolve_model(&r, &self.default_account, env)
+        }
+    }
+
+    fn allows(&self, m: &WorkerModel, additional: Option<&WorkersSection>) -> bool {
+        self.policy
+            .allows_model(&m.account, &m.model, &self.default_account)
+            && additional
+                .is_none_or(|w| w.allows_model(&m.account, &m.model, &self.default_account))
+    }
+}
+
+fn catalogue_model(account: &str, model: &str) -> WorkerModel {
+    WorkerModel {
+        id: model_label(account, model),
+        account: account.into(),
+        model: model.into(),
+        tags: crate::models::lookup(model).map_or(Tags::EMPTY, |m| m.metadata),
+        context: crate::models::context_window(model),
+    }
+}
+
+pub fn describe(m: &WorkerModel) -> String {
+    let tier = match m.tags.tier {
+        Some(Tier::Small) => "small",
+        Some(Tier::Mid) => "mid",
+        Some(Tier::Frontier) => "frontier",
+        None => "–",
+    };
+    let score = |v: Option<u8>| v.map_or("–".into(), |v| v.to_string());
+    let short = m.context.map_or("–".into(), |n| {
+        if n >= 1000 {
+            format!("{}k", n / 1000)
+        } else {
+            n.to_string()
+        }
+    });
+    let mut notes = Vec::new();
+    for (v, label) in [
+        (m.tags.vision, "vision"),
+        (m.tags.tools, "tools"),
+        (m.tags.reasoning, "reasoning"),
+    ] {
+        match v {
+            Some(true) => notes.push(label.into()),
+            Some(false) => notes.push(format!("no {label}")),
+            None => {}
+        }
+    }
+    notes.extend(m.tags.tags.unwrap_or_default().iter().take(4).map(|s| {
+        s.chars()
+            .filter(|c| !c.is_control() && *c != '|')
+            .take(32)
+            .collect()
+    }));
+    format!(
+        "{tier} | {} | {} | {short} | {}",
+        score(m.tags.cost),
+        score(m.tags.speed),
+        notes.join(", ")
+    )
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    pub(crate) fn fixture() -> (tempfile::TempDir, AccountStore, Config, ResolvedEndpoint) {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("accounts.toml"),
+            r#"
+[accounts.alpha]
+base_url = 'http://127.0.0.1:11/v1'
+vendor = 'openai'
+key_env = 'ALPHA_TEST_TOKEN'
+[accounts.beta]
+base_url = 'http://127.0.0.1:12/v1'
+vendor = 'anthropic'
+key_env = 'BETA_TEST_TOKEN'
+"#,
+        )
+        .unwrap();
+        let store = AccountStore::load_in(home.path()).unwrap();
+        let cfg = toml::from_str(
+            r#"
+[orchestrator]
+model = 'alpha/gpt-5.4'
+[workers]
+default = 'alpha/gpt-5.4'
+pool = ['alpha/gpt-5.4', 'beta/org/custom', 'beta/claude-sonnet-4-5']
+[workers.overrides]
+verifier = 'beta/claude-sonnet-4-5'
+"#,
+        )
+        .unwrap();
+        let ep = store
+            .resolve_profile("default", &cfg, key, Default::default())
+            .unwrap();
+        (home, store, cfg, ep)
+    }
+
+    pub(crate) fn key(name: &str) -> Option<String> {
+        match name {
+            "ALPHA_TEST_TOKEN" => Some("fixture-alpha".into()),
+            "BETA_TEST_TOKEN" => Some("fixture-beta".into()),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn precedence_pool_and_fixed_routing() {
+        let (home, store, mut cfg, ep) = fixture();
+        let r = WorkerRouting::new(home.path(), store.clone(), &cfg, &ep).unwrap();
+        let choose = |name, role, file, choice| {
+            r.resolve(&ep, name, role, file, choice, Some("audit"), None, key)
+        };
+        for (name, role, file, choice, expected, source) in [
+            (
+                "verifier",
+                None,
+                Some("beta/org/custom"),
+                Some("gpt-5.4"),
+                "claude-sonnet-4-5",
+                "override",
+            ),
+            (
+                "agent",
+                Some("verifier"),
+                None,
+                None,
+                "claude-sonnet-4-5",
+                "override",
+            ),
+            (
+                "agent",
+                None,
+                Some("beta/org/custom"),
+                Some("gpt-5.4"),
+                "org/custom",
+                "agent_file",
+            ),
+            (
+                "agent",
+                None,
+                None,
+                Some("beta/org/custom"),
+                "org/custom",
+                "orchestrator",
+            ),
+            (
+                "agent",
+                None,
+                None,
+                Some("gpt-5.4"),
+                "gpt-5.4",
+                "orchestrator",
+            ),
+            ("agent", None, None, None, "gpt-5.4", "default"),
+        ] {
+            let (selected, route) = choose(name, role, file, choice).unwrap();
+            assert_eq!(selected.model, expected);
+            assert_eq!(route.source.as_deref(), Some(source));
+            assert_eq!(
+                route.reason.as_deref(),
+                (source == "orchestrator").then_some("audit")
+            );
+            assert_eq!(
+                selected.api_key,
+                if selected.account_id == "beta" {
+                    "fixture-beta"
+                } else {
+                    "fixture-alpha"
+                }
+            );
+        }
+        let err = choose("agent", None, None, Some("beta/outside")).unwrap_err();
+        assert!(err.contains("alpha/gpt-5.4, beta/claude-sonnet-4-5, beta/org/custom"));
+        assert!(!err.contains("outside"));
+        cfg.orchestrator.as_mut().unwrap().routing = Some(RoutingMode::Fixed);
+        let fixed = WorkerRouting::new(home.path(), store, &cfg, &ep).unwrap();
+        let (e, route) = fixed
+            .resolve(
+                &ep,
+                "agent",
+                None,
+                None,
+                Some("beta/org/custom"),
+                None,
+                None,
+                key,
+            )
+            .unwrap();
+        assert_eq!(e.model, "gpt-5.4");
+        assert_eq!(route.source.as_deref(), Some("default"));
+    }
+
+    #[test]
+    fn project_restriction_intersects_and_wildcard_needs_tags_or_exact_pin() {
+        let (home, store, mut cfg, ep) = fixture();
+        let w = cfg.workers.as_mut().unwrap();
+        w.pool = Some(vec!["alpha/*".parse().unwrap(), "beta/*".parse().unwrap()]);
+        w.project_pool = Some(vec!["beta/*".parse().unwrap()]);
+        let r = WorkerRouting::new(home.path(), store, &cfg, &ep).unwrap();
+        assert!(r.ids().contains(&"beta/claude-sonnet-4-5"));
+        assert!(!r.ids().contains(&"beta/org/custom"));
+        let other: Config = toml::from_str("[workers]\npool=['alpha/*']").unwrap();
+        let err = r
+            .resolve(
+                &ep,
+                "agent",
+                None,
+                None,
+                Some("beta/claude-sonnet-4-5"),
+                None,
+                other.workers.as_ref(),
+                key,
+            )
+            .unwrap_err();
+        assert!(err.ends_with("(none)"));
+    }
+}

@@ -69,7 +69,7 @@ impl ListAgentsTool {
     }
 }
 
-fn describe_entry(dir: &Path, id: &str, state: &str, elapsed_secs: u64) -> Value {
+fn describe_entry(dir: &Path, id: &str, state: &str, elapsed_secs: u64, route: &crate::worker_routing::RouteRecord) -> Value {
     let brief = std::fs::read_to_string(dir.join("brief.md")).unwrap_or_default();
     let description = front_matter_get(&brief, "label")
         .filter(|s| !s.trim().is_empty() && s != "(none)")
@@ -96,6 +96,9 @@ fn describe_entry(dir: &Path, id: &str, state: &str, elapsed_secs: u64) -> Value
         "tokens": tokens,
         "report_path": dir.join("report.md").to_string_lossy(),
     });
+    for (key, value) in [("account", &route.account), ("model", &route.model), ("route_source", &route.source), ("route_reason", &route.reason)] {
+        if let Some(value) = value.as_ref() { entry[key] = json!(value); }
+    }
     if let Some(w) = worktree {
         entry["worktree"] = json!(w);
     }
@@ -134,6 +137,7 @@ impl Tool for ListAgentsTool {
                     &e.id,
                     e.state.as_str(),
                     e.started.elapsed().as_secs(),
+                    &e.route,
                 )
             })
             .collect();
@@ -324,6 +328,12 @@ pub fn deliver_message(reg: &Arc<AgentRegistry>, id: &str, message: &str, cwd: &
             );
         }
 
+        let mut l = AgentTool::new().launcher();
+        l.registry = reg.clone();
+        let prepared = match agent::prepare_continue(&l, &id, &entry.dir, cwd) {
+            Ok(prepared) => prepared,
+            Err(e) => return in_band_error(e),
+        };
         if let Err(e) = brief::append_amendment(&brief_path, next_n, &message) {
             return in_band_error(format!("cannot amend brief: {e}"));
         }
@@ -331,8 +341,6 @@ pub fn deliver_message(reg: &Arc<AgentRegistry>, id: &str, message: &str, cwd: &
             return in_band_error(e);
         }
 
-        let l = AgentTool::new().launcher();
-        let prepared = agent::prepare_continue(&l, &id, &entry.dir, cwd);
         let tools_unrecovered = prepared.tools_unrecovered();
         agent::spawn_continue_background(&reg, prepared);
 
@@ -370,6 +378,7 @@ mod tests {
                 model: None,
             },
             &BriefMeta {
+                route: Default::default(),
                 id: id.into(),
                 state: "queued".into(),
                 started: "now".into(),

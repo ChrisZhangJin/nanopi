@@ -344,9 +344,44 @@ remove `legacy_compat = true` from the generated `[orchestrator]` section.
 Profiles without a stored credential or with a cwd-relative credential path
 continue to work through the legacy settings without being imported.
 
-`[workers]`, `[budget]`, `[verify]` and the routing options are parsed for
-future releases. Worker selection still behaves as before. Projects may only
-narrow a configured worker pool using `[workers] pool`.
+### Worker routing
+
+When you enter orchestrator mode without routing configured, the TUI offers
+setup: pick an orchestrator model, a worker default, a multi-account worker
+pool, and either `orchestrator` or `fixed` routing. The wizard uses the cached
+model lists (or catalogue fallback), saves to the active profile, and backs
+up the previous config. Esc leaves routing unchanged. If no models are listed,
+add an account or refresh discovery, then run `/orchestrator on` again.
+
+```toml
+[orchestrator]
+model = "anthropic/claude-opus-4-7"
+routing = "orchestrator"
+
+[workers]
+default = "anthropic/claude-sonnet-4-5"
+pool = ["anthropic/*", "gateway/org/coder"]
+
+[workers.overrides]
+verifier = "gateway/org/coder"
+```
+
+Routing uses the first applicable choice: profile override (agent name, then
+role), agent file `model:`, orchestrator choice, worker default. `fixed` ignores
+the orchestrator's choice. Every choice is checked against the profile and
+project pools before resolving credentials. A project may narrow the pool,
+never widen it. Wildcards only offer annotated models; add an exact
+`account/model` entry to opt in to an unannotated model. Bare model IDs use the
+profile's orchestrator account. Without `[workers]`, delegation keeps the
+existing single-endpoint behavior.
+
+The roster uses relative scores, not prices. Worker model, account, selection
+source and optional reason are visible in `/agents show <id>` and recorded in
+`brief.md`. The worker receives its selected credential through
+`OPENAI_API_KEY`, not command arguments; account `key_env` variables are
+removed from its environment. This does not sandbox files or tools. Budget
+and fallback enforcement, per-account limits and a separate judge are future
+milestones. `judge` currently behaves as `orchestrator`.
 
 ### Account and model commands
 

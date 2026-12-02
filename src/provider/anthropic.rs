@@ -453,7 +453,7 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
                 Ok(resp) => {
                     let status = resp.status();
                     let hint = parse_retry_after(resp.headers());
-                    let body_text = resp.text().await.unwrap_or_default();
+                    let body_text = super::redact_diagnostic(&resp.text().await.unwrap_or_default(), &self.api_key, &self.base_url);
                     let retryable =
                         is_retryable_status(status.as_u16()) || is_retryable_message(&body_text);
                     if attempt >= retry.max_attempts || !retryable {
@@ -479,7 +479,7 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
                     continue 'retry;
                 }
                 Err(e) => {
-                    let msg = e.to_string();
+                    let msg = super::redact_diagnostic(&e.to_string(), &self.api_key, &self.base_url);
                     let retryable = is_retryable_message(&msg);
                     if attempt >= retry.max_attempts || !retryable {
                         return Err(msg);
@@ -513,7 +513,7 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
                 let ev = match ev {
                     Ok(ev) => ev,
                     Err(e) => {
-                        let msg = e.to_string();
+                        let msg = super::redact_diagnostic(&e.to_string(), &self.api_key, &self.base_url);
                         if !started
                             && attempt < retry.max_attempts
                             && is_retryable_message(&msg)
@@ -547,6 +547,7 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
                         // silently — the user saw nothing printed.
                         if let Ok(v) = serde_json::from_str::<Value>(&ev.data) {
                             if let Some(msg) = extract_gateway_error(&v) {
+                                let msg = super::redact_diagnostic(&msg, &self.api_key, &self.base_url);
                                 if !started
                                     && attempt < retry.max_attempts
                                     && is_retryable_message(&msg)
@@ -570,7 +571,7 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
                     }
                 };
                 if let Some(err) = chunk.error {
-                    let msg = err.message.clone();
+                    let msg = super::redact_diagnostic(&err.message, &self.api_key, &self.base_url);
                     if !started && attempt < retry.max_attempts && is_retryable_message(&msg) {
                         let delay = compute_delay(attempt, &retry, None, rand01());
                         crate::note!(

@@ -2023,7 +2023,7 @@ mod tests {
         let server = guard.server().clone();
         assert!(global().is_some());
 
-        let env = crate::tool::agent::build_child_env(&Default::default(), "a1");
+        let env = crate::tool::agent::build_child_env(None, "a1");
         let socket = env
             .iter()
             .find(|(k, _)| k == SOCKET_ENV)
@@ -2036,7 +2036,7 @@ mod tests {
         shutdown_global();
         assert!(global().is_none());
         assert!(!Path::new(&socket).exists());
-        let env = crate::tool::agent::build_child_env(&Default::default(), "a1");
+        let env = crate::tool::agent::build_child_env(None, "a1");
         assert!(!env.iter().any(|(k, _)| k == SOCKET_ENV), "a stopped channel must not be advertised");
 
         drop(guard);
@@ -2184,9 +2184,9 @@ mod tests {
         assert!(e.contains("403"), "{e}");
 
         let spec = crate::tool::agent::ChildLaunchSpec::default();
-        let child_env = crate::tool::agent::build_child_env(&spec, "a1");
+        let child_env = crate::tool::agent::build_child_env(spec.parent.as_ref(), "a1");
         let child_args = crate::tool::agent::build_child_args(
-            &spec,
+            &spec.limits,
             &dir,
             &["mcp__gw__echo".to_string(), "mcp__gw__denied".to_string()],
             None,

@@ -71,6 +71,7 @@ impl AgentState {
 /// One tracked child.
 #[derive(Debug, Clone)]
 pub struct AgentEntry {
+    pub route: crate::worker_routing::RouteRecord,
     pub id: String,
     pub pid: Option<u32>,
     pub state: AgentState,
@@ -94,6 +95,7 @@ pub struct AgentRegistry {
     run_id: String,
     counter: AtomicU64,
     entries: Mutex<Vec<AgentEntry>>,
+    routed_models: Mutex<HashMap<String, (String, String)>>,
     max_live: usize,
     semaphore: Arc<Semaphore>,
     /// Background dispatches tracked by id (CTL-01). Kept out of
@@ -177,6 +179,7 @@ impl AgentRegistry {
             run_id,
             counter: AtomicU64::new(0),
             entries: Mutex::new(Vec::new()),
+            routed_models: Mutex::new(HashMap::new()),
             max_live: cfg.max_live,
             semaphore: Arc::new(Semaphore::new(cfg.max_concurrency.max(1))),
             background: Mutex::new(HashMap::new()),
@@ -436,6 +439,7 @@ impl AgentRegistry {
         create_private_dir(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
         self.write_run_pid_once(&run_dir);
         entries.push(AgentEntry {
+            route: Default::default(),
             id: id.clone(),
             pid: None,
             state: AgentState::Queued,
@@ -526,6 +530,12 @@ impl AgentRegistry {
                 e.clone()
             } else {
                 let e = AgentEntry {
+                    route: crate::worker_routing::RouteRecord {
+                        model: crate::agent::brief::front_matter_get(&brief, "model").filter(|s| s != "(inherit)"),
+                        account: crate::agent::brief::front_matter_get(&brief, "account"),
+                        source: crate::agent::brief::front_matter_get(&brief, "route_source"),
+                        reason: crate::agent::brief::front_matter_get(&brief, "route_reason"),
+                    },
                     id: id.to_string(),
                     pid: None,
                     state,
@@ -554,6 +564,19 @@ impl AgentRegistry {
             .acquire_owned()
             .await
             .expect("agent semaphore never closed")
+    }
+
+    pub(crate) fn record_route(&self, id: &str, route: crate::worker_routing::RouteRecord, routed: bool) {
+        if routed {
+            if let (Some(account), Some(model)) = (&route.account, &route.model) {
+                self.routed_models.lock().unwrap_or_else(|e| e.into_inner()).insert(id.into(), (account.clone(), model.clone()));
+            }
+        }
+        if let Some(entry) = self.lock().iter_mut().find(|e| e.id == id) { entry.route = route; }
+    }
+
+    pub(crate) fn routed_model(&self, id: &str) -> Option<(String, String)> {
+        self.routed_models.lock().unwrap_or_else(|e| e.into_inner()).get(id).cloned()
     }
 
     pub fn set_pid(&self, id: &str, pid: u32) {
@@ -779,6 +802,7 @@ mod tests {
         let brief = crate::agent::brief::render_brief_with_meta(
             &crate::agent::brief::BriefSpec::default(),
             &crate::agent::brief::BriefMeta {
+                route: Default::default(),
                 id: id.clone(),
                 state: "queued".into(),
                 started: "2024-01-01T00:00:00Z".into(),
@@ -911,6 +935,7 @@ mod tests {
         let brief = crate::agent::brief::render_brief_with_meta(
             &crate::agent::brief::BriefSpec::default(),
             &crate::agent::brief::BriefMeta {
+                route: Default::default(),
                 id: id.into(),
                 state: state.into(),
                 started: "2026-01-01T00:00:00Z".into(),

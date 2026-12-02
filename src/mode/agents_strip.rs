@@ -142,6 +142,7 @@ pub struct AgentInfo {
     /// "most recently finished" ordering.
     pub finished_seen: Option<Instant>,
     pub role: Option<String>,
+    pub model: Option<String>,
     pub description: String,
     /// The brief's `name:` (`agent::names`): who the user knows it as.
     pub codename: Option<String>,
@@ -177,6 +178,7 @@ impl AgentInfo {
             started: entry.started,
             finished_seen: if entry.state.is_terminal() { Some(now) } else { None },
             role: None,
+            model: entry.route.short_model().map(sanitize),
             description: String::new(),
             codename: None,
             outcome: None,
@@ -203,6 +205,10 @@ impl AgentInfo {
 
     fn reread_brief_and_report(&mut self) {
         let brief = std::fs::read_to_string(self.dir.join("brief.md")).unwrap_or_default();
+        if self.model.is_none() {
+            self.model = front_matter_get(&brief, "model").filter(|s| s != "(inherit)")
+                .map(|s| sanitize(s.rsplit('/').next().unwrap_or(&s)));
+        }
         self.steps = crate::agent::steps::task_steps(&brief);
         self.role = front_matter_get(&brief, "role").map(|s| sanitize(&s));
         let label = front_matter_get(&brief, "label")
@@ -446,6 +452,7 @@ impl AgentsView {
             if let Some(info) = self.agents.iter_mut().find(|a| a.id == entry.id) {
                 let state_changed = info.last_state_for_reread != entry.state;
                 info.state = entry.state;
+                if let Some(model) = entry.route.short_model() { info.model = Some(sanitize(model)); }
                 if info.pid != entry.pid {
                     info.pid = entry.pid;
                     info.steps_done = 0;
@@ -639,10 +646,11 @@ fn agent_line(info: &AgentInfo, name_w: usize, width: usize, now: Instant) -> St
     let name = truncate_to_width(&display_name(info), name_w);
     let name_pad = " ".repeat(name_w.saturating_sub(display_width(&name)));
     let who = info.codename.as_deref().map(|c| format!("{c} ({}) ", info.id)).unwrap_or_default();
+    let model = info.model.as_ref().map(|m| format!(" {}", truncate_to_width(m, 20))).unwrap_or_default();
     let left = if width < 40 {
-        format!("{WORKER_GLYPH} {who}{name}")
+        format!("{WORKER_GLYPH} {who}{name}{model}")
     } else {
-        format!("{WORKER_GLYPH} {who}{name}{name_pad}  {}", status_text(info))
+        format!("{WORKER_GLYPH} {who}{name}{name_pad}{model}  {}", status_text(info))
     };
     let total = info.total_steps();
     let meter = if total == 0 || width < 24 {
@@ -793,6 +801,11 @@ fn agent_row<'a>(info: &AgentInfo, name_w: usize, width: usize, now: Instant, in
     }
     push(Span::styled(info.id.clone(), if info.codename.is_some() && who_w > 0 { dim } else { who_style }));
     let mut room = push(Span::styled(format!(" · {elapsed}"), Style::default().fg(Color::Gray)));
+    if let Some(model) = &info.model {
+        if room > 3 {
+            room = push(Span::styled(format!("  {}", truncate_to_width(model, room.saturating_sub(2).min(20))), dim));
+        }
+    }
     if !info.description.trim().is_empty() && room > 2 {
         let label_w = name_w.min(room - 2);
         let label = truncate_to_width(&info.description, label_w);
@@ -905,7 +918,8 @@ mod tests {
     use std::time::Duration;
 
     fn entry(id: &str, state: AgentState, started: Instant, dir: PathBuf) -> AgentEntry {
-        AgentEntry { id: id.to_string(), pid: None, state, started, finished: None, dir }
+        AgentEntry { route: Default::default(),
+            id: id.to_string(), pid: None, state, started, finished: None, dir }
     }
 
     fn tmp_dir() -> tempfile::TempDir {

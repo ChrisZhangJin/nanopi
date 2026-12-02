@@ -223,6 +223,7 @@ pub struct AgentRow {
     pub codename: Option<String>,
     /// First line of the task.
     pub task_line: Option<String>,
+    pub model: Option<String>,
 }
 
 impl AgentRow {
@@ -295,6 +296,7 @@ pub fn build_row(
         elapsed_secs,
         finished_ago_secs,
         role: text(front_matter_get(brief, "role")),
+        model: text(front_matter_get(brief, "model")).map(|s| s.rsplit('/').next().unwrap_or(&s).to_owned()),
         label: text(front_matter_get(brief, "label")),
         codename: text(front_matter_get(brief, "name")),
         task_line: task_text(brief)
@@ -313,13 +315,15 @@ pub fn collect_rows(snapshot: &[AgentEntry], now: Instant) -> Vec<AgentRow> {
             let brief = read_head(&e.dir.join("brief.md"), ROW_BRIEF_CAP)
                 .map(|(t, _)| t)
                 .unwrap_or_default();
-            build_row(
+            let mut row = build_row(
                 &e.id,
                 e.state,
                 end.saturating_duration_since(e.started).as_secs(),
                 e.finished.map(|f| now.saturating_duration_since(f).as_secs()),
                 &brief,
-            )
+            );
+            if let Some(model) = e.route.short_model() { row.model = Some(one_line(model)); }
+            row
         })
         .collect();
     order_rows(&mut rows);
@@ -394,11 +398,19 @@ pub fn picker_items(rows: &[AgentRow]) -> Vec<(String, String, String)> {
             let who = r.codename.as_deref().map(|c| format!("{c} · ")).unwrap_or_default();
             (
                 format!("{} {:<3} {who}{name}", glyph_for(r.state), r.id),
-                state_clock(r),
+                row_summary(r),
                 r.id.clone(),
             )
         })
         .collect()
+}
+
+fn row_summary(row: &AgentRow) -> String {
+    let state = state_clock(row);
+    match row.model.as_deref() {
+        Some(model) => format!("{} · {state}", clip(&one_line(model), 20)),
+        None => state,
+    }
 }
 
 /// Compact `/agents list` digest. Each registry row appears in exactly one
@@ -424,10 +436,11 @@ pub fn list_lines(rows: &[AgentRow], width: usize) -> Vec<ratatui::text::Line<'s
         for r in group {
             let id = one_line(&r.id);
             let who = r.codename.as_deref().map(one_line).filter(|name| !name.is_empty());
-            let core = format!("{} {id} · {}", glyph_for(r.state), state_clock(r));
+            let status = row_summary(r);
+            let core = format!("{} {id} · {status}", glyph_for(r.state));
             let name_room = width.saturating_sub(display_width(&core) + 1);
             let identity = match who.as_deref() {
-                Some(name) if name_room > 0 => format!("{} {id} {} · {}", glyph_for(r.state), clip(name, name_room), state_clock(r)),
+                Some(name) if name_room > 0 => format!("{} {id} {} · {}", glyph_for(r.state), clip(name, name_room), status),
                 _ => core,
             };
             let task_room = width.saturating_sub(display_width(&identity) + 3).min(44);
@@ -496,6 +509,7 @@ pub struct CardInput {
     pub role: Option<String>,
     pub elapsed_secs: u64,
     pub model: Option<String>,
+    pub route: crate::worker_routing::RouteRecord,
     pub turns: Option<String>,
     pub tokens: Option<String>,
     pub worktree: Option<String>,
@@ -677,7 +691,7 @@ pub fn load_card(entry: &AgentEntry, now: Instant) -> CardInput {
 
     // The brief's own `model:` is "(inherit)" for most agents; the session
     // header the child wrote names the model it actually ran.
-    let model = known(front_matter_get(&brief, "model")).or_else(|| {
+    let model = entry.route.model.clone().or_else(|| known(front_matter_get(&brief, "model"))).or_else(|| {
         let (head, _) = read_head(&transcript_path, HEADER_CAP)?;
         let first = head.lines().next()?;
         let v: Value = serde_json::from_str(first).ok()?;
@@ -707,6 +721,12 @@ pub fn load_card(entry: &AgentEntry, now: Instant) -> CardInput {
             .saturating_duration_since(entry.started)
             .as_secs(),
         model,
+        route: crate::worker_routing::RouteRecord {
+            account: entry.route.account.clone().or_else(|| known(brief_fm("account"))),
+            source: entry.route.source.clone().or_else(|| known(brief_fm("route_source"))),
+            reason: entry.route.reason.clone().or_else(|| known(brief_fm("route_reason"))),
+            model: None,
+        },
         turns: known(report_fm("turns")),
         tokens: known(report_fm("tokens")),
         worktree: known(report_fm("worktree").or_else(|| brief_fm("worktree"))),
@@ -818,6 +838,7 @@ pub fn render_card(c: &CardInput, width: usize) -> Vec<CardLine> {
         },
     ];
     if let Some(m) = c.model.as_deref().map(one_line).filter(|m| !m.is_empty()) {
+        let m = c.route.account.as_deref().map_or_else(|| m.clone(), |acc| crate::worker_routing::model_label(&one_line(acc), &m));
         facts.push(format!("model {m}"));
     }
     if let Some(t) = c.turns.as_deref().map(one_line).filter(|t| !t.is_empty()) {
@@ -832,6 +853,11 @@ pub fn render_card(c: &CardInput, width: usize) -> Vec<CardLine> {
     }
     for l in pack_parts(&facts, inner) {
         body.push(line(Body, format!("  {l}")));
+    }
+    if let Some(source) = &c.route.source {
+        let mut route = format!("route: {}", one_line(source));
+        if let Some(reason) = &c.route.reason { route.push_str(&format!(" — {}", one_line(reason))); }
+        for l in wrap(&route, inner) { body.push(line(Body, format!("  {l}"))); }
     }
     if let Some(w) = c.worktree.as_deref().map(one_line).filter(|w| !w.is_empty()) {
         let text = match c.branch.as_deref().map(one_line).filter(|b| !b.is_empty()) {
@@ -1109,6 +1135,7 @@ mod tests {
             label: label.map(String::from),
             codename: None,
             task_line: None,
+            model: None,
         }
     }
 
@@ -1121,6 +1148,7 @@ mod tests {
             role: None,
             elapsed_secs: 65,
             model: None,
+            route: Default::default(),
             turns: None,
             tokens: None,
             worktree: None,
@@ -1654,7 +1682,8 @@ mod tests {
     // ── loaders (real files) ─────────────────────────────────────────
 
     fn entry_for(dir: &Path, state: AgentState, started: Instant, finished: Option<Instant>) -> AgentEntry {
-        AgentEntry { id: "a1".into(), pid: None, state, started, finished, dir: dir.to_path_buf() }
+        AgentEntry { route: Default::default(),
+            id: "a1".into(), pid: None, state, started, finished, dir: dir.to_path_buf() }
     }
 
     #[test]

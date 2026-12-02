@@ -65,6 +65,8 @@ pub struct ChildOptions {
     pub agent_id: Option<String>,
     /// Running as a child: `agent` is never registered (D-05).
     pub agent_mode: bool,
+    /// This child was launched with a resolved, explicit provider endpoint.
+    pub routed_child: bool,
     /// `--worker`: a backgrounded session's state (`crate::background`).
     /// Instead of one turn, run its goal and loop until done or stopped.
     pub worker: Option<crate::background::BgState>,
@@ -198,18 +200,17 @@ pub async fn run_print_mode(
     }
 
     // Build the agent.
-    let provider = crate::provider::build(
-        api_kind,
-        base_url,
-        api_key,
-        model,
-        Some(crate::vendor::pick_vendor(
-            cfg_provider.as_deref(),
-            Some(base_url),
-            model,
-        )),
-        inline_think_tags,
-    );
+    let vendor = crate::vendor::pick_vendor(cfg_provider.as_deref(), Some(base_url), model);
+    let provider = if child.routed_child {
+        let ep = crate::account::ResolvedEndpoint {
+            model: model.into(), base_url: base_url.into(), api_key: api_key.into(),
+            account_id: String::new(), provider: cfg_provider.clone(), api_kind: None,
+            inline_think_tags, legacy_inline_key: false,
+        };
+        crate::provider::build_pinned(crate::provider::effective_kind(api_kind, Some(vendor.as_ref()), base_url), &ep, vendor)?
+    } else {
+        crate::provider::build(api_kind, base_url, api_key, model, Some(vendor), inline_think_tags)
+    };
     let permission = PermissionGate::from_cli(no_hooks, approve);
 
     // Every `SettingsError` is a mistake in the user's own config —
@@ -280,7 +281,7 @@ pub async fn run_print_mode(
     // Read `models.json` if the user has one, but never create or
     // refresh it: a scripted `-p` run must not write files as a side
     // effect. The TUI owns materialising it.
-    crate::model_catalogue::init(false);
+    if child.agent_mode { crate::model_catalogue::init(false); }
 
     // Connect `mcp.json` servers and register their tools. A spawned
     // child agent is told apart by `agent_mode` (`--brief` /
@@ -787,6 +788,7 @@ pub async fn run_print_mode(
             &open_issues,
             &items,
         );
+        let body = if child.routed_child { crate::provider::redact_diagnostic(&body, api_key, base_url) } else { body };
         if let Err(e) = write_report_durable(&rp, &body) {
             eprintln!("nanopi: cannot write report {}: {e}", rp.display());
         }

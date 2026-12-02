@@ -387,7 +387,7 @@ impl AccountStore {
             let text = doc.to_string();
             Self::parse_file(&text)?;
             if let Some(body) = original {
-                crate::migration::backup_accounts(&path, &body).map_err(|_| "cannot back up accounts.toml")?;
+                crate::migration::backup_preserving_existing(&path, &body).map_err(|_| "cannot back up accounts.toml")?;
             }
             crate::migration::publish(&path, &text, true).map_err(|_| "cannot save accounts.toml".into())
         })();

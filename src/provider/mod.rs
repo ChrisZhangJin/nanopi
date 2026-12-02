@@ -121,6 +121,13 @@ pub fn build(
     })
 }
 
+/// Strip credential and endpoint literals before shortening a provider
+/// diagnostic, so truncation cannot disclose the start of a credential.
+pub(crate) fn redact_diagnostic(text: &str, key: &str, base_url: &str) -> String {
+    [key, base_url.trim_end_matches('/')].into_iter().filter(|s| !s.is_empty())
+        .fold(text.to_owned(), |text, secret| text.replace(secret, "[redacted]"))
+}
+
 /// A Dream worker must not follow redirects to a different endpoint.
 pub(crate) fn build_pinned(
     kind: ApiKind,
