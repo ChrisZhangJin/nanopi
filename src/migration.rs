@@ -43,11 +43,7 @@ pub fn migrate_in(home: &Path, dry_run: bool) -> MigrationReport {
     // Re-plan under the lock: several nanopi processes (including children)
     // may start at once. Keep the lock inode stable, including on errors.
     let result = (|| -> io::Result<()> {
-        let lock = private_options()
-            .create(true)
-            .truncate(false)
-            .open(home.join(".accounts-migrate.lock"))?;
-        lock.lock()?;
+        let _lock = lock_accounts(home)?;
         report = MigrationReport::default();
         let imports = candidates(home, &mut report);
         apply(home, imports, false, &mut report);
@@ -311,6 +307,12 @@ fn apply_one(
     Ok(())
 }
 
+pub(crate) fn lock_accounts(home: &Path) -> io::Result<File> {
+    let lock = private_options().create(true).truncate(false).open(home.join(".accounts-migrate.lock"))?;
+    lock.lock()?;
+    Ok(lock)
+}
+
 fn private_options() -> OpenOptions {
     let mut options = OpenOptions::new();
     options.read(true).write(true);
@@ -339,7 +341,7 @@ fn backup(path: &Path, body: &str) -> io::Result<()> {
 }
 
 /// Do not overwrite older backups when a later import changes the same table.
-fn backup_accounts(path: &Path, body: &str) -> io::Result<()> {
+pub(crate) fn backup_accounts(path: &Path, body: &str) -> io::Result<()> {
     match backup(path, body) {
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
             let numbered = path.with_extension(format!("toml.{}", crate::util::uuid::v7()));
@@ -353,7 +355,7 @@ fn replace(path: &Path, body: &str) -> io::Result<()> {
     publish(path, body, true)
 }
 
-fn publish(path: &Path, body: &str, replace: bool) -> io::Result<()> {
+pub(crate) fn publish(path: &Path, body: &str, replace: bool) -> io::Result<()> {
     let tmp = path.with_extension(format!("{}.tmp", crate::util::uuid::v7()));
     let mut f = private_options().create_new(true).open(&tmp)?;
     let result = (|| {

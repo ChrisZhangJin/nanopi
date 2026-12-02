@@ -75,6 +75,18 @@ pub trait Vendor: Send + Sync + std::fmt::Debug {
             native => native,
         }
     }
+    /// Model-list suffix relative to the configured API surface.
+    fn list_models_path(&self, kind: ApiKind) -> Option<&str> {
+        Some(match kind {
+            ApiKind::Openai => "/models",
+            ApiKind::Anthropic => "/v1/models",
+        })
+    }
+    fn parse_models(
+        &self, kind: ApiKind, body: &Value,
+    ) -> Result<Vec<crate::discovery::ListedModel>, &'static str> {
+        crate::discovery::parse_models(kind, body)
+    }
     fn default_base_url(&self) -> Option<&'static str> { None }
     /// Model-specific request cap for the Anthropic Messages transport.
     fn anthropic_max_tokens(&self, _model: &str) -> Option<u32> { None }
@@ -139,7 +151,7 @@ pub fn pick_vendor(
             "qwen" | "dashscope" => return Box::new(QwenVendor),
             "minimax" => return Box::new(MinimaxVendor),
             "xiaomi" | "xiaomimimo" => return Box::new(XiaomiVendor),
-            "fallback" => return Box::new(FallbackVendor),
+            "ollama" | "fallback" => return Box::new(FallbackVendor),
             _ => crate::note!("nanopi: unknown provider `{}` — falling through to sniff", p),
         }
     }

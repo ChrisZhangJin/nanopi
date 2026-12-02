@@ -348,6 +348,26 @@ continue to work through the legacy settings without being imported.
 future releases. Worker selection still behaves as before. Projects may only
 narrow a configured worker pool using `[workers] pool`.
 
+### Account and model commands
+
+| TUI | CLI | What it does |
+|---|---|---|
+| `/account [list]` | `nanopi account [list]` | Show vendor, host, credential source and discovery status, never credential values. |
+| `/account add <id>` | `nanopi account add <id>` | Create an account without changing the profile. The wizard probes the selected model with a small chat request, then attempts discovery. |
+| `/account test <id>` | `nanopi account test <id>` | Test the account's model-list endpoint; this does not test chat. |
+| `/account remove <id>` | `nanopi account remove <id>` | Remove the definition, retaining credential files and profile references. Update any profiles that still use it. |
+| `/account import [--dry-run]` | `nanopi account import [--dry-run]` | Import eligible legacy profiles (same as `nanopi migrate`). |
+| `/models [account]` | `nanopi models [account]` | Browse cached or catalogue models and see which match the current worker pool. |
+| `/models refresh [account]` | `nanopi models [account] --refresh` | Force discovery for one account or all configured accounts. |
+| `/model` | — | Pick the current session's orchestrator model across configured accounts, without changing the profile or worker pool. |
+
+Interactive startup refreshes stale or missing account listings in the
+background. Listings expire after 24 hours by default; set
+`discovery_ttl_hours` per account to override. Failed discovery preserves the
+last successful list (even if stale), or falls back to the local catalogue
+when no successful listing exists. `api`, `cache`, and `catalogue` distinguish
+these sources; a catalogue entry alone does not prove the account can serve it.
+
 ## Model catalogue (`~/.nanopi/models.json`)
 
 nanopi needs a model's **context window** for two things: the usage bar in the
@@ -374,6 +394,10 @@ doesn't know to `custom`:
 `custom` wins over `builtin` by id, so it also corrects a wrong window. Lookup is
 a case-insensitive longest-prefix match, so `my-model` also covers
 `my-model-20260101`.
+
+Optional fields in `custom` include `tier` (`small`, `mid`, or `frontier`),
+`cost` and `speed` (relative scores from 1 to 5, not prices), `vision`,
+`tools`, `reasoning`, `max_output`, and `tags` (a list of strings).
 
 `builtin` is regenerated whenever nanopi's version changes — the previous file is
 copied to `models.json.bak` first, and your `custom` entries (and any extra top-level

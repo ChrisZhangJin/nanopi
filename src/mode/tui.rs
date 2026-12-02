@@ -76,6 +76,8 @@ enum SlashCmd {
     Compact,
     Quit,
     Model,
+    Account,
+    Models,
     /// Start a fresh session in the same cwd.
     NewSession,
     /// Open a picker over recent sessions in this cwd and switch to
@@ -234,7 +236,9 @@ fn cycle_settings_row(app: &mut App, row: SettingsRow) {
 
 fn slash_items() -> Vec<MenuItem<SlashCmd>> {
     vec![
-        MenuItem::new("/model", "Switch to a different model", SlashCmd::Model),
+        MenuItem::new("/model", "Switch the orchestrator model", SlashCmd::Model),
+        MenuItem::new("/account", "Manage global provider accounts", SlashCmd::Account),
+        MenuItem::new("/models", "Browse or refresh available models", SlashCmd::Models),
         MenuItem::new(
             "/new",
             "Start a fresh session in this cwd",
@@ -620,6 +624,7 @@ fn rebuild_registry(app: &App) -> ToolRegistry {
 // ─────────────────────────────────────────────────────────────────────
 
 pub async fn run_tui_mode(
+    account_id: String,
     // `None` = no explicit `api_kind`; the vendor picks the transport.
     api_kind: Option<crate::provider::ApiKind>,
     // `config.provider` — explicit vendor id overriding the
@@ -863,6 +868,7 @@ pub async fn run_tui_mode(
     // later pick_vendor() (model swap, /new, /fork) reads it from there,
     // and it used to sit at None forever, silently ignoring the field.
     app.cfg_provider = cfg_provider.clone();
+    app.account_id = account_id;
     app.max_replay_entries = cfg_for_build
         .max_replay_entries
         .unwrap_or(DEFAULT_MAX_REPLAY_ENTRIES);
@@ -1225,7 +1231,7 @@ struct App {
     palette: Option<MenuState<SlashCmd>>,
     /// When Some, the model picker is open — takes priority over the
     /// slash palette. Payload is the target model id.
-    model_picker: Option<MenuState<String>>,
+    model_picker: Option<MenuState<ModelChoice>>,
     /// When Some, the fork picker (Esc double-tap) is open. Payload is
     /// `(source_session_path, entry_index_in_that_session)` — used to
     /// call `session::fork_session_at` on Enter. The source path may
@@ -1325,6 +1331,7 @@ struct App {
     /// v0.9.3: cached `config.provider` string used by every
     /// `pick_vendor()` call at Agent build. Populated at startup.
     cfg_provider: Option<String>,
+    account_id: String,
     /// `config.max_replay_entries` — how many trailing session entries
     /// `replay_history` repaints into scrollback on resume. Cosmetic
     /// only (full history still loads into context). Defaults to 40.
@@ -1526,6 +1533,7 @@ impl App {
             api_kind,
             bindings: crate::keys::KeyBindings::default(),
             cfg_provider: None,
+            account_id: "@default".into(),
             max_replay_entries: DEFAULT_MAX_REPLAY_ENTRIES,
             inline_think_tags: None,
             footer_vendor: None,
@@ -1739,7 +1747,9 @@ enum KeyAction {
     Exit,
     Compact,
     OpenModelPicker,
-    SwapModel(String),
+    SwapModel(ModelChoice),
+    Account(String),
+    Models(String),
     /// Shift+Tab (PI's `app.thinking.cycle`): step through Off →
     /// Minimal → Low → Medium → High → Xhigh → Max → Off and apply
     /// the next level to the current Agent.
@@ -1896,21 +1906,25 @@ enum KeyAction {
 /// handled, the palette's open/closed state is re-synced against the
 /// input buffer (open ⇔ first line starts with `/`).
 fn interpret_key(app: &mut App, k: KeyEvent) -> KeyAction {
-    if app.profile_wizard.is_some() && app.palette.is_none() {
+    if app.profile_wizard.is_some() {
         let ctrl_c = k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL);
         if (k.code == KeyCode::Esc && k.modifiers.is_empty()) || ctrl_c {
             app.input.clear();
             return KeyAction::ProfileWizardCancel;
         }
-        // Enter answers the wizard directly, not through the text
-        // buffer's Submit: that ignores an empty line (which here means
-        // "accept the [default]") and records the line in the input
-        // history, where the API key would come back on Up.
+        // Own all keys, including a leading '/', and never record an answer in history.
         if k.code == KeyCode::Enter && k.modifiers.is_empty() {
             let text = app.input.as_string();
             app.input.clear();
             return KeyAction::ProfileWizardInput(text);
         }
+        match k.code {
+            KeyCode::Char(_) if !k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => { app.input.handle_key(k); }
+            KeyCode::Backspace | KeyCode::Delete | KeyCode::Left | KeyCode::Right | KeyCode::Home | KeyCode::End
+                if k.modifiers.is_empty() => { app.input.handle_key(k); }
+            _ => {}
+        }
+        return KeyAction::Nothing;
     }
     if let Some(action) = app.capture_key_for {
         if k.code == KeyCode::Esc {
@@ -2149,7 +2163,7 @@ fn interpret_key(app: &mut App, k: KeyEvent) -> KeyAction {
             MenuAction::ChosenRaw(typed) => {
                 app.model_picker = None;
                 app.input.clear();
-                return KeyAction::SwapModel(typed);
+                return KeyAction::SwapModel(ModelChoice::Raw(typed));
             }
             MenuAction::Cancel => {
                 app.model_picker = None;
@@ -2555,6 +2569,10 @@ fn slash_line(input: &str) -> &str {
 /// the built-in list — mirrors PI's autocomplete provider
 /// (interactive-mode.ts:649-661).
 fn sync_palette(app: &mut App) {
+    if app.profile_wizard.is_some() {
+        app.palette = None;
+        return;
+    }
     let full = app.input.as_string();
     let first_line = slash_line(&full);
     if first_line.starts_with('/') {
@@ -3167,11 +3185,19 @@ const ORCHESTRATOR_USAGE: &str = "Usage: /orchestrator [on|off]";
 const PROFILE_USAGE: &str =
     "Usage: /profile [list | create <name> [--copy] | use <name> | switch <name>]";
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ModelChoice {
+    Named(crate::account::ModelRef),
+    Current(String),
+    Raw(String),
+}
+
 /// State of a `/profile create` wizard running inside the TUI.
 struct ProfileWizard {
     name: String,
     flow: crate::wizard::Flow,
     target: crate::wizard::WizardTarget,
+    account_home: Option<PathBuf>,
     /// The question currently shown in the status line.
     prompt: String,
 }
@@ -3285,7 +3311,10 @@ fn dispatch_slash(cmd: SlashCmd, arg: String) -> KeyAction {
     match cmd {
         SlashCmd::Compact => KeyAction::Compact,
         SlashCmd::Quit => KeyAction::Exit,
-        SlashCmd::Model => KeyAction::OpenModelPicker,
+        SlashCmd::Model if arg.trim().is_empty() => KeyAction::OpenModelPicker,
+        SlashCmd::Model => KeyAction::SwapModel(ModelChoice::Raw(arg.trim().to_owned())),
+        SlashCmd::Account => KeyAction::Account(arg),
+        SlashCmd::Models => KeyAction::Models(arg),
         SlashCmd::NewSession => KeyAction::NewSession,
         SlashCmd::Resume => KeyAction::OpenResumePicker,
         SlashCmd::Fork => KeyAction::OpenForkPicker,
@@ -4326,35 +4355,40 @@ async fn handle_action(
             app.agents_strip_expanded = false;
         }
         KeyAction::OpenModelPicker => {
-            // Offer the models the ACTIVE vendor serves. Listing every
-            // model we know about would mostly offer things the current
-            // API key can't reach, which just turns into a 401 after the
-            // switch. PI scopes its picker the same way ("Only showing
-            // models from configured providers").
+            let mut items = Vec::new();
             let (current, base_url) = {
                 let g = agent_slot.lock().await;
-                match g.as_ref() {
-                    Some(a) => (a.model.clone(), a.base_url.clone()),
-                    None => (String::new(), String::new()),
-                }
+                let Some(a) = g.as_ref() else {
+                    return command_lines(term, ["model: wait for the current turn to finish".into()]);
+                };
+                (a.model.clone(), a.base_url.clone())
             };
-            let vendor =
-                crate::vendor::pick_vendor(app.cfg_provider.as_deref(), Some(&base_url), &current);
-            let items: Vec<MenuItem<String>> = crate::models::models_for_vendor(vendor.id())
-                .into_iter()
-                .map(|m| {
-                    let marker = if current == m.id { "  (current)" } else { "" };
-                    MenuItem::new(
-                        m.id.to_string(),
-                        format!(
-                            "{} ctx{}",
-                            crate::models::fmt_tokens(m.context_window),
-                            marker
-                        ),
-                        m.id.to_string(),
-                    )
-                })
-                .collect();
+            if let Some(home) = crate::paths::nanopi_home() {
+                match crate::account::AccountStore::load_in(&home) {
+                    Ok(store) => for (id, account) in store.accounts() {
+                        let list = crate::discovery::snapshot(&home, id, account);
+                        for m in &list.models {
+                            let Some(reference) = crate::discovery::model_ref(id, &m.id) else { continue; };
+                            let ctx = list.context_window(m).map(crate::models::fmt_tokens).unwrap_or_else(|| "?".into());
+                            let marker = if id == &app.account_id && m.id == current { " · current" } else { "" };
+                            items.push(MenuItem::new(reference.to_string(), format!("{ctx} ctx · {}{marker}", list.source.as_str()), ModelChoice::Named(reference)));
+                        }
+                    },
+                    Err(e) => command_lines(term, [format!("model: {e}")])?,
+                }
+            }
+            // Keep the legacy/CLI account usable even with no named accounts.
+            if app.account_id.starts_with('@') {
+                let vendor = crate::vendor::pick_vendor(app.cfg_provider.as_deref(), Some(&base_url), &current);
+                let mut active = crate::models::models_for_vendor(vendor.id());
+                if !active.iter().any(|m| m.id == current) {
+                    items.push(MenuItem::new(&current, "current", ModelChoice::Current(current.clone())));
+                }
+                items.extend(active.drain(..).map(|m| MenuItem::new(
+                    m.id, format!("{} ctx{}", crate::models::fmt_tokens(m.context_window), if m.id == current { " · current" } else { "" }),
+                    ModelChoice::Current(m.id.to_owned()),
+                )));
+            }
             app.model_picker = Some(MenuState::new(items).with_free_text());
         }
         KeyAction::CycleThinking => {
@@ -4378,54 +4412,23 @@ async fn handle_action(
             };
             apply_effort(term, app, agent_slot, next).await?;
         }
-        KeyAction::SwapModel(new_model) => {
+        KeyAction::SwapModel(choice) => {
             let mut g = agent_slot.lock().await;
-            if let Some(a) = g.as_mut() {
-                let vendor = || crate::vendor::pick_vendor(app.cfg_provider.as_deref(), Some(&a.base_url), &new_model);
-                let new_provider = crate::provider::build(
-                    app.api_kind, &a.base_url, &a.api_key, &new_model, Some(vendor()), app.inline_think_tags,
-                );
-                let footer_vendor = vendor();
-                app.set_footer_vendor(footer_vendor, &a.base_url);
-                // Persist the switch. `SessionEntry::ModelChange` has
-                // existed since the session format did — replay skips
-                // it, `/export` renders it, and a roundtrip test covers
-                // it — but NOTHING EVER WROTE ONE. So a session where
-                // the user switched models mid-conversation replayed as
-                // though one model had answered throughout, and
-                // `/export` could never show the switch it knows how to
-                // render. Same shape as the two persistence gaps in
-                // `docs/claims-and-races.md`: a reader with no writer,
-                // and a test that asserted serialization rather than
-                // that anything produced it.
-                //
-                // Written BEFORE the swap takes effect so `from` is
-                // still the outgoing model. Best-effort like every
-                // other `append_entry` on this path: a session file
-                // that cannot be appended to must not cost the user
-                // their model switch.
-                let _ = crate::session::append_entry(
-                    &a.session_path,
-                    &crate::session::SessionEntry::ModelChange {
-                        timestamp: crate::util::time::now_iso8601(),
-                        from: a.model.clone(),
-                        to: new_model.clone(),
-                    },
-                );
-                a.provider = new_provider;
-                a.model = new_model.clone();
-                app.model = new_model.clone();
-                insert_line(
-                    term,
-                    Line::from(vec![Span::styled(
-                        format!("[model → {}]", new_model),
-                        Style::default()
-                            .fg(Color::Indexed(108))
-                            .add_modifier(Modifier::ITALIC),
-                    )]),
-                )?;
+            let Some(a) = g.as_mut() else {
+                return command_lines(term, ["model: wait for the current turn to finish".into()]);
+            };
+            match picked_endpoint(choice, app, a) {
+                Ok(ep) => {
+                    let display = if ep.account_id.starts_with('@') { ep.model.clone() }
+                        else { format!("{}/{}", ep.account_id, ep.model) };
+                    swap_endpoint(app, a, &ep);
+                    command_lines(term, [format!("[model → {display}]")])?;
+                }
+                Err(e) => command_lines(term, [format!("model: {e}")])?,
             }
         }
+        KeyAction::Account(arg) => handle_account_command(term, app, &arg).await?,
+        KeyAction::Models(arg) => handle_models_command(term, app, &arg).await?,
         KeyAction::NewSession => {
             close_agent_panel(term, app)?;
             end_goal_and_loop(term, app, "new session")?;
@@ -5854,13 +5857,14 @@ async fn handle_action(
                 app.status_note = None;
                 // An untouched folder goes away; one holding a draft stays
                 // so the next `/profile create` resumes with those answers.
-                if let Some(dir) = w.target.cfg_path.parent() {
-                    let _ = std::fs::remove_dir(dir);
+                if w.account_home.is_none() {
+                    if let Some(dir) = w.target.cfg_path.parent() { let _ = std::fs::remove_dir(dir); }
                 }
+                let kind = if w.account_home.is_some() { "account" } else { "profile" };
                 insert_line(
                     term,
                     Line::from(vec![Span::styled(
-                        format!("profile `{}` not created (wizard cancelled)", w.name),
+                        format!("{kind} `{}` not created (wizard cancelled)", w.name),
                         Style::default().fg(Color::Yellow).add_modifier(Modifier::ITALIC),
                     )]),
                 )?;
@@ -7559,6 +7563,123 @@ fn restore_from_background(term: &mut Term, app: &mut App, st: crate::background
 
 /// Footer segment for the active profile: `profile:<name>`, or nothing
 /// for `default`.
+fn command_lines(term: &mut Term, lines: impl IntoIterator<Item = String>) -> Result<()> {
+    for line in lines { insert_line(term, Line::from(line))?; }
+    Ok(())
+}
+
+async fn handle_account_command(term: &mut Term, app: &mut App, arg: &str) -> Result<()> {
+    use crate::{account::AccountStore, account_ui, discovery, wizard};
+    let Some(home) = crate::paths::nanopi_home() else {
+        return command_lines(term, ["account: cannot resolve ~/.nanopi".into()]);
+    };
+    let words: Vec<_> = arg.split_whitespace().collect();
+    if let ["add", id] = words.as_slice() {
+        if let Err(e) = wizard::check_new_account(&home, id) { return command_lines(term, [format!("account: {e}")]); }
+        let (flow, reply) = wizard::Flow::start(Default::default());
+        app.profile_wizard = Some(ProfileWizard {
+            name: (*id).into(), flow, target: wizard::WizardTarget::in_dir(&home),
+            account_home: Some(home), prompt: String::new(),
+        });
+        return profile_wizard_drive(term, app, reply).await;
+    }
+    let result: std::result::Result<Vec<String>, String> = async {
+        match words.as_slice() {
+            [] | ["list"] => Ok(account_ui::account_lines(&home, &AccountStore::load_in(&home)?)),
+            ["import"] | ["import", "--dry-run"] => Ok(account_ui::import_lines(&home, words.len() == 2).0),
+            ["remove", id] => {
+                if *id == app.account_id { return Err("switch away from the active account before removing it".into()); }
+                AccountStore::remove_in(&home, id)?;
+                Ok(vec![format!("account `{id}` removed (credentials and profile references retained)")])
+            }
+            ["test", id] => {
+                let store = AccountStore::load_in(&home)?;
+                let list = discovery::refresh_accounts(&home, &store, Some(id), true).await?.remove(0);
+                Ok(vec![account_ui::test_line(&list)])
+            }
+            _ => Err("usage: /account [list | add <id> | remove <id> | test <id> | import [--dry-run]]".into()),
+        }
+    }.await;
+    command_lines(term, result.unwrap_or_else(|e| vec![format!("account: {e}")]))
+}
+
+async fn handle_models_command(term: &mut Term, app: &App, arg: &str) -> Result<()> {
+    use crate::{account::AccountStore, account_ui, discovery};
+    let words: Vec<_> = arg.split_whitespace().collect();
+    let (refresh, id) = match words.as_slice() {
+        [] => (false, None), ["refresh"] => (true, None), [id] => (false, Some(*id)),
+        ["refresh", id] => (true, Some(*id)),
+        _ => return command_lines(term, ["usage: /models [refresh] [account]".into()]),
+    };
+    let result: std::result::Result<Vec<String>, String> = async {
+        let home = crate::paths::nanopi_home().ok_or("cannot resolve ~/.nanopi")?;
+        let store = AccountStore::load_in(&home)?;
+        let lists = if refresh { discovery::refresh_accounts(&home, &store, id, true).await? }
+            else { discovery::snapshots(&home, &store, id)? };
+        let cfg = crate::config::load_config(&app.cwd).unwrap_or_default();
+        let default_account = cfg.named_model().and_then(|m| m.account()).unwrap_or(&app.account_id);
+        Ok(account_ui::model_lines(&lists, &cfg, default_account, (&app.account_id, &app.model)))
+    }.await;
+    command_lines(term, result.unwrap_or_else(|e| vec![format!("models: {e}")]))
+}
+
+fn picked_endpoint(choice: ModelChoice, app: &App, a: &Agent) -> std::result::Result<crate::account::ResolvedEndpoint, String> {
+    use crate::account::{AccountStore, ModelRef, ResolvedEndpoint};
+    let current = |model: String| {
+        if model.is_empty() || model == "*" || model.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            return Err("expected a model id or account/model".into());
+        }
+        Ok(ResolvedEndpoint {
+            account_id: app.account_id.clone(), model, base_url: a.base_url.clone(), api_key: a.api_key.clone(),
+            api_kind: app.api_kind.map(|k| match k {
+                crate::provider::ApiKind::Openai => "openai".into(), crate::provider::ApiKind::Anthropic => "anthropic".into(),
+            }), provider: app.cfg_provider.clone(), inline_think_tags: app.inline_think_tags, legacy_inline_key: false,
+        })
+    };
+    let (reference, store) = match choice {
+        ModelChoice::Current(model) => return current(model),
+        ModelChoice::Named(reference) => {
+            let home = crate::paths::nanopi_home().ok_or("cannot resolve ~/.nanopi")?;
+            (reference, AccountStore::load_in(&home)?)
+        }
+        ModelChoice::Raw(model) => {
+            let Some((first, _)) = model.split_once('/') else { return current(model); };
+            let Some(home) = crate::paths::nanopi_home() else { return current(model); };
+            let store = AccountStore::load_in(&home)?;
+            // An unrecognized prefix is a raw provider ID (e.g. org/model).
+            if !store.accounts().contains_key(first) { return current(model); }
+            (model.parse::<ModelRef>()?, store)
+        }
+    };
+    let mut ep = store.resolve_model(&reference, &app.account_id, |k| std::env::var(k).ok())?;
+    ep.inline_think_tags = app.inline_think_tags;
+    Ok(ep)
+}
+
+fn swap_endpoint(app: &mut App, a: &mut Agent, ep: &crate::account::ResolvedEndpoint) {
+    if a.model != ep.model || app.account_id != ep.account_id {
+        let qualify = |account: &str, model: &str| {
+            if account.starts_with('@') { model.into() } else { format!("{account}/{model}") }
+        };
+        let _ = crate::session::append_entry(&a.session_path, &crate::session::SessionEntry::ModelChange {
+            timestamp: crate::util::time::now_iso8601(),
+            from: qualify(&app.account_id, &a.model), to: qualify(&ep.account_id, &ep.model),
+        });
+    }
+    app.api_kind = crate::provider::ApiKind::from_config_opt(ep.api_kind.as_deref());
+    app.cfg_provider = ep.provider.clone();
+    app.inline_think_tags = ep.inline_think_tags;
+    app.account_id = ep.account_id.clone();
+    a.provider = crate::provider::build(app.api_kind, &ep.base_url, &ep.api_key, &ep.model, Some(ep.vendor()), app.inline_think_tags);
+    a.model = ep.model.clone();
+    a.base_url = ep.base_url.clone();
+    a.api_key = ep.api_key.clone();
+    app.model = ep.model.clone();
+    app.set_footer_vendor(ep.vendor(), &ep.base_url);
+    // Worker routing is handled by a later milestone; selecting the
+    // orchestrator here does not rewrite the configured child launch spec.
+}
+
 fn profile_segment(name: &str) -> Option<String> {
     (name != crate::profile::DEFAULT).then(|| format!("profile:{name}"))
 }
@@ -7634,7 +7755,7 @@ async fn handle_profile(
                 ),
                 Color::Indexed(108),
             )?;
-            app.profile_wizard = Some(ProfileWizard { name, flow, target, prompt: String::new() });
+            app.profile_wizard = Some(ProfileWizard { name, flow, target, account_home: None, prompt: String::new() });
             profile_wizard_drive(term, app, reply).await
         }
         ProfileCmd::Use(name) => handle_profile_use(term, app, agent, &home, &name).await,
@@ -7686,7 +7807,8 @@ async fn profile_wizard_drive(
         };
         match reply.next {
             Next::Ask(prompt) => {
-                app.status_note = Some(format!("profile {}: {}  (Esc cancels)", w.name, prompt.trim_end()));
+                let kind = if w.account_home.is_some() { "account" } else { "profile" };
+                app.status_note = Some(format!("{kind} {}: {}  (Esc cancels)", w.name, prompt.trim_end()));
                 w.prompt = prompt;
                 return Ok(());
             }
@@ -7696,10 +7818,10 @@ async fn profile_wizard_drive(
                 return Ok(());
             }
             Next::Probe => {
-                crate::wizard::save_target_draft(&w.target, &w.flow);
+                if w.account_home.is_none() { crate::wizard::save_target_draft(&w.target, &w.flow); }
                 let a = w.flow.answers();
-                say(term, format!("probing {}...", a.base_url), Color::Indexed(108))?;
-                app.status_note = Some("profile: probing the endpoint…".into());
+                say(term, "Probing endpoint…".into(), Color::Indexed(108))?;
+                app.status_note = Some("Probing endpoint…".into());
                 redraw(term, app)?;
                 let probed =
                     crate::wizard::probe_config(&a.base_url, &a.api_kind, &a.model, &a.api_key).await;
@@ -7712,6 +7834,12 @@ async fn profile_wizard_drive(
                         let w = app.profile_wizard.take().expect("checked above");
                         app.status_note = None;
                         say(term, "probe OK.".into(), Color::Indexed(108))?;
+                        if let Some(home) = w.account_home {
+                            return match crate::wizard::finish_account(&home, &w.name, &a) {
+                                Ok(()) => say(term, crate::wizard::discover_new_account(&home, &w.name).await, Color::Green),
+                                Err(e) => say(term, format!("account: {e}"), Color::Red),
+                            };
+                        }
                         return match crate::wizard::finish(&w.target, &a) {
                             Ok(lines) => {
                                 for l in lines {
@@ -7777,47 +7905,16 @@ async fn handle_profile_use(
         return warn(term, format!("profile: {e}"));
     }
 
-    app.api_kind = crate::provider::ApiKind::from_config_opt(ep.api_kind.as_deref());
-    app.cfg_provider = ep.provider.clone();
-    app.inline_think_tags = ep.inline_think_tags;
-    let pick = || crate::vendor::pick_vendor(ep.provider.as_deref(), Some(&ep.base_url), &ep.model);
-    let vendor_id = pick().id().to_string();
     {
         let mut g = agent.lock().await;
-        if let Some(a) = g.as_mut() {
-            if a.model != ep.model {
-                // Same record `/model` writes, so replay and /export
-                // show the switch.
-                let _ = crate::session::append_entry(
-                    &a.session_path,
-                    &crate::session::SessionEntry::ModelChange {
-                        timestamp: crate::util::time::now_iso8601(),
-                        from: a.model.clone(),
-                        to: ep.model.clone(),
-                    },
-                );
-            }
-            a.provider = crate::provider::build(
-                app.api_kind,
-                &ep.base_url,
-                &ep.api_key,
-                &ep.model,
-                Some(pick()),
-                app.inline_think_tags,
-            );
-            a.model = ep.model.clone();
-            a.base_url = ep.base_url.clone();
-            a.api_key = ep.api_key.clone();
-        }
+        if let Some(a) = g.as_mut() { swap_endpoint(app, a, &ep); }
     }
-    app.model = ep.model.clone();
-    app.set_footer_vendor(pick(), &ep.base_url);
     crate::tool::agent::update_launch_spec(|s| {
         s.model = Some(ep.model.clone());
         s.base_url = Some(ep.base_url.clone());
         s.api_key = Some(ep.api_key.clone());
         s.api_kind = ep.api_kind.clone();
-        s.vendor = Some(vendor_id.clone());
+        s.vendor = Some(ep.vendor().id().to_owned());
     });
     insert_line(
         term,
@@ -9467,8 +9564,11 @@ fn draw_dock(buf: &mut Buffer, area: Rect, app: &App) {
     // the buffer to that width so long lines occupy several display rows
     // instead of running off the right edge.
     let input_width = (area.width as usize).saturating_sub(2);
-    let (wrapped_rows, cursor_display_index) =
-        wrap_input_lines(app.input.lines(), input_width, app.input.cursor());
+    let secret = app.profile_wizard.as_ref().is_some_and(|w| w.flow.asking_secret());
+    let masked = [if app.input.is_empty() { String::new() } else { "••••".into() }];
+    let (lines, cursor) = if secret { (masked.as_slice(), (0, masked[0].len())) }
+        else { (app.input.lines(), app.input.cursor()) };
+    let (wrapped_rows, cursor_display_index) = wrap_input_lines(lines, input_width, cursor);
     let input_content_h = wrapped_rows.len().clamp(1, max_input_lines) as u16;
 
     // Layout: [overlay/top-slack] + status(1) + input(2 border+content) +
@@ -9540,8 +9640,7 @@ fn draw_dock(buf: &mut Buffer, area: Rect, app: &App) {
     // The box shows up to `input_content_h` buffer lines, scrolling so
     // the cursor's line stays visible. The bordered block is
     // (2 + input_content_h) rows total (top ─, content…, bottom ─).
-    let (cursor_row, _cursor_col) = app.input.cursor();
-    let lines = app.input.lines();
+    let (cursor_row, cursor_col) = cursor;
     let total = wrapped_rows.len();
     let visible = input_content_h as usize;
     let (start, end) = input_scroll_window(cursor_display_index, total, visible);
@@ -9566,8 +9665,7 @@ fn draw_dock(buf: &mut Buffer, area: Rect, app: &App) {
         if idx == cursor_display_index {
             // Cursor column is a byte offset into the logical line; make
             // it relative to this display segment.
-            let (_, ccol) = app.input.cursor();
-            let rel = ccol.saturating_sub(dr.start).min(text.len());
+            let rel = cursor_col.saturating_sub(dr.start).min(text.len());
             let (pre, post) = split_at_col(text, rel);
             spans.push(Span::raw(pre.to_string()));
             // Reverse-video block as cursor; char under it or a space.
@@ -12460,6 +12558,8 @@ mod tests {
             "/settings",
             "/skills",
             "/model",
+            "/models",
+            "/account",
             "/compact",
             "/name",
             "/export",
@@ -12855,7 +12955,7 @@ mod tests {
         let mut app = mkapp();
         let (flow, _) = crate::wizard::Flow::start(Default::default());
         let target = crate::wizard::WizardTarget::in_dir(std::path::Path::new("/nonexistent"));
-        app.profile_wizard = Some(ProfileWizard { name: "w".into(), flow, target, prompt: String::new() });
+        app.profile_wizard = Some(ProfileWizard { name: "w".into(), flow, target, account_home: None, prompt: String::new() });
 
         for c in "2".chars() {
             interpret_key(&mut app, KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
@@ -12891,6 +12991,35 @@ mod tests {
         assert_eq!(turn_limit_notice(None, 50), None);
         assert!(turn_limit_notice(Some("max_turns"), 50).unwrap().contains("after 50 model rounds"));
         assert!(turn_limit_notice(Some("token_budget"), 50).unwrap().contains("token budget"));
+    }
+
+    #[test]
+    fn account_wizard_masks_secret_in_live_dock_and_owns_slash_input() {
+        let mut app = mkapp();
+        let (mut flow, _) = crate::wizard::Flow::start(Default::default());
+        flow.answer("1");
+        flow.answer("");
+        assert!(flow.asking_secret());
+        app.profile_wizard = Some(ProfileWizard {
+            name: "w".into(), flow,
+            target: crate::wizard::WizardTarget::in_dir(std::path::Path::new("/nonexistent")),
+            account_home: Some(PathBuf::from("/nonexistent")), prompt: "api key: ".into(),
+        });
+        app.status_note = Some("api key: ".into());
+        app.input.insert_str("/dummy-wizard-secret");
+        sync_palette(&mut app);
+        assert!(app.palette.is_none());
+        let area = Rect::new(0, 0, 80, 24);
+        let mut buf = Buffer::empty(area);
+        draw_dock(&mut buf, area, &app);
+        let rows: String = (0..area.height).flat_map(|y| (0..area.width).map(move |x| (x, y)))
+            .map(|(x, y)| buf[(x, y)].symbol()).collect();
+        assert!(rows.contains("api key:"));
+        assert!(rows.contains("••••"));
+        assert!(!rows.contains("dummy-wizard-secret"));
+        assert!(matches!(interpret_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            KeyAction::ProfileWizardInput(s) if s == "/dummy-wizard-secret"));
+        assert!(app.input.is_empty());
     }
 
     #[test]

@@ -30,7 +30,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::models::ModelInfo;
+use crate::models::{ModelInfo, ModelTags, Tags};
 
 /// One entry as it appears on disk. Mirrors [`ModelInfo`], but owned —
 /// the file is read at runtime, so these cannot be `&'static str`.
@@ -39,6 +39,8 @@ pub struct OwnedModel {
     pub id: String,
     pub vendor: String,
     pub context_window: u32,
+    #[serde(flatten)]
+    pub metadata: ModelTags<Vec<String>>,
 }
 
 /// The on-disk shape of `models.json`.
@@ -115,6 +117,13 @@ fn merge_parts(
             if m.id.trim().is_empty() || m.context_window == 0 {
                 continue;
             }
+            let previous = by_id.get(&m.id.to_ascii_lowercase())
+                .filter(|entry| entry.vendor == m.vendor).map_or(Tags::EMPTY, |entry| entry.metadata);
+            let fields = &m.metadata;
+            let tags = fields.tags.as_ref().map(|tags| {
+                let tags: Vec<&'static str> = tags.iter().map(|tag| &*Box::leak(tag.clone().into_boxed_str())).collect();
+                &*Box::leak(tags.into_boxed_slice())
+            });
             by_id.insert(
                 m.id.to_ascii_lowercase(),
                 ModelInfo {
@@ -124,6 +133,16 @@ fn merge_parts(
                     id: Box::leak(m.id.clone().into_boxed_str()),
                     vendor: Box::leak(m.vendor.clone().into_boxed_str()),
                     context_window: m.context_window,
+                    metadata: Tags {
+                        tier: fields.tier.or(previous.tier),
+                        cost: fields.cost.filter(|v| (1..=5).contains(v)).or(previous.cost),
+                        speed: fields.speed.filter(|v| (1..=5).contains(v)).or(previous.speed),
+                        vision: fields.vision.or(previous.vision),
+                        tools: fields.tools.or(previous.tools),
+                        reasoning: fields.reasoning.or(previous.reasoning),
+                        max_output: fields.max_output.filter(|v| *v > 0).or(previous.max_output),
+                        tags: tags.or(previous.tags),
+                    },
                 },
             );
         }
@@ -140,6 +159,12 @@ fn to_owned(models: &[ModelInfo]) -> Vec<OwnedModel> {
             id: m.id.to_string(),
             vendor: m.vendor.to_string(),
             context_window: m.context_window,
+            metadata: ModelTags {
+                tier: m.metadata.tier, cost: m.metadata.cost, speed: m.metadata.speed,
+                vision: m.metadata.vision, tools: m.metadata.tools, reasoning: m.metadata.reasoning,
+                max_output: m.metadata.max_output,
+                tags: m.metadata.tags.map(|tags| tags.iter().map(|t| t.to_string()).collect()),
+            },
         })
         .collect()
 }
@@ -307,18 +332,42 @@ mod tests {
 
     fn compiled() -> &'static [ModelInfo] {
         &[
-            ModelInfo { id: "gpt-5.4", vendor: "openai", context_window: 1_050_000 },
-            ModelInfo { id: "gpt-5", vendor: "openai", context_window: 400_000 },
+            ModelInfo { id: "gpt-5.4", vendor: "openai", context_window: 1_050_000, metadata: Tags::EMPTY },
+            ModelInfo { id: "gpt-5", vendor: "openai", context_window: 400_000, metadata: Tags::EMPTY },
         ]
     }
 
     fn owned(id: &str, vendor: &str, w: u32) -> OwnedModel {
-        OwnedModel { id: id.into(), vendor: vendor.into(), context_window: w }
+        OwnedModel { id: id.into(), vendor: vendor.into(), context_window: w, metadata: Default::default() }
     }
 
     /// `models.json` inside a scratch dir that is removed on drop.
     fn tmp() -> crate::ScratchPath {
         crate::ScratchPath::file("nanopi-cat-", "models.json")
+    }
+
+    #[test]
+    fn tags_roundtrip_with_legacy_defaults_and_custom_overlay() {
+        let file: CatalogueFile = serde_json::from_str(r#"{
+            "builtin": [{"id":"claude-opus-4-7","vendor":"anthropic","context_window":200000}],
+            "custom": [{"id":"claude-opus-4-7","vendor":"anthropic","context_window":220000,
+                "tier":"mid","cost":2,"speed":4,"vision":false,"tools":true,"reasoning":true,
+                "max_output":20000,"tags":["tests"]}]
+        }"#).unwrap();
+        assert!(file.builtin[0].metadata.tier.is_none());
+        let models = merge(crate::models::builtin(), &file);
+        let tagged = models.iter().find(|m| m.id == "claude-opus-4-7").unwrap();
+        assert_eq!(tagged.metadata.tags, Some(&["tests"][..]));
+        assert_eq!(tagged.metadata.vision, Some(false));
+        assert_eq!(tagged.metadata.max_output, Some(20000));
+        let encoded = serde_json::to_value(&to_owned(&[*tagged])[0]).unwrap();
+        assert_eq!(encoded["tier"], "mid");
+        assert_eq!(encoded["cost"], 2);
+        assert_eq!(encoded["speed"], 4);
+        assert!(encoded.get("metadata").is_none());
+        let fallback = merge(crate::models::builtin(), &CatalogueFile { custom: vec![], ..file });
+        let restored = fallback.iter().find(|m| m.id == "claude-opus-4-7").unwrap();
+        assert_eq!(restored.metadata.tier, Some(crate::models::Tier::Frontier));
     }
 
     #[test]
@@ -410,9 +459,9 @@ mod tests {
         std::fs::write(&p, serde_json::to_string_pretty(&f).unwrap()).unwrap();
 
         let newer: &'static [ModelInfo] = &[
-            ModelInfo { id: "gpt-5.4", vendor: "openai", context_window: 1_050_000 },
-            ModelInfo { id: "gpt-5", vendor: "openai", context_window: 400_000 },
-            ModelInfo { id: "gpt-6", vendor: "openai", context_window: 2_000_000 },
+            ModelInfo { id: "gpt-5.4", vendor: "openai", context_window: 1_050_000, metadata: Tags::EMPTY },
+            ModelInfo { id: "gpt-5", vendor: "openai", context_window: 400_000, metadata: Tags::EMPTY },
+            ModelInfo { id: "gpt-6", vendor: "openai", context_window: 2_000_000, metadata: Tags::EMPTY },
         ];
         let res = load(&p, newer, "2.0.0", true);
 

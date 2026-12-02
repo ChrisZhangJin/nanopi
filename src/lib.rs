@@ -3,6 +3,7 @@
 //! `main.rs` is a thin shim that dispatches to `mode::*`. All real logic lives here.
 
 pub mod account;
+pub mod account_ui;
 pub mod command;
 pub mod config;
 pub mod event;
@@ -12,6 +13,7 @@ pub mod memory;
 pub mod migration;
 pub mod paths;
 pub mod model_catalogue;
+pub mod discovery;
 pub mod models;
 pub mod net;
 /// Unconditionally compiled, like `subscriber` below and for the same

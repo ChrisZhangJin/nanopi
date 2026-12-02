@@ -25,7 +25,8 @@
 # Inline keys are only accepted on a loopback/localhost endpoint.
 # [accounts.local]
 # base_url = "http://localhost:11434/v1"
+# vendor = "ollama"                    # enables /api/tags fallback on custom ports
 # api_kind = "openai"
 # key = "ollama"
-# discovery = "openai"                   # reserved; explicitly choose discovery protocol
-# discovery_ttl_hours = 24               # reserved; models cache TTL
+# discovery = "openai"                   # explicitly choose discovery protocol
+# discovery_ttl_hours = 24               # models cache TTL (default: 24 hours)

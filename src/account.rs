@@ -106,7 +106,7 @@ pub enum KeySource {
 }
 
 // Intentionally no Debug implementation: `key` can contain a credential.
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Account {
     pub base_url: String,
@@ -132,7 +132,7 @@ pub struct Account {
     pub discovery_ttl_hours: Option<u64>,
 }
 
-fn localhost(url: &url::Url) -> bool {
+pub(crate) fn localhost(url: &url::Url) -> bool {
     match url.host() {
         Some(url::Host::Domain(name)) => name.eq_ignore_ascii_case("localhost"),
         Some(url::Host::Ipv4(ip)) => ip.is_loopback() || ip.is_unspecified(),
@@ -208,7 +208,7 @@ impl Account {
         Ok(source)
     }
 
-    fn resolve_key(
+    pub(crate) fn resolve_key(
         &self,
         home: &Path,
         env: &impl Fn(&str) -> Option<String>,
@@ -322,6 +322,79 @@ impl AccountStore {
 
     pub fn accounts(&self) -> &BTreeMap<String, Account> {
         &self.file.accounts
+    }
+
+    /// Save a new wizard-created account, without creating or changing a profile.
+    pub fn add_in(home: &Path, id: &str, mut account: Account, key: &str) -> Result<(), String> {
+        validate_id(id)?;
+        account.key_file = Some(format!("accounts/{id}.key").into());
+        account.key_source = Some(KeySource::File);
+        account.validate()?;
+        Self::edit_in(home, |doc| {
+            use toml_edit::{Item, Table, Value};
+            if !doc.contains_key("accounts") { doc["accounts"] = Item::Table(Table::new()); }
+            let inline = doc["accounts"].is_inline_table();
+            let accounts = doc["accounts"].as_table_like_mut().ok_or("invalid accounts table")?;
+            if accounts.contains_key(id) { return Err("account already exists".into()); }
+            let dir = home.join("accounts");
+            // A unique file avoids overwriting credentials retained after remove.
+            let path = dir.join(format!("{id}-{}.key", crate::util::uuid::v7()));
+            account.key_file = Some(Path::new("accounts").join(path.file_name().unwrap()));
+            let entry = toml_edit::ser::to_document(&account).map_err(|_| "cannot serialize account")?.into_table();
+            let entry = if inline || accounts.is_dotted() {
+                Item::Value(Value::InlineTable(entry.into_inline_table()))
+            } else { Item::Table(entry) };
+            accounts.insert(id, entry);
+            crate::profile::create_private_dir(&dir).map_err(|_| "cannot create accounts directory")?;
+            if !dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+                return Err("accounts/ must not be a symlink".into());
+            }
+            crate::migration::publish(&path, key, false).map_err(|_| "cannot save private key file")?;
+            Ok(Some(path))
+        })
+    }
+
+    /// Remove only the account definition. Key files and profile references
+    /// are deliberately retained, so the operation is recoverable from backup.
+    pub fn remove_in(home: &Path, id: &str) -> Result<(), String> {
+        validate_id(id)?;
+        Self::edit_in(home, |doc| {
+            doc.get_mut("accounts").and_then(|item| item.as_table_like_mut())
+                .and_then(|table| table.remove(id)).ok_or("unknown account")?;
+            if let Ok(path) = crate::discovery::cache_path(home, id) { let _ = std::fs::remove_file(path); }
+            Ok(None)
+        })
+    }
+
+    fn edit_in(
+        home: &Path,
+        edit: impl FnOnce(&mut toml_edit::DocumentMut) -> Result<Option<PathBuf>, String>,
+    ) -> Result<(), String> {
+        crate::profile::create_private_dir(home).map_err(|_| "cannot create nanopi home")?;
+        let _lock = crate::migration::lock_accounts(home).map_err(|_| "cannot lock accounts.toml")?;
+        let path = home.join(FILE_NAME);
+        let original = match path.symlink_metadata() {
+            Ok(meta) if meta.is_file() => Some(std::fs::read_to_string(&path).map_err(|_| "cannot read accounts.toml")?),
+            Ok(_) => return Err("accounts.toml must be a regular file, not a symlink".into()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(_) => return Err("cannot inspect accounts.toml".into()),
+        };
+        let body = original.as_deref().unwrap_or("");
+        Self::parse_file(body)?;
+        let mut doc = body.parse::<toml_edit::DocumentMut>().map_err(|_| "invalid accounts.toml")?;
+        let key_path = edit(&mut doc)?;
+        let result = (|| {
+            let text = doc.to_string();
+            Self::parse_file(&text)?;
+            if let Some(body) = original {
+                crate::migration::backup_accounts(&path, &body).map_err(|_| "cannot back up accounts.toml")?;
+            }
+            crate::migration::publish(&path, &text, true).map_err(|_| "cannot save accounts.toml".into())
+        })();
+        if result.is_err() {
+            if let Some(path) = key_path { let _ = std::fs::remove_file(path); }
+        }
+        result
     }
 
     /// Resolve an exact reference, never a pool pattern. Suitable for later

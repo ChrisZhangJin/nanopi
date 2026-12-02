@@ -112,6 +112,8 @@ pub const RESERVED_COMMAND_NAMES: &[&str] = &[
     "goal",
     "loop",
     "model",
+    "models",
+    "account",
     "new",
     "resume",
     "fork",

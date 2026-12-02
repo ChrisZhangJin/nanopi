@@ -10,6 +10,41 @@
 //! Cache-hit rate needs nothing from here: it is computed from the
 //! `Usage` the provider returns (see `status_line::tokens_summary`).
 
+/// Routing metadata. Relative scores are not prices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Tier { Small, Mid, Frontier }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default, bound(deserialize = "T: serde::Deserialize<'de> + Default"))]
+pub struct ModelTags<T> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tier: Option<Tier>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cost: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speed: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vision: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tools: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_output: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tags: Option<T>,
+}
+
+pub type Tags = ModelTags<&'static [&'static str]>;
+
+impl Tags {
+    pub const EMPTY: Self = Self {
+        tier: None, cost: None, speed: None, vision: None, tools: None,
+        reasoning: None, max_output: None, tags: None,
+    };
+}
+
 /// One model: its id, the vendor that serves it, and its context window
 /// in tokens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -17,6 +52,7 @@ pub struct ModelInfo {
     pub id: &'static str,
     pub vendor: &'static str,
     pub context_window: u32,
+    pub metadata: Tags,
 }
 
 /// Context window for a model id, or `None` if we don't know it.
@@ -44,7 +80,7 @@ pub fn model_vendor(model_id: &str) -> Option<&'static str> {
 }
 
 /// Shared lookup backing both [`context_window`] and [`model_vendor`].
-fn lookup(model_id: &str) -> Option<&'static ModelInfo> {
+pub fn lookup(model_id: &str) -> Option<&'static ModelInfo> {
     let id_lc = model_id.to_ascii_lowercase();
     catalogue()
         .iter()
@@ -125,822 +161,1003 @@ pub fn fmt_tokens(n: u32) -> String {
 /// Regenerate with `scripts/gen-models.py`; the markers below delimit
 /// what it rewrites. It unions rather than replaces, so an entry here
 /// is never dropped by a refresh.
+const FRONTIER: Tags = Tags {
+    tier: Some(Tier::Frontier), cost: Some(5), speed: Some(2), vision: Some(true),
+    tools: Some(true), reasoning: Some(true),
+    tags: Some(&["refactor", "architecture", "debug-hard"]), ..Tags::EMPTY
+};
+const BALANCED: Tags = Tags {
+    tier: Some(Tier::Mid), cost: Some(3), speed: Some(3),
+    tools: Some(true), reasoning: Some(true), tags: Some(&["edit", "debug"]), ..Tags::EMPTY
+};
+const FAST: Tags = Tags {
+    tier: Some(Tier::Small), cost: Some(1), speed: Some(5),
+    tools: Some(true), tags: Some(&["search", "tests"]), ..Tags::EMPTY
+};
+const BULK: Tags = Tags {
+    tier: Some(Tier::Mid), cost: Some(1), speed: Some(4), tools: Some(true),
+    tags: Some(&["bulk-edit", "tests"]), ..Tags::EMPTY
+};
+
 const BUILTIN_MODELS: &[ModelInfo] = &[
     // BEGIN GENERATED MODELS
     ModelInfo {
         id: "qwen3-coder-480b-a35b-instruct",
         vendor: "qwen",
         context_window: 262144,
+        metadata: BULK,
     },
     ModelInfo {
         id: "deepseek-v4-flash-vision-exp",
         vendor: "deepseek",
         context_window: 1048576,
+        metadata: BULK,
     },
     ModelInfo {
         id: "qwen3-coder-30b-a3b-instruct",
         vendor: "qwen",
         context_window: 262144,
+        metadata: BULK,
     },
     ModelInfo {
         id: "qwen3-next-80b-a3b-instruct",
         vendor: "qwen",
         context_window: 131072,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "qwen3-next-80b-a3b-thinking",
         vendor: "qwen",
         context_window: 131072,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "claude-sonnet-4-5-20250929",
         vendor: "anthropic",
         context_window: 200000,
+        metadata: BALANCED,
     },
     ModelInfo {
         id: "qwen2-5-coder-32b-instruct",
         vendor: "qwen",
         context_window: 131072,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "claude-haiku-4-5-20251001",
         vendor: "anthropic",
         context_window: 200000,
+        metadata: FAST,
     },
     ModelInfo {
         id: "qwen2-5-coder-7b-instruct",
         vendor: "qwen",
         context_window: 131072,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "qwen2-5-math-72b-instruct",
         vendor: "qwen",
         context_window: 4096,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "qwen3-omni-flash-realtime",
         vendor: "qwen",
         context_window: 65536,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "claude-opus-4-5-20251101",
         vendor: "anthropic",
         context_window: 200000,
+        metadata: FRONTIER,
     },
     ModelInfo {
         id: "gpt-daybreak-blue-latest",
         vendor: "openai",
         context_window: 1050000,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "mimo-v2.5-pro-ultraspeed",
         vendor: "xiaomi",
         context_window: 1048576,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "mimo-v2.6-pro-ultraspeed",
         vendor: "xiaomi",
         context_window: 1048576,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "qwen-omni-turbo-realtime",
         vendor: "qwen",
         context_window: 32768,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "qwen2-5-math-7b-instruct",
         vendor: "qwen",
         context_window: 4096,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "gpt-daybreak-red-latest",
         vendor: "openai",
         context_window: 400000,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "qwen2-5-vl-72b-instruct",
         vendor: "qwen",
         context_window: 131072,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "MiniMax-M2.5-highspeed",
         vendor: "minimax",
         context_window: 204800,
+        metadata: BALANCED,
     },
     ModelInfo {
         id: "MiniMax-M2.7-highspeed",
         vendor: "minimax",
         context_window: 204800,
+        metadata: BALANCED,
     },
     ModelInfo {
         id: "qwen-plus-character-ja",
         vendor: "qwen",
         context_window: 8192,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "qwen2-5-vl-7b-instruct",
         vendor: "qwen",
         context_window: 131072,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "qwen2-5-14b-instruct",
         vendor: "qwen",
         context_window: 131072,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "qwen2-5-32b-instruct",
         vendor: "qwen",
         context_window: 131072,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "qwen2-5-72b-instruct",
         vendor: "qwen",
         context_window: 131072,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "gpt-5.2-chat-latest",
         vendor: "openai",
         context_window: 128000,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "gpt-5.3-chat-latest",
         vendor: "openai",
         context_window: 128000,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "gpt-5.3-codex-spark",
         vendor: "openai",
         context_window: 128000,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "qwen-plus-character",
         vendor: "qwen",
         context_window: 32768,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "qwen2-5-7b-instruct",
         vendor: "qwen",
         context_window: 131072,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "qwen3.6-max-preview",
         vendor: "qwen",
         context_window: 262144,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "MiniMax-M3.1-Flash",
         vendor: "minimax",
         context_window: 1000000,
+        metadata: BALANCED,
     },
     ModelInfo {
         id: "qwen-deep-research",
         vendor: "qwen",
         context_window: 1000000,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "qwen3-vl-235b-a22b",
         vendor: "qwen",
         context_window: 131072,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "qwen3.8-omni-flash",
         vendor: "qwen",
         context_window: 1000000,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "claude-sonnet-4-5",
         vendor: "anthropic",
         context_window: 200000,
+        metadata: BALANCED,
     },
     ModelInfo {
         id: "claude-sonnet-4-6",
         vendor: "anthropic",
         context_window: 1000000,
+        metadata: BALANCED,
     },
     ModelInfo {
         id: "claude-sonnet-5-5",
         vendor: "anthropic",
         context_window: 1000000,
+        metadata: BALANCED,
     },
     ModelInfo {
         id: "deepseek-v4-flash",
         vendor: "deepseek",
         context_window: 1048576,
+        metadata: BULK,
     },
     ModelInfo {
         id: "gpt-4o-2024-05-13",
         vendor: "openai",
         context_window: 128000,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "gpt-4o-2024-08-06",
         vendor: "openai",
         context_window: 128000,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "gpt-4o-2024-11-20",
         vendor: "openai",
         context_window: 128000,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "qwen3-coder-flash",
         vendor: "qwen",
         context_window: 1000000,
+        metadata: BULK,
     },
     ModelInfo {
         id: "qwen3.5-122b-a10b",
         vendor: "qwen",
         context_window: 262144,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "qwen3.5-397b-a17b",
         vendor: "qwen",
         context_window: 262144,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "claude-fable-5-1",
         vendor: "anthropic",
         context_window: 1000000,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "claude-haiku-4-5",
         vendor: "anthropic",
         context_window: 200000,
+        metadata: FAST,
     },
     ModelInfo {
         id: "claude-haiku-5-5",
         vendor: "anthropic",
         context_window: 1000000,
+        metadata: FAST,
     },
     ModelInfo {
         id: "gpt-realtime-2.1",
         vendor: "openai",
         context_window: 128000,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "qwen3-coder-plus",
         vendor: "qwen",
         context_window: 1048576,
+        metadata: BULK,
     },
     ModelInfo {
         id: "qwen3-omni-flash",
         vendor: "qwen",
         context_window: 65536,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "qwen3-vl-30b-a3b",
         vendor: "qwen",
         context_window: 131072,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "claude-opus-4-5",
         vendor: "anthropic",
         context_window: 200000,
+        metadata: FRONTIER,
     },
     ModelInfo {
         id: "claude-opus-4-6",
         vendor: "anthropic",
         context_window: 1000000,
+        metadata: FRONTIER,
     },
     ModelInfo {
         id: "claude-opus-4-7",
         vendor: "anthropic",
         context_window: 1000000,
+        metadata: FRONTIER,
     },
     ModelInfo {
         id: "claude-opus-4-8",
         vendor: "anthropic",
         context_window: 1000000,
+        metadata: FRONTIER,
     },
     ModelInfo {
         id: "claude-opus-5-5",
         vendor: "anthropic",
         context_window: 1000000,
+        metadata: FRONTIER,
     },
     ModelInfo {
         id: "claude-sonnet-5",
         vendor: "anthropic",
         context_window: 1000000,
+        metadata: BALANCED,
     },
     ModelInfo {
         id: "deepseek-v4-pro",
         vendor: "deepseek",
         context_window: 1048576,
+        metadata: BALANCED,
     },
     ModelInfo {
         id: "mimo-v2.6-flash",
         vendor: "xiaomi",
         context_window: 1048576,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "qwen-math-turbo",
         vendor: "qwen",
         context_window: 4096,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "qwen-omni-turbo",
         vendor: "qwen",
         context_window: 32768,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "qwen2-5-omni-7b",
         vendor: "qwen",
         context_window: 32768,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "qwen3-235b-a22b",
         vendor: "qwen",
         context_window: 131072,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "qwen3.5-35b-a3b",
         vendor: "qwen",
         context_window: 262144,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "qwen3.6-35b-a3b",
         vendor: "qwen",
         context_window: 262144,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "claude-fable-5",
         vendor: "anthropic",
         context_window: 1000000,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "deepseek-flash",
         vendor: "deepseek",
         context_window: 1048576,
+        metadata: BULK,
     },
     ModelInfo {
         id: "glm-4.6v-flash",
         vendor: "zai",
         context_window: 128000,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "glm-4.7-flashx",
         vendor: "zai",
         context_window: 200000,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "glm-5.3-flashx",
         vendor: "zai",
         context_window: 1000000,
+        metadata: BALANCED,
     },
     ModelInfo {
         id: "qwen-doc-turbo",
         vendor: "qwen",
         context_window: 131072,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "qwen-math-plus",
         vendor: "qwen",
         context_window: 4096,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "claude-opus-5",
         vendor: "anthropic",
         context_window: 1000000,
+        metadata: FRONTIER,
     },
     ModelInfo {
         id: "glm-4.5-flash",
         vendor: "zai",
         context_window: 131072,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "glm-4.7-flash",
         vendor: "zai",
         context_window: 200000,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "glm-5.3-flash",
         vendor: "zai",
         context_window: 1000000,
+        metadata: BALANCED,
     },
     ModelInfo {
         id: "gpt-5.3-codex",
         vendor: "openai",
         context_window: 400000,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "gpt-5.6-terra",
         vendor: "openai",
         context_window: 1050000,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "gpt-6.1-terra",
         vendor: "openai",
         context_window: 1050000,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "mimo-v2-flash",
         vendor: "xiaomi",
         context_window: 262144,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "mimo-v2.5-pro",
         vendor: "xiaomi",
         context_window: 1048576,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "mimo-v2.6-pro",
         vendor: "xiaomi",
         context_window: 1048576,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "qwen3-vl-plus",
         vendor: "qwen",
         context_window: 262144,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "qwen3.5-flash",
         vendor: "qwen",
         context_window: 1000000,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "qwen3.6-flash",
         vendor: "qwen",
         context_window: 1000000,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "qwen3.7-flash",
         vendor: "qwen",
         context_window: 1000000,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "qwen3.8-flash",
         vendor: "qwen",
         context_window: 1000000,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "MiniMax-M2.1",
         vendor: "minimax",
         context_window: 204800,
+        metadata: BALANCED,
     },
     ModelInfo {
         id: "MiniMax-M2.5",
         vendor: "minimax",
         context_window: 204800,
+        metadata: BALANCED,
     },
     ModelInfo {
         id: "MiniMax-M2.7",
         vendor: "minimax",
         context_window: 204800,
+        metadata: BALANCED,
     },
     ModelInfo {
         id: "glm-5v-turbo",
         vendor: "zai",
         context_window: 200000,
+        metadata: BALANCED,
     },
     ModelInfo {
         id: "gpt-4.1-mini",
         vendor: "openai",
         context_window: 1047576,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "gpt-4.1-nano",
         vendor: "openai",
         context_window: 1047576,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "gpt-5.4-mini",
         vendor: "openai",
         context_window: 400000,
+        metadata: FAST,
     },
     ModelInfo {
         id: "gpt-5.4-nano",
         vendor: "openai",
         context_window: 400000,
+        metadata: FAST,
     },
     ModelInfo {
         id: "gpt-5.6-luna",
         vendor: "openai",
         context_window: 1050000,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "mimo-v2-omni",
         vendor: "xiaomi",
         context_window: 262144,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "qwen-vl-plus",
         vendor: "qwen",
         context_window: 131072,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "qwen3.5-plus",
         vendor: "qwen",
         context_window: 1000000,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "qwen3.6-plus",
         vendor: "qwen",
         context_window: 1000000,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "qwen3.7-plus",
         vendor: "qwen",
         context_window: 1000000,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "glm-4.5-air",
         vendor: "zai",
         context_window: 131072,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "glm-5-turbo",
         vendor: "zai",
         context_window: 200000,
+        metadata: BALANCED,
     },
     ModelInfo {
         id: "gpt-4-turbo",
         vendor: "openai",
         context_window: 128000,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "gpt-4o-mini",
         vendor: "openai",
         context_window: 128000,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "gpt-5.2-pro",
         vendor: "openai",
         context_window: 400000,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "gpt-5.4-pro",
         vendor: "openai",
         context_window: 1050000,
+        metadata: FRONTIER,
     },
     ModelInfo {
         id: "gpt-5.5-pro",
         vendor: "openai",
         context_window: 1050000,
+        metadata: FRONTIER,
     },
     ModelInfo {
         id: "gpt-5.6-sol",
         vendor: "openai",
         context_window: 1050000,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "gpt-6-astra",
         vendor: "openai",
         context_window: 1050000,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "gpt-6.1-sol",
         vendor: "openai",
         context_window: 1050000,
+        metadata: FRONTIER,
     },
     ModelInfo {
         id: "mimo-v2-pro",
         vendor: "xiaomi",
         context_window: 1048576,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "qwen-vl-max",
         vendor: "qwen",
         context_window: 131072,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "qwen3.5-27b",
         vendor: "qwen",
         context_window: 262144,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "qwen3.6-27b",
         vendor: "qwen",
         context_window: 262144,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "qwen3.7-max",
         vendor: "qwen",
         context_window: 1000000,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "qwen3.8-max",
         vendor: "qwen",
         context_window: 1000000,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "MiniMax-M2",
         vendor: "minimax",
         context_window: 204800,
+        metadata: BALANCED,
     },
     ModelInfo {
         id: "MiniMax-M3",
         vendor: "minimax",
         context_window: 1000000,
+        metadata: BALANCED,
     },
     ModelInfo {
         id: "gpt-5-mini",
         vendor: "openai",
         context_window: 400000,
+        metadata: FAST,
     },
     ModelInfo {
         id: "gpt-5-nano",
         vendor: "openai",
         context_window: 400000,
+        metadata: FAST,
     },
     ModelInfo {
         id: "gpt-6-luna",
         vendor: "openai",
         context_window: 1050000,
+        metadata: FAST,
     },
     ModelInfo {
         id: "qwen-flash",
         vendor: "qwen",
         context_window: 1000000,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "qwen-turbo",
         vendor: "qwen",
         context_window: 1000000,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "gpt-5-pro",
         vendor: "openai",
         context_window: 400000,
+        metadata: FRONTIER,
     },
     ModelInfo {
         id: "gpt-6-sol",
         vendor: "openai",
         context_window: 1050000,
+        metadata: FRONTIER,
     },
     ModelInfo {
         id: "mimo-v2.5",
         vendor: "xiaomi",
         context_window: 1048576,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "qwen-long",
         vendor: "qwen",
         context_window: 10000000,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "qwen-plus",
         vendor: "qwen",
         context_window: 1000000,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "qwen3-14b",
         vendor: "qwen",
         context_window: 131072,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "qwen3-32b",
         vendor: "qwen",
         context_window: 131072,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "qwen3-max",
         vendor: "qwen",
         context_window: 262144,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "glm-4.5v",
         vendor: "zai",
         context_window: 64000,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "glm-4.6v",
         vendor: "zai",
         context_window: 128000,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "qwen-max",
         vendor: "qwen",
         context_window: 32768,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "qwen3-8b",
         vendor: "qwen",
         context_window: 131072,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "qwq-plus",
         vendor: "qwen",
         context_window: 131072,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "glm-4.5",
         vendor: "zai",
         context_window: 131072,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "glm-4.6",
         vendor: "zai",
         context_window: 204800,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "glm-4.7",
         vendor: "zai",
         context_window: 204800,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "glm-5.1",
         vendor: "zai",
         context_window: 200000,
+        metadata: BALANCED,
     },
     ModelInfo {
         id: "glm-5.2",
         vendor: "zai",
         context_window: 1000000,
+        metadata: BALANCED,
     },
     ModelInfo {
         id: "glm-5.3",
         vendor: "zai",
         context_window: 1000000,
+        metadata: BALANCED,
     },
     ModelInfo {
         id: "gpt-4.1",
         vendor: "openai",
         context_window: 1047576,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "gpt-5.1",
         vendor: "openai",
         context_window: 400000,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "gpt-5.2",
         vendor: "openai",
         context_window: 400000,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "gpt-5.4",
         vendor: "openai",
         context_window: 1050000,
+        metadata: FRONTIER,
     },
     ModelInfo {
         id: "gpt-5.5",
         vendor: "openai",
         context_window: 1050000,
+        metadata: FRONTIER,
     },
     ModelInfo {
         id: "gpt-5.6",
         vendor: "openai",
         context_window: 1050000,
+        metadata: FRONTIER,
     },
     ModelInfo {
         id: "o3-mini",
         vendor: "openai",
         context_window: 200000,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "o4-mini",
         vendor: "openai",
         context_window: 200000,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "qvq-max",
         vendor: "qwen",
         context_window: 131072,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "qwq-32b",
         vendor: "qwen",
         context_window: 131072,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "gpt-4o",
         vendor: "openai",
         context_window: 128000,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "o1-pro",
         vendor: "openai",
         context_window: 200000,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "o3-pro",
         vendor: "openai",
         context_window: 200000,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "glm-5",
         vendor: "zai",
         context_window: 204800,
+        metadata: BALANCED,
     },
     ModelInfo {
         id: "gpt-4",
         vendor: "openai",
         context_window: 8192,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "gpt-5",
         vendor: "openai",
         context_window: 400000,
+        metadata: FRONTIER,
     },
     ModelInfo {
         id: "o1",
         vendor: "openai",
         context_window: 200000,
+        metadata: Tags::EMPTY,
     },
     ModelInfo {
         id: "o3",
         vendor: "openai",
         context_window: 200000,
+        metadata: Tags::EMPTY,
     },
     // END GENERATED MODELS
 ];

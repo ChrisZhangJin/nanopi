@@ -143,12 +143,15 @@ def main():
     # across runs and the diff stays reviewable.
     rows = sorted(merged.items(), key=lambda kv: (-len(kv[0]), kv[0]))
 
+    # Preserve hand-curated metadata when regenerating context windows.
+    metadata = dict(re.findall(r'ModelInfo\s*\{\s*id:\s*"([^"]+)"[^}]+metadata:\s*([\w:]+),', src))
     body = [BEGIN]
     for mid, (vendor, window) in rows:
         body.append("    ModelInfo {")
         body.append(f'        id: "{mid}",')
         body.append(f'        vendor: "{vendor}",')
         body.append(f"        context_window: {window},")
+        body.append(f"        metadata: {metadata.get(mid, 'Tags::EMPTY')},")
         body.append("    },")
     body.append(f"    {END}")
 

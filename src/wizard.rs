@@ -92,12 +92,12 @@ pub static PROVIDER_PRESETS: &[ProviderPreset] = &[
 /// Recognize localhost base URLs so the wizard can skip the api-key
 /// prompt for local backends (Ollama et al.).
 pub fn is_localhost(url: &str) -> bool {
-    url.contains("localhost") || url.contains("127.0.0.1") || url.contains("0.0.0.0")
+    url::Url::parse(url).is_ok_and(|url| crate::account::localhost(&url))
 }
 
 /// Send ONE tiny non-streaming request to validate credentials +
 /// base_url + model. `max_tokens=1`, single "hi" user message. Returns
-/// Ok on any 2xx, Err with the HTTP status + body snippet otherwise.
+/// Ok on any 2xx, Err with a sanitized diagnostic otherwise.
 ///
 /// We hand-roll a minimal JSON POST here instead of reusing
 /// `OpenAiProvider` / `AnthropicProvider` — the real providers stream
@@ -111,20 +111,28 @@ pub async fn probe_config(
 ) -> Result<(), String> {
     // Bounded: an unreachable host must not hang the wizard (in the TUI
     // that would freeze the whole screen).
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .build()
-        .unwrap_or_default();
-    let base = base_url.trim_end_matches('/');
+    let client = crate::net::client_builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::none())
+        .build().map_err(|_| "cannot build probe client")?;
+    let mut url = url::Url::parse(base_url).map_err(|_| "invalid probe URL")?;
+    if !matches!(url.scheme(), "http" | "https") || !url.username().is_empty() || url.password().is_some() {
+        return Err("probe requires an HTTP(S) URL without user information".into());
+    }
+    let path = url.path().trim_end_matches('/');
+    let path = if api_kind == "anthropic" {
+        format!("{}/v1/messages", path.strip_suffix("/v1").unwrap_or(path))
+    } else { format!("{path}/chat/completions") };
+    url.set_path(&path);
+    url.set_fragment(None);
     let resp = if api_kind == "anthropic" {
-        let url = format!("{base}/v1/messages");
         let body = json!({
             "model": model,
             "max_tokens": 1,
             "messages": [{"role": "user", "content": "hi"}],
         });
         client
-            .post(&url)
+            .post(url)
             .header("x-api-key", api_key)
             .header("anthropic-version", "2023-06-01")
             .header("content-type", "application/json")
@@ -132,7 +140,6 @@ pub async fn probe_config(
             .send()
             .await
     } else {
-        let url = format!("{base}/chat/completions");
         let body = json!({
             "model": model,
             "max_tokens": 1,
@@ -140,7 +147,7 @@ pub async fn probe_config(
             "stream": false,
         });
         let mut req = client
-            .post(&url)
+            .post(url)
             .header("content-type", "application/json")
             .json(&body);
         if !api_key.is_empty() {
@@ -151,25 +158,9 @@ pub async fn probe_config(
 
     match resp {
         Ok(r) if r.status().is_success() => Ok(()),
-        Ok(r) => {
-            let status = r.status();
-            let body = r.text().await.unwrap_or_default();
-            // A wrong base_url gets an HTML error page here, and 240
-            // raw chars of that is unreadable — same flattening the
-            // provider error path uses.
-            let snippet = crate::provider::retry::flatten_error_body(&body, 240);
-            Err(format!("HTTP {}: {snippet}", status.as_u16()))
-        }
-        Err(e) => {
-            use std::error::Error;
-            let mut msg = e.to_string();
-            let mut src: Option<&dyn Error> = e.source();
-            while let Some(s) = src {
-                msg.push_str(&format!(": {s}"));
-                src = s.source();
-            }
-            Err(msg)
-        }
+        // Provider bodies and transport errors may echo secrets or URLs.
+        Ok(r) => Err(format!("HTTP {}", r.status().as_u16())),
+        Err(_) => Err("endpoint request failed".into()),
     }
 }
 
@@ -691,6 +682,94 @@ pub async fn run_wizard_at(target: &WizardTarget, force_overwrite_prompt: bool) 
                         for l in finish(target, &a)? {
                             println!("{l}");
                         }
+                        return Ok(());
+                    }
+                    Err(e) => flow.probe_failed(&e),
+                }
+            }
+            Next::Abort => return Ok(()),
+        };
+    }
+}
+
+/// The account-only mode shares the probe and questions, but never saves a
+/// profile or a plaintext draft. The chosen model is only used for the probe.
+pub fn finish_account(home: &Path, id: &str, a: &Answers) -> Result<(), String> {
+    let account = crate::account::Account {
+        base_url: a.base_url.clone(),
+        api_kind: Some(a.api_kind.clone()),
+        vendor: (a.base_url == PROVIDER_PRESETS[4].base_url).then(|| "ollama".into()),
+        ..Default::default()
+    };
+    crate::account::AccountStore::add_in(home, id, account, &a.api_key)
+}
+
+async fn account_discovery(home: &Path, id: &str) -> Result<crate::discovery::ModelList, String> {
+    let store = crate::account::AccountStore::load_in(home)?;
+    let account = store.accounts().get(id).ok_or("account not found after saving")?;
+    Ok(crate::discovery::refresh(home, id, account, true).await)
+}
+
+pub async fn discover_new_account(home: &Path, id: &str) -> String {
+    match account_discovery(home, id).await {
+        Ok(list) => format!("account `{id}` created · {} models ({}){}", list.models.len(), list.source.as_str(),
+            list.diagnostic.map(|e| format!(" · {e}")).unwrap_or_default()),
+        Err(e) => format!("account `{id}` created · discovery: {e}"),
+    }
+}
+
+pub fn check_new_account(home: &Path, id: &str) -> Result<(), String> {
+    crate::account::validate_id(id)?;
+    if crate::account::AccountStore::load_in(home)?.accounts().contains_key(id) {
+        return Err("account already exists".into());
+    }
+    Ok(())
+}
+
+fn read_secret(prompt: &str) -> anyhow::Result<String> {
+    use crossterm::{event::{self, Event, KeyCode, KeyEventKind, KeyModifiers}, terminal};
+    use std::io::IsTerminal;
+    if !io::stdin().is_terminal() { return read_line(prompt); }
+    print!("{prompt}");
+    io::stdout().flush()?;
+    terminal::enable_raw_mode()?;
+    struct Raw;
+    impl Drop for Raw { fn drop(&mut self) { let _ = terminal::disable_raw_mode(); println!(); } }
+    let _raw = Raw;
+    let mut secret = String::new();
+    loop {
+        match event::read()? {
+            Event::Key(k) if k.kind != KeyEventKind::Release => match k.code {
+                KeyCode::Enter => return Ok(clean_input(&secret)),
+                KeyCode::Backspace => { secret.pop(); }
+                KeyCode::Esc => anyhow::bail!("wizard cancelled"),
+                KeyCode::Char('c' | 'd') if k.modifiers.contains(KeyModifiers::CONTROL) => anyhow::bail!("wizard cancelled"),
+                KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) => secret.push(c),
+                _ => {}
+            },
+            Event::Paste(s) => secret.push_str(&s),
+            _ => {}
+        }
+    }
+}
+
+pub async fn run_account_wizard(home: &Path, id: &str) -> Result<(), String> {
+    check_new_account(home, id)?;
+    let (mut flow, mut reply) = Flow::start(WizardDraft::default());
+    loop {
+        for line in &reply.lines { println!("{line}"); }
+        reply = match reply.next {
+            Next::Ask(prompt) => {
+                let answer = if flow.asking_secret() { read_secret(&prompt) } else { read_line(&prompt) }.map_err(|e| e.to_string())?;
+                flow.answer(&answer)
+            }
+            Next::Probe => {
+                let a = flow.answers();
+                println!("Probing endpoint…");
+                match probe_config(&a.base_url, &a.api_kind, &a.model, &a.api_key).await {
+                    Ok(()) => {
+                        finish_account(home, id, &a)?;
+                        println!("Probe OK. {}", discover_new_account(home, id).await);
                         return Ok(());
                     }
                     Err(e) => flow.probe_failed(&e),

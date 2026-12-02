@@ -214,12 +214,82 @@ struct Args {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Browse provider models without opening a chat session.
+    Models {
+        account: Option<String>,
+        #[arg(long)]
+        refresh: bool,
+    },
+    /// Manage global provider accounts.
+    Account {
+        #[command(subcommand)]
+        action: Option<AccountCommand>,
+    },
     /// Import legacy global profiles into accounts.toml without changing their live settings.
     Migrate {
         /// Show planned imports without writing any files.
         #[arg(long)]
         dry_run: bool,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum AccountCommand {
+    List,
+    Add { id: String },
+    Remove { id: String },
+    Test { id: String },
+    Import {
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+async fn account_or_models(command: &Command, profile: Option<&str>) -> Result<bool, String> {
+    use nanopi::{account_ui, discovery};
+    let home = nanopi::paths::nanopi_home().ok_or("cannot resolve ~/.nanopi")?;
+    match command {
+        Command::Account { action: Some(AccountCommand::Add { id }) } => wizard::run_account_wizard(&home, id).await?,
+        Command::Account { action: Some(AccountCommand::Remove { id }) } => {
+            AccountStore::remove_in(&home, id)?;
+            println!("account `{id}` removed (credentials and profile references retained)");
+        }
+        Command::Account { action: Some(AccountCommand::Import { dry_run }) } => {
+            let (lines, ok) = account_ui::import_lines(&home, *dry_run);
+            for line in lines { println!("{line}"); }
+            return Ok(ok);
+        }
+        Command::Account { action: Some(AccountCommand::Test { id }) } => {
+            let store = AccountStore::load_in(&home)?;
+            let list = discovery::refresh_accounts(&home, &store, Some(id), true).await?.remove(0);
+            println!("{}", account_ui::test_line(&list));
+            return Ok(list.source == discovery::Source::Api);
+        }
+        Command::Account { .. } => {
+            let store = AccountStore::load_in(&home)?;
+            for line in account_ui::account_lines(&home, &store) { println!("{line}"); }
+        }
+        Command::Models { account, refresh } => {
+            if let Some(name) = profile {
+                nanopi::profile::validate_name(name)?;
+                nanopi::profile::set_current(name);
+            }
+            nanopi::model_catalogue::init(false);
+            let cwd = std::env::current_dir().map_err(|_| "cannot resolve current directory")?;
+            // Invalid chat config must not prevent account maintenance.
+            let cfg = config::load_config(&cwd).unwrap_or_default();
+            let store = AccountStore::load_in(&home)?;
+            let lists = if *refresh { discovery::refresh_accounts(&home, &store, account.as_deref(), true).await? }
+                else { discovery::snapshots(&home, &store, account.as_deref())? };
+            let name = nanopi::profile::current();
+            let implicit = format!("@{name}");
+            let (default_account, model) = cfg.named_model().map_or(
+                (implicit.as_str(), cfg.model.as_deref().unwrap_or("")), |m| (m.account_or(&implicit), m.model()));
+            for line in account_ui::model_lines(&lists, &cfg, default_account, (default_account, model)) { println!("{line}"); }
+        }
+        Command::Migrate { .. } => unreachable!("handled separately"),
+    }
+    Ok(true)
 }
 
 /// `--foreground`: pick the background session, stop its worker at a
@@ -377,6 +447,13 @@ async fn main() -> ExitCode {
             eprintln!("nanopi: {error}");
         }
         return if report.errors.is_empty() { ExitCode::SUCCESS } else { ExitCode::from(1) };
+    }
+    if let Some(command) = args.command.as_ref() {
+        return match account_or_models(command, args.profile.as_deref()).await {
+            Ok(true) => ExitCode::SUCCESS,
+            Ok(false) => ExitCode::from(1),
+            Err(e) => { eprintln!("nanopi: {e}"); ExitCode::from(1) }
+        };
     }
     if let Some(action) = &args.dream_schedule {
         if let Some(home) = &args.dream_home {
@@ -858,7 +935,13 @@ async fn main() -> ExitCode {
             eprintln!("error: --no-session is only supported in print mode (-p)");
             return ExitCode::from(2);
         }
+        if !agent_mode {
+            if let Some(home) = nanopi::paths::nanopi_home() {
+                nanopi::discovery::spawn_refresh(home, store);
+            }
+        }
         tui::run_tui_mode(
+            ep.account_id,
             api_kind,
             ep.provider.clone(),
             &base_url,
@@ -874,7 +957,7 @@ async fn main() -> ExitCode {
             skill_load.clone(),
             args.no_context_files,
             prompt_overrides.clone(),
-            cfg.inline_think_tags,
+            ep.inline_think_tags,
             args.tools.clone(),
         )
         .await
