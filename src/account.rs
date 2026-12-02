@@ -1,0 +1,731 @@
+//! Global provider accounts. Loading the store does not resolve any keys or
+//! contact any provider; only the selected endpoint resolves a credential.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::{Component, Path, PathBuf};
+use std::str::FromStr;
+
+use serde::{Deserialize, Serialize};
+
+use crate::config::Config;
+use crate::provider::{self, ApiKind};
+
+pub const FILE_NAME: &str = "accounts.toml";
+pub const CLI_ACCOUNT: &str = "@cli";
+const OPENAI_URL: &str = "https://api.openai.com/v1";
+
+pub fn validate_id(id: &str) -> Result<(), String> {
+    crate::profile::validate_name(id)
+        .map_err(|_| "invalid account id: use 1–64 characters from A-Z a-z 0-9 - _".into())
+}
+
+/// The model part is opaque (e.g. `router/org/model` → `router`, `org/model`).
+/// A bare id inherits the caller's account. Legacy flat model fields and CLI
+/// model flags are still raw provider ids, not parsed as references.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+#[serde(try_from = "String")]
+pub struct ModelRef {
+    account: Option<String>,
+    model: String,
+}
+
+impl ModelRef {
+    pub fn account(&self) -> Option<&str> {
+        self.account.as_deref()
+    }
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+    pub fn account_or<'a>(&'a self, default: &'a str) -> &'a str {
+        self.account().unwrap_or(default)
+    }
+
+    /// Only an explicit `account/*` is a wildcard.
+    pub fn is_wildcard(&self) -> bool {
+        self.account.is_some() && self.model == "*"
+    }
+
+    pub fn matches(&self, account: &str, model: &str, default_account: &str) -> bool {
+        self.account_or(default_account) == account && (self.is_wildcard() || self.model == model)
+    }
+}
+
+impl FromStr for ModelRef {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        let (account, model) = match s.split_once('/') {
+            Some((id, model)) => {
+                validate_id(id)?;
+                (Some(id.to_owned()), model)
+            }
+            None => (None, s),
+        };
+        if model.is_empty()
+            || model.chars().any(char::is_whitespace)
+            || (model == "*" && account.is_none())
+        {
+            return Err("expected a model id or account/model".into());
+        }
+        Ok(Self {
+            account,
+            model: model.to_owned(),
+        })
+    }
+}
+
+impl TryFrom<String> for ModelRef {
+    type Error = String;
+    fn try_from(s: String) -> Result<Self, String> {
+        s.parse()
+    }
+}
+
+impl fmt::Display for ModelRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(id) = &self.account {
+            write!(f, "{id}/")?;
+        }
+        f.write_str(&self.model)
+    }
+}
+
+#[derive(Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AccountsFile {
+    pub accounts: BTreeMap<String, Account>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeySource {
+    File,
+    Env,
+    Keychain,
+    Plain,
+}
+
+// Intentionally no Debug implementation: `key` can contain a credential.
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Account {
+    pub base_url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vendor: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key_source: Option<KeySource>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key_file: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key_env: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keychain_service: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_concurrency: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub discovery: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub discovery_ttl_hours: Option<u64>,
+}
+
+fn localhost(url: &url::Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(name)) => name.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback() || ip.is_unspecified(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
+
+impl Account {
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        let url = url::Url::parse(&self.base_url).map_err(|_| "invalid base_url")?;
+        if !matches!(url.scheme(), "http" | "https")
+            || url.host().is_none()
+            || !url.username().is_empty()
+            || url.password().is_some()
+        {
+            return Err("base_url must be an HTTP(S) URL without user information".into());
+        }
+        for (name, value) in [("api_kind", &self.api_kind), ("discovery", &self.discovery)] {
+            if value.is_some() && ApiKind::from_config_opt(value.as_deref()).is_none() {
+                return Err(format!("invalid {name}: expected openai or anthropic"));
+            }
+        }
+        if self.max_concurrency == Some(0) {
+            return Err("max_concurrency must be positive".into());
+        }
+        if self.key.is_some() && !localhost(&url) {
+            return Err("inline key is only allowed for localhost accounts".into());
+        }
+        if let Some(p) = &self.key_file {
+            if !p.starts_with("accounts")
+                || p == Path::new("accounts")
+                || p.components().any(|c| !matches!(c, Component::Normal(_)))
+            {
+                return Err("key_file must be relative to the nanopi home, under accounts/".into());
+            }
+        }
+        if self
+            .key_env
+            .as_ref()
+            .is_some_and(|v| v.is_empty() || v.contains(['=', '\0']))
+        {
+            return Err("invalid key_env variable name".into());
+        }
+        if self
+            .keychain_service
+            .as_ref()
+            .is_some_and(|v| v.trim().is_empty() || v.contains('\0'))
+        {
+            return Err("invalid keychain_service".into());
+        }
+        self.source()?;
+        Ok(())
+    }
+
+    pub fn source(&self) -> Result<KeySource, String> {
+        let sources = [
+            (KeySource::File, self.key_file.is_some()),
+            (KeySource::Env, self.key_env.is_some()),
+            (KeySource::Keychain, self.keychain_service.is_some()),
+            (KeySource::Plain, self.key.is_some()),
+        ];
+        let mut sources = sources.into_iter().filter_map(|(s, set)| set.then_some(s));
+        let source = sources
+            .next()
+            .ok_or("configure key_file, key_env, keychain_service or a localhost key")?;
+        if sources.next().is_some() || self.key_source.is_some_and(|s| s != source) {
+            return Err("configure exactly one credential matching key_source".into());
+        }
+        if source == KeySource::Keychain && self.key_source.is_none() {
+            return Err("keychain_service requires key_source = \"keychain\"".into());
+        }
+        Ok(source)
+    }
+
+    fn resolve_key(
+        &self,
+        home: &Path,
+        env: &impl Fn(&str) -> Option<String>,
+    ) -> Result<String, String> {
+        match self.source()? {
+            KeySource::File => {
+                let root = home
+                    .canonicalize()
+                    .map_err(|e| format!("cannot open nanopi home: {e}"))?
+                    .join("accounts");
+                let path = home
+                    .join(self.key_file.as_ref().unwrap())
+                    .canonicalize()
+                    .map_err(|e| format!("cannot open key_file: {e}"))?;
+                if !path.starts_with(root) {
+                    return Err("key_file resolves outside accounts/".into());
+                }
+                // Check metadata before opening (a FIFO could block open).
+                let meta = path
+                    .metadata()
+                    .map_err(|e| format!("cannot stat key_file: {e}"))?;
+                if !meta.is_file() {
+                    return Err("key_file must be a regular file".into());
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if meta.permissions().mode() & 0o777 != 0o600 {
+                        return Err("key_file must have mode 0600".into());
+                    }
+                }
+                let file =
+                    std::fs::File::open(&path).map_err(|e| format!("cannot open key_file: {e}"))?;
+                use std::io::Read;
+                let mut key = String::new();
+                file.take(64 * 1024 + 1)
+                    .read_to_string(&mut key)
+                    .map_err(|e| format!("cannot read key_file: {e}"))?;
+                if key.len() > 64 * 1024 {
+                    return Err("key_file is too large".into());
+                }
+                Ok(key.trim().to_owned())
+            }
+            KeySource::Env => {
+                let var = self.key_env.as_deref().unwrap();
+                env(var).ok_or_else(|| format!("credential variable {var} is unset"))
+            }
+            KeySource::Keychain => keychain(self.keychain_service.as_deref().unwrap()),
+            KeySource::Plain => Ok(self.key.clone().unwrap()),
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn keychain(service: &str) -> Result<String, String> {
+    // The password goes only into captured stdout, never argv/diagnostics.
+    let result = std::process::Command::new("/usr/bin/security")
+        .args(["find-generic-password", "-s", service, "-w"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("cannot run macOS security: {e}"))?;
+    if !result.status.success() {
+        return Err("cannot read Keychain item (check service and access)".into());
+    }
+    String::from_utf8(result.stdout)
+        .map(|s| s.trim_end_matches(['\n', '\r']).to_owned())
+        .map_err(|_| "Keychain password is not valid UTF-8".into())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn keychain(_: &str) -> Result<String, String> {
+    Err("key_source = \"keychain\" is only available on macOS".into())
+}
+
+#[derive(Clone, Default)]
+pub struct AccountStore {
+    home: PathBuf,
+    file: AccountsFile,
+}
+
+impl AccountStore {
+    pub fn load_in(home: &Path) -> Result<Self, String> {
+        let path = home.join(FILE_NAME);
+        let file = match std::fs::read_to_string(&path) {
+            Ok(body) => Self::parse_file(&body).map_err(|e| format!("{}: {e}", path.display()))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => AccountsFile::default(),
+            Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+        };
+        Ok(Self {
+            home: home.to_owned(),
+            file,
+        })
+    }
+
+    pub fn parse_file(body: &str) -> Result<AccountsFile, String> {
+        let file: AccountsFile = toml::from_str(body).map_err(|e| {
+            // TOML diagnostics echo source lines, which can contain keys.
+            format!(
+                "invalid accounts TOML/schema (byte offset {})",
+                e.span().map_or(0, |r| r.start)
+            )
+        })?;
+        for (id, account) in &file.accounts {
+            validate_id(id)?;
+            account
+                .validate()
+                .map_err(|e| format!("account `{id}`: {e}"))?;
+        }
+        Ok(file)
+    }
+
+    pub fn accounts(&self) -> &BTreeMap<String, Account> {
+        &self.file.accounts
+    }
+
+    /// Resolve an exact reference, never a pool pattern. Suitable for later
+    /// worker launches *after* the caller applies routing/pool policy.
+    pub fn resolve_model(
+        &self,
+        model: &ModelRef,
+        default_account: &str,
+        env: impl Fn(&str) -> Option<String>,
+    ) -> Result<ResolvedEndpoint, String> {
+        if model.is_wildcard() {
+            return Err("expected an exact model, not account/*".into());
+        }
+        let id = model.account_or(default_account);
+        self.resolve_named(id, model.model(), &env, StartupOverrides::default(), None)
+    }
+
+    fn resolve_named(
+        &self,
+        id: &str,
+        model: &str,
+        env: &impl Fn(&str) -> Option<String>,
+        overrides: StartupOverrides,
+        inline_think_tags: Option<bool>,
+    ) -> Result<ResolvedEndpoint, String> {
+        let account = self
+            .accounts()
+            .get(id)
+            .ok_or_else(|| format!("unknown account `{id}`"))?;
+        let changed_url = overrides
+            .base_url
+            .as_ref()
+            .is_some_and(|u| u != &account.base_url);
+        if changed_url && overrides.api_key.is_none() {
+            return Err(
+                "a base URL override for an account requires --api-key or OPENAI_API_KEY".into(),
+            );
+        }
+        let overridden = overrides.any();
+        let api_key = match overrides.api_key {
+            Some(k) => k,
+            None => account
+                .resolve_key(&self.home, env)
+                .map_err(|e| format!("account `{id}`: {e}"))?,
+        };
+        Ok(ResolvedEndpoint {
+            account_id: if overridden {
+                CLI_ACCOUNT.into()
+            } else {
+                id.into()
+            },
+            model: overrides.model.unwrap_or_else(|| model.to_owned()),
+            base_url: overrides
+                .base_url
+                .unwrap_or_else(|| account.base_url.clone()),
+            api_key,
+            api_kind: overrides
+                .api_kind
+                .or_else(|| (!changed_url).then(|| account.api_kind.clone()).flatten()),
+            provider: (!changed_url).then(|| account.vendor.clone()).flatten(),
+            inline_think_tags,
+            legacy_inline_key: false,
+        })
+    }
+
+    /// Config resolution common to startup and `/profile use`. Pass no
+    /// overrides for profile-first semantics. Top-level configs always use
+    /// an implicit account, without imposing new credential restrictions.
+    pub fn resolve_profile(
+        &self,
+        profile: &str,
+        cfg: &Config,
+        env: impl Fn(&str) -> Option<String>,
+        overrides: StartupOverrides,
+    ) -> Result<ResolvedEndpoint, String> {
+        if let Some(model) = cfg.named_model() {
+            if model.is_wildcard() {
+                return Err("orchestrator.model cannot be a wildcard".into());
+            }
+            return self.resolve_named(
+                model.account().unwrap(),
+                model.model(),
+                &env,
+                overrides,
+                cfg.inline_think_tags,
+            );
+        }
+        if let Some(model) = cfg
+            .orchestrator
+            .as_ref()
+            .filter(|o| !o.legacy_compat)
+            .and_then(|o| o.model.as_ref())
+        {
+            let mut legacy = cfg.clone();
+            legacy.model = Some(model.model().to_owned());
+            return Self::resolve_legacy(profile, &legacy, env, overrides);
+        }
+
+        Self::resolve_legacy(profile, cfg, env, overrides)
+    }
+
+    pub(crate) fn resolve_legacy(
+        profile: &str,
+        cfg: &Config,
+        env: impl Fn(&str) -> Option<String>,
+        overrides: StartupOverrides,
+    ) -> Result<ResolvedEndpoint, String> {
+        let overridden = overrides.any();
+        let model = overrides
+            .model
+            .or_else(|| cfg.model.clone())
+            .or_else(|| env("OPENAI_MODEL"))
+            .ok_or("the profile sets no `model` (and OPENAI_MODEL is unset)")?;
+        let base_url = overrides
+            .base_url
+            .or_else(|| cfg.base_url.clone())
+            .or_else(|| env("OPENAI_BASE_URL"))
+            .unwrap_or_else(|| OPENAI_URL.into());
+        let mut legacy_inline_key = false;
+        let api_key = match (overrides.api_key, &cfg.api_key, &cfg.api_key_file) {
+            (Some(k), _, _) => k,
+            (None, Some(k), _) => {
+                legacy_inline_key = true;
+                k.clone()
+            }
+            (None, None, Some(p)) => {
+                let path = crate::paths::expand_home(&p.to_string_lossy());
+                std::fs::read_to_string(&path)
+                    .map(|s| s.trim().to_owned())
+                    .map_err(|e| format!("cannot read api_key_file {}: {e}", path.display()))?
+            }
+            _ => env("OPENAI_API_KEY").ok_or(
+                "the profile sets no `api_key` / `api_key_file` (and OPENAI_API_KEY is unset)",
+            )?,
+        };
+        Ok(ResolvedEndpoint {
+            account_id: if overridden {
+                CLI_ACCOUNT.into()
+            } else {
+                format!("@{profile}")
+            },
+            model,
+            base_url,
+            api_key,
+            api_kind: overrides.api_kind.or_else(|| cfg.api_kind.clone()),
+            provider: cfg.provider.clone(),
+            inline_think_tags: cfg.inline_think_tags,
+            legacy_inline_key,
+        })
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct StartupOverrides {
+    pub model: Option<String>,
+    pub base_url: Option<String>,
+    pub api_key: Option<String>,
+    pub api_kind: Option<String>,
+}
+
+impl StartupOverrides {
+    fn any(&self) -> bool {
+        self.model.is_some()
+            || self.base_url.is_some()
+            || self.api_key.is_some()
+            || self.api_kind.is_some()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct ResolvedEndpoint {
+    pub account_id: String,
+    pub model: String,
+    pub base_url: String,
+    pub api_key: String,
+    pub api_kind: Option<String>,
+    pub provider: Option<String>,
+    pub inline_think_tags: Option<bool>,
+    pub legacy_inline_key: bool,
+}
+
+impl fmt::Debug for ResolvedEndpoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResolvedEndpoint")
+            .field("account_id", &self.account_id)
+            .field("model", &self.model)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ResolvedEndpoint {
+    pub fn vendor(&self) -> Box<dyn crate::vendor::Vendor> {
+        crate::vendor::pick_vendor(self.provider.as_deref(), Some(&self.base_url), &self.model)
+    }
+
+    pub fn effective_kind(&self) -> ApiKind {
+        provider::effective_kind(
+            ApiKind::from_config_opt(self.api_kind.as_deref()),
+            Some(self.vendor().as_ref()),
+            &self.base_url,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn no_env(_: &str) -> Option<String> {
+        None
+    }
+
+    #[test]
+    fn references_split_once_and_bare_models_inherit() {
+        let r: ModelRef = "gateway/org/model".parse().unwrap();
+        assert_eq!((r.account(), r.model()), (Some("gateway"), "org/model"));
+        assert_eq!(r.to_string(), "gateway/org/model");
+        assert_eq!(
+            "model".parse::<ModelRef>().unwrap().account_or("@default"),
+            "@default"
+        );
+        for bad in [
+            "",
+            "/model",
+            "a/",
+            "a b/model",
+            "@profile/model",
+            "*",
+            "a/my model",
+        ] {
+            assert!(bad.parse::<ModelRef>().is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn validates_accounts_and_does_not_echo_inline_keys() {
+        for base in [
+            "https://localhost.example",
+            "https://localhost@remote.example",
+            "http://remote.example/localhost",
+            "file:///localhost",
+        ] {
+            assert!(AccountStore::parse_file(&format!(
+                "[accounts.a]\nbase_url = '{base}'\nkey = 'fixture'\n"
+            ))
+            .is_err());
+        }
+        for base in [
+            "http://localhost:11434",
+            "http://[::1]",
+            "http://127.0.0.1",
+            "http://0.0.0.0",
+        ] {
+            assert!(AccountStore::parse_file(&format!(
+                "[accounts.a]\nbase_url = '{base}'\nkey = 'fixture'\n"
+            ))
+            .is_ok());
+        }
+        assert!(AccountStore::parse_file(
+            "[accounts.'invalid/id']\nbase_url='http://localhost'\nkey='fixture'"
+        )
+        .is_err());
+        for bad in [
+            "key_file = '../outside'",
+            "key_file = 'accounts/../outside'",
+            "key_source='env'\nkey='fixture'",
+            "key_env='X'\nkey='fixture'",
+            "keychain_service='service'",
+            "key_env='X'\nmax_concurrency=0",
+        ] {
+            assert!(
+                AccountStore::parse_file(&format!(
+                    "[accounts.a]\nbase_url='http://localhost'\n{bad}"
+                ))
+                .is_err(),
+                "{bad}"
+            );
+        }
+        let error = AccountStore::parse_file(
+            "[accounts.a]\nbase_url='http://localhost'\nkey = 'fixture' broken",
+        )
+        .err()
+        .unwrap();
+        assert!(!error.contains("fixture"));
+    }
+
+    #[test]
+    fn explicitly_named_model_does_not_take_project_endpoint_fields() {
+        let h = tempfile::tempdir().unwrap();
+        std::fs::write(h.path().join(FILE_NAME), "[accounts.gateway]\nbase_url='https://example.invalid/anthropic'\nvendor='xiaomi'\nkey_env='GATEWAY_TOKEN'").unwrap();
+        let store = AccountStore::load_in(h.path()).unwrap();
+        let cfg: Config = toml::from_str("base_url='http://localhost:1234'\napi_key='legacy-fixture'\n[orchestrator]\nmodel='gateway/org/model'").unwrap();
+        let env = |var: &str| (var == "GATEWAY_TOKEN").then(|| "account-fixture".into());
+        let ep = store
+            .resolve_profile("work", &cfg, env, Default::default())
+            .unwrap();
+        assert_eq!(ep.account_id, "gateway");
+        assert_eq!(ep.model, "org/model");
+        assert_eq!(ep.vendor().id(), "xiaomi");
+        assert_eq!(ep.effective_kind(), ApiKind::Anthropic);
+        assert!(ep.api_key == "account-fixture");
+        assert!(!format!("{ep:?}").contains("account-fixture"));
+        assert!(store
+            .resolve_model(&"gateway/*".parse().unwrap(), "gateway", env)
+            .is_err());
+        assert!(store
+            .resolve_model(&"model".parse().unwrap(), "missing", env)
+            .is_err());
+        let overrides = StartupOverrides {
+            model: Some("different/raw".into()),
+            base_url: Some("https://override.invalid".into()),
+            ..Default::default()
+        };
+        assert!(store
+            .resolve_profile("work", &cfg, env, overrides.clone())
+            .is_err());
+        let ep = store
+            .resolve_profile(
+                "work",
+                &cfg,
+                no_env,
+                StartupOverrides {
+                    api_key: Some("override-fixture".into()),
+                    api_kind: Some("openai".into()),
+                    ..overrides
+                },
+            )
+            .unwrap();
+        assert_eq!(ep.account_id, CLI_ACCOUNT);
+        assert_eq!(ep.model, "different/raw");
+        assert!(ep.provider.is_none());
+        assert_eq!(ep.effective_kind(), ApiKind::Openai);
+    }
+
+    #[test]
+    fn legacy_and_cli_have_ephemeral_identity_and_unchanged_precedence() {
+        let cfg: Config = toml::from_str("model='org/model'\napi_key='legacy-fixture'").unwrap();
+        let store = AccountStore::default();
+        let ep = store
+            .resolve_profile("default", &cfg, no_env, Default::default())
+            .unwrap();
+        assert_eq!(ep.account_id, "@default");
+        assert_eq!(ep.model, "org/model");
+        assert_eq!(ep.base_url, OPENAI_URL);
+        assert!(ep.legacy_inline_key);
+        let ep = store
+            .resolve_profile(
+                "default",
+                &cfg,
+                no_env,
+                StartupOverrides {
+                    model: Some("raw/cli".into()),
+                    api_key: Some("cli-fixture".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(ep.account_id, CLI_ACCOUNT);
+        assert_eq!(ep.model, "raw/cli");
+        assert!(ep.api_key == "cli-fixture");
+        assert!(!ep.legacy_inline_key);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn key_file_is_lazy_and_requires_private_permissions_and_containment() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let h = tempfile::tempdir().unwrap();
+        std::fs::write(
+            h.path().join(FILE_NAME),
+            "[accounts.a]\nbase_url='http://localhost'\nkey_file='accounts/a.key'",
+        )
+        .unwrap();
+        let store = AccountStore::load_in(h.path()).unwrap();
+        let r: ModelRef = "a/model".parse().unwrap();
+        assert!(store.resolve_model(&r, "a", no_env).is_err());
+        std::fs::create_dir(h.path().join("accounts")).unwrap();
+        let path = h.path().join("accounts/a.key");
+        std::fs::write(&path, "file-fixture\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(store
+            .resolve_model(&r, "a", no_env)
+            .unwrap_err()
+            .contains("0600"));
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(store.resolve_model(&r, "a", no_env).unwrap().api_key == "file-fixture");
+        let outside = h.path().join("outside");
+        std::fs::rename(&path, &outside).unwrap();
+        symlink(outside, path).unwrap();
+        assert!(store
+            .resolve_model(&r, "a", no_env)
+            .unwrap_err()
+            .contains("outside"));
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn keychain_is_mac_only() {
+        let h = tempfile::tempdir().unwrap();
+        std::fs::write(h.path().join(FILE_NAME), "[accounts.a]\nbase_url='https://example.invalid'\nkey_source='keychain'\nkeychain_service='nanopi.a'").unwrap();
+        let store = AccountStore::load_in(h.path()).unwrap();
+        assert!(store
+            .resolve_model(&"a/model".parse().unwrap(), "a", no_env)
+            .unwrap_err()
+            .contains("only available on macOS"));
+    }
+}

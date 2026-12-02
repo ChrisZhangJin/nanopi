@@ -176,6 +176,33 @@ fn run_p(port: u16, args: &[&str]) -> String {
     strip_sgr(&String::from_utf8_lossy(&out.stdout))
 }
 
+#[test]
+fn named_account_starts_print_mode_without_flat_endpoint_fields() {
+    let port = spawn_sse_server(vec![delta("content", "named-account-ok"), finish("stop")]);
+    let home = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    std::fs::write(
+        home.path().join("accounts.toml"),
+        format!("[accounts.local]\nbase_url='http://127.0.0.1:{port}'\nkey_env='TEST_ACCOUNT_KEY'\n"),
+    ).unwrap();
+    std::fs::write(
+        home.path().join("config.toml"),
+        "[orchestrator]\nmodel='local/org/test-model'\n",
+    ).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_nanopi"))
+        .current_dir(cwd.path())
+        .env("NANOPI_HOME", home.path())
+        .env("TEST_ACCOUNT_KEY", "account-fixture")
+        .env_remove("NANOPI_PROFILE")
+        .env_remove("OPENAI_MODEL")
+        .env_remove("OPENAI_BASE_URL")
+        .env_remove("OPENAI_API_KEY")
+        .args(["-p", "--no-hooks", "--no-skills", "--no-context-files", "test"])
+        .output().unwrap();
+    assert!(out.status.success());
+    assert!(strip_sgr(&String::from_utf8_lossy(&out.stdout)).contains("named-account-ok"));
+}
+
 /// Like [`run_p`], but writes a `.nanopi/config.toml` with `provider =
 /// "<provider>"` before running — the way `run_p` can't reach a vendor
 /// gate, since there is no `--provider` CLI flag (only `config.toml`).

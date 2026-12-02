@@ -7769,7 +7769,7 @@ async fn handle_profile_use(
         Ok(c) => c,
         Err(e) => return warn(term, format!("profile `{name}` not switched: {e}")),
     };
-    let ep = match crate::profile::resolve_endpoint(&cfg, |k| std::env::var(k).ok()) {
+    let ep = match crate::profile::resolve_endpoint_in(home, name, &cfg, |k| std::env::var(k).ok()) {
         Ok(ep) => ep,
         Err(e) => return warn(term, format!("profile `{name}` not switched: {e} ({})", path.display())),
     };

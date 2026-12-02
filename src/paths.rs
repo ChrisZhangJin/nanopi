@@ -57,6 +57,11 @@ pub fn expand_home(s: &str) -> PathBuf {
     expand_against(s, nanopi_home(), home_dir())
 }
 
+/// Expand against a specific nanopi home (migration may target another root).
+pub(crate) fn expand_home_in(s: &str, home: &Path) -> PathBuf {
+    expand_against(s, Some(home.to_owned()), home_dir())
+}
+
 /// The body of [`expand_home`], with both roots injected. Tests drive
 /// this directly rather than mutating `NANOPI_HOME`, which would race
 /// the other env-mutating tests in this crate.

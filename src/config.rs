@@ -4,17 +4,19 @@
 //!   1. CLI flags (handled by clap, not this module)
 //!   2. Project-local: `<cwd>/.nanopi/config.toml`
 //!   3. Global: `~/.nanopi/config.toml`, or the active profile's
-//!      `~/.nanopi/profiles/<name>.toml` (see `crate::profile`)
+//!      `~/.nanopi/profiles/<name>/config.toml` (see `crate::profile`)
 //!
 //! Missing files → defaults. Invalid TOML → error with file path.
 //! All fields optional; serde defaults fill them in.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::de::Error as _;
 use serde::Deserialize;
 use thiserror::Error;
 
+use crate::account::ModelRef;
 use crate::settings::HooksSection;
 
 #[derive(Debug, Error)]
@@ -170,6 +172,16 @@ pub struct Config {
     #[serde(default)]
     pub max_replay_entries: Option<usize>,
 
+    pub orchestrator: Option<OrchestratorSection>,
+    pub workers: Option<WorkersSection>,
+    pub budget: Option<BudgetSection>,
+    pub verify: Option<VerifySection>,
+
+    /// Recognize but never use account definitions in a config layer.
+    #[serde(rename = "accounts", deserialize_with = "present")]
+    #[doc(hidden)]
+    pub misplaced_accounts: bool,
+
     /// Child-process agent limits (`[agent]` section), as written in
     /// the files: every key optional so the merge is field-level. Read
     /// the resolved limits through [`Config::agent_config`].
@@ -192,6 +204,73 @@ pub struct Config {
     /// [`crate::sudo::SudoConfig::merge`].
     #[serde(default)]
     pub sudo: crate::sudo::SudoConfig,
+}
+
+fn present<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    serde::de::IgnoredAny::deserialize(deserializer).map(|_| true)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoutingMode {
+    Fixed,
+    Orchestrator,
+    Judge,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct OrchestratorSection {
+    pub model: Option<ModelRef>,
+    pub routing: Option<RoutingMode>,
+    pub judge_model: Option<ModelRef>,
+    pub thinking: Option<String>,
+    /// Migration marker: keep the original top-level inputs live.
+    pub legacy_compat: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct WorkersSection {
+    pub default: Option<ModelRef>,
+    pub pool: Option<Vec<ModelRef>>,
+    pub fallback: Option<Vec<ModelRef>>,
+    pub fallback_cross_account: Option<bool>,
+    pub overrides: Option<BTreeMap<String, ModelRef>>,
+    pub auto_worktree: Option<bool>,
+    /// Separate intersection predicate, preserving permissions when either
+    /// layer uses account/*. Never authorize directly from `pool` alone.
+    #[serde(skip)]
+    pub project_pool: Option<Vec<ModelRef>>,
+}
+
+impl WorkersSection {
+    pub fn fallback_cross_account(&self) -> bool {
+        self.fallback_cross_account.unwrap_or(true)
+    }
+
+    /// Check the global whitelist (absent means unrestricted), then apply
+    /// the optional, independently matched project restriction.
+    pub fn allows_model(&self, account: &str, model: &str, default_account: &str) -> bool {
+        let allows = |pool: &Option<Vec<ModelRef>>| {
+            pool.as_ref().is_none_or(|p| p.iter().any(|r| r.matches(account, model, default_account)))
+        };
+        allows(&self.pool) && allows(&self.project_pool)
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct BudgetSection {
+    pub max_tokens_per_run: Option<u64>,
+    pub max_frontier_parallel: Option<usize>,
+    pub per_model_tokens: Option<BTreeMap<String, u64>>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct VerifySection {
+    pub command: Option<String>,
 }
 
 /// Value of `[experimental] orchestrator` when the key is absent
@@ -604,26 +683,21 @@ pub struct TrustConfig {
 impl Config {
     /// Built-in defaults when no config files exist.
     pub fn builtin_defaults() -> Self {
-        Self {
-            model: None,
-            base_url: None,
-            api_key_file: None,
-            api_key: None,
-            api_kind: None,
-            provider: None,
-            inline_think_tags: None,
-            trust: TrustConfig::default(),
-            hooks: HooksSection::default(),
-            skills: SkillsConfig::default(),
-            extensions: Vec::new(),
-            tool_exec_mode: None,
-            tool_exec_overrides: Default::default(),
-            max_replay_entries: None,
-            agent: AgentSection::default(),
-            session: SessionSection::default(),
-            experimental: ExperimentalConfig::default(),
-            sudo: crate::sudo::SudoConfig::default(),
+        Self::default()
+    }
+
+    /// The configured named endpoint, unless the migration marker keeps the
+    /// profile on the legacy connection settings.
+    pub fn named_model(&self) -> Option<&ModelRef> {
+        self.orchestrator.as_ref().filter(|o| !o.legacy_compat)
+            .and_then(|o| o.model.as_ref()).filter(|m| m.account().is_some())
+    }
+
+    pub fn routing_mode(&self) -> RoutingMode {
+        if self.workers.is_none() {
+            return RoutingMode::Fixed;
         }
+        self.orchestrator.as_ref().and_then(|o| o.routing).unwrap_or(RoutingMode::Orchestrator)
     }
 
     /// Effective global tool execution mode: the merged value, or
@@ -672,7 +746,8 @@ pub fn load_config_from(global_path: Option<&Path>, cwd: &Path) -> Result<Config
 
     if let Some(path) = global_path {
         if path.exists() {
-            merged = merge(merged, load_one(path)?);
+            merged = load_one(path)?;
+            check_account_placement(&merged, path, false)?;
         }
     }
 
@@ -682,7 +757,13 @@ pub fn load_config_from(global_path: Option<&Path>, cwd: &Path) -> Result<Config
     // default's model and endpoint win), so it only counts as a project
     // file when it is not nanopi's home config.
     if local_path.exists() && !is_home_config(&local_path) {
-        merged = merge(merged, load_one(&local_path)?);
+        let mut local = load_one(&local_path)?;
+        check_account_placement(&local, &local_path, true)?;
+        let project_pool = local.workers.take().and_then(|w| w.pool);
+        if let Some(workers) = &mut merged.workers {
+            workers.project_pool = project_pool;
+        }
+        merged = merge(merged, local);
     }
 
     // The validators name the active profile's file; when loading some
@@ -698,6 +779,22 @@ pub fn load_config_from(global_path: Option<&Path>, cwd: &Path) -> Result<Config
         })?;
 
     Ok(merged)
+}
+
+fn check_account_placement(cfg: &Config, path: &Path, project: bool) -> Result<(), ConfigError> {
+    let error = if cfg.misplaced_accounts {
+        Some("account definitions belong in the global accounts.toml, not config.toml")
+    } else if project && (cfg.orchestrator.is_some() || cfg.budget.is_some() || cfg.verify.is_some()
+        || cfg.workers.as_ref().is_some_and(|w| w.default.is_some() || w.fallback.is_some()
+            || w.fallback_cross_account.is_some() || w.overrides.is_some() || w.auto_worktree.is_some())) {
+        Some("project config may only restrict routing via [workers] pool")
+    } else {
+        None
+    };
+    match error {
+        None => Ok(()),
+        Some(e) => Err(ConfigError::Toml { path: path.to_owned(), source: toml::de::Error::custom(e) }),
+    }
 }
 
 /// A `[tool_exec_overrides]` key must name a real built-in tool.
@@ -887,6 +984,13 @@ fn merge(a: Config, b: Config) -> Config {
         // is an `Option`, so a project key wins when present (even when
         // equal to the default) and an absent one falls through to the
         // global value instead of discarding the whole section.
+        // Account and routing definitions are global-only. The loader
+        // attaches the project pool as an intersection before merging.
+        orchestrator: a.orchestrator,
+        workers: a.workers,
+        budget: a.budget,
+        verify: a.verify,
+        misplaced_accounts: false,
         agent: AgentSection::merge(a.agent, b.agent),
         // Same field-level merge as `[agent]`.
         session: SessionSection::merge(a.session, b.session),
@@ -1261,43 +1365,12 @@ command = "echo hi"
     fn merge_preserves_unset_fields() {
         let a = Config {
             model: Some("a-model".into()),
-            base_url: None,
             api_key_file: Some("/tmp/key".into()),
-            api_key: None,
-            api_kind: None,
-            provider: None,
-            inline_think_tags: None,
-            trust: TrustConfig::default(),
-            hooks: HooksSection::default(),
-            skills: SkillsConfig::default(),
-            extensions: Vec::new(),
-            tool_exec_mode: None,
-            tool_exec_overrides: Default::default(),
-            max_replay_entries: None,
-            agent: AgentSection::default(),
-            session: SessionSection::default(),
-            experimental: ExperimentalConfig::default(),
-            sudo: Default::default(),
+            ..Config::default()
         };
         let b = Config {
-            model: None,
             base_url: Some("https://b".into()),
-            api_key_file: None,
-            api_key: None,
-            api_kind: None,
-            provider: None,
-            inline_think_tags: None,
-            trust: TrustConfig::default(),
-            hooks: HooksSection::default(),
-            skills: SkillsConfig::default(),
-            extensions: Vec::new(),
-            tool_exec_mode: None,
-            tool_exec_overrides: Default::default(),
-            max_replay_entries: None,
-            agent: AgentSection::default(),
-            session: SessionSection::default(),
-            experimental: ExperimentalConfig::default(),
-            sudo: Default::default(),
+            ..Config::default()
         };
         let m = merge(a, b);
         assert_eq!(m.model.as_deref(), Some("a-model"));
@@ -1477,6 +1550,73 @@ command = "/bin/true"
             tmp.write(".nanopi/config.toml", p);
         }
         load_config(tmp.path()).expect("layers must load")
+    }
+
+    #[test]
+    fn orchestrator_sections_parse_and_project_pool_intersects_patterns() {
+        let cfg = load_layers(Some(r#"
+[orchestrator]
+model = "work/org/model"
+routing = "judge"
+judge_model = "personal/judge"
+thinking = "high"
+[workers]
+default = "work/org/model"
+pool = ["work/*", "personal/a"]
+fallback = ["personal/a", "work/org/model"]
+fallback_cross_account = false
+auto_worktree = true
+[workers.overrides]
+verifier = "personal/a"
+[budget]
+max_tokens_per_run = 100_000
+max_frontier_parallel = 2
+per_model_tokens = { "work/org/model" = 5_000 }
+[verify]
+command = "cargo test -q"
+"#), Some(r#"
+[workers]
+pool = ["work/org/model", "personal/*", "unlisted/x"]
+"#));
+        assert_eq!(cfg.routing_mode(), RoutingMode::Judge);
+        let o = cfg.orchestrator.unwrap();
+        assert_eq!(o.model.unwrap().model(), "org/model");
+        assert_eq!(o.judge_model.unwrap().model(), "judge");
+        assert_eq!(o.thinking.as_deref(), Some("high"));
+        let w = cfg.workers.unwrap();
+        assert_eq!(w.default.as_ref().unwrap().account(), Some("work"));
+        assert_eq!(w.fallback.as_ref().unwrap()[0].model(), "a");
+        assert_eq!(w.overrides.as_ref().unwrap()["verifier"].account(), Some("personal"));
+        assert!(!w.fallback_cross_account());
+        assert!(WorkersSection::default().fallback_cross_account());
+        assert_eq!(w.auto_worktree, Some(true));
+        assert!(w.allows_model("work", "org/model", "work"));
+        assert!(w.allows_model("personal", "a", "work"));
+        assert!(!w.allows_model("work", "other", "work"));
+        assert!(!w.allows_model("personal", "b", "work"));
+        assert!(!w.allows_model("unlisted", "x", "work"));
+        let b = cfg.budget.unwrap();
+        assert_eq!(b.max_tokens_per_run, Some(100_000));
+        assert_eq!(b.max_frontier_parallel, Some(2));
+        assert_eq!(b.per_model_tokens.unwrap()["work/org/model"], 5_000);
+        assert_eq!(cfg.verify.unwrap().command.as_deref(), Some("cargo test -q"));
+    }
+
+    #[test]
+    fn project_cannot_enable_workers_or_inject_routing_settings() {
+        let cfg = load_layers(Some("[orchestrator]\nrouting='judge'"), Some("[workers]\npool=['any/*']"));
+        assert!(cfg.workers.is_none());
+        assert_eq!(cfg.routing_mode(), RoutingMode::Fixed);
+        let cfg = load_layers(Some("[workers]"), Some("[workers]\npool=[]"));
+        assert_eq!(cfg.routing_mode(), RoutingMode::Orchestrator);
+        assert!(!cfg.workers.unwrap().allows_model("any", "model", "any"));
+        let tmp = TempDir::new();
+        for project in ["[accounts.injected]\nkey_env='OTHER_TOKEN'", "[workers]\nfallback=['other/m']", "[orchestrator]\nmodel='other/m'", "[verify]\ncommand='unexpected'", "[budget]\nmax_tokens_per_run=1"] {
+            let path = tmp.write(".nanopi/config.toml", project);
+            let e = load_config_from(None, tmp.path()).unwrap_err().to_string();
+            assert!(e.contains(&path.display().to_string()));
+            assert!(e.contains("global accounts.toml") || e.contains("only restrict"));
+        }
     }
 
     fn mode_of(c: &Config) -> ToolExecMode {

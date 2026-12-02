@@ -2,12 +2,14 @@
 //!
 //! `main.rs` is a thin shim that dispatches to `mode::*`. All real logic lives here.
 
+pub mod account;
 pub mod command;
 pub mod config;
 pub mod event;
 pub mod keys;
 pub mod mcp;
 pub mod memory;
+pub mod migration;
 pub mod paths;
 pub mod model_catalogue;
 pub mod models;

@@ -6,12 +6,12 @@ use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clap::Parser;
+use clap::{Parser, Subcommand};
 
+use nanopi::account::{AccountStore, StartupOverrides};
 use nanopi::config;
 use nanopi::mode::{print, tui};
 use nanopi::provider;
-use nanopi::vendor;
 use nanopi::wizard;
 
 /// Display name for an `ApiKind`, matching the strings accepted in
@@ -37,6 +37,9 @@ fn nanopi_version() -> &'static str {
 #[derive(Parser, Debug)]
 #[command(name = "nanopi", version = nanopi_version(), about = "minimal Pi port in Rust")]
 struct Args {
+    #[command(subcommand)]
+    command: Option<Command>,
+
     /// OpenAI-compatible API base URL. Falls back to OPENAI_BASE_URL
     /// env var, then to https://api.openai.com/v1.
     #[arg(long)]
@@ -209,6 +212,16 @@ struct Args {
     dream_home: Option<PathBuf>,
 }
 
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Import legacy global profiles into accounts.toml without changing their live settings.
+    Migrate {
+        /// Show planned imports without writing any files.
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
 /// `--foreground`: pick the background session, stop its worker at a
 /// turn boundary, and return its final state (the state file is
 /// consumed; the log stays).
@@ -348,6 +361,23 @@ fn parse_startup_args<T: Into<std::ffi::OsString>>(
 #[tokio::main]
 async fn main() -> ExitCode {
     let mut args = parse_startup_args(std::env::args_os()).unwrap_or_else(|err| err.exit());
+    if let Some(Command::Migrate { dry_run }) = args.command {
+        let Some(home) = nanopi::paths::nanopi_home() else {
+            eprintln!("error: cannot resolve ~/.nanopi");
+            return ExitCode::from(2);
+        };
+        let report = nanopi::migration::migrate_in(&home, dry_run);
+        if report.notes.is_empty() && report.errors.is_empty() {
+            println!("No legacy profiles to migrate.");
+        }
+        for note in report.notes {
+            println!("{note}");
+        }
+        for error in &report.errors {
+            eprintln!("nanopi: {error}");
+        }
+        return if report.errors.is_empty() { ExitCode::SUCCESS } else { ExitCode::from(1) };
+    }
     if let Some(action) = &args.dream_schedule {
         if let Some(home) = &args.dream_home {
             if !home.is_absolute() {
@@ -461,9 +491,8 @@ async fn main() -> ExitCode {
     // Pick the config profile before anything reads config (the wizard
     // included, so `nanopi --profile work init` configures `work`).
     if let Some(home) = nanopi::paths::nanopi_home() {
-        // Profiles used to be flat `profiles/<name>.toml` files; move
-        // them into their own folders before anything looks for them.
-        for note in nanopi::profile::migrate_flat_in(&home) {
+        let report = nanopi::migration::migrate_in(&home, false);
+        for note in report.notes.into_iter().chain(report.errors) {
             eprintln!("nanopi: {note}");
         }
         // `nanopi --profile NAME init` configures NAME, creating its
@@ -527,7 +556,8 @@ async fn main() -> ExitCode {
     // existing targeted error message so they know what to fix.
     let model_missing = args.model.is_none()
         && std::env::var("OPENAI_MODEL").is_err()
-        && cfg.model.is_none();
+        && cfg.model.is_none()
+        && cfg.orchestrator.as_ref().and_then(|o| o.model.as_ref()).is_none();
     let key_missing = args.api_key.is_none()
         && std::env::var("OPENAI_API_KEY").is_err()
         && cfg.api_key.is_none()
@@ -551,65 +581,40 @@ async fn main() -> ExitCode {
         };
     }
 
-    // Resolve model: flag > OPENAI_MODEL env > config.toml `model` > error.
-    let model = args
-        .model
-        .clone()
-        .or_else(|| std::env::var("OPENAI_MODEL").ok())
-        .or_else(|| cfg.model.clone());
-    let Some(model) = model else {
-        eprintln!("error: no --model / OPENAI_MODEL / model in ~/.nanopi/config.toml");
-        return ExitCode::from(2);
+    let env = |k: &str| std::env::var(k).ok();
+    let overrides = StartupOverrides {
+        model: args.model.clone().or_else(|| env("OPENAI_MODEL")),
+        base_url: args.base_url.clone().or_else(|| env("OPENAI_BASE_URL")),
+        api_key: args.api_key.clone().or_else(|| env("OPENAI_API_KEY")),
+        api_kind: args.api_kind.clone(),
     };
-
-    // Resolve base URL: flag > OPENAI_BASE_URL env > config.toml `base_url`
-    // > OpenAI default.
-    let base_url = args
-        .base_url
-        .clone()
-        .or_else(|| std::env::var("OPENAI_BASE_URL").ok())
-        .or_else(|| cfg.base_url.clone())
-        .unwrap_or_else(|| "https://api.openai.com/v1".to_string());
-
-    // Resolve API key: flag > OPENAI_API_KEY env > config.api_key (with
-    // warning) > config.api_key_file (read file) > error.
-    let api_key = match args.api_key.clone() {
-        Some(k) => k,
-        None => match std::env::var("OPENAI_API_KEY") {
-            Ok(v) => v,
-            Err(_) => match &cfg.api_key {
-                Some(k) => {
-                    eprintln!(
-                        "⚠ api_key is inline in config.toml — consider api_key_file \
-                         or OPENAI_API_KEY env var to avoid accidental commits"
-                    );
-                    k.clone()
-                }
-                None => match &cfg.api_key_file {
-                    Some(p) => {
-                        let path = expand_tilde(p);
-                        match std::fs::read_to_string(&path) {
-                            Ok(s) => s.trim().to_string(),
-                            Err(e) => {
-                                eprintln!(
-                                    "error: cannot read api_key_file {}: {e}",
-                                    path.display()
-                                );
-                                return ExitCode::from(2);
-                            }
-                        }
-                    }
-                    None => {
-                        eprintln!(
-                            "error: no --api-key / OPENAI_API_KEY / \
-                             api_key / api_key_file in config.toml"
-                        );
-                        return ExitCode::from(2);
-                    }
-                },
-            },
-        },
+    let store = match nanopi::paths::nanopi_home().as_deref().map(AccountStore::load_in) {
+        Some(Ok(store)) => store,
+        Some(Err(e)) if cfg.named_model().is_some() => {
+            eprintln!("error: {e}");
+            return ExitCode::from(2);
+        }
+        Some(Err(e)) => {
+            eprintln!("nanopi: {e}");
+            AccountStore::default()
+        }
+        None => AccountStore::default(),
     };
+    let ep = match store.resolve_profile(&nanopi::profile::current(), &cfg, env, overrides) {
+        Ok(ep) => ep,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    if ep.legacy_inline_key {
+        eprintln!("⚠ api_key is inline in config.toml — consider api_key_file or OPENAI_API_KEY env var to avoid accidental commits");
+    }
+    let startup_vendor = ep.vendor();
+    let model = ep.model;
+    let base_url = ep.base_url;
+    let api_key = ep.api_key;
+    let api_kind_raw = ep.api_kind.as_deref();
 
     let approve = if args.approve {
         Some(true)
@@ -653,7 +658,6 @@ async fn main() -> ExitCode {
     // Resolve wire-protocol kind: CLI --api-kind overrides config's
     // api_kind. `None` = the user didn't say, so the vendor sniff gets
     // to decide (see provider::build).
-    let api_kind_raw = args.api_kind.as_deref().or(cfg.api_kind.as_deref());
     let api_kind = provider::ApiKind::from_config_opt(api_kind_raw);
     if let Some(raw) = api_kind_raw {
         if api_kind.is_none() && !raw.trim().is_empty() {
@@ -668,7 +672,6 @@ async fn main() -> ExitCode {
     // way provider::build resolves it. Announcing the configured kind
     // instead used to print `/v1/messages` while the vendor sniff
     // quietly rerouted the request to `/chat/completions`.
-    let startup_vendor = vendor::pick_vendor(cfg.provider.as_deref(), Some(&base_url), &model);
     let effective_kind =
         provider::effective_kind(api_kind, Some(startup_vendor.as_ref()), &base_url);
     if matches!(effective_kind, provider::ApiKind::Anthropic) {
@@ -799,7 +802,7 @@ async fn main() -> ExitCode {
         };
         let print_fut = print::run_print_mode(
             api_kind,
-            cfg.provider.clone(),
+            ep.provider.clone(),
             &base_url,
             &model,
             &api_key,
@@ -857,7 +860,7 @@ async fn main() -> ExitCode {
         }
         tui::run_tui_mode(
             api_kind,
-            cfg.provider.clone(),
+            ep.provider.clone(),
             &base_url,
             &model,
             &api_key,
@@ -908,12 +911,6 @@ fn is_init_subcommand(args: &Args) -> bool {
         && args.api_key.is_none()
         && args.system_prompt.is_none()
         && args.append_system_prompt.is_empty()
-}
-
-/// Expand a leading `~` / `$HOME` in a config-supplied path. Thin
-/// wrapper over [`nanopi::paths::expand_home`], which takes a `&str`.
-fn expand_tilde(p: &std::path::Path) -> PathBuf {
-    nanopi::paths::expand_home(&p.to_string_lossy())
 }
 
 #[cfg(test)]

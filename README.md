@@ -275,8 +275,8 @@ switch between them without restarting. Everything that belongs to a profile
 ~/.nanopi/active_profile              the profile chosen with /profile use (absent = default)
 ```
 
-Profiles written as flat files by an earlier build (`profiles/<name>.toml`) are
-moved into their folder (`profiles/<name>/config.toml`) on the next start.
+Profiles written as flat files by an earlier build (`profiles/<name>.toml`)
+still work in place. If both layouts exist for one name, the folder wins.
 
 Nothing changes if you never create a profile: `default` *is*
 `~/.nanopi/config.toml`, and there is no `profiles/` directory or
@@ -321,6 +321,32 @@ sessions, skills, trust decisions and `mcp.json` are shared. At startup CLI
 flags and `OPENAI_*` env vars still override the profile, as they always have;
 on a `/profile use` the profile wins and those env vars only fill keys the
 profile leaves out. Names may use `A-Z a-z 0-9 - _` (up to 64 characters).
+
+### Accounts
+
+Define reusable provider accounts in `~/.nanopi/accounts.toml` (see
+[`accounts.toml.example`](accounts.toml.example)). Each account keeps its URL,
+protocol and credential source together: a private key file under `accounts/`,
+an environment variable, macOS Keychain, or an inline key for a local endpoint.
+Opt into a named account by setting `[orchestrator] model = "account/model"`
+in a global profile. Project configs cannot define accounts or change that
+selection. Startup flags and `OPENAI_*` variables still override the endpoint;
+a change to a named account's URL requires an override key, so the account's
+credential cannot silently be sent to a different URL.
+
+Startup imports eligible legacy profiles automatically. Run `nanopi migrate
+--dry-run` to preview or `nanopi migrate` to import without starting a session.
+Migration backs up rewritten files as `.bak`, copies key files without moving
+them, and keeps the top-level settings authoritative (including legacy env and
+project overrides and key rotation). Imports take a snapshot of account
+settings and credentials. To adopt the imported account as the live endpoint,
+remove `legacy_compat = true` from the generated `[orchestrator]` section.
+Profiles without a stored credential or with a cwd-relative credential path
+continue to work through the legacy settings without being imported.
+
+`[workers]`, `[budget]`, `[verify]` and the routing options are parsed for
+future releases. Worker selection still behaves as before. Projects may only
+narrow a configured worker pool using `[workers] pool`.
 
 ## Model catalogue (`~/.nanopi/models.json`)
 

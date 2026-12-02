@@ -1,6 +1,7 @@
 //! Named config profiles.
 //!
-//! A profile is a complete, independent global config file. The layout
+//! A profile is an independent global config file, optionally referencing
+//! a provider account in `accounts.toml`. The layout
 //! under the nanopi home (`~/.nanopi`, or `$NANOPI_HOME`):
 //!
 //! ```text
@@ -10,11 +11,12 @@
 //! profiles/work/api_key        work's key file (written by the profile wizard)
 //! profiles/local/config.toml   profile "local"
 //! active_profile               name of the profile to use at startup (optional)
+//! accounts.toml                shared provider accounts (optional)
 //! ```
 //!
-//! Each profile is a folder so everything belonging to it (key file,
-//! wizard draft) lives next to its config. A folder without a
-//! `config.toml` (a wizard that was cancelled) is not a profile yet.
+//! New named profiles have their own folder so legacy wizard files live
+//! next to their config. Legacy `profiles/<name>.toml` also works in place
+//! when there is no nested config.
 //!
 //! The active profile only decides which file plays the role of the
 //! GLOBAL config. Everything else is unchanged: the project-local
@@ -76,7 +78,12 @@ pub fn dir_in(home: &Path, name: &str) -> PathBuf {
 
 /// The config file backing `name`. `default` is the legacy file.
 pub fn config_path_in(home: &Path, name: &str) -> PathBuf {
-    dir_in(home, name).join("config.toml")
+    let nested = dir_in(home, name).join("config.toml");
+    if name != DEFAULT && validate_name(name).is_ok() && !nested.exists() {
+        let flat = profiles_dir(home).join(format!("{name}.toml"));
+        if flat.is_file() { return flat; }
+    }
+    nested
 }
 
 /// `default` always exists (a missing `config.toml` just means built-in
@@ -86,19 +93,25 @@ pub fn exists_in(home: &Path, name: &str) -> bool {
     name == DEFAULT || (validate_name(name).is_ok() && config_path_in(home, name).is_file())
 }
 
-/// Every profile: `default` first, then the rest sorted. Only folders
-/// in `profiles/` with a valid name and a `config.toml` count.
+/// Every profile: `default` first, then valid names sorted once each.
+/// Both nested and legacy flat configs count.
 pub fn list_in(home: &Path) -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_dir(profiles_dir(home))
         .into_iter()
         .flatten()
         .flatten()
         .filter_map(|e| {
-            let name = e.file_name().to_str()?.to_string();
-            (name != DEFAULT && exists_in(home, &name)).then_some(name)
+            let path = e.path();
+            let name = if path.is_file() && path.extension().is_some_and(|ext| ext == "toml") {
+                path.file_stem()?.to_str()?
+            } else {
+                path.file_name()?.to_str()?
+            };
+            (name != DEFAULT && exists_in(home, name)).then(|| name.to_owned())
         })
         .collect();
     names.sort();
+    names.dedup();
     names.insert(0, DEFAULT.to_string());
     names
 }
@@ -129,7 +142,7 @@ pub fn prepare_dir_in(home: &Path, name: &str) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
-fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+pub(crate) fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     let mut b = std::fs::DirBuilder::new();
     b.recursive(true);
     #[cfg(unix)]
@@ -160,6 +173,8 @@ pub fn create_in(home: &Path, name: &str, copy_from: Option<&Path>) -> Result<Pa
 /// file per profile (`profiles/<name>.toml`), into their own folder
 /// (`profiles/<name>/config.toml`). Returns one line per file moved.
 /// A file whose folder already has a config is left alone and reported.
+/// This older API is not used at startup: flat profiles are now first-class
+/// inputs to the account migration (which backs up files before rewriting).
 pub fn migrate_flat_in(home: &Path) -> Vec<String> {
     let mut notes = Vec::new();
     let Ok(rd) = std::fs::read_dir(profiles_dir(home)) else {
@@ -176,7 +191,7 @@ pub fn migrate_flat_in(home: &Path) -> Vec<String> {
         .collect();
     flat.sort();
     for (name, old) in flat {
-        let new = config_path_in(home, &name);
+        let new = dir_in(home, &name).join("config.toml");
         if new.exists() {
             notes.push(format!(
                 "profile `{name}`: {} not moved, {} already exists",
@@ -344,58 +359,26 @@ pub fn switch(name: &str) -> Result<PathBuf, String> {
     Ok(config_path_in(&h, name))
 }
 
-/// The connection settings a profile resolves to when switched to at
-/// runtime.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Endpoint {
-    pub model: String,
-    pub base_url: String,
-    pub api_key: String,
-    pub api_kind: Option<String>,
-    pub provider: Option<String>,
-    pub inline_think_tags: Option<bool>,
+pub use crate::account::ResolvedEndpoint as Endpoint;
+
+/// Profile-first endpoint resolution for switches. Environment variables are
+/// fallbacks for legacy profiles, not startup overrides.
+pub fn resolve_endpoint(cfg: &Config, env: impl Fn(&str) -> Option<String>) -> Result<Endpoint, String> {
+    let home = home();
+    let name = current();
+    if cfg.named_model().is_some() {
+        let home = home.as_deref().ok_or("cannot resolve ~/.nanopi")?;
+        return resolve_endpoint_in(home, &name, cfg, env);
+    }
+    crate::account::AccountStore::default().resolve_profile(&name, cfg, env, Default::default())
 }
 
-/// Resolve a loaded config into the connection settings to switch to.
-///
-/// Unlike startup (flag > env > config), the PROFILE wins here and the
-/// `OPENAI_*` env vars are only a fallback for keys the profile leaves
-/// out: the user just asked for this profile by name, and an env var
-/// set in the shell must not silently cancel the switch. CLI flags from
-/// the original launch are not re-applied for the same reason.
-pub fn resolve_endpoint(
-    cfg: &Config,
-    env: impl Fn(&str) -> Option<String>,
-) -> Result<Endpoint, String> {
-    let model = cfg
-        .model
-        .clone()
-        .or_else(|| env("OPENAI_MODEL"))
-        .ok_or("the profile sets no `model` (and OPENAI_MODEL is unset)")?;
-    let base_url = cfg
-        .base_url
-        .clone()
-        .or_else(|| env("OPENAI_BASE_URL"))
-        .unwrap_or_else(|| "https://api.openai.com/v1".to_string());
-    let api_key = match (&cfg.api_key, &cfg.api_key_file) {
-        (Some(k), _) => k.clone(),
-        (None, Some(p)) => {
-            let path = crate::paths::expand_home(&p.to_string_lossy());
-            std::fs::read_to_string(&path)
-                .map(|s| s.trim().to_string())
-                .map_err(|e| format!("cannot read api_key_file {}: {e}", path.display()))?
-        }
-        (None, None) => env("OPENAI_API_KEY")
-            .ok_or("the profile sets no `api_key` / `api_key_file` (and OPENAI_API_KEY is unset)")?,
-    };
-    Ok(Endpoint {
-        model,
-        base_url,
-        api_key,
-        api_kind: cfg.api_kind.clone(),
-        provider: cfg.provider.clone(),
-        inline_think_tags: cfg.inline_think_tags,
-    })
+/// Same resolution, with explicit roots for callers switching or pinning
+/// a profile before making it current.
+pub fn resolve_endpoint_in(home: &Path, name: &str, cfg: &Config, env: impl Fn(&str) -> Option<String>) -> Result<Endpoint, String> {
+    let named = cfg.named_model().is_some();
+    let store = if named { crate::account::AccountStore::load_in(home)? } else { Default::default() };
+    store.resolve_profile(name, cfg, env, Default::default())
 }
 
 #[cfg(test)]
@@ -510,6 +493,20 @@ mod tests {
         assert!(!profiles_dir(h).join("office.toml").exists());
         assert!(profiles_dir(h).join("both.toml").exists());
         assert!(migrate_flat_in(h).iter().all(|n| n.contains("`both`")), "idempotent");
+    }
+
+    #[test]
+    fn flat_profiles_work_even_without_migration() {
+        let home = tempfile::tempdir().unwrap();
+        let h = home.path();
+        std::fs::create_dir_all(profiles_dir(h)).unwrap();
+        let flat = profiles_dir(h).join("office.toml");
+        std::fs::write(&flat, "model = \"office-m\"\n").unwrap();
+        assert_eq!(list_in(h), vec!["default", "office"]);
+        assert_eq!(resolve_startup(h, Some("office"), None).unwrap().0, "office");
+        assert_eq!(config_path_in(h, "office"), flat);
+        let c = load_config_from(Some(&flat), h).unwrap();
+        assert_eq!(c.model.as_deref(), Some("office-m"));
     }
 
     #[test]

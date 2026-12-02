@@ -93,7 +93,7 @@ fn connection(home: &Path, profile: &str) -> Result<crate::profile::Endpoint> {
             "scheduled Dream requires an absolute or ~/ credential file path"
         );
     }
-    let ep = crate::profile::resolve_endpoint(&cfg, |_| None).map_err(anyhow::Error::msg)?;
+    let ep = crate::profile::resolve_endpoint_in(home, profile, &cfg, |_| None).map_err(anyhow::Error::msg)?;
     ensure!(
         !ep.api_key.trim().is_empty(),
         "empty credential in pinned profile"
