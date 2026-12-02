@@ -238,6 +238,10 @@ pub struct WorkersSection {
     pub fallback_cross_account: Option<bool>,
     pub overrides: Option<BTreeMap<String, ModelRef>>,
     pub auto_worktree: Option<bool>,
+    /// Minutes a finished worktree waits for a dirty main tree to become
+    /// clean before it stays `pending` for `/agents merge` (default 10;
+    /// 0 = do not wait).
+    pub merge_wait_minutes: Option<u64>,
     /// Separate intersection predicate, preserving permissions when either
     /// layer uses account/*. Never authorize directly from `pool` alone.
     #[serde(skip)]
@@ -271,6 +275,8 @@ pub struct BudgetSection {
 #[serde(default)]
 pub struct VerifySection {
     pub command: Option<String>,
+    /// Upper bound for one verify run, in seconds (default 600).
+    pub timeout_secs: Option<u64>,
 }
 
 /// Value of `[experimental] orchestrator` when the key is absent
@@ -798,7 +804,8 @@ fn check_account_placement(cfg: &Config, path: &Path, project: bool) -> Result<(
         Some("account definitions belong in the global accounts.toml, not config.toml")
     } else if project && (cfg.orchestrator.is_some() || cfg.budget.is_some() || cfg.verify.is_some()
         || cfg.workers.as_ref().is_some_and(|w| w.default.is_some() || w.fallback.is_some()
-            || w.fallback_cross_account.is_some() || w.overrides.is_some() || w.auto_worktree.is_some())) {
+            || w.fallback_cross_account.is_some() || w.overrides.is_some() || w.auto_worktree.is_some()
+            || w.merge_wait_minutes.is_some())) {
         Some("project config may only restrict routing via [workers] pool")
     } else {
         None

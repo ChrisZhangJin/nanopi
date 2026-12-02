@@ -56,6 +56,28 @@ pub struct ChildLaunchSpec {
     pub account_limits: BTreeMap<String, usize>,
     pub budget: crate::config::BudgetSection,
     pub profile: Option<String>,
+    /// M5: worktree merge settings (`[verify]`, `[workers]`).
+    pub merge: MergePolicy,
+}
+
+/// M5: how isolated worktrees are verified and merged.
+#[derive(Debug, Clone, Default)]
+pub struct MergePolicy {
+    /// `[verify] command`, run in each worktree before its merge and once
+    /// on the main tree after a batch that merged something.
+    pub verify: Option<String>,
+    pub verify_timeout: Option<Duration>,
+    /// How long a `pending` worktree keeps retrying in the background
+    /// (`[workers] merge_wait_minutes`). Zero: no waiter.
+    pub wait: Duration,
+    /// `[workers] auto_worktree`: isolate parallel write batches.
+    pub auto_worktree: bool,
+}
+
+impl MergePolicy {
+    pub fn options(&self) -> crate::worktree::MergeOptions {
+        crate::worktree::MergeOptions { verify: self.verify.clone(), verify_timeout: self.verify_timeout }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -79,6 +101,14 @@ impl ChildLaunchSpec {
         self.account_key_envs = store.accounts().values().filter_map(|a| a.key_env.clone()).collect();
         self.account_limits = store.accounts().iter().filter_map(|(id, a)| Some((id.clone(), a.max_concurrency?))).collect();
         self.budget = cfg.budget.clone().unwrap_or_default();
+        let workers = cfg.workers.clone().unwrap_or_default();
+        let verify = cfg.verify.clone().unwrap_or_default();
+        self.merge = MergePolicy {
+            verify: verify.command.filter(|c| !c.trim().is_empty()),
+            verify_timeout: verify.timeout_secs.map(Duration::from_secs),
+            wait: Duration::from_secs(60 * workers.merge_wait_minutes.unwrap_or(10)),
+            auto_worktree: workers.auto_worktree.unwrap_or(false),
+        };
         self.routing = WorkerRouting::new(home, store, cfg, &parent).map(Arc::new);
         self.parent = Some(parent);
     }
@@ -211,6 +241,9 @@ struct AgentItem {
     /// ISO-01: opt-in `"worktree"` isolation. Validated in [`parse_item`]
     /// so an invalid value is an in-band error before anything spawns.
     isolation: Option<String>,
+    /// M5: declared write scope (path globs). Advisory: shown to the
+    /// agent and checked pairwise for overlap in parallel batches.
+    scope: Vec<String>,
 }
 
 /// Decide which mode the arguments select, enforcing exactly-one-of
@@ -279,6 +312,20 @@ fn parse_item(it: &Value, prefix: &str) -> Result<AgentItem, String> {
             ));
         }
     }
+    let scope = match it.get("scope") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(arr)) => {
+            let mut v = Vec::with_capacity(arr.len());
+            for x in arr {
+                match x.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(s) => v.push(s.to_string()),
+                    None => return Err(format!("`{}` must be an array of non-empty strings", errkey(prefix, "scope"))),
+                }
+            }
+            v
+        }
+        Some(_) => return Err(format!("`{}` must be an array of strings", errkey(prefix, "scope"))),
+    };
     let tools = match it.get("tools") {
         None | Some(Value::Null) => None,
         Some(Value::Array(arr)) => {
@@ -320,6 +367,7 @@ fn parse_item(it: &Value, prefix: &str) -> Result<AgentItem, String> {
         description,
         name,
         isolation,
+        scope,
     })
 }
 
@@ -1014,10 +1062,14 @@ fn resolve_agent(
 /// child, so dropping the batch kills every in-flight process group.
 async fn run_parallel(
     l: &Launcher,
-    items: Vec<AgentItem>,
+    mut items: Vec<AgentItem>,
     scope: AgentScope,
     base_cwd: &Path,
 ) -> ToolOutput {
+    let mut notes = scope_overlap_warnings(&items);
+    if let Some(n) = apply_auto_worktree(&l.spec.merge, &mut items, base_cwd) {
+        notes.push(n);
+    }
     let futs = items.into_iter().map(|item| {
         let run_cwd = resolve_cwd(base_cwd, item.cwd.as_deref());
         async move {
@@ -1031,7 +1083,103 @@ async fn run_parallel(
         }
     });
     let results: Vec<(String, ToolOutput)> = join_all(futs).await;
-    format_parallel(&results)
+    if let Some(v) = batch_verify(&l.spec.merge, base_cwd, results.iter().map(|(_, o)| o)).await {
+        notes.push(v);
+    }
+    let mut out = format_parallel(&results);
+    if !notes.is_empty() {
+        out.content = format!("{}\n\n{}", notes.join("\n"), out.content);
+    }
+    out
+}
+
+/// Literal part of a scope glob up to its first wildcard, and whether
+/// it has one.
+fn glob_prefix(g: &str) -> (&str, bool) {
+    let g = g.trim_start_matches("./");
+    match g.find(['*', '?', '[', '{']) {
+        Some(i) => (&g[..i], true),
+        None => (g.trim_end_matches('/'), false),
+    }
+}
+
+/// Conservative overlap test for two scope globs. A glob with a wildcard
+/// may match any path starting with its literal prefix; one without is a
+/// file or a directory. False positives are acceptable: the result is
+/// only a soft warning.
+fn scopes_overlap(a: &str, b: &str) -> bool {
+    let ((pa, wa), (pb, wb)) = (glob_prefix(a), glob_prefix(b));
+    let under = |path: &str, dir: &str| path == dir || path.starts_with(&format!("{dir}/"));
+    match (wa, wb) {
+        (true, true) => pa.starts_with(pb) || pb.starts_with(pa),
+        (true, false) => pb.starts_with(pa) || under(pa, pb),
+        (false, true) => pa.starts_with(pb) || under(pb, pa),
+        (false, false) => under(pa, pb) || under(pb, pa),
+    }
+}
+
+/// M5: pairwise check of the declared `scope`s of a parallel batch.
+fn scope_overlap_warnings(items: &[AgentItem]) -> Vec<String> {
+    let label = |i: usize| items[i].name.clone().or_else(|| items[i].description.clone()).unwrap_or_else(|| format!("tasks[{i}]"));
+    let mut out = Vec::new();
+    for i in 0..items.len() {
+        for j in i + 1..items.len() {
+            let hit = items[i].scope.iter().find_map(|a| {
+                items[j].scope.iter().find(|b| scopes_overlap(a, b)).map(|b| (a, b))
+            });
+            if let Some((a, b)) = hit {
+                out.push(format!(
+                    "Warning: scope overlap between {} (`{a}`) and {} (`{b}`): parallel edits there may conflict at merge; \
+                     consider a chain (interface first) or one task",
+                    label(i), label(j)
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// Tools that can change files: no explicit list means the default set.
+fn writes_files(item: &AgentItem) -> bool {
+    item.tools.as_ref().is_none_or(|t| t.iter().any(|t| matches!(t.as_str(), "write" | "edit" | "bash")))
+}
+
+/// M5 `[workers] auto_worktree`: give every write-capable task of a
+/// parallel batch (two or more of them) its own worktree when the batch
+/// runs in a git repo. Returns a note when it changed anything.
+fn apply_auto_worktree(policy: &MergePolicy, items: &mut [AgentItem], base_cwd: &Path) -> Option<String> {
+    if !policy.auto_worktree || items.iter().filter(|i| writes_files(i)).count() < 2 {
+        return None;
+    }
+    let mut n = 0;
+    for item in items.iter_mut().filter(|i| i.isolation.is_none() && writes_files(i)) {
+        if crate::worktree::detect(&resolve_cwd(base_cwd, item.cwd.as_deref())).is_some() {
+            item.isolation = Some("worktree".into());
+            n += 1;
+        }
+    }
+    (n > 0).then(|| format!("auto_worktree: isolated {n} parallel write task(s) in their own worktrees"))
+}
+
+/// M5: after a batch that merged at least one worktree, run `[verify]`
+/// once on the main tree (integration check), under the merge queue so
+/// no merge lands mid-run. `None` when there is nothing to report.
+async fn batch_verify<'a>(policy: &MergePolicy, base_cwd: &Path, outs: impl Iterator<Item = &'a ToolOutput>) -> Option<String> {
+    let cmd = policy.verify.clone()?;
+    let merged = outs.filter(|o| o.metadata.as_ref().is_some_and(|m| m["worktree_outcome"] == "merged")).count();
+    if merged == 0 {
+        return None;
+    }
+    let root = crate::worktree::detect(base_cwd)?;
+    let timeout = policy.options().verify_timeout.unwrap_or(Duration::from_secs(600));
+    let v = tokio::task::spawn_blocking(move || {
+        crate::worktree::with_merge_lock(&root, || crate::worktree::run_verify(&cmd, &root, timeout))
+    }).await.ok()?;
+    Some(if v.ok {
+        format!("integration verify on main tree after {merged} merge(s): passed ({})", v.detail)
+    } else {
+        format!("integration verify on main tree after {merged} merge(s): FAILED — {}", v.detail)
+    })
 }
 
 /// Run a `chain`: steps in order, each seeing the prior step's output
@@ -1248,6 +1396,7 @@ struct StateGuard<'a> {
     /// ISO-02: carried so a dropped (stopped) dispatch still finishes
     /// its worktree — partial work must never be silently lost.
     worktree: Option<crate::worktree::Worktree>,
+    merge: MergePolicy,
 }
 
 impl Drop for StateGuard<'_> {
@@ -1257,6 +1406,7 @@ impl Drop for StateGuard<'_> {
             if let Some(wt) = self.worktree.take() {
                 let dir = self.dir.clone();
                 let id = self.id.clone();
+                let merge = self.merge.clone();
                 // WR-01: this `drop` runs synchronously on whatever tokio
                 // worker thread is polling the cancelled/dropped future
                 // (it is a plain `Drop::drop`, which cannot `.await`).
@@ -1276,14 +1426,14 @@ impl Drop for StateGuard<'_> {
                 // drop having finished by the time it returns).
                 if let Ok(handle) = tokio::runtime::Handle::try_current() {
                     handle.spawn_blocking(move || {
-                        finish_worktree_and_record(&dir, &id, &wt);
+                        finish_worktree_and_record(&dir, &id, &wt, &merge);
                     });
                 } else {
                     // No runtime available (e.g. dropped outside any
                     // tokio context, such as a plain unit test) — fall
                     // back to the old synchronous behavior rather than
                     // silently losing the worktree.
-                    finish_worktree_and_record(&dir, &id, &wt);
+                    finish_worktree_and_record(&dir, &id, &wt, &merge);
                 }
             }
             self.reg.set_state(&self.id, AgentState::Stopped);
@@ -1291,15 +1441,24 @@ impl Drop for StateGuard<'_> {
     }
 }
 
-/// ISO-02: run `worktree::finish` (D-09..D-11), append its outcome line
-/// to `report.md`, and record `worktree_outcome:` in `brief.md`'s front
-/// matter. Blocking (shells out to `git`); every caller — the normal
-/// `run_body` exit path and `StateGuard::drop`'s cancelled-dispatch path
-/// alike (WR-01) — runs this via `spawn_blocking` so it never blocks a
-/// tokio worker thread directly.
-fn finish_worktree_and_record(dir: &Path, id: &str, wt: &crate::worktree::Worktree) {
-    let outcome = crate::worktree::finish(wt, id);
-    let line = wt.report_line(&outcome);
+/// ISO-02: run `worktree::finish_with` (D-09..D-11, M5), append its
+/// outcome line to `report.md`, and record `worktree_outcome:` in
+/// `brief.md`'s front matter. A `pending` outcome (dirty main tree) gets a
+/// background waiter that retries until `policy.wait` runs out. Blocking
+/// (shells out to `git` and the verify command); every caller runs this
+/// via `spawn_blocking` so it never blocks a tokio worker thread.
+fn finish_worktree_and_record(dir: &Path, id: &str, wt: &crate::worktree::Worktree, policy: &MergePolicy) -> crate::worktree::WorktreeOutcome {
+    let outcome = crate::worktree::finish_with(wt, id, &policy.options());
+    record_worktree_outcome(dir, wt, &outcome);
+    if matches!(outcome, crate::worktree::WorktreeOutcome::Pending { .. }) && !policy.wait.is_zero() {
+        spawn_pending_waiter(dir.to_path_buf(), id.to_string(), wt.clone(), policy.clone());
+    }
+    outcome
+}
+
+/// Append the outcome line to `report.md` and set `worktree_outcome:`.
+fn record_worktree_outcome(dir: &Path, wt: &crate::worktree::Worktree, outcome: &crate::worktree::WorktreeOutcome) {
+    let line = wt.report_line(outcome);
     let report_path = dir.join("report.md");
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .append(true)
@@ -1309,20 +1468,148 @@ fn finish_worktree_and_record(dir: &Path, id: &str, wt: &crate::worktree::Worktr
         use std::io::Write as _;
         let _ = writeln!(f, "\n{line}");
     }
-    let outcome_key = match &outcome {
-        crate::worktree::WorktreeOutcome::Removed => "removed",
-        crate::worktree::WorktreeOutcome::Merged { .. } => "merged",
-        crate::worktree::WorktreeOutcome::Conflict { .. } => "conflict",
-        crate::worktree::WorktreeOutcome::Error(_) => "error",
-    };
     let brief_path = dir.join("brief.md");
     if let Ok(content) = std::fs::read_to_string(&brief_path) {
         if let Some(updated) =
-            crate::agent::brief::upsert_front_matter_field(&content, "worktree_outcome", outcome_key)
+            crate::agent::brief::upsert_front_matter_field(&content, "worktree_outcome", outcome.key())
         {
             let _ = write_private(&brief_path, &updated);
         }
     }
+}
+
+fn recorded_worktree_outcome(dir: &Path) -> Option<String> {
+    let brief = std::fs::read_to_string(dir.join("brief.md")).ok()?;
+    crate::agent::brief::front_matter_get(&brief, "worktree_outcome")
+}
+
+/// How often a pending worktree retries its merge.
+const PENDING_POLL: Duration = Duration::from_secs(15);
+
+/// Retry a pending merge until it lands, stops being pending (e.g. the
+/// user ran `/agents merge`), or the wait window closes. The final
+/// outcome, if it changed, is recorded and sent to the orchestrator.
+fn spawn_pending_waiter(dir: PathBuf, id: String, wt: crate::worktree::Worktree, policy: MergePolicy) {
+    let _ = std::thread::Builder::new().name(format!("nanopi-merge-{id}")).spawn(move || {
+        let deadline = std::time::Instant::now() + policy.wait;
+        let still_pending = || recorded_worktree_outcome(&dir).as_deref() == Some("pending");
+        let out = crate::worktree::wait_pending(&wt, &id, &policy.options(), deadline, PENDING_POLL, still_pending);
+        let Some(out) = out else { return };
+        if !matches!(out, crate::worktree::WorktreeOutcome::Pending { .. }) {
+            record_worktree_outcome(&dir, &wt, &out);
+        }
+        let line = match &out {
+            crate::worktree::WorktreeOutcome::Pending { .. } => format!(
+                "worktree: {} still pending after {} min (main tree not clean); run `/agents merge {id}` when ready",
+                wt.branch, policy.wait.as_secs() / 60
+            ),
+            other => wt.report_line(other),
+        };
+        if let Some(reg) = agent_registry::global() {
+            reg.push_entry(format!("[agent {id} worktree] {line}"));
+        }
+    });
+}
+
+/// The agent's worktree, rebuilt from its brief, plus its recorded outcome.
+fn agent_worktree(reg: &AgentRegistry, id: &str) -> Result<(PathBuf, crate::worktree::Worktree, String), String> {
+    let entry = reg.snapshot().into_iter().find(|e| e.id == id)
+        .ok_or_else(|| format!("no agent {id} in this run"))?;
+    if !entry.state.is_terminal() {
+        return Err(format!("agent {id} is still running; its worktree is merged when it finishes"));
+    }
+    let brief = std::fs::read_to_string(entry.dir.join("brief.md")).map_err(|e| format!("cannot read brief of {id}: {e}"))?;
+    let get = |k| crate::agent::brief::front_matter_get(&brief, k);
+    let (Some(path), Some(branch)) = (get("worktree"), get("branch")) else {
+        return Err(format!("agent {id} did not run in a worktree"));
+    };
+    let wt = crate::worktree::from_front_matter(&path, &branch)?;
+    Ok((entry.dir, wt, get("worktree_outcome").unwrap_or_default()))
+}
+
+/// `/agents merge <id>`: put a kept worktree (pending, verify_failed,
+/// conflict fixed by hand or by `/agents resolve`) back through the merge
+/// queue now. Blocking: git plus the verify command.
+pub(crate) fn merge_agent_now(reg: &AgentRegistry, id: &str) -> Result<String, String> {
+    let (dir, wt) = check_mergeable(reg, id)?;
+    let policy = installed_launch_spec().map(|s| s.merge).unwrap_or_default();
+    let out = crate::worktree::retry(&wt, id, &policy.options());
+    record_worktree_outcome(&dir, &wt, &out);
+    Ok(wt.report_line(&out))
+}
+
+/// The kept worktree of `id`, if it is in a state `/agents merge` can retry.
+pub(crate) fn check_mergeable(reg: &AgentRegistry, id: &str) -> Result<(PathBuf, crate::worktree::Worktree), String> {
+    let (dir, wt, outcome) = agent_worktree(reg, id)?;
+    if !matches!(outcome.as_str(), "pending" | "verify_failed" | "conflict") {
+        return Err(format!("its worktree is {}; nothing to merge", if outcome.is_empty() { "not finished" } else { &outcome }));
+    }
+    Ok((dir, wt))
+}
+
+/// Brief for the user-triggered conflict-fix agent (`/agents resolve`).
+fn resolve_brief(wt: &crate::worktree::Worktree, main: &str, detail: &str, verify: Option<&str>) -> String {
+    let verify_line = verify.map_or_else(String::new, |c| format!("\n4. Run `{c}` in the worktree and fix what fails."));
+    format!(
+        "Resolve the merge conflict between branch `{branch}` and the main branch `{main}`.\n\n\
+         Your working directory is the git worktree {path} (branch `{branch}`). Work ONLY there: never edit, \
+         checkout, merge or commit in the main tree {root}.\n\n\
+         Last merge/verify failure:\n```\n{detail}\n```\n\n\
+         Steps:\n1. `git merge {main}` inside the worktree.\n2. Resolve every conflict, keeping the intent of both sides \
+         (read both versions; do not just pick one).\n3. Commit the merge (`git commit --no-edit`).{verify_line}\n\n\
+         When done, nanopi merges the branch into the main tree through its merge queue. Report what conflicted and how you resolved it.",
+        branch = wt.branch, path = wt.path.display(), root = wt.repo_root.display(),
+    )
+}
+
+/// `/agents resolve <id>`: dispatch a conflict-fix agent in the kept
+/// worktree (never automatic), then put the branch back through the merge
+/// queue. Must be called inside a tokio runtime.
+pub(crate) fn resolve_agent_conflict(reg: &Arc<AgentRegistry>, id: &str) -> Result<String, String> {
+    let (dir, wt, outcome) = agent_worktree(reg, id)?;
+    if !matches!(outcome.as_str(), "conflict" | "verify_failed") {
+        return Err(format!("agent {id}'s worktree is {}; only a conflict or failed verify needs resolving", if outcome.is_empty() { "not finished" } else { &outcome }));
+    }
+    if !wt.path.exists() {
+        return Err(format!("worktree {} no longer exists", wt.path.display()));
+    }
+    let handle = tokio::runtime::Handle::try_current().map_err(|_| "no async runtime to run the resolver".to_string())?;
+    let report = std::fs::read_to_string(dir.join("report.md")).unwrap_or_default();
+    let detail = report.lines().rev().find(|l| l.starts_with("worktree: ")).unwrap_or("(no detail recorded)").to_string();
+    let main = crate::worktree::current_branch(&wt.repo_root).unwrap_or_else(|| "HEAD".into());
+    let l = Launcher {
+        registry: Arc::clone(reg),
+        spec: installed_launch_spec().unwrap_or_default(),
+        program: ChildProgram::default(),
+    };
+    let task = resolve_brief(&wt, &main, &detail, l.spec.merge.verify.as_deref());
+    let cfg = AgentConfig::general_purpose();
+    // Archived and gitignored under the main tree, but run in the worktree.
+    let mut prepared = prepare_routed_run(&l, &cfg, &task, &wt.repo_root, Some(&format!("resolve {id} conflict")), None, None, None, None, Some("conflict resolver"))
+        .map_err(|o| o.content)?;
+    prepared.command.current_dir(&wt.path);
+    if let Some(plan) = prepared.plan.as_mut() { plan.cwd = wt.path.clone(); }
+    let fixer = prepared.id.clone();
+    let fixer_task = fixer.clone();
+    let reg2 = Arc::clone(reg);
+    let (id2, policy) = (id.to_string(), l.spec.merge.clone());
+    let id_for_note = id.to_string();
+    let path_display = wt.path.display().to_string();
+    handle.spawn(async move {
+        let out = spawn_detached(&reg2, prepared).result().await;
+        let line = if out.is_error {
+            format!("resolver {fixer_task} failed; branch {} kept, not merged", wt.branch)
+        } else {
+            let (dir, wt2) = (dir.clone(), wt.clone());
+            tokio::task::spawn_blocking(move || {
+                let out = crate::worktree::retry(&wt2, &id2, &policy.options());
+                record_worktree_outcome(&dir, &wt2, &out);
+                wt2.report_line(&out)
+            }).await.unwrap_or_else(|e| format!("worktree: error — {e}"))
+        };
+        reg2.push_entry(format!("[agent {orig} worktree, after resolve by {fixer_task}] {line}", orig = id_for_note));
+    });
+    Ok(format!("resolver {fixer} dispatched in {}; the branch goes through the merge queue again when it finishes", path_display))
 }
 
 /// cwds that have already had `.nanopi/agents/` registered in
@@ -1955,6 +2242,7 @@ pub(crate) async fn run_body(reg: &AgentRegistry, prepared: PreparedRun) -> Tool
         dir: dir.clone(),
         done: false,
         worktree: worktree.clone(),
+        merge: policy.merge.clone(),
     };
 
     let mut command = Some(command);
@@ -2091,13 +2379,16 @@ pub(crate) async fn run_body(reg: &AgentRegistry, prepared: PreparedRun) -> Tool
     // every terminal state, including failed/limit_reached — partial
     // work is never discarded. Blocking (shells out to `git`), so it
     // runs on a blocking thread rather than the async executor.
+    let mut worktree_outcome = None;
     if let Some(wt) = worktree {
         let dir2 = dir.clone();
         let id2 = id.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            finish_worktree_and_record(&dir2, &id2, &wt);
+        let merge = policy.merge.clone();
+        worktree_outcome = tokio::task::spawn_blocking(move || {
+            finish_worktree_and_record(&dir2, &id2, &wt, &merge)
         })
-        .await;
+        .await
+        .ok();
     }
 
     let report = dir.join("report.md");
@@ -2124,6 +2415,14 @@ pub(crate) async fn run_body(reg: &AgentRegistry, prepared: PreparedRun) -> Tool
     if let Some(m) = out.metadata.as_mut() {
         m["agent_id"] = json!(id);
         m["agent_dir"] = json!(dir.to_string_lossy());
+        if let Some(o) = &worktree_outcome {
+            m["worktree_outcome"] = json!(o.key());
+        }
+    }
+    // M5: a worktree that failed verification is not merged; say so up
+    // front so the orchestrator cannot mistake the run for a landed change.
+    if let Some(o @ crate::worktree::WorktreeOutcome::VerifyFailed { branch, .. }) = &worktree_outcome {
+        notes.push(format!("verify_failed: {branch} was NOT merged ({})", o.key()));
     }
     if let Some(w) = warning { notes.push(format!("Warning: {w}")); }
     if !notes.is_empty() {
@@ -3363,6 +3662,7 @@ mod tests {
                 description: None,
                 isolation: None,
                 name: None,
+                scope: Vec::new(),
             }],
             AgentScope::Project,
             &dir,
@@ -3390,6 +3690,7 @@ mod tests {
                 description: None,
                 isolation: None,
                 name: None,
+                scope: Vec::new(),
             }],
             AgentScope::Project,
             &dir,
@@ -4205,6 +4506,7 @@ fallback = ['beta/org/fallback', 'beta/org/third']
             description: None,
             isolation: None,
             name: None,
+            scope: Vec::new(),
         };
         let out = run_item(&l, &item, &item.task, AgentScope::Project, &cwd).await;
         assert!(out.is_error);
@@ -4223,6 +4525,7 @@ fallback = ['beta/org/fallback', 'beta/org/third']
             description: None,
             isolation: None,
             name: None,
+            scope: Vec::new(),
         };
         let out = run_item(&l, &item, &item.task, AgentScope::Project, &cwd).await;
         assert!(out.is_error);

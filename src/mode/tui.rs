@@ -1810,6 +1810,9 @@ enum KeyAction {
     ShowAgent(String),
     /// `/agents continue <agent> [message]`.
     ContinueAgent { query: String, message: Option<String> },
+    /// `/agents merge <agent>` / `/agents resolve <agent>` (M5).
+    MergeAgent(String),
+    ResolveAgent(String),
     /// `/agents stop <id|name-prefix|all>` — stop agents. Works while a
     /// turn is streaming; never touches the turn.
     StopAgents(AgentStopTarget),
@@ -2605,7 +2608,7 @@ fn sync_palette(app: &mut App) {
 /// strict parse, anything unrecognized deletes and stops nothing).
 const AGENTS_USAGE: &str = "Usage: /agents | /agents show <id|name-prefix> | /agents <id> | \
 /agents list | /agents close | /agents stop <id|name-prefix|all> | /agents continue <id|name> [message] | \
-/agents clean [--older <days> | --keep <n>]";
+/agents merge <id|name> | /agents resolve <id|name> | /agents clean [--older <days> | --keep <n>]";
 
 /// `/sessions` usage line, shown on any bad argument (strict parse:
 /// anything unrecognized deletes nothing).
@@ -2697,6 +2700,10 @@ enum AgentsCmd {
     /// (a limit, a failure, done) with its context, or add the message
     /// to the brief of one still running.
     Continue { query: String, message: Option<String> },
+    /// `/agents merge <agent>`: retry a kept worktree's merge now (M5).
+    Merge(String),
+    /// `/agents resolve <agent>`: dispatch a conflict-fix agent (M5).
+    Resolve(String),
 }
 
 /// Parse the argument string after `/agents` (D-10, ARC-05). Accepted:
@@ -2734,6 +2741,11 @@ fn parse_agents_args(arg: &str) -> Result<AgentsCmd, String> {
                     message: (!message.trim().is_empty()).then_some(message),
                 })
             }
+        },
+        Some(sub @ ("merge" | "resolve")) => match (parts.next(), parts.next()) {
+            (Some(q), None) if sub == "merge" => Ok(AgentsCmd::Merge(q.to_string())),
+            (Some(q), None) => Ok(AgentsCmd::Resolve(q.to_string())),
+            _ => Err(AGENTS_USAGE.to_string()),
         },
         Some("list") => match parts.next() {
             None => Ok(AgentsCmd::List),
@@ -3106,6 +3118,37 @@ fn continue_agent(query: &str, message: Option<&str>, cwd: &std::path::Path) -> 
     lines
 }
 
+/// `/agents merge|resolve <query>` (M5). Merge runs git and the verify
+/// command off the UI thread; its outcome is added to the conversation
+/// like an agent report, so the orchestrator learns it too. Resolve
+/// dispatches a conflict-fix agent (never started automatically).
+fn merge_or_resolve_agent(query: &str, resolve: bool) -> (String, Color) {
+    let Some(reg) = crate::agent_registry::global() else {
+        return ("no agent registry in this session".into(), Color::Yellow);
+    };
+    let rows = agent_detail::collect_rows(&reg.snapshot(), std::time::Instant::now());
+    let id = match agent_detail::resolve_agent(query, &rows) {
+        Ok(id) => id,
+        Err(e) => return (e, Color::Yellow),
+    };
+    if resolve {
+        return match crate::tool::agent::resolve_agent_conflict(&reg, &id) {
+            Ok(msg) => (format!("⚒ {msg}"), Color::Cyan),
+            Err(e) => (format!("cannot resolve {id}: {e}"), Color::Yellow),
+        };
+    }
+    if let Err(e) = crate::tool::agent::check_mergeable(&reg, &id) {
+        return (format!("cannot merge {id}: {e}"), Color::Yellow);
+    }
+    let reg2 = reg.clone();
+    let id2 = id.clone();
+    tokio::task::spawn_blocking(move || {
+        let line = crate::tool::agent::merge_agent_now(&reg2, &id2).unwrap_or_else(|e| format!("cannot merge: {e}"));
+        reg2.push_entry(format!("[agent {id2} worktree, /agents merge] {line}"));
+    });
+    (format!("⇢ merging {id}'s worktree (verify first, if configured); the outcome follows"), Color::Cyan)
+}
+
 /// `/agents show <query>` (and the picker's Enter): resolve the query over
 /// every agent of the run and render its card for `width` columns. `Err`
 /// is the one in-band line to print instead (unknown id, ambiguous name).
@@ -3351,6 +3394,8 @@ fn dispatch_slash(cmd: SlashCmd, arg: String) -> KeyAction {
             Ok(AgentsCmd::Pick) => KeyAction::OpenAgentsPicker,
             Ok(AgentsCmd::Show(q)) => KeyAction::ShowAgent(q),
             Ok(AgentsCmd::Continue { query, message }) => KeyAction::ContinueAgent { query, message },
+            Ok(AgentsCmd::Merge(q)) => KeyAction::MergeAgent(q),
+            Ok(AgentsCmd::Resolve(q)) => KeyAction::ResolveAgent(q),
             Ok(AgentsCmd::Close) => KeyAction::CloseAgentPanel,
             Err(msg) => KeyAction::AgentsUsage(msg),
         },
@@ -5037,6 +5082,14 @@ async fn handle_action(
             for (text, colour) in continue_agent(&query, message.as_deref(), &app.cwd) {
                 insert_line(term, Line::from(Span::styled(text, Style::default().fg(colour))))?;
             }
+        }
+        KeyAction::MergeAgent(query) => {
+            let (text, colour) = merge_or_resolve_agent(&query, false);
+            insert_line(term, Line::from(Span::styled(text, Style::default().fg(colour))))?;
+        }
+        KeyAction::ResolveAgent(query) => {
+            let (text, colour) = merge_or_resolve_agent(&query, true);
+            insert_line(term, Line::from(Span::styled(text, Style::default().fg(colour))))?;
         }
         KeyAction::ShowAgent(query) => {
             let width = term.size().map(|r| r.width).unwrap_or(80).max(1) as usize;

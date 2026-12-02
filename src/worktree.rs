@@ -6,8 +6,11 @@
 //! through a shell, so there is no injection surface even though
 //! `run`/`id` ultimately come from the registry (T-04-04).
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 /// A created worktree: its path, branch, the base commit it was created
 /// from, and the root of the repo it belongs to.
@@ -34,8 +37,37 @@ pub enum WorktreeOutcome {
         path: PathBuf,
         detail: String,
     },
+    /// The main tree had uncommitted changes (the user is editing), so
+    /// the merge was not attempted; branch + worktree kept and the merge
+    /// is retried later (wait window or `/agents merge <id>`).
+    Pending {
+        branch: String,
+        path: PathBuf,
+        detail: String,
+    },
+    /// The `[verify]` command failed in the worktree; not merged, branch
+    /// + worktree kept.
+    VerifyFailed {
+        branch: String,
+        path: PathBuf,
+        detail: String,
+    },
     /// A git command failed in a way that isn't a merge conflict.
     Error(String),
+}
+
+impl WorktreeOutcome {
+    /// Key recorded as `worktree_outcome:` in the brief front matter.
+    pub fn key(&self) -> &'static str {
+        match self {
+            WorktreeOutcome::Removed => "removed",
+            WorktreeOutcome::Merged { .. } => "merged",
+            WorktreeOutcome::Conflict { .. } => "conflict",
+            WorktreeOutcome::Pending { .. } => "pending",
+            WorktreeOutcome::VerifyFailed { .. } => "verify_failed",
+            WorktreeOutcome::Error(_) => "error",
+        }
+    }
 }
 
 impl Worktree {
@@ -54,10 +86,18 @@ impl Worktree {
                 detail,
             } => {
                 format!(
-                    "worktree: CONFLICT merging {branch} — merge aborted, branch and worktree kept at {} ({detail}); ask the user how to proceed",
+                    "worktree: CONFLICT merging {branch} — merge aborted, branch and worktree kept at {} ({detail}); ask the user how to proceed (`/agents resolve <id>` dispatches a conflict-fix agent)",
                     path.display()
                 )
             }
+            WorktreeOutcome::Pending { branch, path, detail } => format!(
+                "worktree: PENDING merge of {branch} — the main tree has uncommitted changes ({detail}); branch and worktree kept at {}; it merges once the tree is clean, or on `/agents merge`",
+                path.display()
+            ),
+            WorktreeOutcome::VerifyFailed { branch, path, detail } => format!(
+                "worktree: VERIFY FAILED for {branch} — not merged, branch and worktree kept at {} ({detail})",
+                path.display()
+            ),
             WorktreeOutcome::Error(e) => format!("worktree: error — {e}"),
         }
     }
@@ -166,120 +206,313 @@ pub(crate) fn unchanged(wt: &Worktree) -> bool {
             .is_some_and(|o| o.stdout.is_empty())
 }
 
-/// Finish a worktree: commit any outstanding changes, then either
-/// remove it (unchanged), merge it into the main tree (clean merge),
-/// or keep it with a conflict report (D-10, D-11, Addendum 3).
-pub fn finish(wt: &Worktree, agent_id: &str) -> WorktreeOutcome {
-    // Step 1: commit any outstanding changes in the worktree.
-    let status_output = match Command::new("git")
-        .arg("-C")
-        .arg(&wt.path)
-        .arg("status")
-        .arg("--porcelain")
-        .output()
-    {
-        Ok(o) => o,
-        Err(e) => return WorktreeOutcome::Error(format!("failed to spawn git: {e}")),
-    };
-    if !status_output.status.success() {
-        return WorktreeOutcome::Error(format!(
-            "git status failed: {}",
-            git_stderr(&status_output)
-        ));
+/// Settings for the merge half of [`finish_with`] (M5).
+#[derive(Debug, Clone, Default)]
+pub struct MergeOptions {
+    /// `[verify] command`: run in the worktree before merging; a
+    /// non-zero exit keeps the branch and reports `VerifyFailed`.
+    pub verify: Option<String>,
+    /// Upper bound for one verify run (`None` = 10 minutes).
+    pub verify_timeout: Option<Duration>,
+}
+
+impl MergeOptions {
+    fn timeout(&self) -> Duration {
+        self.verify_timeout.unwrap_or(Duration::from_secs(600))
     }
-    let dirty = !String::from_utf8_lossy(&status_output.stdout)
-        .trim()
-        .is_empty();
+}
 
-    if dirty {
-        let add = Command::new("git")
-            .arg("-C")
-            .arg(&wt.path)
-            .arg("add")
-            .arg("-A")
-            .output();
-        match add {
-            Ok(o) if o.status.success() => {}
-            Ok(o) => return WorktreeOutcome::Error(format!("git add failed: {}", git_stderr(&o))),
-            Err(e) => return WorktreeOutcome::Error(format!("failed to spawn git: {e}")),
-        }
+/// Run-wide merge queue: one lock per repo root, shared by every thread
+/// of the process, so `git merge`/`worktree remove` into a main tree are
+/// strictly serialized (concurrent merges race on `index.lock` and the
+/// `HEAD` ref otherwise). Only the parent process merges, so an
+/// in-process lock is sufficient.
+fn merge_lock(root: &Path) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    let key = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let mut map = LOCKS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    map.entry(key).or_default().clone()
+}
 
-        let commit = Command::new("git")
-            .arg("-C")
-            .arg(&wt.path)
-            .arg("commit")
-            .arg("-m")
-            .arg(format!("nanopi agent {agent_id}"))
-            .output();
-        match commit {
-            Ok(o) if o.status.success() => {}
-            Ok(o) => {
-                return WorktreeOutcome::Error(format!("git commit failed: {}", git_stderr(&o)))
+/// Run `f` while holding the merge queue for `root`.
+pub fn with_merge_lock<T>(root: &Path, f: impl FnOnce() -> T) -> T {
+    let lock = merge_lock(root);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    f()
+}
+
+/// Result of one verify run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifyResult {
+    pub ok: bool,
+    /// Exit status / timeout plus the tail of the combined output.
+    pub detail: String,
+}
+
+/// Run the `[verify]` command via `sh -c` in `dir`, bounded by `timeout`.
+/// The command is the user's own config, so a shell is intended here.
+/// Agent-identity variables are removed so a nested `cargo test` behaves
+/// like it would in the user's terminal, and the worker credential
+/// variable never reaches it.
+pub fn run_verify(command: &str, dir: &Path, timeout: Duration) -> VerifyResult {
+    use std::io::Read as _;
+    let mut child = match Command::new("sh")
+        .arg("-c")
+        .arg(command)
+        .current_dir(dir)
+        .env_remove("NANOPI_PARENT_PID")
+        .env_remove("NANOPI_AGENT_ID")
+        .env_remove("NANOPI_ROLE")
+        .env_remove("OPENAI_API_KEY")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => return VerifyResult { ok: false, detail: format!("cannot spawn verify command: {e}") },
+    };
+    let pipe = |r: Option<Box<dyn std::io::Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut r) = r { let _ = r.read_to_end(&mut buf); }
+            buf
+        })
+    };
+    let out = pipe(child.stdout.take().map(|r| Box::new(r) as Box<dyn std::io::Read + Send>));
+    let err = pipe(child.stderr.take().map(|r| Box::new(r) as Box<dyn std::io::Read + Send>));
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break Some(s),
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
             }
-            Err(e) => return WorktreeOutcome::Error(format!("failed to spawn git: {e}")),
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Err(_) => break None,
         }
-    }
-
-    // Step 2: count commits ahead of base.
-    let rev_list = match Command::new("git")
-        .arg("-C")
-        .arg(&wt.path)
-        .arg("rev-list")
-        .arg(format!("{}..{}", wt.base, wt.branch))
-        .arg("--count")
-        .output()
-    {
-        Ok(o) => o,
-        Err(e) => return WorktreeOutcome::Error(format!("failed to spawn git: {e}")),
     };
-    if !rev_list.status.success() {
-        return WorktreeOutcome::Error(format!(
-            "git rev-list failed: {}",
-            git_stderr(&rev_list)
-        ));
+    let mut text = out.join().unwrap_or_default();
+    text.extend(err.join().unwrap_or_default());
+    let text = String::from_utf8_lossy(&text);
+    let tail: String = {
+        let t = text.trim_end();
+        let chars: Vec<char> = t.chars().collect();
+        chars[chars.len().saturating_sub(1500)..].iter().collect()
+    };
+    match status {
+        Some(s) if s.success() => VerifyResult { ok: true, detail: format!("`{command}` passed") },
+        Some(s) => VerifyResult { ok: false, detail: format!("`{command}` failed ({s}): {tail}") },
+        None => VerifyResult { ok: false, detail: format!("`{command}` timed out after {}s: {tail}", timeout.as_secs()) },
     }
-    let ahead: u64 = String::from_utf8_lossy(&rev_list.stdout)
-        .trim()
-        .parse()
-        .unwrap_or(0);
+}
 
+fn git_in(dir: &Path, args: &[&str]) -> Result<std::process::Output, String> {
+    Command::new("git").arg("-C").arg(dir).args(args).output()
+        .map_err(|e| format!("failed to spawn git: {e}"))
+}
+
+/// Commit any outstanding changes in the worktree (own index, no lock).
+fn commit_outstanding(wt: &Worktree, agent_id: &str) -> Result<(), String> {
+    let status = git_in(&wt.path, &["status", "--porcelain"])?;
+    if !status.status.success() {
+        return Err(format!("git status failed: {}", git_stderr(&status)));
+    }
+    if String::from_utf8_lossy(&status.stdout).trim().is_empty() {
+        return Ok(());
+    }
+    let add = git_in(&wt.path, &["add", "-A"])?;
+    if !add.status.success() {
+        return Err(format!("git add failed: {}", git_stderr(&add)));
+    }
+    let commit = git_in(&wt.path, &["commit", "-m", &format!("nanopi agent {agent_id}")])?;
+    if !commit.status.success() {
+        return Err(format!("git commit failed: {}", git_stderr(&commit)));
+    }
+    Ok(())
+}
+
+/// Commits on the branch that `base` does not have.
+fn commits_ahead(dir: &Path, base: &str, branch: &str) -> Result<u64, String> {
+    let o = git_in(dir, &["rev-list", &format!("{base}..{branch}"), "--count"])?;
+    if !o.status.success() {
+        return Err(format!("git rev-list failed: {}", git_stderr(&o)));
+    }
+    Ok(String::from_utf8_lossy(&o.stdout).trim().parse().unwrap_or(0))
+}
+
+/// Paths with uncommitted tracked changes (staged or not) in the main
+/// tree. Any of them blocks the merge: `git merge --abort` cannot always
+/// restore uncommitted changes after a conflict, so the user's work in
+/// progress is never mixed into a merge. Untracked files only matter if
+/// the merge would overwrite them; git reports that and it maps to
+/// `Pending` too.
+fn dirty_paths(root: &Path) -> Result<Vec<String>, String> {
+    let o = git_in(root, &["status", "--porcelain", "--untracked-files=no"])?;
+    if !o.status.success() {
+        return Err(format!("git status failed: {}", git_stderr(&o)));
+    }
+    // nanopi's own worktrees are never the user's work in progress (they
+    // only show up here if one was committed as a gitlink).
+    Ok(String::from_utf8_lossy(&o.stdout).lines().filter_map(|l| l.get(3..))
+        .filter(|p| !p.starts_with(".nanopi/worktrees/"))
+        .map(str::to_string).collect())
+}
+
+/// git refused to start the merge because of local changes (no merge
+/// state was created): that is the user's work in progress, not a
+/// conflict between branches.
+fn blocked_by_local_changes(stderr: &str) -> bool {
+    stderr.contains("would be overwritten by merge")
+        || stderr.contains("Please commit your changes or stash them")
+        || stderr.contains("Your local changes to the following files")
+        || stderr.contains("untracked working tree files would be")
+}
+
+/// `Pending` if the main tree has uncommitted tracked changes (or an
+/// `Error` if git cannot tell), else `None`.
+fn dirty_pending(wt: &Worktree) -> Option<WorktreeOutcome> {
+    match dirty_paths(&wt.repo_root) {
+        Ok(paths) if paths.is_empty() => None,
+        Ok(paths) => {
+            let mut shown = paths.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
+            if paths.len() > 5 { shown.push_str(", …"); }
+            Some(pending(wt, format!("main tree has uncommitted changes: {shown}")))
+        }
+        Err(e) => Some(WorktreeOutcome::Error(e)),
+    }
+}
+
+fn pending(wt: &Worktree, detail: impl Into<String>) -> WorktreeOutcome {
+    WorktreeOutcome::Pending { branch: wt.branch.clone(), path: wt.path.clone(), detail: detail.into() }
+}
+
+/// Finish a worktree with the default options (no verify).
+pub fn finish(wt: &Worktree, agent_id: &str) -> WorktreeOutcome {
+    finish_with(wt, agent_id, &MergeOptions::default())
+}
+
+/// Finish a worktree: commit any outstanding changes, then remove it
+/// (unchanged), run the verify command in it, and merge it through the
+/// run-wide queue (D-10, D-11, Addendum 3, M5). A dirty main tree yields
+/// `Pending`; a real conflict aborts and keeps the branch.
+pub fn finish_with(wt: &Worktree, agent_id: &str, opts: &MergeOptions) -> WorktreeOutcome {
+    if let Err(e) = commit_outstanding(wt, agent_id) {
+        return WorktreeOutcome::Error(e);
+    }
+    let ahead = match commits_ahead(&wt.path, &wt.base, &wt.branch) {
+        Ok(n) => n,
+        Err(e) => return WorktreeOutcome::Error(e),
+    };
     if ahead == 0 {
-        return remove_worktree_and_branch(wt);
+        return with_merge_lock(&wt.repo_root, || remove_worktree_and_branch(wt));
     }
-
-    // Step 3: attempt merge into the main tree.
-    let merge = Command::new("git")
-        .arg("-C")
-        .arg(&wt.repo_root)
-        .arg("merge")
-        .arg("--no-edit")
-        .arg(&wt.branch)
-        .output();
-    match merge {
-        Ok(o) if o.status.success() => match remove_worktree_and_branch(wt) {
-            WorktreeOutcome::Removed | WorktreeOutcome::Error(_) => WorktreeOutcome::Merged {
-                branch: wt.branch.clone(),
-            },
-            other => other,
-        },
-        Ok(o) => {
-            let detail = git_stderr(&o);
-            // Abort whatever merge state resulted (ignore error if no
-            // merge was actually started, e.g. dirty-main-tree case).
-            let _ = Command::new("git")
-                .arg("-C")
-                .arg(&wt.repo_root)
-                .arg("merge")
-                .arg("--abort")
-                .output();
-            WorktreeOutcome::Conflict {
+    if let Some(cmd) = opts.verify.as_deref().filter(|c| !c.trim().is_empty()) {
+        // Don't pay for a verify run the merge would refuse anyway.
+        if let Some(p) = dirty_pending(wt) {
+            return p;
+        }
+        let v = run_verify(cmd, &wt.path, opts.timeout());
+        if !v.ok {
+            return WorktreeOutcome::VerifyFailed {
                 branch: wt.branch.clone(),
                 path: wt.path.clone(),
-                detail,
-            }
+                detail: v.detail,
+            };
         }
-        Err(e) => WorktreeOutcome::Error(format!("failed to spawn git: {e}")),
     }
+    merge_into_main(wt)
+}
+
+/// The queued half: under the repo's merge lock, refuse a dirty main tree
+/// (`Pending`), merge, and clean up. Never waits.
+pub fn merge_into_main(wt: &Worktree) -> WorktreeOutcome {
+    with_merge_lock(&wt.repo_root, || {
+        if let Some(p) = dirty_pending(wt) {
+            return p;
+        }
+        let merge = match git_in(&wt.repo_root, &["merge", "--no-edit", &wt.branch]) {
+            Ok(o) => o,
+            Err(e) => return WorktreeOutcome::Error(e),
+        };
+        if merge.status.success() {
+            return match remove_worktree_and_branch(wt) {
+                WorktreeOutcome::Removed | WorktreeOutcome::Error(_) => {
+                    WorktreeOutcome::Merged { branch: wt.branch.clone() }
+                }
+                other => other,
+            };
+        }
+        let detail = git_stderr(&merge);
+        let detail = if detail.is_empty() { String::from_utf8_lossy(&merge.stdout).trim().to_string() } else { detail };
+        // Abort whatever merge state resulted (ignored if none started).
+        let _ = git_in(&wt.repo_root, &["merge", "--abort"]);
+        if blocked_by_local_changes(&detail) {
+            return pending(wt, detail);
+        }
+        WorktreeOutcome::Conflict { branch: wt.branch.clone(), path: wt.path.clone(), detail }
+    })
+}
+
+/// Retry a `Pending`/`VerifyFailed`/resolved worktree (user-triggered
+/// `/agents merge`, or the pending waiter): commit leftovers, verify,
+/// merge. A branch already contained in the main tree is just cleaned up.
+pub fn retry(wt: &Worktree, agent_id: &str, opts: &MergeOptions) -> WorktreeOutcome {
+    if !wt.path.exists() {
+        return WorktreeOutcome::Error(format!("worktree {} no longer exists", wt.path.display()));
+    }
+    let head = match git_in(&wt.repo_root, &["rev-parse", "HEAD"]) {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
+        Ok(o) => return WorktreeOutcome::Error(format!("git rev-parse HEAD failed: {}", git_stderr(&o))),
+        Err(e) => return WorktreeOutcome::Error(e),
+    };
+    let wt = Worktree { base: head, ..wt.clone() };
+    finish_with(&wt, agent_id, opts)
+}
+
+/// Background waiter for a `Pending` worktree: sleep `poll`, retry, and
+/// repeat while still pending, until `deadline`. `keep_going` is checked
+/// before each retry (e.g. the user already ran `/agents merge`); `None`
+/// when it said stop, else the last outcome (still `Pending` on expiry).
+pub fn wait_pending(
+    wt: &Worktree, agent_id: &str, opts: &MergeOptions, deadline: Instant, poll: Duration,
+    keep_going: impl Fn() -> bool,
+) -> Option<WorktreeOutcome> {
+    loop {
+        std::thread::sleep(poll.min(deadline.saturating_duration_since(Instant::now())));
+        if !keep_going() {
+            return None;
+        }
+        let out = retry(wt, agent_id, opts);
+        if !matches!(out, WorktreeOutcome::Pending { .. }) || Instant::now() >= deadline {
+            return Some(out);
+        }
+    }
+}
+
+/// Rebuild the worktree handle of a finished agent from its brief's
+/// `worktree:`/`branch:` front matter. The path must have the shape
+/// [`create`] gives it (`<root>/.nanopi/worktrees/<name>`), which is
+/// also how the repo root is recovered; `base` is left empty (callers go
+/// through [`retry`], which bases on the main tree's HEAD).
+pub fn from_front_matter(worktree: &str, branch: &str) -> Result<Worktree, String> {
+    let path = PathBuf::from(worktree);
+    let parent = path.parent();
+    let ok = parent.and_then(Path::file_name).is_some_and(|n| n == "worktrees")
+        && parent.and_then(Path::parent).and_then(Path::file_name).is_some_and(|n| n == ".nanopi");
+    if !ok || !branch.starts_with("nanopi/") || branch.contains("..") || branch.chars().any(char::is_whitespace) {
+        return Err(format!("not a nanopi worktree: {worktree} ({branch})"));
+    }
+    let repo_root = parent.and_then(Path::parent).and_then(Path::parent).unwrap().to_path_buf();
+    Ok(Worktree { path, branch: branch.to_string(), base: String::new(), repo_root })
+}
+
+/// Name of the branch checked out in the main tree (for the resolver brief).
+pub fn current_branch(root: &Path) -> Option<String> {
+    let o = git_in(root, &["rev-parse", "--abbrev-ref", "HEAD"]).ok()?;
+    o.status.success().then(|| String::from_utf8_lossy(&o.stdout).trim().to_string())
 }
 
 fn remove_worktree_and_branch(wt: &Worktree) -> WorktreeOutcome {
@@ -348,6 +581,47 @@ mod tests {
         run(&["add", "-A"]);
         run(&["commit", "-q", "-m", "init"]);
         dir
+    }
+
+    /// M5: several agents finishing at once must not race on the main
+    /// tree's index/HEAD. Every branch lands and the tree ends clean.
+    #[test]
+    fn concurrent_finishes_are_serialized() {
+        if !git_available() {
+            eprintln!("skip: git not available");
+            return;
+        }
+        let repo = init_fixture_repo();
+        let n = 6;
+        let wts: Vec<Worktree> = (0..n)
+            .map(|i| {
+                let wt = create(repo.path(), "race", &format!("a{i}")).expect("create");
+                fs::write(wt.path.join(format!("f{i}.txt")), format!("{i}\n")).expect("write");
+                wt
+            })
+            .collect();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(n));
+        let handles: Vec<_> = wts
+            .into_iter()
+            .enumerate()
+            .map(|(i, wt)| {
+                let b = barrier.clone();
+                std::thread::spawn(move || {
+                    b.wait();
+                    finish(&wt, &format!("a{i}"))
+                })
+            })
+            .collect();
+        for h in handles {
+            let out = h.join().expect("thread");
+            assert!(matches!(out, WorktreeOutcome::Merged { .. }), "{out:?}");
+        }
+        for i in 0..n {
+            assert!(repo.path().join(format!("f{i}.txt")).exists(), "f{i} missing");
+        }
+        let status = Command::new("git").arg("-C").arg(repo.path())
+            .args(["status", "--porcelain", "--untracked-files=no"]).output().expect("status");
+        assert!(status.stdout.is_empty(), "{}", String::from_utf8_lossy(&status.stdout));
     }
 
     #[test]
@@ -563,30 +837,159 @@ mod tests {
         assert!(report.contains(&wt.path.display().to_string()));
     }
 
+    fn git_ok(dir: &Path, args: &[&str]) {
+        let out = Command::new("git").arg("-C").arg(dir).args(args).output().expect("spawn git");
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    fn branch_exists(repo: &Path, branch: &str) -> bool {
+        let o = Command::new("git").arg("-C").arg(repo).args(["branch", "--list", branch]).output().expect("git");
+        !String::from_utf8_lossy(&o.stdout).trim().is_empty()
+    }
+
+    /// M5: the user's uncommitted edits block the merge as `Pending`, not
+    /// `Conflict`; their edit is untouched and the branch is kept. Once
+    /// the tree is clean, `retry` lands it.
     #[test]
-    fn dirty_main_tree_blocks_merge_treated_as_conflict() {
+    fn dirty_main_tree_is_pending_then_merges_on_retry() {
         if !git_available() {
             eprintln!("skip: git not available");
             return;
         }
         let repo = init_fixture_repo();
         let wt = create(repo.path(), "r6", "a1").expect("create worktree");
-
-        // Touch the same tracked file the dirty main tree has uncommitted,
-        // so git refuses to merge rather than silently merging an
-        // unrelated addition.
         fs::write(wt.path.join("README.md"), "worktree change\n").expect("write file");
-
-        // Dirty, uncommitted change in main tree that blocks the merge.
-        fs::write(repo.path().join("README.md"), "dirty uncommitted\n").expect("write file");
+        // Even an unrelated tracked edit keeps the user's WIP out of merges.
+        fs::write(repo.path().join("notes.txt"), "x\n").expect("write");
+        git_ok(repo.path(), &["add", "notes.txt"]);
+        git_ok(repo.path(), &["commit", "-q", "-m", "notes"]);
+        fs::write(repo.path().join("notes.txt"), "user is editing\n").expect("write");
 
         let outcome = finish(&wt, "a1");
         match &outcome {
-            WorktreeOutcome::Conflict { branch, .. } => {
+            WorktreeOutcome::Pending { branch, detail, .. } => {
                 assert_eq!(branch, &wt.branch);
+                assert!(detail.contains("notes.txt"), "{detail}");
             }
-            other => panic!("expected Conflict (dirty main tree), got {other:?}"),
+            other => panic!("expected Pending (dirty main tree), got {other:?}"),
         }
+        assert_eq!(outcome.key(), "pending");
+        assert!(wt.report_line(&outcome).contains("PENDING"));
         assert!(wt.path.exists());
+        assert!(branch_exists(repo.path(), &wt.branch));
+        assert_eq!(fs::read_to_string(repo.path().join("notes.txt")).unwrap(), "user is editing\n");
+        assert_eq!(fs::read_to_string(repo.path().join("README.md")).unwrap(), "init\n");
+
+        // Still dirty: retry stays pending.
+        assert!(matches!(retry(&wt, "a1", &MergeOptions::default()), WorktreeOutcome::Pending { .. }));
+        // User commits their work; the retry now merges.
+        git_ok(repo.path(), &["commit", "-qam", "user work"]);
+        let out = retry(&wt, "a1", &MergeOptions::default());
+        assert_eq!(out, WorktreeOutcome::Merged { branch: wt.branch.clone() });
+        assert_eq!(fs::read_to_string(repo.path().join("README.md")).unwrap(), "worktree change\n");
+        assert!(!wt.path.exists());
+        assert!(!branch_exists(repo.path(), &wt.branch));
+    }
+
+    /// Untracked files the merge would overwrite: git refuses, mapped to
+    /// `Pending` (the user's file is not lost and no merge state remains).
+    #[test]
+    fn untracked_file_in_the_way_is_pending() {
+        if !git_available() {
+            eprintln!("skip: git not available");
+            return;
+        }
+        let repo = init_fixture_repo();
+        let wt = create(repo.path(), "r7", "a1").expect("create worktree");
+        fs::write(wt.path.join("new.txt"), "agent\n").expect("write");
+        fs::write(repo.path().join("new.txt"), "user\n").expect("write");
+        let outcome = finish(&wt, "a1");
+        assert!(matches!(outcome, WorktreeOutcome::Pending { .. }), "{outcome:?}");
+        assert_eq!(fs::read_to_string(repo.path().join("new.txt")).unwrap(), "user\n");
+        assert!(!repo.path().join(".git/MERGE_HEAD").exists());
+    }
+
+    #[test]
+    fn pending_waiter_merges_once_clean_and_stops_when_told() {
+        if !git_available() {
+            eprintln!("skip: git not available");
+            return;
+        }
+        let repo = init_fixture_repo();
+        let wt = create(repo.path(), "r8", "a1").expect("create worktree");
+        fs::write(wt.path.join("f.txt"), "agent\n").expect("write");
+        fs::write(repo.path().join("README.md"), "dirty\n").expect("write");
+        assert!(matches!(finish(&wt, "a1"), WorktreeOutcome::Pending { .. }));
+
+        // Told to stop (e.g. `/agents merge` already handled it).
+        let stopped = wait_pending(&wt, "a1", &MergeOptions::default(),
+            Instant::now() + Duration::from_secs(5), Duration::from_millis(10), || false);
+        assert_eq!(stopped, None);
+        // Window closes while still dirty: Pending.
+        let expired = wait_pending(&wt, "a1", &MergeOptions::default(),
+            Instant::now() + Duration::from_millis(50), Duration::from_millis(10), || true);
+        assert!(matches!(expired, Some(WorktreeOutcome::Pending { .. })), "{expired:?}");
+        // Tree becomes clean during the window: merged.
+        let root = repo.path().to_path_buf();
+        let cleaner = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            git_ok(&root, &["checkout", "--", "README.md"]);
+        });
+        let merged = wait_pending(&wt, "a1", &MergeOptions::default(),
+            Instant::now() + Duration::from_secs(10), Duration::from_millis(20), || true);
+        cleaner.join().unwrap();
+        assert_eq!(merged, Some(WorktreeOutcome::Merged { branch: wt.branch.clone() }));
+        assert!(repo.path().join("f.txt").exists());
+    }
+
+    /// M5: a failing `[verify]` command keeps the change out of the main
+    /// tree; a passing one lets it merge. Verify runs inside the worktree.
+    #[test]
+    fn verify_failure_blocks_merge_and_success_allows_it() {
+        if !git_available() {
+            eprintln!("skip: git not available");
+            return;
+        }
+        let repo = init_fixture_repo();
+        let wt = create(repo.path(), "r9", "a1").expect("create worktree");
+        fs::write(wt.path.join("bad.txt"), "broken\n").expect("write");
+        let opts = MergeOptions { verify: Some("test ! -f bad.txt || { echo 'bad.txt present' >&2; exit 3; }".into()), verify_timeout: None };
+        let out = finish_with(&wt, "a1", &opts);
+        match &out {
+            WorktreeOutcome::VerifyFailed { branch, detail, .. } => {
+                assert_eq!(branch, &wt.branch);
+                assert!(detail.contains("bad.txt present"), "{detail}");
+            }
+            other => panic!("expected VerifyFailed, got {other:?}"),
+        }
+        assert_eq!(out.key(), "verify_failed");
+        assert!(!repo.path().join("bad.txt").exists());
+        assert!(wt.path.exists() && branch_exists(repo.path(), &wt.branch));
+
+        // Fix it in the worktree; retry verifies again and merges.
+        fs::remove_file(wt.path.join("bad.txt")).unwrap();
+        fs::write(wt.path.join("good.txt"), "ok\n").unwrap();
+        let out = retry(&wt, "a1", &opts);
+        assert_eq!(out, WorktreeOutcome::Merged { branch: wt.branch.clone() });
+        assert!(repo.path().join("good.txt").exists() && !repo.path().join("bad.txt").exists());
+    }
+
+    #[test]
+    fn verify_times_out_and_strips_agent_env() {
+        let dir = tempfile::tempdir().unwrap();
+        let slow = run_verify("sleep 5", dir.path(), Duration::from_millis(200));
+        assert!(!slow.ok && slow.detail.contains("timed out"), "{slow:?}");
+        // Nested `cargo test` must not think it is a worker.
+        let env = run_verify("test -z \"$NANOPI_AGENT_ID$NANOPI_PARENT_PID$OPENAI_API_KEY\"", dir.path(), Duration::from_secs(5));
+        assert!(env.ok, "{env:?}");
+    }
+
+    #[test]
+    fn front_matter_round_trip_only_accepts_nanopi_worktrees() {
+        let wt = from_front_matter("/repo/.nanopi/worktrees/run-a3", "nanopi/run/a3").unwrap();
+        assert_eq!(wt.repo_root, PathBuf::from("/repo"));
+        assert!(from_front_matter("/repo/elsewhere/run-a3", "nanopi/run/a3").is_err());
+        assert!(from_front_matter("/repo/.nanopi/worktrees/run-a3", "main").is_err());
+        assert!(from_front_matter("/repo/.nanopi/worktrees/run-a3", "nanopi/../x").is_err());
     }
 }
