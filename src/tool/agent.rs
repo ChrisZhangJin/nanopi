@@ -693,7 +693,7 @@ impl Tool for AgentTool {
                 let run_cwd = resolve_cwd(&ctx.cwd, item.cwd.as_deref());
                 let task = item.task.clone();
                 if background {
-                    Ok(run_item_background(&l, &item, &task, scope, &run_cwd))
+                    Ok(run_item_background(&l, &item, &task, scope, &run_cwd).await)
                 } else {
                     Ok(run_item(&l, &item, &task, scope, &run_cwd).await)
                 }
@@ -870,9 +870,11 @@ fn worker_model_schema(routing: Option<&WorkerRouting>) -> Value {
     match routing {
         None => json!({"type":"string", "description":"optional: model id; must be served by the active provider; defaults to yours."}),
         Some(r) => {
-            let description = if r.mode == crate::config::RoutingMode::Fixed {
-                "Fixed routing ignores this field; omit it."
-            } else { "Optional account/model from the worker roster; omit for the default." };
+            let description = match r.mode {
+                crate::config::RoutingMode::Fixed => "Fixed routing ignores this field; omit it.",
+                crate::config::RoutingMode::Judge => "Optional suggestion: a router model picks the worker model and falls back to this account/model; omit for the default.",
+                crate::config::RoutingMode::Orchestrator => "Optional account/model from the worker roster; omit for the default.",
+            };
             let ids = r.ids();
             // An empty JSON Schema enum is invalid; there are no legal
             // explicit choices in this case.
@@ -967,6 +969,43 @@ fn build_item_config(
     Ok(cfg)
 }
 
+/// M6: ask the judge for a worker model when `routing = "judge"` and no
+/// override or agent file pins one. `None` means "no judge involved";
+/// `Some(Err)` is a judge failure the dispatch falls back from. Never fails
+/// the dispatch itself and never waits longer than the judge timeout.
+async fn judge_item(
+    l: &Launcher, cfg: &AgentConfig, item: &AgentItem, task: &str, cwd: &Path,
+) -> Option<Result<crate::router::JudgeDecision, String>> {
+    let routing = l.spec.routing.as_ref()?;
+    if routing.mode != crate::config::RoutingMode::Judge || routing.pinned(&cfg.name, item.role.as_deref(), cfg.model.as_deref()) {
+        return None;
+    }
+    let additional = crate::config::project_worker_pool(cwd).ok()?;
+    let roster: Vec<&WorkerModel> = routing.models.iter().filter(|m| routing.allows(m, additional.as_ref())).collect();
+    if roster.is_empty() {
+        return None;
+    }
+    let role = item.role.as_deref().or((!cfg.description.trim().is_empty()).then_some(cfg.description.as_str()));
+    let input = crate::router::JudgeInput { brief: task, description: item.description.as_deref(), role, roster: &roster };
+    let provider: Arc<dyn crate::agent::loop_::Provider> = match &routing.judge_provider {
+        Some(p) => Arc::clone(p),
+        None => match routing.judge_endpoint(|k| std::env::var(k).ok()) {
+            Ok(ep) => Arc::from(crate::provider::build(
+                crate::provider::ApiKind::from_config_opt(ep.api_kind.as_deref()), &ep.base_url, &ep.api_key, &ep.model, Some(ep.vendor()), ep.inline_think_tags,
+            )),
+            // Never echo a resolver error: it can name key sources.
+            Err(_) => return Some(Err("judge model unavailable".into())),
+        },
+    };
+    let mut out = crate::router::ask(provider.as_ref(), &input, routing.judge_timeout).await;
+    if let Ok(d) = out.as_mut() {
+        if let Some(parent) = l.spec.parent.as_ref() {
+            d.reason = redact(&d.reason, parent);
+        }
+    }
+    Some(out)
+}
+
 /// Resolve + override + validate + run one dispatch item, waiting for it.
 ///
 /// Where the registry says foreground dispatches are detached (the
@@ -985,7 +1024,8 @@ async fn run_item(
         Ok(cfg) => cfg,
         Err(soft) => return soft,
     };
-    match prepare_routed_run(l, &cfg, task, run_cwd, item.description.as_deref(), item.name.as_deref(), item.isolation.as_deref(), item.model.as_deref(), item.model_reason.as_deref(), item.role.as_deref()) {
+    let judged = judge_item(l, &cfg, item, task, run_cwd).await;
+    match prepare_routed_run(l, &cfg, task, run_cwd, item.description.as_deref(), item.name.as_deref(), item.isolation.as_deref(), item.model.as_deref(), item.model_reason.as_deref(), item.role.as_deref(), judged) {
         Ok(prepared) if l.registry.detach_foreground() => spawn_detached(&l.registry, prepared).result().await,
         Ok(prepared) => run_body(&l.registry, prepared).await,
         Err(soft) => soft,
@@ -995,7 +1035,7 @@ async fn run_item(
 /// `background: true` counterpart to [`run_item`]: identical
 /// resolve/override/validate pipeline, then `prepare_run` +
 /// `spawn_background` instead of awaiting the run (CTL-01).
-fn run_item_background(
+async fn run_item_background(
     l: &Launcher,
     item: &AgentItem,
     task: &str,
@@ -1006,7 +1046,8 @@ fn run_item_background(
         Ok(cfg) => cfg,
         Err(soft) => return soft,
     };
-    match prepare_routed_run(l, &cfg, task, run_cwd, item.description.as_deref(), item.name.as_deref(), item.isolation.as_deref(), item.model.as_deref(), item.model_reason.as_deref(), item.role.as_deref()) {
+    let judged = judge_item(l, &cfg, item, task, run_cwd).await;
+    match prepare_routed_run(l, &cfg, task, run_cwd, item.description.as_deref(), item.name.as_deref(), item.isolation.as_deref(), item.model.as_deref(), item.model_reason.as_deref(), item.role.as_deref(), judged) {
         Ok(prepared) => spawn_background(&l.registry, prepared),
         Err(soft) => soft,
     }
@@ -1611,7 +1652,7 @@ pub(crate) fn resolve_agent_conflict(reg: &Arc<AgentRegistry>, id: &str) -> Resu
     let task = resolve_brief(&wt, &main, &detail, l.spec.merge.verify.as_deref());
     let cfg = AgentConfig::general_purpose();
     // Archived and gitignored under the main tree, but run in the worktree.
-    let mut prepared = prepare_routed_run(&l, &cfg, &task, &wt.repo_root, Some(&format!("resolve {id} conflict")), None, None, None, None, Some("conflict resolver"))
+    let mut prepared = prepare_routed_run(&l, &cfg, &task, &wt.repo_root, Some(&format!("resolve {id} conflict")), None, None, None, None, Some("conflict resolver"), None)
         .map_err(|o| o.content)?;
     prepared.command.current_dir(&wt.path);
     if let Some(plan) = prepared.plan.as_mut() { plan.cwd = wt.path.clone(); }
@@ -2078,13 +2119,14 @@ fn prepare_run(
     name: Option<&str>,
     isolation: Option<&str>,
 ) -> Result<PreparedRun, ToolOutput> {
-    prepare_routed_run(l, agent, task, cwd, label, name, isolation, None, None, None)
+    prepare_routed_run(l, agent, task, cwd, label, name, isolation, None, None, None, None)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn prepare_routed_run(
     l: &Launcher, agent: &AgentConfig, task: &str, cwd: &Path, label: Option<&str>,
     name: Option<&str>, isolation: Option<&str>, choice: Option<&str>, reason: Option<&str>, role: Option<&str>,
+    judged: Option<Result<crate::router::JudgeDecision, String>>,
 ) -> Result<PreparedRun, ToolOutput> {
     let reg = &*l.registry;
     let tools = agent.tools.clone().unwrap_or_default();
@@ -2092,9 +2134,47 @@ fn prepare_routed_run(
     let mut route_note = None;
     let (endpoint, route) = if let (Some(routing), Some(parent)) = (&l.spec.routing, &l.spec.parent) {
         let additional = crate::config::project_worker_pool(cwd).map_err(soft_error)?;
-        let (model, mut route) = routing.select(&agent.name, role, agent.model.as_deref(), choice, reason, additional.as_ref()).map_err(soft_error)?;
         let needs = BriefNeeds::new(task, if agent.system_prompt.trim().is_empty() { &agent.description } else { &agent.system_prompt });
-        needs.check(model).map_err(soft_error)?;
+        let (model, mut route) = match judged {
+            None => {
+                let (model, route) = routing.select(&agent.name, role, agent.model.as_deref(), choice, reason, additional.as_ref()).map_err(soft_error)?;
+                needs.check(model).map_err(soft_error)?;
+                (model, route)
+            }
+            Some(judged) => {
+                // M6: the judge's pick passes the same guardrails as an
+                // orchestrator pick; any failure falls back to the
+                // orchestrator's suggestion, then the worker default.
+                let mut note = match judged {
+                    Ok(d) => match routing.select_from(&agent.name, role, agent.model.as_deref(), Some(&d.model), Some(&d.reason), "judge", additional.as_ref()) {
+                        Err(_) => Err(format!("judge fallback: {} is not in the pool", d.model.chars().take(80).collect::<String>())),
+                        Ok((m, _)) if needs.check(m).is_err() => Err(format!("judge fallback: {}", needs.check(m).unwrap_err())),
+                        Ok((m, _)) if worker_block(reg, &l.spec, &m.account, &m.model).is_some() => {
+                            Err(format!("judge fallback: {} blocked ({})", m.id, worker_block(reg, &l.spec, &m.account, &m.model).unwrap_or_default()))
+                        }
+                        Ok(ok) => Ok(ok),
+                    },
+                    Err(e) => Err(format!("judge fallback: {e}")),
+                };
+                if let Err(n) = &note {
+                    let suggested = routing.select(&agent.name, role, agent.model.as_deref(), choice, reason, additional.as_ref())
+                        .ok().filter(|(m, _)| needs.check(m).is_ok());
+                    let n = n.clone();
+                    note = match suggested {
+                        Some(ok) => Ok(ok),
+                        None => {
+                            let (model, route) = routing.select(&agent.name, role, agent.model.as_deref(), None, None, additional.as_ref()).map_err(soft_error)?;
+                            needs.check(model).map_err(soft_error)?;
+                            Ok((model, route))
+                        }
+                    };
+                    route_note = Some(n);
+                }
+                let (model, mut route) = note.map_err(soft_error)?;
+                if route.reason.is_none() { route.reason = route_note.clone(); }
+                (model, route)
+            }
+        };
         let mut fallbacks = routing.fallbacks(model, additional.as_ref());
         if let Some(i) = fallbacks.iter().position(|m| m.id == model.id) {
             fallbacks.drain(..=i);
@@ -4130,6 +4210,74 @@ fallback = ['beta/org/fallback', 'beta/org/third']
                 *) exit 9 ;;
             esac
         "#)
+    }
+
+    #[cfg(unix)]
+    fn judged_launcher(reply: &'static str, delay: Duration) -> (tempfile::TempDir, Launcher) {
+        let (home, mut l) = guarded_launcher(&format!("echo '{OK_ENV}'"));
+        let mut r = (**l.spec.routing.as_ref().unwrap()).clone();
+        r.mode = crate::config::RoutingMode::Judge;
+        r.judge_timeout = Duration::from_millis(200);
+        r.judge_provider = Some(Arc::new(crate::router::tests::Canned(reply, delay)));
+        l.spec.routing = Some(Arc::new(r));
+        (home, l)
+    }
+
+    fn judged_item(model: Option<&str>) -> AgentItem {
+        AgentItem {
+            agent: None, task: "rename a variable".into(), cwd: None, role: None, tools: None,
+            model: model.map(Into::into), model_reason: model.map(|_| "suggested".into()),
+            description: Some("tiny edit".into()), isolation: None, name: None, scope: Vec::new(),
+        }
+    }
+
+    /// M6: the judge decides; every judge failure falls back to the
+    /// orchestrator's suggestion, then the default, and still dispatches.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn m6_judge_routes_and_every_failure_falls_back_without_blocking() {
+        let ok = r#"{"model":"alpha/gpt-5.4-mini","reason":"small edit"}"#;
+        for (reply, delay, suggestion, model, source, note) in [
+            (ok, Duration::ZERO, Some("beta/org/third"), "gpt-5.4-mini", "judge", None),
+            ("I would pick the mini one", Duration::ZERO, Some("beta/org/third"), "org/third", "orchestrator", Some("judge fallback: judge reply has no JSON")),
+            (r#"{"model":"beta/outside","reason":"x"}"#, Duration::ZERO, Some("beta/org/third"), "org/third", "orchestrator", Some("judge fallback: beta/outside is not in the pool")),
+            (r#"{"model":"beta/outside"}"#, Duration::ZERO, None, "gpt-5.4", "default", Some("not in the pool")),
+            (ok, Duration::from_secs(60), Some("beta/org/third"), "org/third", "orchestrator", Some("judge fallback: judge timed out")),
+        ] {
+            let (cwd, l) = judged_launcher(reply, delay);
+            let item = judged_item(suggestion);
+            let started = std::time::Instant::now();
+            let out = run_item(&l, &item, &item.task, AgentScope::User, cwd.path()).await;
+            // The slow judge would answer after 60s; the 200ms timeout wins.
+            assert!(started.elapsed() < Duration::from_secs(30), "judge must not block dispatch: {:?}", started.elapsed());
+            assert!(!out.is_error, "{}", out.content);
+            let e = &l.registry.snapshot()[0];
+            assert_eq!(e.route.model.as_deref(), Some(model), "{reply}");
+            assert_eq!(e.route.source.as_deref(), Some(source), "{reply}");
+            let brief = std::fs::read_to_string(e.dir.join("brief.md")).unwrap();
+            assert!(brief.contains(&format!("route_source: {source}\n")), "{brief}");
+            match note {
+                None => assert!(brief.contains("route_reason: small edit"), "{brief}"),
+                Some(n) => assert!(out.content.contains(n), "{reply}: {}", out.content),
+            }
+        }
+    }
+
+    /// Overrides and fixed routing keep the judge out entirely.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn m6_judge_skipped_when_an_override_pins_the_model() {
+        let (cwd, mut l) = judged_launcher(r#"{"model":"alpha/gpt-5.4-mini"}"#, Duration::ZERO);
+        let mut item = judged_item(None);
+        item.role = Some("verifier".into());
+        let mut r = (**l.spec.routing.as_ref().unwrap()).clone();
+        r.judge_provider = Some(Arc::new(crate::router::tests::Canned("{}", Duration::from_secs(60))));
+        r.policy_overrides_for_test("verifier", "beta/org/third");
+        l.spec.routing = Some(Arc::new(r));
+        let started = std::time::Instant::now();
+        let out = run_item(&l, &item, &item.task, AgentScope::User, cwd.path()).await;
+        assert!(!out.is_error && started.elapsed() < Duration::from_secs(30), "{:?} {}", started.elapsed(), out.content);
+        assert_eq!(l.registry.snapshot()[0].route.source.as_deref(), Some("override"));
     }
 
     #[cfg(unix)]

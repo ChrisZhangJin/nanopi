@@ -10,13 +10,16 @@
 # base_url = "https://api.anthropic.com"
 # api_kind = "anthropic"                 # optional; inferred from vendor/URL otherwise
 # key_file = "accounts/anthropic.key"
-# max_concurrency = 4                    # reserved for per-account scheduling
+# max_concurrency = 4                    # at most this many routed workers on this account at once
 
 # [accounts.gateway]
 # base_url = "https://gateway.example/v1"
 # key_env = "GATEWAY_API_KEY"
 
-# macOS only: add a generic password to Keychain with this service name.
+# macOS only: read the key from a Keychain generic password with this
+# service name, e.g. created with
+#   security add-generic-password -s nanopi.work -a nanopi -w
+# (prompts for the key; nothing is written to disk by nanopi).
 # [accounts.work]
 # base_url = "https://api.openai.com/v1"
 # key_source = "keychain"

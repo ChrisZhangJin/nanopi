@@ -228,6 +228,145 @@ TUI 中：
 - `/sessions clean` 立即按配置的策略清理。`--older-than <N>d` 删除 N 天未动的未保护会话，
   `--all-but-active` 删除所有未保护会话。会列出删掉的会话和释放的空间。
 
+## 账号与 Profile
+
+nanopi 把**密钥在哪里能用**和**你怎么工作**分开管理：
+
+- **账号（account）**写在 `~/.nanopi/accounts.toml`，一个账号对应一个服务端点和它的凭据：
+  URL、协议，以及密钥存放的位置。账号只能在用户级定义，项目配置永远不能新增账号。
+- **Profile** 是 `~/.nanopi/config.toml` 或 `profiles/<名字>/config.toml`，描述你的工作方式：
+  编排者用哪个账号的哪个模型、worker 可以用哪些模型（模型池，可以跨多个账号）、
+  路由方式、预算和合并前的验证。
+
+快速上手：
+
+```sh
+nanopi account add work          # 向导：URL、协议、密钥来源；会发一个很小的对话请求做探测
+nanopi account list              # 显示 vendor、主机、密钥来源、模型发现状态（从不显示密钥）
+nanopi models --refresh          # 拉取每个账号的模型列表
+nanopi migrate --dry-run         # 预览把旧 profile 导入为账号
+nanopi                           # 然后 /orchestrator on → 引导配置路由
+```
+
+TUI 里对应的命令：`/account`、`/models`、`/model`（只改本次会话编排者的模型）、
+`/usage`（按账号和模型统计 worker token 用量和剩余预算）、`/agents`
+（`show`、`merge`、`resolve`、`stop`）。
+
+### 账号与密钥来源
+
+参考 [`accounts.toml.example`](accounts.toml.example)。每个账号只能选一种密钥来源：
+
+| 来源 | 配置 | 说明 |
+|---|---|---|
+| 密钥文件 | `key_file = "accounts/<id>.key"` | 位于 nanopi home 下，文件权限 0600、目录 0700。`account add` 默认用它。 |
+| 环境变量 | `key_env = "GATEWAY_API_KEY"` | 启动时读取；会从所有 worker 的环境里删掉。 |
+| macOS 钥匙串 | `key_source = "keychain"`、`keychain_service = "nanopi.work"` | 通过 `/usr/bin/security` 读取，不落盘。仅限 macOS。 |
+| 内联 | `key = "ollama"` | 只允许 loopback/localhost 端点。 |
+
+在全局 profile 里设置 `[orchestrator] model = "account/model"` 就会改用这个账号。
+斜杠后面的部分是服务商真实的模型 ID，里面可以再有 `/`。启动参数和 `OPENAI_*`
+环境变量仍然可以覆盖端点；但要把某个账号的 URL 改掉，必须同时给出覆盖用的密钥，
+避免账号的密钥被悄悄发往别的 URL。
+
+### 自动迁移
+
+启动时会自动导入符合条件的旧 profile。`nanopi migrate --dry-run` 只预览，
+`nanopi migrate` 只做导入、不开会话。迁移会把改写的文件备份为 `.bak`，
+复制而不是移动密钥文件，并且仍以顶层旧配置为准（包括旧的环境变量、项目覆盖和密钥轮换），
+因为生成的 `[orchestrator]` 段里带有 `legacy_compat = true`。确认无误后删掉这一行，
+才会真正改用导入的账号。没有保存凭据、或凭据路径是相对当前目录的 profile 不会被导入，
+继续按原来的方式工作。
+
+### Profile
+
+每个 profile 是一份完整独立的全局配置，放在自己的目录里：
+
+```text
+~/.nanopi/config.toml                 "default" profile
+~/.nanopi/profiles/work/config.toml   profile "work"
+~/.nanopi/active_profile              /profile use 选中的 profile（不存在即 default）
+```
+
+`/profile list`、`/profile create <名字>`、`/profile use <名字>` 分别用于列出、创建和切换。
+优先级从高到低：`--profile <名字>` → `NANOPI_PROFILE` → `~/.nanopi/active_profile` → `default`。
+项目的 `./.nanopi/config.toml` 仍会叠加在当前 profile 之上，但对账号和路由**只能收紧**：
+唯一允许的是 `[workers] pool`，它与全局模型池取交集，不能放宽；项目里出现
+`[accounts]`、`[orchestrator]`、`[budget]`、`[verify]`，或 `[workers]` 的其它键，都会报错。
+
+### 编排者向导与跨账号模型池
+
+进入编排模式时如果还没配置路由，TUI 会引导你选择编排者模型、worker 默认模型、
+一个可以跨账号的 worker 模型池，以及路由方式。向导使用缓存的模型列表（或内置模型表），
+保存到当前 profile，并备份原配置。按 Esc 不做任何修改。
+
+```toml
+[orchestrator]
+model = "anthropic/claude-opus-4-7"
+routing = "orchestrator"              # fixed | orchestrator | judge
+# judge_model = "gateway/org/router"  # routing = "judge" 时使用
+
+[workers]
+default = "anthropic/claude-sonnet-4-5"
+pool = ["anthropic/*", "gateway/org/coder"]
+fallback = ["anthropic/claude-sonnet-4-5", "gateway/org/coder"]
+
+[workers.overrides]
+verifier = "gateway/org/coder"
+```
+
+选择顺序：profile 里的 override（先看 agent 名，再看 role）→ agent 文件里的 `model:` →
+编排者（或 judge）的选择 → `workers.default`。每个选择都要先通过 profile 和项目两级模型池的检查，
+然后才解析凭据。`account/*` 通配只包含有标注信息的模型；没有标注的模型需要写出精确的
+`account/model` 才会加入。worker 通过 `OPENAI_API_KEY` 拿到被选中账号的密钥，不会出现在命令行参数里；
+所有账号的 `key_env` 变量都会从 worker 环境中删掉。
+
+### 路由方式
+
+| `routing` | 谁决定 worker 的模型 |
+|---|---|
+| `orchestrator`（默认） | 编排者根据提示词里的模型表决定（`model` 是模型池 ID 的枚举，可附 `model_reason`）。 |
+| `fixed` | 不做选择：只看 override、agent 文件和 `workers.default`，忽略显式 `model`。 |
+| `judge` | 由单独的路由模型 `[orchestrator] judge_model = "account/model"` 决定。 |
+
+`judge` 模式下，每次没有被 override 或 agent 文件固定模型的派发，都会向 `judge_model`
+发一次无工具的请求，内容是 brief 摘要、description、role 和模型表，要求它回答
+`{"model": "...", "reason": "..."}`。它的选择同样要经过模型池、能力（vision/tools）、
+预算和账号熔断的检查。judge 未配置、请求失败、超时（5 秒）、返回的不是合法 JSON，
+或选了不允许的模型时，会退回编排者建议的 `model`，再退回 `workers.default`，
+结果里会注明 `judge fallback: …`。**judge 出问题永远不会挡住派发。** 选择成功时
+`brief.md` 会记录 `route_source: judge` 和理由。judge 的账号不需要在 worker 模型池里，
+它消耗的 token 也不计入 `[budget]`。
+
+适合用 `judge` 的情况是：编排者很贵而派发很频繁，或者编排者是一个能力较弱的本地模型。
+其它情况下 `orchestrator` 通常选得更好，因为它刚看过代码，知道难点在哪里。
+
+### 预算、并发与故障切换
+
+worker 的排队顺序：`agent.max_concurrency`、账号的 `max_concurrency`、
+前沿模型的 `budget.max_frontier_parallel`。`[budget]` 统计子进程上报的输入和输出 token。
+某个模型或整个运行的预算用完后，新的和排队中的任务会改用 `workers.fallback`
+里第一个可用的模型，结果中注明 `downgraded: budget`。
+
+worker 遇到限流、5xx、鉴权或网络错误时，会用同一份 brief 在下一个 fallback 模型上重试一次，
+记录 `route_source: fallback` 和 `route_previous`，第一次的 transcript 和 report 保存在
+`first-attempt/` 中。设置 `workers.fallback_cross_account = false` 可以禁止跨账号切换。
+鉴权失败会让该账号在本次运行中熔断 10 分钟。
+
+### Worktree 并行、合并队列与验证
+
+并行写代码的 agent 可以各自使用一个 git worktree（`isolation: "worktree"`，
+或开启 `[workers] auto_worktree = true` 后自动隔离）。并行任务可以声明 `scope`
+（会写入的路径 glob），scope 有重叠时给出警告。完成的 worktree 通过一个队列逐个合并回你的工作树：
+
+- `[verify] command` 先在 worktree 里运行，失败时保留分支并标记为 `verify_failed`；
+  一批任务合并后，还会在主工作树上再跑一次。
+- 你的工作树有未提交的修改时，合并进入 `pending`：每 15 秒重试一次，最长
+  `[workers] merge_wait_minutes` 分钟（默认 10），`/agents merge <id>` 可以立即重试。
+- 真正的冲突会中止合并并保留分支。`/agents resolve <id>` 会在该 worktree
+  里派一个解决冲突的 agent，完成后重新合并。只有你手动执行时才会运行。
+
+合并始终使用 merge commit。
+
 ## 模型表（`~/.nanopi/models.json`）
 
 nanopi 需要知道模型的 **context window**，用途有两个：状态栏的用量进度条，
@@ -307,7 +446,8 @@ agent（包括已结束的）；按 <kbd>Enter</kbd> 会把该 agent 的详情�
 已知代号下方附有中文人物简传。详见 [docs/agents.md](docs/agents.md)。
 
 并行写代码的 agent 可以各自用一个 git worktree（`isolation: "worktree"`），
-结束后自动合并，有冲突则升级给你处理。
+结束后经合并队列逐个合并，有冲突则保留分支交给你处理。详见
+[Worktree 并行、合并队列与验证](#worktree-并行合并队列与验证)。
 
 想回到经典的单 agent 模式（主 agent 自己读文件、改文件、跑命令），在会话
 里用 `/orchestrator off`，或在启动时配置：

@@ -26,6 +26,12 @@ pub struct WorkerRouting {
     pub mode: RoutingMode,
     pub models: Vec<WorkerModel>,
     pub default_id: String,
+    /// `[orchestrator] judge_model` (M6, `routing = "judge"` only).
+    pub judge_model: Option<ModelRef>,
+    /// Test hook: answer judge calls with this provider instead of
+    /// resolving `judge_model` against the account store.
+    pub(crate) judge_provider: Option<std::sync::Arc<dyn crate::agent::loop_::Provider>>,
+    pub(crate) judge_timeout: std::time::Duration,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -124,6 +130,9 @@ impl WorkerRouting {
             mode,
             models: models.into_values().collect(),
             default_id,
+            judge_model: cfg.orchestrator.as_ref().and_then(|o| o.judge_model.clone()).filter(|m| !m.is_wildcard()),
+            judge_provider: None,
+            judge_timeout: crate::router::JUDGE_TIMEOUT,
         })
     }
 
@@ -155,6 +164,41 @@ impl WorkerRouting {
         reason: Option<&str>,
         additional: Option<&WorkersSection>,
     ) -> Result<(&WorkerModel, RouteRecord), String> {
+        self.select_from(name, role, file, choice, reason, "orchestrator", additional)
+    }
+
+    /// Whether a configured override or the agent file decides the model,
+    /// so neither the orchestrator nor a judge gets a say.
+    pub(crate) fn pinned(&self, name: &str, role: Option<&str>, file: Option<&str>) -> bool {
+        file.is_some()
+            || self.policy.overrides.as_ref().is_some_and(|m| {
+                m.contains_key(name) || role.is_some_and(|r| m.contains_key(r))
+            })
+    }
+
+    /// The judge's account and model, resolved like any worker endpoint.
+    /// Never part of the worker pool: it only answers a routing question.
+    pub(crate) fn judge_endpoint(
+        &self,
+        env: impl Fn(&str) -> Option<String>,
+    ) -> Result<ResolvedEndpoint, String> {
+        let r = self.judge_model.as_ref().ok_or("no [orchestrator] judge_model configured")?;
+        self.store.resolve_model(r, &self.default_account, env)
+    }
+
+    /// [`select`](Self::select) with the label recorded for an explicit
+    /// choice (`orchestrator` or `judge`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn select_from(
+        &self,
+        name: &str,
+        role: Option<&str>,
+        file: Option<&str>,
+        choice: Option<&str>,
+        reason: Option<&str>,
+        chooser: &'static str,
+        additional: Option<&WorkersSection>,
+    ) -> Result<(&WorkerModel, RouteRecord), String> {
         let pinned = self
             .policy
             .overrides
@@ -165,7 +209,7 @@ impl WorkerRouting {
         } else if let Some(m) = file {
             (m.to_owned(), "agent_file")
         } else if let Some(m) = choice.filter(|_| self.mode != RoutingMode::Fixed) {
-            (m.to_owned(), "orchestrator")
+            (m.to_owned(), chooser)
         } else {
             (self.default_id.clone(), "default")
         };
@@ -204,7 +248,7 @@ impl WorkerRouting {
                 account: Some(m.account.clone()),
                 model: Some(m.model.clone()),
                 source: Some(source.into()),
-                reason: (source == "orchestrator")
+                reason: (source == chooser && choice.is_some())
                     .then_some(reason)
                     .flatten()
                     .map(str::to_owned),
@@ -267,6 +311,13 @@ impl WorkerRouting {
             .allows_model(&m.account, &m.model, &self.default_account)
             && additional
                 .is_none_or(|w| w.allows_model(&m.account, &m.model, &self.default_account))
+    }
+}
+
+#[cfg(test)]
+impl WorkerRouting {
+    pub(crate) fn policy_overrides_for_test(&mut self, name: &str, model: &str) {
+        self.policy.overrides.get_or_insert_with(Default::default).insert(name.into(), model.parse().unwrap());
     }
 }
 

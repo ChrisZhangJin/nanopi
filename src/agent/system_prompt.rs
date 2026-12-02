@@ -238,6 +238,8 @@ pub fn worker_roster(routing: &crate::worker_routing::WorkerRouting) -> String {
     }
     if routing.mode == crate::config::RoutingMode::Fixed {
         out.push_str("Fixed routing: omit `model`; configured agent pins and the worker default decide.\n");
+    } else if routing.mode == crate::config::RoutingMode::Judge {
+        out.push_str("Judge routing: a separate router model picks each worker's model from this roster. An explicit `model` is only a suggestion used when the router fails or picks something unavailable; usually omit it.\n");
     } else {
         out.push_str("Choose the cheapest model that can reliably do the job (cost scores are relative, not prices). Reserve frontier models for hard, ambiguous, or high-risk work. Use `model_reason` to briefly explain an explicit choice; omit `model` for the default.\n");
     }

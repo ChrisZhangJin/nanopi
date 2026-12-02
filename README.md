@@ -259,7 +259,33 @@ In the TUI:
 4 session(s), 5.7 MiB total, 3 protected · policy: keep 30d, cap 500 MiB
 ```
 
-## Profiles
+## Accounts and profiles
+
+nanopi separates **where a key works** from **how you work**:
+
+- An **account** (`~/.nanopi/accounts.toml`) is one provider endpoint and its
+  credential: URL, protocol, and where the key lives. Accounts are
+  user-level only. A project config can never add one.
+- A **profile** (`~/.nanopi/config.toml`, or `profiles/<name>/config.toml`) is
+  how you work: which account/model the orchestrator uses, which models
+  workers may use (the *pool*, possibly across several accounts), routing,
+  budget and merge verification.
+
+Quick tour:
+
+```sh
+nanopi account add work          # wizard: URL, protocol, key source; probes one chat request
+nanopi account list              # vendor, host, key source, discovery status (never key values)
+nanopi models --refresh          # discover each account's models
+nanopi migrate --dry-run         # preview importing legacy profiles into accounts
+nanopi                           # then /orchestrator on → guided routing setup
+```
+
+In the TUI: `/account`, `/models`, `/model` (session-only orchestrator model),
+`/usage` (worker tokens by account and model, budget left), `/agents`
+(`show`, `merge`, `resolve`, `stop`).
+
+### Profiles
 
 A profile is a complete, independent global config in its own folder, so you
 can keep e.g. a work gateway, a personal key and a local model side by side and
@@ -326,8 +352,15 @@ profile leaves out. Names may use `A-Z a-z 0-9 - _` (up to 64 characters).
 
 Define reusable provider accounts in `~/.nanopi/accounts.toml` (see
 [`accounts.toml.example`](accounts.toml.example)). Each account keeps its URL,
-protocol and credential source together: a private key file under `accounts/`,
-an environment variable, macOS Keychain, or an inline key for a local endpoint.
+protocol and credential source together. Choose exactly one source:
+
+| Source | Setting | Notes |
+|---|---|---|
+| Key file | `key_file = "accounts/<id>.key"` | Under the nanopi home; file mode 0600, folder 0700. The default from `account add`. |
+| Environment | `key_env = "GATEWAY_API_KEY"` | Read at startup; removed from every worker's environment. |
+| macOS Keychain | `key_source = "keychain"`, `keychain_service = "nanopi.work"` | Read with `/usr/bin/security`; nothing on disk. macOS only. |
+| Inline | `key = "ollama"` | Only for loopback/localhost endpoints. |
+
 Opt into a named account by setting `[orchestrator] model = "account/model"`
 in a global profile. Project configs cannot define accounts or change that
 selection. Startup flags and `OPENAI_*` variables still override the endpoint;
@@ -398,7 +431,38 @@ and report are kept in `first-attempt/`. Fallback may cross accounts unless
 unless git confirms the checkout is unchanged. An auth failure blocks that
 account for this run for 10 minutes. Vision/tool capability conflicts are
 refused, and a brief estimated above 60% of known context gets a warning.
-`judge` currently behaves as `orchestrator`.
+
+#### Routing modes
+
+| `routing` | Who picks a worker's model |
+|---|---|
+| `orchestrator` (default) | The orchestrator, from the roster in its prompt (`model` is an enum of pool IDs, with an optional `model_reason`). |
+| `fixed` | Nobody: overrides, agent files and `workers.default` decide. Explicit `model` is ignored. |
+| `judge` | A separate router model (`[orchestrator] judge_model = "account/model"`). |
+
+In `judge` mode each dispatch that isn't pinned by an override or agent file
+makes one tool-free request to `judge_model`. The request contains a short
+summary of the brief, the description, the role and the roster. The reply
+must be `{"model": "...", "reason": "..."}`. The pick goes through the same
+checks as any other (pool and project pool, vision/tool capability, budget,
+account circuit). If the judge is missing, fails, times out (5 s), replies
+with anything but valid JSON, or picks something not allowed, the dispatch
+falls back to the orchestrator's suggested `model` and then to
+`workers.default`. The reason is shown as `judge fallback: …` in the
+result. A judge problem never blocks a dispatch. A successful pick records
+`route_source: judge` and the judge's reason in `brief.md`. The judge's
+account need not be in the worker pool. Its tokens are not counted in
+`[budget]`.
+
+Use `judge` when the orchestrator is expensive and dispatches very often, or
+when it is a weak local model. Otherwise `orchestrator` routes better: it has
+just scouted the code and knows what's hard.
+
+#### Worktrees, merge queue and verify
+
+Parallel writers can each work in their own git worktree. See
+[Orchestrator mode](#orchestrator-mode) for `isolation`, `scope`,
+`auto_worktree`, `[verify]`, pending merges and `/agents merge|resolve`.
 
 ### Account and model commands
 
