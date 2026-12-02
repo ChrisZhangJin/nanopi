@@ -49,7 +49,6 @@ use std::process::Stdio;
 use std::sync::OnceLock;
 
 use async_trait::async_trait;
-use regex::RegexBuilder;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
@@ -108,13 +107,9 @@ impl Tool for GrepTool {
             .ok_or_else(|| ToolError::InvalidArgs("pattern must be a string".into()))?;
         let ci = args["case_insensitive"].as_bool().unwrap_or(false);
         let all = args["all"].as_bool().unwrap_or(false);
-        // `unicode(false)` uses ASCII case-folding, which is enough for
-        // our line-oriented use case and doesn't require the `regex`
-        // crate's optional `unicode-case` feature.
-        let re = RegexBuilder::new(pattern)
-            .case_insensitive(ci)
-            .unicode(false)
-            .build()
+        // Bytes regex, `unicode(false)`: ASCII case-folding and the same
+        // language as rg's `--no-unicode` — see `tool::build_regex`.
+        let re = crate::tool::build_regex(pattern, ci)
             .map_err(|e| ToolError::InvalidArgs(format!("invalid regex: {e}")))?;
         let base_str = args["path"].as_str().unwrap_or(".");
         let base = resolve_path_within(&ctx.cwd, base_str)?;
@@ -387,7 +382,7 @@ use crate::paths::is_within_agents_root;
 fn search_builtin(
     base: &Path,
     root: &Path,
-    re: &regex::Regex,
+    re: &regex::bytes::Regex,
     all: bool,
     agents_root: &Path,
     matches: &mut Vec<String>,
@@ -415,7 +410,7 @@ fn search_builtin(
 fn walk(
     root: &Path,
     dir: &Path,
-    re: &regex::Regex,
+    re: &regex::bytes::Regex,
     all: bool,
     depth: usize,
     agents_root: &Path,
@@ -469,7 +464,7 @@ fn walk(
 fn grep_file(
     root: &Path,
     file: &Path,
-    re: &regex::Regex,
+    re: &regex::bytes::Regex,
     out: &mut Vec<String>,
     truncated: &mut bool,
     files_scanned: &mut usize,
@@ -495,7 +490,7 @@ fn grep_file(
     let rel = file.strip_prefix(root).unwrap_or(file);
     let rel_str = rel.to_string_lossy();
     for (i, line) in text.lines().enumerate() {
-        if re.is_match(line) {
+        if re.is_match(line.as_bytes()) {
             if out.len() >= MAX_MATCHES {
                 *truncated = true;
                 return;
@@ -632,11 +627,7 @@ mod tests {
         } else {
             base.parent().unwrap().to_path_buf()
         };
-        let re = RegexBuilder::new(pattern)
-            .case_insensitive(ci)
-            .unicode(false)
-            .build()
-            .unwrap();
+        let re = crate::tool::build_regex(pattern, ci).unwrap();
         let mut matches = Vec::new();
         let mut truncated = false;
         let mut scanned = 0usize;
@@ -712,6 +703,12 @@ mod tests {
             json!({"pattern": "nothing", "path": "b.txt"}),
             json!({"pattern": "hello", "path": "sub"}),
             json!({"pattern": "no-such-string-anywhere"}),
+            // `.`, `[^…]` and `\w`/`\b` — "can match invalid UTF-8" /
+            // "Unicode-aware Perl class not found" under the old str regex.
+            json!({"pattern": "hello.world"}),
+            json!({"pattern": "h[^x]llo"}),
+            json!({"pattern": "\\bfoo\\b \\w+"}),
+            json!({"pattern": "h.llo", "case_insensitive": true}),
         ] {
             let rg_out = run(&dir, args.clone(), true).await;
             let bi_out = run(&dir, args.clone(), false).await;
@@ -720,6 +717,97 @@ mod tests {
                 lines(&bi_out),
                 "engines disagreed for {args}"
             );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Regression: this pattern (`.` + `\(`) was rejected as InvalidArgs
+    /// "pattern can match invalid UTF-8" because the preflight was a str
+    /// regex with `unicode(false)`. Must be accepted and match on both
+    /// engines, with identical results.
+    const REPORTED: &str = r"pub async fn generate_tasks|same.content|task_id\(";
+
+    fn reported_corpus() -> PathBuf {
+        let dir = tmp();
+        std::fs::write(
+            dir.join("lib.rs"),
+            "pub async fn generate_tasks() {}\nlet x = same_content;\nfoo(task_id(1));\nunrelated\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("notes.txt"), "same content here\naxc a[^b]c\n").unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn reported_pattern_is_accepted_by_tool() {
+        let dir = reported_corpus();
+        let ctx = ToolContext { cwd: dir.clone() };
+        for pat in [REPORTED, "same.content", "a[^b]c", r"foo\(", r"\xFF|\w+_tasks"] {
+            let r = GrepTool.execute(json!({"pattern": pat}), &ctx).await;
+            assert!(r.is_ok(), "{pat:?} rejected: {:?}", r.err());
+        }
+        let out = GrepTool
+            .execute(json!({"pattern": REPORTED}), &ctx)
+            .await
+            .unwrap();
+        let got = lines(&out);
+        assert_eq!(
+            got,
+            vec![
+                "lib.rs:1:pub async fn generate_tasks() {}",
+                "lib.rs:2:let x = same_content;",
+                "lib.rs:3:foo(task_id(1));",
+                "notes.txt:1:same content here",
+            ],
+            "engine {:?}",
+            out.metadata
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn reported_pattern_builtin_engine() {
+        let dir = reported_corpus();
+        let bi = lines(&run(&dir, json!({"pattern": REPORTED}), false).await);
+        assert_eq!(bi.len(), 4, "got: {bi:?}");
+        let neg = lines(&run(&dir, json!({"pattern": "a[^b]c"}), false).await);
+        assert_eq!(neg, vec!["notes.txt:2:axc a[^b]c"]);
+        let ci = lines(&run(&dir, json!({"pattern": "SAME.CONTENT", "case_insensitive": true}), false).await);
+        assert_eq!(ci.len(), 2, "got: {ci:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn reported_pattern_engines_agree() {
+        if crate::util::which::which("rg").is_none() {
+            eprintln!("skipping: rg not installed");
+            return;
+        }
+        let dir = reported_corpus();
+        for args in [
+            json!({"pattern": REPORTED}),
+            json!({"pattern": "same.content"}),
+            json!({"pattern": "a[^b]c"}),
+            json!({"pattern": r"foo\("}),
+            json!({"pattern": "SAME.CONTENT", "case_insensitive": true}),
+        ] {
+            let rg_out = lines(&run(&dir, args.clone(), true).await);
+            let bi_out = lines(&run(&dir, args.clone(), false).await);
+            assert!(!rg_out.is_empty(), "no rg matches for {args}");
+            assert_eq!(rg_out, bi_out, "engines disagreed for {args}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Unicode classes stay invalid — rg `--no-unicode` rejects them too,
+    /// so accepting them here would make the language engine-dependent.
+    #[tokio::test]
+    async fn unicode_classes_remain_invalid_args() {
+        let dir = tmp();
+        let ctx = ToolContext { cwd: dir.clone() };
+        for pat in [r"\p{L}", "[é]"] {
+            let r = GrepTool.execute(json!({"pattern": pat}), &ctx).await;
+            assert!(matches!(r, Err(ToolError::InvalidArgs(_))), "{pat:?}: {r:?}");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

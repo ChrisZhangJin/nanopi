@@ -12,7 +12,6 @@
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
-use regex::Regex;
 use serde_json::{json, Value};
 
 use crate::agent::context::ToolSpec;
@@ -63,7 +62,9 @@ impl Tool for FindTool {
         let pattern = args["pattern"]
             .as_str()
             .ok_or_else(|| ToolError::InvalidArgs("pattern must be a string".into()))?;
-        let re = Regex::new(pattern)
+        // Same compiled language as `grep` (ASCII `\w`/`\b`/`(?i)`),
+        // which the feature-less Unicode mode would reject.
+        let re = crate::tool::build_regex(pattern, false)
             .map_err(|e| ToolError::InvalidArgs(format!("invalid regex: {e}")))?;
         let base_str = args["path"].as_str().unwrap_or(".");
         let all = args["all"].as_bool().unwrap_or(false);
@@ -114,7 +115,7 @@ use crate::paths::is_within_agents_root;
 fn walk(
     root: &Path,
     dir: &Path,
-    re: &Regex,
+    re: &regex::bytes::Regex,
     all: bool,
     depth: usize,
     out: &mut Vec<String>,
@@ -149,7 +150,7 @@ fn walk(
         }
         let rel = full.strip_prefix(root).unwrap_or(&full);
         let rel_str = rel.to_string_lossy();
-        if re.is_match(&rel_str) {
+        if re.is_match(rel_str.as_bytes()) {
             out.push(rel_str.into_owned());
         }
         if is_dir {
@@ -230,6 +231,24 @@ mod tests {
         let ctx = ToolContext { cwd: dir.clone() };
         let r = FindTool.execute(json!({"pattern": "["}), &ctx).await;
         assert!(matches!(r, Err(ToolError::InvalidArgs(_))));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Regression: `.`/`[^…]` were fine here (Unicode str regex) but
+    /// `\w`/`\b`/`(?i)` were rejected for want of Unicode tables. Both
+    /// families must now compile, with the same language as `grep`.
+    #[tokio::test]
+    async fn dot_negated_class_and_perl_classes_work() {
+        let dir = tmp();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/same_content.rs"), "").unwrap();
+        std::fs::write(dir.join("src/other.rs"), "").unwrap();
+        let ctx = ToolContext { cwd: dir.clone() };
+        for pat in ["same.content", r"same[^/]content\.rs$", r"\bsame_\w+\.rs$", r"(?i)SAME.CONTENT"] {
+            let out = FindTool.execute(json!({"pattern": pat}), &ctx).await.unwrap();
+            assert!(out.content.contains("same_content.rs"), "{pat:?}: {}", out.content);
+            assert!(!out.content.contains("other.rs"), "{pat:?}: {}", out.content);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

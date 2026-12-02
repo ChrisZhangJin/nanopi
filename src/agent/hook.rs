@@ -460,8 +460,8 @@ pub fn matcher_matches(matcher: &str, tool_name: &str) -> bool {
     if matcher.is_empty() || matcher == "*" {
         return true;
     }
-    match regex::Regex::new(matcher) {
-        Ok(re) => re.is_match(tool_name),
+    match crate::tool::build_regex(matcher, false) {
+        Ok(re) => re.is_match(tool_name.as_bytes()),
         Err(_) => false, // invalid regex silently fails closed
     }
 }
@@ -501,7 +501,7 @@ pub fn validate_hooks(event: HookEvent, hooks: &[HookConfig]) -> Result<(), Stri
                 event.pi_name(),
             ));
         }
-        regex::Regex::new(&h.matcher)
+        crate::tool::build_regex(&h.matcher, false)
             .map_err(|e| format!("hook #{i} matcher {:?} is invalid regex: {e}", h.matcher))?;
     }
     Ok(())
@@ -1081,6 +1081,24 @@ mod tests {
             "truncation must not emit a partial codepoint"
         );
         assert!(body.len() <= MESSAGE_END_RESPONSE_MAX_BYTES);
+    }
+
+    /// Same regex language as `grep`/`find`: ASCII `\w`/`\b`/`(?i)` and
+    /// `.` all compile (the feature-less Unicode mode rejected `\w`).
+    #[test]
+    fn matcher_accepts_dot_negated_and_perl_classes() {
+        assert!(matcher_matches("^mcp__.*__search$", "mcp__github__search"));
+        assert!(matcher_matches("^[^b]ash$", "dash"));
+        assert!(!matcher_matches("^[^b]ash$", "bash"));
+        assert!(matcher_matches(r"^\w+$", "read_file"));
+        assert!(matcher_matches("(?i)^BASH$", "bash"));
+        let h = HookConfig {
+            matcher: r"^\w+$".into(),
+            kind: "command".into(),
+            command: "x".into(),
+            timeout: 1000,
+        };
+        assert!(validate_hooks(HookEvent::ToolExecutionStart, &[h]).is_ok());
     }
 
     #[test]

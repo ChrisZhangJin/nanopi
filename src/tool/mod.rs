@@ -397,6 +397,27 @@ pub enum ExecutionMode {
 /// normalized further.
 pub const MCP_TOOL_PREFIX: &str = "mcp__";
 
+/// Compile a model- or user-supplied regex the one way every built-in
+/// matcher (`grep`, `find`, hook matchers) does it.
+///
+/// The crate is built with `regex` default features off (binary size),
+/// so no Unicode tables are compiled in: a Unicode-mode regex rejects
+/// `\w`, `\d`, `\b` and `(?i)`. And a *str* regex with `unicode(false)`
+/// rejects anything that could match a non-UTF-8 byte — `.`, `[^x]`,
+/// `\xFF` — with "pattern can match invalid UTF-8", which is how
+/// `same.content` became an invalid grep pattern. A `bytes::Regex` with
+/// `unicode(false)` has neither problem: Perl classes and case folding
+/// are ASCII, `.` is any byte but `\n`, and that is exactly ripgrep's
+/// `--no-unicode` language, so the grep engines accept the same set.
+/// Non-ASCII *literals* still match their UTF-8 bytes; only Unicode
+/// classes (`\p{L}`, `[é]`) are rejected, by rg as well.
+pub(crate) fn build_regex(pattern: &str, case_insensitive: bool) -> Result<regex::bytes::Regex, regex::Error> {
+    regex::bytes::RegexBuilder::new(pattern)
+        .case_insensitive(case_insensitive)
+        .unicode(false)
+        .build()
+}
+
 /// The stateless half of [`ToolRegistry::canonical_name`]: lowercase,
 /// then strip a trailing `_tool` unless the name is MCP-namespaced.
 ///
