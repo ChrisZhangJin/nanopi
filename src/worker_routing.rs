@@ -140,6 +140,7 @@ impl WorkerRouting {
         self.models.iter().map(|m| m.id.as_str()).collect()
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn resolve(
         &self,
         parent: &ResolvedEndpoint,
@@ -180,9 +181,16 @@ impl WorkerRouting {
     /// Never part of the worker pool: it only answers a routing question.
     pub(crate) fn judge_endpoint(
         &self,
+        parent: &ResolvedEndpoint,
         env: impl Fn(&str) -> Option<String>,
     ) -> Result<ResolvedEndpoint, String> {
         let r = self.judge_model.as_ref().ok_or("no [orchestrator] judge_model configured")?;
+        let account = r.account_or(&self.default_account);
+        // A legacy (implicit) account has no store entry: reuse the
+        // parent's connection, as worker routing does.
+        if account == parent.account_id && account.starts_with('@') {
+            return Ok(ResolvedEndpoint { model: r.model().to_owned(), ..parent.clone() });
+        }
         self.store.resolve_model(r, &self.default_account, env)
     }
 
@@ -504,6 +512,20 @@ verifier = 'beta/claude-sonnet-4-5'
             .unwrap();
         assert_eq!(e.model, "gpt-5.4");
         assert_eq!(route.source.as_deref(), Some("default"));
+    }
+
+    #[test]
+    fn judge_endpoint_resolves_named_account_and_ignores_wildcards() {
+        let (home, store, mut cfg, ep) = fixture();
+        cfg.orchestrator.as_mut().unwrap().judge_model = Some("beta/org/router".parse().unwrap());
+        let r = WorkerRouting::new(home.path(), store.clone(), &cfg, &ep).unwrap();
+        let judge = r.judge_endpoint(&ep, key).unwrap();
+        assert_eq!((judge.account_id.as_str(), judge.model.as_str(), judge.api_key.as_str()), ("beta", "org/router", "fixture-beta"));
+        // The judge only advises; it is never added to the worker pool.
+        assert!(!r.ids().contains(&"beta/org/router"));
+        cfg.orchestrator.as_mut().unwrap().judge_model = Some("beta/*".parse().unwrap());
+        let r = WorkerRouting::new(home.path(), store, &cfg, &ep).unwrap();
+        assert!(r.judge_endpoint(&ep, key).is_err());
     }
 
     #[test]

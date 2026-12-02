@@ -1066,30 +1066,31 @@ impl OrchestratorSetup {
         let answer = answer.trim();
         let index = |s: &str| s.parse::<usize>().ok().and_then(|n| n.checked_sub(1)).filter(|n| *n < self.models.len())
             .ok_or_else(|| format!("Enter a model number from 1 to {}", self.models.len()));
-        if self.orchestrator.is_none() {
-            self.orchestrator = Some(index(answer)?);
-        } else if self.default.is_none() {
-            self.default = Some(index(answer)?);
-        } else if self.pool.is_none() {
-            let mut pool = answer.split(|c: char| c == ',' || c.is_whitespace()).filter(|s| !s.is_empty()).map(index).collect::<Result<Vec<_>, _>>()?;
-            pool.push(self.default.unwrap());
-            pool.sort_unstable();
-            pool.dedup();
-            self.pool = Some(pool);
-        } else {
-            let routing = match answer {
-                "" | "1" | "orchestrator" => "orchestrator",
-                "2" | "fixed" => "fixed",
-                _ => return Err("Choose 1 (orchestrator) or 2 (fixed)".into()),
-            };
-            return Ok(Some(OrchestratorAnswers {
-                model: self.models[self.orchestrator.unwrap()].id.clone(),
-                default: self.models[self.default.unwrap()].id.clone(),
-                pool: self.pool.as_ref().unwrap().iter().map(|&i| self.models[i].id.clone()).collect(),
-                routing,
-            }));
-        }
-        Ok(None)
+        let (Some(orchestrator), Some(default), Some(pool)) = (self.orchestrator, self.default, self.pool.as_ref()) else {
+            if self.orchestrator.is_none() {
+                self.orchestrator = Some(index(answer)?);
+            } else if let Some(default) = self.default {
+                let mut pool = answer.split(|c: char| c == ',' || c.is_whitespace()).filter(|s| !s.is_empty()).map(index).collect::<Result<Vec<_>, _>>()?;
+                pool.push(default);
+                pool.sort_unstable();
+                pool.dedup();
+                self.pool = Some(pool);
+            } else {
+                self.default = Some(index(answer)?);
+            }
+            return Ok(None);
+        };
+        let routing = match answer {
+            "" | "1" | "orchestrator" => "orchestrator",
+            "2" | "fixed" => "fixed",
+            _ => return Err("Choose 1 (orchestrator) or 2 (fixed)".into()),
+        };
+        Ok(Some(OrchestratorAnswers {
+            model: self.models[orchestrator].id.clone(),
+            default: self.models[default].id.clone(),
+            pool: pool.iter().map(|&i| self.models[i].id.clone()).collect(),
+            routing,
+        }))
     }
 }
 

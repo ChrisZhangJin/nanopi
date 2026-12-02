@@ -989,7 +989,7 @@ async fn judge_item(
     let input = crate::router::JudgeInput { brief: task, description: item.description.as_deref(), role, roster: &roster };
     let provider: Arc<dyn crate::agent::loop_::Provider> = match &routing.judge_provider {
         Some(p) => Arc::clone(p),
-        None => match routing.judge_endpoint(|k| std::env::var(k).ok()) {
+        None => match l.spec.parent.as_ref().ok_or(()).and_then(|p| routing.judge_endpoint(p, |k| std::env::var(k).ok()).map_err(|_| ())) {
             Ok(ep) => Arc::from(crate::provider::build(
                 crate::provider::ApiKind::from_config_opt(ep.api_kind.as_deref()), &ep.base_url, &ep.api_key, &ep.model, Some(ep.vendor()), ep.inline_think_tags,
             )),
@@ -2147,7 +2147,7 @@ fn prepare_routed_run(
                 // orchestrator's suggestion, then the worker default.
                 let mut note = match judged {
                     Ok(d) => match routing.select_from(&agent.name, role, agent.model.as_deref(), Some(&d.model), Some(&d.reason), "judge", additional.as_ref()) {
-                        Err(_) => Err(format!("judge fallback: {} is not in the pool", d.model.chars().take(80).collect::<String>())),
+                        Err(_) => Err(format!("judge fallback: {} is not in the pool", d.model.chars().filter(|c| !c.is_control()).take(80).collect::<String>())),
                         Ok((m, _)) if needs.check(m).is_err() => Err(format!("judge fallback: {}", needs.check(m).unwrap_err())),
                         Ok((m, _)) if worker_block(reg, &l.spec, &m.account, &m.model).is_some() => {
                             Err(format!("judge fallback: {} blocked ({})", m.id, worker_block(reg, &l.spec, &m.account, &m.model).unwrap_or_default()))
@@ -2707,7 +2707,7 @@ fn spawn_tracked(
         let capped = cap_report(text, &report_path);
         let notes = out.as_ref().and_then(|out| out.metadata.as_ref())
             .and_then(|meta| meta["route_notes"].as_array());
-        let routed_report = notes.and_then(|_| out.as_ref()).map(|out| cap_report(out.content.clone(), &report_path));
+        let routed_report = notes.and(out.as_ref()).map(|out| cap_report(out.content.clone(), &report_path));
         let entry = AgentRegistry::report_entry(&id_task, final_state, routed_report.as_deref().unwrap_or(&capped));
         match reply {
             Some(tx) => {
