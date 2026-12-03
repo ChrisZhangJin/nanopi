@@ -58,12 +58,15 @@ pub fn model_label(account: &str, model: &str) -> String {
     }
 }
 
+/// Chat-capable discovered models across all accounts. Speech, image,
+/// embedding and similar models a gateway lists are dropped here, so they
+/// never reach the setup wizard or a wildcard (`account/*`) pool.
 pub fn discovered(home: &Path, store: &AccountStore) -> Vec<WorkerModel> {
     discovery::snapshots(home, store, None)
         .unwrap_or_default()
         .iter()
         .flat_map(|list| {
-            list.models.iter().filter_map(|m| {
+            list.models.iter().filter(|m| m.is_chat()).filter_map(|m| {
                 let id = discovery::model_ref(&list.account, &m.id)?.to_string();
                 Some(WorkerModel {
                     id,
@@ -117,6 +120,15 @@ impl WorkerRouting {
         for r in pinned.filter(|r| !r.is_wildcard()) {
             let account = r.account_or(&default_account);
             if store.accounts().contains_key(account) || account == parent.account_id {
+                // User intent wins, but say so: a tts/image model will fail as a worker.
+                let kind = crate::models::capability(r.model());
+                if kind != crate::models::ModelKind::Chat {
+                    crate::note!(
+                        "nanopi: worker pool entry {} looks like a {} model, not a chat model; keeping it because it is listed explicitly",
+                        model_label(account, r.model()),
+                        kind.as_str()
+                    );
+                }
                 insert(catalogue_model(account, r.model()));
             }
         }
@@ -551,5 +563,28 @@ verifier = 'beta/claude-sonnet-4-5'
             )
             .unwrap_err();
         assert!(err.ends_with("(none)"));
+    }
+
+    #[test]
+    fn wildcard_pool_excludes_non_chat_but_explicit_pin_wins() {
+        let (home, store, mut cfg, ep) = fixture();
+        let alpha = &store.accounts()["alpha"];
+        discovery::seed_cache(home.path(), "alpha", alpha, &[
+            "gpt-5.4", "openai/gpt-5", "tts-1", "gpt-image-1", "openai/high/1024-x-1024/gpt-image-1",
+            "text-embedding-3-small", "whisper-1",
+        ]);
+        let all = discovered(home.path(), &store);
+        assert!(all.iter().all(|m| crate::models::is_chat_model(&m.model)));
+        // Prefixed id gets catalogue tags, so the wildcard picks it up.
+        assert!(all.iter().any(|m| m.id == "alpha/openai/gpt-5" && m.tags != Tags::EMPTY));
+        let w = cfg.workers.as_mut().unwrap();
+        w.pool = Some(vec!["alpha/*".parse().unwrap(), "alpha/whisper-1".parse().unwrap()]);
+        let r = WorkerRouting::new(home.path(), store, &cfg, &ep).unwrap();
+        let ids = r.ids();
+        assert!(ids.contains(&"alpha/gpt-5.4") && ids.contains(&"alpha/openai/gpt-5"));
+        for hidden in ["alpha/tts-1", "alpha/gpt-image-1", "alpha/text-embedding-3-small"] {
+            assert!(!ids.contains(&hidden), "{hidden} leaked into {ids:?}");
+        }
+        assert!(ids.contains(&"alpha/whisper-1"), "explicit pin is honoured");
     }
 }

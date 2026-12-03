@@ -80,11 +80,184 @@ pub fn model_vendor(model_id: &str) -> Option<&'static str> {
 }
 
 /// Shared lookup backing both [`context_window`] and [`model_vendor`].
+///
+/// Exact/longest-prefix match on the whole id first. Gateways (LiteLLM,
+/// OpenRouter, Vertex, Bedrock) prefix upstream ids with a route such as
+/// `anthropic/` or `openai/high/1024-x-1024/`, so on a miss retry on the
+/// segment after the last `/`, with Bedrock-style `anthropic.` vendor
+/// prefixes removed. The full id is always tried first, so a catalogue
+/// entry that itself contains `/` keeps winning.
 pub fn lookup(model_id: &str) -> Option<&'static ModelInfo> {
-    let id_lc = model_id.to_ascii_lowercase();
-    catalogue()
-        .iter()
-        .find(|m| id_lc.starts_with(&m.id.to_ascii_lowercase()))
+    let find = |id: &str| {
+        let id_lc = id.to_ascii_lowercase();
+        catalogue()
+            .iter()
+            .find(|m| id_lc.starts_with(&m.id.to_ascii_lowercase()))
+    };
+    find(model_id).or_else(|| {
+        let last = model_id.rsplit('/').next().unwrap_or(model_id);
+        let bare = strip_vendor_dot(last);
+        (bare != model_id && !bare.is_empty()).then(|| find(bare)).flatten()
+    })
+}
+
+/// Bedrock-style `anthropic.claude-…` / `us.anthropic.claude-…` → `claude-…`.
+fn strip_vendor_dot(id: &str) -> &str {
+    const VENDORS: &[&str] = &["anthropic.", "meta.", "amazon.", "mistral.", "cohere.", "ai21.", "deepseek.", "qwen.", "openai."];
+    let lc = id.to_ascii_lowercase();
+    for region in ["", "us.", "eu.", "apac.", "global.", "jp.", "au."] {
+        for v in VENDORS {
+            let prefix = format!("{region}{v}");
+            if lc.starts_with(&prefix) && lc.len() > prefix.len() {
+                return &id[prefix.len()..];
+            }
+        }
+    }
+    id
+}
+
+/// What a model id is for. Only [`ModelKind::Chat`] models can drive an
+/// agent; the rest (speech, images, embeddings, …) are listed by gateways
+/// alongside chat models but would fail or misbehave as orchestrator or
+/// worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelKind {
+    Chat,
+    Embedding,
+    Audio,
+    Image,
+    Video,
+    Moderation,
+    Realtime,
+    Completion,
+    Other,
+}
+
+impl ModelKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Chat => "chat",
+            Self::Embedding => "embedding",
+            Self::Audio => "audio",
+            Self::Image => "image",
+            Self::Video => "video",
+            Self::Moderation => "moderation",
+            Self::Realtime => "realtime",
+            Self::Completion => "completion",
+            Self::Other => "other",
+        }
+    }
+
+    /// Map provider-supplied `/models` metadata to a kind: LiteLLM's
+    /// `mode`, Together's `type`, OpenRouter's `architecture.output_modalities`.
+    /// Unknown values (e.g. Anthropic's `type: "model"`) give `None` so the
+    /// name heuristic decides.
+    pub fn from_metadata(mode: Option<&str>, output_modalities: Option<&[String]>) -> Option<Self> {
+        let from_mode = mode.and_then(|m| {
+            Some(match m.to_ascii_lowercase().as_str() {
+                "chat" | "responses" | "language" | "code" | "llm" | "text-generation" => Self::Chat,
+                "completion" | "completions" => Self::Completion,
+                "embedding" | "embeddings" => Self::Embedding,
+                "rerank" | "reranker" => Self::Other,
+                "image_generation" | "image_edit" | "image" | "images" => Self::Image,
+                "video_generation" | "video" => Self::Video,
+                "audio_transcription" | "audio_speech" | "audio" | "transcription" | "tts" | "speech" | "stt" => Self::Audio,
+                "moderation" | "moderations" => Self::Moderation,
+                "realtime" => Self::Realtime,
+                _ => return None,
+            })
+        });
+        from_mode.or_else(|| {
+            let out = output_modalities?;
+            let has = |k: &str| out.iter().any(|o| o.eq_ignore_ascii_case(k));
+            if has("text") { Some(Self::Chat) }
+            else if has("image") { Some(Self::Image) }
+            else if has("audio") { Some(Self::Audio) }
+            else if has("video") { Some(Self::Video) }
+            else if has("embeddings") || has("embedding") { Some(Self::Embedding) }
+            else { None }
+        })
+    }
+}
+
+/// Classify a model id by name. Conservative: anything not recognised as
+/// a special-purpose model is [`ModelKind::Chat`], so new LLMs are never
+/// hidden. Matches case-insensitively on the last path segment, plus the
+/// full id for gateway routes such as `openai/high/1024-x-1024/…`.
+pub fn capability(model_id: &str) -> ModelKind {
+    let full = model_id.to_ascii_lowercase();
+    let seg = full.rsplit('/').next().unwrap_or(&full);
+    let tokens: Vec<&str> = seg.split(|c: char| !c.is_ascii_alphanumeric()).filter(|t| !t.is_empty()).collect();
+    let tok = |t: &str| tokens.contains(&t);
+    let tok_prefix = |p: &str| tokens.iter().any(|t| t.starts_with(p));
+    let has = |s: &str| seg.contains(s);
+    // Gateway size/quality routes: `…/1024-x-1024/…`.
+    let sized = full.split('/').any(|part| {
+        let mut it = part.split("-x-");
+        matches!((it.next(), it.next(), it.next()), (Some(a), Some(b), None)
+            if !a.is_empty() && !b.is_empty() && a.bytes().all(|c| c.is_ascii_digit()) && b.bytes().all(|c| c.is_ascii_digit()))
+    });
+    if seg.starts_with("ft:") || full.contains("/ft:") || seg.starts_with("babbage") || seg.starts_with("davinci")
+        || seg.starts_with("text-davinci") || seg.starts_with("text-curie") || seg.starts_with("text-ada") || seg.starts_with("text-babbage")
+        || has("gpt-3.5-turbo-instruct") {
+        return ModelKind::Completion;
+    }
+    if has("embedding") || tok_prefix("embed") || tok("rerank") || tok_prefix("reranker") {
+        return ModelKind::Embedding;
+    }
+    if has("moderation") {
+        return ModelKind::Moderation;
+    }
+    if tok("tts") || tok("asr") || tok("stt") || tok("speech") || tok_prefix("whisper") || tok_prefix("transcribe")
+        || has("transcription") {
+        return ModelKind::Audio;
+    }
+    if tok("realtime") || tok("live") || seg.starts_with("gpt-audio") || has("-audio-preview") || has("native-audio") {
+        return ModelKind::Realtime;
+    }
+    if sized || tok("image") || tok("images") || seg.starts_with("dall-e") || tok_prefix("imagen") || tok("flux")
+        || has("stable-diffusion") || tok("sdxl") || tok("midjourney") {
+        return ModelKind::Image;
+    }
+    if tok("sora") || tok("veo") || tok("video") {
+        return ModelKind::Video;
+    }
+    if seg == "container" || has("computer-use") || has("search-preview") || has("search-api")
+        || seg.starts_with("o3-deep-research") || seg.starts_with("o4-mini-deep-research") {
+        return ModelKind::Other;
+    }
+    ModelKind::Chat
+}
+
+/// Whether `model_id` can drive an agent turn, judged by name only.
+pub fn is_chat_model(model_id: &str) -> bool {
+    capability(model_id) == ModelKind::Chat
+}
+
+/// The undated alias of a dated snapshot id: `claude-opus-4-6-20260205`
+/// → `claude-opus-4-6`, `gpt-4.1-2025-04-14` → `gpt-4.1`. `None` if the
+/// id carries no trailing date.
+pub fn undated_alias(model_id: &str) -> Option<&str> {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
+    let year_ok = |y: &str| y.len() == 4 && digits(y) && (y.starts_with("19") || y.starts_with("20"));
+    let b = model_id.as_bytes();
+    let n = b.len();
+    // -YYYYMMDD
+    if n > 9 && b[n - 9] == b'-' {
+        let d = &model_id[n - 8..];
+        if digits(d) && year_ok(&d[..4]) {
+            return Some(&model_id[..n - 9]);
+        }
+    }
+    // -YYYY-MM-DD
+    if n > 11 && b[n - 11] == b'-' && b[n - 6] == b'-' && b[n - 3] == b'-' {
+        let (y, m, d) = (&model_id[n - 10..n - 6], &model_id[n - 5..n - 3], &model_id[n - 2..]);
+        if year_ok(y) && digits(m) && digits(d) {
+            return Some(&model_id[..n - 11]);
+        }
+    }
+    None
 }
 
 /// The catalogue in force: whatever [`install`] was given, else the
@@ -1165,6 +1338,104 @@ const BUILTIN_MODELS: &[ModelInfo] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every non-chat id from the LiteLLM `office` account report, and the
+    /// chat families that must never be hidden.
+    pub(crate) const NON_CHAT: &[&str] = &[
+        "tts-1", "tts-1-hd", "gpt-4o-mini-tts", "speech-2.8-hd", "minimax-speech-2.8-hd", "minimax/speech-02-turbo",
+        "qwen3-tts-flash", "whisper-1", "gpt-4o-transcribe", "gpt-4o-mini-transcribe", "gpt-4o-transcribe-diarize",
+        "Qwen/Qwen3-ASR-1.7B", "gpt-live-transcribe", "gpt-image-1", "gpt-image-1-mini", "gpt-image-1.5",
+        "chatgpt-image-latest", "dall-e-2", "dall-e-3", "sora-2", "sora-2-pro", "gemini-2.5-flash-image",
+        "gemini-3-pro-image-preview", "openai/high/1024-x-1024/gpt-image-1", "openai/standard/1536-x-1024/dall-e-3",
+        "openai/low/1024-x-1536/gpt-image-1-mini", "text-embedding-3-small", "text-embedding-3-large",
+        "text-embedding-ada-002", "gemini-embedding-001", "omni-moderation-latest", "omni-moderation-2024-09-26",
+        "text-moderation-latest", "gpt-realtime", "gpt-realtime-mini", "gpt-realtime-2025-08-28",
+        "gpt-4o-realtime-preview", "gpt-4o-mini-realtime-preview-2024-12-17", "gpt-audio", "gpt-audio-mini",
+        "gpt-4o-audio-preview", "gpt-4o-mini-audio-preview-2024-12-17", "gpt-live-1", "gpt-live-mini",
+        "babbage-002", "davinci-002", "ft:gpt-4o-mini:org::abc123", "gpt-3.5-turbo-instruct",
+        "gpt-3.5-turbo-instruct-0914", "container", "computer-use-preview", "computer-use-preview-2025-03-11",
+        "gpt-4o-search-preview", "gpt-4o-mini-search-preview-2025-03-11", "gpt-5-search-api",
+        "gpt-5-search-api-2025-10-14", "o3-deep-research", "o3-deep-research-2025-06-26", "o4-mini-deep-research",
+        "o4-mini-deep-research-2025-06-26", "veo-3.0-generate-001", "imagen-4.0-generate-001",
+    ];
+    pub(crate) const CHAT: &[&str] = &[
+        "claude-opus-4-6", "claude-sonnet-4-5", "claude-haiku-4-5-20251001", "anthropic/claude-sonnet-4-5",
+        "gpt-5", "gpt-5.4", "gpt-5-mini", "gpt-5.3-codex", "gpt-5.2-chat-latest", "openai/gpt-5", "gpt-4.1",
+        "gpt-4.1-mini", "gpt-4.1-2025-04-14", "gpt-4o", "gpt-4o-mini", "gpt-4o-2024-11-20", "o3", "o3-pro",
+        "o4-mini", "o1", "gemini-2.5-pro", "gemini-2.5-flash", "gemini-3-pro-preview", "gemini-3.1-pro",
+        "gemini-3-flash", "gemini/gemini-3.5-flash", "gemini-4-carbon", "qwen3-max", "qwen3-coder-plus",
+        "Qwen/Qwen3-235B-A22B", "qwen3-omni-flash", "deepseek-v4-pro", "deepseek-chat", "deepseek-reasoner",
+        "glm-5", "glm-4.6v", "mimo-v2.5-pro", "MiniMax-M3", "minimax-m2.7", "minimax/minimax-m2",
+        "kimi-k2", "kimi-k2-thinking", "moonshotai/kimi-k2-instruct", "llama-4-maverick",
+        "meta-llama/Llama-3.3-70B-Instruct", "vertex_ai/claude-opus-4-5", "bedrock/anthropic.claude-sonnet-4-5",
+        "qwen-deep-research", "grok-4", "mistral-large-latest", "codestral-latest",
+        "some-brand-new-llm-9000",
+    ];
+
+    #[test]
+    fn capability_table() {
+        for id in NON_CHAT {
+            assert_ne!(capability(id), ModelKind::Chat, "{id} should be hidden");
+        }
+        for id in CHAT {
+            assert_eq!(capability(id), ModelKind::Chat, "{id} must stay selectable");
+        }
+        assert_eq!(capability("tts-1"), ModelKind::Audio);
+        assert_eq!(capability("whisper-1"), ModelKind::Audio);
+        assert_eq!(capability("Qwen/Qwen3-ASR-1.7B"), ModelKind::Audio);
+        assert_eq!(capability("openai/high/1024-x-1024/gpt-image-1"), ModelKind::Image);
+        assert_eq!(capability("sora-2"), ModelKind::Video);
+        assert_eq!(capability("text-embedding-3-small"), ModelKind::Embedding);
+        assert_eq!(capability("omni-moderation-latest"), ModelKind::Moderation);
+        assert_eq!(capability("gpt-realtime"), ModelKind::Realtime);
+        assert_eq!(capability("davinci-002"), ModelKind::Completion);
+        assert_eq!(capability("container"), ModelKind::Other);
+    }
+
+    #[test]
+    fn metadata_kind_overrides_name() {
+        assert_eq!(ModelKind::from_metadata(Some("audio_speech"), None), Some(ModelKind::Audio));
+        assert_eq!(ModelKind::from_metadata(Some("chat"), None), Some(ModelKind::Chat));
+        assert_eq!(ModelKind::from_metadata(Some("image_generation"), None), Some(ModelKind::Image));
+        assert_eq!(ModelKind::from_metadata(Some("model"), None), None);
+        let out = vec!["image".to_string()];
+        assert_eq!(ModelKind::from_metadata(None, Some(&out)), Some(ModelKind::Image));
+        let out = vec!["text".to_string(), "image".to_string()];
+        assert_eq!(ModelKind::from_metadata(None, Some(&out)), Some(ModelKind::Chat));
+    }
+
+    #[test]
+    fn lookup_strips_gateway_prefixes() {
+        let id = |m: &str| lookup(m).map(|i| i.id);
+        assert_eq!(id("anthropic/claude-sonnet-4-5"), Some("claude-sonnet-4-5"));
+        assert_eq!(id("openai/gpt-5"), Some("gpt-5"));
+        assert_eq!(id("openai/gpt-5.4"), Some("gpt-5.4"));
+        assert_eq!(id("vertex_ai/claude-opus-4-5"), Some("claude-opus-4-5"));
+        assert_eq!(id("bedrock/anthropic.claude-sonnet-4-5-20250929-v1:0"), Some("claude-sonnet-4-5-20250929"));
+        assert_eq!(id("bedrock/us.anthropic.claude-haiku-4-5"), Some("claude-haiku-4-5"));
+        assert_eq!(context_window("anthropic/claude-opus-4-7"), context_window("claude-opus-4-7"));
+        assert_ne!(lookup("anthropic/claude-sonnet-4-5").unwrap().metadata, Tags::EMPTY);
+        // Existing semantics untouched.
+        assert_eq!(id("claude-opus-4-7-20260101"), Some("claude-opus-4-7"));
+        assert_eq!(id("org/no-such-model"), None);
+        assert_eq!(id("no-such-model"), None);
+    }
+
+    #[test]
+    fn dated_alias() {
+        assert_eq!(undated_alias("claude-opus-4-6-20260205"), Some("claude-opus-4-6"));
+        assert_eq!(undated_alias("gpt-4.1-2025-04-14"), Some("gpt-4.1"));
+        assert_eq!(undated_alias("gpt-4.1"), None);
+        assert_eq!(undated_alias("qwen3-235b-a22b"), None);
+        assert_eq!(undated_alias("gpt-3.5-turbo-0125"), None);
+    }
+
+    /// The brief's sample of the `office` account: how many survive.
+    #[test]
+    fn office_sample_survivors() {
+        let kept = NON_CHAT.iter().chain(CHAT).filter(|id| is_chat_model(id)).count();
+        assert_eq!(kept, CHAT.len());
+    }
 
     #[test]
     fn context_window_exact_and_prefix() {

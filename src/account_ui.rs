@@ -56,24 +56,31 @@ pub fn model_lines(
     cfg: &Config,
     default_account: &str,
     active: (&str, &str),
+    all: bool,
 ) -> Vec<String> {
     if lists.is_empty() {
         return vec!["No accounts configured.".into()];
     }
     let mut lines = Vec::new();
     for list in lists {
+        let hidden = if all { 0 } else { list.models.iter().filter(|m| !m.is_chat()).count() };
         lines.push(format!(
-            "{} · {} · {}{} · {} models",
+            "{} · {} · {}{} · {} models{}",
             list.account,
             list.vendor,
             list.source.as_str(),
             if list.stale { " (stale)" } else { "" },
-            list.models.len()
+            list.models.len(),
+            if hidden > 0 {
+                format!(" ({hidden} non-chat hidden; --all to show)")
+            } else {
+                String::new()
+            }
         ));
         if let Some(note) = &list.diagnostic {
             lines.push(format!("  {note}"));
         }
-        for model in &list.models {
+        for model in list.models.iter().filter(|m| all || m.is_chat()) {
             let metadata = list.metadata(model);
             let ctx = list
                 .context_window(model)
@@ -106,8 +113,14 @@ pub fn model_lines(
                 .as_ref()
                 .map(|s| format!(" ({s})"))
                 .unwrap_or_default();
+            let kind = model.kind();
+            let kind = if kind == crate::models::ModelKind::Chat {
+                String::new()
+            } else {
+                format!(" · {}", kind.as_str())
+            };
             lines.push(format!(
-                "  {}{name} · {ctx}ctx · {tier} · cost {cost}{tags}{}",
+                "  {}{name} · {ctx}ctx · {tier} · cost {cost}{tags}{kind}{}",
                 model.id,
                 if pool { " · pool" } else { "" }
             ));

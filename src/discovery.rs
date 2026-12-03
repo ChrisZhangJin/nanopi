@@ -30,6 +30,22 @@ pub struct ListedModel {
     pub display_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window: Option<u32>,
+    /// Provider-declared purpose (LiteLLM `mode`, Together `type`,
+    /// OpenRouter `architecture.output_modalities`), when the listing
+    /// carries one. Preferred over the name heuristic.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<models::ModelKind>,
+}
+
+impl ListedModel {
+    /// Provider metadata first, then [`models::capability`] by name.
+    pub fn kind(&self) -> models::ModelKind {
+        self.kind.unwrap_or_else(|| models::capability(&self.id))
+    }
+
+    pub fn is_chat(&self) -> bool {
+        self.kind() == models::ModelKind::Chat
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -220,6 +236,7 @@ fn list_from_cache(id: &str, account: &Account, cache: Option<Cache>) -> ModelLi
                     id: m.id.to_owned(),
                     display_name: None,
                     context_window: Some(m.context_window),
+                    kind: None,
                 })
                 .collect(),
         ),
@@ -273,6 +290,7 @@ fn parse_rows(
                             .ok()
                             .filter(|v| *v > 0)
                     }),
+                kind: listed_kind(entry),
             })
         })
         .collect();
@@ -280,6 +298,20 @@ fn parse_rows(
         return Err("no valid model IDs in response");
     }
     Ok(models)
+}
+
+/// Optional purpose metadata some OpenAI-compatible listings include.
+fn listed_kind(entry: &Value) -> Option<models::ModelKind> {
+    let mode = ["mode", "type"]
+        .iter()
+        .find_map(|k| sanitized_text(entry.get(*k)))
+        .or_else(|| sanitized_text(entry.get("model_info").and_then(|i| i.get("mode"))));
+    let outputs: Option<Vec<String>> = entry
+        .get("architecture")
+        .and_then(|a| a.get("output_modalities"))
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(|v| sanitized_text(Some(v)).map(str::to_owned)).collect());
+    models::ModelKind::from_metadata(mode, outputs.as_deref())
 }
 
 pub fn parse_models(_kind: ApiKind, body: &Value) -> Result<Vec<ListedModel>, &'static str> {
@@ -570,4 +602,43 @@ pub fn model_ref(account: &str, model: &str) -> Option<ModelRef> {
         .parse::<ModelRef>()
         .ok()
         .filter(|r| !r.is_wildcard())
+}
+
+/// Test hook: record `ids` as a fresh API listing for account `id`.
+#[cfg(test)]
+pub(crate) fn seed_cache(home: &Path, id: &str, account: &Account, ids: &[&str]) {
+    let cache = Cache {
+        scope: scope(account),
+        fetched_at: Some(now()),
+        last_attempt: now(),
+        down: false,
+        ids: ids
+            .iter()
+            .map(|m| ListedModel { id: (*m).into(), display_name: None, context_window: None, kind: None })
+            .collect(),
+    };
+    write_cache(home, id, &cache).unwrap();
+}
+
+#[cfg(test)]
+mod kind_tests {
+    use super::*;
+
+    #[test]
+    fn listing_metadata_is_parsed_and_preferred() {
+        let body = serde_json::json!({"data": [
+            {"id": "my-voice", "mode": "audio_speech"},
+            {"id": "tts-but-chat", "model_info": {"mode": "chat"}},
+            {"id": "or/pic", "architecture": {"output_modalities": ["image"]}},
+            {"id": "claude-x", "type": "model"},
+            {"id": "gpt-image-1"},
+        ]});
+        let rows = parse_models(ApiKind::Openai, &body).unwrap();
+        let chat: Vec<_> = rows.iter().filter(|m| m.is_chat()).map(|m| m.id.as_str()).collect();
+        assert_eq!(chat, ["tts-but-chat", "claude-x"]);
+        assert_eq!(rows[0].kind, Some(models::ModelKind::Audio));
+        // Old caches without the field still deserialize.
+        let old: ListedModel = serde_json::from_str(r#"{"id":"gpt-5"}"#).unwrap();
+        assert_eq!(old.kind, None);
+    }
 }

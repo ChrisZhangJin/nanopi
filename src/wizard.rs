@@ -1032,8 +1032,21 @@ mod tests {
 
 /// Four-step, offline setup for the active profile. Account numbers stay
 /// stable throughout the flow even when discovery refreshes in the background.
+///
+/// Gateways list hundreds of ids, so the flow keeps a *view*: dated
+/// snapshots whose undated alias exists in the same account are hidden
+/// (still selectable by typing the full id), and typing text that is not
+/// a number or an exact id narrows the view to matching ids. Numbers
+/// always refer to the view last printed by [`Self::lines`].
 pub struct OrchestratorSetup {
+    /// Every candidate, grouped by account with annotated/frontier first.
     pub models: Vec<crate::worker_routing::WorkerModel>,
+    /// Indices into `models` hidden by default (dated duplicates).
+    hidden: Vec<bool>,
+    /// Indices into `models` currently numbered 1..=view.len().
+    view: Vec<usize>,
+    filter: Option<String>,
+    reprint: bool,
     orchestrator: Option<usize>,
     default: Option<usize>,
     pool: Option<Vec<usize>>,
@@ -1050,33 +1063,173 @@ pub fn needs_orchestrator_setup(cfg: &crate::config::Config) -> bool {
     cfg.workers.is_none() && cfg.orchestrator.as_ref().is_none_or(|o| o.legacy_compat)
 }
 
+fn tier_rank(m: &crate::worker_routing::WorkerModel) -> u8 {
+    use crate::models::{Tags, Tier};
+    match m.tags.tier {
+        Some(Tier::Frontier) => 0,
+        Some(Tier::Mid) => 1,
+        Some(Tier::Small) => 2,
+        None if m.tags != Tags::EMPTY => 3,
+        None => 4,
+    }
+}
+
+/// One token of a numeric selection: `3` or `1-5` (1-based, inclusive).
+fn parse_range(tok: &str) -> Option<(usize, usize)> {
+    let (a, b) = tok.split_once('-').unwrap_or((tok, tok));
+    let (a, b) = (a.trim().parse::<usize>().ok()?, b.trim().parse::<usize>().ok()?);
+    (a >= 1 && a <= b).then_some((a, b))
+}
+
 impl OrchestratorSetup {
-    pub fn new(models: Vec<crate::worker_routing::WorkerModel>) -> Self {
-        Self { models, orchestrator: None, default: None, pool: None }
+    pub fn new(mut models: Vec<crate::worker_routing::WorkerModel>) -> Self {
+        // Group by account (stable, as configured), best tier first, then id.
+        let order: Vec<String> = models.iter().fold(Vec::new(), |mut acc, m| {
+            if !acc.contains(&m.account) { acc.push(m.account.clone()); }
+            acc
+        });
+        models.sort_by(|a, b| {
+            let pos = |m: &crate::worker_routing::WorkerModel| order.iter().position(|x| *x == m.account);
+            pos(a).cmp(&pos(b)).then(tier_rank(a).cmp(&tier_rank(b))).then_with(|| a.model.cmp(&b.model))
+        });
+        let hidden: Vec<bool> = models
+            .iter()
+            .map(|m| {
+                crate::models::undated_alias(&m.model).is_some_and(|alias| {
+                    models.iter().any(|o| o.account == m.account && o.model.eq_ignore_ascii_case(alias))
+                })
+            })
+            .collect();
+        let view = (0..models.len()).filter(|&i| !hidden[i]).collect();
+        Self { models, hidden, view, filter: None, reprint: false, orchestrator: None, default: None, pool: None }
     }
 
     pub fn prompt(&self) -> &'static str {
-        if self.orchestrator.is_none() { "Orchestrator model number" }
-        else if self.default.is_none() { "Worker default model number" }
-        else if self.pool.is_none() { "Worker pool numbers (comma or space separated; Enter = default only)" }
+        if self.orchestrator.is_none() { "Orchestrator model: number, id, or text to filter" }
+        else if self.default.is_none() { "Worker default model: number, id, or text to filter" }
+        else if self.pool.is_none() { "Worker pool: numbers/ranges/ids like 1-5,8 (Enter = default only; text filters)" }
         else { "Routing: 1 = orchestrator chooses (default), 2 = fixed" }
+    }
+
+    /// Number shown for `id` in the current view.
+    pub fn number_of(&self, id: &str) -> Option<usize> {
+        self.view.iter().position(|&i| self.models[i].id == id).map(|n| n + 1)
+    }
+
+    /// Whether the view changed since the last call (caller reprints [`Self::lines`]).
+    pub fn take_reprint(&mut self) -> bool {
+        std::mem::take(&mut self.reprint)
+    }
+
+    /// The numbered view, grouped under one header per account.
+    pub fn lines(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let hidden = self.hidden.iter().filter(|h| **h).count();
+        match &self.filter {
+            Some(f) => out.push(format!("  {} of {} models match \"{f}\" (empty input or * shows all)", self.view.len(), self.models.len())),
+            None if hidden > 0 => out.push(format!("  {} models; {hidden} dated snapshots hidden (type the full id to pick one)", self.view.len())),
+            None => {}
+        }
+        out.push("  #   model | tier | relative cost | speed | context | tags".into());
+        let mut account: Option<&str> = None;
+        for (n, &i) in self.view.iter().enumerate() {
+            let m = &self.models[i];
+            if account != Some(m.account.as_str()) {
+                account = Some(&m.account);
+                let count = self.view.iter().filter(|&&j| self.models[j].account == m.account).count();
+                out.push(format!("  [{}] {count} models", crate::mode::agents_strip::sanitize(&m.account)));
+            }
+            out.push(format!("  {:>3}. {} | {}", n + 1, crate::mode::agents_strip::sanitize(&m.id), crate::worker_routing::describe(m)));
+        }
+        out
+    }
+
+    fn exact(&self, s: &str) -> Option<usize> {
+        self.models.iter().position(|m| m.id == s)
+            .or_else(|| {
+                let hits: Vec<usize> = (0..self.models.len()).filter(|&i| self.models[i].model == s).collect();
+                (hits.len() == 1).then(|| hits[0])
+            })
+    }
+
+    fn set_filter(&mut self, text: &str) -> Result<(), String> {
+        if text.is_empty() || text == "*" {
+            self.filter = None;
+            self.view = (0..self.models.len()).filter(|&i| !self.hidden[i]).collect();
+            self.reprint = true;
+            return Ok(());
+        }
+        let needle = text.to_lowercase();
+        let hits = |all: bool| -> Vec<usize> {
+            (0..self.models.len())
+                .filter(|&i| (all || !self.hidden[i]) && self.models[i].id.to_lowercase().contains(&needle))
+                .collect()
+        };
+        let mut view = hits(false);
+        if view.is_empty() { view = hits(true); }
+        if view.is_empty() {
+            return Err(format!("No model matches \"{text}\"; the list is unchanged"));
+        }
+        self.filter = Some(text.into());
+        self.view = view;
+        self.reprint = true;
+        Ok(())
+    }
+
+    /// One model: a number from the view or an exact id. `Ok(None)` means
+    /// the input was treated as a filter.
+    fn pick_one(&mut self, answer: &str) -> Result<Option<usize>, String> {
+        if let Ok(n) = answer.parse::<usize>() {
+            return n.checked_sub(1).and_then(|n| self.view.get(n).copied()).map(Some)
+                .ok_or_else(|| format!("Enter a model number from 1 to {}", self.view.len()));
+        }
+        if let Some(i) = self.exact(answer) { return Ok(Some(i)); }
+        self.set_filter(answer).map(|_| None)
+    }
+
+    /// Pool selection: numbers, ranges and exact ids. A lone token that is
+    /// none of those filters the view instead (`Ok(None)`).
+    fn pick_many(&mut self, answer: &str) -> Result<Option<Vec<usize>>, String> {
+        let tokens: Vec<&str> = answer.split(|c: char| c == ',' || c.is_whitespace()).filter(|s| !s.is_empty()).collect();
+        let mut out = Vec::new();
+        for tok in &tokens {
+            if let Some((a, b)) = parse_range(tok) {
+                if b > self.view.len() {
+                    return Err(format!("Enter model numbers from 1 to {}", self.view.len()));
+                }
+                out.extend(self.view[a - 1..b].iter().copied());
+            } else if let Some(i) = self.exact(tok) {
+                out.push(i);
+            } else if tokens.len() == 1 && !tok.bytes().all(|c| c.is_ascii_digit() || c == b'-') {
+                return self.set_filter(tok).map(|_| None);
+            } else {
+                return Err(format!("\"{tok}\" is not a model number, range (1-5) or id in this list"));
+            }
+        }
+        Ok(Some(out))
     }
 
     pub fn answer(&mut self, answer: &str) -> Result<Option<OrchestratorAnswers>, String> {
         let answer = answer.trim();
-        let index = |s: &str| s.parse::<usize>().ok().and_then(|n| n.checked_sub(1)).filter(|n| *n < self.models.len())
-            .ok_or_else(|| format!("Enter a model number from 1 to {}", self.models.len()));
         let (Some(orchestrator), Some(default), Some(pool)) = (self.orchestrator, self.default, self.pool.as_ref()) else {
-            if self.orchestrator.is_none() {
-                self.orchestrator = Some(index(answer)?);
-            } else if let Some(default) = self.default {
-                let mut pool = answer.split(|c: char| c == ',' || c.is_whitespace()).filter(|s| !s.is_empty()).map(index).collect::<Result<Vec<_>, _>>()?;
+            if self.orchestrator.is_none() || self.default.is_none() {
+                if answer.is_empty() || answer == "*" {
+                    if self.filter.is_some() { self.set_filter("")?; return Ok(None); }
+                    return Err(format!("Enter a model number from 1 to {}, an id, or text to filter", self.view.len()));
+                }
+                if let Some(i) = self.pick_one(answer)? {
+                    let first = self.orchestrator.is_none();
+                    if first { self.orchestrator = Some(i) } else { self.default = Some(i) }
+                    // Each step starts from the full list again.
+                    if self.filter.is_some() { self.set_filter("")?; }
+                }
+            } else if answer == "*" && self.filter.is_some() {
+                self.set_filter("")?;
+            } else if let (Some(default), Some(mut pool)) = (self.default, self.pick_many(answer)?) {
                 pool.push(default);
                 pool.sort_unstable();
                 pool.dedup();
                 self.pool = Some(pool);
-            } else {
-                self.default = Some(index(answer)?);
             }
             return Ok(None);
         };
@@ -1135,7 +1288,7 @@ mod orchestrator_setup_tests {
         let (home, store, _, _) = crate::worker_routing::tests::fixture();
         let mut flow = OrchestratorSetup::new(crate::worker_routing::discovered(home.path(), &store));
         assert!(flow.answer("0").is_err());
-        let n = |id| (flow.models.iter().position(|m| m.id == id).unwrap() + 1).to_string();
+        let n = |id| flow.number_of(id).unwrap().to_string();
         let (alpha, beta) = (n("alpha/gpt-5.4"), n("beta/claude-sonnet-4-5"));
         assert!(flow.answer(&alpha).unwrap().is_none());
         assert!(flow.answer(&beta).unwrap().is_none());
@@ -1155,5 +1308,77 @@ mod orchestrator_setup_tests {
         assert_eq!(std::fs::read_to_string(path.with_extension("toml.bak")).unwrap(), original);
         assert!(!home.path().join("config.toml").exists());
         assert!(save_orchestrator_setup(home.path(), &path, &answers).is_err());
+    }
+
+    fn wm(id: &str, tier: Option<crate::models::Tier>) -> crate::worker_routing::WorkerModel {
+        let (account, model) = id.split_once('/').unwrap();
+        let mut tags = crate::models::Tags::EMPTY;
+        tags.tier = tier;
+        crate::worker_routing::WorkerModel { id: id.into(), account: account.into(), model: model.into(), tags, context: None }
+    }
+
+    fn sample() -> OrchestratorSetup {
+        use crate::models::Tier;
+        OrchestratorSetup::new(vec![
+            wm("office/zz-unknown", None),
+            wm("office/claude-opus-4-6-20260205", Some(Tier::Frontier)),
+            wm("office/claude-opus-4-6", Some(Tier::Frontier)),
+            wm("office/gpt-4.1-2025-04-14", Some(Tier::Mid)),
+            wm("office/gpt-4.1", Some(Tier::Mid)),
+            wm("office/claude-sonnet-4-5", Some(Tier::Mid)),
+            wm("office/claude-haiku-4-5-20251001", Some(Tier::Small)),
+            wm("home/qwen3-max", Some(Tier::Mid)),
+        ])
+    }
+
+    #[test]
+    fn dated_snapshots_collapse_and_sort_groups_by_account() {
+        let flow = sample();
+        // Dated with alias hidden; dated without alias kept.
+        assert!(flow.number_of("office/claude-opus-4-6-20260205").is_none());
+        assert!(flow.number_of("office/gpt-4.1-2025-04-14").is_none());
+        assert!(flow.number_of("office/claude-haiku-4-5-20251001").is_some());
+        assert_eq!(flow.number_of("office/claude-opus-4-6"), Some(1));
+        assert!(flow.number_of("office/zz-unknown").unwrap() > flow.number_of("office/claude-haiku-4-5-20251001").unwrap());
+        assert!(flow.number_of("home/qwen3-max").unwrap() > flow.number_of("office/zz-unknown").unwrap());
+        let lines = flow.lines().join("\n");
+        assert!(lines.contains("[office]") && lines.contains("[home]") && lines.contains("2 dated snapshots hidden"));
+    }
+
+    #[test]
+    fn filter_ids_and_ranges() {
+        let mut flow = sample();
+        // Text narrows and renumbers; numbers refer to the narrowed view.
+        assert!(flow.answer("sonnet").unwrap().is_none());
+        assert!(flow.take_reprint());
+        assert_eq!(flow.number_of("office/claude-sonnet-4-5"), Some(1));
+        assert!(flow.answer("zzz-nothing").is_err());
+        assert!(flow.answer("1").unwrap().is_none());
+        // Hidden dated id still selectable by full id.
+        assert!(flow.answer("office/gpt-4.1-2025-04-14").unwrap().is_none());
+        // Pool: ranges, numbers and ids; filter resets per step.
+        assert!(flow.answer("1-3,5").unwrap().is_none());
+        let a = flow.answer("").unwrap().unwrap();
+        assert_eq!(a.model, "office/claude-sonnet-4-5");
+        assert_eq!(a.default, "office/gpt-4.1-2025-04-14");
+        assert_eq!(a.pool.len(), 5, "{:?}", a.pool);
+        assert!(a.pool.contains(&"office/gpt-4.1-2025-04-14".to_string()));
+    }
+
+    #[test]
+    fn pool_input_validation() {
+        let mut flow = sample();
+        flow.answer("1").unwrap();
+        flow.answer("2").unwrap();
+        assert!(flow.answer("1-99").is_err());
+        assert!(flow.answer("3-1").is_err());
+        assert!(flow.answer("1, nope").is_err());
+        assert!(flow.answer("qwen").unwrap().is_none());
+        assert!(flow.take_reprint());
+        assert!(flow.answer("1").unwrap().is_none());
+        let a = flow.answer("2").unwrap().unwrap();
+        assert_eq!((a.model.as_str(), a.default.as_str()), ("office/claude-opus-4-6", "office/claude-sonnet-4-5"));
+        assert_eq!(a.pool, ["office/claude-sonnet-4-5", "home/qwen3-max"]);
+        assert_eq!(a.routing, "fixed");
     }
 }

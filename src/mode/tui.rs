@@ -4423,6 +4423,8 @@ async fn handle_action(
                     Ok(store) => for (id, account) in store.accounts() {
                         let list = crate::discovery::snapshot(&home, id, account);
                         for m in &list.models {
+                            // Speech/image/embedding ids can't drive a chat; still reachable by typing the id.
+                            if !m.is_chat() && !(id == &app.account_id && m.id == current) { continue; }
                             let Some(reference) = crate::discovery::model_ref(id, &m.id) else { continue; };
                             let ctx = list.context_window(m).map(crate::models::fmt_tokens).unwrap_or_else(|| "?".into());
                             let marker = if id == &app.account_id && m.id == current { " · current" } else { "" };
@@ -7669,13 +7671,11 @@ fn maybe_orchestrator_setup(term: &mut Term, app: &mut App) -> Result<()> {
         Ok(_) => return command_lines(term, ["Orchestrator setup: no account models available. Use /account add and /models refresh, then /orchestrator on to retry. Worker routing unchanged.".into()]),
         Err(e) => return command_lines(term, [format!("Orchestrator setup unavailable: {e}")]),
     };
-    command_lines(term, ["Orchestrator setup • select by number (Esc leaves worker routing unchanged)".into(),
-        "  #   account/model | tier | relative cost | speed | context | tags".into()])?;
-    command_lines(term, models.iter().enumerate().map(|(i, m)| format!("  {}. {} | {}", i + 1,
-        agents_strip::sanitize(&m.id), crate::worker_routing::describe(m))))?;
+    let setup = crate::wizard::OrchestratorSetup::new(models);
+    command_lines(term, ["Orchestrator setup • select by number, type an id, or type text (e.g. sonnet) to filter; non-chat models are hidden (Esc leaves worker routing unchanged)".into()])?;
+    command_lines(term, setup.lines())?;
     app.input.clear();
     app.palette = None;
-    let setup = crate::wizard::OrchestratorSetup::new(models);
     app.status_note = Some(format!("{} (Esc cancels)", setup.prompt()));
     app.orchestrator_setup = Some(setup);
     Ok(())
@@ -7686,6 +7686,7 @@ async fn orchestrator_setup_input(term: &mut Term, app: &mut App, agent: &Arc<Mu
     let answers = match setup.answer(input) {
         Ok(Some(a)) => a,
         Ok(None) => {
+            if setup.take_reprint() { command_lines(term, setup.lines())?; }
             app.status_note = Some(format!("{} (Esc cancels)", setup.prompt()));
             return Ok(());
         }
@@ -7777,10 +7778,12 @@ async fn handle_account_command(term: &mut Term, app: &mut App, arg: &str) -> Re
 async fn handle_models_command(term: &mut Term, app: &App, arg: &str) -> Result<()> {
     use crate::{account::AccountStore, account_ui, discovery};
     let words: Vec<_> = arg.split_whitespace().collect();
+    let all = words.contains(&"--all");
+    let words: Vec<_> = words.into_iter().filter(|w| *w != "--all").collect();
     let (refresh, id) = match words.as_slice() {
         [] => (false, None), ["refresh"] => (true, None), [id] => (false, Some(*id)),
         ["refresh", id] => (true, Some(*id)),
-        _ => return command_lines(term, ["usage: /models [refresh] [account]".into()]),
+        _ => return command_lines(term, ["usage: /models [refresh] [account] [--all]".into()]),
     };
     let result: std::result::Result<Vec<String>, String> = async {
         let home = crate::paths::nanopi_home().ok_or("cannot resolve ~/.nanopi")?;
@@ -7789,7 +7792,7 @@ async fn handle_models_command(term: &mut Term, app: &App, arg: &str) -> Result<
             else { discovery::snapshots(&home, &store, id)? };
         let cfg = crate::config::load_config(&app.cwd).unwrap_or_default();
         let default_account = cfg.named_model().and_then(|m| m.account()).unwrap_or(&app.account_id);
-        Ok(account_ui::model_lines(&lists, &cfg, default_account, (&app.account_id, &app.model)))
+        Ok(account_ui::model_lines(&lists, &cfg, default_account, (&app.account_id, &app.model), all))
     }.await;
     command_lines(term, result.unwrap_or_else(|e| vec![format!("models: {e}")]))
 }

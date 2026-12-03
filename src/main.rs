@@ -227,6 +227,9 @@ enum Command {
         account: Option<String>,
         #[arg(long)]
         refresh: bool,
+        /// Also list non-chat models (speech, image, embeddings, …).
+        #[arg(long)]
+        all: bool,
     },
     /// Manage global provider accounts.
     Account {
@@ -277,7 +280,7 @@ async fn account_or_models(command: &Command, profile: Option<&str>) -> Result<b
             let store = AccountStore::load_in(&home)?;
             for line in account_ui::account_lines(&home, &store) { println!("{line}"); }
         }
-        Command::Models { account, refresh } => {
+        Command::Models { account, refresh, all } => {
             if let Some(name) = profile {
                 nanopi::profile::validate_name(name)?;
                 nanopi::profile::set_current(name);
@@ -293,7 +296,7 @@ async fn account_or_models(command: &Command, profile: Option<&str>) -> Result<b
             let implicit = format!("@{name}");
             let (default_account, model) = cfg.named_model().map_or(
                 (implicit.as_str(), cfg.model.as_deref().unwrap_or("")), |m| (m.account_or(&implicit), m.model()));
-            for line in account_ui::model_lines(&lists, &cfg, default_account, (default_account, model)) { println!("{line}"); }
+            for line in account_ui::model_lines(&lists, &cfg, default_account, (default_account, model), *all) { println!("{line}"); }
         }
         Command::Migrate { .. } => unreachable!("handled separately"),
     }
