@@ -645,7 +645,11 @@ base_url = "https://api.openai.com/v1"
 #
 # The TUI can set up cross-account worker routing on entering orchestrator
 # mode. Choose the orchestrator model, then an optional worker pool. Enter
-# at the pool step uses only the orchestrator model and skips routing mode.
+# at the pool step in automatic setup uses only the orchestrator model.
+# Use /orchestrator setup to reconfigure (Esc saves nothing), or
+# /orchestrator show to inspect effective routing without a network probe.
+# Use /orchestrator pool add account/model (or account/*) and
+# /orchestrator pool rm <exact-entry> to edit only the profile allowlist.
 # No [workers] keeps the existing single-endpoint behavior.
 # Fallback and token budgets apply to routed workers. [orchestrator] thinking
 # is reserved for a later release.
@@ -660,6 +664,7 @@ base_url = "https://api.openai.com/v1"
 # model = "anthropic/claude-opus-4-7"
 # routing = "orchestrator"              # fixed | orchestrator | judge
 # judge_model = "gateway/org/router"    # routing = "judge": a cheap model picks each worker's model
+#                                       # receives a clipped brief; need not be in the worker pool
 #                                       # (one tool-free call, 5 s timeout; any failure falls back
 #                                       # to the orchestrator's suggestion, then [workers] default)
 # thinking = "high"

@@ -152,9 +152,7 @@ enum SlashCmd {
     /// `PartialEq` and cheap for the palette's filter.
     Plugin(String),
     /// ORC-01/02: `/orchestrator` toggles orchestrator mode; `on`/`off`
-    /// set it explicitly. Any other argument is a usage error (parsed
-    /// at dispatch time by `parse_orchestrator_args`, mirroring
-    /// `/agents`).
+    /// set it explicitly. Routing subcommands are parsed at dispatch time.
     Orchestrator,
     /// `/profile [list | create <name> | use <name> | switch <name>]`:
     /// manage config profiles (see `crate::profile`). Parsed at
@@ -311,7 +309,7 @@ fn slash_items() -> Vec<MenuItem<SlashCmd>> {
         ),
         MenuItem::new(
             "/orchestrator",
-            "Toggle orchestrator mode (on|off to set explicitly)",
+            "Toggle orchestrator mode or configure routing (setup, show, pool add/rm)",
             SlashCmd::Orchestrator,
         ),
         MenuItem::new(
@@ -1824,6 +1822,7 @@ enum KeyAction {
     /// registry/prompt swap on the current Agent and takes effect from
     /// the next turn (D-02).
     SetOrchestrator(Option<bool>),
+    ConfigureOrchestrator(OrchestratorCmd),
     /// `/orchestrator <bad arg>` — print the usage line, change
     /// nothing (T-06-05).
     OrchestratorUsage(String),
@@ -3226,7 +3225,7 @@ fn cancel_turn(
     });
 }
 
-const ORCHESTRATOR_USAGE: &str = "Usage: /orchestrator [on|off]";
+const ORCHESTRATOR_USAGE: &str = "Usage: /orchestrator [on | off | setup | show | pool add <account/model or account/*> | pool rm <ref>]";
 
 const PROFILE_USAGE: &str =
     "Usage: /profile [list | create <name> [--copy] | use <name> | switch <name>]";
@@ -3279,15 +3278,32 @@ fn parse_profile_args(arg: &str) -> Result<ProfileCmd, String> {
     }
 }
 
-/// Parse `/orchestrator`'s argument: bare toggles (`None`), `on`/`off`
-/// set explicitly (`Some(bool)`), anything else is a usage error and
-/// changes nothing (T-06-05).
-fn parse_orchestrator_args(arg: &str) -> Result<Option<bool>, String> {
-    match arg.trim() {
-        "" => Ok(None),
-        "on" => Ok(Some(true)),
-        "off" => Ok(Some(false)),
-        _ => Err(ORCHESTRATOR_USAGE.to_string()),
+#[derive(Debug, PartialEq, Eq)]
+enum OrchestratorCmd {
+    Toggle(Option<bool>),
+    Setup,
+    Show,
+    Pool { add: bool, reference: crate::account::ModelRef },
+}
+
+fn parse_orchestrator_args(arg: &str) -> Result<OrchestratorCmd, String> {
+    use OrchestratorCmd::*;
+    let words: Vec<_> = arg.split_whitespace().collect();
+    match words.as_slice() {
+        [] => Ok(Toggle(None)),
+        ["on"] => Ok(Toggle(Some(true))),
+        ["off"] => Ok(Toggle(Some(false))),
+        ["setup"] => Ok(Setup),
+        ["show"] => Ok(Show),
+        ["pool", op @ ("add" | "rm"), raw] => {
+            let add = *op == "add";
+            let reference: crate::account::ModelRef = raw.parse()?;
+            if raw.chars().any(char::is_control) || (add && (reference.account().is_none() || (reference.model().contains('*') && !reference.is_wildcard()))) {
+                return Err("pool add requires account/model or account/*; pool rm requires an exact config entry".into());
+            }
+            Ok(Pool { add, reference })
+        }
+        _ => Err(ORCHESTRATOR_USAGE.into()),
     }
 }
 
@@ -3430,7 +3446,8 @@ fn dispatch_slash(cmd: SlashCmd, arg: String) -> KeyAction {
         // whitespace differently would be the odd one out.
         SlashCmd::Plugin(name) => KeyAction::RunPluginCommand { name, args: arg },
         SlashCmd::Orchestrator => match parse_orchestrator_args(&arg) {
-            Ok(v) => KeyAction::SetOrchestrator(v),
+            Ok(OrchestratorCmd::Toggle(v)) => KeyAction::SetOrchestrator(v),
+            Ok(cmd) => KeyAction::ConfigureOrchestrator(cmd),
             Err(msg) => KeyAction::OrchestratorUsage(msg),
         },
         SlashCmd::Profile => match parse_profile_args(&arg) {
@@ -5174,7 +5191,7 @@ async fn handle_action(
                                 .add_modifier(Modifier::ITALIC),
                         )]),
                     )?;
-                    if new_val { maybe_orchestrator_setup(term, app)?; }
+                    if new_val && agent_slot.lock().await.is_some() && app.status != Status::Streaming && !compacting(app) { maybe_orchestrator_setup(term, app)?; }
                 }
                 OrchestratorToggleOutcome::RefusedBusy => {
                     drop(g);
@@ -5189,6 +5206,10 @@ async fn handle_action(
                     )?;
                 }
             }
+        }
+        KeyAction::ConfigureOrchestrator(cmd) => {
+            let mut g = agent_slot.lock().await;
+            handle_orchestrator_config(term, app, g.as_mut(), cmd)?;
         }
         KeyAction::OrchestratorUsage(msg) => {
             insert_line(
@@ -7662,18 +7683,167 @@ fn command_lines(term: &mut Term, lines: impl IntoIterator<Item = String>) -> Re
     Ok(())
 }
 
+/// Offline checks only. An exact custom model can be pinned even when it
+/// isn't advertised; a known non-chat model cannot be added by this UI.
+fn account_pool_hint(id: &str) -> String {
+    format!("Profile pool unchanged. To opt in: /orchestrator pool add {id}/* (or {id}/<model>).")
+}
+
+fn validate_named_chat_model(home: &std::path::Path, store: &crate::account::AccountStore, reference: &crate::account::ModelRef, default_account: &str) -> std::result::Result<(), String> {
+    let id = reference.account_or(default_account);
+    let account = store.accounts().get(id).ok_or_else(|| format!("Unknown account `{id}`; use /account add {id} first"))?;
+    if reference.is_wildcard() { return Err("Choose an exact chat model, not account/*".into()); }
+    let list = crate::discovery::snapshot(home, id, account);
+    let chat = list.models.iter().find(|m| m.id == reference.model()).map_or_else(
+        || crate::models::is_chat_model(reference.model()), |m| m.is_chat());
+    if !chat { return Err("Choose a chat model; this model is not chat-capable".into()); }
+    Ok(())
+}
+
+fn pool_overlaps_project(reference: &crate::account::ModelRef, project: &[crate::account::ModelRef], default_account: &str) -> bool {
+    project.iter().any(|p| p.account_or(default_account) == reference.account_or(default_account)
+        && (p.is_wildcard() || reference.is_wildcard() || p.model() == reference.model()))
+}
+
+fn routing_show_lines(
+    profile: &str, current: (&str, &str), enabled: bool, cfg: &crate::config::Config,
+    lists: &[crate::discovery::ModelList], routing: Option<&crate::worker_routing::WorkerRouting>,
+) -> Vec<String> {
+    use crate::{config::RoutingMode, discovery::Source, mode::agents_strip::sanitize};
+    let mode = cfg.routing_mode();
+    let account = cfg.named_model().and_then(|m| m.account()).unwrap_or(current.0);
+    let mut lines = vec![
+        format!("Profile: {profile}; orchestrator mode: {}", if enabled { "on" } else { "off" }),
+        format!("Effective orchestrator model: {}", sanitize(&crate::worker_routing::model_label(current.0, current.1))),
+        format!("Routing: {}", mode.as_str()),
+    ];
+    let status = |r: &crate::account::ModelRef, in_pool: bool| -> String {
+        let id = r.account_or(account);
+        if in_pool && !routing.is_some_and(|route| route.models.iter().any(|m| r.matches(&m.account, &m.model, account)))
+            && cfg.workers.as_ref().and_then(|w| w.project_pool.as_ref()).is_some_and(|p| !pool_overlaps_project(r, p, account)) {
+            return "unavailable: excluded by project pool".into();
+        }
+        let Some(list) = lists.iter().find(|l| l.account == id) else {
+            return if id == current.0 && id.starts_with('@') {
+                "unverified: implicit account (no discovery snapshot)"
+            } else { "unavailable: account not configured" }.into();
+        };
+        let eligible = |m: &&crate::discovery::ListedModel| m.is_chat()
+            && (!r.is_wildcard() || list.is_annotated(m))
+            && r.matches(id, &m.id, account)
+            && (!in_pool || cfg.workers.as_ref().is_none_or(|w| w.allows_model(id, &m.id, account)));
+        let count = list.models.iter().filter(eligible).count();
+        if list.models.iter().any(|m| m.id == r.model() && !m.is_chat()) {
+            "unavailable for chat: listed as non-chat".into()
+        } else if list.diagnostic.is_some() || list.stale {
+            format!("unverified: {} ({count} eligible in offline snapshot)", if list.diagnostic.is_some() { "last discovery failed" } else { "stale cache" })
+        } else if list.source == Source::Catalogue {
+            format!("unverified: offline catalogue only ({count} eligible)")
+        } else if count == 0 {
+            "unverified: no eligible model advertised in cache".into()
+        } else {
+            format!("cached discovery: {count} eligible (not live-verified)")
+        }
+    };
+    let judge = cfg.orchestrator.as_ref().and_then(|o| o.judge_model.as_ref());
+    lines.push(if let Some(judge) = judge {
+        let detail = if judge.is_wildcard() { "unavailable: expected an exact model".into() } else { status(judge, false) };
+        format!("Judge: {} — {}{detail}", sanitize(&judge.to_string()), if mode == RoutingMode::Judge { "" } else { "inactive; " })
+    } else if mode == RoutingMode::Judge { "Judge: unavailable (not configured); use /orchestrator setup".into() }
+    else { "Judge: off (not configured)".into() });
+    let workers = cfg.workers.as_ref();
+    match workers.and_then(|w| w.pool.as_ref()) {
+        None => lines.push(if workers.is_some() { "Profile pool: not set (no profile allowlist)" } else { "Profile pool: not set (single-endpoint routing)" }.into()),
+        Some(p) if p.is_empty() => lines.push("Profile pool: [] (no listed alternatives)".into()),
+        Some(p) => {
+            lines.push("Profile pool:".into());
+            lines.extend(p.iter().map(|r| format!("  {} — {}", sanitize(&r.to_string()), status(r, true))));
+        }
+    }
+    if let Some(p) = workers.and_then(|w| w.project_pool.as_ref()) {
+        lines.push(format!("Project restriction: [{}]", sanitize(&p.iter().map(ToString::to_string).collect::<Vec<_>>().join(", "))));
+    }
+    if let Some(r) = routing {
+        lines.push(format!("Worker default: {}{}", sanitize(&r.default_id), if r.ids().contains(&r.default_id.as_str()) { "" } else { " (unavailable)" }));
+        lines.push(format!("Runtime roster: [{}]", sanitize(&r.ids().join(", "))));
+    }
+    lines
+}
+
+fn handle_orchestrator_config(term: &mut Term, app: &mut App, agent: Option<&mut Agent>, cmd: OrchestratorCmd) -> Result<()> {
+    use crate::{account::AccountStore, paths::nanopi_home, profile, wizard};
+    if cmd == OrchestratorCmd::Setup {
+        if agent.is_none() || app.status == Status::Streaming || compacting(app) {
+            return command_lines(term, ["Orchestrator setup: wait for the active turn to finish.".into()]);
+        }
+        return open_orchestrator_setup(term, app, true);
+    }
+    let result = (|| -> std::result::Result<_, String> {
+        let home = nanopi_home().ok_or("Cannot locate nanopi home")?;
+        let profile = profile::current();
+        let path = profile::config_path_in(&home, &profile);
+        let cfg = crate::config::load_config_from(Some(&path), &app.cwd).map_err(|_| "Cannot load active profile/project config; fix the TOML and retry")?;
+        match cmd {
+            OrchestratorCmd::Show => {
+                let store = AccountStore::load_in(&home)?;
+                let lists = crate::discovery::snapshots(&home, &store, None)?;
+                Ok(routing_show_lines(&profile, (&app.account_id, &app.model), app.orchestrator, &cfg, &lists, crate::tool::agent::worker_routing().as_deref()))
+            }
+            OrchestratorCmd::Pool { add, reference } => {
+                let Some(agent) = agent.filter(|_| app.status != Status::Streaming && !compacting(app)) else { return Err("Wait for the active turn to finish before editing the pool".into()); };
+                let default_account = cfg.named_model().and_then(|m| m.account()).unwrap_or(&app.account_id);
+                let first = wizard::edit_worker_pool(&home, &path, &reference, add, || {
+                    let store = AccountStore::load_in(&home)?;
+                    let id = reference.account().ok_or("Pool add requires account/model or account/*")?;
+                    if !store.accounts().contains_key(id) { return Err(format!("Unknown account `{id}`; use /account add {id} first")); }
+                    if !reference.is_wildcard() { validate_named_chat_model(&home, &store, &reference, default_account)?; }
+                    if crate::config::project_worker_pool(&app.cwd)?.and_then(|w| w.pool).is_some_and(|p| !pool_overlaps_project(&reference, &p, default_account)) {
+                        return Err("This project's [workers] pool excludes that entry; change the project allowlist or run this command from a different project".into());
+                    }
+                    Ok(())
+                })?;
+                let updated = crate::config::load_config_from(Some(&path), &app.cwd).map_err(|_| "Pool saved, but cannot reload configuration; fix the TOML and reload the profile")?;
+                reload_worker_roster(&home, &updated, None, app, agent);
+                let mut lines = vec![format!("{} `{reference}` {} the profile pool (routing remains {}).", if add { "Added" } else { "Removed" }, if add { "to" } else { "from" }, updated.routing_mode().as_str())];
+                if first { lines.push("Created an explicit allowlist; other models are no longer implicitly in the profile pool. Use /orchestrator show to inspect effective routes.".into()); }
+                else if !add { lines.push("A remaining wildcard may still match the model. Use /orchestrator show to inspect effective routes.".into()); }
+                Ok(lines)
+            }
+            _ => unreachable!("handled before config dispatch"),
+        }
+    })();
+    command_lines(term, result.unwrap_or_else(|e| vec![format!("Orchestrator: {e}")]))
+}
+
 fn maybe_orchestrator_setup(term: &mut Term, app: &mut App) -> Result<()> {
-    let (Ok(cfg), Some(home)) = (crate::config::load_config(&app.cwd), crate::paths::nanopi_home()) else { return Ok(()); };
-    if !crate::wizard::needs_orchestrator_setup(&cfg) { return Ok(()); }
+    open_orchestrator_setup(term, app, false)
+}
+
+fn open_orchestrator_setup(term: &mut Term, app: &mut App, explicit: bool) -> Result<()> {
+    let (Ok(cfg), Some(home)) = (crate::config::load_config(&app.cwd), crate::paths::nanopi_home()) else {
+        return if explicit { command_lines(term, ["Orchestrator setup: cannot load the active profile or locate nanopi home.".into()]) } else { Ok(()) };
+    };
+    if !explicit && !crate::wizard::needs_orchestrator_setup(&cfg) { return Ok(()); }
     let models = crate::account::AccountStore::load_in(&home)
         .map(|store| crate::worker_routing::discovered(&home, &store));
     let models = match models {
-        Ok(models) if !models.is_empty() => models,
+        Ok(models) if explicit || !models.is_empty() => models,
         Ok(_) => return command_lines(term, ["Orchestrator setup: no account models available. Use /account add and /models refresh, then /orchestrator on to retry. Worker routing unchanged.".into()]),
         Err(e) => return command_lines(term, [format!("Orchestrator setup unavailable: {e}")]),
     };
-    let setup = crate::wizard::OrchestratorSetup::new(models);
-    command_lines(term, ["Orchestrator setup • pick the orchestrator model, then an optional worker pool it may choose from (workers use the orchestrator model by default). Select by number, type an id, or type text (e.g. sonnet) to filter; non-chat models are hidden. Esc leaves worker routing unchanged.".into()])?;
+    let mut setup = crate::wizard::OrchestratorSetup::new(models);
+    command_lines(term, ["Orchestrator setup • pick the orchestrator model, then an optional worker pool. Non-chat models are hidden. Esc discards all changes.".into()])?;
+    if explicit {
+        let model = crate::worker_routing::model_label(&app.account_id, &app.model);
+        let pool = cfg.workers.as_ref().and_then(|w| w.pool.as_ref()).map(|p| p.iter().map(ToString::to_string).collect::<Vec<_>>());
+        let first_setup = crate::wizard::needs_orchestrator_setup(&cfg);
+        let routing = if first_setup { crate::config::RoutingMode::Orchestrator } else { cfg.routing_mode() };
+        let judge_model = cfg.orchestrator.as_ref().and_then(|o| o.judge_model.as_ref()).map(ToString::to_string);
+        let current_pool = pool.as_ref().map_or_else(|| "(not set)".into(), |p| if p.is_empty() { "(empty)".into() } else { p.join(", ") });
+        command_lines(term, [format!("Current profile pool: {}; routing selection: {}; judge model: {}. Follow the prompts to keep or replace each setting.",
+            crate::mode::agents_strip::sanitize(&current_pool), routing.as_str(), crate::mode::agents_strip::sanitize(judge_model.as_deref().unwrap_or("(not set)")))])?;
+        setup = setup.with_current(crate::wizard::OrchestratorCurrent { model, routing, judge_model, first_setup });
+    }
     command_lines(term, setup.lines())?;
     app.input.clear();
     app.palette = None;
@@ -7683,42 +7853,60 @@ fn maybe_orchestrator_setup(term: &mut Term, app: &mut App) -> Result<()> {
 }
 
 async fn orchestrator_setup_input(term: &mut Term, app: &mut App, agent: &Arc<Mutex<Option<Agent>>>, input: &str) -> Result<()> {
+    let mut guard = agent.lock().await;
+    let Some(a) = guard.as_mut().filter(|_| app.status != Status::Streaming && !compacting(app)) else {
+        return command_lines(term, ["A turn is still running; try again once it finishes.".into()]);
+    };
     let Some(setup) = app.orchestrator_setup.as_mut() else { return Ok(()); };
+    let was_judge = setup.judge_step();
     let answers = match setup.answer(input) {
         Ok(Some(a)) => a,
         Ok(None) => {
+            if !was_judge && setup.judge_step() {
+                command_lines(term, ["Judge routing sends a clipped worker brief/task summary, role and model roster to the judge endpoint. The judge need not be in the worker pool. Esc cancels without saving.".into()])?;
+            }
             if setup.take_reprint() { command_lines(term, setup.lines())?; }
             app.status_note = Some(format!("{} (Esc cancels)", setup.prompt()));
             return Ok(());
         }
         Err(e) => return command_lines(term, [e]),
     };
-    let mut guard = agent.lock().await;
-    let Some(a) = guard.as_mut() else { return command_lines(term, ["A turn is still running; try again once it finishes.".into()]); };
     let apply = || -> std::result::Result<_, String> {
         use crate::{account::{AccountStore, ModelRef}, wizard};
         let home = crate::paths::nanopi_home().ok_or("Cannot resolve nanopi home")?;
         let profile = crate::profile::current();
         let path = crate::profile::config_path_in(&home, &profile);
         let store = AccountStore::load_in(&home)?;
-        let reference: ModelRef = answers.model.parse()?;
-        let cfg = crate::config::load_config(&app.cwd).map_err(|_| "Cannot load active profile")?;
-        let env = |k: &str| std::env::var(k).ok();
-        // Resolve just the orchestrator endpoint, without any network probe.
-        let mut ep = store.resolve_model(&reference, "", env)?;
-        ep.inline_think_tags = cfg.inline_think_tags;
+        let cfg = crate::config::load_config_from(Some(&path), &app.cwd).map_err(|_| "Cannot load active profile")?;
+        let ep = if let Some(model) = &answers.model {
+            let reference: ModelRef = model.parse()?;
+            // Resolve the selected endpoint locally, without a network probe.
+            let mut ep = store.resolve_model(&reference, "", |k| std::env::var(k).ok())?;
+            ep.inline_think_tags = cfg.inline_think_tags;
+            Some(ep)
+        } else { None };
+        if answers.routing == "judge" {
+            let judge = match &answers.judge_model {
+                Some(judge) => judge.parse()?,
+                None => cfg.orchestrator.as_ref().and_then(|o| o.judge_model.clone()).ok_or("Choose a judge model first")?,
+            };
+            let account = ep.as_ref().map_or(app.account_id.as_str(), |e| e.account_id.as_str());
+            let account = cfg.named_model().and_then(ModelRef::account).filter(|_| ep.is_none()).unwrap_or(account);
+            validate_named_chat_model(&home, &store, &judge, account)?;
+        }
         wizard::save_orchestrator_setup(&home, &path, &answers)?;
-        let cfg = crate::config::load_config(&app.cwd).map_err(|_| "Setup saved; reload the profile to apply it")?;
+        let cfg = crate::config::load_config_from(Some(&path), &app.cwd).map_err(|_| "Setup saved; reload the profile to apply it")?;
         Ok((home, cfg, ep, path))
     };
     match apply() {
         Ok((home, cfg, ep, path)) => {
             app.orchestrator_setup = None;
             app.status_note = None;
-            swap_endpoint(app, a, &ep);
-            refresh_worker_routing(&home, &cfg, &ep);
-            apply_orchestrator_mode(app, a, true);
-            command_lines(term, [format!("Orchestrator setup saved to {}", path.display())])
+            if let Some(ep) = &ep { swap_endpoint(app, a, ep); }
+            reload_worker_roster(&home, &cfg, ep.as_ref(), app, a);
+            let mut lines = vec![format!("Orchestrator setup saved to {}", path.display())];
+            if !app.orchestrator { lines.push("Orchestrator mode is still off; use /orchestrator on to enable it.".into()); }
+            command_lines(term, lines)
         }
         Err(e) => command_lines(term, [format!("Orchestrator setup: {e}")]),
     }
@@ -7733,9 +7921,13 @@ fn refresh_account_routing(app: &App, agent: Option<&mut Agent>) {
 /// without `[workers] default`, workers follow the orchestrator's current model.
 fn retarget_worker_routing(app: &App, agent: Option<&mut Agent>, parent: Option<&crate::account::ResolvedEndpoint>) {
     let (Some(a), Some(home), Ok(cfg)) = (agent, crate::paths::nanopi_home(), crate::config::load_config(&app.cwd)) else { return; };
-    let Ok(store) = crate::account::AccountStore::load_in(&home) else { return; };
+    reload_worker_roster(&home, &cfg, parent, app, a);
+}
+
+fn reload_worker_roster(home: &std::path::Path, cfg: &crate::config::Config, parent: Option<&crate::account::ResolvedEndpoint>, app: &App, a: &mut Agent) {
+    let Ok(store) = crate::account::AccountStore::load_in(home) else { return; };
     crate::tool::agent::update_launch_spec(|s| {
-        if let Some(parent) = parent.cloned().or_else(|| s.parent.clone()) { s.configure(&home, store, &cfg, parent); }
+        if let Some(parent) = parent.cloned().or_else(|| s.parent.clone()) { s.configure(home, store, cfg, parent); }
     });
     a.context.tools = a.registry.all_specs();
     a.set_system_base(orchestrator_aware_base_prompt(a, app.orchestrator));
@@ -8024,7 +8216,10 @@ async fn profile_wizard_drive(
                         say(term, "probe OK.".into(), Color::Indexed(108))?;
                         if let Some(home) = w.account_home {
                             return match crate::wizard::finish_account(&home, &w.name, &a) {
-                                Ok(()) => say(term, crate::wizard::discover_new_account(&home, &w.name).await, Color::Green),
+                                Ok(()) => {
+                                    say(term, crate::wizard::discover_new_account(&home, &w.name).await, Color::Green)?;
+                                    say(term, account_pool_hint(&w.name), Color::Green)
+                                }
                                 Err(e) => say(term, format!("account: {e}"), Color::Red),
                             };
                         }
@@ -13278,6 +13473,47 @@ mod tests {
             KeyAction::OrchestratorUsage(msg) => assert!(msg.contains("Usage: /orchestrator")),
             other => panic!("got {other:?}"),
         }
+    }
+
+    #[test]
+    fn orchestrator_config_subcommands_and_account_hint() {
+        for (arg, want) in [("setup", OrchestratorCmd::Setup), ("show", OrchestratorCmd::Show),
+            ("pool add work/*", OrchestratorCmd::Pool { add: true, reference: "work/*".parse().unwrap() }),
+            ("pool rm raw-id", OrchestratorCmd::Pool { add: false, reference: "raw-id".parse().unwrap() }),
+        ] {
+            assert!(matches!(dispatch_slash(SlashCmd::Orchestrator, arg.into()), KeyAction::ConfigureOrchestrator(cmd) if cmd == want));
+        }
+        for bad in ["pool add raw-id", "pool add work/foo*", "pool add work/", "pool rm", "setup now", "show now"] {
+            assert!(parse_orchestrator_args(bad).is_err(), "{bad}");
+        }
+        assert_eq!(account_pool_hint("work"), "Profile pool unchanged. To opt in: /orchestrator pool add work/* (or work/<model>)." );
+    }
+
+    #[test]
+    fn orchestrator_show_distinguishes_offline_excluded_and_missing_models() {
+        let (home, store, _, ep) = crate::worker_routing::tests::fixture();
+        let mut cfg: crate::config::Config = toml::from_str(r#"
+[orchestrator]
+model = 'alpha/gpt-5.4'
+routing = 'judge'
+judge_model = 'beta/claude-sonnet-4-5'
+[workers]
+pool = ['alpha/*', 'beta/org/custom', 'missing/m']
+"#).unwrap();
+        cfg.workers.as_mut().unwrap().project_pool = Some(vec!["alpha/gpt-5.4".parse().unwrap(), "missing/*".parse().unwrap()]);
+        let lists = crate::discovery::snapshots(home.path(), &store, None).unwrap();
+        let routing = crate::worker_routing::WorkerRouting::new(home.path(), store.clone(), &cfg, &ep).unwrap();
+        let report = routing_show_lines("test", ("alpha", "session-model"), true, &cfg, &lists, Some(&routing)).join("\n");
+        for text in ["Profile: test", "Effective orchestrator model: alpha/session-model", "Routing: judge",
+            "Judge: beta/claude-sonnet-4-5 — unverified: offline catalogue only",
+            "beta/org/custom — unavailable: excluded by project pool", "missing/m — unavailable: account not configured",
+            "Project restriction: [alpha/gpt-5.4, missing/*]", "Runtime roster: [alpha/gpt-5.4]"] {
+            assert!(report.contains(text), "missing {text:?}: {report}");
+        }
+        assert!(pool_overlaps_project(&"alpha/*".parse().unwrap(), &["gpt-5.4".parse().unwrap()], "alpha"));
+        assert!(!pool_overlaps_project(&"beta/*".parse().unwrap(), &["gpt-5.4".parse().unwrap()], "alpha"));
+        assert!(validate_named_chat_model(home.path(), &store, &"unknown/gpt".parse().unwrap(), "alpha").unwrap_err().contains("Unknown account"));
+        assert!(validate_named_chat_model(home.path(), &store, &"alpha/tts-1".parse().unwrap(), "alpha").unwrap_err().contains("not chat-capable"));
     }
 
     // ── /goal and /loop ─────────────────────────────────────────────

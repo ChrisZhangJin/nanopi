@@ -382,10 +382,29 @@ continue to work through the legacy settings without being imported.
 When you enter orchestrator mode without routing configured, the TUI offers
 setup: pick an orchestrator model and an optional multi-account worker pool.
 Press Enter at the pool step to use only the orchestrator model. If you add
-alternatives, choose `orchestrator` (pick per task) or `fixed` routing. The wizard uses the cached
+alternatives, choose `orchestrator` (default), `fixed`, or `judge` routing. The wizard uses the cached
 model lists (or catalogue fallback), saves to the active profile, and backs
 up the previous config. Esc leaves routing unchanged. If no models are listed,
 add an account or refresh discovery, then run `/orchestrator on` again.
+
+| TUI command | What it does |
+|---|---|
+| `/orchestrator setup` | Reopen the wizard. Enter keeps the displayed current selection on a configured profile; use `none` to clear the pool. Esc saves nothing. An unchanged session-only `/model` selection is not written to the profile. |
+| `/orchestrator show` | Show the active profile, live orchestrator model, routing mode, judge model, stored pool, project restriction and runtime roster. Unavailable entries are distinguished from cached or offline, unverified entries; no requests are sent. |
+| `/orchestrator pool add <account/model or account/*>` | Opt a configured account's model (or its annotated chat models) into the profile pool. Adding an account does not edit the pool. An add that is wholly excluded by the current project's pool is refused. |
+| `/orchestrator pool rm <ref>` | Remove an exact profile pool entry, including a literal wildcard; a remaining wildcard may still match the model. |
+
+Setup edits only the selected model, pool, routing mode and judge model. Choosing
+an explicit named orchestrator model disables `legacy_compat` to activate that
+endpoint; existing worker defaults, overrides, fallbacks and other settings
+are preserved. Pool edits preserve the routing mode and affect future
+workers, not workers already running. If no allowlist exists, the first add
+creates one. A project pool still narrows alternatives.
+
+To enable the judge, select **3 (judge)** in setup and choose a configured
+account's chat model, or set `[orchestrator] routing = "judge"` and
+`judge_model = "account/model"` in the active profile. The judge receives a
+clipped worker brief/task summary and need not be in the worker pool.
 
 ```toml
 [orchestrator]

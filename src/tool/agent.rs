@@ -3332,6 +3332,23 @@ mod tests {
     }
 
     #[test]
+    fn pool_refresh_replaces_roster_for_future_launches_not_existing_snapshots() {
+        let (home, store, mut cfg, ep) = crate::worker_routing::tests::fixture();
+        let mut spec = ChildLaunchSpec::default();
+        spec.configure(home.path(), store.clone(), &cfg, ep.clone());
+        let running = spec.clone();
+        cfg.workers.as_mut().unwrap().pool.as_mut().unwrap().retain(|r| r.to_string() != "beta/org/custom");
+        spec.configure(home.path(), store, &cfg, ep);
+        let new = spec.routing.as_ref().unwrap();
+        let old = running.routing.as_ref().unwrap();
+        assert_eq!(new.mode, old.mode);
+        assert!(old.ids().contains(&"beta/org/custom"));
+        assert!(!new.ids().contains(&"beta/org/custom"));
+        assert!(!crate::agent::system_prompt::worker_roster(new).contains("beta/org/custom"));
+        assert_eq!(worker_model_schema(Some(new))["enum"], json!(new.ids()));
+    }
+
+    #[test]
     fn orchestrator_only_pool_offers_no_enum_and_roster_says_own_model() {
         let (home, store, mut cfg, ep) = crate::worker_routing::tests::fixture();
         let w = cfg.workers.as_mut().unwrap();

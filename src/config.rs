@@ -218,6 +218,12 @@ pub enum RoutingMode {
     Judge,
 }
 
+impl RoutingMode {
+    pub fn as_str(self) -> &'static str {
+        match self { Self::Fixed => "fixed", Self::Orchestrator => "orchestrator", Self::Judge => "judge" }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct OrchestratorSection {

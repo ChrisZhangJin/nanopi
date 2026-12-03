@@ -296,9 +296,20 @@ TUI 里对应的命令：`/account`、`/models`、`/model`（只改本次会话�
 ### 编排者向导与跨账号模型池
 
 进入编排模式时如果还没配置路由，TUI 会引导你选择编排者模型和可选的跨账号 worker 模型池。
-在模型池这一步直接按 Enter，worker 就只用编排者自己的模型；选了其他模型才会询问是由编排者按任务选择，还是使用固定路由。
+在模型池这一步直接按 Enter，worker 就只用编排者自己的模型；选了其他模型则可以选择编排者按任务选择（默认）、固定路由或 judge 路由。
 向导使用缓存的模型列表（或内置模型表），
 保存到当前 profile，并备份原配置。按 Esc 不做任何修改。
+
+| TUI 命令 | 用途 |
+|---|---|
+| `/orchestrator setup` | 重新打开向导。已配置的 profile 可用 Enter 保留当前选项；输入 `none` 清空池；Esc 不保存。保留的会话级 `/model` 选择不会被写入 profile。 |
+| `/orchestrator show` | 查看当前 profile、会话中的编排者模型、路由模式、judge、配置池、项目限制和运行时名单。区分不可用与离线或缓存未实时验证，不发网络请求。 |
+| `/orchestrator pool add <account/model 或 account/*>` | 将已配置账号的模型加入池；通配符只匹配有标注的对话模型。新增账号不会修改池。当前项目池完全排除该条目时，拒绝添加。 |
+| `/orchestrator pool rm <ref>` | 按原值删除一条池配置；若仍有匹配的通配条目，该模型可能继续可用。 |
+
+重新配置只改所选模型、池、路由方式和 judge。显式选择命名编排者模型会取消 `legacy_compat`，使该端点生效；已有 worker 默认值、override、fallback 及其他设置不变。池命令不切换路由模式，只影响后续派发；原先没有白名单时，首次添加会创建白名单。
+
+要启用 judge，在向导中选 **3（judge）**，再选已配置账号下的对话模型；也可在当前 profile 的 `[orchestrator]` 下填写 `routing = "judge"` 和 `judge_model = "account/model"`。Judge 会收到截短的 worker 任务简述，不必加入 worker 池。
 
 ```toml
 [orchestrator]

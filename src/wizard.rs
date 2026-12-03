@@ -1050,16 +1050,26 @@ pub struct OrchestratorSetup {
     view: Vec<usize>,
     filter: Option<String>,
     reprint: bool,
-    orchestrator: Option<usize>,
-    pool: Option<Vec<usize>>,
+    orchestrator: Option<Option<usize>>,
+    pool: Option<Option<Vec<String>>>,
+    judge_step: bool,
+    current: Option<OrchestratorCurrent>,
+}
+
+pub(crate) struct OrchestratorCurrent {
+    pub model: String,
+    pub routing: crate::config::RoutingMode,
+    pub judge_model: Option<String>,
+    pub first_setup: bool,
 }
 
 pub struct OrchestratorAnswers {
-    pub model: String,
-    /// Extra models the orchestrator may pick for workers; empty means
-    /// workers always use the orchestrator's own model.
-    pub pool: Vec<String>,
+    pub model: Option<String>,
+    /// None keeps the stored pool untouched; Some(empty) clears it.
+    pub pool: Option<Vec<String>>,
     pub routing: &'static str,
+    pub judge_model: Option<String>,
+    pub reconfigure: bool,
 }
 
 pub fn needs_orchestrator_setup(cfg: &crate::config::Config) -> bool {
@@ -1104,14 +1114,38 @@ impl OrchestratorSetup {
             })
             .collect();
         let view = (0..models.len()).filter(|&i| !hidden[i]).collect();
-        Self { models, hidden, view, filter: None, reprint: false, orchestrator: None, pool: None }
+        Self { models, hidden, view, filter: None, reprint: false, orchestrator: None, pool: None, judge_step: false, current: None }
     }
 
-    pub fn prompt(&self) -> &'static str {
-        if self.orchestrator.is_none() { "Orchestrator model: number, id, or text to filter" }
-        else if self.pool.is_none() { "Worker pool: numbers/ranges/ids (1-5,8), text to filter, Enter = orchestrator model only" }
-        else { "Routing: 1 = orchestrator chooses (default), 2 = fixed (orchestrator model only)" }
+    pub(crate) fn with_current(mut self, current: OrchestratorCurrent) -> Self {
+        self.current = Some(current);
+        self
     }
+
+    pub fn prompt(&self) -> String {
+        use crate::mode::agents_strip::sanitize;
+        if self.judge_step {
+            return match self.current.as_ref().and_then(|c| c.judge_model.as_ref()) {
+                Some(id) => format!("Judge model: number/id/filter; Enter keeps {}", sanitize(id)),
+                None => "Judge model: number, id, or text to filter".into(),
+            };
+        }
+        let Some(current) = &self.current else {
+            return if self.orchestrator.is_none() { "Orchestrator model: number, id, or text to filter" }
+            else if self.pool.is_none() { "Worker pool: numbers/ranges/ids (1-5,8), text to filter, Enter = orchestrator model only" }
+            else { "Routing: 1 = orchestrator chooses (default), 2 = fixed, 3 = judge" }.into();
+        };
+        if self.orchestrator.is_none() {
+            format!("Orchestrator model: number/id/filter; Enter keeps {}", sanitize(&current.model))
+        } else if self.pool.is_none() {
+            if current.first_setup { "Worker pool: numbers/ranges/ids/filter; Enter = no alternatives".into() }
+            else { "Worker pool: numbers/ranges/ids/filter; Enter keeps current pool; none clears it".into() }
+        } else {
+            format!("Routing: 1 = orchestrator, 2 = fixed, 3 = judge; Enter keeps {}", current.routing.as_str())
+        }
+    }
+
+    pub(crate) fn judge_step(&self) -> bool { self.judge_step }
 
     /// Number shown for `id` in the current view.
     pub fn number_of(&self, id: &str) -> Option<usize> {
@@ -1189,11 +1223,12 @@ impl OrchestratorSetup {
         self.set_filter(answer).map(|_| None)
     }
 
-    /// Pool selection: numbers, ranges and exact ids. A lone token that is
-    /// none of those filters the view instead (`Ok(None)`).
-    fn pick_many(&mut self, answer: &str) -> Result<Option<Vec<usize>>, String> {
+    /// Pool selection: numbers, ranges, exact ids and account wildcards.
+    /// A lone text token filters the view instead (`Ok(None)`).
+    fn pick_many(&mut self, answer: &str, implicit: Option<usize>) -> Result<Option<Vec<String>>, String> {
         let tokens: Vec<&str> = answer.split(|c: char| c == ',' || c.is_whitespace()).filter(|s| !s.is_empty()).collect();
         let mut out = Vec::new();
+        let mut wildcards = Vec::new();
         for tok in &tokens {
             if let Some((a, b)) = parse_range(tok) {
                 if b > self.view.len() {
@@ -1202,66 +1237,92 @@ impl OrchestratorSetup {
                 out.extend(self.view[a - 1..b].iter().copied());
             } else if let Some(i) = self.exact(tok) {
                 out.push(i);
+            } else if tok.strip_suffix("/*").is_some_and(|account| self.models.iter().any(|m| m.account == account)) {
+                if !wildcards.contains(tok) { wildcards.push(*tok); }
             } else if tokens.len() == 1 && !tok.bytes().all(|c| c.is_ascii_digit() || c == b'-') {
                 return self.set_filter(tok).map(|_| None);
             } else {
                 return Err(format!("\"{tok}\" is not a model number, range (1-5) or id in this list"));
             }
         }
-        Ok(Some(out))
+        out.retain(|&i| Some(i) != implicit);
+        out.sort_unstable();
+        out.dedup();
+        Ok(Some(out.into_iter().map(|i| self.models[i].id.clone()).chain(wildcards.into_iter().map(str::to_owned)).collect()))
     }
 
     pub fn answer(&mut self, answer: &str) -> Result<Option<OrchestratorAnswers>, String> {
         let answer = answer.trim();
+        if self.judge_step {
+            if answer.is_empty() && self.current.as_ref().is_some_and(|c| c.judge_model.is_some()) {
+                return Ok(Some(self.finish("judge", None)));
+            }
+            return Ok(self.pick_endpoint(answer)?.map(|i| self.finish("judge", Some(self.models[i].id.clone()))));
+        }
         let Some(orchestrator) = self.orchestrator else {
-            if answer.is_empty() || answer == "*" {
-                if self.filter.is_some() { self.set_filter("")?; return Ok(None); }
-                return Err(format!("Enter a model number from 1 to {}, an id, or text to filter", self.view.len()));
+            if answer.is_empty() && self.current.is_some() {
+                self.orchestrator = Some(None);
+            } else if let Some(i) = self.pick_endpoint(answer)? {
+                self.orchestrator = Some(Some(i));
             }
-            if let Some(i) = self.pick_one(answer)? {
-                self.orchestrator = Some(i);
-                // Each step starts from the full list again.
-                if self.filter.is_some() { self.set_filter("")?; }
-            }
+            if self.orchestrator.is_some() && self.filter.is_some() { self.set_filter("")?; }
             return Ok(None);
         };
-        let Some(pool) = self.pool.as_ref() else {
-            if answer == "*" && self.filter.is_some() {
+        if self.pool.is_none() {
+            if answer == "*" {
                 self.set_filter("")?;
                 return Ok(None);
             }
-            let Some(mut pool) = self.pick_many(answer)? else { return Ok(None) };
-            // The orchestrator's own model is always implicitly available.
-            pool.retain(|&i| i != orchestrator);
-            pool.sort_unstable();
-            pool.dedup();
-            if pool.is_empty() {
-                // Nothing to choose between: skip the routing question.
-                return Ok(Some(self.finish(orchestrator, &[], "orchestrator")));
+            if answer.is_empty() && self.current.is_some() {
+                self.pool = Some(self.current.as_ref().filter(|c| c.first_setup).map(|_| Vec::new()));
+            } else {
+                // Fresh setup need not pin the inherited model into the pool.
+                let implicit = if self.current.is_none() { orchestrator } else { None };
+                let Some(refs) = self.pick_many(if answer == "none" { "" } else { answer }, implicit)? else { return Ok(None) };
+                let empty = refs.is_empty();
+                self.pool = Some(Some(refs));
+                if empty && self.current.is_none() {
+                    return Ok(Some(self.finish("orchestrator", None)));
+                }
             }
-            self.pool = Some(pool);
             return Ok(None);
-        };
+        }
         let routing = match answer {
-            "" | "1" | "orchestrator" => "orchestrator",
+            "" => self.current.as_ref().map_or("orchestrator", |c| c.routing.as_str()),
+            "1" | "orchestrator" => "orchestrator",
             "2" | "fixed" => "fixed",
-            _ => return Err("Choose 1 (orchestrator) or 2 (fixed)".into()),
+            "3" | "judge" => "judge",
+            _ => return Err("Choose 1 (orchestrator), 2 (fixed), or 3 (judge)".into()),
         };
-        Ok(Some(self.finish(orchestrator, pool, routing)))
+        if routing == "judge" {
+            self.judge_step = true;
+            self.set_filter("")?;
+            return Ok(None);
+        }
+        Ok(Some(self.finish(routing, None)))
     }
 
-    fn finish(&self, orchestrator: usize, pool: &[usize], routing: &'static str) -> OrchestratorAnswers {
+    fn pick_endpoint(&mut self, answer: &str) -> Result<Option<usize>, String> {
+        if answer.is_empty() || answer == "*" {
+            if self.filter.is_some() || answer == "*" { self.set_filter("")?; return Ok(None); }
+            return Err("Enter a model number, id, or text to filter".into());
+        }
+        self.pick_one(answer)
+    }
+
+    fn finish(&self, routing: &'static str, judge_model: Option<String>) -> OrchestratorAnswers {
         OrchestratorAnswers {
-            model: self.models[orchestrator].id.clone(),
-            pool: pool.iter().map(|&i| self.models[i].id.clone()).collect(),
+            model: self.orchestrator.flatten().map(|i| self.models[i].id.clone()),
+            pool: self.pool.clone().flatten(),
             routing,
+            judge_model,
+            reconfigure: self.current.is_some(),
         }
     }
 }
 
-/// Preserve comments, unrelated settings and any earlier backups (including
-/// migration's). Validate before atomic publication; never follow symlinks.
-pub fn save_orchestrator_setup(home: &Path, path: &Path, a: &OrchestratorAnswers) -> Result<(), String> {
+/// Edit only the requested keys under the account/profile write lock.
+fn edit_routing_profile<T>(home: &Path, path: &Path, edit: impl FnOnce(&crate::config::Config, &mut toml_edit::DocumentMut) -> Result<T, String>) -> Result<T, String> {
     std::fs::create_dir_all(home).map_err(|_| "Cannot create the nanopi directory")?;
     let _lock = crate::migration::lock_accounts(home).map_err(|_| "Cannot lock the active profile")?;
     let original = match path.symlink_metadata() {
@@ -1271,31 +1332,188 @@ pub fn save_orchestrator_setup(home: &Path, path: &Path, a: &OrchestratorAnswers
         Err(_) => return Err("Cannot inspect active profile".into()),
     };
     let text = original.as_deref().unwrap_or("");
-    let cfg: crate::config::Config = toml::from_str(text).map_err(|_| "Invalid active profile TOML")?;
-    if !needs_orchestrator_setup(&cfg) { return Err("The profile already configures routing; no changes saved".into()); }
-    use toml_edit::{value, Array, DocumentMut, Item, Table};
-    let mut doc = text.parse::<DocumentMut>().map_err(|_| "Invalid active profile TOML")?;
-    let mut orch = Table::new();
-    orch["model"] = value(&a.model);
-    orch["routing"] = value(a.routing);
-    // No `default`: workers use the orchestrator's (current) model unless it
-    // picks a pool model. An empty pool keeps `[workers]` present, so routing
-    // stays configured and the wizard does not run again.
-    let mut workers = Table::new();
-    workers["pool"] = value(a.pool.iter().map(String::as_str).collect::<Array>());
-    doc["orchestrator"] = Item::Table(orch);
-    doc["workers"] = Item::Table(workers);
-    let text = doc.to_string();
-    toml::from_str::<crate::config::Config>(&text).map_err(|_| "Invalid orchestrator setup")?;
+    let cfg = toml::from_str(text).map_err(|_| "Invalid active profile TOML")?;
+    let mut doc = text.parse::<toml_edit::DocumentMut>().map_err(|_| "Invalid active profile TOML")?;
+    let result = edit(&cfg, &mut doc)?;
+    let updated = doc.to_string();
+    if updated == text { return Ok(result); }
+    toml::from_str::<crate::config::Config>(&updated).map_err(|_| "Invalid routing configuration")?;
     if let Some(original) = original {
         crate::migration::backup_preserving_existing(path, &original).map_err(|_| "Cannot back up active profile")?;
     }
-    crate::migration::publish(path, &text, true).map_err(|_| "Cannot save active profile".into())
+    crate::migration::publish(path, &updated, true).map_err(|_| "Cannot save active profile")?;
+    Ok(result)
+}
+
+fn routing_table<'a>(doc: &'a mut toml_edit::DocumentMut, key: &str) -> Result<&'a mut dyn toml_edit::TableLike, String> {
+    let entry = doc.entry(key).or_insert(toml_edit::Item::Table(toml_edit::Table::new()));
+    entry.as_table_like_mut().ok_or_else(|| format!("[{key}] must be a table"))
+}
+
+fn set_routing_key(table: &mut dyn toml_edit::TableLike, key: &str, mut value: toml_edit::Item) {
+    if let (Some(old), Some(new)) = (table.get(key).and_then(toml_edit::Item::as_value), value.as_value_mut()) {
+        *new.decor_mut() = old.decor().clone();
+    }
+    table.insert(key, value);
+}
+
+pub fn save_orchestrator_setup(home: &Path, path: &Path, a: &OrchestratorAnswers) -> Result<(), String> {
+    use toml_edit::{value, Array};
+    edit_routing_profile(home, path, |cfg, doc| {
+        if !a.reconfigure && !needs_orchestrator_setup(cfg) { return Err("The profile already configures routing; use /orchestrator setup".into()); }
+        let write_mode = cfg.routing_mode().as_str() != a.routing || cfg.workers.is_none();
+        if a.model.is_some() || a.judge_model.is_some() || write_mode {
+            let orch = routing_table(doc, "orchestrator")?;
+            if let Some(model) = &a.model {
+                set_routing_key(orch, "model", value(model));
+                // Selecting a named endpoint opts out of legacy endpoint settings.
+                orch.remove("legacy_compat");
+            }
+            if write_mode { set_routing_key(orch, "routing", value(a.routing)); }
+            if let Some(judge) = &a.judge_model { set_routing_key(orch, "judge_model", value(judge)); }
+        }
+        // A dormant judge_model and any hand-written worker default stay intact.
+        let workers = routing_table(doc, "workers")?;
+        if let Some(pool) = &a.pool {
+            set_routing_key(workers, "pool", value(pool.iter().map(String::as_str).collect::<Array>()));
+        }
+        Ok(())
+    })
+}
+
+/// Edit an exact TOML array entry, not the expansions of any wildcard.
+/// Return whether the add started a new explicit allowlist.
+pub(crate) fn edit_worker_pool(home: &Path, path: &Path, entry: &crate::account::ModelRef, add: bool, validate_add: impl FnOnce() -> Result<(), String>) -> Result<bool, String> {
+    edit_routing_profile(home, path, |cfg, doc| {
+        let old_pool = cfg.workers.as_ref().and_then(|w| w.pool.as_ref());
+        if add {
+            if old_pool.is_some_and(|pool| pool.contains(entry)) { return Err(format!("`{entry}` is already an exact pool entry")); }
+            validate_add()?;
+        } else if !old_pool.is_some_and(|pool| pool.contains(entry)) {
+            return Err(format!("`{entry}` is not an exact profile pool entry; use /orchestrator show"));
+        }
+        if cfg.workers.is_none() {
+            // The absence of [workers] means fixed routing, irrespective of the
+            // stored mode. Do not activate a dormant non-fixed mode as a side effect.
+            match cfg.orchestrator.as_ref().and_then(|o| o.routing) {
+                None => set_routing_key(routing_table(doc, "orchestrator")?, "routing", toml_edit::value("fixed")),
+                Some(crate::config::RoutingMode::Fixed) => {}
+                _ => return Err("Adding [workers] would activate a different routing mode; run /orchestrator setup first".into()),
+            }
+        }
+        let workers = routing_table(doc, "workers")?;
+        if workers.get("pool").is_none() { workers.insert("pool", toml_edit::value(toml_edit::Array::new())); }
+        let pool = workers.get_mut("pool").and_then(toml_edit::Item::as_array_mut).ok_or("[workers] pool must be an array")?;
+        let entry = entry.to_string();
+        if add {
+            pool.push(entry);
+        } else {
+            for i in (0..pool.len()).rev() {
+                if pool.get(i).and_then(toml_edit::Value::as_str) == Some(entry.as_str()) { pool.remove(i); }
+            }
+        }
+        Ok(old_pool.is_none())
+    })
 }
 
 #[cfg(test)]
 mod orchestrator_setup_tests {
     use super::*;
+
+    #[test]
+    fn reconfigure_can_keep_values_cancel_and_enable_judge_outside_pool() {
+        use crate::config::{Config, RoutingMode};
+        let (home, _, _, _) = crate::worker_routing::tests::fixture();
+        let path = home.path().join("config.toml");
+        let original = r#"# profile comment
+[orchestrator]
+model = 'office/claude-opus-4-6'
+routing = 'fixed' # keep this comment
+thinking = 'high'
+legacy_compat = false
+[workers]
+# hand-written default
+default = 'office/claude-sonnet-4-5'
+pool = ['office/*']
+fallback = ['office/gpt-4.1']
+[workers.overrides]
+reviewer = 'office/claude-sonnet-4-5'
+[budget]
+max_tokens_per_run = 2000
+[verify]
+command = 'true'
+"#;
+        std::fs::write(&path, original).unwrap();
+        let configure = |routing, judge_model| sample().with_current(OrchestratorCurrent {
+            model: "office/session-only".into(), routing, judge_model, first_setup: false,
+        });
+        let mut flow = configure(RoutingMode::Fixed, None);
+        assert!(flow.prompt().contains("office/session-only"));
+        for input in ["", "", "3"] { assert!(flow.answer(input).unwrap().is_none()); }
+        assert!(flow.judge_step());
+        drop(flow); // Esc discards the staged answers.
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        assert!(!path.with_extension("toml.bak").exists());
+
+        let mut flow = configure(RoutingMode::Fixed, None);
+        for input in ["", ""] { assert!(flow.answer(input).unwrap().is_none()); }
+        let unchanged = flow.answer("").unwrap().unwrap();
+        save_orchestrator_setup(home.path(), &path, &unchanged).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        assert!(!path.with_extension("toml.bak").exists());
+
+        let mut flow = configure(RoutingMode::Fixed, None);
+        for input in ["", "", "judge", "qwen"] { assert!(flow.answer(input).unwrap().is_none()); }
+        let answers = flow.answer("1").unwrap().unwrap();
+        save_orchestrator_setup(home.path(), &path, &answers).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let cfg: Config = toml::from_str(&text).unwrap();
+        let before: Config = toml::from_str(original).unwrap();
+        assert_eq!(cfg.workers, before.workers);
+        assert_eq!(cfg.budget, before.budget);
+        assert_eq!(cfg.verify, before.verify);
+        assert_eq!(cfg.routing_mode(), RoutingMode::Judge);
+        let orch = cfg.orchestrator.unwrap();
+        assert_eq!(orch.judge_model.as_ref().unwrap().to_string(), "home/qwen3-max");
+        assert_eq!(orch.model, before.orchestrator.unwrap().model);
+        assert!(text.contains("# keep this comment") && text.contains("thinking = 'high'") && text.contains("legacy_compat = false"));
+        assert_eq!(std::fs::read_to_string(path.with_extension("toml.bak")).unwrap(), original);
+
+        let mut flow = configure(RoutingMode::Judge, Some("home/qwen3-max".into()));
+        for input in ["", "none", ""] { assert!(flow.answer(input).unwrap().is_none()); }
+        assert!(flow.prompt().contains("Enter keeps home/qwen3-max"));
+        let answers = flow.answer("").unwrap().unwrap();
+        assert_eq!(answers.routing, "judge");
+        assert!(answers.judge_model.is_none());
+        assert_eq!(answers.pool, Some(vec![]));
+    }
+
+    #[test]
+    fn pool_edits_are_exact_preserve_mode_and_refuse_invalid_writes() {
+        use crate::config::{Config, RoutingMode};
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("config.toml");
+        let original = "[orchestrator]\nrouting='judge'\njudge_model='office/judge'\n[workers]\npool=['office/*', 'office/gpt']\n";
+        std::fs::write(&path, original).unwrap();
+        let edit = |raw: &str, add| edit_worker_pool(home.path(), &path, &raw.parse().unwrap(), add, || Ok(()));
+        assert!(edit("office/other", false).unwrap_err().contains("exact"));
+        assert!(edit("office/gpt", true).unwrap_err().contains("already"));
+        assert!(edit_worker_pool(home.path(), &path, &"blocked/x".parse().unwrap(), true, || Err("excluded".into())).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        assert!(!edit("office/gpt", false).unwrap());
+        assert!(!edit("home/*", true).unwrap());
+        let cfg: Config = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(cfg.routing_mode(), RoutingMode::Judge);
+        assert_eq!(cfg.workers.unwrap().pool.unwrap(), ["office/*".parse().unwrap(), "home/*".parse().unwrap()]);
+        assert_eq!(std::fs::read_to_string(path.with_extension("toml.bak")).unwrap(), original);
+
+        std::fs::write(&path, "[orchestrator]\nrouting='judge'\n").unwrap();
+        assert!(edit("home/*", true).unwrap_err().contains("different routing mode"));
+        std::fs::write(&path, "").unwrap();
+        assert!(edit("home/*", true).unwrap());
+        let cfg: Config = toml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(cfg.routing_mode(), RoutingMode::Fixed);
+    }
 
     #[test]
     fn wizard_saves_only_active_profile_and_keeps_backup() {
@@ -1309,7 +1527,7 @@ mod orchestrator_setup_tests {
         assert!(flow.answer(&format!("{alpha},{beta},{beta}")).unwrap().is_none());
         assert!(flow.prompt().starts_with("Routing"));
         let answers = flow.answer("2").unwrap().unwrap();
-        assert_eq!(answers.pool, ["beta/claude-sonnet-4-5"], "orchestrator model is implicit");
+        assert_eq!(answers.pool.as_deref().unwrap(), ["beta/claude-sonnet-4-5"], "orchestrator model is implicit");
         let path = crate::profile::config_path_in(home.path(), "work");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let original = "# keep this comment\n[agent]\nmax_turns = 12\n[orchestrator]\nlegacy_compat = true\nmodel='alpha/gpt-5.4'\n";
@@ -1377,12 +1595,12 @@ mod orchestrator_setup_tests {
         // Pool: ranges, numbers and ids (hidden dated id by full id); filter resets per step.
         assert!(flow.answer("1-3,5 office/gpt-4.1-2025-04-14").unwrap().is_none());
         let a = flow.answer("").unwrap().unwrap();
-        assert_eq!(a.model, "office/claude-sonnet-4-5");
+        assert_eq!(a.model.as_deref().unwrap(), "office/claude-sonnet-4-5");
         assert_eq!(a.routing, "orchestrator");
         // 1-3 includes the orchestrator itself (#3), which is implicit.
-        assert_eq!(a.pool.len(), 4, "{:?}", a.pool);
-        assert!(!a.pool.contains(&a.model));
-        assert!(a.pool.contains(&"office/gpt-4.1-2025-04-14".to_string()));
+        assert_eq!(a.pool.as_deref().unwrap().len(), 4, "{:?}", a.pool);
+        assert!(!a.pool.as_ref().unwrap().contains(a.model.as_ref().unwrap()));
+        assert!(a.pool.as_ref().unwrap().contains(&"office/gpt-4.1-2025-04-14".to_string()));
     }
 
     #[test]
@@ -1396,10 +1614,10 @@ mod orchestrator_setup_tests {
         assert!(flow.take_reprint());
         // Numbers refer to the filtered view; exact ids work regardless.
         assert!(flow.answer("1, office/claude-sonnet-4-5").unwrap().is_none());
-        assert!(flow.answer("3").is_err(), "routing accepts only 1 or 2");
+        assert!(flow.answer("4").is_err(), "routing accepts only 1, 2 or 3");
         let a = flow.answer("2").unwrap().unwrap();
-        assert_eq!(a.model, "office/claude-opus-4-6");
-        assert_eq!(a.pool, ["office/claude-sonnet-4-5", "home/qwen3-max"]);
+        assert_eq!(a.model.as_deref().unwrap(), "office/claude-opus-4-6");
+        assert_eq!(a.pool.as_deref().unwrap(), ["office/claude-sonnet-4-5", "home/qwen3-max"]);
         assert_eq!(a.routing, "fixed");
     }
 
@@ -1410,8 +1628,8 @@ mod orchestrator_setup_tests {
             assert!(flow.answer("1").unwrap().is_none());
             // Enter, or picking only the orchestrator model itself, finishes at once.
             let a = flow.answer(input).unwrap().expect("routing question skipped");
-            assert_eq!(a.model, "office/claude-opus-4-6");
-            assert!(a.pool.is_empty());
+            assert_eq!(a.model.as_deref().unwrap(), "office/claude-opus-4-6");
+            assert!(a.pool.as_deref().unwrap().is_empty());
             assert_eq!(a.routing, "orchestrator");
         }
         let mut flow = sample();
@@ -1423,7 +1641,7 @@ mod orchestrator_setup_tests {
     fn empty_pool_saves_without_default_and_stays_configured() {
         let (home, _, _, _) = crate::worker_routing::tests::fixture();
         let path = crate::profile::config_path_in(home.path(), "work");
-        let answers = OrchestratorAnswers { model: "alpha/gpt-5.4".into(), pool: vec![], routing: "orchestrator" };
+        let answers = OrchestratorAnswers { model: Some("alpha/gpt-5.4".into()), pool: Some(vec![]), routing: "orchestrator", judge_model: None, reconfigure: false };
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         save_orchestrator_setup(home.path(), &path, &answers).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
