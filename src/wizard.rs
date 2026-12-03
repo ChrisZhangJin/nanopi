@@ -753,6 +753,152 @@ fn read_secret(prompt: &str) -> anyhow::Result<String> {
     }
 }
 
+/// Existing-account editor, shared by both terminals. It never resolves
+/// credentials or sends a probe. Dropping it before Save has no side effects.
+pub(crate) struct AccountEditor {
+    home: std::path::PathBuf,
+    id: String,
+    original: crate::account::Account,
+    draft: crate::account::AccountEdit,
+    step: AccountEditStep,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AccountEditStep { Endpoint, Protocol, Vendor, Source, Key, Env, Keychain, Confirm }
+
+pub(crate) enum AccountEditReply { Ask, Cancel, Saved(bool) }
+
+impl AccountEditor {
+    pub(crate) fn open(home: &Path, id: &str) -> Result<Self, String> {
+        use crate::account::{AccountEdit, AccountStore, CredentialEdit};
+        crate::account::validate_id(id)?;
+        let store = AccountStore::load_in(home)?;
+        let original = store.accounts().get(id).ok_or("unknown account")?.clone();
+        let draft = AccountEdit { base_url: original.base_url.clone(), api_kind: original.api_kind.clone(),
+            vendor: original.vendor.clone(), credential: CredentialEdit::Keep };
+        Ok(Self { home: home.into(), id: id.into(), original, draft, step: AccountEditStep::Endpoint })
+    }
+
+    pub(crate) fn title(&self) -> String {
+        format!("Edit account `{}` · no network probe", self.id)
+    }
+
+    pub(crate) fn masked(&self) -> bool {
+        matches!(self.step, AccountEditStep::Endpoint | AccountEditStep::Key | AccountEditStep::Env | AccountEditStep::Keychain)
+    }
+
+    pub(crate) fn prompt(&self) -> String {
+        use AccountEditStep::*;
+        match self.step {
+            Endpoint => format!("Endpoint [{}; input hidden; Enter keeps full URL]: ", crate::account_ui::visible_origin(&self.original.base_url)),
+            Protocol => format!("Protocol [{}; Enter keeps; openai/anthropic/auto]: ", match crate::provider::ApiKind::from_config_opt(self.original.api_kind.as_deref()) {
+                Some(crate::provider::ApiKind::Openai) => "openai", Some(crate::provider::ApiKind::Anthropic) => "anthropic", None => "auto",
+            }),
+            Vendor => format!("Vendor [{}; Enter keeps; auto or adapter name]: ", self.original.vendor.as_deref().map_or("auto", |v| {
+                crate::vendor::named_vendor(v).map_or("custom", |adapter| adapter.id())
+            })),
+            Source if self.origin_changed() => "New origin: choose file (new key), env, or keychain: ".into(),
+            Source => format!("Credential [{}; Enter keeps; file/env/keychain]: ", crate::account_ui::credential_source(&self.original)),
+            Key => "New API key (hidden): ".into(),
+            Env => "Environment variable name (hidden; not the key): ".into(),
+            Keychain => "Keychain service name (hidden; not the key): ".into(),
+            Confirm => format!("Save endpoint {} without probing? [y/N]: ", crate::account_ui::visible_origin(&self.draft.base_url)),
+        }
+    }
+
+    fn origin_changed(&self) -> bool {
+        let origin = |s: &str| url::Url::parse(s).ok().map(|u| u.origin());
+        origin(&self.original.base_url) != origin(&self.draft.base_url)
+    }
+
+    pub(crate) fn answer(&mut self, input: &str) -> Result<AccountEditReply, String> {
+        use crate::account::{AccountStore, CredentialEdit};
+        use AccountEditStep::*;
+        let value = clean_input(input);
+        let text = value.as_str();
+        self.step = match self.step {
+            Endpoint => {
+                if !text.is_empty() {
+                    let url = url::Url::parse(text).map_err(|_| "enter a valid HTTP(S) URL")?;
+                    if !matches!(url.scheme(), "http" | "https") || url.host().is_none()
+                        || !url.username().is_empty() || url.password().is_some() || url.query().is_some() || url.fragment().is_some()
+                        || text.chars().any(|c| c.is_control() || c.is_whitespace()) {
+                        return Err("endpoint must be HTTP(S) without user information, query or fragment".into());
+                    }
+                    self.draft.base_url = url.to_string();
+                }
+                Protocol
+            }
+            Protocol => {
+                match text {
+                    "" => {}, "auto" => self.draft.api_kind = None,
+                    "openai" | "anthropic" => self.draft.api_kind = Some(value),
+                    _ => return Err("choose openai, anthropic or auto".into()),
+                }
+                Vendor
+            }
+            Vendor => {
+                match text {
+                    "" => {}, "auto" => self.draft.vendor = None,
+                    _ if crate::vendor::named_vendor(text).is_some() => self.draft.vendor = Some(value),
+                    _ => return Err("choose auto, openai, anthropic, deepseek, zai, qwen, minimax, xiaomi or fallback".into()),
+                }
+                Source
+            }
+            Source => match text {
+                "" | "keep" if !self.origin_changed() => { self.draft.credential = CredentialEdit::Keep; Confirm }
+                "file" => Key, "env" => Env, "keychain" => Keychain,
+                _ => return Err(if self.origin_changed() { "a new origin requires a new key or a different credential locator" } else { "choose file, env, keychain or Enter to keep the current source" }.into()),
+            },
+            Key | Env | Keychain => {
+                self.draft.credential = match self.step {
+                    Key => CredentialEdit::NewFile(value), Env => CredentialEdit::Env(value),
+                    Keychain => CredentialEdit::Keychain(value), _ => unreachable!(),
+                };
+                self.draft.apply(&self.original)?;
+                Confirm
+            }
+            Confirm => {
+                if matches!(text, "" | "n" | "no") { return Ok(AccountEditReply::Cancel); }
+                if !matches!(text, "y" | "yes") { return Err("enter y to save or n to cancel".into()); }
+                let edit = crate::account::AccountEdit {
+                    base_url: self.draft.base_url.clone(), api_kind: self.draft.api_kind.clone(), vendor: self.draft.vendor.clone(),
+                    credential: std::mem::replace(&mut self.draft.credential, CredentialEdit::Keep),
+                };
+                return match AccountStore::update_in(&self.home, &self.id, &self.original, edit) {
+                    Ok(changed) => Ok(AccountEditReply::Saved(changed)),
+                    Err(e) => { self.step = Source; Err(e) }
+                };
+            }
+        };
+        Ok(AccountEditReply::Ask)
+    }
+}
+
+pub(crate) const ACCOUNT_EDIT_SAVED: &str = "Account saved; not tested. Restart any open nanopi sessions to reload account settings. Running workers are unchanged.";
+
+pub fn run_account_editor(home: &Path, id: &str) -> Result<(), String> {
+    use std::io::IsTerminal;
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return Err("account edit requires an interactive terminal".into());
+    }
+    let mut editor = AccountEditor::open(home, id)?;
+    println!("{}; Ctrl-C cancels", editor.title());
+    loop {
+        let prompt = editor.prompt();
+        let input = if editor.masked() { read_secret(&prompt) } else { read_line(&prompt) }.map_err(|e| e.to_string())?;
+        match editor.answer(&input) {
+            Ok(AccountEditReply::Ask) => {},
+            Ok(AccountEditReply::Cancel) => { println!("Account edit cancelled; nothing saved."); return Ok(()); }
+            Ok(AccountEditReply::Saved(changed)) => {
+                println!("{}", if changed { ACCOUNT_EDIT_SAVED } else { "Account unchanged." });
+                return Ok(());
+            }
+            Err(e) => eprintln!("account: {e}"),
+        }
+    }
+}
+
 pub async fn run_account_wizard(home: &Path, id: &str) -> Result<(), String> {
     check_new_account(home, id)?;
     let (mut flow, mut reply) = Flow::start(WizardDraft::default());
@@ -783,6 +929,99 @@ pub async fn run_account_wizard(home: &Path, id: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn account_editor_home() -> (tempfile::TempDir, String) {
+        let home = tempfile::tempdir().unwrap();
+        let original = r#"[accounts.office]
+base_url = "https://office.example.invalid/v1?private-query=hidden#private-fragment"
+api_kind = "openai"
+key_env = "OLD_ENV_NAME"
+max_concurrency = 4
+discovery = "anthropic"
+discovery_ttl_hours = 3
+"#.to_string();
+        std::fs::write(home.path().join(crate::account::FILE_NAME), &original).unwrap();
+        (home, original)
+    }
+
+    #[test]
+    fn account_editor_keep_and_cancel_write_nothing_and_hide_original_url_components() {
+        let (home, original) = account_editor_home();
+        for confirm in ["n", "y"] {
+            let mut editor = AccountEditor::open(home.path(), "office").unwrap();
+            assert!(editor.masked());
+            assert!(editor.prompt().contains("https://office.example.invalid"));
+            assert!(!editor.prompt().contains("private-query") && !editor.prompt().contains("private-fragment"));
+            for _ in 0..4 { assert!(matches!(editor.answer("").unwrap(), AccountEditReply::Ask)); }
+            let reply = editor.answer(confirm).unwrap();
+            assert!(matches!((confirm, reply), ("n", AccountEditReply::Cancel) | ("y", AccountEditReply::Saved(false))));
+            assert_eq!(std::fs::read_to_string(home.path().join(crate::account::FILE_NAME)).unwrap(), original);
+            assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 1, "no backup, lock or key was created");
+        }
+    }
+
+    #[test]
+    fn account_editor_requires_new_credentials_at_new_origin_and_rotates_without_probe() {
+        use crate::{account::AccountStore, discovery};
+        let (home, original) = account_editor_home();
+        let store = AccountStore::load_in(home.path()).unwrap();
+        let old = &store.accounts()["office"];
+        discovery::seed_cache(home.path(), "office", old, &["gpt-5.4"]);
+        let mut editor = AccountEditor::open(home.path(), "office").unwrap();
+        assert!(editor.answer("https://secret-user:secret-pass@new.example.invalid/v1").is_err());
+        assert!(editor.answer("https://new.example.invalid/v1?key=example").is_err());
+        for answer in ["https://new.example.invalid/v2", "anthropic", "fallback"] {
+            editor.answer(answer).unwrap();
+        }
+        assert!(editor.answer("").is_err());
+        editor.answer("env").unwrap();
+        assert!(editor.masked());
+        assert!(editor.answer("OLD_ENV_NAME").is_err());
+        drop(editor);
+        assert_eq!(std::fs::read_to_string(home.path().join(crate::account::FILE_NAME)).unwrap(), original);
+        let mut editor = AccountEditor::open(home.path(), "office").unwrap();
+        for answer in ["https://new.example.invalid/v2", "anthropic", "fallback", "file"] {
+            editor.answer(answer).unwrap();
+        }
+        assert!(editor.masked());
+        let fixture_key = "fake-rotated-key-for-test-only";
+        editor.answer(fixture_key).unwrap();
+        assert!(!editor.prompt().contains(fixture_key));
+        assert!(editor.prompt().contains("https://new.example.invalid"));
+        assert!(matches!(editor.answer("y").unwrap(), AccountEditReply::Saved(true)));
+        let saved = AccountStore::load_in(home.path()).unwrap();
+        let account = &saved.accounts()["office"];
+        assert_eq!(account.base_url, "https://new.example.invalid/v2");
+        assert_eq!(account.api_kind.as_deref(), Some("anthropic"));
+        assert_eq!(account.vendor.as_deref(), Some("fallback"));
+        assert_eq!(account.max_concurrency, old.max_concurrency);
+        assert_eq!(account.discovery, old.discovery);
+        assert_eq!(account.discovery_ttl_hours, old.discovery_ttl_hours);
+        assert_eq!(account.resolve_key(home.path(), &|_| None).unwrap(), fixture_key);
+        assert_eq!(discovery::snapshot(home.path(), "office", account).source, discovery::Source::Catalogue);
+        let text = std::fs::read_to_string(home.path().join(crate::account::FILE_NAME)).unwrap();
+        assert!(!text.contains(fixture_key) && !text.contains("OLD_ENV_NAME"));
+        let backup = home.path().join("accounts.toml.bak");
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), original);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(backup.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        }
+    }
+
+    #[test]
+    fn account_editor_rejects_concurrent_edits_before_writing_a_new_key() {
+        let (home, original) = account_editor_home();
+        let mut editor = AccountEditor::open(home.path(), "office").unwrap();
+        for answer in ["", "", "", "file", "fake-key"] { editor.answer(answer).unwrap(); }
+        let path = home.path().join(crate::account::FILE_NAME);
+        let changed = original.replace("max_concurrency = 4", "max_concurrency = 5");
+        std::fs::write(&path, &changed).unwrap();
+        assert!(editor.answer("y").err().unwrap().contains("changed while the wizard was open"));
+        assert_eq!(std::fs::read_to_string(path).unwrap(), changed);
+        assert!(!home.path().join("accounts").exists());
+    }
 
     fn ask(r: &Reply) -> &str {
         match &r.next {

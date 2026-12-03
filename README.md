@@ -276,6 +276,8 @@ Quick tour:
 ```sh
 nanopi account add work          # wizard: URL, protocol, key source; probes one chat request
 nanopi account list              # vendor, host, key source, discovery status (never key values)
+nanopi account show work         # protocol, adapter, credential source, offline discovery snapshot
+nanopi account edit work         # interactive edit or key rotation; no network probe
 nanopi models --refresh          # discover each account's models
 nanopi migrate --dry-run         # preview importing legacy profiles into accounts
 nanopi                           # then /orchestrator on → guided routing setup
@@ -284,6 +286,8 @@ nanopi                           # then /orchestrator on → guided routing setu
 In the TUI: `/account`, `/models`, `/model` (session-only orchestrator model),
 `/usage` (worker tokens by account and model, budget left), `/agents`
 (`show`, `merge`, `resolve`, `stop`).
+
+Use `/account show <id>` or `nanopi account show <id>` for a single account. Discovery status describes a cache or catalogue, not live health. `/account edit <id>` and `nanopi account edit <id>` keep the ID and profile references. Enter keeps the saved value; the endpoint and credential inputs are hidden. A different URL origin requires a new key or a different environment variable/Keychain item. Nothing is written until you confirm, and no network probe is sent. Restart open nanopi sessions to apply the change; running workers are not modified.
 
 ### Profiles
 
@@ -492,6 +496,8 @@ Parallel writers can each work in their own git worktree. See
 |---|---|---|
 | `/account [list]` | `nanopi account [list]` | Show vendor, host, credential source and discovery status, never credential values. |
 | `/account add <id>` | `nanopi account add <id>` | Create an account without changing the profile. The wizard probes the selected model with a small chat request, then attempts discovery. |
+| `/account show <id>` | `nanopi account show <id>` | Show a single account and its offline discovery snapshot. |
+| `/account edit <id>` | `nanopi account edit <id>` | Edit endpoint, protocol, adapter and credentials without probing or changing the account ID. |
 | `/account test <id>` | `nanopi account test <id>` | Test the account's model-list endpoint; this does not test chat. |
 | `/account remove <id>` | `nanopi account remove <id>` | Remove the definition, retaining credential files and profile references. Update any profiles that still use it. |
 | `/account import [--dry-run]` | `nanopi account import [--dry-run]` | Import eligible legacy profiles (same as `nanopi migrate`). |

@@ -1266,6 +1266,7 @@ struct App {
     /// `/profile create <name>` in progress: while Some, Enter feeds the
     /// input line to the wizard and Esc / Ctrl-C cancel it.
     profile_wizard: Option<ProfileWizard>,
+    account_editor: Option<crate::wizard::AccountEditor>,
     orchestrator_setup: Option<crate::wizard::OrchestratorSetup>,
     /// `/goal`: the active goal, the last one that resolved, a counter
     /// that tells a stale verdict from a current one, and the running
@@ -1568,6 +1569,7 @@ impl App {
             capture_key_for: None,
             sudo_pending: None,
             profile_wizard: None,
+            account_editor: None,
             orchestrator_setup: None,
             goal: None,
             goal_done: None,
@@ -1911,7 +1913,7 @@ enum KeyAction {
 /// handled, the palette's open/closed state is re-synced against the
 /// input buffer (open ⇔ first line starts with `/`).
 fn interpret_key(app: &mut App, k: KeyEvent) -> KeyAction {
-    if app.profile_wizard.is_some() || app.orchestrator_setup.is_some() {
+    if app.profile_wizard.is_some() || app.account_editor.is_some() || app.orchestrator_setup.is_some() {
         let ctrl_c = k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL);
         if (k.code == KeyCode::Esc && k.modifiers.is_empty()) || ctrl_c {
             app.input.clear();
@@ -2574,7 +2576,7 @@ fn slash_line(input: &str) -> &str {
 /// the built-in list — mirrors PI's autocomplete provider
 /// (interactive-mode.ts:649-661).
 fn sync_palette(app: &mut App) {
-    if app.profile_wizard.is_some() || app.orchestrator_setup.is_some() {
+    if app.profile_wizard.is_some() || app.account_editor.is_some() || app.orchestrator_setup.is_some() {
         app.palette = None;
         return;
     }
@@ -4028,7 +4030,7 @@ async fn run_app(
                 // ever run — would sit unheard until the user typed
                 // something, which is the silent-drop shape all over
                 // again.
-                if compacting(app) || app.orchestrator_setup.is_some() || app.profile_wizard.is_some() {
+                if compacting(app) || app.orchestrator_setup.is_some() || app.profile_wizard.is_some() || app.account_editor.is_some() {
                     // Nothing new starts while a modal setup or compaction is active.
                 } else if app.status != Status::Streaming && turn_task.is_none() {
                     if let Some(text) = pick_follow_up(None, &mut follow_up_slot, &mut agent_report_slot) {
@@ -4052,7 +4054,7 @@ async fn run_app(
                 // "ask"): show it and hold keys for the answer.
                 poll_sudo_request(term, app)?;
                 // /goal verdicts and retries, /loop iterations.
-                let idle = app.status != Status::Streaming && turn_task.is_none() && !compacting(app) && app.orchestrator_setup.is_none();
+                let idle = app.status != Status::Streaming && turn_task.is_none() && !compacting(app) && app.orchestrator_setup.is_none() && app.account_editor.is_none();
                 // A hand-off that waited for agents: go once everything
                 // has settled (their reports normally arrive as a turn,
                 // and that turn's end hands off; this covers the rest).
@@ -4669,8 +4671,8 @@ async fn handle_action(
         }
         KeyAction::Account(arg) => {
             let mut slot = agent_slot.lock().await;
-            let mutating = matches!(arg.split_whitespace().next(), Some("add" | "remove" | "import"));
-            if mutating && slot.is_none() {
+            let mutating = matches!(arg.split_whitespace().next(), Some("add" | "edit" | "remove" | "import"));
+            if mutating && (slot.is_none() || app.status == Status::Streaming || compacting(app)) {
                 command_lines(term, ["account: wait for the current turn to finish".into()])?;
             } else {
                 let changed = handle_account_command(term, app, &arg).await?;
@@ -6099,7 +6101,9 @@ async fn handle_action(
             handle_profile(term, app, agent_slot, cmd).await?;
         }
         KeyAction::ProfileWizardInput(text) => {
-            if app.orchestrator_setup.is_some() {
+            if app.account_editor.is_some() {
+                account_editor_input(term, app, &text)?;
+            } else if app.orchestrator_setup.is_some() {
                 orchestrator_setup_input(term, app, agent_slot, &text).await?;
             } else {
                 let account_wizard = app.profile_wizard.as_ref().is_some_and(|w| w.account_home.is_some());
@@ -6110,6 +6114,10 @@ async fn handle_action(
             }
         }
         KeyAction::ProfileWizardCancel => {
+            if app.account_editor.take().is_some() {
+                app.status_note = None;
+                command_lines(term, ["Account edit cancelled; nothing saved.".into()])?;
+            }
             if app.orchestrator_setup.take().is_some() {
                 app.status_note = None;
                 command_lines(term, ["Orchestrator setup cancelled; worker routing unchanged.".into()])?;
@@ -7363,6 +7371,7 @@ async fn poll_goal_and_loop(
     }
     let modal = app.sudo_pending.is_some()
         || app.profile_wizard.is_some()
+        || app.account_editor.is_some()
         || app.orchestrator_setup.is_some()
         || app.summarize_task.is_some()
         || app.command_task.is_some()
@@ -8116,12 +8125,64 @@ fn reload_worker_roster(home: &std::path::Path, cfg: &crate::config::Config, par
     a.set_system_base(orchestrator_aware_base_prompt(a, app.orchestrator));
 }
 
+fn account_editor_input(term: &mut Term, app: &mut App, input: &str) -> Result<()> {
+    use crate::wizard::{AccountEditReply, ACCOUNT_EDIT_SAVED};
+    let Some(editor) = app.account_editor.as_mut() else { return Ok(()); };
+    // Never echo editor answers to scrollback or to an agent transcript.
+    let message = match editor.answer(input) {
+        Ok(AccountEditReply::Ask) => return command_lines(term, [editor.prompt()]),
+        Err(e) => {
+            return command_lines(term, [format!("account: {e}"), editor.prompt()]);
+        }
+        Ok(AccountEditReply::Cancel) => "Account edit cancelled; nothing saved.",
+        Ok(AccountEditReply::Saved(false)) => "Account unchanged.",
+        Ok(AccountEditReply::Saved(true)) => ACCOUNT_EDIT_SAVED,
+    };
+    app.account_editor = None;
+    app.status_note = None;
+    command_lines(term, [message.into()])
+}
+
+fn account_status_lines(accounts: &[crate::account_ui::AccountStatus], width: usize) -> Vec<Line<'static>> {
+    let mut out = Vec::new();
+    if accounts.is_empty() {
+        let mut block = StatusBlock::new("Accounts", width, 11);
+        block.row(2, "No accounts configured. Use /account add <id>.", STATUS_DIM);
+        return block.lines;
+    }
+    for account in accounts {
+        if !out.is_empty() { out.push(Line::from("")); }
+        let mut block = StatusBlock::new("Account", width, 11);
+        block.field("ID", if account.active { format!("{} (active)", account.id) } else { account.id.clone() });
+        block.field("Endpoint", &account.endpoint);
+        block.field("Protocol", &account.protocol);
+        block.field("Vendor", account.vendor);
+        block.field("Credentials", account.credentials);
+        block.field("Models", &account.models);
+        block.muted("Discovery", &account.discovery);
+        if account.discovery_failed { block.row(2, "Last discovery attempt failed.", STATUS_DIM); }
+        out.extend(block.lines);
+    }
+    out.push(Line::from(Span::styled("  Offline snapshot; not a live health check.", STATUS_DIM)));
+    out
+}
+
 async fn handle_account_command(term: &mut Term, app: &mut App, arg: &str) -> Result<bool> {
     use crate::{account::AccountStore, account_ui, discovery, wizard};
     let Some(home) = crate::paths::nanopi_home() else {
         return command_lines(term, ["account: cannot resolve ~/.nanopi".into()]).map(|_| false);
     };
     let words: Vec<_> = arg.split_whitespace().collect();
+    if let ["edit", id] = words.as_slice() {
+        match wizard::AccountEditor::open(&home, id) {
+            Ok(editor) => {
+                command_lines(term, [format!("{} · Esc cancels", editor.title()), editor.prompt()])?;
+                app.account_editor = Some(editor);
+            }
+            Err(e) => command_lines(term, [format!("account: {e}")])?,
+        }
+        return Ok(false);
+    }
     if let ["add", id] = words.as_slice() {
         if let Err(e) = wizard::check_new_account(&home, id) { return command_lines(term, [format!("account: {e}")]).map(|_| false); }
         let (flow, reply) = wizard::Flow::start(Default::default());
@@ -8131,9 +8192,18 @@ async fn handle_account_command(term: &mut Term, app: &mut App, arg: &str) -> Re
         });
         return profile_wizard_drive(term, app, reply).await.map(|_| false);
     }
+    if matches!(words.as_slice(), [] | ["list"] | ["show", _]) {
+        let id = words.get(1).copied();
+        match AccountStore::load_in(&home).and_then(|store| {
+            account_ui::account_statuses(&home, &store, id, Some(&app.account_id))
+        }) {
+            Ok(accounts) => print_status(term, account_status_lines(&accounts, status_width(term)))?,
+            Err(e) => command_lines(term, [format!("account: {e}")])?,
+        }
+        return Ok(false);
+    }
     let result: std::result::Result<Vec<String>, String> = async {
         match words.as_slice() {
-            [] | ["list"] => Ok(account_ui::account_lines(&home, &AccountStore::load_in(&home)?)),
             ["import"] | ["import", "--dry-run"] => Ok(account_ui::import_lines(&home, words.len() == 2).0),
             ["remove", id] => {
                 if *id == app.account_id { return Err("switch away from the active account before removing it".into()); }
@@ -8145,7 +8215,7 @@ async fn handle_account_command(term: &mut Term, app: &mut App, arg: &str) -> Re
                 let list = discovery::refresh_accounts(&home, &store, Some(id), true).await?.remove(0);
                 Ok(vec![account_ui::test_line(&list)])
             }
-            _ => Err("usage: /account [list | add <id> | remove <id> | test <id> | import [--dry-run]]".into()),
+            _ => Err("usage: /account [list | show <id> | add <id> | edit <id> | remove <id> | test <id> | import [--dry-run]]".into()),
         }
     }.await;
     let changed = result.is_ok() && matches!(words.as_slice(), ["remove", _] | ["import"]);
@@ -10123,7 +10193,8 @@ fn draw_dock(buf: &mut Buffer, area: Rect, app: &App) {
     // the buffer to that width so long lines occupy several display rows
     // instead of running off the right edge.
     let input_width = (area.width as usize).saturating_sub(2);
-    let secret = app.profile_wizard.as_ref().is_some_and(|w| w.flow.asking_secret());
+    let secret = app.profile_wizard.as_ref().is_some_and(|w| w.flow.asking_secret())
+        || app.account_editor.as_ref().is_some_and(crate::wizard::AccountEditor::masked);
     let masked = [if app.input.is_empty() { String::new() } else { "••••".into() }];
     let (lines, cursor) = if secret { (masked.as_slice(), (0, masked[0].len())) }
         else { (app.input.lines(), app.input.cursor()) };
@@ -13578,6 +13649,70 @@ mod tests {
         assert_eq!(turn_limit_notice(None, 50), None);
         assert!(turn_limit_notice(Some("max_turns"), 50).unwrap().contains("after 50 model rounds"));
         assert!(turn_limit_notice(Some("token_budget"), 50).unwrap().contains("token budget"));
+    }
+
+    #[test]
+    fn account_status_distinguishes_cache_and_protocol_and_redacts_secrets_at_narrow_widths() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join(crate::account::FILE_NAME), r#"[accounts.office]
+base_url = "http://localhost:8642/private-path?token=private-query#private-fragment"
+key = "fake-local-secret"
+vendor = "fallback"
+api_kind = "anthropic"
+"#).unwrap();
+        let store = crate::account::AccountStore::load_in(home.path()).unwrap();
+        let account = &store.accounts()["office"];
+        crate::discovery::seed_cache(home.path(), "office", account, &["gpt-5.4", "tts-1"]);
+        let statuses = crate::account_ui::account_statuses(home.path(), &store, None, Some("office")).unwrap();
+        for width in [24, 80] {
+            let lines = account_status_lines(&statuses, width);
+            let report = line_texts(&lines).join("\n");
+            for text in ["office (active)", "http://localhost:8642", "Generic gateway (fallback adapter)", "Anthropic Messages (configured)", "local inline key", "1 chat / 2 total", "Fresh cache", "UTC", "not a live health check"] {
+                assert!(report.contains(text), "missing {text:?}: {report}");
+            }
+            for secret in ["fake-local-secret", "private-path", "private-query", "private-fragment"] {
+                assert!(!report.contains(secret));
+            }
+            for line in &lines {
+                assert!(wrap_scrollback(line, width, Style::default()).iter().all(|row| row.iter().map(|(_, w)| w).sum::<usize>() <= width));
+            }
+        }
+        assert!(crate::account_ui::account_statuses(home.path(), &store, Some("missing"), None).is_err());
+        assert!(line_texts(&account_status_lines(&[], 80)).join("\n").contains("No accounts configured"));
+        let cli = crate::account_ui::account_show_lines(home.path(), &store, "office").unwrap().join("\n");
+        assert!(cli.contains("Fresh cache") && !cli.contains("fake-local-secret") && !cli.contains("private-query"));
+        let replacement = r#"[accounts.office]
+base_url = "http://localhost:8642/private-path?token=private-query#private-fragment"
+key = "fake-local-secret"
+vendor = "fallback"
+api_kind = "anthropic"
+discovery_ttl_hours = 0
+"#;
+        std::fs::write(home.path().join(crate::account::FILE_NAME), replacement).unwrap();
+        let store = crate::account::AccountStore::load_in(home.path()).unwrap();
+        let statuses = crate::account_ui::account_statuses(home.path(), &store, Some("office"), None).unwrap();
+        assert!(statuses[0].discovery.contains("Stale cache"));
+    }
+
+    #[test]
+    fn account_editor_masks_input_and_owns_escape() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join(crate::account::FILE_NAME), "[accounts.office]\nbase_url='https://office.example.invalid'\nkey_env='OFFICE_DUMMY'\n").unwrap();
+        let mut editor = crate::wizard::AccountEditor::open(home.path(), "office").unwrap();
+        for answer in ["", "", "", "file"] { editor.answer(answer).unwrap(); }
+        let mut app = mkapp();
+        app.account_editor = Some(editor);
+        app.input.insert_str("/fake-editor-secret");
+        sync_palette(&mut app);
+        assert!(app.palette.is_none());
+        let area = Rect::new(0, 0, 80, 24);
+        let mut buf = Buffer::empty(area);
+        draw_dock(&mut buf, area, &app);
+        let rows: String = (0..area.height).flat_map(|y| (0..area.width).map(move |x| (x, y)))
+            .map(|(x, y)| buf[(x, y)].symbol()).collect();
+        assert!(rows.contains("••••") && !rows.contains("fake-editor-secret"));
+        assert!(matches!(interpret_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)), KeyAction::ProfileWizardCancel));
+        assert!(app.input.is_empty());
     }
 
     #[test]

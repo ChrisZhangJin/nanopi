@@ -137,23 +137,28 @@ pub fn openai_effort_string(level: ThinkingLevel) -> &'static str {
     }
 }
 
+pub(crate) fn named_vendor(name: &str) -> Option<Box<dyn Vendor>> {
+    Some(match name.trim().to_ascii_lowercase().as_str() {
+        "anthropic" | "claude" => Box::new(AnthropicVendor),
+        "openai" | "gpt" => Box::new(OpenAiVendor),
+        "deepseek" => Box::new(DeepSeekVendor),
+        "zai" | "z.ai" => Box::new(ZaiVendor),
+        "qwen" | "dashscope" => Box::new(QwenVendor),
+        "minimax" => Box::new(MinimaxVendor),
+        "xiaomi" | "xiaomimimo" => Box::new(XiaomiVendor),
+        "ollama" | "fallback" => Box::new(FallbackVendor),
+        _ => return None,
+    })
+}
+
 pub fn pick_vendor(
     cfg_provider: Option<&str>,
     base_url: Option<&str>,
     model: &str,
 ) -> Box<dyn Vendor> {
     if let Some(p) = cfg_provider {
-        match p.trim().to_ascii_lowercase().as_str() {
-            "anthropic" | "claude" => return Box::new(AnthropicVendor),
-            "openai" | "gpt" => return Box::new(OpenAiVendor),
-            "deepseek" => return Box::new(DeepSeekVendor),
-            "zai" | "z.ai" => return Box::new(ZaiVendor),
-            "qwen" | "dashscope" => return Box::new(QwenVendor),
-            "minimax" => return Box::new(MinimaxVendor),
-            "xiaomi" | "xiaomimimo" => return Box::new(XiaomiVendor),
-            "ollama" | "fallback" => return Box::new(FallbackVendor),
-            _ => crate::note!("nanopi: unknown provider `{}` — falling through to sniff", p),
-        }
+        if let Some(vendor) = named_vendor(p) { return vendor; }
+        crate::note!("nanopi: unknown provider `{}` — falling through to sniff", p);
     }
     if let Some(url) = base_url {
         let u = url.to_ascii_lowercase();

@@ -248,6 +248,10 @@ enum Command {
 enum AccountCommand {
     List,
     Add { id: String },
+    /// Show an account using an offline discovery snapshot.
+    Show { id: String },
+    /// Interactively edit an existing account, without a network probe.
+    Edit { id: String },
     Remove { id: String },
     Test { id: String },
     Import {
@@ -261,6 +265,11 @@ async fn account_or_models(command: &Command, profile: Option<&str>) -> Result<b
     let home = nanopi::paths::nanopi_home().ok_or("cannot resolve ~/.nanopi")?;
     match command {
         Command::Account { action: Some(AccountCommand::Add { id }) } => wizard::run_account_wizard(&home, id).await?,
+        Command::Account { action: Some(AccountCommand::Edit { id }) } => wizard::run_account_editor(&home, id)?,
+        Command::Account { action: Some(AccountCommand::Show { id }) } => {
+            let store = AccountStore::load_in(&home)?;
+            for line in account_ui::account_show_lines(&home, &store, id)? { println!("{line}"); }
+        }
         Command::Account { action: Some(AccountCommand::Remove { id }) } => {
             AccountStore::remove_in(&home, id)?;
             println!("account `{id}` removed (credentials and profile references retained)");

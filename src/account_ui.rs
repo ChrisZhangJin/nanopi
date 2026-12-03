@@ -21,12 +21,13 @@ pub fn account_lines(home: &Path, store: &AccountStore) -> Vec<String> {
                 None => host.to_owned(),
             };
             let key = match account.source() {
-                Ok(KeySource::File) => "file".into(),
-                Ok(KeySource::Env) => format!("env:{}", account.key_env.as_deref().unwrap_or("?")),
-                Ok(KeySource::Keychain) => "keychain".into(),
-                Ok(KeySource::Plain) => "local inline".into(),
-                Err(_) => "unknown".into(),
+                Ok(KeySource::File) => "file",
+                Ok(KeySource::Env) => "env",
+                Ok(KeySource::Keychain) => "keychain",
+                Ok(KeySource::Plain) => "local inline",
+                Err(_) => "unknown",
             };
+            // Preserve the compact CLI status tokens for existing consumers.
             let status = if list.diagnostic.is_some() {
                 "down"
             } else if list.fetched_at.is_none() {
@@ -43,12 +44,93 @@ pub fn account_lines(home: &Path, store: &AccountStore) -> Vec<String> {
                 .unwrap_or_else(|| "never".into());
             format!(
                 "{id} · {} · {host} · {key} · {status} · {last} · {} models ({})",
-                list.vendor,
+                discovery::resolve_vendor(account).id(),
                 list.models.len(),
                 list.source.as_str()
             )
         })
         .collect()
+}
+
+/// Display only the origin, never userinfo, path, query or fragment.
+pub(crate) fn visible_origin(base_url: &str) -> String {
+    url::Url::parse(base_url).ok()
+        .filter(|url| matches!(url.scheme(), "http" | "https") && url.host().is_some())
+        .map_or_else(|| "unknown".into(), |url| url.origin().ascii_serialization())
+}
+
+pub(crate) fn credential_source(account: &crate::account::Account) -> &'static str {
+    match account.source() {
+        Ok(KeySource::File) => "private key file",
+        Ok(KeySource::Env) => "environment variable",
+        Ok(KeySource::Keychain) => "macOS Keychain",
+        Ok(KeySource::Plain) => "local inline key",
+        Err(_) => "unknown",
+    }
+}
+
+pub(crate) struct AccountStatus {
+    pub id: String,
+    pub active: bool,
+    pub endpoint: String,
+    pub protocol: String,
+    pub vendor: &'static str,
+    pub credentials: &'static str,
+    pub models: String,
+    pub discovery: String,
+    pub discovery_failed: bool,
+}
+
+pub(crate) fn account_statuses(home: &Path, store: &AccountStore, id: Option<&str>, active: Option<&str>) -> Result<Vec<AccountStatus>, String> {
+    if let Some(id) = id {
+        crate::account::validate_id(id)?;
+        if !store.accounts().contains_key(id) { return Err(format!("unknown account `{id}`")); }
+    }
+    Ok(store.accounts().iter().filter(|(key, _)| id.is_none_or(|id| id == key.as_str())).map(|(id, account)| {
+        use crate::provider::{ApiKind, effective_kind};
+        let list = discovery::snapshot(home, id, account);
+        let adapter = discovery::resolve_vendor(account);
+        let configured = ApiKind::from_config_opt(account.api_kind.as_deref());
+        let protocol = match effective_kind(configured, Some(adapter.as_ref()), &account.base_url) {
+            ApiKind::Anthropic => "Anthropic Messages",
+            ApiKind::Openai => "OpenAI-compatible",
+        };
+        let chat = list.models.iter().filter(|m| m.is_chat()).count();
+        let discovered = match list.source {
+            discovery::Source::Cache => {
+                let time = list.fetched_at.and_then(|t| chrono::DateTime::from_timestamp(t.try_into().ok()?, 0))
+                    .map_or_else(|| "unknown time".into(), |t| t.format("%Y-%m-%d %H:%M UTC").to_string());
+                format!("{} cache · {time}", if list.stale { "Stale" } else { "Fresh" })
+            }
+            discovery::Source::Catalogue => "Built-in catalogue · no cached listing".into(),
+            discovery::Source::Api => "Model-list API".into(),
+        };
+        AccountStatus {
+            id: id.clone(), active: active == Some(id.as_str()), endpoint: visible_origin(&account.base_url),
+            protocol: format!("{protocol} ({})", if configured.is_some() { "configured" } else { "inferred; may vary by model" }),
+            vendor: match adapter.id() { "fallback" => "Generic gateway (fallback adapter)", id => id },
+            credentials: credential_source(account), models: format!("{chat} chat / {} total", list.models.len()),
+            discovery: discovered, discovery_failed: list.diagnostic.is_some(),
+        }
+    }).collect())
+}
+
+pub fn account_show_lines(home: &Path, store: &AccountStore, id: &str) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for status in account_statuses(home, store, Some(id), None)? {
+        out.extend([
+            format!("Account: {}", status.id),
+            format!("  Endpoint:    {}", status.endpoint),
+            format!("  Protocol:    {}", status.protocol),
+            format!("  Vendor:      {}", status.vendor),
+            format!("  Credentials: {}", status.credentials),
+            format!("  Models:      {}", status.models),
+            format!("  Discovery:   {}", status.discovery),
+        ]);
+        if status.discovery_failed { out.push("  Last discovery attempt failed.".into()); }
+        out.push("  Offline snapshot; not a live health check.".into());
+    }
+    Ok(out)
 }
 
 pub fn model_lines(

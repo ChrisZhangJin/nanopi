@@ -243,6 +243,8 @@ nanopi 把**密钥在哪里能用**和**你怎么工作**分开管理：
 ```sh
 nanopi account add work          # 向导：URL、协议、密钥来源；会发一个很小的对话请求做探测
 nanopi account list              # 显示 vendor、主机、密钥来源、模型发现状态（从不显示密钥）
+nanopi account show work         # 查看协议、适配器、密钥来源和离线发现快照
+nanopi account edit work         # 交互修改或轮换密钥，不发网络探测
 nanopi models --refresh          # 拉取每个账号的模型列表
 nanopi migrate --dry-run         # 预览把旧 profile 导入为账号
 nanopi                           # 然后 /orchestrator on → 引导配置路由
@@ -251,6 +253,8 @@ nanopi                           # 然后 /orchestrator on → 引导配置路�
 TUI 里对应的命令：`/account`、`/models`、`/model`（只改本次会话编排者的模型）、
 `/usage`（按账号和模型统计 worker token 用量和剩余预算）、`/agents`
 （`show`、`merge`、`resolve`、`stop`）。
+
+`/account show <id>` 和 `nanopi account show <id>` 查看单个账号。发现状态只说明缓存或内置目录，不代表服务在线。`/account edit <id>` 和 `nanopi account edit <id>` 保留账号 ID 和 profile 引用；回车保留原值，端点和凭据输入不回显。更换 URL 来源（协议、主机或端口）时必须输入新密钥，或选择不同的环境变量/Keychain 条目。确认前不写入，不发网络探测。保存后请重启已打开的 nanopi 会话；正在运行的 worker 不受影响。
 
 ### 账号与密钥来源
 

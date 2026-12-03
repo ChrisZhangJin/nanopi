@@ -106,7 +106,7 @@ pub enum KeySource {
 }
 
 // Intentionally no Debug implementation: `key` can contain a credential.
-#[derive(Clone, Default, Deserialize, Serialize)]
+#[derive(Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Account {
     pub base_url: String,
@@ -283,6 +283,74 @@ fn keychain(_: &str) -> Result<String, String> {
     Err("key_source = \"keychain\" is only available on macOS".into())
 }
 
+pub(crate) enum CredentialEdit {
+    Keep,
+    NewFile(String),
+    Env(String),
+    Keychain(String),
+}
+
+pub(crate) struct AccountEdit {
+    pub base_url: String,
+    pub api_kind: Option<String>,
+    pub vendor: Option<String>,
+    pub credential: CredentialEdit,
+}
+
+impl AccountEdit {
+    pub(crate) fn apply(&self, old: &Account) -> Result<Account, String> {
+        let url = url::Url::parse(&self.base_url).map_err(|_| "invalid base_url")?;
+        let old_url = url::Url::parse(&old.base_url).map_err(|_| "invalid saved endpoint")?;
+        let changed_origin = url.origin() != old_url.origin();
+        let reuses_source = match &self.credential {
+            CredentialEdit::Keep => true,
+            CredentialEdit::Env(name) => old.key_env.as_ref() == Some(name),
+            CredentialEdit::Keychain(service) => old.keychain_service.as_ref() == Some(service),
+            CredentialEdit::NewFile(_) => false,
+        };
+        if changed_origin && reuses_source {
+            return Err("a new endpoint origin requires a new key or a different credential locator".into());
+        }
+        if self.base_url != old.base_url && (url.query().is_some() || url.fragment().is_some()) {
+            return Err("a new endpoint URL must not have a query or fragment".into());
+        }
+        let mut account = old.clone();
+        account.base_url = self.base_url.clone();
+        account.api_kind = self.api_kind.clone();
+        account.vendor = self.vendor.clone();
+        if !matches!(self.credential, CredentialEdit::Keep) {
+            account.key = None;
+            account.key_file = None;
+            account.key_env = None;
+            account.keychain_service = None;
+            account.key_source = Some(match &self.credential {
+                CredentialEdit::Keep => unreachable!(),
+                CredentialEdit::NewFile(key) => {
+                    if key.trim().is_empty() || key.len() > 64 * 1024 || key.chars().any(char::is_control) {
+                        return Err("enter a nonempty key without control characters (maximum 64 KiB)".into());
+                    }
+                    account.key_file = Some("accounts/new.key".into()); // replaced under the save lock
+                    KeySource::File
+                }
+                CredentialEdit::Env(name) => {
+                    if name.is_empty() || !name.bytes().enumerate().all(|(i, c)| c.is_ascii_alphabetic() || c == b'_' || (i > 0 && c.is_ascii_digit())) {
+                        return Err("invalid environment variable name".into());
+                    }
+                    account.key_env = Some(name.clone());
+                    KeySource::Env
+                }
+                CredentialEdit::Keychain(service) => {
+                    if service.chars().any(char::is_control) { return Err("invalid Keychain service name".into()); }
+                    account.keychain_service = Some(service.clone());
+                    KeySource::Keychain
+                }
+            });
+        }
+        account.validate()?;
+        Ok(account)
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct AccountStore {
     home: PathBuf,
@@ -324,6 +392,15 @@ impl AccountStore {
         &self.file.accounts
     }
 
+    fn publish_key(path: &Path, key: &str) -> Result<(), String> {
+        let dir = path.parent().ok_or("invalid key path")?;
+        crate::profile::create_private_dir(dir).map_err(|_| "cannot create accounts directory")?;
+        if !dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            return Err("accounts/ must not be a symlink".into());
+        }
+        crate::migration::publish(path, key, false).map_err(|_| "cannot save private key file".into())
+    }
+
     /// Save a new wizard-created account, without creating or changing a profile.
     pub fn add_in(home: &Path, id: &str, mut account: Account, key: &str) -> Result<(), String> {
         validate_id(id)?;
@@ -345,13 +422,44 @@ impl AccountStore {
                 Item::Value(Value::InlineTable(entry.into_inline_table()))
             } else { Item::Table(entry) };
             accounts.insert(id, entry);
-            crate::profile::create_private_dir(&dir).map_err(|_| "cannot create accounts directory")?;
-            if !dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
-                return Err("accounts/ must not be a symlink".into());
-            }
-            crate::migration::publish(&path, key, false).map_err(|_| "cannot save private key file")?;
+            Self::publish_key(&path, key)?;
             Ok(Some(path))
         })
+    }
+
+    /// Replace an existing definition under the same global lock as add/remove.
+    /// The baseline prevents overwriting edits made while the wizard was open.
+    pub(crate) fn update_in(home: &Path, id: &str, baseline: &Account, edit: AccountEdit) -> Result<bool, String> {
+        validate_id(id)?;
+        let mut account = edit.apply(baseline)?;
+        let new_key = match edit.credential { CredentialEdit::NewFile(key) => Some(key), _ => None };
+        if new_key.is_none() && account == *baseline { return Ok(false); }
+        Self::edit_in(home, |doc| {
+            use toml_edit::{Item, Value};
+            let locked = Self::parse_file(&doc.to_string())?;
+            let current = locked.accounts.get(id).ok_or("unknown account")?;
+            if current != baseline { return Err("account changed while the wizard was open; reopen it and retry".into()); }
+            let inline = doc["accounts"].is_inline_table();
+            let accounts = doc["accounts"].as_table_like_mut().ok_or("invalid accounts table")?;
+            let key_path = if new_key.is_some() {
+                let relative = Path::new("accounts").join(format!("{id}-{}.key", crate::util::uuid::v7()));
+                account.key_file = Some(relative.clone());
+                Some(home.join(relative))
+            } else { None };
+            account.validate()?;
+            let entry = toml_edit::ser::to_document(&account).map_err(|_| "cannot serialize account")?.into_table();
+            let entry = if inline || accounts.is_dotted() || accounts.get(id).is_some_and(Item::is_inline_table) {
+                Item::Value(Value::InlineTable(entry.into_inline_table()))
+            } else { Item::Table(entry) };
+            accounts.insert(id, entry);
+            if let (Some(path), Some(key)) = (&key_path, &new_key) {
+                Self::publish_key(path, key)?;
+            }
+            Ok(key_path)
+        })?;
+        // Endpoint, protocol, vendor and locators already scope discovery;
+        // rotation uses a fresh file locator. Do not delete caches on errors.
+        Ok(true)
     }
 
     /// Remove only the account definition. Key files and profile references

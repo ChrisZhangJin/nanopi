@@ -191,17 +191,12 @@ fn fresh(cache: &Cache, account: &Account, at: u64) -> bool {
     cache.fetched_at.is_some_and(|t| t <= at && at - t < ttl)
 }
 
-fn resolve_vendor(account: &Account) -> Box<dyn Vendor> {
+pub(crate) fn resolve_vendor(account: &Account) -> Box<dyn Vendor> {
     let base = Url::parse(&account.base_url).ok();
     let infer_openai = base.as_ref().and_then(Url::host_str) == Some("api.openai.com");
-    pick_vendor(
-        account
-            .vendor
-            .as_deref()
-            .or(infer_openai.then_some("openai")),
-        Some(&account.base_url),
-        "",
-    )
+    let vendor = account.vendor.as_deref().or(infer_openai.then_some("openai"));
+    vendor.and_then(crate::vendor::named_vendor)
+        .unwrap_or_else(|| pick_vendor(None, Some(&account.base_url), ""))
 }
 
 pub(crate) fn vendor_id(account: &Account) -> String {

@@ -222,10 +222,12 @@ fn cli_lists_refreshes_tests_and_removes_without_exposing_credentials() {
     std::fs::write(home.path().join("accounts.toml"), format!("# keep this comment\n[accounts.work]\nbase_url = {:?}\nvendor = 'openai'\nkey = 'dummy-test-key'\n", cfg.base_url)).unwrap();
     for (args, want, ok) in [
         (&["account"][..], "untested", true),
+        (&["account", "show", "work"][..], "not a live health check", true),
         (&["models", "work", "--refresh"][..], "org/a", true),
         (&["models", "work"][..], "cache", true),
         (&["account", "test", "work"][..], "HTTP 401", false),
         (&["account", "list"][..], "down", true),
+        (&["account", "show", "work"][..], "Last discovery attempt failed", true),
         (&["account", "remove", "work"][..], "removed", true),
     ] {
         let output = cli(home.path(), args);
