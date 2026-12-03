@@ -295,8 +295,9 @@ TUI 里对应的命令：`/account`、`/models`、`/model`（只改本次会话�
 
 ### 编排者向导与跨账号模型池
 
-进入编排模式时如果还没配置路由，TUI 会引导你选择编排者模型、worker 默认模型、
-一个可以跨账号的 worker 模型池，以及路由方式。向导使用缓存的模型列表（或内置模型表），
+进入编排模式时如果还没配置路由，TUI 会引导你选择编排者模型和可选的跨账号 worker 模型池。
+在模型池这一步直接按 Enter，worker 就只用编排者自己的模型；选了其他模型才会询问是由编排者按任务选择，还是使用固定路由。
+向导使用缓存的模型列表（或内置模型表），
 保存到当前 profile，并备份原配置。按 Esc 不做任何修改。
 
 ```toml
@@ -306,7 +307,7 @@ routing = "orchestrator"              # fixed | orchestrator | judge
 # judge_model = "gateway/org/router"  # routing = "judge" 时使用
 
 [workers]
-default = "anthropic/claude-sonnet-4-5"
+# default = "anthropic/claude-sonnet-4-5"  # 可选；不填则跟随编排者模型
 pool = ["anthropic/*", "gateway/org/coder"]
 fallback = ["anthropic/claude-sonnet-4-5", "gateway/org/coder"]
 
@@ -315,8 +316,9 @@ verifier = "gateway/org/coder"
 ```
 
 选择顺序：profile 里的 override（先看 agent 名，再看 role）→ agent 文件里的 `model:` →
-编排者（或 judge）的选择 → `workers.default`。每个选择都要先通过 profile 和项目两级模型池的检查，
-然后才解析凭据。`account/*` 通配只包含有标注信息的模型；没有标注的模型需要写出精确的
+编排者（或 judge）的选择 → worker 默认模型。没设置 `workers.default` 时，省略 `model` 就用编排者当前的模型，
+包括用 `/model` 切换后的模型；即使池里没列出它，也可以用。其他模型仍须通过 profile 和项目两级模型池的检查。
+`account/*` 通配只包含有标注信息的模型；没有标注的模型需要写出精确的
 `account/model` 才会加入。worker 通过 `OPENAI_API_KEY` 拿到被选中账号的密钥，不会出现在命令行参数里；
 所有账号的 `key_env` 变量都会从 worker 环境中删掉。
 
@@ -325,7 +327,7 @@ verifier = "gateway/org/coder"
 | `routing` | 谁决定 worker 的模型 |
 |---|---|
 | `orchestrator`（默认） | 编排者根据提示词里的模型表决定（`model` 是模型池 ID 的枚举，可附 `model_reason`）。 |
-| `fixed` | 不做选择：只看 override、agent 文件和 `workers.default`，忽略显式 `model`。 |
+| `fixed` | 不做选择：只看 override、agent 文件和 worker 默认模型，忽略显式 `model`。 |
 | `judge` | 由单独的路由模型 `[orchestrator] judge_model = "account/model"` 决定。 |
 
 `judge` 模式下，每次没有被 override 或 agent 文件固定模型的派发，都会向 `judge_model`

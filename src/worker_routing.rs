@@ -1,5 +1,6 @@
 //! A profile's immutable worker roster. Discovery describes models; only
-//! the configured pool and project intersection grant permission to route to them.
+//! the implicit default or the profile/project pool intersection grants permission
+//! to route to them.
 use std::{collections::BTreeMap, path::Path};
 
 use crate::{
@@ -26,6 +27,9 @@ pub struct WorkerRouting {
     pub mode: RoutingMode,
     pub models: Vec<WorkerModel>,
     pub default_id: String,
+    /// The current endpoint's model when there is no explicit worker default.
+    /// Projects can narrow the pool of alternatives, not disable inheritance.
+    implicit_default: Option<(String, String)>,
     /// `[orchestrator] judge_model` (M6, `routing = "judge"` only).
     pub judge_model: Option<ModelRef>,
     /// Test hook: answer judge calls with this provider instead of
@@ -99,8 +103,11 @@ impl WorkerRouting {
             |m| model_label(m.account_or(&default_account), m.model()),
         );
         let mut models = BTreeMap::new();
+        let implicit_default = policy.default.is_none().then(|| (parent.account_id.clone(), parent.model.clone()));
         let mut insert = |m: WorkerModel| {
-            if policy.allows_model(&m.account, &m.model, &default_account) {
+            if implicit_default.as_ref().is_some_and(|(a, model)| *a == m.account && *model == m.model)
+                || policy.allows_model(&m.account, &m.model, &default_account)
+            {
                 models.entry(m.id.clone()).or_insert(m);
             }
         };
@@ -142,10 +149,22 @@ impl WorkerRouting {
             mode,
             models: models.into_values().collect(),
             default_id,
+            implicit_default,
             judge_model: cfg.orchestrator.as_ref().and_then(|o| o.judge_model.clone()).filter(|m| !m.is_wildcard()),
             judge_provider: None,
             judge_timeout: crate::router::JUDGE_TIMEOUT,
         })
+    }
+
+    /// Whether omitting `model` runs the worker on the orchestrator's own
+    /// (current) model because no `[workers] default` is configured.
+    pub fn default_is_own(&self) -> bool {
+        self.implicit_default.is_some()
+    }
+
+    /// Whether the roster offers anything besides the default model.
+    pub fn has_choice(&self) -> bool {
+        self.models.iter().any(|m| m.id != self.default_id)
     }
 
     pub fn ids(&self) -> Vec<&str> {
@@ -314,7 +333,7 @@ impl WorkerRouting {
         m: &WorkerModel,
         env: impl Fn(&str) -> Option<String>,
     ) -> Result<ResolvedEndpoint, String> {
-        if parent.account_id == m.account && m.account.starts_with('@') {
+        if parent.account_id == m.account && (m.model == parent.model || m.account.starts_with('@')) {
             Ok(ResolvedEndpoint {
                 model: m.model.clone(),
                 ..parent.clone()
@@ -327,10 +346,11 @@ impl WorkerRouting {
     }
 
     pub(crate) fn allows(&self, m: &WorkerModel, additional: Option<&WorkersSection>) -> bool {
-        self.policy
-            .allows_model(&m.account, &m.model, &self.default_account)
-            && additional
-                .is_none_or(|w| w.allows_model(&m.account, &m.model, &self.default_account))
+        if self.implicit_default.as_ref().is_some_and(|(a, model)| *a == m.account && *model == m.model) {
+            return true;
+        }
+        self.policy.allows_model(&m.account, &m.model, &self.default_account)
+            && additional.is_none_or(|w| w.allows_model(&m.account, &m.model, &self.default_account))
     }
 }
 
@@ -524,6 +544,62 @@ verifier = 'beta/claude-sonnet-4-5'
             .unwrap();
         assert_eq!(e.model, "gpt-5.4");
         assert_eq!(route.source.as_deref(), Some("default"));
+    }
+
+    #[test]
+    fn implicit_default_is_orchestrator_model_even_outside_pool() {
+        let (home, store, mut cfg, ep) = fixture();
+        let w = cfg.workers.as_mut().unwrap();
+        w.default = None;
+        w.pool = Some(vec!["beta/claude-sonnet-4-5".parse().unwrap()]);
+        let r = WorkerRouting::new(home.path(), store.clone(), &cfg, &ep).unwrap();
+        assert!(r.default_is_own() && r.has_choice());
+        assert_eq!(r.default_id, "alpha/gpt-5.4");
+        assert_eq!(r.ids(), ["alpha/gpt-5.4", "beta/claude-sonnet-4-5"]);
+        let (e, route) = r.resolve(&ep, "agent", None, None, None, None, None, key).unwrap();
+        assert_eq!((e.account_id.as_str(), e.model.as_str(), route.source.as_deref()), ("alpha", "gpt-5.4", Some("default")));
+        // The orchestrator may still pick a pool model, and its own model explicitly.
+        let (e, _) = r.resolve(&ep, "agent", None, None, Some("beta/claude-sonnet-4-5"), None, None, key).unwrap();
+        assert_eq!(e.api_key, "fixture-beta");
+        assert!(r.resolve(&ep, "agent", None, None, Some("alpha/gpt-5.4"), None, None, key).is_ok());
+        // A project pool narrows the alternatives, not the implicit default.
+        let project: Config = toml::from_str("[workers]\npool=['beta/org/custom']").unwrap();
+        assert!(r.resolve(&ep, "agent", None, None, None, None, project.workers.as_ref(), key).is_ok());
+        assert!(r.resolve(&ep, "agent", None, None, Some("beta/claude-sonnet-4-5"), None, project.workers.as_ref(), key).is_err());
+        // Empty pool: only the orchestrator model; nothing to choose.
+        cfg.workers.as_mut().unwrap().pool = Some(vec![]);
+        let r = WorkerRouting::new(home.path(), store, &cfg, &ep).unwrap();
+        assert_eq!(r.ids(), ["alpha/gpt-5.4"]);
+        assert!(!r.has_choice());
+        assert!(r.resolve(&ep, "agent", None, None, None, None, None, key).is_ok());
+    }
+
+    #[test]
+    fn implicit_default_follows_model_switch_but_explicit_default_wins() {
+        let (home, store, mut cfg, ep) = fixture();
+        cfg.workers.as_mut().unwrap().default = None;
+        cfg.workers.as_mut().unwrap().pool = Some(vec![]);
+        // `/model beta/claude-sonnet-4-5` rebuilds routing with the new parent.
+        let switched = store.resolve_model(&"beta/claude-sonnet-4-5".parse().unwrap(), "alpha", key).unwrap();
+        let r = WorkerRouting::new(home.path(), store.clone(), &cfg, &switched).unwrap();
+        assert_eq!(r.default_id, "beta/claude-sonnet-4-5");
+        assert_eq!(r.ids(), ["beta/claude-sonnet-4-5"]);
+        let (e, _) = r.resolve(&switched, "agent", None, None, None, None, None, key).unwrap();
+        assert_eq!((e.account_id.as_str(), e.model.as_str(), e.api_key.as_str()), ("beta", "claude-sonnet-4-5", "fixture-beta"));
+        // A raw provider id on the current account (no store entry needed).
+        let raw = ResolvedEndpoint { model: "org/opaque".into(), ..ep.clone() };
+        let r = WorkerRouting::new(home.path(), store.clone(), &cfg, &raw).unwrap();
+        let (e, _) = r.resolve(&raw, "agent", None, None, None, None, None, key).unwrap();
+        assert_eq!((e.model.as_str(), e.api_key.as_str()), ("org/opaque", "fixture-alpha"));
+        // Back-compat: a hand-written default still decides, whatever the parent.
+        let w = cfg.workers.as_mut().unwrap();
+        w.default = Some("beta/org/custom".parse().unwrap());
+        w.pool = None;
+        let r = WorkerRouting::new(home.path(), store, &cfg, &switched).unwrap();
+        assert!(!r.default_is_own());
+        assert_eq!(r.default_id, "beta/org/custom");
+        let (e, route) = r.resolve(&switched, "agent", None, None, None, None, None, key).unwrap();
+        assert_eq!((e.model.as_str(), route.source.as_deref()), ("org/custom", Some("default")));
     }
 
     #[test]

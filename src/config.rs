@@ -232,6 +232,7 @@ pub struct OrchestratorSection {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct WorkersSection {
+    /// Optional; unset means workers default to the orchestrator's current model.
     pub default: Option<ModelRef>,
     pub pool: Option<Vec<ModelRef>>,
     pub fallback: Option<Vec<ModelRef>>,

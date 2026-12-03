@@ -873,8 +873,13 @@ fn worker_model_schema(routing: Option<&WorkerRouting>) -> Value {
             let description = match r.mode {
                 crate::config::RoutingMode::Fixed => "Fixed routing ignores this field; omit it.",
                 crate::config::RoutingMode::Judge => "Optional suggestion: a router model picks the worker model and falls back to this account/model; omit for the default.",
+                crate::config::RoutingMode::Orchestrator if r.default_is_own() => "Optional account/model from the worker roster; omit to use your own model.",
                 crate::config::RoutingMode::Orchestrator => "Optional account/model from the worker roster; omit for the default.",
             };
+            if r.default_is_own() && !r.has_choice() {
+                // Only the default is available: a one-item enum is noise.
+                return json!({"type":"string", "description":"Omit: no alternate worker models are available; workers use your own model."});
+            }
             let ids = r.ids();
             // An empty JSON Schema enum is invalid; there are no legal
             // explicit choices in this case.
@@ -3324,6 +3329,31 @@ mod tests {
         let ids: Vec<_> = prompt.lines().filter_map(|l| l.strip_prefix('`')?.split_once("` | ").map(|(id, _)| id)).collect();
         assert_eq!(ids, r.ids());
         assert!(!prompt.contains("fixture-alpha") && !prompt.contains("127.0.0.1"));
+    }
+
+    #[test]
+    fn orchestrator_only_pool_offers_no_enum_and_roster_says_own_model() {
+        let (home, store, mut cfg, ep) = crate::worker_routing::tests::fixture();
+        let w = cfg.workers.as_mut().unwrap();
+        w.default = None;
+        w.pool = Some(vec![]);
+        let mut spec = ChildLaunchSpec::default();
+        spec.configure(home.path(), store.clone(), &cfg, ep.clone());
+        let r = spec.routing.clone().unwrap();
+        let tool = AgentTool { spec: Some(spec), ..Default::default() };
+        let model = &tool.spec().parameters["properties"]["model"];
+        assert!(model.get("enum").is_none() && model.get("not").is_none(), "{model}");
+        let roster = crate::agent::system_prompt::worker_roster(&r);
+        assert!(roster.contains("`alpha/gpt-5.4`, your own model") && !roster.contains(" | "), "{roster}");
+        // With a pool: an enum including the orchestrator model, "your own model" guidance.
+        cfg.workers.as_mut().unwrap().pool = Some(vec!["beta/claude-sonnet-4-5".parse().unwrap()]);
+        let mut spec = ChildLaunchSpec::default();
+        spec.configure(home.path(), store, &cfg, ep);
+        let r = spec.routing.clone().unwrap();
+        let tool = AgentTool { spec: Some(spec), ..Default::default() };
+        assert_eq!(tool.spec().parameters["properties"]["model"]["enum"], json!(["alpha/gpt-5.4", "beta/claude-sonnet-4-5"]));
+        let roster = crate::agent::system_prompt::worker_roster(&r);
+        assert!(roster.contains("Omit `model` to use your own model; pick a pool model when a task's difficulty or fit warrants it"), "{roster}");
     }
 
     #[test]

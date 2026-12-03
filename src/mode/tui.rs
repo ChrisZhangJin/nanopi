@@ -4479,6 +4479,7 @@ async fn handle_action(
                     let display = if ep.account_id.starts_with('@') { ep.model.clone() }
                         else { format!("{}/{}", ep.account_id, ep.model) };
                     swap_endpoint(app, a, &ep);
+                    retarget_worker_routing(app, Some(a), Some(&ep));
                     command_lines(term, [format!("[model → {display}]")])?;
                 }
                 Err(e) => command_lines(term, [format!("model: {e}")])?,
@@ -7672,7 +7673,7 @@ fn maybe_orchestrator_setup(term: &mut Term, app: &mut App) -> Result<()> {
         Err(e) => return command_lines(term, [format!("Orchestrator setup unavailable: {e}")]),
     };
     let setup = crate::wizard::OrchestratorSetup::new(models);
-    command_lines(term, ["Orchestrator setup • select by number, type an id, or type text (e.g. sonnet) to filter; non-chat models are hidden (Esc leaves worker routing unchanged)".into()])?;
+    command_lines(term, ["Orchestrator setup • pick the orchestrator model, then an optional worker pool it may choose from (workers use the orchestrator model by default). Select by number, type an id, or type text (e.g. sonnet) to filter; non-chat models are hidden. Esc leaves worker routing unchanged.".into()])?;
     command_lines(term, setup.lines())?;
     app.input.clear();
     app.palette = None;
@@ -7702,14 +7703,9 @@ async fn orchestrator_setup_input(term: &mut Term, app: &mut App, agent: &Arc<Mu
         let store = AccountStore::load_in(&home)?;
         let reference: ModelRef = answers.model.parse()?;
         let cfg = crate::config::load_config(&app.cwd).map_err(|_| "Cannot load active profile")?;
-        let worker: ModelRef = answers.default.parse()?;
-        if crate::config::project_worker_pool(&app.cwd)?.is_some_and(|w| {
-            !w.allows_model(worker.account_or(""), worker.model(), reference.account_or(""))
-        }) { return Err("The current project's pool excludes the selected worker default. Esc to restart setup.".into()); }
         let env = |k: &str| std::env::var(k).ok();
+        // Resolve just the orchestrator endpoint, without any network probe.
         let mut ep = store.resolve_model(&reference, "", env)?;
-        // Resolve just the two selected endpoints, without any network probe.
-        if worker != reference { store.resolve_model(&worker, "", env)?; }
         ep.inline_think_tags = cfg.inline_think_tags;
         wizard::save_orchestrator_setup(&home, &path, &answers)?;
         let cfg = crate::config::load_config(&app.cwd).map_err(|_| "Setup saved; reload the profile to apply it")?;
@@ -7729,10 +7725,17 @@ async fn orchestrator_setup_input(term: &mut Term, app: &mut App, agent: &Arc<Mu
 }
 
 fn refresh_account_routing(app: &App, agent: Option<&mut Agent>) {
+    retarget_worker_routing(app, agent, None);
+}
+
+/// Rebuild the worker roster (and the prompt/tool schema that show it).
+/// `parent` is the orchestrator's new endpoint after a `/model` switch:
+/// without `[workers] default`, workers follow the orchestrator's current model.
+fn retarget_worker_routing(app: &App, agent: Option<&mut Agent>, parent: Option<&crate::account::ResolvedEndpoint>) {
     let (Some(a), Some(home), Ok(cfg)) = (agent, crate::paths::nanopi_home(), crate::config::load_config(&app.cwd)) else { return; };
     let Ok(store) = crate::account::AccountStore::load_in(&home) else { return; };
     crate::tool::agent::update_launch_spec(|s| {
-        if let Some(parent) = s.parent.clone() { s.configure(&home, store, &cfg, parent); }
+        if let Some(parent) = parent.cloned().or_else(|| s.parent.clone()) { s.configure(&home, store, &cfg, parent); }
     });
     a.context.tools = a.registry.all_specs();
     a.set_system_base(orchestrator_aware_base_prompt(a, app.orchestrator));
@@ -7850,7 +7853,8 @@ fn swap_endpoint(app: &mut App, a: &mut Agent, ep: &crate::account::ResolvedEndp
     a.api_key = ep.api_key.clone();
     app.model = ep.model.clone();
     app.set_footer_vendor(ep.vendor(), &ep.base_url);
-    // A session-only selection deliberately does not rewrite the worker pool or default.
+    // A session-only selection never rewrites the profile's worker pool or
+    // default; callers rebuild the roster so an implicit default follows it.
 }
 
 fn refresh_worker_routing(home: &std::path::Path, cfg: &crate::config::Config, ep: &crate::account::ResolvedEndpoint) {

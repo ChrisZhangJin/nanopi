@@ -380,8 +380,9 @@ continue to work through the legacy settings without being imported.
 ### Worker routing
 
 When you enter orchestrator mode without routing configured, the TUI offers
-setup: pick an orchestrator model, a worker default, a multi-account worker
-pool, and either `orchestrator` or `fixed` routing. The wizard uses the cached
+setup: pick an orchestrator model and an optional multi-account worker pool.
+Press Enter at the pool step to use only the orchestrator model. If you add
+alternatives, choose `orchestrator` (pick per task) or `fixed` routing. The wizard uses the cached
 model lists (or catalogue fallback), saves to the active profile, and backs
 up the previous config. Esc leaves routing unchanged. If no models are listed,
 add an account or refresh discovery, then run `/orchestrator on` again.
@@ -392,7 +393,7 @@ model = "anthropic/claude-opus-4-7"
 routing = "orchestrator"
 
 [workers]
-default = "anthropic/claude-sonnet-4-5"
+# default = "anthropic/claude-sonnet-4-5"  # optional; defaults to the orchestrator model
 pool = ["anthropic/*", "gateway/org/coder"]
 
 [workers.overrides]
@@ -401,9 +402,11 @@ verifier = "gateway/org/coder"
 
 Routing uses the first applicable choice: profile override (agent name, then
 role), agent file `model:`, orchestrator choice, worker default. `fixed` ignores
-the orchestrator's choice. Every choice is checked against the profile and
-project pools before resolving credentials. A project may narrow the pool,
-never widen it. Wildcards only offer annotated models; add an exact
+the orchestrator's choice. Without an explicit `workers.default`, omitting
+`model` uses the orchestrator's current model, including after `/model` switches.
+That implicit default is available even when the pool doesn't list it. A project
+may narrow the set of alternatives, never widen it. Wildcards only offer
+annotated models; add an exact
 `account/model` entry to opt in to an unannotated model. Bare model IDs use the
 profile's orchestrator account. Without `[workers]`, delegation keeps the
 existing single-endpoint behavior.
