@@ -933,7 +933,9 @@ mod tests {
         let root = repo.path().to_path_buf();
         let cleaner = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(100));
-            git_ok(&root, &["checkout", "--", "README.md"]);
+            // The waiter runs `git status`/`merge` on the main tree under the
+            // repo's merge lock; take it too, or both race on `.git/index.lock`.
+            with_merge_lock(&root, || git_ok(&root, &["checkout", "--", "README.md"]));
         });
         let merged = wait_pending(&wt, "a1", &MergeOptions::default(),
             Instant::now() + Duration::from_secs(10), Duration::from_millis(20), || true);
