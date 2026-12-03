@@ -3077,6 +3077,169 @@ fn dream_text_lines(text: &str, width: usize) -> Vec<Line<'static>> {
     out
 }
 
+/// Small status blocks for slash-command scrollback. Align short values,
+/// but give long paths, IDs and diagnostics a full row (no truncation).
+/// `insert_line` supplies the same grapheme-aware wrapping as chat.
+struct StatusBlock {
+    lines: Vec<Line<'static>>,
+    width: usize,
+    label_width: usize,
+}
+
+const STATUS_DIM: Style = Style::new().fg(Color::DarkGray);
+
+impl StatusBlock {
+    fn new(title: &'static str, width: usize, label_width: usize) -> Self {
+        let bold = Style::new().add_modifier(Modifier::BOLD);
+        Self {
+            lines: vec![Line::from(vec![
+                Span::styled("◆ ", bold.fg(Color::Magenta)),
+                Span::styled(title, bold),
+            ])],
+            width,
+            label_width,
+        }
+    }
+
+    fn field(&mut self, label: &'static str, value: impl AsRef<str>) {
+        self.field_styled(label, value.as_ref(), Style::default());
+    }
+
+    fn muted(&mut self, label: &'static str, value: &str) {
+        self.field_styled(label, value, STATUS_DIM);
+    }
+
+    fn field_styled(&mut self, label: &'static str, value: &str, style: Style) {
+        let value = agents_strip::sanitize(value);
+        let label_width = self.label_width.max(label.len());
+        let inline = label_width + 4 + agents_strip::display_width(&value) <= self.width;
+        let mut spans = vec![self.indent(2), Span::styled(
+            format!("{label}:"), Style::new().fg(Color::Magenta),
+        )];
+        if inline {
+            spans.push(Span::raw(" ".repeat(label_width - label.len() + 1)));
+            spans.push(Span::styled(value, style));
+            self.lines.push(Line::from(spans));
+        } else {
+            self.lines.push(Line::from(spans));
+            self.row(4, &value, style);
+        }
+    }
+
+    fn group(&mut self, title: &'static str) {
+        self.lines.push(Line::from(vec![self.indent(2), Span::styled(
+            title, Style::new().fg(Color::Magenta),
+        )]));
+    }
+
+    // Drop padding rather than splitting a value that fits on its own.
+    fn row(&mut self, indent: usize, text: &str, style: Style) {
+        let text = agents_strip::sanitize(text);
+        let text_width = agents_strip::display_width(&text);
+        let indent = if text_width <= self.width {
+            indent.min(self.width - text_width)
+        } else {
+            indent.min(self.width.saturating_sub(16))
+        };
+        self.lines.push(Line::from(vec![Span::raw(" ".repeat(indent)), Span::styled(text, style)]));
+    }
+
+    fn indent(&self, columns: usize) -> Span<'static> {
+        Span::raw(" ".repeat(columns.min(self.width.saturating_sub(12))))
+    }
+}
+
+fn status_width(term: &Term) -> usize {
+    usize::from(term.size().map(|r| r.width).unwrap_or(80).max(1))
+}
+
+fn print_status(term: &mut Term, lines: Vec<Line<'static>>) -> Result<()> {
+    for line in lines {
+        insert_line(term, line)?;
+    }
+    Ok(())
+}
+
+fn sessions_status_lines(summary: &crate::session_gc::SessionSummary, rows: Vec<String>, width: usize) -> Vec<Line<'static>> {
+    let mut block = StatusBlock::new("Sessions", width, 9);
+    block.field("Stored", format!("{} · {}", summary.count, crate::archive::format_bytes(summary.total_bytes)));
+    block.field("Protected", summary.protected.to_string());
+    block.muted("Policy", &format!("keep {}, cap {}", summary.keep, summary.cap));
+    if rows.is_empty() {
+        block.row(2, "No sessions on this machine yet.", STATUS_DIM);
+    } else {
+        block.group("Session list");
+        for row in rows {
+            block.row(4, &row, Style::default());
+        }
+    }
+    block.lines
+}
+
+fn memory_status_lines(status: &crate::memory::MemoryStatus, width: usize) -> Vec<Line<'static>> {
+    let mut block = StatusBlock::new("Memory", width, 11);
+    block.field("Entries", format!("{} active · {} archived · {} in trash", status.active, status.archived, status.trash));
+    block.field("Disclosure", if status.full_disclosure { "full for this endpoint" } else { "general for this endpoint" });
+    block.field("Daily notes", format!("{} waiting for /dream", status.pending_notes));
+    block.muted("Store", &status.root.to_string_lossy());
+    if status.recent.is_empty() {
+        block.row(2, "No library entries yet — ask nanopi to remember something, or run /dream.", STATUS_DIM);
+    } else {
+        block.group(if status.active > status.recent.len() { "Recent entries (latest 30)" } else { "Recent entries" });
+        for row in &status.recent {
+            block.row(4, row, Style::default());
+        }
+    }
+    block.lines
+}
+
+fn worker_usage_status_lines(usage: Option<&crate::agent_registry::WorkerUsage>, width: usize) -> Vec<Line<'static>> {
+    let mut block = StatusBlock::new("Worker usage", width, 10);
+    let Some(usage) = usage else {
+        block.row(2, "No worker usage recorded for this run.", STATUS_DIM);
+        return block.lines;
+    };
+    block.field("Total", format!("{} tokens", usage.total));
+    block.field("Run budget", usage.run_remaining.map_or_else(|| "unlimited".into(), |n| format!("{n} tokens remaining")));
+    block.row(2, "Total counts input (including cache) and output.", STATUS_DIM);
+    let describe = |row: &crate::agent_registry::WorkerTokens| format!(
+        "input {} · output {} · cache read {} · cache write {}",
+        row.input, row.output, row.cache_read, row.cache_write,
+    );
+    if usage.accounts.is_empty() {
+        block.row(2, "No worker usage recorded for this run.", STATUS_DIM);
+    } else {
+        block.group("By account and model");
+        for account in &usage.accounts {
+            block.row(4, &account.account, Style::new().add_modifier(Modifier::BOLD));
+            block.row(6, &describe(&account.total), STATUS_DIM);
+            for (model, tokens) in &account.models {
+                block.row(6, model, Style::default());
+                block.row(8, &describe(tokens), STATUS_DIM);
+            }
+        }
+    }
+    if !usage.model_remaining.is_empty() {
+        block.group("Model budgets");
+        for (id, n) in &usage.model_remaining {
+            block.row(4, id, Style::default());
+            block.row(6, &format!("{n} tokens remaining"), STATUS_DIM);
+        }
+    }
+    block.lines
+}
+
+fn orchestrator_mode(enabled: bool) -> &'static str {
+    if enabled { "on" } else { "off" }
+}
+
+fn orchestrator_toggle_lines(enabled: bool, width: usize) -> Vec<Line<'static>> {
+    let mut block = StatusBlock::new("Orchestrator", width, 4);
+    block.field("Mode", orchestrator_mode(enabled));
+    block.row(2, "Takes effect from the next turn.", STATUS_DIM);
+    block.lines
+}
+
 /// `/agents continue`: resolve the agent among this run's, then deliver
 /// the message the way the `send_message` tool does: a running agent
 /// gets it in its brief, an ended one is continued with its context. The
@@ -4244,8 +4407,10 @@ async fn handle_action(
         }
         KeyAction::Memory(arg) => {
             let endpoint = agent_slot.lock().await.as_ref().map(|a| a.base_url.clone()).unwrap_or_default();
+            use crate::memory::MemoryCommandOutput;
             match crate::memory::command(&arg, &endpoint) {
-                Ok(text) => text.lines().try_for_each(|l| dim_line(term, l))?,
+                Ok(MemoryCommandOutput::Status(status)) => print_status(term, memory_status_lines(&status, status_width(term)))?,
+                Ok(MemoryCommandOutput::Text(text)) => text.lines().try_for_each(|l| dim_line(term, l))?,
                 Err(e) => goal_line(term, &format!("memory: {e:#}"), Color::Yellow)?,
             }
         }
@@ -4964,13 +5129,15 @@ async fn handle_action(
             };
             // Listing reads one line per file and cleaning deletes;
             // both stay off the event-loop task like `/agents clean`.
-            let result = tokio::task::spawn_blocking(move || -> std::io::Result<Vec<String>> {
+            let width = status_width(term);
+            let result = tokio::task::spawn_blocking(move || -> std::io::Result<Vec<Line<'static>>> {
                 use crate::session_gc as gc;
                 let now = std::time::SystemTime::now();
                 match clean {
                     None => {
                         let files = gc::list_at(&dir, current.as_deref(), now)?;
-                        Ok(gc::format_list(&files, now, home.as_deref(), cfg))
+                        let rows = gc::format_list_rows(&files, now, home.as_deref());
+                        Ok(sessions_status_lines(&gc::SessionSummary::new(&files, cfg), rows, width))
                     }
                     Some(m) => {
                         let mode = match m {
@@ -4981,25 +5148,19 @@ async fn handle_action(
                         let report = gc::prune_at(&dir, mode, current.as_deref(), now)?;
                         let mut lines = gc::format_report(&report, home.as_deref());
                         lines.extend(report.errors.iter().map(|e| format!("  failed: {e}")));
-                        Ok(lines)
+                        let n = lines.len();
+                        // Keep the existing clean-result presentation.
+                        Ok(lines.into_iter().enumerate().map(|(i, line)| {
+                            let color = if i + 1 == n { Color::Indexed(108) } else { Color::DarkGray };
+                            Line::from(Span::styled(line, Style::default().fg(color)))
+                        }).collect())
                     }
                 }
             })
             .await
             .unwrap_or_else(|e| Err(std::io::Error::other(format!("task panicked: {e}"))));
             match result {
-                Ok(lines) => {
-                    let n = lines.len();
-                    for (i, l) in lines.into_iter().enumerate() {
-                        // The last line is the total / summary.
-                        let style = if i + 1 == n {
-                            Style::default().fg(Color::Indexed(108))
-                        } else {
-                            Style::default().fg(Color::DarkGray)
-                        };
-                        insert_line(term, Line::from(vec![Span::styled(l, style)]))?;
-                    }
-                }
+                Ok(lines) => print_status(term, lines)?,
                 Err(e) => {
                     insert_line(
                         term,
@@ -5156,9 +5317,8 @@ async fn handle_action(
             }
         }
         KeyAction::ShowWorkerUsage => {
-            for line in crate::tool::agent::worker_usage_lines() {
-                insert_line(term, Line::from(line))?;
-            }
+            let usage = crate::tool::agent::worker_usage();
+            print_status(term, worker_usage_status_lines(usage.as_ref(), status_width(term)))?;
         }
         KeyAction::AgentsUsage(msg) => {
             insert_line(
@@ -5177,20 +5337,7 @@ async fn handle_action(
             match try_apply_orchestrator_toggle(app, g.as_mut(), new_val) {
                 OrchestratorToggleOutcome::Applied | OrchestratorToggleOutcome::Unchanged => {
                     drop(g);
-                    let msg = if new_val {
-                        "orchestrator mode on (from next turn)"
-                    } else {
-                        "orchestrator mode off (from next turn)"
-                    };
-                    insert_line(
-                        term,
-                        Line::from(vec![Span::styled(
-                            msg,
-                            Style::default()
-                                .fg(Color::Indexed(108))
-                                .add_modifier(Modifier::ITALIC),
-                        )]),
-                    )?;
+                    print_status(term, orchestrator_toggle_lines(new_val, status_width(term)))?;
                     if new_val && agent_slot.lock().await.is_some() && app.status != Status::Streaming && !compacting(app) { maybe_orchestrator_setup(term, app)?; }
                 }
                 OrchestratorToggleOutcome::RefusedBusy => {
@@ -7708,15 +7855,17 @@ fn pool_overlaps_project(reference: &crate::account::ModelRef, project: &[crate:
 fn routing_show_lines(
     profile: &str, current: (&str, &str), enabled: bool, cfg: &crate::config::Config,
     lists: &[crate::discovery::ModelList], routing: Option<&crate::worker_routing::WorkerRouting>,
-) -> Vec<String> {
-    use crate::{config::RoutingMode, discovery::Source, mode::agents_strip::sanitize};
+    width: usize,
+) -> Vec<Line<'static>> {
+    use crate::{config::RoutingMode, discovery::Source};
     let mode = cfg.routing_mode();
     let account = cfg.named_model().and_then(|m| m.account()).unwrap_or(current.0);
-    let mut lines = vec![
-        format!("Profile: {profile}; orchestrator mode: {}", if enabled { "on" } else { "off" }),
-        format!("Effective orchestrator model: {}", sanitize(&crate::worker_routing::model_label(current.0, current.1))),
-        format!("Routing: {}", mode.as_str()),
-    ];
+    let model = crate::worker_routing::model_label(current.0, current.1);
+    let mut block = StatusBlock::new("Orchestrator", width, 18);
+    block.field("Mode", orchestrator_mode(enabled));
+    block.field("Profile", profile);
+    block.field("Orchestrator model", &model);
+    block.field("Routing", mode.as_str());
     let status = |r: &crate::account::ModelRef, in_pool: bool| -> String {
         let id = r.account_or(account);
         if in_pool && !routing.is_some_and(|route| route.models.iter().any(|m| r.matches(&m.account, &m.model, account)))
@@ -7746,28 +7895,58 @@ fn routing_show_lines(
         }
     };
     let judge = cfg.orchestrator.as_ref().and_then(|o| o.judge_model.as_ref());
-    lines.push(if let Some(judge) = judge {
+    if let Some(judge) = judge {
+        block.field("Judge", judge.to_string());
         let detail = if judge.is_wildcard() { "unavailable: expected an exact model".into() } else { status(judge, false) };
-        format!("Judge: {} — {}{detail}", sanitize(&judge.to_string()), if mode == RoutingMode::Judge { "" } else { "inactive; " })
-    } else if mode == RoutingMode::Judge { "Judge: unavailable (not configured); use /orchestrator setup".into() }
-    else { "Judge: off (not configured)".into() });
+        block.row(4, &format!("{}{detail}", if mode == RoutingMode::Judge { "" } else { "inactive; " }), STATUS_DIM);
+    } else if mode == RoutingMode::Judge {
+        block.field("Judge", "unavailable (not configured); use /orchestrator setup");
+    } else {
+        block.muted("Judge", "off (not configured)");
+    }
     let workers = cfg.workers.as_ref();
-    match workers.and_then(|w| w.pool.as_ref()) {
-        None => lines.push(if workers.is_some() { "Profile pool: not set (no profile allowlist)" } else { "Profile pool: not set (single-endpoint routing)" }.into()),
-        Some(p) if p.is_empty() => lines.push("Profile pool: [] (no listed alternatives)".into()),
-        Some(p) => {
-            lines.push("Profile pool:".into());
-            lines.extend(p.iter().map(|r| format!("  {} — {}", sanitize(&r.to_string()), status(r, true))));
+    match workers.and_then(|w| w.pool.as_deref()) {
+        None => block.muted("Profile pool", if workers.is_some() { "not set (no profile allowlist)" } else { "not set (single-endpoint routing)" }),
+        Some([]) => block.muted("Profile pool", "empty (no listed alternatives)"),
+        Some(pool) => {
+            block.group("Profile pool");
+            for entry in pool {
+                block.row(4, &entry.to_string(), Style::default());
+                block.row(6, &status(entry, true), STATUS_DIM);
+            }
         }
     }
-    if let Some(p) = workers.and_then(|w| w.project_pool.as_ref()) {
-        lines.push(format!("Project restriction: [{}]", sanitize(&p.iter().map(ToString::to_string).collect::<Vec<_>>().join(", "))));
+    if let Some(pool) = workers.and_then(|w| w.project_pool.as_ref()) {
+        if pool.is_empty() {
+            block.muted("Project restriction", "empty (no listed alternatives)");
+        } else {
+            block.group("Project restriction");
+            for entry in pool {
+                block.row(4, &entry.to_string(), Style::default());
+            }
+        }
     }
-    if let Some(r) = routing {
-        lines.push(format!("Worker default: {}{}", sanitize(&r.default_id), if r.ids().contains(&r.default_id.as_str()) { "" } else { " (unavailable)" }));
-        lines.push(format!("Runtime roster: [{}]", sanitize(&r.ids().join(", "))));
+    if let Some(routing) = routing {
+        let ids = routing.ids();
+        let inherited = routing.default_is_own() && routing.default_id == model;
+        let available = ids.contains(&routing.default_id.as_str());
+        let default = if inherited { "inherits orchestrator model" } else { &routing.default_id };
+        block.field("Worker default", default);
+        if !available {
+            block.row(4, "unavailable (not in runtime roster)", STATUS_DIM);
+        }
+        if inherited && ids.as_slice() == [model.as_str()] {
+            block.muted("Runtime roster", "orchestrator model only (inherited)");
+        } else if ids.is_empty() {
+            block.muted("Runtime roster", "empty");
+        } else {
+            block.group("Runtime roster");
+            for id in ids {
+                block.row(4, id, Style::default());
+            }
+        }
     }
-    lines
+    block.lines
 }
 
 fn handle_orchestrator_config(term: &mut Term, app: &mut App, agent: Option<&mut Agent>, cmd: OrchestratorCmd) -> Result<()> {
@@ -7778,6 +7957,7 @@ fn handle_orchestrator_config(term: &mut Term, app: &mut App, agent: Option<&mut
         }
         return open_orchestrator_setup(term, app, true);
     }
+    let width = status_width(term);
     let result = (|| -> std::result::Result<_, String> {
         let home = nanopi_home().ok_or("Cannot locate nanopi home")?;
         let profile = profile::current();
@@ -7787,7 +7967,7 @@ fn handle_orchestrator_config(term: &mut Term, app: &mut App, agent: Option<&mut
             OrchestratorCmd::Show => {
                 let store = AccountStore::load_in(&home)?;
                 let lists = crate::discovery::snapshots(&home, &store, None)?;
-                Ok(routing_show_lines(&profile, (&app.account_id, &app.model), app.orchestrator, &cfg, &lists, crate::tool::agent::worker_routing().as_deref()))
+                Ok(routing_show_lines(&profile, (&app.account_id, &app.model), app.orchestrator, &cfg, &lists, crate::tool::agent::worker_routing().as_deref(), width))
             }
             OrchestratorCmd::Pool { add, reference } => {
                 let Some(agent) = agent.filter(|_| app.status != Status::Streaming && !compacting(app)) else { return Err("Wait for the active turn to finish before editing the pool".into()); };
@@ -7807,12 +7987,15 @@ fn handle_orchestrator_config(term: &mut Term, app: &mut App, agent: Option<&mut
                 let mut lines = vec![format!("{} `{reference}` {} the profile pool (routing remains {}).", if add { "Added" } else { "Removed" }, if add { "to" } else { "from" }, updated.routing_mode().as_str())];
                 if first { lines.push("Created an explicit allowlist; other models are no longer implicitly in the profile pool. Use /orchestrator show to inspect effective routes.".into()); }
                 else if !add { lines.push("A remaining wildcard may still match the model. Use /orchestrator show to inspect effective routes.".into()); }
-                Ok(lines)
+                Ok(lines.into_iter().map(Line::from).collect())
             }
             _ => unreachable!("handled before config dispatch"),
         }
     })();
-    command_lines(term, result.unwrap_or_else(|e| vec![format!("Orchestrator: {e}")]))
+    match result {
+        Ok(lines) => print_status(term, lines),
+        Err(e) => command_lines(term, [format!("Orchestrator: {e}")]),
+    }
 }
 
 fn maybe_orchestrator_setup(term: &mut Term, app: &mut App) -> Result<()> {
@@ -13490,6 +13673,114 @@ mod tests {
     }
 
     #[test]
+    fn command_status_empty_sections_and_toggle_share_the_same_layout() {
+        let summary = crate::session_gc::SessionSummary::new(&[], crate::config::SessionConfig::default());
+        let sessions = line_texts(&sessions_status_lines(&summary, vec![], 80)).join("\n");
+        assert!(sessions.starts_with("◆ Sessions\n"));
+        assert!(sessions.contains("0 · 0 B") && sessions.contains("keep 30d, cap 500 MiB"));
+        assert!(sessions.contains("No sessions on this machine yet."));
+
+        let home = tempfile::tempdir().unwrap();
+        let store = crate::memory::Store::at(home.path());
+        let memory = memory_status_lines(&store.status(&Default::default(), ""), 100);
+        let report = line_texts(&memory).join("\n");
+        assert!(report.starts_with("◆ Memory\n"));
+        assert!(report.contains("0 active · 0 archived · 0 in trash"));
+        assert!(report.contains("0 waiting for /dream") && report.contains("general for this endpoint"));
+        assert_eq!(memory.last().unwrap().spans.last().unwrap().style, STATUS_DIM);
+        assert!(report.contains("No library entries yet"));
+
+        let registry = crate::agent_registry::AgentRegistry::with_run_id(&Default::default(), "status-test".into());
+        let usage = registry.worker_usage(&Default::default());
+        let report = line_texts(&worker_usage_status_lines(Some(&usage), 80)).join("\n");
+        assert!(report.starts_with("◆ Worker usage\n") && report.contains("0 tokens"));
+        assert!(report.contains("unlimited") && report.contains("No worker usage recorded"));
+        assert!(line_texts(&worker_usage_status_lines(None, 80)).join("\n").contains("No worker usage recorded"));
+
+        for (enabled, label) in [(true, "on"), (false, "off")] {
+            let lines = line_texts(&orchestrator_toggle_lines(enabled, 80));
+            assert_eq!(lines, ["◆ Orchestrator", &format!("  Mode: {label}"), "  Takes effect from the next turn."]);
+        }
+    }
+
+    #[test]
+    fn command_status_populated_sections_keep_details() {
+        let now = std::time::SystemTime::now();
+        let files = [crate::session_gc::SessionFile {
+            path: "/tmp/session.jsonl".into(), id: "0190aaaa-bbbb".into(), size: 1024,
+            mtime: now, cwd: Some("/tmp/工程".into()), name: Some("实验".into()),
+            protection: Some(crate::session_gc::Protection::Named),
+        }];
+        let summary = crate::session_gc::SessionSummary::new(&files, crate::config::SessionConfig { keep_days: 0, max_total_mb: 0 });
+        let rows = crate::session_gc::format_list_rows(&files, now, None);
+        let report = line_texts(&sessions_status_lines(&summary, rows, 80)).join("\n");
+        for text in ["1 · 1.0 KiB", "keep off, cap off", "0190aaaa", "named", "/tmp/工程", "实验"] {
+            assert!(report.contains(text), "missing {text:?}: {report}");
+        }
+
+        let memory = crate::memory::MemoryStatus {
+            active: 1, archived: 2, trash: 3, full_disclosure: true,
+            root: "/tmp/记忆/memory".into(), recent: vec!["2026-12-03 · notes · method · active · 记录".into()],
+            pending_notes: 4,
+        };
+        let report = line_texts(&memory_status_lines(&memory, 80)).join("\n");
+        for text in ["1 active · 2 archived · 3 in trash", "full for this endpoint", "4 waiting for /dream", "/tmp/记忆/memory", "Recent entries", "记录"] {
+            assert!(report.contains(text), "missing {text:?}: {report}");
+        }
+        assert!(!report.contains("No library entries"));
+
+        let registry = crate::agent_registry::AgentRegistry::with_run_id(&Default::default(), "status-test".into());
+        registry.record_worker_usage("alpha", "org/worker", &serde_json::json!({
+            "input_tokens": 7, "output_tokens": 3, "cache_read_tokens": 4, "cache_write_tokens": 2,
+        }));
+        let budget = crate::config::BudgetSection {
+            max_tokens_per_run: Some(40), per_model_tokens: Some([("alpha/org/worker".into(), 14)].into()),
+            ..Default::default()
+        };
+        let usage = registry.worker_usage(&budget);
+        let report = line_texts(&worker_usage_status_lines(Some(&usage), 80)).join("\n");
+        for text in ["10 tokens", "30 tokens remaining", "input 7 · output 3 · cache read 4 · cache write 2", "org/worker", "alpha/org/worker", "4 tokens remaining"] {
+            assert!(report.contains(text), "missing {text:?}: {report}");
+        }
+    }
+
+    #[test]
+    fn command_status_narrow_layout_preserves_cjk_and_keeps_model_ids_whole_when_possible() {
+        let mut block = StatusBlock::new("Orchestrator", 16, 18);
+        let model = "acct/模型-v1";
+        block.field("Model", model);
+        let path = "/tmp/工程资料/记忆与回顾/档案.md";
+        block.muted("Store", path);
+        let lines = block.lines;
+        let wrapped = |line: &Line| -> Vec<String> {
+            wrap_scrollback(line, 16, Style::default()).into_iter().map(|row| {
+                assert!(row.iter().map(|(_, columns)| columns).sum::<usize>() <= 16);
+                row.into_iter().map(|(glyph, _)| glyph.symbol).collect()
+            }).collect()
+        };
+        assert_eq!(line_text(&lines[1]), "  Model:");
+        assert_eq!(wrapped(&lines[2])[0].trim(), model);
+        let rows = wrapped(&lines[4]);
+        assert!(rows.len() > 1);
+        assert_eq!(rows.concat().trim(), path);
+    }
+
+    #[test]
+    fn orchestrator_show_inherited_single_model_never_repeats_its_id() {
+        let (home, store, _, ep) = crate::worker_routing::tests::fixture();
+        let cfg = toml::from_str("[workers]\npool = []").unwrap();
+        let routing = crate::worker_routing::WorkerRouting::new(home.path(), store, &cfg, &ep).unwrap();
+        let id = crate::worker_routing::model_label(&ep.account_id, &ep.model);
+        for width in [24, 80] {
+            let report = line_texts(&routing_show_lines("default", (&ep.account_id, &ep.model), false, &cfg, &[], Some(&routing), width)).join("\n");
+            assert_eq!(report.matches(&id).count(), 1, "{report}");
+            for text in ["empty (no listed alternatives)", "inherits orchestrator model", "orchestrator model only (inherited)", "off (not configured)"] {
+                assert!(report.contains(text), "missing {text:?}: {report}");
+            }
+        }
+    }
+
+    #[test]
     fn orchestrator_show_distinguishes_offline_excluded_and_missing_models() {
         let (home, store, _, ep) = crate::worker_routing::tests::fixture();
         let mut cfg: crate::config::Config = toml::from_str(r#"
@@ -13503,12 +13794,16 @@ pool = ['alpha/*', 'beta/org/custom', 'missing/m']
         cfg.workers.as_mut().unwrap().project_pool = Some(vec!["alpha/gpt-5.4".parse().unwrap(), "missing/*".parse().unwrap()]);
         let lists = crate::discovery::snapshots(home.path(), &store, None).unwrap();
         let routing = crate::worker_routing::WorkerRouting::new(home.path(), store.clone(), &cfg, &ep).unwrap();
-        let report = routing_show_lines("test", ("alpha", "session-model"), true, &cfg, &lists, Some(&routing)).join("\n");
-        for text in ["Profile: test", "Effective orchestrator model: alpha/session-model", "Routing: judge",
-            "Judge: beta/claude-sonnet-4-5 — unverified: offline catalogue only",
-            "beta/org/custom — unavailable: excluded by project pool", "missing/m — unavailable: account not configured",
-            "Project restriction: [alpha/gpt-5.4, missing/*]", "Runtime roster: [alpha/gpt-5.4]"] {
-            assert!(report.contains(text), "missing {text:?}: {report}");
+        for width in [24, 100] {
+            let lines = routing_show_lines("test", ("alpha", "session-model"), true, &cfg, &lists, Some(&routing), width);
+            let rows: Vec<_> = line_texts(&lines).into_iter().map(|line| line.trim().to_string()).collect();
+            let report = rows.join("\n");
+            for text in ["Profile:", "test", "Orchestrator model:", "alpha/session-model", "Routing:", "judge",
+                "beta/claude-sonnet-4-5\nunverified: offline catalogue only",
+                "beta/org/custom\nunavailable: excluded by project pool", "missing/m\nunavailable: account not configured",
+                "Project restriction\nalpha/gpt-5.4\nmissing/*", "Runtime roster\nalpha/gpt-5.4"] {
+                assert!(report.contains(text), "missing {text:?}: {report}");
+            }
         }
         assert!(pool_overlaps_project(&"alpha/*".parse().unwrap(), &["gpt-5.4".parse().unwrap()], "alpha"));
         assert!(!pool_overlaps_project(&"beta/*".parse().unwrap(), &["gpt-5.4".parse().unwrap()], "alpha"));

@@ -398,14 +398,8 @@ pub fn shorten_cwd(cwd: &Path, home: Option<&Path>, max: usize) -> String {
     format!("…{tail}")
 }
 
-/// `/sessions list` body: one line per session, newest first, then a
-/// total. `files` must already be sorted newest first (as [`list`]
-/// returns them).
-pub fn format_list(files: &[SessionFile], now: SystemTime, home: Option<&Path>, cfg: SessionConfig) -> Vec<String> {
-    let mut out = Vec::new();
-    if files.is_empty() {
-        out.push("No sessions on this machine yet.".to_string());
-    }
+pub(crate) fn format_list_rows(files: &[SessionFile], now: SystemTime, home: Option<&Path>) -> Vec<String> {
+    let mut out = Vec::with_capacity(files.len());
     for f in files {
         let marker = f.protection.map(|p| p.label()).unwrap_or("");
         let cwd = f
@@ -426,22 +420,44 @@ pub fn format_list(files: &[SessionFile], now: SystemTime, home: Option<&Path>, 
         }
         out.push(line.trim_end().to_string());
     }
-    let total: u64 = files.iter().map(|f| f.size).sum();
-    let protected = files.iter().filter(|f| f.protection.is_some()).count();
-    let policy = |v: u64, unit: &str| {
-        if v == 0 {
-            "off".to_string()
-        } else {
-            format!("{v}{unit}")
+    out
+}
+
+pub(crate) struct SessionSummary {
+    pub count: usize,
+    pub total_bytes: u64,
+    pub protected: usize,
+    pub keep: String,
+    pub cap: String,
+}
+
+impl SessionSummary {
+    pub(crate) fn new(files: &[SessionFile], cfg: SessionConfig) -> Self {
+        let policy = |v: u64, unit: &str| {
+            if v == 0 { "off".to_string() } else { format!("{v}{unit}") }
+        };
+        Self {
+            count: files.len(),
+            total_bytes: files.iter().map(|f| f.size).sum(),
+            protected: files.iter().filter(|f| f.protection.is_some()).count(),
+            keep: policy(cfg.keep_days, "d"),
+            cap: policy(cfg.max_total_mb, " MiB"),
         }
-    };
+    }
+}
+
+/// One line per session, newest first, then a total. `files` must
+/// already be sorted newest first (as [`list`] returns them).
+pub fn format_list(files: &[SessionFile], now: SystemTime, home: Option<&Path>, cfg: SessionConfig) -> Vec<String> {
+    let mut out = format_list_rows(files, now, home);
+    if out.is_empty() {
+        out.push("No sessions on this machine yet.".to_string());
+    }
+    let summary = SessionSummary::new(files, cfg);
     out.push(format!(
         "{} session(s), {} total, {} protected · policy: keep {}, cap {}",
-        files.len(),
-        crate::archive::format_bytes(total),
-        protected,
-        policy(cfg.keep_days, "d"),
-        policy(cfg.max_total_mb, " MiB"),
+        summary.count, crate::archive::format_bytes(summary.total_bytes), summary.protected,
+        summary.keep, summary.cap,
     ));
     out
 }

@@ -140,9 +140,9 @@ pub fn worker_routing() -> Option<Arc<WorkerRouting>> {
     LAUNCH_SPEC.read().unwrap_or_else(|e| e.into_inner()).as_ref()?.routing.clone()
 }
 
-pub(crate) fn worker_usage_lines() -> Vec<String> {
+pub(crate) fn worker_usage() -> Option<agent_registry::WorkerUsage> {
     let budget = installed_launch_spec().map(|s| s.budget).unwrap_or_default();
-    agent_registry::global().map_or_else(|| vec!["No worker usage recorded for this run".into()], |reg| reg.worker_usage_lines(&budget))
+    agent_registry::global().map(|reg| reg.worker_usage(&budget))
 }
 
 /// The `agent` tool. Fields are overrides; unset ones resolve to the
@@ -4340,8 +4340,9 @@ fallback = ['beta/org/fallback', 'beta/org/third']
         let brief = std::fs::read_to_string(dir.join("brief.md")).unwrap();
         assert!(brief.contains("route_source: fallback\n") && brief.contains("route_previous: alpha/gpt-5.4"));
         assert!(dir.join("first-attempt/transcript.jsonl").exists());
-        let usage = l.registry.worker_usage_lines(&l.spec.budget).join("\n");
-        assert!(usage.contains("alpha: input 3") && !usage.contains("untrusted"), "{usage}");
+        let usage = l.registry.worker_usage(&l.spec.budget);
+        assert_eq!(usage.accounts.iter().find(|a| a.account == "alpha").unwrap().total.input, 3);
+        assert!(!usage.accounts.iter().any(|a| a.account == "untrusted"));
     }
 
     #[cfg(unix)]
@@ -4379,8 +4380,9 @@ fallback = ['beta/org/fallback', 'beta/org/third']
         let out = run_single(&l, &cfg, "third job", cwd.path(), None, None, None).await;
         assert!(out.is_error && out.content.contains("budget"));
         assert_eq!(l.registry.snapshot().len(), 2);
-        let usage = l.registry.worker_usage_lines(&l.spec.budget).join("\n");
-        assert!(usage.contains("remaining: 0") && usage.contains("cache read 4"), "{usage}");
+        let usage = l.registry.worker_usage(&l.spec.budget);
+        assert_eq!(usage.run_remaining, Some(0));
+        assert!(usage.accounts.iter().any(|a| a.total.cache_read == 4));
     }
 
     #[cfg(unix)]

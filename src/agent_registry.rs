@@ -91,17 +91,30 @@ struct Background {
 }
 
 #[derive(Clone, Copy, Default)]
-struct WorkerTokens {
-    input: u64,
-    output: u64,
-    cache_read: u64,
-    cache_write: u64,
+pub(crate) struct WorkerTokens {
+    pub input: u64,
+    pub output: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
 }
 
 impl WorkerTokens {
     fn total(self) -> u64 {
         self.input.saturating_add(self.output)
     }
+}
+
+pub(crate) struct WorkerAccountUsage {
+    pub account: String,
+    pub total: WorkerTokens,
+    pub models: Vec<(String, WorkerTokens)>,
+}
+
+pub(crate) struct WorkerUsage {
+    pub total: u64,
+    pub run_remaining: Option<u64>,
+    pub accounts: Vec<WorkerAccountUsage>,
+    pub model_remaining: Vec<(String, u64)>,
 }
 
 #[derive(Default)]
@@ -654,34 +667,32 @@ impl AgentRegistry {
         model_remaining.into_iter().chain(run_remaining).min()
     }
 
-    pub(crate) fn worker_usage_lines(&self, budget: &BudgetSection) -> Vec<String> {
+    pub(crate) fn worker_usage(&self, budget: &BudgetSection) -> WorkerUsage {
         let ledger = self.worker_ledger();
-        let mut lines = vec![format!("Worker usage: {} tokens (input incl. cache + output); run budget remaining: {}",
-            ledger.total, budget.max_tokens_per_run.map_or_else(|| "unlimited".into(), |cap| cap.saturating_sub(ledger.total).to_string()))];
-        let mut totals = BTreeMap::new();
+        let mut accounts = BTreeMap::new();
         let mut model_totals = BTreeMap::new();
         for ((account, model), row) in &ledger.usage {
-            let sum = totals.entry(account).or_insert_with(WorkerTokens::default);
+            let usage = accounts.entry(account).or_insert_with(|| WorkerAccountUsage {
+                account: account.clone(),
+                total: WorkerTokens::default(),
+                models: Vec::new(),
+            });
+            let sum = &mut usage.total;
             sum.input = sum.input.saturating_add(row.input);
             sum.output = sum.output.saturating_add(row.output);
             sum.cache_read = sum.cache_read.saturating_add(row.cache_read);
             sum.cache_write = sum.cache_write.saturating_add(row.cache_write);
+            usage.models.push((model.clone(), *row));
             model_totals.insert(crate::worker_routing::model_label(account, model), row.total());
         }
-        let describe = |row: &WorkerTokens| format!("input {} / output {} / cache read {} / cache write {}",
-            row.input, row.output, row.cache_read, row.cache_write);
-        for (account, row) in totals {
-            lines.push(format!("{account}: {}", describe(&row)));
-            for ((_, model), row) in ledger.usage.range((account.clone(), String::new())..).take_while(|((a, _), _)| a == account) {
-                lines.push(format!("  {model}: {}", describe(row)));
-            }
+        WorkerUsage {
+            total: ledger.total,
+            run_remaining: budget.max_tokens_per_run.map(|cap| cap.saturating_sub(ledger.total)),
+            accounts: accounts.into_values().collect(),
+            model_remaining: budget.per_model_tokens.iter().flatten().map(|(id, cap)| {
+                (id.clone(), cap.saturating_sub(model_totals.get(id).copied().unwrap_or(0)))
+            }).collect(),
         }
-        if let Some(caps) = &budget.per_model_tokens {
-            for (id, cap) in caps {
-                lines.push(format!("{id}: model budget remaining {}", cap.saturating_sub(model_totals.get(id).copied().unwrap_or(0))));
-            }
-        }
-        lines
     }
 
     pub(crate) fn record_route(&self, id: &str, route: crate::worker_routing::RouteRecord, routed: bool) {

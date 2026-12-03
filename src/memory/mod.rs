@@ -1148,39 +1148,58 @@ pub(crate) fn search(store: &Store, query: &str) -> Vec<Hit> {
 pub(crate) const MEMORY_USAGE: &str =
     "Usage: /memory [show <id> | forget <id> | restore <id> | disclosure [general|full]]";
 
+pub(crate) struct MemoryStatus {
+    pub active: usize,
+    pub archived: usize,
+    pub trash: usize,
+    pub full_disclosure: bool,
+    pub root: PathBuf,
+    pub recent: Vec<String>,
+    pub pending_notes: usize,
+}
+
+impl Store {
+    pub(crate) fn status(&self, policy: &Policy, endpoint: &str) -> MemoryStatus {
+        let state = self.state();
+        let mut recent = self.entries("library");
+        recent.sort_by(|a, b| b.get("created").cmp(a.get("created")).then_with(|| a.id.cmp(&b.id)));
+        MemoryStatus {
+            active: recent.len(),
+            archived: self.entries("archive").len(),
+            trash: self.entries("trash").len(),
+            full_disclosure: policy.full_for(endpoint),
+            root: self.root.clone(),
+            recent: recent.iter().take(30).map(|e| format!(
+                "{} · {} · {} · {} · {}", e.get("created"), e.id, e.kind.as_str(),
+                e.effective_status(&state, policy), e.title()
+            )).collect(),
+            pending_notes: self.daily_notes().iter().filter(|n| !state.processed.contains(&n.id)).count(),
+        }
+    }
+}
+
+pub(crate) enum MemoryCommandOutput {
+    Status(MemoryStatus),
+    Text(String),
+}
+
 /// `/memory …`. Local only; never reaches a model. `endpoint` is the
 /// active base URL, needed to bind `disclosure full` to it.
-pub(crate) fn command(args: &str, endpoint: &str) -> Result<String> {
+pub(crate) fn command(args: &str, endpoint: &str) -> Result<MemoryCommandOutput> {
     let store = Store::active()?;
     let mut parts = args.split_whitespace();
     let verb = parts.next().unwrap_or("");
     let arg = parts.next().unwrap_or("");
     ensure!(parts.next().is_none(), "{MEMORY_USAGE}");
     let policy = Policy::active();
+    if verb.is_empty() {
+        return Ok(MemoryCommandOutput::Status(store.status(&policy, endpoint)));
+    }
+    memory_entry_command(&store, &policy, verb, arg, endpoint).map(MemoryCommandOutput::Text)
+}
+
+fn memory_entry_command(store: &Store, policy: &Policy, verb: &str, arg: &str, endpoint: &str) -> Result<String> {
     match verb {
-        "" => {
-            let st = store.state();
-            let lib = store.entries("library");
-            let mut out = vec![format!(
-                "memory: {} active · {} archived · {} in trash · disclosure for this endpoint: {}",
-                lib.len(),
-                store.entries("archive").len(),
-                store.entries("trash").len(),
-                if policy.full_for(endpoint) { "full" } else { "general" }
-            )];
-            out.push(format!("store: {}", store.root.display()));
-            let mut recent = lib.clone();
-            recent.sort_by(|a, b| b.get("created").cmp(a.get("created")).then_with(|| a.id.cmp(&b.id)));
-            for e in recent.iter().take(30) {
-                out.push(format!("  {} · {} · {} · {} · {}", e.get("created"), e.id, e.kind.as_str(), e.effective_status(&st, &policy), e.title()));
-            }
-            if lib.is_empty() {
-                out.push("  (no library entries yet — ask nanopi to remember something, or run /dream)".into());
-            }
-            let pending = store.daily_notes().iter().filter(|n| !st.processed.contains(&n.id)).count();
-            out.push(format!("daily notes waiting for /dream: {pending}"));
-            Ok(out.join("\n"))
-        }
         "show" => {
             ensure!(valid_id(arg), "{MEMORY_USAGE}");
             let st = store.state();
@@ -1191,7 +1210,7 @@ pub(crate) fn command(args: &str, endpoint: &str) -> Result<String> {
             let status = match area.as_str() {
                 "trash" => "forgotten (in trash; /memory restore within 30 days)".to_string(),
                 "archive" => "archived".to_string(),
-                _ => e.effective_status(&st, &policy),
+                _ => e.effective_status(&st, policy),
             };
             Ok(format!(
                 "{} · {} · {}\nstatus: {status}\npinned: {}\nsources: {}\nedited by you: {}\nfile: {}\n\n{}",
