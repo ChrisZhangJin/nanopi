@@ -167,7 +167,23 @@ pub struct AgentInfo {
     ease_at: Option<Instant>,
     pid: Option<u32>,
     last_activity_read: Option<Instant>,
+    transcript_start: Option<u64>,
+    pending_tool: Option<PendingTool>,
     last_state_for_reread: AgentState,
+}
+
+fn display_model(entry: &AgentEntry) -> Option<String> {
+    entry.route.short_model().map(sanitize).filter(|model| !model.trim().is_empty() && model != "(inherit)")
+}
+
+fn clip_label(text: &str, width: usize) -> String {
+    if display_width(text) <= width {
+        text.to_owned()
+    } else if width > 0 {
+        format!("{}…", truncate_to_width(text, width - 1))
+    } else {
+        String::new()
+    }
 }
 
 impl AgentInfo {
@@ -178,7 +194,7 @@ impl AgentInfo {
             started: entry.started,
             finished_seen: if entry.state.is_terminal() { Some(now) } else { None },
             role: None,
-            model: entry.route.short_model().map(sanitize),
+            model: display_model(entry),
             description: String::new(),
             codename: None,
             outcome: None,
@@ -197,6 +213,8 @@ impl AgentInfo {
             ease_at: None,
             pid: entry.pid,
             last_activity_read: None,
+            transcript_start: entry.transcript_start,
+            pending_tool: None,
             last_state_for_reread: entry.state,
         };
         info.reread_brief_and_report();
@@ -205,10 +223,6 @@ impl AgentInfo {
 
     fn reread_brief_and_report(&mut self) {
         let brief = std::fs::read_to_string(self.dir.join("brief.md")).unwrap_or_default();
-        if self.model.is_none() {
-            self.model = front_matter_get(&brief, "model").filter(|s| s != "(inherit)")
-                .map(|s| sanitize(s.rsplit('/').next().unwrap_or(&s)));
-        }
         self.steps = crate::agent::steps::task_steps(&brief);
         self.role = front_matter_get(&brief, "role").map(|s| sanitize(&s));
         let label = front_matter_get(&brief, "label")
@@ -268,7 +282,9 @@ impl AgentInfo {
     }
 
     fn reread_activity(&mut self, now: Instant) {
-        self.activity = tail_activity(&self.dir.join("transcript.jsonl"));
+        (self.activity, self.pending_tool) = tail_activity(
+            &self.dir.join("transcript.jsonl"), self.transcript_start, now,
+        );
         if let Some(pid) = self.pid {
             let path = crate::agent::steps::progress_path(&self.dir, pid);
             let mut state = String::new();
@@ -319,54 +335,85 @@ fn body_first_line(brief: &str) -> Option<String> {
 /// half-written); invalid UTF-8 (a window that split a multi-byte char, a
 /// garbled file) is replaced rather than discarding everything.
 pub(crate) fn read_tail_lines(path: &std::path::Path) -> (Vec<String>, bool) {
-    let Ok(mut file) = std::fs::File::open(path) else {
-        return (Vec::new(), false);
-    };
-    let Ok(len) = file.metadata().map(|m| m.len()) else {
-        return (Vec::new(), false);
-    };
+    let (lines, cut) = tail_with_offsets(path);
+    (lines.into_iter().map(|(_, text)| text).collect(), cut)
+}
+
+fn tail_with_offsets(path: &std::path::Path) -> (Vec<(u64, String)>, bool) {
+    let Ok(mut file) = std::fs::File::open(path) else { return (Vec::new(), false); };
+    let Ok(len) = file.metadata().map(|m| m.len()) else { return (Vec::new(), false); };
     let start = len.saturating_sub(TRANSCRIPT_TAIL_BYTES);
-    if file.seek(SeekFrom::Start(start)).is_err() {
-        return (Vec::new(), false);
-    }
+    if file.seek(SeekFrom::Start(start)).is_err() { return (Vec::new(), false); }
     let mut bytes = Vec::new();
     if file.take(TRANSCRIPT_TAIL_BYTES).read_to_end(&mut bytes).is_err() && bytes.is_empty() {
         return (Vec::new(), false);
     }
-    let buf = String::from_utf8_lossy(&bytes);
-    let mut lines: Vec<&str> = buf.split('\n').collect();
-    if start > 0 && !lines.is_empty() {
-        lines.remove(0);
-    }
-    if !buf.ends_with('\n') {
-        lines.pop();
-    }
-    let lines = lines
-        .into_iter()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .map(String::from)
-        .collect();
+    let mut offset = start;
+    let lines = bytes.split_inclusive(|b| *b == b'\n').enumerate().filter_map(|(i, line)| {
+        let pos = offset;
+        offset += line.len() as u64;
+        if (i == 0 && start > 0) || !line.ends_with(b"\n") { return None; }
+        let text = String::from_utf8_lossy(line);
+        let text = text.trim();
+        (!text.is_empty()).then(|| (pos, text.to_owned()))
+    }).collect();
     (lines, start > 0)
+}
+
+#[derive(Debug, Clone)]
+struct PendingTool {
+    label: String,
+    started: Option<Instant>,
+}
+
+/// The always-visible strip never prints tool arguments. For shell calls
+/// show only a plain executable name, not paths, assignments or flags.
+fn pending_label(tool: &str, args: Option<&serde_json::Value>) -> String {
+    if tool == "bash" {
+        if let Some(word) = args.and_then(|a| a["command"].as_str()).and_then(|s| s.split_whitespace().next()) {
+            if word.len() <= 24 && word.starts_with(|c: char| c.is_ascii_alphabetic())
+                && word.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+            {
+                return format!("bash · {word}");
+            }
+        }
+    }
+    tool.to_owned()
 }
 
 /// Read at most the last [`TRANSCRIPT_TAIL_BYTES`] of `path` and return the
 /// last [`ACTIVITY_LINES`] formatted `tool_call` entries. Malformed or
 /// partial trailing lines are ignored; a missing file yields no activity.
-fn tail_activity(path: &std::path::Path) -> Vec<String> {
-    let (lines, _) = read_tail_lines(path);
-    let mut out: Vec<String> = Vec::new();
-    for line in &lines {
-        let v: serde_json::Value = match serde_json::from_str(line) {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
-        if v.get("type").and_then(|t| t.as_str()) != Some("tool_call") {
+fn tail_activity(path: &std::path::Path, attempt: Option<u64>, now: Instant) -> (Vec<String>, Option<PendingTool>) {
+    let (lines, _) = tail_with_offsets(path);
+    let wall_now = chrono::Utc::now();
+    let mut pending = Vec::<(String, PendingTool)>::new();
+    let mut out = Vec::new();
+    for (pos, line) in lines {
+        let live = attempt.is_some_and(|start| pos >= start);
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else {
+            if live { pending.clear(); }
             continue;
+        };
+        let typ = v["type"].as_str();
+        if live && typ == Some("tool_result") {
+            if let Some(id) = v["tool_call_id"].as_str() { pending.retain(|(p, _)| *p != id); }
         }
-        let tool_name = v.get("tool_name").and_then(|t| t.as_str()).unwrap_or("?");
+        if live && matches!(typ, Some("message" | "session" | "compaction")) {
+            pending.clear();
+        }
+        if typ != Some("tool_call") { continue; }
+        let tool_name = v["tool_name"].as_str().unwrap_or("tool");
         let tool_name = truncate_to_width(&sanitize(tool_name), 40);
         let args = v.get("arguments");
+        if live {
+            if let Some(id) = v["id"].as_str().filter(|id| !id.is_empty()) {
+                let started = v["timestamp"].as_str().and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                    .and_then(|stamp| wall_now.signed_duration_since(stamp).to_std().ok()).and_then(|age| now.checked_sub(age));
+                pending.retain(|(p, _)| *p != id);
+                pending.push((id.to_owned(), PendingTool { label: pending_label(&tool_name, args), started }));
+            }
+        }
         let short_arg = args.and_then(|a| {
             for key in ["path", "command", "pattern", "query"] {
                 if let Some(s) = a.get(key).and_then(|x| x.as_str()) {
@@ -386,11 +433,8 @@ fn tail_activity(path: &std::path::Path) -> Vec<String> {
     }
 
     let n = out.len();
-    if n > ACTIVITY_LINES {
-        out.split_off(n - ACTIVITY_LINES)
-    } else {
-        out
-    }
+    if n > ACTIVITY_LINES { out = out.split_off(n - ACTIVITY_LINES); }
+    (out, pending.pop().map(|(_, tool)| tool))
 }
 
 /// Cache of all agents observed this run, in last-seen-snapshot order.
@@ -452,9 +496,11 @@ impl AgentsView {
             if let Some(info) = self.agents.iter_mut().find(|a| a.id == entry.id) {
                 let state_changed = info.last_state_for_reread != entry.state;
                 info.state = entry.state;
-                if let Some(model) = entry.route.short_model() { info.model = Some(sanitize(model)); }
-                if info.pid != entry.pid {
+                info.model = display_model(entry);
+                if info.pid != entry.pid || info.transcript_start != entry.transcript_start {
                     info.pid = entry.pid;
+                    info.transcript_start = entry.transcript_start;
+                    info.pending_tool = None;
                     info.steps_done = 0;
                     info.planned = 0;
                     info.ease_from = 0.0;
@@ -468,7 +514,9 @@ impl AgentsView {
                     info.last_state_for_reread = entry.state;
                     info.reread_brief_and_report();
                 }
-                if entry.state == AgentState::Running {
+                if entry.state != AgentState::Running {
+                    info.pending_tool = None;
+                } else {
                     let stale = match info.last_activity_read {
                         None => true,
                         Some(t) => now.duration_since(t).as_secs() >= TRANSCRIPT_THROTTLE_SECS,
@@ -554,15 +602,15 @@ pub fn strip_height(view: &AgentsView, term_rows: u16, _expanded: bool) -> u16 {
     1 + (view.len().min(3) as u16)
 }
 
-/// Rows the strip wants when it has room to breathe: a blank row above
-/// the `main` row and above every agent row. The TUI grows its dock by
-/// the difference to [`strip_height`] when the terminal is tall enough.
-pub fn spaced_strip_height(view: &AgentsView) -> u16 {
-    if view.is_empty() {
-        return 0;
-    }
-    2 + 2 * collapsed_rows(view).len() as u16
+/// Only a small roster gets a second row per running worker. This fits
+/// into the old spacing budget without adding rows for queued/finished workers.
+pub fn detailed_strip_height(view: &AgentsView) -> u16 {
+    let compact = strip_height(view, DETAIL_TERM_ROWS, false);
+    if view.len() > 3 { return compact; }
+    compact + view.agents.iter().filter(|a| a.state == AgentState::Running).count() as u16
 }
+
+pub const DETAIL_TERM_ROWS: u16 = 24;
 
 /// Rendering options independent of the cached data itself.
 #[derive(Debug, Clone)]
@@ -607,15 +655,10 @@ fn display_name(info: &AgentInfo) -> String {
     }
 }
 
-/// What the agent is doing right now: its latest tool call while
-/// running, otherwise a word for its state.
+/// Live status, not the historical activity log.
 fn status_text(info: &AgentInfo) -> String {
     match info.state {
-        AgentState::Running => info
-            .activity
-            .last()
-            .cloned()
-            .unwrap_or_else(|| "starting…".to_string()),
+        AgentState::Running => info.pending_tool.as_ref().map_or_else(|| "working…".into(), |tool| tool.label.clone()),
         AgentState::Queued => "queued".to_string(),
         other => info.outcome.clone().unwrap_or_else(|| other.as_str().to_string()),
     }
@@ -646,11 +689,10 @@ fn agent_line(info: &AgentInfo, name_w: usize, width: usize, now: Instant) -> St
     let name = truncate_to_width(&display_name(info), name_w);
     let name_pad = " ".repeat(name_w.saturating_sub(display_width(&name)));
     let who = info.codename.as_deref().map(|c| format!("{c} ({}) ", info.id)).unwrap_or_default();
-    let model = info.model.as_ref().map(|m| format!(" {}", truncate_to_width(m, 20))).unwrap_or_default();
     let left = if width < 40 {
-        format!("{WORKER_GLYPH} {who}{name}{model}")
+        format!("{WORKER_GLYPH} {who}{name}")
     } else {
-        format!("{WORKER_GLYPH} {who}{name}{name_pad}{model}  {}", status_text(info))
+        format!("{WORKER_GLYPH} {who}{name}{name_pad}  {}", info.activity.last().cloned().unwrap_or_else(|| status_text(info)))
     };
     let total = info.total_steps();
     let meter = if total == 0 || width < 24 {
@@ -703,7 +745,11 @@ pub fn expanded_detail_lines(view: &AgentsView, width: usize, now: Instant) -> V
     let name_w = name_column_width(view.agents.iter());
     let mut out = Vec::new();
     for info in ordered_agents(view) {
-        out.push(agent_line(info, name_w, width, now));
+        out.push(if info.model.is_some() {
+            agent_row(info, name_w, width, now, 0).to_string()
+        } else {
+            agent_line(info, name_w, width, now)
+        });
         for (index, step) in info.steps.iter().enumerate() {
             let mark = if index < info.steps_done { "✓" } else { "○" };
             out.push(truncate_to_width(&format!("  {mark} {}. {}", index + 1, sanitize(step)), width));
@@ -750,7 +796,12 @@ fn spinner_color(phase: usize) -> Color {
 
 /// One worker row, with its elapsed time beside the name and id. The
 /// task and progress fields are secondary when the terminal is narrow.
-fn agent_row<'a>(info: &AgentInfo, name_w: usize, width: usize, now: Instant, index: usize) -> ratatui::text::Line<'a> {
+fn agent_row(info: &AgentInfo, name_w: usize, width: usize, now: Instant, index: usize) -> ratatui::text::Line<'static> {
+    worker_row(info, name_w, width, now, index, false).0
+}
+
+/// Return the rendered row and the display column where its name or ID starts.
+fn worker_row(info: &AgentInfo, name_w: usize, width: usize, now: Instant, index: usize, identity_only: bool) -> (ratatui::text::Line<'static>, usize) {
     use ratatui::style::Modifier;
     use ratatui::text::Span;
     let ms = now.saturating_duration_since(info.started).as_millis();
@@ -770,7 +821,7 @@ fn agent_row<'a>(info: &AgentInfo, name_w: usize, width: usize, now: Instant, in
     let elapsed = format_elapsed(elapsed_secs_for(info, now));
     let mut spans = Vec::new();
     let mut room = width;
-    let mut push = |span: Span<'a>| {
+    let mut push = |span: Span<'static>| {
         let size = display_width(&span.content);
         if size <= room && size > 0 {
             room -= size;
@@ -778,33 +829,51 @@ fn agent_row<'a>(info: &AgentInfo, name_w: usize, width: usize, now: Instant, in
         }
         room
     };
-    // Reserve the id and clock before sizing the optional codename.
-    // At extreme widths drop the decorative padding and state glyph first.
-    let core_w = display_width(&info.id) + 3 + display_width(&elapsed);
-    let head_w = display_width(glyph) + 2;
-    if width >= core_w + head_w {
-        push(Span::raw(" "));
-        push(Span::styled(glyph, glyph_style));
-        push(Span::raw(" "));
-    }
-    let who_w = width.saturating_sub(core_w + head_w + 1).min(14);
-    let who = info.codename.as_deref().map(|name| truncate_to_width(name, who_w)).unwrap_or_default();
     let who_style = Style::default().fg(name_color(index)).add_modifier(Modifier::BOLD);
-    if !who.is_empty() {
-        push(Span::styled(who, who_style));
+    let id_w = display_width(&info.id);
+    let glyph_w = display_width(glyph);
+    if width < id_w + glyph_w + 1 {
+        push(Span::styled(clip_label(&info.id, width), who_style));
+        return (ratatui::text::Line::from(spans), 0);
+    }
+    // Keep a recognizable codename prefix as well as the actual worker id.
+    let mut spare = width - id_w - glyph_w - 1;
+    if spare >= 2 {
         push(Span::raw(" "));
+        spare -= 1;
     }
-    if width < core_w {
-        // Not even the bare identity and clock fit together.
-        push(Span::styled(truncate_to_width(&format!("{} {elapsed}", info.id), width), who_style));
-        return ratatui::text::Line::from(spans);
+    push(Span::styled(glyph, glyph_style));
+    let content_col = width - push(Span::raw(" "));
+    let who = info.codename.as_deref().unwrap_or_default();
+    let who_w = display_width(who).min(14);
+    let model = info.model.as_deref().unwrap_or_default();
+    let model_w = display_width(model);
+    let clock = format!(" · {elapsed}");
+    let clock_w = display_width(&clock);
+    let model_min = if model_w > 0 { model_w.min(10) + 2 } else { 0 };
+    // In the detailed layout keep the worker clock even when the model must
+    // be clipped; the clock on the second row is for the pending tool only.
+    let reserved = if identity_only && spare >= clock_w { clock_w + model_min }
+        else if model_min > 0 { model_min } else { clock_w };
+    let who_room = who_w.min(spare.saturating_sub(reserved + 1));
+    let who_room = if who_room < 3 && who_room < who_w { 0 } else { who_room };
+    if who_room > 0 {
+        push(Span::styled(clip_label(who, who_room), who_style));
+        push(Span::raw(" "));
+        spare -= who_room + 1;
     }
-    push(Span::styled(info.id.clone(), if info.codename.is_some() && who_w > 0 { dim } else { who_style }));
-    let mut room = push(Span::styled(format!(" · {elapsed}"), Style::default().fg(Color::Gray)));
-    if let Some(model) = &info.model {
-        if room > 3 {
-            room = push(Span::styled(format!("  {}", truncate_to_width(model, room.saturating_sub(2).min(20))), dim));
-        }
+    push(Span::styled(info.id.clone(), if who_room > 0 { dim } else { who_style }));
+    let clock_budget = if identity_only { clock_w } else { clock_w + if model_w > 0 { model_w + 2 } else { 0 } };
+    if spare >= clock_budget {
+        push(Span::styled(clock, Style::default().fg(Color::Gray)));
+        spare -= clock_w;
+    }
+    let mut room = spare;
+    if model_w > 0 && room > 2 {
+        room = push(Span::styled(
+            format!("  {}", clip_label(model, room - 2)),
+            Style::default().fg(Color::LightBlue),
+        ));
     }
     if !info.description.trim().is_empty() && room > 2 {
         let label_w = name_w.min(room - 2);
@@ -812,6 +881,7 @@ fn agent_row<'a>(info: &AgentInfo, name_w: usize, width: usize, now: Instant, in
         let pad = " ".repeat(label_w.saturating_sub(display_width(&label)));
         room = push(Span::styled(format!("  {label}{pad}"), Style::default().fg(Color::White)));
     }
+    if identity_only { return (ratatui::text::Line::from(spans), content_col); }
     if info.state.is_terminal() {
         let outcome = info.outcome.as_deref().unwrap_or_else(|| info.state.as_str());
         let colour = match info.state {
@@ -823,7 +893,7 @@ fn agent_row<'a>(info: &AgentInfo, name_w: usize, width: usize, now: Instant, in
         if room > 2 {
             push(Span::styled(format!("  {}", truncate_to_width(outcome, room - 2)), Style::default().fg(colour)));
         }
-        return ratatui::text::Line::from(spans);
+        return (ratatui::text::Line::from(spans), content_col);
     }
     let total = info.total_steps();
     let count = match (info.state, total) {
@@ -853,22 +923,63 @@ fn agent_row<'a>(info: &AgentInfo, name_w: usize, width: usize, now: Instant, in
     if width >= 40 && info.state != AgentState::Queued && room >= 8 {
         push(Span::styled(format!("  {}", truncate_to_width(&status_text(info), room - 2)), Style::default().fg(Color::Gray)));
     }
-    ratatui::text::Line::from(spans)
+    (ratatui::text::Line::from(spans), content_col)
+}
+
+fn running_detail(info: &AgentInfo, width: usize, content_col: usize, now: Instant) -> ratatui::text::Line<'static> {
+    use ratatui::text::{Line, Span};
+    use ratatui::style::Modifier;
+    let mut room = width;
+    let mut spans = Vec::new();
+    let mut push = |span: Span<'static>| {
+        let w = display_width(&span.content);
+        if w <= room {
+            room -= w;
+            spans.push(span);
+        }
+        room
+    };
+    let total = info.total_steps();
+    let count = if total == 0 { "plan…".into() } else { format!("{}/{total}", info.steps_done.min(total)) };
+    let count_w = display_width(&count);
+    if width.saturating_sub(content_col) < count_w { return Line::default(); }
+    if content_col > 0 { push(Span::raw(" ".repeat(content_col))); }
+    let dim = Style::default().fg(Color::DarkGray);
+    if width >= content_col + BAR_W + 3 + count_w + 12 {
+        let phase = now.saturating_duration_since(info.started).as_millis();
+        push(Span::styled("▕", dim));
+        for (sym, st) in crate::mode::compact_bar::bar_cells(BAR_W, info.shown_fraction(now), false, phase) {
+            push(Span::styled(sym, st));
+        }
+        push(Span::styled("▏ ", dim));
+    }
+    let remaining = push(Span::styled(count, Style::default().fg(Color::White).add_modifier(Modifier::BOLD)));
+    if remaining >= 5 {
+        push(Span::raw("  "));
+        let activity = status_text(info);
+        let clock = info.pending_tool.as_ref().and_then(|t| t.started)
+            .map(|t| format!(" · {}s", now.saturating_duration_since(t).as_secs())).unwrap_or_default();
+        let remaining = remaining - 2;
+        let clock_w = display_width(&clock);
+        let show_clock = remaining >= clock_w + 5;
+        let activity = clip_label(&activity, remaining - if show_clock { clock_w } else { 0 });
+        push(Span::styled(activity, Style::default().fg(Color::Gray)));
+        if show_clock { push(Span::styled(clock, dim)); }
+    }
+    Line::from(spans)
 }
 
 /// Pure draw function: writes the `● agents` row and one row per agent
-/// into `buf` at `area`. Reads only in-memory cached data from `view`;
-/// never touches the filesystem (UI-04). Calling twice with the same
-/// `view`/`opts` yields an identical buffer. When `area` is as tall as
-/// [`spaced_strip_height`], every row gets a blank row above it.
+/// into `buf` at `area`. Reads only in-memory cached data from `view`.
+/// With sufficient room, a running worker also gets a detail row.
 pub fn draw_agents_strip(buf: &mut Buffer, area: Rect, view: &AgentsView, opts: &StripOpts) {
     if view.is_empty() || area.height == 0 || area.width == 0 {
         return;
     }
     let width = area.width as usize;
-    let spaced = opts.term_rows >= 15 && area.height >= spaced_strip_height(view);
-    let step: u16 = if spaced { 2 } else { 1 };
-    let top = area.y + u16::from(spaced);
+    let detailed = opts.term_rows >= DETAIL_TERM_ROWS && view.len() <= 3
+        && area.height >= detailed_strip_height(view);
+    let top = area.y;
 
     let (main, hint) = main_line(view, opts);
     let main = truncate_to_width(&main, width);
@@ -894,20 +1005,28 @@ pub fn draw_agents_strip(buf: &mut Buffer, area: Rect, view: &AgentsView, opts: 
         StripRow::More { .. } => None,
     });
     let name_w = name_column_width(drawn());
+    let mut y = top + 1;
     for (i, row) in rows.iter().enumerate() {
-        let y = top + step * (i as u16 + 1);
         if y >= area.y + area.height {
             break;
         }
         match row {
             StripRow::Agent(info) => {
-                buf.set_line(area.x, y, &agent_row(info, name_w, width, opts.now, i), area.width);
+                if detailed && info.state == AgentState::Running {
+                    let (line, content_col) = worker_row(info, name_w, width, opts.now, i, true);
+                    buf.set_line(area.x, y, &line, area.width);
+                    y += 1;
+                    buf.set_line(area.x, y, &running_detail(info, width, content_col, opts.now), area.width);
+                } else {
+                    buf.set_line(area.x, y, &agent_row(info, name_w, width, opts.now, i), area.width);
+                }
             }
             StripRow::More { count, running } => {
                 let text = truncate_to_width(&format!(" {WORKER_GLYPH} +{count} more ({running} running)"), width);
                 buf.set_string(area.x, y, &text, Style::default().fg(Color::DarkGray));
             }
         }
+        y += 1;
     }
 }
 
@@ -919,11 +1038,56 @@ mod tests {
 
     fn entry(id: &str, state: AgentState, started: Instant, dir: PathBuf) -> AgentEntry {
         AgentEntry { route: Default::default(),
-            id: id.to_string(), pid: None, state, started, finished: None, dir }
+            id: id.to_string(), pid: None, transcript_start: None, state, started, finished: None, dir }
     }
 
     fn tmp_dir() -> tempfile::TempDir {
         tempfile::tempdir().unwrap()
+    }
+
+    #[test]
+    fn worker_strip_shows_actual_model_and_updates_after_failover() {
+        let now = Instant::now();
+        let dir = tmp_dir();
+        std::fs::write(dir.path().join("brief.md"),
+            "---\nid: a1\nname: Fourier\nlabel: a verbose task description that is optional\nmodel: stale-brief-model\n---\n").unwrap();
+        let mut worker = entry("a1", AgentState::Running, now, dir.path().to_path_buf());
+        let mut view = AgentsView::new();
+        let draw = |view: &AgentsView, w| {
+            let area = Rect::new(0, 0, w, 2);
+            let mut buf = Buffer::empty(area);
+            draw_agents_strip(&mut buf, area, view, &StripOpts {
+                expanded: false, term_rows: 40, toggle_key_label: "Ctrl+G".into(), now, watch: None,
+            });
+            strip_text(&buf).pop().unwrap()
+        };
+        view.refresh(&[worker.clone()], now);
+        assert!(view.agents()[0].model.is_none());
+        assert!(!draw(&view, 80).contains("stale-brief-model"));
+
+        worker.route.model = Some("gateway/claude-opus-5-5".into());
+        view.refresh(&[worker.clone()], now);
+        let wide = draw(&view, 80);
+        assert!(wide.contains("Fourier a1 · 0s  claude-opus-5-5  a verbose"), "{wide}");
+        let narrow = draw(&view, 30);
+        assert!(narrow.contains("Fourier a1  claude-opus-5-5"), "{narrow}");
+        assert!(!narrow.contains("verbose"), "{narrow}");
+        let tiny = agent_row(&view.agents()[0], 24, 20, now, 0).to_string();
+        assert!(tiny.contains("a1  claude-o") && tiny.ends_with('…'), "{tiny}");
+
+        worker.route.model = Some("gateway/軽量モデル-2026".into());
+        worker.route.source = Some("fallback".into());
+        view.refresh(&[worker.clone()], now);
+        let switched = draw(&view, 50);
+        assert!(switched.replace(' ', "").contains("軽量モデル-2026") && !switched.contains("claude"), "{switched}");
+        assert!(expanded_detail_lines(&view, 40, now)[0].contains("軽量モデル-2026"));
+        for width in 0..80 {
+            let line = agent_row(&view.agents()[0], 24, width, now, 0);
+            assert!(line.width() <= width, "{width}: {line}");
+        }
+        worker.route = Default::default();
+        view.refresh(&[worker], now);
+        assert!(view.agents()[0].model.is_none());
     }
 
     /// A running agent's progress shows on its row: from the brief's
@@ -952,10 +1116,9 @@ mod tests {
         (a.y..a.y + a.height).map(|y| (a.x..a.x + a.width).map(|x| buf[(x, y)].symbol()).collect()).collect()
     }
 
-    /// With room, every row gets a blank row above it; the running row
-    /// animates (spinner, bar) and the bar glides to a new step.
+    /// With room the running worker gets an identity row and animated details.
     #[test]
-    fn spaced_strip_breathes_and_animates() {
+    fn detailed_strip_animates_and_keeps_the_compact_fallback() {
         let t0 = Instant::now();
         let d = tmp_dir();
         std::fs::write(d.path().join("brief.md"), "---\nid: a1\nlabel: list_calls\nname: Curie\n---\n\n# Brief\n\n## Task\n\n1. read\n2. fix\n3. test\n4. report\n\n## Role\n\n(default)\n").unwrap();
@@ -964,19 +1127,19 @@ mod tests {
         std::fs::write(crate::agent::steps::progress_path(d.path(), 777), "1/4").unwrap();
         let mut view = AgentsView::new();
         view.refresh(&[e.clone()], t0);
-        assert_eq!(spaced_strip_height(&view), 4);
+        assert_eq!(detailed_strip_height(&view), 3);
         let draw = |now: Instant| {
-            let area = Rect::new(0, 0, 100, 4);
+            let area = Rect::new(0, 0, 100, 3);
             let mut buf = Buffer::empty(area);
             let opts = StripOpts { expanded: false, term_rows: 40, toggle_key_label: "Ctrl+G".into(), now, watch: None };
             draw_agents_strip(&mut buf, area, &view, &opts);
             strip_text(&buf)
         };
         let rows = draw(t0);
-        assert!(rows[0].trim().is_empty() && rows[2].trim().is_empty(), "{rows:#?}");
-        assert!(rows[1].starts_with("● agents"), "{rows:#?}");
-        assert!(rows[3].contains("Curie a1 · 0s  list_calls") && rows[3].contains("▕") && rows[3].contains("1/4"), "the name, the id, then the task: {rows:#?}");
-        assert_ne!(draw(t0 + std::time::Duration::from_millis(400))[3], rows[3], "the row animates");
+        assert!(rows[0].starts_with("● agents"), "{rows:#?}");
+        assert!(rows[1].contains("Curie a1 · 0s  list_calls"), "{rows:#?}");
+        assert!(rows[2].contains("▕") && rows[2].contains("1/4"), "{rows:#?}");
+        assert_ne!(draw(t0 + Duration::from_millis(400))[1], rows[1], "the row animates");
 
         // The next step glides in rather than jumping.
         std::fs::write(crate::agent::steps::progress_path(d.path(), 777), "3/4").unwrap();
@@ -994,6 +1157,64 @@ mod tests {
         draw_agents_strip(&mut buf, area, &view, &opts);
         let rows = strip_text(&buf);
         assert!(rows[0].starts_with("● agents") && rows[1].contains("list_calls"), "{rows:#?}");
+    }
+
+    #[test]
+    fn running_detail_tracks_current_attempt_and_matching_results() {
+        use serde_json::json;
+        let now = Instant::now();
+        let dir = tmp_dir();
+        let transcript = dir.path().join("transcript.jsonl");
+        std::fs::write(dir.path().join("brief.md"), "---\nname: Curie\nlabel: 验证 build\n---\n").unwrap();
+        let call = |id, command, timestamp| json!({"type":"tool_call", "id":id,
+            "tool_name":"bash", "timestamp":timestamp, "arguments":{"command":command}});
+        let old = format!("{}\n", call("old", "stale-command", "bad"));
+        std::fs::write(&transcript, &old).unwrap();
+        let mut e = entry("a1", AgentState::Running, now - Duration::from_secs(90), dir.path().to_path_buf());
+        e.transcript_start = Some(old.len() as u64);
+        e.route.model = Some("gpt-5.6".into());
+        let mut f = std::fs::OpenOptions::new().append(true).open(&transcript).unwrap();
+        let stamp = (chrono::Utc::now() - chrono::Duration::seconds(7)).to_rfc3339();
+        writeln!(f, "{}", call("active", "cargo test --token private", &stamp)).unwrap();
+        writeln!(f, "{}", call("parallel", "other", "bad")).unwrap();
+        writeln!(f, "{}", json!({"type":"tool_result", "tool_call_id":"parallel"})).unwrap();
+        let mut view = AgentsView::new();
+        view.refresh(&[e.clone()], now);
+        let draw = |view: &AgentsView, term_rows, w, h, now| {
+            let area = Rect::new(0, 0, w, h);
+            let mut buf = Buffer::empty(area);
+            draw_agents_strip(&mut buf, area, view, &StripOpts {
+                expanded: false, term_rows, toggle_key_label: "Ctrl+G".into(), now, watch: None,
+            });
+            strip_text(&buf)
+        };
+        let wide = draw(&view, 40, 80, 3, now);
+        assert!(wide[1].contains("Curie a1 · 1m30s  gpt-5.6") && wide[1].contains("验") && wide[1].contains("证") && wide[1].contains("build"), "{wide:?}");
+        assert!(wide[2].contains("▕") && wide[2].contains("bash · cargo · "), "{wide:?}");
+        let clock = wide[2].split("bash · cargo · ").nth(1).unwrap().trim();
+        assert!(matches!(clock, "7s" | "8s"), "not the 90s worker lifetime: {wide:?}");
+        assert!(!wide.join("\n").contains("private"));
+        assert!(draw(&view, 23, 80, 3, now)[2].trim().is_empty());
+        for width in 1..80 {
+            let (identity, col) = worker_row(&view.agents()[0], 24, width, now, 0, true);
+            assert!(identity.width() <= width);
+            assert!(running_detail(&view.agents()[0], width, col, now).width() <= width);
+        }
+
+        writeln!(f, "{}", json!({"type":"tool_result", "tool_call_id":"active"})).unwrap();
+        let later = now + Duration::from_secs(2);
+        view.refresh(&[e.clone()], later);
+        let rows = draw(&view, 40, 80, 3, later);
+        assert!(rows[2].contains("working…") && !rows[2].contains("bash"), "{rows:?}");
+
+        writeln!(f, "{}", call("untimed", "curl private", "bad")).unwrap();
+        let later = later + Duration::from_secs(2);
+        view.refresh(&[e.clone()], later);
+        assert!(draw(&view, 40, 80, 3, later)[2].trim_end().ends_with("bash · curl"));
+        e.state = AgentState::Completed;
+        view.refresh(&[e], later);
+        assert!(view.agents()[0].pending_tool.is_none());
+        assert_eq!(detailed_strip_height(&view), 2);
     }
 
     /// The bug seen in use: an agent hit its turn limit and simply
@@ -1040,9 +1261,9 @@ mod tests {
         let opts = StripOpts { expanded: false, term_rows: 40, toggle_key_label: "Ctrl+G".into(), now: t1, watch: None };
         draw_agents_strip(&mut buf, area, &view, &opts);
         let rows = strip_text(&buf);
-        assert!(rows[1].contains("none working · 1 just ended"), "{rows:#?}");
-        assert!(rows[3].contains("⏱ Fourier a1") && rows[3].contains("stopped: hit the turn limit · /agents continue a1"), "{rows:#?}");
-        assert!(!rows[3].contains('▕'), "no progress bar once ended: {rows:#?}");
+        assert!(rows[0].contains("none working · 1 just ended"), "{rows:#?}");
+        assert!(rows[1].contains("⏱ Fourier a1") && rows[1].contains("stopped: hit the turn limit · /agents continue a1"), "{rows:#?}");
+        assert!(!rows[1].contains('▕'), "no progress bar once ended: {rows:#?}");
     }
 
     #[test]
@@ -1205,6 +1426,52 @@ mod tests {
     /// Measuring the whole view padded the column to the width of a
     /// name nobody can see, and the gap jumped whenever a HIDDEN agent
     /// started or finished.
+    #[test]
+    fn detailed_strip_aligns_to_the_rendered_identity_column_at_each_width() {
+        let now = Instant::now();
+        let d = tmp_dir();
+        let mut info = AgentInfo::new(&entry("a1", AgentState::Running, now - Duration::from_secs(117), d.path().to_path_buf()), now);
+        info.description = "核对进度".into();
+        info.model = Some("a-longer-model-name-than-fits-in-the-narrow-strip".into());
+        info.planned = 4;
+        info.steps_done = 1;
+        let opts = StripOpts { expanded: false, term_rows: 40, toggle_key_label: "Ctrl+G".into(), now, watch: None };
+        for codename in [Some("伽利略".into()), None] {
+            info.codename = codename;
+            let view = AgentsView { agents: vec![info.clone()] };
+            let draw = |width| {
+                let area = Rect::new(5, 2, width, 3);
+                let mut buf = Buffer::empty(area);
+                draw_agents_strip(&mut buf, area, &view, &opts);
+                buf
+            };
+            let first_col = |buf: &Buffer, y, symbol: &str| {
+                (buf.area.x..buf.area.x + buf.area.width).find(|&x| buf[(x, y)].symbol() == symbol)
+            };
+            let buf = draw(80);
+            let name = if info.codename.is_some() { "伽" } else { "a" };
+            assert_eq!(first_col(&buf, 3, name), Some(8));
+            assert_eq!(first_col(&buf, 4, "▕"), first_col(&buf, 3, name));
+            assert!(strip_text(&buf)[1].contains("a1 · 1m57s"));
+
+            let buf = draw(24);
+            let rows = strip_text(&buf);
+            assert!(rows[1].contains("a1 · 1m57s"), "{rows:?}");
+            assert!(rows[1].contains("a-longer"), "{rows:?}");
+            assert_eq!(first_col(&buf, 4, "▕"), None);
+            assert_eq!(first_col(&buf, 4, "/"), Some(9));
+
+            // No leading space at width 5, then no glyph at width 3.
+            let buf = draw(5);
+            assert_eq!(first_col(&buf, 3, "a"), Some(7));
+            assert_eq!(first_col(&buf, 4, "1"), Some(7));
+            let buf = draw(3);
+            assert_eq!(first_col(&buf, 3, "a"), Some(5));
+            assert_eq!(first_col(&buf, 4, "1"), Some(5));
+            assert!(strip_text(&draw(2))[2].trim().is_empty());
+        }
+    }
+
     #[test]
     fn name_column_ignores_agents_that_are_not_drawn() {
         let now = Instant::now();

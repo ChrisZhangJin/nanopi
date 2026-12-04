@@ -56,10 +56,7 @@ impl From<TrustLevelSer> for TrustLevel {
 }
 
 pub fn settings_path() -> Option<PathBuf> {
-    let base = std::env::var_os("NANOPI_HOME")
-        .map(PathBuf::from)
-        .or_else(|| dirs::home_dir().map(|h| h.join(".nanopi")))?;
-    Some(base.join("settings.toml"))
+    crate::paths::global_settings_path()
 }
 
 pub fn load() -> SettingsFile {

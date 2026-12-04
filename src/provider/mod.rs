@@ -1,7 +1,10 @@
 //! LLM provider adapters — OpenAI-compatible + Anthropic-native.
 
 pub mod anthropic;
+pub(crate) mod health;
+pub(crate) mod latency;
 pub mod openai;
+pub(crate) mod probe;
 pub mod retry;
 pub mod sse;
 pub mod think_tags;
@@ -15,7 +18,10 @@ pub enum ErrorKind {
     RateLimit,
     Server,
     Auth,
+    Billing,
+    Connect,
     Network,
+    ModelUnavailable,
     #[serde(other)]
     Other,
 }
@@ -25,14 +31,19 @@ impl ErrorKind {
     /// adapter-owned prefix, never text from an HTTP error response body.
     pub(crate) fn classify(error: &str) -> Self {
         for prefix in ["provider returned status ", "HTTP "] {
-            if let Some(status) = error.strip_prefix(prefix).and_then(|s| s.split_once(':')) {
-                return match status.0.parse::<u16>() {
+            if let Some((status, body)) = error.strip_prefix(prefix).and_then(|s| s.split_once(':')) {
+                return match status.parse::<u16>() {
+                    Ok(402) => Self::Billing,
+                    Ok(400 | 403 | 404 | 503) if body.starts_with(" [model unavailable]") => Self::ModelUnavailable,
                     Ok(429) => Self::RateLimit,
                     Ok(401 | 403) => Self::Auth,
                     Ok(500..=599) => Self::Server,
                     _ => Self::Other,
                 };
             }
+        }
+        if error.starts_with("provider connection failed: ") {
+            return Self::Connect;
         }
         if error.starts_with("provider transport failed: ")
             || error.starts_with("the response stream was closed after ")
@@ -41,6 +52,27 @@ impl ErrorKind {
         } else {
             Self::Other
         }
+    }
+}
+
+// Do not treat a generic 404 (wrong route) or arbitrary prose as evidence
+// that a model is down. Check only known structured provider error codes.
+pub(super) fn explicit_model_error(body: &str) -> bool {
+    let Ok(body) = serde_json::from_str::<serde_json::Value>(body.trim()) else { return false };
+    let error = &body["error"];
+    ["code", "type"].into_iter().any(|key| matches!(error[key].as_str(),
+        Some("model_not_found" | "model_unavailable" | "model_not_available")))
+}
+
+fn http_diagnostic(status: u16, raw: &str, redacted: &str) -> String {
+    let text = retry::flatten_error_body(redacted, 300);
+    if matches!(status, 400 | 403 | 404 | 503) && explicit_model_error(raw) {
+        format!("[model unavailable] {text}")
+    } else if text.starts_with("[model unavailable]") {
+        // This marker belongs to the adapter, not the provider response.
+        format!("response: {text}")
+    } else {
+        text
     }
 }
 
@@ -164,6 +196,20 @@ pub(crate) fn redact_diagnostic(text: &str, key: &str, base_url: &str) -> String
         .fold(text.to_owned(), |text, secret| text.replace(secret, "[redacted]"))
 }
 
+/// A reqwest error plus its `source()` chain ("error sending request:
+/// client error (Connect): tcp connect error: Connection refused"), so a
+/// failed request says why. Redacted like `redact_diagnostic`.
+pub(crate) fn request_error_detail(e: &reqwest::Error, key: &str, base_url: &str) -> String {
+    let mut parts = vec![e.to_string()];
+    let mut source = std::error::Error::source(e);
+    while let Some(cause) = source {
+        let text = cause.to_string();
+        if !parts.last().is_some_and(|last| last.contains(&text)) { parts.push(text); }
+        source = cause.source();
+    }
+    redact_diagnostic(&parts.join(": "), key, base_url)
+}
+
 /// A Dream worker must not follow redirects to a different endpoint.
 pub(crate) fn build_pinned(
     kind: ApiKind,
@@ -218,6 +264,11 @@ mod tests {
 
     #[test]
     fn error_kind_uses_adapter_status_not_response_text() {
+        assert_eq!(ErrorKind::classify("HTTP 402: private"), ErrorKind::Billing);
+        assert!(explicit_model_error(r#"{"error":{"code":"model_not_found"}}"#));
+        assert_eq!(ErrorKind::classify("HTTP 404: [model unavailable]"), ErrorKind::ModelUnavailable);
+        assert_eq!(ErrorKind::classify("HTTP 404: model_not_found"), ErrorKind::Other);
+        assert_eq!(ErrorKind::classify("provider connection failed: DNS"), ErrorKind::Connect);
         assert_eq!(ErrorKind::classify("provider returned status 429: slow"), ErrorKind::RateLimit);
         assert_eq!(ErrorKind::classify("HTTP 503: unavailable"), ErrorKind::Server);
         assert_eq!(ErrorKind::classify("HTTP 403: forbidden"), ErrorKind::Auth);

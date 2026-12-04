@@ -197,9 +197,30 @@ nanopi --fork <id>
 | `--system-prompt <文本\|路径>` | — | 替换内置 system prompt |
 | `--append-system-prompt <文本\|路径>` | — | 追加到 system prompt 末尾（可重复） |
 
+## 全局数据目录（`/base`）
+
+在 TUI 中，`/base` 显示当前的全局数据目录。输入 `/base migrate ~/NanoPi Data`，
+再按 **y** 确认（Enter 或 Esc 取消）。填写的是目标目录本身，不会再附加 `.nanopi`。
+路径可以包含空格，外层引号可省略。相对路径以当前项目目录为起点，`~/` 表示用户家目录，
+而不是重定向后的全局数据目录。
+
+请先关闭其他 NanoPi 客户端，停止后台 worker 和定时 Dream 任务。确认后，NanoPi 会在
+退出时移动整个全局目录（会话、配置、模型、MCP 等），重启后使用新位置。成功后旧目录
+不再保留，不会创建备份，也不会迁移项目自己的 `.nanopi`。目标不能已存在，其父目录
+必须存在且与源位于同一文件系统。迁移需要支持原子、不覆盖重命名的 Linux、Android
+或 macOS 文件系统。目录中的链接按原样移动；请检查仍指向旧目录的链接和绝对路径，
+并重新安装固定到旧路径的 Dream 定时任务。
+
+启动时按顺序使用第一个非空的环境变量：`NANOPI_BASE`、旧版 `NANOPI_HOME`。
+两者都未设置时，读取用户家目录中的私有定位文件 `~/.nanopi-base`；没有定位文件则使用
+`~/.nanopi`。有环境变量覆盖时禁止迁移，请取消两个变量并重启，再迁移默认或已保存的
+目录。若在目录移动后、定位文件更新前被中断，私有文件 `~/.nanopi-base-*.pending`
+会记录目标路径；确认数据已在那里后，可设置 `NANOPI_BASE` 指向该路径以恢复访问。
+此命令与旧版配置迁移命令 `nanopi migrate` 无关。
+
 ## 会话文件（`/sessions`）
 
-每个会话是 `~/.nanopi/sessions/`（或 `$NANOPI_HOME/sessions/`）下的一个 JSONL
+每个会话是当前全局数据目录 `sessions/` 子目录下的一个 JSONL
 文件。文件只追加不改写：压缩只追加摘要，不会改写之前的内容。不带参数的 `nanopi`
 还会恢复当前目录的上一个会话，所以如果不清理，文件会无限增长。
 
@@ -242,15 +263,16 @@ nanopi 把**密钥在哪里能用**和**你怎么工作**分开管理：
 
 ```sh
 nanopi account add work          # 向导：URL、协议、密钥来源；会发一个很小的对话请求做探测
+nanopi account add               # 同上，但由向导询问账户 id（默认如 `deepseek`）
 nanopi account list              # 显示 vendor、主机、密钥来源、模型发现状态（从不显示密钥）
 nanopi account show work         # 查看协议、适配器、密钥来源和离线发现快照
 nanopi account edit work         # 交互修改或轮换密钥，不发网络探测
 nanopi models --refresh          # 拉取每个账号的模型列表
 nanopi migrate --dry-run         # 预览把旧 profile 导入为账号
-nanopi                           # 然后 /orchestrator on → 引导配置路由
+nanopi                           # 然后 /profile edit → 配置路由
 ```
 
-TUI 里对应的命令：`/account`、`/models`、`/model`（只改本次会话编排者的模型）、
+TUI 里对应的命令：`/account`、`/model`（只改本次会话编排者的模型；`/model refresh [账号]` 先重新拉取模型列表再打开选择器）、
 `/usage`（按账号和模型统计 worker token 用量和剩余预算）、`/agents`
 （`show`、`merge`、`resolve`、`stop`）。
 
@@ -288,81 +310,77 @@ TUI 里对应的命令：`/account`、`/models`、`/model`（只改本次会话�
 ```text
 ~/.nanopi/config.toml                 "default" profile
 ~/.nanopi/profiles/work/config.toml   profile "work"
-~/.nanopi/active_profile              /profile use 选中的 profile（不存在即 default）
+~/.nanopi/active_profile              /orchestrator use 选中的 profile（不存在即 default）
 ```
 
-`/profile list`、`/profile create <名字>`、`/profile use <名字>` 分别用于列出、创建和切换。
+`/profile list`、`/profile create <名字>`、`/orchestrator use <名字>` 分别用于列出、创建和切换。
+`/profile copy_as_new <源> <新名字>` 只复制已保存的配置（源名字支持 Tab 补全），
+不覆盖现有 profile、不切换，也不复制项目覆盖项或密钥文件。旧版 `api_key_file` 路径
+保持不变，相对路径仍以运行目录为基准；内联密钥仍保存在仅所有者可读写的新配置中。
+
+`/profile rename <旧名字> <新名字>`（别名 `mv`）会移动 profile 目录及其中的密钥文件，
+或把旧版单文件配置迁入新名字对应的私有目录。旧名字支持 Tab 补全。不能重命名 `default`
+或覆盖已有 profile；如果旧名字同时有目录配置和单文件配置，请先把被遮蔽的单文件移出
+`profiles/`。配置中指向被移动目录的 `api_key_file` 会更新，已保存的启动选项若指向旧名字
+也会更新。重命名当前 profile 前，须等回合、压缩以及排队或运行中的子代理全部结束。
+仍使用旧名字的其他会话需要重启或重新选择 profile。
+
 优先级从高到低：`--profile <名字>` → `NANOPI_PROFILE` → `~/.nanopi/active_profile` → `default`。
 项目的 `./.nanopi/config.toml` 仍会叠加在当前 profile 之上，但对账号和路由**只能收紧**：
 唯一允许的是 `[workers] pool`，它与全局模型池取交集，不能放宽；项目里出现
 `[accounts]`、`[orchestrator]`、`[budget]`、`[verify]`，或 `[workers]` 的其它键，都会报错。
 
-### 编排者向导与跨账号模型池
+### Profile 与跨账号模型池
 
-进入编排模式时如果还没配置路由，TUI 会引导你选择编排者模型和可选的跨账号 worker 模型池。
-在模型池这一步直接按 Enter，worker 就只用编排者自己的模型；选了其他模型则可以选择编排者按任务选择（默认）、固定路由或 judge 路由。
-向导使用缓存的模型列表（或内置模型表），
-保存到当前 profile，并备份原配置。按 Esc 不做任何修改。
+使用 `/profile create <名字>` 或 `/profile edit [名字]` 选择固定的编排者模型、可多选的
+worker 模型池、可选的 Triage（分流）模型和工作偏好。三种模型都可以跨账号选择，列表来自
+发现缓存或内置模型表。列表分页显示：`>`/`<` 翻页，`:N` 跳到第 N 页，模型再多也不会
+刷满回滚区；编号针对整个列表（不是当前页），同一个模型在任何页上编号不变。
+已有设置可按 Enter 保留；在 Workers 或 Triage 步骤输入 `none`
+即清空并继承 profile 保存的编排者模型。Esc 不保存。`/model refresh` 更新发现缓存，
+`/model` 只切换当前会话的对话模型，不改 profile 或其继承路由。
 
-| TUI 命令 | 用途 |
+`/orchestrator`（或 `/orchestrator use`）选择 profile；`/orchestrator on` 和 `off`
+启停编排模式。关闭时仍可切换 profile，切换不会开启编排模式。
+底栏在当前模型和用量旁显示当前 profile。交互滚动区会说明 worker 的选型和路由切换；
+`/orchestrator show` 离线显示完整路由。
+
+| 工作偏好 | Worker 选择方式 |
 |---|---|
-| `/orchestrator setup` | 重新打开向导。已配置的 profile 可用 Enter 保留当前选项；输入 `none` 清空池；Esc 不保存。保留的会话级 `/model` 选择不会被写入 profile。 |
-| `/orchestrator show` | 查看当前 profile、会话中的编排者模型、路由模式、judge、配置池、项目限制和运行时名单。区分不可用与离线或缓存未实时验证，不发网络请求。 |
-| `/orchestrator pool add <account/model 或 account/*>` | 将已配置账号的模型加入池；通配符只匹配有标注的对话模型。新增账号不会修改池。当前项目池完全排除该条目时，拒绝添加。 |
-| `/orchestrator pool rm <ref>` | 按原值删除一条池配置；若仍有匹配的通配条目，该模型可能继续可用。 |
-
-重新配置只改所选模型、池、路由方式和 judge。显式选择命名编排者模型会取消 `legacy_compat`，使该端点生效；已有 worker 默认值、override、fallback 及其他设置不变。池命令不切换路由模式，只影响后续派发；原先没有白名单时，首次添加会创建白名单。
-
-要启用 judge，在向导中选 **3（judge）**，再选已配置账号下的对话模型；也可在当前 profile 的 `[orchestrator]` 下填写 `routing = "judge"` 和 `judge_model = "account/model"`。Judge 会收到截短的 worker 任务简述，不必加入 worker 池。
+| High Quality | 内置名单中的 Frontier 模型优先，其他模型按完整 ID 排序。 |
+| Fast | 成功响应的平均完成耗时最短者优先；未测模型排在已测模型后，冷启动和平局按完整 ID 排序。 |
+| Auto | 有多个候选时，Triage 接收截短的任务简述和模型名单，发起一次无工具请求（5 秒超时）；失败时按默认模型和完整 ID 顺序回退。Triage 不必在 worker 池中。 |
 
 ```toml
 [orchestrator]
 model = "anthropic/claude-opus-4-7"
-routing = "orchestrator"              # fixed | orchestrator | judge
-# judge_model = "gateway/org/router"  # routing = "judge" 时使用
+preference = "auto"                 # high_quality | fast | auto
+triage_model = "gateway/org/router" # 不填或留空则继承编排者
 
 [workers]
-# default = "anthropic/claude-sonnet-4-5"  # 可选；不填则跟随编排者模型
-pool = ["anthropic/*", "gateway/org/coder"]
-fallback = ["anthropic/claude-sonnet-4-5", "gateway/org/coder"]
-
-[workers.overrides]
-verifier = "gateway/org/coder"
+pool = ["anthropic/claude-sonnet-4-5", "gateway/org/coder"]
 ```
 
-选择顺序：profile 里的 override（先看 agent 名，再看 role）→ agent 文件里的 `model:` →
-编排者（或 judge）的选择 → worker 默认模型。没设置 `workers.default` 时，省略 `model` 就用编排者当前的模型，
-包括用 `/model` 切换后的模型；即使池里没列出它，也可以用。其他模型仍须通过 profile 和项目两级模型池的检查。
-`account/*` 通配只包含有标注信息的模型；没有标注的模型需要写出精确的
-`account/model` 才会加入。worker 通过 `OPENAI_API_KEY` 拿到被选中账号的密钥，不会出现在命令行参数里；
-所有账号的 `key_env` 变量都会从 worker 环境中删掉。
+`/profile edit` 还可设置仅属于该 profile 的 `disabled_models` 禁用规则：`账号/模型`（模型 ID 可含 `/`）或 `账号/*`；输入 `none` 清空，当前发现列表中缺失的规则仍会保留。该规则先于 worker 固定项、override、Triage 选择和 fallback 检查。固定编排者或 Triage 被禁用/暂不可用时会明确拒绝，不会静默换模型；Auto 只在其余合格 worker 中降级。
 
-### 路由方式
+```toml
+disabled_models = ["office/*", "gateway/org/model"]
+```
 
-| `routing` | 谁决定 worker 的模型 |
-|---|---|
-| `orchestrator`（默认） | 编排者根据提示词里的模型表决定（`model` 是模型池 ID 的枚举，可附 `model_reason`）。 |
-| `fixed` | 不做选择：只看 override、agent 文件和 worker 默认模型，忽略显式 `model`。 |
-| `judge` | 由单独的路由模型 `[orchestrator] judge_model = "account/model"` 决定。 |
+对命名端点的真实请求会更新 `~/.nanopi/model-health.json`，主 TUI、worker 和 Triage 共享。文件仅保存范围、简短原因和到期时间：402、鉴权失败和连接失败冷却整个账号；结构化的模型不存在、429、5xx 和响应中断仅冷却该模型。刷新发现列表不会清除冷却，之后的成功请求才会清除。`/account status`、`/orchestrator show` 和 `/model` 会显示禁用或暂不可用状态。`/profile delete <名字>`（别名 `rm`）会在原地确认，默认选中 Cancel；`--yes` 跳过确认。
 
-`judge` 模式下，每次没有被 override 或 agent 文件固定模型的派发，都会向 `judge_model`
-发一次无工具的请求，内容是 brief 摘要、description、role 和模型表，要求它回答
-`{"model": "...", "reason": "..."}`。它的选择同样要经过模型池、能力（vision/tools）、
-预算和账号熔断的检查。judge 未配置、请求失败、超时（5 秒）、返回的不是合法 JSON，
-或选了不允许的模型时，会退回编排者建议的 `model`，再退回 `workers.default`，
-结果里会注明 `judge fallback: …`。**judge 出问题永远不会挡住派发。** 选择成功时
-`brief.md` 会记录 `route_source: judge` 和理由。judge 的账号不需要在 worker 模型池里，
-它消耗的 token 也不计入 `[budget]`。
+偏好只影响 worker；已有的 override 和 agent 文件模型固定项仍优先，但必须在允许的池内。
+项目模型池只能收紧，不能扩大范围。未设置 `preference` 时继续使用旧路由设置；`routing =
+"judge"` 和 `judge_model` 仍可作为 `"triage"` 和 `triage_model` 的别名读取。
 
-适合用 `judge` 的情况是：编排者很贵而派发很频繁，或者编排者是一个能力较弱的本地模型。
-其它情况下 `orchestrator` 通常选得更好，因为它刚看过代码，知道难点在哪里。
+`~/.nanopi/model-latency.json` 按账号和模型保存成功响应的首段可见文字及完整响应的耗时累计值和样本数，
+不保存凭据、提示词或响应内容。多个 worker 共享这份统计。
 
 ### 预算、并发与故障切换
 
 worker 的排队顺序：`agent.max_concurrency`、账号的 `max_concurrency`、
 前沿模型的 `budget.max_frontier_parallel`。`[budget]` 统计子进程上报的输入和输出 token。
-某个模型或整个运行的预算用完后，新的和排队中的任务会改用 `workers.fallback`
-里第一个可用的模型，结果中注明 `downgraded: budget`。
+某个模型的预算用完后，新的和排队中的任务会尝试下一个可用模型（按 profile 优先级；旧路由或固定模型则使用 `workers.fallback`），结果中注明 `downgraded: budget`。
 
 worker 遇到限流、5xx、鉴权或网络错误时，会用同一份 brief 在下一个 fallback 模型上重试一次，
 记录 `route_source: fallback` 和 `route_previous`，第一次的 transcript 和 report 保存在
@@ -383,6 +401,18 @@ worker 遇到限流、5xx、鉴权或网络错误时，会用同一份 brief 在
   里派一个解决冲突的 agent，完成后重新合并。只有你手动执行时才会运行。
 
 合并始终使用 merge commit。
+
+`/model` 和 profile 模型编辑器显示 Frontier 或 Non-frontier 和耗时，不显示价格。
+Frontier 只按维护的精确模型 ID 和别名判定，不采用网关提供的层级。耗时优先显示该账号和
+模型的本地成功响应平均完成耗时；没有实测时，模型表的速度评分会单独标注。
+
+通过 `/model` 选中不同模型后，nanopi 会在后台发一次简短测试请求，测试通过且当前轮次
+结束后才切换；失败则保留原模型。测试不携带会话历史或工具，也不计入会话用量和耗时统计。
+
+底栏的 `session cache hit` 仅统计主会话中明确报告缓存读取和输入总量的调用，不代表
+Workers 的缓存命中率。OpenAI 风格响应以 prompt tokens 为分母；Anthropic 的分母是
+未缓存输入、缓存读取和缓存写入的总和。写入不是命中；明确报告零命中显示 `0.0%`，
+缺少数据则不显示。
 
 ## 模型表（`~/.nanopi/models.json`）
 
@@ -483,7 +513,7 @@ orchestrator = false
 
 nanopi 是一个 [MCP](https://modelcontextprotocol.io) 客户端：外部 MCP 服务器提供
 的工具会变成普通工具，名字形如 `mcp__<server>__<tool>`。服务器列在
-`~/.nanopi/mcp.json`（设置了 `NANOPI_HOME` 则在其下）里，格式与 Claude Code 等
+当前全局数据目录的 `mcp.json`里，格式与 Claude Code 等
 多数客户端通用的 `mcpServers` 一致，已有的配置块可以原样粘贴。该文件只有全局
 一份，nanopi 从不写它。
 

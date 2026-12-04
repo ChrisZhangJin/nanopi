@@ -222,7 +222,7 @@ fn cli_lists_refreshes_tests_and_removes_without_exposing_credentials() {
     std::fs::write(home.path().join("accounts.toml"), format!("# keep this comment\n[accounts.work]\nbase_url = {:?}\nvendor = 'openai'\nkey = 'dummy-test-key'\n", cfg.base_url)).unwrap();
     for (args, want, ok) in [
         (&["account"][..], "untested", true),
-        (&["account", "show", "work"][..], "not a live health check", true),
+        (&["account", "show", "work"][..], "health is from recent real requests", true),
         (&["models", "work", "--refresh"][..], "org/a", true),
         (&["models", "work"][..], "cache", true),
         (&["account", "test", "work"][..], "HTTP 401", false),
@@ -266,7 +266,8 @@ fn account_only_wizard_probes_discovers_and_does_not_create_profile() {
         .unwrap();
     write!(
         child.stdin.take().unwrap(),
-        "6\n{}/v1\n\norg/a\n",
+        "{}\n{}/v1\n\norg/a\n",
+        nanopi::wizard::PROVIDER_PRESETS.len(),
         server.origin
     )
     .unwrap();

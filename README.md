@@ -215,10 +215,36 @@ to start a fresh interactive session without other flags.
 | `--foreground [id]` | — | Bring a session working in the background back to the TUI (see [Background mode](#background-mode-background-nanopi---foreground)) |
 | `--background` | — | List the sessions working in the background and exit |
 
+## Global data directory (`/base`)
+
+In the TUI, `/base` shows the active global data directory. To move it, enter
+`/base migrate ~/NanoPi Data` and press **y** when prompted (Enter or Esc cancels).
+The path is the exact new directory, not a parent to put `.nanopi` under. Spaces
+are allowed, with or without surrounding quotes. Relative paths start at the
+current project; `~/` means your OS-user home, not the redirected data directory.
+
+Stop other NanoPi clients, background workers, and scheduled Dream jobs first.
+Once confirmed, NanoPi shuts down, moves the entire global directory (sessions,
+config, models, MCP, etc.), and exits. Restart to use the new location. The old
+directory is gone on success; no backup is left and project-local `.nanopi`
+directories are not moved. The destination must not already exist and its parent
+must exist on the same filesystem. Migration requires an atomic no-overwrite
+rename (Linux, Android, or macOS, on a filesystem that supports it). Links inside
+the tree are moved as-is, not followed; review links and literal absolute paths
+that point to the old location, and reinstall Dream schedules pinned to it.
+
+On launch, the first nonempty override wins: `NANOPI_BASE`, then legacy
+`NANOPI_HOME`. Without either, NanoPi uses the location saved in the private
+`~/.nanopi-base` locator (in the OS home), or `~/.nanopi` if there is no locator.
+Migration is disabled when either environment override is active; unset both
+and relaunch to migrate the default or previously saved directory. If interrupted
+between the directory move and locator update, the private `~/.nanopi-base-*.pending`
+file records the intended destination; if the data is there, set `NANOPI_BASE`
+to that path for recovery. This is separate from legacy `nanopi migrate`.
+
 ## Session files (`/sessions`)
 
-Every session is a JSONL file in `~/.nanopi/sessions/` (or
-`$NANOPI_HOME/sessions/`). The files are append-only, since compaction adds a
+Every session is a JSONL file in the active global data directory’s `sessions/` subdirectory. The files are append-only, since compaction adds a
 summary and never rewrites what came before. A bare `nanopi` also resumes the
 directory's last session, so the files would otherwise grow without bound.
 
@@ -275,15 +301,16 @@ Quick tour:
 
 ```sh
 nanopi account add work          # wizard: URL, protocol, key source; probes one chat request
+nanopi account add               # same, but the wizard also asks for the id (default e.g. `deepseek`)
 nanopi account list              # vendor, host, key source, discovery status (never key values)
 nanopi account show work         # protocol, adapter, credential source, offline discovery snapshot
 nanopi account edit work         # interactive edit or key rotation; no network probe
 nanopi models --refresh          # discover each account's models
 nanopi migrate --dry-run         # preview importing legacy profiles into accounts
-nanopi                           # then /orchestrator on → guided routing setup
+nanopi                           # then /profile edit → configure routing
 ```
 
-In the TUI: `/account`, `/models`, `/model` (session-only orchestrator model),
+In the TUI: `/account`, `/model` (session-only orchestrator model; `/model refresh` re-runs discovery),
 `/usage` (worker tokens by account and model, budget left), `/agents`
 (`show`, `merge`, `resolve`, `stop`).
 
@@ -302,7 +329,7 @@ switch between them without restarting. Everything that belongs to a profile
 ~/.nanopi/profiles/work/config.toml   profile "work"
 ~/.nanopi/profiles/work/api_key       work's key file (mode 600; folder is mode 700)
 ~/.nanopi/profiles/local/config.toml  profile "local"
-~/.nanopi/active_profile              the profile chosen with /profile use (absent = default)
+~/.nanopi/active_profile              the profile chosen with /orchestrator use (absent = default)
 ```
 
 Profiles written as flat files by an earlier build (`profiles/<name>.toml`)
@@ -316,14 +343,18 @@ In the TUI:
 
 | Command | Effect |
 |---|---|
-| `/profile` or `/profile list` | List profiles; `*` marks the active one |
-| `/profile create <name>` | Set up a new profile with the setup wizard (below) |
+| `/profile` or `/profile list` | List saved profiles and mark the active one |
+| `/profile create <name>` | Set up a new profile using models from configured accounts |
+| `/profile edit [name]` | Edit the specified profile (defaults to the active profile) |
 | `/profile create <name> --copy` | New profile as a copy of the active one's `config.toml`, to edit by hand |
-| `/profile use <name>` (alias `switch`) | Switch now **and** remember it for the next start |
+| `/profile copy_as_new <source> <new>` | Copy a saved profile without activating it; Tab completes the source |
+| `/profile rename <old> <new>` (alias `mv`) | Rename a saved profile and move its private files; Tab completes the old name |
+| `/orchestrator use [name]` | Open the picker, or switch now **and** remember the selection for the next start |
+| `/profile delete <name>` (alias `rm`) | Ask in place before deleting an inactive profile; Cancel is selected by default. `--yes` deletes without the prompt |
 
-`/profile create <name>` asks the same questions as the first-run wizard, right
-in the TUI: provider (OpenAI, DeepSeek, Anthropic, Gemini via gateway, Ollama
-or custom), model, and API key (skipped for localhost; shown masked in the
+When no named accounts exist, `/profile create <name>` falls back to the
+first-run connection wizard: provider (OpenAI, DeepSeek, Anthropic, Gemini, Kimi, GLM, MiniMax,
+Qwen, or Custom — use Custom with `http://localhost:11434/v1` for Ollama), model, and API key (skipped for localhost; shown masked in the
 scrollback). It then sends one tiny test request, and only when that succeeds
 writes `profiles/<name>/config.toml` and `profiles/<name>/api_key`. On a failed
 test you can retry, edit the answers, or abort. Esc or Ctrl-C cancels; answers
@@ -331,14 +362,30 @@ already tested are kept as a draft in the folder and offered as defaults next
 time. The same wizard runs outside the TUI with `nanopi --profile <name> init`,
 which also creates the profile if it does not exist yet.
 
-`/profile use` checks the target first (it must parse and resolve a model and
+`/orchestrator use` checks the target first (it must parse and resolve a model and
 an API key) and changes nothing if it does not. Then it swaps the model,
 `base_url`, API key, `api_kind` and `provider` on the live session — the
 conversation continues — and reloads hooks, skills and extensions from the new
-profile. Agents started afterwards use the new profile too. The footer shows
-`profile:<name>` whenever the active profile is not `default`. `[agent]` limits
-and `[experimental] orchestrator` take effect at the next start (use
-`/orchestrator` to flip that one now).
+profile. Agents started afterwards use the new profile too. Switching works
+with delegation off and does not toggle it. Use `/orchestrator on` or `off`
+to change the live mode; `[experimental] orchestrator` sets the startup default.
+
+`copy_as_new` refuses an existing destination or a source without a saved
+config file (including an unconfigured `default`). It copies only the saved
+config, including account references, routing, preference and disabled-model
+rules. It does not copy project overrides or credential files. Legacy key paths
+are unchanged: relative paths still resolve from the invocation directory,
+and paths that reference the source's key file still depend on that file.
+An existing inline key remains inline in the owner-only config copy.
+
+`rename` cannot rename `default` or overwrite another profile. It moves the
+profile directory (including wizard key files), or moves a legacy flat config
+into a private directory under the new name. If both layouts exist for the old
+name, move the shadowed flat file out of `profiles/` first. A saved
+`api_key_file` pointing into the moved directory is updated. The saved startup
+selection follows the rename if it named the old profile. To rename the active
+profile, wait for turns, compaction, and queued or running agents to finish.
+Other sessions using the old name must restart or select the new name.
 
 Which profile is used, highest priority first: `--profile <name>` (this run
 only, never saved) → `NANOPI_PROFILE` → `~/.nanopi/active_profile` → `default`.
@@ -349,7 +396,7 @@ Only the global config is per-profile. The project's `./.nanopi/config.toml`
 is still merged on top of whichever profile is active, and `settings.toml`,
 sessions, skills, trust decisions and `mcp.json` are shared. At startup CLI
 flags and `OPENAI_*` env vars still override the profile, as they always have;
-on a `/profile use` the profile wins and those env vars only fill keys the
+on a `/orchestrator use` the profile wins and those env vars only fill keys the
 profile leaves out. Names may use `A-Z a-z 0-9 - _` (up to 64 characters).
 
 ### Accounts
@@ -383,56 +430,75 @@ continue to work through the legacy settings without being imported.
 
 ### Worker routing
 
-When you enter orchestrator mode without routing configured, the TUI offers
-setup: pick an orchestrator model and an optional multi-account worker pool.
-Press Enter at the pool step to use only the orchestrator model. If you add
-alternatives, choose `orchestrator` (default), `fixed`, or `judge` routing. The wizard uses the cached
-model lists (or catalogue fallback), saves to the active profile, and backs
-up the previous config. Esc leaves routing unchanged. If no models are listed,
-add an account or refresh discovery, then run `/orchestrator on` again.
+Use `/profile create <name>` or `/profile edit [name]` to pick an
+**Orchestrator**, a multiselect **Workers** roster, an optional **Triage** model,
+and a work preference. All three pickers use account-qualified chat models
+from cached discovery or the offline catalogue. The list is printed a page at a
+time — `>` and `<` step pages and `:N` jumps to page N — so a catalogue with
+hundreds of models never floods the scrollback. Numbers address the whole list,
+not the page, so a model keeps its number on every page. Use numbers, exact IDs,
+or a text filter; the worker step also accepts ranges and comma-separated picks.
+Enter keeps existing settings; `none` clears Workers or Triage so they inherit
+the saved Orchestrator. Esc discards changes. `/account add` manages connections;
+`/model refresh` updates discovery. `/model` changes the chat model for the
+session without rewriting the profile or changing its inherited routes.
 
-| TUI command | What it does |
+`/orchestrator` (or `/orchestrator use`) opens the profile picker;
+`/orchestrator use <profile>` selects one by name. `/orchestrator on` and `off`
+toggle delegation, and `/orchestrator show` inspects the effective settings offline.
+The footer shows the active profile alongside the live session model and usage.
+The interactive scrollback explains worker model choices and route changes;
+use `/orchestrator show` for the full roster and availability details.
+
+| Work preference | Worker selection |
 |---|---|
-| `/orchestrator setup` | Reopen the wizard. Enter keeps the displayed current selection on a configured profile; use `none` to clear the pool. Esc saves nothing. An unchanged session-only `/model` selection is not written to the profile. |
-| `/orchestrator show` | Show the active profile, live orchestrator model, routing mode, judge model, stored pool, project restriction and runtime roster. Unavailable entries are distinguished from cached or offline, unverified entries; no requests are sent. |
-| `/orchestrator pool add <account/model or account/*>` | Opt a configured account's model (or its annotated chat models) into the profile pool. Adding an account does not edit the pool. An add that is wholly excluded by the current project's pool is refused. |
-| `/orchestrator pool rm <ref>` | Remove an exact profile pool entry, including a literal wildcard; a remaining wildcard may still match the model. |
+| **High Quality** | Curated Frontier models first, then all others, with qualified IDs breaking ties. |
+| **Fast** | Lowest measured mean complete response time first. Unmeasured models sort after measured ones; cold starts and ties use qualified-ID order. There is no automatic exploration. |
+| **Auto** | With more than one eligible worker, Triage gets a clipped brief and roster via one tool-free request (5-second timeout). If its pick is unusable or the request fails, use the eligible worker default if present, then qualified-ID order. Triage need not be in the worker pool. |
 
-Setup edits only the selected model, pool, routing mode and judge model. Choosing
-an explicit named orchestrator model disables `legacy_compat` to activate that
-endpoint; existing worker defaults, overrides, fallbacks and other settings
-are preserved. Pool edits preserve the routing mode and affect future
-workers, not workers already running. If no allowlist exists, the first add
-creates one. A project pool still narrows alternatives.
-
-To enable the judge, select **3 (judge)** in setup and choose a configured
-account's chat model, or set `[orchestrator] routing = "judge"` and
-`judge_model = "account/model"` in the active profile. The judge receives a
-clipped worker brief/task summary and need not be in the worker pool.
+A preference never selects the Orchestrator or Triage model. Worker pins (profile
+overrides by name then role, then agent-file `model:`) still take precedence
+when allowed by the pool. A project may narrow a nonempty worker pool, never
+widen it. An unset or empty profile pool inherits only the saved Orchestrator.
+`account/*` offers annotated chat models; an exact `account/model` can opt in
+to an unannotated model. Bare IDs are relative to the Orchestrator account.
 
 ```toml
 [orchestrator]
 model = "anthropic/claude-opus-4-7"
-routing = "orchestrator"
+preference = "auto"                    # high_quality | fast | auto
+triage_model = "gateway/org/router"    # omit or leave empty to inherit model
 
 [workers]
-# default = "anthropic/claude-sonnet-4-5"  # optional; defaults to the orchestrator model
-pool = ["anthropic/*", "gateway/org/coder"]
-
-[workers.overrides]
-verifier = "gateway/org/coder"
+pool = ["anthropic/claude-sonnet-4-5", "gateway/org/coder"]
 ```
 
-Routing uses the first applicable choice: profile override (agent name, then
-role), agent file `model:`, orchestrator choice, worker default. `fixed` ignores
-the orchestrator's choice. Without an explicit `workers.default`, omitting
-`model` uses the orchestrator's current model, including after `/model` switches.
-That implicit default is available even when the pool doesn't list it. A project
-may narrow the set of alternatives, never widen it. Wildcards only offer
-annotated models; add an exact
-`account/model` entry to opt in to an unannotated model. Bare model IDs use the
-profile's orchestrator account. Without `[workers]`, delegation keeps the
-existing single-endpoint behavior.
+`/profile edit` also accepts profile-only `disabled_models` rules. Use
+`account/model` (the model part may contain `/`) or `account/*`; `none` clears
+them, and rules for models missing from today's discovery remain saved. A rule
+is checked before any worker pin, override, Triage pick or fallback. A disabled
+or temporarily unavailable fixed Orchestrator or Triage is refused, not silently
+replaced; Auto falls back through the remaining eligible workers.
+
+```toml
+disabled_models = ["office/*", "gateway/org/model"]
+```
+
+Real requests to named endpoints update `~/.nanopi/model-health.json`, shared
+by the TUI, workers and Triage. It stores only scope, a short reason and expiry:
+402/auth and connection failures cool down an account; structured
+model-not-found, 429, 5xx and interrupted responses cool down one model.
+Discovery refreshes never clear a cooldown. A later successful request clears it.
+`/account status`, `/orchestrator show` and `/model` show disabled or unavailable
+models.
+
+For named chat endpoints, `~/.nanopi/model-latency.json` holds counts and
+cumulative microseconds by exact account/model. It measures successful provider
+responses from request start to first nonblank visible text (if any) and to
+complete response. Tool-only responses can contribute to completion time;
+private reasoning does not count as visible text. It stores no credentials,
+prompts or response content. Workers share the file safely, and Fast reads
+fresh samples at dispatch. Delete the JSON file to reset the averages.
 
 The roster uses relative scores, not prices. Worker model, account, selection
 source and optional reason are visible in `/agents show <id>` and recorded in
@@ -444,7 +510,8 @@ Workers queue in this order: `agent.max_concurrency`, the account's optional
 `max_concurrency`, then `budget.max_frontier_parallel` for frontier models.
 `[budget]` counts the input and output tokens that children report. Input
 already includes cache reads and writes. When a model or run budget is exhausted,
-new work and queued work use the first eligible `workers.fallback` model and the
+new work and queued work try the next eligible model (profile preference order,
+or `workers.fallback` for legacy or pinned routes) and the
 result says `downgraded: budget`. If the run cap or every fallback is exhausted,
 the worker is not started. Cached tokens are shown separately in `/usage`, which
 lists tokens by account and model, plus the remaining run and model budget.
@@ -458,31 +525,14 @@ unless git confirms the checkout is unchanged. An auth failure blocks that
 account for this run for 10 minutes. Vision/tool capability conflicts are
 refused, and a brief estimated above 60% of known context gets a warning.
 
-#### Routing modes
+#### Legacy routing
 
-| `routing` | Who picks a worker's model |
-|---|---|
-| `orchestrator` (default) | The orchestrator, from the roster in its prompt (`model` is an enum of pool IDs, with an optional `model_reason`). |
-| `fixed` | Nobody: overrides, agent files and `workers.default` decide. Explicit `model` is ignored. |
-| `judge` | A separate router model (`[orchestrator] judge_model = "account/model"`). |
-
-In `judge` mode each dispatch that isn't pinned by an override or agent file
-makes one tool-free request to `judge_model`. The request contains a short
-summary of the brief, the description, the role and the roster. The reply
-must be `{"model": "...", "reason": "..."}`. The pick goes through the same
-checks as any other (pool and project pool, vision/tool capability, budget,
-account circuit). If the judge is missing, fails, times out (5 s), replies
-with anything but valid JSON, or picks something not allowed, the dispatch
-falls back to the orchestrator's suggested `model` and then to
-`workers.default`. The reason is shown as `judge fallback: …` in the
-result. A judge problem never blocks a dispatch. A successful pick records
-`route_source: judge` and the judge's reason in `brief.md`. The judge's
-account need not be in the worker pool. Its tokens are not counted in
-`[budget]`.
-
-Use `judge` when the orchestrator is expensive and dispatches very often, or
-when it is a weak local model. Otherwise `orchestrator` routes better: it has
-just scouted the code and knows what's hard.
+Without `preference`, existing configs keep `routing = "fixed"` (default and
+pins), `"orchestrator"` (the orchestrator can suggest a model), or `"triage"`
+(the legacy router, with orchestrator suggestion and worker-default fallback).
+`routing = "judge"` and `judge_model` still load as aliases for `"triage"`
+and `triage_model`. Without `[workers]` or a preference, delegation keeps its
+single-endpoint behavior.
 
 #### Worktrees, merge queue and verify
 
@@ -495,14 +545,14 @@ Parallel writers can each work in their own git worktree. See
 | TUI | CLI | What it does |
 |---|---|---|
 | `/account [list]` | `nanopi account [list]` | Show vendor, host, credential source and discovery status, never credential values. |
-| `/account add <id>` | `nanopi account add <id>` | Create an account without changing the profile. The wizard probes the selected model with a small chat request, then attempts discovery. |
+| `/account add [id]` | `nanopi account add [id]` | Create an account without changing the profile. Without an id, the wizard asks for one after the provider (default derived from the provider or endpoint host, e.g. `deepseek`, `ollama`). The wizard probes the selected model with a small chat request, then attempts discovery. |
 | `/account show <id>` | `nanopi account show <id>` | Show a single account and its offline discovery snapshot. |
 | `/account edit <id>` | `nanopi account edit <id>` | Edit endpoint, protocol, adapter and credentials without probing or changing the account ID. |
 | `/account test <id>` | `nanopi account test <id>` | Test the account's model-list endpoint; this does not test chat. |
 | `/account remove <id>` | `nanopi account remove <id>` | Remove the definition, retaining credential files and profile references. Update any profiles that still use it. |
 | `/account import [--dry-run]` | `nanopi account import [--dry-run]` | Import eligible legacy profiles (same as `nanopi migrate`). |
-| `/models [account]` | `nanopi models [account]` | Browse cached or catalogue models and see which match the current worker pool. |
-| `/models refresh [account]` | `nanopi models [account] --refresh` | Force discovery for one account or all configured accounts. |
+| — | `nanopi models [account]` | Browse cached or catalogue models and see which match the current worker pool. |
+| `/model refresh [account]` | `nanopi models [account] --refresh` | Force discovery for one account or all configured accounts, then open the `/model` picker. |
 | `/model` | — | Pick the current session's orchestrator model across configured accounts, without changing the profile or worker pool. |
 
 Interactive startup refreshes stale or missing account listings in the
@@ -511,6 +561,24 @@ background. Listings expire after 24 hours by default; set
 last successful list (even if stale), or falls back to the local catalogue
 when no successful listing exists. `api`, `cache`, and `catalogue` distinguish
 these sources; a catalogue entry alone does not prove the account can serve it.
+
+The `/model` picker and profile model editor show Frontier or Non-frontier and
+latency, not prices. Frontier is a curated list of exact model IDs and aliases,
+not a gateway-supplied tier. Latency is the local mean time to finish a successful
+response for that exact account/model. Without measurements, the catalogue
+speed score is labelled as such; it is not a timing.
+
+Selecting a different model with `/model` runs one short test request in the
+background. Nanopi switches only after the test succeeds and the current turn
+is idle. On failure it keeps the old model. The probe uses no conversation
+history or tools, and does not enter session usage or latency statistics.
+
+The footer's **session cache hit** percentage counts cached reads over input
+for calls by the main agent that explicitly report cache hits and input totals.
+It is token-weighted, not a request-hit percentage or a Workers metric.
+OpenAI-style responses use total prompt tokens; Anthropic adds uncached input,
+cache reads and cache creation to form the total. Writes are never hits. An
+explicit zero is shown as `0.0%`; missing data is omitted.
 
 ## Model catalogue (`~/.nanopi/models.json`)
 
@@ -797,7 +865,7 @@ boundary.
 
 nanopi is an [MCP](https://modelcontextprotocol.io) client: tools served by
 external MCP servers show up as ordinary tools named `mcp__<server>__<tool>`.
-Servers are listed in `~/.nanopi/mcp.json` (under `NANOPI_HOME` if you set it) in
+Servers are listed in `mcp.json` in the active [global data directory](#global-data-directory-base) in
 the same `mcpServers` shape Claude Code and most other clients use, so an
 existing block pastes in unchanged. The file is global only and nanopi never
 writes it.
@@ -1119,7 +1187,7 @@ Host-side plugin state survives a reload, deliberately: the plugin's host-store 
 
 | Version | Status | Size | Notes |
 |---|---|---|---|
-| **v0.18.0** | current | — | Provider accounts (`accounts.toml`; key file, env or macOS Keychain) with automatic profile migration and `nanopi migrate`; per-account model discovery (`/account`, `/models`); cross-account worker routing (`fixed`/`orchestrator`/`judge`) with a setup wizard and model pool; budgets, per-account concurrency, failover and `/usage`; worktree merge queue with verify and `/agents merge\|resolve`; session retention and `/sessions` |
+| **v0.18.0** | current | — | Provider accounts (`accounts.toml`; key file, env or macOS Keychain) with automatic profile migration and `nanopi migrate`; per-account model discovery (`/account`, `/model refresh`); profile-owned cross-account worker routing (High Quality/Fast/Auto); budgets, per-account concurrency, failover and `/usage`; worktree merge queue with verify and `/agents merge\|resolve`; session retention and `/sessions` |
 | v0.17.3 | released | 2.2 MB | Bare `nanopi` resumes the last session; slimmer footer (no zero token counts, 12-column context bar, effective effort only) and compact bar; agent elapsed time beside name/id; `/agents list` grouped active/finished with short figure bios |
 | v0.17.2 | released | 2.3 MB | Named agents (random historical figures, never repeated); agents say why they stopped and `/agents continue` picks them up; higher sub-agent limits; Dream with a live panel and a structured summary; `/image <path>` and auto-detected inline images with the logo at startup; input history position and line-wise arrows; build tag in `--version` |
 | v0.17.1 | released | 2.2 MB | Live compaction progress with input queued until it finishes; collapsed agent reports (Ctrl+G shows all); per-agent progress bar; CJK-aware scrollback wrapping; Dream times in local time |

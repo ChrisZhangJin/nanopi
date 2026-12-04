@@ -10,6 +10,8 @@ pub mod event;
 pub mod keys;
 pub mod mcp;
 pub mod memory;
+#[doc(hidden)]
+pub mod base;
 pub mod migration;
 pub mod paths;
 pub mod model_catalogue;

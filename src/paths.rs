@@ -1,11 +1,8 @@
 //! Shared filesystem-path helpers for `~/.nanopi`.
 //!
-//! Consolidates the `NANOPI_HOME` / `~/.nanopi` resolution that was
-//! previously reimplemented in `config`, `settings`, `trust`,
-//! `agent::permission`, and `mode::interactive`. The rule everywhere:
-//! `NANOPI_HOME` (if set) is the config root — treat it as
-//! equivalent-to `~/.nanopi`, NOT as a home dir. Otherwise fall back
-//! to `$HOME/.nanopi`.
+//! Global root precedence: `NANOPI_BASE`, legacy `NANOPI_HOME`, the
+//! per-user migration locator, then the OS home directory's `.nanopi`.
+//! Environment overrides name the data root itself, not its parent.
 //!
 //! Skill discovery adds two more locations, mirroring PI's model:
 //! - user   `<nanopi_home>/skills`
@@ -20,14 +17,32 @@
 
 use std::path::{Path, PathBuf};
 
-/// The nanopi config root. `NANOPI_HOME` overrides for test isolation.
-/// Returns `None` only when both `NANOPI_HOME` is unset and no home
-/// dir can be resolved.
+/// The global nanopi data root. An explicit environment override always
+/// wins; a broken locator does not silently reactivate the default root.
 pub fn nanopi_home() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("NANOPI_HOME") {
-        return Some(PathBuf::from(p));
+    if let Some((_, path)) = base_override() {
+        return Some(path);
     }
-    Some(dirs::home_dir()?.join(".nanopi"))
+    crate::base::default_root(&dirs::home_dir()?).ok()
+}
+
+pub(crate) fn base_override() -> Option<(&'static str, PathBuf)> {
+    select_base_override(std::env::var_os("NANOPI_BASE"), std::env::var_os("NANOPI_HOME"))
+}
+
+fn select_base_override(
+    base: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+) -> Option<(&'static str, PathBuf)> {
+    base.filter(|p| !p.is_empty())
+        .map(|p| ("NANOPI_BASE", p.into()))
+        .or_else(|| home.filter(|p| !p.is_empty()).map(|p| ("NANOPI_HOME", p.into())))
+}
+
+/// A migration destination expands the OS-user tilde spelling, not the
+/// special `~/.nanopi/...` config shorthand for the *current* data root.
+pub(crate) fn expand_base_destination(s: &str) -> PathBuf {
+    expand_against(s, None, home_dir())
 }
 
 /// The user's home directory. `HOME` wins when set and non-empty (it's
@@ -48,7 +63,7 @@ pub fn home_dir() -> Option<PathBuf> {
 /// prefix so hand-written Windows configs work.
 ///
 /// `~/.nanopi/...` resolves through [`nanopi_home`], so a redirected
-/// `NANOPI_HOME` stays consistent with everything else that writes
+/// base directory stays consistent with everything else that writes
 /// there. Anything else resolves through [`home_dir`].
 ///
 /// Best-effort: an unrecognized prefix, or a home dir that can't be
@@ -70,7 +85,7 @@ fn expand_against(s: &str, nanopi_root: Option<PathBuf>, home: Option<PathBuf>) 
         return PathBuf::from(s);
     };
     // `~/.nanopi/x` must land wherever the rest of nanopi writes, which
-    // is NANOPI_HOME when set — not $HOME/.nanopi.
+    // may be somewhere other than $HOME/.nanopi.
     if let Some(inner) = strip_any(rest, &[".nanopi/", ".nanopi\\"]) {
         if let Some(root) = nanopi_root {
             return root.join(sep_to_native(inner));
@@ -205,6 +220,23 @@ pub fn is_within_agents_root(path: &Path, agents_root: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn base_environment_override_precedence() {
+        let base = Some("/base".into());
+        let home = Some("/legacy".into());
+        assert_eq!(select_base_override(base.clone(), home.clone()), Some(("NANOPI_BASE", "/base".into())));
+        assert_eq!(select_base_override(Some("".into()), home), Some(("NANOPI_HOME", "/legacy".into())));
+        assert_eq!(select_base_override(base, None), Some(("NANOPI_BASE", "/base".into())));
+        assert_eq!(select_base_override(None, Some("".into())), None);
+    }
+
+    #[test]
+    fn base_destination_tilde_keeps_default_location_literal() {
+        let home = home_dir().unwrap();
+        assert_eq!(expand_base_destination("~/.nanopi"), home.join(".nanopi"));
+        assert_eq!(expand_base_destination("~/.nanopi/a b"), home.join(".nanopi/a b"));
+    }
 
     #[test]
     fn nanopi_home_honors_env() {

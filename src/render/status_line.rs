@@ -39,9 +39,24 @@ pub fn short_session_id(id: &str) -> String {
     id.chars().take(8).collect()
 }
 
-/// Tokens summary: `↑1.2k ↓340 R89 W12 CH27.4%`. Omit zero counts;
-/// CH% (cache-hit rate) appears only after at least one cache read.
+/// Main-session token totals and cache-hit proportion for reporting calls.
 pub fn tokens_summary(u: &Usage) -> String {
+    let mut counts = token_counts(u);
+    if let Some(pct) = cache_hit_percent(u) {
+        if !counts.is_empty() {
+            counts.push(' ');
+        }
+        counts.push_str(&format!("session cache hit {pct:.1}%"));
+    }
+    counts
+}
+
+pub(crate) fn cache_hit_percent(u: &Usage) -> Option<f64> {
+    let sample = u.cache_sample.filter(|s| s.input > 0 && s.hits <= s.input)?;
+    Some(sample.hits as f64 / sample.input as f64 * 100.0)
+}
+
+pub(crate) fn token_counts(u: &Usage) -> String {
     let mut parts = Vec::new();
     if u.input_tokens > 0 {
         parts.push(format!("↑{}", models::fmt_tokens(u.input_tokens)));
@@ -54,12 +69,6 @@ pub fn tokens_summary(u: &Usage) -> String {
     }
     if u.cache_write_tokens > 0 {
         parts.push(format!("W{}", models::fmt_tokens(u.cache_write_tokens)));
-    }
-    // Input already includes the cached subset.
-    let denom = u.input_tokens.max(u.cache_read_tokens) as u64;
-    if u.cache_read_tokens > 0 && denom > 0 {
-        let rate = (u.cache_read_tokens as f64 / denom as f64) * 100.0;
-        parts.push(format!("CH{:.1}%", rate));
     }
     parts.join(" ")
 }
@@ -91,7 +100,7 @@ pub fn context_status(model: &str, chars: usize) -> (Option<f64>, String) {
 }
 
 /// Default width, in terminal cells, of the context usage bar.
-pub const CONTEXT_BAR_CELLS: usize = 12;
+pub const CONTEXT_BAR_CELLS: usize = 6;
 
 /// Split a context-usage bar into its filled and empty halves, so the
 /// caller can colour them separately (filled by threshold, empty dim).
@@ -137,6 +146,7 @@ mod tests {
             output_tokens: out,
             cache_read_tokens: 0,
             cache_write_tokens: 0,
+            cache_sample: None,
         }
     }
 
@@ -165,7 +175,7 @@ mod tests {
         assert_eq!(tokens_summary(&u(17, 0)), "↑17");
         assert_eq!(tokens_summary(&u(0, 42)), "↓42");
         let cache_only = Usage { cache_read_tokens: 42, ..Usage::default() };
-        assert_eq!(tokens_summary(&cache_only), "R42 CH100.0%");
+        assert_eq!(tokens_summary(&cache_only), "R42");
     }
 
     #[test]
@@ -175,18 +185,31 @@ mod tests {
             output_tokens: 50,
             cache_read_tokens: 200,
             cache_write_tokens: 30,
+            cache_sample: Some(crate::event::CacheSample { hits: 200, input: 300 }),
         };
         let s = tokens_summary(&usage);
         assert!(s.contains("R200"));
         assert!(s.contains("W30"));
         // CH = 200 / 300 = 66.7%
-        assert!(s.contains("CH66.7%"), "got {s}");
+        assert!(s.contains("session cache hit 66.7%"), "got {s}");
     }
 
     #[test]
     fn tokens_summary_no_ch_without_cache_read() {
         let s = tokens_summary(&u(500, 200));
-        assert!(!s.contains("CH"));
+        assert!(!s.contains("cache hit"));
+    }
+
+    #[test]
+    fn session_cache_rate_uses_only_reporting_calls_and_retains_reported_zero() {
+        let mut usage: Usage = serde_json::from_str(
+            r#"{"input_tokens":900,"output_tokens":20,"cache_read_tokens":0,"cache_write_tokens":0}"#,
+        ).unwrap();
+        assert!(!tokens_summary(&usage).contains("cache hit"));
+        usage.record_cache_sample(Some(crate::event::CacheSample { hits: 0, input: 20 }));
+        assert!(tokens_summary(&usage).contains("session cache hit 0.0%"));
+        usage.record_cache_sample(Some(crate::event::CacheSample { hits: 20, input: 60 }));
+        assert!(tokens_summary(&usage).contains("session cache hit 25.0%"));
     }
 
     #[test]

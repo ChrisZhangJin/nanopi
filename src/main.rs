@@ -192,7 +192,7 @@ struct Args {
     /// Use the named config profile (`~/.nanopi/profiles/NAME/config.toml`) for
     /// this run, without changing the saved active profile. `default`
     /// is `~/.nanopi/config.toml`. Falls back to NANOPI_PROFILE, then
-    /// the profile last chosen with `/profile use`.
+    /// the profile last chosen with `/orchestrator use`.
     #[arg(long = "profile", value_name = "NAME")]
     profile: Option<String>,
 
@@ -247,7 +247,8 @@ enum Command {
 #[derive(Debug, Subcommand)]
 enum AccountCommand {
     List,
-    Add { id: String },
+    /// Add an account with an interactive wizard; asks for the id when omitted.
+    Add { id: Option<String> },
     /// Show an account using an offline discovery snapshot.
     Show { id: String },
     /// Interactively edit an existing account, without a network probe.
@@ -264,7 +265,7 @@ async fn account_or_models(command: &Command, profile: Option<&str>) -> Result<b
     use nanopi::{account_ui, discovery};
     let home = nanopi::paths::nanopi_home().ok_or("cannot resolve ~/.nanopi")?;
     match command {
-        Command::Account { action: Some(AccountCommand::Add { id }) } => wizard::run_account_wizard(&home, id).await?,
+        Command::Account { action: Some(AccountCommand::Add { id }) } => wizard::run_account_wizard(&home, id.as_deref()).await?,
         Command::Account { action: Some(AccountCommand::Edit { id }) } => wizard::run_account_editor(&home, id)?,
         Command::Account { action: Some(AccountCommand::Show { id }) } => {
             let store = AccountStore::load_in(&home)?;
@@ -448,9 +449,47 @@ fn parse_startup_args<T: Into<std::ffi::OsString>>(
     Args::try_parse_from(program.into_iter().chain(default).chain(argv))
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("build Tokio runtime");
+    let mut base_move = None;
+    let code = runtime.block_on(run(&mut base_move));
+    // Dropping the runtime joins blocking jobs and stops detached async
+    // tasks, some of which have cached paths into the old data root.
+    drop(runtime);
+    if code == ExitCode::SUCCESS {
+        if let Some(plan) = base_move {
+            match plan.execute() {
+                Ok(path) => eprintln!("nanopi: moved global data to {}. Restart nanopi to use it.", path.display()),
+                Err(e) => {
+                    eprintln!("nanopi: base migration failed: {e:#}");
+                    return ExitCode::from(1);
+                }
+            }
+        }
+    }
+    code
+}
+
+async fn run(base_move: &mut Option<nanopi::base::Move>) -> ExitCode {
     let mut args = parse_startup_args(std::env::args_os()).unwrap_or_else(|err| err.exit());
+    if args.command.is_none() && args.dream_schedule.is_some() {
+        if let Some(home) = &args.dream_home {
+            if !home.is_absolute() {
+                eprintln!("error: --dream-home must be absolute");
+                return ExitCode::from(2);
+            }
+            // A scheduler pin outranks inherited environment overrides.
+            std::env::set_var("NANOPI_BASE", home);
+            std::env::set_var("NANOPI_HOME", home);
+        }
+    }
+    if let Err(e) = nanopi::base::check_locator() {
+        eprintln!("nanopi: {e:#}");
+        return ExitCode::from(2);
+    }
     if let Some(Command::Migrate { dry_run }) = args.command {
         let Some(home) = nanopi::paths::nanopi_home() else {
             eprintln!("error: cannot resolve ~/.nanopi");
@@ -476,13 +515,6 @@ async fn main() -> ExitCode {
         };
     }
     if let Some(action) = &args.dream_schedule {
-        if let Some(home) = &args.dream_home {
-            if !home.is_absolute() {
-                eprintln!("error: --dream-home must be absolute");
-                return ExitCode::from(2);
-            }
-            std::env::set_var("NANOPI_HOME", home);
-        }
         if let Some(profile) = &args.profile {
             if let Err(e) = nanopi::profile::validate_name(profile) {
                 eprintln!("error: {e}");
@@ -650,8 +682,7 @@ async fn main() -> ExitCode {
 
     let non_interactive = args.print || !std::io::stdin().is_terminal();
     let setup_home = (!non_interactive && !is_agent_mode(&args)
-        && tui::startup_orchestrator_enabled(&cfg.experimental, &args.tools)
-        && wizard::needs_orchestrator_setup(&cfg)).then(nanopi::paths::nanopi_home).flatten();
+        && cfg.named_model().is_none()).then(nanopi::paths::nanopi_home).flatten();
     let setup_models = setup_home.as_ref().and_then(|home| {
         let store = AccountStore::load_in(home).ok()?;
         Some(nanopi::worker_routing::discovered(home, &store))
@@ -709,6 +740,7 @@ async fn main() -> ExitCode {
         }
         None => AccountStore::default(),
     }};
+    let mut temporary_profile_endpoint = false;
     let resolved = if worker {
         match (args.model.clone(), args.base_url.clone(), env("OPENAI_API_KEY")) {
             (Some(model), Some(base_url), Some(api_key)) => Ok(nanopi::account::ResolvedEndpoint {
@@ -726,7 +758,7 @@ async fn main() -> ExitCode {
             setup_models.iter().find_map(|m| {
                 let reference = nanopi::discovery::model_ref(&m.account, &m.model)?;
                 store.resolve_model(&reference, "", env).ok()
-            }).ok_or(err)
+            }).inspect(|_| temporary_profile_endpoint = true).ok_or(err)
         })
     };
     let mut ep = match resolved {
@@ -864,7 +896,16 @@ async fn main() -> ExitCode {
     };
     if !worker {
         nanopi::model_catalogue::init(!non_interactive);
-        launch.configure(&nanopi::paths::nanopi_home().unwrap_or_default(), store.clone(), &cfg, ep.clone());
+        let routing_ep = if cfg.work_preference().is_some() && ep.account_id.starts_with('@') && cfg.named_model().is_some() {
+            match store.resolve_profile(&nanopi::profile::current(), &cfg, env, StartupOverrides::default()) {
+                Ok(saved) => saved,
+                Err(e) => {
+                    eprintln!("error: cannot resolve profile routing endpoint: {e}");
+                    return ExitCode::from(2);
+                }
+            }
+        } else { ep.clone() };
+        launch.configure(&nanopi::paths::nanopi_home().unwrap_or_default(), store.clone(), &cfg, routing_ep);
     }
     nanopi::tool::agent::set_launch_spec(launch);
 
@@ -990,12 +1031,12 @@ async fn main() -> ExitCode {
             eprintln!("error: --no-session is only supported in print mode (-p)");
             return ExitCode::from(2);
         }
-        if !agent_mode {
-            if let Some(home) = nanopi::paths::nanopi_home() {
-                nanopi::discovery::spawn_refresh(home, store);
-            }
-        }
+        let discovery_refresh = (!agent_mode).then(nanopi::paths::nanopi_home).flatten()
+            .map(|home| nanopi::discovery::spawn_refresh(home, store));
         tui::run_tui_mode(
+            base_move,
+            discovery_refresh,
+            temporary_profile_endpoint,
             ep.account_id,
             api_kind,
             ep.provider.clone(),

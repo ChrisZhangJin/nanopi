@@ -10,12 +10,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::archive;
 use crate::config::{AgentConfig, BudgetSection};
+use crate::worker_routing::RouteRecord;
 
 /// Lifecycle state of a tracked child.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,6 +75,9 @@ pub struct AgentEntry {
     pub route: crate::worker_routing::RouteRecord,
     pub id: String,
     pub pid: Option<u32>,
+    /// Byte boundary before this attempt started; prior transcript calls
+    /// (e.g. interrupted before a continuation) cannot be live now.
+    pub transcript_start: Option<u64>,
     pub state: AgentState,
     pub started: Instant,
     /// When the entry first became terminal (`None` while queued or
@@ -131,6 +135,7 @@ pub struct AgentRegistry {
     run_id: String,
     counter: AtomicU64,
     entries: Mutex<Vec<AgentEntry>>,
+    route_notices: Mutex<Option<mpsc::UnboundedSender<WorkerRouteNotice>>>,
     routed_models: Mutex<HashMap<String, (String, String)>>,
     max_live: usize,
     semaphore: Arc<Semaphore>,
@@ -191,6 +196,13 @@ pub struct AgentRegistry {
     agent_tools: Mutex<HashMap<String, Vec<String>>>,
 }
 
+/// A live console notice, separate from archive state and worker reports.
+pub(crate) struct WorkerRouteNotice {
+    pub id: String,
+    pub route: RouteRecord,
+    pub changed: bool,
+}
+
 impl std::fmt::Debug for AgentRegistry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AgentRegistry")
@@ -219,6 +231,7 @@ impl AgentRegistry {
             counter: AtomicU64::new(0),
             entries: Mutex::new(Vec::new()),
             routed_models: Mutex::new(HashMap::new()),
+            route_notices: Mutex::new(None),
             max_live: cfg.max_live,
             semaphore: Arc::new(Semaphore::new(cfg.max_concurrency.max(1))),
             account_semaphores: Mutex::new(HashMap::new()),
@@ -341,6 +354,7 @@ impl AgentRegistry {
         }
         e.state = AgentState::Queued;
         e.pid = None;
+        e.transcript_start = None;
         e.finished = None;
         Ok(())
     }
@@ -484,6 +498,7 @@ impl AgentRegistry {
             route: Default::default(),
             id: id.clone(),
             pid: None,
+            transcript_start: None,
             state: AgentState::Queued,
             started: Instant::now(),
             finished: None,
@@ -580,6 +595,7 @@ impl AgentRegistry {
                     },
                     id: id.to_string(),
                     pid: None,
+                    transcript_start: None,
                     state,
                     started: Instant::now(),
                     // Adopted already terminal; its real duration belongs
@@ -695,13 +711,38 @@ impl AgentRegistry {
         }
     }
 
-    pub(crate) fn record_route(&self, id: &str, route: crate::worker_routing::RouteRecord, routed: bool) {
+    /// Observe future selections only; archive adoption never publishes.
+    pub(crate) fn subscribe_route_notices(&self) -> mpsc::UnboundedReceiver<WorkerRouteNotice> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        *self.route_notices.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+        rx
+    }
+
+    pub(crate) fn record_route(&self, id: &str, route: RouteRecord, routed: bool) {
+        self.record_route_with_note(id, route, routed, None);
+    }
+
+    /// A redacted console-only diagnostic can take precedence over the
+    /// archived reason, e.g. if Triage fell back to an orchestrator pick.
+    pub(crate) fn record_route_with_note(&self, id: &str, route: RouteRecord, routed: bool, note: Option<&str>) {
         if routed {
             if let (Some(account), Some(model)) = (&route.account, &route.model) {
                 self.routed_models.lock().unwrap_or_else(|e| e.into_inner()).insert(id.into(), (account.clone(), model.clone()));
             }
         }
-        if let Some(entry) = self.lock().iter_mut().find(|e| e.id == id) { entry.route = route; }
+        if let Some(entry) = self.lock().iter_mut().find(|e| e.id == id) {
+            let changed = entry.route.model.is_some();
+            if route.model.is_some() && (entry.route.model != route.model || entry.route.account != route.account) {
+                if let Some(tx) = self.route_notices.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                    let mut route = route.clone();
+                    if let Some(note) = note {
+                        route.reason = Some(note.into());
+                    }
+                    let _ = tx.send(WorkerRouteNotice { id: id.into(), route, changed });
+                }
+            }
+            entry.route = route;
+        }
     }
 
     pub(crate) fn routed_model(&self, id: &str) -> Option<(String, String)> {
@@ -730,6 +771,15 @@ impl AgentRegistry {
             let Some(e) = entries.iter_mut().find(|e| e.id == id) else {
                 return;
             };
+            if state == AgentState::Running && e.state != state {
+                e.transcript_start = match std::fs::metadata(e.dir.join("transcript.jsonl")) {
+                    Ok(m) => Some(m.len()),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => Some(0),
+                    Err(_) => None,
+                };
+            } else if state != AgentState::Running {
+                e.transcript_start = None;
+            }
             e.state = state;
             if state.is_terminal() {
                 e.finished.get_or_insert_with(Instant::now);

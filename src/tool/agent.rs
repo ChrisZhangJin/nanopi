@@ -56,6 +56,8 @@ pub struct ChildLaunchSpec {
     pub account_limits: BTreeMap<String, usize>,
     pub budget: crate::config::BudgetSection,
     pub profile: Option<String>,
+    pub health_home: Option<PathBuf>,
+    pub disabled_models: Vec<crate::account::ModelRef>,
     /// M5: worktree merge settings (`[verify]`, `[workers]`).
     pub merge: MergePolicy,
 }
@@ -98,6 +100,8 @@ impl Default for ChildLimits {
 impl ChildLaunchSpec {
     pub fn configure(&mut self, home: &Path, store: crate::account::AccountStore, cfg: &crate::config::Config, parent: ResolvedEndpoint) {
         self.profile = Some(crate::profile::current());
+        self.health_home = Some(home.into());
+        self.disabled_models = cfg.disabled_models.clone();
         self.account_key_envs = store.accounts().values().filter_map(|a| a.key_env.clone()).collect();
         self.account_limits = store.accounts().iter().filter_map(|(id, a)| Some((id.clone(), a.max_concurrency?))).collect();
         self.budget = cfg.budget.clone().unwrap_or_default();
@@ -124,7 +128,7 @@ pub fn set_launch_spec(spec: ChildLaunchSpec) {
     }
 }
 
-/// Change the installed launch settings in place (a `/profile use`
+/// Change the installed launch settings in place (a `/orchestrator use`
 /// switched the model/endpoint/key). No-op when none was installed.
 pub fn update_launch_spec(f: impl FnOnce(&mut ChildLaunchSpec)) {
     if let Some(spec) = LAUNCH_SPEC.write().unwrap_or_else(|e| e.into_inner()).as_mut() {
@@ -870,12 +874,14 @@ fn worker_model_schema(routing: Option<&WorkerRouting>) -> Value {
     match routing {
         None => json!({"type":"string", "description":"optional: model id; must be served by the active provider; defaults to yours."}),
         Some(r) => {
-            let description = match r.mode {
+            let description = if r.preference.is_some() {
+                "Omit: the active profile selects the worker model."
+            } else { match r.mode {
                 crate::config::RoutingMode::Fixed => "Fixed routing ignores this field; omit it.",
-                crate::config::RoutingMode::Judge => "Optional suggestion: a router model picks the worker model and falls back to this account/model; omit for the default.",
+                crate::config::RoutingMode::Triage => "Optional suggestion: a router model picks the worker model and falls back to this account/model; omit for the default.",
                 crate::config::RoutingMode::Orchestrator if r.default_is_own() => "Optional account/model from the worker roster; omit to use your own model.",
                 crate::config::RoutingMode::Orchestrator => "Optional account/model from the worker roster; omit for the default.",
-            };
+            }};
             if r.default_is_own() && !r.has_choice() {
                 // Only the default is available: a one-item enum is noise.
                 return json!({"type":"string", "description":"Omit: no alternate worker models are available; workers use your own model."});
@@ -974,41 +980,50 @@ fn build_item_config(
     Ok(cfg)
 }
 
-/// M6: ask the judge for a worker model when `routing = "judge"` and no
-/// override or agent file pins one. `None` means "no judge involved";
-/// `Some(Err)` is a judge failure the dispatch falls back from. Never fails
-/// the dispatch itself and never waits longer than the judge timeout.
-async fn judge_item(
+/// M6: ask the triage for a worker model when `routing = "triage"` and no
+/// override or agent file pins one. `None` means "no triage involved";
+/// `Some(Err)` is a triage failure the dispatch falls back from. Never fails
+/// the dispatch itself and never waits longer than the triage timeout.
+async fn triage_item(
     l: &Launcher, cfg: &AgentConfig, item: &AgentItem, task: &str, cwd: &Path,
-) -> Option<Result<crate::router::JudgeDecision, String>> {
+) -> Option<Result<crate::router::TriageDecision, String>> {
     let routing = l.spec.routing.as_ref()?;
-    if routing.mode != crate::config::RoutingMode::Judge || routing.pinned(&cfg.name, item.role.as_deref(), cfg.model.as_deref()) {
+    if routing.mode != crate::config::RoutingMode::Triage || routing.pinned(&cfg.name, item.role.as_deref(), cfg.model.as_deref()) {
         return None;
     }
     let additional = crate::config::project_worker_pool(cwd).ok()?;
-    let roster: Vec<&WorkerModel> = routing.models.iter().filter(|m| routing.allows(m, additional.as_ref())).collect();
-    if roster.is_empty() {
+    let parent = l.spec.parent.as_ref()?;
+    let profile_auto = routing.preference.is_some();
+    let needs = BriefNeeds::new(task, if cfg.system_prompt.trim().is_empty() { &cfg.description } else { &cfg.system_prompt });
+    let roster: Vec<&WorkerModel> = routing.models.iter().filter(|m| {
+        routing.allows(m, additional.as_ref()) && (!profile_auto || needs.check(m).is_ok())
+            && worker_block(&l.registry, &l.spec, &m.account, &m.model).is_none()
+    }).collect();
+    if roster.is_empty() || (profile_auto && roster.len() == 1) {
         return None;
     }
     let role = item.role.as_deref().or((!cfg.description.trim().is_empty()).then_some(cfg.description.as_str()));
-    let input = crate::router::JudgeInput { brief: task, description: item.description.as_deref(), role, roster: &roster };
-    let provider: Arc<dyn crate::agent::loop_::Provider> = match &routing.judge_provider {
-        Some(p) => Arc::clone(p),
-        None => match l.spec.parent.as_ref().ok_or(()).and_then(|p| routing.judge_endpoint(p, |k| std::env::var(k).ok()).map_err(|_| ())) {
-            Ok(ep) => Arc::from(crate::provider::build(
+    let input = crate::router::TriageInput { brief: task, description: item.description.as_deref(), role, roster: &roster };
+    let provider = match &routing.triage_provider {
+        Some(p) => p.as_ref(),
+        None => {
+            let Ok(ep) = routing.triage_endpoint(parent, |k| std::env::var(k).ok()) else {
+                // Never echo a resolver error: it can name key sources.
+                return Some(Err("triage model unavailable".into()));
+            };
+            if let Some(reason) = worker_block(&l.registry, &l.spec, &ep.account_id, &ep.model) {
+                return Some(Err(format!("triage: {reason}")));
+            }
+            let built = crate::provider::build(
                 crate::provider::ApiKind::from_config_opt(ep.api_kind.as_deref()), &ep.base_url, &ep.api_key, &ep.model, Some(ep.vendor()), ep.inline_think_tags,
-            )),
-            // Never echo a resolver error: it can name key sources.
-            Err(_) => return Some(Err("judge model unavailable".into())),
-        },
-    };
-    let mut out = crate::router::ask(provider.as_ref(), &input, routing.judge_timeout).await;
-    if let Ok(d) = out.as_mut() {
-        if let Some(parent) = l.spec.parent.as_ref() {
-            d.reason = redact(&d.reason, parent);
+            );
+            let built = crate::provider::latency::wrap(built, Some(routing.home.clone()), &ep.account_id, &ep.model);
+            let mut out = crate::router::ask(built.as_ref(), &input, routing.triage_timeout).await;
+            if let Ok(d) = out.as_mut() { d.reason = redact(&redact(&d.reason, &ep), parent); }
+            return Some(out);
         }
-    }
-    Some(out)
+    };
+    Some(crate::router::ask(provider, &input, routing.triage_timeout).await)
 }
 
 /// Resolve + override + validate + run one dispatch item, waiting for it.
@@ -1029,8 +1044,8 @@ async fn run_item(
         Ok(cfg) => cfg,
         Err(soft) => return soft,
     };
-    let judged = judge_item(l, &cfg, item, task, run_cwd).await;
-    match prepare_routed_run(l, &cfg, task, run_cwd, item.description.as_deref(), item.name.as_deref(), item.isolation.as_deref(), item.model.as_deref(), item.model_reason.as_deref(), item.role.as_deref(), judged) {
+    let triaged = triage_item(l, &cfg, item, task, run_cwd).await;
+    match prepare_routed_run(l, &cfg, task, run_cwd, item.description.as_deref(), item.name.as_deref(), item.isolation.as_deref(), item.model.as_deref(), item.model_reason.as_deref(), item.role.as_deref(), triaged) {
         Ok(prepared) if l.registry.detach_foreground() => spawn_detached(&l.registry, prepared).result().await,
         Ok(prepared) => run_body(&l.registry, prepared).await,
         Err(soft) => soft,
@@ -1051,8 +1066,8 @@ async fn run_item_background(
         Ok(cfg) => cfg,
         Err(soft) => return soft,
     };
-    let judged = judge_item(l, &cfg, item, task, run_cwd).await;
-    match prepare_routed_run(l, &cfg, task, run_cwd, item.description.as_deref(), item.name.as_deref(), item.isolation.as_deref(), item.model.as_deref(), item.model_reason.as_deref(), item.role.as_deref(), judged) {
+    let triaged = triage_item(l, &cfg, item, task, run_cwd).await;
+    match prepare_routed_run(l, &cfg, task, run_cwd, item.description.as_deref(), item.name.as_deref(), item.isolation.as_deref(), item.model.as_deref(), item.model_reason.as_deref(), item.role.as_deref(), triaged) {
         Ok(prepared) => spawn_background(&l.registry, prepared),
         Err(soft) => soft,
     }
@@ -1975,7 +1990,7 @@ fn resolve_worker_model(
     });
     let route = RouteRecord {
         account: endpoint.as_ref().map(|p| p.account_id.clone()),
-        model: endpoint.as_ref().map(|p| p.model.clone()).or_else(|| agent.model.clone()),
+        model: endpoint.as_ref().map(|p| p.model.clone()),
         source: None, reason: None,
     };
     Ok((endpoint, route))
@@ -2028,14 +2043,15 @@ impl BriefNeeds {
     }
 }
 
-fn worker_block(reg: &AgentRegistry, spec: &ChildLaunchSpec, account: &str, model: &str) -> Option<&'static str> {
-    if reg.account_down(account) {
-        Some("account circuit open")
-    } else if reg.remaining_tokens(&spec.budget, account, model) == Some(0) {
-        Some("budget")
-    } else {
-        None
-    }
+fn worker_block(reg: &AgentRegistry, spec: &ChildLaunchSpec, account: &str, model: &str) -> Option<String> {
+    crate::config::disabled_model(&spec.disabled_models, account, model)
+        .or_else(|| reg.account_down(account).then(|| "account circuit open".into()))
+        .or_else(|| spec.health_home.as_deref().and_then(|home| crate::provider::health::snapshot(home).block(account, model)))
+        .or_else(|| (reg.remaining_tokens(&spec.budget, account, model) == Some(0)).then(|| "budget".into()))
+}
+
+fn blocked_route_note(block: &str) -> String {
+    if block == "budget" { "downgraded: budget".into() } else { format!("fallback: {block}") }
 }
 
 impl WorkerPlan {
@@ -2127,11 +2143,66 @@ fn prepare_run(
     prepare_routed_run(l, agent, task, cwd, label, name, isolation, None, None, None, None)
 }
 
+/// Pick the first usable route from the preference order (Auto first
+/// promotes the Triage choice). Return the remaining roster for failover.
+fn select_profile_worker<'a>(
+    l: &Launcher, routing: &'a WorkerRouting, parent: &ResolvedEndpoint, needs: BriefNeeds,
+    additional: Option<&crate::config::WorkersSection>,
+    triaged: Option<Result<crate::router::TriageDecision, String>>,
+) -> Result<(ResolvedEndpoint, RouteRecord, Vec<WorkerModel>, Option<String>), ToolOutput> {
+    let mut candidates = routing.ranked(additional);
+    let mut triage_pick = None;
+    let mut note = None;
+    match triaged {
+        Some(Ok(d)) => {
+            if let Some(i) = candidates.iter().position(|m| m.id == d.model) {
+                let pick = candidates.remove(i);
+                candidates.insert(0, pick);
+                triage_pick = Some(d);
+            } else {
+                note = Some("triage fallback: model is not in the active worker pool".into());
+            }
+        }
+        Some(Err(e)) => note = Some(format!("triage fallback: {e}")),
+        None => {}
+    }
+    let (source, why) = routing.preference_route();
+    let mut remaining = candidates.into_iter();
+    let mut unavailable = None;
+    while let Some(m) = remaining.next() {
+        let resolved = needs.check(m).and_then(|()| {
+            if let Some(block) = worker_block(&l.registry, &l.spec, &m.account, &m.model) {
+                return Err(format!("{}: {block}", m.id));
+            }
+            routing.endpoint(parent, m, |k| std::env::var(k).ok())
+                .map_err(|_| format!("{}: endpoint unavailable", m.id))
+        });
+        match resolved {
+            Ok(ep) => {
+                let (source, reason) = if let Some(d) = triage_pick.take() {
+                    ("triage", redact(&redact(&d.reason, parent), &ep))
+                } else {
+                    (source, note.clone().unwrap_or_else(|| why.into()))
+                };
+                let route = RouteRecord { account: Some(m.account.clone()), model: Some(m.model.clone()),
+                    source: Some(source.into()), reason: Some(reason.chars().take(200).collect()) };
+                let fallbacks = remaining.filter(|next| routing.may_fallback(m, next)).cloned().collect();
+                return Ok((ep, route, fallbacks, note));
+            }
+            Err(e) => {
+                if triage_pick.take().is_some() { note = Some(format!("triage fallback: {e}")); }
+                unavailable.get_or_insert(e);
+            }
+        }
+    }
+    Err(soft_error(unavailable.unwrap_or_else(|| "No worker models in the active profile/project pool".into())))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn prepare_routed_run(
     l: &Launcher, agent: &AgentConfig, task: &str, cwd: &Path, label: Option<&str>,
     name: Option<&str>, isolation: Option<&str>, choice: Option<&str>, reason: Option<&str>, role: Option<&str>,
-    judged: Option<Result<crate::router::JudgeDecision, String>>,
+    triaged: Option<Result<crate::router::TriageDecision, String>>,
 ) -> Result<PreparedRun, ToolOutput> {
     let reg = &*l.registry;
     let tools = agent.tools.clone().unwrap_or_default();
@@ -2140,69 +2211,76 @@ fn prepare_routed_run(
     let (endpoint, route) = if let (Some(routing), Some(parent)) = (&l.spec.routing, &l.spec.parent) {
         let additional = crate::config::project_worker_pool(cwd).map_err(soft_error)?;
         let needs = BriefNeeds::new(task, if agent.system_prompt.trim().is_empty() { &agent.description } else { &agent.system_prompt });
-        let (model, mut route) = match judged {
-            None => {
-                let (model, route) = routing.select(&agent.name, role, agent.model.as_deref(), choice, reason, additional.as_ref()).map_err(soft_error)?;
-                needs.check(model).map_err(soft_error)?;
-                (model, route)
-            }
-            Some(judged) => {
-                // M6: the judge's pick passes the same guardrails as an
-                // orchestrator pick; any failure falls back to the
-                // orchestrator's suggestion, then the worker default.
-                let mut note = match judged {
-                    Ok(d) => match routing.select_from(&agent.name, role, agent.model.as_deref(), Some(&d.model), Some(&d.reason), "judge", additional.as_ref()) {
-                        Err(_) => Err(format!("judge fallback: {} is not in the pool", d.model.chars().filter(|c| !c.is_control()).take(80).collect::<String>())),
-                        Ok((m, _)) if needs.check(m).is_err() => Err(format!("judge fallback: {}", needs.check(m).unwrap_err())),
-                        Ok((m, _)) if worker_block(reg, &l.spec, &m.account, &m.model).is_some() => {
-                            Err(format!("judge fallback: {} blocked ({})", m.id, worker_block(reg, &l.spec, &m.account, &m.model).unwrap_or_default()))
-                        }
-                        Ok(ok) => Ok(ok),
-                    },
-                    Err(e) => Err(format!("judge fallback: {e}")),
-                };
-                if let Err(n) = &note {
-                    let suggested = routing.select(&agent.name, role, agent.model.as_deref(), choice, reason, additional.as_ref())
-                        .ok().filter(|(m, _)| needs.check(m).is_ok());
-                    let n = n.clone();
-                    note = match suggested {
-                        Some(ok) => Ok(ok),
-                        None => {
-                            let (model, route) = routing.select(&agent.name, role, agent.model.as_deref(), None, None, additional.as_ref()).map_err(soft_error)?;
-                            needs.check(model).map_err(soft_error)?;
-                            Ok((model, route))
-                        }
-                    };
-                    route_note = Some(n);
-                }
-                let (model, mut route) = note.map_err(soft_error)?;
-                if route.reason.is_none() { route.reason = route_note.clone(); }
-                (model, route)
-            }
-        };
-        let mut fallbacks = routing.fallbacks(model, additional.as_ref());
-        if let Some(i) = fallbacks.iter().position(|m| m.id == model.id) {
-            fallbacks.drain(..=i);
-        }
-        let mut seen = HashSet::from([model.id.as_str()]);
-        let mut worker = WorkerPlan {
-            spec: l.spec.clone(), program: l.program.clone(), cwd: cwd.into(), tools: tools.clone(), needs,
-            fallbacks: fallbacks.into_iter().filter(|m| seen.insert(m.id.as_str())).cloned().collect(),
-        };
-        let selected = if let Some(block) = worker_block(reg, &l.spec, &model.account, &model.model) {
-            let note = if block == "budget" { "downgraded: budget" } else { "fallback: account circuit open" };
-            let selected = worker.fallback(reg, note).ok_or_else(|| soft_error(format!("Cannot start {}: {block}; no eligible fallback", model.id)))?;
-            route_note = Some(note.to_owned());
-            selected
+        if routing.preference.is_some() && !routing.pinned(&agent.name, role, agent.model.as_deref()) {
+            let (ep, route, fallbacks, note) = select_profile_worker(l, routing, parent, needs, additional.as_ref(), triaged)?;
+            route_note = note;
+            plan = Some(WorkerPlan { spec: l.spec.clone(), program: l.program.clone(), cwd: cwd.into(), tools: tools.clone(), needs, fallbacks });
+            (Some(ep), route)
         } else {
-            let ep = routing.endpoint(parent, model, |k| std::env::var(k).ok()).map_err(soft_error)?;
-            if let Some(reason) = route.reason.as_mut() {
-                *reason = redact(&redact(reason, parent), &ep).chars().take(200).collect();
+            let (model, mut route) = match triaged {
+                None => {
+                    let (model, route) = routing.select(&agent.name, role, agent.model.as_deref(), choice, reason, additional.as_ref()).map_err(soft_error)?;
+                    needs.check(model).map_err(soft_error)?;
+                    (model, route)
+                }
+                Some(triaged) => {
+                    // M6: the triage's pick passes the same guardrails as an
+                    // orchestrator pick; any failure falls back to the
+                    // orchestrator's suggestion, then the worker default.
+                    let mut note = match triaged {
+                        Ok(d) => match routing.select_from(&agent.name, role, agent.model.as_deref(), Some(&d.model), Some(&d.reason), "triage", additional.as_ref()) {
+                            Err(_) => Err("triage fallback: model is not in the active worker pool".into()),
+                            Ok((m, _)) if needs.check(m).is_err() => Err(format!("triage fallback: {}", needs.check(m).unwrap_err())),
+                            Ok((m, _)) if worker_block(reg, &l.spec, &m.account, &m.model).is_some() => {
+                                Err(format!("triage fallback: {} blocked ({})", m.id, worker_block(reg, &l.spec, &m.account, &m.model).unwrap_or_default()))
+                            }
+                            Ok(ok) => Ok(ok),
+                        },
+                        Err(e) => Err(format!("triage fallback: {e}")),
+                    };
+                    if let Err(n) = &note {
+                        let suggested = routing.select(&agent.name, role, agent.model.as_deref(), choice, reason, additional.as_ref())
+                            .ok().filter(|(m, _)| needs.check(m).is_ok());
+                        let n = n.clone();
+                        note = match suggested {
+                            Some(ok) => Ok(ok),
+                            None => {
+                                let (model, route) = routing.select(&agent.name, role, agent.model.as_deref(), None, None, additional.as_ref()).map_err(soft_error)?;
+                                needs.check(model).map_err(soft_error)?;
+                                Ok((model, route))
+                            }
+                        };
+                        route_note = Some(n);
+                    }
+                    let (model, mut route) = note.map_err(soft_error)?;
+                    if route.reason.is_none() { route.reason = route_note.clone(); }
+                    (model, route)
+                }
+            };
+            let mut fallbacks = routing.fallbacks(model, additional.as_ref());
+            if let Some(i) = fallbacks.iter().position(|m| m.id == model.id) {
+                fallbacks.drain(..=i);
             }
-            (ep, route)
-        };
-        plan = Some(worker);
-        (Some(selected.0), selected.1)
+            let mut seen = HashSet::from([model.id.as_str()]);
+            let mut worker = WorkerPlan {
+                spec: l.spec.clone(), program: l.program.clone(), cwd: cwd.into(), tools: tools.clone(), needs,
+                fallbacks: fallbacks.into_iter().filter(|m| seen.insert(m.id.as_str())).cloned().collect(),
+            };
+            let selected = if let Some(block) = worker_block(reg, &l.spec, &model.account, &model.model) {
+                let note = blocked_route_note(&block);
+                let selected = worker.fallback(reg, &note).ok_or_else(|| soft_error(format!("Cannot start {}: {block}; no eligible fallback", model.id)))?;
+                route_note = Some(note);
+                selected
+            } else {
+                let ep = routing.endpoint(parent, model, |k| std::env::var(k).ok()).map_err(soft_error)?;
+                if let Some(reason) = route.reason.as_mut() {
+                    *reason = redact(&redact(reason, parent), &ep).chars().take(200).collect();
+                }
+                (ep, route)
+            };
+            plan = Some(worker);
+            (Some(selected.0), selected.1)
+        }
     } else {
         let resolved = resolve_worker_model(&l.spec, agent, cwd, choice, reason, role)?;
         if let Some(ep) = &resolved.0 {
@@ -2219,7 +2297,14 @@ fn prepare_routed_run(
     let (id, dir) = reg
         .reserve(&crate::paths::project_agents_dir(cwd))
         .map_err(|e| soft_error(format!("Cannot start agent {:?}: {e}", agent.name)))?;
-    reg.record_route(&id, route.clone(), l.spec.routing.is_some());
+    let console_note = route_note.as_deref().zip(endpoint.as_ref()).map(|(note, ep)| {
+        let note = redact(note, ep);
+        match l.spec.parent.as_ref() {
+            Some(parent) => redact(&note, parent),
+            None => note,
+        }
+    });
+    reg.record_route_with_note(&id, route.clone(), l.spec.routing.is_some(), console_note.as_deref());
     let role = if agent.system_prompt.trim().is_empty() {
         (!agent.description.trim().is_empty()).then(|| agent.description.clone())
     } else {
@@ -2367,12 +2452,8 @@ pub(crate) async fn run_body(reg: &AgentRegistry, prepared: PreparedRun) -> Tool
         let account_limit = endpoint.as_ref().and_then(|ep| {
             policy.account_limits.get(&ep.account_id).map(|&n| (ep.account_id.as_str(), n))
         });
-        let frontier_limit = endpoint.as_ref().and_then(|ep| {
-            let model = policy.routing.as_ref().and_then(|r| r.metadata(&ep.account_id, &ep.model));
-            let tier = model.and_then(|m| m.tags.tier)
-                .or_else(|| crate::models::lookup(&ep.model).and_then(|m| m.metadata.tier));
-            (tier == Some(crate::models::Tier::Frontier)).then_some(policy.budget.max_frontier_parallel).flatten()
-        });
+        let frontier_limit = endpoint.as_ref().filter(|ep| crate::models::is_frontier(&ep.model))
+            .and(policy.budget.max_frontier_parallel);
         let permits = reg.acquire_worker(account_limit, frontier_limit).await;
         if reg.is_closed() { break failed_output("worker registry is shutting down", ""); }
         let mut remaining = None;
@@ -2380,9 +2461,9 @@ pub(crate) async fn run_body(reg: &AgentRegistry, prepared: PreparedRun) -> Tool
             remaining = reg.remaining_tokens(&policy.budget, &ep.account_id, &ep.model);
             if let Some(block) = worker_block(reg, &policy, &ep.account_id, &ep.model) {
                 drop(permits);
-                let note = if block == "budget" { "downgraded: budget" } else { "fallback: account circuit open" };
+                let note = blocked_route_note(&block);
                 if !retried {
-                    if let Some((next, route)) = plan.as_mut().and_then(|p| p.fallback(reg, note)) {
+                    if let Some((next, route)) = plan.as_mut().and_then(|p| p.fallback(reg, &note)) {
                         if persist_fallback_route(&dir, &route, ep).is_ok() {
                             reg.record_route(&id, route, true);
                             notes.push(note.into());
@@ -2430,7 +2511,9 @@ pub(crate) async fn run_body(reg: &AgentRegistry, prepared: PreparedRun) -> Tool
                     if let Some(text) = meta[key].as_str() { meta[key] = json!(redact(text, ep)); }
                 }
             }
-            if kind == ErrorKind::Auth {
+            if kind == ErrorKind::Auth && policy.health_home.as_deref().is_none_or(|home| {
+                crate::provider::health::snapshot(home).block(&ep.account_id, &ep.model).is_none()
+            }) {
                 reg.trip_account(&ep.account_id);
                 notes.push(format!("account {} circuit opened for 10 minutes", ep.account_id));
             }
@@ -2835,7 +2918,16 @@ pub(crate) fn prepare_continue(l: &Launcher, id: &str, dir: &Path, cwd: &Path) -
             .map_err(|soft| soft.content)?;
         l.registry.record_route(id, route, true);
         ep
-    } else { l.spec.parent.clone() };
+    } else {
+        let ep = l.spec.parent.clone();
+        // This continuation uses today's endpoint, not the one in the old brief.
+        l.registry.record_route(id, RouteRecord {
+            account: ep.as_ref().map(|ep| ep.account_id.clone()),
+            model: ep.as_ref().map(|ep| ep.model.clone()),
+            ..Default::default()
+        }, false);
+        ep
+    };
     let mut command = l.program.command();
     command
         .args(build_child_args(&l.spec.limits, dir, &tools, endpoint.as_ref()))
@@ -3279,6 +3371,27 @@ mod tests {
             envs2.iter().any(|(k, v)| *k == "NANOPI_RUN_ID" && v.is_none()),
             "{envs2:?}"
         );
+    }
+
+    #[test]
+    fn legacy_worker_continuation_records_the_endpoint_actually_passed_to_child() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut l = Launcher {
+            registry: AgentRegistry::new(&crate::config::AgentConfig::default()),
+            spec: ChildLaunchSpec::default(),
+            program: ChildProgram { program: PathBuf::from("true"), leading_args: Vec::new() },
+        };
+        let (id, dir) = l.registry.reserve(tmp.path()).unwrap();
+        l.registry.record_route(&id, RouteRecord { model: Some("old-model".into()), ..Default::default() }, false);
+        l.spec.parent = Some(endpoint_fixture("new-model"));
+        let prepared = prepare_continue(&l, &id, &dir, tmp.path()).unwrap();
+        assert_eq!(prepared.endpoint.unwrap().model, "new-model");
+        assert_eq!(l.registry.snapshot()[0].route.model.as_deref(), Some("new-model"));
+
+        l.spec.parent = None;
+        let prepared = prepare_continue(&l, &id, &dir, tmp.path()).unwrap();
+        assert!(prepared.endpoint.is_none());
+        assert!(l.registry.snapshot()[0].route.model.is_none());
     }
 
     #[test]
@@ -4239,6 +4352,65 @@ fallback = ['beta/org/fallback', 'beta/org/third']
     }
 
     #[cfg(unix)]
+    #[tokio::test]
+    async fn profile_preferences_route_only_eligible_workers_and_fail_over() {
+        use crate::config::WorkPreference;
+        let (home, mut l) = guarded_launcher(&fake_provider("server", ""));
+        let store = crate::account::AccountStore::load_in(home.path()).unwrap();
+        let parent = l.spec.parent.clone().unwrap();
+        let mut cfg: crate::config::Config = toml::from_str(r#"
+[orchestrator]
+model = 'alpha/gpt-5.4'
+triage_model = 'beta/triage-only'
+preference = 'fast'
+[workers]
+pool = ['alpha/gpt-5.4', 'beta/org/fallback', 'alpha/gpt-5.4-mini']
+[workers.tiers]
+'beta/org/fallback' = 'frontier'
+'alpha/gpt-5.4' = 'mid'
+"#).unwrap();
+        let configure = |l: &mut Launcher, cfg: &crate::config::Config| l.spec.configure(home.path(), store.clone(), cfg, parent.clone());
+        configure(&mut l, &cfg);
+        let routing = l.spec.routing.as_ref().unwrap();
+        assert_eq!(routing.ranked(None)[0].id, "alpha/gpt-5.4");
+        let record = |id, ms| crate::provider::latency::record(home.path(), id, None, Duration::from_millis(ms)).unwrap();
+        record("beta/triage-only", 1);
+        record("beta/org/fallback", 50);
+        record("alpha/gpt-5.4", 7);
+        record("alpha/gpt-5.4", 13);
+        assert_eq!(routing.ranked(None).iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            ["alpha/gpt-5.4", "beta/org/fallback", "alpha/gpt-5.4-mini"]);
+        let prepared = prepare_routed_run(&l, &agent_fixture(), "fixed brief body", home.path(), None, None, None,
+            Some("alpha/gpt-5.4-mini"), None, None, None).unwrap();
+        let out = run_body(&l.registry, prepared).await.metadata.unwrap();
+        assert_eq!(out["model"], "org/fallback");
+        assert_eq!(out["status"], "completed");
+
+        cfg.orchestrator.as_mut().unwrap().preference = Some(WorkPreference::HighQuality);
+        cfg.workers.as_mut().unwrap().pool.as_mut().unwrap().push("beta/gpt-5.6".parse().unwrap());
+        configure(&mut l, &cfg);
+        let r = l.spec.routing.as_ref().unwrap();
+        assert_eq!(r.ranked(None)[0].id, "beta/gpt-5.6");
+        cfg.workers.as_mut().unwrap().pool.as_mut().unwrap().pop();
+        let project = crate::config::WorkersSection { pool: Some(vec!["alpha/gpt-5.4-mini".parse().unwrap()]), ..Default::default() };
+        assert_eq!(r.ranked(Some(&project))[0].id, "alpha/gpt-5.4-mini");
+
+        cfg.orchestrator.as_mut().unwrap().preference = Some(WorkPreference::Auto);
+        configure(&mut l, &cfg);
+        let r = l.spec.routing.as_ref().unwrap();
+        assert_eq!(l.spec.parent.as_ref().unwrap().model, "gpt-5.4");
+        assert_eq!(r.triage_endpoint(&parent, |_| None).unwrap().model, "triage-only");
+        let needs = BriefNeeds::new("", "");
+        let decide = |model: &str| Some(Ok(crate::router::TriageDecision { model: model.into(), reason: "fit".into() }));
+        let (ep, route, _, _) = select_profile_worker(&l, r, &parent, needs, None, decide("beta/org/fallback")).unwrap();
+        assert_eq!(ep.model, "org/fallback");
+        assert_eq!(route.source.as_deref(), Some("triage"));
+        let (ep, _, _, note) = select_profile_worker(&l, r, &parent, needs, Some(&project), decide("beta/org/fallback")).unwrap();
+        assert_eq!(ep.model, "gpt-5.4-mini");
+        assert!(note.unwrap().contains("not in the active worker pool"));
+    }
+
+    #[cfg(unix)]
     fn fake_provider(kind: &str, extra: &str) -> String {
         let failure = json!({"session_id":"s","model":"untrusted","account":"untrusted",
             "finish_reason":"error","duration_ms":1,"usage":{"input_tokens":3},"messages":[],
@@ -4260,17 +4432,17 @@ fallback = ['beta/org/fallback', 'beta/org/third']
     }
 
     #[cfg(unix)]
-    fn judged_launcher(reply: &'static str, delay: Duration) -> (tempfile::TempDir, Launcher) {
+    fn triaged_launcher(reply: &'static str, delay: Duration) -> (tempfile::TempDir, Launcher) {
         let (home, mut l) = guarded_launcher(&format!("echo '{OK_ENV}'"));
         let mut r = (**l.spec.routing.as_ref().unwrap()).clone();
-        r.mode = crate::config::RoutingMode::Judge;
-        r.judge_timeout = Duration::from_millis(200);
-        r.judge_provider = Some(Arc::new(crate::router::tests::Canned(reply, delay)));
+        r.mode = crate::config::RoutingMode::Triage;
+        r.triage_timeout = Duration::from_millis(200);
+        r.triage_provider = Some(Arc::new(crate::router::tests::Canned(reply, delay)));
         l.spec.routing = Some(Arc::new(r));
         (home, l)
     }
 
-    fn judged_item(model: Option<&str>) -> AgentItem {
+    fn triaged_item(model: Option<&str>) -> AgentItem {
         AgentItem {
             agent: None, task: "rename a variable".into(), cwd: None, role: None, tools: None,
             model: model.map(Into::into), model_reason: model.map(|_| "suggested".into()),
@@ -4278,25 +4450,25 @@ fallback = ['beta/org/fallback', 'beta/org/third']
         }
     }
 
-    /// M6: the judge decides; every judge failure falls back to the
+    /// M6: the triage decides; every triage failure falls back to the
     /// orchestrator's suggestion, then the default, and still dispatches.
     #[cfg(unix)]
     #[tokio::test]
-    async fn m6_judge_routes_and_every_failure_falls_back_without_blocking() {
+    async fn m6_triage_routes_and_every_failure_falls_back_without_blocking() {
         let ok = r#"{"model":"alpha/gpt-5.4-mini","reason":"small edit"}"#;
         for (reply, delay, suggestion, model, source, note) in [
-            (ok, Duration::ZERO, Some("beta/org/third"), "gpt-5.4-mini", "judge", None),
-            ("I would pick the mini one", Duration::ZERO, Some("beta/org/third"), "org/third", "orchestrator", Some("judge fallback: judge reply has no JSON")),
-            (r#"{"model":"beta/outside","reason":"x"}"#, Duration::ZERO, Some("beta/org/third"), "org/third", "orchestrator", Some("judge fallback: beta/outside is not in the pool")),
-            (r#"{"model":"beta/outside"}"#, Duration::ZERO, None, "gpt-5.4", "default", Some("not in the pool")),
-            (ok, Duration::from_secs(60), Some("beta/org/third"), "org/third", "orchestrator", Some("judge fallback: judge timed out")),
+            (ok, Duration::ZERO, Some("beta/org/third"), "gpt-5.4-mini", "triage", None),
+            ("I would pick the mini one", Duration::ZERO, Some("beta/org/third"), "org/third", "orchestrator", Some("triage fallback: triage reply has no JSON")),
+            (r#"{"model":"beta/outside","reason":"x"}"#, Duration::ZERO, Some("beta/org/third"), "org/third", "orchestrator", Some("triage fallback: model is not in the active worker pool")),
+            (r#"{"model":"beta/outside"}"#, Duration::ZERO, None, "gpt-5.4", "default", Some("not in the active worker pool")),
+            (ok, Duration::from_secs(60), Some("beta/org/third"), "org/third", "orchestrator", Some("triage fallback: triage timed out")),
         ] {
-            let (cwd, l) = judged_launcher(reply, delay);
-            let item = judged_item(suggestion);
+            let (cwd, l) = triaged_launcher(reply, delay);
+            let item = triaged_item(suggestion);
             let started = std::time::Instant::now();
             let out = run_item(&l, &item, &item.task, AgentScope::User, cwd.path()).await;
-            // The slow judge would answer after 60s; the 200ms timeout wins.
-            assert!(started.elapsed() < Duration::from_secs(30), "judge must not block dispatch: {:?}", started.elapsed());
+            // The slow triage would answer after 60s; the 200ms timeout wins.
+            assert!(started.elapsed() < Duration::from_secs(30), "triage must not block dispatch: {:?}", started.elapsed());
             assert!(!out.is_error, "{}", out.content);
             let e = &l.registry.snapshot()[0];
             assert_eq!(e.route.model.as_deref(), Some(model), "{reply}");
@@ -4310,15 +4482,15 @@ fallback = ['beta/org/fallback', 'beta/org/third']
         }
     }
 
-    /// Overrides and fixed routing keep the judge out entirely.
+    /// Overrides and fixed routing keep the triage out entirely.
     #[cfg(unix)]
     #[tokio::test]
-    async fn m6_judge_skipped_when_an_override_pins_the_model() {
-        let (cwd, mut l) = judged_launcher(r#"{"model":"alpha/gpt-5.4-mini"}"#, Duration::ZERO);
-        let mut item = judged_item(None);
+    async fn m6_triage_skipped_when_an_override_pins_the_model() {
+        let (cwd, mut l) = triaged_launcher(r#"{"model":"alpha/gpt-5.4-mini"}"#, Duration::ZERO);
+        let mut item = triaged_item(None);
         item.role = Some("verifier".into());
         let mut r = (**l.spec.routing.as_ref().unwrap()).clone();
-        r.judge_provider = Some(Arc::new(crate::router::tests::Canned("{}", Duration::from_secs(60))));
+        r.triage_provider = Some(Arc::new(crate::router::tests::Canned("{}", Duration::from_secs(60))));
         r.policy_overrides_for_test("verifier", "beta/org/third");
         l.spec.routing = Some(Arc::new(r));
         let started = std::time::Instant::now();
@@ -4359,6 +4531,25 @@ fallback = ['beta/org/fallback', 'beta/org/third']
         let out = run_single(&l, &agent_fixture(), "fixed brief body", cwd.path(), None, None, None).await;
         assert!(out.is_error);
         assert_eq!(std::fs::read_to_string(cwd.path().join("attempts")).unwrap(), "org/fallback\norg/third\n");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn disabled_and_unhealthy_workers_are_skipped_before_launch() {
+        let (cwd, mut l) = guarded_launcher(&format!("echo \"${{12}}\" >> attempts; echo '{OK_ENV}'"));
+        let home = tempfile::tempdir().unwrap();
+        l.spec.health_home = Some(home.path().into());
+        l.spec.disabled_models = vec!["alpha/*".parse().unwrap()];
+        let out = run_single(&l, &agent_fixture(), "fixed brief body", cwd.path(), None, None, None).await;
+        assert!(!out.is_error && out.content.contains("fallback: disabled by profile rule alpha/*"), "{}", out.content);
+        assert_eq!(out.metadata.unwrap()["account"], "beta");
+        l.spec.disabled_models.clear();
+        crate::provider::health::observe(home.path(), "alpha", "gpt-5.4", crate::provider::health::now(),
+            Some(crate::provider::ErrorKind::RateLimit)).unwrap();
+        let out = run_single(&l, &agent_fixture(), "fixed brief body", cwd.path(), None, None, None).await;
+        assert!(out.content.contains("model temporarily unavailable: rate limited"), "{}", out.content);
+        assert_eq!(out.metadata.unwrap()["account"], "beta");
+        assert!(!std::fs::read_to_string(cwd.path().join("attempts")).unwrap().contains("gpt-5.4"));
     }
 
     #[cfg(unix)]

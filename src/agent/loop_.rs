@@ -1419,11 +1419,13 @@ impl Agent {
                 usage.output_tokens = usage.output_tokens.max(early.output_tokens);
                 usage.cache_read_tokens = usage.cache_read_tokens.max(early.cache_read_tokens);
                 usage.cache_write_tokens = usage.cache_write_tokens.max(early.cache_write_tokens);
+                usage.cache_sample = usage.cache_sample.or(early.cache_sample);
             }
             self.usage_total.input_tokens = self.usage_total.input_tokens.saturating_add(usage.input_tokens);
             self.usage_total.output_tokens = self.usage_total.output_tokens.saturating_add(usage.output_tokens);
             self.usage_total.cache_read_tokens = self.usage_total.cache_read_tokens.saturating_add(usage.cache_read_tokens);
             self.usage_total.cache_write_tokens = self.usage_total.cache_write_tokens.saturating_add(usage.cache_write_tokens);
+            self.usage_total.record_cache_sample(usage.cache_sample);
             let call_tokens = u64::from(usage.input_tokens) + u64::from(usage.output_tokens);
             turn_tokens = turn_tokens.saturating_add(call_tokens);
             if run_scoped {

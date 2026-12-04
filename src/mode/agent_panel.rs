@@ -354,6 +354,7 @@ mod tests {
             route: Default::default(),
             id: "a1".into(),
             pid: None,
+            transcript_start: None,
             state,
             started: Instant::now(),
             finished: None,

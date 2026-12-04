@@ -112,7 +112,7 @@ struct WireUsage {
     completion_tokens: u32,
     /// OpenAI's prompt_tokens_details.cached_tokens (some providers use flat).
     #[serde(default)]
-    cached_tokens: u32,
+    cached_tokens: Option<u32>,
     #[serde(default)]
     prompt_tokens_details: Option<PromptTokensDetails>,
 }
@@ -120,12 +120,20 @@ struct WireUsage {
 #[derive(Debug, Deserialize)]
 struct PromptTokensDetails {
     #[serde(default)]
-    cached_tokens: u32,
+    cached_tokens: Option<u32>,
 }
 
 impl WireUsage {
-    fn cached(&self) -> u32 {
-        self.prompt_tokens_details.as_ref().map_or(self.cached_tokens, |d| d.cached_tokens)
+    fn normalized(&self) -> Usage {
+        let cached = self.prompt_tokens_details.as_ref().and_then(|d| d.cached_tokens).or(self.cached_tokens);
+        Usage {
+            input_tokens: self.prompt_tokens,
+            output_tokens: self.completion_tokens,
+            cache_read_tokens: cached.unwrap_or_default(),
+            cache_write_tokens: 0,
+            cache_sample: cached.filter(|&hits| self.prompt_tokens > 0 && hits <= self.prompt_tokens)
+                .map(|hits| crate::event::CacheSample { hits: hits.into(), input: self.prompt_tokens.into() }),
+        }
     }
 }
 
@@ -577,7 +585,7 @@ impl OpenAiProvider {
                         // hide a retry keyword.
                         return Err(OpenAiError::Status {
                             status: status.as_u16(),
-                            body: crate::provider::retry::flatten_error_body(&clean, 300),
+                            body: super::http_diagnostic(status.as_u16(), &body_text, &clean),
                         });
                     }
                     let delay =
@@ -743,12 +751,7 @@ impl OpenAiProvider {
                             _ => FinishReason::Unknown,
                         };
                         if let Some(u) = &chunk.usage {
-                            usage_local = Usage {
-                                input_tokens: u.prompt_tokens,
-                                output_tokens: u.completion_tokens,
-                                cache_read_tokens: u.cached(),
-                                cache_write_tokens: 0,
-                            };
+                            usage_local = u.normalized();
                         }
                         let _ = tx
                             .send(AgentEvent::Done {
@@ -759,12 +762,7 @@ impl OpenAiProvider {
                     }
                 }
                 if let Some(u) = chunk.usage {
-                    usage_local = Usage {
-                        input_tokens: u.prompt_tokens,
-                        output_tokens: u.completion_tokens,
-                        cache_read_tokens: u.cached(),
-                        cache_write_tokens: 0,
-                    };
+                    usage_local = u.normalized();
                 }
             }
 
@@ -833,8 +831,11 @@ impl crate::agent::loop_::Provider for OpenAiProvider {
         OpenAiProvider::stream_turn(self, ctx, tx)
             .await
             .map_err(|e| match e {
-                OpenAiError::Http(e) if e.is_connect() || e.is_timeout() || e.is_request() && !e.is_builder() => {
-                    OpenAiError::Transport(e.to_string()).to_string()
+                OpenAiError::Http(e) if e.is_connect() && !e.is_timeout() => {
+                    format!("provider connection failed: {}", super::request_error_detail(&e, &self.api_key, &self.base_url))
+                }
+                OpenAiError::Http(e) if e.is_timeout() || e.is_request() && !e.is_builder() => {
+                    OpenAiError::Transport(super::request_error_detail(&e, &self.api_key, &self.base_url)).to_string()
                 }
                 e => e.to_string(),
             })
@@ -1466,5 +1467,37 @@ mod tests {
         AgentEvent::Start {
             message_id: "x".into(),
         }
+    }
+}
+
+#[cfg(test)]
+mod cache_usage_tests {
+    use super::*;
+
+    #[test]
+    fn nested_and_flat_cache_reports_distinguish_zero_from_missing() {
+        let parse = |body| serde_json::from_str::<WireUsage>(body).unwrap().normalized();
+        let u = parse(r#"{"prompt_tokens":100,"cached_tokens":45,"prompt_tokens_details":{"cached_tokens":30}}"#);
+        assert_eq!((u.input_tokens, u.cache_read_tokens), (100, 30));
+        assert_eq!(u.cache_sample.unwrap().input, 100);
+        let u = parse(r#"{"prompt_tokens":100,"cached_tokens":20,"prompt_tokens_details":{}}"#);
+        assert_eq!(u.cache_sample.unwrap().hits, 20);
+        let u = parse(r#"{"prompt_tokens":100,"cached_tokens":20,"prompt_tokens_details":{"cached_tokens":0}}"#);
+        assert_eq!(u.cache_sample.unwrap().hits, 0);
+        assert!(parse(r#"{"prompt_tokens":100,"prompt_tokens_details":{}}"#).cache_sample.is_none());
+    }
+
+    /// A refused connection must say WHY it failed (the reqwest source
+    /// chain), not just "error sending request".
+    #[tokio::test]
+    async fn connect_failure_reports_underlying_cause() {
+        use crate::provider::Provider;
+        let p = OpenAiProvider::new("http://127.0.0.1:1/v1", "sk-secret-fixture", "m")
+            .with_client(reqwest::Client::builder().no_proxy().build().unwrap());
+        let (tx, _rx) = mpsc::channel(8);
+        let err = Provider::stream_turn(&p, &Context::default(), tx).await.unwrap_err();
+        assert!(err.starts_with("provider connection failed: "), "{err}");
+        assert!(err.to_ascii_lowercase().contains("refused"), "missing cause: {err}");
+        assert!(!err.contains("sk-secret-fixture"), "{err}");
     }
 }

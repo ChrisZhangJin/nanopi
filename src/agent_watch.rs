@@ -316,6 +316,7 @@ mod tests {
             route: Default::default(),
             id: id.into(),
             pid: None,
+            transcript_start: None,
             state,
             started: now - Duration::from_secs(90),
             finished: None,

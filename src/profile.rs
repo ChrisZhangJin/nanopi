@@ -31,7 +31,7 @@
 //! Which profile a process uses, highest priority first:
 //!   1. `--profile NAME` (this run only, not persisted)
 //!   2. `NANOPI_PROFILE` (how agent children inherit their parent's)
-//!   3. the `active_profile` file (written by `/profile use`)
+//!   3. the `active_profile` file (written by `/orchestrator use`)
 //!   4. `default`
 
 use std::path::{Path, PathBuf};
@@ -167,6 +167,316 @@ pub fn create_in(home: &Path, name: &str, copy_from: Option<&Path>) -> Result<Pa
     let path = dir.join("config.toml");
     write_private(&path, &body).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
     Ok(path)
+}
+
+/// Copy the saved config verbatim, never the project layer or credential
+/// files. Legacy key paths resolve against the invocation cwd (or home
+/// expansion), not the profile's directory, so moving the config does not
+/// require a path rewrite. An inline key remains inline in the private copy.
+pub fn copy_as_new_in(home: &Path, source: &str, name: &str) -> Result<PathBuf, String> {
+    use std::{fs, io::ErrorKind::NotFound};
+    validate_name(source)?;
+    validate_name(name)?;
+    if name == DEFAULT {
+        return Err("profile `default` already exists".into());
+    }
+    let source_path = config_path_in(home, source);
+    if !source_path.is_file() {
+        return Err(format!("no saved configuration for profile `{source}`"));
+    }
+    let body = fs::read_to_string(&source_path)
+        .map_err(|_| format!("cannot read profile `{source}`"))?;
+    // Do not include TOML diagnostics: those can echo inline credentials.
+    crate::config::load_profile_config(&source_path)
+        .map_err(|_| format!("invalid configuration for profile `{source}`"))?;
+
+    let root = profiles_dir(home);
+    create_private_dir(&root).map_err(|e| format!("cannot create profiles directory: {e}"))?;
+    if !fs::symlink_metadata(&root).is_ok_and(|m| m.is_dir()) {
+        return Err("profiles directory is not a real directory".into());
+    }
+    let flat = root.join(format!("{name}.toml"));
+    match fs::symlink_metadata(&flat) {
+        Ok(_) => return Err(format!("profile `{name}` already exists")),
+        Err(e) if e.kind() == NotFound => {},
+        Err(e) => return Err(format!("cannot check destination: {e}")),
+    }
+    let dir = dir_in(home, name);
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(&dir).map_err(|e| format!("cannot create new profile `{name}`: {e}"))?;
+    let path = dir.join("config.toml");
+    if let Err(e) = crate::migration::publish(&path, &body, false) {
+        let _ = fs::remove_dir(&dir);
+        return Err(format!("cannot write profile `{name}`: {e}"));
+    }
+    Ok(path)
+}
+
+/// Check whether a profile can be deleted without changing any files.
+/// The caller must separately check which profile is active in the process.
+pub(crate) fn validate_delete_in(home: &Path, name: &str) -> Result<(), String> {
+    delete_paths_in(home, name).map(|_| ())
+}
+
+/// Resolve nested and legacy deletion targets using the same checks for
+/// preflight and removal. Do not follow symlinks to profile entries.
+fn delete_paths_in(home: &Path, name: &str) -> Result<(Option<PathBuf>, Option<PathBuf>), String> {
+    use std::{fs, io::ErrorKind::NotFound};
+
+    validate_name(name)?;
+    if name == DEFAULT {
+        return Err("cannot delete the `default` profile".into());
+    }
+    let root = profiles_dir(home);
+    let missing = || format!("no profile `{name}`");
+    let inspect_error = |path: &Path, e| format!("cannot inspect {}: {e}", path.display());
+    match fs::symlink_metadata(&root) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return Err(format!("{} is not a real directory", root.display())),
+        Err(e) if e.kind() == NotFound => return Err(missing()),
+        Err(e) => return Err(inspect_error(&root, e)),
+    }
+    let nested = root.join(name);
+    let flat = root.join(format!("{name}.toml"));
+    let entry = |path: &Path| match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            Err(format!("refusing to delete symlink {}", path.display()))
+        }
+        Ok(meta) => Ok(Some(meta)),
+        Err(e) if e.kind() == NotFound => Ok(None),
+        Err(e) => Err(inspect_error(path, e)),
+    };
+    let nested_exists = entry(&nested)?.is_some_and(|m| m.is_dir())
+        && entry(&nested.join("config.toml"))?.is_some_and(|m| m.is_file());
+    let flat_exists = entry(&flat)?.is_some_and(|m| m.is_file());
+    if !nested_exists && !flat_exists {
+        return Err(missing());
+    }
+    Ok((nested_exists.then_some(nested), flat_exists.then_some(flat)))
+}
+
+/// Remove a named profile and its private files. The caller must check
+/// that the profile is not in use in this process before asking to delete it.
+pub fn delete_in(home: &Path, name: &str) -> Result<(), String> {
+    let (nested, flat) = delete_paths_in(home, name)?;
+    let remove_error = |path: &Path, e| format!("cannot remove {}: {e}", path.display());
+    // Remove a shadowed legacy file too, or it would become the profile again.
+    if let Some(flat) = flat {
+        std::fs::remove_file(&flat).map_err(|e| remove_error(&flat, e))?;
+    }
+    if let Some(nested) = nested {
+        // remove_dir_all does not follow symlinks inside the directory.
+        std::fs::remove_dir_all(&nested).map_err(|e| remove_error(&nested, e))?;
+    }
+    if read_persisted_in(home).as_deref() == Some(name) {
+        persist_in(home, DEFAULT).map_err(|e| format!("profile removed, but cannot clear active profile: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Rename profile `old` to `new` on disk. Returns the new config path.
+///
+/// * Nested `profiles/<old>/` becomes `profiles/<new>/` with one
+///   `rename`, so private files (`api_key`, a wizard draft) move too.
+/// * Legacy flat `profiles/<old>.toml` becomes `profiles/<new>/config.toml`
+///   in a fresh 0700 folder, and the file is made 0600. A leftover
+///   `profiles/<old>/` folder without a config (a cancelled wizard)
+///   moves along with it, so a key file inside it stays reachable.
+/// * When both exist the flat file is shadowed. Renaming only the folder
+///   would let that file resurrect `old`, and deleting it would destroy
+///   data the user never asked to remove, so the rename is refused until
+///   the user moves or deletes the shadowed file.
+/// * A top-level `api_key_file` that points inside the moved folder (as
+///   an absolute, `~/` or `$HOME/` path) is rewritten to the new folder
+///   with toml_edit, keeping its form and the rest of the file. Relative
+///   paths resolve against the working directory, never the profile
+///   folder, so they are left alone.
+/// * An `active_profile` file naming `old` is updated to `new`.
+///
+/// `default`, symlinked entries and a symlinked profiles root are refused.
+/// The caller must handle a process that currently uses `old`.
+pub fn rename_in(home: &Path, old: &str, new: &str) -> Result<PathBuf, String> {
+    use std::{fs, io::ErrorKind::NotFound};
+
+    validate_name(old)?;
+    validate_name(new)?;
+    if old == DEFAULT || new == DEFAULT {
+        return Err("cannot rename to or from the `default` profile".into());
+    }
+    if old == new {
+        return Err(format!("profile `{old}` already has that name"));
+    }
+    let root = profiles_dir(home);
+    let missing = || format!("no profile `{old}`");
+    match fs::symlink_metadata(&root) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return Err(format!("{} is not a real directory", root.display())),
+        Err(e) if e.kind() == NotFound => return Err(missing()),
+        Err(e) => return Err(format!("cannot inspect {}: {e}", root.display())),
+    }
+    // Serialise with the wizard and account migration, which edit profiles.
+    let _lock = crate::migration::lock_accounts(home)
+        .map_err(|e| format!("cannot lock the nanopi home: {e}"))?;
+    let entry = |path: &Path| match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            Err(format!("refusing to rename symlink {}", path.display()))
+        }
+        Ok(meta) => Ok(Some(meta)),
+        Err(e) if e.kind() == NotFound => Ok(None),
+        Err(e) => Err(format!("cannot inspect {}: {e}", path.display())),
+    };
+    let old_dir = root.join(old);
+    let old_flat = root.join(format!("{old}.toml"));
+    let new_dir = root.join(new);
+    let new_flat = root.join(format!("{new}.toml"));
+    let new_config = new_dir.join("config.toml");
+
+    let dir_meta = entry(&old_dir)?;
+    let old_dir_is_dir = dir_meta.as_ref().is_some_and(|m| m.is_dir());
+    let nested = old_dir_is_dir && match entry(&old_dir.join("config.toml"))? {
+        Some(meta) if meta.is_file() => true,
+        Some(_) => return Err(format!("profile `{old}` config is not a regular file")),
+        None => false,
+    };
+    let flat = entry(&old_flat)?.is_some_and(|m| m.is_file());
+    if !nested && !flat {
+        return Err(missing());
+    }
+    if nested && flat {
+        return Err(format!(
+            "profile `{old}` also has a shadowed legacy file {}; move or delete it first, \
+             or it would become `{old}` again after the rename",
+            old_flat.display()
+        ));
+    }
+    for target in [&new_dir, &new_flat] {
+        if entry(target)?.is_some() {
+            return Err(format!("profile `{new}` already exists ({})", target.display()));
+        }
+    }
+
+    let active_path = active_file(home);
+    let update_active = match entry(&active_path)? {
+        Some(meta) if meta.is_file() => read_persisted_in(home).as_deref() == Some(old),
+        Some(_) => return Err("active profile entry is not a regular file".into()),
+        None => false,
+    };
+    // Plan the credential rewrite before moving anything.
+    let source = if nested { old_dir.join("config.toml") } else { old_flat.clone() };
+    let body = if old_dir_is_dir {
+        fs::read_to_string(&source).map_err(|_| format!("cannot read profile `{old}`"))?
+    } else {
+        String::new()
+    };
+    let rewritten = rewrite_key_file_in(home, &body, &old_dir, &new_dir, old, new)
+        .map_err(|()| format!("cannot safely update configuration for profile `{old}`; check the TOML and credential path"))?;
+
+    // Undo the folder step: move a pre-existing folder back, or remove
+    // the one this call created.
+    let undo_dir = || {
+        let _ = if old_dir_is_dir { fs::rename(&new_dir, &old_dir) } else { fs::remove_dir(&new_dir) };
+    };
+    if old_dir_is_dir {
+        fs::rename(&old_dir, &new_dir)
+            .map_err(|e| format!("cannot rename {}: {e}", old_dir.display()))?;
+    } else {
+        let mut b = fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+        b.create(&new_dir).map_err(|e| format!("cannot create {}: {e}", new_dir.display()))?;
+    }
+    if !nested {
+        // Do not silently accept looser permissions on a legacy profile.
+        let moved = (|| -> std::io::Result<()> {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&new_dir, fs::Permissions::from_mode(0o700))?;
+                fs::set_permissions(&old_flat, fs::Permissions::from_mode(0o600))?;
+            }
+            fs::rename(&old_flat, &new_config)
+        })();
+        if let Err(e) = moved {
+            undo_dir();
+            return Err(format!("cannot move {} into a private folder: {e}", old_flat.display()));
+        }
+    }
+
+    let undo_move = || {
+        if !nested {
+            let _ = fs::rename(&new_config, &old_flat);
+        }
+        undo_dir();
+    };
+    if let Some(updated) = &rewritten {
+        if let Err(e) = crate::migration::publish(&new_config, updated, true) {
+            undo_move();
+            return Err(format!("cannot update api_key_file for profile `{new}`: {e}"));
+        }
+    }
+
+    if update_active {
+        if let Err(e) = crate::migration::publish(&active_path, &format!("{new}\n"), true) {
+            // Restore the original reference before moving its key back.
+            if rewritten.is_some() && crate::migration::publish(&new_config, &body, true).is_err() {
+                return Err(format!("profile moved to `{new}`, but cannot update the active profile file or roll back: {e}"));
+            }
+            undo_move();
+            return Err(format!("cannot update the active profile file: {e}"));
+        }
+    }
+    Ok(new_config)
+}
+
+/// The config `body` with a top-level `api_key_file` under `old_dir`
+/// repointed to `new_dir`, or `None` when nothing needs to change.
+/// `Err(())` means the TOML did not parse; callers must not print the
+/// parser's diagnostics, which can quote inline keys.
+fn rewrite_key_file_in(
+    home: &Path,
+    body: &str,
+    old_dir: &Path,
+    new_dir: &Path,
+    old: &str,
+    new: &str,
+) -> Result<Option<String>, ()> {
+    let mut doc = body.parse::<toml_edit::DocumentMut>().map_err(|_| ())?;
+    let Some(value) = doc.get("api_key_file").and_then(toml_edit::Item::as_value) else {
+        return Ok(None);
+    };
+    let Some(raw) = value.as_str() else { return Ok(None) };
+    let expanded = crate::paths::expand_home_in(raw, home);
+    // Do not rebase cwd-relative references. Home-prefixed paths can
+    // expand to a relative path when NANOPI_HOME itself is relative.
+    if !expanded.is_absolute() && expanded == Path::new(raw) {
+        return Ok(None);
+    }
+    let expanded = std::path::absolute(expanded).map_err(|_| ())?;
+    let old_dir = std::path::absolute(old_dir).map_err(|_| ())?;
+    let Ok(rest) = expanded.strip_prefix(old_dir) else { return Ok(None) };
+    let target = std::path::absolute(new_dir).map_err(|_| ())?.join(rest);
+    // Keep the user's form (`~/.nanopi/profiles/<old>/api_key`, `$HOME/…`,
+    // absolute) by swapping the last `profiles<sep><old>` component, and
+    // fall back to the absolute path when that does not land on `target`.
+    let swapped = ["profiles/", "profiles\\"].iter().find_map(|sep| {
+        let needle = format!("{sep}{old}");
+        raw.rmatch_indices(needle.as_str()).find_map(|(i, _)| {
+            let end = i + needle.len();
+            let boundary = raw[end..].is_empty() || raw[end..].starts_with(['/', '\\']);
+            boundary.then(|| format!("{}{sep}{new}{}", &raw[..i], &raw[end..]))
+        })
+    });
+    let replacement = swapped
+        .filter(|s| std::path::absolute(crate::paths::expand_home_in(s, home)).is_ok_and(|p| p == target));
+    let replacement = replacement.as_deref().or_else(|| target.to_str()).ok_or(())?;
+    let mut v = toml_edit::Value::from(replacement);
+    *v.decor_mut() = value.decor().clone();
+    if let Some(item) = doc.get_mut("api_key_file") {
+        *item = toml_edit::Item::Value(v);
+    }
+    Ok(Some(doc.to_string()))
 }
 
 /// Move profiles written by the first version of this feature, one flat
@@ -456,6 +766,68 @@ mod tests {
     }
 
     #[test]
+    fn delete_removes_nested_and_flat_profiles_without_touching_shared_accounts() {
+        let home = home_with_two_profiles();
+        let h = home.path();
+        let accounts = h.join("accounts.toml");
+        std::fs::write(&accounts, "shared").unwrap();
+        std::fs::write(dir_in(h, "work").join("api_key"), "private").unwrap();
+        let shadowed = profiles_dir(h).join("work.toml");
+        let flat = profiles_dir(h).join("old.toml");
+        std::fs::write(&shadowed, "legacy").unwrap();
+        std::fs::write(&flat, "legacy").unwrap();
+        persist_in(h, "work").unwrap();
+
+        delete_in(h, "old").unwrap();
+        assert!(!flat.exists());
+        assert_eq!(read_persisted_in(h).as_deref(), Some("work"));
+        delete_in(h, "work").unwrap();
+        assert!(!dir_in(h, "work").exists());
+        assert!(!shadowed.exists());
+        assert!(!active_file(h).exists());
+        assert_eq!(list_in(h), [DEFAULT, "local"]);
+        assert_eq!(std::fs::read_to_string(accounts).unwrap(), "shared");
+    }
+
+    #[test]
+    fn delete_rejects_default_traversal_and_missing_names() {
+        let home = home_with_two_profiles();
+        let h = home.path();
+        for bad in [DEFAULT, "../work", "work/../../config.toml", "no-such-profile"] {
+            assert!(delete_in(h, bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(list_in(h), [DEFAULT, "local", "work"]);
+        assert!(config_path_in(h, DEFAULT).is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delete_does_not_follow_symlinks() {
+        use std::os::unix::fs::symlink;
+        let home = home_with_two_profiles();
+        let h = home.path();
+        let outside = tempfile::tempdir().unwrap();
+        let config = outside.path().join("config.toml");
+        std::fs::write(&config, "outside").unwrap();
+        symlink(outside.path(), dir_in(h, "linked")).unwrap();
+        symlink(&config, profiles_dir(h).join("linkedfile.toml")).unwrap();
+        let nested_config = prepare_dir_in(h, "linkedconfig").unwrap().join("config.toml");
+        symlink(&config, &nested_config).unwrap();
+        assert!(validate_delete_in(h, "linkedconfig").unwrap_err().contains("symlink"));
+        assert!(delete_in(h, "linkedconfig").unwrap_err().contains("symlink"));
+        assert!(nested_config.is_symlink());
+        symlink(outside.path(), dir_in(h, "work").join("link")).unwrap();
+        assert!(delete_in(h, "linked").is_err());
+        assert!(delete_in(h, "linkedfile").is_err());
+        delete_in(h, "work").unwrap();
+        let other_home = tempfile::tempdir().unwrap();
+        symlink(profiles_dir(h), profiles_dir(other_home.path())).unwrap();
+        assert!(delete_in(other_home.path(), "local").is_err());
+        assert!(exists_in(h, "local"));
+        assert_eq!(std::fs::read_to_string(config).unwrap(), "outside");
+    }
+
+    #[test]
     fn each_profile_is_a_folder() {
         let home = home_with_two_profiles();
         let h = home.path();
@@ -507,6 +879,191 @@ mod tests {
         assert_eq!(config_path_in(h, "office"), flat);
         let c = load_config_from(Some(&flat), h).unwrap();
         assert_eq!(c.model.as_deref(), Some("office-m"));
+    }
+
+    #[test]
+    fn named_copy_keeps_saved_bytes_and_references_without_activating() {
+        let home = home_with_two_profiles();
+        let h = home.path();
+        let source = profiles_dir(h).join("old.toml");
+        let body = "api_key_file = 'keys/from-cwd'\ndisabled_models = ['a/no']\n[orchestrator]\nmodel = 'a/main'\npreference = 'fast'\ntriage_model = 'a/router'\n[workers]\npool = ['a/work']\n";
+        std::fs::write(&source, body).unwrap();
+        persist_in(h, "work").unwrap();
+        let dest = copy_as_new_in(h, "old", "new").unwrap();
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), body);
+        assert_eq!(std::fs::read_to_string(&source).unwrap(), body);
+        assert_eq!(read_persisted_in(h).as_deref(), Some("work"));
+        assert!(!dest.with_file_name("api_key").exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&dest).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(std::fs::metadata(dest.parent().unwrap()).unwrap().permissions().mode() & 0o777, 0o700);
+        }
+        for (src, dst) in [("old", "new"), ("old", "old"), ("old", "default"), ("missing", "fresh"), ("../old", "fresh")] {
+            assert!(copy_as_new_in(h, src, dst).is_err(), "{src} -> {dst}");
+        }
+        std::fs::write(source, "api_key = [ 'do-not-print-me' ]").unwrap();
+        let error = copy_as_new_in(h, "old", "fresh").unwrap_err();
+        assert!(!error.contains("do-not-print-me"));
+        std::fs::remove_file(h.join("config.toml")).unwrap();
+        assert!(copy_as_new_in(h, DEFAULT, "fresh").is_err());
+        assert!(!dir_in(h, "fresh").exists());
+    }
+
+    #[test]
+    fn rename_moves_a_nested_profile_with_its_private_files() {
+        let home = home_with_two_profiles();
+        let h = home.path();
+        std::fs::write(dir_in(h, "work").join("api_key"), "private").unwrap();
+        persist_in(h, "local").unwrap();
+        let path = rename_in(h, "work", "office").unwrap();
+        assert_eq!(path, h.join("profiles/office/config.toml"));
+        assert!(!dir_in(h, "work").exists());
+        assert_eq!(std::fs::read_to_string(dir_in(h, "office").join("api_key")).unwrap(), "private");
+        let cfg = load_config_from(Some(&path), h).unwrap();
+        assert_eq!(cfg.model.as_deref(), Some("work-model"));
+        assert_eq!(list_in(h), [DEFAULT, "local", "office"]);
+        assert_eq!(read_persisted_in(h).as_deref(), Some("local"), "an unrelated active file stays");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(dir_in(h, "office")).unwrap().permissions().mode() & 0o777, 0o700);
+        }
+    }
+
+    #[test]
+    fn rename_moves_a_legacy_flat_profile_into_a_private_folder() {
+        let home = tempfile::tempdir().unwrap();
+        let h = home.path();
+        std::fs::create_dir_all(profiles_dir(h)).unwrap();
+        let flat = profiles_dir(h).join("old.toml");
+        let body = "# keep me\nmodel = \"m\"\napi_key_file = 'keys/rel'\n";
+        std::fs::write(&flat, body).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&flat, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let path = rename_in(h, "old", "new").unwrap();
+        assert_eq!(path, h.join("profiles/new/config.toml"));
+        assert!(!flat.exists() && !dir_in(h, "old").exists());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), body, "relative key paths are not rewritten");
+        assert_eq!(list_in(h), [DEFAULT, "new"]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(std::fs::metadata(path.parent().unwrap()).unwrap().permissions().mode() & 0o777, 0o700);
+        }
+    }
+
+    #[test]
+    fn rename_refuses_collisions_default_missing_and_shadowed_legacy_files() {
+        let home = home_with_two_profiles();
+        let h = home.path();
+        std::fs::write(profiles_dir(h).join("flat.toml"), "model = 'f'\n").unwrap();
+        for (old, new, reason) in [
+            ("work", "local", "already exists"),
+            ("work", "flat", "already exists"),
+            ("flat", "work", "already exists"),
+            ("work", DEFAULT, "default"),
+            (DEFAULT, "fresh", "default"),
+            ("work", "work", "already has that name"),
+            ("missing", "fresh", "no profile `missing`"),
+            ("../work", "fresh", "invalid profile name"),
+            ("work", "a/b", "invalid profile name"),
+        ] {
+            let e = rename_in(h, old, new).unwrap_err();
+            assert!(e.contains(reason), "{old} -> {new}: {e}");
+        }
+        // A cancelled wizard's empty folder still blocks the new name.
+        prepare_dir_in(h, "half").unwrap();
+        assert!(rename_in(h, "work", "half").unwrap_err().contains("already exists"));
+        // A shadowed legacy file would resurrect `work`: refuse, touch nothing.
+        let shadowed = profiles_dir(h).join("work.toml");
+        std::fs::write(&shadowed, "model = 'legacy'\n").unwrap();
+        assert!(rename_in(h, "work", "fresh").unwrap_err().contains("shadowed"));
+        assert!(shadowed.is_file() && config_path_in(h, "work").ends_with("work/config.toml"));
+        assert!(!dir_in(h, "fresh").exists());
+        assert_eq!(list_in(h), [DEFAULT, "flat", "local", "work"]);
+        // Inline keys never leak through an error.
+        std::fs::remove_file(&shadowed).unwrap();
+        std::fs::write(dir_in(h, "work").join("config.toml"), "api_key = [ 'do-not-print-me'").unwrap();
+        let e = rename_in(h, "work", "fresh").unwrap_err();
+        assert!(!e.contains("do-not-print-me"), "{e}");
+        assert!(dir_in(h, "work").is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rename_does_not_follow_symlinks() {
+        use std::os::unix::fs::symlink;
+        let home = home_with_two_profiles();
+        let h = home.path();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("config.toml"), "outside").unwrap();
+        symlink(outside.path(), dir_in(h, "linked")).unwrap();
+        symlink(outside.path().join("config.toml"), profiles_dir(h).join("linkedfile.toml")).unwrap();
+        let nested_config = prepare_dir_in(h, "linkedconfig").unwrap().join("config.toml");
+        symlink(outside.path().join("config.toml"), &nested_config).unwrap();
+        for name in ["linked", "linkedfile", "linkedconfig"] {
+            assert!(rename_in(h, name, "fresh").unwrap_err().contains("symlink"), "{name}");
+        }
+        symlink(outside.path(), dir_in(h, "target")).unwrap();
+        assert!(rename_in(h, "work", "target").unwrap_err().contains("symlink"));
+        let other_home = tempfile::tempdir().unwrap();
+        symlink(profiles_dir(h), profiles_dir(other_home.path())).unwrap();
+        assert!(rename_in(other_home.path(), "local", "fresh").is_err());
+        assert!(exists_in(h, "local") && exists_in(h, "work"));
+        assert_eq!(std::fs::read_to_string(outside.path().join("config.toml")).unwrap(), "outside");
+    }
+
+    #[test]
+    fn rename_updates_the_active_profile_file() {
+        let home = home_with_two_profiles();
+        let h = home.path();
+        persist_in(h, "work").unwrap();
+        rename_in(h, "work", "office").unwrap();
+        assert_eq!(read_persisted_in(h).as_deref(), Some("office"));
+        assert_eq!(resolve_startup(h, None, None).unwrap(), ("office".to_string(), None));
+    }
+
+    #[test]
+    fn rename_repoints_an_api_key_file_inside_the_profile_folder() {
+        let home = home_with_two_profiles();
+        let h = home.path();
+        let old_key = dir_in(h, "work").join("api_key");
+        std::fs::write(&old_key, "secret-key\n").unwrap();
+        let outside = h.join("shared_key");
+        for (written, expected) in [
+            (old_key.display().to_string(), dir_in(h, "office").join("api_key").display().to_string()),
+            ("~/.nanopi/profiles/work/api_key".into(), "~/.nanopi/profiles/office/api_key".into()),
+            ("$HOME/.nanopi/profiles/work/api_key".into(), "$HOME/.nanopi/profiles/office/api_key".into()),
+            (outside.display().to_string(), outside.display().to_string()),
+            ("keys/work/api_key".into(), "keys/work/api_key".into()),
+        ] {
+            let body = format!(
+                "# header comment\nmodel = \"work-model\"\napi_key_file   =   \"{written}\"   # where the key lives\n\n[agent]\nmax_turns = 7\n"
+            );
+            std::fs::write(config_path_in(h, "work"), &body).unwrap();
+            // `~/.nanopi` expands to the nanopi home given to rename_in.
+            let path = rename_in(h, "work", "office").unwrap();
+            let after = std::fs::read_to_string(&path).unwrap();
+            assert_eq!(after, body.replace(&written, &expected), "{written}");
+            assert!(!after.contains("secret-key"));
+            assert_eq!(std::fs::read_to_string(dir_in(h, "office").join("api_key")).unwrap(), "secret-key\n");
+            rename_in(h, "office", "work").unwrap();
+        }
+        // The same for a flat profile whose key lives in a leftover folder.
+        let flat_key = prepare_dir_in(h, "flat").unwrap().join("api_key");
+        std::fs::write(&flat_key, "flat-key").unwrap();
+        std::fs::write(profiles_dir(h).join("flat.toml"), format!("model = 'f'\napi_key_file = \"{}\"\n", flat_key.display())).unwrap();
+        let path = rename_in(h, "flat", "renamed").unwrap();
+        let cfg = load_config_from(Some(&path), h).unwrap();
+        let key = dir_in(h, "renamed").join("api_key");
+        assert_eq!(cfg.api_key_file.as_deref(), Some(key.as_path()));
+        assert_eq!(std::fs::read_to_string(key).unwrap(), "flat-key");
     }
 
     #[test]

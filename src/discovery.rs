@@ -559,7 +559,7 @@ pub async fn refresh_accounts(
 
 /// Interactive startup does not wait for provider IO or load keys on its
 /// main task. Automation uses explicit `models --refresh` instead.
-pub fn spawn_refresh(home: PathBuf, store: AccountStore) {
+pub fn spawn_refresh(home: PathBuf, store: AccountStore) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         if let Ok(lists) = refresh_accounts(&home, &store, None, false).await {
             for list in lists {
@@ -571,7 +571,7 @@ pub fn spawn_refresh(home: PathBuf, store: AccountStore) {
                 }
             }
         }
-    });
+    })
 }
 
 pub fn snapshots(

@@ -153,7 +153,7 @@ fn active_targets(dir: &Path) -> Vec<PathBuf> {
     };
     text.lines()
         .filter_map(|l| l.split_once('\t'))
-        .map(|(_, p)| canon(Path::new(p)))
+        .map(|(_, p)| canon(&crate::session::active_target(dir, p)))
         .collect()
 }
 
@@ -332,7 +332,7 @@ fn drop_dangling_active(dir: &Path) -> io::Result<usize> {
     let mut dropped = 0;
     for line in text.lines() {
         match line.split_once('\t') {
-            Some((_, target)) if !Path::new(target).exists() => dropped += 1,
+            Some((_, target)) if !crate::session::active_target(dir, target).exists() => dropped += 1,
             _ => kept.push(line),
         }
     }

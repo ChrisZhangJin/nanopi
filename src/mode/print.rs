@@ -216,6 +216,7 @@ pub async fn run_print_mode(
     } else {
         crate::provider::build(api_kind, base_url, api_key, model, Some(vendor), inline_think_tags)
     };
+    let provider = crate::provider::latency::wrap(provider, crate::paths::nanopi_home(), child.account.as_deref().unwrap_or(""), model);
     let permission = PermissionGate::from_cli(no_hooks, approve);
 
     // Every `SettingsError` is a mistake in the user's own config —
@@ -486,6 +487,7 @@ pub async fn run_print_mode(
                         Some(crate::vendor::pick_vendor(cfg_provider.as_deref(), Some(base_url), &eval_model)),
                         inline_think_tags,
                     );
+                    let evaluator = crate::provider::latency::wrap(evaluator, crate::paths::nanopi_home(), child.account.as_deref().unwrap_or(""), &eval_model);
                     task = crate::goal::kickoff_prompt(&condition);
                     goal = Some((condition, evaluator));
                 }
@@ -502,14 +504,15 @@ pub async fn run_print_mode(
             .ok()
             .filter(|m| !m.trim().is_empty())
             .unwrap_or_else(|| model.to_string());
-        crate::provider::build(
+        let provider = crate::provider::build(
             api_kind,
             base_url,
             api_key,
             &eval_model,
             Some(crate::vendor::pick_vendor(cfg_provider.as_deref(), Some(base_url), &eval_model)),
             inline_think_tags,
-        )
+        );
+        crate::provider::latency::wrap(provider, crate::paths::nanopi_home(), child.account.as_deref().unwrap_or(""), &eval_model)
     });
     let is_worker = worker.is_some();
 

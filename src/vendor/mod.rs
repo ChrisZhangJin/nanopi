@@ -163,7 +163,7 @@ pub fn pick_vendor(
     if let Some(url) = base_url {
         let u = url.to_ascii_lowercase();
         if u.contains("api.deepseek.com") { return Box::new(DeepSeekVendor); }
-        if u.contains("api.z.ai") { return Box::new(ZaiVendor); }
+        if u.contains("api.z.ai") || u.contains("open.bigmodel.cn") { return Box::new(ZaiVendor); }
         if u.contains("dashscope") || u.contains("qwen") { return Box::new(QwenVendor); }
         if u.contains("minimax") { return Box::new(MinimaxVendor); }
         if u.contains("xiaomimimo") { return Box::new(XiaomiVendor); }
@@ -441,6 +441,7 @@ mod tests {
     fn pick_vendor_base_url_domain_sniff() {
         assert_eq!(pick_vendor(None, Some("https://api.deepseek.com"), "m").id(), "deepseek");
         assert_eq!(pick_vendor(None, Some("https://api.z.ai/api/paas/v4"), "m").id(), "zai");
+        assert_eq!(pick_vendor(None, Some("https://open.bigmodel.cn/api/paas/v4"), "m").id(), "zai");
         assert_eq!(pick_vendor(None, Some("https://dashscope.aliyuncs.com/x"), "m").id(), "qwen");
         assert_eq!(pick_vendor(None, Some("https://api.minimax.chat/anthropic"), "m").id(), "minimax");
         assert_eq!(pick_vendor(None, Some("https://api.minimaxi.com/anthropic"), "m").id(), "minimax");

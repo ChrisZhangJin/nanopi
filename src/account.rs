@@ -568,7 +568,7 @@ impl AccountStore {
         })
     }
 
-    /// Config resolution common to startup and `/profile use`. Pass no
+    /// Config resolution common to startup and `/orchestrator use`. Pass no
     /// overrides for profile-first semantics. Top-level configs always use
     /// an implicit account, without imposing new credential restrictions.
     pub fn resolve_profile(

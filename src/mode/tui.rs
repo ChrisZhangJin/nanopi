@@ -26,6 +26,7 @@
 //!   Backspace  delete char
 //!   Ctrl-C     cancel turn (if streaming) / exit (if idle)
 //!   Ctrl-D     exit
+//!   /base      show or migrate global data directory
 //!   /quit      exit
 //!   /compact   force context compaction
 //!
@@ -75,9 +76,9 @@ use crate::tool::ToolRegistry;
 enum SlashCmd {
     Compact,
     Quit,
+    Base,
     Model,
     Account,
-    Models,
     /// Start a fresh session in the same cwd.
     NewSession,
     /// Open a picker over recent sessions in this cwd and switch to
@@ -95,8 +96,6 @@ enum SlashCmd {
     ImageTest,
     /// `/image <path>`: display a local image file in scrollback.
     Image,
-    /// Print session stats (tokens, cost, model, turns) to scrollback.
-    SessionInfo,
     WorkerUsage,
     /// `/sessions [list] | /sessions clean [--older-than <N>d] [--all-but-active]`:
     /// list every session file on this machine, or prune them with the
@@ -151,10 +150,10 @@ enum SlashCmd {
     /// at dispatch time rather than carried here, so `SlashCmd` stays
     /// `PartialEq` and cheap for the palette's filter.
     Plugin(String),
-    /// ORC-01/02: `/orchestrator` toggles orchestrator mode; `on`/`off`
+    /// `/orchestrator` selects the active profile; `on`/`off`
     /// set it explicitly. Routing subcommands are parsed at dispatch time.
     Orchestrator,
-    /// `/profile [list | create <name> | use <name> | switch <name>]`:
+    /// `/profile [list | create <name> | edit [name] | copy_as_new <source> <new> | rename <old> <new> | delete <name> [--yes]]`:
     /// manage config profiles (see `crate::profile`). Parsed at
     /// dispatch time by `parse_profile_args`.
     Profile,
@@ -235,9 +234,8 @@ fn cycle_settings_row(app: &mut App, row: SettingsRow) {
 
 fn slash_items() -> Vec<MenuItem<SlashCmd>> {
     vec![
-        MenuItem::new("/model", "Switch the orchestrator model", SlashCmd::Model),
+        MenuItem::new("/model", "Switch the orchestrator model (/model refresh [account] re-discovers models)", SlashCmd::Model),
         MenuItem::new("/account", "Manage global provider accounts", SlashCmd::Account),
-        MenuItem::new("/models", "Browse or refresh available models", SlashCmd::Models),
         MenuItem::new(
             "/new",
             "Start a fresh session in this cwd",
@@ -249,11 +247,6 @@ fn slash_items() -> Vec<MenuItem<SlashCmd>> {
             SlashCmd::Resume,
         ),
         MenuItem::new("/fork", "Fork the session at a past turn", SlashCmd::Fork),
-        MenuItem::new(
-            "/session",
-            "Show session stats (tokens, cost)",
-            SlashCmd::SessionInfo,
-        ),
         MenuItem::new(
             "/sessions",
             "Session files on this machine: list (size, age, protected) | clean [--older-than <N>d] [--all-but-active]",
@@ -309,12 +302,12 @@ fn slash_items() -> Vec<MenuItem<SlashCmd>> {
         ),
         MenuItem::new(
             "/orchestrator",
-            "Toggle orchestrator mode or configure routing (setup, show, pool add/rm)",
+            "Choose a profile, show active routing, or toggle mode (on/off)",
             SlashCmd::Orchestrator,
         ),
         MenuItem::new(
             "/profile",
-            "Config profiles: list | create <name> (setup wizard) | use <name> (switch now, remembered)",
+            "Profiles: list | create <name> | edit [name] | copy_as_new <source> <new> | rename <old> <new> | delete <name> --yes",
             SlashCmd::Profile,
         ),
         MenuItem::new(
@@ -347,6 +340,7 @@ fn slash_items() -> Vec<MenuItem<SlashCmd>> {
             "Keep the goal / loop working in the background and quit (nanopi --foreground brings it back) | list",
             SlashCmd::Background,
         ),
+        MenuItem::new("/base", "Show global data directory | migrate <directory>", SlashCmd::Base),
         MenuItem::new("/quit", "Exit the session", SlashCmd::Quit),
         MenuItem::new("/exit", "Exit the session", SlashCmd::Quit),
     ]
@@ -494,7 +488,8 @@ fn grants_section(grants: &[crate::plugin_grants::PluginGrants]) -> Vec<Line<'st
 /// Past it the exit happens anyway (see `run_tui_mode`).
 const SHUTDOWN_BUDGET: std::time::Duration = std::time::Duration::from_secs(7);
 
-const DOCK_HEIGHT: u16 = 10; // palette(4) + status(1) + input(3) + footer(2)
+const FOOTER_ROWS: u16 = 2;
+const DOCK_HEIGHT: u16 = 4 + 1 + 3 + FOOTER_ROWS; // palette + status + input + footer
 
 /// Max input content lines shown at once when no overlay menu is open and
 /// the agents strip (Phase 5, `src/mode/agents_strip.rs`) is empty. The
@@ -628,6 +623,9 @@ fn rebuild_registry(app: &App) -> ToolRegistry {
 // ─────────────────────────────────────────────────────────────────────
 
 pub async fn run_tui_mode(
+    base_move: &mut Option<crate::base::Move>,
+    mut discovery_refresh: Option<tokio::task::JoinHandle<()>>,
+    temporary_profile_endpoint: bool,
     account_id: String,
     // `None` = no explicit `api_kind`; the vendor picks the transport.
     api_kind: Option<crate::provider::ApiKind>,
@@ -710,6 +708,7 @@ pub async fn run_tui_mode(
         )),
         inline_think_tags,
     );
+    let provider = crate::provider::latency::wrap(provider, crate::paths::nanopi_home(), &account_id, model);
     // TUI is always the top-level, interactive process (never a spawned
     // child): wire up CTL-02/03/04/06's main-process-only control tools
     // (only meaningful with the unrestricted default set).
@@ -936,9 +935,13 @@ pub async fn run_tui_mode(
         // runs detached from the turn and keeps going if it is cancelled.
         reg.set_detach_foreground(true);
     }
-    if app.orchestrator { maybe_orchestrator_setup(&mut terminal, &mut app)?; }
+    if temporary_profile_endpoint {
+        if let Some(home) = crate::paths::nanopi_home() {
+            open_profile_setup(&mut terminal, &mut app, &home, crate::profile::current(), false)?;
+        }
+    }
     let mut result =
-        run_app(&mut terminal, &mut app, agent_slot.clone(), &mut exit_signals).await;
+        run_app(&mut terminal, &mut app, agent_slot.clone(), &mut exit_signals, &mut discovery_refresh).await;
     // SIGHUP means the terminal is gone, so the next draw usually fails
     // before the signal arm gets a turn and `run_app` returns that error.
     // The signal is the real reason; report it rather than a draw error.
@@ -949,6 +952,7 @@ pub async fn run_tui_mode(
     }
     // Leave the panel's alternate screen (a signal can end the loop with
     // it open) and write what it held back to the real scrollback.
+    app.model_probe = None;
     let _ = close_agent_panel(&mut terminal, &mut app);
     // TUI quit: stop every live agent child before anything else.
     if let Some(reg) = crate::agent_registry::global() {
@@ -993,6 +997,10 @@ pub async fn run_tui_mode(
         #[cfg(unix)]
         crate::mcp::ipc::shutdown_global();
         std::process::exit(code);
+    }
+
+    if matches!(result, Ok(0)) {
+        *base_move = app.base_move.take();
     }
 
     // Closing line: the resume hint, and only that.
@@ -1227,9 +1235,12 @@ struct App {
     /// When Some, the slash-command palette is open and consumes keys
     /// (except letters, which the TextBuffer still gets for filtering).
     palette: Option<MenuState<SlashCmd>>,
+    /// Prefix before the token being completed; None for command-word rows.
+    palette_arg_prefix: Option<String>,
     /// When Some, the model picker is open — takes priority over the
     /// slash palette. Payload is the target model id.
     model_picker: Option<MenuState<ModelChoice>>,
+    model_probe: Option<ModelProbe>,
     /// When Some, the fork picker (Esc double-tap) is open. Payload is
     /// `(source_session_path, entry_index_in_that_session)` — used to
     /// call `session::fork_session_at` on Enter. The source path may
@@ -1267,7 +1278,11 @@ struct App {
     /// input line to the wizard and Esc / Ctrl-C cancel it.
     profile_wizard: Option<ProfileWizard>,
     account_editor: Option<crate::wizard::AccountEditor>,
-    orchestrator_setup: Option<crate::wizard::OrchestratorSetup>,
+    profile_setup: Option<(String, bool, crate::wizard::ProfileSetup)>,
+    profile_picker: Option<Vec<String>>,
+    profile_delete: Option<ProfileDeleteConfirm>,
+    base_confirm: Option<crate::base::Move>,
+    base_move: Option<crate::base::Move>,
     /// `/goal`: the active goal, the last one that resolved, a counter
     /// that tells a stale verdict from a current one, and the running
     /// evaluation.
@@ -1343,6 +1358,7 @@ struct App {
     /// Vendor and resolved transport of the live provider, for the footer.
     footer_vendor: Option<Box<dyn crate::vendor::Vendor>>,
     footer_api_kind: crate::provider::ApiKind,
+    active_profile: String,
     usage: crate::event::Usage,
     context_chars: usize,
     turn_count: u32,
@@ -1524,7 +1540,9 @@ impl App {
         Self {
             input: TextBuffer::with_history(history_path),
             palette: None,
+            palette_arg_prefix: None,
             model_picker: None,
+            model_probe: None,
             status: Status::Idle,
             session_id,
             model,
@@ -1538,6 +1556,7 @@ impl App {
             inline_think_tags: None,
             footer_vendor: None,
             footer_api_kind: crate::provider::ApiKind::Openai,
+            active_profile: crate::profile::current(),
             usage: crate::event::Usage::default(),
             context_chars: 0,
             turn_count: 0,
@@ -1570,7 +1589,11 @@ impl App {
             sudo_pending: None,
             profile_wizard: None,
             account_editor: None,
-            orchestrator_setup: None,
+            profile_setup: None,
+            profile_picker: None,
+            profile_delete: None,
+            base_confirm: None,
+            base_move: None,
             goal: None,
             goal_done: None,
             goal_gen: 0,
@@ -1747,11 +1770,17 @@ enum KeyAction {
     },
     CancelTurn,
     Exit,
+    ShowBase,
+    RequestBaseMove(String),
+    ConfirmBaseMove(crate::base::Move),
+    CancelBaseMove,
+    BaseUsage,
     Compact,
     OpenModelPicker,
     SwapModel(ModelChoice),
     Account(String),
-    Models(String),
+    /// `/model refresh [account]`: force model discovery, then open the picker.
+    RefreshModels(Option<String>),
     /// Shift+Tab (PI's `app.thinking.cycle`): step through Off →
     /// Minimal → Low → Medium → High → Xhigh → Max → Off and apply
     /// the next level to the current Agent.
@@ -1785,8 +1814,6 @@ enum KeyAction {
     ShowTools,
     /// `/mcp`: print the MCP server report into scrollback.
     ShowMcp,
-    /// `/session`: dump usage / cost / model summary into scrollback.
-    ShowSessionInfo,
     ShowWorkerUsage,
     /// Bare `/name` — print the session's current name to scrollback.
     ShowCurrentName,
@@ -1819,11 +1846,11 @@ enum KeyAction {
     /// `/agents ...` with bad/missing arguments — print the usage
     /// line, delete nothing (T-02-19).
     AgentsUsage(String),
-    /// `/orchestrator` parsed successfully: `None` = bare toggle,
+    /// `/orchestrator on/off` parsed successfully;
     /// `Some(bool)` = explicit `on`/`off`. Runs the in-place
     /// registry/prompt swap on the current Agent and takes effect from
     /// the next turn (D-02).
-    SetOrchestrator(Option<bool>),
+    SetOrchestrator(bool),
     ConfigureOrchestrator(OrchestratorCmd),
     /// `/orchestrator <bad arg>` — print the usage line, change
     /// nothing (T-06-05).
@@ -1913,7 +1940,30 @@ enum KeyAction {
 /// handled, the palette's open/closed state is re-synced against the
 /// input buffer (open ⇔ first line starts with `/`).
 fn interpret_key(app: &mut App, k: KeyEvent) -> KeyAction {
-    if app.profile_wizard.is_some() || app.account_editor.is_some() || app.orchestrator_setup.is_some() {
+    if app.base_confirm.is_some() {
+        return match sudo_key_decision(k) {
+            Some(true) => KeyAction::ConfirmBaseMove(app.base_confirm.take().unwrap()),
+            Some(false) => {
+                app.base_confirm = None;
+                KeyAction::CancelBaseMove
+            }
+            None => KeyAction::Nothing,
+        };
+    }
+    if let Some(confirm) = app.profile_delete.as_mut() {
+        return match confirm.menu.handle_key(k) {
+            MenuAction::Chosen(ProfileDeleteChoice::Delete) => {
+                let name = app.profile_delete.take().unwrap().name;
+                KeyAction::Profile(ProfileCmd::Delete { name, confirmed: true })
+            }
+            MenuAction::Chosen(ProfileDeleteChoice::Cancel) | MenuAction::Cancel => {
+                app.profile_delete = None;
+                KeyAction::Nothing
+            }
+            _ => KeyAction::Nothing,
+        };
+    }
+    if app.profile_wizard.is_some() || app.account_editor.is_some() || app.profile_setup.is_some() || app.profile_picker.is_some() {
         let ctrl_c = k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL);
         if (k.code == KeyCode::Esc && k.modifiers.is_empty()) || ctrl_c {
             app.input.clear();
@@ -2197,6 +2247,9 @@ fn interpret_key(app: &mut App, k: KeyEvent) -> KeyAction {
             let m = app.palette.as_mut().unwrap();
             match m.handle_key(k) {
                 MenuAction::Chosen(cmd) => {
+                    // Enter submits the text as typed; only Tab fills a
+                    // suggestion. `/orchestrator use ` therefore opens the
+                    // picker, rather than switching to the first profile.
                     // Split off any inline argument the user typed
                     // after the command, e.g. "/name my-experiment".
                     // dispatch_slash gets to see it so commands like
@@ -2204,29 +2257,31 @@ fn interpret_key(app: &mut App, k: KeyEvent) -> KeyAction {
                     // step (PI parity, see interactive-mode.ts:5701).
                     let full = app.input.as_string();
                     let arg = slash_line(&full)
-                        .split_once(' ')
+                        .split_once(char::is_whitespace)
                         .map(|(_, rest)| rest.trim().to_string())
                         .unwrap_or_default();
                     // A goal may span lines; every one of them is the
                     // condition, not just the first.
                     let arg = match (&cmd, full.trim_start().strip_prefix("/goal")) {
+                        // Reject rather than silently truncating a pasted migration path.
+                        (SlashCmd::Base, _) if full.trim().contains('\n') => "\n".into(),
                         (SlashCmd::Goal, Some(rest)) if full.contains('\n') => rest.trim().to_string(),
                         _ => arg,
                     };
                     app.palette = None;
+                    app.palette_arg_prefix = None;
                     app.input.push_history(&full);
                     app.input.clear();
                     return dispatch_slash(cmd, arg);
                 }
                 MenuAction::Filled(label) => {
-                    // Tab-complete: replace input with the label + a
-                    // trailing space so the user can type args or hit
-                    // Enter to commit. Palette stays open — sync_palette
-                    // below rebuilds the filter against the new input,
-                    // so `/skill:name ` produces an empty match set and
-                    // the palette collapses naturally.
+                    // Replace only the incomplete token. A trailing space
+                    // lets the next argument's candidates appear immediately.
+                    let prefix = app.palette_arg_prefix.as_deref().unwrap_or("");
+                    let completed = format!("{prefix}{label} ");
                     app.input.clear();
-                    app.input.insert_str(&format!("{label} "));
+                    app.input.insert_str(&completed);
+                    sync_palette(app);
                     return KeyAction::Nothing;
                 }
                 MenuAction::Cancel => {
@@ -2564,10 +2619,65 @@ fn split_inline_goal(text: &str) -> Option<(String, String)> {
 /// Everything that inspects slash input MUST go through this.
 /// `sync_palette` used to test the raw line while `submit_or_chat`
 /// trimmed, so one leading space closed the palette and handed
-/// `" /session"` to `submit_or_chat` — which knew only three command
+/// `" /sessions"` to `submit_or_chat` — which knew only three command
 /// names and forwarded the other fourteen to the model as chat text.
 fn slash_line(input: &str) -> &str {
     input.lines().next().unwrap_or("").trim_start()
+}
+
+/// Complete the final token only, never flags or free-form/multiline arguments.
+fn argument_candidates(line: &str, home: Option<&std::path::Path>, active: &str) -> Option<(String, Vec<MenuItem<SlashCmd>>)> {
+    let (command, rest) = line.split_once(char::is_whitespace)?;
+    let (cmd, subs): (_, &[(&str, &str)]) = match command {
+        "/orchestrator" => (SlashCmd::Orchestrator, &[
+            ("on", "Enable orchestrator mode"), ("off", "Disable orchestrator mode"),
+            ("show", "Show active routing"), ("use", "Switch profiles"),
+        ]),
+        "/profile" => (SlashCmd::Profile, &[
+            ("list", "Show all profiles"), ("create", "Create a profile"),
+            ("edit", "Edit a profile"), ("copy_as_new", "Copy a saved profile"), ("rename", "Rename a profile"),
+            ("delete", "Delete a profile (asks for confirmation)"),
+        ]),
+        "/base" => (SlashCmd::Base, &[("migrate", "Move the global data directory (asks for confirmation)")]),
+        "/account" => (SlashCmd::Account, &[
+            ("list", "Show all accounts"), ("show", "Show one account"), ("add", "Add an account (wizard asks for the id if omitted)"),
+            ("edit", "Edit an account"), ("remove", "Remove an account (alias: delete, rm)"),
+            ("test", "Probe an account's endpoint"), ("import", "Import legacy profiles as accounts"),
+        ]),
+        _ => return None,
+    };
+    let rest = rest.trim_start();
+    let (prefix, items): (_, Vec<_>) = if let Some((sub, partial)) = rest.split_once(char::is_whitespace) {
+        match (&cmd, sub) {
+            (SlashCmd::Orchestrator, "use") |
+            (SlashCmd::Profile, "copy_as_new" | "edit" | "rename" | "mv" | "delete" | "rm") => {}
+            _ => return None,
+        }
+        let partial = partial.trim_start();
+        if partial.contains(char::is_whitespace) { return None; }
+        let names = home.map(crate::profile::list_in).unwrap_or_else(|| vec![crate::profile::DEFAULT.into()]);
+        let items = names.into_iter().filter(|name| {
+            name.starts_with(partial) && (sub != "copy_as_new" || home.is_some_and(|h| crate::profile::config_path_in(h, name).is_file())) && (!matches!(sub, "delete" | "rm")
+                || home.is_some_and(|h| check_profile_delete(h, name, active).is_ok()))
+                // Only the first rename argument names an existing profile.
+                && (!matches!(sub, "rename" | "mv") || name != crate::profile::DEFAULT)
+        }).map(|name| {
+            let model = match home.map(|home| crate::config::load_profile_config(&crate::profile::config_path_in(home, &name))) {
+                Some(Ok(cfg)) => profile_model_label(&cfg),
+                Some(Err(_)) => "config could not be loaded".into(),
+                None => "not configured".into(),
+            };
+            let marker = if name == active { "active · " } else { "" };
+            MenuItem::new(name, palette_desc(&format!("{marker}{}", agents_strip::sanitize(&model))), cmd.clone())
+        }).collect();
+        (format!("{command} {sub} "), items)
+    } else {
+        let items = subs.iter().filter(|(name, _)| name.starts_with(rest)).map(|&(name, desc)| {
+            MenuItem::new(name, desc, cmd.clone())
+        }).collect();
+        (format!("{command} "), items)
+    };
+    (!items.is_empty()).then_some((prefix, items))
 }
 
 /// Sync palette state with the input buffer: open if the first line
@@ -2576,32 +2686,29 @@ fn slash_line(input: &str) -> &str {
 /// the built-in list — mirrors PI's autocomplete provider
 /// (interactive-mode.ts:649-661).
 fn sync_palette(app: &mut App) {
-    if app.profile_wizard.is_some() || app.account_editor.is_some() || app.orchestrator_setup.is_some() {
+    if app.base_confirm.is_some() || app.profile_delete.is_some() || app.profile_wizard.is_some() || app.account_editor.is_some() || app.profile_setup.is_some() || app.profile_picker.is_some() {
         app.palette = None;
+        app.palette_arg_prefix = None;
         return;
     }
     let full = app.input.as_string();
     let first_line = slash_line(&full);
-    if first_line.starts_with('/') {
-        if app.palette.is_none() {
+    if let Some((prefix, items)) = (first_line.starts_with('/') && !full.contains('\n'))
+        .then(|| argument_candidates(first_line, crate::paths::nanopi_home().as_deref(), &crate::profile::current()))
+        .flatten()
+    {
+        app.palette = Some(MenuState::new(items));
+        app.palette_arg_prefix = Some(prefix);
+    } else if let Some(after_slash) = first_line.strip_prefix('/') {
+        if app.palette_arg_prefix.take().is_some() || app.palette.is_none() {
             app.palette = Some(MenuState::new(palette_items(app)));
         }
         if let Some(m) = app.palette.as_mut() {
-            // Filter only on the command WORD (chars up to the first
-            // whitespace). Anything after the space is the command's
-            // argument — e.g. "/name 123" filters as "name" so the
-            // /name item stays selectable, and the "123" is picked
-            // up by dispatch_slash's arg-splitter on Enter.
-            let after_slash = first_line.strip_prefix('/').unwrap_or("");
-            let filter = after_slash
-                .split_whitespace()
-                .next()
-                .unwrap_or("")
-                .to_string();
-            m.set_filter(filter);
+            m.set_filter(after_slash.split_whitespace().next().unwrap_or(""));
         }
-    } else if app.palette.is_some() {
+    } else {
         app.palette = None;
+        app.palette_arg_prefix = None;
     }
 }
 
@@ -3086,6 +3193,7 @@ struct StatusBlock {
     lines: Vec<Line<'static>>,
     width: usize,
     label_width: usize,
+    field_indent: usize,
 }
 
 const STATUS_DIM: Style = Style::new().fg(Color::DarkGray);
@@ -3098,9 +3206,12 @@ impl StatusBlock {
                 Span::styled("◆ ", bold.fg(Color::Magenta)),
                 Span::styled(title, bold),
             ])],
-            width,
-            label_width,
+            ..Self::indented(width, label_width, 2)
         }
+    }
+
+    fn indented(width: usize, label_width: usize, field_indent: usize) -> Self {
+        Self { lines: Vec::new(), width, label_width, field_indent }
     }
 
     fn field(&mut self, label: &'static str, value: impl AsRef<str>) {
@@ -3114,8 +3225,8 @@ impl StatusBlock {
     fn field_styled(&mut self, label: &'static str, value: &str, style: Style) {
         let value = agents_strip::sanitize(value);
         let label_width = self.label_width.max(label.len());
-        let inline = label_width + 4 + agents_strip::display_width(&value) <= self.width;
-        let mut spans = vec![self.indent(2), Span::styled(
+        let inline = label_width + self.field_indent + 2 + agents_strip::display_width(&value) <= self.width;
+        let mut spans = vec![self.indent(self.field_indent), Span::styled(
             format!("{label}:"), Style::new().fg(Color::Magenta),
         )];
         if inline {
@@ -3124,7 +3235,7 @@ impl StatusBlock {
             self.lines.push(Line::from(spans));
         } else {
             self.lines.push(Line::from(spans));
-            self.row(4, &value, style);
+            self.row(self.field_indent + 2, &value, style);
         }
     }
 
@@ -3390,10 +3501,49 @@ fn cancel_turn(
     });
 }
 
-const ORCHESTRATOR_USAGE: &str = "Usage: /orchestrator [on | off | setup | show | pool add <account/model or account/*> | pool rm <ref>]";
+const BASE_USAGE: &str = "Usage: /base | /base migrate <directory>";
+
+fn parse_base_args(arg: &str) -> KeyAction {
+    if arg.contains(['\n', '\r']) {
+        return KeyAction::BaseUsage;
+    }
+    let arg = arg.trim();
+    if arg.is_empty() {
+        return KeyAction::ShowBase;
+    }
+    let Some(("migrate", rest)) = arg.split_once(char::is_whitespace) else {
+        return KeyAction::BaseUsage;
+    };
+    let rest = rest.trim();
+    // The whole tail is one path, not a list of shell words. An outer
+    // matching quote pair is optional; no shell escapes are interpreted.
+    let path = if rest.starts_with(['"', '\'']) {
+        let quote = rest.chars().next().unwrap();
+        let Some(path) = rest[1..].strip_suffix(quote) else {
+            return KeyAction::BaseUsage;
+        };
+        path
+    } else {
+        rest
+    };
+    if path.is_empty() || path.chars().any(char::is_control) {
+        KeyAction::BaseUsage
+    } else {
+        KeyAction::RequestBaseMove(path.to_owned())
+    }
+}
+
+fn base_move_busy(app: &App, turn_active: bool) -> bool {
+    turn_active || app.status == Status::Streaming || compacting(app)
+        || app.summarize_task.is_some() || app.command_task.is_some()
+        || app.dream_task.is_some() || app.goal_eval.is_some() || app.background_pending
+        || live_agents(crate::agent_registry::global().as_deref()) > 0
+}
+
+const ORCHESTRATOR_USAGE: &str = "Usage: /orchestrator [on | off | show | use [profile]]";
 
 const PROFILE_USAGE: &str =
-    "Usage: /profile [list | create <name> [--copy] | use <name> | switch <name>]";
+    "Usage: /profile [list | create <name> [--copy] | edit [name] | copy_as_new <source> <new> | rename <old> <new> | delete <name> [--yes]] (aliases: mv, rm)";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ModelChoice {
@@ -3412,6 +3562,17 @@ struct ProfileWizard {
     prompt: String,
 }
 
+struct ProfileDeleteConfirm {
+    name: String,
+    menu: MenuState<ProfileDeleteChoice>,
+}
+
+#[derive(Clone, Copy)]
+enum ProfileDeleteChoice {
+    Cancel,
+    Delete,
+}
+
 /// A parsed `/profile` command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ProfileCmd {
@@ -3420,8 +3581,11 @@ enum ProfileCmd {
     /// `/profile create <name>`: run the setup wizard for a new profile.
     /// With `--copy`, copy the active profile's config instead.
     Create { name: String, copy: bool },
-    /// `/profile use <name>` (alias `switch`): switch now and remember it.
-    Use(String),
+    CopyAsNew { source: String, name: String },
+    /// `/profile rename <old> <new>` (alias `mv`).
+    Rename { old: String, new: String },
+    Edit(Option<String>),
+    Delete { name: String, confirmed: bool },
 }
 
 fn parse_profile_args(arg: &str) -> Result<ProfileCmd, String> {
@@ -3438,35 +3602,37 @@ fn parse_profile_args(arg: &str) -> Result<ProfileCmd, String> {
         ["create", name, "--copy"] | ["new", name, "--copy"] => {
             named(name).map(|name| ProfileCmd::Create { name, copy: true })
         }
-        ["use", name] | ["switch", name] => named(name).map(ProfileCmd::Use),
+        ["copy_as_new", source, name] => Ok(ProfileCmd::CopyAsNew { source: named(source)?, name: named(name)? }),
+        ["rename" | "mv", old, new] => Ok(ProfileCmd::Rename { old: named(old)?, new: named(new)? }),
+        ["use" | "switch", ..] => Err("Activate a profile with /orchestrator use [profile].".into()),
+        ["edit"] => Ok(ProfileCmd::Edit(None)),
+        ["edit", name] => named(name).map(|n| ProfileCmd::Edit(Some(n))),
+        ["delete" | "rm", name] | ["delete" | "rm", name, "--yes"] => {
+            named(name).map(|name| ProfileCmd::Delete { name, confirmed: words.len() == 3 })
+        }
         _ => Err(PROFILE_USAGE.to_string()),
     }
 }
 
 #[derive(Debug, PartialEq, Eq)]
 enum OrchestratorCmd {
-    Toggle(Option<bool>),
-    Setup,
+    Toggle(bool),
+    PickProfile,
     Show,
-    Pool { add: bool, reference: crate::account::ModelRef },
+    Use(String),
 }
 
 fn parse_orchestrator_args(arg: &str) -> Result<OrchestratorCmd, String> {
     use OrchestratorCmd::*;
     let words: Vec<_> = arg.split_whitespace().collect();
     match words.as_slice() {
-        [] => Ok(Toggle(None)),
-        ["on"] => Ok(Toggle(Some(true))),
-        ["off"] => Ok(Toggle(Some(false))),
-        ["setup"] => Ok(Setup),
+        [] | ["use"] => Ok(PickProfile),
+        ["on"] => Ok(Toggle(true)),
+        ["off"] => Ok(Toggle(false)),
         ["show"] => Ok(Show),
-        ["pool", op @ ("add" | "rm"), raw] => {
-            let add = *op == "add";
-            let reference: crate::account::ModelRef = raw.parse()?;
-            if raw.chars().any(char::is_control) || (add && (reference.account().is_none() || (reference.model().contains('*') && !reference.is_wildcard()))) {
-                return Err("pool add requires account/model or account/*; pool rm requires an exact config entry".into());
-            }
-            Ok(Pool { add, reference })
+        ["use", name] => {
+            crate::profile::validate_name(name)?;
+            Ok(Use((*name).into()))
         }
         _ => Err(ORCHESTRATOR_USAGE.into()),
     }
@@ -3538,10 +3704,17 @@ fn dispatch_slash(cmd: SlashCmd, arg: String) -> KeyAction {
     match cmd {
         SlashCmd::Compact => KeyAction::Compact,
         SlashCmd::Quit => KeyAction::Exit,
+        SlashCmd::Base => parse_base_args(&arg),
         SlashCmd::Model if arg.trim().is_empty() => KeyAction::OpenModelPicker,
-        SlashCmd::Model => KeyAction::SwapModel(ModelChoice::Raw(arg.trim().to_owned())),
+        SlashCmd::Model => {
+            let words: Vec<&str> = arg.split_whitespace().collect();
+            match words.as_slice() {
+                ["refresh"] => KeyAction::RefreshModels(None),
+                ["refresh", id] => KeyAction::RefreshModels(Some((*id).to_owned())),
+                _ => KeyAction::SwapModel(ModelChoice::Raw(arg.trim().to_owned())),
+            }
+        }
         SlashCmd::Account => KeyAction::Account(arg),
-        SlashCmd::Models => KeyAction::Models(arg),
         SlashCmd::NewSession => KeyAction::NewSession,
         SlashCmd::Resume => KeyAction::OpenResumePicker,
         SlashCmd::Fork => KeyAction::OpenForkPicker,
@@ -3551,7 +3724,6 @@ fn dispatch_slash(cmd: SlashCmd, arg: String) -> KeyAction {
         SlashCmd::ListSkills => KeyAction::ShowSkills,
         SlashCmd::ListTools => KeyAction::ShowTools,
         SlashCmd::Mcp => KeyAction::ShowMcp,
-        SlashCmd::SessionInfo => KeyAction::ShowSessionInfo,
         SlashCmd::WorkerUsage => KeyAction::ShowWorkerUsage,
         // PI's /name: bare shows current, `/name X` sets it. See
         // packages/coding-agent/src/modes/interactive/interactive-
@@ -3840,6 +4012,7 @@ async fn run_app(
     app: &mut App,
     agent_slot: Arc<Mutex<Option<Agent>>>,
     exit_signals: &mut ExitSignals,
+    discovery_refresh: &mut Option<tokio::task::JoinHandle<()>>,
 ) -> Result<i32> {
     let mut key_events = EventStream::new();
     let mut ag_rx: Option<mpsc::Receiver<AgentEvent>> = None;
@@ -3864,6 +4037,8 @@ async fn run_app(
     let mut tick = tokio::time::interval(std::time::Duration::from_millis(120));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+    let mut route_notices = crate::agent_registry::global().map(|reg| reg.subscribe_route_notices());
+
     // Initial dock draw.
     redraw(term, app)?;
 
@@ -3885,6 +4060,18 @@ async fn run_app(
             // code becomes the process exit code (143 / 129).
             code = exit_signals.recv() => return Ok(code),
             _ = tick.tick() => {
+                // Avoid splitting an in-progress assistant/thinking line.
+                // During dispatch, ToolCall has already flushed both buffers.
+                if app.stream_buf.is_empty() && app.thinking_buf.is_empty() {
+                    drain_worker_routes(term, &mut route_notices)?;
+                }
+                if discovery_refresh.as_ref().is_some_and(|task| task.is_finished()) {
+                    let mut g = agent_slot.lock().await;
+                    if g.is_some() {
+                        let _ = discovery_refresh.take();
+                        refresh_account_routing(app, g.as_mut());
+                    }
+                }
                 // Pick up a completed summarize task. The tick is
                 // 120ms, which matches PI's UX for "quick actions"
                 // completing without needing a fancy select! arm.
@@ -4023,6 +4210,9 @@ async fn run_app(
                 for p in crate::plugin_send::take_echoes() {
                     render_user_echo(term, &format!("[steer from {}] {}", p.plugin, p.text))?;
                 }
+                if turn_task.is_none() {
+                    finish_model_probe(term, app, &agent_slot).await?;
+                }
                 // A plugin message that arrived with no turn running
                 // starts one. Without this the overflow queue would
                 // only ever drain at the END of a turn, so a plugin
@@ -4030,7 +4220,7 @@ async fn run_app(
                 // ever run — would sit unheard until the user typed
                 // something, which is the silent-drop shape all over
                 // again.
-                if compacting(app) || app.orchestrator_setup.is_some() || app.profile_wizard.is_some() || app.account_editor.is_some() {
+                if compacting(app) || app.base_confirm.is_some() || app.profile_delete.is_some() || app.profile_setup.is_some() || app.profile_picker.is_some() || app.profile_wizard.is_some() || app.account_editor.is_some() {
                     // Nothing new starts while a modal setup or compaction is active.
                 } else if app.status != Status::Streaming && turn_task.is_none() {
                     if let Some(text) = pick_follow_up(None, &mut follow_up_slot, &mut agent_report_slot) {
@@ -4052,9 +4242,11 @@ async fn run_app(
                 }
                 // A bash call asking to run sudo (`crate::sudo`, mode
                 // "ask"): show it and hold keys for the answer.
-                poll_sudo_request(term, app)?;
+                if app.profile_delete.is_none() {
+                    poll_sudo_request(term, app)?;
+                }
                 // /goal verdicts and retries, /loop iterations.
-                let idle = app.status != Status::Streaming && turn_task.is_none() && !compacting(app) && app.orchestrator_setup.is_none() && app.account_editor.is_none();
+                let idle = app.status != Status::Streaming && turn_task.is_none() && !compacting(app) && app.base_confirm.is_none() && app.profile_delete.is_none() && app.profile_setup.is_none() && app.profile_picker.is_none() && app.profile_wizard.is_none() && app.account_editor.is_none();
                 // A hand-off that waited for agents: go once everything
                 // has settled (their reports normally arrive as a turn,
                 // and that turn's end hands off; this covers the rest).
@@ -4132,7 +4324,7 @@ async fn run_app(
                                           &mut cancel, &mut turn_task).await?;
                         }
                     }
-                    Some(Ok(Event::Paste(s))) => {
+                    Some(Ok(Event::Paste(s))) if app.base_confirm.is_none() && app.profile_delete.is_none() => {
                         app.input.insert_str(&s);
                         sync_palette(app);
                     }
@@ -4145,6 +4337,13 @@ async fn run_app(
             maybe_ev = recv_optional(&mut ag_rx) => {
                 match maybe_ev {
                     Some(ev) => {
+                        // Fast workers may return before the next tick. Keep
+                        // their routing notice ahead of the completed tool card.
+                        if matches!(ev, AgentEvent::ToolResult { .. }) {
+                            flush_stream_buf(term, app)?;
+                            flush_thinking_buf(term, app)?;
+                            drain_worker_routes(term, &mut route_notices)?;
+                        }
                         on_agent_event(term, app, ev)?;
                         redraw(term, app)?;
                     }
@@ -4154,6 +4353,7 @@ async fn run_app(
                         // e.g. turn was cancelled).
                         flush_stream_buf(term, app)?;
                         flush_thinking_buf(term, app)?;
+                        drain_worker_routes(term, &mut route_notices)?;
                         // Every call still in flight is orphaned, not
                         // just the newest one — a cancelled parallel
                         // batch leaves several.
@@ -4267,6 +4467,7 @@ async fn run_app(
                                 }
                             }
                         }
+                        finish_model_probe(term, app, &agent_slot).await?;
                         // Blank separator between turns.
                         insert_line(term, Line::from(""))?;
                         redraw(term, app)?;
@@ -4349,8 +4550,51 @@ async fn handle_action(
         }
         KeyAction::Nothing => {}
         KeyAction::Exit => {
+            app.model_probe = None;
             close_agent_panel(term, app)?;
             app.should_exit = true;
+        }
+        KeyAction::ShowBase => {
+            let text = match crate::paths::nanopi_home() {
+                Some(root) => {
+                    let root = std::path::absolute(&root).unwrap_or(root);
+                    let source = crate::paths::base_override().map_or("", |(name, _)| name);
+                    let suffix = if source.is_empty() { String::new() } else { format!(" (from {source})") };
+                    format!("Global data directory: {}{suffix}", agents_strip::sanitize(&root.display().to_string()))
+                }
+                None => "Cannot resolve the global data directory".to_owned(),
+            };
+            dim_line(term, &text)?;
+        }
+        KeyAction::BaseUsage => dim_line(term, BASE_USAGE)?,
+        KeyAction::RequestBaseMove(path) => {
+            if base_move_busy(app, turn_task.is_some()) {
+                return goal_line(term, "base migration requires an idle session with no running agents or jobs", Color::Yellow);
+            }
+            match crate::base::Move::prepare(&path, &app.cwd) {
+                Ok(plan) => {
+                    let from = agents_strip::sanitize(&plan.source().display().to_string());
+                    let to = agents_strip::sanitize(&plan.destination().display().to_string());
+                    goal_line(term, &format!("Move all global NanoPi data from {from} to {to}?"), Color::Yellow)?;
+                    dim_line(term, "The original directory will be gone. Stop other NanoPi clients, background workers and scheduled Dream jobs first.")?;
+                    dim_line(term, "Confirm with y: NanoPi will exit after the move. Restart to apply. Enter / Esc / n cancels.")?;
+                    app.status_note = Some("migrate global base? [y/N]".into());
+                    app.base_confirm = Some(plan);
+                }
+                Err(e) => goal_line(term, &format!("base migration: {}", agents_strip::sanitize(&format!("{e:#}"))), Color::Yellow)?,
+            }
+        }
+        KeyAction::ConfirmBaseMove(plan) => {
+            app.status_note = None;
+            if base_move_busy(app, turn_task.is_some()) {
+                return goal_line(term, "base migration cancelled: the session is no longer idle", Color::Yellow);
+            }
+            app.base_move = Some(plan);
+            app.should_exit = true;
+        }
+        KeyAction::CancelBaseMove => {
+            app.status_note = None;
+            dim_line(term, "Base migration cancelled.")?;
         }
         KeyAction::CancelTurn => {
             cancel_turn(app, cancel.as_ref(), crate::agent_registry::global().as_deref());
@@ -4456,14 +4700,7 @@ async fn handle_action(
                     if app.dream_task.is_some() {
                         return goal_line(term, "dream: already running", Color::Yellow);
                     }
-                    let provider = crate::provider::build(
-                        app.api_kind,
-                        &base_url,
-                        &api_key,
-                        &model,
-                        Some(crate::vendor::pick_vendor(app.cfg_provider.as_deref(), Some(&base_url), &model)),
-                        app.inline_think_tags,
-                    );
+                    let provider = session_provider(app, &base_url, &api_key, &model);
                     insert_line(term, Line::from(vec![
                         Span::styled("◆ ", Style::default().fg(Color::Magenta).add_modifier(Modifier::BOLD)),
                         Span::styled("Dream started", Style::default().add_modifier(Modifier::BOLD)),
@@ -4593,44 +4830,11 @@ async fn handle_action(
         KeyAction::CollapseAgentsStrip => {
             app.agents_strip_expanded = false;
         }
-        KeyAction::OpenModelPicker => {
-            let mut items = Vec::new();
-            let (current, base_url) = {
-                let g = agent_slot.lock().await;
-                let Some(a) = g.as_ref() else {
-                    return command_lines(term, ["model: wait for the current turn to finish".into()]);
-                };
-                (a.model.clone(), a.base_url.clone())
-            };
-            if let Some(home) = crate::paths::nanopi_home() {
-                match crate::account::AccountStore::load_in(&home) {
-                    Ok(store) => for (id, account) in store.accounts() {
-                        let list = crate::discovery::snapshot(&home, id, account);
-                        for m in &list.models {
-                            // Speech/image/embedding ids can't drive a chat; still reachable by typing the id.
-                            if !m.is_chat() && !(id == &app.account_id && m.id == current) { continue; }
-                            let Some(reference) = crate::discovery::model_ref(id, &m.id) else { continue; };
-                            let ctx = list.context_window(m).map(crate::models::fmt_tokens).unwrap_or_else(|| "?".into());
-                            let marker = if id == &app.account_id && m.id == current { " · current" } else { "" };
-                            items.push(MenuItem::new(reference.to_string(), format!("{ctx} ctx · {}{marker}", list.source.as_str()), ModelChoice::Named(reference)));
-                        }
-                    },
-                    Err(e) => command_lines(term, [format!("model: {e}")])?,
-                }
-            }
-            // Keep the legacy/CLI account usable even with no named accounts.
-            if app.account_id.starts_with('@') {
-                let vendor = crate::vendor::pick_vendor(app.cfg_provider.as_deref(), Some(&base_url), &current);
-                let mut active = crate::models::models_for_vendor(vendor.id());
-                if !active.iter().any(|m| m.id == current) {
-                    items.push(MenuItem::new(&current, "current", ModelChoice::Current(current.clone())));
-                }
-                items.extend(active.drain(..).map(|m| MenuItem::new(
-                    m.id, format!("{} ctx{}", crate::models::fmt_tokens(m.context_window), if m.id == current { " · current" } else { "" }),
-                    ModelChoice::Current(m.id.to_owned()),
-                )));
-            }
-            app.model_picker = Some(MenuState::new(items).with_free_text());
+        KeyAction::OpenModelPicker => open_model_picker(term, app, agent_slot).await?,
+        KeyAction::RefreshModels(id) => {
+            refresh_models(term, id.as_deref()).await?;
+            refresh_account_routing(app, agent_slot.lock().await.as_mut());
+            open_model_picker(term, app, agent_slot).await?;
         }
         KeyAction::CycleThinking => {
             use crate::agent::thinking::ThinkingLevel;
@@ -4654,20 +4858,24 @@ async fn handle_action(
             apply_effort(term, app, agent_slot, next).await?;
         }
         KeyAction::SwapModel(choice) => {
-            let mut g = agent_slot.lock().await;
-            let Some(a) = g.as_mut() else {
-                return command_lines(term, ["model: wait for the current turn to finish".into()]);
-            };
-            match picked_endpoint(choice, app, a) {
-                Ok(ep) => {
-                    let display = if ep.account_id.starts_with('@') { ep.model.clone() }
-                        else { format!("{}/{}", ep.account_id, ep.model) };
-                    swap_endpoint(app, a, &ep);
-                    retarget_worker_routing(app, Some(a), Some(&ep));
-                    command_lines(term, [format!("[model → {display}]")])?;
+            // Replacing the selection makes any previous result irrelevant,
+            // even when the new selection is the already-active model.
+            app.model_probe = None;
+            let endpoint = {
+                let g = agent_slot.lock().await;
+                let Some(a) = g.as_ref().filter(|_| app.status != Status::Streaming && !compacting(app)) else {
+                    return command_lines(term, ["model: wait for the current turn to finish".into()]);
+                };
+                match picked_endpoint(choice, app, a) {
+                    Ok(ep) if a.model == ep.model && app.account_id == ep.account_id => {
+                        return command_lines(term, ["model: already selected".into()]);
+                    }
+                    Ok(ep) => ep,
+                    Err(e) => return command_lines(term, [format!("model: {e}")]),
                 }
-                Err(e) => command_lines(term, [format!("model: {e}")])?,
-            }
+            };
+            command_lines(term, [format!("[probing {}…]", model_probe_label(&endpoint))])?;
+            app.model_probe = Some(ModelProbe::start(endpoint));
         }
         KeyAction::Account(arg) => {
             let mut slot = agent_slot.lock().await;
@@ -4676,10 +4884,12 @@ async fn handle_action(
                 command_lines(term, ["account: wait for the current turn to finish".into()])?;
             } else {
                 let changed = handle_account_command(term, app, &arg).await?;
-                if changed { refresh_account_routing(app, slot.as_mut()); }
+                if changed {
+                    app.model_probe = None;
+                    refresh_account_routing(app, slot.as_mut());
+                }
             }
         }
-        KeyAction::Models(arg) => handle_models_command(term, app, &arg).await?,
         KeyAction::NewSession => {
             close_agent_panel(term, app)?;
             end_goal_and_loop(term, app, "new session")?;
@@ -4721,7 +4931,7 @@ async fn handle_action(
             let (mut new_agent, diags) = Agent::build_fresh(crate::agent::build::AgentBuildInputs {
                 cwd: cwd.clone(),
                 registry,
-                provider: crate::provider::build(app.api_kind, &base_url, &api_key, &model, Some(crate::vendor::pick_vendor(app.cfg_provider.as_deref(), Some(&base_url), &model)), app.inline_think_tags),
+                provider: session_provider(app, &base_url, &api_key, &model),
                 session_path: new_path,
                 session_id: new_header.id.clone(),
                 permission,
@@ -4747,6 +4957,7 @@ async fn handle_action(
             }
             seed_default_effort(&mut new_agent, app.settings_file.thinking_level);
             swap_agent_with_reason(agent_slot, new_agent, "new").await;
+            app.model_probe = None;
             app.session_id = new_header.id.clone();
             app.usage = crate::event::Usage::default();
             app.context_chars = 0;
@@ -4890,7 +5101,7 @@ async fn handle_action(
                     return Ok(());
                 }
             };
-            let provider = crate::provider::build(app.api_kind, &base_url, &api_key, &model, Some(crate::vendor::pick_vendor(app.cfg_provider.as_deref(), Some(&base_url), &model)), app.inline_think_tags);
+            let provider = session_provider(app, &base_url, &api_key, &model);
             let registry = rebuild_registry(app);
             new_agent.context.tools = registry.all_specs();
             let diags = new_agent.hydrate_resumed(
@@ -4914,6 +5125,7 @@ async fn handle_action(
             let new_session_id = new_agent.session_id.clone();
             let _ = session::set_active_session(&cwd, &path);
             swap_agent_with_reason(agent_slot, new_agent, "resume").await;
+            app.model_probe = None;
             app.session_id = new_session_id.clone();
             app.usage = crate::event::Usage::default();
             app.context_chars = 0;
@@ -4955,75 +5167,6 @@ async fn handle_action(
             )?;
             insert_line(term, Line::from(""))?;
             replay_history(term, app, &entries)?;
-        }
-        KeyAction::ShowSessionInfo => {
-            let (session_id, model, turn_count, usage, ctx_chars, name) = {
-                let g = agent_slot.lock().await;
-                match g.as_ref() {
-                    Some(a) => {
-                        // Header on disk carries the /name value.
-                        let name = session::read_session(&a.session_path)
-                            .ok()
-                            .and_then(|(h, _)| h.name);
-                        (
-                            a.session_id.to_string(),
-                            a.model.clone(),
-                            a.turn_count,
-                            a.usage_total.clone(),
-                            a.context.estimate_chars(),
-                            name,
-                        )
-                    }
-                    None => return Ok(()),
-                }
-            };
-            let ctx_pct = crate::render::status_line::context_percent(&model, ctx_chars)
-                .map(|p| format!("{p:.1}%"))
-                .unwrap_or_else(|| "?%".into());
-            insert_line(
-                term,
-                Line::from(vec![Span::styled(
-                    "Session info",
-                    Style::default()
-                        .fg(Color::Indexed(108))
-                        .add_modifier(Modifier::BOLD),
-                )]),
-            )?;
-            let dim = Style::default().fg(Color::DarkGray);
-            let cyan = Style::default().fg(Color::Cyan);
-            let row = |k: &str, v: &str| -> Line {
-                Line::from(vec![
-                    Span::styled(format!("  {:<12}", k), dim),
-                    Span::styled(v.to_string(), cyan),
-                ])
-            };
-            if let Some(n) = name.as_ref() {
-                insert_line(term, row("name", n))?;
-            }
-            insert_line(
-                term,
-                row("id", &session_id[..std::cmp::min(session_id.len(), 8)]),
-            )?;
-            insert_line(term, row("model", &model))?;
-            insert_line(term, row("turns", &turn_count.to_string()))?;
-            insert_line(
-                term,
-                row(
-                    "tokens",
-                    &format!(
-                        "↑{}k ↓{}k (cache R{}k W{}k)",
-                        usage.input_tokens / 1000,
-                        usage.output_tokens / 1000,
-                        usage.cache_read_tokens / 1000,
-                        usage.cache_write_tokens / 1000,
-                    ),
-                ),
-            )?;
-            insert_line(
-                term,
-                row("context", &format!("{ctx_pct} ({ctx_chars} chars)")),
-            )?;
-            insert_line(term, Line::from(""))?;
         }
         KeyAction::ShowCurrentName => {
             let current_name = {
@@ -5333,14 +5476,12 @@ async fn handle_action(
                 )]),
             )?;
         }
-        KeyAction::SetOrchestrator(explicit) => {
-            let new_val = explicit.unwrap_or(!app.orchestrator);
+        KeyAction::SetOrchestrator(new_val) => {
             let mut g = agent_slot.lock().await;
             match try_apply_orchestrator_toggle(app, g.as_mut(), new_val) {
                 OrchestratorToggleOutcome::Applied | OrchestratorToggleOutcome::Unchanged => {
                     drop(g);
                     print_status(term, orchestrator_toggle_lines(new_val, status_width(term)))?;
-                    if new_val && agent_slot.lock().await.is_some() && app.status != Status::Streaming && !compacting(app) { maybe_orchestrator_setup(term, app)?; }
                 }
                 OrchestratorToggleOutcome::RefusedBusy => {
                     drop(g);
@@ -5357,8 +5498,7 @@ async fn handle_action(
             }
         }
         KeyAction::ConfigureOrchestrator(cmd) => {
-            let mut g = agent_slot.lock().await;
-            handle_orchestrator_config(term, app, g.as_mut(), cmd)?;
+            handle_orchestrator_config(term, app, agent_slot, cmd).await?;
         }
         KeyAction::OrchestratorUsage(msg) => {
             insert_line(
@@ -5611,7 +5751,7 @@ async fn handle_action(
                     return Ok(());
                 }
             };
-            let provider = crate::provider::build(app.api_kind, &base_url, &api_key, &model, Some(crate::vendor::pick_vendor(app.cfg_provider.as_deref(), Some(&base_url), &model)), app.inline_think_tags);
+            let provider = session_provider(app, &base_url, &api_key, &model);
             let registry = rebuild_registry(app);
             new_agent.context.tools = registry.all_specs();
             let diags = new_agent.hydrate_resumed(
@@ -5635,6 +5775,7 @@ async fn handle_action(
             let new_session_id = new_agent.session_id.clone();
             let _ = session::set_active_session(&cwd, &dest);
             swap_agent_with_reason(agent_slot, new_agent, "import").await;
+            app.model_probe = None;
             app.session_id = new_session_id.clone();
             app.usage = crate::event::Usage::default();
             app.context_chars = 0;
@@ -6103,8 +6244,27 @@ async fn handle_action(
         KeyAction::ProfileWizardInput(text) => {
             if app.account_editor.is_some() {
                 account_editor_input(term, app, &text)?;
-            } else if app.orchestrator_setup.is_some() {
-                orchestrator_setup_input(term, app, agent_slot, &text).await?;
+            } else if let Some(names) = &app.profile_picker {
+                let choice = text.trim();
+                if choice.is_empty() {
+                    app.profile_picker = None;
+                    app.status_note = None;
+                    return Ok(());
+                }
+                let selected = if let Ok(n) = choice.parse::<usize>() {
+                    n.checked_sub(1).and_then(|i| names.get(i)).cloned()
+                } else {
+                    names.iter().find(|n| n.as_str() == choice).cloned()
+                };
+                if let Some(name) = selected {
+                    app.profile_picker = None;
+                    app.status_note = None;
+                    handle_orchestrator_config(term, app, agent_slot, OrchestratorCmd::Use(name)).await?;
+                } else {
+                    command_lines(term, ["Choose a listed profile number or name (Esc cancels).".into()])?;
+                }
+            } else if app.profile_setup.is_some() {
+                profile_setup_input(term, app, agent_slot, &text).await?;
             } else {
                 let account_wizard = app.profile_wizard.as_ref().is_some_and(|w| w.account_home.is_some());
                 profile_wizard_input(term, app, text).await?;
@@ -6118,9 +6278,9 @@ async fn handle_action(
                 app.status_note = None;
                 command_lines(term, ["Account edit cancelled; nothing saved.".into()])?;
             }
-            if app.orchestrator_setup.take().is_some() {
+            if app.profile_setup.take().is_some() || app.profile_picker.take().is_some() {
                 app.status_note = None;
-                command_lines(term, ["Orchestrator setup cancelled; worker routing unchanged.".into()])?;
+                command_lines(term, ["Profile selection/edit cancelled; nothing saved.".into()])?;
             }
             if let Some(w) = app.profile_wizard.take() {
                 app.status_note = None;
@@ -6607,7 +6767,7 @@ async fn execute_fork(
             return Ok(());
         }
     };
-    let provider = crate::provider::build(app.api_kind, &base_url, &api_key, &model, Some(crate::vendor::pick_vendor(app.cfg_provider.as_deref(), Some(&base_url), &model)), app.inline_think_tags);
+    let provider = session_provider(app, &base_url, &api_key, &model);
     let registry = rebuild_registry(app);
     new_agent.context.tools = registry.all_specs();
     let diags = new_agent.hydrate_resumed(
@@ -6632,6 +6792,7 @@ async fn execute_fork(
 
     swap_agent_with_reason(agent_slot, new_agent, "fork").await;
 
+    app.model_probe = None;
     app.session_id = new_session_id.to_string();
     refresh_status(app, agent_slot).await;
     app.input.clear();
@@ -6678,7 +6839,7 @@ async fn spawn_summarize_task(
             None => return,
         }
     };
-    let provider = crate::provider::build(app.api_kind, &base_url, &api_key, &model, Some(crate::vendor::pick_vendor(app.cfg_provider.as_deref(), Some(&base_url), &model)), app.inline_think_tags);
+    let provider = session_provider(app, &base_url, &api_key, &model);
     let cut_off = pending.cut_off.clone();
     let task = tokio::spawn(async move {
         match crate::agent::branch_summary::summarize_branch(
@@ -7003,6 +7164,9 @@ fn footer_brief(app: &App, room: usize) -> Option<String> {
 /// characters count as two.
 fn fit_width(s: &str, cols: usize) -> String {
     use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+    if cols == 0 {
+        return String::new();
+    }
     if s.width() <= cols {
         return s.to_string();
     }
@@ -7182,7 +7346,7 @@ fn after_loop_iteration(term: &mut Term, app: &mut App, cancelled: bool, error: 
     }
 }
 
-/// A turn ended with a goal set: judge it, or retry / pause / clear on
+/// A turn ended with a goal set: triage it, or retry / pause / clear on
 /// a failure.
 async fn after_goal_turn(
     term: &mut Term,
@@ -7263,14 +7427,7 @@ async fn spawn_goal_eval(app: &mut App, agent_slot: &Arc<Mutex<Option<Agent>>>) 
     };
     // The evaluator can run on a cheaper model of the same endpoint.
     let model = std::env::var("NANOPI_GOAL_MODEL").ok().filter(|m| !m.trim().is_empty()).unwrap_or(model);
-    let provider = crate::provider::build(
-        app.api_kind,
-        &base_url,
-        &api_key,
-        &model,
-        Some(crate::vendor::pick_vendor(app.cfg_provider.as_deref(), Some(&base_url), &model)),
-        app.inline_think_tags,
-    );
+    let provider = session_provider(app, &base_url, &api_key, &model);
     let tool_calls = app.turn_tool_calls;
     app.goal_eval = Some(tokio::spawn(async move {
         let r = crate::goal::evaluate(provider.as_ref(), &condition, &transcript).await;
@@ -7372,7 +7529,7 @@ async fn poll_goal_and_loop(
     let modal = app.sudo_pending.is_some()
         || app.profile_wizard.is_some()
         || app.account_editor.is_some()
-        || app.orchestrator_setup.is_some()
+        || app.profile_setup.is_some() || app.profile_picker.is_some()
         || app.summarize_task.is_some()
         || app.command_task.is_some()
         || app.pending_fork.is_some()
@@ -7384,7 +7541,7 @@ async fn poll_goal_and_loop(
     if let Some(act) = app.goal_restore.take() {
         if app.goal.as_ref().is_some_and(|g| g.paused.is_none()) {
             match act {
-                GoalRestore::Judge(tool_calls) => {
+                GoalRestore::Triage(tool_calls) => {
                     app.turn_tool_calls = tool_calls;
                     spawn_goal_eval(app, agent_slot).await;
                     return Ok(None);
@@ -7525,14 +7682,7 @@ fn poll_agent_watch(
             match (&app.agent_watch_conn, statuses.is_empty()) {
                 (Some((model, base_url, api_key)), false) => {
                     let model = std::env::var("NANOPI_GOAL_MODEL").ok().filter(|m| !m.trim().is_empty()).unwrap_or_else(|| model.clone());
-                    let provider = crate::provider::build(
-                        app.api_kind,
-                        base_url,
-                        api_key,
-                        &model,
-                        Some(crate::vendor::pick_vendor(app.cfg_provider.as_deref(), Some(base_url), &model)),
-                        app.inline_think_tags,
-                    );
+                    let provider = session_provider(app, base_url, api_key, &model);
                     let asked = statuses.clone();
                     let handle = tokio::spawn(async move { crate::agent_watch::check(provider.as_ref(), &asked).await });
                     app.agent_watch_task = Some(AgentWatchTask { handle, statuses });
@@ -7649,8 +7799,8 @@ async fn apply_effort(
 /// What a session back from the background still owes its goal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum GoalRestore {
-    /// Judge the worker's last turn (it made this many tool calls).
-    Judge(usize),
+    /// Triage the worker's last turn (it made this many tool calls).
+    Triage(usize),
     /// Run this turn next.
     Prompt(String),
 }
@@ -7800,7 +7950,7 @@ fn restore_from_background(term: &mut Term, app: &mut App, st: crate::background
     app.goal_restore = if !goal_live {
         None
     } else if st.needs_eval {
-        Some(GoalRestore::Judge(st.last_tool_calls))
+        Some(GoalRestore::Triage(st.last_tool_calls))
     } else {
         st.next_goal_prompt.clone().map(GoalRestore::Prompt).or_else(|| {
             app.goal.as_ref().filter(|g| g.retry_at.is_none()).map(|g| {
@@ -7832,19 +7982,16 @@ fn restore_from_background(term: &mut Term, app: &mut App, st: crate::background
     dim_line(term, &format!("  background log: {}", st.log_path.display()))
 }
 
-/// Footer segment for the active profile: `profile:<name>`, or nothing
-/// for `default`.
 fn command_lines(term: &mut Term, lines: impl IntoIterator<Item = String>) -> Result<()> {
     for line in lines { insert_line(term, Line::from(line))?; }
     Ok(())
 }
 
-/// Offline checks only. An exact custom model can be pinned even when it
-/// isn't advertised; a known non-chat model cannot be added by this UI.
 fn account_pool_hint(id: &str) -> String {
-    format!("Profile pool unchanged. To opt in: /orchestrator pool add {id}/* (or {id}/<model>).")
+    format!("Profile unchanged. Use /profile edit to select models from {id}.")
 }
 
+#[cfg(test)]
 fn validate_named_chat_model(home: &std::path::Path, store: &crate::account::AccountStore, reference: &crate::account::ModelRef, default_account: &str) -> std::result::Result<(), String> {
     let id = reference.account_or(default_account);
     let account = store.accounts().get(id).ok_or_else(|| format!("Unknown account `{id}`; use /account add {id} first"))?;
@@ -7873,10 +8020,34 @@ fn routing_show_lines(
     let mut block = StatusBlock::new("Orchestrator", width, 18);
     block.field("Mode", orchestrator_mode(enabled));
     block.field("Profile", profile);
-    block.field("Orchestrator model", &model);
-    block.field("Routing", mode.as_str());
+    block.field("Orchestrator", &model);
+    if let Some(reason) = crate::config::disabled_model(&cfg.disabled_models, current.0, current.1)
+        .or_else(|| crate::paths::nanopi_home().and_then(|h| crate::provider::health::snapshot(&h).block(current.0, current.1))) {
+        block.row(4, &format!("unavailable: {reason}; not replaced automatically"), Style::new().fg(Color::Yellow));
+    }
+    if !cfg.disabled_models.is_empty() {
+        block.field("Disabled", cfg.disabled_models.iter().map(ToString::to_string).collect::<Vec<_>>().join(", "));
+    }
+    if let Some(saved) = cfg.orchestrator.as_ref().filter(|o| !o.legacy_compat).and_then(|o| o.model.as_ref())
+        .map(ToString::to_string).or_else(|| cfg.model.clone()).filter(|m| m != &model) {
+        block.field("Profile model", saved);
+    }
+    if let Some(preference) = cfg.work_preference() {
+        block.field("Work preference", preference.label());
+    } else {
+        block.field("Routing", mode.as_str());
+    }
+    let health = crate::paths::nanopi_home().map(|h| crate::provider::health::snapshot(&h)).unwrap_or_default();
     let status = |r: &crate::account::ModelRef, in_pool: bool| -> String {
         let id = r.account_or(account);
+        if !r.is_wildcard() {
+            if let Some(block) = crate::config::disabled_model(&cfg.disabled_models, id, r.model())
+                .or_else(|| health.block(id, r.model())) {
+                return format!("unavailable: {block}");
+            }
+        } else if let Some(rule) = cfg.disabled_models.iter().find(|d| d.is_wildcard() && d.account() == Some(id)) {
+            return format!("unavailable: disabled by profile rule {rule}");
+        }
         if in_pool && !routing.is_some_and(|route| route.models.iter().any(|m| r.matches(&m.account, &m.model, account)))
             && cfg.workers.as_ref().and_then(|w| w.project_pool.as_ref()).is_some_and(|p| !pool_overlaps_project(r, p, account)) {
             return "unavailable: excluded by project pool".into();
@@ -7903,19 +8074,20 @@ fn routing_show_lines(
             format!("cached discovery: {count} eligible (not live-verified)")
         }
     };
-    let judge = cfg.orchestrator.as_ref().and_then(|o| o.judge_model.as_ref());
-    if let Some(judge) = judge {
-        block.field("Judge", judge.to_string());
-        let detail = if judge.is_wildcard() { "unavailable: expected an exact model".into() } else { status(judge, false) };
-        block.row(4, &format!("{}{detail}", if mode == RoutingMode::Judge { "" } else { "inactive; " }), STATUS_DIM);
-    } else if mode == RoutingMode::Judge {
-        block.field("Judge", "unavailable (not configured); use /orchestrator setup");
+    let triage_active = cfg.work_preference().map_or(mode == RoutingMode::Triage, |p| p == crate::config::WorkPreference::Auto);
+    let triage = cfg.orchestrator.as_ref().and_then(|o| o.triage_model.as_ref());
+    if let Some(triage) = triage {
+        block.field("Triage", triage.to_string());
+        let detail = if triage.is_wildcard() { "unavailable: expected an exact model".into() } else { status(triage, false) };
+        block.row(4, &format!("{}{detail}", if triage_active { "" } else { "not used by current routing policy; " }), STATUS_DIM);
+    } else if triage_active {
+        block.field("Triage", "inherits orchestrator model");
     } else {
-        block.muted("Judge", "off (not configured)");
+        block.muted("Triage", "inherits orchestrator model (not used by current routing policy)");
     }
     let workers = cfg.workers.as_ref();
     match workers.and_then(|w| w.pool.as_deref()) {
-        None => block.muted("Profile pool", if workers.is_some() { "not set (no profile allowlist)" } else { "not set (single-endpoint routing)" }),
+        None => block.muted("Profile pool", if cfg.work_preference().is_some() { "inherits orchestrator model" } else if workers.is_some() { "not set (no profile allowlist)" } else { "not set (single-endpoint routing)" }),
         Some([]) => block.muted("Profile pool", "empty (no listed alternatives)"),
         Some(pool) => {
             block.group("Profile pool");
@@ -7937,69 +8109,68 @@ fn routing_show_lines(
     }
     if let Some(routing) = routing {
         let ids = routing.ids();
-        let inherited = routing.default_is_own() && routing.default_id == model;
+        let inherited = routing.default_is_own();
         let available = ids.contains(&routing.default_id.as_str());
         let default = if inherited { "inherits orchestrator model" } else { &routing.default_id };
         block.field("Worker default", default);
         if !available {
             block.row(4, "unavailable (not in runtime roster)", STATUS_DIM);
         }
-        if inherited && ids.as_slice() == [model.as_str()] {
+        if inherited && ids.as_slice() == [routing.default_id.as_str()] && (model == routing.default_id
+            || cfg.named_model().is_some_and(|saved| saved.to_string() == routing.default_id && cfg.work_preference().is_some())) {
             block.muted("Runtime roster", "orchestrator model only (inherited)");
         } else if ids.is_empty() {
             block.muted("Runtime roster", "empty");
         } else {
             block.group("Runtime roster");
+            let stats = routing.latency();
             for id in ids {
                 block.row(4, id, Style::default());
+                if let Some(m) = routing.models.iter().find(|m| m.id == id) {
+                    if let Some(reason) = crate::config::disabled_model(&cfg.disabled_models, &m.account, &m.model)
+                        .or_else(|| health.block(&m.account, &m.model)) {
+                        block.row(6, &format!("skipped: {reason}"), Style::new().fg(Color::Yellow));
+                    }
+                }
+                if let Some(sample) = stats.get(id) {
+                    let ms = |t: Option<f64>| t.map_or_else(|| "—".into(), |t| format!("{:.0} ms", t / 1000.0));
+                    block.row(6, &format!("Mean: first text {}, complete {}", ms(sample.mean_visible_us()), ms(sample.mean_complete_us())), STATUS_DIM);
+                }
             }
         }
     }
     block.lines
 }
 
-fn handle_orchestrator_config(term: &mut Term, app: &mut App, agent: Option<&mut Agent>, cmd: OrchestratorCmd) -> Result<()> {
-    use crate::{account::AccountStore, paths::nanopi_home, profile, wizard};
-    if cmd == OrchestratorCmd::Setup {
-        if agent.is_none() || app.status == Status::Streaming || compacting(app) {
-            return command_lines(term, ["Orchestrator setup: wait for the active turn to finish.".into()]);
-        }
-        return open_orchestrator_setup(term, app, true);
+async fn handle_orchestrator_config(term: &mut Term, app: &mut App, agent: &Arc<Mutex<Option<Agent>>>, cmd: OrchestratorCmd) -> Result<()> {
+    use crate::{account::AccountStore, paths::nanopi_home, profile};
+    let Some(home) = nanopi_home() else { return command_lines(term, ["Cannot locate nanopi home".into()]); };
+    if let OrchestratorCmd::Use(name) = cmd {
+        return handle_profile_use(term, app, agent, &home, &name, true).await;
     }
-    let width = status_width(term);
-    let result = (|| -> std::result::Result<_, String> {
-        let home = nanopi_home().ok_or("Cannot locate nanopi home")?;
-        let profile = profile::current();
-        let path = profile::config_path_in(&home, &profile);
-        let cfg = crate::config::load_config_from(Some(&path), &app.cwd).map_err(|_| "Cannot load active profile/project config; fix the TOML and retry")?;
-        match cmd {
-            OrchestratorCmd::Show => {
-                let store = AccountStore::load_in(&home)?;
-                let lists = crate::discovery::snapshots(&home, &store, None)?;
-                Ok(routing_show_lines(&profile, (&app.account_id, &app.model), app.orchestrator, &cfg, &lists, crate::tool::agent::worker_routing().as_deref(), width))
-            }
-            OrchestratorCmd::Pool { add, reference } => {
-                let Some(agent) = agent.filter(|_| app.status != Status::Streaming && !compacting(app)) else { return Err("Wait for the active turn to finish before editing the pool".into()); };
-                let default_account = cfg.named_model().and_then(|m| m.account()).unwrap_or(&app.account_id);
-                let first = wizard::edit_worker_pool(&home, &path, &reference, add, || {
-                    let store = AccountStore::load_in(&home)?;
-                    let id = reference.account().ok_or("Pool add requires account/model or account/*")?;
-                    if !store.accounts().contains_key(id) { return Err(format!("Unknown account `{id}`; use /account add {id} first")); }
-                    if !reference.is_wildcard() { validate_named_chat_model(&home, &store, &reference, default_account)?; }
-                    if crate::config::project_worker_pool(&app.cwd)?.and_then(|w| w.pool).is_some_and(|p| !pool_overlaps_project(&reference, &p, default_account)) {
-                        return Err("This project's [workers] pool excludes that entry; change the project allowlist or run this command from a different project".into());
-                    }
-                    Ok(())
-                })?;
-                let updated = crate::config::load_config_from(Some(&path), &app.cwd).map_err(|_| "Pool saved, but cannot reload configuration; fix the TOML and reload the profile")?;
-                reload_worker_roster(&home, &updated, None, app, agent);
-                let mut lines = vec![format!("{} `{reference}` {} the profile pool (routing remains {}).", if add { "Added" } else { "Removed" }, if add { "to" } else { "from" }, updated.routing_mode().as_str())];
-                if first { lines.push("Created an explicit allowlist; other models are no longer implicitly in the profile pool. Use /orchestrator show to inspect effective routes.".into()); }
-                else if !add { lines.push("A remaining wildcard may still match the model. Use /orchestrator show to inspect effective routes.".into()); }
-                Ok(lines.into_iter().map(Line::from).collect())
-            }
-            _ => unreachable!("handled before config dispatch"),
+    if cmd == OrchestratorCmd::PickProfile {
+        if agent.lock().await.is_none() || app.status == Status::Streaming || compacting(app) {
+            return command_lines(term, ["Wait for the active turn to finish before selecting a profile.".into()]);
         }
+        let names = profile::list_in(&home);
+        let active = profile::current();
+        command_lines(term, names.iter().enumerate().map(|(i, name)| {
+            format!("  {}. {name}{}", i + 1, if *name == active { " (active)" } else { "" })
+        }))?;
+        app.input.clear();
+        app.palette = None;
+        app.status_note = Some("Orchestrator profile: number or name; Enter keeps current, Esc cancels".into());
+        app.profile_picker = Some(names);
+        return Ok(());
+    }
+    let result = (|| -> std::result::Result<_, String> {
+        let name = profile::current();
+        let path = profile::config_path_in(&home, &name);
+        let cfg = crate::config::load_config_from(Some(&path), &app.cwd).map_err(|_| "Cannot load active profile/project config; fix the TOML and retry")?;
+        let store = AccountStore::load_in(&home)?;
+        let lists = crate::discovery::snapshots(&home, &store, None)?;
+        Ok(routing_show_lines(&name, (&app.account_id, &app.model), app.orchestrator, &cfg, &lists,
+            crate::tool::agent::worker_routing().as_deref(), status_width(term)))
     })();
     match result {
         Ok(lines) => print_status(term, lines),
@@ -8007,112 +8178,123 @@ fn handle_orchestrator_config(term: &mut Term, app: &mut App, agent: Option<&mut
     }
 }
 
-fn maybe_orchestrator_setup(term: &mut Term, app: &mut App) -> Result<()> {
-    open_orchestrator_setup(term, app, false)
+/// Model rows per page and clip width for the `/profile` model list,
+/// bounded by the terminal: roughly a third of the screen, floored at 4
+/// rows (short terminals still get a usable page) and capped at 12 (a
+/// taller page is the dump this replaced).
+pub(crate) fn profile_setup_layout_for(width: u16, height: u16) -> (usize, usize) {
+    let rows = (usize::from(height) / 3).clamp(4, 12);
+    (rows, usize::from(width.max(20)))
 }
 
-fn open_orchestrator_setup(term: &mut Term, app: &mut App, explicit: bool) -> Result<()> {
-    let (Ok(cfg), Some(home)) = (crate::config::load_config(&app.cwd), crate::paths::nanopi_home()) else {
-        return if explicit { command_lines(term, ["Orchestrator setup: cannot load the active profile or locate nanopi home.".into()]) } else { Ok(()) };
-    };
-    if !explicit && !crate::wizard::needs_orchestrator_setup(&cfg) { return Ok(()); }
-    let models = crate::account::AccountStore::load_in(&home)
-        .map(|store| crate::worker_routing::discovered(&home, &store));
-    let models = match models {
-        Ok(models) if explicit || !models.is_empty() => models,
-        Ok(_) => return command_lines(term, ["Orchestrator setup: no account models available. Use /account add and /models refresh, then /orchestrator on to retry. Worker routing unchanged.".into()]),
-        Err(e) => return command_lines(term, [format!("Orchestrator setup unavailable: {e}")]),
-    };
-    let mut setup = crate::wizard::OrchestratorSetup::new(models);
-    command_lines(term, ["Orchestrator setup • pick the orchestrator model, then an optional worker pool. Non-chat models are hidden. Esc discards all changes.".into()])?;
-    if explicit {
-        let model = crate::worker_routing::model_label(&app.account_id, &app.model);
+/// The prompt shown in the input box, plus the paging keys when the
+/// catalogue spans more than one page (the list footer repeats them).
+fn profile_setup_note(setup: &crate::wizard::ProfileSetup) -> String {
+    let pages = if setup.paged() { " · >/< page, :N jump" } else { "" };
+    format!("{} (Esc cancels{pages})", setup.prompt())
+}
+
+fn profile_setup_layout(term: &Term) -> (usize, usize) {
+    let size = term.size().unwrap_or(ratatui::layout::Size { width: 80, height: 24 });
+    profile_setup_layout_for(size.width, size.height)
+}
+
+fn open_profile_setup(term: &mut Term, app: &mut App, home: &std::path::Path, name: String, create: bool) -> Result<()> {
+    use crate::{account::AccountStore, profile, wizard, worker_routing};
+    let result = (|| -> std::result::Result<_, String> {
+        let path = profile::config_path_in(home, &name);
+        let cfg = crate::config::load_config_from(Some(&path), &app.cwd).map_err(|_| "Cannot load profile/project config")?;
+        let mut models = worker_routing::discovered(home, &AccountStore::load_in(home)?);
+        for m in &mut models { worker_routing::apply_tier(m, cfg.workers.as_ref()); }
+        let model = (!create).then(|| {
+            cfg.named_model().map(ToString::to_string).or_else(|| {
+                profile::resolve_endpoint_in(home, &name, &cfg, |k| std::env::var(k).ok())
+                    .ok().map(|ep| worker_routing::model_label(&ep.account_id, &ep.model))
+            })
+        }).flatten();
+        if model.is_none() && models.is_empty() {
+            return Err("No chat models available. Add an account with /account add, then use /model refresh.".into());
+        }
         let pool = cfg.workers.as_ref().and_then(|w| w.pool.as_ref()).map(|p| p.iter().map(ToString::to_string).collect::<Vec<_>>());
-        let first_setup = crate::wizard::needs_orchestrator_setup(&cfg);
-        let routing = if first_setup { crate::config::RoutingMode::Orchestrator } else { cfg.routing_mode() };
-        let judge_model = cfg.orchestrator.as_ref().and_then(|o| o.judge_model.as_ref()).map(ToString::to_string);
-        let current_pool = pool.as_ref().map_or_else(|| "(not set)".into(), |p| if p.is_empty() { "(empty)".into() } else { p.join(", ") });
-        command_lines(term, [format!("Current profile pool: {}; routing selection: {}; judge model: {}. Follow the prompts to keep or replace each setting.",
-            crate::mode::agents_strip::sanitize(&current_pool), routing.as_str(), crate::mode::agents_strip::sanitize(judge_model.as_deref().unwrap_or("(not set)")))])?;
-        setup = setup.with_current(crate::wizard::OrchestratorCurrent { model, routing, judge_model, first_setup });
-    }
+        let triage_model = cfg.orchestrator.as_ref().and_then(|o| o.triage_model.as_ref()).map(ToString::to_string);
+        let disabled = cfg.disabled_models.iter().map(ToString::to_string).collect();
+        Ok((models, wizard::ProfileCurrent { model, pool, triage_model, preference: cfg.work_preference(), disabled }))
+    })();
+    let (models, current) = match result {
+        Ok(v) => v,
+        Err(e) => return command_lines(term, [format!("Profile `{name}`: {e}")]),
+    };
+    let pool = current.pool.as_ref().filter(|p| !p.is_empty()).map(|p| p.join(", "));
+    command_lines(term, [
+        format!("Profile `{name}` • orchestrator, workers, Triage, work preference, disabled models. Esc discards changes."),
+        format!("Current workers: {}. Auto sends a clipped task brief and allowed roster to Triage.",
+            crate::mode::agents_strip::sanitize(pool.as_deref().unwrap_or("inherit orchestrator"))),
+    ])?;
+    let (rows, width) = profile_setup_layout(term);
+    let setup = wizard::ProfileSetup::new(models, current)
+        .with_latency(crate::provider::latency::snapshot(home))
+        .with_layout(rows, width);
+    // One page, never the whole catalogue: `/profile` on a machine with
+    // 300 discovered models used to bury the dock in model rows.
     command_lines(term, setup.lines())?;
     app.input.clear();
     app.palette = None;
-    app.status_note = Some(format!("{} (Esc cancels)", setup.prompt()));
-    app.orchestrator_setup = Some(setup);
+    app.status_note = Some(profile_setup_note(&setup));
+    app.profile_setup = Some((name, create, setup));
     Ok(())
 }
 
-async fn orchestrator_setup_input(term: &mut Term, app: &mut App, agent: &Arc<Mutex<Option<Agent>>>, input: &str) -> Result<()> {
-    let mut guard = agent.lock().await;
-    let Some(a) = guard.as_mut().filter(|_| app.status != Status::Streaming && !compacting(app)) else {
-        return command_lines(term, ["A turn is still running; try again once it finishes.".into()]);
-    };
-    let Some(setup) = app.orchestrator_setup.as_mut() else { return Ok(()); };
-    let was_judge = setup.judge_step();
+async fn profile_setup_input(term: &mut Term, app: &mut App, agent: &Arc<Mutex<Option<Agent>>>, input: &str) -> Result<()> {
+    let Some((name, create, setup)) = app.profile_setup.as_mut() else { return Ok(()); };
     let answers = match setup.answer(input) {
         Ok(Some(a)) => a,
         Ok(None) => {
-            if !was_judge && setup.judge_step() {
-                command_lines(term, ["Judge routing sends a clipped worker brief/task summary, role and model roster to the judge endpoint. The judge need not be in the worker pool. Esc cancels without saving.".into()])?;
-            }
             if setup.take_reprint() { command_lines(term, setup.lines())?; }
-            app.status_note = Some(format!("{} (Esc cancels)", setup.prompt()));
+            app.status_note = Some(profile_setup_note(setup));
             return Ok(());
         }
         Err(e) => return command_lines(term, [e]),
     };
-    let apply = || -> std::result::Result<_, String> {
-        use crate::{account::{AccountStore, ModelRef}, wizard};
-        let home = crate::paths::nanopi_home().ok_or("Cannot resolve nanopi home")?;
-        let profile = crate::profile::current();
-        let path = crate::profile::config_path_in(&home, &profile);
-        let store = AccountStore::load_in(&home)?;
-        let cfg = crate::config::load_config_from(Some(&path), &app.cwd).map_err(|_| "Cannot load active profile")?;
-        let ep = if let Some(model) = &answers.model {
-            let reference: ModelRef = model.parse()?;
-            // Resolve the selected endpoint locally, without a network probe.
-            let mut ep = store.resolve_model(&reference, "", |k| std::env::var(k).ok())?;
-            ep.inline_think_tags = cfg.inline_think_tags;
-            Some(ep)
-        } else { None };
-        if answers.routing == "judge" {
-            let judge = match &answers.judge_model {
-                Some(judge) => judge.parse()?,
-                None => cfg.orchestrator.as_ref().and_then(|o| o.judge_model.clone()).ok_or("Choose a judge model first")?,
-            };
-            let account = ep.as_ref().map_or(app.account_id.as_str(), |e| e.account_id.as_str());
-            let account = cfg.named_model().and_then(ModelRef::account).filter(|_| ep.is_none()).unwrap_or(account);
-            validate_named_chat_model(&home, &store, &judge, account)?;
+    let (name, create) = (name.clone(), *create);
+    let home = crate::paths::nanopi_home();
+    let save = || -> std::result::Result<_, String> {
+        use crate::{account::{AccountStore, ModelRef}, profile, wizard};
+        let home = home.as_deref().ok_or("Cannot resolve nanopi home")?;
+        // Validate an explicitly selected main endpoint before editing disk.
+        if let Some(model) = &answers.model {
+            let store = AccountStore::load_in(home)?;
+            store.resolve_model(&model.parse::<ModelRef>()?, "", |k| std::env::var(k).ok())?;
         }
-        wizard::save_orchestrator_setup(&home, &path, &answers)?;
-        let cfg = crate::config::load_config_from(Some(&path), &app.cwd).map_err(|_| "Setup saved; reload the profile to apply it")?;
-        Ok((home, cfg, ep, path))
+        if create { profile::prepare_dir_in(home, &name)?; }
+        let path = profile::config_path_in(home, &name);
+        wizard::save_profile_setup(home, &path, &answers)?;
+        Ok(path)
     };
-    match apply() {
-        Ok((home, cfg, ep, path)) => {
-            app.orchestrator_setup = None;
-            app.status_note = None;
-            if let Some(ep) = &ep { swap_endpoint(app, a, ep); }
-            reload_worker_roster(&home, &cfg, ep.as_ref(), app, a);
-            let mut lines = vec![format!("Orchestrator setup saved to {}", path.display())];
-            if !app.orchestrator { lines.push("Orchestrator mode is still off; use /orchestrator on to enable it.".into()); }
-            command_lines(term, lines)
-        }
-        Err(e) => command_lines(term, [format!("Orchestrator setup: {e}")]),
+    let path = match save() {
+        Ok(path) => path,
+        Err(e) => return command_lines(term, [format!("Profile `{name}`: {e}")]),
+    };
+    app.profile_setup = None;
+    app.status_note = None;
+    command_lines(term, [format!("Profile `{name}` saved to {}", path.display())])?;
+    if name == crate::profile::current() {
+        handle_profile_use(term, app, agent, home.as_deref().expect("saved"), &name, false).await
+    } else {
+        command_lines(term, [format!("Activate it with /orchestrator use {name}")])
     }
 }
 
-fn refresh_account_routing(app: &App, agent: Option<&mut Agent>) {
+fn refresh_account_routing(app: &mut App, agent: Option<&mut Agent>) {
     retarget_worker_routing(app, agent, None);
 }
 
 /// Rebuild the worker roster (and the prompt/tool schema that show it).
-/// `parent` is the orchestrator's new endpoint after a `/model` switch:
-/// without `[workers] default`, workers follow the orchestrator's current model.
-fn retarget_worker_routing(app: &App, agent: Option<&mut Agent>, parent: Option<&crate::account::ResolvedEndpoint>) {
+/// Legacy configurations may follow the session's new `/model` endpoint;
+/// preference-driven profiles keep their saved routing endpoint.
+fn retarget_worker_routing(app: &mut App, agent: Option<&mut Agent>, parent: Option<&crate::account::ResolvedEndpoint>) {
     let (Some(a), Some(home), Ok(cfg)) = (agent, crate::paths::nanopi_home(), crate::config::load_config(&app.cwd)) else { return; };
+    // /model is a session override, not an edit to preference-driven routes.
+    let parent = if cfg.work_preference().is_some() { None } else { parent };
     reload_worker_roster(&home, &cfg, parent, app, a);
 }
 
@@ -8138,6 +8320,7 @@ fn account_editor_input(term: &mut Term, app: &mut App, input: &str) -> Result<(
         Ok(AccountEditReply::Saved(false)) => "Account unchanged.",
         Ok(AccountEditReply::Saved(true)) => ACCOUNT_EDIT_SAVED,
     };
+    if message == ACCOUNT_EDIT_SAVED { app.model_probe = None; }
     app.account_editor = None;
     app.status_note = None;
     command_lines(term, [message.into()])
@@ -8147,7 +8330,7 @@ fn account_status_lines(accounts: &[crate::account_ui::AccountStatus], width: us
     let mut out = Vec::new();
     if accounts.is_empty() {
         let mut block = StatusBlock::new("Accounts", width, 11);
-        block.row(2, "No accounts configured. Use /account add <id>.", STATUS_DIM);
+        block.row(2, "No accounts configured. Use /account add [id].", STATUS_DIM);
         return block.lines;
     }
     for account in accounts {
@@ -8161,9 +8344,12 @@ fn account_status_lines(accounts: &[crate::account_ui::AccountStatus], width: us
         block.field("Models", &account.models);
         block.muted("Discovery", &account.discovery);
         if account.discovery_failed { block.row(2, "Last discovery attempt failed.", STATUS_DIM); }
+        if account.health.is_empty() { block.muted("Health", "no active cooldown"); }
+        for health in &account.health { block.field_styled("Health", health, Style::new().fg(Color::Yellow)); }
         out.extend(block.lines);
     }
-    out.push(Line::from(Span::styled("  Offline snapshot; not a live health check.", STATUS_DIM)));
+    out.push(Line::from(Span::styled("  Discovery is an offline snapshot; health is from recent real requests.", STATUS_DIM)));
+    out.push(Line::from(Span::styled("  /account add [id] · edit <id> · remove <id> · test <id>", STATUS_DIM)));
     out
 }
 
@@ -8183,11 +8369,14 @@ async fn handle_account_command(term: &mut Term, app: &mut App, arg: &str) -> Re
         }
         return Ok(false);
     }
-    if let ["add", id] = words.as_slice() {
-        if let Err(e) = wizard::check_new_account(&home, id) { return command_lines(term, [format!("account: {e}")]).map(|_| false); }
-        let (flow, reply) = wizard::Flow::start(Default::default());
+    if let ["add"] | ["add", _] = words.as_slice() {
+        let id = words.get(1).copied();
+        let (flow, reply) = match wizard::start_account_flow(&home, id) {
+            Ok(started) => started,
+            Err(e) => return command_lines(term, [format!("account: {e}")]).map(|_| false),
+        };
         app.profile_wizard = Some(ProfileWizard {
-            name: (*id).into(), flow, target: wizard::WizardTarget::in_dir(&home),
+            name: id.unwrap_or_default().into(), flow, target: wizard::WizardTarget::in_dir(&home),
             account_home: Some(home), prompt: String::new(),
         });
         return profile_wizard_drive(term, app, reply).await.map(|_| false);
@@ -8205,7 +8394,7 @@ async fn handle_account_command(term: &mut Term, app: &mut App, arg: &str) -> Re
     let result: std::result::Result<Vec<String>, String> = async {
         match words.as_slice() {
             ["import"] | ["import", "--dry-run"] => Ok(account_ui::import_lines(&home, words.len() == 2).0),
-            ["remove", id] => {
+            ["remove" | "delete" | "rm", id] => {
                 if *id == app.account_id { return Err("switch away from the active account before removing it".into()); }
                 AccountStore::remove_in(&home, id)?;
                 Ok(vec![format!("account `{id}` removed (credentials and profile references retained)")])
@@ -8215,34 +8404,85 @@ async fn handle_account_command(term: &mut Term, app: &mut App, arg: &str) -> Re
                 let list = discovery::refresh_accounts(&home, &store, Some(id), true).await?.remove(0);
                 Ok(vec![account_ui::test_line(&list)])
             }
-            _ => Err("usage: /account [list | show <id> | add <id> | edit <id> | remove <id> | test <id> | import [--dry-run]]".into()),
+            _ => Err("usage: /account [list | show <id> | add [id] | edit <id> | remove <id> (alias: delete, rm) | test <id> | import [--dry-run]]".into()),
         }
     }.await;
-    let changed = result.is_ok() && matches!(words.as_slice(), ["remove", _] | ["import"]);
+    let changed = result.is_ok() && matches!(words.as_slice(), ["remove" | "delete" | "rm", _] | ["import"]);
     command_lines(term, result.unwrap_or_else(|e| vec![format!("account: {e}")]))?;
     Ok(changed)
 }
 
-async fn handle_models_command(term: &mut Term, app: &App, arg: &str) -> Result<()> {
-    use crate::{account::AccountStore, account_ui, discovery};
-    let words: Vec<_> = arg.split_whitespace().collect();
-    let all = words.contains(&"--all");
-    let words: Vec<_> = words.into_iter().filter(|w| *w != "--all").collect();
-    let (refresh, id) = match words.as_slice() {
-        [] => (false, None), ["refresh"] => (true, None), [id] => (false, Some(*id)),
-        ["refresh", id] => (true, Some(*id)),
-        _ => return command_lines(term, ["usage: /models [refresh] [account] [--all]".into()]),
+/// Bare `/model`: picker over every account's discovered (cached) models.
+async fn open_model_picker(term: &mut Term, app: &mut App, agent_slot: &Arc<Mutex<Option<Agent>>>) -> Result<()> {
+    let mut items = Vec::new();
+    let (current, base_url) = {
+        let g = agent_slot.lock().await;
+        let Some(a) = g.as_ref() else {
+            return command_lines(term, ["model: wait for the current turn to finish".into()]);
+        };
+        (a.model.clone(), a.base_url.clone())
     };
+    if let Some(home) = crate::paths::nanopi_home() {
+        let health = crate::provider::health::snapshot(&home);
+        let cfg = crate::config::load_config(&app.cwd).unwrap_or_default();
+        let latency = crate::provider::latency::snapshot(&home);
+        match crate::account::AccountStore::load_in(&home) {
+            Ok(store) => for (id, account) in store.accounts() {
+                let list = crate::discovery::snapshot(&home, id, account);
+                for m in &list.models {
+                    // Speech/image/embedding ids can't drive a chat; still reachable by typing the id.
+                    if !m.is_chat() && !(id == &app.account_id && m.id == current) { continue; }
+                    let Some(reference) = crate::discovery::model_ref(id, &m.id) else { continue; };
+                    let ctx = list.context_window(m).map(crate::models::fmt_tokens).unwrap_or_else(|| "?".into());
+                    let marker = if id == &app.account_id && m.id == current { " · current" } else { "" };
+                    let unavailable = crate::config::disabled_model(&cfg.disabled_models, id, &m.id)
+                        .map(|_| " · disabled".to_string())
+                        .or_else(|| health.block(id, &m.id).map(|_| " · temporarily unavailable".into()))
+                        .unwrap_or_default();
+                    let mut tags = list.metadata(m);
+                    let label = reference.to_string();
+                    if let Some(tier) = cfg.workers.as_ref().and_then(|w| w.tiers.as_ref()).and_then(|tiers| tiers.get(&label)) {
+                        tags.tier = Some(*tier);
+                    }
+                    let metrics = crate::models::picker_metrics(&m.id, tags, latency.get(&label).and_then(|x| x.mean_complete_us()));
+                    items.push(MenuItem::new(label, format!("{metrics}{marker}{unavailable} · {ctx} ctx · {}", list.source.as_str()), ModelChoice::Named(reference)));
+                }
+            },
+            Err(e) => command_lines(term, [format!("model: {e}")])?,
+        }
+    }
+    // Keep the legacy/CLI account usable even with no named accounts.
+    if app.account_id.starts_with('@') {
+        let vendor = crate::vendor::pick_vendor(app.cfg_provider.as_deref(), Some(&base_url), &current);
+        let mut active = crate::models::models_for_vendor(vendor.id());
+        if !active.iter().any(|m| m.id == current) {
+            let metrics = crate::models::picker_metrics(&current, crate::models::lookup(&current).map_or(crate::models::Tags::EMPTY, |m| m.metadata), None);
+            items.push(MenuItem::new(&current, format!("{metrics} · current"), ModelChoice::Current(current.clone())));
+        }
+        items.extend(active.drain(..).map(|m| MenuItem::new(
+            m.id, format!("{}{} · {} ctx", crate::models::picker_metrics(m.id, m.metadata, None), if m.id == current { " · current" } else { "" }, crate::models::fmt_tokens(m.context_window)),
+            ModelChoice::Current(m.id.to_owned()),
+        )));
+    }
+    app.model_picker = Some(MenuState::new(items).with_free_text());
+    Ok(())
+}
+
+/// `/model refresh [account]`: force a discovery refresh so the picker that
+/// follows reads fresh listings from the cache.
+async fn refresh_models(term: &mut Term, id: Option<&str>) -> Result<()> {
+    use crate::{account::AccountStore, discovery};
     let result: std::result::Result<Vec<String>, String> = async {
         let home = crate::paths::nanopi_home().ok_or("cannot resolve ~/.nanopi")?;
         let store = AccountStore::load_in(&home)?;
-        let lists = if refresh { discovery::refresh_accounts(&home, &store, id, true).await? }
-            else { discovery::snapshots(&home, &store, id)? };
-        let cfg = crate::config::load_config(&app.cwd).unwrap_or_default();
-        let default_account = cfg.named_model().and_then(|m| m.account()).unwrap_or(&app.account_id);
-        Ok(account_ui::model_lines(&lists, &cfg, default_account, (&app.account_id, &app.model), all))
+        let lists = discovery::refresh_accounts(&home, &store, id, true).await?;
+        if lists.is_empty() { return Ok(vec!["model refresh: no accounts configured".into()]); }
+        Ok(lists.iter().map(|l| match &l.diagnostic {
+            Some(note) => format!("[refreshed {} · {} · {} models · {note}]", l.account, l.source.as_str(), l.models.len()),
+            None => format!("[refreshed {} · {} · {} models]", l.account, l.source.as_str(), l.models.len()),
+        }).collect())
     }.await;
-    command_lines(term, result.unwrap_or_else(|e| vec![format!("models: {e}")]))
+    command_lines(term, result.unwrap_or_else(|e| vec![format!("model refresh: {e}")]))
 }
 
 fn picked_endpoint(choice: ModelChoice, app: &App, a: &Agent) -> std::result::Result<crate::account::ResolvedEndpoint, String> {
@@ -8278,7 +8518,65 @@ fn picked_endpoint(choice: ModelChoice, app: &App, a: &Agent) -> std::result::Re
     Ok(ep)
 }
 
+struct ModelProbe {
+    endpoint: crate::account::ResolvedEndpoint,
+    task: tokio::task::JoinHandle<std::result::Result<(), String>>,
+}
+
+impl ModelProbe {
+    fn start(endpoint: crate::account::ResolvedEndpoint) -> Self {
+        let target = endpoint.clone();
+        let task = tokio::spawn(async move { crate::provider::probe::model(&target).await });
+        Self { endpoint, task }
+    }
+}
+
+impl Drop for ModelProbe {
+    fn drop(&mut self) { self.task.abort(); }
+}
+
+fn model_probe_label(endpoint: &crate::account::ResolvedEndpoint) -> String {
+    fit_width(&agents_strip::sanitize(&crate::worker_routing::model_label(&endpoint.account_id, &endpoint.model)), 80)
+}
+
+async fn apply_ready_model_probe(app: &mut App, agent: &mut Agent) -> Option<(String, std::result::Result<(), String>)> {
+    if app.status == Status::Streaming || compacting(app)
+        || !app.model_probe.as_ref().is_some_and(|p| p.task.is_finished())
+    {
+        return None;
+    }
+    let mut probe = app.model_probe.take()?;
+    let label = model_probe_label(&probe.endpoint);
+    // No network wait here: the task is finished and only the most recent
+    // selection is still in the slot.
+    let outcome = (&mut probe.task).await.unwrap_or_else(|_| Err("probe stopped".into()));
+    if outcome.is_ok() {
+        swap_endpoint(app, agent, &probe.endpoint);
+        retarget_worker_routing(app, Some(agent), Some(&probe.endpoint));
+    }
+    Some((label, outcome))
+}
+
+async fn finish_model_probe(term: &mut Term, app: &mut App, agent_slot: &Arc<Mutex<Option<Agent>>>) -> Result<()> {
+    if !app.model_probe.as_ref().is_some_and(|p| p.task.is_finished()) { return Ok(()); }
+    let mut slot = agent_slot.lock().await;
+    let Some(agent) = slot.as_mut() else { return Ok(()); };
+    match apply_ready_model_probe(app, agent).await {
+        Some((label, Ok(()))) => command_lines(term, [format!("[probe passed · session model → {label}] Use /profile edit to change the saved profile.")])?,
+        Some((label, Err(reason))) => goal_line(term, &format!("[probe failed · {label}: {reason}] Current model unchanged."), Color::Yellow)?,
+        None => return Ok(()),
+    }
+    redraw(term, app)
+}
+
+fn session_provider(app: &App, base_url: &str, api_key: &str, model: &str) -> Box<dyn crate::agent::loop_::Provider> {
+    let vendor = crate::vendor::pick_vendor(app.cfg_provider.as_deref(), Some(base_url), model);
+    let provider = crate::provider::build(app.api_kind, base_url, api_key, model, Some(vendor), app.inline_think_tags);
+    crate::provider::latency::wrap(provider, crate::paths::nanopi_home(), &app.account_id, model)
+}
+
 fn swap_endpoint(app: &mut App, a: &mut Agent, ep: &crate::account::ResolvedEndpoint) {
+    app.model_probe = None; // profile/endpoint changes supersede pending probes
     if a.model != ep.model || app.account_id != ep.account_id {
         let qualify = |account: &str, model: &str| {
             if account.starts_with('@') { model.into() } else { format!("{account}/{model}") }
@@ -8292,14 +8590,13 @@ fn swap_endpoint(app: &mut App, a: &mut Agent, ep: &crate::account::ResolvedEndp
     app.cfg_provider = ep.provider.clone();
     app.inline_think_tags = ep.inline_think_tags;
     app.account_id = ep.account_id.clone();
-    a.provider = crate::provider::build(app.api_kind, &ep.base_url, &ep.api_key, &ep.model, Some(ep.vendor()), app.inline_think_tags);
+    a.provider = session_provider(app, &ep.base_url, &ep.api_key, &ep.model);
     a.model = ep.model.clone();
     a.base_url = ep.base_url.clone();
     a.api_key = ep.api_key.clone();
     app.model = ep.model.clone();
     app.set_footer_vendor(ep.vendor(), &ep.base_url);
-    // A session-only selection never rewrites the profile's worker pool or
-    // default; callers rebuild the roster so an implicit default follows it.
+    // A session-only selection never rewrites profile settings.
 }
 
 fn refresh_worker_routing(home: &std::path::Path, cfg: &crate::config::Config, ep: &crate::account::ResolvedEndpoint) {
@@ -8313,19 +8610,104 @@ fn refresh_worker_routing(home: &std::path::Path, cfg: &crate::config::Config, e
     });
 }
 
-fn profile_segment(name: &str) -> Option<String> {
-    (name != crate::profile::DEFAULT).then(|| format!("profile:{name}"))
+const FOOTER_SEP: &str = " · ";
+const FOOTER_SEP_COLS: usize = 3;
+
+/// Add a whole footer field, including its separator, only if it fits.
+fn push_footer_field(line: &mut Line<'static>, width: usize, field: Span<'static>) {
+    let sep = if line.spans.is_empty() { 0 } else { FOOTER_SEP_COLS };
+    if field.width() != 0 && line.width() + sep + field.width() <= width {
+        if sep != 0 {
+            line.spans.push(Span::styled(FOOTER_SEP, STATUS_DIM));
+        }
+        line.spans.push(field);
+    }
 }
 
-/// `/profile` lines for the list view. Pure so it can be tested.
-fn profile_list_lines(names: &[String], active: &str, path_of: impl Fn(&str) -> String) -> Vec<String> {
-    let mut out = vec!["profiles (* = active):".to_string()];
-    for n in names {
-        let mark = if n == active { "*" } else { " " };
-        out.push(format!("  {mark} {n:<16} {}", path_of(n)));
+fn profile_model_label(cfg: &crate::config::Config) -> String {
+    cfg.named_model().map(ToString::to_string)
+        .or_else(|| cfg.model.clone())
+        .unwrap_or_else(|| "not configured".into())
+}
+
+/// `/profile` lists saved settings, without project, CLI or env overrides.
+fn profile_list_lines(home: &std::path::Path, active: &str, width: usize) -> Vec<Line<'static>> {
+    use crate::{config, profile};
+    let mut out = StatusBlock::new("Profiles", width, 18);
+    for name in profile::list_in(home) {
+        let mut block = StatusBlock::indented(width, 18, 4);
+        let path = profile::config_path_in(home, &name);
+        out.row(2, &format!("{name}{}", if name == active { " (active)" } else { "" }),
+            Style::new().add_modifier(Modifier::BOLD));
+        block.field("Config", path.to_string_lossy());
+        match config::load_profile_config(&path) {
+            Ok(cfg) => {
+                block.field("Orchestrator", profile_model_label(&cfg));
+                let workers = cfg.workers.as_ref();
+                match workers.and_then(|w| w.pool.as_deref()) {
+                    Some(pool) if !pool.is_empty() => block.field("Workers", pool.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ")),
+                    _ => match workers.and_then(|w| w.default.as_ref()) {
+                        Some(model) => block.field("Workers", model.to_string()),
+                        None => block.muted("Workers", "inherits orchestrator"),
+                    },
+                }
+                match cfg.orchestrator.as_ref().and_then(|o| o.triage_model.as_ref()) {
+                    Some(model) => block.field("Triage", model.to_string()),
+                    None => block.muted("Triage", "inherits orchestrator"),
+                }
+                match cfg.work_preference() {
+                    Some(pref) => block.field("Preference", pref.label()),
+                    None => block.muted("Preference", &format!("default ({} routing)", cfg.routing_mode().as_str())),
+                }
+                if cfg.disabled_models.is_empty() {
+                    block.muted("Disabled", "none");
+                } else {
+                    block.field("Disabled", cfg.disabled_models.iter().map(ToString::to_string).collect::<Vec<_>>().join(", "));
+                }
+            }
+            // TOML diagnostics can include source text, including inline keys.
+            Err(_) => block.field_styled("Error", "could not load config; check the TOML file", Style::new().fg(Color::Yellow)),
+        }
+        out.lines.extend(block.lines);
     }
-    out.push("  /profile create <name> · /profile use <name>".to_string());
-    out
+    out.row(2, "/profile create <name> · /profile edit [name] · /orchestrator use <name>", STATUS_DIM);
+    out.row(2, "/profile copy_as_new <source> <new> · /profile rename <old> <new>", STATUS_DIM);
+    out.row(2, "/profile delete <name>", STATUS_DIM);
+    out.lines
+}
+
+fn check_profile_delete(home: &std::path::Path, name: &str, active: &str) -> std::result::Result<(), String> {
+    if name == active && name != crate::profile::DEFAULT {
+        return Err(format!("cannot delete active profile `{name}`; switch first with /orchestrator use <name>"));
+    }
+    crate::profile::validate_delete_in(home, name)
+}
+
+/// Returns true if removed, false if the in-place confirmation was opened.
+fn request_profile_delete(
+    app: &mut App,
+    home: &std::path::Path,
+    active: &str,
+    name: &str,
+    confirmed: bool,
+) -> std::result::Result<bool, String> {
+    // Recheck on Enter (or --yes); delete_in also validates the filesystem
+    // entries at the point of removal.
+    check_profile_delete(home, name, active)?;
+    if confirmed {
+        crate::profile::delete_in(home, name)?;
+        return Ok(true);
+    }
+    app.input.clear();
+    app.profile_delete = Some(ProfileDeleteConfirm {
+        name: name.into(),
+        menu: MenuState::new(vec![
+            MenuItem::new("Cancel", "Enter or Esc", ProfileDeleteChoice::Cancel),
+            MenuItem::new("Delete", "Select with ↑/↓, then Enter", ProfileDeleteChoice::Delete),
+        ]),
+    });
+    sync_palette(app);
+    Ok(false)
 }
 
 async fn handle_profile(
@@ -8344,21 +8726,19 @@ async fn handle_profile(
         return say(term, "profile: cannot resolve ~/.nanopi".to_string(), Color::Red);
     };
     match cmd {
-        ProfileCmd::List => {
-            let active = crate::profile::current();
-            let lines = profile_list_lines(&crate::profile::list(), &active, |n| {
-                crate::profile::config_path_in(&home, n).display().to_string()
-            });
-            for l in lines {
-                say(term, l, Color::Indexed(108))?;
+        ProfileCmd::List => print_status(term, profile_list_lines(&home, &crate::profile::current(), status_width(term))),
+        ProfileCmd::Delete { name, confirmed } => {
+            match request_profile_delete(app, &home, &crate::profile::current(), &name, confirmed) {
+                Ok(false) => Ok(()),
+                Ok(true) => say(term, format!("Deleted profile `{name}`."), Color::Indexed(108)),
+                Err(e) => say(term, format!("profile: {e}"), Color::Red),
             }
-            Ok(())
         }
         ProfileCmd::Create { name, copy: true } => match crate::profile::create(&name) {
             Ok(path) => say(
                 term,
                 format!(
-                    "created profile `{name}` at {} (a copy of `{}`). Edit it, then /profile use {name}",
+                    "created profile `{name}` at {} (a copy of `{}`). Use /profile edit {name}, then /orchestrator use {name}",
                     path.display(),
                     crate::profile::current()
                 ),
@@ -8366,7 +8746,28 @@ async fn handle_profile(
             ),
             Err(e) => say(term, format!("profile: {e}"), Color::Red),
         },
+        ProfileCmd::Edit(name) => {
+            if agent.lock().await.is_none() || app.status == Status::Streaming || compacting(app) {
+                return command_lines(term, ["Wait for the active turn to finish before editing a profile.".into()]);
+            }
+            let name = name.unwrap_or_else(crate::profile::current);
+            if !crate::profile::exists_in(&home, &name) {
+                return command_lines(term, [format!("No profile `{name}`; use /profile create {name}.")]);
+            }
+            open_profile_setup(term, app, &home, name, false)
+        }
         ProfileCmd::Create { name, copy: false } => {
+            if agent.lock().await.is_none() || app.status == Status::Streaming || compacting(app) {
+                return command_lines(term, ["Wait for the active turn to finish before creating a profile.".into()]);
+            }
+            if let Ok(store) = crate::account::AccountStore::load_in(&home) {
+                if !store.accounts().is_empty() {
+                    if crate::profile::exists_in(&home, &name) {
+                        return command_lines(term, [format!("Profile `{name}` already exists.")]);
+                    }
+                    return open_profile_setup(term, app, &home, name, true);
+                }
+            }
             if app.profile_wizard.is_some() {
                 return say(
                     term,
@@ -8391,8 +8792,114 @@ async fn handle_profile(
             app.profile_wizard = Some(ProfileWizard { name, flow, target, account_home: None, prompt: String::new() });
             profile_wizard_drive(term, app, reply).await
         }
-        ProfileCmd::Use(name) => handle_profile_use(term, app, agent, &home, &name).await,
+        ProfileCmd::Rename { old, new } => handle_profile_rename(term, app, agent, &home, &old, &new).await,
+        ProfileCmd::CopyAsNew { source, name } => match crate::profile::copy_as_new_in(&home, &source, &name) {
+            Ok(_) => say(term, format!("Copied `{source}` to `{name}`. Activate it with /orchestrator use {name}."), Color::Indexed(108)),
+            Err(e) => say(term, format!("profile: {e}"), Color::Red),
+        },
     }
+}
+
+/// Why the profile this session uses cannot be renamed right now, if it
+/// cannot. Agent children inherit the name through `NANOPI_PROFILE`, so
+/// live or queued agents would look for a profile that no longer exists.
+fn profile_rename_busy(turn_in_flight: bool, compacting: bool, live_agents: usize) -> Option<String> {
+    if turn_in_flight {
+        Some("a turn is in flight; try again once it finishes".into())
+    } else if compacting {
+        Some("compaction is running; try again once it finishes".into())
+    } else if live_agents > 0 {
+        Some(format!(
+            "{} still running or queued and inherit{} this profile name; wait for them or /agents stop",
+            agents_phrase(live_agents),
+            if live_agents == 1 { "s" } else { "" }
+        ))
+    } else {
+        None
+    }
+}
+
+/// After the active profile was renamed on disk: select the new name in
+/// this process and retarget everything that carries it. The live
+/// endpoint (including a session `/model` choice) is kept; only the
+/// implicit `@<profile>` account label and the worker roster follow.
+fn apply_active_profile_rename(app: &mut App, agent: &mut Agent, home: &std::path::Path, old: &str, new: &str) {
+    crate::profile::set_current(new);
+    app.active_profile = new.to_string();
+    let (old_account, new_account) = (format!("@{old}"), format!("@{new}"));
+    if app.account_id == old_account {
+        app.account_id = new_account.clone();
+        // Latency samples are keyed by account; rebuild the same provider.
+        let (base_url, api_key, model) = (agent.base_url.clone(), agent.api_key.clone(), agent.model.clone());
+        agent.provider = session_provider(app, &base_url, &api_key, &model);
+    }
+    if let Some(probe) = app.model_probe.as_mut().filter(|p| p.endpoint.account_id == old_account) {
+        probe.endpoint.account_id = new_account.clone();
+    }
+    crate::tool::agent::update_launch_spec(|s| {
+        s.profile = Some(new.to_string());
+        if let Some(p) = s.parent.as_mut().filter(|p| p.account_id == old_account) {
+            p.account_id = new_account.clone();
+        }
+    });
+    // Rebuild the roster from the renamed config (its default account
+    // may be the implicit `@<profile>` one). configure() re-reads the
+    // current profile, which is now `new`.
+    if let Ok(cfg) = crate::config::load_config(&app.cwd) {
+        reload_worker_roster(home, &cfg, None, app, agent);
+    }
+}
+
+/// Apply the rename and return whether it changed this session's selection.
+fn request_profile_rename(
+    app: &mut App,
+    agent: Option<&mut Agent>,
+    home: &std::path::Path,
+    old: &str,
+    new: &str,
+    live: usize,
+) -> std::result::Result<bool, String> {
+    let active = crate::profile::current() == old;
+    if active {
+        if let Some(reason) = profile_rename_busy(agent.is_none() || app.status == Status::Streaming, compacting(app), live) {
+            return Err(format!("cannot rename active profile `{old}` now: {reason}"));
+        }
+    }
+    crate::profile::rename_in(home, old, new)?;
+    if let Some(a) = agent.filter(|_| active) {
+        apply_active_profile_rename(app, a, home, old, new);
+    }
+    Ok(active)
+}
+
+async fn handle_profile_rename(
+    term: &mut Term,
+    app: &mut App,
+    agent: &Arc<Mutex<Option<Agent>>>,
+    home: &std::path::Path,
+    old: &str,
+    new: &str,
+) -> Result<()> {
+    let result = if crate::profile::current() == old {
+        // Hold the agent slot so no turn starts between the check and the update.
+        let mut guard = agent.lock().await;
+        let live = live_agents(crate::agent_registry::global().as_deref());
+        request_profile_rename(app, guard.as_mut(), home, old, new, live)
+    } else {
+        request_profile_rename(app, None, home, old, new, 0)
+    };
+    let active = match result {
+        Ok(active) => active,
+        Err(e) => return command_lines(term, [format!("profile: {e}")]),
+    };
+    let mut lines = vec![format!("Renamed profile `{old}` to `{new}`.")];
+    if active {
+        lines.push(format!("This session now uses `{new}`."));
+    }
+    lines.push(format!(
+        "Other nanopi sessions or background workers still using `{old}` must restart or select `{new}` with /orchestrator use {new}."
+    ));
+    command_lines(term, lines)
 }
 
 /// How an answer is echoed into scrollback: the API key is masked.
@@ -8419,6 +8926,15 @@ async fn profile_wizard_input(term: &mut Term, app: &mut App, text: String) -> R
     profile_wizard_drive(term, app, reply).await
 }
 
+/// The status line while a wizard waits for input. An account whose id
+/// is not chosen yet shows as `account (new)`.
+fn wizard_status_note(w: &ProfileWizard, prompt: &str) -> String {
+    let kind = if w.account_home.is_some() { "account" } else { "profile" };
+    let name = w.flow.account_id().unwrap_or(&w.name);
+    let name = if name.is_empty() { "(new)" } else { name };
+    format!("{kind} {name}: {}  (Esc cancels)", prompt.trim_end())
+}
+
 /// Act on a wizard reply: print its lines, then show the next question,
 /// probe, or finish. Loops through probe failures (which yield a new
 /// question) until the wizard needs input again or is done.
@@ -8440,8 +8956,7 @@ async fn profile_wizard_drive(
         };
         match reply.next {
             Next::Ask(prompt) => {
-                let kind = if w.account_home.is_some() { "account" } else { "profile" };
-                app.status_note = Some(format!("{kind} {}: {}  (Esc cancels)", w.name, prompt.trim_end()));
+                app.status_note = Some(wizard_status_note(w, &prompt));
                 w.prompt = prompt;
                 return Ok(());
             }
@@ -8464,11 +8979,15 @@ async fn profile_wizard_drive(
                 match probed {
                     Err(e) => reply = w.flow.probe_failed(&e),
                     Ok(()) => {
-                        let w = app.profile_wizard.take().expect("checked above");
+                        let mut w = app.profile_wizard.take().expect("checked above");
                         app.status_note = None;
                         say(term, "probe OK.".into(), Color::Indexed(108))?;
+                        if let Some(id) = w.flow.account_id() { w.name = id.to_string(); }
                         if let Some(home) = w.account_home {
-                            return match crate::wizard::finish_account(&home, &w.name, &a) {
+                            // Re-check right before saving: the id may have been taken meanwhile.
+                            let saved = crate::wizard::check_new_account(&home, &w.name)
+                                .and_then(|()| crate::wizard::finish_account(&home, &w.name, &a));
+                            return match saved {
                                 Ok(()) => {
                                     say(term, crate::wizard::discover_new_account(&home, &w.name).await, Color::Green)?;
                                     say(term, account_pool_hint(&w.name), Color::Green)
@@ -8483,7 +9002,7 @@ async fn profile_wizard_drive(
                                 }
                                 say(
                                     term,
-                                    format!("profile `{0}` created. Switch to it with /profile use {0}", w.name),
+                                    format!("profile `{0}` created. Switch to it with /orchestrator use {0}", w.name),
                                     Color::Green,
                                 )
                             }
@@ -8496,7 +9015,7 @@ async fn profile_wizard_drive(
     }
 }
 
-/// `/profile use <name>`: validate the target fully BEFORE changing
+/// `/orchestrator use <name>`: validate the target fully BEFORE changing
 /// anything (it exists, parses, and resolves to a model + key), then
 /// persist it, swap the live Agent's provider/model/endpoint/key, point
 /// future agent children at it, and run the `/reload` steps so hooks,
@@ -8507,6 +9026,7 @@ async fn handle_profile_use(
     agent: &Arc<Mutex<Option<Agent>>>,
     home: &std::path::Path,
     name: &str,
+    activate: bool,
 ) -> Result<()> {
     fn warn(term: &mut Term, msg: String) -> Result<()> {
         insert_line(
@@ -8516,7 +9036,7 @@ async fn handle_profile_use(
     }
     // The Agent is moved out of the slot while a turn runs; switching
     // the provider under it is not possible, so say so.
-    if agent.lock().await.is_none() {
+    if agent.lock().await.is_none() || app.status == Status::Streaming || compacting(app) {
         return warn(term, "profile: a turn is in flight — try again once it finishes".to_string());
     }
     if !crate::profile::exists_in(home, name) {
@@ -8531,21 +9051,24 @@ async fn handle_profile_use(
     let path = crate::profile::config_path_in(home, name);
     let cfg = match crate::config::load_config_from(Some(&path), &app.cwd) {
         Ok(c) => c,
-        Err(e) => return warn(term, format!("profile `{name}` not switched: {e}")),
+        Err(_) => return warn(term, format!("profile `{name}`: could not load profile/project TOML")),
     };
     let ep = match crate::profile::resolve_endpoint_in(home, name, &cfg, |k| std::env::var(k).ok()) {
         Ok(ep) => ep,
         Err(e) => return warn(term, format!("profile `{name}` not switched: {e} ({})", path.display())),
     };
-    if let Err(e) = crate::profile::switch(name) {
-        return warn(term, format!("profile: {e}"));
-    }
-
     {
         let mut g = agent.lock().await;
-        if let Some(a) = g.as_mut() { swap_endpoint(app, a, &ep); }
+        let Some(a) = g.as_mut() else {
+            return warn(term, "profile: a turn is in flight — try again once it finishes".into());
+        };
+        if activate {
+            if let Err(e) = crate::profile::switch(name) {
+                return warn(term, format!("profile: {e}"));
+            }
+        }
+        apply_profile_endpoint(app, a, home, &cfg, &ep);
     }
-    refresh_worker_routing(home, &cfg, &ep);
     insert_line(
         term,
         Line::from(vec![Span::styled(
@@ -8556,8 +9079,16 @@ async fn handle_profile_use(
     // Hooks, skills, extensions and the system prompt, from the new
     // profile (load_config now reads it).
     handle_reload(term, app, agent).await?;
-    if app.orchestrator { maybe_orchestrator_setup(term, app)?; }
     Ok(())
+}
+
+/// Apply the profile connection and routes without changing the live mode
+/// or tool registry. Only startup and explicit on/off own that decision.
+fn apply_profile_endpoint(app: &mut App, agent: &mut Agent, home: &std::path::Path,
+    cfg: &crate::config::Config, ep: &crate::account::ResolvedEndpoint) {
+    swap_endpoint(app, agent, ep);
+    refresh_worker_routing(home, cfg, ep);
+    app.active_profile = crate::profile::current();
 }
 
 async fn handle_reload(
@@ -8567,21 +9098,20 @@ async fn handle_reload(
 ) -> Result<()> {
     use ratatui::text::Line as L;
 
-    // ── 1. config.toml (only skills.disabled is applied live; model /
-    //       base_url / api_key changes need /model or restart) ──
+    // ── 1. config.toml (skills and routing refresh; live endpoint unchanged) ──
     // `extensions` is `None`, not an empty vec, when the config failed
     // to parse. The distinction is the whole point: an empty vec means
     // "the user configured no extensions", which would UNLOAD every
     // running plugin. A config that failed to parse says nothing about
     // what the user wants loaded, and acting on it would turn a typo in
     // `[skills]` into the silent removal of every plugin.
-    let (extensions, config_note): (Option<Vec<crate::config::ExtensionConfig>>, Option<String>) =
+    let (extensions, config_note, routing_cfg) =
         match crate::config::load_config(&app.cwd) {
             Ok(cfg) => {
                 app.skill_load.disabled = cfg.skills.disabled.clone();
-                (Some(cfg.extensions.clone()), None)
+                (Some(cfg.extensions.clone()), None, Some(cfg))
             }
-            Err(e) => (None, Some(format!("config.toml: {e}"))),
+            Err(e) => (None, Some(format!("config.toml: {e}")), None),
         };
 
     // ── 2. settings.toml → hooks ──
@@ -8610,6 +9140,9 @@ async fn handle_reload(
     let n_hooks: usize = {
         let mut g = agent.lock().await;
         if let Some(a) = g.as_mut() {
+            if let (Some(cfg), Some(home)) = (&routing_cfg, crate::paths::nanopi_home()) {
+                reload_worker_roster(&home, cfg, None, app, a);
+            }
             a.skills = skill_result.skills.clone();
             if let Some(ref h) = hooks_new {
                 a.hooks = h.clone();
@@ -8750,6 +9283,54 @@ async fn handle_reload(
 // ─────────────────────────────────────────────────────────────────────
 // Agent event → scrollback insertion
 // ─────────────────────────────────────────────────────────────────────
+
+fn worker_route_line(notice: crate::agent_registry::WorkerRouteNotice) -> String {
+    // Bound characters as well as display columns (combining characters can
+    // have zero width). Flatten separators and discard terminal/bidi controls.
+    fn clean(s: &str, width: usize) -> String {
+        let limited: String = s.chars().take(240).map(|c| if c.is_whitespace() { ' ' } else { c })
+            .filter(|c| !c.is_control() && !matches!(c, '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+            .collect();
+        fit_width(&limited.split_whitespace().collect::<Vec<_>>().join(" "), width)
+    }
+    let route = notice.route;
+    let model = route.model.as_deref().unwrap_or_default();
+    let model = route.account.as_deref().map_or_else(|| model.to_owned(), |a| crate::worker_routing::model_label(a, model));
+    let reason = clean(route.reason.as_deref().unwrap_or_default(), 100);
+    let source = match route.source.as_deref() {
+        Some("triage") => "Triage",
+        Some("fast") => "Fast",
+        Some("high_quality") => "High Quality",
+        Some("orchestrator") => "orchestrator pick",
+        Some("override") => "routing override",
+        Some("agent_file") => "agent file",
+        Some("fallback") => "fallback",
+        Some("default") => "default",
+        _ => "configured endpoint",
+    };
+    let changed = if notice.changed && source != "fallback" { "route changed · " } else { "" };
+    let detail = if reason.to_ascii_lowercase().starts_with("triage fallback:") {
+        format!("Triage fallback ({source}): {}", reason["triage fallback:".len()..].trim())
+    } else if reason.is_empty() {
+        source.to_owned()
+    } else {
+        let reason = reason.strip_prefix(source).and_then(|s| s.strip_prefix(": ")).unwrap_or(&reason);
+        format!("{source}: {reason}")
+    };
+    format!("↳ {} · {} · {changed}{detail}", notice.id, clean(&model, 64))
+}
+
+fn drain_worker_routes(
+    term: &mut Term,
+    notices: &mut Option<mpsc::UnboundedReceiver<crate::agent_registry::WorkerRouteNotice>>,
+) -> Result<()> {
+    if let Some(rx) = notices {
+        while let Ok(notice) = rx.try_recv() {
+            dim_line(term, &worker_route_line(notice))?;
+        }
+    }
+    Ok(())
+}
 
 fn on_agent_event(term: &mut Term, app: &mut App, ev: AgentEvent) -> Result<()> {
     match ev {
@@ -9575,20 +10156,21 @@ impl Drop for AgentPanelScreen {
     }
 }
 
-/// Terminals shorter than this keep the fixed dock: extra rows would
-/// eat too much of the scrollback.
-const ROOMY_TERM_ROWS: u16 = 24;
+fn dock_overlay_open(app: &App) -> bool {
+    app.profile_delete.is_some() || app.summary_prompt.is_some() || app.resume_picker.is_some()
+        || app.agents_picker.is_some() || app.fork_picker.is_some() || app.model_picker.is_some()
+        || app.palette.is_some() || app.settings_menu.is_some() || app.keybindings_menu.is_some()
+}
 
-/// The dock's height: the standard [`DOCK_HEIGHT`], plus room for the
-/// agents strip to breathe (a blank row above each row) while agents
-/// are working on a tall enough terminal.
+/// Grow only for optional running-worker detail rows, and only on a tall
+/// terminal. Compact worker rows still use the existing input slack.
 fn wanted_dock_height(app: &App) -> u16 {
-    if app.agents_view.is_empty() || app.term_rows < ROOMY_TERM_ROWS {
+    if app.term_rows < agents_strip::DETAIL_TERM_ROWS || dock_overlay_open(app) {
         return DOCK_HEIGHT;
     }
-    let spaced = agents_strip::spaced_strip_height(&app.agents_view);
+    let detailed = agents_strip::detailed_strip_height(&app.agents_view);
     let compact = agents_strip::strip_height(&app.agents_view, app.term_rows, false);
-    DOCK_HEIGHT + spaced.saturating_sub(compact)
+    DOCK_HEIGHT + detailed.saturating_sub(compact)
 }
 
 /// Rows the dock has grown by for the agents strip, as far as `area`
@@ -10137,14 +10719,7 @@ fn draw_dock(buf: &mut Buffer, area: Rect, app: &App) {
     // and the input box collapses to a single content line. When none is
     // open, the input box grows into those rows (up to MAX_INPUT_LINES)
     // and scrolls internally to keep the cursor visible.
-    let overlay_open = app.summary_prompt.is_some()
-        || app.resume_picker.is_some()
-        || app.agents_picker.is_some()
-        || app.fork_picker.is_some()
-        || app.model_picker.is_some()
-        || app.palette.is_some()
-        || app.settings_menu.is_some()
-        || app.keybindings_menu.is_some();
+    let overlay_open = dock_overlay_open(app);
     // Agents strip height (D-01/D-07/D-08, 05-03-PLAN.md rendering_decision).
     // When an overlay is open the overlay wins the top slack: the strip
     // collapses to its header line only, or hides entirely if there would
@@ -10159,14 +10734,14 @@ fn draw_dock(buf: &mut Buffer, area: Rect, app: &App) {
         // line (`max_input_lines` below is 1), i.e. 3 — counting it as
         // 2 here overstated the slack by a row and let the strip take
         // one anyway, shrinking the dropdown it was meant to protect.
-        let base_slack = area.height.saturating_sub(1 + 3 + 2); // status + input + footer(2)
+        let base_slack = area.height.saturating_sub(1 + 3 + FOOTER_ROWS); // status + input + footer
         if base_slack < OVERLAY_MIN_ROWS { 0 } else { 1 }
     } else {
         // Rows the dock grew by for the strip (see `wanted_dock_height`).
         let extra = dock_extra(app, area);
         let height = agents_strip::strip_height(&app.agents_view, app.term_rows, app.agents_strip_expanded) + extra;
         if compact.is_some() {
-            height.min(area.height.saturating_sub(6 + super::compact_bar::HEIGHT))
+            height.min(area.height.saturating_sub(1 + 3 + FOOTER_ROWS + super::compact_bar::HEIGHT))
         } else {
             height
         }
@@ -10215,14 +10790,16 @@ fn draw_dock(buf: &mut Buffer, area: Rect, app: &App) {
             Constraint::Length(1),                   // status strip
             Constraint::Length(2 + input_content_h), // input box (borders + content)
             Constraint::Length(1),                   // cwd + branch
-            Constraint::Length(1),                   // stats
+            Constraint::Length(1),                   // stats + profile
             Constraint::Length(strip_h),             // agents strip
         ])
         .split(area);
 
     // ── Overlay menus (dropdown). Priority matches interpret_key:
     // summary > resume > fork > model > slash palette.
-    if let Some(m) = &app.summary_prompt {
+    if let Some(confirm) = &app.profile_delete {
+        draw_profile_delete(buf, chunks[0], confirm);
+    } else if let Some(m) = &app.summary_prompt {
         draw_menu(buf, chunks[0], m, "summarize branch?");
     } else if let Some(m) = &app.settings_menu {
         draw_menu(buf, chunks[0], m, "settings");
@@ -10338,29 +10915,44 @@ fn draw_dock(buf: &mut Buffer, area: Rect, app: &App) {
         .block(input_block(app.input.history_position()));
     input_para.render(chunks[2], buf);
 
-    // Line 1 of footer: cwd + branch + session
-    let cwd_str = crate::render::status_line::cwd_display(&app.cwd);
+    let width = |row: usize| chunks[row].width as usize;
+    let cwd = crate::render::status_line::cwd_display(&app.cwd);
     let branch = crate::render::status_line::git_branch(&app.cwd);
-    let sid_short = &app.session_id[..8.min(app.session_id.len())];
-    let mut l1 = vec![Span::styled(cwd_str, Style::default().fg(Color::Cyan))];
-    if !branch.is_empty() {
-        l1.push(Span::raw(" ("));
-        l1.push(Span::styled(branch, Style::default().fg(Color::Magenta)));
-        l1.push(Span::raw(")"));
-    }
-    l1.push(Span::styled(
-        format!("  · session {}", sid_short),
-        Style::default().fg(Color::DarkGray),
-    ));
-    // The goal (or loop prompt) itself, so a long-running session shows
-    // what it is working toward. Cut to the room left on the line.
-    let used: usize = l1.iter().map(|s| unicode_width::UnicodeWidthStr::width(s.content.as_ref())).sum();
-    if let Some(brief) = footer_brief(app, (chunks[3].width as usize).saturating_sub(used)) {
-        l1.push(Span::styled(brief, Style::default().fg(Color::Magenta)));
-    }
-    Paragraph::new(Line::from(l1)).render(chunks[3], buf);
+    Paragraph::new(location_footer(app, &cwd, &branch, width(3))).render(chunks[3], buf);
+    Paragraph::new(stats_footer(app, width(4))).render(chunks[4], buf);
+}
 
-    Paragraph::new(stats_footer(app, chunks[4].width as usize)).render(chunks[4], buf);
+fn location_footer(app: &App, cwd: &str, branch: &str, width: usize) -> Line<'static> {
+    use crate::render::status_line::short_session_id;
+    use unicode_width::UnicodeWidthStr;
+
+    let cwd = agents_strip::sanitize(cwd);
+    let branch = agents_strip::sanitize(branch);
+    let session = format!("session {}", short_session_id(&agents_strip::sanitize(&app.session_id)));
+    // Protect the session and a useful piece of the path on narrow terminals.
+    let session_w = session.width() + FOOTER_SEP_COLS;
+    let show_session = width >= session_w + 6;
+    let path_and_branch = width - if show_session { session_w } else { 0 };
+    let branch_room = if path_and_branch >= 18 && !branch.is_empty() {
+        let inner = path_and_branch - 3; // " (" and ")"
+        branch.width().min((inner / 2).max(inner.saturating_sub(cwd.width())))
+    } else {
+        0
+    };
+    let path_room = path_and_branch - if branch_room > 0 { branch_room + 3 } else { 0 };
+    let mut line = Line::from(Span::styled(fit_width(&cwd, path_room), Style::new().fg(Color::Cyan)));
+    if branch_room > 0 {
+        line.spans.push(Span::styled(" (", STATUS_DIM));
+        line.spans.push(Span::styled(fit_width(&branch, branch_room), Style::new().fg(Color::Magenta)));
+        line.spans.push(Span::styled(")", STATUS_DIM));
+    }
+    if show_session {
+        push_footer_field(&mut line, width, Span::styled(session, STATUS_DIM));
+    }
+    if let Some(brief) = footer_brief(app, width.saturating_sub(line.width())) {
+        line.spans.push(Span::styled(agents_strip::sanitize(&brief), Style::new().fg(Color::Magenta)));
+    }
+    line
 }
 
 /// Display reasoning controls from the same adapters that write the request.
@@ -10391,96 +10983,91 @@ fn footer_effort(app: &App) -> Option<String> {
 
 fn stats_footer(app: &App, width: usize) -> Line<'static> {
     use crate::render::status_line;
+    use unicode_width::UnicodeWidthStr;
 
-    let mut l2: Vec<Span> = Vec::new();
-    let tokens = status_line::tokens_summary(&app.usage);
-    if !tokens.is_empty() {
-        l2.push(Span::styled(tokens, Style::default().fg(Color::White)));
-        l2.push(Span::raw(" · "));
-    }
-    l2.push(Span::styled(
-        app.model.clone(),
-        Style::default().fg(Color::LightBlue),
-    ));
-    if let Some(effort) = footer_effort(app) {
-        l2.push(Span::raw(" · "));
-        l2.push(Span::styled(
-            effort,
-            Style::default()
-                .fg(Color::Indexed(108))
-                .add_modifier(Modifier::ITALIC),
-        ));
-    }
-    // The vendor's id (`anthropic`) when a non-fallback vendor was chosen.
-    if let Some(vid) = app.footer_vendor.as_deref().map(|v| v.id()) {
-        if vid != "fallback" {
-            l2.push(Span::raw(" · "));
-            l2.push(Span::styled(
-                vid.to_string(),
-                Style::default()
-                    .fg(Color::Indexed(108))
-                    .add_modifier(Modifier::ITALIC),
-            ));
-        }
-    }
-    // Active config profile, only when it isn't `default`, so the
-    // footer is unchanged for anyone not using profiles.
-    if let Some(seg) = profile_segment(&crate::profile::current()) {
-        l2.push(Span::raw(" · "));
-        l2.push(Span::styled(
-            seg,
-            Style::default().fg(Color::Yellow).add_modifier(Modifier::ITALIC),
-        ));
-    }
-    if let Some(r) = app.orchestrator.then(crate::tool::agent::worker_routing).flatten() {
-        l2.push(Span::styled(format!(" · workers: {} models", r.models.len()), Style::default().fg(Color::DarkGray)));
-    }
-    for seg in goal_loop_segments(app, std::time::Instant::now()) {
-        l2.push(Span::raw(" · "));
-        l2.push(Span::styled(seg, Style::default().fg(Color::Magenta)));
-    }
-    // ORC-05: mode indicator, next to effort:/vendor:. Orchestrator is
-    // the default main flow, so the badge marks the DEVIATION from it —
-    // `⎈ solo` means "this main agent edits and runs things itself".
-    // Showing a badge for the default would pin a permanent, no-signal
-    // segment to every status line.
-    if !app.orchestrator {
-        l2.push(Span::raw(" · "));
-        l2.push(Span::styled(
-            "⎈ solo",
-            Style::default()
-                .fg(Color::Indexed(108))
-                .add_modifier(Modifier::ITALIC),
-        ));
-    }
+    // Keep both measurements legible before spending columns on the model,
+    // vendor, or decoration. Only the main agent's accumulated usage is used.
     let (pct, ratio) = status_line::context_status(&app.model, app.context_chars);
-    let color = match pct.map(status_line::context_color) {
+    let ctx_color = match pct.map(status_line::context_color) {
         Some("red") => Color::Red,
         Some("yellow") => Color::Yellow,
         _ => Color::Indexed(108),
     };
-    l2.push(Span::raw("  "));
-    // Reserve room for the numeric ratio first. If the full bar plus its
-    // separating space won't fit beside it, show only the ratio.
-    use unicode_width::UnicodeWidthStr;
-    let used: usize = l2.iter().map(|s| s.content.as_ref().width()).sum();
-    if let Some(pct) = pct.filter(|_| width >= used + ratio.width() + status_line::CONTEXT_BAR_CELLS + 1) {
-        let (filled, empty) = status_line::context_bar_parts(pct, status_line::CONTEXT_BAR_CELLS);
-        l2.push(Span::styled(filled, Style::default().fg(color)));
-        l2.push(Span::styled(empty, Style::default().fg(Color::DarkGray)));
-        l2.push(Span::raw(" "));
+    let mut context = format!("ctx {ratio}");
+    let mut cache = status_line::cache_hit_percent(&app.usage).map(|pct| format!("cache {pct:.1}%"));
+    let metrics_width = |ctx: &str, cache: Option<&str>| {
+        ctx.width() + cache.map_or(0, |s| FOOTER_SEP_COLS + s.width())
+    };
+    if metrics_width(&context, cache.as_deref()) > width {
+        // Drop the context label if that fits both measurements.
+        if metrics_width(&ratio, cache.as_deref()) <= width || context.width() > width {
+            context = ratio;
+        }
+        if metrics_width(&context, cache.as_deref()) > width {
+            cache = None;
+        }
     }
-    l2.push(Span::styled(ratio, Style::default().fg(color)));
+    let available = width.saturating_sub(metrics_width(&context, cache.as_deref()));
+    // Reserve a useful profile label only once the numeric metrics and a
+    // recognizable part of the main model can fit. Bound a long profile so
+    // it cannot crowd out the other fields on an otherwise roomy terminal.
+    let profile = format!("profile: {}", agents_strip::sanitize(&app.active_profile));
+    let profile_room = available.saturating_sub(2 * FOOTER_SEP_COLS + 6).min(28);
+    let profile = (profile_room >= 11).then(|| fit_width(&profile, profile_room));
+    let mut model_room = available.saturating_sub(FOOTER_SEP_COLS
+        + profile.as_deref().map_or(0, |p| FOOTER_SEP_COLS + p.width()));
+    let mut operational = Vec::new();
+    if !app.orchestrator {
+        operational.push(Span::styled("⎈ solo", Style::new().fg(Color::Yellow)));
+    }
     if app.status == Status::Streaming {
-        l2.push(Span::raw("  · "));
-        l2.push(Span::styled(
-            "streaming",
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::ITALIC),
+        operational.push(Span::styled("streaming", Style::new().fg(Color::Yellow)));
+    }
+    for seg in goal_loop_segments(app, std::time::Instant::now()) {
+        operational.push(Span::styled(seg, Style::new().fg(Color::Magenta)));
+    }
+    // Don't let a long model identifier consume the room for live status.
+    for field in &operational {
+        let needed = FOOTER_SEP_COLS + field.width();
+        if model_room >= 6 + needed {
+            model_room -= needed;
+        }
+    }
+    let mut line = Line::default();
+    if model_room >= 6 {
+        let id = crate::worker_routing::model_label(&app.account_id, &app.model);
+        push_footer_field(&mut line, width, Span::styled(
+            fit_width(&agents_strip::sanitize(&id), model_room),
+            Style::new().fg(Color::LightBlue).add_modifier(Modifier::BOLD),
         ));
     }
-    Line::from(l2)
+    push_footer_field(&mut line, width, Span::styled(fit_width(&context, width), Style::new().fg(ctx_color)));
+    let bar_position = line.spans.len();
+    if let Some(cache) = cache {
+        push_footer_field(&mut line, width, Span::styled(cache, Style::new().fg(Color::LightCyan)));
+    }
+    if let Some(profile) = profile {
+        push_footer_field(&mut line, width, Span::styled(profile, Style::new().fg(Color::Cyan)));
+    }
+    for field in operational {
+        push_footer_field(&mut line, width, field);
+    }
+    if let Some(effort) = footer_effort(app) {
+        push_footer_field(&mut line, width, Span::styled(effort, Style::new().fg(Color::Gray)));
+    }
+    if let Some(vendor) = app.footer_vendor.as_deref().filter(|v| v.id() != "fallback") {
+        push_footer_field(&mut line, width, Span::styled(vendor.id().to_string(), STATUS_DIM));
+    }
+    push_footer_field(&mut line, width, Span::styled(status_line::token_counts(&app.usage), STATUS_DIM));
+    if let Some(pct) = pct.filter(|_| width >= line.width() + 1 + status_line::CONTEXT_BAR_CELLS) {
+        let (filled, empty) = status_line::context_bar_parts(pct, status_line::CONTEXT_BAR_CELLS);
+        line.spans.splice(bar_position..bar_position, [
+            Span::raw(" "),
+            Span::styled(filled, Style::new().fg(ctx_color)),
+            Span::styled(empty, STATUS_DIM),
+        ]);
+    }
+    line
 }
 
 /// Render the full tool output as an extension of the last tool card —
@@ -10657,6 +11244,16 @@ fn split_at_col(s: &str, col: usize) -> (&str, &str) {
     s.split_at(clamped)
 }
 
+fn draw_profile_delete(buf: &mut Buffer, area: Rect, confirm: &ProfileDeleteConfirm) {
+    let rows = Layout::vertical([Constraint::Length(2), Constraint::Min(2)]).split(area);
+    let title = format!("  Delete `{}`?", confirm.name);
+    Paragraph::new(vec![
+        Line::styled(title, Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
+        Line::raw("  Profile files are removed. Shared accounts are unaffected."),
+    ]).render(rows[0], buf);
+    draw_menu(buf, rows[1], &confirm.menu, "delete profile");
+}
+
 /// Same as draw_palette but for MenuState<String> (model picker etc).
 /// A minimal re-implementation — TODO: unify via a trait once we have
 /// a third menu type.
@@ -10735,7 +11332,12 @@ fn draw_menu<T: Clone>(buf: &mut Buffer, area: Rect, m: &MenuState<T>, label: &s
         // Display columns, not chars: a CJK label counted per char would
         // push the right-aligned description past the row's edge.
         let desc_w = agents_strip::display_width(&item.description);
-        let label_max = total_w.saturating_sub(arrow_w + gap_w + desc_w);
+        let content_w = total_w.saturating_sub(arrow_w + gap_w);
+        // Model metrics sit next to the name. Leave the name usable when
+        // the metrics cannot all fit; clip the description at the edge.
+        let inline = label == "model";
+        let label_max = if inline { content_w.saturating_sub(content_w / 2) }
+            else { content_w.saturating_sub(desc_w) };
         let label_w = agents_strip::display_width(&item.label);
         let label_str = if label_w > label_max {
             let mut s =
@@ -10745,7 +11347,7 @@ fn draw_menu<T: Clone>(buf: &mut Buffer, area: Rect, m: &MenuState<T>, label: &s
         } else {
             item.label.clone()
         };
-        let pad = label_max.saturating_sub(agents_strip::display_width(&label_str));
+        let pad = if inline { 0 } else { label_max.saturating_sub(agents_strip::display_width(&label_str)) };
         let label_padded = format!("{}{}", label_str, " ".repeat(pad));
 
         lines.push(Line::from(vec![
@@ -11858,6 +12460,25 @@ mod tests {
     }
 
     #[test]
+    fn slash_base_dispatch_and_completion() {
+        assert!(matches!(dispatch_slash(SlashCmd::Base, "".into()), KeyAction::ShowBase));
+        for arg in ["migrate ~/new root", "migrate \"~/new root\"", "migrate '~/new root'"] {
+            assert!(matches!(parse_base_args(arg), KeyAction::RequestBaseMove(path) if path == "~/new root"));
+        }
+        for arg in ["migrate", "migrate ''", "migrate \"unclosed", "move /somewhere", "migrate /first\nsecond"] {
+            assert!(matches!(parse_base_args(arg), KeyAction::BaseUsage));
+        }
+        let mut app = mkapp();
+        seed_input(&mut app, "/base mig");
+        let _ = interpret_key(&mut app, KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(app.input.as_string(), "/base migrate ");
+        app.input.insert_str("a path with spaces");
+        sync_palette(&mut app);
+        assert!(matches!(interpret_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            KeyAction::RequestBaseMove(path) if path == "a path with spaces"));
+    }
+
+    #[test]
     fn slash_quit_opens_palette_then_enter_exits() {
         let mut app = mkapp();
         seed_input(&mut app, "/quit");
@@ -11891,6 +12512,97 @@ mod tests {
         assert!(app.input.is_empty());
         interpret_key(&mut app, KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
         assert_eq!(app.input.as_string(), "/profile list");
+    }
+
+    #[test]
+    fn profile_argument_candidates_match_names_and_show_model_and_active_status() {
+        let home = tempfile::tempdir().unwrap();
+        let h = home.path();
+        let work = crate::profile::create_in(h, "work", None).unwrap();
+        std::fs::write(work, "model = \"work-model\"\n").unwrap();
+        let broken = crate::profile::create_in(h, "work-broken", None).unwrap();
+        std::fs::write(broken, "[oops").unwrap();
+        let (_, rows) = argument_candidates("/orchestrator use ", Some(h), "work").unwrap();
+        assert_eq!(rows.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(), ["default", "work", "work-broken"]);
+        assert_eq!(rows[1].description, "active · work-model");
+        assert_eq!(rows[2].description, "config could not be loaded");
+        for (input, expected) in [
+            ("/orchestrator sh", "show"), ("/profile ed", "edit"),
+            ("/profile ren", "rename"), ("/profile rename work-b", "work-broken"),
+            ("/profile mv work-b", "work-broken"),
+            ("/profile copy_as_new work-b", "work-broken"), ("/profile edit work-b", "work-broken"),
+            ("/profile delete work-b", "work-broken"), ("/profile rm work-b", "work-broken"),
+            ("/account ad", "add"), ("/account rem", "remove"), ("/account ed", "edit"),
+        ] {
+            let (prefix, rows) = argument_candidates(input, Some(h), "work").unwrap();
+            assert!(input.starts_with(&prefix));
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].label, expected);
+        }
+        for command in ["/profile rename ", "/profile mv "] {
+            let (_, rows) = argument_candidates(command, Some(h), "work").unwrap();
+            assert_eq!(rows.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(), ["work", "work-broken"]);
+        }
+        for input in ["/etc/hosts is missing", "/profile edit missing", "/profile delete work --yes",
+            "/profile rename work ", "/profile mv default", "/orchestrator"] {
+            assert!(argument_candidates(input, Some(h), "work").is_none(), "{input}");
+        }
+    }
+
+    #[test]
+    fn profile_delete_completion_only_suggests_deletable_profiles() {
+        let home = tempfile::tempdir().unwrap();
+        let h = home.path();
+        let work = crate::profile::create_in(h, "work", None).unwrap();
+        crate::profile::create_in(h, "office", None).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(work.parent().unwrap(), crate::profile::dir_in(h, "linked")).unwrap();
+        for command in ["/profile delete ", "/profile rm "] {
+            let (_, rows) = argument_candidates(command, Some(h), "work").unwrap();
+            assert_eq!(rows.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(), ["office"]);
+        }
+        assert!(argument_candidates("/profile delete work", Some(h), "work").is_none());
+        assert!(argument_candidates("/profile delete default", Some(h), "work").is_none());
+    }
+
+    #[test]
+    fn palette_tab_fills_subcommand_then_profile_and_enter_dispatches() {
+        let home = crate::TempNanopiHome::new();
+        crate::profile::create_in(home.path(), "work", None).unwrap();
+        let mut app = mkapp();
+        let key = |key| KeyEvent::new(key, KeyModifiers::NONE);
+        seed_input(&mut app, "/orchestrator u");
+        assert_eq!(app.palette.as_ref().unwrap().selected().unwrap().label, "use");
+        assert!(matches!(interpret_key(&mut app, key(KeyCode::Tab)), KeyAction::Nothing));
+        assert_eq!(app.input.as_string(), "/orchestrator use ");
+        assert_eq!(app.palette.as_ref().unwrap().visible().len(), 2);
+        interpret_key(&mut app, key(KeyCode::Down));
+        assert!(matches!(interpret_key(&mut app, key(KeyCode::Tab)), KeyAction::Nothing));
+        assert_eq!(app.input.as_string(), "/orchestrator use work ");
+        assert!(matches!(interpret_key(&mut app, key(KeyCode::Enter)),
+            KeyAction::ConfigureOrchestrator(OrchestratorCmd::Use(name)) if name == "work"));
+        assert!(app.input.is_empty());
+        assert!(app.palette.is_none());
+
+        seed_input(&mut app, "/profile delete wo");
+        interpret_key(&mut app, key(KeyCode::Tab));
+        assert_eq!(app.input.as_string(), "/profile delete work ");
+        seed_input(&mut app, "--yes");
+        assert!(matches!(interpret_key(&mut app, key(KeyCode::Enter)),
+            KeyAction::Profile(ProfileCmd::Delete { name, confirmed: true }) if name == "work"));
+    }
+
+    #[test]
+    fn bare_orchestrator_and_use_each_dispatch_one_picker_action() {
+        let mut app = mkapp();
+        let enter = KeyEvent::from(KeyCode::Enter);
+        for text in ["/orchestrator", "/orchestrator ", "/orchestrator use", "/orchestrator use "] {
+            seed_input(&mut app, text);
+            assert!(matches!(interpret_key(&mut app, enter),
+                KeyAction::ConfigureOrchestrator(OrchestratorCmd::PickProfile)), "{text:?}");
+            assert!(app.input.is_empty());
+            assert!(matches!(interpret_key(&mut app, enter), KeyAction::Nothing));
+        }
     }
 
     #[test]
@@ -12038,12 +12750,12 @@ mod tests {
 
     /// Regression: `sync_palette` tested the untrimmed first line while
     /// `submit_or_chat` trimmed, so one leading space closed the palette
-    /// and `" /session"` was sent to the model as chat text. `/compact`
+    /// and `" /sessions"` was sent to the model as chat text. `/compact`
     /// happened to survive only because it was one of three names
     /// `submit_or_chat` hardcoded; the other fourteen leaked.
     #[test]
     fn a_leading_space_still_resolves_the_command() {
-        for text in [" /session", "  /session", "\t/session"] {
+        for text in [" /sessions", "  /sessions", "\t/sessions"] {
             let mut app = mkapp();
             seed_input(&mut app, text);
             assert!(
@@ -12052,8 +12764,8 @@ mod tests {
             );
             let got = interpret_key(&mut app, KeyEvent::from(KeyCode::Enter));
             assert!(
-                matches!(got, KeyAction::ShowSessionInfo),
-                "{text:?} must run /session, got {got:?}"
+                matches!(got, KeyAction::ListSessions),
+                "{text:?} must run /sessions, got {got:?}"
             );
         }
     }
@@ -12213,7 +12925,7 @@ mod tests {
         let known = crate::command::RESERVED_COMMAND_NAMES;
         for (typed, want) in [
             ("compct", "compact"),
-            ("sesion", "session"),
+            ("sesions", "sessions"),
             ("Model", "model"),
             ("quti", "quit"),
         ] {
@@ -13102,10 +13814,10 @@ mod tests {
         }
     }
 
-    /// `/sessions` sits next to `/session` and `/resume`: typing each
+    /// `/sessions` sits next to `/usage` and `/resume`: typing each
     /// in full must run that command and not one of its neighbours.
     #[test]
-    fn sessions_session_and_resume_do_not_shadow_each_other() {
+    fn sessions_usage_and_resume_do_not_shadow_each_other() {
         assert!(slash_items().iter().any(|i| i.label == "/sessions"));
         let mut app = mkapp();
         assert!(known_command_names(&app).iter().any(|n| n == "sessions"));
@@ -13115,7 +13827,6 @@ mod tests {
             ("/sessions clean --all-but-active", |a| {
                 matches!(a, KeyAction::CleanSessions(SessionsClean::AllButActive))
             }),
-            ("/session", |a| matches!(a, KeyAction::ShowSessionInfo)),
             ("/usage", |a| matches!(a, KeyAction::ShowWorkerUsage)),
             ("/resume", |a| matches!(a, KeyAction::OpenResumePicker)),
         ] {
@@ -13124,6 +13835,64 @@ mod tests {
             let got = interpret_key(&mut app, KeyEvent::from(KeyCode::Enter));
             assert!(check(&got), "{text:?} dispatched {got:?}");
         }
+    }
+
+    /// `/model refresh [account]` replaces the old `/models refresh`; any
+    /// other argument is still a model id to swap to.
+    #[tokio::test]
+    async fn model_probe_applies_only_latest_success_while_idle() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = mkapp();
+        let mut a = agent_with_id(dir.path(), "probe", HooksConfig::default());
+        let original = std::fs::read_to_string(&a.session_path).unwrap();
+        let endpoint = |model: &str| crate::account::ResolvedEndpoint {
+            model: model.into(), account_id: "office".into(), base_url: "http://127.0.0.1:1".into(),
+            api_key: "test-only".into(), api_kind: Some("openai".into()), provider: None,
+            inline_think_tags: None, legacy_inline_key: false,
+        };
+        let ready = |model: &str, result| ModelProbe { endpoint: endpoint(model), task: tokio::spawn(async move { result }) };
+        async fn wait(probe: &ModelProbe) {
+            while !probe.task.is_finished() { tokio::task::yield_now().await; }
+        }
+        app.model_probe = Some(ready("stale", Ok(())));
+        wait(app.model_probe.as_ref().unwrap()).await;
+        app.model_probe = Some(ready("fails", Err("HTTP 404".into())));
+        wait(app.model_probe.as_ref().unwrap()).await;
+        assert_eq!(apply_ready_model_probe(&mut app, &mut a).await,
+            Some(("office/fails".into(), Err("HTTP 404".into()))));
+        assert_eq!(a.model, "m");
+        assert_eq!(std::fs::read_to_string(&a.session_path).unwrap(), original);
+
+        app.model_probe = Some(ready("new", Ok(())));
+        wait(app.model_probe.as_ref().unwrap()).await;
+        app.status = Status::Streaming;
+        assert!(apply_ready_model_probe(&mut app, &mut a).await.is_none());
+        assert_eq!(a.model, "m");
+        app.status = Status::Idle;
+        assert_eq!(apply_ready_model_probe(&mut app, &mut a).await, Some(("office/new".into(), Ok(()))));
+        assert_eq!(a.model, "new");
+        assert_eq!(app.model, "new");
+        assert!(std::fs::read_to_string(&a.session_path).unwrap().contains("office/new"));
+
+        app.model_probe = Some(ready("superseded-by-profile", Ok(())));
+        swap_endpoint(&mut app, &mut a, &endpoint("profile"));
+        assert!(apply_ready_model_probe(&mut app, &mut a).await.is_none());
+        assert_eq!(a.model, "profile");
+    }
+
+    #[test]
+    fn model_refresh_dispatches_refresh_not_swap() {
+        assert!(matches!(dispatch_slash(SlashCmd::Model, "refresh".into()), KeyAction::RefreshModels(None)));
+        assert!(matches!(
+            dispatch_slash(SlashCmd::Model, " refresh  work ".into()),
+            KeyAction::RefreshModels(Some(ref id)) if id == "work"
+        ));
+        assert!(matches!(dispatch_slash(SlashCmd::Model, "".into()), KeyAction::OpenModelPicker));
+        assert!(matches!(
+            dispatch_slash(SlashCmd::Model, "gpt-5".into()),
+            KeyAction::SwapModel(ModelChoice::Raw(ref m)) if m == "gpt-5"
+        ));
+        assert!(!slash_items().iter().any(|i| i.label == "/models" || i.label == "/session"));
     }
 
     #[test]
@@ -13201,7 +13970,6 @@ mod tests {
             "/settings",
             "/skills",
             "/model",
-            "/models",
             "/account",
             "/compact",
             "/name",
@@ -13209,7 +13977,6 @@ mod tests {
             "/agents",
             "/mcp",
             "/tools",
-            "/session",
             "/sessions",
             "/resume",
         ] {
@@ -13246,6 +14013,7 @@ mod tests {
             route: Default::default(),
             id: id.to_string(),
             pid: None,
+            transcript_start: None,
             state,
             started: std::time::Instant::now(),
             finished: None,
@@ -13514,6 +14282,7 @@ mod tests {
             route: Default::default(),
             id: "a1".into(),
             pid: None,
+            transcript_start: None,
             state: crate::agent_registry::AgentState::Running,
             started: std::time::Instant::now(),
             finished: None,
@@ -13570,9 +14339,9 @@ mod tests {
     // ─────── profiles ───────
 
     #[test]
-    fn orchestrator_setup_owns_keys_without_opening_slash_palette() {
+    fn profile_setup_owns_keys_without_opening_slash_palette() {
         let mut app = mkapp();
-        app.orchestrator_setup = Some(crate::wizard::OrchestratorSetup::new(vec![]));
+        app.profile_setup = Some(("default".into(), false, crate::wizard::ProfileSetup::new(vec![], Default::default())));
         interpret_key(&mut app, KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
         sync_palette(&mut app);
         assert!(app.palette.is_none());
@@ -13589,16 +14358,20 @@ mod tests {
             ("list", ProfileCmd::List),
             ("create work", ProfileCmd::Create { name: "work".into(), copy: false }),
             ("create work --copy", ProfileCmd::Create { name: "work".into(), copy: true }),
-            ("use work", ProfileCmd::Use("work".into())),
-            ("switch  local ", ProfileCmd::Use("local".into())),
-            ("use default", ProfileCmd::Use("default".into())),
+            ("copy_as_new work local", ProfileCmd::CopyAsNew { source: "work".into(), name: "local".into() }),
+            ("rename work office", ProfileCmd::Rename { old: "work".into(), new: "office".into() }),
+            ("mv work office", ProfileCmd::Rename { old: "work".into(), new: "office".into() }),
+            ("edit", ProfileCmd::Edit(None)),
+            ("delete work", ProfileCmd::Delete { name: "work".into(), confirmed: false }),
+            ("delete work --yes", ProfileCmd::Delete { name: "work".into(), confirmed: true }),
+            ("rm work --yes", ProfileCmd::Delete { name: "work".into(), confirmed: true }),
         ] {
             match dispatch_slash(SlashCmd::Profile, arg.to_string()) {
                 KeyAction::Profile(cmd) => assert_eq!(cmd, want, "{arg:?}"),
                 other => panic!("{arg:?}: got {other:?}"),
             }
         }
-        for bad in ["use", "create", "use a b", "bogus x", "use ../etc"] {
+        for bad in ["rename work", "rename work office extra", "mv work ../office", "mv ../work office", "use work", "switch local", "copy_as_new work", "copy_as_new work ../local", "use", "create", "use a b", "bogus x", "use ../etc", "delete ../work --yes", "delete work --force"] {
             assert!(
                 matches!(dispatch_slash(SlashCmd::Profile, bad.to_string()), KeyAction::ProfileUsage(_)),
                 "{bad:?} must be a usage error"
@@ -13663,11 +14436,13 @@ api_kind = "anthropic"
         let store = crate::account::AccountStore::load_in(home.path()).unwrap();
         let account = &store.accounts()["office"];
         crate::discovery::seed_cache(home.path(), "office", account, &["gpt-5.4", "tts-1"]);
+        crate::provider::health::observe(home.path(), "office", "gpt-5.4", crate::provider::health::now(),
+            Some(crate::provider::ErrorKind::RateLimit)).unwrap();
         let statuses = crate::account_ui::account_statuses(home.path(), &store, None, Some("office")).unwrap();
         for width in [24, 80] {
             let lines = account_status_lines(&statuses, width);
             let report = line_texts(&lines).join("\n");
-            for text in ["office (active)", "http://localhost:8642", "Generic gateway (fallback adapter)", "Anthropic Messages (configured)", "local inline key", "1 chat / 2 total", "Fresh cache", "UTC", "not a live health check"] {
+            for text in ["office (active)", "http://localhost:8642", "Generic gateway (fallback adapter)", "Anthropic Messages (configured)", "local inline key", "1 chat / 2 total", "Fresh cache", "UTC", "gpt-5.4: model temporarily unavailable: rate limited", "health is from recent real requests"] {
                 assert!(report.contains(text), "missing {text:?}: {report}");
             }
             for secret in ["fake-local-secret", "private-path", "private-query", "private-fragment"] {
@@ -13745,6 +14520,26 @@ discovery_ttl_hours = 0
     }
 
     #[test]
+    fn account_wizard_status_note_shows_new_until_the_id_is_chosen() {
+        let (mut flow, _) = crate::wizard::Flow::start_account(vec![]);
+        let mut w = ProfileWizard {
+            name: String::new(), flow: flow.clone(),
+            target: crate::wizard::WizardTarget::in_dir(std::path::Path::new("/nonexistent")),
+            account_home: Some(PathBuf::from("/nonexistent")), prompt: String::new(),
+        };
+        assert_eq!(wizard_status_note(&w, "Choice [1]: "), "account (new): Choice [1]:  (Esc cancels)");
+        flow.answer("2");
+        flow.answer("");
+        w.flow = flow;
+        assert_eq!(wizard_status_note(&w, "model [deepseek-chat]: "), "account deepseek: model [deepseek-chat]:  (Esc cancels)");
+        w.account_home = None;
+        w.name = "work".into();
+        let (flow, _) = crate::wizard::Flow::start(Default::default());
+        w.flow = flow;
+        assert_eq!(wizard_status_note(&w, "model: "), "profile work: model:  (Esc cancels)");
+    }
+
+    #[test]
     fn wizard_masks_only_the_key() {
         assert_eq!(wizard_echo("model: ", "gpt", false), "model: gpt");
         assert_eq!(wizard_echo("api key: ", "sk-secret", true), "api key: •••• (9 chars)");
@@ -13752,18 +14547,247 @@ discovery_ttl_hours = 0
     }
 
     #[test]
-    fn profile_list_marks_the_active_one() {
-        let names = vec!["default".to_string(), "work".to_string()];
-        let lines = profile_list_lines(&names, "work", |n| format!("/h/{n}.toml"));
-        assert!(lines.iter().any(|l| l.contains("* work") && l.contains("/h/work.toml")));
-        assert!(lines.iter().any(|l| l.contains("  default")));
-        assert!(!lines.iter().any(|l| l.contains("* default")));
+    fn profile_list_shows_saved_settings_and_continues_after_an_error() {
+        let home = tempfile::tempdir().unwrap();
+        let h = home.path();
+        let broken = crate::profile::create_in(h, "broken", None).unwrap();
+        std::fs::write(broken, "api_key = \"do-not-print\"\n[broken").unwrap();
+        let work = crate::profile::create_in(h, "work", None).unwrap();
+        std::fs::write(&work, r#"
+[orchestrator]
+model = "office/lead"
+triage_model = "office/triage"
+preference = "auto"
+[workers]
+pool = ["office/worker", "other/*"]
+"#).unwrap();
+        let lines = profile_list_lines(h, "work", 120);
+        let text = line_texts(&lines);
+        assert!(text.contains(&"  default".into()));
+        assert!(text.contains(&"  work (active)".into()));
+        assert!(!text.join("\n").contains("do-not-print"));
+        assert!(!text.iter().any(|line| line.trim_start().starts_with("Account:")));
+        for (label, value) in [
+            ("Config", work.to_str().unwrap()),
+            ("Orchestrator", "office/lead"),
+            ("Workers", "office/worker, other/*"),
+            ("Triage", "office/triage"),
+            ("Preference", "Auto"),
+            ("Error", "could not load config"),
+        ] {
+            assert!(text.iter().any(|line| line.starts_with(&format!("    {label}:")) && line.contains(value)), "{text:?}");
+        }
+        assert_eq!(text.iter().filter(|l| l.contains("inherits orchestrator")).count(), 2);
+        assert!(text.iter().any(|l| l.contains("default (fixed routing)")));
+        assert!(text.iter().any(|l| l.contains("/profile edit [name]")));
+        assert!(text.iter().any(|l| l.trim() == "/profile delete <name>"));
     }
 
     #[test]
-    fn footer_shows_the_profile_only_when_not_default() {
-        assert_eq!(profile_segment("default"), None);
-        assert_eq!(profile_segment("work").as_deref(), Some("profile:work"));
+    fn profile_delete_confirmation_owns_keys_and_defaults_to_cancel() {
+        let home = tempfile::tempdir().unwrap();
+        let h = home.path();
+        let config = crate::profile::create_in(h, "office", None).unwrap();
+        let mut app = mkapp();
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+
+        for cancel in [KeyCode::Enter, KeyCode::Esc] {
+            seed_input(&mut app, "/profile rm office");
+            let KeyAction::Profile(ProfileCmd::Delete { name, confirmed }) =
+                interpret_key(&mut app, key(KeyCode::Enter)) else { panic!("expected delete command") };
+            assert!(!confirmed);
+            assert!(!request_profile_delete(&mut app, h, "default", &name, confirmed).unwrap());
+            assert!(app.input.is_empty());
+            assert!(app.palette.is_none() && app.palette_arg_prefix.is_none());
+
+            let area = Rect::new(0, 0, 80, DOCK_HEIGHT);
+            let mut buf = Buffer::empty(area);
+            draw_dock(&mut buf, area, &app);
+            let text: String = buf.content().iter().map(|cell| cell.symbol()).collect();
+            assert!(text.contains("Delete `office`?"));
+            assert!(text.contains("Profile files are removed. Shared accounts are unaffected."));
+            assert!(text.contains("→ Cancel"));
+
+            for ignored in [KeyCode::Char('/'), KeyCode::Char('y'), KeyCode::Tab] {
+                assert!(matches!(interpret_key(&mut app, key(ignored)), KeyAction::Nothing));
+            }
+            if cancel == KeyCode::Esc {
+                // Esc cancels even after selecting Delete.
+                interpret_key(&mut app, key(KeyCode::Down));
+                assert_eq!(app.profile_delete.as_ref().unwrap().menu.cursor(), 1);
+            }
+            assert!(matches!(interpret_key(&mut app, key(cancel)), KeyAction::Nothing));
+            assert!(app.profile_delete.is_none());
+            assert!(app.input.is_empty() && app.palette.is_none() && app.palette_arg_prefix.is_none());
+            assert!(config.is_file());
+        }
+    }
+
+    #[test]
+    fn profile_delete_requires_selection_and_rechecks_at_confirmation() {
+        let home = tempfile::tempdir().unwrap();
+        let h = home.path();
+        let config = crate::profile::create_in(h, "office", None).unwrap();
+        let accounts = h.join("accounts.toml");
+        std::fs::write(&accounts, "shared").unwrap();
+        let mut app = mkapp();
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+
+        // Confirm once with the profile now active, then again while inactive.
+        for active_at_confirm in ["office", "default"] {
+            assert!(!request_profile_delete(&mut app, h, "default", "office", false).unwrap());
+            assert!(matches!(interpret_key(&mut app, key(KeyCode::Down)), KeyAction::Nothing));
+            assert!(config.is_file(), "selection alone must not delete");
+            let KeyAction::Profile(ProfileCmd::Delete { name, confirmed }) =
+                interpret_key(&mut app, key(KeyCode::Enter)) else { panic!("expected confirmed delete") };
+            assert!(confirmed);
+            assert_eq!(name, "office");
+            assert!(app.profile_delete.is_none());
+            let outcome = request_profile_delete(&mut app, h, active_at_confirm, &name, confirmed);
+            if active_at_confirm == "office" {
+                assert!(outcome.unwrap_err().contains("switch first"));
+                assert!(config.is_file());
+            } else {
+                assert!(outcome.unwrap());
+                assert!(!config.parent().unwrap().exists());
+            }
+        }
+        assert_eq!(std::fs::read_to_string(accounts).unwrap(), "shared");
+    }
+
+    #[test]
+    fn profile_delete_refuses_protected_and_missing_targets_before_opening() {
+        let home = tempfile::tempdir().unwrap();
+        let h = home.path();
+        let work = crate::profile::create_in(h, "work", None).unwrap();
+        let mut app = mkapp();
+        let check_refusal = |app: &mut App, name, reason: &str| {
+            for confirmed in [false, true] {
+                let error = request_profile_delete(app, h, "work", name, confirmed).unwrap_err();
+                assert!(error.contains(reason), "{error}");
+                assert!(app.profile_delete.is_none());
+            }
+        };
+        check_refusal(&mut app, "default", "default");
+        check_refusal(&mut app, "work", "switch first");
+        check_refusal(&mut app, "../work", "invalid profile name");
+        check_refusal(&mut app, "missing", "no profile `missing`");
+        #[cfg(unix)]
+        {
+            let link = crate::profile::dir_in(h, "linked");
+            std::os::unix::fs::symlink(work.parent().unwrap(), &link).unwrap();
+            check_refusal(&mut app, "linked", "symlink");
+            assert!(link.is_symlink());
+        }
+        assert!(work.is_file());
+        assert!(!crate::profile::dir_in(h, "missing").exists());
+    }
+
+    #[test]
+    fn profile_rename_only_requires_idle_for_the_active_profile() {
+        let home = crate::TempNanopiHome::new();
+        let h = home.path();
+        let work = crate::profile::create_in(h, "work", None).unwrap();
+        crate::profile::create_in(h, "local", None).unwrap();
+        crate::profile::switch("work").unwrap();
+        let mut app = mkapp();
+        app.account_id = "@work".into();
+        let mut a = agent_with_id(h, "profile-rename", HooksConfig::default());
+        let model = a.model.clone();
+        app.status = Status::Streaming;
+        assert!(request_profile_rename(&mut app, Some(&mut a), h, "work", "office", 0).unwrap_err().contains("turn"));
+        assert!(!request_profile_rename(&mut app, None, h, "local", "staging", 1).unwrap());
+        assert_eq!(crate::profile::current(), "work");
+        app.status = Status::Idle;
+        assert!(request_profile_rename(&mut app, None, h, "work", "office", 0).unwrap_err().contains("turn"));
+        let reg = crate::agent_registry::AgentRegistry::new(&crate::config::AgentConfig::default());
+        let (worker, _) = reg.reserve(h).unwrap();
+        assert!(request_profile_rename(&mut app, Some(&mut a), h, "work", "office", live_agents(Some(&reg))).unwrap_err().contains("queued"));
+        assert!(profile_rename_busy(false, true, 0).unwrap().contains("compaction"));
+        assert!(work.is_file());
+        assert!(!crate::profile::exists_in(h, "office"));
+        reg.set_state(&worker, crate::agent_registry::AgentState::Completed);
+        assert!(request_profile_rename(&mut app, Some(&mut a), h, "work", "office", live_agents(Some(&reg))).unwrap());
+        assert_eq!(crate::profile::current(), "office");
+        assert_eq!(crate::profile::read_persisted_in(h).as_deref(), Some("office"));
+        assert_eq!(app.account_id, "@office");
+        assert_eq!(a.model, model, "rename does not switch the endpoint");
+        assert!(stats_footer(&app, 120).to_string().contains("profile: office"));
+        assert!(!work.exists());
+    }
+
+    #[test]
+    fn applying_profile_endpoint_does_not_enable_orchestrator_mode() {
+        let home = crate::TempNanopiHome::new();
+        let path = crate::profile::create_in(home.path(), "office", None).unwrap();
+        std::fs::write(&path, "model='fixture-model'\nbase_url='http://127.0.0.1:1'\napi_key='fake'\n[experimental]\norchestrator=true\n").unwrap();
+        let cfg = crate::config::load_profile_config(&path).unwrap();
+        let ep = crate::profile::resolve_endpoint_in(home.path(), "office", &cfg, |_| None).unwrap();
+        let mut app = mkapp();
+        let mut a = agent_with_id(home.path(), "profile-off", HooksConfig::default());
+        crate::profile::switch("office").unwrap();
+        apply_profile_endpoint(&mut app, &mut a, home.path(), &cfg, &ep);
+        assert!(!app.orchestrator);
+        assert!(app.saved_registry.is_none());
+        assert_eq!(a.model, "fixture-model");
+        assert_eq!(app.active_profile, "office");
+        assert!(stats_footer(&app, 120).to_string().contains("profile: office"));
+    }
+
+    #[test]
+    fn worker_route_notices_are_live_deduplicated_and_keep_failover() {
+        use crate::agent_registry::AgentRegistry;
+        use crate::worker_routing::RouteRecord;
+        let dir = tempfile::tempdir().unwrap();
+        let reg = AgentRegistry::new(&crate::config::AgentConfig::default());
+        let (old, _) = reg.reserve(dir.path()).unwrap();
+        let mut route = RouteRecord {
+            account: Some("office".into()), model: Some("org/worker".into()),
+            source: Some("triage".into()), reason: Some("small\nedit\x1b\u{202e}".into()),
+        };
+        reg.record_route(&old, route.clone(), true);
+        let mut notices = reg.subscribe_route_notices();
+        let (id, _) = reg.reserve(dir.path()).unwrap();
+        reg.record_route(&id, route.clone(), true);
+        route.source = Some("fast".into());
+        reg.record_route(&id, route.clone(), true); // source-only update
+        route.account = Some("backup".into());
+        route.source = Some("fallback".into());
+        route.reason = Some("fallback: provider server error".into());
+        reg.record_route(&id, route, true);
+        reg.set_state(&id, crate::agent_registry::AgentState::Completed);
+        assert_eq!(worker_route_line(notices.try_recv().unwrap()), format!("↳ {id} · office/org/worker · Triage: small edit"));
+        assert_eq!(worker_route_line(notices.try_recv().unwrap()), format!("↳ {id} · backup/org/worker · fallback: provider server error"));
+        assert!(notices.try_recv().is_err());
+
+        let (id, _) = reg.reserve(dir.path()).unwrap();
+        let route = RouteRecord {
+            account: Some("@legacy".into()), model: Some("東京".repeat(40)),
+            source: Some("default".into()), reason: None,
+        };
+        reg.record_route_with_note(&id, route, true, Some("triage fallback: triage timed out"));
+        let line = worker_route_line(notices.try_recv().unwrap());
+        assert!(line.contains("… · Triage fallback (default): triage timed out"), "{line}");
+        assert!(!line.contains("@legacy"));
+    }
+
+    #[test]
+    fn merged_footer_shows_profile_without_routing_details() {
+        let mut app = mkapp();
+        app.model = "office/very-long-model-name".into();
+        app.active_profile = "工作-東京".into();
+        app.orchestrator = false;
+        app.status = Status::Streaming;
+        let wide = stats_footer(&app, 120).to_string();
+        for expected in ["office/very-long-model-name", "profile: 工作-東京", "ctx", "⎈ solo", "streaming"] {
+            assert!(wide.contains(expected), "{wide}");
+        }
+        for omitted in ["triage", "workers", "session override"] {
+            assert!(!wide.contains(omitted), "{wide}");
+        }
+        for width in 0..120 {
+            assert!(stats_footer(&app, width).width() <= width);
+        }
     }
 
     #[test]
@@ -13777,15 +14801,15 @@ discovery_ttl_hours = 0
     fn orchestrator_slash_toggles_flag() {
         assert!(matches!(
             dispatch_slash(SlashCmd::Orchestrator, "".to_string()),
-            KeyAction::SetOrchestrator(None)
+            KeyAction::ConfigureOrchestrator(OrchestratorCmd::PickProfile)
         ));
         assert!(matches!(
             dispatch_slash(SlashCmd::Orchestrator, "on".to_string()),
-            KeyAction::SetOrchestrator(Some(true))
+            KeyAction::SetOrchestrator(true)
         ));
         assert!(matches!(
             dispatch_slash(SlashCmd::Orchestrator, "off".to_string()),
-            KeyAction::SetOrchestrator(Some(false))
+            KeyAction::SetOrchestrator(false)
         ));
         match dispatch_slash(SlashCmd::Orchestrator, "bogus".to_string()) {
             KeyAction::OrchestratorUsage(msg) => assert!(msg.contains("Usage: /orchestrator")),
@@ -13795,16 +14819,15 @@ discovery_ttl_hours = 0
 
     #[test]
     fn orchestrator_config_subcommands_and_account_hint() {
-        for (arg, want) in [("setup", OrchestratorCmd::Setup), ("show", OrchestratorCmd::Show),
-            ("pool add work/*", OrchestratorCmd::Pool { add: true, reference: "work/*".parse().unwrap() }),
-            ("pool rm raw-id", OrchestratorCmd::Pool { add: false, reference: "raw-id".parse().unwrap() }),
+        for (arg, want) in [("use", OrchestratorCmd::PickProfile), ("show", OrchestratorCmd::Show),
+            ("use work", OrchestratorCmd::Use("work".into())),
         ] {
             assert!(matches!(dispatch_slash(SlashCmd::Orchestrator, arg.into()), KeyAction::ConfigureOrchestrator(cmd) if cmd == want));
         }
-        for bad in ["pool add raw-id", "pool add work/foo*", "pool add work/", "pool rm", "setup now", "show now"] {
+        for bad in ["pool add raw-id", "pool add work/foo*", "pool add work/", "pool rm", "setup", "setup now", "show now"] {
             assert!(parse_orchestrator_args(bad).is_err(), "{bad}");
         }
-        assert_eq!(account_pool_hint("work"), "Profile pool unchanged. To opt in: /orchestrator pool add work/* (or work/<model>)." );
+        assert_eq!(account_pool_hint("work"), "Profile unchanged. Use /profile edit to select models from work." );
     }
 
     #[test]
@@ -13909,7 +14932,7 @@ discovery_ttl_hours = 0
         for width in [24, 80] {
             let report = line_texts(&routing_show_lines("default", (&ep.account_id, &ep.model), false, &cfg, &[], Some(&routing), width)).join("\n");
             assert_eq!(report.matches(&id).count(), 1, "{report}");
-            for text in ["empty (no listed alternatives)", "inherits orchestrator model", "orchestrator model only (inherited)", "off (not configured)"] {
+            for text in ["empty (no listed alternatives)", "inherits orchestrator model", "orchestrator model only (inherited)", "inherits orchestrator model (not used by current routing policy)"] {
                 assert!(report.contains(text), "missing {text:?}: {report}");
             }
         }
@@ -13921,8 +14944,8 @@ discovery_ttl_hours = 0
         let mut cfg: crate::config::Config = toml::from_str(r#"
 [orchestrator]
 model = 'alpha/gpt-5.4'
-routing = 'judge'
-judge_model = 'beta/claude-sonnet-4-5'
+routing = 'triage'
+triage_model = 'beta/claude-sonnet-4-5'
 [workers]
 pool = ['alpha/*', 'beta/org/custom', 'missing/m']
 "#).unwrap();
@@ -13933,7 +14956,7 @@ pool = ['alpha/*', 'beta/org/custom', 'missing/m']
             let lines = routing_show_lines("test", ("alpha", "session-model"), true, &cfg, &lists, Some(&routing), width);
             let rows: Vec<_> = line_texts(&lines).into_iter().map(|line| line.trim().to_string()).collect();
             let report = rows.join("\n");
-            for text in ["Profile:", "test", "Orchestrator model:", "alpha/session-model", "Routing:", "judge",
+            for text in ["Profile:", "test", "Orchestrator:", "alpha/session-model", "Routing:", "triage",
                 "beta/claude-sonnet-4-5\nunverified: offline catalogue only",
                 "beta/org/custom\nunavailable: excluded by project pool", "missing/m\nunavailable: account not configured",
                 "Project restriction\nalpha/gpt-5.4\nmissing/*", "Runtime roster\nalpha/gpt-5.4"] {
@@ -14548,6 +15571,53 @@ pool = ['alpha/*', 'beta/org/custom', 'missing/m']
         }
     }
 
+    #[test]
+    fn detailed_worker_dock_grows_only_for_small_rosters_on_tall_terminals() {
+        let mut app = mkapp();
+        app.term_rows = 40;
+        let entries: Vec<_> = (0..4).map(|i| fabricate_agent(&format!("a{i}"),
+            crate::agent_registry::AgentState::Running, "task")).collect();
+        let snapshot: Vec<_> = entries.iter().map(|(_, e)| e.clone()).collect();
+        for count in 1..=4 {
+            app.agents_view.refresh(&snapshot[..count], std::time::Instant::now());
+            app.dock_h = wanted_dock_height(&app);
+            assert_eq!(app.dock_h, DOCK_HEIGHT + if count <= 3 { count as u16 } else { 0 });
+            let area = Rect::new(0, 0, 80, app.dock_h);
+            let mut buf = Buffer::empty(area);
+            draw_dock(&mut buf, area, &app);
+            let rows: Vec<String> = (0..area.height).map(|y|
+                (0..area.width).map(|x| buf[(x, y)].symbol()).collect()).collect();
+            assert!(rows.iter().any(|r| r.starts_with("> ")), "{rows:?}");
+            // A running worker gets a second, progress-bar row. Since the
+            // two-row redesign that row is not the old inline "    ▕"
+            // bar (which sat after the name on the agent row): it is
+            // drawn on its own line, indented to the agent-id column so
+            // the bar lines up under the name. Assert that contract —
+            // exactly one detail row per running worker while the
+            // detailed layout applies (<= 3 agents), and none past it.
+            let detail: Vec<usize> = (0..rows.len()).filter(|&i| rows[i].trim_start().starts_with('▕')).collect();
+            assert_eq!(detail.len(), if count <= 3 { count } else { 0 }, "{rows:?}");
+            for (k, i) in detail.iter().enumerate() {
+                // The bar starts in the same column as the agent id on the
+                // row above. Compare display columns (char positions, not
+                // byte offsets — the spinner glyph is 3 bytes, 1 column).
+                let prev: Vec<char> = rows[i - 1].chars().collect();
+                let cur: Vec<char> = rows[*i].chars().collect();
+                let bar_col = cur.iter().position(|c| *c == '▕').unwrap();
+                let id: Vec<char> = format!("a{k}").chars().collect();
+                let id_col = (0..=prev.len() - id.len()).find(|&s| prev[s..s + id.len()] == id[..]);
+                assert_eq!(Some(bar_col), id_col, "the bar must align with the agent id: {rows:?}");
+            }
+        }
+        app.agents_view.refresh(&snapshot[..1], std::time::Instant::now());
+        app.term_rows = 23;
+        assert_eq!(wanted_dock_height(&app), DOCK_HEIGHT);
+        app.term_rows = 40;
+        seed_input(&mut app, "/");
+        assert!(!app.palette.is_none());
+        assert_eq!(wanted_dock_height(&app), DOCK_HEIGHT);
+    }
+
     /// With a dropdown open the strip must not steal a row from it —
     /// the slack formula used to count the input box as 2 rows when it
     /// is 3, so the strip took a row anyway and the menu rendered one
@@ -14575,6 +15645,8 @@ pool = ['alpha/*', 'beta/org/custom', 'missing/m']
              strip must hide rather than shrink it: {rows:#?}"
         );
         assert!(rows.iter().any(|r| r.starts_with("> ")), "{rows:#?}");
+        assert_eq!(wanted_dock_height(&mkapp()), 10);
+        assert!(rows[8].contains("session ") && rows[9].contains("profile: "), "{rows:#?}");
     }
 
     /// ORC-01/02: a plain TUI session — no config, no `--tools` — must
@@ -14801,32 +15873,53 @@ pool = ['alpha/*', 'beta/org/custom', 'missing/m']
     }
 
     #[test]
-    fn status_line_reserves_display_width_for_the_context_ratio() {
+    fn footer_prioritizes_numeric_context_and_cache_over_decoration() {
+        use crate::event::CacheSample;
         let mut app = mkapp();
+        app.active_profile = "default".into();
+        app.account_id = "@test".into();
+        app.orchestrator = true;
         app.model = "claude-opus-4-7".into();
         app.context_chars = 2_000_000;
         app.set_footer_vendor(crate::vendor::pick_vendor(None, None, &app.model), "");
-        let actual = |app: &App, w: usize| stats_footer(app, w).to_string();
-        let wide = actual(&app, 120);
-        assert!(wide.starts_with("claude-opus-4-7 · anthropic"), "{wide}");
-        assert!(wide.ends_with("██████░░░░░░ 50.0%/1.0M"), "{wide}");
-        assert!(!wide.contains("(auto)"), "{wide}");
+        app.usage.input_tokens = 1_000_000; // includes calls that did not report hits
+        app.usage.record_cache_sample(Some(CacheSample { hits: 0, input: 20 }));
+        let actual = |app: &App, width| stats_footer(app, width).to_string();
+        assert!(actual(&app, 100).contains("ctx 50.0%/1.0M ███░░░ · cache 0.0%"));
+        app.usage.record_cache_sample(Some(CacheSample { hits: 20, input: 60 }));
+        let wide = actual(&app, 100);
+        assert!(wide.starts_with("claude-opus-4-7 · ctx "), "{wide}");
+        assert!(wide.contains("cache 25.0% · profile: default · anthropic · ↑1.0M"), "{wide}");
+        assert_eq!(wide.matches("cache").count(), 1);
+        let without_extra_cell = actual(&app, stats_footer(&app, 100).width() - 1);
+        assert!(!without_extra_cell.contains(['█', '░']), "{without_extra_cell}");
+        assert_eq!(actual(&app, 32), "ctx 50.0%/1.0M · cache 25.0%");
+        assert_eq!(actual(&app, 24), "50.0%/1.0M · cache 25.0%");
+        for width in 0..100 {
+            assert!(stats_footer(&app, width).width() <= width);
+        }
 
-        // Earlier segments get longer, so the cutoff changes.
-        app.orchestrator = false;
-        app.usage.output_tokens = 42;
-        let wide = actual(&app, 120);
-        assert!(wide.starts_with("↓42 · "), "{wide}");
-        let wide_width = agents_strip::display_width(&wide);
-        assert_eq!(actual(&app, wide_width), wide);
-        let narrow = actual(&app, wide_width - 1);
-        assert!(!narrow.contains(['█', '░']), "{narrow}");
-        assert!(narrow.ends_with("50.0%/1.0M"), "{narrow}");
-        assert!(agents_strip::display_width(&narrow) < wide_width);
+        app.model = "no-such-model-東京".into();
+        app.usage.cache_sample = None;
+        app.usage.cache_read_tokens = 200;
+        let unknown = actual(&app, 100);
+        assert!(unknown.contains("ctx ?/128.0k") && unknown.contains("R200"), "{unknown}");
+        assert!(!unknown.contains("cache") && !unknown.contains(['█', '░']), "{unknown}");
+    }
 
-        app.model = "no-such-model-xyz".into();
-        let unknown = actual(&app, 120);
-        assert!(unknown.ends_with("?/128.0k") && !unknown.contains(['█', '░']), "{unknown}");
+    #[test]
+    fn location_footer_preserves_session_and_clips_unicode_fields() {
+        let mut app = mkapp();
+        app.session_id = "東京a123456789".into();
+        let cwd = "~/作業/project-with-long-name";
+        let branch = "feat/東京-long-branch";
+        let wide = location_footer(&app, cwd, branch, 100).to_string();
+        assert_eq!(wide, "~/作業/project-with-long-name (feat/東京-long-branch) · session 東京a12345");
+        let narrow = location_footer(&app, cwd, branch, 44).to_string();
+        assert!(narrow.contains(" (feat/") && narrow.ends_with(" · session 東京a12345"), "{narrow}");
+        for width in 0..100 {
+            assert!(location_footer(&app, cwd, branch, width).width() <= width);
+        }
     }
 
     #[test]

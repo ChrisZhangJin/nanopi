@@ -323,13 +323,38 @@ struct WireMessage {
 #[derive(Debug, Deserialize, Default)]
 struct WireUsage {
     #[serde(default)]
-    input_tokens: u32,
+    input_tokens: Option<u32>,
     #[serde(default)]
-    output_tokens: u32,
+    output_tokens: Option<u32>,
     #[serde(default)]
-    cache_read_input_tokens: u32,
+    cache_read_input_tokens: Option<u32>,
     #[serde(default)]
-    cache_creation_input_tokens: u32,
+    cache_creation_input_tokens: Option<u32>,
+}
+
+impl WireUsage {
+    // Anthropic streams cumulative values, often omitting input/cache
+    // from message_delta. Merge components before deriving the total.
+    fn merge(&mut self, next: Self) {
+        self.input_tokens = self.input_tokens.max(next.input_tokens);
+        self.output_tokens = self.output_tokens.max(next.output_tokens);
+        self.cache_read_input_tokens = self.cache_read_input_tokens.max(next.cache_read_input_tokens);
+        self.cache_creation_input_tokens = self.cache_creation_input_tokens.max(next.cache_creation_input_tokens);
+    }
+
+    fn normalized(&self) -> Usage {
+        let read = self.cache_read_input_tokens.unwrap_or_default();
+        let write = self.cache_creation_input_tokens.unwrap_or_default();
+        let input = u64::from(self.input_tokens.unwrap_or_default()) + u64::from(read) + u64::from(write);
+        Usage {
+            input_tokens: input.min(u64::from(u32::MAX)) as u32,
+            output_tokens: self.output_tokens.unwrap_or_default(),
+            cache_read_tokens: read,
+            cache_write_tokens: write,
+            cache_sample: self.cache_read_input_tokens.zip(self.input_tokens).filter(|_| input > 0)
+                .map(|(hits, _)| crate::event::CacheSample { hits: hits.into(), input }),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -455,7 +480,8 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
                 Ok(resp) => {
                     let status = resp.status();
                     let hint = parse_retry_after(resp.headers());
-                    let body_text = super::redact_diagnostic(&resp.text().await.unwrap_or_default(), &self.api_key, &self.base_url);
+                    let raw = resp.text().await.unwrap_or_default();
+                    let body_text = super::redact_diagnostic(&raw, &self.api_key, &self.base_url);
                     let retryable =
                         is_retryable_status(status.as_u16()) || is_retryable_message(&body_text);
                     if attempt >= retry.max_attempts || !retryable {
@@ -464,7 +490,7 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
                         return Err(format!(
                             "HTTP {}: {}",
                             status.as_u16(),
-                            crate::provider::retry::flatten_error_body(&body_text, 300)
+                            super::http_diagnostic(status.as_u16(), &raw, &body_text)
                         ));
                     }
                     let delay = compute_delay(attempt, &retry, hint, rand01());
@@ -484,7 +510,9 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
                     let msg = super::redact_diagnostic(&e.to_string(), &self.api_key, &self.base_url);
                     let retryable = is_retryable_message(&msg);
                     if attempt >= retry.max_attempts || !retryable {
+                        let msg = super::request_error_detail(&e, &self.api_key, &self.base_url);
                         return Err(if e.is_builder() { format!("invalid provider request: {msg}") }
+                            else if e.is_connect() && !e.is_timeout() { format!("provider connection failed: {msg}") }
                             else { format!("provider transport failed: {msg}") });
                     }
                     let delay = compute_delay(attempt, &retry, None, rand01());
@@ -510,7 +538,7 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
             let mut started = false;
             // `stop_reason` or `message_stop` arrived: the reply is whole.
             let mut finished = false;
-            let mut usage_local = Usage::default();
+            let mut wire_usage = WireUsage::default();
 
             while let Some(ev) = sse.next().await {
                 let ev = match ev {
@@ -597,12 +625,7 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
                 if let Some(msg) = chunk.message {
                     started = true;
                     if let Some(u) = msg.usage {
-                        usage_local = Usage {
-                            input_tokens: u.input_tokens.saturating_add(u.cache_read_input_tokens).saturating_add(u.cache_creation_input_tokens),
-                            output_tokens: u.output_tokens,
-                            cache_read_tokens: u.cache_read_input_tokens,
-                            cache_write_tokens: u.cache_creation_input_tokens,
-                        };
+                        wire_usage.merge(u);
                     }
                     let id = msg.id.unwrap_or_else(|| "msg".into());
                     let _ = tx.send(AgentEvent::Start { message_id: id }).await;
@@ -692,6 +715,7 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
                     }
                 }
                 "message_delta" => {
+                    if let Some(u) = chunk.usage { wire_usage.merge(u); }
                     if let Some(delta) = chunk.delta {
                         if let Some(sr) = delta.stop_reason {
                             finished = true;
@@ -701,20 +725,10 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
                                 "max_tokens" => FinishReason::Length,
                                 _ => FinishReason::Unknown,
                             };
-                            if let Some(u) = chunk.usage {
-                                // Anthropic usually supplies input/cache at message_start and
-                                // cumulative output at message_delta. Some gateways send it all here.
-                                usage_local.cache_read_tokens = usage_local.cache_read_tokens.max(u.cache_read_input_tokens);
-                                usage_local.cache_write_tokens = usage_local.cache_write_tokens.max(u.cache_creation_input_tokens);
-                                usage_local.input_tokens = usage_local.input_tokens.max(u.input_tokens
-                                    .saturating_add(usage_local.cache_read_tokens)
-                                    .saturating_add(usage_local.cache_write_tokens));
-                                usage_local.output_tokens = usage_local.output_tokens.max(u.output_tokens);
-                            }
                             let _ = tx
                                 .send(AgentEvent::Done {
                                     finish_reason: finish,
-                                    usage: usage_local.clone(),
+                                    usage: wire_usage.normalized(),
                                 })
                                 .await;
                         }
@@ -744,7 +758,7 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
                 }
                 return Err(crate::provider::cut_off_error(started_at.elapsed()));
             }
-            final_usage = usage_local;
+            final_usage = wire_usage.normalized();
             break 'retry;
         }
         Ok(final_usage)
@@ -1163,5 +1177,38 @@ mod tests {
         assert_eq!(msgs.len(), 2, "user text and tool result stay separate: {msgs:?}");
         assert_eq!(msgs[0]["content"], "hello");
         assert_eq!(msgs[1]["content"][0]["type"], "tool_result");
+    }
+}
+
+#[cfg(test)]
+mod cache_usage_tests {
+    use super::*;
+
+    #[test]
+    fn cumulative_usage_preserves_uncached_input_and_excludes_writes_from_hits() {
+        let parse = |body| serde_json::from_str::<WireUsage>(body).unwrap();
+        let mut w = parse(r#"{"input_tokens":60,"cache_read_input_tokens":0,"cache_creation_input_tokens":20}"#);
+        assert_eq!(w.normalized().cache_sample.unwrap().hits, 0);
+        w.merge(parse(r#"{"output_tokens":5,"cache_read_input_tokens":20}"#));
+        w.merge(parse(r#"{"output_tokens":12}"#));
+        let u = w.normalized();
+        assert_eq!((u.input_tokens, u.output_tokens, u.cache_write_tokens), (100, 12, 20));
+        let sample = u.cache_sample.unwrap();
+        assert_eq!((sample.hits, sample.input), (20, 100));
+        assert!(parse(r#"{"input_tokens":100,"cache_creation_input_tokens":5}"#).normalized().cache_sample.is_none());
+    }
+
+    /// A refused connection must say WHY it failed (the reqwest source
+    /// chain), not just "error sending request".
+    #[tokio::test]
+    async fn connect_failure_reports_underlying_cause() {
+        use crate::provider::Provider;
+        let p = AnthropicProvider::new("http://127.0.0.1:1", "sk-secret-fixture", "m")
+            .with_client(reqwest::Client::builder().no_proxy().build().unwrap());
+        let (tx, _rx) = mpsc::channel(8);
+        let err = Provider::stream_turn(&p, &Context::default(), tx).await.unwrap_err();
+        assert!(err.starts_with("provider connection failed: "), "{err}");
+        assert!(err.to_ascii_lowercase().contains("refused"), "missing cause: {err}");
+        assert!(!err.contains("sk-secret-fixture"), "{err}");
     }
 }

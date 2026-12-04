@@ -175,15 +175,8 @@ pub struct SessionHeader {
 }
 
 /// Compute the directory where session JSONL files live.
-///
-/// Override via the `NANOPI_HOME` env var (used by tests and edge-case
-/// deployments). Falls back to `$HOME/.nanopi/sessions`.
 pub fn sessions_dir() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("NANOPI_HOME") {
-        return Some(PathBuf::from(p).join("sessions"));
-    }
-    let home = dirs::home_dir()?;
-    Some(home.join(".nanopi").join("sessions"))
+    crate::paths::nanopi_home().map(|base| base.join("sessions"))
 }
 
 /// Reject session ids that can't safely be a file stem.
@@ -947,7 +940,10 @@ pub fn set_active_session(cwd: &Path, session_path: &Path) -> Result<(), Session
     } else {
         Vec::new()
     };
-    lines.push(format!("{cwd_key}\t{}", session_path.display()));
+    // Store just the filename for managed sessions so the index survives
+    // relocation. Leave paths outside the managed directory unchanged.
+    let target = session_path.strip_prefix(&dir).unwrap_or(session_path);
+    lines.push(format!("{cwd_key}\t{}", target.display()));
     std::fs::write(&active_path, lines.join("\n") + "\n").map_err(|e| SessionError::Io {
         path: active_path,
         source: e,
@@ -964,11 +960,28 @@ pub fn active_session(cwd: &Path) -> Option<PathBuf> {
     for line in text.lines() {
         if let Some((k, v)) = line.split_once('\t') {
             if k == cwd_key {
-                return Some(PathBuf::from(v));
+                return Some(active_target(&dir, v));
             }
         }
     }
     None
+}
+
+/// Resolve portable active entries and legacy full paths to managed
+/// sessions. The latter used `<old base>/sessions/<id>.jsonl`; do not
+/// follow that old root, even if something has since recreated it.
+pub(crate) fn active_target(dir: &Path, value: &str) -> PathBuf {
+    let path = Path::new(value);
+    if let Some(name) = path.file_name() {
+        let parent = path.parent().unwrap_or(Path::new(""));
+        if (parent.as_os_str().is_empty() || parent.file_name().is_some_and(|p| p == "sessions"))
+            && name.to_str().and_then(|n| n.strip_suffix(".jsonl"))
+                .is_some_and(|id| validate_session_id(id).is_ok())
+        {
+            return dir.join(name);
+        }
+    }
+    path.to_owned()
 }
 
 #[cfg(test)]

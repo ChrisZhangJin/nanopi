@@ -1,14 +1,34 @@
 //! Model catalogue: which models exist, who serves them, and how big
 //! their context window is.
 //!
-//! Deliberately NOT a pricing table. nanopi used to carry per-model USD
-//! rates so the status bar could show a running cost; that data went
-//! stale, had to be hand-maintained, and — worse — was what the `/model`
-//! picker enumerated, so any model nobody had priced was unselectable.
-//! MiniMax was invisible in `/model` for exactly that reason.
-//!
-//! Cache-hit rate needs nothing from here: it is computed from the
-//! `Usage` the provider returns (see `status_line::tokens_summary`).
+//! Cache-hit rate is computed from the provider's `Usage`.
+
+/// Curated current flagship IDs and explicitly supported gateway aliases.
+/// Exact and case-sensitive: catalogue or gateway tier metadata is not an
+/// authority here, and suffixes (including snapshots) do not inherit the label.
+pub(crate) fn is_frontier(model: &str) -> bool {
+    matches!(model,
+        "claude-opus-5-5" | "anthropic/claude-opus-5-5"
+        | "gpt-5.6" | "openai/gpt-5.6" | "gpt-5.6-sol" | "openai/gpt-5.6-sol"
+        | "deepseek-v4-pro" | "deepseek/deepseek-v4-pro"
+        | "glm-5.3" | "zai/glm-5.3" | "z-ai/glm-5.3"
+        | "MiniMax-M3" | "minimax/MiniMax-M3"
+        | "qwen3.8-max" | "qwen/qwen3.8-max"
+    )
+}
+
+pub(crate) fn tier_label(model: &str) -> &'static str {
+    if is_frontier(model) { "Frontier" } else { "Non-frontier" }
+}
+
+pub(crate) fn picker_metrics(model: &str, tags: Tags, complete_us: Option<f64>) -> String {
+    let latency = match (complete_us, tags.speed) {
+        (Some(us), _) => format!("avg complete {:.0} ms", us / 1000.0),
+        (None, Some(speed)) => format!("catalogue speed {speed}/5"),
+        _ => "Unknown latency".into(),
+    };
+    format!("{} · {latency}", tier_label(model))
+}
 
 /// Routing metadata. Relative scores are not prices.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1618,5 +1638,24 @@ mod picker_integration {
     fn minimax_context_window_known() {
         assert_eq!(context_window("MiniMax-M2.7"), Some(204_800));
         assert_eq!(context_window("MiniMax-M3"), Some(1_000_000));
+    }
+}
+
+#[cfg(test)]
+mod frontier_tests {
+    use super::*;
+
+    #[test]
+    fn frontier_is_exact_and_picker_only_shows_tier_and_latency() {
+        for id in ["claude-opus-5-5", "anthropic/claude-opus-5-5", "openai/gpt-5.6-sol", "deepseek-v4-pro",
+            "z-ai/glm-5.3", "MiniMax-M3", "qwen/qwen3.8-max"] {
+            assert_eq!(picker_metrics(id, Tags::EMPTY, Some(42_000.0)), "Frontier · avg complete 42 ms");
+        }
+        for id in ["gpt-5.4", "gpt-5.5-pro", "claude-opus-4-8", "gpt-5.6-luna", "gpt-5.6-terra",
+            "openai/gpt-5.6-mini", "deepseek-v4-flash", "MiniMax-M3.1-Flash", "org/gpt-5.6",
+            "gpt-5.6-2026-11-30", "GPT-5.6", "brand-new-gateway-model"] {
+            assert_eq!(picker_metrics(id, FRONTIER, None), "Non-frontier · catalogue speed 2/5");
+        }
+        assert_eq!(picker_metrics("unknown", Tags::EMPTY, None), "Non-frontier · Unknown latency");
     }
 }

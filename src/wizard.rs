@@ -43,7 +43,9 @@ pub struct ProviderPreset {
     pub is_custom: bool,
 }
 
-/// The six canonical presets, in display order.
+/// The canonical presets, in display order. Custom stays last; local
+/// backends such as Ollama go through Custom (a localhost `base_url`
+/// skips the api-key prompt).
 pub static PROVIDER_PRESETS: &[ProviderPreset] = &[
     ProviderPreset {
         label: "OpenAI",
@@ -60,24 +62,45 @@ pub static PROVIDER_PRESETS: &[ProviderPreset] = &[
         is_custom: false,
     },
     ProviderPreset {
-        label: "Anthropic direct",
+        label: "Anthropic",
         base_url: "https://api.anthropic.com",
         api_kind: "anthropic",
         default_model: "claude-sonnet-4-5",
         is_custom: false,
     },
     ProviderPreset {
-        label: "Gemini via gateway",
+        label: "Gemini",
         base_url: "https://generativelanguage.googleapis.com/v1beta/openai",
         api_kind: "openai",
         default_model: "gemini-2.5-flash",
         is_custom: false,
     },
     ProviderPreset {
-        label: "Ollama (local)",
-        base_url: "http://localhost:11434/v1",
+        label: "Kimi (Moonshot)",
+        base_url: "https://api.moonshot.cn/v1",
         api_kind: "openai",
-        default_model: "llama3.2",
+        default_model: "kimi-k2-0905-preview",
+        is_custom: false,
+    },
+    ProviderPreset {
+        label: "GLM (Zhipu)",
+        base_url: "https://open.bigmodel.cn/api/paas/v4",
+        api_kind: "openai",
+        default_model: "glm-4.6",
+        is_custom: false,
+    },
+    ProviderPreset {
+        label: "MiniMax",
+        base_url: "https://api.minimaxi.com/anthropic",
+        api_kind: "anthropic",
+        default_model: "MiniMax-M2",
+        is_custom: false,
+    },
+    ProviderPreset {
+        label: "Qwen (DashScope)",
+        base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        api_kind: "openai",
+        default_model: "qwen3-max",
         is_custom: false,
     },
     ProviderPreset {
@@ -88,6 +111,16 @@ pub static PROVIDER_PRESETS: &[ProviderPreset] = &[
         is_custom: true,
     },
 ];
+
+/// Shown before the Custom `base_url` prompt.
+const CUSTOM_HINT: &str = "Any OpenAI- or Anthropic-compatible endpoint. Local backends need no key, \
+e.g. Ollama: http://localhost:11434/v1";
+
+/// Ollama's default port on a local host; tags the account so discovery
+/// also tries `/api/tags`.
+fn is_local_ollama(url: &str) -> bool {
+    url::Url::parse(url).is_ok_and(|u| crate::account::localhost(&u) && u.port() == Some(11434))
+}
 
 /// Recognize localhost base URLs so the wizard can skip the api-key
 /// prompt for local backends (Ollama et al.).
@@ -371,6 +404,8 @@ enum Step {
     Provider,
     BaseUrl,
     ApiKind,
+    /// Account mode only, when no id was given up front.
+    AccountId,
     Model,
     ApiKey,
     ProbeFailed,
@@ -413,6 +448,59 @@ pub struct Flow {
     model: String,
     api_key: String,
     draft: WizardDraft,
+    /// `Some(existing ids)` when the flow must also ask for a new
+    /// account id (account mode without an id). `None` for profiles.
+    account_ids: Option<Vec<String>>,
+    /// The chosen account id; empty until answered. Kept across an
+    /// "edit" restart so it becomes the default.
+    account_id: String,
+}
+
+/// A valid account id derived from free text: invalid characters become
+/// `-`, runs collapse, and the result is trimmed and length-limited.
+fn sanitize_id(raw: &str) -> String {
+    let mut out = String::new();
+    for c in raw.chars() {
+        let c = if c.is_ascii_alphanumeric() || c == '_' { c.to_ascii_lowercase() } else { '-' };
+        if c == '-' && (out.is_empty() || out.ends_with('-')) { continue; }
+        out.push(c);
+    }
+    let mut out: String = out.trim_end_matches('-').chars().take(48).collect();
+    while out.ends_with('-') { out.pop(); }
+    out
+}
+
+/// The id a preset suggests: its first word, e.g. `Kimi (Moonshot)` → `kimi`.
+fn preset_slug(p: &ProviderPreset) -> String {
+    sanitize_id(p.label.split_whitespace().next().unwrap_or(""))
+}
+
+/// The id a custom endpoint suggests: `local` (or `ollama` on Ollama's
+/// port) for localhost, else the first meaningful host label, e.g.
+/// `api.foo.com` → `foo`, `gateway.example` → `gateway`.
+fn custom_slug(base_url: &str) -> String {
+    const GENERIC: &[&str] = &["api", "www", "openai", "llm", "v1"];
+    let Ok(url) = url::Url::parse(base_url) else { return "custom".into() };
+    if crate::account::localhost(&url) {
+        return if url.port() == Some(11434) { "ollama" } else { "local" }.into();
+    }
+    let slug = match url.host() {
+        Some(url::Host::Domain(host)) => {
+            let labels: Vec<&str> = host.trim_end_matches('.').split('.').filter(|l| !l.is_empty()).collect();
+            let body = if labels.len() > 1 { &labels[..labels.len() - 1] } else { &labels[..] };
+            body.iter().find(|l| !GENERIC.contains(&l.to_ascii_lowercase().as_str()))
+                .or(body.last()).map(|l| sanitize_id(l)).unwrap_or_default()
+        }
+        _ => String::new(),
+    };
+    if slug.is_empty() { "custom".into() } else { slug }
+}
+
+/// `base`, or `base-2`, `base-3`, … whichever is not yet taken.
+fn unique_id(base: &str, existing: &[String]) -> String {
+    let taken = |id: &str| existing.iter().any(|e| e == id);
+    if !taken(base) { return base.to_string(); }
+    (2..).map(|n| format!("{base}-{n}")).find(|id| !taken(id)).expect("unbounded")
 }
 
 fn prompt_default(label: &str, default: Option<&str>) -> String {
@@ -433,9 +521,60 @@ impl Flow {
             model: String::new(),
             api_key: String::new(),
             draft,
+            account_ids: None,
+            account_id: String::new(),
         };
         let r = f.provider_menu();
         (f, r)
+    }
+
+    /// Begin an account wizard that also asks for the new account's id
+    /// (after the endpoint is known, so a sensible default can be
+    /// offered). `existing` are the ids already in use.
+    pub fn start_account(existing: Vec<String>) -> (Self, Reply) {
+        let (mut f, r) = Self::start(WizardDraft::default());
+        f.account_ids = Some(existing);
+        (f, r)
+    }
+
+    /// The chosen account id, once the account-id question is answered.
+    pub fn account_id(&self) -> Option<&str> {
+        (!self.account_id.is_empty()).then_some(self.account_id.as_str())
+    }
+
+    /// The suggested id for the current provider / endpoint.
+    fn default_account_id(&self) -> String {
+        let existing = self.account_ids.as_deref().unwrap_or(&[]);
+        if !self.account_id.is_empty() && !existing.contains(&self.account_id) {
+            return self.account_id.clone();
+        }
+        let p = &PROVIDER_PRESETS[self.preset];
+        let base = if p.is_custom { custom_slug(&self.base_url) } else { preset_slug(p) };
+        let base = if base.is_empty() { "account".to_string() } else { base };
+        unique_id(&base, existing)
+    }
+
+    fn account_id_prompt(&self) -> String {
+        prompt_default("account id", Some(&self.default_account_id()))
+    }
+
+    /// Ask the account id next (account mode), else the model.
+    fn after_endpoint(&mut self) -> Reply {
+        if self.account_ids.is_some() {
+            self.step = Step::AccountId;
+            return Reply::ask(vec![], self.account_id_prompt());
+        }
+        self.ask_model()
+    }
+
+    fn ask_model(&mut self) -> Reply {
+        self.step = Step::Model;
+        let p = &PROVIDER_PRESETS[self.preset];
+        if p.is_custom {
+            Reply::ask(vec![], prompt_default("model", self.draft.model.as_deref()))
+        } else {
+            Reply::ask(vec![], format!("model [{}]: ", p.default_model))
+        }
     }
 
     fn provider_menu(&mut self) -> Reply {
@@ -497,10 +636,9 @@ impl Flow {
                         let p = &PROVIDER_PRESETS[self.preset];
                         if p.is_custom {
                             self.step = Step::BaseUrl;
-                            Reply::ask(vec![], prompt_default("base_url", self.draft.base_url.as_deref()))
+                            Reply::ask(vec![CUSTOM_HINT.to_string()], prompt_default("base_url", self.draft.base_url.as_deref()))
                         } else {
-                            self.step = Step::Model;
-                            Reply::ask(vec![], format!("model [{}]: ", p.default_model))
+                            self.after_endpoint()
                         }
                     }
                     _ => Reply::ask(
@@ -530,8 +668,21 @@ impl Flow {
                     );
                 }
                 self.api_kind = v;
-                self.step = Step::Model;
-                Reply::ask(vec![], prompt_default("model", self.draft.model.as_deref()))
+                self.after_endpoint()
+            }
+            Step::AccountId => {
+                let id = if input.is_empty() { self.default_account_id() } else { input.to_string() };
+                let existing = self.account_ids.as_deref().unwrap_or(&[]);
+                let err = match crate::account::validate_id(&id) {
+                    Err(e) => Some(e),
+                    Ok(()) if existing.contains(&id) => Some(format!("account `{id}` already exists.")),
+                    Ok(()) => None,
+                };
+                if let Some(e) = err {
+                    return Reply::ask(vec![e], self.account_id_prompt());
+                }
+                self.account_id = id;
+                self.ask_model()
             }
             Step::Model => {
                 let p = &PROVIDER_PRESETS[self.preset];
@@ -555,7 +706,7 @@ impl Flow {
                 let v = or_default(input, self.draft.api_key.as_deref());
                 if v.is_empty() {
                     return Reply::ask(
-                        vec!["api key is required (or pick Ollama/localhost to skip).".to_string()],
+                        vec!["api key is required (or pick Custom with a localhost base_url, e.g. Ollama, to skip).".to_string()],
                         self.api_key_prompt(),
                     );
                 }
@@ -698,7 +849,7 @@ pub fn finish_account(home: &Path, id: &str, a: &Answers) -> Result<(), String> 
     let account = crate::account::Account {
         base_url: a.base_url.clone(),
         api_kind: Some(a.api_kind.clone()),
-        vendor: (a.base_url == PROVIDER_PRESETS[4].base_url).then(|| "ollama".into()),
+        vendor: is_local_ollama(&a.base_url).then(|| "ollama".into()),
         ..Default::default()
     };
     crate::account::AccountStore::add_in(home, id, account, &a.api_key)
@@ -899,9 +1050,25 @@ pub fn run_account_editor(home: &Path, id: &str) -> Result<(), String> {
     }
 }
 
-pub async fn run_account_wizard(home: &Path, id: &str) -> Result<(), String> {
-    check_new_account(home, id)?;
-    let (mut flow, mut reply) = Flow::start(WizardDraft::default());
+/// Ids of the accounts already configured under `home`.
+pub fn existing_account_ids(home: &Path) -> Result<Vec<String>, String> {
+    Ok(crate::account::AccountStore::load_in(home)?.accounts().keys().cloned().collect())
+}
+
+/// Start the account wizard: with `id`, validate it up front and skip the
+/// id question; without, ask for it inside the wizard.
+pub fn start_account_flow(home: &Path, id: Option<&str>) -> Result<(Flow, Reply), String> {
+    match id {
+        Some(id) => {
+            check_new_account(home, id)?;
+            Ok(Flow::start(WizardDraft::default()))
+        }
+        None => Ok(Flow::start_account(existing_account_ids(home)?)),
+    }
+}
+
+pub async fn run_account_wizard(home: &Path, id: Option<&str>) -> Result<(), String> {
+    let (mut flow, mut reply) = start_account_flow(home, id)?;
     loop {
         for line in &reply.lines { println!("{line}"); }
         reply = match reply.next {
@@ -914,8 +1081,11 @@ pub async fn run_account_wizard(home: &Path, id: &str) -> Result<(), String> {
                 println!("Probing endpoint…");
                 match probe_config(&a.base_url, &a.api_kind, &a.model, &a.api_key).await {
                     Ok(()) => {
-                        finish_account(home, id, &a)?;
-                        println!("Probe OK. {}", discover_new_account(home, id).await);
+                        let id = id.or(flow.account_id()).ok_or("no account id")?.to_string();
+                        // Re-check: another process may have taken the id meanwhile.
+                        check_new_account(home, &id)?;
+                        finish_account(home, &id, &a)?;
+                        println!("Probe OK. {}", discover_new_account(home, &id).await);
                         return Ok(());
                     }
                     Err(e) => flow.probe_failed(&e),
@@ -1031,11 +1201,115 @@ discovery_ttl_hours = 3
     }
 
     #[test]
+    fn account_flow_suggests_preset_slug_and_exposes_the_id() {
+        let (mut f, r) = Flow::start_account(vec![]);
+        assert_eq!(ask(&r), "Choice [1]: ");
+        assert_eq!(f.account_id(), None);
+        let r = f.answer("2");
+        assert_eq!(ask(&r), "account id [deepseek]: ");
+        assert!(!f.asking_secret());
+        let r = f.answer("");
+        assert_eq!(ask(&r), "model [deepseek-chat]: ");
+        assert_eq!(f.account_id(), Some("deepseek"));
+        f.answer("");
+        assert_eq!(f.answer("sk-1").next, Next::Probe);
+        assert_eq!(f.answers().base_url, "https://api.deepseek.com/v1");
+        for (i, slug) in [(1, "openai"), (3, "anthropic"), (4, "gemini"), (5, "kimi"), (6, "glm"), (7, "minimax"), (8, "qwen")] {
+            let (mut f, _) = Flow::start_account(vec![]);
+            assert_eq!(ask(&f.answer(&i.to_string())), format!("account id [{slug}]: "));
+        }
+    }
+
+    #[test]
+    fn account_flow_suffixes_taken_ids() {
+        let (mut f, _) = Flow::start_account(vec!["kimi".into(), "kimi-2".into()]);
+        assert_eq!(ask(&f.answer("5")), "account id [kimi-3]: ");
+        f.answer("");
+        assert_eq!(f.account_id(), Some("kimi-3"));
+        assert_eq!(unique_id("glm", &[]), "glm");
+        assert_eq!(unique_id("glm", &["glm".into()]), "glm-2");
+    }
+
+    #[test]
+    fn account_flow_reasks_invalid_or_taken_ids() {
+        let (mut f, _) = Flow::start_account(vec!["work".into()]);
+        f.answer("1");
+        let r = f.answer("bad id!");
+        assert!(r.lines[0].contains("invalid account id"), "{r:?}");
+        assert_eq!(ask(&r), "account id [openai]: ");
+        let r = f.answer("work");
+        assert!(r.lines[0].contains("already exists"), "{r:?}");
+        assert_eq!(ask(&r), "account id [openai]: ");
+        assert_eq!(f.account_id(), None);
+        let r = f.answer("office");
+        assert_eq!(ask(&r), "model [gpt-4o-mini]: ");
+        assert_eq!(f.account_id(), Some("office"));
+    }
+
+    #[test]
+    fn account_flow_custom_derives_id_from_host_and_edit_keeps_it() {
+        let custom = PROVIDER_PRESETS.len().to_string();
+        let (mut f, _) = Flow::start_account(vec!["ollama".into()]);
+        f.answer(&custom);
+        f.answer("http://localhost:11434/v1");
+        assert_eq!(ask(&f.answer("")), "account id [ollama-2]: ");
+        f.answer("");
+        assert_eq!(ask(&f.answer("")), "model: ");
+        assert_eq!(f.answer("qwen3").next, Next::Probe, "localhost needs no key");
+        f.probe_failed("down");
+        assert_eq!(ask(&f.answer("e")), "Choice [1]: ");
+        f.answer(&custom);
+        assert_eq!(ask(&f.answer("")), "api_kind [openai/anthropic] [openai]: ");
+        assert_eq!(ask(&f.answer("")), "account id [ollama-2]: ", "edit offers the previous id");
+        assert_eq!(ask(&f.answer("")), "model [qwen3]: ");
+        assert_eq!(f.account_id(), Some("ollama-2"));
+
+        for (url, slug) in [
+            ("http://127.0.0.1:8080/v1", "local"),
+            ("http://localhost:1234", "local"),
+            ("https://gateway.example/v1", "gateway"),
+            ("https://api.foo.com/v1", "foo"),
+            ("https://llm.my_corp.internal/v1", "my_corp"),
+            ("https://openrouter.ai/api/v1", "openrouter"),
+            ("http://10.0.0.5:8000/v1", "custom"),
+            ("not a url", "custom"),
+        ] {
+            assert_eq!(custom_slug(url), slug, "{url}");
+            assert!(crate::account::validate_id(&custom_slug(url)).is_ok());
+        }
+        assert_eq!(sanitize_id("My Host.Name!"), "my-host-name");
+    }
+
+    #[test]
+    fn profile_flow_never_asks_an_account_id() {
+        let (mut f, _) = Flow::start(WizardDraft::default());
+        assert_eq!(ask(&f.answer("2")), "model [deepseek-chat]: ");
+        let (mut f, _) = Flow::start(WizardDraft::default());
+        f.answer(&PROVIDER_PRESETS.len().to_string());
+        f.answer("https://gateway.example/v1");
+        assert_eq!(ask(&f.answer("")), "model: ");
+        assert_eq!(f.account_id(), None);
+    }
+
+    #[test]
+    fn start_account_flow_validates_a_given_id_and_lists_existing_ones() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join(crate::account::FILE_NAME),
+            "[accounts.openai]\nbase_url = \"https://api.openai.com/v1\"\napi_kind = \"openai\"\nkey_env = \"X\"\n").unwrap();
+        assert!(start_account_flow(home.path(), Some("openai")).unwrap_err().contains("already exists"));
+        assert!(start_account_flow(home.path(), Some("bad id")).is_err());
+        let (mut f, _) = start_account_flow(home.path(), Some("fresh")).unwrap();
+        assert_eq!(ask(&f.answer("1")), "model [gpt-4o-mini]: ", "a given id skips the question");
+        let (mut f, _) = start_account_flow(home.path(), None).unwrap();
+        assert_eq!(ask(&f.answer("1")), "account id [openai-2]: ");
+    }
+
+    #[test]
     fn flow_preset_path_asks_model_then_key_then_probes() {
         let (mut f, r) = Flow::start(WizardDraft::default());
         assert!(r.lines.iter().any(|l| l.contains("1) OpenAI")));
         assert_eq!(ask(&r), "Choice [1]: ");
-        assert!(f.answer("9").lines[0].contains("invalid"));
+        assert!(f.answer("99").lines[0].contains("invalid"));
         let r = f.answer("2");
         assert_eq!(ask(&r), "model [deepseek-chat]: ");
         let r = f.answer("");
@@ -1063,7 +1337,8 @@ discovery_ttl_hours = 3
             api_key: None,
         };
         let (mut f, _) = Flow::start(draft);
-        let r = f.answer("6");
+        let r = f.answer(&PROVIDER_PRESETS.len().to_string());
+        assert!(r.lines.iter().any(|l| l.contains("Ollama") && l.contains("http://localhost:11434/v1")));
         assert_eq!(ask(&r), "base_url [http://localhost:8080/v1]: ");
         let r = f.answer("");
         assert_eq!(ask(&r), "api_kind [openai/anthropic] [openai]: ");
@@ -1134,11 +1409,11 @@ discovery_ttl_hours = 3
     }
 
     #[test]
-    fn presets_has_six_entries_with_custom_last() {
-        assert_eq!(PROVIDER_PRESETS.len(), 6);
+    fn presets_end_with_custom() {
+        assert_eq!(PROVIDER_PRESETS.len(), 9);
         assert!(PROVIDER_PRESETS.last().unwrap().is_custom);
         // Non-Custom entries have non-empty fields and valid api_kind.
-        for p in &PROVIDER_PRESETS[..5] {
+        for p in &PROVIDER_PRESETS[..PROVIDER_PRESETS.len() - 1] {
             assert!(!p.is_custom, "{} should not be custom", p.label);
             assert!(!p.base_url.is_empty(), "{} has empty base_url", p.label);
             assert!(!p.default_model.is_empty(), "{} has empty model", p.label);
@@ -1156,10 +1431,36 @@ discovery_ttl_hours = 3
         let labels: Vec<&str> = PROVIDER_PRESETS.iter().map(|p| p.label).collect();
         assert_eq!(labels[0], "OpenAI");
         assert_eq!(labels[1], "DeepSeek");
-        assert_eq!(labels[2], "Anthropic direct");
-        assert_eq!(labels[3], "Gemini via gateway");
-        assert!(labels[4].starts_with("Ollama"));
-        assert_eq!(labels[5], "Custom");
+        assert_eq!(labels[2], "Anthropic");
+        assert_eq!(labels[3], "Gemini");
+        assert!(labels[4].starts_with("Kimi"));
+        assert!(labels[5].starts_with("GLM"));
+        assert_eq!(labels[6], "MiniMax");
+        assert!(labels[7].starts_with("Qwen"));
+        assert_eq!(labels[8], "Custom");
+        assert!(!labels.iter().any(|l| l.contains("Ollama") || l.contains("gateway")));
+    }
+
+    /// Each preset's endpoint resolves to the vendor whose quirks it needs.
+    #[test]
+    fn preset_base_urls_sniff_to_the_expected_vendor() {
+        let vendor = |label: &str| {
+            let p = PROVIDER_PRESETS.iter().find(|p| p.label.starts_with(label)).unwrap();
+            crate::vendor::pick_vendor(None, Some(p.base_url), p.default_model).id()
+        };
+        assert_eq!(vendor("GLM"), "zai");
+        assert_eq!(vendor("MiniMax"), "minimax");
+        assert_eq!(vendor("Qwen"), "qwen");
+        assert_eq!(vendor("DeepSeek"), "deepseek");
+        assert_eq!(vendor("Anthropic"), "anthropic");
+    }
+
+    #[test]
+    fn local_ollama_is_recognized_by_port() {
+        assert!(is_local_ollama("http://localhost:11434/v1"));
+        assert!(is_local_ollama("http://127.0.0.1:11434"));
+        assert!(!is_local_ollama("http://localhost:8080/v1"));
+        assert!(!is_local_ollama("https://example.com:11434/v1"));
     }
 
     #[test]
@@ -1269,60 +1570,66 @@ discovery_ttl_hours = 3
     }
 }
 
-/// Two- or three-step, offline setup for the active profile: the
-/// orchestrator model, the worker pool it may pick from, and (only when the
-/// pool offers a real choice) the routing mode. There is no worker default:
-/// workers run on the orchestrator's own model unless it picks a pool model.
-/// Account numbers stay stable even if discovery refreshes in the background.
-///
-/// Gateways list hundreds of ids, so the flow keeps a *view*: dated
-/// snapshots whose undated alias exists in the same account are hidden
-/// (still selectable by typing the full id), and typing text that is not
-/// a number or an exact id narrows the view to matching ids. Numbers
-/// always refer to the view last printed by [`Self::lines`].
-pub struct OrchestratorSetup {
-    /// Every candidate, grouped by account with annotated/frontier first.
-    pub models: Vec<crate::worker_routing::WorkerModel>,
-    /// Indices into `models` hidden by default (dated duplicates).
+/// Offline model editor shared by profile creation and editing. All three
+/// endpoint steps use the same account-qualified discovery snapshot.
+use crate::config::WorkPreference;
+
+/// Model rows printed per page when the caller has no terminal size to
+/// go by (tests, non-TUI front ends). Bounded so a catalogue with
+/// hundreds of models across many accounts never floods the transcript.
+pub(crate) const DEFAULT_PAGE_ROWS: usize = 10;
+/// Ceiling for [`ProfileSetup::with_layout`]; a taller page is a dump.
+pub(crate) const MAX_PAGE_ROWS: usize = 20;
+
+pub(crate) struct ProfileSetup {
+    models: Vec<crate::worker_routing::WorkerModel>,
+    latency: std::collections::BTreeMap<String, crate::provider::latency::Stats>,
     hidden: Vec<bool>,
-    /// Indices into `models` currently numbered 1..=view.len().
     view: Vec<usize>,
     filter: Option<String>,
     reprint: bool,
     orchestrator: Option<Option<usize>>,
     pool: Option<Option<Vec<String>>>,
-    judge_step: bool,
-    current: Option<OrchestratorCurrent>,
+    triage: Option<Option<Option<String>>>,
+    preference: Option<WorkPreference>,
+    current: ProfileCurrent,
+    /// Zero-based page index into `view`. Numbers stay global (`view`
+    /// positions) so a number typed on any page selects the same model
+    /// it would on page one.
+    page: usize,
+    /// Model rows per page.
+    rows: usize,
+    /// Clip width for printed rows; 0 means unclipped.
+    width: usize,
 }
 
-pub(crate) struct OrchestratorCurrent {
-    pub model: String,
-    pub routing: crate::config::RoutingMode,
-    pub judge_model: Option<String>,
-    pub first_setup: bool,
-}
-
-pub struct OrchestratorAnswers {
+#[derive(Default)]
+pub(crate) struct ProfileCurrent {
     pub model: Option<String>,
-    /// None keeps the stored pool untouched; Some(empty) clears it.
     pub pool: Option<Vec<String>>,
-    pub routing: &'static str,
-    pub judge_model: Option<String>,
-    pub reconfigure: bool,
+    pub triage_model: Option<String>,
+    pub preference: Option<WorkPreference>,
+    pub disabled: Vec<String>,
 }
 
-pub fn needs_orchestrator_setup(cfg: &crate::config::Config) -> bool {
-    cfg.workers.is_none() && cfg.orchestrator.as_ref().is_none_or(|o| o.legacy_compat)
+pub(crate) struct ProfileAnswers {
+    pub model: Option<String>,
+    pub pool: Option<Vec<String>>,
+    // None keeps the stored value; Some(None) switches to inheritance.
+    pub triage_model: Option<Option<String>>,
+    pub preference: WorkPreference,
+    /// None keeps stored rules; Some(empty) clears them.
+    pub disabled: Option<Vec<String>>,
 }
 
 fn tier_rank(m: &crate::worker_routing::WorkerModel) -> u8 {
     use crate::models::{Tags, Tier};
+    if crate::models::is_frontier(&m.model) { return 0; }
     match m.tags.tier {
-        Some(Tier::Frontier) => 0,
         Some(Tier::Mid) => 1,
         Some(Tier::Small) => 2,
-        None if m.tags != Tags::EMPTY => 3,
-        None => 4,
+        _ if m.tags != Tags::EMPTY => 3,
+        _ => 4,
     }
 }
 
@@ -1333,8 +1640,8 @@ fn parse_range(tok: &str) -> Option<(usize, usize)> {
     (a >= 1 && a <= b).then_some((a, b))
 }
 
-impl OrchestratorSetup {
-    pub fn new(mut models: Vec<crate::worker_routing::WorkerModel>) -> Self {
+impl ProfileSetup {
+    pub fn new(mut models: Vec<crate::worker_routing::WorkerModel>, current: ProfileCurrent) -> Self {
         // Group by account (stable, as configured), best tier first, then id.
         let order: Vec<String> = models.iter().fold(Vec::new(), |mut acc, m| {
             if !acc.contains(&m.account) { acc.push(m.account.clone()); }
@@ -1353,42 +1660,109 @@ impl OrchestratorSetup {
             })
             .collect();
         let view = (0..models.len()).filter(|&i| !hidden[i]).collect();
-        Self { models, hidden, view, filter: None, reprint: false, orchestrator: None, pool: None, judge_step: false, current: None }
+        let mut setup = Self {
+            models, latency: Default::default(), hidden, view, filter: None, reprint: false,
+            orchestrator: None, pool: None, triage: None, preference: None, current,
+            page: 0, rows: DEFAULT_PAGE_ROWS, width: 0,
+        };
+        // Open on the page holding what is already configured, so a
+        // 200-model catalogue does not start the user at model #1 with
+        // their current choice 12 pages away.
+        if let Some(anchor) = setup.anchor_id() { setup.page = setup.page_of(&anchor).unwrap_or(0); }
+        setup
     }
 
-    pub(crate) fn with_current(mut self, current: OrchestratorCurrent) -> Self {
-        self.current = Some(current);
+    /// The id the list should show first: the current orchestrator, else
+    /// the first member of the current worker pool.
+    fn anchor_id(&self) -> Option<String> {
+        self.current.model.clone().or_else(|| {
+            self.current.pool.as_ref().and_then(|p| p.first().cloned())
+        })
+    }
+
+    /// Zero-based page holding `id`, if the current view contains it.
+    fn page_of(&self, id: &str) -> Option<usize> {
+        let pos = self.view.iter().position(|&i| self.models[i].id == id)?;
+        Some(pos / self.rows.max(1))
+    }
+
+    pub(crate) fn with_latency(mut self, stats: std::collections::BTreeMap<String, crate::provider::latency::Stats>) -> Self {
+        self.latency = stats;
         self
+    }
+
+    /// Bound the printed page to a terminal: `rows` model lines per page
+    /// and `width` display columns per line (`0` = unclipped).
+    pub(crate) fn with_layout(mut self, rows: usize, width: usize) -> Self {
+        self.rows = rows.clamp(1, MAX_PAGE_ROWS);
+        self.width = width;
+        if let Some(anchor) = self.anchor_id() { self.page = self.page_of(&anchor).unwrap_or(0); }
+        self
+    }
+
+    /// Pages the current view spans (never zero).
+    fn pages(&self) -> usize {
+        let rows = self.rows.max(1);
+        self.view.len().div_ceil(rows).max(1)
+    }
+
+    /// Current page, clamped after the view shrank.
+    fn page(&self) -> usize {
+        self.page.min(self.pages() - 1)
+    }
+
+    /// The `view` positions printed on the current page.
+    fn page_slice(&self) -> std::ops::Range<usize> {
+        let rows = self.rows.max(1);
+        let start = (self.page() * rows).min(self.view.len());
+        start..(start + rows).min(self.view.len())
+    }
+
+    fn clip(&self, line: String) -> String {
+        use crate::mode::agents_strip::{display_width, truncate_to_width};
+        if self.width == 0 || display_width(&line) <= self.width { return line; }
+        let mut s = truncate_to_width(&line, self.width.saturating_sub(1));
+        s.push('…');
+        s
     }
 
     pub fn prompt(&self) -> String {
         use crate::mode::agents_strip::sanitize;
-        if self.judge_step {
-            return match self.current.as_ref().and_then(|c| c.judge_model.as_ref()) {
-                Some(id) => format!("Judge model: number/id/filter; Enter keeps {}", sanitize(id)),
-                None => "Judge model: number, id, or text to filter".into(),
-            };
-        }
-        let Some(current) = &self.current else {
-            return if self.orchestrator.is_none() { "Orchestrator model: number, id, or text to filter" }
-            else if self.pool.is_none() { "Worker pool: numbers/ranges/ids (1-5,8), text to filter, Enter = orchestrator model only" }
-            else { "Routing: 1 = orchestrator chooses (default), 2 = fixed, 3 = judge" }.into();
-        };
         if self.orchestrator.is_none() {
-            format!("Orchestrator model: number/id/filter; Enter keeps {}", sanitize(&current.model))
+            self.current.model.as_ref().map_or_else(
+                || "Orchestrator: number, qualified id, or text to filter".into(),
+                |id| format!("Orchestrator: number/id/filter; Enter keeps {}", sanitize(id)))
         } else if self.pool.is_none() {
-            if current.first_setup { "Worker pool: numbers/ranges/ids/filter; Enter = no alternatives".into() }
-            else { "Worker pool: numbers/ranges/ids/filter; Enter keeps current pool; none clears it".into() }
+            if self.current.pool.as_ref().is_some_and(|p| !p.is_empty()) {
+                "Workers: numbers/ranges/ids/filter; Enter keeps pool; none inherits orchestrator".into()
+            } else {
+                "Workers: numbers/ranges/ids (1-5,8) or filter; Enter inherits orchestrator".into()
+            }
+        } else if self.triage.is_none() {
+            self.current.triage_model.as_ref().map_or_else(
+                || "Triage model (Auto only): number/id/filter; Enter inherits orchestrator".into(),
+                |id| format!("Triage model: number/id/filter; Enter keeps {}; none inherits orchestrator", sanitize(id)))
+        } else if self.preference.is_none() {
+            format!("Work preference: 1 = High Quality, 2 = Fast, 3 = Auto; Enter = {}",
+                self.current.preference.unwrap_or(WorkPreference::Auto).as_str())
+        } else if self.current.disabled.is_empty() {
+            "Disable models: numbers/ranges/account/model/account/*; Enter keeps none".into()
         } else {
-            format!("Routing: 1 = orchestrator, 2 = fixed, 3 = judge; Enter keeps {}", current.routing.as_str())
+            format!("Disable models: numbers/ids/account/*; Enter keeps {}; none clears",
+                crate::mode::agents_strip::sanitize(&self.current.disabled.join(", ")))
         }
     }
 
-    pub(crate) fn judge_step(&self) -> bool { self.judge_step }
-
     /// Number shown for `id` in the current view.
+    #[cfg(test)]
     pub fn number_of(&self, id: &str) -> Option<usize> {
         self.view.iter().position(|&i| self.models[i].id == id).map(|n| n + 1)
+    }
+
+    /// Whether the list spans more than one page, so callers can offer
+    /// the paging keys next to the prompt.
+    pub fn paged(&self) -> bool {
+        self.pages() > 1
     }
 
     /// Whether the view changed since the last call (caller reprints [`Self::lines`]).
@@ -1396,27 +1770,95 @@ impl OrchestratorSetup {
         std::mem::take(&mut self.reprint)
     }
 
-    /// The numbered view, grouped under one header per account.
+    /// The numbered view, one page at a time, grouped under one header
+    /// per account.
+    ///
+    /// Printing the whole catalogue made `/profile create|edit` unusable
+    /// once discovery found a few hundred models: every open, filter and
+    /// `*` reprint dropped the entire list into the transcript. Only the
+    /// current page is printed now; numbers stay global (view
+    /// positions), so `3` means the same model whichever page is on
+    /// screen.
     pub fn lines(&self) -> Vec<String> {
         let mut out = Vec::new();
         let hidden = self.hidden.iter().filter(|h| **h).count();
-        match &self.filter {
-            Some(f) => out.push(format!("  {} of {} models match \"{f}\" (* shows all)", self.view.len(), self.models.len())),
-            None if hidden > 0 => out.push(format!("  {} models; {hidden} dated snapshots hidden (type the full id to pick one)", self.view.len())),
-            None => {}
+        let span = self.page_slice();
+        let mut head = match &self.filter {
+            Some(f) => format!("  {} of {} models match \"{f}\" (* shows all)", self.view.len(), self.models.len()),
+            None if hidden > 0 => format!("  {} models; {hidden} dated snapshots hidden (type the full id to pick one)", self.view.len()),
+            None => format!("  {} models", self.view.len()),
+        };
+        if self.pages() > 1 {
+            head.push_str(&format!(" · page {}/{} · showing {}-{}",
+                self.page() + 1, self.pages(), span.start + 1, span.end));
         }
-        out.push("  #   model | tier | relative cost | speed | context | tags".into());
+        out.push(head);
+        if let Some(context) = self.context_line() { out.push(context); }
+        if !self.view.is_empty() {
+            out.push("  #   model | tier · latency | routing metadata".into());
+        }
         let mut account: Option<&str> = None;
-        for (n, &i) in self.view.iter().enumerate() {
-            let m = &self.models[i];
+        for n in span {
+            let m = &self.models[self.view[n]];
             if account != Some(m.account.as_str()) {
                 account = Some(&m.account);
                 let count = self.view.iter().filter(|&&j| self.models[j].account == m.account).count();
                 out.push(format!("  [{}] {count} models", crate::mode::agents_strip::sanitize(&m.account)));
             }
-            out.push(format!("  {:>3}. {} | {}", n + 1, crate::mode::agents_strip::sanitize(&m.id), crate::worker_routing::describe(m)));
+            let metrics = crate::models::picker_metrics(&m.model, m.tags, self.latency.get(&m.id).and_then(|s| s.mean_complete_us()));
+            let meta = crate::worker_routing::describe(m);
+            out.push(format!("  {:>3}. {}{} | {metrics} | {}",
+                n + 1, crate::mode::agents_strip::sanitize(&m.id), self.marks(m),
+                meta.trim_end_matches(|c: char| c.is_whitespace() || c == '|')));
         }
-        out
+        if self.pages() > 1 {
+            out.push(format!("  page {}/{}: > next · < previous · :N jump (numbers 1-{} work on any page) · * shows all",
+                self.page() + 1, self.pages(), self.view.len()));
+        }
+        out.into_iter().map(|l| self.clip(l)).collect()
+    }
+
+    /// What the step is currently configured to, so a page that starts
+    /// mid-catalogue still says what is selected today.
+    fn context_line(&self) -> Option<String> {
+        use crate::mode::agents_strip::sanitize;
+        if self.orchestrator.is_none() {
+            Some(self.current.model.as_ref().map_or_else(
+                || "  current orchestrator: none".into(),
+                |id| format!("  current orchestrator: {}", sanitize(id))))
+        } else if self.pool.is_none() {
+            Some(match self.current.pool.as_ref().filter(|p| !p.is_empty()) {
+                Some(pool) => format!("  current workers: {}", sanitize(&pool.join(", "))),
+                None => "  current workers: inherit orchestrator".into(),
+            })
+        } else if self.triage.is_none() {
+            Some(self.current.triage_model.as_ref().map_or_else(
+                || "  current triage: inherits orchestrator".into(),
+                |id| format!("  current triage: {}", sanitize(id))))
+        } else if self.preference.is_some() {
+            Some(if self.current.disabled.is_empty() {
+                "  current disabled: none".into()
+            } else {
+                format!("  current disabled: {}", sanitize(&self.current.disabled.join(", ")))
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Per-row markers: what is configured today (`current`, `worker`)
+    /// and what a deny rule already blocks.
+    fn marks(&self, m: &crate::worker_routing::WorkerModel) -> String {
+        let mut marks: Vec<&str> = Vec::new();
+        if self.current.model.as_deref() == Some(m.id.as_str()) { marks.push("current"); }
+        if self.current.pool.as_ref().is_some_and(|p| p.iter().any(|id| id == &m.id)) { marks.push("worker"); }
+        let disabled = self.current.disabled.iter().any(|rule| {
+            rule == &m.id
+                || rule.parse::<crate::account::ModelRef>()
+                    .is_ok_and(|r| r.matches(&m.account, &m.model, ""))
+        });
+        if disabled { marks.push("disabled"); }
+        if marks.is_empty() { String::new() } else { format!(" · {}", marks.join(", ")) }
     }
 
     fn exact(&self, s: &str) -> Option<usize> {
@@ -1431,6 +1873,9 @@ impl OrchestratorSetup {
         if text.is_empty() || text == "*" {
             self.filter = None;
             self.view = (0..self.models.len()).filter(|&i| !self.hidden[i]).collect();
+            // Back to the page holding the configured choice rather than
+            // page one, which may be a dozen pages away from it.
+            self.page = self.anchor_id().and_then(|id| self.page_of(&id)).unwrap_or(0);
             self.reprint = true;
             return Ok(());
         }
@@ -1447,8 +1892,37 @@ impl OrchestratorSetup {
         }
         self.filter = Some(text.into());
         self.view = view;
+        self.page = 0;
         self.reprint = true;
         Ok(())
+    }
+
+    /// Paging commands, accepted wherever a model list is on screen:
+    /// `>`/`<` step a page, `:N` jumps to page N (1-based). `None` means
+    /// the answer was not a paging command.
+    fn page_command(&mut self, answer: &str) -> Option<Result<(), String>> {
+        let pages = self.pages();
+        if answer == ">" || answer == "<" {
+            let target = if answer == ">" {
+                (self.page() + 1).min(pages - 1)
+            } else {
+                self.page().saturating_sub(1)
+            };
+            if target == self.page() {
+                return Some(Err(format!("Already on the {} page ({} of {pages})",
+                    if answer == ">" { "last" } else { "first" }, self.page() + 1)));
+            }
+            self.page = target;
+            self.reprint = true;
+            return Some(Ok(()));
+        }
+        let n = answer.strip_prefix(':')?.trim().parse::<usize>().ok()?;
+        if n < 1 || n > pages {
+            return Some(Err(format!("Page {n} is out of range (1-{pages})")));
+        }
+        self.page = n - 1;
+        self.reprint = true;
+        Some(Ok(()))
     }
 
     /// One model: a number from the view or an exact id. `Ok(None)` means
@@ -1462,12 +1936,11 @@ impl OrchestratorSetup {
         self.set_filter(answer).map(|_| None)
     }
 
-    /// Pool selection: numbers, ranges, exact ids and account wildcards.
+    /// Pool selection: numbers, ranges and exact ids.
     /// A lone text token filters the view instead (`Ok(None)`).
-    fn pick_many(&mut self, answer: &str, implicit: Option<usize>) -> Result<Option<Vec<String>>, String> {
+    fn pick_many(&mut self, answer: &str) -> Result<Option<Vec<String>>, String> {
         let tokens: Vec<&str> = answer.split(|c: char| c == ',' || c.is_whitespace()).filter(|s| !s.is_empty()).collect();
         let mut out = Vec::new();
-        let mut wildcards = Vec::new();
         for tok in &tokens {
             if let Some((a, b)) = parse_range(tok) {
                 if b > self.view.len() {
@@ -1476,87 +1949,105 @@ impl OrchestratorSetup {
                 out.extend(self.view[a - 1..b].iter().copied());
             } else if let Some(i) = self.exact(tok) {
                 out.push(i);
-            } else if tok.strip_suffix("/*").is_some_and(|account| self.models.iter().any(|m| m.account == account)) {
-                if !wildcards.contains(tok) { wildcards.push(*tok); }
             } else if tokens.len() == 1 && !tok.bytes().all(|c| c.is_ascii_digit() || c == b'-') {
                 return self.set_filter(tok).map(|_| None);
             } else {
                 return Err(format!("\"{tok}\" is not a model number, range (1-5) or id in this list"));
             }
         }
-        out.retain(|&i| Some(i) != implicit);
         out.sort_unstable();
         out.dedup();
-        Ok(Some(out.into_iter().map(|i| self.models[i].id.clone()).chain(wildcards.into_iter().map(str::to_owned)).collect()))
+        Ok(Some(out.into_iter().map(|i| self.models[i].id.clone()).collect()))
     }
 
-    pub fn answer(&mut self, answer: &str) -> Result<Option<OrchestratorAnswers>, String> {
-        let answer = answer.trim();
-        if self.judge_step {
-            if answer.is_empty() && self.current.as_ref().is_some_and(|c| c.judge_model.is_some()) {
-                return Ok(Some(self.finish("judge", None)));
-            }
-            return Ok(self.pick_endpoint(answer)?.map(|i| self.finish("judge", Some(self.models[i].id.clone()))));
-        }
-        let Some(orchestrator) = self.orchestrator else {
-            if answer.is_empty() && self.current.is_some() {
-                self.orchestrator = Some(None);
-            } else if let Some(i) = self.pick_endpoint(answer)? {
-                self.orchestrator = Some(Some(i));
-            }
-            if self.orchestrator.is_some() && self.filter.is_some() { self.set_filter("")?; }
-            return Ok(None);
-        };
-        if self.pool.is_none() {
-            if answer == "*" {
-                self.set_filter("")?;
-                return Ok(None);
-            }
-            if answer.is_empty() && self.current.is_some() {
-                self.pool = Some(self.current.as_ref().filter(|c| c.first_setup).map(|_| Vec::new()));
-            } else {
-                // Fresh setup need not pin the inherited model into the pool.
-                let implicit = if self.current.is_none() { orchestrator } else { None };
-                let Some(refs) = self.pick_many(if answer == "none" { "" } else { answer }, implicit)? else { return Ok(None) };
-                let empty = refs.is_empty();
-                self.pool = Some(Some(refs));
-                if empty && self.current.is_none() {
-                    return Ok(Some(self.finish("orchestrator", None)));
+    /// Hard deny rules. Exact ids may be absent from current discovery,
+    /// so stale rules can be retained or typed deliberately.
+    fn pick_disabled(&mut self, answer: &str) -> Result<Option<Vec<String>>, String> {
+        let tokens: Vec<&str> = answer.split(|c: char| c == ',' || c.is_whitespace()).filter(|s| !s.is_empty()).collect();
+        let mut out = Vec::new();
+        for tok in &tokens {
+            if let Some((a, b)) = parse_range(tok) {
+                if b > self.view.len() { return Err(format!("Enter model numbers from 1 to {}", self.view.len())); }
+                out.extend(self.view[a - 1..b].iter().map(|&i| self.models[i].id.clone()));
+            } else if let Ok(rule) = tok.parse::<crate::account::ModelRef>() {
+                if rule.account().is_none() {
+                    if tokens.len() == 1 { return self.set_filter(tok).map(|_| None); }
+                    return Err(format!("\"{tok}\" must be account/model or account/*"));
                 }
+                out.push(rule.to_string());
+            } else if tokens.len() == 1 && !tok.bytes().all(|c| c.is_ascii_digit() || c == b'-') {
+                return self.set_filter(tok).map(|_| None);
+            } else {
+                return Err(format!("\"{tok}\" is not a model number, range, account/model or account/*"));
             }
-            return Ok(None);
         }
-        let routing = match answer {
-            "" => self.current.as_ref().map_or("orchestrator", |c| c.routing.as_str()),
-            "1" | "orchestrator" => "orchestrator",
-            "2" | "fixed" => "fixed",
-            "3" | "judge" => "judge",
-            _ => return Err("Choose 1 (orchestrator), 2 (fixed), or 3 (judge)".into()),
-        };
-        if routing == "judge" {
-            self.judge_step = true;
+        out.sort();
+        out.dedup();
+        Ok(Some(out))
+    }
+
+    pub fn answer(&mut self, answer: &str) -> Result<Option<ProfileAnswers>, String> {
+        let answer = answer.trim();
+        if self.triage.is_none() && answer == "*" || self.preference.is_some() && answer == "*" {
             self.set_filter("")?;
             return Ok(None);
         }
-        Ok(Some(self.finish(routing, None)))
-    }
-
-    fn pick_endpoint(&mut self, answer: &str) -> Result<Option<usize>, String> {
-        if answer.is_empty() || answer == "*" {
-            if self.filter.is_some() || answer == "*" { self.set_filter("")?; return Ok(None); }
-            return Err("Enter a model number, id, or text to filter".into());
+        // Paging, accepted on every step that shows the model list —
+        // including the deny step — so any page is reachable there too.
+        // Nothing here collides with a step's own vocabulary: a model id,
+        // a number, `none` and bare Enter are all left alone, and the
+        // work-preference step (numbers 1-3) is excluded.
+        if !(self.triage.is_some() && self.preference.is_none()) {
+            if let Some(page) = self.page_command(answer) { page?; return Ok(None); }
         }
-        self.pick_one(answer)
-    }
-
-    fn finish(&self, routing: &'static str, judge_model: Option<String>) -> OrchestratorAnswers {
-        OrchestratorAnswers {
-            model: self.orchestrator.flatten().map(|i| self.models[i].id.clone()),
-            pool: self.pool.clone().flatten(),
-            routing,
-            judge_model,
-            reconfigure: self.current.is_some(),
+        let stage = (self.orchestrator.is_some(), self.pool.is_some(), self.triage.is_some());
+        if self.orchestrator.is_none() {
+            self.orchestrator = if answer.is_empty() {
+                if self.current.model.is_none() { return Err("Choose an orchestrator model".into()); }
+                Some(None)
+            } else { self.pick_one(answer)?.map(Some) };
+        } else if self.pool.is_none() {
+            self.pool = match answer {
+                "" if self.current.pool.is_some() => Some(None),
+                "" | "none" => Some(Some(Vec::new())),
+                _ => self.pick_many(answer)?.map(Some),
+            };
+        } else if self.triage.is_none() {
+            self.triage = match answer {
+                "" => Some(None),
+                "none" => Some(Some(None)),
+                _ => self.pick_one(answer)?.map(|i| Some(Some(self.models[i].id.clone()))),
+            };
+        } else if self.preference.is_none() {
+            self.preference = Some(match answer.to_lowercase().as_str() {
+                "" => self.current.preference.unwrap_or(WorkPreference::Auto),
+                "1" | "high quality" | "high_quality" => WorkPreference::HighQuality,
+                "2" | "fast" => WorkPreference::Fast,
+                "3" | "auto" => WorkPreference::Auto,
+                _ => return Err("Choose 1 (High Quality), 2 (Fast), or 3 (Auto)".into()),
+            });
+            return Ok(None);
+        } else {
+            let disabled = match answer {
+                "" => None,
+                "none" => Some(Vec::new()),
+                _ => match self.pick_disabled(answer)? {
+                    Some(rules) => Some(rules),
+                    None => return Ok(None),
+                },
+            };
+            return Ok(Some(ProfileAnswers {
+                model: self.orchestrator.flatten().map(|i| self.models[i].id.clone()),
+                pool: self.pool.clone().flatten(),
+                triage_model: self.triage.clone().flatten(),
+                preference: self.preference.expect("preference was answered"),
+                disabled,
+            }));
         }
+        if self.filter.is_some() && (stage != (self.orchestrator.is_some(), self.pool.is_some(), self.triage.is_some()) || self.preference.is_some()) {
+            self.set_filter("")?;
+        }
+        Ok(None)
     }
 }
 
@@ -1596,196 +2087,52 @@ fn set_routing_key(table: &mut dyn toml_edit::TableLike, key: &str, mut value: t
     table.insert(key, value);
 }
 
-pub fn save_orchestrator_setup(home: &Path, path: &Path, a: &OrchestratorAnswers) -> Result<(), String> {
+pub(crate) fn save_profile_setup(home: &Path, path: &Path, a: &ProfileAnswers) -> Result<(), String> {
     use toml_edit::{value, Array};
-    edit_routing_profile(home, path, |cfg, doc| {
-        if !a.reconfigure && !needs_orchestrator_setup(cfg) { return Err("The profile already configures routing; use /orchestrator setup".into()); }
-        let write_mode = cfg.routing_mode().as_str() != a.routing || cfg.workers.is_none();
-        if a.model.is_some() || a.judge_model.is_some() || write_mode {
-            let orch = routing_table(doc, "orchestrator")?;
-            if let Some(model) = &a.model {
-                set_routing_key(orch, "model", value(model));
-                // Selecting a named endpoint opts out of legacy endpoint settings.
-                orch.remove("legacy_compat");
-            }
-            if write_mode { set_routing_key(orch, "routing", value(a.routing)); }
-            if let Some(judge) = &a.judge_model { set_routing_key(orch, "judge_model", value(judge)); }
+    edit_routing_profile(home, path, |_, doc| {
+        let orch = routing_table(doc, "orchestrator")?;
+        if let Some(model) = &a.model {
+            set_routing_key(orch, "model", value(model));
+            orch.remove("legacy_compat");
         }
-        // A dormant judge_model and any hand-written worker default stay intact.
-        let workers = routing_table(doc, "workers")?;
+        set_routing_key(orch, "preference", value(a.preference.as_str()));
+        orch.remove("routing");
+        match &a.triage_model {
+            Some(choice) => {
+                orch.remove("judge_model");
+                orch.remove("judger_model");
+                if let Some(model) = choice { set_routing_key(orch, "triage_model", value(model)); }
+                else { orch.remove("triage_model"); }
+            }
+            None => {
+                if let Some(old) = orch.remove("judge_model").or_else(|| orch.remove("judger_model")) {
+                    orch.insert("triage_model", old);
+                }
+            }
+        }
+        if let Some(disabled) = &a.disabled {
+            if disabled.is_empty() { doc.remove("disabled_models"); }
+            else {
+                let rules = disabled.iter().map(String::as_str).collect::<Array>();
+                // Top-level keys must precede tables in TOML.
+                let mut item = value(rules);
+                if let Some(old) = doc.get("disabled_models").and_then(toml_edit::Item::as_value) {
+                    if let Some(new) = item.as_value_mut() { *new.decor_mut() = old.decor().clone(); }
+                }
+                doc.insert("disabled_models", item);
+            }
+        }
         if let Some(pool) = &a.pool {
+            let workers = routing_table(doc, "workers")?;
             set_routing_key(workers, "pool", value(pool.iter().map(String::as_str).collect::<Array>()));
         }
         Ok(())
     })
 }
 
-/// Edit an exact TOML array entry, not the expansions of any wildcard.
-/// Return whether the add started a new explicit allowlist.
-pub(crate) fn edit_worker_pool(home: &Path, path: &Path, entry: &crate::account::ModelRef, add: bool, validate_add: impl FnOnce() -> Result<(), String>) -> Result<bool, String> {
-    edit_routing_profile(home, path, |cfg, doc| {
-        let old_pool = cfg.workers.as_ref().and_then(|w| w.pool.as_ref());
-        if add {
-            if old_pool.is_some_and(|pool| pool.contains(entry)) { return Err(format!("`{entry}` is already an exact pool entry")); }
-            validate_add()?;
-        } else if !old_pool.is_some_and(|pool| pool.contains(entry)) {
-            return Err(format!("`{entry}` is not an exact profile pool entry; use /orchestrator show"));
-        }
-        if cfg.workers.is_none() {
-            // The absence of [workers] means fixed routing, irrespective of the
-            // stored mode. Do not activate a dormant non-fixed mode as a side effect.
-            match cfg.orchestrator.as_ref().and_then(|o| o.routing) {
-                None => set_routing_key(routing_table(doc, "orchestrator")?, "routing", toml_edit::value("fixed")),
-                Some(crate::config::RoutingMode::Fixed) => {}
-                _ => return Err("Adding [workers] would activate a different routing mode; run /orchestrator setup first".into()),
-            }
-        }
-        let workers = routing_table(doc, "workers")?;
-        if workers.get("pool").is_none() { workers.insert("pool", toml_edit::value(toml_edit::Array::new())); }
-        let pool = workers.get_mut("pool").and_then(toml_edit::Item::as_array_mut).ok_or("[workers] pool must be an array")?;
-        let entry = entry.to_string();
-        if add {
-            pool.push(entry);
-        } else {
-            for i in (0..pool.len()).rev() {
-                if pool.get(i).and_then(toml_edit::Value::as_str) == Some(entry.as_str()) { pool.remove(i); }
-            }
-        }
-        Ok(old_pool.is_none())
-    })
-}
-
 #[cfg(test)]
-mod orchestrator_setup_tests {
+mod profile_setup_tests {
     use super::*;
-
-    #[test]
-    fn reconfigure_can_keep_values_cancel_and_enable_judge_outside_pool() {
-        use crate::config::{Config, RoutingMode};
-        let (home, _, _, _) = crate::worker_routing::tests::fixture();
-        let path = home.path().join("config.toml");
-        let original = r#"# profile comment
-[orchestrator]
-model = 'office/claude-opus-4-6'
-routing = 'fixed' # keep this comment
-thinking = 'high'
-legacy_compat = false
-[workers]
-# hand-written default
-default = 'office/claude-sonnet-4-5'
-pool = ['office/*']
-fallback = ['office/gpt-4.1']
-[workers.overrides]
-reviewer = 'office/claude-sonnet-4-5'
-[budget]
-max_tokens_per_run = 2000
-[verify]
-command = 'true'
-"#;
-        std::fs::write(&path, original).unwrap();
-        let configure = |routing, judge_model| sample().with_current(OrchestratorCurrent {
-            model: "office/session-only".into(), routing, judge_model, first_setup: false,
-        });
-        let mut flow = configure(RoutingMode::Fixed, None);
-        assert!(flow.prompt().contains("office/session-only"));
-        for input in ["", "", "3"] { assert!(flow.answer(input).unwrap().is_none()); }
-        assert!(flow.judge_step());
-        drop(flow); // Esc discards the staged answers.
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
-        assert!(!path.with_extension("toml.bak").exists());
-
-        let mut flow = configure(RoutingMode::Fixed, None);
-        for input in ["", ""] { assert!(flow.answer(input).unwrap().is_none()); }
-        let unchanged = flow.answer("").unwrap().unwrap();
-        save_orchestrator_setup(home.path(), &path, &unchanged).unwrap();
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
-        assert!(!path.with_extension("toml.bak").exists());
-
-        let mut flow = configure(RoutingMode::Fixed, None);
-        for input in ["", "", "judge", "qwen"] { assert!(flow.answer(input).unwrap().is_none()); }
-        let answers = flow.answer("1").unwrap().unwrap();
-        save_orchestrator_setup(home.path(), &path, &answers).unwrap();
-        let text = std::fs::read_to_string(&path).unwrap();
-        let cfg: Config = toml::from_str(&text).unwrap();
-        let before: Config = toml::from_str(original).unwrap();
-        assert_eq!(cfg.workers, before.workers);
-        assert_eq!(cfg.budget, before.budget);
-        assert_eq!(cfg.verify, before.verify);
-        assert_eq!(cfg.routing_mode(), RoutingMode::Judge);
-        let orch = cfg.orchestrator.unwrap();
-        assert_eq!(orch.judge_model.as_ref().unwrap().to_string(), "home/qwen3-max");
-        assert_eq!(orch.model, before.orchestrator.unwrap().model);
-        assert!(text.contains("# keep this comment") && text.contains("thinking = 'high'") && text.contains("legacy_compat = false"));
-        assert_eq!(std::fs::read_to_string(path.with_extension("toml.bak")).unwrap(), original);
-
-        let mut flow = configure(RoutingMode::Judge, Some("home/qwen3-max".into()));
-        for input in ["", "none", ""] { assert!(flow.answer(input).unwrap().is_none()); }
-        assert!(flow.prompt().contains("Enter keeps home/qwen3-max"));
-        let answers = flow.answer("").unwrap().unwrap();
-        assert_eq!(answers.routing, "judge");
-        assert!(answers.judge_model.is_none());
-        assert_eq!(answers.pool, Some(vec![]));
-    }
-
-    #[test]
-    fn pool_edits_are_exact_preserve_mode_and_refuse_invalid_writes() {
-        use crate::config::{Config, RoutingMode};
-        let home = tempfile::tempdir().unwrap();
-        let path = home.path().join("config.toml");
-        let original = "[orchestrator]\nrouting='judge'\njudge_model='office/judge'\n[workers]\npool=['office/*', 'office/gpt']\n";
-        std::fs::write(&path, original).unwrap();
-        let edit = |raw: &str, add| edit_worker_pool(home.path(), &path, &raw.parse().unwrap(), add, || Ok(()));
-        assert!(edit("office/other", false).unwrap_err().contains("exact"));
-        assert!(edit("office/gpt", true).unwrap_err().contains("already"));
-        assert!(edit_worker_pool(home.path(), &path, &"blocked/x".parse().unwrap(), true, || Err("excluded".into())).is_err());
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
-        assert!(!edit("office/gpt", false).unwrap());
-        assert!(!edit("home/*", true).unwrap());
-        let cfg: Config = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(cfg.routing_mode(), RoutingMode::Judge);
-        assert_eq!(cfg.workers.unwrap().pool.unwrap(), ["office/*".parse().unwrap(), "home/*".parse().unwrap()]);
-        assert_eq!(std::fs::read_to_string(path.with_extension("toml.bak")).unwrap(), original);
-
-        std::fs::write(&path, "[orchestrator]\nrouting='judge'\n").unwrap();
-        assert!(edit("home/*", true).unwrap_err().contains("different routing mode"));
-        std::fs::write(&path, "").unwrap();
-        assert!(edit("home/*", true).unwrap());
-        let cfg: Config = toml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
-        assert_eq!(cfg.routing_mode(), RoutingMode::Fixed);
-    }
-
-    #[test]
-    fn wizard_saves_only_active_profile_and_keeps_backup() {
-        let (home, store, _, _) = crate::worker_routing::tests::fixture();
-        let mut flow = OrchestratorSetup::new(crate::worker_routing::discovered(home.path(), &store));
-        assert!(flow.answer("0").is_err());
-        let n = |id| flow.number_of(id).unwrap().to_string();
-        let (alpha, beta) = (n("alpha/gpt-5.4"), n("beta/claude-sonnet-4-5"));
-        assert!(flow.answer(&alpha).unwrap().is_none());
-        assert!(flow.prompt().starts_with("Worker pool"));
-        assert!(flow.answer(&format!("{alpha},{beta},{beta}")).unwrap().is_none());
-        assert!(flow.prompt().starts_with("Routing"));
-        let answers = flow.answer("2").unwrap().unwrap();
-        assert_eq!(answers.pool.as_deref().unwrap(), ["beta/claude-sonnet-4-5"], "orchestrator model is implicit");
-        let path = crate::profile::config_path_in(home.path(), "work");
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let original = "# keep this comment\n[agent]\nmax_turns = 12\n[orchestrator]\nlegacy_compat = true\nmodel='alpha/gpt-5.4'\n";
-        std::fs::write(&path, original).unwrap();
-        save_orchestrator_setup(home.path(), &path, &answers).unwrap();
-        let text = std::fs::read_to_string(&path).unwrap();
-        let cfg: crate::config::Config = toml::from_str(&text).unwrap();
-        assert!(text.contains("# keep this comment") && !text.contains("legacy_compat"));
-        assert_eq!(cfg.agent.max_turns, Some(12));
-        assert_eq!(cfg.routing_mode(), crate::config::RoutingMode::Fixed);
-        assert!(!text.contains("default"), "{text}");
-        let workers = cfg.workers.clone().unwrap();
-        assert!(workers.default.is_none());
-        assert_eq!(workers.pool.unwrap().len(), 1);
-        assert!(!needs_orchestrator_setup(&cfg));
-        assert_eq!(std::fs::read_to_string(path.with_extension("toml.bak")).unwrap(), original);
-        assert!(!home.path().join("config.toml").exists());
-        assert!(save_orchestrator_setup(home.path(), &path, &answers).is_err());
-    }
 
     fn wm(id: &str, tier: Option<crate::models::Tier>) -> crate::worker_routing::WorkerModel {
         let (account, model) = id.split_once('/').unwrap();
@@ -1794,32 +2141,251 @@ command = 'true'
         crate::worker_routing::WorkerModel { id: id.into(), account: account.into(), model: model.into(), tags, context: None }
     }
 
-    fn sample() -> OrchestratorSetup {
+    fn sample() -> ProfileSetup {
         use crate::models::Tier;
-        OrchestratorSetup::new(vec![
+        ProfileSetup::new(vec![
             wm("office/zz-unknown", None),
-            wm("office/claude-opus-4-6-20260205", Some(Tier::Frontier)),
-            wm("office/claude-opus-4-6", Some(Tier::Frontier)),
+            wm("office/claude-opus-5-5-20261130", Some(Tier::Frontier)),
+            wm("office/claude-opus-5-5", None),
             wm("office/gpt-4.1-2025-04-14", Some(Tier::Mid)),
             wm("office/gpt-4.1", Some(Tier::Mid)),
             wm("office/claude-sonnet-4-5", Some(Tier::Mid)),
             wm("office/claude-haiku-4-5-20251001", Some(Tier::Small)),
             wm("home/qwen3-max", Some(Tier::Mid)),
-        ])
+        ], ProfileCurrent::default())
+    }
+
+    #[test]
+    fn profile_setup_labels_the_orchestrator_prompt() {
+        let mut flow = sample();
+        assert!(flow.prompt().starts_with("Orchestrator: "));
+        flow.current.model = Some("office/claude-opus-5-5".parse().unwrap());
+        let prompt = flow.prompt();
+        assert!(prompt.starts_with("Orchestrator: "));
+        assert!(prompt.ends_with("Enter keeps office/claude-opus-5-5"));
     }
 
     #[test]
     fn dated_snapshots_collapse_and_sort_groups_by_account() {
         let flow = sample();
         // Dated with alias hidden; dated without alias kept.
-        assert!(flow.number_of("office/claude-opus-4-6-20260205").is_none());
+        assert!(flow.number_of("office/claude-opus-5-5-20261130").is_none());
         assert!(flow.number_of("office/gpt-4.1-2025-04-14").is_none());
         assert!(flow.number_of("office/claude-haiku-4-5-20251001").is_some());
-        assert_eq!(flow.number_of("office/claude-opus-4-6"), Some(1));
+        assert_eq!(flow.number_of("office/claude-opus-5-5"), Some(1));
         assert!(flow.number_of("office/zz-unknown").unwrap() > flow.number_of("office/claude-haiku-4-5-20251001").unwrap());
         assert!(flow.number_of("home/qwen3-max").unwrap() > flow.number_of("office/zz-unknown").unwrap());
         let lines = flow.lines().join("\n");
         assert!(lines.contains("[office]") && lines.contains("[home]") && lines.contains("2 dated snapshots hidden"));
+    }
+
+    /// `n` models on one account, ids `acct/mNN` in catalogue order, so
+    /// view position N+1 is `acct/mNN` and paging arithmetic is obvious.
+    fn many(n: usize) -> ProfileSetup {
+        ProfileSetup::new(
+            (0..n).map(|i| wm(&format!("acct/m{i:02}"), None)).collect(),
+            ProfileCurrent::default(),
+        )
+    }
+
+    fn model_rows(lines: &[String]) -> Vec<String> {
+        lines
+            .iter()
+            .filter_map(|l| {
+                let (number, rest) = l.trim_start().split_once(". ")?;
+                number.parse::<usize>().ok()?;
+                rest.split(' ').next().map(ToString::to_string)
+            })
+            .collect()
+    }
+
+    /// The dump this replaced: opening `/profile` printed all 240-odd
+    /// discovered models. One page now, and the page is bounded even on
+    /// a tall terminal.
+    #[test]
+    fn large_catalogue_prints_one_bounded_page() {
+        let flow = many(60).with_layout(5, 0);
+        let lines = flow.lines();
+        // header + context + table header + account header + 5 rows + footer
+        assert!(lines.len() <= 10, "{lines:#?}");
+        let rows = model_rows(&lines);
+        assert_eq!(rows, ["acct/m00", "acct/m01", "acct/m02", "acct/m03", "acct/m04"]);
+        let text = lines.join("\n");
+        assert!(text.contains("page 1/12"), "{text}");
+        assert!(text.contains("showing 1-5"), "{text}");
+        assert!(text.contains("> next"), "paging keys are explained: {text}");
+        // A tall terminal is still capped: 240 models never print 60 rows.
+        let tall = many(240).with_layout(usize::MAX, 0);
+        assert!(tall.lines().len() <= MAX_PAGE_ROWS + 5, "{:#?}", tall.lines());
+    }
+
+    #[test]
+    fn pages_step_and_jump_with_clear_bounds() {
+        let mut flow = many(60).with_layout(5, 0);
+        assert!(flow.answer(">").unwrap().is_none());
+        assert!(flow.take_reprint());
+        let text = flow.lines().join("\n");
+        assert!(text.contains("page 2/12") && text.contains("showing 6-10"), "{text}");
+        assert_eq!(model_rows(&flow.lines())[0], "acct/m05");
+        flow.answer(":12").unwrap();
+        assert!(flow.lines().join("\n").contains("page 12/12"));
+        assert!(flow.answer(">").is_err(), "no page past the last");
+        flow.answer("<").unwrap();
+        assert!(flow.lines().join("\n").contains("page 11/12"));
+        flow.answer(":1").unwrap();
+        assert!(flow.answer("<").is_err(), "no page before the first");
+        for bad in [":0", ":13", ":-1"] {
+            assert!(flow.answer(bad).is_err(), "{bad}");
+        }
+    }
+
+    /// Numbers address the whole view, not the page: a number typed while
+    /// page 2 is on screen still means the same model it meant on page 1.
+    #[test]
+    fn numbers_and_ranges_span_the_whole_view() {
+        let mut flow = many(60).with_layout(5, 0);
+        flow.answer(":2").unwrap();
+        assert!(flow.lines().join("\n").contains("  6. acct/m05"));
+        assert!(flow.answer("6").unwrap().is_none(), "orchestrator = view #6");
+        assert!(flow.answer("6-7 acct/m09").unwrap().is_none());
+        assert!(flow.answer("8").unwrap().is_none());
+        flow.answer("").unwrap();
+        let a = flow.answer("").unwrap().unwrap();
+        assert_eq!(a.model.as_deref(), Some("acct/m05"));
+        assert_eq!(a.pool.as_deref().unwrap(), ["acct/m05", "acct/m06", "acct/m09"]);
+        assert_eq!(a.triage_model, Some(Some("acct/m07".into())));
+    }
+
+    /// The deny step shows the same bounded list, so it gets the same
+    /// navigation — `:` and `<`/`>` cannot be mistaken for a rule.
+    #[test]
+    fn deny_step_pages_and_still_accepts_rules() {
+        let mut flow = many(30).with_layout(4, 0);
+        flow.answer("1").unwrap();
+        flow.answer("1").unwrap();
+        flow.answer("").unwrap();
+        flow.answer("2").unwrap(); // preference = Fast
+        // Now on the deny step (the last one).
+        assert!(flow.answer(":2").unwrap().is_none());
+        assert!(flow.lines().join("\n").contains("page 2/8"), "deny step is paged");
+        let a = flow.answer("5-6 acct/m20").unwrap().unwrap();
+        assert_eq!(a.disabled.as_deref().unwrap(), ["acct/m04", "acct/m05", "acct/m20"]);
+        // A bare (account-less) model is still refused; `account/*` is a
+        // legitimate rule and still accepted.
+        assert!(flow.answer("bare-model other").is_err());
+        let a = flow.answer("acct/*").unwrap().unwrap();
+        assert_eq!(a.disabled.as_deref().unwrap(), ["acct/*"]);
+    }
+
+    /// Every model stays reachable: pages tile the view exactly, with a
+    /// short last page and no row printed twice.
+    #[test]
+    fn every_model_is_reachable_by_paging() {
+        let mut flow = many(53).with_layout(4, 0);
+        let pages = 53usize.div_ceil(4);
+        let mut seen: Vec<String> = Vec::new();
+        for page in 1..=pages {
+            flow.answer(&format!(":{page}")).unwrap();
+            let rows = model_rows(&flow.lines());
+            assert!(!rows.is_empty(), "page {page} is empty");
+            assert!(rows.len() <= 4, "page {page} exceeded its budget: {rows:?}");
+            seen.extend(rows);
+        }
+        assert_eq!(seen.len(), 53, "{seen:?}");
+        seen.sort();
+        seen.dedup();
+        assert_eq!(seen.len(), 53);
+        assert_eq!(seen[0], "acct/m00");
+        assert_eq!(seen[52], "acct/m52");
+    }
+
+    #[test]
+    fn filter_prints_one_page_and_star_returns_to_one_page() {
+        let mut flow = many(60).with_layout(5, 0);
+        assert!(flow.answer("m5").unwrap().is_none(), "text narrows the list");
+        let text = flow.lines().join("\n");
+        assert!(text.contains("10 of 60 models match"), "{text}");
+        assert!(text.contains("page 1/2"), "{text}");
+        assert_eq!(flow.number_of("acct/m50"), Some(1));
+        assert_eq!(model_rows(&flow.lines()).len(), 5);
+        assert!(flow.answer("*").unwrap().is_none());
+        let lines = flow.lines();
+        assert!(lines.iter().any(|l| l.contains("60 models")), "{lines:#?}");
+        assert_eq!(model_rows(&lines).len(), 5, "`*` prints a page, not 60 rows");
+    }
+
+    /// Opening on page one of a 240-model catalogue buries the current
+    /// choice 12 pages away; start where it is instead.
+    #[test]
+    fn opens_on_the_page_holding_the_current_choice() {
+        let current = ProfileCurrent {
+            model: Some("acct/m47".into()),
+            pool: Some(vec!["acct/m05".into()]),
+            ..Default::default()
+        };
+        let models = (0..60).map(|i| wm(&format!("acct/m{i:02}"), None)).collect();
+        let flow = ProfileSetup::new(models, current).with_layout(5, 0);
+        let text = flow.lines().join("\n");
+        assert!(text.contains("page 10/12"), "{text}");
+        assert!(text.contains("current orchestrator: acct/m47"), "{text}");
+        assert!(text.contains("  48. acct/m47 · current | "), "{text}");
+        assert!(text.contains("current"), "the row is marked: {text}");
+        // `*` after a search comes back to that page, not to page one.
+        let mut flow = flow;
+        flow.answer("m1").unwrap();
+        flow.answer("*").unwrap();
+        assert!(flow.lines().join("\n").contains("page 10/12"));
+    }
+
+    #[test]
+    fn short_and_narrow_terminals_still_get_a_usable_page() {
+        for (width, height) in [(40u16, 12u16), (20, 8), (200, 60)] {
+            let (rows, clip) = crate::mode::tui::profile_setup_layout_for(width, height);
+            assert!((4..=12).contains(&rows), "{width}x{height} -> {rows} rows");
+            assert!(clip >= 20);
+        }
+        let flow = many(20).with_layout(4, 40);
+        for line in flow.lines() {
+            assert!(
+                crate::mode::agents_strip::display_width(&line) <= 40,
+                "row overflows 40 cols: {line}"
+            );
+        }
+        // A clipped page still carries the account-qualified id and number.
+        assert!(flow.lines().iter().any(|l| l.starts_with("    1. acct/m00")));
+    }
+
+    #[test]
+    fn rows_mark_current_worker_and_disabled_choices_across_accounts() {
+        use crate::models::Tier;
+        let current = ProfileCurrent {
+            model: Some("office/claude-sonnet-4-5".into()),
+            pool: Some(vec!["home/qwen3-max".into()]),
+            disabled: vec!["home/*".into()],
+            ..Default::default()
+        };
+        let flow = ProfileSetup::new(
+            vec![
+                wm("office/claude-sonnet-4-5", Some(Tier::Mid)),
+                wm("home/qwen3-max", Some(Tier::Mid)),
+            ],
+            current,
+        );
+        let text = flow.lines().join("\n");
+        assert!(text.contains("[office] 1 models") && text.contains("[home] 1 models"), "{text}");
+        assert!(text.contains(" 1. office/claude-sonnet-4-5"), "{text}");
+        assert!(text.contains("· current"), "{text}");
+        assert!(text.contains("· worker, disabled"), "home/* marks its rows: {text}");
+        // Walk to the deny step: the context line names today's rules and
+        // the marked rows still show which ones apply.
+        let mut flow = flow;
+        flow.answer("1").unwrap();
+        flow.answer("").unwrap();
+        flow.answer("").unwrap();
+        flow.answer("").unwrap();
+        let text = flow.lines().join("\n");
+        assert!(text.contains("current disabled: home/*"), "{text}");
+        assert!(text.contains("home/qwen3-max · worker, disabled | "), "{text}");
     }
 
     #[test]
@@ -1833,62 +2399,62 @@ command = 'true'
         assert!(flow.answer("1").unwrap().is_none());
         // Pool: ranges, numbers and ids (hidden dated id by full id); filter resets per step.
         assert!(flow.answer("1-3,5 office/gpt-4.1-2025-04-14").unwrap().is_none());
-        let a = flow.answer("").unwrap().unwrap();
-        assert_eq!(a.model.as_deref().unwrap(), "office/claude-sonnet-4-5");
-        assert_eq!(a.routing, "orchestrator");
-        // 1-3 includes the orchestrator itself (#3), which is implicit.
-        assert_eq!(a.pool.as_deref().unwrap().len(), 4, "{:?}", a.pool);
-        assert!(!a.pool.as_ref().unwrap().contains(a.model.as_ref().unwrap()));
-        assert!(a.pool.as_ref().unwrap().contains(&"office/gpt-4.1-2025-04-14".to_string()));
+        assert!(flow.answer("home/qwen3-max").unwrap().is_none());
+        assert!(flow.answer("2").unwrap().is_none());
+        // Deny rules can be typed even when absent from today's discovery.
+        let a = flow.answer("1 home/* gone/org/model").unwrap().unwrap();
+        assert_eq!(a.disabled.as_deref().unwrap(), ["gone/org/model", "home/*", "office/claude-opus-5-5"]);
+        assert_eq!(a.model.as_deref(), Some("office/claude-sonnet-4-5"));
+        assert_eq!(a.preference, WorkPreference::Fast);
+        assert_eq!(a.triage_model, Some(Some("home/qwen3-max".into())));
+        assert_eq!(a.pool.as_deref().unwrap().len(), 5);
+        assert!(a.pool.as_ref().unwrap().contains(a.model.as_ref().unwrap()));
     }
 
     #[test]
-    fn pool_input_validation() {
+    fn rejects_invalid_numbers_and_never_adds_wildcards() {
         let mut flow = sample();
         flow.answer("1").unwrap();
-        assert!(flow.answer("1-99").is_err());
-        assert!(flow.answer("3-1").is_err());
-        assert!(flow.answer("1, nope").is_err());
-        assert!(flow.answer("qwen").unwrap().is_none());
-        assert!(flow.take_reprint());
-        // Numbers refer to the filtered view; exact ids work regardless.
-        assert!(flow.answer("1, office/claude-sonnet-4-5").unwrap().is_none());
-        assert!(flow.answer("4").is_err(), "routing accepts only 1, 2 or 3");
-        let a = flow.answer("2").unwrap().unwrap();
-        assert_eq!(a.model.as_deref().unwrap(), "office/claude-opus-4-6");
-        assert_eq!(a.pool.as_deref().unwrap(), ["office/claude-sonnet-4-5", "home/qwen3-max"]);
-        assert_eq!(a.routing, "fixed");
-    }
-
-    #[test]
-    fn enter_on_pool_means_orchestrator_only_and_skips_routing() {
-        for input in ["", "1"] {
-            let mut flow = sample();
-            assert!(flow.answer("1").unwrap().is_none());
-            // Enter, or picking only the orchestrator model itself, finishes at once.
-            let a = flow.answer(input).unwrap().expect("routing question skipped");
-            assert_eq!(a.model.as_deref().unwrap(), "office/claude-opus-4-6");
-            assert!(a.pool.as_deref().unwrap().is_empty());
-            assert_eq!(a.routing, "orchestrator");
+        for invalid in ["1-99", "3-1", "1, nope", "office/*"] {
+            assert!(flow.answer(invalid).is_err(), "{invalid}");
         }
-        let mut flow = sample();
-        flow.answer("1").unwrap();
-        assert!(!flow.prompt().contains("default model"));
+        flow.answer("").unwrap();
+        flow.answer("").unwrap();
+        flow.answer("").unwrap();
+        assert!(flow.answer("bare-model other").is_err());
+        let a = flow.answer("").unwrap().unwrap();
+        assert_eq!(a.disabled, None);
+        assert_eq!(a.pool, Some(vec![]));
+        assert_eq!(a.triage_model, None);
+        assert_eq!(a.preference, WorkPreference::Auto);
     }
 
     #[test]
-    fn empty_pool_saves_without_default_and_stays_configured() {
-        let (home, _, _, _) = crate::worker_routing::tests::fixture();
-        let path = crate::profile::config_path_in(home.path(), "work");
-        let answers = OrchestratorAnswers { model: Some("alpha/gpt-5.4".into()), pool: Some(vec![]), routing: "orchestrator", judge_model: None, reconfigure: false };
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        save_orchestrator_setup(home.path(), &path, &answers).unwrap();
-        let text = std::fs::read_to_string(&path).unwrap();
-        assert!(!text.contains("default"), "{text}");
-        let cfg: crate::config::Config = toml::from_str(&text).unwrap();
-        let w = cfg.workers.as_ref().unwrap();
-        assert_eq!((w.default.as_ref(), w.pool.as_deref().map(<[_]>::len)), (None, Some(0)));
-        assert!(!needs_orchestrator_setup(&cfg));
-        assert_eq!(cfg.routing_mode(), crate::config::RoutingMode::Orchestrator);
+    fn saves_only_target_profile_and_migrates_legacy_triage() {
+        let home = tempfile::tempdir().unwrap();
+        let original = "# keep me\n[orchestrator]\nmodel='office/old'\nrouting='judge'\njudge_model='home/qwen3-max'\n[workers]\npool=['office/*']\nauto_worktree=true\n";
+        let active = home.path().join("config.toml");
+        std::fs::write(&active, original).unwrap();
+        let work = crate::profile::create_in(home.path(), "work", Some(&active)).unwrap();
+        let a = ProfileAnswers { model: Some("office/new".into()), pool: Some(vec![]), triage_model: None, preference: WorkPreference::HighQuality, disabled: Some(vec!["home/*".into(), "office/org/model".into()]) };
+        save_profile_setup(home.path(), &work, &a).unwrap();
+        let updated = std::fs::read_to_string(&work).unwrap();
+        let cfg: crate::config::Config = toml::from_str(&updated).unwrap();
+        assert_eq!(cfg.named_model().unwrap().to_string(), "office/new");
+        assert_eq!(cfg.work_preference(), Some(WorkPreference::HighQuality));
+        assert_eq!(cfg.orchestrator.unwrap().triage_model.unwrap().to_string(), "home/qwen3-max");
+        assert_eq!(cfg.workers.unwrap().auto_worktree, Some(true));
+        assert!(updated.contains("# keep me") && !updated.contains("judge"));
+        assert!(updated.find("disabled_models").unwrap() < updated.find("[orchestrator]").unwrap());
+        let main: crate::config::Config = toml::from_str(&std::fs::read_to_string(&active).unwrap()).unwrap();
+        assert!(main.disabled_models.is_empty(), "rules are per profile");
+        assert_eq!(std::fs::read_to_string(&active).unwrap(), original);
+        assert_eq!(std::fs::read_to_string(work.with_extension("toml.bak")).unwrap(), original);
+        save_profile_setup(home.path(), &work, &ProfileAnswers { triage_model: Some(None), disabled: None, ..a }).unwrap();
+        let kept = std::fs::read_to_string(&work).unwrap();
+        assert!(!kept.contains("triage_model") && kept.contains("office/org/model"));
+        save_profile_setup(home.path(), &work, &ProfileAnswers { model: None, pool: None, triage_model: None,
+            preference: WorkPreference::Auto, disabled: Some(vec![]) }).unwrap();
+        assert!(!std::fs::read_to_string(&work).unwrap().contains("disabled_models"));
     }
 }

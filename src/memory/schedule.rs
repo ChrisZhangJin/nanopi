@@ -471,6 +471,7 @@ async fn run(store: &Store) -> Result<String> {
     }
     crate::profile::set_current(&s.profile);
     let provider = crate::provider::build_pinned(kind, &ep, vendor)?;
+    let provider = crate::provider::latency::wrap(provider, Some(home(store)?), &ep.account_id, &ep.model);
     match dream::run(
         provider,
         ep.base_url,

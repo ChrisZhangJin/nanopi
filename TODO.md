@@ -340,3 +340,40 @@ Streamable HTTP server is never routed through the legacy path.
   significant size cost on a 1.8 MB binary. Start with a static `Authorization`
   header only.
 - **`notifications/tools/list_changed`** — re-list on the next turn boundary.
+
+## Multi-model orchestrator — implementation backlog
+
+Keep the main model fixed per profile/manual selection, reuse the worker model
+list and existing routing, and keep delegation one level deep.
+
+- [ ] **O1 — Explain worker routing.** In `/agents show`, report the policy,
+  eligible candidate count, selected account/model, and reason. For Fast show
+  measured completion latency and sample count when known; for Auto distinguish
+  a Triage recommendation from a skipped call, timeout, or fallback. Persist
+  only bounded diagnostics, not briefs, raw provider errors, or credentials.
+- [ ] **O2 — Per-worker cache metrics.** Persist provider-reported cache samples
+  and show input cache-hit ratio and read tokens in `/agents show`. Distinguish
+  a reported 0% from missing data and keep model fallback attempts separate.
+  Live per-turn metrics are a follow-up if needed.
+- [ ] **O3 — More useful command previews.** In the live strip, show safe,
+  recognizable summaries such as `cargo test`, not raw shell arguments. Make
+  more space for an explicitly expanded worker preview. Consider an opt-in
+  marquee only for the focused worker, not for all rows by default.
+- [ ] **O4 — Avoid duplicated full tests in Fast mode.** Allow distinct cheap
+  pre-merge and full post-integration checks while preserving the legacy
+  `[verify].command` behavior. Ask workers to run only brief-specific checks;
+  verify once on the integrated tree after the batch, and distinguish failed
+  validation from changes that were never merged.
+- [ ] **O5 — Strict isolation for parallel writes.** In Git, isolate independent
+  parallel write tasks with worktrees when requested by policy; never silently
+  run them in the parent tree if creation fails. Keep small edits and related
+  writes serial when cheaper. Do not force delegation for read-only work.
+- [ ] **O6 — Safe resumption and retry.** Resume only with the original allowed
+  account/model, confirmed tool grants, original required worktree and current
+  remaining soft budget. Do not restore MCP grants from disk. Do not replay
+  after potentially side-effecting tools; respect explicit model locks and
+  only configured fallbacks for pinned roles. Explain blocks in existing UI.
+- [ ] **O7 — Measure Fast end to end.** Separate queue, execution, merge, and
+  verification time. Use those measurements before changing model ranking or
+  reducing self-check turns for low-risk work. Keep existing concurrency,
+  timeout, and cancellation semantics unless measurements justify a change.

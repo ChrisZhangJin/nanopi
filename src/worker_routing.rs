@@ -5,7 +5,7 @@ use std::{collections::BTreeMap, path::Path};
 
 use crate::{
     account::{AccountStore, ModelRef, ResolvedEndpoint},
-    config::{Config, RoutingMode, WorkersSection},
+    config::{Config, RoutingMode, WorkPreference, WorkersSection},
     discovery,
     models::{Tags, Tier},
 };
@@ -25,17 +25,19 @@ pub struct WorkerRouting {
     policy: WorkersSection,
     default_account: String,
     pub mode: RoutingMode,
+    pub preference: Option<WorkPreference>,
+    pub(crate) home: std::path::PathBuf,
     pub models: Vec<WorkerModel>,
     pub default_id: String,
     /// The current endpoint's model when there is no explicit worker default.
     /// Projects can narrow the pool of alternatives, not disable inheritance.
     implicit_default: Option<(String, String)>,
-    /// `[orchestrator] judge_model` (M6, `routing = "judge"` only).
-    pub judge_model: Option<ModelRef>,
-    /// Test hook: answer judge calls with this provider instead of
-    /// resolving `judge_model` against the account store.
-    pub(crate) judge_provider: Option<std::sync::Arc<dyn crate::agent::loop_::Provider>>,
-    pub(crate) judge_timeout: std::time::Duration,
+    /// `[orchestrator] triage_model` (M6, `routing = "triage"` only).
+    pub triage_model: Option<ModelRef>,
+    /// Test hook: answer triage calls with this provider instead of
+    /// resolving `triage_model` against the account store.
+    pub(crate) triage_provider: Option<std::sync::Arc<dyn crate::agent::loop_::Provider>>,
+    pub(crate) triage_timeout: std::time::Duration,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -91,28 +93,42 @@ impl WorkerRouting {
         cfg: &Config,
         parent: &ResolvedEndpoint,
     ) -> Option<Self> {
-        let policy = cfg.workers.clone()?;
+        let preference = cfg.work_preference();
+        let mut policy = match preference {
+            Some(_) => cfg.workers.clone().unwrap_or_default(),
+            None => cfg.workers.clone()?,
+        };
+        // Unlike legacy pools, a preference never implicitly opts models in.
+        if preference.is_some() {
+            policy.pool.get_or_insert_with(Vec::new);
+        }
         let default_account = cfg
             .named_model()
             .and_then(ModelRef::account)
             .unwrap_or(&parent.account_id)
             .to_owned();
         let mode = cfg.routing_mode();
-        let default_id = policy.default.as_ref().map_or_else(
+        let inherited = if preference.is_some() {
+            policy.pool.as_ref().is_some_and(Vec::is_empty)
+        } else {
+            policy.default.is_none()
+        };
+        let mut default_id = policy.default.as_ref().filter(|_| !inherited).map_or_else(
             || model_label(&parent.account_id, &parent.model),
             |m| model_label(m.account_or(&default_account), m.model()),
         );
         let mut models = BTreeMap::new();
-        let implicit_default = policy.default.is_none().then(|| (parent.account_id.clone(), parent.model.clone()));
-        let mut insert = |m: WorkerModel| {
+        let implicit_default = inherited.then(|| (parent.account_id.clone(), parent.model.clone()));
+        let mut insert = |mut m: WorkerModel| {
             if implicit_default.as_ref().is_some_and(|(a, model)| *a == m.account && *model == m.model)
                 || policy.allows_model(&m.account, &m.model, &default_account)
             {
+                apply_tier(&mut m, Some(&policy));
                 models.entry(m.id.clone()).or_insert(m);
             }
         };
         for m in discovered(home, &store) {
-            if m.tags != Tags::EMPTY {
+            if m.tags != Tags::EMPTY || (preference.is_some() && policy.pool.iter().flatten().any(|r| !r.is_wildcard() && r.matches(&m.account, &m.model, &default_account))) {
                 insert(m);
             }
         }
@@ -142,17 +158,22 @@ impl WorkerRouting {
         if default_id == model_label(&parent.account_id, &parent.model) {
             insert(catalogue_model(&parent.account_id, &parent.model));
         }
+        if preference.is_some() && !models.contains_key(&default_id) {
+            if let Some(first) = models.keys().next() { default_id = first.clone(); }
+        }
         Some(Self {
             store,
             policy,
             default_account,
             mode,
+            preference,
+            home: home.into(),
             models: models.into_values().collect(),
             default_id,
             implicit_default,
-            judge_model: cfg.orchestrator.as_ref().and_then(|o| o.judge_model.clone()).filter(|m| !m.is_wildcard()),
-            judge_provider: None,
-            judge_timeout: crate::router::JUDGE_TIMEOUT,
+            triage_model: cfg.orchestrator.as_ref().and_then(|o| o.triage_model.clone()),
+            triage_provider: None,
+            triage_timeout: crate::router::TRIAGE_TIMEOUT,
         })
     }
 
@@ -196,11 +217,20 @@ impl WorkerRouting {
         reason: Option<&str>,
         additional: Option<&WorkersSection>,
     ) -> Result<(&WorkerModel, RouteRecord), String> {
+        if matches!(self.preference, Some(WorkPreference::Fast | WorkPreference::HighQuality))
+            && !self.pinned(name, role, file)
+        {
+            let (source, why) = self.preference_route();
+            return self.ranked(additional).first().map(|m| (*m, RouteRecord {
+                account: Some(m.account.clone()), model: Some(m.model.clone()),
+                source: Some(source.into()), reason: Some(why.into()),
+            })).ok_or_else(|| "No worker models in the active profile/project pool".into());
+        }
         self.select_from(name, role, file, choice, reason, "orchestrator", additional)
     }
 
     /// Whether a configured override or the agent file decides the model,
-    /// so neither the orchestrator nor a judge gets a say.
+    /// so neither the orchestrator nor a triage gets a say.
     pub(crate) fn pinned(&self, name: &str, role: Option<&str>, file: Option<&str>) -> bool {
         file.is_some()
             || self.policy.overrides.as_ref().is_some_and(|m| {
@@ -208,14 +238,17 @@ impl WorkerRouting {
             })
     }
 
-    /// The judge's account and model, resolved like any worker endpoint.
+    /// The triage's account and model, resolved like any worker endpoint.
     /// Never part of the worker pool: it only answers a routing question.
-    pub(crate) fn judge_endpoint(
+    pub(crate) fn triage_endpoint(
         &self,
         parent: &ResolvedEndpoint,
         env: impl Fn(&str) -> Option<String>,
     ) -> Result<ResolvedEndpoint, String> {
-        let r = self.judge_model.as_ref().ok_or("no [orchestrator] judge_model configured")?;
+        let Some(r) = self.triage_model.as_ref() else {
+            return Ok(parent.clone());
+        };
+        if r.is_wildcard() { return Err("Triage requires an exact model".into()); }
         let account = r.account_or(&self.default_account);
         // A legacy (implicit) account has no store entry: reuse the
         // parent's connection, as worker routing does.
@@ -226,7 +259,7 @@ impl WorkerRouting {
     }
 
     /// [`select`](Self::select) with the label recorded for an explicit
-    /// choice (`orchestrator` or `judge`).
+    /// choice (`orchestrator` or `triage`).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn select_from(
         &self,
@@ -247,7 +280,7 @@ impl WorkerRouting {
             (m.to_string(), "override")
         } else if let Some(m) = file {
             (m.to_owned(), "agent_file")
-        } else if let Some(m) = choice.filter(|_| self.mode != RoutingMode::Fixed) {
+        } else if let Some(m) = choice.filter(|_| self.preference.is_some() || self.mode != RoutingMode::Fixed) {
             (m.to_owned(), chooser)
         } else {
             (self.default_id.clone(), "default")
@@ -295,8 +328,43 @@ impl WorkerRouting {
         ))
     }
 
+    pub(crate) fn preference_route(&self) -> (&'static str, &'static str) {
+        match self.preference {
+            Some(WorkPreference::HighQuality) => ("high_quality", "High Quality: curated Frontier models first"),
+            Some(WorkPreference::Fast) => ("fast", "Fast: measured completion latency first"),
+            _ => ("default", "Profile worker roster"),
+        }
+    }
+
+    /// Profile preference order within the effective roster. Fast uses a
+    /// single snapshot per dispatch; measured models beat unknowns, with
+    /// exact qualified IDs breaking ties (and defining cold-start order).
+    pub(crate) fn ranked(&self, additional: Option<&WorkersSection>) -> Vec<&WorkerModel> {
+        let mut candidates: Vec<_> = self.models.iter().filter(|m| self.allows(m, additional)).collect();
+        match self.preference {
+            Some(WorkPreference::Fast) => {
+                let stats = self.latency();
+                let latency = |m: &WorkerModel| stats.get(&m.id).and_then(|s| s.mean_complete_us()).unwrap_or(f64::INFINITY);
+                candidates.sort_by(|a, b| latency(a).total_cmp(&latency(b)).then_with(|| a.id.cmp(&b.id)));
+            }
+            Some(WorkPreference::HighQuality) => {
+                candidates.sort_by_key(|m| (!crate::models::is_frontier(&m.model), m.id.as_str()));
+            }
+            _ => candidates.sort_by_key(|m| (m.id != self.default_id, m.id.as_str())),
+        }
+        candidates
+    }
+
     pub(crate) fn metadata(&self, account: &str, model: &str) -> Option<&WorkerModel> {
         self.models.iter().find(|m| m.account == account && m.model == model)
+    }
+
+    pub(crate) fn latency(&self) -> BTreeMap<String, crate::provider::latency::Stats> {
+        crate::provider::latency::snapshot(&self.home)
+    }
+
+    pub(crate) fn may_fallback(&self, primary: &WorkerModel, next: &WorkerModel) -> bool {
+        self.policy.fallback_cross_account() || primary.account == next.account
     }
 
     pub(crate) fn fallbacks<'a>(
@@ -307,7 +375,7 @@ impl WorkerRouting {
         self.policy.fallback.iter().flatten().filter(|r| !r.is_wildcard())
             .filter_map(|r| self.metadata(r.account_or(&self.default_account), r.model()))
             .filter(|m| self.allows(m, additional)
-                && (self.policy.fallback_cross_account() || m.account == primary.account))
+                && self.may_fallback(primary, m))
             .collect()
     }
 
@@ -361,7 +429,13 @@ impl WorkerRouting {
     }
 }
 
-fn catalogue_model(account: &str, model: &str) -> WorkerModel {
+pub(crate) fn apply_tier(m: &mut WorkerModel, workers: Option<&WorkersSection>) {
+    if let Some(tier) = workers.and_then(|w| w.tiers.as_ref()).and_then(|t| t.get(&m.id)) {
+        m.tags.tier = Some(*tier);
+    }
+}
+
+pub(crate) fn catalogue_model(account: &str, model: &str) -> WorkerModel {
     WorkerModel {
         id: model_label(account, model),
         account: account.into(),
@@ -372,11 +446,12 @@ fn catalogue_model(account: &str, model: &str) -> WorkerModel {
 }
 
 pub fn describe(m: &WorkerModel) -> String {
-    let tier = match m.tags.tier {
-        Some(Tier::Small) => "small",
-        Some(Tier::Mid) => "mid",
-        Some(Tier::Frontier) => "frontier",
-        None => "–",
+    let tier = if crate::models::is_frontier(&m.model) { "frontier" } else {
+        match m.tags.tier {
+            Some(Tier::Small) => "small",
+            Some(Tier::Mid) => "mid",
+            _ => "non-frontier",
+        }
     };
     let score = |v: Option<u8>| v.map_or("–".into(), |v| v.to_string());
     let short = m.context.map_or("–".into(), |n| {
@@ -603,17 +678,17 @@ verifier = 'beta/claude-sonnet-4-5'
     }
 
     #[test]
-    fn judge_endpoint_resolves_named_account_and_ignores_wildcards() {
+    fn triage_endpoint_resolves_named_account_and_ignores_wildcards() {
         let (home, store, mut cfg, ep) = fixture();
-        cfg.orchestrator.as_mut().unwrap().judge_model = Some("beta/org/router".parse().unwrap());
+        cfg.orchestrator.as_mut().unwrap().triage_model = Some("beta/org/router".parse().unwrap());
         let r = WorkerRouting::new(home.path(), store.clone(), &cfg, &ep).unwrap();
-        let judge = r.judge_endpoint(&ep, key).unwrap();
-        assert_eq!((judge.account_id.as_str(), judge.model.as_str(), judge.api_key.as_str()), ("beta", "org/router", "fixture-beta"));
-        // The judge only advises; it is never added to the worker pool.
+        let triage = r.triage_endpoint(&ep, key).unwrap();
+        assert_eq!((triage.account_id.as_str(), triage.model.as_str(), triage.api_key.as_str()), ("beta", "org/router", "fixture-beta"));
+        // The triage only advises; it is never added to the worker pool.
         assert!(!r.ids().contains(&"beta/org/router"));
-        cfg.orchestrator.as_mut().unwrap().judge_model = Some("beta/*".parse().unwrap());
+        cfg.orchestrator.as_mut().unwrap().triage_model = Some("beta/*".parse().unwrap());
         let r = WorkerRouting::new(home.path(), store, &cfg, &ep).unwrap();
-        assert!(r.judge_endpoint(&ep, key).is_err());
+        assert!(r.triage_endpoint(&ep, key).is_err());
     }
 
     #[test]

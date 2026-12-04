@@ -79,6 +79,7 @@ pub(crate) struct AccountStatus {
     pub models: String,
     pub discovery: String,
     pub discovery_failed: bool,
+    pub health: Vec<String>,
 }
 
 pub(crate) fn account_statuses(home: &Path, store: &AccountStore, id: Option<&str>, active: Option<&str>) -> Result<Vec<AccountStatus>, String> {
@@ -111,6 +112,7 @@ pub(crate) fn account_statuses(home: &Path, store: &AccountStore, id: Option<&st
             vendor: match adapter.id() { "fallback" => "Generic gateway (fallback adapter)", id => id },
             credentials: credential_source(account), models: format!("{chat} chat / {} total", list.models.len()),
             discovery: discovered, discovery_failed: list.diagnostic.is_some(),
+            health: crate::provider::health::snapshot(home).account_lines(id),
         }
     }).collect())
 }
@@ -128,7 +130,8 @@ pub fn account_show_lines(home: &Path, store: &AccountStore, id: &str) -> Result
             format!("  Discovery:   {}", status.discovery),
         ]);
         if status.discovery_failed { out.push("  Last discovery attempt failed.".into()); }
-        out.push("  Offline snapshot; not a live health check.".into());
+        out.extend(status.health.iter().map(|h| format!("  Health:      {h}")));
+        out.push("  Discovery is an offline snapshot; health is from recent real requests.".into());
     }
     Ok(out)
 }
@@ -168,12 +171,7 @@ pub fn model_lines(
                 .context_window(model)
                 .map(crate::models::fmt_tokens)
                 .unwrap_or_else(|| "?".into());
-            let tier = match metadata.tier {
-                Some(crate::models::Tier::Small) => "small",
-                Some(crate::models::Tier::Mid) => "mid",
-                Some(crate::models::Tier::Frontier) => "frontier",
-                None => "unlabelled",
-            };
+            let tier = crate::models::tier_label(&model.id);
             let cost = metadata
                 .cost
                 .map(|v| v.to_string())

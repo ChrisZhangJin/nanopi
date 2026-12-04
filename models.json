@@ -1,0 +1,18 @@
+{
+  "_comment": "Direct-vendor public references in USD per million uncached input and output tokens; not account or gateway rates. Exact provider model IDs only. Update from the cited vendor pages; announcements provide launch references, not current quotes.",
+  "prices": {
+    "claude-haiku-4-5": {"input": 1, "output": 5, "source": "https://www.anthropic.com/news/claude-haiku-4-5", "verified_on": "2026-12-03", "basis": "launch reference"},
+    "claude-opus-4-6": {"input": 5, "output": 25, "source": "https://www.anthropic.com/news/claude-opus-4-6", "verified_on": "2026-12-03", "basis": "launch reference, base context tier"},
+    "claude-sonnet-4-6": {"input": 3, "output": 15, "source": "https://www.anthropic.com/news/claude-sonnet-4-6", "verified_on": "2026-12-03", "basis": "launch reference, base context tier"},
+    "gpt-5.2": {"input": 1.75, "output": 14, "source": "https://openai.com/index/introducing-gpt-5-4/", "verified_on": "2026-12-03", "basis": "standard at GPT-5.4 launch"},
+    "gpt-5.2-pro": {"input": 21, "output": 168, "source": "https://openai.com/index/introducing-gpt-5-4/", "verified_on": "2026-12-03", "basis": "standard at GPT-5.4 launch"},
+    "gpt-5.4": {"input": 2.5, "output": 15, "source": "https://openai.com/index/introducing-gpt-5-4/", "verified_on": "2026-12-03", "basis": "launch reference, standard"},
+    "gpt-5.4-pro": {"input": 30, "output": 180, "source": "https://openai.com/index/introducing-gpt-5-4/", "verified_on": "2026-12-03", "basis": "launch reference, standard"},
+    "gpt-5.4-mini": {"input": 0.75, "output": 4.5, "source": "https://openai.com/index/introducing-gpt-5-4-mini-and-nano/", "verified_on": "2026-12-03", "basis": "launch reference, standard"},
+    "gpt-5.4-nano": {"input": 0.20, "output": 1.25, "source": "https://openai.com/index/introducing-gpt-5-4-mini-and-nano/", "verified_on": "2026-12-03", "basis": "launch reference, standard"},
+    "deepseek-flash": {"input": 0.30, "output": 1.20, "source": "https://api-docs.deepseek.com/quick_start/pricing/", "verified_on": "2026-12-03", "basis": "peak rate"},
+    "deepseek-v4-pro": {"input": 1.32, "output": 3.96, "source": "https://api-docs.deepseek.com/quick_start/pricing/", "verified_on": "2026-12-03", "basis": "peak rate"},
+    "MiniMax-M3.1-Flash": {"input": 0.15, "output": 0.60, "source": "https://platform.minimax.io/docs/pricing/overview", "verified_on": "2026-12-03", "basis": "standard"},
+    "MiniMax-M3": {"input": 0.30, "output": 1.20, "source": "https://platform.minimax.io/docs/pricing/overview", "verified_on": "2026-12-03", "basis": "standard, up to 512k input, published permanent rate"}
+  }
+}

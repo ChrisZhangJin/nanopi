@@ -1683,7 +1683,7 @@ mod tests {
 
     fn entry_for(dir: &Path, state: AgentState, started: Instant, finished: Option<Instant>) -> AgentEntry {
         AgentEntry { route: Default::default(),
-            id: "a1".into(), pid: None, state, started, finished, dir: dir.to_path_buf() }
+            id: "a1".into(), pid: None, transcript_start: None, state, started, finished, dir: dir.to_path_buf() }
     }
 
     #[test]

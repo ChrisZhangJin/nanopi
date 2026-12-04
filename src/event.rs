@@ -163,6 +163,27 @@ pub struct Usage {
     pub cache_read_tokens: u32,
     /// Anthropic cache_creation.
     pub cache_write_tokens: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_sample: Option<CacheSample>,
+}
+
+/// Cache counters for calls that explicitly reported both hits and a
+/// positive denominator. Kept separately so unsupported calls do not
+/// dilute the reported hit proportion in a mixed-provider session.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct CacheSample {
+    pub hits: u64,
+    pub input: u64,
+}
+
+impl Usage {
+    pub(crate) fn record_cache_sample(&mut self, sample: Option<CacheSample>) {
+        if let Some(sample) = sample {
+            let total = self.cache_sample.get_or_insert(CacheSample { hits: 0, input: 0 });
+            total.hits = total.hits.saturating_add(sample.hits);
+            total.input = total.input.saturating_add(sample.input);
+        }
+    }
 }
 
 impl AgentEvent {}
@@ -210,6 +231,7 @@ mod tests {
                     output_tokens: 5,
                     cache_read_tokens: 0,
                     cache_write_tokens: 0,
+                    cache_sample: None,
                 },
             },
             AgentEvent::Error {

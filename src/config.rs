@@ -172,6 +172,9 @@ pub struct Config {
     #[serde(default)]
     pub max_replay_entries: Option<usize>,
 
+    /// Hard profile-only restrictions (qualified account/model or account/*).
+    #[serde(default, deserialize_with = "qualified_disabled_models")]
+    pub disabled_models: Vec<crate::account::ModelRef>,
     pub orchestrator: Option<OrchestratorSection>,
     pub workers: Option<WorkersSection>,
     pub budget: Option<BudgetSection>,
@@ -215,12 +218,33 @@ fn present<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D:
 pub enum RoutingMode {
     Fixed,
     Orchestrator,
-    Judge,
+    #[serde(alias = "judge", alias = "judger")]
+    Triage,
 }
 
 impl RoutingMode {
     pub fn as_str(self) -> &'static str {
-        match self { Self::Fixed => "fixed", Self::Orchestrator => "orchestrator", Self::Judge => "judge" }
+        match self { Self::Fixed => "fixed", Self::Orchestrator => "orchestrator", Self::Triage => "triage" }
+    }
+}
+
+/// Worker selection policy for a profile. Legacy routing remains readable
+/// when no preference is configured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkPreference {
+    HighQuality,
+    Fast,
+    Auto,
+}
+
+impl WorkPreference {
+    pub fn label(self) -> &'static str {
+        match self { Self::HighQuality => "High Quality", Self::Fast => "Fast", Self::Auto => "Auto" }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self { Self::HighQuality => "high_quality", Self::Fast => "fast", Self::Auto => "auto" }
     }
 }
 
@@ -229,10 +253,19 @@ impl RoutingMode {
 pub struct OrchestratorSection {
     pub model: Option<ModelRef>,
     pub routing: Option<RoutingMode>,
-    pub judge_model: Option<ModelRef>,
+    #[serde(alias = "judge_model", alias = "judger_model", deserialize_with = "optional_triage_model")]
+    pub triage_model: Option<ModelRef>,
+    pub preference: Option<WorkPreference>,
     pub thinking: Option<String>,
     /// Migration marker: keep the original top-level inputs live.
     pub legacy_compat: bool,
+}
+
+fn optional_triage_model<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<ModelRef>, D::Error> {
+    let raw = String::deserialize(d)?;
+    let raw = raw.trim();
+    if raw.is_empty() { return Ok(None); }
+    raw.parse().map(Some).map_err(serde::de::Error::custom)
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -241,6 +274,8 @@ pub struct WorkersSection {
     /// Optional; unset means workers default to the orchestrator's current model.
     pub default: Option<ModelRef>,
     pub pool: Option<Vec<ModelRef>>,
+    /// Exact qualified model IDs with a profile-specific classification.
+    pub tiers: Option<BTreeMap<String, crate::models::Tier>>,
     pub fallback: Option<Vec<ModelRef>>,
     pub fallback_cross_account: Option<bool>,
     pub overrides: Option<BTreeMap<String, ModelRef>>,
@@ -693,6 +728,19 @@ pub struct TrustConfig {
     pub default: Option<String>,
 }
 
+fn qualified_disabled_models<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<crate::account::ModelRef>, D::Error> {
+    let refs = <Vec<crate::account::ModelRef> as serde::Deserialize>::deserialize(d)?;
+    if refs.iter().any(|r| r.account().is_none()) {
+        return Err(serde::de::Error::custom("disabled_models requires account/model or account/*"));
+    }
+    Ok(refs)
+}
+
+pub(crate) fn disabled_model(rules: &[crate::account::ModelRef], account: &str, model: &str) -> Option<String> {
+    rules.iter().find(|r| r.matches(account, model, ""))
+        .map(|r| format!("disabled by profile rule {r}"))
+}
+
 impl Config {
     /// Built-in defaults when no config files exist.
     pub fn builtin_defaults() -> Self {
@@ -706,7 +754,17 @@ impl Config {
             .and_then(|o| o.model.as_ref()).filter(|m| m.account().is_some())
     }
 
+    pub fn work_preference(&self) -> Option<WorkPreference> {
+        self.orchestrator.as_ref().and_then(|o| o.preference)
+    }
+
     pub fn routing_mode(&self) -> RoutingMode {
+        if let Some(preference) = self.work_preference() {
+            return match preference {
+                WorkPreference::Auto => RoutingMode::Triage,
+                WorkPreference::Fast | WorkPreference::HighQuality => RoutingMode::Fixed,
+            };
+        }
         if self.workers.is_none() {
             return RoutingMode::Fixed;
         }
@@ -753,8 +811,15 @@ fn is_home_config(path: &Path) -> bool {
 /// [`load_config`] with an explicit global file, so a profile can be
 /// loaded (and validated) before it is made active.
 pub fn load_config_from(global_path: Option<&Path>, cwd: &Path) -> Result<Config, ConfigError> {
-    let local_path = cwd.join(".nanopi").join("config.toml");
+    load_config_layers(global_path, Some(cwd.join(".nanopi/config.toml")))
+}
 
+/// Read the saved profile without applying project overrides.
+pub(crate) fn load_profile_config(path: &Path) -> Result<Config, ConfigError> {
+    load_config_layers(Some(path), None)
+}
+
+fn load_config_layers(global_path: Option<&Path>, local_path: Option<PathBuf>) -> Result<Config, ConfigError> {
     let mut merged = Config::builtin_defaults();
 
     if let Some(path) = global_path {
@@ -769,10 +834,13 @@ pub fn load_config_from(global_path: Option<&Path>, cwd: &Path) -> Result<Config
     // it over another profile would silently undo the switch (the
     // default's model and endpoint win), so it only counts as a project
     // file when it is not nanopi's home config.
-    if local_path.exists() && !is_home_config(&local_path) {
+    if let Some(local_path) = local_path.filter(|p| p.exists() && !is_home_config(p)) {
         let mut local = load_one(&local_path)?;
         check_account_placement(&local, &local_path, true)?;
         let project_pool = local.workers.take().and_then(|w| w.pool);
+        if merged.work_preference().is_some() && merged.workers.is_none() {
+            merged.workers = Some(WorkersSection::default());
+        }
         if let Some(workers) = &mut merged.workers {
             workers.project_pool = project_pool;
         }
@@ -809,8 +877,10 @@ fn check_account_placement(cfg: &Config, path: &Path, project: bool) -> Result<(
         Some("budget.max_frontier_parallel must be positive")
     } else if cfg.misplaced_accounts {
         Some("account definitions belong in the global accounts.toml, not config.toml")
+    } else if project && !cfg.disabled_models.is_empty() {
+        Some("disabled_models belongs in the profile, not the project config")
     } else if project && (cfg.orchestrator.is_some() || cfg.budget.is_some() || cfg.verify.is_some()
-        || cfg.workers.as_ref().is_some_and(|w| w.default.is_some() || w.fallback.is_some()
+        || cfg.workers.as_ref().is_some_and(|w| w.default.is_some() || w.fallback.is_some() || w.tiers.is_some()
             || w.fallback_cross_account.is_some() || w.overrides.is_some() || w.auto_worktree.is_some()
             || w.merge_wait_minutes.is_some())) {
         Some("project config may only restrict routing via [workers] pool")
@@ -1012,6 +1082,7 @@ fn merge(a: Config, b: Config) -> Config {
         // global value instead of discarding the whole section.
         // Account and routing definitions are global-only. The loader
         // attaches the project pool as an intersection before merging.
+        disabled_models: a.disabled_models,
         orchestrator: a.orchestrator,
         workers: a.workers,
         budget: a.budget,
@@ -1194,6 +1265,20 @@ mod tests {
             msg.contains("allow_send_messages"),
             "and it must name the offending key: {msg}"
         );
+    }
+
+    #[test]
+    fn disabled_models_are_profile_scoped_and_qualified() {
+        let cfg: Config = toml::from_str("disabled_models = ['office/org/model', 'home/*']").unwrap();
+        assert!(disabled_model(&cfg.disabled_models, "office", "org/model").is_some());
+        assert!(disabled_model(&cfg.disabled_models, "office", "org/other").is_none());
+        assert!(disabled_model(&cfg.disabled_models, "home", "anything").unwrap().contains("home/*"));
+        assert!(Config::default().disabled_models.is_empty(), "old configs disable nothing");
+        assert!(toml::from_str::<Config>("disabled_models = ['bare']").is_err());
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(".nanopi")).unwrap();
+        std::fs::write(dir.path().join(".nanopi/config.toml"), "disabled_models = ['office/*']").unwrap();
+        assert!(load_config_from(None, dir.path()).is_err());
     }
 
     #[test]
@@ -1604,10 +1689,10 @@ command = "cargo test -q"
 [workers]
 pool = ["work/org/model", "personal/*", "unlisted/x"]
 "#));
-        assert_eq!(cfg.routing_mode(), RoutingMode::Judge);
+        assert_eq!(cfg.routing_mode(), RoutingMode::Triage);
         let o = cfg.orchestrator.unwrap();
         assert_eq!(o.model.unwrap().model(), "org/model");
-        assert_eq!(o.judge_model.unwrap().model(), "judge");
+        assert_eq!(o.triage_model.unwrap().model(), "judge");
         assert_eq!(o.thinking.as_deref(), Some("high"));
         let w = cfg.workers.unwrap();
         assert_eq!(w.default.as_ref().unwrap().account(), Some("work"));
@@ -1629,8 +1714,15 @@ pool = ["work/org/model", "personal/*", "unlisted/x"]
     }
 
     #[test]
+    fn empty_triage_model_inherits_and_auto_is_effective_without_workers_section() {
+        let cfg: Config = toml::from_str("[orchestrator]\npreference='auto'\ntriage_model=''\n").unwrap();
+        assert_eq!(cfg.routing_mode(), RoutingMode::Triage);
+        assert!(cfg.orchestrator.unwrap().triage_model.is_none());
+    }
+
+    #[test]
     fn project_cannot_enable_workers_or_inject_routing_settings() {
-        let cfg = load_layers(Some("[orchestrator]\nrouting='judge'"), Some("[workers]\npool=['any/*']"));
+        let cfg = load_layers(Some("[orchestrator]\nrouting='triage'"), Some("[workers]\npool=['any/*']"));
         assert!(cfg.workers.is_none());
         assert_eq!(cfg.routing_mode(), RoutingMode::Fixed);
         let cfg = load_layers(Some("[workers]"), Some("[workers]\npool=[]"));

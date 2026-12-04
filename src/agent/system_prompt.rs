@@ -123,7 +123,7 @@ Current working directory: {cwd_str}"
 ///
 /// Also encodes: D-05 (state the plan briefly and dispatch immediately
 /// for a clear task; ask the user first for anything ambiguous, any
-/// choice between approaches, or anything risky), D-06 (judge whether
+/// choice between approaches, or anything risky), D-06 (triage whether
 /// parallelism is worth it), D-07 (parallel code-writing agents use
 /// `isolation: "worktree"`), and D-09 (every brief must be
 /// self-contained: goal, relevant files, constraints, and the expected
@@ -182,7 +182,7 @@ Workflow:
 4. Dispatch. Give each agent a short `description` (3-6 words) — it \
          is the agent's task in the user's agent list — and a `name` \
          from the session's agent names below that suits the task; the \
-         user knows the agent by it. Judge whether \
+         user knows the agent by it. Triage whether \
          parallelism is actually worth it: sequential or interdependent \
          work goes to ONE agent working through the steps (chain mode), \
          not several short, separate dispatches. Use parallel agents \
@@ -232,20 +232,28 @@ Current working directory: {cwd_str}"
 pub fn worker_roster(routing: &crate::worker_routing::WorkerRouting) -> String {
     use std::fmt::Write;
     let own = routing.default_is_own();
-    let default = if own { format!("`{}`, your own model", routing.default_id) } else { format!("`{}`", routing.default_id) };
+    let default = if own && routing.preference.is_none() { format!("`{}`, your own model", routing.default_id) } else { format!("`{}`", routing.default_id) };
     if own && !routing.has_choice() {
         return format!("\n\nWorker models (default {default}): no alternate models available. Omit `model`.\n");
     }
-    let mut out = format!("\n\nWorker models (default {default}):\n\nmodel | tier | cost score | speed score | context | tags\n--- | --- | --- | --- | --- | ---\n");
+    let title = routing.preference.map_or_else(|| format!("default {default}"), |p| p.label().into());
+    let mut out = format!("\n\nWorker models ({title}):\n\nmodel | tier | cost score | speed score | context | tags\n--- | --- | --- | --- | --- | ---\n");
     for (i, m) in routing.models.iter().enumerate() {
         let detail = if i < 12 { crate::worker_routing::describe(m) } else { "– | – | – | – | –".into() };
         let _ = writeln!(out, "`{}` | {detail}", m.id);
     }
     let omit = if own { "Omit `model` to use your own model" } else { "Omit `model` to use the configured default" };
-    if routing.mode == crate::config::RoutingMode::Fixed {
+    if let Some(preference) = routing.preference {
+        let policy = match preference {
+            crate::config::WorkPreference::Fast => "Fast prefers the lowest observed response completion latency.",
+            crate::config::WorkPreference::HighQuality => "High Quality prefers known frontier models.",
+            crate::config::WorkPreference::Auto => "Auto asks Triage to pick from the eligible worker roster.",
+        };
+        let _ = writeln!(out, "{policy} Omit `model`: the profile chooses the worker model.");
+    } else if routing.mode == crate::config::RoutingMode::Fixed {
         out.push_str("Fixed routing: omit `model`; configured agent pins and the worker default decide.\n");
-    } else if routing.mode == crate::config::RoutingMode::Judge {
-        out.push_str("Judge routing: a separate router model picks each worker's model from this roster. An explicit `model` is only a suggestion used when the router fails or picks something unavailable; usually omit it.\n");
+    } else if routing.mode == crate::config::RoutingMode::Triage {
+        out.push_str("Triage routing: a separate router model picks each worker's model from this roster. An explicit `model` is only a suggestion used when the router fails or picks something unavailable; usually omit it.\n");
     } else {
         let _ = writeln!(out, "{omit}; pick a pool model when a task's difficulty or fit warrants it: a cheaper model for routine, well-specified work, a stronger one for hard, ambiguous or high-risk work (cost scores are relative, not prices). Use `model_reason` to briefly explain an explicit choice.");
     }
