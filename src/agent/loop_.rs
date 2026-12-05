@@ -17,6 +17,7 @@ use crate::agent::hook::{
 };
 use crate::agent::permission::PermissionGate;
 use crate::event::{AgentEvent, FinishReason, SteerMessage, ToolCall, Usage};
+use crate::mode::worker_pause::{resume_prompt, WorkerPause};
 use crate::provider::openai::OpenAiProvider;
 use crate::session::{self, SessionEntry};
 
@@ -137,6 +138,10 @@ pub struct Agent {
     /// Usage is not persisted in session JSONL, so both fresh and resumed
     /// agents start at zero regardless of the size of the replayed context.
     pub usage_total: Usage,
+    /// The same per-request usage split by main endpoint (account/model),
+    /// for the footer and `/usage`. Hosts select the endpoint; this never
+    /// replaces `usage_total` for budgets, goals or reports.
+    pub main_usage: crate::event::MainUsageLedger,
     /// Per-turn safety limits (turn cap, token budget) and the reason
     /// the last turn stopped on one, if it did.
     pub limits: TurnLimits,
@@ -501,6 +506,7 @@ impl Agent {
             base_url: String::new(),
             api_key: String::new(),
             usage_total: Usage::default(),
+            main_usage: Default::default(),
             limits: Default::default(),
             turn_count: 0,
             skills: Vec::new(),
@@ -898,6 +904,59 @@ impl Agent {
         cancel: Option<tokio_util::sync::CancellationToken>,
         steer_rx: Option<mpsc::Receiver<SteerMessage>>,
     ) -> Result<String, AgentError> {
+        self.run_turn_inner(user_msg, tx, cancel, steer_rx, None)
+            .await
+    }
+
+    pub(crate) async fn run_brief_turn(
+        &mut self,
+        user_msg: &str,
+        tx: &mpsc::Sender<AgentEvent>,
+        cancel: tokio_util::sync::CancellationToken,
+        steer_rx: mpsc::Receiver<SteerMessage>,
+        pause: &WorkerPause,
+    ) -> Result<String, AgentError> {
+        self.run_turn_inner(user_msg, tx, Some(cancel), Some(steer_rx), Some(pause))
+            .await
+    }
+
+    /// Returns the full brief on resume, so a live amendment watcher can
+    /// restart at precisely the snapshot the model was given.
+    pub(crate) async fn worker_pause_checkpoint(
+        &mut self,
+        pause: Option<&WorkerPause>,
+        cancel: Option<&tokio_util::sync::CancellationToken>,
+    ) -> Result<Option<String>, AgentError> {
+        let Some(pause) = pause else {
+            return Ok(None);
+        };
+        let Some(brief) = pause.wait_for_resume(cancel).await? else {
+            return Ok(None);
+        };
+        let content = resume_prompt(&brief);
+        session::append_entry(
+            &self.session_path,
+            &SessionEntry::Message {
+                id: uuid::v7().to_string(),
+                timestamp: time::now_iso8601(),
+                role: "user".into(),
+                content: content.clone(),
+            },
+        )?;
+        self.context.push_user_text(content);
+        WorkerPause::check_cancel(cancel)?;
+        pause.confirm_resume()?;
+        Ok(Some(brief))
+    }
+
+    async fn run_turn_inner(
+        &mut self,
+        user_msg: &str,
+        tx: &mpsc::Sender<AgentEvent>,
+        cancel: Option<tokio_util::sync::CancellationToken>,
+        steer_rx: Option<mpsc::Receiver<SteerMessage>>,
+        worker_pause: Option<&WorkerPause>,
+    ) -> Result<String, AgentError> {
         // v0.12: fold in any plugin context contributions, BEFORE
         // compaction. Two reasons for that order and that grain:
         //
@@ -919,7 +978,18 @@ impl Agent {
         self.install_plugin_dispatch();
         // If the accumulated context is too big, compact it before adding
         // the new user message so the new message survives intact.
-        self.maybe_compact(tx).await;
+        // Compaction can itself send a model request. If a brief worker
+        // is already being paused, defer to the checkpoint after the new
+        // user prompt, so the resumed brief lands after the old snapshot.
+        let pending_pause = if let Some(pause) = worker_pause {
+            WorkerPause::check_cancel(cancel.as_ref())?;
+            pause.requested()?
+        } else {
+            false
+        };
+        if !pending_pause {
+            self.maybe_compact(tx).await;
+        }
         self.turn_count = self.turn_count.saturating_add(1);
 
         // ── BeforeAgentStart hook (v0.11.0; mirrors PI's before_agent_start) ─
@@ -1213,6 +1283,14 @@ impl Agent {
         let mut follow_up_queue: Vec<String> = Vec::new();
 
         for iteration_idx in 0..max_turns {
+            if let Some(pause) = worker_pause {
+                if let Some(brief) = self
+                    .worker_pause_checkpoint(Some(pause), cancel.as_ref())
+                    .await?
+                {
+                    steer_rx = Some(pause.watch(&brief));
+                }
+            }
             if run_scoped {
                 self.limits.run_turns = self.limits.run_turns.saturating_add(1);
             }
@@ -1303,6 +1381,17 @@ impl Agent {
                     .await;
             }
 
+            // A turn-start hook may have taken time: check again before
+            // giving a snapshot of the context to the provider.
+            if let Some(pause) = worker_pause {
+                if let Some(brief) = self
+                    .worker_pause_checkpoint(Some(pause), cancel.as_ref())
+                    .await?
+                {
+                    steer_rx = Some(pause.watch(&brief));
+                }
+            }
+
             // Set up a forward channel: provider pushes to `forward_tx`,
             // we both observe (to drive the loop) and forward to `tx`.
             let (forward_tx, mut forward_rx) = mpsc::channel::<AgentEvent>(64);
@@ -1369,6 +1458,9 @@ impl Agent {
                 .await
                 .map_err(|e| AgentError::Provider(format!("collect task: {e}")))?;
             if cancelled {
+                if worker_pause.is_some() {
+                    WorkerPause::check_cancel(cancel.as_ref())?;
+                }
                 // Push a short directive-only marker so the NEXT
                 // turn's LLM sees the turn was aborted and answers
                 // the user's new question on its own terms.
@@ -1421,15 +1513,35 @@ impl Agent {
                 usage.cache_write_tokens = usage.cache_write_tokens.max(early.cache_write_tokens);
                 usage.cache_sample = usage.cache_sample.or(early.cache_sample);
             }
-            self.usage_total.input_tokens = self.usage_total.input_tokens.saturating_add(usage.input_tokens);
-            self.usage_total.output_tokens = self.usage_total.output_tokens.saturating_add(usage.output_tokens);
-            self.usage_total.cache_read_tokens = self.usage_total.cache_read_tokens.saturating_add(usage.cache_read_tokens);
-            self.usage_total.cache_write_tokens = self.usage_total.cache_write_tokens.saturating_add(usage.cache_write_tokens);
-            self.usage_total.record_cache_sample(usage.cache_sample);
+            self.usage_total.add(&usage);
+            self.main_usage.record(&usage);
             let call_tokens = u64::from(usage.input_tokens) + u64::from(usage.output_tokens);
             turn_tokens = turn_tokens.saturating_add(call_tokens);
             if run_scoped {
                 self.limits.run_tokens = self.limits.run_tokens.saturating_add(call_tokens);
+            }
+
+            // No tool batch has started, and no part of this round has
+            // entered model context or the session. Discard the stale
+            // response as a unit; persisting only half of a tool exchange
+            // would leave orphaned calls on the next provider request.
+            if let Some(pause) = worker_pause {
+                if let Some(brief) = self
+                    .worker_pause_checkpoint(Some(pause), cancel.as_ref())
+                    .await?
+                {
+                    steer_rx = Some(pause.watch(&brief));
+                    last_error_sig = None;
+                    stuck_streak = 0;
+                    if token_budget.is_some_and(|budget| turn_tokens >= budget) {
+                        self.limits.last_limit_hit = Some("token_budget");
+                        break;
+                    }
+                    if iteration_idx + 1 >= max_turns {
+                        self.limits.last_limit_hit = Some("max_turns");
+                    }
+                    continue;
+                }
             }
 
             // Normalize gateway-mangled tool names (e.g. `Bash_tool` → `bash`)
@@ -1714,7 +1826,17 @@ impl Agent {
         // `_handlePostAgentRun`). Firing here means the user sees the
         // compaction event bundled with the just-finished response
         // instead of at the start of the next turn.
-        self.maybe_compact(tx).await;
+        if self
+            .worker_pause_checkpoint(worker_pause, cancel.as_ref())
+            .await?
+            .is_some()
+        {
+            // No further iteration in this turn. Do not pass the refreshed
+            // brief through a summary request, or deliver stale steers later.
+            steer_rx = None;
+        } else {
+            self.maybe_compact(tx).await;
+        }
 
         // Anything still sitting in the steer channel arrived too late
         // for the steer pump, which only runs at the top of an
@@ -1754,7 +1876,11 @@ impl Agent {
         // batch so Esc can short-circuit. Cancellation drops in-flight
         // bash children via `kill_on_drop`.
         let cwd = self.cwd.clone();
-        let registry = self.registry.clone();
+        // `ask_user` must be alone in its response: with another call
+        // beside it, every call in the batch is refused in-band (no
+        // prompt opens, nothing else runs). See `tool::ask_user`.
+        let registry = crate::tool::ask_user::exclusive_batch_registry(&self.registry, &calls)
+            .unwrap_or_else(|| self.registry.clone());
         let session_path = self.session_path.clone();
         let session_id = self.session_id.clone();
         let permission = self.permission.clone();
@@ -2192,6 +2318,23 @@ pub(crate) async fn run_one_tool(
     tx: mpsc::Sender<AgentEvent>,
     origin: ToolCallOrigin,
 ) -> ToolCallOutcome {
+    // A failed worker may be replayed on another model. Mark possible
+    // side effects before running the tool (or its start/end hooks),
+    // even when the normal transcript write later fails.
+    if std::env::var("NANOPI_ROLE").as_deref() == Ok("worker")
+        && (!crate::tool::agent::replay_read_only(&call.name)
+            || !origin.records_session()
+            || (permission.hooks_active()
+                && (!hooks.tool_execution_start.is_empty() || !hooks.tool_execution_end.is_empty())))
+        && crate::tool::agent::block_replay(&session_path).is_err()
+    {
+        return ToolCallOutcome {
+            call_id: call.id,
+            content: "worker tool not run: could not record replay safety evidence".into(),
+            is_error: true,
+            images: Vec::new(),
+        };
+    }
     // ToolExecutionStart hooks. `hook::PER_DELTA_EVENTS` (message_update,
     // tool_execution_update) are the two per-delta events that will never
     // be plugin-deliverable (§5.2) — this is the nearest per-tool-call
@@ -2563,6 +2706,7 @@ mod tests {
             base_url: String::new(),
             api_key: String::new(),
             usage_total: Usage::default(),
+            main_usage: Default::default(),
             limits: Default::default(),
             turn_count: 0,
             skills: Vec::new(),
@@ -2610,6 +2754,153 @@ mod tests {
             _ => panic!("expected Tool message, got {last:?}"),
         }
         assert!(count >= 1, "expected at least one rendered event");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn ask_user_agent(dir: &Path) -> (Agent, crate::tool::ask_user::AskUserReceiver) {
+        let session_path = dir.join("session.jsonl");
+        std::fs::write(&session_path, "").unwrap();
+        let (tool, rx) = crate::tool::ask_user::channel();
+        let mut registry = ToolRegistry::orchestrator();
+        registry.add_ask_user(tool);
+        let agent = Agent {
+            context: Context::default(),
+            provider: Box::new(fake_provider()),
+            registry,
+            session_path,
+            session_id: uuid::v7().to_string(),
+            cwd: dir.to_path_buf(),
+            permission: PermissionGate::from_cli(true, None),
+            hooks: HooksConfig::default(),
+            model: String::new(),
+            base_url: String::new(),
+            api_key: String::new(),
+            usage_total: Usage::default(),
+            main_usage: Default::default(),
+            limits: Default::default(),
+            turn_count: 0,
+            skills: Vec::new(),
+            no_context_files: false,
+            pending_follow_ups: Default::default(),
+            tool_exec_mode: crate::config::ToolExecMode::default(),
+            tool_exec_overrides: Default::default(),
+            plugin_commands: Vec::new(),
+            plugin_grants: Vec::new(),
+            event_subscribers: Default::default(),
+            prompt_overrides: crate::agent::prompt_override::PromptOverrides::default(),
+            system_base: None,
+        };
+        (agent, rx)
+    }
+
+    fn ask_args() -> serde_json::Value {
+        json!({"questions": [{"id": "q", "title": "T", "question": "Which?", "multi_select": false,
+            "options": [{"id": "a", "label": "A"}, {"id": "b", "label": "B"}]}]})
+    }
+
+    /// `ask_user` beside another call in one response: no prompt opens,
+    /// the other call does not run, every call gets an in-band error,
+    /// and the session keeps one result per call.
+    #[tokio::test]
+    async fn ask_user_with_another_call_refuses_the_whole_batch() {
+        let dir = tmp();
+        let (mut agent, mut ask_rx) = ask_user_agent(&dir);
+        let marker = dir.join("ran");
+        let (tx, mut rx) = mpsc::channel::<AgentEvent>(64);
+        let errors = agent
+            .execute_tool_calls(
+                vec![
+                    ToolCall { id: "c1".into(), name: "ask_user".into(), arguments: ask_args() },
+                    ToolCall { id: "c2".into(), name: "bash".into(), arguments: json!({"command": format!("touch {}", marker.display())}) },
+                ],
+                &tx,
+                None,
+            )
+            .await
+            .unwrap();
+        drop(tx);
+        while rx.recv().await.is_some() {}
+        assert_eq!(errors, vec![true, true]);
+        assert!(!marker.exists(), "the other call must not run");
+        assert!(ask_rx.try_recv().is_err(), "no prompt may open");
+        let tool_msgs: Vec<String> = agent
+            .context
+            .messages
+            .iter()
+            .filter_map(|m| match m {
+                crate::agent::context::ContextMessage::Tool { content, .. } => Some(content.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tool_msgs.len(), 2);
+        assert!(tool_msgs[0].contains("only tool call"), "{tool_msgs:?}");
+        assert!(tool_msgs[1].starts_with("not run"), "{tool_msgs:?}");
+        let session = std::fs::read_to_string(&agent.session_path).unwrap();
+        assert_eq!(session.matches(r#""type":"tool_result""#).count(), 2, "{session}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Alone, `ask_user` waits for the UI's answer and returns it.
+    #[tokio::test]
+    async fn ask_user_alone_round_trips_through_the_ui_channel() {
+        let dir = tmp();
+        let (mut agent, mut ask_rx) = ask_user_agent(&dir);
+        let ui = tokio::spawn(async move {
+            let req = ask_rx.recv().await.unwrap();
+            let mut m = std::collections::BTreeMap::new();
+            m.insert("q".to_string(), crate::tool::ask_user::Answer { selected: vec!["b".into()], other: None });
+            req.answer(crate::tool::ask_user::AskUserReply::Answered(m));
+        });
+        let (tx, mut rx) = mpsc::channel::<AgentEvent>(64);
+        let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+        let errors = agent
+            .execute_tool_calls(vec![ToolCall { id: "c1".into(), name: "ask_user".into(), arguments: ask_args() }], &tx, None)
+            .await
+            .unwrap();
+        drop(tx);
+        ui.await.unwrap();
+        drain.await.unwrap();
+        assert_eq!(errors, vec![false]);
+        match agent.context.messages.last().unwrap() {
+            crate::agent::context::ContextMessage::Tool { content, .. } => {
+                assert_eq!(content, r#"{"answers":{"q":{"other":null,"selected":["b"]}},"status":"answered"}"#);
+            }
+            other => panic!("{other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Turn cancellation while the prompt is open: the request is
+    /// abandoned (the TUI closes the overlay) and the call gets the
+    /// usual cancelled result.
+    #[tokio::test]
+    async fn ask_user_is_abandoned_when_the_turn_is_cancelled() {
+        let dir = tmp();
+        let (mut agent, mut ask_rx) = ask_user_agent(&dir);
+        let ct = tokio_util::sync::CancellationToken::new();
+        let ct2 = ct.clone();
+        let ui = tokio::spawn(async move {
+            let req = ask_rx.recv().await.unwrap();
+            assert!(!req.is_abandoned());
+            ct2.cancel();
+            for _ in 0..100 {
+                if req.is_abandoned() {
+                    return true;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            false
+        });
+        let (tx, mut rx) = mpsc::channel::<AgentEvent>(64);
+        let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+        let errors = agent
+            .execute_tool_calls(vec![ToolCall { id: "c1".into(), name: "ask_user".into(), arguments: ask_args() }], &tx, Some(ct))
+            .await
+            .unwrap();
+        drop(tx);
+        drain.await.unwrap();
+        assert!(ui.await.unwrap(), "request must be abandoned after cancel");
+        assert_eq!(errors, vec![true]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2663,6 +2954,7 @@ mod tests {
             base_url: String::new(),
             api_key: String::new(),
             usage_total: Usage::default(),
+            main_usage: Default::default(),
             limits: Default::default(),
             turn_count: 0,
             skills: Vec::new(),
@@ -2758,6 +3050,7 @@ mod tests {
             base_url: String::new(),
             api_key: String::new(),
             usage_total: Usage::default(),
+            main_usage: Default::default(),
             limits: Default::default(),
             turn_count: 0,
             skills: Vec::new(),
@@ -2902,6 +3195,7 @@ mod tests {
             base_url: String::new(),
             api_key: String::new(),
             usage_total: Usage::default(),
+            main_usage: Default::default(),
             limits: Default::default(),
             turn_count: 0,
             skills: Vec::new(),
@@ -2997,6 +3291,7 @@ mod tests {
             base_url: String::new(),
             api_key: String::new(),
             usage_total: Usage::default(),
+            main_usage: Default::default(),
             limits: Default::default(),
             turn_count: 0,
             skills: Vec::new(),
@@ -3155,6 +3450,7 @@ mod tests {
             base_url: String::new(),
             api_key: String::new(),
             usage_total: Usage::default(),
+            main_usage: Default::default(),
             limits: Default::default(),
             turn_count: 0,
             skills: Vec::new(),
@@ -3326,6 +3622,7 @@ mod tests {
                 base_url: String::new(),
                 api_key: String::new(),
                 usage_total: Usage::default(),
+                main_usage: Default::default(),
                 limits: Default::default(),
                 turn_count: 0,
                 skills: Vec::new(),
@@ -3405,6 +3702,7 @@ mod tests {
             base_url: String::new(),
             api_key: String::new(),
             usage_total: Usage::default(),
+            main_usage: Default::default(),
             limits: Default::default(),
             turn_count: 0,
             skills: Vec::new(),
@@ -3484,6 +3782,7 @@ mod tests {
             base_url: String::new(),
             api_key: String::new(),
             usage_total: Usage::default(),
+            main_usage: Default::default(),
             limits: Default::default(),
             turn_count: 0,
             skills: Vec::new(),
@@ -3583,6 +3882,7 @@ mod tests {
             base_url: String::new(),
             api_key: String::new(),
             usage_total: Usage::default(),
+            main_usage: Default::default(),
             limits: Default::default(),
             turn_count: 0,
             skills: Vec::new(),
@@ -3653,6 +3953,7 @@ mod tests {
             base_url: String::new(),
             api_key: String::new(),
             usage_total: Usage::default(),
+            main_usage: Default::default(),
             limits: Default::default(),
             turn_count: 0,
             skills: Vec::new(),
@@ -3788,6 +4089,7 @@ mod tests {
                 base_url: String::new(),
                 api_key: String::new(),
                 usage_total: Usage::default(),
+                main_usage: Default::default(),
                 limits: Default::default(),
                 turn_count: 0,
                 skills: Vec::new(),
@@ -3893,6 +4195,7 @@ mod tests {
             base_url: String::new(),
             api_key: String::new(),
             usage_total: Usage::default(),
+            main_usage: Default::default(),
             limits: Default::default(),
             turn_count: 0,
             skills: Vec::new(),
@@ -3960,6 +4263,7 @@ mod tests {
             base_url: String::new(),
             api_key: String::new(),
             usage_total: Usage::default(),
+            main_usage: Default::default(),
             limits: Default::default(),
             turn_count: 0,
             skills: Vec::new(),
@@ -4044,6 +4348,7 @@ mod tests {
             base_url: String::new(),
             api_key: String::new(),
             usage_total: Usage::default(),
+            main_usage: Default::default(),
             limits: Default::default(),
             turn_count: 0,
             skills: Vec::new(),
@@ -4178,6 +4483,7 @@ mod tests {
             base_url: String::new(),
             api_key: String::new(),
             usage_total: Usage::default(),
+            main_usage: Default::default(),
             limits: Default::default(),
             turn_count: 0,
             skills: Vec::new(),
@@ -4336,6 +4642,7 @@ mod tests {
             base_url: String::new(),
             api_key: String::new(),
             usage_total: Usage::default(),
+            main_usage: Default::default(),
             limits: Default::default(),
             turn_count: 0,
             skills: Vec::new(),
@@ -4429,6 +4736,7 @@ mod tests {
             base_url: String::new(),
             api_key: String::new(),
             usage_total: Usage::default(),
+            main_usage: Default::default(),
             limits: Default::default(),
             turn_count: 0,
             skills: Vec::new(),
@@ -4500,6 +4808,7 @@ mod tests {
             base_url: String::new(),
             api_key: String::new(),
             usage_total: Usage::default(),
+            main_usage: Default::default(),
             limits: Default::default(),
             turn_count: 0,
             skills: Vec::new(),
@@ -5318,6 +5627,7 @@ mod tests {
             base_url: String::new(),
             api_key: String::new(),
             usage_total: Usage::default(),
+            main_usage: Default::default(),
             limits: Default::default(),
             turn_count: 0,
             skills: Vec::new(),
@@ -5460,6 +5770,7 @@ mod tests {
             base_url: String::new(),
             api_key: String::new(),
             usage_total: Usage::default(),
+            main_usage: Default::default(),
             limits: Default::default(),
             turn_count: 0,
             skills: Vec::new(),
@@ -5600,6 +5911,7 @@ mod tests {
             base_url: String::new(),
             api_key: String::new(),
             usage_total: Usage::default(),
+            main_usage: Default::default(),
             limits: Default::default(),
             turn_count: 0,
             skills: Vec::new(),
@@ -5729,6 +6041,7 @@ mod tests {
             base_url: String::new(),
             api_key: String::new(),
             usage_total: Usage::default(),
+            main_usage: Default::default(),
             limits: Default::default(),
             turn_count: 0,
             skills: Vec::new(),
@@ -5839,6 +6152,7 @@ mod tests {
             base_url: String::new(),
             api_key: String::new(),
             usage_total: Usage::default(),
+            main_usage: Default::default(),
             limits: Default::default(),
             turn_count: 0,
             skills: Vec::new(),
@@ -6024,6 +6338,7 @@ mod tests {
             base_url: String::new(),
             api_key: String::new(),
             usage_total: Usage::default(),
+            main_usage: Default::default(),
             limits: Default::default(),
             turn_count: 0,
             skills: Vec::new(),
@@ -6186,6 +6501,7 @@ mod tests {
             base_url: String::new(),
             api_key: String::new(),
             usage_total: Usage::default(),
+            main_usage: Default::default(),
             limits: Default::default(),
             turn_count: 0,
             skills: Vec::new(),
@@ -6246,6 +6562,7 @@ mod tests {
             base_url: String::new(),
             api_key: String::new(),
             usage_total: Usage::default(),
+            main_usage: Default::default(),
             limits: Default::default(),
             turn_count: 0,
             skills: Vec::new(),
@@ -6305,6 +6622,7 @@ mod tests {
             base_url: String::new(),
             api_key: String::new(),
             usage_total: Usage::default(),
+            main_usage: Default::default(),
             limits: Default::default(),
             turn_count: 0,
             skills: Vec::new(),

@@ -18,12 +18,13 @@ below.
 nanopi -p --output json \
   --brief <agent dir>/brief.md \
   --session-file <agent dir>/transcript.jsonl \
-  --max-turns N --token-budget K \
+  --max-turns N [--token-budget K] \
   [--model M] [--base-url U] [--api-kind K] [--tools a,b] \
   --approve | --distrust
 ```
 
 - The child inherits the parent's model, base url and api kind.
+- `--token-budget` is passed only when `[agent] token_budget` is set or an account `[budget]` applies (then the smaller of the two); otherwise the child has no token cap.
 - Trust: an approved parent passes `--approve`; otherwise `--distrust`. A child never prompts.
 - In agent mode the `agent` tool is removed, so children cannot recurse.
 - stdin is null; the child runs in its own process group.
@@ -43,7 +44,8 @@ nanopi -p --output json \
 max_live = 8          # tracked non-terminal children; beyond -> "agent limit reached"
 max_concurrency = 4   # running at once; the rest queue
 max_turns = 200            # per child
-token_budget = 10000000    # per child, cumulative over all model calls
+# token_budget = 10000000  # optional per-child cap, cumulative over all model calls;
+                           # default: unlimited (account [budget] still applies)
 timeout_secs = 10800       # per child wall clock (3 h)
 ```
 
@@ -68,6 +70,23 @@ timeout_secs = 10800       # per child wall clock (3 h)
 The child polls the brief (500 ms, size must be stable over two polls) and
 injects each new amendment as a steering message at its next turn, exactly
 once. After the task the child runs up to 2 self-check turns that re-read the brief.
+
+### Pausing and resuming a live worker
+
+- `pause_agent({"id":"a3"})` requests a cooperative pause. `list_agents`
+  reports `pausing` until the worker reaches a safe boundary, then `paused`.
+  Already launched operations can finish; pending tool calls from an outdated
+  model response are discarded rather than run after resume.
+- While paused, use `send_message` to append instructions or revise the brief.
+  `resume_agent({"id":"a3","message":"optional update"})` saves the optional
+  amendment before releasing the pause. The worker rereads the current brief
+  before making another model request, even when no message is supplied.
+  `resuming` means the release was requested but the context reload has not
+  been acknowledged yet.
+
+Pause/resume keeps the same worker, session and working directory; it does
+not roll back completed operations or restart a terminal worker. Existing
+worker timeouts still apply while paused.
 
 ## Report
 
@@ -204,6 +223,18 @@ report's summary, for an agent that did not complete. The report shows its
 first 15 lines. The card is at most 60 lines, and the paths are never cut, so
 you can open the full files.
 
+For a worker routed by a profile, a `routing` block shows the policy
+(`High Quality`, `Fast`, `Auto` or `Fixed`) and eligible-candidate count, the
+route source and reason (`decision`, `auto`, `fast`, `high_quality`,
+`override`, `agent_file`, `default`, `fallback`), Fast completion latency when
+measured, and for Auto a `decision:` line from the brief's `route_decision`:
+`decision service chose`, `random: no decision service`,
+`skipped: pinned model`, `skipped: only one eligible candidate`, or
+`decision service <timed out | request failed | request rejected | invalid reply
+| abstained | routed to review | picked an ineligible model | key unavailable |
+too many candidates>; random fallback`. These are fixed labels; the decision
+reply, its errors and its key are never recorded.
+
 Nothing on the card is trusted: everything that came from a model or from a file
 an agent can write has its control characters (escape sequences included)
 stripped before it is laid out, and is cut by display width, so CJK text and
@@ -259,16 +290,17 @@ substantial to dedicated agents created via the `agent` tool, which it
 monitors and whose results it synthesises. Its prompt caps solo work at about
 eight tool calls before it should hand the rest to an agent.
 
-- **Toggle:** `/orchestrator` (bare = toggle, `/orchestrator on|off` sets it
-  explicitly, anything else prints `Usage: /orchestrator [on|off]` without
-  changing state). Toggling mid-session takes effect from the next turn and
+- **Toggle:** `/orchestrator on|off` sets it explicitly; bare `/orchestrator`
+  shows the current mode, and anything else prints `Usage: /orchestrator [on | off]`
+  without changing state. Profiles are chosen and inspected with
+  `/profile use [name]` and `/profile show`. Toggling mid-session takes effect from the next turn and
   never touches already-running agents.
 - **Config key:** `[experimental] orchestrator = true` (default) sets the
   startup value; set it to `false` to start in the classic single-agent mode.
   TUI only — print mode (`-p`) ignores it entirely, so a scripted run is never
   restricted.
 - **Exact toolset:** `agent`, `list_agents`, `stop_agent`, `send_message`,
-  plus `read`, `grep`, `find`, `ls` and `bash` — hand-registered (never
+  `pause_agent`, `resume_agent`, plus `read`, `grep`, `find`, `ls` and `bash` — hand-registered (never
   derived by filtering a broader set; a test asserts the exact name list).
   `write` and `edit` are not registered, and plugin and MCP tools never enter
   this set. `bash` is unrestricted at the tool level; the prompt confines it

@@ -25,7 +25,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use futures_util::future::join_all;
@@ -35,7 +35,10 @@ use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
 use crate::agent::agents::{discover_agents, AgentConfig, AgentScope, AgentSource, GENERAL_PURPOSE_NAME};
-use crate::agent::brief::{render_brief_with_meta, render_report, BriefMeta, BriefSpec, ReportMeta};
+use crate::agent::brief::{
+    duration_ms, render_brief_with_meta, render_report, BriefMeta, BriefSpec, LifecycleTimings,
+    ReportMeta, POSTBATCH_TIMING, WORKER_TIMINGS, WORKTREE_TIMINGS,
+};
 use crate::agent::context::ToolSpec;
 use crate::account::ResolvedEndpoint;
 use crate::archive;
@@ -68,6 +71,8 @@ pub struct MergePolicy {
     /// `[verify] command`, run in each worktree before its merge and once
     /// on the main tree after a batch that merged something.
     pub verify: Option<String>,
+    pub premerge_command: Option<String>,
+    pub postbatch_command: Option<String>,
     pub verify_timeout: Option<Duration>,
     /// How long a `pending` worktree keeps retrying in the background
     /// (`[workers] merge_wait_minutes`). Zero: no waiter.
@@ -78,7 +83,14 @@ pub struct MergePolicy {
 
 impl MergePolicy {
     pub fn options(&self) -> crate::worktree::MergeOptions {
-        crate::worktree::MergeOptions { verify: self.verify.clone(), verify_timeout: self.verify_timeout }
+        crate::worktree::MergeOptions {
+            verify: self.stage_command(self.premerge_command.as_deref()).map(str::to_owned),
+            verify_timeout: self.verify_timeout,
+        }
+    }
+
+    fn stage_command<'a>(&'a self, stage: Option<&'a str>) -> Option<&'a str> {
+        stage.or(self.verify.as_deref()).filter(|cmd| !cmd.trim().is_empty())
     }
 }
 
@@ -86,8 +98,19 @@ impl MergePolicy {
 pub struct ChildLimits {
     pub trust: Option<bool>,
     pub max_turns: u32,
-    pub token_budget: u64,
+    /// `None` = unlimited (the default): no `--token-budget` is passed.
+    pub token_budget: Option<u64>,
     pub timeout: Duration,
+}
+
+/// The per-child budget actually passed to a child: the configured
+/// `[agent] token_budget` (`None` = unlimited) capped by the account
+/// `[budget]` remainder when one applies.
+pub(crate) fn effective_token_budget(configured: Option<u64>, remaining: Option<u64>) -> Option<u64> {
+    match (configured, remaining) {
+        (Some(c), Some(r)) => Some(c.min(r)),
+        (c, r) => c.or(r),
+    }
 }
 
 impl Default for ChildLimits {
@@ -108,13 +131,33 @@ impl ChildLaunchSpec {
         let workers = cfg.workers.clone().unwrap_or_default();
         let verify = cfg.verify.clone().unwrap_or_default();
         self.merge = MergePolicy {
-            verify: verify.command.filter(|c| !c.trim().is_empty()),
+            verify: verify.command,
+            premerge_command: verify.premerge_command,
+            postbatch_command: verify.postbatch_command,
             verify_timeout: verify.timeout_secs.map(Duration::from_secs),
             wait: Duration::from_secs(60 * workers.merge_wait_minutes.unwrap_or(10)),
             auto_worktree: workers.auto_worktree.unwrap_or(false),
         };
         self.routing = WorkerRouting::new(home, store, cfg, &parent).map(Arc::new);
         self.parent = Some(parent);
+    }
+
+    /// The post-batch check Fast integration rounds run, when the profile
+    /// prefers Fast and a post-batch check is configured.
+    pub(crate) fn fast_round_check(&self) -> Option<super::fast_rounds::Check> {
+        if self.routing.as_ref()?.preference != Some(crate::config::WorkPreference::Fast) {
+            return None;
+        }
+        let command = self.merge.stage_command(self.merge.postbatch_command.as_deref())?;
+        Some(super::fast_rounds::Check {
+            command: command.to_owned(),
+            timeout: self.merge.verify_timeout.unwrap_or(crate::worktree::DEFAULT_VERIFY_TIMEOUT),
+        })
+    }
+
+    /// Hold a Fast round open on `repo` while some activity may merge there.
+    fn fast_round(&self, repo: &Path, outbox: Option<&Arc<AgentRegistry>>) -> Option<super::fast_rounds::Lease> {
+        self.fast_round_check().map(|check| super::fast_rounds::Lease::begin(repo, check, outbox.cloned()))
     }
 }
 
@@ -128,7 +171,7 @@ pub fn set_launch_spec(spec: ChildLaunchSpec) {
     }
 }
 
-/// Change the installed launch settings in place (a `/orchestrator use`
+/// Change the installed launch settings in place (a `/profile use`
 /// switched the model/endpoint/key). No-op when none was installed.
 pub fn update_launch_spec(f: impl FnOnce(&mut ChildLaunchSpec)) {
     if let Some(spec) = LAUNCH_SPEC.write().unwrap_or_else(|e| e.into_inner()).as_mut() {
@@ -142,6 +185,16 @@ fn installed_launch_spec() -> Option<ChildLaunchSpec> {
 
 pub fn worker_routing() -> Option<Arc<WorkerRouting>> {
     LAUNCH_SPEC.read().unwrap_or_else(|e| e.into_inner()).as_ref()?.routing.clone()
+}
+
+/// The orchestrator's own endpoint (the routing parent), if installed.
+pub fn parent_endpoint() -> Option<ResolvedEndpoint> {
+    LAUNCH_SPEC.read().unwrap_or_else(|e| e.into_inner()).as_ref()?.parent.clone()
+}
+
+/// `budget.max_frontier_parallel`, if configured.
+pub fn frontier_parallel_limit() -> Option<usize> {
+    LAUNCH_SPEC.read().unwrap_or_else(|e| e.into_inner()).as_ref()?.budget.max_frontier_parallel
 }
 
 pub(crate) fn worker_usage() -> Option<agent_registry::WorkerUsage> {
@@ -238,7 +291,6 @@ struct AgentItem {
     role: Option<String>,
     tools: Option<Vec<String>>,
     model: Option<String>,
-    model_reason: Option<String>,
     description: Option<String>,
     /// The agent's name for people (`agent::names`).
     name: Option<String>,
@@ -248,6 +300,10 @@ struct AgentItem {
     /// M5: declared write scope (path globs). Advisory: shown to the
     /// agent and checked pairwise for overlap in parallel batches.
     scope: Vec<String>,
+    /// The orchestrator's difficulty estimate before dispatch
+    /// (`easy`|`medium`|`hard`), recorded as `difficulty:` in the brief
+    /// front matter for task feedback (`crate::feedback`).
+    difficulty: Option<String>,
 }
 
 /// Decide which mode the arguments select, enforcing exactly-one-of
@@ -304,10 +360,15 @@ fn parse_item(it: &Value, prefix: &str) -> Result<AgentItem, String> {
     let cwd = opt_str_field(it, prefix, "cwd")?;
     let role = opt_str_field(it, prefix, "role")?;
     let model = opt_str_field(it, prefix, "model")?;
-    let model_reason = opt_str_field(it, prefix, "model_reason")?;
     let description = opt_str_field(it, prefix, "description")?;
     let name = opt_str_field(it, prefix, "name")?;
     let isolation = opt_str_field(it, prefix, "isolation")?;
+    let difficulty = opt_str_field(it, prefix, "difficulty")?;
+    if let Some(v) = &difficulty {
+        if crate::feedback::Difficulty::parse(v).is_none() {
+            return Err(format!("`{}` must be \"easy\", \"medium\" or \"hard\"", errkey(prefix, "difficulty")));
+        }
+    }
     if let Some(v) = &isolation {
         if v != "worktree" {
             return Err(format!(
@@ -367,11 +428,11 @@ fn parse_item(it: &Value, prefix: &str) -> Result<AgentItem, String> {
         role,
         tools,
         model,
-        model_reason,
         description,
         name,
         isolation,
         scope,
+        difficulty: difficulty.map(|d| d.trim().to_ascii_lowercase()),
     })
 }
 
@@ -416,11 +477,15 @@ fn resolve_cwd(base: &Path, rel: Option<&str>) -> PathBuf {
 
 /// Compact per-item metadata for aggregation output.
 fn item_meta(agent: &str, out: &ToolOutput) -> Value {
-    json!({
+    let mut item = json!({
         "agent": agent,
         "finish_reason": out.metadata.as_ref().and_then(|m| m.get("finish_reason").cloned()),
         "usage": out.metadata.as_ref().and_then(|m| m.get("usage").cloned()),
-    })
+    });
+    if let Some(timings) = out.metadata.as_ref().and_then(|m| m.get("timings")) {
+        item["timings"] = timings.clone();
+    }
+    item
 }
 
 /// Aggregate parallel results (in submission order) into one output:
@@ -545,8 +610,10 @@ impl Tool for AgentTool {
 
     fn spec(&self) -> ToolSpec {
         let routing = self.spec.as_ref().map_or_else(worker_routing, |s| s.routing.clone());
-        let model = worker_model_schema(routing.as_deref());
-        let model_reason = json!({"type":"string", "maxLength":200, "description":"Optional brief reason for choosing this worker model."});
+        // Single-endpoint mode only (no profile worker routing): the field is
+        // removed below whenever a profile routes workers, and an explicit
+        // `model` is then refused, so the LLM never chooses worker models.
+        let model = json!({"type":"string", "description":"optional: model id; must be served by the active provider; defaults to yours."});
         let mut spec = ToolSpec {
             name: "agent".into(),
             description: concat!(
@@ -563,13 +630,13 @@ impl Tool for AgentTool {
                 "working through a sequence of dependent steps (chain mode) over ",
                 "several short, separate dispatches.\n\n",
                 "Provide EXACTLY ONE of three modes:\n",
-                "- single: {task, agent?, role?, tools?, model?, description?} — one ",
+                "- single: {task, agent?, role?, tools?, model?, description?, difficulty?} — one ",
                 "agent, returns its final answer.\n",
                 "- parallel: {tasks: [{task, agent?, role?, tools?, model?, ",
-                "description?, cwd?}, ...]} — runs concurrently (max 8 tasks, 4 at a ",
+                "description?, difficulty?, cwd?}, ...]} — runs concurrently (max 8 tasks, 4 at a ",
                 "time); returns a section per task.\n",
                 "- chain: {chain: [{task, agent?, role?, tools?, model?, ",
-                "description?, cwd?}, ...]} — runs sequentially; the literal ",
+                "description?, difficulty?, cwd?}, ...]} — runs sequentially; the literal ",
                 "`{previous}` in each task is replaced by the prior step's output ",
                 "(empty for the first step); stops at the first failed step."
             )
@@ -595,7 +662,6 @@ impl Tool for AgentTool {
                         "description": "optional: exactly these tools (by name); `agent` is never allowed."
                     },
                     "model": model,
-                    "model_reason": model_reason,
                     "description": {
                         "type": "string",
                         "description": "optional: short label (aim for 3-6 words; may be truncated if longer), shown in listings."
@@ -604,10 +670,15 @@ impl Tool for AgentTool {
                         "type": "string",
                         "description": "optional: the agent's name, shown to the user in place of its id: pick the one that suits the task from this session's agent names in your instructions; never reuse one."
                     },
+                    "difficulty": {
+                        "type": "string",
+                        "enum": ["easy", "medium", "hard"],
+                        "description": "optional: your estimate of this task's difficulty before dispatch (easy | medium | hard); recorded for task feedback."
+                    },
                     "isolation": {
                         "type": "string",
                         "enum": ["worktree"],
-                        "description": "optional: run the agent in its own git worktree/branch (opt-in). Outside a git repo this is ignored with a warning; on finish an unchanged worktree is removed, a changed one is merged or (on conflict) kept with the branch for manual follow-up."
+                        "description": "optional: run the agent in its own git worktree/branch (opt-in). The task is not dispatched if Git or the worktree is unavailable; on finish an unchanged worktree is removed, a changed one is merged or (on conflict) kept with the branch for manual follow-up."
                     },
                     "tasks": {
                         "type": "array",
@@ -621,10 +692,10 @@ impl Tool for AgentTool {
                                 "role": {"type": "string", "description": "optional: role prompt for this agent (added to the general-purpose prompt, or replacing a named agent's prompt)."},
                                 "tools": {"type": "array", "items": {"type": "string"}, "description": "optional: exactly these tools (by name); `agent` is never allowed."},
                                 "model": model,
-                                "model_reason": model_reason,
+                                "difficulty": {"type": "string", "enum": ["easy", "medium", "hard"], "description": "optional: your estimate of this task's difficulty before dispatch (easy | medium | hard); recorded for task feedback."},
                                 "description": {"type": "string", "description": "optional: short label (aim for 3-6 words; may be truncated if longer), shown in listings."},
                                 "name": {"type": "string", "description": "optional: the agent's name, shown to the user in place of its id: pick the one that suits the task from this session's agent names in your instructions; never reuse one."},
-                                "isolation": {"type": "string", "enum": ["worktree"], "description": "optional: run this task in its own git worktree/branch; merged into the main tree through a serialized queue when it finishes."},
+                                "isolation": {"type": "string", "enum": ["worktree"], "description": "optional: run this task in its own git worktree/branch; merged into the main tree through a serialized queue when it finishes. The task is not dispatched if isolation is unavailable."},
                                 "scope": {"type": "array", "items": {"type": "string"}, "description": "optional: path globs this task will write (e.g. [\"src/net/**\"]). Advisory: told to the agent, and overlapping scopes across the batch produce a warning."}
                             },
                             "required": ["task"]
@@ -642,7 +713,7 @@ impl Tool for AgentTool {
                                 "role": {"type": "string", "description": "optional: role prompt for this agent (added to the general-purpose prompt, or replacing a named agent's prompt)."},
                                 "tools": {"type": "array", "items": {"type": "string"}, "description": "optional: exactly these tools (by name); `agent` is never allowed."},
                                 "model": model,
-                                "model_reason": model_reason,
+                                "difficulty": {"type": "string", "enum": ["easy", "medium", "hard"], "description": "optional: your estimate of this task's difficulty before dispatch (easy | medium | hard); recorded for task feedback."},
                                 "description": {"type": "string", "description": "optional: short label (aim for 3-6 words; may be truncated if longer), shown in listings."},
                                 "name": {"type": "string", "description": "optional: the agent's name, shown to the user in place of its id: pick the one that suits the task from this session's agent names in your instructions; never reuse one."}
                             },
@@ -665,11 +736,13 @@ impl Tool for AgentTool {
                 }
             }),
         };
-        if routing.is_none() {
+        if routing.is_some() {
+            // Profile routing chooses worker models in code; the orchestrator
+            // has no model field to fill in.
             let p = &mut spec.parameters["properties"];
-            p.as_object_mut().unwrap().remove("model_reason");
+            p.as_object_mut().unwrap().remove("model");
             for list in ["tasks", "chain"] {
-                p[list]["items"]["properties"].as_object_mut().unwrap().remove("model_reason");
+                p[list]["items"]["properties"].as_object_mut().unwrap().remove("model");
             }
         }
         spec
@@ -777,7 +850,7 @@ const DENIED_TOOLS: &[&str] = &["agent", "subagent"];
 /// Main-process-only control tools (CTL-02/03/04): never valid as an
 /// inline `tools` override and never passed to a child's `--tools`
 /// (T-04-06). Checked case-insensitively, same as [`DENIED_TOOLS`].
-pub(crate) const CONTROL_TOOLS: &[&str] = &["send_message", "stop_agent", "list_agents"];
+pub(crate) const CONTROL_TOOLS: &[&str] = &["send_message", "stop_agent", "list_agents", "pause_agent", "resume_agent"];
 
 /// Canonicalize and validate an inline `tools` override before spawn
 /// (D-04). Rejects deny-listed names (`agent`/`subagent`, elevation of
@@ -870,31 +943,6 @@ fn validate_tools_with(tools: &[String], mcp_available: &[String]) -> Result<Vec
     Ok(out)
 }
 
-fn worker_model_schema(routing: Option<&WorkerRouting>) -> Value {
-    match routing {
-        None => json!({"type":"string", "description":"optional: model id; must be served by the active provider; defaults to yours."}),
-        Some(r) => {
-            let description = if r.preference.is_some() {
-                "Omit: the active profile selects the worker model."
-            } else { match r.mode {
-                crate::config::RoutingMode::Fixed => "Fixed routing ignores this field; omit it.",
-                crate::config::RoutingMode::Triage => "Optional suggestion: a router model picks the worker model and falls back to this account/model; omit for the default.",
-                crate::config::RoutingMode::Orchestrator if r.default_is_own() => "Optional account/model from the worker roster; omit to use your own model.",
-                crate::config::RoutingMode::Orchestrator => "Optional account/model from the worker roster; omit for the default.",
-            }};
-            if r.default_is_own() && !r.has_choice() {
-                // Only the default is available: a one-item enum is noise.
-                return json!({"type":"string", "description":"Omit: no alternate worker models are available; workers use your own model."});
-            }
-            let ids = r.ids();
-            // An empty JSON Schema enum is invalid; there are no legal
-            // explicit choices in this case.
-            if ids.is_empty() { json!({"type":"string", "not": {}, "description":description}) }
-            else { json!({"type":"string", "enum":ids, "description":description}) }
-        }
-    }
-}
-
 /// Validate an inline `model` override before spawn (D-05 safe
 /// default): the parent's own configured model is always accepted
 /// (case-insensitive); otherwise the model must be a known id served by
@@ -971,6 +1019,13 @@ fn build_item_config(
             Err(e) => return Err(soft_error(e)),
         }
     }
+    if let (Some(_), Some(routing)) = (&item.model, &l.spec.routing) {
+        let policy = routing.preference.map_or("fixed worker default", |p| p.label());
+        return Err(soft_error(format!(
+            "`model` is not accepted: the active profile ({policy}) selects worker models. \
+             Omit it; pin a model with [workers.overrides] or an agent file's `model:`."
+        )));
+    }
     if let Some(model) = item.model.as_ref().filter(|_| l.spec.routing.is_none()) {
         let vendor = l.spec.parent.as_ref().map(|p| p.vendor());
         if let Err(e) = validate_legacy_model(model, l.spec.parent.as_ref().map(|p| p.model.as_str()), vendor.as_ref().map(|v| v.id())) {
@@ -980,50 +1035,52 @@ fn build_item_config(
     Ok(cfg)
 }
 
-/// M6: ask the triage for a worker model when `routing = "triage"` and no
-/// override or agent file pins one. `None` means "no triage involved";
-/// `Some(Err)` is a triage failure the dispatch falls back from. Never fails
-/// the dispatch itself and never waits longer than the triage timeout.
-async fn triage_item(
+/// Outcome of Auto's decision step. Status labels are fixed strings;
+/// neither a service reply nor an error body is persisted as such.
+struct DecisionRun {
+    /// The eligible candidate the decision service chose.
+    pick: Option<String>,
+    status: String,
+}
+
+impl DecisionRun {
+    fn status(status: impl Into<String>) -> Self { Self { pick: None, status: status.into() } }
+}
+
+/// Auto only: ask the configured decision service (once) to choose among
+/// the candidates that pass every dispatch guard. Without a service there
+/// is no call at all; the caller picks uniformly at random.
+async fn decide_item(
     l: &Launcher, cfg: &AgentConfig, item: &AgentItem, task: &str, cwd: &Path,
-) -> Option<Result<crate::router::TriageDecision, String>> {
+) -> Option<DecisionRun> {
     let routing = l.spec.routing.as_ref()?;
-    if routing.mode != crate::config::RoutingMode::Triage || routing.pinned(&cfg.name, item.role.as_deref(), cfg.model.as_deref()) {
-        return None;
+    if routing.preference != Some(crate::config::WorkPreference::Auto) { return None; }
+    if routing.pinned(&cfg.name, item.role.as_deref(), cfg.model.as_deref()) {
+        return Some(DecisionRun::status("skipped: pinned model"));
     }
     let additional = crate::config::project_worker_pool(cwd).ok()?;
-    let parent = l.spec.parent.as_ref()?;
-    let profile_auto = routing.preference.is_some();
     let needs = BriefNeeds::new(task, if cfg.system_prompt.trim().is_empty() { &cfg.description } else { &cfg.system_prompt });
-    let roster: Vec<&WorkerModel> = routing.models.iter().filter(|m| {
-        routing.allows(m, additional.as_ref()) && (!profile_auto || needs.check(m).is_ok())
+    let mut candidates: Vec<&WorkerModel> = routing.models.iter().filter(|m| {
+        routing.allows(m, additional.as_ref()) && needs.check(m).is_ok()
             && worker_block(&l.registry, &l.spec, &m.account, &m.model).is_none()
     }).collect();
-    if roster.is_empty() || (profile_auto && roster.len() == 1) {
-        return None;
+    if candidates.is_empty() {
+        return Some(DecisionRun::status("skipped: no eligible candidates"));
     }
-    let role = item.role.as_deref().or((!cfg.description.trim().is_empty()).then_some(cfg.description.as_str()));
-    let input = crate::router::TriageInput { brief: task, description: item.description.as_deref(), role, roster: &roster };
-    let provider = match &routing.triage_provider {
-        Some(p) => p.as_ref(),
-        None => {
-            let Ok(ep) = routing.triage_endpoint(parent, |k| std::env::var(k).ok()) else {
-                // Never echo a resolver error: it can name key sources.
-                return Some(Err("triage model unavailable".into()));
-            };
-            if let Some(reason) = worker_block(&l.registry, &l.spec, &ep.account_id, &ep.model) {
-                return Some(Err(format!("triage: {reason}")));
-            }
-            let built = crate::provider::build(
-                crate::provider::ApiKind::from_config_opt(ep.api_kind.as_deref()), &ep.base_url, &ep.api_key, &ep.model, Some(ep.vendor()), ep.inline_think_tags,
-            );
-            let built = crate::provider::latency::wrap(built, Some(routing.home.clone()), &ep.account_id, &ep.model);
-            let mut out = crate::router::ask(built.as_ref(), &input, routing.triage_timeout).await;
-            if let Ok(d) = out.as_mut() { d.reason = redact(&redact(&d.reason, &ep), parent); }
-            return Some(out);
-        }
+    if candidates.len() == 1 {
+        return Some(DecisionRun::status("skipped: only one eligible candidate"));
+    }
+    let Some(service) = routing.decision.as_ref() else {
+        return Some(DecisionRun::status("random: no decision service"));
     };
-    Some(crate::router::ask(provider, &input, routing.triage_timeout).await)
+    // Present options in a random order so position carries no signal.
+    routing.shuffle(&mut candidates);
+    let role = item.role.as_deref().or((!cfg.description.trim().is_empty()).then_some(cfg.description.as_str()));
+    let input = crate::decision::Input { summary: task, description: item.description.as_deref(), role, candidates: &candidates };
+    Some(match crate::decision::ask(service, &input, |k| std::env::var(k).ok()).await {
+        Ok(id) => DecisionRun { pick: Some(id), status: "decision service chose".into() },
+        Err(f) => DecisionRun::status(format!("decision service {}; random fallback", f.label())),
+    })
 }
 
 /// Resolve + override + validate + run one dispatch item, waiting for it.
@@ -1044,8 +1101,10 @@ async fn run_item(
         Ok(cfg) => cfg,
         Err(soft) => return soft,
     };
-    let triaged = triage_item(l, &cfg, item, task, run_cwd).await;
-    match prepare_routed_run(l, &cfg, task, run_cwd, item.description.as_deref(), item.name.as_deref(), item.isolation.as_deref(), item.model.as_deref(), item.model_reason.as_deref(), item.role.as_deref(), triaged) {
+    let decided = decide_item(l, &cfg, item, task, run_cwd).await;
+    match prepare_routed_run(l, &cfg, task, run_cwd, item.description.as_deref(), item.name.as_deref(), item.isolation.as_deref(), item.role.as_deref(), decided)
+        .inspect(|p| record_difficulty(&p.dir, item.difficulty.as_deref()))
+    {
         Ok(prepared) if l.registry.detach_foreground() => spawn_detached(&l.registry, prepared).result().await,
         Ok(prepared) => run_body(&l.registry, prepared).await,
         Err(soft) => soft,
@@ -1066,10 +1125,27 @@ async fn run_item_background(
         Ok(cfg) => cfg,
         Err(soft) => return soft,
     };
-    let triaged = triage_item(l, &cfg, item, task, run_cwd).await;
-    match prepare_routed_run(l, &cfg, task, run_cwd, item.description.as_deref(), item.name.as_deref(), item.isolation.as_deref(), item.model.as_deref(), item.model_reason.as_deref(), item.role.as_deref(), triaged) {
+    let decided = decide_item(l, &cfg, item, task, run_cwd).await;
+    match prepare_routed_run(l, &cfg, task, run_cwd, item.description.as_deref(), item.name.as_deref(), item.isolation.as_deref(), item.role.as_deref(), decided)
+        .inspect(|p| record_difficulty(&p.dir, item.difficulty.as_deref()))
+    {
         Ok(prepared) => spawn_background(&l.registry, prepared),
         Err(soft) => soft,
+    }
+}
+
+/// Persist the orchestrator's prior difficulty estimate as `difficulty:`
+/// in the brief front matter, where task feedback reads it at finish.
+fn record_difficulty(dir: &Path, difficulty: Option<&str>) {
+    let Some(d) = difficulty else { return };
+    let _guard = crate::agent::brief::brief_write_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let path = dir.join("brief.md");
+    if let Ok(content) = std::fs::read_to_string(&path) {
+        if let Some(updated) = crate::agent::brief::upsert_front_matter_field(&content, "difficulty", d) {
+            if let Err(e) = write_private(&path, &updated) {
+                crate::note!("nanopi: debug: cannot record difficulty ({}): {e}", path.display());
+            }
+        }
     }
 }
 
@@ -1129,8 +1205,10 @@ async fn run_parallel(
     scope: AgentScope,
     base_cwd: &Path,
 ) -> ToolOutput {
+    let started = Instant::now();
+    let _rounds = batch_rounds(l, base_cwd, &items);
     let mut notes = scope_overlap_warnings(&items);
-    if let Some(n) = apply_auto_worktree(&l.spec.merge, &mut items, base_cwd) {
+    if let Some(n) = apply_auto_worktree(&l.spec.merge, &mut items) {
         notes.push(n);
     }
     let futs = items.into_iter().map(|item| {
@@ -1146,14 +1224,30 @@ async fn run_parallel(
         }
     });
     let results: Vec<(String, ToolOutput)> = join_all(futs).await;
-    if let Some(v) = batch_verify(&l.spec.merge, base_cwd, results.iter().map(|(_, o)| o)).await {
+    let mut out = format_parallel(&results);
+    if let Some(v) = batch_verify(&l.spec, results.iter().map(|(_, o)| o), &mut out).await {
         notes.push(v);
     }
-    let mut out = format_parallel(&results);
     if !notes.is_empty() {
         out.content = format!("{}\n\n{}", notes.join("\n"), out.content);
     }
+    if let Some(meta) = out.metadata.as_mut() {
+        meta["batch_elapsed_ms"] = json!(duration_ms(started.elapsed()));
+    }
     out
+}
+
+/// Fast: keep the round of every repo a batch works in open for the whole
+/// batch, so a gap between items (a chain step, a slow triage) does not
+/// settle the round early.
+fn batch_rounds(l: &Launcher, base: &Path, items: &[AgentItem]) -> Vec<super::fast_rounds::Lease> {
+    if l.spec.fast_round_check().is_none() {
+        return Vec::new();
+    }
+    let repos: std::collections::BTreeSet<PathBuf> = items.iter()
+        .filter_map(|i| crate::worktree::detect(&resolve_cwd(base, i.cwd.as_deref())))
+        .collect();
+    repos.iter().filter_map(|repo| l.spec.fast_round(repo, Some(&l.registry))).collect()
 }
 
 /// Tell the agent the write scope it was given (advisory, M5).
@@ -1216,45 +1310,101 @@ fn scope_overlap_warnings(items: &[AgentItem]) -> Vec<String> {
 
 /// Tools that can change files: no explicit list means the default set.
 fn writes_files(item: &AgentItem) -> bool {
-    item.tools.as_ref().is_none_or(|t| t.iter().any(|t| matches!(t.as_str(), "write" | "edit" | "bash")))
+    item.tools.as_ref().is_none_or(|tools| tools.iter().any(|tool| {
+        matches!(crate::tool::normalize_tool_name(tool).as_str(), "write" | "edit" | "bash")
+    }))
 }
 
-/// M5 `[workers] auto_worktree`: give every write-capable task of a
-/// parallel batch (two or more of them) its own worktree when the batch
-/// runs in a git repo. Returns a note when it changed anything.
-fn apply_auto_worktree(policy: &MergePolicy, items: &mut [AgentItem], base_cwd: &Path) -> Option<String> {
+/// Require a worktree for every write-capable task in a parallel batch
+/// with two or more writers. Launch must enforce the requirement, even
+/// when Git is unavailable or a task's cwd is outside a repository.
+fn apply_auto_worktree(policy: &MergePolicy, items: &mut [AgentItem]) -> Option<String> {
     if !policy.auto_worktree || items.iter().filter(|i| writes_files(i)).count() < 2 {
         return None;
     }
     let mut n = 0;
     for item in items.iter_mut().filter(|i| i.isolation.is_none() && writes_files(i)) {
-        if crate::worktree::detect(&resolve_cwd(base_cwd, item.cwd.as_deref())).is_some() {
-            item.isolation = Some("worktree".into());
-            n += 1;
-        }
+        item.isolation = Some("worktree".into());
+        n += 1;
     }
-    (n > 0).then(|| format!("auto_worktree: isolated {n} parallel write task(s) in their own worktrees"))
+    (n > 0).then(|| format!("auto_worktree: required isolation for {n} parallel write task(s)"))
 }
 
-/// M5: after a batch that merged at least one worktree, run `[verify]`
-/// once on the main tree (integration check), under the merge queue so
-/// no merge lands mid-run. `None` when there is nothing to report.
-async fn batch_verify<'a>(policy: &MergePolicy, base_cwd: &Path, outs: impl Iterator<Item = &'a ToolOutput>) -> Option<String> {
-    let cmd = policy.verify.clone()?;
-    let merged = outs.filter(|o| o.metadata.as_ref().is_some_and(|m| m["worktree_outcome"] == "merged")).count();
-    if merged == 0 {
+/// Run the integration check once per repo in which this batch landed
+/// changes, with that repo's merge queue held for the duration of the check.
+/// Under Fast the check belongs to the repo's integration round instead
+/// (see `fast_rounds`), so the batch only says it was deferred.
+async fn batch_verify<'a>(
+    spec: &ChildLaunchSpec, outs: impl Iterator<Item = &'a ToolOutput>, batch: &mut ToolOutput,
+) -> Option<String> {
+    let policy = &spec.merge;
+    let cmd = policy.stage_command(policy.postbatch_command.as_deref())?;
+    let mut repos = BTreeMap::new();
+    for meta in outs.filter_map(|o| o.metadata.as_ref()).filter(|m| m["worktree_outcome"] == "merged") {
+        if let Some(root) = meta["worktree_repo"].as_str() {
+            repos.entry(PathBuf::from(root)).or_insert_with(Vec::new)
+                .push(meta["agent_dir"].as_str().map(PathBuf::from));
+        }
+    }
+    if repos.is_empty() {
         return None;
     }
-    let root = crate::worktree::detect(base_cwd)?;
-    let timeout = policy.options().verify_timeout.unwrap_or(Duration::from_secs(600));
-    let v = tokio::task::spawn_blocking(move || {
-        crate::worktree::with_merge_lock(&root, || crate::worktree::run_verify(&cmd, &root, timeout))
-    }).await.ok()?;
-    Some(if v.ok {
-        format!("integration verify on main tree after {merged} merge(s): passed ({})", v.detail)
-    } else {
-        format!("integration verify on main tree after {merged} merge(s): FAILED — {}", v.detail)
-    })
+    if spec.fast_round_check().is_some() {
+        if let Some(meta) = batch.metadata.as_mut() {
+            meta["integration_verify"] = json!("deferred");
+        }
+        let merged: usize = repos.values().map(Vec::len).sum();
+        return Some(format!(
+            "integration verify after {merged} merge(s): deferred (Fast) — runs once on the main tree when all Fast \
+             worker activity and pending merges there have settled; the result arrives as a separate agent report"
+        ));
+    }
+    let timeout = policy.verify_timeout.unwrap_or(crate::worktree::DEFAULT_VERIFY_TIMEOUT);
+    let multiple_repos = repos.len() > 1;
+    let mut lines = Vec::new();
+    let mut passed = true;
+    let mut verification_ms = 0u64;
+    let mut measured = false;
+    for (root, contributors) in repos {
+        let merged = contributors.len();
+        let tree = if multiple_repos { format!("main tree {}", root.display()) } else { "main tree".into() };
+        let cmd = cmd.to_owned();
+        let result = tokio::task::spawn_blocking(move || {
+            let (v, ms) = crate::worktree::with_merge_lock(&root, || {
+                let started = Instant::now();
+                let v = crate::worktree::run_verify(&cmd, &root, timeout);
+                (v, duration_ms(started.elapsed()))
+            });
+            let timings = LifecycleTimings { postbatch_verify_ms: Some(ms), ..Default::default() };
+            for dir in contributors.into_iter().flatten() {
+                timings.publish(&dir, POSTBATCH_TIMING);
+            }
+            (v, ms)
+        }).await;
+        let (ok, detail, timing) = match result {
+            Ok((v, ms)) => {
+                measured = true;
+                verification_ms = verification_ms.saturating_add(ms);
+                (v.ok, v.detail, format!(" [{ms} ms]"))
+            }
+            Err(e) => (false, format!("could not complete integration check: {e}"), String::new()),
+        };
+        passed &= ok;
+        let summary = if ok {
+            format!("passed ({detail})")
+        } else {
+            format!("FAILED — changes were already merged; no rollback was performed. {detail}")
+        };
+        lines.push(format!("integration verify on {tree} after {merged} merge(s): {summary}{timing}"));
+    }
+    if let Some(meta) = batch.metadata.as_mut() {
+        meta["integration_verify"] = json!(if passed { "passed" } else { "failed" });
+        if measured {
+            meta["postbatch_verify_ms"] = json!(verification_ms);
+        }
+    }
+    batch.is_error |= !passed;
+    Some(lines.join("\n"))
 }
 
 /// Run a `chain`: steps in order, each seeing the prior step's output
@@ -1293,6 +1443,9 @@ async fn run_chain_steps(
     scope: AgentScope,
     base_cwd: &Path,
 ) -> ToolOutput {
+    let started = Instant::now();
+    // Fast: one round across all steps, not one per step.
+    let _rounds = batch_rounds(l, base_cwd, &items);
     let mut previous = String::new();
     let mut steps: Vec<(String, ToolOutput)> = Vec::new();
     for item in items {
@@ -1312,8 +1465,11 @@ async fn run_chain_steps(
     }
     let failed_at = steps.iter().position(|(_, o)| o.is_error);
     let mut out = format_chain(&steps, failed_at);
-    if let Some(v) = batch_verify(&l.spec.merge, base_cwd, steps.iter().map(|(_, o)| o)).await {
+    if let Some(v) = batch_verify(&l.spec, steps.iter().map(|(_, o)| o), &mut out).await {
         out.content = format!("{v}\n\n{}", out.content);
+    }
+    if let Some(meta) = out.metadata.as_mut() {
+        meta["batch_elapsed_ms"] = json!(duration_ms(started.elapsed()));
     }
     out
 }
@@ -1341,9 +1497,10 @@ pub fn build_child_args(
         dir.join("transcript.jsonl").to_string_lossy().into_owned(),
         "--max-turns".into(),
         limits.max_turns.to_string(),
-        "--token-budget".into(),
-        limits.token_budget.to_string(),
     ];
+    if let Some(budget) = limits.token_budget {
+        a.extend(["--token-budget".into(), budget.to_string()]);
+    }
     if let Some(ep) = endpoint {
         let kind = match ep.effective_kind() { crate::provider::ApiKind::Openai => "openai", crate::provider::ApiKind::Anthropic => "anthropic" };
         a.extend(["--model".into(), ep.model.clone(), "--base-url".into(), ep.base_url.clone(),
@@ -1477,16 +1634,66 @@ struct StateGuard<'a> {
     /// its worktree — partial work must never be silently lost.
     worktree: Option<crate::worktree::Worktree>,
     merge: MergePolicy,
+    clock: WorkerClock,
+    /// Fast: keeps the repo's integration round open until the worktree
+    /// is finished (merged, or handed to a pending waiter).
+    round: Option<super::fast_rounds::Lease>,
+}
+
+/// Accumulate only the time spent acquiring permits and running child
+/// attempts. Routing, retry decisions and worktree operations are separate.
+#[derive(Default)]
+struct WorkerClock {
+    queue: Option<Duration>,
+    execution: Option<Duration>,
+    active: Option<(WorkerPhase, Instant)>,
+}
+
+#[derive(Clone, Copy)]
+enum WorkerPhase {
+    Queue,
+    Execution,
+}
+
+impl WorkerClock {
+    fn start(&mut self, phase: WorkerPhase) {
+        debug_assert!(self.active.is_none());
+        self.active = Some((phase, Instant::now()));
+    }
+
+    fn stop(&mut self) {
+        if let Some((phase, started)) = self.active.take() {
+            let total = match phase {
+                WorkerPhase::Queue => &mut self.queue,
+                WorkerPhase::Execution => &mut self.execution,
+            };
+            *total = Some(total.unwrap_or_default().saturating_add(started.elapsed()));
+        }
+    }
+
+    fn timings(&self) -> LifecycleTimings {
+        LifecycleTimings {
+            queue_ms: self.queue.map(duration_ms),
+            execution_ms: self.execution.map(duration_ms),
+            ..Default::default()
+        }
+    }
 }
 
 impl Drop for StateGuard<'_> {
     fn drop(&mut self) {
         if !self.done {
+            self.clock.stop();
+            let timings = self.clock.timings();
+            if !timings.is_empty() {
+                timings.publish(&self.dir, WORKER_TIMINGS);
+            }
             ensure_report(&self.dir, &self.id, AgentState::Stopped, "stopped by parent");
             if let Some(wt) = self.worktree.take() {
                 let dir = self.dir.clone();
                 let id = self.id.clone();
                 let merge = self.merge.clone();
+                let round = self.round.take();
                 // WR-01: this `drop` runs synchronously on whatever tokio
                 // worker thread is polling the cancelled/dropped future
                 // (it is a plain `Drop::drop`, which cannot `.await`).
@@ -1506,14 +1713,21 @@ impl Drop for StateGuard<'_> {
                 // drop having finished by the time it returns).
                 if let Ok(handle) = tokio::runtime::Handle::try_current() {
                     handle.spawn_blocking(move || {
-                        finish_worktree_and_record(&dir, &id, &wt, &merge);
+                        finish_worktree_and_record(&dir, &id, &wt, &merge, round.as_ref());
                     });
                 } else {
                     // No runtime available (e.g. dropped outside any
                     // tokio context, such as a plain unit test) — fall
                     // back to the old synchronous behavior rather than
                     // silently losing the worktree.
-                    finish_worktree_and_record(&dir, &id, &wt, &merge);
+                    finish_worktree_and_record(&dir, &id, &wt, &merge, round.as_ref());
+                }
+            }
+            // Fast: a watched (unisolated) lease runs `git` when dropped.
+            if let Some(r) = self.round.take() {
+                match tokio::runtime::Handle::try_current() {
+                    Ok(handle) if r.watching() => { handle.spawn_blocking(move || drop(r)); }
+                    _ => drop(r),
                 }
             }
             self.reg.set_state(&self.id, AgentState::Stopped);
@@ -1527,23 +1741,46 @@ impl Drop for StateGuard<'_> {
 /// background waiter that retries until `policy.wait` runs out. Blocking
 /// (shells out to `git` and the verify command); every caller runs this
 /// via `spawn_blocking` so it never blocks a tokio worker thread.
-fn finish_worktree_and_record(dir: &Path, id: &str, wt: &crate::worktree::Worktree, policy: &MergePolicy) -> crate::worktree::WorktreeOutcome {
-    let outcome = crate::worktree::finish_with(wt, id, &policy.options());
-    record_worktree_outcome(dir, wt, &outcome);
+fn finish_worktree_and_record(
+    dir: &Path, id: &str, wt: &crate::worktree::Worktree, policy: &MergePolicy,
+    round: Option<&super::fast_rounds::Lease>,
+) -> (crate::worktree::WorktreeOutcome, LifecycleTimings) {
+    let opts = policy.options();
+    let mut verify: Option<Duration> = None;
+    let started = Instant::now();
+    let outcome = crate::worktree::finish_with_verify_observer(wt, id, &opts, |elapsed| {
+        verify = Some(elapsed);
+    });
+    // Includes Git preparation, lock wait and cleanup, but not verification
+    // or any later pending/manual retry.
+    let timings = LifecycleTimings {
+        merge_ms: Some(duration_ms(started.elapsed().saturating_sub(verify.unwrap_or_default()))),
+        premerge_verify_ms: verify.map(duration_ms),
+        ..Default::default()
+    };
+    timings.publish(dir, WORKTREE_TIMINGS);
+    record_worktree_outcome(dir, wt, &outcome, round);
     if matches!(outcome, crate::worktree::WorktreeOutcome::Pending { .. }) && !policy.wait.is_zero() {
-        spawn_pending_waiter(dir.to_path_buf(), id.to_string(), wt.clone(), policy.clone());
+        spawn_pending_waiter(dir.to_path_buf(), id.to_string(), wt.clone(), policy.clone(), round.map(|r| r.share()));
     }
-    outcome
+    (outcome, timings)
 }
 
 /// Append the outcome line to `report.md` and set `worktree_outcome:`.
-fn record_worktree_outcome(dir: &Path, wt: &crate::worktree::Worktree, outcome: &crate::worktree::WorktreeOutcome) {
+/// A landed merge joins the Fast integration round `round`, if any.
+fn record_worktree_outcome(
+    dir: &Path, wt: &crate::worktree::Worktree, outcome: &crate::worktree::WorktreeOutcome,
+    round: Option<&super::fast_rounds::Lease>,
+) {
     // A late retry (the pending waiter and `/agents merge` racing) finds
     // the worktree already gone; never let that bury a landed merge.
     if matches!(outcome, crate::worktree::WorktreeOutcome::Error(_))
         && matches!(recorded_worktree_outcome(dir).as_deref(), Some("merged" | "removed"))
     {
         return;
+    }
+    if let (Some(round), crate::worktree::WorktreeOutcome::Merged { .. }) = (round, outcome) {
+        round.merged(Some(dir));
     }
     let line = wt.report_line(outcome);
     let report_path = dir.join("report.md");
@@ -1576,14 +1813,17 @@ const PENDING_POLL: Duration = Duration::from_secs(15);
 /// Retry a pending merge until it lands, stops being pending (e.g. the
 /// user ran `/agents merge`), or the wait window closes. The final
 /// outcome, if it changed, is recorded and sent to the orchestrator.
-fn spawn_pending_waiter(dir: PathBuf, id: String, wt: crate::worktree::Worktree, policy: MergePolicy) {
+fn spawn_pending_waiter(
+    dir: PathBuf, id: String, wt: crate::worktree::Worktree, policy: MergePolicy,
+    round: Option<super::fast_rounds::Lease>,
+) {
     let _ = std::thread::Builder::new().name(format!("nanopi-merge-{id}")).spawn(move || {
         let deadline = std::time::Instant::now() + policy.wait;
         let still_pending = || recorded_worktree_outcome(&dir).as_deref() == Some("pending");
         let out = crate::worktree::wait_pending(&wt, &id, &policy.options(), deadline, PENDING_POLL, still_pending);
         let Some(out) = out else { return };
         if !matches!(out, crate::worktree::WorktreeOutcome::Pending { .. }) {
-            record_worktree_outcome(&dir, &wt, &out);
+            record_worktree_outcome(&dir, &wt, &out, round.as_ref());
         }
         let line = match &out {
             crate::worktree::WorktreeOutcome::Pending { .. } => format!(
@@ -1595,6 +1835,7 @@ fn spawn_pending_waiter(dir: PathBuf, id: String, wt: crate::worktree::Worktree,
         if let Some(reg) = agent_registry::global() {
             reg.push_entry(format!("[agent {id} worktree] {line}"));
         }
+        drop(round);
     });
 }
 
@@ -1617,11 +1858,17 @@ fn agent_worktree(reg: &AgentRegistry, id: &str) -> Result<(PathBuf, crate::work
 /// `/agents merge <id>`: put a kept worktree (pending, verify_failed,
 /// conflict fixed by hand or by `/agents resolve`) back through the merge
 /// queue now. Blocking: git plus the verify command.
-pub(crate) fn merge_agent_now(reg: &AgentRegistry, id: &str) -> Result<String, String> {
+pub(crate) fn merge_agent_now(reg: &Arc<AgentRegistry>, id: &str) -> Result<String, String> {
+    merge_agent_with(reg, &installed_launch_spec().unwrap_or_default(), id)
+}
+
+fn merge_agent_with(reg: &Arc<AgentRegistry>, spec: &ChildLaunchSpec, id: &str) -> Result<String, String> {
     let (dir, wt) = check_mergeable(reg, id)?;
-    let policy = installed_launch_spec().map(|s| s.merge).unwrap_or_default();
-    let out = crate::worktree::retry(&wt, id, &policy.options());
-    record_worktree_outcome(&dir, &wt, &out);
+    // Fast: a manual merge is integration activity too; after settling it
+    // starts (or joins) a round.
+    let round = spec.fast_round(&wt.repo_root, Some(reg));
+    let out = crate::worktree::retry(&wt, id, &spec.merge.options());
+    record_worktree_outcome(&dir, &wt, &out, round.as_ref());
     Ok(wt.report_line(&out))
 }
 
@@ -1669,10 +1916,10 @@ pub(crate) fn resolve_agent_conflict(reg: &Arc<AgentRegistry>, id: &str) -> Resu
         spec: installed_launch_spec().unwrap_or_default(),
         program: ChildProgram::default(),
     };
-    let task = resolve_brief(&wt, &main, &detail, l.spec.merge.verify.as_deref());
+    let task = resolve_brief(&wt, &main, &detail, l.spec.merge.stage_command(l.spec.merge.premerge_command.as_deref()));
     let cfg = AgentConfig::general_purpose();
     // Archived and gitignored under the main tree, but run in the worktree.
-    let mut prepared = prepare_routed_run(&l, &cfg, &task, &wt.repo_root, Some(&format!("resolve {id} conflict")), None, None, None, None, Some("conflict resolver"), None)
+    let mut prepared = prepare_routed_run(&l, &cfg, &task, &wt.repo_root, Some(&format!("resolve {id} conflict")), None, None, Some("conflict resolver"), None)
         .map_err(|o| o.content)?;
     prepared.command.current_dir(&wt.path);
     if let Some(plan) = prepared.plan.as_mut() { plan.cwd = wt.path.clone(); }
@@ -1680,21 +1927,28 @@ pub(crate) fn resolve_agent_conflict(reg: &Arc<AgentRegistry>, id: &str) -> Resu
     let fixer_task = fixer.clone();
     let reg2 = Arc::clone(reg);
     let (id2, policy) = (id.to_string(), l.spec.merge.clone());
+    // Fast: the round stays open from the resolver's start to the re-merge.
+    let round = l.spec.fast_round(&wt.repo_root, Some(reg));
     let id_for_note = id.to_string();
     let path_display = wt.path.display().to_string();
     handle.spawn(async move {
+        let mut round = round;
         let out = spawn_detached(&reg2, prepared).result().await;
         let line = if out.is_error {
             format!("resolver {fixer_task} failed; branch {} kept, not merged", wt.branch)
         } else {
             let (dir, wt2) = (dir.clone(), wt.clone());
-            tokio::task::spawn_blocking(move || {
+            let held = round.take();
+            let (line, held) = tokio::task::spawn_blocking(move || {
                 let out = crate::worktree::retry(&wt2, &id2, &policy.options());
-                record_worktree_outcome(&dir, &wt2, &out);
-                wt2.report_line(&out)
-            }).await.unwrap_or_else(|e| format!("worktree: error — {e}"))
+                record_worktree_outcome(&dir, &wt2, &out, held.as_ref());
+                (wt2.report_line(&out), held)
+            }).await.unwrap_or_else(|e| (format!("worktree: error — {e}"), None));
+            round = held;
+            line
         };
         reg2.push_entry(format!("[agent {orig} worktree, after resolve by {fixer_task}] {line}", orig = id_for_note));
+        drop(round);
     });
     Ok(format!("resolver {fixer} dispatched in {}; the branch goes through the merge queue again when it finishes", path_display))
 }
@@ -1833,20 +2087,16 @@ pub(crate) struct PreparedRun {
     route_note: Option<String>,
     timeout: Duration,
     /// ISO-01: the worktree the child runs in, when isolation was
-    /// requested and `git` was detected. `run_body` finishes it after
-    /// the child exits.
+    /// requested. `run_body` finishes it after the child exits.
     worktree: Option<crate::worktree::Worktree>,
-    /// ISO-01: isolation was requested but ignored (not a git repo / no
-    /// `git` on PATH, D-08) — surfaced to the model as a warning.
-    warning: Option<String>,
     /// The MCP tools this run's agent may call through the parent. Granted
     /// in `run_body`, which both dispatch paths and `send_message`
     /// continuation reach, so there is one place that has to be right.
     mcp: McpAccess,
-    /// A continuation whose original `tools` list could not be found
-    /// anywhere, so it runs with the default set; see [`prepare_continue`].
-    /// Always `false` for a fresh dispatch.
-    tools_unrecovered: bool,
+    continuation: bool,
+    /// Fast: this worker's activity in its repo's integration round, from
+    /// reservation until its worktree is finished.
+    round: Option<super::fast_rounds::Lease>,
 }
 
 /// The MCP tools an agent was dispatched with, and the channel that will
@@ -1882,6 +2132,16 @@ impl McpAccess {
             #[cfg(unix)]
             server: crate::mcp::ipc::global(),
         }
+    }
+
+    fn available(&self) -> bool {
+        if self.tools.is_empty() { return true; }
+        #[cfg(unix)]
+        if let Some(server) = &self.server {
+            let names = server.tool_names();
+            return server.socket_path().exists() && self.tools.iter().all(|tool| names.contains(tool));
+        }
+        false
     }
 }
 
@@ -1937,13 +2197,6 @@ impl Drop for McpGrant {
 }
 
 impl PreparedRun {
-    /// Whether this is a continuation that had to fall back to the default
-    /// tool set because no record of its `tools` list survived. The caller
-    /// tells the model, as it does for MCP tools that do not carry over.
-    pub(crate) fn tools_unrecovered(&self) -> bool {
-        self.tools_unrecovered
-    }
-
     /// `.nanopi/agents/<run>/<id>/`, for `{id, state, archive_path}`.
     fn archive_path(&self) -> String {
         self.dir.to_string_lossy().into_owned()
@@ -1969,15 +2222,12 @@ fn names_in_use(reg: &AgentRegistry, except: &str) -> Vec<String> {
 }
 
 fn resolve_worker_model(
-    spec: &ChildLaunchSpec, agent: &AgentConfig, cwd: &Path, choice: Option<&str>, reason: Option<&str>, role: Option<&str>,
+    spec: &ChildLaunchSpec, agent: &AgentConfig, cwd: &Path, role: Option<&str>,
 ) -> Result<(Option<ResolvedEndpoint>, RouteRecord), ToolOutput> {
     if let (Some(routing), Some(parent)) = (&spec.routing, &spec.parent) {
         let restriction = crate::config::project_worker_pool(cwd).map_err(soft_error)?;
-        let (ep, mut route) = routing.resolve(parent, &agent.name, role, agent.model.as_deref(), choice, reason,
+        let (ep, route) = routing.resolve(parent, &agent.name, role, agent.model.as_deref(),
             restriction.as_ref(), |k| std::env::var(k).ok()).map_err(soft_error)?;
-        if let Some(reason) = route.reason.as_mut() {
-            *reason = redact(&redact(reason, parent), &ep).chars().take(200).collect();
-        }
         return Ok((Some(ep), route));
     }
     let endpoint = spec.parent.clone().map(|mut p| {
@@ -1991,7 +2241,8 @@ fn resolve_worker_model(
     let route = RouteRecord {
         account: endpoint.as_ref().map(|p| p.account_id.clone()),
         model: endpoint.as_ref().map(|p| p.model.clone()),
-        source: None, reason: None,
+        source: Some(if agent.model.is_some() { "agent_file" } else { "default" }.into()),
+        reason: Some(if agent.model.is_some() { "Agent file pins this model" } else { "Inherited parent endpoint" }.into()),
     };
     Ok((endpoint, route))
 }
@@ -2079,7 +2330,7 @@ impl WorkerPlan {
     fn command(&self, endpoint: &ResolvedEndpoint, dir: &Path, cwd: &Path, id: &str, remaining: Option<u64>) -> Command {
         let mut limits = self.spec.limits.clone();
         if let Some(remaining) = remaining {
-            limits.token_budget = limits.token_budget.min(remaining);
+            limits.token_budget = effective_token_budget(limits.token_budget, Some(remaining));
         }
         let mut command = self.program.command();
         command.args(build_child_args(&limits, dir, &self.tools, Some(endpoint))).current_dir(cwd);
@@ -2108,27 +2359,130 @@ fn persist_fallback_route(dir: &Path, route: &RouteRecord, previous: &ResolvedEn
                 .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid brief front-matter"))?;
         }
     }
-    super::file_state::atomic_write(&path, text.as_bytes())
+    // Update both records. An interruption between writes leaves them
+    // inconsistent, which disk adoption must reject, not guess through.
+    let record = dir.join(TOOLS_RECORD);
+    let mut data: Value = serde_json::from_slice(&std::fs::read(&record)?)?;
+    if !data.is_object() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid dispatch record"));
+    }
+    let saved = data.clone();
+    data["account"] = json!(route.account);
+    data["model"] = json!(route.model);
+    super::file_state::atomic_write(&record, &serde_json::to_vec(&data)?)?;
+    if let Err(e) = super::file_state::atomic_write(&path, text.as_bytes()) {
+        let _ = super::file_state::atomic_write(&record, &serde_json::to_vec(&saved)?);
+        return Err(e);
+    }
+    Ok(())
 }
 
-fn archive_first_attempt(dir: &Path) -> std::io::Result<()> {
+fn persist_attempt_cache(dir: &Path, usage: &Value) -> std::io::Result<()> {
+    let sample = usage.get("cache_sample").and_then(|v| {
+        serde_json::from_value::<crate::event::CacheSample>(v.clone()).ok()
+    }).and_then(crate::agent::brief::valid_cache_sample);
+    if let Some(sample) = sample {
+        let path = dir.join(crate::agent::brief::CACHE_SAMPLE_FILE);
+        crate::migration::publish(&path, &serde_json::to_string(&sample)?, true)?;
+    }
+    Ok(())
+}
+
+/// Unlike the general session reader, reject a missing or misplaced
+/// header and incomplete records without panicking on an empty file.
+fn read_attempt(path: &Path) -> Result<(crate::session::SessionHeader, Vec<crate::session::SessionEntry>), ()> {
+    use std::io::{BufRead, BufReader};
+    use crate::session::SessionEntry;
+    let mut lines = BufReader::new(std::fs::File::open(path).map_err(|_| ())?).lines();
+    let parse = |line: std::io::Result<String>| serde_json::from_str::<SessionEntry>(&line.map_err(|_| ())?).map_err(|_| ());
+    let SessionEntry::Header { version: 2, id, parent_id, cwd, model, base_url, name, .. } = parse(lines.next().ok_or(())?)? else {
+        return Err(());
+    };
+    let entries = lines.map(parse).collect::<Result<Vec<_>, _>>()?;
+    if entries.iter().any(|e| matches!(e, SessionEntry::Header { .. })) { return Err(()); }
+    Ok((crate::session::SessionHeader { id, parent_id, cwd: cwd.into(), model, base_url, name }, entries))
+}
+
+const REPLAY_BLOCK_FILE: &str = "tool-dispatched";
+
+pub(crate) fn replay_read_only(tool: &str) -> bool {
+    matches!(tool, "read" | "grep" | "find" | "ls" | "memory_search")
+}
+
+/// Whether a worker with this allowlist may change files (an empty list
+/// is the default tool set, which can).
+fn tools_can_write(tools: &[String]) -> bool {
+    tools.is_empty() || tools.iter().any(|t| !replay_read_only(&crate::tool::normalize_tool_name(t)))
+}
+
+/// Release a Fast round lease off the async executor when dropping it
+/// runs `git` (a watched unisolated writer).
+async fn release_round(round: Option<super::fast_rounds::Lease>) {
+    if let Some(r) = round.filter(super::fast_rounds::Lease::watching) {
+        let _ = tokio::task::spawn_blocking(move || drop(r)).await;
+    }
+}
+
+/// Record before dispatch, independently of best-effort session appends.
+pub(crate) fn block_replay(session: &Path) -> std::io::Result<()> {
+    let dir = session.parent().ok_or_else(|| std::io::Error::other("missing worker session directory"))?;
+    std::fs::OpenOptions::new().write(true).create(true).truncate(false)
+        .open(dir.join(REPLAY_BLOCK_FILE))?;
+    Ok(())
+}
+
+fn replay_check(dir: &Path, ep: &ResolvedEndpoint) -> Result<(), &'static str> {
+    use crate::session::SessionEntry;
+    match std::fs::symlink_metadata(dir.join(REPLAY_BLOCK_FILE)) {
+        Ok(_) => return Err("a potentially side-effecting tool was dispatched"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
+        Err(_) => return Err("could not verify worker replay evidence"),
+    }
+    let path = dir.join("transcript.jsonl");
+    let ambiguous = "started attempt transcript is missing, invalid, or ambiguous";
+    if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) { return Err(ambiguous); }
+    let (header, entries) = read_attempt(&path).map_err(|_| ambiguous)?;
+    if header.model != ep.model || header.base_url != ep.base_url { return Err(ambiguous); }
+    let mut calls = HashSet::new();
+    for entry in &entries {
+        match entry {
+            SessionEntry::ToolCall { id, tool_name, .. } => {
+                if !replay_read_only(tool_name) {
+                    return Err("a potentially side-effecting tool was dispatched");
+                }
+                if !calls.insert(id) { return Err(ambiguous); }
+            }
+            SessionEntry::ToolResult { tool_call_id, .. } if !calls.remove(tool_call_id) => return Err(ambiguous),
+            SessionEntry::ModelChange { .. } => return Err(ambiguous),
+            _ => {}
+        }
+    }
+    if !calls.is_empty() { return Err(ambiguous); }
+    Ok(())
+}
+
+fn archive_first_attempt(dir: &Path, route: &RouteRecord, previous: &ResolvedEndpoint) -> std::io::Result<()> {
     let archive = dir.join("first-attempt");
     std::fs::create_dir(&archive)?;
     // Move files only after the child and its process group are gone.
     // If any move fails, restore files already moved and don't retry.
-    let files = ["transcript.jsonl", "report.md"];
+    let files = ["transcript.jsonl", "report.md", crate::agent::brief::CACHE_SAMPLE_FILE];
     let mut moved = Vec::new();
-    for file in files {
-        match std::fs::rename(dir.join(file), archive.join(file)) {
-            Ok(()) => moved.push(file),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
-            Err(e) => {
-                for file in moved { let _ = std::fs::rename(archive.join(file), dir.join(file)); }
-                return Err(e);
+    let result = (|| {
+        for file in files {
+            match std::fs::rename(dir.join(file), archive.join(file)) {
+                Ok(()) => moved.push(file),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
+                Err(e) => return Err(e),
             }
         }
+        persist_fallback_route(dir, route, previous)
+    })();
+    if result.is_err() {
+        for file in moved { let _ = std::fs::rename(archive.join(file), dir.join(file)); }
+        let _ = std::fs::remove_dir(&archive);
     }
-    Ok(())
+    result
 }
 
 fn prepare_run(
@@ -2140,31 +2494,34 @@ fn prepare_run(
     name: Option<&str>,
     isolation: Option<&str>,
 ) -> Result<PreparedRun, ToolOutput> {
-    prepare_routed_run(l, agent, task, cwd, label, name, isolation, None, None, None, None)
+    prepare_routed_run(l, agent, task, cwd, label, name, isolation, None, None)
 }
 
-/// Pick the first usable route from the preference order (Auto first
-/// promotes the Triage choice). Return the remaining roster for failover.
-fn select_profile_worker<'a>(
-    l: &Launcher, routing: &'a WorkerRouting, parent: &ResolvedEndpoint, needs: BriefNeeds,
+/// Pick the first usable route from the preference order. Auto tries the
+/// decision service's pick first, then the eligible roster in random order.
+/// Return the remaining roster for failover.
+fn select_profile_worker(
+    l: &Launcher, routing: &WorkerRouting, parent: &ResolvedEndpoint, needs: BriefNeeds,
     additional: Option<&crate::config::WorkersSection>,
-    triaged: Option<Result<crate::router::TriageDecision, String>>,
+    decided: Option<String>,
+    diagnostics: &mut crate::agent::brief::RouteDiagnostics,
 ) -> Result<(ResolvedEndpoint, RouteRecord, Vec<WorkerModel>, Option<String>), ToolOutput> {
-    let mut candidates = routing.ranked(additional);
-    let mut triage_pick = None;
+    let (mut candidates, latency) = routing.rank_with_latency(additional);
+    let auto = routing.preference == Some(crate::config::WorkPreference::Auto);
+    let mut decision_pick = false;
     let mut note = None;
-    match triaged {
-        Some(Ok(d)) => {
-            if let Some(i) = candidates.iter().position(|m| m.id == d.model) {
+    if auto {
+        routing.shuffle(&mut candidates);
+        if let Some(id) = decided {
+            if let Some(i) = candidates.iter().position(|m| m.id == id) {
                 let pick = candidates.remove(i);
                 candidates.insert(0, pick);
-                triage_pick = Some(d);
+                decision_pick = true;
             } else {
-                note = Some("triage fallback: model is not in the active worker pool".into());
+                diagnostics.decision = Some("decision service pick no longer eligible; random fallback".into());
+                note = Some("decision fallback: pick is no longer eligible".into());
             }
         }
-        Some(Err(e)) => note = Some(format!("triage fallback: {e}")),
-        None => {}
     }
     let (source, why) = routing.preference_route();
     let mut remaining = candidates.into_iter();
@@ -2179,18 +2536,26 @@ fn select_profile_worker<'a>(
         });
         match resolved {
             Ok(ep) => {
-                let (source, reason) = if let Some(d) = triage_pick.take() {
-                    ("triage", redact(&redact(&d.reason, parent), &ep))
+                let (source, reason) = if decision_pick {
+                    ("decision", "Decision service chose this model")
                 } else {
-                    (source, note.clone().unwrap_or_else(|| why.into()))
+                    (source, why)
                 };
+                if let Some(stats) = latency.get(&m.id) {
+                    diagnostics.completion_us = stats.mean_complete_us().map(|us| us.round() as u64);
+                    diagnostics.completion_samples = diagnostics.completion_us.map(|_| stats.complete_count());
+                }
                 let route = RouteRecord { account: Some(m.account.clone()), model: Some(m.model.clone()),
-                    source: Some(source.into()), reason: Some(reason.chars().take(200).collect()) };
+                    source: Some(source.into()), reason: Some(reason.into()) };
                 let fallbacks = remaining.filter(|next| routing.may_fallback(m, next)).cloned().collect();
                 return Ok((ep, route, fallbacks, note));
             }
             Err(e) => {
-                if triage_pick.take().is_some() { note = Some(format!("triage fallback: {e}")); }
+                if decision_pick {
+                    decision_pick = false;
+                    diagnostics.decision = Some("decision service pick unavailable; random fallback".into());
+                    note = Some(format!("decision fallback: {e}"));
+                }
                 unavailable.get_or_insert(e);
             }
         }
@@ -2201,63 +2566,52 @@ fn select_profile_worker<'a>(
 #[allow(clippy::too_many_arguments)]
 fn prepare_routed_run(
     l: &Launcher, agent: &AgentConfig, task: &str, cwd: &Path, label: Option<&str>,
-    name: Option<&str>, isolation: Option<&str>, choice: Option<&str>, reason: Option<&str>, role: Option<&str>,
-    triaged: Option<Result<crate::router::TriageDecision, String>>,
+    name: Option<&str>, isolation: Option<&str>, role: Option<&str>,
+    decided: Option<DecisionRun>,
 ) -> Result<PreparedRun, ToolOutput> {
     let reg = &*l.registry;
     let tools = agent.tools.clone().unwrap_or_default();
     let mut plan = None;
     let mut route_note = None;
+    let mut diagnostics = crate::agent::brief::RouteDiagnostics {
+        policy: Some("inherited"), ..Default::default()
+    };
     let (endpoint, route) = if let (Some(routing), Some(parent)) = (&l.spec.routing, &l.spec.parent) {
         let additional = crate::config::project_worker_pool(cwd).map_err(soft_error)?;
         let needs = BriefNeeds::new(task, if agent.system_prompt.trim().is_empty() { &agent.description } else { &agent.system_prompt });
-        if routing.preference.is_some() && !routing.pinned(&agent.name, role, agent.model.as_deref()) {
-            let (ep, route, fallbacks, note) = select_profile_worker(l, routing, parent, needs, additional.as_ref(), triaged)?;
+        diagnostics.policy = Some(routing.preference.map_or("Fixed", |p| p.label()));
+        // This count describes the effective roster after capability and
+        // dispatch guards, not a credential probe on every account.
+        let health = l.spec.health_home.as_deref().map(crate::provider::health::snapshot);
+        diagnostics.eligible = Some(routing.models.iter().filter(|m| {
+            routing.allows(m, additional.as_ref()) && needs.check(m).is_ok()
+                && crate::config::disabled_model(&l.spec.disabled_models, &m.account, &m.model).is_none()
+                && !reg.account_down(&m.account)
+                && health.as_ref().is_none_or(|h| h.block(&m.account, &m.model).is_none())
+                && reg.remaining_tokens(&l.spec.budget, &m.account, &m.model) != Some(0)
+        }).count());
+        let pinned = routing.pinned(&agent.name, role, agent.model.as_deref());
+        if routing.preference == Some(crate::config::WorkPreference::Auto) {
+            diagnostics.decision = Some(match &decided {
+                Some(d) => d.status.clone(),
+                None if pinned => "skipped: pinned model".into(),
+                None => "skipped: direct dispatch; random".into(),
+            });
+        }
+        let decided = decided.and_then(|d| d.pick);
+        if routing.preference.is_some() && !pinned {
+            let (ep, route, fallbacks, note) = select_profile_worker(l, routing, parent, needs, additional.as_ref(), decided, &mut diagnostics)?;
             route_note = note;
             plan = Some(WorkerPlan { spec: l.spec.clone(), program: l.program.clone(), cwd: cwd.into(), tools: tools.clone(), needs, fallbacks });
             (Some(ep), route)
         } else {
-            let (model, mut route) = match triaged {
-                None => {
-                    let (model, route) = routing.select(&agent.name, role, agent.model.as_deref(), choice, reason, additional.as_ref()).map_err(soft_error)?;
-                    needs.check(model).map_err(soft_error)?;
-                    (model, route)
-                }
-                Some(triaged) => {
-                    // M6: the triage's pick passes the same guardrails as an
-                    // orchestrator pick; any failure falls back to the
-                    // orchestrator's suggestion, then the worker default.
-                    let mut note = match triaged {
-                        Ok(d) => match routing.select_from(&agent.name, role, agent.model.as_deref(), Some(&d.model), Some(&d.reason), "triage", additional.as_ref()) {
-                            Err(_) => Err("triage fallback: model is not in the active worker pool".into()),
-                            Ok((m, _)) if needs.check(m).is_err() => Err(format!("triage fallback: {}", needs.check(m).unwrap_err())),
-                            Ok((m, _)) if worker_block(reg, &l.spec, &m.account, &m.model).is_some() => {
-                                Err(format!("triage fallback: {} blocked ({})", m.id, worker_block(reg, &l.spec, &m.account, &m.model).unwrap_or_default()))
-                            }
-                            Ok(ok) => Ok(ok),
-                        },
-                        Err(e) => Err(format!("triage fallback: {e}")),
-                    };
-                    if let Err(n) = &note {
-                        let suggested = routing.select(&agent.name, role, agent.model.as_deref(), choice, reason, additional.as_ref())
-                            .ok().filter(|(m, _)| needs.check(m).is_ok());
-                        let n = n.clone();
-                        note = match suggested {
-                            Some(ok) => Ok(ok),
-                            None => {
-                                let (model, route) = routing.select(&agent.name, role, agent.model.as_deref(), None, None, additional.as_ref()).map_err(soft_error)?;
-                                needs.check(model).map_err(soft_error)?;
-                                Ok((model, route))
-                            }
-                        };
-                        route_note = Some(n);
-                    }
-                    let (model, mut route) = note.map_err(soft_error)?;
-                    if route.reason.is_none() { route.reason = route_note.clone(); }
-                    (model, route)
-                }
+            let (model, mut route) = routing.select(&agent.name, role, agent.model.as_deref(), additional.as_ref()).map_err(soft_error)?;
+            needs.check(model).map_err(soft_error)?;
+            let mut fallbacks = if agent.model.is_some() {
+                Vec::new()
+            } else {
+                routing.fallbacks(model, additional.as_ref())
             };
-            let mut fallbacks = routing.fallbacks(model, additional.as_ref());
             if let Some(i) = fallbacks.iter().position(|m| m.id == model.id) {
                 fallbacks.drain(..=i);
             }
@@ -2273,22 +2627,33 @@ fn prepare_routed_run(
                 selected
             } else {
                 let ep = routing.endpoint(parent, model, |k| std::env::var(k).ok()).map_err(soft_error)?;
-                if let Some(reason) = route.reason.as_mut() {
-                    *reason = redact(&redact(reason, parent), &ep).chars().take(200).collect();
-                }
+                route.reason = Some(match route.source.as_deref() {
+                    Some("override") => "Configured override pins this model",
+                    Some("agent_file") => "Agent file pins this model",
+                    _ => "Configured or inherited worker default",
+                }.into());
                 (ep, route)
             };
             plan = Some(worker);
             (Some(selected.0), selected.1)
         }
     } else {
-        let resolved = resolve_worker_model(&l.spec, agent, cwd, choice, reason, role)?;
+        let resolved = resolve_worker_model(&l.spec, agent, cwd, role)?;
         if let Some(ep) = &resolved.0 {
             if let Some(block) = worker_block(reg, &l.spec, &ep.account_id, &ep.model) {
                 return Err(soft_error(format!("Cannot start worker: {block}")));
             }
         }
+        diagnostics.eligible = Some(usize::from(resolved.0.is_some()));
         resolved
+    };
+    let isolation_root = if isolation == Some("worktree") {
+        Some(crate::worktree::detect(cwd).ok_or_else(|| soft_error(format!(
+            "Worktree isolation requested but Git is unavailable or {} is not in a Git working tree; agent not dispatched",
+            cwd.display()
+        )))?)
+    } else {
+        None
     };
     // D-07: register .nanopi/agents/ in the project .gitignore before the
     // first archive directory is created, once per cwd per process.
@@ -2297,6 +2662,13 @@ fn prepare_routed_run(
     let (id, dir) = reg
         .reserve(&crate::paths::project_agents_dir(cwd))
         .map_err(|e| soft_error(format!("Cannot start agent {:?}: {e}", agent.name)))?;
+    // Fast: a queued or running worker keeps its repo's round open; an
+    // unisolated writer is watched for direct edits to the main tree.
+    let round = l.spec.fast_round_check().and_then(|check| {
+        let repo = isolation_root.clone().or_else(|| crate::worktree::detect(cwd))?;
+        let lease = super::fast_rounds::Lease::begin(&repo, check, Some(&l.registry).cloned());
+        Some(if isolation_root.is_none() && tools_can_write(&tools) { lease.watch_tree(&dir) } else { lease })
+    });
     let console_note = route_note.as_deref().zip(endpoint.as_ref()).map(|(note, ep)| {
         let note = redact(note, ep);
         match l.spec.parent.as_ref() {
@@ -2311,41 +2683,27 @@ fn prepare_routed_run(
         Some(agent.system_prompt.clone())
     };
 
-    // ISO-01: opt-in worktree isolation. Outside a git repo (or no
-    // `git` on PATH), isolation is ignored and a warning is surfaced in
-    // the tool result rather than failing the dispatch (D-08). The
-    // worktree path comes only from the registry's run id + the
-    // reserved agent id (T-04-13) — never from model-supplied strings.
-    let mut worktree = None;
-    let mut warning = None;
-    let mut child_cwd = cwd.to_path_buf();
-    if isolation == Some("worktree") {
-        match crate::worktree::detect(cwd) {
-            Some(root) => match crate::worktree::create(&root, reg.run_id(), &id) {
-                Ok(wt) => {
-                    child_cwd = wt.path.clone();
-                    worktree = Some(wt);
-                }
-                Err(e) => {
-                    warning = Some(format!(
-                        "isolation: \"worktree\" requested but could not be created ({e}); running unisolated"
-                    ));
-                }
-            },
-            None => {
-                warning = Some(
-                    "isolation: \"worktree\" requested but this is not a git repository \
-                     (or `git` is unavailable); running unisolated"
-                        .to_string(),
-                );
+    // The worktree path uses only the registry run id and reserved agent id.
+    let worktree = match isolation_root {
+        Some(root) => match crate::worktree::create(&root, reg.run_id(), &id) {
+            Ok(wt) => Some(wt),
+            Err(e) => {
+                let reason = format!("Worktree isolation requested but creation failed; agent not dispatched: {e}");
+                ensure_report(&dir, &id, AgentState::Failed, &reason);
+                reg.set_state(&id, AgentState::Failed);
+                return Err(soft_error(reason));
             }
-        }
-    }
+        },
+        None => None,
+    };
+    let child_cwd = worktree.as_ref().map_or(cwd, |wt| wt.path.as_path());
 
     let started = chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false);
     let brief = render_brief_with_meta(
         &BriefSpec {
-            task: task.to_string(),
+            task: crate::agent::system_prompt::with_worker_verification(
+                task, l.spec.routing.as_ref().and_then(|r| r.preference),
+            ),
             role,
             tools: tools.clone(),
             model: route.model.clone(),
@@ -2362,6 +2720,7 @@ fn prepare_routed_run(
             route,
         },
     );
+    let brief = diagnostics.insert(&brief).unwrap_or(brief);
     if let Err(e) = write_private(&dir.join("brief.md"), &brief) {
         ensure_report(&dir, &id, AgentState::Failed, &format!("cannot write brief: {e}"));
         reg.set_state(&id, AgentState::Failed);
@@ -2374,14 +2733,11 @@ fn prepare_routed_run(
     }
 
     let mcp = McpAccess::for_tools(&tools);
-    // For `send_message` on this agent once it has finished: see
-    // `prepare_continue`. Recorded for every agent, restricted or not — a
-    // continuation that finds nothing runs with the default set, which for
-    // a restricted agent is a wider one — and on disk too, for a
-    // continuation from a later process.
+    // Record original privileges and isolation for same-process continuation.
     reg.record_agent_tools(&id, tools.clone());
-    if let Err(e) = persist_tools(&dir, &tools) {
-        // Not fatal to this run; a later process falls back to the brief.
+    reg.record_original_worktree(&id, worktree.clone());
+    if let Err(e) = persist_tools(&dir, &tools, endpoint.as_ref()) {
+        // Not fatal to this run; disk adoption requires a complete record.
         crate::note!("nanopi: debug: cannot write {TOOLS_RECORD} in {}: {e}", dir.display());
     }
 
@@ -2406,9 +2762,9 @@ fn prepare_routed_run(
         route_note,
         timeout: l.spec.limits.timeout,
         worktree,
-        warning,
         mcp,
-        tools_unrecovered: false,
+        continuation: false,
+        round,
     })
 }
 
@@ -2428,17 +2784,19 @@ pub(crate) async fn run_body(reg: &AgentRegistry, prepared: PreparedRun) -> Tool
         route_note,
         timeout,
         worktree,
-        warning,
         mcp,
-        tools_unrecovered: _,
+        continuation,
+        round,
     } = prepared;
     let mut sg = StateGuard {
         reg,
         id: id.clone(),
         dir: dir.clone(),
         done: false,
-        worktree: worktree.clone(),
+        worktree: if continuation { None } else { worktree.clone() },
         merge: policy.merge.clone(),
+        clock: WorkerClock::default(),
+        round,
     };
 
     let mut command = Some(command);
@@ -2454,7 +2812,9 @@ pub(crate) async fn run_body(reg: &AgentRegistry, prepared: PreparedRun) -> Tool
         });
         let frontier_limit = endpoint.as_ref().filter(|ep| crate::models::is_frontier(&ep.model))
             .and(policy.budget.max_frontier_parallel);
+        sg.clock.start(WorkerPhase::Queue);
         let permits = reg.acquire_worker(account_limit, frontier_limit).await;
+        sg.clock.stop();
         if reg.is_closed() { break failed_output("worker registry is shutting down", ""); }
         let mut remaining = None;
         if let Some(ep) = &endpoint {
@@ -2473,26 +2833,48 @@ pub(crate) async fn run_body(reg: &AgentRegistry, prepared: PreparedRun) -> Tool
                         }
                     }
                 }
-                notes.push(format!("worker not started: {block}; no eligible fallback"));
+                notes.push(if continuation { format!("continuation not started: original route blocked ({block})") }
+                    else { format!("worker not started: {block}; no eligible fallback") });
                 break last_failure.unwrap_or_else(|| failed_output(&format!("worker not started: {block}"), ""));
             }
         }
         if let (Some(plan), Some(ep)) = (&plan, &endpoint) {
-            if switched || remaining.is_some_and(|n| n < policy.limits.token_budget) {
+            if continuation || switched || effective_token_budget(policy.limits.token_budget, remaining) != policy.limits.token_budget {
                 command = Some(plan.command(ep, &dir, child_cwd.unwrap_or(&plan.cwd), &id, remaining));
             }
             if let Some(warning) = plan.context_warning(ep) {
                 notes.push(format!("Warning: {warning}"));
             }
         }
+        if continuation {
+            if !mcp.available() {
+                break failed_output("continuation not started: original MCP grants are unavailable", "");
+            }
+            if let Some(wt) = &worktree {
+                match crate::worktree::reopen(wt) {
+                    Ok(reopened) => sg.worktree = Some(reopened),
+                    Err(_) => break failed_output("continuation not started: original worktree no longer available", ""),
+                }
+            }
+        }
+        // A continuation reuses the directory, but its usage belongs only to
+        // this process. Never carry a prior sample into an unreported attempt.
+        if let Err(e) = std::fs::remove_file(dir.join(crate::agent::brief::CACHE_SAMPLE_FILE)) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                crate::note!("nanopi: cannot clear prior worker cache sample: {e}");
+            }
+        }
         let Some(cmd) = command.take() else { unreachable!("each attempt has a command") };
         reg.set_state(&id, AgentState::Running);
         // No grant while queued. Revoke it before any retry or terminal state.
         let grant = McpGrant::acquire(&mcp, &id);
+        sg.clock.start(WorkerPhase::Execution);
         let mut out = spawn_and_collect_with(cmd, timeout, |pid| {
             reg.set_pid(&id, pid);
             grant.bind(pid);
         }).await;
+        super::agent_ctl::clear_pause_control(reg, &id, &dir);
+        sg.clock.stop();
         drop(grant);
         let kind = out.metadata.as_ref().filter(|m| m["status"] == "failed")
             .and_then(|m| serde_json::from_value::<ErrorKind>(m["error_kind"].clone()).ok())
@@ -2518,6 +2900,11 @@ pub(crate) async fn run_body(reg: &AgentRegistry, prepared: PreparedRun) -> Tool
                 notes.push(format!("account {} circuit opened for 10 minutes", ep.account_id));
             }
         }
+        if let Some(usage) = out.metadata.as_ref().and_then(|m| m.get("usage")) {
+            if let Err(e) = persist_attempt_cache(&dir, usage) {
+                crate::note!("nanopi: cannot persist worker cache sample: {e}");
+            }
+        }
         // Publish usage/circuit state before waking any queued child.
         drop(permits);
         if retried || kind == ErrorKind::Other { break out; }
@@ -2533,7 +2920,11 @@ pub(crate) async fn run_body(reg: &AgentRegistry, prepared: PreparedRun) -> Tool
                 break out;
             }
         }
-        if let Err(e) = archive_first_attempt(&dir).and_then(|()| persist_fallback_route(&dir, &route, ep)) {
+        if let Err(reason) = replay_check(&dir, ep) {
+            notes.push(format!("fallback skipped: {reason}"));
+            break out;
+        }
+        if let Err(e) = archive_first_attempt(&dir, &route, ep) {
             notes.push(format!("fallback skipped: unable to preserve first attempt ({})", e.kind()));
             break out;
         }
@@ -2547,6 +2938,9 @@ pub(crate) async fn run_body(reg: &AgentRegistry, prepared: PreparedRun) -> Tool
         retried = true;
         switched = true;
     };
+
+    let mut timings = std::mem::take(&mut sg.clock).timings();
+    timings.publish(&dir, WORKER_TIMINGS);
 
     let status = out
         .metadata
@@ -2574,15 +2968,20 @@ pub(crate) async fn run_body(reg: &AgentRegistry, prepared: PreparedRun) -> Tool
     // work is never discarded. Blocking (shells out to `git`), so it
     // runs on a blocking thread rather than the async executor.
     let mut worktree_outcome = None;
-    if let Some(wt) = worktree {
+    let repo_root = worktree.as_ref().map(|wt| wt.repo_root.clone());
+    if let Some(wt) = sg.worktree.take() {
         let dir2 = dir.clone();
         let id2 = id.clone();
         let merge = policy.merge.clone();
-        worktree_outcome = tokio::task::spawn_blocking(move || {
-            finish_worktree_and_record(&dir2, &id2, &wt, &merge)
-        })
-        .await
-        .ok();
+        let round = sg.round.take();
+        if let Ok(((outcome, worktree_timings), round)) = tokio::task::spawn_blocking(move || {
+            (finish_worktree_and_record(&dir2, &id2, &wt, &merge, round.as_ref()), round)
+        }).await {
+            sg.round = round;
+            worktree_outcome = Some(outcome);
+            timings.merge_ms = worktree_timings.merge_ms;
+            timings.premerge_verify_ms = worktree_timings.premerge_verify_ms;
+        }
     }
 
     let report = dir.join("report.md");
@@ -2609,8 +3008,14 @@ pub(crate) async fn run_body(reg: &AgentRegistry, prepared: PreparedRun) -> Tool
     if let Some(m) = out.metadata.as_mut() {
         m["agent_id"] = json!(id);
         m["agent_dir"] = json!(dir.to_string_lossy());
+        if !timings.is_empty() {
+            m["timings"] = json!(timings);
+        }
         if let Some(o) = &worktree_outcome {
             m["worktree_outcome"] = json!(o.key());
+            if let Some(root) = &repo_root {
+                m["worktree_repo"] = json!(root);
+            }
         }
     }
     // M5: a worktree that failed verification is not merged; say so up
@@ -2618,7 +3023,6 @@ pub(crate) async fn run_body(reg: &AgentRegistry, prepared: PreparedRun) -> Tool
     if let Some(o @ crate::worktree::WorktreeOutcome::VerifyFailed { branch, .. }) = &worktree_outcome {
         notes.push(format!("verify_failed: {branch} was NOT merged ({})", o.key()));
     }
-    if let Some(w) = warning { notes.push(format!("Warning: {w}")); }
     if !notes.is_empty() {
         out.content = format!("{}\n\n{}", notes.join("\n"), out.content);
         if let Some(m) = out.metadata.as_mut() { m["route_notes"] = json!(notes); }
@@ -2626,6 +3030,8 @@ pub(crate) async fn run_body(reg: &AgentRegistry, prepared: PreparedRun) -> Tool
 
     reg.set_state(&id, state);
     sg.done = true;
+    // Fast: the worker has settled; this may close its repo's round.
+    release_round(sg.round.take()).await;
     out
 }
 
@@ -2824,120 +3230,157 @@ const BACKGROUND_NOTE: &str = "The agent is running in the background. Its repor
 added to the conversation automatically when it finishes. Do not wait, poll list_agents, \
 or sleep for it: tell the user it has started and end your turn.";
 
-/// File in an agent's directory holding the `tools` list it was dispatched
-/// with, written at dispatch: `{"tools": ["read", "grep"]}`. Empty means
-/// the default set. Exists because `brief.md` is a lossy record of it
-/// (`fm_value` cuts a long list at 120 characters) and the continuation of
-/// an agent from an earlier process has nothing else to go on.
+/// Parent-written dispatch record, separate from the lossy brief.
 const TOOLS_RECORD: &str = "tools.json";
 
-fn persist_tools(dir: &Path, tools: &[String]) -> std::io::Result<()> {
-    write_private(&dir.join(TOOLS_RECORD), &json!({ "tools": tools }).to_string())
+fn persist_tools(dir: &Path, tools: &[String], endpoint: Option<&ResolvedEndpoint>) -> std::io::Result<()> {
+    write_private(&dir.join(TOOLS_RECORD), &json!({
+        "tools": tools,
+        "account": endpoint.map(|ep| &ep.account_id),
+        "model": endpoint.map(|ep| &ep.model),
+    }).to_string())
 }
 
-/// The `tools` list an agent was dispatched with, as an earlier process
-/// left it on disk. `Some(vec![])` is a real answer: it was dispatched
-/// without a restriction. `None` means no usable record.
-///
-/// Newest format first: [`TOOLS_RECORD`]. Records from before it existed
-/// have only `brief.md`, whose `tools:` front-matter line is read instead;
-/// it is `(all)` for no restriction, and a list cut short by `fm_value`
-/// ends in `…`, in which case the half-written last name is dropped (a
-/// narrower list, never a wider one).
-///
-/// This only ever supplies `--tools`. It never supplies an MCP grant: an
-/// agent can write these files, and nothing it writes may widen what the
-/// parent's channel serves it (see [`prepare_continue`]).
-fn recover_tools(dir: &Path) -> Option<Vec<String>> {
-    let from_record = std::fs::read_to_string(dir.join(TOOLS_RECORD))
-        .ok()
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-        .and_then(|v| {
-            v.get("tools")?
-                .as_array()?
-                .iter()
-                .map(|t| t.as_str().map(str::to_string))
-                .collect::<Option<Vec<String>>>()
-        });
-    if from_record.is_some() {
-        return from_record;
-    }
-    let brief = std::fs::read_to_string(dir.join("brief.md")).ok()?;
-    let line = crate::agent::brief::front_matter_get(&brief, "tools")?;
-    let line = line.trim();
-    if line == "(all)" {
-        return Some(Vec::new());
-    }
-    let cut = line.ends_with('…');
-    let mut names: Vec<String> = line
-        .trim_end_matches('…')
-        .split(',')
-        .map(|t| t.trim().to_string())
-        .filter(|t| !t.is_empty())
-        .collect();
-    if cut {
-        names.pop();
-    }
-    (!names.is_empty()).then_some(names)
+/// An adopted worker's allowlist must agree with the complete original
+/// record. Neither file is a source of MCP authority.
+fn recover_tools(record: &Value, brief_tools: &str) -> Option<Vec<String>> {
+    let tools: Vec<String> = serde_json::from_value(record.get("tools")?.clone()).ok()?;
+    let rendered = if tools.is_empty() { "(all)".into() } else { tools.join(", ") };
+    (rendered == brief_tools).then_some(tools)
 }
 
-/// Build the child command to continue a finished agent (CTL-06): same
-/// id and dir, same `--session-file` transcript (which auto-resumes —
-/// `session::open_or_create_at`), brief.md re-read as the task (it now
-/// carries the amendment appended by the caller). Pure apart from
-/// reading `l`'s resolved spec/program.
-pub(crate) fn prepare_continue(l: &Launcher, id: &str, dir: &Path, cwd: &Path) -> Result<PreparedRun, String> {
-    // A continued agent is spawned afresh, so it needs its `--tools` again
-    // — without them it is launched with the default set, which widens a
-    // restricted agent — and, for MCP tools, its grant again too (`run_body`
-    // revoked the last one when the agent ended).
-    //
-    // The list comes from what *this process* recorded at dispatch. An
-    // agent adopted from an earlier process has no such record, and its
-    // list is read off disk (`recover_tools`) — for `--tools` only. The
-    // MCP grant is never derived from disk, because the agent can write
-    // there: an adopted agent keeps its `mcp__…` names in `--tools` (so it
-    // stays as narrow as it was; its proxies are refused at the handshake)
-    // but is granted nothing, and the caller says so. When no record of
-    // any kind survives, the default set is the only thing left, and the
-    // caller says that too.
-    let (tools, granted, unrecovered) = match l.registry.recorded_agent_tools(id) {
-        Some(t) => (t.clone(), t, false),
-        None => match recover_tools(dir) {
-            Some(t) => (t, Vec::new(), false),
-            None => (Vec::new(), Vec::new(), true),
+/// Continue only the recorded route and privileges. In particular, never
+/// call the fresh route selector with an existing transcript.
+pub(crate) fn prepare_continue(l: &Launcher, id: &str, dir: &Path, _cwd: &Path) -> Result<PreparedRun, String> {
+    prepare_continue_with_channel(l, id, dir, #[cfg(unix)] crate::mcp::ipc::global())
+}
+
+fn prepare_continue_with_channel(
+    l: &Launcher, id: &str, dir: &Path,
+    #[cfg(unix)] server: Option<Arc<crate::mcp::ipc::IpcServer>>,
+) -> Result<PreparedRun, String> {
+    let error = |why: &str| format!("Cannot continue agent {id}: {why}");
+    let original = dir.ancestors().nth(4).filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| error("original project directory unavailable"))?;
+    let original = original.canonicalize().map_err(|_| error("original project directory unavailable"))?;
+    let original = original.as_path();
+    let brief = std::fs::read_to_string(dir.join("brief.md")).map_err(|_| error("original brief unavailable"))?;
+    if brief.lines().next() != Some("---") || !brief.lines().skip(1).any(|line| line == "---") {
+        return Err(error("invalid original brief"));
+    }
+    let fields = crate::agent::brief::parse_front_matter(&brief);
+    let get = |key: &str| -> Result<Option<&str>, String> {
+        let mut values = fields.iter().filter(|(k, _)| k == key).map(|(_, v)| v.as_str());
+        let first = values.next();
+        if values.next().is_some() { return Err(error("ambiguous original dispatch record")); }
+        Ok(first)
+    };
+    if get("id")? != Some(id) || get("parent")? != Some(l.registry.run_id()) {
+        return Err(error("original dispatch record does not match this agent and run"));
+    }
+    let live_tools = l.registry.recorded_agent_tools(id);
+    let entry = l.registry.snapshot().into_iter().find(|e| e.id == id && e.dir == dir);
+    let route = entry.as_ref().map(|e| &e.route);
+    let (account, model) = if live_tools.is_some() {
+        (route.and_then(|r| r.account.as_deref()), route.and_then(|r| r.model.as_deref()))
+    } else {
+        (get("account")?, get("model")?)
+    };
+    let (Some(account), Some(model)) = (account.filter(|s| !s.is_empty()), model.filter(|s| !s.is_empty() && *s != "(inherit)")) else {
+        return Err(error("original account/model not recorded"));
+    };
+    let parent = l.spec.parent.as_ref().ok_or_else(|| error("no active worker endpoint"))?;
+    let restriction = crate::config::project_worker_pool(original)?;
+    let endpoint = if let Some(routing) = &l.spec.routing {
+        routing.resume(parent, account, model, restriction.as_ref(), |k| std::env::var(k).ok())
+            .map_err(|_| error("original account/model is not available in the active pool"))?
+    } else if parent.account_id == account && parent.model == model
+        && restriction.as_ref().is_none_or(|r| r.allows_model(account, model, &parent.account_id)) {
+        parent.clone()
+    } else {
+        return Err(error("original account/model is not the active endpoint"));
+    };
+    if let Some(block) = worker_block(&l.registry, &l.spec, account, model) {
+        return Err(error(&format!("original route blocked: {block}")));
+    }
+    let tools = match live_tools {
+        Some(ref tools) => tools.clone(),
+        None => {
+            let record: Value = std::fs::read(dir.join(TOOLS_RECORD)).ok()
+                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                .ok_or_else(|| error("original tool privileges cannot be confirmed"))?;
+            let tools = recover_tools(&record, get("tools")?.unwrap_or_default())
+                .ok_or_else(|| error("original tool privileges cannot be confirmed"))?;
+            if record["account"].as_str() != Some(account) || record["model"].as_str() != Some(model) {
+                return Err(error("original account/model cannot be confirmed"));
+            }
+            if tools.iter().any(|t| crate::mcp::proxy::is_mcp_name(t)) {
+                return Err(error("MCP grants do not carry over between processes; dispatch a new agent"));
+            }
+            validate_tools_with(&tools, &[]).map_err(|_| error("original tools are no longer available"))?
+        }
+    };
+    let mcp = McpAccess::for_tools(&tools);
+    #[cfg(unix)]
+    let mcp = McpAccess { server, ..mcp };
+
+    let worktree = match l.registry.original_worktree(id) {
+        Some(worktree) => worktree,
+        None => match (get("worktree")?, get("branch")?) {
+            (Some(path), Some(branch)) => Some(crate::worktree::from_front_matter(path, branch)
+                .map_err(|_| error("invalid original worktree record"))?),
+            (None, None) if get("worktree_outcome")?.is_none() => None,
+            _ => return Err(error("incomplete original worktree record")),
         },
     };
-    let endpoint = if let Some((account, model)) = l.registry.routed_model(id) {
-        let routing = l.spec.routing.as_ref().ok_or("The active profile no longer enables worker routing")?;
-        let parent = l.spec.parent.as_ref().ok_or("No active worker endpoint")?;
-        let restriction = crate::config::project_worker_pool(cwd)?;
-        Some(routing.resume(parent, &account, &model, restriction.as_ref(), |k| std::env::var(k).ok())?)
-    } else if l.spec.routing.is_some() {
-        let (ep, route) = resolve_worker_model(&l.spec, &AgentConfig::general_purpose(), cwd, None, None, None)
-            .map_err(|soft| soft.content)?;
-        l.registry.record_route(id, route, true);
-        ep
-    } else {
-        let ep = l.spec.parent.clone();
-        // This continuation uses today's endpoint, not the one in the old brief.
-        l.registry.record_route(id, RouteRecord {
-            account: ep.as_ref().map(|ep| ep.account_id.clone()),
-            model: ep.as_ref().map(|ep| ep.model.clone()),
-            ..Default::default()
-        }, false);
-        ep
+    if let Some(wt) = &worktree {
+        if get("worktree_outcome")? == Some("pending") {
+            return Err(error("original worktree has a pending merge"));
+        }
+        let expected = format!("{}-{id}", l.registry.run_id());
+        if wt.path.file_name().and_then(|n| n.to_str()) != Some(&expected)
+            || wt.branch != format!("nanopi/{}/{id}", l.registry.run_id())
+            || crate::worktree::detect(original).as_deref() != Some(wt.repo_root.as_path()) {
+            return Err(error("worktree does not match the original dispatch"));
+        }
+    }
+    let child_cwd = worktree.as_ref().map_or(original, |wt| wt.path.as_path());
+    let transcript = dir.join("transcript.jsonl");
+    // The transcript's endpoint and cwd are independent corroboration of
+    // the brief. Refuse a moved endpoint even if its account id was reused.
+    match std::fs::symlink_metadata(&transcript) {
+        Ok(meta) if meta.is_file() && meta.len() > 0 => {
+            let (header, entries) = read_attempt(&transcript).map_err(|_| error("invalid original transcript"))?;
+            if header.model != model || header.base_url != endpoint.base_url || header.cwd != child_cwd
+                || entries.iter().any(|e| matches!(e, crate::session::SessionEntry::ModelChange { .. })) {
+                return Err(error("original transcript endpoint or cwd does not match the authorized route"));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && live_tools.is_some() => {},
+        _ => return Err(error("original transcript cannot be confirmed")),
+    }
+    if !mcp.available() {
+        return Err(error("original MCP grants are unavailable"));
+    }
+    let worktree = worktree.as_ref().map(crate::worktree::reopen).transpose()
+        .map_err(|_| error("original worktree is unavailable or no longer on its recorded branch"))?;
+    let child_cwd = worktree.as_ref().map_or(original, |wt| wt.path.as_path());
+    let plan = WorkerPlan {
+        spec: l.spec.clone(), program: l.program.clone(), cwd: original.to_path_buf(),
+        tools, needs: BriefNeeds::new("", ""), fallbacks: Vec::new(),
     };
-    let mut command = l.program.command();
-    command
-        .args(build_child_args(&l.spec.limits, dir, &tools, endpoint.as_ref()))
-        .current_dir(cwd);
-    configure_child_env(&mut command, &l.spec, endpoint.as_ref(), id);
+    let remaining = l.registry.remaining_tokens(&l.spec.budget, account, model);
+    let command = plan.command(&endpoint, dir, child_cwd, id, remaining);
+    let round = l.spec.fast_round_check().and_then(|check| {
+        let repo = worktree.as_ref().map(|wt| wt.repo_root.clone()).or_else(|| crate::worktree::detect(original))?;
+        let lease = super::fast_rounds::Lease::begin(&repo, check, Some(&l.registry).cloned());
+        Some(if worktree.is_none() && tools_can_write(&plan.tools) { lease.watch_tree(dir) } else { lease })
+    });
     Ok(PreparedRun {
-        id: id.to_string(), dir: dir.to_path_buf(), command, endpoint,
-        policy: l.spec.clone(), plan: None, route_note: None,
-        timeout: l.spec.limits.timeout,
-        worktree: None, warning: None, mcp: McpAccess::for_tools(&granted), tools_unrecovered: unrecovered,
+        id: id.to_string(), dir: dir.to_path_buf(), command, endpoint: Some(endpoint),
+        policy: l.spec.clone(), plan: Some(plan), route_note: None,
+        timeout: l.spec.limits.timeout, round,
+        worktree, mcp, continuation: true,
     })
 }
 
@@ -2949,6 +3392,15 @@ pub(crate) fn spawn_continue_background(reg: &Arc<AgentRegistry>, prepared: Prep
     let id = prepared.id.clone();
     let dir = prepared.dir.clone();
     let endpoint = prepared.endpoint.clone();
+    // A continuation reuses the directory but is a new dispatch. Do not
+    // present a previous dispatch's phases as if they ran again.
+    for file in [WORKER_TIMINGS, WORKTREE_TIMINGS, POSTBATCH_TIMING] {
+        if let Err(e) = std::fs::remove_file(dir.join(file)) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                crate::note!("nanopi: cannot clear lifecycle timing ({file}): {e}");
+            }
+        }
+    }
     let prev_report = std::fs::read_to_string(dir.join("report.md")).ok();
 
     let token = CancellationToken::new();
@@ -2959,23 +3411,20 @@ pub(crate) fn spawn_continue_background(reg: &Arc<AgentRegistry>, prepared: Prep
 
     let handle = tokio::spawn(async move {
         let reg_ref = &*reg_task;
-        let final_state = tokio::select! {
+        let (final_state, failure) = tokio::select! {
             biased;
-            _ = token_task.cancelled() => AgentState::Stopped,
+            _ = token_task.cancelled() => (AgentState::Stopped, None),
             out = run_body(reg_ref, prepared) => {
-                let _ = out;
-                reg_ref
-                    .snapshot()
-                    .into_iter()
-                    .find(|e| e.id == id_task)
-                    .map(|e| e.state)
-                    .unwrap_or(AgentState::Failed)
+                let state = reg_ref.snapshot().into_iter().find(|e| e.id == id_task)
+                    .map_or(AgentState::Failed, |e| e.state);
+                (state, out.is_error.then_some(out.content))
             }
         };
         let report_path = dir_task.join("report.md");
         if let Some(prev) = prev_report {
             if let Ok(new_text) = std::fs::read_to_string(&report_path) {
-                let merged = format!("{prev}\n\n## Continued\n\n{new_text}");
+                let result = failure.as_deref().unwrap_or(&new_text);
+                let merged = format!("{prev}\n\n## Continued\n\n{result}");
                 if let Err(e) = crate::tool::file_state::atomic_write(&report_path, merged.as_bytes()) {
                     crate::note!("nanopi: debug: merge continued report({}): {e}", report_path.display());
                 }
@@ -2983,7 +3432,7 @@ pub(crate) fn spawn_continue_background(reg: &Arc<AgentRegistry>, prepared: Prep
         }
         let text = std::fs::read_to_string(&report_path).unwrap_or_default();
         let text = if let Some(ep) = &endpoint { redact(&text, ep) } else { text };
-        let capped = cap_report(text, &report_path);
+        let capped = cap_report(failure.unwrap_or(text), &report_path);
         reg_task.push_report(&id_task, final_state, &capped);
     });
 
@@ -3341,7 +3790,7 @@ mod tests {
         let reg = AgentRegistry::new(&crate::config::AgentConfig::default());
         let l = Launcher {
             registry: reg,
-            spec: ChildLaunchSpec::default(),
+            spec: ChildLaunchSpec { parent: Some(endpoint_fixture("M")), ..Default::default() },
             program: ChildProgram {
                 program: PathBuf::from("true"),
                 leading_args: Vec::new(),
@@ -3363,9 +3812,7 @@ mod tests {
             "{envs:?}"
         );
 
-        let dir = tmp.path().join("a1");
-        std::fs::create_dir_all(&dir).unwrap();
-        let continued = prepare_continue(&l, "a1", &dir, tmp.path()).unwrap();
+        let continued = prepare_continue(&l, &prepared.id, &prepared.dir, tmp.path()).unwrap();
         let envs2: Vec<_> = continued.command.as_std().get_envs().collect();
         assert!(
             envs2.iter().any(|(k, v)| *k == "NANOPI_RUN_ID" && v.is_none()),
@@ -3374,24 +3821,21 @@ mod tests {
     }
 
     #[test]
-    fn legacy_worker_continuation_records_the_endpoint_actually_passed_to_child() {
+    fn o6_legacy_continuation_refuses_a_different_model_or_account() {
         let tmp = tempfile::tempdir().unwrap();
         let mut l = Launcher {
             registry: AgentRegistry::new(&crate::config::AgentConfig::default()),
-            spec: ChildLaunchSpec::default(),
+            spec: ChildLaunchSpec { parent: Some(endpoint_fixture("original")), ..Default::default() },
             program: ChildProgram { program: PathBuf::from("true"), leading_args: Vec::new() },
         };
-        let (id, dir) = l.registry.reserve(tmp.path()).unwrap();
-        l.registry.record_route(&id, RouteRecord { model: Some("old-model".into()), ..Default::default() }, false);
-        l.spec.parent = Some(endpoint_fixture("new-model"));
-        let prepared = prepare_continue(&l, &id, &dir, tmp.path()).unwrap();
-        assert_eq!(prepared.endpoint.unwrap().model, "new-model");
-        assert_eq!(l.registry.snapshot()[0].route.model.as_deref(), Some("new-model"));
-
-        l.spec.parent = None;
-        let prepared = prepare_continue(&l, &id, &dir, tmp.path()).unwrap();
-        assert!(prepared.endpoint.is_none());
-        assert!(l.registry.snapshot()[0].route.model.is_none());
+        let p = prepare_run(&l, &agent_fixture(), "task", tmp.path(), None, None, None).unwrap();
+        let check = |l: &Launcher| prepare_continue(l, &p.id, &p.dir, tmp.path());
+        assert!(check(&l).is_ok());
+        l.spec.parent.as_mut().unwrap().model = "other".into();
+        assert!(check(&l).is_err());
+        l.spec.parent = Some(endpoint_fixture("original"));
+        l.spec.parent.as_mut().unwrap().account_id = "other".into();
+        assert!(check(&l).is_err());
     }
 
     #[test]
@@ -3434,9 +3878,9 @@ mod tests {
         let tool = AgentTool { spec: Some(spec), ..Default::default() };
         let schema = tool.spec().parameters;
         let p = &schema["properties"];
+        // Profile routing picks worker models in code: no model field at all.
         for p in [p, &p["tasks"]["items"]["properties"], &p["chain"]["items"]["properties"]] {
-            assert_eq!(p["model"]["enum"], json!(r.ids()));
-            assert_eq!(p["model_reason"]["maxLength"], 200);
+            assert!(p.get("model").is_none() && p.get("model_reason").is_none(), "{p}");
         }
         let prompt = crate::agent::system_prompt::worker_roster(&r);
         let ids: Vec<_> = prompt.lines().filter_map(|l| l.strip_prefix('`')?.split_once("` | ").map(|(id, _)| id)).collect();
@@ -3454,11 +3898,10 @@ mod tests {
         spec.configure(home.path(), store, &cfg, ep);
         let new = spec.routing.as_ref().unwrap();
         let old = running.routing.as_ref().unwrap();
-        assert_eq!(new.mode, old.mode);
+        assert_eq!(new.preference, old.preference);
         assert!(old.ids().contains(&"beta/org/custom"));
         assert!(!new.ids().contains(&"beta/org/custom"));
         assert!(!crate::agent::system_prompt::worker_roster(new).contains("beta/org/custom"));
-        assert_eq!(worker_model_schema(Some(new))["enum"], json!(new.ids()));
     }
 
     #[test]
@@ -3471,19 +3914,16 @@ mod tests {
         spec.configure(home.path(), store.clone(), &cfg, ep.clone());
         let r = spec.routing.clone().unwrap();
         let tool = AgentTool { spec: Some(spec), ..Default::default() };
-        let model = &tool.spec().parameters["properties"]["model"];
-        assert!(model.get("enum").is_none() && model.get("not").is_none(), "{model}");
+        assert!(tool.spec().parameters["properties"].get("model").is_none());
         let roster = crate::agent::system_prompt::worker_roster(&r);
         assert!(roster.contains("`alpha/gpt-5.4`, your own model") && !roster.contains(" | "), "{roster}");
-        // With a pool: an enum including the orchestrator model, "your own model" guidance.
+        // With a pool: the roster is listed, but the orchestrator never picks.
         cfg.workers.as_mut().unwrap().pool = Some(vec!["beta/claude-sonnet-4-5".parse().unwrap()]);
         let mut spec = ChildLaunchSpec::default();
         spec.configure(home.path(), store, &cfg, ep);
         let r = spec.routing.clone().unwrap();
-        let tool = AgentTool { spec: Some(spec), ..Default::default() };
-        assert_eq!(tool.spec().parameters["properties"]["model"]["enum"], json!(["alpha/gpt-5.4", "beta/claude-sonnet-4-5"]));
         let roster = crate::agent::system_prompt::worker_roster(&r);
-        assert!(roster.contains("Omit `model` to use your own model; pick a pool model when a task's difficulty or fit warrants it"), "{roster}");
+        assert!(roster.contains("`beta/claude-sonnet-4-5` |") && roster.contains("Fixed routing") && roster.contains("You do not choose worker models"), "{roster}");
     }
 
     #[test]
@@ -3491,8 +3931,8 @@ mod tests {
         let (home, store, cfg, ep) = crate::worker_routing::tests::fixture();
         let mut spec = ChildLaunchSpec::default();
         spec.configure(home.path(), store, &cfg, ep.clone());
-        let (routed, _) = spec.routing.as_ref().unwrap().resolve(&ep, "worker", None, None,
-            Some("beta/org/custom"), None, None, crate::worker_routing::tests::key).unwrap();
+        let (routed, _) = spec.routing.as_ref().unwrap().resolve(&ep, "worker", None,
+            Some("beta/org/custom"), None, crate::worker_routing::tests::key).unwrap();
         let mut cmd = Command::new("unused");
         cmd.env("ALPHA_TEST_TOKEN", "fixture-alpha").env("BETA_TEST_TOKEN", "fixture-beta");
         configure_child_env(&mut cmd, &spec, Some(&routed), "a1");
@@ -3513,8 +3953,10 @@ mod tests {
         spec.configure(home.path(), store, &cfg, ep);
         let reg = AgentRegistry::new(&Default::default());
         let tool = AgentTool::with_parts(reg.clone(), spec, ChildProgram::default());
-        let out = tool.execute(json!({"task":"test", "model":"beta/not-allowed"}), &ToolContext { cwd: home.path().into() }).await.unwrap();
-        assert!(out.is_error && out.content.contains("beta/org/custom"));
+        for model in ["beta/not-allowed", "beta/org/custom"] {
+            let out = tool.execute(json!({"task":"test", "model":model}), &ToolContext { cwd: home.path().into() }).await.unwrap();
+            assert!(out.is_error && out.content.contains("`model` is not accepted") && out.content.contains("[workers.overrides]"), "{}", out.content);
+        }
         assert!(reg.snapshot().is_empty());
     }
 
@@ -3924,11 +4366,10 @@ mod tests {
                 role: None,
                 tools: None,
                 model: None,
-                model_reason: None,
                 description: None,
                 isolation: None,
                 name: None,
-                scope: Vec::new(),
+                scope: Vec::new(), difficulty: None,
             }],
             AgentScope::Project,
             &dir,
@@ -3952,11 +4393,10 @@ mod tests {
                 role: None,
                 tools: None,
                 model: None,
-                model_reason: None,
                 description: None,
                 isolation: None,
                 name: None,
-                scope: Vec::new(),
+                scope: Vec::new(), difficulty: None,
             }],
             AgentScope::Project,
             &dir,
@@ -4225,11 +4665,24 @@ mod tests {
     }
 
     #[test]
+    fn effective_token_budget_none_is_unlimited() {
+        assert_eq!(effective_token_budget(None, None), None);
+        assert_eq!(effective_token_budget(None, Some(500)), Some(500));
+        assert_eq!(effective_token_budget(Some(1000), None), Some(1000));
+        assert_eq!(effective_token_budget(Some(1000), Some(500)), Some(500));
+        assert_eq!(effective_token_budget(Some(300), Some(500)), Some(300));
+    }
+
+    #[test]
     fn build_child_args_contract() {
         let dir = Path::new("/tmp/agents/run/a1");
         let a = build_child_args(&ChildLimits::default(), dir, &["a".into(), "b".into()], Some(&endpoint_fixture("M")));
         let j = a.join(" ");
-        assert!(j.starts_with("-p --output json --brief /tmp/agents/run/a1/brief.md --session-file /tmp/agents/run/a1/transcript.jsonl --max-turns 200 --token-budget 10000000"), "{j}");
+        assert!(j.starts_with("-p --output json --brief /tmp/agents/run/a1/brief.md --session-file /tmp/agents/run/a1/transcript.jsonl --max-turns 200"), "{j}");
+        assert!(!j.contains("--token-budget"), "unlimited by default: {j}");
+        let capped = ChildLimits { token_budget: Some(1234), ..ChildLimits::default() };
+        let j2 = build_child_args(&capped, dir, &[], None).join(" ");
+        assert!(j2.contains("--max-turns 200 --token-budget 1234"), "{j2}");
         for want in [
             "--model M",
             "--base-url U",
@@ -4347,6 +4800,10 @@ fallback = ['beta/org/fallback', 'beta/org/third']
         let store = crate::account::AccountStore::load_in(home.path()).unwrap();
         let parent = store.resolve_profile("default", &cfg, |_| None, Default::default()).unwrap();
         let mut l = launcher(script, 8, 4);
+        // The fixture scripts read argv by position (`${10}` budget,
+        // `${12}` model, `${14}` base url), which assumes
+        // `--token-budget` is present; the default is unlimited (no flag).
+        l.spec.limits.token_budget = Some(10_000_000);
         l.spec.configure(home.path(), store, &cfg, parent);
         (home, l)
     }
@@ -4361,7 +4818,6 @@ fallback = ['beta/org/fallback', 'beta/org/third']
         let mut cfg: crate::config::Config = toml::from_str(r#"
 [orchestrator]
 model = 'alpha/gpt-5.4'
-triage_model = 'beta/triage-only'
 preference = 'fast'
 [workers]
 pool = ['alpha/gpt-5.4', 'beta/org/fallback', 'alpha/gpt-5.4-mini']
@@ -4374,15 +4830,25 @@ pool = ['alpha/gpt-5.4', 'beta/org/fallback', 'alpha/gpt-5.4-mini']
         let routing = l.spec.routing.as_ref().unwrap();
         assert_eq!(routing.ranked(None)[0].id, "alpha/gpt-5.4");
         let record = |id, ms| crate::provider::latency::record(home.path(), id, None, Duration::from_millis(ms)).unwrap();
-        record("beta/triage-only", 1);
         record("beta/org/fallback", 50);
         record("alpha/gpt-5.4", 7);
         record("alpha/gpt-5.4", 13);
         assert_eq!(routing.ranked(None).iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
             ["alpha/gpt-5.4", "beta/org/fallback", "alpha/gpt-5.4-mini"]);
         let prepared = prepare_routed_run(&l, &agent_fixture(), "fixed brief body", home.path(), None, None, None,
-            Some("alpha/gpt-5.4-mini"), None, None, None).unwrap();
+            None, None).unwrap();
+        let id = prepared.id.clone();
+        let brief = std::fs::read_to_string(prepared.dir.join("brief.md")).unwrap();
+        let fm = |key| crate::agent::brief::front_matter_get(&brief, key);
+        assert_eq!(fm("route_policy").as_deref(), Some("Fast"));
+        assert_eq!(fm("route_eligible").as_deref(), Some("3"));
+        assert_eq!(fm("route_completion_us").as_deref(), Some("10000"));
+        assert_eq!(fm("route_completion_samples").as_deref(), Some("2"));
         let out = run_body(&l.registry, prepared).await.metadata.unwrap();
+        let entry = l.registry.snapshot().into_iter().find(|e| e.id == id).unwrap();
+        let card = crate::mode::agent_detail::load_card(&entry, std::time::Instant::now());
+        let lines = crate::mode::agent_detail::render_card(&card, 80);
+        assert!(lines.iter().any(|l| l.text.contains("initial Fast pick: 10.000 ms mean completion · 2 samples")));
         assert_eq!(out["model"], "org/fallback");
         assert_eq!(out["status"], "completed");
 
@@ -4398,28 +4864,29 @@ pool = ['alpha/gpt-5.4', 'beta/org/fallback', 'alpha/gpt-5.4-mini']
         cfg.orchestrator.as_mut().unwrap().preference = Some(WorkPreference::Auto);
         configure(&mut l, &cfg);
         let r = l.spec.routing.as_ref().unwrap();
-        assert_eq!(l.spec.parent.as_ref().unwrap().model, "gpt-5.4");
-        assert_eq!(r.triage_endpoint(&parent, |_| None).unwrap().model, "triage-only");
         let needs = BriefNeeds::new("", "");
-        let decide = |model: &str| Some(Ok(crate::router::TriageDecision { model: model.into(), reason: "fit".into() }));
-        let (ep, route, _, _) = select_profile_worker(&l, r, &parent, needs, None, decide("beta/org/fallback")).unwrap();
-        assert_eq!(ep.model, "org/fallback");
-        assert_eq!(route.source.as_deref(), Some("triage"));
-        let (ep, _, _, note) = select_profile_worker(&l, r, &parent, needs, Some(&project), decide("beta/org/fallback")).unwrap();
-        assert_eq!(ep.model, "gpt-5.4-mini");
-        assert!(note.unwrap().contains("not in the active worker pool"));
+        let (ep, route, _, _) = select_profile_worker(&l, r, &parent, needs, None, Some("beta/org/fallback".into()), &mut Default::default()).unwrap();
+        assert_eq!((ep.model.as_str(), route.source.as_deref()), ("org/fallback", Some("decision")));
+        // A pick the project no longer allows falls back to a random eligible worker.
+        let mut diagnostics = Default::default();
+        let (ep, route, _, note) = select_profile_worker(&l, r, &parent, needs, Some(&project), Some("beta/org/fallback".into()), &mut diagnostics).unwrap();
+        assert_eq!((ep.model.as_str(), route.source.as_deref()), ("gpt-5.4-mini", Some("auto")));
+        assert!(note.unwrap().contains("no longer eligible"));
+        assert!(diagnostics.decision.unwrap().contains("random fallback"));
     }
 
     #[cfg(unix)]
     fn fake_provider(kind: &str, extra: &str) -> String {
         let failure = json!({"session_id":"s","model":"untrusted","account":"untrusted",
-            "finish_reason":"error","duration_ms":1,"usage":{"input_tokens":3},"messages":[],
+            "finish_reason":"error","duration_ms":1,"usage":{"input_tokens":3,"cache_sample":{"hits":0,"input":3}},"messages":[],
             "status":"failed","error_kind":kind,"error":"fixture failure"});
+        let header = json!({"type":"session", "version":2, "id":"s", "timestamp":"now",
+            "cwd":"unused", "model":"gpt-5.4", "base_url":"http://127.0.0.1:11/v1"});
         format!(r#"
             case "${{12}}" in
                 gpt-5.4)
+                    printf '{header}\n' > "$6"
                     {extra}
-                    echo first-transcript > "$6"
                     echo first-report > "$(dirname "$4")/report.md"
                     echo '{failure}'; exit 1 ;;
                 org/fallback)
@@ -4431,72 +4898,206 @@ pool = ['alpha/gpt-5.4', 'beta/org/fallback', 'alpha/gpt-5.4-mini']
         "#)
     }
 
+    /// An Auto profile over three workers on two accounts plus `gamma`,
+    /// whose key variable is never set (its endpoint cannot resolve).
     #[cfg(unix)]
-    fn triaged_launcher(reply: &'static str, delay: Duration) -> (tempfile::TempDir, Launcher) {
-        let (home, mut l) = guarded_launcher(&format!("echo '{OK_ENV}'"));
+    fn auto_launcher(decision: Option<crate::config::DecisionService>, pick: fn(usize) -> usize) -> (tempfile::TempDir, Launcher) {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("accounts.toml"), r#"
+[accounts.alpha]
+base_url = 'http://127.0.0.1:11/v1'
+key = 'm4-fake-key-alpha'
+[accounts.beta]
+base_url = 'http://127.0.0.1:12/v1'
+key = 'm4-fake-key-beta'
+[accounts.gamma]
+base_url = 'http://127.0.0.1:13/v1'
+key_env = 'NANOPI_TEST_NEVER_SET_GAMMA_KEY'
+"#).unwrap();
+        let cfg: crate::config::Config = toml::from_str(r#"
+[orchestrator]
+model = 'alpha/gpt-5.4'
+preference = 'auto'
+[workers]
+pool = ['alpha/gpt-5.4', 'alpha/gpt-5.4-mini', 'beta/org/third', 'gamma/locked']
+"#).unwrap();
+        let store = crate::account::AccountStore::load_in(home.path()).unwrap();
+        let parent = store.resolve_profile("default", &cfg, |_| None, Default::default()).unwrap();
+        let mut l = launcher(&format!("echo '{OK_ENV}'"), 8, 4);
+        l.spec.configure(home.path(), store, &cfg, parent);
         let mut r = (**l.spec.routing.as_ref().unwrap()).clone();
-        r.mode = crate::config::RoutingMode::Triage;
-        r.triage_timeout = Duration::from_millis(200);
-        r.triage_provider = Some(Arc::new(crate::router::tests::Canned(reply, delay)));
+        r.decision = decision;
+        r.pick = pick;
         l.spec.routing = Some(Arc::new(r));
         (home, l)
     }
 
-    fn triaged_item(model: Option<&str>) -> AgentItem {
+    fn auto_item() -> AgentItem {
         AgentItem {
-            agent: None, task: "rename a variable".into(), cwd: None, role: None, tools: None,
-            model: model.map(Into::into), model_reason: model.map(|_| "suggested".into()),
-            description: Some("tiny edit".into()), isolation: None, name: None, scope: Vec::new(),
+            agent: None, task: "rename a variable".into(), cwd: None, role: None, tools: None, model: None,
+            description: Some("tiny edit".into()), isolation: None, name: None, scope: Vec::new(), difficulty: None,
         }
     }
 
-    /// M6: the triage decides; every triage failure falls back to the
-    /// orchestrator's suggestion, then the default, and still dispatches.
+    /// Auto + decision service: one Jev-style choice request carrying only
+    /// the summary/description/role and eligible candidate metadata; the
+    /// eligible pick wins. The service never joins the worker pool.
     #[cfg(unix)]
     #[tokio::test]
-    async fn m6_triage_routes_and_every_failure_falls_back_without_blocking() {
-        let ok = r#"{"model":"alpha/gpt-5.4-mini","reason":"small edit"}"#;
-        for (reply, delay, suggestion, model, source, note) in [
-            (ok, Duration::ZERO, Some("beta/org/third"), "gpt-5.4-mini", "triage", None),
-            ("I would pick the mini one", Duration::ZERO, Some("beta/org/third"), "org/third", "orchestrator", Some("triage fallback: triage reply has no JSON")),
-            (r#"{"model":"beta/outside","reason":"x"}"#, Duration::ZERO, Some("beta/org/third"), "org/third", "orchestrator", Some("triage fallback: model is not in the active worker pool")),
-            (r#"{"model":"beta/outside"}"#, Duration::ZERO, None, "gpt-5.4", "default", Some("not in the active worker pool")),
-            (ok, Duration::from_secs(60), Some("beta/org/third"), "org/third", "orchestrator", Some("triage fallback: triage timed out")),
+    async fn auto_dispatch_asks_the_decision_service_once_and_routes_its_pick() {
+        use crate::decision::tests::{answer, fake_service, service};
+        let (base, mut seen) = fake_service(200, answer("beta/org/third", r#","confidence":0.02"#), Duration::ZERO).await;
+        let mut svc = service(&base);
+        svc.key_env = Some("NANOPI_TEST_DECISION_KEY_SET".into());
+        std::env::set_var("NANOPI_TEST_DECISION_KEY_SET", "decision-secret-1");
+        let (cwd, mut l) = auto_launcher(Some(svc), crate::worker_routing::random_index);
+        l.spec.disabled_models = vec!["alpha/gpt-5.4".parse().unwrap()];
+        let item = auto_item();
+        let out = run_item(&l, &item, &item.task, AgentScope::User, cwd.path()).await;
+        assert!(!out.is_error, "{}", out.content);
+        let raw = seen.recv().await.unwrap();
+        assert!(seen.try_recv().is_err(), "exactly one decision request");
+        assert!(raw.starts_with("POST /v1/systemone "), "{raw}");
+        assert!(raw.to_ascii_lowercase().contains("authorization: bearer decision-secret-1"));
+        let body: Value = serde_json::from_str(&raw[raw.find("\r\n\r\n").unwrap() + 4..]).unwrap();
+        assert_eq!(body["model"], "jev-1.13.0");
+        assert_eq!(body["state"]["task_summary"], "rename a variable");
+        assert_eq!(body["state"]["description"], "tiny edit");
+        let mut options: Vec<_> = body["questions"]["worker_model"]["criteria"].as_object().unwrap().keys().cloned().collect();
+        options.sort();
+        // Disabled and unresolvable-key models still count as roster members,
+        // but the disabled one is not eligible.
+        assert_eq!(options, ["alpha/gpt-5.4-mini", "beta/org/third", "gamma/locked"]);
+        for secret in ["m4-fake-key", "127.0.0.1:1", "NANOPI_TEST_NEVER_SET"] {
+            assert!(!body.to_string().contains(secret), "{secret} leaked: {body}");
+        }
+        let e = &l.registry.snapshot()[0];
+        assert_eq!((e.route.model.as_deref(), e.route.source.as_deref()), (Some("org/third"), Some("decision")));
+        let brief = std::fs::read_to_string(e.dir.join("brief.md")).unwrap();
+        assert_eq!(crate::agent::brief::front_matter_get(&brief, "route_decision").as_deref(), Some("decision service chose"));
+        let card = crate::mode::agent_detail::load_card(e, std::time::Instant::now());
+        let lines = crate::mode::agent_detail::render_card(&card, 100);
+        assert!(lines.iter().any(|l| l.text.contains("decision: decision service chose")));
+        assert!(lines.iter().any(|l| l.text.contains("policy: Auto · 3 eligible")));
+        // Not a worker: not in the roster, never budgeted or latency-sampled.
+        let r = l.spec.routing.as_ref().unwrap();
+        assert!(!r.ids().iter().any(|id| id.contains("jev") || id.contains("127.0.0.1")));
+        assert!(!r.latency().keys().any(|k| k.contains("jev")));
+        let usage = l.registry.worker_usage(&l.spec.budget);
+        assert!(usage.accounts.iter().all(|a| a.models.iter().all(|(m, _)| !m.contains("jev"))));
+        std::env::remove_var("NANOPI_TEST_DECISION_KEY_SET");
+    }
+
+    /// Every decision failure falls back to a uniformly random eligible
+    /// worker without blocking, and only a fixed label is recorded.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn auto_decision_failures_fall_back_to_random_with_fixed_labels() {
+        use crate::decision::tests::{answer, fake_service, service};
+        let leak = "provider-said sk-very-secret";
+        for (status, reply, delay, label) in [
+            (200, answer("alpha/gpt-5.4", ""), Duration::from_secs(30), "decision service timed out; random fallback"),
+            (500, format!(r#"{{"error":"{leak}"}}"#), Duration::ZERO, "decision service request rejected; random fallback"),
+            (200, format!("not json {leak}"), Duration::ZERO, "decision service invalid reply; random fallback"),
+            (200, answer("beta/outside", ""), Duration::ZERO, "decision service picked an ineligible model; random fallback"),
+            (200, answer("beta/org/third", r#","abstain":true,"prediction_set":["beta/org/third"]"#), Duration::ZERO, "decision service abstained; random fallback"),
+            (200, answer("beta/org/third", r#","route":"review""#), Duration::ZERO, "decision service routed to review; random fallback"),
         ] {
-            let (cwd, l) = triaged_launcher(reply, delay);
-            let item = triaged_item(suggestion);
+            let (base, _) = fake_service(status, reply.clone(), delay).await;
+            let mut svc = service(&base);
+            svc.timeout_ms = Some(150);
+            // pick 0 always: the shuffled order is deterministic, the source tells us it was random.
+            let (cwd, l) = auto_launcher(Some(svc), |_| 0);
+            let item = auto_item();
             let started = std::time::Instant::now();
             let out = run_item(&l, &item, &item.task, AgentScope::User, cwd.path()).await;
-            // The slow triage would answer after 60s; the 200ms timeout wins.
-            assert!(started.elapsed() < Duration::from_secs(30), "triage must not block dispatch: {:?}", started.elapsed());
-            assert!(!out.is_error, "{}", out.content);
+            // The whole dispatch includes the worker process, so allow scheduler noise;
+            // this still proves it did not wait for the 30s service reply.
+            assert!(started.elapsed() < Duration::from_secs(15), "{label}: {:?}", started.elapsed());
+            assert!(!out.is_error, "{label}: {}", out.content);
             let e = &l.registry.snapshot()[0];
-            assert_eq!(e.route.model.as_deref(), Some(model), "{reply}");
-            assert_eq!(e.route.source.as_deref(), Some(source), "{reply}");
+            assert_eq!(e.route.source.as_deref(), Some("auto"), "{label}");
             let brief = std::fs::read_to_string(e.dir.join("brief.md")).unwrap();
-            assert!(brief.contains(&format!("route_source: {source}\n")), "{brief}");
-            match note {
-                None => assert!(brief.contains("route_reason: small edit"), "{brief}"),
-                Some(n) => assert!(out.content.contains(n), "{reply}: {}", out.content),
-            }
+            assert_eq!(crate::agent::brief::front_matter_get(&brief, "route_decision").as_deref(), Some(label));
+            assert!(!brief.contains(leak) && !out.content.contains(leak), "{label}");
         }
+        // A configured key variable that is unset: no request, random pick.
+        let (base, mut seen) = fake_service(200, answer("beta/org/third", ""), Duration::ZERO).await;
+        let mut svc = service(&base);
+        svc.key_env = Some("NANOPI_TEST_DECISION_KEY_UNSET".into());
+        let (cwd, l) = auto_launcher(Some(svc), |_| 0);
+        let item = auto_item();
+        assert!(!run_item(&l, &item, &item.task, AgentScope::User, cwd.path()).await.is_error);
+        assert!(seen.try_recv().is_err());
+        let brief = std::fs::read_to_string(l.registry.snapshot()[0].dir.join("brief.md")).unwrap();
+        assert!(brief.contains("route_decision: decision service key unavailable; random fallback"), "{brief}");
     }
 
-    /// Overrides and fixed routing keep the triage out entirely.
+    /// No decision service: no request of any kind, a uniformly random
+    /// eligible worker; an unresolvable pick moves on to the rest at random.
     #[cfg(unix)]
     #[tokio::test]
-    async fn m6_triage_skipped_when_an_override_pins_the_model() {
-        let (cwd, mut l) = triaged_launcher(r#"{"model":"alpha/gpt-5.4-mini"}"#, Duration::ZERO);
-        let mut item = triaged_item(None);
-        item.role = Some("verifier".into());
-        let mut r = (**l.spec.routing.as_ref().unwrap()).clone();
-        r.triage_provider = Some(Arc::new(crate::router::tests::Canned("{}", Duration::from_secs(60))));
-        r.policy_overrides_for_test("verifier", "beta/org/third");
-        l.spec.routing = Some(Arc::new(r));
-        let started = std::time::Instant::now();
+    async fn auto_without_decision_service_is_random_and_skips_unavailable_endpoints() {
+        let (cwd, l) = auto_launcher(None, crate::worker_routing::random_index);
+        let item = auto_item();
         let out = run_item(&l, &item, &item.task, AgentScope::User, cwd.path()).await;
-        assert!(!out.is_error && started.elapsed() < Duration::from_secs(30), "{:?} {}", started.elapsed(), out.content);
-        assert_eq!(l.registry.snapshot()[0].route.source.as_deref(), Some("override"));
+        assert!(!out.is_error, "{}", out.content);
+        let e = &l.registry.snapshot()[0];
+        assert_eq!(e.route.source.as_deref(), Some("auto"));
+        let brief = std::fs::read_to_string(e.dir.join("brief.md")).unwrap();
+        assert!(brief.contains("route_decision: random: no decision service"), "{brief}");
+        assert!(brief.contains("route_reason: Auto: random pick among eligible workers"), "{brief}");
+
+        let r = l.spec.routing.as_ref().unwrap();
+        let parent = l.spec.parent.clone().unwrap();
+        let mut seen = std::collections::BTreeMap::<String, usize>::new();
+        for _ in 0..400 {
+            let (ep, route, _, _) = select_profile_worker(&l, r, &parent, BriefNeeds::new("", ""), None, None, &mut Default::default()).unwrap();
+            assert_eq!(route.source.as_deref(), Some("auto"));
+            *seen.entry(format!("{}/{}", ep.account_id, ep.model)).or_default() += 1;
+        }
+        // gamma/locked never resolves (its key is unset), so it is skipped.
+        assert_eq!(seen.keys().map(String::as_str).collect::<Vec<_>>(), ["alpha/gpt-5.4", "alpha/gpt-5.4-mini", "beta/org/third"]);
+        assert!(seen.values().all(|n| *n > 70), "not uniform: {seen:?}");
+        // The decision service picked gamma: its endpoint fails, so a random
+        // remaining worker runs instead and the brief says why.
+        let mut diagnostics = Default::default();
+        let (ep, route, fallbacks, note) = select_profile_worker(&l, r, &parent, BriefNeeds::new("", ""), None, Some("gamma/locked".into()), &mut diagnostics).unwrap();
+        assert_ne!(ep.account_id, "gamma");
+        assert_eq!(route.source.as_deref(), Some("auto"));
+        assert_eq!(note.as_deref(), Some("decision fallback: gamma/locked: endpoint unavailable"));
+        assert_eq!(diagnostics.decision.as_deref(), Some("decision service pick unavailable; random fallback"));
+        assert!(fallbacks.iter().all(|m| m.id != "gamma/locked" && m.account != ep.account_id || m.model != ep.model));
+    }
+
+    /// Pins keep the decision service out entirely, and a single eligible
+    /// candidate needs no decision.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn auto_decision_is_skipped_for_pins_and_single_candidates() {
+        use crate::decision::tests::{answer, fake_service, service};
+        let (base, mut seen) = fake_service(200, answer("alpha/gpt-5.4-mini", ""), Duration::ZERO).await;
+        let (cwd, mut l) = auto_launcher(Some(service(&base)), crate::worker_routing::random_index);
+        let mut r = (**l.spec.routing.as_ref().unwrap()).clone();
+        r.policy_overrides_for_test("verifier", "beta/org/third");
+        l.spec.routing = Some(Arc::new(r.clone()));
+        let mut item = auto_item();
+        item.role = Some("verifier".into());
+        assert!(!run_item(&l, &item, &item.task, AgentScope::User, cwd.path()).await.is_error);
+        let e = &l.registry.snapshot()[0];
+        assert_eq!(e.route.source.as_deref(), Some("override"));
+        assert!(std::fs::read_to_string(e.dir.join("brief.md")).unwrap().contains("route_decision: skipped: pinned model"));
+
+        r.models.retain(|m| m.id == "alpha/gpt-5.4");
+        l.spec.routing = Some(Arc::new(r));
+        let item = auto_item();
+        assert!(!run_item(&l, &item, &item.task, AgentScope::User, cwd.path()).await.is_error);
+        let entry = l.registry.snapshot().into_iter().find(|e| e.route.source.as_deref() == Some("auto")).unwrap();
+        let card = crate::mode::agent_detail::load_card(&entry, std::time::Instant::now());
+        let lines = crate::mode::agent_detail::render_card(&card, 80);
+        assert!(lines.iter().any(|l| l.text.contains("policy: Auto · 1 eligible")));
+        assert!(lines.iter().any(|l| l.text.contains("decision: skipped: only one eligible candidate")));
+        assert!(seen.try_recv().is_err(), "no decision request for pins or a single candidate");
     }
 
     #[cfg(unix)]
@@ -4512,6 +5113,10 @@ pool = ['alpha/gpt-5.4', 'beta/org/fallback', 'alpha/gpt-5.4-mini']
         let brief = std::fs::read_to_string(dir.join("brief.md")).unwrap();
         assert!(brief.contains("route_source: fallback\n") && brief.contains("route_previous: alpha/gpt-5.4"));
         assert!(dir.join("first-attempt/transcript.jsonl").exists());
+        let card = crate::mode::agent_detail::load_card(&entries[0], std::time::Instant::now());
+        let lines = crate::mode::agent_detail::render_card(&card, 80);
+        assert!(lines.iter().any(|l| l.text.contains("cache: not reported")));
+        assert!(lines.iter().any(|l| l.text.contains("cache (first attempt): 0% input hit · 0 tokens read")));
         let usage = l.registry.worker_usage(&l.spec.budget);
         assert_eq!(usage.accounts.iter().find(|a| a.account == "alpha").unwrap().total.input, 3);
         assert!(!usage.accounts.iter().any(|a| a.account == "untrusted"));
@@ -4525,9 +5130,12 @@ pool = ['alpha/gpt-5.4', 'beta/org/fallback', 'alpha/gpt-5.4-mini']
         assert!(!out.is_error && l.registry.account_down("alpha"));
         let out = run_single(&l, &agent_fixture(), "fixed brief body", cwd.path(), None, None, None).await;
         assert!(!out.is_error && out.content.contains("fallback: account circuit open"));
-        // Every model fails. The third candidate must never execute.
+        // The primary was skipped before spawn; allow only one started retry.
         let failed = r#"{"session_id":"s","model":"m","finish_reason":"error","duration_ms":0,"usage":{},"messages":[],"status":"failed","error_kind":"server"}"#;
-        l.program.leading_args[1] = format!(r#"echo "${{12}}" >> attempts; echo '{failed}'; exit 1"#);
+        l.program.leading_args[1] = format!(r#"
+            echo "${{12}}" >> attempts
+            printf '{{"type":"session","version":2,"id":"s","timestamp":"now","cwd":"%s","model":"%s","base_url":"%s"}}\n' "$PWD" "${{12}}" "${{14}}" > "$6"
+            echo '{failed}'; exit 1"#);
         let out = run_single(&l, &agent_fixture(), "fixed brief body", cwd.path(), None, None, None).await;
         assert!(out.is_error);
         assert_eq!(std::fs::read_to_string(cwd.path().join("attempts")).unwrap(), "org/fallback\norg/third\n");
@@ -4596,6 +5204,65 @@ pool = ['alpha/gpt-5.4', 'beta/org/fallback', 'alpha/gpt-5.4-mini']
         }
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn o6_retry_retains_side_effect_or_ambiguous_attempt_evidence() {
+        for (extra, reason) in [
+            (r#"printf '%s\n' '{"type":"tool_call","id":"x","timestamp":"now","tool_name":"bash","arguments":{}}' >> "$6""#,
+                "potentially side-effecting tool"),
+            (r#"touch "$(dirname "$6")/tool-dispatched""#, "potentially side-effecting tool"),
+            (r#"echo corrupt >> "$6""#, "invalid, or ambiguous"),
+            (r#"rm "$6""#, "missing, invalid"),
+        ] {
+            let (cwd, l) = guarded_launcher(&fake_provider("rate_limit", extra));
+            let out = run_single(&l, &agent_fixture(), "fixed brief body", cwd.path(), None, None, None).await;
+            assert!(out.is_error && out.content.contains(reason), "{}", out.content);
+            let entry = &l.registry.snapshot()[0];
+            assert_eq!(entry.route.account.as_deref(), Some("alpha"));
+            assert!(entry.dir.join("report.md").exists());
+            assert!(!entry.dir.join("first-attempt").exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn o6_adopted_worker_resumes_exact_route_with_current_budget() {
+        let script = format!(r#"
+            printf '{{"type":"session","version":2,"id":"s","timestamp":"now","cwd":"%s","model":"%s","base_url":"%s"}}\n' "$PWD" "${{12}}" "${{14}}" > "$6"
+            echo "${{10}}" > "$(dirname "$6")/budget"
+            echo '{OK_ENV}'"#);
+        let (cwd, first) = guarded_launcher(&script);
+        assert!(!run_single(&first, &agent_fixture(), "task", cwd.path(), None, None, None).await.is_error);
+        let mut later = first.clone();
+        later.registry = AgentRegistry::with_run_id(&crate::config::AgentConfig::default(), first.registry.run_id().into());
+        let entry = later.registry.adopt_from_disk(&crate::paths::project_agents_dir(cwd.path()), "a1").unwrap();
+        later.spec.budget.max_tokens_per_run = Some(30);
+        let record = entry.dir.join(TOOLS_RECORD);
+        let saved = std::fs::read_to_string(&record).unwrap();
+        std::fs::write(&record, saved.replace(r#""account":"alpha""#, r#""account":"beta""#)).unwrap();
+        assert!(prepare_continue(&later, "a1", &entry.dir, cwd.path()).err().unwrap()
+            .contains("original account/model cannot be confirmed"));
+        std::fs::write(&record, saved).unwrap();
+        let p = prepare_continue(&later, "a1", &entry.dir, cwd.path()).unwrap();
+        assert_eq!(p.endpoint.as_ref().unwrap().account_id, "alpha");
+        later.registry.record_worker_usage("alpha", "gpt-5.4", &json!({"input_tokens":11}));
+        later.registry.reactivate("a1").unwrap();
+        assert!(!run_body(&later.registry, p).await.is_error);
+        assert_eq!(std::fs::read_to_string(entry.dir.join("budget")).unwrap().trim(), "19");
+        later.spec.disabled_models = vec!["alpha/*".parse().unwrap()];
+        assert!(prepare_continue(&later, "a1", &entry.dir, cwd.path()).err().unwrap().contains("original route blocked"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn o6_explicit_agent_model_never_fails_over() {
+        let (cwd, l) = guarded_launcher(&fake_provider("server", ""));
+        let agent = AgentConfig { model: Some("alpha/gpt-5.4".into()), ..agent_fixture() };
+        let out = run_single(&l, &agent, "fixed brief body", cwd.path(), None, None, None).await;
+        assert!(out.is_error);
+        assert_eq!(l.registry.snapshot()[0].route.account.as_deref(), Some("alpha"));
+    }
+
     #[test]
     fn m4_capability_checks_and_context_warning() {
         let (_, _, _, ep) = crate::worker_routing::tests::fixture();
@@ -4650,7 +5317,7 @@ pool = ['alpha/gpt-5.4', 'beta/org/fallback', 'alpha/gpt-5.4-mini']
             assert!(b.contains(want), "brief missing {want}: {b}");
         }
         assert_eq!(l.registry.snapshot()[0].state, AgentState::Completed);
-        assert!(l.registry.snapshot()[0].pid.is_some());
+        assert!(l.registry.snapshot()[0].pid.is_none(), "the reaped child must not be controllable");
         let _ = std::fs::remove_dir_all(&cwd);
     }
 
@@ -4916,11 +5583,10 @@ pool = ['alpha/gpt-5.4', 'beta/org/fallback', 'alpha/gpt-5.4-mini']
             role: None,
             tools: Some(vec!["nope".into()]),
             model: None,
-            model_reason: None,
             description: None,
             isolation: None,
             name: None,
-            scope: Vec::new(),
+            scope: Vec::new(), difficulty: None,
         };
         let out = run_item(&l, &item, &item.task, AgentScope::Project, &cwd).await;
         assert!(out.is_error);
@@ -4935,11 +5601,10 @@ pool = ['alpha/gpt-5.4', 'beta/org/fallback', 'alpha/gpt-5.4-mini']
             role: None,
             tools: None,
             model: Some("no-such-model-xyz".into()),
-            model_reason: None,
             description: None,
             isolation: None,
             name: None,
-            scope: Vec::new(),
+            scope: Vec::new(), difficulty: None,
         };
         let out = run_item(&l, &item, &item.task, AgentScope::Project, &cwd).await;
         assert!(out.is_error);
@@ -4969,6 +5634,22 @@ pool = ['alpha/gpt-5.4', 'beta/org/fallback', 'alpha/gpt-5.4-mini']
         run(&["add", "-A"]);
         run(&["commit", "-q", "-m", "init"]);
         d
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn o6_continuation_uses_the_original_worktree_or_refuses() {
+        let cwd = tmp_repo("o6-cont-worktree");
+        let l = launcher("exit 0", 8, 4);
+        let first = prepare_run(&l, &agent_fixture(), "task", &cwd, None, None, Some("worktree")).unwrap();
+        let wt = first.worktree.as_ref().unwrap();
+        let again = prepare_continue(&l, &first.id, &first.dir, &cwd).unwrap();
+        assert_eq!(again.command.as_std().get_current_dir(), Some(wt.path.as_path()));
+        let status = std::process::Command::new("git").arg("-C").arg(&wt.path)
+            .args(["checkout", "-q", "--detach"]).status().unwrap();
+        assert!(status.success());
+        assert!(prepare_continue(&l, &first.id, &first.dir, &cwd).is_err());
+        std::fs::remove_dir_all(&cwd).unwrap();
     }
 
     /// ISO-02/D-11: with direct access to `prepare_run`/`run_body` we can
@@ -5067,26 +5748,410 @@ pool = ['alpha/gpt-5.4', 'beta/org/fallback', 'alpha/gpt-5.4-mini']
     }
 
     #[test]
-    fn m5_auto_worktree_isolates_parallel_writers_in_a_repo_only() {
-        let repo = tmp_repo("m5auto");
+    fn o5_auto_worktree_requires_isolation_only_for_parallel_writers() {
         let on = MergePolicy { auto_worktree: true, ..Default::default() };
         let mut items = vec![scoped("A", &[]), scoped("B", &[]), scoped("R", &[])];
+        items[1].tools = Some(vec!["Bash_tool".into()]);
         items[2].tools = Some(vec!["read".into(), "grep".into()]);
-        // Off: untouched.
-        assert!(apply_auto_worktree(&MergePolicy::default(), &mut items, &repo).is_none());
+        assert!(apply_auto_worktree(&MergePolicy::default(), &mut items).is_none());
         assert!(items.iter().all(|i| i.isolation.is_none()));
-        let note = apply_auto_worktree(&on, &mut items, &repo).expect("note");
+        let note = apply_auto_worktree(&on, &mut items).expect("note");
         assert!(note.contains("2 parallel write task"), "{note}");
         assert_eq!(items.iter().map(|i| i.isolation.is_some()).collect::<Vec<_>>(), [true, true, false]);
-        // One writer only: nothing to isolate from.
         let mut single = vec![scoped("A", &[]), items[2].clone()];
-        assert!(apply_auto_worktree(&on, &mut single, &repo).is_none());
-        // Not a git repo: left alone.
-        let plain = tmp("m5auto-plain");
-        let mut two = vec![scoped("A", &[]), scoped("B", &[])];
-        assert!(apply_auto_worktree(&on, &mut two, &plain).is_none());
+        assert!(apply_auto_worktree(&on, &mut single).is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn o5_requested_worktrees_refuse_dispatch_without_isolation() {
+        let plain = tempfile::tempdir().unwrap();
+        let unborn = tempfile::tempdir().unwrap();
+        assert!(std::process::Command::new("git").args(["init", "-q"])
+            .current_dir(unborn.path()).status().unwrap().success());
+        let marker = plain.path().join("child-started");
+        let script = format!("touch '{}'; echo '{OK_ENV}'", marker.display());
+        let mut l = launcher(&script, 1, 1);
+        l.spec.merge.auto_worktree = true;
+        for cwd in [plain.path(), unborn.path()] {
+            let out = run_single(&l, &agent_fixture(), "t", cwd, None, None, Some("worktree")).await;
+            assert!(out.is_error && out.content.contains("not dispatched"), "{}", out.content);
+            assert!(!marker.exists());
+        }
+        let items = vec![scoped("A", &[]), scoped("B", &[])];
+        let out = run_parallel(&l, items, AgentScope::User, plain.path()).await;
+        assert!(out.is_error && out.content.matches("not dispatched").count() == 2, "{}", out.content);
+        assert!(!marker.exists());
+
+        // A failed reservation/creation must not consume the only live slot.
+        let out = run_single(&l, &agent_fixture(), "t", plain.path(), None, None, None).await;
+        assert!(!out.is_error && marker.exists(), "{}", out.content);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn o5_worktree_requirement_with_git_missing() {
+        // Isolate PATH changes from other tests by rerunning just this test.
+        const CHILD: &str = "NANOPI_TEST_O5_NO_GIT_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let repo = tmp_repo("o5-no-git");
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "tool::agent::tests::o5_worktree_requirement_with_git_missing"])
+                .env(CHILD, "1").env("PATH", "").current_dir(&repo).output().unwrap();
+            let _ = std::fs::remove_dir_all(&repo);
+            assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stdout));
+            return;
+        }
+        let cwd = std::env::current_dir().unwrap();
+        assert!(cwd.join(".git").is_dir());
+        let l = launcher("exit 99", 1, 1);
+        let out = run_single(&l, &agent_fixture(), "t", &cwd, None, None, Some("worktree")).await;
+        assert!(out.is_error && out.content.contains("Git is unavailable")
+            && out.content.contains("not dispatched"), "{}", out.content);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn o7_queue_execution_and_cancellation_are_distinct() {
+        let cwd = tempfile::tempdir().unwrap();
+        let l = launcher(&format!("sleep 0.05; echo '{OK_ENV}'"), 2, 1);
+        let permit = l.registry.acquire_run().await;
+        let prepared = prepare_run(&l, &agent_fixture(), "task", cwd.path(), None, None, None).unwrap();
+        let dir = prepared.dir.clone();
+        let run = run_body(&l.registry, prepared);
+        tokio::pin!(run);
+        assert!(tokio::time::timeout(Duration::from_millis(40), &mut run).await.is_err());
+        assert_eq!(l.registry.snapshot()[0].state, AgentState::Queued);
+        drop(permit);
+        let out = run.await;
+        assert!(!out.is_error, "{}", out.content);
+        let meta = out.metadata.unwrap();
+        let timings = LifecycleTimings::load(&dir);
+        assert!(timings.queue_ms.unwrap() >= 40);
+        assert!(timings.execution_ms.unwrap() >= 50);
+        assert_eq!(meta["timings"], json!(timings));
+        assert!(meta["timings"].get("merge_ms").is_none());
+
+        let _permit = l.registry.acquire_run().await;
+        let prepared = prepare_run(&l, &agent_fixture(), "task", cwd.path(), None, None, None).unwrap();
+        let dir = prepared.dir.clone();
+        assert!(tokio::time::timeout(Duration::from_millis(40), run_body(&l.registry, prepared)).await.is_err());
+        let timings = LifecycleTimings::load(&dir);
+        assert!(timings.queue_ms.unwrap() >= 40);
+        assert_eq!(timings.execution_ms, None);
+        assert_eq!(l.registry.snapshot()[1].state, AgentState::Stopped);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn o7_batch_times_premerge_and_shared_verification_separately() {
+        let repo = tmp_repo("o7-timing");
+        let script = "echo x > \"file-$NANOPI_AGENT_ID.txt\"; echo '{OK_ENV}'".replace("{OK_ENV}", OK_ENV);
+        let mut l = launcher(&script, 8, 4);
+        l.spec.merge = MergePolicy {
+            premerge_command: Some("sleep 0.08; test ! -f file-a2.txt".into()),
+            postbatch_command: Some("sleep 0.08; exit 3".into()),
+            auto_worktree: true,
+            ..Default::default()
+        };
+        let items = vec![scoped("A", &[]), scoped("B", &[])];
+        let out = run_parallel(&l, items, AgentScope::User, &repo).await;
+        assert!(out.is_error && out.content.contains("verify_failed"), "{}", out.content);
+        let meta = out.metadata.unwrap();
+        let shared = meta["postbatch_verify_ms"].as_u64().unwrap();
+        assert!(shared >= 80);
+        assert!(meta["batch_elapsed_ms"].as_u64().unwrap() >= shared + 80);
+        for (entry, item) in l.registry.snapshot().iter().zip(meta["tasks"].as_array().unwrap()) {
+            let timings = LifecycleTimings::load(&entry.dir);
+            assert!(timings.premerge_verify_ms.unwrap() >= 80);
+            assert!(timings.merge_ms.is_some());
+            assert_eq!(timings.postbatch_verify_ms, (entry.id == "a1").then_some(shared));
+            assert_eq!(item["timings"]["premerge_verify_ms"], json!(timings.premerge_verify_ms));
+            assert!(item["timings"].get("postbatch_verify_ms").is_none());
+        }
         let _ = std::fs::remove_dir_all(&repo);
-        let _ = std::fs::remove_dir_all(&plain);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn o4_split_checks_gate_individual_merges_and_report_integration_failure() {
+        let repo = tmp_repo("o4checks");
+        let checks = tempfile::tempdir().unwrap();
+        let log = checks.path().join("checks.log");
+        let script = "echo x > \"file-$NANOPI_AGENT_ID.txt\"; echo '{OK_ENV}'".replace("{OK_ENV}", OK_ENV);
+        let mut l = launcher(&script, 8, 4);
+        let cfg: crate::config::Config = toml::from_str(&format!(r#"
+[orchestrator]
+preference = "fast"
+[workers]
+auto_worktree = true
+[verify]
+command = "exit 99"
+premerge_command = "echo premerge >> '{}'; test ! -f file-a2.txt"
+postbatch_command = "echo postbatch >> '{}'; test -f file-a1.txt && echo integrated >&2; exit 3"
+"#, log.display(), log.display())).unwrap();
+        let (_, store, _, ep) = crate::worker_routing::tests::fixture();
+        l.spec.configure(checks.path(), store, &cfg, ep);
+        let out = run_parallel(&l, vec![scoped("A", &[]), scoped("B", &[])], AgentScope::User, &repo).await;
+        assert!(out.content.contains("verify_failed") && out.content.contains("was NOT merged"), "{}", out.content);
+        // Fast: the batch defers to the repo's integration round.
+        assert!(out.content.contains("integration verify after 1 merge(s): deferred (Fast)"), "{}", out.content);
+        assert_eq!(out.metadata.unwrap()["integration_verify"], "deferred");
+        let line = fast_report(&l.registry, &mut String::new(), 20).await;
+        assert!(line.contains("after 1 merge(s) (a1): FAILED"), "{line}");
+        assert!(line.contains("already merged; no rollback was performed") && line.contains("integrated"), "{line}");
+        assert!(repo.join("file-a1.txt").exists());
+        assert!(!repo.join("file-a2.txt").exists());
+        assert_eq!(std::fs::read_to_string(log).unwrap(), "premerge\npremerge\npostbatch\n");
+        let brief = repo.join(".nanopi/agents").join(l.registry.run_id()).join("a1/brief.md");
+        assert!(std::fs::read_to_string(brief).unwrap().contains("run only targeted checks relevant to this brief"));
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// A launcher whose profile prefers Fast, configured from `extra` TOML.
+    #[cfg(unix)]
+    fn fast_launcher(script: &str, home: &Path, extra: &str) -> Launcher {
+        let mut l = launcher(script, 8, 4);
+        let cfg: crate::config::Config =
+            toml::from_str(&format!("[orchestrator]\npreference = \"fast\"\n{extra}")).unwrap();
+        let (_, store, _, ep) = crate::worker_routing::tests::fixture();
+        l.spec.configure(home, store, &cfg, ep);
+        l
+    }
+
+    /// Drain the outbox into `seen` until a Fast round report shows up.
+    #[cfg(unix)]
+    async fn fast_report(reg: &AgentRegistry, seen: &mut String, secs: u64) -> String {
+        let deadline = Instant::now() + Duration::from_secs(secs);
+        loop {
+            if let Some(r) = reg.take_reports() {
+                seen.push_str(&r);
+                seen.push('\n');
+            }
+            if let Some(line) = seen.lines().find(|l| l.contains("Fast round]")) {
+                return line.to_string();
+            }
+            assert!(Instant::now() < deadline, "no Fast round report; outbox so far:\n{seen}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    #[cfg(unix)]
+    async fn wait_file(path: &Path, secs: u64) {
+        let deadline = Instant::now() + Duration::from_secs(secs);
+        while !path.exists() {
+            assert!(Instant::now() < deadline, "{} never appeared", path.display());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[cfg(unix)]
+    fn git_restore(repo: &Path, file: &str) {
+        let ok = std::process::Command::new("git").arg("-C").arg(repo)
+            .args(["checkout", "-q", file]).status().unwrap().success();
+        assert!(ok);
+    }
+
+    /// Fast: the post-batch check waits for every Fast worker on the repo,
+    /// including an independent background dispatch still running after a
+    /// parallel batch merged, then runs exactly once on the final tree.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fast_round_spans_background_and_parallel_dispatches_and_checks_once() {
+        let repo = tmp_repo("fast-round");
+        let checks = tempfile::tempdir().unwrap();
+        let (log, gate) = (checks.path().join("checks.log"), checks.path().join("gate"));
+        let script = format!(
+            "echo x > \"file-$NANOPI_AGENT_ID.txt\"; if [ \"$NANOPI_AGENT_ID\" = a1 ]; then \
+             while [ ! -f '{}' ]; do sleep 0.05; done; fi; echo '{OK_ENV}'", gate.display());
+        let l = fast_launcher(&script, checks.path(), &format!(
+            "[verify]\npostbatch_command = '''ls file-*.txt | wc -l | tr -d ' ' >> '{}' '''\n", log.display()));
+        let tool = AgentTool::with_parts(l.registry.clone(), l.spec.clone(), l.program.clone());
+        let ctx = ToolContext { cwd: repo.clone() };
+
+        let bg = tool.execute(json!({"task": "slow", "background": true, "isolation": "worktree"}), &ctx).await.unwrap();
+        assert!(!bg.is_error, "{}", bg.content);
+        let out = tool.execute(json!({"tasks": [
+            {"task": "a", "isolation": "worktree"}, {"task": "b", "isolation": "worktree"}]}), &ctx).await.unwrap();
+        assert!(!out.is_error, "{}", out.content);
+        assert!(out.content.contains("integration verify after 2 merge(s): deferred (Fast)"), "{}", out.content);
+        assert_eq!(out.metadata.as_ref().unwrap()["integration_verify"], "deferred");
+        assert!(repo.join("file-a2.txt").exists() && repo.join("file-a3.txt").exists());
+
+        // a1 is still running: the round is open, nothing has been checked.
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let mut seen = l.registry.take_reports().unwrap_or_default();
+        assert!(!log.exists() && !seen.contains("Fast round"), "{seen}");
+
+        std::fs::write(&gate, "").unwrap();
+        l.registry.wait_background().await;
+        let line = fast_report(&l.registry, &mut seen, 20).await;
+        assert!(line.contains("after 3 merge(s)") && line.contains(": passed"), "{line}");
+        for id in ["a1", "a2", "a3"] {
+            assert!(line.contains(id), "{line}");
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "3\n", "one check, on the final tree");
+        let shared = LifecycleTimings::load(&repo.join(".nanopi/agents").join(l.registry.run_id()).join("a1"));
+        assert!(shared.postbatch_verify_ms.is_some());
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// Fast: a chain defers like a parallel batch (no second check of its own).
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fast_chain_defers_to_one_round_check() {
+        let repo = tmp_repo("fast-chain");
+        let checks = tempfile::tempdir().unwrap();
+        let log = checks.path().join("checks.log");
+        let script = format!("echo x > \"file-$NANOPI_AGENT_ID.txt\"; echo '{OK_ENV}'");
+        let l = fast_launcher(&script, checks.path(), &format!(
+            "[verify]\npostbatch_command = '''echo check >> '{}' '''\n", log.display()));
+        let tool = AgentTool::with_parts(l.registry.clone(), l.spec.clone(), l.program.clone());
+        let out = tool.execute(json!({"chain": [
+            {"task": "a", "isolation": "worktree"}, {"task": "b {previous}", "isolation": "worktree"}]}),
+            &ToolContext { cwd: repo.clone() }).await.unwrap();
+        assert!(!out.is_error, "{}", out.content);
+        assert!(out.content.contains("deferred (Fast)") && !out.content.contains("integration verify on"), "{}", out.content);
+        let line = fast_report(&l.registry, &mut String::new(), 20).await;
+        assert!(line.contains("after 2 merge(s) (a1, a2): passed"), "{line}");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "check\n");
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// Fast: the round check holds no merge lock. A manual merge that lands
+    /// while it runs supersedes that result; the check reruns on the final
+    /// tree, and only that result is reported. A failure leaves the merges.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fast_round_rechecks_when_a_merge_lands_during_the_check() {
+        let repo = tmp_repo("fast-recheck");
+        let checks = tempfile::tempdir().unwrap();
+        let (log, started, release) = (checks.path().join("checks.log"), checks.path().join("started"), checks.path().join("release"));
+        let script = format!("echo x > \"file-$NANOPI_AGENT_ID.txt\"; echo '{OK_ENV}'");
+        let l = fast_launcher(&script, checks.path(), &format!(
+            "[workers]\nmerge_wait_minutes = 0\n[verify]\npostbatch_command = '''n=$(ls file-*.txt | wc -l | tr -d ' '); \
+             echo $n >> '{}'; touch '{}'; while [ ! -f '{}' ]; do sleep 0.05; done; test $n -lt 2 '''\n",
+            log.display(), started.display(), release.display()));
+        let tool = AgentTool::with_parts(l.registry.clone(), l.spec.clone(), l.program.clone());
+        let ctx = ToolContext { cwd: repo.clone() };
+        let single = json!({"task": "t", "isolation": "worktree"});
+
+        // a1 cannot merge into a dirty main tree and no waiter retries it.
+        std::fs::write(repo.join("README.md"), "user is editing\n").unwrap();
+        let out = tool.execute(single.clone(), &ctx).await.unwrap();
+        assert_eq!(out.metadata.as_ref().unwrap()["worktree_outcome"], "pending");
+        git_restore(&repo, "README.md");
+
+        // a2 merges; the round settles and the check starts.
+        let out = tool.execute(single.clone(), &ctx).await.unwrap();
+        assert_eq!(out.metadata.as_ref().unwrap()["worktree_outcome"], "merged");
+        wait_file(&started, 20).await;
+
+        // `/agents merge a1` while the check runs: not blocked by it.
+        let (reg, spec) = (l.registry.clone(), l.spec.clone());
+        let merged = tokio::task::spawn_blocking(move || merge_agent_with(&reg, &spec, "a1")).await.unwrap().unwrap();
+        assert!(merged.contains("merged"), "{merged}");
+        assert!(!release.exists());
+        std::fs::write(&release, "").unwrap();
+
+        let mut seen = String::new();
+        let line = fast_report(&l.registry, &mut seen, 20).await;
+        assert!(line.contains("after 2 merge(s) (a2, a1): FAILED — changes were already merged; no rollback was performed"), "{line}");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        if let Some(r) = l.registry.take_reports() {
+            seen.push_str(&r);
+        }
+        // The first run (1 file, would pass) is reported as interim only.
+        let interim = seen.lines().find(|l| l.contains("Fast round superseded]")).expect(&seen);
+        assert!(interim.contains("interim result after 1 merge(s) (a2): passed") && interim.contains("NOT final")
+            && interim.contains("1 merge(s) (a1) landed during the check"), "{interim}");
+        assert_eq!(seen.matches("Fast round]").count(), 1, "{seen}");
+        assert_eq!(seen.matches("Fast round superseded]").count(), 1, "{seen}");
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "1\n2\n");
+        assert!(repo.join("file-a1.txt").exists() && repo.join("file-a2.txt").exists());
+
+        // A later manual merge after the round settled starts a new round.
+        std::fs::remove_file(&started).unwrap();
+        std::fs::write(repo.join("README.md"), "editing again\n").unwrap();
+        let out = tool.execute(single, &ctx).await.unwrap();
+        assert_eq!(out.metadata.as_ref().unwrap()["worktree_outcome"], "pending");
+        git_restore(&repo, "README.md");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!started.exists(), "nothing landed, so no check");
+        let (reg, spec) = (l.registry.clone(), l.spec.clone());
+        tokio::task::spawn_blocking(move || merge_agent_with(&reg, &spec, "a3")).await.unwrap().unwrap();
+        let line = fast_report(&l.registry, &mut String::new(), 20).await;
+        assert!(line.contains("after 1 merge(s) (a3): FAILED"), "{line}");
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "1\n2\n3\n");
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// Fast: an unisolated write-capable worker joins the round; a change it
+    /// makes in the main tree (tracked edit, further edit to an already
+    /// modified file, new or rewritten untracked file) is detected from the
+    /// Git state before and after it, and triggers the check. No change,
+    /// or a read-only worker, does not.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fast_round_checks_direct_edits_by_unisolated_writers() {
+        let repo = tmp_repo("fast-direct");
+        let checks = tempfile::tempdir().unwrap();
+        let log = checks.path().join("checks.log");
+        let script = format!("case \"$NANOPI_AGENT_ID\" in a1|a3|a4) echo edit >> README.md;; \
+             a5) echo new > notes.txt;; a6) echo rewritten > notes.txt;; esac; echo '{OK_ENV}'");
+        let l = fast_launcher(&script, checks.path(), &format!(
+            "[verify]\npostbatch_command = '''echo check >> '{}' '''\n", log.display()));
+        let tool = AgentTool::with_parts(l.registry.clone(), l.spec.clone(), l.program.clone());
+        let ctx = ToolContext { cwd: repo.clone() };
+        let quiet = |what: &str| {
+            std::thread::sleep(Duration::from_millis(300));
+            let reports = l.registry.take_reports().unwrap_or_default();
+            assert!(!reports.contains("Fast round"), "{what}: {reports}");
+        };
+
+        // a1 is read-only by its allowlist: not watched, even though it wrote.
+        let out = tool.execute(json!({"task": "t", "tools": ["read"]}), &ctx).await.unwrap();
+        assert!(!out.is_error, "{}", out.content);
+        quiet("read-only worker");
+        // a2 may write but changes nothing.
+        tool.execute(json!({"task": "t"}), &ctx).await.unwrap();
+        quiet("unchanged tree");
+        let mut checks_run = 0;
+        for (id, what) in [("a3", "tracked edit"), ("a4", "further edit to a modified file"),
+                           ("a5", "new untracked file"), ("a6", "rewritten untracked file")] {
+            tool.execute(json!({"task": "t"}), &ctx).await.unwrap();
+            let line = fast_report(&l.registry, &mut String::new(), 20).await;
+            assert!(line.contains(&format!("after 0 merge(s) and 1 direct change(s) ({id}): passed")), "{what}: {line}");
+            checks_run += 1;
+        }
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "check\n".repeat(checks_run));
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// Fast: an automatic pending merge keeps the round open; the check
+    /// runs only after the waiter lands it.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fast_round_waits_for_pending_merge_waiter() {
+        let repo = tmp_repo("fast-pending");
+        let checks = tempfile::tempdir().unwrap();
+        let log = checks.path().join("checks.log");
+        let script = format!("echo x > \"file-$NANOPI_AGENT_ID.txt\"; echo '{OK_ENV}'");
+        let l = fast_launcher(&script, checks.path(), &format!(
+            "[workers]\nmerge_wait_minutes = 1\n[verify]\npostbatch_command = '''ls file-*.txt >> '{}' '''\n", log.display()));
+        let tool = AgentTool::with_parts(l.registry.clone(), l.spec.clone(), l.program.clone());
+        std::fs::write(repo.join("README.md"), "user is editing\n").unwrap();
+        let out = tool.execute(json!({"task": "t", "isolation": "worktree"}), &ToolContext { cwd: repo.clone() }).await.unwrap();
+        assert_eq!(out.metadata.as_ref().unwrap()["worktree_outcome"], "pending");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!log.exists());
+        git_restore(&repo, "README.md");
+        let line = fast_report(&l.registry, &mut String::new(), 45).await;
+        assert!(line.contains("after 1 merge(s) (a1): passed"), "{line}");
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "file-a1.txt\n");
+        let _ = std::fs::remove_dir_all(&repo);
     }
 
     /// M5 end to end through the tool: two parallel worktree writers both
@@ -5108,7 +6173,7 @@ pool = ['alpha/gpt-5.4', 'beta/org/fallback', 'alpha/gpt-5.4-mini']
         let items = vec![scoped("A", &["file-a1.txt"]), scoped("B", &["file-a2.txt"])];
         let out = run_parallel(&l, items, AgentScope::User, &repo).await;
         assert!(!out.is_error, "{}", out.content);
-        assert!(out.content.contains("auto_worktree: isolated 2"), "{}", out.content);
+        assert!(out.content.contains("auto_worktree: required isolation for 2"), "{}", out.content);
         assert!(out.content.contains("integration verify on main tree after 2 merge(s): passed"), "{}", out.content);
         assert!(repo.join("file-a1.txt").exists() && repo.join("file-a2.txt").exists());
         // Verify in each worktree saw 1 file; on the main tree, 2.
@@ -5132,7 +6197,7 @@ pool = ['alpha/gpt-5.4', 'beta/org/fallback', 'alpha/gpt-5.4-mini']
         let (_, wt) = check_mergeable(&l.registry, "a3").unwrap();
         let line = {
             let out = crate::worktree::retry(&wt, "a3", &l.spec.merge.options());
-            record_worktree_outcome(&dir, &wt, &out);
+            record_worktree_outcome(&dir, &wt, &out, None);
             wt.report_line(&out)
         };
         assert!(line.contains("merged"), "{line}");
@@ -5352,7 +6417,9 @@ pool = ['alpha/gpt-5.4', 'beta/org/fallback', 'alpha/gpt-5.4-mini']
 
         /// Records its argv and exits at once.
         fn logging_script() -> String {
-            format!("d=\"$(dirname \"$4\")\"; echo \"$*\" >> \"$d/argv.log\"; echo '{OK_ENV}'")
+            format!(r#"d="$(dirname "$4")"; echo "$*" >> "$d/argv.log";
+                printf '{{"type":"session","version":2,"id":"s","timestamp":"now","cwd":"%s","model":"M","base_url":"U"}}\n' "$PWD" > "$6";
+                echo '{OK_ENV}'"#)
         }
 
         fn dir(l: &Launcher, cwd: &Path, id: &str) -> PathBuf {
@@ -5435,7 +6502,6 @@ pool = ['alpha/gpt-5.4', 'beta/org/fallback', 'alpha/gpt-5.4-mini']
             assert_eq!(second.registry.recorded_agent_tools("a1"), None);
             let again = continue_it(&second, &cwd, "a1");
             assert_eq!(tools_flag(&argv_of(&again)).as_deref(), Some("read,grep"));
-            assert!(!again.tools_unrecovered());
             let _ = std::fs::remove_dir_all(&cwd);
         }
 
@@ -5451,79 +6517,23 @@ pool = ['alpha/gpt-5.4', 'beta/org/fallback', 'alpha/gpt-5.4-mini']
             assert_eq!(tools_flag(&argv_of(&same)), None);
             let later = continue_it(&later_process(&first), &cwd, "a1");
             assert_eq!(tools_flag(&argv_of(&later)), None);
-            assert!(!later.tools_unrecovered(), "an `(all)` record is a record");
             let _ = std::fs::remove_dir_all(&cwd);
         }
 
-        /// A record written before `tools.json` existed: only `brief.md`,
-        /// whose `tools:` line is the one thing to go on.
         #[tokio::test]
-        async fn an_old_record_without_tools_json_falls_back_to_the_brief() {
-            let cwd = tmp("cont-old");
-            let first = launcher(&logging_script(), 8, 4);
-            run_single(&first, &with_tools(Some(vec!["read", "grep"])), "t", &cwd, None, None, None).await;
-            let d = dir(&first, &cwd, "a1");
-            std::fs::remove_file(d.join(TOOLS_RECORD)).unwrap();
-
-            let again = continue_it(&later_process(&first), &cwd, "a1");
-            assert_eq!(tools_flag(&argv_of(&again)).as_deref(), Some("read,grep"));
-            assert!(!again.tools_unrecovered());
-
-            // `(all)` was how an unrestricted agent was recorded.
-            let brief = std::fs::read_to_string(d.join("brief.md")).unwrap();
-            std::fs::write(d.join("brief.md"), brief.replace("tools: read, grep", "tools: (all)")).unwrap();
-            let open = continue_it(&later_process(&first), &cwd, "a1");
-            assert_eq!(tools_flag(&argv_of(&open)), None);
-            assert!(!open.tools_unrecovered());
-            let _ = std::fs::remove_dir_all(&cwd);
-        }
-
-        /// `fm_value` cuts the brief's line at 120 characters; the name it
-        /// cut in half must not become a tool.
-        #[test]
-        fn a_truncated_brief_line_loses_its_half_written_last_name() {
-            let cwd = tmp("cont-cut");
-            let d = cwd.join("a1");
-            std::fs::create_dir_all(&d).unwrap();
-            std::fs::write(d.join("brief.md"), "---\nid: a1\ntools: read, grep, fi…\n---\n\nt\n").unwrap();
-            assert_eq!(recover_tools(&d), Some(vec!["read".to_string(), "grep".to_string()]));
-            std::fs::write(d.join("brief.md"), "---\nid: a1\ntools: rea…\n---\n\nt\n").unwrap();
-            assert_eq!(recover_tools(&d), None, "nothing whole is left to go on");
-            let _ = std::fs::remove_dir_all(&cwd);
-        }
-
-        /// Nothing at all survives: the default set is all that is left,
-        /// and the caller is told so rather than the agent quietly
-        /// widening.
-        #[tokio::test]
-        async fn with_no_record_anywhere_the_default_is_used_and_flagged() {
-            let cwd = tmp("cont-none");
-            let first = launcher(&logging_script(), 8, 4);
-            run_single(&first, &with_tools(Some(vec!["read"])), "t", &cwd, None, None, None).await;
-            let d = dir(&first, &cwd, "a1");
-            std::fs::remove_file(d.join(TOOLS_RECORD)).unwrap();
-            std::fs::write(d.join("brief.md"), "---\nid: a1\nstate: done\n---\n\nt\n").unwrap();
-
-            let again = continue_it(&later_process(&first), &cwd, "a1");
-            assert_eq!(tools_flag(&argv_of(&again)), None);
-            assert!(again.tools_unrecovered());
-            let _ = std::fs::remove_dir_all(&cwd);
-        }
-
-        /// An adopted agent with MCP tools keeps its `--tools` as it was —
-        /// so it is no wider than before — and is granted nothing: the
-        /// grant is the parent's memory, which a later process does not
-        /// have. (The M10 behaviour, unchanged.)
-        #[tokio::test]
-        async fn an_adopted_agent_keeps_its_mcp_names_but_is_not_granted_them() {
-            let cwd = tmp("cont-mcp");
+        async fn o6_adopted_tools_fail_closed() {
+            let cwd = tmp("cont-o6-tools");
             let first = launcher(&logging_script(), 8, 4);
             let agent = with_tools(Some(vec!["read", "mcp__fake__echo"]));
             run_single(&first, &agent, "t", &cwd, None, None, None).await;
-
-            let again = continue_it(&later_process(&first), &cwd, "a1");
-            assert_eq!(tools_flag(&argv_of(&again)).as_deref(), Some("read,mcp__fake__echo"));
-            assert!(again.mcp.tools.is_empty(), "{:?}", again.mcp.tools);
+            let d = dir(&first, &cwd, "a1");
+            let later = later_process(&first);
+            let blocked = || prepare_continue(&later, "a1", &d, &cwd).err().unwrap();
+            assert!(blocked().contains("MCP grants do not carry over"));
+            std::fs::write(d.join(TOOLS_RECORD), r#"{"tools":[]}"#).unwrap();
+            assert!(blocked().contains("tool privileges cannot be confirmed"));
+            std::fs::remove_file(d.join(TOOLS_RECORD)).unwrap();
+            assert!(blocked().contains("tool privileges cannot be confirmed"));
             let _ = std::fs::remove_dir_all(&cwd);
         }
 
@@ -5544,17 +6554,6 @@ pool = ['alpha/gpt-5.4', 'beta/org/fallback', 'alpha/gpt-5.4-mini']
             let _ = std::fs::remove_dir_all(&cwd);
         }
 
-        /// A record in a format this code does not understand is no record.
-        #[test]
-        fn a_malformed_tools_json_falls_through_to_the_brief() {
-            let cwd = tmp("cont-bad");
-            let d = cwd.join("a1");
-            std::fs::create_dir_all(&d).unwrap();
-            std::fs::write(d.join(TOOLS_RECORD), r#"{"tools": [1, 2]}"#).unwrap();
-            std::fs::write(d.join("brief.md"), "---\nid: a1\ntools: grep\n---\n\nt\n").unwrap();
-            assert_eq!(recover_tools(&d), Some(vec!["grep".to_string()]));
-            let _ = std::fs::remove_dir_all(&cwd);
-        }
     }
 
     /// The parent's side of MCP for agents: a real channel in front of a
@@ -5686,7 +6685,9 @@ pool = ['alpha/gpt-5.4', 'beta/org/fallback', 'alpha/gpt-5.4-mini']
 
             // What `send_message` does for a finished agent.
             w.l.registry.reactivate("a1").unwrap();
-            let again = prepare_continue(&w.l, "a1", &w.dir("a1"), &w.cwd).unwrap();
+            assert!(prepare_continue(&w.l, "a1", &w.dir("a1"), &w.cwd)
+                .err().unwrap().contains("MCP grants are unavailable"));
+            let again = prepare_continue_with_channel(&w.l, "a1", &w.dir("a1"), Some(w.server.clone())).unwrap();
             assert_eq!(again.mcp.tools, vec![TOOL.to_string()]);
             one_run(&w, "a1", again).await;
 
@@ -5772,7 +6773,7 @@ pool = ['alpha/gpt-5.4', 'beta/org/fallback', 'alpha/gpt-5.4-mini']
         /// dir, then waits for a `release` file before finishing.
         fn held_script() -> String {
             format!(
-                "d=\"$(dirname \"$4\")\"; sleep 300 & echo $! > \"$d/gc.pid\"; touch \"$d/started\"; \
+                "d=\"$(dirname \"$4\")\"; sleep 300 & echo $! > \"$d/gc.pid\"; echo $$ > \"$d/child.pid\"; touch \"$d/started\"; \
                  while [ ! -f \"$d/release\" ]; do sleep 0.01; done; kill $!; echo '{OK_ENV}'"
             )
         }
@@ -5845,7 +6846,8 @@ pool = ['alpha/gpt-5.4', 'beta/org/fallback', 'alpha/gpt-5.4-mini']
 
             async fn reaped(&self, ids: &[&str]) {
                 for id in ids {
-                    let (c, g) = (self.child_pid(id), self.grandchild(id));
+                    let c = std::fs::read_to_string(self.dir(id).join("child.pid")).unwrap().trim().parse().unwrap();
+                    let g = self.grandchild(id);
                     until(&format!("{id}'s process group to be gone"), || pid_dead(c) && pid_dead(g)).await;
                 }
             }

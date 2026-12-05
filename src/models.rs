@@ -11,7 +11,7 @@ pub(crate) fn is_frontier(model: &str) -> bool {
         "claude-opus-5-5" | "anthropic/claude-opus-5-5"
         | "gpt-5.6" | "openai/gpt-5.6" | "gpt-5.6-sol" | "openai/gpt-5.6-sol"
         | "deepseek-v4-pro" | "deepseek/deepseek-v4-pro"
-        | "glm-5.3" | "zai/glm-5.3" | "z-ai/glm-5.3"
+        | "glm-5.4" | "zai/glm-5.4" | "z-ai/glm-5.4"
         | "MiniMax-M3" | "minimax/MiniMax-M3"
         | "qwen3.8-max" | "qwen/qwen3.8-max"
     )
@@ -1245,6 +1245,12 @@ const BUILTIN_MODELS: &[ModelInfo] = &[
         metadata: BALANCED,
     },
     ModelInfo {
+        id: "glm-5.4",
+        vendor: "zai",
+        context_window: 1000000,
+        metadata: BALANCED,
+    },
+    ModelInfo {
         id: "gpt-4.1",
         vendor: "openai",
         context_window: 1047576,
@@ -1648,7 +1654,7 @@ mod frontier_tests {
     #[test]
     fn frontier_is_exact_and_picker_only_shows_tier_and_latency() {
         for id in ["claude-opus-5-5", "anthropic/claude-opus-5-5", "openai/gpt-5.6-sol", "deepseek-v4-pro",
-            "z-ai/glm-5.3", "MiniMax-M3", "qwen/qwen3.8-max"] {
+            "z-ai/glm-5.4", "MiniMax-M3", "qwen/qwen3.8-max"] {
             assert_eq!(picker_metrics(id, Tags::EMPTY, Some(42_000.0)), "Frontier · avg complete 42 ms");
         }
         for id in ["gpt-5.4", "gpt-5.5-pro", "claude-opus-4-8", "gpt-5.6-luna", "gpt-5.6-terra",

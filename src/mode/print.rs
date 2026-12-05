@@ -528,7 +528,12 @@ pub async fn run_print_mode(
     // drain window) reach `stop_all()`, so no background child is ever
     // orphaned by a stray SIGINT.
     let ctrl_c_interrupted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let worker_pause = brief_path.as_deref().map(super::worker_pause::WorkerPause::new);
+    let worker_cancel = worker_pause
+        .as_ref()
+        .map(|_| tokio_util::sync::CancellationToken::new());
     let ctrl_c_task = {
+        let worker_cancel = worker_cancel.clone();
         let flag = ctrl_c_interrupted.clone();
         let mcp = mcp.clone();
         tokio::spawn(async move {
@@ -537,6 +542,9 @@ pub async fn run_print_mode(
                     return;
                 }
                 flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                if let Some(cancel) = &worker_cancel {
+                    cancel.cancel();
+                }
                 if let Some(reg) = crate::agent_registry::global() {
                     reg.stop_all();
                 }
@@ -556,22 +564,26 @@ pub async fn run_print_mode(
             }
         })
     };
+    let feedback_session = header.id.clone();
+    let feedback_repo = cwd.clone();
     let agent_task = {
         let mut agent = agent; // move
         let brief_path = brief_path.clone();
         let goal_interrupted = ctrl_c_interrupted.clone();
         tokio::spawn(async move {
-            let steer = match (brief_path.as_ref(), brief_content.as_deref()) {
-                (Some(p), Some(c)) => Some(start_brief_watch(p, c)),
-                _ => None,
-            };
-            let mut r = match (worker, worker_eval.as_ref()) {
-                (Some(st), Some(ev)) => {
+            let pause = worker_pause.as_ref().zip(worker_cancel.as_ref());
+            let mut r = match (worker, worker_eval.as_ref(), pause, brief_content.as_deref()) {
+                (Some(st), Some(ev), _, _) => {
                     let home = crate::paths::nanopi_home().unwrap_or_else(|| PathBuf::from("."));
                     let done = crate::background::run_worker(&mut agent, &tx, ev.as_ref(), &home, st).await;
                     Ok(format!("background worker finished: {}", done.status.as_str()))
                 }
-                _ => agent.run_turn(task.as_str(), &tx, None, steer).await,
+                (_, _, Some((pause, cancel)), Some(content)) => {
+                    agent
+                        .run_brief_turn(task.as_str(), &tx, cancel.clone(), pause.watch(content), pause)
+                        .await
+                }
+                _ => agent.run_turn(task.as_str(), &tx, None, None).await,
             };
             if let Some((condition, evaluator)) = goal.as_ref() {
                 r = run_goal(&mut agent, condition, evaluator.as_ref(), r, &tx, &goal_interrupted).await;
@@ -583,17 +595,30 @@ pub async fn run_print_mode(
             let mut checklist_reply: Option<String> = None;
             // Bounded self-check (D-11, T-01-16): at most
             // SELF_CHECK_TURNS extra turns, none after a limit or error.
-            if let Some(p) = brief_path.as_ref() {
+            if let (Some(p), Some((pause, cancel))) = (brief_path.as_ref(), pause) {
                 for _ in 0..SELF_CHECK_TURNS {
                     if r.is_err() || limit.is_some() {
                         break;
                     }
                     // One read feeds both the prompt and the watcher
                     // baseline, so no amendment falls between them (WR-05).
-                    let current = std::fs::read_to_string(p).unwrap_or_default();
+                    let current = match std::fs::read_to_string(p) {
+                        Ok(brief) => brief,
+                        Err(e) => {
+                            r = Err(std::io::Error::new(
+                                e.kind(),
+                                format!("cannot reread brief {}: {e}", p.display()),
+                            )
+                            .into());
+                            break;
+                        }
+                    };
                     let prompt = self_check_prompt(&current);
-                    let steer = start_brief_watch(p, &current);
-                    r = agent.run_turn(prompt.as_str(), &tx, None, Some(steer)).await;
+                    r = agent
+                        .run_brief_turn(
+                            prompt.as_str(), &tx, cancel.clone(), pause.watch(&current), pause,
+                        )
+                        .await;
                     limit = agent.last_limit_hit();
                     match &r {
                         Ok(text) => {
@@ -668,9 +693,26 @@ pub async fn run_print_mode(
                     }
                 }
             }
+            // Task feedback, unattended: nobody is there to ask, so every
+            // eligible finished agent goes to the reviewer (mode ask or
+            // auto; off skips). Bounded — see `review_unattended`.
+            if !interrupted {
+                review_unattended(Some(feedback_session.clone()), feedback_repo.clone()).await;
+            }
             // Fire session_end regardless of turn outcome so cleanup
             // hooks (e.g. flush metrics) always run.
             agent.fire_session_shutdown("quit").await;
+            if let Some((pause, cancel)) = pause {
+                if r.is_ok() {
+                    if let Err(e) = agent
+                        .worker_pause_checkpoint(Some(pause), Some(cancel))
+                        .await
+                    {
+                        r = Err(e);
+                    }
+                }
+                interrupted |= cancel.is_cancelled();
+            }
             let turns = agent.turn_count;
             let tokens = (agent.usage_total.input_tokens as u64)
                 + (agent.usage_total.output_tokens as u64);
@@ -878,24 +920,8 @@ pub async fn run_print_mode(
     result
 }
 
-/// Poll interval for brief amendments (assumption A3).
-const BRIEF_POLL: std::time::Duration = std::time::Duration::from_millis(500);
 /// Hard cap on extra self-check turns (T-01-16).
 const SELF_CHECK_TURNS: usize = 2;
-
-/// Start an amendment watcher for one `run_turn`; the watcher exits when
-/// the returned receiver is dropped at the end of that turn. `content`
-/// must be the exact brief text already shown to the model, so the
-/// baseline matches what was delivered (WR-05).
-fn start_brief_watch(
-    p: &std::path::Path,
-    content: &str,
-) -> mpsc::Receiver<crate::event::SteerMessage> {
-    let last = crate::agent::brief::next_amendment_number(content).saturating_sub(1);
-    let (stx, srx) = mpsc::channel(8);
-    crate::mode::brief_watch::spawn_brief_watcher(p.to_path_buf(), last, stx, BRIEF_POLL);
-    srx
-}
 
 fn self_check_prompt(brief: &str) -> String {
     format!(
@@ -1125,6 +1151,36 @@ fn stops_spinner(ev: &AgentEvent) -> bool {
             | AgentEvent::ToolCall { .. }
             | AgentEvent::Error { .. }
     )
+}
+
+/// Unattended task feedback: review every eligible, unrated agent of
+/// this run (`crate::feedback::unrated_finished`) before exit. Bounded:
+/// at most `FEEDBACK_MAX_REVIEWS` agents, reviewed concurrently (the
+/// frontier-parallel budget still applies inside), with an overall
+/// `FEEDBACK_DEADLINE`; whatever has not finished by then is dropped
+/// without a rating rather than delaying the exit further.
+async fn review_unattended(session_id: Option<String>, repo: PathBuf) {
+    const FEEDBACK_MAX_REVIEWS: usize = 8;
+    const FEEDBACK_DEADLINE: std::time::Duration = std::time::Duration::from_secs(120);
+    let Some(reg) = crate::agent_registry::global() else { return };
+    let cfg = crate::feedback::load_settings();
+    if cfg.mode() == crate::feedback::Mode::Off {
+        return;
+    }
+    let facts: Vec<_> = crate::feedback::unrated_finished(&reg, &cfg)
+        .into_iter()
+        .filter(|f| crate::mode::feedback_prompt::route(&cfg, f, false) == Some(false))
+        .take(FEEDBACK_MAX_REVIEWS)
+        .collect();
+    if facts.is_empty() {
+        return;
+    }
+    let reviews = facts
+        .into_iter()
+        .map(|f| crate::feedback::review_and_record(f, cfg.clone(), session_id.clone(), repo.clone()));
+    if tokio::time::timeout(FEEDBACK_DEADLINE, futures_util::future::join_all(reviews)).await.is_err() {
+        crate::note!("nanopi: debug: feedback reviews cut off after {}s", FEEDBACK_DEADLINE.as_secs());
+    }
 }
 
 /// The condition part of a `/goal …` message, if it is one.

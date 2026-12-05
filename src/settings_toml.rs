@@ -24,6 +24,9 @@ pub struct SettingsFile {
     pub default_project_trust: Option<TrustLevelSer>,
     #[serde(default)]
     pub keybindings: HashMap<ActionId, KeySpec>,
+    /// `[feedback]`: task feedback ratings (`crate::feedback`).
+    #[serde(default)]
+    pub feedback: crate::feedback::FeedbackSettings,
 }
 
 /// Serializable proxy for `TrustLevel` (which lacks serde derives —
@@ -158,7 +161,42 @@ pub fn save(f: &SettingsFile) -> std::io::Result<()> {
         doc["keybindings"] = toml_edit::Item::Table(tbl);
     }
 
+    save_feedback(&mut doc, &f.feedback);
+
     std::fs::write(&path, doc.to_string())
+}
+
+/// Update `[feedback]` key by key so comments inside the table survive.
+fn save_feedback(doc: &mut toml_edit::DocumentMut, fb: &crate::feedback::FeedbackSettings) {
+    let empty = fb.mode.is_none() && fb.min_duration_secs.is_none() && fb.reviewer.is_none();
+    if empty {
+        // Leave a user-written table with only comments alone; drop keys we own.
+        if let Some(t) = doc.get_mut("feedback").and_then(|i| i.as_table_mut()) {
+            for k in ["mode", "min_duration_secs", "reviewer"] {
+                t.remove(k);
+            }
+            if t.is_empty() && t.decor().prefix().is_none_or(|p| p.as_str().is_none_or(|s| s.trim().is_empty())) {
+                doc.remove("feedback");
+            }
+        }
+        return;
+    }
+    if !doc.get("feedback").is_some_and(|i| i.is_table()) {
+        doc["feedback"] = toml_edit::Item::Table(toml_edit::Table::new());
+    }
+    let t = doc["feedback"].as_table_mut().expect("just ensured");
+    match fb.mode {
+        Some(m) => t["mode"] = toml_edit::value(m.as_str()),
+        None => { t.remove("mode"); }
+    }
+    match fb.min_duration_secs {
+        Some(n) => t["min_duration_secs"] = toml_edit::value(i64::try_from(n).unwrap_or(i64::MAX)),
+        None => { t.remove("min_duration_secs"); }
+    }
+    match fb.reviewer.as_deref() {
+        Some(r) => t["reviewer"] = toml_edit::value(r),
+        None => { t.remove("reviewer"); }
+    }
 }
 
 fn action_toml_key(a: ActionId) -> &'static str {
@@ -288,6 +326,27 @@ command = \"echo hello\"
             "ctrl+,"
         );
 
+    }
+
+    #[test]
+    fn feedback_section_roundtrip_preserves_comments() {
+        let _tmp = crate::TempNanopiHome::new();
+        let path = settings_path().unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "# top comment\n\n[feedback]\n# how I like it\nmode = \"auto\"\n").unwrap();
+        let mut f = load();
+        assert_eq!(f.feedback.mode, Some(crate::feedback::Mode::Auto));
+        assert_eq!(f.feedback.min_duration_secs(), 120);
+        f.feedback.mode = Some(crate::feedback::Mode::Off);
+        f.feedback.min_duration_secs = Some(300);
+        f.feedback.reviewer = Some("acme/big-model".into());
+        save(&f).unwrap();
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert!(after.contains("# top comment") && after.contains("# how I like it"), "{after}");
+        let loaded = load();
+        assert_eq!(loaded.feedback.mode, Some(crate::feedback::Mode::Off));
+        assert_eq!(loaded.feedback.min_duration_secs, Some(300));
+        assert_eq!(loaded.feedback.reviewer.as_deref(), Some("acme/big-model"));
     }
 
     #[test]

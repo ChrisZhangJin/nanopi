@@ -392,6 +392,7 @@ impl Agent {
             base_url,
             api_key,
             usage_total: Usage::default(),
+            main_usage: Default::default(),
             limits: Default::default(),
             turn_count: 0,
             skills,
@@ -909,11 +910,11 @@ mod tests {
         let prompt = compose_system_prompt(
             &cwd,
             // Memory tools and their prompt lines are a deliberate
-            // addition (docs/memory-design.md); the baseline guards the rest.
+            // addition, as are the worker pause controls; guard the rest.
             &ToolRegistry::standard_with_control()
                 .names()
                 .into_iter()
-                .filter(|n| !matches!(n.as_str(), "memory_search" | "remember" | "forget"))
+                .filter(|n| !matches!(n.as_str(), "memory_search" | "remember" | "forget" | "pause_agent" | "resume_agent"))
                 .collect::<Vec<_>>(),
             &[],
             true,
@@ -1521,6 +1522,7 @@ mod tests {
             base_url: String::new(),
             api_key: String::new(),
             usage_total: Default::default(),
+            main_usage: Default::default(),
             limits: Default::default(),
             turn_count: 0,
             skills: Vec::new(),

@@ -31,7 +31,7 @@
 //! Which profile a process uses, highest priority first:
 //!   1. `--profile NAME` (this run only, not persisted)
 //!   2. `NANOPI_PROFILE` (how agent children inherit their parent's)
-//!   3. the `active_profile` file (written by `/orchestrator use`)
+//!   3. the `active_profile` file (written by `/profile use`)
 //!   4. `default`
 
 use std::path::{Path, PathBuf};
@@ -886,7 +886,7 @@ mod tests {
         let home = home_with_two_profiles();
         let h = home.path();
         let source = profiles_dir(h).join("old.toml");
-        let body = "api_key_file = 'keys/from-cwd'\ndisabled_models = ['a/no']\n[orchestrator]\nmodel = 'a/main'\npreference = 'fast'\ntriage_model = 'a/router'\n[workers]\npool = ['a/work']\n";
+        let body = "api_key_file = 'keys/from-cwd'\ndisabled_models = ['a/no']\n[orchestrator]\nmodel = 'a/main'\npreference = 'auto'\n[orchestrator.decision]\nbase_url = 'http://127.0.0.1:9'\nmodel = 'jev-1.13.0'\n[workers]\npool = ['a/work']\n";
         std::fs::write(&source, body).unwrap();
         persist_in(h, "work").unwrap();
         let dest = copy_as_new_in(h, "old", "new").unwrap();

@@ -86,7 +86,7 @@ pub static PROVIDER_PRESETS: &[ProviderPreset] = &[
         label: "GLM (Zhipu)",
         base_url: "https://open.bigmodel.cn/api/paas/v4",
         api_kind: "openai",
-        default_model: "glm-4.6",
+        default_model: "glm-5.4",
         is_custom: false,
     },
     ProviderPreset {
@@ -560,11 +560,15 @@ impl Flow {
 
     /// Ask the account id next (account mode), else the model.
     fn after_endpoint(&mut self) -> Reply {
+        let p = &PROVIDER_PRESETS[self.preset];
+        let lines = if p.is_custom { Vec::new() } else { vec![format!("default endpoint: {}", p.base_url)] };
         if self.account_ids.is_some() {
             self.step = Step::AccountId;
-            return Reply::ask(vec![], self.account_id_prompt());
+            return Reply::ask(lines, self.account_id_prompt());
         }
-        self.ask_model()
+        let mut reply = self.ask_model();
+        reply.lines = lines;
+        reply
     }
 
     fn ask_model(&mut self) -> Reply {
@@ -750,8 +754,12 @@ impl Flow {
     /// The probe failed with `err`: offer retry / edit / abort.
     pub fn probe_failed(&mut self, err: &str) -> Reply {
         self.step = Step::ProbeFailed;
+        let mut lines = vec![format!("probe failed: {err}")];
+        if err == "HTTP 400" && self.base_url.contains("open.bigmodel.cn") && self.model.starts_with("glm-") && !self.model.contains('.') {
+            lines.push("Check the model ID: GLM model IDs use dots, e.g. glm-5.4.".into());
+        }
         Reply::ask(
-            vec![format!("probe failed: {err}")],
+            lines,
             "retry / edit / abort? [r/e/a]: ".to_string(),
         )
     }
@@ -1221,6 +1229,17 @@ discovery_ttl_hours = 3
     }
 
     #[test]
+    fn glm_flow_shows_default_endpoint_and_current_flagship() {
+        let (mut f, _) = Flow::start_account(vec![]);
+        let r = f.answer("6");
+        assert!(r.lines.iter().any(|line| line == "default endpoint: https://open.bigmodel.cn/api/paas/v4"), "{r:?}");
+        assert_eq!(ask(&f.answer("")), "model [glm-5.4]: ");
+        assert_eq!(f.answer("glm-5-4").next, Next::Ask("api key: ".into()));
+        let r = f.probe_failed("HTTP 400");
+        assert!(r.lines.iter().any(|line| line.contains("GLM model IDs use dots, e.g. glm-5.4")), "{r:?}");
+    }
+
+    #[test]
     fn account_flow_suffixes_taken_ids() {
         let (mut f, _) = Flow::start_account(vec!["kimi".into(), "kimi-2".into()]);
         assert_eq!(ask(&f.answer("5")), "account id [kimi-3]: ");
@@ -1581,6 +1600,10 @@ pub(crate) const DEFAULT_PAGE_ROWS: usize = 10;
 /// Ceiling for [`ProfileSetup::with_layout`]; a taller page is a dump.
 pub(crate) const MAX_PAGE_ROWS: usize = 20;
 
+/// The paged text form of the profile setup. The TUI now edits profiles
+/// in [`crate::mode::profile_editor`]; this stays as the tested reference
+/// for the same answers and as a fallback front end.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct ProfileSetup {
     models: Vec<crate::worker_routing::WorkerModel>,
     latency: std::collections::BTreeMap<String, crate::provider::latency::Stats>,
@@ -1590,7 +1613,9 @@ pub(crate) struct ProfileSetup {
     reprint: bool,
     orchestrator: Option<Option<usize>>,
     pool: Option<Option<Vec<String>>>,
-    triage: Option<Option<Option<String>>>,
+    /// `Some(None)` keeps the stored service; `Some(Some(None))` removes
+    /// it; `Some(Some(Some(d)))` sets it.
+    decision: Option<Option<Option<crate::config::DecisionService>>>,
     preference: Option<WorkPreference>,
     current: ProfileCurrent,
     /// Zero-based page index into `view`. Numbers stay global (`view`
@@ -1607,7 +1632,8 @@ pub(crate) struct ProfileSetup {
 pub(crate) struct ProfileCurrent {
     pub model: Option<String>,
     pub pool: Option<Vec<String>>,
-    pub triage_model: Option<String>,
+    /// The stored decision service, if any.
+    pub decision: Option<crate::config::DecisionService>,
     pub preference: Option<WorkPreference>,
     pub disabled: Vec<String>,
 }
@@ -1615,8 +1641,8 @@ pub(crate) struct ProfileCurrent {
 pub(crate) struct ProfileAnswers {
     pub model: Option<String>,
     pub pool: Option<Vec<String>>,
-    // None keeps the stored value; Some(None) switches to inheritance.
-    pub triage_model: Option<Option<String>>,
+    /// None keeps the stored decision service; Some(None) removes it.
+    pub decision: Option<Option<crate::config::DecisionService>>,
     pub preference: WorkPreference,
     /// None keeps stored rules; Some(empty) clears them.
     pub disabled: Option<Vec<String>>,
@@ -1633,6 +1659,30 @@ fn tier_rank(m: &crate::worker_routing::WorkerModel) -> u8 {
     }
 }
 
+/// The setup catalogue: grouped by account (stable, as configured), best
+/// tier first, then id; plus which rows are dated snapshots whose undated
+/// alias is also listed (hidden unless asked for). Shared by the text
+/// setup and the TUI profile editor so both list models identically.
+pub(crate) fn ordered_catalogue(mut models: Vec<crate::worker_routing::WorkerModel>) -> (Vec<crate::worker_routing::WorkerModel>, Vec<bool>) {
+    let order: Vec<String> = models.iter().fold(Vec::new(), |mut acc, m| {
+        if !acc.contains(&m.account) { acc.push(m.account.clone()); }
+        acc
+    });
+    models.sort_by(|a, b| {
+        let pos = |m: &crate::worker_routing::WorkerModel| order.iter().position(|x| *x == m.account);
+        pos(a).cmp(&pos(b)).then(tier_rank(a).cmp(&tier_rank(b))).then_with(|| a.model.cmp(&b.model))
+    });
+    let hidden: Vec<bool> = models
+        .iter()
+        .map(|m| {
+            crate::models::undated_alias(&m.model).is_some_and(|alias| {
+                models.iter().any(|o| o.account == m.account && o.model.eq_ignore_ascii_case(alias))
+            })
+        })
+        .collect();
+    (models, hidden)
+}
+
 /// One token of a numeric selection: `3` or `1-5` (1-based, inclusive).
 fn parse_range(tok: &str) -> Option<(usize, usize)> {
     let (a, b) = tok.split_once('-').unwrap_or((tok, tok));
@@ -1640,29 +1690,14 @@ fn parse_range(tok: &str) -> Option<(usize, usize)> {
     (a >= 1 && a <= b).then_some((a, b))
 }
 
+#[allow(dead_code)]
 impl ProfileSetup {
-    pub fn new(mut models: Vec<crate::worker_routing::WorkerModel>, current: ProfileCurrent) -> Self {
-        // Group by account (stable, as configured), best tier first, then id.
-        let order: Vec<String> = models.iter().fold(Vec::new(), |mut acc, m| {
-            if !acc.contains(&m.account) { acc.push(m.account.clone()); }
-            acc
-        });
-        models.sort_by(|a, b| {
-            let pos = |m: &crate::worker_routing::WorkerModel| order.iter().position(|x| *x == m.account);
-            pos(a).cmp(&pos(b)).then(tier_rank(a).cmp(&tier_rank(b))).then_with(|| a.model.cmp(&b.model))
-        });
-        let hidden: Vec<bool> = models
-            .iter()
-            .map(|m| {
-                crate::models::undated_alias(&m.model).is_some_and(|alias| {
-                    models.iter().any(|o| o.account == m.account && o.model.eq_ignore_ascii_case(alias))
-                })
-            })
-            .collect();
+    pub fn new(models: Vec<crate::worker_routing::WorkerModel>, current: ProfileCurrent) -> Self {
+        let (models, hidden) = ordered_catalogue(models);
         let view = (0..models.len()).filter(|&i| !hidden[i]).collect();
         let mut setup = Self {
             models, latency: Default::default(), hidden, view, filter: None, reprint: false,
-            orchestrator: None, pool: None, triage: None, preference: None, current,
+            orchestrator: None, pool: None, decision: None, preference: None, current,
             page: 0, rows: DEFAULT_PAGE_ROWS, width: 0,
         };
         // Open on the page holding what is already configured, so a
@@ -1738,10 +1773,12 @@ impl ProfileSetup {
             } else {
                 "Workers: numbers/ranges/ids (1-5,8) or filter; Enter inherits orchestrator".into()
             }
-        } else if self.triage.is_none() {
-            self.current.triage_model.as_ref().map_or_else(
-                || "Triage model (Auto only): number/id/filter; Enter inherits orchestrator".into(),
-                |id| format!("Triage model: number/id/filter; Enter keeps {}; none inherits orchestrator", sanitize(id)))
+        } else if self.decision.is_none() {
+            if self.current.decision.is_some() {
+                "Decision service (Auto only): URL MODEL [KEY_ENV]; Enter keeps it; none = random pick".into()
+            } else {
+                "Decision service (Auto only): URL MODEL [KEY_ENV]; Enter = none (random pick)".into()
+            }
         } else if self.preference.is_none() {
             format!("Work preference: 1 = High Quality, 2 = Fast, 3 = Auto; Enter = {}",
                 self.current.preference.unwrap_or(WorkPreference::Auto).as_str())
@@ -1831,10 +1868,11 @@ impl ProfileSetup {
                 Some(pool) => format!("  current workers: {}", sanitize(&pool.join(", "))),
                 None => "  current workers: inherit orchestrator".into(),
             })
-        } else if self.triage.is_none() {
-            Some(self.current.triage_model.as_ref().map_or_else(
-                || "  current triage: inherits orchestrator".into(),
-                |id| format!("  current triage: {}", sanitize(id))))
+        } else if self.decision.is_none() {
+            Some(self.current.decision.as_ref().map_or_else(
+                || "  current decision service: none (Auto picks at random)".into(),
+                |d| format!("  current decision service: {}{}", sanitize(&d.display()),
+                    d.key_env.as_deref().map(|k| format!(" (key ${})", sanitize(k))).unwrap_or_default())))
         } else if self.preference.is_some() {
             Some(if self.current.disabled.is_empty() {
                 "  current disabled: none".into()
@@ -1988,7 +2026,7 @@ impl ProfileSetup {
 
     pub fn answer(&mut self, answer: &str) -> Result<Option<ProfileAnswers>, String> {
         let answer = answer.trim();
-        if self.triage.is_none() && answer == "*" || self.preference.is_some() && answer == "*" {
+        if self.decision.is_none() && answer == "*" || self.preference.is_some() && answer == "*" {
             self.set_filter("")?;
             return Ok(None);
         }
@@ -1997,10 +2035,10 @@ impl ProfileSetup {
         // Nothing here collides with a step's own vocabulary: a model id,
         // a number, `none` and bare Enter are all left alone, and the
         // work-preference step (numbers 1-3) is excluded.
-        if !(self.triage.is_some() && self.preference.is_none()) {
+        if !(self.pool.is_some() && self.preference.is_none()) {
             if let Some(page) = self.page_command(answer) { page?; return Ok(None); }
         }
-        let stage = (self.orchestrator.is_some(), self.pool.is_some(), self.triage.is_some());
+        let stage = (self.orchestrator.is_some(), self.pool.is_some(), self.decision.is_some());
         if self.orchestrator.is_none() {
             self.orchestrator = if answer.is_empty() {
                 if self.current.model.is_none() { return Err("Choose an orchestrator model".into()); }
@@ -2012,12 +2050,12 @@ impl ProfileSetup {
                 "" | "none" => Some(Some(Vec::new())),
                 _ => self.pick_many(answer)?.map(Some),
             };
-        } else if self.triage.is_none() {
-            self.triage = match answer {
-                "" => Some(None),
-                "none" => Some(Some(None)),
-                _ => self.pick_one(answer)?.map(|i| Some(Some(self.models[i].id.clone()))),
-            };
+        } else if self.decision.is_none() {
+            self.decision = Some(match answer {
+                "" => None,
+                "none" => Some(None),
+                _ => Some(Some(parse_decision_service(answer, self.current.decision.as_ref())?)),
+            });
         } else if self.preference.is_none() {
             self.preference = Some(match answer.to_lowercase().as_str() {
                 "" => self.current.preference.unwrap_or(WorkPreference::Auto),
@@ -2039,16 +2077,35 @@ impl ProfileSetup {
             return Ok(Some(ProfileAnswers {
                 model: self.orchestrator.flatten().map(|i| self.models[i].id.clone()),
                 pool: self.pool.clone().flatten(),
-                triage_model: self.triage.clone().flatten(),
+                decision: self.decision.clone().flatten(),
                 preference: self.preference.expect("preference was answered"),
                 disabled,
             }));
         }
-        if self.filter.is_some() && (stage != (self.orchestrator.is_some(), self.pool.is_some(), self.triage.is_some()) || self.preference.is_some()) {
+        if self.filter.is_some() && (stage != (self.orchestrator.is_some(), self.pool.is_some(), self.decision.is_some()) || self.preference.is_some()) {
             self.set_filter("")?;
         }
         Ok(None)
     }
+}
+
+/// `URL MODEL [KEY_ENV]` for `[orchestrator.decision]`. The key itself is
+/// never typed here, only the environment variable that holds it; an
+/// existing `timeout_ms` is kept.
+#[cfg_attr(not(test), allow(dead_code))]
+fn parse_decision_service(answer: &str, current: Option<&crate::config::DecisionService>) -> Result<crate::config::DecisionService, String> {
+    let parts: Vec<&str> = answer.split_whitespace().collect();
+    let (base_url, model, key_env) = match parts.as_slice() {
+        [url, model] => (*url, *model, None),
+        [url, model, key] => (*url, *model, Some(*key)),
+        _ => return Err("Enter URL MODEL [KEY_ENV], e.g. https://api.typesafe.ai jev-1.13.0 TYPESAFE_API_KEY; or none".into()),
+    };
+    let d = crate::config::DecisionService {
+        base_url: base_url.into(), model: model.into(), key_env: key_env.map(Into::into),
+        timeout_ms: current.and_then(|c| c.timeout_ms),
+    };
+    d.validate().map_err(|e| e.replace("[orchestrator.decision] ", "Decision service "))?;
+    Ok(d)
 }
 
 /// Edit only the requested keys under the account/profile write lock.
@@ -2096,19 +2153,17 @@ pub(crate) fn save_profile_setup(home: &Path, path: &Path, a: &ProfileAnswers) -
             orch.remove("legacy_compat");
         }
         set_routing_key(orch, "preference", value(a.preference.as_str()));
-        orch.remove("routing");
-        match &a.triage_model {
-            Some(choice) => {
-                orch.remove("judge_model");
-                orch.remove("judger_model");
-                if let Some(model) = choice { set_routing_key(orch, "triage_model", value(model)); }
-                else { orch.remove("triage_model"); }
+        match &a.decision {
+            Some(Some(d)) => {
+                let mut t = toml_edit::Table::new();
+                t.insert("base_url", value(d.base_url.trim()));
+                t.insert("model", value(d.model.trim()));
+                if let Some(k) = &d.key_env { t.insert("key_env", value(k.trim())); }
+                if let Some(ms) = d.timeout_ms { t.insert("timeout_ms", value(ms as i64)); }
+                orch.insert("decision", toml_edit::Item::Table(t));
             }
-            None => {
-                if let Some(old) = orch.remove("judge_model").or_else(|| orch.remove("judger_model")) {
-                    orch.insert("triage_model", old);
-                }
-            }
+            Some(None) => { orch.remove("decision"); }
+            None => {}
         }
         if let Some(disabled) = &a.disabled {
             if disabled.is_empty() { doc.remove("disabled_models"); }
@@ -2248,12 +2303,12 @@ mod profile_setup_tests {
         assert!(flow.lines().join("\n").contains("  6. acct/m05"));
         assert!(flow.answer("6").unwrap().is_none(), "orchestrator = view #6");
         assert!(flow.answer("6-7 acct/m09").unwrap().is_none());
-        assert!(flow.answer("8").unwrap().is_none());
+        assert!(flow.answer("").unwrap().is_none(), "no decision service");
         flow.answer("").unwrap();
         let a = flow.answer("").unwrap().unwrap();
         assert_eq!(a.model.as_deref(), Some("acct/m05"));
         assert_eq!(a.pool.as_deref().unwrap(), ["acct/m05", "acct/m06", "acct/m09"]);
-        assert_eq!(a.triage_model, Some(Some("acct/m07".into())));
+        assert_eq!(a.decision, None);
     }
 
     /// The deny step shows the same bounded list, so it gets the same
@@ -2399,14 +2454,19 @@ mod profile_setup_tests {
         assert!(flow.answer("1").unwrap().is_none());
         // Pool: ranges, numbers and ids (hidden dated id by full id); filter resets per step.
         assert!(flow.answer("1-3,5 office/gpt-4.1-2025-04-14").unwrap().is_none());
-        assert!(flow.answer("home/qwen3-max").unwrap().is_none());
+        // Decision service: URL MODEL [KEY_ENV]; a pasted key is refused.
+        assert!(flow.answer("https://decide.example jev-1.13.0 sk-live-secret").is_err());
+        assert!(flow.answer("decide.example jev").is_err());
+        assert!(flow.answer("https://decide.example").is_err());
+        assert!(flow.answer("https://decide.example jev-1.13.0 DECIDE_KEY").unwrap().is_none());
         assert!(flow.answer("2").unwrap().is_none());
         // Deny rules can be typed even when absent from today's discovery.
         let a = flow.answer("1 home/* gone/org/model").unwrap().unwrap();
         assert_eq!(a.disabled.as_deref().unwrap(), ["gone/org/model", "home/*", "office/claude-opus-5-5"]);
         assert_eq!(a.model.as_deref(), Some("office/claude-sonnet-4-5"));
         assert_eq!(a.preference, WorkPreference::Fast);
-        assert_eq!(a.triage_model, Some(Some("home/qwen3-max".into())));
+        let d = a.decision.clone().flatten().unwrap();
+        assert_eq!((d.url().as_str(), d.model.as_str(), d.key_env.as_deref()), ("https://decide.example/v1/systemone", "jev-1.13.0", Some("DECIDE_KEY")));
         assert_eq!(a.pool.as_deref().unwrap().len(), 5);
         assert!(a.pool.as_ref().unwrap().contains(a.model.as_ref().unwrap()));
     }
@@ -2425,36 +2485,40 @@ mod profile_setup_tests {
         let a = flow.answer("").unwrap().unwrap();
         assert_eq!(a.disabled, None);
         assert_eq!(a.pool, Some(vec![]));
-        assert_eq!(a.triage_model, None);
+        assert_eq!(a.decision, None);
         assert_eq!(a.preference, WorkPreference::Auto);
     }
 
     #[test]
-    fn saves_only_target_profile_and_migrates_legacy_triage() {
+    fn saves_only_target_profile_and_writes_the_decision_service() {
         let home = tempfile::tempdir().unwrap();
-        let original = "# keep me\n[orchestrator]\nmodel='office/old'\nrouting='judge'\njudge_model='home/qwen3-max'\n[workers]\npool=['office/*']\nauto_worktree=true\n";
+        let original = "# keep me\n[orchestrator]\nmodel='office/old'\n[orchestrator.decision]\nbase_url='http://old'\nmodel='m0'\ntimeout_ms=400\n[workers]\npool=['office/*']\nauto_worktree=true\n";
         let active = home.path().join("config.toml");
         std::fs::write(&active, original).unwrap();
         let work = crate::profile::create_in(home.path(), "work", Some(&active)).unwrap();
-        let a = ProfileAnswers { model: Some("office/new".into()), pool: Some(vec![]), triage_model: None, preference: WorkPreference::HighQuality, disabled: Some(vec!["home/*".into(), "office/org/model".into()]) };
+        let a = ProfileAnswers { model: Some("office/new".into()), pool: Some(vec![]), decision: None, preference: WorkPreference::HighQuality, disabled: Some(vec!["home/*".into(), "office/org/model".into()]) };
         save_profile_setup(home.path(), &work, &a).unwrap();
         let updated = std::fs::read_to_string(&work).unwrap();
         let cfg: crate::config::Config = toml::from_str(&updated).unwrap();
         assert_eq!(cfg.named_model().unwrap().to_string(), "office/new");
         assert_eq!(cfg.work_preference(), Some(WorkPreference::HighQuality));
-        assert_eq!(cfg.orchestrator.unwrap().triage_model.unwrap().to_string(), "home/qwen3-max");
+        assert_eq!(cfg.decision_service().unwrap().model, "m0", "Enter keeps the stored service");
         assert_eq!(cfg.workers.unwrap().auto_worktree, Some(true));
-        assert!(updated.contains("# keep me") && !updated.contains("judge"));
+        assert!(updated.contains("# keep me"));
         assert!(updated.find("disabled_models").unwrap() < updated.find("[orchestrator]").unwrap());
         let main: crate::config::Config = toml::from_str(&std::fs::read_to_string(&active).unwrap()).unwrap();
         assert!(main.disabled_models.is_empty(), "rules are per profile");
         assert_eq!(std::fs::read_to_string(&active).unwrap(), original);
         assert_eq!(std::fs::read_to_string(work.with_extension("toml.bak")).unwrap(), original);
-        save_profile_setup(home.path(), &work, &ProfileAnswers { triage_model: Some(None), disabled: None, ..a }).unwrap();
-        let kept = std::fs::read_to_string(&work).unwrap();
-        assert!(!kept.contains("triage_model") && kept.contains("office/org/model"));
-        save_profile_setup(home.path(), &work, &ProfileAnswers { model: None, pool: None, triage_model: None,
+        let current = cfg.orchestrator.as_ref().and_then(|o| o.decision.as_ref());
+        let d = parse_decision_service("https://decide.example jev-1.13.0 DECIDE_KEY", current).unwrap();
+        save_profile_setup(home.path(), &work, &ProfileAnswers { decision: Some(Some(d)), disabled: None, preference: WorkPreference::Auto, ..a }).unwrap();
+        let cfg: crate::config::Config = toml::from_str(&std::fs::read_to_string(&work).unwrap()).unwrap();
+        let d = cfg.decision_service().unwrap();
+        assert_eq!((d.base_url.as_str(), d.key_env.as_deref(), d.timeout_ms), ("https://decide.example", Some("DECIDE_KEY"), Some(400)));
+        save_profile_setup(home.path(), &work, &ProfileAnswers { model: None, pool: None, decision: Some(None),
             preference: WorkPreference::Auto, disabled: Some(vec![]) }).unwrap();
-        assert!(!std::fs::read_to_string(&work).unwrap().contains("disabled_models"));
+        let text = std::fs::read_to_string(&work).unwrap();
+        assert!(!text.contains("disabled_models") && !text.contains("decision"), "{text}");
     }
 }

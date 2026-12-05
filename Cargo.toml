@@ -1,6 +1,6 @@
 [package]
 name = "nanopi"
-version = "0.18.0"
+version = "0.18.2"
 edition = "2021"
 # `description` 是 crates.io 搜索结果里显示的那一行 —— 把差异点写进去，
 # 别写「a minimal port」这种谁都能说的话。参照：同类的 pi_agent_rust
@@ -86,6 +86,16 @@ async-trait = "0.1"
 # own and leave it alone. Already in the tree through rustls.
 ring = "0.17"
 
+# Wipes backup passwords, keys and decrypted bundles from memory on drop
+# (`crate::backup`). Already in the tree via rustls; declaring it costs no
+# download and no binary size.
+zeroize = { version = "1.8", default-features = false, features = ["alloc"] }
+
+# Raw DEFLATE for backup bundles (compressed, then encrypted). Pure Rust,
+# no C toolchain; `crate::backup::crypto` drives it with bounded,
+# preallocated buffers so decompression can never outgrow its limit.
+miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
+
 # Hook matchers + the grep tool
 regex = { version = "1.10", default-features = false, features = ["std"] }
 
@@ -110,6 +120,11 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 
 # v0.8: image base64 encoding for the read tool's vision path.
 base64 = { version = "0.22", default-features = false, features = ["std"] }
+
+# Task-feedback ratings store (`crate::feedback`). `bundled` compiles the
+# SQLite amalgamation with cc-rs (musl-gcc on the static target), so there
+# is no runtime libsqlite3 dependency and the binary stays fully static.
+rusqlite = { version = "0.32", features = ["bundled"] }
 
 # O_NOFOLLOW for the write tool's final open. Already in the tree via
 # tokio; declared so the constant comes from the platform definition

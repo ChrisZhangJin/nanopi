@@ -1,5 +1,5 @@
 //! Main-process-only agent control tools (CTL-02/03/04/06):
-//! `list_agents`, `stop_agent`, `send_message`.
+//! `list_agents`, `stop_agent`, `send_message`, `pause_agent`, `resume_agent`.
 //!
 //! These never ship to a child (T-04-06): they are registered only on
 //! the top-level registry (`ToolRegistry::standard_with_control`), not
@@ -99,6 +99,10 @@ fn describe_entry(dir: &Path, id: &str, state: &str, elapsed_secs: u64, route: &
     for (key, value) in [("account", &route.account), ("model", &route.model), ("route_source", &route.source), ("route_reason", &route.reason)] {
         if let Some(value) = value.as_ref() { entry[key] = json!(value); }
     }
+    let timings = crate::agent::brief::LifecycleTimings::load(dir);
+    if !timings.is_empty() {
+        entry["timings"] = json!(timings);
+    }
     if let Some(w) = worktree {
         entry["worktree"] = json!(w);
     }
@@ -135,7 +139,9 @@ impl Tool for ListAgentsTool {
                 describe_entry(
                     &e.dir,
                     &e.id,
-                    e.state.as_str(),
+                    if e.state == agent_registry::AgentState::Running && e.pid.is_some() {
+                        pause_state(&e.dir).unwrap_or("running")
+                    } else { e.state.as_str() },
                     e.started.elapsed().as_secs(),
                     &e.route,
                 )
@@ -205,23 +211,6 @@ impl Tool for StopAgentTool {
             Err(e) => Ok(in_band_error(e)),
         }
     }
-}
-
-/// Said when a continued agent had MCP tools but its grant is not ours.
-const MCP_NOT_CARRIED_OVER: &str = "this agent was dispatched with MCP tools by an earlier nanopi \
-process; MCP grants do not carry over between processes, so it continues without them. Dispatch a \
-new agent with those tools if it needs them.";
-
-/// Said when a continued agent's original `tools` list survives nowhere:
-/// the only thing left to launch it with is the default set.
-const TOOLS_NOT_RECOVERED: &str = "no record of the tools this agent was dispatched with could be \
-found, so it continues with the default tool set rather than any restriction it started with.";
-
-/// Whether a brief's front matter lists an MCP tool. Only ever used to
-/// decide whether to *mention* something — never to grant anything.
-fn brief_listed_mcp_tools(brief_text: &str) -> bool {
-    brief::front_matter_get(brief_text, "tools")
-        .is_some_and(|t| t.to_ascii_lowercase().contains(crate::tool::MCP_TOOL_PREFIX))
 }
 
 /// `send_message` (CTL-02/CTL-06): amend a running agent's brief, or
@@ -341,24 +330,113 @@ pub fn deliver_message(reg: &Arc<AgentRegistry>, id: &str, message: &str, cwd: &
             return in_band_error(e);
         }
 
-        let tools_unrecovered = prepared.tools_unrecovered();
         agent::spawn_continue_background(&reg, prepared);
-
-        let mut result = json!({ "id": id, "delivered": "continuing" });
-        // An agent adopted from an earlier process was granted its MCP
-        // tools by *that* process's channel, which is gone with its
-        // servers, and nothing is carried over from `brief.md` (the agent
-        // can write that file, so it cannot be where authority is read
-        // from). Continuing it without them silently would leave the
-        // model to wonder why the tools vanished.
-        if reg.recorded_agent_tools(&id).is_none() && brief_listed_mcp_tools(&existing) {
-            result["note"] = json!(MCP_NOT_CARRIED_OVER);
-        } else if tools_unrecovered {
-            result["note"] = json!(TOOLS_NOT_RECOVERED);
-        }
-    ok_json(result)
+        ok_json(json!({ "id": id, "delivered": "continuing" }))
 }
 
+
+/// Serialize pause/resume transitions within the supervisor. The worker
+/// acknowledges only at a checkpoint, independently of this lock.
+static PAUSE_CONTROL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn pause_state(dir: &Path) -> std::io::Result<&'static str> {
+    let request = dir.join("pause.request").try_exists()?;
+    let ack = dir.join("pause.ack").try_exists()?;
+    Ok(match (request, ack) {
+        (true, true) => "paused",
+        (true, false) => "pausing",
+        (false, true) => "resuming",
+        (false, false) => "running",
+    })
+}
+
+pub(crate) fn clear_pause_control(reg: &AgentRegistry, id: &str, dir: &Path) {
+    let _guard = PAUSE_CONTROL.lock().unwrap_or_else(|e| e.into_inner());
+    reg.clear_pid(id);
+    for file in ["pause.request", "pause.ack"] {
+        if let Err(e) = std::fs::remove_file(dir.join(file)) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                crate::note!("nanopi: cannot clear worker pause marker: {e}");
+            }
+        }
+    }
+}
+
+fn change_pause(reg: &AgentRegistry, id: &str, resume: bool, message: Option<&str>) -> ToolOutput {
+    let _guard = PAUSE_CONTROL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(entry) = reg.snapshot().into_iter().find(|e| e.id == id) else {
+        return in_band_error(format!("unknown agent {id}"));
+    };
+    if entry.state != agent_registry::AgentState::Running || entry.pid.is_none() {
+        return in_band_error(format!("agent {id} has no active worker process"));
+    }
+    let request = entry.dir.join("pause.request");
+    let result = (|| -> std::io::Result<&str> {
+        let state = pause_state(&entry.dir)?;
+        if resume {
+            if state != "paused" { return Ok(state); }
+            let brief_path = entry.dir.join("brief.md");
+            let existing = std::fs::read_to_string(&brief_path)?;
+            if let Some(msg) = message.filter(|m| !m.trim().is_empty()) {
+                brief::append_amendment(&brief_path, brief::parse_amendments(&existing).len() as u32 + 1, msg)?;
+            }
+            std::fs::remove_file(&request)?;
+            Ok("resuming")
+        } else {
+            if state == "running" {
+                std::fs::OpenOptions::new().write(true).create_new(true).open(request)?;
+                return pause_state(&entry.dir);
+            }
+            Ok(state)
+        }
+    })();
+    match result {
+        Ok(state) if resume && state != "resuming" => in_band_error(format!("agent {id} is {state}; resume requires confirmed pause")),
+        Ok(state) if !resume && state == "resuming" => in_band_error(format!("agent {id} is resuming; try again after context reload")),
+        Ok(state) => ok_json(json!({"id":id, "state":state})),
+        Err(e) => in_band_error(format!("cannot update pause state for agent {id}: {e}")),
+    }
+}
+
+macro_rules! pause_tool {
+    ($ty:ident, $name:literal, $resume:literal, $desc:literal) => {
+        #[derive(Default)]
+        pub struct $ty {
+            registry: Option<Arc<AgentRegistry>>,
+            fallback: OnceLock<Arc<AgentRegistry>>,
+        }
+
+        impl $ty {
+            pub fn new() -> Self { Self::default() }
+            pub fn with_registry(reg: Arc<AgentRegistry>) -> Self {
+                Self { registry: Some(reg), fallback: OnceLock::new() }
+            }
+        }
+
+        #[async_trait]
+        impl Tool for $ty {
+            fn spec(&self) -> ToolSpec {
+                let mut properties = json!({"id":{"type":"string", "description":"Worker agent ID."}});
+                if $resume {
+                    properties["message"] = json!({"type":"string", "description":"Optional amendment saved before releasing the pause."});
+                }
+                ToolSpec { name: $name.into(), description: $desc.into(),
+                    parameters: json!({"type":"object", "properties":properties, "required":["id"]}) }
+            }
+            async fn execute(&self, args: Value, _ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+                let id = args.get("id").and_then(Value::as_str)
+                    .ok_or_else(|| ToolError::InvalidArgs("`id` is required".into()))?;
+                let reg = registry_for(&self.registry, &self.fallback);
+                Ok(change_pause(&reg, id, $resume, args.get("message").and_then(Value::as_str)))
+            }
+        }
+    };
+}
+
+pause_tool!(PauseAgentTool, "pause_agent", false,
+    "Request a live worker to pause at a safe boundary. Returns pausing until acknowledged, then paused. Use list_agents to inspect status; do not busy-wait.");
+pause_tool!(ResumeAgentTool, "resume_agent", true,
+    "Resume a confirmed paused worker. Optionally append a message first. The worker rereads its complete current brief before the next model request.");
 
 #[cfg(test)]
 mod tests {
@@ -410,19 +488,6 @@ mod tests {
             std::fs::write(dir.join("report.md"), report).unwrap();
         }
         dir
-    }
-
-    /// The note for an adopted agent keys off what the brief *says* — a
-    /// pointer for the model, never an authority.
-    #[test]
-    fn the_adoption_note_is_triggered_by_mcp_names_in_the_brief_front_matter() {
-        let with = "---\nid: a1\ntools: read, mcp__demo__echo\n---\n\n# Brief\n";
-        let without = "---\nid: a1\ntools: read, grep\n---\n\n# Brief\n";
-        let all = "---\nid: a1\ntools: (all)\n---\n\n# Brief\n";
-        assert!(brief_listed_mcp_tools(with));
-        assert!(!brief_listed_mcp_tools(without));
-        assert!(!brief_listed_mcp_tools(all));
-        assert!(!brief_listed_mcp_tools("no front matter, tools: mcp__x__y"));
     }
 
     #[tokio::test]

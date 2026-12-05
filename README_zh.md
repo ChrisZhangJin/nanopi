@@ -310,10 +310,10 @@ TUI 里对应的命令：`/account`、`/model`（只改本次会话编排者的�
 ```text
 ~/.nanopi/config.toml                 "default" profile
 ~/.nanopi/profiles/work/config.toml   profile "work"
-~/.nanopi/active_profile              /orchestrator use 选中的 profile（不存在即 default）
+~/.nanopi/active_profile              /profile use 选中的 profile（不存在即 default）
 ```
 
-`/profile list`、`/profile create <名字>`、`/orchestrator use <名字>` 分别用于列出、创建和切换。
+`/profile list`、`/profile create <名字>`、`/profile use [名字]` 分别用于列出、创建和切换（不带名字时打开选择列表）；`/profile show` 显示当前 profile 及其路由。
 `/profile copy_as_new <源> <新名字>` 只复制已保存的配置（源名字支持 Tab 补全），
 不覆盖现有 profile、不切换，也不复制项目覆盖项或密钥文件。旧版 `api_key_file` 路径
 保持不变，相对路径仍以运行目录为基准；内联密钥仍保存在仅所有者可读写的新配置中。
@@ -333,45 +333,62 @@ TUI 里对应的命令：`/account`、`/model`（只改本次会话编排者的�
 ### Profile 与跨账号模型池
 
 使用 `/profile create <名字>` 或 `/profile edit [名字]` 选择固定的编排者模型、可多选的
-worker 模型池、可选的 Triage（分流）模型和工作偏好。三种模型都可以跨账号选择，列表来自
-发现缓存或内置模型表。列表分页显示：`>`/`<` 翻页，`:N` 跳到第 N 页，模型再多也不会
-刷满回滚区；编号针对整个列表（不是当前页），同一个模型在任何页上编号不变。
-已有设置可按 Enter 保留；在 Workers 或 Triage 步骤输入 `none`
-即清空并继承 profile 保存的编排者模型。Esc 不保存。`/model refresh` 更新发现缓存，
+worker 模型池、可选的 Auto 决策服务和工作偏好。TUI 中会打开编辑面板：首页列出各项及当前值，
+Enter 进入某项，"Review changes" 显示旧值 → 新值和警告，再选 `Back`/`Cancel`/`Save`。
+模型列表来自发现缓存或内置模型表，按账号分组并显示层级、延迟或目录速度、上下文和能力标签；
+直接输入即可过滤，Tab 显示带日期的快照（输入完整 ID 也能找到）。Workers 和禁用模型是复选列表：
+Space 勾选，Ctrl+A 全选、Ctrl+R 清除当前过滤结果；Workers 为空时继承 profile 保存的编排者模型。
+决策服务是一个小表单（URL、模型、密钥环境变量名、超时），输入时即校验；只填环境变量名，不输入密钥，
+`Remove service` 删除该服务。有未保存修改时 Esc 会先确认。`/model refresh` 更新发现缓存，
 `/model` 只切换当前会话的对话模型，不改 profile 或其继承路由。
 
-`/orchestrator`（或 `/orchestrator use`）选择 profile；`/orchestrator on` 和 `off`
-启停编排模式。关闭时仍可切换 profile，切换不会开启编排模式。
+`/profile use [名字]` 选择 profile；`/orchestrator on` 和 `off` 启停编排模式，
+不带参数的 `/orchestrator` 显示当前状态。原 `/orchestrator use` 和 `/orchestrator show`
+已移除。关闭时仍可切换 profile，切换不会开启编排模式。
 底栏在当前模型和用量旁显示当前 profile。交互滚动区会说明 worker 的选型和路由切换；
-`/orchestrator show` 离线显示完整路由。
+`/profile show` 离线显示完整路由。
 
 | 工作偏好 | Worker 选择方式 |
 |---|---|
 | High Quality | 内置名单中的 Frontier 模型优先，其他模型按完整 ID 排序。 |
 | Fast | 成功响应的平均完成耗时最短者优先；未测模型排在已测模型后，冷启动和平局按完整 ID 排序。 |
-| Auto | 有多个候选时，Triage 接收截短的任务简述和模型名单，发起一次无工具请求（5 秒超时）；失败时按默认模型和完整 ID 顺序回退。Triage 不必在 worker 池中。 |
+| Auto | 在通过全部检查（模型池、项目限制、能力、禁用规则、健康状态、账号熔断、预算）的 worker 中均匀随机选择。配置了 `[orchestrator.decision]` 且合格 worker 多于一个时，改为发起一次 SystemOne 选择请求（见下文）。选中模型的端点无法解析时，在其余合格 worker 中随机选择。 |
 
 ```toml
 [orchestrator]
 model = "anthropic/claude-opus-4-7"
 preference = "auto"                 # high_quality | fast | auto
-triage_model = "gateway/org/router" # 不填或留空则继承编排者
 
 [workers]
 pool = ["anthropic/claude-sonnet-4-5", "gateway/org/coder"]
+
+[orchestrator.decision]             # 可选：Jev 兼容的 SystemOne 决策服务
+base_url = "https://api.typesafe.ai" # 请求发往 <base_url>/v1/systemone
+model = "jev-1.13.0"
+key_env = "TYPESAFE_API_KEY"         # 可选，作为 Bearer 令牌发送
+timeout_ms = 1000                    # 可选，50-10000，默认 1000；本地 Laya 可不配 key_env；base_url 不得含凭据、查询串或片段
 ```
 
-`/profile edit` 还可设置仅属于该 profile 的 `disabled_models` 禁用规则：`账号/模型`（模型 ID 可含 `/`）或 `账号/*`；输入 `none` 清空，当前发现列表中缺失的规则仍会保留。该规则先于 worker 固定项、override、Triage 选择和 fallback 检查。固定编排者或 Triage 被禁用/暂不可用时会明确拒绝，不会静默换模型；Auto 只在其余合格 worker 中降级。
+编排者模型不再为 worker 选型：启用 worker 路由时 agent 工具没有 `model` 字段，传入会被拒绝。
+未配置决策服务时 Auto 不发起任何模型调用。决策请求只包含一个 `choice` 问题，选项为合格 worker 及其名单元数据；
+`state` 仅含截短到 1000 字符的任务摘要、描述和角色，不含凭据或账号 URL。读取 `answers.worker_model.choice`；
+Jev 的 `confidence` 与 Laya 的 `prediction_set` 会被容忍但不作为阈值；Laya 的 `abstain: true` 或 `route: "review"` 视为放弃。
+超时、请求失败、非 2xx、无法解析、选了不合格模型、`key_env` 未设置或合格 worker 超过 255 个时，均回退为随机选择，
+只记录固定标签（不记录响应内容、密钥或 URL）。override/agent 文件固定项和只有一个合格 worker 时跳过请求。
+决策服务不属于 worker 池，不计入 worker 预算、健康或延迟统计；该段只能写在 profile 中，未知键（包括内联 `api_key`）会报错。
+
+`/profile edit` 还可设置仅属于该 profile 的 `disabled_models` 禁用规则：`账号/模型`（模型 ID 可含 `/`）或 `账号/*`（勾选对应行，或输入规则后勾选）；取消全部勾选即清空，当前发现列表中缺失的规则仍会保留。该规则先于 worker 固定项、override、Auto 选择和 fallback 检查。固定编排者被禁用/暂不可用时会明确拒绝，不会静默换模型；工作偏好只在其余合格 worker 中降级。
 
 ```toml
 disabled_models = ["office/*", "gateway/org/model"]
 ```
 
-对命名端点的真实请求会更新 `~/.nanopi/model-health.json`，主 TUI、worker 和 Triage 共享。文件仅保存范围、简短原因和到期时间：402、鉴权失败和连接失败冷却整个账号；结构化的模型不存在、429、5xx 和响应中断仅冷却该模型。刷新发现列表不会清除冷却，之后的成功请求才会清除。`/account status`、`/orchestrator show` 和 `/model` 会显示禁用或暂不可用状态。`/profile delete <名字>`（别名 `rm`）会在原地确认，默认选中 Cancel；`--yes` 跳过确认。
+对命名端点的真实请求会更新 `~/.nanopi/model-health.json`，主 TUI 和 worker 共享。文件仅保存范围、简短原因和到期时间：402、鉴权失败和连接失败冷却整个账号；结构化的模型不存在、429、5xx 和响应中断仅冷却该模型。刷新发现列表不会清除冷却，之后的成功请求才会清除。`/account status`、`/profile show` 和 `/model` 会显示禁用或暂不可用状态。`/profile delete <名字>`（别名 `rm`）会在原地确认，默认选中 Cancel；`--yes` 跳过确认。
 
 偏好只影响 worker；已有的 override 和 agent 文件模型固定项仍优先，但必须在允许的池内。
-项目模型池只能收紧，不能扩大范围。未设置 `preference` 时继续使用旧路由设置；`routing =
-"judge"` 和 `judge_model` 仍可作为 `"triage"` 和 `triage_model` 的别名读取。
+项目模型池只能收紧，不能扩大范围。未设置 `preference` 时为固定路由：override、agent 文件 `model:`、
+`[workers] default`（或编排者模型），故障切换使用 `workers.fallback`。旧的 `[orchestrator] routing`、
+`triage_model`、`judge_model` 和 `judger_model` 已移除，仍含这些键的 profile 会在加载时报错，指出文件和行号；旧版账号导入写入的 `routing = "fixed"` 直接删除该行即可。
 
 `~/.nanopi/model-latency.json` 按账号和模型保存成功响应的首段可见文字及完整响应的耗时累计值和样本数，
 不保存凭据、提示词或响应内容。多个 worker 共享这份统计。
@@ -428,7 +445,7 @@ auto-compact 也只能退回到更粗糙的字符数阈值。底栏原来的 `(a
 
 ```json
 {
-  "generated_by": "0.18.0",
+  "generated_by": "0.18.2",
   "custom": [
     { "id": "some-new-model", "vendor": "openai", "context_window": 2000000 }
   ],

@@ -4,9 +4,11 @@
 
 pub mod account;
 pub mod account_ui;
+pub mod backup;
 pub mod command;
 pub mod config;
 pub mod event;
+pub mod feedback;
 pub mod keys;
 pub mod mcp;
 pub mod memory;
@@ -56,7 +58,7 @@ pub mod subscriber;
 pub mod sudo;
 pub mod trust;
 pub mod wizard;
-pub mod router;
+pub mod decision;
 pub mod worker_routing;
 pub mod worktree;
 

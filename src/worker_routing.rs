@@ -5,7 +5,7 @@ use std::{collections::BTreeMap, path::Path};
 
 use crate::{
     account::{AccountStore, ModelRef, ResolvedEndpoint},
-    config::{Config, RoutingMode, WorkPreference, WorkersSection},
+    config::{Config, DecisionService, WorkPreference, WorkersSection},
     discovery,
     models::{Tags, Tier},
 };
@@ -24,7 +24,6 @@ pub struct WorkerRouting {
     store: AccountStore,
     policy: WorkersSection,
     default_account: String,
-    pub mode: RoutingMode,
     pub preference: Option<WorkPreference>,
     pub(crate) home: std::path::PathBuf,
     pub models: Vec<WorkerModel>,
@@ -32,12 +31,24 @@ pub struct WorkerRouting {
     /// The current endpoint's model when there is no explicit worker default.
     /// Projects can narrow the pool of alternatives, not disable inheritance.
     implicit_default: Option<(String, String)>,
-    /// `[orchestrator] triage_model` (M6, `routing = "triage"` only).
-    pub triage_model: Option<ModelRef>,
-    /// Test hook: answer triage calls with this provider instead of
-    /// resolving `triage_model` against the account store.
-    pub(crate) triage_provider: Option<std::sync::Arc<dyn crate::agent::loop_::Provider>>,
-    pub(crate) triage_timeout: std::time::Duration,
+    /// `[orchestrator.decision]`: the SystemOne service Auto may consult.
+    /// Only answers a routing question; never part of `models`.
+    pub decision: Option<DecisionService>,
+    /// Uniform index in `0..n` (`n > 0`). A test hook; random otherwise.
+    pub(crate) pick: fn(usize) -> usize,
+}
+
+/// A uniformly random index in `0..n` (`n > 0`). Not cryptographic: it only
+/// spreads Auto dispatches across equally eligible workers.
+pub(crate) fn random_index(n: usize) -> usize {
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    assert!(n > 0, "random_index needs a non-empty range");
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u64(COUNTER.fetch_add(1, Ordering::Relaxed));
+    h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos()));
+    (h.finish() % n as u64) as usize
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -107,7 +118,6 @@ impl WorkerRouting {
             .and_then(ModelRef::account)
             .unwrap_or(&parent.account_id)
             .to_owned();
-        let mode = cfg.routing_mode();
         let inherited = if preference.is_some() {
             policy.pool.as_ref().is_some_and(Vec::is_empty)
         } else {
@@ -165,15 +175,13 @@ impl WorkerRouting {
             store,
             policy,
             default_account,
-            mode,
             preference,
             home: home.into(),
             models: models.into_values().collect(),
             default_id,
             implicit_default,
-            triage_model: cfg.orchestrator.as_ref().and_then(|o| o.triage_model.clone()),
-            triage_provider: None,
-            triage_timeout: crate::router::TRIAGE_TIMEOUT,
+            decision: cfg.decision_service().cloned(),
+            pick: random_index,
         })
     }
 
@@ -192,85 +200,41 @@ impl WorkerRouting {
         self.models.iter().map(|m| m.id.as_str()).collect()
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn resolve(
         &self,
         parent: &ResolvedEndpoint,
         name: &str,
         role: Option<&str>,
         file: Option<&str>,
-        choice: Option<&str>,
-        reason: Option<&str>,
         additional: Option<&WorkersSection>,
         env: impl Fn(&str) -> Option<String>,
     ) -> Result<(ResolvedEndpoint, RouteRecord), String> {
-        let (model, route) = self.select(name, role, file, choice, reason, additional)?;
+        let (model, route) = self.select(name, role, file, additional)?;
         Ok((self.endpoint(parent, model, env)?, route))
     }
 
+    /// The configured route without dispatch-time guards: an override or
+    /// agent-file pin, else the profile preference (Auto picks uniformly
+    /// at random), else the fixed default.
     pub(crate) fn select(
         &self,
         name: &str,
         role: Option<&str>,
         file: Option<&str>,
-        choice: Option<&str>,
-        reason: Option<&str>,
         additional: Option<&WorkersSection>,
     ) -> Result<(&WorkerModel, RouteRecord), String> {
-        if matches!(self.preference, Some(WorkPreference::Fast | WorkPreference::HighQuality))
-            && !self.pinned(name, role, file)
-        {
+        if self.preference.is_some() && !self.pinned(name, role, file) {
             let (source, why) = self.preference_route();
-            return self.ranked(additional).first().map(|m| (*m, RouteRecord {
+            let ranked = self.ranked(additional);
+            let m = match self.preference {
+                Some(WorkPreference::Auto) if !ranked.is_empty() => ranked[(self.pick)(ranked.len())],
+                _ => *ranked.first().ok_or("No worker models in the active profile/project pool")?,
+            };
+            return Ok((m, RouteRecord {
                 account: Some(m.account.clone()), model: Some(m.model.clone()),
                 source: Some(source.into()), reason: Some(why.into()),
-            })).ok_or_else(|| "No worker models in the active profile/project pool".into());
+            }));
         }
-        self.select_from(name, role, file, choice, reason, "orchestrator", additional)
-    }
-
-    /// Whether a configured override or the agent file decides the model,
-    /// so neither the orchestrator nor a triage gets a say.
-    pub(crate) fn pinned(&self, name: &str, role: Option<&str>, file: Option<&str>) -> bool {
-        file.is_some()
-            || self.policy.overrides.as_ref().is_some_and(|m| {
-                m.contains_key(name) || role.is_some_and(|r| m.contains_key(r))
-            })
-    }
-
-    /// The triage's account and model, resolved like any worker endpoint.
-    /// Never part of the worker pool: it only answers a routing question.
-    pub(crate) fn triage_endpoint(
-        &self,
-        parent: &ResolvedEndpoint,
-        env: impl Fn(&str) -> Option<String>,
-    ) -> Result<ResolvedEndpoint, String> {
-        let Some(r) = self.triage_model.as_ref() else {
-            return Ok(parent.clone());
-        };
-        if r.is_wildcard() { return Err("Triage requires an exact model".into()); }
-        let account = r.account_or(&self.default_account);
-        // A legacy (implicit) account has no store entry: reuse the
-        // parent's connection, as worker routing does.
-        if account == parent.account_id && account.starts_with('@') {
-            return Ok(ResolvedEndpoint { model: r.model().to_owned(), ..parent.clone() });
-        }
-        self.store.resolve_model(r, &self.default_account, env)
-    }
-
-    /// [`select`](Self::select) with the label recorded for an explicit
-    /// choice (`orchestrator` or `triage`).
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn select_from(
-        &self,
-        name: &str,
-        role: Option<&str>,
-        file: Option<&str>,
-        choice: Option<&str>,
-        reason: Option<&str>,
-        chooser: &'static str,
-        additional: Option<&WorkersSection>,
-    ) -> Result<(&WorkerModel, RouteRecord), String> {
         let pinned = self
             .policy
             .overrides
@@ -280,8 +244,6 @@ impl WorkerRouting {
             (m.to_string(), "override")
         } else if let Some(m) = file {
             (m.to_owned(), "agent_file")
-        } else if let Some(m) = choice.filter(|_| self.preference.is_some() || self.mode != RoutingMode::Fixed) {
-            (m.to_owned(), chooser)
         } else {
             (self.default_id.clone(), "default")
         };
@@ -320,18 +282,32 @@ impl WorkerRouting {
                 account: Some(m.account.clone()),
                 model: Some(m.model.clone()),
                 source: Some(source.into()),
-                reason: (source == chooser && choice.is_some())
-                    .then_some(reason)
-                    .flatten()
-                    .map(str::to_owned),
+                reason: None,
             },
         ))
+    }
+
+    /// Whether a configured override or the agent file decides the model,
+    /// so the profile preference (and any decision service) gets no say.
+    pub(crate) fn pinned(&self, name: &str, role: Option<&str>, file: Option<&str>) -> bool {
+        file.is_some()
+            || self.policy.overrides.as_ref().is_some_and(|m| {
+                m.contains_key(name) || role.is_some_and(|r| m.contains_key(r))
+            })
+    }
+
+    /// Shuffle in place with [`pick`](Self::pick) (Fisher–Yates).
+    pub(crate) fn shuffle<T>(&self, items: &mut [T]) {
+        for i in (1..items.len()).rev() {
+            items.swap(i, (self.pick)(i + 1));
+        }
     }
 
     pub(crate) fn preference_route(&self) -> (&'static str, &'static str) {
         match self.preference {
             Some(WorkPreference::HighQuality) => ("high_quality", "High Quality: curated Frontier models first"),
             Some(WorkPreference::Fast) => ("fast", "Fast: measured completion latency first"),
+            Some(WorkPreference::Auto) => ("auto", "Auto: random pick among eligible workers"),
             _ => ("default", "Profile worker roster"),
         }
     }
@@ -340,10 +316,17 @@ impl WorkerRouting {
     /// single snapshot per dispatch; measured models beat unknowns, with
     /// exact qualified IDs breaking ties (and defining cold-start order).
     pub(crate) fn ranked(&self, additional: Option<&WorkersSection>) -> Vec<&WorkerModel> {
+        self.rank_with_latency(additional).0
+    }
+
+    pub(crate) fn rank_with_latency(
+        &self, additional: Option<&WorkersSection>,
+    ) -> (Vec<&WorkerModel>, BTreeMap<String, crate::provider::latency::Stats>) {
+        let mut stats = BTreeMap::new();
         let mut candidates: Vec<_> = self.models.iter().filter(|m| self.allows(m, additional)).collect();
         match self.preference {
             Some(WorkPreference::Fast) => {
-                let stats = self.latency();
+                stats = self.latency();
                 let latency = |m: &WorkerModel| stats.get(&m.id).and_then(|s| s.mean_complete_us()).unwrap_or(f64::INFINITY);
                 candidates.sort_by(|a, b| latency(a).total_cmp(&latency(b)).then_with(|| a.id.cmp(&b.id)));
             }
@@ -352,7 +335,7 @@ impl WorkerRouting {
             }
             _ => candidates.sort_by_key(|m| (m.id != self.default_id, m.id.as_str())),
         }
-        candidates
+        (candidates, stats)
     }
 
     pub(crate) fn metadata(&self, account: &str, model: &str) -> Option<&WorkerModel> {
@@ -387,6 +370,9 @@ impl WorkerRouting {
         additional: Option<&WorkersSection>,
         env: impl Fn(&str) -> Option<String>,
     ) -> Result<ResolvedEndpoint, String> {
+        if additional.is_some_and(|w| !w.allows_model(account, model, &self.default_account)) {
+            return Err("The original worker route is no longer allowed by the project".into());
+        }
         let m = self
             .models
             .iter()
@@ -535,90 +521,58 @@ verifier = 'beta/claude-sonnet-4-5'
     }
 
     #[test]
-    fn precedence_pool_and_fixed_routing() {
-        let (home, store, mut cfg, ep) = fixture();
+    fn precedence_is_override_then_agent_file_then_fixed_default() {
+        let (home, store, cfg, ep) = fixture();
         let r = WorkerRouting::new(home.path(), store.clone(), &cfg, &ep).unwrap();
-        let choose = |name, role, file, choice| {
-            r.resolve(&ep, name, role, file, choice, Some("audit"), None, key)
-        };
-        for (name, role, file, choice, expected, source) in [
-            (
-                "verifier",
-                None,
-                Some("beta/org/custom"),
-                Some("gpt-5.4"),
-                "claude-sonnet-4-5",
-                "override",
-            ),
-            (
-                "agent",
-                Some("verifier"),
-                None,
-                None,
-                "claude-sonnet-4-5",
-                "override",
-            ),
-            (
-                "agent",
-                None,
-                Some("beta/org/custom"),
-                Some("gpt-5.4"),
-                "org/custom",
-                "agent_file",
-            ),
-            (
-                "agent",
-                None,
-                None,
-                Some("beta/org/custom"),
-                "org/custom",
-                "orchestrator",
-            ),
-            (
-                "agent",
-                None,
-                None,
-                Some("gpt-5.4"),
-                "gpt-5.4",
-                "orchestrator",
-            ),
-            ("agent", None, None, None, "gpt-5.4", "default"),
+        for (name, role, file, expected, source) in [
+            ("verifier", None, Some("beta/org/custom"), "claude-sonnet-4-5", "override"),
+            ("agent", Some("verifier"), None, "claude-sonnet-4-5", "override"),
+            ("agent", None, Some("beta/org/custom"), "org/custom", "agent_file"),
+            ("agent", None, None, "gpt-5.4", "default"),
         ] {
-            let (selected, route) = choose(name, role, file, choice).unwrap();
+            let (selected, route) = r.resolve(&ep, name, role, file, None, key).unwrap();
             assert_eq!(selected.model, expected);
             assert_eq!(route.source.as_deref(), Some(source));
-            assert_eq!(
-                route.reason.as_deref(),
-                (source == "orchestrator").then_some("audit")
-            );
-            assert_eq!(
-                selected.api_key,
-                if selected.account_id == "beta" {
-                    "fixture-beta"
-                } else {
-                    "fixture-alpha"
-                }
-            );
+            assert_eq!(selected.api_key, if selected.account_id == "beta" { "fixture-beta" } else { "fixture-alpha" });
         }
-        let err = choose("agent", None, None, Some("beta/outside")).unwrap_err();
+        let err = r.resolve(&ep, "agent", None, Some("beta/outside"), None, key).unwrap_err();
         assert!(err.contains("alpha/gpt-5.4, beta/claude-sonnet-4-5, beta/org/custom"));
         assert!(!err.contains("outside"));
-        cfg.orchestrator.as_mut().unwrap().routing = Some(RoutingMode::Fixed);
-        let fixed = WorkerRouting::new(home.path(), store, &cfg, &ep).unwrap();
-        let (e, route) = fixed
-            .resolve(
-                &ep,
-                "agent",
-                None,
-                None,
-                Some("beta/org/custom"),
-                None,
-                None,
-                key,
-            )
-            .unwrap();
-        assert_eq!(e.model, "gpt-5.4");
-        assert_eq!(route.source.as_deref(), Some("default"));
+    }
+
+    #[test]
+    fn auto_without_pin_picks_uniformly_among_allowed_and_never_the_decision_service() {
+        let (home, store, mut cfg, ep) = fixture();
+        let o = cfg.orchestrator.as_mut().unwrap();
+        o.preference = Some(WorkPreference::Auto);
+        o.decision = Some(DecisionService { base_url: "http://127.0.0.1:9".into(), model: "beta/org/custom".into(), key_env: None, timeout_ms: None });
+        let r = WorkerRouting::new(home.path(), store, &cfg, &ep).unwrap();
+        // The decision service is configuration only: it never becomes a worker.
+        assert!(r.decision.is_some() && !r.ids().contains(&"http://127.0.0.1:9"));
+        let mut seen = std::collections::BTreeMap::<String, usize>::new();
+        for _ in 0..600 {
+            let (_, route) = r.resolve(&ep, "agent", None, None, None, key).unwrap();
+            assert_eq!(route.source.as_deref(), Some("auto"));
+            *seen.entry(route.model.unwrap()).or_default() += 1;
+        }
+        assert_eq!(seen.keys().map(String::as_str).collect::<Vec<_>>(), ["claude-sonnet-4-5", "gpt-5.4", "org/custom"]);
+        assert!(seen.values().all(|n| *n > 100), "not uniform: {seen:?}");
+        // Pins still win under Auto.
+        let (e, route) = r.resolve(&ep, "verifier", None, None, None, key).unwrap();
+        assert_eq!((e.model.as_str(), route.source.as_deref()), ("claude-sonnet-4-5", Some("override")));
+    }
+
+    #[test]
+    fn shuffle_is_a_permutation_and_random_index_stays_in_range() {
+        let (home, store, cfg, ep) = fixture();
+        let r = WorkerRouting::new(home.path(), store, &cfg, &ep).unwrap();
+        let mut v: Vec<u32> = (0..50).collect();
+        r.shuffle(&mut v);
+        let mut sorted = v.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, (0..50).collect::<Vec<_>>());
+        assert!((0..1000).all(|_| random_index(3) < 3));
+        assert_eq!(random_index(1), 0);
     }
 
     #[test]
@@ -631,22 +585,22 @@ verifier = 'beta/claude-sonnet-4-5'
         assert!(r.default_is_own() && r.has_choice());
         assert_eq!(r.default_id, "alpha/gpt-5.4");
         assert_eq!(r.ids(), ["alpha/gpt-5.4", "beta/claude-sonnet-4-5"]);
-        let (e, route) = r.resolve(&ep, "agent", None, None, None, None, None, key).unwrap();
+        let (e, route) = r.resolve(&ep, "agent", None, None, None, key).unwrap();
         assert_eq!((e.account_id.as_str(), e.model.as_str(), route.source.as_deref()), ("alpha", "gpt-5.4", Some("default")));
-        // The orchestrator may still pick a pool model, and its own model explicitly.
-        let (e, _) = r.resolve(&ep, "agent", None, None, Some("beta/claude-sonnet-4-5"), None, None, key).unwrap();
+        // An agent file may still pin a pool model, or the orchestrator's own.
+        let (e, _) = r.resolve(&ep, "agent", None, Some("beta/claude-sonnet-4-5"), None, key).unwrap();
         assert_eq!(e.api_key, "fixture-beta");
-        assert!(r.resolve(&ep, "agent", None, None, Some("alpha/gpt-5.4"), None, None, key).is_ok());
+        assert!(r.resolve(&ep, "agent", None, Some("alpha/gpt-5.4"), None, key).is_ok());
         // A project pool narrows the alternatives, not the implicit default.
         let project: Config = toml::from_str("[workers]\npool=['beta/org/custom']").unwrap();
-        assert!(r.resolve(&ep, "agent", None, None, None, None, project.workers.as_ref(), key).is_ok());
-        assert!(r.resolve(&ep, "agent", None, None, Some("beta/claude-sonnet-4-5"), None, project.workers.as_ref(), key).is_err());
+        assert!(r.resolve(&ep, "agent", None, None, project.workers.as_ref(), key).is_ok());
+        assert!(r.resolve(&ep, "agent", None, Some("beta/claude-sonnet-4-5"), project.workers.as_ref(), key).is_err());
         // Empty pool: only the orchestrator model; nothing to choose.
         cfg.workers.as_mut().unwrap().pool = Some(vec![]);
         let r = WorkerRouting::new(home.path(), store, &cfg, &ep).unwrap();
         assert_eq!(r.ids(), ["alpha/gpt-5.4"]);
         assert!(!r.has_choice());
-        assert!(r.resolve(&ep, "agent", None, None, None, None, None, key).is_ok());
+        assert!(r.resolve(&ep, "agent", None, None, None, key).is_ok());
     }
 
     #[test]
@@ -659,12 +613,12 @@ verifier = 'beta/claude-sonnet-4-5'
         let r = WorkerRouting::new(home.path(), store.clone(), &cfg, &switched).unwrap();
         assert_eq!(r.default_id, "beta/claude-sonnet-4-5");
         assert_eq!(r.ids(), ["beta/claude-sonnet-4-5"]);
-        let (e, _) = r.resolve(&switched, "agent", None, None, None, None, None, key).unwrap();
+        let (e, _) = r.resolve(&switched, "agent", None, None, None, key).unwrap();
         assert_eq!((e.account_id.as_str(), e.model.as_str(), e.api_key.as_str()), ("beta", "claude-sonnet-4-5", "fixture-beta"));
         // A raw provider id on the current account (no store entry needed).
         let raw = ResolvedEndpoint { model: "org/opaque".into(), ..ep.clone() };
         let r = WorkerRouting::new(home.path(), store.clone(), &cfg, &raw).unwrap();
-        let (e, _) = r.resolve(&raw, "agent", None, None, None, None, None, key).unwrap();
+        let (e, _) = r.resolve(&raw, "agent", None, None, None, key).unwrap();
         assert_eq!((e.model.as_str(), e.api_key.as_str()), ("org/opaque", "fixture-alpha"));
         // Back-compat: a hand-written default still decides, whatever the parent.
         let w = cfg.workers.as_mut().unwrap();
@@ -673,22 +627,8 @@ verifier = 'beta/claude-sonnet-4-5'
         let r = WorkerRouting::new(home.path(), store, &cfg, &switched).unwrap();
         assert!(!r.default_is_own());
         assert_eq!(r.default_id, "beta/org/custom");
-        let (e, route) = r.resolve(&switched, "agent", None, None, None, None, None, key).unwrap();
+        let (e, route) = r.resolve(&switched, "agent", None, None, None, key).unwrap();
         assert_eq!((e.model.as_str(), route.source.as_deref()), ("org/custom", Some("default")));
-    }
-
-    #[test]
-    fn triage_endpoint_resolves_named_account_and_ignores_wildcards() {
-        let (home, store, mut cfg, ep) = fixture();
-        cfg.orchestrator.as_mut().unwrap().triage_model = Some("beta/org/router".parse().unwrap());
-        let r = WorkerRouting::new(home.path(), store.clone(), &cfg, &ep).unwrap();
-        let triage = r.triage_endpoint(&ep, key).unwrap();
-        assert_eq!((triage.account_id.as_str(), triage.model.as_str(), triage.api_key.as_str()), ("beta", "org/router", "fixture-beta"));
-        // The triage only advises; it is never added to the worker pool.
-        assert!(!r.ids().contains(&"beta/org/router"));
-        cfg.orchestrator.as_mut().unwrap().triage_model = Some("beta/*".parse().unwrap());
-        let r = WorkerRouting::new(home.path(), store, &cfg, &ep).unwrap();
-        assert!(r.triage_endpoint(&ep, key).is_err());
     }
 
     #[test]
@@ -706,9 +646,7 @@ verifier = 'beta/claude-sonnet-4-5'
                 &ep,
                 "agent",
                 None,
-                None,
                 Some("beta/claude-sonnet-4-5"),
-                None,
                 other.workers.as_ref(),
                 key,
             )

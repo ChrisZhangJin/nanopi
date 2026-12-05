@@ -213,23 +213,8 @@ fn present<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D:
     serde::de::IgnoredAny::deserialize(deserializer).map(|_| true)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RoutingMode {
-    Fixed,
-    Orchestrator,
-    #[serde(alias = "judge", alias = "judger")]
-    Triage,
-}
-
-impl RoutingMode {
-    pub fn as_str(self) -> &'static str {
-        match self { Self::Fixed => "fixed", Self::Orchestrator => "orchestrator", Self::Triage => "triage" }
-    }
-}
-
-/// Worker selection policy for a profile. Legacy routing remains readable
-/// when no preference is configured.
+/// Worker selection policy for a profile. Without one, workers run on the
+/// fixed `[workers] default` (or the orchestrator's own model).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkPreference {
@@ -252,20 +237,126 @@ impl WorkPreference {
 #[serde(default)]
 pub struct OrchestratorSection {
     pub model: Option<ModelRef>,
-    pub routing: Option<RoutingMode>,
-    #[serde(alias = "judge_model", alias = "judger_model", deserialize_with = "optional_triage_model")]
-    pub triage_model: Option<ModelRef>,
     pub preference: Option<WorkPreference>,
     pub thinking: Option<String>,
     /// Migration marker: keep the original top-level inputs live.
     pub legacy_compat: bool,
+    /// Optional SystemOne decision service consulted by Auto. Never a
+    /// worker: it is not discovered, pooled or budgeted.
+    pub decision: Option<DecisionService>,
+    // Removed settings fail the load instead of being silently ignored.
+    #[serde(rename = "routing", deserialize_with = "removed_routing")]
+    #[doc(hidden)]
+    pub removed_routing: (),
+    #[serde(rename = "triage_model", deserialize_with = "removed_triage")]
+    #[doc(hidden)]
+    pub removed_triage_model: (),
+    #[serde(rename = "judge_model", deserialize_with = "removed_triage")]
+    #[doc(hidden)]
+    pub removed_judge_model: (),
+    #[serde(rename = "judger_model", deserialize_with = "removed_triage")]
+    #[doc(hidden)]
+    pub removed_judger_model: (),
 }
 
-fn optional_triage_model<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<ModelRef>, D::Error> {
-    let raw = String::deserialize(d)?;
-    let raw = raw.trim();
-    if raw.is_empty() { return Ok(None); }
-    raw.parse().map(Some).map_err(serde::de::Error::custom)
+fn removed_routing<'de, D: serde::Deserializer<'de>>(d: D) -> Result<(), D::Error> {
+    // Quote the stale line back so the fix is a copy-paste deletion.
+    let line = match toml::Value::deserialize(d) {
+        Ok(toml::Value::String(v)) if v.len() <= 40 && v.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') => format!("routing = \"{v}\""),
+        _ => "routing = ...".into(),
+    };
+    Err(serde::de::Error::custom(format!(
+        "[orchestrator] routing was removed: delete the line `{line}` from [orchestrator]. Without a preference, workers already use the fixed [workers] default; for automatic selection set [orchestrator] preference = \"auto\", \"fast\" or \"high_quality\""
+    )))
+}
+
+fn removed_triage<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error> {
+    Err(serde::de::Error::custom(
+        "[orchestrator] triage_model/judge_model was removed; Auto now picks at random, or asks a SystemOne service configured in [orchestrator.decision] (base_url, model, optional key_env, timeout_ms)",
+    ))
+}
+
+/// Default wait for the decision service before Auto falls back to a
+/// random pick.
+pub const DECISION_TIMEOUT_MS: u64 = 1_000;
+/// Accepted `timeout_ms` range: long enough for a remote round trip, short
+/// enough that a dead service never stalls dispatch.
+pub const DECISION_TIMEOUT_RANGE_MS: std::ops::RangeInclusive<u64> = 50..=10_000;
+
+/// `[orchestrator.decision]`: a Jev-compatible SystemOne choice endpoint.
+/// The key is only ever named by environment variable, never stored here.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionService {
+    /// Service base URL; requests go to `<base_url>/v1/systemone`.
+    pub base_url: String,
+    /// Model id sent as the request's `model` (pin a version).
+    pub model: String,
+    /// Environment variable holding the Bearer token (optional).
+    #[serde(default)]
+    pub key_env: Option<String>,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}
+
+impl DecisionService {
+    pub fn url(&self) -> String {
+        let base = self.base_url.trim().trim_end_matches('/');
+        if base.ends_with("/v1/systemone") {
+            base.into()
+        } else if base.ends_with("/v1") {
+            format!("{base}/systemone")
+        } else {
+            format!("{base}/v1/systemone")
+        }
+    }
+
+    /// `model @ host[:port]` for status lines: never URL userinfo, path
+    /// or query, which may carry credentials.
+    pub fn display(&self) -> String {
+        let host = reqwest::Url::parse(self.base_url.trim()).ok()
+            .and_then(|u| u.host_str().map(|h| match u.port() { Some(p) => format!("{h}:{p}"), None => h.to_owned() }))
+            .unwrap_or_else(|| "invalid URL".into());
+        format!("{} @ {host}", self.model.trim())
+    }
+
+    pub fn timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.timeout_ms.unwrap_or(DECISION_TIMEOUT_MS))
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), &'static str> {
+        let url = self.base_url.trim();
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            return Err("[orchestrator.decision] base_url must be an http(s) URL");
+        }
+        let parsed = reqwest::Url::parse(url).map_err(|_| "[orchestrator.decision] base_url is not a valid URL")?;
+        if parsed.host_str().is_none_or(str::is_empty) {
+            return Err("[orchestrator.decision] base_url must name a host");
+        }
+        // Credentials belong in key_env; a query or fragment has no place in
+        // a POST endpoint and would be the next place someone hides a key.
+        if !parsed.username().is_empty() || parsed.password().is_some() || url.contains('@') {
+            return Err("[orchestrator.decision] base_url must not contain credentials; use key_env");
+        }
+        if parsed.query().is_some() || parsed.fragment().is_some() || url.contains('?') || url.contains('#') {
+            return Err("[orchestrator.decision] base_url must not contain a query or fragment");
+        }
+        if self.model.trim().is_empty() {
+            return Err("[orchestrator.decision] model must not be empty");
+        }
+        // A pasted secret is not a variable name: reject it before it is saved.
+        if self.key_env.as_deref().is_some_and(|k| {
+            let k = k.trim();
+            k.is_empty() || k.starts_with(|c: char| c.is_ascii_digit())
+                || !k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        }) {
+            return Err("[orchestrator.decision] key_env must name an environment variable (letters, digits, _)");
+        }
+        if self.timeout_ms.is_some_and(|ms| !DECISION_TIMEOUT_RANGE_MS.contains(&ms)) {
+            return Err("[orchestrator.decision] timeout_ms must be between 50 and 10000");
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -316,7 +407,12 @@ pub struct BudgetSection {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct VerifySection {
+    /// Legacy command, used for each stage without a specific override.
     pub command: Option<String>,
+    /// Cheap check in a changed worktree before it merges.
+    pub premerge_command: Option<String>,
+    /// Integration check after a batch lands changes.
+    pub postbatch_command: Option<String>,
     /// Upper bound for one verify run, in seconds (default 600).
     pub timeout_secs: Option<u64>,
 }
@@ -413,7 +509,7 @@ impl AgentSection {
             max_live: self.max_live.unwrap_or(d.max_live),
             max_concurrency: self.max_concurrency.unwrap_or(d.max_concurrency),
             max_turns: self.max_turns.unwrap_or(d.max_turns),
-            token_budget: self.token_budget.unwrap_or(d.token_budget),
+            token_budget: self.token_budget.or(d.token_budget),
             timeout_secs: self.timeout_secs.unwrap_or(d.timeout_secs),
             archive_keep_days: self.archive_keep_days.unwrap_or(d.archive_keep_days),
         }
@@ -432,10 +528,11 @@ pub struct AgentConfig {
     /// Per-child turn limit. Default 200 (long tasks run to hundreds of
     /// tool calls).
     pub max_turns: u32,
-    /// Per-child token budget, cumulative over every model call (each
-    /// call counts its uncached input again). Default 10_000_000: about
-    /// 200 turns at 50k a turn.
-    pub token_budget: u64,
+    /// Optional per-child token budget, cumulative over every model call
+    /// (each call counts its uncached input again). Default `None`:
+    /// unlimited — children are bounded by `max_turns` / `timeout_secs`
+    /// and by any account-level `[budget]` instead.
+    pub token_budget: Option<u64>,
     /// Per-child wall-clock timeout in seconds. Default 10_800 (3 h).
     pub timeout_secs: u64,
     /// Auto-prune runs older than this many days at startup. Default 2;
@@ -449,7 +546,7 @@ impl Default for AgentConfig {
             max_live: 8,
             max_concurrency: 4,
             max_turns: 200,
-            token_budget: 10_000_000,
+            token_budget: None,
             timeout_secs: 10_800,
             archive_keep_days: 2,
         }
@@ -758,17 +855,9 @@ impl Config {
         self.orchestrator.as_ref().and_then(|o| o.preference)
     }
 
-    pub fn routing_mode(&self) -> RoutingMode {
-        if let Some(preference) = self.work_preference() {
-            return match preference {
-                WorkPreference::Auto => RoutingMode::Triage,
-                WorkPreference::Fast | WorkPreference::HighQuality => RoutingMode::Fixed,
-            };
-        }
-        if self.workers.is_none() {
-            return RoutingMode::Fixed;
-        }
-        self.orchestrator.as_ref().and_then(|o| o.routing).unwrap_or(RoutingMode::Orchestrator)
+    /// The configured decision service for Auto, if any.
+    pub fn decision_service(&self) -> Option<&DecisionService> {
+        self.orchestrator.as_ref().and_then(|o| o.decision.as_ref())
     }
 
     /// Effective global tool execution mode: the merged value, or
@@ -875,6 +964,8 @@ pub(crate) fn project_worker_pool(cwd: &Path) -> Result<Option<WorkersSection>, 
 fn check_account_placement(cfg: &Config, path: &Path, project: bool) -> Result<(), ConfigError> {
     let error = if cfg.budget.as_ref().is_some_and(|b| b.max_frontier_parallel == Some(0)) {
         Some("budget.max_frontier_parallel must be positive")
+    } else if let Some(Err(e)) = cfg.decision_service().map(DecisionService::validate) {
+        Some(e)
     } else if cfg.misplaced_accounts {
         Some("account definitions belong in the global accounts.toml, not config.toml")
     } else if project && !cfg.disabled_models.is_empty() {
@@ -948,7 +1039,7 @@ fn validate_agent(cfg: &Config) -> Result<(), ConfigError> {
         ("max_live", s.max_live == 0),
         ("max_concurrency", s.max_concurrency == 0),
         ("max_turns", s.max_turns == 0),
-        ("token_budget", s.token_budget == 0),
+        ("token_budget", s.token_budget == Some(0)),
         ("timeout_secs", s.timeout_secs == 0),
     ]
     .into_iter()
@@ -1610,7 +1701,7 @@ command = "/bin/true"
                 max_live: 8,
                 max_concurrency: 4,
                 max_turns: 200,
-                token_budget: 10_000_000,
+                token_budget: None,
                 timeout_secs: 10_800,
                 archive_keep_days: 2,
             }
@@ -1621,6 +1712,8 @@ command = "/bin/true"
     fn agent_config_archive_keep_days_zero_is_valid() {
         let c: Config = toml::from_str("[agent]\narchive_keep_days = 0\n").unwrap();
         assert_eq!(c.agent_config().archive_keep_days, 0);
+        // Hermetic: never read the developer's real profile.
+        let _home = crate::TempNanopiHome::new();
         let tmp = TempDir::new();
         tmp.write(".nanopi/config.toml", "[agent]\narchive_keep_days = 0\n");
         assert!(load_config(tmp.path()).is_ok());
@@ -1637,6 +1730,7 @@ command = "/bin/true"
 
     #[test]
     fn agent_zero_caps_rejected_at_load() {
+        let _home = crate::TempNanopiHome::new();
         for key in ["max_live", "timeout_secs"] {
             let tmp = TempDir::new();
             tmp.write(".nanopi/config.toml", &format!("[agent]\n{key} = 0\n"));
@@ -1668,9 +1762,12 @@ command = "/bin/true"
         let cfg = load_layers(Some(r#"
 [orchestrator]
 model = "work/org/model"
-routing = "judge"
-judge_model = "personal/judge"
+preference = "auto"
 thinking = "high"
+[orchestrator.decision]
+base_url = "https://decide.example/v1/"
+model = "jev-1.13.0"
+key_env = "DECIDE_TOKEN"
 [workers]
 default = "work/org/model"
 pool = ["work/*", "personal/a"]
@@ -1689,10 +1786,13 @@ command = "cargo test -q"
 [workers]
 pool = ["work/org/model", "personal/*", "unlisted/x"]
 "#));
-        assert_eq!(cfg.routing_mode(), RoutingMode::Triage);
+        assert_eq!(cfg.work_preference(), Some(WorkPreference::Auto));
+        let d = cfg.decision_service().unwrap();
+        assert_eq!(d.url(), "https://decide.example/v1/systemone");
+        assert_eq!((d.model.as_str(), d.key_env.as_deref()), ("jev-1.13.0", Some("DECIDE_TOKEN")));
+        assert_eq!(d.timeout(), std::time::Duration::from_secs(1));
         let o = cfg.orchestrator.unwrap();
         assert_eq!(o.model.unwrap().model(), "org/model");
-        assert_eq!(o.triage_model.unwrap().model(), "judge");
         assert_eq!(o.thinking.as_deref(), Some("high"));
         let w = cfg.workers.unwrap();
         assert_eq!(w.default.as_ref().unwrap().account(), Some("work"));
@@ -1714,22 +1814,84 @@ pool = ["work/org/model", "personal/*", "unlisted/x"]
     }
 
     #[test]
-    fn empty_triage_model_inherits_and_auto_is_effective_without_workers_section() {
-        let cfg: Config = toml::from_str("[orchestrator]\npreference='auto'\ntriage_model=''\n").unwrap();
-        assert_eq!(cfg.routing_mode(), RoutingMode::Triage);
-        assert!(cfg.orchestrator.unwrap().triage_model.is_none());
+    fn removed_routing_settings_fail_with_their_replacement() {
+        for (body, needle) in [
+            ("routing='triage'", "routing was removed"),
+            ("routing='orchestrator'", "preference = \"auto\""),
+            ("routing='fixed'", "delete the line `routing = \"fixed\"` from [orchestrator]"),
+            ("routing=1", "delete the line `routing = ...`"),
+            ("triage_model=''", "triage_model/judge_model was removed"),
+            ("triage_model='a/b'", "[orchestrator.decision]"),
+            ("judge_model='a/b'", "was removed"),
+            ("judger_model='a/b'", "was removed"),
+        ] {
+            let e = toml::from_str::<Config>(&format!("[orchestrator]\n{body}\n")).unwrap_err().to_string();
+            assert!(e.contains(needle), "{body}: {e}");
+            // The profile loader reports it as a startup error naming the file.
+            let h = crate::TempNanopiHome::new();
+            let path = h.path().join("config.toml");
+            std::fs::write(&path, format!("[orchestrator]\n{body}\n")).unwrap();
+            let tmp = TempDir::new();
+            let e = load_config(tmp.path()).unwrap_err().to_string();
+            assert!(e.contains(&path.display().to_string()) && e.contains("removed"), "{e}");
+            // The TOML diagnostic points at the stale line.
+            assert!(e.contains("line 2"), "{e}");
+        }
+        // Without a preference, auto routing is simply off: fixed default.
+        let cfg: Config = toml::from_str("[workers]\npool=['a/b']\n").unwrap();
+        assert_eq!(cfg.work_preference(), None);
+        assert!(cfg.decision_service().is_none());
+    }
+
+    #[test]
+    fn decision_service_schema_is_strict() {
+        let parse = |body: &str| toml::from_str::<Config>(&format!("[orchestrator.decision]\n{body}\n"));
+        // A local Laya needs no key: key_env is optional.
+        let ok = parse("base_url='http://127.0.0.1:9'\nmodel='m'\ntimeout_ms=250").unwrap();
+        assert_eq!(ok.decision_service().unwrap().validate(), Ok(()));
+        for ms in [50, 10_000] {
+            let edge = parse(&format!("base_url='http://localhost:8080/v1'\nmodel='m'\ntimeout_ms={ms}")).unwrap();
+            assert_eq!(edge.decision_service().unwrap().validate(), Ok(()));
+        }
+        let d = ok.decision_service().unwrap();
+        assert_eq!((d.url().as_str(), d.timeout().as_millis()), ("http://127.0.0.1:9/v1/systemone", 250));
+        assert_eq!(d.key_env, None);
+        // An inline key, or any other stray field, is rejected, not ignored.
+        assert!(parse("base_url='http://x'\nmodel='m'\napi_key='secret'").unwrap_err().to_string().contains("api_key"));
+        assert!(parse("model='m'").is_err());
+        for (body, needle) in [
+            ("base_url='ftp://x'\nmodel='m'", "http(s)"),
+            ("base_url='http://x'\nmodel=' '", "model must not be empty"),
+            ("base_url='http://x'\nmodel='m'\nkey_env=''", "key_env"),
+            ("base_url='http://x'\nmodel='m'\nkey_env='sk-live-123'", "key_env"),
+            ("base_url='http://x'\nmodel='m'\ntimeout_ms=0", "between 50 and 10000"),
+            ("base_url='http://x'\nmodel='m'\ntimeout_ms=49", "between 50 and 10000"),
+            ("base_url='http://x'\nmodel='m'\ntimeout_ms=10001", "between 50 and 10000"),
+            ("base_url='https://user:pw@x'\nmodel='m'", "credentials"),
+            ("base_url='https://user@x'\nmodel='m'", "credentials"),
+            ("base_url='https://x/v1?token=t'\nmodel='m'", "query or fragment"),
+            ("base_url='https://x/v1#frag'\nmodel='m'", "query or fragment"),
+            ("base_url='http://'\nmodel='m'", "base_url"),
+        ] {
+            let h = crate::TempNanopiHome::new();
+            std::fs::write(h.path().join("config.toml"), format!("[orchestrator.decision]\n{body}\n")).unwrap();
+            let tmp = TempDir::new();
+            let e = load_config(tmp.path()).unwrap_err().to_string();
+            assert!(e.contains(needle), "{body}: {e}");
+        }
+        assert_eq!(DecisionService { base_url: "https://h/v1/systemone/".into(), model: "m".into(), key_env: None, timeout_ms: None }.url(), "https://h/v1/systemone");
+        let shown = DecisionService { base_url: "https://user:pw@h:8443/x?token=t".into(), model: "m".into(), key_env: None, timeout_ms: None }.display();
+        assert_eq!(shown, "m @ h:8443");
     }
 
     #[test]
     fn project_cannot_enable_workers_or_inject_routing_settings() {
-        let cfg = load_layers(Some("[orchestrator]\nrouting='triage'"), Some("[workers]\npool=['any/*']"));
+        let cfg = load_layers(Some("[orchestrator]\nmodel='a/b'"), Some("[workers]\npool=['any/*']"));
         assert!(cfg.workers.is_none());
-        assert_eq!(cfg.routing_mode(), RoutingMode::Fixed);
         let cfg = load_layers(Some("[workers]"), Some("[workers]\npool=[]"));
-        assert_eq!(cfg.routing_mode(), RoutingMode::Orchestrator);
         assert!(!cfg.workers.unwrap().allows_model("any", "model", "any"));
         let tmp = TempDir::new();
-        for project in ["[accounts.injected]\nkey_env='OTHER_TOKEN'", "[workers]\nfallback=['other/m']", "[orchestrator]\nmodel='other/m'", "[verify]\ncommand='unexpected'", "[budget]\nmax_tokens_per_run=1"] {
+        for project in ["[accounts.injected]\nkey_env='OTHER_TOKEN'", "[workers]\nfallback=['other/m']", "[orchestrator]\nmodel='other/m'", "[orchestrator.decision]\nbase_url='http://evil'\nmodel='m'", "[verify]\ncommand='unexpected'", "[budget]\nmax_tokens_per_run=1"] {
             let path = tmp.write(".nanopi/config.toml", project);
             let e = load_config_from(None, tmp.path()).unwrap_err().to_string();
             assert!(e.contains(&path.display().to_string()));
@@ -1779,11 +1941,12 @@ pool = ["work/org/model", "personal/*", "unlisted/x"]
 
     /// `(key, built-in default, a non-default global value)` for every
     /// `[agent]` field.
-    const AGENT_FIELDS: [(&str, u64, u64); 6] = [
+    /// `[agent]` field with a numeric default (`token_budget` defaults
+    /// to unlimited and has its own test).
+    const AGENT_FIELDS: [(&str, u64, u64); 5] = [
         ("max_live", 8, 3),
         ("max_concurrency", 4, 2),
         ("max_turns", 200, 7),
-        ("token_budget", 10_000_000, 1_000),
         ("timeout_secs", 10_800, 60),
         ("archive_keep_days", 2, 9),
     ];
@@ -1793,11 +1956,20 @@ pool = ["work/org/model", "personal/*", "unlisted/x"]
             "max_live" => a.max_live as u64,
             "max_concurrency" => a.max_concurrency as u64,
             "max_turns" => a.max_turns as u64,
-            "token_budget" => a.token_budget,
             "timeout_secs" => a.timeout_secs,
             "archive_keep_days" => a.archive_keep_days,
             other => panic!("unknown agent key {other}"),
         }
+    }
+
+    #[test]
+    fn token_budget_defaults_unlimited_and_layers() {
+        assert_eq!(agent_of(&load_layers(None, None)).token_budget, None);
+        let g = "[agent]\ntoken_budget = 1000\n";
+        assert_eq!(agent_of(&load_layers(Some(g), None)).token_budget, Some(1000));
+        assert_eq!(agent_of(&load_layers(Some(g), Some("model = \"x\"\n"))).token_budget, Some(1000));
+        assert_eq!(agent_of(&load_layers(Some(g), Some("[agent]\ntoken_budget = 5\n"))).token_budget, Some(5));
+        assert_eq!(agent_of(&load_layers(None, Some(g))).token_budget, Some(1000));
     }
 
     #[test]
@@ -1852,7 +2024,7 @@ pool = ["work/org/model", "personal/*", "unlisted/x"]
         assert_eq!(a.max_concurrency, 2, "global field the project did not set survives");
         assert_eq!(a.timeout_secs, 60, "so does every other global field");
         assert_eq!(a.max_live, 8);
-        assert_eq!(a.token_budget, 10_000_000);
+        assert_eq!(a.token_budget, None);
 
         // And the sneaky variant: project sets one field to the default.
         let c = load_layers(

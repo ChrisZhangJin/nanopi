@@ -423,8 +423,67 @@ impl AccountStore {
             } else { Item::Table(entry) };
             accounts.insert(id, entry);
             Self::publish_key(&path, key)?;
-            Ok(Some(path))
+            Ok(vec![path])
         })
+    }
+
+    /// Add several accounts at once (backup import), all or nothing, under
+    /// the same lock as add/remove. `Some(key)` writes a fresh private key
+    /// file for a file-sourced account; `None` keeps the definition's own
+    /// locator (env, Keychain, a localhost inline key, or a `key_file`
+    /// that the caller deliberately left for the user to fill in).
+    /// An id that already exists is an error unless it is in `replace`
+    /// (backup import with "overwrite"): those must exist and have their
+    /// definition replaced. Old key files are retained, as with `remove_in`.
+    pub(crate) fn import_replacing_in(
+        home: &Path,
+        entries: Vec<(String, Account, Option<String>)>,
+        replace: &std::collections::BTreeSet<String>,
+    ) -> Result<Vec<PathBuf>, String> {
+        let mut written = Vec::new();
+        Self::edit_in(home, |doc| {
+            use toml_edit::{Item, Table, Value};
+            if !doc.contains_key("accounts") { doc["accounts"] = Item::Table(Table::new()); }
+            let inline = doc["accounts"].is_inline_table();
+            let accounts = doc["accounts"].as_table_like_mut().ok_or("invalid accounts table")?;
+            let mut created = Vec::new();
+            let result = (|| {
+                for (id, mut account, key) in entries {
+                    validate_id(&id)?;
+                    let replacing = replace.contains(&id);
+                    if accounts.contains_key(&id) != replacing {
+                        return Err(if replacing { format!("account `{id}` no longer exists") } else { format!("account `{id}` already exists") });
+                    }
+                    let was_inline = accounts.get(&id).is_some_and(Item::is_inline_table);
+                    if let Some(key) = &key {
+                        let path = home.join("accounts").join(format!("{id}-{}.key", crate::util::uuid::v7()));
+                        account.key = None;
+                        account.key_env = None;
+                        account.keychain_service = None;
+                        account.key_file = Some(Path::new("accounts").join(path.file_name().unwrap()));
+                        account.key_source = Some(KeySource::File);
+                        account.validate().map_err(|e| format!("account `{id}`: {e}"))?;
+                        Self::publish_key(&path, key)?;
+                        created.push(path);
+                    } else {
+                        account.validate().map_err(|e| format!("account `{id}`: {e}"))?;
+                    }
+                    let entry = toml_edit::ser::to_document(&account).map_err(|_| "cannot serialize account")?.into_table();
+                    let entry = if inline || accounts.is_dotted() || was_inline {
+                        Item::Value(Value::InlineTable(entry.into_inline_table()))
+                    } else { Item::Table(entry) };
+                    accounts.insert(&id, entry);
+                }
+                Ok(())
+            })();
+            if let Err(e) = result {
+                for path in &created { let _ = std::fs::remove_file(path); }
+                return Err(e);
+            }
+            written = created.clone();
+            Ok(created)
+        })?;
+        Ok(written)
     }
 
     /// Replace an existing definition under the same global lock as add/remove.
@@ -455,7 +514,7 @@ impl AccountStore {
             if let (Some(path), Some(key)) = (&key_path, &new_key) {
                 Self::publish_key(path, key)?;
             }
-            Ok(key_path)
+            Ok(key_path.into_iter().collect())
         })?;
         // Endpoint, protocol, vendor and locators already scope discovery;
         // rotation uses a fresh file locator. Do not delete caches on errors.
@@ -470,13 +529,13 @@ impl AccountStore {
             doc.get_mut("accounts").and_then(|item| item.as_table_like_mut())
                 .and_then(|table| table.remove(id)).ok_or("unknown account")?;
             if let Ok(path) = crate::discovery::cache_path(home, id) { let _ = std::fs::remove_file(path); }
-            Ok(None)
+            Ok(Vec::new())
         })
     }
 
     fn edit_in(
         home: &Path,
-        edit: impl FnOnce(&mut toml_edit::DocumentMut) -> Result<Option<PathBuf>, String>,
+        edit: impl FnOnce(&mut toml_edit::DocumentMut) -> Result<Vec<PathBuf>, String>,
     ) -> Result<(), String> {
         crate::profile::create_private_dir(home).map_err(|_| "cannot create nanopi home")?;
         let _lock = crate::migration::lock_accounts(home).map_err(|_| "cannot lock accounts.toml")?;
@@ -490,7 +549,7 @@ impl AccountStore {
         let body = original.as_deref().unwrap_or("");
         Self::parse_file(body)?;
         let mut doc = body.parse::<toml_edit::DocumentMut>().map_err(|_| "invalid accounts.toml")?;
-        let key_path = edit(&mut doc)?;
+        let key_paths = edit(&mut doc)?;
         let result = (|| {
             let text = doc.to_string();
             Self::parse_file(&text)?;
@@ -500,7 +559,7 @@ impl AccountStore {
             crate::migration::publish(&path, &text, true).map_err(|_| "cannot save accounts.toml".into())
         })();
         if result.is_err() {
-            if let Some(path) = key_path { let _ = std::fs::remove_file(path); }
+            for path in key_paths { let _ = std::fs::remove_file(path); }
         }
         result
     }
@@ -568,7 +627,7 @@ impl AccountStore {
         })
     }
 
-    /// Config resolution common to startup and `/orchestrator use`. Pass no
+    /// Config resolution common to startup and `/profile use`. Pass no
     /// overrides for profile-first semantics. Top-level configs always use
     /// an implicit account, without imposing new credential restrictions.
     pub fn resolve_profile(

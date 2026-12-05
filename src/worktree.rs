@@ -105,8 +105,8 @@ impl Worktree {
 
 /// Detect whether `dir` is inside a git repo with `git` available on
 /// PATH. Returns the repo root, or `None` if `git` is missing or `dir`
-/// is not inside a repo — callers should warn and ignore isolation in
-/// that case (D-08).
+/// is not inside a repo. A caller that requires isolation must refuse
+/// to launch without a worktree.
 pub fn detect(dir: &Path) -> Option<PathBuf> {
     let output = Command::new("git")
         .arg("-C")
@@ -206,10 +206,12 @@ pub(crate) fn unchanged(wt: &Worktree) -> bool {
             .is_some_and(|o| o.stdout.is_empty())
 }
 
-/// Settings for the merge half of [`finish_with`] (M5).
+pub const DEFAULT_VERIFY_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// Settings for the pre-merge check in [`finish_with`].
 #[derive(Debug, Clone, Default)]
 pub struct MergeOptions {
-    /// `[verify] command`: run in the worktree before merging; a
+    /// The effective pre-merge command: run in the worktree; a
     /// non-zero exit keeps the branch and reports `VerifyFailed`.
     pub verify: Option<String>,
     /// Upper bound for one verify run (`None` = 10 minutes).
@@ -218,7 +220,7 @@ pub struct MergeOptions {
 
 impl MergeOptions {
     fn timeout(&self) -> Duration {
-        self.verify_timeout.unwrap_or(Duration::from_secs(600))
+        self.verify_timeout.unwrap_or(DEFAULT_VERIFY_TIMEOUT)
     }
 }
 
@@ -399,6 +401,14 @@ pub fn finish(wt: &Worktree, agent_id: &str) -> WorktreeOutcome {
 /// run-wide queue (D-10, D-11, Addendum 3, M5). A dirty main tree yields
 /// `Pending`; a real conflict aborts and keeps the branch.
 pub fn finish_with(wt: &Worktree, agent_id: &str, opts: &MergeOptions) -> WorktreeOutcome {
+    finish_with_verify_observer(wt, agent_id, opts, |_| {})
+}
+
+/// Report the verify command's wall time, if it ran, separately from the
+/// surrounding Git work and wait for the repo's merge lock.
+pub(crate) fn finish_with_verify_observer(
+    wt: &Worktree, agent_id: &str, opts: &MergeOptions, verified: impl FnOnce(Duration),
+) -> WorktreeOutcome {
     if let Err(e) = commit_outstanding(wt, agent_id) {
         return WorktreeOutcome::Error(e);
     }
@@ -414,7 +424,9 @@ pub fn finish_with(wt: &Worktree, agent_id: &str, opts: &MergeOptions) -> Worktr
         if let Some(p) = dirty_pending(wt) {
             return p;
         }
+        let started = Instant::now();
         let v = run_verify(cmd, &wt.path, opts.timeout());
+        verified(started.elapsed());
         if !v.ok {
             return WorktreeOutcome::VerifyFailed {
                 branch: wt.branch.clone(),
@@ -507,6 +519,34 @@ pub fn from_front_matter(worktree: &str, branch: &str) -> Result<Worktree, Strin
     }
     let repo_root = parent.and_then(Path::parent).and_then(Path::parent).unwrap().to_path_buf();
     Ok(Worktree { path, branch: branch.to_string(), base: String::new(), repo_root })
+}
+
+/// Verify and reopen an existing kept worktree for continuation. Never
+/// reconstruct a missing checkout: the branch alone may omit local work.
+pub(crate) fn reopen(wt: &Worktree) -> Result<Worktree, String> {
+    let git = |cwd: &Path, args: &[&str]| {
+        let out = git_in(cwd, args)?;
+        if out.status.success() { Ok(out.stdout) } else { Err(git_stderr(&out)) }
+    };
+    let unavailable = || "original worktree is not registered on its recorded branch".to_string();
+    let path = wt.path.canonicalize().map_err(|_| unavailable())?;
+    let branch = format!("refs/heads/{}", wt.branch);
+    let listed = git(&wt.repo_root, &["worktree", "list", "--porcelain", "-z"])?;
+    let registered = listed.split(|b| *b == 0).fold((false, false), |(current, found), field| {
+        if let Some(p) = field.strip_prefix(b"worktree ") {
+            (p == path.to_string_lossy().as_bytes(), found)
+        } else {
+            (current, found || (current && field.strip_prefix(b"branch ") == Some(branch.as_bytes())))
+        }
+    }).1;
+    let checked_out = git(&path, &["symbolic-ref", "HEAD"])?;
+    if !registered || checked_out.strip_suffix(b"\n") != Some(branch.as_bytes())
+        || detect(&path).as_deref() != Some(path.as_path()) {
+        return Err(unavailable());
+    }
+    let base = git(&wt.repo_root, &["rev-parse", "HEAD"])?;
+    let base = String::from_utf8_lossy(&base).trim().to_string();
+    Ok(Worktree { base, ..wt.clone() })
 }
 
 /// Name of the branch checked out in the main tree (for the resolver brief).

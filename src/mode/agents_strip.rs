@@ -43,7 +43,7 @@ pub fn outcome_from_report(state: AgentState, report: Option<&str>) -> String {
             // so no number here: it read as the limit itself.
             Some("max_turns") => format!("stopped: hit the turn limit{resume} · or raise [agent] max_turns"),
             Some("token_budget") => format!(
-                "stopped: token budget ({} tokens){resume} · or raise [agent] token_budget",
+                "stopped: token budget ({} tokens){resume} · set by [agent] token_budget (or account [budget]): raise or remove it",
                 fm("tokens").unwrap_or_else(|| "?".into())
             ),
             _ => format!("stopped: hit a limit{resume} · see [agent] in config.toml"),
@@ -366,19 +366,48 @@ struct PendingTool {
     started: Option<Instant>,
 }
 
-/// The always-visible strip never prints tool arguments. For shell calls
-/// show only a plain executable name, not paths, assignments or flags.
-fn pending_label(tool: &str, args: Option<&serde_json::Value>) -> String {
-    if tool == "bash" {
-        if let Some(word) = args.and_then(|a| a["command"].as_str()).and_then(|s| s.split_whitespace().next()) {
-            if word.len() <= 24 && word.starts_with(|c: char| c.is_ascii_alphabetic())
-                && word.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
-            {
-                return format!("bash · {word}");
-            }
-        }
+/// Recognize only simple, literal invocations. This is not a shell parser:
+/// quotes, escapes, substitutions, control operators, and even newlines
+/// make the entire command opaque rather than labelling just its first part.
+/// Every returned label is a constant, never a slice of the command.
+fn command_summary(command: &str) -> Option<&'static str> {
+    if !command.bytes().all(|b| {
+        b.is_ascii_alphanumeric() || b" \t-_.:/=,@+%".contains(&b)
+    }) {
+        return None;
     }
-    tool.to_owned()
+    let mut words = command.split_ascii_whitespace();
+    match (words.next()?, words.next()) {
+        ("cargo", Some("test")) => Some("cargo test"),
+        ("cargo", Some("check")) => Some("cargo check"),
+        ("cargo", Some("build")) => Some("cargo build"),
+        ("cargo", Some("clippy")) => Some("cargo clippy"),
+        ("cargo", Some("fmt")) => Some("cargo fmt"),
+        ("git", Some("status")) => Some("git status"),
+        ("git", Some("diff")) => Some("git diff"),
+        ("git", Some("log")) => Some("git log"),
+        ("npm", Some("test")) => Some("npm test"),
+        ("npm", Some("run")) => Some("npm run"),
+        ("cargo", _) => Some("cargo"),
+        ("git", _) => Some("git"),
+        ("npm", _) => Some("npm"),
+        ("curl", _) => Some("curl"),
+        ("make", _) => Some("make"),
+        ("pytest", _) => Some("pytest"),
+        ("rg", _) => Some("rg"),
+        _ => None,
+    }
+}
+
+/// Both live status and scrollback history use the same safe label.
+fn tool_summary(tool: &str, args: Option<&serde_json::Value>) -> String {
+    if tool == "bash" {
+        return args.and_then(|a| a.get("command")?.as_str())
+            .and_then(command_summary)
+            .unwrap_or("bash")
+            .to_owned();
+    }
+    truncate_to_width(&sanitize(tool), 40)
 }
 
 /// Read at most the last [`TRANSCRIPT_TAIL_BYTES`] of `path` and return the
@@ -404,32 +433,16 @@ fn tail_activity(path: &std::path::Path, attempt: Option<u64>, now: Instant) -> 
         }
         if typ != Some("tool_call") { continue; }
         let tool_name = v["tool_name"].as_str().unwrap_or("tool");
-        let tool_name = truncate_to_width(&sanitize(tool_name), 40);
-        let args = v.get("arguments");
+        let summary = tool_summary(tool_name, v.get("arguments"));
         if live {
             if let Some(id) = v["id"].as_str().filter(|id| !id.is_empty()) {
                 let started = v["timestamp"].as_str().and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
                     .and_then(|stamp| wall_now.signed_duration_since(stamp).to_std().ok()).and_then(|age| now.checked_sub(age));
                 pending.retain(|(p, _)| *p != id);
-                pending.push((id.to_owned(), PendingTool { label: pending_label(&tool_name, args), started }));
+                pending.push((id.to_owned(), PendingTool { label: summary.clone(), started }));
             }
         }
-        let short_arg = args.and_then(|a| {
-            for key in ["path", "command", "pattern", "query"] {
-                if let Some(s) = a.get(key).and_then(|x| x.as_str()) {
-                    return Some(s.to_string());
-                }
-            }
-            None
-        });
-        let formatted = match short_arg {
-            Some(arg) => {
-                let arg = truncate_to_width(&sanitize(&arg), 40);
-                format!("{tool_name} {arg}")
-            }
-            None => tool_name.clone(),
-        };
-        out.push(formatted);
+        out.push(summary);
     }
 
     let n = out.len();
@@ -737,9 +750,9 @@ fn pad_line(left: &str, right: &str, width: usize) -> String {
     format!("{left}{}{right}", " ".repeat(pad))
 }
 
-/// Per-agent expanded detail lines (D-04): the agent line, up to 3
-/// activity lines, "turns N · tokens M" when known, "worktree <path>
-/// (<branch>)" when present, "report <dir>/report.md".
+/// Per-agent detail snapshot requested by the user (D-04). Give long
+/// task labels and live tool summaries their own lines, without sharing
+/// the worker row's width with the identity, model, and progress meter.
 pub fn expanded_detail_lines(view: &AgentsView, width: usize, now: Instant) -> Vec<String> {
     // This path lists EVERY agent, so measure every agent.
     let name_w = name_column_width(view.agents.iter());
@@ -750,6 +763,15 @@ pub fn expanded_detail_lines(view: &AgentsView, width: usize, now: Instant) -> V
         } else {
             agent_line(info, name_w, width, now)
         });
+        if display_width(&info.description) > MAX_NAME_WIDTH {
+            out.push(clip_label(&format!("  task: {}", info.description), width));
+        }
+        if let Some(tool) = &info.pending_tool {
+            let elapsed = tool.started.map(|t| {
+                format!(" · {}", format_elapsed(now.saturating_duration_since(t).as_secs()))
+            }).unwrap_or_default();
+            out.push(clip_label(&format!("  current: {}{elapsed}", tool.label), width));
+        }
         for (index, step) in info.steps.iter().enumerate() {
             let mark = if index < info.steps_done { "✓" } else { "○" };
             out.push(truncate_to_width(&format!("  {mark} {}. {}", index + 1, sanitize(step)), width));
@@ -1160,6 +1182,65 @@ mod tests {
     }
 
     #[test]
+    fn shell_summaries_recognize_only_literal_allowlisted_names() {
+        for (command, expected) in [
+            (" \tcargo\ttest --token=private", Some("cargo test")),
+            ("git diff private.txt", Some("git diff")),
+            ("npm run private-script", Some("npm run")),
+            ("cargo private-subcommand", Some("cargo")),
+            ("cargo --config private test", Some("cargo")),
+            ("private-executable test", None),
+            ("./cargo test", None),
+            ("TOKEN=private cargo test", None),
+            ("env cargo test", None),
+            ("cargo test && git diff", None),
+            ("cargo test; git diff", None),
+            ("cargo test\ngit diff", None),
+            ("cargo test | tee private", None),
+            ("cargo test > private", None),
+            ("cargo test # comment", None),
+            ("cargo test $(other)", None),
+            ("cargo test `other`", None),
+            ("cargo test \"private\"", None),
+            ("cargo test \\\nprivate", None),
+            ("cargo test\x1b", None),
+            ("", None),
+        ] {
+            assert_eq!(command_summary(command), expected, "{command:?}");
+        }
+        assert_eq!(tool_summary("bash", Some(&serde_json::json!({ "command": 7 }))), "bash");
+    }
+
+    #[test]
+    fn expanded_preview_uses_available_width_without_exposing_tool_arguments() {
+        use serde_json::json;
+        let now = Instant::now();
+        let dir = tmp_dir();
+        let label = "验证 worker preview across the width of the terminal";
+        std::fs::write(dir.path().join("brief.md"), format!("---\nlabel: {label}\n---\n")).unwrap();
+        let mut transcript = std::fs::File::create(dir.path().join("transcript.jsonl")).unwrap();
+        for call in [
+            json!({"type":"tool_call", "tool_name":"grep", "arguments":{"pattern":"PRIVATE_PATTERN"}}),
+            json!({"type":"tool_call", "tool_name":"bash", "arguments":{"command":"cargo test && echo PRIVATE_COMPOUND"}}),
+            json!({"type":"tool_call", "id":"live", "tool_name":"bash", "arguments":{"command":"cargo test --token PRIVATE_TOKEN"}}),
+        ] {
+            writeln!(transcript, "{call}").unwrap();
+        }
+        let mut worker = entry("a1", AgentState::Running, now, dir.path().to_path_buf());
+        worker.transcript_start = Some(0);
+        let mut view = AgentsView::new();
+        view.refresh(&[worker], now);
+
+        let wide = expanded_detail_lines(&view, 72, now);
+        assert!(wide.contains(&format!("  task: {label}")), "{wide:?}");
+        assert!(wide.iter().any(|line| line == "  current: cargo test"), "{wide:?}");
+        assert!(!wide.join("\n").contains("PRIVATE"), "{wide:?}");
+        let narrow = expanded_detail_lines(&view, 24, now);
+        assert!(narrow.iter().any(|line| line.starts_with("  task: 验证") && line.ends_with('…')), "{narrow:?}");
+        assert!(narrow.iter().all(|line| display_width(line) <= 24), "{narrow:?}");
+    }
+
+    #[test]
     fn running_detail_tracks_current_attempt_and_matching_results() {
         use serde_json::json;
         let now = Instant::now();
@@ -1190,8 +1271,8 @@ mod tests {
         };
         let wide = draw(&view, 40, 80, 3, now);
         assert!(wide[1].contains("Curie a1 · 1m30s  gpt-5.6") && wide[1].contains("验") && wide[1].contains("证") && wide[1].contains("build"), "{wide:?}");
-        assert!(wide[2].contains("▕") && wide[2].contains("bash · cargo · "), "{wide:?}");
-        let clock = wide[2].split("bash · cargo · ").nth(1).unwrap().trim();
+        assert!(wide[2].contains("▕") && wide[2].contains("cargo test · "), "{wide:?}");
+        let clock = wide[2].split("cargo test · ").nth(1).unwrap().trim();
         assert!(matches!(clock, "7s" | "8s"), "not the 90s worker lifetime: {wide:?}");
         assert!(!wide.join("\n").contains("private"));
         assert!(draw(&view, 23, 80, 3, now)[2].trim().is_empty());
@@ -1205,12 +1286,12 @@ mod tests {
         let later = now + Duration::from_secs(2);
         view.refresh(&[e.clone()], later);
         let rows = draw(&view, 40, 80, 3, later);
-        assert!(rows[2].contains("working…") && !rows[2].contains("bash"), "{rows:?}");
+        assert!(rows[2].contains("working…") && !rows[2].contains("cargo test"), "{rows:?}");
 
         writeln!(f, "{}", call("untimed", "curl private", "bad")).unwrap();
         let later = later + Duration::from_secs(2);
         view.refresh(&[e.clone()], later);
-        assert!(draw(&view, 40, 80, 3, later)[2].trim_end().ends_with("bash · curl"));
+        assert!(draw(&view, 40, 80, 3, later)[2].trim_end().ends_with("curl"));
         e.state = AgentState::Completed;
         view.refresh(&[e], later);
         assert!(view.agents()[0].pending_tool.is_none());
@@ -1229,7 +1310,7 @@ mod tests {
         );
         assert_eq!(
             outcome_from_report(AgentState::LimitReached, Some(&report("limit: token_budget\n"))),
-            "stopped: token budget (300412 tokens) · /agents continue a1 · or raise [agent] token_budget"
+            "stopped: token budget (300412 tokens) · /agents continue a1 · set by [agent] token_budget (or account [budget]): raise or remove it"
         );
         assert!(outcome_from_report(AgentState::LimitReached, Some(&report(""))).contains("[agent]"), "older reports without limit:");
         let failed = "---\nid: a1\nstate: failed\n---\n\n# Report\n\n## Summary\n\ntimed out after 1800s\n";
@@ -1577,7 +1658,7 @@ mod tests {
         let mut view = AgentsView::new();
         view.refresh(&[entry("a", AgentState::Running, now, d1.path().to_path_buf())], now);
         let line = agent_line(&view.agents()[0], name_column_width(view.agents().iter()), 80, now);
-        assert!(line.starts_with("○ msg-framework-dev  read src/msg_gateway.rs"), "{line:?}");
+        assert!(line.starts_with("○ msg-framework-dev  read"), "{line:?}");
         assert!(display_width(&line) <= 80);
     }
 
@@ -1670,16 +1751,16 @@ mod tests {
         view.refresh(&[entry("a", AgentState::Running, now, d1.path().to_path_buf())], now);
         let info = &view.agents()[0];
         assert_eq!(info.activity.len(), 3);
-        assert_eq!(info.activity[0], "grep c.rs");
-        assert_eq!(info.activity[1], "read d.rs");
-        assert_eq!(info.activity[2], "write e.rs");
+        assert_eq!(info.activity[0], "grep");
+        assert_eq!(info.activity[1], "read");
+        assert_eq!(info.activity[2], "write");
     }
 
     #[test]
     fn activity_sanitizes_and_bounds_tool_name_from_untrusted_transcript() {
         // CR-01 regression: `tool_name` is attacker/model-influenced text
         // read straight from transcript.jsonl and must be stripped of
-        // control characters (T-05-01) and bounded in width just like `arg`.
+        // control characters (T-05-01) and bounded in width.
         let now = Instant::now();
         let d1 = tmp_dir();
         let malicious_name = format!("evil\x1b[31m{}", "x".repeat(100));
@@ -1691,13 +1772,12 @@ mod tests {
         let line = &info.activity[0];
         assert!(!line.contains('\x1b'), "escape byte leaked into activity: {line:?}");
         assert!(!line.chars().any(|c| c.is_control()), "control char leaked: {line:?}");
-        assert!(display_width(line) <= 40 + 1 + display_width("a.rs"));
+        assert!(display_width(line) <= 40);
     }
 
     #[test]
     fn activity_sanitizes_tool_name_with_no_arg() {
-        // Same as above but exercising the `None` branch of `short_arg`,
-        // where `tool_name` is used standalone.
+        // The label is also safe when no arguments are present.
         let now = Instant::now();
         let d1 = tmp_dir();
         let mut f = std::fs::File::create(d1.path().join("transcript.jsonl")).unwrap();
@@ -1727,7 +1807,7 @@ mod tests {
         drop(f);
         let mut view = AgentsView::new();
         view.refresh(&[entry("a", AgentState::Running, now, d1.path().to_path_buf())], now);
-        assert_eq!(view.agents()[0].activity, vec!["read a.rs".to_string()]);
+        assert_eq!(view.agents()[0].activity, vec!["read".to_string()]);
 
         let d2 = tmp_dir();
         let mut view2 = AgentsView::new();

@@ -3,9 +3,15 @@
 pub mod agent_detail;
 pub mod agent_panel;
 pub mod agents_strip;
+pub(crate) mod ask_user;
+pub(crate) mod feedback_prompt;
+pub(crate) mod backup_import;
+pub(crate) mod overlay;
+pub(crate) mod profile_editor;
 pub mod compact_bar;
 pub mod brief_watch;
 pub mod exit_signal;
 mod inline_image;
 pub mod print;
 pub mod tui;
+pub(crate) mod worker_pause;

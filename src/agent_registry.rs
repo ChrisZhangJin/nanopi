@@ -136,7 +136,7 @@ pub struct AgentRegistry {
     counter: AtomicU64,
     entries: Mutex<Vec<AgentEntry>>,
     route_notices: Mutex<Option<mpsc::UnboundedSender<WorkerRouteNotice>>>,
-    routed_models: Mutex<HashMap<String, (String, String)>>,
+    original_worktrees: Mutex<HashMap<String, Option<crate::worktree::Worktree>>>,
     max_live: usize,
     semaphore: Arc<Semaphore>,
     account_semaphores: Mutex<HashMap<String, Arc<Semaphore>>>,
@@ -230,7 +230,7 @@ impl AgentRegistry {
             run_id,
             counter: AtomicU64::new(0),
             entries: Mutex::new(Vec::new()),
-            routed_models: Mutex::new(HashMap::new()),
+            original_worktrees: Mutex::new(HashMap::new()),
             route_notices: Mutex::new(None),
             max_live: cfg.max_live,
             semaphore: Arc::new(Semaphore::new(cfg.max_concurrency.max(1))),
@@ -649,6 +649,15 @@ impl AgentRegistry {
         permits
     }
 
+    /// One slot of the shared frontier limit, for frontier work that is
+    /// not a worker (the feedback reviewer). Does not take a run slot.
+    pub(crate) async fn acquire_frontier(&self, limit: usize) -> OwnedSemaphorePermit {
+        let sem = self.frontier_semaphore.get_or_init(|| {
+            Arc::new(Semaphore::new(limit.clamp(1, Semaphore::MAX_PERMITS)))
+        });
+        sem.clone().acquire_owned().await.expect("agent semaphore never closed")
+    }
+
     fn worker_ledger(&self) -> std::sync::MutexGuard<'_, WorkerLedger> {
         self.worker_ledger.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -723,13 +732,8 @@ impl AgentRegistry {
     }
 
     /// A redacted console-only diagnostic can take precedence over the
-    /// archived reason, e.g. if Triage fell back to an orchestrator pick.
-    pub(crate) fn record_route_with_note(&self, id: &str, route: RouteRecord, routed: bool, note: Option<&str>) {
-        if routed {
-            if let (Some(account), Some(model)) = (&route.account, &route.model) {
-                self.routed_models.lock().unwrap_or_else(|e| e.into_inner()).insert(id.into(), (account.clone(), model.clone()));
-            }
-        }
+    /// archived reason, e.g. if an Auto decision fell back to a random pick.
+    pub(crate) fn record_route_with_note(&self, id: &str, route: RouteRecord, _routed: bool, note: Option<&str>) {
         if let Some(entry) = self.lock().iter_mut().find(|e| e.id == id) {
             let changed = entry.route.model.is_some();
             if route.model.is_some() && (entry.route.model != route.model || entry.route.account != route.account) {
@@ -745,8 +749,12 @@ impl AgentRegistry {
         }
     }
 
-    pub(crate) fn routed_model(&self, id: &str) -> Option<(String, String)> {
-        self.routed_models.lock().unwrap_or_else(|e| e.into_inner()).get(id).cloned()
+    pub(crate) fn record_original_worktree(&self, id: &str, worktree: Option<crate::worktree::Worktree>) {
+        self.original_worktrees.lock().unwrap_or_else(|e| e.into_inner()).insert(id.into(), worktree);
+    }
+
+    pub(crate) fn original_worktree(&self, id: &str) -> Option<Option<crate::worktree::Worktree>> {
+        self.original_worktrees.lock().unwrap_or_else(|e| e.into_inner()).get(id).cloned()
     }
 
     pub(crate) fn is_closed(&self) -> bool {

@@ -32,6 +32,10 @@ impl Stats {
             .then(|| self.complete_total_us as f64 / self.complete_count as f64)
     }
 
+    pub(crate) fn complete_count(&self) -> u64 {
+        self.complete_count
+    }
+
     pub(crate) fn mean_visible_us(&self) -> Option<f64> {
         (self.visible_count > 0).then(|| self.visible_total_us as f64 / self.visible_count as f64)
     }

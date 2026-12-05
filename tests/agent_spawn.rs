@@ -210,7 +210,7 @@ async fn spawn_real_child() {
     let snap = reg.snapshot();
     assert_eq!(snap.len(), 1);
     assert_eq!(snap[0].state, AgentState::Completed);
-    assert!(snap[0].pid.is_some());
+    assert!(snap[0].pid.is_none(), "a completed worker no longer has a live PID");
     let _ = std::fs::remove_dir_all(&cwd);
 }
 
@@ -271,6 +271,8 @@ async fn background_dispatch_does_not_block_caller() {
     let _ = std::fs::remove_dir_all(&cwd);
 }
 
+static CONTINUATION_SPEC_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// CTL-06/D-05: `send_message` to a finished agent re-runs it under the
 /// same id and dir; the previous report.md is kept, with the new run's
 /// report appended after a `## Continued` marker.
@@ -309,17 +311,12 @@ async fn continue_finished_agent_same_id() {
     let first_report = std::fs::read_to_string(dir.join("report.md")).unwrap();
     assert!(!first_report.trim().is_empty());
 
-    // Second run's SSE response is served by a fresh listener on a new
-    // port (the first listener only answered one request shape).
-    let port2 = spawn_sse_server(vec![delta("- [x] task — SECOND-ANSWER"), finish("stop")]);
-
     let ctl_tool = SendMessageTool::with_registry(reg.clone());
     let ctx = ToolContext { cwd: cwd.clone() };
-    let args = serde_json::json!({"id": "a1", "message": "do more, hit the new port"});
-    // Point this agent's next run at port2 by rewriting the spec baked
-    // into the shared Launcher (re-create the tool with the new port).
-    let spec2 = local_launch(port2);
-    nanopi::tool::agent::set_launch_spec(spec2);
+    let args = serde_json::json!({"id": "a1", "message": "do more on the original route"});
+    let _guard = CONTINUATION_SPEC_LOCK.lock().await;
+    nanopi::tool::agent::set_launch_spec(local_launch(port));
+    nanopi::tool::agent::update_launch_spec(|spec| *spec = local_launch(port));
 
     let out = ctl_tool.execute(args, &ctx).await.expect("send_message");
     assert!(!out.is_error, "{}", out.content);
@@ -330,7 +327,7 @@ async fn continue_finished_agent_same_id() {
 
     let brief = std::fs::read_to_string(dir.join("brief.md")).unwrap();
     assert!(brief.contains("## Amendment 1"), "{brief}");
-    assert!(brief.contains("do more, hit the new port"), "{brief}");
+    assert!(brief.contains("do more on the original route"), "{brief}");
 
     let final_report = std::fs::read_to_string(dir.join("report.md")).unwrap();
     assert!(
@@ -407,9 +404,9 @@ async fn continue_finished_agent_from_earlier_process() {
         "B must start with no in-memory knowledge of a1"
     );
 
-    let port2 = spawn_sse_server(vec![delta("- [x] task — SECOND-ANSWER"), finish("stop")]);
-    let spec2 = local_launch(port2);
-    nanopi::tool::agent::set_launch_spec(spec2);
+    let _guard = CONTINUATION_SPEC_LOCK.lock().await;
+    nanopi::tool::agent::set_launch_spec(local_launch(port));
+    nanopi::tool::agent::update_launch_spec(|spec| *spec = local_launch(port));
 
     let ctl_tool = SendMessageTool::with_registry(reg_b.clone());
     let ctx = ToolContext { cwd: cwd.clone() };
@@ -665,10 +662,9 @@ async fn worktree_isolation_creates_branch_and_path_and_removes_when_unchanged()
     let _ = std::fs::remove_dir_all(&repo);
 }
 
-/// ISO-01/D-08: outside a git repo, isolation is ignored and the tool
-/// result carries a warning rather than failing the dispatch.
+/// Explicit isolation must fail closed when there is no Git repository.
 #[tokio::test]
-async fn worktree_isolation_warns_outside_git_repo() {
+async fn worktree_isolation_refuses_outside_git_repo() {
     let non_repo = std::env::temp_dir().join(format!(
         "nanopi-iso-norepo-{}",
         nanopi::util::uuid::v7()
@@ -677,20 +673,10 @@ async fn worktree_isolation_warns_outside_git_repo() {
     let script = format!("pwd > \"$(dirname \"$4\")/where\"; echo '{OK_ENV}'");
     let l = iso_launcher(&script);
     let out = run_single(&l, &agent_fixture(), "t", &non_repo, None, None, Some("worktree")).await;
-    assert!(!out.is_error, "{}", out.content);
-    assert!(out.content.contains("Warning:"), "{}", out.content);
-    assert!(out.content.contains("not a git repository"), "{}", out.content);
-
-    let dir = non_repo
-        .join(".nanopi/agents")
-        .join(l.registry.run_id())
-        .join("a1");
-    let where_path = std::fs::read_to_string(dir.join("where")).unwrap();
-    assert_eq!(
-        std::fs::canonicalize(where_path.trim()).unwrap(),
-        std::fs::canonicalize(&non_repo).unwrap(),
-        "child should run in the normal cwd, unisolated"
-    );
+    assert!(out.is_error, "{}", out.content);
+    assert!(out.content.contains("agent not dispatched"), "{}", out.content);
+    assert!(l.registry.snapshot().is_empty());
+    assert!(!non_repo.join(".nanopi/agents").exists());
 
     let _ = std::fs::remove_dir_all(&non_repo);
 }
@@ -865,7 +851,7 @@ key = 'loopback-beta-fixture'
 [orchestrator]
 model = 'alpha/fake-orchestrator'
 [workers]
-default = 'alpha/fake-orchestrator'
+default = 'beta/org/fake-worker'
 pool = ['alpha/fake-orchestrator', 'beta/org/fake-worker']
 "#;
     std::fs::write(home.join("config.toml"), config).unwrap();
@@ -881,12 +867,88 @@ pool = ['alpha/fake-orchestrator', 'beta/org/fake-worker']
     };
     let reg = AgentRegistry::with_run_id(&AgentLimits::default(), "m3-test-run".into());
     let tool = AgentTool::with_parts(reg.clone(), spec, program);
-    let out = tool.execute(serde_json::json!({"task":"fixture", "model":"beta/org/fake-worker", "model_reason":"needs a fixture model", "background":false}), &ToolContext { cwd: cwd.into() }).await.unwrap();
+    let out = tool.execute(serde_json::json!({"task":"fixture", "background":false}), &ToolContext { cwd: cwd.into() }).await.unwrap();
     assert!(!out.is_error && out.content.contains("WORKER-ACCOUNT-ANSWER"), "{}", out.content);
     let entry = &reg.snapshot()[0];
     assert_eq!(entry.route.account.as_deref(), Some("beta"));
     let brief = std::fs::read_to_string(entry.dir.join("brief.md")).unwrap();
     assert!(brief.contains("model: org/fake-worker\n"));
-    assert!(brief.contains("account: beta\nroute_source: orchestrator\nroute_reason: needs a fixture model\n"));
+    assert!(brief.contains("account: beta\nroute_source: default\nroute_reason: Configured or inherited worker default\n"), "{brief}");
     assert!(!brief.contains("loopback-beta-fixture") && !out.content.contains("loopback-beta-fixture"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worker_pause_blocks_stale_tools_and_resume_rereads_context() {
+    use nanopi::tool::agent_ctl::{PauseAgentTool, ResumeAgentTool};
+    use serde_json::{json, Value};
+    use std::time::Duration;
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (requests, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    let (release, gate) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for (n, stream) in listener.incoming().enumerate() {
+            let Ok(mut stream) = stream else { break };
+            let mut header = Vec::new();
+            let mut byte = [0];
+            while !header.ends_with(b"\r\n\r\n") {
+                if stream.read_exact(&mut byte).is_err() { return; }
+                header.push(byte[0]);
+            }
+            let size = String::from_utf8_lossy(&header).to_ascii_lowercase().lines()
+                .find_map(|l| l.strip_prefix("content-length:").and_then(|s| s.trim().parse::<usize>().ok())).unwrap();
+            let mut request = vec![0; size];
+            if stream.read_exact(&mut request).is_err() { return; }
+            if requests.send(String::from_utf8(request).unwrap()).is_err() { return; }
+            let chunks = if n == 0 {
+                if gate.recv_timeout(Duration::from_secs(15)).is_err() { return; }
+                vec![tool_call_delta(0, "old", "bash", r#"{"command":"touch stale-action"}"#), finish("tool_calls")]
+            } else {
+                vec![delta("- [x] done"), finish("stop")]
+            };
+            let body = format!("data: {}\n\ndata: [DONE]\n\n", chunks.join("\n\ndata: "));
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        }
+    });
+    let root = tempfile::tempdir().unwrap();
+    let ctx = ToolContext { cwd: root.path().into() };
+    let reg = AgentRegistry::new(&AgentLimits::default());
+    let launcher = AgentTool::with_parts(reg.clone(), local_launch(port), ChildProgram {
+        program: "env".into(),
+        leading_args: vec![format!("HOME={}", root.path().display()),
+            format!("NANOPI_HOME={}", root.path().join("home").display()), env!("CARGO_BIN_EXE_nanopi").into()],
+    });
+    let launched = launcher.execute(json!({"task":"old premise", "background":true, "tools":["bash"]}), &ctx).await.unwrap();
+    assert!(!launched.is_error, "{}", launched.content);
+    let response: Value = serde_json::from_str(&launched.content).unwrap();
+    let id = response["id"].as_str().unwrap();
+    assert!(tokio::time::timeout(Duration::from_secs(10), seen.recv()).await.unwrap().unwrap().contains("old premise"));
+    let pause = PauseAgentTool::with_registry(reg.clone());
+    let paused = pause.execute(json!({"id":id}), &ctx).await.unwrap();
+    assert!(!paused.is_error, "{}", paused.content);
+    assert_eq!(serde_json::from_str::<Value>(&paused.content).unwrap()["state"], "pausing");
+    release.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let out = pause.execute(json!({"id":id}), &ctx).await.unwrap();
+            assert!(!out.is_error, "{}", out.content);
+            if serde_json::from_str::<Value>(&out.content).unwrap()["state"] == "paused" { break; }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }).await.expect("worker never acknowledged pause");
+    assert!(tokio::time::timeout(Duration::from_millis(200), seen.recv()).await.is_err());
+    assert!(!root.path().join("stale-action").exists());
+    let brief_path = reg.snapshot()[0].dir.join("brief.md");
+    let brief = std::fs::read_to_string(&brief_path).unwrap().replace("old premise", "revised premise marker");
+    std::fs::write(&brief_path, brief).unwrap();
+    let out = ResumeAgentTool::with_registry(reg.clone()).execute(json!({"id":id,"message":"resume message marker"}), &ctx).await.unwrap();
+    assert!(!out.is_error, "{}", out.content);
+    let next = tokio::time::timeout(Duration::from_secs(10), seen.recv()).await.unwrap().unwrap();
+    assert!(next.contains("revised premise marker") && next.contains("resume message marker"), "{next}");
+    assert!(!root.path().join("stale-action").exists());
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !reg.snapshot()[0].state.is_terminal() { tokio::time::sleep(Duration::from_millis(25)).await; }
+    }).await.expect("worker never completed");
+    assert_eq!(reg.snapshot()[0].state, AgentState::Completed);
 }

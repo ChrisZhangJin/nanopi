@@ -184,6 +184,89 @@ impl Usage {
             total.input = total.input.saturating_add(sample.input);
         }
     }
+
+    /// Add one provider request's usage to this running total.
+    pub(crate) fn add(&mut self, usage: &Usage) {
+        self.input_tokens = self.input_tokens.saturating_add(usage.input_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(usage.output_tokens);
+        self.cache_read_tokens = self.cache_read_tokens.saturating_add(usage.cache_read_tokens);
+        self.cache_write_tokens = self.cache_write_tokens.saturating_add(usage.cache_write_tokens);
+        self.record_cache_sample(usage.cache_sample);
+    }
+}
+
+/// Main-session usage attributed to one account/model endpoint.
+#[derive(Debug, Clone, Default)]
+pub struct EndpointUsage {
+    pub account: String,
+    pub model: String,
+    pub usage: Usage,
+}
+
+/// Main-agent usage split by the endpoint that served each request.
+///
+/// Only the current segment — usage since the active account/model became
+/// active — feeds the footer. Earlier segments stay for `/usage`. This sits
+/// beside `Agent::usage_total`, which remains the cumulative session total
+/// used by budgets, goals and reports.
+#[derive(Debug, Clone, Default)]
+pub struct MainUsageLedger {
+    current: EndpointUsage,
+    previous: Vec<EndpointUsage>,
+}
+
+impl MainUsageLedger {
+    /// Make `account`/`model` the active endpoint. A different endpoint
+    /// starts a new, empty segment; selecting the active one again (or
+    /// labelling a ledger that has no endpoint yet) keeps the segment.
+    pub fn select(&mut self, account: &str, model: &str) {
+        let cur = &mut self.current;
+        if cur.account == account && cur.model == model {
+            return;
+        }
+        if cur.account.is_empty() && cur.model.is_empty() {
+            cur.account = account.into();
+            cur.model = model.into();
+            return;
+        }
+        let next = EndpointUsage { account: account.into(), model: model.into(), usage: Usage::default() };
+        self.previous.push(std::mem::replace(cur, next));
+    }
+
+    /// Relabel an account everywhere (a profile rename changes the implicit
+    /// `@<profile>` id without changing the endpoint), so no segment starts.
+    pub fn rename_account(&mut self, old: &str, new: &str) {
+        for seg in std::iter::once(&mut self.current).chain(self.previous.iter_mut()) {
+            if seg.account == old {
+                seg.account = new.into();
+            }
+        }
+    }
+
+    /// Attribute one provider request's usage to the active endpoint.
+    pub fn record(&mut self, usage: &Usage) {
+        self.current.usage.add(usage);
+    }
+
+    /// Usage since the active endpoint became active.
+    pub fn current(&self) -> &Usage {
+        &self.current.usage
+    }
+
+    /// Every endpoint that has served the main agent, in first-use order,
+    /// with repeated segments summed (cache counters too, never averaged).
+    /// The active endpoint is always included; idle earlier ones are not.
+    pub fn by_endpoint(&self) -> Vec<EndpointUsage> {
+        let mut out: Vec<EndpointUsage> = Vec::new();
+        let used = |u: &Usage| u.input_tokens > 0 || u.output_tokens > 0 || u.cache_sample.is_some();
+        for seg in self.previous.iter().filter(|s| used(&s.usage)).chain(std::iter::once(&self.current)) {
+            match out.iter_mut().find(|e| e.account == seg.account && e.model == seg.model) {
+                Some(e) => e.usage.add(&seg.usage),
+                None => out.push(seg.clone()),
+            }
+        }
+        out
+    }
 }
 
 impl AgentEvent {}
@@ -263,5 +346,57 @@ mod tests {
         let u = Usage::default();
         assert_eq!(u.input_tokens, 0);
         assert_eq!(u.output_tokens, 0);
+    }
+
+    fn request(input: u32, hits: Option<u64>) -> Usage {
+        Usage {
+            input_tokens: input,
+            output_tokens: 1,
+            cache_read_tokens: hits.unwrap_or(0) as u32,
+            cache_write_tokens: 0,
+            cache_sample: hits.map(|hits| CacheSample { hits, input: u64::from(input) }),
+        }
+    }
+
+    #[test]
+    fn main_ledger_segments_by_endpoint_and_sums_repeats() {
+        let mut ledger = MainUsageLedger::default();
+        ledger.select("alpha", "m1");
+        ledger.record(&request(100, Some(50)));
+        ledger.select("alpha", "m1"); // same endpoint: same segment
+        assert_eq!(ledger.current().input_tokens, 100);
+
+        ledger.select("beta", "m2");
+        assert_eq!(ledger.current().input_tokens, 0);
+        assert!(ledger.current().cache_sample.is_none(), "fresh segment has no sample");
+        ledger.record(&request(40, None));
+        assert!(ledger.current().cache_sample.is_none(), "unreported cache stays unknown");
+        ledger.record(&request(40, Some(0)));
+        let zero = ledger.current().cache_sample.unwrap();
+        assert_eq!((zero.hits, zero.input), (0, 40), "reported zero is a sample");
+
+        ledger.select("alpha", "m1");
+        assert_eq!(ledger.current().input_tokens, 0);
+        ledger.record(&request(300, Some(30)));
+        ledger.select("alpha", "m2"); // a model change on one account is a new endpoint
+        let rows = ledger.by_endpoint();
+        let keys: Vec<_> = rows.iter().map(|e| (e.account.as_str(), e.model.as_str())).collect();
+        assert_eq!(keys, [("alpha", "m1"), ("beta", "m2"), ("alpha", "m2")]);
+        let a = rows[0].usage.cache_sample.unwrap();
+        assert_eq!((rows[0].usage.input_tokens, a.hits, a.input), (400, 80, 400));
+    }
+
+    #[test]
+    fn main_ledger_relabels_renamed_account_without_a_new_segment() {
+        let mut ledger = MainUsageLedger::default();
+        ledger.record(&request(10, Some(5))); // before the host labels it
+        ledger.select("@work", "m");
+        assert_eq!(ledger.current().input_tokens, 10, "labelling keeps the segment");
+        ledger.rename_account("@work", "@office");
+        ledger.select("@office", "m");
+        assert_eq!(ledger.current().input_tokens, 10);
+        let rows = ledger.by_endpoint();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].account, "@office");
     }
 }

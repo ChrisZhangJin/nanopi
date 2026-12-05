@@ -254,7 +254,6 @@ fn apply_one(
     AccountStore::parse_file(&body)?;
     let mut section = Table::new();
     section.insert("model", value(format!("{id}/{}", import.model)));
-    section.insert("routing", value("fixed"));
     section.insert("legacy_compat", value(true));
     import.doc["orchestrator"] = Item::Table(section);
 

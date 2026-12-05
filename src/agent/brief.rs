@@ -119,6 +119,112 @@ pub fn render_brief_with_meta(spec: &BriefSpec, meta: &BriefMeta) -> String {
     fm
 }
 
+/// Persisted routing facts, separate from the brief itself and from editable
+/// free-form model suggestions. The policy and decision strings are fixed labels.
+#[derive(Default)]
+pub(crate) struct RouteDiagnostics {
+    pub policy: Option<&'static str>,
+    pub eligible: Option<usize>,
+    pub decision: Option<String>,
+    pub completion_us: Option<u64>,
+    pub completion_samples: Option<u64>,
+}
+
+impl RouteDiagnostics {
+    pub(crate) fn insert(&self, text: &str) -> Option<String> {
+        let mut text = text.to_string();
+        for (key, value) in [
+            ("route_policy", self.policy.map(str::to_owned)),
+            ("route_eligible", self.eligible.map(|n| n.to_string())),
+            ("route_decision", self.decision.clone()),
+            ("route_completion_us", self.completion_us.map(|n| n.to_string())),
+            ("route_completion_samples", self.completion_samples.map(|n| n.to_string())),
+        ] {
+            if let Some(value) = value {
+                text = upsert_front_matter_field(&text, key, &value)?;
+            }
+        }
+        Some(text)
+    }
+}
+
+/// Private numeric sidecar scoped to the child process's current attempt.
+/// The fallback archive moves it alongside that attempt's report/transcript.
+pub(crate) const CACHE_SAMPLE_FILE: &str = "cache-sample.json";
+
+pub(crate) fn valid_cache_sample(sample: crate::event::CacheSample) -> Option<crate::event::CacheSample> {
+    (sample.input > 0 && sample.hits <= sample.input).then_some(sample)
+}
+
+/// Numeric, per-dispatch wall-clock timings. Absent phases were not measured;
+/// zero means a phase ran for less than one millisecond.
+#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
+pub(crate) struct LifecycleTimings {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queue_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub execution_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub merge_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub premerge_verify_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub postbatch_verify_ms: Option<u64>,
+}
+
+/// Separate sidecars let the dispatch, blocking merge, and batch each publish
+/// without a read/modify/write race or rewriting the child's brief or report.
+pub(crate) const WORKER_TIMINGS: &str = "worker-timings.json";
+pub(crate) const WORKTREE_TIMINGS: &str = "worktree-timings.json";
+pub(crate) const POSTBATCH_TIMING: &str = "postbatch-timing.json";
+
+pub(crate) fn duration_ms(duration: std::time::Duration) -> u64 {
+    duration.as_millis().min(u64::MAX as u128) as u64
+}
+
+impl LifecycleTimings {
+    pub(crate) fn publish(&self, dir: &Path, name: &str) {
+        let result = serde_json::to_string(self)
+            .map_err(io::Error::from)
+            .and_then(|body| crate::migration::publish(&dir.join(name), &body, true));
+        if let Err(e) = result {
+            crate::note!("nanopi: cannot record lifecycle timing ({name}): {e}");
+        }
+    }
+
+    pub(crate) fn load(dir: &Path) -> Self {
+        use io::Read as _;
+
+        let read = |name| -> Option<Self> {
+            const CAP: u64 = 256;
+            let mut bytes = Vec::new();
+            std::fs::File::open(dir.join(name))
+                .ok()?
+                .take(CAP + 1)
+                .read_to_end(&mut bytes)
+                .ok()?;
+            if bytes.len() as u64 > CAP {
+                return None;
+            }
+            serde_json::from_slice(&bytes).ok()
+        };
+        let worker = read(WORKER_TIMINGS).unwrap_or_default();
+        let worktree = read(WORKTREE_TIMINGS).unwrap_or_default();
+        Self {
+            queue_ms: worker.queue_ms,
+            execution_ms: worker.execution_ms,
+            merge_ms: worktree.merge_ms,
+            premerge_verify_ms: worktree.premerge_verify_ms,
+            postbatch_verify_ms: read(POSTBATCH_TIMING).and_then(|t| t.postbatch_verify_ms),
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.queue_ms.is_none() && self.execution_ms.is_none() && self.merge_ms.is_none()
+            && self.premerge_verify_ms.is_none() && self.postbatch_verify_ms.is_none()
+    }
+}
+
 /// Parse the leading `---` / `key: value` / `---` block only. Returns
 /// empty if the content does not begin with one.
 pub fn parse_front_matter(content: &str) -> Vec<(String, String)> {

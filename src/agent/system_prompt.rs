@@ -99,6 +99,16 @@ Current working directory: {cwd_str}"
     )
 }
 
+/// Give fresh Fast workers focused verification guidance in their brief.
+pub(crate) fn with_worker_verification(task: &str, preference: Option<crate::config::WorkPreference>) -> String {
+    if preference == Some(crate::config::WorkPreference::Fast) {
+        format!("{task}\n\nVerification (Fast): run only targeted checks relevant to this brief. \
+                 Do not run the full suite unless explicitly required by the task. Report which checks you ran.")
+    } else {
+        task.to_owned()
+    }
+}
+
 /// Coordinator system prompt for orchestrator mode (ORC-03).
 ///
 /// A new sibling to [`build`], not an edit of it: the default path must
@@ -145,6 +155,18 @@ pub fn build_orchestrator(cwd: &Path, tool_names: &[String]) -> String {
     } else {
         tools_line
     };
+    // Only when the interactive TUI registered it.
+    let tools_line = if tool_names.iter().any(|n| n == crate::tool::ask_user::NAME) {
+        format!(
+            "{tools_line}\n\nAsking the user: use `ask_user` only when the requirements are genuinely \
+             ambiguous or a tradeoff needs the user's decision, as the only tool call in that response. \
+             Do not ask about routine choices you can make yourself. Never use it to ask for permission: \
+             an answer is a choice, not an authorization, and existing confirmation flows still decide \
+             whether a risky or destructive action may run."
+        )
+    } else {
+        tools_line
+    };
 
     format!(
         "You are nanopi running in orchestrator mode: the main \
@@ -182,7 +204,9 @@ Workflow:
 4. Dispatch. Give each agent a short `description` (3-6 words) — it \
          is the agent's task in the user's agent list — and a `name` \
          from the session's agent names below that suits the task; the \
-         user knows the agent by it. Triage whether \
+         user knows the agent by it. Also pass `difficulty` (easy, \
+         medium or hard): your honest estimate of the task before it \
+         runs, recorded for task feedback. Triage whether \
          parallelism is actually worth it: sequential or interdependent \
          work goes to ONE agent working through the steps (chain mode), \
          not several short, separate dispatches. Use parallel agents \
@@ -198,12 +222,16 @@ Workflow:
          each so their changes don't collide, and give each task a \
          `scope` (the path globs it will write) that does not overlap \
          the others. If the tasks share an interface, do not start them \
-         at once: use a chain whose first step has the stronger model \
-         write the shared interface/skeleton (it merges first), then \
-         dispatch the parallel parts against it. Merges go through one \
-         queue; the configured verify command runs before each merge \
-         and once on the main tree after the batch. A worktree reported \
-         verify_failed, conflict or pending was NOT merged: tell the \
+         at once: keep small or related edits with one worker, or use \
+         a chain when one step depends on another. Do not split work \
+         just to use more workers. If worktree isolation is unavailable, \
+         affected tasks do not start; do not retry them in parallel \
+         without isolation. Merges go through one \
+         queue. If configured, the pre-merge check runs in each changed \
+         worktree and the integration check runs once on the main tree \
+         after a batch lands changes. An integration failure means the \
+         changes already landed; it does not roll them back. A worktree \
+         reported verify_failed, conflict or pending was NOT merged: tell the \
          user; a conflict is fixed only if the user runs \
          `/agents resolve <id>`, a pending merge waits for the user's \
          uncommitted changes (or `/agents merge <id>`).
@@ -212,12 +240,18 @@ Workflow:
          what started and end your turn. Each agent's report is added to \
          the conversation when it finishes; react to it then. Use \
          `send_message` to amend an agent's direction while it runs, \
+         `pause_agent` to request a safe pause and `resume_agent` after \
+         confirmation to reread the brief before continuing, \
          `stop_agent` if the direction changes enough that continuing \
          would waste work, and `send_message` again to continue a \
          finished agent under its same id.
 6. Verify. Check an agent's work yourself when a quick look is enough \
-         (read the changed file, run the tests); dispatch a \
-         verification agent when checking is itself a substantial job.
+         (read the changed file, run focused tests). In Fast mode, ask \
+         workers to run only brief-specific checks; use the configured \
+         post-batch check for the integrated tree rather than asking each \
+         worker to run the full suite. Do not repeat a passing integration \
+         check unnecessarily. Dispatch a verification agent only when further \
+         checking is itself a substantial job.
 7. Report. Give the user one combined summary: what was done, which \
          files changed, any open issues, and the archive path for each \
          agent's work.
@@ -228,13 +262,14 @@ Current working directory: {cwd_str}"
     )
 }
 
-/// Render the same stable roster used to enumerate the agent tool's models.
+/// Render the worker roster the profile routes over. Workers' models are
+/// chosen by configuration and code, never by the orchestrator.
 pub fn worker_roster(routing: &crate::worker_routing::WorkerRouting) -> String {
     use std::fmt::Write;
     let own = routing.default_is_own();
     let default = if own && routing.preference.is_none() { format!("`{}`, your own model", routing.default_id) } else { format!("`{}`", routing.default_id) };
     if own && !routing.has_choice() {
-        return format!("\n\nWorker models (default {default}): no alternate models available. Omit `model`.\n");
+        return format!("\n\nWorker models (default {default}): no alternate models available.\n");
     }
     let title = routing.preference.map_or_else(|| format!("default {default}"), |p| p.label().into());
     let mut out = format!("\n\nWorker models ({title}):\n\nmodel | tier | cost score | speed score | context | tags\n--- | --- | --- | --- | --- | ---\n");
@@ -242,21 +277,14 @@ pub fn worker_roster(routing: &crate::worker_routing::WorkerRouting) -> String {
         let detail = if i < 12 { crate::worker_routing::describe(m) } else { "– | – | – | – | –".into() };
         let _ = writeln!(out, "`{}` | {detail}", m.id);
     }
-    let omit = if own { "Omit `model` to use your own model" } else { "Omit `model` to use the configured default" };
-    if let Some(preference) = routing.preference {
-        let policy = match preference {
-            crate::config::WorkPreference::Fast => "Fast prefers the lowest observed response completion latency.",
-            crate::config::WorkPreference::HighQuality => "High Quality prefers known frontier models.",
-            crate::config::WorkPreference::Auto => "Auto asks Triage to pick from the eligible worker roster.",
-        };
-        let _ = writeln!(out, "{policy} Omit `model`: the profile chooses the worker model.");
-    } else if routing.mode == crate::config::RoutingMode::Fixed {
-        out.push_str("Fixed routing: omit `model`; configured agent pins and the worker default decide.\n");
-    } else if routing.mode == crate::config::RoutingMode::Triage {
-        out.push_str("Triage routing: a separate router model picks each worker's model from this roster. An explicit `model` is only a suggestion used when the router fails or picks something unavailable; usually omit it.\n");
-    } else {
-        let _ = writeln!(out, "{omit}; pick a pool model when a task's difficulty or fit warrants it: a cheaper model for routine, well-specified work, a stronger one for hard, ambiguous or high-risk work (cost scores are relative, not prices). Use `model_reason` to briefly explain an explicit choice.");
-    }
+    let policy = match routing.preference {
+        Some(crate::config::WorkPreference::Fast) => "Fast prefers the lowest observed response completion latency.",
+        Some(crate::config::WorkPreference::HighQuality) => "High Quality prefers known frontier models.",
+        Some(crate::config::WorkPreference::Auto) if routing.decision.is_some() => "Auto asks the configured decision service to pick from the eligible roster, else picks at random.",
+        Some(crate::config::WorkPreference::Auto) => "Auto picks at random among eligible workers.",
+        None => "Fixed routing: configured overrides, agent files and the worker default decide.",
+    };
+    let _ = writeln!(out, "{policy} You do not choose worker models; describe the task well instead.");
     out
 }
 
@@ -409,6 +437,19 @@ mod tests {
             lc.contains("never use bash to modify files"),
             "prompt must confine bash to inspection: {p}"
         );
+    }
+
+    /// `ask_user` guidance appears only when the tool is registered.
+    #[test]
+    fn orchestrator_prompt_mentions_ask_user_only_when_registered() {
+        let tools = orchestrator_tools();
+        assert!(!build_orchestrator(&PathBuf::from("/tmp"), &tools).contains("ask_user"));
+        let mut with = tools.clone();
+        with.push("ask_user".into());
+        let p = build_orchestrator(&PathBuf::from("/tmp"), &with);
+        assert!(p.contains("genuinely ambiguous"), "{p}");
+        assert!(p.contains("routine choices"), "{p}");
+        assert!(p.contains("Never use it to ask for permission"), "{p}");
     }
 
     /// The hybrid orchestrator must be told to scout and to triage

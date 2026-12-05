@@ -329,7 +329,7 @@ switch between them without restarting. Everything that belongs to a profile
 ~/.nanopi/profiles/work/config.toml   profile "work"
 ~/.nanopi/profiles/work/api_key       work's key file (mode 600; folder is mode 700)
 ~/.nanopi/profiles/local/config.toml  profile "local"
-~/.nanopi/active_profile              the profile chosen with /orchestrator use (absent = default)
+~/.nanopi/active_profile              the profile chosen with /profile use (absent = default)
 ```
 
 Profiles written as flat files by an earlier build (`profiles/<name>.toml`)
@@ -344,12 +344,13 @@ In the TUI:
 | Command | Effect |
 |---|---|
 | `/profile` or `/profile list` | List saved profiles and mark the active one |
+| `/profile use [name]` | Open the picker, or switch now **and** remember the selection for the next start |
+| `/profile show` | Show the active profile and its effective routing (offline, no network probe) |
 | `/profile create <name>` | Set up a new profile using models from configured accounts |
 | `/profile edit [name]` | Edit the specified profile (defaults to the active profile) |
 | `/profile create <name> --copy` | New profile as a copy of the active one's `config.toml`, to edit by hand |
 | `/profile copy_as_new <source> <new>` | Copy a saved profile without activating it; Tab completes the source |
 | `/profile rename <old> <new>` (alias `mv`) | Rename a saved profile and move its private files; Tab completes the old name |
-| `/orchestrator use [name]` | Open the picker, or switch now **and** remember the selection for the next start |
 | `/profile delete <name>` (alias `rm`) | Ask in place before deleting an inactive profile; Cancel is selected by default. `--yes` deletes without the prompt |
 
 When no named accounts exist, `/profile create <name>` falls back to the
@@ -362,13 +363,13 @@ already tested are kept as a draft in the folder and offered as defaults next
 time. The same wizard runs outside the TUI with `nanopi --profile <name> init`,
 which also creates the profile if it does not exist yet.
 
-`/orchestrator use` checks the target first (it must parse and resolve a model and
+`/profile use` checks the target first (it must parse and resolve a model and
 an API key) and changes nothing if it does not. Then it swaps the model,
 `base_url`, API key, `api_kind` and `provider` on the live session — the
 conversation continues — and reloads hooks, skills and extensions from the new
 profile. Agents started afterwards use the new profile too. Switching works
 with delegation off and does not toggle it. Use `/orchestrator on` or `off`
-to change the live mode; `[experimental] orchestrator` sets the startup default.
+to change the live mode (bare `/orchestrator` shows it); `[experimental] orchestrator` sets the startup default.
 
 `copy_as_new` refuses an existing destination or a source without a saved
 config file (including an unconfigured `default`). It copies only the saved
@@ -396,7 +397,7 @@ Only the global config is per-profile. The project's `./.nanopi/config.toml`
 is still merged on top of whichever profile is active, and `settings.toml`,
 sessions, skills, trust decisions and `mcp.json` are shared. At startup CLI
 flags and `OPENAI_*` env vars still override the profile, as they always have;
-on a `/orchestrator use` the profile wins and those env vars only fill keys the
+on a `/profile use` the profile wins and those env vars only fill keys the
 profile leaves out. Names may use `A-Z a-z 0-9 - _` (up to 64 characters).
 
 ### Accounts
@@ -431,32 +432,40 @@ continue to work through the legacy settings without being imported.
 ### Worker routing
 
 Use `/profile create <name>` or `/profile edit [name]` to pick an
-**Orchestrator**, a multiselect **Workers** roster, an optional **Triage** model,
-and a work preference. All three pickers use account-qualified chat models
-from cached discovery or the offline catalogue. The list is printed a page at a
-time — `>` and `<` step pages and `:N` jumps to page N — so a catalogue with
-hundreds of models never floods the scrollback. Numbers address the whole list,
-not the page, so a model keeps its number on every page. Use numbers, exact IDs,
-or a text filter; the worker step also accepts ranges and comma-separated picks.
-Enter keeps existing settings; `none` clears Workers or Triage so they inherit
-the saved Orchestrator. Esc discards changes. `/account add` manages connections;
+**Orchestrator**, a multiselect **Workers** roster, an optional Auto
+**decision service**, and a work preference. In the TUI this opens an editor
+overlay: a home screen lists each section with its current value; Enter opens
+a section and "Review changes" shows old → new with warnings before
+`Back`/`Cancel`/`Save`. Both model pickers list account-qualified chat models
+from cached discovery or the offline catalogue, grouped by account with tier,
+latency or catalogue speed, context and capability tags. Type to filter; Tab
+shows dated snapshots (an exact ID always finds one). The Workers and disabled
+models checklists toggle with Space; Ctrl+A selects and Ctrl+R clears what the
+filter shows, and an empty Workers pool inherits the saved Orchestrator. The
+decision service is a small form (URL, model, key environment variable name,
+timeout) validated as you type; the key itself is never typed or stored, and
+`Remove service` deletes it. Esc asks before discarding unsaved changes.
+`/account add` manages connections;
 `/model refresh` updates discovery. `/model` changes the chat model for the
 session without rewriting the profile or changing its inherited routes.
 
-`/orchestrator` (or `/orchestrator use`) opens the profile picker;
-`/orchestrator use <profile>` selects one by name. `/orchestrator on` and `off`
-toggle delegation, and `/orchestrator show` inspects the effective settings offline.
+`/profile use` opens the profile picker; `/profile use <profile>` selects one
+by name, and `/profile show` inspects the effective settings offline.
+`/orchestrator on` and `off` toggle delegation; bare `/orchestrator` shows the
+current mode. The former `/orchestrator use` and `/orchestrator show` were removed.
 The footer shows the active profile alongside the live session model and usage.
 The interactive scrollback explains worker model choices and route changes;
-use `/orchestrator show` for the full roster and availability details.
+use `/profile show` for the full roster and availability details.
 
 | Work preference | Worker selection |
 |---|---|
 | **High Quality** | Curated Frontier models first, then all others, with qualified IDs breaking ties. |
 | **Fast** | Lowest measured mean complete response time first. Unmeasured models sort after measured ones; cold starts and ties use qualified-ID order. There is no automatic exploration. |
-| **Auto** | With more than one eligible worker, Triage gets a clipped brief and roster via one tool-free request (5-second timeout). If its pick is unusable or the request fails, use the eligible worker default if present, then qualified-ID order. Triage need not be in the worker pool. |
+| **Auto** | Uniformly random among workers that pass every guard (pool, project restriction, capabilities, disabled rules, health, account circuit, budget). With `[orchestrator.decision]` configured and more than one eligible worker, one SystemOne choice request picks instead; see below. If the chosen worker's endpoint cannot be resolved, Auto picks at random among the rest. |
 
-A preference never selects the Orchestrator or Triage model. Worker pins (profile
+A preference never selects the Orchestrator. The orchestrator model never picks
+worker models either: the agent tool has no `model` field while worker routing
+is active, and passing one is refused. Worker pins (profile
 overrides by name then role, then agent-file `model:`) still take precedence
 when allowed by the pool. A project may narrow a nonempty worker pool, never
 widen it. An unset or empty profile pool inherits only the saved Orchestrator.
@@ -467,29 +476,58 @@ to an unannotated model. Bare IDs are relative to the Orchestrator account.
 [orchestrator]
 model = "anthropic/claude-opus-4-7"
 preference = "auto"                    # high_quality | fast | auto
-triage_model = "gateway/org/router"    # omit or leave empty to inherit model
 
 [workers]
 pool = ["anthropic/claude-sonnet-4-5", "gateway/org/coder"]
 ```
 
-`/profile edit` also accepts profile-only `disabled_models` rules. Use
-`account/model` (the model part may contain `/`) or `account/*`; `none` clears
-them, and rules for models missing from today's discovery remain saved. A rule
-is checked before any worker pin, override, Triage pick or fallback. A disabled
-or temporarily unavailable fixed Orchestrator or Triage is refused, not silently
-replaced; Auto falls back through the remaining eligible workers.
+#### Auto decision service (optional)
+
+Auto can ask a Jev-compatible SystemOne endpoint to choose. Without one, Auto
+makes no model call at all and picks at random.
+
+```toml
+[orchestrator.decision]
+base_url = "https://api.typesafe.ai"   # nanopi POSTs <base_url>/v1/systemone
+model = "jev-1.13.0"                   # sent as `model`; pin a version
+key_env = "TYPESAFE_API_KEY"           # optional; sent as a Bearer token
+timeout_ms = 1000                      # optional; 50-10000, default 1000
+```
+
+`key_env` is optional, so a local Laya needs no key. `base_url` may not
+contain credentials, a query or a fragment.
+
+The request is a single `choice` question whose criteria are the eligible
+workers (id → tier, cost/speed scores, context and tags). Its `state` holds only
+a task summary clipped to 1,000 characters, the dispatch description and the
+role; no transcript, credentials or account URLs. The answer is read from
+`answers.worker_model.choice`. Jev `confidence` and Laya `prediction_set` are
+tolerated and never used as a threshold. A Laya `abstain: true` or
+`route: "review"` declines. A timeout, transport error, non-2xx status,
+unparseable reply, a pick outside the eligible set, an unset `key_env`, or more
+than 255 eligible workers falls back to the random pick. Only a fixed label
+(for example `decision service timed out; random fallback`) is recorded: never
+the reply body, the key or the URL. Override or agent-file pins and a single
+eligible worker skip the request. The service is never part of the worker
+pool, worker budgets, health or latency tracking. The section is profile-only
+and unknown keys (including an inline `api_key`) are rejected.
+`/profile edit` also accepts profile-only `disabled_models` rules. Tick
+`account/model` rows (the model part may contain `/`), an `account/*` row, or
+type a rule and tick it; clearing every rule removes them, and rules for models missing from today's discovery remain saved. A rule
+is checked before any worker pin, override, Auto pick or fallback. A disabled
+or temporarily unavailable fixed Orchestrator is refused, not silently
+replaced; preferences fall back through the remaining eligible workers.
 
 ```toml
 disabled_models = ["office/*", "gateway/org/model"]
 ```
 
 Real requests to named endpoints update `~/.nanopi/model-health.json`, shared
-by the TUI, workers and Triage. It stores only scope, a short reason and expiry:
+by the TUI and workers. It stores only scope, a short reason and expiry:
 402/auth and connection failures cool down an account; structured
 model-not-found, 429, 5xx and interrupted responses cool down one model.
 Discovery refreshes never clear a cooldown. A later successful request clears it.
-`/account status`, `/orchestrator show` and `/model` show disabled or unavailable
+`/account status`, `/profile show` and `/model` show disabled or unavailable
 models.
 
 For named chat endpoints, `~/.nanopi/model-latency.json` holds counts and
@@ -501,8 +539,9 @@ prompts or response content. Workers share the file safely, and Fast reads
 fresh samples at dispatch. Delete the JSON file to reset the averages.
 
 The roster uses relative scores, not prices. Worker model, account, selection
-source and optional reason are visible in `/agents show <id>` and recorded in
-`brief.md`. The worker receives its selected credential through
+source and reason are visible in `/agents show <id>` and recorded in
+`brief.md`, along with the policy, eligible count and, for Auto, the decision
+outcome (`route_decision`). The worker receives its selected credential through
 `OPENAI_API_KEY`, not command arguments; account `key_env` variables are
 removed from its environment. This does not sandbox files or tools.
 
@@ -525,13 +564,16 @@ unless git confirms the checkout is unchanged. An auth failure blocks that
 account for this run for 10 minutes. Vision/tool capability conflicts are
 refused, and a brief estimated above 60% of known context gets a warning.
 
-#### Legacy routing
+#### Without a preference
 
-Without `preference`, existing configs keep `routing = "fixed"` (default and
-pins), `"orchestrator"` (the orchestrator can suggest a model), or `"triage"`
-(the legacy router, with orchestrator suggestion and worker-default fallback).
-`routing = "judge"` and `judge_model` still load as aliases for `"triage"`
-and `triage_model`. Without `[workers]` or a preference, delegation keeps its
+Without `preference`, `[workers]` routes fixed: overrides, agent-file
+`model:`, then `[workers] default` (or the Orchestrator's model), with
+`workers.fallback` for failover. The old `[orchestrator] routing`,
+`triage_model`, `judge_model` and `judger_model` settings were removed; a
+profile that still has them fails to load with an error naming the file and
+line. Older account imports wrote `routing = "fixed"`: delete that line. The
+agent tool's `model` field exists only in single-endpoint mode (no
+`[workers]` and no preference). Without `[workers]` or a preference, delegation keeps its
 single-endpoint behavior.
 
 #### Worktrees, merge queue and verify
@@ -595,7 +637,7 @@ doesn't know to `custom`:
 
 ```json
 {
-  "generated_by": "0.18.0",
+  "generated_by": "0.18.2",
   "custom": [
     { "id": "some-new-model", "vendor": "openai", "context_window": 2000000 }
   ],
@@ -1187,7 +1229,9 @@ Host-side plugin state survives a reload, deliberately: the plugin's host-store 
 
 | Version | Status | Size | Notes |
 |---|---|---|---|
-| **v0.18.0** | current | — | Provider accounts (`accounts.toml`; key file, env or macOS Keychain) with automatic profile migration and `nanopi migrate`; per-account model discovery (`/account`, `/model refresh`); profile-owned cross-account worker routing (High Quality/Fast/Auto); budgets, per-account concurrency, failover and `/usage`; worktree merge queue with verify and `/agents merge\|resolve`; session retention and `/sessions` |
+| **v0.18.2** | current | 2.6 MB | Auto worker routing through an optional Jev/Laya-compatible SystemOne decision service, or random assignment without one; legacy routing settings removed; interactive backup import with per-section skip/merge/overwrite, sessions and rollback snapshots |
+| v0.18.1 | released | 2.7 MB | Orchestrator routing details, per-worker cache and phase timings; safe worker continuation, pause and resume; Fast-mode integration checks after all worker activity settles; encrypted backup import/export for profiles, accounts, skills, MCP and memory; per-endpoint main-model cache metrics; GLM-5.4 defaults |
+| v0.18.0 | released | — | Provider accounts (`accounts.toml`; key file, env or macOS Keychain) with automatic profile migration and `nanopi migrate`; per-account model discovery (`/account`, `/model refresh`); profile-owned cross-account worker routing (High Quality/Fast/Auto); budgets, per-account concurrency, failover and `/usage`; worktree merge queue with verify and `/agents merge\|resolve`; session retention and `/sessions` |
 | v0.17.3 | released | 2.2 MB | Bare `nanopi` resumes the last session; slimmer footer (no zero token counts, 12-column context bar, effective effort only) and compact bar; agent elapsed time beside name/id; `/agents list` grouped active/finished with short figure bios |
 | v0.17.2 | released | 2.3 MB | Named agents (random historical figures, never repeated); agents say why they stopped and `/agents continue` picks them up; higher sub-agent limits; Dream with a live panel and a structured summary; `/image <path>` and auto-detected inline images with the logo at startup; input history position and line-wise arrows; build tag in `--version` |
 | v0.17.1 | released | 2.2 MB | Live compaction progress with input queued until it finishes; collapsed agent reports (Ctrl+G shows all); per-agent progress bar; CJK-aware scrollback wrapping; Dream times in local time |

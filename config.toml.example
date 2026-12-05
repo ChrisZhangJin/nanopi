@@ -23,7 +23,7 @@
 # activating it or copying project overrides or key files. Use
 # `/profile rename <old> <new>` (alias `mv`) to move a named profile and
 # its private files; the active profile can only be renamed while idle. Pick one
-# with `--profile <name>` (this run only) or `/orchestrator use <name>` in the
+# with `--profile <name>` (this run only) or `/profile use <name>` in the
 # TUI (switches immediately and is remembered in ~/.nanopi/active_profile,
 # without changing whether orchestrator mode is on).
 # The project-local file above is still merged over whichever profile is
@@ -415,7 +415,7 @@ base_url = "https://api.openai.com/v1"
 # On first interactive run nanopi writes `~/.nanopi/models.json`:
 #
 #   {
-#     "generated_by": "0.18.0",
+#     "generated_by": "0.18.2",
 #     "custom":  [],
 #     "builtin": [ { "id": "...", "vendor": "...", "context_window": 0 } ]
 #   }
@@ -499,7 +499,8 @@ base_url = "https://api.openai.com/v1"
 # max_concurrency = 4       # max running at once; the rest queue. This
 #                           # is a ceiling, not a target
 # max_turns = 200           # per-child turn limit
-# token_budget = 10000000  # per-child token budget (cumulative over all model calls)
+# token_budget = 10000000  # optional per-child token budget (cumulative over
+#                           # all model calls); default: unlimited. 0 is invalid
 # timeout_secs = 10800      # per-child wall-clock timeout (3 h)
 # archive_keep_days = 2     # prune agent runs older than this at
 #                           # startup; 0 disables pruning
@@ -650,37 +651,52 @@ base_url = "https://api.openai.com/v1"
 # requires an explicit CLI / OPENAI_API_KEY credential for that URL.
 #
 # /profile create <name> and /profile edit [name] pick these settings from
-# cached chat model lists. /orchestrator picks the profile; on/off toggles
-# delegation, and show inspects effective routing without a network probe.
+# cached chat model lists. /profile use [name] picks the profile, /profile show
+# inspects effective routing without a network probe, and /orchestrator on|off
+# toggles delegation.
 # /model changes only the current session. /model refresh updates discovery.
 # The only project routing setting allowed is [workers] pool (intersection).
 # With a preference, an unset or empty pool inherits the saved Orchestrator.
 # account/* offers annotated chat models; exact IDs also allow unannotated ones.
-# Without preference, legacy routing (fixed | orchestrator | triage) still
-# works; routing = "judge" and judge_model are accepted as old aliases.
+# Without preference, workers route fixed: overrides, agent-file model:, then
+# [workers] default. The old [orchestrator] routing / triage_model /
+# judge_model settings were removed and now fail to load with a hint.
 #
-# Profile-only hard deny rules, checked before pins, Triage and fallback:
+# Profile-only hard deny rules, checked before pins, Auto picks and fallback:
 # disabled_models = ["office/*", "gateway/org/model"]
 # Real request failures are stored as cooldowns in ~/.nanopi/model-health.json.
 #
 # [orchestrator]
 # model = "anthropic/claude-opus-4-7"
 # preference = "auto"                    # high_quality | fast | auto
-# triage_model = "gateway/org/router"    # only Auto; unset/empty inherits model
 # thinking = "high"                      # reserved for a later release
 #
 # High Quality puts the curated Frontier models first. Fast puts measured models
 # first by mean complete response latency, then qualified ID (also cold-start
 # order). ~/.nanopi/model-latency.json stores timing totals/counts only.
-# Auto asks Triage to pick from the eligible workers (clipped brief; 5 s max).
-# If it fails, dispatch tries the eligible default, then qualified-ID order.
+# Auto picks uniformly at random among workers that pass every guard, with no
+# model call. If the pick's endpoint cannot be resolved, it picks again among
+# the rest. The orchestrator model never chooses worker models.
+#
+# Optional, Auto only: one Jev-compatible SystemOne choice request per
+# dispatch. State holds only a clipped task summary, description and role;
+# options are the eligible workers' metadata. Timeout, errors, an abstain or
+# route = "review", an ineligible pick, or > 255 options fall back to random.
+# Never a worker: not pooled, budgeted or health/latency tracked.
+# [orchestrator.decision]
+# base_url = "https://api.typesafe.ai"   # POST <base_url>/v1/systemone
+# model = "jev-1.13.0"                   # pin a version
+# key_env = "TYPESAFE_API_KEY"           # optional Bearer token (env var name only)
+# timeout_ms = 1000                      # 50-10000, default 1000
+# base_url may not contain credentials, a query or a fragment; a local Laya
+# needs no key_env.
 #
 # [workers]
 # pool = ["anthropic/claude-sonnet-4-5", "gateway/org/coder"]
-# default = "anthropic/claude-sonnet-4-5" # optional default for Auto/legacy routing
-# fallback = ["gateway/org/coder"]       # for legacy and explicitly pinned routes
+# default = "anthropic/claude-sonnet-4-5" # optional default when no preference is set
+# fallback = ["gateway/org/coder"]       # for fixed (no preference) and pinned routes
 # fallback_cross_account = true          # set false to restrict fallback to one account
-# auto_worktree = true                  # isolate parallel write batches in git worktrees
+# auto_worktree = true                  # require worktrees for parallel writers; fail those tasks if unavailable
 # merge_wait_minutes = 10                # how long a merge waits for your uncommitted edits (0 = no wait)
 #
 # [workers.overrides]
@@ -693,5 +709,10 @@ base_url = "https://api.openai.com/v1"
 # Optional account limits belong in accounts.toml: [accounts.<id>] max_concurrency = 2
 #
 # [verify]
-# command = "cargo test -q"             # runs in each worktree before its merge, and on the main tree after a batch
+# command = "cargo test -q"             # legacy fallback for either stage if its key is omitted
+# premerge_command = "cargo check -q"   # cheap check in each changed worktree before merge
+# postbatch_command = "cargo test -q"   # integration check once per repo after a batch lands changes
+#   With preference = "fast" it runs once per repo per settled round instead: after no Fast worker,
+#   pending merge, or /agents merge|resolve is active there; the result arrives as an agent report.
+# Use the stage-specific keys without command to opt in separately; an explicit empty string disables that stage.
 # timeout_secs = 600

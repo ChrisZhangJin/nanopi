@@ -2,7 +2,7 @@
 use std::path::Path;
 
 use crate::account::{AccountStore, KeySource};
-use crate::config::{Config, RoutingMode};
+use crate::config::Config;
 use crate::discovery::{self, ModelList};
 
 pub fn account_lines(home: &Path, store: &AccountStore) -> Vec<String> {
@@ -181,7 +181,7 @@ pub fn model_lines(
                 .filter(|t| !t.is_empty())
                 .map(|t| format!(" · {}", t.join(", ")))
                 .unwrap_or_default();
-            let pool = if cfg.routing_mode() == RoutingMode::Fixed {
+            let pool = if cfg.workers.is_none() {
                 active == (&*list.account, &*model.id)
             } else {
                 cfg.workers

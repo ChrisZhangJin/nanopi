@@ -192,7 +192,7 @@ struct Args {
     /// Use the named config profile (`~/.nanopi/profiles/NAME/config.toml`) for
     /// this run, without changing the saved active profile. `default`
     /// is `~/.nanopi/config.toml`. Falls back to NANOPI_PROFILE, then
-    /// the profile last chosen with `/orchestrator use`.
+    /// the profile last chosen with `/profile use`.
     #[arg(long = "profile", value_name = "NAME")]
     profile: Option<String>,
 
@@ -235,6 +235,15 @@ enum Command {
     Account {
         #[command(subcommand)]
         action: Option<AccountCommand>,
+    },
+    /// Encrypted backup of profiles, accounts, skills, MCP servers and memory.
+    #[command(
+        long_about = nanopi::backup::cli::USAGE,
+    )]
+    Backup {
+        /// `export [options]` (writes a timestamped file in the current directory) or `import <FILE> [options]`; see the usage above.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        args: Vec<String>,
     },
     /// Import legacy global profiles into accounts.toml without changing their live settings.
     Migrate {
@@ -308,7 +317,7 @@ async fn account_or_models(command: &Command, profile: Option<&str>) -> Result<b
                 (implicit.as_str(), cfg.model.as_deref().unwrap_or("")), |m| (m.account_or(&implicit), m.model()));
             for line in account_ui::model_lines(&lists, &cfg, default_account, (default_account, model), *all) { println!("{line}"); }
         }
-        Command::Migrate { .. } => unreachable!("handled separately"),
+        Command::Migrate { .. } | Command::Backup { .. } => unreachable!("handled separately"),
     }
     Ok(true)
 }
@@ -506,6 +515,17 @@ async fn run(base_move: &mut Option<nanopi::base::Move>) -> ExitCode {
             eprintln!("nanopi: {error}");
         }
         return if report.errors.is_empty() { ExitCode::SUCCESS } else { ExitCode::from(1) };
+    }
+    if let Some(Command::Backup { args: words }) = &args.command {
+        let Some(home) = nanopi::paths::nanopi_home() else {
+            eprintln!("error: cannot resolve ~/.nanopi");
+            return ExitCode::from(2);
+        };
+        return match nanopi::backup::cli::run_cli(&home, words) {
+            Ok(true) => ExitCode::SUCCESS,
+            Ok(false) => ExitCode::from(1),
+            Err(e) => { eprintln!("nanopi backup: {e}"); ExitCode::from(1) }
+        };
     }
     if let Some(command) = args.command.as_ref() {
         return match account_or_models(command, args.profile.as_deref()).await {

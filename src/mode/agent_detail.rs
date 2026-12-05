@@ -510,6 +510,14 @@ pub struct CardInput {
     pub elapsed_secs: u64,
     pub model: Option<String>,
     pub route: crate::worker_routing::RouteRecord,
+    route_policy: Option<String>,
+    route_eligible: Option<usize>,
+    route_decision: Option<String>,
+    route_previous: Option<String>,
+    route_completion: Option<(u64, u64)>,
+    timings: crate::agent::brief::LifecycleTimings,
+    cache_sample: Option<crate::event::CacheSample>,
+    first_attempt_cache: Option<Option<crate::event::CacheSample>>,
     pub turns: Option<String>,
     pub tokens: Option<String>,
     pub worktree: Option<String>,
@@ -677,6 +685,12 @@ pub fn parse_activity(lines: &[String], window_cut: bool, max: usize) -> Activit
     }
 }
 
+fn read_attempt_cache(dir: &Path) -> Option<crate::event::CacheSample> {
+    let (text, truncated) = read_head(&dir.join(crate::agent::brief::CACHE_SAMPLE_FILE), 256)?;
+    if truncated { return None; }
+    crate::agent::brief::valid_cache_sample(serde_json::from_str(&text).ok()?)
+}
+
 /// Read what the card needs from the agent's directory. Every read is
 /// bounded; anything missing or unreadable is simply absent from the result.
 pub fn load_card(entry: &AgentEntry, now: Instant) -> CardInput {
@@ -727,6 +741,15 @@ pub fn load_card(entry: &AgentEntry, now: Instant) -> CardInput {
             reason: entry.route.reason.clone().or_else(|| known(brief_fm("route_reason"))),
             model: None,
         },
+        route_policy: brief_fm("route_policy"),
+        route_eligible: brief_fm("route_eligible").and_then(|n| n.parse().ok()),
+        route_decision: brief_fm("route_decision"),
+        route_previous: brief_fm("route_previous"),
+        route_completion: brief_fm("route_completion_us").and_then(|us| us.parse().ok())
+            .zip(brief_fm("route_completion_samples").and_then(|n| n.parse().ok()).filter(|&n| n > 0)),
+        timings: crate::agent::brief::LifecycleTimings::load(&dir),
+        cache_sample: read_attempt_cache(&dir),
+        first_attempt_cache: dir.join("first-attempt").is_dir().then(|| read_attempt_cache(&dir.join("first-attempt"))),
         turns: known(report_fm("turns")),
         tokens: known(report_fm("tokens")),
         worktree: known(report_fm("worktree").or_else(|| brief_fm("worktree"))),
@@ -803,6 +826,15 @@ fn entry_text(e: &ActivityEntry) -> String {
     }
 }
 
+fn cache_line(label: &str, sample: Option<crate::event::CacheSample>) -> String {
+    let Some(sample) = sample else { return format!("{label}: not reported"); };
+    let ratio = sample.hits as f64 / sample.input as f64 * 100.0;
+    let ratio = if sample.hits == 0 { "0%".into() }
+        else if ratio < 0.1 { "<0.1%".into() }
+        else { format!("{ratio:.1}%") };
+    format!("{label}: {ratio} input hit · {} tokens read", sample.hits)
+}
+
 /// Render the card as lines of at most `width` columns (paths excepted, see
 /// [`LineKind::Path`]) and at most [`CARD_MAX_LINES`] lines. Pure; every
 /// string from `c` is control-stripped here.
@@ -854,10 +886,54 @@ pub fn render_card(c: &CardInput, width: usize) -> Vec<CardLine> {
     for l in pack_parts(&facts, inner) {
         body.push(line(Body, format!("  {l}")));
     }
+    if !c.timings.is_empty() {
+        let mut parts = Vec::new();
+        for (label, ms) in [
+            ("queue", c.timings.queue_ms),
+            ("execution", c.timings.execution_ms),
+            ("merge", c.timings.merge_ms),
+            ("pre-merge verify", c.timings.premerge_verify_ms),
+            ("batch verify (shared)", c.timings.postbatch_verify_ms),
+        ] {
+            if let Some(ms) = ms {
+                parts.push(format!("{label} {ms} ms"));
+            }
+        }
+        for l in wrap(&format!("timings: {}", parts.join(" · ")), inner) {
+            body.push(line(Body, format!("  {l}")));
+        }
+    }
+    let mut routing = Vec::new();
+    if let Some(policy) = &c.route_policy {
+        let mut detail = format!("policy: {}", one_line(policy));
+        if let Some(n) = c.route_eligible { detail.push_str(&format!(" · {n} eligible")); }
+        routing.push(detail);
+    }
+    if let Some(decision) = &c.route_decision { routing.push(format!("decision: {}", one_line(decision))); }
+    if let Some(previous) = &c.route_previous { routing.push(format!("previous route: {}", one_line(previous))); }
+    if let Some((us, n)) = c.route_completion {
+        let prefix = if c.route_previous.is_some() { "initial Fast pick" } else { "Fast" };
+        routing.push(format!("{prefix}: {:.3} ms mean completion · {n} samples", us as f64 / 1000.0));
+    } else if c.route_policy.as_deref() == Some("Fast") && c.route.source.as_deref() == Some("fast") {
+        routing.push("Fast: no completion samples yet".into());
+    }
+    for detail in routing {
+        for l in wrap(&detail, inner).into_iter().take(3) { body.push(line(Body, format!("  {l}"))); }
+    }
     if let Some(source) = &c.route.source {
         let mut route = format!("route: {}", one_line(source));
         if let Some(reason) = &c.route.reason { route.push_str(&format!(" — {}", one_line(reason))); }
         for l in wrap(&route, inner) { body.push(line(Body, format!("  {l}"))); }
+    }
+    let mut cache = Vec::new();
+    if c.state.is_terminal() || c.cache_sample.is_some() {
+        cache.push(cache_line("cache", c.cache_sample));
+    }
+    if let Some(first) = c.first_attempt_cache {
+        cache.push(cache_line("cache (first attempt)", first));
+    }
+    for detail in cache {
+        for l in wrap(&detail, inner).into_iter().take(3) { body.push(line(Body, format!("  {l}"))); }
     }
     if let Some(w) = c.worktree.as_deref().map(one_line).filter(|w| !w.is_empty()) {
         let text = match c.branch.as_deref().map(one_line).filter(|b| !b.is_empty()) {
@@ -1149,6 +1225,14 @@ mod tests {
             elapsed_secs: 65,
             model: None,
             route: Default::default(),
+            route_policy: None,
+            route_eligible: None,
+            route_decision: None,
+            route_previous: None,
+            route_completion: None,
+            timings: Default::default(),
+            cache_sample: None,
+            first_attempt_cache: None,
             turns: None,
             tokens: None,
             worktree: None,
@@ -1718,6 +1802,27 @@ mod tests {
         assert_eq!(c.activity.shown, vec![ActivityEntry::Assistant("hello".into())]);
         assert!(c.transcript_exists && c.report.is_some());
         assert_clean(&render_card(&c, 60), 60);
+    }
+
+    #[test]
+    fn o7_card_loads_timings_and_omits_unknown_phases() {
+        use crate::agent::brief::{LifecycleTimings, POSTBATCH_TIMING, WORKER_TIMINGS, WORKTREE_TIMINGS};
+
+        let d = tempfile::tempdir().unwrap();
+        LifecycleTimings { queue_ms: Some(0), execution_ms: Some(123), ..Default::default() }
+            .publish(d.path(), WORKER_TIMINGS);
+        LifecycleTimings { postbatch_verify_ms: Some(456), ..Default::default() }
+            .publish(d.path(), POSTBATCH_TIMING);
+        // Reject oversized data even if its prefix has a valid timing.
+        std::fs::write(d.path().join(WORKTREE_TIMINGS), format!("{{\"merge_ms\":1}}{}", " ".repeat(256))).unwrap();
+        let t0 = Instant::now();
+        let c = load_card(&entry_for(d.path(), AgentState::Completed, t0, Some(t0)), t0);
+        let lines = render_card(&c, 100);
+        let rendered = text(&lines);
+        assert!(rendered.contains("timings: queue 0 ms · execution 123 ms"), "{rendered}");
+        assert!(rendered.contains("batch verify (shared) 456 ms"), "{rendered}");
+        assert!(!rendered.contains("merge 1 ms"), "{rendered}");
+        assert_clean(&render_card(&c, 20), 20);
     }
 
     #[test]
