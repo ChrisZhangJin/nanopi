@@ -415,7 +415,7 @@ base_url = "https://api.openai.com/v1"
 # On first interactive run nanopi writes `~/.nanopi/models.json`:
 #
 #   {
-#     "generated_by": "0.18.2",
+#     "generated_by": "0.18.3",
 #     "custom":  [],
 #     "builtin": [ { "id": "...", "vendor": "...", "context_window": 0 } ]
 #   }
@@ -685,9 +685,12 @@ base_url = "https://api.openai.com/v1"
 # Never a worker: not pooled, budgeted or health/latency tracked.
 # [orchestrator.decision]
 # base_url = "https://api.typesafe.ai"   # POST <base_url>/v1/systemone
-# model = "jev-1.13.0"                   # pin a version
 # key_env = "TYPESAFE_API_KEY"           # optional Bearer token (env var name only)
-# timeout_ms = 1000                      # 50-10000, default 1000
+# timeout_ms = 3000                      # optional, 50-30000, default 3000 (3 s)
+# model = "jev-1.13.0"                   # optional; omitted from the request by default
+# `model` is optional and normally left out: a self-hosted SystemOne only
+# accepts its own reader id there (anything else is a 422). Set it only to pin
+# a version on a hosted service; older configs that set it still load.
 # base_url may not contain credentials, a query or a fragment; a local Laya
 # needs no key_env.
 #

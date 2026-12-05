@@ -364,10 +364,12 @@ pool = ["anthropic/claude-sonnet-4-5", "gateway/org/coder"]
 
 [orchestrator.decision]             # 可选：Jev 兼容的 SystemOne 决策服务
 base_url = "https://api.typesafe.ai" # 请求发往 <base_url>/v1/systemone
-model = "jev-1.13.0"
 key_env = "TYPESAFE_API_KEY"         # 可选，作为 Bearer 令牌发送
-timeout_ms = 1000                    # 可选，50-10000，默认 1000；本地 Laya 可不配 key_env；base_url 不得含凭据、查询串或片段
+timeout_ms = 3000                    # 可选，50-30000，默认 3000（3 秒）；本地 Laya 可不配 key_env；base_url 不得含凭据、查询串或片段
+# model = "jev-1.13.0"               # 可选，默认不发送；自托管 SystemOne 只接受自己的 reader id，其他值会被拒绝；旧配置中的 model 仍可加载
 ```
+
+`/profile edit` 中可输入 `URL [KEY_ENV]`，旧格式 `URL MODEL [KEY_ENV]` 仍可用（URL 后只有一个词时，全大写下划线形式视为环境变量名，否则视为模型）。
 
 编排者模型不再为 worker 选型：启用 worker 路由时 agent 工具没有 `model` 字段，传入会被拒绝。
 未配置决策服务时 Auto 不发起任何模型调用。决策请求只包含一个 `choice` 问题，选项为合格 worker 及其名单元数据；
@@ -376,6 +378,7 @@ Jev 的 `confidence` 与 Laya 的 `prediction_set` 会被容忍但不作为阈�
 超时、请求失败、非 2xx、无法解析、选了不合格模型、`key_env` 未设置或合格 worker 超过 255 个时，均回退为随机选择，
 只记录固定标签（不记录响应内容、密钥或 URL）。override/agent 文件固定项和只有一个合格 worker 时跳过请求。
 决策服务不属于 worker 池，不计入 worker 预算、健康或延迟统计；该段只能写在 profile 中，未知键（包括内联 `api_key`）会报错。
+决策请求是唯一的联网步骤；结果只记录在本地 `ratings.db` 中，之后可用 `tools/systemone-sync` 导出（见 `docs/systemone.md`）。
 
 `/profile edit` 还可设置仅属于该 profile 的 `disabled_models` 禁用规则：`账号/模型`（模型 ID 可含 `/`）或 `账号/*`（勾选对应行，或输入规则后勾选）；取消全部勾选即清空，当前发现列表中缺失的规则仍会保留。该规则先于 worker 固定项、override、Auto 选择和 fallback 检查。固定编排者被禁用/暂不可用时会明确拒绝，不会静默换模型；工作偏好只在其余合格 worker 中降级。
 
@@ -445,7 +448,7 @@ auto-compact 也只能退回到更粗糙的字符数阈值。底栏原来的 `(a
 
 ```json
 {
-  "generated_by": "0.18.2",
+  "generated_by": "0.18.3",
   "custom": [
     { "id": "some-new-model", "vendor": "openai", "context_window": 2000000 }
   ],
@@ -483,6 +486,16 @@ TUI 里主 agent 是一个**编排者**。除了四个派发工具（`agent`、`
 
 它没有 `write`/`edit` 工具，也被要求不用 `bash` 改文件：所有文件改动都由它写
 brief、派出、盯着跑、最后汇总 report 的专属 agent 完成。
+
+**任务评分。** 编排者核实完一个已结束的 agent（读 report、看改动、跑快速检查）
+后，用 `review_agent` 工具给它评分：按 brief 逐条核对的清单（每条要求标为
+`met`、`partial`、`unmet` 或 `unverified`，并附证据）、结论（`solved`、
+`solved_with_regressions`、`not_solved`、`unsure`）和理由。运行不到两分钟的
+agent 不用评。这是编排者对 worker 解决问题能力的评价，不代表你的看法，也不会
+弹窗让你打分。评分存在 `~/.nanopi/feedback/ratings.db`，并在 agent 的归档目录
+写一份 `rating.json`。`/feedback recent [n]` 列出最近的评分，带评分者和清单
+达成数。实际用过之后如果发现结果不同，用 `/feedback revise <id|agent-id>
+<结论> [理由]` 修正，旧结论保留在历史里。
 
 agent 都在后台跑，所以编排者派完活就把这一轮还给你，而不是干等。正在跑
 的 agent 显示在 dock 最下方、footer 下面的一条 strip 里：

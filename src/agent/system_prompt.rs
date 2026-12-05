@@ -168,6 +168,23 @@ pub fn build_orchestrator(cwd: &Path, tool_names: &[String]) -> String {
         tools_line
     };
 
+    // Only with the tool registered (always, in orchestrator mode).
+    let review_step = if tool_names.iter().any(|n| n == crate::tool::review_agent::NAME) {
+        format!(
+            "   Rate each finished agent: once you have verified it (read \
+         the report, inspected the changes, ran quick checks), call \
+         `review_agent` once for it with a checklist derived item by item \
+         from the task you dispatched — each requirement met, partial, \
+         unmet or unverified, with the evidence — plus a verdict and a \
+         rationale. The rating is your assessment of the worker's \
+         problem-solving, separate from what the user thinks. Agents that \
+         ran under {}s need no review.\n",
+            crate::feedback::REVIEW_MIN_DURATION_SECS
+        )
+    } else {
+        String::new()
+    };
+
     format!(
         "You are nanopi running in orchestrator mode: the main \
          coordinator. You delegate substantial work to dedicated agents \
@@ -206,7 +223,7 @@ Workflow:
          from the session's agent names below that suits the task; the \
          user knows the agent by it. Also pass `difficulty` (easy, \
          medium or hard): your honest estimate of the task before it \
-         runs, recorded for task feedback. Triage whether \
+         runs, recorded for task ratings. Triage whether \
          parallelism is actually worth it: sequential or interdependent \
          work goes to ONE agent working through the steps (chain mode), \
          not several short, separate dispatches. Use parallel agents \
@@ -252,7 +269,7 @@ Workflow:
          worker to run the full suite. Do not repeat a passing integration \
          check unnecessarily. Dispatch a verification agent only when further \
          checking is itself a substantial job.
-7. Report. Give the user one combined summary: what was done, which \
+{review_step}7. Report. Give the user one combined summary: what was done, which \
          files changed, any open issues, and the archive path for each \
          agent's work.
 
@@ -502,6 +519,20 @@ mod tests {
             lc.contains("summar"),
             "missing summarize/summary/summarise: {p}"
         );
+    }
+
+    /// Rating finished agents: `review_agent` after verification, with a
+    /// checklist, separate from the user's view; trivial runs skipped.
+    #[test]
+    fn orchestrator_prompt_asks_for_reviews_only_with_the_tool() {
+        let tools = orchestrator_tools();
+        assert!(tools.iter().any(|t| t == "review_agent"));
+        let p = build_orchestrator(&PathBuf::from("/tmp"), &tools);
+        for want in ["`review_agent` once", "checklist", "separate from what the user thinks", "under 120s need no review"] {
+            assert!(p.contains(want), "missing {want:?}: {p}");
+        }
+        let without: Vec<String> = tools.into_iter().filter(|t| t != "review_agent").collect();
+        assert!(!build_orchestrator(&PathBuf::from("/tmp"), &without).contains("review_agent"));
     }
 
     #[test]

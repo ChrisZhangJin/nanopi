@@ -57,6 +57,9 @@ pub struct RouteRecord {
     pub model: Option<String>,
     pub source: Option<String>,
     pub reason: Option<String>,
+    /// SystemOne `x_systemone.decision_id` for Auto routes it decided; kept
+    /// across failover attempts so outcomes can be attributed later.
+    pub decision_id: Option<String>,
 }
 
 impl RouteRecord {
@@ -232,7 +235,7 @@ impl WorkerRouting {
             };
             return Ok((m, RouteRecord {
                 account: Some(m.account.clone()), model: Some(m.model.clone()),
-                source: Some(source.into()), reason: Some(why.into()),
+                source: Some(source.into()), reason: Some(why.into()), ..Default::default()
             }));
         }
         let pinned = self
@@ -283,6 +286,7 @@ impl WorkerRouting {
                 model: Some(m.model.clone()),
                 source: Some(source.into()),
                 reason: None,
+                decision_id: None,
             },
         ))
     }
@@ -545,7 +549,7 @@ verifier = 'beta/claude-sonnet-4-5'
         let (home, store, mut cfg, ep) = fixture();
         let o = cfg.orchestrator.as_mut().unwrap();
         o.preference = Some(WorkPreference::Auto);
-        o.decision = Some(DecisionService { base_url: "http://127.0.0.1:9".into(), model: "beta/org/custom".into(), key_env: None, timeout_ms: None });
+        o.decision = Some(DecisionService { base_url: "http://127.0.0.1:9".into(), model: Some("beta/org/custom".into()), key_env: None, timeout_ms: None });
         let r = WorkerRouting::new(home.path(), store, &cfg, &ep).unwrap();
         // The decision service is configuration only: it never becomes a worker.
         assert!(r.decision.is_some() && !r.ids().contains(&"http://127.0.0.1:9"));

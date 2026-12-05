@@ -116,14 +116,6 @@ pub struct AskUserRequest {
 }
 
 impl AskUserRequest {
-    /// A request nanopi itself asks (no tool call behind it), e.g. task
-    /// feedback: the TUI shows it in the same overlay and the caller
-    /// reads the reply from the returned receiver.
-    pub(crate) fn local(questions: Vec<Question>) -> (Self, oneshot::Receiver<AskUserReply>) {
-        let (reply, rx) = oneshot::channel();
-        (Self { questions, reply }, rx)
-    }
-
     pub fn answer(self, reply: AskUserReply) {
         let _ = self.reply.send(reply);
     }

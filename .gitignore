@@ -54,3 +54,6 @@ tests/*.tmp
 /calculator.html
 /config.toml
 /MEMORY.md
+# Python bytecode (tools/systemone-sync tests)
+__pycache__/
+*.pyc

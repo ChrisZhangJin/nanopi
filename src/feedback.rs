@@ -1,31 +1,31 @@
-//! Per-agent task feedback ratings: was a delegated task solved?
+//! Per-agent task ratings: did a delegated task get solved?
 //!
-//! Collected as training data for model selection. Each finished worker
-//! agent (at least `min_duration_secs` long) gets at most one verdict from
-//! the user — asked in the TUI after the orchestrator has summarized the
-//! report — or, failing that, from an automatic reviewer: one tool-less
-//! request to a frontier model that reads the brief, the report and the
-//! agent's diff.
+//! Collected as training data for model selection. The orchestrator rates
+//! each finished worker with the `review_agent` tool
+//! (`crate::tool::review_agent`) once it has verified the work: an
+//! item-by-item checklist against the dispatched brief, a verdict and a
+//! rationale. That is the orchestrator's assessment of the worker, not the
+//! user's opinion; the user can correct any rating with `/feedback revise`.
 //!
 //! Storage is SQLite at `<nanopi_home>/feedback/ratings.db` (dir 0700,
-//! file 0600), with a `revisions` table so `/feedback revise` keeps
-//! history. Every insert/revise also writes `rating.json` into the
-//! agent's archive dir next to `brief.md` / `report.md`.
+//! file 0600), with a `revisions` table so a re-review or `/feedback
+//! revise` keeps history. Every insert/revise also writes `rating.json`
+//! into the agent's archive dir next to `brief.md` / `report.md`.
 //!
-//! The question shown to the user names the TASK — never the model or the
-//! account — so the verdict is not biased by who did the work.
+//! Nothing user-facing here names the worker's model or account; they are
+//! stored for analysis only.
 
 use std::path::{Path, PathBuf};
 
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
-pub const SCHEMA_VERSION: i64 = 1;
-pub const DEFAULT_MIN_DURATION_SECS: u64 = 120;
-/// Cap on the diff a reviewer sees.
-pub const DIFF_CAP: usize = 60 * 1024;
-const BRIEF_CAP: usize = 24 * 1024;
-const REPORT_CAP: usize = 24 * 1024;
+/// v1: ratings + revisions. v2: `checklist` (JSON) on ratings, and
+/// `old_checklist` / `new_checklist` on revisions.
+pub const SCHEMA_VERSION: i64 = 3;
+/// Agents that ran shorter than this need no review (the orchestrator
+/// prompt says so; `review_agent` still accepts them).
+pub const REVIEW_MIN_DURATION_SECS: u64 = 120;
 
 // ─────────────────────────────────────────────────────────────────────
 // Enums
@@ -63,20 +63,6 @@ impl Verdict {
             _ => None,
         }
     }
-
-    /// The picker label shown to the user.
-    pub fn label(self, lang: Lang) -> &'static str {
-        match (lang, self) {
-            (Lang::Zh, Verdict::Solved) => "很好地解决了问题",
-            (Lang::Zh, Verdict::SolvedWithRegressions) => "解决了问题，但引入了新问题",
-            (Lang::Zh, Verdict::NotSolved) => "没有解决问题",
-            (Lang::Zh, Verdict::Unsure) => "不好评价",
-            (Lang::En, Verdict::Solved) => "Solved it well",
-            (Lang::En, Verdict::SolvedWithRegressions) => "Solved it, but introduced new problems",
-            (Lang::En, Verdict::NotSolved) => "Did not solve it",
-            (Lang::En, Verdict::Unsure) => "Hard to say",
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,89 +90,47 @@ impl Difficulty {
             _ => None,
         }
     }
-
-    fn label(self, lang: Lang) -> &'static str {
-        match (lang, self) {
-            (Lang::Zh, Difficulty::Easy) => "易",
-            (Lang::Zh, Difficulty::Medium) => "中",
-            (Lang::Zh, Difficulty::Hard) => "难",
-            (Lang::En, d) => d.as_str(),
-        }
-    }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "lowercase")]
-pub enum Mode {
-    #[default]
-    Ask,
-    Auto,
-    Off,
+/// One checklist item's status in a review.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ItemStatus {
+    Met,
+    Partial,
+    Unmet,
+    Unverified,
 }
 
-impl Mode {
+impl ItemStatus {
+    pub const ALL: [ItemStatus; 4] = [ItemStatus::Met, ItemStatus::Partial, ItemStatus::Unmet, ItemStatus::Unverified];
+
     pub fn as_str(self) -> &'static str {
         match self {
-            Mode::Ask => "ask",
-            Mode::Auto => "auto",
-            Mode::Off => "off",
+            ItemStatus::Met => "met",
+            ItemStatus::Partial => "partial",
+            ItemStatus::Unmet => "unmet",
+            ItemStatus::Unverified => "unverified",
         }
     }
+
     pub fn parse(s: &str) -> Option<Self> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "ask" => Some(Mode::Ask),
-            "auto" => Some(Mode::Auto),
-            "off" => Some(Mode::Off),
-            _ => None,
-        }
+        Self::ALL.into_iter().find(|v| v.as_str() == s.trim().to_ascii_lowercase())
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Lang {
-    Zh,
-    En,
+/// One requirement from the dispatched brief, checked against the result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChecklistItem {
+    pub requirement: String,
+    pub status: ItemStatus,
+    pub evidence: String,
 }
 
-/// CJK in the user's latest prompt → Chinese, else English.
-pub fn detect_lang(text: &str) -> Lang {
-    let cjk = text.chars().any(|c| {
-        matches!(c as u32,
-            0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0x20000..=0x2A6DF | 0xF900..=0xFAFF
-            | 0x3000..=0x303F | 0xFF00..=0xFFEF)
-    });
-    if cjk { Lang::Zh } else { Lang::En }
-}
-
-// ─────────────────────────────────────────────────────────────────────
-// Config (`[feedback]` in settings.toml)
-// ─────────────────────────────────────────────────────────────────────
-
-/// `[feedback]` as stored; every key optional so an absent key keeps the default.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct FeedbackSettings {
-    pub mode: Option<Mode>,
-    pub min_duration_secs: Option<u64>,
-    /// `account/model` of the automatic reviewer.
-    pub reviewer: Option<String>,
-}
-
-impl FeedbackSettings {
-    pub fn mode(&self) -> Mode {
-        self.mode.unwrap_or_default()
-    }
-    pub fn min_duration_secs(&self) -> u64 {
-        self.min_duration_secs.unwrap_or(DEFAULT_MIN_DURATION_SECS)
-    }
-    /// Shorter agents are skipped entirely: no prompt, no review.
-    pub fn eligible(&self, facts: &AgentFacts) -> bool {
-        self.mode() != Mode::Off && facts.duration_secs.is_some_and(|d| d >= self.min_duration_secs())
-    }
-}
-
-pub fn load_settings() -> FeedbackSettings {
-    crate::settings_toml::load().feedback
+/// `(met, total)` of a stored checklist JSON; `None` without one.
+pub fn checklist_counts(json: Option<&str>) -> Option<(usize, usize)> {
+    let items: Vec<ChecklistItem> = serde_json::from_str(json?).ok()?;
+    Some((items.iter().filter(|i| i.status == ItemStatus::Met).count(), items.len()))
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -293,19 +237,10 @@ impl AgentFacts {
             started: fm_opt(&fm, "started"),
         })
     }
-
-    /// `account/model` for the record (never shown in the question).
-    pub fn model_label(&self) -> Option<String> {
-        match (&self.account, &self.model) {
-            (Some(a), Some(m)) => Some(crate::worker_routing::model_label(a, m)),
-            (None, Some(m)) => Some(m.clone()),
-            _ => None,
-        }
-    }
 }
 
 // ─────────────────────────────────────────────────────────────────────
-// The question
+// Formatting
 // ─────────────────────────────────────────────────────────────────────
 
 pub fn format_duration(secs: u64) -> String {
@@ -316,52 +251,6 @@ pub fn format_duration(secs: u64) -> String {
     } else {
         format!("{}h{:02}m", secs / 3600, (secs % 3600) / 60)
     }
-}
-
-/// `「<任务>」已完成 · 难度：中 · 用时 10m (35 轮) · 你对这个任务的完成情况满意吗？`
-/// Built only from task, difficulty, duration and turns — by
-/// construction it cannot mention the model or account.
-pub fn question_text(facts: &AgentFacts, lang: Lang) -> String {
-    let task = clip_chars(&facts.task_description, 60);
-    let mut parts = Vec::new();
-    match lang {
-        Lang::Zh => {
-            parts.push(format!("「{task}」已完成"));
-            if let Some(d) = facts.difficulty_prior {
-                parts.push(format!("难度：{}", d.label(lang)));
-            }
-            if let Some(s) = facts.duration_secs {
-                let turns = facts.turns.map(|t| format!(" ({t} 轮)")).unwrap_or_default();
-                parts.push(format!("用时 {}{turns}", format_duration(s)));
-            }
-            parts.push("你对这个任务的完成情况满意吗？".into());
-        }
-        Lang::En => {
-            parts.push(format!("\"{task}\" finished"));
-            if let Some(d) = facts.difficulty_prior {
-                parts.push(format!("difficulty: {}", d.label(lang)));
-            }
-            if let Some(s) = facts.duration_secs {
-                let turns = facts.turns.map(|t| format!(" ({t} turns)")).unwrap_or_default();
-                parts.push(format!("took {}{turns}", format_duration(s)));
-            }
-            parts.push("Are you satisfied with how this task was done?".into());
-        }
-    }
-    parts.join(" · ")
-}
-
-/// The picker title.
-pub fn question_title(lang: Lang) -> &'static str {
-    match lang {
-        Lang::Zh => "任务反馈",
-        Lang::En => "Task feedback",
-    }
-}
-
-/// Option ids are the verdict strings, in [`Verdict::ALL`] order.
-pub fn question_options(lang: Lang) -> Vec<(String, String)> {
-    Verdict::ALL.iter().map(|v| (v.as_str().to_string(), v.label(lang).to_string())).collect()
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -383,7 +272,7 @@ pub struct Rating {
     pub route_source: Option<String>,
     pub route_reason: Option<String>,
     pub difficulty_prior: Option<String>,
-    /// The reviewer's own estimate (reviewer ratings only).
+    /// The rater's estimate after the fact (`review_agent`'s `difficulty_actual`).
     pub difficulty_post: Option<String>,
     pub duration_secs: Option<i64>,
     pub turns: Option<i64>,
@@ -391,11 +280,13 @@ pub struct Rating {
     pub end_state: Option<String>,
     pub worktree_outcome: Option<String>,
     pub verdict: String,
-    /// `user` | `reviewer:<account/model>`.
+    /// `orchestrator` | `user` (older rows may say `reviewer:…`).
     pub rater: String,
     pub rationale: Option<String>,
     pub language: Option<String>,
     pub revised_count: i64,
+    /// `[ChecklistItem]` as JSON (schema v2; `None` on v1 rows and user revisions).
+    pub checklist: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -408,6 +299,8 @@ pub struct Revision {
     pub new_verdict: String,
     pub new_rater: String,
     pub new_rationale: Option<String>,
+    pub old_checklist: Option<String>,
+    pub new_checklist: Option<String>,
 }
 
 impl Rating {
@@ -439,6 +332,7 @@ impl Rating {
             rationale: None,
             language: None,
             revised_count: 0,
+            checklist: None,
         }
     }
 }
@@ -451,13 +345,94 @@ pub fn db_path() -> Option<PathBuf> {
     Some(crate::paths::nanopi_home()?.join("feedback").join("ratings.db"))
 }
 
+/// Schema v3: SystemOne decision linkage. Additive; the contract is in
+/// `docs/systemone.md`. Nothing here is ever sent over the network.
+const DECISIONS_V3: &str = "CREATE TABLE IF NOT EXISTS decisions (
+    decision_id TEXT PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    session_id TEXT,
+    agent_id TEXT,
+    archive_dir TEXT,
+    service_host TEXT,
+    chosen_model TEXT,
+    explore INTEGER,
+    needs_review INTEGER,
+    tier TEXT
+);
+CREATE INDEX IF NOT EXISTS decisions_archive ON decisions(archive_dir);
+CREATE TABLE IF NOT EXISTS decision_attempts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    decision_id TEXT NOT NULL,
+    attempt_index INTEGER NOT NULL,
+    model_used TEXT NOT NULL,
+    escalated_from TEXT,
+    failure_kind TEXT,
+    latency_ms INTEGER,
+    end_state TEXT,
+    verify_outcome TEXT,
+    created_at TEXT NOT NULL,
+    UNIQUE(decision_id, attempt_index)
+);";
+
+/// Busy wait for the decision-event writer. Short on purpose: these writes
+/// run on a detached thread and must never hold anything up.
+pub const EVENT_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// `host[:port]` of a service URL; credentials, path and query are dropped.
+pub fn service_host(base_url: &str) -> Option<String> {
+    let u = reqwest::Url::parse(base_url).ok()?;
+    let host = u.host_str()?;
+    Some(match u.port() {
+        Some(p) => format!("{host}:{p}"),
+        None => host.to_owned(),
+    })
+}
+
+/// One SystemOne decision made for an agent dispatch.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DecisionRow {
+    pub decision_id: String,
+    pub session_id: Option<String>,
+    pub agent_id: Option<String>,
+    pub archive_dir: Option<String>,
+    pub service_host: Option<String>,
+    pub chosen_model: Option<String>,
+    pub explore: bool,
+    pub needs_review: bool,
+    pub tier: Option<String>,
+}
+
+/// One provider attempt under a decision. Upserted by
+/// `(decision_id, attempt_index)`; `None` fields never erase stored values.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AttemptRow {
+    pub decision_id: String,
+    pub attempt_index: i64,
+    pub model_used: String,
+    pub escalated_from: Option<String>,
+    pub failure_kind: Option<String>,
+    pub latency_ms: Option<i64>,
+    pub end_state: Option<String>,
+    pub verify_outcome: Option<String>,
+}
+
 pub struct Store {
     conn: Connection,
 }
 
+/// New values for an existing rating ([`Store::apply_update`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Update {
+    pub verdict: Verdict,
+    pub rater: String,
+    pub rationale: Option<String>,
+    pub checklist: Option<String>,
+    pub difficulty_post: Option<String>,
+}
+
 const COLUMNS: &str = "id, created_at, updated_at, session_id, agent_id, archive_dir, task_description, \
     brief_sha256, account, model, route_source, route_reason, difficulty_prior, difficulty_post, \
-    duration_secs, turns, tokens, end_state, worktree_outcome, verdict, rater, rationale, language, revised_count";
+    duration_secs, turns, tokens, end_state, worktree_outcome, verdict, rater, rationale, language, revised_count, checklist";
 
 fn row_to_rating(r: &rusqlite::Row<'_>) -> rusqlite::Result<Rating> {
     Ok(Rating {
@@ -485,6 +460,7 @@ fn row_to_rating(r: &rusqlite::Row<'_>) -> rusqlite::Result<Rating> {
         rationale: r.get(21)?,
         language: r.get(22)?,
         revised_count: r.get(23)?,
+        checklist: r.get(24)?,
     })
 }
 
@@ -493,12 +469,23 @@ fn sql_err(e: rusqlite::Error) -> String {
 }
 
 impl Store {
+    /// Raw connection for tests that inspect tables directly.
+    #[cfg(test)]
+    pub(crate) fn conn_for_test(&self) -> &Connection {
+        &self.conn
+    }
+
     /// Open (creating) the store under `nanopi_home`.
     pub fn open_default() -> Result<Self, String> {
         Self::open(&db_path().ok_or("cannot resolve NANOPI_HOME")?)
     }
 
     pub fn open(path: &Path) -> Result<Self, String> {
+        Self::open_with_timeout(path, std::time::Duration::from_secs(5))
+    }
+
+    /// As [`open`](Self::open), waiting at most `busy` on a locked database.
+    pub fn open_with_timeout(path: &Path, busy: std::time::Duration) -> Result<Self, String> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
             #[cfg(unix)]
@@ -516,7 +503,7 @@ impl Store {
             let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
         }
         let conn = Connection::open(path).map_err(sql_err)?;
-        conn.busy_timeout(std::time::Duration::from_secs(5)).map_err(sql_err)?;
+        conn.busy_timeout(busy).map_err(sql_err)?;
         let mut s = Self { conn };
         s.migrate()?;
         Ok(s)
@@ -573,6 +560,19 @@ impl Store {
             )
             .map_err(sql_err)?;
         }
+        if version < 2 {
+            // Additive: v1 rows keep working with NULL checklists.
+            tx.execute_batch(
+                "ALTER TABLE ratings ADD COLUMN checklist TEXT;
+                 ALTER TABLE revisions ADD COLUMN old_checklist TEXT;
+                 ALTER TABLE revisions ADD COLUMN new_checklist TEXT;",
+            )
+            .map_err(sql_err)?;
+        }
+        if version < 3 {
+            // Additive: new tables only; ratings are untouched.
+            tx.execute_batch(DECISIONS_V3).map_err(sql_err)?;
+        }
         tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}")).map_err(sql_err)?;
         tx.commit().map_err(sql_err)
     }
@@ -583,13 +583,13 @@ impl Store {
                 "INSERT INTO ratings (created_at, updated_at, session_id, agent_id, archive_dir, task_description,
                     brief_sha256, account, model, route_source, route_reason, difficulty_prior, difficulty_post,
                     duration_secs, turns, tokens, end_state, worktree_outcome, verdict, rater, rationale, language,
-                    revised_count)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,0)",
+                    revised_count, checklist)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,0,?23)",
                 params![
                     r.created_at, r.updated_at, r.session_id, r.agent_id, r.archive_dir, r.task_description,
                     r.brief_sha256, r.account, r.model, r.route_source, r.route_reason, r.difficulty_prior,
                     r.difficulty_post, r.duration_secs, r.turns, r.tokens, r.end_state, r.worktree_outcome,
-                    r.verdict, r.rater, r.rationale, r.language,
+                    r.verdict, r.rater, r.rationale, r.language, r.checklist,
                 ],
             )
             .map_err(sql_err)?;
@@ -645,21 +645,39 @@ impl Store {
             .map_err(sql_err)
     }
 
-    /// Replace the verdict, keeping the old one in `revisions`.
+    /// Replace the verdict (user correction), keeping the old one in
+    /// `revisions`. The checklist is left as the orchestrator wrote it.
     pub fn revise(&mut self, reference: &str, verdict: Verdict, rationale: Option<&str>, rater: &str) -> Result<Rating, String> {
         let old = self.resolve(reference)?.ok_or_else(|| format!("no rating matches `{reference}`"))?;
+        let update = Update {
+            verdict,
+            rater: rater.to_string(),
+            rationale: rationale.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
+            checklist: old.checklist.clone(),
+            difficulty_post: old.difficulty_post.clone(),
+        };
+        self.apply_update(&old, update)
+    }
+
+    /// Replace verdict, rater, rationale, checklist and difficulty of an
+    /// existing row (a re-review), keeping the old values in `revisions`.
+    pub fn apply_update(&mut self, old: &Rating, u: Update) -> Result<Rating, String> {
         let now = crate::util::time::now_iso8601();
-        let rationale = rationale.map(str::trim).filter(|s| !s.is_empty());
         let tx = self.conn.transaction().map_err(sql_err)?;
         tx.execute(
-            "INSERT INTO revisions (rating_id, revised_at, old_verdict, old_rater, old_rationale, new_verdict, new_rater, new_rationale)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
-            params![old.id, now, old.verdict, old.rater, old.rationale, verdict.as_str(), rater, rationale],
+            "INSERT INTO revisions (rating_id, revised_at, old_verdict, old_rater, old_rationale, new_verdict, new_rater,
+                new_rationale, old_checklist, new_checklist)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            params![
+                old.id, now, old.verdict, old.rater, old.rationale, u.verdict.as_str(), u.rater, u.rationale,
+                old.checklist, u.checklist,
+            ],
         )
         .map_err(sql_err)?;
         tx.execute(
-            "UPDATE ratings SET verdict = ?1, rater = ?2, rationale = ?3, updated_at = ?4, revised_count = revised_count + 1 WHERE id = ?5",
-            params![verdict.as_str(), rater, rationale, now, old.id],
+            "UPDATE ratings SET verdict = ?1, rater = ?2, rationale = ?3, updated_at = ?4, checklist = ?5,
+                difficulty_post = ?6, revised_count = revised_count + 1 WHERE id = ?7",
+            params![u.verdict.as_str(), u.rater, u.rationale, now, u.checklist, u.difficulty_post, old.id],
         )
         .map_err(sql_err)?;
         tx.commit().map_err(sql_err)?;
@@ -671,7 +689,8 @@ impl Store {
         let mut st = self
             .conn
             .prepare(
-                "SELECT rating_id, revised_at, old_verdict, old_rater, old_rationale, new_verdict, new_rater, new_rationale
+                "SELECT rating_id, revised_at, old_verdict, old_rater, old_rationale, new_verdict, new_rater, new_rationale,
+                    old_checklist, new_checklist
                  FROM revisions WHERE rating_id = ?1 ORDER BY id",
             )
             .map_err(sql_err)?;
@@ -686,6 +705,8 @@ impl Store {
                     new_verdict: r.get(5)?,
                     new_rater: r.get(6)?,
                     new_rationale: r.get(7)?,
+                    old_checklist: r.get(8)?,
+                    new_checklist: r.get(9)?,
                 })
             })
             .map_err(sql_err)?;
@@ -709,6 +730,80 @@ impl Store {
         rows.collect::<Result<Vec<_>, _>>().map_err(sql_err)
     }
 
+    /// Record a decision. Idempotent: a repeated decision id is ignored.
+    pub fn record_decision(&self, d: &DecisionRow) -> Result<(), String> {
+        self.conn
+            .execute(
+                "INSERT OR IGNORE INTO decisions (decision_id, created_at, session_id, agent_id, archive_dir,
+                    service_host, chosen_model, explore, needs_review, tier)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    d.decision_id,
+                    now_rfc3339(),
+                    d.session_id,
+                    d.agent_id,
+                    d.archive_dir,
+                    d.service_host,
+                    d.chosen_model,
+                    d.explore,
+                    d.needs_review,
+                    d.tier,
+                ],
+            )
+            .map_err(sql_err)?;
+        Ok(())
+    }
+
+    /// Record or update one attempt. Upserted on `(decision_id,
+    /// attempt_index)`, so a resumed run or `/agents continue` never
+    /// duplicates history; `None` fields keep whatever is stored.
+    pub fn record_attempt(&self, a: &AttemptRow) -> Result<(), String> {
+        self.conn
+            .execute(
+                "INSERT INTO decision_attempts (decision_id, attempt_index, model_used, escalated_from,
+                    failure_kind, latency_ms, end_state, verify_outcome, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 ON CONFLICT(decision_id, attempt_index) DO UPDATE SET
+                    model_used = excluded.model_used,
+                    escalated_from = COALESCE(excluded.escalated_from, decision_attempts.escalated_from),
+                    failure_kind = COALESCE(excluded.failure_kind, decision_attempts.failure_kind),
+                    latency_ms = COALESCE(excluded.latency_ms, decision_attempts.latency_ms),
+                    end_state = COALESCE(excluded.end_state, decision_attempts.end_state),
+                    verify_outcome = COALESCE(excluded.verify_outcome, decision_attempts.verify_outcome)",
+                params![
+                    a.decision_id,
+                    a.attempt_index,
+                    a.model_used,
+                    a.escalated_from,
+                    a.failure_kind,
+                    a.latency_ms,
+                    a.end_state,
+                    a.verify_outcome,
+                    now_rfc3339(),
+                ],
+            )
+            .map_err(sql_err)?;
+        Ok(())
+    }
+
+    /// Set the end state (and, when known, verify/worktree outcome and
+    /// latency) of an existing attempt. Returns false if no such attempt.
+    pub fn finish_attempt(
+        &self, decision_id: &str, attempt_index: i64, end_state: &str, verify_outcome: Option<&str>, latency_ms: Option<i64>,
+    ) -> Result<bool, String> {
+        let n = self
+            .conn
+            .execute(
+                "UPDATE decision_attempts SET end_state = ?3,
+                    verify_outcome = COALESCE(?4, verify_outcome),
+                    latency_ms = COALESCE(?5, latency_ms)
+                 WHERE decision_id = ?1 AND attempt_index = ?2",
+                params![decision_id, attempt_index, end_state, verify_outcome, latency_ms],
+            )
+            .map_err(sql_err)?;
+        Ok(n > 0)
+    }
+
     /// `rating.json` next to the agent's brief/report. Best effort.
     fn write_sidecar(&self, id: i64) {
         let Ok(Some(r)) = self.get(id) else { return };
@@ -717,7 +812,9 @@ impl Store {
             return;
         }
         let revisions = self.revisions(id).unwrap_or_default();
-        let body = serde_json::json!({ "rating": r, "revisions": revisions });
+        let checklist: serde_json::Value =
+            r.checklist.as_deref().and_then(|c| serde_json::from_str(c).ok()).unwrap_or(serde_json::Value::Null);
+        let body = serde_json::json!({ "rating": r, "checklist": checklist, "revisions": revisions });
         let path = dir.join("rating.json");
         let text = serde_json::to_string_pretty(&body).unwrap_or_default();
         if let Err(e) = std::fs::write(&path, text) {
@@ -732,317 +829,181 @@ impl Store {
     }
 }
 
-/// Store a rating in the default store. Errors are logged quietly.
-pub fn record(rating: Rating) -> Option<i64> {
-    match Store::open_default().and_then(|s| s.insert(&rating)) {
-        Ok(id) => Some(id),
-        Err(e) => {
-            crate::note!("nanopi: debug: feedback not stored: {e}");
-            None
-        }
-    }
-}
-
-/// `/feedback recent` / `nanopi feedback recent` table.
+/// `/feedback recent` table. Never shows the worker's model or account.
 pub fn format_recent(rows: &[Rating]) -> Vec<String> {
     if rows.is_empty() {
-        return vec!["no task feedback recorded yet".into()];
+        return vec!["no task ratings recorded yet".into()];
     }
     let mut out = vec![format!(
-        "{:>4}  {:<16}  {:<6}  {:<34}  {:<6}  {:>6}  {:<23}  {}",
-        "id", "time", "agent", "task", "diff", "dur", "verdict", "rater"
+        "{:>4}  {:<16}  {:<6}  {:<34}  {:<6}  {:>6}  {:<23}  {:<5}  {}",
+        "id", "time", "agent", "task", "diff", "dur", "verdict", "met", "rater"
     )];
     for r in rows {
         let time = r.created_at.get(..16).unwrap_or(&r.created_at).replace('T', " ");
         let dur = r.duration_secs.map(|d| format_duration(d.max(0) as u64)).unwrap_or_else(|| "-".into());
         let rev = if r.revised_count > 0 { format!(" (rev {})", r.revised_count) } else { String::new() };
+        let met = checklist_counts(r.checklist.as_deref()).map(|(m, t)| format!("{m}/{t}")).unwrap_or_else(|| "-".into());
+        // Legacy `reviewer:<account/model>` raters are shown without the model.
+        let rater = if r.rater.starts_with("reviewer:") { "reviewer" } else { r.rater.as_str() };
         out.push(format!(
-            "{:>4}  {:<16}  {:<6}  {:<34}  {:<6}  {:>6}  {:<23}  {}{rev}",
+            "{:>4}  {:<16}  {:<6}  {:<34}  {:<6}  {:>6}  {:<23}  {:<5}  {}{rev}",
             r.id,
             time,
             r.agent_id,
             clip_chars(&r.task_description, 33),
-            r.difficulty_prior.as_deref().unwrap_or("-"),
+            r.difficulty_post.as_deref().or(r.difficulty_prior.as_deref()).unwrap_or("-"),
             dur,
             r.verdict,
-            r.rater,
+            met,
+            rater,
         ));
     }
     out
 }
 
 // ─────────────────────────────────────────────────────────────────────
-// Automatic review
+// Orchestrator review (`review_agent`)
 // ─────────────────────────────────────────────────────────────────────
 
-pub const REVIEWER_SYSTEM: &str = "You review the work of a coding agent that was given a delegated task. \
-You get the task brief, the agent's final report, the git diff of its changes (possibly truncated) and how \
-it ended. You cannot run commands or read files: judge only from this evidence. Claims in the report that the \
-diff does not support count for little. Reply with ONE JSON object and nothing else:\n\
-{\"verdict\": \"solved\" | \"solved_with_regressions\" | \"not_solved\" | \"unsure\", \
-\"difficulty\": \"easy\" | \"medium\" | \"hard\", \"rationale\": \"<one to three sentences>\"}\n\
-\"solved_with_regressions\": the task was done but the change visibly breaks or removes something else. \
-\"unsure\": the evidence is not enough to tell. \"difficulty\" is how hard the task itself was.";
+/// End states that rule out `solved` (the worker did not finish its run).
+const UNFINISHED_STATES: &[&str] = &["failed", "interrupted", "limit_reached", "stopped"];
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A validated `review_agent` call.
+#[derive(Debug, Clone, PartialEq)]
 pub struct Review {
+    pub checklist: Vec<ChecklistItem>,
     pub verdict: Verdict,
-    pub difficulty: Option<Difficulty>,
     pub rationale: String,
+    pub difficulty_actual: Option<Difficulty>,
 }
 
-/// Tolerates prose or a code fence around the JSON.
-pub fn parse_review(text: &str) -> Result<Review, String> {
-    let (Some(s), Some(e)) = (text.find('{'), text.rfind('}')) else {
-        return Err("reviewer reply has no JSON".into());
-    };
-    if e < s {
-        return Err("reviewer reply has no JSON".into());
-    }
-    let v: serde_json::Value =
-        serde_json::from_str(&text[s..=e]).map_err(|err| format!("reviewer reply is not valid JSON: {err}"))?;
-    let verdict = v["verdict"]
-        .as_str()
-        .and_then(Verdict::parse)
-        .ok_or_else(|| format!("reviewer reply has no valid verdict: {}", v["verdict"]))?;
-    Ok(Review {
-        verdict,
-        difficulty: v["difficulty"].as_str().and_then(Difficulty::parse),
-        rationale: v["rationale"].as_str().or(v["reason"].as_str()).unwrap_or("").trim().to_string(),
-    })
-}
-
-fn clip_bytes(s: &str, cap: usize) -> String {
-    if s.len() <= cap {
-        return s.to_string();
-    }
-    let mut end = cap;
-    while !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}\n[… truncated, {} bytes total …]", &s[..end], s.len())
-}
-
-fn git(cwd: &Path, args: &[&str]) -> Option<String> {
-    let out = std::process::Command::new("git")
-        .arg("-C")
-        .arg(cwd)
-        .args(args)
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
-}
-
-/// Paths listed under `## Files changed` in a report.
-fn report_files(report: &str) -> Vec<String> {
-    let Some((_, rest)) = report.split_once("## Files changed") else { return Vec::new() };
-    let section = rest.split("\n## ").next().unwrap_or("");
-    section
-        .lines()
-        .filter_map(|l| l.trim().strip_prefix("- "))
-        .filter_map(|l| {
-            let p = l.split([' ', '—', ':']).next()?.trim_matches(['`', '*']);
-            (!p.is_empty() && p != "(none)").then(|| p.to_string())
-        })
-        .collect()
-}
-
-/// The agent's changes, capped at [`DIFF_CAP`]:
-/// - a kept worktree branch: `git diff <merge-base>..<branch>`;
-/// - a merged worktree: the agent's commit (`nanopi agent <id>`) since it started;
-/// - unisolated: `git diff HEAD` limited to the files its report lists.
-pub fn agent_diff(facts: &AgentFacts, repo: &Path) -> String {
-    let id = facts.agent_id.as_str();
-    let diff = (|| {
-        if let Some(branch) = facts.branch.as_deref() {
-            let root = facts
-                .worktree
-                .as_deref()
-                .and_then(|w| crate::worktree::from_front_matter(w, branch).ok())
-                .map(|w| w.repo_root)
-                .unwrap_or_else(|| repo.to_path_buf());
-            if git(&root, &["rev-parse", "--verify", "--quiet", branch]).is_some() {
-                let base = git(&root, &["merge-base", "HEAD", branch])?;
-                return git(&root, &["diff", &format!("{}..{branch}", base.trim())]);
-            }
-            let since = facts.started.clone().unwrap_or_else(|| "1 day ago".into());
-            let grep = format!("^nanopi agent {id}$");
-            let sha = git(&root, &["log", "--all", &format!("--since={since}"), "--grep", &grep, "-n1", "--format=%H"])?;
-            let sha = sha.trim();
-            if sha.is_empty() {
-                return None;
-            }
-            return git(&root, &["show", "--format=%H %s", sha]);
+impl Review {
+    /// Check the review on its own and against how the agent ended.
+    /// Messages are written for the model to fix its call and retry.
+    pub fn validate(&self, facts: &AgentFacts) -> Result<(), String> {
+        if self.checklist.is_empty() {
+            return Err("`checklist` is empty: list each requirement of the dispatched task (from its brief) \
+                with status met | partial | unmet | unverified and the evidence you checked"
+                .into());
         }
-        let report = read_capped(&facts.archive_dir.join("report.md"), REPORT_CAP * 4).unwrap_or_default();
-        let files = report_files(&report);
-        if files.is_empty() {
-            return None;
-        }
-        let mut args = vec!["diff", "HEAD", "--"];
-        args.extend(files.iter().map(String::as_str));
-        git(repo, &args)
-    })();
-    match diff {
-        Some(d) if !d.trim().is_empty() => clip_bytes(&d, DIFF_CAP),
-        _ => "(no diff available)".into(),
-    }
-}
-
-pub fn review_request(facts: &AgentFacts, repo: &Path) -> String {
-    let brief = read_capped(&facts.archive_dir.join("brief.md"), BRIEF_CAP * 4).unwrap_or_default();
-    let report = read_capped(&facts.archive_dir.join("report.md"), REPORT_CAP * 4).unwrap_or_default();
-    let task = brief_task(&brief);
-    format!(
-        "<brief>\n{}\n</brief>\n\n<report>\n{}\n</report>\n\n<diff>\n{}\n</diff>\n\n<outcome>\nend_state: {}\nworktree_outcome: {}\nturns: {}\n</outcome>",
-        clip_bytes(&task, BRIEF_CAP),
-        clip_bytes(&report, REPORT_CAP),
-        agent_diff(facts, repo),
-        facts.end_state.as_deref().unwrap_or("unknown"),
-        facts.worktree_outcome.as_deref().unwrap_or("not isolated"),
-        facts.turns.map(|t| t.to_string()).unwrap_or_else(|| "unknown".into()),
-    )
-}
-
-/// One tool-less request; the error string is for logs only.
-pub async fn review(
-    provider: &dyn crate::agent::loop_::Provider,
-    facts: &AgentFacts,
-    repo: &Path,
-) -> Result<Review, String> {
-    use crate::agent::context::{ContentBlock, Context, ContextMessage};
-    use crate::event::AgentEvent;
-    let ctx = Context {
-        system: Some(REVIEWER_SYSTEM.into()),
-        messages: vec![ContextMessage::User { content: vec![ContentBlock::Text { text: review_request(facts, repo) }] }],
-        tools: vec![],
-        thinking: None,
-    };
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<AgentEvent>(64);
-    let collect = tokio::spawn(async move {
-        let mut text = String::new();
-        while let Some(ev) = rx.recv().await {
-            if let AgentEvent::TextDelta { text: t, .. } = ev {
-                text.push_str(&t);
+        for (i, item) in self.checklist.iter().enumerate() {
+            if item.requirement.trim().is_empty() {
+                return Err(format!("checklist item {} has no `requirement`", i + 1));
+            }
+            if item.evidence.trim().is_empty() {
+                return Err(format!(
+                    "checklist item {} (\"{}\") has no `evidence`: say what you read, inspected or ran to judge it \
+                     (for an item you could not check, use status `unverified` and say why)",
+                    i + 1,
+                    clip_chars(&item.requirement, 60)
+                ));
             }
         }
-        text
-    });
-    let streamed = provider.stream_turn(&ctx, tx).await;
-    let text = collect.await.map_err(|e| format!("reviewer task failed: {e}"))?;
-    streamed.map_err(|e| format!("review failed: {e}"))?;
-    parse_review(&text)
+        if self.rationale.trim().is_empty() {
+            return Err("`rationale` is empty: give one to three sentences explaining the verdict".into());
+        }
+        if self.verdict == Verdict::Solved {
+            if let Some(item) = self.checklist.iter().find(|i| i.status == ItemStatus::Unmet) {
+                return Err(format!(
+                    "verdict `solved` contradicts the unmet item \"{}\": use `not_solved` or \
+                     `solved_with_regressions`, or correct the item's status",
+                    clip_chars(&item.requirement, 60)
+                ));
+            }
+            if let Some(state) = facts.end_state.as_deref().filter(|s| UNFINISHED_STATES.contains(s)) {
+                return Err(format!(
+                    "agent {} ended `{state}`, so it cannot be rated `solved`: use `not_solved`, \
+                     `solved_with_regressions` or `unsure`",
+                    facts.agent_id
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
-/// Pick the reviewer: `reviewer` from config if set; else a Frontier model
-/// from the routing roster, preferring one other than the worker's; else
-/// the orchestrator's own endpoint. Returns the endpoint and whether it is
-/// a frontier model (for `budget.max_frontier_parallel`).
-pub fn pick_reviewer(
-    cfg: &FeedbackSettings,
-    worker: &AgentFacts,
-) -> Result<(crate::account::ResolvedEndpoint, bool), String> {
-    let parent = crate::tool::agent::parent_endpoint();
-    if let Some(spec) = cfg.reviewer.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let home = crate::paths::nanopi_home().ok_or("cannot resolve NANOPI_HOME")?;
-        let store = crate::account::AccountStore::load_in(&home)?;
-        let (account, model) = spec.split_once('/').ok_or_else(|| format!("reviewer `{spec}` is not account/model"))?;
-        let r = crate::discovery::model_ref(account, model).ok_or_else(|| format!("invalid reviewer `{spec}`"))?;
-        let default = parent.as_ref().map(|p| p.account_id.clone()).unwrap_or_default();
-        let ep = store.resolve_model(&r, &default, |k| std::env::var(k).ok())?;
-        let frontier = crate::models::is_frontier(&ep.model);
-        return Ok((ep, frontier));
-    }
-    let parent = parent.ok_or("no endpoint to review with")?;
-    if let Some(routing) = crate::tool::agent::worker_routing() {
-        let is_frontier = |m: &crate::worker_routing::WorkerModel| {
-            m.tags.tier == Some(crate::models::Tier::Frontier) || crate::models::is_frontier(&m.model)
+/// What [`record_review`] did.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Recorded {
+    Inserted(Rating),
+    Revised(Rating),
+}
+
+/// Store an orchestrator review for `facts`: a new row, or — when the
+/// agent was rated before — a revision of that row (history kept).
+pub fn record_review(store: &mut Store, facts: &AgentFacts, review: &Review, session_id: Option<String>) -> Result<Recorded, String> {
+    review.validate(facts)?;
+    let checklist = serde_json::to_string(&review.checklist).map_err(|e| e.to_string())?;
+    let difficulty_post = review.difficulty_actual.map(|d| d.as_str().to_string());
+    if let Some(old) = store.for_archive(&facts.archive_dir)? {
+        let update = Update {
+            verdict: review.verdict,
+            rater: RATER_ORCHESTRATOR.into(),
+            rationale: Some(review.rationale.trim().to_string()),
+            checklist: Some(checklist),
+            difficulty_post,
         };
-        let worker_id = worker.model_label();
-        let mut candidates: Vec<_> = routing.models.iter().filter(|m| is_frontier(m)).collect();
-        // Different model than the worker first.
-        candidates.sort_by_key(|m| Some(&m.id) == worker_id.as_ref() || Some(&m.model) == worker.model.as_ref());
-        for m in candidates {
-            if let Ok(ep) = routing.endpoint(&parent, m, |k| std::env::var(k).ok()) {
-                return Ok((ep, true));
+        return store.apply_update(&old, update).map(Recorded::Revised);
+    }
+    let mut row = Rating::new(facts, review.verdict, RATER_ORCHESTRATOR);
+    row.session_id = session_id;
+    row.rationale = Some(review.rationale.trim().to_string());
+    row.checklist = Some(checklist);
+    row.difficulty_post = difficulty_post;
+    let id = store.insert(&row)?;
+    store.get(id)?.map(Recorded::Inserted).ok_or_else(|| "rating vanished".into())
+}
+
+/// Queue one decision write. Best effort and off the dispatch path: jobs run
+/// in submission order on one background thread, each with a short busy
+/// timeout. Failures are silent unless `NANOPI_DEBUG` is set, and never surface
+/// to callers.
+/// Test builds run the job inline, and only when a temp `$NANOPI_HOME` is set,
+/// so unit tests never touch the real ratings database.
+pub fn submit_write(job: impl FnOnce(&Store) -> Result<(), String> + Send + 'static) {
+    fn run(job: impl FnOnce(&Store) -> Result<(), String>) {
+        let Some(path) = db_path() else { return };
+        let result = Store::open_with_timeout(&path, EVENT_BUSY_TIMEOUT).and_then(|s| job(&s));
+        if let Err(e) = result {
+            // Opt-in only: a failed record must never print during normal use.
+            if std::env::var_os("NANOPI_DEBUG").is_some() {
+                crate::note!("nanopi: debug: decision record skipped: {e}");
             }
         }
     }
-    let frontier = crate::models::is_frontier(&parent.model);
-    Ok((parent, frontier))
-}
-
-pub fn build_provider(ep: &crate::account::ResolvedEndpoint) -> Box<dyn crate::agent::loop_::Provider> {
-    let vendor = crate::vendor::pick_vendor(ep.provider.as_deref(), Some(&ep.base_url), &ep.model);
-    crate::provider::build(
-        crate::provider::ApiKind::from_config_opt(ep.api_kind.as_deref()),
-        &ep.base_url,
-        &ep.api_key,
-        &ep.model,
-        Some(vendor),
-        ep.inline_think_tags,
-    )
-}
-
-/// Review one agent and store the result. Never panics; failures are
-/// logged quietly and store nothing. Returns the stored row id.
-pub async fn review_and_record(
-    facts: AgentFacts,
-    cfg: FeedbackSettings,
-    session_id: Option<String>,
-    repo: PathBuf,
-) -> Option<i64> {
-    // Someone (the user, an earlier review) already rated it.
-    if let Ok(Some(_)) = Store::open_default().and_then(|s| s.for_archive(&facts.archive_dir)) {
-        return None;
-    }
-    let (ep, frontier) = match pick_reviewer(&cfg, &facts) {
-        Ok(x) => x,
-        Err(e) => {
-            crate::note!("nanopi: debug: feedback review skipped for {}: {e}", facts.agent_id);
-            return None;
+    if cfg!(test) {
+        if crate::paths::base_override().is_some() {
+            run(job);
         }
-    };
-    let limit = crate::tool::agent::frontier_parallel_limit().filter(|_| frontier);
-    let _permits = match (limit, crate::agent_registry::global()) {
-        (Some(n), Some(reg)) => Some(reg.acquire_frontier(n).await),
-        _ => None,
-    };
-    let provider = build_provider(&ep);
-    let rater = format!("reviewer:{}", crate::worker_routing::model_label(&ep.account_id, &ep.model));
-    match review(provider.as_ref(), &facts, &repo).await {
-        Ok(rv) => {
-            let mut row = Rating::new(&facts, rv.verdict, &rater);
-            row.session_id = session_id;
-            row.difficulty_post = rv.difficulty.map(|d| d.as_str().to_string());
-            row.rationale = (!rv.rationale.is_empty()).then_some(rv.rationale);
-            // A user verdict may have landed while the review ran.
-            if let Ok(Some(_)) = Store::open_default().and_then(|s| s.for_archive(&facts.archive_dir)) {
-                return None;
+        return;
+    }
+    type Job = Box<dyn FnOnce() + Send>;
+    static WRITER: std::sync::OnceLock<Option<std::sync::Mutex<std::sync::mpsc::Sender<Job>>>> = std::sync::OnceLock::new();
+    let writer = WRITER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<Job>();
+        std::thread::Builder::new()
+            .name("decision-writer".into())
+            .spawn(move || for j in rx { j() })
+            .ok()
+            .map(|_| std::sync::Mutex::new(tx))
+    });
+    let job: Job = Box::new(move || run(job));
+    match writer {
+        Some(tx) => {
+            if let Ok(tx) = tx.lock() {
+                let _ = tx.send(job);
             }
-            record(row)
         }
-        Err(e) => {
-            crate::note!("nanopi: debug: feedback review of {} failed: {e}", facts.agent_id);
-            None
-        }
+        None => job(),
     }
 }
 
-/// Every terminal agent of this run that qualifies for a review and has
-/// no rating yet (print mode / non-TUI).
-pub fn unrated_finished(reg: &crate::agent_registry::AgentRegistry, cfg: &FeedbackSettings) -> Vec<AgentFacts> {
-    let store = Store::open_default().ok();
-    reg.snapshot()
-        .into_iter()
-        .filter(|e| e.state.is_terminal())
-        .filter_map(|e| AgentFacts::from_dir(&e.dir))
-        .filter(|f| cfg.eligible(f))
-        .filter(|f| store.as_ref().is_none_or(|s| matches!(s.for_archive(&f.archive_dir), Ok(None))))
-        .collect()
+fn now_rfc3339() -> String {
+    chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false)
 }
+
+pub const RATER_ORCHESTRATOR: &str = "orchestrator";
+pub const RATER_USER: &str = "user";
 
 #[cfg(test)]
 mod tests {
@@ -1125,60 +1086,6 @@ mod tests {
     }
 
     #[test]
-    fn language_detection() {
-        assert_eq!(detect_lang("修一下这个 bug"), Lang::Zh);
-        assert_eq!(detect_lang("fix the bug please"), Lang::En);
-        assert_eq!(detect_lang(""), Lang::En);
-        assert_eq!(detect_lang("好"), Lang::Zh);
-    }
-
-    #[test]
-    fn question_text_exact_and_never_names_model() {
-        let f = facts(Path::new("/x"));
-        let zh = question_text(&f, Lang::Zh);
-        assert_eq!(zh, "「fix the login bug」已完成 · 难度：中 · 用时 10m (35 轮) · 你对这个任务的完成情况满意吗？");
-        let en = question_text(&f, Lang::En);
-        assert_eq!(en, "\"fix the login bug\" finished · difficulty: medium · took 10m (35 turns) · Are you satisfied with how this task was done?");
-        for q in [zh, en] {
-            assert!(!q.contains("secret-model-9") && !q.contains("acme"));
-        }
-        let labels: Vec<_> = question_options(Lang::Zh).into_iter().map(|(_, l)| l).collect();
-        assert_eq!(labels, ["很好地解决了问题", "解决了问题，但引入了新问题", "没有解决问题", "不好评价"]);
-        let labels: Vec<_> = question_options(Lang::En).into_iter().map(|(_, l)| l).collect();
-        assert_eq!(labels, ["Solved it well", "Solved it, but introduced new problems", "Did not solve it", "Hard to say"]);
-        let bare = AgentFacts { difficulty_prior: None, turns: None, ..f };
-        assert_eq!(question_text(&bare, Lang::En), "\"fix the login bug\" finished · took 10m · Are you satisfied with how this task was done?");
-    }
-
-    #[test]
-    fn min_duration_and_mode_gate() {
-        let f = facts(Path::new("/x"));
-        let mut cfg = FeedbackSettings::default();
-        assert_eq!(cfg.mode(), Mode::Ask);
-        assert_eq!(cfg.min_duration_secs(), 120);
-        assert!(cfg.eligible(&f));
-        assert!(!cfg.eligible(&AgentFacts { duration_secs: Some(119), ..f.clone() }));
-        assert!(!cfg.eligible(&AgentFacts { duration_secs: None, ..f.clone() }));
-        cfg.min_duration_secs = Some(900);
-        assert!(!cfg.eligible(&f));
-        cfg.min_duration_secs = Some(0);
-        cfg.mode = Some(Mode::Off);
-        assert!(!cfg.eligible(&f));
-    }
-
-    #[test]
-    fn review_parsing() {
-        let r = parse_review("```json\n{\"verdict\":\"solved_with_regressions\",\"difficulty\":\"hard\",\"rationale\":\"broke X\"}\n```").unwrap();
-        assert_eq!(r.verdict, Verdict::SolvedWithRegressions);
-        assert_eq!(r.difficulty, Some(Difficulty::Hard));
-        assert_eq!(r.rationale, "broke X");
-        assert_eq!(parse_review("{\"verdict\":\"not solved\"}").unwrap().verdict, Verdict::NotSolved);
-        assert!(parse_review("{\"verdict\":\"meh\"}").is_err());
-        assert!(parse_review("no json").is_err());
-        assert_eq!(Verdict::parse("Unsure"), Some(Verdict::Unsure));
-    }
-
-    #[test]
     fn facts_from_archive_dir() {
         let d = tempfile::tempdir().unwrap();
         std::fs::write(
@@ -1202,10 +1109,282 @@ mod tests {
         assert_eq!(AgentFacts::from_dir(d.path()).unwrap().duration_secs, Some(906));
     }
 
+    /// A store created by the v1 schema (as shipped in 34f9b49) with a
+    /// rating and a revision migrates to v2 in place: old rows still
+    /// read, gain a NULL checklist, and new reviews can be recorded.
     #[test]
-    fn report_files_section() {
-        let r = "# Report\n\n## Files changed\n\n- src/a.rs — added x\n- `src/b.rs`: y\n\n## Open issues\n\n- z\n";
-        assert_eq!(report_files(r), vec!["src/a.rs", "src/b.rs"]);
-        assert!(report_files("## Files changed\n\n(none)\n").is_empty());
+    fn migrates_v1_store() {
+        let _home = crate::TempNanopiHome::new();
+        let path = db_path().unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(
+                "CREATE TABLE ratings (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+                    session_id TEXT, agent_id TEXT NOT NULL, archive_dir TEXT NOT NULL, task_description TEXT NOT NULL,
+                    brief_sha256 TEXT, account TEXT, model TEXT, route_source TEXT, route_reason TEXT,
+                    difficulty_prior TEXT CHECK (difficulty_prior IN ('easy','medium','hard')),
+                    difficulty_post TEXT CHECK (difficulty_post IN ('easy','medium','hard')),
+                    duration_secs INTEGER, turns INTEGER, tokens INTEGER, end_state TEXT, worktree_outcome TEXT,
+                    verdict TEXT NOT NULL CHECK (verdict IN ('solved','solved_with_regressions','not_solved','unsure')),
+                    rater TEXT NOT NULL, rationale TEXT, language TEXT, revised_count INTEGER NOT NULL DEFAULT 0);
+                 CREATE INDEX ratings_agent ON ratings(agent_id);
+                 CREATE INDEX ratings_archive ON ratings(archive_dir);
+                 CREATE TABLE revisions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, rating_id INTEGER NOT NULL REFERENCES ratings(id),
+                    revised_at TEXT NOT NULL, old_verdict TEXT NOT NULL, old_rater TEXT NOT NULL, old_rationale TEXT,
+                    new_verdict TEXT NOT NULL, new_rater TEXT NOT NULL, new_rationale TEXT);
+                 INSERT INTO ratings (created_at, updated_at, agent_id, archive_dir, task_description, verdict, rater,
+                    revised_count, duration_secs)
+                    VALUES ('2026-12-05T10:00:00+08:00','2026-12-05T10:00:00+08:00','a1','/old/a1','old task','solved',
+                    'user',1,300);
+                 INSERT INTO revisions (rating_id, revised_at, old_verdict, old_rater, new_verdict, new_rater)
+                    VALUES (1,'2026-12-05T10:01:00+08:00','unsure','reviewer:x/y','solved','user');
+                 PRAGMA user_version = 1;",
+            )
+            .unwrap();
+        }
+        let mut s = Store::open_default().unwrap();
+        let v: i64 = s.conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(v, 3);
+        let old = s.get(1).unwrap().unwrap();
+        assert_eq!((old.agent_id.as_str(), old.verdict.as_str(), old.checklist.as_deref()), ("a1", "solved", None));
+        let hist = s.revisions(1).unwrap();
+        assert_eq!(hist.len(), 1);
+        assert_eq!(hist[0].old_checklist, None);
+        assert!(format_recent(&s.recent(5).unwrap()).iter().any(|l| l.contains("old task")));
+        // Old rows can still be revised; new reviews land alongside.
+        s.revise("a1", Verdict::NotSolved, Some("regressed later"), RATER_USER).unwrap();
+        let archive = tempfile::tempdir().unwrap();
+        let review = Review {
+            checklist: vec![item("x", ItemStatus::Met)],
+            verdict: Verdict::Solved,
+            rationale: "ok".into(),
+            difficulty_actual: None,
+        };
+        assert!(matches!(record_review(&mut s, &facts(archive.path()), &review, None).unwrap(), Recorded::Inserted(_)));
+        drop(s);
+        // Idempotent on reopen.
+        let s = Store::open_default().unwrap();
+        assert_eq!(s.all().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn newer_schema_is_refused() {
+        let _home = crate::TempNanopiHome::new();
+        let path = db_path().unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        Connection::open(&path).unwrap().execute_batch("PRAGMA user_version = 99").unwrap();
+        assert!(Store::open_default().err().unwrap().contains("newer"));
+    }
+
+    fn item(req: &str, status: ItemStatus) -> ChecklistItem {
+        ChecklistItem { requirement: req.into(), status, evidence: format!("checked {req}") }
+    }
+
+    fn review(verdict: Verdict, items: Vec<ChecklistItem>) -> Review {
+        Review { checklist: items, verdict, rationale: "because".into(), difficulty_actual: Some(Difficulty::Hard) }
+    }
+
+    #[test]
+    fn review_validation() {
+        let f = AgentFacts { end_state: Some("done".into()), ..facts(Path::new("/x")) };
+        assert!(review(Verdict::Solved, vec![item("a", ItemStatus::Met), item("b", ItemStatus::Unverified)]).validate(&f).is_ok());
+        let e = review(Verdict::Solved, vec![]).validate(&f).unwrap_err();
+        assert!(e.contains("`checklist` is empty"), "{e}");
+        let e = review(Verdict::Solved, vec![item("a", ItemStatus::Met), item("tests pass", ItemStatus::Unmet)])
+            .validate(&f)
+            .unwrap_err();
+        assert!(e.contains("contradicts the unmet item") && e.contains("tests pass"), "{e}");
+        assert!(review(Verdict::NotSolved, vec![item("a", ItemStatus::Unmet)]).validate(&f).is_ok());
+        let mut no_ev = review(Verdict::NotSolved, vec![item("a", ItemStatus::Met)]);
+        no_ev.checklist[0].evidence = "  ".into();
+        assert!(no_ev.validate(&f).unwrap_err().contains("has no `evidence`"));
+        let mut no_rat = review(Verdict::NotSolved, vec![item("a", ItemStatus::Met)]);
+        no_rat.rationale = String::new();
+        assert!(no_rat.validate(&f).unwrap_err().contains("`rationale` is empty"));
+        for state in ["failed", "interrupted", "limit_reached", "stopped"] {
+            let f = AgentFacts { end_state: Some(state.into()), ..f.clone() };
+            let e = review(Verdict::Solved, vec![item("a", ItemStatus::Met)]).validate(&f).unwrap_err();
+            assert!(e.contains("cannot be rated `solved`") && e.contains(state), "{e}");
+            assert!(review(Verdict::NotSolved, vec![item("a", ItemStatus::Met)]).validate(&f).is_ok());
+        }
+    }
+
+    #[test]
+    fn re_review_revises_with_history() {
+        let _home = crate::TempNanopiHome::new();
+        let archive = tempfile::tempdir().unwrap();
+        let mut s = Store::open_default().unwrap();
+        let f = AgentFacts { end_state: Some("done".into()), ..facts(archive.path()) };
+        let first = review(Verdict::NotSolved, vec![item("a", ItemStatus::Met), item("b", ItemStatus::Unmet)]);
+        let Recorded::Inserted(r) = record_review(&mut s, &f, &first, Some("sess".into())).unwrap() else { panic!() };
+        assert_eq!(r.rater, "orchestrator");
+        assert_eq!(r.difficulty_post.as_deref(), Some("hard"));
+        assert_eq!(checklist_counts(r.checklist.as_deref()), Some((1, 2)));
+        let second = review(Verdict::Solved, vec![item("a", ItemStatus::Met), item("b", ItemStatus::Met)]);
+        let Recorded::Revised(r2) = record_review(&mut s, &f, &second, None).unwrap() else { panic!() };
+        assert_eq!(r2.id, r.id);
+        assert_eq!((r2.verdict.as_str(), r2.revised_count), ("solved", 1));
+        assert_eq!(s.all().unwrap().len(), 1, "a re-review must not duplicate");
+        let hist = s.revisions(r.id).unwrap();
+        assert_eq!(hist.len(), 1);
+        assert_eq!(hist[0].old_verdict, "not_solved");
+        assert_eq!(checklist_counts(hist[0].old_checklist.as_deref()), Some((1, 2)));
+        assert_eq!(checklist_counts(hist[0].new_checklist.as_deref()), Some((2, 2)));
+        // A user correction keeps the checklist and becomes rater `user`.
+        let r3 = s.revise(&r.id.to_string(), Verdict::SolvedWithRegressions, Some("broke X later"), RATER_USER).unwrap();
+        assert_eq!(r3.rater, "user");
+        assert_eq!(checklist_counts(r3.checklist.as_deref()), Some((2, 2)));
+        let side: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(archive.path().join("rating.json")).unwrap()).unwrap();
+        assert_eq!(side["rating"]["verdict"], "solved_with_regressions");
+        assert_eq!(side["checklist"][1]["status"], "met");
+        assert_eq!(side["revisions"].as_array().unwrap().len(), 2);
+        // Invalid reviews store nothing.
+        let bad = review(Verdict::Solved, vec![item("a", ItemStatus::Unmet)]);
+        assert!(record_review(&mut s, &f, &bad, None).is_err());
+        assert_eq!(s.revisions(r.id).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn recent_table_shows_counts_and_never_the_model() {
+        let rows = vec![
+            Rating { checklist: Some(serde_json::to_string(&[item("a", ItemStatus::Met), item("b", ItemStatus::Partial)]).unwrap()), ..Rating::new(&facts(Path::new("/x")), Verdict::Unsure, RATER_ORCHESTRATOR) },
+            Rating::new(&facts(Path::new("/y")), Verdict::Solved, "reviewer:acme/secret-model-9"),
+        ];
+        let out = format_recent(&rows).join("\n");
+        assert!(out.contains("1/2") && out.contains("orchestrator") && out.contains("reviewer"), "{out}");
+        assert!(!out.contains("secret-model-9") && !out.contains("acme"), "{out}");
+    }
+
+    fn decision_row(id: &str, archive: &str) -> DecisionRow {
+        DecisionRow {
+            decision_id: id.into(),
+            session_id: Some("sess-1".into()),
+            agent_id: Some("a9".into()),
+            archive_dir: Some(archive.into()),
+            service_host: service_host("http://10.0.0.5:8765/v1/systemone").as_deref().map(str::to_owned),
+            chosen_model: Some("office/anthropic/claude-haiku-5-5".into()),
+            explore: true,
+            needs_review: false,
+            tier: Some("cheap".into()),
+        }
+    }
+
+    fn attempt(id: &str, n: i64, model: &str) -> AttemptRow {
+        AttemptRow { decision_id: id.into(), attempt_index: n, model_used: model.into(), ..Default::default() }
+    }
+
+    #[test]
+    fn service_host_keeps_only_host_and_port() {
+        assert_eq!(service_host("http://10.0.0.5:8765/v1").as_deref(), Some("10.0.0.5:8765"));
+        assert_eq!(service_host("https://user:pw@sys.example.org/x?k=v#f").as_deref(), Some("sys.example.org"));
+        assert_eq!(service_host("not a url"), None);
+    }
+
+    /// A v2 store (with a rating) is migrated to v3: the old row keeps
+    /// every column and the new tables exist and are empty.
+    #[test]
+    fn migrates_v2_store_to_decisions_without_touching_ratings() {
+        let _home = crate::TempNanopiHome::new();
+        let path = db_path().unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        {
+            let mut s = Store::open(&path).unwrap();
+            let archive = tempfile::tempdir().unwrap();
+            record_review(&mut s, &facts(archive.path()), &Review {
+                checklist: vec![item("x", ItemStatus::Met)], verdict: Verdict::Solved,
+                rationale: "ok".into(), difficulty_actual: None,
+            }, None).unwrap();
+        }
+        // Simulate a genuine v2 file: drop the v3 tables and rewind the version.
+        Connection::open(&path).unwrap()
+            .execute_batch("DROP TABLE decision_attempts; DROP TABLE decisions; PRAGMA user_version = 2;").unwrap();
+        let s = Store::open_default().unwrap();
+        let v: i64 = s.conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(v, 3);
+        let kept = s.all().unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!((kept[0].verdict.as_str(), kept[0].agent_id.as_str()), ("solved", "a3"));
+        let n: i64 = s.conn.query_row("SELECT COUNT(*) FROM decision_attempts", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 0);
+    }
+
+    #[test]
+    fn record_attempt_and_finish_are_idempotent_on_resume() {
+        let _home = crate::TempNanopiHome::new();
+        let s = Store::open_default().unwrap();
+        s.record_decision(&decision_row("dec-1", "/runs/a9")).unwrap();
+        // Same decision again (resume / continue): ignored, not duplicated.
+        s.record_decision(&decision_row("dec-1", "/runs/a9")).unwrap();
+        s.record_attempt(&attempt("dec-1", 1, "office/anthropic/claude-haiku-5-5")).unwrap();
+        // Resumed run records attempt 1 again, plus the failover to attempt 2.
+        s.record_attempt(&attempt("dec-1", 1, "office/anthropic/claude-haiku-5-5")).unwrap();
+        s.record_attempt(&AttemptRow { escalated_from: Some("office/x".into()), ..attempt("dec-1", 2, "office/y") }).unwrap();
+        assert!(s.finish_attempt("dec-1", 2, "done", Some("merged"), Some(4200)).unwrap());
+        // A later finish without verify info must not erase what is stored.
+        assert!(s.finish_attempt("dec-1", 2, "done", None, None).unwrap());
+        assert!(!s.finish_attempt("dec-404", 1, "done", None, None).unwrap());
+
+        let count = |sql: &str| -> i64 { s.conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+        assert_eq!(count("SELECT COUNT(*) FROM decisions"), 1);
+        assert_eq!(count("SELECT COUNT(*) FROM decision_attempts"), 2);
+        let (esc, verify, lat): (String, String, i64) = s.conn.query_row(
+            "SELECT escalated_from, verify_outcome, latency_ms FROM decision_attempts WHERE attempt_index = 2",
+            [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ).unwrap();
+        assert_eq!((esc.as_str(), verify.as_str(), lat), ("office/x", "merged", 4200));
+        // Ratings link to decisions through archive_dir.
+        s.insert(&Rating::new(&facts(Path::new("/runs/a9")), Verdict::Solved, "orchestrator")).unwrap();
+        let linked: i64 = count("SELECT COUNT(*) FROM ratings r JOIN decisions d ON d.archive_dir = r.archive_dir");
+        assert_eq!(linked, 1);
+    }
+
+    /// A locked database must not fail or block the caller beyond the short
+    /// busy timeout: the write is skipped and dispatch carries on.
+    #[test]
+    fn locked_database_is_skipped_quickly_without_error() {
+        let _home = crate::TempNanopiHome::new();
+        let path = db_path().unwrap();
+        drop(Store::open_default().unwrap());
+        let blocker = Connection::open(&path).unwrap();
+        blocker.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+        let started = std::time::Instant::now();
+        let result = Store::open_with_timeout(&path, EVENT_BUSY_TIMEOUT)
+            .and_then(|s| s.record_decision(&decision_row("dec-lock", "/runs/x")));
+        assert!(result.is_err());
+        assert!(started.elapsed() < std::time::Duration::from_secs(2), "{:?}", started.elapsed());
+        blocker.execute_batch("COMMIT;").unwrap();
+        // Once the lock is released the same record goes through.
+        Store::open_default().unwrap().record_decision(&decision_row("dec-lock", "/runs/x")).unwrap();
+    }
+
+    /// Outcomes are recorded locally only: no HTTP client and no outcome
+    /// endpoint anywhere in the crate source.
+    #[test]
+    fn no_outcome_http_code_in_src() {
+        fn walk(dir: &Path, hits: &mut Vec<String>) {
+            for e in std::fs::read_dir(dir).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() { walk(&p, hits); continue; }
+                if p.extension().is_none_or(|x| x != "rs") { continue; }
+                let text = std::fs::read_to_string(&p).unwrap_or_default();
+                for (i, line) in text.lines().enumerate() {
+                    let l = line.trim_start();
+                    if l.starts_with("//") { continue; }
+                    // Needles are assembled so this file does not match itself.
+                    let endpoint = concat!("/v1/", "outcome");
+                    let field = concat!("outcome", "_url");
+                    if line.contains(endpoint) || line.contains(field) {
+                        hits.push(format!("{}:{}", p.display(), i + 1));
+                    }
+                }
+            }
+        }
+        let mut hits = Vec::new();
+        walk(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut hits);
+        assert!(hits.is_empty(), "outcome HTTP code found: {hits:?}");
     }
 }

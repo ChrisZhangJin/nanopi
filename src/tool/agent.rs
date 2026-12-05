@@ -187,16 +187,6 @@ pub fn worker_routing() -> Option<Arc<WorkerRouting>> {
     LAUNCH_SPEC.read().unwrap_or_else(|e| e.into_inner()).as_ref()?.routing.clone()
 }
 
-/// The orchestrator's own endpoint (the routing parent), if installed.
-pub fn parent_endpoint() -> Option<ResolvedEndpoint> {
-    LAUNCH_SPEC.read().unwrap_or_else(|e| e.into_inner()).as_ref()?.parent.clone()
-}
-
-/// `budget.max_frontier_parallel`, if configured.
-pub fn frontier_parallel_limit() -> Option<usize> {
-    LAUNCH_SPEC.read().unwrap_or_else(|e| e.into_inner()).as_ref()?.budget.max_frontier_parallel
-}
-
 pub(crate) fn worker_usage() -> Option<agent_registry::WorkerUsage> {
     let budget = installed_launch_spec().map(|s| s.budget).unwrap_or_default();
     agent_registry::global().map(|reg| reg.worker_usage(&budget))
@@ -850,7 +840,7 @@ const DENIED_TOOLS: &[&str] = &["agent", "subagent"];
 /// Main-process-only control tools (CTL-02/03/04): never valid as an
 /// inline `tools` override and never passed to a child's `--tools`
 /// (T-04-06). Checked case-insensitively, same as [`DENIED_TOOLS`].
-pub(crate) const CONTROL_TOOLS: &[&str] = &["send_message", "stop_agent", "list_agents", "pause_agent", "resume_agent"];
+pub(crate) const CONTROL_TOOLS: &[&str] = &["send_message", "stop_agent", "list_agents", "pause_agent", "resume_agent", "review_agent"];
 
 /// Canonicalize and validate an inline `tools` override before spawn
 /// (D-04). Rejects deny-listed names (`agent`/`subagent`, elevation of
@@ -1037,14 +1027,127 @@ fn build_item_config(
 
 /// Outcome of Auto's decision step. Status labels are fixed strings;
 /// neither a service reply nor an error body is persisted as such.
+#[derive(Default)]
 struct DecisionRun {
-    /// The eligible candidate the decision service chose.
+    /// The eligible candidate the decision service chose (after any
+    /// `needs_review` escalation).
     pick: Option<String>,
     status: String,
+    /// The parsed SystemOne answer, when the service replied.
+    decision: Option<crate::decision::Decision>,
 }
 
 impl DecisionRun {
-    fn status(status: impl Into<String>) -> Self { Self { pick: None, status: status.into() } }
+    fn status(status: impl Into<String>) -> Self { Self { status: status.into(), ..Default::default() } }
+
+    fn decided(d: crate::decision::Decision, candidates: &[&WorkerModel]) -> Self {
+        let pick = d.pick(candidates).to_owned();
+        Self { pick: Some(pick), status: "decision service chose".into(), decision: Some(d) }
+    }
+
+    /// The model `needs_review` escalated away from, if the pick differs.
+    fn escalated_from(&self) -> Option<&str> {
+        let d = self.decision.as_ref()?;
+        (self.pick.as_deref() != Some(d.choice.as_str())).then_some(d.choice.as_str())
+    }
+}
+
+/// Stable `failure_kind` for a route blocked before it ran. The block text
+/// itself is free-form, so only fixed tokens are stored.
+fn block_failure_kind(block: &str) -> &'static str {
+    match block {
+        "budget" => "blocked_budget",
+        "account circuit open" => "blocked_circuit",
+        b if b.contains("disabled") => "blocked_disabled",
+        _ => "blocked_health",
+    }
+}
+
+/// `route_attempt` from the brief (written on every failover), if present.
+fn attempt_from_brief(dir: &Path) -> Option<u32> {
+    let text = std::fs::read_to_string(dir.join("brief.md")).ok()?;
+    crate::agent::brief::front_matter_get(&text, "route_attempt")?.parse::<u32>().ok()
+}
+
+/// Phase of a decision's local history, each one a separate write point.
+#[derive(Debug, Clone, PartialEq)]
+enum DecisionPhase {
+    /// Dispatch: the decision itself plus attempt 1.
+    Dispatch { decision: crate::decision::Decision, service_host: Option<String>, session_id: Option<String> },
+    /// A provider failure (or blocked route) ended attempt `attempt - 1`
+    /// on `from`; `attempt` is the one that starts now.
+    Failover { from: String, failure: String, latency_ms: Option<i64> },
+    /// The run ended in `state`; `verify` is the worktree outcome when known.
+    Finished { state: AgentState, verify: Option<String>, latency_ms: Option<i64> },
+}
+
+/// Record a SystemOne decision's local history in the ratings DB. Local only:
+/// no network, and nothing here can fail or delay the run
+/// (see `feedback::submit_write`). Upserts keep resumes from duplicating rows.
+fn record_decision_attempt(dir: &Path, decision_id: Option<&str>, attempt: u32, route: &RouteRecord, phase: DecisionPhase) {
+    let Some(decision_id) = decision_id.filter(|d| !d.is_empty()).map(str::to_owned) else { return };
+    let attempt_index = i64::from(attempt);
+    let model = crate::worker_routing::model_label(route.account.as_deref().unwrap_or(""), route.model.as_deref().unwrap_or(""));
+    let archive_dir = dir.to_string_lossy().into_owned();
+    let agent_id = dir.file_name().map(|n| n.to_string_lossy().into_owned());
+    match phase {
+        DecisionPhase::Dispatch { decision, service_host, session_id } => {
+            let row = crate::feedback::DecisionRow {
+                decision_id: decision_id.clone(),
+                session_id,
+                agent_id,
+                archive_dir: Some(archive_dir),
+                service_host,
+                chosen_model: Some(decision.choice.clone()),
+                explore: decision.explore,
+                needs_review: decision.needs_review,
+                tier: decision.tier.clone(),
+            };
+            crate::feedback::submit_write(move |s| {
+                s.record_decision(&row)?;
+                s.record_attempt(&crate::feedback::AttemptRow {
+                    decision_id, attempt_index, model_used: model, ..Default::default()
+                })
+            });
+        }
+        DecisionPhase::Failover { from, failure, latency_ms } => {
+            crate::feedback::submit_write(move |s| {
+                // The attempt that failed keeps its row and gains the failure.
+                s.record_attempt(&crate::feedback::AttemptRow {
+                    decision_id: decision_id.clone(),
+                    attempt_index: attempt_index - 1,
+                    model_used: from.clone(),
+                    failure_kind: Some(failure),
+                    latency_ms,
+                    end_state: Some("failed".into()),
+                    ..Default::default()
+                })?;
+                s.record_attempt(&crate::feedback::AttemptRow {
+                    decision_id, attempt_index, model_used: model, escalated_from: Some(from), ..Default::default()
+                })
+            });
+        }
+        DecisionPhase::Finished { state, verify, latency_ms } => {
+            let end_state = state.as_str().to_owned();
+            crate::feedback::submit_write(move |s| {
+                s.finish_attempt(&decision_id, attempt_index, &end_state, verify.as_deref(), latency_ms).map(|_| ())
+            });
+        }
+    }
+}
+
+/// Move the decision's fallback ladder to the front of `fallbacks`, in ladder
+/// order. Only ids already present (i.e. eligible, not yet tried, allowed by
+/// the cross-account policy) are moved; the rest keep the generic order.
+fn apply_ladder(fallbacks: &mut Vec<WorkerModel>, ladder: &[String]) {
+    let mut front = Vec::new();
+    for id in ladder {
+        if let Some(i) = fallbacks.iter().position(|m| &m.id == id) {
+            front.push(fallbacks.remove(i));
+        }
+    }
+    front.append(fallbacks);
+    *fallbacks = front;
 }
 
 /// Auto only: ask the configured decision service (once) to choose among
@@ -1076,9 +1179,13 @@ async fn decide_item(
     // Present options in a random order so position carries no signal.
     routing.shuffle(&mut candidates);
     let role = item.role.as_deref().or((!cfg.description.trim().is_empty()).then_some(cfg.description.as_str()));
-    let input = crate::decision::Input { summary: task, description: item.description.as_deref(), role, candidates: &candidates };
+    let latency = crate::decision::latency_ms(&routing.latency());
+    let input = crate::decision::Input {
+        summary: task, description: item.description.as_deref(), role, candidates: &candidates,
+        has_image: None, latency_ms: Some(&latency),
+    };
     Some(match crate::decision::ask(service, &input, |k| std::env::var(k).ok()).await {
-        Ok(id) => DecisionRun { pick: Some(id), status: "decision service chose".into() },
+        Ok(d) => DecisionRun::decided(d, &candidates),
         Err(f) => DecisionRun::status(format!("decision service {}; random fallback", f.label())),
     })
 }
@@ -2243,6 +2350,7 @@ fn resolve_worker_model(
         model: endpoint.as_ref().map(|p| p.model.clone()),
         source: Some(if agent.model.is_some() { "agent_file" } else { "default" }.into()),
         reason: Some(if agent.model.is_some() { "Agent file pins this model" } else { "Inherited parent endpoint" }.into()),
+        decision_id: None,
     };
     Ok((endpoint, route))
 }
@@ -2259,6 +2367,10 @@ struct WorkerPlan {
     tools: Vec<String>,
     needs: BriefNeeds,
     fallbacks: Vec<WorkerModel>,
+    /// Carried onto every failover route so attempts stay attributable.
+    decision_id: Option<String>,
+    /// 1-based attempt number of the current route.
+    attempt: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -2319,8 +2431,10 @@ impl WorkerPlan {
                 continue;
             }
             if let Ok(ep) = routing.endpoint(parent, &m, |k| std::env::var(k).ok()) {
+                self.attempt += 1;
                 return Some((ep, RouteRecord {
                     account: Some(m.account), model: Some(m.model), source: Some("fallback".into()), reason: Some(reason.into()),
+                    decision_id: self.decision_id.clone(),
                 }));
             }
         }
@@ -2351,9 +2465,12 @@ fn persist_fallback_route(dir: &Path, route: &RouteRecord, previous: &ResolvedEn
     let path = dir.join("brief.md");
     let mut text = std::fs::read_to_string(&path)?;
     let from = crate::worker_routing::model_label(&previous.account_id, &previous.model);
+    let attempt = (crate::agent::brief::front_matter_get(&text, "route_attempt")
+        .and_then(|n| n.parse::<u32>().ok()).unwrap_or(1) + 1).to_string();
     for (key, value) in [("account", route.account.as_deref()), ("model", route.model.as_deref()),
         ("route_source", route.source.as_deref()), ("route_reason", route.reason.as_deref()),
-        ("route_previous", Some(from.as_str()))] {
+        ("route_previous", Some(from.as_str())), ("route_attempt", Some(attempt.as_str())),
+        ("decision_id", route.decision_id.as_deref())] {
         if let Some(value) = value {
             text = upsert_front_matter_field(&text, key, value)
                 .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid brief front-matter"))?;
@@ -2546,7 +2663,7 @@ fn select_profile_worker(
                     diagnostics.completion_samples = diagnostics.completion_us.map(|_| stats.complete_count());
                 }
                 let route = RouteRecord { account: Some(m.account.clone()), model: Some(m.model.clone()),
-                    source: Some(source.into()), reason: Some(reason.into()) };
+                    source: Some(source.into()), reason: Some(reason.into()), decision_id: None };
                 let fallbacks = remaining.filter(|next| routing.may_fallback(m, next)).cloned().collect();
                 return Ok((ep, route, fallbacks, note));
             }
@@ -2573,6 +2690,8 @@ fn prepare_routed_run(
     let tools = agent.tools.clone().unwrap_or_default();
     let mut plan = None;
     let mut route_note = None;
+    // The SystemOne decision that drove this route, kept for the local record.
+    let mut dispatched: Option<(crate::decision::Decision, Option<String>)> = None;
     let mut diagnostics = crate::agent::brief::RouteDiagnostics {
         policy: Some("inherited"), ..Default::default()
     };
@@ -2598,11 +2717,27 @@ fn prepare_routed_run(
                 None => "skipped: direct dispatch; random".into(),
             });
         }
-        let decided = decided.and_then(|d| d.pick);
+        let (pick, decision) = match decided {
+            Some(d) => {
+                diagnostics.escalated_from = d.escalated_from().map(str::to_owned);
+                (d.pick, d.decision)
+            }
+            None => (None, None),
+        };
         if routing.preference.is_some() && !pinned {
-            let (ep, route, fallbacks, note) = select_profile_worker(l, routing, parent, needs, additional.as_ref(), decided, &mut diagnostics)?;
+            let (ep, mut route, mut fallbacks, note) = select_profile_worker(l, routing, parent, needs, additional.as_ref(), pick, &mut diagnostics)?;
             route_note = note;
-            plan = Some(WorkerPlan { spec: l.spec.clone(), program: l.program.clone(), cwd: cwd.into(), tools: tools.clone(), needs, fallbacks });
+            if let Some(d) = &decision {
+                dispatched = Some((d.clone(), routing.decision.as_ref().and_then(|c| crate::feedback::service_host(&c.base_url))));
+                if route.source.as_deref() == Some("decision") {
+                    route.reason = Some(d.route_reason());
+                }
+                route.decision_id = d.decision_id.clone();
+                apply_ladder(&mut fallbacks, &d.fallback_ladder);
+            }
+            if route.source.as_deref() != Some("decision") { diagnostics.escalated_from = None; }
+            plan = Some(WorkerPlan { spec: l.spec.clone(), program: l.program.clone(), cwd: cwd.into(), tools: tools.clone(), needs, fallbacks,
+                decision_id: route.decision_id.clone(), attempt: 1 });
             (Some(ep), route)
         } else {
             let (model, mut route) = routing.select(&agent.name, role, agent.model.as_deref(), additional.as_ref()).map_err(soft_error)?;
@@ -2619,6 +2754,7 @@ fn prepare_routed_run(
             let mut worker = WorkerPlan {
                 spec: l.spec.clone(), program: l.program.clone(), cwd: cwd.into(), tools: tools.clone(), needs,
                 fallbacks: fallbacks.into_iter().filter(|m| seen.insert(m.id.as_str())).cloned().collect(),
+                decision_id: None, attempt: 1,
             };
             let selected = if let Some(block) = worker_block(reg, &l.spec, &model.account, &model.model) {
                 let note = blocked_route_note(&block);
@@ -2717,7 +2853,7 @@ fn prepare_routed_run(
             name: Some(crate::agent::names::choose(name, &names_in_use(reg, &id))),
             worktree: worktree.as_ref().map(|w| w.path.to_string_lossy().into_owned()),
             branch: worktree.as_ref().map(|w| w.branch.clone()),
-            route,
+            route: route.clone(),
         },
     );
     let brief = diagnostics.insert(&brief).unwrap_or(brief);
@@ -2725,6 +2861,10 @@ fn prepare_routed_run(
         ensure_report(&dir, &id, AgentState::Failed, &format!("cannot write brief: {e}"));
         reg.set_state(&id, AgentState::Failed);
         return Err(failed_output(&format!("cannot write brief: {e}"), ""));
+    }
+    if let Some((d, service_host)) = dispatched {
+        record_decision_attempt(&dir, route.decision_id.as_deref(), plan.as_ref().map_or(1, |p| p.attempt), &route,
+            DecisionPhase::Dispatch { decision: d, service_host, session_id: None });
     }
     if let Some(run_dir) = dir.parent() {
         if let Err(e) = archive::regenerate_index(run_dir) {
@@ -2825,6 +2965,10 @@ pub(crate) async fn run_body(reg: &AgentRegistry, prepared: PreparedRun) -> Tool
                 if !retried {
                     if let Some((next, route)) = plan.as_mut().and_then(|p| p.fallback(reg, &note)) {
                         if persist_fallback_route(&dir, &route, ep).is_ok() {
+                            if let Some(p) = &plan {
+                                record_decision_attempt(&dir, route.decision_id.as_deref(), p.attempt, &route,
+                                    DecisionPhase::Failover { from: crate::worker_routing::model_label(&ep.account_id, &ep.model), failure: block_failure_kind(&block).into(), latency_ms: None });
+                            }
                             reg.record_route(&id, route, true);
                             notes.push(note.into());
                             endpoint = Some(next);
@@ -2928,6 +3072,8 @@ pub(crate) async fn run_body(reg: &AgentRegistry, prepared: PreparedRun) -> Tool
             notes.push(format!("fallback skipped: unable to preserve first attempt ({})", e.kind()));
             break out;
         }
+        record_decision_attempt(&dir, route.decision_id.as_deref(), plan.attempt, &route,
+            DecisionPhase::Failover { from: crate::worker_routing::model_label(&ep.account_id, &ep.model), failure: kind.as_str().unwrap_or("other").into(), latency_ms: None });
         reg.record_route(&id, route, true);
         // The first process is gone. Stop must not target a reused pid while queued.
         reg.clear_pid(&id);
@@ -2962,7 +3108,6 @@ pub(crate) async fn run_body(reg: &AgentRegistry, prepared: PreparedRun) -> Tool
         String::new()
     };
     ensure_report(&dir, &id, state, &error_text);
-
     // ISO-02: finish the worktree (commit/remove/merge/conflict) for
     // every terminal state, including failed/limit_reached — partial
     // work is never discarded. Blocking (shells out to `git`), so it
@@ -2982,6 +3127,16 @@ pub(crate) async fn run_body(reg: &AgentRegistry, prepared: PreparedRun) -> Tool
             timings.merge_ms = worktree_timings.merge_ms;
             timings.premerge_verify_ms = worktree_timings.premerge_verify_ms;
         }
+    }
+
+    // Local decision history, after the worktree so the verify outcome is known.
+    if let Some(entry) = reg.snapshot().into_iter().find(|e| e.id == id) {
+        // The brief holds the attempt that actually ran: a continuation starts
+        // a fresh plan at 1, so the in-memory counter can be behind.
+        let attempt = attempt_from_brief(&dir).or(plan.as_ref().map(|p| p.attempt)).unwrap_or(1);
+        let verify = worktree_outcome.as_ref().map(|o| o.key().to_owned());
+        record_decision_attempt(&dir, entry.route.decision_id.as_deref(), attempt, &entry.route,
+            DecisionPhase::Finished { state, verify, latency_ms: None });
     }
 
     let report = dir.join("report.md");
@@ -3367,7 +3522,7 @@ fn prepare_continue_with_channel(
     let child_cwd = worktree.as_ref().map_or(original, |wt| wt.path.as_path());
     let plan = WorkerPlan {
         spec: l.spec.clone(), program: l.program.clone(), cwd: original.to_path_buf(),
-        tools, needs: BriefNeeds::new("", ""), fallbacks: Vec::new(),
+        tools, needs: BriefNeeds::new("", ""), fallbacks: Vec::new(), decision_id: None, attempt: 1,
     };
     let remaining = l.registry.remaining_tokens(&l.spec.budget, account, model);
     let command = plan.command(&endpoint, dir, child_cwd, id, remaining);
@@ -4710,12 +4865,12 @@ mod tests {
         let a = build_child_args(
             &ChildLimits::default(),
             dir,
-            &["read".into(), "send_message".into(), "stop_agent".into(), "list_agents".into()],
+            &["read".into(), "send_message".into(), "stop_agent".into(), "list_agents".into(), "review_agent".into()],
             None,
         );
         let j = a.join(" ");
         assert!(j.contains("--tools read"), "{j}");
-        for denied in ["send_message", "stop_agent", "list_agents"] {
+        for denied in ["send_message", "stop_agent", "list_agents", "review_agent"] {
             assert!(!j.contains(denied), "control tool leaked: {denied} in {j}");
         }
     }
@@ -4961,9 +5116,8 @@ pool = ['alpha/gpt-5.4', 'alpha/gpt-5.4-mini', 'beta/org/third', 'gamma/locked']
         assert!(raw.to_ascii_lowercase().contains("authorization: bearer decision-secret-1"));
         let body: Value = serde_json::from_str(&raw[raw.find("\r\n\r\n").unwrap() + 4..]).unwrap();
         assert_eq!(body["model"], "jev-1.13.0");
-        assert_eq!(body["state"]["task_summary"], "rename a variable");
-        assert_eq!(body["state"]["description"], "tiny edit");
-        let mut options: Vec<_> = body["questions"]["worker_model"]["criteria"].as_object().unwrap().keys().cloned().collect();
+        assert!(body["state"]["body"].as_str().unwrap().starts_with("[tiny edit] rename a variable\n(role: "), "{body}");
+        let mut options: Vec<_> = body["questions"]["model"]["criteria"].as_object().unwrap().keys().cloned().collect();
         options.sort();
         // Disabled and unresolvable-key models still count as roster members,
         // but the disabled one is not eligible.
@@ -4997,7 +5151,7 @@ pool = ['alpha/gpt-5.4', 'alpha/gpt-5.4-mini', 'beta/org/third', 'gamma/locked']
         let leak = "provider-said sk-very-secret";
         for (status, reply, delay, label) in [
             (200, answer("alpha/gpt-5.4", ""), Duration::from_secs(30), "decision service timed out; random fallback"),
-            (500, format!(r#"{{"error":"{leak}"}}"#), Duration::ZERO, "decision service request rejected; random fallback"),
+            (500, format!(r#"{{"error":"{leak}"}}"#), Duration::ZERO, "decision service server error (5xx); random fallback"),
             (200, format!("not json {leak}"), Duration::ZERO, "decision service invalid reply; random fallback"),
             (200, answer("beta/outside", ""), Duration::ZERO, "decision service picked an ineligible model; random fallback"),
             (200, answer("beta/org/third", r#","abstain":true,"prediction_set":["beta/org/third"]"#), Duration::ZERO, "decision service abstained; random fallback"),
@@ -5098,6 +5252,220 @@ pool = ['alpha/gpt-5.4', 'alpha/gpt-5.4-mini', 'beta/org/third', 'gamma/locked']
         assert!(lines.iter().any(|l| l.text.contains("policy: Auto · 1 eligible")));
         assert!(lines.iter().any(|l| l.text.contains("decision: skipped: only one eligible candidate")));
         assert!(seen.try_recv().is_err(), "no decision request for pins or a single candidate");
+    }
+
+    /// SystemOne's answer drives the route: its reason (clipped, one line,
+    /// with marks) is the route reason, `decision_id` lands in the brief and
+    /// registry, and on a provider failure the ladder is followed before the
+    /// generic order, keeping `decision_id` on the fallback attempt.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn auto_decision_ladder_drives_failover_and_decision_id_survives() {
+        use crate::decision::tests::{answer, fake_service, service};
+        let x = r#","x_systemone":{"decision_id":"dec-42","fallback_ladder":["gamma/locked","beta/org/third","alpha/gpt-5.4-mini"],
+            "reasons":["cheap\n\u001b and fast"],"explore":true,"future":1}"#;
+        let (base, _) = fake_service(200, answer("alpha/gpt-5.4", x), Duration::ZERO).await;
+        // pick 0: deterministic shuffle; the ladder alone decides the order.
+        let (cwd, mut l) = auto_launcher(Some(service(&base)), |_| 0);
+        let failure = json!({"session_id":"s","model":"untrusted","account":"untrusted","finish_reason":"error","duration_ms":1,
+            "usage":{},"messages":[],"status":"failed","error_kind":"server","error":"fixture failure"});
+        let header = json!({"type":"session","version":2,"id":"s","timestamp":"now","cwd":"unused","model":"gpt-5.4","base_url":"http://127.0.0.1:11/v1"});
+        // Only org/third succeeds: the mini model (generic order) and gamma
+        // (unresolvable) would both fail the run.
+        let script = format!(r#"case "${{12}}" in
+            gpt-5.4) printf '{header}\n' > "$6"; echo '{failure}'; exit 1 ;;
+            org/third) echo '{OK_ENV}' ;;
+            *) exit 9 ;;
+        esac"#);
+        l.program.leading_args = vec!["-c".into(), script];
+        l.spec.limits.token_budget = Some(10_000_000);
+        let item = auto_item();
+        let cfg = build_item_config(&l, &item, AgentScope::User, cwd.path()).ok().unwrap();
+        let decided = decide_item(&l, &cfg, &item, &item.task, cwd.path()).await.unwrap();
+        assert_eq!(decided.status, "decision service chose");
+        let prepared = prepare_routed_run(&l, &cfg, &item.task, cwd.path(), item.description.as_deref(), None, None, None, Some(decided)).unwrap();
+        let brief = std::fs::read_to_string(prepared.dir.join("brief.md")).unwrap();
+        let fm = |b: &str, k| crate::agent::brief::front_matter_get(b, k);
+        assert_eq!(fm(&brief, "route_source").as_deref(), Some("decision"));
+        assert_eq!(fm(&brief, "route_reason").as_deref(), Some("SystemOne: cheap and fast [explore]"));
+        assert_eq!(fm(&brief, "decision_id").as_deref(), Some("dec-42"));
+        let order: Vec<_> = prepared.plan.as_ref().unwrap().fallbacks.iter().map(|m| m.id.clone()).collect();
+        assert_eq!(&order[..3], ["gamma/locked", "beta/org/third", "alpha/gpt-5.4-mini"]);
+        let id = prepared.id.clone();
+        let out = run_body(&l.registry, prepared).await;
+        assert!(!out.is_error, "{}", out.content);
+        let e = l.registry.snapshot().into_iter().find(|e| e.id == id).unwrap();
+        assert_eq!(e.route.model.as_deref(), Some("org/third"));
+        assert_eq!(e.route.decision_id.as_deref(), Some("dec-42"));
+        let brief = std::fs::read_to_string(e.dir.join("brief.md")).unwrap();
+        assert_eq!(fm(&brief, "route_source").as_deref(), Some("fallback"));
+        assert_eq!(fm(&brief, "route_previous").as_deref(), Some("alpha/gpt-5.4"));
+        assert_eq!(fm(&brief, "route_attempt").as_deref(), Some("2"));
+        assert_eq!(fm(&brief, "decision_id").as_deref(), Some("dec-42"));
+        let card = crate::mode::agent_detail::load_card(&e, std::time::Instant::now());
+        let lines = crate::mode::agent_detail::render_card(&card, 100);
+        assert!(lines.iter().any(|l| l.text.contains("decision id: dec-42")));
+        assert!(lines.iter().any(|l| l.text.contains("route: fallback")));
+    }
+
+    /// A dispatch and a provider failover write the local decision history:
+    /// one decision, attempt 1 failed with its kind, attempt 2 escalated from
+    /// it and finished; a second failover run does not duplicate rows.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn decision_history_is_recorded_locally_without_duplicates() {
+        use crate::decision::tests::{answer, fake_service, service};
+        let _home = crate::TempNanopiHome::new();
+        let x = r#","x_systemone":{"decision_id":"dec-hist","fallback_ladder":["beta/org/third"],"reasons":["r"]}"#;
+        let (base, _) = fake_service(200, answer("alpha/gpt-5.4", x), Duration::ZERO).await;
+        let (cwd, mut l) = auto_launcher(Some(service(&base)), |_| 0);
+        let failure = json!({"session_id":"s","model":"untrusted","account":"untrusted","finish_reason":"error","duration_ms":1,
+            "usage":{},"messages":[],"status":"failed","error_kind":"server","error":"fixture failure"});
+        let header = json!({"type":"session","version":2,"id":"s","timestamp":"now","cwd":"unused","model":"gpt-5.4","base_url":"http://127.0.0.1:11/v1"});
+        let script = format!(r#"case "${{12}}" in
+            gpt-5.4) printf '{header}\n' > "$6"; echo '{failure}'; exit 1 ;;
+            org/third) echo '{OK_ENV}' ;;
+            *) exit 9 ;;
+        esac"#);
+        l.program.leading_args = vec!["-c".into(), script];
+        l.spec.limits.token_budget = Some(10_000_000);
+        let item = auto_item();
+        assert!(!run_item(&l, &item, &item.task, AgentScope::User, cwd.path()).await.is_error);
+
+        let s = crate::feedback::Store::open_default().unwrap();
+        let conn = s.conn_for_test();
+        let n = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+        assert_eq!(n("SELECT COUNT(*) FROM decisions WHERE decision_id = 'dec-hist'"), 1);
+        let (failed_kind, failed_end): (String, String) = conn.query_row(
+            "SELECT failure_kind, end_state FROM decision_attempts WHERE decision_id = 'dec-hist' AND attempt_index = 1",
+            [], |r| Ok((r.get(0)?, r.get(1)?)),
+        ).unwrap();
+        assert_eq!((failed_kind.as_str(), failed_end.as_str()), ("server", "failed"));
+        let (esc, end): (String, String) = conn.query_row(
+            "SELECT escalated_from, end_state FROM decision_attempts WHERE decision_id = 'dec-hist' AND attempt_index = 2",
+            [], |r| Ok((r.get(0)?, r.get(1)?)),
+        ).unwrap();
+        assert!(esc.contains("gpt-5.4"), "{esc}");
+        assert_eq!(end, "done");
+        // The archive dir links the decision to its agent.
+        let linked: i64 = n("SELECT COUNT(*) FROM decisions d WHERE d.archive_dir IS NOT NULL AND d.agent_id IS NOT NULL");
+        assert_eq!(linked, 1);
+        // Attempt rows are unique per (decision, index).
+        assert_eq!(n("SELECT COUNT(*) FROM decision_attempts WHERE decision_id = 'dec-hist'"), 2);
+        // The service host is recorded without any path or credentials.
+        let host: String = conn.query_row("SELECT service_host FROM decisions WHERE decision_id = 'dec-hist'", [], |r| r.get(0)).unwrap();
+        assert!(!host.contains('/') && !host.contains('@'), "{host}");
+    }
+
+    /// A locked ratings DB (another process holds an exclusive lock) must not
+    /// fail a dispatch, and must not stall it beyond the short busy timeout
+    /// per write.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn locked_ratings_db_does_not_fail_or_stall_dispatch() {
+        use crate::decision::tests::{answer, fake_service, service};
+        let _home = crate::TempNanopiHome::new();
+        let db = crate::feedback::db_path().unwrap();
+        drop(crate::feedback::Store::open_default().unwrap());
+        let blocker = rusqlite::Connection::open(&db).unwrap();
+        blocker.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+        let x = r#","x_systemone":{"decision_id":"dec-lock-d","fallback_ladder":[],"reasons":["r"]}"#;
+        let (base, _) = fake_service(200, answer("beta/org/third", x), Duration::ZERO).await;
+        let (cwd, mut l) = auto_launcher(Some(service(&base)), |_| 0);
+        l.program.leading_args = vec!["-c".into(), format!("echo '{OK_ENV}'")];
+        l.spec.limits.token_budget = Some(10_000_000);
+        let item = auto_item();
+        let started = std::time::Instant::now();
+        let out = run_item(&l, &item, &item.task, AgentScope::User, cwd.path()).await;
+        let took = started.elapsed();
+        blocker.execute_batch("COMMIT;").unwrap();
+        assert!(!out.is_error, "dispatch must survive a locked ratings DB: {}", out.content);
+        assert!(took < Duration::from_secs(20), "dispatch stalled on the ratings DB: {took:?}");
+        let e = l.registry.snapshot().into_iter().last().unwrap();
+        assert_eq!(e.route.decision_id.as_deref(), Some("dec-lock-d"));
+    }
+
+    /// A run that failed over to attempt 2 and then finishes must mark
+    /// attempt 2 finished, even when the finishing pass starts from a fresh
+    /// plan at attempt 1 (as a continuation does).
+    #[test]
+    fn finished_marks_the_attempt_the_brief_says_ran() {
+        let _home = crate::TempNanopiHome::new();
+        let archive = tempfile::tempdir().unwrap();
+        std::fs::write(archive.path().join("brief.md"), "---\nroute_attempt: 2\n---\nbody\n").unwrap();
+        let route = RouteRecord { account: Some("beta".into()), model: Some("org/third".into()), ..Default::default() };
+        record_decision_attempt(archive.path(), Some("dec-fin"), 1, &RouteRecord { account: Some("alpha".into()), model: Some("gpt".into()), ..Default::default() },
+            DecisionPhase::Dispatch { decision: crate::decision::Decision { choice: "alpha/gpt".into(), ..Default::default() }, service_host: None, session_id: None });
+        record_decision_attempt(archive.path(), Some("dec-fin"), 2, &route,
+            DecisionPhase::Failover { from: "alpha/gpt".into(), failure: "server".into(), latency_ms: None });
+        // A continuation finishing with an in-memory attempt of 1:
+        let attempt = attempt_from_brief(archive.path()).or(Some(1)).unwrap();
+        record_decision_attempt(archive.path(), Some("dec-fin"), attempt, &route,
+            DecisionPhase::Finished { state: AgentState::Completed, verify: Some("merged".into()), latency_ms: None });
+        let s = crate::feedback::Store::open_default().unwrap();
+        let (end, verify): (String, Option<String>) = s.conn_for_test().query_row(
+            "SELECT end_state, verify_outcome FROM decision_attempts WHERE decision_id = 'dec-fin' AND attempt_index = 2",
+            [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!((end.as_str(), verify.as_deref()), ("done", Some("merged")));
+        let first_end: Option<String> = s.conn_for_test().query_row(
+            "SELECT end_state FROM decision_attempts WHERE decision_id = 'dec-fin' AND attempt_index = 1",
+            [], |r| r.get(0)).unwrap();
+        assert_eq!(first_end.as_deref(), Some("failed"), "the finish must not rewrite attempt 1");
+    }
+
+    /// An unwritable ratings DB must not fail or stall a dispatch: the
+    /// decision still routes the worker, and the write is simply skipped.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unwritable_ratings_db_does_not_fail_dispatch() {
+        use crate::decision::tests::{answer, fake_service, service};
+        let _home = crate::TempNanopiHome::new();
+        let feedback = crate::paths::nanopi_home().unwrap().join("feedback");
+        std::fs::create_dir_all(&feedback).unwrap();
+        let db = feedback.join("ratings.db");
+        // A directory where the database should be: every open fails.
+        std::fs::create_dir_all(&db).unwrap();
+        let x = r#","x_systemone":{"decision_id":"dec-ro","fallback_ladder":[],"reasons":["r"]}"#;
+        let (base, _) = fake_service(200, answer("beta/org/third", x), Duration::ZERO).await;
+        let (cwd, mut l) = auto_launcher(Some(service(&base)), |_| 0);
+        l.program.leading_args = vec!["-c".into(), format!("echo '{OK_ENV}'")];
+        l.spec.limits.token_budget = Some(10_000_000);
+        let item = auto_item();
+        let out = run_item(&l, &item, &item.task, AgentScope::User, cwd.path()).await;
+        assert!(!out.is_error, "dispatch must not fail on a broken ratings DB: {}", out.content);
+        let e = l.registry.snapshot().into_iter().last().unwrap();
+        assert_eq!(e.route.decision_id.as_deref(), Some("dec-ro"));
+        // The broken path was left alone: the write failed, it did not replace the store.
+        assert!(db.is_dir(), "the unwritable ratings path must be left as it was");
+    }
+
+    #[test]
+    fn ladder_moves_known_ids_to_the_front_in_ladder_order() {
+        use crate::decision::tests::model as m;
+        let mut v = vec![m("x/a"), m("x/b"), m("x/c"), m("x/d")];
+        apply_ladder(&mut v, &["x/c".into(), "x/zz".into(), "x/a".into(), "x/c".into()]);
+        assert_eq!(v.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["x/c", "x/a", "x/b", "x/d"]);
+    }
+
+    /// A dead service: the first dispatch records the transport failure, the
+    /// next one is skipped by the breaker; both run a random worker.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dead_decision_service_falls_back_to_random_then_cools_down() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let svc = crate::decision::tests::service(&format!("http://127.0.0.1:{port}"));
+        let (cwd, l) = auto_launcher(Some(svc), |_| 0);
+        for label in ["decision service request failed; random fallback", "decision service unavailable (cooling down); random fallback"] {
+            let item = auto_item();
+            let out = run_item(&l, &item, &item.task, AgentScope::User, cwd.path()).await;
+            assert!(!out.is_error, "{label}: {}", out.content);
+            let e = l.registry.snapshot().into_iter().last().unwrap();
+            assert_eq!(e.route.source.as_deref(), Some("auto"));
+            assert_eq!(e.route.decision_id, None);
+            let brief = std::fs::read_to_string(e.dir.join("brief.md")).unwrap();
+            assert_eq!(crate::agent::brief::front_matter_get(&brief, "route_decision").as_deref(), Some(label));
+            assert!(crate::agent::brief::front_matter_get(&brief, "decision_id").is_none());
+        }
     }
 
     #[cfg(unix)]

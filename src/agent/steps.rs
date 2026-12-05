@@ -83,19 +83,19 @@ pub fn task_steps(brief: &str) -> Vec<String> {
 /// Added to a child's task when it has steps.
 pub fn progress_instruction(total: usize) -> String {
     format!(
-        "\n\n---\nProgress reporting: this task has {total} steps. Each time you finish one, \
-         write `[progress k/{total}]` (k = steps finished so far) on its own line in your reply, \
-         so the user can follow along. Report only steps that are really done."
+        "\n\n---\nProgress reporting: this task has {total} steps. Right after finishing each \
+         step, even a long one, write `[progress k/{total}]` (k = steps finished so far) on its \
+         own line in your reply. Report only steps that are really done."
     )
 }
 
 /// Added to a child's task that has no step list: the agent declares its
 /// own plan first, then reports against it.
 pub fn plan_instruction() -> String {
-    "\n\n---\nProgress reporting: before you start working, decide your main steps (2-30) and \
-     write `[plan N]` (N = how many) on its own line in your reply. Then each time you finish \
-     one, write `[progress k/N]` (k = steps finished so far) on its own line, so the user can \
-     follow along. Report only steps that are really done."
+    "\n\n---\nProgress reporting: before starting, decide your main steps (2-30) and write \
+     `[plan N]` (N = how many) on its own line in your reply. Right after finishing each step, \
+     even a long one, write `[progress k/N]` (k = steps finished so far) on its own line. \
+     Report only steps that are really done."
         .to_string()
 }
 

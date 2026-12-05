@@ -739,6 +739,7 @@ pub fn load_card(entry: &AgentEntry, now: Instant) -> CardInput {
             account: entry.route.account.clone().or_else(|| known(brief_fm("account"))),
             source: entry.route.source.clone().or_else(|| known(brief_fm("route_source"))),
             reason: entry.route.reason.clone().or_else(|| known(brief_fm("route_reason"))),
+            decision_id: entry.route.decision_id.clone().or_else(|| known(brief_fm("decision_id"))),
             model: None,
         },
         route_policy: brief_fm("route_policy"),
@@ -910,6 +911,7 @@ pub fn render_card(c: &CardInput, width: usize) -> Vec<CardLine> {
         routing.push(detail);
     }
     if let Some(decision) = &c.route_decision { routing.push(format!("decision: {}", one_line(decision))); }
+    if let Some(id) = &c.route.decision_id { routing.push(format!("decision id: {}", one_line(id))); }
     if let Some(previous) = &c.route_previous { routing.push(format!("previous route: {}", one_line(previous))); }
     if let Some((us, n)) = c.route_completion {
         let prefix = if c.route_previous.is_some() { "initial Fast pick" } else { "Fast" };

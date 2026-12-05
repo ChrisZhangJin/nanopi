@@ -442,7 +442,7 @@ latency or catalogue speed, context and capability tags. Type to filter; Tab
 shows dated snapshots (an exact ID always finds one). The Workers and disabled
 models checklists toggle with Space; Ctrl+A selects and Ctrl+R clears what the
 filter shows, and an empty Workers pool inherits the saved Orchestrator. The
-decision service is a small form (URL, model, key environment variable name,
+decision service is a small form (URL, optional model, key environment variable name,
 timeout) validated as you type; the key itself is never typed or stored, and
 `Remove service` deletes it. Esc asks before discarding unsaved changes.
 `/account add` manages connections;
@@ -489,12 +489,18 @@ makes no model call at all and picks at random.
 ```toml
 [orchestrator.decision]
 base_url = "https://api.typesafe.ai"   # nanopi POSTs <base_url>/v1/systemone
-model = "jev-1.13.0"                   # sent as `model`; pin a version
 key_env = "TYPESAFE_API_KEY"           # optional; sent as a Bearer token
-timeout_ms = 1000                      # optional; 50-10000, default 1000
+timeout_ms = 3000                      # optional; 50-30000, default 3000 (3 s)
+# model = "jev-1.13.0"                 # optional; omitted from the request by default
 ```
 
-`key_env` is optional, so a local Laya needs no key. `base_url` may not
+`model` is optional and left out of the request unless set: a self-hosted
+SystemOne only accepts its own reader id there (anything else is rejected), so
+set it only to pin a version on a hosted service. Configs that already set it
+keep working. `key_env` is optional, so a local Laya needs no key.
+In `/profile edit` the one-line form is `URL [KEY_ENV]`; the older
+`URL MODEL [KEY_ENV]` is still accepted (a single word after the URL is the key
+variable when it is UPPER_SNAKE, otherwise the model). `base_url` may not
 contain credentials, a query or a fragment.
 
 The request is a single `choice` question whose criteria are the eligible
@@ -511,6 +517,8 @@ the reply body, the key or the URL. Override or agent-file pins and a single
 eligible worker skip the request. The service is never part of the worker
 pool, worker budgets, health or latency tracking. The section is profile-only
 and unknown keys (including an inline `api_key`) are rejected.
+The decision call is the only online step: outcomes are recorded locally in
+`ratings.db` for export with `tools/systemone-sync` (see `docs/systemone.md`).
 `/profile edit` also accepts profile-only `disabled_models` rules. Tick
 `account/model` rows (the model part may contain `/`), an `account/*` row, or
 type a rule and tick it; clearing every rule removes them, and rules for models missing from today's discovery remain saved. A rule
@@ -637,7 +645,7 @@ doesn't know to `custom`:
 
 ```json
 {
-  "generated_by": "0.18.2",
+  "generated_by": "0.18.3",
   "custom": [
     { "id": "some-new-model", "vendor": "openai", "context_window": 2000000 }
   ],
@@ -687,6 +695,19 @@ tools (`agent`, `list_agents`, `stop_agent`, `send_message`) it has `read`,
 It has no `write` or `edit` tool and is told never to modify files through
 `bash`: every change to a file is made by a dedicated agent it briefs,
 dispatches, monitors, and whose report it synthesises for you.
+
+**Task ratings.** After it has verified a finished agent (read the report,
+inspected the changes, ran quick checks), the orchestrator rates it with the
+`review_agent` tool: a checklist that checks the result item by item against
+the brief (each requirement `met`, `partial`, `unmet` or `unverified`, with
+evidence), a verdict (`solved`, `solved_with_regressions`, `not_solved`,
+`unsure`) and a rationale. Agents that ran under two minutes are skipped. The
+rating is the orchestrator's assessment of the worker, not yours, and you are
+never asked to rate. Ratings are stored in `~/.nanopi/feedback/ratings.db` and
+as `rating.json` in the agent's archive dir. `/feedback recent [n]` lists them
+with the rater and how many checklist items were met. Once real use shows how
+a change actually turned out, `/feedback revise <id|agent-id> <verdict>
+[rationale]` corrects a rating; the earlier verdict stays in its history.
 
 Agents run in the background, so the orchestrator hands work off and gives
 you the turn back rather than blocking on them. Live agents appear in a strip
@@ -1229,7 +1250,8 @@ Host-side plugin state survives a reload, deliberately: the plugin's host-store 
 
 | Version | Status | Size | Notes |
 |---|---|---|---|
-| **v0.18.2** | current | 2.6 MB | Auto worker routing through an optional Jev/Laya-compatible SystemOne decision service, or random assignment without one; legacy routing settings removed; interactive backup import with per-section skip/merge/overwrite, sessions and rollback snapshots |
+| **v0.18.3** | current | SIZE_TBD | `review_agent` checklist reviews (ratings.db v2); SystemOne decision integration with circuit breaker and fallback ladder; local decision history (ratings.db v3); standalone `tools/systemone-sync`; agent strip with redacted real commands and honest busy bar |
+| v0.18.2 | released | 2.6 MB | Auto worker routing through an optional Jev/Laya-compatible SystemOne decision service, or random assignment without one; legacy routing settings removed; interactive backup import with per-section skip/merge/overwrite, sessions and rollback snapshots |
 | v0.18.1 | released | 2.7 MB | Orchestrator routing details, per-worker cache and phase timings; safe worker continuation, pause and resume; Fast-mode integration checks after all worker activity settles; encrypted backup import/export for profiles, accounts, skills, MCP and memory; per-endpoint main-model cache metrics; GLM-5.4 defaults |
 | v0.18.0 | released | — | Provider accounts (`accounts.toml`; key file, env or macOS Keychain) with automatic profile migration and `nanopi migrate`; per-account model discovery (`/account`, `/model refresh`); profile-owned cross-account worker routing (High Quality/Fast/Auto); budgets, per-account concurrency, failover and `/usage`; worktree merge queue with verify and `/agents merge\|resolve`; session retention and `/sessions` |
 | v0.17.3 | released | 2.2 MB | Bare `nanopi` resumes the last session; slimmer footer (no zero token counts, 12-column context bar, effective effort only) and compact bar; agent elapsed time beside name/id; `/agents list` grouped active/finished with short figure bios |

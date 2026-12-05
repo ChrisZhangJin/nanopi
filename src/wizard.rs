@@ -1775,9 +1775,9 @@ impl ProfileSetup {
             }
         } else if self.decision.is_none() {
             if self.current.decision.is_some() {
-                "Decision service (Auto only): URL MODEL [KEY_ENV]; Enter keeps it; none = random pick".into()
+                "Decision service (Auto only): URL [KEY_ENV] (UPPER_SNAKE = env var; any other word = MODEL); Enter keeps it; none = random pick".into()
             } else {
-                "Decision service (Auto only): URL MODEL [KEY_ENV]; Enter = none (random pick)".into()
+                "Decision service (Auto only): URL [KEY_ENV] (UPPER_SNAKE = env var; any other word = MODEL); Enter = none (random pick)".into()
             }
         } else if self.preference.is_none() {
             format!("Work preference: 1 = High Quality, 2 = Fast, 3 = Auto; Enter = {}",
@@ -2089,19 +2089,31 @@ impl ProfileSetup {
     }
 }
 
-/// `URL MODEL [KEY_ENV]` for `[orchestrator.decision]`. The key itself is
-/// never typed here, only the environment variable that holds it; an
-/// existing `timeout_ms` is kept.
+/// `URL [KEY_ENV]` for `[orchestrator.decision]`, with the old
+/// `URL MODEL [KEY_ENV]` form still accepted. The key itself is never typed
+/// here, only the environment variable that holds it; an existing
+/// `timeout_ms` is kept.
+///
+/// Telling MODEL from KEY_ENV: the model is omitted from requests unless
+/// given, so the common form is `URL` or `URL KEY_ENV`. With one word after
+/// the URL, it is KEY_ENV when it looks like an environment variable name
+/// (UPPER_SNAKE: `A-Z`, `0-9`, `_`, not starting with a digit) and a MODEL
+/// otherwise. With two words they are always `MODEL KEY_ENV`.
 #[cfg_attr(not(test), allow(dead_code))]
 fn parse_decision_service(answer: &str, current: Option<&crate::config::DecisionService>) -> Result<crate::config::DecisionService, String> {
+    let is_env_name = |w: &str| {
+        !w.starts_with(|c: char| c.is_ascii_digit()) && w.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+    };
     let parts: Vec<&str> = answer.split_whitespace().collect();
     let (base_url, model, key_env) = match parts.as_slice() {
-        [url, model] => (*url, *model, None),
-        [url, model, key] => (*url, *model, Some(*key)),
-        _ => return Err("Enter URL MODEL [KEY_ENV], e.g. https://api.typesafe.ai jev-1.13.0 TYPESAFE_API_KEY; or none".into()),
+        [url] => (*url, None, None),
+        [url, word] if is_env_name(word) => (*url, None, Some(*word)),
+        [url, word] => (*url, Some(*word), None),
+        [url, model, key] => (*url, Some(*model), Some(*key)),
+        _ => return Err("Enter URL [KEY_ENV] (UPPER_SNAKE = env var name; any other word = MODEL), e.g. https://decide.example SYSTEMONE_TOKEN; or none".into()),
     };
     let d = crate::config::DecisionService {
-        base_url: base_url.into(), model: model.into(), key_env: key_env.map(Into::into),
+        base_url: base_url.into(), model: model.map(Into::into), key_env: key_env.map(Into::into),
         timeout_ms: current.and_then(|c| c.timeout_ms),
     };
     d.validate().map_err(|e| e.replace("[orchestrator.decision] ", "Decision service "))?;
@@ -2157,7 +2169,7 @@ pub(crate) fn save_profile_setup(home: &Path, path: &Path, a: &ProfileAnswers) -
             Some(Some(d)) => {
                 let mut t = toml_edit::Table::new();
                 t.insert("base_url", value(d.base_url.trim()));
-                t.insert("model", value(d.model.trim()));
+                if let Some(m) = d.model() { t.insert("model", value(m)); }
                 if let Some(k) = &d.key_env { t.insert("key_env", value(k.trim())); }
                 if let Some(ms) = d.timeout_ms { t.insert("timeout_ms", value(ms as i64)); }
                 orch.insert("decision", toml_edit::Item::Table(t));
@@ -2454,10 +2466,11 @@ mod profile_setup_tests {
         assert!(flow.answer("1").unwrap().is_none());
         // Pool: ranges, numbers and ids (hidden dated id by full id); filter resets per step.
         assert!(flow.answer("1-3,5 office/gpt-4.1-2025-04-14").unwrap().is_none());
-        // Decision service: URL MODEL [KEY_ENV]; a pasted key is refused.
+        // Decision service: URL [KEY_ENV] or URL MODEL [KEY_ENV]; a pasted key is refused.
         assert!(flow.answer("https://decide.example jev-1.13.0 sk-live-secret").is_err());
         assert!(flow.answer("decide.example jev").is_err());
-        assert!(flow.answer("https://decide.example").is_err());
+        assert!(flow.answer("https://decide.example jev sk-live-secret").is_err());
+        assert!(flow.answer("https://decide.example a b c").is_err());
         assert!(flow.answer("https://decide.example jev-1.13.0 DECIDE_KEY").unwrap().is_none());
         assert!(flow.answer("2").unwrap().is_none());
         // Deny rules can be typed even when absent from today's discovery.
@@ -2466,7 +2479,7 @@ mod profile_setup_tests {
         assert_eq!(a.model.as_deref(), Some("office/claude-sonnet-4-5"));
         assert_eq!(a.preference, WorkPreference::Fast);
         let d = a.decision.clone().flatten().unwrap();
-        assert_eq!((d.url().as_str(), d.model.as_str(), d.key_env.as_deref()), ("https://decide.example/v1/systemone", "jev-1.13.0", Some("DECIDE_KEY")));
+        assert_eq!((d.url().as_str(), d.model(), d.key_env.as_deref()), ("https://decide.example/v1/systemone", Some("jev-1.13.0"), Some("DECIDE_KEY")));
         assert_eq!(a.pool.as_deref().unwrap().len(), 5);
         assert!(a.pool.as_ref().unwrap().contains(a.model.as_ref().unwrap()));
     }
@@ -2502,7 +2515,7 @@ mod profile_setup_tests {
         let cfg: crate::config::Config = toml::from_str(&updated).unwrap();
         assert_eq!(cfg.named_model().unwrap().to_string(), "office/new");
         assert_eq!(cfg.work_preference(), Some(WorkPreference::HighQuality));
-        assert_eq!(cfg.decision_service().unwrap().model, "m0", "Enter keeps the stored service");
+        assert_eq!(cfg.decision_service().unwrap().model(), Some("m0"), "Enter keeps the stored service");
         assert_eq!(cfg.workers.unwrap().auto_worktree, Some(true));
         assert!(updated.contains("# keep me"));
         assert!(updated.find("disabled_models").unwrap() < updated.find("[orchestrator]").unwrap());
@@ -2516,9 +2529,35 @@ mod profile_setup_tests {
         let cfg: crate::config::Config = toml::from_str(&std::fs::read_to_string(&work).unwrap()).unwrap();
         let d = cfg.decision_service().unwrap();
         assert_eq!((d.base_url.as_str(), d.key_env.as_deref(), d.timeout_ms), ("https://decide.example", Some("DECIDE_KEY"), Some(400)));
+        assert_eq!(d.model(), Some("jev-1.13.0"));
+        // Without a model the key is not written at all.
+        let bare = parse_decision_service("https://decide.example DECIDE_KEY", None).unwrap();
+        save_profile_setup(home.path(), &work, &ProfileAnswers { model: None, pool: None, decision: Some(Some(bare)), preference: WorkPreference::Auto, disabled: None }).unwrap();
+        let text = std::fs::read_to_string(&work).unwrap();
+        let section = &text[text.find("[orchestrator.decision]").unwrap()..];
+        assert!(!section.contains("model"), "{text}");
+        let cfg: crate::config::Config = toml::from_str(&text).unwrap();
+        assert_eq!((cfg.decision_service().unwrap().model(), cfg.decision_service().unwrap().key_env.as_deref()), (None, Some("DECIDE_KEY")));
         save_profile_setup(home.path(), &work, &ProfileAnswers { model: None, pool: None, decision: Some(None),
             preference: WorkPreference::Auto, disabled: Some(vec![]) }).unwrap();
         let text = std::fs::read_to_string(&work).unwrap();
         assert!(!text.contains("disabled_models") && !text.contains("decision"), "{text}");
+    }
+
+    #[test]
+    fn decision_input_tells_model_from_key_env() {
+        let p = |a: &str| parse_decision_service(a, None).unwrap();
+        let key = |d: &crate::config::DecisionService| (d.model().map(str::to_owned), d.key_env.clone());
+        assert_eq!(key(&p("https://d.example")), (None, None));
+        assert_eq!(key(&p("https://d.example SYSTEMONE_TOKEN")), (None, Some("SYSTEMONE_TOKEN".into())));
+        assert_eq!(key(&p("https://d.example _K2")), (None, Some("_K2".into())));
+        // Old forms: URL MODEL and URL MODEL KEY_ENV.
+        assert_eq!(key(&p("https://d.example jev-1.13.0")), (Some("jev-1.13.0".into()), None));
+        assert_eq!(key(&p("https://d.example jev-1.13.0 DECIDE_KEY")), (Some("jev-1.13.0".into()), Some("DECIDE_KEY".into())));
+        // Two words are always MODEL KEY_ENV, even when the model is uppercase.
+        assert_eq!(key(&p("https://d.example READER_1 DECIDE_KEY")), (Some("READER_1".into()), Some("DECIDE_KEY".into())));
+        assert!(parse_decision_service("", None).is_err());
+        let kept = crate::config::DecisionService { base_url: "http://o".into(), model: None, key_env: None, timeout_ms: Some(400) };
+        assert_eq!(parse_decision_service("https://d.example", Some(&kept)).unwrap().timeout_ms, Some(400));
     }
 }

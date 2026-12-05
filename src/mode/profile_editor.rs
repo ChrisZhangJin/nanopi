@@ -164,7 +164,7 @@ impl Form {
         if let Some(d) = d {
             f.fields = [
                 d.base_url.clone(),
-                d.model.clone(),
+                d.model.clone().unwrap_or_default(),
                 d.key_env.clone().unwrap_or_default(),
                 d.timeout_ms.map(|t| t.to_string()).unwrap_or_default(),
             ];
@@ -185,11 +185,11 @@ impl Form {
         let timeout_ms = if timeout.is_empty() {
             None
         } else {
-            Some(timeout.parse::<u64>().map_err(|_| "Timeout must be whole milliseconds (50-10000), or empty for the default".to_string())?)
+            Some(timeout.parse::<u64>().map_err(|_| "Timeout must be whole milliseconds (50-30000), or empty for the default".to_string())?)
         };
         let d = DecisionService {
             base_url: url.into(),
-            model: model.into(),
+            model: (!model.is_empty()).then(|| model.to_string()),
             key_env: (!key.is_empty()).then(|| key.to_string()),
             timeout_ms,
         };
@@ -1172,9 +1172,9 @@ impl ProfileEditor {
             let value = sanitize(&value);
             let placeholder = match i {
                 0 => "https://decision.example",
-                1 => "model id (pin a version)",
+                1 => "optional; leave empty (a self-hosted SystemOne rejects other ids)",
                 2 => "optional, e.g. DECISION_API_KEY (the name, never the key)",
-                _ => "optional, 50-10000 (default 1500)",
+                _ => "optional, 50-30000 (default 3000)",
             };
             let mut spans = vec![
                 Span::styled(if on { " ▸ " } else { "   " }, Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
@@ -1591,7 +1591,7 @@ pub(crate) mod tests {
         assert_eq!(e.screen(), &Screen::Home);
         let a = e.answers().unwrap();
         let d = a.decision.unwrap().unwrap();
-        assert_eq!((d.base_url.as_str(), d.model.as_str(), d.key_env.as_deref(), d.timeout_ms), ("https://decide.example", "jev-1", Some("DECIDE_KEY"), Some(200)));
+        assert_eq!((d.base_url.as_str(), d.model(), d.key_env.as_deref(), d.timeout_ms), ("https://decide.example", Some("jev-1"), Some("DECIDE_KEY"), Some(200)));
         // Remove it again.
         e.handle_key(key(KeyCode::Enter));
         for _ in 0..5 {
@@ -1599,6 +1599,21 @@ pub(crate) mod tests {
         }
         e.handle_key(key(KeyCode::Enter));
         assert!(e.answers().unwrap().decision.is_none(), "back to the stored (none)");
+    }
+
+    #[test]
+    fn decision_form_model_is_optional() {
+        let f = |fields: [&str; 4]| Form { fields: fields.map(String::from), focus: 0, error: None };
+        let d = f(["https://decide.example", "", "SYSTEMONE_TOKEN", ""]).build().unwrap().unwrap();
+        assert_eq!((d.model.as_deref(), d.key_env.as_deref(), d.display().as_str()), (None, Some("SYSTEMONE_TOKEN"), "decide.example"));
+        let d = f(["https://decide.example", "  ", "", "30000"]).build().unwrap().unwrap();
+        assert_eq!((d.model, d.timeout_ms), (None, Some(30_000)));
+        assert!(f(["https://decide.example", "", "", "30001"]).build().unwrap_err().contains("between 50 and 30000"));
+        // A stored service without a model opens with an empty model field and round-trips.
+        let stored = DecisionService { base_url: "http://h".into(), model: None, key_env: None, timeout_ms: None };
+        let form = Form::from(Some(&stored));
+        assert_eq!(form.fields[1], "");
+        assert_eq!(form.build().unwrap(), Some(stored));
     }
 
     #[test]

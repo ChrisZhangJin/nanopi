@@ -272,16 +272,18 @@ fn removed_routing<'de, D: serde::Deserializer<'de>>(d: D) -> Result<(), D::Erro
 
 fn removed_triage<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error> {
     Err(serde::de::Error::custom(
-        "[orchestrator] triage_model/judge_model was removed; Auto now picks at random, or asks a SystemOne service configured in [orchestrator.decision] (base_url, model, optional key_env, timeout_ms)",
+        "[orchestrator] triage_model/judge_model was removed; Auto now picks at random, or asks a SystemOne service configured in [orchestrator.decision] (base_url, optional key_env, timeout_ms)",
     ))
 }
 
 /// Default wait for the decision service before Auto falls back to a
-/// random pick.
-pub const DECISION_TIMEOUT_MS: u64 = 1_000;
-/// Accepted `timeout_ms` range: long enough for a remote round trip, short
-/// enough that a dead service never stalls dispatch.
-pub const DECISION_TIMEOUT_RANGE_MS: std::ops::RangeInclusive<u64> = 50..=10_000;
+/// random pick. It bounds the whole decision step of one dispatch: waiting
+/// for the single in-flight slot plus the request itself.
+pub const DECISION_TIMEOUT_MS: u64 = 3_000;
+/// Accepted `timeout_ms` range: long enough for a sequential single-GPU
+/// SystemOne server, short enough that a dead service never stalls dispatch
+/// for long (and the circuit breaker skips it after one failure).
+pub const DECISION_TIMEOUT_RANGE_MS: std::ops::RangeInclusive<u64> = 50..=30_000;
 
 /// `[orchestrator.decision]`: a Jev-compatible SystemOne choice endpoint.
 /// The key is only ever named by environment variable, never stored here.
@@ -290,8 +292,11 @@ pub const DECISION_TIMEOUT_RANGE_MS: std::ops::RangeInclusive<u64> = 50..=10_000
 pub struct DecisionService {
     /// Service base URL; requests go to `<base_url>/v1/systemone`.
     pub base_url: String,
-    /// Model id sent as the request's `model` (pin a version).
-    pub model: String,
+    /// Optional `model` sent in the request body. A self-hosted SystemOne
+    /// only accepts its own reader id here (anything else is a 422), so
+    /// leave it unset; older configs that set it still load.
+    #[serde(default)]
+    pub model: Option<String>,
     /// Environment variable holding the Bearer token (optional).
     #[serde(default)]
     pub key_env: Option<String>,
@@ -311,13 +316,25 @@ impl DecisionService {
         }
     }
 
-    /// `model @ host[:port]` for status lines: never URL userinfo, path
-    /// or query, which may carry credentials.
-    pub fn display(&self) -> String {
-        let host = reqwest::Url::parse(self.base_url.trim()).ok()
+    /// `host[:port]` only: never URL userinfo, path or query, which may
+    /// carry credentials.
+    pub fn host(&self) -> String {
+        reqwest::Url::parse(self.base_url.trim()).ok()
             .and_then(|u| u.host_str().map(|h| match u.port() { Some(p) => format!("{h}:{p}"), None => h.to_owned() }))
-            .unwrap_or_else(|| "invalid URL".into());
-        format!("{} @ {host}", self.model.trim())
+            .unwrap_or_else(|| "invalid URL".into())
+    }
+
+    /// The configured body `model`, if any (trimmed, non-empty).
+    pub fn model(&self) -> Option<&str> {
+        self.model.as_deref().map(str::trim).filter(|m| !m.is_empty())
+    }
+
+    /// `[model @ ]host[:port]` for status lines.
+    pub fn display(&self) -> String {
+        match self.model() {
+            Some(m) => format!("{m} @ {}", self.host()),
+            None => self.host(),
+        }
     }
 
     pub fn timeout(&self) -> std::time::Duration {
@@ -341,8 +358,8 @@ impl DecisionService {
         if parsed.query().is_some() || parsed.fragment().is_some() || url.contains('?') || url.contains('#') {
             return Err("[orchestrator.decision] base_url must not contain a query or fragment");
         }
-        if self.model.trim().is_empty() {
-            return Err("[orchestrator.decision] model must not be empty");
+        if self.model.as_deref().is_some_and(|m| m.trim().is_empty()) {
+            return Err("[orchestrator.decision] model must not be empty; omit it instead");
         }
         // A pasted secret is not a variable name: reject it before it is saved.
         if self.key_env.as_deref().is_some_and(|k| {
@@ -353,7 +370,7 @@ impl DecisionService {
             return Err("[orchestrator.decision] key_env must name an environment variable (letters, digits, _)");
         }
         if self.timeout_ms.is_some_and(|ms| !DECISION_TIMEOUT_RANGE_MS.contains(&ms)) {
-            return Err("[orchestrator.decision] timeout_ms must be between 50 and 10000");
+            return Err("[orchestrator.decision] timeout_ms must be between 50 and 30000");
         }
         Ok(())
     }
@@ -1789,8 +1806,9 @@ pool = ["work/org/model", "personal/*", "unlisted/x"]
         assert_eq!(cfg.work_preference(), Some(WorkPreference::Auto));
         let d = cfg.decision_service().unwrap();
         assert_eq!(d.url(), "https://decide.example/v1/systemone");
-        assert_eq!((d.model.as_str(), d.key_env.as_deref()), ("jev-1.13.0", Some("DECIDE_TOKEN")));
-        assert_eq!(d.timeout(), std::time::Duration::from_secs(1));
+        // Old configs that pin a body `model` still load.
+        assert_eq!((d.model(), d.key_env.as_deref()), (Some("jev-1.13.0"), Some("DECIDE_TOKEN")));
+        assert_eq!(d.timeout(), std::time::Duration::from_secs(3));
         let o = cfg.orchestrator.unwrap();
         assert_eq!(o.model.unwrap().model(), "org/model");
         assert_eq!(o.thinking.as_deref(), Some("high"));
@@ -1849,24 +1867,30 @@ pool = ["work/org/model", "personal/*", "unlisted/x"]
         // A local Laya needs no key: key_env is optional.
         let ok = parse("base_url='http://127.0.0.1:9'\nmodel='m'\ntimeout_ms=250").unwrap();
         assert_eq!(ok.decision_service().unwrap().validate(), Ok(()));
-        for ms in [50, 10_000] {
+        for ms in [50, 10_000, 30_000] {
             let edge = parse(&format!("base_url='http://localhost:8080/v1'\nmodel='m'\ntimeout_ms={ms}")).unwrap();
             assert_eq!(edge.decision_service().unwrap().validate(), Ok(()));
         }
         let d = ok.decision_service().unwrap();
         assert_eq!((d.url().as_str(), d.timeout().as_millis()), ("http://127.0.0.1:9/v1/systemone", 250));
         assert_eq!(d.key_env, None);
+        // `model` is optional: the recommended form omits it.
+        let bare = parse("base_url='http://192.0.2.7:8765'\nkey_env='SYSTEMONE_TOKEN'").unwrap();
+        let d = bare.decision_service().unwrap();
+        assert_eq!((d.validate(), d.model(), d.display().as_str()), (Ok(()), None, "192.0.2.7:8765"));
+        assert_eq!(d.timeout().as_millis(), 3_000);
         // An inline key, or any other stray field, is rejected, not ignored.
         assert!(parse("base_url='http://x'\nmodel='m'\napi_key='secret'").unwrap_err().to_string().contains("api_key"));
         assert!(parse("model='m'").is_err());
         for (body, needle) in [
             ("base_url='ftp://x'\nmodel='m'", "http(s)"),
             ("base_url='http://x'\nmodel=' '", "model must not be empty"),
+            ("base_url='http://x'\ntimeout_ms=30001", "between 50 and 30000"),
             ("base_url='http://x'\nmodel='m'\nkey_env=''", "key_env"),
             ("base_url='http://x'\nmodel='m'\nkey_env='sk-live-123'", "key_env"),
-            ("base_url='http://x'\nmodel='m'\ntimeout_ms=0", "between 50 and 10000"),
-            ("base_url='http://x'\nmodel='m'\ntimeout_ms=49", "between 50 and 10000"),
-            ("base_url='http://x'\nmodel='m'\ntimeout_ms=10001", "between 50 and 10000"),
+            ("base_url='http://x'\nmodel='m'\ntimeout_ms=0", "between 50 and 30000"),
+            ("base_url='http://x'\nmodel='m'\ntimeout_ms=49", "between 50 and 30000"),
+            ("base_url='http://x'\nmodel='m'\ntimeout_ms=30001", "between 50 and 30000"),
             ("base_url='https://user:pw@x'\nmodel='m'", "credentials"),
             ("base_url='https://user@x'\nmodel='m'", "credentials"),
             ("base_url='https://x/v1?token=t'\nmodel='m'", "query or fragment"),
@@ -1879,8 +1903,8 @@ pool = ["work/org/model", "personal/*", "unlisted/x"]
             let e = load_config(tmp.path()).unwrap_err().to_string();
             assert!(e.contains(needle), "{body}: {e}");
         }
-        assert_eq!(DecisionService { base_url: "https://h/v1/systemone/".into(), model: "m".into(), key_env: None, timeout_ms: None }.url(), "https://h/v1/systemone");
-        let shown = DecisionService { base_url: "https://user:pw@h:8443/x?token=t".into(), model: "m".into(), key_env: None, timeout_ms: None }.display();
+        assert_eq!(DecisionService { base_url: "https://h/v1/systemone/".into(), model: Some("m".into()), key_env: None, timeout_ms: None }.url(), "https://h/v1/systemone");
+        let shown = DecisionService { base_url: "https://user:pw@h:8443/x?token=t".into(), model: Some("m".into()), key_env: None, timeout_ms: None }.display();
         assert_eq!(shown, "m @ h:8443");
     }
 

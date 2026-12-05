@@ -564,8 +564,6 @@ pub async fn run_print_mode(
             }
         })
     };
-    let feedback_session = header.id.clone();
-    let feedback_repo = cwd.clone();
     let agent_task = {
         let mut agent = agent; // move
         let brief_path = brief_path.clone();
@@ -692,12 +690,6 @@ pub async fn run_print_mode(
                         }
                     }
                 }
-            }
-            // Task feedback, unattended: nobody is there to ask, so every
-            // eligible finished agent goes to the reviewer (mode ask or
-            // auto; off skips). Bounded — see `review_unattended`.
-            if !interrupted {
-                review_unattended(Some(feedback_session.clone()), feedback_repo.clone()).await;
             }
             // Fire session_end regardless of turn outcome so cleanup
             // hooks (e.g. flush metrics) always run.
@@ -1151,36 +1143,6 @@ fn stops_spinner(ev: &AgentEvent) -> bool {
             | AgentEvent::ToolCall { .. }
             | AgentEvent::Error { .. }
     )
-}
-
-/// Unattended task feedback: review every eligible, unrated agent of
-/// this run (`crate::feedback::unrated_finished`) before exit. Bounded:
-/// at most `FEEDBACK_MAX_REVIEWS` agents, reviewed concurrently (the
-/// frontier-parallel budget still applies inside), with an overall
-/// `FEEDBACK_DEADLINE`; whatever has not finished by then is dropped
-/// without a rating rather than delaying the exit further.
-async fn review_unattended(session_id: Option<String>, repo: PathBuf) {
-    const FEEDBACK_MAX_REVIEWS: usize = 8;
-    const FEEDBACK_DEADLINE: std::time::Duration = std::time::Duration::from_secs(120);
-    let Some(reg) = crate::agent_registry::global() else { return };
-    let cfg = crate::feedback::load_settings();
-    if cfg.mode() == crate::feedback::Mode::Off {
-        return;
-    }
-    let facts: Vec<_> = crate::feedback::unrated_finished(&reg, &cfg)
-        .into_iter()
-        .filter(|f| crate::mode::feedback_prompt::route(&cfg, f, false) == Some(false))
-        .take(FEEDBACK_MAX_REVIEWS)
-        .collect();
-    if facts.is_empty() {
-        return;
-    }
-    let reviews = facts
-        .into_iter()
-        .map(|f| crate::feedback::review_and_record(f, cfg.clone(), session_id.clone(), repo.clone()));
-    if tokio::time::timeout(FEEDBACK_DEADLINE, futures_util::future::join_all(reviews)).await.is_err() {
-        crate::note!("nanopi: debug: feedback reviews cut off after {}s", FEEDBACK_DEADLINE.as_secs());
-    }
 }
 
 /// The condition part of a `/goal …` message, if it is one.

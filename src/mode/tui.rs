@@ -79,8 +79,8 @@ enum SlashCmd {
     Base,
     Model,
     Account,
-    /// `/feedback [mode [ask|auto|off] | recent [n] | revise <ref>]`:
-    /// task feedback ratings (`crate::feedback`).
+    /// `/feedback [recent [n] | revise <ref> <verdict> [rationale]]`:
+    /// task ratings (`crate::feedback`).
     Feedback,
     /// `/backup export [options]` | `/backup import <file> [options]`: encrypted backup of
     /// global user data (`crate::backup`). Asks for the password in a
@@ -245,7 +245,7 @@ fn slash_items() -> Vec<MenuItem<SlashCmd>> {
         MenuItem::new("/account", "Manage global provider accounts", SlashCmd::Account),
         MenuItem::new(
             "/feedback",
-            "Task feedback ratings: mode [ask|auto|off] | recent [n] | revise <id|agent-id>",
+            "Task ratings: recent [n] | revise <id|agent-id> <verdict> [rationale]",
             SlashCmd::Feedback,
         ),
         MenuItem::new(
@@ -1299,9 +1299,6 @@ struct App {
     ask_user_rx: crate::tool::ask_user::AskUserReceiver,
     /// The open `ask_user` overlay (owns every key while open).
     ask_user: Option<AskUserPrompt>,
-    /// Task feedback: finished agents waiting to be rated
-    /// (`crate::mode::feedback_prompt`).
-    feedback: crate::mode::feedback_prompt::FeedbackState,
     /// `/profile create <name>` in progress: while Some, Enter feeds the
     /// input line to the wizard and Esc / Ctrl-C cancel it.
     profile_wizard: Option<ProfileWizard>,
@@ -1631,7 +1628,6 @@ impl App {
             ask_user_tool,
             ask_user_rx,
             ask_user: None,
-            feedback: Default::default(),
             profile_wizard: None,
             account_editor: None,
             backup_prompt: None,
@@ -2711,8 +2707,8 @@ fn argument_candidates(line: &str, home: Option<&std::path::Path>, active: &str)
             ("test", "Probe an account's endpoint"), ("import", "Import legacy profiles as accounts"),
         ]),
         "/feedback" => (SlashCmd::Feedback, &[
-            ("mode", "Show or set: ask | auto | off"), ("recent", "Show the latest ratings"),
-            ("revise", "Change a rating (by id or agent id)"),
+            ("recent", "Show the latest ratings"),
+            ("revise", "Correct a rating: <id|agent-id> <verdict> [rationale]"),
         ]),
         "/backup" => (SlashCmd::Backup, &[
             ("export", "Write a timestamped encrypted backup in the current directory (asks for a password)"),
@@ -3442,7 +3438,7 @@ fn worker_usage_status_lines(usage: Option<&crate::agent_registry::WorkerUsage>,
     block.lines
 }
 
-/// The decision service as shown in status: model and host only, so URL
+/// The decision service as shown in status: host (and model, if set) only, so URL
 /// userinfo, paths or query strings never reach the screen.
 fn decision_service_label(d: &crate::config::DecisionService) -> String {
     crate::mode::agents_strip::sanitize(&format!("SystemOne {} · timeout {} ms", d.display(), d.timeout().as_millis()))
@@ -4235,188 +4231,50 @@ fn handle_ask_user_key(term: &mut Term, app: &mut App, k: KeyEvent) -> Result<bo
 }
 
 // ─────────────────────────────────────────────────────────────────────
-// Task feedback (`crate::feedback`, `crate::mode::feedback_prompt`)
+// Task ratings (`crate::feedback`, `crate::mode::feedback_prompt`)
 // ─────────────────────────────────────────────────────────────────────
 
-/// A turn is starting (or got steered) with `text`: queue every agent
-/// whose finish notice it carries; a plain prompt sets the language.
-fn feedback_note_turn_text(app: &mut App, text: &str) {
-    let ids = crate::mode::feedback_prompt::finished_ids(text, report_header);
-    if ids.is_empty() {
-        app.feedback.lang = Some(crate::feedback::detect_lang(text));
-        return;
-    }
-    if app.settings_file.feedback.mode() == crate::feedback::Mode::Off {
-        return;
-    }
-    let Some(reg) = crate::agent_registry::global() else { return };
-    let snap = reg.snapshot();
-    for id in ids {
-        if let Some(e) = snap.iter().find(|e| e.id == id) {
-            if !app.feedback.seen.contains(&e.dir) && !app.feedback.awaiting_turn.contains(&e.dir) {
-                app.feedback.awaiting_turn.push(e.dir.clone());
-            }
-        }
-    }
-}
-
-/// Background review of one agent (Esc on the question, or mode=auto).
-fn feedback_spawn_review(app: &App, facts: crate::feedback::AgentFacts) {
-    let cfg = app.settings_file.feedback.clone();
-    if !cfg.eligible(&facts) {
-        return;
-    }
-    let sid = Some(app.session_id.clone());
-    let repo = app.cwd.clone();
-    tokio::spawn(crate::feedback::review_and_record(facts, cfg, sid, repo));
-}
-
-fn feedback_open(app: &mut App, purpose: crate::mode::feedback_prompt::Purpose, questions: Vec<crate::tool::ask_user::Question>, lang: crate::feedback::Lang) {
-    let (request, rx) = crate::tool::ask_user::AskUserRequest::local(questions);
-    let view = crate::mode::ask_user::AskView::new(request.questions.clone());
-    app.ask_user = Some(AskUserPrompt { view, request });
-    app.feedback.open = Some(crate::mode::feedback_prompt::Pending { purpose, lang, rx });
-}
-
-fn feedback_lang_code(lang: crate::feedback::Lang) -> &'static str {
-    match lang {
-        crate::feedback::Lang::Zh => "zh",
-        crate::feedback::Lang::En => "en",
-    }
-}
-
-/// Collect a finished question, and once the TUI is idle open the next
-/// one (or hand the agent to the reviewer). Never blocks.
-fn poll_feedback(term: &mut Term, app: &mut App, idle: bool) -> Result<()> {
-    use crate::mode::feedback_prompt::{self as fp, Purpose};
-    use tokio::sync::oneshot::error::TryRecvError;
-    if let Some(p) = app.feedback.open.as_mut() {
-        let reply = match p.rx.try_recv() {
-            Ok(r) => Some(r),
-            Err(TryRecvError::Empty) => return Ok(()),
-            Err(TryRecvError::Closed) => None,
-        };
-        let Some(p) = app.feedback.open.take() else { return Ok(()) };
-        let answer = reply.as_ref().and_then(fp::read_reply);
-        match (p.purpose, answer) {
-            (Purpose::Rate(facts), Some((verdict, rationale))) => {
-                let mut row = crate::feedback::Rating::new(&facts, verdict, "user");
-                row.session_id = Some(app.session_id.clone());
-                row.language = Some(feedback_lang_code(p.lang).into());
-                row.rationale = rationale;
-                if crate::feedback::record(row).is_none() {
-                    dim_line(term, "  feedback not saved (see debug log)")?;
-                }
-            }
-            // Esc: no verdict from the user; the reviewer judges instead.
-            (Purpose::Rate(facts), None) => feedback_spawn_review(app, facts),
-            (Purpose::Revise { reference }, Some((verdict, rationale))) => {
-                let res = crate::feedback::Store::open_default()
-                    .and_then(|mut s| s.revise(&reference, verdict, rationale.as_deref(), "user"));
-                match res {
-                    Ok(r) => dim_line(term, &format!("  feedback #{} revised → {}", r.id, r.verdict))?,
-                    Err(e) => dim_line(term, &format!("  feedback: {e}"))?,
-                }
-            }
-            (Purpose::Revise { .. }, None) => dim_line(term, "  feedback revise cancelled")?,
-        }
-        redraw(term, app)?;
-    }
-    if !idle {
-        return Ok(());
-    }
-    // The turn that received these finish notices is over.
-    let done: Vec<_> = app.feedback.awaiting_turn.drain(..).collect();
-    for dir in done {
-        if app.feedback.seen.insert(dir.clone()) {
-            app.feedback.ready.push_back(dir);
-        }
-    }
-    if app.feedback.ready.is_empty()
-        || app.ask_user.is_some()
-        || app.sudo_pending.is_some()
-        || !app.input.is_empty()
-    {
-        return Ok(());
-    }
-    let lang = app.feedback.lang.unwrap_or(crate::feedback::Lang::En);
-    while let Some(dir) = app.feedback.ready.pop_front() {
-        let Some(facts) = crate::feedback::AgentFacts::from_dir(&dir) else { continue };
-        if matches!(crate::feedback::Store::open_default().and_then(|s| s.for_archive(&dir)), Ok(Some(_))) {
-            continue;
-        }
-        // A running /goal or /loop is unattended: review, don't ask.
-        let interactive = app.goal.is_none() && app.loop_state.is_none();
-        match fp::route(&app.settings_file.feedback, &facts, interactive) {
-            None => continue,
-            Some(false) => feedback_spawn_review(app, facts),
-            Some(true) => {
-                let qs = fp::rate_questions(&facts, lang);
-                feedback_open(app, Purpose::Rate(facts), qs, lang);
-                redraw(term, app)?;
-                return Ok(());
-            }
-        }
-    }
-    Ok(())
-}
-
 /// `/feedback …`
-fn handle_feedback_command(term: &mut Term, app: &mut App, arg: &str) -> Result<()> {
-    use crate::mode::feedback_prompt::{self as fp, FeedbackCmd, Purpose};
-    let show = |app: &App| {
-        let cfg = &app.settings_file.feedback;
-        vec![
-            format!("feedback mode: {}", cfg.mode().as_str()),
-            format!("min duration:  {}s", cfg.min_duration_secs()),
-            format!("reviewer:      {}", cfg.reviewer.as_deref().unwrap_or("(auto: frontier model from routing)")),
+fn handle_feedback_command(term: &mut Term, arg: &str) -> Result<()> {
+    use crate::mode::feedback_prompt::{self as fp, FeedbackCmd};
+    let lines = match fp::parse_args(arg) {
+        FeedbackCmd::Status => vec![
+            "task ratings: the orchestrator rates each finished agent with `review_agent`".to_string(),
             format!(
-                "store:         {}",
+                "store: {}",
                 crate::feedback::db_path().map(|p| p.display().to_string()).unwrap_or_else(|| "(unavailable)".into())
             ),
             fp::USAGE.to_string(),
-        ]
-    };
-    match fp::parse_args(arg) {
-        FeedbackCmd::Status | FeedbackCmd::Mode(None) => command_lines(term, show(app))?,
-        FeedbackCmd::Mode(Some(m)) => {
-            app.settings_file.feedback.mode = Some(m);
-            let msg = match crate::settings_toml::save(&app.settings_file) {
-                Ok(()) => format!("feedback mode set to {} (saved)", m.as_str()),
-                Err(e) => format!("feedback mode set to {} for this session; saving failed: {e}", m.as_str()),
-            };
-            if m == crate::feedback::Mode::Off {
-                app.feedback.ready.clear();
-                app.feedback.awaiting_turn.clear();
+        ],
+        FeedbackCmd::Recent(n) => match crate::feedback::Store::open_default().and_then(|s| s.recent(n)) {
+            Ok(rows) => crate::feedback::format_recent(&rows),
+            Err(e) => vec![format!("feedback: {e}")],
+        },
+        FeedbackCmd::Show(reference) => match crate::feedback::Store::open_default().and_then(|s| s.resolve(&reference)) {
+            Ok(Some(r)) => {
+                let met = crate::feedback::checklist_counts(r.checklist.as_deref())
+                    .map(|(m, t)| format!(", {m}/{t} items met"))
+                    .unwrap_or_default();
+                vec![
+                    format!("rating #{} ({}, \"{}\") is {} by {}{met}", r.id, r.agent_id, r.task_description, r.verdict, r.rater),
+                    format!("to correct it: /feedback revise {} <solved|solved_with_regressions|not_solved|unsure> [rationale]", r.id),
+                ]
             }
-            command_lines(term, [msg])?;
-        }
-        FeedbackCmd::Recent(n) => {
-            let lines = match crate::feedback::Store::open_default().and_then(|s| s.recent(n)) {
-                Ok(rows) => crate::feedback::format_recent(&rows),
+            Ok(None) => vec![format!("feedback: no rating matches `{reference}`")],
+            Err(e) => vec![format!("feedback: {e}")],
+        },
+        FeedbackCmd::Revise { reference, verdict, rationale } => {
+            let res = crate::feedback::Store::open_default().and_then(|mut s| {
+                s.revise(&reference, verdict, rationale.as_deref(), crate::feedback::RATER_USER)
+            });
+            match res {
+                Ok(r) => vec![format!("rating #{} ({}) revised → {} by user", r.id, r.agent_id, r.verdict)],
                 Err(e) => vec![format!("feedback: {e}")],
-            };
-            command_lines(term, lines)?;
-        }
-        FeedbackCmd::Revise(reference) => {
-            if app.ask_user.is_some() || app.feedback.open.is_some() {
-                return command_lines(term, ["feedback: answer the open question first".into()]);
-            }
-            match crate::feedback::Store::open_default().and_then(|s| s.resolve(&reference)) {
-                Ok(Some(r)) => {
-                    let lang = app.feedback.lang.unwrap_or_else(|| crate::feedback::detect_lang(&r.task_description));
-                    command_lines(term, [format!("feedback #{} ({}) is currently {} by {}", r.id, r.agent_id, r.verdict, r.rater)])?;
-                    let qs = fp::revise_questions(&r.task_description, lang);
-                    feedback_open(app, Purpose::Revise { reference: r.id.to_string() }, qs, lang);
-                    redraw(term, app)?;
-                }
-                Ok(None) => command_lines(term, [format!("feedback: no rating matches `{reference}`")])?,
-                Err(e) => command_lines(term, [format!("feedback: {e}")])?,
             }
         }
-        FeedbackCmd::Usage(msg) => command_lines(term, [msg])?,
-    }
-    Ok(())
+        FeedbackCmd::Usage(msg) => vec![msg],
+    };
+    command_lines(term, lines)
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -4654,9 +4512,7 @@ async fn run_app(
                     // result; on a failed send (turn ending right now)
                     // the text is kept for the next idle pick, never
                     // lost, never duplicated.
-                    if let Some(text) = send_agent_reports_to_turn(steer_tx_slot.as_ref(), &mut agent_report_slot) {
-                        feedback_note_turn_text(app, &text);
-                    }
+                    send_agent_reports_to_turn(steer_tx_slot.as_ref(), &mut agent_report_slot);
                 }
                 // A bash call asking to run sudo (`crate::sudo`, mode
                 // "ask"): show it and hold keys for the answer.
@@ -4681,9 +4537,6 @@ async fn run_app(
                 {
                     hand_off_to_background(term, app, &agent_slot, false, None).await?;
                 }
-                // Task feedback: rate finished agents once their
-                // summarizing turn is over (never while anything runs).
-                poll_feedback(term, app, idle)?;
                 if let Some(text) = poll_goal_and_loop(term, app, &agent_slot, idle).await? {
                     handle_action(
                         KeyAction::StartTurn(text),
@@ -5318,7 +5171,7 @@ async fn handle_action(
             }
         }
         KeyAction::Feedback(arg) => {
-            handle_feedback_command(term, app, &arg)?;
+            handle_feedback_command(term, &arg)?;
         }
         KeyAction::Account(arg) => {
             let mut slot = agent_slot.lock().await;
@@ -6837,7 +6690,6 @@ async fn handle_action(
                 return Ok(());
             }
             render_prompt_echo(term, app, &msg)?;
-            feedback_note_turn_text(app, &msg);
             app.turn_tool_calls = 0;
             let (tx, rx) = mpsc::channel::<AgentEvent>(64);
             let (steer_tx_inner, steer_rx) = mpsc::channel::<SteerMessage>(32);
@@ -7058,13 +6910,12 @@ fn pick_follow_up_with_registry(
 /// failed send — no turn ever ran, or the turn just ended — the text
 /// is pushed back onto `agent_report_slot` rather than dropped; the
 /// next idle `pick_follow_up` call finds it there first.
-/// Returns the text when it reached the running turn.
 fn send_agent_reports_to_turn(
     steer_tx: Option<&mpsc::Sender<SteerMessage>>,
     agent_report_slot: &mut std::collections::VecDeque<String>,
-) -> Option<String> {
+) {
     let reg = crate::agent_registry::global();
-    send_agent_reports_to_turn_with_registry(steer_tx, agent_report_slot, reg.as_deref())
+    send_agent_reports_to_turn_with_registry(steer_tx, agent_report_slot, reg.as_deref());
 }
 
 /// Same as [`send_agent_reports_to_turn`], but with an explicit
@@ -7073,17 +6924,19 @@ fn send_agent_reports_to_turn_with_registry(
     steer_tx: Option<&mpsc::Sender<SteerMessage>>,
     agent_report_slot: &mut std::collections::VecDeque<String>,
     reg: Option<&crate::agent_registry::AgentRegistry>,
-) -> Option<String> {
-    let reg = reg?;
-    let text = reg.take_reports()?;
+) {
+    let Some(reg) = reg else {
+        return;
+    };
+    let Some(text) = reg.take_reports() else {
+        return;
+    };
     let sent = steer_tx
         .map(|tx| tx.try_send(SteerMessage::FollowUp { text: text.clone() }).is_ok())
         .unwrap_or(false);
     if !sent {
         agent_report_slot.push_front(text);
-        return None;
     }
-    Some(text)
 }
 
 /// Route a mid-stream message into the running turn, or queue it as the
@@ -15375,7 +15228,7 @@ pool = ["office/worker", "other/*"]
             ("Config", work.to_str().unwrap()),
             ("Orchestrator", "office/lead"),
             ("Workers", "office/worker, other/*"),
-            ("Decision", "SystemOne jev-1.13.0 @ decide.example · timeout 1000 ms"),
+            ("Decision", "SystemOne jev-1.13.0 @ decide.example · timeout 3000 ms"),
             ("Preference", "Auto"),
             ("Error", "could not load config"),
         ] {
@@ -15553,7 +15406,7 @@ pool = ["office/worker", "other/*"]
         let (old, _) = reg.reserve(dir.path()).unwrap();
         let mut route = RouteRecord {
             account: Some("office".into()), model: Some("org/worker".into()),
-            source: Some("decision".into()), reason: Some("small\nedit\x1b\u{202e}".into()),
+            source: Some("decision".into()), reason: Some("small\nedit\x1b\u{202e}".into()), ..Default::default()
         };
         reg.record_route(&old, route.clone(), true);
         let mut notices = reg.subscribe_route_notices();
@@ -15573,7 +15426,7 @@ pool = ["office/worker", "other/*"]
         let (id, _) = reg.reserve(dir.path()).unwrap();
         let route = RouteRecord {
             account: Some("@legacy".into()), model: Some("東京".repeat(40)),
-            source: Some("default".into()), reason: None,
+            source: Some("default".into()), reason: None, ..Default::default()
         };
         reg.record_route_with_note(&id, route, true, Some("decision fallback: decision service timed out"));
         let line = worker_route_line(notices.try_recv().unwrap());

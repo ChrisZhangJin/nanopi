@@ -170,6 +170,16 @@ pub struct AgentInfo {
     transcript_start: Option<u64>,
     pending_tool: Option<PendingTool>,
     last_state_for_reread: AgentState,
+    /// The attempt's working directory (its transcript `session` line);
+    /// tool paths under it are shown relative.
+    cwd: Option<String>,
+    /// `tool_call` entries counted so far in this attempt, and the byte
+    /// offset in the transcript up to which they were counted: each
+    /// refresh scans only the newly appended bytes.
+    tool_calls: usize,
+    calls_scanned: u64,
+    /// A valid `[progress k/N]` marker arrived for this attempt.
+    reported: bool,
 }
 
 fn display_model(entry: &AgentEntry) -> Option<String> {
@@ -216,6 +226,10 @@ impl AgentInfo {
             transcript_start: entry.transcript_start,
             pending_tool: None,
             last_state_for_reread: entry.state,
+            cwd: None,
+            tool_calls: 0,
+            calls_scanned: 0,
+            reported: false,
         };
         info.reread_brief_and_report();
         info
@@ -269,7 +283,7 @@ impl AgentInfo {
     /// `None` while there is no step count to measure against.
     pub fn shown_fraction(&self, now: Instant) -> Option<f64> {
         let total = self.total_steps();
-        if total == 0 {
+        if total == 0 || !self.reported {
             return None;
         }
         let target = self.steps_done.min(total) as f64 / total as f64;
@@ -281,9 +295,39 @@ impl AgentInfo {
         Some(self.ease_from + (target - self.ease_from) * e)
     }
 
+    /// Whether the agent has reported a valid `[progress k/N]` marker (or
+    /// the brief lists steps); otherwise the bar is indeterminate.
+    pub fn has_progress(&self) -> bool {
+        self.reported && self.total_steps() > 0
+    }
+
+    /// Honest busy counts for an agent without a progress marker:
+    /// `12 calls · 4m12s`.
+    fn busy_counts(&self, now: Instant) -> String {
+        format!("{} · {}", self.calls_label(), format_elapsed(elapsed_secs_for(self, now)))
+    }
+
+    fn calls_label(&self) -> String {
+        let n = self.tool_calls;
+        format!("{n} call{}", if n == 1 { "" } else { "s" })
+    }
+
+    /// Tool calls made so far in the current attempt.
+    pub fn tool_calls(&self) -> usize {
+        self.tool_calls
+    }
+
     fn reread_activity(&mut self, now: Instant) {
+        let transcript = self.dir.join("transcript.jsonl");
+        if self.cwd.is_none() {
+            self.cwd = session_cwd(&transcript, self.transcript_start.unwrap_or(0));
+        }
+        let start = self.transcript_start.unwrap_or(0).max(self.calls_scanned);
+        let (added, scanned) = count_tool_calls(&transcript, start);
+        self.tool_calls += added;
+        self.calls_scanned = scanned;
         (self.activity, self.pending_tool) = tail_activity(
-            &self.dir.join("transcript.jsonl"), self.transcript_start, now,
+            &transcript, self.transcript_start, self.cwd.as_deref(), now,
         );
         if let Some(pid) = self.pid {
             let path = crate::agent::steps::progress_path(&self.dir, pid);
@@ -293,7 +337,10 @@ impl AgentInfo {
                     if self.steps.is_empty() {
                         self.planned = total;
                     }
-                    if total == self.total_steps() && done > self.steps_done {
+                    if total == self.total_steps() && !self.reported {
+                        self.reported = true;
+                    }
+                    if self.reported && total == self.total_steps() && done > self.steps_done {
                         self.ease_from = self.shown_fraction(now).unwrap_or(0.0);
                         self.ease_at = Some(now);
                         self.steps_done = done;
@@ -360,60 +407,302 @@ fn tail_with_offsets(path: &std::path::Path) -> (Vec<(u64, String)>, bool) {
     (lines, start > 0)
 }
 
+/// Most bytes [`count_tool_calls`] reads per refresh; a backlog (an agent
+/// first seen mid-run) is caught up over a few refreshes.
+const CALL_SCAN_CHUNK: u64 = 1024 * 1024;
+
+/// Count `tool_call` lines in the complete lines appended after byte
+/// `from`; returns the count and the offset just past the last complete
+/// line scanned (a half-written last line is left for the next scan).
+fn count_tool_calls(path: &std::path::Path, from: u64) -> (usize, u64) {
+    let Ok(mut file) = std::fs::File::open(path) else { return (0, from); };
+    let Ok(len) = file.metadata().map(|m| m.len()) else { return (0, from); };
+    if len <= from || file.seek(SeekFrom::Start(from)).is_err() { return (0, from); }
+    let mut bytes = Vec::new();
+    if file.take(CALL_SCAN_CHUNK).read_to_end(&mut bytes).is_err() { return (0, from); }
+    let Some(end) = bytes.iter().rposition(|b| *b == b'\n') else {
+        // One line longer than the chunk: skip it rather than stall.
+        return (0, if bytes.len() as u64 >= CALL_SCAN_CHUNK { from + bytes.len() as u64 } else { from });
+    };
+    let calls = bytes[..end].split(|b| *b == b'\n')
+        .filter(|line| line.windows(18).any(|w| w == b"\"type\":\"tool_call\""))
+        .count();
+    (calls, from + end as u64 + 1)
+}
+
+/// The `cwd` of the transcript `session` line starting at byte `at`.
+fn session_cwd(path: &std::path::Path, at: u64) -> Option<String> {
+    let mut file = std::fs::File::open(path).ok()?;
+    file.seek(SeekFrom::Start(at)).ok()?;
+    let mut bytes = Vec::new();
+    file.take(16 * 1024).read_to_end(&mut bytes).ok()?;
+    let line = bytes.split(|b| *b == b'\n').next()?;
+    let v: serde_json::Value = serde_json::from_slice(line).ok()?;
+    (v["type"] == "session").then(|| v["cwd"].as_str().map(display_safe)).flatten().filter(|c| !c.is_empty())
+}
+
 #[derive(Debug, Clone)]
 struct PendingTool {
     label: String,
     started: Option<Instant>,
 }
 
-/// Recognize only simple, literal invocations. This is not a shell parser:
-/// quotes, escapes, substitutions, control operators, and even newlines
-/// make the entire command opaque rather than labelling just its first part.
-/// Every returned label is a constant, never a slice of the command.
-fn command_summary(command: &str) -> Option<&'static str> {
-    if !command.bytes().all(|b| {
-        b.is_ascii_alphanumeric() || b" \t-_.:/=,@+%".contains(&b)
-    }) {
-        return None;
+/// Display-safe one-line text: drops escape sequences (CSI/OSC/other ESC
+/// forms), every control char (C0, C1, DEL), bidi overrides and zero-width
+/// format chars, collapses whitespace, and keeps only the first non-blank
+/// line (with ` …` when more lines followed). Nothing left can move the
+/// cursor or restyle the terminal.
+pub(crate) fn display_safe(s: &str) -> String {
+    let mut lines = s.split(['\n', '\r', '\u{2028}', '\u{2029}', '\u{0b}', '\u{0c}', '\u{85}'])
+        .map(clean_line)
+        .filter(|l| !l.is_empty());
+    let first = lines.next().unwrap_or_default();
+    if lines.next().is_some() { format!("{first} …") } else { first }
+}
+
+fn clean_line(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' || c == '\u{9b}' || c == '\u{9d}' {
+            let kind = if c == '\u{9b}' { Some('[') } else if c == '\u{9d}' { Some(']') } else { chars.next() };
+            match kind {
+                // CSI: parameters/intermediates up to a final byte 0x40..=0x7e.
+                Some('[') => { for n in chars.by_ref() { if ('\u{40}'..='\u{7e}').contains(&n) { break; } } }
+                // OSC/DCS/PM/APC/SOS: up to BEL or ST (ESC \).
+                Some(']' | 'P' | '^' | '_' | 'X') => {
+                    while let Some(n) = chars.next() {
+                        if n == '\u{07}' || n == '\u{9c}' { break; }
+                        if n == '\u{1b}' { chars.next(); break; }
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if c == '\t' { out.push(' '); continue; }
+        if c.is_control() || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}') {
+            continue;
+        }
+        out.push(c);
     }
-    let mut words = command.split_ascii_whitespace();
-    match (words.next()?, words.next()) {
-        ("cargo", Some("test")) => Some("cargo test"),
-        ("cargo", Some("check")) => Some("cargo check"),
-        ("cargo", Some("build")) => Some("cargo build"),
-        ("cargo", Some("clippy")) => Some("cargo clippy"),
-        ("cargo", Some("fmt")) => Some("cargo fmt"),
-        ("git", Some("status")) => Some("git status"),
-        ("git", Some("diff")) => Some("git diff"),
-        ("git", Some("log")) => Some("git log"),
-        ("npm", Some("test")) => Some("npm test"),
-        ("npm", Some("run")) => Some("npm run"),
-        ("cargo", _) => Some("cargo"),
-        ("git", _) => Some("git"),
-        ("npm", _) => Some("npm"),
-        ("curl", _) => Some("curl"),
-        ("make", _) => Some("make"),
-        ("pytest", _) => Some("pytest"),
-        ("rg", _) => Some("rg"),
-        _ => None,
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+const SENSITIVE: [&str; 6] = ["KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL"];
+
+fn sensitive_name(name: &str) -> bool {
+    let name = name.trim_start_matches('-').to_ascii_uppercase();
+    !name.is_empty() && SENSITIVE.iter().any(|s| name.contains(s))
+}
+
+fn quote_open(value: &str) -> Option<char> {
+    let q = value.chars().next().filter(|c| *c == '"' || *c == '\'')?;
+    (value.len() < 2 || !value[1..].ends_with(q)).then_some(q)
+}
+
+/// Words up to and including the one closing quote `q` are redacted.
+fn skip_quoted(words: &[&str], mut i: usize, q: char) -> usize {
+    while i < words.len() {
+        let done = words[i].ends_with(q);
+        i += 1;
+        if done { break; }
+    }
+    i
+}
+
+fn redact_url_userinfo(word: &str) -> String {
+    let mut out = String::new();
+    let mut rest = word;
+    while let Some(at) = rest.find("://") {
+        let (head, tail) = rest.split_at(at + 3);
+        out.push_str(head);
+        let auth_end = tail.find(['/', '?', '#', ' ', '"', '\'']).unwrap_or(tail.len());
+        if let Some(userinfo) = tail[..auth_end].rfind('@') {
+            out.push_str("***");
+            rest = &tail[userinfo..];
+        } else {
+            rest = tail;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn looks_secret(run: &str) -> bool {
+    const PREFIXES: [&str; 10] = ["sk-", "sk_", "ghp_", "gho_", "ghs_", "ghu_", "github_pat_", "glpat-", "xoxb-", "xoxp-"];
+    if run.len() >= 12 && (PREFIXES.iter().any(|p| run.starts_with(p)) || (run.starts_with("AKIA") && run.len() >= 16)) {
+        return true;
+    }
+    if run.len() < 32 { return false; }
+    let digits = run.bytes().filter(u8::is_ascii_digit).count();
+    let letters = run.bytes().filter(u8::is_ascii_alphabetic).count();
+    let seps = run.bytes().filter(|b| matches!(b, b'_' | b'-')).count();
+    digits >= 3 && letters >= 3 && seps * 8 < run.len()
+}
+
+/// Replace high-entropy runs (API keys, tokens, long hex/base64) and the
+/// values of embedded sensitive `name=value` pairs (URL query strings,
+/// `a=1,api_key=x`) with `***`.
+fn redact_entropy(word: &str) -> String {
+    let mut out = String::new();
+    let mut run = String::new();
+    let mut hide_next = false;
+    let flush = |run: &mut String, out: &mut String, hide: bool| {
+        out.push_str(if !run.is_empty() && (hide || looks_secret(run)) { "***" } else { run });
+        run.clear();
+    };
+    for c in word.chars() {
+        if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+' | '/' | '.') {
+            run.push(c);
+        } else {
+            let hide = std::mem::take(&mut hide_next);
+            let name_is_secret = c == '=' && !hide && sensitive_name(&run);
+            flush(&mut run, &mut out, hide);
+            out.push(c);
+            hide_next = name_is_secret;
+        }
+    }
+    flush(&mut run, &mut out, hide_next);
+    out
+}
+
+/// Redact secrets in display-safe, whitespace-collapsed text.
+pub(crate) fn redact(text: &str) -> String {
+    let words: Vec<&str> = text.split(' ').filter(|w| !w.is_empty()).collect();
+    let mut out: Vec<String> = Vec::with_capacity(words.len());
+    let mut i = 0;
+    while i < words.len() {
+        let word = words[i];
+        i += 1;
+        let bare = word.trim_start_matches(['"', '\'']);
+        let lower = bare.to_ascii_lowercase();
+        // Authorization header: everything after the colon is redacted (the
+        // rest of the quoted string, else the next word or `Bearer <word>`).
+        if let Some(pos) = lower.find("authorization:") {
+            let cut = word.len() - bare.len() + pos + "authorization:".len();
+            let inline = &word[cut..];
+            let quote = word.chars().next().filter(|c| *c == '"' || *c == '\'');
+            out.push(format!("{}***", &word[..cut]));
+            match quote {
+                Some(q) if !inline.ends_with(q) => i = skip_quoted(&words, i, q),
+                _ if inline.is_empty() => {
+                    if words.get(i).is_some_and(|n| matches!(n.to_ascii_lowercase().as_str(), "bearer" | "basic" | "token")) {
+                        i += 1;
+                    }
+                    i = (i + 1).min(words.len());
+                }
+                _ => {}
+            }
+            if let Some(q) = quote { out.last_mut().unwrap().push(q); }
+            continue;
+        }
+        if lower == "bearer" {
+            out.push(word.to_owned());
+            if let Some(next) = words.get(i) {
+                let q = next.chars().last().filter(|c| *c == '"' || *c == '\'');
+                out.push(format!("***{}", q.map(String::from).unwrap_or_default()));
+                i += 1;
+            }
+            continue;
+        }
+        // NAME=value / --name=value with a sensitive name.
+        if let Some((name, value)) = bare.split_once('=') {
+            if sensitive_name(name) && !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+                out.push(format!("{}{name}=***", &word[..word.len() - bare.len()]));
+                if let Some(q) = quote_open(value) { i = skip_quoted(&words, i, q); }
+                continue;
+            }
+        }
+        // --token value / -password value.
+        if word.starts_with('-') && !word.contains('=') && sensitive_name(word) {
+            out.push(word.to_owned());
+            if let Some(next) = words.get(i) {
+                if !next.starts_with('-') {
+                    i += 1;
+                    if let Some(q) = quote_open(next) { i = skip_quoted(&words, i, q); }
+                    out.push("***".into());
+                }
+            }
+            continue;
+        }
+        out.push(redact_entropy(&redact_url_userinfo(word)));
+    }
+    out.join(" ")
+}
+
+/// Drop leading `cd <dir> &&` / `cd <dir>;` and `export X=… &&` prefixes.
+fn strip_command_prefixes(mut cmd: &str) -> &str {
+    loop {
+        let t = cmd.trim_start();
+        let first = t.split(|c: char| c.is_whitespace() || c == ';' || c == '&').next().unwrap_or("");
+        if !matches!(first, "cd" | "pushd" | "export" | "set" | "source" | ".") { return t; }
+        let amp = t.find("&&").map(|p| (p, 2));
+        let semi = t.find(';').map(|p| (p, 1));
+        let Some((pos, len)) = [amp, semi].into_iter().flatten().min_by_key(|(p, _)| *p) else { return t; };
+        let rest = t[pos + len..].trim_start();
+        if rest.is_empty() { return t; }
+        cmd = rest;
     }
 }
 
-/// Both live status and scrollback history use the same safe label.
-fn tool_summary(tool: &str, args: Option<&serde_json::Value>) -> String {
-    if tool == "bash" {
-        return args.and_then(|a| a.get("command")?.as_str())
-            .and_then(command_summary)
-            .unwrap_or("bash")
-            .to_owned();
+/// Sanitized + redacted one-line form of a shell command.
+fn command_summary(command: &str) -> String {
+    redact(strip_command_prefixes(&display_safe(command)))
+}
+
+fn arg_str<'a>(args: Option<&'a serde_json::Value>, key: &str) -> Option<&'a str> {
+    args?.get(key)?.as_str().filter(|s| !s.trim().is_empty())
+}
+
+/// `path` relative to `cwd` when it lies under it.
+fn relative_path(path: &str, cwd: Option<&str>) -> String {
+    if let Some(cwd) = cwd.map(|c| c.trim_end_matches('/')).filter(|c| !c.is_empty()) {
+        if path == cwd { return ".".into(); }
+        if let Some(rest) = path.strip_prefix(cwd).and_then(|r| r.strip_prefix('/')) {
+            if !rest.is_empty() { return rest.to_owned(); }
+        }
     }
-    truncate_to_width(&sanitize(tool), 40)
+    path.to_owned()
+}
+
+/// Upper bound on the label length kept in memory; callers clip to width.
+const SUMMARY_MAX_WIDTH: usize = 200;
+
+/// One helper for both live status and scrollback history: the tool and
+/// its most useful argument, sanitized and redacted.
+fn tool_summary(tool: &str, args: Option<&serde_json::Value>, cwd: Option<&str>) -> String {
+    let safe = |s: &str| redact(&display_safe(s));
+    let name = truncate_to_width(&display_safe(tool), 40);
+    let name = if name.is_empty() { "tool".to_owned() } else { name };
+    let path = |key: &str| arg_str(args, key).map(|p| safe(&relative_path(&display_safe(p), cwd)));
+    let text = match tool {
+        "bash" => match arg_str(args, "command").map(command_summary).filter(|c| !c.is_empty()) {
+            Some(cmd) => format!("$ {cmd}"),
+            None => "bash".to_owned(),
+        },
+        "read" | "edit" | "write" | "ls" => match path("path") {
+            Some(p) => format!("{name} {p}"),
+            None => name,
+        },
+        "grep" | "find" => {
+            let mut s = name;
+            if let Some(pattern) = arg_str(args, "pattern").map(safe) { s.push_str(&format!(" {pattern}")); }
+            if let Some(p) = path("path").filter(|p| p != ".") { s.push_str(&format!(" in {p}")); }
+            s
+        }
+        _ => match ["description", "label"].iter().find_map(|k| arg_str(args, k)).map(safe) {
+            Some(d) => format!("{name} · {d}"),
+            None => name,
+        },
+    };
+    clip_label(&text, SUMMARY_MAX_WIDTH)
 }
 
 /// Read at most the last [`TRANSCRIPT_TAIL_BYTES`] of `path` and return the
 /// last [`ACTIVITY_LINES`] formatted `tool_call` entries. Malformed or
 /// partial trailing lines are ignored; a missing file yields no activity.
-fn tail_activity(path: &std::path::Path, attempt: Option<u64>, now: Instant) -> (Vec<String>, Option<PendingTool>) {
+fn tail_activity(path: &std::path::Path, attempt: Option<u64>, cwd: Option<&str>, now: Instant) -> (Vec<String>, Option<PendingTool>) {
     let (lines, _) = tail_with_offsets(path);
     let wall_now = chrono::Utc::now();
     let mut pending = Vec::<(String, PendingTool)>::new();
@@ -433,7 +722,7 @@ fn tail_activity(path: &std::path::Path, attempt: Option<u64>, now: Instant) -> 
         }
         if typ != Some("tool_call") { continue; }
         let tool_name = v["tool_name"].as_str().unwrap_or("tool");
-        let summary = tool_summary(tool_name, v.get("arguments"));
+        let summary = tool_summary(tool_name, v.get("arguments"), cwd);
         if live {
             if let Some(id) = v["id"].as_str().filter(|id| !id.is_empty()) {
                 let started = v["timestamp"].as_str().and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
@@ -519,6 +808,10 @@ impl AgentsView {
                     info.ease_from = 0.0;
                     info.ease_at = None;
                     info.last_activity_read = None;
+                    info.cwd = None;
+                    info.tool_calls = 0;
+                    info.calls_scanned = 0;
+                    info.reported = false;
                 }
                 if state_changed {
                     if entry.state.is_terminal() && info.finished_seen.is_none() {
@@ -708,7 +1001,16 @@ fn agent_line(info: &AgentInfo, name_w: usize, width: usize, now: Instant) -> St
         format!("{WORKER_GLYPH} {who}{name}{name_pad}  {}", info.activity.last().cloned().unwrap_or_else(|| status_text(info)))
     };
     let total = info.total_steps();
-    let meter = if total == 0 || width < 24 {
+    let busy = info.state == AgentState::Running && !info.has_progress();
+    let meter = if busy {
+        if width < 45 {
+            String::new()
+        } else {
+            let ms = now.saturating_duration_since(info.started).as_millis();
+            let bar: String = crate::mode::compact_bar::bar_cells(8, None, false, ms).into_iter().map(|(c, _)| c).collect();
+            format!(" {bar} {} ·", info.calls_label())
+        }
+    } else if total == 0 || width < 24 {
         String::new()
     } else if width < 45 {
         format!(" {}/{total}", info.steps_done)
@@ -776,7 +1078,9 @@ pub fn expanded_detail_lines(view: &AgentsView, width: usize, now: Instant) -> V
             let mark = if index < info.steps_done { "✓" } else { "○" };
             out.push(truncate_to_width(&format!("  {mark} {}. {}", index + 1, sanitize(step)), width));
         }
-        if info.steps.is_empty() && info.planned > 0 {
+        if info.state == AgentState::Running && !info.has_progress() {
+            out.push(truncate_to_width(&format!("  busy · {} (no progress reported yet)", info.busy_counts(now)), width));
+        } else if info.steps.is_empty() && info.planned > 0 {
             out.push(truncate_to_width(
                 &format!("  progress {}/{} steps (the agent's own plan)", info.steps_done, info.planned),
                 width,
@@ -918,8 +1222,10 @@ fn worker_row(info: &AgentInfo, name_w: usize, width: usize, now: Instant, index
         return (ratatui::text::Line::from(spans), content_col);
     }
     let total = info.total_steps();
+    let busy = info.state == AgentState::Running && !info.has_progress();
     let count = match (info.state, total) {
         (AgentState::Queued, _) => " queued".to_string(),
+        _ if busy => format!(" {}", info.calls_label()),
         (_, 0) => " plan…".to_string(),
         _ => format!(" {}/{total}", info.steps_done.min(total)),
     };
@@ -939,7 +1245,7 @@ fn worker_row(info: &AgentInfo, name_w: usize, width: usize, now: Instant, index
         room = push(Span::styled("▏", edge));
     }
     if (width >= 45 || info.state == AgentState::Queued) && room >= count_w {
-        let st = if total > 0 { Style::default().fg(Color::White).add_modifier(Modifier::BOLD) } else { dim };
+        let st = if total > 0 && !busy { Style::default().fg(Color::White).add_modifier(Modifier::BOLD) } else { dim };
         room = push(Span::styled(count, st));
     }
     if width >= 40 && info.state != AgentState::Queued && room >= 8 {
@@ -962,7 +1268,8 @@ fn running_detail(info: &AgentInfo, width: usize, content_col: usize, now: Insta
         room
     };
     let total = info.total_steps();
-    let count = if total == 0 { "plan…".into() } else { format!("{}/{total}", info.steps_done.min(total)) };
+    let busy = !info.has_progress();
+    let count = if busy { info.busy_counts(now) } else { format!("{}/{total}", info.steps_done.min(total)) };
     let count_w = display_width(&count);
     if width.saturating_sub(content_col) < count_w { return Line::default(); }
     if content_col > 0 { push(Span::raw(" ".repeat(content_col))); }
@@ -975,7 +1282,8 @@ fn running_detail(info: &AgentInfo, width: usize, content_col: usize, now: Insta
         }
         push(Span::styled("▏ ", dim));
     }
-    let remaining = push(Span::styled(count, Style::default().fg(Color::White).add_modifier(Modifier::BOLD)));
+    let count_style = if busy { Style::default().fg(Color::Gray) } else { Style::default().fg(Color::White).add_modifier(Modifier::BOLD) };
+    let remaining = push(Span::styled(count, count_style));
     if remaining >= 5 {
         push(Span::raw("  "));
         let activity = status_text(info);
@@ -1124,7 +1432,7 @@ mod tests {
         let mut view = AgentsView::new();
         view.refresh(&[e.clone()], now);
         let line = agent_line(&view.agents()[0], 10, 100, now);
-        assert!(!line.contains('░'), "no plan yet, no bar: {line}");
+        assert!(line.contains("0 calls · 0s") && !line.contains("0/"), "busy, not a fake 0/N: {line}");
         std::fs::write(crate::agent::steps::progress_path(d.path(), 4242), "1/4").unwrap();
         view.refresh(&[e.clone()], now + std::time::Duration::from_secs(2));
         let line = agent_line(&view.agents()[0], 10, 100, now);
@@ -1182,37 +1490,132 @@ mod tests {
     }
 
     #[test]
-    fn shell_summaries_recognize_only_literal_allowlisted_names() {
+    fn shell_summaries_strip_cd_prefixes_and_redact_secrets() {
         for (command, expected) in [
-            (" \tcargo\ttest --token=private", Some("cargo test")),
-            ("git diff private.txt", Some("git diff")),
-            ("npm run private-script", Some("npm run")),
-            ("cargo private-subcommand", Some("cargo")),
-            ("cargo --config private test", Some("cargo")),
-            ("private-executable test", None),
-            ("./cargo test", None),
-            ("TOKEN=private cargo test", None),
-            ("env cargo test", None),
-            ("cargo test && git diff", None),
-            ("cargo test; git diff", None),
-            ("cargo test\ngit diff", None),
-            ("cargo test | tee private", None),
-            ("cargo test > private", None),
-            ("cargo test # comment", None),
-            ("cargo test $(other)", None),
-            ("cargo test `other`", None),
-            ("cargo test \"private\"", None),
-            ("cargo test \\\nprivate", None),
-            ("cargo test\x1b", None),
-            ("", None),
+            ("cd /home/x/proj && cargo test --lib foo 2>&1 | tail", "cargo test --lib foo 2>&1 | tail"),
+            ("cd /tmp; ls -la", "ls -la"),
+            ("export RUST_LOG=debug && cd sub && make", "make"),
+            ("cd /only", "cd /only"),
+            (" \tcargo\ttest --token=private", "cargo test --token=***"),
+            ("cargo test --token private --lib", "cargo test --token *** --lib"),
+            ("tool --api-key=abc --password 'two words' x", "tool --api-key=*** --password *** x"),
+            ("GITHUB_TOKEN=private OPENAI_API_KEY=\"a b\" cargo run", "GITHUB_TOKEN=*** OPENAI_API_KEY=*** cargo run"),
+            ("DB_PASSWD=x MY_CREDENTIALS=y SECRET=z RUST_LOG=info cmd", "DB_PASSWD=*** MY_CREDENTIALS=*** SECRET=*** RUST_LOG=info cmd"),
+            ("curl -H 'Authorization: Bearer abc.def' https://h/x", "curl -H 'Authorization:***' https://h/x"),
+            ("curl -H \"Authorization:Basic Zm9v\" u", "curl -H \"Authorization:***\" u"),
+            ("curl -H Authorization: Bearer tok https://h", "curl -H Authorization:*** https://h"),
+            ("http GET u Bearer xyz", "http GET u Bearer ***"),
+            ("git clone https://user:pw@github.com/o/r.git", "git clone https://***@github.com/o/r.git"),
+            ("curl http://tok@10.0.0.1:8080/path?a=b", "curl http://***@10.0.0.1:8080/path?a=b"),
+            ("echo sk-abcdefghijklmnop1234", "echo ***"),
+            ("gh auth --with ghp_ABCDEF1234567890abcdef", "gh auth --with ***"),
+            ("check 0123456789abcdef0123456789abcdef01", "check ***"),
+            ("cat src/mode/agents_strip_with_a_long_name_tests.rs", "cat src/mode/agents_strip_with_a_long_name_tests.rs"),
+            ("cargo test\ngit diff", "cargo test …"),
+            ("echo \x1b[31mred\x1b[0m \x1b]0;title\x07done\x08\u{9b}2J\u{202e}x", "echo red donex"),
+            ("echo a\rrm -rf b", "echo a …"),
+            ("", ""),
         ] {
             assert_eq!(command_summary(command), expected, "{command:?}");
         }
-        assert_eq!(tool_summary("bash", Some(&serde_json::json!({ "command": 7 }))), "bash");
+        assert_eq!(tool_summary("bash", Some(&serde_json::json!({ "command": 7 })), None), "bash");
+        assert_eq!(tool_summary("bash", Some(&serde_json::json!({ "command": "cd x && make" })), None), "$ make");
     }
 
     #[test]
-    fn expanded_preview_uses_available_width_without_exposing_tool_arguments() {
+    fn summaries_never_emit_control_chars() {
+        let nasty = "a\x1b[2J\x1b]8;;http://x\x1b\\b\u{7}\u{0}\u{7f}\u{85}\u{9b}c\td\r\ne";
+        for tool in ["bash", "read", "grep", "agent"] {
+            let s = tool_summary(tool, Some(&serde_json::json!({
+                "command": nasty, "path": nasty, "pattern": nasty, "description": nasty })), None);
+            assert!(!s.chars().any(|c| c.is_control()), "{tool}: {s:?}");
+            assert!(!s.contains('['), "{tool}: {s:?}");
+        }
+    }
+
+    #[test]
+    fn busy_bar_without_marker_then_determinate_once_reported() {
+        use std::io::Write;
+        let now = Instant::now();
+        let d = tmp_dir();
+        std::fs::write(d.path().join("brief.md"), "---\nid: a1\nlabel: t\n---\n\n## Task\n\n1. one\n2. two\n").unwrap();
+        let path = d.path().join("transcript.jsonl");
+        let mut f = std::fs::File::create(&path).unwrap();
+        writeln!(f, "{}", serde_json::json!({"type":"session","cwd":"/w"})).unwrap();
+        for i in 0..3 {
+            writeln!(f, "{}", serde_json::json!({"type":"tool_call","id":format!("c{i}"),"tool_name":"read","arguments":{"path":"/w/a.rs"}})).unwrap();
+            writeln!(f, "{}", serde_json::json!({"type":"tool_result","tool_call_id":format!("c{i}")})).unwrap();
+        }
+        let mut e = entry("a1", AgentState::Running, now - Duration::from_secs(252), d.path().to_path_buf());
+        e.pid = Some(77);
+        e.transcript_start = Some(0);
+        let mut view = AgentsView::new();
+        view.refresh(&[e.clone()], now);
+        let info = &view.agents()[0];
+        assert_eq!(info.tool_calls(), 3);
+        assert_eq!(info.activity.last().map(String::as_str), Some("read a.rs"));
+        assert!(!info.has_progress() && info.shown_fraction(now).is_none());
+        let detail = running_detail(info, 80, 2, now).to_string();
+        assert!(detail.contains("3 calls · 4m12s") && !detail.contains("0/2"), "{detail}");
+        // The indeterminate bar moves between frames.
+        let later = running_detail(info, 80, 2, now + Duration::from_millis(600)).to_string();
+        assert_ne!(detail, later);
+        let (row, _) = worker_row(info, 10, 100, now, 0, false);
+        assert!(row.to_string().contains("3 calls") && !row.to_string().contains("0/2"), "{row}");
+
+        // Appended calls are counted incrementally; a half-written line waits.
+        writeln!(f, "{}", serde_json::json!({"type":"tool_call","id":"c9","tool_name":"ls","arguments":{}})).unwrap();
+        write!(f, "{{\"type\":\"tool_call\",\"id\":\"part").unwrap();
+        f.flush().unwrap();
+        std::fs::write(crate::agent::steps::progress_path(d.path(), 77), "1/2").unwrap();
+        let t = now + Duration::from_secs(2);
+        view.refresh(&[e.clone()], t);
+        let info = &view.agents()[0];
+        assert_eq!(info.tool_calls(), 4);
+        assert!(info.has_progress());
+        let done = info.shown_fraction(t + Duration::from_secs(1)).unwrap();
+        assert!((done - 0.5).abs() < 1e-9);
+        let detail = running_detail(info, 80, 2, t + Duration::from_secs(1)).to_string();
+        assert!(detail.contains("1/2") && !detail.contains("calls"), "{detail}");
+        writeln!(f, "\",\"tool_name\":\"ls\"}}").unwrap();
+        view.refresh(&[e.clone()], t + Duration::from_secs(3));
+        assert_eq!(view.agents()[0].tool_calls(), 5);
+    }
+
+    #[test]
+    fn tool_summaries_show_a_useful_argument() {
+        use serde_json::json;
+        let cwd = Some("/w/proj");
+        for (tool, args, expected) in [
+            ("read", json!({"path": "/w/proj/src/main.rs"}), "read src/main.rs"),
+            ("edit", json!({"path": "/other/x.rs", "oldText": "SECRET_BODY"}), "edit /other/x.rs"),
+            ("write", json!({"path": "notes.md", "content": "body"}), "write notes.md"),
+            ("ls", json!({"path": "/w/proj"}), "ls ."),
+            ("ls", json!({}), "ls"),
+            ("grep", json!({"pattern": "fn main", "path": "/w/proj/src"}), "grep fn main in src"),
+            ("grep", json!({"pattern": "x", "path": "."}), "grep x"),
+            ("find", json!({"pattern": "\\.rs$"}), "find \\.rs$"),
+            ("agent", json!({"task": "long private task", "description": "fix the strip"}), "agent · fix the strip"),
+            ("agent", json!({"task": "t"}), "agent"),
+            ("read", json!({"path": "/w/proj/.env?token=sk-abcdefghijklmnop1234"}), "read .env?token=***"),
+        ] {
+            assert_eq!(tool_summary(tool, Some(&args), cwd), expected, "{tool} {args}");
+        }
+    }
+
+    #[test]
+    fn long_and_cjk_summaries_truncate_by_display_width() {
+        let cmd = format!("echo {}", "读取配置文件".repeat(60));
+        let s = tool_summary("bash", Some(&serde_json::json!({ "command": cmd })), None);
+        assert!(display_width(&s) <= SUMMARY_MAX_WIDTH && s.ends_with('…'), "{s}");
+        let clipped = clip_label("$ echo 读取配置文件", 10);
+        assert_eq!(clipped, "$ echo 读…");
+        assert!(display_width(&clipped) <= 10);
+        assert_eq!(clip_label("$ echo 读取配置文件", 11), "$ echo 读…");
+    }
+
+    #[test]
+    fn expanded_preview_uses_available_width_and_redacts_tool_arguments() {
         use serde_json::json;
         let now = Instant::now();
         let dir = tmp_dir();
@@ -1233,8 +1636,9 @@ mod tests {
 
         let wide = expanded_detail_lines(&view, 72, now);
         assert!(wide.contains(&format!("  task: {label}")), "{wide:?}");
-        assert!(wide.iter().any(|line| line == "  current: cargo test"), "{wide:?}");
-        assert!(!wide.join("\n").contains("PRIVATE"), "{wide:?}");
+        assert!(wide.iter().any(|line| line == "  current: $ cargo test --token ***"), "{wide:?}");
+        assert!(wide.iter().any(|line| line == "  grep PRIVATE_PATTERN"), "{wide:?}");
+        assert!(!wide.join("\n").contains("PRIVATE_TOKEN"), "{wide:?}");
         let narrow = expanded_detail_lines(&view, 24, now);
         assert!(narrow.iter().any(|line| line.starts_with("  task: 验证") && line.ends_with('…')), "{narrow:?}");
         assert!(narrow.iter().all(|line| display_width(line) <= 24), "{narrow:?}");
@@ -1271,8 +1675,8 @@ mod tests {
         };
         let wide = draw(&view, 40, 80, 3, now);
         assert!(wide[1].contains("Curie a1 · 1m30s  gpt-5.6") && wide[1].contains("验") && wide[1].contains("证") && wide[1].contains("build"), "{wide:?}");
-        assert!(wide[2].contains("▕") && wide[2].contains("cargo test · "), "{wide:?}");
-        let clock = wide[2].split("cargo test · ").nth(1).unwrap().trim();
+        assert!(wide[2].contains("▕") && wide[2].contains("$ cargo test --token *** · "), "{wide:?}");
+        let clock = wide[2].split("--token *** · ").nth(1).unwrap().trim();
         assert!(matches!(clock, "7s" | "8s"), "not the 90s worker lifetime: {wide:?}");
         assert!(!wide.join("\n").contains("private"));
         assert!(draw(&view, 23, 80, 3, now)[2].trim().is_empty());
@@ -1291,7 +1695,7 @@ mod tests {
         writeln!(f, "{}", call("untimed", "curl private", "bad")).unwrap();
         let later = later + Duration::from_secs(2);
         view.refresh(&[e.clone()], later);
-        assert!(draw(&view, 40, 80, 3, later)[2].trim_end().ends_with("curl"));
+        assert!(draw(&view, 40, 80, 3, later)[2].trim_end().ends_with("$ curl private"));
         e.state = AgentState::Completed;
         view.refresh(&[e], later);
         assert!(view.agents()[0].pending_tool.is_none());
@@ -1516,6 +1920,7 @@ mod tests {
         info.model = Some("a-longer-model-name-than-fits-in-the-narrow-strip".into());
         info.planned = 4;
         info.steps_done = 1;
+        info.reported = true;
         let opts = StripOpts { expanded: false, term_rows: 40, toggle_key_label: "Ctrl+G".into(), now, watch: None };
         for codename in [Some("伽利略".into()), None] {
             info.codename = codename;
@@ -1751,9 +2156,9 @@ mod tests {
         view.refresh(&[entry("a", AgentState::Running, now, d1.path().to_path_buf())], now);
         let info = &view.agents()[0];
         assert_eq!(info.activity.len(), 3);
-        assert_eq!(info.activity[0], "grep");
-        assert_eq!(info.activity[1], "read");
-        assert_eq!(info.activity[2], "write");
+        assert_eq!(info.activity[0], "grep in c.rs");
+        assert_eq!(info.activity[1], "read d.rs");
+        assert_eq!(info.activity[2], "write e.rs");
     }
 
     #[test]
@@ -1807,7 +2212,7 @@ mod tests {
         drop(f);
         let mut view = AgentsView::new();
         view.refresh(&[entry("a", AgentState::Running, now, d1.path().to_path_buf())], now);
-        assert_eq!(view.agents()[0].activity, vec!["read".to_string()]);
+        assert_eq!(view.agents()[0].activity, vec!["read a.rs".to_string()]);
 
         let d2 = tmp_dir();
         let mut view2 = AgentsView::new();

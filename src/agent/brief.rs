@@ -107,7 +107,7 @@ pub fn render_brief_with_meta(spec: &BriefSpec, meta: &BriefMeta) -> String {
     if let Some(b) = meta.branch.as_deref() {
         fm.push_str(&format!("branch: {}\n", fm_value(b)));
     }
-    for (key, value) in [("account", &meta.route.account), ("route_source", &meta.route.source), ("route_reason", &meta.route.reason)] {
+    for (key, value) in [("account", &meta.route.account), ("route_source", &meta.route.source), ("route_reason", &meta.route.reason), ("decision_id", &meta.route.decision_id)] {
         if let Some(value) = value {
             let value = if key == "route_reason" {
                 value.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect()
@@ -128,6 +128,8 @@ pub(crate) struct RouteDiagnostics {
     pub decision: Option<String>,
     pub completion_us: Option<u64>,
     pub completion_samples: Option<u64>,
+    /// SystemOne's original choice when `needs_review` escalated the pick.
+    pub escalated_from: Option<String>,
 }
 
 impl RouteDiagnostics {
@@ -139,6 +141,7 @@ impl RouteDiagnostics {
             ("route_decision", self.decision.clone()),
             ("route_completion_us", self.completion_us.map(|n| n.to_string())),
             ("route_completion_samples", self.completion_samples.map(|n| n.to_string())),
+            ("route_escalated_from", self.escalated_from.clone()),
         ] {
             if let Some(value) = value {
                 text = upsert_front_matter_field(&text, key, &value)?;

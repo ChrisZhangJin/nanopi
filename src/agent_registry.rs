@@ -592,6 +592,7 @@ impl AgentRegistry {
                         account: crate::agent::brief::front_matter_get(&brief, "account"),
                         source: crate::agent::brief::front_matter_get(&brief, "route_source"),
                         reason: crate::agent::brief::front_matter_get(&brief, "route_reason"),
+                        decision_id: crate::agent::brief::front_matter_get(&brief, "decision_id"),
                     },
                     id: id.to_string(),
                     pid: None,
@@ -647,15 +648,6 @@ impl AgentRegistry {
             permits.push(sem.clone().acquire_owned().await.expect("agent semaphore never closed"));
         }
         permits
-    }
-
-    /// One slot of the shared frontier limit, for frontier work that is
-    /// not a worker (the feedback reviewer). Does not take a run slot.
-    pub(crate) async fn acquire_frontier(&self, limit: usize) -> OwnedSemaphorePermit {
-        let sem = self.frontier_semaphore.get_or_init(|| {
-            Arc::new(Semaphore::new(limit.clamp(1, Semaphore::MAX_PERMITS)))
-        });
-        sem.clone().acquire_owned().await.expect("agent semaphore never closed")
     }
 
     fn worker_ledger(&self) -> std::sync::MutexGuard<'_, WorkerLedger> {
