@@ -55,6 +55,25 @@ impl ReviewAgentTool {
     }
 }
 
+/// Most briefs say `model: (inherit)`; the route the registry recorded
+/// (updated on failover) is what actually ran, so it wins when it names a
+/// model. A missing account is filled from it too.
+fn fill_route(facts: &mut AgentFacts, route: &crate::worker_routing::RouteRecord) {
+    let known = |v: &Option<String>| v.as_deref().map(str::trim).filter(|s| !s.is_empty() && *s != "(inherit)").map(str::to_string);
+    if let Some(model) = known(&route.model) {
+        facts.model = Some(model);
+        facts.account = known(&route.account).or_else(|| facts.account.take());
+    } else if facts.account.is_none() {
+        facts.account = known(&route.account);
+    }
+    if facts.route_source.is_none() {
+        facts.route_source = known(&route.source);
+    }
+    if facts.route_reason.is_none() {
+        facts.route_reason = known(&route.reason);
+    }
+}
+
 /// Parse the arguments. Malformed shapes are in-band errors (the model
 /// retries); only a missing `agent_id` is a hard `InvalidArgs`.
 fn parse_review(args: &Value) -> Result<Review, String> {
@@ -166,6 +185,7 @@ impl Tool for ReviewAgentTool {
         if entry.state != AgentState::Completed || facts.end_state.is_none() {
             facts.end_state = Some(entry.state.as_str().to_string());
         }
+        fill_route(&mut facts, &entry.route);
         let mut store = match Store::open_default() {
             Ok(s) => s,
             Err(e) => return Ok(in_band_error(e)),
@@ -176,8 +196,11 @@ impl Tool for ReviewAgentTool {
             Err(e) => return Ok(in_band_error(e)),
         };
         let (met, total) = feedback::checklist_counts(row.checklist.as_deref()).unwrap_or((0, 0));
+        // The model is what the rating is about; the agent id is only how
+        // this run refers to the worker.
+        let who = row.model_label().map(|m| format!(" ({m})")).unwrap_or_default();
         Ok(ok_text(format!(
-            "review {what} for agent {id}: {} ({met}/{total} items met), rating #{}",
+            "review {what} for agent {id}{who}: {} ({met}/{total} items met), rating #{}",
             row.verdict, row.id
         )))
     }
@@ -205,11 +228,16 @@ mod tests {
 
     /// A tracked agent whose dir holds a brief and, unless running, a report.
     fn agent(rig: &Rig, state: AgentState) -> String {
+        agent_on(rig, state, None, None)
+    }
+
+    /// Like `agent`, with the brief's `model:` / `account:` front matter set.
+    fn agent_on(rig: &Rig, state: AgentState, model: Option<&str>, account: Option<&str>) -> String {
         let (id, dir) = rig.reg.reserve(rig.root.path()).unwrap();
         let brief = render_brief_with_meta(
-            &BriefSpec { task: "add a --json flag".into(), role: None, tools: vec![], model: None },
+            &BriefSpec { task: "add a --json flag".into(), role: None, tools: vec![], model: model.map(Into::into) },
             &BriefMeta {
-                route: Default::default(),
+                route: crate::worker_routing::RouteRecord { account: account.map(Into::into), ..Default::default() },
                 id: id.clone(),
                 state: state.as_str().into(),
                 started: "2026-12-05T16:00:00+08:00".into(),
@@ -274,8 +302,53 @@ mod tests {
         assert_eq!(store.revisions(rows[0].id).unwrap().len(), 1);
         let dir = rig.reg.snapshot().into_iter().find(|e| e.id == id).unwrap().dir;
         assert!(dir.join("rating.json").exists());
-        // The confirmation never names a model or account.
+        // An inherited model is not a model name.
         assert!(!out.content.contains("inherit"));
+    }
+
+    #[tokio::test]
+    async fn confirmation_names_the_model() {
+        let rig = rig();
+        let id = agent_on(&rig, AgentState::Completed, Some("anthropic/claude-haiku-5-5"), Some("office"));
+        let out = run(&rig, args(&id, "solved", &["met"; 8][..7].iter().chain(&["unmet"]).copied().collect::<Vec<_>>())).await;
+        assert!(out.is_error, "unmet item blocks solved: {}", out.content);
+        let mut st = vec!["met"; 7];
+        st.push("partial");
+        let out = run(&rig, args(&id, "solved_with_regressions", &st)).await;
+        assert!(!out.is_error, "{}", out.content);
+        assert_eq!(
+            out.content,
+            format!("review recorded for agent {id} (claude-haiku-5-5): solved_with_regressions (7/8 items met), rating #1"),
+        );
+        let row = &Store::open_default().unwrap().all().unwrap()[0];
+        assert_eq!(row.model.as_deref(), Some("claude-haiku-5-5"), "stored without the provider prefix");
+        assert_eq!(row.account.as_deref(), Some("office"));
+        // Re-review keeps naming the model.
+        let out = run(&rig, args(&id, "solved", &["met"; 8])).await;
+        assert!(out.content.contains("review revised") && out.content.contains("(claude-haiku-5-5): solved (8/8"), "{}", out.content);
+    }
+
+    #[tokio::test]
+    async fn live_route_names_the_model_of_an_inheriting_agent() {
+        let rig = rig();
+        let id = agent(&rig, AgentState::Completed);
+        rig.reg.record_route(
+            &id,
+            crate::worker_routing::RouteRecord { account: Some("office".into()), model: Some("claude-haiku-5-5".into()), ..Default::default() },
+            false,
+        );
+        let out = run(&rig, args(&id, "solved", &["met"])).await;
+        assert!(out.content.contains(&format!("agent {id} (claude-haiku-5-5):")), "{}", out.content);
+        let row = &Store::open_default().unwrap().all().unwrap()[0];
+        assert_eq!((row.account.as_deref(), row.model.as_deref()), (Some("office"), Some("claude-haiku-5-5")));
+    }
+
+    #[tokio::test]
+    async fn unknown_model_is_left_out_of_the_confirmation() {
+        let rig = rig();
+        let id = agent(&rig, AgentState::Completed);
+        let out = run(&rig, args(&id, "solved", &["met"])).await;
+        assert!(out.content.starts_with(&format!("review recorded for agent {id}: solved")), "{}", out.content);
     }
 
     #[tokio::test]

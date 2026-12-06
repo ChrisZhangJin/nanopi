@@ -79,7 +79,7 @@ enum SlashCmd {
     Base,
     Model,
     Account,
-    /// `/feedback [recent [n] | revise <ref> <verdict> [rationale]]`:
+    /// `/feedback [recent [n] | models [n | --since DATE] | revise <ref> <verdict> [rationale]]`:
     /// task ratings (`crate::feedback`).
     Feedback,
     /// `/backup export [options]` | `/backup import <file> [options]`: encrypted backup of
@@ -245,7 +245,7 @@ fn slash_items() -> Vec<MenuItem<SlashCmd>> {
         MenuItem::new("/account", "Manage global provider accounts", SlashCmd::Account),
         MenuItem::new(
             "/feedback",
-            "Task ratings: recent [n] | revise <id|agent-id> <verdict> [rationale]",
+            "Task ratings: recent [n] | models [n|--since DATE] | revise <id|agent-id> <verdict> [rationale]",
             SlashCmd::Feedback,
         ),
         MenuItem::new(
@@ -2707,7 +2707,8 @@ fn argument_candidates(line: &str, home: Option<&std::path::Path>, active: &str)
             ("test", "Probe an account's endpoint"), ("import", "Import legacy profiles as accounts"),
         ]),
         "/feedback" => (SlashCmd::Feedback, &[
-            ("recent", "Show the latest ratings"),
+            ("recent", "Show the latest ratings (with the model that did each task)"),
+            ("models", "Per-model summary: [n | --since YYYY-MM-DD]"),
             ("revise", "Correct a rating: <id|agent-id> <verdict> [rationale]"),
         ]),
         "/backup" => (SlashCmd::Backup, &[
@@ -4236,7 +4237,7 @@ fn handle_ask_user_key(term: &mut Term, app: &mut App, k: KeyEvent) -> Result<bo
 
 /// `/feedback …`
 fn handle_feedback_command(term: &mut Term, arg: &str) -> Result<()> {
-    use crate::mode::feedback_prompt::{self as fp, FeedbackCmd};
+    use crate::mode::feedback_prompt::{self as fp, FeedbackCmd, ModelsScope};
     let lines = match fp::parse_args(arg) {
         FeedbackCmd::Status => vec![
             "task ratings: the orchestrator rates each finished agent with `review_agent`".to_string(),
@@ -4250,13 +4251,28 @@ fn handle_feedback_command(term: &mut Term, arg: &str) -> Result<()> {
             Ok(rows) => crate::feedback::format_recent(&rows),
             Err(e) => vec![format!("feedback: {e}")],
         },
+        FeedbackCmd::Models(scope) => match crate::feedback::Store::open_default().and_then(|s| match &scope {
+            ModelsScope::All => s.all(),
+            ModelsScope::Last(n) => s.recent(*n),
+            ModelsScope::Since(d) => s.all().map(|rows| crate::feedback::filter_since(rows, d)),
+        }) {
+            Ok(rows) => crate::feedback::format_model_summary(&crate::feedback::model_summary(&rows)),
+            Err(e) => vec![format!("feedback: {e}")],
+        },
         FeedbackCmd::Show(reference) => match crate::feedback::Store::open_default().and_then(|s| s.resolve(&reference)) {
             Ok(Some(r)) => {
                 let met = crate::feedback::checklist_counts(r.checklist.as_deref())
                     .map(|(m, t)| format!(", {m}/{t} items met"))
                     .unwrap_or_default();
                 vec![
-                    format!("rating #{} ({}, \"{}\") is {} by {}{met}", r.id, r.agent_id, r.task_description, r.verdict, r.rater),
+                    format!(
+                        "rating #{} ({}, \"{}\") is {} by {}{met}",
+                        r.id,
+                        r.model_label().unwrap_or_else(|| r.agent_id.clone()),
+                        r.task_description,
+                        r.verdict,
+                        r.rater
+                    ),
                     format!("to correct it: /feedback revise {} <solved|solved_with_regressions|not_solved|unsure> [rationale]", r.id),
                 ]
             }
@@ -4268,7 +4284,12 @@ fn handle_feedback_command(term: &mut Term, arg: &str) -> Result<()> {
                 s.revise(&reference, verdict, rationale.as_deref(), crate::feedback::RATER_USER)
             });
             match res {
-                Ok(r) => vec![format!("rating #{} ({}) revised → {} by user", r.id, r.agent_id, r.verdict)],
+                Ok(r) => vec![format!(
+                    "rating #{} ({}) revised → {} by user",
+                    r.id,
+                    r.model_label().unwrap_or_else(|| r.agent_id.clone()),
+                    r.verdict
+                )],
                 Err(e) => vec![format!("feedback: {e}")],
             }
         }

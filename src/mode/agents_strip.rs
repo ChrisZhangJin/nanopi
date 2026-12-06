@@ -149,6 +149,9 @@ pub struct AgentInfo {
     /// How it ended ([`outcome_from_report`]); `None` while live.
     pub outcome: Option<String>,
     pub activity: Vec<String>,
+    /// Last [`ACTIVITY_LINES`] completed tool calls, oldest first, with
+    /// `true` when the result was not an error.
+    pub recent: Vec<(String, bool)>,
     pub turns: Option<String>,
     pub tokens: Option<String>,
     pub worktree: Option<String>,
@@ -169,6 +172,8 @@ pub struct AgentInfo {
     last_activity_read: Option<Instant>,
     transcript_start: Option<u64>,
     pending_tool: Option<PendingTool>,
+    /// What the newest live transcript entry says the run is doing.
+    phase: Phase,
     last_state_for_reread: AgentState,
     /// The attempt's working directory (its transcript `session` line);
     /// tool paths under it are shown relative.
@@ -209,6 +214,7 @@ impl AgentInfo {
             codename: None,
             outcome: None,
             activity: Vec::new(),
+            recent: Vec::new(),
             turns: None,
             tokens: None,
             worktree: None,
@@ -225,6 +231,7 @@ impl AgentInfo {
             last_activity_read: None,
             transcript_start: entry.transcript_start,
             pending_tool: None,
+            phase: Phase::Starting,
             last_state_for_reread: entry.state,
             cwd: None,
             tool_calls: 0,
@@ -326,9 +333,13 @@ impl AgentInfo {
         let (added, scanned) = count_tool_calls(&transcript, start);
         self.tool_calls += added;
         self.calls_scanned = scanned;
-        (self.activity, self.pending_tool) = tail_activity(
+        let (activity, recent, phase) = tail_activity(
             &transcript, self.transcript_start, self.cwd.as_deref(), now,
         );
+        self.activity = activity;
+        self.recent = recent;
+        self.pending_tool = match &phase { Phase::InFlight(tool) => Some(tool.clone()), _ => None };
+        self.phase = phase;
         if let Some(pid) = self.pid {
             let path = crate::agent::steps::progress_path(&self.dir, pid);
             let mut state = String::new();
@@ -445,6 +456,22 @@ fn session_cwd(path: &std::path::Path, at: u64) -> Option<String> {
 struct PendingTool {
     label: String,
     started: Option<Instant>,
+}
+
+/// The run's live phase, derived from the newest meaningful transcript
+/// entry of the current attempt.
+#[derive(Debug, Clone, Default)]
+enum Phase {
+    /// A tool call is in flight.
+    InFlight(PendingTool),
+    /// Nothing pending; the newest entry is a tool result, so the model is
+    /// thinking about its next step. `label` summarizes the finished call.
+    AfterResult { label: String, at: Option<Instant> },
+    /// The newest entry is an assistant message.
+    Replying,
+    /// No live entries yet.
+    #[default]
+    Starting,
 }
 
 /// Display-safe one-line text: drops escape sequences (CSI/OSC/other ESC
@@ -702,11 +729,23 @@ fn tool_summary(tool: &str, args: Option<&serde_json::Value>, cwd: Option<&str>)
 /// Read at most the last [`TRANSCRIPT_TAIL_BYTES`] of `path` and return the
 /// last [`ACTIVITY_LINES`] formatted `tool_call` entries. Malformed or
 /// partial trailing lines are ignored; a missing file yields no activity.
-fn tail_activity(path: &std::path::Path, attempt: Option<u64>, cwd: Option<&str>, now: Instant) -> (Vec<String>, Option<PendingTool>) {
+/// Also returns the last [`ACTIVITY_LINES`] completed calls (a `tool_call`
+/// paired by id with its `tool_result`), oldest first, with `ok = false`
+/// when the result has `is_error: true`.
+type Recent = Vec<(String, bool)>;
+fn tail_activity(path: &std::path::Path, attempt: Option<u64>, cwd: Option<&str>, now: Instant) -> (Vec<String>, Recent, Phase) {
     let (lines, _) = tail_with_offsets(path);
     let wall_now = chrono::Utc::now();
+    let stamp_of = |v: &serde_json::Value| v["timestamp"].as_str().and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .and_then(|stamp| wall_now.signed_duration_since(stamp).to_std().ok()).and_then(|age| now.checked_sub(age));
     let mut pending = Vec::<(String, PendingTool)>::new();
+    // Every live call seen so far (id → summary), to label a later result.
+    let mut calls = Vec::<(String, String)>::new();
+    let mut last = Phase::Starting;
     let mut out = Vec::new();
+    // Every call seen (id → summary), live or not, for the completed trail.
+    let mut seen = Vec::<(String, String)>::new();
+    let mut done: Recent = Vec::new();
     for (pos, line) in lines {
         let live = attempt.is_some_and(|start| pos >= start);
         let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else {
@@ -714,21 +753,49 @@ fn tail_activity(path: &std::path::Path, attempt: Option<u64>, cwd: Option<&str>
             continue;
         };
         let typ = v["type"].as_str();
+        if typ == Some("tool_result") {
+            let found = v["tool_call_id"].as_str()
+                .and_then(|id| seen.iter().rposition(|(c, _)| c == id));
+            if let Some(i) = found {
+                let (_, label) = seen.remove(i);
+                done.push((label, v["is_error"].as_bool() != Some(true)));
+                if done.len() > ACTIVITY_LINES { done.remove(0); }
+            }
+        }
         if live && typ == Some("tool_result") {
-            if let Some(id) = v["tool_call_id"].as_str() { pending.retain(|(p, _)| *p != id); }
+            let id = v["tool_call_id"].as_str();
+            if let Some(id) = id { pending.retain(|(p, _)| *p != id); }
+            let label = id.and_then(|id| calls.iter().rev().find(|(c, _)| c == id)).map(|(_, l)| l.clone())
+                .or_else(|| v["tool_name"].as_str().map(|n| tool_summary(n, None, cwd)))
+                .unwrap_or_else(|| "tool".to_string());
+            last = Phase::AfterResult { label, at: stamp_of(&v) };
         }
         if live && matches!(typ, Some("message" | "session" | "compaction")) {
             pending.clear();
+            match typ {
+                Some("message") => {
+                    let role = v["role"].as_str().or_else(|| v["message"]["role"].as_str());
+                    if role != Some("user") { last = Phase::Replying; }
+                }
+                Some("session") => last = Phase::Starting,
+                _ => {}
+            }
         }
         if typ != Some("tool_call") { continue; }
         let tool_name = v["tool_name"].as_str().unwrap_or("tool");
         let summary = tool_summary(tool_name, v.get("arguments"), cwd);
+        if let Some(id) = v["id"].as_str().filter(|id| !id.is_empty()) {
+            seen.retain(|(c, _)| c != id);
+            seen.push((id.to_owned(), summary.clone()));
+            if seen.len() > 256 { seen.remove(0); }
+        }
         if live {
             if let Some(id) = v["id"].as_str().filter(|id| !id.is_empty()) {
-                let started = v["timestamp"].as_str().and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                    .and_then(|stamp| wall_now.signed_duration_since(stamp).to_std().ok()).and_then(|age| now.checked_sub(age));
+                let started = stamp_of(&v);
                 pending.retain(|(p, _)| *p != id);
                 pending.push((id.to_owned(), PendingTool { label: summary.clone(), started }));
+                calls.push((id.to_owned(), summary.clone()));
+                if calls.len() > 256 { calls.remove(0); }
             }
         }
         out.push(summary);
@@ -736,13 +803,23 @@ fn tail_activity(path: &std::path::Path, attempt: Option<u64>, cwd: Option<&str>
 
     let n = out.len();
     if n > ACTIVITY_LINES { out = out.split_off(n - ACTIVITY_LINES); }
-    (out, pending.pop().map(|(_, tool)| tool))
+    let phase = match pending.pop() {
+        Some((_, tool)) => Phase::InFlight(tool),
+        None => last,
+    };
+    (out, done, phase)
 }
 
 /// Cache of all agents observed this run, in last-seen-snapshot order.
 #[derive(Debug, Default, Clone)]
 pub struct AgentsView {
     agents: Vec<AgentInfo>,
+    /// Width of the last detailed draw, so `detailed_strip_height` can
+    /// count the activity's continuation rows without a width argument.
+    /// 0 until the first draw (no continuation rows yet).
+    wrap_width: std::cell::Cell<u16>,
+    /// Terminal rows at the last detailed draw; caps the wrapped rows.
+    wrap_term_rows: std::cell::Cell<u16>,
 }
 
 impl AgentsView {
@@ -803,6 +880,7 @@ impl AgentsView {
                     info.pid = entry.pid;
                     info.transcript_start = entry.transcript_start;
                     info.pending_tool = None;
+                    info.phase = Phase::Starting;
                     info.steps_done = 0;
                     info.planned = 0;
                     info.ease_from = 0.0;
@@ -822,6 +900,7 @@ impl AgentsView {
                 }
                 if entry.state != AgentState::Running {
                     info.pending_tool = None;
+                    info.phase = Phase::Starting;
                 } else {
                     let stale = match info.last_activity_read {
                         None => true,
@@ -910,10 +989,68 @@ pub fn strip_height(view: &AgentsView, term_rows: u16, _expanded: bool) -> u16 {
 
 /// Only a small roster gets a second row per running worker. This fits
 /// into the old spacing budget without adding rows for queued/finished workers.
+///
+/// A running worker whose activity label does not fit on its detail row
+/// adds up to [`MAX_WRAP_ROWS`] continuation rows, measured at the width
+/// of the last draw.
 pub fn detailed_strip_height(view: &AgentsView) -> u16 {
+    let base = detailed_base_height(view);
+    if view.len() > 3 { return base; }
+    let cap = view.wrap_term_rows.get() / WRAP_ROWS_TERM_DIVISOR;
+    base + detail_wrap_rows(view, view.wrap_width.get() as usize, Instant::now()).min(cap)
+}
+
+/// Wrapped activity rows never take more than 1/N of the terminal, so a
+/// long command cannot push the conversation off a short screen.
+const WRAP_ROWS_TERM_DIVISOR: u16 = 6;
+
+/// Detailed height without any wrapped activity rows.
+fn detailed_base_height(view: &AgentsView) -> u16 {
     let compact = strip_height(view, DETAIL_TERM_ROWS, false);
     if view.len() > 3 { return compact; }
     compact + view.agents.iter().filter(|a| a.state == AgentState::Running).count() as u16
+}
+
+/// Continuation rows the running workers' activity labels need at `width`.
+fn detail_wrap_rows(view: &AgentsView, width: usize, now: Instant) -> u16 {
+    if width == 0 || view.len() > 3 { return 0; }
+    let rows = collapsed_rows(view);
+    let agents: Vec<&AgentInfo> = rows.iter().filter_map(|r| match r {
+        StripRow::Agent(info) => Some(*info),
+        StripRow::More { .. } => None,
+    }).collect();
+    let name_w = name_column_width(agents.iter().copied());
+    agents.iter().enumerate()
+        .filter(|(_, info)| info.state == AgentState::Running)
+        .map(|(i, info)| {
+            let (_, col) = worker_row(info, name_w, width, now, i, true);
+            (running_detail_rows(info, width, col, now, MAX_WRAP_ROWS).len() - 1) as u16
+        })
+        .sum()
+}
+
+/// Most continuation rows one running worker's activity may wrap onto.
+const MAX_WRAP_ROWS: usize = 2;
+/// Narrowest activity column worth wrapping into; below it the label is
+/// clipped on the detail row as before.
+const MIN_WRAP_W: usize = 8;
+
+/// Split `text` after at most `width` display columns, never inside a
+/// character, preferring the last space when it is not too early.
+fn split_at_width(text: &str, width: usize) -> (String, String) {
+    let head = truncate_to_width(text, width);
+    if head.len() == text.len() {
+        return (head, String::new());
+    }
+    let rest = &text[head.len()..];
+    if !rest.starts_with(' ') {
+        if let Some(i) = head.rfind(' ') {
+            if display_width(&head[..i]) >= width / 2 {
+                return (head[..i].trim_end().to_owned(), text[i..].trim_start().to_owned());
+            }
+        }
+    }
+    (head.trim_end().to_owned(), rest.trim_start().to_owned())
 }
 
 pub const DETAIL_TERM_ROWS: u16 = 24;
@@ -962,9 +1099,17 @@ fn display_name(info: &AgentInfo) -> String {
 }
 
 /// Live status, not the historical activity log.
-fn status_text(info: &AgentInfo) -> String {
+fn status_text(info: &AgentInfo, now: Instant) -> String {
     match info.state {
-        AgentState::Running => info.pending_tool.as_ref().map_or_else(|| "working…".into(), |tool| tool.label.clone()),
+        AgentState::Running => match &info.phase {
+            Phase::InFlight(tool) => format!("▶ {}", tool.label),
+            Phase::AfterResult { label, at } => match at {
+                Some(at) => format!("thinking · after {label} ({}s ago)", now.saturating_duration_since(*at).as_secs()),
+                None => format!("thinking · after {label}"),
+            },
+            Phase::Replying => "replying".to_string(),
+            Phase::Starting => "starting…".to_string(),
+        },
         AgentState::Queued => "queued".to_string(),
         other => info.outcome.clone().unwrap_or_else(|| other.as_str().to_string()),
     }
@@ -998,7 +1143,7 @@ fn agent_line(info: &AgentInfo, name_w: usize, width: usize, now: Instant) -> St
     let left = if width < 40 {
         format!("{WORKER_GLYPH} {who}{name}")
     } else {
-        format!("{WORKER_GLYPH} {who}{name}{name_pad}  {}", info.activity.last().cloned().unwrap_or_else(|| status_text(info)))
+        format!("{WORKER_GLYPH} {who}{name}{name_pad}  {}", info.activity.last().cloned().unwrap_or_else(|| status_text(info, now)))
     };
     let total = info.total_steps();
     let busy = info.state == AgentState::Running && !info.has_progress();
@@ -1074,6 +1219,11 @@ pub fn expanded_detail_lines(view: &AgentsView, width: usize, now: Instant) -> V
             }).unwrap_or_default();
             out.push(clip_label(&format!("  current: {}{elapsed}", tool.label), width));
         }
+        // Recent completed calls, oldest first, under the current one.
+        for (label, ok) in &info.recent {
+            let mark = if *ok { "✓" } else { "✗" };
+            out.push(clip_label(&format!("  {mark} {label}"), width));
+        }
         for (index, step) in info.steps.iter().enumerate() {
             let mark = if index < info.steps_done { "✓" } else { "○" };
             out.push(truncate_to_width(&format!("  {mark} {}. {}", index + 1, sanitize(step)), width));
@@ -1085,9 +1235,6 @@ pub fn expanded_detail_lines(view: &AgentsView, width: usize, now: Instant) -> V
                 &format!("  progress {}/{} steps (the agent's own plan)", info.steps_done, info.planned),
                 width,
             ));
-        }
-        for act in &info.activity {
-            out.push(truncate_to_width(&format!("  {act}"), width));
         }
         if info.turns.is_some() || info.tokens.is_some() {
             let turns = info.turns.clone().unwrap_or_else(|| "?".to_string());
@@ -1249,12 +1396,21 @@ fn worker_row(info: &AgentInfo, name_w: usize, width: usize, now: Instant, index
         room = push(Span::styled(count, st));
     }
     if width >= 40 && info.state != AgentState::Queued && room >= 8 {
-        push(Span::styled(format!("  {}", truncate_to_width(&status_text(info), room - 2)), Style::default().fg(Color::Gray)));
+        push(Span::styled(format!("  {}", truncate_to_width(&status_text(info, now), room - 2)), Style::default().fg(Color::Gray)));
     }
     (ratatui::text::Line::from(spans), content_col)
 }
 
+#[cfg(test)]
 fn running_detail(info: &AgentInfo, width: usize, content_col: usize, now: Instant) -> ratatui::text::Line<'static> {
+    running_detail_rows(info, width, content_col, now, 0).swap_remove(0)
+}
+
+/// The detail row (`bar k/N  activity · Ns`), plus up to `max_extra`
+/// continuation rows, indented to the activity column, for an activity
+/// label too long for it. The last continuation row ends in `…` if the
+/// label is longer still. With `max_extra == 0` the label is clipped.
+fn running_detail_rows(info: &AgentInfo, width: usize, content_col: usize, now: Instant, max_extra: usize) -> Vec<ratatui::text::Line<'static>> {
     use ratatui::text::{Line, Span};
     use ratatui::style::Modifier;
     let mut room = width;
@@ -1271,7 +1427,7 @@ fn running_detail(info: &AgentInfo, width: usize, content_col: usize, now: Insta
     let busy = !info.has_progress();
     let count = if busy { info.busy_counts(now) } else { format!("{}/{total}", info.steps_done.min(total)) };
     let count_w = display_width(&count);
-    if width.saturating_sub(content_col) < count_w { return Line::default(); }
+    if width.saturating_sub(content_col) < count_w { return vec![Line::default()]; }
     if content_col > 0 { push(Span::raw(" ".repeat(content_col))); }
     let dim = Style::default().fg(Color::DarkGray);
     if width >= content_col + BAR_W + 3 + count_w + 12 {
@@ -1284,19 +1440,43 @@ fn running_detail(info: &AgentInfo, width: usize, content_col: usize, now: Insta
     }
     let count_style = if busy { Style::default().fg(Color::Gray) } else { Style::default().fg(Color::White).add_modifier(Modifier::BOLD) };
     let remaining = push(Span::styled(count, count_style));
+    let mut extra = Vec::new();
     if remaining >= 5 {
         push(Span::raw("  "));
-        let activity = status_text(info);
-        let clock = info.pending_tool.as_ref().and_then(|t| t.started)
+        let activity = status_text(info, now);
+        let in_flight = match &info.phase { Phase::InFlight(tool) => Some(tool), _ => None };
+        let clock = in_flight.and_then(|t| t.started)
             .map(|t| format!(" · {}s", now.saturating_duration_since(t).as_secs())).unwrap_or_default();
         let remaining = remaining - 2;
         let clock_w = display_width(&clock);
         let show_clock = remaining >= clock_w + 5;
-        let activity = clip_label(&activity, remaining - if show_clock { clock_w } else { 0 });
-        push(Span::styled(activity, Style::default().fg(Color::Gray)));
-        if show_clock { push(Span::styled(clock, dim)); }
+        let first_w = remaining - if show_clock { clock_w } else { 0 };
+        let gray = Style::default().fg(Color::Gray);
+        // The activity column; continuation rows use the full rest of the row.
+        let act_col = width - remaining;
+        if max_extra > 0 && remaining >= MIN_WRAP_W && display_width(&activity) > first_w {
+            let (head, mut rest) = split_at_width(&activity, first_w);
+            push(Span::styled(head, gray));
+            if show_clock { push(Span::styled(clock, dim)); }
+            for k in 0..max_extra {
+                if rest.is_empty() { break; }
+                let text = if k + 1 == max_extra {
+                    clip_label(&std::mem::take(&mut rest), remaining)
+                } else {
+                    let (h, r) = split_at_width(&rest, remaining);
+                    rest = r;
+                    h
+                };
+                extra.push(Line::from(vec![Span::raw(" ".repeat(act_col)), Span::styled(text, gray)]));
+            }
+        } else {
+            push(Span::styled(clip_label(&activity, first_w), gray));
+            if show_clock { push(Span::styled(clock, dim)); }
+        }
     }
-    Line::from(spans)
+    let mut out = vec![Line::from(spans)];
+    out.extend(extra);
+    out
 }
 
 /// Pure draw function: writes the `● agents` row and one row per agent
@@ -1308,7 +1488,13 @@ pub fn draw_agents_strip(buf: &mut Buffer, area: Rect, view: &AgentsView, opts: 
     }
     let width = area.width as usize;
     let detailed = opts.term_rows >= DETAIL_TERM_ROWS && view.len() <= 3
-        && area.height >= detailed_strip_height(view);
+        && area.height >= detailed_base_height(view);
+    if detailed {
+        view.wrap_width.set(area.width);
+        view.wrap_term_rows.set(opts.term_rows);
+    }
+    // Rows left for wrapped activity labels; any beyond the area are dropped.
+    let mut wrap_budget = (area.height - if detailed { detailed_base_height(view) } else { area.height }) as usize;
     let top = area.y;
 
     let (main, hint) = main_line(view, opts);
@@ -1345,8 +1531,13 @@ pub fn draw_agents_strip(buf: &mut Buffer, area: Rect, view: &AgentsView, opts: 
                 if detailed && info.state == AgentState::Running {
                     let (line, content_col) = worker_row(info, name_w, width, opts.now, i, true);
                     buf.set_line(area.x, y, &line, area.width);
-                    y += 1;
-                    buf.set_line(area.x, y, &running_detail(info, width, content_col, opts.now), area.width);
+                    let lines = running_detail_rows(info, width, content_col, opts.now, wrap_budget.min(MAX_WRAP_ROWS));
+                    wrap_budget -= lines.len() - 1;
+                    for line in &lines {
+                        y += 1;
+                        if y >= area.y + area.height { break; }
+                        buf.set_line(area.x, y, line, area.width);
+                    }
                 } else {
                     buf.set_line(area.x, y, &agent_row(info, name_w, width, opts.now, i), area.width);
                 }
@@ -1623,7 +1814,8 @@ mod tests {
         std::fs::write(dir.path().join("brief.md"), format!("---\nlabel: {label}\n---\n")).unwrap();
         let mut transcript = std::fs::File::create(dir.path().join("transcript.jsonl")).unwrap();
         for call in [
-            json!({"type":"tool_call", "tool_name":"grep", "arguments":{"pattern":"PRIVATE_PATTERN"}}),
+            json!({"type":"tool_call", "id":"g", "tool_name":"grep", "arguments":{"pattern":"PRIVATE_PATTERN"}}),
+            json!({"type":"tool_result", "tool_call_id":"g", "tool_name":"grep"}),
             json!({"type":"tool_call", "tool_name":"bash", "arguments":{"command":"cargo test && echo PRIVATE_COMPOUND"}}),
             json!({"type":"tool_call", "id":"live", "tool_name":"bash", "arguments":{"command":"cargo test --token PRIVATE_TOKEN"}}),
         ] {
@@ -1637,11 +1829,155 @@ mod tests {
         let wide = expanded_detail_lines(&view, 72, now);
         assert!(wide.contains(&format!("  task: {label}")), "{wide:?}");
         assert!(wide.iter().any(|line| line == "  current: $ cargo test --token ***"), "{wide:?}");
-        assert!(wide.iter().any(|line| line == "  grep PRIVATE_PATTERN"), "{wide:?}");
+        assert!(wide.iter().any(|line| line == "  ✓ grep PRIVATE_PATTERN"), "{wide:?}");
         assert!(!wide.join("\n").contains("PRIVATE_TOKEN"), "{wide:?}");
         let narrow = expanded_detail_lines(&view, 24, now);
         assert!(narrow.iter().any(|line| line.starts_with("  task: 验证") && line.ends_with('…')), "{narrow:?}");
         assert!(narrow.iter().all(|line| display_width(line) <= 24), "{narrow:?}");
+    }
+
+    /// A long activity label wraps onto at most two continuation rows
+    /// under the activity column, ending in `…`; a short one adds none.
+    #[test]
+    fn detailed_strip_wraps_long_activity_onto_two_rows() {
+        let now = Instant::now();
+        let d = tmp_dir();
+        std::fs::write(d.path().join("brief.md"), "---\nid: a1\nname: Curie\nlabel: t\n---\n").unwrap();
+        let e = entry("a1", AgentState::Running, now, d.path().to_path_buf());
+        let mut view = AgentsView::new();
+        view.refresh(&[e], now);
+        let set = |view: &mut AgentsView, label: &str| {
+            view.agents[0].phase = Phase::InFlight(PendingTool { label: label.into(), started: None });
+        };
+        let draw = |view: &AgentsView, w: u16, h: u16, term_rows: u16| {
+            let area = Rect::new(0, 0, w, h);
+            let mut buf = Buffer::empty(area);
+            draw_agents_strip(&mut buf, area, view, &StripOpts {
+                expanded: false, term_rows, toggle_key_label: "Ctrl+G".into(), now, watch: None,
+            });
+            strip_text(&buf)
+        };
+        let base = detailed_base_height(&view);
+        assert_eq!(base, 3);
+
+        // Short: one detail row, no extra height.
+        set(&mut view, "$ ls");
+        draw(&view, 60, base, 40);
+        assert_eq!(detailed_strip_height(&view), base);
+
+        // Long, with a redacted token past the first row.
+        let words: Vec<String> = (0..40).map(|i| format!("w{i}")).collect();
+        let long = format!("$ cargo test --token *** {}", words.join(" "));
+        set(&mut view, &long);
+        draw(&view, 60, base, 40);
+        assert_eq!(detailed_strip_height(&view), base + 2);
+        let rows = draw(&view, 60, base + 2, 40);
+        let chars = |r: &str| r.chars().collect::<Vec<char>>();
+        let r2 = chars(&rows[2]);
+        let col = (0..r2.len()).find(|&i| r2[i..].starts_with(&['▶', ' ', '$'])).unwrap();
+        let tail = |r: &str| chars(r)[col..].iter().collect::<String>();
+        for r in &rows[3..5] {
+            let c = chars(r);
+            assert!(c[..col].iter().all(|ch| *ch == ' ') && c[col] != ' ', "indented to the activity: {rows:#?}");
+        }
+        assert!(rows[4].trim_end().ends_with('…'), "{rows:#?}");
+        assert!(!rows[3].trim_end().ends_with('…'), "{rows:#?}");
+        // Break at spaces: no word is split across rows.
+        let tails: Vec<String> = rows[2..5].iter().map(|r| tail(r)).collect();
+        let joined: Vec<&str> = tails.iter().flat_map(|r| r.split_whitespace()).collect();
+        for w in joined.iter().filter(|w| w.starts_with('w') && !w.ends_with('…')) {
+            assert!(words.iter().any(|x| x == w), "split word {w}: {rows:#?}");
+        }
+
+        // Redaction survives wrapping: the secret sits on a continuation row.
+        set(&mut view, &format!("$ {} --token *** done", "x ".repeat(16).trim_end()));
+        let rows = draw(&view, 60, base + 2, 40);
+        let all = rows.join("\n");
+        assert!(all.contains("***") && !rows[2].contains("***"), "{rows:#?}");
+
+        // CJK: never split a wide char, every row fits.
+        set(&mut view, &format!("▶ {}", "验证构建".repeat(20)));
+        for w in [30u16, 41, 57, 60, 61] {
+            let rows = draw(&view, w, base + 2, 40);
+            let area = Rect::new(0, 0, w, base + 2);
+            let mut buf = Buffer::empty(area);
+            draw_agents_strip(&mut buf, area, &view, &StripOpts {
+                expanded: false, term_rows: 40, toggle_key_label: "Ctrl+G".into(), now, watch: None,
+            });
+            for y in 3..5u16 {
+                for x in 0..w {
+                    // A wide char's trailing cell is empty; its leading cell must not sit in the last column.
+                    let sym = buf[(x, y)].symbol();
+                    if unicode_width::UnicodeWidthStr::width(sym) == 2 { assert!(x + 1 < w, "{rows:#?}"); }
+                }
+            }
+            assert!(rows[3].contains('验') || rows[3].contains('证') || rows[3].contains('构') || rows[3].contains('建'), "{w}: {rows:#?}");
+        }
+
+        // Cap: a short area drops the wrapped rows from the bottom, no overflow.
+        set(&mut view, &long);
+        for h in base..base + 3 {
+            let rows = draw(&view, 60, h, 40);
+            assert_eq!(rows.len(), h as usize);
+            assert!(rows[2].contains("$ cargo"));
+        }
+        // On a short terminal the wrapped rows are capped too.
+        draw(&view, 60, base, 24);
+        assert_eq!(detailed_strip_height(&view), base + 2.min(24 / WRAP_ROWS_TERM_DIVISOR));
+        // Width safety at every width, with and without wrapping.
+        for width in 1..80 {
+            let (_, col) = worker_row(&view.agents()[0], 24, width, now, 0, true);
+            for line in running_detail_rows(&view.agents()[0], width, col, now, MAX_WRAP_ROWS) {
+                assert!(line.width() <= width, "{width}: {line}");
+            }
+            assert!(running_detail_rows(&view.agents()[0], width, col, now, MAX_WRAP_ROWS).len() <= 1 + MAX_WRAP_ROWS);
+        }
+    }
+
+    #[test]
+    fn status_text_reports_each_live_phase() {
+        use serde_json::json;
+        let now = Instant::now();
+        let dir = tmp_dir();
+        let transcript = dir.path().join("transcript.jsonl");
+        std::fs::write(&transcript, "").unwrap();
+        let mut e = entry("a1", AgentState::Running, now, dir.path().to_path_buf());
+        e.transcript_start = Some(0);
+        let mut view = AgentsView::new();
+        view.refresh(&[e.clone()], now);
+        assert_eq!(status_text(&view.agents()[0], now), "starting…");
+
+        let mut f = std::fs::OpenOptions::new().append(true).open(&transcript).unwrap();
+        let stamp = (chrono::Utc::now() - chrono::Duration::seconds(5)).to_rfc3339();
+        writeln!(f, "{}", json!({"type":"tool_call", "id":"c1", "tool_name":"bash",
+            "timestamp":stamp, "arguments":{"command":"cargo build"}})).unwrap();
+        let t1 = now + Duration::from_secs(2);
+        view.refresh(&[e.clone()], t1);
+        assert_eq!(status_text(&view.agents()[0], t1), "▶ $ cargo build");
+
+        let stamp = (chrono::Utc::now() - chrono::Duration::seconds(3)).to_rfc3339();
+        writeln!(f, "{}", json!({"type":"tool_result", "tool_call_id":"c1", "timestamp":stamp})).unwrap();
+        let t2 = t1 + Duration::from_secs(2);
+        view.refresh(&[e.clone()], t2);
+        let text = status_text(&view.agents()[0], t2);
+        assert!(text.starts_with("thinking · after $ cargo build ("), "{text}");
+        assert!(matches!(text.rsplit('(').next().unwrap(), "3s ago)" | "4s ago)"), "{text}");
+
+        writeln!(f, "{}", json!({"type":"tool_call", "id":"c2", "tool_name":"bash",
+            "timestamp":"bad", "arguments":{"command":"ls"}})).unwrap();
+        writeln!(f, "{}", json!({"type":"tool_result", "tool_call_id":"c2"})).unwrap();
+        let t3 = t2 + Duration::from_secs(2);
+        view.refresh(&[e.clone()], t3);
+        assert_eq!(status_text(&view.agents()[0], t3), "thinking · after $ ls");
+
+        writeln!(f, "{}", json!({"type":"message", "role":"assistant", "content":"done"})).unwrap();
+        let t4 = t3 + Duration::from_secs(2);
+        view.refresh(&[e.clone()], t4);
+        assert_eq!(status_text(&view.agents()[0], t4), "replying");
+
+        e.state = AgentState::Queued;
+        view.refresh(&[e], t4);
+        assert_eq!(status_text(&view.agents()[0], t4), "queued");
     }
 
     #[test]
@@ -1690,7 +2026,7 @@ mod tests {
         let later = now + Duration::from_secs(2);
         view.refresh(&[e.clone()], later);
         let rows = draw(&view, 40, 80, 3, later);
-        assert!(rows[2].contains("working…") && !rows[2].contains("cargo test"), "{rows:?}");
+        assert!(rows[2].contains("thinking · after $ cargo test --token ***") && !rows[2].contains("▶"), "{rows:?}");
 
         writeln!(f, "{}", call("untimed", "curl private", "bad")).unwrap();
         let later = later + Duration::from_secs(2);
@@ -1924,7 +2260,7 @@ mod tests {
         let opts = StripOpts { expanded: false, term_rows: 40, toggle_key_label: "Ctrl+G".into(), now, watch: None };
         for codename in [Some("伽利略".into()), None] {
             info.codename = codename;
-            let view = AgentsView { agents: vec![info.clone()] };
+            let view = AgentsView { agents: vec![info.clone()], ..Default::default() };
             let draw = |width| {
                 let area = Rect::new(5, 2, width, 3);
                 let mut buf = Buffer::empty(area);
@@ -2029,7 +2365,7 @@ mod tests {
             for w in [240u16, 25, 16] {
                 let area = Rect::new(0, 0, w, 2);
                 let mut buf = Buffer::empty(area);
-                let view = AgentsView { agents: vec![info.clone()] };
+                let view = AgentsView { agents: vec![info.clone()], ..Default::default() };
                 draw_agents_strip(&mut buf, area, &view, &StripOpts {
                     expanded: false, term_rows: 40, toggle_key_label: "Ctrl+G".into(), now, watch: None,
                 });
@@ -2142,6 +2478,69 @@ mod tests {
             });
             writeln!(f, "{line}").unwrap();
         }
+    }
+
+    /// Write raw JSON lines to the transcript.
+    fn write_raw_transcript(dir: &std::path::Path, lines: &[serde_json::Value]) {
+        let mut f = std::fs::File::create(dir.join("transcript.jsonl")).unwrap();
+        for line in lines { writeln!(f, "{line}").unwrap(); }
+    }
+
+    fn call(id: &str, path: &str) -> serde_json::Value {
+        serde_json::json!({"type": "tool_call", "id": id, "tool_name": "read", "arguments": {"path": path}})
+    }
+
+    fn result(id: &str, err: Option<bool>) -> serde_json::Value {
+        let mut v = serde_json::json!({"type": "tool_result", "tool_call_id": id, "tool_name": "read"});
+        if let Some(e) = err { v["is_error"] = serde_json::json!(e); }
+        v
+    }
+
+    fn trail(lines: &[serde_json::Value], width: usize) -> (Vec<(String, bool)>, Vec<String>) {
+        let now = Instant::now();
+        let d = tmp_dir();
+        write_raw_transcript(d.path(), lines);
+        let mut view = AgentsView::new();
+        view.refresh(&[entry("a", AgentState::Running, now, d.path().to_path_buf())], now);
+        let recent = view.agents()[0].recent.clone();
+        let marks = expanded_detail_lines(&view, width, now).into_iter()
+            .filter(|l| l.starts_with("  ✓ ") || l.starts_with("  ✗ ")).collect();
+        (recent, marks)
+    }
+
+    #[test]
+    fn expanded_detail_lists_recent_completed_calls() {
+        // ok / error marks; the in-flight call (no result) is not listed.
+        let (recent, marks) = trail(&[
+            call("1", "a.rs"), result("1", None),
+            call("2", "b.rs"), result("2", Some(true)),
+            call("3", "c.rs"), result("3", Some(false)),
+            call("4", "d.rs"),
+        ], 80);
+        assert_eq!(recent, vec![("read a.rs".into(), true), ("read b.rs".into(), false), ("read c.rs".into(), true)]);
+        assert_eq!(marks, vec!["  ✓ read a.rs", "  ✗ read b.rs", "  ✓ read c.rs"]);
+
+        // At most 3, oldest first.
+        let mut lines = Vec::new();
+        for i in 0..6 { lines.push(call(&i.to_string(), &format!("f{i}.rs"))); lines.push(result(&i.to_string(), None)); }
+        let (_, marks) = trail(&lines, 80);
+        assert_eq!(marks, vec!["  ✓ read f3.rs", "  ✓ read f4.rs", "  ✓ read f5.rs"]);
+
+        // Nothing completed: nothing listed.
+        let (recent, marks) = trail(&[call("1", "a.rs")], 80);
+        assert!(recent.is_empty() && marks.is_empty(), "{marks:?}");
+        let (recent, marks) = trail(&[], 80);
+        assert!(recent.is_empty() && marks.is_empty());
+
+        // Clipped to the width, never splitting a wide character.
+        let long = [call("1", "很长的文件名很长的文件名很长的文件名.rs"), result("1", None)];
+        for w in 6..40 {
+            let (_, marks) = trail(&long, w);
+            assert_eq!(marks.len(), 1, "w={w}");
+            assert!(display_width(&marks[0]) <= w, "w={w}: {:?}", marks[0]);
+        }
+        let (_, marks) = trail(&long, 12);
+        assert!(marks[0].ends_with('…'), "{:?}", marks[0]);
     }
 
     #[test]

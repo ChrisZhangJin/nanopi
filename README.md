@@ -645,7 +645,7 @@ doesn't know to `custom`:
 
 ```json
 {
-  "generated_by": "0.18.3",
+  "generated_by": "0.18.4",
   "custom": [
     { "id": "some-new-model", "vendor": "openai", "context_window": 2000000 }
   ],
@@ -705,7 +705,10 @@ evidence), a verdict (`solved`, `solved_with_regressions`, `not_solved`,
 rating is the orchestrator's assessment of the worker, not yours, and you are
 never asked to rate. Ratings are stored in `~/.nanopi/feedback/ratings.db` and
 as `rating.json` in the agent's archive dir. `/feedback recent [n]` lists them
-with the rater and how many checklist items were met. Once real use shows how
+with the model that did each task, the rater and how many checklist items
+were met. Ratings evaluate models, not agent ids (those are reused across
+runs): `/feedback models [n|--since YYYY-MM-DD]` summarises them per model
+(solved rate, checklist met-rate, average time and tokens, difficulty mix). Once real use shows how
 a change actually turned out, `/feedback revise <id|agent-id> <verdict>
 [rationale]` corrects a rating; the earlier verdict stays in its history.
 
@@ -1250,7 +1253,8 @@ Host-side plugin state survives a reload, deliberately: the plugin's host-store 
 
 | Version | Status | Size | Notes |
 |---|---|---|---|
-| **v0.18.3** | current | 3.2 MB | `review_agent` checklist reviews (ratings.db v2); SystemOne decision integration with circuit breaker and fallback ladder; local decision history (ratings.db v3); standalone `tools/systemone-sync`; agent strip with redacted real commands and honest busy bar |
+| **v0.18.4** | current | SIZE_TBD | Ratings evaluated per model (`/feedback models` summary, `/feedback recent` shows the model); agents strip phase labels (`▶ <command> · Ns`, `thinking · after …`, `replying`), wrapped long commands and last 3 completed tool calls |
+| v0.18.3 | released | 3.2 MB | `review_agent` checklist reviews (ratings.db v2); SystemOne decision integration with circuit breaker and fallback ladder; local decision history (ratings.db v3); standalone `tools/systemone-sync`; agent strip with redacted real commands and honest busy bar |
 | v0.18.2 | released | 2.6 MB | Auto worker routing through an optional Jev/Laya-compatible SystemOne decision service, or random assignment without one; legacy routing settings removed; interactive backup import with per-section skip/merge/overwrite, sessions and rollback snapshots |
 | v0.18.1 | released | 2.7 MB | Orchestrator routing details, per-worker cache and phase timings; safe worker continuation, pause and resume; Fast-mode integration checks after all worker activity settles; encrypted backup import/export for profiles, accounts, skills, MCP and memory; per-endpoint main-model cache metrics; GLM-5.4 defaults |
 | v0.18.0 | released | — | Provider accounts (`accounts.toml`; key file, env or macOS Keychain) with automatic profile migration and `nanopi migrate`; per-account model discovery (`/account`, `/model refresh`); profile-owned cross-account worker routing (High Quality/Fast/Auto); budgets, per-account concurrency, failover and `/usage`; worktree merge queue with verify and `/agents merge\|resolve`; session retention and `/sessions` |

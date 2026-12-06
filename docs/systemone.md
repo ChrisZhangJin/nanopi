@@ -18,6 +18,17 @@ name or meaning is a breaking change; add columns instead.
 - A database whose version is newer than the running nanopi is refused, so
   an older nanopi never writes to a schema it does not understand.
 
+## Ratings are per model
+
+The `ratings` table evaluates **models**, not agents: agent ids (`a1`, `a11`)
+are reused across runs and mean nothing on their own. Group ratings by the
+model identity: the last `/`-separated segment of `model`
+(`anthropic/claude-haiku-5-5` and `office/anthropic/claude-haiku-5-5` are both
+`claude-haiku-5-5`). New rows store that segment; when reading, apply the same
+rule to old rows so they land in the same group. `account` stays as recorded
+and is not part of the identity. `/feedback models` does this grouping; each
+`rating.json` carries the identity as `model_label`.
+
 ## Tables
 
 ### `decisions`: one row per SystemOne decision

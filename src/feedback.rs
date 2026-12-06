@@ -1,5 +1,7 @@
-//! Per-agent task ratings: did a delegated task get solved?
+//! Task ratings: did a delegated task get solved, and by which model?
 //!
+//! The ratings evaluate MODELS (the last segment of the model name, see
+//! [`canonical_model_label`]), not agent ids: ids are reused across runs.
 //! Collected as training data for model selection. The orchestrator rates
 //! each finished worker with the `review_agent` tool
 //! (`crate::tool::review_agent`) once it has verified the work: an
@@ -12,8 +14,8 @@
 //! revise` keeps history. Every insert/revise also writes `rating.json`
 //! into the agent's archive dir next to `brief.md` / `report.md`.
 //!
-//! Nothing user-facing here names the worker's model or account; they are
-//! stored for analysis only.
+//! `/feedback recent` shows the model of each row and `/feedback models`
+//! aggregates per model ([`model_summary`]).
 
 use std::path::{Path, PathBuf};
 
@@ -195,7 +197,28 @@ fn clip_chars(s: &str, max: usize) -> String {
     out
 }
 
+/// Group key used for rows without a model (no model recorded).
+pub const UNKNOWN_MODEL: &str = "(unknown)";
+
+/// The ONE model identity used to store, group and display ratings: the
+/// last non-empty `/`-separated segment of the model name, so
+/// `anthropic/claude-haiku-5-5`, `office/anthropic/claude-haiku-5-5` and a
+/// bare `claude-haiku-5-5` are all `claude-haiku-5-5`. No account or provider
+/// prefix. `None` for an empty or inherited model.
+pub fn canonical_model_label(model: Option<&str>) -> Option<String> {
+    let model = model?.trim();
+    if model == "(inherit)" {
+        return None;
+    }
+    model.rsplit('/').map(str::trim).find(|seg| !seg.is_empty()).map(str::to_string)
+}
+
 impl AgentFacts {
+    /// The model identity (see [`canonical_model_label`]); no account.
+    pub fn model_label(&self) -> Option<String> {
+        canonical_model_label(self.model.as_deref())
+    }
+
     /// Gather everything from `dir` (`brief.md`, `report.md`,
     /// `worker-timings.json`). `None` without a brief.
     pub fn from_dir(dir: &Path) -> Option<Self> {
@@ -304,6 +327,12 @@ pub struct Revision {
 }
 
 impl Rating {
+    /// The model that did the task (last path segment, so old rows stored
+    /// as `provider/model` group with new ones); `None` when unknown.
+    pub fn model_label(&self) -> Option<String> {
+        canonical_model_label(self.model.as_deref())
+    }
+
     pub fn new(facts: &AgentFacts, verdict: Verdict, rater: &str) -> Self {
         let now = crate::util::time::now_iso8601();
         let i = |v: Option<u64>| v.and_then(|n| i64::try_from(n).ok());
@@ -317,7 +346,8 @@ impl Rating {
             task_description: facts.task_description.clone(),
             brief_sha256: facts.brief_sha256.clone(),
             account: facts.account.clone(),
-            model: facts.model.clone(),
+            // Stored normalised; `account` stays raw and is never displayed.
+            model: facts.model_label(),
             route_source: facts.route_source.clone(),
             route_reason: facts.route_reason.clone(),
             difficulty_prior: facts.difficulty_prior.map(|d| d.as_str().to_string()),
@@ -814,7 +844,9 @@ impl Store {
         let revisions = self.revisions(id).unwrap_or_default();
         let checklist: serde_json::Value =
             r.checklist.as_deref().and_then(|c| serde_json::from_str(c).ok()).unwrap_or(serde_json::Value::Null);
-        let body = serde_json::json!({ "rating": r, "checklist": checklist, "revisions": revisions });
+        let body = serde_json::json!({
+            "rating": r, "model_label": r.model_label(), "checklist": checklist, "revisions": revisions
+        });
         let path = dir.join("rating.json");
         let text = serde_json::to_string_pretty(&body).unwrap_or_default();
         if let Err(e) = std::fs::write(&path, text) {
@@ -829,14 +861,19 @@ impl Store {
     }
 }
 
-/// `/feedback recent` table. Never shows the worker's model or account.
+/// Widest model label shown in a table.
+const MODEL_COL: usize = 28;
+
+/// `/feedback recent` table. The worker's model (not the agent id, which is
+/// reused across runs) says whose work was rated; `id` is the rating id.
 pub fn format_recent(rows: &[Rating]) -> Vec<String> {
     if rows.is_empty() {
         return vec!["no task ratings recorded yet".into()];
     }
     let mut out = vec![format!(
-        "{:>4}  {:<16}  {:<6}  {:<34}  {:<6}  {:>6}  {:<23}  {:<5}  {}",
-        "id", "time", "agent", "task", "diff", "dur", "verdict", "met", "rater"
+        "{:>4}  {:<16}  {:<mw$}  {:<34}  {:<6}  {:>6}  {:<23}  {:<5}  {}",
+        "id", "time", "model", "task", "diff", "dur", "verdict", "met", "rater",
+        mw = MODEL_COL + 1
     )];
     for r in rows {
         let time = r.created_at.get(..16).unwrap_or(&r.created_at).replace('T', " ");
@@ -845,20 +882,167 @@ pub fn format_recent(rows: &[Rating]) -> Vec<String> {
         let met = checklist_counts(r.checklist.as_deref()).map(|(m, t)| format!("{m}/{t}")).unwrap_or_else(|| "-".into());
         // Legacy `reviewer:<account/model>` raters are shown without the model.
         let rater = if r.rater.starts_with("reviewer:") { "reviewer" } else { r.rater.as_str() };
+        let model = r.model_label().map(|m| clip_chars(&m, MODEL_COL)).unwrap_or_else(|| "-".into());
         out.push(format!(
-            "{:>4}  {:<16}  {:<6}  {:<34}  {:<6}  {:>6}  {:<23}  {:<5}  {}{rev}",
+            "{:>4}  {:<16}  {:<mw$}  {:<34}  {:<6}  {:>6}  {:<23}  {:<5}  {}{rev}",
             r.id,
             time,
-            r.agent_id,
+            model,
             clip_chars(&r.task_description, 33),
             r.difficulty_post.as_deref().or(r.difficulty_prior.as_deref()).unwrap_or("-"),
             dur,
             r.verdict,
             met,
             rater,
+            mw = MODEL_COL + 1
         ));
     }
     out
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Per-model summary (`/feedback models`)
+// ─────────────────────────────────────────────────────────────────────
+
+/// Aggregate of every rating of one model label.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ModelStat {
+    /// Model name (last path segment), or [`UNKNOWN_MODEL`].
+    pub label: String,
+    pub count: usize,
+    pub solved: usize,
+    pub with_regressions: usize,
+    pub not_solved: usize,
+    pub unsure: usize,
+    /// Checklist items met / total, over rows that have a checklist.
+    pub items_met: usize,
+    pub items_total: usize,
+    pub rows_with_checklist: usize,
+    pub avg_duration_secs: Option<f64>,
+    pub avg_tokens: Option<f64>,
+    /// `difficulty_post`, else `difficulty_prior`. Rows with neither are not counted.
+    pub easy: usize,
+    pub medium: usize,
+    pub hard: usize,
+}
+
+impl ModelStat {
+    /// solved ÷ (all except unsure); `None` when that is 0.
+    pub fn solved_rate(&self) -> Option<f64> {
+        let denom = self.solved + self.with_regressions + self.not_solved;
+        (denom > 0).then(|| self.solved as f64 / denom as f64)
+    }
+
+    /// Average checklist met-rate: sum met ÷ sum items; `None` without a checklist.
+    pub fn met_rate(&self) -> Option<f64> {
+        (self.items_total > 0).then(|| self.items_met as f64 / self.items_total as f64)
+    }
+}
+
+/// Group `rows` by model label. Sorted by count (descending), then label.
+pub fn model_summary(rows: &[Rating]) -> Vec<ModelStat> {
+    #[derive(Default)]
+    struct Acc {
+        stat: ModelStat,
+        dur: (f64, usize),
+        tok: (f64, usize),
+    }
+    let mut groups: std::collections::BTreeMap<String, Acc> = Default::default();
+    for r in rows {
+        let label = r.model_label().unwrap_or_else(|| UNKNOWN_MODEL.to_string());
+        let a = groups.entry(label.clone()).or_insert_with(|| Acc { stat: ModelStat { label, ..Default::default() }, ..Default::default() });
+        let s = &mut a.stat;
+        s.count += 1;
+        match Verdict::parse(&r.verdict) {
+            Some(Verdict::Solved) => s.solved += 1,
+            Some(Verdict::SolvedWithRegressions) => s.with_regressions += 1,
+            Some(Verdict::NotSolved) => s.not_solved += 1,
+            Some(Verdict::Unsure) | None => s.unsure += 1,
+        }
+        if let Some((m, t)) = checklist_counts(r.checklist.as_deref()) {
+            s.items_met += m;
+            s.items_total += t;
+            s.rows_with_checklist += 1;
+        }
+        if let Some(d) = r.duration_secs {
+            a.dur = (a.dur.0 + d.max(0) as f64, a.dur.1 + 1);
+        }
+        if let Some(t) = r.tokens {
+            a.tok = (a.tok.0 + t.max(0) as f64, a.tok.1 + 1);
+        }
+        match r.difficulty_post.as_deref().or(r.difficulty_prior.as_deref()).and_then(Difficulty::parse) {
+            Some(Difficulty::Easy) => s.easy += 1,
+            Some(Difficulty::Medium) => s.medium += 1,
+            Some(Difficulty::Hard) => s.hard += 1,
+            None => {}
+        }
+    }
+    let mut out: Vec<ModelStat> = groups
+        .into_values()
+        .map(|a| ModelStat {
+            avg_duration_secs: (a.dur.1 > 0).then(|| a.dur.0 / a.dur.1 as f64),
+            avg_tokens: (a.tok.1 > 0).then(|| a.tok.0 / a.tok.1 as f64),
+            ..a.stat
+        })
+        .collect();
+    out.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.label.cmp(&b.label)));
+    out
+}
+
+fn fmt_pct(v: Option<f64>) -> String {
+    v.map(|v| format!("{:.0}%", v * 100.0)).unwrap_or_else(|| "-".into())
+}
+
+fn fmt_tokens(v: Option<f64>) -> String {
+    match v {
+        None => "-".into(),
+        Some(t) if t >= 1_000_000.0 => format!("{:.1}M", t / 1_000_000.0),
+        Some(t) if t >= 1000.0 => format!("{:.1}k", t / 1000.0),
+        Some(t) => format!("{t:.0}"),
+    }
+}
+
+/// `/feedback models` table: one line per model plus a legend.
+pub fn format_model_summary(stats: &[ModelStat]) -> Vec<String> {
+    if stats.is_empty() {
+        return vec!["no task ratings recorded yet".into()];
+    }
+    let mut out = vec![format!(
+        "{:<mw$}  {:>3}  {:>6}  {:>4}  {:>3}  {:>6}  {:>5}  {:>5}  {:>6}  {:>7}  {}",
+        "model", "n", "solved", "regr", "not", "unsure", "rate", "met", "dur", "tokens", "e/m/h",
+        mw = MODEL_COL + 1
+    )];
+    for s in stats {
+        out.push(format!(
+            "{:<mw$}  {:>3}  {:>6}  {:>4}  {:>3}  {:>6}  {:>5}  {:>5}  {:>6}  {:>7}  {}/{}/{}",
+            clip_chars(&s.label, MODEL_COL),
+            s.count,
+            s.solved,
+            s.with_regressions,
+            s.not_solved,
+            s.unsure,
+            fmt_pct(s.solved_rate()),
+            fmt_pct(s.met_rate()),
+            s.avg_duration_secs.map(|d| format_duration(d.round() as u64)).unwrap_or_else(|| "-".into()),
+            fmt_tokens(s.avg_tokens),
+            s.easy,
+            s.medium,
+            s.hard,
+            mw = MODEL_COL + 1
+        ));
+    }
+    out.push(
+        "n ratings; regr = solved with regressions; rate = solved ÷ (all − unsure); met = checklist items met ÷ items; \
+         dur/tokens = averages; e/m/h = easy/medium/hard (actual, else prior difficulty)"
+            .into(),
+    );
+    out
+}
+
+/// Keep ratings created on or after `since` (`YYYY-MM-DD`, compared with the
+/// date part of the RFC 3339 `created_at`).
+pub fn filter_since(rows: Vec<Rating>, since: &str) -> Vec<Rating> {
+    rows.into_iter().filter(|r| r.created_at.get(..10).is_some_and(|d| d >= since)).collect()
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -1249,14 +1433,196 @@ mod tests {
     }
 
     #[test]
-    fn recent_table_shows_counts_and_never_the_model() {
+    fn recent_table_shows_the_model_and_never_the_agent_id() {
         let rows = vec![
             Rating { checklist: Some(serde_json::to_string(&[item("a", ItemStatus::Met), item("b", ItemStatus::Partial)]).unwrap()), ..Rating::new(&facts(Path::new("/x")), Verdict::Unsure, RATER_ORCHESTRATOR) },
             Rating::new(&facts(Path::new("/y")), Verdict::Solved, "reviewer:acme/secret-model-9"),
         ];
         let out = format_recent(&rows).join("\n");
         assert!(out.contains("1/2") && out.contains("orchestrator") && out.contains("reviewer"), "{out}");
-        assert!(!out.contains("secret-model-9") && !out.contains("acme"), "{out}");
+        assert!(out.contains("secret-model-9"), "{out}");
+        assert!(!out.contains("acme"), "account is never displayed: {out}");
+        assert!(!out.contains("a3") && !out.contains("agent"), "agent id must not be shown: {out}");
+        assert!(!out.contains("reviewer:"), "{out}");
+    }
+
+    #[test]
+    fn recent_table_model_column_clips_and_falls_back() {
+        let long = AgentFacts {
+            account: Some("office".into()),
+            model: Some("anthropic/claude-haiku-5-5-with-a-very-long-suffix".into()),
+            ..facts(Path::new("/x"))
+        };
+        let unknown = AgentFacts { account: None, model: None, ..facts(Path::new("/y")) };
+        let office = AgentFacts { account: Some("office".into()), model: Some("anthropic/claude-haiku-5-5".into()), ..facts(Path::new("/z")) };
+        let rows = vec![
+            Rating { id: 3, ..Rating::new(&long, Verdict::Solved, RATER_ORCHESTRATOR) },
+            Rating { id: 2, ..Rating::new(&unknown, Verdict::Solved, RATER_ORCHESTRATOR) },
+            Rating { id: 1, created_at: "2026-12-06T15:02:14+08:00".into(), ..Rating::new(&office, Verdict::NotSolved, RATER_USER) },
+        ];
+        let out = format_recent(&rows);
+        assert!(out[0].contains("model") && !out[0].contains("agent"), "{}", out[0]);
+        assert!(out[1].contains("claude-haiku-5-5-with-a-very…"), "{}", out[1]);
+        assert!(!out[1].contains("long-suffix") && !out[1].contains("office") && !out[1].contains("anthropic"), "{}", out[1]);
+        let cols = |l: &str| l.split("  ").filter(|c| !c.trim().is_empty()).map(|c| c.trim().to_string()).collect::<Vec<_>>();
+        assert_eq!(cols(&out[2])[2], "-", "{}", out[2]);
+        assert!(out[3].contains("claude-haiku-5-5  ") && !out[3].contains("office") && !out[3].contains("anthropic"), "{}", out[3]);
+        // Columns line up: the task column starts at the same offset on every line.
+        let col = |l: &str, needle: &str| l.chars().take_while(|_| true).collect::<Vec<_>>().windows(needle.chars().count())
+            .position(|w| w.iter().collect::<String>() == needle);
+        let at = col(&out[0], "task");
+        assert!(at.is_some());
+        for line in &out[1..] {
+            assert_eq!(col(line, "fix the login bug"), at, "task column is aligned: {line}");
+        }
+        println!("{}", out.join("\n"));
+    }
+
+    #[test]
+    fn model_label_rule() {
+        let l = |m: Option<&str>| canonical_model_label(m);
+        // Last path segment, whatever the prefixes.
+        for m in ["anthropic/claude-haiku-5-5", "office/anthropic/claude-haiku-5-5", "claude-haiku-5-5", " claude-haiku-5-5/ ", "a//claude-haiku-5-5/"] {
+            assert_eq!(l(Some(m)).as_deref(), Some("claude-haiku-5-5"), "{m}");
+        }
+        assert_eq!(l(Some("meta-llama/Llama-3.3-70B")).as_deref(), Some("Llama-3.3-70B"));
+        // Nothing to group on.
+        for m in [None, Some(""), Some("  "), Some("/"), Some("(inherit)")] {
+            assert_eq!(l(m), None, "{m:?}");
+        }
+    }
+
+    fn rated(account: Option<&str>, model: Option<&str>, verdict: Verdict) -> Rating {
+        let f = AgentFacts {
+            account: account.map(Into::into),
+            model: model.map(Into::into),
+            difficulty_prior: None,
+            duration_secs: None,
+            turns: None,
+            ..facts(Path::new("/x"))
+        };
+        Rating::new(&f, verdict, RATER_ORCHESTRATOR)
+    }
+
+    fn with_checklist(mut r: Rating, met: usize, total: usize) -> Rating {
+        let items: Vec<_> = (0..total).map(|i| item("r", if i < met { ItemStatus::Met } else { ItemStatus::Unmet })).collect();
+        r.checklist = Some(serde_json::to_string(&items).unwrap());
+        r
+    }
+
+    #[test]
+    fn model_summary_aggregates_per_model() {
+        let (a, b) = (Some("office"), Some("haiku"));
+        let mut rows = vec![
+            Rating { duration_secs: Some(60), tokens: Some(1000), difficulty_prior: Some("easy".into()), ..with_checklist(rated(a, b, Verdict::Solved), 4, 4) },
+            Rating {
+                duration_secs: Some(180),
+                tokens: Some(3000),
+                difficulty_prior: Some("easy".into()),
+                difficulty_post: Some("hard".into()),
+                ..with_checklist(rated(a, b, Verdict::SolvedWithRegressions), 3, 4)
+            },
+            Rating { difficulty_prior: Some("medium".into()), ..with_checklist(rated(a, b, Verdict::NotSolved), 0, 2) },
+            rated(a, b, Verdict::Unsure),
+        ];
+        // Old rows stored `provider/model` or the account-prefixed form; they group with the new bare form.
+        rows.push(rated(Some("lab"), Some("deep/haiku"), Verdict::Solved));
+        rows.push(rated(None, Some("office/anthropic/haiku"), Verdict::NotSolved));
+        // Legacy rows: no account, bare model; and rows without a model at all.
+        rows.push(Rating { duration_secs: Some(30), ..rated(None, Some("gpt-5"), Verdict::Solved) });
+        rows.push(rated(Some(""), Some("gpt-5"), Verdict::Unsure));
+        rows.push(rated(None, None, Verdict::Unsure));
+        rows.push(Rating { verdict: "bogus".into(), ..rated(None, None, Verdict::Solved) });
+
+        let stats = model_summary(&rows);
+        assert_eq!(stats.iter().map(|s| (s.label.as_str(), s.count)).collect::<Vec<_>>(), vec![
+            ("haiku", 6),
+            ("(unknown)", 2),
+            ("gpt-5", 2),
+        ], "count desc, then label");
+        let h = &stats[0];
+        assert_eq!(h.count, 6, "old provider/model rows and new rows land in one group");
+        assert_eq!((h.solved, h.with_regressions, h.not_solved, h.unsure), (2, 1, 2, 1));
+        assert_eq!(h.solved_rate(), Some(0.4), "unsure is excluded from the denominator");
+        assert_eq!((h.items_met, h.items_total, h.rows_with_checklist), (7, 10, 3));
+        assert_eq!(h.met_rate(), Some(0.7));
+        assert_eq!(h.avg_duration_secs, Some(120.0), "rows without a duration are not averaged");
+        assert_eq!(h.avg_tokens, Some(2000.0));
+        assert_eq!((h.easy, h.medium, h.hard), (1, 1, 1), "post wins over prior; rows with neither are not bucketed");
+
+        let g = stats.iter().find(|s| s.label == "gpt-5").unwrap();
+        assert_eq!((g.solved, g.unsure), (1, 1));
+        assert_eq!(g.solved_rate(), Some(1.0));
+        assert_eq!(g.met_rate(), None);
+        assert_eq!(g.avg_duration_secs, Some(30.0));
+        assert_eq!(g.avg_tokens, None);
+
+        let u = stats.iter().find(|s| s.label == UNKNOWN_MODEL).unwrap();
+        assert_eq!((u.count, u.solved, u.unsure), (2, 0, 2), "an unparseable verdict counts as unsure");
+    }
+
+    #[test]
+    fn model_summary_rate_is_dash_without_a_denominator() {
+        let rows = vec![rated(Some("a"), Some("m"), Verdict::Unsure), rated(Some("a"), Some("m"), Verdict::Unsure)];
+        let stats = model_summary(&rows);
+        assert_eq!(stats[0].solved_rate(), None);
+        let out = format_model_summary(&stats).join("\n");
+        let line = out.lines().nth(1).unwrap();
+        assert!(line.starts_with("m "), "{out}");
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        // model n solved regr not unsure rate met dur tokens e/m/h
+        assert_eq!(cols[1..], ["2", "0", "0", "0", "2", "-", "-", "-", "-", "0/0/0"], "{line}");
+    }
+
+    #[test]
+    fn model_summary_empty_and_format() {
+        assert!(model_summary(&[]).is_empty());
+        assert_eq!(format_model_summary(&[]), vec!["no task ratings recorded yet".to_string()]);
+        let rows = vec![
+            Rating { duration_secs: Some(90), tokens: Some(12_500), difficulty_prior: Some("hard".into()), ..with_checklist(rated(Some("office"), Some("anthropic/claude-haiku-5-5"), Verdict::Solved), 7, 8) },
+            Rating { duration_secs: Some(3720), tokens: Some(800), ..with_checklist(rated(Some("office"), Some("anthropic/claude-haiku-5-5"), Verdict::NotSolved), 1, 4) },
+            Rating { difficulty_post: Some("easy".into()), ..rated(Some("lab"), Some("a-model-name-that-is-far-too-long-to-fit"), Verdict::Solved) },
+        ];
+        let out = format_model_summary(&model_summary(&rows));
+        assert_eq!(out.len(), 4, "header, two models, legend: {out:#?}");
+        assert!(out[0].starts_with("model") && out[0].contains("rate") && out[0].contains("e/m/h"));
+        assert!(out[1].starts_with("claude-haiku-5-5 "), "{}", out[1]);
+        assert!(out[1].contains(" 50% ") && out[1].contains(" 67% "), "{}", out[1]);
+        assert!(out[1].contains(" 31m "), "{}", out[1]);
+        assert!(out[1].contains("6.7k") && out[1].ends_with("0/0/1"), "{}", out[1]);
+        assert!(out[2].starts_with("a-model-name-that-is-far-too…"), "{}", out[2]);
+        assert!(out.iter().all(|l| !l.contains("office/") && !l.contains("anthropic/") && !l.contains("lab/")), "{out:#?}");
+        assert!(out[2].contains("100%") && out[2].ends_with("1/0/0"), "{}", out[2]);
+        assert!(out[3].contains("solved ÷ (all − unsure)") && out[3].contains("easy/medium/hard"), "{}", out[3]);
+        println!("{}", out.join("\n"));
+    }
+
+    #[test]
+    fn since_filter_uses_the_date_part() {
+        let mk = |d: &str| Rating { created_at: format!("{d}T10:00:00+08:00"), ..rated(None, Some("m"), Verdict::Solved) };
+        let kept = filter_since(vec![mk("2026-11-30"), mk("2026-12-01"), mk("2026-12-05")], "2026-12-01");
+        assert_eq!(kept.len(), 2);
+        assert!(filter_since(vec![Rating { created_at: "x".into(), ..mk("2026-12-01") }], "2026-12-01").is_empty());
+    }
+
+    #[test]
+    fn facts_store_the_last_model_segment() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(
+            d.path().join("brief.md"),
+            "---\nid: a1\nrole: x\nmodel: anthropic/claude-haiku-5-5\ntools: (all)\nstate: done\nstarted: 2026-12-06T15:02:14+08:00\nparent: r\naccount: office\n---\n\n# Brief\n\n## Task\n\nx\n",
+        )
+        .unwrap();
+        let f = AgentFacts::from_dir(d.path()).unwrap();
+        assert_eq!(f.model_label().as_deref(), Some("claude-haiku-5-5"));
+        // New ratings store the normalised model; the account stays raw.
+        let r = Rating::new(&f, Verdict::Solved, RATER_ORCHESTRATOR);
+        assert_eq!((r.model.as_deref(), r.account.as_deref()), (Some("claude-haiku-5-5"), Some("office")));
+        assert_eq!(r.model_label(), f.model_label());
+        // `(inherit)` is dropped at read time, so such a brief has no model.
+        std::fs::write(d.path().join("brief.md"), "---\nid: a2\nmodel: (inherit)\naccount: office\n---\n\n## Task\n\nx\n").unwrap();
+        let f = AgentFacts::from_dir(d.path()).unwrap();
+        assert_eq!((f.model.as_deref(), f.model_label()), (None, None));
     }
 
     fn decision_row(id: &str, archive: &str) -> DecisionRow {

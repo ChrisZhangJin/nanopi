@@ -448,7 +448,7 @@ auto-compact 也只能退回到更粗糙的字符数阈值。底栏原来的 `(a
 
 ```json
 {
-  "generated_by": "0.18.3",
+  "generated_by": "0.18.4",
   "custom": [
     { "id": "some-new-model", "vendor": "openai", "context_window": 2000000 }
   ],
@@ -493,8 +493,9 @@ brief、派出、盯着跑、最后汇总 report 的专属 agent 完成。
 `solved_with_regressions`、`not_solved`、`unsure`）和理由。运行不到两分钟的
 agent 不用评。这是编排者对 worker 解决问题能力的评价，不代表你的看法，也不会
 弹窗让你打分。评分存在 `~/.nanopi/feedback/ratings.db`，并在 agent 的归档目录
-写一份 `rating.json`。`/feedback recent [n]` 列出最近的评分，带评分者和清单
-达成数。实际用过之后如果发现结果不同，用 `/feedback revise <id|agent-id>
+写一份 `rating.json`。`/feedback recent [n]` 列出最近的评分，带完成任务的模型、评分者和清单
+达成数。评分评价的是模型而不是 agent id（id 会跨运行复用），
+`/feedback models [n|--since YYYY-MM-DD]` 按模型汇总（解决率、清单达成率、平均耗时和 token、难度分布）。实际用过之后如果发现结果不同，用 `/feedback revise <id|agent-id>
 <结论> [理由]` 修正，旧结论保留在历史里。
 
 agent 都在后台跑，所以编排者派完活就把这一轮还给你，而不是干等。正在跑

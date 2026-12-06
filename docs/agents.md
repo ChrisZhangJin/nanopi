@@ -340,8 +340,15 @@ previous verdict and checklist go to `revisions`. The prompt skips agents that
 ran under `feedback::REVIEW_MIN_DURATION_SECS` (120s), but the tool still
 accepts them. The user corrects a rating with `/feedback revise <id|agent-id>
 <verdict> [rationale]` (rater `user`). `/feedback recent [n]` lists ratings
-with checklist items met/total. Model and account are stored for analysis
-only and never shown.
+with the worker's model (never the agent id, which is reused across runs, and
+never the account), checklist items met/total and the rater. `/feedback models
+[n|--since YYYY-MM-DD]` summarises per model: ratings by verdict, solved rate
+(solved ÷ all except unsure), checklist met-rate, average duration and tokens,
+and the easy/medium/hard mix. The model identity is
+`feedback::canonical_model_label`: the last `/`-separated segment of the model
+name (`office`'s `anthropic/claude-haiku-5-5` is `claude-haiku-5-5`). New
+ratings store it in `model`; old rows are normalised the same way when read,
+so they group with new ones. `account` stays raw and is not displayed.
 
 ## Known gaps
 
