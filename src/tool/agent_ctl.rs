@@ -127,16 +127,17 @@ impl Tool for ListAgentsTool {
     async fn execute(&self, _args: Value, _ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
         let reg = registry_for(&self.registry, &self.fallback);
         let snap = reg.snapshot();
-        if snap.is_empty() {
+        let chain_views = reg.chain_views();
+        if snap.is_empty() && chain_views.is_empty() {
             return Ok(ok_json(json!({
                 "agents": [],
                 "message": "no agents in this run",
             })));
         }
-        let agents: Vec<Value> = snap
+        let mut agents: Vec<Value> = snap
             .iter()
             .map(|e| {
-                describe_entry(
+                let mut v = describe_entry(
                     &e.dir,
                     &e.id,
                     if e.state == agent_registry::AgentState::Running && e.pid.is_some() {
@@ -144,9 +145,22 @@ impl Tool for ListAgentsTool {
                     } else { e.state.as_str() },
                     e.started.elapsed().as_secs(),
                     &e.route,
-                )
+                );
+                if let Some((chain, step, total)) = reg.chain_step_of(&e.id) {
+                    v["chain"] = json!(chain);
+                    v["chain_step"] = json!(format!("chain step {step}/{total}"));
+                }
+                v
             })
             .collect();
+        // Background chain steps that have no agent yet (or never will).
+        agents.extend(chain_views.iter().filter(|s| s.agent_id.is_none()).map(|s| json!({
+            "id": null,
+            "chain": s.chain_id,
+            "chain_step": format!("chain step {}/{}", s.step, s.total),
+            "description": s.label,
+            "state": s.state,
+        })));
         Ok(ok_json(json!({ "agents": agents })))
     }
 }
@@ -177,12 +191,13 @@ impl Tool for StopAgentTool {
         ToolSpec {
             name: "stop_agent".into(),
             description: "Stop a running agent by id, ending it `stopped` with a partial \
-                report. Pass id \"all\" to stop every live agent."
+                report. Stopping a chain step (or the chain id, e.g. \"c1\") stops the whole \
+                chain: later steps never start. Pass id \"all\" to stop every live agent."
                 .into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "id": {"type": "string", "description": "agent id (e.g. \"a1\"), or \"all\"."}
+                    "id": {"type": "string", "description": "agent id (e.g. \"a1\"), chain id (e.g. \"c1\"), or \"all\"."}
                 },
                 "required": ["id"]
             }),

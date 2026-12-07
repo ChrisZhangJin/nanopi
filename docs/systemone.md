@@ -13,10 +13,21 @@ name or meaning is a breaking change; add columns instead.
 ## Location and versioning
 
 - File: `<nanopi_home>/feedback/ratings.db` (SQLite; dir 0700, file 0600).
-- Schema version: `PRAGMA user_version`. Tables described here were added in
-  **v3**. Older databases migrate in place; existing rows are not changed.
+- Schema version: `PRAGMA user_version`. The decision tables were added in
+  **v3**, `review_queue` in **v4**. Older databases (v1, v2, v3) migrate in
+  place; existing rows are not changed.
 - A database whose version is newer than the running nanopi is refused, so
   an older nanopi never writes to a schema it does not understand.
+
+## Feedback switch
+
+`/feedback off` (`[feedback] enabled = false` in `settings.toml`, or
+`NANOPI_FEEDBACK=0`) pauses decision-history recording as well as ratings: no
+`decisions` / `decision_attempts` rows are written while it is off, no agent is
+queued for review and the background review pipeline pauses (pending
+`review_queue` rows stay pending and resume when it is back on). Nothing
+is deleted, so `tools/systemone-sync` simply finds no new rows for that
+period.
 
 ## Ratings are per model
 
@@ -65,6 +76,32 @@ run, or `/agents continue`) never duplicates or overwrites the decision.
 | `created_at` | TEXT NOT NULL | Local time the row was first written. |
 | | UNIQUE(`decision_id`, `attempt_index`) | One row per attempt. Writes are upserts, so resumes never duplicate history. |
 
+### `review_queue`: one row per finished agent queued for review (v4)
+
+Every worker that reaches a terminal state after running at least 120 s is
+queued here when feedback is on. A background pipeline takes one row at a
+time (strictly serial, oldest `enqueued_at` first) and has a read-only
+reviewer agent rate it; the result is a `ratings` row with rater
+`reviewer:<model label>` and a `rating.json` in the agent's archive dir.
+Reviewer runs and chain supervisors are never queued.
+
+| column | type | meaning |
+|---|---|---|
+| `archive_dir` | TEXT PRIMARY KEY | Absolute path of the reviewed agent's archive directory (links to `ratings.archive_dir`, `decisions.archive_dir`). Inserted with `INSERT OR IGNORE`, so an agent is queued at most once. |
+| `agent_id` | TEXT NULL | Agent id at enqueue time (informational; reused across runs). |
+| `enqueued_at` | TEXT NOT NULL | Local time, RFC 3339. FIFO key. |
+| `state` | TEXT NOT NULL | `pending`, `running`, `done`, `failed`, `skipped` (CHECK constraint). |
+| `attempts` | INTEGER NOT NULL DEFAULT 0 | Review attempts started. |
+| `last_error` | TEXT NULL | Why the last attempt failed (timeout, unparseable output, validation). |
+| `updated_at` | TEXT NULL | Local time of the last state change. |
+| `owner_pid` | INTEGER NULL | Process running the review while `running` (crash recovery). |
+
+States: `pending` waits for the pipeline; `running` is being reviewed; `done`
+has a rating; `failed` used up all 3 attempts (a failed attempt goes back to
+`pending` until then); `skipped` cannot be reviewed (for example its archive
+dir is gone). A row left `running` by a process that is no longer alive goes
+back to `pending` at the next start, without using up an attempt.
+
 ## Value meanings
 
 `failure_kind` is set on the attempt that **failed** (the one a failover
@@ -108,7 +145,7 @@ that has no value never erases a stored one.
 
 - `decision_attempts.decision_id` → `decisions.decision_id`.
 - `ratings.archive_dir` = `decisions.archive_dir` links a human or
-  orchestrator rating to the decision that routed that agent. Use this join
+  reviewer rating to the decision that routed that agent. Use this join
   rather than `agent_id`, which is reused across projects.
 
 ```sql

@@ -179,7 +179,7 @@ pub fn update_launch_spec(f: impl FnOnce(&mut ChildLaunchSpec)) {
     }
 }
 
-fn installed_launch_spec() -> Option<ChildLaunchSpec> {
+pub(crate) fn installed_launch_spec() -> Option<ChildLaunchSpec> {
     LAUNCH_SPEC.read().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
@@ -628,7 +628,12 @@ impl Tool for AgentTool {
                 "- chain: {chain: [{task, agent?, role?, tools?, model?, ",
                 "description?, difficulty?, cwd?}, ...]} — runs sequentially; the literal ",
                 "`{previous}` in each task is replaced by the prior step's output ",
-                "(empty for the first step); stops at the first failed step."
+                "(empty for the first step); stops at the first failed step.\n\n",
+                "`background` works in every mode. In the background the call returns ",
+                "at once (single: the agent id; parallel: one id per task; chain: a chain ",
+                "id with its queued steps), and each agent's report arrives in the ",
+                "conversation when it finishes (a chain also ends with one ",
+                "[chain cN finished: ...] notice)."
             )
             .into(),
             parameters: json!({
@@ -721,7 +726,7 @@ impl Tool for AgentTool {
                     },
                     "background": {
                         "type": "boolean",
-                        "description": "single mode only: if true, return {id, state, archive_path} immediately and finish the agent in the background; its report is injected into your context once done. Default true in the interactive TUI, false otherwise; pass false to wait for the result. Never poll or sleep waiting for a background agent."
+                        "description": "any mode: if true, return immediately (single: {id, state, archive_path}; parallel: one {id, name, state, archive_path} per task; chain: a chain id and its queued steps) and run the agents in the background; each report is injected into your context when that agent finishes, and a chain ends with a final chain notice. Default true in the interactive TUI, false otherwise; pass false to wait for the result. Never poll or sleep waiting for background agents."
                     }
                 }
             }),
@@ -743,16 +748,10 @@ impl Tool for AgentTool {
         let mode = select_mode(&args).map_err(ToolError::InvalidArgs)?;
         let l = self.launcher();
         let background = match args.get("background") {
-            None | Some(Value::Null) => mode == Mode::Single && l.registry.background_default(),
+            None | Some(Value::Null) => l.registry.background_default(),
             Some(Value::Bool(b)) => *b,
             Some(_) => return Err(ToolError::InvalidArgs("`background` must be a boolean".into())),
         };
-
-        if background && mode != Mode::Single {
-            return Err(ToolError::InvalidArgs(
-                "`background` is only valid in single mode".into(),
-            ));
-        }
 
         match mode {
             Mode::Single => {
@@ -773,11 +772,19 @@ impl Tool for AgentTool {
                         items.len()
                     )));
                 }
-                Ok(run_parallel(&l, items, scope, &ctx.cwd).await)
+                if background {
+                    Ok(run_parallel_background(&l, items, scope, &ctx.cwd).await)
+                } else {
+                    Ok(run_parallel(&l, items, scope, &ctx.cwd).await)
+                }
             }
             Mode::Chain => {
                 let items = parse_items(&args["chain"], "chain").map_err(ToolError::InvalidArgs)?;
-                Ok(run_chain(&l, items, scope, &ctx.cwd).await)
+                if background {
+                    Ok(run_chain_background(&l, items, scope, &ctx.cwd))
+                } else {
+                    Ok(run_chain(&l, items, scope, &ctx.cwd).await)
+                }
             }
         }
     }
@@ -840,7 +847,7 @@ const DENIED_TOOLS: &[&str] = &["agent", "subagent"];
 /// Main-process-only control tools (CTL-02/03/04): never valid as an
 /// inline `tools` override and never passed to a child's `--tools`
 /// (T-04-06). Checked case-insensitively, same as [`DENIED_TOOLS`].
-pub(crate) const CONTROL_TOOLS: &[&str] = &["send_message", "stop_agent", "list_agents", "pause_agent", "resume_agent", "review_agent"];
+pub(crate) const CONTROL_TOOLS: &[&str] = &["send_message", "stop_agent", "list_agents", "pause_agent", "resume_agent"];
 
 /// Canonicalize and validate an inline `tools` override before spawn
 /// (D-04). Rejects deny-listed names (`agent`/`subagent`, elevation of
@@ -1228,16 +1235,239 @@ async fn run_item_background(
     scope: AgentScope,
     run_cwd: &Path,
 ) -> ToolOutput {
-    let cfg = match build_item_config(l, item, scope, run_cwd) {
-        Ok(cfg) => cfg,
-        Err(soft) => return soft,
-    };
-    let decided = decide_item(l, &cfg, item, task, run_cwd).await;
-    match prepare_routed_run(l, &cfg, task, run_cwd, item.description.as_deref(), item.name.as_deref(), item.isolation.as_deref(), item.role.as_deref(), decided)
-        .inspect(|p| record_difficulty(&p.dir, item.difficulty.as_deref()))
-    {
+    match prepare_item(l, item, task, scope, run_cwd).await {
         Ok(prepared) => spawn_background(&l.registry, prepared),
         Err(soft) => soft,
+    }
+}
+
+/// Resolve/override/validate one item, ask the decision service (bounded
+/// by its timeout), and reserve + brief its agent without starting it.
+async fn prepare_item(
+    l: &Launcher,
+    item: &AgentItem,
+    task: &str,
+    scope: AgentScope,
+    run_cwd: &Path,
+) -> Result<PreparedRun, ToolOutput> {
+    let cfg = build_item_config(l, item, scope, run_cwd)?;
+    let decided = decide_item(l, &cfg, item, task, run_cwd).await;
+    prepare_routed_run(l, &cfg, task, run_cwd, item.description.as_deref(), item.name.as_deref(), item.isolation.as_deref(), item.role.as_deref(), decided)
+        .inspect(|p| record_difficulty(&p.dir, item.difficulty.as_deref()))
+}
+
+/// How a queued chain step / batch item is labelled for people.
+fn item_label(item: &AgentItem) -> String {
+    item.name.clone()
+        .or_else(|| item.description.clone())
+        .or_else(|| item.agent.clone())
+        .unwrap_or_else(|| {
+            let t: String = item.task.chars().take(60).collect();
+            if t.len() < item.task.len() { format!("{t}…") } else { t }
+        })
+}
+
+/// The agent's name for people, as written into its brief.
+fn brief_name(dir: &Path) -> Option<String> {
+    let brief = std::fs::read_to_string(dir.join("brief.md")).ok()?;
+    crate::agent::brief::front_matter_get(&brief, "name").filter(|n| !n.trim().is_empty() && n != "(none)")
+}
+
+/// `background: true` parallel: prepare every task (decision waits run
+/// concurrently, so the whole call is bounded by one decision timeout),
+/// start each as a tracked background agent, and return at once with one
+/// entry per task. Each report reaches the conversation on its own as
+/// that agent finishes; a batch supervisor holds the batch's Fast rounds
+/// and runs the post-batch integration check once all have finished.
+async fn run_parallel_background(
+    l: &Launcher,
+    mut items: Vec<AgentItem>,
+    scope: AgentScope,
+    base_cwd: &Path,
+) -> ToolOutput {
+    let rounds = batch_rounds(l, base_cwd, &items);
+    let mut notes = scope_overlap_warnings(&items);
+    if let Some(n) = apply_auto_worktree(&l.spec.merge, &mut items) {
+        notes.push(n);
+    }
+    let prepared: Vec<(AgentItem, Result<PreparedRun, ToolOutput>)> = join_all(items.into_iter().map(|item| {
+        let run_cwd = resolve_cwd(base_cwd, item.cwd.as_deref());
+        async move {
+            let task = with_scope_note(&item.task, &item.scope);
+            let p = prepare_item(l, &item, &task, scope, &run_cwd).await;
+            (item, p)
+        }
+    })).await;
+    let batch_id = l.registry.next_group_id('b');
+    let mut agents = Vec::new();
+    let mut waits = Vec::new();
+    let mut any_error = false;
+    for (item, p) in prepared {
+        match p {
+            Ok(prepared) => {
+                let id = prepared.id.clone();
+                let archive_path = prepared.archive_path();
+                let name = brief_name(&prepared.dir).unwrap_or_else(|| item_label(&item));
+                let route_note = prepared.route_note.clone();
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                spawn_tracked(&l.registry, prepared, Some(tx));
+                waits.push(rx);
+                let mut line = json!({"id": id, "name": name, "state": AgentState::Queued.as_str(), "archive_path": archive_path});
+                if let Some(n) = route_note { line["route_note"] = json!(n); }
+                agents.push(line);
+            }
+            Err(soft) => {
+                any_error = true;
+                agents.push(json!({"id": null, "name": item_label(&item), "state": "failed", "error": soft.content}));
+            }
+        }
+    }
+    let started: Vec<Value> = agents.iter().filter_map(|a| a["id"].as_str().map(|s| json!(s))).collect();
+    if !waits.is_empty() {
+        let reg = Arc::clone(&l.registry);
+        let spec = l.spec.clone();
+        let batch = batch_id.clone();
+        let handle = tokio::spawn(async move {
+            let _rounds = rounds;
+            // Each report goes out as soon as its agent finishes.
+            let outs: Vec<ToolOutput> = join_all(waits.into_iter().map(|rx| {
+                let reg = Arc::clone(&reg);
+                async move {
+                    let f = rx.await.ok()?;
+                    reg.push_entry(f.entry);
+                    Some(f.out)
+                }
+            })).await.into_iter().flatten().collect();
+            let mut summary = format_parallel(&outs.iter().map(|o| (String::new(), o.clone())).collect::<Vec<_>>());
+            if let Some(v) = batch_verify(&spec, outs.iter(), &mut summary).await {
+                reg.push_entry(format!("[batch {batch} integration] {v}"));
+            }
+        });
+        l.registry.track_background(&batch_id, handle, CancellationToken::new());
+    }
+    let mut content = json!({
+        "batch": batch_id,
+        "agents": agents,
+        "note": BACKGROUND_NOTE,
+    });
+    if !notes.is_empty() {
+        content["warnings"] = json!(notes);
+    }
+    ToolOutput {
+        content: content.to_string(),
+        is_error: any_error && started.is_empty(),
+        metadata: Some(json!({"agent_ids": started, "background": true})),
+        images: Vec::new(),
+    }
+}
+
+/// `background: true` chain: register the steps (all `queued`) under a
+/// chain id and return at once. A registry-tracked supervisor runs the
+/// steps in order, each a tracked background agent: step k+1 starts only
+/// after step k ended `done`, with `{previous}` = step k's report. Every
+/// step's report is delivered as it finishes, then one
+/// `[chain cN finished: ...]` notice. Stopping a step (or the chain id)
+/// stops the chain; the steps not yet started are marked skipped.
+fn run_chain_background(
+    l: &Launcher,
+    items: Vec<AgentItem>,
+    scope: AgentScope,
+    base_cwd: &Path,
+) -> ToolOutput {
+    let reg = Arc::clone(&l.registry);
+    let chain_id = reg.next_group_id('c');
+    let total = items.len();
+    let labels: Vec<String> = items.iter().map(item_label).collect();
+    let token = CancellationToken::new();
+    reg.register_chain(&chain_id, labels.clone(), token.clone());
+    let steps: Vec<Value> = labels.iter().enumerate().map(|(i, label)| json!({
+        "step": format!("{}/{total}", i + 1), "label": label, "state": "queued",
+    })).collect();
+    let (l2, base, cid) = (l.clone(), base_cwd.to_path_buf(), chain_id.clone());
+    let handle = tokio::spawn(async move {
+        let notice = supervise_chain(&l2, &cid, items, scope, &base, token).await;
+        l2.registry.skip_rest_of_chain(&cid);
+        l2.registry.push_entry(notice);
+    });
+    reg.track_background(&chain_id, handle, CancellationToken::new());
+    ToolOutput {
+        content: json!({
+            "chain": chain_id,
+            "state": "running",
+            "steps": steps,
+            "note": format!("{BACKGROUND_NOTE} The steps run one after another (each starts only when the \
+                previous one finished done); each step's report arrives as it finishes, then a final \
+                [chain {chain_id} finished: ...] notice. stop_agent {chain_id} stops the chain."),
+        }).to_string(),
+        is_error: false,
+        metadata: Some(json!({"chain_id": chain_id, "background": true})),
+        images: Vec::new(),
+    }
+}
+
+/// The background chain's driver; returns the final chain notice.
+async fn supervise_chain(
+    l: &Launcher,
+    chain_id: &str,
+    items: Vec<AgentItem>,
+    scope: AgentScope,
+    base_cwd: &Path,
+    token: CancellationToken,
+) -> String {
+    let reg = &l.registry;
+    let _rounds = batch_rounds(l, base_cwd, &items);
+    let total = items.len();
+    let mut previous = String::new();
+    let mut outs: Vec<ToolOutput> = Vec::new();
+    let mut ending: Option<String> = None;
+    for (i, item) in items.into_iter().enumerate() {
+        let step = i + 1;
+        if token.is_cancelled() {
+            ending = Some(format!("stopped before step {step}/{total}"));
+            break;
+        }
+        let task = substitute_previous(&item.task, &previous);
+        let run_cwd = resolve_cwd(base_cwd, item.cwd.as_deref());
+        let prepared = match prepare_item(l, &item, &task, scope, &run_cwd).await {
+            Ok(p) => p,
+            Err(soft) => {
+                reg.set_chain_step(chain_id, step, "failed", None);
+                ending = Some(format!("failed at step {step}/{total}: {}", soft.content));
+                break;
+            }
+        };
+        let id = prepared.id.clone();
+        reg.set_chain_step(chain_id, step, "started", Some(&id));
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        spawn_tracked(reg, prepared, Some(tx));
+        if token.is_cancelled() {
+            // Stopped while this step was being prepared.
+            let _ = reg.stop(&id);
+        }
+        let Ok(f) = rx.await else {
+            ending = Some(format!("failed at step {step}/{total} ({id}): the agent's task ended without a result"));
+            break;
+        };
+        reg.push_entry(f.entry);
+        let state = reg.snapshot().into_iter().find(|e| e.id == id).map(|e| e.state).unwrap_or(AgentState::Failed);
+        previous = f.out.content.clone();
+        outs.push(f.out);
+        if state == AgentState::Stopped || token.is_cancelled() {
+            ending = Some(format!("stopped at step {step}/{total} ({id})"));
+            break;
+        }
+        if state != AgentState::Completed {
+            ending = Some(format!("failed at step {step}/{total} ({id}: {})", state.as_str()));
+            break;
+        }
+    }
+    token.cancel();
+    let mut summary = format_parallel(&outs.iter().map(|o| (String::new(), o.clone())).collect::<Vec<_>>());
+    let verify = batch_verify(&l.spec, outs.iter(), &mut summary).await;
+    let head = format!("[chain {chain_id} finished: {}]", ending.as_deref().unwrap_or("done"));
+    match verify {
+        Some(v) => format!("{head} {v}"),
+        None => head,
     }
 }
 
@@ -1687,7 +1917,7 @@ pub fn child_env_removals(referenced: &[String], sets: &[(String, String)]) -> V
 /// the names the loaded `mcp.json` references. Every child spawn goes
 /// through here (`prepare_run`, `prepare_continue`), so a new spawn site
 /// cannot forget one half.
-fn configure_child_env(command: &mut Command, spec: &ChildLaunchSpec, endpoint: Option<&ResolvedEndpoint>, id: &str) {
+pub(crate) fn configure_child_env(command: &mut Command, spec: &ChildLaunchSpec, endpoint: Option<&ResolvedEndpoint>, id: &str) {
     let sets = build_child_env(endpoint, id);
     for name in child_env_removals(&crate::mcp::credentials::referenced_env_names(), &sets) {
         command.env_remove(name);
@@ -2413,6 +2643,43 @@ fn worker_block(reg: &AgentRegistry, spec: &ChildLaunchSpec, account: &str, mode
         .or_else(|| (reg.remaining_tokens(&spec.budget, account, model) == Some(0)).then(|| "budget".into()))
 }
 
+/// `worker_block` without the provider-health cooldown: a hold that only
+/// a wait (not a different route) resolves.
+fn hard_block(reg: &AgentRegistry, spec: &ChildLaunchSpec, account: &str, model: &str) -> Option<String> {
+    crate::config::disabled_model(&spec.disabled_models, account, model)
+        .or_else(|| reg.account_down(account).then(|| "account circuit open".into()))
+        .or_else(|| (reg.remaining_tokens(&spec.budget, account, model) == Some(0)).then(|| "budget".into()))
+}
+
+/// Same-transcript continuations after a transient provider failure.
+const MAX_AUTO_CONTINUES: u32 = 3;
+/// Longest cooldown a worker waits out in place before relaunching.
+const MAX_COOLDOWN_WAIT_SECS: u64 = 120;
+/// Backoff per auto-continue attempt when no cooldown hint exists.
+const AUTO_CONTINUE_BACKOFF_SECS: u64 = 15;
+/// One "second" of cooldown wait; scaled down so tests run fast.
+#[cfg(not(test))]
+const WAIT_UNIT: Duration = Duration::from_secs(1);
+#[cfg(test)]
+const WAIT_UNIT: Duration = Duration::from_millis(1);
+
+/// The `(retry in Ns)` hint of a provider-health block.
+fn retry_in_secs(block: &str) -> Option<u64> {
+    let i = block.find("(retry in ")? + "(retry in ".len();
+    block[i..].split_once("s)")?.0.parse().ok()
+}
+
+/// A health-only block that a short in-place wait resolves.
+fn short_cooldown(reg: &AgentRegistry, spec: &ChildLaunchSpec, account: &str, model: &str) -> Option<u64> {
+    if hard_block(reg, spec, account, model).is_some() { return None; }
+    let block = spec.health_home.as_deref().and_then(|home| crate::provider::health::snapshot(home).block(account, model))?;
+    retry_in_secs(&block).filter(|&s| s <= MAX_COOLDOWN_WAIT_SECS)
+}
+
+fn transient(kind: ErrorKind) -> bool {
+    matches!(kind, ErrorKind::RateLimit | ErrorKind::Server | ErrorKind::Connect | ErrorKind::Network | ErrorKind::ModelUnavailable)
+}
+
 fn blocked_route_note(block: &str) -> String {
     if block == "budget" { "downgraded: budget".into() } else { format!("fallback: {block}") }
 }
@@ -2945,6 +3212,10 @@ pub(crate) async fn run_body(reg: &AgentRegistry, prepared: PreparedRun) -> Tool
     let mut retried = false;
     let mut last_failure = None;
     let mut switched = false;
+    // Set after an in-place wait: relaunch the same transcript, ignoring a
+    // provider-health hold the wait already covered.
+    let mut resuming = false;
+    let mut auto_continues = 0u32;
     let mut notes = route_note.into_iter().collect::<Vec<_>>();
     let mut out = loop {
         let account_limit = endpoint.as_ref().and_then(|ep| {
@@ -2959,8 +3230,18 @@ pub(crate) async fn run_body(reg: &AgentRegistry, prepared: PreparedRun) -> Tool
         let mut remaining = None;
         if let Some(ep) = &endpoint {
             remaining = reg.remaining_tokens(&policy.budget, &ep.account_id, &ep.model);
-            if let Some(block) = worker_block(reg, &policy, &ep.account_id, &ep.model) {
+            let block = if resuming { hard_block(reg, &policy, &ep.account_id, &ep.model) }
+                else { worker_block(reg, &policy, &ep.account_id, &ep.model) };
+            if let Some(block) = block {
                 drop(permits);
+                if continuation && !resuming {
+                    if let Some(secs) = short_cooldown(reg, &policy, &ep.account_id, &ep.model) {
+                        notes.push(format!("continuation waited {secs}s: original model cooling down"));
+                        tokio::time::sleep(WAIT_UNIT * u32::try_from(secs).unwrap_or(u32::MAX)).await;
+                        resuming = true;
+                        continue;
+                    }
+                }
                 let note = blocked_route_note(&block);
                 if !retried {
                     if let Some((next, route)) = plan.as_mut().and_then(|p| p.fallback(reg, &note)) {
@@ -2983,7 +3264,7 @@ pub(crate) async fn run_body(reg: &AgentRegistry, prepared: PreparedRun) -> Tool
             }
         }
         if let (Some(plan), Some(ep)) = (&plan, &endpoint) {
-            if continuation || switched || effective_token_budget(policy.limits.token_budget, remaining) != policy.limits.token_budget {
+            if continuation || switched || resuming || effective_token_budget(policy.limits.token_budget, remaining) != policy.limits.token_budget {
                 command = Some(plan.command(ep, &dir, child_cwd.unwrap_or(&plan.cwd), &id, remaining));
             }
             if let Some(warning) = plan.context_warning(ep) {
@@ -3051,6 +3332,45 @@ pub(crate) async fn run_body(reg: &AgentRegistry, prepared: PreparedRun) -> Tool
         }
         // Publish usage/circuit state before waking any queued child.
         drop(permits);
+        resuming = false;
+        if let (Some(plan), Some(ep)) = (plan.as_mut(), endpoint.as_ref()) {
+            if transient(kind) && auto_continues < MAX_AUTO_CONTINUES && replay_check(&dir, ep).is_err() {
+                // Work already happened, so a replay elsewhere is unsafe:
+                // continue the same transcript on the same model instead.
+                auto_continues += 1;
+                let kind_name = serde_json::to_value(kind).ok().and_then(|v| v.as_str().map(str::to_owned))
+                    .unwrap_or_else(|| "other".into());
+                let label = crate::worker_routing::model_label(&ep.account_id, &ep.model);
+                let brief_path = dir.join("brief.md");
+                let next_n = std::fs::read_to_string(&brief_path).map_or(0, |b| crate::agent::brief::parse_amendments(&b).len()) as u32 + 1;
+                let text = format!("The previous model request failed ({kind_name}). Continue the task from where you left off; do not redo finished steps.");
+                if let Err(e) = crate::agent::brief::append_amendment(&brief_path, next_n, &text) {
+                    notes.push(format!("auto-continue skipped: cannot amend brief ({})", e.kind()));
+                    break out;
+                }
+                let hinted = policy.health_home.as_deref()
+                    .and_then(|home| crate::provider::health::snapshot(home).block(&ep.account_id, &ep.model))
+                    .and_then(|b| retry_in_secs(&b));
+                let secs = hinted.unwrap_or(AUTO_CONTINUE_BACKOFF_SECS * u64::from(auto_continues))
+                    .min(MAX_COOLDOWN_WAIT_SECS).min(timeout.as_secs());
+                let note = format!("auto-continue {auto_continues}/{MAX_AUTO_CONTINUES}: provider {kind_name} on {label} → {label}");
+                plan.attempt += 1;
+                let route = RouteRecord {
+                    account: Some(ep.account_id.clone()), model: Some(ep.model.clone()),
+                    source: Some("auto-continue".into()), reason: Some(note.clone()), decision_id: plan.decision_id.clone(),
+                };
+                record_decision_attempt(&dir, route.decision_id.as_deref(), plan.attempt, &route,
+                    DecisionPhase::Failover { from: label.clone(), failure: kind_name, latency_ms: None });
+                // The process is gone; stop must not target a reused pid.
+                reg.clear_pid(&id);
+                notes.push(if secs > 0 { format!("{note} after {secs}s wait") } else { note });
+                last_failure = Some(out);
+                tokio::time::sleep(WAIT_UNIT * u32::try_from(secs).unwrap_or(u32::MAX)).await;
+                if reg.is_closed() { break failed_output("worker registry is shutting down", ""); }
+                resuming = true;
+                continue;
+            }
+        }
         if retried || kind == ErrorKind::Other { break out; }
         let (Some(plan), Some(ep)) = (plan.as_mut(), endpoint.as_ref()) else { break out };
         let kind = serde_json::to_value(kind).unwrap();
@@ -3138,6 +3458,8 @@ pub(crate) async fn run_body(reg: &AgentRegistry, prepared: PreparedRun) -> Tool
         record_decision_attempt(&dir, entry.route.decision_id.as_deref(), attempt, &entry.route,
             DecisionPhase::Finished { state, verify, latency_ms: None });
     }
+    // Background review (hidden pipeline); best effort, never fails the run.
+    crate::review_pipeline::enqueue_finished(&dir, &id, timings.execution_ms.map(|ms| ms / 1000));
 
     let report = dir.join("report.md");
     if let Ok(text) = std::fs::read_to_string(&report) {
@@ -3456,7 +3778,10 @@ fn prepare_continue_with_channel(
         return Err(error("original account/model is not the active endpoint"));
     };
     if let Some(block) = worker_block(&l.registry, &l.spec, account, model) {
-        return Err(error(&format!("original route blocked: {block}")));
+        // A short provider cooldown is waited out by `run_body`.
+        if short_cooldown(&l.registry, &l.spec, account, model).is_none() {
+            return Err(error(&format!("original route blocked: {block}")));
+        }
     }
     let tools = match live_tools {
         Some(ref tools) => tools.clone(),
@@ -4865,12 +5190,12 @@ mod tests {
         let a = build_child_args(
             &ChildLimits::default(),
             dir,
-            &["read".into(), "send_message".into(), "stop_agent".into(), "list_agents".into(), "review_agent".into()],
+            &["read".into(), "send_message".into(), "stop_agent".into(), "list_agents".into()],
             None,
         );
         let j = a.join(" ");
         assert!(j.contains("--tools read"), "{j}");
-        for denied in ["send_message", "stop_agent", "list_agents", "review_agent"] {
+        for denied in ["send_message", "stop_agent", "list_agents"] {
             assert!(!j.contains(denied), "control tool leaked: {denied} in {j}");
         }
     }
@@ -5584,12 +5909,116 @@ pool = ['alpha/gpt-5.4', 'alpha/gpt-5.4-mini', 'beta/org/third', 'gamma/locked']
         ] {
             let (cwd, l) = guarded_launcher(&fake_provider("rate_limit", extra));
             let out = run_single(&l, &agent_fixture(), "fixed brief body", cwd.path(), None, None, None).await;
+            // A transient failure after work continues in place first; the
+            // replay refusal applies once the auto-continues are exhausted.
             assert!(out.is_error && out.content.contains(reason), "{}", out.content);
+            assert!(out.content.contains("auto-continue 3/3"), "{}", out.content);
             let entry = &l.registry.snapshot()[0];
             assert_eq!(entry.route.account.as_deref(), Some("alpha"));
             assert!(entry.dir.join("report.md").exists());
             assert!(!entry.dir.join("first-attempt").exists());
         }
+    }
+
+    /// Fails with `kind` after a side-effecting tool until `fail_runs`
+    /// launches have happened, then succeeds. Every launch appends its
+    /// model to `attempts`.
+    #[cfg(unix)]
+    fn flaky_worker(kind: &str, fail_runs: usize) -> String {
+        let failure = json!({"session_id":"s","model":"m","finish_reason":"error","duration_ms":1,"usage":{},"messages":[],
+            "status":"failed","error_kind":kind,"error":"provider transport failed: send timeout"});
+        format!(r#"
+            echo "${{12}}" >> attempts
+            test -e "$6" || printf '{{"type":"session","version":2,"id":"s","timestamp":"now","cwd":"%s","model":"%s","base_url":"%s"}}\n' "$PWD" "${{12}}" "${{14}}" > "$6"
+            touch "$(dirname "$6")/tool-dispatched"
+            if [ "$(wc -l < attempts)" -le {fail_runs} ]; then echo '{failure}'; exit 1; fi
+            echo '{OK_ENV}'"#)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn transient_failure_after_work_auto_continues_same_transcript() {
+        let (cwd, l) = guarded_launcher(&flaky_worker("server", 1));
+        let out = run_single(&l, &agent_fixture(), "fixed brief body", cwd.path(), None, None, None).await;
+        assert!(!out.is_error, "{}", out.content);
+        assert!(out.content.contains("auto-continue 1/3: provider server on alpha/gpt-5.4 → alpha/gpt-5.4"), "{}", out.content);
+        assert_eq!(std::fs::read_to_string(cwd.path().join("attempts")).unwrap(), "gpt-5.4\ngpt-5.4\n");
+        let snap = l.registry.snapshot();
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap[0].state, AgentState::Completed);
+        let brief = std::fs::read_to_string(snap[0].dir.join("brief.md")).unwrap();
+        let amendments = crate::agent::brief::parse_amendments(&brief);
+        assert_eq!(amendments.len(), 1);
+        assert!(amendments[0].1.contains("previous model request failed (server)"), "{brief}");
+        assert!(!snap[0].dir.join("first-attempt").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn auto_continue_gives_up_after_limit_and_skips_non_transient() {
+        let (cwd, l) = guarded_launcher(&flaky_worker("server", 99));
+        let out = run_single(&l, &agent_fixture(), "fixed brief body", cwd.path(), None, None, None).await;
+        assert!(out.is_error);
+        for n in 1..=3 { assert!(out.content.contains(&format!("auto-continue {n}/3")), "{}", out.content); }
+        assert!(!out.content.contains("auto-continue 4/"), "{}", out.content);
+        assert!(out.content.contains("fallback skipped: a potentially side-effecting tool"), "{}", out.content);
+        assert_eq!(std::fs::read_to_string(cwd.path().join("attempts")).unwrap().lines().count(), 4);
+        assert_eq!(l.registry.snapshot()[0].state, AgentState::Failed);
+
+        for kind in ["auth", "billing", "other"] {
+            let (cwd, l) = guarded_launcher(&flaky_worker(kind, 1));
+            let out = run_single(&l, &agent_fixture(), "fixed brief body", cwd.path(), None, None, None).await;
+            assert!(out.is_error && !out.content.contains("auto-continue"), "{kind}: {}", out.content);
+            assert_eq!(std::fs::read_to_string(cwd.path().join("attempts")).unwrap().lines().count(), 1, "{kind}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn auto_continue_waits_out_health_cooldown() {
+        // No hold recorded: the per-attempt backoff applies.
+        let (cwd, l) = guarded_launcher(&flaky_worker("rate_limit", 1));
+        let out = run_single(&l, &agent_fixture(), "fixed brief body", cwd.path(), None, None, None).await;
+        assert!(!out.is_error && out.content.contains("auto-continue 1/3") && out.content.contains("after 15s wait"), "{}", out.content);
+
+        // The child records a 40s model hold (as the real provider layer
+        // does); its hint wins and the relaunch stays on the held model.
+        let home = tempfile::tempdir().unwrap();
+        let hold = format!(r#"printf '{{"accounts":{{}},"models":{{"alpha":{{"gpt-5.4":{{"reason":"rate_limit","since":%s,"until":%s}}}}}}}}' "$(($(date +%s)*1000))" "$(($(date +%s)*1000+40000))" > '{}/model-health.json'"#,
+            home.path().display());
+        let (cwd, mut l) = guarded_launcher(&format!("{hold}\n{}", flaky_worker("rate_limit", 1)));
+        l.spec.health_home = Some(home.path().into());
+        let out = run_single(&l, &agent_fixture(), "fixed brief body", cwd.path(), None, None, None).await;
+        assert!(!out.is_error, "{}", out.content);
+        assert!(out.content.contains("auto-continue 1/3")
+            && (out.content.contains("after 40s wait") || out.content.contains("after 39s wait")), "{}", out.content);
+        assert_eq!(std::fs::read_to_string(cwd.path().join("attempts")).unwrap(), "gpt-5.4\ngpt-5.4\n");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn continuation_waits_out_short_cooldown_of_original_route() {
+        let script = format!(r#"
+            printf '{{"type":"session","version":2,"id":"s","timestamp":"now","cwd":"%s","model":"%s","base_url":"%s"}}\n' "$PWD" "${{12}}" "${{14}}" > "$6"
+            echo '{OK_ENV}'"#);
+        let (cwd, mut first) = guarded_launcher(&script);
+        let home = tempfile::tempdir().unwrap();
+        first.spec.health_home = Some(home.path().into());
+        assert!(!run_single(&first, &agent_fixture(), "task", cwd.path(), None, None, None).await.is_error);
+        let mut later = first.clone();
+        later.registry = AgentRegistry::with_run_id(&crate::config::AgentConfig::default(), first.registry.run_id().into());
+        let entry = later.registry.adopt_from_disk(&crate::paths::project_agents_dir(cwd.path()), "a1").unwrap();
+        crate::provider::health::observe(home.path(), "alpha", "gpt-5.4", crate::provider::health::now(),
+            Some(crate::provider::ErrorKind::RateLimit)).unwrap();
+        let p = prepare_continue(&later, "a1", &entry.dir, cwd.path()).unwrap();
+        later.registry.reactivate("a1").unwrap();
+        let out = run_body(&later.registry, p).await;
+        assert!(!out.is_error && out.content.contains("continuation waited"), "{}", out.content);
+        assert_eq!(out.metadata.unwrap()["account"], "alpha");
+        // A long (auth, 600s) hold still refuses up front.
+        crate::provider::health::observe(home.path(), "alpha", "gpt-5.4", crate::provider::health::now(),
+            Some(crate::provider::ErrorKind::Auth)).unwrap();
+        assert!(prepare_continue(&later, "a1", &entry.dir, cwd.path()).err().unwrap().contains("original route blocked"));
     }
 
     #[cfg(unix)]
@@ -5744,26 +6173,18 @@ pool = ['alpha/gpt-5.4', 'alpha/gpt-5.4-mini', 'beta/org/third', 'gamma/locked']
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn background_rejected_outside_single_mode() {
-        let cwd = tmp("bg-reject");
+    async fn background_parallel_is_accepted_outside_single_mode() {
+        let cwd = tmp("bg-par-ok");
         let l = launcher(&format!("echo '{OK_ENV}'"), 8, 4);
-        let tool = AgentTool::with_parts(
-            l.registry.clone(),
-            l.spec.clone(),
-            l.program.clone(),
-        );
-        let err = tool
-            .execute(
-                json!({"tasks": [{"task": "t1"}], "background": true}),
-                &ToolContext { cwd: cwd.clone() },
-            )
+        let tool = AgentTool::with_parts(l.registry.clone(), l.spec.clone(), l.program.clone());
+        let out = tool
+            .execute(json!({"tasks": [{"task": "t1"}], "background": true}), &ToolContext { cwd: cwd.clone() })
             .await
-            .expect_err("background must be rejected outside single mode");
-        let msg = match err {
-            ToolError::InvalidArgs(m) => m,
-            other => panic!("expected InvalidArgs, got {other:?}"),
-        };
-        assert!(msg.contains("single mode"), "{msg}");
+            .expect("background is valid in parallel mode");
+        assert!(!out.is_error, "{}", out.content);
+        let v: Value = serde_json::from_str(&out.content).unwrap();
+        assert_eq!(v["agents"][0]["id"].as_str(), Some("a1"), "{v}");
+        l.registry.wait_background().await;
         let _ = std::fs::remove_dir_all(&cwd);
     }
 
@@ -7265,7 +7686,7 @@ postbatch_command = "echo postbatch >> '{}'; test -f file-a1.txt && echo integra
         #[tokio::test]
         async fn foreground_parallel_survives_esc_and_reports_later() {
             let rig = Rig::new("esc-par");
-            let call = rig.call(json!({"tasks": [{"task": "one"}, {"task": "two"}]}));
+            let call = rig.call(json!({"tasks": [{"task": "one"}, {"task": "two"}], "background": false}));
             rig.started("a1").await;
             rig.started("a2").await;
             Rig::esc(call).await;
@@ -7288,7 +7709,7 @@ postbatch_command = "echo postbatch >> '{}'; test -f file-a1.txt && echo integra
         #[tokio::test]
         async fn foreground_chain_survives_esc_and_later_steps_still_run() {
             let rig = Rig::new("esc-chain");
-            let call = rig.call(json!({"chain": [{"task": "first"}, {"task": "second after {previous}"}]}));
+            let call = rig.call(json!({"chain": [{"task": "first"}, {"task": "second after {previous}"}], "background": false}));
             rig.started("a1").await;
             Rig::esc(call).await;
 
@@ -7302,6 +7723,156 @@ postbatch_command = "echo postbatch >> '{}'; test -f file-a1.txt && echo integra
             until("the chain's report", || rig.l.registry.has_pending_reports()).await;
             let text = rig.l.registry.take_reports().unwrap();
             assert!(text.contains("Step 1") && text.contains("Step 2"), "{text}");
+            rig.drain().await;
+        }
+
+        /// Collect outbox text until `cond` holds on everything seen so far.
+        async fn reports_until(rig: &Rig, what: &str, cond: impl Fn(&str) -> bool) -> String {
+            let mut text = String::new();
+            until(what, || {
+                if let Some(more) = rig.l.registry.take_reports() {
+                    text.push_str(&more);
+                    text.push_str("\n\n");
+                }
+                cond(&text)
+            })
+            .await;
+            text
+        }
+
+        async fn returns_fast(call: tokio::task::JoinHandle<Result<ToolOutput, ToolError>>) -> Value {
+            let out = tokio::time::timeout(Duration::from_secs(5), call)
+                .await
+                .expect("a background dispatch must return at once")
+                .unwrap()
+                .unwrap();
+            assert!(!out.is_error, "{}", out.content);
+            serde_json::from_str(&out.content).unwrap()
+        }
+
+        /// TUI default: a parallel call returns at once with one id per
+        /// task; each agent reports on its own when it finishes.
+        #[tokio::test]
+        async fn background_parallel_returns_at_once_and_reports_individually() {
+            let rig = Rig::new("bg-par");
+            let call = rig.call(json!({"tasks": [
+                {"task": "one", "name": "Curie"}, {"task": "two"}, {"task": "three", "description": "third job"}
+            ]}));
+            let v = returns_fast(call).await;
+            let agents = v["agents"].as_array().unwrap();
+            assert_eq!(agents.len(), 3, "{v}");
+            let ids: Vec<&str> = agents.iter().map(|a| a["id"].as_str().unwrap()).collect();
+            assert_eq!(ids, ["a1", "a2", "a3"]);
+            assert!(agents.iter().all(|a| a["name"].as_str().is_some_and(|n| !n.is_empty())), "{v}");
+            for a in agents {
+                assert!(matches!(a["state"].as_str(), Some("queued" | "running")), "{a}");
+                assert!(a["archive_path"].as_str().is_some(), "{a}");
+            }
+            for id in ids.iter() {
+                rig.started(id).await;
+            }
+            assert!(!rig.l.registry.has_pending_reports());
+            rig.release("a2");
+            let text = reports_until(&rig, "a2's report", |t| t.contains("[agent a2 finished: done]")).await;
+            assert!(!text.contains("a1 finished") && !text.contains("a3 finished"), "{text}");
+            assert_alive(&rig, &["a1", "a3"]);
+            rig.release("a1");
+            rig.release("a3");
+            reports_until(&rig, "the rest", |t| t.contains("a1 finished: done") && t.contains("a3 finished: done")).await;
+            rig.drain().await;
+        }
+
+        /// A background chain returns at once with a chain id; steps run in
+        /// order, `{previous}` carries step k's report into step k+1, each
+        /// step reports, then one final chain notice.
+        #[tokio::test]
+        async fn background_chain_returns_at_once_and_runs_steps_in_order() {
+            let rig = Rig::new("bg-chain");
+            let call = rig.call(json!({"chain": [
+                {"task": "first", "description": "gather facts"},
+                {"task": "second sees: {previous}", "description": "use facts"}
+            ]}));
+            let v = returns_fast(call).await;
+            assert_eq!(v["chain"].as_str(), Some("c1"), "{v}");
+            assert_eq!(v["steps"].as_array().unwrap().len(), 2, "{v}");
+            rig.started("a1").await;
+            assert_eq!(rig.l.registry.snapshot().len(), 1, "step 2 waits for step 1");
+            // list_agents shows the step not yet started.
+            let list = crate::tool::agent_ctl::ListAgentsTool::with_registry(rig.l.registry.clone())
+                .execute(json!({}), &ToolContext { cwd: rig.cwd.clone() }).await.unwrap();
+            let lv: Value = serde_json::from_str(&list.content).unwrap();
+            let queued: Vec<&Value> = lv["agents"].as_array().unwrap().iter().filter(|a| a["state"] == "queued").collect();
+            assert_eq!(queued.len(), 1, "{lv}");
+            assert_eq!(queued[0]["description"].as_str(), Some("use facts"), "{lv}");
+            assert_eq!(queued[0]["chain_step"].as_str(), Some("chain step 2/2"), "{lv}");
+            let a1 = lv["agents"].as_array().unwrap().iter().find(|a| a["id"] == "a1").unwrap();
+            assert_eq!(a1["chain_step"].as_str(), Some("chain step 1/2"), "{lv}");
+
+            rig.release("a1");
+            rig.started("a2").await;
+            let brief = std::fs::read_to_string(rig.dir("a2").join("brief.md")).unwrap();
+            let report1 = std::fs::read_to_string(rig.dir("a1").join("report.md")).unwrap();
+            let body1 = report1.lines().rev().find(|l| !l.trim().is_empty()).unwrap().trim().to_string();
+            assert!(brief.contains("second sees:") && brief.contains(&body1), "{{previous}} = step 1's report: {brief}");
+            rig.release("a2");
+            let text = reports_until(&rig, "the chain notice", |t| t.contains("[chain c1 finished")).await;
+            let (p1, p2, pc) = (text.find("[agent a1 finished: done]"), text.find("[agent a2 finished: done]"), text.find("[chain c1 finished: done]"));
+            assert!(p1.is_some() && p2.is_some() && pc.is_some(), "{text}");
+            assert!(p1 < p2 && p2 < pc, "in order: {text}");
+            rig.drain().await;
+        }
+
+        /// The first step that does not end done ends the chain; later steps
+        /// never start.
+        #[tokio::test]
+        async fn background_chain_stops_at_first_failure() {
+            let rig = Rig::new("bg-chain-fail");
+            let call = rig.call(json!({"chain": [
+                {"task": "first"}, {"task": "second", "agent": "no-such-agent-here"}, {"task": "third"}
+            ]}));
+            returns_fast(call).await;
+            rig.started("a1").await;
+            rig.release("a1");
+            let text = reports_until(&rig, "the chain notice", |t| t.contains("[chain c1 finished")).await;
+            assert!(text.contains("[chain c1 finished: failed at step 2/3"), "{text}");
+            assert_eq!(rig.l.registry.snapshot().len(), 1, "step 3 never starts");
+            let views = rig.l.registry.chain_views();
+            assert_eq!(views[2].state, "skipped", "{views:?}");
+            rig.drain().await;
+        }
+
+        /// stop_agent on the running step stops the chain: the remaining
+        /// steps never start and are marked skipped.
+        #[tokio::test]
+        async fn stop_agent_on_a_background_chain_step_cancels_the_rest() {
+            let rig = Rig::new("bg-chain-stop");
+            let call = rig.call(json!({"chain": [{"task": "first"}, {"task": "second"}, {"task": "third"}]}));
+            returns_fast(call).await;
+            rig.started("a1").await;
+            let tool = crate::tool::agent_ctl::StopAgentTool::with_registry(rig.l.registry.clone());
+            let out = tool.execute(json!({"id": "a1"}), &ToolContext { cwd: rig.cwd.clone() }).await.unwrap();
+            assert!(!out.is_error, "{}", out.content);
+            let text = reports_until(&rig, "the chain notice", |t| t.contains("[chain c1 finished")).await;
+            assert!(text.contains("[agent a1 finished: stopped]"), "{text}");
+            assert!(text.contains("[chain c1 finished: stopped at step 1/3"), "{text}");
+            assert_eq!(rig.l.registry.snapshot().len(), 1, "later steps never start");
+            let states: Vec<&str> = rig.l.registry.chain_views().iter().map(|v| v.state).collect();
+            assert_eq!(states, ["started", "skipped", "skipped"]);
+            rig.reaped(&["a1"]).await;
+            rig.drain().await;
+        }
+
+        /// The chain id itself can be stopped too.
+        #[tokio::test]
+        async fn stopping_the_chain_id_stops_the_chain() {
+            let rig = Rig::new("bg-chain-stop-id");
+            returns_fast(rig.call(json!({"chain": [{"task": "first"}, {"task": "second"}]}))).await;
+            rig.started("a1").await;
+            rig.l.registry.stop("c1").unwrap();
+            let text = reports_until(&rig, "the chain notice", |t| t.contains("[chain c1 finished")).await;
+            assert!(text.contains("stopped at step 1/2"), "{text}");
+            assert_eq!(rig.l.registry.snapshot().len(), 1);
+            assert!(rig.l.registry.stop("c1").is_err(), "already finished");
             rig.drain().await;
         }
 
@@ -7381,7 +7952,7 @@ postbatch_command = "echo postbatch >> '{}'; test -f file-a1.txt && echo integra
         #[tokio::test]
         async fn stop_agent_tool_does_not_wait_for_the_others() {
             let rig = Rig::new("stop-tool");
-            let call = rig.call(json!({"tasks": [{"task": "one"}, {"task": "two"}]}));
+            let call = rig.call(json!({"tasks": [{"task": "one"}, {"task": "two"}], "background": false}));
             rig.started("a1").await;
             rig.started("a2").await;
             Rig::esc(call).await;
@@ -7403,7 +7974,7 @@ postbatch_command = "echo postbatch >> '{}'; test -f file-a1.txt && echo integra
         #[tokio::test]
         async fn stop_all_after_esc_stops_every_parallel_agent() {
             let rig = Rig::new("stop-all");
-            let call = rig.call(json!({"tasks": [{"task": "one"}, {"task": "two"}]}));
+            let call = rig.call(json!({"tasks": [{"task": "one"}, {"task": "two"}], "background": false}));
             rig.started("a1").await;
             rig.started("a2").await;
             Rig::esc(call).await;
@@ -7423,7 +7994,7 @@ postbatch_command = "echo postbatch >> '{}'; test -f file-a1.txt && echo integra
         #[tokio::test]
         async fn stopping_a_chain_step_ends_the_chain() {
             let rig = Rig::new("stop-chain");
-            let call = rig.call(json!({"chain": [{"task": "first"}, {"task": "second"}]}));
+            let call = rig.call(json!({"chain": [{"task": "first"}, {"task": "second"}], "background": false}));
             rig.started("a1").await;
             Rig::esc(call).await;
 
@@ -7456,7 +8027,7 @@ postbatch_command = "echo postbatch >> '{}'; test -f file-a1.txt && echo integra
         #[tokio::test]
         async fn quit_stops_detached_agents_and_closes_the_door() {
             let rig = Rig::new("quit");
-            let call = rig.call(json!({"chain": [{"task": "first"}, {"task": "second"}]}));
+            let call = rig.call(json!({"chain": [{"task": "first"}, {"task": "second"}], "background": false}));
             rig.started("a1").await;
             Rig::esc(call).await;
             let (child, grandchild) = (rig.child_pid("a1"), rig.grandchild("a1"));

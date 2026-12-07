@@ -448,7 +448,7 @@ auto-compact 也只能退回到更粗糙的字符数阈值。底栏原来的 `(a
 
 ```json
 {
-  "generated_by": "0.18.4",
+  "generated_by": "0.18.5",
   "custom": [
     { "id": "some-new-model", "vendor": "openai", "context_window": 2000000 }
   ],
@@ -497,8 +497,17 @@ agent 不用评。这是编排者对 worker 解决问题能力的评价，不代
 达成数。评分评价的是模型而不是 agent id（id 会跨运行复用），
 `/feedback models [n|--since YYYY-MM-DD]` 按模型汇总（解决率、清单达成率、平均耗时和 token、难度分布）。实际用过之后如果发现结果不同，用 `/feedback revise <id|agent-id>
 <结论> [理由]` 修正，旧结论保留在历史里。
+`/feedback off`（或在 `~/.nanopi/settings.toml` 写 `[feedback] enabled = false`；环境变量
+`NANOPI_FEEDBACK=0|1` 优先）立即关闭数据收集：撤下 `review_agent`、暂停记录决策历史，已有数据照常可查；
+`/feedback on` 恢复，`/feedback` 查看当前状态。
 
-agent 都在后台跑，所以编排者派完活就把这一轮还给你，而不是干等。正在跑
+agent 都在后台跑，所以编排者派完活就把这一轮还给你，而不是干等。三种派发
+模式都一样：`background` 对 single、`parallel`、`chain` 都有效，TUI 里默认为 true。
+后台 `parallel` 立即返回每个任务的 id；后台 `chain` 返回一个 chain id（`c1` 等），
+由监督任务逐步执行——上一步以 `done` 结束才开始下一步，遇到第一个失败即停止；
+每一步结束时各自汇报，最后再给一条 `[chain c1 finished: ...]` 通知。停止某一步
+（或停止 chain id）会停掉整个 chain，`list_agents` 把尚未开始的步骤显示为 `queued`。
+要等结果，传 `background: false`（或用 `-p`）。正在跑
 的 agent 显示在 dock 最下方、footer 下面的一条 strip 里：
 
 ```

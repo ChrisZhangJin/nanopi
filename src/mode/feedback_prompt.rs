@@ -5,6 +5,8 @@
 //! `/feedback revise <id|agent-id> <verdict> [rationale]` stores a
 //! revision with rater `user`. `/feedback models` summarises ratings per
 //! model (the ratings evaluate models, not agent ids, which are reused).
+//! `/feedback on|off` flips the recording switch (`crate::feedback::enabled`);
+//! `/feedback` alone shows its status.
 
 use crate::feedback::Verdict;
 
@@ -12,6 +14,8 @@ use crate::feedback::Verdict;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum FeedbackCmd {
     Status,
+    /// `on` / `off`: persist `[feedback] enabled`.
+    Switch(bool),
     Recent(usize),
     /// `models [n | --since YYYY-MM-DD]`: per-model summary over the last
     /// `n` ratings, or those created since a date; all ratings by default.
@@ -30,7 +34,7 @@ pub(crate) enum ModelsScope {
 }
 
 pub(crate) const USAGE: &str =
-    "usage: /feedback [recent [n] | models [n | --since YYYY-MM-DD] | revise <id|agent-id> <solved|solved_with_regressions|not_solved|unsure> [rationale]]";
+    "usage: /feedback [on | off | recent [n] | models [n | --since YYYY-MM-DD] | revise <id|agent-id> <solved|solved_with_regressions|not_solved|unsure> [rationale]]";
 
 fn valid_date(d: &str) -> bool {
     chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").is_ok() && d.len() == 10
@@ -39,7 +43,9 @@ fn valid_date(d: &str) -> bool {
 pub(crate) fn parse_args(arg: &str) -> FeedbackCmd {
     let words: Vec<&str> = arg.split_whitespace().collect();
     match words.as_slice() {
-        [] => FeedbackCmd::Status,
+        [] | ["status"] => FeedbackCmd::Status,
+        ["on"] => FeedbackCmd::Switch(true),
+        ["off"] => FeedbackCmd::Switch(false),
         ["recent"] => FeedbackCmd::Recent(10),
         ["recent", n] => match n.parse::<usize>() {
             Ok(n) if n > 0 => FeedbackCmd::Recent(n.min(500)),
@@ -73,6 +79,11 @@ mod tests {
     #[test]
     fn slash_args() {
         assert_eq!(parse_args(""), FeedbackCmd::Status);
+        assert_eq!(parse_args("status"), FeedbackCmd::Status);
+        assert_eq!(parse_args("on"), FeedbackCmd::Switch(true));
+        assert_eq!(parse_args(" off "), FeedbackCmd::Switch(false));
+        assert!(matches!(parse_args("off now"), FeedbackCmd::Usage(_)));
+        assert!(USAGE.contains("on | off"));
         assert_eq!(parse_args("recent"), FeedbackCmd::Recent(10));
         assert_eq!(parse_args("recent 3"), FeedbackCmd::Recent(3));
         assert_eq!(parse_args("recent 9999"), FeedbackCmd::Recent(500));

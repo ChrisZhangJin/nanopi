@@ -79,8 +79,8 @@ enum SlashCmd {
     Base,
     Model,
     Account,
-    /// `/feedback [recent [n] | models [n | --since DATE] | revise <ref> <verdict> [rationale]]`:
-    /// task ratings (`crate::feedback`).
+    /// `/feedback [on | off | recent [n] | models [n | --since DATE] | revise <ref> <verdict> [rationale]]`:
+    /// task ratings (`crate::feedback`) and the recording on/off switch.
     Feedback,
     /// `/backup export [options]` | `/backup import <file> [options]`: encrypted backup of
     /// global user data (`crate::backup`). Asks for the password in a
@@ -245,7 +245,7 @@ fn slash_items() -> Vec<MenuItem<SlashCmd>> {
         MenuItem::new("/account", "Manage global provider accounts", SlashCmd::Account),
         MenuItem::new(
             "/feedback",
-            "Task ratings: recent [n] | models [n|--since DATE] | revise <id|agent-id> <verdict> [rationale]",
+            "Task ratings: on | off | recent [n] | models [n|--since DATE] | revise <id|agent-id> <verdict> [rationale]",
             SlashCmd::Feedback,
         ),
         MenuItem::new(
@@ -669,6 +669,8 @@ pub async fn run_tui_mode(
     // `--tools` allowlist. Empty = all built-in tools load.
     tools_allow: Vec<String>,
 ) -> Result<i32> {
+    // Hidden serial review worker (the launch spec is installed by main).
+    crate::review_pipeline::start(crate::review_pipeline::Ctx::default());
     let permission = PermissionGate::from_cli(no_hooks, approve);
 
     let choice = session::resolve_session(
@@ -1339,6 +1341,12 @@ struct App {
     /// Back from the background with a goal step owed: judge the last
     /// worker turn, or run the turn the worker had decided on.
     goal_restore: Option<GoalRestore>,
+    /// A failed interactive turn waiting to be retried automatically.
+    turn_retry: Option<TurnRetry>,
+    /// Automatic retries already spent on the current user prompt.
+    turn_retries: u32,
+    /// The next StartTurn is an automatic retry: no echo, no reset.
+    retry_turn_starting: bool,
     settings_file: crate::settings_toml::SettingsFile,
     /// After picking a fork target: modal asking whether to summarize
     /// the cut-off branch. Three options match PI's UX:
@@ -1648,6 +1656,9 @@ impl App {
             background_pending: false,
             background_note: None,
             goal_restore: None,
+            turn_retry: None,
+            turn_retries: 0,
+            retry_turn_starting: false,
             settings_file: crate::settings_toml::SettingsFile::default(),
             capture: CaptureMode::None,
             skill_load,
@@ -1743,6 +1754,57 @@ enum SummarizeOutcome {
 struct PendingBar {
     leading: String,
     body: String,
+    /// What the status strip shows while this call is pending.
+    wait: BarWait,
+}
+
+/// How a pending call shows in the status strip.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+enum BarWait {
+    /// A real orchestrator tool run: the blue bar with its clock.
+    #[default]
+    Run,
+    /// A background `agent` dispatch: returns at once, nothing special.
+    Quiet,
+    /// A foreground call that only waits on workers:
+    /// `⏳ waiting for <who>` with the elapsed time.
+    Workers(String),
+}
+
+/// Classify a tool call for the status strip. `bg_default` is the
+/// registry's background default for omitted `background`.
+fn bar_wait(name: &str, args: &serde_json::Value, bg_default: bool) -> BarWait {
+    let names = |list: &[serde_json::Value]| -> String {
+        let named: Vec<String> = list.iter().filter_map(|t| {
+            t.get("name").or_else(|| t.get("description")).and_then(|v| v.as_str())
+                .map(|s| agents_strip::sanitize(s))
+        }).collect();
+        match (named.len(), list.len()) {
+            (n, total) if n == total && n > 0 && n <= 3 => named.join(", "),
+            (_, 1) => "1 agent".to_string(),
+            (_, total) => format!("{total} agents"),
+        }
+    };
+    match name.to_ascii_lowercase().as_str() {
+        "agent" => {
+            let background = args.get("background").and_then(|v| v.as_bool()).unwrap_or(bg_default);
+            if background {
+                return BarWait::Quiet;
+            }
+            if let Some(list) = args.get("tasks").and_then(|v| v.as_array()) {
+                BarWait::Workers(names(list))
+            } else if let Some(list) = args.get("chain").and_then(|v| v.as_array()) {
+                BarWait::Workers(format!("chain of {}", names(list)))
+            } else {
+                BarWait::Workers(names(std::slice::from_ref(args)))
+            }
+        }
+        "stop_agent" => BarWait::Workers(
+            args.get("id").and_then(|v| v.as_str()).map(|s| agents_strip::sanitize(s))
+                .unwrap_or_else(|| "agents".into()),
+        ),
+        _ => BarWait::Run,
+    }
 }
 
 /// Remove and return the pending bar for `call_id`.
@@ -2219,6 +2281,17 @@ fn interpret_key(app: &mut App, k: KeyEvent) -> KeyAction {
     // will insert an "[Operation aborted]" marker.
     if k.code == KeyCode::Esc && k.modifiers.is_empty() && app.status == Status::Streaming {
         return KeyAction::CancelTurn;
+    }
+
+    // ── Esc while an automatic turn retry is waiting cancels it; the
+    // error already shown stays as the turn's outcome.
+    if k.code == KeyCode::Esc
+        && k.modifiers.is_empty()
+        && app.turn_retry.is_some()
+        && app.status != Status::Streaming
+    {
+        cancel_turn_retry(app);
+        return KeyAction::Nothing;
     }
 
     // ── Esc on an empty, idle prompt stops a running /loop (Claude
@@ -2707,6 +2780,8 @@ fn argument_candidates(line: &str, home: Option<&std::path::Path>, active: &str)
             ("test", "Probe an account's endpoint"), ("import", "Import legacy profiles as accounts"),
         ]),
         "/feedback" => (SlashCmd::Feedback, &[
+            ("on", "Turn feedback recording on (background reviews + decision history)"),
+            ("off", "Turn feedback recording off (existing data kept)"),
             ("recent", "Show the latest ratings (with the model that did each task)"),
             ("models", "Per-model summary: [n | --since YYYY-MM-DD]"),
             ("revise", "Correct a rating: <id|agent-id> <verdict> [rationale]"),
@@ -4235,18 +4310,66 @@ fn handle_ask_user_key(term: &mut Term, app: &mut App, k: KeyEvent) -> Result<bo
 // Task ratings (`crate::feedback`, `crate::mode::feedback_prompt`)
 // ─────────────────────────────────────────────────────────────────────
 
-/// `/feedback …`
-fn handle_feedback_command(term: &mut Term, arg: &str) -> Result<()> {
+/// The feedback switch only gates the background review pipeline
+/// (`crate::review_pipeline`): wake it so a `/feedback on` resumes at once
+/// (off is seen before the next item is taken). The tool set and prompt
+/// never change with the switch.
+fn sync_feedback_switch() {
+    crate::review_pipeline::wake();
+}
+
+/// `/feedback` status lines.
+fn feedback_status_lines() -> Vec<String> {
+    let (on, source) = crate::feedback::switch_state();
+    let count = match crate::feedback::ratings_count() {
+        Ok(n) => n.to_string(),
+        Err(e) => format!("? ({e})"),
+    };
+    let queue = match crate::feedback::queue_counts() {
+        Ok(c) => c.summary(),
+        Err(e) => format!("reviews: ? ({e})"),
+    };
+    vec![
+        format!("feedback: {} ({})", if on { "on" } else { "off" }, source.as_str()),
+        format!(
+            "ratings: {count} · {queue} · store: {}",
+            crate::feedback::db_path().map(|p| p.display().to_string()).unwrap_or_else(|| "(unavailable)".into())
+        ),
+        if on {
+            "finished agents are reviewed in the background, one at a time; decision history is recorded".to_string()
+        } else {
+            "reviews paused (queued ones wait), decision history paused; existing data kept".to_string()
+        },
+        crate::mode::feedback_prompt::USAGE.to_string(),
+    ]
+}
+
+/// `/feedback …`. Returns true when the on/off switch was changed, so the
+/// caller rebuilds the live tool set and prompt.
+fn handle_feedback_command(term: &mut Term, arg: &str) -> Result<bool> {
     use crate::mode::feedback_prompt::{self as fp, FeedbackCmd, ModelsScope};
+    let mut toggled = false;
     let lines = match fp::parse_args(arg) {
-        FeedbackCmd::Status => vec![
-            "task ratings: the orchestrator rates each finished agent with `review_agent`".to_string(),
-            format!(
-                "store: {}",
-                crate::feedback::db_path().map(|p| p.display().to_string()).unwrap_or_else(|| "(unavailable)".into())
-            ),
-            fp::USAGE.to_string(),
-        ],
+        FeedbackCmd::Status => feedback_status_lines(),
+        FeedbackCmd::Switch(on) => match crate::feedback::set_enabled(on) {
+            Ok(()) => {
+                toggled = true;
+                let mut lines = vec![if on {
+                    "feedback recording is now ON: background reviews and decision history resumed".to_string()
+                } else {
+                    "feedback recording is now OFF: background reviews and decision history paused; existing data kept".to_string()
+                }];
+                let (eff, source) = crate::feedback::switch_state();
+                if eff != on && source == crate::feedback::SwitchSource::Env {
+                    lines.push(format!(
+                        "note: NANOPI_FEEDBACK overrides settings.toml; feedback stays {} in this session",
+                        if eff { "on" } else { "off" }
+                    ));
+                }
+                lines
+            }
+            Err(e) => vec![format!("feedback: cannot save settings.toml: {e}")],
+        },
         FeedbackCmd::Recent(n) => match crate::feedback::Store::open_default().and_then(|s| s.recent(n)) {
             Ok(rows) => crate::feedback::format_recent(&rows),
             Err(e) => vec![format!("feedback: {e}")],
@@ -4295,7 +4418,8 @@ fn handle_feedback_command(term: &mut Term, arg: &str) -> Result<()> {
         }
         FeedbackCmd::Usage(msg) => vec![msg],
     };
-    command_lines(term, lines)
+    command_lines(term, lines)?;
+    Ok(toggled)
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -4558,6 +4682,23 @@ async fn run_app(
                 {
                     hand_off_to_background(term, app, &agent_slot, false, None).await?;
                 }
+                if let Some(r) = app.turn_retry.as_ref() {
+                    let now = std::time::Instant::now();
+                    if idle && now >= r.at && app.compact_queue.is_empty() && follow_up_slot.is_empty() {
+                        let r = app.turn_retry.take().expect("checked");
+                        clear_turn_retry_note(app);
+                        app.turn_retries = r.attempt;
+                        app.retry_turn_starting = true;
+                        dim_line(term, &format!("↻ retrying the turn ({}/{MAX_TURN_RETRIES})", r.attempt))?;
+                        handle_action(
+                            KeyAction::StartTurn(TURN_RETRY_NUDGE.into()),
+                            app, term, &agent_slot,
+                            &mut ag_rx, &mut steer_tx_slot, &mut follow_up_slot, &mut cancel, &mut turn_task,
+                        ).await?;
+                    } else if app.status_note.as_deref().is_none_or(is_turn_retry_note) {
+                        app.status_note = Some(turn_retry_note(r, now));
+                    }
+                }
                 if let Some(text) = poll_goal_and_loop(term, app, &agent_slot, idle).await? {
                     handle_action(
                         KeyAction::StartTurn(text),
@@ -4819,6 +4960,15 @@ async fn run_app(
                                 app.goal.as_ref().map(|g| crate::goal::retry_prompt(&g.condition, e))
                             });
                             hand_off_to_background(term, app, &agent_slot, needs_eval, retry).await?;
+                        } else if let Some(r) = turn_error.as_deref()
+                            .filter(|_| !was_cancelled && app.goal.is_none() && app.loop_state.is_none())
+                            .and_then(|e| plan_turn_retry(e, app.turn_retries, std::time::Instant::now()))
+                        {
+                            // A plain interactive turn hit a transient
+                            // provider error: retry it after a wait.
+                            // Goal and loop turns keep their own retry.
+                            app.status_note = Some(turn_retry_note(&r, std::time::Instant::now()));
+                            app.turn_retry = Some(r);
                         } else {
                             // /goal: judge the turn (or retry / pause).
                             // Skipped when a follow-up just started:
@@ -4847,6 +4997,10 @@ async fn handle_action(
     cancel: &mut Option<CancellationToken>,
     turn_task: &mut Option<tokio::task::JoinHandle<Result<String, String>>>,
 ) -> Result<()> {
+    // A pending turn retry belongs to the session it failed in.
+    if matches!(action, KeyAction::NewSession | KeyAction::ResumeSession(_) | KeyAction::ApplyImport(_) | KeyAction::ForkChosen(..)) {
+        cancel_turn_retry(app);
+    }
     match action {
         // The agent is out of its slot while `/compact` runs.
         KeyAction::NewSession | KeyAction::ResumeSession(_) | KeyAction::ApplyImport(_) | KeyAction::ForkChosen(..)
@@ -5192,7 +5346,9 @@ async fn handle_action(
             }
         }
         KeyAction::Feedback(arg) => {
-            handle_feedback_command(term, &arg)?;
+            if handle_feedback_command(term, &arg)? {
+                sync_feedback_switch();
+            }
         }
         KeyAction::Account(arg) => {
             let mut slot = agent_slot.lock().await;
@@ -6710,7 +6866,15 @@ async fn handle_action(
             if app.status == Status::Streaming {
                 return Ok(());
             }
-            render_prompt_echo(term, app, &msg)?;
+            if std::mem::take(&mut app.retry_turn_starting) {
+                // An automatic retry: the user's message is already in
+                // context and on screen.
+            } else {
+                // A new prompt gets a fresh retry allowance.
+                cancel_turn_retry(app);
+                app.turn_retries = 0;
+                render_prompt_echo(term, app, &msg)?;
+            }
             app.turn_tool_calls = 0;
             let (tx, rx) = mpsc::channel::<AgentEvent>(64);
             let (steer_tx_inner, steer_rx) = mpsc::channel::<SteerMessage>(32);
@@ -7681,6 +7845,108 @@ fn after_loop_iteration(term: &mut Term, app: &mut App, cancelled: bool, error: 
             }
         }
     }
+}
+
+/// Automatic retries of one interactive user prompt after transient
+/// provider errors.
+const MAX_TURN_RETRIES: u32 = 2;
+/// Longest wait before an automatic turn retry.
+const TURN_RETRY_CAP: std::time::Duration = std::time::Duration::from_secs(60);
+const TURN_RETRY_NOTE_PREFIX: &str = "provider unavailable — retrying in ";
+/// Sent as the retry turn. The failed turn already put the user's
+/// message (and any finished tool rounds) into context, so the retry
+/// continues from there instead of repeating the message.
+const TURN_RETRY_NUDGE: &str = "[The previous request failed with a temporary provider error and is being \
+     retried automatically. Continue where you left off; if you had not started yet, respond to \
+     my last message above.]";
+
+/// A failed interactive turn waiting to be retried.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TurnRetry {
+    at: std::time::Instant,
+    /// 1-based number of this retry.
+    attempt: u32,
+}
+
+/// Whether a failed turn's error is worth retrying unattended: rate
+/// limits, server errors, timeouts, network trouble, a model that is
+/// temporarily unavailable. Not auth, billing, bad requests, context
+/// overflow, hooks, local I/O, or a stuck tool loop.
+fn turn_error_is_transient(e: &str) -> bool {
+    use crate::goal::{classify_error, ErrorKind};
+    let l = e.to_ascii_lowercase();
+    let any = |ws: &[&str]| ws.iter().any(|w| l.contains(w));
+    if l.starts_with("io error")
+        || l.starts_with("session error")
+        || l.starts_with("turn panic")
+        || any(&[
+            "aborting turn",
+            "hook",
+            "payment required",
+            "insufficient",
+            "quota",
+            "usage limit",
+            "invalid_request",
+            "invalid request",
+            "bad request",
+            "error 400",
+            "http 400",
+            "status 400",
+            " 400 ",
+            "400:",
+        ])
+    {
+        return false;
+    }
+    match classify_error(e) {
+        ErrorKind::Transient => true,
+        ErrorKind::Pause => any(&["429", "rate limit", "rate_limit", "too many requests"]),
+        ErrorKind::Fatal => false,
+    }
+}
+
+/// The provider's own `(retry in Ns)` hint, capped.
+fn turn_retry_hint(e: &str) -> Option<std::time::Duration> {
+    let i = e.find("retry in ")? + "retry in ".len();
+    let rest = &e[i..];
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    let n: u64 = digits.parse().ok()?;
+    if !rest[digits.len()..].starts_with('s') {
+        return None;
+    }
+    Some(std::time::Duration::from_secs(n.max(1)).min(TURN_RETRY_CAP))
+}
+
+/// Decide whether a failed turn is retried, given the retries already
+/// spent on this prompt.
+fn plan_turn_retry(e: &str, done: u32, now: std::time::Instant) -> Option<TurnRetry> {
+    if done >= MAX_TURN_RETRIES || !turn_error_is_transient(e) {
+        return None;
+    }
+    let attempt = done + 1;
+    let d = turn_retry_hint(e).unwrap_or_else(|| crate::goal::retry_delay(attempt)).min(TURN_RETRY_CAP);
+    Some(TurnRetry { at: now + d, attempt })
+}
+
+fn turn_retry_note(r: &TurnRetry, now: std::time::Instant) -> String {
+    let left = r.at.saturating_duration_since(now);
+    let secs = left.as_secs() + u64::from(left.subsec_nanos() > 0);
+    format!("{TURN_RETRY_NOTE_PREFIX}{secs}s (Esc cancels)")
+}
+
+fn is_turn_retry_note(n: &str) -> bool {
+    n.starts_with(TURN_RETRY_NOTE_PREFIX)
+}
+
+fn clear_turn_retry_note(app: &mut App) {
+    if app.status_note.as_deref().is_some_and(is_turn_retry_note) {
+        app.status_note = None;
+    }
+}
+
+fn cancel_turn_retry(app: &mut App) {
+    app.turn_retry = None;
+    clear_turn_retry_note(app);
 }
 
 /// A turn ended with a goal set: triage it, or retry / pause / clear on
@@ -9823,8 +10089,10 @@ fn on_agent_event(term: &mut Term, app: &mut App, ev: AgentEvent) -> Result<()> 
             flush_stream_buf(term, app)?;
             flush_thinking_buf(term, app)?;
             let (leading, body) = tool_call_bar_text(&call.name, &call.arguments);
+            let bg_default = crate::agent_registry::global().is_some_and(|r| r.background_default());
+            let wait = bar_wait(&call.name, &call.arguments, bg_default);
             app.pending_tool_calls
-                .push((call.id.clone(), PendingBar { leading, body }));
+                .push((call.id.clone(), PendingBar { leading, body, wait }));
             // Start the live "Elapsed X.Xs" clock so the dock can
             // render a blue running-state strip until ToolResult.
             app.tool_started_at = Some(std::time::Instant::now());
@@ -10139,6 +10407,7 @@ fn render_tool_card(
             n => format!(" {} ", n.to_ascii_lowercase()),
         },
         body: String::new(),
+        wait: BarWait::Run,
     });
     insert_line_bg(
         term,
@@ -10272,6 +10541,17 @@ fn agent_codename(id: &str) -> Option<String> {
 
 fn is_agent_report(msg: &str) -> bool {
     msg.lines().next().and_then(report_header).is_some() || msg.starts_with("[chain finished] ")
+        || group_notice(msg).is_some()
+}
+
+/// A background chain's final notice (`[chain c1 finished: ...]`) or a
+/// background batch's integration notice (`[batch b1 integration] ...`).
+fn group_notice(msg: &str) -> Option<&str> {
+    let head = msg.lines().next()?;
+    let (header, _) = head.split_once(']')?;
+    let rest = header.strip_prefix("[chain c").or_else(|| header.strip_prefix("[batch b"))?;
+    rest.split_once(' ').is_some_and(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| &head[..=header.len()])
 }
 
 fn report_preview(msg: &str, width: usize, key: &str) -> String {
@@ -10294,6 +10574,8 @@ fn report_preview(msg: &str, width: usize, key: &str) -> String {
         }
     } else if msg.starts_with("[chain finished] ") {
         "[chain finished]".into()
+    } else if let Some(h) = group_notice(msg) {
+        h.to_string()
     } else {
         "[agent report]".into()
     };
@@ -11664,11 +11946,26 @@ fn draw_status_strip(buf: &mut Buffer, area: Rect, app: &App) {
     // Tool running has priority.
     // Oldest in-flight call: with a parallel batch the strip can only
     // show one, and the one that has been running longest is the one
-    // the elapsed clock actually belongs to.
-    if let (Some(started), Some((_, bar))) =
-        (app.tool_started_at, app.pending_tool_calls.first())
-    {
+    // the elapsed clock actually belongs to. A background `agent`
+    // dispatch returns at once and shows nothing of its own; a
+    // foreground one only waits on workers and says so.
+    let shown = app.pending_tool_calls.iter().find(|(_, b)| b.wait != BarWait::Quiet);
+    if let (Some(started), Some((_, bar))) = (app.tool_started_at, shown) {
         let elapsed = started.elapsed().as_secs_f64();
+        if let BarWait::Workers(who) = &bar.wait {
+            let line = Line::from(vec![
+                Span::styled(
+                    format!("⏳ waiting for {who}"),
+                    Style::default().fg(Color::Indexed(180)).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("  ({elapsed:.1}s)"),
+                    Style::default().fg(Color::Indexed(245)).add_modifier(Modifier::ITALIC),
+                ),
+            ]);
+            buf.set_line(area.x, area.y, &line, area.width);
+            return;
+        }
         let blue_bg = Color::Indexed(24); // muted navy — matches Morandi
         let bar_style = Style::default()
             .bg(blue_bg)
@@ -13101,6 +13398,76 @@ mod tests {
     }
 
     #[test]
+    fn turn_retry_classifies_transient_vs_fatal() {
+        for e in [
+            "provider error: model temporarily unavailable: response interrupted or timed out (retry in 28s)",
+            "provider error: provider transport failed: send timeout: no response headers after 60s",
+            "provider error: HTTP 429 Too Many Requests",
+            "provider error: API error 503: overloaded",
+            "provider error: error sending request: connection reset",
+        ] {
+            assert!(turn_error_is_transient(e), "{e}");
+        }
+        for e in [
+            "provider error: API error 401: invalid api key",
+            "provider error: API error 400: invalid_request_error: bad field",
+            "provider error: HTTP 400 Bad Request",
+            "provider error: context_length_exceeded",
+            "provider error: account temporarily unavailable: payment required (retry in 30s)",
+            "provider error: insufficient_quota",
+            "provider error: aborting turn: assistant made the same failing tool_call 3 times",
+            "io error: disk full",
+            "turn panic: boom",
+        ] {
+            assert!(!turn_error_is_transient(e), "{e}");
+        }
+    }
+
+    #[test]
+    fn turn_retry_delay_uses_hint_with_cap() {
+        use std::time::Duration;
+        assert_eq!(turn_retry_hint("x (retry in 28s)"), Some(Duration::from_secs(28)));
+        assert_eq!(turn_retry_hint("x (retry in 600s)"), Some(Duration::from_secs(60)));
+        assert_eq!(turn_retry_hint("x (retry in soon)"), None);
+        assert_eq!(turn_retry_hint("no hint"), None);
+        let now = std::time::Instant::now();
+        let r = plan_turn_retry("model temporarily unavailable: x (retry in 28s)", 0, now).unwrap();
+        assert_eq!((r.at - now, r.attempt), (Duration::from_secs(28), 1));
+        // No hint: goal's backoff, capped.
+        let r = plan_turn_retry("send timeout: no response headers after 60s", 0, now).unwrap();
+        assert_eq!(r.at - now, crate::goal::retry_delay(1).min(TURN_RETRY_CAP));
+        let r = plan_turn_retry("send timeout: no response headers after 60s", 1, now).unwrap();
+        assert_eq!((r.at - now, r.attempt), (TURN_RETRY_CAP, 2));
+        assert_eq!(turn_retry_note(&r, now), "provider unavailable — retrying in 60s (Esc cancels)");
+    }
+
+    #[test]
+    fn turn_retry_stops_after_two() {
+        let now = std::time::Instant::now();
+        let e = "provider transport failed: send timeout";
+        assert!(plan_turn_retry(e, 0, now).is_some());
+        assert!(plan_turn_retry(e, 1, now).is_some());
+        assert!(plan_turn_retry(e, MAX_TURN_RETRIES, now).is_none());
+        assert!(plan_turn_retry("API error 401: unauthorized", 0, now).is_none());
+    }
+
+    #[test]
+    fn esc_cancels_pending_turn_retry() {
+        let mut app = mkapp();
+        let now = std::time::Instant::now();
+        let r = plan_turn_retry("provider transport failed: x (retry in 5s)", 0, now).unwrap();
+        app.status_note = Some(turn_retry_note(&r, now));
+        app.turn_retry = Some(r);
+        assert!(matches!(interpret_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)), KeyAction::Nothing));
+        assert!(app.turn_retry.is_none());
+        assert!(app.status_note.is_none());
+        // An unrelated note survives a cancel.
+        app.status_note = Some("compacting…".into());
+        cancel_turn_retry(&mut app);
+        assert_eq!(app.status_note.as_deref(), Some("compacting…"));
+    }
+
+    #[test]
     fn palette_esc_closes_and_clears_input() {
         let mut app = mkapp();
         seed_input(&mut app, "/co");
@@ -13691,6 +14058,7 @@ mod tests {
             PendingBar {
                 leading: " $ ".into(),
                 body: "echo hello".into(),
+                wait: BarWait::Run,
             },
         ));
 
@@ -13717,6 +14085,59 @@ mod tests {
         );
     }
 
+    fn strip_text(app: &App) -> String {
+        let area = Rect::new(0, 0, 100, 1);
+        let mut buf = Buffer::empty(area);
+        draw_status_strip(&mut buf, area, app);
+        (0..area.width).map(|x| buf[(x, 0)].symbol()).collect::<String>().trim_end().to_string()
+    }
+
+    fn pending(app: &mut App, id: &str, name: &str, args: serde_json::Value, bg_default: bool) {
+        let (leading, body) = tool_call_bar_text(name, &args);
+        let wait = bar_wait(name, &args, bg_default);
+        app.pending_tool_calls.push((id.into(), PendingBar { leading, body, wait }));
+        app.tool_started_at = Some(std::time::Instant::now());
+    }
+
+    /// A foreground `agent` call only waits on workers: the strip says
+    /// who it waits for, not `$ agent … Elapsed`.
+    #[test]
+    fn status_strip_foreground_agent_call_shows_waiting_for() {
+        let mut app = mkapp();
+        app.turn_started_at = Some(std::time::Instant::now());
+        pending(&mut app, "c1", "agent", serde_json::json!({
+            "tasks": [{"task": "x", "name": "Curie"}, {"task": "y", "name": "Hopper"}],
+            "background": false,
+        }), true);
+        let text = strip_text(&app);
+        assert!(text.starts_with('⏳') && text.contains("waiting for Curie, Hopper"), "{text}");
+        assert!(text.contains('s'), "elapsed shown: {text}");
+        assert!(!text.contains("Elapsed"), "{text}");
+
+        let mut app = mkapp();
+        pending(&mut app, "c1", "agent", serde_json::json!({"chain": [{"task": "a"}, {"task": "b"}, {"task": "c"}, {"task": "d"}]}), false);
+        assert!(strip_text(&app).contains("waiting for chain of 4 agents"), "{}", strip_text(&app));
+    }
+
+    /// A background `agent` call returns at once: no bar or clock of its
+    /// own (only the turn's own thinking state, while the model runs).
+    #[test]
+    fn status_strip_background_agent_call_shows_no_clock() {
+        let mut app = mkapp();
+        pending(&mut app, "c1", "agent", serde_json::json!({"tasks": [{"task": "x"}]}), true);
+        let text = strip_text(&app);
+        assert!(!text.contains("Elapsed") && !text.contains("waiting"), "{text:?}");
+        assert!(text.is_empty(), "idle turn: blank strip: {text:?}");
+        // A real tool run alongside it still gets the blue bar.
+        pending(&mut app, "c2", "bash", serde_json::json!({"command": "cargo test"}), true);
+        assert!(strip_text(&app).contains("Elapsed"), "{}", strip_text(&app));
+        // Idle turn with agents running elsewhere: nothing, no "thinking".
+        let mut app = mkapp();
+        assert!(!strip_text(&app).contains("thinking"));
+        app.turn_started_at = Some(std::time::Instant::now());
+        assert!(strip_text(&app).contains("thinking"), "model generation keeps its clock");
+    }
+
     /// Regression: with `tool_exec_mode = "parallel"` (the default)
     /// every ToolCall in a batch arrives before the first ToolResult.
     /// A single-slot stash meant the last call overwrote the rest, so
@@ -13732,6 +14153,7 @@ mod tests {
                 PendingBar {
                     leading: format!(" {name} "),
                     body: "{}".into(),
+                    wait: BarWait::Run,
                 },
             ));
         }
@@ -13754,6 +14176,7 @@ mod tests {
             PendingBar {
                 leading: " greet ".into(),
                 body: String::new(),
+                wait: BarWait::Run,
             },
         ));
         let bar = take_pending_bar(&mut app, "some-renumbered-id").expect("fallback bar");
@@ -16275,6 +16698,35 @@ pool = ['alpha/*', 'beta/org/custom', 'missing/m']
         gone.abort();
         let _ = gone.await;
         assert_eq!(ask_user_tick(&mut app), AskUserTick::Nothing);
+    }
+
+    /// `/feedback off|on` never changes the live tool schema or prompt:
+    /// reviews run in the background, not through a tool.
+    #[test]
+    fn feedback_switch_leaves_live_tools_and_prompt_alone() {
+        let _home = crate::TempNanopiHome::new();
+        if std::env::var_os("NANOPI_FEEDBACK").is_some() {
+            return;
+        }
+        crate::feedback::test_switch::read_file();
+        let dir = tmp_dir();
+        let mut agent = agent_with_id(&dir, "sess-fb-switch", HooksConfig::default());
+        agent.registry = crate::tool::ToolRegistry::standard_with_control();
+        let mut app = mkapp();
+        app.orchestrator = true;
+        apply_orchestrator_mode(&mut app, &mut agent, true);
+        let tools = |a: &Agent| a.context.tools.iter().map(|t| t.name.clone()).collect::<Vec<_>>();
+        let before = (tools(&agent), agent.context.system.clone());
+        assert!(!before.0.iter().any(|t| t == "review_agent"));
+        assert!(!before.1.as_deref().unwrap_or("").contains("review_agent"));
+        crate::feedback::set_enabled(false).unwrap();
+        sync_feedback_switch();
+        assert_eq!((tools(&agent), agent.context.system.clone()), before);
+        let lines = feedback_status_lines().join("\n");
+        assert!(lines.contains("feedback: off") && lines.contains("reviews: 0 pending, 0 running, 0 done, 0 failed"), "{lines}");
+        crate::feedback::set_enabled(true).unwrap();
+        sync_feedback_switch();
+        assert_eq!((tools(&agent), agent.context.system.clone()), before);
     }
 
     #[test]

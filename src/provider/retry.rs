@@ -28,6 +28,17 @@ pub struct RetryConfig {
     /// Jitter fraction: delay is multiplied by (1 - rand*jitter).
     /// 0.25 = up to 25% earlier than the raw exponential value.
     pub jitter: f64,
+    /// Longer retry budget for *transient* outages (send timeout,
+    /// connection reset, 5xx, 429, "overloaded"): these usually clear
+    /// within a minute or two, and giving up kills the whole agent.
+    pub transient_max_attempts: u32,
+    /// Cap for a single exponential delay on a transient error.
+    pub transient_max_delay: Duration,
+    /// Cap for a server-suggested `Retry-After` on a transient error.
+    pub transient_max_hint: Duration,
+    /// Total wall-time budget per request (all attempts + sleeps). No
+    /// retry is scheduled that would end past this.
+    pub max_total: Duration,
 }
 
 impl Default for RetryConfig {
@@ -37,8 +48,113 @@ impl Default for RetryConfig {
             base_delay: Duration::from_secs(2),
             max_delay: Duration::from_secs(60),
             jitter: 0.25,
+            transient_max_attempts: 6,
+            transient_max_delay: Duration::from_secs(30),
+            transient_max_hint: Duration::from_secs(60),
+            max_total: Duration::from_secs(300),
         }
     }
+}
+
+impl RetryConfig {
+    /// Retry budget for an error of this class.
+    pub fn budget(&self, transient: bool) -> u32 {
+        if transient {
+            self.transient_max_attempts.max(self.max_attempts)
+        } else {
+            self.max_attempts
+        }
+    }
+
+    /// Delay before retry `attempt` (0-indexed). Transient errors back
+    /// off exponentially capped at `transient_max_delay`, honouring a
+    /// `Retry-After` hint up to `transient_max_hint`; other errors use
+    /// the classic `compute_delay`.
+    pub fn delay_for(
+        &self,
+        attempt: u32,
+        transient: bool,
+        server_hint: Option<Duration>,
+        now_rand: f64,
+    ) -> Duration {
+        if !transient {
+            return compute_delay(attempt, self, server_hint, now_rand);
+        }
+        if let Some(h) = server_hint {
+            return h.min(self.transient_max_hint);
+        }
+        let capped = RetryConfig {
+            max_delay: self.transient_max_delay,
+            ..self.clone()
+        };
+        compute_delay(attempt, &capped, None, now_rand)
+    }
+
+    /// Should retry `attempt` (0-indexed count of retries already made)
+    /// happen, given the time already spent and the planned delay?
+    pub fn should_retry(
+        &self,
+        attempt: u32,
+        transient: bool,
+        elapsed: Duration,
+        delay: Duration,
+    ) -> bool {
+        attempt < self.budget(transient) && elapsed.saturating_add(delay) <= self.max_total
+    }
+
+    /// `Some(delay)` when another retry is allowed, else `None`.
+    pub fn next_delay(
+        &self,
+        attempt: u32,
+        transient: bool,
+        server_hint: Option<Duration>,
+        elapsed: Duration,
+    ) -> Option<Duration> {
+        let d = self.delay_for(attempt, transient, server_hint, rand01());
+        self.should_retry(attempt, transient, elapsed, d).then_some(d)
+    }
+}
+
+/// Transient outage classes that earn the longer retry budget: 429 and
+/// every 5xx (incl. Anthropic's 529 "overloaded").
+pub fn is_transient_status(status: u16) -> bool {
+    matches!(status, 429 | 500..=599)
+}
+
+/// Transient outage messages: send timeouts, connection resets/refusals,
+/// overload / rate-limit / 5xx wording. Billing / quota errors are never
+/// transient.
+pub fn is_transient_message(msg: &str) -> bool {
+    let m = msg.to_ascii_lowercase();
+    for bad in ["insufficient_quota", "out of budget", "quota exceeded", "billing"] {
+        if m.contains(bad) {
+            return false;
+        }
+    }
+    [
+        "send timeout",
+        "timed out",
+        "timeout",
+        "connection reset",
+        "connection refused",
+        "connection lost",
+        "connection closed",
+        "socket hang up",
+        "reset before headers",
+        "stream ended before",
+        "stream closed before",
+        "overloaded",
+        "rate limit",
+        "rate_limit",
+        "too many requests",
+        "service unavailable",
+        "service_unavailable",
+        "bad gateway",
+        "gateway timeout",
+        "internal server error",
+    ]
+    .iter()
+    .any(|p| m.contains(p))
 }
 
 /// Does this HTTP status warrant a retry? Mirrors PI's list.
@@ -374,5 +490,58 @@ mod tests {
         let hint = Some(Duration::from_secs(600));
         let d = compute_delay(0, &cfg, hint, 0.0);
         assert_eq!(d, Duration::from_secs(10));
+    }
+
+    #[test]
+    fn transient_errors_get_longer_budget() {
+        let cfg = RetryConfig::default();
+        assert_eq!(cfg.budget(false), 3);
+        assert_eq!(cfg.budget(true), 6);
+        let z = Duration::ZERO;
+        assert!(cfg.should_retry(5, true, z, z));
+        assert!(!cfg.should_retry(6, true, z, z));
+        assert!(!cfg.should_retry(3, false, z, z));
+    }
+
+    #[test]
+    fn transient_total_wall_time_is_bounded() {
+        let cfg = RetryConfig::default();
+        let d = Duration::from_secs(30);
+        assert!(cfg.should_retry(1, true, Duration::from_secs(200), d));
+        assert!(!cfg.should_retry(1, true, Duration::from_secs(280), d));
+    }
+
+    #[test]
+    fn transient_delay_caps_at_30s_and_hint_at_60s() {
+        let cfg = RetryConfig::default();
+        assert_eq!(cfg.delay_for(0, true, None, 0.0), Duration::from_secs(2));
+        assert_eq!(cfg.delay_for(5, true, None, 0.0), Duration::from_secs(30));
+        assert_eq!(cfg.delay_for(9, true, None, 0.0), Duration::from_secs(30));
+        assert_eq!(
+            cfg.delay_for(0, true, Some(Duration::from_secs(45)), 0.0),
+            Duration::from_secs(45)
+        );
+        assert_eq!(
+            cfg.delay_for(0, true, Some(Duration::from_secs(600)), 0.0),
+            Duration::from_secs(60)
+        );
+        // Non-transient keeps the classic delay (cap 60s).
+        assert_eq!(cfg.delay_for(5, false, None, 0.0), Duration::from_secs(60));
+    }
+
+    #[test]
+    fn transient_classification() {
+        for s in [429, 500, 502, 503, 504, 529] {
+            assert!(is_transient_status(s), "{s}");
+        }
+        for s in [400, 401, 403, 404, 408, 409, 422] {
+            assert!(!is_transient_status(s), "{s}");
+        }
+        assert!(is_transient_message("send timeout: no response headers after 60s"));
+        assert!(is_transient_message("connection reset by peer"));
+        assert!(is_transient_message("Overloaded"));
+        assert!(!is_transient_message("rate limit: insufficient_quota"));
+        assert!(!is_transient_message("invalid x-api-key"));
+        assert!(!is_transient_message("OAuth access token has expired"));
     }
 }

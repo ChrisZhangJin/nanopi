@@ -48,6 +48,7 @@ pub mod goal;
 pub mod loops;
 pub mod profile;
 pub mod resources;
+pub mod review_pipeline;
 pub mod session;
 pub mod session_gc;
 pub mod settings;

@@ -168,23 +168,6 @@ pub fn build_orchestrator(cwd: &Path, tool_names: &[String]) -> String {
         tools_line
     };
 
-    // Only with the tool registered (always, in orchestrator mode).
-    let review_step = if tool_names.iter().any(|n| n == crate::tool::review_agent::NAME) {
-        format!(
-            "   Rate each finished agent: once you have verified it (read \
-         the report, inspected the changes, ran quick checks), call \
-         `review_agent` once for it with a checklist derived item by item \
-         from the task you dispatched — each requirement met, partial, \
-         unmet or unverified, with the evidence — plus a verdict and a \
-         rationale. The rating is your assessment of the worker's \
-         problem-solving, separate from what the user thinks. Agents that \
-         ran under {}s need no review.\n",
-            crate::feedback::REVIEW_MIN_DURATION_SECS
-        )
-    } else {
-        String::new()
-    };
-
     format!(
         "You are nanopi running in orchestrator mode: the main \
          coordinator. You delegate substantial work to dedicated agents \
@@ -253,9 +236,13 @@ Workflow:
          `/agents resolve <id>`, a pending merge waits for the user's \
          uncommitted changes (or `/agents merge <id>`).
 5. Monitor. Agents run in the background and the user sees their live \
-         status. Do not poll or wait: after dispatching, tell the user \
+         status; single, parallel and chain dispatches all return at once. \
+         Do not poll or wait: after dispatching, tell the user \
          what started and end your turn. Each agent's report is added to \
-         the conversation when it finishes; react to it then. Use \
+         the conversation when it finishes; react to it then. A chain's \
+         steps still run one after another, each starting only when the \
+         previous one finished done (stopping at the first failure); \
+         their reports arrive one by one, then a final chain notice. Use \
          `send_message` to amend an agent's direction while it runs, \
          `pause_agent` to request a safe pause and `resume_agent` after \
          confirmation to reread the brief before continuing, \
@@ -269,7 +256,7 @@ Workflow:
          worker to run the full suite. Do not repeat a passing integration \
          check unnecessarily. Dispatch a verification agent only when further \
          checking is itself a substantial job.
-{review_step}7. Report. Give the user one combined summary: what was done, which \
+7. Report. Give the user one combined summary: what was done, which \
          files changed, any open issues, and the archive path for each \
          agent's work.
 
@@ -521,18 +508,20 @@ mod tests {
         );
     }
 
-    /// Rating finished agents: `review_agent` after verification, with a
-    /// checklist, separate from the user's view; trivial runs skipped.
+    /// Task ratings run in a background pipeline: the orchestrator prompt
+    /// has no review step and never mentions rating agents.
     #[test]
-    fn orchestrator_prompt_asks_for_reviews_only_with_the_tool() {
+    fn orchestrator_prompt_has_no_review_step() {
         let tools = orchestrator_tools();
-        assert!(tools.iter().any(|t| t == "review_agent"));
+        assert!(!tools.iter().any(|t| t == "review_agent"));
         let p = build_orchestrator(&PathBuf::from("/tmp"), &tools);
-        for want in ["`review_agent` once", "checklist", "separate from what the user thinks", "under 120s need no review"] {
-            assert!(p.contains(want), "missing {want:?}: {p}");
+        for gone in ["review_agent", "Rate each finished agent", "need no review"] {
+            assert!(!p.contains(gone), "unexpected {gone:?}: {p}");
         }
-        let without: Vec<String> = tools.into_iter().filter(|t| t != "review_agent").collect();
-        assert!(!build_orchestrator(&PathBuf::from("/tmp"), &without).contains("review_agent"));
+        // Even if a stale tool list names it.
+        let mut with = tools.clone();
+        with.push("review_agent".into());
+        assert!(!build_orchestrator(&PathBuf::from("/tmp"), &with).contains("Rate each finished agent"));
     }
 
     #[test]

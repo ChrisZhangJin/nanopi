@@ -85,11 +85,28 @@ impl ThinkingLevel {
 /// billed. Requests stream, so a large value is no timeout risk.
 pub const ADAPTIVE_MAX_TOKENS: u32 = 64_000;
 
+/// Reduce a model id to the bare vendor model name used by the
+/// capability allowlists below: lowercased, with any routing prefix
+/// dropped by taking the last non-empty `/`-separated segment. Routed
+/// workers send ids like `anthropic/claude-opus-5-5` or account-qualified
+/// `office/anthropic/claude-opus-5-5`; matching those on the full id made
+/// every helper here return false (images stripped, thinking disabled).
+/// `:tag` / `@version` suffixes are left alone — the lists match by
+/// prefix, so they don't stop a match.
+fn normalize_model_id(model_id: &str) -> String {
+    model_id
+        .rsplit('/')
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
 /// Claude models whose thinking is controlled by `output_config.effort`
 /// with `thinking: {type: "adaptive"}` (Claude 5 family; Opus 4.6-4.8,
 /// Sonnet 4.6).
 pub fn uses_effort(model_id: &str) -> bool {
-    let m = model_id.to_ascii_lowercase();
+    let m = normalize_model_id(model_id);
     [
         "claude-opus-5",
         "claude-sonnet-5",
@@ -119,7 +136,7 @@ pub enum ThinkingWire {
 
 pub fn wire(model_id: &str, level: ThinkingLevel) -> ThinkingWire {
     if uses_effort(model_id) {
-        let m = model_id.to_ascii_lowercase();
+        let m = normalize_model_id(model_id);
         // 4.6 has low/medium/high/max; `xhigh` arrived with Opus 4.7.
         let no_xhigh = m.starts_with("claude-opus-4-6") || m.starts_with("claude-sonnet-4-6");
         if no_xhigh && level == ThinkingLevel::Xhigh {
@@ -214,7 +231,7 @@ impl std::str::FromStr for ThinkingLevel {
 /// default to false so we don't attach 5MB base64 payloads to
 /// text-only models that would 400 on them.
 pub fn supports_vision(model_id: &str) -> bool {
-    let m = model_id.to_ascii_lowercase();
+    let m = normalize_model_id(model_id);
     // Claude 5 family. Missing for the same reason as in
     // `supports_thinking` below — the list predates 5.x. Not cosmetic:
     // both providers strip image blocks when this returns false, so a
@@ -258,7 +275,7 @@ pub fn supports_vision(model_id: &str) -> bool {
 /// gateway that doesn't recognize it (some proxies 400 on unknown
 /// top-level params instead of ignoring them).
 pub fn supports_thinking(model_id: &str) -> bool {
-    let m = model_id.to_ascii_lowercase();
+    let m = normalize_model_id(model_id);
     // Claude 5 family and Claude 4.6-4.8 take thinking through effort
     // (`uses_effort`): adaptive thinking, no `budget_tokens`.
     if uses_effort(&m) {
@@ -404,6 +421,47 @@ mod tests {
         assert!(supports_vision("claude-fable-5-1"));
         assert!(supports_vision("Claude-Opus-5-5"));
         assert!(!supports_vision("unknown-model"));
+    }
+
+    #[test]
+    fn normalize_model_id_strips_routing_prefixes() {
+        assert_eq!(normalize_model_id("anthropic/claude-opus-5-5"), "claude-opus-5-5");
+        assert_eq!(normalize_model_id("office/anthropic/claude-haiku-5-5"), "claude-haiku-5-5");
+        assert_eq!(normalize_model_id("Anthropic/Claude-Sonnet-5"), "claude-sonnet-5");
+        assert_eq!(normalize_model_id("anthropic/claude-opus-5-5/"), "claude-opus-5-5");
+        assert_eq!(normalize_model_id("claude-opus-5-5"), "claude-opus-5-5");
+        assert_eq!(normalize_model_id(""), "");
+    }
+
+    #[test]
+    fn supports_vision_routed_ids() {
+        // Regression: routed workers use provider/account-qualified ids,
+        // and both providers stripped images because the prefix match ran
+        // on the full id.
+        assert!(supports_vision("anthropic/claude-opus-5-5"));
+        assert!(supports_vision("office/anthropic/claude-haiku-5-5"));
+        assert!(supports_vision("Anthropic/Claude-Sonnet-5"));
+        assert!(supports_vision("openai/gpt-4o-mini"));
+        assert!(!supports_vision("openai/unknown-model"));
+        assert!(!supports_vision("office/openai/unknown-model"));
+    }
+
+    #[test]
+    fn supports_thinking_and_effort_routed_ids() {
+        assert!(supports_thinking("anthropic/claude-opus-5-5"));
+        assert!(supports_thinking("office/anthropic/claude-haiku-5-5"));
+        assert!(supports_thinking("Anthropic/Claude-Sonnet-5"));
+        assert!(supports_thinking("anthropic/claude-opus-4-5"));
+        assert!(!supports_thinking("openai/unknown-model"));
+        assert!(!supports_thinking("anthropic/claude-3-5-sonnet"));
+        assert!(uses_effort("office/anthropic/claude-opus-5-5"));
+        assert!(!uses_effort("anthropic/claude-opus-4-5"));
+        assert_eq!(
+            wire("anthropic/claude-opus-4-6", ThinkingLevel::Xhigh),
+            ThinkingWire::Effort { effort: "high", clamped: true }
+        );
+        assert_eq!(wire("anthropic/claude-opus-4-5", ThinkingLevel::Medium), ThinkingWire::Budget(8192));
+        assert_eq!(wire("openai/unknown-model", ThinkingLevel::High), ThinkingWire::Unsupported);
     }
 
     #[test]

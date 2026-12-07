@@ -2,12 +2,14 @@
 //!
 //! The ratings evaluate MODELS (the last segment of the model name, see
 //! [`canonical_model_label`]), not agent ids: ids are reused across runs.
-//! Collected as training data for model selection. The orchestrator rates
-//! each finished worker with the `review_agent` tool
-//! (`crate::tool::review_agent`) once it has verified the work: an
-//! item-by-item checklist against the dispatched brief, a verdict and a
-//! rationale. That is the orchestrator's assessment of the worker, not the
-//! user's opinion; the user can correct any rating with `/feedback revise`.
+//! Collected as training data for model selection. Every worker that ran
+//! at least [`REVIEW_MIN_DURATION_SECS`] is queued (`review_queue`, schema
+//! v4) when it finishes; a background, strictly serial pipeline
+//! (`crate::review_pipeline`) has a read-only reviewer agent check the work
+//! item by item against the dispatched brief and records a checklist, a
+//! verdict and a rationale with rater `reviewer:<model>`. Reviews are never
+//! shown in the conversation; the user can correct any rating with
+//! `/feedback revise`.
 //!
 //! Storage is SQLite at `<nanopi_home>/feedback/ratings.db` (dir 0700,
 //! file 0600), with a `revisions` table so a re-review or `/feedback
@@ -16,6 +18,12 @@
 //!
 //! `/feedback recent` shows the model of each row and `/feedback models`
 //! aggregates per model ([`model_summary`]).
+//!
+//! On/off switch ([`enabled`]): `[feedback] enabled = false` in
+//! `settings.toml` (or `NANOPI_FEEDBACK=0|off`, which wins) pauses the
+//! review pipeline (queued rows stay pending), stops queueing, and skips
+//! decision-history writes and `rating.json`.
+//! Reading existing data keeps working.
 
 use std::path::{Path, PathBuf};
 
@@ -23,11 +31,13 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 /// v1: ratings + revisions. v2: `checklist` (JSON) on ratings, and
-/// `old_checklist` / `new_checklist` on revisions.
-pub const SCHEMA_VERSION: i64 = 3;
-/// Agents that ran shorter than this need no review (the orchestrator
-/// prompt says so; `review_agent` still accepts them).
+/// `old_checklist` / `new_checklist` on revisions. v3: decision history.
+/// v4: `review_queue` (the background review pipeline).
+pub const SCHEMA_VERSION: i64 = 4;
+/// Agents that ran shorter than this are not queued for review.
 pub const REVIEW_MIN_DURATION_SECS: u64 = 120;
+/// Review attempts per queued agent before it is `failed` for good.
+pub const REVIEW_MAX_ATTEMPTS: i64 = 3;
 
 // ─────────────────────────────────────────────────────────────────────
 // Enums
@@ -295,7 +305,7 @@ pub struct Rating {
     pub route_source: Option<String>,
     pub route_reason: Option<String>,
     pub difficulty_prior: Option<String>,
-    /// The rater's estimate after the fact (`review_agent`'s `difficulty_actual`).
+    /// The rater's estimate after the fact (the review's `difficulty_actual`).
     pub difficulty_post: Option<String>,
     pub duration_secs: Option<i64>,
     pub turns: Option<i64>,
@@ -371,6 +381,97 @@ impl Rating {
 // Store
 // ─────────────────────────────────────────────────────────────────────
 
+/// Where the effective on/off value of the feedback switch came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SwitchSource {
+    /// `NANOPI_FEEDBACK` (wins over the file).
+    Env,
+    /// `[feedback] enabled` in settings.toml.
+    Settings,
+    /// Neither set: on.
+    Default,
+}
+
+impl SwitchSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SwitchSource::Env => "NANOPI_FEEDBACK",
+            SwitchSource::Settings => "settings.toml",
+            SwitchSource::Default => "default",
+        }
+    }
+}
+
+/// Parse a `NANOPI_FEEDBACK` value; `None` for unset/unknown (ignored).
+pub fn parse_switch(v: &str) -> Option<bool> {
+    match v.trim().to_ascii_lowercase().as_str() {
+        "1" | "on" | "true" | "yes" => Some(true),
+        "0" | "off" | "false" | "no" => Some(false),
+        _ => None,
+    }
+}
+
+/// Effective feedback switch and its source. Read fresh on every call
+/// (env + a small TOML file), so `/feedback off|on` applies at once.
+/// Test builds read the file only on a thread that opted in
+/// ([`test_switch::read_file`]), so a test turning feedback off in its temp
+/// `$NANOPI_HOME` cannot leak into tests running in parallel.
+pub fn switch_state() -> (bool, SwitchSource) {
+    let env = std::env::var("NANOPI_FEEDBACK").ok();
+    if let Some(v) = env.as_deref().and_then(parse_switch) {
+        return (v, SwitchSource::Env);
+    }
+    #[cfg(test)]
+    if !test_switch::reads_file() {
+        return (true, SwitchSource::Default);
+    }
+    resolve_switch(env.as_deref(), crate::settings_toml::load().feedback.enabled)
+}
+
+#[cfg(test)]
+pub(crate) mod test_switch {
+    thread_local!(static READ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+    /// Let this test thread's `switch_state` read settings.toml.
+    pub(crate) fn read_file() {
+        READ.with(|r| r.set(true));
+    }
+    pub(super) fn reads_file() -> bool {
+        READ.with(|r| r.get()) && crate::paths::base_override().is_some()
+    }
+}
+
+/// Precedence: a valid `NANOPI_FEEDBACK` value, then the file, then on.
+pub fn resolve_switch(env: Option<&str>, file: Option<bool>) -> (bool, SwitchSource) {
+    if let Some(v) = env.and_then(parse_switch) {
+        return (v, SwitchSource::Env);
+    }
+    match file {
+        Some(v) => (v, SwitchSource::Settings),
+        None => (true, SwitchSource::Default),
+    }
+}
+
+/// Is feedback data collection on? (review queue + pipeline, decision
+/// history, `rating.json`.) Default on.
+pub fn enabled() -> bool {
+    switch_state().0
+}
+
+/// Persist the switch to settings.toml (`[feedback] enabled`).
+pub fn set_enabled(on: bool) -> std::io::Result<()> {
+    let mut f = crate::settings_toml::load();
+    f.feedback.enabled = Some(on);
+    crate::settings_toml::save(&f)
+}
+
+/// Number of ratings in the store, without creating it when missing.
+pub fn ratings_count() -> Result<usize, String> {
+    match db_path() {
+        Some(p) if p.exists() => Store::open(&p)?.count(),
+        _ => Ok(0),
+    }
+}
+
 pub fn db_path() -> Option<PathBuf> {
     Some(crate::paths::nanopi_home()?.join("feedback").join("ratings.db"))
 }
@@ -403,6 +504,95 @@ CREATE TABLE IF NOT EXISTS decision_attempts (
     created_at TEXT NOT NULL,
     UNIQUE(decision_id, attempt_index)
 );";
+
+/// Schema v4: the background review queue (`crate::review_pipeline`).
+const REVIEW_QUEUE_V4: &str = "CREATE TABLE IF NOT EXISTS review_queue (
+    archive_dir TEXT PRIMARY KEY,
+    agent_id TEXT,
+    enqueued_at TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('pending','running','done','failed','skipped')),
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    updated_at TEXT,
+    owner_pid INTEGER
+);
+CREATE INDEX IF NOT EXISTS review_queue_state ON review_queue(state, enqueued_at);";
+
+/// State of a `review_queue` row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueueState {
+    Pending,
+    Running,
+    Done,
+    Failed,
+    Skipped,
+}
+
+impl QueueState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            QueueState::Pending => "pending",
+            QueueState::Running => "running",
+            QueueState::Done => "done",
+            QueueState::Failed => "failed",
+            QueueState::Skipped => "skipped",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        [Self::Pending, Self::Running, Self::Done, Self::Failed, Self::Skipped].into_iter().find(|q| q.as_str() == s)
+    }
+}
+
+/// One `review_queue` row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueueRow {
+    pub archive_dir: String,
+    pub agent_id: Option<String>,
+    pub enqueued_at: String,
+    pub state: QueueState,
+    pub attempts: i64,
+    pub last_error: Option<String>,
+    pub updated_at: Option<String>,
+}
+
+/// Row counts per queue state (`/feedback`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct QueueCounts {
+    pub pending: usize,
+    pub running: usize,
+    pub done: usize,
+    pub failed: usize,
+    pub skipped: usize,
+}
+
+impl QueueCounts {
+    pub fn summary(&self) -> String {
+        let mut s = format!(
+            "reviews: {} pending, {} running, {} done, {} failed",
+            self.pending, self.running, self.done, self.failed
+        );
+        if self.skipped > 0 {
+            s.push_str(&format!(", {} skipped", self.skipped));
+        }
+        s
+    }
+}
+
+fn row_to_queue(r: &rusqlite::Row<'_>) -> rusqlite::Result<QueueRow> {
+    let state: String = r.get(3)?;
+    Ok(QueueRow {
+        archive_dir: r.get(0)?,
+        agent_id: r.get(1)?,
+        enqueued_at: r.get(2)?,
+        state: QueueState::parse(&state).unwrap_or(QueueState::Failed),
+        attempts: r.get(4)?,
+        last_error: r.get(5)?,
+        updated_at: r.get(6)?,
+    })
+}
+
+const QUEUE_COLUMNS: &str = "archive_dir, agent_id, enqueued_at, state, attempts, last_error, updated_at";
 
 /// Busy wait for the decision-event writer. Short on purpose: these writes
 /// run on a detached thread and must never hold anything up.
@@ -603,6 +793,10 @@ impl Store {
             // Additive: new tables only; ratings are untouched.
             tx.execute_batch(DECISIONS_V3).map_err(sql_err)?;
         }
+        if version < 4 {
+            // Additive: the background review queue.
+            tx.execute_batch(REVIEW_QUEUE_V4).map_err(sql_err)?;
+        }
         tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}")).map_err(sql_err)?;
         tx.commit().map_err(sql_err)
     }
@@ -760,6 +954,11 @@ impl Store {
         rows.collect::<Result<Vec<_>, _>>().map_err(sql_err)
     }
 
+    pub fn count(&self) -> Result<usize, String> {
+        let n: i64 = self.conn.query_row("SELECT COUNT(*) FROM ratings", [], |r| r.get(0)).map_err(sql_err)?;
+        Ok(n as usize)
+    }
+
     /// Record a decision. Idempotent: a repeated decision id is ignored.
     pub fn record_decision(&self, d: &DecisionRow) -> Result<(), String> {
         self.conn
@@ -834,8 +1033,158 @@ impl Store {
         Ok(n > 0)
     }
 
+    // ── review queue (v4) ────────────────────────────────────────────
+
+    /// Queue `archive_dir` for a background review. Idempotent: an agent
+    /// already queued (in any state) is left alone. Returns whether a row
+    /// was added.
+    pub fn enqueue_review(&self, archive_dir: &Path, agent_id: &str) -> Result<bool, String> {
+        let now = now_rfc3339();
+        let n = self
+            .conn
+            .execute(
+                "INSERT OR IGNORE INTO review_queue (archive_dir, agent_id, enqueued_at, state, attempts, updated_at)
+                 VALUES (?1, ?2, ?3, 'pending', 0, ?3)",
+                params![archive_dir.to_string_lossy(), agent_id, now],
+            )
+            .map_err(sql_err)?;
+        Ok(n > 0)
+    }
+
+    /// The oldest pending row (FIFO by `enqueued_at`), without claiming it.
+    pub fn next_pending(&self) -> Result<Option<QueueRow>, String> {
+        self.conn
+            .query_row(
+                &format!("SELECT {QUEUE_COLUMNS} FROM review_queue WHERE state = 'pending'
+                    ORDER BY enqueued_at, rowid LIMIT 1"),
+                [],
+                row_to_queue,
+            )
+            .optional()
+            .map_err(sql_err)
+    }
+
+    /// Atomically move the oldest pending row to `running`, owned by this
+    /// process, counting the attempt. `None` when nothing is pending.
+    pub fn claim_next(&self) -> Result<Option<QueueRow>, String> {
+        loop {
+            let Some(row) = self.next_pending()? else { return Ok(None) };
+            let n = self
+                .conn
+                .execute(
+                    "UPDATE review_queue SET state = 'running', attempts = attempts + 1, updated_at = ?2, owner_pid = ?3
+                     WHERE archive_dir = ?1 AND state = 'pending'",
+                    params![row.archive_dir, now_rfc3339(), std::process::id()],
+                )
+                .map_err(sql_err)?;
+            if n > 0 {
+                return self.queue_row(Path::new(&row.archive_dir));
+            }
+            // Another process took it first; look again.
+        }
+    }
+
+    pub fn queue_row(&self, archive_dir: &Path) -> Result<Option<QueueRow>, String> {
+        self.conn
+            .query_row(
+                &format!("SELECT {QUEUE_COLUMNS} FROM review_queue WHERE archive_dir = ?1"),
+                params![archive_dir.to_string_lossy()],
+                row_to_queue,
+            )
+            .optional()
+            .map_err(sql_err)
+    }
+
+    /// Set a row's state (and error text; `None` clears it).
+    pub fn mark(&self, archive_dir: &Path, state: QueueState, last_error: Option<&str>) -> Result<(), String> {
+        self.conn
+            .execute(
+                "UPDATE review_queue SET state = ?2, last_error = ?3, updated_at = ?4,
+                    owner_pid = CASE WHEN ?2 = 'running' THEN owner_pid ELSE NULL END
+                 WHERE archive_dir = ?1",
+                params![archive_dir.to_string_lossy(), state.as_str(), last_error, now_rfc3339()],
+            )
+            .map_err(sql_err)?;
+        Ok(())
+    }
+
+    /// A failed attempt: back to `pending` while attempts remain, else
+    /// `failed` for good. Returns the new state.
+    pub fn fail_attempt(&self, archive_dir: &Path, error: &str) -> Result<QueueState, String> {
+        let attempts = self.queue_row(archive_dir)?.map_or(REVIEW_MAX_ATTEMPTS, |r| r.attempts);
+        let state = if attempts >= REVIEW_MAX_ATTEMPTS { QueueState::Failed } else { QueueState::Pending };
+        self.mark(archive_dir, state, Some(error))?;
+        Ok(state)
+    }
+
+    /// Rows left `running` by a process that is gone go back to `pending`
+    /// (their attempt is not counted). Returns how many were reset.
+    pub fn reset_stale_running(&self) -> Result<usize, String> {
+        let rows: Vec<(String, Option<i64>)> = {
+            let mut st = self
+                .conn
+                .prepare("SELECT archive_dir, owner_pid FROM review_queue WHERE state = 'running'")
+                .map_err(sql_err)?;
+            let it = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map_err(sql_err)?;
+            it.collect::<Result<_, _>>().map_err(sql_err)?
+        };
+        let me = i64::from(std::process::id());
+        let mut n = 0;
+        for (dir, pid) in rows {
+            let alive = pid.is_some_and(|p| p != me && u32::try_from(p).is_ok_and(crate::background::pid_alive));
+            if alive {
+                continue;
+            }
+            n += self
+                .conn
+                .execute(
+                    "UPDATE review_queue SET state = 'pending', attempts = MAX(attempts - 1, 0), owner_pid = NULL, updated_at = ?2
+                     WHERE archive_dir = ?1 AND state = 'running'",
+                    params![dir, now_rfc3339()],
+                )
+                .map_err(sql_err)?;
+        }
+        Ok(n)
+    }
+
+    pub fn queue_counts(&self) -> Result<QueueCounts, String> {
+        let mut c = QueueCounts::default();
+        let mut st = self.conn.prepare("SELECT state, COUNT(*) FROM review_queue GROUP BY state").map_err(sql_err)?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))).map_err(sql_err)?;
+        for row in rows {
+            let (state, n) = row.map_err(sql_err)?;
+            let n = n as usize;
+            match QueueState::parse(&state) {
+                Some(QueueState::Pending) => c.pending = n,
+                Some(QueueState::Running) => c.running = n,
+                Some(QueueState::Done) => c.done = n,
+                Some(QueueState::Failed) => c.failed = n,
+                Some(QueueState::Skipped) => c.skipped = n,
+                None => {}
+            }
+        }
+        Ok(c)
+    }
+
+    /// Pending, running and failed rows, oldest first (`/feedback queue`).
+    pub fn queue_open(&self) -> Result<Vec<QueueRow>, String> {
+        let mut st = self
+            .conn
+            .prepare(&format!(
+                "SELECT {QUEUE_COLUMNS} FROM review_queue WHERE state IN ('pending','running','failed')
+                 ORDER BY enqueued_at, rowid"
+            ))
+            .map_err(sql_err)?;
+        let rows = st.query_map([], row_to_queue).map_err(sql_err)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(sql_err)
+    }
+
     /// `rating.json` next to the agent's brief/report. Best effort.
+    /// Skipped while the feedback switch is off.
     fn write_sidecar(&self, id: i64) {
+        if !enabled() {
+            return;
+        }
         let Ok(Some(r)) = self.get(id) else { return };
         let dir = PathBuf::from(&r.archive_dir);
         if !dir.is_dir() {
@@ -1046,13 +1395,13 @@ pub fn filter_since(rows: Vec<Rating>, since: &str) -> Vec<Rating> {
 }
 
 // ─────────────────────────────────────────────────────────────────────
-// Orchestrator review (`review_agent`)
+// Reviews (the background review pipeline, `crate::review_pipeline`)
 // ─────────────────────────────────────────────────────────────────────
 
 /// End states that rule out `solved` (the worker did not finish its run).
 const UNFINISHED_STATES: &[&str] = &["failed", "interrupted", "limit_reached", "stopped"];
 
-/// A validated `review_agent` call.
+/// A parsed review (the reviewer agent's JSON block).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Review {
     pub checklist: Vec<ChecklistItem>,
@@ -1106,6 +1455,70 @@ impl Review {
     }
 }
 
+impl Review {
+    /// Parse the review object (`checklist`, `verdict`, `rationale`,
+    /// optional `difficulty_actual`). Messages say what to fix.
+    pub fn from_json(v: &serde_json::Value) -> Result<Self, String> {
+        use serde_json::Value;
+        let items = match v.get("checklist") {
+            Some(Value::Array(a)) => a,
+            Some(_) => return Err("`checklist` must be an array of {requirement, status, evidence}".into()),
+            None => return Err("`checklist` is required: list each requirement of the task with its status and evidence".into()),
+        };
+        let mut checklist = Vec::with_capacity(items.len());
+        for (i, it) in items.iter().enumerate() {
+            let field = |k: &str| it.get(k).and_then(Value::as_str).unwrap_or("").trim().to_string();
+            let status_raw = field("status");
+            let status = ItemStatus::parse(&status_raw).ok_or_else(|| {
+                format!("checklist item {}: `status` must be met | partial | unmet | unverified (got `{status_raw}`)", i + 1)
+            })?;
+            checklist.push(ChecklistItem { requirement: field("requirement"), status, evidence: field("evidence") });
+        }
+        let verdict_raw = v.get("verdict").and_then(Value::as_str).unwrap_or("");
+        let verdict = Verdict::ALL
+            .into_iter()
+            .find(|x| x.as_str() == verdict_raw.trim())
+            .ok_or_else(|| format!("`verdict` must be solved | solved_with_regressions | not_solved | unsure (got `{verdict_raw}`)"))?;
+        let rationale = v.get("rationale").and_then(Value::as_str).unwrap_or("").trim().to_string();
+        let difficulty_actual = match v.get("difficulty_actual").and_then(Value::as_str).map(str::trim) {
+            None | Some("") => None,
+            Some(d) => Some(Difficulty::parse(d).ok_or_else(|| format!("`difficulty_actual` must be easy | medium | hard (got `{d}`)"))?),
+        };
+        Ok(Review { checklist, verdict, rationale, difficulty_actual })
+    }
+
+    /// Parse the reviewer's reply: the LAST fenced ```json block holding
+    /// an object (else the last fenced block, else the whole reply).
+    pub fn from_reply(text: &str) -> Result<Self, String> {
+        let mut blocks: Vec<(bool, &str)> = Vec::new();
+        let mut rest = text;
+        while let Some(start) = rest.find("```") {
+            let after = &rest[start + 3..];
+            let (lang, body_start) = match after.find('\n') {
+                Some(nl) => (after[..nl].trim(), nl + 1),
+                None => break,
+            };
+            let body = &after[body_start..];
+            let Some(end) = body.find("```") else { break };
+            blocks.push((lang.eq_ignore_ascii_case("json"), &body[..end]));
+            rest = &body[end + 3..];
+        }
+        let candidate = blocks
+            .iter()
+            .rev()
+            .find(|(json, _)| *json)
+            .or_else(|| blocks.last())
+            .map(|(_, b)| *b)
+            .unwrap_or(text);
+        let v: serde_json::Value = serde_json::from_str(candidate.trim())
+            .map_err(|e| format!("review output is not a JSON object: {e}"))?;
+        if !v.is_object() {
+            return Err("review output is not a JSON object".into());
+        }
+        Self::from_json(&v)
+    }
+}
+
 /// What [`record_review`] did.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Recorded {
@@ -1113,23 +1526,24 @@ pub enum Recorded {
     Revised(Rating),
 }
 
-/// Store an orchestrator review for `facts`: a new row, or — when the
-/// agent was rated before — a revision of that row (history kept).
-pub fn record_review(store: &mut Store, facts: &AgentFacts, review: &Review, session_id: Option<String>) -> Result<Recorded, String> {
+/// Store a review of `facts` by `rater` (`reviewer:<model>` for the
+/// background pipeline): a new row, or — when the agent was rated before —
+/// a revision of that row (history kept).
+pub fn record_review(store: &mut Store, facts: &AgentFacts, review: &Review, rater: &str, session_id: Option<String>) -> Result<Recorded, String> {
     review.validate(facts)?;
     let checklist = serde_json::to_string(&review.checklist).map_err(|e| e.to_string())?;
     let difficulty_post = review.difficulty_actual.map(|d| d.as_str().to_string());
     if let Some(old) = store.for_archive(&facts.archive_dir)? {
         let update = Update {
             verdict: review.verdict,
-            rater: RATER_ORCHESTRATOR.into(),
+            rater: rater.into(),
             rationale: Some(review.rationale.trim().to_string()),
             checklist: Some(checklist),
             difficulty_post,
         };
         return store.apply_update(&old, update).map(Recorded::Revised);
     }
-    let mut row = Rating::new(facts, review.verdict, RATER_ORCHESTRATOR);
+    let mut row = Rating::new(facts, review.verdict, rater);
     row.session_id = session_id;
     row.rationale = Some(review.rationale.trim().to_string());
     row.checklist = Some(checklist);
@@ -1144,7 +1558,11 @@ pub fn record_review(store: &mut Store, facts: &AgentFacts, review: &Review, ses
 /// to callers.
 /// Test builds run the job inline, and only when a temp `$NANOPI_HOME` is set,
 /// so unit tests never touch the real ratings database.
+/// Nothing is queued while the feedback switch is off ([`enabled`]).
 pub fn submit_write(job: impl FnOnce(&Store) -> Result<(), String> + Send + 'static) {
+    if !enabled() {
+        return;
+    }
     fn run(job: impl FnOnce(&Store) -> Result<(), String>) {
         let Some(path) = db_path() else { return };
         let result = Store::open_with_timeout(&path, EVENT_BUSY_TIMEOUT).and_then(|s| job(&s));
@@ -1182,12 +1600,55 @@ pub fn submit_write(job: impl FnOnce(&Store) -> Result<(), String> + Send + 'sta
     }
 }
 
+/// Queue a finished agent for a background review. No-op (and no DB
+/// created) while feedback is off. Errors are returned for tests; callers
+/// on the finish path ignore them.
+pub fn enqueue_review(archive_dir: &Path, agent_id: &str) -> Result<bool, String> {
+    if !enabled() {
+        return Ok(false);
+    }
+    Store::open_with_timeout(&db_path().ok_or("cannot resolve NANOPI_HOME")?, EVENT_BUSY_TIMEOUT)?
+        .enqueue_review(archive_dir, agent_id)
+}
+
+/// See [`Store::next_pending`]; `None` without a store.
+pub fn next_pending() -> Result<Option<QueueRow>, String> {
+    match db_path() {
+        Some(p) if p.exists() => Store::open(&p)?.next_pending(),
+        _ => Ok(None),
+    }
+}
+
+/// See [`Store::mark`].
+pub fn mark(archive_dir: &Path, state: QueueState, last_error: Option<&str>) -> Result<(), String> {
+    Store::open_default()?.mark(archive_dir, state, last_error)
+}
+
+/// Queue counts, without creating the store when missing.
+pub fn queue_counts() -> Result<QueueCounts, String> {
+    match db_path() {
+        Some(p) if p.exists() => Store::open(&p)?.queue_counts(),
+        _ => Ok(QueueCounts::default()),
+    }
+}
+
 fn now_rfc3339() -> String {
     chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false)
 }
 
+/// Legacy rater of rows written by the retired `review_agent` tool.
 pub const RATER_ORCHESTRATOR: &str = "orchestrator";
 pub const RATER_USER: &str = "user";
+/// Prefix of the background reviewer's rater: `reviewer:<model label>`.
+pub const RATER_REVIEWER_PREFIX: &str = "reviewer:";
+
+/// `reviewer:<canonical model label>` (just `reviewer` without a model).
+pub fn reviewer_rater(model: Option<&str>) -> String {
+    match canonical_model_label(model) {
+        Some(m) => format!("{RATER_REVIEWER_PREFIX}{m}"),
+        None => "reviewer".into(),
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -1331,7 +1792,7 @@ mod tests {
         }
         let mut s = Store::open_default().unwrap();
         let v: i64 = s.conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 3);
+        assert_eq!(v, SCHEMA_VERSION);
         let old = s.get(1).unwrap().unwrap();
         assert_eq!((old.agent_id.as_str(), old.verdict.as_str(), old.checklist.as_deref()), ("a1", "solved", None));
         let hist = s.revisions(1).unwrap();
@@ -1347,7 +1808,7 @@ mod tests {
             rationale: "ok".into(),
             difficulty_actual: None,
         };
-        assert!(matches!(record_review(&mut s, &facts(archive.path()), &review, None).unwrap(), Recorded::Inserted(_)));
+        assert!(matches!(record_review(&mut s, &facts(archive.path()), &review, RATER_ORCHESTRATOR, None).unwrap(), Recorded::Inserted(_)));
         drop(s);
         // Idempotent on reopen.
         let s = Store::open_default().unwrap();
@@ -1403,12 +1864,12 @@ mod tests {
         let mut s = Store::open_default().unwrap();
         let f = AgentFacts { end_state: Some("done".into()), ..facts(archive.path()) };
         let first = review(Verdict::NotSolved, vec![item("a", ItemStatus::Met), item("b", ItemStatus::Unmet)]);
-        let Recorded::Inserted(r) = record_review(&mut s, &f, &first, Some("sess".into())).unwrap() else { panic!() };
+        let Recorded::Inserted(r) = record_review(&mut s, &f, &first, RATER_ORCHESTRATOR, Some("sess".into())).unwrap() else { panic!() };
         assert_eq!(r.rater, "orchestrator");
         assert_eq!(r.difficulty_post.as_deref(), Some("hard"));
         assert_eq!(checklist_counts(r.checklist.as_deref()), Some((1, 2)));
         let second = review(Verdict::Solved, vec![item("a", ItemStatus::Met), item("b", ItemStatus::Met)]);
-        let Recorded::Revised(r2) = record_review(&mut s, &f, &second, None).unwrap() else { panic!() };
+        let Recorded::Revised(r2) = record_review(&mut s, &f, &second, RATER_ORCHESTRATOR, None).unwrap() else { panic!() };
         assert_eq!(r2.id, r.id);
         assert_eq!((r2.verdict.as_str(), r2.revised_count), ("solved", 1));
         assert_eq!(s.all().unwrap().len(), 1, "a re-review must not duplicate");
@@ -1428,7 +1889,7 @@ mod tests {
         assert_eq!(side["revisions"].as_array().unwrap().len(), 2);
         // Invalid reviews store nothing.
         let bad = review(Verdict::Solved, vec![item("a", ItemStatus::Unmet)]);
-        assert!(record_review(&mut s, &f, &bad, None).is_err());
+        assert!(record_review(&mut s, &f, &bad, RATER_ORCHESTRATOR, None).is_err());
         assert_eq!(s.revisions(r.id).unwrap().len(), 2);
     }
 
@@ -1663,14 +2124,14 @@ mod tests {
             record_review(&mut s, &facts(archive.path()), &Review {
                 checklist: vec![item("x", ItemStatus::Met)], verdict: Verdict::Solved,
                 rationale: "ok".into(), difficulty_actual: None,
-            }, None).unwrap();
+            }, RATER_ORCHESTRATOR, None).unwrap();
         }
         // Simulate a genuine v2 file: drop the v3 tables and rewind the version.
         Connection::open(&path).unwrap()
             .execute_batch("DROP TABLE decision_attempts; DROP TABLE decisions; PRAGMA user_version = 2;").unwrap();
         let s = Store::open_default().unwrap();
         let v: i64 = s.conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 3);
+        assert_eq!(v, SCHEMA_VERSION);
         let kept = s.all().unwrap();
         assert_eq!(kept.len(), 1);
         assert_eq!((kept[0].verdict.as_str(), kept[0].agent_id.as_str()), ("solved", "a3"));
@@ -1752,5 +2213,188 @@ mod tests {
         let mut hits = Vec::new();
         walk(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut hits);
         assert!(hits.is_empty(), "outcome HTTP code found: {hits:?}");
+    }
+
+    /// Env wins over the file; unknown env values are ignored; absent = on.
+    #[test]
+    fn switch_env_overrides_settings() {
+        assert_eq!(resolve_switch(None, None), (true, SwitchSource::Default));
+        assert_eq!(resolve_switch(None, Some(false)), (false, SwitchSource::Settings));
+        assert_eq!(resolve_switch(Some("on"), Some(false)), (true, SwitchSource::Env));
+        assert_eq!(resolve_switch(Some("0"), Some(true)), (false, SwitchSource::Env));
+        assert_eq!(resolve_switch(Some("off"), None), (false, SwitchSource::Env));
+        assert_eq!(resolve_switch(Some("bogus"), Some(false)), (false, SwitchSource::Settings));
+        for (v, want) in [("1", Some(true)), ("OFF", Some(false)), ("on", Some(true)), ("", None), ("2", None)] {
+            assert_eq!(parse_switch(v), want, "{v}");
+        }
+        // The file value is read live (no restart needed).
+        let _home = crate::TempNanopiHome::new();
+        test_switch::read_file();
+        if std::env::var_os("NANOPI_FEEDBACK").is_none() {
+            assert_eq!(switch_state(), (true, SwitchSource::Default));
+            set_enabled(false).unwrap();
+            assert_eq!(switch_state(), (false, SwitchSource::Settings));
+            set_enabled(true).unwrap();
+            assert_eq!(switch_state(), (true, SwitchSource::Settings));
+        }
+    }
+
+    /// Off: decision writes are skipped entirely and no rating.json is written.
+    #[test]
+    fn switch_off_skips_decision_history_and_sidecar() {
+        let _home = crate::TempNanopiHome::new();
+        if std::env::var_os("NANOPI_FEEDBACK").is_some() {
+            return; // the env override would mask the file switch
+        }
+        test_switch::read_file();
+        drop(Store::open_default().unwrap());
+        set_enabled(false).unwrap();
+        submit_write(|s| s.record_decision(&decision_row("dec-off", "/runs/off")));
+        let archive = tempfile::tempdir().unwrap();
+        let s = Store::open_default().unwrap();
+        s.insert(&Rating::new(&facts(archive.path()), Verdict::Solved, "user")).unwrap();
+        assert!(!archive.path().join("rating.json").exists());
+        let n: i64 = s.conn.query_row("SELECT COUNT(*) FROM decisions", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 0);
+        // Reading still works, and turning it back on resumes recording.
+        assert_eq!(ratings_count().unwrap(), 1);
+        set_enabled(true).unwrap();
+        submit_write(|s| s.record_decision(&decision_row("dec-on", "/runs/on")));
+        let n: i64 = s.conn.query_row("SELECT COUNT(*) FROM decisions", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1);
+    }
+
+    /// v3 → v4: the queue table is added; ratings and decisions survive.
+    #[test]
+    fn migrates_v3_store_to_review_queue() {
+        let _home = crate::TempNanopiHome::new();
+        let path = db_path().unwrap();
+        {
+            let s = Store::open(&path).unwrap();
+            s.insert(&Rating::new(&facts(Path::new("/runs/a1")), Verdict::Solved, RATER_USER)).unwrap();
+            s.record_decision(&decision_row("dec-1", "/runs/a1")).unwrap();
+        }
+        Connection::open(&path).unwrap().execute_batch("DROP TABLE review_queue; PRAGMA user_version = 3;").unwrap();
+        let s = Store::open_default().unwrap();
+        let v: i64 = s.conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(v, 4);
+        assert_eq!(s.count().unwrap(), 1);
+        let n: i64 = s.conn.query_row("SELECT COUNT(*) FROM decisions", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(s.queue_counts().unwrap(), QueueCounts::default());
+        assert!(s.enqueue_review(Path::new("/runs/a1"), "a1").unwrap());
+        // The CHECK constraint guards the state column.
+        assert!(s.conn.execute("UPDATE review_queue SET state = 'bogus'", []).is_err());
+    }
+
+    /// v1 → v4 in one go.
+    #[test]
+    fn migrates_v1_store_to_v4() {
+        let _home = crate::TempNanopiHome::new();
+        let path = db_path().unwrap();
+        drop(Store::open(&path).unwrap());
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "DROP TABLE review_queue; DROP TABLE decision_attempts; DROP TABLE decisions;
+                 DROP TABLE revisions; DROP TABLE ratings; PRAGMA user_version = 0;",
+            )
+            .unwrap();
+        let s = Store::open(&path).unwrap();
+        let v: i64 = s.conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(v, SCHEMA_VERSION);
+        assert!(s.enqueue_review(Path::new("/x"), "a1").unwrap());
+    }
+
+    #[test]
+    fn queue_fifo_claim_mark_retry_and_counts() {
+        let _home = crate::TempNanopiHome::new();
+        let s = Store::open_default().unwrap();
+        assert!(s.next_pending().unwrap().is_none());
+        assert!(s.enqueue_review(Path::new("/runs/a1"), "a1").unwrap());
+        assert!(s.enqueue_review(Path::new("/runs/a2"), "a2").unwrap());
+        // Idempotent.
+        assert!(!s.enqueue_review(Path::new("/runs/a1"), "a1").unwrap());
+        assert_eq!(s.queue_counts().unwrap().pending, 2);
+        let first = s.claim_next().unwrap().unwrap();
+        assert_eq!((first.archive_dir.as_str(), first.state, first.attempts), ("/runs/a1", QueueState::Running, 1));
+        assert_eq!(s.next_pending().unwrap().unwrap().archive_dir, "/runs/a2");
+        // Failure → pending again until the third attempt.
+        assert_eq!(s.fail_attempt(Path::new("/runs/a1"), "boom").unwrap(), QueueState::Pending);
+        let again = s.claim_next().unwrap().unwrap();
+        assert_eq!((again.archive_dir.as_str(), again.attempts), ("/runs/a1", 2), "FIFO by enqueued_at");
+        assert_eq!(s.fail_attempt(Path::new("/runs/a1"), "boom").unwrap(), QueueState::Pending);
+        assert_eq!(s.claim_next().unwrap().unwrap().attempts, 3);
+        assert_eq!(s.fail_attempt(Path::new("/runs/a1"), "boom 3").unwrap(), QueueState::Failed);
+        let row = s.queue_row(Path::new("/runs/a1")).unwrap().unwrap();
+        assert_eq!((row.state, row.last_error.as_deref()), (QueueState::Failed, Some("boom 3")));
+        s.claim_next().unwrap().unwrap();
+        s.mark(Path::new("/runs/a2"), QueueState::Done, None).unwrap();
+        let c = s.queue_counts().unwrap();
+        assert_eq!((c.pending, c.running, c.done, c.failed), (0, 0, 1, 1));
+        assert_eq!(c.summary(), "reviews: 0 pending, 0 running, 1 done, 1 failed");
+        assert_eq!(s.queue_open().unwrap().len(), 1);
+        assert!(s.claim_next().unwrap().is_none());
+    }
+
+    /// A row left `running` by a dead process goes back to pending at
+    /// startup, without using up an attempt; a live owner keeps it.
+    #[test]
+    fn stale_running_rows_are_reset() {
+        let _home = crate::TempNanopiHome::new();
+        let s = Store::open_default().unwrap();
+        s.enqueue_review(Path::new("/runs/a1"), "a1").unwrap();
+        s.enqueue_review(Path::new("/runs/a2"), "a2").unwrap();
+        s.claim_next().unwrap();
+        s.claim_next().unwrap();
+        // a1: crashed owner (a pid that cannot exist); a2: a live other process.
+        s.conn.execute("UPDATE review_queue SET owner_pid = 2147483646 WHERE archive_dir = '/runs/a1'", []).unwrap();
+        let live = std::process::Command::new("sleep").arg("5").spawn().unwrap();
+        s.conn.execute("UPDATE review_queue SET owner_pid = ?1 WHERE archive_dir = '/runs/a2'", [live.id()]).unwrap();
+        assert_eq!(s.reset_stale_running().unwrap(), 1);
+        let a1 = s.queue_row(Path::new("/runs/a1")).unwrap().unwrap();
+        assert_eq!((a1.state, a1.attempts), (QueueState::Pending, 0));
+        assert_eq!(s.queue_row(Path::new("/runs/a2")).unwrap().unwrap().state, QueueState::Running);
+        let mut live = live;
+        let _ = live.kill();
+        let _ = live.wait();
+        assert_eq!(s.reset_stale_running().unwrap(), 1);
+    }
+
+    /// Feedback off: enqueue is a no-op and creates no store.
+    #[test]
+    fn enqueue_is_a_no_op_when_feedback_is_off() {
+        let _home = crate::TempNanopiHome::new();
+        if std::env::var_os("NANOPI_FEEDBACK").is_some() {
+            return;
+        }
+        test_switch::read_file();
+        set_enabled(false).unwrap();
+        assert!(!enqueue_review(Path::new("/runs/a1"), "a1").unwrap());
+        assert!(!db_path().unwrap().exists());
+        set_enabled(true).unwrap();
+        assert!(enqueue_review(Path::new("/runs/a1"), "a1").unwrap());
+        assert!(!enqueue_review(Path::new("/runs/a1"), "a1").unwrap());
+        assert_eq!(queue_counts().unwrap().pending, 1);
+        assert_eq!(next_pending().unwrap().unwrap().agent_id.as_deref(), Some("a1"));
+        mark(Path::new("/runs/a1"), QueueState::Skipped, Some("no brief")).unwrap();
+        assert_eq!(queue_counts().unwrap().skipped, 1);
+    }
+
+    #[test]
+    fn review_reply_parsing() {
+        let ok = "Checked.\n```json\n{\"checklist\":[{\"requirement\":\"a\",\"status\":\"met\",\"evidence\":\"diff\"}],\
+            \"verdict\":\"solved\",\"rationale\":\"fine\",\"difficulty_actual\":\"easy\"}\n```\n";
+        let r = Review::from_reply(ok).unwrap();
+        assert_eq!((r.verdict, r.difficulty_actual, r.checklist.len()), (Verdict::Solved, Some(Difficulty::Easy), 1));
+        // Bare JSON works; the last json block wins.
+        assert!(Review::from_reply(r#"{"checklist":[],"verdict":"unsure","rationale":"x"}"#).is_ok());
+        let two = format!("```json\n{{\"verdict\":\"great\"}}\n```\n{ok}");
+        assert!(Review::from_reply(&two).is_ok());
+        assert!(Review::from_reply("no json here").unwrap_err().contains("not a JSON object"));
+        assert!(Review::from_reply("```json\n[1]\n```").is_err());
+        assert!(Review::from_reply(r#"{"checklist":[],"verdict":"great","rationale":"x"}"#).unwrap_err().contains("`verdict` must be"));
+        assert_eq!(reviewer_rater(Some("office/anthropic/claude-haiku-5-5")), "reviewer:claude-haiku-5-5");
+        assert_eq!(reviewer_rater(None), "reviewer");
     }
 }

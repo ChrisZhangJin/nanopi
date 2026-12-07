@@ -645,7 +645,7 @@ doesn't know to `custom`:
 
 ```json
 {
-  "generated_by": "0.18.4",
+  "generated_by": "0.18.5",
   "custom": [
     { "id": "some-new-model", "vendor": "openai", "context_window": 2000000 }
   ],
@@ -711,9 +711,22 @@ runs): `/feedback models [n|--since YYYY-MM-DD]` summarises them per model
 (solved rate, checklist met-rate, average time and tokens, difficulty mix). Once real use shows how
 a change actually turned out, `/feedback revise <id|agent-id> <verdict>
 [rationale]` corrects a rating; the earlier verdict stays in its history.
+`/feedback off` (or `[feedback] enabled = false` in `~/.nanopi/settings.toml`;
+`NANOPI_FEEDBACK=0|1` overrides it) turns collection off at once: `review_agent`
+is withdrawn and decision history is paused, while existing data stays readable;
+`/feedback on` resumes and `/feedback` shows the current state.
 
 Agents run in the background, so the orchestrator hands work off and gives
-you the turn back rather than blocking on them. Live agents appear in a strip
+you the turn back rather than blocking on them. This holds for every dispatch
+mode: `background` is valid for single, `parallel` and `chain` dispatches and
+defaults to true in the TUI. A background `parallel` call returns one id per
+task at once; a background `chain` returns a chain id (`c1`, ...) and runs its
+steps one after another under a supervisor, each starting only when the
+previous one finished `done` and stopping at the first failure; each step's
+report arrives as it finishes, followed by a `[chain c1 finished: ...]` notice.
+Stopping a step (or the chain id) stops the chain, and `list_agents` shows the
+steps not yet started as `queued`. Pass `background: false` (or use `-p`) to
+wait for results. Live agents appear in a strip
 at the bottom of the dock, under the footer:
 
 ```
@@ -1253,7 +1266,8 @@ Host-side plugin state survives a reload, deliberately: the plugin's host-store 
 
 | Version | Status | Size | Notes |
 |---|---|---|---|
-| **v0.18.4** | current | 3.2 MB | Ratings evaluated per model (`/feedback models` summary, `/feedback recent` shows the model); agents strip phase labels (`▶ <command> · Ns`, `thinking · after …`, `replying`), wrapped long commands and last 3 completed tool calls |
+| **v0.18.5** | current | SIZE_TBD | Background review pipeline (hidden read-only reviewer, `review_queue`, ratings.db v4) replaces `review_agent`; `[feedback] enabled` / `/feedback on\|off` switch; background parallel/chain dispatch in the TUI; transient provider errors retried and failed workers auto-continue; images kept for routed Claude models |
+| v0.18.4 | released | 3.2 MB | Ratings evaluated per model (`/feedback models` summary, `/feedback recent` shows the model); agents strip phase labels (`▶ <command> · Ns`, `thinking · after …`, `replying`), wrapped long commands and last 3 completed tool calls |
 | v0.18.3 | released | 3.2 MB | `review_agent` checklist reviews (ratings.db v2); SystemOne decision integration with circuit breaker and fallback ladder; local decision history (ratings.db v3); standalone `tools/systemone-sync`; agent strip with redacted real commands and honest busy bar |
 | v0.18.2 | released | 2.6 MB | Auto worker routing through an optional Jev/Laya-compatible SystemOne decision service, or random assignment without one; legacy routing settings removed; interactive backup import with per-section skip/merge/overwrite, sessions and rollback snapshots |
 | v0.18.1 | released | 2.7 MB | Orchestrator routing details, per-worker cache and phase timings; safe worker continuation, pause and resume; Fast-mode integration checks after all worker activity settles; encrypted backup import/export for profiles, accounts, skills, MCP and memory; per-endpoint main-model cache metrics; GLM-5.4 defaults |

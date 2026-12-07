@@ -194,6 +194,33 @@ pub struct AgentRegistry {
     /// from an earlier process, so not in this map) gets from disk is
     /// its `--tools` restriction only; see `agent::prepare_continue`.
     agent_tools: Mutex<HashMap<String, Vec<String>>>,
+    /// Background chains (`c1`, ...) and background parallel batches
+    /// (`b1`, ...) share this counter for their supervisor ids.
+    group_counter: AtomicU64,
+    /// Background chains by chain id: their cancel token and step views.
+    chains: Mutex<BTreeMap<String, ChainRun>>,
+}
+
+/// One step of a background chain as `list_agents` shows it before (and
+/// instead of) a tracked agent existing for it.
+#[derive(Debug, Clone)]
+pub struct ChainStepView {
+    pub chain_id: String,
+    /// 1-based.
+    pub step: usize,
+    pub total: usize,
+    pub label: String,
+    /// `queued` (not started), `started` (has an agent, see `agent_id`)
+    /// or `skipped` (an earlier step did not finish `done`, or the chain
+    /// was stopped).
+    pub state: &'static str,
+    pub agent_id: Option<String>,
+}
+
+/// A background chain driven by a registry-tracked supervisor task.
+struct ChainRun {
+    token: CancellationToken,
+    steps: Vec<ChainStepView>,
 }
 
 /// A live console notice, separate from archive state and worker reports.
@@ -246,6 +273,8 @@ impl AgentRegistry {
             closed: AtomicBool::new(false),
             run_pid_written: AtomicBool::new(false),
             agent_tools: Mutex::new(HashMap::new()),
+            group_counter: AtomicU64::new(0),
+            chains: Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -287,6 +316,34 @@ impl AgentRegistry {
     /// Cancel `id`'s background run and kill its process group.
     /// `Err` for an unknown id or one already terminal.
     pub fn stop(&self, id: &str) -> Result<(), String> {
+        if let Some(token) = self.chain_token(id) {
+            if token.is_cancelled() {
+                return Err(format!("chain {id} has already finished"));
+            }
+            // A chain id: cancel the supervisor (later steps never start)
+            // and stop whichever step is live.
+            token.cancel();
+            let live: Vec<String> = self.chain_views().into_iter()
+                .filter(|v| v.chain_id == id)
+                .filter_map(|v| v.agent_id)
+                .collect();
+            for step in live {
+                let _ = self.stop_agent_only(&step);
+            }
+            return Ok(());
+        }
+        self.stop_agent_only(id)?;
+        // Stopping a chain step stops its chain: no later step starts.
+        let chains = self.chains_lock();
+        for c in chains.values() {
+            if c.steps.iter().any(|s| s.agent_id.as_deref() == Some(id)) {
+                c.token.cancel();
+            }
+        }
+        Ok(())
+    }
+
+    fn stop_agent_only(&self, id: &str) -> Result<(), String> {
         let pid = {
             let entries = self.lock();
             let Some(e) = entries.iter().find(|e| e.id == id) else {
@@ -311,13 +368,80 @@ impl AgentRegistry {
     /// terminal between the snapshot and the stop call are an accepted
     /// gap (research A3).
     pub fn stop_all(&self) -> Vec<String> {
+        let chain_ids: Vec<String> = self.chains_lock().iter()
+            .filter(|(_, c)| !c.token.is_cancelled())
+            .map(|(id, c)| { c.token.cancel(); id.clone() })
+            .collect();
         let ids: Vec<String> = self
             .lock()
             .iter()
             .filter(|e| !e.state.is_terminal())
             .map(|e| e.id.clone())
             .collect();
-        ids.into_iter().filter(|id| self.stop(id).is_ok()).collect()
+        let mut stopped: Vec<String> = ids.into_iter().filter(|id| self.stop_agent_only(id).is_ok()).collect();
+        stopped.extend(chain_ids);
+        stopped
+    }
+
+    fn chains_lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, ChainRun>> {
+        self.chains.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Mint a supervisor id: `c<N>` for a chain, `b<N>` for a batch.
+    pub fn next_group_id(&self, prefix: char) -> String {
+        format!("{prefix}{}", self.group_counter.fetch_add(1, Ordering::Relaxed) + 1)
+    }
+
+    /// Register a background chain's steps (all `queued`) and its cancel
+    /// token, before its supervisor task starts.
+    pub fn register_chain(&self, chain_id: &str, labels: Vec<String>, token: CancellationToken) {
+        let total = labels.len();
+        let steps = labels.into_iter().enumerate().map(|(i, label)| ChainStepView {
+            chain_id: chain_id.to_string(), step: i + 1, total, label, state: "queued", agent_id: None,
+        }).collect();
+        self.chains_lock().insert(chain_id.to_string(), ChainRun { token, steps });
+    }
+
+    /// Record a chain step's state (and its agent once it has one).
+    pub fn set_chain_step(&self, chain_id: &str, step: usize, state: &'static str, agent_id: Option<&str>) {
+        if let Some(s) = self.chains_lock().get_mut(chain_id).and_then(|c| c.steps.get_mut(step.wrapping_sub(1))) {
+            s.state = state;
+            if let Some(a) = agent_id {
+                s.agent_id = Some(a.to_string());
+            }
+        }
+    }
+
+    /// Mark every still-`queued` step of `chain_id` skipped.
+    pub fn skip_rest_of_chain(&self, chain_id: &str) {
+        if let Some(c) = self.chains_lock().get_mut(chain_id) {
+            for s in c.steps.iter_mut().filter(|s| s.state == "queued") {
+                s.state = "skipped";
+            }
+        }
+    }
+
+    /// The chain step `agent_id` runs, if it is one: `(chain id, step, total)`.
+    pub fn chain_step_of(&self, agent_id: &str) -> Option<(String, usize, usize)> {
+        self.chains_lock().values().flat_map(|c| c.steps.iter())
+            .find(|s| s.agent_id.as_deref() == Some(agent_id))
+            .map(|s| (s.chain_id.clone(), s.step, s.total))
+    }
+
+    pub fn chain_token(&self, chain_id: &str) -> Option<CancellationToken> {
+        self.chains_lock().get(chain_id).map(|c| c.token.clone())
+    }
+
+    /// Every step of every background chain, in chain then step order.
+    pub fn chain_views(&self) -> Vec<ChainStepView> {
+        self.chains_lock().values().flat_map(|c| c.steps.iter().cloned()).collect()
+    }
+
+    /// Chain ids whose supervisor has not finished (or been stopped).
+    pub fn live_chains(&self) -> Vec<String> {
+        self.chains_lock().iter().filter(|(_, c)| !c.token.is_cancelled()
+            && c.steps.iter().any(|s| s.state == "queued" || s.state == "started"))
+            .map(|(id, _)| id.clone()).collect()
     }
 
     /// Remember the full `tools` list `id` was dispatched with (empty =

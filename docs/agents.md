@@ -5,6 +5,28 @@ Modes: single, parallel (up to 8 tasks), chain. A child that crashes, panics,
 is killed or times out comes back to the model as an in-band `status: failed`
 result; the parent keeps running.
 
+`background` is valid in all three modes (default true in the interactive TUI,
+false in `-p`). In the background the call returns at once and never holds the
+orchestrator's turn:
+
+- single: `{id, state, archive_path}`.
+- parallel: `{batch, agents: [{id, name, state, archive_path}, ...]}`; the
+  routing decisions for the tasks run concurrently, and each agent's report is
+  delivered on its own when it finishes. A batch-level integration check (if
+  configured) runs once all have finished and arrives as a separate notice.
+- chain: `{chain: "cN", steps: [...]}`. A registry-tracked supervisor runs the
+  steps in order; step k+1 is prepared (routing decision included) and started
+  only after step k ended `done`, with `{previous}` replaced by step k's
+  report. The first step that does not end `done` ends the chain. Each step's
+  report is delivered as it finishes, then one
+  `[chain cN finished: done | failed at step k/N (...) | stopped at step k/N]`
+  notice. `stop_agent` on a running step, or on the chain id, stops the chain:
+  later steps never start and show as `skipped`. `list_agents` lists steps not
+  yet started with `state: queued`, their description and `chain step k/N`.
+
+`background: false` keeps the blocking semantics: the call returns the
+combined result.
+
 In the TUI the model dispatches and steers agents through the tool, and you
 watch and stop them with `/agents`: a picker over every agent of the run,
 `/agents show` for one agent's detail card, `/agents list`, `/agents stop` and
@@ -349,6 +371,17 @@ and the easy/medium/hard mix. The model identity is
 name (`office`'s `anthropic/claude-haiku-5-5` is `claude-haiku-5-5`). New
 ratings store it in `model`; old rows are normalised the same way when read,
 so they group with new ones. `account` stays raw and is not displayed.
+
+**On/off switch.** `feedback::enabled()` reads `[feedback] enabled` from
+`settings.toml` (default on) on every call; `NANOPI_FEEDBACK=0|1|off|on` wins
+over the file. `/feedback off|on` persists it and rebuilds the live tool set
+and prompt (`sync_feedback_switch` in `src/mode/tui.rs`, like the roster
+reload) — at once when idle, otherwise when the next turn starts. Off:
+`review_agent` is not registered (so the orchestrator prompt has no review
+step), a stale call returns `feedback is off` without writing, `rating.json`
+is not written, and the switch also pauses decision-history recording
+(`decisions` / `decision_attempts`: `feedback::submit_write` queues nothing).
+`/feedback recent|models|revise` keep working; `difficulty` is still accepted.
 
 ## Known gaps
 

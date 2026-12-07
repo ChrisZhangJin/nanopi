@@ -216,7 +216,7 @@ fn normalize_mangled_tool_name(name: &str) -> String {
     crate::tool::normalize_tool_name(name)
 }
 
-use crate::provider::retry::{rand01, truncate};
+use crate::provider::retry::truncate;
 
 /// The OpenAI-compatible provider.
 pub struct OpenAiProvider {
@@ -549,17 +549,17 @@ impl OpenAiProvider {
                     Err(_elapsed) => {
                         // Synthesize a retryable transport error so the
                         // existing retry/report code path handles it.
-                        if attempt >= retry.max_attempts {
+                        let Some(delay) =
+                            retry.next_delay(attempt, true, None, started_at.elapsed())
+                        else {
                             return Err(OpenAiError::Transport(
                                 "send timeout: no response headers after 60s".into(),
                             ));
-                        }
-                        let delay =
-                            crate::provider::retry::compute_delay(attempt, &retry, None, rand01());
+                        };
                         crate::note!(
                             "[retrying ({}/{}) after {:.1}s: send timeout after 60s]",
                             attempt + 1,
-                            retry.max_attempts,
+                            retry.budget(true),
                             delay.as_secs_f64(),
                         );
                         tokio::time::sleep(delay).await;
@@ -579,7 +579,10 @@ impl OpenAiProvider {
                     let clean = super::redact_diagnostic(&clean, &self.api_key, &self.base_url);
                     let retryable = crate::provider::retry::is_retryable_status(status.as_u16())
                         || crate::provider::retry::is_retryable_message(&clean);
-                    if attempt >= retry.max_attempts || !retryable {
+                    let transient = crate::provider::retry::is_transient_status(status.as_u16())
+                        || crate::provider::retry::is_transient_message(&clean);
+                    let next = retry.next_delay(attempt, transient, hint, started_at.elapsed());
+                    if !retryable || next.is_none() {
                         // Flatten only on the way out — `retryable` above
                         // is decided on the full text so truncation can't
                         // hide a retry keyword.
@@ -588,12 +591,11 @@ impl OpenAiProvider {
                             body: super::http_diagnostic(status.as_u16(), &body_text, &clean),
                         });
                     }
-                    let delay =
-                        crate::provider::retry::compute_delay(attempt, &retry, hint, rand01());
+                    let delay = next.unwrap_or_default();
                     crate::note!(
                         "[retrying ({}/{}) after {:.1}s: HTTP {} {}]",
                         attempt + 1,
-                        retry.max_attempts,
+                        retry.budget(transient),
                         delay.as_secs_f64(),
                         status.as_u16(),
                         crate::provider::retry::flatten_error_body(&clean, 100),
@@ -605,15 +607,17 @@ impl OpenAiProvider {
                 Err(e) => {
                     let msg = super::redact_diagnostic(&e.to_string(), &self.api_key, &self.base_url);
                     let retryable = crate::provider::retry::is_retryable_message(&msg);
-                    if attempt >= retry.max_attempts || !retryable {
+                    let transient = crate::provider::retry::is_transient_message(&msg)
+                        || e.is_connect()
+                        || e.is_timeout();
+                    let next = retry.next_delay(attempt, transient, None, started_at.elapsed());
+                    let (true, Some(delay)) = (retryable, next) else {
                         return Err(OpenAiError::Http(e.without_url()));
-                    }
-                    let delay =
-                        crate::provider::retry::compute_delay(attempt, &retry, None, rand01());
+                    };
                     crate::note!(
                         "[retrying ({}/{}) after {:.1}s: {}]",
                         attempt + 1,
-                        retry.max_attempts,
+                        retry.budget(transient),
                         delay.as_secs_f64(),
                         truncate(&msg, 100),
                     );
@@ -645,16 +649,16 @@ impl OpenAiProvider {
                     let msg = super::redact_diagnostic(err.message(), &self.api_key, &self.base_url);
                     // Retryable mid-stream error BEFORE we sent anything
                     // to `tx` → back to the top of 'retry.
-                    if !started
-                        && attempt < retry.max_attempts
-                        && crate::provider::retry::is_retryable_message(&msg)
-                    {
-                        let delay =
-                            crate::provider::retry::compute_delay(attempt, &retry, None, rand01());
+                    let t = crate::provider::retry::is_transient_message(&msg);
+                    if let (false, true, Some(delay)) = (
+                        started,
+                        crate::provider::retry::is_retryable_message(&msg),
+                        retry.next_delay(attempt, t, None, started_at.elapsed()),
+                    ) {
                         crate::note!(
                             "[retrying ({}/{}) after {:.1}s: {}]",
                             attempt + 1,
-                            retry.max_attempts,
+                            retry.budget(t),
                             delay.as_secs_f64(),
                             truncate(&msg, 100),
                         );
@@ -771,13 +775,12 @@ impl OpenAiProvider {
             // yet → retry like any transport failure; otherwise say so
             // instead of passing the fragment off as a complete reply.
             if !finished && !stream.saw_done() {
-                if !started && attempt < retry.max_attempts {
-                    let delay =
-                        crate::provider::retry::compute_delay(attempt, &retry, None, rand01());
+                let next = retry.next_delay(attempt, true, None, started_at.elapsed());
+                if let (false, Some(delay)) = (started, next) {
                     crate::note!(
                         "[retrying ({}/{}) after {:.1}s: stream closed before any data]",
                         attempt + 1,
-                        retry.max_attempts,
+                        retry.budget(true),
                         delay.as_secs_f64(),
                     );
                     tokio::time::sleep(delay).await;

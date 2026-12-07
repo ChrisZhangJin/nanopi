@@ -433,8 +433,8 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
         // emitted anything to `tx`. Once Start is sent, retrying would
         // duplicate content — we stop.
         use crate::provider::retry::{
-            compute_delay, is_retryable_message, is_retryable_status, parse_retry_after, rand01,
-            truncate, RetryConfig,
+            is_retryable_message, is_retryable_status, is_transient_message, is_transient_status,
+            parse_retry_after, rand01, truncate, RetryConfig,
         };
         use std::collections::HashMap;
         let retry = RetryConfig::default();
@@ -459,14 +459,14 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
                 match tokio::time::timeout(std::time::Duration::from_secs(60), send_fut).await {
                     Ok(res) => res,
                     Err(_elapsed) => {
-                        if attempt >= retry.max_attempts {
+                        let delay = retry.delay_for(attempt, true, None, rand01());
+                        if !retry.should_retry(attempt, true, started_at.elapsed(), delay) {
                             return Err("provider transport failed: send timeout: no response headers after 60s".into());
                         }
-                        let delay = compute_delay(attempt, &retry, None, rand01());
                         crate::note!(
                             "[retrying ({}/{}) after {:.1}s: send timeout after 60s]",
                             attempt + 1,
-                            retry.max_attempts,
+                            retry.budget(true),
                             delay.as_secs_f64(),
                         );
                         tokio::time::sleep(delay).await;
@@ -484,7 +484,12 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
                     let body_text = super::redact_diagnostic(&raw, &self.api_key, &self.base_url);
                     let retryable =
                         is_retryable_status(status.as_u16()) || is_retryable_message(&body_text);
-                    if attempt >= retry.max_attempts || !retryable {
+                    let transient = is_transient_status(status.as_u16())
+                        || is_transient_message(&body_text);
+                    let delay = retry.delay_for(attempt, transient, hint, rand01());
+                    if !retryable
+                        || !retry.should_retry(attempt, transient, started_at.elapsed(), delay)
+                    {
                         // `retryable` above saw the full body; only the
                         // user-facing string gets flattened.
                         return Err(format!(
@@ -493,11 +498,10 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
                             super::http_diagnostic(status.as_u16(), &raw, &body_text)
                         ));
                     }
-                    let delay = compute_delay(attempt, &retry, hint, rand01());
                     crate::note!(
                         "[retrying ({}/{}) after {:.1}s: HTTP {} {}]",
                         attempt + 1,
-                        retry.max_attempts,
+                        retry.budget(transient),
                         delay.as_secs_f64(),
                         status.as_u16(),
                         crate::provider::retry::flatten_error_body(&body_text, 100),
@@ -509,17 +513,20 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
                 Err(e) => {
                     let msg = super::redact_diagnostic(&e.to_string(), &self.api_key, &self.base_url);
                     let retryable = is_retryable_message(&msg);
-                    if attempt >= retry.max_attempts || !retryable {
+                    let transient = is_transient_message(&msg) || e.is_connect() || e.is_timeout();
+                    let delay = retry.delay_for(attempt, transient, None, rand01());
+                    if !retryable
+                        || !retry.should_retry(attempt, transient, started_at.elapsed(), delay)
+                    {
                         let msg = super::request_error_detail(&e, &self.api_key, &self.base_url);
                         return Err(if e.is_builder() { format!("invalid provider request: {msg}") }
                             else if e.is_connect() && !e.is_timeout() { format!("provider connection failed: {msg}") }
                             else { format!("provider transport failed: {msg}") });
                     }
-                    let delay = compute_delay(attempt, &retry, None, rand01());
                     crate::note!(
                         "[retrying ({}/{}) after {:.1}s: {}]",
                         attempt + 1,
-                        retry.max_attempts,
+                        retry.budget(transient),
                         delay.as_secs_f64(),
                         truncate(&msg, 100),
                     );
@@ -545,15 +552,16 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
                     Ok(ev) => ev,
                     Err(e) => {
                         let msg = super::redact_diagnostic(&e.to_string(), &self.api_key, &self.base_url);
-                        if !started
-                            && attempt < retry.max_attempts
-                            && is_retryable_message(&msg)
-                        {
-                            let delay = compute_delay(attempt, &retry, None, rand01());
+                        let t = is_transient_message(&msg);
+                        if let (false, true, Some(delay)) = (
+                            started,
+                            is_retryable_message(&msg),
+                            retry.next_delay(attempt, t, None, started_at.elapsed()),
+                        ) {
                             crate::note!(
                                 "[retrying ({}/{}) after {:.1}s: {}]",
                                 attempt + 1,
-                                retry.max_attempts,
+                                retry.budget(t),
                                 delay.as_secs_f64(),
                                 truncate(&msg, 100),
                             );
@@ -582,15 +590,16 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
                         if let Ok(v) = serde_json::from_str::<Value>(&ev.data) {
                             if let Some(msg) = extract_gateway_error(&v) {
                                 let msg = super::redact_diagnostic(&msg, &self.api_key, &self.base_url);
-                                if !started
-                                    && attempt < retry.max_attempts
-                                    && is_retryable_message(&msg)
-                                {
-                                    let delay = compute_delay(attempt, &retry, None, rand01());
+                                let t = is_transient_message(&msg);
+                        if let (false, true, Some(delay)) = (
+                            started,
+                            is_retryable_message(&msg),
+                            retry.next_delay(attempt, t, None, started_at.elapsed()),
+                        ) {
                                     crate::note!(
                                         "[retrying ({}/{}) after {:.1}s: {}]",
                                         attempt + 1,
-                                        retry.max_attempts,
+                                        retry.budget(t),
                                         delay.as_secs_f64(),
                                         truncate(&msg, 100),
                                     );
@@ -606,12 +615,16 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
                 };
                 if let Some(err) = chunk.error {
                     let msg = super::redact_diagnostic(&err.message, &self.api_key, &self.base_url);
-                    if !started && attempt < retry.max_attempts && is_retryable_message(&msg) {
-                        let delay = compute_delay(attempt, &retry, None, rand01());
+                    let t = is_transient_message(&msg);
+                        if let (false, true, Some(delay)) = (
+                            started,
+                            is_retryable_message(&msg),
+                            retry.next_delay(attempt, t, None, started_at.elapsed()),
+                        ) {
                         crate::note!(
                             "[retrying ({}/{}) after {:.1}s: {}]",
                             attempt + 1,
-                            retry.max_attempts,
+                            retry.budget(t),
                             delay.as_secs_f64(),
                             truncate(&msg, 100),
                         );
@@ -744,12 +757,12 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
             // Same rule as the OpenAI provider: a stream that just stops,
             // with no stop_reason / message_stop / [DONE], was cut off.
             if !finished && !sse.saw_done() {
-                if !started && attempt < retry.max_attempts {
-                    let delay = compute_delay(attempt, &retry, None, rand01());
+                let delay = retry.delay_for(attempt, true, None, rand01());
+                if !started && retry.should_retry(attempt, true, started_at.elapsed(), delay) {
                     crate::note!(
                         "[retrying ({}/{}) after {:.1}s: stream closed before any data]",
                         attempt + 1,
-                        retry.max_attempts,
+                        retry.budget(true),
                         delay.as_secs_f64(),
                     );
                     tokio::time::sleep(delay).await;
