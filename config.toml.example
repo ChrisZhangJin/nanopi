@@ -458,6 +458,9 @@ base_url = "https://api.openai.com/v1"
 # scripted run always keeps its full tool set.
 # [experimental]
 # orchestrator = false
+# Automatic nightly memory consolidation is experimental and off unless
+# explicitly enabled in this user profile. Manual /dream stays available.
+# nightly_dream = true
 
 # ─── sudo ───────────────────────────────────────────────────────────
 #

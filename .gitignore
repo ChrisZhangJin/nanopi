@@ -54,3 +54,7 @@ tests/*.tmp
 /calculator.html
 /config.toml
 /MEMORY.md
+.codestable/.runtime/
+.codestable/telemetry/
+.codestable/vendor/
+.codestable/tools/

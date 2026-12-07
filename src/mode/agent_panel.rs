@@ -23,7 +23,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph, Widget};
 
 use super::agent_detail::{panel_lines, CardLine, LineKind};
-use super::agents_strip::{display_width, format_elapsed, read_tail_lines, truncate_to_width};
+use super::agents_strip::{format_elapsed, read_tail_lines, truncate_to_width};
 use crate::agent_registry::{AgentEntry, AgentState};
 
 /// Narrowest terminal that gets the split; below it the card is printed.
@@ -39,6 +39,17 @@ const RING_CAP: usize = 2000;
 pub struct Recorded {
     pub spans: Vec<(String, Style)>,
     pub bg: Option<Style>,
+    pub(crate) markdown: Option<String>,
+    pub(crate) layout_width: usize,
+}
+
+impl Recorded {
+    pub(crate) fn lines(&self, width: usize) -> Vec<Line<'static>> {
+        match &self.markdown {
+            Some(text) => crate::render::markdown::render_document_width(text, width),
+            None => vec![Line::from(self.spans.iter().map(|(text, style)| Span::styled(text.clone(), *style)).collect::<Vec<_>>())],
+        }
+    }
 }
 
 #[derive(Default)]
@@ -60,7 +71,21 @@ pub fn record(line: &Line<'_>, bg: Option<Style>) -> bool {
     let rec = Recorded {
         spans: line.spans.iter().map(|s| (s.content.to_string(), s.style)).collect(),
         bg,
+        markdown: None,
+        layout_width: usize::MAX / 4,
     };
+    record_entry(rec)
+}
+
+pub(crate) fn record_markdown(text: String, width: usize) -> bool {
+    record_entry(Recorded { spans: Vec::new(), bg: None, markdown: Some(text), layout_width: width })
+}
+
+pub(crate) fn reflowed(count: usize, width: usize) {
+    for rec in ring().lines.iter_mut().rev().take(count) { rec.layout_width = width; }
+}
+
+fn record_entry(rec: Recorded) -> bool {
     let mut r = ring();
     r.lines.push_back(rec.clone());
     while r.lines.len() > RING_CAP {
@@ -82,6 +107,8 @@ pub fn hold() {
         r.held = Some(Vec::new());
     }
 }
+
+pub(crate) fn is_held() -> bool { ring().held.is_some() }
 
 /// Stop holding; returns the lines to write to the real scrollback now.
 pub fn release() -> Vec<Recorded> {
@@ -193,18 +220,19 @@ pub fn split(area: Rect) -> (Rect, Rect) {
 
 /// Wrap `text` to `width` display columns (CJK counts two).
 pub fn wrap(text: &str, width: usize) -> Vec<String> {
-    use unicode_width::UnicodeWidthChar;
+    use unicode_segmentation::UnicodeSegmentation;
+    use unicode_width::UnicodeWidthStr;
     let width = width.max(1);
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut w = 0;
-    for c in text.chars() {
-        let cw = UnicodeWidthChar::width(c).unwrap_or(0);
+    for glyph in text.graphemes(true) {
+        let cw = glyph.width();
         if w + cw > width && !cur.is_empty() {
             out.push(std::mem::take(&mut cur));
             w = 0;
         }
-        cur.push(c);
+        cur.push_str(glyph);
         w += cw;
     }
     out.push(cur);
@@ -300,37 +328,10 @@ pub fn draw_conversation(buf: &mut Buffer, area: Rect) {
     }
     let mut rows: Vec<Line> = Vec::new();
     for rec in recent(height * 4) {
-        let text: String = rec.spans.iter().map(|(t, _)| t.as_str()).collect();
-        if text.is_empty() {
-            rows.push(Line::from(""));
-            continue;
+        for line in rec.lines(width) {
+            rows.extend(crate::render::layout::wrap_line(&line, width, rec.bg.unwrap_or_default())
+                .into_iter().map(|row| Line::from(row.into_iter().map(|(span, _)| span).collect::<Vec<_>>())));
         }
-        // Keep each span's style; wrap by re-splitting per span.
-        let mut cur: Vec<Span> = Vec::new();
-        let mut w = 0usize;
-        for (t, st) in &rec.spans {
-            let style = match rec.bg {
-                Some(bg) => bg.patch(*st),
-                None => *st,
-            };
-            let mut piece = String::new();
-            for c in t.chars() {
-                let cw = display_width(&c.to_string());
-                if w + cw > width {
-                    if !piece.is_empty() {
-                        cur.push(Span::styled(std::mem::take(&mut piece), style));
-                    }
-                    rows.push(Line::from(std::mem::take(&mut cur)));
-                    w = 0;
-                }
-                piece.push(c);
-                w += cw;
-            }
-            if !piece.is_empty() {
-                cur.push(Span::styled(piece, style));
-            }
-        }
-        rows.push(Line::from(cur));
     }
     let top = rows.len().saturating_sub(height);
     let shown = rows[top..].to_vec();
@@ -483,5 +484,6 @@ mod tests {
         assert!(r.width >= 40 && l.width >= 40);
         assert_eq!(wrap("abcdef", 4), ["abcd", "ef"]);
         assert_eq!(wrap("你好世界", 4), ["你好", "世界"]);
+        assert_eq!(wrap("a👩\u{200d}💻你", 3), ["a👩\u{200d}💻", "你"]);
     }
 }

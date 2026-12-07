@@ -61,6 +61,7 @@ fn agent_one_line(s: &str, max: usize) -> String {
 }
 
 pub mod export_html;
+pub(crate) mod layout;
 pub mod markdown;
 pub mod menu;
 pub mod notice;

@@ -22,10 +22,84 @@
 //! `\r\n` or even mid-event. The parser buffers until it has a complete line.
 
 use bytes::Bytes;
-use futures_util::Stream;
+use futures_util::{Stream, StreamExt};
 use std::fmt;
 use std::pin::Pin;
 use std::task::{Context, Poll};
+use std::time::Duration;
+
+const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+
+pub(crate) fn observed_bytes<S, E>(stream: S, label: crate::diagnostics::Label, parent: u64)
+    -> impl Stream<Item = Result<Bytes, E>> + Unpin
+where S: Stream<Item = Result<Bytes, E>> {
+    Box::pin(futures_util::stream::unfold(
+        (Box::pin(stream), crate::diagnostics::Body::new(label, parent)),
+        |(mut stream, mut metrics)| async move {
+            match stream.next().await {
+                Some(result) => {
+                    match &result { Ok(bytes) => metrics.chunk(bytes.len()), Err(_) => metrics.finish(false) }
+                    Some((result, (stream, metrics)))
+                }
+                None => { metrics.finish(true); None }
+            }
+        },
+    ))
+}
+/// Usage may follow the finish marker, but heartbeats must not keep a
+/// completed reply alive indefinitely while waiting for that final frame.
+pub(crate) const FINISH_GRACE: Duration = Duration::from_secs(2);
+
+/// Idle time between raw body chunks, including SSE heartbeat comments.
+/// Zero disables the timer; malformed values retain the safe default.
+pub(crate) fn stream_idle_timeout() -> Option<Duration> {
+    parse_idle_timeout(
+        std::env::var("NANOPI_STREAM_IDLE_TIMEOUT_SECS")
+            .ok()
+            .as_deref(),
+    )
+}
+
+fn parse_idle_timeout(value: Option<&str>) -> Option<Duration> {
+    match value.and_then(|s| s.trim().parse::<u32>().ok()) {
+        Some(0) => None,
+        Some(secs) => Some(Duration::from_secs(secs.into())),
+        None => Some(DEFAULT_IDLE_TIMEOUT),
+    }
+}
+
+/// Apply this to provider byte streams rather than complete SSE events:
+/// partial lines and heartbeats must also reset the idle deadline. The
+/// timer runs only while the consumer is waiting for network data, so UI
+/// backpressure does not count against the server.
+pub(crate) fn with_idle_timeout<S, E>(
+    stream: S,
+    idle: Option<Duration>,
+) -> impl Stream<Item = Result<Bytes, String>> + Unpin
+where
+    S: Stream<Item = Result<Bytes, E>>,
+    E: fmt::Display,
+{
+    Box::pin(futures_util::stream::unfold(
+        (Box::pin(stream), false),
+        move |(mut stream, ended)| async move {
+            if ended {
+                return None;
+            }
+            let next = match idle {
+                Some(timeout) => match tokio::time::timeout(timeout, stream.next()).await {
+                    Ok(next) => next,
+                    Err(_) => return Some((Err(format!(
+                        "stream idle timeout: no response data for {}s (NANOPI_STREAM_IDLE_TIMEOUT_SECS)",
+                        timeout.as_secs_f64(),
+                    )), (stream, true))),
+                },
+                None => stream.next().await,
+            };
+            next.map(|result| (result.map_err(|e| e.to_string()), (stream, false)))
+        },
+    ))
+}
 
 /// One SSE event after parsing.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -265,6 +339,77 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_timeout_configuration_is_bounded_and_optional() {
+        assert_eq!(parse_idle_timeout(None), Some(Duration::from_secs(120)));
+        assert_eq!(
+            parse_idle_timeout(Some(" 9 ")),
+            Some(Duration::from_secs(9))
+        );
+        assert_eq!(parse_idle_timeout(Some("0")), None);
+        for invalid in ["bad", "-1", "18446744073709551615"] {
+            assert_eq!(
+                parse_idle_timeout(Some(invalid)),
+                Some(DEFAULT_IDLE_TIMEOUT)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn silent_stream_times_out_even_with_an_unterminated_event() {
+        let source =
+            futures_util::stream::iter([Ok::<_, String>(Bytes::from_static(b"data: partial"))])
+                .chain(futures_util::stream::pending());
+        let mut sse = SseStream::new(with_idle_timeout(source, Some(Duration::from_millis(30))));
+        let event = tokio::time::timeout(Duration::from_secs(2), sse.next())
+            .await
+            .unwrap();
+        assert!(event
+            .unwrap()
+            .unwrap_err()
+            .to_string()
+            .contains("stream idle timeout"));
+    }
+
+    #[tokio::test]
+    async fn heartbeat_chunks_keep_a_long_response_alive() {
+        let source = futures_util::stream::unfold(0, |i| async move {
+            if i == 16 {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let bytes = if i == 15 {
+                b"data: answer\n\n".as_slice()
+            } else {
+                b": ping\n\n".as_slice()
+            };
+            Some((Ok::<_, String>(Bytes::from_static(bytes)), i + 1))
+        });
+        let mut sse = SseStream::new(with_idle_timeout(source, Some(Duration::from_millis(200))));
+        let before = tokio::time::Instant::now();
+        let event = sse.next().await.unwrap().unwrap();
+        assert_eq!(event.data, "answer");
+        assert!(
+            before.elapsed() > Duration::from_millis(200),
+            "the budget is idle time, not total duration"
+        );
+        assert!(sse.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn disabling_idle_timeout_keeps_the_source_pending() {
+        let mut bytes = with_idle_timeout(
+            futures_util::stream::pending::<Result<Bytes, String>>(),
+            None,
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), bytes.next())
+                .await
+                .is_err()
+        );
+    }
+
     use bytes::Bytes;
     use futures_util::{stream, StreamExt};
 

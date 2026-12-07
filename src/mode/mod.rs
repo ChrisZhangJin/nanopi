@@ -7,5 +7,6 @@ pub mod compact_bar;
 pub mod brief_watch;
 pub mod exit_signal;
 mod inline_image;
+mod markdown_preview;
 pub mod print;
 pub mod tui;

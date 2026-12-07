@@ -316,7 +316,7 @@ impl StdoutRenderer {
                 chars_after,
                 usage,
             } => {
-                let via = if *used_llm { "summary" } else { "truncation" };
+                let via = if *used_llm { "model summary" } else { "local brief" };
                 let tokens_before = chars_before / 4;
                 let tokens_after = chars_after / 4;
                 let savings_pct = if *chars_before > 0 {

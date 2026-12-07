@@ -2,11 +2,42 @@
 //! so two builds of the same version can be told apart:
 //! `nanopi 0.17.2 (49ab2ec-dirty, built 2026-11-28)`.
 
+use std::hash::Hasher;
 use std::process::Command;
 
 /// What a source change means here: uncommitted edits to these make the
 /// build `-dirty`. Edits to anything else (notes, local files) do not.
 const SOURCE: [&str; 6] = ["src", "assets", "Cargo.toml", "Cargo.lock", "VERSION", "build.rs"];
+
+fn hash_path(root: &std::path::Path, path: &std::path::Path, hash: &mut impl Hasher) {
+    let Ok(meta) = std::fs::symlink_metadata(path) else { return; };
+    if meta.file_type().is_symlink() { return; }
+    if meta.is_file() {
+        if let Ok(bytes) = std::fs::read(path) {
+            if let Ok(relative) = path.strip_prefix(root) { hash.write(relative.to_string_lossy().as_bytes()); }
+            hash.write(&bytes);
+        }
+    } else if meta.is_dir() {
+        let Ok(entries) = std::fs::read_dir(path) else { return; };
+        let mut paths: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+        paths.sort();
+        for child in paths { hash_path(root, &child, hash); }
+    }
+}
+
+fn source_fingerprint(dir: &str) -> String {
+    struct Fnv(u64);
+    impl Hasher for Fnv {
+        fn finish(&self) -> u64 { self.0 }
+        fn write(&mut self, bytes: &[u8]) {
+            for &byte in bytes { self.0 ^= u64::from(byte); self.0 = self.0.wrapping_mul(0x100000001b3); }
+        }
+    }
+    let root = std::path::Path::new(dir);
+    let mut hash = Fnv(0xcbf29ce484222325);
+    for source in SOURCE { hash_path(root, &root.join(source), &mut hash); }
+    format!("{:016x}", hash.finish())
+}
 
 fn git(dir: &str, args: &[&str]) -> Option<String> {
     let out = Command::new("git")
@@ -54,6 +85,7 @@ fn main() {
         if dirty { "-dirty" } else { "" }
     );
     println!("cargo:rustc-env=NANOPI_BUILD_DATE={}", civil_date(secs));
+    println!("cargo:rustc-env=NANOPI_SOURCE_FINGERPRINT={}", source_fingerprint(&dir));
     // Rerun when the source or the checked-out commit changes.
     for path in SOURCE {
         println!("cargo:rerun-if-changed={path}");

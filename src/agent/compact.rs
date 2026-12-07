@@ -1,14 +1,6 @@
-//! Context compaction — condense old messages into a summary so long
-//! conversations stay under the model's context window.
-//!
-//! Trigger: `Context::estimate_chars() > MAX_CONTEXT_CHARS`.
-//! Strategy: keep the last N messages verbatim, summarize everything
-//! before that via a one-shot LLM call, replace the summarized range
-//! with a single "[Prior conversation summary]" user message.
-//!
-//! Fallback: if the LLM call fails or returns empty, replace the range
-//! with a plain "[N earlier messages truncated]" placeholder. The
-//! conversation continues; nothing errors up.
+//! Deterministic, local conversation compaction inspired by pi-vcc.
+//! Preserve a structured brief and recent transcript, keep a verbatim tail,
+//! and leave the complete JSONL history searchable with session_recall.
 
 use tokio::sync::mpsc;
 
@@ -145,7 +137,7 @@ pub struct CompactionResult {
     pub summary: String,
     /// How many messages the summary replaced.
     pub replaced_count: usize,
-    /// True if the LLM was used; false if we fell back to a placeholder.
+    /// True for a model-generated summary; false for a deterministic local brief.
     pub used_llm: bool,
     /// Context size (in chars) before compaction.
     pub chars_before: usize,
@@ -200,6 +192,265 @@ fn message_tokens(m: &ContextMessage) -> usize {
 /// (`compaction.ts:308-321`).
 fn is_valid_cut_point(m: &ContextMessage) -> bool {
     !matches!(m, ContextMessage::Tool { .. })
+}
+
+const BRIEF_USER_MESSAGES: usize = 15;
+const BRIEF_FILES_PER_KIND: usize = 12;
+const BRIEF_TRANSCRIPT_LINES: usize = 40;
+
+#[derive(Default)]
+struct Brief {
+    written: Vec<String>,
+    read: Vec<String>,
+    user: Vec<String>,
+    transcript: Vec<String>,
+    earlier: Vec<String>,
+}
+
+fn add_recent(items: &mut Vec<String>, value: String, keep: usize) {
+    if value.is_empty() {
+        return;
+    }
+    if let Some(i) = items.iter().position(|item| *item == value) {
+        items.remove(i);
+    }
+    items.push(value);
+    if items.len() > keep {
+        items.drain(..items.len() - keep);
+    }
+}
+
+fn clip_chars(text: &str, max: usize) -> String {
+    let mut chars = text.chars();
+    let clipped: String = chars.by_ref().take(max).collect();
+    if chars.next().is_some() {
+        format!("{clipped}…")
+    } else {
+        clipped
+    }
+}
+
+fn one_line(text: &str, max: usize) -> String {
+    let mut out = String::new();
+    let mut count = 0;
+    let mut space = false;
+    for c in text.chars() {
+        if c.is_whitespace() {
+            space = !out.is_empty();
+            continue;
+        }
+        if c.is_control() {
+            continue;
+        }
+        if space {
+            if count >= max {
+                out.push('…');
+                break;
+            }
+            out.push(' ');
+            count += 1;
+            space = false;
+        }
+        if count >= max {
+            out.push('…');
+            break;
+        }
+        out.push(c);
+        count += 1;
+    }
+    out
+}
+
+fn section_items(summary: &str, title: &str) -> Vec<String> {
+    let heading = format!("[{title}]");
+    let mut lines = summary.lines();
+    if !lines.any(|line| line.trim() == heading) {
+        return Vec::new();
+    }
+    let mut items = Vec::new();
+    for line in lines {
+        if line.starts_with('[') && line.ends_with(']') {
+            break;
+        }
+        if let Some(item) = line.strip_prefix("- ") {
+            items.push(item.to_string());
+        } else if !line.trim().is_empty() {
+            items.push(line.trim().to_string());
+        }
+    }
+    items
+}
+
+fn context_text(blocks: &[ContentBlock]) -> String {
+    blocks
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            ContentBlock::Image { .. } => None,
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn message_path(value: &serde_json::Value) -> Option<&str> {
+    ["path", "file_path", "file"]
+        .iter()
+        .find_map(|key| value.get(*key).and_then(serde_json::Value::as_str))
+}
+
+fn collect_brief(messages: &[ContextMessage], previous: Option<&str>) -> String {
+    let mut brief = Brief::default();
+    if let Some(previous) = previous {
+        for item in section_items(previous, "User Messages") {
+            add_recent(&mut brief.user, one_line(&item, 240), BRIEF_USER_MESSAGES);
+        }
+        for item in section_items(previous, "Recent Transcript") {
+            add_recent(
+                &mut brief.transcript,
+                one_line(&item, 260),
+                BRIEF_TRANSCRIPT_LINES,
+            );
+        }
+        brief.earlier = section_items(previous, "Earlier Summary");
+        if !previous.contains("[Session Recall]") {
+            brief.earlier = vec![one_line(previous, 3000)];
+        }
+        for item in section_items(previous, "Files And Changes") {
+            if let Some(items) = item.strip_prefix("Written: ") {
+                for path in items.split(", ") {
+                    add_recent(
+                        &mut brief.written,
+                        clip_chars(path, 160),
+                        BRIEF_FILES_PER_KIND,
+                    );
+                }
+            } else if let Some(items) = item.strip_prefix("Read: ") {
+                for path in items.split(", ") {
+                    add_recent(&mut brief.read, clip_chars(path, 160), BRIEF_FILES_PER_KIND);
+                }
+            }
+        }
+    }
+
+    for message in messages {
+        match message {
+            ContextMessage::User { content } => {
+                let text = one_line(&context_text(content), 240);
+                if !text.is_empty() {
+                    add_recent(&mut brief.user, text.clone(), BRIEF_USER_MESSAGES);
+                    add_recent(
+                        &mut brief.transcript,
+                        format!("[user] {text}"),
+                        BRIEF_TRANSCRIPT_LINES,
+                    );
+                }
+            }
+            ContextMessage::Assistant { content } => {
+                for block in content {
+                    match block {
+                        AssistantBlock::Text { text } if !text.trim().is_empty() => {
+                            add_recent(
+                                &mut brief.transcript,
+                                format!("[assistant] {}", one_line(text, 240)),
+                                BRIEF_TRANSCRIPT_LINES,
+                            );
+                        }
+                        AssistantBlock::ToolCall { call } => {
+                            let args = &call.arguments;
+                            let name = call.name.to_ascii_lowercase();
+                            if let Some(path) = message_path(args) {
+                                match name.as_str() {
+                                    "edit" | "write" | "apply_patch" => add_recent(
+                                        &mut brief.written,
+                                        clip_chars(path, 160),
+                                        BRIEF_FILES_PER_KIND,
+                                    ),
+                                    "read" => add_recent(
+                                        &mut brief.read,
+                                        clip_chars(path, 160),
+                                        BRIEF_FILES_PER_KIND,
+                                    ),
+                                    _ => {}
+                                }
+                            }
+                            let detail = if name == "bash" {
+                                args.get("command")
+                                    .and_then(serde_json::Value::as_str)
+                                    .map(|s| one_line(s, 220))
+                            } else {
+                                message_path(args).map(str::to_string)
+                            }
+                            .unwrap_or_else(|| one_line(&args.to_string(), 180));
+                            add_recent(
+                                &mut brief.transcript,
+                                format!("[{name}] {detail}"),
+                                BRIEF_TRANSCRIPT_LINES,
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            ContextMessage::Tool {
+                content, is_error, ..
+            } => {
+                let tag = if *is_error {
+                    "tool error"
+                } else {
+                    "tool result"
+                };
+                add_recent(
+                    &mut brief.transcript,
+                    format!("[{tag}] {}", one_line(content, 180)),
+                    BRIEF_TRANSCRIPT_LINES,
+                );
+            }
+        }
+    }
+
+    let mut out = String::new();
+    if !brief.earlier.is_empty() {
+        out.push_str("[Earlier Summary]\n- ");
+        out.push_str(&one_line(&brief.earlier.join(" "), 3000));
+        out.push_str("\n\n");
+    }
+    if !brief.written.is_empty() || !brief.read.is_empty() {
+        out.push_str("[Files And Changes]\n");
+        if !brief.written.is_empty() {
+            out.push_str(&format!("- Written: {}\n", brief.written.join(", ")));
+        }
+        if !brief.read.is_empty() {
+            out.push_str(&format!("- Read: {}\n", brief.read.join(", ")));
+        }
+        out.push('\n');
+    }
+    if !brief.user.is_empty() {
+        out.push_str("[User Messages]\n");
+        for item in &brief.user {
+            out.push_str(&format!("- {item}\n"));
+        }
+        out.push('\n');
+    }
+    if !brief.transcript.is_empty() {
+        out.push_str("[Recent Transcript]\n");
+        for item in &brief.transcript {
+            out.push_str(&format!("- {item}\n"));
+        }
+        out.push('\n');
+    }
+    out.push_str("[Session Recall]\n");
+    out.push_str("- The complete earlier transcript remains in this session file. Use session_recall(query) to search it; use session_recall(entry, offset) to read a referenced entry in pages before repeating work.");
+    out
+}
+
+fn extract_prior_summary(messages: &[ContextMessage]) -> Option<String> {
+    let ContextMessage::User { content } = messages.first()? else {
+        return None;
+    };
+    let ContentBlock::Text { text } = content.first()? else {
+        return None;
+    };
+    text.strip_prefix(PRIOR_SUMMARY_PREFIX).map(str::to_string)
 }
 
 /// Find the boundary index where compaction should split messages.
@@ -260,7 +511,7 @@ pub fn find_compact_boundary(
 
     // Refuse to compact if the cut leaves nothing in the head (or only
     // metadata) — the caller has nothing to summarize.
-    if cut == 0 {
+    if cut == 0 || (cut == 1 && extract_prior_summary(messages).is_some()) {
         return None;
     }
     Some(cut)
@@ -332,61 +583,24 @@ pub async fn summarize_via_provider(
     }
 }
 
-/// Marker prefix that identifies a compaction-generated summary
-/// message inserted at the head of the context. `compact()` uses this
-/// to detect a prior summary on second and later passes and feed it
-/// into the UPDATE prompt for incremental compaction.
+/// Persisted marker shared with session replay. Retained for compatibility
+/// with sessions written by earlier versions that generated model summaries.
 pub(crate) const PRIOR_SUMMARY_PREFIX: &str = "[Prior conversation summary]\n\n";
 
-/// If the first context message is a compaction-inserted summary,
-/// return its body (without the marker prefix). Returns None otherwise.
-fn extract_prior_summary(messages: &[ContextMessage]) -> Option<String> {
-    let ContextMessage::User { content, .. } = messages.first()? else {
-        return None;
-    };
-    let ContentBlock::Text { text } = content.first()? else {
-        return None;
-    };
-    text.strip_prefix(PRIOR_SUMMARY_PREFIX).map(str::to_string)
-}
-
-/// Compact `ctx` in place: summarize the head, keep the tail.
+/// Compact `ctx` in place: extract a local brief from the head, keep the tail.
 /// Returns `Some(CompactionResult)` if anything was compacted, `None`
 /// if no boundary was found (in which case ctx is unchanged).
 ///
-/// On the first pass, the whole head range is summarized fresh. On
-/// subsequent passes, the prior "[Prior conversation summary]" message
-/// is detected and passed as `previous_summary` so the LLM MERGES the
-/// new range into the existing summary rather than starting over.
-/// Matches PI's `runSessionCompaction` update path.
-pub async fn compact(ctx: &mut Context, provider: &dyn Provider) -> Option<CompactionResult> {
+/// The provider parameter is retained for callers of the existing API, but
+/// is never used: a slow or unavailable model cannot delay compaction.
+pub async fn compact(ctx: &mut Context, _provider: &dyn Provider) -> Option<CompactionResult> {
     let chars_before = ctx.estimate_chars();
     let cut = find_compact_boundary(&ctx.messages, KEEP_RECENT_TOKENS)?;
 
-    // Detect a prior summary at position 0 so we can drive incremental
-    // merge. If present, the messages being summarized are 1..cut
-    // (skipping the summary itself); the prior text is fed as context
-    // rather than re-summarized.
     let prior = extract_prior_summary(&ctx.messages);
-    let (summarize_start, replaced_count) = if prior.is_some() {
-        (1usize, cut)
-    } else {
-        (0usize, cut)
-    };
-    let transcript = ctx.flatten_range(summarize_start, cut);
-
-    let (summary, used_llm, usage) =
-        match summarize_via_provider(provider, &transcript, prior.as_deref()).await {
-            Some((s, u)) => (s, true, Some(u)),
-            None => (
-                format!(
-                    "[{} earlier messages truncated to save tokens]",
-                    replaced_count
-                ),
-                false,
-                None,
-            ),
-        };
+    let start = usize::from(prior.is_some());
+    let replaced_count = cut;
+    let summary = collect_brief(&ctx.messages[start..cut], prior.as_deref());
 
     crate::agent::compact_progress::rebuilding();
     let kept: Vec<ContextMessage> = ctx.messages.drain(cut..).collect();
@@ -403,10 +617,10 @@ pub async fn compact(ctx: &mut Context, provider: &dyn Provider) -> Option<Compa
     Some(CompactionResult {
         summary,
         replaced_count,
-        used_llm,
+        used_llm: false,
         chars_before,
         chars_after,
-        usage,
+        usage: None,
     })
 }
 
@@ -414,7 +628,7 @@ pub async fn compact(ctx: &mut Context, provider: &dyn Provider) -> Option<Compa
 mod tests {
     use super::*;
     use crate::agent::context::{AssistantBlock, ToolCallBlock};
-    use crate::event::{FinishReason, Usage};
+    use crate::event::Usage;
 
     fn user(text: &str) -> ContextMessage {
         ContextMessage::User {
@@ -555,9 +769,8 @@ mod tests {
         // Tail budget 500 tokens ≈ 2-3 tool_results. No User exists in
         // the tail — the OLD boundary logic would return None. The NEW
         // logic must find an Assistant cut point.
-        let cut = find_compact_boundary(&msgs, 500).expect(
-            "tool-heavy tail should still admit a boundary — this is the /compact bug",
-        );
+        let cut = find_compact_boundary(&msgs, 500)
+            .expect("tool-heavy tail should still admit a boundary — this is the /compact bug");
         assert!(cut > 0);
         assert!(cut < msgs.len());
         assert!(
@@ -567,8 +780,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn compact_replaces_with_summary_and_preserves_tail() {
-        // Use a fake provider that always returns "SUMMARY".
+    async fn compact_truncates_locally_without_calling_provider_and_preserves_tail() {
+        // A request would fail this test immediately, even with a provider
+        // that would otherwise hang forever or require network access.
         struct Fake;
         #[async_trait::async_trait]
         impl Provider for Fake {
@@ -578,21 +792,9 @@ mod tests {
             async fn stream_turn(
                 &self,
                 _ctx: &Context,
-                tx: mpsc::Sender<AgentEvent>,
+                _tx: mpsc::Sender<AgentEvent>,
             ) -> Result<Usage, String> {
-                let _ = tx
-                    .send(AgentEvent::TextDelta {
-                        content_index: 0,
-                        text: "SUMMARY".into(),
-                    })
-                    .await;
-                let _ = tx
-                    .send(AgentEvent::Done {
-                        finish_reason: FinishReason::Stop,
-                        usage: Usage::default(),
-                    })
-                    .await;
-                Ok(Usage::default())
+                panic!("local compaction must never call the provider");
             }
         }
         // Each message ~10k tokens (40k chars) so a handful of them
@@ -608,18 +810,17 @@ mod tests {
         // tokens (roughly the last 2-3 messages).
         let res = compact(&mut ctx, &Fake).await;
         let res = res.expect("compaction should occur");
-        assert!(res.used_llm);
-        assert!(
-            res.usage.is_some(),
-            "used_llm=true should carry the summarization call's billed usage"
-        );
-        assert_eq!(res.summary, "SUMMARY");
+        assert!(!res.used_llm);
+        assert!(res.usage.is_none(), "local truncation has no billed usage");
+        assert!(res.summary.contains("[User Messages]"));
+        assert!(res.summary.contains("u1-"));
+        assert!(res.summary.contains("session_recall"));
         // First message is the summary user.
         match &ctx.messages[0] {
             ContextMessage::User { content } => match &content[0] {
                 ContentBlock::Text { text } => {
                     assert!(text.contains("[Prior conversation summary]"));
-                    assert!(text.contains("SUMMARY"));
+                    assert!(text.contains("[User Messages]"));
                 }
                 _ => panic!("expected text"),
             },
@@ -638,7 +839,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn compact_falls_back_to_placeholder_on_provider_error() {
+    async fn compact_works_with_an_unavailable_provider() {
         struct Broken;
         #[async_trait::async_trait]
         impl Provider for Broken {
@@ -667,6 +868,93 @@ mod tests {
             res.usage.is_none(),
             "placeholder fallback made no LLM call, so there's nothing to bill"
         );
-        assert!(res.summary.contains("earlier messages truncated"));
+        assert!(res.summary.contains("[Recent Transcript]"));
+    }
+
+    #[tokio::test]
+    async fn repeated_local_compaction_keeps_system_tools_and_complete_tool_pairs() {
+        struct NoRequests;
+        #[async_trait::async_trait]
+        impl Provider for NoRequests {
+            fn id(&self) -> &'static str {
+                "no-requests"
+            }
+            async fn stream_turn(
+                &self,
+                _: &Context,
+                _: mpsc::Sender<AgentEvent>,
+            ) -> Result<Usage, String> {
+                panic!("compaction must not request a model summary");
+            }
+        }
+        let mut ctx = Context {
+            system: Some("project instructions".into()),
+            tools: vec![crate::agent::context::ToolSpec {
+                name: "bash".into(),
+                description: "run".into(),
+                parameters: serde_json::json!({"type":"object"}),
+            }],
+            ..Default::default()
+        };
+        ctx.push_user_text("old task");
+        for pass in 0..2 {
+            for i in 0..12 {
+                let id = format!("p{pass}-t{i}");
+                ctx.messages.push(assistant_tool_call(&id, "bash"));
+                ctx.messages.push(tool_result(&id, &"中".repeat(8_000)));
+            }
+            let result = compact(&mut ctx, &NoRequests).await.unwrap();
+            assert!(result.chars_after < result.chars_before);
+            assert_eq!(ctx.system.as_deref(), Some("project instructions"));
+            assert_eq!(ctx.tools[0].name, "bash");
+            for (i, m) in ctx.messages.iter().enumerate() {
+                if let ContextMessage::Tool { tool_call_id, .. } = m {
+                    assert!(ctx.messages[..i].iter().any(|m| matches!(m,
+                        ContextMessage::Assistant { content } if content.iter().any(|b| matches!(b,
+                            AssistantBlock::ToolCall { call } if &call.id == tool_call_id)))));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn vcc_brief_extracts_user_requests_files_and_recent_tools_then_merges() {
+        let old = vec![
+            user("Please keep the launch checklist"),
+            assistant_tool_call("read-1", "read"),
+            tool_result("read-1", "contents"),
+        ];
+        let mut old = old;
+        if let ContextMessage::Assistant { content } = &mut old[1] {
+            if let AssistantBlock::ToolCall { call } = &mut content[0] {
+                call.arguments = serde_json::json!({"path":"src/checklist.rs"});
+            }
+        }
+        let previous = collect_brief(&old, None);
+        let new = vec![
+            ContextMessage::Assistant {
+                content: vec![AssistantBlock::ToolCall {
+                    call: ToolCallBlock {
+                        id: "edit-1".into(),
+                        name: "edit".into(),
+                        arguments: serde_json::json!({"path":"src/launch.rs"}),
+                    },
+                }],
+            },
+            user("Also update the retry behavior"),
+        ];
+        let merged = collect_brief(&new, Some(&previous));
+        assert!(
+            merged.contains("Please keep the launch checklist"),
+            "{merged}"
+        );
+        assert!(
+            merged.contains("Also update the retry behavior"),
+            "{merged}"
+        );
+        assert!(merged.contains("Read: src/checklist.rs"), "{merged}");
+        assert!(merged.contains("Written: src/launch.rs"), "{merged}");
+        assert!(merged.contains("[read]"), "{merged}");
+        assert!(merged.contains("session_recall(query)"), "{merged}");
     }
 }

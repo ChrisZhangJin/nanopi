@@ -5,6 +5,7 @@
 pub mod command;
 pub mod config;
 pub mod event;
+pub mod diagnostics;
 pub mod keys;
 pub mod mcp;
 pub mod memory;
@@ -350,4 +351,9 @@ mod test_lock_tests {
 /// stamped by `build.rs`. `49ab2ec, built 2026-11-28`.
 pub fn build_id() -> &'static str {
     concat!(env!("NANOPI_COMMIT"), ", built ", env!("NANOPI_BUILD_DATE"))
+}
+
+/// Content fingerprint of the compiled source tree, including dirty files.
+pub fn source_fingerprint() -> &'static str {
+    env!("NANOPI_SOURCE_FINGERPRINT")
 }

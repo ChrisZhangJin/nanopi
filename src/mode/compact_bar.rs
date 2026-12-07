@@ -212,8 +212,12 @@ pub fn draw(buf: &mut Buffer, area: Rect, p: &Progress, now: Instant, queued: &s
             row2.push(Span::styled("○ rebuild", Style::default().fg(DIM)));
         }
         Phase::Rebuilding | Phase::Done => {
-            row2.push(Span::styled("✓ summary", ok));
-            dots(&mut row2, true);
+            if p.streamed > 0 || p.used_llm {
+                row2.push(Span::styled("✓ summary", ok));
+                dots(&mut row2, true);
+            } else {
+                row2.push(Span::styled("✓ local brief", ok));
+            }
             row2.push(sep());
             if done {
                 row2.push(Span::styled("✓ saved", ok));
@@ -236,7 +240,7 @@ pub fn draw(buf: &mut Buffer, area: Rect, p: &Progress, now: Instant, queued: &s
             } else {
                 0
             };
-            let via = if p.used_llm { "" } else { " · truncated (no summary)" };
+            let via = if p.used_llm { "" } else { " · local brief" };
             vec![
                 Span::styled(format!("~{} → {} tokens ", tokens(p.chars_before), tokens(after)), Style::default().fg(Color::White)),
                 Span::styled(format!("(−{saved}%)"), Style::default().fg(GREEN).add_modifier(Modifier::BOLD)),

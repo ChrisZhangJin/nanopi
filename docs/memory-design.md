@@ -164,9 +164,13 @@ The store is shared; what reaches a model endpoint is not.
 
 ## Scheduling (Q13, Q17, Q26)
 
-- The first interactive start (and the first start of the new version
-  for existing users) asks: enable / not now / never. Not asked again
-  after "never".
+- Automatic Dream is experimental and off by default. Set
+  `[experimental] nightly_dream = true` in the selected user profile's
+  config.toml to opt in. Project configuration cannot enable it. Manual
+  `/dream` remains available without this flag.
+- After opt-in, the first eligible interactive start asks: enable / not
+  now / never. Not asked again after "never". With the flag off, startup
+  neither probes a scheduler nor asks for a decision.
 - Linux: prefer a persistent systemd user timer (requires an available user
   manager and pre-enabled lingering), otherwise use a tagged job in the
   current user's crontab if a running daemon is detected and the table is
@@ -176,6 +180,10 @@ The store is shared; what reaches a model endpoint is not.
 - The scheduled Dream uses the model and endpoint chosen at setup, shown
   to the user. If that changes or credentials fail, it records why and
   pauses — it never falls back to another endpoint.
+- Each worker checks the flag in its pinned profile before calling a model.
+  Turning it off or removing the flag pauses an installed schedule on its
+  next firing. Use `/dream schedule pause` or `remove` to disarm it immediately;
+  existing memories remain intact. Status and removal work while disabled.
 - Where neither backend is available: warn once, show the reason in status, keep manual
   `/dream`; no silent fallback to an in-TUI loop.
 - Status shows last result, next run time and backlog; pause and remove

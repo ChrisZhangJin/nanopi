@@ -23,6 +23,39 @@ fn unscheduled_status_is_local_and_worker_refuses() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("not installed"));
 }
 
+#[test]
+fn nightly_dream_enable_requires_profile_opt_in_not_project_configuration() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    std::fs::create_dir(project.path().join(".nanopi")).unwrap();
+    std::fs::write(
+        project.path().join(".nanopi/config.toml"),
+        "[experimental]\nnightly_dream = true\n",
+    )
+    .unwrap();
+    for configuration in [
+        "",
+        "[experimental]\nnightly_dream = false\n",
+        "[experimental]\nnightly_dream = 'invalid'\n",
+    ] {
+        std::fs::write(home.path().join("config.toml"), configuration).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_nanopi"))
+            .env("NANOPI_HOME", home.path())
+            .env_remove("NANOPI_PROFILE")
+            .current_dir(project.path())
+            .args(["--profile", "default", "--dream-schedule", "enable"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("nightly_dream = true"),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!home.path().join("memory/schedule.json").exists());
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn schedule_lifecycle_and_endpoint_change() {
@@ -47,7 +80,7 @@ fn schedule_lifecycle_and_endpoint_change() {
     }
     let config = p.join("config.toml");
     let write_config = |port| {
-        fs::write(&config, format!("model = 'mock-model'\napi_key = 'dummy-key'\nbase_url = 'http://127.0.0.1:{port}'\n")).unwrap();
+        fs::write(&config, format!("model = 'mock-model'\napi_key = 'dummy-key'\nbase_url = 'http://127.0.0.1:{port}'\n[experimental]\nnightly_dream = true\n")).unwrap();
     };
     write_config(9);
     let run = |args: &[&str]| {
@@ -85,6 +118,56 @@ fn schedule_lifecycle_and_endpoint_change() {
     assert!(text.contains("OnCalendar=*-*-* 03:17:00") && text.contains("Persistent=true"));
     assert!(ok(&["status"]).contains("tomorrow 03:00"));
     assert!(ok(&["run"]).contains("0 model call(s)"));
+    // Turning the flag off also stops an old scheduled worker before it
+    // contacts a provider; status/pause/remove must remain available.
+    let enabled_config = fs::read_to_string(&config).unwrap();
+    fs::write(
+        &config,
+        enabled_config.replace("nightly_dream = true", "nightly_dream = false"),
+    )
+    .unwrap();
+    assert!(ok(&["status"]).contains("experimental feature disabled"));
+    let disabled_run = run(&["run"]);
+    assert!(!disabled_run.status.success());
+    assert!(String::from_utf8_lossy(&disabled_run.stderr).contains("nightly_dream = true"));
+    let other_profile = p.join("profiles/other");
+    fs::create_dir_all(&other_profile).unwrap();
+    fs::write(
+        other_profile.join("config.toml"),
+        "[experimental]\nnightly_dream = true\n",
+    )
+    .unwrap();
+    let from_other_profile = |action: &str| {
+        Command::new(env!("CARGO_BIN_EXE_nanopi"))
+            .env("NANOPI_HOME", p)
+            .env("XDG_CONFIG_HOME", p.join("xdg"))
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .args(["--profile", "other", "--dream-schedule", action])
+            .output()
+            .unwrap()
+    };
+    let disabled_run = from_other_profile("run");
+    assert!(
+        !disabled_run.status.success(),
+        "another profile must not authorize the pinned worker"
+    );
+    assert!(String::from_utf8_lossy(&disabled_run.stderr).contains("nightly_dream = true"));
+    assert!(ok(&["status"]).contains("disabled"));
+    assert!(ok(&["pause"]).contains("paused"));
+    assert!(ok(&["remove"]).contains("removed"));
+    fs::write(&config, enabled_config).unwrap();
+    assert!(ok(&["enable", "03:17"]).contains("03:17"));
+    fs::write(
+        other_profile.join("config.toml"),
+        "[experimental]\nnightly_dream = false\n",
+    )
+    .unwrap();
+    let pinned_run = from_other_profile("run");
+    assert!(
+        pinned_run.status.success(),
+        "worker uses its pinned profile: {}",
+        String::from_utf8_lossy(&pinned_run.stderr)
+    );
     write_config(10);
     let out = run(&["run"]);
     assert!(!out.status.success());
@@ -177,7 +260,7 @@ fn falls_back_to_user_cron_without_changing_other_jobs() {
     fs::write(&table, original).unwrap();
     fs::write(
         home.join("config.toml"),
-        "model='mock'\napi_key='dummy'\nbase_url='http://127.0.0.1:9'\n",
+        "model='mock'\napi_key='dummy'\nbase_url='http://127.0.0.1:9'\n[experimental]\nnightly_dream = true\n",
     )
     .unwrap();
     let run = |args: &[&str]| {

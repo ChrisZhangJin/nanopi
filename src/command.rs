@@ -102,7 +102,7 @@ pub struct CommandLoadResult {
 /// Lives here rather than in `mode::tui` because registration happens
 /// inside `Agent::build_fresh`, which knows nothing about the TUI and
 /// also runs in print mode. `mode::tui` owns a test asserting this
-/// stays in sync with `slash_items()` — that guard is what makes a
+/// plus `FALLBACK_COMMAND_NAMES` stays in sync with `slash_items()` — that guard makes a
 /// hand-maintained list safe.
 pub const RESERVED_COMMAND_NAMES: &[&str] = &[
     "background",
@@ -137,6 +137,10 @@ pub const RESERVED_COMMAND_NAMES: &[&str] = &[
     "quit",
     "exit",
 ];
+
+/// Built-in conveniences replaced by a uniquely registered user plugin.
+/// The TUI keeps these available when no plugin owns the command.
+pub const FALLBACK_COMMAND_NAMES: &[&str] = &["preview"];
 
 const MAX_COMMAND_NAME_LENGTH: usize = 64;
 
@@ -298,6 +302,21 @@ mod tests {
         let r = resolve_commands(vec![cmd("a", "todo"), cmd("b", "deploy")]);
         assert_eq!(names(&r), vec!["todo", "deploy"]);
         assert!(r.diagnostics.is_empty(), "{:?}", r.diagnostics);
+    }
+
+    #[test]
+    fn a_user_preview_plugin_registers_instead_of_the_builtin_fallback() {
+        let r = resolve_commands(vec![cmd("user-markdown", "preview")]);
+        assert_eq!(names(&r), ["preview"]);
+        assert!(r.diagnostics.is_empty());
+    }
+
+    #[test]
+    fn conflicting_preview_plugins_are_both_refused() {
+        let r = resolve_commands(vec![cmd("alpha", "preview"), cmd("beta", "preview")]);
+        assert!(r.commands.is_empty());
+        assert_eq!(r.diagnostics.len(), 1);
+        assert_eq!(r.diagnostics[0].plugins, ["alpha", "beta"]);
     }
 
     /// The rule that differs from PI: two claimants means NEITHER wins.
