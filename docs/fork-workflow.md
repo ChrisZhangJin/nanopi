@@ -7,13 +7,14 @@ tracks the upstream repository and is kept free of fork commits.
 | Remote | Purpose |
 | --- | --- |
 | `upstream` | ChrisZhangJin/nanopi; source of upstream changes |
-| `origin` | Your personal GitHub fork; push feature branches here |
+| `origin` | [aerostone/nanopi](https://github.com/aerostone/nanopi); push feature branches here |
 
 The former `origin` has been renamed to `upstream`. Its existing fetch mirror
-is preserved. Add your own fork when its URL is known:
+is preserved. This checkout now has `origin` and `remote.pushDefault` configured
+for the fork. For a fresh checkout, configure them before pushing:
 
 ```sh
-git remote add origin https://github.com/YOUR_ACCOUNT/nanopi.git
+git remote add origin https://github.com/aerostone/nanopi.git
 git config --local remote.pushDefault origin
 git push -u origin fork/terminal-memory-controls
 ```
@@ -49,3 +50,9 @@ cargo build --locked --release --target x86_64-unknown-linux-gnu
 
 The GNU artifact needs a compatible glibc Linux host. `make pack` builds the
 static musl variant when the musl target and C compiler are installed.
+
+The README's historical ~4 MB figure is not a current unpacked-size guarantee.
+On 2026-12-07, the upstream v0.17.3 x86-64 musl release measured 6,370,888 bytes
+unpacked and 2,277,248 bytes UPX-packed. The fork's default GNU build measured
+7,175,288 bytes unpacked and 2,406,984 bytes packed with UPX 5.3.1
+(`--best --lzma`). See the [comparison and measurement scope](../.codestable/compound/2026-12-07-explore-binary-size.md).
