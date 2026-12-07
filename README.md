@@ -1266,7 +1266,7 @@ Host-side plugin state survives a reload, deliberately: the plugin's host-store 
 
 | Version | Status | Size | Notes |
 |---|---|---|---|
-| **v0.18.5** | current | SIZE_TBD | Background review pipeline (hidden read-only reviewer, `review_queue`, ratings.db v4) replaces `review_agent`; `[feedback] enabled` / `/feedback on\|off` switch; background parallel/chain dispatch in the TUI; transient provider errors retried and failed workers auto-continue; images kept for routed Claude models |
+| **v0.18.5** | current | 3.5 MB | Background review pipeline (hidden read-only reviewer, `review_queue`, ratings.db v4) replaces `review_agent`; `[feedback] enabled` / `/feedback on\|off` switch; background parallel/chain dispatch in the TUI; transient provider errors retried and failed workers auto-continue; images kept for routed Claude models |
 | v0.18.4 | released | 3.2 MB | Ratings evaluated per model (`/feedback models` summary, `/feedback recent` shows the model); agents strip phase labels (`▶ <command> · Ns`, `thinking · after …`, `replying`), wrapped long commands and last 3 completed tool calls |
 | v0.18.3 | released | 3.2 MB | `review_agent` checklist reviews (ratings.db v2); SystemOne decision integration with circuit breaker and fallback ladder; local decision history (ratings.db v3); standalone `tools/systemone-sync`; agent strip with redacted real commands and honest busy bar |
 | v0.18.2 | released | 2.6 MB | Auto worker routing through an optional Jev/Laya-compatible SystemOne decision service, or random assignment without one; legacy routing settings removed; interactive backup import with per-section skip/merge/overwrite, sessions and rollback snapshots |
