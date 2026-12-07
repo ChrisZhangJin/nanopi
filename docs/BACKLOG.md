@@ -201,3 +201,23 @@ into the doc comment, then wire it.
 API shows it returns a `thinking` content block. The assertion reads as
 deliberate, so it was left alone rather than flipped — but one of the two
 is wrong.
+
+---
+
+## Safer code-editing tools (`apply_patch`, version-checked `edit`)
+
+**Status**: planned, not implemented. Full design and acceptance
+checklist: [`docs/design/safe-code-editing.md`](design/safe-code-editing.md).
+
+**What it is**: keep `edit`/`write` unchanged; add optional
+file-version validation to `read`/`edit`; add a multi-file
+`apply_patch` that previews and validates exact context for every
+file before writing anything, stages, then commits with best-effort
+rollback and explicit reporting of residual failures (cross-file
+atomicity is not guaranteed).
+
+**Why deferred**: recorded as a tracked task only; no implementation
+scheduled yet.
+
+**Trigger to pick it up**: owner schedules it, or a lost-update /
+half-applied multi-file edit is reported.
