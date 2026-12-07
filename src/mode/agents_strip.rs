@@ -174,6 +174,8 @@ pub struct AgentInfo {
     pending_tool: Option<PendingTool>,
     /// What the newest live transcript entry says the run is doing.
     phase: Phase,
+    /// Provider-failure state for the current attempt (from the worker's event file).
+    provider: Option<ProviderState>,
     last_state_for_reread: AgentState,
     /// The attempt's working directory (its transcript `session` line);
     /// tool paths under it are shown relative.
@@ -202,6 +204,13 @@ fn clip_label(text: &str, width: usize) -> String {
 }
 
 impl AgentInfo {
+    fn attempt_events(&self, _now: Instant) -> Option<ProviderState> {
+        // `from_events` restarts at each attempt_start, so only the current
+        // attempt's failures can contribute.
+        let events = crate::agent::worker_events::tail(&self.dir, 200);
+        ProviderState::from_events(&events, crate::provider::health::now())
+    }
+
     fn new(entry: &AgentEntry, now: Instant) -> Self {
         let mut info = AgentInfo {
             id: entry.id.clone(),
@@ -232,6 +241,7 @@ impl AgentInfo {
             transcript_start: entry.transcript_start,
             pending_tool: None,
             phase: Phase::Starting,
+            provider: None,
             last_state_for_reread: entry.state,
             cwd: None,
             tool_calls: 0,
@@ -340,6 +350,8 @@ impl AgentInfo {
         self.recent = recent;
         self.pending_tool = match &phase { Phase::InFlight(tool) => Some(tool.clone()), _ => None };
         self.phase = phase;
+        // Events before the latest attempt_start are discarded by from_events.
+        self.provider = self.attempt_events(now);
         if let Some(pid) = self.pid {
             let path = crate::agent::steps::progress_path(&self.dir, pid);
             let mut state = String::new();
@@ -845,6 +857,21 @@ impl AgentsView {
         self.agents.iter().filter(|a| !a.state.is_terminal()).count()
     }
 
+    /// Column width of the last draw (`0` before the first one). The agent
+    /// panel's split draws the strip in a narrower column than the full
+    /// terminal, so heights measured between draws have to be told the
+    /// width they will actually be drawn at — see [`AgentsView::note_draw_area`].
+    pub fn draw_width(&self) -> u16 {
+        self.wrap_width.get()
+    }
+
+    /// Record the area the strip is drawn (or about to be measured) in, so
+    /// `detailed_strip_height` counts continuation rows at the real width.
+    pub fn note_draw_area(&self, width: u16, term_rows: u16) {
+        self.wrap_width.set(width);
+        self.wrap_term_rows.set(term_rows);
+    }
+
     /// Update the cache from a fresh registry snapshot (UI-03: read-only
     /// w.r.t. the registry — only ever called with a `&[AgentEntry]` that
     /// was already snapshotted elsewhere).
@@ -994,10 +1021,18 @@ pub fn strip_height(view: &AgentsView, term_rows: u16, _expanded: bool) -> u16 {
 /// adds up to [`MAX_WRAP_ROWS`] continuation rows, measured at the width
 /// of the last draw.
 pub fn detailed_strip_height(view: &AgentsView) -> u16 {
+    detailed_strip_height_at(view, view.wrap_width.get())
+}
+
+/// [`detailed_strip_height`] measured at an explicit column width. The
+/// agent panel draws the strip in the narrower left column of its split,
+/// so the dock height must be derived from that width rather than from
+/// the previous full-width draw.
+pub fn detailed_strip_height_at(view: &AgentsView, width: u16) -> u16 {
     let base = detailed_base_height(view);
     if view.len() > 3 { return base; }
     let cap = view.wrap_term_rows.get() / WRAP_ROWS_TERM_DIVISOR;
-    base + detail_wrap_rows(view, view.wrap_width.get() as usize, Instant::now()).min(cap)
+    base + detail_wrap_rows(view, width as usize, Instant::now()).min(cap)
 }
 
 /// Wrapped activity rows never take more than 1/N of the terminal, so a
@@ -1098,17 +1133,118 @@ fn display_name(info: &AgentInfo) -> String {
     }
 }
 
+/// What the provider-failure events of the current attempt say. Derived
+/// from the worker's `events.jsonl`; never contains provider text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderState {
+    /// Provider failures in this attempt that have not yet recovered.
+    pub failures: u32,
+    /// Auto-continuations (same-transcript retries) so far.
+    pub continuations: u32,
+    /// Fixed category of the last failure.
+    pub category: String,
+    /// HTTP status / network cause of the last failure, when the adapter
+    /// reported one. Shown as recorded evidence, never as provider text.
+    pub diag: crate::provider::Diagnostic,
+    /// Unix ms when the current cooldown ends, if one is running.
+    pub cooldown_until: Option<u64>,
+    /// Unix ms of the most recent failure event.
+    pub last_failure_at: Option<u64>,
+}
+
+/// A failure streak with no later event for this long is treated as over:
+/// the worker is probably running again, and a stuck display would mislead.
+pub const STALE_STREAK_MS: u64 = 10 * 60 * 1000;
+
+impl ProviderState {
+    /// Derive the provider state from an attempt's events at Unix time `now_ms`.
+    ///
+    /// The streak (failures, continuations) survives `Resume` restarts on the
+    /// same route. It ends at `Recovered`, at a fresh-route `AttemptStart`, or
+    /// when the last failure is older than `STALE_STREAK_MS` with no later
+    /// event (decay, so one absorbed failure cannot read as an outage for an
+    /// hour).
+    pub fn from_events(events: &[crate::agent::worker_events::Event], now_ms: u64) -> Option<Self> {
+        use crate::agent::worker_events::Kind;
+        let mut state: Option<Self> = None;
+        let fresh = || Self { failures: 0, continuations: 0, category: "other".into(), diag: Default::default(), cooldown_until: None, last_failure_at: None };
+        for e in events {
+            match e.kind {
+                Kind::ProviderFailure => {
+                    let s = state.get_or_insert_with(fresh);
+                    s.failures += 1;
+                    s.category = e.category.clone().unwrap_or_else(|| "other".into());
+                    if !e.diag.is_empty() { s.diag = e.diag; }
+                    s.last_failure_at = Some(e.at);
+                }
+                Kind::RetryWait => {
+                    // A provider-internal retry is a failure the worker absorbed.
+                    let s = state.get_or_insert_with(fresh);
+                    s.failures += 1;
+                    s.category = e.category.clone().unwrap_or_else(|| "other".into());
+                    if !e.diag.is_empty() { s.diag = e.diag; }
+                    s.last_failure_at = Some(e.at);
+                    s.cooldown_until = e.wait_secs.map(|w| e.at.saturating_add(w.saturating_mul(1000)));
+                }
+                Kind::AutoContinue => {
+                    let s = state.get_or_insert_with(fresh);
+                    s.continuations = e.count.unwrap_or(s.continuations + 1);
+                    s.cooldown_until = e.wait_secs.map(|w| e.at.saturating_add(w.saturating_mul(1000)));
+                }
+                // Same-route restart: the streak carries over.
+                Kind::Resume => {}
+                Kind::Recovered | Kind::AttemptStart => state = None,
+            }
+        }
+        let s = state?;
+        // Decay: no event since the last failure for too long.
+        let last = s.last_failure_at.unwrap_or(0);
+        if now_ms.saturating_sub(last) > STALE_STREAK_MS && s.cooldown_until.is_none_or(|t| t <= now_ms) {
+            return None;
+        }
+        let mut s = s;
+        // A cooldown that has already passed is no longer a wait.
+        if s.cooldown_until.is_some_and(|t| t <= now_ms) { s.cooldown_until = None; }
+        Some(s)
+    }
+
+    /// Single status line for the worker row. `last:` is the recorded HTTP
+    /// status / network cause (never provider text); this line is built from
+    /// the worker's event file, not from the cooldown cache, so the
+    /// parsable `(retry in Ns)` token of `provider::health` does not apply.
+    pub fn describe(&self, _now: Instant) -> String {
+        let mut text = format!("provider unavailable · {}", self.category);
+        if !self.diag.is_empty() {
+            text.push_str(&format!(" · last: {}", self.diag.text()));
+        }
+        if self.continuations > 0 {
+            text.push_str(&format!(" · continuation {}", self.continuations));
+        }
+        if self.failures > 1 {
+            text.push_str(&format!(" · {} failures", self.failures));
+        }
+        if let Some(until) = self.cooldown_until {
+            let left = until.saturating_sub(crate::provider::health::now()) / 1000;
+            text.push_str(&format!(" · retry in {left}s"));
+        } else {
+            text.push_str(" · retrying");
+        }
+        text
+    }
+}
+
 /// Live status, not the historical activity log.
 fn status_text(info: &AgentInfo, now: Instant) -> String {
     match info.state {
-        AgentState::Running => match &info.phase {
-            Phase::InFlight(tool) => format!("▶ {}", tool.label),
-            Phase::AfterResult { label, at } => match at {
+        AgentState::Running => match (&info.provider, &info.phase) {
+            (Some(p), _) => p.describe(now),
+            (None, Phase::InFlight(tool)) => format!("▶ {}", tool.label),
+            (None, Phase::AfterResult { label, at }) => match at {
                 Some(at) => format!("thinking · after {label} ({}s ago)", now.saturating_duration_since(*at).as_secs()),
                 None => format!("thinking · after {label}"),
             },
-            Phase::Replying => "replying".to_string(),
-            Phase::Starting => "starting…".to_string(),
+            (None, Phase::Replying) => "replying".to_string(),
+            (None, Phase::Starting) => "starting…".to_string(),
         },
         AgentState::Queued => "queued".to_string(),
         other => info.outcome.clone().unwrap_or_else(|| other.as_str().to_string()),
@@ -1487,12 +1623,12 @@ pub fn draw_agents_strip(buf: &mut Buffer, area: Rect, view: &AgentsView, opts: 
         return;
     }
     let width = area.width as usize;
+    // Record the area first: the dock height for the *next* frame is
+    // measured from these cells (see `detailed_strip_height_at`), and in
+    // the panel split that width is the narrower left column.
+    view.note_draw_area(area.width, opts.term_rows);
     let detailed = opts.term_rows >= DETAIL_TERM_ROWS && view.len() <= 3
         && area.height >= detailed_base_height(view);
-    if detailed {
-        view.wrap_width.set(area.width);
-        view.wrap_term_rows.set(opts.term_rows);
-    }
     // Rows left for wrapped activity labels; any beyond the area are dropped.
     let mut wrap_budget = (area.height - if detailed { detailed_base_height(view) } else { area.height }) as usize;
     let top = area.y;
@@ -1678,6 +1814,93 @@ mod tests {
         draw_agents_strip(&mut buf, area, &view, &opts);
         let rows = strip_text(&buf);
         assert!(rows[0].starts_with("● agents") && rows[1].contains("list_calls"), "{rows:#?}");
+    }
+
+    /// A running worker whose detail row carries a long activity label
+    /// (`▶ $ <command>`), plus the view refreshed from it.
+    fn running_command_view(command: &str) -> (tempfile::TempDir, AgentsView, Instant) {
+        use std::io::Write as _;
+        let now = Instant::now();
+        let d = tmp_dir();
+        std::fs::write(d.path().join("brief.md"), "---\nid: a1\nlabel: t\n---\n").unwrap();
+        let stamp = (chrono::Utc::now() - chrono::Duration::seconds(3)).to_rfc3339();
+        let mut f = std::fs::File::create(d.path().join("transcript.jsonl")).unwrap();
+        writeln!(f, "{}", serde_json::json!({"type": "tool_call", "id": "c1", "tool_name": "bash",
+            "timestamp": stamp, "arguments": {"command": command}})).unwrap();
+        let mut e = entry("a1", AgentState::Running, now, d.path().to_path_buf());
+        e.transcript_start = Some(0);
+        let mut view = AgentsView::new();
+        view.refresh(&[e], now);
+        (d, view, now)
+    }
+
+    /// The agent panel draws the strip in the left column of its split,
+    /// which is narrower than the terminal. Heights measured at the old
+    /// (full) width under-count the activity's continuation rows.
+    #[test]
+    fn detailed_height_measures_wrap_rows_at_the_requested_width() {
+        let (_d, view, _now) = running_command_view(
+            "cargo test --lib agents_strip agent_detail mode::tui -- --nocapture --test-threads 1");
+        // Before any draw the terminal-row cap is unknown, so no
+        // continuation rows are counted — same as before this change.
+        assert_eq!(detailed_strip_height(&view), detailed_base_height(&view));
+        view.note_draw_area(66, 40);
+        let base = detailed_base_height(&view);
+        assert_eq!(detailed_strip_height_at(&view, 140), base, "no wrap at full width");
+        assert!(detailed_strip_height_at(&view, 66) > base,
+            "the split's left column needs continuation rows");
+        // The no-argument form measures at the last recorded width.
+        assert_eq!(detailed_strip_height(&view), detailed_strip_height_at(&view, 66));
+    }
+
+    /// Drawing records the area, so the next height measurement uses the
+    /// column the strip was really drawn in rather than the terminal width.
+    #[test]
+    fn draw_records_the_area_for_the_next_height_measurement() {
+        let (_d, view, now) = running_command_view(
+            "cargo test --lib agents_strip agent_detail mode::tui -- --nocapture --test-threads 1");
+        let area = Rect::new(0, 0, 66, 4);
+        let mut buf = Buffer::empty(area);
+        draw_agents_strip(&mut buf, area, &view, &StripOpts {
+            expanded: false, term_rows: 40, toggle_key_label: "Ctrl+G".into(), now, watch: None,
+        });
+        assert_eq!(view.draw_width(), 66);
+        assert_eq!(detailed_strip_height(&view), detailed_strip_height_at(&view, 66));
+        assert!(detailed_strip_height(&view) > detailed_base_height(&view));
+
+        // A full-width draw moves the measurement back.
+        let wide = Rect::new(0, 0, 140, 4);
+        let mut buf = Buffer::empty(wide);
+        draw_agents_strip(&mut buf, wide, &view, &StripOpts {
+            expanded: false, term_rows: 40, toggle_key_label: "Ctrl+G".into(), now, watch: None,
+        });
+        assert_eq!(view.draw_width(), 140);
+        assert_eq!(detailed_strip_height(&view), detailed_base_height(&view));
+    }
+
+    /// An area sized for the split's left column draws the detailed layout:
+    /// the identity row, then the bar/activity detail row (plus wrapped
+    /// continuation rows), never the single compact row.
+    #[test]
+    fn narrow_split_column_keeps_the_detailed_layout() {
+        let (_d, view, now) = running_command_view(
+            "cargo test --lib agents_strip agent_detail mode::tui -- --nocapture --test-threads 1");
+        // What the panel split does before measuring: record the column.
+        view.note_draw_area(66, 40);
+        let height = detailed_strip_height_at(&view, 66);
+        let area = Rect::new(0, 0, 66, height);
+        let mut buf = Buffer::empty(area);
+        draw_agents_strip(&mut buf, area, &view, &StripOpts {
+            expanded: false, term_rows: 40, toggle_key_label: "Ctrl+G".into(), now, watch: None,
+        });
+        let rows = strip_text(&buf);
+        assert!(rows[0].starts_with("● agents"), "{rows:#?}");
+        assert!(rows[1].contains("a1"), "identity row: {rows:#?}");
+        assert!(rows[2].trim_start().starts_with('▕'), "detail row: {rows:#?}");
+        // Continuation rows are indented to the activity column and keep
+        // the tail of the command; the whole strip fits the area exactly.
+        assert!(rows.last().unwrap().trim_end().ends_with("--test-threads 1"), "{rows:#?}");
+        assert_eq!(rows.len(), height as usize, "{rows:#?}");
     }
 
     #[test]
@@ -2746,4 +2969,153 @@ mod tests {
         assert!(lines.iter().any(|l| l.contains("report") && l.contains("report.md")));
     }
 
+}
+
+#[cfg(test)]
+mod provider_state_tests {
+    use super::*;
+    use crate::agent::worker_events::{Event, Kind};
+
+    fn e(at: u64, kind: Kind, category: Option<&str>, count: Option<u32>, wait: Option<u64>) -> Event {
+        Event { diag: Default::default(), at, kind, category: category.map(str::to_string), count, wait_secs: wait, attempt: Some(1) }
+    }
+
+    #[test]
+    fn failures_counts_and_cooldown_are_derived_without_provider_text() {
+        let ev = [
+            e(1_000, Kind::AttemptStart, None, None, None),
+            e(2_000, Kind::ProviderFailure, Some("response interrupted or timed out"), Some(1), None),
+            e(2_001, Kind::AutoContinue, None, Some(1), Some(30)),
+        ];
+        let s = ProviderState::from_events(&ev, 10_000).unwrap();
+        assert_eq!((s.failures, s.continuations), (1, 1));
+        assert_eq!(s.cooldown_until, Some(2_001 + 30_000));
+        let text = s.describe(Instant::now());
+        assert!(text.starts_with("provider unavailable · response interrupted or timed out"), "{text}");
+        assert!(text.contains("continuation 1") && text.contains("retry in"), "{text}");
+    }
+
+    #[test]
+    fn a_new_attempt_and_recovery_clear_the_provider_state() {
+        let failed = [
+            e(1, Kind::AttemptStart, None, None, None),
+            e(2, Kind::ProviderFailure, Some("transport error"), Some(1), None),
+        ];
+        assert!(ProviderState::from_events(&failed, 3).is_some());
+        let restarted = [failed.to_vec(), vec![e(9, Kind::AttemptStart, None, None, None)]].concat();
+        assert_eq!(ProviderState::from_events(&restarted, 10), None, "stale failures from the previous attempt");
+        let recovered = [failed.to_vec(), vec![e(5, Kind::Recovered, None, Some(1), None)]].concat();
+        assert_eq!(ProviderState::from_events(&recovered, 10), None);
+    }
+
+    #[test]
+    fn passed_cooldown_reads_as_retrying_not_as_a_countdown() {
+        let ev = [
+            e(1, Kind::AttemptStart, None, None, None),
+            e(2, Kind::ProviderFailure, Some("rate limited"), Some(1), None),
+            e(3, Kind::AutoContinue, None, Some(1), Some(5)),
+        ];
+        let s = ProviderState::from_events(&ev, 60_000).unwrap();
+        assert_eq!(s.cooldown_until, None);
+        assert!(s.describe(Instant::now()).ends_with("retrying"));
+    }
+
+    /// Provider-internal retry waits (no-headers, HTTP status) count as
+    /// failures, carry the fixed category and the last-failure time, and are
+    /// cleared by a new attempt.
+    #[test]
+    fn retry_waits_count_as_failures_with_last_failure_time() {
+        let rw = |at: u64, cat: &str, wait: u64| Event { diag: Default::default(),
+            at, kind: Kind::RetryWait, category: Some(cat.into()), count: Some(1), wait_secs: Some(wait), attempt: Some(1),
+        };
+        let ev = [e(1, Kind::AttemptStart, None, None, None), rw(5_000, "no response headers after 60s", 10), rw(20_000, "rate limited", 20)];
+        let s = ProviderState::from_events(&ev, 21_000).unwrap();
+        assert_eq!(s.failures, 2);
+        assert_eq!(s.last_failure_at, Some(20_000));
+        assert_eq!(s.category, "rate limited");
+        assert_eq!(s.cooldown_until, Some(40_000));
+        let text = s.describe(Instant::now());
+        assert!(text.contains("2 failures") && text.contains("retry in"), "{text}");
+        let next = [ev.to_vec(), vec![e(50_000, Kind::AttemptStart, None, None, None)]].concat();
+        assert_eq!(ProviderState::from_events(&next, 60_000), None, "new attempt has no stale retries");
+    }
+
+    /// B1: a continuously failing worker keeps its streak across restarts
+    /// on the same route. Only a real success or a fresh route clears it.
+    #[test]
+    fn streak_survives_same_route_restarts_until_success() {
+        let fail = |at: u64| e(at, Kind::RetryWait, Some("transport error"), None, Some(5));
+        let resume = |at: u64| Event { diag: Default::default(), at, kind: Kind::Resume, category: None, count: None, wait_secs: None, attempt: Some(1) };
+        let cont = |at: u64, n: u32| e(at, Kind::AutoContinue, None, Some(n), Some(5));
+        let ev = [
+            e(1_000, Kind::AttemptStart, None, None, None),
+            fail(2_000),
+            cont(2_001, 1),
+            resume(3_000),
+            fail(4_000),
+            cont(4_001, 2),
+            resume(5_000),
+        ];
+        let s = ProviderState::from_events(&ev, 6_000).expect("streak survives restarts");
+        assert_eq!(s.failures, 2, "failures accumulate across restarts");
+        assert_eq!(s.continuations, 2, "continuations accumulate across restarts");
+        // Success on the same route clears it.
+        let recovered = [ev.to_vec(), vec![e(7_000, Kind::Recovered, None, Some(2), None)]].concat();
+        assert_eq!(ProviderState::from_events(&recovered, 7_500), None);
+    }
+
+    /// A fresh route (AttemptStart) starts a new attempt with no stale streak.
+    #[test]
+    fn fresh_route_clears_the_streak() {
+        let ev = [
+            e(1_000, Kind::AttemptStart, None, None, None),
+            e(2_000, Kind::ProviderFailure, Some("rate limited"), Some(1), None),
+            e(3_000, Kind::AttemptStart, None, None, None),
+        ];
+        assert_eq!(ProviderState::from_events(&ev, 3_500), None);
+    }
+
+    /// S1: one absorbed failure does not read as an outage forever. Once no
+    /// event has come for STALE_STREAK_MS the state decays.
+    #[test]
+    fn stale_single_failure_decays_after_the_window() {
+        let ev = [
+            e(1_000, Kind::AttemptStart, None, None, None),
+            e(2_000, Kind::RetryWait, Some("rate limited"), None, Some(1)),
+        ];
+        assert!(ProviderState::from_events(&ev, 2_000 + 60_000).is_some(), "recent: still shown");
+        assert_eq!(
+            ProviderState::from_events(&ev, 2_000 + STALE_STREAK_MS + 1),
+            None,
+            "an hour of silence must not keep 'provider unavailable'"
+        );
+    }
+
+    /// The cooldown token stays the parseable `(retry in Ns)` form in the
+    /// strip's own text too.
+    /// The recorded HTTP status / cause reaches the worker row; the row says
+    /// what was left out, and a failure streak that spans auto-continue
+    /// restarts keeps its evidence (audit B1).
+    #[test]
+    fn row_shows_recorded_status_and_survives_auto_continue_restart() {
+        let mut fail = e(2_000, Kind::ProviderFailure, Some("rate limited"), Some(1), None);
+        fail.diag = crate::provider::Diagnostic::from_status(429);
+        let ev = [
+            e(1_000, Kind::AttemptStart, None, None, None),
+            fail,
+            e(2_100, Kind::AutoContinue, None, Some(1), Some(30)),
+            e(3_000, Kind::Resume, None, None, None),
+        ];
+        let s = ProviderState::from_events(&ev, 4_000).expect("restart must not clear a live failure streak");
+        assert_eq!((s.failures, s.continuations), (1, 1));
+        let text = s.describe(Instant::now());
+        assert!(text.contains("last: HTTP 429 (response body omitted)"), "{text}");
+        assert!(text.contains("rate limited") && text.contains("continuation 1"), "{text}");
+    }
+
+    #[test]
+    fn describe_keeps_the_cooldown_token_last() {
+        let s = ProviderState { failures: 2, continuations: 1, category: "transport error".into(), diag: Default::default(), cooldown_until: None, last_failure_at: None };
+        assert!(s.describe(Instant::now()).ends_with("retrying"));
+    }
 }

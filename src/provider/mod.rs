@@ -1,6 +1,8 @@
 //! LLM provider adapters — OpenAI-compatible + Anthropic-native.
 
 pub mod anthropic;
+#[cfg(test)]
+mod diag_tests;
 pub(crate) mod health;
 pub(crate) mod latency;
 pub mod openai;
@@ -55,6 +57,120 @@ impl ErrorKind {
     }
 }
 
+/// Fixed set of network/adapter causes that are safe to persist and show.
+/// A cause is *recognised* from the adapter's own error text by keyword; the
+/// text itself is never kept (it can carry hosts, URLs, IPs or echoed keys),
+/// so a `Cause` is a category the UI labels as such, not the raw message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Cause {
+    NoHeaders,
+    StreamClosed,
+    ConnectionRefused,
+    ConnectionReset,
+    Dns,
+    Timeout,
+    Tls,
+    UnexpectedEof,
+    ConnectFailed,
+    TransportFailed,
+}
+
+impl Cause {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::NoHeaders => "no response headers after 60s",
+            Self::StreamClosed => "response stream closed before end marker",
+            Self::ConnectionRefused => "connection refused",
+            Self::ConnectionReset => "connection reset",
+            Self::Dns => "DNS lookup failed",
+            Self::Timeout => "timed out",
+            Self::Tls => "TLS/certificate error",
+            Self::UnexpectedEof => "unexpected end of stream",
+            Self::ConnectFailed => "connection failed",
+            Self::TransportFailed => "transport error",
+        }
+    }
+}
+
+/// What can safely be said about the upstream failure: an HTTP status
+/// (digits taken from the adapter's own prefix, never from a body) and/or a
+/// recognised network cause. Never holds provider text.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Diagnostic {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause: Option<Cause>,
+}
+
+impl Diagnostic {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.status.is_none() && self.cause.is_none()
+    }
+
+    pub(crate) fn from_status(status: u16) -> Self {
+        Self { status: Some(status).filter(|s| (100..=599).contains(s)), cause: None }
+    }
+
+    /// Recognise a cause in a local transport/connect error message.
+    pub(crate) fn from_transport(msg: &str) -> Self {
+        Self { status: None, cause: Some(Cause::from_transport_text(msg)) }
+    }
+
+    /// Diagnose an adapter error string by its adapter-owned prefix only.
+    /// Response bodies are never scanned: only the status digits after
+    /// `HTTP ` / `provider returned status ` are read.
+    pub(crate) fn from_error(error: &str) -> Self {
+        // `AgentError::Provider` displays as "provider error: <adapter text>".
+        let error = error.strip_prefix("provider error: ").unwrap_or(error);
+        for prefix in ["provider returned status ", "HTTP "] {
+            if let Some((status, _)) = error.strip_prefix(prefix).and_then(|s| s.split_once(':')) {
+                return status.parse::<u16>().map(Self::from_status).unwrap_or_default();
+            }
+        }
+        if error.starts_with("the response stream was closed after ") {
+            return Self { status: None, cause: Some(Cause::StreamClosed) };
+        }
+        if error.contains("no response headers after 60s") && error.starts_with("provider transport failed: ") {
+            return Self { status: None, cause: Some(Cause::NoHeaders) };
+        }
+        if let Some(rest) = error.strip_prefix("provider connection failed: ") {
+            let c = Cause::from_transport_text(rest);
+            return Self { status: None, cause: Some(if c == Cause::TransportFailed { Cause::ConnectFailed } else { c }) };
+        }
+        if let Some(rest) = error.strip_prefix("provider transport failed: ") {
+            return Self::from_transport(rest);
+        }
+        Self::default()
+    }
+
+    /// One honest line. It names what was kept and says what was left out,
+    /// so a reader cannot mistake it for the provider's own message.
+    pub(crate) fn text(&self) -> String {
+        match (self.status, self.cause) {
+            (Some(s), _) => format!("HTTP {s} (response body omitted)"),
+            (None, Some(c)) => format!("{} (raw error text omitted)", c.label()),
+            (None, None) => String::new(),
+        }
+    }
+}
+
+impl Cause {
+    fn from_transport_text(msg: &str) -> Self {
+        let l = msg.to_ascii_lowercase();
+        let has = |w: &str| l.contains(w);
+        if has("no response headers after 60s") { Self::NoHeaders }
+        else if has("connection refused") { Self::ConnectionRefused }
+        else if has("connection reset") || has("broken pipe") { Self::ConnectionReset }
+        else if has("dns") || has("failed to lookup") || has("name or service not known") || has("no such host") { Self::Dns }
+        else if has("certificate") || has("tls") || has("ssl") || has("handshake") { Self::Tls }
+        else if has("timed out") || has("timeout") || has("deadline") { Self::Timeout }
+        else if has("unexpected eof") || has("end of file") || has("incomplete message") || has("connection closed") { Self::UnexpectedEof }
+        else { Self::TransportFailed }
+    }
+}
+
 // Do not treat a generic 404 (wrong route) or arbitrary prose as evidence
 // that a model is down. Check only known structured provider error codes.
 pub(super) fn explicit_model_error(body: &str) -> bool {
@@ -64,8 +180,27 @@ pub(super) fn explicit_model_error(body: &str) -> bool {
         Some("model_not_found" | "model_unavailable" | "model_not_available")))
 }
 
+/// Last-line scrub for provider text that is about to be shown to a user:
+/// every URL token (credentials, hosts, query strings) becomes `[url]`, then
+/// authorization headers, bearer values and high-entropy runs are masked.
+/// Applied on top of the exact key/base-URL replacement, which only knows
+/// the two literals it was given. Best effort by nature: unknown secret
+/// shapes can still pass, which is why nothing here is ever *persisted*.
+pub(crate) fn scrub_error_text(text: &str) -> String {
+    let no_urls = text.split(' ').map(|w| match w.find("://") {
+        Some(i) => {
+            // Keep any leading punctuation/quote that is not part of the scheme.
+            let start = w[..i].rfind(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'))).map_or(0, |p| p + 1);
+            let end = w[i..].find(['"', '\'', ')', '>', ',']).map_or(w.len(), |e| i + e);
+            format!("{}[url]{}", &w[..start], &w[end..])
+        }
+        None => w.to_string(),
+    }).collect::<Vec<_>>().join(" ");
+    crate::mode::agents_strip::redact(&no_urls)
+}
+
 fn http_diagnostic(status: u16, raw: &str, redacted: &str) -> String {
-    let text = retry::flatten_error_body(redacted, 300);
+    let text = scrub_error_text(&retry::flatten_error_body(redacted, 300));
     if matches!(status, 400 | 403 | 404 | 503) && explicit_model_error(raw) {
         format!("[model unavailable] {text}")
     } else if text.starts_with("[model unavailable]") {
@@ -207,7 +342,7 @@ pub(crate) fn request_error_detail(e: &reqwest::Error, key: &str, base_url: &str
         if !parts.last().is_some_and(|last| last.contains(&text)) { parts.push(text); }
         source = cause.source();
     }
-    redact_diagnostic(&parts.join(": "), key, base_url)
+    scrub_error_text(&redact_diagnostic(&parts.join(": "), key, base_url))
 }
 
 /// A Dream worker must not follow redirects to a different endpoint.

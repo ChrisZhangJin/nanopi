@@ -838,12 +838,26 @@ sessions. What is sent depends on the model:
 Two ways to keep a session working without prompting each step, after
 Claude Code's commands of the same names.
 
-**`/goal <condition>`** starts working toward the condition right away.
-After every turn a separate model call (no tools) reads the condition and
-the conversation and returns *met*, *not met* or *impossible*, with a
-reason. Not met → nanopi starts the next turn with the reason as guidance;
-met or impossible → the goal clears and the result is printed. The
-evaluator only sees the conversation, so name a check the work itself shows:
+**`/goal <condition>`** first aligns the goal with you, then works. It
+starts nothing on the condition alone: nanopi scouts the repository and
+the recent conversation read-only, asks only what they leave genuinely
+open (scope, constraints, and what would prove it done) through the same
+`ask_user` overlay the orchestrator uses, and shows a goal agreement — desired
+outcome, out of scope, assumptions, and every mandatory acceptance
+criterion with the concrete evidence that proves it. Nothing runs until
+you answer its own **Confirm** question; *Adjust the answers* loops back,
+and Esc (or `/goal clear`) cancels without starting anything, restoring a
+goal the new one would have replaced. The confirmed agreement rides along
+in the kickoff prompt, every continuation and the evaluator's request, so
+a criterion whose evidence never appears in the conversation cannot count
+as met.
+
+After every turn a separate model call (no tools) reads the goal, the
+agreement and the conversation and returns *met*, *not met* or
+*impossible*, with a reason. Not met → nanopi starts the next turn with the
+reason as guidance; met or impossible → the goal clears and the result is
+printed. The evaluator only sees the conversation, so name a check the work
+itself shows — or let the interview pin one:
 
 ```text
 /goal all tests in tests/auth pass (cargo test exits 0) and no other test file changes
@@ -851,7 +865,7 @@ evaluator only sees the conversation, so name a check the work itself shows:
 
 | Command | Effect |
 |---|---|
-| `/goal <condition>` | Set (or replace) the goal and start; up to 4,000 characters |
+| `/goal <condition>` | Align the goal with you, then start it (replacing any current goal); up to 4,000 characters |
 | `/goal` | Status: condition, time, turns judged, tokens, last reason |
 | `/goal clear` | Clear it (also `stop`, `off`, `reset`, `none`, `cancel`) |
 
@@ -864,8 +878,18 @@ errors (dropped connection, cut-off stream) are retried after 30 s, 60 s,
 the goal. While background agents run, the check waits for their report.
 `/new`, `/resume` and forking clear the goal. The footer shows `◎ goal 3m05s`.
 
+`/goal clear` during the interview, or Esc on an empty prompt, aborts it.
+While a goal's turns run nobody is at the keyboard, so `ask_user` is hidden
+and a stale call returns an actionable refusal instead of waiting; a turn
+that needs a decision ends by saying exactly what, the check reports it as
+not met, and three turns in a row without a tool call pause the goal with
+that reason — progress and the agreement are kept.
+
 `nanopi -p "/goal <condition>"` runs the whole loop in one invocation (notes
-on stderr) and exits non-zero unless the goal is met. Set `NANOPI_GOAL_MODEL`
+on stderr) and exits non-zero unless the goal is met. There is no dialog in
+a `-p` run: the agreement is derived from the condition, printed on stderr
+and marked as unconfirmed, or supplied exactly with `NANOPI_GOAL_CRITERIA`
+(one criterion per line, `requirement => evidence`). Set `NANOPI_GOAL_MODEL`
 to judge with a cheaper model on the same endpoint.
 
 **`/loop [interval] [prompt]`** re-runs a prompt while the session is open:

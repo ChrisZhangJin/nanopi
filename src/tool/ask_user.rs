@@ -21,6 +21,13 @@
 //! whole batch whenever `ask_user` arrives together with another call.
 //! A second prompt while one is open is refused by the tool itself.
 //!
+//! **Unattended automation.** While the TUI runs `/goal` or `/loop`
+//! automation nobody is there to answer, so the TUI hides the tool's
+//! schema for those turns and flips [`AskUserTool::set_unattended`].
+//! A stale call (the model remembers the tool from earlier turns) then
+//! returns [`UNATTENDED_MESSAGE`] at once: no prompt opens, nothing
+//! waits. Normal interactive turns get the tool back.
+//!
 //! **Not a permission.** An answer records a choice. It never
 //! authorizes anything; existing permission and confirmation flows stay
 //! authoritative. The description and the orchestrator prompt say so.
@@ -79,6 +86,29 @@ pub struct Question {
     pub allow_other: bool,
 }
 
+impl Question {
+    /// The wire shape [`parse_questions`] accepts. For callers that
+    /// build questions in Rust — the TUI's `/goal` preflight interview
+    /// does — so what they show is validated exactly like a model's
+    /// arguments, instead of a second, looser construction path.
+    pub fn to_json(&self) -> Value {
+        json!({
+            "id": self.id,
+            "title": self.title,
+            "question": self.question,
+            "multi_select": self.multi_select,
+            "options": self.options.iter().map(|o| json!({
+                "id": o.id,
+                "label": o.label,
+                "description": o.description,
+                "preview": o.preview,
+            })).collect::<Vec<_>>(),
+            "recommended": self.recommended,
+            "allow_other": self.allow_other,
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Answer {
     /// Selected option ids, in option order.
@@ -109,6 +139,18 @@ impl AskUserReply {
     }
 }
 
+/// What a call gets while unattended automation runs: an immediate,
+/// actionable refusal instead of a prompt nobody would answer.
+/// The stable opening of [`UNATTENDED_MESSAGE`]. The TUI looks for it in
+/// a goal turn's transcript: a turn that asked and was refused is
+/// blocked on a decision only the user can make.
+pub const UNATTENDED_MARKER: &str = "ask_user is unavailable during unattended";
+
+pub const UNATTENDED_MESSAGE: &str = "ask_user is unavailable during unattended /goal or /loop automation: \
+    nobody is watching to answer, so no prompt was shown and nothing is waiting. Do not retry it. Make the most \
+    reasonable assumption, state it in your reply, and keep working; if the decision truly needs the user, \
+    finish this turn saying exactly what you need decided. The user can answer once automation ends or pauses.";
+
 /// One pending prompt, delivered to the TUI.
 pub struct AskUserRequest {
     pub questions: Vec<Question>,
@@ -135,12 +177,14 @@ pub type AskUserReceiver = mpsc::UnboundedReceiver<AskUserRequest>;
 pub struct AskUserTool {
     tx: mpsc::UnboundedSender<AskUserRequest>,
     open: Arc<AtomicBool>,
+    /// Set by the TUI while `/goal` or `/loop` automation drives turns.
+    unattended: Arc<AtomicBool>,
 }
 
 /// A connected tool and the receiver the TUI drains.
 pub fn channel() -> (AskUserTool, AskUserReceiver) {
     let (tx, rx) = mpsc::unbounded_channel();
-    (AskUserTool { tx, open: Arc::new(AtomicBool::new(false)) }, rx)
+    (AskUserTool { tx, open: Arc::new(AtomicBool::new(false)), unattended: Arc::new(AtomicBool::new(false)) }, rx)
 }
 
 /// Clears the open flag however the call ends, cancellation included.
@@ -153,8 +197,21 @@ impl Drop for OpenGuard {
 }
 
 impl AskUserTool {
+    /// Mark whether unattended automation is driving turns. Shared by
+    /// every clone, so the copy in the agent's registry sees it.
+    pub fn set_unattended(&self, on: bool) {
+        self.unattended.store(on, Ordering::SeqCst);
+    }
+
+    pub fn is_unattended(&self) -> bool {
+        self.unattended.load(Ordering::SeqCst)
+    }
+
     /// Validate, show, wait. Errors are the in-band message for the model.
     pub async fn ask(&self, args: &Value) -> Result<AskUserReply, String> {
+        if self.is_unattended() {
+            return Err(UNATTENDED_MESSAGE.into());
+        }
         let questions = parse_questions(args)?;
         if self.open.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
             return Err("another ask_user prompt is already open; wait for its answer before asking again".into());
@@ -618,6 +675,30 @@ mod tests {
         let again = tokio::spawn(async move { t2.execute(json!({"questions": [q("z", false)]}), &ctx()).await.unwrap() });
         rx.recv().await.unwrap().answer(AskUserReply::Cancelled);
         assert!(!again.await.unwrap().is_error);
+    }
+
+    #[test]
+    fn the_unattended_marker_is_the_message_opening() {
+        assert!(UNATTENDED_MESSAGE.starts_with(UNATTENDED_MARKER));
+    }
+
+    #[tokio::test]
+    async fn unattended_call_returns_actionable_error_without_reaching_the_ui() {
+        let (tool, mut rx) = channel();
+        let registered = tool.clone();
+        tool.set_unattended(true);
+        // Even invalid args get the unattended message, not a schema lecture.
+        let out = registered.execute(json!({"questions": [q("x", false)]}), &ctx()).await.unwrap();
+        assert!(out.is_error);
+        assert!(out.content.contains("unattended /goal or /loop") && out.content.contains("Do not retry"), "{}", out.content);
+        assert!(rx.try_recv().is_err(), "nothing must reach the UI");
+        // The open flag was never taken: a later interactive call works.
+        tool.set_unattended(false);
+        let t = registered.clone();
+        let again = tokio::spawn(async move { t.execute(json!({"questions": [q("y", false)]}), &ctx()).await.unwrap() });
+        rx.recv().await.unwrap().answer(AskUserReply::Cancelled);
+        let out = again.await.unwrap();
+        assert!(!out.is_error, "{}", out.content);
     }
 
     #[tokio::test]

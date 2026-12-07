@@ -1279,4 +1279,54 @@ mod tests {
         b.insert_str("ab\rcd");
         assert_eq!(b.cursor(), (1, 2));
     }
+
+    /// Pins the paste path against prefix loss: `insert_str` — the only
+    /// thing crossterm's `Event::Paste` feeds (`app.input.insert_str(&s)`
+    /// in the TUI event loop) — must carry every byte of the payload
+    /// into the buffer verbatim, whatever it starts with. The reported
+    /// bug (`␣/tmp/…` rendering as `p/…`) was a display bug plus a
+    /// palette misfire, NOT buffer mutation; this test fails the day
+    /// anything on the insert path starts eating characters.
+    #[test]
+    fn paste_preserves_payload_bytes_verbatim() {
+        let cases = [
+            // The reported shape: leading space + clipboard image path.
+            " /tmp/nexusterm-paste-3ce42b5f-9d1a-4c07-b1e2-8a6f5d3c11aa.png",
+            "  /tmp/nexusterm-paste-x.png",
+            "/tmp/nexusterm-paste-x.png",
+            // Slash-command-shaped and prose payloads must not be
+            // rewritten either: paste is not the place to decide intent.
+            "/compact",
+            "//escaped",
+            "one two three",
+            // Only CR/CR-LF/TAB normalization is allowed to rewrite
+            // bytes; the single-line payload below must survive as-is.
+            " leading and trailing  ",
+        ];
+        for src in cases {
+            let mut b = TextBuffer::new();
+            b.insert_str(src);
+            assert_eq!(
+                b.as_string(),
+                src,
+                "paste payload was mutated in the buffer: {src:?} -> {:?}",
+                b.as_string()
+            );
+        }
+        // Mid-line insert (cursor after typing) must not drop bytes
+        // either — the user's report is a LOST PREFIX, so pin the
+        // prefix around an insertion point too.
+        let mut b = TextBuffer::new();
+        type_str(&mut b, "abc ");
+        b.insert_str("/tmp/nexusterm-paste-x.png");
+        assert_eq!(b.as_string(), "abc /tmp/nexusterm-paste-x.png");
+        // And a paste typed "before" existing text keeps both sides.
+        let mut b = TextBuffer::new();
+        type_str(&mut b, "tail");
+        for _ in 0..4 {
+            b.handle_key(press(KeyCode::Left));
+        }
+        b.insert_str("/tmp/head ");
+        assert_eq!(b.as_string(), "/tmp/head tail");
+    }
 }

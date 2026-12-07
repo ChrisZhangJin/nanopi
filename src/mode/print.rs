@@ -470,7 +470,7 @@ pub async fn run_print_mode(
     // for a user's own run — a brief-driven agent has its own
     // self-check.
     let mut task = task;
-    let mut goal: Option<(String, Box<dyn crate::agent::loop_::Provider>)> = None;
+    let mut goal: Option<(String, Box<dyn crate::agent::loop_::Provider>, crate::goal::Agreement)> = None;
     if brief_path.is_none() {
         if let Some(rest) = goal_arg(&task) {
             match crate::goal::parse_args(rest) {
@@ -488,8 +488,37 @@ pub async fn run_print_mode(
                         inline_think_tags,
                     );
                     let evaluator = crate::provider::latency::wrap(evaluator, crate::paths::nanopi_home(), child.account.as_deref().unwrap_or(""), &eval_model);
-                    task = crate::goal::kickoff_prompt(&condition);
-                    goal = Some((condition, evaluator));
+                    // No interview in a `-p` run: nobody can answer a
+                    // dialog. The agreement is derived from the
+                    // condition here (or supplied complete through
+                    // NANOPI_GOAL_CRITERIA), announced on stderr, and
+                    // carried by every prompt and verdict — so the run
+                    // never waits and never claims a criterion nobody
+                    // could evidence.
+                    let facts = crate::goal::scout(&cwd);
+                    let criteria = match std::env::var("NANOPI_GOAL_CRITERIA") {
+                        Ok(v) if !v.trim().is_empty() => match crate::goal::parse_criteria(&v) {
+                            Ok(c) => Some(c),
+                            Err(e) => anyhow::bail!("{e}"),
+                        },
+                        _ => None,
+                    };
+                    let supplied = criteria.is_some();
+                    let agreement = crate::goal::implicit_agreement(&condition, &facts, criteria);
+                    for l in agreement.lines() {
+                        eprintln!("{l}");
+                    }
+                    // The one thing a headless run cannot do is ask what
+                    // would prove the goal done. Say plainly what will be
+                    // judged instead of leaving it to the evaluator.
+                    if !supplied && crate::goal::named_check(&condition).is_none() {
+                        eprintln!(
+                            "◎ the condition names no check, so the goal is judged on output that shows it \
+                             — set NANOPI_GOAL_CRITERIA (one `requirement => evidence` per line) to be exact"
+                        );
+                    }
+                    task = crate::goal::kickoff_prompt_with(&condition, Some(&agreement));
+                    goal = Some((condition, evaluator, agreement));
                 }
                 Ok(_) => anyhow::bail!("in a -p run /goal needs a condition: /goal <condition>"),
                 Err(e) => anyhow::bail!("{e}"),
@@ -583,8 +612,8 @@ pub async fn run_print_mode(
                 }
                 _ => agent.run_turn(task.as_str(), &tx, None, None).await,
             };
-            if let Some((condition, evaluator)) = goal.as_ref() {
-                r = run_goal(&mut agent, condition, evaluator.as_ref(), r, &tx, &goal_interrupted).await;
+            if let Some((condition, evaluator, agreement)) = goal.as_ref() {
+                r = run_goal(&mut agent, condition, agreement, evaluator.as_ref(), r, &tx, &goal_interrupted).await;
             }
             let mut limit = agent.last_limit_hit();
             // The task's final answer. Self-check turns below overwrite
@@ -1158,6 +1187,7 @@ fn goal_arg(msg: &str) -> Option<&str> {
 async fn run_goal(
     agent: &mut crate::agent::loop_::Agent,
     condition: &str,
+    agreement: &crate::goal::Agreement,
     evaluator: &dyn crate::agent::loop_::Provider,
     first: Result<String, crate::agent::loop_::AgentError>,
     tx: &mpsc::Sender<AgentEvent>,
@@ -1165,7 +1195,6 @@ async fn run_goal(
 ) -> Result<String, crate::agent::loop_::AgentError> {
     use crate::goal::{classify_error, ErrorKind, Verdict, MAX_RETRIES, NO_PROGRESS_LIMIT};
     let fail = |m: String| Err(crate::agent::loop_::AgentError::Provider(m));
-    let kickoff = crate::goal::kickoff_prompt(condition);
     let mut r = first;
     let mut turn_start = 0usize;
     let mut no_progress = 0u32;
@@ -1203,17 +1232,9 @@ async fn run_goal(
                 // whole context counts as this turn's.
                 let from = if turn_start <= msgs.len() { turn_start } else { 0 };
                 let tool_calls = crate::goal::tool_calls_since(&agent.context, from);
-                let start = msgs
-                    .iter()
-                    .rposition(|m| match m {
-                        crate::agent::context::ContextMessage::User { content } => content.iter().any(|b| {
-                            matches!(b, crate::agent::context::ContentBlock::Text { text } if *text == kickoff)
-                        }),
-                        _ => false,
-                    })
-                    .unwrap_or(usize::MAX);
+                let start = crate::goal::kickoff_index(&agent.context, condition);
                 let transcript = crate::goal::transcript(&agent.context, start);
-                let eval = match crate::goal::evaluate(evaluator, condition, &transcript).await {
+                let eval = match crate::goal::evaluate_with(evaluator, condition, Some(agreement), &transcript).await {
                     Ok((e, _)) => e,
                     Err(e) => {
                         eprintln!("◎ {e}");
@@ -1239,13 +1260,38 @@ async fn run_goal(
                             return fail(format!("goal not met: {reason}"));
                         }
                         eprintln!("◎ not yet: {reason}");
-                        crate::goal::continue_prompt(condition, &reason)
+                        crate::goal::continue_prompt_with(condition, &reason, Some(agreement))
                     }
                 }
             }
         };
         turn_start = agent.context.messages.len();
         r = agent.run_turn(next.as_str(), tx, None, None).await;
+    }
+}
+
+#[cfg(test)]
+mod goal_headless_tests {
+    /// A `-p` run has no dialog to wait for: the agreement is complete
+    /// before the first turn, marked as assumed, and the criteria it
+    /// carries are the ones the evaluator will demand.
+    #[test]
+    fn a_headless_goal_never_waits_for_a_dialog() {
+        let facts = crate::goal::scout(std::path::Path::new("/tmp"));
+        let a = crate::goal::implicit_agreement("make the build fast", &facts, None);
+        assert!(a.is_complete(), "the kickoff must not start on nothing: {a:?}");
+        assert!(!a.confirmed, "nobody was asked, and the prompts say so");
+        let kickoff = crate::goal::kickoff_prompt_with("make the build fast", Some(&a));
+        let eval = crate::goal::evaluator_request_with("make the build fast", Some(&a), "T");
+        for c in &a.criteria {
+            assert!(kickoff.contains(&c.evidence) && eval.contains(&c.evidence), "{c:?}");
+        }
+        // Supplied criteria replace the derived ones, exactly.
+        let supplied = crate::goal::parse_criteria("fast => `cargo build` under 10s").unwrap();
+        let a = crate::goal::implicit_agreement("make the build fast", &facts, Some(supplied));
+        assert_eq!(a.criteria.len(), 1);
+        assert!(crate::goal::named_check("make the build fast").is_none(), "the warning line is due");
+        assert!(crate::goal::named_check("make `cargo build` fast").is_some(), "and not here");
     }
 }
 

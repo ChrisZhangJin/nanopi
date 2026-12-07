@@ -35,6 +35,10 @@ pub struct AnthropicProvider {
     pub api_key: String,
     pub model: String,
     pub client: reqwest::Client,
+    /// Retry policy; the default except where a test needs no retries.
+    pub(crate) retry: crate::provider::retry::RetryConfig,
+    /// How long to wait for response headers before a send timeout.
+    pub(crate) header_timeout: std::time::Duration,
     /// Optional vendor for request caps and thinking-block emission. If `None`,
     /// falls back to the legacy in-`build_request` thinking logic.
     pub vendor: Option<Box<dyn crate::vendor::Vendor>>,
@@ -53,6 +57,8 @@ impl AnthropicProvider {
             client: crate::net::client_builder()
                 .build()
                 .expect("build reqwest client"),
+            retry: Default::default(),
+            header_timeout: std::time::Duration::from_secs(60),
             vendor: None,
         }
     }
@@ -434,10 +440,10 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
         // duplicate content — we stop.
         use crate::provider::retry::{
             is_retryable_message, is_retryable_status, is_transient_message, is_transient_status,
-            parse_retry_after, rand01, truncate, RetryConfig,
+            parse_retry_after, rand01, truncate,
         };
         use std::collections::HashMap;
-        let retry = RetryConfig::default();
+        let retry = self.retry.clone();
         let mut attempt: u32 = 0;
         let started_at = std::time::Instant::now();
         let final_usage;
@@ -456,7 +462,7 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
                 .json(&body)
                 .send();
             let send_res =
-                match tokio::time::timeout(std::time::Duration::from_secs(60), send_fut).await {
+                match tokio::time::timeout(self.header_timeout, send_fut).await {
                     Ok(res) => res,
                     Err(_elapsed) => {
                         let delay = retry.delay_for(attempt, true, None, rand01());
@@ -469,6 +475,7 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
                             retry.budget(true),
                             delay.as_secs_f64(),
                         );
+                        crate::agent::worker_events::record_retry_wait("no response headers after 60s", crate::provider::Diagnostic{ status: None, cause: Some(crate::provider::Cause::NoHeaders) }, delay.as_secs(), attempt + 1);
                         tokio::time::sleep(delay).await;
                         attempt += 1;
                         continue 'retry;
@@ -506,6 +513,7 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
                         status.as_u16(),
                         crate::provider::retry::flatten_error_body(&body_text, 100),
                     );
+                    crate::agent::worker_events::record_retry_wait(crate::provider::retry::status_category(status.as_u16()), crate::provider::Diagnostic::from_status(status.as_u16()), delay.as_secs(), attempt + 1);
                     tokio::time::sleep(delay).await;
                     attempt += 1;
                     continue 'retry;
@@ -530,6 +538,7 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
                         delay.as_secs_f64(),
                         truncate(&msg, 100),
                     );
+                    crate::agent::worker_events::record_retry_wait("transport error", crate::provider::Diagnostic::from_transport(&crate::provider::request_error_detail(&e, &self.api_key, &self.base_url)), delay.as_secs(), attempt + 1);
                     tokio::time::sleep(delay).await;
                     attempt += 1;
                     continue 'retry;
@@ -565,6 +574,7 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
                                 delay.as_secs_f64(),
                                 truncate(&msg, 100),
                             );
+                            crate::agent::worker_events::record_retry_wait("transport error", crate::provider::Diagnostic::from_transport(&msg), delay.as_secs(), attempt + 1);
                             tokio::time::sleep(delay).await;
                             attempt += 1;
                             continue 'retry;
@@ -603,6 +613,7 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
                                         delay.as_secs_f64(),
                                         truncate(&msg, 100),
                                     );
+                                    crate::agent::worker_events::record_retry_wait("transport error", crate::provider::Diagnostic::default(), delay.as_secs(), attempt + 1);
                                     tokio::time::sleep(delay).await;
                                     attempt += 1;
                                     continue 'retry;
@@ -628,6 +639,7 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
                             delay.as_secs_f64(),
                             truncate(&msg, 100),
                         );
+                        crate::agent::worker_events::record_retry_wait("transport error", crate::provider::Diagnostic::default(), delay.as_secs(), attempt + 1);
                         tokio::time::sleep(delay).await;
                         attempt += 1;
                         continue 'retry;
@@ -765,6 +777,7 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
                         retry.budget(true),
                         delay.as_secs_f64(),
                     );
+                    crate::agent::worker_events::record_retry_wait("transport error", crate::provider::Diagnostic{ status: None, cause: Some(crate::provider::Cause::StreamClosed) }, delay.as_secs(), attempt + 1);
                     tokio::time::sleep(delay).await;
                     attempt += 1;
                     continue 'retry;

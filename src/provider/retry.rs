@@ -545,3 +545,14 @@ mod tests {
         assert!(!is_transient_message("OAuth access token has expired"));
     }
 }
+
+/// Fixed diagnostic category for an HTTP status. Never includes the body.
+pub(crate) fn status_category(status: u16) -> &'static str {
+    match status {
+        429 => "rate limited",
+        500..=599 => "provider service error",
+        402 => "payment required",
+        401 | 403 => "authentication failed",
+        _ => "other",
+    }
+}

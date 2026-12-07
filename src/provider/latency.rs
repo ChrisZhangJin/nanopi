@@ -161,9 +161,10 @@ impl Provider for Timed {
             let (home, id) = (self.home.clone(), self.id.clone());
             let (account, model) = (self.account.clone(), self.model.clone());
             let kind = result.as_ref().err().map(|err| super::ErrorKind::classify(err));
+            let diag = result.as_ref().err().map(|err| super::Diagnostic::from_error(err)).unwrap_or_default();
             // Await best effort writes so workers don't exit before publishing.
             let _ = tokio::task::spawn_blocking(move || {
-                let _ = super::health::observe(&home, &account, &model, started, kind);
+                let _ = super::health::observe_detail(&home, &account, &model, started, kind, diag);
                 if kind.is_none() { let _ = record(&home, &id, visible, complete); }
             }).await;
         }

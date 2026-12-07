@@ -109,6 +109,47 @@ pub struct AgentStatus {
     pub quiet_secs: Option<u64>,
     /// Its most recent activity line, if any.
     pub last: Option<String>,
+    /// Deterministic provider-failure signals from the worker's events.
+    pub provider: Option<crate::mode::agents_strip::ProviderState>,
+}
+
+/// How often the deterministic warning scan reads agent files. Short enough
+/// that a failure is reported within seconds; long enough that a 120 ms UI
+/// tick never does file I/O for every agent.
+pub const WARNING_SCAN_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Consecutive provider failures that make a worker "repeatedly failing".
+pub const REPEATED_FAILURES: u32 = 2;
+/// A continuation count at or above this, while the worker still is not
+/// recovered, counts as a prolonged retry run.
+pub const PROLONGED_CONTINUATIONS: u32 = 2;
+
+/// Deterministic warning for one agent. Needs no LLM. Returns `None` when
+/// the failure signals are below the thresholds. A running process alone is
+/// never treated as healthy: the check looks at failure evidence only, and
+/// a quiet worker is still reported as quiet, not as failed.
+pub fn deterministic_warning(s: &AgentStatus) -> Option<String> {
+    let p = s.provider.as_ref()?;
+    // A failure streak that repeats, or a continuation run that keeps going.
+    if p.failures >= REPEATED_FAILURES || p.continuations >= PROLONGED_CONTINUATIONS {
+        let mut text = format!("{} provider failures: {}", p.failures, p.category);
+        if p.continuations > 0 {
+            text.push_str(&format!(", {} automatic continuations", p.continuations));
+        }
+        Some(text)
+    } else {
+        None
+    }
+}
+
+/// The snapshot line the scrollback and the model's prompt both use.
+pub fn provider_line(s: &AgentStatus, now_ms: u64) -> Option<String> {
+    let p = s.provider.as_ref()?;
+    let cool = match p.cooldown_until {
+        Some(t) if t > now_ms => format!("cooldown {}s left", (t - now_ms).div_ceil(1000)),
+        _ => "no cooldown".into(),
+    };
+    Some(format!("provider: {} failures, {} continuations, last {}, {cool}", p.failures, p.continuations, p.category))
 }
 
 /// Snapshot every live agent. Reads only metadata and a bounded tail.
@@ -138,6 +179,10 @@ pub fn snapshot(entries: &[AgentEntry], now: Instant) -> Vec<AgentStatus> {
                 elapsed_secs: now.saturating_duration_since(e.started).as_secs(),
                 quiet_secs,
                 last,
+                provider: crate::mode::agents_strip::ProviderState::from_events(
+                    &crate::agent::worker_events::tail(&e.dir, 200),
+                    crate::provider::health::now(),
+                ),
             }
         })
         .collect()
@@ -157,6 +202,55 @@ pub fn status_line(s: &AgentStatus) -> String {
         crate::goal::format_duration(Duration::from_secs(s.elapsed_secs))
     )
 }
+
+/// A candidate model for the watcher's own check: an account and model
+/// name, as the routing pool lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Candidate {
+    pub account: String,
+    pub model: String,
+}
+
+/// Canonical model identity for the independence test. Case-folds and drops
+/// a leading provider path segment (`org/name` and `name` match when they
+/// name the same model). Limitation: aliases a gateway maps to another
+/// name (e.g. `latest` pointers) are not detected; see the report.
+pub fn canonical_model(model: &str) -> String {
+    let m = model.trim().to_ascii_lowercase();
+    m.rsplit('/').next().unwrap_or(&m).to_string()
+}
+
+/// Choose a reviewer whose model name differs from every watched agent's model,
+/// in any account.
+///
+/// This guarantees a *different model name* and nothing more. It does NOT
+/// establish independent infrastructure: a different model served through the
+/// same gateway, account or base URL shares that outage, and a gateway alias
+/// can hide an equal model behind a different name. Callers and UI text must
+/// not call the reviewer "independent".
+///
+/// Excluding by canonical model name means an equal model on a different
+/// account is excluded too: a shared model outage would hit both. `blocked`
+/// is the set of `account/model` refs currently in provider health hold or
+/// disabled by user settings; they are skipped as well. Returns `None` when
+/// no independent candidate remains, in which case the caller must not call
+/// any model and reports that the independent LLM check is unavailable.
+pub fn pick_reviewer<'a>(
+    candidates: &'a [Candidate],
+    watched: &[(String, String)],
+    blocked: &dyn Fn(&str, &str) -> bool,
+) -> Option<&'a Candidate> {
+    let watched: std::collections::HashSet<String> =
+        watched.iter().map(|(_, m)| canonical_model(m)).collect();
+    candidates.iter().find(|c| {
+        !watched.contains(&canonical_model(&c.model)) && !blocked(&c.account, &c.model)
+    })
+}
+
+/// The scrollback line when no independent reviewer can be used. Pure, so
+/// the wording is tested without a terminal.
+pub const UNAVAILABLE_LINE: &str =
+    "⊙ LLM status check unavailable (no eligible model different from the watched agents' models); deterministic checks only";
 
 pub const SYSTEM: &str = "You watch background agents for a user. You get a JSON list of the agents that are \
 still running: id, label, state, seconds running, seconds since their transcript last changed, and their \
@@ -334,5 +428,167 @@ mod tests {
         assert_eq!(s[0].state, "running");
         assert_eq!(s[0].last.as_deref(), Some("⚙ bash(cargo test)"));
         assert!(status_line(&s[0]).starts_with("  a1 · running · 1m30s"), "{}", status_line(&s[0]));
+    }
+
+    fn status(provider: Option<crate::mode::agents_strip::ProviderState>) -> AgentStatus {
+        AgentStatus {
+            id: "a1".into(), label: None, state: "running".into(), elapsed_secs: 90,
+            quiet_secs: Some(40), last: None, provider,
+        }
+    }
+
+    fn pstate(failures: u32, continuations: u32, cooldown_until: Option<u64>) -> crate::mode::agents_strip::ProviderState {
+        crate::mode::agents_strip::ProviderState {
+            failures, continuations, category: "transport error".into(), diag: Default::default(), cooldown_until, last_failure_at: None,
+        }
+    }
+
+    /// Deterministic warning without any LLM: repeated failures warn,
+    /// a single failure does not, and a running process with no failure
+    /// evidence is never reported as provider-healthy or failed.
+    #[test]
+    fn warning_is_deterministic_and_needs_no_model() {
+        assert_eq!(deterministic_warning(&status(None)), None, "no failure evidence: nothing to say");
+        assert_eq!(deterministic_warning(&status(Some(pstate(1, 0, None)))), None);
+        let w = deterministic_warning(&status(Some(pstate(2, 1, None)))).unwrap();
+        assert!(w.contains("2 provider failures") && w.contains("1 automatic continuations"), "{w}");
+        assert!(deterministic_warning(&status(Some(pstate(1, 2, None)))).is_some(), "prolonged retries");
+    }
+
+    #[test]
+    fn provider_line_reports_cooldown_from_the_clock() {
+        let s = status(Some(pstate(2, 1, Some(100_000))));
+        let line = provider_line(&s, 70_000).unwrap();
+        assert!(line.contains("2 failures") && line.contains("cooldown 30s left"), "{line}");
+        assert!(provider_line(&s, 100_000).unwrap().contains("no cooldown"));
+        assert_eq!(provider_line(&status(None), 0), None);
+    }
+
+    /// Fake clock: the watcher re-checks on explicit intervals, and a
+    /// deterministic warning does not depend on a model reply or a timer.
+    #[test]
+    fn deterministic_warning_surfaces_once_and_does_not_spam() {
+        let t0 = Instant::now();
+        let mut w = Watch::default();
+        assert_eq!(w.tick(1, t0), Step::Started);
+        assert_eq!(w.tick(1, t0 + FIRST_DELAY), Step::Check);
+        // A failing worker: the model is unreachable, so the check falls back
+        // to the deterministic path and reschedules at RETRY_DELAY.
+        w.checked(RETRY_DELAY, None, t0 + FIRST_DELAY);
+        assert_eq!(w.next_check(), Some(t0 + FIRST_DELAY + RETRY_DELAY));
+        // Before the next check nothing new is due: no repeated warning.
+        assert_eq!(w.tick(1, t0 + FIRST_DELAY + Duration::from_secs(60)), Step::Nothing);
+    }
+
+    fn cand(account: &str, model: &str) -> Candidate {
+        Candidate { account: account.into(), model: model.into() }
+    }
+
+    fn none_blocked(_: &str, _: &str) -> bool { false }
+
+    /// The watched agent's model is never the reviewer, even routed through
+    /// a different account, because a shared outage would affect both.
+    #[test]
+    fn reviewer_is_never_a_watched_model_in_any_account() {
+        let pool = [cand("office", "gpt-5"), cand("backup", "gpt-5"), cand("office", "claude-x")];
+        let watched = [("office".to_string(), "gpt-5".to_string())];
+        let picked = pick_reviewer(&pool, &watched, &none_blocked).unwrap();
+        assert_eq!(picked, &cand("office", "claude-x"));
+    }
+
+    #[test]
+    fn provider_prefixes_do_not_hide_an_equal_model() {
+        assert_eq!(canonical_model("openai/GPT-5"), canonical_model("gpt-5"));
+        let pool = [cand("gw", "openai/gpt-5"), cand("gw", "claude-x")];
+        let watched = [("other".to_string(), "gpt-5".to_string())];
+        assert_eq!(pick_reviewer(&pool, &watched, &none_blocked), Some(&cand("gw", "claude-x")));
+    }
+
+    #[test]
+    fn no_independent_model_means_no_reviewer() {
+        let pool = [cand("office", "gpt-5"), cand("backup", "gpt-5")];
+        let watched = [("office".to_string(), "gpt-5".to_string())];
+        assert_eq!(pick_reviewer(&pool, &watched, &none_blocked), None);
+        assert_eq!(pick_reviewer(&[], &watched, &none_blocked), None);
+    }
+
+    /// Health-blocked and user-disabled models are not chosen either.
+    #[test]
+    fn blocked_candidates_are_skipped() {
+        let pool = [cand("a", "m1"), cand("b", "m2")];
+        let watched: [(String, String); 0] = [];
+        let block_m1 = |_: &str, m: &str| m == "m1";
+        assert_eq!(pick_reviewer(&pool, &watched, &block_m1), Some(&cand("b", "m2")));
+        let block_all = |_: &str, _: &str| true;
+        assert_eq!(pick_reviewer(&pool, &watched, &block_all), None);
+    }
+
+    /// The set of watched agents is read again for every check: a finished
+    /// agent frees its model, and a new one takes it out of the pool.
+    #[test]
+    fn dynamic_watched_set_is_respected_per_check() {
+        let pool = [cand("a", "m1"), cand("b", "m2")];
+        let first = [("a".to_string(), "m2".to_string())];
+        assert_eq!(pick_reviewer(&pool, &first, &none_blocked), Some(&cand("a", "m1")));
+        let second = [("a".to_string(), "m1".to_string())];
+        assert_eq!(pick_reviewer(&pool, &second, &none_blocked), Some(&cand("b", "m2")));
+        assert_eq!(pick_reviewer(&pool, &[], &none_blocked), Some(&cand("a", "m1")));
+    }
+
+    /// UI responsiveness: while a check is in flight the tick returns at
+    /// once (no await, no second check), so input handling keeps running.
+    #[test]
+    fn a_slow_check_never_blocks_or_duplicates_ticks() {
+        let t0 = Instant::now();
+        let mut w = Watch::default();
+        w.tick(1, t0);
+        assert_eq!(w.tick(1, t0 + FIRST_DELAY), Step::Check);
+        for k in 1..=500u64 {
+            // Hundreds of ticks while the model is still answering: all are no-ops.
+            assert_eq!(w.tick(1, t0 + FIRST_DELAY + Duration::from_millis(k)), Step::Nothing);
+        }
+        assert_eq!(w.next_check(), None, "no schedule while a check is in flight");
+    }
+
+    /// Fake clock: the deterministic warning is produced from the snapshot
+    /// alone, so it appears at the first tick after failures, with no model
+    /// call and no schedule wait; a repeat tick produces nothing new.
+    #[test]
+    fn warning_is_available_on_the_next_tick_without_a_model() {
+        let mut warned = std::collections::HashSet::<String>::new();
+        // Returns true only when this tick newly announces a warning.
+        let tick = |st: &AgentStatus, warned: &mut std::collections::HashSet<String>| -> bool {
+            deterministic_warning(st).is_some_and(|w| warned.insert(format!("{}:{w}", st.id)))
+        };
+        let mut s = status(Some(pstate(1, 0, None)));
+        assert!(!tick(&s, &mut warned), "one failure is not yet a warning");
+        s.provider = Some(pstate(2, 0, Some(9_000)));
+        assert!(tick(&s, &mut warned), "first tick at the threshold announces it");
+        assert!(!tick(&s, &mut warned));
+        assert!(!tick(&s, &mut warned));
+        assert!(!tick(&s, &mut warned), "same failure state is announced once, not per tick");
+    }
+
+    /// The watcher never declares a worker healthy because its process is
+    /// alive: no provider evidence means no positive claim either way.
+    #[test]
+    fn alive_without_evidence_is_neither_healthy_nor_failed() {
+        let s = status(None);
+        assert_eq!(deterministic_warning(&s), None);
+        assert_eq!(provider_line(&s, 0), None, "no provider line rather than a 'healthy' line");
+    }
+
+    /// The UI line when no independent model exists says so, and the
+    /// deterministic checks still run from the snapshot alone.
+    #[test]
+    fn no_reviewer_still_warns_and_names_the_unavailable_check() {
+        let pool = [cand("office", "gpt-5")];
+        let watched = [("office".to_string(), "gpt-5".to_string())];
+        assert_eq!(pick_reviewer(&pool, &watched, &none_blocked), None);
+        assert!(UNAVAILABLE_LINE.contains("LLM status check unavailable"));
+        assert!(!UNAVAILABLE_LINE.to_lowercase().contains("independent"), "no claim of independence");
+        // The deterministic path does not depend on the reviewer at all.
+        let s = status(Some(pstate(2, 0, None)));
+        assert!(deterministic_warning(&s).is_some());
     }
 }

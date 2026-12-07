@@ -2643,6 +2643,12 @@ fn worker_block(reg: &AgentRegistry, spec: &ChildLaunchSpec, account: &str, mode
         .or_else(|| (reg.remaining_tokens(&spec.budget, account, model) == Some(0)).then(|| "budget".into()))
 }
 
+/// The block rule dispatch applies to a worker model, for the watcher's own
+/// reviewer choice. Same function as dispatch, so the two cannot diverge.
+pub(crate) fn worker_block_for_watch(reg: &AgentRegistry, spec: &ChildLaunchSpec, account: &str, model: &str) -> Option<String> {
+    worker_block(reg, spec, account, model)
+}
+
 /// `worker_block` without the provider-health cooldown: a hold that only
 /// a wait (not a different route) resolves.
 fn hard_block(reg: &AgentRegistry, spec: &ChildLaunchSpec, account: &str, model: &str) -> Option<String> {
@@ -2669,11 +2675,38 @@ fn retry_in_secs(block: &str) -> Option<u64> {
     block[i..].split_once("s)")?.0.parse().ok()
 }
 
+#[cfg(test)]
+pub(crate) fn retry_in_secs_for_test(block: &str) -> Option<u64> { retry_in_secs(block) }
+
 /// A health-only block that a short in-place wait resolves.
 fn short_cooldown(reg: &AgentRegistry, spec: &ChildLaunchSpec, account: &str, model: &str) -> Option<u64> {
     if hard_block(reg, spec, account, model).is_some() { return None; }
     let block = spec.health_home.as_deref().and_then(|home| crate::provider::health::snapshot(home).block(account, model))?;
     retry_in_secs(&block).filter(|&s| s <= MAX_COOLDOWN_WAIT_SECS)
+}
+
+/// HTTP status / network cause of a failed child, read from the adapter-owned
+/// prefix of the child's error string. Never carries provider text.
+fn failure_diag(out: &ToolOutput) -> crate::provider::Diagnostic {
+    out.metadata.as_ref().and_then(|m| m.get("error")).and_then(Value::as_str)
+        .map(crate::provider::Diagnostic::from_error).unwrap_or_default()
+}
+
+/// Fixed category text for a transient failure kind (no provider text).
+fn transient_category(kind: ErrorKind) -> String {
+    match kind {
+        ErrorKind::RateLimit => "rate limited",
+        ErrorKind::Server => "provider service error",
+        ErrorKind::Connect => "connection failed",
+        ErrorKind::Network => "response interrupted or timed out",
+        ErrorKind::ModelUnavailable => "model unavailable",
+        _ => "other",
+    }.into()
+}
+
+fn now_millis() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 fn transient(kind: ErrorKind) -> bool {
@@ -2716,6 +2749,7 @@ impl WorkerPlan {
         let mut command = self.program.command();
         command.args(build_child_args(&limits, dir, &self.tools, Some(endpoint))).current_dir(cwd);
         configure_child_env(&mut command, &self.spec, Some(endpoint), id);
+        command.env(crate::agent::worker_events::DIR_ENV, dir);
         command
     }
 
@@ -3158,6 +3192,7 @@ fn prepare_routed_run(
         ))
         .current_dir(&child_cwd);
     configure_child_env(&mut command, &l.spec, endpoint.as_ref(), &id);
+    command.env(crate::agent::worker_events::DIR_ENV, &dir);
 
     Ok(PreparedRun {
         id,
@@ -3291,6 +3326,12 @@ pub(crate) async fn run_body(reg: &AgentRegistry, prepared: PreparedRun) -> Tool
         }
         let Some(cmd) = command.take() else { unreachable!("each attempt has a command") };
         reg.set_state(&id, AgentState::Running);
+        // A fresh route starts a new attempt; a same-route restart after an
+        // absorbed failure resumes the streak (readers clear it on success).
+        let kind = if resuming { crate::agent::worker_events::Kind::Resume } else { crate::agent::worker_events::Kind::AttemptStart };
+        let _ = crate::agent::worker_events::append(&dir, &crate::agent::worker_events::Event { diag: Default::default(),
+            at: now_millis(), kind, category: None, count: None, wait_secs: None, attempt: plan.as_ref().map(|p| p.attempt),
+        });
         // No grant while queued. Revoke it before any retry or terminal state.
         let grant = McpGrant::acquire(&mcp, &id);
         sg.clock.start(WorkerPhase::Execution);
@@ -3306,6 +3347,11 @@ pub(crate) async fn run_body(reg: &AgentRegistry, prepared: PreparedRun) -> Tool
             .unwrap_or(ErrorKind::Other);
         if let Some(ep) = &endpoint {
             out.content = redact(&out.content, ep);
+            if out.is_error {
+                // A failed child's text can echo provider URLs or tokens the
+                // two literal replacements above do not know about.
+                out.content = out.content.lines().map(crate::provider::scrub_error_text).collect::<Vec<_>>().join("\n");
+            }
             if let Some(meta) = &mut out.metadata {
                 if meta.get("usage").is_some_and(Value::is_object) {
                     reg.record_worker_usage(&ep.account_id, &ep.model, &meta["usage"]);
@@ -3315,7 +3361,7 @@ pub(crate) async fn run_body(reg: &AgentRegistry, prepared: PreparedRun) -> Tool
                 meta["account"] = json!(ep.account_id);
                 meta["model"] = json!(ep.model);
                 for key in ["stderr_tail", "error"] {
-                    if let Some(text) = meta[key].as_str() { meta[key] = json!(redact(text, ep)); }
+                    if let Some(text) = meta[key].as_str() { meta[key] = json!(crate::provider::scrub_error_text(&redact(text, ep))); }
                 }
             }
             if kind == ErrorKind::Auth && policy.health_home.as_deref().is_none_or(|home| {
@@ -3354,6 +3400,17 @@ pub(crate) async fn run_body(reg: &AgentRegistry, prepared: PreparedRun) -> Tool
                 let secs = hinted.unwrap_or(AUTO_CONTINUE_BACKOFF_SECS * u64::from(auto_continues))
                     .min(MAX_COOLDOWN_WAIT_SECS).min(timeout.as_secs());
                 let note = format!("auto-continue {auto_continues}/{MAX_AUTO_CONTINUES}: provider {kind_name} on {label} → {label}");
+                // Best effort: telemetry never fails the worker.
+                let attempt_no = plan.attempt;
+                let category = crate::agent::worker_events::sanitize_category(&transient_category(kind));
+                let _ = crate::agent::worker_events::append(&dir, &crate::agent::worker_events::Event { diag: failure_diag(&out),
+                    at: now_millis(), kind: crate::agent::worker_events::Kind::ProviderFailure,
+                    category: Some(category), count: Some(auto_continues), wait_secs: None, attempt: Some(attempt_no),
+                });
+                let _ = crate::agent::worker_events::append(&dir, &crate::agent::worker_events::Event { diag: Default::default(),
+                    at: now_millis(), kind: crate::agent::worker_events::Kind::AutoContinue,
+                    category: None, count: Some(auto_continues), wait_secs: Some(secs), attempt: Some(attempt_no),
+                });
                 plan.attempt += 1;
                 let route = RouteRecord {
                     account: Some(ep.account_id.clone()), model: Some(ep.model.clone()),
@@ -3407,6 +3464,25 @@ pub(crate) async fn run_body(reg: &AgentRegistry, prepared: PreparedRun) -> Tool
 
     let mut timings = std::mem::take(&mut sg.clock).timings();
     timings.publish(&dir, WORKER_TIMINGS);
+    // A terminal provider failure: the attempt ended without continuation.
+    // Only a fixed category is recorded, never the provider's text.
+    if out.metadata.as_ref().and_then(|m| m.get("status")).and_then(|v| v.as_str()) == Some("failed") {
+        if let Some(kind) = out.metadata.as_ref().and_then(|m| serde_json::from_value::<ErrorKind>(m["error_kind"].clone()).ok()) {
+            if transient(kind) {
+                let _ = crate::agent::worker_events::append(&dir, &crate::agent::worker_events::Event { diag: failure_diag(&out),
+                    at: now_millis(), kind: crate::agent::worker_events::Kind::ProviderFailure,
+                    category: Some(crate::agent::worker_events::sanitize_category(&transient_category(kind))),
+                    count: Some(auto_continues), wait_secs: None, attempt: plan.as_ref().map(|p| p.attempt),
+                });
+            }
+        }
+    }
+    if out.metadata.as_ref().and_then(|m| m.get("status")).and_then(|v| v.as_str()) == Some("completed") && auto_continues > 0 {
+        let _ = crate::agent::worker_events::append(&dir, &crate::agent::worker_events::Event { diag: Default::default(),
+            at: now_millis(), kind: crate::agent::worker_events::Kind::Recovered,
+            category: None, count: Some(auto_continues), wait_secs: None, attempt: plan.as_ref().map(|p| p.attempt),
+        });
+    }
 
     let status = out
         .metadata
@@ -5207,6 +5283,35 @@ mod tests {
             !a.iter().any(|x| x.contains("SECRET")),
             "api key must not contain argv: {a:?}"
         );
+    }
+
+    /// The worker reads the HTTP status / cause from the adapter-owned prefix
+    /// of the child's error, never from its body, and a failed child's text
+    /// is scrubbed of URLs and tokens before the parent shows it.
+    #[test]
+    fn failure_diag_comes_from_the_error_prefix_only() {
+        let out = |msg: &str| failed_output(msg, "");
+        assert_eq!(failure_diag(&out("provider error: HTTP 503: x")).status, Some(503));
+        assert_eq!(failure_diag(&out("provider error: provider transport failed: tls handshake")).cause,
+            Some(crate::provider::Cause::Tls));
+        assert!(failure_diag(&out("exit code 1: connection refused")).is_empty());
+        assert!(failure_diag(&ToolOutput { content: String::new(), is_error: true, metadata: None, images: vec![] }).is_empty());
+        let scrubbed = crate::provider::scrub_error_text("Agent failed: see https://u:p@h.example/x?k=1 now");
+        assert!(!scrubbed.contains("h.example") && !scrubbed.contains("u:p"), "{scrubbed}");
+    }
+
+    /// Integration regression: the real health block, with a `last:`
+    /// diagnostic, must still yield the cooldown the worker waits out.
+    #[test]
+    fn health_block_with_a_last_diagnostic_still_yields_the_retry_hint() {
+        let home = tempfile::tempdir().unwrap();
+        crate::provider::health::observe_detail(home.path(), "alpha", "gpt-5.4",
+            crate::provider::health::now(), Some(crate::provider::ErrorKind::Network),
+            crate::provider::Diagnostic::from_error("provider transport failed: send timeout: no response headers after 60s")).unwrap();
+        let block = crate::provider::health::snapshot(home.path()).block("alpha", "gpt-5.4").unwrap();
+        assert!(block.contains("recorded failure: no response headers after 60s (raw error text omitted)"), "{block}");
+        let secs = retry_in_secs(&block).expect("retry hint must still parse");
+        assert!((1..=30).contains(&secs), "{secs}");
     }
 
     #[test]

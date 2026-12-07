@@ -1287,6 +1287,10 @@ struct App {
     agent_watch_conn: Option<(String, String, String)>,
     /// Watch lines waiting for an idle moment to be printed.
     agent_watch_lines: Vec<(String, Color)>,
+    /// Deterministic warnings already printed (`agent:warning`), so none repeats.
+    agent_watch_warned: std::collections::HashSet<String>,
+    /// Next time the deterministic warning scan may read agent files.
+    agent_watch_scan_due: Option<std::time::Instant>,
     settings_menu: Option<MenuState<SettingsRow>>,
     keybindings_menu: Option<MenuState<crate::keys::ActionId>>,
     capture_key_for: Option<crate::keys::ActionId>,
@@ -1324,10 +1328,20 @@ struct App {
     goal_done: Option<crate::goal::Finished>,
     goal_gen: u64,
     goal_eval: Option<tokio::task::JoinHandle<GoalEvalResult>>,
+    /// A `/goal` waiting on its preflight alignment interview. Nothing
+    /// of the goal runs while this is set; the confirmed agreement is
+    /// what finally starts it.
+    goal_prep: Option<GoalPrep>,
+    /// The first goal turn, ready but waiting for an idle session (a
+    /// turn was still running when the agreement was confirmed).
+    goal_kickoff: Option<String>,
     /// `/loop`: the running loop, and whether the current turn is one
     /// of its iterations.
     loop_state: Option<crate::loops::LoopState>,
     loop_turn: bool,
+    /// The next `StartTurn` was typed by the user (keyboard), so it is
+    /// attended even while a goal is live: `ask_user` stays available.
+    user_typed_turn: bool,
     /// `schedule_wakeup` is registered on the agent (self-paced loop).
     wakeup_tool_on: bool,
     /// Tool calls the current turn has made, `schedule_wakeup` aside —
@@ -1629,6 +1643,8 @@ impl App {
             agent_watch_task: None,
             agent_watch_conn: None,
             agent_watch_lines: Vec::new(),
+            agent_watch_warned: std::collections::HashSet::new(),
+            agent_watch_scan_due: None,
             settings_menu: None,
             keybindings_menu: None,
             capture_key_for: None,
@@ -1649,8 +1665,11 @@ impl App {
             goal_done: None,
             goal_gen: 0,
             goal_eval: None,
+            goal_prep: None,
+            goal_kickoff: None,
             loop_state: None,
             loop_turn: false,
+            user_typed_turn: false,
             wakeup_tool_on: false,
             turn_tool_calls: 0,
             background_pending: false,
@@ -1989,6 +2008,9 @@ enum KeyAction {
     OpenAgentPanel(String),
     /// Esc on an empty idle prompt, or `/agents close`.
     CloseAgentPanel,
+    /// Esc on an empty idle prompt (or `/goal clear`) while a `/goal`
+    /// alignment interview is still asking: nothing was started.
+    CancelGoalPrep,
     /// PgUp (+1) / PgDn (-1): scroll the panel by a page.
     ScrollAgentPanel(i32),
     /// `/memory …` (raw arguments).
@@ -2306,6 +2328,21 @@ fn interpret_key(app: &mut App, k: KeyEvent) -> KeyAction {
         && app.status != Status::Streaming
     {
         return KeyAction::Loop(crate::loops::LoopCmd::Stop);
+    }
+
+    // ── Esc on an empty, idle prompt aborts a `/goal` alignment
+    // interview: nothing was started, so there is nothing to undo but
+    // the questions. (The overlay's own Esc does the same while a
+    // question is open.)
+    if k.code == KeyCode::Esc
+        && k.modifiers.is_empty()
+        && app.goal_prep.is_some()
+        && app.input.is_empty()
+        && app.palette.is_none()
+        && app.model_picker.is_none()
+        && app.status != Status::Streaming
+    {
+        return KeyAction::CancelGoalPrep;
     }
 
     // ── Esc double-tap → open fork picker ───────────────────────────
@@ -2838,18 +2875,43 @@ fn sync_palette(app: &mut App) {
     }
     let full = app.input.as_string();
     let first_line = slash_line(&full);
-    if let Some((prefix, items)) = (first_line.starts_with('/') && !full.contains('\n'))
+    // A filesystem path is not a command. `slash_line` trims, so the
+    // pasted line `␣/tmp/nexusterm-paste-….png` used to read as a
+    // `/tmp/…` command here: the palette opened with filter
+    // `tmp/…png`, showed "(no matches)", and — the worse half — the
+    // open overlay squeezed the input box to one row that rendered
+    // only the LAST wrapped segment (`…3ce42b.png (line 1/1)`). The
+    // buffer was intact; the display lied about what would be sent.
+    // Gate on the same vocabulary `classify_submission` refuses on, so
+    // the palette and dispatch can no longer disagree about what a
+    // command looks like: the first token must be absent (bare `/`
+    // while typing) or a name a command could actually have —
+    // `looks_like_command_word` rejects `/` and `.`, i.e. every
+    // filesystem path. `␣/sessions` (leading whitespace stays
+    // meaningless) and `/image /tmp/x.png` (only the FIRST token is
+    // judged) still open the palette.
+    let first_token = first_line.strip_prefix('/').and_then(|r| r.split_whitespace().next());
+    let command_shaped = first_token.map_or(true, looks_like_command_word);
+    if let Some((prefix, items)) = (first_line.starts_with('/') && command_shaped && !full.contains('\n'))
         .then(|| argument_candidates(first_line, crate::paths::nanopi_home().as_deref(), &crate::profile::current()))
         .flatten()
     {
         app.palette = Some(MenuState::new(items));
         app.palette_arg_prefix = Some(prefix);
     } else if let Some(after_slash) = first_line.strip_prefix('/') {
-        if app.palette_arg_prefix.take().is_some() || app.palette.is_none() {
-            app.palette = Some(MenuState::new(palette_items(app)));
-        }
-        if let Some(m) = app.palette.as_mut() {
-            m.set_filter(after_slash.split_whitespace().next().unwrap_or(""));
+        if !command_shaped {
+            // Not command-shaped at all (first token is a path): close
+            // any palette a previous state left open instead of
+            // filtering it down to "(no matches)".
+            app.palette = None;
+            app.palette_arg_prefix = None;
+        } else {
+            if app.palette_arg_prefix.take().is_some() || app.palette.is_none() {
+                app.palette = Some(MenuState::new(palette_items(app)));
+            }
+            if let Some(m) = app.palette.as_mut() {
+                m.set_filter(after_slash.split_whitespace().next().unwrap_or(""));
+            }
         }
     } else {
         app.palette = None;
@@ -4058,6 +4120,36 @@ fn interactive_orchestrator_registry(app: &App) -> ToolRegistry {
     r
 }
 
+/// Whether the turn about to start is driven by unattended automation:
+/// a live (not paused) `/goal`, or a `/loop` iteration. A paused goal
+/// waits for the user, and a plain chat turn between loop iterations
+/// has the user at the keyboard, so both keep `ask_user`.
+///
+/// Milestone-2 hook: a preflight interview (interactive, read-only
+/// preparation and goal acceptance/evidence agreement before `/goal`
+/// starts; a lighter one for `/loop`) belongs BEFORE automation flips
+/// this to true — i.e. in `handle_goal_cmd`/`handle_loop_cmd` before
+/// the kickoff `StartTurn`, while `ask_user` is still available.
+fn unattended_automation_turn(app: &App) -> bool {
+    app.goal.as_ref().is_some_and(|g| g.paused.is_none()) || (app.loop_turn && app.loop_state.is_some())
+}
+
+/// Show or hide `ask_user` in the model's tool schemas for one turn.
+/// The registry keeps the tool (so `/orchestrator` save/restore and
+/// the system prompt stay as they are); only `context.tools`, what the
+/// request declares, changes. Nothing happens without `ask_user`
+/// registered, so non-orchestrator and print-mode agents are untouched.
+fn set_ask_user_schema_visible(agent: &mut Agent, visible: bool) {
+    const NAME: &str = "ask_user";
+    let Some(tool) = agent.registry.get(NAME) else { return };
+    let present = agent.context.tools.iter().any(|t| t.name == NAME);
+    if visible && !present {
+        agent.context.tools.push(tool.spec());
+    } else if !visible && present {
+        agent.context.tools.retain(|t| t.name != NAME);
+    }
+}
+
 /// The system prompt base for `agent` as its registry stands, in the
 /// given mode — **the one place the TUI recomposes it**, so the MCP
 /// catalogue is applied by construction wherever that happens.
@@ -4238,6 +4330,13 @@ fn ask_user_tick(app: &mut App) -> AskUserTick {
     }
     while let Ok(request) = app.ask_user_rx.try_recv() {
         if request.is_abandoned() {
+            continue;
+        }
+        if app.ask_user_tool.is_unattended() {
+            // Defensive: the tool refuses before sending while
+            // automation runs, but a request that slipped through must
+            // never open a prompt nobody will answer.
+            request.answer(crate::tool::ask_user::AskUserReply::Cancelled);
             continue;
         }
         let view = crate::mode::ask_user::AskView::new(request.questions.clone());
@@ -4758,6 +4857,8 @@ async fn run_app(
                                 if let Some(g) = app.goal.as_mut() {
                                     g.resume_on_user_prompt();
                                 }
+                                // Typed by the user: they are here to answer.
+                                app.user_typed_turn = true;
                             }
                             handle_action(action, app, term, &agent_slot,
                                           &mut ag_rx, &mut steer_tx_slot, &mut follow_up_slot,
@@ -5064,7 +5165,7 @@ async fn handle_action(
             }
         }
         KeyAction::Goal(cmd) => {
-            if let Some(text) = handle_goal_cmd(term, app, cmd)? {
+            if let Some(text) = handle_goal_cmd(term, app, agent_slot, cmd)? {
                 if app.status != Status::Streaming && turn_task.is_none() {
                     Box::pin(handle_action(
                         KeyAction::StartTurn(text),
@@ -5078,21 +5179,20 @@ async fn handle_action(
         }
         KeyAction::Loop(cmd) => handle_loop_cmd(term, app, cmd)?,
         KeyAction::GoalInline { preamble, condition } => {
-            let busy = app.status == Status::Streaming || turn_task.is_some();
-            if let Some(kickoff) = handle_goal_cmd(term, app, crate::goal::GoalCmd::Set(condition))? {
-                if !busy {
-                    let text = if preamble.is_empty() { kickoff } else { format!("{preamble}\n\n{kickoff}") };
-                    Box::pin(handle_action(
-                        KeyAction::StartTurn(text),
-                        app, term, agent_slot, ag_rx, steer_tx, follow_up, cancel, turn_task,
-                    ))
-                    .await?;
-                } else {
-                    if !preamble.is_empty() {
-                        steer_or_queue(term, steer_tx.as_ref(), follow_up, preamble).await?;
-                    }
-                    dim_line(term, "  (a turn is running — the goal is checked when it ends)")?;
-                }
+            // The same alignment interview as `/goal`, with the text the
+            // user wrote before the `/goal` line sent only once the
+            // goal is confirmed — nothing runs before that.
+            let lines = begin_goal_prep(app, condition, preamble, goal_scout(agent_slot));
+            print_prep_lines(term, lines)?;
+            spawn_goal_interview(app);
+        }
+        KeyAction::CancelGoalPrep => {
+            if let Some(p) = app.goal_prep.take() {
+                close_open_ask_user(app);
+                app.goal_kickoff = None;
+                goal_line(term, &format!("◎ goal not started — alignment cancelled: {}", p.condition), Color::Yellow)?;
+                let lines = restore_previous_goal(app, p.previous, &p.condition);
+                print_prep_lines(term, lines)?;
             }
         }
         KeyAction::OpenAgentPanel(id) => open_agent_panel(term, app, &id)?,
@@ -6864,6 +6964,7 @@ async fn handle_action(
         KeyAction::SteerTurn(msg) if compacting(app) || !app.compact_queue.is_empty() => app.compact_queue.push_back(msg),
         KeyAction::StartTurn(msg) => {
             if app.status == Status::Streaming {
+                app.user_typed_turn = false;
                 return Ok(());
             }
             if std::mem::take(&mut app.retry_turn_starting) {
@@ -6876,6 +6977,12 @@ async fn handle_action(
                 render_prompt_echo(term, app, &msg)?;
             }
             app.turn_tool_calls = 0;
+            // Unattended /goal or /loop turn: nobody can answer
+            // ask_user, so hide it and make stale calls fail fast.
+            // Recomputed every turn, so it comes back by itself once
+            // automation ends or pauses for the user.
+            let unattended = !std::mem::take(&mut app.user_typed_turn) && unattended_automation_turn(app);
+            app.ask_user_tool.set_unattended(unattended);
             let (tx, rx) = mpsc::channel::<AgentEvent>(64);
             let (steer_tx_inner, steer_rx) = mpsc::channel::<SteerMessage>(32);
             let ct = CancellationToken::new();
@@ -6885,6 +6992,7 @@ async fn handle_action(
                 let mut guard = agent_task_slot.lock().await;
                 let mut a = guard.take().ok_or_else(|| "agent slot empty".to_string())?;
                 drop(guard);
+                set_ask_user_schema_visible(&mut a, !unattended);
                 let result = a.run_turn(&msg, &tx, Some(ct_task), Some(steer_rx)).await;
                 let mut guard = agent_task_slot.lock().await;
                 *guard = Some(a);
@@ -7499,10 +7607,12 @@ fn reload_extensions_guarded(
 // one from the tick when the session is idle.
 
 /// What a goal evaluation sends back: the goal generation it was made
-/// for, the tool calls of the judged turn, and the verdict.
+/// for, the tool calls of the judged turn, the blocker the turn asked
+/// about if any (a decision only the user can make), and the verdict.
 type GoalEvalResult = (
     u64,
     usize,
+    Option<String>,
     Result<(crate::goal::Evaluation, crate::event::Usage), String>,
 );
 
@@ -7522,8 +7632,21 @@ fn goal_line(term: &mut Term, text: &str, color: Color) -> Result<()> {
 fn goal_status_lines(app: &App, now: std::time::Instant) -> Vec<String> {
     use crate::goal::format_duration as fd;
     let mut out = Vec::new();
+    if let Some(p) = &app.goal_prep {
+        out.push(format!("◎ aligning goal (not started): {}", p.condition));
+        out.push("  the alignment interview is asking; nothing runs until you confirm".into());
+        if let Some(g) = &p.previous {
+            out.push(format!("  replaces the goal: {} (resumes if you cancel)", g.condition));
+        }
+        return out;
+    }
     if let Some(g) = &app.goal {
         out.push(format!("◎ goal: {}", g.condition));
+        if let Some(a) = &g.agreement {
+            for l in a.lines().into_iter().skip(1) {
+                out.push(format!("  {l}"));
+            }
+        }
         let mut l = format!(
             "  running {} · {} turn(s) evaluated · {} tokens",
             fd(now.duration_since(g.started)),
@@ -7617,6 +7740,9 @@ fn goal_loop_segments(app: &App, now: std::time::Instant) -> Vec<String> {
             "◐ to background after this turn".to_string()
         });
     }
+    if app.goal_prep.is_some() {
+        out.push("◎ goal: aligning".to_string());
+    }
     if let Some(g) = &app.goal {
         out.push(if g.paused.is_some() {
             "◎ goal paused".to_string()
@@ -7691,8 +7817,264 @@ fn abort_goal_eval(app: &mut App) {
     }
 }
 
+// ── /goal's preflight alignment interview ───────────────────────────
+//
+// `/goal <condition>` no longer starts on the condition alone. The
+// condition goes through a short, read-only alignment interview
+// (`crate::goal::run_interview`) whose answers become a goal agreement:
+// outcome, out of scope, assumptions, and every mandatory criterion
+// with the evidence that proves it. Only an explicit "confirm" answer
+// starts the goal — with the agreement carried by the kickoff, every
+// continuation and the evaluator, so all three judge the same criteria.
+//
+// The interview runs in its own task and reports through `rx`; this
+// code only moves state on a tick. Nothing here writes to the
+// repository: `crate::goal::scout` reads a few files and the only actor
+// is the user, through the `ask_user` overlay that is already available
+// before automation starts.
+
+/// A `/goal` waiting on its alignment interview.
+struct GoalPrep {
+    condition: String,
+    /// Text that came with the command (an inline `/goal` line): it goes
+    /// out with the kickoff, once confirmed — never before.
+    preamble: String,
+    /// The goal this one replaces, restored if the interview is
+    /// cancelled. Taken out of `app.goal` meanwhile, so none of it can
+    /// drive a turn during the interview.
+    previous: Option<crate::goal::Goal>,
+    /// What the conversation already settled when the interview began
+    /// (the check it names, the area it is about), so those are not
+    /// asked about. Read once, here: the conversation goes on changing
+    /// and a mid-interview read would be another moving part.
+    scout: crate::goal::Scout,
+    tx: tokio::sync::mpsc::UnboundedSender<crate::goal::InterviewEvent>,
+    rx: tokio::sync::mpsc::UnboundedReceiver<crate::goal::InterviewEvent>,
+}
+
+/// What one tick of the interview did: lines for scrollback, and the
+/// kickoff prompt once the goal may start.
+#[derive(Default)]
+struct GoalPrepTick {
+    lines: Vec<(String, Color)>,
+    kickoff: Option<String>,
+}
+
+fn prep_color(line: &str) -> Color {
+    if line.starts_with('◎') {
+        Color::Magenta
+    } else {
+        Color::DarkGray
+    }
+}
+
+/// The state half of starting the interview: moves the current goal out
+/// of the way (remembered for cancel) and opens the event channel. The
+/// caller then spawns `crate::goal::run_interview` on it.
+fn begin_goal_prep(
+    app: &mut App,
+    condition: String,
+    preamble: String,
+    scout: crate::goal::Scout,
+) -> Vec<(String, Color)> {
+    abort_goal_eval(app);
+    app.goal_gen += 1;
+    // A kickoff that had not started yet belongs to the goal this one
+    // replaces, and must never run under the new agreement.
+    app.goal_kickoff = None;
+    let mut previous = app.goal.take();
+    // A second `/goal` while the first is still being aligned: the goal
+    // being replaced is the one the first interview was replacing.
+    if let Some(old) = app.goal_prep.take() {
+        previous = old.previous.or(previous);
+    }
+    // The questions go through the same overlay as a model's
+    // `ask_user`; one left open by the previous interview (or by a turn
+    // that is going away) must not block this one.
+    close_open_ask_user(app);
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    app.goal_prep = Some(GoalPrep { condition: condition.clone(), preamble, previous, scout, tx, rx });
+    let mut lines = vec![(
+        format!("◎ goal not set yet — aligning it first: {condition}"),
+        Color::Magenta,
+    )];
+    lines.push((
+        "  read-only scouting of the repository and the conversation, then only what they leave open \
+         · nothing runs until you confirm · Esc or /goal clear cancels"
+            .to_string(),
+        Color::DarkGray,
+    ));
+    if let Some(g) = app.goal_prep.as_ref().and_then(|p| p.previous.as_ref()) {
+        lines.push((
+            format!("  it replaces the goal <{}>: that goal waits, and resumes if you cancel", g.condition),
+            Color::DarkGray,
+        ));
+    }
+    lines
+}
+
+/// Answer the open `ask_user` overlay as cancelled. Only the interview
+/// path calls this, and only when the interview itself is going away;
+/// on a model's question it is a cancelled answer, which the tool
+/// already reports as such.
+fn close_open_ask_user(app: &mut App) -> bool {
+    match app.ask_user.take() {
+        Some(p) => {
+            p.request.answer(crate::tool::ask_user::AskUserReply::Cancelled);
+            true
+        }
+        None => false,
+    }
+}
+
+/// The state half of [`poll_goal_prep`]: drain what the interview
+/// reported, and — on a confirmation only — install the goal and hand
+/// back its kickoff prompt.
+fn goal_prep_tick(app: &mut App, idle: bool) -> GoalPrepTick {
+    let mut out = GoalPrepTick::default();
+    let mut done = None;
+    if let Some(p) = app.goal_prep.as_mut() {
+        while let Ok(ev) = p.rx.try_recv() {
+            match ev {
+                crate::goal::InterviewEvent::Lines(ls) => {
+                    out.lines.extend(ls.into_iter().map(|l| {
+                        let c = prep_color(&l);
+                        (l, c)
+                    }));
+                }
+                crate::goal::InterviewEvent::Done(o) => {
+                    done = Some(o);
+                    break;
+                }
+            }
+        }
+    }
+    let Some(outcome) = done else { return out };
+    let Some(prep) = app.goal_prep.take() else { return out };
+    use crate::goal::InterviewOutcome;
+    match outcome {
+        InterviewOutcome::Confirmed(a) => {
+            app.goal_gen += 1;
+            let mut g = crate::goal::Goal::new(prep.condition.clone(), usage_tokens(&app.usage), app.goal_gen);
+            g.agreement = Some(a.clone());
+            app.goal = Some(g);
+            out.lines.push((format!("◎ goal set: {}", prep.condition), Color::Green));
+            out.lines.push((
+                "  confirmed — judged after every turn against the agreement · /goal for status · /goal clear to stop"
+                    .into(),
+                Color::DarkGray,
+            ));
+            let kickoff = crate::goal::kickoff_prompt_with(&prep.condition, Some(&a));
+            if !idle {
+                // A turn started before this goal is still running: it
+                // must not be judged for the new goal when it ends, and
+                // the kickoff waits for an idle session (which clears
+                // this pause when it runs).
+                if let Some(g) = app.goal.as_mut() {
+                    g.paused = Some("waiting for the running turn to end".into());
+                }
+                out.lines.push((
+                    "  (a turn is still running — the goal starts when it ends)".into(),
+                    Color::DarkGray,
+                ));
+            }
+            out.kickoff = Some(if prep.preamble.is_empty() {
+                kickoff
+            } else {
+                format!("{}\n\n{kickoff}", prep.preamble)
+            });
+        }
+        InterviewOutcome::Cancelled(why) => {
+            out.lines.push((format!("◎ goal not started — {why}"), Color::Yellow));
+            out.lines.extend(restore_previous_goal(app, prep.previous, &prep.condition));
+        }
+        InterviewOutcome::Unavailable(e) => {
+            out.lines.push((
+                format!("◎ goal not started — the alignment interview needs an interactive session: {e}"),
+                Color::Yellow,
+            ));
+            out.lines.extend(restore_previous_goal(app, prep.previous, &prep.condition));
+        }
+    }
+    out
+}
+
+/// Put back the goal an interview was replacing.
+fn restore_previous_goal(
+    app: &mut App,
+    previous: Option<crate::goal::Goal>,
+    unstarted: &str,
+) -> Vec<(String, Color)> {
+    let Some(mut g) = previous else {
+        return vec![(
+            format!("  nothing was started for: {unstarted}"),
+            Color::DarkGray,
+        )];
+    };
+    app.goal_gen += 1;
+    g.generation = app.goal_gen;
+    let condition = g.condition.clone();
+    let paused = g.paused.is_some();
+    app.goal = Some(g);
+    let mut out = vec![(format!("  the previous goal is still set: {condition}"), Color::Magenta)];
+    out.push(if paused {
+        ("  it stays paused — send a message to resume, or /goal clear".into(), Color::DarkGray)
+    } else {
+        ("  it is set again — send a message to continue it, or /goal clear".into(), Color::DarkGray)
+    });
+    out
+}
+
+/// Print what an interview step produced.
+fn print_prep_lines(term: &mut Term, lines: Vec<(String, Color)>) -> Result<()> {
+    for (l, c) in lines {
+        goal_line(term, &l, c)?;
+    }
+    Ok(())
+}
+
+/// What the conversation already settled, read off the agent's context
+/// without blocking the tick. Read-only; an empty scout when the agent
+/// is busy or absent, which only means the interview asks more.
+fn goal_scout(agent_slot: &Arc<Mutex<Option<Agent>>>) -> crate::goal::Scout {
+    let Ok(guard) = agent_slot.try_lock() else { return crate::goal::Scout::default() };
+    match guard.as_ref() {
+        Some(a) => crate::goal::scout_conversation(&a.context, 12),
+        None => crate::goal::Scout::default(),
+    }
+}
+
+/// Start the interview task for the prep just begun. From that moment
+/// the user is at the keyboard, so a stale "unattended" flag from a
+/// goal turn must not refuse every question.
+fn spawn_goal_interview(app: &mut App) {
+    let Some(p) = app.goal_prep.as_ref() else { return };
+    app.ask_user_tool.set_unattended(false);
+    let tool = app.ask_user_tool.clone();
+    let condition = p.condition.clone();
+    let cwd = app.cwd.clone();
+    let scout = p.scout.clone();
+    let tx = p.tx.clone();
+    tokio::spawn(async move {
+        crate::goal::run_interview(tool, condition, cwd, scout, tx).await;
+    });
+}
+
+/// Called on every tick; prints what the interview reported and hands
+/// back the kickoff prompt once the agreement was confirmed.
+fn poll_goal_prep(term: &mut Term, app: &mut App, idle: bool) -> Result<Option<String>> {
+    let tick = goal_prep_tick(app, idle);
+    print_prep_lines(term, tick.lines)?;
+    Ok(tick.kickoff)
+}
+
 /// `/goal …`. Returns the prompt of a turn to start, if any.
-fn handle_goal_cmd(term: &mut Term, app: &mut App, cmd: crate::goal::GoalCmd) -> Result<Option<String>> {
+fn handle_goal_cmd(
+    term: &mut Term,
+    app: &mut App,
+    agent_slot: &Arc<Mutex<Option<Agent>>>,
+    cmd: crate::goal::GoalCmd,
+) -> Result<Option<String>> {
     use crate::goal::GoalCmd;
     match cmd {
         GoalCmd::Status => {
@@ -7704,6 +8086,11 @@ fn handle_goal_cmd(term: &mut Term, app: &mut App, cmd: crate::goal::GoalCmd) ->
         GoalCmd::Clear => {
             abort_goal_eval(app);
             app.goal_gen += 1;
+            if let Some(p) = app.goal_prep.take() {
+                close_open_ask_user(app);
+                app.goal_kickoff = None;
+                goal_line(term, &format!("Goal alignment cancelled: {}", p.condition), Color::Magenta)?;
+            }
             match app.goal.take() {
                 Some(g) => goal_line(term, &format!("Goal cleared: {}", g.condition), Color::Magenta)?,
                 None => goal_line(term, "No goal set", Color::DarkGray)?,
@@ -7711,17 +8098,13 @@ fn handle_goal_cmd(term: &mut Term, app: &mut App, cmd: crate::goal::GoalCmd) ->
             Ok(None)
         }
         GoalCmd::Set(condition) => {
-            abort_goal_eval(app);
-            app.goal_gen += 1;
-            let replaced = app.goal.is_some();
-            app.goal = Some(crate::goal::Goal::new(condition.clone(), usage_tokens(&app.usage), app.goal_gen));
-            goal_line(
-                term,
-                &format!("◎ goal {}: {condition}", if replaced { "replaced" } else { "set" }),
-                Color::Magenta,
-            )?;
-            dim_line(term, "  checked after every turn · /goal for status · /goal clear to stop")?;
-            Ok(Some(crate::goal::kickoff_prompt(&condition)))
+            // No turn starts here: the goal is aligned with the user
+            // first, and only the confirmation starts it (see
+            // `goal_prep_tick`).
+            let lines = begin_goal_prep(app, condition, String::new(), goal_scout(agent_slot));
+            print_prep_lines(term, lines)?;
+            spawn_goal_interview(app);
+            Ok(None)
         }
     }
 }
@@ -7781,6 +8164,11 @@ fn handle_loop_cmd(term: &mut Term, app: &mut App, cmd: crate::loops::LoopCmd) -
 fn end_goal_and_loop(term: &mut Term, app: &mut App, why: &str) -> Result<()> {
     abort_goal_eval(app);
     app.goal_gen += 1;
+    if app.goal_prep.take().is_some() {
+        close_open_ask_user(app);
+        goal_line(term, &format!("Goal alignment cancelled ({why})"), Color::Magenta)?;
+    }
+    app.goal_kickoff = None;
     if let Some(g) = app.goal.take() {
         goal_line(term, &format!("Goal cleared ({why}): {}", g.condition), Color::Magenta)?;
     }
@@ -7874,6 +8262,7 @@ struct TurnRetry {
 /// overflow, hooks, local I/O, or a stuck tool loop.
 fn turn_error_is_transient(e: &str) -> bool {
     use crate::goal::{classify_error, ErrorKind};
+    let e = &crate::provider::health::without_recorded_failure(e);
     let l = e.to_ascii_lowercase();
     let any = |ws: &[&str]| ws.iter().any(|w| l.contains(w));
     if l.starts_with("io error")
@@ -8011,30 +8400,30 @@ async fn spawn_goal_eval(app: &mut App, agent_slot: &Arc<Mutex<Option<Agent>>>) 
     let Some(g) = app.goal.as_ref() else { return };
     let condition = g.condition.clone();
     let generation = g.generation;
-    let (model, base_url, api_key, transcript) = {
+    // The confirmed agreement goes to the evaluator too: the same
+    // criteria the model was given, and the evidence each one needs.
+    let agreement = g.agreement.clone();
+    let (model, base_url, api_key, transcript, blocked) = {
         let guard = agent_slot.lock().await;
         let Some(a) = guard.as_ref() else { return };
-        let kickoff = crate::goal::kickoff_prompt(&condition);
-        let start = a
-            .context
-            .messages
-            .iter()
-            .rposition(|m| match m {
-                crate::agent::context::ContextMessage::User { content } => content.iter().any(|b| {
-                    matches!(b, crate::agent::context::ContentBlock::Text { text } if *text == kickoff)
-                }),
-                _ => false,
-            })
-            .unwrap_or(usize::MAX);
-        (a.model.clone(), a.base_url.clone(), a.api_key.clone(), crate::goal::transcript(&a.context, start))
+        let start = crate::goal::kickoff_index(&a.context, &condition);
+        (
+            a.model.clone(),
+            a.base_url.clone(),
+            a.api_key.clone(),
+            crate::goal::transcript(&a.context, start),
+            // Asked for a decision during unattended automation: pausing
+            // with the model's own words beats three more turns saying it.
+            crate::goal::blocked_on_user(&a.context, start),
+        )
     };
     // The evaluator can run on a cheaper model of the same endpoint.
     let model = std::env::var("NANOPI_GOAL_MODEL").ok().filter(|m| !m.trim().is_empty()).unwrap_or(model);
     let provider = session_provider(app, &base_url, &api_key, &model);
     let tool_calls = app.turn_tool_calls;
     app.goal_eval = Some(tokio::spawn(async move {
-        let r = crate::goal::evaluate(provider.as_ref(), &condition, &transcript).await;
-        (generation, tool_calls, r)
+        let r = crate::goal::evaluate_with(provider.as_ref(), &condition, agreement.as_ref(), &transcript).await;
+        (generation, tool_calls, blocked, r)
     }));
     app.status_note = Some("◎ checking the goal…".into());
 }
@@ -8049,6 +8438,28 @@ async fn poll_goal_and_loop(
 ) -> Result<Option<String>> {
     use crate::goal::{Verdict, NO_PROGRESS_LIMIT};
     let now = std::time::Instant::now();
+    // 0. `/goal`'s preflight alignment interview. Nothing of the goal
+    // exists until the user confirms it; the loop does not fire into a
+    // half-aligned goal either.
+    if let Some(prompt) = poll_goal_prep(term, app, idle)? {
+        app.goal_kickoff = Some(prompt);
+    }
+    if app.goal_prep.is_some() {
+        return Ok(None);
+    }
+    if let Some(text) = app.goal_kickoff.take() {
+        if idle && app.ask_user.is_none() {
+            // The first turn starts now: the waiting pause is over and
+            // there is no verdict to continue from yet.
+            if let Some(g) = app.goal.as_mut() {
+                g.paused = None;
+                g.last_reason = None;
+            }
+            return Ok(Some(text));
+        }
+        app.goal_kickoff = Some(text);
+        return Ok(None);
+    }
     // 1. A finished goal evaluation.
     if let Some(task) = app.goal_eval.take() {
         if !task.is_finished() {
@@ -8057,7 +8468,7 @@ async fn poll_goal_and_loop(
             if app.status_note.as_deref() == Some("◎ checking the goal…") {
                 app.status_note = None;
             }
-            let Ok((generation, tool_calls, result)) = task.await else { return Ok(None) };
+            let Ok((generation, tool_calls, blocked, result)) = task.await else { return Ok(None) };
             let Some(g) = app.goal.as_mut() else { return Ok(None) };
             // Replaced or cleared meanwhile, or the user already started
             // another turn (judged when it ends).
@@ -8105,6 +8516,24 @@ async fn poll_goal_and_loop(
                             )?;
                             app.goal_done = Some(done);
                         }
+                        Verdict::NotMet if blocked.is_some() => {
+                            // A new blocker the model cannot clear alone.
+                            // Pause with what it asked for; the goal,
+                            // its progress and its agreement stay.
+                            let what = blocked.clone().unwrap_or_default();
+                            g.paused = Some(format!("needs your decision: {what}"));
+                            g.last_reason = Some(format!("blocked: {what}"));
+                            goal_line(
+                                term,
+                                "◎ goal paused — a turn asked you for a decision automation may not ask",
+                                Color::Yellow,
+                            )?;
+                            dim_line(term, &format!("  it needs: {what}"))?;
+                            dim_line(
+                                term,
+                                "  progress and the agreement are kept — send a message to resume, or /goal clear",
+                            )?;
+                        }
                         Verdict::NotMet => {
                             g.no_progress = if tool_calls == 0 { g.no_progress + 1 } else { 0 };
                             if g.no_progress >= NO_PROGRESS_LIMIT {
@@ -8117,7 +8546,11 @@ async fn poll_goal_and_loop(
                                 dim_line(term, &format!("  last check: {reason} — send a message to resume, or /goal clear"))?;
                             } else {
                                 dim_line(term, &format!("◎ not yet: {reason}"))?;
-                                return Ok(Some(crate::goal::continue_prompt(&g.condition, &reason)));
+                                return Ok(Some(crate::goal::continue_prompt_with(
+                                    &g.condition,
+                                    &reason,
+                                    g.agreement.as_ref(),
+                                )));
                             }
                         }
                     }
@@ -8273,6 +8706,24 @@ fn poll_agent_watch(
     }
     let snap = crate::agent_registry::global().map(|r| r.snapshot()).unwrap_or_default();
     let live = snap.iter().filter(|e| !e.state.is_terminal()).count();
+    // Deterministic warnings run on every tick, not only on the model's
+    // schedule, so a failing worker is reported promptly. Each warning is
+    // queued once per failure state (`id:warning`), so nothing repeats.
+    // The scan reads files, so it runs at most once per WARNING_SCAN_INTERVAL,
+    // not on every 120 ms tick. A failure still surfaces within one interval.
+    if live > 0 && app.agent_watch_scan_due.is_none_or(|t| now >= t) {
+        app.agent_watch_scan_due = Some(now + crate::agent_watch::WARNING_SCAN_INTERVAL);
+        let statuses = crate::agent_watch::snapshot(&snap, now);
+        for st in &statuses {
+            if let Some(w) = crate::agent_watch::deterministic_warning(st) {
+                let key = format!("{}:{w}", st.id);
+                if !app.agent_watch_warned.contains(&key) {
+                    app.agent_watch_lines.push((format!("⚠ {} · {w}", st.id), Color::Yellow));
+                    app.agent_watch_warned.insert(key);
+                }
+            }
+        }
+    }
     match app.agent_watch.tick(live, now) {
         Step::Nothing => {}
         Step::Started => app.agent_watch_lines.push((
@@ -8285,13 +8736,28 @@ fn poll_agent_watch(
         Step::Stopped => app.agent_watch_lines.push(("⊙ all agents finished — status checks stopped".into(), Color::DarkGray)),
         Step::Check => {
             let statuses = crate::agent_watch::snapshot(&snap, now);
-            match (&app.agent_watch_conn, statuses.is_empty()) {
-                (Some((model, base_url, api_key)), false) => {
-                    let model = std::env::var("NANOPI_GOAL_MODEL").ok().filter(|m| !m.trim().is_empty()).unwrap_or_else(|| model.clone());
-                    let provider = session_provider(app, base_url, api_key, &model);
+            // The reviewer must differ from every watched model.
+            // An agent with no route record runs on the parent's own model, so
+            // that model counts as watched too.
+            let parent = crate::tool::agent::installed_launch_spec().and_then(|s| s.parent);
+            let watched: Vec<(String, String)> = statuses.iter().filter_map(|st| {
+                let e = snap.iter().find(|e| e.id == st.id)?;
+                Some(match (&e.route.account, &e.route.model) {
+                    (Some(a), Some(m)) => (a.clone(), m.clone()),
+                    _ => parent.as_ref().map(|p| (p.account_id.clone(), p.model.clone()))?,
+                })
+            }).collect();
+            let reviewer = independent_reviewer(&watched);
+            match (reviewer, statuses.is_empty()) {
+                (Some(model), false) => {
+                    let provider = session_provider(app, &model.base_url, &model.api_key, &model.model);
                     let asked = statuses.clone();
                     let handle = tokio::spawn(async move { crate::agent_watch::check(provider.as_ref(), &asked).await });
                     app.agent_watch_task = Some(AgentWatchTask { handle, statuses });
+                }
+                (None, false) => {
+                    app.agent_watch_lines.push((crate::agent_watch::UNAVAILABLE_LINE.into(), Color::DarkGray));
+                    app.agent_watch.checked(RETRY_DELAY, None, now);
                 }
                 _ => app.agent_watch.checked(RETRY_DELAY, None, now),
             }
@@ -8432,6 +8898,12 @@ fn stop_agents_for_handoff(reg: &crate::agent_registry::AgentRegistry) -> String
 
 /// Why `/background` cannot hand off now, if it cannot.
 fn background_refusal(app: &App) -> Option<String> {
+    if app.goal_prep.is_some() {
+        return Some(
+            "◐ a /goal is still being aligned: confirm the agreement first, then /background sends it"
+                .into(),
+        );
+    }
     let goal_live = app.goal.as_ref().is_some_and(|g| g.paused.is_none());
     if !goal_live && app.loop_state.is_none() {
         return Some(
@@ -8475,10 +8947,7 @@ async fn hand_off_to_background(
     // turn to tell; the note still lands in the log.
     let stopped_note = app.background_note.take();
     if let (Some(note), Some(g)) = (&stopped_note, app.goal.as_ref().filter(|_| goal_live)) {
-        let base = next_goal_prompt.take().unwrap_or_else(|| match &g.last_reason {
-            Some(r) => crate::goal::continue_prompt(&g.condition, r),
-            None => crate::goal::kickoff_prompt(&g.condition),
-        });
+        let base = next_goal_prompt.take().unwrap_or_else(|| g.turn_prompt());
         next_goal_prompt = Some(format!("{note}\n\n{base}"));
     }
     // The worker must not judge a turn whose agents were cut short
@@ -8559,12 +9028,7 @@ fn restore_from_background(term: &mut Term, app: &mut App, st: crate::background
         Some(GoalRestore::Triage(st.last_tool_calls))
     } else {
         st.next_goal_prompt.clone().map(GoalRestore::Prompt).or_else(|| {
-            app.goal.as_ref().filter(|g| g.retry_at.is_none()).map(|g| {
-                GoalRestore::Prompt(match &g.last_reason {
-                    Some(r) => crate::goal::continue_prompt(&g.condition, r),
-                    None => crate::goal::kickoff_prompt(&g.condition),
-                })
-            })
+            app.goal.as_ref().filter(|g| g.retry_at.is_none()).map(|g| GoalRestore::Prompt(g.turn_prompt()))
         })
     };
     goal_line(
@@ -9276,6 +9740,37 @@ async fn finish_model_probe(term: &mut Term, app: &mut App, agent_slot: &Arc<Mut
         None => return Ok(()),
     }
     redraw(term, app)
+}
+
+/// The endpoint of a reviewer model for the watcher's own check. Its model
+/// NAME differs from every watched agent's (in any account) and it is not
+/// health-blocked or user-disabled. That is all it guarantees: it may share a
+/// gateway, account or base URL with a watched worker, so it is a *different
+/// model*, not independent infrastructure. Returns `None` when no such model
+/// can be resolved; the caller then calls no model at all.
+struct ReviewerEndpoint { model: String, base_url: String, api_key: String }
+
+fn independent_reviewer(watched: &[(String, String)]) -> Option<ReviewerEndpoint> {
+    let routing = crate::tool::agent::worker_routing()?;
+    let spec = crate::tool::agent::installed_launch_spec()?;
+    let parent = spec.parent.as_ref()?;
+    // The eligible pool: profile/project policy already applied (`allows`).
+    // Candidates are filtered through the same block rules dispatch uses
+    // (disabled models, account circuit, provider health, budget), so the
+    // watcher never picks a model a worker could not run on.
+    let eligible = routing.ranked(None);
+    let candidates: Vec<crate::agent_watch::Candidate> = eligible.iter()
+        .map(|m| crate::agent_watch::Candidate { account: m.account.clone(), model: m.model.clone() })
+        .collect();
+    let reg = crate::agent_registry::global();
+    let blocked = |account: &str, model: &str| match &reg {
+        Some(reg) => crate::tool::agent::worker_block_for_watch(reg, &spec, account, model).is_some(),
+        None => true,
+    };
+    let pick = crate::agent_watch::pick_reviewer(&candidates, watched, &blocked)?;
+    let m = eligible.iter().find(|m| m.account == pick.account && m.model == pick.model)?;
+    let ep = routing.endpoint(parent, m, |k| std::env::var(k).ok()).ok()?;
+    Some(ReviewerEndpoint { model: ep.model, base_url: ep.base_url, api_key: ep.api_key })
 }
 
 fn session_provider(app: &App, base_url: &str, api_key: &str, model: &str) -> Box<dyn crate::agent::loop_::Provider> {
@@ -10899,20 +11394,29 @@ fn dock_overlay_open(app: &App) -> bool {
 /// Grow only for optional running-worker detail rows, and only on a tall
 /// terminal. Compact worker rows still use the existing input slack.
 fn wanted_dock_height(app: &App) -> u16 {
+    wanted_dock_height_at(app, app.agents_view.draw_width(), app.term_rows)
+}
+
+/// [`wanted_dock_height`] for a dock drawn `width` columns wide. The agent
+/// panel draws the dock in the left column of its split, which is narrower
+/// than the terminal: long activity labels then need continuation rows the
+/// full-width measurement did not count, so the height has to be re-derived
+/// at the width that will actually be drawn.
+fn wanted_dock_height_at(app: &App, width: u16, term_rows: u16) -> u16 {
     if app.backup_import.is_some() {
-        return crate::mode::backup_import::ImportView::wanted_height(app.term_rows, DOCK_HEIGHT);
+        return crate::mode::backup_import::ImportView::wanted_height(term_rows, DOCK_HEIGHT);
     }
     if app.profile_editor.is_some() {
-        return crate::mode::profile_editor::ProfileEditor::wanted_height(app.term_rows, DOCK_HEIGHT);
+        return crate::mode::profile_editor::ProfileEditor::wanted_height(term_rows, DOCK_HEIGHT);
     }
     if app.ask_user.is_some() {
-        return crate::mode::ask_user::AskView::wanted_height(app.term_rows, DOCK_HEIGHT);
+        return crate::mode::ask_user::AskView::wanted_height(term_rows, DOCK_HEIGHT);
     }
-    if app.term_rows < agents_strip::DETAIL_TERM_ROWS || dock_overlay_open(app) {
+    if term_rows < agents_strip::DETAIL_TERM_ROWS || dock_overlay_open(app) {
         return DOCK_HEIGHT;
     }
-    let detailed = agents_strip::detailed_strip_height(&app.agents_view);
-    let compact = agents_strip::strip_height(&app.agents_view, app.term_rows, false);
+    let detailed = agents_strip::detailed_strip_height_at(&app.agents_view, width);
+    let compact = agents_strip::strip_height(&app.agents_view, term_rows, false);
     DOCK_HEIGHT + detailed.saturating_sub(compact)
 }
 
@@ -10976,7 +11480,10 @@ fn redraw(term: &mut Term, app: &mut App) -> Result<()> {
         app.agent_panel = Some(p);
         return r.map_err(Into::into);
     }
-    sync_inline_size(term)?;
+    let screen = sync_inline_size(term)?;
+    // The inline dock spans the terminal, so that is the width its strip is
+    // measured at (the panel split records the narrower left column instead).
+    app.agents_view.note_draw_area(screen.width, app.term_rows);
     let want = wanted_dock_height(app);
     if want != app.dock_h {
         set_dock_height(term, app, want)?;
@@ -10988,11 +11495,28 @@ fn redraw(term: &mut Term, app: &mut App) -> Result<()> {
     Ok(())
 }
 
+/// Re-derive `app.dock_h` for the split's left column and return the dock
+/// area to draw in. The inline viewport is not touched: the panel lives on
+/// the alternate screen, and `close_agent_panel` re-syncs the inline one.
+/// Cheap and pure over `App`, so it runs on every split frame — that keeps
+/// the height right through agent state changes (a worker starting or
+/// finishing adds or drops a detail row) and through resizes.
+fn split_dock_height(app: &mut App, left: Rect) -> u16 {
+    // Measure at the left column: the strip's continuation rows and the
+    // detailed-layout check both depend on the width it is drawn in.
+    app.agents_view.note_draw_area(left.width, app.term_rows);
+    let want = wanted_dock_height_at(app, left.width, app.term_rows);
+    // Never taller than the column it lives in (the conversation keeps
+    // whatever is left; the existing wrap cap still limits the extra rows).
+    app.dock_h = want.min(left.height);
+    app.dock_h
+}
+
 /// Left: the recent conversation above the usual dock. Right: the panel.
-fn draw_split(buf: &mut Buffer, area: Rect, app: &App, view: &crate::mode::agent_panel::PanelView) {
+fn draw_split(buf: &mut Buffer, area: Rect, app: &mut App, view: &crate::mode::agent_panel::PanelView) {
     use crate::mode::agent_panel as ap;
     let (left, right) = ap::split(area);
-    let dock_h = app.dock_h.min(left.height);
+    let dock_h = split_dock_height(app, left);
     let convo = Rect { height: left.height - dock_h, ..left };
     let dock = Rect { y: left.y + convo.height, height: dock_h, ..left };
     ap::draw_conversation(buf, convo);
@@ -11535,6 +12059,28 @@ fn draw_dock(buf: &mut Buffer, area: Rect, app: &App) {
     let (wrapped_rows, cursor_display_index) = wrap_input_lines(lines, input_width, cursor);
     let input_content_h = wrapped_rows.len().clamp(1, max_input_lines) as u16;
 
+    // An overlay (palette, picker…) squeezes the box to one content row.
+    // A long line then used to render only its LAST wrapped segment
+    // (scroll-window anchored to the cursor), so a pasted path showed
+    // `…3ce42b.png (line 1/1)` and looked truncated from the FRONT while
+    // the buffer was fine. With a single visible row, anchor at the
+    // START of the cursor's line instead and mark the tail with `…`:
+    // what is hidden is what FOLLOWS, which is what a one-row box means
+    // everywhere else, and the head of the line — the part that
+    // disambiguates `/tmp/…` from `p/…` — stays visible. Secrets keep
+    // the masked rendering (nothing of a secret should be shown anyway).
+    let (cursor_display_index, single_row_marker) =
+        if max_input_lines == 1 && wrapped_rows.len() > 1 && !secret {
+            let (crow, _) = cursor;
+            let head = wrapped_rows
+                .iter()
+                .position(|r| r.logical_row == crow)
+                .unwrap_or(cursor_display_index);
+            (head, true)
+        } else {
+            (cursor_display_index, false)
+        };
+
     // Layout: [overlay/top-slack] + status(1) + input(2 border+content) +
     // footer(2) + strip(strip_h) = DOCK_HEIGHT. `Min(0)` absorbs the slack
     // at the top so the input box grows upward; when an overlay is open it
@@ -11619,6 +12165,37 @@ fn draw_dock(buf: &mut Buffer, area: Rect, app: &App) {
         let dr = &wrapped_rows[idx];
         let line = lines.get(dr.logical_row).map(String::as_str).unwrap_or("");
         let text = &line[dr.start..dr.end.min(line.len())];
+        // Head-anchored single-row view: the rest of the line does not
+        // fit. Clip the text one column early so the `…` marker is
+        // never pushed off the right edge (a clipped `…` is no marker
+        // at all — the tail marker is the whole point). Applies to the
+        // cursor row too, which the head row normally IS.
+        let head_clip = single_row_marker && idx == cursor_display_index;
+        let text: String = if head_clip {
+            use unicode_width::UnicodeWidthChar;
+            // `> ` marker, the reverse-video cursor cell, and `…` each
+            // take a column before the marker can land on-screen.
+            let budget = area
+                .width
+                .saturating_sub(2)
+                .saturating_sub(1) // cursor cell
+                .saturating_sub(1) // … marker
+                as usize;
+            let mut out = String::new();
+            let mut w = 0usize;
+            for c in text.chars() {
+                let cw = c.width().unwrap_or(0);
+                if w + cw > budget {
+                    break;
+                }
+                out.push(c);
+                w += cw;
+            }
+            out
+        } else {
+            text.to_string()
+        };
+        let text = text.as_str();
         // Prompt marker on the first wrapped segment of the first logical
         // line; continuation / wrapped rows get a matching 2-space indent
         // so text stays column-aligned.
@@ -11656,6 +12233,13 @@ fn draw_dock(buf: &mut Buffer, area: Rect, app: &App) {
             }
         } else {
             spans.push(Span::raw(text.to_string()));
+        }
+        // …and say what was hidden, right where the text stops.
+        if head_clip {
+            spans.push(Span::styled(
+                "…",
+                Style::default().fg(Color::DarkGray).add_modifier(Modifier::ITALIC),
+            ));
         }
         // Only when the buffer overflows the box do we hint at scroll
         // position — shown once, on the top visible row.
@@ -13423,6 +14007,26 @@ mod tests {
         }
     }
 
+    /// A cooldown whose RECORDED failure was an HTTP 401/403/400 (from an
+    /// earlier request) must classify exactly like the same cooldown without
+    /// the parenthetical: status digits in it are not about this turn.
+    #[test]
+    fn recorded_failure_status_does_not_change_retry_classification() {
+        use std::time::Duration;
+        let base = "provider error: model temporarily unavailable: rate limited";
+        for status in [400, 401, 403] {
+            let with = format!("{base} (recorded failure: HTTP {status} (response body omitted)) (retry in 28s)");
+            let bare = format!("{base} (retry in 28s)");
+            assert_eq!(turn_error_is_transient(&with), turn_error_is_transient(&bare), "{with}");
+            assert!(turn_error_is_transient(&with), "{with}");
+            assert_eq!(crate::goal::classify_error(&with), crate::goal::classify_error(&bare), "{with}");
+            assert_eq!(turn_retry_hint(&with), Some(Duration::from_secs(28)), "{with}");
+        }
+        let t = crate::provider::health::without_recorded_failure;
+        assert_eq!(t("a (recorded failure: HTTP 403 (x)) (retry in 5s)"), "a (retry in 5s)");
+        assert_eq!(t("plain"), "plain");
+    }
+
     #[test]
     fn turn_retry_delay_uses_hint_with_cap() {
         use std::time::Duration;
@@ -13884,19 +14488,24 @@ mod tests {
     /// (see `an_unknown_command_is_refused_not_sent`), but a path or a
     /// sentence still goes through, which is the case that justified
     /// PI's blanket silence in the first place.
+    ///
+    /// Further narrowed (paste-prefix fix): a path-shaped first token
+    /// (contains `/` or `.`) no longer opens the palette at all — the
+    /// open overlay used to squeeze the input box to one row that
+    /// rendered only the LAST wrapped segment. What remains Enterable
+    /// through an open, empty palette is word-shaped text, which T4.6
+    /// refuses as an unknown command (see
+    /// `an_unknown_command_is_refused_not_sent`) — so the "sent as
+    /// chat" fall-through now applies to paths and prose only.
     #[test]
     fn an_unmatched_slash_line_is_sent_as_chat() {
-        for text in [
-            "/etc/nginx/nginx.conf is misconfigured",
-            " /usr/bin/env is missing",
-            "/3.5 is the version",
-        ] {
+        // Path-shaped first tokens are chat from the start: no palette.
+        for text in ["/etc/nginx/nginx.conf is misconfigured", " /usr/bin/env is missing"] {
             let mut app = mkapp();
             seed_input(&mut app, text);
-            assert!(app.palette.is_some(), "palette opens for {text:?}");
             assert!(
-                app.palette.as_ref().unwrap().is_empty(),
-                "{text:?} must match no command"
+                app.palette.is_none(),
+                "{text:?}: a path is not a command, the palette must stay closed"
             );
             let got = interpret_key(&mut app, KeyEvent::from(KeyCode::Enter));
             match got {
@@ -13956,10 +14565,10 @@ mod tests {
         ));
     }
 
-    /// Render the dock into an 80x24 buffer and return the non-blank
+    /// Render the dock into a WxH buffer and return the non-blank
     /// rows of the input box, marker included, as plain strings.
-    fn render_input_rows(app: &App) -> Vec<String> {
-        let area = Rect::new(0, 0, 80, 24);
+    fn render_input_rows_w(app: &App, w: u16, h: u16) -> Vec<String> {
+        let area = Rect::new(0, 0, w, h);
         let mut buf = Buffer::empty(area);
         draw_dock(&mut buf, area, app);
         let mut out = Vec::new();
@@ -13977,12 +14586,109 @@ mod tests {
         out
     }
 
+    /// Render the dock into an 80x24 buffer and return the non-blank
+    /// rows of the input box, marker included, as plain strings.
+    fn render_input_rows(app: &App) -> Vec<String> {
+        render_input_rows_w(app, 80, 24)
+    }
+
+    /// The reported bug: a leading space, then a pasted `/tmp/…` path,
+    /// made the palette open with "(no matches)" and the one-row input
+    /// box render ONLY the tail of the last wrapped segment
+    /// (`3ce42b.png (line 1/1)`), so the user believed the `/tm` bytes
+    /// were gone and submitted the mangled text. Two layers must both
+    /// hold: a path-shaped first token (`tmp/…png` after trim) never
+    /// opens the palette, and a squeezed one-row box renders from the
+    /// START of the line with an explicit truncation marker.
+    #[test]
+    fn leading_space_pasted_path_never_opens_palette_and_renders_from_the_start() {
+        let pasted = "/tmp/nexusterm-paste-3ce42b5f-9d1a-4c07-b1e2-8a6f5d3c11aa.png";
+        for width in [40u16, 50, 56, 60] {
+            // Layer 1: the palette must not open for a path.
+            let mut app = mkapp();
+            seed_input(&mut app, &format!(" {pasted}"));
+            assert!(
+                app.palette.is_none(),
+                "width {width}: a pasted path must not open the palette"
+            );
+            // Same without the leading space: `slash_line` trims, so
+            // this used to land in the same "(no matches)" state.
+            let mut app = mkapp();
+            seed_input(&mut app, pasted);
+            assert!(app.palette.is_none(), "width {width}: bare path must not open the palette");
+
+            // Layer 2 (induce the squeeze via a real overlay — the
+            // palette itself on a genuine `/`): one visible row must
+            // render from the START of the line with a tail marker,
+            // never only the tail segment.
+            let mut app = mkapp();
+            seed_input(&mut app, pasted);
+            app.palette = Some(crate::render::menu::MenuState::new(Vec::new()));
+            let rows = render_input_rows_w(&app, width, 24);
+            let joined = rows.join("\n");
+            assert!(
+                joined.contains("/tmp/nexusterm"),
+                "width {width}: one-row box must render from the start, got: {joined:?}"
+            );
+            assert!(
+                joined.contains('…'),
+                "width {width}: hidden tail must be marked with `…`, got: {joined:?}"
+            );
+        }
+    }
+
+    /// Real slash commands — including ones taking a path argument —
+    /// must still open the palette. Only the FIRST token is judged.
+    #[test]
+    fn real_commands_still_open_the_palette() {
+        for text in [
+            "/",
+            "/co",
+            "/compact",
+            "/sessions",
+            " /sessions",
+            "\t/compact",
+            "/image /tmp/nexusterm-paste-x.png",
+            "/goal ship the fix",
+        ] {
+            let mut app = mkapp();
+            seed_input(&mut app, text);
+            assert!(
+                app.palette.is_some(),
+                "{text:?}: a real command must open the palette"
+            );
+        }
+    }
+
+    /// A whitespace-prefixed line whose first token is a path submits
+    /// as ordinary chat. The turn text is `trim()`ed the same as every
+    /// other submission (existing behavior for all input); what is
+    /// pinned here is that the bytes reach the turn UNCHANGED between
+    /// the outer trims — no `/tm` eaten, no palette rewrite.
+    #[test]
+    fn whitespace_prefixed_path_submits_as_chat_unchanged() {
+        let pasted = "/tmp/nexusterm-paste-3ce42b5f.png";
+        for (typed, expected) in [
+            (format!(" {pasted}"), pasted.to_string()),
+            (
+                format!("  {pasted} looks broken"),
+                format!("{pasted} looks broken"),
+            ),
+        ] {
+            let mut app = mkapp();
+            seed_input(&mut app, &typed);
+            match interpret_key(&mut app, KeyEvent::from(KeyCode::Enter)) {
+                KeyAction::StartTurn(s) => assert_eq!(s, expected, "buffer text must reach the turn with the path intact"),
+                other => panic!("{typed:?}: expected a chat turn, got {other:?}"),
+            }
+        }
+    }
+
     /// A multi-line paste must occupy multiple rows in the input box.
     /// Terminals in raw mode send bare CR for line breaks inside a
     /// bracketed paste, so all three encodings must land the same way.
     #[test]
-    fn multiline_paste_renders_on_multiple_rows() {
-        for (name, pasted) in [
+    fn multiline_paste_renders_on_multiple_rows() {        for (name, pasted) in [
             ("LF", "alpha\nbravo\ncharlie"),
             ("CRLF", "alpha\r\nbravo\r\ncharlie"),
             ("CR", "alpha\rbravo\rcharlie"),
@@ -15047,6 +15753,12 @@ mod tests {
 
     #[test]
     fn agents_strip_hidden_when_empty() {
+        // The dock's footer carries the active profile, which comes from
+        // the machine's persisted selection when no scratch home is set:
+        // two Apps built a moment apart would render different rows on a
+        // developer box with a profile switched on. Pin a scratch home so
+        // the comparison is about the strip, not about `~/.nanopi/profile`.
+        let _home = crate::TempNanopiHome::new();
         let app = mkapp();
         assert!(app.agents_view.is_empty());
         let rows_before = render_input_rows(&app);
@@ -16194,6 +16906,178 @@ pool = ['alpha/*', 'beta/org/custom', 'missing/m']
         assert!(matches!(interpret_key(&mut app, key(KeyCode::Esc)), KeyAction::CancelTurn));
     }
 
+    // ── /goal's preflight alignment interview ───────────────────────
+
+    /// Feed the interview's next report into the app the way the task
+    /// would, then run one tick.
+    fn prep_done(app: &mut App, outcome: crate::goal::InterviewOutcome) -> GoalPrepTick {
+        app.goal_prep
+            .as_ref()
+            .expect("an interview must be in progress")
+            .tx
+            .send(crate::goal::InterviewEvent::Done(outcome))
+            .unwrap();
+        goal_prep_tick(app, true)
+    }
+
+    fn a_confirmed_agreement() -> crate::goal::Agreement {
+        crate::goal::Agreement {
+            outcome: "make the build fast".into(),
+            out_of_scope: vec!["commits and pushes".into()],
+            assumptions: vec![],
+            criteria: vec![crate::goal::Criterion {
+                requirement: "make the build fast".into(),
+                evidence: "`cargo build` output under 10s".into(),
+            }],
+            confirmed: true,
+        }
+    }
+
+    /// `/goal <condition>` starts an interview, not a turn: the goal
+    /// does not exist, the status says so, and nothing can drive a turn
+    /// until the confirmation arrives.
+    #[test]
+    fn a_goal_waits_for_the_alignment_interview_and_its_confirmation() {
+        let mut app = mkapp();
+        let lines = begin_goal_prep(&mut app, "make the build fast".into(), String::new(), crate::goal::Scout::default());
+        assert!(lines.iter().any(|(l, _)| l.contains("goal not set yet")));
+        assert!(app.goal.is_none(), "no goal before the confirmation");
+        assert!(!unattended_automation_turn(&app), "the user is at the keyboard, ask_user stays");
+        assert!(goal_status_lines(&app, std::time::Instant::now())[0].contains("aligning goal"));
+        // No kickoff yet: a tick with nothing to report starts nothing.
+        assert!(goal_prep_tick(&mut app, true).kickoff.is_none());
+        // The agreement being displayed still starts nothing.
+        app.goal_prep
+            .as_ref()
+            .unwrap()
+            .tx
+            .send(crate::goal::InterviewEvent::Lines(vec!["◎ goal agreement".into()]))
+            .unwrap();
+        let tick = goal_prep_tick(&mut app, true);
+        assert!(tick.kickoff.is_none() && app.goal.is_none());
+        assert_eq!(tick.lines[0].0, "◎ goal agreement");
+
+        // The confirmation: now — and only now — the goal exists, with
+        // the agreement, and its kickoff carries the criteria.
+        let agreement = a_confirmed_agreement();
+        let tick = prep_done(&mut app, crate::goal::InterviewOutcome::Confirmed(agreement.clone()));
+        let g = app.goal.as_ref().expect("the confirmed goal must be set");
+        assert_eq!(g.agreement.as_ref(), Some(&agreement));
+        let kickoff = tick.kickoff.expect("the kickoff prompt starts the first turn");
+        assert!(kickoff.starts_with("Goal: make the build fast"));
+        assert!(kickoff.contains("`cargo build` output under 10s"), "{kickoff}");
+        assert!(kickoff.contains("commits and pushes"), "{kickoff}");
+        assert!(tick.lines.iter().any(|(l, _)| l.contains("goal set")));
+        assert!(app.goal_prep.is_none());
+        // And the same goal now counts as unattended automation.
+        assert!(unattended_automation_turn(&app));
+    }
+
+    /// Confirmed while a turn is still running: the goal exists but must
+    /// not be judged by that turn, so it waits paused for an idle tick.
+    #[test]
+    fn a_confirmation_during_a_turn_waits_for_it_to_end() {
+        let mut app = mkapp();
+        app.status = Status::Streaming;
+        begin_goal_prep(&mut app, "make the build fast".into(), String::new(), crate::goal::Scout::default());
+        app.goal_prep
+            .as_ref()
+            .unwrap()
+            .tx
+            .send(crate::goal::InterviewEvent::Done(crate::goal::InterviewOutcome::Confirmed(
+                a_confirmed_agreement(),
+            )))
+            .unwrap();
+        let tick = goal_prep_tick(&mut app, false);
+        assert!(tick.kickoff.is_some(), "the kickoff is ready, the turn is not");
+        let g = app.goal.as_ref().unwrap();
+        assert!(g.paused.as_deref().is_some_and(|p| p.contains("running turn")), "{:?}", g.paused);
+        assert!(!unattended_automation_turn(&app), "a waiting goal drives nothing");
+        // The running turn ending must not spawn a verdict for the new goal.
+        assert!(goal_status_lines(&app, std::time::Instant::now()).iter().any(|l| l.contains("paused")));
+    }
+
+    /// An inline `/goal` line keeps its preamble out of the first turn
+    /// until the interview confirms.
+    #[test]
+    fn an_inline_goal_sends_its_preamble_only_after_the_confirmation() {
+        let mut app = mkapp();
+        begin_goal_prep(&mut app, "make the build fast".into(), "1. keep the CLI stable".into(), crate::goal::Scout::default());
+        assert!(app.goal.is_none());
+        let tick = prep_done(&mut app, crate::goal::InterviewOutcome::Confirmed(a_confirmed_agreement()));
+        let kickoff = tick.kickoff.unwrap();
+        assert!(kickoff.starts_with("1. keep the CLI stable\n\nGoal: make the build fast"), "{kickoff}");
+    }
+
+    /// Cancelling — Esc, `/goal clear`, or the questions being answered
+    /// with Esc — starts nothing and puts the replaced goal back.
+    #[test]
+    fn cancelling_the_interview_starts_nothing_and_restores_the_previous_goal() {
+        let mut app = mkapp();
+        let mut previous = crate::goal::Goal::new("tests pass".into(), 0, 1);
+        previous.turns_evaluated = 2;
+        app.goal = Some(previous);
+        let lines = begin_goal_prep(&mut app, "make the build fast".into(), String::new(), crate::goal::Scout::default());
+        assert!(lines.iter().any(|(l, _)| l.contains("tests pass")), "{lines:?}");
+        assert!(app.goal.is_none(), "the previous goal must not drive turns meanwhile");
+
+        let tick = prep_done(&mut app, crate::goal::InterviewOutcome::Cancelled("you cancelled".into()));
+        assert!(tick.kickoff.is_none(), "nothing may start");
+        let g = app.goal.as_ref().expect("the previous goal is back");
+        assert_eq!(g.condition, "tests pass");
+        assert_eq!(g.turns_evaluated, 2);
+        assert!(g.paused.is_none(), "it was live, so it resumes");
+        assert!(tick.lines.iter().any(|(l, _)| l.contains("previous goal is still set")));
+    }
+
+    /// A headless-shaped refusal (no UI to ask) must not start the goal
+    /// either, and says what to do instead.
+    #[test]
+    fn an_unavailable_interview_does_not_start_the_goal() {
+        let mut app = mkapp();
+        begin_goal_prep(&mut app, "make the build fast".into(), String::new(), crate::goal::Scout::default());
+        let tick = prep_done(&mut app, crate::goal::InterviewOutcome::Unavailable("no interactive UI".into()));
+        assert!(app.goal.is_none() && tick.kickoff.is_none());
+        assert!(tick.lines.iter().any(|(l, _)| l.contains("needs an interactive session")));
+        assert!(tick.lines.iter().any(|(l, _)| l.contains("nothing was started")));
+    }
+
+    /// Esc on an empty idle prompt aborts the interview; mid-turn it
+    /// still cancels the turn.
+    #[test]
+    fn esc_aborts_the_alignment_interview() {
+        let mut app = mkapp();
+        begin_goal_prep(&mut app, "make the build fast".into(), String::new(), crate::goal::Scout::default());
+        assert!(matches!(
+            interpret_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            KeyAction::CancelGoalPrep
+        ));
+        app.status = Status::Streaming;
+        assert!(matches!(
+            interpret_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            KeyAction::CancelTurn
+        ));
+    }
+
+    /// The agreement is what `/goal` status and the next turn prompt
+    /// read from; a goal without one (an old session) still works.
+    #[test]
+    fn status_shows_the_agreement_and_the_turn_prompt_carries_it() {
+        let now = std::time::Instant::now();
+        let mut app = mkapp();
+        let mut g = crate::goal::Goal::new("make the build fast".into(), 0, 1);
+        g.agreement = Some(a_confirmed_agreement());
+        assert!(g.turn_prompt().contains("`cargo build` output under 10s"));
+        app.goal = Some(g);
+        let lines = goal_status_lines(&app, now);
+        assert_eq!(lines[0], "◎ goal: make the build fast");
+        assert!(lines.iter().any(|l| l.contains("evidence: `cargo build` output under 10s")), "{lines:?}");
+        // A legacy goal: no agreement, the old prompt shape.
+        app.goal = Some(crate::goal::Goal::new("c".into(), 0, 1));
+        assert!(goal_status_lines(&app, now).len() >= 2);
+        assert!(!app.goal.as_ref().unwrap().turn_prompt().contains("Goal agreement"));
+    }
+
     #[test]
     fn goal_status_and_footer() {
         let now = std::time::Instant::now();
@@ -16628,6 +17512,97 @@ pool = ['alpha/*', 'beta/org/custom', 'missing/m']
         assert!(rebuild_registry(&app).get("ask_user").is_none());
     }
 
+    /// Unattended /goal and /loop turns hide `ask_user` from the
+    /// request's tool schemas; normal interactive turns (no automation,
+    /// a paused goal, a chat turn between loop iterations) restore it.
+    /// The registry itself is untouched either way.
+    #[test]
+    fn ask_user_schema_hidden_only_for_unattended_automation_turns() {
+        let dir = tmp_dir();
+        let mut agent = agent_with_id(&dir, "sess-ask-auto", HooksConfig::default());
+        let mut app = mkapp();
+        apply_orchestrator_mode(&mut app, &mut agent, true);
+        let has = |a: &Agent| a.context.tools.iter().any(|t| t.name == "ask_user");
+        assert!(!unattended_automation_turn(&app));
+
+        // /goal active: hidden.
+        app.goal = Some(crate::goal::Goal::new("done".into(), 0, 1));
+        assert!(unattended_automation_turn(&app));
+        set_ask_user_schema_visible(&mut agent, !unattended_automation_turn(&app));
+        assert!(!has(&agent));
+        assert!(agent.registry.get("ask_user").is_some(), "registry keeps the tool");
+        let n = agent.context.tools.len();
+        set_ask_user_schema_visible(&mut agent, false);
+        assert_eq!(agent.context.tools.len(), n, "idempotent");
+
+        // Goal paused for manual input: restored.
+        app.goal.as_mut().unwrap().paused = Some("x".into());
+        assert!(!unattended_automation_turn(&app));
+        set_ask_user_schema_visible(&mut agent, !unattended_automation_turn(&app));
+        assert!(has(&agent));
+        set_ask_user_schema_visible(&mut agent, true);
+        assert_eq!(agent.context.tools.iter().filter(|t| t.name == "ask_user").count(), 1);
+
+        // /loop iteration: hidden; a chat turn between iterations, or
+        // after the loop ends: restored.
+        app.goal = None;
+        app.loop_state = Some(crate::loops::LoopState::new(Some("check".into()), crate::loops::Pace::SelfPaced, std::time::Instant::now()));
+        app.loop_turn = true;
+        assert!(unattended_automation_turn(&app));
+        set_ask_user_schema_visible(&mut agent, !unattended_automation_turn(&app));
+        assert!(!has(&agent));
+        app.loop_turn = false;
+        assert!(!unattended_automation_turn(&app));
+        app.loop_turn = true;
+        app.loop_state = None;
+        assert!(!unattended_automation_turn(&app));
+        set_ask_user_schema_visible(&mut agent, !unattended_automation_turn(&app));
+        assert!(has(&agent));
+
+        // Without ask_user registered (orchestrator off, like print
+        // mode's generic registries), nothing is ever added.
+        apply_orchestrator_mode(&mut app, &mut agent, false);
+        set_ask_user_schema_visible(&mut agent, true);
+        assert!(!has(&agent));
+    }
+
+    /// A stale `ask_user` call during automation fails fast with the
+    /// actionable message and never opens the overlay; once automation
+    /// is over the same tool prompts normally again.
+    #[tokio::test]
+    async fn stale_ask_user_during_automation_never_opens_and_restores_after() {
+        let mut app = mkapp();
+        app.ask_user_tool.set_unattended(true);
+        let tool = app.ask_user_tool.clone();
+        let out = crate::tool::Tool::execute(
+            &tool,
+            serde_json::json!({"questions": [{"id": "q", "title": "T", "question": "Which?",
+                "multi_select": false, "options": [{"id": "a", "label": "A"}, {"id": "b", "label": "B"}]}]}),
+            &crate::tool::ToolContext { cwd: std::path::PathBuf::from("/tmp") },
+        )
+        .await
+        .unwrap();
+        assert!(out.is_error && out.content.contains("unattended /goal or /loop"), "{}", out.content);
+        settle().await;
+        assert_eq!(ask_user_tick(&mut app), AskUserTick::Nothing);
+        assert!(app.ask_user.is_none());
+
+        // Restored: the next interactive turn clears the flag.
+        app.ask_user_tool.set_unattended(false);
+        let pending = ask_request(&app);
+        settle().await;
+        // A request queued just before automation started is answered
+        // `cancelled` instead of opening a prompt.
+        app.ask_user_tool.set_unattended(true);
+        assert_eq!(ask_user_tick(&mut app), AskUserTick::Nothing);
+        assert_eq!(pending.await.unwrap(), crate::tool::ask_user::AskUserReply::Cancelled);
+        app.ask_user_tool.set_unattended(false);
+        let pending = ask_request(&app);
+        settle().await;
+        assert_eq!(ask_user_tick(&mut app), AskUserTick::Opened);
+        pending.abort();
+    }
+
     fn ask_request(app: &App) -> tokio::task::JoinHandle<crate::tool::ask_user::AskUserReply> {
         let tool = app.ask_user_tool.clone();
         tokio::spawn(async move {
@@ -16808,6 +17783,157 @@ pool = ['alpha/*', 'beta/org/custom', 'missing/m']
                 );
             }
         }
+    }
+
+    /// Rows of the left column's dock for one panel frame, plus the dock
+    /// height the frame settled on. `draw_split` re-derives that height for
+    /// the narrower column, so every panel test reads it back from `app`.
+    fn split_frame(app: &mut App, area: Rect, view: &crate::mode::agent_panel::PanelView) -> (u16, Vec<String>) {
+        let mut buf = Buffer::empty(area);
+        draw_split(&mut buf, area, app, view);
+        let (left, _) = crate::mode::agent_panel::split(area);
+        let dock_h = app.dock_h;
+        let rows = (left.height - dock_h..left.height)
+            .map(|y| (left.x..left.x + left.width).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect();
+        (dock_h, rows)
+    }
+
+    fn panel_for(entry: &crate::agent_registry::AgentEntry) -> crate::mode::agent_panel::PanelView {
+        crate::mode::agent_panel::PanelView::new(entry, Some("alpha".into()))
+    }
+
+    /// A running worker caught mid tool call, whose activity label
+    /// (`▶ $ <command>`) is the text the detail row wraps.
+    fn agent_running_command(id: &str, command: &str) -> (tempfile::TempDir, crate::agent_registry::AgentEntry) {
+        use std::io::Write as _;
+        let (dir, mut e) = fabricate_agent(id, crate::agent_registry::AgentState::Running, "alpha");
+        let transcript = dir.path().join("transcript.jsonl");
+        let stamp = (chrono::Utc::now() - chrono::Duration::seconds(3)).to_rfc3339();
+        let mut f = std::fs::File::create(&transcript).unwrap();
+        writeln!(f, "{}", serde_json::json!({"type": "tool_call", "id": "c1", "tool_name": "bash",
+            "timestamp": stamp, "arguments": {"command": command}})).unwrap();
+        e.transcript_start = Some(0);
+        (dir, e)
+    }
+
+    /// The panel's left column is narrower than the terminal, and it used to
+    /// reuse `app.dock_h` exactly as the inline screen had left it. When that
+    /// height was stale — e.g. the last inline frame ran with a menu open, so
+    /// the dock was still at `DOCK_HEIGHT` — the strip got too few rows and
+    /// fell back to one compact row per worker: identity, bar and activity on
+    /// a single line, no detail row.
+    #[test]
+    fn split_keeps_the_detailed_strip_when_the_dock_height_is_stale() {
+        let now = std::time::Instant::now();
+        let mut app = mkapp();
+        app.term_rows = 40;
+        let (_d, e) = fabricate_agent("a1", crate::agent_registry::AgentState::Running, "alpha");
+        app.agents_view.refresh(&[e.clone()], now);
+        app.dock_h = DOCK_HEIGHT; // stale: never grew for the detail row
+        let area = Rect::new(0, 0, 120, 40);
+        let (dock_h, rows) = split_frame(&mut app, area, &panel_for(&e));
+
+        assert_eq!(dock_h, DOCK_HEIGHT + 1, "the split re-derives the dock height: {rows:#?}");
+        let detail: Vec<usize> = (0..rows.len()).filter(|&i| rows[i].trim_start().starts_with('▕')).collect();
+        assert_eq!(detail.len(), 1, "one running worker keeps its detail row: {rows:#?}");
+        assert!(rows[detail[0] - 1].contains("a1"), "identity row above it: {rows:#?}");
+        assert!(rows[detail[0]].contains("0 calls"), "activity on the detail row: {rows:#?}");
+    }
+
+    /// The detail row's wrapped continuation rows have to be counted at the
+    /// column the strip is drawn in. Measured at the full terminal width they
+    /// came out as zero, so the dock never grew for them and the activity was
+    /// clipped instead of wrapped after the panel opened.
+    #[test]
+    fn split_measures_wrap_rows_at_the_left_column_width() {
+        let now = std::time::Instant::now();
+        let mut app = mkapp();
+        app.term_rows = 40;
+        // Fits on the full-width detail row, needs a continuation row at the
+        // panel's ~55% left column.
+        let (_d, e) = agent_running_command("a1",
+            "cargo test --lib agents_strip agent_detail mode::tui -- --nocapture --test-threads 1");
+        app.agents_view.refresh(&[e.clone()], now);
+        let area = Rect::new(0, 0, 120, 40);
+        // The inline screen's own measurement (see `redraw`): full width.
+        app.agents_view.note_draw_area(area.width, app.term_rows);
+        let full = wanted_dock_height(&app);
+        assert_eq!(full, DOCK_HEIGHT + 2, "one continuation row at 120 columns");
+
+        let (dock_h, rows) = split_frame(&mut app, area, &panel_for(&e));
+        assert_eq!(app.agents_view.draw_width(), 66, "measured at the left column");
+        assert_eq!(dock_h, full + 1, "the narrow column needs one more continuation row: {rows:#?}");
+        let detail: Vec<usize> = (0..rows.len()).filter(|&i| rows[i].trim_start().starts_with('▕')).collect();
+        assert_eq!(detail.len(), 1, "{rows:#?}");
+        // The label wraps onto rows indented to the activity column rather
+        // than being clipped with an ellipsis, and the tail survives.
+        let cont = &rows[detail[0] + 1];
+        assert!(cont.trim_start().len() > 4, "indented continuation: {rows:#?}");
+        assert!(rows.last().unwrap().trim_end().ends_with("--test-threads 1"),
+            "the wrapped tail is not clipped away: {rows:#?}");
+    }
+
+    /// Closing the panel must put the dock back to the full-width height: the
+    /// inline path re-measures at the terminal width, not at the left column
+    /// the strip was last drawn in.
+    #[test]
+    fn closing_the_panel_restores_the_full_width_dock_height() {
+        let now = std::time::Instant::now();
+        let mut app = mkapp();
+        app.term_rows = 40;
+        let (_d, e) = agent_running_command("a1",
+            "cargo test --lib agents_strip agent_detail mode::tui -- --nocapture --test-threads 1");
+        app.agents_view.refresh(&[e.clone()], now);
+        let area = Rect::new(0, 0, 120, 40);
+        // The inline screen's measurement (see `redraw`): full width.
+        app.agents_view.note_draw_area(area.width, app.term_rows);
+        app.dock_h = wanted_dock_height(&app);
+        let full = app.dock_h;
+
+        let (left, _) = crate::mode::agent_panel::split(area);
+        let opened = split_dock_height(&mut app, left);
+        assert!(opened > full, "opening the panel grows the dock for the wrap row");
+
+        // What the inline redraw does once the panel is gone (see `redraw`):
+        // note the terminal width, then measure again.
+        app.agents_view.note_draw_area(120, app.term_rows);
+        app.dock_h = wanted_dock_height(&app);
+        assert_eq!(app.dock_h, full, "the full-width height comes back");
+    }
+
+    /// A short terminal keeps the compact single-row layout — there is no
+    /// room for detail rows even in the split.
+    #[test]
+    fn split_falls_back_to_compact_rows_on_a_short_terminal() {
+        let now = std::time::Instant::now();
+        let mut app = mkapp();
+        app.term_rows = 20;
+        let (_d, e) = fabricate_agent("a1", crate::agent_registry::AgentState::Running, "alpha");
+        app.agents_view.refresh(&[e.clone()], now);
+        let area = Rect::new(0, 0, 120, 20);
+        let (dock_h, rows) = split_frame(&mut app, area, &panel_for(&e));
+
+        assert_eq!(dock_h, DOCK_HEIGHT, "no growth below DETAIL_TERM_ROWS");
+        assert!(!rows.iter().any(|r| r.trim_start().starts_with('▕')), "no detail row: {rows:#?}");
+        assert!(rows.iter().any(|r| r.contains("a1") && r.contains("alpha")),
+            "identity and activity share one row: {rows:#?}");
+    }
+
+    /// The dock never grows past the column it lives in, however tall the
+    /// strip would like to be.
+    #[test]
+    fn split_dock_never_exceeds_the_left_column() {
+        let now = std::time::Instant::now();
+        let mut app = mkapp();
+        app.term_rows = 40;
+        let entries: Vec<_> = (0..3).map(|i| fabricate_agent(&format!("a{i}"),
+            crate::agent_registry::AgentState::Running, "alpha")).collect();
+        let snapshot: Vec<_> = entries.iter().map(|(_, e)| e.clone()).collect();
+        app.agents_view.refresh(&snapshot, now);
+        let area = Rect::new(0, 0, 120, 12);
+        let (dock_h, _) = split_frame(&mut app, area, &panel_for(&snapshot[0]));
+        assert!(dock_h <= 12, "dock {dock_h} must fit the 12-row column");
     }
 
     #[test]

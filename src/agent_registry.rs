@@ -975,9 +975,21 @@ fn kill_group(pgid: u32) {
     #[cfg(unix)]
     {
         if pgid > 1 {
+            // The `bash` tool starts every command in its OWN process group
+            // (so a timeout can kill it without touching the worker). Those
+            // groups are not `pgid`, and a SIGKILLed worker cannot clean them
+            // up itself, so collect them from the live process tree first.
+            // The child is still unreaped here, so the walk cannot start from
+            // a recycled pid.
+            #[cfg(target_os = "linux")]
+            let nested = descendant_groups(pgid as libc::pid_t);
             // SAFETY: plain syscall; no memory is touched.
             unsafe {
                 libc::killpg(pgid as libc::pid_t, libc::SIGKILL);
+                #[cfg(target_os = "linux")]
+                for g in nested {
+                    libc::killpg(g, libc::SIGKILL);
+                }
             }
         }
     }
@@ -985,6 +997,46 @@ fn kill_group(pgid: u32) {
     {
         let _ = pgid;
     }
+}
+
+/// Process groups, other than the root's own and ours, that live descendants
+/// of `root` belong to. Linux only (`/proc`); empty when `/proc` is unreadable.
+/// Best effort and racy by nature: a process that forks after the scan is
+/// missed, and a descendant that changed group is attributed by its group at
+/// scan time. Never returns 0, 1 or the caller's own group.
+#[cfg(target_os = "linux")]
+fn descendant_groups(root: libc::pid_t) -> Vec<libc::pid_t> {
+    use std::collections::{HashMap, HashSet};
+    let Ok(dir) = std::fs::read_dir("/proc") else { return Vec::new() };
+    // pid -> (ppid, pgrp)
+    let mut procs: HashMap<libc::pid_t, (libc::pid_t, libc::pid_t)> = HashMap::new();
+    for entry in dir.flatten() {
+        let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse::<libc::pid_t>().ok()) else { continue };
+        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else { continue };
+        // "pid (comm) S ppid pgrp ..." — comm may contain spaces/parens.
+        let Some(rest) = stat.rsplit_once(") ").map(|(_, r)| r) else { continue };
+        let mut f = rest.split_whitespace();
+        let (Some(_state), Some(ppid), Some(pgrp)) = (f.next(), f.next(), f.next()) else { continue };
+        if let (Ok(ppid), Ok(pgrp)) = (ppid.parse(), pgrp.parse()) {
+            procs.insert(pid, (ppid, pgrp));
+        }
+    }
+    let mut seen: HashSet<libc::pid_t> = HashSet::from([root]);
+    let mut frontier = vec![root];
+    let mut groups: HashSet<libc::pid_t> = HashSet::new();
+    // SAFETY: getpgrp has no preconditions.
+    let ours = unsafe { libc::getpgrp() };
+    while let Some(parent) = frontier.pop() {
+        for (&pid, &(ppid, pgrp)) in &procs {
+            if ppid == parent && seen.insert(pid) {
+                frontier.push(pid);
+                if pgrp > 1 && pgrp != root && pgrp != ours {
+                    groups.insert(pgrp);
+                }
+            }
+        }
+    }
+    groups.into_iter().collect()
 }
 
 /// Kills the child's whole process group when dropped.
@@ -1028,6 +1080,30 @@ pub fn global() -> Option<Arc<AgentRegistry>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `descendant_groups` never reports the root's own group, our group, or a
+    /// process that is not below the root.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn descendant_groups_excludes_root_ours_and_strangers() {
+        use std::os::unix::process::CommandExt;
+        let mut root = std::process::Command::new("sh");
+        root.args(["-c", "sleep 30 & wait"]).process_group(0);
+        let mut root = root.spawn().unwrap();
+        let rpid = root.id() as libc::pid_t;
+        let mut stranger = std::process::Command::new("sleep");
+        stranger.arg("30").process_group(0);
+        let mut stranger = stranger.spawn().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let found = descendant_groups(rpid);
+        assert!(!found.contains(&rpid) && !found.contains(&unsafe { libc::getpgrp() }), "{found:?}");
+        assert!(!found.contains(&(stranger.id() as libc::pid_t)), "{found:?}");
+        let _ = root.kill();
+        let _ = stranger.kill();
+        let _ = root.wait();
+        let _ = stranger.wait();
+    }
+
     use std::time::Duration;
 
     fn cfg(max_live: usize, max_concurrency: usize) -> AgentConfig {

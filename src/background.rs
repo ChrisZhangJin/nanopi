@@ -75,6 +75,11 @@ pub struct GoalSnap {
     pub no_progress: u32,
     pub retries: u32,
     pub retry_in_secs: Option<u64>,
+    /// The agreement the goal was confirmed with, so the worker's
+    /// prompts and the evaluator keep judging the same criteria. Default
+    /// so a snapshot written before agreements existed still loads.
+    #[serde(default)]
+    pub agreement: Option<crate::goal::Agreement>,
 }
 
 impl GoalSnap {
@@ -89,6 +94,7 @@ impl GoalSnap {
             no_progress: g.no_progress,
             retries: g.retries,
             retry_in_secs: g.retry_at.map(|t| t.saturating_duration_since(now).as_secs()),
+            agreement: g.agreement.clone(),
         }
     }
 
@@ -107,6 +113,7 @@ impl GoalSnap {
         g.retry_at = self
             .retry_in_secs
             .map(|s| now + Duration::from_secs(s).saturating_sub(since_write));
+        g.agreement = self.agreement.clone();
         g
     }
 }
@@ -611,10 +618,7 @@ pub async fn run_worker(
                 goal.as_mut().expect("goal_live").retry_at = None;
             }
             let g = goal.as_mut().expect("goal_live");
-            let prompt = st.next_goal_prompt.take().unwrap_or_else(|| match &g.last_reason {
-                Some(r) => crate::goal::continue_prompt(&g.condition, r),
-                None => crate::goal::kickoff_prompt(&g.condition),
-            });
+            let prompt = st.next_goal_prompt.take().unwrap_or_else(|| g.turn_prompt());
             st.status = Status::Running;
             save(&mut st, &goal, &lp, agent);
             let out = run_one(agent, tx, &sig, &prompt).await;
@@ -770,7 +774,7 @@ async fn judge_goal(agent: &mut Agent, evaluator: &dyn Provider, st: &mut BgStat
     let Some(g) = goal.as_mut() else { return };
     let start = crate::goal::kickoff_index(&agent.context, &g.condition);
     let transcript = crate::goal::transcript(&agent.context, start);
-    match crate::goal::evaluate(evaluator, &g.condition, &transcript).await {
+    match crate::goal::evaluate_with(evaluator, &g.condition, g.agreement.as_ref(), &transcript).await {
         Err(e) => {
             g.paused = Some(e.clone());
             note(st, format!("goal paused — {e}"));
@@ -802,7 +806,11 @@ async fn judge_goal(agent: &mut Agent, evaluator: &dyn Provider, st: &mut BgStat
                         note(st, format!("goal paused: no progress for {NO_PROGRESS_LIMIT} turns. Last check: {reason}"));
                     } else {
                         note(st, format!("not yet: {reason}"));
-                        st.next_goal_prompt = Some(crate::goal::continue_prompt(&g.condition, &reason));
+                        st.next_goal_prompt = Some(crate::goal::continue_prompt_with(
+                            &g.condition,
+                            &reason,
+                            g.agreement.as_ref(),
+                        ));
                     }
                 }
             }
@@ -834,6 +842,43 @@ mod tests {
             worker_turns: 0,
             log_path: PathBuf::from("/l"),
         }
+    }
+
+    /// A goal snapshot written before agreements existed still loads,
+    /// and an agreement survives the round trip.
+    #[test]
+    fn a_goal_snapshot_keeps_its_agreement_and_an_old_one_still_loads() {
+        let old = r#"{"condition":"tests pass","elapsed_secs":5,"turns_evaluated":1,
+            "spent_tokens":10,"last_reason":null,"paused":null,"no_progress":0,
+            "retries":0,"retry_in_secs":null}"#;
+        let snap: GoalSnap = serde_json::from_str(old).expect("old snapshots must load");
+        assert!(snap.agreement.is_none());
+        assert_eq!(snap.condition, "tests pass");
+        let now = Instant::now();
+        let back = snap.to_goal(now, Duration::ZERO, 0, 1);
+        assert!(back.agreement.is_none());
+        // The worker's next prompt is the plain one.
+        assert!(!back.turn_prompt().contains("Goal agreement"));
+
+        let agreement = crate::goal::Agreement {
+            outcome: "tests pass".into(),
+            out_of_scope: vec!["commits".into()],
+            assumptions: vec![],
+            criteria: vec![crate::goal::Criterion {
+                requirement: "tests pass".into(),
+                evidence: "`cargo test`: 0 failed".into(),
+            }],
+            confirmed: true,
+        };
+        let mut g = Goal::new("tests pass".into(), 0, 1);
+        g.agreement = Some(agreement.clone());
+        let snap = GoalSnap::of(&g, now, 0);
+        let json = serde_json::to_string(&snap).unwrap();
+        let parsed: GoalSnap = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.agreement.as_ref(), Some(&agreement));
+        let restored = parsed.to_goal(now, Duration::ZERO, 0, 7);
+        assert_eq!(restored.agreement, Some(agreement));
+        assert!(restored.turn_prompt().contains("`cargo test`: 0 failed"));
     }
 
     #[test]

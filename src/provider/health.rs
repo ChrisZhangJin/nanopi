@@ -39,7 +39,15 @@ impl Reason {
 }
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
-struct Hold { reason: Reason, since: u64, until: u64 }
+struct Hold {
+    reason: Reason,
+    since: u64,
+    until: u64,
+    /// What the failing attempt reported, reduced to an HTTP status and/or a
+    /// fixed network cause. Never provider text. Absent in older caches.
+    #[serde(default, skip_serializing_if = "super::Diagnostic::is_empty")]
+    diag: super::Diagnostic,
+}
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Snapshot {
@@ -51,9 +59,31 @@ pub(crate) fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis().try_into().unwrap_or(u64::MAX)
 }
 
+/// `text` without any `(recorded failure: …)` parenthetical. Retry
+/// classifiers match status digits such as `403` or `http 400` in error
+/// text; the recorded status describes an EARLIER request, so it must not
+/// change how the current cooldown is classified.
+pub(crate) fn without_recorded_failure(text: &str) -> String {
+    const OPEN: &str = " (recorded failure: ";
+    match text.find(OPEN) {
+        Some(i) => match text[i..].find(" (retry in ") {
+            Some(j) => format!("{}{}", &text[..i], &text[i + j..]),
+            None => text[..i].to_string(),
+        },
+        None => text.to_string(),
+    }
+}
+
 fn describe(hold: Hold, scope: &str, at: u64) -> Option<String> {
-    (hold.until > at).then(|| format!("{scope} temporarily unavailable: {} (retry in {}s)",
-        hold.reason.label(), (hold.until - at).div_ceil(1000)))
+    (hold.until > at).then(|| {
+        // `(retry in Ns)` stays the last token: the worker parses it
+        // (`retry_in_secs`), so the diagnostic goes before it, never inside it.
+        // It is labelled as a *recorded* failure: this string comes from the
+        // cooldown cache, not from the request that is being refused.
+        let last = if hold.diag.is_empty() { String::new() } else { format!(" (recorded failure: {})", hold.diag.text()) };
+        format!("{scope} temporarily unavailable: {}{last} (retry in {}s)",
+            hold.reason.label(), (hold.until - at).div_ceil(1000))
+    })
 }
 
 impl Snapshot {
@@ -87,7 +117,12 @@ fn read(home: &Path) -> io::Result<Snapshot> {
 
 pub(crate) fn snapshot(home: &Path) -> Snapshot { read(home).unwrap_or_default() }
 
+#[cfg(test)]
 pub(crate) fn observe(home: &Path, account: &str, model: &str, started: u64, kind: Option<ErrorKind>) -> io::Result<()> {
+    observe_detail(home, account, model, started, kind, Default::default())
+}
+
+pub(crate) fn observe_detail(home: &Path, account: &str, model: &str, started: u64, kind: Option<ErrorKind>, diag: super::Diagnostic) -> io::Result<()> {
     let failure = match kind {
         None => None,
         Some(kind) => match Reason::from_error(kind) {
@@ -116,7 +151,7 @@ pub(crate) fn observe(home: &Path, account: &str, model: &str, started: u64, kin
         let entries = if account_wide { &mut state.accounts } else { state.models.entry(account.into()).or_default() };
         let key = if account_wide { account } else { model };
         // A concurrent, weaker failure should not shorten an existing hold.
-        let hold = Hold { reason, since: at, until: at.saturating_add(seconds * 1000) };
+        let hold = Hold { reason, since: at, until: at.saturating_add(seconds * 1000), diag };
         if entries.get(key).is_none_or(|previous| previous.until <= hold.until) {
             entries.insert(key.into(), hold);
         }
@@ -160,9 +195,49 @@ mod tests {
         assert!(!text.contains("secret") && !text.contains("HTTP"));
 
         let mut expired = Snapshot::default();
-        expired.accounts.insert("a".into(), Hold { reason: Reason::Auth, since: 1, until: 10 });
+        expired.accounts.insert("a".into(), Hold { reason: Reason::Auth, since: 1, until: 10, diag: Default::default() });
         assert!(expired.block_at("a", "m", 9).is_some());
         assert!(expired.block_at("a", "m", 10).is_none(), "expired cooldown can be retried");
+    }
+
+    #[test]
+    fn detail_is_shown_with_cooldown_but_never_persisted_raw() {
+        use super::super::{Cause, Diagnostic};
+        let home = tempfile::tempdir().unwrap();
+        let h = home.path();
+        let raw = "provider transport failed: error sending request for url (https://u:p@api.secret.example/v1?key=sk-SECRET123): connection refused";
+        let diag = Diagnostic::from_error(raw);
+        assert_eq!(diag.cause, Some(Cause::ConnectionRefused));
+        observe_detail(h, "a", "org/m1", now(), Some(ErrorKind::Network), diag).unwrap();
+        let block = snapshot(h).block("a", "org/m1").unwrap();
+        assert!(block.contains("(recorded failure: connection refused (raw error text omitted))"), "{block}");
+        assert!(block.ends_with("s)") && block.contains("(retry in "), "{block}");
+        let text = fs::read_to_string(h.join(FILE)).unwrap();
+        assert!(text.contains("\"cause\":\"connection_refused\""), "{text}");
+        for leak in ["secret", "SECRET", "http", "api.", "u:p", "key="] {
+            assert!(!text.contains(leak), "{leak} persisted: {text}");
+        }
+        // An HTTP status is kept, its body is not, and the hold still parses.
+        observe_detail(h, "a", "org/m2", now(), Some(ErrorKind::RateLimit),
+            Diagnostic::from_error("HTTP 429: sk-SECRET123 slow down")).unwrap();
+        let block = snapshot(h).block("a", "org/m2").unwrap();
+        assert!(block.contains("HTTP 429 (response body omitted)") && !block.contains("slow down"), "{block}");
+        assert!(!fs::read_to_string(h.join(FILE)).unwrap().contains("slow down"));
+    }
+
+    #[test]
+    fn old_cache_without_detail_still_loads_and_describes() {
+        let home = tempfile::tempdir().unwrap();
+        let h = home.path();
+        let until = now() + 60_000;
+        fs::write(h.join(FILE), format!(
+            r#"{{"accounts":{{}},"models":{{"a":{{"org/m1":{{"reason":"network","since":1,"until":{until}}}}}}}}}"#)).unwrap();
+        let s = snapshot(h);
+        let block = s.block("a", "org/m1").unwrap();
+        assert!(block.contains("response interrupted or timed out") && !block.contains("recorded failure"), "{block}");
+        // Writing a new hold keeps the file readable by the old shape too.
+        observe(h, "a", "org/m2", now(), Some(ErrorKind::Network)).unwrap();
+        assert!(snapshot(h).block("a", "org/m2").is_some());
     }
 
     #[tokio::test]
