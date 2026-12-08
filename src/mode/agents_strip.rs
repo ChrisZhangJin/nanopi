@@ -856,6 +856,12 @@ impl AgentsView {
         &self.agents
     }
 
+    /// Mutable access for the timeline poll, which publishes each worker's
+    /// last `LiveView` into its `AgentInfo`. Only `live` is written there.
+    pub fn agents_mut(&mut self) -> &mut [AgentInfo] {
+        &mut self.agents
+    }
+
     /// Agents still queued or running (the rest are lingering after
     /// they ended).
     pub fn live_count(&self) -> usize {

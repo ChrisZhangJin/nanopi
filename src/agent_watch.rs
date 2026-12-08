@@ -128,6 +128,57 @@ pub fn warning_scan_due(last_scan: Option<Instant>, now: Instant, live: usize) -
     live > 0 && last_scan.is_none_or(|t| now >= t + WARNING_SCAN_INTERVAL)
 }
 
+/// Refresh cadence of the live timeline read (design §2.4): visible agents
+/// at 1 Hz, hidden or collapsed ones at 5 s. The UI tick never reads files.
+pub const TIMELINE_SCAN_VISIBLE: Duration = Duration::from_secs(1);
+pub const TIMELINE_SCAN_HIDDEN: Duration = Duration::from_secs(5);
+
+/// Whether one agent's timeline should be read on this tick. Same gate as
+/// [`warning_scan_due`]: a read is due when the last one is old enough, and
+/// never for an agent that has already ended (its view is final).
+pub fn timeline_scan_due(last_read: Option<Instant>, now: Instant, visible: bool, live: bool) -> bool {
+    if !live {
+        return last_read.is_none();
+    }
+    let every = if visible { TIMELINE_SCAN_VISIBLE } else { TIMELINE_SCAN_HIDDEN };
+    last_read.is_none_or(|t| now >= t + every)
+}
+
+/// Read one worker's live timeline: the incremental journal plus the
+/// short-lived `timeline.live` snapshot (design §2.4, §1.3). Blocking I/O:
+/// call it from `spawn_blocking`, never from the UI tick.
+///
+/// `reader` keeps the journal offset between reads, so each call reads only
+/// the bytes appended since the previous one. Lines accumulate in
+/// `lines` (in-memory, bounded by the worker's 20 MiB journal cap), and the
+/// returned view is derived from them on `now_mono`, the supervisor's axis.
+pub fn read_timeline(
+    dir: &std::path::Path,
+    reader: &mut crate::agent::worker_timeline::TimelineReader,
+    lines: &mut Vec<crate::agent::worker_timeline::TimelineLine>,
+    now_mono: u64,
+) -> crate::agent::worker_timeline::LiveView {
+    use crate::agent::worker_timeline::{live_view, LiveSnapshot, LIVE_FILE};
+    let poll = reader.poll();
+    if poll.reset {
+        lines.clear();
+    }
+    lines.extend(poll.lines);
+    let mut view = live_view(lines, now_mono);
+    // `timeline.live` is a replaced file of at most 4 KiB (design §2.4).
+    let path = dir.join(LIVE_FILE);
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if meta.len() <= 4096 {
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                if let Ok(snapshot) = serde_json::from_str::<LiveSnapshot>(&text) {
+                    view.apply_snapshot(&snapshot, now_mono);
+                }
+            }
+        }
+    }
+    view
+}
+
 /// Consecutive provider failures that make a worker "repeatedly failing".
 pub const REPEATED_FAILURES: u32 = 2;
 /// A continuation count at or above this, while the worker still is not
@@ -515,6 +566,20 @@ mod tests {
         assert_eq!(w.next_check(), Some(t0 + FIRST_DELAY + RETRY_DELAY));
         // Before the next check nothing new is due: no repeated warning.
         assert_eq!(w.tick(1, t0 + FIRST_DELAY + Duration::from_secs(60)), Step::Nothing);
+    }
+
+    /// Design §2.4 cadence: visible live agents read at 1 s, hidden at 5 s,
+    /// ended agents once (their view is final). The UI tick itself never reads.
+    #[test]
+    fn timeline_reads_follow_the_visible_and_hidden_cadence() {
+        let t0 = Instant::now();
+        assert!(timeline_scan_due(None, t0, true, true), "first read is due at once");
+        assert!(!timeline_scan_due(Some(t0), t0 + Duration::from_millis(120), true, true), "a 120 ms tick does not read");
+        assert!(timeline_scan_due(Some(t0), t0 + TIMELINE_SCAN_VISIBLE, true, true));
+        assert!(!timeline_scan_due(Some(t0), t0 + Duration::from_secs(4), false, true), "hidden agents wait 5 s");
+        assert!(timeline_scan_due(Some(t0), t0 + TIMELINE_SCAN_HIDDEN, false, true));
+        assert!(!timeline_scan_due(Some(t0), t0 + Duration::from_secs(600), true, false), "an ended agent is not re-read");
+        assert!(timeline_scan_due(None, t0, true, false), "but its final view is read once");
     }
 
     fn cand(account: &str, model: &str) -> Candidate {

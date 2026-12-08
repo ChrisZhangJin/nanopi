@@ -1295,6 +1295,9 @@ struct App {
     /// The watched-set of the last "check unavailable" line: the line prints
     /// once per state, not again on every 120 s retry while nothing changed.
     agent_watch_unavailable_seen: Option<Vec<String>>,
+    /// Per-agent live timeline readers, filled by the background poll
+    /// (`poll_agent_timelines`); the UI tick only copies their last view.
+    agent_timelines: std::collections::HashMap<String, AgentTimelineCache>,
     settings_menu: Option<MenuState<SettingsRow>>,
     keybindings_menu: Option<MenuState<crate::keys::ActionId>>,
     capture_key_for: Option<crate::keys::ActionId>,
@@ -1650,6 +1653,7 @@ impl App {
             agent_watch_warned: std::collections::HashSet::new(),
             agent_watch_scan_due: None,
             agent_watch_unavailable_seen: None,
+            agent_timelines: std::collections::HashMap::new(),
             settings_menu: None,
             keybindings_menu: None,
             capture_key_for: None,
@@ -4852,13 +4856,13 @@ async fn run_app(
                 // handling, so the strip can never race ahead of or
                 // stall independent of the registry's own pace.
                 let was_empty = app.agents_view.is_empty();
-                if let Some(reg) = crate::agent_registry::global() {
-                    app.agents_view.refresh(&reg.snapshot(), std::time::Instant::now());
-                }
+                let registry_snapshot = crate::agent_registry::global().map(|reg| reg.snapshot()).unwrap_or_default();
+                app.agents_view.refresh(&registry_snapshot, std::time::Instant::now());
                 let became_empty = !was_empty && app.agents_view.is_empty();
                 reset_strip_expanded_on_became_empty(app, became_empty);
                 // One shared status check for every live agent.
                 let watch_wrote_scrollback = poll_agent_watch(term, app, &agent_slot, idle)?;
+                poll_agent_timelines(app, &registry_snapshot);
                 // The live agent panel follows its agent's transcript.
                 if let Some(p) = app.agent_panel.as_mut() {
                     let snap = crate::agent_registry::global().map(|r| r.snapshot()).unwrap_or_default();
@@ -8711,6 +8715,76 @@ fn sync_wakeup_tool(app: &mut App, agent_slot: &Arc<Mutex<Option<Agent>>>, pace:
 }
 
 // ── shared agent status check ─────────────────────────────────────────
+
+/// One worker's timeline reader and its last view (design §2.4). Memory only.
+pub struct AgentTimelineCache {
+    dir: std::path::PathBuf,
+    /// Reader and line buffer. `None` while a read is running on the blocking
+    /// pool; they come back with the result.
+    state: Option<(crate::agent::worker_timeline::TimelineReader, Vec<crate::agent::worker_timeline::TimelineLine>)>,
+    /// The read in flight, if any.
+    pending: Option<tokio::task::JoinHandle<(crate::agent::worker_timeline::TimelineReader, Vec<crate::agent::worker_timeline::TimelineLine>, crate::agent::worker_timeline::LiveView)>>,
+    /// When the journal was last read; gates the next read (1 s / 5 s).
+    last_read: Option<std::time::Instant>,
+    /// The last view. `None` for a legacy worker (no journal on disk).
+    pub view: Option<crate::agent::worker_timeline::LiveView>,
+}
+
+/// Refresh the per-agent timeline caches for this tick (design §2.4). The UI
+/// tick never reads files here: reads run on the blocking pool, gated by
+/// `agent_watch::timeline_scan_due`, and their results are taken on a later
+/// tick. The view is then copied into each `AgentInfo`.
+fn poll_agent_timelines(app: &mut App, snapshot: &[crate::agent_registry::AgentEntry]) {
+    let now = std::time::Instant::now();
+    let visible: std::collections::HashSet<String> = app.agents_view.agents().iter()
+        .filter(|a| !a.state.is_terminal())
+        .map(|a| a.id.clone())
+        .collect();
+    app.agent_timelines.retain(|id, _| snapshot.iter().any(|e| &e.id == id));
+    for entry in snapshot {
+        let live = !entry.state.is_terminal();
+        let is_visible = visible.contains(&entry.id);
+        let cache = app.agent_timelines.entry(entry.id.clone()).or_insert_with(|| AgentTimelineCache {
+            dir: entry.dir.clone(),
+            state: Some((crate::agent::worker_timeline::TimelineReader::new(&entry.dir), Vec::new())),
+            pending: None,
+            last_read: None,
+            view: None,
+        });
+        // Collect a finished read first: it hands back the reader and lines.
+        if cache.pending.as_ref().is_some_and(|h| h.is_finished()) {
+            if let Some(handle) = cache.pending.take() {
+                match futures_util::FutureExt::now_or_never(handle) {
+                    Some(Ok((reader, lines, view))) => {
+                        cache.state = Some((reader, lines));
+                        cache.view = Some(view);
+                    }
+                    // A panicked read lost its reader; start again from byte 0.
+                    // The journal's `(proc, seq)` keys keep a repeat harmless.
+                    _ => cache.state = Some((crate::agent::worker_timeline::TimelineReader::new(&cache.dir), Vec::new())),
+                }
+            }
+        }
+        if cache.pending.is_some() || !crate::agent_watch::timeline_scan_due(cache.last_read, now, is_visible, live) {
+            continue;
+        }
+        let Some((mut reader, mut lines)) = cache.state.take() else { continue };
+        cache.last_read = Some(now);
+        let dir = cache.dir.clone();
+        let now_mono = crate::agent::worker_timeline::mono_now();
+        cache.pending = Some(tokio::task::spawn_blocking(move || {
+            let view = crate::agent_watch::read_timeline(&dir, &mut reader, &mut lines, now_mono);
+            (reader, lines, view)
+        }));
+    }
+    // Publish the last view of each live agent into the strip. A worker with
+    // no timeline keeps `live: None`, so the legacy text applies (T20).
+    for info in app.agents_view.agents_mut() {
+        if let Some(cache) = app.agent_timelines.get(&info.id) {
+            info.live = cache.view.clone();
+        }
+    }
+}
 
 type AgentWatchResult = Result<(crate::agent_watch::Decision, crate::event::Usage), String>;
 
