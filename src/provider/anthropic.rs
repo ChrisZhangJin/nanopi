@@ -450,6 +450,9 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
         let retry = self.retry.clone();
         let mut attempt: u32 = 0;
         let started_at = std::time::Instant::now();
+        // Diagnostics: Error unless the success path below marks it Ok.
+        let mut diagnostics_request = crate::diagnostics::Span::new(crate::diagnostics::Metric::ProviderRequest, crate::diagnostics::Label::Anthropic);
+        diagnostics_request.finish(false);
         let final_usage;
 
         'retry: loop {
@@ -465,6 +468,9 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
                 .header("content-type", "application/json")
                 .json(&body)
                 .send();
+            let mut diagnostics_headers =
+                diagnostics_request.child(crate::diagnostics::Metric::HttpHeaders, crate::diagnostics::Label::Anthropic);
+            diagnostics_headers.numbers().attempt = Some(u64::from(attempt));
             let send_res =
                 match tokio::time::timeout(self.header_timeout, send_fut).await {
                     Ok(res) => res,
@@ -480,12 +486,17 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
                             delay.as_secs_f64(),
                         );
                         crate::agent::worker_events::record_retry_wait("no response headers after 60s", crate::provider::Diagnostic{ status: None, cause: Some(crate::provider::Cause::NoHeaders) }, delay.as_secs(), attempt + 1);
-                        tokio::time::sleep(delay).await;
+                        crate::diagnostics::backoff(delay, crate::diagnostics::Label::Anthropic, diagnostics_request.id()).await;
                         attempt += 1;
                         continue 'retry;
                     }
                 };
 
+            diagnostics_headers.finish(send_res.is_ok());
+            if let Ok(response) = &send_res {
+                diagnostics_headers.numbers().status = Some(response.status().as_u16());
+            }
+            drop(diagnostics_headers);
             let resp = match send_res {
                 Ok(resp) if resp.status().is_success() => resp,
                 Ok(resp) => {
@@ -518,7 +529,7 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
                         crate::provider::retry::flatten_error_body(&body_text, 100),
                     );
                     crate::agent::worker_events::record_retry_wait(crate::provider::retry::status_category(status.as_u16()), crate::provider::Diagnostic::from_status(status.as_u16()), delay.as_secs(), attempt + 1);
-                    tokio::time::sleep(delay).await;
+                    crate::diagnostics::backoff(delay, crate::diagnostics::Label::Anthropic, diagnostics_request.id()).await;
                     attempt += 1;
                     continue 'retry;
                 }
@@ -543,7 +554,7 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
                         truncate(&msg, 100),
                     );
                     crate::agent::worker_events::record_retry_wait("transport error", crate::provider::Diagnostic::from_transport(&crate::provider::request_error_detail(&e, &self.api_key, &self.base_url)), delay.as_secs(), attempt + 1);
-                    tokio::time::sleep(delay).await;
+                    crate::diagnostics::backoff(delay, crate::diagnostics::Label::Anthropic, diagnostics_request.id()).await;
                     attempt += 1;
                     continue 'retry;
                 }
@@ -553,7 +564,10 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
             // chunks instead (heartbeats count): replies last minutes.
             let byte_stream =
                 crate::provider::sse::with_idle_timeout(
-                    futures_util::TryStreamExt::map_err(resp.bytes_stream(), |e| e.without_url()),
+                    futures_util::TryStreamExt::map_err(
+                        crate::provider::sse::observed_bytes(resp.bytes_stream(), crate::diagnostics::Label::Anthropic, diagnostics_request.id()),
+                        |e| e.without_url(),
+                    ),
                     self.idle_timeout,
                 );
             let mut sse = SseStream::new(byte_stream);
@@ -573,7 +587,10 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
                 let next = match finish_deadline {
                     Some(deadline) => match tokio::time::timeout_at(deadline, sse.next()).await {
                         Ok(next) => next,
-                        Err(_) => break,
+                        Err(_) => {
+                            crate::diagnostics::emit(crate::diagnostics::Metric::FinishGraceExpired, crate::diagnostics::Label::Anthropic, Default::default());
+                            break;
+                        }
                     },
                     None => sse.next().await,
                 };
@@ -599,7 +616,7 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
                                 truncate(&msg, 100),
                             );
                             crate::agent::worker_events::record_retry_wait("transport error", crate::provider::Diagnostic::from_transport(&msg), delay.as_secs(), attempt + 1);
-                            tokio::time::sleep(delay).await;
+                            crate::diagnostics::backoff(delay, crate::diagnostics::Label::Anthropic, diagnostics_request.id()).await;
                             attempt += 1;
                             continue 'retry;
                         }
@@ -638,7 +655,7 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
                                         truncate(&msg, 100),
                                     );
                                     crate::agent::worker_events::record_retry_wait("transport error", crate::provider::Diagnostic::default(), delay.as_secs(), attempt + 1);
-                                    tokio::time::sleep(delay).await;
+                                    crate::diagnostics::backoff(delay, crate::diagnostics::Label::Anthropic, diagnostics_request.id()).await;
                                     attempt += 1;
                                     continue 'retry;
                                 }
@@ -664,7 +681,7 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
                             truncate(&msg, 100),
                         );
                         crate::agent::worker_events::record_retry_wait("transport error", crate::provider::Diagnostic::default(), delay.as_secs(), attempt + 1);
-                        tokio::time::sleep(delay).await;
+                        crate::diagnostics::backoff(delay, crate::diagnostics::Label::Anthropic, diagnostics_request.id()).await;
                         attempt += 1;
                         continue 'retry;
                     }
@@ -808,7 +825,7 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
                         delay.as_secs_f64(),
                     );
                     crate::agent::worker_events::record_retry_wait("transport error", crate::provider::Diagnostic{ status: None, cause: Some(crate::provider::Cause::StreamClosed) }, delay.as_secs(), attempt + 1);
-                    tokio::time::sleep(delay).await;
+                    crate::diagnostics::backoff(delay, crate::diagnostics::Label::Anthropic, diagnostics_request.id()).await;
                     attempt += 1;
                     continue 'retry;
                 }
@@ -817,6 +834,7 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
             final_usage = wire_usage.normalized();
             break 'retry;
         }
+        diagnostics_request.finish(true);
         Ok(final_usage)
     }
 }

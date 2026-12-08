@@ -904,8 +904,31 @@ impl Agent {
         cancel: Option<tokio_util::sync::CancellationToken>,
         steer_rx: Option<mpsc::Receiver<SteerMessage>>,
     ) -> Result<String, AgentError> {
-        self.run_turn_inner(user_msg, tx, cancel, steer_rx, None)
+        self.run_turn_observed(user_msg, tx, cancel, steer_rx, None)
             .await
+    }
+
+    /// `run_turn_inner` inside a diagnostics `Turn` span; provider and
+    /// tool spans started during the turn record it as their parent.
+    async fn run_turn_observed(
+        &mut self,
+        user_msg: &str,
+        tx: &mpsc::Sender<AgentEvent>,
+        cancel: Option<tokio_util::sync::CancellationToken>,
+        steer_rx: Option<mpsc::Receiver<SteerMessage>>,
+        worker_pause: Option<&WorkerPause>,
+    ) -> Result<String, AgentError> {
+        if !crate::diagnostics::enabled() {
+            return self.run_turn_inner(user_msg, tx, cancel, steer_rx, worker_pause).await;
+        }
+        let mut span = crate::diagnostics::Span::new(crate::diagnostics::Metric::Turn, crate::diagnostics::Label::None);
+        let result = crate::diagnostics::scope(
+            span.id(),
+            self.run_turn_inner(user_msg, tx, cancel, steer_rx, worker_pause),
+        )
+        .await;
+        span.finish(result.is_ok());
+        result
     }
 
     pub(crate) async fn run_brief_turn(
@@ -916,7 +939,7 @@ impl Agent {
         steer_rx: mpsc::Receiver<SteerMessage>,
         pause: &WorkerPause,
     ) -> Result<String, AgentError> {
-        self.run_turn_inner(user_msg, tx, Some(cancel), Some(steer_rx), Some(pause))
+        self.run_turn_observed(user_msg, tx, Some(cancel), Some(steer_rx), Some(pause))
             .await
     }
 
@@ -1396,11 +1419,23 @@ impl Agent {
             // we both observe (to drive the loop) and forward to `tx`.
             let (forward_tx, mut forward_rx) = mpsc::channel::<AgentEvent>(64);
             let collector_tx = tx.clone();
+            // Diagnostics: request start to the first text, thinking or tool call.
+            let mut diagnostics_content = crate::diagnostics::enabled().then(|| {
+                crate::diagnostics::Span::new(
+                    crate::diagnostics::Metric::FirstContent,
+                    crate::diagnostics::provider_label(self.provider.id()),
+                )
+            });
             let collect_task = tokio::spawn(async move {
                 let mut calls: Vec<ToolCall> = Vec::new();
                 let mut done: Option<(FinishReason, Usage)> = None;
                 let mut assistant_text = String::new();
                 while let Some(ev) = forward_rx.recv().await {
+                    if matches!(ev, AgentEvent::TextDelta { .. } | AgentEvent::ThinkingDelta { .. } | AgentEvent::ToolCall { .. }) {
+                        if let Some(mut first) = diagnostics_content.take() {
+                            first.finish(true);
+                        }
+                    }
                     match &ev {
                         AgentEvent::TextDelta { text, .. } => {
                             assistant_text.push_str(text);
@@ -2318,6 +2353,40 @@ pub(crate) async fn run_one_tool(
     tx: mpsc::Sender<AgentEvent>,
     origin: ToolCallOrigin,
 ) -> ToolCallOutcome {
+    if !crate::diagnostics::enabled() {
+        return run_one_tool_inner(
+            call, registry, session_path, session_id, cwd, permission, hooks, subscribers, tx, origin,
+        )
+        .await;
+    }
+    // A `ToolCall` span covering hooks, execution and persistence; the
+    // `ToolExecute` span inside it times `tool.execute` alone.
+    let mut span = crate::diagnostics::Span::new(
+        crate::diagnostics::Metric::ToolCall,
+        crate::diagnostics::tool_label(&call.name),
+    );
+    let run = run_one_tool_inner(
+        call, registry, session_path, session_id, cwd, permission, hooks, subscribers, tx, origin,
+    );
+    let outcome = crate::diagnostics::scope(span.id(), run).await;
+    span.numbers().bytes = Some(outcome.content.len() as u64);
+    span.finish(!outcome.is_error);
+    outcome
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_one_tool_inner(
+    call: ToolCall,
+    registry: ToolRegistry,
+    session_path: PathBuf,
+    session_id: String,
+    cwd: PathBuf,
+    permission: PermissionGate,
+    hooks: HooksConfig,
+    subscribers: crate::subscriber::EventSubscribers,
+    tx: mpsc::Sender<AgentEvent>,
+    origin: ToolCallOrigin,
+) -> ToolCallOutcome {
     // A failed worker may be replayed on another model. Mark possible
     // side effects before running the tool (or its start/end hooks),
     // even when the normal transcript write later fails.
@@ -2489,6 +2558,10 @@ pub(crate) async fn run_one_tool(
     // dropped, which is what `kill_on_drop` acts on for the bash tool,
     // but anything already detached from it is out of reach here.
     let started = std::time::Instant::now();
+    let mut diagnostics_execute = crate::diagnostics::Span::new(
+        crate::diagnostics::Metric::ToolExecute,
+        crate::diagnostics::tool_label(&call.name),
+    );
     let (mut content, mut is_error, images) = match registry.get(&call.name) {
         Some(tool) => {
             let ctx = ToolContext { cwd: cwd.clone() };
@@ -2536,6 +2609,8 @@ pub(crate) async fn run_one_tool(
         None => (format!("unknown tool: {}", call.name), true, Vec::new()),
     };
     let elapsed = started.elapsed();
+    diagnostics_execute.finish(!is_error);
+    drop(diagnostics_execute);
 
     // Tell the model a hook rewrote its arguments.
     //

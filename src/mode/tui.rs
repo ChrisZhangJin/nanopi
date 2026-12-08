@@ -3754,6 +3754,11 @@ fn cancel_turn(
     reg: Option<&crate::agent_registry::AgentRegistry>,
 ) {
     let Some(ct) = cancel else { return };
+    crate::diagnostics::emit(
+        crate::diagnostics::Metric::CancelRequested,
+        crate::diagnostics::Label::None,
+        crate::diagnostics::Numbers { items: Some(1), ..Default::default() },
+    );
     ct.cancel();
     app.turn_was_cancelled = true;
     app.status_note = Some(match live_agents(reg) {
@@ -4541,6 +4546,11 @@ async fn run_app(
     discovery_refresh: &mut Option<tokio::task::JoinHandle<()>>,
 ) -> Result<i32> {
     let mut key_events = EventStream::new();
+    // Diagnostics (no-ops unless enabled): stall watchdog heartbeats,
+    // tick gaps and a once-a-second sample of the queue depths.
+    let _diagnostics_tui = crate::diagnostics::tui_start();
+    let mut diagnostics_tick = std::time::Instant::now();
+    let mut diagnostics_sample = std::time::Instant::now();
     let mut ag_rx: Option<mpsc::Receiver<AgentEvent>> = None;
     let mut steer_tx_slot: Option<mpsc::Sender<SteerMessage>> = None;
     // A queue, not a slot: two messages can land in the dead window
@@ -4580,12 +4590,36 @@ async fn run_app(
             app.term_rows = sz.height;
         }
 
+        crate::diagnostics::heartbeat();
         tokio::select! {
             // SIGTERM / SIGHUP: leave exactly as `/quit` does. Returning
             // here lands in the shutdown sequence in `run_tui_mode`; the
             // code becomes the process exit code (143 / 129).
             code = exit_signals.recv() => return Ok(code),
             _ = tick.tick() => {
+                crate::diagnostics::ui_phase(crate::diagnostics::UiPhase::Tick);
+                if crate::diagnostics::enabled() {
+                    let now = std::time::Instant::now();
+                    // The gap between ticks, not the cost of this block.
+                    crate::diagnostics::observe_duration(
+                        crate::diagnostics::Metric::TickGap,
+                        now.duration_since(diagnostics_tick),
+                    );
+                    diagnostics_tick = now;
+                    if now.duration_since(diagnostics_sample) >= std::time::Duration::from_secs(1) {
+                        crate::diagnostics::emit(
+                            crate::diagnostics::Metric::Queues,
+                            crate::diagnostics::Label::None,
+                            crate::diagnostics::Numbers {
+                                event_depth: Some(ag_rx.as_ref().map_or(0, |r| r.len()) as u64),
+                                steer_depth: Some(steer_tx_slot.as_ref().map_or(0, |t| t.max_capacity() - t.capacity()) as u64),
+                                follow_up_depth: Some(follow_up_slot.len() as u64),
+                                ..Default::default()
+                            },
+                        );
+                        diagnostics_sample = now;
+                    }
+                }
                 // Avoid splitting an in-progress assistant/thinking line.
                 // During dispatch, ToolCall has already flushed both buffers.
                 if app.stream_buf.is_empty() && app.thinking_buf.is_empty() {
@@ -4854,6 +4888,7 @@ async fn run_app(
                 }
             }
             key = key_events.next() => {
+                crate::diagnostics::ui_phase(crate::diagnostics::UiPhase::Keyboard);
                 match key {
                     Some(Ok(Event::Key(k))) if k.kind == KeyEventKind::Press => {
                         let consumed = (app.ask_user.is_some() && handle_ask_user_key(term, app, k)?)
@@ -4890,6 +4925,7 @@ async fn run_app(
                 redraw(term, app)?;
             }
             maybe_ev = recv_optional(&mut ag_rx) => {
+                crate::diagnostics::ui_phase(crate::diagnostics::UiPhase::AgentEvent);
                 match maybe_ev {
                     Some(ev) => {
                         // Fast workers may return before the next tick. Keep
@@ -7271,6 +7307,15 @@ async fn steer_or_queue(
         // Marked so it reads differently from a normal turn.
         Ok(landed) => render_user_echo(term, &format!("[steer] {landed}"))?,
         Err(missed) => {
+            crate::diagnostics::emit(
+                crate::diagnostics::Metric::SteerQueued,
+                crate::diagnostics::Label::None,
+                crate::diagnostics::Numbers {
+                    items: Some(1),
+                    follow_up_depth: Some(follow_up.len() as u64 + 1),
+                    ..Default::default()
+                },
+            );
             // Full queue or nothing left to steer. Keep it for the next turn rather
             // than throwing away something the user typed — the
             // turn-completion handler starts it. Echoed as queued, not
@@ -11508,6 +11553,17 @@ fn set_dock_height(term: &mut Term, app: &mut App, height: u16) -> Result<()> {
 /// Draw the screen: the inline dock normally, the full-screen split while
 /// the agent panel is open. Every redraw goes through here.
 fn redraw(term: &mut Term, app: &mut App) -> Result<()> {
+    if !crate::diagnostics::enabled() {
+        return redraw_inner(term, app);
+    }
+    crate::diagnostics::ui_phase(crate::diagnostics::UiPhase::Render);
+    let mut span = crate::diagnostics::Span::new(crate::diagnostics::Metric::Redraw, crate::diagnostics::Label::None);
+    let result = redraw_inner(term, app);
+    span.finish(result.is_ok());
+    result
+}
+
+fn redraw_inner(term: &mut Term, app: &mut App) -> Result<()> {
     if let Some(mut p) = app.agent_panel.take() {
         let r = {
             let AgentPanel { term: full, view, .. } = &mut p;

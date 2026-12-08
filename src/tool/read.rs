@@ -299,6 +299,16 @@ impl Tool for ReadTool {
         let total = page.total;
         let start = offset.min(total);
         let truncated = page.truncated_by.is_some();
+        crate::diagnostics::emit(
+            crate::diagnostics::Metric::ReadInput,
+            crate::diagnostics::Label::Read,
+            crate::diagnostics::Numbers {
+                bytes: Some(metadata.len()),
+                items: Some(total as u64),
+                truncated: Some(truncated),
+                ..Default::default()
+            },
+        );
         let mut out = page.output;
         if let Some(reason) = page.truncated_by {
             let start_display = start + 1;

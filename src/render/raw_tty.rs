@@ -138,6 +138,11 @@ fn push(msg: &str) {
     for line in crlf(msg).replace("\r\n", "\n").split('\n') {
         if q.len() >= MAX_PENDING {
             q.pop_front();
+            crate::diagnostics::emit(
+                crate::diagnostics::Metric::NoticeDropped,
+                crate::diagnostics::Label::None,
+                crate::diagnostics::Numbers { items: Some(1), ..Default::default() },
+            );
         }
         q.push_back(line.to_string());
     }

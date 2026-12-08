@@ -40,6 +40,15 @@ struct Args {
     #[command(subcommand)]
     command: Option<Command>,
 
+    /// Record content-free local performance diagnostics into DIR
+    /// (disabled by default; also `NANOPI_DIAGNOSTICS_DIR`).
+    #[arg(long, value_name = "DIR", conflicts_with = "diagnostics_summary")]
+    diagnostics: Option<PathBuf>,
+
+    /// Summarize local diagnostic runs in DIR as JSON, without calling a model.
+    #[arg(long, value_name = "DIR")]
+    diagnostics_summary: Option<PathBuf>,
+
     /// OpenAI-compatible API base URL. Falls back to OPENAI_BASE_URL
     /// env var, then to https://api.openai.com/v1.
     #[arg(long)]
@@ -484,6 +493,30 @@ fn main() -> ExitCode {
 
 async fn run(base_move: &mut Option<nanopi::base::Move>) -> ExitCode {
     let mut args = parse_startup_args(std::env::args_os()).unwrap_or_else(|err| err.exit());
+    if let Some(directory) = &args.diagnostics_summary {
+        return match nanopi::diagnostics::summarize(directory) {
+            Ok(summary) => {
+                println!("{}", serde_json::to_string_pretty(&summary).unwrap_or_default());
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("diagnostics summary failed ({:?})", e.kind());
+                ExitCode::from(1)
+            }
+        };
+    }
+    // Off unless asked for. Held until `run` returns; a failure to start
+    // never fails the command itself.
+    let diagnostics_dir = args.diagnostics.take().or_else(|| {
+        std::env::var_os("NANOPI_DIAGNOSTICS_DIR").filter(|v| !v.is_empty()).map(PathBuf::from)
+    });
+    let _diagnostics = diagnostics_dir.and_then(|directory| match nanopi::diagnostics::init(&directory) {
+        Ok(guard) => Some(guard),
+        Err(e) => {
+            eprintln!("diagnostics disabled: initialization failed ({:?})", e.kind());
+            None
+        }
+    });
     if args.command.is_none() && args.dream_schedule.is_some() {
         if let Some(home) = &args.dream_home {
             if !home.is_absolute() {

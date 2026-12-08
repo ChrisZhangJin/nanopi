@@ -7,6 +7,7 @@ pub mod account_ui;
 pub mod backup;
 pub mod command;
 pub mod config;
+pub mod diagnostics;
 pub mod event;
 pub mod feedback;
 pub mod keys;

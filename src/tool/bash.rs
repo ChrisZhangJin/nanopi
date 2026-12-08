@@ -327,6 +327,16 @@ impl Tool for BashTool {
                 crate::provider::retry::flatten_error_body(error, 160)
             ));
         }
+        crate::diagnostics::emit(
+            crate::diagnostics::Metric::BashOutput,
+            crate::diagnostics::Label::Bash,
+            crate::diagnostics::Numbers {
+                bytes: Some(output.stdout.total.saturating_add(output.stderr.total)),
+                items: overflow_path.as_ref().map(|_| 1),
+                truncated: Some(truncated || overflow_truncated || timed_out),
+                ..Default::default()
+            },
+        );
         if timed_out {
             if !content.is_empty() && !content.ends_with('\n') {
                 content.push('\n');

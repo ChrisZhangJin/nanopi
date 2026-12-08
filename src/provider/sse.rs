@@ -96,11 +96,51 @@ where
             let next = match idle {
                 Some(budget) => match tokio::time::timeout(budget, stream.next()).await {
                     Ok(next) => next,
-                    Err(_) => return Some((Err(StreamFault::Idle(budget)), (stream, true))),
+                    Err(_) => {
+                        crate::diagnostics::emit(
+                            crate::diagnostics::Metric::StreamIdleTimeout,
+                            crate::diagnostics::Label::None,
+                            crate::diagnostics::Numbers {
+                                items: Some(budget.as_secs()),
+                                ..Default::default()
+                            },
+                        );
+                        return Some((Err(StreamFault::Idle(budget)), (stream, true)));
+                    }
                 },
                 None => stream.next().await,
             };
             next.map(|r| (r.map_err(StreamFault::Inner), (stream, false)))
+        },
+    ))
+}
+
+/// Count body bytes and time the first byte for diagnostics. A cheap
+/// pass-through when diagnostics are off.
+pub(crate) fn observed_bytes<S, E>(
+    stream: S,
+    label: crate::diagnostics::Label,
+    parent: u64,
+) -> impl Stream<Item = Result<Bytes, E>> + Unpin
+where
+    S: Stream<Item = Result<Bytes, E>>,
+{
+    Box::pin(futures_util::stream::unfold(
+        (Box::pin(stream), crate::diagnostics::Body::new(label, parent)),
+        |(mut stream, mut metrics)| async move {
+            match stream.next().await {
+                Some(result) => {
+                    match &result {
+                        Ok(bytes) => metrics.chunk(bytes.len()),
+                        Err(_) => metrics.finish(false),
+                    }
+                    Some((result, (stream, metrics)))
+                }
+                None => {
+                    metrics.finish(true);
+                    None
+                }
+            }
         },
     ))
 }
