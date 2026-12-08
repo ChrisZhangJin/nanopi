@@ -164,6 +164,12 @@ pub fn retry_counters(lines: &[crate::agent::worker_timeline::TimelineLine], now
     (count, wait, cont)
 }
 
+/// Whether the active tool or job has produced output (design §3.2): the
+/// `out_bytes` of its open span is set once bash output has grown. Pure.
+pub fn tool_has_output(view: &crate::agent::worker_timeline::LiveView) -> bool {
+    view.active.iter().any(|s| matches!(s.ph, crate::agent::worker_timeline::Phase::Tool | crate::agent::worker_timeline::Phase::Job) && s.out_bytes.unwrap_or(0) > 0)
+}
+
 /// Read one worker's live timeline: the incremental journal plus the
 /// short-lived `timeline.live` snapshot (design §2.4, §1.3). Blocking I/O:
 /// call it from `spawn_blocking`, never from the UI tick.
@@ -822,8 +828,9 @@ pub enum Unit {
 /// Thresholds (design §3.2). Every field can be overridden in `[watchdog]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Thresholds {
-    /// `max(60 s, 0.5 × NANOPI_STREAM_IDLE_TIMEOUT_SECS)` in the design; the
-    /// configured floor is used here, the idle-timeout term is added by the caller.
+    /// Stream silence floor. The design's threshold is
+    /// `max(60 s, 0.5 × NANOPI_STREAM_IDLE_TIMEOUT_SECS)`; the idle-timeout term
+    /// is applied by [`stream_silence_threshold`], not stored here.
     pub stream_silence_ms: u64,
     pub headers_slow_ms: u64,
     /// Cold-start overrun thresholds (no baseline yet): 30 min bash/job, 5 min others.
@@ -906,6 +913,13 @@ pub struct Evidence {
 /// A rendered line with its numbers. Templates are fixed; nothing else is in them.
 fn render(agent: &str, body: String) -> String {
     format!("{agent}: {body}")
+}
+
+/// The `stream_silence` threshold (design §3.2): half the adapter's idle
+/// timeout, never under the configured floor. `idle_secs` is the value of
+/// `NANOPI_STREAM_IDLE_TIMEOUT_SECS` when it is set.
+pub fn stream_silence_threshold(floor_ms: u64, idle_secs: Option<u64>) -> u64 {
+    idle_secs.map_or(floor_ms, |s| floor_ms.max(s.saturating_mul(500)))
 }
 
 /// Evaluate every rule against `e`. Pure: no clock, no I/O. Thresholds come
@@ -1142,6 +1156,29 @@ mod watchdog_tests {
     }
 
     // ---- T21 rules ----
+
+    /// Design §3.2: stream_silence is max(60 s, 0.5 × the idle timeout).
+    #[test]
+    fn stream_silence_threshold_takes_half_the_idle_timeout_above_the_floor() {
+        assert_eq!(stream_silence_threshold(60_000, None), 60_000, "no env: the floor");
+        assert_eq!(stream_silence_threshold(60_000, Some(60)), 60_000, "30 s is under the floor");
+        assert_eq!(stream_silence_threshold(60_000, Some(240)), 120_000, "half of 240 s");
+    }
+
+    /// Design §3.2: output progress lowers tool_overrun from warn to info.
+    #[test]
+    fn tool_overrun_is_info_when_output_is_growing_and_warn_when_silent() {
+        let bash = open_span(Phase::Tool, Some(ToolKind::Bash), 0);
+        let view = live_view(&bash, 31 * 60_000);
+        let silent = Evidence { agent: "a3".into(), view: Some(view.clone()), ..Evidence::default() };
+        let f = evaluate(&silent, &Thresholds::default());
+        let over = f.iter().find(|x| x.rule == Rule::ToolOverrun).expect("over the cold-start limit");
+        assert_eq!(over.severity, Severity::Warn);
+        let growing = Evidence { tool_has_output: true, ..silent };
+        let f = evaluate(&growing, &Thresholds::default());
+        let over = f.iter().find(|x| x.rule == Rule::ToolOverrun).expect("still over the limit");
+        assert_eq!(over.severity, Severity::Info, "growing output lowers the severity");
+    }
 
     #[test]
     fn stream_silence_fires_at_threshold_and_not_just_below() {
@@ -2031,7 +2068,7 @@ mod transcript_feed_tests {
 /// duration_ms)` for each `outcome=ok` call whose start and result both carry
 /// a timestamp. The command string is parsed for its class and dropped; only
 /// the keyed hashes and the duration leave this function.
-pub fn completed_durations(transcript: &std::path::Path, local: &[u8], repo: &str, from: u64) -> Vec<(String, String, String, u64)> {
+pub fn completed_durations(transcript: &std::path::Path, local: &[u8], repo: &str, from: u64) -> Vec<(String, String, String, u64, [u8; 16])> {
     use std::io::{Read, Seek, SeekFrom};
     let Ok(mut file) = std::fs::File::open(transcript) else { return Vec::new() };
     let Ok(len) = file.metadata().map(|m| m.len()) else { return Vec::new() };
@@ -2074,7 +2111,10 @@ pub fn completed_durations(transcript: &std::path::Path, local: &[u8], repo: &st
                     continue;
                 }
                 let class_hash = if cls.is_empty() { tool.to_string() } else { hex16(&keyed_label(local, cls)) };
-                out.push((scope.clone(), class_hash, tool.to_string(), (t1 - t0) as u64));
+                // The upstream call id is never stored: only its local keyed hash,
+                // used to recognise a call already recorded on an earlier poll.
+                let call = keyed_label(local, id);
+                out.push((scope.clone(), class_hash, tool.to_string(), (t1 - t0) as u64, call));
             }
             _ => {}
         }
@@ -2082,19 +2122,38 @@ pub fn completed_durations(transcript: &std::path::Path, local: &[u8], repo: &st
     out
 }
 
-/// Fold a transcript's successful durations into the local baseline file and
-/// save it (0600). Returns nothing: the baseline is best-effort and never
-/// blocks a worker. `now_ms` stamps the LRU use time.
-pub fn update_baseline(path: &std::path::Path, samples: &[(String, String, String, u64)], now_ms: u64) {
+/// Calls already folded into the baseline, per worker directory: the keyed
+/// hashes of their call ids. Memory only, so a call is never recorded twice
+/// across polls (design §3.2).
+#[derive(Debug, Default)]
+pub struct RecordedCalls(std::collections::HashSet<[u8; 16]>);
+
+/// Fold new successful durations into the local baseline file. A call already
+/// in `seen` is skipped, and the file is rewritten only when something new was
+/// recorded. Best-effort: a write failure never blocks a worker.
+pub fn update_baseline(
+    path: &std::path::Path,
+    samples: &[(String, String, String, u64, [u8; 16])],
+    seen: &mut RecordedCalls,
+    now_ms: u64,
+) -> bool {
     let mut file = load_baseline(path);
-    for (scope, class, tool, ms) in samples {
+    let mut changed = false;
+    for (scope, class, tool, ms, call) in samples {
+        if !seen.0.insert(*call) {
+            continue;
+        }
         let entry = BaselineEntry {
             scope: scope.clone(), class: class.clone(), tool: tool.clone(),
             mode: "foreground".into(), duration_ms: Vec::new(), used_at: now_ms,
         };
         record_success(&mut file, entry, *ms, now_ms);
+        changed = true;
     }
-    let _ = save_baseline(path, &file);
+    if changed {
+        let _ = save_baseline(path, &file);
+    }
+    changed
 }
 
 /// The p90 for the active tool of one worker, from the baseline file, or
@@ -2144,15 +2203,18 @@ mod baseline_feed_tests {
         let samples = completed_durations(&transcript, &local, repo, 0);
         assert_eq!(samples.len(), 4, "failed calls are not recorded");
         let path = base.join("tool-durations.json");
-        update_baseline(&path, &samples, 1);
+        let mut seen = RecordedCalls::default();
+        assert!(update_baseline(&path, &samples, &mut seen, 1), "first poll records");
+        // Re-reading the same transcript tail records nothing new (no duplicate samples).
+        assert!(!update_baseline(&path, &samples, &mut seen, 2), "second poll is a no-op");
         assert_eq!(tool_p90(&path, &scope, &class, "bash"), None, "four samples: still cold start");
 
-        // The fifth success switches the key to p90.
+        // The fifth success switches the key to p90, and only the new call counts.
         let fifth = [json!({"type":"tool_call","id":"ok4","timestamp":"2026-01-01T00:05:00Z","tool_name":"bash","arguments":{"command":"cargo build"}}),
                      json!({"type":"tool_result","tool_call_id":"ok4","timestamp":"2026-01-01T00:05:60Z","is_error":false})];
         let text: String = fifth.iter().map(|l| format!("{l}\n")).collect();
         std::fs::write(&transcript, text).unwrap();
-        update_baseline(&path, &completed_durations(&transcript, &local, repo, 0), 2);
+        update_baseline(&path, &completed_durations(&transcript, &local, repo, 0), &mut seen, 2);
         assert!(tool_p90(&path, &scope, &class, "bash").is_some(), "five samples: p90 is used");
 
         // Nothing on disk carries the command text, the repo path, or the class name.
