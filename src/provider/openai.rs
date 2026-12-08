@@ -228,6 +228,9 @@ pub struct OpenAiProvider {
     pub(crate) retry: crate::provider::retry::RetryConfig,
     /// How long to wait for response headers before a send timeout.
     pub(crate) header_timeout: std::time::Duration,
+    /// Longest silence between body chunks (data or SSE heartbeats) once
+    /// headers arrived; `None` waits forever. See `sse::with_idle_timeout`.
+    pub(crate) idle_timeout: Option<std::time::Duration>,
     /// v0.9.3: optional vendor for reasoning_effort / thinking-block
     /// emission. If `None`, request body omits reasoning params.
     pub vendor: Option<Box<dyn crate::vendor::Vendor>>,
@@ -257,6 +260,7 @@ impl OpenAiProvider {
                 .expect("build reqwest client"),
             retry: Default::default(),
             header_timeout: std::time::Duration::from_secs(60),
+            idle_timeout: crate::provider::sse::stream_idle_timeout(),
             vendor: None,
             split_inline_think: true,
         }
@@ -540,9 +544,9 @@ impl OpenAiProvider {
             // instead of hanging the whole session.
             //
             // 60 seconds covers realistic queued-gateway waits; longer
-            // hangs are almost always a dead connection. We don't put
-            // a timeout on the body stream itself, since streaming
-            // completions legitimately last minutes.
+            // hangs are almost always a dead connection. The body gets
+            // an idle deadline instead (`idle_timeout`, below), since a
+            // streaming completion legitimately lasts minutes.
             let send_fut = self
                 .client
                 .post(&url)
@@ -636,7 +640,13 @@ impl OpenAiProvider {
                 }
             };
 
-            let byte_stream = resp.bytes_stream().map_err(|e| OpenAiError::Http(e.without_url()));
+            // Headers arrived; `header_timeout` no longer applies. The body
+            // gets an idle deadline between raw chunks instead (heartbeats
+            // count), since a full completion legitimately lasts minutes.
+            let byte_stream = crate::provider::sse::with_idle_timeout(
+                resp.bytes_stream().map_err(|e| OpenAiError::Http(e.without_url())),
+                self.idle_timeout,
+            );
             let sse = SseStream::new(byte_stream);
 
             let mut pending: std::collections::HashMap<u32, PendingToolCall> = Default::default();
@@ -644,15 +654,53 @@ impl OpenAiProvider {
             let mut started = false;
             // A `finish_reason` arrived: the model finished this reply.
             let mut finished = false;
+            // Set at the first finish_reason: wait at most FINISH_GRACE
+            // more for trailing usage and EOF / `[DONE]`.
+            let mut finish_deadline: Option<tokio::time::Instant> = None;
             let mut usage_local = Usage::default();
             let mut splitter = InlineThinkSplitter::new();
 
             let mut stream = Box::pin(sse);
-            while let Some(event) = stream.next().await {
-                let ev = event.map_err(|e| match e {
-                    crate::provider::sse::SseError::Stream(_) => OpenAiError::Transport(e.to_string()),
-                    _ => OpenAiError::Sse(e.to_string()),
-                })?;
+            loop {
+                let next = match finish_deadline {
+                    Some(deadline) => match tokio::time::timeout_at(deadline, stream.next()).await {
+                        Ok(next) => next,
+                        Err(_) => break,
+                    },
+                    None => stream.next().await,
+                };
+                let Some(event) = next else { break };
+                let ev = match event {
+                    Ok(ev) => ev,
+                    // The reply is already complete: a gateway that never
+                    // closes, or a late stream error, cannot fail it.
+                    Err(_) if finished => break,
+                    Err(e @ crate::provider::sse::SseError::Stream(_)) => {
+                        let msg = super::redact_diagnostic(&e.to_string(), &self.api_key, &self.base_url);
+                        // Cut or stalled before anything reached `tx`:
+                        // retry like a failed send (same rule as Anthropic).
+                        let t = crate::provider::retry::is_transient_message(&msg);
+                        if let (false, true, Some(delay)) = (
+                            started,
+                            crate::provider::retry::is_retryable_message(&msg),
+                            retry.next_delay(attempt, t, None, started_at.elapsed()),
+                        ) {
+                            crate::note!(
+                                "[retrying ({}/{}) after {:.1}s: {}]",
+                                attempt + 1,
+                                retry.budget(t),
+                                delay.as_secs_f64(),
+                                truncate(&msg, 100),
+                            );
+                            crate::agent::worker_events::record_retry_wait("transport error", crate::provider::Diagnostic::from_transport(&msg), delay.as_secs(), attempt + 1);
+                            tokio::time::sleep(delay).await;
+                            attempt += 1;
+                            continue 'retry;
+                        }
+                        return Err(OpenAiError::Transport(super::scrub_error_text(&msg)));
+                    }
+                    Err(e) => return Err(OpenAiError::Sse(e.to_string())),
+                };
                 let chunk: WireChunk = serde_json::from_str(&ev.data)?;
                 if let Some(err) = chunk.error {
                     let msg = super::redact_diagnostic(err.message(), &self.api_key, &self.base_url);
@@ -730,6 +778,9 @@ impl OpenAiProvider {
                     // Flush completed tool calls on finish_reason.
                     if let Some(fr) = &choice.finish_reason {
                         finished = true;
+                        finish_deadline.get_or_insert_with(|| {
+                            tokio::time::Instant::now() + crate::provider::sse::FINISH_GRACE
+                        });
                         flush_pending_tool_calls(
                             &mut pending,
                             &mut emitted_call_ids,

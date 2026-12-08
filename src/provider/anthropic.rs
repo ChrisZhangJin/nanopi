@@ -39,6 +39,9 @@ pub struct AnthropicProvider {
     pub(crate) retry: crate::provider::retry::RetryConfig,
     /// How long to wait for response headers before a send timeout.
     pub(crate) header_timeout: std::time::Duration,
+    /// Longest silence between body chunks (data or SSE heartbeats) once
+    /// headers arrived; `None` waits forever. See `sse::with_idle_timeout`.
+    pub(crate) idle_timeout: Option<std::time::Duration>,
     /// Optional vendor for request caps and thinking-block emission. If `None`,
     /// falls back to the legacy in-`build_request` thinking logic.
     pub vendor: Option<Box<dyn crate::vendor::Vendor>>,
@@ -59,6 +62,7 @@ impl AnthropicProvider {
                 .expect("build reqwest client"),
             retry: Default::default(),
             header_timeout: std::time::Duration::from_secs(60),
+            idle_timeout: crate::provider::sse::stream_idle_timeout(),
             vendor: None,
         }
     }
@@ -452,7 +456,7 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
             // Reqwest has no default send timeout — a gateway that
             // accepts the TCP connection but never sends response
             // headers would hang forever. Cap the header-wait at 60s;
-            // streaming body reads afterwards have no cap.
+            // the body afterwards gets an idle deadline (`idle_timeout`).
             let send_fut = self
                 .client
                 .post(&url)
@@ -545,7 +549,13 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
                 }
             };
 
-            let byte_stream = resp.bytes_stream();
+            // Headers arrived; the body gets an idle deadline between raw
+            // chunks instead (heartbeats count): replies last minutes.
+            let byte_stream =
+                crate::provider::sse::with_idle_timeout(
+                    futures_util::TryStreamExt::map_err(resp.bytes_stream(), |e| e.without_url()),
+                    self.idle_timeout,
+                );
             let mut sse = SseStream::new(byte_stream);
 
             // Per-block state for accumulating tool_use partial_json. Fresh per attempt.
@@ -554,11 +564,25 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
             let mut started = false;
             // `stop_reason` or `message_stop` arrived: the reply is whole.
             let mut finished = false;
+            // Set at `stop_reason`: wait at most FINISH_GRACE more for
+            // `message_stop` / EOF.
+            let mut finish_deadline: Option<tokio::time::Instant> = None;
             let mut wire_usage = WireUsage::default();
 
-            while let Some(ev) = sse.next().await {
+            loop {
+                let next = match finish_deadline {
+                    Some(deadline) => match tokio::time::timeout_at(deadline, sse.next()).await {
+                        Ok(next) => next,
+                        Err(_) => break,
+                    },
+                    None => sse.next().await,
+                };
+                let Some(ev) = next else { break };
                 let ev = match ev {
                     Ok(ev) => ev,
+                    // The reply is already complete: a late stream error
+                    // or idle gateway cannot fail it.
+                    Err(_) if finished => break,
                     Err(e) => {
                         let msg = super::redact_diagnostic(&e.to_string(), &self.api_key, &self.base_url);
                         let t = is_transient_message(&msg);
@@ -580,7 +604,7 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
                             continue 'retry;
                         }
                         return Err(match e {
-                            crate::provider::sse::SseError::Stream(_) => format!("provider transport failed: {msg}"),
+                            crate::provider::sse::SseError::Stream(_) => format!("provider transport failed: {}", super::scrub_error_text(&msg)),
                             _ => msg,
                         });
                     }
@@ -744,6 +768,9 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
                     if let Some(delta) = chunk.delta {
                         if let Some(sr) = delta.stop_reason {
                             finished = true;
+                            finish_deadline.get_or_insert_with(|| {
+                                tokio::time::Instant::now() + crate::provider::sse::FINISH_GRACE
+                            });
                             let finish = match sr.as_str() {
                                 "end_turn" | "stop_sequence" => FinishReason::Stop,
                                 "tool_use" => FinishReason::ToolCalls,
@@ -760,8 +787,11 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
                     }
                 }
                 "message_stop" => {
-                    // Already emitted Done via message_delta.
+                    // Already emitted Done via message_delta. This is the
+                    // protocol's last event: stop reading instead of
+                    // waiting for the server to close the connection.
                     finished = true;
+                    break;
                 }
                 _ => {}
             }

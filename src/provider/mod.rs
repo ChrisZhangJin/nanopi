@@ -161,6 +161,8 @@ impl Cause {
         let l = msg.to_ascii_lowercase();
         let has = |w: &str| l.contains(w);
         if has("no response headers after 60s") { Self::NoHeaders }
+        // Body went silent after headers (`sse::with_idle_timeout`).
+        else if has("stream idle timeout") { Self::Timeout }
         else if has("connection refused") { Self::ConnectionRefused }
         else if has("connection reset") || has("broken pipe") { Self::ConnectionReset }
         else if has("dns") || has("failed to lookup") || has("name or service not known") || has("no such host") { Self::Dns }

@@ -209,3 +209,227 @@ fn cache_summary_is_never_presented_as_the_upstream_error() {
     assert!(with.contains("recorded failure: HTTP 500 (response body omitted)"), "{with}");
     assert!(!with.contains("upstream said") && !with.to_lowercase().contains("original"), "{with}");
 }
+
+// ---- Body deadlines after headers (`sse::with_idle_timeout`, FINISH_GRACE) ----
+
+/// One step of a scripted streaming response.
+#[derive(Clone, Copy)]
+enum Step {
+    Send(&'static str),
+    /// Send `: ping` every `every` ms, `n` times.
+    Pings { every: u64, n: u32 },
+}
+
+/// SSE upstream: 200 headers, then connection `i` plays `scripts[min(i, last)]`
+/// and keeps the socket open (no EOF, no `[DONE]`) for 30 s. Returns the
+/// base URL and a counter of accepted requests.
+async fn sse_mock(scripts: Vec<Vec<Step>>) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use std::sync::atomic::Ordering;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = count.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = listener.accept().await else { return };
+            let i = seen.fetch_add(1, Ordering::SeqCst);
+            let script = scripts[i.min(scripts.len() - 1)].clone();
+            tokio::spawn(async move {
+                let mut req = Vec::new();
+                let mut buf = [0u8; 4096];
+                loop {
+                    let Ok(n) = s.read(&mut buf).await else { return };
+                    if n == 0 { return; }
+                    req.extend_from_slice(&buf[..n]);
+                    if let Some(p) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&req[..p]).to_ascii_lowercase();
+                        let len: usize = head.lines().find_map(|l| l.strip_prefix("content-length: ")).and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+                        if req.len() >= p + 4 + len { break; }
+                    }
+                }
+                let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+                if s.write_all(head.as_bytes()).await.is_err() { return; }
+                for step in script {
+                    match step {
+                        Step::Send(text) => { if s.write_all(text.as_bytes()).await.is_err() { return; } }
+                        Step::Pings { every, n } => for _ in 0..n {
+                            tokio::time::sleep(Duration::from_millis(every)).await;
+                            if s.write_all(b": ping\n\n").await.is_err() { return; }
+                        },
+                    }
+                    let _ = s.flush().await;
+                }
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            });
+        }
+    });
+    (base, count)
+}
+
+const OA_HELLO: &str = "data: {\"id\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"}}]}\n\n";
+const OA_FINISH: &str = "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n\
+                         data: {\"choices\":[],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":5}}\n\n";
+const AN_HELLO: &str = "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"usage\":{\"input_tokens\":11}}}\n\n\
+                        data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hello\"}}\n\n";
+const AN_DELTA_STOP: &str = "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":11,\"output_tokens\":5}}\n\n";
+const AN_MESSAGE_STOP: &str = "data: {\"type\":\"message_stop\"}\n\n";
+
+const IDLE: Duration = Duration::from_millis(400);
+
+fn idle_provider(kind: &str, base: &str) -> Box<dyn Provider> {
+    if kind == "anthropic" {
+        let mut p = anthropic(base);
+        p.idle_timeout = Some(IDLE);
+        Box::new(p)
+    } else {
+        let mut p = openai(base);
+        p.idle_timeout = Some(IDLE);
+        Box::new(p)
+    }
+}
+
+/// Runs a turn with a hard 10 s cap (a hang fails the test, it does not
+/// wedge the suite). Returns the result, the streamed text and the time.
+async fn timed_turn(p: Box<dyn Provider>) -> (Result<crate::event::Usage, String>, String, Duration) {
+    let (tx, mut rx) = mpsc::channel(8);
+    let text = tokio::spawn(async move {
+        let mut text = String::new();
+        while let Some(ev) = rx.recv().await {
+            if let crate::event::AgentEvent::TextDelta { text: t, .. } = ev { text.push_str(&t); }
+        }
+        text
+    });
+    let started = std::time::Instant::now();
+    let res = tokio::time::timeout(Duration::from_secs(10), p.stream_turn(&Context::default(), tx))
+        .await
+        .expect("stream_turn hung past 10s");
+    let elapsed = started.elapsed();
+    (res, text.await.unwrap(), elapsed)
+}
+
+/// Headers arrive, some content streams, then the body goes silent: the
+/// turn fails with a classified, transient timeout that names neither the
+/// endpoint nor the key, instead of hanging forever.
+#[tokio::test]
+async fn stalled_body_after_headers_fails_with_idle_timeout() {
+    for (kind, hello) in [("openai", OA_HELLO), ("anthropic", AN_HELLO)] {
+        let (base, _) = sse_mock(vec![vec![Step::Send(hello)]]).await;
+        let (res, text, elapsed) = timed_turn(idle_provider(kind, &base)).await;
+        let err = res.unwrap_err();
+        assert_eq!(text, "hello", "{kind}");
+        assert!(err.contains("stream idle timeout"), "{kind}: {err}");
+        assert!(elapsed < IDLE + Duration::from_secs(3), "{kind}: {elapsed:?}");
+        assert_no_leaks(&err);
+        assert!(!err.contains(&base) && !err.contains("127.0.0.1"), "{kind}: {err}");
+        assert_eq!(ErrorKind::classify(&err), ErrorKind::Network, "{kind}: {err}");
+        assert_eq!(Diagnostic::from_error(&err).cause, Some(Cause::Timeout), "{kind}: {err}");
+        assert!(super::retry::is_retryable_message(&err) && super::retry::is_transient_message(&err), "{kind}: {err}");
+    }
+}
+
+/// A body that stalls before any content is retried like a failed send; the
+/// second attempt answers.
+#[tokio::test]
+async fn stall_before_content_is_retried() {
+    for (kind, hello, finish) in [("openai", OA_HELLO, OA_FINISH), ("anthropic", AN_HELLO, AN_DELTA_STOP)] {
+        let (base, count) = sse_mock(vec![vec![], vec![Step::Send(hello), Step::Send(finish)]]).await;
+        // Fast retries (the other helpers use none).
+        let retry = super::retry::RetryConfig { base_delay: Duration::from_millis(10), jitter: 0.0, ..Default::default() };
+        let p: Box<dyn Provider> = if kind == "anthropic" {
+            let mut a = anthropic(&base);
+            a.idle_timeout = Some(IDLE);
+            a.retry = retry;
+            Box::new(a)
+        } else {
+            let mut o = openai(&base);
+            o.idle_timeout = Some(IDLE);
+            o.retry = retry;
+            Box::new(o)
+        };
+        let (res, text, _) = timed_turn(p).await;
+        assert!(res.is_ok(), "{kind}: {res:?}");
+        assert_eq!(text, "hello", "{kind}");
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 2, "{kind}");
+    }
+}
+
+/// The model finished but the gateway never sends `[DONE]`/`message_stop`
+/// nor closes: the reply completes within FINISH_GRACE, with its usage.
+#[tokio::test]
+async fn finish_without_eof_completes_within_grace() {
+    for (kind, hello, finish) in [("openai", OA_HELLO, OA_FINISH), ("anthropic", AN_HELLO, AN_DELTA_STOP)] {
+        let (base, _) = sse_mock(vec![vec![Step::Send(hello), Step::Send(finish)]]).await;
+        // No idle timer: only the finish deadline can end this turn.
+        let p: Box<dyn Provider> = if kind == "anthropic" {
+            let mut a = anthropic(&base);
+            a.idle_timeout = None;
+            Box::new(a)
+        } else {
+            let mut o = openai(&base);
+            o.idle_timeout = None;
+            Box::new(o)
+        };
+        let (res, text, elapsed) = timed_turn(p).await;
+        let usage = res.unwrap_or_else(|e| panic!("{kind}: {e}"));
+        assert_eq!(text, "hello", "{kind}");
+        assert_eq!(usage.output_tokens, 5, "{kind}");
+        assert!(elapsed < super::sse::FINISH_GRACE + Duration::from_millis(1500), "{kind}: {elapsed:?}");
+    }
+}
+
+/// Anthropic's `message_stop` is the last event: the adapter returns at
+/// once without waiting for EOF or the grace period.
+#[tokio::test]
+async fn anthropic_message_stop_returns_without_eof() {
+    let (base, _) = sse_mock(vec![vec![Step::Send(AN_HELLO), Step::Send(AN_DELTA_STOP), Step::Send(AN_MESSAGE_STOP)]]).await;
+    let (res, text, elapsed) = timed_turn(idle_provider("anthropic", &base)).await;
+    assert!(res.is_ok(), "{res:?}");
+    assert_eq!(text, "hello");
+    assert!(elapsed < Duration::from_millis(1500), "{elapsed:?}");
+}
+
+/// Heartbeats every 150 ms for ~1.2 s keep a 400 ms idle budget alive: the
+/// budget is silence, not total duration.
+#[tokio::test]
+async fn heartbeats_keep_a_response_longer_than_the_idle_budget_alive() {
+    for (kind, hello, finish) in [("openai", OA_HELLO, OA_FINISH), ("anthropic", AN_HELLO, AN_DELTA_STOP)] {
+        let (base, _) = sse_mock(vec![vec![Step::Send(hello), Step::Pings { every: 150, n: 8 }, Step::Send(finish)]]).await;
+        let (res, text, elapsed) = timed_turn(idle_provider(kind, &base)).await;
+        assert!(res.is_ok(), "{kind}: {res:?}");
+        assert_eq!(text, "hello", "{kind}");
+        assert!(elapsed > IDLE * 2, "{kind}: {elapsed:?}");
+    }
+}
+
+/// After the finish marker, heartbeats do not hold the reply open past
+/// FINISH_GRACE, and the late silence is not turned into an error.
+#[tokio::test]
+async fn heartbeats_after_finish_do_not_extend_past_grace() {
+    for (kind, hello, finish) in [("openai", OA_HELLO, OA_FINISH), ("anthropic", AN_HELLO, AN_DELTA_STOP)] {
+        let (base, _) = sse_mock(vec![vec![Step::Send(hello), Step::Send(finish), Step::Pings { every: 100, n: 100 }]]).await;
+        let (res, text, elapsed) = timed_turn(idle_provider(kind, &base)).await;
+        assert!(res.is_ok(), "{kind}: {res:?}");
+        assert_eq!(text, "hello", "{kind}");
+        assert!(elapsed >= super::sse::FINISH_GRACE, "{kind}: {elapsed:?}");
+        assert!(elapsed < super::sse::FINISH_GRACE + Duration::from_millis(1500), "{kind}: {elapsed:?}");
+    }
+}
+
+/// A finished reply whose stream then goes idle (idle budget < grace)
+/// still completes: errors after the finish marker are ignored.
+#[tokio::test]
+async fn idle_timeout_after_finish_is_not_an_error() {
+    for (kind, hello, finish) in [("openai", OA_HELLO, OA_FINISH), ("anthropic", AN_HELLO, AN_DELTA_STOP)] {
+        let (base, _) = sse_mock(vec![vec![Step::Send(hello), Step::Send(finish)]]).await;
+        let (res, _, elapsed) = timed_turn(idle_provider(kind, &base)).await;
+        assert!(res.is_ok(), "{kind}: {res:?}");
+        assert!(elapsed < IDLE + Duration::from_millis(1500), "{kind}: {elapsed:?}");
+    }
+}
+
+#[test]
+fn idle_timeout_text_maps_to_timeout_cause() {
+    let err = "provider transport failed: SSE stream error: stream idle timeout: no response data for 120s";
+    assert_eq!(Diagnostic::from_error(err).cause, Some(Cause::Timeout));
+    assert_eq!(ErrorKind::classify(err), ErrorKind::Network);
+}
