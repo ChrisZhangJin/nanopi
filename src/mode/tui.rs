@@ -8735,7 +8735,7 @@ pub struct AgentTimelineCache {
     /// pool; they come back with the result.
     state: Option<(crate::agent::worker_timeline::TimelineReader, Vec<crate::agent::worker_timeline::TimelineLine>)>,
     /// The read in flight, if any.
-    pending: Option<tokio::task::JoinHandle<(crate::agent::worker_timeline::TimelineReader, Vec<crate::agent::worker_timeline::TimelineLine>, crate::agent::worker_timeline::LiveView, (u64, u64, u64), (u64, u64), Option<u64>)>>,
+    pending: Option<tokio::task::JoinHandle<(crate::agent::worker_timeline::TimelineReader, Vec<crate::agent::worker_timeline::TimelineLine>, crate::agent::worker_timeline::LiveView, (u64, u64, u64), (u64, u64), Option<u64>, Option<(Option<f64>, u64, u64)>)>>,
     /// When the journal was last read; gates the next read (1 s / 5 s).
     last_read: Option<std::time::Instant>,
     /// The last view. `None` for a legacy worker (no journal on disk).
@@ -8744,6 +8744,8 @@ pub struct AgentTimelineCache {
     pub counters: (u64, u64, u64),
     /// p90 of the active bash class from the local baseline, when known.
     pub tool_p90: Option<u64>,
+    /// Reconciled unknown share, unknown ms and coverage ms (`unknown_high`).
+    pub unknown: Option<(Option<f64>, u64, u64)>,
     /// Consecutive edit/write failures and identical failing bash calls, read
     /// from the transcript tail (`agent_watch::failure_runs`). Memory only.
     pub failure_runs: (u64, u64),
@@ -8796,12 +8798,14 @@ fn poll_agent_timelines(app: &mut App, snapshot: &[crate::agent_registry::AgentE
             counters: (0, 0, 0),
             failure_runs: (0, 0),
             tool_p90: None,
+            unknown: None,
         });
         // Collect a finished read first: it hands back the reader and lines.
         if cache.pending.as_ref().is_some_and(|h| h.is_finished()) {
             if let Some(handle) = cache.pending.take() {
                 match futures_util::FutureExt::now_or_never(handle) {
-                    Some(Ok((reader, lines, view, counters, runs, p90))) => {
+                    Some(Ok((reader, lines, view, counters, runs, p90, unknown))) => {
+                        cache.unknown = unknown;
                         cache.tool_p90 = p90;
                         cache.counters = counters;
                         cache.failure_runs = runs;
@@ -8844,7 +8848,10 @@ fn poll_agent_timelines(app: &mut App, snapshot: &[crate::agent_registry::AgentE
                 }
                 _ => None,
             };
-            (reader, lines, view, counters, runs, p90)
+            // Reconciled unknown share (design §5.1, §3.2 unknown_high), when a summary exists.
+            let unknown = crate::agent::worker_timeline::summary(&dir)
+                .map(|sum| (sum.unknown_pct(), sum.unknown_ms, sum.coverage_ms));
+            (reader, lines, view, counters, runs, p90, unknown)
         }));
     }
     // Publish the last view of each live agent into the strip. A worker with
@@ -8936,7 +8943,11 @@ fn poll_agent_watch(
                         continuations: cont,
                         edit_failures: edit,
                         same_call_failures: same,
+                        unknown_pct: app.agent_timelines.get(&st.id).and_then(|c| c.unknown).and_then(|u| u.0),
+                        unknown_ms: app.agent_timelines.get(&st.id).and_then(|c| c.unknown).map_or(0, |u| u.1),
+                        coverage_ms: app.agent_timelines.get(&st.id).and_then(|c| c.unknown).map_or(0, |u| u.2),
                         tool_p90_ms: app.agent_timelines.get(&st.id).and_then(|c| c.tool_p90),
+                        exiting: snap.iter().any(|e| e.id == st.id && e.finished.is_some_and(|t| now.saturating_duration_since(t) < std::time::Duration::from_secs(2))),
                         ..Default::default()
                     };
                     findings.extend(crate::agent_watch::evaluate(&ev, &thresholds));
