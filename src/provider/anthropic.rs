@@ -454,6 +454,12 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
         let mut diagnostics_request = crate::diagnostics::Span::new(crate::diagnostics::Metric::ProviderRequest, crate::diagnostics::Label::Anthropic);
         diagnostics_request.finish(false);
         diagnostics_request.detail(|| crate::diagnostics::Detail::default().model(&self.model));
+        // Timeline: one `request` container per logical request, one `headers`
+        // span per physical try (design §1.2). A no-op outside a worker.
+        use crate::agent::worker_timeline::{self as tl, Fields, Ids, Outcome, Phase};
+        let mut tl_request = tl::RequestIds::next();
+        let tl_turn = crate::agent::loop_::timeline_turn();
+        let tl_request_span = tl::span(Phase::Request, tl_request.with(Ids::new().with_turn(tl_turn)));
         let final_usage;
 
         'retry: loop {
@@ -472,10 +478,18 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
             let mut diagnostics_headers =
                 diagnostics_request.child(crate::diagnostics::Metric::HttpHeaders, crate::diagnostics::Label::Anthropic);
             diagnostics_headers.numbers().attempt = Some(u64::from(attempt));
+            let tl_attempt_ids = tl_request.with(Ids::new().with_turn(tl_turn));
+            let mut tl_headers = Some(tl::span(Phase::Headers, tl_attempt_ids));
+            let mut end_headers = |outcome: Outcome, fields: Fields| {
+                if let Some(span) = tl_headers.take() {
+                    span.end(outcome, fields);
+                }
+            };
             let send_res =
                 match tokio::time::timeout(self.header_timeout, send_fut).await {
                     Ok(res) => res,
                     Err(_elapsed) => {
+                        end_headers(Outcome::Timeout, Fields::failure(None, Some(crate::provider::Cause::NoHeaders)));
                         let delay = retry.delay_for(attempt, true, None, rand01());
                         if !retry.should_retry(attempt, true, started_at.elapsed(), delay) {
                             return Err("provider transport failed: send timeout: no response headers after 60s".into());
@@ -487,7 +501,15 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
                             delay.as_secs_f64(),
                         );
                         crate::agent::worker_events::record_retry_wait("no response headers after 60s", crate::provider::Diagnostic{ status: None, cause: Some(crate::provider::Cause::NoHeaders) }, delay.as_secs(), attempt + 1);
-                        crate::diagnostics::backoff(delay, crate::diagnostics::Label::Anthropic, diagnostics_request.id()).await;
+                        crate::provider::timeline::retry_wait(
+                            crate::diagnostics::Label::Anthropic,
+                            diagnostics_request.id(),
+                            tl_attempt_ids,
+                            delay,
+                            crate::provider::Diagnostic{ status: None, cause: Some(crate::provider::Cause::NoHeaders) },
+                        )
+                        .await;
+                        tl_request.retry();
                         attempt += 1;
                         continue 'retry;
                     }
@@ -498,6 +520,21 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
                 diagnostics_headers.numbers().status = Some(response.status().as_u16());
             }
             drop(diagnostics_headers);
+            match &send_res {
+                Ok(response) => end_headers(
+                    Outcome::Ok,
+                    Fields { status: Some(response.status().as_u16()), ..Fields::default() },
+                ),
+                Err(e) => end_headers(
+                    Outcome::Error,
+                    crate::provider::timeline::failure_fields(
+                        None,
+                        crate::provider::Diagnostic::from_transport(&crate::provider::request_error_detail(e, &self.api_key, &self.base_url)),
+                    ),
+                ),
+            }
+            // The body span opens where the body reader takes over (below);
+            // it reports bytes as progress from inside the stream.
             let resp = match send_res {
                 Ok(resp) if resp.status().is_success() => resp,
                 Ok(resp) => {
@@ -530,7 +567,15 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
                         crate::provider::retry::flatten_error_body(&body_text, 100),
                     );
                     crate::agent::worker_events::record_retry_wait(crate::provider::retry::status_category(status.as_u16()), crate::provider::Diagnostic::from_status(status.as_u16()), delay.as_secs(), attempt + 1);
-                    crate::diagnostics::backoff(delay, crate::diagnostics::Label::Anthropic, diagnostics_request.id()).await;
+                    crate::provider::timeline::retry_wait(
+                        crate::diagnostics::Label::Anthropic,
+                        diagnostics_request.id(),
+                        tl_attempt_ids,
+                        delay,
+                        crate::provider::Diagnostic::from_status(status.as_u16()),
+                    )
+                    .await;
+                    tl_request.retry();
                     attempt += 1;
                     continue 'retry;
                 }
@@ -555,7 +600,15 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
                         truncate(&msg, 100),
                     );
                     crate::agent::worker_events::record_retry_wait("transport error", crate::provider::Diagnostic::from_transport(&crate::provider::request_error_detail(&e, &self.api_key, &self.base_url)), delay.as_secs(), attempt + 1);
-                    crate::diagnostics::backoff(delay, crate::diagnostics::Label::Anthropic, diagnostics_request.id()).await;
+                    crate::provider::timeline::retry_wait(
+                        crate::diagnostics::Label::Anthropic,
+                        diagnostics_request.id(),
+                        tl_attempt_ids,
+                        delay,
+                        crate::provider::Diagnostic::from_transport(&crate::provider::request_error_detail(&e, &self.api_key, &self.base_url)),
+                    )
+                    .await;
+                    tl_request.retry();
                     attempt += 1;
                     continue 'retry;
                 }
@@ -564,12 +617,15 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
             // Headers arrived; the body gets an idle deadline between raw
             // chunks instead (heartbeats count): replies last minutes.
             let byte_stream =
-                crate::provider::sse::with_idle_timeout(
-                    futures_util::TryStreamExt::map_err(
-                        crate::provider::sse::observed_bytes(resp.bytes_stream(), crate::diagnostics::Label::Anthropic, diagnostics_request.id()),
-                        |e| e.without_url(),
+                crate::provider::sse::timeline_body(
+                    crate::provider::sse::with_idle_timeout(
+                        futures_util::TryStreamExt::map_err(
+                            crate::provider::sse::observed_bytes(resp.bytes_stream(), crate::diagnostics::Label::Anthropic, diagnostics_request.id()),
+                            |e| e.without_url(),
+                        ),
+                        self.idle_timeout,
                     ),
-                    self.idle_timeout,
+                    tl::span(Phase::Body, tl_attempt_ids),
                 );
             let mut sse = SseStream::new(byte_stream);
 
@@ -617,7 +673,15 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
                                 truncate(&msg, 100),
                             );
                             crate::agent::worker_events::record_retry_wait("transport error", crate::provider::Diagnostic::from_transport(&msg), delay.as_secs(), attempt + 1);
-                            crate::diagnostics::backoff(delay, crate::diagnostics::Label::Anthropic, diagnostics_request.id()).await;
+                            crate::provider::timeline::retry_wait(
+                                crate::diagnostics::Label::Anthropic,
+                                diagnostics_request.id(),
+                                tl_attempt_ids,
+                                delay,
+                                crate::provider::Diagnostic::from_transport(&msg),
+                            )
+                            .await;
+                            tl_request.retry();
                             attempt += 1;
                             continue 'retry;
                         }
@@ -656,7 +720,15 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
                                         truncate(&msg, 100),
                                     );
                                     crate::agent::worker_events::record_retry_wait("transport error", crate::provider::Diagnostic::default(), delay.as_secs(), attempt + 1);
-                                    crate::diagnostics::backoff(delay, crate::diagnostics::Label::Anthropic, diagnostics_request.id()).await;
+                                    crate::provider::timeline::retry_wait(
+                                        crate::diagnostics::Label::Anthropic,
+                                        diagnostics_request.id(),
+                                        tl_attempt_ids,
+                                        delay,
+                                        crate::provider::Diagnostic::default(),
+                                    )
+                                    .await;
+                                    tl_request.retry();
                                     attempt += 1;
                                     continue 'retry;
                                 }
@@ -682,7 +754,15 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
                             truncate(&msg, 100),
                         );
                         crate::agent::worker_events::record_retry_wait("transport error", crate::provider::Diagnostic::default(), delay.as_secs(), attempt + 1);
-                        crate::diagnostics::backoff(delay, crate::diagnostics::Label::Anthropic, diagnostics_request.id()).await;
+                        crate::provider::timeline::retry_wait(
+                            crate::diagnostics::Label::Anthropic,
+                            diagnostics_request.id(),
+                            tl_attempt_ids,
+                            delay,
+                            crate::provider::Diagnostic::default(),
+                        )
+                        .await;
+                        tl_request.retry();
                         attempt += 1;
                         continue 'retry;
                     }
@@ -826,7 +906,15 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
                         delay.as_secs_f64(),
                     );
                     crate::agent::worker_events::record_retry_wait("transport error", crate::provider::Diagnostic{ status: None, cause: Some(crate::provider::Cause::StreamClosed) }, delay.as_secs(), attempt + 1);
-                    crate::diagnostics::backoff(delay, crate::diagnostics::Label::Anthropic, diagnostics_request.id()).await;
+                    crate::provider::timeline::retry_wait(
+                        crate::diagnostics::Label::Anthropic,
+                        diagnostics_request.id(),
+                        tl_attempt_ids,
+                        delay,
+                        crate::provider::Diagnostic{ status: None, cause: Some(crate::provider::Cause::StreamClosed) },
+                    )
+                    .await;
+                    tl_request.retry();
                     attempt += 1;
                     continue 'retry;
                 }
@@ -836,6 +924,13 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
             break 'retry;
         }
         diagnostics_request.finish(true);
+        // The request completed: clear its retry marker immediately when a
+        // retried try finally succeeded (design §2.2 rule 3) and close the
+        // container span.
+        if tl_request.try_ > 0 {
+            tl::recovered(tl_request.req, tl_request.try_);
+        }
+        tl_request_span.ok();
         Ok(final_usage)
     }
 }

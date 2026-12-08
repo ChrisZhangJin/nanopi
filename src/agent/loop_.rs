@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 
 use futures_util::future::join_all;
+use serde_json::Value;
 use thiserror::Error;
 use tokio::sync::mpsc;
 
@@ -35,6 +36,18 @@ pub trait Provider: Send + Sync {
 }
 use crate::tool::{ToolContext, ToolRegistry};
 use crate::util::{time, uuid};
+
+/// Turn number of the `run_turn` currently running in this process, for the
+/// provider adapters' timeline hooks (`0` when none). Only a worker writes
+/// timeline lines at all, and a worker runs one turn at a time, so a plain
+/// atomic is enough to carry the turn into `stream_turn` without widening the
+/// `Provider` trait (design §5.2 shows `receiving req 18 (turn 9)`).
+static TIMELINE_TURN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The timeline turn number in flight, or `0`.
+pub(crate) fn timeline_turn() -> u32 {
+    TIMELINE_TURN.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 #[derive(Debug, Error)]
 pub enum AgentError {
@@ -385,6 +398,18 @@ impl Agent {
             AssistantBlock, ContentBlock, ContextMessage, ToolCallBlock,
         };
         let (header, entries) = crate::session::read_session(session_path)?;
+        // Timeline: a child resuming an existing transcript continues the
+        // `call` ordinal above the `tool_call` entries already in it, so a
+        // span's `call` still indexes the right call (design §1.2, §5.3).
+        // A no-op outside a worker.
+        if let Ok(base) = u32::try_from(
+            entries
+                .iter()
+                .filter(|entry| matches!(entry, SessionEntry::ToolCall { .. }))
+                .count(),
+        ) {
+            crate::agent::worker_timeline::set_call_base(base);
+        }
         let mut context = Context::default();
 
         // Assistant turns are written to the JSONL in split form:
@@ -650,6 +675,13 @@ impl Agent {
         ) else {
             return false;
         };
+        // Timeline: only a pass that really runs gets a `compact` span — the
+        // no-op `maybe_compact` gate and this early return write nothing
+        // (design §1.2).
+        let timeline_compact = crate::agent::worker_timeline::span(
+            crate::agent::worker_timeline::Phase::Compact,
+            crate::agent::worker_timeline::Ids::new().with_turn(timeline_turn()),
+        );
         // Live progress for the UI (`compact_progress`): from here until
         // the pass finishes, the TUI shows the bar and holds new input.
         let _pass = crate::agent::compact_progress::begin(reason, cut, self.context.estimate_chars());
@@ -755,6 +787,7 @@ impl Agent {
             },
         );
         crate::agent::compact_progress::finish(result.chars_after, result.used_llm);
+        timeline_compact.ok();
         true
     }
 
@@ -772,6 +805,7 @@ impl Agent {
         // Over threshold but no boundary (a single message larger than
         // the tail budget) means no pass ran — say so rather than
         // reporting one.
+        //
         self.compact_now(Some(tx), "threshold").await
     }
 
@@ -918,6 +952,35 @@ impl Agent {
         steer_rx: Option<mpsc::Receiver<SteerMessage>>,
         worker_pause: Option<&WorkerPause>,
     ) -> Result<String, AgentError> {
+        // Timeline: one `turn` container per `run_turn` (design §1.2). It is
+        // opened here rather than in `run_turn_inner` so compaction and every
+        // provider request of the turn sit inside it; `TIMELINE_TURN` carries
+        // the number to the adapter hooks.
+        let turn = crate::agent::worker_timeline::next_turn();
+        TIMELINE_TURN.store(turn, std::sync::atomic::Ordering::Relaxed);
+        let turn_span = crate::agent::worker_timeline::span(
+            crate::agent::worker_timeline::Phase::Turn,
+            crate::agent::worker_timeline::Ids::new().with_turn(turn),
+        );
+        let result = self.run_turn_scoped(user_msg, tx, cancel, steer_rx, worker_pause).await;
+        TIMELINE_TURN.store(0, std::sync::atomic::Ordering::Relaxed);
+        match &result {
+            Ok(_) => turn_span.ok(),
+            Err(_) => turn_span.end(crate::agent::worker_timeline::Outcome::Error, Default::default()),
+        }
+        result
+    }
+
+    /// [`run_turn_inner`](Self::run_turn_inner) inside the diagnostics `Turn`
+    /// span; the timeline span is the caller's.
+    async fn run_turn_scoped(
+        &mut self,
+        user_msg: &str,
+        tx: &mpsc::Sender<AgentEvent>,
+        cancel: Option<tokio_util::sync::CancellationToken>,
+        steer_rx: Option<mpsc::Receiver<SteerMessage>>,
+        worker_pause: Option<&WorkerPause>,
+    ) -> Result<String, AgentError> {
         if !crate::diagnostics::enabled() {
             return self.run_turn_inner(user_msg, tx, cancel, steer_rx, worker_pause).await;
         }
@@ -960,9 +1023,30 @@ impl Agent {
         let Some(pause) = pause else {
             return Ok(None);
         };
+        // Timeline: `pause` runs from the effective `pause.ack` to the resume
+        // (design §1.2, decision 14). Written here because the ack is created
+        // inside `wait_for_resume`, which this boundary owns: a poll interval
+        // is the granularity, and no span is written at all when the parent
+        // never asked for a pause.
+        let pause_span = pause
+            .requested()
+            .unwrap_or(false)
+            .then(|| {
+                crate::agent::worker_timeline::span(
+                    crate::agent::worker_timeline::Phase::Pause,
+                    crate::agent::worker_timeline::Ids::new().with_turn(timeline_turn()),
+                )
+            });
         let Some(brief) = pause.wait_for_resume(cancel).await? else {
+            if let Some(span) = pause_span {
+                // The request vanished before the ack: nothing was paused.
+                span.end(crate::agent::worker_timeline::Outcome::Cancelled, Default::default());
+            }
             return Ok(None);
         };
+        if let Some(span) = pause_span {
+            span.ok();
+        }
         let content = resume_prompt(&brief);
         session::append_entry(
             &self.session_path,
@@ -1006,6 +1090,12 @@ impl Agent {
         // dispatch's session identity live across `/new`, `/resume` and
         // `/fork`. See `install_plugin_dispatch`.
         self.install_plugin_dispatch();
+        // Timeline: the worker's first record, written once per process
+        // after the prompts are built and before the first provider
+        // request (design §1.2 `boot`; the supervisor's `proc_start` ends
+        // `startup` here). A no-op outside a worker.
+        static BOOT: std::sync::Once = std::sync::Once::new();
+        BOOT.call_once(crate::agent::worker_timeline::boot);
         // If the accumulated context is too big, compact it before adding
         // the new user message so the new message survives intact.
         // Compaction can itself send a model request. If a brief worker
@@ -1987,6 +2077,9 @@ impl Agent {
             }
         };
 
+        // Timeline: one batch number for every tool span of this
+        // `execute_tool_calls` call (design §1.2 `batch`).
+        let batch = crate::agent::worker_timeline::next_batch();
         let futs: Vec<_> = groups
             .into_iter()
             .map(|group| {
@@ -2005,7 +2098,7 @@ impl Agent {
                     // second `edit` of a file cannot snapshot it until
                     // the first has written.
                     for call in group {
-                        let outcome = run_one_tool(
+                        let outcome = run_one_tool_in_batch(
                             call,
                             registry.clone(),
                             session_path.clone(),
@@ -2016,6 +2109,7 @@ impl Agent {
                             subscribers.clone(),
                             tx.clone(),
                             ToolCallOrigin::Model,
+                            batch,
                         )
                         .await;
                         // Recorded through a shared handle rather than
@@ -2382,25 +2476,84 @@ pub(crate) async fn run_one_tool(
     tx: mpsc::Sender<AgentEvent>,
     origin: ToolCallOrigin,
 ) -> ToolCallOutcome {
-    if !crate::diagnostics::enabled() {
-        return run_one_tool_inner(
-            call, registry, session_path, session_id, cwd, permission, hooks, subscribers, tx, origin,
-        )
-        .await;
-    }
-    // A `ToolCall` span covering hooks, execution and persistence; the
-    // `ToolExecute` span inside it times `tool.execute` alone.
-    let mut span = crate::diagnostics::Span::new(
-        crate::diagnostics::Metric::ToolCall,
-        crate::diagnostics::tool_label(&call.name),
-    );
-    span.detail(|| crate::diagnostics::Detail::for_tool_call(&call.name, &call.arguments).session(&session_id));
-    let run = run_one_tool_inner(
+    // A call that does not come from a model batch (plugin dispatch) is its
+    // own one-call batch, so it never joins a model batch's grouping.
+    let batch = crate::agent::worker_timeline::next_batch();
+    run_one_tool_in_batch(
         call, registry, session_path, session_id, cwd, permission, hooks, subscribers, tx, origin,
+        batch,
+    )
+    .await
+}
+
+/// [`run_one_tool`] with the `execute_tool_calls` batch number, so every tool
+/// span of one batch carries the same `batch` (design §5.1 step 4).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_one_tool_in_batch(
+    call: ToolCall,
+    registry: ToolRegistry,
+    session_path: PathBuf,
+    session_id: String,
+    cwd: PathBuf,
+    permission: PermissionGate,
+    hooks: HooksConfig,
+    subscribers: crate::subscriber::EventSubscribers,
+    tx: mpsc::Sender<AgentEvent>,
+    origin: ToolCallOrigin,
+    batch: u32,
+) -> ToolCallOutcome {
+    // Timeline: one `tool` span covering hooks, execution and persistence,
+    // with the tool's fixed enum, its 1-based `call` ordinal in this
+    // dispatch's transcript and the batch it belongs to. The bash pipe
+    // reader reports output growth through `scope_command` while it runs.
+    use crate::agent::worker_timeline as tl;
+    let tool = tl::ToolKind::from_tool_name(&call.name);
+    let ids = tl::Ids::new()
+        .with_turn(timeline_turn())
+        .with_tool_call(tl::next_call(), batch);
+    let tool_span = tl::span_tool(tl::Phase::Tool, ids, tool);
+    let command = tool_span.handle();
+
+    let diagnostics_tool = if crate::diagnostics::enabled() {
+        // A `ToolCall` span covering hooks, execution and persistence; the
+        // `ToolExecute` span inside it times `tool.execute` alone.
+        let mut span = crate::diagnostics::Span::new(
+            crate::diagnostics::Metric::ToolCall,
+            crate::diagnostics::tool_label(&call.name),
+        );
+        span.detail(|| {
+            crate::diagnostics::Detail::for_tool_call(&call.name, &call.arguments).session(&session_id)
+        });
+        Some(span)
+    } else {
+        None
+    };
+    let parent = diagnostics_tool.as_ref().map_or(0, crate::diagnostics::Span::id);
+    let run = run_one_tool_inner(
+        call, registry, session_path, session_id, cwd, permission, hooks, subscribers, tx, origin, ids,
+        tool,
     );
-    let outcome = crate::diagnostics::scope(span.id(), run).await;
-    span.numbers().bytes = Some(outcome.content.len() as u64);
-    span.finish(!outcome.is_error);
+    let (outcome, out_bytes) = tl::scope_command(command, async {
+        if parent == 0 {
+            run.await
+        } else {
+            crate::diagnostics::scope(parent, run).await
+        }
+    })
+    .await;
+    if let Some(mut span) = diagnostics_tool {
+        span.numbers().bytes = Some(outcome.content.len() as u64);
+        span.finish(!outcome.is_error);
+    }
+    let fields = tl::Fields {
+        out_bytes: out_bytes.or(Some(u64::try_from(outcome.content.len()).unwrap_or(u64::MAX))),
+        ..Default::default()
+    };
+    if outcome.is_error {
+        tool_span.failed(fields);
+    } else {
+        tool_span.end(tl::Outcome::Ok, fields);
+    }
     outcome
 }
 
@@ -2416,7 +2569,9 @@ async fn run_one_tool_inner(
     subscribers: crate::subscriber::EventSubscribers,
     tx: mpsc::Sender<AgentEvent>,
     origin: ToolCallOrigin,
-) -> ToolCallOutcome {
+    ids: crate::agent::worker_timeline::Ids,
+    tool: crate::agent::worker_timeline::ToolKind,
+) -> (ToolCallOutcome, Option<u64>) {
     // A failed worker may be replayed on another model. Mark possible
     // side effects before running the tool (or its start/end hooks),
     // even when the normal transcript write later fails.
@@ -2427,12 +2582,12 @@ async fn run_one_tool_inner(
                 && (!hooks.tool_execution_start.is_empty() || !hooks.tool_execution_end.is_empty())))
         && crate::tool::agent::block_replay(&session_path).is_err()
     {
-        return ToolCallOutcome {
+        return (ToolCallOutcome {
             call_id: call.id,
             content: "worker tool not run: could not record replay safety evidence".into(),
             is_error: true,
             images: Vec::new(),
-        };
+        }, None);
     }
     // ToolExecutionStart hooks. `hook::PER_DELTA_EVENTS` (message_update,
     // tool_execution_update) are the two per-delta events that will never
@@ -2540,12 +2695,12 @@ async fn run_one_tool_inner(
                     })
                     .await;
             }
-            return ToolCallOutcome {
+            return (ToolCallOutcome {
                 call_id: call.id,
                 content: result_text,
                 is_error: true,
                 images: Vec::new(),
-            };
+            }, None);
         }
     }
 
@@ -2597,6 +2752,16 @@ async fn run_one_tool_inner(
         crate::diagnostics::Metric::ToolExecute,
         crate::diagnostics::tool_label(&call.name),
     );
+    // Timeline: the `exec` inner span times `tool.execute` alone (design
+    // §1.2 — detail only, it never allocates wall time).
+    let execute_span = crate::agent::worker_timeline::span_tool(
+        crate::agent::worker_timeline::Phase::Exec,
+        ids,
+        tool,
+    );
+    // Real output byte counts for the timeline `tool` span when the tool
+    // reports them (`bash` does: stdout+stderr before truncation).
+    let mut out_bytes: Option<u64> = None;
     let (mut content, mut is_error, images) = match registry.get(&call.name) {
         Some(tool) => {
             let ctx = ToolContext { cwd: cwd.clone() };
@@ -2626,7 +2791,16 @@ async fn run_one_tool_inner(
                 crate::tool::session_recall::SESSION_PATH.scope(session_path.clone(), run).await
             };
             match executed {
-                Ok(Some(o)) => (o.content, o.is_error, o.images),
+                Ok(Some(o)) => {
+                    out_bytes = o
+                        .metadata
+                        .as_ref()
+                        .and_then(|m| m.get("stdout_bytes").and_then(Value::as_u64).zip(
+                            m.get("stderr_bytes").and_then(Value::as_u64),
+                        ))
+                        .map(|(out, err)| out.saturating_add(err));
+                    (o.content, o.is_error, o.images)
+                }
                 Ok(None) => (
                     format!(
                         "tool call exceeded the {}s plugin deadline",
@@ -2646,6 +2820,14 @@ async fn run_one_tool_inner(
     let elapsed = started.elapsed();
     diagnostics_execute.finish(!is_error);
     drop(diagnostics_execute);
+    execute_span.end(
+        if is_error {
+            crate::agent::worker_timeline::Outcome::Error
+        } else {
+            crate::agent::worker_timeline::Outcome::Ok
+        },
+        Default::default(),
+    );
 
     // Tell the model a hook rewrote its arguments.
     //
@@ -2774,12 +2956,12 @@ async fn run_one_tool_inner(
             .await;
     }
 
-    ToolCallOutcome {
+    (ToolCallOutcome {
         call_id: call.id,
         content,
         is_error,
         images,
-    }
+    }, out_bytes)
 }
 
 #[cfg(test)]

@@ -71,6 +71,14 @@ pub const LIVE_FILE: &str = "timeline.live";
 pub const SUMMARY_FILE: &str = "timeline-summary.json";
 /// Sidecar used to serialise appends from several writers.
 pub const LOCK: &str = ".timeline.lock";
+/// Identity hand-off: the child process adopts the `proc` id the supervisor
+/// recorded as `proc_start.target_proc`, so its lines are attributed to the
+/// dispatch (design §1.2). Set on the child's command, never inherited from a
+/// grandparent (the supervisor always overwrites it).
+pub const PROC_ENV: &str = "NANOPI_TIMELINE_PROC";
+/// Identity hand-off: the child adopts the supervisor's `dispatch` id, so its
+/// lines carry the same execution id. Same rules as [`PROC_ENV`].
+pub const DISPATCH_ENV: &str = "NANOPI_TIMELINE_DISPATCH";
 
 /// Bounded producer queue: producers `try_send` and never block.
 const QUEUE: usize = 1024;
@@ -699,6 +707,17 @@ impl Ids {
     }
 }
 
+/// Identity handed over by the supervisor, if the environment carries it.
+fn adopted_identity() -> Option<(Option<Id>, Option<Id>)> {
+    let read = |name: &str| {
+        std::env::var_os(name)
+            .and_then(|v| v.to_str().map(str::to_owned))
+            .and_then(|v| Id::from_hex(&v))
+    };
+    let (proc, dispatch) = (read(PROC_ENV), read(DISPATCH_ENV));
+    (proc.is_some() || dispatch.is_some()).then_some((proc, dispatch))
+}
+
 // ---------------------------------------------------------------------------
 // Clock
 // ---------------------------------------------------------------------------
@@ -733,6 +752,10 @@ struct Inner {
     dir: PathBuf,
     caps: Caps,
     proc: Id,
+    /// Execution this writer belongs to, when the supervisor handed one
+    /// over through [`DISPATCH_ENV`]. Every line then carries it, so the
+    /// child's own records are attributed to the same dispatch.
+    dispatch: Option<Id>,
     seq: AtomicU64,
     dropped: AtomicU64,
     tx: mpsc::SyncSender<Msg>,
@@ -752,7 +775,7 @@ impl Inner {
             at: at_now(),
             mono: mono_now(),
             k,
-            dispatch: None,
+            dispatch: self.dispatch,
             target_proc: None,
             attempt: None,
             cont: None,
@@ -824,7 +847,11 @@ impl TimelineWriter {
         static GLOBAL: OnceLock<TimelineWriter> = OnceLock::new();
         GLOBAL
             .get_or_init(|| match std::env::var_os(DIR_ENV).map(PathBuf::from) {
-                Some(dir) => Self::start(dir),
+                // The supervisor hands the child its `proc` and `dispatch` so
+                // both sides of one execution share an identity (see
+                // [`PROC_ENV`] / [`DISPATCH_ENV`]); without them the writer
+                // picks its own random proc id.
+                Some(dir) => Self::start_adopting(dir),
                 None => Self::default(),
             })
             .clone()
@@ -841,15 +868,30 @@ impl TimelineWriter {
     }
 
     fn start(dir: PathBuf) -> Self {
-        Self::start_with(dir, Caps::default())
+        Self::start_seeded(dir, Caps::default(), None)
     }
 
+    /// Writer with explicit journal budgets (used by the cap tests).
+    #[cfg(test)]
     fn start_with(dir: PathBuf, caps: Caps) -> Self {
+        Self::start_seeded(dir, caps, None)
+    }
+
+    /// The worker's own writer: adopt the identity the supervisor passed on
+    /// its command line, so `proc_start.target_proc` and `run_start.dispatch`
+    /// line up with the records this process writes.
+    fn start_adopting(dir: PathBuf) -> Self {
+        Self::start_seeded(dir, Caps::default(), adopted_identity())
+    }
+
+    fn start_seeded(dir: PathBuf, caps: Caps, adopted: Option<(Option<Id>, Option<Id>)>) -> Self {
+        let (proc, dispatch) = adopted.unwrap_or_default();
         let (tx, rx) = mpsc::sync_channel(QUEUE);
         let inner = Arc::new(Inner {
             dir: dir.clone(),
             caps,
-            proc: Id::random(),
+            proc: proc.unwrap_or_else(Id::random),
+            dispatch,
             seq: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
             tx,
@@ -1002,6 +1044,31 @@ impl TimelineWriter {
         inner.send(line);
     }
 
+    /// Write a span that both started and ended in the past
+    /// (`from_mono..to_mono`), for a hook that measures one step of a longer
+    /// block: supervisor merge and pre-merge verify run inside one blocking
+    /// call that reports each duration only when it is over. Added as a
+    /// minimal extension — [`TimelineWriter::complete`] always ends "now".
+    pub fn complete_span(
+        &self,
+        phase: Phase,
+        ids: Ids,
+        from_mono: u64,
+        to_mono: u64,
+        outcome: Outcome,
+        fields: Fields,
+    ) {
+        let Some(inner) = &self.inner else { return };
+        let mut line = inner.line(Kind::End);
+        ids.apply(&mut line);
+        line.mono = to_mono.max(from_mono);
+        line.ph = Some(phase);
+        line.from_mono = Some(from_mono);
+        line.outcome = Some(outcome);
+        fields.apply(&mut line);
+        inner.send(line);
+    }
+
     /// One rate-limited mid-span sample (`progress` uses the same fields).
     pub fn progress(&self, guard: &SpanGuard, fields: Fields) {
         guard.progress_at(self, fields);
@@ -1103,6 +1170,22 @@ impl SpanGuard {
         self.start_mono
     }
 
+    /// A cloneable handle for reporting progress from another task that does
+    /// not own this guard (the bash pipe reader, design §1.2 `out_bytes`).
+    /// Minimal extension: the guard itself is neither `Sync` nor movable.
+    pub fn handle(&self) -> ProgressHandle {
+        ProgressHandle {
+            writer: self.writer.clone(),
+            id: self.id,
+            phase: self.phase,
+            ids: self.ids,
+            tool: self.tool,
+            start_mono: self.start_mono,
+            last: Arc::new(AtomicU64::new(self.start_mono)),
+            active: self.active,
+        }
+    }
+
     /// End the span with a terminal outcome and typed fields.
     pub fn end(mut self, outcome: Outcome, fields: Fields) {
         self.ended = true;
@@ -1172,6 +1255,75 @@ impl Drop for SpanGuard {
         line.from_mono = Some(self.start_mono);
         inner.send(line);
     }
+}
+
+/// Cloneable identity of a live span, for a task that reports progress on a
+/// span it does not own. Rate-limited exactly like [`progress`]: at most one
+/// line per span per [`PROGRESS_INTERVAL_MS`], and the shared `last` stamp
+/// means two handles of the same span still sample once.
+#[derive(Clone, Debug)]
+pub struct ProgressHandle {
+    writer: TimelineWriter,
+    id: u32,
+    phase: Phase,
+    ids: Ids,
+    tool: Option<ToolKind>,
+    start_mono: u64,
+    last: Arc<AtomicU64>,
+    active: bool,
+}
+
+impl ProgressHandle {
+    /// Record one sample (dropped unless the interval has elapsed).
+    pub fn progress(&self, fields: Fields) {
+        if !self.active {
+            return;
+        }
+        let now = mono_now();
+        let last = self.last.load(Ordering::Relaxed);
+        if now.saturating_sub(last) < PROGRESS_INTERVAL_MS {
+            return;
+        }
+        if self
+            .last
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        let Some(inner) = &self.writer.inner else { return };
+        let mut line = inner.line(Kind::Progress);
+        self.ids.apply(&mut line);
+        line.id = Some(self.id);
+        line.ph = Some(self.phase);
+        line.tool = self.tool;
+        line.from_mono = Some(self.start_mono);
+        fields.apply(&mut line);
+        inner.send(line);
+    }
+}
+
+tokio::task_local! {
+    /// Span that command output growth belongs to, for tools executed inline
+    /// in the same task (see [`scope_command`]).
+    static COMMAND_SPAN: ProgressHandle;
+}
+
+/// Run `f` with `handle` bound as the span that command output growth
+/// belongs to. Hooks: `run_one_tool`'s `tool` span (see
+/// [`command_output`]).
+pub async fn scope_command<F: std::future::Future>(handle: ProgressHandle, f: F) -> F::Output {
+    COMMAND_SPAN.scope(handle, f).await
+}
+
+/// Report cumulative command output bytes for the bound [`scope_command`]
+/// span. A no-op outside a worker or outside a bound tool call — the bash
+/// pipe reader calls it once per read, and the rate limit keeps the cost to
+/// one relaxed atomic load.
+pub fn command_output(out_bytes: u64) {
+    let _ = COMMAND_SPAN.try_with(|handle| {
+        handle.progress(Fields { out_bytes: Some(out_bytes), ..Fields::default() });
+    });
 }
 
 // ---- module-level producer API (no-ops outside a worker) ------------------
@@ -3467,6 +3619,19 @@ mod tests {
         Id(bytes)
     }
 
+    /// Wait (bounded) until the writer thread wrote everything it accepted.
+    /// A single `flush` has a one-second ack budget, which a loaded test
+    /// machine can miss even though the lines are written a moment later.
+    fn drain_bounded(writer: &TimelineWriter) -> bool {
+        for _ in 0..50 {
+            if writer.flush() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        false
+    }
+
     /// Wait until the writer thread has written everything it accepted.
     fn drain(writer: &TimelineWriter) {
         for _ in 0..500 {
@@ -4286,6 +4451,177 @@ mod tests {
         assert_eq!(request.try_, 1);
         let scoped = request.with(Ids::new().with_turn(3));
         assert_eq!((scoped.req, scoped.try_, scoped.turn), (Some(9), Some(1), Some(3)));
+    }
+
+    // ---- end-to-end through the hook API (child process + supervisor) ----
+
+    /// Set in the re-executed child only, so one `#[test]` can play both the
+    /// worker (hooks through `global()`, which adopts `PROC_ENV` /
+    /// `DISPATCH_ENV`) and the supervisor (`for_dir`).
+    const CHILD_SIDE: &str = "NANOPI_TIMELINE_TEST_CHILD";
+
+    /// A synthetic worker turn written exactly as the hook points write it:
+    /// `boot` → `turn` → one request with a failed try, a retry wait and a
+    /// successful retry → one `bash` tool (with an `exec` child and output
+    /// progress) → one `read` tool that fails.
+    fn hook_sequence() {
+        let millis = |n: u64| std::thread::sleep(Duration::from_millis(n));
+        boot();
+        let turn = next_turn();
+        let turn_ids = Ids::new().with_turn(turn);
+        let turn_span = span(Phase::Turn, turn_ids);
+
+        // ── provider: one request, two tries ─────────────────────────
+        let mut request = RequestIds::next();
+        let request_span = span(Phase::Request, request.with(turn_ids));
+        // try 0: headers arrived, but the response was a 429.
+        let failed_headers = span(Phase::Headers, request.with(turn_ids));
+        millis(5);
+        failed_headers.end(Outcome::Ok, Fields { status: Some(429), ..Fields::default() });
+        // The retry wait carries the failing try's diagnostic (exactly what
+        // `provider::timeline::retry_wait` writes).
+        let wait = span(Phase::RetryWait, request.with(turn_ids));
+        millis(10);
+        wait.end(
+            Outcome::Ok,
+            Fields { wait_ms: Some(10), status: Some(429), ..Fields::default() },
+        );
+        request.retry();
+        // try 1: headers, body with progress, and the request recovered.
+        let headers = span(Phase::Headers, request.with(turn_ids));
+        millis(5);
+        headers.end(Outcome::Ok, Fields { status: Some(200), ..Fields::default() });
+        let body = span(Phase::Body, request.with(turn_ids));
+        millis(15);
+        progress(&body, Fields { bytes: Some(48 * 1024), ..Fields::default() });
+        body.end(Outcome::Ok, Fields { bytes: Some(48 * 1024), ..Fields::default() });
+        recovered(request.req, request.try_);
+        request_span.ok();
+
+        // ── agent loop: one batch, two tools ─────────────────────────
+        let batch = next_batch();
+        let bash_ids = Ids::new().with_turn(turn).with_tool_call(next_call(), batch);
+        let bash = span_tool(Phase::Tool, bash_ids, ToolKind::Bash);
+        let exec = span_tool(Phase::Exec, bash_ids, ToolKind::Bash);
+        millis(20);
+        progress(&bash, Fields { out_bytes: Some(1024), ..Fields::default() });
+        exec.ok();
+        bash.end(Outcome::Ok, Fields { out_bytes: Some(1024), ..Fields::default() });
+
+        let read_ids = Ids::new().with_turn(turn).with_tool_call(next_call(), batch);
+        let read = span_tool(Phase::Tool, read_ids, ToolKind::Read);
+        millis(5);
+        read.failed(Fields::default());
+        millis(5);
+        turn_span.ok();
+        assert!(drain_bounded(&TimelineWriter::global()), "child writer drained");
+    }
+
+    /// Two processes, one journal: the supervisor's `run_start` / `queue` /
+    /// `startup` / `proc_start` / `proc_exit` / `run_end` around a child that
+    /// writes through the hook API. The reducer must reconcile the result.
+    #[test]
+    fn hooks_provider_and_tool_sequence_aggregates_and_reconciles() {
+        if std::env::var_os(CHILD_SIDE).is_some() {
+            hook_sequence();
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let supervisor = TimelineWriter::for_dir(dir.path());
+        let dispatch = supervisor.begin_run();
+
+        // Queue: the permit wait before the child exists.
+        let queue_from = mono_now();
+        std::thread::sleep(Duration::from_millis(5));
+        let ids = Ids::new().with_dispatch(dispatch);
+        supervisor.complete_span(Phase::Queue, ids, queue_from, mono_now(), Outcome::Ok, Fields::default());
+
+        let child = Id::random();
+        // The supervisor writes the process boundary before spawning, exactly
+        // as `run_body` does.
+        supervisor.proc_start(dispatch, child, 1, 0);
+        let startup_from = mono_now();
+        let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args(["--exact", "agent::worker_timeline::tests::hooks_provider_and_tool_sequence_aggregates_and_reconciles", "--nocapture"])
+            .env(DIR_ENV, dir.path())
+            .env(CHILD_SIDE, "1")
+            .env(PROC_ENV, child.to_hex())
+            .env(DISPATCH_ENV, dispatch.to_hex())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .expect("child runs");
+        assert!(
+            status.status.success(),
+            "child failed: {}",
+            String::from_utf8_lossy(&status.stderr)
+        );
+        // The child adopted the identity the supervisor handed over, so the
+        // `proc_start`/`proc_exit` pair is the child's own key.
+        supervisor.complete_span(Phase::Startup, ids, startup_from, mono_now(), Outcome::Ok, Fields::default());
+        let merge_from = mono_now();
+        std::thread::sleep(Duration::from_millis(5));
+        supervisor.complete_span(Phase::Merge, ids, merge_from, mono_now(), Outcome::Ok, Fields::default());
+        supervisor.proc_exit(dispatch, child, Outcome::Ok, Some(0));
+        supervisor.end_run(dispatch, Outcome::Ok);
+        assert!(drain_bounded(&supervisor), "supervisor writer drained");
+
+        let lines = read_lines(dir.path());
+        let summary = aggregate(&lines);
+
+        // Reconciled: every millisecond of the dispatch is a bucket or unknown.
+        assert!(summary.reconciled(), "{summary:?}");
+        assert_eq!(summary.wall.total_ms() + summary.unknown_ms, summary.elapsed_ms);
+        assert_eq!(summary.elapsed_ms, summary.coverage_ms);
+        assert_eq!(summary.data_quality, DataQuality::Complete, "{summary:?}");
+        assert_eq!(summary.counts.dropped, 0);
+
+        // Both sides of one execution landed in the same dispatch.
+        assert_eq!(summary.dispatch, Some(dispatch));
+        assert_eq!(summary.counts.procs, 1, "one child process");
+        assert!(lines.iter().any(|l| l.proc == child && l.k == Kind::Boot), "child adopted PROC_ENV");
+        let strays: Vec<&TimelineLine> = lines
+            .iter()
+            .filter(|l| l.k != Kind::RunStart && l.k != Kind::RunEnd && l.dispatch != Some(dispatch))
+            .collect();
+        assert!(strays.is_empty(), "every line belongs to the dispatch: {strays:#?}");
+
+        // The provider sequence is split exactly as the design's buckets are.
+        assert!(summary.wall.headers_ms > 0, "{summary:?}");
+        assert!(summary.wall.body_ms > 0, "{summary:?}");
+        assert!(summary.wall.retry_wait_ms >= 10, "{summary:?}");
+        assert_eq!(summary.counts.requests, 1);
+        assert_eq!(summary.counts.retries, 1);
+        assert_eq!(summary.failed_tries.len(), 1);
+        assert_eq!(summary.failed_tries[0].status, Some(429));
+        assert!(summary.failed_tries[0].wait_ms >= 10);
+
+        // ... and the tools.
+        assert_eq!(summary.counts.tools, 2);
+        assert_eq!(summary.counts.turns, 1);
+        assert!(summary.wall.tool_ms >= 25, "{summary:?}");
+        assert!(summary.tools.cumulative_ms >= summary.wall.tool_ms);
+        assert_eq!(summary.tools.groups.len(), 2);
+        assert!(summary.tools.groups.iter().any(|g| g.tool == ToolKind::Bash && g.spans == 1));
+        assert!(summary.tools.groups.iter().any(|g| g.tool == ToolKind::Read));
+        assert_eq!(summary.tools.batches.len(), 1, "one batch number for the batch");
+        let bash = summary
+            .top
+            .iter()
+            .find(|t| t.tool == Some(ToolKind::Bash))
+            .expect("the bash tool is among the longest spans");
+        assert_eq!(bash.call, Some(1));
+        assert_eq!(bash.batch, Some(1));
+        assert_eq!(bash.out_bytes, Some(1024));
+
+        // Supervisor stages are accounted, not unknown.
+        assert!(summary.wall.queue_ms > 0, "{summary:?}");
+        assert!(summary.wall.merge_ms > 0, "{summary:?}");
+
+        // The summary cache round-trips and matches the recomputation.
+        let cached = crate::agent::worker_timeline::summary(dir.path()).expect("summary written");
+        assert_eq!(cached.elapsed_ms, summary.elapsed_ms);
+        assert_eq!(cached.wall, summary.wall);
     }
 
     #[test]

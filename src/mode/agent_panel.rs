@@ -30,6 +30,8 @@ use crate::agent_registry::{AgentEntry, AgentState};
 pub const MIN_SPLIT_WIDTH: u16 = 90;
 /// Scrollback lines kept in memory for the left pane.
 const RING_CAP: usize = 2000;
+/// Layout width the Timeline tab is rendered at before the panel wraps it.
+const TIMELINE_WIDTH: usize = 200;
 
 // ── scrollback record ────────────────────────────────────────────────
 
@@ -96,6 +98,42 @@ pub fn recent(n: usize) -> Vec<Recorded> {
 
 // ── the panel's view state ───────────────────────────────────────────
 
+/// Which view the panel shows. The Timeline tab reads the agent directory, so
+/// it works while the agent runs and again after the archive is reopened
+/// (design §5, decision 11).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tab {
+    /// The transcript activity (the original panel).
+    Activity,
+    /// The post-run timeline: reconciled wall clock, tools, jobs, top spans.
+    Timeline,
+    /// The same, with the drill-down level expanded (groups → spans).
+    TimelineDetail,
+}
+
+impl Tab {
+    /// `activity → timeline → timeline (detail) → activity`.
+    fn next(self) -> Self {
+        match self {
+            Self::Activity => Self::Timeline,
+            Self::Timeline => Self::TimelineDetail,
+            Self::TimelineDetail => Self::Activity,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Activity => "activity",
+            Self::Timeline => "timeline",
+            Self::TimelineDetail => "timeline · detail",
+        }
+    }
+
+    fn detail(self) -> bool {
+        self == Self::TimelineDetail
+    }
+}
+
 pub struct PanelView {
     pub id: String,
     pub label: Option<String>,
@@ -103,6 +141,10 @@ pub struct PanelView {
     transcript: PathBuf,
     /// (length, mtime) of the transcript when last read.
     seen: Option<(u64, Option<SystemTime>)>,
+    dir: PathBuf,
+    tab: Tab,
+    /// (journal length, last seq, tab) the timeline lines were built from.
+    timeline_seen: std::cell::Cell<Option<(u64, u64, Tab)>>,
     lines: Vec<CardLine>,
     /// Pages scrolled up from the bottom; 0 follows the tail.
     pages_up: std::cell::Cell<usize>,
@@ -124,6 +166,9 @@ impl PanelView {
             model: entry.route.short_model().map(super::agents_strip::sanitize),
             transcript: entry.dir.join("transcript.jsonl"),
             seen: None,
+            dir: entry.dir.clone(),
+            tab: Tab::Activity,
+            timeline_seen: std::cell::Cell::new(None),
             lines: Vec::new(),
             pages_up: std::cell::Cell::new(0),
             max_pages: std::cell::Cell::new(usize::MAX),
@@ -149,6 +194,19 @@ impl PanelView {
             changed |= model != self.model;
             self.model = model;
         }
+        if self.tab != Tab::Activity {
+            // The Timeline tab is built from the agent directory (journal,
+            // summary cache, transcript labels), so it is rebuilt when the
+            // journal grew or the tab changed — never on every tick.
+            let stamp = crate::agent::worker_timeline::stamp_of(&self.dir);
+            let key = (stamp.file_len, stamp.last_seq, self.tab);
+            if self.timeline_seen.get() != Some(key) {
+                self.timeline_seen.set(Some(key));
+                self.lines = super::agent_detail::timeline_lines(&self.dir, self.tab.detail(), TIMELINE_WIDTH);
+                changed = true;
+            }
+            return changed;
+        }
         let meta = std::fs::metadata(&self.transcript).ok();
         let key = meta.map(|m| (m.len(), m.modified().ok()));
         if key != self.seen {
@@ -158,6 +216,24 @@ impl PanelView {
             changed = true;
         }
         changed
+    }
+
+    /// Cycle the panel between the transcript activity and the timeline
+    /// (design §5, decision 11). Returns the tab now shown.
+    pub fn switch_tab(&mut self) -> Tab {
+        self.tab = self.tab.next();
+        // Both views are rebuilt from disk on the next `refresh`.
+        self.timeline_seen.set(None);
+        self.seen = None;
+        self.pages_up.set(0);
+        self.anchor.set(None);
+        self.refresh(None);
+        self.tab
+    }
+
+    /// The tab currently shown.
+    pub fn tab(&self) -> Tab {
+        self.tab
     }
 
     /// Scroll by whole pages (positive = up), never past the top.
@@ -247,10 +323,12 @@ pub fn draw_panel(buf: &mut Buffer, area: Rect, v: &PanelView, now: Instant) {
         AgentState::Completed => Color::Green,
         _ => Color::DarkGray,
     };
+    // The tab name lives here, not in the title: the title is already tight at
+    // the narrowest supported width and "read-only" must stay visible.
     let hint = if v.pages_up() > 0 {
-        format!(" ↑{} page(s) · PgDn back to live ", v.pages_up())
+        format!(" ↑{} page(s) · PgDn back to live · Tab: {} ", v.pages_up(), v.tab.label())
     } else {
-        " PgUp/PgDn scroll · Esc (empty prompt) closes ".to_string()
+        format!(" PgUp/PgDn scroll · Tab: {} · Esc (empty prompt) closes ", v.tab.label())
     };
     let block = Block::default()
         .borders(Borders::ALL)
@@ -352,6 +430,64 @@ mod tests {
             s.push('\n');
         }
         s
+    }
+
+    /// Decision 11: the timeline is a tab of this panel, not a second view.
+    /// It reads the agent directory, so it works for a finished agent whose
+    /// archive was reopened, and switching back restores the transcript.
+    #[test]
+    fn panel_switches_between_the_activity_and_timeline_tabs() {
+        use crate::agent::worker_timeline as tl;
+        let dir = tempfile::tempdir().unwrap();
+        let body: String = (0..3)
+            .map(|i| {
+                serde_json::json!({"type":"message","id":"m","timestamp":"t","role":"assistant","content":format!("step {i}")})
+                    .to_string()
+                    + "\n"
+            })
+            .collect();
+        std::fs::write(dir.path().join("transcript.jsonl"), body).unwrap();
+
+        // A finished dispatch, written the way the hooks write it.
+        let writer = tl::TimelineWriter::for_dir(dir.path());
+        let dispatch = writer.begin_run();
+        let ids = tl::Ids::new().with_dispatch(dispatch).with_tool_call(1, 1);
+        let tool = writer.span(tl::Phase::Tool, ids, Some(tl::ToolKind::Bash));
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        tool.end(tl::Outcome::Ok, tl::Fields { out_bytes: Some(2048), ..tl::Fields::default() });
+        writer.end_run(dispatch, tl::Outcome::Ok);
+        assert!(writer.flush());
+
+        let mut v = PanelView::new(&entry(dir.path(), AgentState::Completed), None);
+        let area = Rect::new(0, 0, 100, 20);
+        assert_eq!(v.tab(), Tab::Activity);
+        let mut buf = Buffer::empty(area);
+        draw_panel(&mut buf, area, &v, Instant::now());
+        let activity = text(&buf, area);
+        assert!(activity.contains("step 2") && activity.contains("Tab: activity"), "{activity}");
+
+        assert_eq!(v.switch_tab(), Tab::Timeline);
+        let mut buf = Buffer::empty(area);
+        draw_panel(&mut buf, area, &v, Instant::now());
+        let timeline = text(&buf, area);
+        assert!(timeline.contains("where the time went"), "{timeline}");
+        assert!(timeline.contains("reconciled"), "{timeline}");
+        assert!(timeline.contains("tools"), "{timeline}");
+        assert!(timeline.contains("Tab: timeline"), "{timeline}");
+        assert!(!timeline.contains("step 2"), "the transcript is not shown here: {timeline}");
+
+        // The drill-down level lists the tool groups and the longest spans.
+        assert_eq!(v.switch_tab(), Tab::TimelineDetail);
+        let mut buf = Buffer::empty(area);
+        draw_panel(&mut buf, area, &v, Instant::now());
+        let detail = text(&buf, area);
+        assert!(detail.contains("longest spans") && detail.contains("bash #1"), "{detail}");
+
+        // ... and the cycle returns to the transcript.
+        assert_eq!(v.switch_tab(), Tab::Activity);
+        let mut buf = Buffer::empty(area);
+        draw_panel(&mut buf, area, &v, Instant::now());
+        assert!(text(&buf, area).contains("step 2"));
     }
 
     #[test]

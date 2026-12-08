@@ -2018,6 +2018,8 @@ enum KeyAction {
     CancelGoalPrep,
     /// PgUp (+1) / PgDn (-1): scroll the panel by a page.
     ScrollAgentPanel(i32),
+    /// Tab (empty prompt): cycle the panel between activity and timeline.
+    SwitchAgentPanelTab,
     /// `/memory …` (raw arguments).
     Memory(String),
     /// `/dream …` (raw arguments).
@@ -2263,6 +2265,14 @@ fn interpret_key(app: &mut App, k: KeyEvent) -> KeyAction {
         match k.code {
             KeyCode::PageUp => return KeyAction::ScrollAgentPanel(1),
             KeyCode::PageDown => return KeyAction::ScrollAgentPanel(-1),
+            // Only with an empty prompt, so prompt completion is untouched.
+            KeyCode::Tab
+                if k.modifiers.is_empty()
+                    && app.status != Status::Streaming
+                    && app.input.is_empty() =>
+            {
+                return KeyAction::SwitchAgentPanelTab
+            }
             KeyCode::Esc
                 if k.modifiers.is_empty()
                     && app.status != Status::Streaming
@@ -5244,6 +5254,11 @@ async fn handle_action(
         KeyAction::ScrollAgentPanel(pages) => {
             if let Some(p) = app.agent_panel.as_mut() {
                 p.view.scroll(pages);
+            }
+        }
+        KeyAction::SwitchAgentPanelTab => {
+            if let Some(p) = app.agent_panel.as_mut() {
+                p.view.switch_tab();
             }
         }
         KeyAction::Effort(EffortCmd::Set(level)) => apply_effort(term, app, agent_slot, level).await?,
