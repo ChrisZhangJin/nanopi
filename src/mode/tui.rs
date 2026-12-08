@@ -1298,6 +1298,10 @@ struct App {
     /// Per-agent live timeline readers, filled by the background poll
     /// (`poll_agent_timelines`); the UI tick only copies their last view.
     agent_timelines: std::collections::HashMap<String, AgentTimelineCache>,
+    /// Deterministic watchdog dedup state (design §3.1). Memory only.
+    agent_watchdog: crate::agent_watch::WatchdogNotifier,
+    /// Resolved `[watchdog]` policy, loaded at startup (`config::WatchdogConfig`).
+    watchdog_cfg: crate::config::WatchdogConfig,
     settings_menu: Option<MenuState<SettingsRow>>,
     keybindings_menu: Option<MenuState<crate::keys::ActionId>>,
     capture_key_for: Option<crate::keys::ActionId>,
@@ -1603,6 +1607,9 @@ impl App {
         history_path: PathBuf,
     ) -> Self {
         let (ask_user_tool, ask_user_rx) = crate::tool::ask_user::channel();
+        // Read once at startup, not per tick: the watchdog policy is fixed for
+        // the session (design §3.1).
+        let watchdog_cfg = crate::config::load_config(&cwd).unwrap_or_default().watchdog_config();
         Self {
             input: TextBuffer::with_history(history_path),
             palette: None,
@@ -1654,6 +1661,8 @@ impl App {
             agent_watch_scan_due: None,
             agent_watch_unavailable_seen: None,
             agent_timelines: std::collections::HashMap::new(),
+            agent_watchdog: crate::agent_watch::WatchdogNotifier::default(),
+            watchdog_cfg,
             settings_menu: None,
             keybindings_menu: None,
             capture_key_for: None,
@@ -8848,12 +8857,44 @@ fn poll_agent_watch(
     if crate::agent_watch::warning_scan_due(app.agent_watch_scan_due, now, live) {
         app.agent_watch_scan_due = Some(now);
         let statuses = crate::agent_watch::snapshot(&snap, now);
+        let thresholds = crate::agent_watch::Thresholds::from_config(&app.watchdog_cfg);
+        let mut findings = Vec::new();
         for st in &statuses {
-            if let Some(w) = crate::agent_watch::deterministic_warning(st) {
-                let key = format!("{}:{w}", st.id);
-                if !app.agent_watch_warned.contains(&key) {
-                    app.agent_watch_lines.push((format!("⚠ {} · {w}", st.id), Color::Yellow));
-                    app.agent_watch_warned.insert(key);
+            // New rules supersede the legacy warning when a live view exists
+            // (design §3.3); legacy workers keep `deterministic_warning`.
+            let view = app.agent_timelines.get(&st.id).and_then(|c| c.view.clone());
+            match view {
+                Some(view) if app.watchdog_cfg.enabled => {
+                    let ev = crate::agent_watch::Evidence { agent: st.id.clone(), view: Some(view), ..Default::default() };
+                    findings.extend(crate::agent_watch::evaluate(&ev, &thresholds));
+                }
+                Some(_) => {}
+                None => {
+                    if let Some(w) = crate::agent_watch::deterministic_warning(st) {
+                        let key = format!("{}:{w}", st.id);
+                        if !app.agent_watch_warned.contains(&key) {
+                            app.agent_watch_lines.push((format!("⚠ {} · {w}", st.id), Color::Yellow));
+                            app.agent_watch_warned.insert(key);
+                        }
+                    }
+                }
+            }
+        }
+        // Dedup per dispatch (design §3.1). Notify only: nothing is cancelled,
+        // killed or steered. Each report goes to the scrollback and, as one
+        // batched note, to the orchestrator's outbox (the agent-report channel).
+        let notices = app.agent_watchdog.observe("watchdog", &findings, now);
+        for notice in notices {
+            match notice {
+                crate::agent_watch::Notice::Report { message, severity, .. } => {
+                    let colour = if severity == crate::agent_watch::Severity::Warn { Color::Yellow } else { Color::DarkGray };
+                    app.agent_watch_lines.push((format!("⊙ {message}"), colour));
+                    if let Some(reg) = crate::agent_registry::global() {
+                        reg.push_entry(format!("[watchdog] {message}"));
+                    }
+                }
+                crate::agent_watch::Notice::Cleared { message, .. } => {
+                    app.agent_watch_lines.push((format!("⊙ {message}"), Color::DarkGray));
                 }
             }
         }

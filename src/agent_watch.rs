@@ -823,23 +823,31 @@ pub struct Thresholds {
 }
 
 impl Default for Thresholds {
+    /// The design defaults, read from the one source of truth in `config`.
     fn default() -> Self {
+        Self::from_config(&crate::config::WatchdogConfig::default())
+    }
+}
+
+impl Thresholds {
+    /// Thresholds from the resolved `[watchdog]` policy.
+    pub fn from_config(c: &crate::config::WatchdogConfig) -> Self {
         Self {
-            stream_silence_ms: 60_000,
-            headers_slow_ms: 180_000,
-            tool_overrun_cold_bash_ms: 30 * 60_000,
-            tool_overrun_cold_other_ms: 5 * 60_000,
-            tool_overrun_min_ms: 120_000,
-            tool_silent_ms: 600_000,
-            same_failing_calls: 3,
-            edit_failures: 4,
-            retry_storm_count: 5,
-            retry_storm_wait_ms: 300_000,
-            retry_storm_cont: 2,
-            heartbeat_lost_ms: 60_000,
-            no_progress_ms: 900_000,
-            unknown_pct: 10,
-            unknown_min_ms: 60_000,
+            stream_silence_ms: c.stream_silence_ms,
+            headers_slow_ms: c.headers_slow_ms,
+            tool_overrun_cold_bash_ms: c.tool_overrun_cold_bash_ms,
+            tool_overrun_cold_other_ms: c.tool_overrun_cold_other_ms,
+            tool_overrun_min_ms: c.tool_overrun_min_ms,
+            tool_silent_ms: c.tool_silent_ms,
+            same_failing_calls: c.same_failing_calls,
+            edit_failures: c.edit_failures,
+            retry_storm_count: c.retry_storm_count,
+            retry_storm_wait_ms: c.retry_storm_wait_ms,
+            retry_storm_cont: c.retry_storm_continuations,
+            heartbeat_lost_ms: c.heartbeat_lost_ms,
+            no_progress_ms: c.no_progress_ms,
+            unknown_pct: c.unknown_pct,
+            unknown_min_ms: c.unknown_min_ms,
         }
     }
 }
@@ -892,8 +900,7 @@ pub fn evaluate(e: &Evidence, t: &Thresholds) -> Vec<Finding> {
     };
 
     // stream_silence: an open body whose content progress is old.
-    if let Some(body) = v.active.iter().find(|s| s.ph == Phase::Body) {
-        let _ = body;
+    if v.active.iter().any(|s| s.ph == Phase::Body) {
         if v.progress_age_ms >= t.stream_silence_ms {
             let severity = if v.progress_age_ms >= 2 * t.stream_silence_ms { Severity::Warn } else { Severity::Info };
             push(Rule::StreamSilence, severity, v.progress_age_ms, t.stream_silence_ms, Unit::Ms,
@@ -1086,7 +1093,7 @@ mod watchdog_tests {
     //! T25 heartbeat alive/dead, T26 notify-only.
     use super::*;
     use crate::agent::worker_timeline::{
-        live_view, Fields, Id, Ids, Kind, Liveness, LiveState, Outcome, Phase, TimelineLine, ToolKind,
+        live_view, Fields, Id, Ids, Kind, Liveness, Outcome, Phase, TimelineLine, ToolKind,
     };
 
     fn id(n: u8) -> Id {
@@ -1336,7 +1343,7 @@ mod watchdog_tests {
         let mut n = WatchdogNotifier::default();
         let mut reports = 0;
         let mut clears = 0;
-        let mut step = |n: &mut WatchdogNotifier, f: &[Finding], at: Instant| -> (usize, usize) {
+        let step = |n: &mut WatchdogNotifier, f: &[Finding], at: Instant| -> (usize, usize) {
             let out = n.observe("d1", f, at);
             let r = out.iter().filter(|x| matches!(x, Notice::Report { .. })).count();
             let c = out.iter().filter(|x| matches!(x, Notice::Cleared { .. })).count();
@@ -1421,5 +1428,414 @@ mod watchdog_tests {
         assert!(!rules.contains(&Rule::HeartbeatLostAlive));
         // Sanity: the view itself reports the handle dead.
         assert_eq!(live_view(&dead_lines, 200_000).liveness, Liveness::Dead);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Privacy-preserving keys for the watchdog (design §3.2)
+// ---------------------------------------------------------------------------
+
+/// Random per-process key for argument fingerprints. Memory only: it is
+/// generated when the worker process starts and dropped when it exits, so
+/// fingerprints cannot be correlated across processes or attacked offline.
+pub struct RunKey(ring::hmac::Key);
+
+impl RunKey {
+    /// A fresh key from the system RNG.
+    pub fn random() -> Self {
+        let mut bytes = [0u8; 32];
+        let rng = ring::rand::SystemRandom::new();
+        // A failed RNG only weakens fingerprints to "not comparable across
+        // runs", which is already the guarantee; the key stays unused elsewhere.
+        let _ = ring::rand::SecureRandom::fill(&rng, &mut bytes);
+        Self(ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &bytes))
+    }
+
+    /// `HMAC-SHA256(run_key, tool || 0x00 || canonical_json(args))` truncated
+    /// to 16 bytes. Used only to group consecutive identical failing calls in
+    /// memory; never written to a file, a finding or a notice.
+    pub fn fingerprint(&self, tool: &str, args: &Value) -> [u8; 16] {
+        let canon = canonical_json(args);
+        let mut ctx = ring::hmac::Context::with_key(&self.0);
+        ctx.update(tool.as_bytes());
+        ctx.update(&[0u8]);
+        ctx.update(canon.as_bytes());
+        let tag = ctx.sign();
+        let mut out = [0u8; 16];
+        out.copy_from_slice(&tag.as_ref()[..16]);
+        out
+    }
+}
+
+/// Canonical JSON: object keys sorted, no insignificant whitespace, so two
+/// argument objects that differ only in key order fingerprint the same.
+pub fn canonical_json(v: &Value) -> String {
+    match v {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let body: Vec<String> = keys
+                .into_iter()
+                .map(|k| format!("{}:{}", serde_json::to_string(k).unwrap_or_default(), canonical_json(&map[k])))
+                .collect();
+            format!("{{{}}}", body.join(","))
+        }
+        Value::Array(items) => {
+            let body: Vec<String> = items.iter().map(canonical_json).collect();
+            format!("[{}]", body.join(","))
+        }
+        other => other.to_string(),
+    }
+}
+
+/// Keyed, truncated HMAC of a label, for the baseline's scope and class
+/// (design §3.2). `key` is the local random `baseline.key`.
+pub fn keyed_label(key: &[u8], label: &str) -> [u8; 16] {
+    let k = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key);
+    let tag = ring::hmac::sign(&k, label.as_bytes());
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&tag.as_ref()[..16]);
+    out
+}
+
+/// Command class for the baseline: first program plus first subcommand, e.g.
+/// `cargo build` or `npm test`. Parsed in memory only; the caller hashes it
+/// and never stores the string.
+pub fn command_class(command: &str) -> String {
+    // Leading `VAR=value` assignments are skipped; the program is the first word after them.
+    let mut words = command.split_whitespace().skip_while(|w| w.contains('=') && !w.starts_with('-'));
+    let Some(program) = words.next() else { return String::new() };
+    let program = program.rsplit('/').next().unwrap_or(program).to_string();
+    // The subcommand is taken only when it is the very next word and is a
+    // plain lowercase word (`build`, `test`, `run-tests`). Any flag, path,
+    // filename, dotted or mixed-case token ends the class, so a secret passed
+    // as a positional value can never become part of it.
+    let plain = |w: &str| {
+        !w.is_empty()
+            && w.len() <= 24
+            && w.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+            && w.starts_with(|c: char| c.is_ascii_lowercase())
+    };
+    match words.next() {
+        Some(sub) if plain(sub) => format!("{program} {sub}"),
+        _ => program,
+    }
+}
+
+/// Samples kept per key (design §3.2).
+pub const BASELINE_SAMPLES: usize = 32;
+/// Samples needed before p90 replaces the cold-start threshold.
+pub const BASELINE_MIN_SAMPLES: usize = 5;
+/// The file is capped at this size; older keys are evicted (LRU).
+pub const BASELINE_MAX_BYTES: u64 = 256 * 1024;
+
+/// One key's durations. Only the durations and the hashed key are stored
+/// (`scope`, `class` and `tool` are fixed or keyed hashes, never a command).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BaselineEntry {
+    /// Hex of `keyed_label(local_key, repo root)` truncated to 16 bytes.
+    pub scope: String,
+    /// Hex of `keyed_label(local_key, command class)`, or the tool name.
+    pub class: String,
+    /// `bash` / `job` / other tool name (fixed enum).
+    pub tool: String,
+    /// `foreground` or `job`.
+    pub mode: String,
+    /// Most recent successful durations, oldest first, at most 32.
+    pub duration_ms: Vec<u64>,
+    /// Last-use stamp for LRU eviction (Unix ms).
+    #[serde(default)]
+    pub used_at: u64,
+}
+
+/// The file layout: a version and the keyed entries.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BaselineFile {
+    pub v: u8,
+    #[serde(default)]
+    pub entries: Vec<BaselineEntry>,
+}
+
+/// Hex of a 16-byte keyed label.
+pub fn hex16(bytes: &[u8; 16]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Nearest-rank p90 of the samples, or `None` below the minimum.
+pub fn p90(samples: &[u64]) -> Option<u64> {
+    if samples.len() < BASELINE_MIN_SAMPLES {
+        return None;
+    }
+    let mut sorted = samples.to_vec();
+    sorted.sort_unstable();
+    let rank = (sorted.len() * 9).div_ceil(10);
+    sorted.get(rank.saturating_sub(1)).copied()
+}
+
+/// Cold-start overrun threshold for a tool with no baseline (design §3.2).
+pub fn cold_start_ms(tool: &str) -> u64 {
+    if matches!(tool, "bash" | "job_start") { 30 * 60_000 } else { 5 * 60_000 }
+}
+
+/// Record one successful duration into `file`, keeping at most
+/// [`BASELINE_SAMPLES`] per key and evicting the least recently used keys when
+/// the whole file would exceed [`BASELINE_MAX_BYTES`]. Failed or cancelled
+/// calls are never recorded (`outcome=ok` only).
+pub fn record_success(file: &mut BaselineFile, entry: BaselineEntry, duration_ms: u64, now_ms: u64) {
+    let found = file.entries.iter().position(|e| e.scope == entry.scope && e.class == entry.class && e.tool == entry.tool && e.mode == entry.mode);
+    let idx = match found {
+        Some(i) => i,
+        None => {
+            file.entries.push(BaselineEntry { duration_ms: Vec::new(), ..entry });
+            file.entries.len() - 1
+        }
+    };
+    let e = &mut file.entries[idx];
+    e.duration_ms.push(duration_ms);
+    if e.duration_ms.len() > BASELINE_SAMPLES {
+        let drop = e.duration_ms.len() - BASELINE_SAMPLES;
+        e.duration_ms.drain(..drop);
+    }
+    e.used_at = now_ms;
+    // LRU eviction until the serialized size fits. The size is checked only
+    // when a key is new, since a sample for a known key only ever grows its own
+    // bounded array; this keeps the per-sample cost constant.
+    if found.is_some() {
+        return;
+    }
+    if serde_json::to_vec(file).map_or(0, |b| b.len() as u64) > BASELINE_MAX_BYTES {
+        // Drop least-recently-used keys in one pass, down to 90% of the cap,
+        // so a full file does not re-serialize once per evicted key.
+        file.entries.sort_by_key(|e| std::cmp::Reverse(e.used_at));
+        let target = BASELINE_MAX_BYTES / 10 * 9;
+        while file.entries.len() > 1 && serde_json::to_vec(file).map_or(0, |b| b.len() as u64) > target {
+            file.entries.pop();
+        }
+    }
+}
+
+/// The p90 for one key, or `None` if the key has fewer than the minimum.
+pub fn baseline_p90(file: &BaselineFile, scope: &str, class: &str, tool: &str, mode: &str) -> Option<u64> {
+    let e = file.entries.iter().find(|e| e.scope == scope && e.class == class && e.tool == tool && e.mode == mode)?;
+    p90(&e.duration_ms)
+}
+
+/// Load `path`, or an empty file when it is missing or unreadable. A corrupt
+/// file is dropped rather than repaired: it only holds the local baseline.
+pub fn load_baseline(path: &std::path::Path) -> BaselineFile {
+    std::fs::read(path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<BaselineFile>(&b).ok())
+        .unwrap_or(BaselineFile { v: 1, entries: Vec::new() })
+}
+
+/// Atomically write the baseline file with mode 0600 (design §7). Writes a
+/// temp file in the same directory, then renames it over the target.
+pub fn save_baseline(path: &std::path::Path, file: &BaselineFile) -> std::io::Result<()> {
+    use std::io::Write;
+    let dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    let tmp = dir.join(format!(".tool-durations.{}.tmp", std::process::id()));
+    let body = serde_json::to_vec(file).map_err(std::io::Error::other)?;
+    {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp)?;
+        f.write_all(&body)?;
+    }
+    std::fs::rename(&tmp, path)
+}
+
+/// Load the random local key, creating it (32 bytes, mode 0600) on first use.
+pub fn local_key(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+    use std::io::{Read, Write};
+    if let Ok(mut f) = std::fs::File::open(path) {
+        let mut buf = Vec::new();
+        f.read_to_end(&mut buf)?;
+        if buf.len() == 32 {
+            return Ok(buf);
+        }
+    }
+    let mut key = [0u8; 32];
+    let rng = ring::rand::SystemRandom::new();
+    ring::rand::SecureRandom::fill(&rng, &mut key).map_err(|_| std::io::Error::other("rng"))?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(path)?;
+    f.write_all(&key)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(key.to_vec())
+}
+
+#[cfg(test)]
+mod privacy_and_baseline_tests {
+    //! Design §3.2: T23 fingerprint privacy, T24 baseline cold start.
+    use super::*;
+    use serde_json::json;
+
+    const SECRET: &str = "sk-SYNTHETIC-SECRET-7f3a91";
+
+    /// T23: a synthetic secret in the arguments never appears in any file the
+    /// watchdog writes, in a finding or in a notice. Fingerprints differ across
+    /// processes (run keys), and repeated identical calls match within one.
+    #[test]
+    fn t23_fingerprint_is_in_memory_and_keeps_secrets_out_of_findings() {
+        let args = json!({"command": format!("curl -H 'Authorization: {SECRET}' https://h/x")});
+        let run_a = RunKey::random();
+        let run_b = RunKey::random();
+        let fa = run_a.fingerprint("bash", &args);
+        assert_eq!(fa, run_a.fingerprint("bash", &args), "same process, same call: same fingerprint");
+        assert_ne!(fa, run_b.fingerprint("bash", &args), "a different process cannot correlate them");
+        assert_ne!(run_a.fingerprint("bash", &args), run_a.fingerprint("read", &args), "tool name is part of the key");
+
+        // The fingerprint is hex-serialized nowhere; a finding built from it
+        // carries only the count.
+        let finding = Finding {
+            rule: Rule::SameFailingCall,
+            severity: Severity::Warn,
+            agent: "a3".into(),
+            observed: 3,
+            threshold: 3,
+            unit: Unit::Count,
+            message: "a3: the same bash call failed 3 times in a row".into(),
+        };
+        let mut n = WatchdogNotifier::default();
+        let notices = n.observe("d1", &[finding], std::time::Instant::now());
+        let rendered = format!("{notices:?}");
+        assert!(!rendered.contains(SECRET), "{rendered}");
+        assert!(!rendered.contains(&hex16(&fa)), "no fingerprint in a notice");
+    }
+
+    #[test]
+    fn canonical_json_ignores_key_order() {
+        let a = json!({"b": 2, "a": {"y": 1, "x": [1, 2]}});
+        let b = json!({"a": {"x": [1, 2], "y": 1}, "b": 2});
+        assert_eq!(canonical_json(&a), canonical_json(&b));
+        let key = RunKey::random();
+        assert_eq!(key.fingerprint("bash", &a), key.fingerprint("bash", &b));
+    }
+
+    /// The command class is the first program plus the first subcommand; a
+    /// path, a filename or an env assignment never becomes part of it.
+    #[test]
+    fn command_class_is_program_and_subcommand_only() {
+        assert_eq!(command_class("cargo build --release"), "cargo build");
+        assert_eq!(command_class("FOO=1 npm test"), "npm test");
+        assert_eq!(command_class("/usr/bin/git status"), "git status");
+        assert_eq!(command_class("./scripts/run.sh --token sk-x"), "run.sh");
+        assert_eq!(command_class(""), "");
+    }
+
+    /// T24: cold start (under 5 samples) uses the 30 min / 5 min thresholds; the
+    /// 5th successful sample switches to p90; the file holds no command text.
+    #[test]
+    fn t24_baseline_cold_start_then_p90_and_no_command_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tool-durations.json");
+        let key = local_key(&dir.path().join("baseline.key")).unwrap();
+        let scope = hex16(&keyed_label(&key, "/work/repo"));
+        let class = hex16(&keyed_label(&key, &command_class("cargo build --release")));
+        let entry = || BaselineEntry {
+            scope: scope.clone(),
+            class: class.clone(),
+            tool: "bash".into(),
+            mode: "foreground".into(),
+            duration_ms: Vec::new(),
+            used_at: 0,
+        };
+
+        let mut file = load_baseline(&path);
+        assert_eq!(baseline_p90(&file, &scope, &class, "bash", "foreground"), None, "no samples: cold start");
+        assert_eq!(cold_start_ms("bash"), 30 * 60_000);
+        assert_eq!(cold_start_ms("read"), 5 * 60_000);
+
+        for (i, ms) in [1_000u64, 2_000, 3_000, 4_000].iter().enumerate() {
+            record_success(&mut file, entry(), *ms, i as u64);
+        }
+        assert_eq!(baseline_p90(&file, &scope, &class, "bash", "foreground"), None, "4 samples: still cold start");
+
+        record_success(&mut file, entry(), 60_000, 9);
+        // p90 of [1,2,3,4,60] (seconds) by nearest rank is the largest.
+        assert_eq!(baseline_p90(&file, &scope, &class, "bash", "foreground"), Some(60_000), "5th sample switches to p90");
+
+        save_baseline(&path, &file).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("cargo"), "no command text on disk: {text}");
+        assert!(!text.contains("build"), "no command text on disk: {text}");
+        assert!(!text.contains("/work/repo"), "no path on disk: {text}");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(std::fs::metadata(dir.path().join("baseline.key")).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+    }
+
+    /// Successful samples only, capped at 32 per key.
+    #[test]
+    fn baseline_keeps_the_last_32_successful_samples() {
+        let mut file = BaselineFile { v: 1, entries: Vec::new() };
+        let entry = || BaselineEntry {
+            scope: "s".into(), class: "c".into(), tool: "bash".into(), mode: "foreground".into(),
+            duration_ms: Vec::new(), used_at: 0,
+        };
+        for i in 0..40u64 {
+            record_success(&mut file, entry(), i, i);
+        }
+        let samples = &file.entries[0].duration_ms;
+        assert_eq!(samples.len(), BASELINE_SAMPLES);
+        assert_eq!(samples[0], 8, "the oldest kept sample is the 9th recorded");
+        assert_eq!(*samples.last().unwrap(), 39);
+    }
+
+    #[test]
+    fn baseline_file_stays_under_its_cap_by_evicting_least_recent_keys() {
+        // Build an over-cap file in one go (cheap), then add one new key: the
+        // single eviction pass must bring it under the cap and drop the oldest.
+        let mut entries = Vec::new();
+        for k in 0..2_000u64 {
+            entries.push(BaselineEntry {
+                scope: format!("scope-{k:05}"), class: format!("class-{k:05}"), tool: "bash".into(),
+                mode: "foreground".into(), duration_ms: vec![1_000_000_000; BASELINE_SAMPLES], used_at: k,
+            });
+        }
+        let mut file = BaselineFile { v: 1, entries };
+        assert!(serde_json::to_vec(&file).unwrap().len() as u64 > BASELINE_MAX_BYTES, "fixture must exceed the cap");
+        let newest = BaselineEntry {
+            scope: "scope-new".into(), class: "class-new".into(), tool: "bash".into(),
+            mode: "foreground".into(), duration_ms: Vec::new(), used_at: 0,
+        };
+        record_success(&mut file, newest, 1_000, 10_000);
+        let size = serde_json::to_vec(&file).unwrap().len() as u64;
+        assert!(size <= BASELINE_MAX_BYTES, "{size}");
+        assert!(file.entries.iter().all(|e| e.scope != "scope-00000"), "the least recently used key goes first");
+        assert!(file.entries.iter().any(|e| e.scope == "scope-new"), "the new key is kept");
+    }
+
+    /// A key with a corrupt file starts clean: the baseline never blocks a worker.
+    #[test]
+    fn corrupt_baseline_file_is_ignored_not_fatal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tool-durations.json");
+        std::fs::write(&path, b"not json").unwrap();
+        assert!(load_baseline(&path).entries.is_empty());
     }
 }

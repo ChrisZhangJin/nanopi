@@ -197,6 +197,11 @@ pub struct Config {
     #[serde(default)]
     pub session: SessionSection,
 
+    /// `[watchdog]`: thresholds of the deterministic agent watchdog
+    /// (design §3.2). Every key optional; field-level merge.
+    #[serde(default)]
+    pub watchdog: WatchdogSection,
+
     /// v0.13: feature flags still under evaluation (`[experimental]`
     /// section).
     #[serde(default)]
@@ -601,6 +606,123 @@ impl SessionSection {
     }
 }
 
+/// `[watchdog]` as written in a config file: every key optional, merged
+/// field by field. Resolve with [`WatchdogSection::resolve`]. Times are
+/// seconds, counts are counts, `pct` is a whole percentage.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct WatchdogSection {
+    /// Master switch. Default on: the watchdog costs local I/O only.
+    pub enabled: Option<bool>,
+    pub stream_silence_secs: Option<u64>,
+    pub headers_slow_secs: Option<u64>,
+    pub tool_overrun_min_secs: Option<u64>,
+    pub tool_overrun_cold_bash_secs: Option<u64>,
+    pub tool_overrun_cold_other_secs: Option<u64>,
+    pub tool_silent_secs: Option<u64>,
+    pub same_failing_calls: Option<u64>,
+    pub edit_failures: Option<u64>,
+    pub retry_storm_count: Option<u64>,
+    pub retry_storm_wait_secs: Option<u64>,
+    pub retry_storm_continuations: Option<u64>,
+    pub heartbeat_lost_secs: Option<u64>,
+    pub no_progress_secs: Option<u64>,
+    pub unknown_pct: Option<u64>,
+    pub unknown_min_secs: Option<u64>,
+}
+
+impl WatchdogSection {
+    /// Field-level merge: `b` (higher priority) wins wherever it set a key.
+    fn merge(a: Self, b: Self) -> Self {
+        Self {
+            enabled: b.enabled.or(a.enabled),
+            stream_silence_secs: b.stream_silence_secs.or(a.stream_silence_secs),
+            headers_slow_secs: b.headers_slow_secs.or(a.headers_slow_secs),
+            tool_overrun_min_secs: b.tool_overrun_min_secs.or(a.tool_overrun_min_secs),
+            tool_overrun_cold_bash_secs: b.tool_overrun_cold_bash_secs.or(a.tool_overrun_cold_bash_secs),
+            tool_overrun_cold_other_secs: b.tool_overrun_cold_other_secs.or(a.tool_overrun_cold_other_secs),
+            tool_silent_secs: b.tool_silent_secs.or(a.tool_silent_secs),
+            same_failing_calls: b.same_failing_calls.or(a.same_failing_calls),
+            edit_failures: b.edit_failures.or(a.edit_failures),
+            retry_storm_count: b.retry_storm_count.or(a.retry_storm_count),
+            retry_storm_wait_secs: b.retry_storm_wait_secs.or(a.retry_storm_wait_secs),
+            retry_storm_continuations: b.retry_storm_continuations.or(a.retry_storm_continuations),
+            heartbeat_lost_secs: b.heartbeat_lost_secs.or(a.heartbeat_lost_secs),
+            no_progress_secs: b.no_progress_secs.or(a.no_progress_secs),
+            unknown_pct: b.unknown_pct.or(a.unknown_pct),
+            unknown_min_secs: b.unknown_min_secs.or(a.unknown_min_secs),
+        }
+    }
+
+    /// Effective policy: absent keys keep the design defaults.
+    pub fn resolve(&self) -> WatchdogConfig {
+        let d = WatchdogConfig::default();
+        let ms = |secs: Option<u64>, default: u64| secs.map_or(default, |s| s.saturating_mul(1000));
+        WatchdogConfig {
+            enabled: self.enabled.unwrap_or(d.enabled),
+            stream_silence_ms: ms(self.stream_silence_secs, d.stream_silence_ms),
+            headers_slow_ms: ms(self.headers_slow_secs, d.headers_slow_ms),
+            tool_overrun_min_ms: ms(self.tool_overrun_min_secs, d.tool_overrun_min_ms),
+            tool_overrun_cold_bash_ms: ms(self.tool_overrun_cold_bash_secs, d.tool_overrun_cold_bash_ms),
+            tool_overrun_cold_other_ms: ms(self.tool_overrun_cold_other_secs, d.tool_overrun_cold_other_ms),
+            tool_silent_ms: ms(self.tool_silent_secs, d.tool_silent_ms),
+            same_failing_calls: self.same_failing_calls.unwrap_or(d.same_failing_calls),
+            edit_failures: self.edit_failures.unwrap_or(d.edit_failures),
+            retry_storm_count: self.retry_storm_count.unwrap_or(d.retry_storm_count),
+            retry_storm_wait_ms: ms(self.retry_storm_wait_secs, d.retry_storm_wait_ms),
+            retry_storm_continuations: self.retry_storm_continuations.unwrap_or(d.retry_storm_continuations),
+            heartbeat_lost_ms: ms(self.heartbeat_lost_secs, d.heartbeat_lost_ms),
+            no_progress_ms: ms(self.no_progress_secs, d.no_progress_ms),
+            unknown_pct: self.unknown_pct.unwrap_or(d.unknown_pct),
+            unknown_min_ms: ms(self.unknown_min_secs, d.unknown_min_ms),
+        }
+    }
+}
+
+/// Resolved `[watchdog]` policy (design §3.2 defaults).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WatchdogConfig {
+    pub enabled: bool,
+    pub stream_silence_ms: u64,
+    pub headers_slow_ms: u64,
+    pub tool_overrun_min_ms: u64,
+    pub tool_overrun_cold_bash_ms: u64,
+    pub tool_overrun_cold_other_ms: u64,
+    pub tool_silent_ms: u64,
+    pub same_failing_calls: u64,
+    pub edit_failures: u64,
+    pub retry_storm_count: u64,
+    pub retry_storm_wait_ms: u64,
+    pub retry_storm_continuations: u64,
+    pub heartbeat_lost_ms: u64,
+    pub no_progress_ms: u64,
+    pub unknown_pct: u64,
+    pub unknown_min_ms: u64,
+}
+
+impl Default for WatchdogConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            stream_silence_ms: 60_000,
+            headers_slow_ms: 180_000,
+            tool_overrun_min_ms: 120_000,
+            tool_overrun_cold_bash_ms: 30 * 60_000,
+            tool_overrun_cold_other_ms: 5 * 60_000,
+            tool_silent_ms: 600_000,
+            same_failing_calls: 3,
+            edit_failures: 4,
+            retry_storm_count: 5,
+            retry_storm_wait_ms: 300_000,
+            retry_storm_continuations: 2,
+            heartbeat_lost_ms: 60_000,
+            no_progress_ms: 900_000,
+            unknown_pct: 10,
+            unknown_min_ms: 60_000,
+        }
+    }
+}
+
 /// Resolved `[session]` retention policy for `~/.nanopi/sessions/`
 /// (see `crate::session_gc`). Both rules skip protected sessions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -892,6 +1014,11 @@ impl Config {
     /// filled in.
     pub fn session_config(&self) -> SessionConfig {
         self.session.resolve()
+    }
+
+    /// Effective `[watchdog]` policy after merging, defaults filled in.
+    pub fn watchdog_config(&self) -> WatchdogConfig {
+        self.watchdog.resolve()
     }
 }
 
@@ -1199,6 +1326,7 @@ fn merge(a: Config, b: Config) -> Config {
         agent: AgentSection::merge(a.agent, b.agent),
         // Same field-level merge as `[agent]`.
         session: SessionSection::merge(a.session, b.session),
+        watchdog: WatchdogSection::merge(a.watchdog, b.watchdog),
         // Field-level, not section-level: an `Option` per key means a
         // project value wins whenever the key is PRESENT, including
         // when it happens to equal the built-in default. A
@@ -1762,6 +1890,33 @@ command = "/bin/true"
 
     /// Write an optional global and an optional project `config.toml`,
     /// run the real `load_config`, hand back the merged result.
+    /// `[watchdog]` defaults equal the design table (§3.2), and a project
+    /// layer overrides only the keys it sets, field by field.
+    #[test]
+    fn watchdog_defaults_match_the_design_and_overrides_merge_per_key() {
+        let d = WatchdogConfig::default();
+        assert!(d.enabled);
+        assert_eq!(d.stream_silence_ms, 60_000);
+        assert_eq!(d.headers_slow_ms, 180_000);
+        assert_eq!(d.tool_overrun_cold_bash_ms, 30 * 60_000);
+        assert_eq!(d.tool_overrun_cold_other_ms, 5 * 60_000);
+        assert_eq!(d.tool_silent_ms, 600_000);
+        assert_eq!(d.same_failing_calls, 3);
+        assert_eq!(d.edit_failures, 4);
+        assert_eq!(d.retry_storm_count, 5);
+        assert_eq!(d.heartbeat_lost_ms, 60_000);
+        assert_eq!(d.no_progress_ms, 900_000);
+        assert_eq!(d.unknown_pct, 10);
+
+        let global: Config = toml::from_str("[watchdog]\ntool_silent_secs = 900\nedit_failures = 6\n").unwrap();
+        let project: Config = toml::from_str("[watchdog]\nedit_failures = 2\nenabled = false\n").unwrap();
+        let merged = merge(global, project).watchdog_config();
+        assert_eq!(merged.tool_silent_ms, 900_000, "global key kept");
+        assert_eq!(merged.edit_failures, 2, "project key wins");
+        assert!(!merged.enabled, "project switch wins");
+        assert_eq!(merged.same_failing_calls, 3, "unset keys keep the default");
+    }
+
     fn load_layers(global: Option<&str>, project: Option<&str>) -> Config {
         let h = crate::TempNanopiHome::new();
         if let Some(g) = global {
