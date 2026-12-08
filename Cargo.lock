@@ -1335,7 +1335,7 @@ dependencies = [
 
 [[package]]
 name = "nanopi"
-version = "0.18.5"
+version = "0.18.6"
 dependencies = [
  "anyhow",
  "async-trait",
