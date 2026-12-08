@@ -1069,6 +1069,19 @@ impl TimelineWriter {
         inner.send(line);
     }
 
+    /// Amend a live span's scope ids on a follow-up line (`id` + `ph` must
+    /// match the open span; the reducer applies them and the live view keeps
+    /// only the last value). Superseded by `SpanGuard::amend_ids`, which
+    /// also updates the closing record.
+    pub fn amend_ids(&self, id: u32, phase: Phase, ids: Ids) {
+        let Some(inner) = &self.inner else { return };
+        let mut line = inner.line(Kind::Begin);
+        line.id = Some(id);
+        line.ph = Some(phase);
+        ids.apply(&mut line);
+        inner.send(line);
+    }
+
     /// One rate-limited mid-span sample (`progress` uses the same fields).
     pub fn progress(&self, guard: &SpanGuard, fields: Fields) {
         guard.progress_at(self, fields);
@@ -1136,7 +1149,10 @@ pub struct SpanGuard {
 }
 
 impl SpanGuard {
-    fn inactive() -> Self {
+    /// A no-op guard for tests and for code that must hand back *something*
+    /// without touching a writer (the job tools now only stash their `corr`
+    /// and return one of these).
+    pub fn inactive() -> Self {
         Self {
             writer: TimelineWriter::default(),
             id: 0,
@@ -1184,6 +1200,32 @@ impl SpanGuard {
             last: Arc::new(AtomicU64::new(self.start_mono)),
             active: self.active,
         }
+    }
+
+    /// Amend a live span's scope ids: writes a fresh `begin` for the same
+    /// `(id, ph)` carrying the merged ids (the reducer merges it into the
+    /// open span, the live view keeps the existing entry) and updates the
+    /// guard so the closing `end` carries them too. Minimal extension: the
+    /// dispatch loop learns the job `corr` only after `job_start` returns
+    /// (it is generated inside the `JobManager`), while its `Phase::Tool`
+    /// span is already open — the loop amends `corr` onto that span instead
+    /// of letting the job tools emit a second duplicate span (design §6.7).
+    pub fn amend_ids(&mut self, ids: Ids) {
+        if ids.job.is_some() {
+            self.ids.job = ids.job;
+        }
+        if ids.corr.is_some() {
+            self.ids.corr = ids.corr;
+        }
+        if !self.active {
+            return;
+        }
+        let Some(inner) = &self.writer.inner else { return };
+        let mut line = inner.line(Kind::Begin);
+        line.id = Some(self.id);
+        line.ph = Some(self.phase);
+        self.ids.apply(&mut line);
+        inner.send(line);
     }
 
     /// End the span with a terminal outcome and typed fields.
@@ -1700,10 +1742,14 @@ impl LiveTrack {
         match line.k {
             Kind::Begin => {
                 if let (Some(id), Some(ph)) = (line.id, line.ph) {
-                    let at = line.mono;
-                    self.spans.insert(
-                        id,
-                        LiveSpan {
+                    // A re-`begin` for a live span id is an id amend (see
+                    // `TimelineWriter::amend_ids`): merge into the existing
+                    // entry instead of resetting it — an amend line carries
+                    // no `tool` label and must not clear one.
+                    use std::collections::btree_map::Entry;
+                    if let Entry::Vacant(e) = self.spans.entry(id) {
+                        let at = line.mono;
+                        e.insert(LiveSpan {
                             id,
                             ph,
                             tool: line.tool,
@@ -1714,15 +1760,15 @@ impl LiveTrack {
                             out_bytes: line.out_bytes,
                             quiet_ms: line.quiet_ms,
                             wait_ms: line.wait_ms,
-                        },
-                    );
-                    match ph {
-                        Phase::Job => self.counters.jobs += 1,
-                        Phase::Tool => self.counters.tools += 1,
-                        Phase::RetryWait => self.counters.retries += 1,
-                        Phase::Request => self.counters.requests += 1,
-                        Phase::Turn => self.counters.turns += 1,
-                        _ => {}
+                        });
+                        match ph {
+                            Phase::Job => self.counters.jobs += 1,
+                            Phase::Tool => self.counters.tools += 1,
+                            Phase::RetryWait => self.counters.retries += 1,
+                            Phase::Request => self.counters.requests += 1,
+                            Phase::Turn => self.counters.turns += 1,
+                            _ => {}
+                        }
                     }
                 }
             }

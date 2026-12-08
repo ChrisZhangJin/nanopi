@@ -391,6 +391,16 @@ impl JobManager {
         manager
     }
 
+    /// The session manager without creating one (`None` when this process
+    /// never ran a job). For the print-mode drain: peeking avoids
+    /// conjuring a manager — and its spill dir cleanup task — into a
+    /// process that never started a job at all.
+    pub fn shared_peeked() -> Option<Arc<Self>> {
+        static SESSION: OnceLock<Mutex<Weak<JobManager>>> = OnceLock::new();
+        let slot = lock(SESSION.get_or_init(|| Mutex::new(Weak::new())));
+        slot.upgrade()
+    }
+
     /// A fresh manager for one agent/session.
     pub fn new() -> Self {
         Self::with(
@@ -1077,19 +1087,58 @@ fn unknown_job(handle: &str) -> ToolOutput {
     ))
 }
 
-/// Open a `Phase::Tool` span for a `job_*` call. The `corr` (and the job
-/// id, when known) is what links the call to the background lane in the
-/// timeline view (design §6.7).
-fn tool_span(
-    jobs: &JobManager,
-    kind: ToolKind,
-    corr: Option<(Id, Id)>,
-) -> SpanGuard {
-    let ids = match corr {
-        Some((job, corr)) => Ids::new().with_job(job, corr),
-        None => Ids::new(),
-    };
-    jobs.timeline.span(Phase::Tool, ids, Some(kind))
+/// Hand the current `job_*` call's linkage (job id, `corr`) to the
+/// dispatch loop, which owns the single `Phase::Tool` span for every tool
+/// call (design §6.7). The job tools emit no `Phase::Tool` span of their
+/// own — that used to double every job call in the journal once
+/// `run_one_tool` started emitting per-call spans — while the `Phase::Job`
+/// lane span keeps its `corr`. The loop reads the stash right after the
+/// tool returns and amends it onto its own span.
+///
+/// A tokio task-local: `job_*` tools run inline on the tool future, so the
+/// value set here is read by `run_one_tool_in_batch` on the same task.
+fn tool_span(jobs: &JobManager, kind: ToolKind, corr: Option<(Id, Id)>) -> SpanGuard {
+    if let Some((job, corr)) = corr {
+        // No-op outside [`job_corr_scope`] (unit tests call the tools
+        // directly): the stash only exists under the loop's scope.
+        let _ = JOB_CORR.try_with(|cell| cell.set(Some((job, corr))));
+    }
+    let _ = (jobs, kind);
+    SpanGuard::inactive()
+}
+
+tokio::task_local! {
+    static JOB_CORR: core::cell::Cell<Option<(Id, Id)>>;
+}
+
+/// Run `f` with the `job_*` → loop linkage stash available. The dispatch
+/// loop wraps every tool call in this (see `run_one_tool_in_batch`); a
+/// task-local follows the task across worker threads, so tool and reader
+/// see the same cell however the runtime schedules them.
+pub async fn job_corr_scope<F: std::future::Future>(f: F) -> F::Output {
+    JOB_CORR.scope(core::cell::Cell::new(None), f).await
+}
+
+/// Pop the linkage stashed by the last `job_*` tool executed on this task,
+/// if any. Called by the agent loop after each tool call.
+pub fn take_job_corr() -> Option<(Id, Id)> {
+    JOB_CORR.try_with(|cell| cell.replace(None)).unwrap_or(None)
+}
+
+/// Bounded wait until every job this session started is terminal (or
+/// `max` elapsed). Print mode calls this before draining the outbox:
+/// a job the model never `job_wait`ed on would otherwise still be
+/// running — its completion notice not yet queued — when the drain
+/// fires, so the notice would be lost at process exit.
+pub async fn wait_all_session_jobs(max: std::time::Duration) {
+    let Some(manager) = JobManager::shared_peeked() else { return };
+    let deadline = tokio::time::Instant::now() + max;
+    while manager.session_running.load(Ordering::Relaxed) > 0 {
+        if tokio::time::Instant::now() >= deadline {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1551,20 +1600,33 @@ mod tests {
     }
 
     /// T27: start → running → exit 0; `job_wait` says ok; exactly one
-    /// notification; the `job` span and both `tool` spans share `corr`.
+    /// notification; the `job` lane span keeps its `corr`; the job tools
+    /// emit no `Phase::Tool` span of their own — they stash their linkage
+    /// for the dispatch loop, which amends it onto its own per-call span
+    /// (the test replays that amend exactly as `run_one_tool` does).
     #[tokio::test]
     async fn t27_lifecycle_wait_notification_and_shared_corr() {
         let h = Harness::new(Limits::default());
+        job_corr_scope(async {
         let started = h.start("echo hi").await;
         assert!(!started.err, "{}", started.text);
         assert_eq!(started.v["state"], "running");
         let id = job_id(&started);
+
+        // The hand-off: what `job_start` stashed is exactly the lane's
+        // linkage (`take_job_corr` pops, so each call is read once).
+        let (stashed_job, stashed_corr) = take_job_corr().expect("job_start stashed its linkage");
+        assert_eq!(stashed_job.to_hex(), id);
+        let corr = stashed_corr.to_hex();
+        assert!(!corr.is_empty());
 
         let waited = h.wait(&id, 10_000).await;
         assert!(!waited.err, "{}", waited.text);
         assert_eq!(waited.v["state"], "exited");
         assert_eq!(waited.v["exit_code"], 0);
         assert_eq!(waited.v["outcome"], "ok");
+        let (job2, corr2) = take_job_corr().expect("job_wait stashed its linkage");
+        assert_eq!((job2.to_hex(), corr2.to_hex()), (id.clone(), corr.clone()));
 
         let out = h.output(&id, 0, 30_000).await;
         assert_eq!(out.v["output"], "hi\n");
@@ -1585,8 +1647,6 @@ mod tests {
             .iter()
             .find(|l| l["k"] == "begin" && l["ph"] == "job" && hex(&l["job"]) == id)
             .unwrap_or_else(|| panic!("no job span: {lines:#?}"));
-        let corr = hex(&lane["corr"]);
-        assert!(!corr.is_empty());
         assert_eq!(hex(&lane["tool"]), "bash", "the job lane is a bash-class span");
         let lane_end = lines
             .iter()
@@ -1596,15 +1656,34 @@ mod tests {
         assert_eq!(lane_end["outcome"], "ok");
         assert_eq!(lane_end["exit_code"], 0);
         assert_eq!(lane_end["out_bytes"], 3);
-        for tool in ["job_start", "job_wait"] {
-            let span = lines
-                .iter()
-                .find(|l| {
-                    l["k"] == "end" && l["ph"] == "tool" && l["tool"] == tool
-                })
-                .unwrap_or_else(|| panic!("no {tool} tool span: {lines:#?}"));
-            assert_eq!(hex(&span["corr"]), corr, "{tool} span must share the corr");
-        }
+
+        // The tools emit no `Phase::Tool` span of their own (the dispatch
+        // loop owns the single per-call span): a `job_*` begin here would
+        // mean the old duplication is back.
+        let job_tool_begins = lines
+            .iter()
+            .filter(|l| l["k"] == "begin" && l["ph"] == "tool")
+            .filter(|l| {
+                let t = l["tool"].as_str().unwrap_or_default();
+                t == "job_start" || t == "job_wait" || t == "job_output" || t == "job_cancel"
+            })
+            .count();
+        assert_eq!(job_tool_begins, 0, "job tools must not emit their own tool spans: {lines:#?}");
+
+        // The amend, replayed as the dispatch loop does it: open the
+        // per-call span, amend the stash onto it, close it — the closed
+        // span now carries the job and the corr in the journal.
+        let mut span = h.timeline.span(Phase::Tool, Ids::new(), Some(ToolKind::JobStart));
+        span.amend_ids(Ids::new().with_job(stashed_job, stashed_corr));
+        span.end(Outcome::Ok, Fields::default());
+        let lines = h.lines();
+        let amended = lines
+            .iter()
+            .find(|l| l["k"] == "end" && l["ph"] == "tool" && hex(&l["corr"]) == corr)
+            .unwrap_or_else(|| panic!("no amended tool span: {lines:#?}"));
+        assert_eq!(hex(&amended["job"]), id, "amend links the job");
+        assert_eq!(hex(&amended["corr"]), corr, "amend links the corr");
+        }).await;
     }
 
     /// T28: only the exit code decides. "error" in the output with exit 0

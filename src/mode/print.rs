@@ -719,6 +719,19 @@ pub async fn run_print_mode(
                         }
                     }
                 }
+                // Job notices (a7's open issue) queue through the same
+                // outbox (`JobManager::default_notifier` → `push_entry`)
+                // but register no background agent, so the drain above —
+                // gated on `has_background()` — never runs for a `-p` run
+                // whose only side channel was `job_start`. Give jobs the
+                // model never `job_wait`ed on a bounded moment to finish
+                // (their notices queue on exit), then drain here — after
+                // the (skipped) agent drain, before session_end — so any
+                // notice still pending is printed with the answer.
+                crate::tool::job::wait_all_session_jobs(std::time::Duration::from_secs(2)).await;
+                if let Some(text) = reg.take_reports() {
+                    eprintln!("{text}");
+                }
             }
             // Fire session_end regardless of turn outcome so cleanup
             // hooks (e.g. flush metrics) always run.

@@ -1859,3 +1859,51 @@ fn continue_agent_from_earlier_print_process() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A `job_*` completion notice reaches a `-p` run even when the model
+/// never dispatched a background *agent*: the registry drain inside the
+/// `has_background()` gate is skipped, so the job notice queued through
+/// the same outbox (`push_entry`) would otherwise sit there forever and
+/// vanish at process exit. The drain after the (skipped) agent drain
+/// must print it.
+#[test]
+fn a_job_notice_is_printed_without_background_agents() {
+    let port = spawn_sse_server_seq(vec![
+        // Round 1: start a job that finishes almost immediately.
+        vec![
+            tool_call_delta(
+                0,
+                "call_job",
+                "job_start",
+                r#"{"command":"printf jobdone"}"#,
+            ),
+            finish("tool_calls"),
+        ],
+        // Round 2: answer without ever waiting on the job.
+        vec![delta("content", "started")],
+    ]);
+
+    let dir = std::env::temp_dir().join(format!("nanopi-p-e2e-job-{port}"));
+    std::fs::create_dir_all(&dir).expect("tmp cwd");
+
+    let out = Command::new(env!("CARGO_BIN_EXE_nanopi"))
+        .current_dir(&dir)
+        .args(["-p", "--base-url"])
+        .arg(format!("http://127.0.0.1:{port}"))
+        .args(["--model", "fake-model", "--api-key", "not-a-real-key"])
+        .args(["--no-hooks", "--no-skills", "--no-context-files"])
+        .args(["start a job"])
+        .env("NANOPI_HOME", dir.join("home"))
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .expect("run nanopi -p");
+    let stdout = strip_sgr(&String::from_utf8_lossy(&out.stdout));
+    let stderr = strip_sgr(&String::from_utf8_lossy(&out.stderr));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let both = format!("{stdout}\n{stderr}");
+    assert!(
+        both.contains("[job j-") && both.contains("use job_output to read"),
+        "the job completion notice must be printed in print mode: stdout={stdout:?} stderr={stderr:?}"
+    );
+}

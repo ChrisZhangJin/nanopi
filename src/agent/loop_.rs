@@ -2533,13 +2533,17 @@ pub(crate) async fn run_one_tool_in_batch(
         call, registry, session_path, session_id, cwd, permission, hooks, subscribers, tx, origin, ids,
         tool,
     );
-    let (outcome, out_bytes) = tl::scope_command(command, async {
+    // The scope must cover the whole call *and* the `take_job_corr` read
+    // below it: job tools hand their (job id, `corr`) to this span through
+    // the stash instead of emitting their own (duplicate) `Phase::Tool`
+    // span.
+    let (outcome, out_bytes) = crate::tool::job::job_corr_scope(tl::scope_command(command, async {
         if parent == 0 {
             run.await
         } else {
             crate::diagnostics::scope(parent, run).await
         }
-    })
+    }))
     .await;
     if let Some(mut span) = diagnostics_tool {
         span.numbers().bytes = Some(outcome.content.len() as u64);
@@ -2549,10 +2553,21 @@ pub(crate) async fn run_one_tool_in_batch(
         out_bytes: out_bytes.or(Some(u64::try_from(outcome.content.len()).unwrap_or(u64::MAX))),
         ..Default::default()
     };
+    let span_id = tool_span.id();
     if outcome.is_error {
         tool_span.failed(fields);
     } else {
         tool_span.end(tl::Outcome::Ok, fields);
+    }
+    // A `job_*` call runs under the span this function opened — the job
+    // tools emit no `Phase::Tool` span of their own (that would double
+    // every job call in the journal). Their linkage (job id, `corr`)
+    // arrives through a task-local stash instead; amend it onto the span
+    // after it closed so the call stays joined to its `Phase::Job` lane
+    // (design §6.7). `amend_ids` re-writes `begin` with the merged ids;
+    // the reducer's `or_insert` keeps the original start.
+    if let Some((job, corr)) = crate::tool::job::take_job_corr() {
+        tl::TimelineWriter::global().amend_ids(span_id, tl::Phase::Tool, tl::Ids::new().with_job(job, corr));
     }
     outcome
 }
