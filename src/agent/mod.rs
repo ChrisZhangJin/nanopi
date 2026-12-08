@@ -18,3 +18,4 @@ pub mod steps;
 pub mod system_prompt;
 pub mod thinking;
 pub mod worker_events;
+pub mod worker_timeline;
