@@ -3461,6 +3461,39 @@ mod live_strip_tests {
         }
     }
 
+    /// T17: a supervisor continuation cooldown shows `continuing …` while the
+    /// cooldown span is open, and the new process's `boot` clears it.
+    #[test]
+    fn t17_continuation_cooldown_clears_on_boot() {
+        use crate::agent::worker_timeline::{Ids, TimelineLine};
+        let supervisor = id(9);
+        let child_a = id(1);
+        let child_b = id(2);
+        let dispatch = id(7);
+        let mut lines = vec![
+            TimelineLine::new(Kind::RunStart, supervisor, 0, 0).dispatch(dispatch),
+            TimelineLine::new(Kind::ProcStart, supervisor, 1, 100).dispatch(dispatch).target(child_a),
+            TimelineLine::new(Kind::Boot, child_a, 2, 100),
+            TimelineLine::new(Kind::ProcExit, supervisor, 3, 5_000).dispatch(dispatch).target(child_a).outcome(Outcome::Interrupted),
+            // Supervisor cooldown before the continuation: a supervisor-level retry_wait span.
+            TimelineLine::new(Kind::Begin, supervisor, 4, 5_000).span(7, Phase::RetryWait)
+                .dispatch(dispatch).ids(Ids { cont: Some(2), ..Ids::default() })
+                .fields(Fields { wait_ms: Some(30_000), ..Fields::default() }),
+        ];
+        let during = live_view(&lines, 15_000);
+        assert_eq!(during.state, LiveState::Continuing, "the cooldown is open");
+        assert!(live_status_text(&during, 80).starts_with("continuing"), "{}", live_status_text(&during, 80));
+
+        // The new process boots: the cooldown span is ended by the next process's start.
+        lines.push(TimelineLine::new(Kind::End, supervisor, 5, 35_000).span(7, Phase::RetryWait)
+            .dispatch(dispatch).outcome(Outcome::Ok).from_mono(5_000));
+        lines.push(TimelineLine::new(Kind::ProcStart, supervisor, 6, 35_000).dispatch(dispatch).target(child_b));
+        lines.push(TimelineLine::new(Kind::Boot, child_b, 7, 35_100));
+        let after = live_view(&lines, 36_000);
+        assert_ne!(after.state, LiveState::Continuing, "boot clears the continuation");
+        assert!(!live_status_text(&after, 80).contains("continuing"));
+    }
+
     /// T20: a worker without `timeline.jsonl` keeps the legacy `Phase`/`ProviderState`
     /// text, exactly as before.
     #[test]
