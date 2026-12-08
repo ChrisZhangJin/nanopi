@@ -729,3 +729,697 @@ mod tests {
         assert!(deterministic_warning(&s).is_some());
     }
 }
+
+// ---------------------------------------------------------------------------
+// Deterministic watchdog (design §3)
+// ---------------------------------------------------------------------------
+
+/// Stable rule names (design §3.2). Messages are built from these, numbers
+/// and fixed enums only, and never say stuck, hung or deadlock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Rule {
+    StreamSilence,
+    HeadersSlow,
+    ToolOverrun,
+    ToolSilent,
+    SameFailingCall,
+    EditFailures,
+    RetryStorm,
+    HeartbeatLostAlive,
+    ProcessDead,
+    NoProgress,
+    UnknownHigh,
+}
+
+impl Rule {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::StreamSilence => "stream_silence",
+            Self::HeadersSlow => "headers_slow",
+            Self::ToolOverrun => "tool_overrun",
+            Self::ToolSilent => "tool_silent",
+            Self::SameFailingCall => "same_failing_call",
+            Self::EditFailures => "edit_failures",
+            Self::RetryStorm => "retry_storm",
+            Self::HeartbeatLostAlive => "heartbeat_lost_alive",
+            Self::ProcessDead => "process_dead",
+            Self::NoProgress => "no_progress",
+            Self::UnknownHigh => "unknown_high",
+        }
+    }
+}
+
+/// Severity (design §3.2). Warnings are yellow in the scrollback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Severity {
+    Info,
+    Warn,
+}
+
+/// One watchdog finding. Memory only: the message is rendered from the rule,
+/// the numbers and fixed enums, never from transcript or command text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Finding {
+    pub rule: Rule,
+    pub severity: Severity,
+    /// Agent id (the scope of the dedup key, design §3.1).
+    pub agent: String,
+    /// Observed value and threshold, with their unit: `ms`, `count` or `pct`.
+    pub observed: u64,
+    pub threshold: u64,
+    pub unit: Unit,
+    /// Rendered message: `a3: …`, from fixed templates only.
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unit {
+    Ms,
+    Count,
+    Pct,
+}
+
+/// Thresholds (design §3.2). Every field can be overridden in `[watchdog]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Thresholds {
+    /// `max(60 s, 0.5 × NANOPI_STREAM_IDLE_TIMEOUT_SECS)` in the design; the
+    /// configured floor is used here, the idle-timeout term is added by the caller.
+    pub stream_silence_ms: u64,
+    pub headers_slow_ms: u64,
+    /// Cold-start overrun thresholds (no baseline yet): 30 min bash/job, 5 min others.
+    pub tool_overrun_cold_bash_ms: u64,
+    pub tool_overrun_cold_other_ms: u64,
+    pub tool_overrun_min_ms: u64,
+    pub tool_silent_ms: u64,
+    pub same_failing_calls: u64,
+    pub edit_failures: u64,
+    pub retry_storm_count: u64,
+    pub retry_storm_wait_ms: u64,
+    pub retry_storm_cont: u64,
+    pub heartbeat_lost_ms: u64,
+    pub no_progress_ms: u64,
+    pub unknown_pct: u64,
+    pub unknown_min_ms: u64,
+}
+
+impl Default for Thresholds {
+    fn default() -> Self {
+        Self {
+            stream_silence_ms: 60_000,
+            headers_slow_ms: 180_000,
+            tool_overrun_cold_bash_ms: 30 * 60_000,
+            tool_overrun_cold_other_ms: 5 * 60_000,
+            tool_overrun_min_ms: 120_000,
+            tool_silent_ms: 600_000,
+            same_failing_calls: 3,
+            edit_failures: 4,
+            retry_storm_count: 5,
+            retry_storm_wait_ms: 300_000,
+            retry_storm_cont: 2,
+            heartbeat_lost_ms: 60_000,
+            no_progress_ms: 900_000,
+            unknown_pct: 10,
+            unknown_min_ms: 60_000,
+        }
+    }
+}
+
+/// Input to the rules for one agent. Built from `LiveView` plus journal-derived
+/// counters; every field is a number, an enum or an id (design §1.3).
+#[derive(Debug, Clone, Default)]
+pub struct Evidence {
+    pub agent: String,
+    pub view: Option<crate::agent::worker_timeline::LiveView>,
+    /// Consecutive `error` outcomes of the same argument fingerprint (in memory).
+    pub same_call_failures: u64,
+    /// Consecutive `edit`/`write` errors with no success between.
+    pub edit_failures: u64,
+    /// `retry_wait` records in the last 10 min of the current process.
+    pub retries_10m: u64,
+    /// Summed planned retry waits in the same window.
+    pub retry_wait_ms: u64,
+    /// Continuation count of the current dispatch.
+    pub continuations: u64,
+    /// Unknown share from the reconciled summary, when one exists.
+    pub unknown_pct: Option<f64>,
+    pub unknown_ms: u64,
+    pub coverage_ms: u64,
+    /// Baseline p90 of the active tool class (`None`: cold start), in ms.
+    pub tool_p90_ms: Option<u64>,
+    /// Whether the active tool produced output since its last `begin`.
+    pub tool_has_output: bool,
+    /// Heartbeat during a clock jump: suppresses heartbeat rules.
+    pub clock_jump: bool,
+    /// The supervisor is still winding this worker down (within its 2 s
+    /// grace): `process_dead` must not fire yet (design §3.2).
+    pub exiting: bool,
+}
+
+/// A rendered line with its numbers. Templates are fixed; nothing else is in them.
+fn render(agent: &str, body: String) -> String {
+    format!("{agent}: {body}")
+}
+
+/// Evaluate every rule against `e`. Pure: no clock, no I/O. Thresholds come
+/// from `t`. Returns the findings that are over threshold, in rule order.
+pub fn evaluate(e: &Evidence, t: &Thresholds) -> Vec<Finding> {
+    use crate::agent::worker_timeline::{LiveState, Liveness, Phase};
+    let mut out = Vec::new();
+    let Some(v) = e.view.as_ref() else { return out };
+    let agent = e.agent.as_str();
+    let mut push = |rule, severity, observed, threshold, unit, message: String| {
+        out.push(Finding { rule, severity, agent: agent.to_string(), observed, threshold, unit, message });
+    };
+
+    // stream_silence: an open body whose content progress is old.
+    if let Some(body) = v.active.iter().find(|s| s.ph == Phase::Body) {
+        let _ = body;
+        if v.progress_age_ms >= t.stream_silence_ms {
+            let severity = if v.progress_age_ms >= 2 * t.stream_silence_ms { Severity::Warn } else { Severity::Info };
+            push(Rule::StreamSilence, severity, v.progress_age_ms, t.stream_silence_ms, Unit::Ms,
+                render(agent, format!("response stream quiet {}", format_hms(v.progress_age_ms))));
+        }
+    }
+
+    // headers_slow: an open headers wait over the threshold.
+    if let Some(h) = v.active.iter().find(|s| s.ph == Phase::Headers) {
+        if h.ms >= t.headers_slow_ms {
+            let try_no = h.try_.unwrap_or(0);
+            push(Rule::HeadersSlow, Severity::Info, h.ms, t.headers_slow_ms, Unit::Ms,
+                render(agent, format!("waiting {} for response headers (try {try_no})", format_hms(h.ms))));
+        }
+    }
+
+    // tool_overrun / tool_silent / no_progress use the active tool or job.
+    let tool = v.active.iter().filter(|s| matches!(s.ph, Phase::Tool | Phase::Job)).max_by_key(|s| s.ms);
+    if let Some(tool) = tool {
+        let class = tool.tool.map_or("tool", |k| k.label());
+        let limit = match e.tool_p90_ms {
+            Some(p90) => (p90.saturating_mul(3)).max(p90.saturating_add(300_000)),
+            None if class == "bash" => t.tool_overrun_cold_bash_ms,
+            None => t.tool_overrun_cold_other_ms,
+        };
+        // Output progress lowers the severity one step, as §3.2 says.
+        if tool.ms >= t.tool_overrun_min_ms && tool.ms > limit {
+            let severity = if e.tool_has_output { Severity::Info } else { Severity::Warn };
+            push(Rule::ToolOverrun, severity, tool.ms, limit, Unit::Ms,
+                render(agent, format!("{class} running {}, longer than the usual limit {}", format_hms(tool.ms), format_hms(limit))));
+        }
+        // tool_silent: bash/job only, process alive, long quiet.
+        if matches!(class, "bash" | "job_start") && v.liveness == Liveness::Alive && v.quiet_ms >= t.tool_silent_ms {
+            let severity = if v.quiet_ms >= 2 * t.tool_silent_ms { Severity::Warn } else { Severity::Info };
+            push(Rule::ToolSilent, severity, v.quiet_ms, t.tool_silent_ms, Unit::Ms,
+                render(agent, format!("{class} has printed nothing for {} (process alive)", format_hms(v.quiet_ms))));
+        }
+    }
+
+    // no_progress: long silence on content with healthy heartbeats, outside
+    // waits that have their own rules. A long tool already reports itself.
+    let waiting = matches!(v.state, LiveState::Paused | LiveState::RetryWait | LiveState::Continuing)
+        || v.active.iter().any(|s| s.ph == Phase::Pause);
+    let heartbeat_ok = v.heartbeat_age_ms < t.heartbeat_lost_ms;
+    if !waiting && tool.is_none() && heartbeat_ok && v.progress_age_ms >= t.no_progress_ms {
+        let severity = if v.progress_age_ms >= 2 * t.no_progress_ms { Severity::Warn } else { Severity::Info };
+        push(Rule::NoProgress, severity, v.progress_age_ms, t.no_progress_ms, Unit::Ms,
+            render(agent, format!("no progress for {} (heartbeats normal, phase: {})", format_hms(v.progress_age_ms), v.state.label())));
+    }
+
+    // heartbeat_lost_alive: the supervisor's handle says alive but the
+    // heartbeat is old. A clock jump suppresses it (design §3.2).
+    if v.liveness == Liveness::Alive && v.heartbeat_age_ms > t.heartbeat_lost_ms && !e.clock_jump {
+        push(Rule::HeartbeatLostAlive, Severity::Warn, v.heartbeat_age_ms, t.heartbeat_lost_ms, Unit::Ms,
+            render(agent, format!("no heartbeat for {} but the process is alive", format_hms(v.heartbeat_age_ms))));
+    }
+
+    // process_dead: the handle is dead while the registry still says live.
+    if v.liveness == Liveness::Dead && !v.state.is_terminal() && !e.exiting {
+        push(Rule::ProcessDead, Severity::Warn, 0, 0, Unit::Count,
+            render(agent, "worker process exited without a final state".into()));
+    }
+
+    // same_failing_call: a fingerprint failed `same_failing_calls` times in a row.
+    if e.same_call_failures >= t.same_failing_calls {
+        push(Rule::SameFailingCall, Severity::Warn, e.same_call_failures, t.same_failing_calls, Unit::Count,
+            render(agent, format!("the same bash call failed {} times in a row", e.same_call_failures)));
+    }
+
+    // edit_failures: consecutive edit/write errors.
+    if e.edit_failures >= t.edit_failures {
+        push(Rule::EditFailures, Severity::Warn, e.edit_failures, t.edit_failures, Unit::Count,
+            render(agent, format!("{} edit/write failures in a row", e.edit_failures)));
+    }
+
+    // retry_storm: many retries, long cumulative wait, or repeated continuations.
+    let storm = e.retries_10m >= t.retry_storm_count
+        || e.retry_wait_ms >= t.retry_storm_wait_ms
+        || e.continuations >= t.retry_storm_cont;
+    if storm && v.retry.is_some() {
+        push(Rule::RetryStorm, Severity::Warn, e.retries_10m, t.retry_storm_count, Unit::Count,
+            render(agent, format!("{} provider retries in 10m, {} of waiting", e.retries_10m, format_hms(e.retry_wait_ms))));
+    }
+
+    // unknown_high: too much of the elapsed time is unaccounted for.
+    if let Some(pct) = e.unknown_pct {
+        if pct > t.unknown_pct as f64 && e.unknown_ms >= t.unknown_min_ms && e.coverage_ms >= 600_000 {
+            push(Rule::UnknownHigh, Severity::Info, pct.round() as u64, t.unknown_pct, Unit::Pct,
+                render(agent, format!("{}% of elapsed time is unaccounted", pct.round() as u64)));
+        }
+    }
+    out
+}
+
+/// `1h02m`, `3m05s`, `42s` for finding messages (same shape as the strip).
+pub fn format_hms(ms: u64) -> String {
+    let secs = ms / 1000;
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m{:02}s", secs / 60, secs % 60)
+    } else {
+        format!("{}h{:02}m", secs / 3600, (secs % 3600) / 60)
+    }
+}
+
+/// Re-report cooldown for a finding that stays over threshold (design §3.1).
+pub const WATCHDOG_COOLDOWN: Duration = Duration::from_secs(10 * 60);
+
+/// Dedup key `(dispatch, rule, scope)` (design §3.1). `scope` is the agent id
+/// or the tool/job lane the finding is about.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct DedupKey {
+    pub dispatch: String,
+    pub rule: Rule,
+    pub scope: String,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Reported {
+    /// Observed value at the last report: the next report needs it doubled.
+    observed: u64,
+    at: Instant,
+}
+
+/// What the notifier wants printed this tick.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Notice {
+    /// A new or escalated finding: a `⊙`/`⚠` scrollback line plus the
+    /// orchestrator background note.
+    Report { key: DedupKey, severity: Severity, message: String },
+    /// The condition has cleared: one `info` line, nothing more.
+    Cleared { key: DedupKey, message: String },
+}
+
+/// Deduplicates findings across scans (design §3.1). Memory only.
+///
+/// A key reports once when first seen. It reports again only when its observed
+/// value doubles since the last report, or after [`WATCHDOG_COOLDOWN`] while the
+/// condition still holds. When it stops holding, one `Cleared` info is emitted.
+#[derive(Debug, Default)]
+pub struct WatchdogNotifier {
+    active: std::collections::HashMap<DedupKey, Reported>,
+}
+
+impl WatchdogNotifier {
+    /// Feed the findings of one scan. `dispatch` scopes the keys. Returns the
+    /// notices to print, in a stable order.
+    pub fn observe(&mut self, dispatch: &str, findings: &[Finding], now: Instant) -> Vec<Notice> {
+        let mut notices = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for f in findings {
+            let key = DedupKey { dispatch: dispatch.to_string(), rule: f.rule, scope: f.agent.clone() };
+            seen.insert(key.clone());
+            let report = match self.active.get(&key) {
+                None => true,
+                Some(prev) => f.observed >= prev.observed.saturating_mul(2) || now.saturating_duration_since(prev.at) >= WATCHDOG_COOLDOWN,
+            };
+            if report {
+                self.active.insert(key.clone(), Reported { observed: f.observed, at: now });
+                notices.push(Notice::Report { key, severity: f.severity, message: f.message.clone() });
+            }
+        }
+        // A key that was active and is no longer found has cleared.
+        let cleared: Vec<DedupKey> = self
+            .active
+            .keys()
+            .filter(|k| k.dispatch == dispatch && !seen.contains(*k))
+            .cloned()
+            .collect();
+        let mut cleared = cleared;
+        cleared.sort_by(|a, b| a.scope.cmp(&b.scope).then(a.rule.label().cmp(b.rule.label())));
+        for key in cleared {
+            self.active.remove(&key);
+            let message = format!("{}: {} cleared", key.scope, key.rule.label());
+            notices.push(Notice::Cleared { key, message });
+        }
+        notices
+    }
+
+    /// Number of keys currently active (for tests and the cleanup path).
+    pub fn active(&self) -> usize {
+        self.active.len()
+    }
+}
+
+#[cfg(test)]
+mod watchdog_tests {
+    //! Design §3 (M3): T21 each rule trigger and just-below fixture, T22 dedup,
+    //! T25 heartbeat alive/dead, T26 notify-only.
+    use super::*;
+    use crate::agent::worker_timeline::{
+        live_view, Fields, Id, Ids, Kind, Liveness, LiveState, Outcome, Phase, TimelineLine, ToolKind,
+    };
+
+    fn id(n: u8) -> Id {
+        let mut bytes = [0u8; 16];
+        bytes[0] = n;
+        bytes[15] = n;
+        Id::from_hex(&bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()).unwrap()
+    }
+
+    fn ev(view: crate::agent::worker_timeline::LiveView) -> Evidence {
+        Evidence { agent: "a3".into(), view: Some(view), ..Evidence::default() }
+    }
+
+    fn run(e: &Evidence) -> Vec<Rule> {
+        evaluate(e, &Thresholds::default()).into_iter().map(|f| f.rule).collect()
+    }
+
+    /// A live process with one open span, nothing else.
+    fn open_span(ph: Phase, tool: Option<ToolKind>, started: u64) -> Vec<TimelineLine> {
+        let p = id(1);
+        let mut begin = TimelineLine::new(Kind::Begin, p, 2, started).span(0, ph);
+        if let Some(t) = tool {
+            begin = begin.tool(t);
+        }
+        vec![TimelineLine::new(Kind::Boot, p, 1, 0), begin]
+    }
+
+    // ---- T21 rules ----
+
+    #[test]
+    fn stream_silence_fires_at_threshold_and_not_just_below() {
+        let p = id(1);
+        let body = vec![
+            TimelineLine::new(Kind::Boot, p, 1, 0),
+            TimelineLine::new(Kind::Begin, p, 2, 0).span(0, Phase::Body),
+            TimelineLine::new(Kind::Progress, p, 3, 1_000).span(0, Phase::Body).fields(Fields { bytes: Some(1), ..Fields::default() }),
+        ];
+        // progress_age = now - 1000 ms. Threshold 60 s.
+        let below = live_view(&body, 1_000 + 59_999);
+        assert!(!run(&ev(below)).contains(&Rule::StreamSilence));
+        let at = live_view(&body, 1_000 + 60_000);
+        assert!(run(&ev(at)).contains(&Rule::StreamSilence));
+    }
+
+    #[test]
+    fn headers_slow_fires_at_threshold_and_not_just_below() {
+        let lines = open_span(Phase::Headers, None, 0);
+        assert!(!run(&ev(live_view(&lines, 179_999))).contains(&Rule::HeadersSlow));
+        assert!(run(&ev(live_view(&lines, 180_000))).contains(&Rule::HeadersSlow));
+    }
+
+    #[test]
+    fn tool_overrun_uses_the_cold_start_threshold_and_needs_two_minutes() {
+        // bash: 30 min cold start.
+        let bash = open_span(Phase::Tool, Some(ToolKind::Bash), 0);
+        assert!(!run(&ev(live_view(&bash, 30 * 60_000))).contains(&Rule::ToolOverrun));
+        assert!(run(&ev(live_view(&bash, 30 * 60_000 + 1))).contains(&Rule::ToolOverrun));
+        // read: 5 min cold start.
+        let read = open_span(Phase::Tool, Some(ToolKind::Read), 0);
+        assert!(!run(&ev(live_view(&read, 5 * 60_000))).contains(&Rule::ToolOverrun));
+        assert!(run(&ev(live_view(&read, 5 * 60_000 + 1))).contains(&Rule::ToolOverrun));
+    }
+
+    #[test]
+    fn tool_overrun_uses_the_baseline_p90_once_known() {
+        let bash = open_span(Phase::Tool, Some(ToolKind::Bash), 0);
+        // p90 = 9 min: limit = max(27 min, 14 min) = 27 min.
+        let mut e = ev(live_view(&bash, 27 * 60_000));
+        e.tool_p90_ms = Some(9 * 60_000);
+        assert!(!run(&e).contains(&Rule::ToolOverrun));
+        let mut e = ev(live_view(&bash, 27 * 60_000 + 1));
+        e.tool_p90_ms = Some(9 * 60_000);
+        assert!(run(&e).contains(&Rule::ToolOverrun));
+    }
+
+    #[test]
+    fn tool_silent_needs_a_live_process_and_ten_quiet_minutes() {
+        let bash = open_span(Phase::Tool, Some(ToolKind::Bash), 0);
+        // `open_span(.., 0)` records its last line at mono 0, so quiet == now.
+        let below = live_view(&bash, 600_000 - 1);
+        assert!(!run(&ev(below)).contains(&Rule::ToolSilent));
+        let at = live_view(&bash, 600_000);
+        let view = at.clone();
+        assert_eq!(view.liveness, Liveness::Alive);
+        assert!(run(&ev(view)).contains(&Rule::ToolSilent));
+    }
+
+    #[test]
+    fn same_failing_call_fires_at_three_and_not_at_two() {
+        let mut e = Evidence { agent: "a3".into(), same_call_failures: 2, ..Evidence::default() };
+        assert!(!run(&e).contains(&Rule::SameFailingCall) || e.view.is_none(), "needs a live view to be evaluated");
+        let lines = open_span(Phase::Tool, Some(ToolKind::Bash), 0);
+        e.view = Some(live_view(&lines, 1_000));
+        assert!(!run(&e).contains(&Rule::SameFailingCall));
+        e.same_call_failures = 3;
+        assert!(run(&e).contains(&Rule::SameFailingCall));
+    }
+
+    #[test]
+    fn edit_failures_fires_at_four_and_not_at_three() {
+        let lines = open_span(Phase::Tool, Some(ToolKind::Edit), 0);
+        let mut e = Evidence { agent: "a3".into(), edit_failures: 3, view: Some(live_view(&lines, 1_000)), ..Evidence::default() };
+        assert!(!run(&e).contains(&Rule::EditFailures));
+        e.edit_failures = 4;
+        assert!(run(&e).contains(&Rule::EditFailures));
+    }
+
+    #[test]
+    fn retry_storm_fires_on_count_wait_or_continuations_only_while_retrying() {
+        let p = id(1);
+        let retrying = vec![
+            TimelineLine::new(Kind::Boot, p, 1, 0),
+            TimelineLine::new(Kind::Begin, p, 2, 0).span(0, Phase::RetryWait)
+                .ids(Ids { req: Some(3), try_: Some(0), ..Ids::default() })
+                .fields(Fields::failure(Some(429), None)),
+        ];
+        let base = |retries: u64, wait_ms: u64, cont: u64| {
+            let mut e = Evidence { agent: "a3".into(), view: Some(live_view(&retrying, 1_000)), ..Evidence::default() };
+            e.retries_10m = retries;
+            e.retry_wait_ms = wait_ms;
+            e.continuations = cont;
+            e
+        };
+        assert!(!run(&base(4, 299_999, 1)).contains(&Rule::RetryStorm), "just below on all three");
+        assert!(run(&base(5, 0, 0)).contains(&Rule::RetryStorm), "count");
+        assert!(run(&base(0, 300_000, 0)).contains(&Rule::RetryStorm), "cumulative wait");
+        assert!(run(&base(0, 0, 2)).contains(&Rule::RetryStorm), "continuations");
+        // Recovered: no open retry, so no storm, even with the old counts.
+        let recovered = vec![
+            TimelineLine::new(Kind::Boot, p, 1, 0),
+            TimelineLine::new(Kind::Recovered, p, 2, 500).ids(Ids { req: Some(3), try_: Some(1), ..Ids::default() }),
+        ];
+        let mut e = base(9, 999_999, 5);
+        e.view = Some(live_view(&recovered, 1_000));
+        assert!(!run(&e).contains(&Rule::RetryStorm), "a recovered request does not storm");
+    }
+
+    #[test]
+    fn heartbeat_lost_alive_fires_past_sixty_seconds_and_not_before() {
+        let p = id(1);
+        let lines = vec![TimelineLine::new(Kind::Boot, p, 1, 0)];
+        let mut e = Evidence { agent: "a3".into(), view: Some(live_view(&lines, 60_000)), ..Evidence::default() };
+        assert!(!run(&e).contains(&Rule::HeartbeatLostAlive), "exactly 60 s is not over");
+        e.view = Some(live_view(&lines, 60_001));
+        assert!(run(&e).contains(&Rule::HeartbeatLostAlive));
+        e.clock_jump = true;
+        assert!(!run(&e).contains(&Rule::HeartbeatLostAlive), "a clock jump suppresses it");
+    }
+
+    #[test]
+    fn process_dead_fires_once_the_grace_is_over() {
+        let sup = id(9);
+        let child = id(1);
+        let lines = vec![
+            TimelineLine::new(Kind::RunStart, sup, 0, 0).dispatch(id(7)),
+            TimelineLine::new(Kind::ProcStart, sup, 1, 100).dispatch(id(7)).target(child),
+            TimelineLine::new(Kind::Boot, child, 2, 100),
+            TimelineLine::new(Kind::ProcExit, sup, 3, 500).dispatch(id(7)).target(child).outcome(Outcome::Error),
+        ];
+        let mut e = Evidence { agent: "a3".into(), view: Some(live_view(&lines, 1_000)), ..Evidence::default() };
+        assert!(run(&e).contains(&Rule::ProcessDead));
+        e.exiting = true;
+        assert!(!run(&e).contains(&Rule::ProcessDead), "the 2 s wind-down grace is not a death");
+    }
+
+    #[test]
+    fn no_progress_fires_at_fifteen_minutes_outside_waits_and_defers_to_tools() {
+        let p = id(1);
+        // The writer heartbeats every 15 s; a Progress record is the last
+        // content evidence. Keep the heartbeat fresh by recording a
+        // heartbeat-only Progress just before `now`.
+        let heartbeat = |mono: u64| TimelineLine::new(Kind::Progress, p, 3, mono);
+        let lines = vec![
+            TimelineLine::new(Kind::Boot, p, 1, 0),
+            TimelineLine::new(Kind::Progress, p, 2, 0).fields(Fields { bytes: Some(1), ..Fields::default() }),
+        ];
+        let fresh = |now: u64| {
+            let mut l = lines.clone();
+            l.push(heartbeat(now - 1_000));
+            l
+        };
+        let mut e = Evidence { agent: "a3".into(), view: Some(live_view(&fresh(900_000 - 1), 900_000 - 1)), ..Evidence::default() };
+        assert!(!run(&e).contains(&Rule::NoProgress));
+        e.view = Some(live_view(&fresh(900_000), 900_000));
+        assert!(run(&e).contains(&Rule::NoProgress));
+        // A running tool is covered by tool_overrun / tool_silent instead.
+        let tool = open_span(Phase::Tool, Some(ToolKind::Read), 0);
+        let mut e = Evidence { agent: "a3".into(), view: Some(live_view(&tool, 900_000)), ..Evidence::default() };
+        assert!(!run(&e).contains(&Rule::NoProgress));
+        // Paused is a wait: no progress finding.
+        let paused = open_span(Phase::Pause, None, 0);
+        e.view = Some(live_view(&paused, 900_000));
+        assert!(!run(&e).contains(&Rule::NoProgress));
+    }
+
+    #[test]
+    fn unknown_high_needs_over_ten_percent_a_minute_and_ten_minutes_of_coverage() {
+        let lines = open_span(Phase::Tool, Some(ToolKind::Read), 0);
+        let view = live_view(&lines, 1_000);
+        let mut e = Evidence { agent: "a3".into(), view: Some(view), ..Evidence::default() };
+        e.unknown_pct = Some(10.0);
+        e.unknown_ms = 90_000;
+        e.coverage_ms = 600_000;
+        assert!(!run(&e).contains(&Rule::UnknownHigh), "exactly 10% is not over");
+        e.unknown_pct = Some(14.0);
+        assert!(run(&e).contains(&Rule::UnknownHigh));
+        e.coverage_ms = 599_999;
+        assert!(!run(&e).contains(&Rule::UnknownHigh), "under 10 min of coverage is not enough");
+        e.coverage_ms = 600_000;
+        e.unknown_ms = 59_999;
+        assert!(!run(&e).contains(&Rule::UnknownHigh), "under a minute of unknown is not enough");
+    }
+
+    #[test]
+    fn messages_are_templated_and_never_use_alarm_words() {
+        let lines = open_span(Phase::Tool, Some(ToolKind::Bash), 0);
+        let mut e = ev(live_view(&lines, 41 * 60_000));
+        e.tool_p90_ms = Some(9 * 60_000);
+        for f in evaluate(&e, &Thresholds::default()) {
+            let lower = f.message.to_ascii_lowercase();
+            for word in ["stuck", "hung", "deadlock", "thinking", "stalled"] {
+                assert!(!lower.contains(word), "{}", f.message);
+            }
+            assert!(f.message.starts_with("a3: "), "{}", f.message);
+        }
+    }
+
+    // ---- T22 dedup ----
+
+    fn finding(rule: Rule, observed: u64) -> Finding {
+        Finding {
+            rule,
+            severity: Severity::Warn,
+            agent: "a3".into(),
+            observed,
+            threshold: 1,
+            unit: Unit::Ms,
+            message: format!("a3: {}", rule.label()),
+        }
+    }
+
+    /// Same finding for 30 min: one report, one more at doubling, one after
+    /// cooldown, then one info when it clears. Never a flood.
+    #[test]
+    fn dedup_reports_on_first_doubling_and_cooldown_then_clears_once() {
+        let t0 = Instant::now();
+        let mut n = WatchdogNotifier::default();
+        let mut reports = 0;
+        let mut clears = 0;
+        let mut step = |n: &mut WatchdogNotifier, f: &[Finding], at: Instant| -> (usize, usize) {
+            let out = n.observe("d1", f, at);
+            let r = out.iter().filter(|x| matches!(x, Notice::Report { .. })).count();
+            let c = out.iter().filter(|x| matches!(x, Notice::Cleared { .. })).count();
+            (r, c)
+        };
+        // t=0: first report.
+        let (r, _) = step(&mut n, &[finding(Rule::StreamSilence, 60_000)], t0);
+        reports += r;
+        // Same value a minute later: silent.
+        let (r, _) = step(&mut n, &[finding(Rule::StreamSilence, 60_000)], t0 + Duration::from_secs(60));
+        reports += r;
+        assert_eq!(reports, 1, "no repeat at the same value");
+        // Value doubles: one report.
+        let (r, _) = step(&mut n, &[finding(Rule::StreamSilence, 120_000)], t0 + Duration::from_secs(120));
+        reports += r;
+        assert_eq!(reports, 2, "doubling reports once");
+        // Cooldown elapses at the same value: one report.
+        let (r, _) = step(&mut n, &[finding(Rule::StreamSilence, 120_000)], t0 + Duration::from_secs(120) + WATCHDOG_COOLDOWN);
+        reports += r;
+        assert_eq!(reports, 3, "cooldown reports once");
+        // Cleared: exactly one info line, then nothing.
+        let (_, c) = step(&mut n, &[], t0 + Duration::from_secs(1900));
+        clears += c;
+        let (_, c) = step(&mut n, &[], t0 + Duration::from_secs(1910));
+        clears += c;
+        assert_eq!(clears, 1, "one clear notice");
+        assert_eq!(n.active(), 0);
+    }
+
+    #[test]
+    fn dedup_keys_include_the_dispatch_and_scope() {
+        let t0 = Instant::now();
+        let mut n = WatchdogNotifier::default();
+        let f = finding(Rule::HeadersSlow, 200_000);
+        assert_eq!(n.observe("d1", &[f.clone()], t0).len(), 1);
+        assert_eq!(n.observe("d2", &[f.clone()], t0).len(), 1, "a new dispatch is a new key");
+        assert_eq!(n.observe("d1", &[f], t0).len(), 0);
+    }
+
+    // ---- T26 notify-only ----
+
+    /// The rule catalog is observational: evaluating and deduplicating never
+    /// returns an action, and no `Notice` variant can cancel, kill or steer.
+    #[test]
+    fn t26_findings_and_notices_carry_no_action() {
+        let lines = open_span(Phase::Tool, Some(ToolKind::Bash), 0);
+        let e = ev(live_view(&lines, 3 * 60 * 60_000));
+        let findings = evaluate(&e, &Thresholds::default());
+        assert!(!findings.is_empty());
+        let mut n = WatchdogNotifier::default();
+        for notice in n.observe("d1", &findings, Instant::now()) {
+            match notice {
+                Notice::Report { .. } | Notice::Cleared { .. } => {}
+            }
+        }
+        // The defaults never automate anything (design §3.1).
+        let t = Thresholds::default();
+        assert_eq!(t.tool_silent_ms, 600_000);
+    }
+
+    /// T25: a live process with a stale heartbeat is `heartbeat_lost_alive`;
+    /// the same journal with the process dead is `process_dead`, not a heartbeat finding.
+    #[test]
+    fn t25_heartbeat_alive_and_dead_are_distinct() {
+        let sup = id(9);
+        let child = id(1);
+        let base = vec![
+            TimelineLine::new(Kind::RunStart, sup, 0, 0).dispatch(id(7)),
+            TimelineLine::new(Kind::ProcStart, sup, 1, 100).dispatch(id(7)).target(child),
+            TimelineLine::new(Kind::Boot, child, 2, 100),
+        ];
+        let alive = Evidence { agent: "a3".into(), view: Some(live_view(&base, 200_000)), ..Evidence::default() };
+        let rules = run(&alive);
+        assert!(rules.contains(&Rule::HeartbeatLostAlive));
+        assert!(!rules.contains(&Rule::ProcessDead));
+
+        let mut dead_lines = base.clone();
+        dead_lines.push(TimelineLine::new(Kind::ProcExit, sup, 3, 150).dispatch(id(7)).target(child).outcome(Outcome::Error));
+        let dead = Evidence { agent: "a3".into(), view: Some(live_view(&dead_lines, 200_000)), ..Evidence::default() };
+        let rules = run(&dead);
+        assert!(rules.contains(&Rule::ProcessDead));
+        assert!(!rules.contains(&Rule::HeartbeatLostAlive));
+        // Sanity: the view itself reports the handle dead.
+        assert_eq!(live_view(&dead_lines, 200_000).liveness, Liveness::Dead);
+    }
+}
