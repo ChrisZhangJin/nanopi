@@ -2,8 +2,12 @@
 //! The writer/watchdog uses an OS thread, independent of Tokio/TUI progress.
 //!
 //! Off unless `--diagnostics DIR` / `NANOPI_DIAGNOSTICS_DIR` is set; while
-//! off every hook is one `OnceLock::get` and returns. Records carry only
-//! fixed categories (`Metric`, `Label`) and numbers.
+//! off every hook is one `OnceLock::get` and returns. Two levels:
+//! - `basic` (default): fixed categories (`Metric`, `Label`) and numbers.
+//! - `detailed`: also a few bounded, scrubbed text fields (`Detail`): tool
+//!   name, bash command prefix, model, account, scrubbed error text, retry
+//!   reason, file basename, session id. Never prompts, replies, tool
+//!   output, file contents, credentials, env values or URLs.
 mod summary;
 pub use summary::summarize;
 
@@ -54,6 +58,9 @@ pub enum Metric {
     CancelRequested,
     StreamIdleTimeout,
     FinishGraceExpired,
+    AutoContinue,
+    RetryScheduled,
+    ProviderError,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -171,7 +178,156 @@ pub(super) struct Record {
     pub writer_errors: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ui_phase: Option<UiPhase>,
+    /// Only at `detailed` level; absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<Detail>,
 }
+
+/// Diagnostics level: `basic` (numbers and fixed categories only) or
+/// `detailed` (adds bounded, scrubbed `Detail` text fields).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Level {
+    #[default]
+    Basic,
+    Detailed,
+}
+
+impl Level {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "basic" => Some(Self::Basic),
+            "detailed" => Some(Self::Detailed),
+            _ => None,
+        }
+    }
+}
+
+/// Longest text kept in any `Detail` field, in chars.
+pub const DETAIL_CAP: usize = 200;
+/// Longest bash command prefix kept, in chars.
+pub const COMMAND_PREFIX_CAP: usize = 80;
+
+/// Bounded context fields for the `detailed` level. Every setter caps and
+/// cleans its input; error and command text also goes through the provider
+/// error scrubber (URLs, Bearer/authorization values, keys, high-entropy
+/// runs). Paths are reduced to their basename.
+#[derive(Default, Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Detail {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+}
+
+/// One line, printable, at most `cap` chars.
+fn bounded(text: &str, cap: usize) -> Option<String> {
+    let cleaned: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let out: String = collapsed.chars().take(cap).collect();
+    (!out.is_empty()).then_some(out)
+}
+
+/// Identifier-like text (tool, model, account, session, basename): kept
+/// verbatim but bounded. Anything that looks like a URL, an
+/// authorization value or a key is dropped, not stored.
+fn bounded_name(text: &str) -> Option<String> {
+    let value = bounded(text, DETAIL_CAP)?;
+    let lower = value.to_ascii_lowercase();
+    if lower.contains("://") || lower.contains("bearer") || value.contains(' ') {
+        return None;
+    }
+    // Scrubbing would mask it: it carries a credential-shaped run.
+    // (UUID-shaped ids are not credentials, so check them first.)
+    let uuid_like = value.len() == 36 && value.chars().all(|c| c.is_ascii_hexdigit() || c == '-');
+    (uuid_like || crate::provider::scrub_error_text(&value) == value).then_some(value)
+}
+
+impl Detail {
+    pub fn tool(mut self, name: &str) -> Self {
+        self.tool = bounded_name(name);
+        self
+    }
+    /// The scrubbed command, cut to `COMMAND_PREFIX_CAP` chars. Values of
+    /// `NAME=value` words (environment assignments) are masked as well.
+    pub fn command(mut self, command: &str) -> Self {
+        let flat = bounded(command, 4 * DETAIL_CAP).unwrap_or_default();
+        let masked: Vec<String> = flat
+            .split(' ')
+            .map(|word| match word.split_once('=') {
+                Some((name, _))
+                    if !name.is_empty()
+                        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                        && !name.starts_with(|c: char| c.is_ascii_digit()) =>
+                {
+                    format!("{name}=***")
+                }
+                _ => word.to_owned(),
+            })
+            .collect();
+        self.command = bounded(&crate::provider::scrub_error_text(&masked.join(" ")), COMMAND_PREFIX_CAP);
+        self
+    }
+    pub fn model(mut self, model: &str) -> Self {
+        self.model = bounded_name(model);
+        self
+    }
+    pub fn account(mut self, account: &str) -> Self {
+        self.account = bounded_name(account);
+        self
+    }
+    pub fn error(mut self, text: &str) -> Self {
+        let flat = bounded(text, 4 * DETAIL_CAP).unwrap_or_default();
+        self.error = bounded(&crate::provider::scrub_error_text(&flat), DETAIL_CAP);
+        self
+    }
+    pub fn reason(mut self, text: &str) -> Self {
+        let flat = bounded(text, 4 * DETAIL_CAP).unwrap_or_default();
+        self.reason = bounded(&crate::provider::scrub_error_text(&flat), DETAIL_CAP);
+        self
+    }
+    /// Basename only; the directory part of a path is never kept.
+    pub fn file(mut self, path: &str) -> Self {
+        let base = path.rsplit(['/', '\\']).find(|p| !p.is_empty()).unwrap_or("");
+        self.file = bounded_name(base);
+        self
+    }
+    pub fn session(mut self, id: &str) -> Self {
+        self.session = bounded_name(id);
+        self
+    }
+    /// Tool name, plus the command prefix (bash) or file basename (path
+    /// tools) taken from the call's arguments. Nothing else is read.
+    pub fn for_tool_call(name: &str, arguments: &serde_json::Value) -> Self {
+        let detail = Self::default().tool(name);
+        match (name, arguments.get("command"), arguments.get("path")) {
+            ("bash", Some(serde_json::Value::String(command)), _) => detail.command(command),
+            ("read" | "write" | "edit" | "ls" | "find" | "grep", _, Some(serde_json::Value::String(path))) => {
+                detail.file(path)
+            }
+            _ => detail,
+        }
+    }
+    fn merge(&mut self, other: Detail) {
+        macro_rules! take { ($($f:ident),*) => { $( if other.$f.is_some() { self.$f = other.$f; } )* } }
+        take!(tool, command, model, account, error, reason, file, session);
+    }
+}
+
 
 struct Shared {
     tx: mpsc::SyncSender<Record>,
@@ -184,6 +340,7 @@ struct Shared {
     stop: AtomicBool,
     tui: AtomicBool,
     heartbeat_ms: AtomicU64,
+    level: Level,
 }
 
 impl Shared {
@@ -221,6 +378,7 @@ impl Shared {
             } else {
                 None
             },
+            detail: None,
         }
     }
     fn send(&self, record: Record) {
@@ -247,8 +405,15 @@ pub fn enabled() -> bool {
     ACTIVE.get().is_some()
 }
 
-pub fn init(directory: &Path) -> io::Result<Guard> {
-    let (guard, _) = start(directory, MAX_FILE_BYTES, QUEUE_CAPACITY)?;
+/// True only at the `detailed` level. Callers build `Detail` values only
+/// behind this check (or inside the closures below), so the basic level
+/// never formats any text.
+pub fn detailed() -> bool {
+    ACTIVE.get().is_some_and(|s| s.level == Level::Detailed)
+}
+
+pub fn init(directory: &Path, level: Level) -> io::Result<Guard> {
+    let (guard, _) = start(directory, MAX_FILE_BYTES, QUEUE_CAPACITY, level)?;
     if ACTIVE.set(guard.shared.clone()).is_err() {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
@@ -288,7 +453,12 @@ fn private_directory(path: &Path) -> io::Result<()> {
     builder.create(path)
 }
 
-fn start(directory: &Path, file_cap: u64, queue_cap: usize) -> io::Result<(Guard, PathBuf)> {
+fn start(
+    directory: &Path,
+    file_cap: u64,
+    queue_cap: usize,
+    level: Level,
+) -> io::Result<(Guard, PathBuf)> {
     private_directory(directory)?;
     prune(directory);
     let run_id = crate::util::uuid::v7().to_string();
@@ -311,6 +481,7 @@ fn start(directory: &Path, file_cap: u64, queue_cap: usize) -> io::Result<(Guard
         stop: AtomicBool::new(false),
         tui: AtomicBool::new(false),
         heartbeat_ms: AtomicU64::new(0),
+        level,
     });
     let thread_shared = shared.clone();
     let thread_run = run.clone();
@@ -572,6 +743,18 @@ pub fn emit(operation: Metric, label: Label, numbers: Numbers) {
     }
 }
 
+/// `emit` plus detail fields, which are dropped unless the level is
+/// `detailed`. The closure only runs at that level.
+pub fn emit_detail(operation: Metric, label: Label, numbers: Numbers, detail: impl FnOnce() -> Detail) {
+    if let Some(shared) = ACTIVE.get() {
+        let mut record = shared.record(operation, label, Outcome::Ok, 0, None, numbers);
+        if shared.level == Level::Detailed {
+            record.detail = Some(detail());
+        }
+        shared.send(record);
+    }
+}
+
 /// The span id set by the nearest enclosing `scope`, or 0.
 pub fn current_parent() -> u64 {
     PARENT_SPAN.try_with(|parent| parent.get()).unwrap_or(0)
@@ -599,6 +782,7 @@ pub struct Span {
     outcome: Outcome,
     numbers: Numbers,
     parent: u64,
+    detail: Option<Detail>,
 }
 impl Span {
     pub fn new(operation: Metric, label: Label) -> Self {
@@ -615,6 +799,17 @@ impl Span {
             outcome: Outcome::Incomplete,
             numbers: Numbers::default(),
             parent,
+            detail: None,
+        }
+    }
+    /// Attach detail fields; the closure runs only at the `detailed` level.
+    pub fn detail(&mut self, detail: impl FnOnce() -> Detail) {
+        if self.shared.as_ref().is_some_and(|s| s.level == Level::Detailed) {
+            let d = detail();
+            match self.detail.as_mut() {
+                Some(existing) => existing.merge(d),
+                None => self.detail = Some(d),
+            }
         }
     }
     pub fn id(&self) -> u64 {
@@ -644,6 +839,7 @@ impl Drop for Span {
                 self.numbers.clone(),
             );
             record.parent_span_id = self.parent;
+            record.detail = self.detail.take();
             shared.send(record);
         }
     }
@@ -821,6 +1017,41 @@ mod tests {
     }
 
     #[test]
+    fn detail_fields_are_scrubbed_and_bounded() {
+        let d = Detail::for_tool_call(
+            "bash",
+            &serde_json::json!({"command": "API_TOKEN=hunter2secret curl -H 'Authorization: Bearer abcDEF123456789xyz' https://user:pw@api.example.com/v1?key=sk-live0123456789abcdef && echo done"}),
+        );
+        let command = d.command.unwrap();
+        assert!(command.chars().count() <= COMMAND_PREFIX_CAP, "{command}");
+        assert!(command.starts_with("API_TOKEN=*** curl"), "{command}");
+        for secret in ["hunter2secret", "abcDEF123456789xyz", "example.com", "user:pw", "sk-live"] {
+            assert!(!command.contains(secret), "{secret} in {command}");
+        }
+        assert_eq!(d.tool.as_deref(), Some("bash"));
+
+        let d = Detail::for_tool_call("read", &serde_json::json!({"path": "/home/someone/private/notes.txt"}));
+        assert_eq!(d.file.as_deref(), Some("notes.txt"));
+        assert!(d.command.is_none());
+
+        let d = Detail::for_tool_call("mcp__github__search", &serde_json::json!({"query": "secret words"}));
+        assert_eq!(d.tool.as_deref(), Some("mcp__github__search"));
+        assert!(d.command.is_none() && d.file.is_none());
+
+        let long = format!("HTTP 401: Bearer sk-ant-0123456789abcdefghij at https://gateway.internal/x {}", "x ".repeat(500));
+        let e = Detail::default().error(&long).error.unwrap();
+        assert!(e.chars().count() <= DETAIL_CAP);
+        assert!(!e.contains("sk-ant") && !e.contains("gateway.internal"), "{e}");
+        let id = "01a254cf-075d-7462-a1d6-678950997338";
+        assert_eq!(Detail::default().session(id).session.as_deref(), Some(id));
+        assert_eq!(Detail::default().model("anthropic/claude-opus-4").model.as_deref(), Some("anthropic/claude-opus-4"));
+        assert!(Detail::default().account("https://user@host/x").account.is_none());
+        assert!(Detail::default().model("sk-ant-0123456789abcdefghij").model.is_none());
+        let multi = Detail::default().reason("line one\nline\ttwo").reason.unwrap();
+        assert_eq!(multi, "line one line two");
+    }
+
+    #[test]
     fn rotation_is_bounded_and_summary_admits_lost_history() {
         let home = tempfile::tempdir().unwrap();
         let run = home.path().join("run-fixture");
@@ -838,6 +1069,7 @@ mod tests {
             stop: AtomicBool::new(false),
             tui: AtomicBool::new(false),
             heartbeat_ms: AtomicU64::new(0),
+            level: Level::Basic,
         };
         for _ in 0..50 {
             writer
@@ -878,6 +1110,7 @@ mod tests {
             stop: AtomicBool::new(false),
             tui: AtomicBool::new(false),
             heartbeat_ms: AtomicU64::new(0),
+            level: Level::Basic,
         };
         writer
             .write(&shared.record(
@@ -977,6 +1210,7 @@ mod tests {
             dropped_total: 7,
             writer_errors: 2,
             ui_phase: None,
+            detail: None,
         };
         for _ in 0..3 {
             collector.push(&record);
@@ -992,7 +1226,7 @@ mod tests {
     #[test]
     fn overflow_is_nonblocking_and_reported_on_shutdown() {
         let home = tempfile::tempdir().unwrap();
-        let (guard, run) = start(&home.path().join("private"), 2048, 1).unwrap();
+        let (guard, run) = start(&home.path().join("private"), 2048, 1, Level::Basic).unwrap();
         for _ in 0..30_000 {
             guard.shared.send(guard.shared.record(
                 Metric::Queues,
@@ -1018,7 +1252,7 @@ mod tests {
     #[test]
     fn independent_monitor_detects_and_recovers_without_a_tokio_tick() {
         let home = tempfile::tempdir().unwrap();
-        let (guard, run) = start(&home.path().join("private"), 20_000, 32).unwrap();
+        let (guard, run) = start(&home.path().join("private"), 20_000, 32, Level::Basic).unwrap();
         guard.shared.tui.store(true, Relaxed);
         let deadline = Instant::now() + Duration::from_secs(4);
         while !lines(&run)
@@ -1054,7 +1288,7 @@ mod tests {
     #[test]
     fn fresh_heartbeats_do_not_report_stalls() {
         let home = tempfile::tempdir().unwrap();
-        let (guard, run) = start(&home.path().join("private"), 20_000, 32).unwrap();
+        let (guard, run) = start(&home.path().join("private"), 20_000, 32, Level::Basic).unwrap();
         guard.shared.tui.store(true, Relaxed);
         for _ in 0..12 {
             guard
@@ -1102,7 +1336,7 @@ mod tests {
         use std::os::unix::fs::{symlink, PermissionsExt};
         let home = tempfile::tempdir().unwrap();
         let dir = home.path().join("private");
-        let (guard, run) = start(&dir, 20_000, 32).unwrap();
+        let (guard, run) = start(&dir, 20_000, 32, Level::Basic).unwrap();
         drop(guard);
         assert_eq!(
             fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
@@ -1117,6 +1351,6 @@ mod tests {
             0o600
         );
         symlink(&dir, home.path().join("link")).unwrap();
-        assert!(start(&home.path().join("link"), 2000, 1).is_err());
+        assert!(start(&home.path().join("link"), 2000, 1, Level::Basic).is_err());
     }
 }

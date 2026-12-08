@@ -118,6 +118,17 @@ fn read_lines(path: &Path) -> io::Result<Vec<String>> {
 /// nothing. The attempt number is not known here, so it is `None`; the reader
 /// attaches it to the latest attempt. Never fails.
 pub fn record_retry_wait(category: &str, diag: crate::provider::Diagnostic, wait_secs: u64, count: u32) {
+    crate::diagnostics::emit_detail(
+        crate::diagnostics::Metric::RetryScheduled,
+        crate::diagnostics::Label::None,
+        crate::diagnostics::Numbers {
+            attempt: Some(u64::from(count)),
+            status: diag.status,
+            items: Some(wait_secs),
+            ..Default::default()
+        },
+        || crate::diagnostics::Detail::default().reason(category),
+    );
     let Some(dir) = std::env::var_os(DIR_ENV).map(std::path::PathBuf::from) else { return };
     let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));

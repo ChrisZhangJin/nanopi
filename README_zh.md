@@ -855,6 +855,24 @@ entry 是**模式**，不是主机名 —— 一个「抓模型给的任意 URL�
 无法和上面几行未压缩的数字直接对比 —— 同一次编译在压缩前是 4.4 MB。v0.11.0 那个数字
 是近似值：它测自开发构建，而非已发布的 tag。
 
+## 本地诊断（`--diagnostics`）
+
+可选的本地性能与卡顿记录，用来排查回合变慢或界面卡死。**默认关闭**：不开启时不写任何文件，所有埋点都是空操作。
+
+```bash
+nanopi --diagnostics ~/.nanopi/diagnostics                 # 或 NANOPI_DIAGNOSTICS_DIR=…
+nanopi --diagnostics ~/.nanopi/diagnostics --diagnostics-level detailed
+nanopi --diagnostics-summary ~/.nanopi/diagnostics         # 输出 JSON 汇总，不需要模型
+```
+
+- **位置：** 每个进程在指定目录下建一个 `run-<id>/`（目录 `0700`，文件 `0600`，拒绝符号链接）。事件日志按 2 MiB x 3 轮转，保留最新 8 个已完成和 8 个中断的运行。不会上传到任何地方。
+- **`basic`（默认）：** 只记录固定类别和数字：回合、模型请求、响应头、首字节、首个内容、重试等待、流空闲超时、工具调用/执行耗时、bash/read 的大小、steer 队列、TUI tick 间隔、重绘耗时、队列深度、事件循环卡顿（由独立线程检测）、内存占用。内置工具以外的工具记为 `external`。
+- **`detailed`**（`--diagnostics-level detailed` 或 `NANOPI_DIAGNOSTICS_LEVEL=detailed`）额外记录几个短文本字段，每个最多 200 字符并经过脱敏：真实工具名（包括 MCP/插件工具）、bash 命令前 80 字符（URL、密钥、Bearer token 和 `NAME=value` 的值会被遮盖）、模型、账号、脱敏后的模型服务错误、重试或自动续跑原因、文件名（只有文件名，不含目录）以及会话 id。
+- **两种级别都不会记录：** 提示词、模型回复、工具输出、文件内容、凭据、环境变量的值或完整 URL。
+- **汇总：** `--diagnostics-summary DIR` 按构建分组输出每类操作的次数、错误数和 p50/p95/最大耗时；如果运行用了 `detailed`，还会列出最常见的详细字段值。记录被丢弃或历史被轮转掉时会明确标出。
+
+两个环境变量见 [docs/environment.md](docs/environment.md)。
+
 ## 路线图
 
 不列特性清单。nanopi 是 Pi 的 Rust 轻量实现：目标是用一个小体积静态二进制承载

@@ -299,7 +299,7 @@ impl Tool for ReadTool {
         let total = page.total;
         let start = offset.min(total);
         let truncated = page.truncated_by.is_some();
-        crate::diagnostics::emit(
+        crate::diagnostics::emit_detail(
             crate::diagnostics::Metric::ReadInput,
             crate::diagnostics::Label::Read,
             crate::diagnostics::Numbers {
@@ -308,6 +308,7 @@ impl Tool for ReadTool {
                 truncated: Some(truncated),
                 ..Default::default()
             },
+            || crate::diagnostics::Detail::default().file(&abs.to_string_lossy()),
         );
         let mut out = page.output;
         if let Some(reason) = page.truncated_by {

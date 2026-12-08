@@ -253,6 +253,11 @@ impl MainUsageLedger {
         &self.current.usage
     }
 
+    /// The active endpoint's `(account, model)`; empty until selected.
+    pub fn endpoint(&self) -> (&str, &str) {
+        (&self.current.account, &self.current.model)
+    }
+
     /// Every endpoint that has served the main agent, in first-use order,
     /// with repeated segments summed (cache counters too, never averaged).
     /// The active endpoint is always included; idle earlier ones are not.

@@ -1338,6 +1338,44 @@ above it — the same build is 4.4 MB before packing. The v0.11.0 figure is
 approximate: it is measured from a development build, not a published tag.
 `—` marks sizes not recorded here.
 
+## Local diagnostics (`--diagnostics`)
+
+Optional, local-only performance and stall records for chasing slow turns or
+a frozen UI. **Off by default**; nothing is written and every hook is a no-op
+unless you turn it on:
+
+```bash
+nanopi --diagnostics ~/.nanopi/diagnostics                 # or NANOPI_DIAGNOSTICS_DIR=…
+nanopi --diagnostics ~/.nanopi/diagnostics --diagnostics-level detailed
+nanopi --diagnostics-summary ~/.nanopi/diagnostics         # JSON summary, no model needed
+```
+
+- **Where:** one `run-<id>/` directory per process under the directory you
+  give (created `0700`; files `0600`; symlinks refused). Event logs rotate at
+  2 MiB x 3, and the newest 8 completed + 8 abandoned runs are kept. Nothing
+  is sent anywhere.
+- **`basic` (default):** only fixed categories and numbers: turn, provider
+  request, response headers, first byte, first content, retry waits, stream
+  idle timeouts, tool call/execute times, bash/read sizes, steer queue,
+  TUI tick gaps, redraw time, queue depths, event-loop stalls (detected on a
+  separate thread), memory use. Tools outside the built-in set are recorded
+  as `external`.
+- **`detailed`** (`--diagnostics-level detailed` or
+  `NANOPI_DIAGNOSTICS_LEVEL=detailed`) adds short text fields, each capped at
+  200 chars and scrubbed: the actual tool name (MCP/plugin names too), the
+  first 80 chars of a bash command (URLs, keys, Bearer tokens and `NAME=value`
+  values masked), model, account, the scrubbed provider error, the retry or
+  auto-continue reason, a file's basename (never its directory) and the
+  session id.
+- **Never recorded, at either level:** prompts, model replies, tool output,
+  file contents, credentials, environment values or full URLs.
+- **Summary:** `--diagnostics-summary DIR` prints per-operation counts,
+  error counts and p50/p95/max durations, grouped by build, plus the most
+  frequent detail values when a run used `detailed`. It also says when
+  records were dropped or history rotated away.
+
+See [docs/environment.md](docs/environment.md) for the two environment variables.
+
 ## Roadmap
 
 No feature checklist. nanopi is the lightweight Rust take on Pi: the aim is to

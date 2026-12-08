@@ -270,29 +270,32 @@ fn text_chunk(text: &str) -> String {
     )
 }
 
-/// Run one `-p` turn (a bash call, then an answer) with diagnostics on.
+const API_KEY: &str = "sk-diagSENTINELkey0123456789abcdef";
+
+/// Run one `-p` turn (one round per tool call, then an answer) with
+/// diagnostics on, in a cwd holding `secret.txt` with a sentinel line.
 /// Returns the concatenated raw event log and the summary JSON.
 fn print_turn_with_diagnostics(
     extra_args: &[&str],
     env: &[(&str, &str)],
     prompt: &str,
-    command: &str,
+    calls: &[(&str, serde_json::Value)],
 ) -> (String, serde_json::Value) {
     let home = tempfile::tempdir().unwrap();
     let cwd = tempfile::tempdir().unwrap();
+    std::fs::write(cwd.path().join("secret.txt"), "FILE-CONTENT-SENTINEL line\n").unwrap();
     let diagnostics = home.path().join("diagnostics");
-    let port = spawn_sse_server(vec![
-        vec![
-            tool_call_chunk("bash", &serde_json::json!({ "command": command }).to_string()),
-            finish_chunk("tool_calls"),
-        ],
-        vec![text_chunk("diagnostics-turn-done"), finish_chunk("stop")],
-    ]);
+    let mut rounds: Vec<Vec<String>> = calls
+        .iter()
+        .map(|(name, args)| vec![tool_call_chunk(name, &args.to_string()), finish_chunk("tool_calls")])
+        .collect();
+    rounds.push(vec![text_chunk("diagnostics-turn-done"), finish_chunk("stop")]);
+    let port = spawn_sse_server(rounds);
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_nanopi"));
     cmd.current_dir(cwd.path())
         .args(["-p", "--base-url"])
         .arg(format!("http://127.0.0.1:{port}/v1"))
-        .args(["--model", "fake-model", "--api-key", "sk-diagSENTINELkey0123456789abcdef"])
+        .args(["--model", "fake-model", "--api-key", API_KEY])
         .args(["--no-hooks", "--no-skills", "--no-context-files"])
         .arg("--diagnostics")
         .arg(&diagnostics)
@@ -312,7 +315,12 @@ fn print_turn_with_diagnostics(
         String::from_utf8_lossy(&output.stderr)
     );
     let run = std::fs::read_dir(&diagnostics).unwrap().next().unwrap().unwrap().path();
-    assert!(run.join("completed").is_file());
+    assert!(
+        run.join("completed").is_file(),
+        "run not completed: {:?}\nstderr: {}",
+        std::fs::read_dir(&run).unwrap().flatten().map(|e| e.file_name()).collect::<Vec<_>>(),
+        String::from_utf8_lossy(&output.stderr)
+    );
     let mut log = String::new();
     for name in ["events.2.jsonl", "events.1.jsonl", "events.jsonl", "summary.json"] {
         log.push_str(&std::fs::read_to_string(run.join(name)).unwrap_or_default());
@@ -341,7 +349,10 @@ fn a_print_turn_records_provider_and_tool_timings_without_content() {
         &[],
         &[],
         "PROMPT-SENTINEL please list things",
-        "echo FILE-CONTENT-SENTINEL",
+        &[
+            ("bash", serde_json::json!({"command": "echo OUTPUT-SENTINEL"})),
+            ("read", serde_json::json!({"path": "secret.txt"})),
+        ],
     );
     let ops = operations(&summary);
     for want in [
@@ -354,18 +365,92 @@ fn a_print_turn_records_provider_and_tool_timings_without_content() {
         "tool_call/bash",
         "tool_execute/bash",
         "bash_output/bash",
+        "read_input/read",
     ] {
         assert!(ops.iter().any(|o| o == want), "missing {want} in {ops:?}");
     }
     for secret in [
         "PROMPT-SENTINEL",
+        "OUTPUT-SENTINEL",
         "FILE-CONTENT-SENTINEL",
         "SENTINELkey",
         "127.0.0.1",
         "fake-model",
         "diagnostics-turn-done",
         "echo",
+        "secret.txt",
+        "\"detail\"",
     ] {
-        assert!(!log.contains(secret), "{secret} leaked into diagnostics");
+        assert!(!log.contains(secret), "{secret} leaked into basic diagnostics");
     }
+    assert!(summary.get("details").is_none(), "basic summary has no details");
+}
+
+/// `detailed` adds the tool name, command prefix, model and file basename,
+/// and still none of: API key, Bearer token, URL host, prompt, tool output,
+/// file contents or env values.
+#[cfg(unix)]
+#[test]
+fn detailed_level_records_context_but_no_secrets() {
+    // `:` keeps the secrets in the command without any network access;
+    // the output sentinel is assembled by printf so it never appears
+    // literally in the command text.
+    let command = ": -H 'Authorization: Bearer BEARERsentinel0123456789' https://diag-host.example.net/path?api_key=QUERYsentinel; TOKEN_VALUE=ENV-SENTINEL printf 'OUT%s' PUT-SENTINEL";
+    let calls = [
+        ("bash", serde_json::json!({ "command": command })),
+        ("read", serde_json::json!({"path": "secret.txt"})),
+    ];
+    for (args, env) in [
+        (&["--diagnostics-level", "detailed"][..], &[][..]),
+        (&[][..], &[("NANOPI_DIAGNOSTICS_LEVEL", "detailed")][..]),
+    ] {
+        let (log, summary) = print_turn_with_diagnostics(args, env, "PROMPT-SENTINEL do it", &calls);
+        assert!(log.contains("\"detail\""), "no detail fields: {log}");
+        assert!(log.contains("\"tool\":\"bash\""), "tool name missing");
+        assert!(log.contains("\"tool\":\"read\""), "read tool name missing");
+        assert!(log.contains("\"model\":\"fake-model\""), "model missing");
+        assert!(log.contains("\"file\":\"secret.txt\""), "basename missing");
+        assert!(log.contains("\"command\":\": -H"), "command prefix missing");
+        assert!(log.contains("\"session\":\""), "session id missing");
+        assert!(!log.contains("\"session\":\"***\""), "session id was masked");
+        for secret in [
+            API_KEY,
+            "SENTINELkey",
+            "BEARERsentinel",
+            "diag-host",
+            "example.net",
+            "QUERYsentinel",
+            "ENV-SENTINEL",
+            "127.0.0.1",
+            "PROMPT-SENTINEL",
+            "OUTPUT-SENTINEL",
+            "FILE-CONTENT-SENTINEL",
+            "diagnostics-turn-done",
+        ] {
+            assert!(!log.contains(secret), "{secret} leaked into detailed diagnostics");
+        }
+        let details = &summary["details"];
+        let values = |field: &str| -> Vec<String> {
+            details[field]["values"]
+                .as_array()
+                .unwrap_or_else(|| panic!("summary lacks {field}: {details}"))
+                .iter()
+                .map(|v| v["value"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        assert!(values("tool").contains(&"bash".to_owned()));
+        assert!(values("model").contains(&"fake-model".to_owned()));
+        assert!(values("file").contains(&"secret.txt".to_owned()));
+    }
+}
+
+#[test]
+fn an_unknown_level_is_refused_by_the_flag() {
+    let home = tempfile::tempdir().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_nanopi"))
+        .args(["--diagnostics-level", "verbose", "--dream-schedule", "status"])
+        .env("NANOPI_HOME", home.path())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
 }

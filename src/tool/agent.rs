@@ -3400,6 +3400,12 @@ pub(crate) async fn run_body(reg: &AgentRegistry, prepared: PreparedRun) -> Tool
                 let secs = hinted.unwrap_or(AUTO_CONTINUE_BACKOFF_SECS * u64::from(auto_continues))
                     .min(MAX_COOLDOWN_WAIT_SECS).min(timeout.as_secs());
                 let note = format!("auto-continue {auto_continues}/{MAX_AUTO_CONTINUES}: provider {kind_name} on {label} → {label}");
+                crate::diagnostics::emit_detail(
+                    crate::diagnostics::Metric::AutoContinue,
+                    crate::diagnostics::Label::None,
+                    crate::diagnostics::Numbers { attempt: Some(u64::from(auto_continues)), items: Some(secs), ..Default::default() },
+                    || crate::diagnostics::Detail::default().reason(&note).model(&ep.model).account(&ep.account_id),
+                );
                 // Best effort: telemetry never fails the worker.
                 let attempt_no = plan.attempt;
                 let category = crate::agent::worker_events::sanitize_category(&transient_category(kind));

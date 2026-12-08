@@ -1,5 +1,5 @@
 //! Bounded, offline summaries of the versioned numeric event schema.
-use super::{Label, Metric, Outcome, Record};
+use super::{Detail, Label, Metric, Outcome, Record};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
@@ -11,6 +11,56 @@ const MAX_LINE: usize = 4096;
 const MAX_RUNS: usize = 256;
 const MAX_GROUPS: usize = 1024;
 const SAMPLE_CAP: usize = 2048;
+/// Distinct values kept per detail field; later new values are counted
+/// in `other` rather than listed.
+const DETAIL_VALUES: usize = 64;
+
+/// Counts of the `detailed` level's text fields, per field and value.
+/// Empty (and omitted from the output) for basic-level runs.
+#[derive(Default)]
+pub(super) struct DetailCounts {
+    fields: BTreeMap<&'static str, (BTreeMap<String, u64>, u64)>,
+}
+impl DetailCounts {
+    fn add(&mut self, detail: &Detail) {
+        let fields: [(&'static str, &Option<String>); 8] = [
+            ("tool", &detail.tool),
+            ("command", &detail.command),
+            ("model", &detail.model),
+            ("account", &detail.account),
+            ("error", &detail.error),
+            ("reason", &detail.reason),
+            ("file", &detail.file),
+            ("session", &detail.session),
+        ];
+        for (name, value) in fields {
+            let Some(value) = value else { continue };
+            // Summaries re-read files a user may have edited: cap again.
+            let value: String = value.chars().take(super::DETAIL_CAP).collect();
+            let (values, other) = self.fields.entry(name).or_default();
+            if let Some(count) = values.get_mut(&value) {
+                *count += 1;
+            } else if values.len() < DETAIL_VALUES {
+                values.insert(value, 1);
+            } else {
+                *other += 1;
+            }
+        }
+    }
+    fn is_empty(&self) -> bool {
+        self.fields.is_empty()
+    }
+    fn value(&self) -> Value {
+        let mut out = serde_json::Map::new();
+        for (name, (values, other)) in &self.fields {
+            let mut list: Vec<(&String, &u64)> = values.iter().collect();
+            list.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+            let list: Vec<Value> = list.into_iter().map(|(v, c)| json!({"value": v, "count": c})).collect();
+            out.insert((*name).into(), json!({"values": list, "other": other}));
+        }
+        Value::Object(out)
+    }
+}
 
 #[derive(Default)]
 struct Stats {
@@ -102,10 +152,14 @@ pub(super) struct Collector {
     peak_rss_kib: u64,
     max_ui_stall_ms: u64,
     groups: BTreeMap<(String, Metric, Label), Stats>,
+    details: DetailCounts,
 }
 impl Collector {
     pub(super) fn push(&mut self, record: &Record) {
         self.records += 1;
+        if let Some(detail) = &record.detail {
+            self.details.add(detail);
+        }
         self.peak_rss_kib = self
             .peak_rss_kib
             .max(record.numbers.peak_rss_kib.unwrap_or(0))
@@ -127,9 +181,13 @@ impl Collector {
         let groups: Vec<Value> = self.groups.into_iter().map(|((build,operation,label), stats)| {
             json!({"build":build,"operation":operation,"label":label,"stats":stats.value()})
         }).collect();
-        json!({"schema_version":1,"run_id":run_id,"complete":dropped==0 && writer_errors==0,
+        let mut value = json!({"schema_version":1,"run_id":run_id,"complete":dropped==0 && writer_errors==0,
             "records":self.records,"dropped_records":dropped,"writer_errors":writer_errors,
-            "peak_rss_kib":self.peak_rss_kib,"max_ui_stall_ms":self.max_ui_stall_ms,"groups":groups})
+            "peak_rss_kib":self.peak_rss_kib,"max_ui_stall_ms":self.max_ui_stall_ms,"groups":groups});
+        if !self.details.is_empty() {
+            value["details"] = self.details.value();
+        }
+        value
     }
 }
 
@@ -190,6 +248,7 @@ pub fn summarize(directory: &Path) -> io::Result<Value> {
     let mut summary_losses = BTreeMap::new();
     let mut detail_counts = BTreeMap::<String, u64>::new();
     let mut summary_records = 0u64;
+    let mut details = DetailCounts::default();
     'runs: for dir in dirs {
         let summary_path = dir.join("summary.json");
         if fs::symlink_metadata(&summary_path)
@@ -286,6 +345,9 @@ pub fn summarize(directory: &Path) -> io::Result<Value> {
                 }
                 records += 1;
                 *detail_counts.entry(r.run_id.clone()).or_default() += 1;
+                if let Some(detail) = &r.detail {
+                    details.add(detail);
+                }
                 let run = runs.entry(r.run_id.clone()).or_default();
                 if r.operation == Metric::Run {
                     run.start |= r.duration_ms.is_none();
@@ -368,13 +430,16 @@ pub fn summarize(directory: &Path) -> io::Result<Value> {
         .chain(runs.iter().filter_map(|v| v["max_ui_stall_ms"].as_u64()))
         .max()
         .unwrap_or(0);
-    Ok(
-        json!({"schema_version":1,"records":records,"summary_records":summary_records,
+    let mut value = json!({"schema_version":1,"records":records,"summary_records":summary_records,
         "incomplete":incomplete,"detail_history_incomplete":detail_history_incomplete,"input_limited":limited,
         "parse_errors":parse_errors,"skipped_groups":skipped_groups,"dropped_records":dropped,"writer_errors":errors,
         "peak_rss_kib":peak_rss_kib,"max_ui_stall_ms":max_ui_stall_ms,
-        "percentile_reservoir_size":SAMPLE_CAP,"runs":runs,"run_summaries":run_summaries,"groups":groups}),
-    )
+        "percentile_reservoir_size":SAMPLE_CAP,"runs":runs,"run_summaries":run_summaries,"groups":groups});
+    // Detail fields from the retained event logs (`detailed` level only).
+    if !details.is_empty() {
+        value["details"] = details.value();
+    }
+    Ok(value)
 }
 
 #[cfg(test)]
@@ -400,6 +465,7 @@ mod tests {
             dropped_total: 0,
             writer_errors: 0,
             ui_phase: None,
+            detail: None,
         }
     }
     #[test]
@@ -434,6 +500,33 @@ mod tests {
         assert_ne!(v["groups"][0]["build"], v["groups"][1]["build"]);
         assert_eq!(v["parse_errors"], 1);
         assert_eq!(v["incomplete"], true);
+    }
+    #[test]
+    fn details_are_counted_per_value_and_bounded() {
+        let home = tempfile::tempdir().unwrap();
+        let mut text = String::new();
+        for i in 0..(DETAIL_VALUES + 5) {
+            let mut r = record(1.0, Outcome::Ok);
+            r.detail = Some(Detail::default().tool("bash").session(&format!("s{i}")));
+            text.push_str(&serde_json::to_string(&r).unwrap());
+            text.push('\n');
+        }
+        text.push_str(&serde_json::to_string(&record(1.0, Outcome::Ok)).unwrap());
+        text.push('\n');
+        fs::write(home.path().join("events.jsonl"), text).unwrap();
+        let v = summarize(home.path()).unwrap();
+        assert_eq!(v["details"]["tool"]["values"][0]["value"], "bash");
+        assert_eq!(v["details"]["tool"]["values"][0]["count"], (DETAIL_VALUES + 5) as u64);
+        assert_eq!(v["details"]["session"]["values"].as_array().unwrap().len(), DETAIL_VALUES);
+        assert_eq!(v["details"]["session"]["other"], 5);
+    }
+    #[test]
+    fn basic_records_produce_no_details_section() {
+        let home = tempfile::tempdir().unwrap();
+        let line = serde_json::to_string(&record(1.0, Outcome::Ok)).unwrap();
+        assert!(!line.contains("detail"));
+        fs::write(home.path().join("events.jsonl"), format!("{line}\n")).unwrap();
+        assert!(summarize(home.path()).unwrap().get("details").is_none());
     }
     #[test]
     fn reservoir_has_a_fixed_memory_budget() {

@@ -922,6 +922,13 @@ impl Agent {
             return self.run_turn_inner(user_msg, tx, cancel, steer_rx, worker_pause).await;
         }
         let mut span = crate::diagnostics::Span::new(crate::diagnostics::Metric::Turn, crate::diagnostics::Label::None);
+        span.detail(|| {
+            let (account, _) = self.main_usage.endpoint();
+            crate::diagnostics::Detail::default()
+                .model(&self.model)
+                .account(account)
+                .session(&self.session_id)
+        });
         let result = crate::diagnostics::scope(
             span.id(),
             self.run_turn_inner(user_msg, tx, cancel, steer_rx, worker_pause),
@@ -1483,6 +1490,28 @@ impl Agent {
                         .await,
                 )
             };
+
+            if let Err(error) = &stream_result {
+                // Provider error strings are already redacted for display;
+                // `Detail::error` scrubs again and caps them.
+                let status = error
+                    .strip_prefix("HTTP ")
+                    .and_then(|rest| rest.get(..3))
+                    .and_then(|code| code.parse::<u16>().ok());
+                crate::diagnostics::emit_detail(
+                    crate::diagnostics::Metric::ProviderError,
+                    crate::diagnostics::provider_label(self.provider.id()),
+                    crate::diagnostics::Numbers { status, ..Default::default() },
+                    || {
+                        let (account, _) = self.main_usage.endpoint();
+                        crate::diagnostics::Detail::default()
+                            .model(&self.model)
+                            .account(account)
+                            .error(error)
+                            .session(&self.session_id)
+                    },
+                );
+            }
 
             // Collect whatever the streaming parser managed to
             // accumulate before the connection dropped. Because the
@@ -2365,6 +2394,7 @@ pub(crate) async fn run_one_tool(
         crate::diagnostics::Metric::ToolCall,
         crate::diagnostics::tool_label(&call.name),
     );
+    span.detail(|| crate::diagnostics::Detail::for_tool_call(&call.name, &call.arguments).session(&session_id));
     let run = run_one_tool_inner(
         call, registry, session_path, session_id, cwd, permission, hooks, subscribers, tx, origin,
     );

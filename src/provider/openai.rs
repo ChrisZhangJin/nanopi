@@ -529,6 +529,7 @@ impl OpenAiProvider {
         // Diagnostics: Error unless the success path below marks it Ok.
         let mut diagnostics_request = crate::diagnostics::Span::new(crate::diagnostics::Metric::ProviderRequest, crate::diagnostics::Label::Openai);
         diagnostics_request.finish(false);
+        diagnostics_request.detail(|| crate::diagnostics::Detail::default().model(&self.model));
 
         // These vars are set by the loop body on success, then used
         // AFTER the loop for the drain phase. Rust's borrow checker

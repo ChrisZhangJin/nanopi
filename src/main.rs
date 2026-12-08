@@ -45,6 +45,12 @@ struct Args {
     #[arg(long, value_name = "DIR", conflicts_with = "diagnostics_summary")]
     diagnostics: Option<PathBuf>,
 
+    /// Diagnostics detail: `basic` (default; numbers and fixed categories
+    /// only) or `detailed` (adds scrubbed tool, command-prefix, model,
+    /// account, error and session fields). Also `NANOPI_DIAGNOSTICS_LEVEL`.
+    #[arg(long, value_name = "LEVEL", value_parser = ["basic", "detailed"])]
+    diagnostics_level: Option<String>,
+
     /// Summarize local diagnostic runs in DIR as JSON, without calling a model.
     #[arg(long, value_name = "DIR")]
     diagnostics_summary: Option<PathBuf>,
@@ -510,7 +516,17 @@ async fn run(base_move: &mut Option<nanopi::base::Move>) -> ExitCode {
     let diagnostics_dir = args.diagnostics.take().or_else(|| {
         std::env::var_os("NANOPI_DIAGNOSTICS_DIR").filter(|v| !v.is_empty()).map(PathBuf::from)
     });
-    let _diagnostics = diagnostics_dir.and_then(|directory| match nanopi::diagnostics::init(&directory) {
+    let diagnostics_level = match args.diagnostics_level.as_deref() {
+        Some(flag) => nanopi::diagnostics::Level::parse(flag).unwrap_or_default(),
+        None => match std::env::var("NANOPI_DIAGNOSTICS_LEVEL") {
+            Ok(value) if !value.trim().is_empty() => nanopi::diagnostics::Level::parse(&value).unwrap_or_else(|| {
+                eprintln!("nanopi: NANOPI_DIAGNOSTICS_LEVEL must be basic or detailed; using basic");
+                nanopi::diagnostics::Level::Basic
+            }),
+            _ => nanopi::diagnostics::Level::Basic,
+        },
+    };
+    let _diagnostics = diagnostics_dir.and_then(|directory| match nanopi::diagnostics::init(&directory, diagnostics_level) {
         Ok(guard) => Some(guard),
         Err(e) => {
             eprintln!("diagnostics disabled: initialization failed ({:?})", e.kind());
