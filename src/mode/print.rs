@@ -602,7 +602,10 @@ pub async fn run_print_mode(
             let mut r = match (worker, worker_eval.as_ref(), pause, brief_content.as_deref()) {
                 (Some(st), Some(ev), _, _) => {
                     let home = crate::paths::nanopi_home().unwrap_or_else(|| PathBuf::from("."));
-                    let done = crate::background::run_worker(&mut agent, &tx, ev.as_ref(), &home, st).await;
+                    // Boxed: `run_worker`'s state machine would otherwise
+                    // be inlined into this block, which already carries the
+                    // whole D-07 drain and is polled on a 2 MB worker stack.
+                    let done = Box::pin(crate::background::run_worker(&mut agent, &tx, ev.as_ref(), &home, st)).await;
                     Ok(format!("background worker finished: {}", done.status.as_str()))
                 }
                 (_, _, Some((pause, cancel)), Some(content)) => {
@@ -613,7 +616,8 @@ pub async fn run_print_mode(
                 _ => agent.run_turn(task.as_str(), &tx, None, None).await,
             };
             if let Some((condition, evaluator, agreement)) = goal.as_ref() {
-                r = run_goal(&mut agent, condition, agreement, evaluator.as_ref(), r, &tx, &goal_interrupted).await;
+                // Boxed for the same reason as `run_worker` above.
+                r = Box::pin(run_goal(&mut agent, condition, agreement, evaluator.as_ref(), r, &tx, &goal_interrupted)).await;
             }
             let mut limit = agent.last_limit_hit();
             // The task's final answer. Self-check turns below overwrite

@@ -1139,7 +1139,7 @@ impl Agent {
             // ToolExecutionStart site does with its own block.
             let mut blocked: Option<String> = None;
             if !self.hooks.before_agent_start.is_empty() {
-                let (outcome, new_args) = run_hooks(
+                let (outcome, new_args) = run_hooks_boxed(
                     &self.hooks.before_agent_start,
                     HookEvent::BeforeAgentStart,
                     &turn_label,
@@ -1182,7 +1182,7 @@ impl Agent {
             }
             let session_id = self.session_id.to_string();
             let cwd = self.cwd.clone();
-            self.event_subscribers.deliver_with(HookEvent::BeforeAgentStart, || {
+            deliver_boxed(&self.event_subscribers, HookEvent::BeforeAgentStart, || {
                     event_payload_json(
                         HookEvent::BeforeAgentStart,
                         Some(&turn_label),
@@ -1221,7 +1221,7 @@ impl Agent {
             // shell hook refused.
             let mut blocked: Option<String> = None;
             if !self.hooks.input.is_empty() {
-                let (outcome, new_args) = run_hooks(
+                let (outcome, new_args) = run_hooks_boxed(
                     &self.hooks.input,
                     HookEvent::Input,
                     // No tool name here, so `matcher` is tested against ""
@@ -1262,7 +1262,7 @@ impl Agent {
             }
             let session_id = self.session_id.to_string();
             let cwd = self.cwd.clone();
-            self.event_subscribers.deliver_with(HookEvent::Input, || {
+            deliver_boxed(&self.event_subscribers, HookEvent::Input, || {
                     event_payload_json(
                         HookEvent::Input,
                         Some(""),
@@ -1471,7 +1471,7 @@ impl Agent {
                     "iteration": iteration_idx,
                 });
                 if !self.hooks.turn_start.is_empty() {
-                    let (outcome, _) = run_hooks(
+                    let (outcome, _) = run_hooks_boxed(
                         &self.hooks.turn_start,
                         HookEvent::TurnStart,
                         &turn_label,
@@ -1488,7 +1488,7 @@ impl Agent {
                 }
                 let session_id = self.session_id.to_string();
                 let cwd = self.cwd.clone();
-                self.event_subscribers.deliver_with(HookEvent::TurnStart, || {
+                deliver_boxed(&self.event_subscribers, HookEvent::TurnStart, || {
                         event_payload_json(
                             HookEvent::TurnStart,
                             Some(&turn_label),
@@ -1512,74 +1512,14 @@ impl Agent {
                 }
             }
 
-            // Set up a forward channel: provider pushes to `forward_tx`,
-            // we both observe (to drive the loop) and forward to `tx`.
-            let (forward_tx, mut forward_rx) = mpsc::channel::<AgentEvent>(64);
-            let collector_tx = tx.clone();
-            // Diagnostics: request start to the first text, thinking or tool call.
-            let mut diagnostics_content = crate::diagnostics::enabled().then(|| {
-                crate::diagnostics::Span::new(
-                    crate::diagnostics::Metric::FirstContent,
-                    crate::diagnostics::provider_label(self.provider.id()),
-                )
-            });
-            let collect_task = tokio::spawn(async move {
-                let mut calls: Vec<ToolCall> = Vec::new();
-                let mut done: Option<(FinishReason, Usage)> = None;
-                let mut assistant_text = String::new();
-                while let Some(ev) = forward_rx.recv().await {
-                    if matches!(ev, AgentEvent::TextDelta { .. } | AgentEvent::ThinkingDelta { .. } | AgentEvent::ToolCall { .. }) {
-                        if let Some(mut first) = diagnostics_content.take() {
-                            first.finish(true);
-                        }
-                    }
-                    match &ev {
-                        AgentEvent::TextDelta { text, .. } => {
-                            assistant_text.push_str(text);
-                        }
-                        AgentEvent::ToolCall { call, .. } => {
-                            calls.push(call.clone());
-                        }
-                        AgentEvent::Done {
-                            finish_reason,
-                            usage,
-                        } => {
-                            done = Some((*finish_reason, usage.clone()));
-                        }
-                        _ => {}
-                    }
-                    let _ = collector_tx.send(ev).await;
-                }
-                (calls, done, assistant_text)
-            });
-
-            // Run one streaming assistant turn. To make Esc interrupt
-            // immediately (PI's app.interrupt), race the HTTP stream
-            // against the cancel token via tokio::select!. If cancel
-            // fires first, the select drops the stream future — that
-            // drops `forward_tx` and closes the reqwest connection,
-            // which in turn ends `collect_task` (it sees forward_rx
-            // return None). Without this the .await would block until
-            // the model naturally finished, which is what the user
-            // saw as "Esc waits a while".
-            //
-            // `biased` gives priority to the cancel branch when both
-            // are ready — otherwise tokio picks randomly and Esc can
-            // still get outraced by a single-chunk fast reply.
-            let (cancelled, stream_result) = if let Some(ct) = cancel.as_ref() {
-                tokio::select! {
-                    biased;
-                    _ = ct.cancelled() => (true, Ok(Usage::default())),
-                    r = self.provider.stream_turn(&self.context, forward_tx) => (false, r),
-                }
-            } else {
-                (
-                    false,
-                    self.provider
-                        .stream_turn(&self.context, forward_tx)
-                        .await,
-                )
-            };
+            // One provider round: stream, observe and collect. Kept in
+            // its own function and boxed — the `select!` over the stream
+            // plus the spawned collector was the largest single block of
+            // live-across-await state in this frame (see the note at
+            // `ToolCallEnv` for why frame size matters here).
+            let (cancelled, stream_result, mut calls, done, assistant_text) =
+                Box::pin(stream_one_round(self.provider.as_ref(), &self.context, tx, cancel.as_ref()))
+                    .await?;
 
             if let Err(error) = &stream_result {
                 // Provider error strings are already redacted for display;
@@ -1603,14 +1543,6 @@ impl Agent {
                 );
             }
 
-            // Collect whatever the streaming parser managed to
-            // accumulate before the connection dropped. Because the
-            // forward_tx has been dropped by now (either the stream
-            // completed or its future was dropped by cancel), the
-            // channel is closed and collect_task returns promptly.
-            let (mut calls, done, assistant_text) = collect_task
-                .await
-                .map_err(|e| AgentError::Provider(format!("collect task: {e}")))?;
             if cancelled {
                 if worker_pause.is_some() {
                     WorkerPause::check_cancel(cancel.as_ref())?;
@@ -1888,7 +1820,7 @@ impl Agent {
                     "had_tool_calls": had_tool_calls,
                 });
                 if !self.hooks.turn_end.is_empty() {
-                    let (outcome, _) = run_hooks(
+                    let (outcome, _) = run_hooks_boxed(
                         &self.hooks.turn_end,
                         HookEvent::TurnEnd,
                         &turn_label,
@@ -1905,7 +1837,7 @@ impl Agent {
                 }
                 let session_id = self.session_id.to_string();
                 let cwd = self.cwd.clone();
-                self.event_subscribers.deliver_with(HookEvent::TurnEnd, || {
+                deliver_boxed(&self.event_subscribers, HookEvent::TurnEnd, || {
                         event_payload_json(
                             HookEvent::TurnEnd,
                             Some(&turn_label),
@@ -1947,7 +1879,7 @@ impl Agent {
             let arguments =
                 crate::agent::hook::message_end_arguments(self.turn_count, &final_text);
             if !self.hooks.message_end.is_empty() {
-                let (outcome, _) = run_hooks(
+                let (outcome, _) = run_hooks_boxed(
                     &self.hooks.message_end,
                     HookEvent::MessageEnd,
                     &turn_label,
@@ -1964,7 +1896,7 @@ impl Agent {
             }
             let session_id = self.session_id.to_string();
             let cwd = self.cwd.clone();
-            self.event_subscribers.deliver_with(HookEvent::MessageEnd, || {
+            deliver_boxed(&self.event_subscribers, HookEvent::MessageEnd, || {
                     event_payload_json(
                         HookEvent::MessageEnd,
                         Some(&turn_label),
@@ -2344,6 +2276,135 @@ impl ToolCallEnv {
     ) -> Self {
         Self { registry, session_path, session_id, cwd, permission, hooks, subscribers }
     }
+}
+
+/// Stream one assistant round: forward the provider's events to `tx`
+/// through a collector task that also accumulates tool calls, text and
+/// the `Done` record, racing the stream against `cancel`.
+///
+/// Returns `(cancelled, stream_result, calls, done, assistant_text)`.
+///
+/// Split out of `run_turn_inner` so its state lives behind a `Box::pin`
+/// rather than in the turn loop's frame: the `select!` over the stream
+/// plus the spawned collector was the largest single block of
+/// live-across-await state there (see the note at `ToolCallEnv` for why
+/// frame size matters on the worker stack). The semantics are exactly
+/// the inline block's.
+async fn stream_one_round(
+    provider: &dyn Provider,
+    context: &Context,
+    tx: &mpsc::Sender<AgentEvent>,
+    cancel: Option<&tokio_util::sync::CancellationToken>,
+) -> Result<(bool, Result<Usage, String>, Vec<ToolCall>, Option<(FinishReason, Usage)>, String), AgentError> {
+    // Set up a forward channel: provider pushes to `forward_tx`, we
+    // both observe (to drive the loop) and forward to `tx`.
+    let (forward_tx, mut forward_rx) = mpsc::channel::<AgentEvent>(64);
+    let collector_tx = tx.clone();
+    // Diagnostics: request start to the first text, thinking or tool call.
+    let mut diagnostics_content = crate::diagnostics::enabled().then(|| {
+        crate::diagnostics::Span::new(
+            crate::diagnostics::Metric::FirstContent,
+            crate::diagnostics::provider_label(provider.id()),
+        )
+    });
+    let collect_task = tokio::spawn(async move {
+        let mut calls: Vec<ToolCall> = Vec::new();
+        let mut done: Option<(FinishReason, Usage)> = None;
+        let mut assistant_text = String::new();
+        while let Some(ev) = forward_rx.recv().await {
+            if matches!(ev, AgentEvent::TextDelta { .. } | AgentEvent::ThinkingDelta { .. } | AgentEvent::ToolCall { .. }) {
+                if let Some(mut first) = diagnostics_content.take() {
+                    first.finish(true);
+                }
+            }
+            match &ev {
+                AgentEvent::TextDelta { text, .. } => {
+                    assistant_text.push_str(text);
+                }
+                AgentEvent::ToolCall { call, .. } => {
+                    calls.push(call.clone());
+                }
+                AgentEvent::Done {
+                    finish_reason,
+                    usage,
+                } => {
+                    done = Some((*finish_reason, usage.clone()));
+                }
+                _ => {}
+            }
+            let _ = collector_tx.send(ev).await;
+        }
+        (calls, done, assistant_text)
+    });
+
+    // Run one streaming assistant turn. To make Esc interrupt
+    // immediately (PI's app.interrupt), race the HTTP stream against
+    // the cancel token via tokio::select!. If cancel fires first, the
+    // select drops the stream future — that drops `forward_tx` and
+    // closes the reqwest connection, which in turn ends `collect_task`
+    // (it sees forward_rx return None). Without this the .await would
+    // block until the model naturally finished, which is what the user
+    // saw as "Esc waits a while".
+    //
+    // `biased` gives priority to the cancel branch when both are ready
+    // — otherwise tokio picks randomly and Esc can still get outraced
+    // by a single-chunk fast reply.
+    let (cancelled, stream_result) = match cancel {
+        Some(ct) => {
+            tokio::select! {
+                biased;
+                _ = ct.cancelled() => (true, Ok(Usage::default())),
+                r = provider.stream_turn(context, forward_tx) => (false, r),
+            }
+        }
+        None => (false, provider.stream_turn(context, forward_tx).await),
+    };
+
+    // Collect whatever the streaming parser managed to accumulate
+    // before the connection dropped. Because `forward_tx` has been
+    // dropped by now (either the stream completed or its future was
+    // dropped by cancel), the channel is closed and collect_task
+    // returns promptly.
+    let (calls, done, assistant_text) = collect_task
+        .await
+        .map_err(|e| AgentError::Provider(format!("collect task: {e}")))?;
+    Ok((cancelled, stream_result, calls, done, assistant_text))
+}
+
+/// [`run_hooks`] behind a `Box::pin`.
+///
+/// `run_hooks` is a generic-free `async fn`, so each call site inlines
+/// its whole state machine — arguments, the hook loop, the per-hook
+/// `spawn_blocking` join — into the caller's frame. The turn loop has
+/// five such sites, every one of them live across an `.await`, and
+/// they were the largest terms left in `run_turn_inner`'s ~150 KB
+/// prologue. The box moves all five to the heap; the caller holds a
+/// pointer. Same for [`crate::subscriber::EventSubscribers::deliver_with`]
+/// below.
+#[allow(clippy::too_many_arguments)]
+fn run_hooks_boxed<'a>(
+    hooks: &'a [HookConfig],
+    event: HookEvent,
+    tool_name: &'a str,
+    tool_call_id: Option<&'a str>,
+    arguments: Value,
+    cwd: &'a Path,
+    session_id: Option<&'a str>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = (HookOutcome, Option<Value>)> + Send + 'a>> {
+    Box::pin(run_hooks(hooks, event, tool_name, tool_call_id, arguments, cwd, session_id))
+}
+
+/// [`crate::subscriber::EventSubscribers::deliver_with`] behind a `Box::pin`
+/// (see [`run_hooks_boxed`]).
+fn deliver_boxed<'a, F>(
+    subscribers: &'a crate::subscriber::EventSubscribers,
+    event: HookEvent,
+    build_payload: F,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>>
+where
+    F: FnOnce() -> String + Send + 'a,
+{
+    Box::pin(subscribers.deliver_with(event, build_payload))
 }
 
 /// Result of running one tool — what `run_one_tool` returns to the
