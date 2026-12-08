@@ -415,7 +415,7 @@ base_url = "https://api.openai.com/v1"
 # On first interactive run nanopi writes `~/.nanopi/models.json`:
 #
 #   {
-#     "generated_by": "0.18.6",
+#     "generated_by": "0.18.7",
 #     "custom":  [],
 #     "builtin": [ { "id": "...", "vendor": "...", "context_window": 0 } ]
 #   }
