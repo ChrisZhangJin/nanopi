@@ -675,6 +675,13 @@ impl Agent {
         ) else {
             return false;
         };
+        // Timeline: only a pass that really runs gets a `compact` span — the
+        // no-op `maybe_compact` gate and this early return write nothing
+        // (design §1.2).
+        let timeline_compact = crate::agent::worker_timeline::span(
+            crate::agent::worker_timeline::Phase::Compact,
+            crate::agent::worker_timeline::Ids::new().with_turn(timeline_turn()),
+        );
         // Live progress for the UI (`compact_progress`): from here until
         // the pass finishes, the TUI shows the bar and holds new input.
         let _pass = crate::agent::compact_progress::begin(reason, cut, self.context.estimate_chars());
@@ -780,6 +787,7 @@ impl Agent {
             },
         );
         crate::agent::compact_progress::finish(result.chars_after, result.used_llm);
+        timeline_compact.ok();
         true
     }
 
@@ -798,20 +806,7 @@ impl Agent {
         // the tail budget) means no pass ran — say so rather than
         // reporting one.
         //
-        // Timeline: a `compact` span only around a pass that really runs.
-        // `maybe_compact` itself is the no-op gate and writes nothing
-        // (design §1.2).
-        let span = crate::agent::worker_timeline::span(
-            crate::agent::worker_timeline::Phase::Compact,
-            crate::agent::worker_timeline::Ids::new().with_turn(timeline_turn()),
-        );
-        let ran = self.compact_now(Some(tx), "threshold").await;
-        if ran {
-            span.ok();
-        } else {
-            span.end(crate::agent::worker_timeline::Outcome::Cancelled, Default::default());
-        }
-        ran
+        self.compact_now(Some(tx), "threshold").await
     }
 
     /// Run a single user turn to completion. Streams events to `tx` and

@@ -1459,6 +1459,92 @@ mod tests {
         vs.iter().map(Value::to_string).collect()
     }
 
+    /// Design §5.3 / T10: the timeline files hold only the tool enum and the
+    /// `call` ordinal. The readable `$ command` is produced at display time
+    /// from the local transcript, so a secret that only exists in a command
+    /// argument reaches the screen and never the journal.
+    #[test]
+    fn timeline_tab_labels_come_from_the_transcript_and_never_reach_the_files() {
+        use crate::agent::worker_timeline as tl;
+        const SECRET: &str = "sk-TIMELINE-SECRET-9f3a";
+        let dir = crate::ScratchPath::dir("nanopi-timeline-tab-");
+
+        // The transcript is the only place the command (and its secret) lives.
+        let session = dir.join("transcript.jsonl");
+        std::fs::write(
+            &session,
+            [
+                serde_json::json!({"type":"session","version":2}).to_string(),
+                serde_json::json!({
+                    "type":"tool_call","id":"c1","timestamp":"t","tool_name":"bash",
+                    "arguments":{"command":format!("export TOKEN={SECRET} && cargo build --release")}
+                })
+                .to_string(),
+                serde_json::json!({"type":"tool_result","tool_call_id":"c1","timestamp":"t","content":format!("built with {SECRET}"),"is_error":false})
+                    .to_string(),
+            ]
+            .join("\n")
+                + "\n",
+        )
+        .unwrap();
+
+        // One dispatch written the way the hooks write it: a bash tool span
+        // with `call` 1, and no free text anywhere.
+        let writer = tl::TimelineWriter::for_dir(&*dir);
+        let dispatch = writer.begin_run();
+        let ids = tl::Ids::new().with_dispatch(dispatch).with_tool_call(1, 1).with_turn(1);
+        let tool = writer.span(tl::Phase::Tool, ids, Some(tl::ToolKind::Bash));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        tool.end(tl::Outcome::Ok, tl::Fields { out_bytes: Some(4096), ..tl::Fields::default() });
+        writer.end_run(dispatch, tl::Outcome::Ok);
+        assert!(writer.flush(), "journal drained");
+
+        // Display: the label is read from the transcript now.
+        let lines = timeline_lines(&*dir, true, 200);
+        let text: Vec<String> = lines.iter().map(|l| l.text.clone()).collect();
+        let joined = text.join("\n");
+        assert!(
+            joined.contains(&format!("$ export TOKEN={SECRET}")),
+            "the command label is rendered from the transcript: {joined}"
+        );
+        assert!(joined.contains("longest spans"), "{joined}");
+
+        // Privacy: nothing the timeline module writes contains it.
+        for name in [tl::FILE, tl::SUMMARY_FILE, tl::LIVE_FILE] {
+            let path = dir.join(name);
+            if let Ok(body) = std::fs::read_to_string(&path) {
+                assert!(!body.contains(SECRET), "{name} leaked the secret");
+                assert!(!body.contains("cargo"), "{name} carries no command text");
+            }
+        }
+        assert!(dir.join(tl::FILE).exists(), "the journal was written");
+    }
+
+    /// A missing transcript falls back to `bash #14` rather than inventing a
+    /// label, and the summary cache is used when it matches the journal.
+    #[test]
+    fn timeline_tab_without_a_transcript_falls_back_to_the_call_ordinal() {
+        use crate::agent::worker_timeline as tl;
+        let dir = crate::ScratchPath::dir("nanopi-timeline-notranscript-");
+        let writer = tl::TimelineWriter::for_dir(&*dir);
+        let dispatch = writer.begin_run();
+        let ids = tl::Ids::new().with_dispatch(dispatch).with_tool_call(14, 2).with_turn(3);
+        let tool = writer.span(tl::Phase::Tool, ids, Some(tl::ToolKind::Bash));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        tool.end(tl::Outcome::Ok, tl::Fields::default());
+        writer.end_run(dispatch, tl::Outcome::Ok);
+        assert!(writer.flush());
+
+        let joined: String = timeline_lines(&*dir, false, 200)
+            .iter()
+            .map(|l| l.text.clone())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("bash #14"), "{joined}");
+        assert!(joined.contains("call 14"), "{joined}");
+        assert!(joined.contains("reconciled"), "a closed run reports reconciliation: {joined}");
+    }
+
     #[test]
     fn activity_keeps_the_last_entries_and_counts_the_rest() {
         let mut lines = vec![serde_json::json!({"type":"session","version":2}).to_string()];
@@ -2000,10 +2086,13 @@ impl CommandLabels {
     }
 }
 
-/// Milliseconds as `m:ss` / `h:mm:ss`, the form §5.2 uses for buckets.
+/// Milliseconds as `m:ss` / `h:mm:ss`, the form §5.2 uses for buckets; below
+/// a second the milliseconds are shown as they are.
 fn phase_duration(ms: u64) -> String {
     let secs = ms / 1000;
-    if secs < 60 {
+    if ms < 1000 {
+        format!("{ms}ms")
+    } else if secs < 60 {
         format!("{}.{:01}s", secs, (ms % 1000) / 100)
     } else if secs < 3600 {
         format!("{}:{:02}", secs / 60, secs % 60)

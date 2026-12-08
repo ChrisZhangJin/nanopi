@@ -2027,9 +2027,9 @@ impl WorkerClock {
             if let (Some((writer, dispatch)), Some(from), WorkerPhase::Queue) =
                 (&self.timeline, from, phase)
             {
-                let _ = dispatch;
                 writer.complete_span(
                     crate::agent::worker_timeline::Phase::Queue,
+                    crate::agent::worker_timeline::Ids::new().with_dispatch(*dispatch),
                     from,
                     crate::agent::worker_timeline::mono_now(),
                     crate::agent::worker_timeline::Outcome::Ok,
@@ -2093,16 +2093,17 @@ impl Drop for StateGuard<'_> {
                 // `wait_background()` — already poll `report.md`/state
                 // for the terminal outcome instead of relying on this
                 // drop having finished by the time it returns).
+                let dispatch = self.dispatch;
                 if let Ok(handle) = tokio::runtime::Handle::try_current() {
                     handle.spawn_blocking(move || {
-                        finish_worktree_and_record(&dir, &id, &wt, &merge, round.as_ref());
+                        finish_worktree_and_record(&dir, &id, &wt, &merge, round.as_ref(), dispatch);
                     });
                 } else {
                     // No runtime available (e.g. dropped outside any
                     // tokio context, such as a plain unit test) — fall
                     // back to the old synchronous behavior rather than
                     // silently losing the worktree.
-                    finish_worktree_and_record(&dir, &id, &wt, &merge, round.as_ref());
+                    finish_worktree_and_record(&dir, &id, &wt, &merge, round.as_ref(), dispatch);
                 }
             }
             // Fast: a watched (unisolated) lease runs `git` when dropped.
@@ -2125,7 +2126,7 @@ impl Drop for StateGuard<'_> {
 /// via `spawn_blocking` so it never blocks a tokio worker thread.
 fn finish_worktree_and_record(
     dir: &Path, id: &str, wt: &crate::worktree::Worktree, policy: &MergePolicy,
-    round: Option<&super::fast_rounds::Lease>,
+    round: Option<&super::fast_rounds::Lease>, dispatch: crate::agent::worker_timeline::Id,
 ) -> (crate::worktree::WorktreeOutcome, LifecycleTimings) {
     let opts = policy.options();
     let mut verify: Option<Duration> = None;
@@ -2134,6 +2135,7 @@ fn finish_worktree_and_record(
     // span is exact; the rest of this call is the merge bucket (design §1.2
     // `merge` / `verify` around archive publication).
     let timeline = crate::agent::worker_timeline::TimelineWriter::for_dir(dir);
+    let ids = crate::agent::worker_timeline::Ids::new().with_dispatch(dispatch);
     let merge_from = crate::agent::worker_timeline::mono_now();
     let mut verified: Option<(u64, u64)> = None;
     let outcome = crate::worktree::finish_with_verify_observer(wt, id, &opts, |elapsed| {
@@ -2146,6 +2148,7 @@ fn finish_worktree_and_record(
         Some((verify_from, verify_to)) => {
             timeline.complete_span(
                 crate::agent::worker_timeline::Phase::Verify,
+                ids,
                 verify_from,
                 verify_to,
                 crate::agent::worker_timeline::Outcome::Ok,
@@ -2156,6 +2159,7 @@ fn finish_worktree_and_record(
             // which would otherwise hide verification entirely).
             timeline.complete_span(
                 crate::agent::worker_timeline::Phase::Merge,
+                ids,
                 merge_from,
                 verify_from,
                 crate::agent::worker_timeline::Outcome::Ok,
@@ -2163,6 +2167,7 @@ fn finish_worktree_and_record(
             );
             timeline.complete_span(
                 crate::agent::worker_timeline::Phase::Merge,
+                ids,
                 verify_to,
                 merge_to,
                 crate::agent::worker_timeline::Outcome::Ok,
@@ -2171,6 +2176,7 @@ fn finish_worktree_and_record(
         }
         None => timeline.complete_span(
             crate::agent::worker_timeline::Phase::Merge,
+            ids,
             merge_from,
             merge_to,
             crate::agent::worker_timeline::Outcome::Ok,
@@ -3466,6 +3472,7 @@ pub(crate) async fn run_body(reg: &AgentRegistry, prepared: PreparedRun) -> Tool
             grant.bind(pid);
             startup_writer.complete_span(
                 crate::agent::worker_timeline::Phase::Startup,
+                crate::agent::worker_timeline::Ids::new().with_dispatch(dispatch),
                 startup_from,
                 crate::agent::worker_timeline::mono_now(),
                 crate::agent::worker_timeline::Outcome::Ok,
@@ -3676,7 +3683,7 @@ pub(crate) async fn run_body(reg: &AgentRegistry, prepared: PreparedRun) -> Tool
         let merge = policy.merge.clone();
         let round = sg.round.take();
         if let Ok(((outcome, worktree_timings), round)) = tokio::task::spawn_blocking(move || {
-            (finish_worktree_and_record(&dir2, &id2, &wt, &merge, round.as_ref()), round)
+            (finish_worktree_and_record(&dir2, &id2, &wt, &merge, round.as_ref(), dispatch), round)
         }).await {
             sg.round = round;
             worktree_outcome = Some(outcome);
@@ -6274,6 +6281,51 @@ pool = ['alpha/gpt-5.4', 'alpha/gpt-5.4-mini', 'beta/org/third', 'gamma/locked']
             assert!(out.is_error && !out.content.contains("auto-continue"), "{kind}: {}", out.content);
             assert_eq!(std::fs::read_to_string(cwd.path().join("attempts")).unwrap().lines().count(), 1, "{kind}");
         }
+    }
+
+    /// Design §1.2 / §5: a real dispatch through `run_body` writes the
+    /// supervisor's lifecycle into the child's archive directory, hands the
+    /// child its identity, and the result reconciles.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn supervisor_lifecycle_is_written_to_the_child_timeline() {
+        use crate::agent::worker_timeline as tl;
+        // The child prints the identity it was handed, so the hand-off is
+        // observable without the real binary.
+        let script = format!(r#"
+            printf '%s\n%s\n' "$NANOPI_TIMELINE_PROC" "$NANOPI_TIMELINE_DISPATCH" > "$(dirname "$6")/identity"
+            echo '{OK_ENV}'"#);
+        let (cwd, l) = guarded_launcher(&script);
+        let out = run_single(&l, &agent_fixture(), "fixed brief body", cwd.path(), None, None, None).await;
+        assert!(!out.is_error, "{}", out.content);
+        let dir = PathBuf::from(out.metadata.as_ref().unwrap()["agent_dir"].as_str().unwrap());
+
+        // The child received the identity the supervisor recorded.
+        let identity = std::fs::read_to_string(dir.join("identity")).expect("child wrote identity");
+        let mut lines = identity.lines();
+        let proc_id = tl::Id::from_hex(lines.next().unwrap_or_default()).expect("proc id passed");
+        let dispatch = tl::Id::from_hex(lines.next().unwrap_or_default()).expect("dispatch passed");
+
+        let journal = tl::read_lines(&dir);
+        let has = |k: tl::Kind| journal.iter().any(|l| l.k == k);
+        assert!(has(tl::Kind::RunStart), "run_start written");
+        assert!(has(tl::Kind::ProcStart), "proc_start written");
+        assert!(has(tl::Kind::ProcExit), "proc_exit written");
+        assert!(has(tl::Kind::RunEnd), "run_end written");
+        assert!(
+            journal.iter().any(|l| l.k == tl::Kind::ProcStart && l.target_proc == Some(proc_id) && l.dispatch == Some(dispatch)),
+            "proc_start names the child the supervisor handed over"
+        );
+        assert!(
+            journal.iter().any(|l| l.k == tl::Kind::RunEnd && l.dispatch == Some(dispatch)),
+            "run_end closes the same dispatch"
+        );
+        // Supervisor phases are recorded, and the whole dispatch reconciles.
+        assert!(journal.iter().any(|l| l.ph == Some(tl::Phase::Queue)), "queue wait recorded");
+        let summary = tl::summary(&dir).expect("summary");
+        assert_eq!(summary.data_quality, tl::DataQuality::Complete, "{summary:?}");
+        assert!(summary.reconciled(), "{summary:?}");
+        assert!(summary.wall.queue_ms > 0 || summary.wall.local_ms > 0, "{summary:?}");
     }
 
     #[cfg(unix)]

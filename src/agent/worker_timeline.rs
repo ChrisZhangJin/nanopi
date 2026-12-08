@@ -1049,9 +1049,18 @@ impl TimelineWriter {
     /// block: supervisor merge and pre-merge verify run inside one blocking
     /// call that reports each duration only when it is over. Added as a
     /// minimal extension — [`TimelineWriter::complete`] always ends "now".
-    pub fn complete_span(&self, phase: Phase, from_mono: u64, to_mono: u64, outcome: Outcome, fields: Fields) {
+    pub fn complete_span(
+        &self,
+        phase: Phase,
+        ids: Ids,
+        from_mono: u64,
+        to_mono: u64,
+        outcome: Outcome,
+        fields: Fields,
+    ) {
         let Some(inner) = &self.inner else { return };
         let mut line = inner.line(Kind::End);
+        ids.apply(&mut line);
         line.mono = to_mono.max(from_mono);
         line.ph = Some(phase);
         line.from_mono = Some(from_mono);
@@ -3610,6 +3619,19 @@ mod tests {
         Id(bytes)
     }
 
+    /// Wait (bounded) until the writer thread wrote everything it accepted.
+    /// A single `flush` has a one-second ack budget, which a loaded test
+    /// machine can miss even though the lines are written a moment later.
+    fn drain_bounded(writer: &TimelineWriter) -> bool {
+        for _ in 0..50 {
+            if writer.flush() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        false
+    }
+
     /// Wait until the writer thread has written everything it accepted.
     fn drain(writer: &TimelineWriter) {
         for _ in 0..500 {
@@ -4429,6 +4451,177 @@ mod tests {
         assert_eq!(request.try_, 1);
         let scoped = request.with(Ids::new().with_turn(3));
         assert_eq!((scoped.req, scoped.try_, scoped.turn), (Some(9), Some(1), Some(3)));
+    }
+
+    // ---- end-to-end through the hook API (child process + supervisor) ----
+
+    /// Set in the re-executed child only, so one `#[test]` can play both the
+    /// worker (hooks through `global()`, which adopts `PROC_ENV` /
+    /// `DISPATCH_ENV`) and the supervisor (`for_dir`).
+    const CHILD_SIDE: &str = "NANOPI_TIMELINE_TEST_CHILD";
+
+    /// A synthetic worker turn written exactly as the hook points write it:
+    /// `boot` → `turn` → one request with a failed try, a retry wait and a
+    /// successful retry → one `bash` tool (with an `exec` child and output
+    /// progress) → one `read` tool that fails.
+    fn hook_sequence() {
+        let millis = |n: u64| std::thread::sleep(Duration::from_millis(n));
+        boot();
+        let turn = next_turn();
+        let turn_ids = Ids::new().with_turn(turn);
+        let turn_span = span(Phase::Turn, turn_ids);
+
+        // ── provider: one request, two tries ─────────────────────────
+        let mut request = RequestIds::next();
+        let request_span = span(Phase::Request, request.with(turn_ids));
+        // try 0: headers arrived, but the response was a 429.
+        let failed_headers = span(Phase::Headers, request.with(turn_ids));
+        millis(5);
+        failed_headers.end(Outcome::Ok, Fields { status: Some(429), ..Fields::default() });
+        // The retry wait carries the failing try's diagnostic (exactly what
+        // `provider::timeline::retry_wait` writes).
+        let wait = span(Phase::RetryWait, request.with(turn_ids));
+        millis(10);
+        wait.end(
+            Outcome::Ok,
+            Fields { wait_ms: Some(10), status: Some(429), ..Fields::default() },
+        );
+        request.retry();
+        // try 1: headers, body with progress, and the request recovered.
+        let headers = span(Phase::Headers, request.with(turn_ids));
+        millis(5);
+        headers.end(Outcome::Ok, Fields { status: Some(200), ..Fields::default() });
+        let body = span(Phase::Body, request.with(turn_ids));
+        millis(15);
+        progress(&body, Fields { bytes: Some(48 * 1024), ..Fields::default() });
+        body.end(Outcome::Ok, Fields { bytes: Some(48 * 1024), ..Fields::default() });
+        recovered(request.req, request.try_);
+        request_span.ok();
+
+        // ── agent loop: one batch, two tools ─────────────────────────
+        let batch = next_batch();
+        let bash_ids = Ids::new().with_turn(turn).with_tool_call(next_call(), batch);
+        let bash = span_tool(Phase::Tool, bash_ids, ToolKind::Bash);
+        let exec = span_tool(Phase::Exec, bash_ids, ToolKind::Bash);
+        millis(20);
+        progress(&bash, Fields { out_bytes: Some(1024), ..Fields::default() });
+        exec.ok();
+        bash.end(Outcome::Ok, Fields { out_bytes: Some(1024), ..Fields::default() });
+
+        let read_ids = Ids::new().with_turn(turn).with_tool_call(next_call(), batch);
+        let read = span_tool(Phase::Tool, read_ids, ToolKind::Read);
+        millis(5);
+        read.failed(Fields::default());
+        millis(5);
+        turn_span.ok();
+        assert!(drain_bounded(&TimelineWriter::global()), "child writer drained");
+    }
+
+    /// Two processes, one journal: the supervisor's `run_start` / `queue` /
+    /// `startup` / `proc_start` / `proc_exit` / `run_end` around a child that
+    /// writes through the hook API. The reducer must reconcile the result.
+    #[test]
+    fn hooks_provider_and_tool_sequence_aggregates_and_reconciles() {
+        if std::env::var_os(CHILD_SIDE).is_some() {
+            hook_sequence();
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let supervisor = TimelineWriter::for_dir(dir.path());
+        let dispatch = supervisor.begin_run();
+
+        // Queue: the permit wait before the child exists.
+        let queue_from = mono_now();
+        std::thread::sleep(Duration::from_millis(5));
+        let ids = Ids::new().with_dispatch(dispatch);
+        supervisor.complete_span(Phase::Queue, ids, queue_from, mono_now(), Outcome::Ok, Fields::default());
+
+        let child = Id::random();
+        // The supervisor writes the process boundary before spawning, exactly
+        // as `run_body` does.
+        supervisor.proc_start(dispatch, child, 1, 0);
+        let startup_from = mono_now();
+        let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args(["--exact", "agent::worker_timeline::tests::hooks_provider_and_tool_sequence_aggregates_and_reconciles", "--nocapture"])
+            .env(DIR_ENV, dir.path())
+            .env(CHILD_SIDE, "1")
+            .env(PROC_ENV, child.to_hex())
+            .env(DISPATCH_ENV, dispatch.to_hex())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .expect("child runs");
+        assert!(
+            status.status.success(),
+            "child failed: {}",
+            String::from_utf8_lossy(&status.stderr)
+        );
+        // The child adopted the identity the supervisor handed over, so the
+        // `proc_start`/`proc_exit` pair is the child's own key.
+        supervisor.complete_span(Phase::Startup, ids, startup_from, mono_now(), Outcome::Ok, Fields::default());
+        let merge_from = mono_now();
+        std::thread::sleep(Duration::from_millis(5));
+        supervisor.complete_span(Phase::Merge, ids, merge_from, mono_now(), Outcome::Ok, Fields::default());
+        supervisor.proc_exit(dispatch, child, Outcome::Ok, Some(0));
+        supervisor.end_run(dispatch, Outcome::Ok);
+        assert!(drain_bounded(&supervisor), "supervisor writer drained");
+
+        let lines = read_lines(dir.path());
+        let summary = aggregate(&lines);
+
+        // Reconciled: every millisecond of the dispatch is a bucket or unknown.
+        assert!(summary.reconciled(), "{summary:?}");
+        assert_eq!(summary.wall.total_ms() + summary.unknown_ms, summary.elapsed_ms);
+        assert_eq!(summary.elapsed_ms, summary.coverage_ms);
+        assert_eq!(summary.data_quality, DataQuality::Complete, "{summary:?}");
+        assert_eq!(summary.counts.dropped, 0);
+
+        // Both sides of one execution landed in the same dispatch.
+        assert_eq!(summary.dispatch, Some(dispatch));
+        assert_eq!(summary.counts.procs, 1, "one child process");
+        assert!(lines.iter().any(|l| l.proc == child && l.k == Kind::Boot), "child adopted PROC_ENV");
+        let strays: Vec<&TimelineLine> = lines
+            .iter()
+            .filter(|l| l.k != Kind::RunStart && l.k != Kind::RunEnd && l.dispatch != Some(dispatch))
+            .collect();
+        assert!(strays.is_empty(), "every line belongs to the dispatch: {strays:#?}");
+
+        // The provider sequence is split exactly as the design's buckets are.
+        assert!(summary.wall.headers_ms > 0, "{summary:?}");
+        assert!(summary.wall.body_ms > 0, "{summary:?}");
+        assert!(summary.wall.retry_wait_ms >= 10, "{summary:?}");
+        assert_eq!(summary.counts.requests, 1);
+        assert_eq!(summary.counts.retries, 1);
+        assert_eq!(summary.failed_tries.len(), 1);
+        assert_eq!(summary.failed_tries[0].status, Some(429));
+        assert!(summary.failed_tries[0].wait_ms >= 10);
+
+        // ... and the tools.
+        assert_eq!(summary.counts.tools, 2);
+        assert_eq!(summary.counts.turns, 1);
+        assert!(summary.wall.tool_ms >= 25, "{summary:?}");
+        assert!(summary.tools.cumulative_ms >= summary.wall.tool_ms);
+        assert_eq!(summary.tools.groups.len(), 2);
+        assert!(summary.tools.groups.iter().any(|g| g.tool == ToolKind::Bash && g.spans == 1));
+        assert!(summary.tools.groups.iter().any(|g| g.tool == ToolKind::Read));
+        assert_eq!(summary.tools.batches.len(), 1, "one batch number for the batch");
+        let bash = summary
+            .top
+            .iter()
+            .find(|t| t.tool == Some(ToolKind::Bash))
+            .expect("the bash tool is among the longest spans");
+        assert_eq!(bash.call, Some(1));
+        assert_eq!(bash.batch, Some(1));
+        assert_eq!(bash.out_bytes, Some(1024));
+
+        // Supervisor stages are accounted, not unknown.
+        assert!(summary.wall.queue_ms > 0, "{summary:?}");
+        assert!(summary.wall.merge_ms > 0, "{summary:?}");
+
+        // The summary cache round-trips and matches the recomputation.
+        let cached = crate::agent::worker_timeline::summary(dir.path()).expect("summary written");
+        assert_eq!(cached.elapsed_ms, summary.elapsed_ms);
+        assert_eq!(cached.wall, summary.wall);
     }
 
     #[test]
