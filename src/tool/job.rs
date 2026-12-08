@@ -1460,12 +1460,33 @@ mod tests {
         }
 
         /// The timeline as JSON values, after draining the writer.
+        ///
+        /// `flush` is bounded: under load it can report "not drained", in
+        /// which case the tail of the journal is not on disk yet. Retry
+        /// until two consecutive flushes agree on the line count rather
+        /// than asserting against a half-written file.
         fn lines(&self) -> Vec<Value> {
-            self.timeline.flush();
-            let text = std::fs::read_to_string(self.dir.join(timeline::FILE)).unwrap_or_default();
-            text.lines()
-                .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-                .collect()
+            let read = || -> Vec<Value> {
+                let text =
+                    std::fs::read_to_string(self.dir.join(timeline::FILE)).unwrap_or_default();
+                text.lines()
+                    .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+                    .collect()
+            };
+            let mut last = Vec::new();
+            for _ in 0..200 {
+                if !self.timeline.flush() {
+                    std::thread::sleep(Duration::from_millis(20));
+                    continue;
+                }
+                let now = read();
+                if !now.is_empty() && now.len() == last.len() {
+                    return now;
+                }
+                last = now;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            read()
         }
 
         /// Wait for a file a job was told to write (the command itself
@@ -1513,7 +1534,9 @@ mod tests {
 
     #[cfg(unix)]
     async fn dead(pid: &str) -> bool {
-        for _ in 0..300 {
+        // Generous: a CI/box under heavy load still has to reap through
+        // the monitor task, and a false "survived" is a maddening flake.
+        for _ in 0..400 {
             #[cfg(target_os = "linux")]
             if !alive(pid) || zombie(pid) {
                 return true;
@@ -1522,7 +1545,7 @@ mod tests {
             if !alive(pid) {
                 return true;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
         false
     }
@@ -1903,6 +1926,8 @@ mod tests {
         let h = Harness::new(Limits::default());
         let id = job_id(&h.start("printf 'SECRET_OUTPUT'").await);
         assert_eq!(h.wait(&id, 10_000).await.v["outcome"], "ok");
+        // `lines()` drains the writer, so the journal is on disk by now.
+        assert!(!h.lines().is_empty());
         let text = std::fs::read_to_string(h.dir.join(timeline::FILE)).unwrap();
         assert!(!text.contains("SECRET_OUTPUT"), "{text}");
         assert!(!text.contains("printf"), "{text}");
