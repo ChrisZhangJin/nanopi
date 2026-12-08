@@ -1119,7 +1119,7 @@ impl Tool for JobStartTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "job_start".into(),
-            description: "Start a shell command in the background and return its job id at once. Use job_output to read output incrementally and job_wait to wait for it; never poll with `sleep` and `tail`. Success is decided only by the exit code. At most 4 jobs run per agent (16 per session); a job is never queued.".into(),
+            description: "Start a shell command in the background; returns its job id at once. Read it with job_output, wait with job_wait — never poll with `sleep` and `tail`. Success is only the exit code. At most 4 per agent, 16 per session; never queued.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -1177,7 +1177,7 @@ impl Tool for JobOutputTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "job_output".into(),
-            description: "Read a job's output from a byte cursor (read-only). Returns the bytes after `cursor`, `next_cursor`, and whether output was lost or the job finished; pass `next_cursor` back in to follow a running job. Reads at most 30 KB per call and never splits a character.".into(),
+            description: "Read a job's output from a byte cursor (read-only): bytes after `cursor`, `next_cursor`, lost/finished flags. Pass `next_cursor` back to follow a running job. At most 30 KB per call, never splitting a character.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -1232,7 +1232,7 @@ impl Tool for JobWaitTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "job_wait".into(),
-            description: "Wait for a job to finish, up to max_wait_ms, then return its state, exit code, outcome and output size (read the output with job_output). Prefer this over `sleep` loops: a timeout of the wait does not stop the job, it returns its current state.".into(),
+            description: "Wait for a job to finish (bounded by max_wait_ms), then return its state, exit code, outcome and output size; read the output with job_output. If the wait itself times out the job keeps running and its current state is returned — this replaces `sleep` loops.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -1283,7 +1283,7 @@ impl Tool for JobCancelTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "job_cancel".into(),
-            description: "Stop a job: SIGTERM to its process group, a 3 s grace, then SIGKILL. Children in the group die with it; a descendant that left the group (`setsid`, double-fork) is not reached. Returns the job's state afterwards.".into(),
+            description: "Stop a job: SIGTERM to its process group, 3 s grace, then SIGKILL. Children in the group die with it; a `setsid`/double-fork descendant is not reached. Returns the state afterwards.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
