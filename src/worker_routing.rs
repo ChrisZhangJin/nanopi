@@ -331,7 +331,7 @@ impl WorkerRouting {
         match self.preference {
             Some(WorkPreference::Fast) => {
                 stats = self.latency();
-                let latency = |m: &WorkerModel| stats.get(&m.id).and_then(|s| s.mean_complete_us()).unwrap_or(f64::INFINITY);
+                let latency = |m: &WorkerModel| stats.get(&m.id).and_then(|s| s.mean_complete_ms()).unwrap_or(f64::INFINITY);
                 candidates.sort_by(|a, b| latency(a).total_cmp(&latency(b)).then_with(|| a.id.cmp(&b.id)));
             }
             Some(WorkPreference::HighQuality) => {
@@ -564,6 +564,31 @@ verifier = 'beta/claude-sonnet-4-5'
         // Pins still win under Auto.
         let (e, route) = r.resolve(&ep, "verifier", None, None, None, key).unwrap();
         assert_eq!((e.model.as_str(), route.source.as_deref()), ("claude-sonnet-4-5", Some("override")));
+    }
+
+    /// Fast mode ranks by measured mean completion time: ordering is by
+    /// milliseconds, unmeasured models last, ties by id. The file mixes a
+    /// legacy `_us` entry with a new `_ms` entry — both read as ms.
+    #[test]
+    fn fast_ranking_orders_by_millisecond_samples() {
+        let (home, store, mut cfg, ep) = fixture();
+        cfg.orchestrator.as_mut().unwrap().preference = Some(WorkPreference::Fast);
+        std::fs::write(
+            home.path().join("model-latency.json"),
+            r#"{
+                "beta/org/custom": {"complete_count": 4, "complete_total_us": 800000},
+                "alpha/gpt-5.4": {"complete_count": 2, "complete_total_ms": 600}
+            }"#,
+        )
+        .unwrap();
+        let r = WorkerRouting::new(home.path(), store, &cfg, &ep).unwrap();
+        let (ranked, stats) = r.rank_with_latency(None);
+        assert_eq!(
+            ranked.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            ["beta/org/custom", "alpha/gpt-5.4", "beta/claude-sonnet-4-5"]
+        );
+        assert_eq!(stats["beta/org/custom"].mean_complete_ms(), Some(200.));
+        assert_eq!(stats["alpha/gpt-5.4"].mean_complete_ms(), Some(300.));
     }
 
     #[test]

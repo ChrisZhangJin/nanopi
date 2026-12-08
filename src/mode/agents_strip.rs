@@ -3064,6 +3064,43 @@ mod provider_state_tests {
         assert_eq!(ProviderState::from_events(&recovered, 7_500), None);
     }
 
+    /// B1 regression at the writer's exact event sequence: a worker that
+    /// keeps failing across all 3 auto-continues (MAX_AUTO_CONTINUES, i.e.
+    /// 3 same-route restarts) is still failing evidence after the last
+    /// restart — never shown healthy. (The writer emits Resume on each
+    /// same-route restart and clears `resuming` per spawned child, so no
+    /// AttemptStart can appear mid-streak; a fresh route clears, as
+    /// `fresh_route_clears_the_streak` shows.)
+    #[test]
+    fn three_auto_continues_across_restarts_still_warn() {
+        let fail = |at: u64| e(at, Kind::RetryWait, Some("no response headers after 60s"), None, Some(30));
+        let fail429 = |at: u64, n: u32| e(at, Kind::ProviderFailure, Some("rate limited"), Some(n), None);
+        let cont = |at: u64, n: u32| e(at, Kind::AutoContinue, None, Some(n), Some(15));
+        let resume = |at: u64| Event { diag: Default::default(), at, kind: Kind::Resume, category: None, count: None, wait_secs: None, attempt: Some(1) };
+        let mut ev = vec![e(1_000, Kind::AttemptStart, None, None, None)];
+        // Three failing rounds, each ending in an auto-continue and a
+        // same-route restart of the same process transcript.
+        for round in 0..3u32 {
+            let t = 2_000 + round * 1_000;
+            if round % 2 == 0 {
+                ev.push(fail429(t.into(), round + 1));
+            } else {
+                ev.push(fail(t.into()));
+            }
+            ev.push(cont((t + 1).into(), round + 1));
+            ev.push(resume((t + 2).into()));
+        }
+        let s = ProviderState::from_events(&ev, 5_500).expect("3 continuations in, still failing");
+        assert_eq!(s.failures, 3, "every failure across restarts counted: {:?}", s);
+        assert_eq!(s.continuations, 3);
+        assert_eq!(s.category, "rate limited", "last failure's category wins");
+        let w = crate::agent_watch::deterministic_warning(&crate::agent_watch::AgentStatus {
+            id: "a1".into(), label: None, state: "running".into(), elapsed_secs: 5,
+            quiet_secs: Some(3), last: None, provider: Some(s),
+        }).unwrap();
+        assert!(w.contains("3 provider failures") && w.contains("3 automatic continuations"), "{w}");
+    }
+
     /// A fresh route (AttemptStart) starts a new attempt with no stale streak.
     #[test]
     fn fresh_route_clears_the_streak() {

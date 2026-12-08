@@ -118,6 +118,16 @@ pub struct AgentStatus {
 /// tick never does file I/O for every agent.
 pub const WARNING_SCAN_INTERVAL: Duration = Duration::from_secs(1);
 
+/// Whether this UI tick may run the warning scan (`poll_agent_watch`'s gate,
+/// kept here so tests drive the real cadence the UI uses). Only live agents
+/// make the scan worth anything, and a tick runs it at most once per
+/// [`WARNING_SCAN_INTERVAL`]: a failure recorded just before a due tick is
+/// picked up by that tick's snapshot, so the worst-case warning latency is
+/// one interval (1 s), inside the 2 s determinism budget.
+pub fn warning_scan_due(last_scan: Option<Instant>, now: Instant, live: usize) -> bool {
+    live > 0 && last_scan.is_none_or(|t| now >= t + WARNING_SCAN_INTERVAL)
+}
+
 /// Consecutive provider failures that make a worker "repeatedly failing".
 pub const REPEATED_FAILURES: u32 = 2;
 /// A continuation count at or above this, while the worker still is not
@@ -443,6 +453,33 @@ mod tests {
         }
     }
 
+    /// S1, end to end through the watch path: two failures warn while fresh;
+    /// once the streak is older than STALE_STREAK_MS with no later event, the
+    /// derived state is gone and no "provider failures" warning remains.
+    /// A success (Recovered) also clears it. Explicit timestamps, no sleeping.
+    #[test]
+    fn s1_old_failure_streak_decays_and_success_clears_it() {
+        use crate::agent::worker_events::{Event, Kind};
+        use crate::mode::agents_strip::{ProviderState, STALE_STREAK_MS};
+        let ev = |at: u64, kind: Kind, category: Option<&str>| Event {
+            diag: Default::default(), at, kind, category: category.map(str::to_string), count: None, wait_secs: None, attempt: Some(1),
+        };
+        let streak = [
+            ev(1_000, Kind::AttemptStart, None),
+            ev(2_000, Kind::ProviderFailure, Some("rate limited")),
+            ev(3_000, Kind::ProviderFailure, Some("rate limited")),
+        ];
+        let warn_at = |events: &[Event], now: u64| {
+            deterministic_warning(&status(ProviderState::from_events(events, now)))
+        };
+        assert!(warn_at(&streak, 4_000).is_some_and(|w| w.starts_with("2 provider failures")), "fresh repeated failures warn");
+        assert_eq!(warn_at(&streak, 3_000 + STALE_STREAK_MS + 1), None, "an old streak must decay, not warn forever");
+
+        let mut recovered = streak.to_vec();
+        recovered.push(ev(4_000, Kind::Recovered, None));
+        assert_eq!(warn_at(&recovered, 4_500), None, "a success clears the streak");
+    }
+
     /// Deterministic warning without any LLM: repeated failures warn,
     /// a single failure does not, and a running process with no failure
     /// evidence is never reported as provider-healthy or failed.
@@ -533,6 +570,41 @@ mod tests {
         let second = [("a".to_string(), "m1".to_string())];
         assert_eq!(pick_reviewer(&pool, &second, &none_blocked), Some(&cand("b", "m2")));
         assert_eq!(pick_reviewer(&pool, &[], &none_blocked), Some(&cand("a", "m1")));
+    }
+
+    /// A failure recorded at time `f` is surfaced by the first scan after
+    /// `f`: with a scan due at every 120 ms UI tick, the warning shows
+    /// within one interval (~1 s), never 2 s or more, and a repeat tick
+    /// with the same warning text queues nothing new (dedupe is the
+    /// caller's `{id}:{warning}` set).
+    #[test]
+    fn warning_scan_is_throttled_and_failure_latency_stays_under_2s() {
+        let tick = Duration::from_millis(120);
+        let t0 = Instant::now();
+        // First tick with live agents: due at once.
+        assert!(warning_scan_due(None, t0, 1));
+        // 120 ms later: inside the 1 s window, no file I/O on this tick.
+        assert!(!warning_scan_due(Some(t0), t0 + tick, 1));
+        assert!(!warning_scan_due(Some(t0), t0 + Duration::from_millis(990), 1));
+        // At exactly the interval the scan runs again.
+        assert!(warning_scan_due(Some(t0), t0 + WARNING_SCAN_INTERVAL, 1));
+        // No live agents: never due, whatever the clock says.
+        assert!(!warning_scan_due(None, t0 + WARNING_SCAN_INTERVAL * 10, 0));
+        assert!(!warning_scan_due(Some(t0), t0 + WARNING_SCAN_INTERVAL * 10, 0));
+        // Worst case: a failure lands just after a scan. The next due scan is
+        // a full interval later, so the warning appears within ~1 s + one
+        // tick, i.e. under 2 s, and it announces exactly once.
+        let failure_lands = t0 + Duration::from_millis(1);
+        let next_scan = t0 + WARNING_SCAN_INTERVAL;
+        let mut warned = std::collections::HashSet::<String>::new();
+        let s = status(Some(pstate(2, 0, None)));
+        let announce = |st: &AgentStatus, warned: &mut std::collections::HashSet<String>| -> bool {
+            deterministic_warning(st).is_some_and(|w| warned.insert(format!("{}:{w}", st.id)))
+        };
+        assert!(announce(&s, &mut warned), "surfaced at the first scan after the failure");
+        let ticks_between = next_scan.saturating_duration_since(failure_lands).as_millis() + u128::from(tick.as_millis());
+        assert!(ticks_between < 2000, "{ticks_between} ms > 2 s budget");
+        assert!(!announce(&s, &mut warned), "same state is not re-announced on later scans");
     }
 
     /// UI responsiveness: while a check is in flight the tick returns at

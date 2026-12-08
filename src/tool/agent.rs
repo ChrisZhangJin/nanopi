@@ -5314,6 +5314,32 @@ mod tests {
         assert!((1..=30).contains(&secs), "{secs}");
     }
 
+    /// B3: every `describe()` shape the health cache emits (account and model
+    /// scope, with and without a recorded failure) must still yield the
+    /// `(retry in Ns)` hint the worker waits on. Real cache output, not a
+    /// hand-written string, and no sleeping.
+    #[test]
+    fn b3_every_health_describe_shape_round_trips_through_retry_in_secs() {
+        use crate::provider::{health, Diagnostic, ErrorKind};
+        let home = tempfile::tempdir().unwrap();
+        let h = home.path();
+        let at = health::now();
+        health::observe(h, "alpha", "gpt-5.4", at, Some(ErrorKind::RateLimit)).unwrap();
+        health::observe_detail(h, "alpha", "org/m2", at, Some(ErrorKind::Server),
+            Diagnostic::from_error("HTTP 503: upstream (edge) down")).unwrap();
+        health::observe_detail(h, "beta", "x/y", at, Some(ErrorKind::Billing),
+            Diagnostic::from_error("HTTP 402 payment")).unwrap();
+        let snap = health::snapshot(h);
+        for (acct, model) in [("alpha", "gpt-5.4"), ("alpha", "org/m2"), ("beta", "x/y")] {
+            let block = snap.block(acct, model).unwrap_or_else(|| panic!("no block for {acct}/{model}"));
+            assert!(block.ends_with("s)") && block.contains("(retry in "), "{block}");
+            let secs = retry_in_secs(&block).unwrap_or_else(|| panic!("unparseable: {block}"));
+            assert!((1..=3600).contains(&secs), "{block}");
+            let bare = health::without_recorded_failure(&block);
+            assert_eq!(retry_in_secs(&bare), Some(secs), "{block}");
+        }
+    }
+
     #[test]
     fn build_child_env_sets_ids_and_key() {
         let e = build_child_env(Some(&endpoint_fixture("M")), "a7");

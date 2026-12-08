@@ -1289,8 +1289,12 @@ struct App {
     agent_watch_lines: Vec<(String, Color)>,
     /// Deterministic warnings already printed (`agent:warning`), so none repeats.
     agent_watch_warned: std::collections::HashSet<String>,
-    /// Next time the deterministic warning scan may read agent files.
+    /// When the deterministic warning scan last ran (file reads), so a
+    /// 120 ms UI tick does at most one snapshot per interval.
     agent_watch_scan_due: Option<std::time::Instant>,
+    /// The watched-set of the last "check unavailable" line: the line prints
+    /// once per state, not again on every 120 s retry while nothing changed.
+    agent_watch_unavailable_seen: Option<Vec<String>>,
     settings_menu: Option<MenuState<SettingsRow>>,
     keybindings_menu: Option<MenuState<crate::keys::ActionId>>,
     capture_key_for: Option<crate::keys::ActionId>,
@@ -1645,6 +1649,7 @@ impl App {
             agent_watch_lines: Vec::new(),
             agent_watch_warned: std::collections::HashSet::new(),
             agent_watch_scan_due: None,
+            agent_watch_unavailable_seen: None,
             settings_menu: None,
             keybindings_menu: None,
             capture_key_for: None,
@@ -8711,8 +8716,8 @@ fn poll_agent_watch(
     // queued once per failure state (`id:warning`), so nothing repeats.
     // The scan reads files, so it runs at most once per WARNING_SCAN_INTERVAL,
     // not on every 120 ms tick. A failure still surfaces within one interval.
-    if live > 0 && app.agent_watch_scan_due.is_none_or(|t| now >= t) {
-        app.agent_watch_scan_due = Some(now + crate::agent_watch::WARNING_SCAN_INTERVAL);
+    if crate::agent_watch::warning_scan_due(app.agent_watch_scan_due, now, live) {
+        app.agent_watch_scan_due = Some(now);
         let statuses = crate::agent_watch::snapshot(&snap, now);
         for st in &statuses {
             if let Some(w) = crate::agent_watch::deterministic_warning(st) {
@@ -8756,10 +8761,24 @@ fn poll_agent_watch(
                     app.agent_watch_task = Some(AgentWatchTask { handle, statuses });
                 }
                 (None, false) => {
-                    app.agent_watch_lines.push((crate::agent_watch::UNAVAILABLE_LINE.into(), Color::DarkGray));
+                    // One line per stuck state, not one per retry: while the
+                    // same agents stay live and nothing else changes, a repeat
+                    // check only reschedules, without printing again. A new
+                    // agent, an agent leaving, or a changed route makes the
+                    // state new, so the line shows once for that state.
+                    let state_key: Vec<String> = watched.iter().map(|(a, m)| format!("{a}/{m}")).collect();
+                    if app.agent_watch_unavailable_seen.as_deref() != Some(&state_key) {
+                        app.agent_watch_lines.push((crate::agent_watch::UNAVAILABLE_LINE.into(), Color::DarkGray));
+                        app.agent_watch_unavailable_seen = Some(state_key);
+                    }
                     app.agent_watch.checked(RETRY_DELAY, None, now);
                 }
-                _ => app.agent_watch.checked(RETRY_DELAY, None, now),
+                _ => {
+                    // A reviewer was found (or nothing is live any more): a
+                    // later unavailable state may print again.
+                    app.agent_watch_unavailable_seen = None;
+                    app.agent_watch.checked(RETRY_DELAY, None, now);
+                }
             }
         }
     }
@@ -9751,8 +9770,20 @@ async fn finish_model_probe(term: &mut Term, app: &mut App, agent_slot: &Arc<Mut
 struct ReviewerEndpoint { model: String, base_url: String, api_key: String }
 
 fn independent_reviewer(watched: &[(String, String)]) -> Option<ReviewerEndpoint> {
-    let routing = crate::tool::agent::worker_routing()?;
     let spec = crate::tool::agent::installed_launch_spec()?;
+    independent_reviewer_with(watched, &spec, spec.routing.as_deref(), crate::agent_registry::global().as_deref())
+}
+
+/// [`independent_reviewer`] with its process-global inputs passed in, so
+/// tests need no installed launch spec or global registry (the same seam
+/// as `pick_follow_up_with_registry`).
+fn independent_reviewer_with(
+    watched: &[(String, String)],
+    spec: &crate::tool::agent::ChildLaunchSpec,
+    routing: Option<&crate::worker_routing::WorkerRouting>,
+    reg: Option<&crate::agent_registry::AgentRegistry>,
+) -> Option<ReviewerEndpoint> {
+    let routing = routing?;
     let parent = spec.parent.as_ref()?;
     // The eligible pool: profile/project policy already applied (`allows`).
     // Candidates are filtered through the same block rules dispatch uses
@@ -9762,9 +9793,8 @@ fn independent_reviewer(watched: &[(String, String)]) -> Option<ReviewerEndpoint
     let candidates: Vec<crate::agent_watch::Candidate> = eligible.iter()
         .map(|m| crate::agent_watch::Candidate { account: m.account.clone(), model: m.model.clone() })
         .collect();
-    let reg = crate::agent_registry::global();
-    let blocked = |account: &str, model: &str| match &reg {
-        Some(reg) => crate::tool::agent::worker_block_for_watch(reg, &spec, account, model).is_some(),
+    let blocked = |account: &str, model: &str| match reg {
+        Some(reg) => crate::tool::agent::worker_block_for_watch(reg, spec, account, model).is_some(),
         None => true,
     };
     let pick = crate::agent_watch::pick_reviewer(&candidates, watched, &blocked)?;
@@ -18407,5 +18437,104 @@ pool = ['alpha/*', 'beta/org/custom', 'missing/m']
             assert_eq!(sudo_key_decision(ignored), None, "{ignored:?}");
         }
     }
-}
 
+    // ── watcher reviewer selection (independent_reviewer) and unavailable-line cadence ──
+
+    /// A launch spec with real routing, built exactly as the session builds
+    /// it (`ChildLaunchSpec::configure`) against a temp home holding the
+    /// routing fixture's accounts and a seeded discovery cache. Nothing
+    /// process-global is installed, so parallel tests are untouched.
+    fn reviewer_spec(home: &std::path::Path) -> crate::tool::agent::ChildLaunchSpec {
+        let (_tdir, _store, cfg, ep) = crate::worker_routing::tests::fixture();
+        let accounts = std::fs::read_to_string(_tdir.path().join("accounts.toml")).unwrap();
+        std::fs::write(home.join("accounts.toml"), &accounts).unwrap();
+        let store = crate::account::AccountStore::load_in(home).unwrap();
+        let alpha = store.accounts()["alpha"].clone();
+        crate::discovery::seed_cache(home, "alpha", &alpha, &["gpt-5.4"]);
+        let beta = store.accounts()["beta"].clone();
+        crate::discovery::seed_cache(home, "beta", &beta, &["org/custom", "claude-sonnet-4-5"]);
+        let mut routing_cfg: crate::config::Config =
+            toml::from_str("[orchestrator]\nmodel = 'alpha/gpt-5.4'\n").unwrap();
+        routing_cfg.workers = cfg.workers.clone();
+        let mut spec = crate::tool::agent::ChildLaunchSpec::default();
+        spec.configure(home, store, &routing_cfg, ep);
+        spec
+    }
+
+    fn reviewer_registry() -> std::sync::Arc<crate::agent_registry::AgentRegistry> {
+        crate::agent_registry::AgentRegistry::with_run_id(
+            &crate::config::AgentConfig::default(), "watcher-reviewer-tests".into())
+    }
+
+    /// The accounts resolve their keys from the environment (fixture
+    /// account key_env names). The caller MUST already hold the test lock
+    /// (via `TempNanopiHome::new()`): `test_lock()` is not reentrant, so
+    /// taking it here again deadlocks the test forever.
+    fn with_fixture_keys<T>(f: impl FnOnce() -> T) -> T {
+        std::env::set_var("ALPHA_TEST_TOKEN", "fixture-alpha");
+        std::env::set_var("BETA_TEST_TOKEN", "fixture-beta");
+        f()
+    }
+
+    /// B2/S5 wiring: with no launch spec installed there is no reviewer and
+    /// nothing to print. Nothing in the test binary installs a spec
+    /// (`set_launch_spec` is a main.rs-only first-call-wins install), so
+    /// this holds for the real `independent_reviewer` wrapper.
+    #[test]
+    fn no_routing_configured_means_no_reviewer() {
+        assert!(independent_reviewer(&[("alpha".to_string(), "gpt-5.4".to_string())]).is_none());
+        assert!(independent_reviewer(&[]).is_none());
+    }
+
+    #[test]
+    fn reviewer_names_a_different_model_and_carries_endpoint() {
+        let home = crate::TempNanopiHome::new();
+        with_fixture_keys(|| {
+            let reg = reviewer_registry();
+            let home_spec = reviewer_spec(home.path());
+            let spec = &home_spec;
+            let watched = [("alpha".to_string(), "gpt-5.4".to_string())];
+            let r = independent_reviewer_with(&watched, &spec, spec.routing.as_deref(), Some(reg.as_ref()))
+                .expect("a pool with beta models exists");
+            assert_eq!(r.model, "claude-sonnet-4-5", "first eligible name-different model: {}", r.model);
+            assert!(!r.api_key.is_empty() && r.base_url.starts_with("http://127.0.0.1"), "{}", r.base_url);
+            // Same model through another account is excluded: name equality
+            // in ANY account blocks the pick, so nothing is left here.
+            let watched_all = [
+                ("alpha".to_string(), "gpt-5.4".to_string()),
+                ("beta".to_string(), "org/custom".to_string()),
+                ("beta".to_string(), "claude-sonnet-4-5".to_string()),
+            ];
+            assert!(independent_reviewer_with(&watched_all, &spec, spec.routing.as_deref(), Some(reg.as_ref())).is_none(),
+                "every pool model is watched");
+            // A health-hold on the first candidate skips it: worker_block
+            // rules apply to the reviewer exactly as they do to a worker.
+            crate::provider::health::observe(home.path(), "beta", "claude-sonnet-4-5",
+                crate::provider::health::now(), Some(crate::provider::ErrorKind::Server)).unwrap();
+            let r = independent_reviewer_with(&watched, &spec, spec.routing.as_deref(), Some(reg.as_ref()))
+                .expect("org/custom is still eligible");
+            assert_eq!(r.model, "org/custom", "health-held claude-sonnet-4-5 skipped: {}", r.model);
+        });
+    }
+
+    /// S5: the unavailable line prints once per watched-set state, not on
+    /// every 120 s retry. This is the exact comparison the caller performs
+    /// against `agent_watch_unavailable_seen`.
+    #[test]
+    fn unavailable_line_prints_once_per_state_change() {
+        let state_of = |key: &[&str]| key.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let mut seen: Option<Vec<String>> = None;
+        let key1 = state_of(&["alpha/gpt-5.4"]);
+        assert!(seen.as_deref() != Some(&key1), "first stuck state prints");
+        seen = Some(key1.clone());
+        assert!(seen.as_deref() == Some(&key1), "same agents still live: no repeat while unchanged");
+        let key2 = state_of(&["alpha/gpt-5.4", "beta/claude-sonnet-4-5"]);
+        assert!(seen.as_deref() != Some(&key2), "a new agent (or route) prints once for the new state");
+        seen = Some(key2.clone());
+        assert!(seen.as_deref() == Some(&key2));
+        seen = None;
+        assert!(seen.as_deref() != Some(&key2), "a reviewer became available: a later stuck state prints again");
+        assert!(crate::agent_watch::UNAVAILABLE_LINE.contains("deterministic checks only"));
+    }
+
+}

@@ -226,31 +226,60 @@ impl std::str::FromStr for ThinkingLevel {
 }
 
 /// Whether the given model id accepts multimodal image content.
-/// Anthropic vision has been on since Claude 3, and every 3.5+
-/// Claude ships with it. Conservative allowlist — unknown ids
-/// default to false so we don't attach 5MB base64 payloads to
-/// text-only models that would 400 on them.
+///
+/// Three sources, first definitive answer wins:
+///
+/// 1. **Catalogue** — [`crate::models::lookup`] resolves routed ids
+///    (`office/anthropic/…`, Bedrock `us.anthropic.…`) and the user's
+///    `models.json` entries, which are merged over the builtin table at
+///    startup. Its `vision` tag is the same field worker routing shows
+///    as a capability, so a user can settle a model's answer in one
+///    place (`"vision": true` / `false`) without a code change.
+/// 2. **Name patterns** for ids the catalogue has nothing to say about
+///    (a new DeepSeek/GLM/Qwen vision release, an unreleased gateway
+///    alias). Deliberately short and family-level.
+/// 3. **False**. Unknown stays false: both providers strip image blocks
+///    when this returns false, and the alternative is shipping 5MB of
+///    base64 to a text-only model that 400s on it.
+///
+/// Note the ordering matters in both directions: a catalogue `vision:
+/// false` override beats a matching name pattern (the old bug here was
+/// purely naming-based, so families absent from the pattern list lost
+/// their images silently).
 pub fn supports_vision(model_id: &str) -> bool {
-    let m = normalize_model_id(model_id);
-    // Claude 5 family. Missing for the same reason as in
-    // `supports_thinking` below — the list predates 5.x. Not cosmetic:
-    // both providers strip image blocks when this returns false, so a
-    // `read` of a PNG on a Claude 5 model reached the model only as
-    // "(N image(s) omitted — model does not support vision)".
+    supports_vision_with(model_id, |id| {
+        crate::models::lookup(id).and_then(|m| m.metadata.vision)
+    })
+}
+
+/// [`supports_vision`] with the catalogue injected, so tests can exercise
+/// the decision order (including `models.json`-style entries) without
+/// installing a process-global catalogue.
+fn supports_vision_with(model_id: &str, catalogue: impl Fn(&str) -> Option<bool>) -> bool {
+    if let Some(known) = catalogue(model_id) {
+        return known;
+    }
+    vision_by_name(&normalize_model_id(model_id))
+}
+
+/// Pattern fallback for ids the catalogue doesn't rate. Case-insensitive
+/// (the caller lowercases). Conservative on purpose — only families that
+/// are vision-only or vision-by-default are listed.
+fn vision_by_name(m: &str) -> bool {
+    if m.is_empty() {
+        return false;
+    }
+    // Claude: vision since Claude 3, and every 3.5+ model ships with it.
+    // The 5.x arm is not cosmetic — both providers stripped image blocks
+    // for Claude 5 ids while the list ended at 4.x.
     if m.starts_with("claude-opus-5")
         || m.starts_with("claude-sonnet-5")
         || m.starts_with("claude-haiku-5")
         || m.starts_with("claude-fable-5")
-    {
-        return true;
-    }
-    if m.starts_with("claude-opus-4")
+        || m.starts_with("claude-opus-4")
         || m.starts_with("claude-sonnet-4")
         || m.starts_with("claude-haiku-4")
-    {
-        return true;
-    }
-    if m.starts_with("claude-3-5-sonnet")
+        || m.starts_with("claude-3-5-sonnet")
         || m.starts_with("claude-3-5-haiku")
         || m.starts_with("claude-3-7-sonnet")
         || m.starts_with("claude-3-opus")
@@ -259,12 +288,51 @@ pub fn supports_vision(model_id: &str) -> bool {
     {
         return true;
     }
-    // OpenAI vision: gpt-4o family + gpt-4.5 accept images. gpt-4
-    // (original) also does but is deprecated.
-    if m.starts_with("gpt-4o") || m.starts_with("gpt-4.5") || m == "gpt-4-vision-preview" {
+    // OpenAI: gpt-4o, gpt-4.1, gpt-4.5, gpt-5+, and the o3/o4 reasoning
+    // families all take images. gpt-4 (original) is deprecated.
+    if m.starts_with("gpt-4o")
+        || m.starts_with("gpt-4.1")
+        || m.starts_with("gpt-4.5")
+        || m.starts_with("gpt-5")
+        || m.starts_with("o3")
+        || m.starts_with("o4")
+        || m == "gpt-4-vision-preview"
+    {
+        return true;
+    }
+    // Google Gemini: every 1.5+ revision is multimodal.
+    if m.starts_with("gemini-") {
+        return true;
+    }
+    // Vendors that put it in the name: qwen-vl / qwen2-5-vl / qwen3-vl,
+    // deepseek-*-vision-*, MiniMax-VL (all `-vl`), InternVL (no dash, so
+    // listed). `-vl` also catches `…-vl-max` suffixes without matching
+    // `…-vllm`.
+    if m.contains("vision") || m.contains("-vl") || m.starts_with("internvl") {
+        return true;
+    }
+    // GLM vision: glm-4v, glm-4.6v, glm-4.6v-flash, glm-5v-turbo — the
+    // version digits followed by `v`, as opposed to text-only glm-4.7-flash.
+    if glm_vision(m) {
+        return true;
+    }
+    // Other open-weight multimodal families, prefix-level only.
+    if m.starts_with("pixtral") || m.starts_with("llava") || m.starts_with("molmo") {
         return true;
     }
     false
+}
+
+/// `glm-<version>v…` — the `v` right after the version marks the vision
+/// SKU: `glm-4v`, `glm-4.6v-flash`, `glm-4-6v`, `glm-5v-turbo`. The
+/// version is consumed as digits/`.`/`-`, so text models such as
+/// `glm-4.7-flash` (→ `flash`) and `glm-4-flash` (→ `flash`) don't match.
+fn glm_vision(m: &str) -> bool {
+    let Some(rest) = m.strip_prefix("glm-") else {
+        return false;
+    };
+    let after = rest.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.' || c == '-');
+    after.len() < rest.len() && after.starts_with('v')
 }
 
 /// Whether the given model id accepts Anthropic's `thinking`
@@ -444,6 +512,103 @@ mod tests {
         assert!(supports_vision("openai/gpt-4o-mini"));
         assert!(!supports_vision("openai/unknown-model"));
         assert!(!supports_vision("office/openai/unknown-model"));
+    }
+
+    /// The catalogue answers first, including `models.json`-style
+    /// entries, and a catalogue `false` overrides a matching name
+    /// pattern — so one user config line settles a model's vision.
+    #[test]
+    fn supports_vision_catalogue_answer_wins_over_names() {
+        // `models.json` custom entries are merged into the catalogue;
+        // this closure stands in for `models::lookup` so the test does
+        // not install a process-global catalogue.
+        let catalogue = |id: &str| match id {
+            "office/acme/acme-omni-2" => Some(true),
+            "acme-inline-art" => Some(false),
+            "qwen-vl-max" => Some(false),
+            _ => None,
+        };
+        assert!(supports_vision_with("office/acme/acme-omni-2", catalogue));
+        assert!(!supports_vision_with("acme-inline-art", catalogue));
+        // Catalogue `false` beats the `-vl` name pattern.
+        assert!(!supports_vision_with("qwen-vl-max", catalogue));
+        // No catalogue opinion for this id: the name pattern still applies.
+        assert!(supports_vision_with("qwen-vl-max-extra", catalogue));
+        // Catalogue `true` beats a name the patterns don't know.
+        assert!(!vision_by_name("acme-omni-2"));
+    }
+
+    /// The catalogue consulted by the real entry point is
+    /// `models::lookup`, which resolves routed ids and the merged
+    /// catalogue (builtin tags here, `models.json` at runtime).
+    #[test]
+    fn supports_vision_reads_catalogue_tags() {
+        // FRONTIER entries carry `vision: Some(true)`, and the name
+        // patterns don't know these ids at all — so a true here can only
+        // come from the catalogue.
+        assert!(supports_vision("claude-opus-4-5"));
+        assert!(supports_vision("claude-opus-4-5-20251101"));
+        assert!(supports_vision("office/anthropic/claude-opus-4-5"));
+        // Entries that leave vision unrated (BALANCED here) hand the
+        // decision to the name patterns: MiniMax-M2.5 has no `-vl`.
+        assert!(crate::models::lookup("MiniMax-M2.5").is_some());
+        assert!(!supports_vision("MiniMax-M2.5"));
+        // An id the catalogue has no entry for falls through to names.
+        assert!(crate::models::lookup("acme-mystery-model-1").is_none());
+        assert!(!supports_vision("acme-mystery-model-1"));
+    }
+
+    /// Families absent from the catalogue are recognised by name, on the
+    /// normalized id (routing prefixes stripped).
+    #[test]
+    fn supports_vision_name_patterns() {
+        for m in [
+            // Vision SKUs from DeepSeek, GLM, Qwen, MiniMax, InternVL.
+            "deepseek-v4-flash-vision-exp",
+            "deepseek/deepseek-v4-flash-vision-exp",
+            "office/deepseek/deepseek-v4-flash-vision-exp",
+            "glm-4.6v-flash",
+            "glm-4v",
+            "glm-4-6v-flash",
+            "glm-5v-turbo",
+            "qwen-vl-max",
+            "qwen2-5-vl-72b-instruct",
+            "qwen3-vl-235b-a22b",
+            "MiniMax-VL-01",
+            "internvl2.5-78b",
+            // Hosted multimodal families.
+            "gemini-2.5-pro",
+            "gemini/gemini-2-flash",
+            "gpt-5",
+            "gpt-4.1-mini",
+            "o3",
+            "o4-mini",
+            "pixtral-12b",
+            "llava-1.6-7b",
+            "molmo-72b",
+        ] {
+            assert!(supports_vision(m), "{m}");
+        }
+    }
+
+    /// Text-only and unknown ids stay false — the placeholder text is a
+    /// far better outcome than a 400 from a 5MB base64 payload.
+    #[test]
+    fn supports_vision_text_only_and_unknown_are_false() {
+        for m in [
+            "deepseek-v4-flash",
+            "glm-4.7-flash",
+            "glm-4.7",
+            "qwen3-coder-480b-a35b-instruct",
+            "qwen3-coder",
+            "MiniMax-M2.5",
+            "minimax/MiniMax-M2.5",
+            "text-embedding-3-large",
+            "unknown-model",
+            "",
+        ] {
+            assert!(!supports_vision(m), "{m}");
+        }
     }
 
     #[test]

@@ -18,26 +18,89 @@ use crate::{
 
 const FILE: &str = "model-latency.json";
 
-#[derive(Default, serde::Serialize, serde::Deserialize)]
+/// Totals are milliseconds: sub-millisecond resolution is meaningless for
+/// "how long does this endpoint take", and the mean is reported in `ms`
+/// everywhere it surfaces (picker metrics, Fast-mode ranking, `/model`).
+///
+/// Older builds stored microseconds as `complete_total_us` /
+/// `visible_total_us`; [`Stats`]' `Deserialize` still accepts those keys
+/// and converts (÷1000) on load, so an existing `model-latency.json`
+/// keeps its history. The next `record` rewrites the file in the new
+/// format.
+#[derive(Default, serde::Serialize)]
 pub(crate) struct Stats {
     complete_count: u64,
-    complete_total_us: u128,
+    complete_total_ms: u128,
     visible_count: u64,
-    visible_total_us: u128,
+    visible_total_ms: u128,
+}
+
+/// Wire shape for reading: new `_ms` keys win, legacy `_us` keys are
+/// converted, and anything unparsable falls back to zero (a corrupt or
+/// future-format file must not stop the provider from serving requests).
+#[derive(Default, serde::Deserialize)]
+#[serde(default)]
+struct RawStats {
+    complete_count: u64,
+    complete_total_ms: Option<u128>,
+    complete_total_us: Option<u128>,
+    visible_count: u64,
+    visible_total_ms: Option<u128>,
+    visible_total_us: Option<u128>,
+}
+
+/// Legacy microsecond totals round to the nearest millisecond, so a
+/// 1.5 ms sample doesn't become 1 ms and slowly drift the mean down.
+fn us_to_ms(us: u128) -> u128 {
+    (us + 500) / 1_000
+}
+
+impl<'de> serde::Deserialize<'de> for Stats {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let raw = <RawStats as serde::Deserialize>::deserialize(d)?;
+        Ok(Self {
+            complete_count: raw.complete_count,
+            complete_total_ms: raw
+                .complete_total_ms
+                .or_else(|| raw.complete_total_us.map(us_to_ms))
+                .unwrap_or(0),
+            visible_count: raw.visible_count,
+            visible_total_ms: raw
+                .visible_total_ms
+                .or_else(|| raw.visible_total_us.map(us_to_ms))
+                .unwrap_or(0),
+        })
+    }
 }
 
 impl Stats {
-    pub(crate) fn mean_complete_us(&self) -> Option<f64> {
+    pub(crate) fn mean_complete_ms(&self) -> Option<f64> {
         (self.complete_count > 0)
-            .then(|| self.complete_total_us as f64 / self.complete_count as f64)
+            .then(|| self.complete_total_ms as f64 / self.complete_count as f64)
     }
 
     pub(crate) fn complete_count(&self) -> u64 {
         self.complete_count
     }
 
+    pub(crate) fn mean_visible_ms(&self) -> Option<f64> {
+        (self.visible_count > 0).then(|| self.visible_total_ms as f64 / self.visible_count as f64)
+    }
+
+    /// Legacy accessor: the old microseconds API, re-derived from the
+    /// millisecond totals. Kept (rather than renaming every caller) so
+    /// display-only call sites that divide by 1000 themselves —
+    /// `mode::tui`'s `/orchestrator` mean line, `decision::latency_ms`,
+    /// `tool::agent`'s `route_completion_us` — keep compiling and keep
+    /// their existing units. Precision is only to the millisecond, which
+    /// is the point of the change.
+    pub(crate) fn mean_complete_us(&self) -> Option<f64> {
+        self.mean_complete_ms().map(|ms| ms * 1_000.0)
+    }
+
+    /// Legacy microseconds view of [`Self::mean_visible_ms`].
     pub(crate) fn mean_visible_us(&self) -> Option<f64> {
-        (self.visible_count > 0).then(|| self.visible_total_us as f64 / self.visible_count as f64)
+        self.mean_visible_ms().map(|ms| ms * 1_000.0)
     }
 }
 
@@ -69,12 +132,12 @@ pub(crate) fn record(
     let mut stats = read(home)?;
     let model = stats.entry(id.into()).or_default();
     model.complete_count = model.complete_count.saturating_add(1);
-    model.complete_total_us = model.complete_total_us.saturating_add(complete.as_micros());
+    model.complete_total_ms = model.complete_total_ms.saturating_add(complete.as_millis());
     if let Some(visible) = visible {
         model.visible_count = model.visible_count.saturating_add(1);
-        model.visible_total_us = model
-            .visible_total_us
-            .saturating_add(visible.min(complete).as_micros());
+        model.visible_total_ms = model
+            .visible_total_ms
+            .saturating_add(visible.min(complete).as_millis());
     }
     crate::migration::publish(&home.join(FILE), &serde_json::to_string(&stats)?, true)
 }
@@ -240,7 +303,7 @@ mod tests {
         assert_eq!(stats.len(), 2);
         let alpha = &stats["alpha/org/model"];
         assert_eq!((alpha.complete_count, alpha.visible_count), (2, 1));
-        assert!(stats["beta/org/model"].mean_visible_us().is_none());
+        assert!(stats["beta/org/model"].mean_visible_ms().is_none());
         assert!(
             !fs::read_to_string(home.path().join(FILE))
                 .unwrap()
@@ -258,8 +321,8 @@ mod tests {
                     record(
                         path,
                         "alpha/model",
-                        Some(Duration::from_micros(i)),
-                        Duration::from_micros(2 * i),
+                        Some(Duration::from_millis(i)),
+                        Duration::from_millis(2 * i),
                     )
                     .unwrap()
                 });
@@ -268,8 +331,8 @@ mod tests {
         let stats = snapshot(home.path());
         let alpha = &stats["alpha/model"];
         assert_eq!(alpha.complete_count, 12);
-        assert_eq!(alpha.mean_complete_us(), Some(13.));
-        assert_eq!(alpha.mean_visible_us(), Some(6.5));
+        assert_eq!(alpha.mean_complete_ms(), Some(13.));
+        assert_eq!(alpha.mean_visible_ms(), Some(6.5));
     }
 
     /// An error names the account and model it came from, after the
@@ -282,5 +345,81 @@ mod tests {
         let err = p.stream_turn(&Context::default(), tx).await.unwrap_err();
         assert!(err.starts_with("private error"), "{err}");
         assert!(err.contains("account `alpha`") && err.contains("model `org/model`"), "{err}");
+    }
+
+    /// A file written by a microsecond build keeps its history: `_us`
+    /// totals are read and converted to milliseconds, then the next
+    /// `record` rewrites the file with `_ms` keys only.
+    #[test]
+    fn legacy_microsecond_file_loads_as_milliseconds_and_is_rewritten() {
+        let home = tempfile::tempdir().unwrap();
+        fs::write(
+            home.path().join(FILE),
+            r#"{"alpha/model":{"complete_count":2,"complete_total_us":6000,"visible_count":1,"visible_total_us":1500}}"#,
+        )
+        .unwrap();
+        let stats = snapshot(home.path());
+        let alpha = &stats["alpha/model"];
+        assert_eq!(alpha.complete_count, 2);
+        assert_eq!(alpha.mean_complete_ms(), Some(3.));
+        // 1500 µs rounds to 2 ms (nearest, see `us_to_ms`).
+        assert_eq!(alpha.mean_visible_ms(), Some(2.));
+        record(home.path(), "alpha/model", None, Duration::from_millis(9)).unwrap();
+        let text = fs::read_to_string(home.path().join(FILE)).unwrap();
+        assert!(!text.contains("_us"), "{text}");
+        let stats = snapshot(home.path());
+        // (6ms + 9ms) / 3 samples.
+        assert_eq!(stats["alpha/model"].mean_complete_ms(), Some(5.));
+    }
+
+    /// Milliseconds round-trip through the file unchanged.
+    #[test]
+    fn millisecond_format_round_trips() {
+        let home = tempfile::tempdir().unwrap();
+        record(home.path(), "alpha/model", Some(Duration::from_millis(4)), Duration::from_millis(10)).unwrap();
+        let text = fs::read_to_string(home.path().join(FILE)).unwrap();
+        assert!(text.contains("complete_total_ms"), "{text}");
+        let stats = snapshot(home.path());
+        assert_eq!(stats["alpha/model"].mean_complete_ms(), Some(10.));
+        assert_eq!(stats["alpha/model"].mean_visible_ms(), Some(4.));
+    }
+
+    /// Sub-millisecond samples saturate to 0 rather than inventing
+    /// precision the storage no longer has.
+    #[test]
+    fn sub_millisecond_samples_store_as_zero() {
+        let home = tempfile::tempdir().unwrap();
+        record(home.path(), "alpha/model", None, Duration::from_micros(400)).unwrap();
+        let stats = snapshot(home.path());
+        assert_eq!(stats["alpha/model"].complete_count(), 1);
+        assert_eq!(stats["alpha/model"].mean_complete_ms(), Some(0.));
+    }
+
+    /// The legacy microsecond accessors keep the old call sites correct:
+    /// they report the millisecond totals scaled by 1000, never more
+    /// precision than was stored.
+    #[test]
+    fn legacy_microsecond_accessors_match_millisecond_totals() {
+        let home = tempfile::tempdir().unwrap();
+        record(home.path(), "alpha/model", Some(Duration::from_millis(2)), Duration::from_millis(5)).unwrap();
+        let stats = snapshot(home.path());
+        let alpha = &stats["alpha/model"];
+        assert_eq!(alpha.mean_complete_ms(), Some(5.));
+        assert_eq!(alpha.mean_complete_us(), Some(5_000.));
+        assert_eq!(alpha.mean_visible_us(), Some(2_000.));
+        // Unmeasured stays `None`, so callers can still tell "no samples"
+        // from "instant".
+        assert_eq!(snapshot(home.path()).get("beta/model").and_then(Stats::mean_complete_us), None);
+    }
+
+    /// A corrupt or unknown-format file yields no stats instead of an
+    /// error, so the provider still serves requests.
+    #[test]
+    fn corrupt_file_reads_as_empty() {
+        let home = tempfile::tempdir().unwrap();
+        fs::write(home.path().join(FILE), "not json at all").unwrap();
+        assert!(snapshot(home.path()).is_empty());
+        fs::write(home.path().join(FILE), r#"{"future": {"seconds_total": 3}}"#).unwrap();
+        assert!(snapshot(home.path()).is_empty() || snapshot(home.path())["future"].mean_complete_ms().is_none());
     }
 }

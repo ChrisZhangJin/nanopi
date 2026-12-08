@@ -21,6 +21,10 @@ pub(crate) fn tier_label(model: &str) -> &'static str {
     if is_frontier(model) { "Frontier" } else { "Non-frontier" }
 }
 
+/// `complete_us` is the measured mean completion time in micros, which
+/// is what `provider::latency`'s `mean_complete_us` compatibility
+/// accessor reports (storage itself is milliseconds); the display is
+/// always `avg complete N ms`.
 pub(crate) fn picker_metrics(model: &str, tags: Tags, complete_us: Option<f64>) -> String {
     let latency = match (complete_us, tags.speed) {
         (Some(us), _) => format!("avg complete {:.0} ms", us / 1000.0),
