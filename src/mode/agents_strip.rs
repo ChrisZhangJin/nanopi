@@ -459,6 +459,12 @@ fn count_tool_calls(path: &std::path::Path, from: u64) -> (usize, u64) {
 }
 
 /// The `cwd` of the transcript `session` line starting at byte `at`.
+/// The worker's working directory from its transcript `session` line, for
+/// the watchdog baseline's repo scope (design §3.2). `None` when absent.
+pub(crate) fn worker_cwd(path: &std::path::Path) -> Option<String> {
+    session_cwd(path, 0)
+}
+
 fn session_cwd(path: &std::path::Path, at: u64) -> Option<String> {
     let mut file = std::fs::File::open(path).ok()?;
     file.seek(SeekFrom::Start(at)).ok()?;

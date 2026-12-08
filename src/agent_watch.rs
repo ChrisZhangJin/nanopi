@@ -144,6 +144,26 @@ pub fn timeline_scan_due(last_read: Option<Instant>, now: Instant, visible: bool
     last_read.is_none_or(|t| now >= t + every)
 }
 
+/// Counters the watchdog needs that the live view does not carry, derived
+/// from the journal lines already in memory (design §3.2): provider retries in
+/// the last 10 minutes of the current process, their planned wait, and the
+/// dispatch's continuation count. Numbers only.
+pub fn retry_counters(lines: &[crate::agent::worker_timeline::TimelineLine], now_mono: u64) -> (u64, u64, u64) {
+    use crate::agent::worker_timeline::{Kind, Phase};
+    let Some(proc) = lines.iter().rev().find(|l| l.k == Kind::Boot).map(|l| l.proc) else { return (0, 0, 0) };
+    let window = 10 * 60_000;
+    let mut count = 0u64;
+    let mut wait = 0u64;
+    for l in lines.iter().filter(|l| l.k == Kind::Begin && l.ph == Some(Phase::RetryWait) && l.proc == proc) {
+        if now_mono.saturating_sub(l.mono) <= window {
+            count += 1;
+            wait += l.wait_ms.unwrap_or(0);
+        }
+    }
+    let cont = lines.iter().rev().find_map(|l| l.cont).map_or(0, u64::from);
+    (count, wait, cont)
+}
+
 /// Read one worker's live timeline: the incremental journal plus the
 /// short-lived `timeline.live` snapshot (design §2.4, §1.3). Blocking I/O:
 /// call it from `spawn_blocking`, never from the UI tick.
@@ -1438,9 +1458,14 @@ mod watchdog_tests {
 /// Random per-process key for argument fingerprints. Memory only: it is
 /// generated when the worker process starts and dropped when it exits, so
 /// fingerprints cannot be correlated across processes or attacked offline.
-pub struct RunKey(ring::hmac::Key);
+pub struct RunKey(std::sync::Arc<ring::hmac::Key>);
 
 impl RunKey {
+    /// A second handle to the same key (for the blocking read), not a copy of its bytes.
+    pub fn clone_handle(&self) -> Self {
+        Self(self.0.clone())
+    }
+
     /// A fresh key from the system RNG.
     pub fn random() -> Self {
         let mut bytes = [0u8; 32];
@@ -1448,7 +1473,7 @@ impl RunKey {
         // A failed RNG only weakens fingerprints to "not comparable across
         // runs", which is already the guarantee; the key stays unused elsewhere.
         let _ = ring::rand::SecureRandom::fill(&rng, &mut bytes);
-        Self(ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &bytes))
+        Self(std::sync::Arc::new(ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &bytes)))
     }
 
     /// `HMAC-SHA256(run_key, tool || 0x00 || canonical_json(args))` truncated
@@ -1837,5 +1862,305 @@ mod privacy_and_baseline_tests {
         let path = dir.path().join("tool-durations.json");
         std::fs::write(&path, b"not json").unwrap();
         assert!(load_baseline(&path).entries.is_empty());
+    }
+}
+
+/// Consecutive `edit`/`write` failures at the end of a worker's transcript
+/// (design §3.2 `edit_failures`). Reads the tool name and `is_error` only; a
+/// success of either tool resets the run, and no argument or output text is
+/// kept. Also returns, for `same_failing_call`, the fingerprint of the most
+/// recent run of identical failing bash calls, computed with `key` in memory.
+pub fn failure_runs(transcript: &std::path::Path, key: &RunKey, from: u64) -> (u64, u64) {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut file) = std::fs::File::open(transcript) else { return (0, 0) };
+    let Ok(len) = file.metadata().map(|m| m.len()) else { return (0, 0) };
+    // Only the tail matters for a run; cap the read.
+    let start = from.max(len.saturating_sub(1024 * 1024));
+    if file.seek(SeekFrom::Start(start)).is_err() { return (0, 0) }
+    let mut text = String::new();
+    if file.read_to_string(&mut text).is_err() { return (0, 0) }
+
+    // tool_call id -> (tool name, fingerprint) for the calls seen so far.
+    let mut calls = std::collections::HashMap::<String, (String, Option<[u8; 16]>)>::new();
+    let mut edit_run = 0u64;
+    let mut same_run = 0u64;
+    let mut same_fp: Option<[u8; 16]> = None;
+    for line in text.lines() {
+        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        match v["type"].as_str() {
+            Some("tool_call") => {
+                let name = v["tool_name"].as_str().unwrap_or("tool").to_string();
+                let fp = v.get("arguments").map(|a| key.fingerprint(&name, a));
+                if let Some(id) = v["id"].as_str() {
+                    calls.insert(id.to_string(), (name, fp));
+                }
+            }
+            Some("tool_result") => {
+                let Some(id) = v["tool_call_id"].as_str() else { continue };
+                let Some((name, fp)) = calls.get(id).cloned() else { continue };
+                let failed = v["is_error"].as_bool() == Some(true);
+                if matches!(name.as_str(), "edit" | "write") {
+                    edit_run = if failed { edit_run + 1 } else { 0 };
+                }
+                if name == "bash" {
+                    match (failed, fp) {
+                        (true, Some(f)) if same_fp == Some(f) => same_run += 1,
+                        (true, Some(f)) => {
+                            same_fp = Some(f);
+                            same_run = 1;
+                        }
+                        _ => {
+                            same_fp = None;
+                            same_run = 0;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    (edit_run, same_run)
+}
+
+#[cfg(test)]
+mod transcript_feed_tests {
+    //! Design §3.2 feeds: `edit_failures` and `same_failing_call` read from the
+    //! transcript in memory, and T23 holds end to end on a real file.
+    use super::*;
+    use serde_json::json;
+
+    const SECRET: &str = "sk-SYNTHETIC-SECRET-7f3a91";
+
+    fn write_transcript(dir: &std::path::Path, lines: &[serde_json::Value]) -> std::path::PathBuf {
+        let path = dir.join("transcript.jsonl");
+        let body: String = lines.iter().map(|l| format!("{l}\n")).collect();
+        std::fs::write(&path, body).unwrap();
+        path
+    }
+
+    /// Three identical failing bash calls with a secret in the arguments, then
+    /// an edit failure run. Counts come out right and nothing secret is read out.
+    #[test]
+    fn t23_secret_in_args_stays_in_memory_and_counts_are_right() {
+        let dir = tempfile::tempdir().unwrap();
+        let args = json!({"command": format!("curl -H 'Authorization: {SECRET}' https://h/x")});
+        let mut lines = Vec::new();
+        for i in 0..3 {
+            let id = format!("b{i}");
+            lines.push(json!({"type":"tool_call","id":id,"tool_name":"bash","arguments":args}));
+            lines.push(json!({"type":"tool_result","tool_call_id":id,"is_error":true}));
+        }
+        for i in 0..4 {
+            let id = format!("e{i}");
+            lines.push(json!({"type":"tool_call","id":id,"tool_name":"edit","arguments":{"path":"x.rs","oldText":SECRET}}));
+            lines.push(json!({"type":"tool_result","tool_call_id":id,"is_error":true}));
+        }
+        let path = write_transcript(dir.path(), &lines);
+        let key = RunKey::random();
+        let (edit, same) = failure_runs(&path, &key, 0);
+        assert_eq!(edit, 4, "four edit failures in a row");
+        assert_eq!(same, 3, "the bash run is independent of later edit failures");
+
+        // Same bash call three times in a row, last in the file.
+        let mut tail = Vec::new();
+        for i in 0..3 {
+            let id = format!("t{i}");
+            tail.push(json!({"type":"tool_call","id":id,"tool_name":"bash","arguments":args}));
+            tail.push(json!({"type":"tool_result","tool_call_id":id,"is_error":true}));
+        }
+        let path = write_transcript(dir.path(), &tail);
+        let (_, same) = failure_runs(&path, &key, 0);
+        assert_eq!(same, 3);
+
+        // No file the watchdog writes, and no finding built from the run, holds the secret.
+        let finding = Finding {
+            rule: Rule::SameFailingCall, severity: Severity::Warn, agent: "a3".into(),
+            observed: same, threshold: 3, unit: Unit::Count,
+            message: format!("a3: the same bash call failed {same} times in a row"),
+        };
+        let mut n = WatchdogNotifier::default();
+        let rendered = format!("{:?} {:?}", n.observe("d1", &[finding], std::time::Instant::now()), path);
+        assert!(!rendered.contains(SECRET));
+        // The watchdog writes nothing into the worker directory: the only file
+        // there is the transcript it reads, and it is never rewritten.
+        let names: Vec<String> = std::fs::read_dir(dir.path()).unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["transcript.jsonl"], "no watchdog file is written");
+    }
+
+    /// The fingerprint depends on the process's run key: a second process sees a
+    /// different value for the same call, so cross-process correlation is impossible.
+    #[test]
+    fn fingerprints_differ_across_processes() {
+        let dir = tempfile::tempdir().unwrap();
+        let lines: Vec<_> = (0..3).flat_map(|i| {
+            let id = format!("c{i}");
+            [
+                json!({"type":"tool_call","id":id,"tool_name":"bash","arguments":{"command":"make"}}),
+                json!({"type":"tool_result","tool_call_id":id,"is_error":true}),
+            ]
+        }).collect();
+        let path = write_transcript(dir.path(), &lines);
+        let a = RunKey::random();
+        let b = RunKey::random();
+        assert_eq!(failure_runs(&path, &a, 0).1, 3);
+        assert_eq!(failure_runs(&path, &b, 0).1, 3, "the same run is counted under either key");
+        // The raw value is run-keyed: a's fingerprint is not b's.
+        assert_ne!(a.fingerprint("bash", &json!({"command":"make"})), b.fingerprint("bash", &json!({"command":"make"})));
+    }
+
+    /// A success resets the edit run.
+    #[test]
+    fn a_successful_edit_resets_the_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut lines = Vec::new();
+        for i in 0..3 {
+            lines.push(json!({"type":"tool_call","id":format!("f{i}"),"tool_name":"edit","arguments":{}}));
+            lines.push(json!({"type":"tool_result","tool_call_id":format!("f{i}"),"is_error":true}));
+        }
+        lines.push(json!({"type":"tool_call","id":"ok","tool_name":"write","arguments":{}}));
+        lines.push(json!({"type":"tool_result","tool_call_id":"ok"}));
+        let path = write_transcript(dir.path(), &lines);
+        assert_eq!(failure_runs(&path, &RunKey::random(), 0).0, 0);
+    }
+}
+
+/// Successful foreground tool durations from a transcript tail, paired by
+/// call id and keyed in memory (design §3.2). Returns `(scope, class, tool,
+/// duration_ms)` for each `outcome=ok` call whose start and result both carry
+/// a timestamp. The command string is parsed for its class and dropped; only
+/// the keyed hashes and the duration leave this function.
+pub fn completed_durations(transcript: &std::path::Path, local: &[u8], repo: &str, from: u64) -> Vec<(String, String, String, u64)> {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut file) = std::fs::File::open(transcript) else { return Vec::new() };
+    let Ok(len) = file.metadata().map(|m| m.len()) else { return Vec::new() };
+    let start = from.max(len.saturating_sub(1024 * 1024));
+    if file.seek(SeekFrom::Start(start)).is_err() { return Vec::new() }
+    let mut text = String::new();
+    if file.read_to_string(&mut text).is_err() { return Vec::new() }
+    let scope = hex16(&keyed_label(local, repo));
+    let stamp = |v: &Value| v["timestamp"].as_str()
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|d| d.timestamp_millis());
+    // call id -> (class, start ms)
+    let mut started = std::collections::HashMap::<String, (String, i64)>::new();
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        match v["type"].as_str() {
+            Some("tool_call") => {
+                let Some(id) = v["id"].as_str() else { continue };
+                let name = v["tool_name"].as_str().unwrap_or("tool");
+                let class = if name == "bash" {
+                    let cmd = v["arguments"]["command"].as_str().unwrap_or("");
+                    command_class(cmd)
+                } else {
+                    String::new()
+                };
+                if let Some(t) = stamp(&v) {
+                    started.insert(id.to_string(), (format!("{name}\u{0}{class}"), t));
+                }
+            }
+            Some("tool_result") => {
+                if v["is_error"].as_bool() == Some(true) {
+                    continue;
+                }
+                let Some(id) = v["tool_call_id"].as_str() else { continue };
+                let Some((label, t0)) = started.remove(id) else { continue };
+                let Some(t1) = stamp(&v) else { continue };
+                let Some((tool, cls)) = label.split_once('\u{0}') else { continue };
+                if t1 < t0 {
+                    continue;
+                }
+                let class_hash = if cls.is_empty() { tool.to_string() } else { hex16(&keyed_label(local, cls)) };
+                out.push((scope.clone(), class_hash, tool.to_string(), (t1 - t0) as u64));
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Fold a transcript's successful durations into the local baseline file and
+/// save it (0600). Returns nothing: the baseline is best-effort and never
+/// blocks a worker. `now_ms` stamps the LRU use time.
+pub fn update_baseline(path: &std::path::Path, samples: &[(String, String, String, u64)], now_ms: u64) {
+    let mut file = load_baseline(path);
+    for (scope, class, tool, ms) in samples {
+        let entry = BaselineEntry {
+            scope: scope.clone(), class: class.clone(), tool: tool.clone(),
+            mode: "foreground".into(), duration_ms: Vec::new(), used_at: now_ms,
+        };
+        record_success(&mut file, entry, *ms, now_ms);
+    }
+    let _ = save_baseline(path, &file);
+}
+
+/// The p90 for the active tool of one worker, from the baseline file, or
+/// `None` while the key has fewer than [`BASELINE_MIN_SAMPLES`] samples.
+pub fn tool_p90(path: &std::path::Path, scope: &str, class: &str, tool: &str) -> Option<u64> {
+    baseline_p90(&load_baseline(path), scope, class, tool, "foreground")
+}
+
+#[cfg(test)]
+mod baseline_feed_tests {
+    //! Design §3.2 / T24 end to end: transcript durations feed the baseline,
+    //! p90 appears after five samples, and no command text reaches disk.
+    use super::*;
+    use serde_json::json;
+
+    fn call(id: &str, cmd: &str, start: &str, end: &str, err: bool) -> [serde_json::Value; 2] {
+        [
+            json!({"type":"tool_call","id":id,"timestamp":start,"tool_name":"bash","arguments":{"command":cmd}}),
+            json!({"type":"tool_result","tool_call_id":id,"timestamp":end,"is_error":err}),
+        ]
+    }
+
+    #[test]
+    fn t24_transcript_durations_feed_the_baseline_and_p90_appears_at_five() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("cache");
+        std::fs::create_dir_all(&base).unwrap();
+        let local = local_key(&base.join("baseline.key")).unwrap();
+        let repo = "/work/synthetic-repo";
+        let scope = hex16(&keyed_label(&local, repo));
+        let class = hex16(&keyed_label(&local, "cargo build"));
+
+        // Four successful builds (10..40 s) and one failure, which must not count.
+        let secs = [10, 20, 30, 40];
+        let mut lines = Vec::new();
+        lines.push(json!({"type":"session","cwd":repo,"timestamp":"2026-01-01T00:00:00Z"}));
+        for (i, s) in secs.iter().enumerate() {
+            let start = format!("2026-01-01T00:0{i}:00Z");
+            let end = format!("2026-01-01T00:0{i}:{s:02}Z");
+            lines.extend(call(&format!("ok{i}"), "cargo build --release", &start, &end, false));
+        }
+        lines.extend(call("bad", "cargo build", "2026-01-01T00:09:00Z", "2026-01-01T00:09:50Z", true));
+        let transcript = dir.path().join("transcript.jsonl");
+        let body: String = lines.iter().map(|l| format!("{l}\n")).collect();
+        std::fs::write(&transcript, body).unwrap();
+
+        let samples = completed_durations(&transcript, &local, repo, 0);
+        assert_eq!(samples.len(), 4, "failed calls are not recorded");
+        let path = base.join("tool-durations.json");
+        update_baseline(&path, &samples, 1);
+        assert_eq!(tool_p90(&path, &scope, &class, "bash"), None, "four samples: still cold start");
+
+        // The fifth success switches the key to p90.
+        let fifth = [json!({"type":"tool_call","id":"ok4","timestamp":"2026-01-01T00:05:00Z","tool_name":"bash","arguments":{"command":"cargo build"}}),
+                     json!({"type":"tool_result","tool_call_id":"ok4","timestamp":"2026-01-01T00:05:60Z","is_error":false})];
+        let text: String = fifth.iter().map(|l| format!("{l}\n")).collect();
+        std::fs::write(&transcript, text).unwrap();
+        update_baseline(&path, &completed_durations(&transcript, &local, repo, 0), 2);
+        assert!(tool_p90(&path, &scope, &class, "bash").is_some(), "five samples: p90 is used");
+
+        // Nothing on disk carries the command text, the repo path, or the class name.
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        for word in ["cargo", "build", "release", "synthetic-repo"] {
+            assert!(!on_disk.contains(word), "{word} must not be stored: {on_disk}");
+        }
+        // The durations and keyed hashes are present.
+        assert!(on_disk.contains(&class), "the keyed class is stored");
     }
 }
