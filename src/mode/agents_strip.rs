@@ -187,6 +187,10 @@ pub struct AgentInfo {
     calls_scanned: u64,
     /// A valid `[progress k/N]` marker arrived for this attempt.
     reported: bool,
+    /// Live projection of the worker's timeline (design §2.2), refreshed by
+    /// the background timeline poll. `None` for legacy workers (no journal),
+    /// which keep the `Phase`/`ProviderState` display (T20).
+    pub live: Option<crate::agent::worker_timeline::LiveView>,
 }
 
 fn display_model(entry: &AgentEntry) -> Option<String> {
@@ -247,6 +251,7 @@ impl AgentInfo {
             tool_calls: 0,
             calls_scanned: 0,
             reported: false,
+            live: None,
         };
         info.reread_brief_and_report();
         info
@@ -454,6 +459,12 @@ fn count_tool_calls(path: &std::path::Path, from: u64) -> (usize, u64) {
 }
 
 /// The `cwd` of the transcript `session` line starting at byte `at`.
+/// The worker's working directory from its transcript `session` line, for
+/// the watchdog baseline's repo scope (design §3.2). `None` when absent.
+pub(crate) fn worker_cwd(path: &std::path::Path) -> Option<String> {
+    session_cwd(path, 0)
+}
+
 fn session_cwd(path: &std::path::Path, at: u64) -> Option<String> {
     let mut file = std::fs::File::open(path).ok()?;
     file.seek(SeekFrom::Start(at)).ok()?;
@@ -851,6 +862,12 @@ impl AgentsView {
         &self.agents
     }
 
+    /// Mutable access for the timeline poll, which publishes each worker's
+    /// last `LiveView` into its `AgentInfo`. Only `live` is written there.
+    pub fn agents_mut(&mut self) -> &mut [AgentInfo] {
+        &mut self.agents
+    }
+
     /// Agents still queued or running (the rest are lingering after
     /// they ended).
     pub fn live_count(&self) -> usize {
@@ -1233,8 +1250,144 @@ impl ProviderState {
     }
 }
 
+/// `quiet` is appended to a running tool only at or above this (design §2.3).
+pub const QUIET_SHOW_MS: u64 = 60_000;
+
+/// Below this many columns the short variants of §2.3 are used.
+pub const NARROW_COLS: usize = 60;
+
+/// Duration for the narrow variants: the largest unit only (`42s`, `3m`, `1h`).
+fn narrow_elapsed(ms: u64) -> String {
+    let secs = ms / 1000;
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m", secs / 60)
+    } else {
+        format!("{}h", secs / 3600)
+    }
+}
+
+/// Live strip text for a [`LiveView`] (design §2.2 precedence, §2.3 strings).
+///
+/// `cols` is the available width: below [`NARROW_COLS`] the short variants are
+/// used. Only fixed enum labels, numbers and the recorded HTTP status or
+/// network cause appear; no provider text, and never `stuck`/`hung`/`deadlock`
+/// /`thinking`. Retry text comes only from the live process's open request
+/// (`view.retry`), so a finished or exited retry cannot leak into it.
+///
+/// Spans owned by the supervisor (queue, startup, continuation cooldown) are
+/// not in `view.active`; their durations fall back to the view's own clock
+/// (`elapsed_ms`), and the continuation countdown is shown without a number.
+pub fn live_status_text(view: &crate::agent::worker_timeline::LiveView, cols: usize) -> String {
+    use crate::agent::worker_timeline::{LiveState, Phase};
+    let narrow = cols < NARROW_COLS;
+    let t = |ms: u64| if narrow { narrow_elapsed(ms) } else { format_elapsed(ms / 1000) };
+    let span_ms = |ph: Phase| view.active.iter().find(|s| s.ph == ph).map(|s| s.ms);
+    let retry = view.retry;
+    match view.state {
+        LiveState::Finished | LiveState::Failed | LiveState::Stopped | LiveState::Interrupted => {
+            view.state.label().to_string()
+        }
+        LiveState::Queued => format!("queued {}", t(view.elapsed_ms)),
+        LiveState::Starting => {
+            let ms = span_ms(Phase::Startup).unwrap_or(view.elapsed_ms);
+            if narrow { format!("start {}", t(ms)) } else { format!("starting… {}", t(ms)) }
+        }
+        LiveState::Paused => format!("paused {}", t(span_ms(Phase::Pause).unwrap_or(0))),
+        LiveState::RetryWait => {
+            let Some(r) = retry else { return format!("retry in {}", t(0)) };
+            let left = r.wait_ms.unwrap_or(0).saturating_sub(span_ms(Phase::RetryWait).unwrap_or(0));
+            if narrow {
+                format!("retry in {}", t(left))
+            } else {
+                format!("provider unavailable · last: {} · retry in {} (try {})", recorded(&retry), t(left), r.try_ + 1)
+            }
+        }
+        LiveState::Continuing => {
+            let cont = view.cont.unwrap_or(1);
+            if narrow { format!("cont#{cont}") } else { format!("continuing (continuation {cont})") }
+        }
+        LiveState::Compacting => {
+            let ms = span_ms(Phase::Compact).unwrap_or(0);
+            if narrow { format!("compact {}", t(ms)) } else { format!("compacting context {}", t(ms)) }
+        }
+        LiveState::Tool => {
+            let mut tools: Vec<&crate::agent::worker_timeline::LiveSpan> =
+                view.active.iter().filter(|s| matches!(s.ph, Phase::Tool | Phase::Job)).collect();
+            tools.sort_by(|a, b| b.ms.cmp(&a.ms));
+            let Some(top) = tools.first() else { return "running".into() };
+            let name = top.tool.map_or("tool", |k| k.label());
+            let extra = tools.len() - 1;
+            let quiet = view.quiet_ms >= QUIET_SHOW_MS;
+            if narrow {
+                let more = if extra > 0 { format!(" +{extra}") } else { String::new() };
+                let q = if quiet { format!(" quiet {}", narrow_elapsed(view.quiet_ms)) } else { String::new() };
+                format!("▶ {name}{more} {}{q}", narrow_elapsed(top.ms))
+            } else {
+                let more = if extra > 0 { format!(" · +{extra} more") } else { String::new() };
+                let q = if quiet { format!(" · quiet {}", t(view.quiet_ms)) } else { String::new() };
+                format!("▶ {name} · {}{more}{q}", t(top.ms))
+            }
+        }
+        LiveState::Receiving => {
+            let body = view.active.iter().find(|s| s.ph == Phase::Body);
+            let ms = body.map_or(0, |s| s.ms);
+            // The live view carries no body byte count (`LiveSpan.out_bytes` is
+            // tool output only), so the byte figure of §2.3 is omitted rather
+            // than shown from the wrong counter.
+            if narrow { format!("recv {}", t(ms)) } else { format!("receiving {}", t(ms)) }
+        }
+        LiveState::Headers => {
+            let ms = span_ms(Phase::Headers).unwrap_or(0);
+            match (retry, narrow) {
+                (Some(r), true) => format!("retry#{} hdr {}", r.try_ + 1, t(ms)),
+                (Some(r), false) => format!(
+                    "provider unavailable · {} · try {} · waiting for response headers {}",
+                    recorded(&retry), r.try_ + 1, t(ms)
+                ),
+                (None, true) => format!("wait hdr {}", t(ms)),
+                (None, false) => format!("waiting for response headers {}", t(ms)),
+            }
+        }
+        LiveState::Local => {
+            let ms = view.progress_age_ms.min(view.elapsed_ms);
+            if narrow { format!("local {}", t(ms)) } else { format!("working (local) {}", t(ms)) }
+        }
+        LiveState::NoData => if narrow { "running".into() } else { "running · no live data".into() },
+    }
+}
+
+/// The recorded HTTP status or network cause of an open retry, as fixed text.
+/// Never provider text. Falls back to `network error` without either.
+fn recorded(retry: &Option<crate::agent::worker_timeline::RetryInfo>) -> String {
+    match retry {
+        Some(r) => match (r.status, r.cause) {
+            (Some(status), _) => status.to_string(),
+            (None, Some(cause)) => cause.label().to_string(),
+            (None, None) => "network error".into(),
+        },
+        None => "network error".into(),
+    }
+}
+
 /// Live status, not the historical activity log.
 fn status_text(info: &AgentInfo, now: Instant) -> String {
+    status_text_at(info, now, usize::MAX)
+}
+
+/// [`status_text`] for a known column width. With a live timeline view the
+/// §2.2 state machine decides; legacy workers keep the old `Phase` text.
+fn status_text_at(info: &AgentInfo, now: Instant, cols: usize) -> String {
+    if let Some(view) = &info.live {
+        // A live view for a non-running agent: the registry state (queued,
+        // finished, …) still wins, as before.
+        match info.state {
+            AgentState::Running => return live_status_text(view, cols),
+            AgentState::Queued => return "queued".to_string(),
+            other => return info.outcome.clone().unwrap_or_else(|| other.as_str().to_string()),
+        }
+    }
     match info.state {
         AgentState::Running => match (&info.provider, &info.phase) {
             (Some(p), _) => p.describe(now),
@@ -1279,7 +1432,8 @@ fn agent_line(info: &AgentInfo, name_w: usize, width: usize, now: Instant) -> St
     let left = if width < 40 {
         format!("{WORKER_GLYPH} {who}{name}")
     } else {
-        format!("{WORKER_GLYPH} {who}{name}{name_pad}  {}", info.activity.last().cloned().unwrap_or_else(|| status_text(info, now)))
+        let text = if info.live.is_some() { status_text_at(info, now, width) } else { info.activity.last().cloned().unwrap_or_else(|| status_text(info, now)) };
+        format!("{WORKER_GLYPH} {who}{name}{name_pad}  {text}")
     };
     let total = info.total_steps();
     let busy = info.state == AgentState::Running && !info.has_progress();
@@ -1532,7 +1686,7 @@ fn worker_row(info: &AgentInfo, name_w: usize, width: usize, now: Instant, index
         room = push(Span::styled(count, st));
     }
     if width >= 40 && info.state != AgentState::Queued && room >= 8 {
-        push(Span::styled(format!("  {}", truncate_to_width(&status_text(info, now), room - 2)), Style::default().fg(Color::Gray)));
+        push(Span::styled(format!("  {}", truncate_to_width(&status_text_at(info, now, width), room - 2)), Style::default().fg(Color::Gray)));
     }
     (ratatui::text::Line::from(spans), content_col)
 }
@@ -1579,7 +1733,7 @@ fn running_detail_rows(info: &AgentInfo, width: usize, content_col: usize, now: 
     let mut extra = Vec::new();
     if remaining >= 5 {
         push(Span::raw("  "));
-        let activity = status_text(info, now);
+        let activity = status_text_at(info, now, width);
         let in_flight = match &info.phase { Phase::InFlight(tool) => Some(tool), _ => None };
         let clock = in_flight.and_then(|t| t.started)
             .map(|t| format!(" · {}s", now.saturating_duration_since(t).as_secs())).unwrap_or_default();
@@ -3154,5 +3308,212 @@ mod provider_state_tests {
     fn describe_keeps_the_cooldown_token_last() {
         let s = ProviderState { failures: 2, continuations: 1, category: "transport error".into(), diag: Default::default(), cooldown_until: None, last_failure_at: None };
         assert!(s.describe(Instant::now()).ends_with("retrying"));
+    }
+}
+
+#[cfg(test)]
+mod live_strip_tests {
+    //! Design §2 (M2): the live strip is driven by `LiveView`, not by the
+    //! 10-minute event decay. T16/T18/T19/T20.
+    use super::*;
+    use crate::agent::worker_timeline::{live_view, Fields, Id, Ids, Kind, LiveState, Outcome, Phase, TimelineLine, ToolKind};
+
+    fn id(n: u8) -> Id {
+        let mut bytes = [0u8; 16];
+        bytes[0] = n;
+        bytes[15] = n;
+        Id::from_hex(&bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()).unwrap()
+    }
+
+    /// Journal: request 9 gets a 429 at try 0, a 20 s retry wait, then try 1.
+    fn retried_request(proc: Id) -> Vec<TimelineLine> {
+        vec![
+            TimelineLine::new(Kind::Boot, proc, 1, 100),
+            TimelineLine::new(Kind::Begin, proc, 2, 100).span(0, Phase::Request)
+                .ids(Ids { req: Some(9), ..Ids::default() }),
+            TimelineLine::new(Kind::Begin, proc, 3, 100).span(1, Phase::Headers)
+                .ids(Ids { req: Some(9), try_: Some(0), ..Ids::default() }),
+            TimelineLine::new(Kind::End, proc, 4, 5_000).span(1, Phase::Headers)
+                .ids(Ids { req: Some(9), try_: Some(0), ..Ids::default() })
+                .outcome(Outcome::Error).fields(Fields::failure(Some(429), None)).from_mono(100),
+            TimelineLine::new(Kind::Begin, proc, 5, 5_000).span(2, Phase::RetryWait)
+                .ids(Ids { req: Some(9), try_: Some(0), ..Ids::default() })
+                .fields(Fields { wait_ms: Some(20_000), status: Some(429), ..Fields::default() }),
+            TimelineLine::new(Kind::End, proc, 6, 25_000).span(2, Phase::RetryWait)
+                .ids(Ids { req: Some(9), try_: Some(0), ..Ids::default() })
+                .outcome(Outcome::Ok).from_mono(5_000),
+        ]
+    }
+
+    /// T16: after try 1 succeeds the strip must stop saying `provider unavailable`
+    /// even 9 minutes later, while a tool keeps running.
+    #[test]
+    fn t16_stale_retry_is_cleared_by_a_successful_try() {
+        let proc = id(1);
+        let mut lines = retried_request(proc);
+        lines.push(TimelineLine::new(Kind::Recovered, proc, 7, 26_000).ids(Ids { req: Some(9), try_: Some(1), ..Ids::default() }));
+        lines.push(TimelineLine::new(Kind::End, proc, 8, 30_000).span(0, Phase::Request)
+            .ids(Ids { req: Some(9), ..Ids::default() }).outcome(Outcome::Ok).from_mono(100));
+        lines.push(TimelineLine::new(Kind::Begin, proc, 9, 30_000).span(3, Phase::Tool).tool(ToolKind::Bash));
+        let view = live_view(&lines, 570_000);
+        assert_eq!(view.state, LiveState::Tool);
+        assert!(!view.provider_unavailable());
+        let text = live_status_text(&view, 80);
+        assert!(text.starts_with("▶ bash · "), "{text}");
+        assert!(text.contains("· quiet "), "{text}");
+        assert!(!text.contains("provider unavailable") && !text.contains("retry"), "{text}");
+    }
+
+    /// T18: a retry recorded by a process that has since exited is not shown.
+    #[test]
+    fn t18_retry_from_exited_proc_is_not_shown() {
+        let supervisor = id(9);
+        let a = id(1);
+        let b = id(2);
+        let dispatch = id(7);
+        let mut lines = vec![
+            TimelineLine::new(Kind::RunStart, supervisor, 0, 0).dispatch(dispatch),
+            TimelineLine::new(Kind::ProcStart, supervisor, 1, 100).dispatch(dispatch).target(a),
+            TimelineLine::new(Kind::Boot, a, 2, 100),
+            TimelineLine::new(Kind::Begin, a, 3, 1_000).span(0, Phase::RetryWait)
+                .ids(Ids { req: Some(3), try_: Some(0), ..Ids::default() })
+                .fields(Fields::failure(Some(429), None)),
+        ];
+        lines.push(TimelineLine::new(Kind::ProcExit, supervisor, 4, 5_000).dispatch(dispatch).target(a).outcome(Outcome::Interrupted));
+        lines.push(TimelineLine::new(Kind::ProcStart, supervisor, 5, 5_000).dispatch(dispatch).target(b).ids(Ids { cont: Some(1), ..Ids::default() }));
+        lines.push(TimelineLine::new(Kind::Boot, b, 6, 5_100));
+        lines.push(TimelineLine::new(Kind::Begin, b, 7, 5_100).span(0, Phase::Tool).tool(ToolKind::Bash));
+        let view = live_view(&lines, 60_000);
+        assert!(view.retry.is_none());
+        let text = live_status_text(&view, 80);
+        assert!(!text.contains("provider unavailable") && !text.contains("retry"), "{text}");
+    }
+
+    /// T19: exact strings at 80 and 40 columns for the states we can build
+    /// from a journal, plus the forbidden-word check on every one.
+    #[test]
+    fn t19_status_strings_match_the_design_table() {
+        let proc = id(1);
+        // Headers wait, no failure.
+        let mut lines = vec![
+            TimelineLine::new(Kind::Boot, proc, 1, 0),
+            TimelineLine::new(Kind::Begin, proc, 2, 0).span(0, Phase::Request).ids(Ids { req: Some(1), ..Ids::default() }),
+            TimelineLine::new(Kind::Begin, proc, 3, 0).span(1, Phase::Headers).ids(Ids { req: Some(1), try_: Some(0), ..Ids::default() }),
+        ];
+        let v = live_view(&lines, 41_000);
+        assert_eq!(v.state, LiveState::Headers);
+        assert_eq!(live_status_text(&v, 80), "waiting for response headers 41s");
+        assert_eq!(live_status_text(&v, 40), "wait hdr 41s");
+
+        // Receiving.
+        lines.push(TimelineLine::new(Kind::End, proc, 4, 2_000).span(1, Phase::Headers).ids(Ids { req: Some(1), try_: Some(0), ..Ids::default() }).outcome(Outcome::Ok).from_mono(0));
+        lines.push(TimelineLine::new(Kind::Begin, proc, 5, 2_000).span(2, Phase::Body).ids(Ids { req: Some(1), try_: Some(0), ..Ids::default() }));
+        lines.push(TimelineLine::new(Kind::Progress, proc, 6, 14_000).span(2, Phase::Body).fields(Fields { bytes: Some(48 * 1024), ..Fields::default() }));
+        let v = live_view(&lines, 14_000);
+        assert_eq!(v.state, LiveState::Receiving);
+        assert_eq!(live_status_text(&v, 80), "receiving 12s");
+        assert_eq!(live_status_text(&v, 40), "recv 12s");
+
+        // Tool with quiet >= 60s.
+        let tool_proc = id(2);
+        let tool_lines = vec![
+            TimelineLine::new(Kind::Boot, tool_proc, 1, 0),
+            TimelineLine::new(Kind::Begin, tool_proc, 2, 0).span(3, Phase::Tool).tool(ToolKind::Bash),
+        ];
+        let v = live_view(&tool_lines, 723_000);
+        assert_eq!(v.state, LiveState::Tool);
+        assert_eq!(live_status_text(&v, 80), "▶ bash · 12m03s · quiet 12m03s");
+        assert_eq!(live_status_text(&v, 40), "▶ bash 12m quiet 12m");
+
+        // Tool with quiet under 60s: no quiet suffix.
+        let v = live_view(&tool_lines, 30_000);
+        assert_eq!(live_status_text(&v, 80), "▶ bash · 30s");
+        assert_eq!(live_status_text(&v, 40), "▶ bash 30s");
+
+        // Two tools: the longest is named, the rest counted.
+        let mut multi = tool_lines.clone();
+        multi.push(TimelineLine::new(Kind::Begin, tool_proc, 3, 500).span(4, Phase::Tool).tool(ToolKind::Read));
+        let v = live_view(&multi, 10_000);
+        assert_eq!(live_status_text(&v, 80), "▶ bash · 10s · +1 more");
+        assert_eq!(live_status_text(&v, 40), "▶ bash +1 10s");
+
+        // Paused and retry wait with an open request (status 429, try 1).
+        let mut paused = vec![
+            TimelineLine::new(Kind::Boot, proc, 1, 0),
+            TimelineLine::new(Kind::Begin, proc, 2, 0).span(5, Phase::Pause),
+        ];
+        let v = live_view(&paused, 90_000);
+        assert_eq!(v.state, LiveState::Paused);
+        assert_eq!(live_status_text(&v, 80), "paused 1m30s");
+        assert_eq!(live_status_text(&v, 40), "paused 1m");
+        paused.clear();
+
+        let proc_r = id(3);
+        let retry_lines = retried_request(proc_r);
+        let v = live_view(&retry_lines[..5], 6_000);
+        assert_eq!(v.state, LiveState::RetryWait);
+        assert_eq!(live_status_text(&v, 80), "provider unavailable · last: 429 · retry in 19s (try 1)");
+        assert_eq!(live_status_text(&v, 40), "retry in 19s");
+
+        // Words that must never reach the strip.
+        for text in [
+            live_status_text(&live_view(&retry_lines[..5], 6_000), 80),
+            live_status_text(&v, 40),
+        ] {
+            let lower = text.to_ascii_lowercase();
+            for word in ["stuck", "hung", "deadlock", "thinking"] {
+                assert!(!lower.contains(word), "{text}");
+            }
+        }
+    }
+
+    /// T17: a supervisor continuation cooldown shows `continuing …` while the
+    /// cooldown span is open, and the new process's `boot` clears it.
+    #[test]
+    fn t17_continuation_cooldown_clears_on_boot() {
+        use crate::agent::worker_timeline::{Ids, TimelineLine};
+        let supervisor = id(9);
+        let child_a = id(1);
+        let child_b = id(2);
+        let dispatch = id(7);
+        let mut lines = vec![
+            TimelineLine::new(Kind::RunStart, supervisor, 0, 0).dispatch(dispatch),
+            TimelineLine::new(Kind::ProcStart, supervisor, 1, 100).dispatch(dispatch).target(child_a),
+            TimelineLine::new(Kind::Boot, child_a, 2, 100),
+            TimelineLine::new(Kind::ProcExit, supervisor, 3, 5_000).dispatch(dispatch).target(child_a).outcome(Outcome::Interrupted),
+            // Supervisor cooldown before the continuation: a supervisor-level retry_wait span.
+            TimelineLine::new(Kind::Begin, supervisor, 4, 5_000).span(7, Phase::RetryWait)
+                .dispatch(dispatch).ids(Ids { cont: Some(2), ..Ids::default() })
+                .fields(Fields { wait_ms: Some(30_000), ..Fields::default() }),
+        ];
+        let during = live_view(&lines, 15_000);
+        assert_eq!(during.state, LiveState::Continuing, "the cooldown is open");
+        assert!(live_status_text(&during, 80).starts_with("continuing"), "{}", live_status_text(&during, 80));
+
+        // The new process boots: the cooldown span is ended by the next process's start.
+        lines.push(TimelineLine::new(Kind::End, supervisor, 5, 35_000).span(7, Phase::RetryWait)
+            .dispatch(dispatch).outcome(Outcome::Ok).from_mono(5_000));
+        lines.push(TimelineLine::new(Kind::ProcStart, supervisor, 6, 35_000).dispatch(dispatch).target(child_b));
+        lines.push(TimelineLine::new(Kind::Boot, child_b, 7, 35_100));
+        let after = live_view(&lines, 36_000);
+        assert_ne!(after.state, LiveState::Continuing, "boot clears the continuation");
+        assert!(!live_status_text(&after, 80).contains("continuing"));
+    }
+
+    /// T20: a worker without `timeline.jsonl` keeps the legacy `Phase`/`ProviderState`
+    /// text, exactly as before.
+    #[test]
+    fn t20_legacy_worker_without_a_timeline_keeps_the_old_text() {
+        let now = Instant::now();
+        let entry = AgentEntry {
+            route: Default::default(), id: "a1".into(), pid: None, transcript_start: None,
+            state: AgentState::Running, started: now, finished: None,
+            dir: std::env::temp_dir().join(format!("nanopi-t20-{}", std::process::id())),
+        };
+        let mut view = AgentsView::new();
+        view.refresh(&[entry], now);
+        let info = &view.agents()[0];
+        assert!(info.live.is_none(), "no timeline file means no live view");
+        assert_eq!(status_text(info, now), "starting…");
     }
 }

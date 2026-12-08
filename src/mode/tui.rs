@@ -1295,6 +1295,15 @@ struct App {
     /// The watched-set of the last "check unavailable" line: the line prints
     /// once per state, not again on every 120 s retry while nothing changed.
     agent_watch_unavailable_seen: Option<Vec<String>>,
+    /// Per-agent live timeline readers, filled by the background poll
+    /// (`poll_agent_timelines`); the UI tick only copies their last view.
+    agent_timelines: std::collections::HashMap<String, AgentTimelineCache>,
+    /// Deterministic watchdog dedup state (design §3.1). Memory only.
+    agent_watchdog: crate::agent_watch::WatchdogNotifier,
+    /// Per-process key for argument fingerprints (design §3.2). Memory only.
+    agent_watchdog_key: crate::agent_watch::RunKey,
+    /// Resolved `[watchdog]` policy, loaded at startup (`config::WatchdogConfig`).
+    watchdog_cfg: crate::config::WatchdogConfig,
     settings_menu: Option<MenuState<SettingsRow>>,
     keybindings_menu: Option<MenuState<crate::keys::ActionId>>,
     capture_key_for: Option<crate::keys::ActionId>,
@@ -1600,6 +1609,9 @@ impl App {
         history_path: PathBuf,
     ) -> Self {
         let (ask_user_tool, ask_user_rx) = crate::tool::ask_user::channel();
+        // Read once at startup, not per tick: the watchdog policy is fixed for
+        // the session (design §3.1).
+        let watchdog_cfg = crate::config::load_config(&cwd).unwrap_or_default().watchdog_config();
         Self {
             input: TextBuffer::with_history(history_path),
             palette: None,
@@ -1650,6 +1662,10 @@ impl App {
             agent_watch_warned: std::collections::HashSet::new(),
             agent_watch_scan_due: None,
             agent_watch_unavailable_seen: None,
+            agent_timelines: std::collections::HashMap::new(),
+            agent_watchdog: crate::agent_watch::WatchdogNotifier::default(),
+            agent_watchdog_key: crate::agent_watch::RunKey::random(),
+            watchdog_cfg,
             settings_menu: None,
             keybindings_menu: None,
             capture_key_for: None,
@@ -4862,13 +4878,13 @@ async fn run_app(
                 // handling, so the strip can never race ahead of or
                 // stall independent of the registry's own pace.
                 let was_empty = app.agents_view.is_empty();
-                if let Some(reg) = crate::agent_registry::global() {
-                    app.agents_view.refresh(&reg.snapshot(), std::time::Instant::now());
-                }
+                let registry_snapshot = crate::agent_registry::global().map(|reg| reg.snapshot()).unwrap_or_default();
+                app.agents_view.refresh(&registry_snapshot, std::time::Instant::now());
                 let became_empty = !was_empty && app.agents_view.is_empty();
                 reset_strip_expanded_on_became_empty(app, became_empty);
                 // One shared status check for every live agent.
                 let watch_wrote_scrollback = poll_agent_watch(term, app, &agent_slot, idle)?;
+                poll_agent_timelines(app, &registry_snapshot);
                 // The live agent panel follows its agent's transcript.
                 if let Some(p) = app.agent_panel.as_mut() {
                     let snap = crate::agent_registry::global().map(|r| r.snapshot()).unwrap_or_default();
@@ -8727,6 +8743,146 @@ fn sync_wakeup_tool(app: &mut App, agent_slot: &Arc<Mutex<Option<Agent>>>, pace:
 
 // ── shared agent status check ─────────────────────────────────────────
 
+/// One worker's timeline reader and its last view (design §2.4). Memory only.
+pub struct AgentTimelineCache {
+    dir: std::path::PathBuf,
+    /// Reader and line buffer. `None` while a read is running on the blocking
+    /// pool; they come back with the result.
+    state: Option<(crate::agent::worker_timeline::TimelineReader, Vec<crate::agent::worker_timeline::TimelineLine>)>,
+    /// The read in flight, if any.
+    pending: Option<tokio::task::JoinHandle<(crate::agent::worker_timeline::TimelineReader, Vec<crate::agent::worker_timeline::TimelineLine>, crate::agent::worker_timeline::LiveView, (u64, u64, u64), (u64, u64), Option<u64>, Option<(Option<f64>, u64, u64)>, crate::agent_watch::RecordedCalls)>>,
+    /// When the journal was last read; gates the next read (1 s / 5 s).
+    last_read: Option<std::time::Instant>,
+    /// The last view. `None` for a legacy worker (no journal on disk).
+    pub view: Option<crate::agent::worker_timeline::LiveView>,
+    /// Retry counters derived from the journal (`agent_watch::retry_counters`).
+    pub counters: (u64, u64, u64),
+    /// p90 of the active bash class from the local baseline, when known.
+    pub tool_p90: Option<u64>,
+    /// Reconciled unknown share, unknown ms and coverage ms (`unknown_high`).
+    pub unknown: Option<(Option<f64>, u64, u64)>,
+    /// Calls already recorded to the baseline (keyed hashes, memory only).
+    pub recorded: crate::agent_watch::RecordedCalls,
+    /// Consecutive edit/write failures and identical failing bash calls, read
+    /// from the transcript tail (`agent_watch::failure_runs`). Memory only.
+    pub failure_runs: (u64, u64),
+}
+
+/// `~/.nanopi/cache`, where the local baseline and its key live (design §3.2).
+fn baseline_dir() -> Option<std::path::PathBuf> {
+    crate::paths::nanopi_home().map(|h| h.join("cache"))
+}
+
+/// Command class of the most recent bash call in a transcript tail, parsed in
+/// memory only (design §3.2). Empty when there is none.
+fn last_bash_class(transcript: &std::path::Path) -> String {
+    let (lines, _) = crate::mode::agents_strip::read_tail_lines(transcript);
+    lines.iter().rev()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .find(|v| v["type"] == "tool_call" && v["tool_name"] == "bash")
+        .and_then(|v| v["arguments"]["command"].as_str().map(crate::agent_watch::command_class))
+        .unwrap_or_default()
+}
+
+/// Repo label for the baseline scope: the worker's working directory from its
+/// transcript `session` line. Hashed by the caller before use; never stored.
+/// Without a session line the worker directory itself stands in.
+fn repo_label(dir: &std::path::Path) -> String {
+    crate::mode::agents_strip::worker_cwd(&dir.join("transcript.jsonl"))
+        .unwrap_or_else(|| dir.to_string_lossy().into_owned())
+}
+
+/// Refresh the per-agent timeline caches for this tick (design §2.4). The UI
+/// tick never reads files here: reads run on the blocking pool, gated by
+/// `agent_watch::timeline_scan_due`, and their results are taken on a later
+/// tick. The view is then copied into each `AgentInfo`.
+fn poll_agent_timelines(app: &mut App, snapshot: &[crate::agent_registry::AgentEntry]) {
+    let now = std::time::Instant::now();
+    let visible: std::collections::HashSet<String> = app.agents_view.agents().iter()
+        .filter(|a| !a.state.is_terminal())
+        .map(|a| a.id.clone())
+        .collect();
+    app.agent_timelines.retain(|id, _| snapshot.iter().any(|e| &e.id == id));
+    for entry in snapshot {
+        let live = !entry.state.is_terminal();
+        let is_visible = visible.contains(&entry.id);
+        let cache = app.agent_timelines.entry(entry.id.clone()).or_insert_with(|| AgentTimelineCache {
+            dir: entry.dir.clone(),
+            state: Some((crate::agent::worker_timeline::TimelineReader::new(&entry.dir), Vec::new())),
+            pending: None,
+            last_read: None,
+            view: None,
+            counters: (0, 0, 0),
+            failure_runs: (0, 0),
+            tool_p90: None,
+            unknown: None,
+            recorded: crate::agent_watch::RecordedCalls::default(),
+        });
+        // Collect a finished read first: it hands back the reader and lines.
+        if cache.pending.as_ref().is_some_and(|h| h.is_finished()) {
+            if let Some(handle) = cache.pending.take() {
+                match futures_util::FutureExt::now_or_never(handle) {
+                    Some(Ok((reader, lines, view, counters, runs, p90, unknown, seen))) => {
+                        cache.recorded = seen;
+                        cache.unknown = unknown;
+                        cache.tool_p90 = p90;
+                        cache.counters = counters;
+                        cache.failure_runs = runs;
+                        cache.state = Some((reader, lines));
+                        cache.view = Some(view);
+                    }
+                    // A panicked read lost its reader; start again from byte 0.
+                    // The journal's `(proc, seq)` keys keep a repeat harmless.
+                    _ => cache.state = Some((crate::agent::worker_timeline::TimelineReader::new(&cache.dir), Vec::new())),
+                }
+            }
+        }
+        if cache.pending.is_some() || !crate::agent_watch::timeline_scan_due(cache.last_read, now, is_visible, live) {
+            continue;
+        }
+        let Some((mut reader, mut lines)) = cache.state.take() else { continue };
+        cache.last_read = Some(now);
+        let dir = cache.dir.clone();
+        let now_mono = crate::agent::worker_timeline::mono_now();
+        let key = app.agent_watchdog_key.clone_handle();
+        let transcript = dir.join("transcript.jsonl");
+        let mut seen = std::mem::take(&mut cache.recorded);
+        cache.pending = Some(tokio::task::spawn_blocking(move || {
+            let view = crate::agent_watch::read_timeline(&dir, &mut reader, &mut lines, now_mono);
+            let counters = crate::agent_watch::retry_counters(&lines, now_mono);
+            let runs = crate::agent_watch::failure_runs(&transcript, &key, 0);
+            // Successful durations feed the local baseline (design §3.2); best-effort.
+            if let Some(base) = baseline_dir() {
+                let local = crate::agent_watch::local_key(&base.join("baseline.key")).unwrap_or_default();
+                let repo = repo_label(&dir);
+                let samples = crate::agent_watch::completed_durations(&transcript, &local, &repo, 0);
+                crate::agent_watch::update_baseline(&base.join("tool-durations.json"), &samples, &mut seen, now_mono);
+            }
+            // The active bash class's p90, read back from the baseline (design §3.2).
+            let p90 = match (baseline_dir(), crate::mode::agents_strip::worker_cwd(&transcript)) {
+                (Some(base), Some(_)) => {
+                    let local = crate::agent_watch::local_key(&base.join("baseline.key")).unwrap_or_default();
+                    let scope = crate::agent_watch::hex16(&crate::agent_watch::keyed_label(&local, &repo_label(&dir)));
+                    let class = crate::agent_watch::hex16(&crate::agent_watch::keyed_label(&local, &last_bash_class(&transcript)));
+                    crate::agent_watch::tool_p90(&base.join("tool-durations.json"), &scope, &class, "bash")
+                }
+                _ => None,
+            };
+            // Reconciled unknown share (design §5.1, §3.2 unknown_high), when a summary exists.
+            let unknown = crate::agent::worker_timeline::summary(&dir)
+                .map(|sum| (sum.unknown_pct(), sum.unknown_ms, sum.coverage_ms));
+            (reader, lines, view, counters, runs, p90, unknown, seen)
+        }));
+    }
+    // Publish the last view of each live agent into the strip. A worker with
+    // no timeline keeps `live: None`, so the legacy text applies (T20).
+    for info in app.agents_view.agents_mut() {
+        if let Some(cache) = app.agent_timelines.get(&info.id) {
+            info.live = cache.view.clone();
+        }
+    }
+}
+
 type AgentWatchResult = Result<(crate::agent_watch::Decision, crate::event::Usage), String>;
 
 struct AgentWatchTask {
@@ -8789,12 +8945,64 @@ fn poll_agent_watch(
     if crate::agent_watch::warning_scan_due(app.agent_watch_scan_due, now, live) {
         app.agent_watch_scan_due = Some(now);
         let statuses = crate::agent_watch::snapshot(&snap, now);
+        let mut thresholds = crate::agent_watch::Thresholds::from_config(&app.watchdog_cfg);
+        // stream_silence: max(floor, 0.5 x the adapter's idle timeout) (design §3.2).
+        let idle_secs = std::env::var("NANOPI_STREAM_IDLE_TIMEOUT_SECS").ok().and_then(|v| v.trim().parse::<u64>().ok());
+        thresholds.stream_silence_ms = crate::agent_watch::stream_silence_threshold(thresholds.stream_silence_ms, idle_secs);
+        let mut findings = Vec::new();
         for st in &statuses {
-            if let Some(w) = crate::agent_watch::deterministic_warning(st) {
-                let key = format!("{}:{w}", st.id);
-                if !app.agent_watch_warned.contains(&key) {
-                    app.agent_watch_lines.push((format!("⚠ {} · {w}", st.id), Color::Yellow));
-                    app.agent_watch_warned.insert(key);
+            // New rules supersede the legacy warning when a live view exists
+            // (design §3.3); legacy workers keep `deterministic_warning`.
+            let view = app.agent_timelines.get(&st.id).and_then(|c| c.view.clone());
+            match view {
+                Some(view) if app.watchdog_cfg.enabled => {
+                    let (retries, wait, cont) = app.agent_timelines.get(&st.id).map_or((0, 0, 0), |c| c.counters);
+                    let (edit, same) = app.agent_timelines.get(&st.id).map_or((0, 0), |c| c.failure_runs);
+                    let ev = crate::agent_watch::Evidence {
+                        agent: st.id.clone(),
+                        view: Some(view),
+                        retries_10m: retries,
+                        retry_wait_ms: wait,
+                        continuations: cont,
+                        tool_has_output: app.agent_timelines.get(&st.id).and_then(|c| c.view.as_ref()).is_some_and(crate::agent_watch::tool_has_output),
+                        edit_failures: edit,
+                        same_call_failures: same,
+                        unknown_pct: app.agent_timelines.get(&st.id).and_then(|c| c.unknown).and_then(|u| u.0),
+                        unknown_ms: app.agent_timelines.get(&st.id).and_then(|c| c.unknown).map_or(0, |u| u.1),
+                        coverage_ms: app.agent_timelines.get(&st.id).and_then(|c| c.unknown).map_or(0, |u| u.2),
+                        tool_p90_ms: app.agent_timelines.get(&st.id).and_then(|c| c.tool_p90),
+                        exiting: snap.iter().any(|e| e.id == st.id && e.finished.is_some_and(|t| now.saturating_duration_since(t) < std::time::Duration::from_secs(2))),
+                        ..Default::default()
+                    };
+                    findings.extend(crate::agent_watch::evaluate(&ev, &thresholds));
+                }
+                Some(_) => {}
+                None => {
+                    if let Some(w) = crate::agent_watch::deterministic_warning(st) {
+                        let key = format!("{}:{w}", st.id);
+                        if !app.agent_watch_warned.contains(&key) {
+                            app.agent_watch_lines.push((format!("⚠ {} · {w}", st.id), Color::Yellow));
+                            app.agent_watch_warned.insert(key);
+                        }
+                    }
+                }
+            }
+        }
+        // Dedup per dispatch (design §3.1). Notify only: nothing is cancelled,
+        // killed or steered. Each report goes to the scrollback and, as one
+        // batched note, to the orchestrator's outbox (the agent-report channel).
+        let notices = app.agent_watchdog.observe("watchdog", &findings, now);
+        for notice in notices {
+            match notice {
+                crate::agent_watch::Notice::Report { message, severity, .. } => {
+                    let colour = if severity == crate::agent_watch::Severity::Warn { Color::Yellow } else { Color::DarkGray };
+                    app.agent_watch_lines.push((format!("⊙ {message}"), colour));
+                    if let Some(reg) = crate::agent_registry::global() {
+                        reg.push_entry(format!("[watchdog] {message}"));
+                    }
+                }
+                crate::agent_watch::Notice::Cleared { message, .. } => {
+                    app.agent_watch_lines.push((format!("⊙ {message}"), Color::DarkGray));
                 }
             }
         }

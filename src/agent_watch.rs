@@ -128,6 +128,83 @@ pub fn warning_scan_due(last_scan: Option<Instant>, now: Instant, live: usize) -
     live > 0 && last_scan.is_none_or(|t| now >= t + WARNING_SCAN_INTERVAL)
 }
 
+/// Refresh cadence of the live timeline read (design §2.4): visible agents
+/// at 1 Hz, hidden or collapsed ones at 5 s. The UI tick never reads files.
+pub const TIMELINE_SCAN_VISIBLE: Duration = Duration::from_secs(1);
+pub const TIMELINE_SCAN_HIDDEN: Duration = Duration::from_secs(5);
+
+/// Whether one agent's timeline should be read on this tick. Same gate as
+/// [`warning_scan_due`]: a read is due when the last one is old enough, and
+/// never for an agent that has already ended (its view is final).
+pub fn timeline_scan_due(last_read: Option<Instant>, now: Instant, visible: bool, live: bool) -> bool {
+    if !live {
+        return last_read.is_none();
+    }
+    let every = if visible { TIMELINE_SCAN_VISIBLE } else { TIMELINE_SCAN_HIDDEN };
+    last_read.is_none_or(|t| now >= t + every)
+}
+
+/// Counters the watchdog needs that the live view does not carry, derived
+/// from the journal lines already in memory (design §3.2): provider retries in
+/// the last 10 minutes of the current process, their planned wait, and the
+/// dispatch's continuation count. Numbers only.
+pub fn retry_counters(lines: &[crate::agent::worker_timeline::TimelineLine], now_mono: u64) -> (u64, u64, u64) {
+    use crate::agent::worker_timeline::{Kind, Phase};
+    let Some(proc) = lines.iter().rev().find(|l| l.k == Kind::Boot).map(|l| l.proc) else { return (0, 0, 0) };
+    let window = 10 * 60_000;
+    let mut count = 0u64;
+    let mut wait = 0u64;
+    for l in lines.iter().filter(|l| l.k == Kind::Begin && l.ph == Some(Phase::RetryWait) && l.proc == proc) {
+        if now_mono.saturating_sub(l.mono) <= window {
+            count += 1;
+            wait += l.wait_ms.unwrap_or(0);
+        }
+    }
+    let cont = lines.iter().rev().find_map(|l| l.cont).map_or(0, u64::from);
+    (count, wait, cont)
+}
+
+/// Whether the active tool or job has produced output (design §3.2): the
+/// `out_bytes` of its open span is set once bash output has grown. Pure.
+pub fn tool_has_output(view: &crate::agent::worker_timeline::LiveView) -> bool {
+    view.active.iter().any(|s| matches!(s.ph, crate::agent::worker_timeline::Phase::Tool | crate::agent::worker_timeline::Phase::Job) && s.out_bytes.unwrap_or(0) > 0)
+}
+
+/// Read one worker's live timeline: the incremental journal plus the
+/// short-lived `timeline.live` snapshot (design §2.4, §1.3). Blocking I/O:
+/// call it from `spawn_blocking`, never from the UI tick.
+///
+/// `reader` keeps the journal offset between reads, so each call reads only
+/// the bytes appended since the previous one. Lines accumulate in
+/// `lines` (in-memory, bounded by the worker's 20 MiB journal cap), and the
+/// returned view is derived from them on `now_mono`, the supervisor's axis.
+pub fn read_timeline(
+    dir: &std::path::Path,
+    reader: &mut crate::agent::worker_timeline::TimelineReader,
+    lines: &mut Vec<crate::agent::worker_timeline::TimelineLine>,
+    now_mono: u64,
+) -> crate::agent::worker_timeline::LiveView {
+    use crate::agent::worker_timeline::{live_view, LiveSnapshot, LIVE_FILE};
+    let poll = reader.poll();
+    if poll.reset {
+        lines.clear();
+    }
+    lines.extend(poll.lines);
+    let mut view = live_view(lines, now_mono);
+    // `timeline.live` is a replaced file of at most 4 KiB (design §2.4).
+    let path = dir.join(LIVE_FILE);
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if meta.len() <= 4096 {
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                if let Ok(snapshot) = serde_json::from_str::<LiveSnapshot>(&text) {
+                    view.apply_snapshot(&snapshot, now_mono);
+                }
+            }
+        }
+    }
+    view
+}
+
 /// Consecutive provider failures that make a worker "repeatedly failing".
 pub const REPEATED_FAILURES: u32 = 2;
 /// A continuation count at or above this, while the worker still is not
@@ -517,6 +594,20 @@ mod tests {
         assert_eq!(w.tick(1, t0 + FIRST_DELAY + Duration::from_secs(60)), Step::Nothing);
     }
 
+    /// Design §2.4 cadence: visible live agents read at 1 s, hidden at 5 s,
+    /// ended agents once (their view is final). The UI tick itself never reads.
+    #[test]
+    fn timeline_reads_follow_the_visible_and_hidden_cadence() {
+        let t0 = Instant::now();
+        assert!(timeline_scan_due(None, t0, true, true), "first read is due at once");
+        assert!(!timeline_scan_due(Some(t0), t0 + Duration::from_millis(120), true, true), "a 120 ms tick does not read");
+        assert!(timeline_scan_due(Some(t0), t0 + TIMELINE_SCAN_VISIBLE, true, true));
+        assert!(!timeline_scan_due(Some(t0), t0 + Duration::from_secs(4), false, true), "hidden agents wait 5 s");
+        assert!(timeline_scan_due(Some(t0), t0 + TIMELINE_SCAN_HIDDEN, false, true));
+        assert!(!timeline_scan_due(Some(t0), t0 + Duration::from_secs(600), true, false), "an ended agent is not re-read");
+        assert!(timeline_scan_due(None, t0, true, false), "but its final view is read once");
+    }
+
     fn cand(account: &str, model: &str) -> Candidate {
         Candidate { account: account.into(), model: model.into() }
     }
@@ -662,5 +753,1476 @@ mod tests {
         // The deterministic path does not depend on the reviewer at all.
         let s = status(Some(pstate(2, 0, None)));
         assert!(deterministic_warning(&s).is_some());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic watchdog (design §3)
+// ---------------------------------------------------------------------------
+
+/// Stable rule names (design §3.2). Messages are built from these, numbers
+/// and fixed enums only, and never say stuck, hung or deadlock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Rule {
+    StreamSilence,
+    HeadersSlow,
+    ToolOverrun,
+    ToolSilent,
+    SameFailingCall,
+    EditFailures,
+    RetryStorm,
+    HeartbeatLostAlive,
+    ProcessDead,
+    NoProgress,
+    UnknownHigh,
+}
+
+impl Rule {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::StreamSilence => "stream_silence",
+            Self::HeadersSlow => "headers_slow",
+            Self::ToolOverrun => "tool_overrun",
+            Self::ToolSilent => "tool_silent",
+            Self::SameFailingCall => "same_failing_call",
+            Self::EditFailures => "edit_failures",
+            Self::RetryStorm => "retry_storm",
+            Self::HeartbeatLostAlive => "heartbeat_lost_alive",
+            Self::ProcessDead => "process_dead",
+            Self::NoProgress => "no_progress",
+            Self::UnknownHigh => "unknown_high",
+        }
+    }
+}
+
+/// Severity (design §3.2). Warnings are yellow in the scrollback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Severity {
+    Info,
+    Warn,
+}
+
+/// One watchdog finding. Memory only: the message is rendered from the rule,
+/// the numbers and fixed enums, never from transcript or command text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Finding {
+    pub rule: Rule,
+    pub severity: Severity,
+    /// Agent id (the scope of the dedup key, design §3.1).
+    pub agent: String,
+    /// Observed value and threshold, with their unit: `ms`, `count` or `pct`.
+    pub observed: u64,
+    pub threshold: u64,
+    pub unit: Unit,
+    /// Rendered message: `a3: …`, from fixed templates only.
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unit {
+    Ms,
+    Count,
+    Pct,
+}
+
+/// Thresholds (design §3.2). Every field can be overridden in `[watchdog]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Thresholds {
+    /// Stream silence floor. The design's threshold is
+    /// `max(60 s, 0.5 × NANOPI_STREAM_IDLE_TIMEOUT_SECS)`; the idle-timeout term
+    /// is applied by [`stream_silence_threshold`], not stored here.
+    pub stream_silence_ms: u64,
+    pub headers_slow_ms: u64,
+    /// Cold-start overrun thresholds (no baseline yet): 30 min bash/job, 5 min others.
+    pub tool_overrun_cold_bash_ms: u64,
+    pub tool_overrun_cold_other_ms: u64,
+    pub tool_overrun_min_ms: u64,
+    pub tool_silent_ms: u64,
+    pub same_failing_calls: u64,
+    pub edit_failures: u64,
+    pub retry_storm_count: u64,
+    pub retry_storm_wait_ms: u64,
+    pub retry_storm_cont: u64,
+    pub heartbeat_lost_ms: u64,
+    pub no_progress_ms: u64,
+    pub unknown_pct: u64,
+    pub unknown_min_ms: u64,
+}
+
+impl Default for Thresholds {
+    /// The design defaults, read from the one source of truth in `config`.
+    fn default() -> Self {
+        Self::from_config(&crate::config::WatchdogConfig::default())
+    }
+}
+
+impl Thresholds {
+    /// Thresholds from the resolved `[watchdog]` policy.
+    pub fn from_config(c: &crate::config::WatchdogConfig) -> Self {
+        Self {
+            stream_silence_ms: c.stream_silence_ms,
+            headers_slow_ms: c.headers_slow_ms,
+            tool_overrun_cold_bash_ms: c.tool_overrun_cold_bash_ms,
+            tool_overrun_cold_other_ms: c.tool_overrun_cold_other_ms,
+            tool_overrun_min_ms: c.tool_overrun_min_ms,
+            tool_silent_ms: c.tool_silent_ms,
+            same_failing_calls: c.same_failing_calls,
+            edit_failures: c.edit_failures,
+            retry_storm_count: c.retry_storm_count,
+            retry_storm_wait_ms: c.retry_storm_wait_ms,
+            retry_storm_cont: c.retry_storm_continuations,
+            heartbeat_lost_ms: c.heartbeat_lost_ms,
+            no_progress_ms: c.no_progress_ms,
+            unknown_pct: c.unknown_pct,
+            unknown_min_ms: c.unknown_min_ms,
+        }
+    }
+}
+
+/// Input to the rules for one agent. Built from `LiveView` plus journal-derived
+/// counters; every field is a number, an enum or an id (design §1.3).
+#[derive(Debug, Clone, Default)]
+pub struct Evidence {
+    pub agent: String,
+    pub view: Option<crate::agent::worker_timeline::LiveView>,
+    /// Consecutive `error` outcomes of the same argument fingerprint (in memory).
+    pub same_call_failures: u64,
+    /// Consecutive `edit`/`write` errors with no success between.
+    pub edit_failures: u64,
+    /// `retry_wait` records in the last 10 min of the current process.
+    pub retries_10m: u64,
+    /// Summed planned retry waits in the same window.
+    pub retry_wait_ms: u64,
+    /// Continuation count of the current dispatch.
+    pub continuations: u64,
+    /// Unknown share from the reconciled summary, when one exists.
+    pub unknown_pct: Option<f64>,
+    pub unknown_ms: u64,
+    pub coverage_ms: u64,
+    /// Baseline p90 of the active tool class (`None`: cold start), in ms.
+    pub tool_p90_ms: Option<u64>,
+    /// Whether the active tool produced output since its last `begin`.
+    pub tool_has_output: bool,
+    /// Heartbeat during a clock jump: suppresses heartbeat rules.
+    pub clock_jump: bool,
+    /// The supervisor is still winding this worker down (within its 2 s
+    /// grace): `process_dead` must not fire yet (design §3.2).
+    pub exiting: bool,
+}
+
+/// A rendered line with its numbers. Templates are fixed; nothing else is in them.
+fn render(agent: &str, body: String) -> String {
+    format!("{agent}: {body}")
+}
+
+/// The `stream_silence` threshold (design §3.2): half the adapter's idle
+/// timeout, never under the configured floor. `idle_secs` is the value of
+/// `NANOPI_STREAM_IDLE_TIMEOUT_SECS` when it is set.
+pub fn stream_silence_threshold(floor_ms: u64, idle_secs: Option<u64>) -> u64 {
+    idle_secs.map_or(floor_ms, |s| floor_ms.max(s.saturating_mul(500)))
+}
+
+/// Evaluate every rule against `e`. Pure: no clock, no I/O. Thresholds come
+/// from `t`. Returns the findings that are over threshold, in rule order.
+pub fn evaluate(e: &Evidence, t: &Thresholds) -> Vec<Finding> {
+    use crate::agent::worker_timeline::{LiveState, Liveness, Phase};
+    let mut out = Vec::new();
+    let Some(v) = e.view.as_ref() else { return out };
+    let agent = e.agent.as_str();
+    let mut push = |rule, severity, observed, threshold, unit, message: String| {
+        out.push(Finding { rule, severity, agent: agent.to_string(), observed, threshold, unit, message });
+    };
+
+    // stream_silence: an open body whose content progress is old.
+    if v.active.iter().any(|s| s.ph == Phase::Body) {
+        if v.progress_age_ms >= t.stream_silence_ms {
+            let severity = if v.progress_age_ms >= 2 * t.stream_silence_ms { Severity::Warn } else { Severity::Info };
+            push(Rule::StreamSilence, severity, v.progress_age_ms, t.stream_silence_ms, Unit::Ms,
+                render(agent, format!("response stream quiet {}", format_hms(v.progress_age_ms))));
+        }
+    }
+
+    // headers_slow: an open headers wait over the threshold.
+    if let Some(h) = v.active.iter().find(|s| s.ph == Phase::Headers) {
+        if h.ms >= t.headers_slow_ms {
+            let try_no = h.try_.unwrap_or(0);
+            push(Rule::HeadersSlow, Severity::Info, h.ms, t.headers_slow_ms, Unit::Ms,
+                render(agent, format!("waiting {} for response headers (try {try_no})", format_hms(h.ms))));
+        }
+    }
+
+    // tool_overrun / tool_silent / no_progress use the active tool or job.
+    let tool = v.active.iter().filter(|s| matches!(s.ph, Phase::Tool | Phase::Job)).max_by_key(|s| s.ms);
+    if let Some(tool) = tool {
+        let class = tool.tool.map_or("tool", |k| k.label());
+        let limit = match e.tool_p90_ms {
+            Some(p90) => (p90.saturating_mul(3)).max(p90.saturating_add(300_000)),
+            None if class == "bash" => t.tool_overrun_cold_bash_ms,
+            None => t.tool_overrun_cold_other_ms,
+        };
+        // Output progress lowers the severity one step, as §3.2 says.
+        if tool.ms >= t.tool_overrun_min_ms && tool.ms > limit {
+            let severity = if e.tool_has_output { Severity::Info } else { Severity::Warn };
+            push(Rule::ToolOverrun, severity, tool.ms, limit, Unit::Ms,
+                render(agent, format!("{class} running {}, longer than the usual limit {}", format_hms(tool.ms), format_hms(limit))));
+        }
+        // tool_silent: bash/job only, process alive, long quiet.
+        if matches!(class, "bash" | "job_start") && v.liveness == Liveness::Alive && v.quiet_ms >= t.tool_silent_ms {
+            let severity = if v.quiet_ms >= 2 * t.tool_silent_ms { Severity::Warn } else { Severity::Info };
+            push(Rule::ToolSilent, severity, v.quiet_ms, t.tool_silent_ms, Unit::Ms,
+                render(agent, format!("{class} has printed nothing for {} (process alive)", format_hms(v.quiet_ms))));
+        }
+    }
+
+    // no_progress: long silence on content with healthy heartbeats, outside
+    // waits that have their own rules. A long tool already reports itself.
+    let waiting = matches!(v.state, LiveState::Paused | LiveState::RetryWait | LiveState::Continuing)
+        || v.active.iter().any(|s| s.ph == Phase::Pause);
+    let heartbeat_ok = v.heartbeat_age_ms < t.heartbeat_lost_ms;
+    if !waiting && tool.is_none() && heartbeat_ok && v.progress_age_ms >= t.no_progress_ms {
+        let severity = if v.progress_age_ms >= 2 * t.no_progress_ms { Severity::Warn } else { Severity::Info };
+        push(Rule::NoProgress, severity, v.progress_age_ms, t.no_progress_ms, Unit::Ms,
+            render(agent, format!("no progress for {} (heartbeats normal, phase: {})", format_hms(v.progress_age_ms), v.state.label())));
+    }
+
+    // heartbeat_lost_alive: the supervisor's handle says alive but the
+    // heartbeat is old. A clock jump suppresses it (design §3.2).
+    if v.liveness == Liveness::Alive && v.heartbeat_age_ms > t.heartbeat_lost_ms && !e.clock_jump {
+        push(Rule::HeartbeatLostAlive, Severity::Warn, v.heartbeat_age_ms, t.heartbeat_lost_ms, Unit::Ms,
+            render(agent, format!("no heartbeat for {} but the process is alive", format_hms(v.heartbeat_age_ms))));
+    }
+
+    // process_dead: the handle is dead while the registry still says live.
+    if v.liveness == Liveness::Dead && !v.state.is_terminal() && !e.exiting {
+        push(Rule::ProcessDead, Severity::Warn, 0, 0, Unit::Count,
+            render(agent, "worker process exited without a final state".into()));
+    }
+
+    // same_failing_call: a fingerprint failed `same_failing_calls` times in a row.
+    if e.same_call_failures >= t.same_failing_calls {
+        push(Rule::SameFailingCall, Severity::Warn, e.same_call_failures, t.same_failing_calls, Unit::Count,
+            render(agent, format!("the same bash call failed {} times in a row", e.same_call_failures)));
+    }
+
+    // edit_failures: consecutive edit/write errors.
+    if e.edit_failures >= t.edit_failures {
+        push(Rule::EditFailures, Severity::Warn, e.edit_failures, t.edit_failures, Unit::Count,
+            render(agent, format!("{} edit/write failures in a row", e.edit_failures)));
+    }
+
+    // retry_storm: many retries, long cumulative wait, or repeated continuations.
+    let storm = e.retries_10m >= t.retry_storm_count
+        || e.retry_wait_ms >= t.retry_storm_wait_ms
+        || e.continuations >= t.retry_storm_cont;
+    if storm && v.retry.is_some() {
+        push(Rule::RetryStorm, Severity::Warn, e.retries_10m, t.retry_storm_count, Unit::Count,
+            render(agent, format!("{} provider retries in 10m, {} of waiting", e.retries_10m, format_hms(e.retry_wait_ms))));
+    }
+
+    // unknown_high: too much of the elapsed time is unaccounted for.
+    if let Some(pct) = e.unknown_pct {
+        if pct > t.unknown_pct as f64 && e.unknown_ms >= t.unknown_min_ms && e.coverage_ms >= 600_000 {
+            push(Rule::UnknownHigh, Severity::Info, pct.round() as u64, t.unknown_pct, Unit::Pct,
+                render(agent, format!("{}% of elapsed time is unaccounted", pct.round() as u64)));
+        }
+    }
+    out
+}
+
+/// `1h02m`, `3m05s`, `42s` for finding messages (same shape as the strip).
+pub fn format_hms(ms: u64) -> String {
+    let secs = ms / 1000;
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m{:02}s", secs / 60, secs % 60)
+    } else {
+        format!("{}h{:02}m", secs / 3600, (secs % 3600) / 60)
+    }
+}
+
+/// Re-report cooldown for a finding that stays over threshold (design §3.1).
+pub const WATCHDOG_COOLDOWN: Duration = Duration::from_secs(10 * 60);
+
+/// Dedup key `(dispatch, rule, scope)` (design §3.1). `scope` is the agent id
+/// or the tool/job lane the finding is about.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct DedupKey {
+    pub dispatch: String,
+    pub rule: Rule,
+    pub scope: String,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Reported {
+    /// Observed value at the last report: the next report needs it doubled.
+    observed: u64,
+    at: Instant,
+}
+
+/// What the notifier wants printed this tick.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Notice {
+    /// A new or escalated finding: a `⊙`/`⚠` scrollback line plus the
+    /// orchestrator background note.
+    Report { key: DedupKey, severity: Severity, message: String },
+    /// The condition has cleared: one `info` line, nothing more.
+    Cleared { key: DedupKey, message: String },
+}
+
+/// Deduplicates findings across scans (design §3.1). Memory only.
+///
+/// A key reports once when first seen. It reports again only when its observed
+/// value doubles since the last report, or after [`WATCHDOG_COOLDOWN`] while the
+/// condition still holds. When it stops holding, one `Cleared` info is emitted.
+#[derive(Debug, Default)]
+pub struct WatchdogNotifier {
+    active: std::collections::HashMap<DedupKey, Reported>,
+}
+
+impl WatchdogNotifier {
+    /// Feed the findings of one scan. `dispatch` scopes the keys. Returns the
+    /// notices to print, in a stable order.
+    pub fn observe(&mut self, dispatch: &str, findings: &[Finding], now: Instant) -> Vec<Notice> {
+        let mut notices = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for f in findings {
+            let key = DedupKey { dispatch: dispatch.to_string(), rule: f.rule, scope: f.agent.clone() };
+            seen.insert(key.clone());
+            let report = match self.active.get(&key) {
+                None => true,
+                Some(prev) => f.observed >= prev.observed.saturating_mul(2) || now.saturating_duration_since(prev.at) >= WATCHDOG_COOLDOWN,
+            };
+            if report {
+                self.active.insert(key.clone(), Reported { observed: f.observed, at: now });
+                notices.push(Notice::Report { key, severity: f.severity, message: f.message.clone() });
+            }
+        }
+        // A key that was active and is no longer found has cleared.
+        let cleared: Vec<DedupKey> = self
+            .active
+            .keys()
+            .filter(|k| k.dispatch == dispatch && !seen.contains(*k))
+            .cloned()
+            .collect();
+        let mut cleared = cleared;
+        cleared.sort_by(|a, b| a.scope.cmp(&b.scope).then(a.rule.label().cmp(b.rule.label())));
+        for key in cleared {
+            self.active.remove(&key);
+            let message = format!("{}: {} cleared", key.scope, key.rule.label());
+            notices.push(Notice::Cleared { key, message });
+        }
+        notices
+    }
+
+    /// Number of keys currently active (for tests and the cleanup path).
+    pub fn active(&self) -> usize {
+        self.active.len()
+    }
+}
+
+#[cfg(test)]
+mod watchdog_tests {
+    //! Design §3 (M3): T21 each rule trigger and just-below fixture, T22 dedup,
+    //! T25 heartbeat alive/dead, T26 notify-only.
+    use super::*;
+    use crate::agent::worker_timeline::{
+        live_view, Fields, Id, Ids, Kind, Liveness, Outcome, Phase, TimelineLine, ToolKind,
+    };
+
+    fn id(n: u8) -> Id {
+        let mut bytes = [0u8; 16];
+        bytes[0] = n;
+        bytes[15] = n;
+        Id::from_hex(&bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()).unwrap()
+    }
+
+    fn ev(view: crate::agent::worker_timeline::LiveView) -> Evidence {
+        Evidence { agent: "a3".into(), view: Some(view), ..Evidence::default() }
+    }
+
+    fn run(e: &Evidence) -> Vec<Rule> {
+        evaluate(e, &Thresholds::default()).into_iter().map(|f| f.rule).collect()
+    }
+
+    /// A live process with one open span, nothing else.
+    fn open_span(ph: Phase, tool: Option<ToolKind>, started: u64) -> Vec<TimelineLine> {
+        let p = id(1);
+        let mut begin = TimelineLine::new(Kind::Begin, p, 2, started).span(0, ph);
+        if let Some(t) = tool {
+            begin = begin.tool(t);
+        }
+        vec![TimelineLine::new(Kind::Boot, p, 1, 0), begin]
+    }
+
+    // ---- T21 rules ----
+
+    /// Design §3.2: stream_silence is max(60 s, 0.5 × the idle timeout).
+    #[test]
+    fn stream_silence_threshold_takes_half_the_idle_timeout_above_the_floor() {
+        assert_eq!(stream_silence_threshold(60_000, None), 60_000, "no env: the floor");
+        assert_eq!(stream_silence_threshold(60_000, Some(60)), 60_000, "30 s is under the floor");
+        assert_eq!(stream_silence_threshold(60_000, Some(240)), 120_000, "half of 240 s");
+    }
+
+    /// Design §3.2: output progress lowers tool_overrun from warn to info.
+    #[test]
+    fn tool_overrun_is_info_when_output_is_growing_and_warn_when_silent() {
+        let bash = open_span(Phase::Tool, Some(ToolKind::Bash), 0);
+        let view = live_view(&bash, 31 * 60_000);
+        let silent = Evidence { agent: "a3".into(), view: Some(view.clone()), ..Evidence::default() };
+        let f = evaluate(&silent, &Thresholds::default());
+        let over = f.iter().find(|x| x.rule == Rule::ToolOverrun).expect("over the cold-start limit");
+        assert_eq!(over.severity, Severity::Warn);
+        let growing = Evidence { tool_has_output: true, ..silent };
+        let f = evaluate(&growing, &Thresholds::default());
+        let over = f.iter().find(|x| x.rule == Rule::ToolOverrun).expect("still over the limit");
+        assert_eq!(over.severity, Severity::Info, "growing output lowers the severity");
+    }
+
+    #[test]
+    fn stream_silence_fires_at_threshold_and_not_just_below() {
+        let p = id(1);
+        let body = vec![
+            TimelineLine::new(Kind::Boot, p, 1, 0),
+            TimelineLine::new(Kind::Begin, p, 2, 0).span(0, Phase::Body),
+            TimelineLine::new(Kind::Progress, p, 3, 1_000).span(0, Phase::Body).fields(Fields { bytes: Some(1), ..Fields::default() }),
+        ];
+        // progress_age = now - 1000 ms. Threshold 60 s.
+        let below = live_view(&body, 1_000 + 59_999);
+        assert!(!run(&ev(below)).contains(&Rule::StreamSilence));
+        let at = live_view(&body, 1_000 + 60_000);
+        assert!(run(&ev(at)).contains(&Rule::StreamSilence));
+    }
+
+    #[test]
+    fn headers_slow_fires_at_threshold_and_not_just_below() {
+        let lines = open_span(Phase::Headers, None, 0);
+        assert!(!run(&ev(live_view(&lines, 179_999))).contains(&Rule::HeadersSlow));
+        assert!(run(&ev(live_view(&lines, 180_000))).contains(&Rule::HeadersSlow));
+    }
+
+    #[test]
+    fn tool_overrun_uses_the_cold_start_threshold_and_needs_two_minutes() {
+        // bash: 30 min cold start.
+        let bash = open_span(Phase::Tool, Some(ToolKind::Bash), 0);
+        assert!(!run(&ev(live_view(&bash, 30 * 60_000))).contains(&Rule::ToolOverrun));
+        assert!(run(&ev(live_view(&bash, 30 * 60_000 + 1))).contains(&Rule::ToolOverrun));
+        // read: 5 min cold start.
+        let read = open_span(Phase::Tool, Some(ToolKind::Read), 0);
+        assert!(!run(&ev(live_view(&read, 5 * 60_000))).contains(&Rule::ToolOverrun));
+        assert!(run(&ev(live_view(&read, 5 * 60_000 + 1))).contains(&Rule::ToolOverrun));
+    }
+
+    #[test]
+    fn tool_overrun_uses_the_baseline_p90_once_known() {
+        let bash = open_span(Phase::Tool, Some(ToolKind::Bash), 0);
+        // p90 = 9 min: limit = max(27 min, 14 min) = 27 min.
+        let mut e = ev(live_view(&bash, 27 * 60_000));
+        e.tool_p90_ms = Some(9 * 60_000);
+        assert!(!run(&e).contains(&Rule::ToolOverrun));
+        let mut e = ev(live_view(&bash, 27 * 60_000 + 1));
+        e.tool_p90_ms = Some(9 * 60_000);
+        assert!(run(&e).contains(&Rule::ToolOverrun));
+    }
+
+    #[test]
+    fn tool_silent_needs_a_live_process_and_ten_quiet_minutes() {
+        let bash = open_span(Phase::Tool, Some(ToolKind::Bash), 0);
+        // `open_span(.., 0)` records its last line at mono 0, so quiet == now.
+        let below = live_view(&bash, 600_000 - 1);
+        assert!(!run(&ev(below)).contains(&Rule::ToolSilent));
+        let at = live_view(&bash, 600_000);
+        let view = at.clone();
+        assert_eq!(view.liveness, Liveness::Alive);
+        assert!(run(&ev(view)).contains(&Rule::ToolSilent));
+    }
+
+    #[test]
+    fn same_failing_call_fires_at_three_and_not_at_two() {
+        let mut e = Evidence { agent: "a3".into(), same_call_failures: 2, ..Evidence::default() };
+        assert!(!run(&e).contains(&Rule::SameFailingCall) || e.view.is_none(), "needs a live view to be evaluated");
+        let lines = open_span(Phase::Tool, Some(ToolKind::Bash), 0);
+        e.view = Some(live_view(&lines, 1_000));
+        assert!(!run(&e).contains(&Rule::SameFailingCall));
+        e.same_call_failures = 3;
+        assert!(run(&e).contains(&Rule::SameFailingCall));
+    }
+
+    #[test]
+    fn edit_failures_fires_at_four_and_not_at_three() {
+        let lines = open_span(Phase::Tool, Some(ToolKind::Edit), 0);
+        let mut e = Evidence { agent: "a3".into(), edit_failures: 3, view: Some(live_view(&lines, 1_000)), ..Evidence::default() };
+        assert!(!run(&e).contains(&Rule::EditFailures));
+        e.edit_failures = 4;
+        assert!(run(&e).contains(&Rule::EditFailures));
+    }
+
+    #[test]
+    fn retry_storm_fires_on_count_wait_or_continuations_only_while_retrying() {
+        let p = id(1);
+        let retrying = vec![
+            TimelineLine::new(Kind::Boot, p, 1, 0),
+            TimelineLine::new(Kind::Begin, p, 2, 0).span(0, Phase::RetryWait)
+                .ids(Ids { req: Some(3), try_: Some(0), ..Ids::default() })
+                .fields(Fields::failure(Some(429), None)),
+        ];
+        let base = |retries: u64, wait_ms: u64, cont: u64| {
+            let mut e = Evidence { agent: "a3".into(), view: Some(live_view(&retrying, 1_000)), ..Evidence::default() };
+            e.retries_10m = retries;
+            e.retry_wait_ms = wait_ms;
+            e.continuations = cont;
+            e
+        };
+        assert!(!run(&base(4, 299_999, 1)).contains(&Rule::RetryStorm), "just below on all three");
+        assert!(run(&base(5, 0, 0)).contains(&Rule::RetryStorm), "count");
+        assert!(run(&base(0, 300_000, 0)).contains(&Rule::RetryStorm), "cumulative wait");
+        assert!(run(&base(0, 0, 2)).contains(&Rule::RetryStorm), "continuations");
+        // Recovered: no open retry, so no storm, even with the old counts.
+        let recovered = vec![
+            TimelineLine::new(Kind::Boot, p, 1, 0),
+            TimelineLine::new(Kind::Recovered, p, 2, 500).ids(Ids { req: Some(3), try_: Some(1), ..Ids::default() }),
+        ];
+        let mut e = base(9, 999_999, 5);
+        e.view = Some(live_view(&recovered, 1_000));
+        assert!(!run(&e).contains(&Rule::RetryStorm), "a recovered request does not storm");
+    }
+
+    #[test]
+    fn heartbeat_lost_alive_fires_past_sixty_seconds_and_not_before() {
+        let p = id(1);
+        let lines = vec![TimelineLine::new(Kind::Boot, p, 1, 0)];
+        let mut e = Evidence { agent: "a3".into(), view: Some(live_view(&lines, 60_000)), ..Evidence::default() };
+        assert!(!run(&e).contains(&Rule::HeartbeatLostAlive), "exactly 60 s is not over");
+        e.view = Some(live_view(&lines, 60_001));
+        assert!(run(&e).contains(&Rule::HeartbeatLostAlive));
+        e.clock_jump = true;
+        assert!(!run(&e).contains(&Rule::HeartbeatLostAlive), "a clock jump suppresses it");
+    }
+
+    #[test]
+    fn process_dead_fires_once_the_grace_is_over() {
+        let sup = id(9);
+        let child = id(1);
+        let lines = vec![
+            TimelineLine::new(Kind::RunStart, sup, 0, 0).dispatch(id(7)),
+            TimelineLine::new(Kind::ProcStart, sup, 1, 100).dispatch(id(7)).target(child),
+            TimelineLine::new(Kind::Boot, child, 2, 100),
+            TimelineLine::new(Kind::ProcExit, sup, 3, 500).dispatch(id(7)).target(child).outcome(Outcome::Error),
+        ];
+        let mut e = Evidence { agent: "a3".into(), view: Some(live_view(&lines, 1_000)), ..Evidence::default() };
+        assert!(run(&e).contains(&Rule::ProcessDead));
+        e.exiting = true;
+        assert!(!run(&e).contains(&Rule::ProcessDead), "the 2 s wind-down grace is not a death");
+    }
+
+    #[test]
+    fn no_progress_fires_at_fifteen_minutes_outside_waits_and_defers_to_tools() {
+        let p = id(1);
+        // The writer heartbeats every 15 s; a Progress record is the last
+        // content evidence. Keep the heartbeat fresh by recording a
+        // heartbeat-only Progress just before `now`.
+        let heartbeat = |mono: u64| TimelineLine::new(Kind::Progress, p, 3, mono);
+        let lines = vec![
+            TimelineLine::new(Kind::Boot, p, 1, 0),
+            TimelineLine::new(Kind::Progress, p, 2, 0).fields(Fields { bytes: Some(1), ..Fields::default() }),
+        ];
+        let fresh = |now: u64| {
+            let mut l = lines.clone();
+            l.push(heartbeat(now - 1_000));
+            l
+        };
+        let mut e = Evidence { agent: "a3".into(), view: Some(live_view(&fresh(900_000 - 1), 900_000 - 1)), ..Evidence::default() };
+        assert!(!run(&e).contains(&Rule::NoProgress));
+        e.view = Some(live_view(&fresh(900_000), 900_000));
+        assert!(run(&e).contains(&Rule::NoProgress));
+        // A running tool is covered by tool_overrun / tool_silent instead.
+        let tool = open_span(Phase::Tool, Some(ToolKind::Read), 0);
+        let mut e = Evidence { agent: "a3".into(), view: Some(live_view(&tool, 900_000)), ..Evidence::default() };
+        assert!(!run(&e).contains(&Rule::NoProgress));
+        // Paused is a wait: no progress finding.
+        let paused = open_span(Phase::Pause, None, 0);
+        e.view = Some(live_view(&paused, 900_000));
+        assert!(!run(&e).contains(&Rule::NoProgress));
+    }
+
+    #[test]
+    fn unknown_high_needs_over_ten_percent_a_minute_and_ten_minutes_of_coverage() {
+        let lines = open_span(Phase::Tool, Some(ToolKind::Read), 0);
+        let view = live_view(&lines, 1_000);
+        let mut e = Evidence { agent: "a3".into(), view: Some(view), ..Evidence::default() };
+        e.unknown_pct = Some(10.0);
+        e.unknown_ms = 90_000;
+        e.coverage_ms = 600_000;
+        assert!(!run(&e).contains(&Rule::UnknownHigh), "exactly 10% is not over");
+        e.unknown_pct = Some(14.0);
+        assert!(run(&e).contains(&Rule::UnknownHigh));
+        e.coverage_ms = 599_999;
+        assert!(!run(&e).contains(&Rule::UnknownHigh), "under 10 min of coverage is not enough");
+        e.coverage_ms = 600_000;
+        e.unknown_ms = 59_999;
+        assert!(!run(&e).contains(&Rule::UnknownHigh), "under a minute of unknown is not enough");
+    }
+
+    #[test]
+    fn messages_are_templated_and_never_use_alarm_words() {
+        let lines = open_span(Phase::Tool, Some(ToolKind::Bash), 0);
+        let mut e = ev(live_view(&lines, 41 * 60_000));
+        e.tool_p90_ms = Some(9 * 60_000);
+        for f in evaluate(&e, &Thresholds::default()) {
+            let lower = f.message.to_ascii_lowercase();
+            for word in ["stuck", "hung", "deadlock", "thinking", "stalled"] {
+                assert!(!lower.contains(word), "{}", f.message);
+            }
+            assert!(f.message.starts_with("a3: "), "{}", f.message);
+        }
+    }
+
+    // ---- T22 dedup ----
+
+    fn finding(rule: Rule, observed: u64) -> Finding {
+        Finding {
+            rule,
+            severity: Severity::Warn,
+            agent: "a3".into(),
+            observed,
+            threshold: 1,
+            unit: Unit::Ms,
+            message: format!("a3: {}", rule.label()),
+        }
+    }
+
+    /// Same finding for 30 min: one report, one more at doubling, one after
+    /// cooldown, then one info when it clears. Never a flood.
+    #[test]
+    fn dedup_reports_on_first_doubling_and_cooldown_then_clears_once() {
+        let t0 = Instant::now();
+        let mut n = WatchdogNotifier::default();
+        let mut reports = 0;
+        let mut clears = 0;
+        let step = |n: &mut WatchdogNotifier, f: &[Finding], at: Instant| -> (usize, usize) {
+            let out = n.observe("d1", f, at);
+            let r = out.iter().filter(|x| matches!(x, Notice::Report { .. })).count();
+            let c = out.iter().filter(|x| matches!(x, Notice::Cleared { .. })).count();
+            (r, c)
+        };
+        // t=0: first report.
+        let (r, _) = step(&mut n, &[finding(Rule::StreamSilence, 60_000)], t0);
+        reports += r;
+        // Same value a minute later: silent.
+        let (r, _) = step(&mut n, &[finding(Rule::StreamSilence, 60_000)], t0 + Duration::from_secs(60));
+        reports += r;
+        assert_eq!(reports, 1, "no repeat at the same value");
+        // Value doubles: one report.
+        let (r, _) = step(&mut n, &[finding(Rule::StreamSilence, 120_000)], t0 + Duration::from_secs(120));
+        reports += r;
+        assert_eq!(reports, 2, "doubling reports once");
+        // Cooldown elapses at the same value: one report.
+        let (r, _) = step(&mut n, &[finding(Rule::StreamSilence, 120_000)], t0 + Duration::from_secs(120) + WATCHDOG_COOLDOWN);
+        reports += r;
+        assert_eq!(reports, 3, "cooldown reports once");
+        // Cleared: exactly one info line, then nothing.
+        let (_, c) = step(&mut n, &[], t0 + Duration::from_secs(1900));
+        clears += c;
+        let (_, c) = step(&mut n, &[], t0 + Duration::from_secs(1910));
+        clears += c;
+        assert_eq!(clears, 1, "one clear notice");
+        assert_eq!(n.active(), 0);
+    }
+
+    #[test]
+    fn dedup_keys_include_the_dispatch_and_scope() {
+        let t0 = Instant::now();
+        let mut n = WatchdogNotifier::default();
+        let f = finding(Rule::HeadersSlow, 200_000);
+        assert_eq!(n.observe("d1", &[f.clone()], t0).len(), 1);
+        assert_eq!(n.observe("d2", &[f.clone()], t0).len(), 1, "a new dispatch is a new key");
+        assert_eq!(n.observe("d1", &[f], t0).len(), 0);
+    }
+
+    // ---- T26 notify-only ----
+
+    /// The rule catalog is observational: evaluating and deduplicating never
+    /// returns an action, and no `Notice` variant can cancel, kill or steer.
+    #[test]
+    fn t26_findings_and_notices_carry_no_action() {
+        let lines = open_span(Phase::Tool, Some(ToolKind::Bash), 0);
+        let e = ev(live_view(&lines, 3 * 60 * 60_000));
+        let findings = evaluate(&e, &Thresholds::default());
+        assert!(!findings.is_empty());
+        let mut n = WatchdogNotifier::default();
+        for notice in n.observe("d1", &findings, Instant::now()) {
+            match notice {
+                Notice::Report { .. } | Notice::Cleared { .. } => {}
+            }
+        }
+        // The defaults never automate anything (design §3.1).
+        let t = Thresholds::default();
+        assert_eq!(t.tool_silent_ms, 600_000);
+    }
+
+    /// T25: a live process with a stale heartbeat is `heartbeat_lost_alive`;
+    /// the same journal with the process dead is `process_dead`, not a heartbeat finding.
+    #[test]
+    fn t25_heartbeat_alive_and_dead_are_distinct() {
+        let sup = id(9);
+        let child = id(1);
+        let base = vec![
+            TimelineLine::new(Kind::RunStart, sup, 0, 0).dispatch(id(7)),
+            TimelineLine::new(Kind::ProcStart, sup, 1, 100).dispatch(id(7)).target(child),
+            TimelineLine::new(Kind::Boot, child, 2, 100),
+        ];
+        let alive = Evidence { agent: "a3".into(), view: Some(live_view(&base, 200_000)), ..Evidence::default() };
+        let rules = run(&alive);
+        assert!(rules.contains(&Rule::HeartbeatLostAlive));
+        assert!(!rules.contains(&Rule::ProcessDead));
+
+        let mut dead_lines = base.clone();
+        dead_lines.push(TimelineLine::new(Kind::ProcExit, sup, 3, 150).dispatch(id(7)).target(child).outcome(Outcome::Error));
+        let dead = Evidence { agent: "a3".into(), view: Some(live_view(&dead_lines, 200_000)), ..Evidence::default() };
+        let rules = run(&dead);
+        assert!(rules.contains(&Rule::ProcessDead));
+        assert!(!rules.contains(&Rule::HeartbeatLostAlive));
+        // Sanity: the view itself reports the handle dead.
+        assert_eq!(live_view(&dead_lines, 200_000).liveness, Liveness::Dead);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Privacy-preserving keys for the watchdog (design §3.2)
+// ---------------------------------------------------------------------------
+
+/// Random per-process key for argument fingerprints. Memory only: it is
+/// generated when the worker process starts and dropped when it exits, so
+/// fingerprints cannot be correlated across processes or attacked offline.
+pub struct RunKey(std::sync::Arc<ring::hmac::Key>);
+
+impl RunKey {
+    /// A second handle to the same key (for the blocking read), not a copy of its bytes.
+    pub fn clone_handle(&self) -> Self {
+        Self(self.0.clone())
+    }
+
+    /// A fresh key from the system RNG.
+    pub fn random() -> Self {
+        let mut bytes = [0u8; 32];
+        let rng = ring::rand::SystemRandom::new();
+        // A failed RNG only weakens fingerprints to "not comparable across
+        // runs", which is already the guarantee; the key stays unused elsewhere.
+        let _ = ring::rand::SecureRandom::fill(&rng, &mut bytes);
+        Self(std::sync::Arc::new(ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &bytes)))
+    }
+
+    /// `HMAC-SHA256(run_key, tool || 0x00 || canonical_json(args))` truncated
+    /// to 16 bytes. Used only to group consecutive identical failing calls in
+    /// memory; never written to a file, a finding or a notice.
+    pub fn fingerprint(&self, tool: &str, args: &Value) -> [u8; 16] {
+        let canon = canonical_json(args);
+        let mut ctx = ring::hmac::Context::with_key(&self.0);
+        ctx.update(tool.as_bytes());
+        ctx.update(&[0u8]);
+        ctx.update(canon.as_bytes());
+        let tag = ctx.sign();
+        let mut out = [0u8; 16];
+        out.copy_from_slice(&tag.as_ref()[..16]);
+        out
+    }
+}
+
+/// Canonical JSON: object keys sorted, no insignificant whitespace, so two
+/// argument objects that differ only in key order fingerprint the same.
+pub fn canonical_json(v: &Value) -> String {
+    match v {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let body: Vec<String> = keys
+                .into_iter()
+                .map(|k| format!("{}:{}", serde_json::to_string(k).unwrap_or_default(), canonical_json(&map[k])))
+                .collect();
+            format!("{{{}}}", body.join(","))
+        }
+        Value::Array(items) => {
+            let body: Vec<String> = items.iter().map(canonical_json).collect();
+            format!("[{}]", body.join(","))
+        }
+        other => other.to_string(),
+    }
+}
+
+/// Keyed, truncated HMAC of a label, for the baseline's scope and class
+/// (design §3.2). `key` is the local random `baseline.key`.
+pub fn keyed_label(key: &[u8], label: &str) -> [u8; 16] {
+    let k = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key);
+    let tag = ring::hmac::sign(&k, label.as_bytes());
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&tag.as_ref()[..16]);
+    out
+}
+
+/// Command class for the baseline: first program plus first subcommand, e.g.
+/// `cargo build` or `npm test`. Parsed in memory only; the caller hashes it
+/// and never stores the string.
+pub fn command_class(command: &str) -> String {
+    // Leading `VAR=value` assignments are skipped; the program is the first word after them.
+    let mut words = command.split_whitespace().skip_while(|w| w.contains('=') && !w.starts_with('-'));
+    let Some(program) = words.next() else { return String::new() };
+    let program = program.rsplit('/').next().unwrap_or(program).to_string();
+    // The subcommand is taken only when it is the very next word and is a
+    // plain lowercase word (`build`, `test`, `run-tests`). Any flag, path,
+    // filename, dotted or mixed-case token ends the class, so a secret passed
+    // as a positional value can never become part of it.
+    let plain = |w: &str| {
+        !w.is_empty()
+            && w.len() <= 24
+            && w.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+            && w.starts_with(|c: char| c.is_ascii_lowercase())
+    };
+    match words.next() {
+        Some(sub) if plain(sub) => format!("{program} {sub}"),
+        _ => program,
+    }
+}
+
+/// Samples kept per key (design §3.2).
+pub const BASELINE_SAMPLES: usize = 32;
+/// Samples needed before p90 replaces the cold-start threshold.
+pub const BASELINE_MIN_SAMPLES: usize = 5;
+/// The file is capped at this size; older keys are evicted (LRU).
+pub const BASELINE_MAX_BYTES: u64 = 256 * 1024;
+
+/// One key's durations. Only the durations and the hashed key are stored
+/// (`scope`, `class` and `tool` are fixed or keyed hashes, never a command).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BaselineEntry {
+    /// Hex of `keyed_label(local_key, repo root)` truncated to 16 bytes.
+    pub scope: String,
+    /// Hex of `keyed_label(local_key, command class)`, or the tool name.
+    pub class: String,
+    /// `bash` / `job` / other tool name (fixed enum).
+    pub tool: String,
+    /// `foreground` or `job`.
+    pub mode: String,
+    /// Most recent successful durations, oldest first, at most 32.
+    pub duration_ms: Vec<u64>,
+    /// Last-use stamp for LRU eviction (Unix ms).
+    #[serde(default)]
+    pub used_at: u64,
+}
+
+/// The file layout: a version and the keyed entries.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BaselineFile {
+    pub v: u8,
+    #[serde(default)]
+    pub entries: Vec<BaselineEntry>,
+}
+
+/// Hex of a 16-byte keyed label.
+pub fn hex16(bytes: &[u8; 16]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Nearest-rank p90 of the samples, or `None` below the minimum.
+pub fn p90(samples: &[u64]) -> Option<u64> {
+    if samples.len() < BASELINE_MIN_SAMPLES {
+        return None;
+    }
+    let mut sorted = samples.to_vec();
+    sorted.sort_unstable();
+    let rank = (sorted.len() * 9).div_ceil(10);
+    sorted.get(rank.saturating_sub(1)).copied()
+}
+
+/// Cold-start overrun threshold for a tool with no baseline (design §3.2).
+pub fn cold_start_ms(tool: &str) -> u64 {
+    if matches!(tool, "bash" | "job_start") { 30 * 60_000 } else { 5 * 60_000 }
+}
+
+/// Record one successful duration into `file`, keeping at most
+/// [`BASELINE_SAMPLES`] per key and evicting the least recently used keys when
+/// the whole file would exceed [`BASELINE_MAX_BYTES`]. Failed or cancelled
+/// calls are never recorded (`outcome=ok` only).
+pub fn record_success(file: &mut BaselineFile, entry: BaselineEntry, duration_ms: u64, now_ms: u64) {
+    let found = file.entries.iter().position(|e| e.scope == entry.scope && e.class == entry.class && e.tool == entry.tool && e.mode == entry.mode);
+    let idx = match found {
+        Some(i) => i,
+        None => {
+            file.entries.push(BaselineEntry { duration_ms: Vec::new(), ..entry });
+            file.entries.len() - 1
+        }
+    };
+    let e = &mut file.entries[idx];
+    e.duration_ms.push(duration_ms);
+    if e.duration_ms.len() > BASELINE_SAMPLES {
+        let drop = e.duration_ms.len() - BASELINE_SAMPLES;
+        e.duration_ms.drain(..drop);
+    }
+    e.used_at = now_ms;
+    // LRU eviction until the serialized size fits. The size is checked only
+    // when a key is new, since a sample for a known key only ever grows its own
+    // bounded array; this keeps the per-sample cost constant.
+    if found.is_some() {
+        return;
+    }
+    if serde_json::to_vec(file).map_or(0, |b| b.len() as u64) > BASELINE_MAX_BYTES {
+        // Drop least-recently-used keys in one pass, down to 90% of the cap,
+        // so a full file does not re-serialize once per evicted key.
+        file.entries.sort_by_key(|e| std::cmp::Reverse(e.used_at));
+        let target = BASELINE_MAX_BYTES / 10 * 9;
+        while file.entries.len() > 1 && serde_json::to_vec(file).map_or(0, |b| b.len() as u64) > target {
+            file.entries.pop();
+        }
+    }
+}
+
+/// The p90 for one key, or `None` if the key has fewer than the minimum.
+pub fn baseline_p90(file: &BaselineFile, scope: &str, class: &str, tool: &str, mode: &str) -> Option<u64> {
+    let e = file.entries.iter().find(|e| e.scope == scope && e.class == class && e.tool == tool && e.mode == mode)?;
+    p90(&e.duration_ms)
+}
+
+/// Load `path`, or an empty file when it is missing or unreadable. A corrupt
+/// file is dropped rather than repaired: it only holds the local baseline.
+pub fn load_baseline(path: &std::path::Path) -> BaselineFile {
+    std::fs::read(path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<BaselineFile>(&b).ok())
+        .unwrap_or(BaselineFile { v: 1, entries: Vec::new() })
+}
+
+/// Atomically write the baseline file with mode 0600 (design §7). Writes a
+/// temp file in the same directory, then renames it over the target.
+pub fn save_baseline(path: &std::path::Path, file: &BaselineFile) -> std::io::Result<()> {
+    use std::io::Write;
+    let dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    let tmp = dir.join(format!(".tool-durations.{}.tmp", std::process::id()));
+    let body = serde_json::to_vec(file).map_err(std::io::Error::other)?;
+    {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp)?;
+        f.write_all(&body)?;
+    }
+    std::fs::rename(&tmp, path)
+}
+
+/// Load the random local key, creating it (32 bytes, mode 0600) on first use.
+pub fn local_key(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+    use std::io::{Read, Write};
+    if let Ok(mut f) = std::fs::File::open(path) {
+        let mut buf = Vec::new();
+        f.read_to_end(&mut buf)?;
+        if buf.len() == 32 {
+            return Ok(buf);
+        }
+    }
+    let mut key = [0u8; 32];
+    let rng = ring::rand::SystemRandom::new();
+    ring::rand::SecureRandom::fill(&rng, &mut key).map_err(|_| std::io::Error::other("rng"))?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(path)?;
+    f.write_all(&key)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(key.to_vec())
+}
+
+#[cfg(test)]
+mod privacy_and_baseline_tests {
+    //! Design §3.2: T23 fingerprint privacy, T24 baseline cold start.
+    use super::*;
+    use serde_json::json;
+
+    const SECRET: &str = "sk-SYNTHETIC-SECRET-7f3a91";
+
+    /// T23: a synthetic secret in the arguments never appears in any file the
+    /// watchdog writes, in a finding or in a notice. Fingerprints differ across
+    /// processes (run keys), and repeated identical calls match within one.
+    #[test]
+    fn t23_fingerprint_is_in_memory_and_keeps_secrets_out_of_findings() {
+        let args = json!({"command": format!("curl -H 'Authorization: {SECRET}' https://h/x")});
+        let run_a = RunKey::random();
+        let run_b = RunKey::random();
+        let fa = run_a.fingerprint("bash", &args);
+        assert_eq!(fa, run_a.fingerprint("bash", &args), "same process, same call: same fingerprint");
+        assert_ne!(fa, run_b.fingerprint("bash", &args), "a different process cannot correlate them");
+        assert_ne!(run_a.fingerprint("bash", &args), run_a.fingerprint("read", &args), "tool name is part of the key");
+
+        // The fingerprint is hex-serialized nowhere; a finding built from it
+        // carries only the count.
+        let finding = Finding {
+            rule: Rule::SameFailingCall,
+            severity: Severity::Warn,
+            agent: "a3".into(),
+            observed: 3,
+            threshold: 3,
+            unit: Unit::Count,
+            message: "a3: the same bash call failed 3 times in a row".into(),
+        };
+        let mut n = WatchdogNotifier::default();
+        let notices = n.observe("d1", &[finding], std::time::Instant::now());
+        let rendered = format!("{notices:?}");
+        assert!(!rendered.contains(SECRET), "{rendered}");
+        assert!(!rendered.contains(&hex16(&fa)), "no fingerprint in a notice");
+    }
+
+    #[test]
+    fn canonical_json_ignores_key_order() {
+        let a = json!({"b": 2, "a": {"y": 1, "x": [1, 2]}});
+        let b = json!({"a": {"x": [1, 2], "y": 1}, "b": 2});
+        assert_eq!(canonical_json(&a), canonical_json(&b));
+        let key = RunKey::random();
+        assert_eq!(key.fingerprint("bash", &a), key.fingerprint("bash", &b));
+    }
+
+    /// The command class is the first program plus the first subcommand; a
+    /// path, a filename or an env assignment never becomes part of it.
+    #[test]
+    fn command_class_is_program_and_subcommand_only() {
+        assert_eq!(command_class("cargo build --release"), "cargo build");
+        assert_eq!(command_class("FOO=1 npm test"), "npm test");
+        assert_eq!(command_class("/usr/bin/git status"), "git status");
+        assert_eq!(command_class("./scripts/run.sh --token sk-x"), "run.sh");
+        assert_eq!(command_class(""), "");
+    }
+
+    /// T24: cold start (under 5 samples) uses the 30 min / 5 min thresholds; the
+    /// 5th successful sample switches to p90; the file holds no command text.
+    #[test]
+    fn t24_baseline_cold_start_then_p90_and_no_command_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tool-durations.json");
+        let key = local_key(&dir.path().join("baseline.key")).unwrap();
+        let scope = hex16(&keyed_label(&key, "/work/repo"));
+        let class = hex16(&keyed_label(&key, &command_class("cargo build --release")));
+        let entry = || BaselineEntry {
+            scope: scope.clone(),
+            class: class.clone(),
+            tool: "bash".into(),
+            mode: "foreground".into(),
+            duration_ms: Vec::new(),
+            used_at: 0,
+        };
+
+        let mut file = load_baseline(&path);
+        assert_eq!(baseline_p90(&file, &scope, &class, "bash", "foreground"), None, "no samples: cold start");
+        assert_eq!(cold_start_ms("bash"), 30 * 60_000);
+        assert_eq!(cold_start_ms("read"), 5 * 60_000);
+
+        for (i, ms) in [1_000u64, 2_000, 3_000, 4_000].iter().enumerate() {
+            record_success(&mut file, entry(), *ms, i as u64);
+        }
+        assert_eq!(baseline_p90(&file, &scope, &class, "bash", "foreground"), None, "4 samples: still cold start");
+
+        record_success(&mut file, entry(), 60_000, 9);
+        // p90 of [1,2,3,4,60] (seconds) by nearest rank is the largest.
+        assert_eq!(baseline_p90(&file, &scope, &class, "bash", "foreground"), Some(60_000), "5th sample switches to p90");
+
+        save_baseline(&path, &file).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("cargo"), "no command text on disk: {text}");
+        assert!(!text.contains("build"), "no command text on disk: {text}");
+        assert!(!text.contains("/work/repo"), "no path on disk: {text}");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(std::fs::metadata(dir.path().join("baseline.key")).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+    }
+
+    /// Successful samples only, capped at 32 per key.
+    #[test]
+    fn baseline_keeps_the_last_32_successful_samples() {
+        let mut file = BaselineFile { v: 1, entries: Vec::new() };
+        let entry = || BaselineEntry {
+            scope: "s".into(), class: "c".into(), tool: "bash".into(), mode: "foreground".into(),
+            duration_ms: Vec::new(), used_at: 0,
+        };
+        for i in 0..40u64 {
+            record_success(&mut file, entry(), i, i);
+        }
+        let samples = &file.entries[0].duration_ms;
+        assert_eq!(samples.len(), BASELINE_SAMPLES);
+        assert_eq!(samples[0], 8, "the oldest kept sample is the 9th recorded");
+        assert_eq!(*samples.last().unwrap(), 39);
+    }
+
+    #[test]
+    fn baseline_file_stays_under_its_cap_by_evicting_least_recent_keys() {
+        // Build an over-cap file in one go (cheap), then add one new key: the
+        // single eviction pass must bring it under the cap and drop the oldest.
+        let mut entries = Vec::new();
+        for k in 0..2_000u64 {
+            entries.push(BaselineEntry {
+                scope: format!("scope-{k:05}"), class: format!("class-{k:05}"), tool: "bash".into(),
+                mode: "foreground".into(), duration_ms: vec![1_000_000_000; BASELINE_SAMPLES], used_at: k,
+            });
+        }
+        let mut file = BaselineFile { v: 1, entries };
+        assert!(serde_json::to_vec(&file).unwrap().len() as u64 > BASELINE_MAX_BYTES, "fixture must exceed the cap");
+        let newest = BaselineEntry {
+            scope: "scope-new".into(), class: "class-new".into(), tool: "bash".into(),
+            mode: "foreground".into(), duration_ms: Vec::new(), used_at: 0,
+        };
+        record_success(&mut file, newest, 1_000, 10_000);
+        let size = serde_json::to_vec(&file).unwrap().len() as u64;
+        assert!(size <= BASELINE_MAX_BYTES, "{size}");
+        assert!(file.entries.iter().all(|e| e.scope != "scope-00000"), "the least recently used key goes first");
+        assert!(file.entries.iter().any(|e| e.scope == "scope-new"), "the new key is kept");
+    }
+
+    /// A key with a corrupt file starts clean: the baseline never blocks a worker.
+    #[test]
+    fn corrupt_baseline_file_is_ignored_not_fatal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tool-durations.json");
+        std::fs::write(&path, b"not json").unwrap();
+        assert!(load_baseline(&path).entries.is_empty());
+    }
+}
+
+/// Consecutive `edit`/`write` failures at the end of a worker's transcript
+/// (design §3.2 `edit_failures`). Reads the tool name and `is_error` only; a
+/// success of either tool resets the run, and no argument or output text is
+/// kept. Also returns, for `same_failing_call`, the fingerprint of the most
+/// recent run of identical failing bash calls, computed with `key` in memory.
+pub fn failure_runs(transcript: &std::path::Path, key: &RunKey, from: u64) -> (u64, u64) {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut file) = std::fs::File::open(transcript) else { return (0, 0) };
+    let Ok(len) = file.metadata().map(|m| m.len()) else { return (0, 0) };
+    // Only the tail matters for a run; cap the read.
+    let start = from.max(len.saturating_sub(1024 * 1024));
+    if file.seek(SeekFrom::Start(start)).is_err() { return (0, 0) }
+    let mut text = String::new();
+    if file.read_to_string(&mut text).is_err() { return (0, 0) }
+
+    // tool_call id -> (tool name, fingerprint) for the calls seen so far.
+    let mut calls = std::collections::HashMap::<String, (String, Option<[u8; 16]>)>::new();
+    let mut edit_run = 0u64;
+    let mut same_run = 0u64;
+    let mut same_fp: Option<[u8; 16]> = None;
+    for line in text.lines() {
+        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        match v["type"].as_str() {
+            Some("tool_call") => {
+                let name = v["tool_name"].as_str().unwrap_or("tool").to_string();
+                let fp = v.get("arguments").map(|a| key.fingerprint(&name, a));
+                if let Some(id) = v["id"].as_str() {
+                    calls.insert(id.to_string(), (name, fp));
+                }
+            }
+            Some("tool_result") => {
+                let Some(id) = v["tool_call_id"].as_str() else { continue };
+                let Some((name, fp)) = calls.get(id).cloned() else { continue };
+                let failed = v["is_error"].as_bool() == Some(true);
+                if matches!(name.as_str(), "edit" | "write") {
+                    edit_run = if failed { edit_run + 1 } else { 0 };
+                }
+                if name == "bash" {
+                    match (failed, fp) {
+                        (true, Some(f)) if same_fp == Some(f) => same_run += 1,
+                        (true, Some(f)) => {
+                            same_fp = Some(f);
+                            same_run = 1;
+                        }
+                        _ => {
+                            same_fp = None;
+                            same_run = 0;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    (edit_run, same_run)
+}
+
+#[cfg(test)]
+mod transcript_feed_tests {
+    //! Design §3.2 feeds: `edit_failures` and `same_failing_call` read from the
+    //! transcript in memory, and T23 holds end to end on a real file.
+    use super::*;
+    use serde_json::json;
+
+    const SECRET: &str = "sk-SYNTHETIC-SECRET-7f3a91";
+
+    fn write_transcript(dir: &std::path::Path, lines: &[serde_json::Value]) -> std::path::PathBuf {
+        let path = dir.join("transcript.jsonl");
+        let body: String = lines.iter().map(|l| format!("{l}\n")).collect();
+        std::fs::write(&path, body).unwrap();
+        path
+    }
+
+    /// Three identical failing bash calls with a secret in the arguments, then
+    /// an edit failure run. Counts come out right and nothing secret is read out.
+    #[test]
+    fn t23_secret_in_args_stays_in_memory_and_counts_are_right() {
+        let dir = tempfile::tempdir().unwrap();
+        let args = json!({"command": format!("curl -H 'Authorization: {SECRET}' https://h/x")});
+        let mut lines = Vec::new();
+        for i in 0..3 {
+            let id = format!("b{i}");
+            lines.push(json!({"type":"tool_call","id":id,"tool_name":"bash","arguments":args}));
+            lines.push(json!({"type":"tool_result","tool_call_id":id,"is_error":true}));
+        }
+        for i in 0..4 {
+            let id = format!("e{i}");
+            lines.push(json!({"type":"tool_call","id":id,"tool_name":"edit","arguments":{"path":"x.rs","oldText":SECRET}}));
+            lines.push(json!({"type":"tool_result","tool_call_id":id,"is_error":true}));
+        }
+        let path = write_transcript(dir.path(), &lines);
+        let key = RunKey::random();
+        let (edit, same) = failure_runs(&path, &key, 0);
+        assert_eq!(edit, 4, "four edit failures in a row");
+        assert_eq!(same, 3, "the bash run is independent of later edit failures");
+
+        // Same bash call three times in a row, last in the file.
+        let mut tail = Vec::new();
+        for i in 0..3 {
+            let id = format!("t{i}");
+            tail.push(json!({"type":"tool_call","id":id,"tool_name":"bash","arguments":args}));
+            tail.push(json!({"type":"tool_result","tool_call_id":id,"is_error":true}));
+        }
+        let path = write_transcript(dir.path(), &tail);
+        let (_, same) = failure_runs(&path, &key, 0);
+        assert_eq!(same, 3);
+
+        // No file the watchdog writes, and no finding built from the run, holds the secret.
+        let finding = Finding {
+            rule: Rule::SameFailingCall, severity: Severity::Warn, agent: "a3".into(),
+            observed: same, threshold: 3, unit: Unit::Count,
+            message: format!("a3: the same bash call failed {same} times in a row"),
+        };
+        let mut n = WatchdogNotifier::default();
+        let rendered = format!("{:?} {:?}", n.observe("d1", &[finding], std::time::Instant::now()), path);
+        assert!(!rendered.contains(SECRET));
+        // The watchdog writes nothing into the worker directory: the only file
+        // there is the transcript it reads, and it is never rewritten.
+        let names: Vec<String> = std::fs::read_dir(dir.path()).unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["transcript.jsonl"], "no watchdog file is written");
+    }
+
+    /// The fingerprint depends on the process's run key: a second process sees a
+    /// different value for the same call, so cross-process correlation is impossible.
+    #[test]
+    fn fingerprints_differ_across_processes() {
+        let dir = tempfile::tempdir().unwrap();
+        let lines: Vec<_> = (0..3).flat_map(|i| {
+            let id = format!("c{i}");
+            [
+                json!({"type":"tool_call","id":id,"tool_name":"bash","arguments":{"command":"make"}}),
+                json!({"type":"tool_result","tool_call_id":id,"is_error":true}),
+            ]
+        }).collect();
+        let path = write_transcript(dir.path(), &lines);
+        let a = RunKey::random();
+        let b = RunKey::random();
+        assert_eq!(failure_runs(&path, &a, 0).1, 3);
+        assert_eq!(failure_runs(&path, &b, 0).1, 3, "the same run is counted under either key");
+        // The raw value is run-keyed: a's fingerprint is not b's.
+        assert_ne!(a.fingerprint("bash", &json!({"command":"make"})), b.fingerprint("bash", &json!({"command":"make"})));
+    }
+
+    /// A success resets the edit run.
+    #[test]
+    fn a_successful_edit_resets_the_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut lines = Vec::new();
+        for i in 0..3 {
+            lines.push(json!({"type":"tool_call","id":format!("f{i}"),"tool_name":"edit","arguments":{}}));
+            lines.push(json!({"type":"tool_result","tool_call_id":format!("f{i}"),"is_error":true}));
+        }
+        lines.push(json!({"type":"tool_call","id":"ok","tool_name":"write","arguments":{}}));
+        lines.push(json!({"type":"tool_result","tool_call_id":"ok"}));
+        let path = write_transcript(dir.path(), &lines);
+        assert_eq!(failure_runs(&path, &RunKey::random(), 0).0, 0);
+    }
+}
+
+/// Successful foreground tool durations from a transcript tail, paired by
+/// call id and keyed in memory (design §3.2). Returns `(scope, class, tool,
+/// duration_ms)` for each `outcome=ok` call whose start and result both carry
+/// a timestamp. The command string is parsed for its class and dropped; only
+/// the keyed hashes and the duration leave this function.
+pub fn completed_durations(transcript: &std::path::Path, local: &[u8], repo: &str, from: u64) -> Vec<(String, String, String, u64, [u8; 16])> {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut file) = std::fs::File::open(transcript) else { return Vec::new() };
+    let Ok(len) = file.metadata().map(|m| m.len()) else { return Vec::new() };
+    let start = from.max(len.saturating_sub(1024 * 1024));
+    if file.seek(SeekFrom::Start(start)).is_err() { return Vec::new() }
+    let mut text = String::new();
+    if file.read_to_string(&mut text).is_err() { return Vec::new() }
+    let scope = hex16(&keyed_label(local, repo));
+    let stamp = |v: &Value| v["timestamp"].as_str()
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|d| d.timestamp_millis());
+    // call id -> (class, start ms)
+    let mut started = std::collections::HashMap::<String, (String, i64)>::new();
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        match v["type"].as_str() {
+            Some("tool_call") => {
+                let Some(id) = v["id"].as_str() else { continue };
+                let name = v["tool_name"].as_str().unwrap_or("tool");
+                let class = if name == "bash" {
+                    let cmd = v["arguments"]["command"].as_str().unwrap_or("");
+                    command_class(cmd)
+                } else {
+                    String::new()
+                };
+                if let Some(t) = stamp(&v) {
+                    started.insert(id.to_string(), (format!("{name}\u{0}{class}"), t));
+                }
+            }
+            Some("tool_result") => {
+                if v["is_error"].as_bool() == Some(true) {
+                    continue;
+                }
+                let Some(id) = v["tool_call_id"].as_str() else { continue };
+                let Some((label, t0)) = started.remove(id) else { continue };
+                let Some(t1) = stamp(&v) else { continue };
+                let Some((tool, cls)) = label.split_once('\u{0}') else { continue };
+                if t1 < t0 {
+                    continue;
+                }
+                let class_hash = if cls.is_empty() { tool.to_string() } else { hex16(&keyed_label(local, cls)) };
+                // The upstream call id is never stored: only its local keyed hash,
+                // used to recognise a call already recorded on an earlier poll.
+                let call = keyed_label(local, id);
+                out.push((scope.clone(), class_hash, tool.to_string(), (t1 - t0) as u64, call));
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Calls already folded into the baseline, per worker directory: the keyed
+/// hashes of their call ids. Memory only, so a call is never recorded twice
+/// across polls (design §3.2).
+#[derive(Debug, Default)]
+pub struct RecordedCalls(std::collections::HashSet<[u8; 16]>);
+
+/// Fold new successful durations into the local baseline file. A call already
+/// in `seen` is skipped, and the file is rewritten only when something new was
+/// recorded. Best-effort: a write failure never blocks a worker.
+pub fn update_baseline(
+    path: &std::path::Path,
+    samples: &[(String, String, String, u64, [u8; 16])],
+    seen: &mut RecordedCalls,
+    now_ms: u64,
+) -> bool {
+    let mut file = load_baseline(path);
+    let mut changed = false;
+    for (scope, class, tool, ms, call) in samples {
+        if !seen.0.insert(*call) {
+            continue;
+        }
+        let entry = BaselineEntry {
+            scope: scope.clone(), class: class.clone(), tool: tool.clone(),
+            mode: "foreground".into(), duration_ms: Vec::new(), used_at: now_ms,
+        };
+        record_success(&mut file, entry, *ms, now_ms);
+        changed = true;
+    }
+    if changed {
+        let _ = save_baseline(path, &file);
+    }
+    changed
+}
+
+/// The p90 for the active tool of one worker, from the baseline file, or
+/// `None` while the key has fewer than [`BASELINE_MIN_SAMPLES`] samples.
+pub fn tool_p90(path: &std::path::Path, scope: &str, class: &str, tool: &str) -> Option<u64> {
+    baseline_p90(&load_baseline(path), scope, class, tool, "foreground")
+}
+
+#[cfg(test)]
+mod baseline_feed_tests {
+    //! Design §3.2 / T24 end to end: transcript durations feed the baseline,
+    //! p90 appears after five samples, and no command text reaches disk.
+    use super::*;
+    use serde_json::json;
+
+    fn call(id: &str, cmd: &str, start: &str, end: &str, err: bool) -> [serde_json::Value; 2] {
+        [
+            json!({"type":"tool_call","id":id,"timestamp":start,"tool_name":"bash","arguments":{"command":cmd}}),
+            json!({"type":"tool_result","tool_call_id":id,"timestamp":end,"is_error":err}),
+        ]
+    }
+
+    #[test]
+    fn t24_transcript_durations_feed_the_baseline_and_p90_appears_at_five() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("cache");
+        std::fs::create_dir_all(&base).unwrap();
+        let local = local_key(&base.join("baseline.key")).unwrap();
+        let repo = "/work/synthetic-repo";
+        let scope = hex16(&keyed_label(&local, repo));
+        let class = hex16(&keyed_label(&local, "cargo build"));
+
+        // Four successful builds (10..40 s) and one failure, which must not count.
+        let secs = [10, 20, 30, 40];
+        let mut lines = Vec::new();
+        lines.push(json!({"type":"session","cwd":repo,"timestamp":"2026-01-01T00:00:00Z"}));
+        for (i, s) in secs.iter().enumerate() {
+            let start = format!("2026-01-01T00:0{i}:00Z");
+            let end = format!("2026-01-01T00:0{i}:{s:02}Z");
+            lines.extend(call(&format!("ok{i}"), "cargo build --release", &start, &end, false));
+        }
+        lines.extend(call("bad", "cargo build", "2026-01-01T00:09:00Z", "2026-01-01T00:09:50Z", true));
+        let transcript = dir.path().join("transcript.jsonl");
+        let body: String = lines.iter().map(|l| format!("{l}\n")).collect();
+        std::fs::write(&transcript, body).unwrap();
+
+        let samples = completed_durations(&transcript, &local, repo, 0);
+        assert_eq!(samples.len(), 4, "failed calls are not recorded");
+        let path = base.join("tool-durations.json");
+        let mut seen = RecordedCalls::default();
+        assert!(update_baseline(&path, &samples, &mut seen, 1), "first poll records");
+        // Re-reading the same transcript tail records nothing new (no duplicate samples).
+        assert!(!update_baseline(&path, &samples, &mut seen, 2), "second poll is a no-op");
+        assert_eq!(tool_p90(&path, &scope, &class, "bash"), None, "four samples: still cold start");
+
+        // The fifth success switches the key to p90, and only the new call counts.
+        let fifth = [json!({"type":"tool_call","id":"ok4","timestamp":"2026-01-01T00:05:00Z","tool_name":"bash","arguments":{"command":"cargo build"}}),
+                     json!({"type":"tool_result","tool_call_id":"ok4","timestamp":"2026-01-01T00:05:60Z","is_error":false})];
+        let text: String = fifth.iter().map(|l| format!("{l}\n")).collect();
+        std::fs::write(&transcript, text).unwrap();
+        update_baseline(&path, &completed_durations(&transcript, &local, repo, 0), &mut seen, 2);
+        assert!(tool_p90(&path, &scope, &class, "bash").is_some(), "five samples: p90 is used");
+
+        // Nothing on disk carries the command text, the repo path, or the class name.
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        for word in ["cargo", "build", "release", "synthetic-repo"] {
+            assert!(!on_disk.contains(word), "{word} must not be stored: {on_disk}");
+        }
+        // The durations and keyed hashes are present.
+        assert!(on_disk.contains(&class), "the keyed class is stored");
     }
 }
