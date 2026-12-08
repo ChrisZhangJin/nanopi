@@ -10,13 +10,14 @@
 //! text-only models and leaves a placeholder message instead.
 //!
 //! Path resolution: relative paths resolve against `ctx.cwd`. Absolute
-//! paths must be within cwd (security: prevents reading /etc/shadow).
+//! paths may point outside cwd, like the other read-only tools.
 
 use std::path::PathBuf;
 
 use async_trait::async_trait;
 use base64::Engine;
 use serde_json::{json, Value};
+use tokio::io::AsyncReadExt;
 
 use crate::agent::context::ToolSpec;
 use crate::tool::{ImageAttachment, Tool, ToolContext, ToolError, ToolOutput};
@@ -46,41 +47,127 @@ const MAX_IMAGE_RAW_BYTES: usize = 3_500_000;
 const DEFAULT_MAX_LINES: usize = 2000;
 const DEFAULT_MAX_BYTES: usize = 50 * 1024;
 
-/// Apply the default line/byte cap to an already offset/limit-sliced
-/// set of lines. Returns the joined content, which limit (if any) was
-/// hit, and how many of `slice`'s lines made it into the output.
-///
-/// Line-count and byte budget are both enforced; whichever is hit
-/// first wins — same contract as `tool/bash.rs`'s truncation. The
-/// first line is always included even if it alone exceeds the byte
-/// budget (so a single enormous line doesn't produce empty output).
-fn apply_default_cap(
-    slice: &[&str],
-    max_lines: usize,
-    max_bytes: usize,
-) -> (String, Option<&'static str>, usize) {
-    let mut used_lines = 0usize;
-    let mut used_bytes = 0usize;
-    let mut truncated_by: Option<&'static str> = None;
-    for (i, line) in slice.iter().enumerate() {
-        if i >= max_lines {
-            truncated_by = Some("line");
-            break;
+/// A bounded page plus a complete line count. Never buffer an entire
+/// input line: minified files can contain a single multi-gigabyte line.
+struct TextPage {
+    offset: usize,
+    requested: usize,
+    total: usize,
+    used: usize,
+    output: String,
+    line: Vec<u8>,
+    line_len: usize,
+    last_byte: Option<u8>,
+    utf8_tail: Vec<u8>,
+    truncated_by: Option<&'static str>,
+    partial_line: bool,
+}
+
+impl TextPage {
+    fn new(offset: usize, limit: Option<usize>) -> Self {
+        Self {
+            offset,
+            requested: limit.unwrap_or(usize::MAX),
+            total: 0,
+            used: 0,
+            output: String::new(),
+            line: Vec::new(),
+            line_len: 0,
+            last_byte: None,
+            utf8_tail: Vec::new(),
+            truncated_by: None,
+            partial_line: false,
         }
-        let line_bytes = line.len() + 1; // +1 for the joining '\n'
-        if used_bytes + line_bytes > max_bytes && used_lines > 0 {
-            truncated_by = Some("byte");
-            break;
-        }
-        used_bytes += line_bytes;
-        used_lines += 1;
     }
-    let content = if used_lines == 0 {
-        String::new()
-    } else {
-        slice[..used_lines].join("\n") + "\n"
-    };
-    (content, truncated_by, used_lines)
+
+    fn push(&mut self, bytes: &[u8]) -> Result<(), ToolError> {
+        // Validate even skipped pages, carrying at most three UTF-8 bytes
+        // across reads. Invalid UTF-8 remains an error, as before.
+        let mut valid = std::mem::take(&mut self.utf8_tail);
+        valid.extend_from_slice(bytes);
+        if let Err(e) = std::str::from_utf8(&valid) {
+            if e.error_len().is_some() {
+                return Err(binary_text_error());
+            }
+            self.utf8_tail.extend_from_slice(&valid[e.valid_up_to()..]);
+        }
+        for part in bytes.split_inclusive(|&b| b == b'\n') {
+            let newline = part.last() == Some(&b'\n');
+            let data = if newline {
+                &part[..part.len() - 1]
+            } else {
+                part
+            };
+            self.line_len = self.line_len.saturating_add(data.len());
+            if let Some(&last) = data.last() {
+                self.last_byte = Some(last);
+            }
+            if self.total >= self.offset
+                && self.used < self.requested
+                && self.used < DEFAULT_MAX_LINES
+                && self.truncated_by.is_none()
+            {
+                let keep = data
+                    .len()
+                    .min((DEFAULT_MAX_BYTES + 1).saturating_sub(self.line.len()));
+                self.line.extend_from_slice(&data[..keep]);
+            }
+            if newline {
+                self.finish_line(true);
+            }
+        }
+        Ok(())
+    }
+
+    fn finish_line(&mut self, newline: bool) {
+        let index = self.total;
+        self.total += 1;
+        if index >= self.offset && self.used < self.requested && self.truncated_by.is_none() {
+            let crlf = newline && self.last_byte == Some(b'\r');
+            let len = self.line_len.saturating_sub(usize::from(crlf));
+            let room = DEFAULT_MAX_BYTES - self.output.len();
+            if self.used >= DEFAULT_MAX_LINES {
+                self.truncated_by = Some("line");
+            } else if len.saturating_add(1) > room {
+                self.truncated_by = Some("byte");
+                // Include a bounded UTF-8 prefix of an oversized first
+                // line instead of bypassing the budget or returning blank.
+                if self.used == 0 {
+                    let mut end = len.min(room.saturating_sub(1)).min(self.line.len());
+                    if let Err(e) = std::str::from_utf8(&self.line[..end]) {
+                        end = e.valid_up_to();
+                    }
+                    self.output
+                        .push_str(std::str::from_utf8(&self.line[..end]).unwrap());
+                    self.output.push('\n');
+                    self.used += 1;
+                    self.partial_line = true;
+                }
+            } else {
+                self.output
+                    .push_str(std::str::from_utf8(&self.line[..len]).unwrap());
+                self.output.push('\n');
+                self.used += 1;
+            }
+        }
+        self.line.clear();
+        self.line_len = 0;
+        self.last_byte = None;
+    }
+
+    fn finish(&mut self) -> Result<(), ToolError> {
+        if !self.utf8_tail.is_empty() {
+            return Err(binary_text_error());
+        }
+        if self.line_len > 0 {
+            self.finish_line(false);
+        }
+        Ok(())
+    }
+}
+
+fn binary_text_error() -> ToolError {
+    ToolError::Execution("file is binary but not a supported image format".into())
 }
 
 pub struct ReadTool;
@@ -123,24 +210,62 @@ impl Tool for ReadTool {
         let offset = args["offset"].as_u64().unwrap_or(0) as usize;
         let limit = args["limit"].as_u64().map(|n| n as usize);
 
-        // Read raw bytes first so we can magic-byte-detect. Images
-        // don't need to be UTF-8 valid, and treating them as text would
-        // return garbage.
-        let raw = std::fs::read(&abs)
+        // Reject devices/FIFOs, including a path swapped after resolution.
+        // Async chunk reads keep cancellation responsive while computing the
+        // full fingerprint and line count for ordinary files.
+        let mut options = tokio::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        options.custom_flags(libc::O_NONBLOCK);
+        let mut file = options
+            .open(&abs)
+            .await
             .map_err(|e| ToolError::Execution(format!("cannot read {}: {e}", abs.display())))?;
-        // Stale-write guard (ISO-03): stamp the FULL bytes just read, not
-        // the capped page returned to the model.
-        crate::tool::file_state::global().record_bytes(&abs, &raw);
-
-        if let Some(media_type) = crate::util::image_detect::detect_media_type(&raw) {
-            if raw.len() > MAX_IMAGE_RAW_BYTES {
+        let metadata = file
+            .metadata()
+            .await
+            .map_err(|e| ToolError::Execution(e.to_string()))?;
+        if !metadata.is_file() {
+            return Err(ToolError::Execution(format!(
+                "{} is not a regular file",
+                abs.display()
+            )));
+        }
+        let mut head = [0u8; 16];
+        let mut nhead = 0;
+        while nhead < head.len() {
+            let n = file
+                .read(&mut head[nhead..])
+                .await
+                .map_err(|e| ToolError::Execution(e.to_string()))?;
+            if n == 0 {
+                break;
+            }
+            nhead += n;
+        }
+        let mut fingerprint = crate::tool::file_state::FileFingerprint::default();
+        fingerprint.update(&head[..nhead]);
+        if let Some(media_type) = crate::util::image_detect::detect_media_type(&head[..nhead]) {
+            if metadata.len() > MAX_IMAGE_RAW_BYTES as u64 {
                 return Err(ToolError::Execution(format!(
                     "image too large: {} bytes at {} (max {} bytes)",
-                    raw.len(),
+                    metadata.len(),
                     abs.display(),
-                    MAX_IMAGE_RAW_BYTES
+                    MAX_IMAGE_RAW_BYTES,
                 )));
             }
+            let mut raw = head[..nhead].to_vec();
+            file.take((MAX_IMAGE_RAW_BYTES + 1 - nhead) as u64)
+                .read_to_end(&mut raw)
+                .await
+                .map_err(|e| ToolError::Execution(e.to_string()))?;
+            if raw.len() > MAX_IMAGE_RAW_BYTES {
+                return Err(ToolError::Execution(
+                    "image too large: grew beyond the image size limit".into(),
+                ));
+            }
+            fingerprint.update(&raw[nhead..]);
+            crate::tool::file_state::global().record_fingerprint(&abs, &metadata, fingerprint);
             let data_base64 = base64::engine::general_purpose::STANDARD.encode(&raw);
             return Ok(ToolOutput {
                 content: format!("Read image file [{}]", media_type),
@@ -149,43 +274,45 @@ impl Tool for ReadTool {
                     media_type: media_type.to_string(),
                     data_base64,
                 }],
-                metadata: Some(json!({
-                    "path": abs.display().to_string(),
-                    "media_type": media_type,
-                    "bytes": raw.len(),
-                })),
+                metadata: Some(
+                    json!({"path": abs.display().to_string(), "media_type": media_type, "bytes": raw.len()}),
+                ),
             });
         }
 
-        // Not an image → decode as UTF-8 text.
-        let content = String::from_utf8(raw).map_err(|_| {
-            ToolError::Execution(format!(
-                "cannot read {}: file is binary but not a supported image format",
-                abs.display()
-            ))
-        })?;
-        let lines: Vec<&str> = content.lines().collect();
-        let total = lines.len();
-
+        let mut page = TextPage::new(offset, limit);
+        page.push(&head[..nhead])?;
+        let mut chunk = [0u8; 8192];
+        loop {
+            let n = file
+                .read(&mut chunk)
+                .await
+                .map_err(|e| ToolError::Execution(e.to_string()))?;
+            if n == 0 {
+                break;
+            }
+            fingerprint.update(&chunk[..n]);
+            page.push(&chunk[..n])?;
+        }
+        page.finish()?;
+        crate::tool::file_state::global().record_fingerprint(&abs, &metadata, fingerprint);
+        let total = page.total;
         let start = offset.min(total);
-        let end = limit.map(|n| (start + n).min(total)).unwrap_or(total);
-        let slice: Vec<&str> = lines[start..end].to_vec();
-
-        // Default cap: even when the model didn't pass `limit` (or
-        // asked for more than this), never dump more than
-        // DEFAULT_MAX_LINES / DEFAULT_MAX_BYTES into context in one
-        // call. This is cosmetic to the tool boundary only — the model
-        // can always page through the rest via `offset`.
-        let (mut out, truncated_by, used_lines) =
-            apply_default_cap(&slice, DEFAULT_MAX_LINES, DEFAULT_MAX_BYTES);
-        let truncated = truncated_by.is_some();
-        if let Some(reason) = truncated_by {
+        let truncated = page.truncated_by.is_some();
+        let mut out = page.output;
+        if let Some(reason) = page.truncated_by {
             let start_display = start + 1;
-            let end_display = start + used_lines;
-            let next_offset = start + used_lines;
-            out.push_str(&format!(
-                "\n[read: showing lines {start_display}-{end_display} of {total} ({reason} limit hit); pass offset={next_offset} to continue]\n"
-            ));
+            let end_display = start + page.used;
+            if page.partial_line {
+                out.push_str(&format!(
+                    "\n[read: line {start_display} truncated ({reason} limit hit); use bash with a bounded byte range to inspect the rest of this line]\n"
+                ));
+            } else {
+                let next_offset = start + page.used;
+                out.push_str(&format!(
+                    "\n[read: showing lines {start_display}-{end_display} of {total} ({reason} limit hit); pass offset={next_offset} to continue]\n"
+                ));
+            }
         }
 
         Ok(ToolOutput {
@@ -233,6 +360,145 @@ mod tests {
         p.push(format!("nanopi-read-{}", crate::util::uuid::v7()));
         std::fs::create_dir_all(&p).unwrap();
         p
+    }
+
+    #[tokio::test]
+    async fn oversized_utf8_first_line_is_capped() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("minified.txt"), "你".repeat(1024 * 1024)).unwrap();
+        let out = ReadTool
+            .execute(
+                json!({"path": "minified.txt", "limit": 1}),
+                &ToolContext {
+                    cwd: dir.path().to_path_buf(),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(out.content.len() <= DEFAULT_MAX_BYTES + 256);
+        assert!(
+            !out.content.contains('\u{fffd}'),
+            "a byte limit must not corrupt UTF-8"
+        );
+        assert!(out.content.contains("line 1 truncated (byte limit hit)"));
+        assert!(
+            !out.content.contains("offset=1"),
+            "line paging cannot recover a partial first line"
+        );
+        assert_eq!(out.metadata.unwrap()["truncated"], true);
+    }
+
+    #[test]
+    fn long_lines_are_scanned_with_bounded_buffers() {
+        let mut page = TextPage::new(1, Some(1));
+        let chunk = [b'x'; 8192];
+        for _ in 0..1024 {
+            page.push(&chunk).unwrap();
+            assert!(page.line.len() <= DEFAULT_MAX_BYTES + 1);
+            assert!(page.output.len() <= DEFAULT_MAX_BYTES);
+        }
+        page.push(b"\r\nsecond\r\nthird").unwrap();
+        page.finish().unwrap();
+        assert_eq!(page.output, "second\n");
+        assert_eq!(page.total, 3);
+    }
+
+    #[test]
+    fn chunk_boundaries_preserve_lines_and_utf8() {
+        for bytes in ["a\r\n你好\n\nend".as_bytes(), b"a\n", b"", b"\n", b"tail\r"] {
+            let source = std::str::from_utf8(bytes).unwrap();
+            let mut page = TextPage::new(0, None);
+            for chunk in bytes.chunks(1) {
+                page.push(chunk).unwrap();
+            }
+            page.finish().unwrap();
+            assert_eq!(page.total, source.lines().count());
+            assert_eq!(
+                page.output,
+                source.lines().map(|s| format!("{s}\n")).collect::<String>()
+            );
+        }
+        let mut invalid = TextPage::new(100, Some(0));
+        assert!(
+            invalid.push(b"valid\n\xff").is_err(),
+            "even skipped bytes must be validated"
+        );
+        let mut incomplete = TextPage::new(0, None);
+        incomplete.push(b"\xe4\xbd").unwrap();
+        assert!(incomplete.finish().is_err());
+    }
+
+    #[tokio::test]
+    async fn paged_read_stamps_bytes_beyond_the_returned_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("paged.txt");
+        let mut text = "first\n".to_owned();
+        text.push_str(&"x\n".repeat(50_000));
+        std::fs::write(&path, &text).unwrap();
+        let out = ReadTool
+            .execute(
+                json!({"path": "paged.txt", "limit": 1}),
+                &ToolContext {
+                    cwd: dir.path().to_path_buf(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.content, "first\n");
+        assert_eq!(out.metadata.unwrap()["lines"], 50_001);
+        assert!(crate::tool::file_state::global().check(&path).is_ok());
+        let last = text.len() - 2;
+        text.replace_range(last..last + 1, "y");
+        std::fs::write(&path, text).unwrap();
+        assert!(crate::tool::file_state::global().check(&path).is_err());
+    }
+
+    #[tokio::test]
+    async fn extreme_offset_and_limit_do_not_overflow() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("small.txt"), "a\nb").unwrap();
+        let ctx = ToolContext {
+            cwd: dir.path().to_path_buf(),
+        };
+        let out = ReadTool
+            .execute(
+                json!({"path": "small.txt", "offset": u64::MAX, "limit": u64::MAX}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(out.content.is_empty());
+        let out = ReadTool
+            .execute(
+                json!({"path": "small.txt", "offset": 1, "limit": u64::MAX}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.content, "b\n");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fifo_is_rejected_without_waiting_for_a_writer() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pipe");
+        let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: name is a valid NUL-terminated path in our tempdir.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let out = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            ReadTool.execute(
+                json!({"path": "pipe"}),
+                &ToolContext {
+                    cwd: dir.path().to_path_buf(),
+                },
+            ),
+        )
+        .await
+        .expect("FIFO open must not block");
+        assert!(out.unwrap_err().to_string().contains("not a regular file"));
     }
 
     #[tokio::test]
@@ -289,11 +555,16 @@ mod tests {
         assert!(out.content.contains("line1\n"));
         assert!(out.content.contains(&format!("line{DEFAULT_MAX_LINES}")));
         assert!(
-            !out.content.contains(&format!("line{}", DEFAULT_MAX_LINES + 1)),
+            !out.content
+                .contains(&format!("line{}", DEFAULT_MAX_LINES + 1)),
             "expected truncation before line {}",
             DEFAULT_MAX_LINES + 1
         );
-        assert!(out.content.contains("line limit hit"), "got {:?}", out.content);
+        assert!(
+            out.content.contains("line limit hit"),
+            "got {:?}",
+            out.content
+        );
         assert!(out.content.contains(&format!("offset={DEFAULT_MAX_LINES}")));
         assert_eq!(
             out.metadata.as_ref().and_then(|m| m["truncated"].as_bool()),
@@ -321,7 +592,11 @@ mod tests {
             .await
             .unwrap();
         assert!(out.content.len() < body.len());
-        assert!(out.content.contains("byte limit hit"), "got tail of {:?}", &out.content[out.content.len().saturating_sub(120)..]);
+        assert!(
+            out.content.contains("byte limit hit"),
+            "got tail of {:?}",
+            &out.content[out.content.len().saturating_sub(120)..]
+        );
         assert_eq!(
             out.metadata.as_ref().and_then(|m| m["truncated"].as_bool()),
             Some(true)
