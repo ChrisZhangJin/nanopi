@@ -2554,7 +2554,7 @@ fn turn_limit_notice(hit: Option<&str>, max_turns: u32) -> Option<String> {
 /// Hand a mid-stream message to the running turn.
 ///
 /// `Ok(msg)` means it reached the turn; `Err(msg)` hands the text back
-/// because there is no live turn to steer — the caller queues it as the
+/// because the queue is full or the turn has ended — the caller queues it as the
 /// next turn rather than dropping it. Both arms return the message so
 /// the caller can echo it either way.
 ///
@@ -2573,13 +2573,16 @@ async fn try_steer(
         // rather than assumed away.
         None => return Err(msg),
     };
-    // Cloned so the message survives a failed send. `SendError` does
+    // Cloned so the message survives a failed send. `TrySendError` does
     // return the payload, but unwrapping it back out of the enum is
     // more code than copying a line of user input.
-    match stx.send(SteerMessage::Steering { text: msg.clone() }).await {
+    // This runs on the TUI task, which must keep draining agent events.
+    // Waiting for space here deadlocks when the agent is blocked sending
+    // those events and cannot reach its next steer-consumption boundary.
+    match stx.try_send(SteerMessage::Steering { text: msg.clone() }) {
         Ok(()) => Ok(msg),
-        // The receiver is gone: `run_turn` returned between the
-        // keypress and now.
+        // Full, or the receiver is gone (`run_turn` returned between the
+        // keypress and now): hand it back for the follow-up queue.
         Err(_) => Err(msg),
     }
 }
@@ -7257,11 +7260,18 @@ async fn steer_or_queue(
     follow_up: &mut std::collections::VecDeque<String>,
     msg: String,
 ) -> Result<()> {
-    match try_steer(steer_tx, msg).await {
+    // Once an older message is queued, keep later messages behind it even
+    // if the agent has since freed space in the steer channel.
+    let delivered = if follow_up.is_empty() {
+        try_steer(steer_tx, msg).await
+    } else {
+        Err(msg)
+    };
+    match delivered {
         // Marked so it reads differently from a normal turn.
         Ok(landed) => render_user_echo(term, &format!("[steer] {landed}"))?,
         Err(missed) => {
-            // Nothing left to steer. Queue it as the next turn rather
+            // Full queue or nothing left to steer. Keep it for the next turn rather
             // than throwing away something the user typed — the
             // turn-completion handler starts it. Echoed as queued, not
             // as a steer, so the distinction is visible.
@@ -13826,6 +13836,28 @@ mod tests {
             got.as_deref().unwrap_err(),
             "also update the tests",
             "a steer with nowhere to go must be returned, not swallowed"
+        );
+    }
+
+    /// Regression: the TUI used to `send().await` into the 32-slot steer
+    /// channel while the agent could be blocked sending events the TUI
+    /// drains — a full queue deadlocked both. A full channel must hand
+    /// the message back immediately so the caller queues it.
+    #[tokio::test]
+    async fn steer_with_a_full_channel_is_handed_back_without_waiting() {
+        let (tx, mut rx) = mpsc::channel::<SteerMessage>(1);
+        tx.try_send(SteerMessage::Steering { text: "first".into() }).unwrap();
+        let got = tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            try_steer(Some(&tx), "second".into()),
+        )
+        .await
+        .expect("a full steer queue must not block the TUI");
+        assert_eq!(got, Err("second".into()));
+        assert!(matches!(rx.try_recv(), Ok(SteerMessage::Steering { text }) if text == "first"));
+        assert!(
+            rx.try_recv().is_err(),
+            "the rejected message must be queued exactly once by the caller"
         );
     }
 
