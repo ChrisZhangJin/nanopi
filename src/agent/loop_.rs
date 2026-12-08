@@ -2445,7 +2445,12 @@ async fn run_one_tool_inner(
             let (outcome, transformed) = run_hooks(
                 &hooks.tool_execution_start,
                 HookEvent::ToolExecutionStart,
-                &call.name,
+                // `job_start` runs a shell command with exactly `bash`'s
+                // privileges (design §6.6), so a matcher written for
+                // `bash` must reach it. The alias is one function, tested
+                // in `tool::mod`; the subscriber below still sees the
+                // real tool name.
+                crate::tool::hook_tool_name(&call.name),
                 Some(call.id.as_str()),
                 call.arguments.clone(),
                 &cwd,

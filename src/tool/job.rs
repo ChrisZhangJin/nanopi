@@ -1798,6 +1798,58 @@ mod tests {
         assert_eq!(crate::tool::hook_tool_name("read"), "read");
     }
 
+    /// T32 (end-to-end half): a real `tool_execution_start` hook whose
+    /// matcher is the literal `bash` blocks a `job_start` call through
+    /// the same `run_hooks` the agent loop uses — the alias is what the
+    /// loop passes as the hook's subject, so a deny rule written for
+    /// `bash` cannot be slipped past by starting the command as a job.
+    ///
+    /// The hook is a real command hook that exits 2; no registry, no
+    /// provider, no turn is involved.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn t32_a_real_bash_matcher_hook_blocks_job_start() {
+        use crate::agent::hook::{run_hooks, HookConfig, HookEvent, HookOutcome};
+        let hook = HookConfig {
+            matcher: "bash".into(),
+            kind: "command".into(),
+            command: "exit 2".into(),
+            timeout: 5_000,
+        };
+        let cwd = h_cwd();
+        let (outcome, _) = run_hooks(
+            std::slice::from_ref(&hook),
+            HookEvent::ToolExecutionStart,
+            crate::tool::hook_tool_name("job_start"),
+            Some("call-1"),
+            json!({"command": "echo hi"}),
+            &cwd,
+            Some("s1"),
+        )
+        .await;
+        assert!(
+            matches!(outcome, HookOutcome::Block { .. }),
+            "a `bash` matcher must block job_start, got {outcome:?}"
+        );
+        // And the alias does not stop other tools from being seen as
+        // themselves: `read` stays `read`, so a `bash` rule leaves it be.
+        let (outcome, _) = run_hooks(
+            std::slice::from_ref(&hook),
+            HookEvent::ToolExecutionStart,
+            crate::tool::hook_tool_name("read"),
+            Some("call-2"),
+            json!({}),
+            &cwd,
+            Some("s1"),
+        )
+        .await;
+        assert!(matches!(outcome, HookOutcome::Allow), "read must not match `bash`");
+    }
+
+    fn h_cwd() -> std::path::PathBuf {
+        std::env::temp_dir()
+    }
+
     /// T33: the 5th concurrent job is refused in band, never queued.
     #[tokio::test]
     async fn t33_a_fifth_concurrent_job_is_rejected_inline() {
