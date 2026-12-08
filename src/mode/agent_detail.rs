@@ -1910,3 +1910,452 @@ mod tests {
         assert_eq!(rows[1].finished_ago_secs, Some(80));
     }
 }
+
+// ─────────────────────────────────────────────────────────────────────
+// Timeline tab (design §5)
+// ─────────────────────────────────────────────────────────────────────
+
+/// How many of the longest spans the timeline lists.
+const TIMELINE_TOP: usize = 10;
+/// Bytes of `transcript.jsonl` read for command labels. Beyond this later
+/// `call` ordinals fall back to `bash #14` — a label is never invented.
+const LABEL_CAP: u64 = 8 * 1024 * 1024;
+/// Longest command label shown, in characters.
+const LABEL_CHARS: usize = 60;
+
+/// Command labels for the timeline, read from the local transcript at display
+/// time (design §5.3).
+///
+/// The timeline files carry only the fixed tool enum and the `call` ordinal,
+/// so a readable `$ cargo build --release` is looked up here, from the
+/// `call`-th `tool_call` entry of this agent's own transcript. Missing
+/// transcript, a truncated read or a `call` past the end all fall back to
+/// `<tool> #<call>`; nothing is guessed.
+#[derive(Debug, Default, Clone)]
+pub struct CommandLabels {
+    /// `(tool_name, cleaned arguments)`, 1-based by position.
+    calls: Vec<(String, String)>,
+}
+
+impl CommandLabels {
+    /// Read this agent's transcript (and `first-attempt/transcript.jsonl`, the
+    /// archived first route attempt, when present).
+    pub fn load(dir: &Path) -> Self {
+        let mut labels = Self::from_transcript(&dir.join("transcript.jsonl"));
+        if labels.calls.is_empty() {
+            labels = Self::from_transcript(&dir.join("first-attempt").join("transcript.jsonl"));
+        }
+        labels
+    }
+
+    fn from_transcript(path: &Path) -> Self {
+        let Some((body, _truncated)) = read_head(path, LABEL_CAP) else {
+            return Self::default();
+        };
+        let mut calls = Vec::new();
+        for line in body.lines() {
+            let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+            // Session entries are `{"type":"tool_call","tool_name":…,
+            // "arguments":{…}}`; anything else is not a call.
+            if v.get("type").and_then(Value::as_str) != Some("tool_call") {
+                continue;
+            }
+            let name = v
+                .get("tool_name")
+                .or_else(|| v.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let args = summarize_args(v.get("arguments"));
+            calls.push((name, args));
+        }
+        Self { calls }
+    }
+
+    /// `Some("$ cargo build --release")`-style label for the span, or `None`
+    /// when the transcript cannot answer.
+    pub fn label(&self, tool: Option<crate::agent::worker_timeline::ToolKind>, call: Option<u32>) -> Option<String> {
+        let fallback = |call: Option<u32>| {
+            let tool = tool.map_or("tool", crate::agent::worker_timeline::ToolKind::label);
+            call.map(|n| format!("{tool} #{n}"))
+        };
+        let Some(call) = call.filter(|n| *n > 0) else {
+            return fallback(call);
+        };
+        let Some((name, args)) = self.calls.get(call as usize - 1) else {
+            return fallback(Some(call));
+        };
+        let args = one_line_raw(args);
+        if args.is_empty() {
+            return Some(one_line(name));
+        }
+        let text = if crate::agent::worker_timeline::ToolKind::from_tool_name(name)
+            .is_command()
+        {
+            format!("$ {args}")
+        } else {
+            format!("{}({args})", one_line(name))
+        };
+        Some(cap_chars(&sanitize(&text), LABEL_CHARS))
+    }
+}
+
+/// Milliseconds as `m:ss` / `h:mm:ss`, the form §5.2 uses for buckets.
+fn phase_duration(ms: u64) -> String {
+    let secs = ms / 1000;
+    if secs < 60 {
+        format!("{}.{:01}s", secs, (ms % 1000) / 100)
+    } else if secs < 3600 {
+        format!("{}:{:02}", secs / 60, secs % 60)
+    } else {
+        format!("{}:{:02}:{:02}", secs / 3600, (secs % 3600) / 60, secs % 60)
+    }
+}
+
+/// One line of the non-overlapping wall-clock table (design §5.1, §5.2).
+struct Bucket {
+    label: &'static str,
+    ms: u64,
+    note: Option<String>,
+}
+
+fn buckets(s: &crate::agent::worker_timeline::TimelineSummary) -> Vec<Bucket> {
+    let w = &s.wall;
+    let tool = if s.counts.tools > 0 {
+        Some(format!("{} call(s), {} batch(es)", s.counts.tools, s.tools.batches.len()))
+    } else {
+        None
+    };
+    let headers = if s.counts.requests > 0 {
+        let mut note = format!("{} request(s)", s.counts.requests);
+        if s.requests.headers_failed_ms > 0 {
+            note.push_str(&format!("; failed tries {}", phase_duration(s.requests.headers_failed_ms)));
+        }
+        Some(note)
+    } else {
+        None
+    };
+    let retries = if s.counts.retries > 0 {
+        let mut note = format!("{} wait(s)", s.counts.retries);
+        let statuses: Vec<String> = s
+            .failed_tries
+            .iter()
+            .filter_map(|f| f.status.map(|code| code.to_string()).or_else(|| f.cause.map(|c| c.label().to_string())))
+            .collect();
+        if !statuses.is_empty() {
+            note.push_str(&format!(": {}", statuses.join(", ")));
+        }
+        Some(note)
+    } else {
+        None
+    };
+    let unknown = if s.unknown_ms > 0 {
+        Some(
+            s.unknown
+                .iter()
+                .map(|u| format!("{} {}", unknown_reason(u.reason), phase_duration(u.ms)))
+                .collect::<Vec<_>>()
+                .join(" · "),
+        )
+    } else {
+        None
+    };
+    let startup = (s.counts.procs > 0).then(|| format!("{} proc(s)", s.counts.procs));
+    [
+        Bucket { label: "tools", ms: w.tool_ms, note: tool },
+        Bucket { label: "receiving responses", ms: w.body_ms, note: None },
+        Bucket { label: "waiting for headers", ms: w.headers_ms, note: headers },
+        Bucket { label: "retry waits", ms: w.retry_wait_ms, note: retries },
+        Bucket { label: "paused", ms: w.pause_ms, note: None },
+        Bucket { label: "context compaction", ms: w.compact_ms, note: None },
+        Bucket { label: "queue", ms: w.queue_ms, note: None },
+        Bucket { label: "local processing", ms: w.local_ms, note: None },
+        Bucket { label: "startup", ms: w.startup_ms, note: startup },
+        Bucket { label: "merge", ms: w.merge_ms, note: None },
+        Bucket { label: "verify", ms: w.verify_ms, note: None },
+        Bucket { label: "unknown", ms: s.unknown_ms, note: unknown },
+    ]
+    .into_iter()
+    .filter(|b| b.ms > 0)
+    .collect()
+}
+
+fn unknown_reason(reason: crate::agent::worker_timeline::UnknownReason) -> &'static str {
+    use crate::agent::worker_timeline::UnknownReason as R;
+    match reason {
+        R::BetweenProcs => "between_procs",
+        R::CrashGap => "crash_gap",
+        R::Dropped => "dropped",
+        R::ClockJump => "clock_jump",
+        R::NoData => "no_data",
+    }
+}
+
+fn quality_label(q: crate::agent::worker_timeline::DataQuality) -> &'static str {
+    use crate::agent::worker_timeline::DataQuality as Q;
+    match q {
+        Q::Complete => "complete",
+        Q::Partial => "partial",
+        Q::Legacy => "legacy",
+    }
+}
+
+/// The Timeline tab as plain data (design §5).
+///
+/// `detail` adds the drill-down level: every tool group and every one of the
+/// longest spans with its identity (`proc/attempt/cont/turn/req/try/call`), so
+/// a span can be found in the transcript by its `call` ordinal.
+pub fn timeline_lines(dir: &Path, detail: bool, width: usize) -> Vec<CardLine> {
+    use crate::agent::worker_timeline as tl;
+    use LineKind::*;
+    let width = width.max(20);
+    let inner = width - 2;
+    let mut out: Vec<CardLine> = Vec::new();
+
+    let Some(s) = tl::summary(dir) else {
+        out.push(line(Dim, "  no timeline recorded for this agent"));
+        return out;
+    };
+
+    // ── legacy archive (design §1.4) ────────────────────────────────
+    if s.data_quality == tl::DataQuality::Legacy {
+        out.push(line(Section, "legacy archive · no phase reconciliation"));
+        out.push(line(
+            Dim,
+            "  metadata written before the timeline existed; totals are what was recorded then,",
+        ));
+        out.push(line(Dim, "  not a reconciled wall clock."));
+        if let Some(l) = &s.legacy {
+            for (label, ms) in [
+                ("queue", l.queue_ms),
+                ("execution", l.execution_ms),
+                ("merge", l.merge_ms),
+                ("pre-merge verify", l.premerge_verify_ms),
+                ("batch verify (shared, planned)", l.postbatch_verify_ms),
+            ] {
+                if let Some(ms) = ms {
+                    out.push(line(Body, format!("  {label:<26} {}", phase_duration(ms))));
+                }
+            }
+        }
+        return out;
+    }
+
+    // ── header ──────────────────────────────────────────────────────
+    let state = if s.coverage_ms < s.elapsed_ms {
+        format!("{} so far", phase_duration(s.coverage_ms))
+    } else {
+        format!("{} wall", phase_duration(s.elapsed_ms))
+    };
+    let mut procs = format!("{} proc(s)", s.counts.procs);
+    if s.counts.continuations > 0 {
+        procs.push_str(&format!(" ({} auto-continue(s)", s.counts.continuations));
+        if s.counts.attempts > 1 {
+            procs.push_str(&format!(", {} route attempt(s)", s.counts.attempts));
+        }
+        procs.push(')');
+    } else if s.counts.attempts > 1 {
+        procs.push_str(&format!(", {} route attempt(s)", s.counts.attempts));
+    }
+    for l in wrap(
+        &format!("{state} · {procs} · data: {}", quality_label(s.data_quality)),
+        inner,
+    ) {
+        out.push(line(Header, format!("  {l}")));
+    }
+
+    // ── non-overlapping wall clock ──────────────────────────────────
+    let total = s.elapsed_ms.max(1);
+    out.push(line(Section, "where the time went (wall, non-overlapping)"));
+    let rows = buckets(&s);
+    let label_w = rows.iter().map(|b| b.label.len()).max().unwrap_or(0).max(8);
+    let bar_w = inner.saturating_sub(label_w + 20).clamp(3, 24);
+    for b in &rows {
+        #[allow(clippy::cast_precision_loss)]
+        let share = (b.ms as f64) * 100.0 / (total as f64);
+        #[allow(clippy::cast_precision_loss, clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+        let filled = (((b.ms as f64) / (total as f64)) * bar_w as f64).round() as usize;
+        let bar = "█".repeat(filled.min(bar_w));
+        let mut text = format!(
+            "  {:<label_w$}  {:>9}  {:>5.1}%  {bar}",
+            b.label,
+            phase_duration(b.ms),
+            share
+        );
+        if let Some(note) = &b.note {
+            text.push_str(&format!("  ({note})"));
+        }
+        out.push(line(Body, clip(&text, width)));
+    }
+    out.push(line(Dim, clip(&format!("  {}", "─".repeat(inner.saturating_sub(4))), width)));
+    let verdict = if s.reconciled() {
+        "✓ reconciled".to_string()
+    } else {
+        format!(
+            "⚠ partial: {} ms unaccounted",
+            (total - s.wall.total_ms().min(total)).max(0)
+        )
+    };
+    out.push(line(
+        Body,
+        clip(&format!("  {:<label_w$}  {:>9}  100%   {verdict}", "total", phase_duration(s.elapsed_ms)), width),
+    ));
+
+    // ── tools ───────────────────────────────────────────────────────
+    if !s.tools.groups.is_empty() {
+        out.push(line(
+            Section,
+            format!(
+                "tools (wall {} · cumulative {}, parallel overlap {})",
+                phase_duration(s.tools.wall_ms),
+                phase_duration(s.tools.cumulative_ms),
+                phase_duration(s.tools.overlap_ms)
+            ),
+        ));
+        for g in &s.tools.groups {
+            let text = format!(
+                "  {} ×{:<3} {:>9}  cumulative {}",
+                g.tool.label(),
+                g.spans,
+                phase_duration(g.union_ms),
+                phase_duration(g.cumulative_ms)
+            );
+            out.push(line(Body, clip(&text, width)));
+        }
+        if detail {
+            for b in &s.tools.batches {
+                if b.spans < 2 {
+                    continue;
+                }
+                let text = format!(
+                    "  batch {} · {} span(s) · wall {} (cumulative {}) · critical {}",
+                    b.batch,
+                    b.spans,
+                    phase_duration(b.wall_ms),
+                    phase_duration(b.cumulative_ms),
+                    b.critical_id.map_or_else(|| "—".to_string(), |id| format!("#{id}")),
+                );
+                out.push(line(Dim, clip(&text, width)));
+            }
+        }
+    }
+
+    // ── background jobs (not part of the wall clock) ────────────────
+    if !s.jobs.is_empty() {
+        out.push(line(Section, "background jobs (not in wall time)"));
+        for job in &s.jobs {
+            let name = job.job.map_or_else(|| "job".to_string(), |j| format!("j-{}", j.short()));
+            let outcome = job.outcome.map_or("open", |o| match o {
+                tl::Outcome::Ok => "ok",
+                tl::Outcome::Error => "error",
+                tl::Outcome::Cancelled => "cancelled",
+                tl::Outcome::Timeout => "timeout",
+                tl::Outcome::Interrupted => "interrupted",
+            });
+            let code = job.exit_code.map(|c| format!(" exit {c}")).unwrap_or_default();
+            let bytes = job.out_bytes.map(|b| format!(" · {b} B")).unwrap_or_default();
+            let text = format!(
+                "  {name} {}{code} · {} · {} span(s){bytes}",
+                phase_duration(job.ms),
+                outcome,
+                job.spans
+            );
+            out.push(line(Body, clip(&text, width)));
+        }
+    }
+
+    // ── longest spans ───────────────────────────────────────────────
+    if !s.top.is_empty() {
+        out.push(line(Section, "longest spans"));
+        let labels = CommandLabels::load(dir);
+        for (i, t) in s.top.iter().take(TIMELINE_TOP).enumerate() {
+            let ph = t.ph.label();
+            let name = labels.label(t.tool, t.call).unwrap_or_default();
+            let mut where_ = Vec::new();
+            if let Some(turn) = t.turn {
+                where_.push(format!("turn {turn}"));
+            }
+            if let Some(req) = t.req {
+                where_.push(format!("req {req}"));
+            }
+            if let Some(try_) = t.try_ {
+                where_.push(format!("try {try_}"));
+            }
+            if let Some(call) = t.call {
+                where_.push(format!("call {call}"));
+            }
+            if let Some(batch) = t.batch {
+                where_.push(format!("batch {batch}"));
+            }
+            if !t.closed {
+                where_.push("unclosed".into());
+            }
+            let mut text = format!("{:>2}. {:>9}  {ph:<10}", i + 1, phase_duration(t.ms));
+            if !name.is_empty() {
+                text.push_str(&format!("  {name}"));
+            }
+            if !where_.is_empty() {
+                text.push_str(&format!("  · {}", where_.join(" · ")));
+            }
+            if detail {
+                if let Some(ob) = t.out_bytes {
+                    text.push_str(&format!(" · out {ob} B"));
+                }
+                if let Some(o) = t.outcome {
+                    text.push_str(&format!(" · {}", match o {
+                        tl::Outcome::Ok => "ok",
+                        tl::Outcome::Error => "error",
+                        tl::Outcome::Cancelled => "cancelled",
+                        tl::Outcome::Timeout => "timeout",
+                        tl::Outcome::Interrupted => "interrupted",
+                    }));
+                }
+            }
+            out.push(line(Body, clip(&text, width)));
+        }
+    }
+
+    if detail {
+        out.push(line(Section, "counts"));
+        let c = &s.counts;
+        out.push(line(
+            Dim,
+            clip(
+                &format!(
+                    "  procs {} · turns {} · requests {} · retries {} · tools {} · jobs {} · failed tries {} · lines {}{}",
+                    c.procs, c.turns, c.requests, c.retries, c.tools, c.jobs, c.failed_tries, c.lines,
+                    if c.dropped > 0 { format!(" · dropped {}", c.dropped) } else { String::new() }
+                ),
+                width,
+            ),
+        ));
+        if !s.failed_tries.is_empty() {
+            for f in &s.failed_tries {
+                let diag = [
+                    f.status.map(|s| s.to_string()),
+                    f.cause.map(|c| c.label().to_string()),
+                ]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(" ");
+                out.push(line(
+                    Dim,
+                    clip(
+                        &format!(
+                            "  failed try req {} try {} · headers {} · body {} · wait {}{}",
+                            f.req,
+                            f.try_,
+                            phase_duration(f.headers_ms),
+                            phase_duration(f.body_ms),
+                            phase_duration(f.wait_ms),
+                            if diag.is_empty() { String::new() } else { format!(" · {diag}") }
+                        ),
+                        width,
+                    ),
+                ));
+            }
+        }
+    }
+    out
+}

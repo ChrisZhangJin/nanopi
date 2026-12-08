@@ -1975,6 +1975,14 @@ struct StateGuard<'a> {
     /// Fast: keeps the repo's integration round open until the worktree
     /// is finished (merged, or handed to a pending waiter).
     round: Option<super::fast_rounds::Lease>,
+    /// Timeline for this worker directory (design §1.2). Recorded here so a
+    /// dropped (stopped) dispatch still closes its run and its child process.
+    timeline: crate::agent::worker_timeline::TimelineWriter,
+    dispatch: crate::agent::worker_timeline::Id,
+    /// Random identity of the child process this dispatch started.
+    child: crate::agent::worker_timeline::Id,
+    /// Whether `proc_exit` for `child` has not been written yet.
+    child_live: bool,
 }
 
 /// Accumulate only the time spent acquiring permits and running child
@@ -1984,6 +1992,11 @@ struct WorkerClock {
     queue: Option<Duration>,
     execution: Option<Duration>,
     active: Option<(WorkerPhase, Instant)>,
+    /// Timeline writer and dispatch the queue/startup spans belong to
+    /// (design §1.2: `queue` and `startup` come from these two points).
+    timeline: Option<(crate::agent::worker_timeline::TimelineWriter, crate::agent::worker_timeline::Id)>,
+    /// Writer clock at `start`, for the span's `from_mono`.
+    started_mono: Option<u64>,
 }
 
 #[derive(Clone, Copy)]
@@ -1996,6 +2009,7 @@ impl WorkerClock {
     fn start(&mut self, phase: WorkerPhase) {
         debug_assert!(self.active.is_none());
         self.active = Some((phase, Instant::now()));
+        self.started_mono = Some(crate::agent::worker_timeline::mono_now());
     }
 
     fn stop(&mut self) {
@@ -2005,6 +2019,23 @@ impl WorkerClock {
                 WorkerPhase::Execution => &mut self.execution,
             };
             *total = Some(total.unwrap_or_default().saturating_add(started.elapsed()));
+            // Timeline: the permit wait is the `queue` bucket (design §1.2).
+            // The execution window is NOT written from here — it is the whole
+            // child run, and only `startup` (spawn handshake) belongs to the
+            // supervisor; everything else is the child's own spans.
+            let from = self.started_mono.take();
+            if let (Some((writer, dispatch)), Some(from), WorkerPhase::Queue) =
+                (&self.timeline, from, phase)
+            {
+                let _ = dispatch;
+                writer.complete_span(
+                    crate::agent::worker_timeline::Phase::Queue,
+                    from,
+                    crate::agent::worker_timeline::mono_now(),
+                    crate::agent::worker_timeline::Outcome::Ok,
+                    Default::default(),
+                );
+            }
         }
     }
 
@@ -2020,6 +2051,20 @@ impl WorkerClock {
 impl Drop for StateGuard<'_> {
     fn drop(&mut self) {
         if !self.done {
+            // Timeline: a dropped (stopped) dispatch must still close its
+            // child and its run, so the journal has no phantom event that is
+            // still running (design §5.4).
+            if self.child_live {
+                self.timeline.proc_exit(
+                    self.dispatch,
+                    self.child,
+                    crate::agent::worker_timeline::Outcome::Interrupted,
+                    None,
+                );
+                self.child_live = false;
+            }
+            self.timeline.end_run(self.dispatch, crate::agent::worker_timeline::Outcome::Interrupted);
+            let _ = self.timeline.flush();
             self.clock.stop();
             let timings = self.clock.timings();
             if !timings.is_empty() {
@@ -2085,9 +2130,53 @@ fn finish_worktree_and_record(
     let opts = policy.options();
     let mut verify: Option<Duration> = None;
     let started = Instant::now();
+    // Timeline: the pre-merge verify is measured by the observer, so its
+    // span is exact; the rest of this call is the merge bucket (design §1.2
+    // `merge` / `verify` around archive publication).
+    let timeline = crate::agent::worker_timeline::TimelineWriter::for_dir(dir);
+    let merge_from = crate::agent::worker_timeline::mono_now();
+    let mut verified: Option<(u64, u64)> = None;
     let outcome = crate::worktree::finish_with_verify_observer(wt, id, &opts, |elapsed| {
         verify = Some(elapsed);
+        let to = crate::agent::worker_timeline::mono_now();
+        verified = Some((to.saturating_sub(duration_ms(elapsed)), to));
     });
+    let merge_to = crate::agent::worker_timeline::mono_now();
+    match verified {
+        Some((verify_from, verify_to)) => {
+            timeline.complete_span(
+                crate::agent::worker_timeline::Phase::Verify,
+                verify_from,
+                verify_to,
+                crate::agent::worker_timeline::Outcome::Ok,
+                Default::default(),
+            );
+            // Merge is split around the verify window so the two buckets
+            // never overlap (the sweep line gives merge the higher priority,
+            // which would otherwise hide verification entirely).
+            timeline.complete_span(
+                crate::agent::worker_timeline::Phase::Merge,
+                merge_from,
+                verify_from,
+                crate::agent::worker_timeline::Outcome::Ok,
+                Default::default(),
+            );
+            timeline.complete_span(
+                crate::agent::worker_timeline::Phase::Merge,
+                verify_to,
+                merge_to,
+                crate::agent::worker_timeline::Outcome::Ok,
+                Default::default(),
+            );
+        }
+        None => timeline.complete_span(
+            crate::agent::worker_timeline::Phase::Merge,
+            merge_from,
+            merge_to,
+            crate::agent::worker_timeline::Outcome::Ok,
+            Default::default(),
+        ),
+    }
     // Includes Git preparation, lock wait and cleanup, but not verification
     // or any later pending/manual retry.
     let timings = LifecycleTimings {
@@ -3230,6 +3319,15 @@ pub(crate) async fn run_body(reg: &AgentRegistry, prepared: PreparedRun) -> Tool
         continuation,
         round,
     } = prepared;
+    // Timeline: this dispatch's journal, its `run_start` and the random
+    // identity the child process will adopt (handed over as `PROC_ENV`), so
+    // `proc_start` / `proc_exit` and the child's own lines share one key
+    // (design §1.2).
+    let timeline = crate::agent::worker_timeline::TimelineWriter::for_dir(dir.clone());
+    let dispatch = timeline.begin_run();
+    let child = crate::agent::worker_timeline::Id::random();
+    let mut clock = WorkerClock::default();
+    clock.timeline = Some((timeline.clone(), dispatch));
     let mut sg = StateGuard {
         reg,
         id: id.clone(),
@@ -3237,8 +3335,12 @@ pub(crate) async fn run_body(reg: &AgentRegistry, prepared: PreparedRun) -> Tool
         done: false,
         worktree: if continuation { None } else { worktree.clone() },
         merge: policy.merge.clone(),
-        clock: WorkerClock::default(),
+        clock,
         round,
+        timeline: timeline.clone(),
+        dispatch,
+        child,
+        child_live: false,
     };
 
     let mut command = Some(command);
@@ -3272,7 +3374,19 @@ pub(crate) async fn run_body(reg: &AgentRegistry, prepared: PreparedRun) -> Tool
                 if continuation && !resuming {
                     if let Some(secs) = short_cooldown(reg, &policy, &ep.account_id, &ep.model) {
                         notes.push(format!("continuation waited {secs}s: original model cooling down"));
+                        // Timeline: a real supervisor-side cool-down is a
+                        // `retry_wait` span (design §1.2), so the strip and
+                        // the reducer see the wait as planned time.
+                        let cooldown = timeline.span(
+                            crate::agent::worker_timeline::Phase::RetryWait,
+                            crate::agent::worker_timeline::Ids::new().with_dispatch(dispatch),
+                            None,
+                        );
                         tokio::time::sleep(WAIT_UNIT * u32::try_from(secs).unwrap_or(u32::MAX)).await;
+                        cooldown.end(
+                            crate::agent::worker_timeline::Outcome::Ok,
+                            crate::agent::worker_timeline::Fields::wait(secs.saturating_mul(1000)),
+                        );
                         resuming = true;
                         continue;
                     }
@@ -3324,7 +3438,11 @@ pub(crate) async fn run_body(reg: &AgentRegistry, prepared: PreparedRun) -> Tool
                 crate::note!("nanopi: cannot clear prior worker cache sample: {e}");
             }
         }
-        let Some(cmd) = command.take() else { unreachable!("each attempt has a command") };
+        let Some(mut cmd) = command.take() else { unreachable!("each attempt has a command") };
+        // The child adopts this identity, so its lines land in this dispatch
+        // and its `proc_exit` pairs with the `proc_start` below.
+        cmd.env(crate::agent::worker_timeline::PROC_ENV, child.to_hex());
+        cmd.env(crate::agent::worker_timeline::DISPATCH_ENV, dispatch.to_hex());
         reg.set_state(&id, AgentState::Running);
         // A fresh route starts a new attempt; a same-route restart after an
         // absorbed failure resumes the streak (readers clear it on success).
@@ -3334,14 +3452,39 @@ pub(crate) async fn run_body(reg: &AgentRegistry, prepared: PreparedRun) -> Tool
         });
         // No grant while queued. Revoke it before any retry or terminal state.
         let grant = McpGrant::acquire(&mcp, &id);
+        // Timeline: the child process boundary and the `startup` window
+        // (spawn → handshake). `boot` from the child ends the same phase in
+        // the child's own stream; the supervisor only knows the handshake.
+        let attempt_no = plan.as_ref().map_or(1, |p| p.attempt);
+        timeline.proc_start(dispatch, child, attempt_no, auto_continues);
+        sg.child_live = true;
+        let startup_from = crate::agent::worker_timeline::mono_now();
         sg.clock.start(WorkerPhase::Execution);
+        let startup_writer = timeline.clone();
         let mut out = spawn_and_collect_with(cmd, timeout, |pid| {
             reg.set_pid(&id, pid);
             grant.bind(pid);
+            startup_writer.complete_span(
+                crate::agent::worker_timeline::Phase::Startup,
+                startup_from,
+                crate::agent::worker_timeline::mono_now(),
+                crate::agent::worker_timeline::Outcome::Ok,
+                Default::default(),
+            );
         }).await;
         super::agent_ctl::clear_pause_control(reg, &id, &dir);
         sg.clock.stop();
         drop(grant);
+        // Timeline: the child is gone. A failed child is `error`; a
+        // successful one is `ok` (the exit code is only known as a number
+        // when the envelope reports one, so it stays unknown otherwise).
+        let child_outcome = match out.metadata.as_ref().and_then(|m| m.get("status")).and_then(|v| v.as_str()) {
+            Some("completed") => crate::agent::worker_timeline::Outcome::Ok,
+            Some("limit_reached") => crate::agent::worker_timeline::Outcome::Ok,
+            _ => crate::agent::worker_timeline::Outcome::Error,
+        };
+        timeline.proc_exit(dispatch, child, child_outcome, None);
+        sg.child_live = false;
         let kind = out.metadata.as_ref().filter(|m| m["status"] == "failed")
             .and_then(|m| serde_json::from_value::<ErrorKind>(m["error_kind"].clone()).ok())
             .unwrap_or(ErrorKind::Other);
@@ -3428,7 +3571,18 @@ pub(crate) async fn run_body(reg: &AgentRegistry, prepared: PreparedRun) -> Tool
                 reg.clear_pid(&id);
                 notes.push(if secs > 0 { format!("{note} after {secs}s wait") } else { note });
                 last_failure = Some(out);
+                // Timeline: the continuation cooldown (design §1.2,
+                // `retry_wait` in the supervisor's scope, `cont` above).
+                let cooldown = timeline.span(
+                    crate::agent::worker_timeline::Phase::RetryWait,
+                    crate::agent::worker_timeline::Ids::new().with_dispatch(dispatch),
+                    None,
+                );
                 tokio::time::sleep(WAIT_UNIT * u32::try_from(secs).unwrap_or(u32::MAX)).await;
+                cooldown.end(
+                    crate::agent::worker_timeline::Outcome::Ok,
+                    crate::agent::worker_timeline::Fields::wait(secs.saturating_mul(1000)),
+                );
                 if reg.is_closed() { break failed_output("worker registry is shutting down", ""); }
                 resuming = true;
                 continue;
@@ -3588,6 +3742,18 @@ pub(crate) async fn run_body(reg: &AgentRegistry, prepared: PreparedRun) -> Tool
     }
 
     reg.set_state(&id, state);
+    // Timeline: the dispatch reached its terminal state (design §1.2
+    // `run_end`), then drain so the post-run Timeline tab reads every line
+    // this dispatch wrote.
+    timeline.end_run(
+        dispatch,
+        match state {
+            AgentState::Completed => crate::agent::worker_timeline::Outcome::Ok,
+            AgentState::LimitReached => crate::agent::worker_timeline::Outcome::Ok,
+            _ => crate::agent::worker_timeline::Outcome::Error,
+        },
+    );
+    let _drained = timeline.flush();
     sg.done = true;
     // Fast: the worker has settled; this may close its repo's round.
     release_round(sg.round.take()).await;

@@ -587,6 +587,10 @@ impl CapturedOutput {
             .total
             .saturating_add(self.stderr.total)
             .saturating_add(bytes.len() as u64);
+        // Timeline: output growth is progress for the running `tool` span
+        // (design §1.2 `out_bytes`). The rate limit lives in the writer, so
+        // this is one relaxed load per read outside a worker.
+        crate::agent::worker_timeline::command_output(total);
         let newlines = self.stdout.newlines + self.stderr.newlines + chunk_newlines;
         // Conservative: `finish_spill(false)` deletes an unneeded log
         // when exactly `max_lines` newline-terminated lines fit.

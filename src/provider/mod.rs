@@ -10,6 +10,7 @@ pub(crate) mod probe;
 pub mod retry;
 pub mod sse;
 pub mod think_tags;
+pub(crate) mod timeline;
 
 use crate::agent::loop_::Provider;
 

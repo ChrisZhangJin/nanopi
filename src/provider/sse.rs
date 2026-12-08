@@ -145,6 +145,50 @@ where
     ))
 }
 
+/// End a `body` timeline span when the byte stream finishes, fails or is
+/// dropped, and report cumulative bytes as `progress` samples (design §1.2).
+///
+/// A pass-through that costs one `Option` check per chunk outside a worker:
+/// the span it wraps is inactive there and every call on it is a no-op.
+pub(crate) fn timeline_body<S, E>(
+    stream: S,
+    guard: crate::agent::worker_timeline::SpanGuard,
+) -> impl Stream<Item = Result<Bytes, E>> + Unpin
+where
+    S: Stream<Item = Result<Bytes, E>> + Unpin,
+{
+    use crate::agent::worker_timeline::{Fields, Outcome};
+    Box::pin(futures_util::stream::unfold(
+        (Box::pin(stream), Some(guard), 0u64),
+        |(mut stream, mut guard, mut total)| async move {
+            match stream.next().await {
+                Some(Ok(bytes)) => {
+                    total = total.saturating_add(bytes.len() as u64);
+                    if let Some(span) = guard.as_ref() {
+                        crate::agent::worker_timeline::progress(
+                            span,
+                            Fields { bytes: Some(total), ..Fields::default() },
+                        );
+                    }
+                    Some((Ok(bytes), (stream, guard, total)))
+                }
+                Some(Err(e)) => {
+                    if let Some(span) = guard.take() {
+                        span.end(Outcome::Error, Fields { bytes: Some(total), ..Fields::default() });
+                    }
+                    Some((Err(e), (stream, guard, total)))
+                }
+                None => {
+                    if let Some(span) = guard.take() {
+                        span.end(Outcome::Ok, Fields { bytes: Some(total), ..Fields::default() });
+                    }
+                    None
+                }
+            }
+        },
+    ))
+}
+
 /// One SSE event after parsing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SseEvent {

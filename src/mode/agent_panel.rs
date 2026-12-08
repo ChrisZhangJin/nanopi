@@ -30,6 +30,8 @@ use crate::agent_registry::{AgentEntry, AgentState};
 pub const MIN_SPLIT_WIDTH: u16 = 90;
 /// Scrollback lines kept in memory for the left pane.
 const RING_CAP: usize = 2000;
+/// Layout width the Timeline tab is rendered at before the panel wraps it.
+const TIMELINE_WIDTH: usize = 200;
 
 // ── scrollback record ────────────────────────────────────────────────
 
@@ -96,6 +98,42 @@ pub fn recent(n: usize) -> Vec<Recorded> {
 
 // ── the panel's view state ───────────────────────────────────────────
 
+/// Which view the panel shows. The Timeline tab reads the agent directory, so
+/// it works while the agent runs and again after the archive is reopened
+/// (design §5, decision 11).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tab {
+    /// The transcript activity (the original panel).
+    Activity,
+    /// The post-run timeline: reconciled wall clock, tools, jobs, top spans.
+    Timeline,
+    /// The same, with the drill-down level expanded (groups → spans).
+    TimelineDetail,
+}
+
+impl Tab {
+    /// `activity → timeline → timeline (detail) → activity`.
+    fn next(self) -> Self {
+        match self {
+            Self::Activity => Self::Timeline,
+            Self::Timeline => Self::TimelineDetail,
+            Self::TimelineDetail => Self::Activity,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Activity => "activity",
+            Self::Timeline => "timeline",
+            Self::TimelineDetail => "timeline · detail",
+        }
+    }
+
+    fn detail(self) -> bool {
+        self == Self::TimelineDetail
+    }
+}
+
 pub struct PanelView {
     pub id: String,
     pub label: Option<String>,
@@ -103,6 +141,10 @@ pub struct PanelView {
     transcript: PathBuf,
     /// (length, mtime) of the transcript when last read.
     seen: Option<(u64, Option<SystemTime>)>,
+    dir: PathBuf,
+    tab: Tab,
+    /// (journal length, last seq, tab) the timeline lines were built from.
+    timeline_seen: std::cell::Cell<Option<(u64, u64, Tab)>>,
     lines: Vec<CardLine>,
     /// Pages scrolled up from the bottom; 0 follows the tail.
     pages_up: std::cell::Cell<usize>,
@@ -124,6 +166,9 @@ impl PanelView {
             model: entry.route.short_model().map(super::agents_strip::sanitize),
             transcript: entry.dir.join("transcript.jsonl"),
             seen: None,
+            dir: entry.dir.clone(),
+            tab: Tab::Activity,
+            timeline_seen: std::cell::Cell::new(None),
             lines: Vec::new(),
             pages_up: std::cell::Cell::new(0),
             max_pages: std::cell::Cell::new(usize::MAX),
@@ -149,6 +194,19 @@ impl PanelView {
             changed |= model != self.model;
             self.model = model;
         }
+        if self.tab != Tab::Activity {
+            // The Timeline tab is built from the agent directory (journal,
+            // summary cache, transcript labels), so it is rebuilt when the
+            // journal grew or the tab changed — never on every tick.
+            let stamp = crate::agent::worker_timeline::stamp_of(&self.dir);
+            let key = (stamp.file_len, stamp.last_seq, self.tab);
+            if self.timeline_seen.get() != Some(key) {
+                self.timeline_seen.set(Some(key));
+                self.lines = super::agent_detail::timeline_lines(&self.dir, self.tab.detail(), TIMELINE_WIDTH);
+                changed = true;
+            }
+            return changed;
+        }
         let meta = std::fs::metadata(&self.transcript).ok();
         let key = meta.map(|m| (m.len(), m.modified().ok()));
         if key != self.seen {
@@ -158,6 +216,24 @@ impl PanelView {
             changed = true;
         }
         changed
+    }
+
+    /// Cycle the panel between the transcript activity and the timeline
+    /// (design §5, decision 11). Returns the tab now shown.
+    pub fn switch_tab(&mut self) -> Tab {
+        self.tab = self.tab.next();
+        // Both views are rebuilt from disk on the next `refresh`.
+        self.timeline_seen.set(None);
+        self.seen = None;
+        self.pages_up.set(0);
+        self.anchor.set(None);
+        self.refresh(None);
+        self.tab
+    }
+
+    /// The tab currently shown.
+    pub fn tab(&self) -> Tab {
+        self.tab
     }
 
     /// Scroll by whole pages (positive = up), never past the top.
@@ -236,7 +312,14 @@ pub fn title(v: &PanelView, now: Instant) -> String {
     let secs = v.finished.unwrap_or(now).saturating_duration_since(v.started).as_secs();
     let label = v.label.as_deref().map(|l| format!(" {l}")).unwrap_or_default();
     let model = v.model.as_deref().map(|m| format!(" · {}", truncate_to_width(m, 25))).unwrap_or_default();
-    format!(" {}{}{model} · {} · {} · read-only ", v.id, label, v.state.as_str(), format_elapsed(secs))
+    format!(
+        " {}{}{model} · {} · {} · {} · read-only ",
+        v.id,
+        label,
+        v.state.as_str(),
+        v.tab.label(),
+        format_elapsed(secs)
+    )
 }
 
 /// Draw the panel into `area` (border included).
@@ -248,9 +331,9 @@ pub fn draw_panel(buf: &mut Buffer, area: Rect, v: &PanelView, now: Instant) {
         _ => Color::DarkGray,
     };
     let hint = if v.pages_up() > 0 {
-        format!(" ↑{} page(s) · PgDn back to live ", v.pages_up())
+        format!(" ↑{} page(s) · PgDn back to live · Tab view ", v.pages_up())
     } else {
-        " PgUp/PgDn scroll · Esc (empty prompt) closes ".to_string()
+        " PgUp/PgDn scroll · Tab view · Esc (empty prompt) closes ".to_string()
     };
     let block = Block::default()
         .borders(Borders::ALL)

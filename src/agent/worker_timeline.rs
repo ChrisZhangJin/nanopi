@@ -71,6 +71,14 @@ pub const LIVE_FILE: &str = "timeline.live";
 pub const SUMMARY_FILE: &str = "timeline-summary.json";
 /// Sidecar used to serialise appends from several writers.
 pub const LOCK: &str = ".timeline.lock";
+/// Identity hand-off: the child process adopts the `proc` id the supervisor
+/// recorded as `proc_start.target_proc`, so its lines are attributed to the
+/// dispatch (design §1.2). Set on the child's command, never inherited from a
+/// grandparent (the supervisor always overwrites it).
+pub const PROC_ENV: &str = "NANOPI_TIMELINE_PROC";
+/// Identity hand-off: the child adopts the supervisor's `dispatch` id, so its
+/// lines carry the same execution id. Same rules as [`PROC_ENV`].
+pub const DISPATCH_ENV: &str = "NANOPI_TIMELINE_DISPATCH";
 
 /// Bounded producer queue: producers `try_send` and never block.
 const QUEUE: usize = 1024;
@@ -699,6 +707,17 @@ impl Ids {
     }
 }
 
+/// Identity handed over by the supervisor, if the environment carries it.
+fn adopted_identity() -> Option<(Option<Id>, Option<Id>)> {
+    let read = |name: &str| {
+        std::env::var_os(name)
+            .and_then(|v| v.to_str().map(str::to_owned))
+            .and_then(|v| Id::from_hex(&v))
+    };
+    let (proc, dispatch) = (read(PROC_ENV), read(DISPATCH_ENV));
+    (proc.is_some() || dispatch.is_some()).then_some((proc, dispatch))
+}
+
 // ---------------------------------------------------------------------------
 // Clock
 // ---------------------------------------------------------------------------
@@ -733,6 +752,10 @@ struct Inner {
     dir: PathBuf,
     caps: Caps,
     proc: Id,
+    /// Execution this writer belongs to, when the supervisor handed one
+    /// over through [`DISPATCH_ENV`]. Every line then carries it, so the
+    /// child's own records are attributed to the same dispatch.
+    dispatch: Option<Id>,
     seq: AtomicU64,
     dropped: AtomicU64,
     tx: mpsc::SyncSender<Msg>,
@@ -752,7 +775,7 @@ impl Inner {
             at: at_now(),
             mono: mono_now(),
             k,
-            dispatch: None,
+            dispatch: self.dispatch,
             target_proc: None,
             attempt: None,
             cont: None,
@@ -824,7 +847,11 @@ impl TimelineWriter {
         static GLOBAL: OnceLock<TimelineWriter> = OnceLock::new();
         GLOBAL
             .get_or_init(|| match std::env::var_os(DIR_ENV).map(PathBuf::from) {
-                Some(dir) => Self::start(dir),
+                // The supervisor hands the child its `proc` and `dispatch` so
+                // both sides of one execution share an identity (see
+                // [`PROC_ENV`] / [`DISPATCH_ENV`]); without them the writer
+                // picks its own random proc id.
+                Some(dir) => Self::start_adopting(dir),
                 None => Self::default(),
             })
             .clone()
@@ -841,15 +868,30 @@ impl TimelineWriter {
     }
 
     fn start(dir: PathBuf) -> Self {
-        Self::start_with(dir, Caps::default())
+        Self::start_seeded(dir, Caps::default(), None)
     }
 
+    /// Writer with explicit journal budgets (used by the cap tests).
+    #[cfg(test)]
     fn start_with(dir: PathBuf, caps: Caps) -> Self {
+        Self::start_seeded(dir, caps, None)
+    }
+
+    /// The worker's own writer: adopt the identity the supervisor passed on
+    /// its command line, so `proc_start.target_proc` and `run_start.dispatch`
+    /// line up with the records this process writes.
+    fn start_adopting(dir: PathBuf) -> Self {
+        Self::start_seeded(dir, Caps::default(), adopted_identity())
+    }
+
+    fn start_seeded(dir: PathBuf, caps: Caps, adopted: Option<(Option<Id>, Option<Id>)>) -> Self {
+        let (proc, dispatch) = adopted.unwrap_or_default();
         let (tx, rx) = mpsc::sync_channel(QUEUE);
         let inner = Arc::new(Inner {
             dir: dir.clone(),
             caps,
-            proc: Id::random(),
+            proc: proc.unwrap_or_else(Id::random),
+            dispatch,
             seq: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
             tx,
@@ -1002,6 +1044,22 @@ impl TimelineWriter {
         inner.send(line);
     }
 
+    /// Write a span that both started and ended in the past
+    /// (`from_mono..to_mono`), for a hook that measures one step of a longer
+    /// block: supervisor merge and pre-merge verify run inside one blocking
+    /// call that reports each duration only when it is over. Added as a
+    /// minimal extension — [`TimelineWriter::complete`] always ends "now".
+    pub fn complete_span(&self, phase: Phase, from_mono: u64, to_mono: u64, outcome: Outcome, fields: Fields) {
+        let Some(inner) = &self.inner else { return };
+        let mut line = inner.line(Kind::End);
+        line.mono = to_mono.max(from_mono);
+        line.ph = Some(phase);
+        line.from_mono = Some(from_mono);
+        line.outcome = Some(outcome);
+        fields.apply(&mut line);
+        inner.send(line);
+    }
+
     /// One rate-limited mid-span sample (`progress` uses the same fields).
     pub fn progress(&self, guard: &SpanGuard, fields: Fields) {
         guard.progress_at(self, fields);
@@ -1103,6 +1161,22 @@ impl SpanGuard {
         self.start_mono
     }
 
+    /// A cloneable handle for reporting progress from another task that does
+    /// not own this guard (the bash pipe reader, design §1.2 `out_bytes`).
+    /// Minimal extension: the guard itself is neither `Sync` nor movable.
+    pub fn handle(&self) -> ProgressHandle {
+        ProgressHandle {
+            writer: self.writer.clone(),
+            id: self.id,
+            phase: self.phase,
+            ids: self.ids,
+            tool: self.tool,
+            start_mono: self.start_mono,
+            last: Arc::new(AtomicU64::new(self.start_mono)),
+            active: self.active,
+        }
+    }
+
     /// End the span with a terminal outcome and typed fields.
     pub fn end(mut self, outcome: Outcome, fields: Fields) {
         self.ended = true;
@@ -1172,6 +1246,75 @@ impl Drop for SpanGuard {
         line.from_mono = Some(self.start_mono);
         inner.send(line);
     }
+}
+
+/// Cloneable identity of a live span, for a task that reports progress on a
+/// span it does not own. Rate-limited exactly like [`progress`]: at most one
+/// line per span per [`PROGRESS_INTERVAL_MS`], and the shared `last` stamp
+/// means two handles of the same span still sample once.
+#[derive(Clone, Debug)]
+pub struct ProgressHandle {
+    writer: TimelineWriter,
+    id: u32,
+    phase: Phase,
+    ids: Ids,
+    tool: Option<ToolKind>,
+    start_mono: u64,
+    last: Arc<AtomicU64>,
+    active: bool,
+}
+
+impl ProgressHandle {
+    /// Record one sample (dropped unless the interval has elapsed).
+    pub fn progress(&self, fields: Fields) {
+        if !self.active {
+            return;
+        }
+        let now = mono_now();
+        let last = self.last.load(Ordering::Relaxed);
+        if now.saturating_sub(last) < PROGRESS_INTERVAL_MS {
+            return;
+        }
+        if self
+            .last
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        let Some(inner) = &self.writer.inner else { return };
+        let mut line = inner.line(Kind::Progress);
+        self.ids.apply(&mut line);
+        line.id = Some(self.id);
+        line.ph = Some(self.phase);
+        line.tool = self.tool;
+        line.from_mono = Some(self.start_mono);
+        fields.apply(&mut line);
+        inner.send(line);
+    }
+}
+
+tokio::task_local! {
+    /// Span that command output growth belongs to, for tools executed inline
+    /// in the same task (see [`scope_command`]).
+    static COMMAND_SPAN: ProgressHandle;
+}
+
+/// Run `f` with `handle` bound as the span that command output growth
+/// belongs to. Hooks: `run_one_tool`'s `tool` span (see
+/// [`command_output`]).
+pub async fn scope_command<F: std::future::Future>(handle: ProgressHandle, f: F) -> F::Output {
+    COMMAND_SPAN.scope(handle, f).await
+}
+
+/// Report cumulative command output bytes for the bound [`scope_command`]
+/// span. A no-op outside a worker or outside a bound tool call — the bash
+/// pipe reader calls it once per read, and the rate limit keeps the cost to
+/// one relaxed atomic load.
+pub fn command_output(out_bytes: u64) {
+    let _ = COMMAND_SPAN.try_with(|handle| {
+        handle.progress(Fields { out_bytes: Some(out_bytes), ..Fields::default() });
+    });
 }
 
 // ---- module-level producer API (no-ops outside a worker) ------------------
