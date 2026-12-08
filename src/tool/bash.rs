@@ -17,10 +17,17 @@
 //! fires. Output that fits is returned verbatim and leaves nothing
 //! behind in the tmpdir.
 //!
+//! Memory and disk are both bounded: each stream keeps only a preview
+//! of about `max_bytes` in RAM, and the overflow log (mode 0600) is
+//! streamed as output arrives and capped at 64 MiB, after which the
+//! pipes are still drained and the log is labelled partial. A call that
+//! is cancelled (future dropped) deletes its log.
+//!
 //! Timeout: 120 seconds by default; the model may pass an integer
 //! `timeout_secs` in 1..=3600 per call (anything else is an
 //! `InvalidArgs` error, never silently clamped). On timeout, returns
-//! partial output with `is_error: true`.
+//! partial output with `is_error: true`, under the same caps and with
+//! the same metadata (plus `timed_out: true`) as a normal result.
 //!
 //! Process-group handling (Unix): the shell is started as the leader of
 //! its OWN process group, so the caller's group is never signalled. On
@@ -43,7 +50,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
-use tokio::io::{AsyncRead, AsyncReadExt, BufReader};
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 
 use crate::agent::context::ToolSpec;
@@ -52,10 +59,6 @@ use crate::tool::{Tool, ToolContext, ToolError, ToolOutput};
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
 const MIN_TIMEOUT_SECS: u64 = 1;
 const MAX_TIMEOUT_SECS: u64 = 3600;
-/// Per-stream in-memory capture cap. A 1-hour timeout makes unbounded
-/// buffering of a chatty command a real memory risk; past this the rest
-/// is read (so the writer never blocks) and counted, not kept.
-const MAX_CAPTURE_BYTES: usize = 32 * 1024 * 1024;
 /// How long to wait for a SIGKILLed leader to be reaped.
 const REAP_GRACE: Duration = Duration::from_secs(2);
 /// How long to keep draining already-buffered pipe bytes after a kill.
@@ -203,29 +206,25 @@ impl Tool for BashTool {
         // `child` is dropped → `kill_on_drop = true` → SIGKILL. That's
         // what makes Esc cancel a long-running bash command
         // immediately (see `agent/loop_.rs::execute_tool_calls`).
-        let (out, err, status) = {
-            // Accumulated incrementally rather than via
-            // `read_to_string`. That helper buffers internally and only
-            // hands the bytes over once the read completes, so
-            // cancelling it at the deadline yields an EMPTY string —
-            // which is why the timeout branch had nothing to return and
-            // the module header's promise of partial output was false.
-            let mut out_buf: Vec<u8> = Vec::new();
-            let mut err_buf: Vec<u8> = Vec::new();
-            let mut out_dropped = 0usize;
-            let mut err_dropped = 0usize;
-            let mut stdout_reader = BufReader::new(stdout);
-            let mut stderr_reader = BufReader::new(stderr);
+        //
+        // Output is captured incrementally into `CapturedOutput`: a
+        // bounded preview per stream stays in memory and everything is
+        // spooled to a size-capped temp file once a cap fires, so a
+        // chatty command under a 1-hour timeout can fill neither RAM
+        // nor the disk. Being incremental, a cancelled drain leaves
+        // everything read so far in `output` — which is what lets the
+        // timeout branch return partial output at all.
+        let mut output = CapturedOutput::new(max_bytes, max_lines);
+        let mut stdout = stdout;
+        let mut stderr = stderr;
+        let (status, timed_out, killed_group) = {
             // The leader is reaped only AFTER both pipes hit EOF, never
             // concurrently with the drains: if a descendant holds a pipe
             // open past the leader's exit, the leader stays a zombie
             // until the deadline, so its pid (= the group id) cannot be
             // recycled before we signal the group.
             let read_and_wait = async {
-                let _ = tokio::join!(
-                    drain(&mut stdout_reader, &mut out_buf, &mut out_dropped),
-                    drain(&mut stderr_reader, &mut err_buf, &mut err_dropped),
-                );
+                drain(&mut stdout, &mut stderr, &mut output).await;
                 child.wait().await
             };
             match tokio::time::timeout(timeout, read_and_wait).await {
@@ -235,13 +234,7 @@ impl Tool for BashTool {
                     if let Some(g) = group.as_mut() {
                         g.disarm();
                     }
-                    (
-                        // Lossy: a command killed mid-character would
-                        // otherwise fail the whole tool call over one byte.
-                        with_dropped(&out_buf, out_dropped),
-                        with_dropped(&err_buf, err_dropped),
-                        status,
-                    )
+                    (Some(status), false, false)
                 }
                 Err(_) => {
                     // Timed out. Kill while the leader is unreaped.
@@ -272,121 +265,90 @@ impl Tool for BashTool {
                     // Everything the killed processes wrote before dying
                     // is still in the pipes; take it, bounded in case a
                     // process that escaped the group still holds them.
-                    let _ = tokio::time::timeout(POST_KILL_DRAIN, async {
-                        tokio::join!(
-                            drain(&mut stdout_reader, &mut out_buf, &mut out_dropped),
-                            drain(&mut stderr_reader, &mut err_buf, &mut err_dropped),
-                        )
-                    })
+                    let _ = tokio::time::timeout(
+                        POST_KILL_DRAIN,
+                        drain(&mut stdout, &mut stderr, &mut output),
+                    )
                     .await;
-
-                    // Whatever was read before the deadline is returned
-                    // with the notice, which is what the module header
-                    // has always promised. Discarding it threw away the
-                    // most useful thing about a timeout: a build that
-                    // hangs after printing the error explaining why is
-                    // the common case, and the model was shown only
-                    // "timed out".
-                    let out = with_dropped(&out_buf, out_dropped);
-                    let err = with_dropped(&err_buf, err_dropped);
-                    let mut content = String::new();
-                    if !out.is_empty() {
-                        content.push_str(&out);
-                    }
-                    if !err.is_empty() {
-                        if !content.is_empty() && !content.ends_with('\n') {
-                            content.push('\n');
-                        }
-                        content.push_str(&err);
-                    }
-                    if !content.is_empty() && !content.ends_with('\n') {
-                        content.push('\n');
-                    }
-                    content.push_str(&format!("[command timed out after {timeout:?}"));
-                    if killed_group {
-                        content.push_str("; its process group was killed");
-                    }
-                    content.push(']');
-                    return Ok(ToolOutput {
-                        content,
-                        is_error: true,
-                        images: Vec::new(),
-                        metadata: None,
-                    });
+                    (None, true, killed_group)
                 }
             }
         };
 
-        let status = status.map_err(|e| ToolError::Execution(format!("waitpid: {e}")))?;
-        let mut combined = String::new();
-        if !out.is_empty() {
-            combined.push_str(&out);
-        }
-        if !err.is_empty() {
-            if !combined.is_empty() {
-                combined.push('\n');
+        // Whatever was read before a deadline is returned with the
+        // notice — a build that hangs after printing the error explaining
+        // why is the common shape of a timeout. It goes through the SAME
+        // byte/line caps and spill as a normal result: returning it raw
+        // handed the model up to two full capture buffers.
+        let (exit_code, failed) = match status {
+            Some(status) => {
+                let status = status.map_err(|e| ToolError::Execution(format!("waitpid: {e}")))?;
+                (status.code().unwrap_or(-1), !status.success())
             }
-            combined.push_str(&err);
-        }
-
-        // Truncate by lines first, then by bytes, tracking whether
-        // either cap actually fired.
-        //
-        // Do NOT infer truncation by rebuilding the string and comparing
-        // lengths against `combined`. `lines()` drops the trailing
-        // newline that virtually every command emits, so `join("\n")`
-        // comes back at least one byte short even when nothing was
-        // dropped — which made `echo hi` report itself as truncated,
-        // spill a 3-byte `nanopi-bash-*.log` into the tmpdir, and tell
-        // the model to go read a file holding the output it already had.
-        let mut lines_iter = combined.lines();
-        let head: Vec<&str> = lines_iter.by_ref().take(max_lines).collect();
-        let line_capped = lines_iter.next().is_some();
-
-        let mut truncated = if line_capped {
-            head.join("\n")
-        } else {
-            // Nothing dropped — hand back the output verbatim so the
-            // trailing newline and any \r\n survive intact.
-            combined.clone()
+            None => (-1, true),
         };
 
-        let byte_capped = truncated.len() > max_bytes;
-        if byte_capped {
-            // Walk back to a char boundary first: `String::truncate`
-            // panics when the index splits a multi-byte character, so
-            // >30 KB of CJK or emoji output would take down the agent.
-            let mut cut = max_bytes;
-            while cut > 0 && !truncated.is_char_boundary(cut) {
-                cut -= 1;
+        // Truncation is decided from the capture counters, never by
+        // rebuilding the string and comparing lengths: `lines()` drops
+        // the trailing newline, so `echo hi` once reported itself as
+        // truncated and spilled a 3-byte log.
+        let preview = output.preview();
+        let truncated = output.is_truncated(&preview);
+        let mut content = if truncated {
+            output.ensure_spill();
+            cap_preview(&preview, max_bytes, max_lines)
+        } else {
+            // Nothing dropped — verbatim, so the trailing newline and
+            // any \r\n survive intact.
+            preview
+        };
+        let (overflow_path, overflow_truncated) = output.finish_spill(truncated);
+        if let Some(path) = &overflow_path {
+            if overflow_truncated {
+                content.push_str(&format!(
+                    "\n[output truncated; partial output log (first {} MiB) at {path}]",
+                    MAX_OVERFLOW_BYTES / 1024 / 1024
+                ));
+            } else {
+                content.push_str(&format!("\n[output truncated; full output at {path}]"));
             }
-            truncated.truncate(cut);
+        } else if truncated {
+            content.push_str("\n[output truncated; overflow log unavailable]");
         }
-
-        let overflow_path = if line_capped || byte_capped {
-            Some(write_overflow(&combined).await)
-        } else {
-            None
-        };
-
-        let exit_code = status.code().unwrap_or(-1);
-        let is_error = !status.success();
-
-        let content = if let Some(path) = &overflow_path {
-            format!("{truncated}\n[output truncated; full output at {path}]")
-        } else {
-            truncated
-        };
+        if let Some(error) = &output.spill_error {
+            content.push_str(&format!(
+                "\n[overflow log incomplete: {}]",
+                crate::provider::retry::flatten_error_body(error, 160)
+            ));
+        }
+        if let Some(error) = &output.read_error {
+            content.push_str(&format!(
+                "\n[output read failed: {}]",
+                crate::provider::retry::flatten_error_body(error, 160)
+            ));
+        }
+        if timed_out {
+            if !content.is_empty() && !content.ends_with('\n') {
+                content.push('\n');
+            }
+            content.push_str(&format!("[command timed out after {timeout:?}"));
+            if killed_group {
+                content.push_str("; its process group was killed");
+            }
+            content.push(']');
+        }
 
         Ok(ToolOutput {
             content,
-            is_error,
+            is_error: failed || output.read_error.is_some(),
             images: Vec::new(),
             metadata: Some(json!({
                 "exit_code": exit_code,
-                "stdout_bytes": out.len(),
-                "stderr_bytes": err.len(),
+                "stdout_bytes": output.stdout.total,
+                "stderr_bytes": output.stderr.total,
                 "overflow_path": overflow_path,
+                "overflow_truncated": overflow_truncated,
+                "timed_out": timed_out,
             })),
         })
     }
@@ -425,34 +387,261 @@ fn describe(v: &Value) -> String {
     }
 }
 
-/// Read `r` to EOF into `buf`, keeping at most `MAX_CAPTURE_BYTES`; the
-/// remainder is still read (so the writer never blocks) but only
-/// counted in `dropped`. Appends incrementally so a cancelled drain
-/// leaves everything read so far in `buf`.
-async fn drain<R: AsyncRead + Unpin>(r: &mut R, buf: &mut Vec<u8>, dropped: &mut usize) {
-    let mut chunk = [0u8; 8192];
-    loop {
-        match r.read(&mut chunk).await {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                let room = MAX_CAPTURE_BYTES.saturating_sub(buf.len());
-                let keep = n.min(room);
-                buf.extend_from_slice(&chunk[..keep]);
-                *dropped += n - keep;
-            }
+/// Read both pipes to EOF into `output`. Only the two reads are raced —
+/// never `child.wait()`, which the caller runs strictly afterwards.
+/// `read` on a child pipe is cancel-safe and `CapturedOutput::push` is
+/// synchronous, so cancelling this future (timeout, Esc) at any await
+/// point loses no byte that was already read: it is in `output`.
+/// A read error ends that stream and is reported, not swallowed.
+async fn drain<O, E>(stdout: &mut O, stderr: &mut E, output: &mut CapturedOutput)
+where
+    O: AsyncRead + Unpin,
+    E: AsyncRead + Unpin,
+{
+    let mut out_chunk = [0u8; 8192];
+    let mut err_chunk = [0u8; 8192];
+    while !output.stdout.eof || !output.stderr.eof {
+        tokio::select! {
+            read = stdout.read(&mut out_chunk), if !output.stdout.eof => match read {
+                Ok(0) => output.stdout.eof = true,
+                Ok(n) => output.push(false, &out_chunk[..n]),
+                Err(e) => {
+                    output.stdout.eof = true;
+                    output.read_error = Some(e.to_string());
+                }
+            },
+            read = stderr.read(&mut err_chunk), if !output.stderr.eof => match read {
+                Ok(0) => output.stderr.eof = true,
+                Ok(n) => output.push(true, &err_chunk[..n]),
+                Err(e) => {
+                    output.stderr.eof = true;
+                    output.read_error = Some(e.to_string());
+                }
+            },
         }
     }
 }
 
-fn with_dropped(buf: &[u8], dropped: usize) -> String {
-    let mut s = String::from_utf8_lossy(buf).into_owned();
-    if dropped > 0 {
-        if !s.ends_with('\n') {
-            s.push('\n');
+/// Disk is bounded as well as RAM. Past this the pipes are still drained
+/// (so the writer never blocks) and the log is labelled partial.
+const MAX_OVERFLOW_BYTES: usize = 64 * 1024 * 1024;
+
+/// One stream's capture: a preview of at most `max_bytes + 1` bytes (one
+/// past the cap, so "exactly at the cap" and "over it" stay
+/// distinguishable) plus counters for everything read.
+#[derive(Default)]
+struct CapturedStream {
+    head: Vec<u8>,
+    total: u64,
+    newlines: usize,
+    eof: bool,
+}
+
+/// The overflow log: `nanopi-bash-<id>.log` in the tmpdir, mode 0600,
+/// deleted on drop unless `finish_spill` handed its path to the model —
+/// so a cancelled call (future dropped) leaves nothing behind.
+struct OutputSpill {
+    path: std::path::PathBuf,
+    file: Option<std::fs::File>,
+    written: usize,
+    capped: bool,
+    keep: bool,
+}
+
+impl Drop for OutputSpill {
+    fn drop(&mut self) {
+        self.file.take();
+        if !self.keep {
+            let _ = std::fs::remove_file(&self.path);
         }
-        s.push_str(&format!("[{dropped} further bytes of this stream were read but not kept]\n"));
     }
-    s
+}
+
+struct CapturedOutput {
+    stdout: CapturedStream,
+    stderr: CapturedStream,
+    max_bytes: usize,
+    max_lines: usize,
+    spill: Option<OutputSpill>,
+    spill_error: Option<String>,
+    read_error: Option<String>,
+}
+
+impl CapturedOutput {
+    fn new(max_bytes: usize, max_lines: usize) -> Self {
+        Self {
+            stdout: CapturedStream::default(),
+            stderr: CapturedStream::default(),
+            max_bytes,
+            max_lines,
+            spill: None,
+            spill_error: None,
+            read_error: None,
+        }
+    }
+
+    /// stdout then stderr, separated by a newline when both are present.
+    /// Lossy: a command killed mid-character would otherwise fail the
+    /// whole tool call over one byte.
+    fn preview(&self) -> String {
+        let mut text = String::from_utf8_lossy(&self.stdout.head).into_owned();
+        if !self.stderr.head.is_empty() {
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(&String::from_utf8_lossy(&self.stderr.head));
+        }
+        text
+    }
+
+    fn is_truncated(&self, preview: &str) -> bool {
+        self.stdout.total > self.stdout.head.len() as u64
+            || self.stderr.total > self.stderr.head.len() as u64
+            || preview.len() > self.max_bytes
+            || preview.lines().count() > self.max_lines
+    }
+
+    /// Create the overflow log (once) and seed it with what the previews
+    /// hold — until the first spill they hold every byte read.
+    ///
+    /// Synchronous on purpose: with no await point, a timeout or Esc can
+    /// never cut a capture step in half (a byte counted but not logged,
+    /// or a created file without its guard). Writes are page-cache sized
+    /// and the total is capped at `MAX_OVERFLOW_BYTES`.
+    fn ensure_spill(&mut self) {
+        if self.spill.is_some() || self.spill_error.is_some() {
+            return;
+        }
+        let path =
+            std::env::temp_dir().join(format!("nanopi-bash-{}.log", crate::util::uuid::v7()));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&path) {
+            Ok(file) => {
+                self.spill = Some(OutputSpill {
+                    path,
+                    file: Some(file),
+                    written: 0,
+                    capped: false,
+                    keep: false,
+                })
+            }
+            Err(e) => {
+                self.spill_error = Some(e.to_string());
+                return;
+            }
+        }
+        let out = std::mem::take(&mut self.stdout.head);
+        let err = std::mem::take(&mut self.stderr.head);
+        self.spill_bytes(&out);
+        if !out.is_empty() && !err.is_empty() {
+            self.spill_bytes(b"\n");
+        }
+        self.spill_bytes(&err);
+        self.stdout.head = out;
+        self.stderr.head = err;
+    }
+
+    fn spill_bytes(&mut self, bytes: &[u8]) {
+        use std::io::Write;
+        if self.spill_error.is_some() {
+            return;
+        }
+        let Some(spill) = self.spill.as_mut() else {
+            return;
+        };
+        let keep = bytes.len().min(MAX_OVERFLOW_BYTES.saturating_sub(spill.written));
+        spill.capped |= keep < bytes.len();
+        if keep > 0 {
+            let Some(file) = spill.file.as_mut() else {
+                return;
+            };
+            match file.write_all(&bytes[..keep]) {
+                Ok(()) => spill.written += keep,
+                Err(e) => self.spill_error = Some(e.to_string()),
+            }
+        }
+    }
+
+    /// Account for one chunk: bounded preview in memory, everything to
+    /// the log once a cap could fire.
+    fn push(&mut self, is_stderr: bool, bytes: &[u8]) {
+        let chunk_newlines = bytes.iter().filter(|&&b| b == b'\n').count();
+        let total = self
+            .stdout
+            .total
+            .saturating_add(self.stderr.total)
+            .saturating_add(bytes.len() as u64);
+        let newlines = self.stdout.newlines + self.stderr.newlines + chunk_newlines;
+        // Conservative: `finish_spill(false)` deletes an unneeded log
+        // when exactly `max_lines` newline-terminated lines fit.
+        if self.spill.is_none() && (total > self.max_bytes as u64 || newlines >= self.max_lines) {
+            self.ensure_spill();
+        }
+        self.spill_bytes(bytes);
+        let max_bytes = self.max_bytes;
+        let stream = if is_stderr {
+            &mut self.stderr
+        } else {
+            &mut self.stdout
+        };
+        stream.total = stream.total.saturating_add(bytes.len() as u64);
+        stream.newlines += chunk_newlines;
+        let keep = bytes
+            .len()
+            .min(max_bytes.saturating_add(1).saturating_sub(stream.head.len()));
+        stream.head.extend_from_slice(&bytes[..keep]);
+    }
+
+    /// Keep the log (and return its path) only when the result was
+    /// actually truncated; otherwise it is deleted. The flag says the log
+    /// is partial (disk budget hit or a write failed).
+    fn finish_spill(&mut self, needed: bool) -> (Option<String>, bool) {
+        use std::io::Write;
+        let Some(mut spill) = self.spill.take() else {
+            return (None, false);
+        };
+        if !needed {
+            return (None, false);
+        }
+        if let Some(file) = spill.file.as_mut() {
+            if let Err(e) = file.flush() {
+                self.spill_error = Some(e.to_string());
+            }
+        }
+        spill.file.take();
+        spill.keep = true;
+        (
+            Some(spill.path.display().to_string()),
+            spill.capped || self.spill_error.is_some(),
+        )
+    }
+}
+
+/// Lines first, then bytes, never splitting a UTF-8 character
+/// (`String::truncate` panics off a char boundary, so >30 KB of CJK
+/// output would take the agent down).
+fn cap_preview(text: &str, max_bytes: usize, max_lines: usize) -> String {
+    let mut lines = text.lines();
+    let head: Vec<&str> = lines.by_ref().take(max_lines).collect();
+    let mut out = if lines.next().is_some() {
+        head.join("\n")
+    } else {
+        text.to_owned()
+    };
+    if out.len() > max_bytes {
+        let mut end = max_bytes;
+        while end > 0 && !out.is_char_boundary(end) {
+            end -= 1;
+        }
+        out.truncate(end);
+    }
+    out
 }
 
 #[cfg(unix)]
@@ -493,14 +682,6 @@ mod pgroup {
             self.kill();
         }
     }
-}
-
-async fn write_overflow(content: &str) -> String {
-    let mut path = std::env::temp_dir();
-    path.push(format!("nanopi-bash-{}.log", crate::util::uuid::v7()));
-    let path_str = path.display().to_string();
-    let _ = tokio::fs::write(&path, content).await;
-    path_str
 }
 
 // Ensure Path import doesn't go stale.
@@ -555,6 +736,137 @@ mod tests {
         p.push(format!("nanopi-bash-{}", crate::util::uuid::v7()));
         std::fs::create_dir_all(&p).unwrap();
         p
+    }
+
+    /// 2 MiB on stdout must stay a bounded preview in memory while the
+    /// log gets every byte of both streams.
+    #[test]
+    fn capture_bounds_memory_and_spools_both_streams() {
+        let mut output = CapturedOutput::new(30_000, 2000);
+        let bytes = vec![b'x'; 8192];
+        for _ in 0..256 {
+            output.push(false, &bytes);
+        }
+        output.push(true, b"STDERR_END\n");
+        assert!(output.stdout.head.len() <= 30_001);
+        assert!(output.stderr.head.len() <= 30_001);
+        assert_eq!(output.stdout.total, 256 * 8192);
+        let (path, capped) = output.finish_spill(true);
+        assert!(!capped);
+        let path = path.unwrap();
+        let saved = std::fs::read(&path).unwrap();
+        assert_eq!(saved.len(), 256 * 8192 + b"STDERR_END\n".len());
+        assert!(saved.ends_with(b"STDERR_END\n"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "overflow log must be private");
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// The timeout path used to return ALL partial output uncapped with
+    /// no metadata. It must use the same caps, spill, and report
+    /// `timed_out` in metadata.
+    #[tokio::test]
+    async fn timeout_output_uses_the_same_byte_and_line_caps() {
+        let dir = tempfile::tempdir().unwrap();
+        let tool = BashTool {
+            timeout: Duration::from_millis(700),
+            max_bytes: 1000,
+            max_lines: 5,
+        };
+        let out = tool
+            .execute(
+                json!({"command": "yes line | head -n 10000; sleep 30"}),
+                &ToolContext {
+                    cwd: dir.path().to_path_buf(),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(out.is_error);
+        assert!(out.content.contains("timed out"), "{:?}", out.content);
+        assert!(out.content.contains("output truncated"), "{:?}", out.content);
+        assert!(out.content.len() < 1500, "len {}", out.content.len());
+        let meta = out.metadata.as_ref().expect("timeout carries metadata");
+        assert_eq!(meta["timed_out"], true);
+        assert_eq!(meta["exit_code"], -1);
+        assert!(meta["stdout_bytes"].as_u64().unwrap() >= 50_000);
+        let path = meta["overflow_path"].as_str().expect("spill path");
+        assert!(out.content.contains(path), "path must be shown to the model");
+        let saved = std::fs::read(path).unwrap();
+        assert_eq!(saved.len() as u64, meta["stdout_bytes"].as_u64().unwrap());
+        remove_overflow(&out);
+    }
+
+    /// Normal completion: path is named in the content and the log holds
+    /// the full output, not just the preview.
+    #[tokio::test]
+    async fn spill_file_holds_full_output_and_is_named_in_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = BashTool::new()
+            .execute(
+                json!({"command": "seq 1 5000; echo ERR_TAIL >&2"}),
+                &ToolContext {
+                    cwd: dir.path().to_path_buf(),
+                },
+            )
+            .await
+            .unwrap();
+        let meta = out.metadata.as_ref().unwrap();
+        assert_eq!(meta["timed_out"], false);
+        assert_eq!(meta["overflow_truncated"], false);
+        let path = meta["overflow_path"].as_str().unwrap().to_string();
+        assert!(out.content.contains(&format!("full output at {path}")), "{}", &out.content[out.content.len().saturating_sub(200)..]);
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.starts_with("1\n2\n"));
+        assert!(saved.contains("\n5000\n"));
+        assert!(saved.ends_with("ERR_TAIL\n"));
+        remove_overflow(&out);
+    }
+
+    /// Disk budget boundary: exactly `MAX_OVERFLOW_BYTES` written, the
+    /// log marked partial; and a capture dropped mid-run (cancel) must
+    /// delete its log.
+    #[test]
+    fn disk_budget_marks_partial_logs_and_dropped_capture_cleans_up() {
+        let mut output = CapturedOutput::new(8, 2);
+        output.push(false, b"first line\n");
+        let path = output.spill.as_ref().unwrap().path.clone();
+        assert!(path.exists());
+        // Exercise the boundary without writing a large fixture.
+        output.spill.as_mut().unwrap().written = MAX_OVERFLOW_BYTES - 2;
+        output.push(false, b"more output");
+        assert!(output.spill.as_ref().unwrap().capped);
+        assert_eq!(output.spill.as_ref().unwrap().written, MAX_OVERFLOW_BYTES);
+        // Still counted (and drained) past the budget.
+        assert_eq!(output.stdout.total, 22);
+        drop(output);
+        assert!(!path.exists(), "a cancelled capture must not leak its log");
+    }
+
+    /// A log that turns out not to be needed (spill started on the
+    /// conservative line check, output fits) is deleted, not leaked.
+    #[test]
+    fn unneeded_spill_is_deleted() {
+        let mut output = CapturedOutput::new(1000, 2);
+        output.push(false, b"a\nb\n");
+        let path = output.spill.as_ref().unwrap().path.clone();
+        let preview = output.preview();
+        assert!(!output.is_truncated(&preview));
+        assert_eq!(output.finish_spill(false), (None, false));
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn cap_preview_respects_lines_bytes_and_utf8() {
+        assert_eq!(cap_preview("a\nb\nc\n", 100, 2), "a\nb");
+        assert_eq!(cap_preview("a\nb\n", 100, 2), "a\nb\n");
+        let s = format!("x{}", "你".repeat(10));
+        let c = cap_preview(&s, 5, 10);
+        assert!(c.len() <= 5 && s.starts_with(&c));
     }
 
     /// A capped run spills the full output to `nanopi-bash-<id>.log` in
