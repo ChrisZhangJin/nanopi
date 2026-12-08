@@ -434,7 +434,7 @@ where
 
 /// Disk is bounded as well as RAM. Past this the pipes are still drained
 /// (so the writer never blocks) and the log is labelled partial.
-const MAX_OVERFLOW_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_OVERFLOW_BYTES: usize = 64 * 1024 * 1024;
 
 /// One stream's capture: a preview of at most `max_bytes + 1` bytes (one
 /// past the cap, so "exactly at the cap" and "over it" stay
@@ -447,15 +447,101 @@ struct CapturedStream {
     eof: bool,
 }
 
-/// The overflow log: `nanopi-bash-<id>.log` in the tmpdir, mode 0600,
-/// deleted on drop unless `finish_spill` handed its path to the model —
-/// so a cancelled call (future dropped) leaves nothing behind.
-struct OutputSpill {
+/// The overflow log: a private (0600) file holding every captured byte,
+/// capped at [`MAX_OVERFLOW_BYTES`], deleted on drop unless someone
+/// claimed it with [`OutputSpill::close`].
+///
+/// `bash` names it `nanopi-bash-<id>.log` in the tmpdir and keeps the
+/// path so the model can read the full output; a cancelled call (future
+/// dropped) leaves nothing behind. The job manager (`tool::job`) reuses
+/// the same primitive for a job's output file, so the 0600 mode, the
+/// disk cap and the "partial log" flag are the same rules in both
+/// places instead of two copies.
+pub(crate) struct OutputSpill {
     path: std::path::PathBuf,
     file: Option<std::fs::File>,
     written: usize,
     capped: bool,
     keep: bool,
+    cap: usize,
+}
+
+impl OutputSpill {
+    /// Create the log at `path` (mode 0600, never reusing an existing
+    /// file) with the default [`MAX_OVERFLOW_BYTES`] disk cap.
+    pub(crate) fn create(path: std::path::PathBuf) -> std::io::Result<Self> {
+        Self::create_with_cap(path, MAX_OVERFLOW_BYTES)
+    }
+
+    /// Same, with an explicit cap (tests, and the job manager passing
+    /// its own budget through).
+    pub(crate) fn create_with_cap(
+        path: std::path::PathBuf,
+        cap: usize,
+    ) -> std::io::Result<Self> {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options.open(&path)?;
+        Ok(Self {
+            path,
+            file: Some(file),
+            written: 0,
+            capped: false,
+            keep: false,
+            cap,
+        })
+    }
+
+    /// Append as much of `bytes` as the disk budget allows; the rest is
+    /// counted as lost (`capped`), never silently. Past the cap the
+    /// caller keeps draining the pipe but stops writing.
+    pub(crate) fn append(&mut self, bytes: &[u8]) -> Result<(), String> {
+        use std::io::Write;
+        let keep = bytes.len().min(self.cap.saturating_sub(self.written));
+        self.capped |= keep < bytes.len();
+        if keep == 0 {
+            return Ok(());
+        }
+        let Some(file) = self.file.as_mut() else {
+            return Ok(());
+        };
+        file.write_all(&bytes[..keep])
+            .map_err(|e| e.to_string())?;
+        self.written += keep;
+        Ok(())
+    }
+
+    /// Bytes actually on disk.
+    pub(crate) fn written(&self) -> usize {
+        self.written
+    }
+
+    /// Whether some byte read from the pipe never made it to disk.
+    pub(crate) fn capped(&self) -> bool {
+        self.capped
+    }
+
+    /// Path of the log (the caller is about to name it in a result).
+    pub(crate) fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+
+    /// Flush and stop writing, keeping the file after the guard drops
+    /// (the caller is about to hand its path out).
+    pub(crate) fn close(&mut self) -> Result<(), String> {
+        use std::io::Write;
+        let Some(mut file) = self.file.take() else {
+            return Ok(());
+        };
+        let flushed = file.flush().map_err(|e| e.to_string());
+        self.keep = true;
+        flushed
+    }
 }
 
 impl Drop for OutputSpill {
@@ -524,23 +610,8 @@ impl CapturedOutput {
         }
         let path =
             std::env::temp_dir().join(format!("nanopi-bash-{}.log", crate::util::uuid::v7()));
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        match options.open(&path) {
-            Ok(file) => {
-                self.spill = Some(OutputSpill {
-                    path,
-                    file: Some(file),
-                    written: 0,
-                    capped: false,
-                    keep: false,
-                })
-            }
+        match OutputSpill::create(path) {
+            Ok(spill) => self.spill = Some(spill),
             Err(e) => {
                 self.spill_error = Some(e.to_string());
                 return;
@@ -558,23 +629,14 @@ impl CapturedOutput {
     }
 
     fn spill_bytes(&mut self, bytes: &[u8]) {
-        use std::io::Write;
         if self.spill_error.is_some() {
             return;
         }
         let Some(spill) = self.spill.as_mut() else {
             return;
         };
-        let keep = bytes.len().min(MAX_OVERFLOW_BYTES.saturating_sub(spill.written));
-        spill.capped |= keep < bytes.len();
-        if keep > 0 {
-            let Some(file) = spill.file.as_mut() else {
-                return;
-            };
-            match file.write_all(&bytes[..keep]) {
-                Ok(()) => spill.written += keep,
-                Err(e) => self.spill_error = Some(e.to_string()),
-            }
+        if let Err(e) = spill.append(bytes) {
+            self.spill_error = Some(e);
         }
     }
 
@@ -612,23 +674,18 @@ impl CapturedOutput {
     /// actually truncated; otherwise it is deleted. The flag says the log
     /// is partial (disk budget hit or a write failed).
     fn finish_spill(&mut self, needed: bool) -> (Option<String>, bool) {
-        use std::io::Write;
         let Some(mut spill) = self.spill.take() else {
             return (None, false);
         };
         if !needed {
             return (None, false);
         }
-        if let Some(file) = spill.file.as_mut() {
-            if let Err(e) = file.flush() {
-                self.spill_error = Some(e.to_string());
-            }
+        if let Err(e) = spill.close() {
+            self.spill_error = Some(e);
         }
-        spill.file.take();
-        spill.keep = true;
         (
-            Some(spill.path.display().to_string()),
-            spill.capped || self.spill_error.is_some(),
+            Some(spill.path().display().to_string()),
+            spill.capped() || self.spill_error.is_some(),
         )
     }
 }
@@ -655,7 +712,7 @@ fn cap_preview(text: &str, max_bytes: usize, max_lines: usize) -> String {
 }
 
 #[cfg(unix)]
-mod pgroup {
+pub(crate) mod pgroup {
     /// SIGKILLs a process group on drop unless disarmed. The group id is
     /// the leader's pid; it is only valid to signal while the leader is
     /// unreaped, so callers disarm the moment it is reaped.
@@ -673,11 +730,19 @@ mod pgroup {
         }
 
         pub fn kill(&self) {
+            self.signal(libc::SIGKILL);
+        }
+
+        /// Send one signal to the group. Same rule as [`GroupKill::kill`]:
+        /// only while the leader is unreaped, so the pgid cannot have been
+        /// recycled. The job manager uses this for its SIGTERM-then-
+        /// SIGKILL grace period; `bash` only ever sends SIGKILL.
+        pub fn signal(&self, sig: i32) {
             if self.armed {
                 // SAFETY: plain syscall with a validated pgid > 1; a
                 // negative pid targets only that process group.
                 unsafe {
-                    libc::kill(-self.pgid, libc::SIGKILL);
+                    libc::kill(-self.pgid, sig);
                 }
             }
         }
