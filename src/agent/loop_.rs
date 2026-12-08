@@ -2492,19 +2492,30 @@ pub(crate) async fn run_one_tool(
     let (mut content, mut is_error, images) = match registry.get(&call.name) {
         Some(tool) => {
             let ctx = ToolContext { cwd: cwd.clone() };
-            let executed = match origin.deadline() {
-                None => tool.execute(effective_args.clone(), &ctx).await.map(Some),
-                Some(d) => {
-                    match tokio::time::timeout(d, tool.execute(effective_args.clone(), &ctx))
-                        .await
-                    {
-                        Ok(r) => r.map(Some),
-                        // Elapsed. Fall through as a failed call so the
-                        // rest of the function — `tool_execution_end`
-                        // included — still runs.
-                        Err(_) => Ok(None),
+            let run = async {
+                match origin.deadline() {
+                    None => tool.execute(effective_args.clone(), &ctx).await.map(Some),
+                    Some(d) => {
+                        match tokio::time::timeout(d, tool.execute(effective_args.clone(), &ctx))
+                            .await
+                        {
+                            Ok(r) => r.map(Some),
+                            // Elapsed. Fall through as a failed call so the
+                            // rest of the function — `tool_execution_end`
+                            // included — still runs.
+                            Err(_) => Ok(None),
+                        }
                     }
                 }
+            };
+            // `session_recall` reads only the session running this call:
+            // the path is bound here, never taken from tool arguments.
+            // An unset path (no session) leaves it unbound, which the
+            // tool reports as a clean error.
+            let executed = if session_path.as_os_str().is_empty() {
+                run.await
+            } else {
+                crate::tool::session_recall::SESSION_PATH.scope(session_path.clone(), run).await
             };
             match executed {
                 Ok(Some(o)) => (o.content, o.is_error, o.images),
@@ -3541,6 +3552,57 @@ mod tests {
             c.contains("not a sandbox or environment failure"),
             "the message must rule out the environment theory: {c}"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `session_recall` reads the session `run_one_tool` was given, and
+    /// only that one; an unset path is a clean error result.
+    #[tokio::test]
+    async fn session_recall_reads_the_running_session_only() {
+        let dir = tmp();
+        let mine = dir.join("mine.jsonl");
+        let other = dir.join("other.jsonl");
+        let entry = |text: &str| crate::session::SessionEntry::Message {
+            id: "m".into(),
+            timestamp: "now".into(),
+            role: "user".into(),
+            content: text.into(),
+        };
+        std::fs::write(&mine, "").unwrap();
+        std::fs::write(&other, "").unwrap();
+        crate::session::append_entry(&mine, &entry("my marker-alpha")).unwrap();
+        crate::session::append_entry(&other, &entry("their marker-beta")).unwrap();
+
+        let call = |path: PathBuf| {
+            let (tx, _rx) = mpsc::channel::<AgentEvent>(64);
+            run_one_tool(
+                ToolCall {
+                    id: "c1".into(),
+                    name: "session_recall".into(),
+                    arguments: json!({"query": "marker-alpha marker-beta"}),
+                },
+                ToolRegistry::standard(),
+                path,
+                uuid::v7().to_string(),
+                dir.clone(),
+                PermissionGate::from_cli(false, None),
+                HooksConfig::default(),
+                Default::default(),
+                tx,
+                ToolCallOrigin::Model,
+            )
+        };
+        let out = call(mine.clone()).await;
+        assert!(!out.is_error, "{}", out.content);
+        assert!(out.content.contains("marker-alpha"), "{}", out.content);
+        // The query names both markers; only this session's entry matches.
+        assert!(!out.content.contains("their"), "another session leaked in: {}", out.content);
+        assert!(!out.content.contains(&*dir.to_string_lossy()), "path leaked: {}", out.content);
+
+        let out = call(PathBuf::new()).await;
+        assert!(out.is_error, "{}", out.content);
+        assert!(out.content.contains("no session history is available"), "{}", out.content);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

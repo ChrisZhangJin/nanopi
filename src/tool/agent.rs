@@ -2824,7 +2824,7 @@ fn read_attempt(path: &Path) -> Result<(crate::session::SessionHeader, Vec<crate
 const REPLAY_BLOCK_FILE: &str = "tool-dispatched";
 
 pub(crate) fn replay_read_only(tool: &str) -> bool {
-    matches!(tool, "read" | "grep" | "find" | "ls" | "memory_search")
+    matches!(tool, "read" | "grep" | "find" | "ls" | "memory_search" | "session_recall")
 }
 
 /// Whether a worker with this allowlist may change files (an empty list

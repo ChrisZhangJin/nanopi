@@ -263,6 +263,14 @@ the last hour (another nanopi may be writing it). Only `<id>.jsonl` regular file
 are touched; symlinks and other files are left alone. Age is the file's mtime,
 because every turn appends to the file, so a session you resume daily stays young.
 
+The model can search its own session with the read-only `session_recall` tool
+(in every tool set, sub-agents included): `{query}` returns up to 10 ranked
+excerpts (case-insensitive OR terms) with their JSONL entry numbers, and
+`{entry, offset}` pages one entry 900 characters at a time. It can only read
+the session running the call, refuses files over 64 MiB, and names the session
+by id, never by path. A `--no-session` run searches its temporary transcript
+(deleted when the run ends); with no session bound at all it returns an error.
+
 ```toml
 [session]
 keep_days = 30       # 0 disables the age rule
@@ -685,7 +693,7 @@ an existing entry is never dropped.
 
 In the TUI, the main agent is an **orchestrator**. Besides the four dispatch
 tools (`agent`, `list_agents`, `stop_agent`, `send_message`) it has `read`,
-`grep`, `find`, `ls` and `bash`, which it uses to:
+`grep`, `find`, `ls`, `bash` and the read-only `session_recall`, which it uses to:
 
 - **scout** — look at the relevant code and environment first, so each brief
   names the right files, symbols and constraints;
