@@ -187,7 +187,9 @@ pub(super) fn explicit_model_error(body: &str) -> bool {
 /// authorization headers, bearer values and high-entropy runs are masked.
 /// Applied on top of the exact key/base-URL replacement, which only knows
 /// the two literals it was given. Best effort by nature: unknown secret
-/// shapes can still pass, which is why nothing here is ever *persisted*.
+/// shapes, paths and user data echoed by the provider can still pass. Its
+/// output is not a guarantee of safety: `detailed` diagnostics persist it
+/// to local files, which must be reviewed before sharing.
 pub(crate) fn scrub_error_text(text: &str) -> String {
     let no_urls = text.split(' ').map(|w| match w.find("://") {
         Some(i) => {

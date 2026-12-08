@@ -1,13 +1,20 @@
-//! Opt-in, content-free local measurements. Producers never wait for disk.
+//! Opt-in local measurements. Producers never wait for disk.
 //! The writer/watchdog uses an OS thread, independent of Tokio/TUI progress.
 //!
-//! Off unless `--diagnostics DIR` / `NANOPI_DIAGNOSTICS_DIR` is set; while
-//! off every hook is one `OnceLock::get` and returns. Two levels:
-//! - `basic` (default): fixed categories (`Metric`, `Label`) and numbers.
-//! - `detailed`: also a few bounded, scrubbed text fields (`Detail`): tool
-//!   name, bash command prefix, model, account, scrubbed error text, retry
-//!   reason, file basename, session id. Never prompts, replies, tool
-//!   output, file contents, credentials, env values or URLs.
+//! Off unless `--diagnostics DIR` / `NANOPI_DIAGNOSTICS_DIR` is explicitly
+//! set; while off every hook is one `OnceLock::get` and returns. Two levels:
+//! - `basic` (default once enabled): fixed categories (`Metric`, `Label`)
+//!   and numbers only; content-free.
+//! - `detailed` (opt-in, for local troubleshooting): also a few bounded text
+//!   fields (`Detail`) with best-effort masking: tool name, bash command
+//!   prefix, model, account, provider error text, retry reason, file
+//!   basename, session id. Prompts, replies, tool output, file contents,
+//!   credentials, env values and URLs are not deliberately collected, but
+//!   may appear incidentally: truncation and masking do not guarantee
+//!   removal of secrets, paths, quoted/positional command arguments, or user
+//!   data echoed by a provider. The same caveat covers the event logs,
+//!   `summary.json` and `--diagnostics-summary` output (detail value counts);
+//!   review and redact them before sharing.
 mod summary;
 pub use summary::summarize;
 
@@ -30,8 +37,9 @@ const COMPLETED_RUNS: usize = 8;
 const ABANDONED_RUNS: usize = 8;
 static ACTIVE: OnceLock<Arc<Shared>> = OnceLock::new();
 
-/// Only fixed categories and numeric fields reach the sink. Never pass an
-/// error string, URL, tool argument, prompt, path or content into diagnostics.
+/// Fixed categories and numeric fields; the only data written at `basic`.
+/// Never pass an error string, URL, tool argument, prompt, path or content
+/// here. Text goes only through `Detail`, recorded only at `detailed`.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
 pub enum Metric {
@@ -184,7 +192,7 @@ pub(super) struct Record {
 }
 
 /// Diagnostics level: `basic` (numbers and fixed categories only) or
-/// `detailed` (adds bounded, scrubbed `Detail` text fields).
+/// `detailed` (adds bounded `Detail` text fields with best-effort masking).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Level {
     #[default]
@@ -208,9 +216,12 @@ pub const DETAIL_CAP: usize = 200;
 pub const COMMAND_PREFIX_CAP: usize = 80;
 
 /// Bounded context fields for the `detailed` level. Every setter caps and
-/// cleans its input; error and command text also goes through the provider
-/// error scrubber (URLs, Bearer/authorization values, keys, high-entropy
-/// runs). Paths are reduced to their basename.
+/// cleans its input; error, reason and command text also goes through the
+/// provider error scrubber (URLs, Bearer/authorization values, keys,
+/// high-entropy runs). That masking is best effort: secrets in other shapes,
+/// paths and quoted/positional arguments inside a command prefix, and user
+/// data echoed in provider errors can survive. The `file` field keeps only
+/// a basename; other fields are not path-stripped.
 #[derive(Default, Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Detail {
     #[serde(default, skip_serializing_if = "Option::is_none")]
