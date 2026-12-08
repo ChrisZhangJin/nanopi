@@ -23,7 +23,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph, Widget};
 
 use super::agent_detail::{panel_lines, CardLine, LineKind};
-use super::agents_strip::{display_width, format_elapsed, read_tail_lines, truncate_to_width};
+use super::agents_strip::{format_elapsed, read_tail_lines, truncate_to_width};
 use crate::agent_registry::{AgentEntry, AgentState};
 
 /// Narrowest terminal that gets the split; below it the card is printed.
@@ -198,18 +198,20 @@ pub fn split(area: Rect) -> (Rect, Rect) {
 
 /// Wrap `text` to `width` display columns (CJK counts two).
 pub fn wrap(text: &str, width: usize) -> Vec<String> {
-    use unicode_width::UnicodeWidthChar;
+    use unicode_segmentation::UnicodeSegmentation;
+    use unicode_width::UnicodeWidthStr;
     let width = width.max(1);
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut w = 0;
-    for c in text.chars() {
-        let cw = UnicodeWidthChar::width(c).unwrap_or(0);
+    // Whole graphemes: never split a ZWJ emoji or combining sequence.
+    for glyph in text.graphemes(true) {
+        let cw = glyph.width();
         if w + cw > width && !cur.is_empty() {
             out.push(std::mem::take(&mut cur));
             w = 0;
         }
-        cur.push(c);
+        cur.push_str(glyph);
         w += cw;
     }
     out.push(cur);
@@ -306,37 +308,16 @@ pub fn draw_conversation(buf: &mut Buffer, area: Rect) {
     }
     let mut rows: Vec<Line> = Vec::new();
     for rec in recent(height * 4) {
-        let text: String = rec.spans.iter().map(|(t, _)| t.as_str()).collect();
-        if text.is_empty() {
-            rows.push(Line::from(""));
-            continue;
-        }
-        // Keep each span's style; wrap by re-splitting per span.
-        let mut cur: Vec<Span> = Vec::new();
-        let mut w = 0usize;
-        for (t, st) in &rec.spans {
-            let style = match rec.bg {
-                Some(bg) => bg.patch(*st),
-                None => *st,
-            };
-            let mut piece = String::new();
-            for c in t.chars() {
-                let cw = display_width(&c.to_string());
-                if w + cw > width {
-                    if !piece.is_empty() {
-                        cur.push(Span::styled(std::mem::take(&mut piece), style));
-                    }
-                    rows.push(Line::from(std::mem::take(&mut cur)));
-                    w = 0;
-                }
-                piece.push(c);
-                w += cw;
-            }
-            if !piece.is_empty() {
-                cur.push(Span::styled(piece, style));
-            }
-        }
-        rows.push(Line::from(cur));
+        // Same wrapping as the real scrollback (graphemes, tabs, wide
+        // characters, break at spaces), with the record's row background.
+        let line = Line::from(
+            rec.spans.iter().map(|(t, st)| Span::styled(t.as_str(), *st)).collect::<Vec<_>>(),
+        );
+        rows.extend(
+            crate::render::layout::wrap_line(&line, width, rec.bg.unwrap_or_default())
+                .into_iter()
+                .map(|row| Line::from(row.into_iter().map(|(span, _)| span).collect::<Vec<_>>())),
+        );
     }
     let top = rows.len().saturating_sub(height);
     let shown = rows[top..].to_vec();
@@ -491,5 +472,6 @@ mod tests {
         assert!(r.width >= 40 && l.width >= 40);
         assert_eq!(wrap("abcdef", 4), ["abcd", "ef"]);
         assert_eq!(wrap("你好世界", 4), ["你好", "世界"]);
+        assert_eq!(wrap("a👩\u{200d}💻你", 3), ["a👩\u{200d}💻", "你"]);
     }
 }

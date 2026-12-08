@@ -11652,46 +11652,11 @@ fn insert_line_raw(term: &mut Term, line: Line<'_>) -> Result<()> {
 
 /// Wrap styled graphemes by display columns, preserving indentation and
 /// breaking at a space when possible. Long unbroken text (including CJK)
-/// wraps without dropping characters.
-fn wrap_scrollback<'a>(
-    line: &'a Line<'a>,
-    width: usize,
-    base: Style,
-) -> Vec<Vec<(ratatui::text::StyledGrapheme<'a>, usize)>> {
-    use unicode_width::UnicodeWidthStr;
-    let mut rows = Vec::new();
-    let mut row = Vec::<(ratatui::text::StyledGrapheme<'a>, usize)>::new();
-    let mut used = 0;
-    for glyph in line.styled_graphemes(base) {
-        let columns = glyph.symbol.width();
-        if columns == 0 || glyph.symbol.chars().any(char::is_control) {
-            continue;
-        }
-        if !row.is_empty() && used + columns > width {
-            if glyph.symbol == " " && row.iter().any(|(g, _)| g.symbol != " ") {
-                rows.push(std::mem::take(&mut row));
-                used = 0;
-                continue;
-            }
-            let split = row.iter().rposition(|(g, _)| g.symbol == " ");
-            if let Some(i) = split.filter(|&i| row[..i].iter().any(|(g, _)| g.symbol != " ")) {
-                let tail = row.split_off(i + 1);
-                row.pop();
-                rows.push(std::mem::replace(&mut row, tail));
-                used = row.iter().map(|(_, w)| w).sum();
-            }
-            if !row.is_empty() && used + columns > width {
-                rows.push(std::mem::take(&mut row));
-                used = 0;
-            }
-        }
-        row.push((glyph, columns));
-        used += columns;
-    }
-    if !row.is_empty() || rows.is_empty() {
-        rows.push(row);
-    }
-    rows
+/// wraps without dropping characters; tabs expand, zero-width characters
+/// stay attached, combined emoji are never split (see
+/// [`crate::render::layout::wrap_line`]).
+fn wrap_scrollback(line: &Line<'_>, width: usize, base: Style) -> Vec<Vec<(Span<'static>, usize)>> {
+    crate::render::layout::wrap_line(line, width, base)
 }
 
 /// Insert one line with an optional full-row background style. If
@@ -11852,14 +11817,11 @@ fn insert_line_bg_raw(term: &mut Term, line: Line<'_>, bg_style: Option<Style>) 
                 for (glyph, columns) in row {
                     let end = x + columns;
                     if end > usize::from(buf.area.width) {
-                        // A two-column glyph cannot fit in a one-column terminal.
-                        if let Some(cell) = buf.cell_mut((x as u16, y)) {
-                            cell.set_symbol("�").set_style(glyph.style);
-                            x += 1;
-                        }
+                        // wrap_line never produces this (over-wide graphemes
+                        // become escapes); stay safe if the width raced.
                         break;
                     }
-                    buf[(x as u16, y)].set_symbol(glyph.symbol).set_style(glyph.style);
+                    buf[(x as u16, y)].set_symbol(&glyph.content).set_style(glyph.style);
                     // Inline insert_before draws every cell (not a buffer diff).
                     // Printing a space here would overwrite the wide glyph's
                     // second column. The glyph has already advanced the cursor.
@@ -11921,7 +11883,8 @@ fn wrap_input_lines(
     width: usize,
     cursor: (usize, usize),
 ) -> (Vec<InputDisplayRow>, usize) {
-    use unicode_width::UnicodeWidthChar;
+    use unicode_segmentation::UnicodeSegmentation;
+    use unicode_width::UnicodeWidthStr;
     let width = width.max(1);
     let (crow, ccol) = cursor;
     let mut rows: Vec<InputDisplayRow> = Vec::new();
@@ -11931,8 +11894,10 @@ fn wrap_input_lines(
         let mut seg_start = 0usize;
         let mut col = 0usize;
         let mut is_first = true;
-        for (bi, ch) in line.char_indices() {
-            let w = ch.width().unwrap_or(0);
+        // Whole graphemes: a ZWJ emoji or base + combining mark is never
+        // split across display rows.
+        for (bi, glyph) in line.grapheme_indices(true) {
+            let w = glyph.width();
             if col + w > width && bi > seg_start {
                 rows.push(InputDisplayRow {
                     logical_row: li,
@@ -11953,6 +11918,16 @@ fn wrap_input_lines(
             start: seg_start,
             end: line.len(),
         });
+        // Leave a visible cell for the cursor when it sits just after a
+        // full row; otherwise Paragraph clips it at the right edge.
+        if li == crow && ccol == line.len() && col >= width {
+            rows.push(InputDisplayRow {
+                logical_row: li,
+                is_first: false,
+                start: line.len(),
+                end: line.len(),
+            });
+        }
         // Locate the cursor's display row within this logical line.
         if li == crow {
             let mut found = None;
@@ -12212,7 +12187,8 @@ fn draw_dock(buf: &mut Buffer, area: Rect, app: &App) {
         // cursor row too, which the head row normally IS.
         let head_clip = single_row_marker && idx == cursor_display_index;
         let text: String = if head_clip {
-            use unicode_width::UnicodeWidthChar;
+            use unicode_segmentation::UnicodeSegmentation;
+            use unicode_width::UnicodeWidthStr;
             // `> ` marker, the reverse-video cursor cell, and `…` each
             // take a column before the marker can land on-screen.
             let budget = area
@@ -12223,12 +12199,12 @@ fn draw_dock(buf: &mut Buffer, area: Rect, app: &App) {
                 as usize;
             let mut out = String::new();
             let mut w = 0usize;
-            for c in text.chars() {
-                let cw = c.width().unwrap_or(0);
+            for g in text.graphemes(true) {
+                let cw = g.width();
                 if w + cw > budget {
                     break;
                 }
-                out.push(c);
+                out.push_str(g);
                 w += cw;
             }
             out
@@ -12248,20 +12224,27 @@ fn draw_dock(buf: &mut Buffer, area: Rect, app: &App) {
         if idx == cursor_display_index {
             // Cursor column is a byte offset into the logical line; make
             // it relative to this display segment.
+            use unicode_segmentation::UnicodeSegmentation;
             let rel = cursor_col.saturating_sub(dr.start).min(text.len());
+            // Snap to a grapheme start so the cursor block covers a whole
+            // combined character (ZWJ emoji, base + combining mark).
+            let rel = if rel == text.len() {
+                rel
+            } else {
+                text.grapheme_indices(true)
+                    .take_while(|(i, _)| *i <= rel)
+                    .last()
+                    .map_or(0, |(i, _)| i)
+            };
             let (pre, post) = split_at_col(text, rel);
             spans.push(Span::raw(pre.to_string()));
-            // Reverse-video block as cursor; char under it or a space.
-            let cursor_char: String = post
-                .chars()
-                .next()
-                .map(|c| c.to_string())
-                .unwrap_or_else(|| " ".into());
+            // Reverse-video block as cursor; grapheme under it or a space.
+            let cursor_char = post.graphemes(true).next().unwrap_or(" ");
             spans.push(Span::styled(
-                cursor_char,
+                cursor_char.to_string(),
                 Style::default().add_modifier(Modifier::REVERSED),
             ));
-            spans.push(Span::raw(post.chars().skip(1).collect::<String>()));
+            spans.push(Span::raw(post.get(cursor_char.len()..).unwrap_or("").to_string()));
             if let Some(note) = &app.status_note {
                 spans.push(Span::raw("  "));
                 spans.push(Span::styled(
@@ -13444,7 +13427,7 @@ mod tests {
         let wrap = |text: &str, width| {
             let line = Line::raw(text);
             wrap_scrollback(&line, width, Style::default()).iter()
-                .map(|row| row.iter().map(|(g, _)| g.symbol).collect::<String>())
+                .map(|row| row.iter().map(|(g, _)| g.content.as_ref()).collect::<String>())
                 .collect::<Vec<_>>()
         };
         assert_eq!(wrap("你好世界吗", 5), ["你好", "世界", "吗"]);
@@ -13452,6 +13435,66 @@ mod tests {
         assert_eq!(wrap("hello world foo", 11), ["hello world", "foo"]);
         assert_eq!(wrap("abcdefghij", 4), ["abcd", "efgh", "ij"]);
         assert_eq!(wrap("    indented", 80), ["    indented"]);
+    }
+
+    #[test]
+    fn scrollback_wrap_keeps_every_character_across_styles() {
+        // A ZWJ emoji split over three differently styled spans, a combining
+        // mark in its own span, CJK and runs of spaces. Only the single
+        // space at each break point may be dropped (our wrap-point rule);
+        // every other character survives at every width.
+        let line = Line::from(vec![
+            Span::styled("e", Style::default().add_modifier(Modifier::BOLD)),
+            Span::raw("\u{301} 👩"),
+            Span::styled("\u{200d}", Style::default().fg(Color::Red)),
+            Span::raw("💻    中文  const value = \"a  b\";  END"),
+        ]);
+        let source = line.to_string();
+        let strip = |s: &str| s.chars().filter(|c| *c != ' ').collect::<String>();
+        for width in 2..=80 {
+            let rows = wrap_scrollback(&line, width, Style::default());
+            let texts: Vec<String> =
+                rows.iter().map(|row| row.iter().map(|(g, _)| g.content.as_ref()).collect()).collect();
+            let restored = texts.concat();
+            assert_eq!(strip(&restored), strip(&source), "content changed at width {width}");
+            let lost = source.matches(' ').count() - restored.matches(' ').count();
+            assert!(lost < rows.len(), "more than one space per break dropped at width {width}");
+            assert!(rows.iter().all(|row| row.iter().map(|(_, w)| w).sum::<usize>() <= width));
+            assert!(rows.iter().flatten().any(|(g, w)| g.content == "👩\u{200d}💻" && *w == 2));
+            assert!(rows.iter().flatten().any(|(g, _)| g.content == "e\u{301}"));
+        }
+    }
+
+    #[test]
+    fn scrollback_wrap_honors_newlines_tabs_and_line_styles() {
+        let style = Style::default().fg(Color::Green);
+        let line = Line::from(vec![Span::raw(""), Span::raw("first\n\tlast")]).style(style);
+        let rows = wrap_scrollback(&line, 5, Style::default());
+        let text: Vec<String> =
+            rows.iter().map(|row| row.iter().map(|(g, _)| g.content.as_ref()).collect()).collect();
+        assert_eq!(text, ["first", "    l", "ast"]);
+        assert!(rows.iter().flatten().all(|(g, _)| g.style.fg == style.fg));
+    }
+
+    #[test]
+    fn scrollback_wrap_keeps_zero_width_and_drops_other_controls() {
+        let line = Line::raw("a\u{200b}b\u{7}c\u{1b}[31m");
+        let rows = wrap_scrollback(&line, 80, Style::default());
+        let text: String = rows.iter().flatten().map(|(g, _)| g.content.as_ref()).collect();
+        assert_eq!(text, "a\u{200b}bc[31m");
+        // A leading combining mark gets a visible base instead of vanishing.
+        let rows = wrap_scrollback(&Line::raw("\u{301}x"), 80, Style::default());
+        let text: String = rows.iter().flatten().map(|(g, _)| g.content.as_ref()).collect();
+        assert_eq!(text, "◌\u{301}x");
+    }
+
+    #[test]
+    fn scrollback_wrap_preserves_wide_graphemes_on_a_one_column_terminal() {
+        let line = Line::raw("a中b👩\u{200d}💻x");
+        let rows = wrap_scrollback(&line, 1, Style::default());
+        let displayed: String = rows.iter().flatten().map(|(g, _)| g.content.as_ref()).collect();
+        assert_eq!(displayed, r"a\u{4e2d}b\u{1f469}\u{200d}\u{1f4bb}x");
+        assert!(rows.iter().all(|row| row.iter().map(|(_, width)| width).sum::<usize>() <= 1));
     }
 
     #[test]
@@ -13495,6 +13538,53 @@ mod tests {
             .map(|r| &lines[r.logical_row][r.start..r.end])
             .collect();
         assert_eq!(texts, vec!["你好", "世界"]);
+    }
+
+    #[test]
+    fn input_wrap_preserves_combined_emoji_and_a_visible_cursor_at_the_right_edge() {
+        let lines = vec!["👩\u{200d}💻你好".to_string()];
+        let (rows, cur) = wrap_input_lines(&lines, 4, (0, lines[0].len()));
+        let texts: Vec<&str> = rows.iter().map(|r| &lines[0][r.start..r.end]).collect();
+        assert_eq!(texts, ["👩\u{200d}💻你", "好"]);
+        assert_eq!(cur, 1);
+
+        let lines = vec!["你好".to_string()];
+        let (rows, cur) = wrap_input_lines(&lines, 4, (0, lines[0].len()));
+        assert_eq!(rows.len(), 2, "the full row needs a new cell for the cursor");
+        assert_eq!(cur, 1);
+        assert_eq!(rows[cur].start, lines[0].len());
+        // A cursor elsewhere does not get the extra row.
+        let (rows, cur) = wrap_input_lines(&lines, 4, (0, 0));
+        assert_eq!((rows.len(), cur), (1, 0));
+    }
+
+    #[test]
+    fn narrow_input_renders_the_tail_and_the_cursor_without_clipping() {
+        let mut app = mkapp();
+        app.input.insert_str("你好世界你好世界你好世界");
+        let area = Rect::new(0, 0, 10, DOCK_HEIGHT);
+        let mut buf = Buffer::empty(area);
+        draw_dock(&mut buf, area, &app);
+        assert!(buf.content.iter().any(|c| c.modifier.contains(Modifier::REVERSED)),
+            "a full-width final input row must still show its cursor");
+    }
+
+    #[test]
+    fn input_cursor_covers_a_whole_combined_emoji() {
+        let mut app = mkapp();
+        app.input.insert_str("x👩\u{200d}💻y");
+        // Left twice from the end: before `y`, then one char back, which
+        // is inside the emoji (between the ZWJ and 💻).
+        app.input.handle_key(KeyEvent::from(KeyCode::Left));
+        app.input.handle_key(KeyEvent::from(KeyCode::Left));
+        let area = Rect::new(0, 0, 40, DOCK_HEIGHT);
+        let mut buf = Buffer::empty(area);
+        draw_dock(&mut buf, area, &app);
+        let cursor: Vec<&str> = buf.content.iter()
+            .filter(|c| c.modifier.contains(Modifier::REVERSED))
+            .map(|c| c.symbol())
+            .collect();
+        assert_eq!(cursor, ["👩\u{200d}💻"], "the cursor must cover the whole emoji");
     }
 
     #[test]
@@ -16801,7 +16891,7 @@ pool = ["office/worker", "other/*"]
         let wrapped = |line: &Line| -> Vec<String> {
             wrap_scrollback(line, 16, Style::default()).into_iter().map(|row| {
                 assert!(row.iter().map(|(_, columns)| columns).sum::<usize>() <= 16);
-                row.into_iter().map(|(glyph, _)| glyph.symbol).collect()
+                row.into_iter().map(|(glyph, _)| glyph.content.into_owned()).collect()
             }).collect()
         };
         assert_eq!(line_text(&lines[1]), "  Model:");
