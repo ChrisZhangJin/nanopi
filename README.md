@@ -215,6 +215,8 @@ to start a fresh interactive session without other flags.
 | `--foreground [id]` | — | Bring a session working in the background back to the TUI (see [Background mode](#background-mode-background-nanopi---foreground)) |
 | `--background` | — | List the sessions working in the background and exit |
 
+Environment variables (`NANOPI_*`, `OPENAI_*`, per-account `key_env`) are listed in [docs/environment.md](docs/environment.md).
+
 ## Global data directory (`/base`)
 
 In the TUI, `/base` shows the active global data directory. To move it, enter
@@ -645,7 +647,7 @@ doesn't know to `custom`:
 
 ```json
 {
-  "generated_by": "0.18.5",
+  "generated_by": "0.18.6",
   "custom": [
     { "id": "some-new-model", "vendor": "openai", "context_window": 2000000 }
   ],
@@ -712,7 +714,7 @@ runs): `/feedback models [n|--since YYYY-MM-DD]` summarises them per model
 a change actually turned out, `/feedback revise <id|agent-id> <verdict>
 [rationale]` corrects a rating; the earlier verdict stays in its history.
 `/feedback off` (or `[feedback] enabled = false` in `~/.nanopi/settings.toml`;
-`NANOPI_FEEDBACK=0|1` overrides it) turns collection off at once: `review_agent`
+`NANOPI_FEEDBACK` overrides it, accepting `1`/`on`/`true`/`yes` or `0`/`off`/`false`/`no`, case-insensitive) turns collection off at once: `review_agent`
 is withdrawn and decision history is paused, while existing data stays readable;
 `/feedback on` resumes and `/feedback` shows the current state.
 
@@ -773,8 +775,10 @@ whether anything looks stuck. The result is printed between turns
 (`⊙ agents: 2 running · next check in 5m`, stuck agents in yellow), the
 footer shows when the next check is due, and the checks stop by themselves
 when the last agent finishes. The watcher never stops or messages an agent,
-and it is separate from any `/loop` you run. `NANOPI_GOAL_MODEL` puts the
-checks on a cheaper model of the same endpoint.
+and it is separate from any `/loop` you run. The check model is picked from
+the model pool and has a different model name from the agents it watches
+(same-provider aliases may still share a backend). `NANOPI_GOAL_MODEL` does
+not change the watcher; it only sets the model for `/goal` evaluation.
 
 Parallel agents that write code can each get their own git worktree
 (`isolation: "worktree"`, or automatically with `[workers] auto_worktree =
@@ -1290,7 +1294,8 @@ Host-side plugin state survives a reload, deliberately: the plugin's host-store 
 
 | Version | Status | Size | Notes |
 |---|---|---|---|
-| **v0.18.5** | current | 3.5 MB | Background review pipeline (hidden read-only reviewer, `review_queue`, ratings.db v4) replaces `review_agent`; `[feedback] enabled` / `/feedback on\|off` switch; background parallel/chain dispatch in the TUI; transient provider errors retried and failed workers auto-continue; images kept for routed Claude models |
+| **v0.18.6** | current | SIZE_TBD | /goal preflight alignment interview (confirmed agreement; `NANOPI_GOAL_CRITERIA` for headless runs); unattended `/goal` and `/loop` never open `ask_user`; bash tool 120 s default timeout with `timeout_secs` (1..=3600) and process-group kill; provider failure diagnostics and `(recorded failure: …)` health text; watchdog per-agent events, repeated-failure warnings and independent-model LLM check; status strip and slash-palette paste fixes; generic vision detection; latency stats in milliseconds; new `docs/environment.md` |
+| v0.18.5 | released | 3.5 MB | Background review pipeline (hidden read-only reviewer, `review_queue`, ratings.db v4) replaces `review_agent`; `[feedback] enabled` / `/feedback on\|off` switch; background parallel/chain dispatch in the TUI; transient provider errors retried and failed workers auto-continue; images kept for routed Claude models |
 | v0.18.4 | released | 3.2 MB | Ratings evaluated per model (`/feedback models` summary, `/feedback recent` shows the model); agents strip phase labels (`▶ <command> · Ns`, `thinking · after …`, `replying`), wrapped long commands and last 3 completed tool calls |
 | v0.18.3 | released | 3.2 MB | `review_agent` checklist reviews (ratings.db v2); SystemOne decision integration with circuit breaker and fallback ladder; local decision history (ratings.db v3); standalone `tools/systemone-sync`; agent strip with redacted real commands and honest busy bar |
 | v0.18.2 | released | 2.6 MB | Auto worker routing through an optional Jev/Laya-compatible SystemOne decision service, or random assignment without one; legacy routing settings removed; interactive backup import with per-section skip/merge/overwrite, sessions and rollback snapshots |

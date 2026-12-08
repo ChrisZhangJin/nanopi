@@ -197,6 +197,8 @@ nanopi --fork <id>
 | `--system-prompt <文本\|路径>` | — | 替换内置 system prompt |
 | `--append-system-prompt <文本\|路径>` | — | 追加到 system prompt 末尾（可重复） |
 
+环境变量（`NANOPI_*`、`OPENAI_*`、各账号的 `key_env`）的完整清单见 [docs/environment.md](docs/environment.md)（英文）。
+
 ## 全局数据目录（`/base`）
 
 在 TUI 中，`/base` 显示当前的全局数据目录。输入 `/base migrate ~/NanoPi Data`，
@@ -448,7 +450,7 @@ auto-compact 也只能退回到更粗糙的字符数阈值。底栏原来的 `(a
 
 ```json
 {
-  "generated_by": "0.18.5",
+  "generated_by": "0.18.6",
   "custom": [
     { "id": "some-new-model", "vendor": "openai", "context_window": 2000000 }
   ],
@@ -498,7 +500,7 @@ agent 不用评。这是编排者对 worker 解决问题能力的评价，不代
 `/feedback models [n|--since YYYY-MM-DD]` 按模型汇总（解决率、清单达成率、平均耗时和 token、难度分布）。实际用过之后如果发现结果不同，用 `/feedback revise <id|agent-id>
 <结论> [理由]` 修正，旧结论保留在历史里。
 `/feedback off`（或在 `~/.nanopi/settings.toml` 写 `[feedback] enabled = false`；环境变量
-`NANOPI_FEEDBACK=0|1` 优先）立即关闭数据收集：撤下 `review_agent`、暂停记录决策历史，已有数据照常可查；
+`NANOPI_FEEDBACK` 优先：`1`/`on`/`true`/`yes` 或 `0`/`off`/`false`/`no`，不区分大小写）立即关闭数据收集：撤下 `review_agent`、暂停记录决策历史，已有数据照常可查；
 `/feedback on` 恢复，`/feedback` 查看当前状态。
 
 agent 都在后台跑，所以编排者派完活就把这一轮还给你，而不是干等。三种派发
