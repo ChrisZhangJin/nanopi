@@ -310,7 +310,8 @@ impl Job {
         self.end_span(outcome);
         self.done.notify_waiters();
         if !self.notified.swap(true, Ordering::Relaxed) {
-            (self.notify)(self.notice_text(state, exit_code, outcome));
+            let text = self.notice_text(state, exit_code, outcome);
+            (self.notify)(text);
         }
         true
     }
@@ -381,8 +382,7 @@ impl JobManager {
     /// Held weakly: when the last registry holding it drops, the manager
     /// drops and stops its jobs (design §6.5, no detach).
     pub fn shared() -> Arc<Self> {
-        static SESSION: OnceLock<Mutex<Weak<JobManager>>> = OnceLock::new();
-        let mut slot = lock(SESSION.get_or_init(|| Mutex::new(Weak::new())));
+        let mut slot = lock(Self::session_slot());
         if let Some(existing) = slot.upgrade() {
             return existing;
         }
@@ -396,9 +396,21 @@ impl JobManager {
     /// conjuring a manager — and its spill dir cleanup task — into a
     /// process that never started a job at all.
     pub fn shared_peeked() -> Option<Arc<Self>> {
+        lock(Self::session_slot()).upgrade()
+    }
+
+    /// The one weak slot behind [`shared`](Self::shared) and
+    /// [`shared_peeked`](Self::shared_peeked).
+    ///
+    /// A named function rather than a `static` inside each: two
+    /// function-local statics of the same name are two different
+    /// statics, and when `shared_peeked` had its own it upgraded
+    /// `Weak::new()` forever — the print-mode job-notice drain returned
+    /// at once, and a finished job's notice stayed in the outbox until
+    /// the process exited with it unprinted.
+    fn session_slot() -> &'static Mutex<Weak<JobManager>> {
         static SESSION: OnceLock<Mutex<Weak<JobManager>>> = OnceLock::new();
-        let slot = lock(SESSION.get_or_init(|| Mutex::new(Weak::new())));
-        slot.upgrade()
+        SESSION.get_or_init(|| Mutex::new(Weak::new()))
     }
 
     /// A fresh manager for one agent/session.

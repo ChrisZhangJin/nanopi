@@ -2035,11 +2035,21 @@ impl Agent {
         // prompt opens, nothing else runs). See `tool::ask_user`.
         let registry = crate::tool::ask_user::exclusive_batch_registry(&self.registry, &calls)
             .unwrap_or_else(|| self.registry.clone());
-        let session_path = self.session_path.clone();
-        let session_id = self.session_id.clone();
-        let permission = self.permission.clone();
-        let hooks = self.hooks.clone();
-        let subscribers = self.event_subscribers.clone();
+        // Everything a call needs but its arguments, behind ONE `Arc` for
+        // the whole batch. Cloning these per group (and per call, as the
+        // group body used to) put seven owned values into every group
+        // future, and this function's frame — which holds the whole
+        // `join_all` state machine — grew to ~400 KB of stack per poll.
+        // See `ToolCallEnv`.
+        let env = std::sync::Arc::new(ToolCallEnv::new(
+            registry,
+            self.session_path.clone(),
+            self.session_id.clone(),
+            cwd,
+            self.permission.clone(),
+            self.hooks.clone(),
+            self.event_subscribers.clone(),
+        ));
 
         // Keep id/name copies so we can synthesize cancelled results if
         // the whole batch gets dropped mid-flight (the calls Vec itself
@@ -2073,26 +2083,24 @@ impl Agent {
         let groups: Vec<Vec<ToolCall>> = match self.tool_exec_mode {
             crate::config::ToolExecMode::Sequential => calls.into_iter().map(|c| vec![c]).collect(),
             crate::config::ToolExecMode::Parallel => {
-                group_batch(&registry, &cwd, calls, &self.tool_exec_overrides)
+                group_batch(&env.registry, &env.cwd, calls, &self.tool_exec_overrides)
             }
         };
 
         // Timeline: one batch number for every tool span of this
         // `execute_tool_calls` call (design §1.2 `batch`).
         let batch = crate::agent::worker_timeline::next_batch();
-        let futs: Vec<_> = groups
+        // One box per group, so the group's state machine (a loop over
+        // `run_one_tool_in_batch` futures) is heap-allocated rather than
+        // inlined into this frame `join_all`-style. Each element of `futs`
+        // is then one pointer.
+        let futs: Vec<GroupFuture> = groups
             .into_iter()
             .map(|group| {
-                let cwd = cwd.clone();
-                let registry = registry.clone();
-                let session_path = session_path.clone();
-                let session_id = session_id.clone();
-                let permission = permission.clone();
-                let hooks = hooks.clone();
-                let subscribers = subscribers.clone();
+                let env = env.clone();
                 let tx = tx.clone();
                 let done = completed.clone();
-                async move {
+                Box::pin(async move {
                     // Serial within the group. Awaiting each call before
                     // starting the next is the whole guarantee: the
                     // second `edit` of a file cannot snapshot it until
@@ -2100,13 +2108,7 @@ impl Agent {
                     for call in group {
                         let outcome = run_one_tool_in_batch(
                             call,
-                            registry.clone(),
-                            session_path.clone(),
-                            session_id.clone(),
-                            cwd.clone(),
-                            permission.clone(),
-                            hooks.clone(),
-                            subscribers.clone(),
+                            env.clone(),
                             tx.clone(),
                             ToolCallOrigin::Model,
                             batch,
@@ -2130,7 +2132,7 @@ impl Agent {
                         // calls that genuinely never ran.
                         done.lock().unwrap_or_else(|e| e.into_inner()).push(outcome);
                     }
-                }
+                }) as GroupFuture
             })
             .collect();
 
@@ -2143,61 +2145,16 @@ impl Agent {
         // tool_result entries so the assistant's tool_use blocks stay
         // paired with tool_result blocks — otherwise the next request
         // to Anthropic would 400 on unmatched tool_use ids.
+        //
+        // The race lives in its own function and is `Box::pin`ned here
+        // for the same reason as `ToolCallEnv`: the `select!` over
+        // `join_all` is a state machine that holds every group future
+        // by value, and inlined into this frame it was the single
+        // largest term of a ~400 KB prologue. Behind the box this
+        // function's frame is a few dozen pointers.
         let cancelled = match self.tool_exec_mode {
-            crate::config::ToolExecMode::Parallel => match cancel.as_ref() {
-                Some(ct) => tokio::select! {
-                    biased;
-                    _ = ct.cancelled() => true,
-                    _ = join_all(futs) => false,
-                },
-                None => {
-                    join_all(futs).await;
-                    false
-                }
-            },
-            crate::config::ToolExecMode::Sequential => {
-                // Sequentially await each tool. Cancel is raced against
-                // the *in-flight* future, not just checked between
-                // tools: a between-tools-only check meant a 30s bash
-                // ran to completion after Esc, since nothing was
-                // polling the token while it was awaited. Dropping the
-                // future here has the same effect as the Parallel arm —
-                // kill_on_drop SIGKILLs any live bash child.
-                //
-                // The returned `Vec<ToolCallOutcome>` has the same
-                // shape as `join_all` for the post-phase, except it may
-                // be short when cancel won.
-                let mut cancelled = false;
-                let mut iter = futs.into_iter();
-                loop {
-                    // Pre-check so an already-cancelled token doesn't
-                    // pay for spawning the next tool at all.
-                    if let Some(ct) = cancel.as_ref() {
-                        if ct.is_cancelled() {
-                            cancelled = true;
-                            break;
-                        }
-                    }
-                    match iter.next() {
-                        Some(fut) => match cancel.as_ref() {
-                            // `biased` matches the Parallel arm: cancel
-                            // is polled first so a fast Esc can't lose
-                            // the race to a fast-finishing tool.
-                            Some(ct) => tokio::select! {
-                                biased;
-                                _ = ct.cancelled() => {
-                                    cancelled = true;
-                                    break;
-                                }
-                                _ = fut => {}
-                            },
-                            None => fut.await,
-                        },
-                        None => break,
-                    }
-                }
-                cancelled
-            }
+            crate::config::ToolExecMode::Parallel => Box::pin(run_batch_parallel(futs, cancel.as_ref())).await,
+            crate::config::ToolExecMode::Sequential => Box::pin(run_batch_sequential(futs, cancel.as_ref())).await,
         };
 
         // Both arms record into `completed`; neither returns outcomes
@@ -2279,6 +2236,113 @@ impl Agent {
         }
 
         Ok(errors)
+    }
+}
+
+/// One group of a tool batch: runs its calls one after another and
+/// records each outcome through the shared `done` handle.
+type GroupFuture = std::pin::Pin<
+    Box<dyn std::future::Future<Output = ()> + Send>,
+>;
+
+/// Parallel mode: every group at once, raced as a whole against cancel.
+///
+/// `biased` gives cancel priority so a fast-arriving Esc cannot lose to a
+/// fast-completing tool. Outcomes are not returned — each group pushes
+/// them through the shared handle as they land (see `execute_tool_calls`).
+async fn run_batch_parallel(futs: Vec<GroupFuture>, cancel: Option<&tokio_util::sync::CancellationToken>) -> bool {
+    match cancel {
+        Some(ct) => {
+            tokio::select! {
+                biased;
+                _ = ct.cancelled() => true,
+                _ = join_all(futs) => false,
+            }
+        }
+        None => {
+            join_all(futs).await;
+            false
+        }
+    }
+}
+
+/// Sequential mode: each group awaited in turn, cancel raced against the
+/// *in-flight* future, not just checked between tools.
+///
+/// A between-tools-only check meant a 30s bash ran to completion after Esc,
+/// since nothing was polling the token while it was awaited. Dropping the
+/// future here has the same effect as the Parallel arm — kill_on_drop
+/// SIGKILLs any live bash child.
+async fn run_batch_sequential(futs: Vec<GroupFuture>, cancel: Option<&tokio_util::sync::CancellationToken>) -> bool {
+    let mut cancelled = false;
+    let mut iter = futs.into_iter();
+    loop {
+        // Pre-check so an already-cancelled token doesn't pay for
+        // spawning the next tool at all.
+        if let Some(ct) = cancel {
+            if ct.is_cancelled() {
+                cancelled = true;
+                break;
+            }
+        }
+        match iter.next() {
+            // `biased` matches the Parallel arm: cancel is polled first
+            // so a fast Esc can't lose the race to a fast-finishing tool.
+            Some(fut) => match cancel {
+                Some(ct) => {
+                    tokio::select! {
+                        biased;
+                        _ = ct.cancelled() => {
+                            cancelled = true;
+                            break;
+                        }
+                        _ = fut => {}
+                    }
+                }
+                None => fut.await,
+            },
+            None => break,
+        }
+    }
+    cancelled
+}
+
+/// Everything a tool call needs except its arguments and origin, behind
+/// one `Arc` shared by the whole batch.
+///
+/// Why this exists: `execute_tool_calls` used to clone the registry,
+/// hooks, permission gate, subscribers, session path, session id and cwd
+/// into every group future, and the group body cloned all seven again for
+/// every call. Each clone is an owned value that lives across `.await`s,
+/// so each one became part of the enclosing async state machine — and a
+/// state machine lives on the poll stack. Seven of them per group, times a
+/// `join_all` that holds every group by value, inside a function that also
+/// holds a `select!`, made `execute_tool_calls`'s frame ~400 KB and
+/// `run_one_tool_in_batch`'s ~135 KB. One `Arc` per batch and a clone per
+/// call is a pointer each.
+#[derive(Clone)]
+pub(crate) struct ToolCallEnv {
+    registry: ToolRegistry,
+    session_path: PathBuf,
+    session_id: String,
+    cwd: PathBuf,
+    permission: PermissionGate,
+    hooks: HooksConfig,
+    subscribers: crate::subscriber::EventSubscribers,
+}
+
+impl ToolCallEnv {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        registry: ToolRegistry,
+        session_path: PathBuf,
+        session_id: String,
+        cwd: PathBuf,
+        permission: PermissionGate,
+        hooks: HooksConfig,
+        subscribers: crate::subscriber::EventSubscribers,
+    ) -> Self {
+        Self { registry, session_path, session_id, cwd, permission, hooks, subscribers }
     }
 }
 
@@ -2479,25 +2543,30 @@ pub(crate) async fn run_one_tool(
     // A call that does not come from a model batch (plugin dispatch) is its
     // own one-call batch, so it never joins a model batch's grouping.
     let batch = crate::agent::worker_timeline::next_batch();
-    run_one_tool_in_batch(
-        call, registry, session_path, session_id, cwd, permission, hooks, subscribers, tx, origin,
-        batch,
-    )
-    .await
+    let env = std::sync::Arc::new(ToolCallEnv::new(
+        registry,
+        session_path,
+        session_id,
+        cwd,
+        permission,
+        hooks,
+        subscribers,
+    ));
+    run_one_tool_in_batch(call, env, tx, origin, batch).await
 }
 
 /// [`run_one_tool`] with the `execute_tool_calls` batch number, so every tool
 /// span of one batch carries the same `batch` (design §5.1 step 4).
-#[allow(clippy::too_many_arguments)]
+///
+/// The per-call arguments that used to be seven owned values are one
+/// `Arc<ToolCallEnv>` (see that type for why). The body is deliberately
+/// thin — it opens the timeline and diagnostics spans, runs
+/// `run_one_tool_inner` under ONE scope wrapper chosen at call time, and
+/// closes the spans — because this future is polled directly on the
+/// worker stack by every tool call.
 pub(crate) async fn run_one_tool_in_batch(
     call: ToolCall,
-    registry: ToolRegistry,
-    session_path: PathBuf,
-    session_id: String,
-    cwd: PathBuf,
-    permission: PermissionGate,
-    hooks: HooksConfig,
-    subscribers: crate::subscriber::EventSubscribers,
+    env: std::sync::Arc<ToolCallEnv>,
     tx: mpsc::Sender<AgentEvent>,
     origin: ToolCallOrigin,
     batch: u32,
@@ -2522,7 +2591,7 @@ pub(crate) async fn run_one_tool_in_batch(
             crate::diagnostics::tool_label(&call.name),
         );
         span.detail(|| {
-            crate::diagnostics::Detail::for_tool_call(&call.name, &call.arguments).session(&session_id)
+            crate::diagnostics::Detail::for_tool_call(&call.name, &call.arguments).session(&env.session_id)
         });
         Some(span)
     } else {
@@ -2530,21 +2599,19 @@ pub(crate) async fn run_one_tool_in_batch(
     };
     let parent = diagnostics_tool.as_ref().map_or(0, crate::diagnostics::Span::id);
     let run = run_one_tool_inner(
-        call, registry, session_path, session_id, cwd, permission, hooks, subscribers, tx, origin, ids,
+        call,
+        env,
+        tx,
+        origin,
+        ids,
         tool,
     );
-    // The scope must cover the whole call *and* the `take_job_corr` read
-    // below it: job tools hand their (job id, `corr`) to this span through
-    // the stash instead of emitting their own (duplicate) `Phase::Tool`
-    // span.
-    let (outcome, out_bytes) = crate::tool::job::job_corr_scope(tl::scope_command(command, async {
-        if parent == 0 {
-            run.await
-        } else {
-            crate::diagnostics::scope(parent, run).await
-        }
-    }))
-    .await;
+    // `bash` alone reports output growth through `scope_command`; every
+    // other tool would get an empty scope that still cost a frame.
+    let needs_command = matches!(tool, tl::ToolKind::Bash);
+    // ONE wrapper around `run`, chosen at call time — see `run_scoped`.
+    let ((outcome, out_bytes), job_link) =
+        run_scoped(Box::pin(run), tool, parent, needs_command.then_some(command)).await;
     if let Some(mut span) = diagnostics_tool {
         span.numbers().bytes = Some(outcome.content.len() as u64);
         span.finish(!outcome.is_error);
@@ -2566,27 +2633,90 @@ pub(crate) async fn run_one_tool_in_batch(
     // after it closed so the call stays joined to its `Phase::Job` lane
     // (design §6.7). `amend_ids` re-writes `begin` with the merged ids;
     // the reducer's `or_insert` keeps the original start.
-    if let Some((job, corr)) = crate::tool::job::take_job_corr() {
+    if let Some((job, corr)) = job_link {
         tl::TimelineWriter::global().amend_ids(span_id, tl::Phase::Tool, tl::Ids::new().with_job(job, corr));
     }
     outcome
 }
 
-#[allow(clippy::too_many_arguments)]
+/// `run` under exactly the task-local scopes this call needs, and the
+/// job linkage read back out before the scope closes.
+///
+/// The scope must cover the whole call *and* the `take_job_corr` read:
+/// job tools hand their (job id, `corr`) to the tool span through a
+/// task-local stash, and a task-local is only reachable while the scope
+/// that set it is being polled. (The previous shape read the stash in
+/// the caller, *after* `job_corr_scope(..).await` had returned — at that
+/// point the local was gone, so the amend never fired. Here the read is
+/// the last statement inside the scoped future.)
+///
+/// The wrapper is chosen once, at call time, instead of nesting three
+/// unconditional `async` scopes. Each nested scope is a `TaskLocalFuture`
+/// layer, every layer is a frame that embeds the next one by value, and
+/// only one tool class ever needs each: `scope_command` is for `bash`
+/// (its pipe reader reports `out_bytes` through it), `job_corr_scope`
+/// is for `job_*`, and `diagnostics::scope` is a pass-through unless a
+/// diagnostics span is open. Whichever branch applies, the instrumented
+/// future is boxed so its size lands on the heap, not on this frame.
+async fn run_scoped(
+    run: ToolRunFuture,
+    tool: crate::agent::worker_timeline::ToolKind,
+    diagnostics_parent: u64,
+    command: Option<crate::agent::worker_timeline::ProgressHandle>,
+) -> ((ToolCallOutcome, Option<u64>), Option<crate::agent::worker_timeline::JobLink>) {
+    use crate::agent::worker_timeline::ToolKind;
+    let needs_diag = diagnostics_parent != 0;
+    let needs_job = matches!(
+        tool,
+        ToolKind::JobStart | ToolKind::JobOutput | ToolKind::JobWait | ToolKind::JobList | ToolKind::JobCancel
+    );
+    // Innermost outwards: the diagnostics parent, then the command-output
+    // scope, then the job stash scope outermost so the read below is one
+    // of its own statements.
+    let inner: ToolRunFuture = if needs_diag {
+        Box::pin(crate::diagnostics::scope(diagnostics_parent, run))
+    } else {
+        run
+    };
+    let inner: ToolRunFuture = match command {
+        Some(handle) => Box::pin(crate::agent::worker_timeline::scope_command(handle, inner)),
+        None => inner,
+    };
+    if needs_job {
+        crate::tool::job::job_corr_scope(async move {
+            let out = inner.await;
+            (out, crate::tool::job::take_job_corr())
+        })
+        .await
+    } else {
+        (inner.await, None)
+    }
+}
+
+/// The instrumented tool future, boxed so no enclosing frame carries it.
+type ToolRunFuture = std::pin::Pin<
+    Box<dyn std::future::Future<Output = (ToolCallOutcome, Option<u64>)> + Send>,
+>;
+
 async fn run_one_tool_inner(
     call: ToolCall,
-    registry: ToolRegistry,
-    session_path: PathBuf,
-    session_id: String,
-    cwd: PathBuf,
-    permission: PermissionGate,
-    hooks: HooksConfig,
-    subscribers: crate::subscriber::EventSubscribers,
+    env: std::sync::Arc<ToolCallEnv>,
     tx: mpsc::Sender<AgentEvent>,
     origin: ToolCallOrigin,
     ids: crate::agent::worker_timeline::Ids,
     tool: crate::agent::worker_timeline::ToolKind,
 ) -> (ToolCallOutcome, Option<u64>) {
+    let ToolCallEnv {
+        registry,
+        session_path,
+        session_id,
+        cwd,
+        permission,
+        hooks,
+        subscribers,
+    } = &*env;
+    let (registry, session_path, session_id, cwd, permission, hooks, subscribers) =
+        (registry, session_path, session_id, cwd, permission, hooks, subscribers);
     // A failed worker may be replayed on another model. Mark possible
     // side effects before running the tool (or its start/end hooks),
     // even when the normal transcript write later fails.

@@ -239,9 +239,18 @@ fn strip_sgr(s: &str) -> String {
     let mut chars = s.chars();
     while let Some(c) = chars.next() {
         if c == '\x1b' {
-            for c2 in chars.by_ref() {
-                if c2 == 'm' {
-                    break;
+            // A CSI sequence: `ESC [` then parameter/intermediate bytes
+            // (0x20..=0x3F) up to ONE final byte (0x40..=0x7E). The
+            // final byte is what ends it — `m` for SGR colour, `K` for
+            // the spinner's erase-line. Scanning for `m` instead ran past
+            // `\x1b[K` and ate everything up to the next `m` in plain
+            // text (the `m` of `/tmp/…` in a session path), which hid
+            // a job notice printed after the spinner.
+            if chars.next() == Some('[') {
+                for c2 in chars.by_ref() {
+                    if ('\u{40}'..='\u{7e}').contains(&c2) {
+                        break;
+                    }
                 }
             }
         } else {

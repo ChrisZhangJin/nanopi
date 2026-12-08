@@ -707,6 +707,11 @@ impl Ids {
     }
 }
 
+/// A job's `(job id, corr)` pair as the dispatch loop receives it from
+/// the `job_*` tools' stash. Named so `run_one_tool_in_batch` can hand it
+/// back without restating the tuple.
+pub type JobLink = (Id, Id);
+
 /// Identity handed over by the supervisor, if the environment carries it.
 fn adopted_identity() -> Option<(Option<Id>, Option<Id>)> {
     let read = |name: &str| {
