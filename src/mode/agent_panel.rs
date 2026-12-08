@@ -312,14 +312,7 @@ pub fn title(v: &PanelView, now: Instant) -> String {
     let secs = v.finished.unwrap_or(now).saturating_duration_since(v.started).as_secs();
     let label = v.label.as_deref().map(|l| format!(" {l}")).unwrap_or_default();
     let model = v.model.as_deref().map(|m| format!(" · {}", truncate_to_width(m, 25))).unwrap_or_default();
-    format!(
-        " {}{}{model} · {} · {} · {} · read-only ",
-        v.id,
-        label,
-        v.state.as_str(),
-        v.tab.label(),
-        format_elapsed(secs)
-    )
+    format!(" {}{}{model} · {} · {} · read-only ", v.id, label, v.state.as_str(), format_elapsed(secs))
 }
 
 /// Draw the panel into `area` (border included).
@@ -330,10 +323,12 @@ pub fn draw_panel(buf: &mut Buffer, area: Rect, v: &PanelView, now: Instant) {
         AgentState::Completed => Color::Green,
         _ => Color::DarkGray,
     };
+    // The tab name lives here, not in the title: the title is already tight at
+    // the narrowest supported width and "read-only" must stay visible.
     let hint = if v.pages_up() > 0 {
-        format!(" ↑{} page(s) · PgDn back to live · Tab view ", v.pages_up())
+        format!(" ↑{} page(s) · PgDn back to live · Tab: {} ", v.pages_up(), v.tab.label())
     } else {
-        " PgUp/PgDn scroll · Tab view · Esc (empty prompt) closes ".to_string()
+        format!(" PgUp/PgDn scroll · Tab: {} · Esc (empty prompt) closes ", v.tab.label())
     };
     let block = Block::default()
         .borders(Borders::ALL)
@@ -435,6 +430,64 @@ mod tests {
             s.push('\n');
         }
         s
+    }
+
+    /// Decision 11: the timeline is a tab of this panel, not a second view.
+    /// It reads the agent directory, so it works for a finished agent whose
+    /// archive was reopened, and switching back restores the transcript.
+    #[test]
+    fn panel_switches_between_the_activity_and_timeline_tabs() {
+        use crate::agent::worker_timeline as tl;
+        let dir = tempfile::tempdir().unwrap();
+        let body: String = (0..3)
+            .map(|i| {
+                serde_json::json!({"type":"message","id":"m","timestamp":"t","role":"assistant","content":format!("step {i}")})
+                    .to_string()
+                    + "\n"
+            })
+            .collect();
+        std::fs::write(dir.path().join("transcript.jsonl"), body).unwrap();
+
+        // A finished dispatch, written the way the hooks write it.
+        let writer = tl::TimelineWriter::for_dir(dir.path());
+        let dispatch = writer.begin_run();
+        let ids = tl::Ids::new().with_dispatch(dispatch).with_tool_call(1, 1);
+        let tool = writer.span(tl::Phase::Tool, ids, Some(tl::ToolKind::Bash));
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        tool.end(tl::Outcome::Ok, tl::Fields { out_bytes: Some(2048), ..tl::Fields::default() });
+        writer.end_run(dispatch, tl::Outcome::Ok);
+        assert!(writer.flush());
+
+        let mut v = PanelView::new(&entry(dir.path(), AgentState::Completed), None);
+        let area = Rect::new(0, 0, 100, 20);
+        assert_eq!(v.tab(), Tab::Activity);
+        let mut buf = Buffer::empty(area);
+        draw_panel(&mut buf, area, &v, Instant::now());
+        let activity = text(&buf, area);
+        assert!(activity.contains("step 2") && activity.contains("Tab: activity"), "{activity}");
+
+        assert_eq!(v.switch_tab(), Tab::Timeline);
+        let mut buf = Buffer::empty(area);
+        draw_panel(&mut buf, area, &v, Instant::now());
+        let timeline = text(&buf, area);
+        assert!(timeline.contains("where the time went"), "{timeline}");
+        assert!(timeline.contains("reconciled"), "{timeline}");
+        assert!(timeline.contains("tools"), "{timeline}");
+        assert!(timeline.contains("Tab: timeline"), "{timeline}");
+        assert!(!timeline.contains("step 2"), "the transcript is not shown here: {timeline}");
+
+        // The drill-down level lists the tool groups and the longest spans.
+        assert_eq!(v.switch_tab(), Tab::TimelineDetail);
+        let mut buf = Buffer::empty(area);
+        draw_panel(&mut buf, area, &v, Instant::now());
+        let detail = text(&buf, area);
+        assert!(detail.contains("longest spans") && detail.contains("bash #1"), "{detail}");
+
+        // ... and the cycle returns to the transcript.
+        assert_eq!(v.switch_tab(), Tab::Activity);
+        let mut buf = Buffer::empty(area);
+        draw_panel(&mut buf, area, &v, Instant::now());
+        assert!(text(&buf, area).contains("step 2"));
     }
 
     #[test]

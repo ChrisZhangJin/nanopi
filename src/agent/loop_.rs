@@ -1023,9 +1023,30 @@ impl Agent {
         let Some(pause) = pause else {
             return Ok(None);
         };
+        // Timeline: `pause` runs from the effective `pause.ack` to the resume
+        // (design §1.2, decision 14). Written here because the ack is created
+        // inside `wait_for_resume`, which this boundary owns: a poll interval
+        // is the granularity, and no span is written at all when the parent
+        // never asked for a pause.
+        let pause_span = pause
+            .requested()
+            .unwrap_or(false)
+            .then(|| {
+                crate::agent::worker_timeline::span(
+                    crate::agent::worker_timeline::Phase::Pause,
+                    crate::agent::worker_timeline::Ids::new().with_turn(timeline_turn()),
+                )
+            });
         let Some(brief) = pause.wait_for_resume(cancel).await? else {
+            if let Some(span) = pause_span {
+                // The request vanished before the ack: nothing was paused.
+                span.end(crate::agent::worker_timeline::Outcome::Cancelled, Default::default());
+            }
             return Ok(None);
         };
+        if let Some(span) = pause_span {
+            span.ok();
+        }
         let content = resume_prompt(&brief);
         session::append_entry(
             &self.session_path,
