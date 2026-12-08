@@ -48,6 +48,16 @@ pub fn build(cwd: &Path, tool_names: &[String]) -> String {
     if tool_names.iter().any(|n| n == "bash") && !tool_names.iter().any(|n| n == "grep") {
         guidelines.insert(1, "For code search use `bash rg` (ripgrep).".to_string());
     }
+    // Background jobs have one failure mode no tool description can
+    // prevent: the model polls with `sleep 60; tail -n 50 log`. Said only
+    // when the group is actually available, and next to the existing
+    // "never poll" rule for background agents (design §6.8).
+    if tool_names.iter().any(|n| n == "job_wait") {
+        guidelines.push(
+            "For long commands use job_start, then job_wait (or job_output from its cursor); never `sleep` and tail a log to poll a job."
+                .to_string(),
+        );
+    }
     let guidelines_block = guidelines
         .iter()
         .map(|g| format!("- {g}"))

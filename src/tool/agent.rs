@@ -2824,7 +2824,22 @@ fn read_attempt(path: &Path) -> Result<(crate::session::SessionHeader, Vec<crate
 const REPLAY_BLOCK_FILE: &str = "tool-dispatched";
 
 pub(crate) fn replay_read_only(tool: &str) -> bool {
-    matches!(tool, "read" | "grep" | "find" | "ls" | "memory_search" | "session_recall")
+    matches!(
+        tool,
+        // `job_output`/`job_wait`/`job_list` only read this agent's own
+        // jobs, so replaying a worker that used them changes nothing on
+        // disk. `job_start` and `job_cancel` run or kill a command and
+        // stay out of this list (design §6.6).
+        "read"
+            | "grep"
+            | "find"
+            | "ls"
+            | "memory_search"
+            | "session_recall"
+            | "job_output"
+            | "job_wait"
+            | "job_list"
+    )
 }
 
 /// Whether a worker with this allowlist may change files (an empty list

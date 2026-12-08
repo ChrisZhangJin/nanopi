@@ -910,12 +910,28 @@ mod tests {
         let prompt = compose_system_prompt(
             &cwd,
             // Memory tools and their prompt lines are a deliberate
-            // addition, as are the worker pause controls and
-            // session_recall; guard the rest.
+            // addition, as are the worker pause controls, session_recall
+            // and the managed-jobs group (`job_*`, design §6) with its
+            // one guideline line; guard the rest.
             &ToolRegistry::standard_with_control()
                 .names()
                 .into_iter()
-                .filter(|n| !matches!(n.as_str(), "memory_search" | "remember" | "forget" | "pause_agent" | "resume_agent" | "session_recall"))
+                .filter(|n| {
+                    !matches!(
+                        n.as_str(),
+                        "memory_search"
+                            | "remember"
+                            | "forget"
+                            | "pause_agent"
+                            | "resume_agent"
+                            | "session_recall"
+                            | "job_start"
+                            | "job_output"
+                            | "job_wait"
+                            | "job_cancel"
+                            | "job_list"
+                    )
+                })
                 .collect::<Vec<_>>(),
             &[],
             true,
