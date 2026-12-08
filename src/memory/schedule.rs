@@ -1,5 +1,7 @@
-//! Opt-in Linux user scheduling. The worker never loads project configuration,
-//! shell hooks, or agent tools, and resolves credentials only from its pinned profile.
+//! Linux user scheduling for nightly Dream, on by default: the first eligible
+//! interactive launch installs the 03:00 job (see [`offer`]). The worker never
+//! loads project configuration, shell hooks, or agent tools, and resolves
+//! credentials only from its pinned profile.
 
 use super::*;
 use std::process::{Command, Stdio};
@@ -221,7 +223,19 @@ fn clock(time: &str) -> Result<()> {
     Ok(())
 }
 
-fn install(store: &Store, time: &str, approved: Option<(&str, &str)>) -> Result<String> {
+fn install(store: &Store, time: &str) -> Result<String> {
+    Ok(install_inner(store, time, None)?.unwrap_or_default())
+}
+
+/// `approved` is set only by the automatic first-launch install: the
+/// connection it announced must still match, and it backs off (`Ok(None)`)
+/// if a schedule or a user choice appeared meanwhile, e.g. from a
+/// concurrent launch.
+fn install_inner(
+    store: &Store,
+    time: &str,
+    approved: Option<(&str, &str)>,
+) -> Result<Option<String>> {
     clock(time)?;
 
     let h = home(store)?;
@@ -236,6 +250,11 @@ fn install(store: &Store, time: &str, approved: Option<(&str, &str)>) -> Result<
     let _g = store
         .try_lock(".schedule.lock")
         .context("Dream schedule is busy; try again after the current run finishes")?;
+    if approved.is_some()
+        && (exists(&store.root.join("schedule-choice")) || load(store)?.is_some())
+    {
+        return Ok(None);
+    }
     // Keep existing jobs on their recorded backend. Switching blindly
     // could leave a second job behind on the old backend.
     let backend = match load(store)? {
@@ -273,13 +292,13 @@ fn install(store: &Store, time: &str, approved: Option<(&str, &str)>) -> Result<
         return Err(e.context("Dream schedule could not be activated"));
     }
     store.replace(&store.root.join("schedule-choice"), "configured\n")?;
-    Ok(format!(
+    Ok(Some(format!(
         "Dream scheduled at {time} local time via {} · {} at {} ({})",
         backend.label(),
         s.model,
         s.endpoint,
         s.profile
-    ))
+    )))
 }
 
 fn install_systemd(store: &Store, h: &Path, exe: &Path, name: &str, time: &str) -> Result<()> {
@@ -341,6 +360,15 @@ fn stop_backend(backend: Backend, name: &str, remove: bool) -> Result<()> {
 }
 
 fn change(store: &Store, remove: bool) -> Result<String> {
+    change_with(store, remove, stop_backend)
+}
+
+/// `stop` is the scheduler side; tests pass a fake.
+fn change_with(
+    store: &Store,
+    remove: bool,
+    stop: impl FnOnce(Backend, &str, bool) -> Result<()>,
+) -> Result<String> {
     let h = home(store)?;
     let _g = store
         .try_lock(".schedule.lock")
@@ -349,10 +377,13 @@ fn change(store: &Store, remove: bool) -> Result<String> {
     s.paused = Some("paused by user".into());
     save(store, &s)?;
     let name = unit_name(&h);
-    stop_backend(s.backend, &name, remove)?;
+    stop(s.backend, &name, remove)?;
     if remove {
+        // Remember the removal so the next launch does not install the
+        // default schedule again; `/dream schedule enable` undoes this.
+        store.replace(&store.root.join("schedule-choice"), "removed\n")?;
         fs::remove_file(store.root.join("schedule.json"))?;
-        Ok("Dream schedule removed; memories were kept".into())
+        Ok("Dream schedule removed; memories were kept. It will not be reinstalled automatically; use /dream schedule enable to turn it back on".into())
     } else {
         Ok("Dream schedule paused; an in-flight run may finish".into())
     }
@@ -410,8 +441,8 @@ pub(super) fn status(store: &Store) -> String {
 pub(super) fn manage(store: &Store, args: &[&str]) -> Result<String> {
     match args {
         ["status"] | [] => Ok(status(store)),
-        ["enable"] => install(store, "03:00", None),
-        ["enable", time] => install(store, time, None),
+        ["enable"] => install(store, DEFAULT_TIME),
+        ["enable", time] => install(store, time),
         ["pause"] => change(store, false),
         ["remove"] => change(store, true),
         _ => bail!("Usage: /dream schedule [status | enable [HH:MM] | pause | remove]"),
@@ -509,15 +540,38 @@ pub async fn cli(args: &[String]) -> Result<String> {
     }
 }
 
-/// Called only before a standalone interactive TUI is started.
+const DEFAULT_TIME: &str = "03:00";
+
+/// Called only before a standalone interactive TUI is started. Nightly
+/// Dream is on by default: the first eligible launch installs the daily
+/// 03:00 job without asking and prints one line. Never reads stdin.
 pub fn offer() -> Result<()> {
     if !cfg!(target_os = "linux") {
         return Ok(());
     }
     let store = Store::active()?;
+    let profile = crate::profile::current();
+    if let Some(line) = offer_in(&store, &profile, detect, |store, ep| {
+        install_inner(store, DEFAULT_TIME, Some((&ep.model, &ep.base_url)))
+    })? {
+        eprintln!("{line}");
+    }
+    Ok(())
+}
+
+/// Testable core of [`offer`]: `detect` and `install` stand in for the
+/// real scheduler. Returns the single line to show, if any.
+fn offer_in(
+    store: &Store,
+    profile: &str,
+    detect: impl FnOnce() -> Result<Backend>,
+    install: impl FnOnce(&Store, &crate::profile::Endpoint) -> Result<Option<String>>,
+) -> Result<Option<String>> {
+    // A recorded choice (`never`, `removed`, `configured`) or any existing
+    // schedule, enabled or paused, is left exactly as it is.
     let choice = store.root.join("schedule-choice");
-    if exists(&choice) || load(&store)?.is_some() {
-        return Ok(());
+    if exists(&choice) || load(store)?.is_some() {
+        return Ok(None);
     }
     let unavailable = store.root.join("schedule-unavailable");
     let backend = match detect() {
@@ -526,10 +580,9 @@ pub fn offer() -> Result<()> {
             let _g = store.try_lock(".schedule.lock")?;
             let first = !exists(&unavailable);
             store.replace(&unavailable, &format!("{e:#}\n"))?;
-            if first {
-                eprintln!("Dream scheduling unavailable: {e:#}. Manual /dream remains available.");
-            }
-            return Ok(());
+            return Ok(first.then(|| {
+                format!("Dream scheduling unavailable: {e:#}. Manual /dream remains available.")
+            }));
         }
     };
     if exists(&unavailable) {
@@ -538,27 +591,214 @@ pub fn offer() -> Result<()> {
             fs::remove_file(&unavailable)?;
         }
     }
-    let ep = connection(&home(&store)?, &crate::profile::current())
-        .context("configure a profile on disk to schedule Dream")?;
-    eprint!(
-        "Enable daily Dream at 03:00 local time using {} at {} via {}? [y]es / [n]ever / [Enter] later: ",
-        ep.model, ep.base_url, backend.label()
-    );
-    io::stderr().flush()?;
-    let mut answer = String::new();
-    io::stdin().read_line(&mut answer)?;
-    match answer.trim().to_ascii_lowercase().as_str() {
-        "y" | "yes" => eprintln!(
-            "{}",
-            install(&store, "03:00", Some((&ep.model, &ep.base_url)))?
-        ),
-        "n" | "no" | "never" => {
-            let _g = store
-                .try_lock(".schedule.lock")
-                .context("Dream schedule is busy; try again after the current run finishes")?;
-            store.replace(&choice, "never\n")?;
+    // No usable connection on disk yet: stay quiet and try again on a
+    // later launch.
+    let Ok(ep) = connection(&home(store)?, profile) else {
+        return Ok(None);
+    };
+    Ok(match install(store, &ep) {
+        Ok(Some(_)) => Some(format!(
+            "Nightly Dream scheduled daily at {DEFAULT_TIME} via {} using {}; /dream schedule pause|remove to stop.",
+            backend.label(),
+            ep.model
+        )),
+        Ok(None) => None,
+        Err(e) => Some(format!(
+            "Nightly Dream could not be scheduled: {e:#}. Manual /dream remains available."
+        )),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    /// A temporary nanopi home with a usable default profile. Nothing here
+    /// touches the environment or the real scheduler.
+    fn home_with(config: Option<&str>) -> (tempfile::TempDir, Store) {
+        let dir = tempfile::tempdir().unwrap();
+        if let Some(config) = config {
+            fs::write(dir.path().join("config.toml"), config).unwrap();
         }
-        _ => {}
+        let store = Store::at(dir.path());
+        store.init().unwrap();
+        (dir, store)
     }
-    Ok(())
+
+    fn configured() -> (tempfile::TempDir, Store) {
+        home_with(Some(
+            "model = 'mock-model'\napi_key = 'dummy-key'\nbase_url = 'http://127.0.0.1:9'\n",
+        ))
+    }
+
+    fn sched(paused: Option<&str>) -> Schedule {
+        Schedule {
+            backend: Backend::Systemd,
+            time: "04:10".into(),
+            profile: "default".into(),
+            endpoint: "http://127.0.0.1:9".into(),
+            model: "mock-model".into(),
+            protocol: "OpenAi".into(),
+            vendor: "generic".into(),
+            paused: paused.map(Into::into),
+        }
+    }
+
+    /// Fake install: records the call, writes what the real one leaves
+    /// behind (a schedule and the `configured` choice).
+    fn fake_install<'a>(
+        calls: &'a Cell<u32>,
+    ) -> impl FnOnce(&Store, &crate::profile::Endpoint) -> Result<Option<String>> + 'a {
+        move |store, ep| {
+            calls.set(calls.get() + 1);
+            assert_eq!(ep.model, "mock-model");
+            save(store, &sched(None))?;
+            store.replace(&store.root.join("schedule-choice"), "configured\n")?;
+            Ok(Some("installed".into()))
+        }
+    }
+
+    fn no_detect() -> Result<Backend> {
+        panic!("scheduler must not be probed")
+    }
+
+    #[test]
+    fn first_launch_installs_without_asking_and_announces_once() {
+        let (_d, store) = configured();
+        let calls = Cell::new(0);
+        let line = offer_in(&store, "default", || Ok(Backend::Systemd), fake_install(&calls))
+            .unwrap()
+            .unwrap();
+        assert_eq!(calls.get(), 1);
+        assert_eq!(
+            line,
+            "Nightly Dream scheduled daily at 03:00 via systemd user timer using mock-model; /dream schedule pause|remove to stop."
+        );
+        // The next launch leaves it alone and prints nothing.
+        let again = Cell::new(0);
+        assert!(offer_in(&store, "default", no_detect, fake_install(&again)).unwrap().is_none());
+        assert_eq!(again.get(), 0);
+    }
+
+    #[test]
+    fn never_choice_is_respected() {
+        let (_d, store) = configured();
+        store.replace(&store.root.join("schedule-choice"), "never\n").unwrap();
+        let calls = Cell::new(0);
+        assert!(offer_in(&store, "default", no_detect, fake_install(&calls)).unwrap().is_none());
+        assert_eq!(calls.get(), 0);
+        assert!(load(&store).unwrap().is_none());
+    }
+
+    #[test]
+    fn existing_paused_schedule_is_untouched() {
+        let (_d, store) = configured();
+        save(&store, &sched(Some("paused by user"))).unwrap();
+        let path = store.root.join("schedule.json");
+        let before = fs::read_to_string(&path).unwrap();
+        let calls = Cell::new(0);
+        assert!(offer_in(&store, "default", no_detect, fake_install(&calls)).unwrap().is_none());
+        assert_eq!(calls.get(), 0);
+        assert_eq!(fs::read_to_string(&path).unwrap(), before);
+        assert!(!exists(&store.root.join("schedule-choice")));
+    }
+
+    #[test]
+    fn removed_schedule_is_not_reinstalled() {
+        let (_d, store) = configured();
+        save(&store, &sched(None)).unwrap();
+        let stopped = Cell::new(false);
+        let msg = change_with(&store, true, |_, _, remove| {
+            assert!(remove);
+            stopped.set(true);
+            Ok(())
+        })
+        .unwrap();
+        assert!(stopped.get());
+        assert!(msg.contains("/dream schedule enable"));
+        assert!(load(&store).unwrap().is_none());
+        assert_eq!(
+            fs::read_to_string(store.root.join("schedule-choice")).unwrap(),
+            "removed\n"
+        );
+        let calls = Cell::new(0);
+        assert!(offer_in(&store, "default", no_detect, fake_install(&calls)).unwrap().is_none());
+        assert_eq!(calls.get(), 0);
+    }
+
+    #[test]
+    fn pause_does_not_record_a_choice() {
+        let (_d, store) = configured();
+        save(&store, &sched(None)).unwrap();
+        change_with(&store, false, |_, _, remove| {
+            assert!(!remove);
+            Ok(())
+        })
+        .unwrap();
+        assert!(load(&store).unwrap().unwrap().paused.is_some());
+        assert!(!exists(&store.root.join("schedule-choice")));
+    }
+
+    #[test]
+    fn unavailable_backend_warns_once_and_installs_nothing() {
+        let (_d, store) = configured();
+        let calls = Cell::new(0);
+        let unavailable = || Err(anyhow::anyhow!("no scheduler here"));
+        let first = offer_in(&store, "default", unavailable, fake_install(&calls)).unwrap();
+        assert!(first.unwrap().contains("Dream scheduling unavailable: no scheduler here"));
+        let second = offer_in(&store, "default", unavailable, fake_install(&calls)).unwrap();
+        assert!(second.is_none());
+        assert_eq!(calls.get(), 0);
+        assert!(load(&store).unwrap().is_none());
+        assert!(!exists(&store.root.join("schedule-choice")));
+        // Once a scheduler appears, the default install goes ahead.
+        assert!(offer_in(&store, "default", || Ok(Backend::Cron), fake_install(&calls))
+            .unwrap()
+            .unwrap()
+            .contains("via user crontab"));
+        assert_eq!(calls.get(), 1);
+        assert!(!exists(&store.root.join("schedule-unavailable")));
+    }
+
+    #[test]
+    fn missing_profile_is_skipped_silently_and_retried_later() {
+        let (dir, store) = home_with(None);
+        let calls = Cell::new(0);
+        assert!(offer_in(&store, "default", || Ok(Backend::Systemd), fake_install(&calls))
+            .unwrap()
+            .is_none());
+        assert_eq!(calls.get(), 0);
+        assert!(!exists(&store.root.join("schedule-choice")));
+        fs::write(
+            dir.path().join("config.toml"),
+            "model = 'mock-model'\napi_key = 'dummy-key'\nbase_url = 'http://127.0.0.1:9'\n",
+        )
+        .unwrap();
+        assert!(offer_in(&store, "default", || Ok(Backend::Systemd), fake_install(&calls))
+            .unwrap()
+            .is_some());
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn install_failure_is_one_warning_not_an_error() {
+        let (_d, store) = configured();
+        let line = offer_in(&store, "default", || Ok(Backend::Systemd), |_, _| {
+            Err(anyhow::anyhow!("timer refused"))
+        })
+        .unwrap()
+        .unwrap();
+        assert!(line.starts_with("Nightly Dream could not be scheduled: timer refused"));
+    }
+
+    #[test]
+    fn startup_path_never_reads_stdin() {
+        let src = include_str!("schedule.rs");
+        let start = src.find("pub fn offer()").unwrap();
+        let end = src.find("#[cfg(test)]").unwrap();
+        let body = &src[start..end];
+        assert!(!body.contains("stdin"), "offer() must not read stdin");
+        assert!(!body.contains("read_line"), "offer() must not prompt");
+    }
 }

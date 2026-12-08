@@ -164,9 +164,14 @@ The store is shared; what reaches a model endpoint is not.
 
 ## Scheduling (Q13, Q17, Q26)
 
-- The first interactive start (and the first start of the new version
-  for existing users) asks: enable / not now / never. Not asked again
-  after "never".
+- On by default, with no prompt: the first interactive start where a
+  scheduler is available installs the 03:00 job and prints one line
+  (backend and model). Nothing is installed when the user earlier chose
+  "never", when a schedule already exists (enabled or paused — a paused
+  schedule is never re-enabled), or after `/dream schedule remove`, which
+  records the removal; `/dream schedule enable` is the way back. Without a
+  configured profile on disk it skips quietly and retries on a later
+  launch; an install failure prints one warning and does not block startup.
 - Linux: prefer a persistent systemd user timer (requires an available user
   manager and pre-enabled lingering), otherwise use a tagged job in the
   current user's crontab if a running daemon is detected and the table is
@@ -210,7 +215,7 @@ The store is shared; what reaches a model endpoint is not.
 **Phase 1:** daily notes, `remember` / `forget` / `memory_search`, manual
 `/dream` with backfill, `/memory`, disclosure setting, read-only sub-agents.
 
-**Phase 2:** first-start scheduling prompt and the Linux user-level task,
+**Phase 2:** default-on scheduling at first start and the Linux user-level task,
 backlog and budget handling, Dream change summary.
 
 **Acceptance** (each phase), in fresh sessions:

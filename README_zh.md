@@ -779,6 +779,12 @@ path = "~/.nanopi/extensions/my-tool.wasm"
 
 完整可运行的例子在 [`examples/wasm-plugin/`](https://github.com/ChrisZhangJin/nanopi/tree/main/examples/wasm-plugin)，含编译命令。[`examples/wasm-plugin-minimal/`](https://github.com/ChrisZhangJin/nanopi/tree/main/examples/wasm-plugin-minimal) 是更小的可直接复制的骨架 —— 两个工具，分成"样板"和"你要替换的部分"两段。
 
+**夜间 Dream（Linux）：** 夜间 Dream 默认开启。第一次在有可用调度器的机器上以交互方式启动时，nanopi 会直接安装每天**本地时间 03:00** 运行的任务，不再询问，并打印一行说明（使用的调度方式和模型）。优先使用 systemd 用户 timer（需要用户 systemd 可用且已开启 lingering），否则退回到当前用户的 crontab（需要有运行中的 cron 守护进程）；两者都不用 sudo，nanopi 只改自己带标记的那一条 cron。两者都不可用时只提示一次，手动 `/dream` 照常可用，`/dream status` 会显示原因。如果磁盘上还没有配置好模型、端点和凭据的 profile，就静默跳过，下次启动再试。已有的定时任务（包括已暂停的）不会被改动。
+
+- `/dream schedule pause` 暂停，`/dream schedule remove` 删除定时任务；删除不会删记忆，而且会被记住：之后启动不会再自动装回来。
+- `/dream schedule enable [HH:MM]` 重新开启（或修改时间），使用当前 profile 在磁盘上的模型、端点和凭据。`nanopi --dream-schedule status|enable|pause|remove` 在 TUI 外也能用。
+- 连接配置变了或凭据被拒，定时任务会自动暂停，不会改用其他端点。
+
 两个**能直接用**而不只是拿来读的插件：[`examples/wasm-plugin-memory/`](https://github.com/ChrisZhangJin/nanopi/tree/main/examples/wasm-plugin-memory) 是持久化的项目记忆 —— 每条记忆是 `.nanopi/memory/` 下一个 markdown 文件，可 diff 可提交；注入模型上下文的只有那份精简索引，全文由模型按需调 `recall` 取。[`examples/wasm-plugin-report/`](https://github.com/ChrisZhangJin/nanopi/tree/main/examples/wasm-plugin-report) 跨会话记录每个工具的耗时与失败，用来回答「刚才为什么慢」—— `tool_execution_end` 带的那个 `duration_ms` 别处都不持久化。
 
 五个插件在 [`examples/README.md`](https://github.com/ChrisZhangJin/nanopi/tree/main/examples) 里有总表 —— 每个插件做什么、需要哪些 grant、目标是哪个 WIT world。

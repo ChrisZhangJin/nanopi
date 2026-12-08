@@ -1221,8 +1221,12 @@ A worked example lives in [`examples/wasm-plugin/`](https://github.com/ChrisZhan
 
 For personal memory across sessions, nanopi now has a built-in memory (`/memory`, `/dream`, the `memory_search` / `remember` / `forget` tools; design in `docs/memory-design.md`). It lives in `~/.nanopi/memory/`, and environment entries are sent to a model only when the profile sets `memory_disclosure = "full"` for that exact endpoint (`/memory disclosure full`). The plugin below remains an example of per-project memory.
 
-**Nightly Dream (Linux):** On the first eligible interactive launch, nanopi
-asks whether to enable a daily **03:00 local time** run. It prefers a systemd
+**Nightly Dream (Linux):** Nightly Dream is on by default. On the first
+interactive launch where a scheduler is available, nanopi installs a daily
+**03:00 local time** run without asking and prints one line saying so
+(backend and model). If no profile with a model, endpoint and credentials is
+configured on disk yet, it skips quietly and tries again on a later launch. An
+existing schedule, including a paused one, is never changed. It prefers a systemd
 user timer when the user manager is reachable and lingering is enabled.
 Otherwise it falls back to the current user's crontab if a cron daemon is
 running and the user's table is accessible. Neither backend uses sudo.
@@ -1235,7 +1239,9 @@ and leaves manual `/dream` available; `/dream status` shows the reason.
   selected profile's on-disk model, endpoint and credentials. Keep the binary
   at its installed path. CLI and project configuration overrides are ignored.
 - `/dream schedule pause` or `/dream schedule remove` stops future runs.
-  Removal does not delete memories. `nanopi --dream-schedule status` and the
+  Removal does not delete memories and is remembered: a removed schedule is
+  not reinstalled on later launches. `/dream schedule enable` turns it back
+  on. `nanopi --dream-schedule status` and the
   corresponding `enable`, `pause`, and `remove` actions also work outside the TUI.
 - `/dream status` shows the next run, last result, budget and backlog;
   `/dream log` shows changes and their reasons. A changed connection or rejected
