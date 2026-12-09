@@ -26,7 +26,16 @@
 use serde::Deserialize;
 use std::collections::VecDeque;
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
+
+mod session;
+use session::{Decision, SessionPolicy};
+
+pub const DEFAULT_GRANT: Duration = Duration::from_secs(10 * 60);
+pub const USAGE: &str =
+    "Usage: /sudo [status | allow <duration> | revoke | ask | auto | never | reset] \
+                        (duration: 30s, 10m, 1h; maximum 24h)";
 
 /// `[sudo] mode`. Ordered from most to least restrictive, so the
 /// global/project merge can take the minimum.
@@ -121,16 +130,48 @@ pub struct Policy {
     pub role: Role,
 }
 
-static POLICY: OnceLock<Policy> = OnceLock::new();
+static POLICY: OnceLock<Mutex<SessionPolicy>> = OnceLock::new();
 
 /// Install the process-wide policy. First call wins; later calls are
 /// ignored (startup sets it exactly once).
 pub fn set_policy(p: Policy) {
-    let _ = POLICY.set(p);
+    let _ = POLICY.set(Mutex::new(SessionPolicy::new(p)));
 }
 
 pub fn policy() -> Option<Policy> {
-    POLICY.get().copied()
+    Some(
+        POLICY
+            .get()?
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .effective(),
+    )
+}
+
+/// Drop process-local overrides at a conversation boundary.
+pub fn reset_session() {
+    if let Some(state) = POLICY.get() {
+        state.lock().unwrap_or_else(|e| e.into_inner()).reset();
+    }
+}
+
+/// A profile switch installs its policy and discards the old profile's grant.
+pub fn configure(p: Policy) {
+    if let Some(state) = POLICY.get() {
+        state.lock().unwrap_or_else(|e| e.into_inner()).configure(p);
+    } else {
+        set_policy(p);
+    }
+}
+
+/// User-only TUI command. Never exposed as a model or plugin tool.
+pub fn command(args: &str) -> Result<String, String> {
+    let cmd = session::parse_args(args)?;
+    let state = POLICY.get().ok_or("sudo policy is not installed")?;
+    state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .command(cmd, Instant::now())
 }
 
 /// Probe sudo without ever prompting: `sudo -n` fails instead of asking
@@ -187,7 +228,10 @@ const WRAPPERS: &[&str] = &[
 /// are included on purpose so `bash -c "sudo …"` is caught; the price is
 /// that `echo "sudo …"` asks too, which errs on the safe side.
 fn is_separator(c: char) -> bool {
-    matches!(c, ';' | '&' | '|' | '(' | ')' | '`' | '\n' | '{' | '}' | '"' | '\'' | '$')
+    matches!(
+        c,
+        ';' | '&' | '|' | '(' | ')' | '`' | '\n' | '{' | '}' | '"' | '\'' | '$'
+    )
 }
 
 /// Whether `cmd` runs `sudo` in command position anywhere. `grep sudo
@@ -200,11 +244,13 @@ pub fn invokes_sudo(cmd: &str) -> bool {
             if base == "sudo" {
                 return true;
             }
-            let is_assignment = word
-                .split_once('=')
-                .is_some_and(|(k, _)| !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
+            let is_assignment = word.split_once('=').is_some_and(|(k, _)| {
+                !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            });
             let is_option = word.starts_with('-');
-            let is_number = word.chars().all(|c| c.is_ascii_digit() || c == '.' || c == 's' || c == 'm');
+            let is_number = word
+                .chars()
+                .all(|c| c.is_ascii_digit() || c == '.' || c == 's' || c == 'm');
             if WRAPPERS.contains(&base) || is_assignment || is_option || is_number {
                 continue;
             }
@@ -218,18 +264,39 @@ pub fn invokes_sudo(cmd: &str) -> bool {
 /// A pending "may this sudo command run?" question for the TUI.
 pub struct SudoRequest {
     pub command: String,
-    reply: oneshot::Sender<bool>,
+    revision: u64,
+    reply: oneshot::Sender<(bool, u64)>,
 }
 
 impl SudoRequest {
     pub fn answer(self, allow: bool) {
-        let _ = self.reply.send(allow);
+        let _ = self.reply.send((allow, self.revision));
+    }
+
+    /// Grant only while this request is still current. A cancelled waiter
+    /// must never leave a grant behind. Keep the lock until the send commits.
+    pub fn answer_for(self, duration: Duration) -> Result<(), String> {
+        let state = POLICY.get().ok_or("sudo policy is not installed")?;
+        let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+        if self.reply.is_closed() || self.revision != state.revision {
+            return Err("sudo request is no longer active".into());
+        }
+        let mut next = state.clone();
+        next.grant(duration, Instant::now())?;
+        self.reply
+            .send((true, next.revision))
+            .map_err(|_| "sudo request was cancelled")?;
+        *state = next;
+        Ok(())
     }
 
     /// The tool call that asked is gone (its turn was cancelled), so
     /// nobody is waiting for an answer any more.
     pub fn is_abandoned(&self) -> bool {
         self.reply.is_closed()
+            || POLICY.get().is_some_and(|state| {
+                state.lock().unwrap_or_else(|e| e.into_inner()).revision != self.revision
+            })
     }
 }
 
@@ -240,37 +307,58 @@ pub fn take_request() -> Option<SudoRequest> {
     QUEUE.lock().unwrap_or_else(|e| e.into_inner()).pop_front()
 }
 
-async fn ask(command: &str) -> bool {
+async fn ask(command: &str, revision: u64) -> (bool, u64) {
     let (tx, rx) = oneshot::channel();
     QUEUE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .push_back(SudoRequest { command: command.to_string(), reply: tx });
-    rx.await.unwrap_or(false)
+        .push_back(SudoRequest {
+            command: command.to_string(),
+            revision,
+            reply: tx,
+        });
+    rx.await.unwrap_or((false, revision))
 }
 
 /// Decide whether `cmd` may run. `Err` carries the refusal, written for
 /// the model, which the `bash` tool returns as an in-band error.
 pub async fn check(cmd: &str) -> Result<(), String> {
-    let Some(p) = policy() else { return Ok(()) };
     if !invokes_sudo(cmd) {
         return Ok(());
     }
-    if let Some(refusal) = static_refusal(&p) {
-        return Err(refusal);
-    }
-    match (p.role, p.mode) {
-        (Role::Tui, SudoMode::Ask) => {
-            if ask(cmd).await {
-                Ok(())
-            } else {
-                Err("the user declined this sudo command. Do not retry it or work around it; \
-                     ask the user how they want to proceed."
-                    .to_string())
-            }
+    let Some(state) = POLICY.get() else {
+        return Ok(());
+    };
+    let revision = {
+        let s = state.lock().unwrap_or_else(|e| e.into_inner());
+        match s.decision(Instant::now()) {
+            Decision::Run => return Ok(()),
+            Decision::Refuse(reason) => return Err(reason),
+            Decision::Ask => s.revision,
         }
-        _ => Ok(()),
+    };
+    let (allow, approved_revision) = ask(cmd, revision).await;
+    if !allow {
+        let s = state.lock().unwrap_or_else(|e| e.into_inner());
+        if s.revision != revision {
+            return Err("sudo policy changed while this command was waiting; approval is no longer valid".into());
+        }
+        return Err(
+            "the user declined this sudo command. Do not retry it or work around it; \
+                    ask the user how they want to proceed."
+                .into(),
+        );
     }
+    let s = state.lock().unwrap_or_else(|e| e.into_inner());
+    if approved_revision != s.revision {
+        return Err(
+            "sudo policy changed while this command was waiting; approval is no longer valid"
+                .into(),
+        );
+    }
+    // A single-command approval is valid even when the next command
+    // would need to ask again. Static restrictions still take priority.
+    static_refusal(&s.effective()).map_or(Ok(()), Err)
 }
 
 /// The refusal that applies regardless of what the user would answer,
@@ -300,7 +388,9 @@ fn static_refusal(p: &Policy) -> Option<String> {
             ))
         }
         Availability::Unavailable => {
-            return Some(format!("sudo is not available to this user. {GIVE_COMMAND}"))
+            return Some(format!(
+                "sudo is not available to this user. {GIVE_COMMAND}"
+            ))
         }
         _ => {}
     }
@@ -317,7 +407,10 @@ fn static_refusal(p: &Policy) -> Option<String> {
 /// `None` when there is nothing worth saying (no policy installed —
 /// tests and snapshots — running as root, or no sudo at all).
 pub fn prompt_note() -> Option<String> {
-    prompt_note_for(&policy()?)
+    // A prompt can outlive a grant or a /sudo command. Describe the
+    // configured policy; runtime checks remain the source of truth.
+    let state = POLICY.get()?.lock().unwrap_or_else(|e| e.into_inner());
+    prompt_note_for(&state.configured)
 }
 
 fn prompt_note_for(p: &Policy) -> Option<String> {
@@ -328,8 +421,9 @@ fn prompt_note_for(p: &Policy) -> Option<String> {
         return Some(format!("Do not use sudo: {refusal}"));
     }
     let confirm = if p.mode == SudoMode::Ask {
-        " Each sudo command is shown to the user, who must approve it before it runs; if \
-         they decline, do not retry or work around it."
+        " Each sudo command needs the user's approval unless they have enabled a temporary \
+         grant or changed the mode with /sudo. The runtime checks enforce the current policy; \
+         if the user declines, do not retry or work around it."
     } else {
         ""
     };
@@ -347,7 +441,12 @@ mod tests {
     use super::*;
 
     fn pol(mode: SudoMode, availability: Availability, role: Role, agents: bool) -> Policy {
-        Policy { mode, agents, availability, role }
+        Policy {
+            mode,
+            agents,
+            availability,
+            role,
+        }
     }
 
     #[test]
@@ -395,7 +494,10 @@ mod tests {
         assert_eq!(m.mode(), SudoMode::Ask);
         assert!(!m.agents());
         // It can lower it.
-        let m = SudoConfig::merge(g(Some(SudoMode::Auto), Some(true)), g(Some(SudoMode::Never), Some(false)));
+        let m = SudoConfig::merge(
+            g(Some(SudoMode::Auto), Some(true)),
+            g(Some(SudoMode::Never), Some(false)),
+        );
         assert_eq!(m.mode(), SudoMode::Never);
         assert!(!m.agents());
         // Global alone is honoured.
@@ -452,10 +554,13 @@ mod tests {
         assert_eq!(prompt_note_for(&pol(Ask, Root, Tui, false)), None);
         assert_eq!(prompt_note_for(&pol(Ask, Unavailable, Tui, false)), None);
         let ask = prompt_note_for(&pol(Ask, Passwordless, Tui, false)).unwrap();
-        assert!(ask.contains("sudo -n") && ask.contains("approve"), "{ask}");
+        assert!(ask.contains("sudo -n") && ask.contains("approval"), "{ask}");
         assert!(ask.contains("sudo su"), "must forbid root shells: {ask}");
         let auto = prompt_note_for(&pol(Auto, Passwordless, Tui, false)).unwrap();
-        assert!(auto.contains("sudo -n") && !auto.contains("approve"), "{auto}");
+        assert!(
+            auto.contains("sudo -n") && !auto.contains("approval"),
+            "{auto}"
+        );
         let never = prompt_note_for(&pol(Never, Passwordless, Tui, false)).unwrap();
         assert!(never.starts_with("Do not use sudo"), "{never}");
     }
@@ -473,17 +578,46 @@ mod tests {
             }
         }
 
-        let asker = tokio::spawn(async { ask("sudo -n true").await });
+        set_policy(pol(
+            SudoMode::Ask,
+            Availability::Passwordless,
+            Role::Tui,
+            false,
+        ));
+
+        let asker = tokio::spawn(async { check("sudo -n true").await });
         let req = next().await;
         assert_eq!(req.command, "sudo -n true");
         assert!(!req.is_abandoned());
         req.answer(true);
-        assert!(asker.await.unwrap());
+        assert!(asker.await.unwrap().is_ok());
 
-        let asker = tokio::spawn(async { ask("sudo -n false").await });
+        let asker = tokio::spawn(async { check("sudo -n false").await });
         let req = next().await;
-        asker.abort();
-        let _ = asker.await;
+        assert_eq!(req.command, "sudo -n false");
+        req.answer_for(DEFAULT_GRANT).unwrap();
+        assert!(asker.await.unwrap().is_ok());
+        // The grant covers follow-up calls without another popup.
+        assert!(check("sudo -n id").await.is_ok());
+
+        let status = command("status").unwrap();
+        assert!(
+            status.contains("temporary approval") && status.contains("current conversation only"),
+            "{status}"
+        );
+        command("revoke").unwrap();
+        let pending = tokio::spawn(async { check("sudo -n whoami").await });
+        let req = next().await;
+        assert!(req.is_abandoned() == false);
+        command("auto").unwrap();
         assert!(req.is_abandoned());
+        drop(req); // A changed policy withdraws the old modal and closes the waiter.
+        assert!(pending.await.unwrap().is_err());
+        assert!(check("sudo -n true").await.is_ok());
+        command("reset").unwrap();
+        let reset_check = tokio::spawn(async { check("sudo -n true").await });
+        let req = next().await;
+        req.answer(false);
+        assert!(reset_check.await.unwrap().is_err());
     }
 }

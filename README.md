@@ -136,6 +136,18 @@ working `/etc/resolv.conf` but a stale `~/.nanopi/resolv.conf`. Note that
 explicit nameservers bypass any VPN's resolver, which can matter for
 split-horizon DNS.
 
+Model streams time out after **120 seconds without response data**. Heartbeats
+and partial SSE chunks reset this timer, so a response may run for much longer.
+Set `NANOPI_STREAM_IDLE_TIMEOUT_SECS=300` for a slower endpoint, or `0` to disable
+the idle timeout. This is separate from the 60-second wait for response headers.
+After a completion marker, nanopi waits at most two seconds for trailing usage
+and the stream terminator, even if a gateway continues sending heartbeats.
+
+The `bash` tool keeps a 30 KB / 2000-line preview in memory and streams overflow
+to a temporary log capped at 64 MiB; a capped or incomplete log is labeled as
+partial. The `read` tool scans files in bounded chunks, including when paging;
+a single oversized line is also capped at 50 KB.
+
 macOS Intel isn't prebuilt (GitHub runner supply is scarce); build from source with `cargo build --target x86_64-apple-darwin`.
 
 On macOS the download is unsigned, so Gatekeeper blocks it. Clear the
@@ -214,13 +226,45 @@ to start a fresh interactive session without other flags.
 | `--profile <name>` | active profile | Use a config profile for this run only (see [Profiles](#profiles)) |
 | `--foreground [id]` | — | Bring a session working in the background back to the TUI (see [Background mode](#background-mode-background-nanopi---foreground)) |
 | `--background` | — | List the sessions working in the background and exit |
+| `--diagnostics <DIR>` | disabled | Record bounded, content-free local performance diagnostics |
+| `--diagnostics-summary <DIR>` | — | Summarize diagnostic runs offline as JSON |
+
+Diagnostics are disabled unless `--diagnostics` or `NANOPI_DIAGNOSTICS_DIR` is
+set. They write only bounded numeric/category records on the local machine;
+prompts, replies, credentials, URLs, paths and tool arguments are excluded.
+See [`docs/diagnostics.md`](docs/diagnostics.md) for the event fields and
+comparison workflow.
 
 ## Session files (`/sessions`)
 
 Every session is a JSONL file in `~/.nanopi/sessions/` (or
-`$NANOPI_HOME/sessions/`). The files are append-only, since compaction adds a
-summary and never rewrites what came before. A bare `nanopi` also resumes the
+`$NANOPI_HOME/sessions/`). The files are append-only: compaction adds a brief
+record and never rewrites earlier entries. A bare `nanopi` also resumes the
 directory's last session, so the files would otherwise grow without bound.
+
+`/compact` and automatic compaction build a small local brief from older user
+requests, files, and recent activity, then keep roughly the most recent 20k
+tokens. They make no model request and incur no summarization charges. Cuts
+preserve message boundaries and tool-call/result pairs. The `session_recall`
+tool searches the complete JSONL history and can open a matching entry in pages.
+
+Assistant replies render as Markdown automatically in the TUI, including
+headings, lists, quotes, emphasis, links, tables and fenced code. Completed
+Markdown blocks appear as the response streams; fenced code appears line by
+line. Resumed replies use the same renderer, and long lines wrap to the current
+terminal width. Rendering runs entirely in Rust, without Node.js, a browser or
+an extra plugin.
+
+Resizing lays out complete visible Markdown blocks again, including table
+columns. Blocks that extend into terminal scrollback retain the terminal's
+native wrapping; resizing never makes another model request.
+
+`/preview README.md` additionally opens a local Markdown file (quote paths
+containing spaces); `/preview` shows the latest response again. Files stay local
+and are never sent to the model. UTF-8 files up to 1 MiB are supported.
+When a user plugin registers `/preview`, it takes precedence over the built-in
+preview. If the plugin is removed or multiple plugins claim the name, the local
+built-in preview remains available.
 
 At startup (TUI and `-p`), once the run's session is known, nanopi prunes them
 best-effort. A failure here never stops startup.
@@ -337,7 +381,7 @@ doesn't know to `custom`:
 
 ```json
 {
-  "generated_by": "0.17.3",
+  "generated_by": "0.17.4",
   "custom": [
     { "id": "some-new-model", "vendor": "openai", "context_window": 2000000 }
   ],
@@ -565,6 +609,15 @@ or a root shell. By default every such command is shown in the TUI and runs
 only after you press <kbd>y</kbd>; <kbd>n</kbd>, <kbd>Esc</kbd> or
 <kbd>Enter</kbd> refuse it, and the model is told not to retry.
 
+Press <kbd>t</kbd> at a sudo prompt to allow commands for 10 minutes; the
+approval expires automatically and does not renew when used. `/sudo allow 10m`
+sets another duration (up to 24 hours), and `/sudo revoke` returns to asking
+for each command. `/sudo ask`, `/sudo auto`, `/sudo never`, and `/sudo reset`
+change the mode for the current conversation; `/sudo` or `/sudo status` shows
+the active mode and remaining approval time. These controls are local to the
+interactive user, are not saved, and reset when switching conversations or
+profiles. A configured `never` remains a hard limit.
+
 ```toml
 [sudo]
 mode = "ask"     # "ask" (default) | "auto" (no confirmation) | "never"
@@ -577,6 +630,8 @@ agents = false   # let dispatched agents use sudo (they cannot ask)
 - **Password sudo** is not supported yet: the command is refused and the model
   gives you the command to run yourself.
 - **Running as root**, nothing is gated — sudo adds nothing.
+- **Session controls** apply only to the interactive TUI. They do not grant
+  sudo to child agents or change the operating system's sudoers rules.
 - A project's `.nanopi/config.toml` can only make this **stricter**, never
   looser, so a cloned repository cannot turn on unattended root.
 
@@ -830,8 +885,21 @@ A worked example lives in [`examples/wasm-plugin/`](https://github.com/ChrisZhan
 
 For personal memory across sessions, nanopi now has a built-in memory (`/memory`, `/dream`, the `memory_search` / `remember` / `forget` tools; design in `docs/memory-design.md`). It lives in `~/.nanopi/memory/`, and environment entries are sent to a model only when the profile sets `memory_disclosure = "full"` for that exact endpoint (`/memory disclosure full`). The plugin below remains an example of per-project memory.
 
-**Nightly Dream (Linux):** On the first eligible interactive launch, nanopi
-asks whether to enable a daily **03:00 local time** run. It prefers a systemd
+**Nightly Dream (Linux, experimental):** Daily Dream sends unprocessed daily
+notes to the selected model and applies its validated proposals to the memory
+library; it does not summarize raw session transcripts. Automatic scheduling
+is disabled by default. Opt in through the selected user profile's
+`config.toml`:
+
+```toml
+[experimental]
+nightly_dream = true
+```
+
+After opt-in, the first eligible interactive launch asks whether to enable a
+daily **03:00 local time** run. The schedule uses the same profile setting; if
+it is later turned off, an installed worker pauses before contacting a model.
+Manual `/dream` remains available. It prefers a systemd
 user timer when the user manager is reachable and lingering is enabled.
 Otherwise it falls back to the current user's crontab if a cron daemon is
 running and the user's table is accessible. Neither backend uses sudo.
@@ -897,7 +965,7 @@ The budget applies to **guest** code only. Epoch interruption is instrumentation
 
 **Name collisions.** A plugin may not register a tool whose name already exists. Collisions are reported and skipped, so a plugin cannot quietly replace `bash`.
 
-Commands are stricter, and the two rules genuinely differ. A **tool** collision is first-wins: the tool already registered stays and the newcomer is skipped. A **command** collision refuses *both* claimants — if two plugins each register `/deploy`, neither gets it, because silently picking a winner would mean `/deploy` runs whichever plugin happened to load first. A command whose name belongs to a built-in like `/compact` is skipped. Every case prints a warning naming the plugin(s), and never affects that plugin's other commands or any of its tools.
+Commands are stricter, and the two rules genuinely differ. A **tool** collision is first-wins: the tool already registered stays and the newcomer is skipped. A **command** collision refuses *both* claimants — if two plugins each register `/deploy`, neither gets it, because silently picking a winner would mean `/deploy` runs whichever plugin happened to load first. A command whose name belongs to a built-in like `/compact` is skipped. The built-in `/preview` is a fallback: one registered user plugin may replace it; conflicting plugins still both lose. Every case prints a warning naming the plugin(s), and never affects that plugin's other commands or any of its tools.
 
 Plugins are loaded at startup and on `/new`, `/resume`, `/fork`, `/import` — and, as of v0.12.0, on `/reload`, which re-reads `[[extensions]]` and hot-swaps the live registry.
 
@@ -911,7 +979,8 @@ Host-side plugin state survives a reload, deliberately: the plugin's host-store 
 
 | Version | Status | Size | Notes |
 |---|---|---|---|
-| **v0.17.3** | current | 2.2 MB | Bare `nanopi` resumes the last session; slimmer footer (no zero token counts, 12-column context bar, effective effort only) and compact bar; agent elapsed time beside name/id; `/agents list` grouped active/finished with short figure bios |
+| **v0.17.4** | current | 2.7 MB | `/sudo` session controls: temporary approval (press `t` for 10 minutes, `/sudo allow 10m` up to 24 h), `/sudo revoke`, per-conversation mode switching (`ask`/`auto`/`never`), and `/sudo status`; approvals are local, unsaved, and never loosen a configured `never` |
+| v0.17.3 | released | 2.2 MB | Bare `nanopi` resumes the last session; slimmer footer (no zero token counts, 12-column context bar, effective effort only) and compact bar; agent elapsed time beside name/id; `/agents list` grouped active/finished with short figure bios |
 | v0.17.2 | released | 2.3 MB | Named agents (random historical figures, never repeated); agents say why they stopped and `/agents continue` picks them up; higher sub-agent limits; Dream with a live panel and a structured summary; `/image <path>` and auto-detected inline images with the logo at startup; input history position and line-wise arrows; build tag in `--version` |
 | v0.17.1 | released | 2.2 MB | Live compaction progress with input queued until it finishes; collapsed agent reports (Ctrl+G shows all); per-agent progress bar; CJK-aware scrollback wrapping; Dream times in local time |
 | v0.17.0 | released | — | `/effort`; persistent experience library and nightly Dream; read-only agent panel and shared status checks |

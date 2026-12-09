@@ -7,7 +7,7 @@
 //! See `docs/v0.5-research.md` §1 for the wire format comparison.
 
 
-use futures_util::{StreamExt, TryStreamExt};
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use thiserror::Error;
@@ -473,6 +473,11 @@ impl OpenAiProvider {
         ctx: &Context,
         tx: mpsc::Sender<AgentEvent>,
     ) -> Result<Usage, OpenAiError> {
+        let mut diagnostics_request = crate::diagnostics::Span::new(
+            crate::diagnostics::Metric::ProviderRequest, crate::diagnostics::Label::Openai);
+        let diagnostics_result = crate::diagnostics::scope(diagnostics_request.id(), async {
+        let mut diagnostics_content = Some(diagnostics_request.child(
+            crate::diagnostics::Metric::FirstContent, crate::diagnostics::Label::Openai));
         let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
         let body_wire = build_request(ctx, &self.model);
         // v0.9.3: serialize to Value so a vendor can add
@@ -501,6 +506,10 @@ impl OpenAiProvider {
         let final_usage;
 
         'retry: loop {
+            let mut diagnostics_headers = diagnostics_request.child(crate::diagnostics::Metric::HttpHeaders,
+                crate::diagnostics::Label::Openai);
+            diagnostics_headers.numbers().attempt = Some(attempt as u64);
+
             // Reqwest's client has no built-in send timeout. If the
             // gateway accepts the TCP connection but never sends the
             // response headers, `.send()` blocks forever — the retry
@@ -509,10 +518,8 @@ impl OpenAiProvider {
             // gateway triggers a retryable "send timeout" error
             // instead of hanging the whole session.
             //
-            // 60 seconds covers realistic queued-gateway waits; longer
-            // hangs are almost always a dead connection. We don't put
-            // a timeout on the body stream itself, since streaming
-            // completions legitimately last minutes.
+            // The body uses a separate idle timeout below: legitimate
+            // long responses keep it alive with data or heartbeats.
             let send_fut = self
                 .client
                 .post(&url)
@@ -538,12 +545,15 @@ impl OpenAiProvider {
                             retry.max_attempts,
                             delay.as_secs_f64(),
                         );
-                        tokio::time::sleep(delay).await;
+                        crate::diagnostics::backoff(delay, crate::diagnostics::Label::Openai).await;
                         attempt += 1;
                         continue 'retry;
                     }
                 };
 
+            diagnostics_headers.finish(send_res.is_ok());
+            if let Ok(response) = &send_res { diagnostics_headers.numbers().status = Some(response.status().as_u16()); }
+            drop(diagnostics_headers);
             let resp = match send_res {
                 Ok(resp) if resp.status().is_success() => resp,
                 Ok(resp) => {
@@ -573,7 +583,7 @@ impl OpenAiProvider {
                         status.as_u16(),
                         crate::provider::retry::flatten_error_body(&clean, 100),
                     );
-                    tokio::time::sleep(delay).await;
+                    crate::diagnostics::backoff(delay, crate::diagnostics::Label::Openai).await;
                     attempt += 1;
                     continue 'retry;
                 }
@@ -592,13 +602,16 @@ impl OpenAiProvider {
                         delay.as_secs_f64(),
                         truncate(&msg, 100),
                     );
-                    tokio::time::sleep(delay).await;
+                    crate::diagnostics::backoff(delay, crate::diagnostics::Label::Openai).await;
                     attempt += 1;
                     continue 'retry;
                 }
             };
 
-            let byte_stream = resp.bytes_stream().map_err(|e| OpenAiError::Http(e));
+            let byte_stream = crate::provider::sse::with_idle_timeout(
+                crate::provider::sse::observed_bytes(resp.bytes_stream(), crate::diagnostics::Label::Openai, diagnostics_request.id()),
+                crate::provider::sse::stream_idle_timeout(),
+            );
             let sse = SseStream::new(byte_stream);
 
             let mut pending: std::collections::HashMap<u32, PendingToolCall> = Default::default();
@@ -606,12 +619,28 @@ impl OpenAiProvider {
             let mut started = false;
             // A `finish_reason` arrived: the model finished this reply.
             let mut finished = false;
+            let mut finish_deadline = None;
             let mut usage_local = Usage::default();
             let mut splitter = InlineThinkSplitter::new();
 
             let mut stream = Box::pin(sse);
-            while let Some(event) = stream.next().await {
-                let ev = event.map_err(|e| OpenAiError::Sse(e.to_string()))?;
+            loop {
+                let next = match finish_deadline {
+                    Some(deadline) => match tokio::time::timeout_at(deadline, stream.next()).await {
+                        Ok(next) => next,
+                        Err(_) => break,
+                    },
+                    None => stream.next().await,
+                };
+                let Some(event) = next else { break; };
+                let ev = match event {
+                    Ok(ev) => ev,
+                    // A finish_reason already completed this reply. A
+                    // gateway that never sends [DONE] cannot hold it open
+                    // forever or turn a completed reply into a failure.
+                    Err(_) if finished => break,
+                    Err(e) => return Err(OpenAiError::Sse(e.to_string())),
+                };
                 let chunk: WireChunk = serde_json::from_str(&ev.data)?;
                 if let Some(err) = chunk.error {
                     let msg = err.message().to_string();
@@ -630,7 +659,7 @@ impl OpenAiProvider {
                             delay.as_secs_f64(),
                             truncate(&msg, 100),
                         );
-                        tokio::time::sleep(delay).await;
+                        crate::diagnostics::backoff(delay, crate::diagnostics::Label::Openai).await;
                         attempt += 1;
                         continue 'retry;
                     }
@@ -647,6 +676,9 @@ impl OpenAiProvider {
                         if !t.is_empty() {
                             if self.split_inline_think {
                                 for seg in splitter.push(t) {
+                                    if matches!(&seg, Segment::Text(text) if !text.is_empty()) {
+                                        if let Some(mut first) = diagnostics_content.take() { first.finish(true); }
+                                    }
                                     let ev = match seg {
                                         Segment::Text(text) => AgentEvent::TextDelta {
                                             content_index: choice.index,
@@ -660,6 +692,7 @@ impl OpenAiProvider {
                                     let _ = tx.send(ev).await;
                                 }
                             } else {
+                                if let Some(mut first) = diagnostics_content.take() { first.finish(true); }
                                 let _ = tx
                                     .send(AgentEvent::TextDelta {
                                         content_index: choice.index,
@@ -688,6 +721,9 @@ impl OpenAiProvider {
                     // Flush completed tool calls on finish_reason.
                     if let Some(fr) = &choice.finish_reason {
                         finished = true;
+                        finish_deadline.get_or_insert_with(|| {
+                            tokio::time::Instant::now() + crate::provider::sse::FINISH_GRACE
+                        });
                         flush_pending_tool_calls(
                             &mut pending,
                             &mut emitted_call_ids,
@@ -762,7 +798,7 @@ impl OpenAiProvider {
                         retry.max_attempts,
                         delay.as_secs_f64(),
                     );
-                    tokio::time::sleep(delay).await;
+                    crate::diagnostics::backoff(delay, crate::diagnostics::Label::Openai).await;
                     attempt += 1;
                     continue 'retry;
                 }
@@ -795,6 +831,9 @@ impl OpenAiProvider {
             break 'retry;
         }
         Ok(final_usage)
+        }).await;
+        diagnostics_request.finish(diagnostics_result.is_ok());
+        diagnostics_result
     }
 }
 

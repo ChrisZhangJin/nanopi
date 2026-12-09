@@ -913,7 +913,7 @@ mod tests {
             &ToolRegistry::standard_with_control()
                 .names()
                 .into_iter()
-                .filter(|n| !matches!(n.as_str(), "memory_search" | "remember" | "forget"))
+                .filter(|n| !matches!(n.as_str(), "memory_search" | "remember" | "forget" | "session_recall"))
                 .collect::<Vec<_>>(),
             &[],
             true,

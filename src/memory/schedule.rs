@@ -82,6 +82,21 @@ fn home(store: &Store) -> Result<PathBuf> {
         .canonicalize()?)
 }
 
+const NIGHTLY_DREAM_DISABLED: &str = "Nightly Dream experimental feature disabled; set [experimental] nightly_dream = true in the schedule's user profile config.toml to opt in. Manual /dream remains available.";
+
+/// Read only the user's on-disk profile. Project config and environment model
+/// overrides must never authorize unattended model calls. Invalid config is off.
+fn nightly_dream_enabled(home: &Path, profile: &str) -> bool {
+    if crate::profile::validate_name(profile).is_err() {
+        return false;
+    }
+    let path = crate::profile::config_path_in(home, profile);
+    read_limited(&path, 256 * 1024)
+        .ok()
+        .and_then(|text| toml::from_str::<crate::config::Config>(&text).ok())
+        .is_some_and(|config| config.experimental.nightly_dream_enabled())
+}
+
 fn connection(home: &Path, profile: &str) -> Result<crate::profile::Endpoint> {
     crate::profile::validate_name(profile).map_err(anyhow::Error::msg)?;
     let path = crate::profile::config_path_in(home, profile);
@@ -226,6 +241,7 @@ fn install(store: &Store, time: &str, approved: Option<(&str, &str)>) -> Result<
 
     let h = home(store)?;
     let profile = crate::profile::current();
+    ensure!(nightly_dream_enabled(&h, &profile), NIGHTLY_DREAM_DISABLED);
     let ep = connection(&h, &profile)
         .context("configure the selected profile on disk before enabling scheduled Dream")?;
     ensure!(
@@ -378,6 +394,9 @@ pub(super) fn status(store: &Store) -> String {
         s.endpoint,
         s.profile
     );
+    if !home(store).is_ok_and(|h| nightly_dream_enabled(&h, &s.profile)) {
+        return format!("Dream schedule: experimental feature disabled · {desc}\n{NIGHTLY_DREAM_DISABLED}\nnext scheduled run: none (worker disabled)");
+    }
     if let Some(reason) = s.paused {
         return format!("Dream schedule: paused ({reason}) · {desc}\nnext scheduled run: none");
     }
@@ -452,6 +471,9 @@ async fn run(store: &Store) -> Result<String> {
         }
     };
     let mut s = load(store)?.context("Dream schedule not installed")?;
+    if !home(store).is_ok_and(|h| nightly_dream_enabled(&h, &s.profile)) {
+        return pause_after_error(store, &mut s, NIGHTLY_DREAM_DISABLED);
+    }
     if let Some(reason) = &s.paused {
         bail!("Dream schedule paused: {reason}");
     }
@@ -513,6 +535,12 @@ pub fn offer() -> Result<()> {
     if !cfg!(target_os = "linux") {
         return Ok(());
     }
+    let Some(h) = crate::paths::nanopi_home() else {
+        return Ok(());
+    };
+    if !nightly_dream_enabled(&h, &crate::profile::current()) {
+        return Ok(());
+    }
     let store = Store::active()?;
     let choice = store.root.join("schedule-choice");
     if exists(&choice) || load(&store)?.is_some() {
@@ -560,4 +588,26 @@ pub fn offer() -> Result<()> {
         _ => {}
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod experimental_tests {
+    use super::*;
+
+    #[test]
+    fn disabled_offer_does_not_create_memory_or_probe_a_scheduler() {
+        let home = crate::TempNanopiHome::new();
+        for configuration in [
+            "",
+            "[experimental]\nnightly_dream = false\n",
+            "invalid toml = [",
+        ] {
+            fs::write(home.path().join("config.toml"), configuration).unwrap();
+            offer().unwrap();
+            assert!(
+                !home.path().join("memory").exists(),
+                "disabled startup must do no scheduler setup"
+            );
+        }
+    }
 }

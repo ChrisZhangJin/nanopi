@@ -79,7 +79,7 @@ pub enum AgentEvent {
     CompactionEnd {
         /// How many messages were folded into the summary.
         replaced_count: usize,
-        /// True if the LLM actually summarized; false = placeholder fallback.
+        /// True if the LLM summarized; false for a deterministic local brief.
         used_llm: bool,
         /// Context size (in chars) before compaction.
         chars_before: usize,

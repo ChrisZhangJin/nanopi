@@ -13,7 +13,8 @@
 
 use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
-use std::hash::{Hash, Hasher};
+use std::hash::Hasher;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::SystemTime;
@@ -27,8 +28,23 @@ struct FileStamp {
 
 fn hash_bytes(bytes: &[u8]) -> u64 {
     let mut h = DefaultHasher::new();
-    bytes.hash(&mut h);
+    h.write(bytes);
     h.finish()
+}
+
+/// Incremental form of the same fingerprint used by writes. A paged read
+/// must stamp the whole file without retaining its bytes in memory.
+#[derive(Default)]
+pub(crate) struct FileFingerprint {
+    hash: DefaultHasher,
+    len: u64,
+}
+
+impl FileFingerprint {
+    pub(crate) fn update(&mut self, bytes: &[u8]) {
+        self.hash.write(bytes);
+        self.len += bytes.len() as u64;
+    }
 }
 
 fn key(path: &Path) -> PathBuf {
@@ -36,12 +52,34 @@ fn key(path: &Path) -> PathBuf {
 }
 
 fn stamp_of(path: &Path) -> std::io::Result<FileStamp> {
-    let meta = std::fs::metadata(path)?;
-    let bytes = std::fs::read(path)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let mut file = options.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    let mut fingerprint = FileFingerprint::default();
+    let mut buf = [0; 8192];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        fingerprint.update(&buf[..n]);
+    }
     Ok(FileStamp {
         mtime: meta.modified().ok(),
-        len: bytes.len() as u64,
-        hash: hash_bytes(&bytes),
+        len: fingerprint.len,
+        hash: fingerprint.hash.finish(),
     })
 }
 
@@ -79,6 +117,22 @@ impl FileStateTracker {
                 mtime,
                 len: bytes.len() as u64,
                 hash: hash_bytes(bytes),
+            },
+        );
+    }
+
+    pub(crate) fn record_fingerprint(
+        &self,
+        path: &Path,
+        metadata: &std::fs::Metadata,
+        fingerprint: FileFingerprint,
+    ) {
+        self.map.lock().unwrap().insert(
+            key(path),
+            FileStamp {
+                mtime: metadata.modified().ok(),
+                len: fingerprint.len,
+                hash: fingerprint.hash.finish(),
             },
         );
     }

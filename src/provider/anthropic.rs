@@ -395,6 +395,11 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
         ctx: &Context,
         tx: mpsc::Sender<AgentEvent>,
     ) -> Result<Usage, String> {
+        let mut diagnostics_request = crate::diagnostics::Span::new(
+            crate::diagnostics::Metric::ProviderRequest, crate::diagnostics::Label::Anthropic);
+        let diagnostics_result = crate::diagnostics::scope(diagnostics_request.id(), async {
+        let mut diagnostics_content = Some(diagnostics_request.child(
+            crate::diagnostics::Metric::FirstContent, crate::diagnostics::Label::Anthropic));
         use futures_util::StreamExt;
 
         let url = format!("{}/v1/messages", self.base_url.trim_end_matches('/'));
@@ -416,6 +421,10 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
         let final_usage;
 
         'retry: loop {
+            let mut diagnostics_headers = diagnostics_request.child(crate::diagnostics::Metric::HttpHeaders,
+                crate::diagnostics::Label::Anthropic);
+            diagnostics_headers.numbers().attempt = Some(attempt as u64);
+
             // Reqwest has no default send timeout — a gateway that
             // accepts the TCP connection but never sends response
             // headers would hang forever. Cap the header-wait at 60s;
@@ -442,12 +451,15 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
                             retry.max_attempts,
                             delay.as_secs_f64(),
                         );
-                        tokio::time::sleep(delay).await;
+                        crate::diagnostics::backoff(delay, crate::diagnostics::Label::Anthropic).await;
                         attempt += 1;
                         continue 'retry;
                     }
                 };
 
+            diagnostics_headers.finish(send_res.is_ok());
+            if let Ok(response) = &send_res { diagnostics_headers.numbers().status = Some(response.status().as_u16()); }
+            drop(diagnostics_headers);
             let resp = match send_res {
                 Ok(resp) if resp.status().is_success() => resp,
                 Ok(resp) => {
@@ -474,7 +486,7 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
                         status.as_u16(),
                         crate::provider::retry::flatten_error_body(&body_text, 100),
                     );
-                    tokio::time::sleep(delay).await;
+                    crate::diagnostics::backoff(delay, crate::diagnostics::Label::Anthropic).await;
                     attempt += 1;
                     continue 'retry;
                 }
@@ -492,13 +504,16 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
                         delay.as_secs_f64(),
                         truncate(&msg, 100),
                     );
-                    tokio::time::sleep(delay).await;
+                    crate::diagnostics::backoff(delay, crate::diagnostics::Label::Anthropic).await;
                     attempt += 1;
                     continue 'retry;
                 }
             };
 
-            let byte_stream = resp.bytes_stream();
+            let byte_stream = crate::provider::sse::with_idle_timeout(
+                crate::provider::sse::observed_bytes(resp.bytes_stream(), crate::diagnostics::Label::Anthropic, diagnostics_request.id()),
+                crate::provider::sse::stream_idle_timeout(),
+            );
             let mut sse = SseStream::new(byte_stream);
 
             // Per-block state for accumulating tool_use partial_json. Fresh per attempt.
@@ -507,11 +522,21 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
             let mut started = false;
             // `stop_reason` or `message_stop` arrived: the reply is whole.
             let mut finished = false;
+            let mut finish_deadline = None;
             let mut usage_local = Usage::default();
 
-            while let Some(ev) = sse.next().await {
+            loop {
+                let next = match finish_deadline {
+                    Some(deadline) => match tokio::time::timeout_at(deadline, sse.next()).await {
+                        Ok(next) => next,
+                        Err(_) => break,
+                    },
+                    None => sse.next().await,
+                };
+                let Some(ev) = next else { break; };
                 let ev = match ev {
                     Ok(ev) => ev,
+                    Err(_) if finished => break,
                     Err(e) => {
                         let msg = e.to_string();
                         if !started
@@ -526,7 +551,7 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
                                 delay.as_secs_f64(),
                                 truncate(&msg, 100),
                             );
-                            tokio::time::sleep(delay).await;
+                            crate::diagnostics::backoff(delay, crate::diagnostics::Label::Anthropic).await;
                             attempt += 1;
                             continue 'retry;
                         }
@@ -559,7 +584,7 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
                                         delay.as_secs_f64(),
                                         truncate(&msg, 100),
                                     );
-                                    tokio::time::sleep(delay).await;
+                                    crate::diagnostics::backoff(delay, crate::diagnostics::Label::Anthropic).await;
                                     attempt += 1;
                                     continue 'retry;
                                 }
@@ -580,7 +605,7 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
                             delay.as_secs_f64(),
                             truncate(&msg, 100),
                         );
-                        tokio::time::sleep(delay).await;
+                        crate::diagnostics::backoff(delay, crate::diagnostics::Label::Anthropic).await;
                         attempt += 1;
                         continue 'retry;
                     }
@@ -621,6 +646,9 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
                         match delta.kind.as_deref() {
                             Some("text_delta") => {
                                 if let Some(t) = delta.text {
+                                if !t.is_empty() {
+                                    if let Some(mut first) = diagnostics_content.take() { first.finish(true); }
+                                }
                                     let _ = tx
                                         .send(AgentEvent::TextDelta {
                                             content_index: chunk.index,
@@ -680,6 +708,9 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
                     if let Some(delta) = chunk.delta {
                         if let Some(sr) = delta.stop_reason {
                             finished = true;
+                            finish_deadline.get_or_insert_with(|| {
+                                tokio::time::Instant::now() + crate::provider::sse::FINISH_GRACE
+                            });
                             let finish = match sr.as_str() {
                                 "end_turn" | "stop_sequence" => FinishReason::Stop,
                                 "tool_use" => FinishReason::ToolCalls,
@@ -706,6 +737,7 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
                 "message_stop" => {
                     // Already emitted Done via message_delta.
                     finished = true;
+                    break;
                 }
                 _ => {}
             }
@@ -721,7 +753,7 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
                         retry.max_attempts,
                         delay.as_secs_f64(),
                     );
-                    tokio::time::sleep(delay).await;
+                    crate::diagnostics::backoff(delay, crate::diagnostics::Label::Anthropic).await;
                     attempt += 1;
                     continue 'retry;
                 }
@@ -731,6 +763,9 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
             break 'retry;
         }
         Ok(final_usage)
+        }).await;
+        diagnostics_request.finish(diagnostics_result.is_ok());
+        diagnostics_result
     }
 }
 

@@ -228,6 +228,10 @@ pub struct ExperimentalConfig {
     /// [`Self::orchestrator_enabled`] rather than unwrapping here, so
     /// the default lives in exactly one place.
     pub orchestrator: Option<bool>,
+    /// Experimental unattended memory consolidation. Defaults to off and is
+    /// authorized only by the selected profile, never project configuration.
+    /// Manual `/dream` remains available when this is disabled.
+    pub nightly_dream: Option<bool>,
 }
 
 impl ExperimentalConfig {
@@ -242,6 +246,10 @@ impl ExperimentalConfig {
     /// user asked for orchestrator mode" from "nobody said anything".
     pub fn orchestrator_is_explicit(&self) -> bool {
         self.orchestrator.is_some()
+    }
+
+    pub fn nightly_dream_enabled(&self) -> bool {
+        self.nightly_dream.unwrap_or(false)
     }
 }
 
@@ -682,7 +690,10 @@ pub fn load_config_from(global_path: Option<&Path>, cwd: &Path) -> Result<Config
     // default's model and endpoint win), so it only counts as a project
     // file when it is not nanopi's home config.
     if local_path.exists() && !is_home_config(&local_path) {
-        merged = merge(merged, load_one(&local_path)?);
+        let mut project = load_one(&local_path)?;
+        // Only a user's profile may authorize unattended memory processing.
+        project.experimental.nightly_dream = None;
+        merged = merge(merged, project);
     }
 
     // The validators name the active profile's file; when loading some
@@ -898,6 +909,7 @@ fn merge(a: Config, b: Config) -> Config {
         // default.
         experimental: ExperimentalConfig {
             orchestrator: b.experimental.orchestrator.or(a.experimental.orchestrator),
+            nightly_dream: b.experimental.nightly_dream.or(a.experimental.nightly_dream),
         },
         // NOT project-wins like the rest: a project may only tighten.
         sudo: crate::sudo::SudoConfig::merge(a.sudo, b.sudo),
@@ -1091,6 +1103,34 @@ mod tests {
         let on: Config = toml::from_str("[experimental]\norchestrator = true").unwrap();
         assert!(on.experimental.orchestrator_enabled());
         assert!(on.experimental.orchestrator_is_explicit());
+    }
+
+    #[test]
+    fn nightly_dream_defaults_off_and_explicit_values_merge_per_field() {
+        let empty: Config = toml::from_str("").unwrap();
+        let on: Config = toml::from_str("[experimental]\nnightly_dream = true").unwrap();
+        let off: Config = toml::from_str("[experimental]\nnightly_dream = false").unwrap();
+        assert!(!empty.experimental.nightly_dream_enabled());
+        assert!(on.experimental.nightly_dream_enabled());
+        assert!(!off.experimental.nightly_dream_enabled());
+        assert!(merge(empty.clone(), on.clone()).experimental.nightly_dream_enabled());
+        assert!(merge(off.clone(), on.clone()).experimental.nightly_dream_enabled());
+        assert!(merge(on.clone(), empty).experimental.nightly_dream_enabled());
+        assert!(!merge(on, off).experimental.nightly_dream_enabled());
+    }
+
+    #[test]
+    fn nightly_dream_profile_opt_in_survives_real_configuration_loading() {
+        let home = TempDir::new();
+        let project = TempDir::new();
+        let global = home.write("config.toml", "[experimental]\nnightly_dream = true\n");
+        assert!(load_config_from(Some(&global), project.path()).unwrap().experimental.nightly_dream_enabled());
+        std::fs::create_dir(project.path().join(".nanopi")).unwrap();
+        project.write(".nanopi/config.toml", "[experimental]\nnightly_dream = false\n");
+        assert!(load_config_from(Some(&global), project.path()).unwrap().experimental.nightly_dream_enabled());
+        home.write("config.toml", "[experimental]\nnightly_dream = false\n");
+        project.write(".nanopi/config.toml", "[experimental]\nnightly_dream = true\n");
+        assert!(!load_config_from(Some(&global), project.path()).unwrap().experimental.nightly_dream_enabled());
     }
 
     /// The global→project merge must key on key PRESENCE, not on

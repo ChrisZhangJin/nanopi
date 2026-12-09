@@ -409,7 +409,7 @@ base_url = "https://api.openai.com/v1"
 # On first interactive run nanopi writes `~/.nanopi/models.json`:
 #
 #   {
-#     "generated_by": "0.17.3",
+#     "generated_by": "0.17.4",
 #     "custom":  [],
 #     "builtin": [ { "id": "...", "vendor": "...", "context_window": 0 } ]
 #   }
@@ -458,6 +458,9 @@ base_url = "https://api.openai.com/v1"
 # scripted run always keeps its full tool set.
 # [experimental]
 # orchestrator = false
+# Automatic nightly memory consolidation is experimental and off unless
+# explicitly enabled in this user profile. Manual /dream stays available.
+# nightly_dream = true
 
 # ─── sudo ───────────────────────────────────────────────────────────
 #
@@ -466,7 +469,8 @@ base_url = "https://api.openai.com/v1"
 # may prefix the individual commands that need root with `sudo -n`:
 #
 #   mode = "ask"   (default) the TUI shows each sudo command and runs it
-#                  only after you press `y` (n / Esc / Enter refuse).
+#                  only after you press `y` (n / Esc / Enter refuse); `t`
+#                  grants a temporary 10-minute approval.
 #                  Print mode (`-p`) cannot ask, so there it refuses.
 #   mode = "auto"  sudo commands run without asking.
 #   mode = "never" sudo commands are refused.
@@ -477,6 +481,10 @@ base_url = "https://api.openai.com/v1"
 # A sudo that needs a password is refused with an explanation (the
 # model gives you the command to run yourself). A project's
 # .nanopi/config.toml can only make this STRICTER, never looser.
+# In the TUI, `/sudo allow 10m` grants process-local approval for at most
+# 24h; `/sudo revoke` restores asking. `/sudo ask|auto|never|reset` changes
+# this conversation's mode. `never` in this config cannot be overridden.
+# Grants do not persist, cross conversation/profile switches, or reach agents.
 # Spotting sudo in a shell command is heuristic: this guards against
 # accidents, it is not a sandbox — sudoers is the real boundary.
 # [sudo]

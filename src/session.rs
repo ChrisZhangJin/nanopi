@@ -124,8 +124,8 @@ pub enum SessionEntry {
         to: Option<String>,
     },
     /// Written when the agent compacts context to save tokens. Records the
-    /// generated summary and how many messages it replaced. Replay logic
-    /// (Agent::load_session) treats the summary as a user message.
+    /// structured brief and how many messages it replaced. Replay logic
+    /// (Agent::load_session) treats the brief as a user message.
     #[serde(rename = "compaction")]
     Compaction {
         timestamp: String,

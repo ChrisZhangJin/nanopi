@@ -647,6 +647,7 @@ impl Agent {
         // Live progress for the UI (`compact_progress`): from here until
         // the pass finishes, the TUI shows the bar and holds new input.
         let _pass = crate::agent::compact_progress::begin(reason, cut, self.context.estimate_chars());
+        crate::agent::compact_progress::rebuilding();
 
         // ── SessionBeforeCompact hook (v0.11.0) ──────────────────
         // Advisory only — fires before compaction runs. `subject`
@@ -898,6 +899,8 @@ impl Agent {
         cancel: Option<tokio_util::sync::CancellationToken>,
         steer_rx: Option<mpsc::Receiver<SteerMessage>>,
     ) -> Result<String, AgentError> {
+        let mut diagnostics_turn = crate::diagnostics::Span::new(crate::diagnostics::Metric::Turn, crate::diagnostics::Label::None);
+        let diagnostics_result = crate::diagnostics::scope(diagnostics_turn.id(), async {
         // v0.12: fold in any plugin context contributions, BEFORE
         // compaction. Two reasons for that order and that grain:
         //
@@ -1744,6 +1747,9 @@ impl Agent {
         // turn. Matches Pi's `getFollowUpMessages()` semantic.
         self.pending_follow_ups.extend(follow_up_queue.drain(..));
         Ok(final_text)
+        }).await;
+        diagnostics_turn.finish(diagnostics_result.is_ok());
+        diagnostics_result
     }
 
     /// Execute a list of tool calls sequentially. Runs hooks, executes the
@@ -2201,6 +2207,8 @@ pub(crate) async fn run_one_tool(
     tx: mpsc::Sender<AgentEvent>,
     origin: ToolCallOrigin,
 ) -> ToolCallOutcome {
+    let mut diagnostics_call = crate::diagnostics::Span::new(crate::diagnostics::Metric::ToolCall, crate::diagnostics::tool_label(&call.name));
+    let diagnostics_result = crate::diagnostics::scope(diagnostics_call.id(), async {
     // ToolExecutionStart hooks. `hook::PER_DELTA_EVENTS` (message_update,
     // tool_execution_update) are the two per-delta events that will never
     // be plugin-deliverable (§5.2) — this is the nearest per-tool-call
@@ -2355,10 +2363,12 @@ pub(crate) async fn run_one_tool(
     // dropped, which is what `kill_on_drop` acts on for the bash tool,
     // but anything already detached from it is out of reach here.
     let started = std::time::Instant::now();
+    let mut diagnostics_execute = diagnostics_call.child(crate::diagnostics::Metric::ToolExecute, crate::diagnostics::tool_label(&call.name));
     let (mut content, mut is_error, images) = match registry.get(&call.name) {
         Some(tool) => {
             let ctx = ToolContext { cwd: cwd.clone() };
-            let executed = match origin.deadline() {
+            let executed = crate::tool::session_recall::SESSION_PATH.scope(session_path.clone(), async {
+                match origin.deadline() {
                 None => tool.execute(effective_args.clone(), &ctx).await.map(Some),
                 Some(d) => {
                     match tokio::time::timeout(d, tool.execute(effective_args.clone(), &ctx))
@@ -2371,7 +2381,8 @@ pub(crate) async fn run_one_tool(
                         Err(_) => Ok(None),
                     }
                 }
-            };
+                }
+            }).await;
             match executed {
                 Ok(Some(o)) => (o.content, o.is_error, o.images),
                 Ok(None) => (
@@ -2391,6 +2402,8 @@ pub(crate) async fn run_one_tool(
         None => (format!("unknown tool: {}", call.name), true, Vec::new()),
     };
     let elapsed = started.elapsed();
+    diagnostics_execute.finish(!is_error);
+    drop(diagnostics_execute);
 
     // Tell the model a hook rewrote its arguments.
     //
@@ -2525,6 +2538,10 @@ pub(crate) async fn run_one_tool(
         is_error,
         images,
     }
+    }).await;
+    diagnostics_call.numbers().bytes = Some(diagnostics_result.content.len() as u64);
+    diagnostics_call.finish(!diagnostics_result.is_error);
+    diagnostics_result
 }
 
 #[cfg(test)]
@@ -4231,12 +4248,12 @@ mod tests {
                     chars_after,
                     usage,
                 } => {
-                    assert!(used_llm, "expected used_llm=true from FakeProvider");
+                    assert!(!used_llm, "compaction should truncate locally");
                     assert!(replaced_count > 0);
                     assert!(chars_before > 0);
                     assert!(chars_after > 0);
                     assert!(chars_after < chars_before, "compaction should reduce context size");
-                    assert!(usage.is_some(), "used_llm=true should carry the summarization call's usage");
+                    assert!(usage.is_none(), "local compaction has no billed usage");
                     got_end = true;
                 }
                 _ => {}

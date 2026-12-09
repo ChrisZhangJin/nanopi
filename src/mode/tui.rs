@@ -37,11 +37,10 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use crossterm::event::{
-    DisableBracketedPaste, EnableBracketedPaste, Event, EventStream, KeyCode, KeyEvent,
+    DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent,
     KeyEventKind, KeyModifiers,
 };
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
-use futures_util::StreamExt;
 use ratatui::backend::CrosstermBackend;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Direction, Layout, Rect, Size};
@@ -93,6 +92,8 @@ enum SlashCmd {
     ImageTest,
     /// `/image <path>`: display a local image file in scrollback.
     Image,
+    /// Render a local Markdown document into terminal scrollback.
+    Preview,
     /// Print session stats (tokens, cost, model, turns) to scrollback.
     SessionInfo,
     /// `/sessions [list] | /sessions clean [--older-than <N>d] [--all-but-active]`:
@@ -141,6 +142,8 @@ enum SlashCmd {
     Reload,
     /// v0.9.3: print current interaction settings + path to settings.toml.
     Settings,
+    /// Inspect or change sudo approval for this conversation.
+    Sudo,
     /// v0.9.3: print the keybindings submenu (list of ActionId + spec + toml key).
     Keybindings,
     /// v0.11.0: a command registered by a WASM plugin. Payload is the
@@ -276,6 +279,7 @@ fn slash_items() -> Vec<MenuItem<SlashCmd>> {
             SlashCmd::Image,
         ),
         MenuItem::new("/image-test", "Show the nanopi logo (checks inline images work here)", SlashCmd::ImageTest),
+        MenuItem::new("/preview", "Preview latest response or a local file: /preview [path]", SlashCmd::Preview),
         MenuItem::new("/hotkeys", "Show all keyboard shortcuts", SlashCmd::Hotkeys),
         MenuItem::new("/skills", "List all loaded skills", SlashCmd::ListSkills),
         MenuItem::new(
@@ -297,6 +301,11 @@ fn slash_items() -> Vec<MenuItem<SlashCmd>> {
             "/settings",
             "Show interaction settings + settings.toml path",
             SlashCmd::Settings,
+        ),
+        MenuItem::new(
+            "/sudo",
+            "Sudo approval: status | allow 10m | revoke | ask | auto | never | reset",
+            SlashCmd::Sudo,
         ),
         MenuItem::new(
             "/keybindings",
@@ -374,10 +383,14 @@ fn skill_menu_items(skills: &[crate::resources::Skill]) -> Vec<MenuItem<SlashCmd
 /// list is exactly the bug that once routed fourteen commands to the
 /// model when the line had a leading space.
 fn palette_items(app: &App) -> Vec<MenuItem<SlashCmd>> {
-    // Built-ins first, then skills, then plugin commands: a built-in
-    // always sorts above a plugin row, so even if the reserved-name
-    // guard ever failed the built-in stays reachable.
+    // A registered plugin replaces a fallback command; protected built-ins
+    // still sort first. Both Enter and Tab use this same vocabulary.
     let mut items = slash_items();
+    items.retain(|item| {
+        let name = item.label.trim_start_matches('/');
+        !crate::command::FALLBACK_COMMAND_NAMES.contains(&name)
+            || !app.commands_cache.iter().any(|command| command.spec.name == name)
+    });
     items.extend(skill_menu_items(&app.skills_cache));
     items.extend(command_menu_items(&app.commands_cache));
     items
@@ -1104,19 +1117,23 @@ type Term = Terminal<DockBackend>;
 
 /// The crossterm backend, plus one answer ratatui would otherwise ask
 /// the terminal for. Building an inline viewport asks where the cursor
-/// is; while the TUI's `EventStream` reads input, that query cannot be
-/// answered in time and the TUI quit with "The cursor position could not
-/// be read". When the dock is rebuilt the cursor position is known
+/// is. When the dock is rebuilt the cursor position is known
 /// exactly (it was just put there), so it is handed over instead.
 struct DockBackend {
     inner: CrosstermBackend<Stdout>,
     cursor: Option<ratatui::layout::Position>,
     inline_size: Option<Size>,
+    /// Requested height, retained when the screen temporarily clips the dock.
+    inline_height: u16,
+    history_origin: u16,
+    reflow_pending: bool,
 }
 
 impl DockBackend {
     fn new() -> Self {
-        Self { inner: CrosstermBackend::new(io::stdout()), cursor: None, inline_size: None }
+        Self { inner: CrosstermBackend::new(io::stdout()), cursor: None, inline_size: None,
+            inline_height: DOCK_HEIGHT,
+            history_origin: 0, reflow_pending: false }
     }
 
     fn at(cursor: ratatui::layout::Position) -> Self {
@@ -1192,6 +1209,7 @@ fn setup_terminal() -> Result<Term> {
         },
     )?;
     terminal.backend_mut().inline_size = Some(terminal.size()?);
+    terminal.backend_mut().history_origin = terminal.get_frame().area().y;
     Ok(terminal)
 }
 
@@ -1351,7 +1369,9 @@ struct App {
     thinking_buf: String,
     /// Markdown parser state (mostly: are we inside a ``` fenced block?).
     /// Kept across TextDelta lines within a single turn.
-    md_state: crate::render::markdown::MdState,
+    md_state: crate::render::markdown::StreamState,
+    last_assistant_response: String,
+    response_started: bool,
     /// Most recent tool result — content, is_error flag (so the
     /// expanded rows land in the matching green/red zone), and an
     /// `expanded` bool that flips true on Ctrl+O so a second press
@@ -1539,7 +1559,9 @@ impl App {
             tool_started_at: None,
             turn_started_at: None,
             status_note: None,
-            md_state: crate::render::markdown::MdState::default(),
+            md_state: crate::render::markdown::StreamState::default(),
+            last_assistant_response: String::new(),
+            response_started: false,
             last_tool_output: None,
             fork_picker: None,
             last_esc_at: None,
@@ -1763,8 +1785,11 @@ enum KeyAction {
     ShowTestImage,
     /// `/image <path>` (the raw argument; empty shows usage).
     ShowImage(String),
+    ShowMarkdown(String),
     /// v0.9.3: `/settings` — dump interaction settings + toml path.
     ShowSettings,
+    /// User-only sudo policy command; handled locally even mid-turn.
+    Sudo(String),
     /// v0.9.3: `/keybindings` — dump keybindings + toml override key.
     ShowKeybindings,
     /// `/skills`: dump the loaded skill list into scrollback.
@@ -2301,7 +2326,7 @@ fn turn_limit_notice(hit: Option<&str>, max_turns: u32) -> Option<String> {
 /// Hand a mid-stream message to the running turn.
 ///
 /// `Ok(msg)` means it reached the turn; `Err(msg)` hands the text back
-/// because there is no live turn to steer — the caller queues it as the
+/// because the queue is full or the turn has ended — the caller queues it as the
 /// next turn rather than dropping it. Both arms return the message so
 /// the caller can echo it either way.
 ///
@@ -2320,13 +2345,15 @@ async fn try_steer(
         // rather than assumed away.
         None => return Err(msg),
     };
-    // Cloned so the message survives a failed send. `SendError` does
+    // Cloned so the message survives a failed send. `TrySendError` does
     // return the payload, but unwrapping it back out of the enum is
     // more code than copying a line of user input.
-    match stx.send(SteerMessage::Steering { text: msg.clone() }).await {
+    // This runs on the TUI task, which must keep draining agent events.
+    // Waiting for space here deadlocks when the agent is blocked sending
+    // those events and cannot reach its next steer-consumption boundary.
+    match stx.try_send(SteerMessage::Steering { text: msg.clone() }) {
         Ok(()) => Ok(msg),
-        // The receiver is gone: `run_turn` returned between the
-        // keypress and now.
+        // Full or closed: preserve the message in the follow-up queue.
         Err(_) => Err(msg),
     }
 }
@@ -3151,6 +3178,8 @@ fn cancel_turn(
     reg: Option<&crate::agent_registry::AgentRegistry>,
 ) {
     let Some(ct) = cancel else { return };
+    crate::diagnostics::emit(crate::diagnostics::Metric::CancelRequested, crate::diagnostics::Label::None,
+        crate::diagnostics::Numbers { items: Some(1), ..Default::default() });
     ct.cancel();
     app.turn_was_cancelled = true;
     app.status_note = Some(match live_agents(reg) {
@@ -3292,6 +3321,7 @@ fn dispatch_slash(cmd: SlashCmd, arg: String) -> KeyAction {
         SlashCmd::Hotkeys => KeyAction::ShowHotkeys,
         SlashCmd::ImageTest => KeyAction::ShowTestImage,
         SlashCmd::Image => KeyAction::ShowImage(arg),
+        SlashCmd::Preview => KeyAction::ShowMarkdown(arg),
         SlashCmd::ListSkills => KeyAction::ShowSkills,
         SlashCmd::ListTools => KeyAction::ShowTools,
         SlashCmd::Mcp => KeyAction::ShowMcp,
@@ -3344,6 +3374,7 @@ fn dispatch_slash(cmd: SlashCmd, arg: String) -> KeyAction {
         }
         SlashCmd::Reload => KeyAction::Reload,
         SlashCmd::Settings => KeyAction::ShowSettings,
+        SlashCmd::Sudo => KeyAction::Sudo(arg),
         SlashCmd::Keybindings => KeyAction::ShowKeybindings,
         // `arg` is already the trimmed remainder after the first space,
         // computed by the caller. Reusing it rather than reimplementing
@@ -3503,7 +3534,7 @@ fn poll_sudo_request(term: &mut Term, app: &mut App) -> Result<()> {
             app.sudo_pending = None;
             app.status_note = None;
             insert_line(term, Line::from(Span::styled(
-                "  sudo request withdrawn (the turn was cancelled)",
+                "  sudo request withdrawn (turn cancelled or policy changed)",
                 Style::default().fg(Color::DarkGray),
             )))?;
         }
@@ -3526,41 +3557,63 @@ fn poll_sudo_request(term: &mut Term, app: &mut App) -> Result<()> {
         )))?;
     }
     insert_line(term, Line::from(Span::styled(
-        "  allow?  y = run it   n / Esc / Enter = refuse",
+        "  allow?  y = once   t = allow for 10m   n / Esc / Enter = refuse",
         Style::default().fg(Color::Yellow),
     )))?;
-    app.status_note = Some("sudo: allow? [y/N]".into());
+    app.status_note = Some("sudo: allow? [y/t/N]".into());
     app.sudo_pending = Some(req);
     Ok(())
 }
 
 /// Key handling while a sudo request is shown. Returns `true` when the
-/// key was consumed. Only `y` allows; refusing is the default. Ctrl-C
+/// key was consumed. `y` allows once; `t` grants 10m. Ctrl-C
 /// refuses AND falls through, so it still cancels the turn.
 fn handle_sudo_key(term: &mut Term, app: &mut App, k: KeyEvent) -> Result<bool> {
     let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
-    let Some(allow) = sudo_key_decision(k) else { return Ok(true) };
-    if let Some(req) = app.sudo_pending.take() {
-        req.answer(allow);
-    }
+    let Some(choice) = sudo_key_decision(k) else { return Ok(true) };
+    let Some(req) = app.sudo_pending.take() else { return Ok(true) };
     app.status_note = None;
-    let (text, color) = if allow {
-        ("  sudo allowed", Color::Green)
-    } else {
-        ("  sudo refused", Color::Red)
+    let (text, color) = match choice {
+        SudoChoice::Once => {
+            req.answer(true);
+            ("  sudo allowed once".to_string(), Color::Green)
+        }
+        SudoChoice::Temporary => match req.answer_for(crate::sudo::DEFAULT_GRANT) {
+            Ok(()) => (
+                "  sudo allowed for 10m; /sudo revoke ends approval early".to_string(),
+                Color::Green,
+            ),
+            Err(e) => (format!("  sudo refused: {e}"), Color::Red),
+        },
+        SudoChoice::Refuse => {
+            req.answer(false);
+            ("  sudo refused".to_string(), Color::Red)
+        }
     };
     insert_line(term, Line::from(Span::styled(text, Style::default().fg(color))))?;
     Ok(!(ctrl && k.code == KeyCode::Char('c')))
 }
 
-/// The pure part of [`handle_sudo_key`]: `Some(true)` allow,
-/// `Some(false)` refuse, `None` ignore (swallowed, nothing decided).
-fn sudo_key_decision(k: KeyEvent) -> Option<bool> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SudoChoice {
+    Once,
+    Temporary,
+    Refuse,
+}
+
+/// Ignore modified and repeated key events so they cannot grant approval.
+fn sudo_key_decision(k: KeyEvent) -> Option<SudoChoice> {
+    if k.kind != crossterm::event::KeyEventKind::Press {
+        return None;
+    }
     let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+    let plain = k.modifiers.is_empty() || k.modifiers == KeyModifiers::SHIFT;
     match k.code {
-        KeyCode::Char('c') if ctrl => Some(false),
-        KeyCode::Char('y') | KeyCode::Char('Y') if !ctrl => Some(true),
-        KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc | KeyCode::Enter => Some(false),
+        KeyCode::Char('c') if ctrl => Some(SudoChoice::Refuse),
+        KeyCode::Esc | KeyCode::Enter if plain => Some(SudoChoice::Refuse),
+        KeyCode::Char('y') | KeyCode::Char('Y') if plain => Some(SudoChoice::Once),
+        KeyCode::Char('t') | KeyCode::Char('T') if plain => Some(SudoChoice::Temporary),
+        KeyCode::Char('n') | KeyCode::Char('N') if plain => Some(SudoChoice::Refuse),
         _ => None,
     }
 }
@@ -3575,7 +3628,9 @@ async fn run_app(
     agent_slot: Arc<Mutex<Option<Agent>>>,
     exit_signals: &mut ExitSignals,
 ) -> Result<i32> {
-    let mut key_events = EventStream::new();
+    let _diagnostics_tui = crate::diagnostics::tui_start();
+    let mut diagnostics_tick = std::time::Instant::now();
+    let mut diagnostics_sample = std::time::Instant::now();
     let mut ag_rx: Option<mpsc::Receiver<AgentEvent>> = None;
     let mut steer_tx_slot: Option<mpsc::Sender<SteerMessage>> = None;
     // A queue, not a slot: two messages can land in the dead window
@@ -3613,12 +3668,31 @@ async fn run_app(
             app.term_rows = sz.height;
         }
 
+        crate::diagnostics::heartbeat();
         tokio::select! {
             // SIGTERM / SIGHUP: leave exactly as `/quit` does. Returning
             // here lands in the shutdown sequence in `run_tui_mode`; the
             // code becomes the process exit code (143 / 129).
             code = exit_signals.recv() => return Ok(code),
             _ = tick.tick() => {
+                crate::diagnostics::ui_phase(crate::diagnostics::UiPhase::Tick);
+                if crate::diagnostics::enabled() {
+                    let now = std::time::Instant::now();
+                    // The measured gap is between ticks, not the cost of this tiny block.
+                    crate::diagnostics::observe_duration(crate::diagnostics::Metric::TickGap, now.duration_since(diagnostics_tick));
+                    diagnostics_tick = now;
+                    if diagnostics_sample.elapsed() >= std::time::Duration::from_secs(1) {
+                        crate::diagnostics::emit(crate::diagnostics::Metric::Queues, crate::diagnostics::Label::None,
+                            crate::diagnostics::Numbers {
+                                event_depth: Some(ag_rx.as_ref().map_or(0, |r| r.len()) as u64),
+                                steer_depth: Some(steer_tx_slot.as_ref().map_or(0, |t| t.max_capacity() - t.capacity()) as u64),
+                                follow_up_depth: Some(follow_up_slot.len() as u64), ..Default::default()
+                            });
+                        diagnostics_sample = now;
+                    }
+                }
+                let resized = term.backend().inline_size != Some(term.size()?);
+                sync_inline_size(term)?;
                 // Pick up a completed summarize task. The tick is
                 // 120ms, which matches PI's UX for "quick actions"
                 // completing without needing a fancy select! arm.
@@ -3833,7 +3907,8 @@ async fn run_app(
                 // Redraw when there's a live counter to update, the strip
                 // has agents to show, or the strip just emptied out (so
                 // it disappears instead of leaving a stale last frame).
-                if app.turn_started_at.is_some()
+                if resized
+                    || app.turn_started_at.is_some()
                     || app.tool_started_at.is_some()
                     || app.status_note.is_some()
                     || app.goal.is_some()
@@ -3849,9 +3924,11 @@ async fn run_app(
                     redraw(term, app)?;
                 }
             }
-            key = key_events.next() => {
-                match key {
-                    Some(Ok(Event::Key(k))) if k.kind == KeyEventKind::Press => {
+            key = next_terminal_event() => {
+                crate::diagnostics::ui_phase(crate::diagnostics::UiPhase::Keyboard);
+                sync_inline_size(term)?;
+                match key? {
+                    Event::Key(k) if k.kind == KeyEventKind::Press => {
                         let consumed = app.sudo_pending.is_some() && handle_sudo_key(term, app, k)?;
                         if !consumed {
                             let action = interpret_key(app, k);
@@ -3866,17 +3943,17 @@ async fn run_app(
                                           &mut cancel, &mut turn_task).await?;
                         }
                     }
-                    Some(Ok(Event::Paste(s))) => {
+                    Event::Paste(s) => {
                         app.input.insert_str(&s);
                         sync_palette(app);
                     }
-                    Some(Ok(_)) => {}
-                    Some(Err(_)) => {}
-                    None => return Ok(0),
+                    _ => {}
                 }
                 redraw(term, app)?;
             }
             maybe_ev = recv_optional(&mut ag_rx) => {
+                crate::diagnostics::ui_phase(crate::diagnostics::UiPhase::AgentEvent);
+                sync_inline_size(term)?;
                 match maybe_ev {
                     Some(ev) => {
                         on_agent_event(term, app, ev)?;
@@ -3887,6 +3964,8 @@ async fn run_app(
                         // (tool that didn't get to emit its result marker,
                         // e.g. turn was cancelled).
                         flush_stream_buf(term, app)?;
+                        app.response_started = false;
+                        app.md_state = crate::render::markdown::StreamState::default();
                         flush_thinking_buf(term, app)?;
                         // Every call still in flight is orphaned, not
                         // just the newest one — a cancelled parallel
@@ -4082,6 +4161,18 @@ async fn handle_action(
             dim_line(term, "  (compaction is running — try again when it finishes)")?;
         }
         KeyAction::Nothing => {}
+        KeyAction::Sudo(arg) => {
+            let (text, color) = match crate::sudo::command(&arg) {
+                Ok(text) => (text, Color::Green),
+                Err(e) => (format!("sudo: {e}"), Color::Yellow),
+            };
+            for line in text.lines() {
+                insert_line(
+                    term,
+                    Line::from(Span::styled(line.to_string(), Style::default().fg(color))),
+                )?;
+            }
+        }
         KeyAction::Exit => {
             close_agent_panel(term, app)?;
             app.should_exit = true;
@@ -4494,6 +4585,8 @@ async fn handle_action(
             seed_default_effort(&mut new_agent, app.settings_file.thinking_level);
             swap_agent_with_reason(agent_slot, new_agent, "new").await;
             app.session_id = new_header.id.clone();
+            app.last_assistant_response.clear();
+            app.response_started = false;
             app.usage = crate::event::Usage::default();
             app.context_chars = 0;
             app.turn_count = 0;
@@ -5521,6 +5614,32 @@ async fn handle_action(
         }
         KeyAction::ShowTestImage => show_test_image(term, app)?,
         KeyAction::ShowImage(arg) => show_image_file(term, app, &arg)?,
+        KeyAction::ShowMarkdown(arg) => {
+            let (label, rendered) = match image_path(&arg, &app.cwd) {
+                Some(path) => (path.display().to_string(), super::markdown_preview::load_source(&path)),
+                None if !app.last_assistant_response.trim().is_empty() => (
+                    "latest response".into(),
+                    Ok(app.last_assistant_response.clone()),
+                ),
+                None => return dim_line(term, "No assistant response yet. Use /preview <path.md> for a local file."),
+            };
+            match rendered {
+                Ok(text) => {
+                    dim_line(term, &format!("[Markdown preview: {label}]"))?;
+                    let mut markdown = crate::render::markdown::StreamState::default();
+                    for line in text.lines() {
+                        for block in markdown.push_line_blocks(line) {
+                            insert_markdown_block(term, block)?;
+                        }
+                    }
+                    for block in markdown.finish_blocks() {
+                        insert_markdown_block(term, block)?;
+                    }
+                    insert_line(term, Line::from(""))?;
+                }
+                Err(e) => goal_line(term, &format!("preview: {e}"), Color::Yellow)?,
+            }
+        }
         KeyAction::ShowMcp => {
             // From the manager only: no agent lock (a turn may hold it)
             // and no request to any server.
@@ -5945,6 +6064,9 @@ async fn handle_action(
                 return Ok(());
             }
             render_prompt_echo(term, app, &msg)?;
+            app.last_assistant_response.clear();
+            app.response_started = true;
+            app.md_state = crate::render::markdown::StreamState::default();
             app.turn_tool_calls = 0;
             let (tx, rx) = mpsc::channel::<AgentEvent>(64);
             let (steer_tx_inner, steer_rx) = mpsc::channel::<SteerMessage>(32);
@@ -6195,7 +6317,7 @@ fn send_agent_reports_to_turn_with_registry(
 }
 
 /// Route a mid-stream message into the running turn, or queue it as the
-/// next turn if the turn ended first.
+/// next turn if its queue is full or the turn ended first.
 ///
 /// Extracted so the plugin-command path can reach it: `handle_action`
 /// is `async`, so recursing into it would need boxing, and routing a
@@ -6214,11 +6336,20 @@ async fn steer_or_queue(
     follow_up: &mut std::collections::VecDeque<String>,
     msg: String,
 ) -> Result<()> {
-    match try_steer(steer_tx, msg).await {
+    // Once an older message is queued, keep later messages behind it even
+    // if the agent has since freed space in the steer channel.
+    let delivered = if follow_up.is_empty() {
+        try_steer(steer_tx, msg).await
+    } else {
+        Err(msg)
+    };
+    match delivered {
         // Marked so it reads differently from a normal turn.
         Ok(landed) => render_user_echo(term, &format!("[steer] {landed}"))?,
         Err(missed) => {
-            // Nothing left to steer. Queue it as the next turn rather
+            crate::diagnostics::emit(crate::diagnostics::Metric::SteerQueued, crate::diagnostics::Label::None,
+                crate::diagnostics::Numbers { items: Some(1), follow_up_depth: Some(follow_up.len() as u64 + 1), ..Default::default() });
+            // Keep it for the next turn rather
             // than throwing away something the user typed — the
             // turn-completion handler starts it. Echoed as queued, not
             // as a steer, so the distinction is visible.
@@ -6258,6 +6389,7 @@ async fn swap_agent_with_reason(
     if let Some(outgoing) = g.as_ref() {
         outgoing.fire_session_shutdown(reason).await;
     }
+    crate::sudo::reset_session();
     g.replace(incoming_agent);
     if let Some(incoming) = g.as_ref() {
         incoming.fire_session_start(reason).await;
@@ -6360,6 +6492,8 @@ async fn execute_fork(
     swap_agent_with_reason(agent_slot, new_agent, "fork").await;
 
     app.session_id = new_session_id.to_string();
+    app.last_assistant_response.clear();
+    app.response_started = false;
     refresh_status(app, agent_slot).await;
     app.input.clear();
     if let Some(text) = fork.prefill.as_ref().filter(|s| !s.is_empty()) {
@@ -7776,6 +7910,20 @@ async fn handle_profile_use(
     if let Err(e) = crate::profile::switch(name) {
         return warn(term, format!("profile: {e}"));
     }
+    // Grants belong to the outgoing profile. Install the selected
+    // profile's configured ceiling and clear process-local overrides.
+    let mode = cfg.sudo.mode();
+    let agents = cfg.sudo.agents();
+    let availability = tokio::task::spawn_blocking(move || {
+        crate::sudo::detect(mode, crate::sudo::Role::Tui, agents)
+    })
+    .await?;
+    crate::sudo::configure(crate::sudo::Policy {
+        mode,
+        agents,
+        availability,
+        role: crate::sudo::Role::Tui,
+    });
 
     app.api_kind = crate::provider::ApiKind::from_config_opt(ep.api_kind.as_deref());
     app.cfg_provider = ep.provider.clone();
@@ -8025,15 +8173,22 @@ async fn handle_reload(
 fn on_agent_event(term: &mut Term, app: &mut App, ev: AgentEvent) -> Result<()> {
     match ev {
         AgentEvent::TextDelta { text, .. } => {
-            // Real assistant text → flush any pending thinking, then
-            // accumulate + emit full lines through the markdown parser.
+            // The default reply path uses the full Markdown block parser.
+            // Preserve block structure across deltas so tables and nested
+            // styles render during the response without a preview command.
             flush_thinking_buf(term, app)?;
+            if !app.response_started {
+                app.last_assistant_response.clear();
+                app.response_started = true;
+            }
+            app.last_assistant_response.push_str(&text);
             app.stream_buf.push_str(&text);
             while let Some(nl) = app.stream_buf.find('\n') {
                 let line: String = app.stream_buf.drain(..=nl).collect();
                 let trimmed = line.trim_end_matches('\n');
-                let spans = crate::render::markdown::render_line(trimmed, &mut app.md_state);
-                insert_line(term, Line::from(spans))?;
+                for block in app.md_state.push_line_blocks(trimmed) {
+                    insert_markdown_block(term, block)?;
+                }
             }
         }
         AgentEvent::ThinkingDelta { text, .. } => {
@@ -8147,7 +8302,7 @@ fn on_agent_event(term: &mut Term, app: &mut App, ev: AgentEvent) -> Result<()> 
             chars_after,
             usage,
         } => {
-            let via = if used_llm { "summary" } else { "truncation" };
+            let via = if used_llm { "model summary" } else { "local brief" };
             // Calculate before/after in tokens (chars / 4) and savings percentage
             let tokens_before = chars_before / 4;
             let tokens_after = chars_after / 4;
@@ -8219,24 +8374,26 @@ fn on_agent_event(term: &mut Term, app: &mut App, ev: AgentEvent) -> Result<()> 
                 expanded: false,
             });
         }
-        AgentEvent::Done { .. } | AgentEvent::Start { .. } => {}
+        AgentEvent::Done { .. } => {
+            flush_stream_buf(term, app)?;
+            flush_thinking_buf(term, app)?;
+        }
+        AgentEvent::Start { .. } => {}
     }
     Ok(())
 }
 
-/// If any partial (no trailing newline) assistant text sits in the
-/// stream buffer, insert it as a line and clear.
+/// Render the final partial line and any unfinished Markdown block. Used
+/// at response/tool boundaries as well as errors and cancellation.
 fn flush_stream_buf(term: &mut Term, app: &mut App) -> Result<()> {
     if !app.stream_buf.is_empty() {
         let text = std::mem::take(&mut app.stream_buf);
-        let spans = crate::render::markdown::render_line(&text, &mut app.md_state);
-        // Own the strings so lifetime isn't tied to `text` which drops
-        // at end of scope.
-        let owned: Vec<Span<'static>> = spans
-            .into_iter()
-            .map(|s| Span::styled(s.content.into_owned(), s.style))
-            .collect();
-        insert_line(term, Line::from(owned))?;
+        for block in app.md_state.push_line_blocks(&text) {
+            insert_markdown_block(term, block)?;
+        }
+    }
+    for block in app.md_state.finish_blocks() {
+        insert_markdown_block(term, block)?;
     }
     Ok(())
 }
@@ -8273,33 +8430,20 @@ fn tool_call_bar_text(name: &str, args: &serde_json::Value) -> (String, String) 
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string())
                 .unwrap_or_else(String::new);
-            (" $ ".to_string(), truncate_bar_body(&cmd))
+            (" $ ".to_string(), cmd)
         }
         "read" | "write" | "edit" | "ls" => {
             let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
-            (format!(" {} ", name_lc), truncate_bar_body(path))
+            (format!(" {} ", name_lc), path.to_string())
         }
         "grep" | "find" => {
             let pat = args.get("pattern").and_then(|v| v.as_str()).unwrap_or("");
-            (
-                format!(" {} ", name_lc),
-                truncate_bar_body(&format!("'{pat}'")),
-            )
+            (format!(" {} ", name_lc), format!("'{pat}'"))
         }
         _ => {
             let s = args.to_string();
-            (format!(" {} ", name_lc), truncate_bar_body(&s))
+            (format!(" {} ", name_lc), s)
         }
-    }
-}
-
-fn truncate_bar_body(s: &str) -> String {
-    const MAX: usize = 120;
-    if s.chars().count() <= MAX {
-        s.to_string()
-    } else {
-        let taken: String = s.chars().take(MAX).collect();
-        format!("{taken}…")
     }
 }
 
@@ -8656,7 +8800,9 @@ const DEFAULT_MAX_REPLAY_ENTRIES: usize = 40;
 
 fn replay_history(term: &mut Term, app: &mut App, entries: &[session::SessionEntry]) -> Result<()> {
     // Ensure any live-streaming state is fresh (fenced-block toggle etc).
-    app.md_state = crate::render::markdown::MdState::default();
+    app.md_state = crate::render::markdown::StreamState::default();
+    app.last_assistant_response.clear();
+    app.response_started = false;
     app.stream_buf.clear();
     app.thinking_buf.clear();
     app.pending_tool_calls.clear();
@@ -8691,6 +8837,7 @@ fn replay_history(term: &mut Term, app: &mut App, entries: &[session::SessionEnt
             session::SessionEntry::Message { role, content, .. } => match role.as_str() {
                 "user" => render_prompt_echo(term, app, content)?,
                 "assistant" => {
+                    app.response_started = false;
                     // Feed a single big TextDelta so on_agent_event
                     // splits on newlines + renders through markdown
                     // exactly like the live streaming path.
@@ -8706,6 +8853,7 @@ fn replay_history(term: &mut Term, app: &mut App, entries: &[session::SessionEnt
                             text,
                         },
                     )?;
+                    flush_stream_buf(term, app)?;
                     // Blank spacer between assistant reply and next turn.
                     insert_line(term, Line::from(""))?;
                 }
@@ -8873,19 +9021,75 @@ fn dock_extra(app: &App, area: Rect) -> u16 {
         .min(area.height.saturating_sub(DOCK_HEIGHT))
 }
 
-/// On resize, anchor the inline viewport from its previous top, clamped
-/// so the dock still fits. Ratatui 0.29 otherwise queries the cursor in
-/// `resize`, which races with the active EventStream.
+/// Keep terminal input on the drawing task. EventStream's background poller
+/// can still own crossterm's reader after Drop, starving a cursor-position
+/// query during resize. Polling without blocking makes the select future
+/// cancellation-safe and leaves no reader running while the dock is rebuilt.
+async fn next_terminal_event() -> io::Result<Event> {
+    loop {
+        if crossterm::event::poll(std::time::Duration::ZERO)? {
+            return crossterm::event::read();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(16)).await;
+    }
+}
+
+/// Native reflow moves the dock, so its previous screen coordinates are no
+/// longer safe. Query the cursor parked at its top before any clear or draw.
 fn sync_inline_size(term: &mut Term) -> Result<Size> {
     let screen = term.size()?;
-    if term.backend_mut().inline_size != Some(screen) {
-        let old = term.get_frame().area();
-        let top = old.y.min(screen.height.saturating_sub(old.height));
-        term.set_cursor_position((0, top))?;
-        term.backend_mut().cursor = Some((0, top).into());
-        term.resize(Rect::from((ratatui::layout::Position::ORIGIN, screen)))?;
-        term.backend_mut().inline_size = Some(screen);
+    if crate::mode::agent_panel::is_held()
+        || term.backend_mut().inline_size == Some(screen)
+        || screen.width == 0 || screen.height == 0
+    {
+        return Ok(screen);
     }
+    let dock = term.get_frame().area();
+    let origin = term.backend_mut().history_origin;
+    let height = term.backend_mut().inline_height;
+    let old_width = dock.width as usize;
+    let width_changed = old_width != screen.width as usize;
+    let tmux_reflow = width_changed && std::env::var_os("TMUX").is_some();
+    // Reflow also moves the start of the managed suffix. Recompute it from
+    // whole records that fit before the resize; retaining its old screen row
+    // would prevent visible tables from being laid out again.
+    let mut managed_rows = 0usize;
+    let mut old_rows = 0usize;
+    for rec in crate::mode::agent_panel::recent(2000).iter().rev() {
+        let lines = rec.lines(rec.layout_width);
+        let before: usize = lines.iter().map(|line| native_row_count(line, old_width, false)).sum();
+        if old_rows + before > usize::from(dock.y.saturating_sub(origin)) { break; }
+        old_rows += before;
+        managed_rows += lines.iter().map(|line| native_row_count(line, screen.width as usize, tmux_reflow)).sum::<usize>();
+    }
+    let position = crossterm::cursor::position();
+    let recovered = position.is_err();
+    let y = match position {
+        Ok((_, y)) => y.min(screen.height - 1),
+        Err(_) => {
+            // An unresponsive terminal must not make us clear at a stale
+            // location. Move everything into scrollback before a fresh dock.
+            io::stdout().write_all("\r\n".repeat(usize::from(screen.height)).as_bytes())?;
+            io::stdout().flush()?;
+            screen.height - 1
+        }
+    };
+    term.set_cursor_position((0, y))?;
+    *term = Terminal::with_options(
+        DockBackend::at((0, y).into()),
+        TerminalOptions { viewport: Viewport::Inline(height.min(screen.height)) },
+    )?;
+    let top = term.get_frame().area().y;
+    // When a shorter screen clips the parked cursor, CPR identifies the
+    // clamped cursor, not the old transcript boundary. Likewise an empty
+    // managed region must stay empty across native reflow. Do not replay
+    // records that may already have moved into terminal scrollback.
+    let boundary_known = !recovered && dock.y < screen.height && origin < dock.y;
+    let backend = term.backend_mut();
+    backend.inline_size = Some(screen);
+    backend.inline_height = height;
+    backend.history_origin = if boundary_known { top.saturating_sub(managed_rows.min(u16::MAX as usize) as u16) } else { top };
+    backend.reflow_pending = boundary_known && width_changed;
     Ok(screen)
 }
 
@@ -8894,6 +9098,8 @@ fn sync_inline_size(term: &mut Term) -> Result<Size> {
 /// one is anchored to the old one's position. Growing pushes the
 /// scrollback up; shrinking keeps a bottom-pinned dock at the bottom.
 fn set_dock_height(term: &mut Term, app: &mut App, height: u16) -> Result<()> {
+    let origin = term.backend_mut().history_origin;
+    let reflow_pending = term.backend_mut().reflow_pending;
     let old = term.get_frame().area();
     let screen = term.size()?;
     let old_bottom = old.y.saturating_add(old.height);
@@ -8903,9 +9109,12 @@ fn set_dock_height(term: &mut Term, app: &mut App, height: u16) -> Result<()> {
     term.set_cursor_position((0, top))?;
     *term = Terminal::with_options(
         DockBackend::at(ratatui::layout::Position { x: 0, y: top }),
-        TerminalOptions { viewport: Viewport::Inline(height) },
+        TerminalOptions { viewport: Viewport::Inline(height.min(screen.height)) },
     )?;
     term.backend_mut().inline_size = Some(screen);
+    term.backend_mut().inline_height = height;
+    term.backend_mut().history_origin = origin;
+    term.backend_mut().reflow_pending = reflow_pending;
     app.dock_h = height;
     Ok(())
 }
@@ -8913,6 +9122,9 @@ fn set_dock_height(term: &mut Term, app: &mut App, height: u16) -> Result<()> {
 /// Draw the screen: the inline dock normally, the full-screen split while
 /// the agent panel is open. Every redraw goes through here.
 fn redraw(term: &mut Term, app: &mut App) -> Result<()> {
+    crate::diagnostics::ui_phase(crate::diagnostics::UiPhase::Render);
+    let mut diagnostics_redraw = crate::diagnostics::Span::new(crate::diagnostics::Metric::Redraw, crate::diagnostics::Label::None);
+    let diagnostics_result = (|| -> Result<()> {
     if let Some(mut p) = app.agent_panel.take() {
         let r = {
             let AgentPanel { term: full, view, .. } = &mut p;
@@ -8925,7 +9137,7 @@ fn redraw(term: &mut Term, app: &mut App) -> Result<()> {
         app.agent_panel = Some(p);
         return r.map_err(Into::into);
     }
-    sync_inline_size(term)?;
+    reflow_if_resized(term)?;
     let want = wanted_dock_height(app);
     if want != app.dock_h {
         set_dock_height(term, app, want)?;
@@ -8934,7 +9146,12 @@ fn redraw(term: &mut Term, app: &mut App) -> Result<()> {
         let area = f.area();
         draw_dock(f.buffer_mut(), area, app);
     })?;
+    let top = term.get_frame().area().y;
+    term.set_cursor_position((0, top))?;
     Ok(())
+    })();
+    diagnostics_redraw.finish(diagnostics_result.is_ok());
+    diagnostics_result
 }
 
 /// Left: the recent conversation above the usual dock. Right: the panel.
@@ -9008,10 +9225,8 @@ fn close_agent_panel(term: &mut Term, app: &mut App) -> Result<()> {
     // screen; synchronize it before inserting any rows into scrollback.
     sync_inline_size(term)?;
     for rec in held {
-        let spans: Vec<Span> = rec.spans.into_iter().map(|(t, st)| Span::styled(t, st)).collect();
-        match rec.bg {
-            Some(bg) => insert_line_bg_raw(term, Line::from(spans), Some(bg))?,
-            None => insert_line_raw(term, Line::from(spans))?,
+        for line in rec.lines(term.size()?.width as usize) {
+            insert_line_bg_raw(term, line, rec.bg)?;
         }
     }
     term.clear()?;
@@ -9024,10 +9239,26 @@ fn close_agent_panel(term: &mut Term, app: &mut App) -> Result<()> {
 /// truncated at the right edge (matches PI's wrapping — see
 /// SCR-20260808-sihi.png).
 fn insert_line(term: &mut Term, line: Line<'_>) -> Result<()> {
+    reflow_if_resized(term)?;
     if crate::mode::agent_panel::record(&line, None) {
         return Ok(());
     }
     insert_line_raw(term, line)
+}
+
+fn insert_markdown_block(term: &mut Term, block: crate::render::markdown::Block) -> Result<()> {
+    use crate::render::markdown::Block;
+    match block {
+        Block::Line(line) => insert_line(term, line),
+        Block::Markdown(text) => {
+            reflow_if_resized(term)?;
+            let lines = crate::render::markdown::render_document_width(&text, term.size()?.width as usize);
+            if !crate::mode::agent_panel::record_markdown(text, term.size()?.width as usize) {
+                for line in lines { insert_line_raw(term, line)?; }
+            }
+            Ok(())
+        }
+    }
 }
 
 /// [`insert_line`] without recording: writes straight to scrollback.
@@ -9035,54 +9266,15 @@ fn insert_line_raw(term: &mut Term, line: Line<'_>) -> Result<()> {
     insert_line_bg_raw(term, line, None)
 }
 
-/// Wrap styled graphemes by display columns, preserving indentation and
-/// breaking at a space when possible. Long unbroken text (including CJK)
-/// wraps without dropping characters.
-fn wrap_scrollback<'a>(
-    line: &'a Line<'a>,
-    width: usize,
-    base: Style,
-) -> Vec<Vec<(ratatui::text::StyledGrapheme<'a>, usize)>> {
-    use unicode_width::UnicodeWidthStr;
-    let mut rows = Vec::new();
-    let mut row = Vec::<(ratatui::text::StyledGrapheme<'a>, usize)>::new();
-    let mut used = 0;
-    for glyph in line.styled_graphemes(base) {
-        let columns = glyph.symbol.width();
-        if columns == 0 || glyph.symbol.chars().any(char::is_control) {
-            continue;
-        }
-        if !row.is_empty() && used + columns > width {
-            if glyph.symbol == " " && row.iter().any(|(g, _)| g.symbol != " ") {
-                rows.push(std::mem::take(&mut row));
-                used = 0;
-                continue;
-            }
-            let split = row.iter().rposition(|(g, _)| g.symbol == " ");
-            if let Some(i) = split.filter(|&i| row[..i].iter().any(|(g, _)| g.symbol != " ")) {
-                let tail = row.split_off(i + 1);
-                row.pop();
-                rows.push(std::mem::replace(&mut row, tail));
-                used = row.iter().map(|(_, w)| w).sum();
-            }
-            if !row.is_empty() && used + columns > width {
-                rows.push(std::mem::take(&mut row));
-                used = 0;
-            }
-        }
-        row.push((glyph, columns));
-        used += columns;
-    }
-    if !row.is_empty() || rows.is_empty() {
-        rows.push(row);
-    }
-    rows
+fn wrap_scrollback(line: &Line<'_>, width: usize, base: Style) -> Vec<Vec<(Span<'static>, usize)>> {
+    crate::render::layout::wrap_line(line, width, base)
 }
 
 /// Insert one line with an optional full-row background style. If
 /// `bg_style` is Some, unset cells beyond the text get that style
 /// (PI's "user echo" gray bar effect).
 fn insert_line_bg(term: &mut Term, line: Line<'_>, bg_style: Option<Style>) -> Result<()> {
+    reflow_if_resized(term)?;
     if crate::mode::agent_panel::record(&line, bg_style) {
         return Ok(());
     }
@@ -9120,7 +9312,7 @@ fn draw_inline_image(term: &mut Term, app: &mut App, data: &[u8], width: u16, ro
     term.backend_mut().write_all(sequence.as_bytes())?;
     term.set_cursor_position((0, top))?;
     term.clear()?;
-    term.backend_mut().flush()?;
+    ratatui::backend::Backend::flush(term.backend_mut())?;
     redraw(term, app)
 }
 
@@ -9224,46 +9416,158 @@ fn show_image_file(term: &mut Term, app: &mut App, arg: &str) -> Result<()> {
     draw_inline_image(term, app, &data, width, rows)
 }
 
-fn insert_line_bg_raw(term: &mut Term, line: Line<'_>, bg_style: Option<Style>) -> Result<()> {
-    sync_inline_size(term)?;
-    let width = term.size()?.width.max(1);
-    let rows = wrap_scrollback(&line, usize::from(width), bg_style.unwrap_or_default());
-    // Bound each temporary buffer, not the amount of output displayed.
-    for chunk in rows.chunks(64) {
-        term.insert_before(chunk.len() as u16, |buf: &mut Buffer| {
-            for (y, row) in chunk.iter().enumerate() {
-                let y = y as u16;
-                let mut x = 0;
-                for (glyph, columns) in row {
-                    let end = x + columns;
-                    if end > usize::from(buf.area.width) {
-                        // A two-column glyph cannot fit in a one-column terminal.
-                        if let Some(cell) = buf.cell_mut((x as u16, y)) {
-                            cell.set_symbol("�").set_style(glyph.style);
-                            x += 1;
-                        }
-                        break;
-                    }
-                    buf[(x as u16, y)].set_symbol(glyph.symbol).set_style(glyph.style);
-                    // Inline insert_before draws every cell (not a buffer diff).
-                    // Printing a space here would overwrite the wide glyph's
-                    // second column. The glyph has already advanced the cursor.
-                    for continuation in x + 1..end {
-                        buf[(continuation as u16, y)].set_symbol("").set_style(glyph.style);
-                    }
-                    x = end;
-                }
-                if let Some(bg) = bg_style {
-                    for x in x as u16..buf.area.width {
-                        buf[(x, y)].set_style(bg);
-                    }
-                }
-            }
-        })?;
+/// Convert spans to terminal styles without embedding model text in escapes.
+fn terminal_style(style: Style) -> crossterm::style::ContentStyle {
+    use crossterm::style::{Attribute, Color as C, ContentStyle};
+    let color = |c| match c {
+        Color::Reset => C::Reset, Color::Black => C::Black,
+        Color::Red => C::DarkRed, Color::Green => C::DarkGreen,
+        Color::Yellow => C::DarkYellow, Color::Blue => C::DarkBlue,
+        Color::Magenta => C::DarkMagenta, Color::Cyan => C::DarkCyan,
+        Color::Gray => C::Grey, Color::DarkGray => C::DarkGrey,
+        Color::LightRed => C::Red, Color::LightGreen => C::Green,
+        Color::LightYellow => C::Yellow, Color::LightBlue => C::Blue,
+        Color::LightMagenta => C::Magenta, Color::LightCyan => C::Cyan,
+        Color::White => C::White, Color::Indexed(v) => C::AnsiValue(v),
+        Color::Rgb(r, g, b) => C::Rgb { r, g, b },
+    };
+    let mut out = ContentStyle {
+        foreground_color: style.fg.map(color), background_color: style.bg.map(color),
+        ..ContentStyle::default()
+    };
+    for (modifier, attribute) in [
+        (Modifier::BOLD, Attribute::Bold), (Modifier::DIM, Attribute::Dim),
+        (Modifier::ITALIC, Attribute::Italic), (Modifier::UNDERLINED, Attribute::Underlined),
+        (Modifier::SLOW_BLINK, Attribute::SlowBlink), (Modifier::RAPID_BLINK, Attribute::RapidBlink),
+        (Modifier::REVERSED, Attribute::Reverse), (Modifier::HIDDEN, Attribute::Hidden),
+        (Modifier::CROSSED_OUT, Attribute::CrossedOut),
+    ] {
+        if style.add_modifier.contains(modifier) { out.attributes.set(attribute); }
     }
+    out
+}
+
+/// Print logical lines with the terminal's own soft wrapping. Hard newlines
+/// only separate logical lines, so terminal scrollback can reflow both ways.
+fn insert_line_bg_raw(term: &mut Term, line: Line<'_>, bg_style: Option<Style>) -> Result<()> {
+    use crossterm::{QueueableCommand, cursor::MoveTo,
+        style::{Print, ResetColor, SetAttribute, Attribute, SetStyle},
+        terminal::{Clear, ClearType}};
+    let screen = sync_inline_size(term)?;
+    if screen.width == 0 || screen.height == 0 { return Ok(()); }
+    let dock = term.get_frame().area();
+    let height = term.backend_mut().inline_height;
+    let origin = term.backend_mut().history_origin;
+    let pending = term.backend_mut().reflow_pending;
+    let base = bg_style.unwrap_or_default();
+    let logical = wrap_scrollback(&line, if screen.width == 1 { 1 } else { usize::MAX / 4 }, base);
+    let mut bytes = Vec::new();
+    bytes.queue(MoveTo(0, dock.y))?.queue(Clear(ClearType::FromCursorDown))?;
+    let mut rows = 0usize;
+    for logical_row in logical {
+        let mut used = 0;
+        rows += 1;
+        let mut active_style = None;
+        if bg_style.is_some() {
+            bytes.queue(SetStyle(terminal_style(base)))?.queue(Clear(ClearType::UntilNewLine))?;
+        }
+        for (glyph, columns) in logical_row {
+            if used + columns > usize::from(screen.width) { rows += 1; used = 0; }
+            used += columns;
+            if active_style != Some(glyph.style) {
+                bytes.queue(SetAttribute(Attribute::Reset))?.queue(ResetColor)?
+                    .queue(SetStyle(terminal_style(glyph.style)))?;
+                active_style = Some(glyph.style);
+            }
+            bytes.queue(Print(glyph.content))?;
+        }
+        bytes.queue(SetAttribute(Attribute::Reset))?.queue(ResetColor)?.queue(Print("\r\n"))?;
+    }
+    let bottom = usize::from(dock.y) + rows + usize::from(dock.height.saturating_sub(1));
+    let scroll = bottom.saturating_sub(usize::from(screen.height.saturating_sub(1)));
+    let top = (usize::from(dock.y) + rows).saturating_sub(scroll) as u16;
+    for _ in 1..dock.height { bytes.queue(Print("\r\n"))?; }
+    bytes.queue(MoveTo(0, top))?;
+    io::stdout().write_all(&bytes)?;
+    io::stdout().flush()?;
+    *term = Terminal::with_options(
+        DockBackend::at((0, top).into()),
+        TerminalOptions { viewport: Viewport::Inline(height.min(screen.height)) },
+    )?;
+    let backend = term.backend_mut();
+    backend.inline_size = Some(screen);
+    backend.inline_height = height;
+    backend.history_origin = origin.saturating_sub(scroll.min(u16::MAX as usize) as u16);
+    backend.reflow_pending = pending;
     Ok(())
 }
 
+/// Count rows without word wrapping. tmux reflow carries each wide glyph's
+/// padding cells in addition to the glyph itself; fresh terminal output and
+/// ordinary terminal reflow only consume the glyph's display width.
+fn native_row_count(line: &Line<'_>, width: usize, tmux_reflow: bool) -> usize {
+    let width = width.max(1);
+    let mut rows = 0;
+    for logical in wrap_scrollback(line, usize::MAX / 4, Style::default()) {
+        rows += 1;
+        let mut used = 0;
+        for (_, columns) in logical {
+            if used + columns > width { rows += 1; used = 0; }
+            used += columns;
+            if tmux_reflow && columns > 1 {
+                for _ in 1..columns {
+                    if used == width { rows += 1; used = 0; }
+                    used += 1;
+                }
+            }
+        }
+    }
+    rows
+}
+
+/// Reflow whole visible blocks. A block that crosses into native scrollback
+/// stays owned by the terminal, so repainting cannot damage its hidden prefix.
+fn reflow_if_resized(term: &mut Term) -> Result<()> {
+    use crossterm::{QueueableCommand, cursor::MoveTo, terminal::{Clear, ClearType}};
+    if crate::mode::agent_panel::is_held() { return Ok(()); }
+    let screen = sync_inline_size(term)?;
+    if !std::mem::take(&mut term.backend_mut().reflow_pending) { return Ok(()); }
+    if screen.width == 0 || screen.height == 0 { return Ok(()); }
+    let dock = term.get_frame().area();
+    let height = term.backend_mut().inline_height;
+    let origin = term.backend_mut().history_origin.min(dock.y);
+    let capacity = dock.y.saturating_sub(origin) as usize;
+    let records = crate::mode::agent_panel::recent(2000);
+    let tmux_reflow = std::env::var_os("TMUX").is_some();
+    let mut old_rows = 0;
+    let mut count = 0;
+    for rec in records.iter().rev() {
+        let before: usize = rec.lines(rec.layout_width).iter()
+            .map(|line| native_row_count(line, screen.width as usize, tmux_reflow)).sum();
+        if old_rows + before > capacity { break; }
+        old_rows += before;
+        count += 1;
+    }
+    if count == 0 { return Ok(()); }
+    let top = dock.y.saturating_sub(old_rows as u16);
+    let mut bytes = Vec::new();
+    bytes.queue(MoveTo(0, top))?.queue(Clear(ClearType::FromCursorDown))?;
+    io::stdout().write_all(&bytes)?;
+    *term = Terminal::with_options(
+        DockBackend::at((0, top).into()),
+        TerminalOptions { viewport: Viewport::Inline(height.min(screen.height)) },
+    )?;
+    term.backend_mut().inline_size = Some(screen);
+    term.backend_mut().inline_height = height;
+    term.backend_mut().history_origin = origin;
+    // Only the old block must fit the known region. A narrower layout may
+    // grow beyond it: insertion scrolls the preserved prefix up safely.
+    for rec in &records[records.len() - count..] {
+        for line in rec.lines(screen.width as usize) { insert_line_bg_raw(term, line, rec.bg)?; }
+    }
+    crate::mode::agent_panel::reflowed(count, screen.width as usize);
+    Ok(())
+}
 // ─────────────────────────────────────────────────────────────────────
 // Dock rendering (5-row region at bottom)
 // ─────────────────────────────────────────────────────────────────────
@@ -9306,7 +9610,8 @@ fn wrap_input_lines(
     width: usize,
     cursor: (usize, usize),
 ) -> (Vec<InputDisplayRow>, usize) {
-    use unicode_width::UnicodeWidthChar;
+    use unicode_segmentation::UnicodeSegmentation;
+    use unicode_width::UnicodeWidthStr;
     let width = width.max(1);
     let (crow, ccol) = cursor;
     let mut rows: Vec<InputDisplayRow> = Vec::new();
@@ -9316,8 +9621,8 @@ fn wrap_input_lines(
         let mut seg_start = 0usize;
         let mut col = 0usize;
         let mut is_first = true;
-        for (bi, ch) in line.char_indices() {
-            let w = ch.width().unwrap_or(0);
+        for (bi, glyph) in line.grapheme_indices(true) {
+            let w = glyph.width();
             if col + w > width && bi > seg_start {
                 rows.push(InputDisplayRow {
                     logical_row: li,
@@ -9338,6 +9643,16 @@ fn wrap_input_lines(
             start: seg_start,
             end: line.len(),
         });
+        // Leave a visible cell for the cursor when it sits just after a
+        // full row; otherwise Paragraph clips it at the right edge.
+        if li == crow && ccol == line.len() && col >= width {
+            rows.push(InputDisplayRow {
+                logical_row: li,
+                is_first: false,
+                start: line.len(),
+                end: line.len(),
+            });
+        }
         // Locate the cursor's display row within this logical line.
         if li == crow {
             let mut found = None;
@@ -9564,23 +9879,24 @@ fn draw_dock(buf: &mut Buffer, area: Rect, app: &App) {
         };
         let mut spans: Vec<Span> = vec![Span::styled(marker, marker_style)];
         if idx == cursor_display_index {
+            use unicode_segmentation::UnicodeSegmentation;
             // Cursor column is a byte offset into the logical line; make
             // it relative to this display segment.
             let (_, ccol) = app.input.cursor();
             let rel = ccol.saturating_sub(dr.start).min(text.len());
+            let rel = if rel == text.len() { rel } else {
+                text.grapheme_indices(true).take_while(|(i, _)| *i <= rel)
+                    .last().map_or(0, |(i, _)| i)
+            };
             let (pre, post) = split_at_col(text, rel);
             spans.push(Span::raw(pre.to_string()));
             // Reverse-video block as cursor; char under it or a space.
-            let cursor_char: String = post
-                .chars()
-                .next()
-                .map(|c| c.to_string())
-                .unwrap_or_else(|| " ".into());
+            let cursor_char = post.graphemes(true).next().unwrap_or(" ");
             spans.push(Span::styled(
-                cursor_char,
+                cursor_char.to_string(),
                 Style::default().add_modifier(Modifier::REVERSED),
             ));
-            spans.push(Span::raw(post.chars().skip(1).collect::<String>()));
+            spans.push(Span::raw(post.get(cursor_char.len()..).unwrap_or("").to_string()));
             if let Some(note) = &app.status_note {
                 spans.push(Span::raw("  "));
                 spans.push(Span::styled(
@@ -10701,15 +11017,101 @@ mod tests {
     fn scrollback_wraps_by_display_width() {
         let wrap = |text: &str, width| {
             let line = Line::raw(text);
-            wrap_scrollback(&line, width, Style::default()).iter()
-                .map(|row| row.iter().map(|(g, _)| g.symbol).collect::<String>())
+            wrap_scrollback(&line, width, Style::default())
+                .iter()
+                .map(|row| {
+                    row.iter()
+                        .map(|(g, _)| g.content.as_ref())
+                        .collect::<String>()
+                })
                 .collect::<Vec<_>>()
         };
         assert_eq!(wrap("你好世界吗", 5), ["你好", "世界", "吗"]);
         assert_eq!(wrap("e\u{301}好!", 3), ["e\u{301}好", "!"]);
-        assert_eq!(wrap("hello world foo", 11), ["hello world", "foo"]);
+        assert_eq!(wrap("hello world foo", 11), ["hello world", " foo"]);
         assert_eq!(wrap("abcdefghij", 4), ["abcd", "efgh", "ij"]);
         assert_eq!(wrap("    indented", 80), ["    indented"]);
+    }
+
+    #[test]
+    fn scrollback_wrap_keeps_every_character_and_space_across_styles() {
+        let line = Line::from(vec![
+            Span::styled("e", Style::default().add_modifier(Modifier::BOLD)),
+            Span::raw("\u{301} 👩"),
+            Span::styled("\u{200d}", Style::default().fg(Color::Red)),
+            Span::raw("💻    中文  const value = \"a  b\";  END"),
+        ]);
+        let source = line.to_string();
+        for width in 2..=80 {
+            let rows = wrap_scrollback(&line, width, Style::default());
+            let restored: String = rows
+                .iter()
+                .flatten()
+                .map(|(g, _)| g.content.as_ref())
+                .collect();
+            assert_eq!(restored, source, "content changed at width {width}");
+            assert!(rows
+                .iter()
+                .all(|row| row.iter().map(|(_, w)| w).sum::<usize>() <= width));
+            assert!(rows
+                .iter()
+                .flatten()
+                .any(|(g, w)| g.content == "👩\u{200d}💻" && *w == 2));
+        }
+    }
+
+    #[test]
+    fn scrollback_row_counts_include_tmux_reflow_padding() {
+        // These sizes were measured in a real tmux PTY. Ignoring the padding
+        // started repainting below the old block and duplicated its prefix.
+        let paragraph = Line::raw(format!("段落起点{}段落终点", "自动适应窗口宽度".repeat(12)));
+        assert_eq!(native_row_count(&paragraph, 32, false), 7);
+        assert_eq!(native_row_count(&paragraph, 32, true), 10);
+        assert_eq!(native_row_count(&paragraph, 90, true), 4);
+        assert_eq!(native_row_count(&paragraph, 44, true), 8);
+        let ascii = Line::raw("x".repeat(192));
+        assert_eq!(native_row_count(&ascii, 32, false), 6);
+        assert_eq!(native_row_count(&ascii, 32, true), 6);
+    }
+
+    #[test]
+    fn tool_command_bar_keeps_long_commands_and_paths() {
+        let long = format!("{}COMMAND_END", "中文路径/segment/".repeat(60));
+        for (tool, key) in [("bash", "command"), ("read", "path"), ("grep", "pattern")] {
+            let (_, body) = tool_call_bar_text(tool, &serde_json::json!({key: long}));
+            assert!(
+                body.contains(&long),
+                "{tool} discarded the command tail: {body}"
+            );
+        }
+    }
+
+    #[test]
+    fn scrollback_wrap_honors_newlines_tabs_and_line_styles() {
+        let style = Style::default().fg(Color::Green);
+        let line = Line::from(vec![Span::raw(""), Span::raw("first\n\tlast")]).style(style);
+        let rows = wrap_scrollback(&line, 5, Style::default());
+        let text: Vec<String> = rows
+            .iter()
+            .map(|row| row.iter().map(|(g, _)| g.content.as_ref()).collect())
+            .collect();
+        assert_eq!(text, ["first", "    l", "ast"]);
+        assert!(rows.iter().flatten().all(|(g, _)| g.style.fg == style.fg));
+    }
+
+    #[test]
+    fn scrollback_wrap_preserves_wide_graphemes_on_a_one_column_terminal() {
+        let line = Line::raw("a中b👩\u{200d}💻x");
+        let rows = wrap_scrollback(&line, 1, Style::default());
+        let displayed: String = rows
+            .iter()
+            .flatten()
+            .map(|(g, _)| g.content.as_ref())
+            .collect();
+        assert_eq!(displayed, r"a\u{4e2d}b\u{1f469}\u{200d}\u{1f4bb}x");
+        assert!(rows
+            .iter()
+            .all(|row| row.iter().map(|(_, width)| width).sum::<usize>() <= 1));
     }
 
     #[test]
@@ -10753,6 +11155,40 @@ mod tests {
             .map(|r| &lines[r.logical_row][r.start..r.end])
             .collect();
         assert_eq!(texts, vec!["你好", "世界"]);
+    }
+
+    #[test]
+    fn input_wrap_preserves_combined_emoji_and_a_visible_cursor_at_the_right_edge() {
+        let lines = vec!["👩\u{200d}💻你好".to_string()];
+        let (rows, cur) = wrap_input_lines(&lines, 4, (0, lines[0].len()));
+        let texts: Vec<&str> = rows.iter().map(|r| &lines[0][r.start..r.end]).collect();
+        assert_eq!(texts, ["👩\u{200d}💻你", "好"]);
+        assert_eq!(cur, 1);
+
+        let lines = vec!["你好".to_string()];
+        let (rows, cur) = wrap_input_lines(&lines, 4, (0, lines[0].len()));
+        assert_eq!(rows.len(), 2, "the full row needs a new cell for the cursor");
+        assert_eq!(cur, 1);
+        assert_eq!(rows[cur].start, lines[0].len());
+    }
+
+    #[test]
+    fn narrow_input_renders_the_tail_and_the_cursor_without_clipping() {
+        let mut app = mkapp();
+        app.input.insert_str("你好世界你好世界你好世界");
+        let area = Rect::new(0, 0, 10, DOCK_HEIGHT);
+        let mut buf = Buffer::empty(area);
+        draw_dock(&mut buf, area, &app);
+        assert!(buf.content.iter().any(|c| c.modifier.contains(Modifier::REVERSED)),
+            "a full-width final input row must still show its cursor");
+    }
+
+    #[test]
+    fn markdown_preview_is_a_builtin_local_command() {
+        assert!(slash_items().iter().any(|item| item.label == "/preview"));
+        assert!(matches!(dispatch_slash(SlashCmd::Preview, "README.md".into()),
+            KeyAction::ShowMarkdown(ref path) if path == "README.md"));
+        assert!(crate::command::FALLBACK_COMMAND_NAMES.contains(&"preview"));
     }
 
     #[test]
@@ -11093,6 +11529,19 @@ mod tests {
         assert_eq!(got.as_deref().unwrap_err(), "hello");
     }
 
+    #[tokio::test]
+    async fn steer_with_a_full_channel_is_handed_back_without_waiting() {
+        let (tx, mut rx) = mpsc::channel::<SteerMessage>(1);
+        tx.try_send(SteerMessage::Steering { text: "first".into() }).unwrap();
+        let got = tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            try_steer(Some(&tx), "second".into()),
+        ).await.expect("a full steer queue must not block the TUI");
+        assert_eq!(got, Err("second".into()));
+        assert!(matches!(rx.try_recv(), Ok(SteerMessage::Steering { text }) if text == "first"));
+        assert!(rx.try_recv().is_err(), "the rejected message must be queued exactly once by the caller");
+    }
+
     /// A slash command typed mid-stream resolves as a command rather
     /// than being steered into the model as prose — "/compact" as a
     /// user message would be nonsense.
@@ -11220,6 +11669,48 @@ mod tests {
     }
 
     #[test]
+    fn a_user_preview_plugin_has_one_palette_row_and_receives_arguments() {
+        for streaming in [false, true] {
+            let mut app = mkapp();
+            if streaming { app.status = Status::Streaming; }
+            app.commands_cache = crate::command::resolve_commands(vec![fake_command("preview", "user-markdown")]).commands;
+            seed_input(&mut app, "  /preview \"notes with spaces.md\"");
+            let rows = palette_items(&app);
+            let preview: Vec<_> = rows.iter().filter(|row| row.label == "/preview").collect();
+            assert_eq!(preview.len(), 1);
+            assert!(preview[0].description.contains("[user-markdown]"));
+            assert!(matches!(interpret_key(&mut app, KeyEvent::from(KeyCode::Enter)),
+                KeyAction::RunPluginCommand { name, args } if name == "preview" && args == "\"notes with spaces.md\""));
+            // /reload and session changes refresh this same cache.
+            app.commands_cache.clear();
+            seed_input(&mut app, "/preview README.md");
+            assert!(matches!(interpret_key(&mut app, KeyEvent::from(KeyCode::Enter)),
+                KeyAction::ShowMarkdown(path) if path == "README.md"));
+        }
+    }
+
+    #[test]
+    fn preview_tab_completion_uses_the_user_plugin() {
+        let mut app = mkapp();
+        app.commands_cache = crate::command::resolve_commands(vec![fake_command("preview", "user-markdown")]).commands;
+        seed_input(&mut app, "/prev");
+        interpret_key(&mut app, KeyEvent::from(KeyCode::Tab));
+        assert_eq!(app.input.as_string(), "/preview ");
+        assert!(matches!(interpret_key(&mut app, KeyEvent::from(KeyCode::Enter)),
+            KeyAction::RunPluginCommand { name, args } if name == "preview" && args.is_empty()));
+    }
+
+    #[test]
+    fn conflicting_preview_plugins_leave_the_builtin_fallback() {
+        let mut app = mkapp();
+        let resolved = crate::command::resolve_commands(vec![fake_command("preview", "alpha"), fake_command("preview", "beta")]);
+        assert_eq!(resolved.diagnostics.len(), 1);
+        app.commands_cache = resolved.commands;
+        seed_input(&mut app, "/preview");
+        assert!(matches!(interpret_key(&mut app, KeyEvent::from(KeyCode::Enter)), KeyAction::ShowMarkdown(path) if path.is_empty()));
+    }
+
+    #[test]
     fn a_plugin_command_with_no_argument_gets_an_empty_string() {
         let mut app = mkapp();
         app.commands_cache = vec![fake_command("todo", "demo")];
@@ -11286,6 +11777,7 @@ mod tests {
             .collect();
         let reserved: BTreeSet<String> = crate::command::RESERVED_COMMAND_NAMES
             .iter()
+            .chain(crate::command::FALLBACK_COMMAND_NAMES.iter())
             .map(|s| s.to_string())
             .collect();
 
@@ -12423,6 +12915,31 @@ mod tests {
         let m = app.palette.as_ref().unwrap();
         let labels: Vec<_> = m.visible().iter().map(|i| i.label.clone()).collect();
         assert!(labels.iter().any(|l| l == "/mcp"), "{labels:?}");
+    }
+
+    #[test]
+    fn sudo_is_a_local_command_and_enter_runs_it_mid_stream() {
+        let app = mkapp();
+        assert!(known_command_names(&app).iter().any(|name| name == "sudo"));
+        for status in [Status::Idle, Status::Streaming] {
+            let mut app = mkapp();
+            app.status = status.clone();
+            seed_input(&mut app, "/sudo allow 10m");
+            let got = interpret_key(&mut app, KeyEvent::from(KeyCode::Enter));
+            assert!(matches!(&got, KeyAction::Sudo(arg) if arg == "allow 10m"), "{status:?}: {got:?}");
+        }
+        let mut app = mkapp();
+        seed_input(&mut app, "/su");
+        let labels: Vec<_> = app
+            .palette
+            .as_ref()
+            .unwrap()
+            .visible()
+            .iter()
+            .map(|item| item.label.clone())
+            .collect();
+        assert!(labels.iter().any(|label| label == "/sudo"), "{labels:?}");
+        assert!(crate::command::RESERVED_COMMAND_NAMES.contains(&"sudo"));
     }
 
     fn mcp_plain(mcp: &crate::mcp::manager::McpManager, orchestrator: bool) -> String {
@@ -13626,13 +14143,13 @@ mod tests {
         assert_eq!(d, OrchestratorDecision { on: false, note: None });
 
         // An explicit `orchestrator = true` still wins, but says so.
-        let explicit_on = ExperimentalConfig { orchestrator: Some(true) };
+        let explicit_on = ExperimentalConfig { orchestrator: Some(true), ..Default::default() };
         let d = startup_orchestrator_decision(&explicit_on, &allow);
         assert!(d.on);
         assert!(d.note.is_some(), "a conflict must never be silent");
 
         // An explicit `false` is off either way, with no note.
-        let explicit_off = ExperimentalConfig { orchestrator: Some(false) };
+        let explicit_off = ExperimentalConfig { orchestrator: Some(false), ..Default::default() };
         assert_eq!(
             startup_orchestrator_decision(&explicit_off, &allow),
             OrchestratorDecision { on: false, note: None }
@@ -13921,29 +14438,46 @@ mod tests {
         assert!(off_text.contains("⎈ solo"), "{off_text}");
     }
 
-    /// Only a plain `y` allows a sudo command; refusing is the default
-    /// (Enter, Esc, n), Ctrl-C refuses, and anything else is ignored
-    /// rather than typed into the input box.
+    /// `y` allows once and `t` grants for ten minutes. Refusing is the
+    /// default (Enter, Esc, n), Ctrl-C refuses, and other keys are ignored.
     #[test]
-    fn sudo_prompt_only_a_plain_y_allows() {
+    fn sudo_prompt_distinguishes_single_temporary_and_refused_approval() {
         let k = |code, mods| KeyEvent::new(code, mods);
-        assert_eq!(sudo_key_decision(k(KeyCode::Char('y'), KeyModifiers::NONE)), Some(true));
-        assert_eq!(sudo_key_decision(k(KeyCode::Char('Y'), KeyModifiers::SHIFT)), Some(true));
+        assert_eq!(
+            sudo_key_decision(k(KeyCode::Char('y'), KeyModifiers::NONE)),
+            Some(SudoChoice::Once)
+        );
+        assert_eq!(
+            sudo_key_decision(k(KeyCode::Char('Y'), KeyModifiers::SHIFT)),
+            Some(SudoChoice::Once)
+        );
+        assert_eq!(
+            sudo_key_decision(k(KeyCode::Char('t'), KeyModifiers::NONE)),
+            Some(SudoChoice::Temporary)
+        );
+        assert_eq!(
+            sudo_key_decision(k(KeyCode::Char('T'), KeyModifiers::SHIFT)),
+            Some(SudoChoice::Temporary)
+        );
         for refuse in [
             k(KeyCode::Char('n'), KeyModifiers::NONE),
             k(KeyCode::Enter, KeyModifiers::NONE),
             k(KeyCode::Esc, KeyModifiers::NONE),
             k(KeyCode::Char('c'), KeyModifiers::CONTROL),
         ] {
-            assert_eq!(sudo_key_decision(refuse), Some(false), "{refuse:?}");
+            assert_eq!(sudo_key_decision(refuse), Some(SudoChoice::Refuse), "{refuse:?}");
         }
         for ignored in [
             k(KeyCode::Char('x'), KeyModifiers::NONE),
             k(KeyCode::Char('y'), KeyModifiers::CONTROL),
+            k(KeyCode::Char('t'), KeyModifiers::CONTROL),
             k(KeyCode::Up, KeyModifiers::NONE),
         ] {
             assert_eq!(sudo_key_decision(ignored), None, "{ignored:?}");
         }
+        let mut repeated = k(KeyCode::Char('t'), KeyModifiers::NONE);
+        repeated.kind = crossterm::event::KeyEventKind::Repeat;
+        assert_eq!(sudo_key_decision(repeated), None);
     }
 }
 
