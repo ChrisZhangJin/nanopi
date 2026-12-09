@@ -9161,7 +9161,7 @@ fn poll_agent_watch(
             let reviewer = independent_reviewer(&watched);
             match (reviewer, statuses.is_empty()) {
                 (Some(model), false) => {
-                    let provider = session_provider(app, &model.base_url, &model.api_key, &model.model);
+                    let provider = reviewer_provider(&model);
                     let asked = statuses.clone();
                     let handle = tokio::spawn(async move { crate::agent_watch::check(provider.as_ref(), &asked).await });
                     app.agent_watch_task = Some(AgentWatchTask { handle, statuses });
@@ -10210,7 +10210,12 @@ async fn finish_model_probe(term: &mut Term, app: &mut App, agent_slot: &Arc<Mut
 /// gateway, account or base URL with a watched worker, so it is a *different
 /// model*, not independent infrastructure. Returns `None` when no such model
 /// can be resolved; the caller then calls no model at all.
-struct ReviewerEndpoint { model: String, base_url: String, api_key: String }
+///
+/// The endpoint is kept COMPLETE — account id, `api_kind`, vendor and
+/// `inline_think_tags`, not just model/URL/key — because the status check
+/// must speak the reviewer's account protocol and log latency under that
+/// account, never the main session's (see [`reviewer_provider`]).
+type ReviewerEndpoint = crate::account::ResolvedEndpoint;
 
 fn independent_reviewer(watched: &[(String, String)]) -> Option<ReviewerEndpoint> {
     let spec = crate::tool::agent::installed_launch_spec()?;
@@ -10243,13 +10248,56 @@ fn independent_reviewer_with(
     let pick = crate::agent_watch::pick_reviewer(&candidates, watched, &blocked)?;
     let m = eligible.iter().find(|m| m.account == pick.account && m.model == pick.model)?;
     let ep = routing.endpoint(parent, m, |k| std::env::var(k).ok()).ok()?;
-    Some(ReviewerEndpoint { model: ep.model, base_url: ep.base_url, api_key: ep.api_key })
+    Some(ep)
 }
 
 fn session_provider(app: &App, base_url: &str, api_key: &str, model: &str) -> Box<dyn crate::agent::loop_::Provider> {
     let vendor = crate::vendor::pick_vendor(app.cfg_provider.as_deref(), Some(base_url), model);
     let provider = crate::provider::build(app.api_kind, base_url, api_key, model, Some(vendor), app.inline_think_tags);
     crate::provider::latency::wrap(provider, crate::paths::nanopi_home(), &app.account_id, model)
+}
+
+/// Build the watcher's status-check provider from the reviewer endpoint's
+/// OWN settings: its account's `api_kind`, vendor and `inline_think_tags`,
+/// with latency recorded under that account — not the main session's
+/// `App`, which describes a different account. Reusing the session's
+/// protocol for a reviewer on another account speaks the wrong wire (an
+/// `api_kind=anthropic` account checked through an openai session POSTs
+/// `/chat/completions` and 404s) and logs the time under
+/// `default/<model>` instead of the account that served it.
+///
+/// The inputs are split into [`ReviewerProviderParams`] so a test can
+/// assert them without a live request.
+fn reviewer_provider(ep: &ReviewerEndpoint) -> Box<dyn crate::agent::loop_::Provider> {
+    let p = reviewer_provider_params(ep);
+    let vendor = crate::vendor::pick_vendor(p.provider.as_deref(), Some(&p.base_url), &p.model);
+    let provider = crate::provider::build(p.kind, &p.base_url, &p.api_key, &p.model, Some(vendor), p.inline_think_tags);
+    crate::provider::latency::wrap(provider, crate::paths::nanopi_home(), &p.account_id, &p.model)
+}
+
+/// What [`reviewer_provider`] feeds `provider::build` and `latency::wrap`,
+/// taken verbatim from the reviewer's own endpoint. No `Debug`: it holds
+/// the reviewer's API key.
+struct ReviewerProviderParams {
+    kind: Option<crate::provider::ApiKind>,
+    base_url: String,
+    api_key: String,
+    model: String,
+    provider: Option<String>,
+    inline_think_tags: Option<bool>,
+    account_id: String,
+}
+
+fn reviewer_provider_params(ep: &ReviewerEndpoint) -> ReviewerProviderParams {
+    ReviewerProviderParams {
+        kind: crate::provider::ApiKind::from_config_opt(ep.api_kind.as_deref()),
+        base_url: ep.base_url.clone(),
+        api_key: ep.api_key.clone(),
+        model: ep.model.clone(),
+        provider: ep.provider.clone(),
+        inline_think_tags: ep.inline_think_tags,
+        account_id: ep.account_id.clone(),
+    }
 }
 
 fn swap_endpoint(app: &mut App, a: &mut Agent, ep: &crate::account::ResolvedEndpoint) {
@@ -19194,6 +19242,11 @@ pool = ['alpha/*', 'beta/org/custom', 'missing/m']
     fn reviewer_spec(home: &std::path::Path) -> crate::tool::agent::ChildLaunchSpec {
         let (_tdir, _store, cfg, ep) = crate::worker_routing::tests::fixture();
         let accounts = std::fs::read_to_string(_tdir.path().join("accounts.toml")).unwrap();
+        // beta speaks the Anthropic wire EXPLICITLY (api_kind, not just the
+        // vendor hint), so the reviewer tests can assert that the status
+        // check follows the picked account's protocol even when the main
+        // session is openai — the Xing/404 scenario.
+        let accounts = accounts.replace("[accounts.beta]", "[accounts.beta]\napi_kind = 'anthropic'");
         std::fs::write(home.join("accounts.toml"), &accounts).unwrap();
         let store = crate::account::AccountStore::load_in(home).unwrap();
         let alpha = store.accounts()["alpha"].clone();
@@ -19261,6 +19314,43 @@ pool = ['alpha/*', 'beta/org/custom', 'missing/m']
             let r = independent_reviewer_with(&watched, &spec, spec.routing.as_deref(), Some(reg.as_ref()))
                 .expect("org/custom is still eligible");
             assert_eq!(r.model, "org/custom", "health-held claude-sonnet-4-5 skipped: {}", r.model);
+        });
+    }
+
+    /// The status check must speak the REVIEWER's account protocol, not
+    /// the main session's: beta is `api_kind = "anthropic"` while the
+    /// session runs openai, so the provider built for the check must be
+    /// anthropic under `beta` — the Xing/404 scenario (an anthropic
+    /// account checked through the session's openai settings POSTed
+    /// `/chat/completions` and 404ed, and the time was logged under
+    /// `default/<model>`).
+    #[test]
+    fn reviewer_provider_uses_the_account_protocol_not_the_session() {
+        let home = crate::TempNanopiHome::new();
+        with_fixture_keys(|| {
+            let reg = reviewer_registry();
+            let home_spec = reviewer_spec(home.path());
+            let spec = &home_spec;
+            let watched = [("alpha".to_string(), "gpt-5.4".to_string())];
+            let ep = independent_reviewer_with(&watched, &spec, spec.routing.as_deref(), Some(reg.as_ref()))
+                .expect("a pool with beta models exists");
+            assert_eq!(ep.account_id, "beta");
+            assert_eq!(ep.api_kind.as_deref(), Some("anthropic"), "fixture account sets api_kind");
+            // The main session is openai on a different account.
+            let app = mkapp();
+            assert_eq!(app.api_kind, Some(crate::provider::ApiKind::Openai));
+            let p = reviewer_provider_params(&ep);
+            assert_eq!(p.kind, Some(crate::provider::ApiKind::Anthropic),
+                "reviewer builds with its own account's protocol, not the session's");
+            assert_eq!(p.account_id, "beta", "latency is recorded under the reviewer's account");
+            assert_eq!(p.provider.as_deref(), Some("anthropic"));
+            assert_eq!(p.model, "claude-sonnet-4-5", "model name case unchanged");
+            assert!(!p.api_key.is_empty());
+            // End to end: the built provider is the Anthropic adapter,
+            // while the session's own builder would speak openai for the
+            // very same URL and key.
+            assert_eq!(reviewer_provider(&ep).id(), "anthropic");
+            assert_eq!(session_provider(&app, &ep.base_url, &ep.api_key, &ep.model).id(), "openai");
         });
     }
 
