@@ -26,8 +26,26 @@ const REVIEW_MAX_TURNS: u32 = 40;
 const REVIEW_TIMEOUT: Duration = Duration::from_secs(600);
 /// Cap on the reviewed report embedded in the reviewer brief.
 const REPORT_CAP: usize = 20 * 1024;
-/// Read-only toolset of the reviewer.
-pub const REVIEW_TOOLS: &[&str] = &["read", "grep", "find", "ls", "bash"];
+/// Read-only toolset of the reviewer. No `bash` (or any other tool that
+/// runs commands or writes): a prompt rule is not a boundary, and a
+/// reviewer once ran `git stash push` in the user's live tree. The child
+/// honours this list (`mode::print`: `standard_with_allowlist`, `agent` and
+/// control tools stripped, MCP and unlisted plugin tools excluded). The
+/// git evidence it needs is collected by the pipeline instead
+/// ([`collect_git_evidence`]).
+pub const REVIEW_TOOLS: &[&str] = &["read", "grep", "find", "ls"];
+/// Cap on each git evidence file.
+const EVIDENCE_CAP: usize = 200 * 1024;
+/// Git evidence files written into the review dir: (file, git args).
+/// Read-only commands only, never anything that mutates the repo.
+const EVIDENCE: &[(&str, &[&str])] = &[
+    ("git-status.txt", &["status", "--short", "--branch"]),
+    ("git-diff-stat.txt", &["diff", "HEAD", "--stat", "--no-color", "--no-ext-diff"]),
+    ("git-diff.patch", &["diff", "HEAD", "--no-color", "--no-ext-diff", "--no-textconv"]),
+    ("git-log.txt", &["log", "--oneline", "--no-color", "-20"]),
+];
+/// Written instead of the evidence when the cwd is not a git repo.
+pub(crate) const NO_GIT_NOTE: &str = "git-evidence.txt";
 
 fn notify() -> &'static Arc<Notify> {
     static N: OnceLock<Arc<Notify>> = OnceLock::new();
@@ -127,10 +145,20 @@ async fn review_one(ctx: &Ctx, row: &QueueRow) -> Result<(), String> {
     let id = format!("review-{}", facts.agent_id);
     let dir = home.join("feedback").join("reviews").join(format!("{stamp}-{}", facts.agent_id));
     std::fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
-    let brief = render_review_brief(&id, &reviewed, &facts, model.as_deref());
+    let cwd = review_cwd(&reviewed);
+    let evidence = {
+        let (cwd, dir) = (cwd.clone(), dir.clone());
+        tokio::task::spawn_blocking(move || collect_git_evidence(&cwd, &dir))
+            .await
+            .map_err(|e| format!("collect git evidence: {e}"))??
+    };
+    let brief = render_review_brief(&id, &reviewed, &facts, model.as_deref(), &cwd, &evidence);
     std::fs::write(dir.join("brief.md"), brief).map_err(|e| format!("write brief: {e}"))?;
 
-    let cwd = review_cwd(&reviewed);
+    // The child keeps the reviewed repo as cwd: its tools are read-only by
+    // allowlist (the boundary), relative paths and project context files
+    // resolve against the reviewed code, and evidence is read by absolute
+    // path from the review dir.
     let limits = ctx.limits.clone().unwrap_or(ChildLimits {
         trust: Some(false),
         max_turns: REVIEW_MAX_TURNS,
@@ -201,6 +229,72 @@ pub(crate) fn review_cwd(reviewed: &Path) -> PathBuf {
     std::env::current_dir().unwrap_or_else(|_| reviewed.to_path_buf())
 }
 
+/// Run one read-only git command in `repo` with explicit args (no shell).
+/// `GIT_OPTIONAL_LOCKS=0` / `--no-optional-locks` keep `status` from
+/// taking the index lock; fsmonitor hooks and inherited `GIT_*` repo
+/// overrides are disabled.
+fn git_read_only(repo: &Path, args: &[&str]) -> std::io::Result<std::process::Output> {
+    std::process::Command::new("git")
+        .args(["--no-optional-locks", "-c", "safe.directory=*", "-c", "core.fsmonitor=false", "-C"])
+        .arg(repo)
+        .args(args)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .stdin(std::process::Stdio::null())
+        .output()
+}
+
+/// Truncate `bytes` to `n` (on a char boundary), marking the cut.
+fn cap_bytes(bytes: &[u8], n: usize) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    if text.len() <= n {
+        return text.into_owned();
+    }
+    let mut cut = n;
+    while !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{}\n…(truncated: {} of {} bytes shown)\n", &text[..cut], cut, text.len())
+}
+
+/// Collect read-only git evidence of `repo` into `out` (the review dir),
+/// so the reviewer never has to run git itself. Returns the written file
+/// paths. A non-git `repo` yields one note file, not an error; a failing
+/// command writes its stderr into that command's file.
+pub(crate) fn collect_git_evidence(repo: &Path, out: &Path) -> Result<Vec<PathBuf>, String> {
+    let write = |name: &str, body: &str| -> Result<PathBuf, String> {
+        let p = out.join(name);
+        std::fs::write(&p, body).map_err(|e| format!("write {}: {e}", p.display()))?;
+        Ok(p)
+    };
+    let inside = git_read_only(repo, &["rev-parse", "--is-inside-work-tree"])
+        .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "true");
+    if !inside {
+        let note = format!(
+            "{} is not a git work tree (or git is unavailable): no git status/diff/log evidence.\n\
+Review by reading the files directly.\n",
+            repo.display()
+        );
+        return Ok(vec![write(NO_GIT_NOTE, &note)?]);
+    }
+    let mut files = Vec::new();
+    for (name, args) in EVIDENCE {
+        let body = match git_read_only(repo, args) {
+            Ok(o) if o.status.success() => {
+                let b = cap_bytes(&o.stdout, EVIDENCE_CAP);
+                if b.is_empty() { "(empty)\n".to_string() } else { b }
+            }
+            Ok(o) => format!("git {} failed ({:?}):\n{}", args.join(" "), o.status.code(), cap_bytes(&o.stderr, 4096)),
+            Err(e) => format!("git {} could not run: {e}\n", args.join(" ")),
+        };
+        files.push(write(name, &body)?);
+    }
+    Ok(files)
+}
+
 fn cap(text: String, n: usize) -> String {
     if text.len() <= n {
         return text;
@@ -212,21 +306,34 @@ fn cap(text: String, n: usize) -> String {
     format!("{}\n…(report truncated)", &text[..cut])
 }
 
-pub(crate) fn render_review_brief(id: &str, reviewed: &Path, facts: &AgentFacts, model: Option<&str>) -> String {
+pub(crate) fn render_review_brief(
+    id: &str, reviewed: &Path, facts: &AgentFacts, model: Option<&str>, repo: &Path, evidence: &[PathBuf],
+) -> String {
+    let evidence_list = if evidence.is_empty() {
+        "- (none collected)\n".to_string()
+    } else {
+        evidence.iter().map(|p| format!("- `{}`\n", p.display())).collect::<String>()
+    };
     let brief = std::fs::read_to_string(reviewed.join("brief.md")).unwrap_or_default();
     let task = feedback::brief_task(&brief);
     let report = cap(std::fs::read_to_string(reviewed.join("report.md")).unwrap_or_default(), REPORT_CAP);
     let text = format!(
         "Review the work of agent {aid}.\n\n### Task given to the agent\n\n{task}\n\n### Agent's report\n\n{report}\n\n\
 ### Outcome\n\nend state: {state}\nworktree outcome: {wt}\n\n\
+### Evidence\n\n\
+Reviewed repository: `{repo}`\n\n\
+The pipeline already collected the repository's git status, diff stat, diff and recent log into these files \
+(read them with the `read` tool):\n\n{evidence_list}\n\
 ### Instructions\n\n\
-You are a read-only reviewer. Do NOT modify files, commit, install, or push. Inspect `git diff` / the changed \
-files and run only targeted checks. Check each requirement of the task above. Answer with ONE fenced ```json \
+You are a read-only reviewer with read-only tools (read, grep, find, ls); you cannot run commands. Do NOT \
+attempt to modify files, commit, install, or push. Read the evidence files above and the changed files \
+(by absolute path under the reviewed repository). Check each requirement of the task above. Answer with ONE fenced ```json \
 block:\n{{\"checklist\":[{{\"requirement\":\"…\",\"status\":\"met|partial|unmet|unverified\",\"evidence\":\"…\"}}],\
 \"verdict\":\"solved|solved_with_regressions|not_solved|unsure\",\"rationale\":\"…\",\"difficulty_actual\":\"easy|medium|hard\"}}\n",
         aid = facts.agent_id,
         state = facts.end_state.as_deref().unwrap_or("(unknown)"),
         wt = facts.worktree_outcome.as_deref().unwrap_or("(none)"),
+        repo = repo.display(),
     );
     let spec = crate::agent::brief::BriefSpec {
         task: text,
@@ -494,12 +601,98 @@ mod tests {
         let work = tempfile::tempdir().unwrap();
         let a = reviewed(work.path(), "a1");
         let facts = AgentFacts::from_dir(&a).unwrap();
-        let brief = render_review_brief("review-a1", &a, &facts, Some("m"));
+        let ev = vec![PathBuf::from("/r/git-status.txt"), PathBuf::from("/r/git-diff.patch")];
+        let brief = render_review_brief("review-a1", &a, &facts, Some("m"), Path::new("/repo"), &ev);
         assert!(brief.contains("Add a widget."));
         assert!(brief.contains("read-only reviewer"));
+        assert!(brief.contains("`/r/git-status.txt`") && brief.contains("`/r/git-diff.patch`"));
+        assert!(brief.contains("`/repo`"));
+        assert!(!brief.contains("`git diff`"), "must not tell the reviewer to run git diff");
+        assert!(!brief.to_lowercase().contains("run only targeted checks"));
+        // Tools section of the brief lists only read-only tools.
+        let tools = brief.split("## Tools").nth(1).unwrap().split("##").next().unwrap();
+        assert!(!tools.contains("bash"), "{tools}");
         assert!(brief.contains("```json"));
         assert_eq!(crate::feedback::brief_task(&brief).contains("Done."), true);
         // No worktree, no transcript, no repo: falls back to the process cwd.
         assert!(review_cwd(&a).is_dir());
+    }
+
+    #[test]
+    fn review_tools_are_read_only() {
+        for t in ["bash", "write", "edit", "job_start", "job_cancel", "job_output", "job_wait", "job_list", "agent"] {
+            assert!(!REVIEW_TOOLS.contains(&t), "{t} must not reach the reviewer");
+        }
+        assert_eq!(REVIEW_TOOLS, &["read", "grep", "find", "ls"]);
+        // The argv handed to the child carries exactly this allowlist.
+        let limits = ChildLimits { trust: Some(false), max_turns: 1, token_budget: None, timeout: Duration::from_secs(1) };
+        let tools: Vec<String> = REVIEW_TOOLS.iter().map(|s| s.to_string()).collect();
+        let args = crate::tool::agent::build_child_args(&limits, Path::new("/d"), &tools, None);
+        let i = args.iter().position(|a| a == "--tools").expect("--tools passed");
+        assert_eq!(args[i + 1], "read,grep,find,ls");
+        // And the child registry built from it holds nothing else.
+        let reg = crate::tool::ToolRegistry::standard_with_allowlist(&tools).unwrap();
+        assert_eq!(reg.names(), vec!["find", "grep", "ls", "read"]);
+    }
+
+    fn git(repo: &Path, args: &[&str]) -> String {
+        let o = std::process::Command::new("git")
+            .args(["-c", "safe.directory=*", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "-C"])
+            .arg(repo)
+            .args(args)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8_lossy(&o.stdout).into_owned()
+    }
+
+    #[test]
+    fn git_evidence_is_collected_without_touching_the_repo() {
+        let repo = tempfile::tempdir().unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let r = repo.path();
+        git(r, &["init", "-q"]);
+        std::fs::write(r.join("a.txt"), "one\n").unwrap();
+        git(r, &["add", "a.txt"]);
+        git(r, &["commit", "-q", "-m", "first commit"]);
+        std::fs::write(r.join("a.txt"), "one\ntwo uncommitted\n").unwrap();
+        std::fs::write(r.join("new.txt"), "untracked\n").unwrap();
+        let status_before = git(r, &["status", "--porcelain"]);
+
+        let files = collect_git_evidence(r, out.path()).unwrap();
+        let names: Vec<_> = files.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        assert_eq!(names, ["git-status.txt", "git-diff-stat.txt", "git-diff.patch", "git-log.txt"]);
+        let read = |n: &str| std::fs::read_to_string(out.path().join(n)).unwrap();
+        assert!(read("git-status.txt").contains("a.txt") && read("git-status.txt").contains("new.txt"));
+        assert!(read("git-diff-stat.txt").contains("a.txt"));
+        assert!(read("git-diff.patch").contains("+two uncommitted"));
+        assert!(read("git-log.txt").contains("first commit"));
+
+        // The repo is untouched: same status, no stash, the edit still there.
+        assert_eq!(git(r, &["status", "--porcelain"]), status_before);
+        assert_eq!(git(r, &["stash", "list"]), "");
+        assert_eq!(std::fs::read_to_string(r.join("a.txt")).unwrap(), "one\ntwo uncommitted\n");
+        assert!(!r.join(".git/index.lock").exists());
+    }
+
+    #[test]
+    fn non_git_cwd_writes_a_note() {
+        let plain = tempfile::tempdir().unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let files = collect_git_evidence(plain.path(), out.path()).unwrap();
+        assert_eq!(files, vec![out.path().join(NO_GIT_NOTE)]);
+        assert!(std::fs::read_to_string(&files[0]).unwrap().contains("not a git work tree"));
+        assert!(!out.path().join("git-diff.patch").exists());
+    }
+
+    #[test]
+    fn evidence_is_capped_with_a_marker() {
+        let big = vec![b'x'; 300];
+        let s = cap_bytes(&big, 100);
+        assert!(s.starts_with(&"x".repeat(100)) && s.contains("truncated: 100 of 300 bytes"));
+        assert_eq!(cap_bytes(b"small", 100), "small");
     }
 }

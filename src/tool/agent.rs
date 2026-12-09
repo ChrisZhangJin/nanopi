@@ -2064,7 +2064,9 @@ impl Drop for StateGuard<'_> {
                 self.child_live = false;
             }
             self.timeline.end_run(self.dispatch, crate::agent::worker_timeline::Outcome::Interrupted);
-            let _ = self.timeline.flush();
+            // Never wait here: this Drop runs on a tokio worker, and the
+            // writer may sit behind the child's `.timeline.lock` (finding 22).
+            self.timeline.request_drain();
             self.clock.stop();
             let timings = self.clock.timings();
             if !timings.is_empty() {
@@ -3346,7 +3348,9 @@ pub(crate) async fn run_body(reg: &AgentRegistry, prepared: PreparedRun) -> Tool
     // (design §1.2).
     let timeline = crate::agent::worker_timeline::TimelineWriter::for_dir(dir.clone());
     let dispatch = timeline.begin_run();
-    let child = crate::agent::worker_timeline::Id::random();
+    // Replaced at the top of every attempt below; this value is only the
+    // guard's placeholder until the first attempt starts.
+    let mut child = crate::agent::worker_timeline::Id::random();
     let mut clock = WorkerClock::default();
     clock.timeline = Some((timeline.clone(), dispatch));
     let mut sg = StateGuard {
@@ -3376,6 +3380,11 @@ pub(crate) async fn run_body(reg: &AgentRegistry, prepared: PreparedRun) -> Tool
     let mut auto_continues = 0u32;
     let mut notes = route_note.into_iter().collect::<Vec<_>>();
     let mut out = loop {
+        // Design §1.2: every start gets a fresh random `proc` (an
+        // auto-continue / retry "changes `proc`"), so attempt 2 never pairs
+        // with attempt 1's `proc_exit`, span ids or clock shift.
+        child = crate::agent::worker_timeline::Id::random();
+        sg.child = child;
         let account_limit = endpoint.as_ref().and_then(|ep| {
             policy.account_limits.get(&ep.account_id).map(|&n| (ep.account_id.as_str(), n))
         });
@@ -3594,10 +3603,11 @@ pub(crate) async fn run_body(reg: &AgentRegistry, prepared: PreparedRun) -> Tool
                 notes.push(if secs > 0 { format!("{note} after {secs}s wait") } else { note });
                 last_failure = Some(out);
                 // Timeline: the continuation cooldown (design §1.2,
-                // `retry_wait` in the supervisor's scope, `cont` above).
+                // `retry_wait` in the supervisor's scope). It carries the
+                // continuation it leads to, so the strip shows the real count.
                 let cooldown = timeline.span(
                     crate::agent::worker_timeline::Phase::RetryWait,
-                    crate::agent::worker_timeline::Ids::new().with_dispatch(dispatch),
+                    crate::agent::worker_timeline::Ids { cont: Some(auto_continues), ..Default::default() }.with_dispatch(dispatch),
                     None,
                 );
                 tokio::time::sleep(WAIT_UNIT * u32::try_from(secs).unwrap_or(u32::MAX)).await;
@@ -3775,7 +3785,8 @@ pub(crate) async fn run_body(reg: &AgentRegistry, prepared: PreparedRun) -> Tool
             _ => crate::agent::worker_timeline::Outcome::Error,
         },
     );
-    let _drained = timeline.flush();
+    // The wait runs on the blocking pool, not on this tokio worker (finding 22).
+    let _drained = timeline.flush_async().await;
     sg.done = true;
     // Fast: the worker has settled; this may close its repo's round.
     release_round(sg.round.take()).await;
@@ -5503,7 +5514,7 @@ mod tests {
             crate::provider::health::now(), Some(crate::provider::ErrorKind::Network),
             crate::provider::Diagnostic::from_error("provider transport failed: send timeout: no response headers after 60s")).unwrap();
         let block = crate::provider::health::snapshot(home.path()).block("alpha", "gpt-5.4").unwrap();
-        assert!(block.contains("recorded failure: no response headers after 60s (raw error text omitted)"), "{block}");
+        assert!(block.contains("recorded failure: no response headers before the timeout (raw error text omitted)"), "{block}");
         let secs = retry_in_secs(&block).expect("retry hint must still parse");
         assert!((1..=30).contains(&secs), "{secs}");
     }
@@ -6341,6 +6352,61 @@ pool = ['alpha/gpt-5.4', 'alpha/gpt-5.4-mini', 'beta/org/third', 'gamma/locked']
         assert_eq!(summary.data_quality, tl::DataQuality::Complete, "{summary:?}");
         assert!(summary.reconciled(), "{summary:?}");
         assert!(summary.wall.queue_ms > 0 || summary.wall.local_ms > 0, "{summary:?}");
+    }
+
+    /// Finding 1 / design §1.2: every spawn of one dispatch (auto-continue)
+    /// gets its own random `proc`, so attempt 2 is never "dead" because of
+    /// attempt 1's `proc_exit`, never pairs with attempt 1's span ids, and
+    /// both processes are counted.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn auto_continue_gives_every_spawn_a_fresh_proc_id() {
+        use crate::agent::worker_timeline as tl;
+        let script = format!(r#"
+            printf '%s\n' "$NANOPI_TIMELINE_PROC" >> "$(dirname "$6")/identities"
+            {}"#, flaky_worker("server", 1));
+        let (cwd, l) = guarded_launcher(&script);
+        let out = run_single(&l, &agent_fixture(), "fixed brief body", cwd.path(), None, None, None).await;
+        assert!(!out.is_error, "{}", out.content);
+        assert!(out.content.contains("auto-continue 1/3"), "{}", out.content);
+        let dir = PathBuf::from(out.metadata.as_ref().unwrap()["agent_dir"].as_str().unwrap());
+
+        let handed: Vec<tl::Id> = std::fs::read_to_string(dir.join("identities")).unwrap()
+            .lines().map(|l| tl::Id::from_hex(l).expect("proc id")).collect();
+        assert_eq!(handed.len(), 2, "two spawns");
+        assert_ne!(handed[0], handed[1], "each spawn gets its own proc id");
+
+        let journal = tl::read_lines(&dir);
+        let starts: Vec<tl::Id> = journal.iter().filter(|l| l.k == tl::Kind::ProcStart).filter_map(|l| l.target_proc).collect();
+        let exits: Vec<tl::Id> = journal.iter().filter(|l| l.k == tl::Kind::ProcExit).filter_map(|l| l.target_proc).collect();
+        assert_eq!(starts, handed, "proc_start names each handed-over id");
+        assert_eq!(exits, handed, "proc_exit pairs with its own proc_start");
+
+        // Replay the two children on top of the supervisor's real lines:
+        // both number their spans from 0, attempt 1 dies with its tool open.
+        let supervisor: Vec<tl::TimelineLine> = journal.iter().filter(|l| l.k != tl::Kind::RunEnd).cloned().collect();
+        let start2 = supervisor.iter().filter(|l| l.k == tl::Kind::ProcStart).nth(1).unwrap().clone();
+        let exit2_pos = supervisor.iter().rposition(|l| l.k == tl::Kind::ProcExit).unwrap();
+        let mut mid: Vec<tl::TimelineLine> = supervisor[..exit2_pos].to_vec();
+        let first_start = supervisor.iter().find(|l| l.k == tl::Kind::ProcStart).unwrap();
+        mid.push(tl::TimelineLine::new(tl::Kind::Boot, handed[0], 0, 0).at(first_start.at));
+        mid.push(tl::TimelineLine::new(tl::Kind::Begin, handed[0], 1, 1).at(first_start.at + 1).span(0, tl::Phase::Tool).tool(tl::ToolKind::Bash));
+        mid.push(tl::TimelineLine::new(tl::Kind::Boot, handed[1], 0, 0).at(start2.at));
+        mid.push(tl::TimelineLine::new(tl::Kind::Begin, handed[1], 1, 1).at(start2.at + 1).span(0, tl::Phase::Tool).tool(tl::ToolKind::Bash));
+        let view = tl::live_view(&mid, start2.mono + 5);
+        assert_eq!(view.proc, Some(handed[1]), "{view:?}");
+        assert_ne!(view.liveness, tl::Liveness::Dead, "attempt 2 is alive: {view:?}");
+        assert_eq!(view.state, tl::LiveState::Tool, "{view:?}");
+
+        mid.push(tl::TimelineLine::new(tl::Kind::End, handed[1], 2, 3).at(start2.at + 3).span(0, tl::Phase::Tool).tool(tl::ToolKind::Bash).outcome(tl::Outcome::Ok));
+        let mut all = mid.clone();
+        all.extend(journal[exit2_pos..].iter().cloned());
+        let summary = tl::aggregate(&all);
+        assert_eq!(summary.counts.procs, 2, "{summary:?}");
+        let tool_tops: Vec<_> = summary.top.iter().filter(|t| t.ph == tl::Phase::Tool).collect();
+        assert!(tool_tops.iter().any(|t| t.closed && t.ms == 2), "attempt 2's end closes its own begin: {tool_tops:?}");
+        assert!(tool_tops.iter().filter(|t| t.closed).all(|t| t.ms == 2 && t.proc == handed[1]), "no cross-attempt pairing: {tool_tops:?}");
+        assert!(summary.reconciled(), "{summary:?}");
     }
 
     #[cfg(unix)]

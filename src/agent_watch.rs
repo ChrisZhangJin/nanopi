@@ -148,20 +148,75 @@ pub fn timeline_scan_due(last_read: Option<Instant>, now: Instant, visible: bool
 /// from the journal lines already in memory (design §3.2): provider retries in
 /// the last 10 minutes of the current process, their planned wait, and the
 /// dispatch's continuation count. Numbers only.
+///
+/// `now_mono` is on the supervisor's axis; a child's `mono` is on its own
+/// process clock. Each retry is projected onto the supervisor axis through
+/// the reducer's [`Projection`](crate::agent::worker_timeline::Projection);
+/// a child that cannot be placed (no `proc_start`) is measured on its own
+/// axis, with its last line as "now" (finding 3). `cont` is the supervisor's
+/// count from the last `proc_start`, never a child's own line.
 pub fn retry_counters(lines: &[crate::agent::worker_timeline::TimelineLine], now_mono: u64) -> (u64, u64, u64) {
-    use crate::agent::worker_timeline::{Kind, Phase};
-    let Some(proc) = lines.iter().rev().find(|l| l.k == Kind::Boot).map(|l| l.proc) else { return (0, 0, 0) };
+    use crate::agent::worker_timeline::{Kind, Phase, Projection};
+    let cont = lines.iter().rev().find(|l| l.k == Kind::ProcStart).and_then(|l| l.cont).map_or(0, u64::from);
+    let Some(proc) = lines.iter().rev().find(|l| l.k == Kind::Boot).map(|l| l.proc) else { return (0, 0, cont) };
+    let projection = Projection::new(lines);
+    let own_now = lines.iter().filter(|l| l.proc == proc).map(|l| l.mono).max().unwrap_or(0);
+    let age = |mono: u64| match projection.mono(proc, mono) {
+        Some(at) => i64::try_from(now_mono).unwrap_or(i64::MAX).saturating_sub(at).max(0).unsigned_abs(),
+        None => own_now.saturating_sub(mono),
+    };
     let window = 10 * 60_000;
     let mut count = 0u64;
     let mut wait = 0u64;
     for l in lines.iter().filter(|l| l.k == Kind::Begin && l.ph == Some(Phase::RetryWait) && l.proc == proc) {
-        if now_mono.saturating_sub(l.mono) <= window {
+        if age(l.mono) <= window {
             count += 1;
             wait += l.wait_ms.unwrap_or(0);
         }
     }
-    let cont = lines.iter().rev().find_map(|l| l.cont).map_or(0, u64::from);
     (count, wait, cont)
+}
+
+/// The reconciled unknown share for `unknown_high`, from the journal lines
+/// the incremental reader already holds (finding 10): no file is re-read.
+/// The reducer runs again only when lines changed since the last call, and
+/// at most once per [`UNKNOWN_EVERY`] while they keep changing (the rule
+/// needs ten minutes of coverage, so a 10 s old share is fresh enough).
+#[derive(Debug, Default)]
+pub struct UnknownCache {
+    /// `(line count, last line's (proc, seq))` the value was computed from.
+    seen: Option<(usize, Option<(crate::agent::worker_timeline::Id, u64)>)>,
+    at: Option<Instant>,
+    value: Option<(Option<f64>, u64, u64)>,
+    /// How many times the reducer actually ran (tests).
+    pub computed: u64,
+}
+
+/// Minimum spacing between two `unknown_high` reductions of one agent.
+pub const UNKNOWN_EVERY: Duration = Duration::from_secs(10);
+
+pub fn unknown_share(
+    lines: &[crate::agent::worker_timeline::TimelineLine],
+    cache: &mut UnknownCache,
+    now: Instant,
+) -> Option<(Option<f64>, u64, u64)> {
+    let key = (lines.len(), lines.last().map(|l| (l.proc, l.seq)));
+    if cache.seen == Some(key) {
+        return cache.value;
+    }
+    if cache.value.is_some() && cache.at.is_some_and(|t| now < t + UNKNOWN_EVERY) {
+        return cache.value;
+    }
+    cache.seen = Some(key);
+    cache.at = Some(now);
+    cache.value = if lines.is_empty() {
+        None
+    } else {
+        cache.computed += 1;
+        let sum = crate::agent::worker_timeline::aggregate(lines);
+        Some((sum.unknown_pct(), sum.unknown_ms, sum.coverage_ms))
+    };
+    cache.value
 }
 
 /// Whether the active tool or job has produced output (design §3.2): the
@@ -184,7 +239,7 @@ pub fn read_timeline(
     lines: &mut Vec<crate::agent::worker_timeline::TimelineLine>,
     now_mono: u64,
 ) -> crate::agent::worker_timeline::LiveView {
-    use crate::agent::worker_timeline::{live_view, LiveSnapshot, LIVE_FILE};
+    use crate::agent::worker_timeline::{live_view, LiveSnapshot, Projection, LIVE_FILE};
     let poll = reader.poll();
     if poll.reset {
         lines.clear();
@@ -197,7 +252,7 @@ pub fn read_timeline(
         if meta.len() <= 4096 {
             if let Ok(text) = std::fs::read_to_string(&path) {
                 if let Ok(snapshot) = serde_json::from_str::<LiveSnapshot>(&text) {
-                    view.apply_snapshot(&snapshot, now_mono);
+                    view.apply_snapshot(&snapshot, &Projection::new(lines), now_mono);
                 }
             }
         }
@@ -808,8 +863,14 @@ pub enum Severity {
 pub struct Finding {
     pub rule: Rule,
     pub severity: Severity,
-    /// Agent id (the scope of the dedup key, design §3.1).
+    /// Agent id the finding is about (used in messages).
     pub agent: String,
+    /// Dispatch the finding belongs to (hex id of the live view's dispatch).
+    /// Empty when unknown; the notifier then uses its scan group.
+    pub dispatch: String,
+    /// Dedup scope within the dispatch (design §3.1): the span, request or
+    /// job lane the finding is about, else the agent id.
+    pub scope: String,
     /// Observed value and threshold, with their unit: `ms`, `count` or `pct`.
     pub observed: u64,
     pub threshold: u64,
@@ -929,15 +990,20 @@ pub fn evaluate(e: &Evidence, t: &Thresholds) -> Vec<Finding> {
     let mut out = Vec::new();
     let Some(v) = e.view.as_ref() else { return out };
     let agent = e.agent.as_str();
-    let mut push = |rule, severity, observed, threshold, unit, message: String| {
-        out.push(Finding { rule, severity, agent: agent.to_string(), observed, threshold, unit, message });
+    // Dedup key parts (finding 21): the real dispatch id, and a scope per
+    // span / request / job lane so two overruns in one agent stay apart.
+    let dispatch = v.dispatch.map(|d| d.to_hex()).unwrap_or_default();
+    let proc = v.proc.map(|p| p.short()).unwrap_or_default();
+    let span_scope = |s: &crate::agent::worker_timeline::LiveSpan| format!("{agent}/{proc}/{}:{}", s.ph.label(), s.id);
+    let mut push = |rule, severity, observed, threshold, unit, scope: String, message: String| {
+        out.push(Finding { rule, severity, agent: agent.to_string(), dispatch: dispatch.clone(), scope, observed, threshold, unit, message });
     };
 
     // stream_silence: an open body whose content progress is old.
-    if v.active.iter().any(|s| s.ph == Phase::Body) {
+    if let Some(body) = v.active.iter().find(|s| s.ph == Phase::Body) {
         if v.progress_age_ms >= t.stream_silence_ms {
             let severity = if v.progress_age_ms >= 2 * t.stream_silence_ms { Severity::Warn } else { Severity::Info };
-            push(Rule::StreamSilence, severity, v.progress_age_ms, t.stream_silence_ms, Unit::Ms,
+            push(Rule::StreamSilence, severity, v.progress_age_ms, t.stream_silence_ms, Unit::Ms, span_scope(body),
                 render(agent, format!("response stream quiet {}", format_hms(v.progress_age_ms))));
         }
     }
@@ -946,7 +1012,7 @@ pub fn evaluate(e: &Evidence, t: &Thresholds) -> Vec<Finding> {
     if let Some(h) = v.active.iter().find(|s| s.ph == Phase::Headers) {
         if h.ms >= t.headers_slow_ms {
             let try_no = h.try_.unwrap_or(0);
-            push(Rule::HeadersSlow, Severity::Info, h.ms, t.headers_slow_ms, Unit::Ms,
+            push(Rule::HeadersSlow, Severity::Info, h.ms, t.headers_slow_ms, Unit::Ms, span_scope(h),
                 render(agent, format!("waiting {} for response headers (try {try_no})", format_hms(h.ms))));
         }
     }
@@ -963,13 +1029,13 @@ pub fn evaluate(e: &Evidence, t: &Thresholds) -> Vec<Finding> {
         // Output progress lowers the severity one step, as §3.2 says.
         if tool.ms >= t.tool_overrun_min_ms && tool.ms > limit {
             let severity = if e.tool_has_output { Severity::Info } else { Severity::Warn };
-            push(Rule::ToolOverrun, severity, tool.ms, limit, Unit::Ms,
+            push(Rule::ToolOverrun, severity, tool.ms, limit, Unit::Ms, span_scope(tool),
                 render(agent, format!("{class} running {}, longer than the usual limit {}", format_hms(tool.ms), format_hms(limit))));
         }
         // tool_silent: bash/job only, process alive, long quiet.
         if matches!(class, "bash" | "job_start") && v.liveness == Liveness::Alive && v.quiet_ms >= t.tool_silent_ms {
             let severity = if v.quiet_ms >= 2 * t.tool_silent_ms { Severity::Warn } else { Severity::Info };
-            push(Rule::ToolSilent, severity, v.quiet_ms, t.tool_silent_ms, Unit::Ms,
+            push(Rule::ToolSilent, severity, v.quiet_ms, t.tool_silent_ms, Unit::Ms, span_scope(tool),
                 render(agent, format!("{class} has printed nothing for {} (process alive)", format_hms(v.quiet_ms))));
         }
     }
@@ -981,32 +1047,33 @@ pub fn evaluate(e: &Evidence, t: &Thresholds) -> Vec<Finding> {
     let heartbeat_ok = v.heartbeat_age_ms < t.heartbeat_lost_ms;
     if !waiting && tool.is_none() && heartbeat_ok && v.progress_age_ms >= t.no_progress_ms {
         let severity = if v.progress_age_ms >= 2 * t.no_progress_ms { Severity::Warn } else { Severity::Info };
-        push(Rule::NoProgress, severity, v.progress_age_ms, t.no_progress_ms, Unit::Ms,
+        push(Rule::NoProgress, severity, v.progress_age_ms, t.no_progress_ms, Unit::Ms, format!("{agent}/{proc}"),
             render(agent, format!("no progress for {} (heartbeats normal, phase: {})", format_hms(v.progress_age_ms), v.state.label())));
     }
 
     // heartbeat_lost_alive: the supervisor's handle says alive but the
     // heartbeat is old. A clock jump suppresses it (design §3.2).
-    if v.liveness == Liveness::Alive && v.heartbeat_age_ms > t.heartbeat_lost_ms && !e.clock_jump {
-        push(Rule::HeartbeatLostAlive, Severity::Warn, v.heartbeat_age_ms, t.heartbeat_lost_ms, Unit::Ms,
+    let clock_jump = e.clock_jump || v.clock_jump;
+    if v.liveness == Liveness::Alive && v.heartbeat_age_ms > t.heartbeat_lost_ms && !clock_jump {
+        push(Rule::HeartbeatLostAlive, Severity::Warn, v.heartbeat_age_ms, t.heartbeat_lost_ms, Unit::Ms, format!("{agent}/{proc}"),
             render(agent, format!("no heartbeat for {} but the process is alive", format_hms(v.heartbeat_age_ms))));
     }
 
     // process_dead: the handle is dead while the registry still says live.
     if v.liveness == Liveness::Dead && !v.state.is_terminal() && !e.exiting {
-        push(Rule::ProcessDead, Severity::Warn, 0, 0, Unit::Count,
+        push(Rule::ProcessDead, Severity::Warn, 0, 0, Unit::Count, format!("{agent}/{proc}"),
             render(agent, "worker process exited without a final state".into()));
     }
 
     // same_failing_call: a fingerprint failed `same_failing_calls` times in a row.
     if e.same_call_failures >= t.same_failing_calls {
-        push(Rule::SameFailingCall, Severity::Warn, e.same_call_failures, t.same_failing_calls, Unit::Count,
-            render(agent, format!("the same bash call failed {} times in a row", e.same_call_failures)));
+        push(Rule::SameFailingCall, Severity::Warn, e.same_call_failures, t.same_failing_calls, Unit::Count, agent.to_string(),
+            render(agent, format!("the same tool call failed {} times in a row", e.same_call_failures)));
     }
 
     // edit_failures: consecutive edit/write errors.
     if e.edit_failures >= t.edit_failures {
-        push(Rule::EditFailures, Severity::Warn, e.edit_failures, t.edit_failures, Unit::Count,
+        push(Rule::EditFailures, Severity::Warn, e.edit_failures, t.edit_failures, Unit::Count, agent.to_string(),
             render(agent, format!("{} edit/write failures in a row", e.edit_failures)));
     }
 
@@ -1015,14 +1082,14 @@ pub fn evaluate(e: &Evidence, t: &Thresholds) -> Vec<Finding> {
         || e.retry_wait_ms >= t.retry_storm_wait_ms
         || e.continuations >= t.retry_storm_cont;
     if storm && v.retry.is_some() {
-        push(Rule::RetryStorm, Severity::Warn, e.retries_10m, t.retry_storm_count, Unit::Count,
+        push(Rule::RetryStorm, Severity::Warn, e.retries_10m, t.retry_storm_count, Unit::Count, agent.to_string(),
             render(agent, format!("{} provider retries in 10m, {} of waiting", e.retries_10m, format_hms(e.retry_wait_ms))));
     }
 
     // unknown_high: too much of the elapsed time is unaccounted for.
     if let Some(pct) = e.unknown_pct {
         if pct > t.unknown_pct as f64 && e.unknown_ms >= t.unknown_min_ms && e.coverage_ms >= 600_000 {
-            push(Rule::UnknownHigh, Severity::Info, pct.round() as u64, t.unknown_pct, Unit::Pct,
+            push(Rule::UnknownHigh, Severity::Info, pct.round() as u64, t.unknown_pct, Unit::Pct, agent.to_string(),
                 render(agent, format!("{}% of elapsed time is unaccounted", pct.round() as u64)));
         }
     }
@@ -1053,11 +1120,15 @@ pub struct DedupKey {
     pub scope: String,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Reported {
     /// Observed value at the last report: the next report needs it doubled.
     observed: u64,
     at: Instant,
+    /// Scan group that produced the key: only that group's scans clear it.
+    group: String,
+    /// Agent id, for the `cleared` line.
+    agent: String,
 }
 
 /// What the notifier wants printed this tick.
@@ -1073,43 +1144,53 @@ pub enum Notice {
 /// Deduplicates findings across scans (design §3.1). Memory only.
 ///
 /// A key reports once when first seen. It reports again only when its observed
-/// value doubles since the last report, or after [`WATCHDOG_COOLDOWN`] while the
-/// condition still holds. When it stops holding, one `Cleared` info is emitted.
+/// value strictly grows to at least double the last report (a zero-observed
+/// finding such as `process_dead` therefore reports once), or after
+/// [`WATCHDOG_COOLDOWN`] while the condition still holds. When it stops
+/// holding, one `Cleared` info is emitted.
 #[derive(Debug, Default)]
 pub struct WatchdogNotifier {
     active: std::collections::HashMap<DedupKey, Reported>,
 }
 
 impl WatchdogNotifier {
-    /// Feed the findings of one scan. `dispatch` scopes the keys. Returns the
-    /// notices to print, in a stable order.
-    pub fn observe(&mut self, dispatch: &str, findings: &[Finding], now: Instant) -> Vec<Notice> {
+    /// Feed the findings of one complete scan. `group` names the scan (the
+    /// TUI's watchdog pass); a finding's own `dispatch` and `scope` form the
+    /// key, and `group` stands in for an unknown dispatch. Keys of this group
+    /// that are not found again clear. Returns the notices, in a stable order.
+    pub fn observe(&mut self, group: &str, findings: &[Finding], now: Instant) -> Vec<Notice> {
         let mut notices = Vec::new();
         let mut seen = std::collections::HashSet::new();
         for f in findings {
-            let key = DedupKey { dispatch: dispatch.to_string(), rule: f.rule, scope: f.agent.clone() };
-            seen.insert(key.clone());
+            let dispatch = if f.dispatch.is_empty() { group.to_string() } else { f.dispatch.clone() };
+            let scope = if f.scope.is_empty() { f.agent.clone() } else { f.scope.clone() };
+            let key = DedupKey { dispatch, rule: f.rule, scope };
+            if !seen.insert(key.clone()) {
+                continue;
+            }
             let report = match self.active.get(&key) {
                 None => true,
-                Some(prev) => f.observed >= prev.observed.saturating_mul(2) || now.saturating_duration_since(prev.at) >= WATCHDOG_COOLDOWN,
+                Some(prev) => {
+                    let grew = f.observed > prev.observed && f.observed >= prev.observed.saturating_mul(2);
+                    grew || now.saturating_duration_since(prev.at) >= WATCHDOG_COOLDOWN
+                }
             };
             if report {
-                self.active.insert(key.clone(), Reported { observed: f.observed, at: now });
+                self.active.insert(key.clone(), Reported { observed: f.observed, at: now, group: group.to_string(), agent: f.agent.clone() });
                 notices.push(Notice::Report { key, severity: f.severity, message: f.message.clone() });
             }
         }
         // A key that was active and is no longer found has cleared.
-        let cleared: Vec<DedupKey> = self
+        let mut cleared: Vec<(DedupKey, String)> = self
             .active
-            .keys()
-            .filter(|k| k.dispatch == dispatch && !seen.contains(*k))
-            .cloned()
+            .iter()
+            .filter(|(k, r)| r.group == group && !seen.contains(*k))
+            .map(|(k, r)| (k.clone(), r.agent.clone()))
             .collect();
-        let mut cleared = cleared;
-        cleared.sort_by(|a, b| a.scope.cmp(&b.scope).then(a.rule.label().cmp(b.rule.label())));
-        for key in cleared {
+        cleared.sort_by(|a, b| a.0.scope.cmp(&b.0.scope).then(a.0.rule.label().cmp(b.0.rule.label())));
+        for (key, agent) in cleared {
             self.active.remove(&key);
-            let message = format!("{}: {} cleared", key.scope, key.rule.label());
+            let message = format!("{agent}: {} cleared", key.rule.label());
             notices.push(Notice::Cleared { key, message });
         }
         notices
@@ -1195,11 +1276,50 @@ mod watchdog_tests {
         assert!(run(&ev(at)).contains(&Rule::StreamSilence));
     }
 
+    /// Finding 5: heartbeat-only samples (no `bytes`, only `quiet_ms`) keep
+    /// the process looking alive but do not reset content progress, so a
+    /// server that pings every few seconds still trips `stream_silence`. A
+    /// byte sample is dated at its last content byte (`mono - quiet_ms`).
+    #[test]
+    fn stream_silence_fires_through_sse_heartbeats() {
+        let p = id(1);
+        let mut body = vec![
+            TimelineLine::new(Kind::Boot, p, 1, 0),
+            TimelineLine::new(Kind::Begin, p, 2, 0).span(0, Phase::Body),
+            TimelineLine::new(Kind::Progress, p, 3, 1_000).span(0, Phase::Body).fields(Fields { bytes: Some(10), quiet_ms: Some(0), ..Fields::default() }),
+        ];
+        // Pings every 30 s for 90 s: liveness samples, no content.
+        for (i, at) in [31_000u64, 61_000, 91_000].into_iter().enumerate() {
+            body.push(TimelineLine::new(Kind::Progress, p, 4 + i as u64, at).span(0, Phase::Body)
+                .fields(Fields { quiet_ms: Some(at - 1_000), ..Fields::default() }));
+        }
+        let view = live_view(&body, 91_000);
+        assert_eq!(view.heartbeat_age_ms, 0, "pings keep the heartbeat fresh");
+        assert_eq!(view.progress_age_ms, 90_000, "but not content progress");
+        assert!(run(&ev(view.clone())).contains(&Rule::StreamSilence));
+        assert_eq!(view.active[0].quiet_ms, Some(90_000), "per-span quiet since the last content byte");
+        // A rate-limited byte sample written late is dated at its last byte.
+        body.push(TimelineLine::new(Kind::Progress, p, 9, 95_000).span(0, Phase::Body)
+            .fields(Fields { bytes: Some(20), quiet_ms: Some(4_000), ..Fields::default() }));
+        let view = live_view(&body, 95_000);
+        assert_eq!(view.progress_age_ms, 4_000);
+        assert!(!run(&ev(view)).contains(&Rule::StreamSilence));
+    }
+
     #[test]
     fn headers_slow_fires_at_threshold_and_not_just_below() {
         let lines = open_span(Phase::Headers, None, 0);
-        assert!(!run(&ev(live_view(&lines, 179_999))).contains(&Rule::HeadersSlow));
-        assert!(run(&ev(live_view(&lines, 180_000))).contains(&Rule::HeadersSlow));
+        assert!(!run(&ev(live_view(&lines, 44_999))).contains(&Rule::HeadersSlow));
+        assert!(run(&ev(live_view(&lines, 45_000))).contains(&Rule::HeadersSlow));
+    }
+
+    /// Finding 7: with the shipped defaults the rule is reachable — it fires
+    /// while a `headers` span is still inside the adapters' header timeout.
+    #[test]
+    fn headers_slow_default_fires_before_the_header_timeout() {
+        let cap = crate::provider::HEADER_TIMEOUT.as_millis() as u64;
+        let lines = open_span(Phase::Headers, None, 0);
+        assert!(run(&ev(live_view(&lines, cap - 1))).contains(&Rule::HeadersSlow));
     }
 
     #[test]
@@ -1385,6 +1505,8 @@ mod watchdog_tests {
             rule,
             severity: Severity::Warn,
             agent: "a3".into(),
+            dispatch: String::new(),
+            scope: String::new(),
             observed,
             threshold: 1,
             unit: Unit::Ms,
@@ -1485,6 +1607,141 @@ mod watchdog_tests {
         assert!(!rules.contains(&Rule::HeartbeatLostAlive));
         // Sanity: the view itself reports the handle dead.
         assert_eq!(live_view(&dead_lines, 200_000).liveness, Liveness::Dead);
+    }
+
+    /// A supervisor that has been up an hour, a child on its own clock: the
+    /// supervisor's `proc_start` places the child, then 5 retries.
+    fn long_uptime_retries(cont: u32) -> (Vec<TimelineLine>, u64) {
+        const UPTIME: u64 = 3_600_000;
+        const WALL: u64 = 1_700_000_000_000;
+        let sup = id(9);
+        let child = id(1);
+        let d = id(7);
+        let mut lines = vec![
+            TimelineLine::new(Kind::RunStart, sup, 0, UPTIME).at(WALL).dispatch(d),
+            TimelineLine::new(Kind::ProcStart, sup, 1, UPTIME + 100).at(WALL + 100).dispatch(d).target(child)
+                .ids(Ids { attempt: Some(1), cont: Some(cont), ..Ids::default() }),
+            TimelineLine::new(Kind::Boot, child, 0, 50).at(WALL + 150),
+        ];
+        for n in 0..5u64 {
+            let mono = 1_000 + n * 60_000;
+            lines.push(
+                TimelineLine::new(Kind::Begin, child, 1 + n, mono).at(WALL + 100 + mono).span(u32::try_from(n).unwrap(), Phase::RetryWait)
+                    .ids(Ids { req: Some(1), try_: Some(u32::try_from(n).unwrap()), ..Ids::default() })
+                    .fields(Fields { wait_ms: Some(10_000), ..Fields::failure(Some(429), None) }),
+            );
+        }
+        // "now" on the supervisor axis: one minute after the last retry.
+        (lines, UPTIME + 100 + 1_000 + 5 * 60_000)
+    }
+
+    /// Finding 3: the 10-minute window compares projected times, so a TUI up
+    /// for an hour still counts the child's retries; `cont` is the
+    /// supervisor's real count, not the child's `boot` hardcode.
+    #[test]
+    fn retry_storm_fires_for_five_retries_when_the_tui_has_been_up_long() {
+        let (lines, now) = long_uptime_retries(0);
+        let (count, wait, cont) = retry_counters(&lines, now);
+        assert_eq!((count, wait, cont), (5, 50_000, 0));
+        let view = live_view(&lines, now);
+        assert!(view.retry.is_some(), "{view:?}");
+        let e = Evidence { agent: "a3".into(), view: Some(view), retries_10m: count, retry_wait_ms: wait, continuations: cont, ..Evidence::default() };
+        assert!(run(&e).contains(&Rule::RetryStorm));
+        // Ten minutes later only the newest retries are in the window.
+        let (count, _, _) = retry_counters(&lines, now + 10 * 60_000 - 60_000 * 2 + 1);
+        assert!(count < 5, "old retries age out: {count}");
+
+        let (lines, now) = long_uptime_retries(2);
+        let (_, _, cont) = retry_counters(&lines, now);
+        assert_eq!(cont, 2, "continuation counter from proc_start");
+        let view = live_view(&lines, now);
+        assert_eq!(view.cont, Some(2), "the view's continuation comes from proc_start");
+        assert_eq!(view.attempt, Some(1));
+    }
+
+    /// Finding 6: a clock jump in the live process reaches the evidence, and
+    /// heartbeat_lost_alive stays quiet across that window.
+    #[test]
+    fn heartbeat_lost_alive_is_suppressed_in_a_clock_jump_window() {
+        let sup = id(9);
+        let child = id(1);
+        let d = id(7);
+        const WALL: u64 = 1_700_000_000_000;
+        let lines = vec![
+            TimelineLine::new(Kind::RunStart, sup, 0, 0).at(WALL).dispatch(d),
+            TimelineLine::new(Kind::ProcStart, sup, 1, 100).at(WALL + 100).dispatch(d).target(child),
+            TimelineLine::new(Kind::Boot, child, 0, 0).at(WALL + 100),
+            // Wall clock steps back an hour while the monotone clock advances.
+            TimelineLine::new(Kind::Progress, child, 1, 5_000).at(WALL + 5_000 - 3_600_000),
+        ];
+        let view = live_view(&lines, 200_000);
+        assert!(view.clock_jump, "{view:?}");
+        assert_eq!(view.liveness, Liveness::Alive);
+        assert!(view.heartbeat_age_ms > Thresholds::default().heartbeat_lost_ms);
+        // Built the way the TUI builds it.
+        let e = Evidence { agent: "a3".into(), clock_jump: view.clock_jump, view: Some(view.clone()), ..Evidence::default() };
+        assert!(!run(&e).contains(&Rule::HeartbeatLostAlive), "suppressed in a clock-jump window");
+        // Even a caller that forgets the flag cannot lose the suppression.
+        assert!(!run(&ev(view)).contains(&Rule::HeartbeatLostAlive));
+    }
+
+    /// Finding 20: a zero-observed finding (process_dead) reports once, not
+    /// on every 1 Hz scan; it reports again only after the cooldown.
+    #[test]
+    fn zero_observed_findings_report_once_until_the_cooldown() {
+        let t0 = Instant::now();
+        let mut n = WatchdogNotifier::default();
+        let dead = finding(Rule::ProcessDead, 0);
+        let reports = |out: Vec<Notice>| out.iter().filter(|x| matches!(x, Notice::Report { .. })).count();
+        assert_eq!(reports(n.observe("watchdog", &[dead.clone()], t0)), 1);
+        for s in 1..=120u64 {
+            assert_eq!(reports(n.observe("watchdog", &[dead.clone()], t0 + Duration::from_secs(s))), 0, "scan {s}");
+        }
+        assert_eq!(reports(n.observe("watchdog", &[dead], t0 + WATCHDOG_COOLDOWN)), 1, "cooldown re-reports");
+        // A non-zero value that does not strictly grow and double stays quiet.
+        let mut n = WatchdogNotifier::default();
+        assert_eq!(reports(n.observe("watchdog", &[finding(Rule::StreamSilence, 60_000)], t0)), 1);
+        assert_eq!(reports(n.observe("watchdog", &[finding(Rule::StreamSilence, 119_999)], t0)), 0);
+        assert_eq!(reports(n.observe("watchdog", &[finding(Rule::StreamSilence, 120_000)], t0)), 1);
+    }
+
+    /// Finding 21: the key is `(dispatch, rule, scope)` with the real dispatch
+    /// and a per-span scope: two overrunning tools of one agent are two keys,
+    /// and the same tool in a new dispatch is a new key.
+    #[test]
+    fn dedup_key_uses_the_real_dispatch_and_span_scope() {
+        let p = id(1);
+        let sup = id(9);
+        let d = id(7);
+        let mut lines = vec![
+            TimelineLine::new(Kind::RunStart, sup, 0, 0).dispatch(d),
+            TimelineLine::new(Kind::ProcStart, sup, 1, 0).dispatch(d).target(p),
+            TimelineLine::new(Kind::Boot, p, 0, 0),
+            TimelineLine::new(Kind::Begin, p, 1, 0).span(4, Phase::Tool).tool(ToolKind::Bash),
+        ];
+        let f1 = evaluate(&ev(live_view(&lines, 3 * 60 * 60_000)), &Thresholds::default());
+        let over1 = f1.iter().find(|f| f.rule == Rule::ToolOverrun).expect("overrun").clone();
+        assert_eq!(over1.dispatch, d.to_hex(), "the real dispatch id");
+        assert!(over1.scope.contains("tool:4"), "{}", over1.scope);
+        lines.push(TimelineLine::new(Kind::End, p, 2, 3 * 60 * 60_000).span(4, Phase::Tool).tool(ToolKind::Bash).outcome(Outcome::Ok));
+        lines.push(TimelineLine::new(Kind::Begin, p, 3, 3 * 60 * 60_000).span(5, Phase::Tool).tool(ToolKind::Bash));
+        let f2 = evaluate(&ev(live_view(&lines, 6 * 60 * 60_000)), &Thresholds::default());
+        let over2 = f2.iter().find(|f| f.rule == Rule::ToolOverrun).expect("overrun").clone();
+        assert_ne!(over1.scope, over2.scope, "a different tool span is a different scope");
+
+        let t0 = Instant::now();
+        let mut n = WatchdogNotifier::default();
+        let reports = |out: &[Notice]| out.iter().filter(|x| matches!(x, Notice::Report { .. })).count();
+        assert_eq!(reports(&n.observe("watchdog", &[over1.clone()], t0)), 1);
+        // The second tool is reported, not swallowed by the first key …
+        let out = n.observe("watchdog", &[over2.clone()], t0 + Duration::from_secs(1));
+        assert_eq!(reports(&out), 1, "{out:?}");
+        // … and the first one clears.
+        assert!(out.iter().any(|x| matches!(x, Notice::Cleared { key, message } if key.scope == over1.scope && message == "a3: tool_overrun cleared")));
+        if let Some(Notice::Report { key, .. }) = out.iter().find(|x| matches!(x, Notice::Report { .. })) {
+            assert_eq!(key.dispatch, d.to_hex());
+            assert_eq!(key.scope, over2.scope);
+        }
     }
 }
 
@@ -1773,6 +2030,8 @@ mod privacy_and_baseline_tests {
             rule: Rule::SameFailingCall,
             severity: Severity::Warn,
             agent: "a3".into(),
+            dispatch: String::new(),
+            scope: String::new(),
             observed: 3,
             threshold: 3,
             unit: Unit::Count,
@@ -1906,7 +2165,8 @@ mod privacy_and_baseline_tests {
 /// (design §3.2 `edit_failures`). Reads the tool name and `is_error` only; a
 /// success of either tool resets the run, and no argument or output text is
 /// kept. Also returns, for `same_failing_call`, the fingerprint of the most
-/// recent run of identical failing bash calls, computed with `key` in memory.
+/// recent run of identical failing calls (any tool), computed with `key` in
+/// memory.
 pub fn failure_runs(transcript: &std::path::Path, key: &RunKey, from: u64) -> (u64, u64) {
     use std::io::{Read, Seek, SeekFrom};
     let Ok(mut file) = std::fs::File::open(transcript) else { return (0, 0) };
@@ -1939,17 +2199,18 @@ pub fn failure_runs(transcript: &std::path::Path, key: &RunKey, from: u64) -> (u
                 if matches!(name.as_str(), "edit" | "write") {
                     edit_run = if failed { edit_run + 1 } else { 0 };
                 }
-                if name == "bash" {
-                    match (failed, fp) {
-                        (true, Some(f)) if same_fp == Some(f) => same_run += 1,
-                        (true, Some(f)) => {
-                            same_fp = Some(f);
-                            same_run = 1;
-                        }
-                        _ => {
-                            same_fp = None;
-                            same_run = 0;
-                        }
+                // Every tool, not only `bash` (design §3.3 "同一工具调用"):
+                // the fingerprint already covers the tool name, so a run is
+                // consecutive failures of one identical call of any tool.
+                match (failed, fp) {
+                    (true, Some(f)) if same_fp == Some(f) => same_run += 1,
+                    (true, Some(f)) => {
+                        same_fp = Some(f);
+                        same_run = 1;
+                    }
+                    _ => {
+                        same_fp = None;
+                        same_run = 0;
                     }
                 }
             }
@@ -1996,7 +2257,7 @@ mod transcript_feed_tests {
         let key = RunKey::random();
         let (edit, same) = failure_runs(&path, &key, 0);
         assert_eq!(edit, 4, "four edit failures in a row");
-        assert_eq!(same, 3, "the bash run is independent of later edit failures");
+        assert_eq!(same, 4, "the latest run is the four identical failing edits, not the bash run");
 
         // Same bash call three times in a row, last in the file.
         let mut tail = Vec::new();
@@ -2012,7 +2273,7 @@ mod transcript_feed_tests {
         // No file the watchdog writes, and no finding built from the run, holds the secret.
         let finding = Finding {
             rule: Rule::SameFailingCall, severity: Severity::Warn, agent: "a3".into(),
-            observed: same, threshold: 3, unit: Unit::Count,
+            dispatch: String::new(), scope: String::new(), observed: same, threshold: 3, unit: Unit::Count,
             message: format!("a3: the same bash call failed {same} times in a row"),
         };
         let mut n = WatchdogNotifier::default();
@@ -2045,6 +2306,28 @@ mod transcript_feed_tests {
         assert_eq!(failure_runs(&path, &b, 0).1, 3, "the same run is counted under either key");
         // The raw value is run-keyed: a's fingerprint is not b's.
         assert_ne!(a.fingerprint("bash", &json!({"command":"make"})), b.fingerprint("bash", &json!({"command":"make"})));
+    }
+
+    /// Finding 26: `same_failing_call` counts identical failing calls of any
+    /// tool, and a different call in between breaks the run.
+    #[test]
+    fn same_failing_call_tracks_every_tool() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut lines = Vec::new();
+        for i in 0..3 {
+            let id = format!("r{i}");
+            lines.push(json!({"type":"tool_call","id":id,"tool_name":"read","arguments":{"path":"missing.rs"}}));
+            lines.push(json!({"type":"tool_result","tool_call_id":id,"is_error":true}));
+        }
+        let path = write_transcript(dir.path(), &lines);
+        assert_eq!(failure_runs(&path, &RunKey::random(), 0).1, 3, "three identical failing reads");
+
+        // A different failing call in the middle restarts the run.
+        let mut mixed = lines.clone();
+        mixed.insert(2, json!({"type":"tool_call","id":"g","tool_name":"grep","arguments":{"pattern":"x"}}));
+        mixed.insert(3, json!({"type":"tool_result","tool_call_id":"g","is_error":true}));
+        let path = write_transcript(dir.path(), &mixed);
+        assert_eq!(failure_runs(&path, &RunKey::random(), 0).1, 2, "the grep failure broke the read run");
     }
 
     /// A success resets the edit run.
@@ -2137,6 +2420,20 @@ pub fn update_baseline(
     seen: &mut RecordedCalls,
     now_ms: u64,
 ) -> bool {
+    update_baseline_mode(path, samples, seen, now_ms, "foreground")
+}
+
+/// [`update_baseline`] for one `mode` (`foreground` / `job`, design §6.7).
+pub fn update_baseline_mode(
+    path: &std::path::Path,
+    samples: &[(String, String, String, u64, [u8; 16])],
+    seen: &mut RecordedCalls,
+    now_ms: u64,
+    mode: &str,
+) -> bool {
+    if samples.iter().all(|s| seen.0.contains(&s.4)) {
+        return false;
+    }
     let mut file = load_baseline(path);
     let mut changed = false;
     for (scope, class, tool, ms, call) in samples {
@@ -2145,7 +2442,7 @@ pub fn update_baseline(
         }
         let entry = BaselineEntry {
             scope: scope.clone(), class: class.clone(), tool: tool.clone(),
-            mode: "foreground".into(), duration_ms: Vec::new(), used_at: now_ms,
+            mode: mode.into(), duration_ms: Vec::new(), used_at: now_ms,
         };
         record_success(&mut file, entry, *ms, now_ms);
         changed = true;
@@ -2160,6 +2457,235 @@ pub fn update_baseline(
 /// `None` while the key has fewer than [`BASELINE_MIN_SAMPLES`] samples.
 pub fn tool_p90(path: &std::path::Path, scope: &str, class: &str, tool: &str) -> Option<u64> {
     baseline_p90(&load_baseline(path), scope, class, tool, "foreground")
+}
+
+/// Plain command class per job id (hex), from `job_start` calls in a
+/// transcript tail: the call's command class, joined to the job id its
+/// result returned. Memory only; the command text is dropped here.
+fn job_classes(transcript: &std::path::Path) -> std::collections::HashMap<String, String> {
+    let (tail, _) = crate::mode::agents_strip::read_tail_lines(transcript);
+    let mut calls = std::collections::HashMap::<String, String>::new();
+    let mut out = std::collections::HashMap::new();
+    for line in &tail {
+        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        match v["type"].as_str() {
+            Some("tool_call") if v["tool_name"] == "job_start" => {
+                if let (Some(id), Some(cmd)) = (v["id"].as_str(), v["arguments"]["command"].as_str()) {
+                    calls.insert(id.to_string(), command_class(cmd));
+                }
+            }
+            Some("tool_result") => {
+                let Some(class) = v["tool_call_id"].as_str().and_then(|id| calls.remove(id)) else { continue };
+                let job = v["content"].as_str()
+                    .and_then(|c| serde_json::from_str::<Value>(c).ok())
+                    .and_then(|c| c["job"].as_str().map(str::to_string));
+                if let Some(job) = job {
+                    out.insert(job, class);
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The baseline key the active tool or job is judged against (finding 19):
+/// the same span `evaluate` picks for `tool_overrun`, keyed by its own tool,
+/// its command class (bash and jobs; other tools are their own class) and
+/// its mode — a running `read` is never judged against a bash p90, and a job
+/// against foreground runs. `(tool, plain class, mode)`; the class is
+/// hashed by the caller. `None` when there is no such span or its class is
+/// unknown.
+pub fn active_baseline_key(
+    view: &crate::agent::worker_timeline::LiveView,
+    lines: &[crate::agent::worker_timeline::TimelineLine],
+    transcript: &std::path::Path,
+) -> Option<(String, String, &'static str)> {
+    use crate::agent::worker_timeline::{Kind, Phase, ToolKind};
+    let span = view.active.iter().filter(|s| matches!(s.ph, Phase::Tool | Phase::Job)).max_by_key(|s| s.ms)?;
+    let kind = span.tool?;
+    if span.ph == Phase::Job {
+        let job = lines.iter().rev()
+            .filter(|l| l.k == Kind::Begin && l.ph == Some(Phase::Job) && l.id == Some(span.id))
+            .filter(|l| view.proc.is_none_or(|p| l.proc == p))
+            .find_map(|l| l.job)?;
+        let class = job_classes(transcript).remove(&job.to_hex())?;
+        return Some(("bash".into(), class, "job"));
+    }
+    match kind {
+        ToolKind::Bash => {
+            let (tail, _) = crate::mode::agents_strip::read_tail_lines(transcript);
+            let class = tail.iter().rev()
+                .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+                .find(|v| v["type"] == "tool_call" && v["tool_name"] == "bash")
+                .and_then(|v| v["arguments"]["command"].as_str().map(command_class))?;
+            Some(("bash".into(), class, "foreground"))
+        }
+        // Names outside the closed vocabulary are not baselined by kind.
+        ToolKind::Mcp | ToolKind::External => None,
+        other => Some((other.label().into(), String::new(), "foreground")),
+    }
+}
+
+/// p90 for an [`active_baseline_key`], hashing the class like the recorder
+/// does (bash/job classes are keyed; other tools use their own name).
+pub fn active_p90(path: &std::path::Path, local: &[u8], repo: &str, key: &(String, String, &'static str)) -> Option<u64> {
+    let (tool, class, mode) = key;
+    let scope = hex16(&keyed_label(local, repo));
+    let class = if class.is_empty() { tool.clone() } else { hex16(&keyed_label(local, class)) };
+    baseline_p90(&load_baseline(path), &scope, &class, tool, mode)
+}
+
+/// Successful job lane durations for the `mode: "job"` baseline (design
+/// §6.7, finding 19): each `ok` `Phase::Job` span in the journal, joined to
+/// its `job_start` command class. Same tuple as [`completed_durations`]
+/// (`tool` = `bash`), keyed per job id so a job is recorded once.
+pub fn completed_job_durations(
+    lines: &[crate::agent::worker_timeline::TimelineLine],
+    transcript: &std::path::Path,
+    local: &[u8],
+    repo: &str,
+) -> Vec<(String, String, String, u64, [u8; 16])> {
+    use crate::agent::worker_timeline::{Kind, Outcome, Phase};
+    let ended: Vec<_> = lines.iter()
+        .filter(|l| l.k == Kind::End && l.ph == Some(Phase::Job) && l.outcome == Some(Outcome::Ok))
+        .filter_map(|l| Some((l.job?, l.mono.checked_sub(l.from_mono?)?)))
+        .collect();
+    if ended.is_empty() {
+        return Vec::new();
+    }
+    let classes = job_classes(transcript);
+    let scope = hex16(&keyed_label(local, repo));
+    ended.into_iter()
+        .filter_map(|(job, ms)| {
+            let hex = job.to_hex();
+            let class = classes.get(&hex)?;
+            Some((scope.clone(), hex16(&keyed_label(local, class)), "bash".to_string(), ms, keyed_label(local, &format!("job:{hex}"))))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod active_baseline_tests {
+    //! Findings 10 and 19: the `unknown_high` share comes from in-memory lines
+    //! (no journal re-read, recomputed only on change), and the overrun
+    //! baseline is keyed by the active span's own tool, class and mode, with
+    //! job lanes recorded under `mode: "job"`.
+    use super::*;
+    use crate::agent::worker_timeline::{live_view, Fields, Id, Ids, Kind, Outcome, Phase, TimelineLine, ToolKind};
+    use serde_json::json;
+
+    fn id(n: u8) -> Id {
+        Id::from_hex(&format!("{n:02x}").repeat(16)).unwrap()
+    }
+
+    fn transcript(dir: &std::path::Path, lines: &[serde_json::Value]) -> std::path::PathBuf {
+        let path = dir.join("transcript.jsonl");
+        std::fs::write(&path, lines.iter().map(|l| format!("{l}\n")).collect::<String>()).unwrap();
+        path
+    }
+
+    #[test]
+    fn unknown_share_is_computed_from_memory_and_only_on_change() {
+        let p = id(1);
+        let d = id(7);
+        let mut lines = vec![
+            TimelineLine::new(Kind::RunStart, p, 0, 0).dispatch(d),
+            TimelineLine::new(Kind::Boot, p, 1, 0),
+        ];
+        let mut cache = UnknownCache::default();
+        let t0 = Instant::now();
+        let first = unknown_share(&lines, &mut cache, t0);
+        assert!(first.is_some());
+        assert_eq!(cache.computed, 1);
+        // Same lines: no recomputation however often the scan runs.
+        for i in 1..30 {
+            assert_eq!(unknown_share(&lines, &mut cache, t0 + Duration::from_secs(i)), first);
+        }
+        assert_eq!(cache.computed, 1, "unchanged lines are never reduced again");
+        // New lines inside the spacing: the old value stands.
+        lines.push(TimelineLine::new(Kind::Progress, p, 2, 5_000));
+        unknown_share(&lines, &mut cache, t0 + Duration::from_secs(31));
+        assert_eq!(cache.computed, 2, "the first change after the spacing recomputes");
+        lines.push(TimelineLine::new(Kind::Progress, p, 3, 6_000));
+        unknown_share(&lines, &mut cache, t0 + Duration::from_secs(32));
+        assert_eq!(cache.computed, 2, "a change inside UNKNOWN_EVERY waits");
+        unknown_share(&lines, &mut cache, t0 + Duration::from_secs(32) + UNKNOWN_EVERY);
+        assert_eq!(cache.computed, 3);
+    }
+
+    #[test]
+    fn active_read_is_not_judged_against_a_bash_baseline() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = transcript(dir.path(), &[
+            json!({"type":"tool_call","id":"b","tool_name":"bash","arguments":{"command":"cargo build"}}),
+            json!({"type":"tool_result","tool_call_id":"b","is_error":false}),
+        ]);
+        let p = id(1);
+        let read = vec![
+            TimelineLine::new(Kind::Boot, p, 1, 0),
+            TimelineLine::new(Kind::Begin, p, 2, 0).span(0, Phase::Tool).tool(ToolKind::Read),
+        ];
+        let view = live_view(&read, 1_000);
+        assert_eq!(active_baseline_key(&view, &read, &path), Some(("read".into(), String::new(), "foreground")));
+        let bash = vec![
+            TimelineLine::new(Kind::Boot, p, 1, 0),
+            TimelineLine::new(Kind::Begin, p, 2, 0).span(0, Phase::Tool).tool(ToolKind::Bash),
+        ];
+        let view = live_view(&bash, 1_000);
+        assert_eq!(active_baseline_key(&view, &bash, &path), Some(("bash".into(), command_class("cargo build"), "foreground")));
+
+        // A p90 recorded for bash is not the read's p90.
+        let base = dir.path().join("tool-durations.json");
+        let local = [7u8; 32];
+        let scope = hex16(&keyed_label(&local, "/repo"));
+        let class = hex16(&keyed_label(&local, &command_class("cargo build")));
+        let mut file = BaselineFile { v: 1, entries: Vec::new() };
+        for ms in [1_000, 2_000, 3_000, 4_000, 5_000] {
+            record_success(&mut file, BaselineEntry { scope: scope.clone(), class: class.clone(), tool: "bash".into(), mode: "foreground".into(), duration_ms: Vec::new(), used_at: 0 }, ms, 0);
+        }
+        save_baseline(&base, &file).unwrap();
+        let bash_key = ("bash".to_string(), command_class("cargo build"), "foreground");
+        assert!(active_p90(&base, &local, "/repo", &bash_key).is_some());
+        assert_eq!(active_p90(&base, &local, "/repo", &("read".into(), String::new(), "foreground")), None);
+        assert_eq!(active_p90(&base, &local, "/repo", &("bash".into(), command_class("cargo build"), "job")), None, "jobs have their own baseline");
+    }
+
+    #[test]
+    fn job_lanes_are_recorded_and_keyed_in_job_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let job = id(3);
+        let corr = id(4);
+        let path = transcript(dir.path(), &[
+            json!({"type":"tool_call","id":"j","tool_name":"job_start","arguments":{"command":"cargo test --all"}}),
+            json!({"type":"tool_result","tool_call_id":"j","is_error":false,"content":json!({"job": job.to_hex(), "state":"running"}).to_string()}),
+        ]);
+        let p = id(1);
+        let ids = Ids::new().with_job(job, corr);
+        let mut lines = vec![
+            TimelineLine::new(Kind::Boot, p, 1, 0),
+            TimelineLine::new(Kind::Begin, p, 2, 1_000).span(5, Phase::Job).tool(ToolKind::Bash).ids(ids),
+        ];
+        // Running: judged against the job-mode baseline of its own class.
+        let view = live_view(&lines, 2_000);
+        assert_eq!(active_baseline_key(&view, &lines, &path), Some(("bash".into(), command_class("cargo test --all"), "job")));
+
+        lines.push(TimelineLine::new(Kind::End, p, 3, 61_000).span(5, Phase::Job).tool(ToolKind::Bash).ids(ids)
+            .outcome(Outcome::Ok).from_mono(1_000).fields(Fields::default()));
+        let local = [9u8; 32];
+        let samples = completed_job_durations(&lines, &path, &local, "/repo");
+        assert_eq!(samples.len(), 1);
+        assert_eq!(samples[0].3, 60_000);
+        let base = dir.path().join("tool-durations.json");
+        let mut seen = RecordedCalls::default();
+        assert!(update_baseline_mode(&base, &samples, &mut seen, 1, "job"));
+        assert!(!update_baseline_mode(&base, &samples, &mut seen, 2, "job"), "a job is recorded once");
+        let file = load_baseline(&base);
+        assert_eq!(file.entries.len(), 1);
+        assert_eq!(file.entries[0].mode, "job");
+        let on_disk = std::fs::read_to_string(&base).unwrap();
+        assert!(!on_disk.contains("cargo") && !on_disk.contains(&job.to_hex()), "no command or job id on disk");
+    }
 }
 
 #[cfg(test)]

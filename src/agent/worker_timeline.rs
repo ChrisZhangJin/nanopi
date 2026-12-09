@@ -737,6 +737,27 @@ pub fn mono_now() -> u64 {
     u64::try_from(clock_base().elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
+/// The system-wide monotone clock in ms (`CLOCK_MONOTONIC`, design §1.2
+/// `anchor_mono`): the same base for every process of one boot on one host,
+/// so a supervisor and its child can be placed on one axis exactly. `None`
+/// off Linux (the wall-clock fallback applies there).
+pub fn anchor_now() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: valid out-pointer; CLOCK_MONOTONIC is always available.
+        if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } == 0 {
+            let ms = i128::from(ts.tv_sec) * 1000 + i128::from(ts.tv_nsec) / 1_000_000;
+            return u64::try_from(ms).ok();
+        }
+        None
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
 /// Unix milliseconds, for display and ordering across reopens.
 pub fn at_now() -> u64 {
     SystemTime::now()
@@ -762,7 +783,17 @@ struct Inner {
     /// child's own records are attributed to the same dispatch.
     dispatch: Option<Id>,
     seq: AtomicU64,
+    /// Real losses only: a failed enqueue (full queue) or a failed write.
     dropped: AtomicU64,
+    /// Lines the cap policy deliberately skipped (design §1.4). Not a loss:
+    /// never counted as `dropped` and never an `unknown: dropped` reason.
+    cap_rejected: AtomicU64,
+    /// Whether this writer owns `timeline.live`. Only the worker's own
+    /// writer publishes it; the supervisor's `for_dir` writer never does, so
+    /// two processes never fight over one snapshot file (finding 4).
+    live: bool,
+    /// `timeline.live` replaces performed (tests check the 1 Hz throttle).
+    live_writes: AtomicU64,
     tx: mpsc::SyncSender<Msg>,
     span_ids: AtomicU64,
     reqs: AtomicU64,
@@ -845,11 +876,75 @@ impl std::fmt::Debug for TimelineWriter {
     }
 }
 
+/// This process's own writer, once something used it.
+static GLOBAL: OnceLock<TimelineWriter> = OnceLock::new();
+
+/// Normal-exit drain of this process's writer (design §1.4: "normal exit is
+/// drained by the background writer"; finding 12). The writer thread is a
+/// detached OS thread that dies with the process, so a worker that returns
+/// from `main` must wait for its queued tail (final `end` records) first.
+/// Bounded: at most `budget`, then give up (the summary is partial). A no-op
+/// when the writer was never started — it never starts one.
+pub fn shutdown(budget: Duration) -> bool {
+    let Some(writer) = GLOBAL.get() else { return true };
+    if !writer.active() {
+        return true;
+    }
+    let deadline = Instant::now() + budget;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return false;
+        }
+        // A full queue rejects the flush message: retry until the deadline.
+        if writer.flush_within(left) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(20).min(deadline.saturating_duration_since(Instant::now())));
+    }
+}
+
+/// The supervisor-side writers, one per worker directory ([`TimelineWriter::for_dir`]).
+fn dir_writers() -> std::sync::MutexGuard<'static, HashMap<PathBuf, TimelineWriter>> {
+    static DIRS: OnceLock<Mutex<HashMap<PathBuf, TimelineWriter>>> = OnceLock::new();
+    DIRS.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `(proc, next seq)` of evicted supervisor writers, per directory: a few
+/// dozen bytes each instead of a thread.
+fn retired_identities() -> std::sync::MutexGuard<'static, HashMap<PathBuf, (Id, u64)>> {
+    static RETIRED: OnceLock<Mutex<HashMap<PathBuf, (Id, u64)>>> = OnceLock::new();
+    RETIRED.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A cached writer whose run ended is evicted after this much quiet.
+#[cfg(not(test))]
+const EVICT_AFTER_END: Duration = Duration::from_secs(30);
+#[cfg(test)]
+const EVICT_AFTER_END: Duration = Duration::from_millis(300);
+/// A cached writer that never saw `run_end` is evicted after this much quiet.
+const EVICT_IDLE: Duration = Duration::from_secs(600);
+
+/// Writer thread: drop this writer's [`dir_writers`] entry when nothing but
+/// the cache and the thread itself still holds it. Checked under the map
+/// lock, and new handles are only cloned out under that lock, so no
+/// producer can appear after the check. Returns whether the thread may exit.
+fn evict_if_unused(inner: &Arc<Inner>) -> bool {
+    let mut map = dir_writers();
+    let ours = map.get(&inner.dir).and_then(|w| w.inner.as_ref()).is_some_and(|i| Arc::ptr_eq(i, inner));
+    // 2 = the cache entry + this thread's own reference.
+    if ours && Arc::strong_count(inner) == 2 {
+        map.remove(&inner.dir);
+        retired_identities().insert(inner.dir.clone(), (inner.proc, inner.seq.load(Ordering::Relaxed)));
+        return true;
+    }
+    false
+}
+
 impl TimelineWriter {
     /// This process's writer, built from [`DIR_ENV`]. `inactive` outside a
     /// worker: no directory, no thread, no allocation.
     pub fn global() -> Self {
-        static GLOBAL: OnceLock<TimelineWriter> = OnceLock::new();
         GLOBAL
             .get_or_init(|| match std::env::var_os(DIR_ENV).map(PathBuf::from) {
                 // The supervisor hands the child its `proc` and `dispatch` so
@@ -865,31 +960,50 @@ impl TimelineWriter {
     /// Writer for a child's directory, for the supervisor side (queue,
     /// startup, process boundaries, merge/verify, pause and continuation
     /// cooldown). Cached per path, so repeated lookups are cheap.
+    ///
+    /// The cache does not pin the thread forever (finding 14): once the run
+    /// ended (or after a long idle spell) and no handle besides the cache is
+    /// left, the writer thread evicts its own entry and exits; a later
+    /// lookup starts a fresh one.
     pub fn for_dir(dir: impl Into<PathBuf>) -> Self {
-        static DIRS: OnceLock<Mutex<HashMap<PathBuf, TimelineWriter>>> = OnceLock::new();
         let dir = dir.into();
-        let mut map = DIRS.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap_or_else(|e| e.into_inner());
-        map.entry(dir.clone()).or_insert_with(|| Self::start(dir)).clone()
+        let mut map = dir_writers();
+        map.entry(dir.clone())
+            .or_insert_with(|| {
+                // A writer re-created after eviction keeps this process's
+                // identity for the directory: same `proc` (same clock axis,
+                // already placed by the earlier `run_start`) and `seq`
+                // continuing above the last one, so `(proc, seq)` stays unique.
+                let retired = retired_identities().remove(&dir);
+                let writer = Self::start_seeded(dir, Caps::default(), retired.map(|(proc, _)| (Some(proc), None)), false);
+                if let (Some(inner), Some((_, seq))) = (&writer.inner, retired) {
+                    inner.seq.store(seq, Ordering::Relaxed);
+                }
+                writer
+            })
+            .clone()
     }
 
+    /// An uncached supervisor-style writer (tests).
+    #[cfg(test)]
     fn start(dir: PathBuf) -> Self {
-        Self::start_seeded(dir, Caps::default(), None)
+        Self::start_seeded(dir, Caps::default(), None, false)
     }
 
     /// Writer with explicit journal budgets (used by the cap tests).
     #[cfg(test)]
     fn start_with(dir: PathBuf, caps: Caps) -> Self {
-        Self::start_seeded(dir, caps, None)
+        Self::start_seeded(dir, caps, None, true)
     }
 
     /// The worker's own writer: adopt the identity the supervisor passed on
     /// its command line, so `proc_start.target_proc` and `run_start.dispatch`
     /// line up with the records this process writes.
     fn start_adopting(dir: PathBuf) -> Self {
-        Self::start_seeded(dir, Caps::default(), adopted_identity())
+        Self::start_seeded(dir, Caps::default(), adopted_identity(), true)
     }
 
-    fn start_seeded(dir: PathBuf, caps: Caps, adopted: Option<(Option<Id>, Option<Id>)>) -> Self {
+    fn start_seeded(dir: PathBuf, caps: Caps, adopted: Option<(Option<Id>, Option<Id>)>, live: bool) -> Self {
         let (proc, dispatch) = adopted.unwrap_or_default();
         let (tx, rx) = mpsc::sync_channel(QUEUE);
         let inner = Arc::new(Inner {
@@ -899,6 +1013,9 @@ impl TimelineWriter {
             dispatch,
             seq: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
+            cap_rejected: AtomicU64::new(0),
+            live,
+            live_writes: AtomicU64::new(0),
             tx,
             span_ids: AtomicU64::new(0),
             reqs: AtomicU64::new(0),
@@ -951,6 +1068,7 @@ impl TimelineWriter {
         if let Some(inner) = &self.inner {
             let mut line = inner.line(Kind::RunStart);
             line.dispatch = Some(dispatch);
+            line.anchor_mono = anchor_now();
             inner.send(line);
         }
         dispatch
@@ -974,6 +1092,7 @@ impl TimelineWriter {
             line.target_proc = Some(target);
             line.attempt = Some(attempt);
             line.cont = Some(cont);
+            line.anchor_mono = anchor_now();
             inner.send(line);
         }
     }
@@ -991,11 +1110,13 @@ impl TimelineWriter {
     }
 
     /// Child: the loop is up. First record of every worker stream.
+    ///
+    /// Carries no `attempt`/`cont`: the child does not know them. They come
+    /// only from the supervisor's `proc_start` (finding 3).
     pub fn boot(&self) {
         if let Some(inner) = &self.inner {
             let mut line = inner.line(Kind::Boot);
-            line.attempt = Some(1);
-            line.cont = Some(0);
+            line.anchor_mono = anchor_now();
             inner.send(line);
         }
     }
@@ -1088,8 +1209,8 @@ impl TimelineWriter {
     }
 
     /// One rate-limited mid-span sample (`progress` uses the same fields).
-    pub fn progress(&self, guard: &SpanGuard, fields: Fields) {
-        guard.progress_at(self, fields);
+    pub fn progress(&self, guard: &SpanGuard, fields: Fields) -> bool {
+        guard.progress_at(self, fields)
     }
 
     /// Next provider request id, `(proc, req)`.
@@ -1123,17 +1244,45 @@ impl TimelineWriter {
     /// Ask the writer thread to drain; waits at most one second. Returns
     /// whether the queue was drained (a `false` means the summary is partial).
     pub fn flush(&self) -> bool {
+        self.flush_within(Duration::from_secs(1))
+    }
+
+    /// Ask the writer thread to drain without waiting for it (finding 22):
+    /// for async contexts (a `Drop` on a tokio worker) that must not block
+    /// a runtime thread behind the cross-process `.timeline.lock`. The
+    /// writer appends after every burst anyway; this only nudges it.
+    pub fn request_drain(&self) {
+        if let Some(inner) = &self.inner {
+            let (tx, _rx) = mpsc::channel();
+            let _ = inner.tx.try_send(Msg::Flush(tx));
+        }
+    }
+
+    /// [`Self::flush`] off the async runtime: the wait runs on the blocking
+    /// pool, so a tokio worker is never parked for up to a second (finding 22).
+    pub async fn flush_async(&self) -> bool {
+        let writer = self.clone();
+        tokio::task::spawn_blocking(move || writer.flush()).await.unwrap_or(false)
+    }
+
+    fn flush_within(&self, wait: Duration) -> bool {
         let Some(inner) = &self.inner else { return true };
         let (tx, rx) = mpsc::channel();
         if inner.tx.try_send(Msg::Flush(tx)).is_err() {
             return false;
         }
-        rx.recv_timeout(Duration::from_secs(1)).is_ok()
+        rx.recv_timeout(wait).is_ok()
     }
 
     /// Cumulative number of failed enqueues/writes in this process.
     pub fn dropped(&self) -> u64 {
         self.inner.as_ref().map_or(0, |i| i.dropped.load(Ordering::Relaxed))
+    }
+
+    /// Cumulative number of lines the journal cap skipped on purpose. Kept
+    /// apart from [`Self::dropped`]: a capped run lost nothing it promised.
+    pub fn cap_rejected(&self) -> u64 {
+        self.inner.as_ref().map_or(0, |i| i.cap_rejected.load(Ordering::Relaxed))
     }
 }
 
@@ -1261,17 +1410,19 @@ impl SpanGuard {
         self.end(Outcome::Error, fields);
     }
 
-    fn progress_at(&self, writer: &TimelineWriter, fields: Fields) {
+    /// Returns whether a sample was queued (false when rate-limited or
+    /// inactive), so a caller can keep unreported progress for the next one.
+    fn progress_at(&self, writer: &TimelineWriter, fields: Fields) -> bool {
         if !self.active {
-            return;
+            return false;
         }
         let now = mono_now();
         // At most one sample per span per 30 s (design §1.3, §7).
         if now.saturating_sub(self.last_progress.get()) < PROGRESS_INTERVAL_MS {
-            return;
+            return false;
         }
         self.last_progress.set(now);
-        let Some(inner) = &writer.inner else { return };
+        let Some(inner) = &writer.inner else { return false };
         let mut line = inner.line(Kind::Progress);
         self.ids.apply(&mut line);
         line.id = Some(self.id);
@@ -1280,6 +1431,7 @@ impl SpanGuard {
         line.from_mono = Some(self.start_mono);
         fields.apply(&mut line);
         inner.send(line);
+        true
     }
 }
 
@@ -1405,8 +1557,8 @@ pub fn complete(phase: Phase, from_mono: u64, outcome: Outcome, fields: Fields) 
 ///
 /// Hook points: `sse::observed_bytes` (`bytes`), `BashOutput`
 /// (`out_bytes`) and a job's output growth.
-pub fn progress(guard: &SpanGuard, fields: Fields) {
-    guard.progress_at(&TimelineWriter::global(), fields);
+pub fn progress(guard: &SpanGuard, fields: Fields) -> bool {
+    guard.progress_at(&TimelineWriter::global(), fields)
 }
 
 /// The request `(req, try)` succeeded: clear its retry marker now.
@@ -1509,6 +1661,7 @@ fn writer_loop(inner: Arc<Inner>, rx: mpsc::Receiver<Msg>) {
     let mut track = LiveTrack::default();
     let mut last_live = Instant::now() - LIVE_INTERVAL - HEARTBEAT;
     let mut dirty = false;
+    let mut last_msg = Instant::now();
     loop {
         let idle = if track.spans.is_empty() {
             Duration::from_millis(1000)
@@ -1516,8 +1669,24 @@ fn writer_loop(inner: Arc<Inner>, rx: mpsc::Receiver<Msg>) {
             Duration::from_millis(250)
         };
         let first = match rx.recv_timeout(idle) {
-            Ok(msg) => Some(msg),
-            Err(mpsc::RecvTimeoutError::Timeout) => None,
+            Ok(msg) => {
+                last_msg = Instant::now();
+                Some(msg)
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let quiet = last_msg.elapsed();
+                if (quiet >= EVICT_AFTER_END && track.ended || quiet >= EVICT_IDLE) && evict_if_unused(&inner) {
+                    // No producer is left: whatever is still queued is
+                    // written by the drain below, then the thread ends.
+                    let mut out = Vec::new();
+                    while let Ok(msg) = rx.try_recv() {
+                        take_msg(&inner, msg, &mut out, &mut len, &mut soft, &mut cap_sent, &mut track, &mut dirty);
+                    }
+                    let _ = append(&inner, &path, &out);
+                    break;
+                }
+                None
+            }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 // Drain whatever the producers already queued, then stop.
                 let mut out = Vec::new();
@@ -1542,7 +1711,12 @@ fn writer_loop(inner: Arc<Inner>, rx: mpsc::Receiver<Msg>) {
         if !out.is_empty() {
             len = append(&inner, &path, &out).unwrap_or(len);
         }
-        if dirty || last_live.elapsed() >= HEARTBEAT {
+        // A dirty snapshot is published at most once per LIVE_INTERVAL
+        // (design §1.3, finding 13): a trickle of lines would otherwise cost
+        // one atomic file replace per burst. `dirty` stays set, so the
+        // change still lands on a later pass.
+        let since = last_live.elapsed();
+        if (dirty && since >= LIVE_INTERVAL) || since >= HEARTBEAT {
             publish_live(&inner, &track, dirty);
             dirty = false;
             last_live = Instant::now();
@@ -1576,7 +1750,8 @@ fn take_msg(
             track.observe(&line);
             *dirty = true;
             if !admit(*len, *soft, *cap_sent, &line, &inner.caps) {
-                inner.dropped.fetch_add(1, Ordering::Relaxed);
+                // A deliberate cap skip, not a queue/disk loss (finding 9).
+                inner.cap_rejected.fetch_add(1, Ordering::Relaxed);
                 return;
             }
             if *len >= inner.caps.soft {
@@ -1629,9 +1804,14 @@ fn admit(len: u64, soft: bool, cap_sent: bool, line: &TimelineLine, caps: &Caps)
         return false;
     }
     if len >= caps.hard.saturating_sub(caps.reserve) {
-        let terminal = matches!(line.k, Kind::End | Kind::RunEnd | Kind::ProcExit | Kind::Recovered);
-        let important = line.ph.is_some_and(Phase::important);
-        return terminal && important;
+        // The reserve exists for the terminal records (design §1.4). Process
+        // and run boundaries carry no `ph`, so only a span `end` is filtered
+        // by phase importance.
+        return match line.k {
+            Kind::RunEnd | Kind::ProcExit | Kind::Recovered => true,
+            Kind::End => line.ph.is_some_and(Phase::important),
+            _ => false,
+        };
     }
     if soft || len >= caps.soft {
         return match line.k {
@@ -1659,7 +1839,13 @@ fn append(inner: &Arc<Inner>, path: &Path, lines: &[String]) -> io::Result<u64> 
     let mut file = OpenOptions::new().create(true).append(true).open(path)?;
     let mut written = 0u64;
     for line in lines {
-        if let Err(e) = file.write_all(line.as_bytes()).and_then(|()| file.write_all(b"\n")) {
+        // Line and newline in one write: with O_APPEND a single write lands
+        // contiguously, so even a writer that lost the lock cannot split a
+        // record from its terminator (finding 28).
+        let mut record = Vec::with_capacity(line.len() + 1);
+        record.extend_from_slice(line.as_bytes());
+        record.push(b'\n');
+        if let Err(e) = file.write_all(&record) {
             inner.dropped.fetch_add(1, Ordering::Relaxed);
             crate::note!("nanopi: cannot append timeline: {e}");
             break;
@@ -1674,8 +1860,18 @@ fn append(inner: &Arc<Inner>, path: &Path, lines: &[String]) -> io::Result<u64> 
 
 /// A crash can leave a half line; closing it keeps the next append from being
 /// swallowed into a broken record (design §1.4).
+///
+/// Runs under the sidecar `.timeline.lock` (finding 11): the other process
+/// appends only while holding it, so the last byte cannot change between
+/// the check and the write. The newline goes through `O_APPEND`, so it
+/// lands at the true end even if the length moved before the lock.
 fn seal_torn_tail(path: &Path) {
-    let Ok(mut file) = OpenOptions::new().read(true).write(true).open(path) else { return };
+    let Some(dir) = path.parent() else { return };
+    let Ok(lock) = OpenOptions::new().create(true).write(true).truncate(false).open(dir.join(LOCK)) else { return };
+    if lock.lock().is_err() {
+        return;
+    }
+    let Ok(mut file) = OpenOptions::new().read(true).append(true).open(path) else { return };
     let Ok(meta) = file.metadata() else { return };
     if meta.len() == 0 {
         return;
@@ -1684,6 +1880,7 @@ fn seal_torn_tail(path: &Path) {
     if file.seek(SeekFrom::End(-1)).and_then(|_| file.read_exact(&mut last)).is_ok() && last[0] != b'\n' {
         let _ = file.write_all(b"\n");
     }
+    // Dropping `lock` releases the advisory lock.
 }
 
 fn file_len(path: &Path) -> u64 {
@@ -1691,6 +1888,9 @@ fn file_len(path: &Path) -> u64 {
 }
 
 fn publish_live(inner: &Arc<Inner>, track: &LiveTrack, _changed: bool) {
+    if !inner.live {
+        return;
+    }
     if track.ended {
         // The dispatch reached a terminal state: the snapshot must not keep
         // breathing for a process that is gone.
@@ -1725,6 +1925,7 @@ fn publish_live(inner: &Arc<Inner>, track: &LiveTrack, _changed: bool) {
         let Ok(body) = serde_json::to_string(&snapshot) else { return };
         if body.len() <= LIVE_BYTES {
             let _ = crate::migration::publish(&inner.dir.join(LIVE_FILE), &body, true);
+            inner.live_writes.fetch_add(1, Ordering::Relaxed);
             return;
         }
         if snapshot.active.pop().is_none() {
@@ -2378,9 +2579,16 @@ impl TimelineSummary {
 #[derive(Default)]
 struct Axes {
     shift: HashMap<Id, i64>,
+    /// Processes whose shift comes from a real reference (an `anchor_mono`
+    /// or the supervisor's `proc_start`); the others keep their own axis.
+    placed: HashSet<Id>,
     /// Processes whose wall clock and monotone clock disagree by ≥1 s.
     conflicted: HashSet<Id>,
 }
+
+/// How far an `anchor_mono` placement may disagree with the wall-clock
+/// estimate before it is distrusted (another boot, a reset clock).
+const ANCHOR_TOLERANCE_MS: i64 = 60 * 60_000;
 
 fn as_i64(value: u64) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
@@ -2403,12 +2611,41 @@ fn axes(lines: &[TimelineLine]) -> Axes {
     for line in lines {
         groups.entry(line.proc).or_default().push(line);
     }
+    // The axis is the supervisor's own `mono` (callers compare with its
+    // `mono_now()`), so a shared `anchor_mono` is used *relative* to the
+    // supervisor's: `(anchor_p - mono_p) - (anchor_sup - mono_sup)`. The
+    // supervisor itself keeps shift 0. Without an anchored supervisor (or
+    // off Linux) the wall-clock fallback below applies.
+    let anchor_offset = |group: &[&TimelineLine]| {
+        group.iter().find_map(|l| l.anchor_mono.map(|a| (as_i64(a) - as_i64(l.mono), as_i64(l.at) - as_i64(l.mono))))
+    };
+    let sup_offset = lines
+        .iter()
+        .filter(|l| l.k == Kind::RunStart && l.anchor_mono.is_some())
+        .last()
+        .and_then(|l| groups.get(&l.proc).map(|g| (l.proc, g)))
+        .and_then(|(proc, g)| {
+            let mut g = g.clone();
+            g.sort_by_key(|l| l.seq);
+            anchor_offset(&g).map(|o| (proc, o))
+        });
     let mut out = Axes::default();
     for (proc, mut group) in groups {
         group.sort_by_key(|l| l.seq);
-        let shift = if let Some(anchor) = group.iter().find(|l| l.anchor_mono.is_some()) {
-            as_i64(anchor.anchor_mono.unwrap_or(0)) - as_i64(anchor.mono)
+        // Sanity check against the wall clock: a process from another boot
+        // (the shared clock restarted) disagrees wildly and is not anchored.
+        let anchored = sup_offset
+            .filter(|(sup, _)| *sup != proc)
+            .and_then(|(_, (sup, sup_wall))| {
+                let (own, own_wall) = anchor_offset(&group)?;
+                let shift = own - sup;
+                ((shift - (own_wall - sup_wall)).abs() <= ANCHOR_TOLERANCE_MS).then_some(shift)
+            });
+        let shift = if let Some(shift) = anchored {
+            out.placed.insert(proc);
+            shift
         } else if let Some((start_mono, start_at)) = references.get(&proc) {
+            out.placed.insert(proc);
             // A child's monotone zero sits at wall time `at - mono`; place it
             // between the supervisor's `proc_start` sample and that wall time.
             match group.iter().find(|l| l.k == Kind::Boot).or_else(|| group.first()) {
@@ -2436,6 +2673,33 @@ fn axes(lines: &[TimelineLine]) -> Axes {
         }
     }
     out
+}
+
+/// The reducer's projection onto the supervisor's monotone axis, for callers
+/// outside this module that must compare a line (or a live snapshot) with
+/// the supervisor's `mono_now()` (findings 3 and 4: never subtract across
+/// clock axes).
+pub struct Projection {
+    axes: Axes,
+    supervisors: HashSet<Id>,
+}
+
+impl Projection {
+    pub fn new(lines: &[TimelineLine]) -> Self {
+        let supervisors = lines.iter().filter(|l| l.k == Kind::RunStart).map(|l| l.proc).collect();
+        Self { axes: axes(lines), supervisors }
+    }
+
+    /// `mono` of `proc` on the supervisor axis, or `None` when that process
+    /// has no reference that places it there.
+    pub fn mono(&self, proc: Id, mono: u64) -> Option<i64> {
+        (self.supervisors.contains(&proc) || self.axes.placed.contains(&proc)).then(|| project(&self.axes, proc, mono))
+    }
+
+    /// Whether `proc`'s wall and monotone clocks disagree (a clock jump).
+    pub fn clock_jump(&self, proc: Id) -> bool {
+        self.axes.conflicted.contains(&proc)
+    }
 }
 
 /// One line with its projected monotone timestamp.
@@ -2523,6 +2787,9 @@ struct Span {
     cause: Option<Cause>,
     exit_code: Option<i32>,
     wait_ms: Option<u64>,
+    /// Projected time of the last byte progress a `progress` sample reported
+    /// (`mono - quiet_ms`), for the span's own `quiet_ms` (finding 17).
+    quiet_from: Option<i64>,
 }
 
 impl Span {
@@ -2549,6 +2816,7 @@ impl Span {
             cause: line.cause,
             exit_code: line.exit_code,
             wait_ms: line.wait_ms,
+            quiet_from: None,
         }
     }
 
@@ -2589,6 +2857,20 @@ fn rebuild(recs: &[Rec<'_>]) -> Vec<Span> {
                     // A cancelled-then-restarted id never happens (ids are
                     // unique per process); keep the older start if it does.
                     open.entry((line.proc, id)).or_insert(span);
+                }
+            }
+            Kind::Progress => {
+                // Samples on an open span: output growth and the time of the
+                // last byte, for the live per-span `quiet_ms`.
+                if let Some(id) = line.id {
+                    if let Some(span) = open.get_mut(&(line.proc, id)) {
+                        span.out_bytes = line.out_bytes.or(span.out_bytes);
+                        if let Some(q) = line.quiet_ms {
+                            span.quiet_from = Some(rec.mono - as_i64(q));
+                        } else if line.out_bytes.is_some() || line.bytes.is_some() {
+                            span.quiet_from = Some(rec.mono);
+                        }
+                    }
                 }
             }
             Kind::End => {
@@ -2725,7 +3007,20 @@ fn aggregate_of(
     let t0 = run_start.unwrap_or(first);
     let t1 = run_end.unwrap_or(last).max(t0);
     summary.elapsed_ms = u64::try_from(t1 - t0).unwrap_or(0);
-    summary.coverage_ms = summary.elapsed_ms;
+    // Trustworthy cut (design §1.3 "only an observed lower bound"): with a
+    // `run_end` the whole window; without one, up to the last line of a
+    // process whose clock can be trusted (finding 15).
+    summary.coverage_ms = if run_end.is_some() {
+        summary.elapsed_ms
+    } else {
+        let trusted = all
+            .iter()
+            .filter(|r| !axes.conflicted.contains(&r.line.proc))
+            .map(|r| r.mono)
+            .max()
+            .unwrap_or(t0);
+        u64::try_from(trusted.clamp(t0, t1) - t0).unwrap_or(0)
+    };
 
     // 2. Span rebuild and closure of unclosed spans.
     let mut spans = rebuild(&all);
@@ -2777,6 +3072,15 @@ fn aggregate_of(
         }
         let abnormal = !matches!(rec.line.outcome, Some(Outcome::Ok | Outcome::Cancelled) | None);
         if !abnormal {
+            continue;
+        }
+        // An errored child the supervisor restarts in this dispatch is an
+        // auto-continue, not a crash: the hole is `between_procs` (design
+        // §5.4, finding 27).
+        let restarted = all
+            .iter()
+            .any(|r| r.line.k == Kind::ProcStart && r.mono >= rec.mono && r.line.target_proc != rec.line.target_proc);
+        if restarted {
             continue;
         }
         let next = alive
@@ -3273,6 +3577,10 @@ pub struct LiveView {
     pub retry: Option<RetryInfo>,
     #[serde(default)]
     pub dropped: u64,
+    /// The live process's wall and monotone clocks disagree (suspend/resume,
+    /// NTP step): heartbeat ages are not trustworthy (design T25).
+    #[serde(default)]
+    pub clock_jump: bool,
 }
 
 impl Default for LiveView {
@@ -3294,6 +3602,7 @@ impl Default for LiveView {
             data_quality: DataQuality::Partial,
             retry: None,
             dropped: 0,
+            clock_jump: false,
         }
     }
 }
@@ -3306,8 +3615,20 @@ impl LiveView {
 
     /// Refresh the ages that only the writer's live snapshot can report
     /// (its heartbeat keeps ticking while nothing else changes).
-    pub fn apply_snapshot(&mut self, snapshot: &LiveSnapshot, now_mono: u64) {
-        self.heartbeat_age_ms = now_mono.saturating_sub(snapshot.mono);
+    ///
+    /// `snapshot.mono` is on the *writer's* clock, `now_mono` on the
+    /// supervisor's: the heartbeat age is only taken when the snapshot comes
+    /// from the live process and `projection` can place that process on the
+    /// supervisor axis; otherwise the journal-derived value stays (finding 4).
+    /// A snapshot can only make the heartbeat fresher, never older.
+    pub fn apply_snapshot(&mut self, snapshot: &LiveSnapshot, projection: &Projection, now_mono: u64) {
+        let same_proc = self.proc.is_none_or(|proc| proc == snapshot.proc);
+        if same_proc {
+            if let Some(at) = projection.mono(snapshot.proc, snapshot.mono) {
+                let snap_age = age(as_i64(now_mono), at);
+                self.heartbeat_age_ms = self.heartbeat_age_ms.min(snap_age);
+            }
+        }
         self.dropped = snapshot.counters.dropped.max(self.dropped);
         if self.dispatch.is_none() {
             self.dispatch = snapshot.dispatch;
@@ -3363,8 +3684,23 @@ pub fn live_view(lines: &[TimelineLine], now_mono: u64) -> LiveView {
         (None, None) => (all.last().map(|r| r.line.proc), false),
     };
     view.proc = current;
-    view.attempt = all.iter().rev().find_map(|r| r.line.attempt);
-    view.cont = all.iter().rev().find_map(|r| r.line.cont);
+    // Attempt and continuation are the supervisor's knowledge: read them from
+    // the last `proc_start`, never from a child line (finding 3).
+    let last_proc_start = all.iter().rev().find(|r| r.line.k == Kind::ProcStart);
+    view.attempt = last_proc_start.and_then(|r| r.line.attempt);
+    // The continuation cooldown `begin` names the continuation it leads to,
+    // so `continuing (continuation n)` is right before the next proc_start.
+    view.cont = all
+        .iter()
+        .rev()
+        .find(|r| {
+            Some(r.line.proc) == supervisor
+                && (r.line.k == Kind::ProcStart || (r.line.k == Kind::Begin && r.line.ph == Some(Phase::RetryWait)))
+                && r.line.cont.is_some()
+        })
+        .or(last_proc_start)
+        .and_then(|r| r.line.cont);
+    view.clock_jump = current.is_some_and(|proc| axes.conflicted.contains(&proc));
 
     let exited = current.is_some_and(|proc| {
         all.iter().any(|r| r.line.k == Kind::ProcExit && r.line.target_proc == Some(proc))
@@ -3385,10 +3721,16 @@ pub fn live_view(lines: &[TimelineLine], now_mono: u64) -> LiveView {
         .max()
         .unwrap_or(now);
     view.heartbeat_age_ms = age(now, heartbeat);
+    // A byte sample is dated at its last content byte: `quiet_ms` on the
+    // sample is the time since then (samples are rate-limited, so the line
+    // itself may be up to 30 s younger than the progress it reports).
     let progress = all
         .iter()
         .filter(|r| progress_evidence(r.line))
-        .map(|r| r.mono)
+        .map(|r| match r.line.k {
+            Kind::Progress => r.mono - as_i64(r.line.quiet_ms.unwrap_or(0)),
+            _ => r.mono,
+        })
         .max()
         .unwrap_or(heartbeat);
     view.progress_age_ms = age(now, progress);
@@ -3410,7 +3752,9 @@ pub fn live_view(lines: &[TimelineLine], now_mono: u64) -> LiveView {
             since_ms: u64::try_from(span.start.max(0)).unwrap_or(0),
             ms,
             out_bytes: span.out_bytes,
-            quiet_ms: None,
+            // Since the last reported byte, or since the span began when no
+            // sample has reported one yet (design §1.2 `quiet_ms`).
+            quiet_ms: Some(age(now, span.quiet_from.unwrap_or(span.start).max(span.start))),
             wait_ms: span.wait_ms,
         });
         if !span.closed {
@@ -3496,9 +3840,6 @@ pub fn live_view(lines: &[TimelineLine], now_mono: u64) -> LiveView {
         .find(|r| r.line.k == Kind::RunStart)
         .map_or_else(|| all.first().map_or(now, |r| r.mono), |r| r.mono);
     view.elapsed_ms = age(now, start);
-    if view.liveness == Liveness::Dead && view.data_quality == DataQuality::Partial && !exited {
-        view.data_quality = DataQuality::Partial;
-    }
     view
 }
 
@@ -3507,7 +3848,9 @@ fn age(now: i64, then: i64) -> u64 {
     u64::try_from((now - then).max(0)).unwrap_or(0)
 }
 
-/// Lines that count as progress: knowledge boundaries and byte movement.
+/// Lines that count as progress (design §1.3): known boundaries, body *content* bytes,
+/// tool output growth. A body sample without `bytes` (heartbeats only,
+/// finding 5) is liveness, not progress.
 fn progress_evidence(line: &TimelineLine) -> bool {
     match line.k {
         Kind::Boot | Kind::RunStart | Kind::Recovered => true,
@@ -3970,6 +4313,10 @@ mod tests {
             let exec = writer.span(Phase::Exec, ids, Some(ToolKind::Bash));
             exec.end(Outcome::Ok, Fields { out_bytes: Some(512), ..Fields::default() });
             tool.end(Outcome::Ok, Fields { out_bytes: Some(2048), ..Fields::default() });
+            // Keep the 1024-line queue from filling: only the cap may skip.
+            if turn % 16 == 0 {
+                drain(&writer);
+            }
         }
         drain(&writer);
 
@@ -3997,12 +4344,57 @@ mod tests {
             !lines[marker + 1..].iter().any(|line| line.k == Kind::Begin && line.ph == Some(Phase::Exec)),
             "low priority begin lines stop"
         );
-        assert!(lines.iter().filter_map(|line| line.dropped).max().unwrap_or(0) > 0);
+        // Finding 9: cap skips are not losses.
+        assert!(writer.cap_rejected() > 0, "the cap skipped detail lines");
+        assert_eq!(writer.dropped(), 0, "a cap skip is not a queue/disk drop");
+        assert_eq!(lines.iter().filter_map(|line| line.dropped).max().unwrap_or(0), 0);
+        assert!(
+            !aggregate(&lines).unknown.iter().any(|u| u.reason == UnknownReason::Dropped),
+            "cap skips never become an `unknown: dropped` reason"
+        );
         let mut seqs: Vec<u64> = lines.iter().map(|line| line.seq).collect();
         let written = seqs.len();
         seqs.sort_unstable();
         seqs.dedup();
         assert_eq!(seqs.len(), written, "written lines are never deleted or duplicated");
+    }
+
+    /// Finding 2: inside the reserve zone the terminal records the reserve
+    /// exists for are admitted even though they carry no `ph`.
+    #[test]
+    fn t11_reserve_zone_admits_terminal_records_without_a_phase() {
+        let caps = Caps { soft: 4096, hard: 16 * 1024, reserve: 2048 };
+        let near = caps.hard - caps.reserve + 10;
+        let p = id(1);
+        for k in [Kind::RunEnd, Kind::ProcExit, Kind::Recovered] {
+            let line = TimelineLine::new(k, p, 0, 0);
+            assert!(line.ph.is_none());
+            assert!(admit(near, true, true, &line, &caps), "{k:?} admitted in the reserve zone");
+        }
+        let cap = TimelineLine::new(Kind::CapReached, p, 0, 0);
+        assert!(admit(near, true, false, &cap, &caps), "cap marker admitted once");
+        assert!(!admit(near, true, true, &cap, &caps), "but only once");
+        let important_end = TimelineLine::new(Kind::End, p, 0, 0).span(1, Phase::Tool);
+        assert!(admit(near, true, true, &important_end, &caps));
+        let minor_end = TimelineLine::new(Kind::End, p, 0, 0).span(1, Phase::Exec);
+        assert!(!admit(near, true, true, &minor_end, &caps), "low priority end stays out");
+        let begin = TimelineLine::new(Kind::Begin, p, 0, 0).span(1, Phase::Tool);
+        assert!(!admit(near, true, true, &begin, &caps), "no new begin in the reserve");
+        assert!(!admit(caps.hard, true, true, &TimelineLine::new(Kind::RunEnd, p, 0, 0), &caps), "hard cap is absolute");
+
+        // End to end: a run whose journal is in the reserve still ends.
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(FILE), vec![b'\n'; usize::try_from(near).unwrap()]).unwrap();
+        let writer = TimelineWriter::for_tests(dir.path(), caps);
+        let dispatch = writer.begin_run();
+        let child = Id::random();
+        writer.proc_exit(dispatch, child, Outcome::Ok, None);
+        writer.end_run(dispatch, Outcome::Ok);
+        drain(&writer);
+        let lines = read_lines(dir.path());
+        assert!(lines.iter().any(|l| l.k == Kind::ProcExit), "proc_exit survives the reserve: {lines:?}");
+        assert!(lines.iter().any(|l| l.k == Kind::RunEnd), "run_end survives the reserve: {lines:?}");
+        assert!(!lines.iter().any(|l| l.k == Kind::RunStart), "run_start is not terminal");
     }
 
     #[test]
@@ -4452,6 +4844,291 @@ mod tests {
         assert_eq!(summary.dispatch, Some(dispatch));
         assert_eq!(summary.counts.tools, 1);
         assert!(summary.elapsed_ms > 0 || summary.reconciled());
+    }
+
+    /// Finding 4: a child's snapshot is on the child's clock. Its heartbeat
+    /// age is projected through the reducer's axes, a snapshot from another
+    /// process (or an unplaceable one) never overwrites the projected value,
+    /// and the supervisor's writer never publishes `timeline.live`.
+    #[test]
+    fn live_snapshot_heartbeat_is_not_computed_across_clock_axes() {
+        const UPTIME: u64 = 3_600_000;
+        const WALL: u64 = 1_700_000_000_000;
+        let sup = id(9);
+        let child = id(1);
+        let d = id(7);
+        let lines = vec![
+            TimelineLine::new(Kind::RunStart, sup, 0, UPTIME).at(WALL).dispatch(d),
+            TimelineLine::new(Kind::ProcStart, sup, 1, UPTIME + 100).at(WALL + 100).dispatch(d).target(child),
+            TimelineLine::new(Kind::Boot, child, 0, 0).at(WALL + 100),
+            TimelineLine::new(Kind::Begin, child, 1, 1_000).at(WALL + 1_100).span(0, Phase::Tool).tool(ToolKind::Bash),
+        ];
+        let now = UPTIME + 100 + 40_000;
+        let mut view = live_view(&lines, now);
+        assert_eq!(view.heartbeat_age_ms, 39_000, "{view:?}");
+        let snapshot = |proc: Id, mono: u64| LiveSnapshot {
+            v: VERSION, proc, seq: 9, at: WALL + 100 + mono, mono, dispatch: Some(d),
+            attempt: None, cont: None, active: Vec::new(), counters: LiveCounters::default(),
+        };
+        let projection = Projection::new(&lines);
+        // The child's 15 s heartbeat at its mono 30 000 = supervisor 3 630 100.
+        view.apply_snapshot(&snapshot(child, 30_000), &projection, now);
+        assert_eq!(view.heartbeat_age_ms, 10_000, "projected onto the supervisor axis");
+        // A snapshot written by another process never inflates or replaces it.
+        view.apply_snapshot(&snapshot(sup, 5), &projection, now);
+        assert_eq!(view.heartbeat_age_ms, 10_000);
+        let stranger = id(3);
+        view.apply_snapshot(&snapshot(stranger, 5), &projection, now);
+        assert_eq!(view.heartbeat_age_ms, 10_000);
+        // An older child snapshot cannot make the heartbeat look older.
+        view.apply_snapshot(&snapshot(child, 2_000), &projection, now);
+        assert_eq!(view.heartbeat_age_ms, 10_000);
+
+        // Only the worker's own writer owns the live file.
+        let dir = tempfile::tempdir().unwrap();
+        let supervisor = TimelineWriter::start(dir.path().to_path_buf());
+        let dispatch = supervisor.begin_run();
+        supervisor.proc_start(dispatch, child, 1, 0);
+        drain(&supervisor);
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!dir.path().join(LIVE_FILE).exists(), "the supervisor never publishes timeline.live");
+        let worker = TimelineWriter::start_seeded(dir.path().to_path_buf(), Caps::default(), Some((Some(child), Some(dispatch))), true);
+        worker.boot();
+        drain(&worker);
+        // Generous: the publish happens on the writer thread, which a
+        // loaded test machine can delay well past a second.
+        for _ in 0..500 {
+            if dir.path().join(LIVE_FILE).exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let text = fs::read_to_string(dir.path().join(LIVE_FILE)).expect("the worker publishes the snapshot");
+        let snap: LiveSnapshot = serde_json::from_str(&text).unwrap();
+        assert_eq!(snap.proc, child, "the snapshot is the child's");
+    }
+
+    /// Finding 17: `anchor_mono` places a child exactly on the supervisor's
+    /// axis (relative to the supervisor's own anchor, so the axis stays the
+    /// supervisor's `mono`), and an anchor from another boot is ignored in
+    /// favour of the wall-clock fallback.
+    #[test]
+    fn anchor_mono_places_a_child_relative_to_the_supervisor() {
+        let sup = id(9);
+        let child = id(1);
+        let d = id(7);
+        // Supervisor: mono 3 600 000 ↔ shared 10 000 000. Child booted
+        // 100 ms after proc_start: its mono 0 ↔ shared 10 000 100. The wall
+        // clock is deliberately 2 s off for the child (NTP step) — the
+        // anchor wins.
+        let mut sup_start = TimelineLine::new(Kind::RunStart, sup, 0, 3_600_000).at(1_000_000).dispatch(d);
+        sup_start.anchor_mono = Some(10_000_000);
+        let mut boot = TimelineLine::new(Kind::Boot, child, 0, 0).at(1_000_000 + 100 + 2_000);
+        boot.anchor_mono = Some(10_000_100);
+        let lines = vec![
+            sup_start.clone(),
+            TimelineLine::new(Kind::ProcStart, sup, 1, 3_600_000).at(1_000_000).dispatch(d).target(child),
+            boot.clone(),
+        ];
+        let p = Projection::new(&lines);
+        assert_eq!(p.mono(sup, 3_600_000), Some(3_600_000), "the supervisor axis is unchanged");
+        assert_eq!(p.mono(child, 0), Some(3_600_100), "exact placement from the shared clock");
+
+        // Another boot: the shared clock restarted, so the anchor is far
+        // from the wall estimate and the wall fallback is used instead.
+        let mut stale = boot;
+        stale.anchor_mono = Some(5);
+        let lines = vec![
+            sup_start,
+            TimelineLine::new(Kind::ProcStart, sup, 1, 3_600_000).at(1_000_000).dispatch(d).target(child),
+            stale,
+        ];
+        let p = Projection::new(&lines);
+        assert_eq!(p.mono(child, 0), Some(3_600_000 + 2_100), "wall-clock fallback");
+    }
+
+    /// Finding 13: a steady trickle of lines republishes `timeline.live` at
+    /// most once per LIVE_INTERVAL, not once per burst.
+    #[test]
+    fn live_snapshot_is_throttled_to_the_live_interval() {
+        let dir = tempfile::tempdir().unwrap();
+        let worker = TimelineWriter::start_seeded(dir.path().to_path_buf(), Caps::default(), None, true);
+        worker.boot();
+        let started = Instant::now();
+        // ~1.2 s of one span every 20 ms: ~60 separate bursts.
+        while started.elapsed() < Duration::from_millis(1200) {
+            let span = worker.span(Phase::Tool, Ids::default(), Some(ToolKind::Read));
+            span.end(Outcome::Ok, Fields::default());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        drain(&worker);
+        let writes = worker.inner.as_ref().unwrap().live_writes.load(Ordering::Relaxed);
+        assert!(writes >= 1, "the snapshot is still published");
+        assert!(writes <= 3, "at most one replace per second of trickle, got {writes}");
+    }
+
+    /// Findings 11 and 28: sealing a torn tail takes the sidecar lock and
+    /// appends, so a concurrent writer holding the lock is never clobbered;
+    /// every record goes out with its newline.
+    #[test]
+    fn seal_torn_tail_waits_for_the_lock_and_appends() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        fs::write(&path, b"{\"half\":").unwrap();
+        let lock = OpenOptions::new().create(true).write(true).truncate(false).open(dir.path().join(LOCK)).unwrap();
+        lock.lock().unwrap();
+        let sealer = {
+            let path = path.clone();
+            std::thread::spawn(move || seal_torn_tail(&path))
+        };
+        std::thread::sleep(Duration::from_millis(100));
+        // While we hold the lock the other "process" completes its line.
+        let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+        f.write_all(b"1}\n").unwrap();
+        drop(f);
+        assert!(!sealer.is_finished(), "the seal waits for the lock");
+        drop(lock);
+        sealer.join().unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"{\"half\":1}\n", "nothing was clobbered or added");
+
+        // A torn tail with nobody writing gets exactly one newline at the end.
+        fs::write(&path, b"{\"a\":1}\n{\"torn").unwrap();
+        seal_torn_tail(&path);
+        assert_eq!(fs::read(&path).unwrap(), b"{\"a\":1}\n{\"torn\n");
+
+        // Records written by the writer always end in a newline.
+        let writer = TimelineWriter::start(dir.path().to_path_buf());
+        writer.boot();
+        drain(&writer);
+        let body = fs::read(&path).unwrap();
+        assert_eq!(body.last(), Some(&b'\n'));
+    }
+
+    /// Finding 14: a cached `for_dir` writer whose run ended and that no
+    /// caller still holds evicts itself (its thread exits), and a later
+    /// lookup starts afresh. A writer someone still holds is never evicted.
+    #[test]
+    fn idle_for_dir_writer_evicts_itself_after_run_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_path_buf();
+        let writer = TimelineWriter::for_dir(&path);
+        let weak = Arc::downgrade(writer.inner.as_ref().unwrap());
+        let d = writer.begin_run();
+        writer.end_run(d, Outcome::Ok);
+        drain(&writer);
+        // Held by a caller well past the quiet period: still cached.
+        std::thread::sleep(EVICT_AFTER_END * 4);
+        assert!(dir_writers().contains_key(&path), "a live handle pins the writer");
+        drop(writer);
+        let mut gone = false;
+        for _ in 0..300 {
+            if weak.upgrade().is_none() {
+                gone = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(gone, "the unused writer's thread exited and released it");
+        assert!(!dir_writers().contains_key(&path));
+        let again = TimelineWriter::for_dir(&path);
+        assert!(again.active());
+        // Same process identity, seq continues: a late merge span stays on the
+        // axis the first `run_start` placed.
+        again.span(Phase::Merge, Ids::default().with_dispatch(d), None).end(Outcome::Ok, Fields::default());
+        drain(&again);
+        let lines = read_lines(dir.path());
+        assert!(lines.iter().any(|l| l.k == Kind::RunEnd), "the tail was written");
+        let procs: HashSet<Id> = lines.iter().map(|l| l.proc).collect();
+        assert_eq!(procs.len(), 1, "one supervisor identity across the eviction");
+        let mut seqs: Vec<u64> = lines.iter().map(|l| l.seq).collect();
+        let n = seqs.len();
+        seqs.sort_unstable();
+        seqs.dedup();
+        assert_eq!(seqs.len(), n, "(proc, seq) stays unique");
+    }
+
+    /// Finding 22: `request_drain` never blocks, even with the lock held
+    /// by another process; `flush_async` waits on the blocking pool.
+    #[test]
+    fn request_drain_does_not_wait_for_a_locked_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = TimelineWriter::start(dir.path().to_path_buf());
+        let lock = OpenOptions::new().create(true).write(true).truncate(false).open(dir.path().join(LOCK)).unwrap();
+        lock.lock().unwrap();
+        writer.begin_run();
+        let t = Instant::now();
+        writer.request_drain();
+        assert!(t.elapsed() < Duration::from_millis(100));
+        drop(lock);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        assert!(rt.block_on(writer.flush_async()));
+        assert!(read_lines(dir.path()).iter().any(|l| l.k == Kind::RunStart));
+    }
+
+    /// Finding 15: without `run_end`, coverage is the last trusted timestamp
+    /// minus t0 — an observed lower bound, not the whole window.
+    #[test]
+    fn coverage_is_the_last_trusted_time_without_run_end() {
+        let sup = id(9);
+        let a = id(1);
+        let d = id(7);
+        let mut lines = vec![
+            TimelineLine::new(Kind::RunStart, sup, 0, 0).dispatch(d),
+            TimelineLine::new(Kind::ProcStart, sup, 1, 100).dispatch(d).target(a),
+            TimelineLine::new(Kind::Boot, a, 2, 100),
+        ];
+        let mut seq = 3;
+        tool_span(a, &mut seq, 0, None, None, 1_000, 4_000, &mut lines);
+        lines.push(TimelineLine::new(Kind::Progress, sup, seq, 9_000));
+        let summary = aggregate(&lines);
+        assert_eq!(summary.elapsed_ms, 9_000);
+        assert_eq!(summary.coverage_ms, 9_000, "the supervisor's last line is trusted");
+        assert!(summary.reconciled());
+
+        // Drop the supervisor tail. `a`'s wall clock then steps back while its
+        // monotone clock advances: a conflicted child's lines do not count.
+        lines.pop();
+        lines.push(TimelineLine::new(Kind::Progress, a, seq, 8_000).at(0));
+        let summary = aggregate(&lines);
+        assert_eq!(summary.elapsed_ms, 8_000);
+        assert!(summary.coverage_ms < summary.elapsed_ms, "{summary:?}");
+        assert_eq!(summary.coverage_ms, 100, "only the supervisor's lines remain trusted");
+
+        // With run_end the cut is the whole window.
+        lines.push(TimelineLine::new(Kind::RunEnd, sup, seq + 1, 10_000).dispatch(d).outcome(Outcome::Ok));
+        let summary = aggregate(&lines);
+        assert_eq!(summary.coverage_ms, summary.elapsed_ms);
+    }
+
+    /// Finding 27: an errored child the supervisor restarts in the same
+    /// dispatch (auto-continue) leaves a `between_procs` gap, not a crash.
+    #[test]
+    fn auto_continue_gap_is_between_procs_not_crash_gap() {
+        let sup = id(9);
+        let a = id(1);
+        let b = id(2);
+        let d = id(7);
+        let lines = vec![
+            TimelineLine::new(Kind::RunStart, sup, 0, 0).dispatch(d),
+            TimelineLine::new(Kind::ProcStart, sup, 1, 0).dispatch(d).target(a),
+            TimelineLine::new(Kind::Boot, a, 0, 0),
+            TimelineLine::new(Kind::ProcExit, sup, 2, 2_000).dispatch(d).target(a).outcome(Outcome::Error),
+            TimelineLine::new(Kind::ProcStart, sup, 3, 5_000).dispatch(d).target(b).ids(Ids { cont: Some(1), ..Ids::default() }),
+            TimelineLine::new(Kind::Boot, b, 0, 5_000),
+            TimelineLine::new(Kind::ProcExit, sup, 4, 7_000).dispatch(d).target(b).outcome(Outcome::Ok),
+            TimelineLine::new(Kind::RunEnd, sup, 5, 7_000).dispatch(d).outcome(Outcome::Ok),
+        ];
+        let summary = aggregate(&lines);
+        assert!(summary.reconciled(), "{summary:?}");
+        assert!(!summary.unknown.iter().any(|u| u.reason == UnknownReason::CrashGap), "{summary:?}");
+        let between = summary.unknown.iter().find(|u| u.reason == UnknownReason::BetweenProcs).expect("between_procs gap");
+        assert_eq!(between.ms, 3_000);
+
+        // Without a restart, an errored exit still leaves a crash gap.
+        let mut crashed = lines[..4].to_vec();
+        crashed.push(TimelineLine::new(Kind::RunEnd, sup, 5, 7_000).dispatch(d).outcome(Outcome::Error));
+        let summary = aggregate(&crashed);
+        assert!(summary.unknown.iter().any(|u| u.reason == UnknownReason::CrashGap && u.ms == 5_000), "{summary:?}");
     }
 
     #[test]

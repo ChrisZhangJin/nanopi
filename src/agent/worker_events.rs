@@ -79,8 +79,17 @@ pub const CATEGORIES: &[&str] = &[
 ];
 
 /// Map a label to the closed vocabulary; anything unknown becomes `other`.
+/// The header-timeout category also carries the try's timeout, which grows
+/// per retry (`provider::header_timeout_for`): `no response headers after
+/// <digits>s|ms` is kept, digits only, so no free text gets through.
 pub fn sanitize_category(text: &str) -> String {
     let t = text.trim();
+    if let Some(rest) = t.strip_prefix(crate::provider::NO_HEADERS_PREFIX) {
+        let digits = rest.strip_suffix("ms").or_else(|| rest.strip_suffix('s')).unwrap_or("");
+        if (1..=9).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit()) {
+            return t.to_string();
+        }
+    }
     CATEGORIES.iter().find(|c| **c == t).copied().unwrap_or("other").to_string()
 }
 
@@ -219,6 +228,13 @@ mod tests {
         assert_eq!(sanitize_category("transport error"), "transport error");
         assert_eq!(sanitize_category("HTTP 500: sk-SECRET https://u:p@h/x\nBearer abc"), "other");
         assert_eq!(sanitize_category(&"a".repeat(500)), "other");
+        // Header timeouts keep their (digits-only) per-try timeout.
+        assert_eq!(sanitize_category("no response headers after 120s"), "no response headers after 120s");
+        assert_eq!(sanitize_category("no response headers after 250ms"), "no response headers after 250ms");
+        for bad in ["no response headers after sk-SECRETs", "no response headers after 12 s", "no response headers after s",
+            "no response headers after 1234567890s", "no response headers after 60s https://h/x"] {
+            assert_eq!(sanitize_category(bad), "other", "{bad}");
+        }
     }
 
     #[test]

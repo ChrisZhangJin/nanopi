@@ -14,6 +14,37 @@ pub(crate) mod timeline;
 
 use crate::agent::loop_::Provider;
 
+/// Base wait for response headers on the FIRST try of a request (both
+/// adapters); later tries wait longer (`header_timeout_for`). The watchdog's
+/// default `headers_slow` threshold is derived from it
+/// (`config::WatchdogConfig`), so the rule fires before any try is cut.
+pub const HEADER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Largest multiple of the base header timeout a retry may wait.
+pub const HEADER_TIMEOUT_MAX_FACTOR: u32 = 3;
+
+/// Header wait for try `attempt` (0-based) of one request: the base, then
+/// base × (attempt + 1), capped at base × `HEADER_TIMEOUT_MAX_FACTOR`
+/// (60 s → 120 s → 180 s → 180 s …). Gateways that queue a request for
+/// 60–90 s answer a longer try instead of being cut at the same deadline
+/// every time.
+pub fn header_timeout_for(base: std::time::Duration, attempt: u32) -> std::time::Duration {
+    base.saturating_mul(attempt.saturating_add(1).min(HEADER_TIMEOUT_MAX_FACTOR))
+}
+
+/// Error/category text for a header timeout of `timeout`, e.g. `no response
+/// headers after 120s` (whole seconds) or `... after 250ms` (test bases).
+pub fn no_headers_text(timeout: std::time::Duration) -> String {
+    if timeout.as_millis() >= 1000 && timeout.subsec_millis() == 0 {
+        format!("{NO_HEADERS_PREFIX}{}s", timeout.as_secs())
+    } else {
+        format!("{NO_HEADERS_PREFIX}{}ms", timeout.as_millis())
+    }
+}
+
+/// Fixed prefix of every header-timeout message; classification keys on it.
+pub(crate) const NO_HEADERS_PREFIX: &str = "no response headers after ";
+
 /// Provider failures eligible for worker failover, serialized in print-mode JSON.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -80,7 +111,8 @@ pub enum Cause {
 impl Cause {
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Self::NoHeaders => "no response headers after 60s",
+            // The timeout differs per try; the cause alone does not know it.
+            Self::NoHeaders => "no response headers before the timeout",
             Self::StreamClosed => "response stream closed before end marker",
             Self::ConnectionRefused => "connection refused",
             Self::ConnectionReset => "connection reset",
@@ -133,7 +165,7 @@ impl Diagnostic {
         if error.starts_with("the response stream was closed after ") {
             return Self { status: None, cause: Some(Cause::StreamClosed) };
         }
-        if error.contains("no response headers after 60s") && error.starts_with("provider transport failed: ") {
+        if error.contains(NO_HEADERS_PREFIX) && error.starts_with("provider transport failed: ") {
             return Self { status: None, cause: Some(Cause::NoHeaders) };
         }
         if let Some(rest) = error.strip_prefix("provider connection failed: ") {
@@ -161,7 +193,7 @@ impl Cause {
     fn from_transport_text(msg: &str) -> Self {
         let l = msg.to_ascii_lowercase();
         let has = |w: &str| l.contains(w);
-        if has("no response headers after 60s") { Self::NoHeaders }
+        if has(NO_HEADERS_PREFIX) { Self::NoHeaders }
         // Body went silent after headers (`sse::with_idle_timeout`).
         else if has("stream idle timeout") { Self::Timeout }
         else if has("connection refused") { Self::ConnectionRefused }
@@ -401,6 +433,31 @@ fn build_unguarded(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn header_timeout_escalates_per_try_and_caps() {
+        let s = std::time::Duration::from_secs;
+        let got: Vec<_> = (0..5).map(|a| header_timeout_for(HEADER_TIMEOUT, a)).collect();
+        assert_eq!(got, [s(60), s(120), s(180), s(180), s(180)]);
+        assert_eq!(header_timeout_for(HEADER_TIMEOUT, u32::MAX), s(180));
+        // Scales from whatever base is set (tests use tiny ones).
+        let ms = std::time::Duration::from_millis;
+        assert_eq!(header_timeout_for(ms(100), 0), ms(100));
+        assert_eq!(header_timeout_for(ms(100), 1), ms(200));
+        assert_eq!(header_timeout_for(ms(100), 7), ms(300));
+    }
+
+    #[test]
+    fn no_headers_text_reports_the_actual_timeout_and_classifies() {
+        assert_eq!(no_headers_text(std::time::Duration::from_secs(120)), "no response headers after 120s");
+        assert_eq!(no_headers_text(std::time::Duration::from_millis(250)), "no response headers after 250ms");
+        for t in [60, 120, 180] {
+            let e = format!("provider transport failed: send timeout: {}", no_headers_text(std::time::Duration::from_secs(t)));
+            assert_eq!(Diagnostic::from_error(&e).cause, Some(Cause::NoHeaders), "{e}");
+            assert_eq!(ErrorKind::classify(&e), ErrorKind::Network, "{e}");
+            assert!(retry::is_transient_message(&e) && retry::is_retryable_message(&e), "{e}");
+        }
+    }
 
     #[test]
     fn error_kind_uses_adapter_status_not_response_text() {

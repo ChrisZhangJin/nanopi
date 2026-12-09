@@ -184,10 +184,10 @@ strip 在 12:00:20–12:10:00 仍显示 "provider unavailable · rate limited ·
 | `rule` | 信号 / 所需字段 | 默认阈值 | 防误报 | 严重度 | 消息（合成） |
 |---|---|---|---|---|---|
 | `stream_silence` | 活跃 `body`，`progress_age_ms`（SSE ping 只刷新 `quiet_ms`，不刷新内容进展，故以 `progress_age_ms` 为准，`quiet_ms` 写入消息作对照） | `max(60 s, 0.5 × NANOPI_STREAM_IDLE_TIMEOUT_SECS)` | 适配器自身的 120 s 空闲超时仍是唯一的终止者；只要有字节进展就重置 | info→warn（≥ 2×） | `a3: response stream quiet 2m10s (req 18, receiving)` |
-| `headers_slow` | 活跃 `headers` 的已用时间（span `mono` 差）、`try` | 180 s | 每个 `try` 单独计；已触发 retry 的不重复 | info | `a3: waiting 3m05s for response headers (try 0)` |
+| `headers_slow` | 活跃 `headers` 的已用时间（span `mono` 差）、`try` | 45 s（= 适配器首次响应头超时 60 s 的 3/4；重试时超时逐次加长：60 s → 120 s → 180 s 封顶，`provider::header_timeout_for`；阈值必须低于首次超时，否则 span 先被超时截断、规则不可达） | 每个 `try` 单独计；已触发 retry 的不重复 | info | `a3: waiting 3m05s for response headers (try 0)` |
 | `tool_overrun` | 活跃 `tool`/`job` 的已用时间，对比基线；`tool`、`out_bytes` | `> max(p90 × 3, p90 + 5 min)` 且 `elapsed ≥ 2 min` | 基线样本 < 5 时只用冷启动阈值 30 min（bash/job）、5 min（其他）；有输出进展时降一级 | info，无输出时 warn | `a3: bash running 41m, usually ≤ 9m here (p90 of 12 runs)` |
 | `tool_silent` | 活跃 `tool`/`job`，`quiet_ms`，`liveness=alive` | 10 min | 仅 `bash`/`job`；进程存活才报；心跳缺失时改走 `heartbeat_*` | info→warn（20 min） | `a3: bash has printed nothing for 10m (process alive)` |
-| `same_failing_call` | 同一 `fingerprint` 的工具连续失败计数 | 3 次（与 `STUCK_LIMIT` 一致） | 只对 `outcome=error`；指纹碰撞见下 | warn | `a3: the same bash call failed 3 times in a row` |
+| `same_failing_call` | 同一 `fingerprint` 的工具连续失败计数 | 3 次（与 `STUCK_LIMIT` 一致） | 只对 `outcome=error`；指纹碰撞见下 | warn | `a3: the same tool call failed 3 times in a row`（所有工具，不只 bash） |
 | `edit_failures` | 连续 `tool ∈ {edit, write}` 的 `end` 且 `outcome=error` | 4 次（任意参数） | 任一成功的 edit/write 清零 | warn | `a3: 4 edit/write failures in a row` |
 | `retry_storm` | 当前 `proc` 内 `retry_wait` 计数与累计 `wait_ms`、`status`/`cause`；跨 proc 的 `cont` | 10 min 内 ≥ 5 次，或累计等待 ≥ 5 min，或 `cont ≥ 2` 且仍未成功 | 被 `recovered` 后计数衰减为 0 | warn | `a3: 6 provider retries in 10m (429 ×5, connection reset ×1)` |
 | `heartbeat_lost_alive` | `heartbeat_age_ms`，supervisor 句柄 `alive` | > 60 s | 系统挂起（`clock_jump`）窗口排除；只报一次 | warn | `a3: no heartbeat for 75s but the process is alive` |

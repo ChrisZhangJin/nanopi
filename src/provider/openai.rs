@@ -259,7 +259,7 @@ impl OpenAiProvider {
                 .build()
                 .expect("build reqwest client"),
             retry: Default::default(),
-            header_timeout: std::time::Duration::from_secs(60),
+            header_timeout: crate::provider::HEADER_TIMEOUT,
             idle_timeout: crate::provider::sse::stream_idle_timeout(),
             vendor: None,
             split_inline_think: true,
@@ -544,6 +544,9 @@ impl OpenAiProvider {
         // final_usage.
         let final_usage;
 
+        // Header timeouts so far in this request: only these lengthen the
+        // next try's header wait (`header_timeout_for`); 429/5xx retries do not.
+        let mut header_timeouts: u32 = 0;
         'retry: loop {
             // Reqwest's client has no built-in send timeout. If the
             // gateway accepts the TCP connection but never sends the
@@ -553,8 +556,9 @@ impl OpenAiProvider {
             // gateway triggers a retryable "send timeout" error
             // instead of hanging the whole session.
             //
-            // 60 seconds covers realistic queued-gateway waits; longer
-            // hangs are almost always a dead connection. The body gets
+            // The wait starts at `header_timeout` (60 s) and grows per
+            // retry up to 3x (`header_timeout_for`): queued gateways may
+            // need 60-90 s, so retrying with the same deadline only loses. The body gets
             // an idle deadline instead (`idle_timeout`, below), since a
             // streaming completion legitimately lasts minutes.
             let send_fut = self
@@ -566,6 +570,11 @@ impl OpenAiProvider {
             let mut diagnostics_headers =
                 diagnostics_request.child(crate::diagnostics::Metric::HttpHeaders, crate::diagnostics::Label::Openai);
             diagnostics_headers.numbers().attempt = Some(u64::from(attempt));
+            // Header wait for THIS try: grows per retry (60 s → 120 s → 180 s),
+            // so a gateway queueing past the base is not cut at the same
+            // deadline every time. The span keeps `attempt` + duration; a
+            // timed-out try also names its timeout (fixed text, digits only).
+            let try_timeout = crate::provider::header_timeout_for(self.header_timeout, header_timeouts);
             let tl_attempt_ids = tl_request.with(Ids::new().with_turn(tl_turn));
             let mut tl_headers = Some(tl::span(Phase::Headers, tl_attempt_ids));
             let mut end_headers = |outcome: Outcome, fields: Fields| {
@@ -574,26 +583,29 @@ impl OpenAiProvider {
                 }
             };
             let send_res =
-                match tokio::time::timeout(self.header_timeout, send_fut).await {
+                match tokio::time::timeout(try_timeout, send_fut).await {
                     Ok(res) => res,
                     Err(_elapsed) => {
                         end_headers(Outcome::Timeout, Fields::failure(None, Some(crate::provider::Cause::NoHeaders)));
+                        diagnostics_headers.detail(|| crate::diagnostics::Detail::default().reason(&crate::provider::no_headers_text(try_timeout)));
+                        header_timeouts += 1;
                         // Synthesize a retryable transport error so the
                         // existing retry/report code path handles it.
                         let Some(delay) =
                             retry.next_delay(attempt, true, None, started_at.elapsed())
                         else {
                             return Err(OpenAiError::Transport(
-                                "send timeout: no response headers after 60s".into(),
+                                format!("send timeout: {}", crate::provider::no_headers_text(try_timeout)),
                             ));
                         };
                         crate::note!(
-                            "[retrying ({}/{}) after {:.1}s: send timeout after 60s]",
+                            "[retrying ({}/{}) after {:.1}s: send timeout: {}]",
                             attempt + 1,
                             retry.budget(true),
                             delay.as_secs_f64(),
+                            crate::provider::no_headers_text(try_timeout),
                         );
-                        crate::agent::worker_events::record_retry_wait("no response headers after 60s", crate::provider::Diagnostic{ status: None, cause: Some(crate::provider::Cause::NoHeaders) }, delay.as_secs(), attempt + 1);
+                        crate::agent::worker_events::record_retry_wait(&crate::provider::no_headers_text(try_timeout), crate::provider::Diagnostic{ status: None, cause: Some(crate::provider::Cause::NoHeaders) }, delay.as_secs(), attempt + 1);
                         crate::provider::timeline::retry_wait(
                             crate::diagnostics::Label::Openai,
                             diagnostics_request.id(),
@@ -611,6 +623,11 @@ impl OpenAiProvider {
             diagnostics_headers.finish(send_res.is_ok());
             if let Ok(response) = &send_res {
                 diagnostics_headers.numbers().status = Some(response.status().as_u16());
+                if attempt > 0 {
+                    // A retry got headers: which try, under which timeout.
+                    diagnostics_headers.detail(|| crate::diagnostics::Detail::default()
+                        .reason(&format!("headers on try {attempt} (timeout {})", crate::provider::no_headers_text(try_timeout).trim_start_matches(crate::provider::NO_HEADERS_PREFIX))));
+                }
             }
             drop(diagnostics_headers);
             match &send_res {

@@ -145,8 +145,112 @@ where
     ))
 }
 
+/// Incremental SSE byte classifier for the timeline (finding 5): which body
+/// bytes are *content* (the `data:` lines of a real event) and which are only
+/// liveness (`: comment` heartbeats, `event: ping` events and their data,
+/// `event:`/`id:`/`retry:` field lines). Chunk boundaries may fall anywhere,
+/// so the classifier keeps the current line's field name and the current
+/// event's name across chunks; it never stores payload text.
+#[derive(Debug, Default)]
+pub(crate) struct SseContent {
+    /// Bytes of the current line's field name seen so far (up to the ':').
+    field: Vec<u8>,
+    /// The field name is complete; this line's kind is known.
+    kind: Option<LineKind>,
+    /// Value bytes of an `event:` line (bounded), to spot `ping`.
+    event_value: Vec<u8>,
+    /// The current event (until its blank line) is a ping.
+    ping: bool,
+    /// The previous byte was a `\r`; a following `\n` belongs to it.
+    cr: bool,
+    /// Nothing but the line terminator seen on this line yet.
+    empty_line: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LineKind {
+    Data,
+    Event,
+    Other,
+}
+
+impl SseContent {
+    /// Feed one chunk; returns how many of its bytes are content.
+    pub(crate) fn feed(&mut self, bytes: &[u8]) -> u64 {
+        let mut content = 0u64;
+        for &b in bytes {
+            if b == b'\n' && self.cr {
+                self.cr = false;
+                continue;
+            }
+            self.cr = b == b'\r';
+            if b == b'\n' || b == b'\r' {
+                self.end_line();
+                continue;
+            }
+            match self.kind {
+                None => {
+                    self.empty_line = false;
+                    if b == b':' {
+                        self.kind = Some(match self.field.as_slice() {
+                            b"data" => LineKind::Data,
+                            b"event" => LineKind::Event,
+                            // `:` first = a comment; anything else is a
+                            // non-content field (`id`, `retry`, unknown).
+                            _ => LineKind::Other,
+                        });
+                    } else if self.field.len() < 8 {
+                        self.field.push(b);
+                    } else {
+                        self.kind = Some(LineKind::Other);
+                    }
+                }
+                Some(LineKind::Data) => {
+                    if !self.ping {
+                        content += 1;
+                    }
+                }
+                Some(LineKind::Event) => {
+                    if self.event_value.len() < 16 {
+                        self.event_value.push(b);
+                    }
+                }
+                Some(LineKind::Other) => {}
+            }
+        }
+        content
+    }
+
+    fn end_line(&mut self) {
+        if self.empty_line {
+            // Blank line: the event is dispatched; the next one starts fresh.
+            self.ping = false;
+        } else {
+            match self.kind {
+                // `data` with no colon is a data line with an empty value.
+                None if self.field.as_slice() == b"data" => {}
+                Some(LineKind::Event) => {
+                    self.ping = self.event_value.trim_ascii().eq_ignore_ascii_case(b"ping");
+                }
+                _ => {}
+            }
+        }
+        self.field.clear();
+        self.event_value.clear();
+        self.kind = None;
+        self.empty_line = true;
+    }
+}
+
 /// End a `body` timeline span when the byte stream finishes, fails or is
-/// dropped, and report cumulative bytes as `progress` samples (design §1.2).
+/// dropped, and report progress samples (design §1.2, §1.3).
+///
+/// Only *content* moves the span's progress (finding 5): a sample carries
+/// cumulative `bytes` only when real event data arrived since the previous
+/// sample. While the server sends heartbeats alone, the sample carries just
+/// `quiet_ms` (time since the last content byte) — liveness for the reducer,
+/// never content progress — so `stream_silence` still sees the stream as
+/// quiet and its `progress_age_ms` keeps growing.
 ///
 /// A pass-through that costs one `Option` check per chunk outside a worker:
 /// the span it wraps is inactive there and every call on it is a no-op.
@@ -157,30 +261,70 @@ pub(crate) fn timeline_body<S, E>(
 where
     S: Stream<Item = Result<Bytes, E>> + Unpin,
 {
-    use crate::agent::worker_timeline::{Fields, Outcome};
+    timeline_body_with(stream, guard, |span, fields| crate::agent::worker_timeline::progress(span, fields))
+}
+
+/// [`timeline_body`] with the progress sink injected (tests use a writer of
+/// their own instead of the process-global one).
+pub(crate) fn timeline_body_with<S, E, P>(
+    stream: S,
+    guard: crate::agent::worker_timeline::SpanGuard,
+    progress: P,
+) -> impl Stream<Item = Result<Bytes, E>> + Unpin
+where
+    S: Stream<Item = Result<Bytes, E>> + Unpin,
+    P: Fn(&crate::agent::worker_timeline::SpanGuard, crate::agent::worker_timeline::Fields) -> bool + Send + 'static,
+{
+    use crate::agent::worker_timeline::{mono_now, Fields, Outcome};
+    struct State {
+        total: u64,
+        content: u64,
+        /// `content` when the last content sample was attempted.
+        reported: u64,
+        last_content: u64,
+        classify: SseContent,
+    }
+    let state = State { total: 0, content: 0, reported: 0, last_content: mono_now(), classify: SseContent::default() };
     Box::pin(futures_util::stream::unfold(
-        (Box::pin(stream), Some(guard), 0u64),
-        |(mut stream, mut guard, mut total)| async move {
+        (Box::pin(stream), Some(guard), state, progress),
+        |(mut stream, mut guard, mut st, progress)| async move {
             match stream.next().await {
                 Some(Ok(bytes)) => {
-                    total = total.saturating_add(bytes.len() as u64);
-                    if let Some(span) = guard.as_ref() {
-                        crate::agent::worker_timeline::progress(
-                            span,
-                            Fields { bytes: Some(total), ..Fields::default() },
-                        );
+                    st.total = st.total.saturating_add(bytes.len() as u64);
+                    let content = st.classify.feed(&bytes);
+                    let now = mono_now();
+                    if content > 0 {
+                        st.content = st.content.saturating_add(content);
+                        st.last_content = now;
                     }
-                    Some((Ok(bytes), (stream, guard, total)))
+                    if let Some(span) = guard.as_ref() {
+                        // `quiet_ms` = time since the last content byte; the
+                        // reducer dates a byte sample at `mono - quiet_ms`.
+                        let quiet = Some(now.saturating_sub(st.last_content));
+                        let fresh = st.content > st.reported;
+                        let fields = if fresh {
+                            Fields { bytes: Some(st.total), quiet_ms: quiet, ..Fields::default() }
+                        } else {
+                            Fields { quiet_ms: quiet, ..Fields::default() }
+                        };
+                        // Rate-limited inside (one sample per span per 30 s):
+                        // content counts as reported only once a sample with
+                        // it was actually queued.
+                        if progress(span, fields) && fresh {
+                            st.reported = st.content;
+                        }
+                    }
+                    Some((Ok(bytes), (stream, guard, st, progress)))
                 }
                 Some(Err(e)) => {
                     if let Some(span) = guard.take() {
-                        span.end(Outcome::Error, Fields { bytes: Some(total), ..Fields::default() });
+                        span.end(Outcome::Error, Fields { bytes: Some(st.total), ..Fields::default() });
                     }
-                    Some((Err(e), (stream, guard, total)))
+                    Some((Err(e), (stream, guard, st, progress)))
                 }
                 None => {
                     if let Some(span) = guard.take() {
-                        span.end(Outcome::Ok, Fields { bytes: Some(total), ..Fields::default() });
+                        span.end(Outcome::Ok, Fields { bytes: Some(st.total), ..Fields::default() });
                     }
                     None
                 }
@@ -473,6 +617,62 @@ mod tests {
         assert_eq!(sse.next().await.unwrap().unwrap().data, "answer");
         assert!(before.elapsed() > Duration::from_millis(200), "the budget is idle time, not total time");
         assert!(sse.next().await.is_none());
+    }
+
+    /// Finding 5: SSE heartbeats are liveness, not content. Comments,
+    /// `event: ping` events (and their data) and field lines count zero
+    /// content bytes; `data:` lines of real events count, across any chunk
+    /// split.
+    #[test]
+    fn sse_content_counts_only_real_event_data() {
+        let mut c = SseContent::default();
+        assert_eq!(c.feed(b": ping\n\n"), 0);
+        assert_eq!(c.feed(b"event: ping\ndata: {}\n\n"), 0, "a ping event's data is not content");
+        assert_eq!(c.feed(b"id: 7\nretry: 10\n\n"), 0);
+        assert_eq!(c.feed(b"data: hello\n\n"), 6, "' hello' after the colon");
+        // Split mid field name and mid value.
+        let mut c = SseContent::default();
+        assert_eq!(c.feed(b"da"), 0);
+        assert_eq!(c.feed(b"ta:ab"), 2);
+        assert_eq!(c.feed(b"c\r\n\r\n"), 1);
+        // Split after an `event: ping` line: its data stays non-content
+        // until the blank line ends that event.
+        let mut c = SseContent::default();
+        assert_eq!(c.feed(b"event: ping\r\n"), 0);
+        assert_eq!(c.feed(b"data: x\r\n"), 0);
+        assert_eq!(c.feed(b"\r\ndata: y\n\n"), 2);
+        assert_eq!(c.feed(b"event: message_delta\ndata: z\n\n"), 2);
+    }
+
+    /// Finding 5 end to end: through `timeline_body`, heartbeats produce
+    /// samples without `bytes` (so the reducer's `progress_age_ms` keeps
+    /// growing and `stream_silence` stays reachable) while real data
+    /// produces a byte sample dated at its last content byte.
+    #[tokio::test]
+    async fn timeline_body_reports_heartbeats_as_liveness_not_progress() {
+        use crate::agent::worker_timeline::{Fields, Ids, Phase, TimelineWriter};
+        use std::sync::{Arc, Mutex};
+        let writer = TimelineWriter::default();
+        let samples: Arc<Mutex<Vec<Fields>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = samples.clone();
+        // Accept every sample (the real sink rate-limits to one per 30 s).
+        let progress = move |_: &crate::agent::worker_timeline::SpanGuard, f: Fields| {
+            sink.lock().unwrap().push(f);
+            true
+        };
+        let chunks: Vec<Result<Bytes, String>> = vec![
+            Ok(Bytes::from_static(b"data: a\n\n")),
+            Ok(Bytes::from_static(b": ping\n\n")),
+            Ok(Bytes::from_static(b"event: ping\ndata: {}\n\n")),
+        ];
+        let body = timeline_body_with(stream::iter(chunks), writer.span(Phase::Body, Ids::default(), None), progress);
+        let got: Vec<_> = body.collect().await;
+        assert_eq!(got.len(), 3, "a pass-through");
+        let samples = samples.lock().unwrap().clone();
+        assert_eq!(samples.len(), 3);
+        assert!(samples[0].bytes.is_some(), "real data is content progress");
+        assert!(samples[1].bytes.is_none() && samples[1].quiet_ms.is_some(), "a comment is liveness only");
+        assert!(samples[2].bytes.is_none() && samples[2].quiet_ms.is_some(), "a ping event is liveness only");
     }
 
     #[tokio::test]

@@ -679,6 +679,13 @@ impl WatchdogSection {
     }
 }
 
+/// Default `headers_slow` threshold: 3/4 of the provider header timeout, so
+/// a slow `headers` wait is reported before the timeout ends the try.
+pub fn headers_slow_default_ms() -> u64 {
+    let cap = u64::try_from(crate::provider::HEADER_TIMEOUT.as_millis()).unwrap_or(u64::MAX);
+    cap / 4 * 3
+}
+
 /// Resolved `[watchdog]` policy (design §3.2 defaults).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WatchdogConfig {
@@ -705,7 +712,11 @@ impl Default for WatchdogConfig {
         Self {
             enabled: true,
             stream_silence_ms: 60_000,
-            headers_slow_ms: 180_000,
+            // Must sit below the adapters' per-try header timeout, or the
+            // span is cut by the timeout before the rule can ever fire
+            // (the design's 180 s was unreachable under a 60 s cap). Three
+            // quarters of it: 45 s with the shipped 60 s timeout.
+            headers_slow_ms: headers_slow_default_ms(),
             tool_overrun_min_ms: 120_000,
             tool_overrun_cold_bash_ms: 30 * 60_000,
             tool_overrun_cold_other_ms: 5 * 60_000,
@@ -1897,7 +1908,11 @@ command = "/bin/true"
         let d = WatchdogConfig::default();
         assert!(d.enabled);
         assert_eq!(d.stream_silence_ms, 60_000);
-        assert_eq!(d.headers_slow_ms, 180_000);
+        assert_eq!(d.headers_slow_ms, 45_000);
+        assert!(
+            d.headers_slow_ms < crate::provider::HEADER_TIMEOUT.as_millis() as u64,
+            "headers_slow must be reachable before the header timeout cuts the span"
+        );
         assert_eq!(d.tool_overrun_cold_bash_ms, 30 * 60_000);
         assert_eq!(d.tool_overrun_cold_other_ms, 5 * 60_000);
         assert_eq!(d.tool_silent_ms, 600_000);

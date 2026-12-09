@@ -8750,38 +8750,44 @@ pub struct AgentTimelineCache {
     /// pool; they come back with the result.
     state: Option<(crate::agent::worker_timeline::TimelineReader, Vec<crate::agent::worker_timeline::TimelineLine>)>,
     /// The read in flight, if any.
-    pending: Option<tokio::task::JoinHandle<(crate::agent::worker_timeline::TimelineReader, Vec<crate::agent::worker_timeline::TimelineLine>, crate::agent::worker_timeline::LiveView, (u64, u64, u64), (u64, u64), Option<u64>, Option<(Option<f64>, u64, u64)>, crate::agent_watch::RecordedCalls)>>,
+    pending: Option<tokio::task::JoinHandle<TimelineRead>>,
     /// When the journal was last read; gates the next read (1 s / 5 s).
     last_read: Option<std::time::Instant>,
     /// The last view. `None` for a legacy worker (no journal on disk).
     pub view: Option<crate::agent::worker_timeline::LiveView>,
     /// Retry counters derived from the journal (`agent_watch::retry_counters`).
     pub counters: (u64, u64, u64),
-    /// p90 of the active bash class from the local baseline, when known.
+    /// p90 of the active tool/job (its own tool, class and mode) from the
+    /// local baseline, when known (finding 19).
     pub tool_p90: Option<u64>,
     /// Reconciled unknown share, unknown ms and coverage ms (`unknown_high`).
     pub unknown: Option<(Option<f64>, u64, u64)>,
     /// Calls already recorded to the baseline (keyed hashes, memory only).
     pub recorded: crate::agent_watch::RecordedCalls,
-    /// Consecutive edit/write failures and identical failing bash calls, read
+    /// Consecutive edit/write failures and identical failing calls, read
     /// from the transcript tail (`agent_watch::failure_runs`). Memory only.
     pub failure_runs: (u64, u64),
+    /// `unknown_high` share computed from the in-memory lines (finding 10).
+    /// Travels with the read like `recorded`.
+    unknown_cache: crate::agent_watch::UnknownCache,
 }
+
+/// What one blocking timeline read hands back to the UI tick.
+type TimelineRead = (
+    crate::agent::worker_timeline::TimelineReader,
+    Vec<crate::agent::worker_timeline::TimelineLine>,
+    crate::agent::worker_timeline::LiveView,
+    (u64, u64, u64),
+    (u64, u64),
+    Option<u64>,
+    Option<(Option<f64>, u64, u64)>,
+    crate::agent_watch::RecordedCalls,
+    crate::agent_watch::UnknownCache,
+);
 
 /// `~/.nanopi/cache`, where the local baseline and its key live (design §3.2).
 fn baseline_dir() -> Option<std::path::PathBuf> {
     crate::paths::nanopi_home().map(|h| h.join("cache"))
-}
-
-/// Command class of the most recent bash call in a transcript tail, parsed in
-/// memory only (design §3.2). Empty when there is none.
-fn last_bash_class(transcript: &std::path::Path) -> String {
-    let (lines, _) = crate::mode::agents_strip::read_tail_lines(transcript);
-    lines.iter().rev()
-        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
-        .find(|v| v["type"] == "tool_call" && v["tool_name"] == "bash")
-        .and_then(|v| v["arguments"]["command"].as_str().map(crate::agent_watch::command_class))
-        .unwrap_or_default()
 }
 
 /// Repo label for the baseline scope: the worker's working directory from its
@@ -8817,13 +8823,15 @@ fn poll_agent_timelines(app: &mut App, snapshot: &[crate::agent_registry::AgentE
             tool_p90: None,
             unknown: None,
             recorded: crate::agent_watch::RecordedCalls::default(),
+            unknown_cache: crate::agent_watch::UnknownCache::default(),
         });
         // Collect a finished read first: it hands back the reader and lines.
         if cache.pending.as_ref().is_some_and(|h| h.is_finished()) {
             if let Some(handle) = cache.pending.take() {
                 match futures_util::FutureExt::now_or_never(handle) {
-                    Some(Ok((reader, lines, view, counters, runs, p90, unknown, seen))) => {
+                    Some(Ok((reader, lines, view, counters, runs, p90, unknown, seen, unknown_cache))) => {
                         cache.recorded = seen;
+                        cache.unknown_cache = unknown_cache;
                         cache.unknown = unknown;
                         cache.tool_p90 = p90;
                         cache.counters = counters;
@@ -8847,31 +8855,36 @@ fn poll_agent_timelines(app: &mut App, snapshot: &[crate::agent_registry::AgentE
         let key = app.agent_watchdog_key.clone_handle();
         let transcript = dir.join("transcript.jsonl");
         let mut seen = std::mem::take(&mut cache.recorded);
+        let mut unknown_cache = std::mem::take(&mut cache.unknown_cache);
         cache.pending = Some(tokio::task::spawn_blocking(move || {
             let view = crate::agent_watch::read_timeline(&dir, &mut reader, &mut lines, now_mono);
             let counters = crate::agent_watch::retry_counters(&lines, now_mono);
             let runs = crate::agent_watch::failure_runs(&transcript, &key, 0);
-            // Successful durations feed the local baseline (design §3.2); best-effort.
-            if let Some(base) = baseline_dir() {
-                let local = crate::agent_watch::local_key(&base.join("baseline.key")).unwrap_or_default();
-                let repo = repo_label(&dir);
-                let samples = crate::agent_watch::completed_durations(&transcript, &local, &repo, 0);
-                crate::agent_watch::update_baseline(&base.join("tool-durations.json"), &samples, &mut seen, now_mono);
+            let base = baseline_dir();
+            let local = base.as_ref().map(|b| crate::agent_watch::local_key(&b.join("baseline.key")).unwrap_or_default());
+            let repo = repo_label(&dir);
+            // Successful durations feed the local baseline (design §3.2,
+            // §6.7): foreground calls from the transcript, job lanes from the
+            // journal under `mode: "job"` (finding 19). Best-effort.
+            if let (Some(base), Some(local)) = (&base, &local) {
+                let path = base.join("tool-durations.json");
+                let samples = crate::agent_watch::completed_durations(&transcript, local, &repo, 0);
+                crate::agent_watch::update_baseline(&path, &samples, &mut seen, now_mono);
+                let jobs = crate::agent_watch::completed_job_durations(&lines, &transcript, local, &repo);
+                crate::agent_watch::update_baseline_mode(&path, &jobs, &mut seen, now_mono, "job");
             }
-            // The active bash class's p90, read back from the baseline (design §3.2).
-            let p90 = match (baseline_dir(), crate::mode::agents_strip::worker_cwd(&transcript)) {
-                (Some(base), Some(_)) => {
-                    let local = crate::agent_watch::local_key(&base.join("baseline.key")).unwrap_or_default();
-                    let scope = crate::agent_watch::hex16(&crate::agent_watch::keyed_label(&local, &repo_label(&dir)));
-                    let class = crate::agent_watch::hex16(&crate::agent_watch::keyed_label(&local, &last_bash_class(&transcript)));
-                    crate::agent_watch::tool_p90(&base.join("tool-durations.json"), &scope, &class, "bash")
-                }
+            // p90 of the span `tool_overrun` judges, by its own tool, class
+            // and mode (finding 19), read back from the baseline.
+            let p90 = match (&base, &local, crate::mode::agents_strip::worker_cwd(&transcript)) {
+                (Some(base), Some(local), Some(_)) => crate::agent_watch::active_baseline_key(&view, &lines, &transcript)
+                    .and_then(|k| crate::agent_watch::active_p90(&base.join("tool-durations.json"), local, &repo, &k)),
                 _ => None,
             };
-            // Reconciled unknown share (design §5.1, §3.2 unknown_high), when a summary exists.
-            let unknown = crate::agent::worker_timeline::summary(&dir)
-                .map(|sum| (sum.unknown_pct(), sum.unknown_ms, sum.coverage_ms));
-            (reader, lines, view, counters, runs, p90, unknown, seen)
+            // Reconciled unknown share (design §5.1, §3.2 unknown_high) from
+            // the lines already in memory — never a full journal re-read
+            // (finding 10).
+            let unknown = crate::agent_watch::unknown_share(&lines, &mut unknown_cache, std::time::Instant::now());
+            (reader, lines, view, counters, runs, p90, unknown, seen, unknown_cache)
         }));
     }
     // Publish the last view of each live agent into the strip. A worker with
@@ -8960,6 +8973,9 @@ fn poll_agent_watch(
                     let (edit, same) = app.agent_timelines.get(&st.id).map_or((0, 0), |c| c.failure_runs);
                     let ev = crate::agent_watch::Evidence {
                         agent: st.id.clone(),
+                        // Suspend/resume or a wall-clock step in the live
+                        // process: heartbeat rules hold off (design T25).
+                        clock_jump: view.clock_jump,
                         view: Some(view),
                         retries_10m: retries,
                         retry_wait_ms: wait,
@@ -8988,8 +9004,10 @@ fn poll_agent_watch(
                 }
             }
         }
-        // Dedup per dispatch (design §3.1). Notify only: nothing is cancelled,
-        // killed or steered. Each report goes to the scrollback and, as one
+        // Dedup per `(dispatch, rule, scope)` (design §3.1): each finding
+        // carries its real dispatch id and span/lane scope; "watchdog" only
+        // names this scan group. Notify only: nothing is cancelled, killed or
+        // steered. Each report goes to the scrollback and, as one
         // batched note, to the orchestrator's outbox (the agent-report channel).
         let notices = app.agent_watchdog.observe("watchdog", &findings, now);
         for notice in notices {

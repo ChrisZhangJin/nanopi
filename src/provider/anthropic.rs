@@ -61,7 +61,7 @@ impl AnthropicProvider {
                 .build()
                 .expect("build reqwest client"),
             retry: Default::default(),
-            header_timeout: std::time::Duration::from_secs(60),
+            header_timeout: crate::provider::HEADER_TIMEOUT,
             idle_timeout: crate::provider::sse::stream_idle_timeout(),
             vendor: None,
         }
@@ -438,7 +438,7 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
         let body = self.request_body(ctx);
 
         // ── Retry envelope: mirrors openai.rs. Covers the HTTP open
-        // (429 / 5xx / transient network / 60s send-timeout on hung
+        // (429 / 5xx / transient network / send-timeout on hung
         // gateways) AND mid-stream errors that arrive before we've
         // emitted anything to `tx`. Once Start is sent, retrying would
         // duplicate content — we stop.
@@ -462,10 +462,14 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
         let tl_request_span = tl::span(Phase::Request, tl_request.with(Ids::new().with_turn(tl_turn)));
         let final_usage;
 
+        // Header timeouts so far in this request: only these lengthen the
+        // next try's header wait (`header_timeout_for`); 429/5xx retries do not.
+        let mut header_timeouts: u32 = 0;
         'retry: loop {
             // Reqwest has no default send timeout — a gateway that
             // accepts the TCP connection but never sends response
-            // headers would hang forever. Cap the header-wait at 60s;
+            // headers would hang forever. Cap the header-wait (60s base, longer on
+            // retries: `header_timeout_for`);
             // the body afterwards gets an idle deadline (`idle_timeout`).
             let send_fut = self
                 .client
@@ -478,6 +482,11 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
             let mut diagnostics_headers =
                 diagnostics_request.child(crate::diagnostics::Metric::HttpHeaders, crate::diagnostics::Label::Anthropic);
             diagnostics_headers.numbers().attempt = Some(u64::from(attempt));
+            // Header wait for THIS try: grows per retry (60 s → 120 s → 180 s),
+            // so a gateway queueing past the base is not cut at the same
+            // deadline every time. The span keeps `attempt` + duration; a
+            // timed-out try also names its timeout (fixed text, digits only).
+            let try_timeout = crate::provider::header_timeout_for(self.header_timeout, header_timeouts);
             let tl_attempt_ids = tl_request.with(Ids::new().with_turn(tl_turn));
             let mut tl_headers = Some(tl::span(Phase::Headers, tl_attempt_ids));
             let mut end_headers = |outcome: Outcome, fields: Fields| {
@@ -486,21 +495,24 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
                 }
             };
             let send_res =
-                match tokio::time::timeout(self.header_timeout, send_fut).await {
+                match tokio::time::timeout(try_timeout, send_fut).await {
                     Ok(res) => res,
                     Err(_elapsed) => {
                         end_headers(Outcome::Timeout, Fields::failure(None, Some(crate::provider::Cause::NoHeaders)));
+                        diagnostics_headers.detail(|| crate::diagnostics::Detail::default().reason(&crate::provider::no_headers_text(try_timeout)));
+                        header_timeouts += 1;
                         let delay = retry.delay_for(attempt, true, None, rand01());
                         if !retry.should_retry(attempt, true, started_at.elapsed(), delay) {
-                            return Err("provider transport failed: send timeout: no response headers after 60s".into());
+                            return Err(format!("provider transport failed: send timeout: {}", crate::provider::no_headers_text(try_timeout)));
                         }
                         crate::note!(
-                            "[retrying ({}/{}) after {:.1}s: send timeout after 60s]",
+                            "[retrying ({}/{}) after {:.1}s: send timeout: {}]",
                             attempt + 1,
                             retry.budget(true),
                             delay.as_secs_f64(),
+                            crate::provider::no_headers_text(try_timeout),
                         );
-                        crate::agent::worker_events::record_retry_wait("no response headers after 60s", crate::provider::Diagnostic{ status: None, cause: Some(crate::provider::Cause::NoHeaders) }, delay.as_secs(), attempt + 1);
+                        crate::agent::worker_events::record_retry_wait(&crate::provider::no_headers_text(try_timeout), crate::provider::Diagnostic{ status: None, cause: Some(crate::provider::Cause::NoHeaders) }, delay.as_secs(), attempt + 1);
                         crate::provider::timeline::retry_wait(
                             crate::diagnostics::Label::Anthropic,
                             diagnostics_request.id(),
@@ -518,6 +530,11 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
             diagnostics_headers.finish(send_res.is_ok());
             if let Ok(response) = &send_res {
                 diagnostics_headers.numbers().status = Some(response.status().as_u16());
+                if attempt > 0 {
+                    // A retry got headers: which try, under which timeout.
+                    diagnostics_headers.detail(|| crate::diagnostics::Detail::default()
+                        .reason(&format!("headers on try {attempt} (timeout {})", crate::provider::no_headers_text(try_timeout).trim_start_matches(crate::provider::NO_HEADERS_PREFIX))));
+                }
             }
             drop(diagnostics_headers);
             match &send_res {

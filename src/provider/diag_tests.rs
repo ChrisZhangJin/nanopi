@@ -141,7 +141,7 @@ async fn header_timeout_is_reported_as_such_and_marks_health() {
             Box::new(p)
         };
         let err = run(inner).await;
-        assert!(err.contains("no response headers after 60s") || err.contains("no response headers"), "{kind}: {err}");
+        assert!(err.contains("no response headers after 250ms"), "{kind}: {err}");
         assert_eq!(ErrorKind::classify(&err), ErrorKind::Network, "{kind}: {err}");
         assert_eq!(Diagnostic::from_error(&err).cause, Some(Cause::NoHeaders), "{kind}: {err}");
     }
@@ -432,4 +432,116 @@ fn idle_timeout_text_maps_to_timeout_cause() {
     let err = "provider transport failed: SSE stream error: stream idle timeout: no response data for 120s";
     assert_eq!(Diagnostic::from_error(err).cause, Some(Cause::Timeout));
     assert_eq!(ErrorKind::classify(err), ErrorKind::Network);
+}
+
+// ---- Escalating header timeout (`provider::header_timeout_for`) ----
+
+/// Upstream whose connection `i` waits `delays_ms[min(i, last)]` before
+/// sending 200 headers and a complete reply. Returns the base URL and the
+/// accepted-request counter.
+async fn delayed_headers_mock(delays_ms: Vec<u64>, reply: &'static str) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use std::sync::atomic::Ordering;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = count.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = listener.accept().await else { return };
+            let i = seen.fetch_add(1, Ordering::SeqCst);
+            let delay = delays_ms[i.min(delays_ms.len() - 1)];
+            tokio::spawn(async move {
+                let mut req = Vec::new();
+                let mut buf = [0u8; 4096];
+                loop {
+                    let Ok(n) = s.read(&mut buf).await else { return };
+                    if n == 0 { return; }
+                    req.extend_from_slice(&buf[..n]);
+                    if let Some(p) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&req[..p]).to_ascii_lowercase();
+                        let len: usize = head.lines().find_map(|l| l.strip_prefix("content-length: ")).and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+                        if req.len() >= p + 4 + len { break; }
+                    }
+                }
+                // `u64::MAX` = answer a 503 at once (a non-timeout retry).
+                let resp = if delay == u64::MAX {
+                    "HTTP/1.1 503 X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                } else {
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                    format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{reply}")
+                };
+                let _ = s.write_all(resp.as_bytes()).await;
+                let _ = s.flush().await;
+            });
+        }
+    });
+    (base, count)
+}
+
+const BASE_HDR: Duration = Duration::from_millis(100);
+
+fn escalating(kind: &str, base: &str, retries: u32) -> Box<dyn Provider> {
+    let retry = super::retry::RetryConfig {
+        base_delay: Duration::from_millis(10), jitter: 0.0,
+        max_attempts: retries, transient_max_attempts: retries, ..Default::default()
+    };
+    if kind == "anthropic" {
+        let mut a = anthropic(base);
+        a.header_timeout = BASE_HDR;
+        a.retry = retry;
+        Box::new(a)
+    } else {
+        let mut o = openai(base);
+        o.header_timeout = BASE_HDR;
+        o.retry = retry;
+        Box::new(o)
+    }
+}
+
+/// Headers take 160 ms every time: try 0 is cut at the 100 ms base, try 1
+/// waits 200 ms and gets the reply. A fixed per-try deadline would have
+/// failed every try.
+#[tokio::test]
+async fn retry_waits_longer_for_headers_and_succeeds() {
+    let an_reply: &'static str = Box::leak(format!("{AN_HELLO}{AN_DELTA_STOP}{AN_MESSAGE_STOP}").into_boxed_str());
+    let oa_reply: &'static str = Box::leak(format!("{OA_HELLO}{OA_FINISH}data: [DONE]\n\n").into_boxed_str());
+    for (kind, reply) in [("anthropic", an_reply), ("openai", oa_reply)] {
+        let (base, count) = delayed_headers_mock(vec![160], reply).await;
+        let (res, text, elapsed) = timed_turn(escalating(kind, &base, 3)).await;
+        assert!(res.is_ok(), "{kind}: {res:?}");
+        assert_eq!(text, "hello", "{kind}");
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 2, "{kind}: exactly one timed-out try, then success");
+        assert!(elapsed >= BASE_HDR + Duration::from_millis(160), "{kind}: {elapsed:?}");
+    }
+}
+
+/// Every try times out: the final error names the timeout of the LAST try
+/// (2 × base on try 1), not a fixed 60 s, and still classifies as NoHeaders.
+#[tokio::test]
+async fn final_header_timeout_error_reports_the_actual_timeout() {
+    let base = silent().await;
+    for kind in ["anthropic", "openai"] {
+        let (res, _, elapsed) = timed_turn(escalating(kind, &base, 1)).await;
+        let err = res.unwrap_err();
+        assert!(err.contains("no response headers after 200ms"), "{kind}: {err}");
+        assert!(!err.contains("60s"), "{kind}: {err}");
+        assert_eq!(Diagnostic::from_error(&err).cause, Some(Cause::NoHeaders), "{kind}: {err}");
+        assert_eq!(ErrorKind::classify(&err), ErrorKind::Network, "{kind}: {err}");
+        assert!(elapsed >= Duration::from_millis(300), "{kind}: 100 ms + 200 ms of header waits, got {elapsed:?}");
+    }
+}
+
+/// Only header timeouts lengthen the wait: a 503 retry keeps the base, so
+/// try 1 (after the 503) is still cut at 100 ms and try 2 waits 200 ms.
+#[tokio::test]
+async fn non_timeout_retries_do_not_lengthen_the_header_wait() {
+    let an_reply: &'static str = Box::leak(format!("{AN_HELLO}{AN_DELTA_STOP}{AN_MESSAGE_STOP}").into_boxed_str());
+    let oa_reply: &'static str = Box::leak(format!("{OA_HELLO}{OA_FINISH}data: [DONE]\n\n").into_boxed_str());
+    for (kind, reply) in [("anthropic", an_reply), ("openai", oa_reply)] {
+        let (base, count) = delayed_headers_mock(vec![u64::MAX, 160], reply).await;
+        let (res, text, _) = timed_turn(escalating(kind, &base, 3)).await;
+        assert!(res.is_ok(), "{kind}: {res:?}");
+        assert_eq!(text, "hello", "{kind}");
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 3, "{kind}: 503, base-timeout cut, escalated success");
+    }
 }

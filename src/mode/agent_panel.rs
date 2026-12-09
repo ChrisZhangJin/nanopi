@@ -134,6 +134,43 @@ impl Tab {
     }
 }
 
+/// How often the Timeline tab checks whether its source changed.
+const TIMELINE_CHECK: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Cheap change stamp for the Timeline tab: `metadata` only (length, mtime
+/// and, for the journal, its identity), never a file read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TimelineKey {
+    journal: Option<(u64, Option<SystemTime>)>,
+    transcript: Option<(u64, Option<SystemTime>)>,
+    tab: Tab,
+}
+
+impl TimelineKey {
+    fn of(dir: &std::path::Path, transcript: &std::path::Path, tab: Tab) -> Self {
+        let stamp = |p: &std::path::Path| std::fs::metadata(p).ok().map(|m| (m.len(), m.modified().ok()));
+        Self {
+            journal: stamp(&dir.join(crate::agent::worker_timeline::FILE)),
+            transcript: stamp(transcript),
+            tab,
+        }
+    }
+}
+
+#[derive(Default)]
+struct TimelineLoad {
+    /// When the stamp was last checked (gates the next check).
+    checked: Option<Instant>,
+    /// Stamp the shown lines were built from.
+    built: Option<TimelineKey>,
+    /// The build in flight and the stamp it is building.
+    pending: Option<(TimelineKey, tokio::task::JoinHandle<Vec<CardLine>>)>,
+    /// Stamp checks performed (each costs two `metadata` calls; tests).
+    stats: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// Full rebuilds started (each reads the directory; tests).
+    loads: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
 pub struct PanelView {
     pub id: String,
     pub label: Option<String>,
@@ -143,8 +180,8 @@ pub struct PanelView {
     seen: Option<(u64, Option<SystemTime>)>,
     dir: PathBuf,
     tab: Tab,
-    /// (journal length, last seq, tab) the timeline lines were built from.
-    timeline_seen: std::cell::Cell<Option<(u64, u64, Tab)>>,
+    /// Timeline tab loader: change check and background rebuild (finding 8).
+    timeline: TimelineLoad,
     lines: Vec<CardLine>,
     /// Pages scrolled up from the bottom; 0 follows the tail.
     pages_up: std::cell::Cell<usize>,
@@ -168,7 +205,7 @@ impl PanelView {
             seen: None,
             dir: entry.dir.clone(),
             tab: Tab::Activity,
-            timeline_seen: std::cell::Cell::new(None),
+            timeline: TimelineLoad::default(),
             lines: Vec::new(),
             pages_up: std::cell::Cell::new(0),
             max_pages: std::cell::Cell::new(usize::MAX),
@@ -195,16 +232,7 @@ impl PanelView {
             self.model = model;
         }
         if self.tab != Tab::Activity {
-            // The Timeline tab is built from the agent directory (journal,
-            // summary cache, transcript labels), so it is rebuilt when the
-            // journal grew or the tab changed — never on every tick.
-            let stamp = crate::agent::worker_timeline::stamp_of(&self.dir);
-            let key = (stamp.file_len, stamp.last_seq, self.tab);
-            if self.timeline_seen.get() != Some(key) {
-                self.timeline_seen.set(Some(key));
-                self.lines = super::agent_detail::timeline_lines(&self.dir, self.tab.detail(), TIMELINE_WIDTH);
-                changed = true;
-            }
+            changed |= self.refresh_timeline(Instant::now());
             return changed;
         }
         let meta = std::fs::metadata(&self.transcript).ok();
@@ -218,12 +246,71 @@ impl PanelView {
         changed
     }
 
+    /// The Timeline tab on one UI tick (design §2.4 "UI tick: no file I/O",
+    /// finding 8). The tab is built from the agent directory (journal,
+    /// summary, transcript labels), which can mean reading up to 20 MiB, so:
+    /// - a finished background build is collected (memory only);
+    /// - the journal/transcript stamp — two `metadata` calls, no read — is
+    ///   checked at most once per [`TIMELINE_CHECK`];
+    /// - only a changed stamp (or tab) starts a rebuild, on the blocking
+    ///   pool, whose lines replace the shown ones when it finishes.
+    ///
+    /// Outside a Tokio runtime (unit tests, print mode) the build runs inline.
+    fn refresh_timeline(&mut self, now: Instant) -> bool {
+        let mut changed = false;
+        let t = &mut self.timeline;
+        if t.pending.as_ref().is_some_and(|(_, h)| h.is_finished()) {
+            if let Some((key, handle)) = t.pending.take() {
+                if let Some(Ok(lines)) = futures_util::FutureExt::now_or_never(handle) {
+                    if key.tab == self.tab {
+                        self.lines = lines;
+                        t.built = Some(key);
+                        changed = true;
+                    }
+                } else {
+                    // A failed build is retried on the next check.
+                    t.built = None;
+                }
+            }
+        }
+        if t.pending.is_some() || t.checked.is_some_and(|c| now < c + TIMELINE_CHECK) {
+            return changed;
+        }
+        t.checked = Some(now);
+        t.stats.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let key = TimelineKey::of(&self.dir, &self.transcript, self.tab);
+        if t.built.as_ref() == Some(&key) {
+            return changed;
+        }
+        let dir = self.dir.clone();
+        let detail = self.tab.detail();
+        let loads = t.loads.clone();
+        let build = move || {
+            loads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            super::agent_detail::timeline_lines(&dir, detail, TIMELINE_WIDTH)
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => t.pending = Some((key, handle.spawn_blocking(build))),
+            Err(_) => {
+                self.lines = build();
+                t.built = Some(key);
+                changed = true;
+            }
+        }
+        changed
+    }
+
     /// Cycle the panel between the transcript activity and the timeline
     /// (design §5, decision 11). Returns the tab now shown.
     pub fn switch_tab(&mut self) -> Tab {
         self.tab = self.tab.next();
-        // Both views are rebuilt from disk on the next `refresh`.
-        self.timeline_seen.set(None);
+        // Both views are rebuilt from disk on the next `refresh`; a build for
+        // the old tab is dropped when it lands.
+        self.timeline.checked = None;
+        self.timeline.built = None;
+        if self.tab != Tab::Activity {
+            self.lines = vec![CardLine { kind: LineKind::Dim, text: "  loading timeline…".into() }];
+        }
         self.seen = None;
         self.pages_up.set(0);
         self.anchor.set(None);
@@ -430,6 +517,77 @@ mod tests {
             s.push('\n');
         }
         s
+    }
+
+    /// Finding 8: the Timeline tab does no file I/O on the 120 ms UI tick.
+    /// Ticks inside the check interval touch nothing; a check with an
+    /// unchanged stamp does not rebuild (no journal/transcript read); only a
+    /// changed journal starts a rebuild.
+    #[test]
+    fn timeline_tab_ticks_do_no_reads_until_the_stamp_changes() {
+        use crate::agent::worker_timeline as tl;
+        use std::sync::atomic::Ordering::Relaxed;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("transcript.jsonl"), "").unwrap();
+        let writer = tl::TimelineWriter::for_dir(dir.path());
+        let dispatch = writer.begin_run();
+        assert!(writer.flush());
+
+        let mut v = PanelView::new(&entry(dir.path(), AgentState::Running), None);
+        v.switch_tab();
+        let loads = v.timeline.loads.clone();
+        let checks = v.timeline.stats.clone();
+        assert_eq!(loads.load(Relaxed), 1, "the tab is built once when opened");
+        let checked = checks.load(Relaxed);
+
+        // Many UI ticks inside one check interval: no metadata, no read.
+        let t0 = v.timeline.checked.unwrap();
+        for i in 1..8 {
+            v.refresh_timeline(t0 + std::time::Duration::from_millis(120 * i));
+        }
+        assert_eq!(checks.load(Relaxed), checked, "no stamp check inside the interval");
+        assert_eq!(loads.load(Relaxed), 1, "no rebuild");
+
+        // A check after the interval with the journal unchanged: stamp only.
+        v.refresh_timeline(t0 + TIMELINE_CHECK);
+        assert_eq!(checks.load(Relaxed), checked + 1);
+        assert_eq!(loads.load(Relaxed), 1, "unchanged stamp: nothing is read");
+
+        // The journal grows: the next check rebuilds once.
+        writer.end_run(dispatch, tl::Outcome::Ok);
+        assert!(writer.flush());
+        v.refresh_timeline(t0 + TIMELINE_CHECK * 2);
+        assert_eq!(loads.load(Relaxed), 2, "a changed journal rebuilds");
+        v.refresh_timeline(t0 + TIMELINE_CHECK * 3);
+        assert_eq!(loads.load(Relaxed), 2);
+    }
+
+    /// Finding 8 inside a runtime: the rebuild runs on the blocking pool and
+    /// its lines are picked up by a later tick.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn timeline_tab_builds_off_the_ui_thread() {
+        use crate::agent::worker_timeline as tl;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("transcript.jsonl"), "").unwrap();
+        let writer = tl::TimelineWriter::for_dir(dir.path());
+        let d = writer.begin_run();
+        writer.end_run(d, tl::Outcome::Ok);
+        assert!(writer.flush());
+        let mut v = PanelView::new(&entry(dir.path(), AgentState::Completed), None);
+        v.switch_tab();
+        assert!(v.timeline.pending.is_some(), "the build was handed to the blocking pool");
+        // Ticks keep coming while the build runs; one of them collects it.
+        // Generous budget: the blocking pool is shared with a loaded suite.
+        let mut collected = false;
+        for _ in 0..1000 {
+            if v.refresh(None) {
+                collected = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(collected, "the finished build is collected on a tick");
+        assert!(v.lines.iter().any(|l| l.text.contains("where the time went")), "{:?}", v.lines.iter().map(|l| &l.text).collect::<Vec<_>>());
     }
 
     /// Decision 11: the timeline is a tab of this panel, not a second view.

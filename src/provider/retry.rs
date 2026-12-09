@@ -37,7 +37,10 @@ pub struct RetryConfig {
     /// Cap for a server-suggested `Retry-After` on a transient error.
     pub transient_max_hint: Duration,
     /// Total wall-time budget per request (all attempts + sleeps). No
-    /// retry is scheduled that would end past this.
+    /// retry is scheduled whose backoff would end past this; a try already
+    /// started is never cut by it. Sized for the escalating header wait
+    /// (`provider::header_timeout_for`: 60 + 120 + 180 s of header waits
+    /// alone is 360 s), so a queueing gateway still gets 4 tries.
     pub max_total: Duration,
 }
 
@@ -51,7 +54,7 @@ impl Default for RetryConfig {
             transient_max_attempts: 6,
             transient_max_delay: Duration::from_secs(30),
             transient_max_hint: Duration::from_secs(60),
-            max_total: Duration::from_secs(300),
+            max_total: Duration::from_secs(600),
         }
     }
 }
@@ -507,8 +510,35 @@ mod tests {
     fn transient_total_wall_time_is_bounded() {
         let cfg = RetryConfig::default();
         let d = Duration::from_secs(30);
-        assert!(cfg.should_retry(1, true, Duration::from_secs(200), d));
-        assert!(!cfg.should_retry(1, true, Duration::from_secs(280), d));
+        assert!(cfg.should_retry(1, true, Duration::from_secs(500), d));
+        assert!(!cfg.should_retry(1, true, Duration::from_secs(580), d));
+    }
+
+    /// All-timeout worst case with the escalating header wait (60/120/180/
+    /// 180 s) and zero-jitter backoff: tries made and the wall time spent.
+    fn all_header_timeouts(cfg: &RetryConfig) -> (u32, Duration) {
+        let mut elapsed = Duration::ZERO;
+        let mut attempt = 0;
+        loop {
+            elapsed += crate::provider::header_timeout_for(crate::provider::HEADER_TIMEOUT, attempt);
+            let delay = cfg.delay_for(attempt, true, None, 0.0);
+            if !cfg.should_retry(attempt, true, elapsed, delay) { return (attempt + 1, elapsed); }
+            elapsed += delay;
+            attempt += 1;
+        }
+    }
+
+    /// The 600 s budget lets two tries at the 180 s cap run (5 tries, 720 s
+    /// of header wait); the old 300 s stopped after the first 180 s try.
+    /// Either way it ends: no try starts past `max_total`.
+    #[test]
+    fn escalating_header_waits_fit_the_total_budget() {
+        let cfg = RetryConfig::default();
+        let (tries, elapsed) = all_header_timeouts(&cfg);
+        assert_eq!(tries, 5);
+        assert!(elapsed <= cfg.max_total + Duration::from_secs(180), "{elapsed:?}");
+        let old = RetryConfig { max_total: Duration::from_secs(300), ..RetryConfig::default() };
+        assert_eq!(all_header_timeouts(&old).0, 3);
     }
 
     #[test]

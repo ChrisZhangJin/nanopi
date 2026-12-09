@@ -40,9 +40,13 @@ impl WorkerPause {
     /// At a safe boundary, wait until the parent removes the request. Leave
     /// the ack in place on failure: its removal confirms that the brief was
     /// successfully injected, not merely that the worker is no longer waiting.
+    ///
+    /// `on_ack` runs once, right after `pause.ack` exists: the pause starts
+    /// at the ack, not at the parent's request (design §1.2).
     pub(crate) async fn wait_for_resume(
         &self,
         cancel: Option<&CancellationToken>,
+        on_ack: impl FnOnce(),
     ) -> io::Result<Option<String>> {
         Self::check_cancel(cancel)?;
         if !self.requested()? {
@@ -53,6 +57,7 @@ impl WorkerPause {
             .create_new(true)
             .open(&self.ack)
             .map_err(|e| path_error("create", &self.ack, e))?;
+        on_ack();
 
         while self.requested()? {
             if let Some(cancel) = cancel {

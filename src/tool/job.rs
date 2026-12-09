@@ -306,13 +306,17 @@ impl Job {
         *lock(&self.exit_code) = exit_code;
         *lock(&self.outcome) = Some(outcome);
         self.ended.store(timeline::mono_now().max(1), Ordering::Relaxed);
-        self.session_running.fetch_sub(1, Ordering::Relaxed);
         self.end_span(outcome);
-        self.done.notify_waiters();
         if !self.notified.swap(true, Ordering::Relaxed) {
             let text = self.notice_text(state, exit_code, outcome);
             (self.notify)(text);
         }
+        // Decrement only after the notice is queued: print mode's
+        // `wait_all_session_jobs` treats 0 as "every notice is in", so a
+        // decrement before the notify could let it drain the reports first
+        // and lose this job's notice.
+        self.session_running.fetch_sub(1, Ordering::Release);
+        self.done.notify_waiters();
         true
     }
 
@@ -927,13 +931,24 @@ async fn monitor(
     };
     match end {
         End::Closed => {
-            // The leader is reaped only after both pipes reached EOF, so
-            // its pid (= the pgid) cannot be recycled while we still hold
-            // the armed group.
-            let status = child.wait().await;
+            // Disarm BEFORE reaping: observe the leader's exit without
+            // reaping it (`waitid(WNOWAIT)`), take the group out of its
+            // mutex and disarm it, and only then reap. `stop_all` takes the
+            // group under the same mutex, so it either signals a still-
+            // unreaped leader (pgid reserved) or finds nothing — never a
+            // reaped, possibly recycled pgid.
+            #[cfg(unix)]
+            let forced = reap_ready(&job, &child, deadline).await;
+            #[cfg(not(unix))]
+            let forced: Option<(JobState, Outcome)> = None;
             #[cfg(unix)]
             if let Some(mut group) = lock(&job.group).take() {
                 group.disarm();
+            }
+            let status = child.wait().await;
+            if let Some((state, outcome)) = forced {
+                job.finish(state, None, outcome);
+                return finish_spill(spill);
             }
             let (exit_code, ok) = match status {
                 Ok(status) => (status.code(), status.success()),
@@ -1008,9 +1023,13 @@ async fn monitor(
             job.finish(state, exit_code, outcome);
         }
     }
-    // The output file outlives the job for a while so the model can still
-    // read the tail it never asked for, then goes away on its own
-    // (design §6.2). The session's Drop removes the whole directory.
+    finish_spill(spill);
+}
+
+/// The output file outlives the job for a while so the model can still
+/// read the tail it never asked for, then goes away on its own (design
+/// §6.2). The session's Drop removes the whole directory.
+fn finish_spill(spill: Option<OutputSpill>) {
     if let Some(mut spill) = spill {
         // `close` flushes and marks the file kept; a plain drop would
         // unlink it and `job_output` would lose the whole body.
@@ -1022,6 +1041,33 @@ async fn monitor(
             let _ = std::fs::remove_file(path);
         });
     }
+}
+
+/// Wait — without reaping — until the leader has exited. The pipes are
+/// already closed here, so this is normally immediate; a leader that
+/// closed its pipes but keeps running is still killed (while unreaped)
+/// on cancel or timeout.
+///
+/// Returns the terminal state forced by such a kill, if any.
+#[cfg(unix)]
+async fn reap_ready(job: &Job, child: &Child, deadline: tokio::time::Instant) -> Option<(JobState, Outcome)> {
+    let mut forced = None;
+    while !leader_exited(child) {
+        if forced.is_none() {
+            if job.cancel.is_cancelled() {
+                forced = Some((JobState::Cancelled, Outcome::Cancelled));
+            } else if tokio::time::Instant::now() >= deadline {
+                forced = Some((JobState::TimedOut, Outcome::Timeout));
+            }
+            if forced.is_some() {
+                if let Some(group) = lock(&job.group).as_ref() {
+                    group.kill();
+                }
+            }
+        }
+        tokio::time::sleep(CANCEL_POLL).await;
+    }
+    forced
 }
 
 /// Whether the leader has exited, without reaping it (`waitid(WNOWAIT)`
@@ -1145,7 +1191,7 @@ pub fn take_job_corr() -> Option<(Id, Id)> {
 pub async fn wait_all_session_jobs(max: std::time::Duration) {
     let Some(manager) = JobManager::shared_peeked() else { return };
     let deadline = tokio::time::Instant::now() + max;
-    while manager.session_running.load(Ordering::Relaxed) > 0 {
+    while manager.session_running.load(Ordering::Acquire) > 0 {
         if tokio::time::Instant::now() >= deadline {
             return;
         }
@@ -1859,6 +1905,74 @@ mod tests {
             })
             .count();
         assert_eq!(ended, 2, "both job spans must end cancelled: {lines:#?}");
+    }
+
+    /// Finding 23: the completion notice is queued *before* the session
+    /// counter drops, so a print-mode drain that sees 0 running jobs always
+    /// finds every notice already queued.
+    #[tokio::test]
+    async fn finish_notifies_before_the_session_counter_drops() {
+        let running = Arc::new(AtomicUsize::new(0));
+        let seen_at_notify: Arc<Mutex<Vec<usize>>> = Arc::new(Mutex::new(Vec::new()));
+        let (probe, sink) = (running.clone(), seen_at_notify.clone());
+        let manager = Arc::new(JobManager::with(
+            "a1".into(),
+            Limits::default(),
+            TimelineWriter::default(),
+            Arc::new(move |_text: String| lock(&sink).push(probe.load(Ordering::Acquire))),
+            running.clone(),
+        ));
+        let cwd = crate::ScratchPath::dir("nanopi-job-order-");
+        let ctx = ToolContext { cwd: cwd.to_path_buf() };
+        let out = JobStartTool::new(manager.clone()).execute(json!({"command": "true"}), &ctx).await.unwrap();
+        assert!(!out.is_error, "{}", out.content);
+        for _ in 0..200 {
+            if running.load(Ordering::Acquire) == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(running.load(Ordering::Acquire), 0);
+        assert_eq!(*lock(&seen_at_notify), vec![1], "the notice went out while the job still counted as running");
+    }
+
+    /// Finding 24: the monitor disarms the group before it reaps the
+    /// leader, so once the job is terminal no armed group is left for
+    /// `stop_all` to signal (a reaped pgid could already be recycled).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_group_is_disarmed_before_the_leader_is_reaped() {
+        let h = Harness::new(Limits::default());
+        let started = h.start("exit 3").await;
+        let id = job_id(&started);
+        let res = h.wait(&id, 5_000).await;
+        assert_eq!(res.v["exit_code"], 3, "{}", res.text);
+        let job = h.manager().find(&id).expect("job");
+        assert!(lock(&job.group).is_none(), "no armed group survives the reap");
+        // A late stop_all (the manager-drop path) has nothing to signal.
+        h.manager().stop_all();
+        assert_eq!(job.state(), JobState::Failed, "a finished job keeps its outcome");
+    }
+
+    /// Finding 24, the monitor side: a leader that closed its pipes but is
+    /// still running is not reaped (so its pgid stays reserved) until it
+    /// exits; a cancel during that window still kills it through the armed
+    /// group.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_leader_that_closed_its_pipes_stays_signalable_until_it_exits() {
+        let h = Harness::new(Limits::default());
+        let started = h.start("exec >/dev/null 2>&1; echo $$ > lead.pid; sleep 30").await;
+        let id = job_id(&started);
+        let pid = h.file("lead.pid").await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let job = h.manager().find(&id).expect("job");
+        assert!(lock(&job.group).is_some(), "the group stays armed while the leader runs");
+        assert!(!job.is_terminal());
+        let _ = h.cancel(&id).await;
+        assert!(dead(&pid).await, "the cancel reached the leader");
+        let res = h.wait(&id, 5_000).await;
+        assert!(res.v["state"] != "running", "{}", res.text);
     }
 
     /// T32: a rule that denies `bash` denies `job_start` too, and the

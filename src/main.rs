@@ -480,6 +480,10 @@ fn main() -> ExitCode {
         .expect("build Tokio runtime");
     let mut base_move = None;
     let code = runtime.block_on(run(&mut base_move));
+    // A worker's timeline writer is a detached thread: drain its queued tail
+    // (the final `end` records) before the process exits. Bounded; a no-op
+    // outside a worker.
+    nanopi::agent::worker_timeline::shutdown(std::time::Duration::from_secs(2));
     // Dropping the runtime joins blocking jobs and stops detached async
     // tasks, some of which have cached paths into the old data root.
     drop(runtime);

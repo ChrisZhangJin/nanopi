@@ -900,9 +900,19 @@ mod tests {
         let path = meta["overflow_path"].as_str().unwrap().to_string();
         assert!(out.content.contains(&format!("full output at {path}")), "{}", &out.content[out.content.len().saturating_sub(200)..]);
         let saved = std::fs::read_to_string(&path).unwrap();
+        // stdout/stderr are separate pipes drained concurrently, so ERR_TAIL's position vs stdout is not asserted.
+        let stdout: String = (1..=5000).map(|n| format!("{n}\n")).collect();
+        let stdout_only = saved.replacen("ERR_TAIL\n", "", 1);
         assert!(saved.starts_with("1\n2\n"));
         assert!(saved.contains("\n5000\n"));
-        assert!(saved.ends_with("ERR_TAIL\n"));
+        assert_eq!(saved.matches("ERR_TAIL\n").count(), 1);
+        assert_eq!(stdout_only, stdout, "every stdout line, in order");
+        assert_eq!(meta["stdout_bytes"].as_u64().unwrap(), stdout.len() as u64);
+        assert_eq!(meta["stderr_bytes"].as_u64().unwrap(), "ERR_TAIL\n".len() as u64);
+        assert_eq!(
+            saved.len() as u64,
+            meta["stdout_bytes"].as_u64().unwrap() + meta["stderr_bytes"].as_u64().unwrap()
+        );
         remove_overflow(&out);
     }
 
