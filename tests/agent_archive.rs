@@ -20,6 +20,7 @@ fn write_brief(agent_dir: &std::path::Path, id: &str, state: &str, run_id: &str)
         role: Some("worker".into()),
         tools: vec![],
         model: None,
+        plan: None,
     };
     let meta = BriefMeta {
         route: Default::default(),
