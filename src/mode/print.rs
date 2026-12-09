@@ -417,23 +417,16 @@ pub async fn run_print_mode(
                 } else {
                     format!("{b}\n\n{message}")
                 };
-                let mut steps = crate::agent::steps::task_steps(&b);
-                // The orchestrator's dispatch plan drives progress when the
-                // task lists no steps of its own.
-                if steps.is_empty() {
-                    if let Some(plan) = p.parent().and_then(crate::agent::brief::plan_progress_steps) {
-                        steps = plan;
-                    }
-                }
+                // One progress basis (task steps > plan steps > self-declared
+                // > none for a one-step plan); the strip reads the same one.
+                let basis = crate::agent::brief::progress_basis(&b, p.parent());
                 brief_content = Some(b);
                 match p.parent() {
                     Some(dir) => {
-                        progress = Some(crate::agent::steps::Reporter::new(dir, steps.len()));
-                        if steps.is_empty() {
-                            t + &crate::agent::steps::plan_instruction()
-                        } else {
-                            t + &crate::agent::steps::progress_instruction(steps.len())
-                        }
+                        progress = Some(crate::agent::steps::Reporter::new(dir, basis.steps().len()));
+                        // Compaction re-appends the plan and format from disk.
+                        crate::agent::compact::set_pinned_brief(Some(p.clone()));
+                        t + &basis.instruction()
                     }
                     None => t,
                 }

@@ -338,8 +338,40 @@ pub async fn summarize_via_provider(
 /// into the UPDATE prompt for incremental compaction.
 pub(crate) const PRIOR_SUMMARY_PREFIX: &str = "[Prior conversation summary]\n\n";
 
+/// Brief file of a delegated worker whose dispatch plan and progress-format
+/// instruction must survive every compaction. Set once per worker process by
+/// `--brief` runs; unset everywhere else.
+static PINNED_BRIEF: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
+
+/// Pin the worker's brief: every later compaction re-reads it (and the
+/// `plan.json` beside it) and appends the plan block to the summary, whatever
+/// the summary says (or fails to say).
+pub fn set_pinned_brief(path: Option<std::path::PathBuf>) {
+    *PINNED_BRIEF.lock().unwrap_or_else(|p| p.into_inner()) = path;
+}
+
+fn pinned_context() -> Option<String> {
+    let path = PINNED_BRIEF.lock().unwrap_or_else(|p| p.into_inner()).clone()?;
+    crate::agent::brief::pinned_context(&path)
+}
+
+/// Separator between a summary body and the pinned block appended to it.
+fn pin_separator() -> String {
+    format!("\n\n{}", crate::agent::brief::PINNED_HEADER)
+}
+
+/// Drop a previously appended pinned block from a summary, so it is
+/// neither fed back to the summariser nor duplicated on the next pass.
+fn strip_pin(summary: &str) -> &str {
+    match summary.find(&pin_separator()) {
+        Some(i) => &summary[..i],
+        None => summary,
+    }
+}
+
 /// If the first context message is a compaction-inserted summary,
-/// return its body (without the marker prefix). Returns None otherwise.
+/// return its body (without the marker prefix or pinned block). Returns
+/// None otherwise.
 fn extract_prior_summary(messages: &[ContextMessage]) -> Option<String> {
     let ContextMessage::User { content, .. } = messages.first()? else {
         return None;
@@ -347,7 +379,8 @@ fn extract_prior_summary(messages: &[ContextMessage]) -> Option<String> {
     let ContentBlock::Text { text } = content.first()? else {
         return None;
     };
-    text.strip_prefix(PRIOR_SUMMARY_PREFIX).map(str::to_string)
+    text.strip_prefix(PRIOR_SUMMARY_PREFIX)
+        .map(|s| strip_pin(s).to_string())
 }
 
 /// Compact `ctx` in place: summarize the head, keep the tail.
@@ -359,7 +392,19 @@ fn extract_prior_summary(messages: &[ContextMessage]) -> Option<String> {
 /// is detected and passed as `previous_summary` so the LLM MERGES the
 /// new range into the existing summary rather than starting over.
 /// Matches PI's `runSessionCompaction` update path.
+///
+/// When a pinned context is set (see [`set_pinned_brief`]) it is appended
+/// to the summary after the model has written it — also after the
+/// truncation fallback — so the plan is never at the mercy of the summary.
 pub async fn compact(ctx: &mut Context, provider: &dyn Provider) -> Option<CompactionResult> {
+    compact_with_pin(ctx, provider, pinned_context().as_deref()).await
+}
+
+pub(crate) async fn compact_with_pin(
+    ctx: &mut Context,
+    provider: &dyn Provider,
+    pin: Option<&str>,
+) -> Option<CompactionResult> {
     let chars_before = ctx.estimate_chars();
     let cut = find_compact_boundary(&ctx.messages, KEEP_RECENT_TOKENS)?;
 
@@ -377,7 +422,7 @@ pub async fn compact(ctx: &mut Context, provider: &dyn Provider) -> Option<Compa
 
     let (summary, used_llm, usage) =
         match summarize_via_provider(provider, &transcript, prior.as_deref()).await {
-            Some((s, u)) => (s, true, Some(u)),
+            Some((s, u)) => (strip_pin(&s).to_string(), true, Some(u)),
             None => (
                 format!(
                     "[{} earlier messages truncated to save tokens]",
@@ -387,6 +432,12 @@ pub async fn compact(ctx: &mut Context, provider: &dyn Provider) -> Option<Compa
                 None,
             ),
         };
+    // The pin rides inside the summary text, so the session's Compaction
+    // entry carries it too and a resumed session replays it.
+    let summary = match pin {
+        Some(pin) => format!("{summary}{}\n{}", pin_separator(), pin_body(pin)),
+        None => summary,
+    };
 
     crate::agent::compact_progress::rebuilding();
     let kept: Vec<ContextMessage> = ctx.messages.drain(cut..).collect();
@@ -408,6 +459,12 @@ pub async fn compact(ctx: &mut Context, provider: &dyn Provider) -> Option<Compa
         chars_after,
         usage,
     })
+}
+
+/// The pin without its own header line (the separator already carries it).
+fn pin_body(pin: &str) -> &str {
+    let rest = pin.strip_prefix(crate::agent::brief::PINNED_HEADER).unwrap_or(pin);
+    rest.trim_start_matches('\n')
 }
 
 #[cfg(test)]
@@ -668,5 +725,92 @@ mod tests {
             "placeholder fallback made no LLM call, so there's nothing to bill"
         );
         assert!(res.summary.contains("earlier messages truncated"));
+    }
+
+    struct Fixed(Option<&'static str>);
+    #[async_trait::async_trait]
+    impl Provider for Fixed {
+        fn id(&self) -> &'static str {
+            "fixed"
+        }
+        async fn stream_turn(
+            &self,
+            _ctx: &Context,
+            tx: mpsc::Sender<AgentEvent>,
+        ) -> Result<Usage, String> {
+            match self.0 {
+                None => Err("network down".into()),
+                Some(t) => {
+                    let _ = tx
+                        .send(AgentEvent::TextDelta { content_index: 0, text: t.into() })
+                        .await;
+                    let _ = tx
+                        .send(AgentEvent::Done { finish_reason: FinishReason::Stop, usage: Usage::default() })
+                        .await;
+                    Ok(Usage::default())
+                }
+            }
+        }
+    }
+
+    fn long_ctx() -> Context {
+        let big = "x".repeat(10_000 * CHARS_PER_TOKEN_ESTIMATE);
+        let mut ctx = Context::default();
+        for i in 1..=10 {
+            ctx.push_user_text(format!("u{i}-{big}"));
+            ctx.push_assistant_text(format!("a{i}-{big}"));
+        }
+        ctx
+    }
+
+    fn first_text(ctx: &Context) -> String {
+        match &ctx.messages[0] {
+            ContextMessage::User { content } => match &content[0] {
+                ContentBlock::Text { text } => text.clone(),
+                _ => panic!("expected text"),
+            },
+            _ => panic!("expected summary user"),
+        }
+    }
+
+    fn pin_text() -> String {
+        format!(
+            "{}\n\n## Plan\n\n1. alpha step\n2. beta step\nReport `[progress k/2]`.\n",
+            crate::agent::brief::PINNED_HEADER
+        )
+    }
+
+    #[tokio::test]
+    async fn pinned_plan_survives_failed_summary() {
+        let mut ctx = long_ctx();
+        let res = compact_with_pin(&mut ctx, &Fixed(None), Some(&pin_text())).await.unwrap();
+        assert!(!res.used_llm);
+        let head = first_text(&ctx);
+        assert!(head.contains("earlier messages truncated"));
+        assert!(head.contains("1. alpha step") && head.contains("[progress k/2]"));
+        // The session entry replays the same text.
+        assert!(res.summary.contains("2. beta step"));
+    }
+
+    #[tokio::test]
+    async fn pin_is_not_duplicated_or_resummarised_on_second_pass() {
+        let mut ctx = long_ctx();
+        compact_with_pin(&mut ctx, &Fixed(Some("SUMMARY")), Some(&pin_text())).await.unwrap();
+        assert_eq!(first_text(&ctx).matches("1. alpha step").count(), 1);
+        assert_eq!(extract_prior_summary(&ctx.messages).as_deref(), Some("SUMMARY"));
+        let big = "y".repeat(10_000 * CHARS_PER_TOKEN_ESTIMATE);
+        for i in 11..=20 {
+            ctx.push_user_text(format!("u{i}-{big}"));
+            ctx.push_assistant_text(format!("a{i}-{big}"));
+        }
+        compact_with_pin(&mut ctx, &Fixed(None), Some(&pin_text())).await.unwrap();
+        assert_eq!(first_text(&ctx).matches("1. alpha step").count(), 1);
+    }
+
+    #[tokio::test]
+    async fn no_pin_leaves_summary_untouched() {
+        let mut ctx = long_ctx();
+        let res = compact_with_pin(&mut ctx, &Fixed(Some("SUMMARY")), None).await.unwrap();
+        assert_eq!(res.summary, "SUMMARY");
     }
 }
