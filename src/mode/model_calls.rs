@@ -122,18 +122,44 @@ pub enum Linkage {
 pub struct ModelCalls {
     pub requests: Vec<Request>,
     pub linkage: Linkage,
+    /// Per process, from that process's own tool spans: no entry means
+    /// it wrote no tool span at all, `Some(false)` that every tool it
+    /// wrote carries a request link, `Some(true)` that at least one does
+    /// not. A journal can be mixed (one process linked, another not), so
+    /// a request judges its own process instead of the whole file.
+    pub proc_linkage: BTreeMap<Id, Linkage>,
     /// Tool spans that carry no `req` (plugin calls, older writers).
     pub unlinked_tools: usize,
     /// Tool spans whose `req` names no request in the journal (cap, loss).
     pub orphan_tools: usize,
     /// Whether the run has ended (`run_end` seen).
     pub ended: bool,
+    /// Whether the panel already knows the worker reached a terminal
+    /// state although this journal never recorded a `run_end` (killed
+    /// writer, lost tail). Nothing in it may then be called "in flight".
+    pub worker_ended: bool,
     /// Whether the journal hit its size cap (later detail missing).
     pub capped: bool,
 }
 
+impl ModelCalls {
+    /// The run is over: either the journal says so, or the panel knows
+    /// the worker's own state ended.
+    pub fn ended_any(&self) -> bool {
+        self.ended || self.worker_ended
+    }
+}
+
 /// Fold journal lines into requests. Pure.
 pub fn collect(lines: &[TimelineLine]) -> ModelCalls {
+    collect_with(lines, false)
+}
+
+/// [`collect`], with the panel's own knowledge that the worker already
+/// reached a terminal state (`worker_ended`) folded in: an ended worker
+/// with no `run_end` in the journal shows "end not recorded", never
+/// "in flight".
+pub fn collect_with(lines: &[TimelineLine], worker_ended: bool) -> ModelCalls {
     let mut spans: HashMap<(Id, u32), SpanRec> = HashMap::new();
     let mut ended = false;
     let mut capped = false;
@@ -215,10 +241,13 @@ pub fn collect(lines: &[TimelineLine]) -> ModelCalls {
     }
 
     let linkage = if tools.iter().any(|(_, t)| t.req.is_some()) { Linkage::Recorded } else { Linkage::Unavailable };
+    let mut proc_unlinked: BTreeMap<Id, bool> = BTreeMap::new();
     let mut unlinked_tools = 0;
     let mut orphan_tools = 0;
     tools.sort_by_key(|(_, t)| (t.call, t.start));
     for (proc, t) in tools {
+        let linked = t.req.is_some();
+        *proc_unlinked.entry(proc).or_insert(false) |= !linked;
         let Some(req) = t.req else {
             unlinked_tools += 1;
             continue;
@@ -228,9 +257,15 @@ pub fn collect(lines: &[TimelineLine]) -> ModelCalls {
             None => orphan_tools += 1,
         }
     }
+    // `Unavailable` per process: at least one of its tool spans carries
+    // no request link, so this process's links are not all recorded.
+    let proc_linkage = proc_unlinked
+        .into_iter()
+        .map(|(proc, has_unlinked)| (proc, if has_unlinked { Linkage::Unavailable } else { Linkage::Recorded }))
+        .collect();
     let mut requests: Vec<Request> = requests.into_values().collect();
     requests.sort_by_key(|r| (r.start_at.unwrap_or(u64::MAX), r.req));
-    ModelCalls { requests, linkage, unlinked_tools, orphan_tools, ended, capped }
+    ModelCalls { requests, linkage, proc_linkage, unlinked_tools, orphan_tools, ended, worker_ended, capped }
 }
 
 fn empty_request(proc: Id, req: u32) -> Request {
@@ -252,6 +287,12 @@ pub enum Eta {
 pub fn eta(calls: &ModelCalls, estimate: Option<(u64, u64)>) -> Eta {
     if calls.ended {
         return Eta::Unknown("run ended");
+    }
+    if calls.worker_ended {
+        return Eta::Unknown("worker already ended; the end is not recorded in this journal");
+    }
+    if calls.capped {
+        return Eta::Unknown("journal capped: later detail is missing");
     }
     let Some((_, max)) = estimate else {
         return Eta::Unknown("no estimate in the dispatch plan");
@@ -306,6 +347,82 @@ fn tool_label(labels: &CommandLabels, t: &LinkedTool) -> String {
     super::agents_strip::redact(&raw)
 }
 
+/// `stream cancelled` / `stream error` / … — what the response body did,
+/// kept apart from the HTTP status that only says how the request went.
+fn stream_result(o: Option<Outcome>) -> &'static str {
+    match o {
+        Some(Outcome::Cancelled) => "stream cancelled",
+        Some(Outcome::Error) => "stream error",
+        Some(Outcome::Timeout) => "stream timeout",
+        Some(Outcome::Interrupted) => "stream interrupted",
+        _ => "stream not finished",
+    }
+}
+
+/// One try's parts: `headers … · HTTP … · body … · B · …`, with the HTTP
+/// status and the stream result as separate facts (never `failed HTTP
+/// 200`). An old archive whose request ended `ok` but whose body span
+/// was recorded `cancelled` (a writer bug of those days) gets the neutral
+/// `ended, not recorded (old journal)` instead of a red stream error.
+fn try_parts(t: &Try, request_ok: bool) -> (Vec<String>, bool) {
+    let mut parts = vec![format!("headers {}", dur(t.headers_ms))];
+    if let Some(s) = t.status {
+        parts.push(format!("HTTP {s}"));
+    }
+    if t.body_ms.is_some() || t.body_outcome.is_some() {
+        parts.push(format!("body {}", dur(t.body_ms)));
+    }
+    if let Some(b) = t.bytes {
+        parts.push(format!("{b} B"));
+    }
+    let stale_cancel = request_ok && matches!(t.body_outcome, Some(Outcome::Cancelled));
+    let headers_failed = matches!(t.headers_outcome, Some(o) if o != Outcome::Ok);
+    if headers_failed {
+        let mut why = format!("request {}", outcome_label(t.headers_outcome));
+        if let Some(c) = t.cause {
+            why.push_str(&format!(" ({})", c.label()));
+        }
+        parts.push(why);
+    }
+    if matches!(t.body_outcome, Some(o) if o != Outcome::Ok) {
+        if stale_cancel {
+            parts.push("ended, not recorded (old journal)".into());
+        } else {
+            parts.push(stream_result(t.body_outcome).into());
+        }
+    }
+    // Red for a real failure only: a stale cancelled body on a request
+    // that ended ok is a neutral, not a problem to shout about.
+    let red = headers_failed
+        || (matches!(t.body_outcome, Some(o) if o != Outcome::Ok) && !stale_cancel);
+    if let Some(w) = t.retry_wait_ms {
+        parts.push(format!("retry wait {}", dur(Some(w))));
+    }
+    (parts, red)
+}
+
+/// Why a request with no linked tools may not be called `text-only`:
+/// something about its own process makes the association unknown. `None`
+/// means the recorded links are complete enough to say "no tool calls".
+fn linkage_unknown(calls: &ModelCalls, r: &Request) -> Option<&'static str> {
+    if calls.capped {
+        return Some("journal capped");
+    }
+    match calls.proc_linkage.get(&r.proc) {
+        // This process wrote tool spans without a request link: one of
+        // them may be the tool this request is missing.
+        Some(Linkage::Unavailable) => Some("unlinked tool call(s) in this journal"),
+        // Every tool this process wrote carries its request, so its
+        // silence here means it recorded none.
+        Some(Linkage::Recorded) => None,
+        // No tool span from this process at all: only a journal that
+        // recorded a link for every tool it holds can vouch for that.
+        None if calls.unlinked_tools > 0 => Some("unlinked tool call(s) in this journal"),
+        None if calls.linkage == Linkage::Recorded => None,
+        None => Some("no recorded request link"),
+    }
+}
+
 /// The tab as plain lines. `labels` maps `call` ordinals to transcript
 /// labels; `plan` is the dispatch plan, if any.
 pub fn render(
@@ -320,13 +437,14 @@ pub fn render(
     // ── plan and totals ─────────────────────────────────────────────
     let n = calls.requests.len();
     let retries: usize = calls.requests.iter().map(|r| r.tries.len().saturating_sub(1)).sum();
-    let so_far = if calls.ended { "" } else { " so far" };
+    let so_far = if calls.ended_any() { "" } else { " so far" };
     out.push(l(Section, "model calls".into()));
     out.push(l(Body, format!("  {n} request(s){so_far} · {retries} retried tr(y/ies) · no model is asked to build this view")));
     out.push(l(
         Dim,
         "  total = whole request incl. retries · headers / body / retry wait are per try · ? = not recorded (measured or not yet closed)".into(),
     ));
+    out.push(l(Dim, "  HTTP <code> = the status line · stream … = what the response body did · they are separate facts".into()));
     let estimate = plan.and_then(|p| p.estimated_calls).and_then(|e| e.range());
     match plan {
         Some(p) => {
@@ -365,7 +483,10 @@ pub fn render(
         out.push(l(Dim, format!("  {} tool call(s) name a request missing from the journal", calls.orphan_tools)));
     }
     if calls.capped {
-        out.push(l(Dim, "  journal reached its size cap: later detail is missing".into()));
+        out.push(l(Dim, "  journal reached its size cap: later detail is missing; the tool link below counts as unknown".into()));
+    }
+    if calls.worker_ended && !calls.ended {
+        out.push(l(Dim, "  the worker has ended; this journal never recorded a run_end, so open spans read: end not recorded".into()));
     }
     if n == 0 {
         out.push(l(Dim, "  no provider requests recorded".into()));
@@ -386,59 +507,60 @@ pub fn render(
         let state = match (r.outcome, r.ms) {
             (Some(o), _) => outcome_label(Some(o)).to_string(),
             (None, _) if calls.ended => "incomplete".into(),
+            // The worker is over but this journal never recorded the
+            // run's end: the span did not close and never will.
+            (None, _) if calls.worker_ended => "end not recorded".into(),
             (None, _) => "in flight / not closed".into(),
         };
         let kind = if matches!(r.outcome, Some(Outcome::Error | Outcome::Timeout)) { Error } else { Body };
-        out.push(l(kind, format!("#{} {at} · total {} · {state}", i + 1, dur(r.ms))));
+        out.push(l(kind, format!("#{} · {at} · total {} · {state}", i + 1, dur(r.ms))));
         for t in &r.tries {
-            let mut parts = vec![format!("headers {}", dur(t.headers_ms))];
-            if t.body_ms.is_some() || t.body_outcome.is_some() {
-                parts.push(format!("body {}", dur(t.body_ms)));
-            }
-            if let Some(b) = t.bytes {
-                parts.push(format!("{b} B"));
-            }
-            let failed = matches!(t.headers_outcome, Some(o) if o != Outcome::Ok)
-                || matches!(t.body_outcome, Some(o) if o != Outcome::Ok);
-            if failed {
-                let mut why = String::from("failed");
-                if let Some(s) = t.status {
-                    why.push_str(&format!(" HTTP {s}"));
-                }
-                if let Some(c) = t.cause {
-                    why.push_str(&format!(" ({})", c.label()));
-                }
-                parts.push(why);
-            }
-            if let Some(w) = t.retry_wait_ms {
-                parts.push(format!("retry wait {}", dur(Some(w))));
-            }
-            if t.open {
-                parts.push(if calls.ended { "never closed".into() } else { "open".into() });
-            }
+            let (parts, red) = try_parts(t, r.outcome == Some(Outcome::Ok));
             let tag = if r.tries.len() > 1 || t.try_ > 0 { format!("try {}", t.try_ + 1) } else { "try".into() };
-            out.push(l(if failed { Error } else { Dim }, format!("    {tag}: {}", parts.join(" · "))));
+            let open = if t.open {
+                Some(if calls.ended_any() { "never closed" } else { "open" })
+            } else {
+                None
+            };
+            let text = open.map_or_else(|| format!("    {tag}: {}", parts.join(" · ")), |o| {
+                format!("    {tag}: {} · {o}", parts.join(" · "))
+            });
+            out.push(l(if red { Error } else { Dim }, text));
         }
-        match calls.linkage {
-            Linkage::Unavailable => {}
-            Linkage::Recorded if r.tools.is_empty() => {
-                let what = if r.outcome == Some(Outcome::Ok) { "no tool calls (text-only reply)" } else { "no tool calls recorded" };
-                out.push(l(Dim, format!("    → {what}")));
+        if r.tools.is_empty() {
+            // Only a request without linked tools can be called
+            // `text-only`, and only when its own process's links are
+            // all recorded and the journal is not capped.
+            match linkage_unknown(calls, r) {
+                Some(why) => out.push(l(Dim, format!("      → tool linkage unknown ({why})"))),
+                None => {
+                    let what = if r.outcome == Some(Outcome::Ok) { "no tool calls (text-only reply)" } else { "no tool calls recorded" };
+                    out.push(l(Dim, format!("      → {what}")));
+                }
             }
-            Linkage::Recorded => {
-                for t in r.tools.iter().take(MAX_TOOLS_PER_REQ) {
-                    let res = match t.outcome {
-                        Some(Outcome::Ok) => "returned ok".to_string(),
-                        None if calls.ended => "no result recorded".into(),
-                        None => "running".into(),
-                        o => outcome_label(o).to_string(),
-                    };
-                    let kind = if matches!(t.outcome, Some(Outcome::Error | Outcome::Timeout)) { Error } else { Body };
-                    out.push(l(kind, format!("    → {} · {} · {res}", tool_label(labels, t), dur(t.ms))));
-                }
-                if r.tools.len() > MAX_TOOLS_PER_REQ {
-                    out.push(l(Dim, format!("    → … {} more tool call(s)", r.tools.len() - MAX_TOOLS_PER_REQ)));
-                }
+        } else {
+            for t in r.tools.iter().take(MAX_TOOLS_PER_REQ) {
+                let res = match t.outcome {
+                    Some(Outcome::Ok) => "returned ok".to_string(),
+                    None if calls.ended => "no result recorded".into(),
+                    // The worker is over but this journal never
+                    // recorded the run's end: the result was not
+                    // recorded, and nothing is still running.
+                    None if calls.worker_ended => "end not recorded".into(),
+                    None => "running".into(),
+                    o => outcome_label(o).to_string(),
+                };
+                let kind = if matches!(t.outcome, Some(Outcome::Error | Outcome::Timeout)) { Error } else { Body };
+                let label = tool_label(labels, t);
+                let kind_label = t.tool.map_or("tool", ToolKind::label);
+                // `tool` marks the row as a tool call at a glance; the
+                // kind is named only when the label does not already
+                // carry it (`read(src/a.rs)`, `bash #1`).
+                let head = if label.starts_with(kind_label) { format!("tool {label}") } else { format!("tool {kind_label}: {label}") };
+                out.push(l(kind, format!("      → {head} · {} · {res}", dur(t.ms))));
+            }
+            if r.tools.len() > MAX_TOOLS_PER_REQ {
+                out.push(l(Dim, format!("      → … {} more tool call(s)", r.tools.len() - MAX_TOOLS_PER_REQ)));
             }
         }
     }
@@ -447,10 +569,13 @@ pub fn render(
 }
 
 /// The tab for one agent directory: reads the journal, the transcript
-/// labels and `plan.json`. File I/O — call off the UI tick.
-pub fn lines(dir: &Path) -> Vec<CardLine> {
+/// labels and `plan.json`. `worker_ended` is the panel's own knowledge
+/// that the worker already reached a terminal state (its registry
+/// entry), used when the journal has no `run_end`. File I/O — call off
+/// the UI tick.
+pub fn lines(dir: &Path, worker_ended: bool) -> Vec<CardLine> {
     let journal = tl::read_lines(dir);
-    let calls = collect(&journal);
+    let calls = collect_with(&journal, worker_ended);
     let labels = CommandLabels::load(dir);
     let plan = crate::agent::brief::load_plan(dir);
     render(&calls, &labels, plan.as_ref())
@@ -563,17 +688,23 @@ mod tests {
         ]);
         let t = text(&render(&calls, &labels, None));
         assert!(t.contains("2 request(s) · 1 retried"), "{t}");
-        assert!(t.contains("try 1: headers 2.0s · failed HTTP 529 · retry wait 2.0s"), "{t}");
+        // The HTTP status and the stream result are separate facts:
+        // a status is never printed as `failed HTTP …`.
+        assert!(!t.contains("failed HTTP"), "{t}");
+        assert!(t.contains("try 1: headers 2.0s · HTTP 529 · request error · retry wait 2.0s"), "{t}");
         assert!(t.contains("try 2: headers 1.0s · body 4.0s · 4096 B"), "{t}");
-        assert!(t.contains("→ $ cargo test --lib x · 300ms · returned ok"), "{t}");
-        assert!(t.contains("→ read(src/a.rs) · 100ms · error"), "{t}");
+        assert!(t.contains("#1 · +0ms · total 9.0s · ok"), "{t}");
+        // Tool rows are marked `tool` and indented deeper than the tries.
+        assert!(t.contains("→ tool bash: $ cargo test --lib x · 300ms · returned ok"), "{t}");
+        assert!(t.contains("→ tool read(src/a.rs) · 100ms · error"), "{t}");
         assert!(t.contains("→ no tool calls (text-only reply)"), "{t}");
         assert!(t.contains("ETA: unknown (run ended)"), "{t}");
         assert!(t.contains("plan: none supplied"), "{t}");
     }
 
     /// Old journals (tool spans without `req`) never get tools attached by
-    /// time or order; the view says the link is unknown.
+    /// time or order; the view says the link is unknown and never claims
+    /// a `text-only reply`.
     #[test]
     fn old_journal_without_request_links_is_not_guessed() {
         let mut lines = retried_with_two_tools();
@@ -587,7 +718,8 @@ mod tests {
         assert!(calls.requests.iter().all(|r| r.tools.is_empty()));
         let t = text(&render(&calls, &CommandLabels::default(), None));
         assert!(t.contains("tools per request: unknown"), "{t}");
-        assert!(!t.contains("→"), "{t}");
+        assert!(t.contains("→ tool linkage unknown (unlinked tool call(s) in this journal)"), "{t}");
+        assert!(!t.contains("text-only reply"), "{t}");
     }
 
     /// A tool span naming a request missing from the journal is counted,
@@ -607,6 +739,147 @@ mod tests {
         let t = text(&render(&calls, &CommandLabels::default(), None));
         assert!(t.contains("1 tool call(s) without a recorded request"), "{t}");
         assert!(t.contains("1 tool call(s) name a request missing"), "{t}");
+    }
+
+    /// A request that ended `ok` while its body span was recorded
+    /// `cancelled` (the old writer bug) reads as a neutral "ended, not
+    /// recorded (old journal)" — never `failed HTTP 200`, never red.
+    #[test]
+    fn old_ok_request_with_cancelled_body_is_neutral_not_red() {
+        let mut j = J::new(pid(9));
+        j.span(1, Phase::Request, Ids { req: Some(1), ..Ids::default() }, 0, Some(3_000), Outcome::Ok, Fields::default(), None);
+        j.span(2, Phase::Headers, rq(1, 0), 0, Some(500), Outcome::Ok, Fields::default(), None);
+        j.span(
+            3,
+            Phase::Body,
+            rq(1, 0),
+            500,
+            Some(2_500),
+            Outcome::Cancelled,
+            Fields { status: Some(200), bytes: Some(2048), ..Fields::default() },
+            None,
+        );
+        j.push(TimelineLine::new(Kind::RunEnd, pid(9), j.seq, 4_000));
+        let calls = collect(&j.lines);
+        let lines = render(&calls, &CommandLabels::default(), None);
+        let t = text(&lines);
+        assert!(t.contains("HTTP 200"), "{t}");
+        assert!(t.contains("body 2.0s"), "{t}");
+        assert!(t.contains("ended, not recorded (old journal)"), "{t}");
+        assert!(!t.contains("failed HTTP"), "{t}");
+        assert!(!t.contains("stream cancelled"), "{t}");
+        let req = lines.iter().find(|l| l.text.starts_with('#')).expect("a request row");
+        assert_ne!(req.kind, LineKind::Error, "the ok request is not red: {t}");
+        let try_line = lines.iter().find(|l| l.text.contains("try:")).expect("a try row");
+        assert_ne!(try_line.kind, LineKind::Error, "the stale cancelled body is not red: {t}");
+    }
+
+    /// A real failure still shouts: the status, `request error` /
+    /// `stream error` and the error colour all stay (with the cause).
+    #[test]
+    fn real_errors_stay_prominent() {
+        let mut j = J::new(pid(10));
+        // Request 1: refused at the status line, with a cause.
+        j.span(1, Phase::Request, Ids { req: Some(1), ..Ids::default() }, 0, Some(1_000), Outcome::Error, Fields::default(), None);
+        j.span(
+            2,
+            Phase::Headers,
+            rq(1, 0),
+            0,
+            Some(500),
+            Outcome::Error,
+            Fields::failure(Some(429), Some(crate::provider::Cause::ConnectionRefused)),
+            None,
+        );
+        // Request 2: HTTP 200 but the stream itself failed.
+        j.span(3, Phase::Request, Ids { req: Some(2), ..Ids::default() }, 2_000, Some(4_000), Outcome::Error, Fields::default(), None);
+        j.span(4, Phase::Headers, rq(2, 0), 2_000, Some(2_500), Outcome::Ok, Fields::default(), None);
+        j.span(
+            5,
+            Phase::Body,
+            rq(2, 0),
+            2_500,
+            Some(4_000),
+            Outcome::Error,
+            Fields { status: Some(200), ..Fields::default() },
+            None,
+        );
+        j.push(TimelineLine::new(Kind::RunEnd, pid(10), j.seq, 5_000));
+        let calls = collect(&j.lines);
+        let lines = render(&calls, &CommandLabels::default(), None);
+        let t = text(&lines);
+        assert!(t.contains("HTTP 429 · request error (connection refused)"), "{t}");
+        assert!(t.contains("HTTP 200 · body 1.5s · stream error"), "{t}");
+        assert!(!t.contains("failed HTTP"), "{t}");
+        let red: Vec<&str> = lines.iter().filter(|l| l.kind == LineKind::Error).map(|l| l.text.as_str()).collect();
+        assert!(red.iter().any(|s| s.starts_with("#1")), "{t}");
+        assert!(red.iter().any(|s| s.starts_with("#2")), "{t}");
+        assert!(red.iter().any(|s| s.contains("try")), "{t}");
+    }
+
+    /// One journal, two processes: one recorded its tool→request links,
+    /// the other did not. Only the linked one may say `text-only reply`;
+    /// the other says the tool link is unknown.
+    #[test]
+    fn linkage_is_judged_per_process() {
+        let mut a = J::new(pid(13));
+        a.span(1, Phase::Request, Ids { req: Some(1), ..Ids::default() }, 0, Some(100), Outcome::Ok, Fields::default(), None);
+        a.span(2, Phase::Tool, tool_ids(1, Some(1)), 200, Some(300), Outcome::Ok, Fields::default(), Some(ToolKind::Bash));
+        a.span(3, Phase::Request, Ids { req: Some(2), ..Ids::default() }, 400, Some(500), Outcome::Ok, Fields::default(), None);
+        let mut b = J::new(pid(14));
+        b.span(1, Phase::Request, Ids { req: Some(1), ..Ids::default() }, 0, Some(100), Outcome::Ok, Fields::default(), None);
+        b.span(2, Phase::Tool, tool_ids(1, None), 200, Some(300), Outcome::Ok, Fields::default(), Some(ToolKind::Bash));
+        let mut lines = a.lines;
+        lines.extend(b.lines);
+        let calls = collect(&lines);
+        assert_eq!(calls.linkage, Linkage::Recorded, "one process recorded its links");
+        let t = text(&render(&calls, &CommandLabels::default(), None));
+        assert!(t.contains("→ no tool calls (text-only reply)"), "{t}");
+        assert!(t.contains("→ tool linkage unknown (unlinked tool call(s) in this journal)"), "{t}");
+        assert_eq!(t.matches("text-only reply").count(), 1, "only the linked process: {t}");
+    }
+
+    /// A capped journal lost later detail: the ETA says unknown instead
+    /// of extrapolating from incomplete cycles, and no request under a
+    /// cap claims `text-only reply`.
+    #[test]
+    fn capped_journal_has_unknown_eta() {
+        let mut j = J::new(pid(11));
+        for i in 0..8u32 {
+            let s = u64::from(i) * 10_000;
+            j.span(i * 2 + 1, Phase::Request, Ids { req: Some(i + 1), ..Ids::default() }, s, Some(s + 5_000), Outcome::Ok, Fields::default(), None);
+        }
+        j.push(TimelineLine::new(Kind::CapReached, pid(11), j.seq, 90_000));
+        let calls = collect(&j.lines);
+        assert!(calls.capped);
+        assert_eq!(eta(&calls, Some((5, 10))), Eta::Unknown("journal capped: later detail is missing"));
+        let t = text(&render(&calls, &CommandLabels::default(), Some(&plan(Some(5), Some(10)))));
+        assert!(t.contains("ETA: unknown (journal capped: later detail is missing)"), "{t}");
+        assert!(t.contains("journal reached its size cap"), "{t}");
+        assert!(!t.contains("text-only reply"), "{t}");
+        assert!(t.contains("→ tool linkage unknown (journal capped)"), "{t}");
+    }
+
+    /// The panel knows the worker ended although this journal never
+    /// recorded a `run_end`: nothing reads "in flight" or "running", the
+    /// open spans say `end not recorded`, and the ETA is unknown.
+    #[test]
+    fn worker_ended_without_run_end_never_shows_in_flight() {
+        let mut j = J::new(pid(12));
+        j.span(1, Phase::Request, Ids { req: Some(1), ..Ids::default() }, 0, Some(1_000), Outcome::Ok, Fields::default(), None);
+        j.span(2, Phase::Headers, rq(1, 0), 0, None, Outcome::Ok, Fields::default(), None);
+        j.span(3, Phase::Tool, tool_ids(1, Some(1)), 1_100, None, Outcome::Ok, Fields::default(), Some(ToolKind::Bash));
+        j.span(4, Phase::Request, Ids { req: Some(2), ..Ids::default() }, 2_000, None, Outcome::Ok, Fields::default(), None);
+        let calls = collect_with(&j.lines, true);
+        assert!(!calls.ended && calls.worker_ended);
+        let t = text(&render(&calls, &CommandLabels::default(), None));
+        assert!(!t.contains("in flight"), "{t}");
+        assert!(!t.contains("running"), "{t}");
+        assert!(!t.contains("so far"), "{t}");
+        assert!(t.contains("end not recorded"), "{t}");
+        assert!(t.contains("never closed"), "{t}");
+        assert!(t.contains("ETA: unknown (worker already ended"), "{t}");
+        assert!(t.contains("the worker has ended; this journal never recorded a run_end"), "{t}");
     }
 
     /// An unclosed request/tool: "in flight" while running, "incomplete" /
@@ -652,7 +925,7 @@ mod tests {
 
         // No journal at all: the samples are missing, said so, not zeroed.
         let dir = tempfile::tempdir().unwrap();
-        let t = text(&lines(dir.path()));
+        let t = text(&lines(dir.path(), false));
         assert!(t.contains("no provider requests recorded"), "{t}");
         assert!(t.contains("ETA: unknown"), "{t}");
     }
@@ -719,7 +992,7 @@ mod tests {
     #[test]
     fn empty_dir_says_nothing_recorded() {
         let dir = tempfile::tempdir().unwrap();
-        let t = text(&lines(dir.path()));
+        let t = text(&lines(dir.path(), false));
         assert!(t.contains("no provider requests recorded"), "{t}");
         assert!(t.contains("ETA: unknown"), "{t}");
     }

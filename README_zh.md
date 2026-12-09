@@ -533,8 +533,19 @@ agent（包括已结束的）；按 <kbd>Enter</kbd> 打开只读面板，`/agen
 面板默认显示该 agent 的**派发任务**（归档 `brief.md` 的 `## Task` 原文，front matter 里的
 模型、账号、路由字段一律不显示）和 `plan.json` 步骤，缺档或没有计划会直接说明；
 <kbd>Tab</kbd> 依次切换：任务 → 逐次响应（该 agent 自己的请求总耗时、等响应头、接收响应体、
-重试、进行中与未知，不用全局均值）→ 活动 → 时间线 → 时间线明细 → 回到任务；
-<kbd>PgUp</kbd>/<kbd>PgDn</kbd> 滚动面板，空输入时按 <kbd>Esc</kbd> 或输入 `/agents close` 关闭；
+重试、进行中与未知，不用全局均值）→ 活动 → 时间线 → 时间线明细 → 回到任务。逐次响应页里
+每个请求一行，带序号、时间点、总耗时和结果；`try` 行缩进在下、工具行再缩进一层并标 `tool …`，
+模型请求和 bash 工具一眼分得开（工具出错仍然标红）。HTTP 状态与流结果分开显示
+（`HTTP 200 · body 2.5s`，不会再出现 `failed HTTP 200`）；body 非 ok 会写明
+`stream cancelled`/`stream error`/`stream timeout`。旧归档里请求整体 ok、只有 body 被误记
+`cancelled` 的，显示为 `ended, not recorded (old journal)` 且不标红；关联未知（journal 被截断、
+有未关联工具、或该进程没记录过关联）时写 `tool linkage unknown`，不说 `text-only reply`。
+journal 达到大小上限时 ETA 显示未知；面板已知 worker 结束、但 journal 没有 `run_end` 时，
+不再显示进行中/running，改为 `end not recorded`；
+<kbd>PgUp</kbd>/<kbd>PgDn</kbd> 滚动面板（Mac 上即 <kbd>Fn</kbd>+<kbd>↑</kbd>/<kbd>↓</kbd>），
+<kbd>Shift</kbd>+<kbd>↑</kbd>/<kbd>↓</kbd> 翻页、<kbd>Home</kbd>/<kbd>End</kbd> 到顶/底——这三个键
+仅在面板打开且输入框为空时生效，不影响输入历史（普通 <kbd>↑</kbd>/<kbd>↓</kbd>）和账户表单；
+空输入时按 <kbd>Esc</kbd> 或输入 `/agents close` 关闭；
 `/agents list` 简洁列出本次运行的全部 agent，分为进行中（含排队）和已结束两组；
 已知代号下方附有中文人物简传。详见 [docs/agents.md](docs/agents.md)。
 

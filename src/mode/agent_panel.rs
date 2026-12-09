@@ -28,8 +28,6 @@ use super::agent_detail::{panel_lines, CardLine, LineKind};
 use super::agents_strip::{format_elapsed, read_tail_lines, truncate_to_width};
 use crate::agent_registry::{AgentEntry, AgentState};
 
-/// Narrowest terminal that gets the split; below it the card is printed.
-pub const MIN_SPLIT_WIDTH: u16 = 90;
 /// Scrollback lines kept in memory for the left pane.
 const RING_CAP: usize = 2000;
 /// Layout width the Timeline tab is rendered at before the panel wraps it.
@@ -164,11 +162,16 @@ struct TimelineKey {
     brief: Option<(u64, Option<SystemTime>)>,
     /// `plan.json`, read by the brief and model-calls tabs.
     plan: Option<(u64, Option<SystemTime>)>,
+    /// The worker's terminal state as the registry knows it (model-calls
+    /// tab only): a worker that ended without a `run_end` in its journal
+    /// must rebuild the page when that state arrives, even though no file
+    /// changed.
+    worker_ended: bool,
     tab: Tab,
 }
 
 impl TimelineKey {
-    fn of(dir: &std::path::Path, transcript: &std::path::Path, tab: Tab) -> Self {
+    fn of(dir: &std::path::Path, transcript: &std::path::Path, tab: Tab, worker_ended: bool) -> Self {
         let stamp = |p: &std::path::Path| std::fs::metadata(p).ok().map(|m| (m.len(), m.modified().ok()));
         let journal = || stamp(&dir.join(crate::agent::worker_timeline::FILE));
         match tab {
@@ -177,10 +180,18 @@ impl TimelineKey {
                 transcript: None,
                 brief: stamp(&dir.join("brief.md")),
                 plan: stamp(&dir.join(crate::agent::brief::PLAN_FILE)),
+                worker_ended: false,
                 tab,
             },
-            Tab::ModelCalls => Self { journal: journal(), transcript: stamp(transcript), brief: None, plan: stamp(&dir.join(crate::agent::brief::PLAN_FILE)), tab },
-            _ => Self { journal: journal(), transcript: stamp(transcript), brief: None, plan: None, tab },
+            Tab::ModelCalls => Self {
+                journal: journal(),
+                transcript: stamp(transcript),
+                brief: None,
+                plan: stamp(&dir.join(crate::agent::brief::PLAN_FILE)),
+                worker_ended,
+                tab,
+            },
+            _ => Self { journal: journal(), transcript: stamp(transcript), brief: None, plan: None, worker_ended: false, tab },
         }
     }
 }
@@ -307,7 +318,8 @@ impl PanelView {
         }
         t.checked = Some(now);
         t.stats.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let key = TimelineKey::of(&self.dir, &self.transcript, self.tab);
+        let worker_ended = self.state.is_terminal();
+        let key = TimelineKey::of(&self.dir, &self.transcript, self.tab, worker_ended);
         if t.built.as_ref() == Some(&key) {
             return changed;
         }
@@ -318,7 +330,7 @@ impl PanelView {
             loads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             match tab {
                 Tab::Brief => brief_lines(&dir),
-                Tab::ModelCalls => super::model_calls::lines(&dir),
+                Tab::ModelCalls => super::model_calls::lines(&dir, worker_ended),
                 _ => super::agent_detail::timeline_lines(&dir, tab.detail(), TIMELINE_WIDTH),
             }
         };
@@ -375,6 +387,21 @@ impl PanelView {
         if self.pages_up.get() == 0 {
             self.anchor.set(None);
         }
+    }
+
+    /// Jump to the top of what is shown (`Home`). Before the first draw
+    /// the page count is unknown; the draw clamps it.
+    pub fn scroll_to_top(&mut self) {
+        self.pages_up.set(self.max_pages.get());
+        if self.pages_up.get() == 0 {
+            self.anchor.set(None);
+        }
+    }
+
+    /// Back to the live tail (`End`).
+    pub fn scroll_to_bottom(&mut self) {
+        self.pages_up.set(0);
+        self.anchor.set(None);
     }
 
     pub fn pages_up(&self) -> usize {
@@ -523,12 +550,56 @@ pub fn draw_panel(buf: &mut Buffer, area: Rect, v: &PanelView, now: Instant) {
         AgentState::Completed => Color::Green,
         _ => Color::DarkGray,
     };
-    // The tab name lives here, not in the title: the title is already tight at
-    // the narrowest supported width and "read-only" must stay visible.
+    // The inner rect comes from the borders alone (titles live in the
+    // border rows and do not change it). The rows and the clamped page
+    // count are built first so the bottom hint can name the pages that
+    // are really shown: `Home` may just have asked for the top before
+    // any draw knew how many pages there are.
+    let inner = Block::default().borders(Borders::ALL).inner(area);
+    let width = inner.width as usize;
+    let height = inner.height as usize;
+    let mut rows: Vec<Line> = Vec::new();
+    let mut top = 0usize;
+    let mut bottom = 0usize;
+    if width > 0 && height > 0 {
+        for l in &v.lines {
+            for piece in wrap(&l.text, width) {
+                rows.push(Line::from(Span::styled(piece, style_of(l.kind, v.state))));
+            }
+        }
+        if rows.is_empty() {
+            rows.push(Line::from(Span::styled(
+                "(no activity yet)",
+                Style::default().fg(Color::DarkGray),
+            )));
+        }
+        let total = rows.len();
+        let anchored_total = v.anchor.get().unwrap_or(total).min(total);
+        let max_pages = anchored_total.saturating_sub(height).div_ceil(height);
+        v.max_pages.set(max_pages);
+        let pages = v.pages_up.get().min(max_pages);
+        v.pages_up.set(pages);
+        let base = if pages == 0 {
+            v.anchor.set(None);
+            total
+        } else {
+            // Anchor on first draw after scrolling up; later output is below.
+            let a = anchored_total;
+            v.anchor.set(Some(a));
+            a
+        };
+        bottom = base.saturating_sub(pages * height).max(height.min(total));
+        top = bottom.saturating_sub(height);
+    }
+    // The tab name lives here, not in the title: the title is already tight
+    // at the narrowest supported width and "read-only" must stay visible. The
+    // tab therefore comes first in the hint (it must survive truncation on a
+    // narrow panel), then the paging keys — spelled out for Mac keyboards,
+    // where PageUp/PageDown are Fn+↑/↓.
     let hint = if v.pages_up() > 0 {
-        format!(" ↑{} page(s) · PgDn back to live · Tab: {} ", v.pages_up(), v.tab.label())
+        format!(" Tab: {} · ↑{} page(s) · Shift+↓/PgDn live · Home top · Esc ", v.tab.label(), v.pages_up())
     } else {
-        format!(" PgUp/PgDn scroll · Tab: {} · Esc (empty prompt) closes ", v.tab.label())
+        format!(" Tab: {} · PgUp/PgDn (Fn+↑/↓) · Shift+↑/↓ · Home/End · Esc ", v.tab.label())
     };
     let block = Block::default()
         .borders(Borders::ALL)
@@ -538,43 +609,10 @@ pub fn draw_panel(buf: &mut Buffer, area: Rect, v: &PanelView, now: Instant) {
             Style::default().fg(border).add_modifier(Modifier::BOLD),
         ))
         .title_bottom(Span::styled(hint, Style::default().fg(Color::DarkGray)));
-    let inner = block.inner(area);
     block.render(area, buf);
-    let width = inner.width as usize;
-    let height = inner.height as usize;
-    if width == 0 || height == 0 {
-        return;
+    if width > 0 && height > 0 {
+        Paragraph::new(rows[top..bottom].to_vec()).render(inner, buf);
     }
-    let mut rows: Vec<Line> = Vec::new();
-    for l in &v.lines {
-        for piece in wrap(&l.text, width) {
-            rows.push(Line::from(Span::styled(piece, style_of(l.kind, v.state))));
-        }
-    }
-    if rows.is_empty() {
-        rows.push(Line::from(Span::styled(
-            "(no activity yet)",
-            Style::default().fg(Color::DarkGray),
-        )));
-    }
-    let total = rows.len();
-    let anchored_total = v.anchor.get().unwrap_or(total).min(total);
-    let max_pages = anchored_total.saturating_sub(height).div_ceil(height);
-    v.max_pages.set(max_pages);
-    let pages = v.pages_up.get().min(max_pages);
-    v.pages_up.set(pages);
-    let base = if pages == 0 {
-        v.anchor.set(None);
-        total
-    } else {
-        // Anchor on first draw after scrolling up; later output is below.
-        let a = anchored_total;
-        v.anchor.set(Some(a));
-        a
-    };
-    let bottom = base.saturating_sub(pages * height).max(height.min(total));
-    let top = bottom.saturating_sub(height);
-    Paragraph::new(rows[top..bottom].to_vec()).render(inner, buf);
 }
 
 /// Draw the recent conversation into `area`, bottom-aligned.
@@ -1066,6 +1104,59 @@ mod tests {
         assert!(s.contains("total = whole request"), "{s}");
         assert!(!s.contains("total 0"), "{s}");
         assert!(!s.contains("headers 0ms") && !s.contains("body 0ms"), "{s}");
+    }
+
+    /// The bottom hint names every paging key, including the Mac
+    /// `Fn+↑/↓` spelling of PageUp/PageDown, and the way back to the live
+    /// tail once scrolled up.
+    #[test]
+    fn the_bottom_hint_names_the_paging_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut body = String::new();
+        for i in 0..30 {
+            body.push_str(&serde_json::json!({"type":"message","id":"m","timestamp":"t","role":"assistant","content":format!("step {i}")}).to_string());
+            body.push('\n');
+        }
+        std::fs::write(dir.path().join("transcript.jsonl"), body).unwrap();
+        let mut v = PanelView::new(&entry(dir.path(), AgentState::Running), None);
+        to_tab(&mut v, Tab::Activity);
+        let area = Rect::new(0, 0, 200, 12);
+        let s = draw_text(&v, area);
+        assert!(s.contains("PgUp/PgDn (Fn+↑/↓)"), "{s}");
+        assert!(s.contains("Shift+↑/↓"), "{s}");
+        assert!(s.contains("Home/End"), "{s}");
+
+        v.scroll(1);
+        let s = draw_text(&v, area);
+        assert!(s.contains("page(s)"), "{s}");
+        assert!(s.contains("Shift+↓"), "{s}");
+        assert!(s.contains("Home top"), "{s}");
+        assert!(s.contains("Tab: activity"), "{s}");
+    }
+
+    /// The panel knows the worker reached a terminal state even when its
+    /// journal never recorded a `run_end`: the per-request page says
+    /// "end not recorded" and never reads as still in flight.
+    #[test]
+    fn a_finished_worker_without_run_end_does_not_read_as_in_flight() {
+        use crate::agent::worker_timeline as tl;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("transcript.jsonl"), "").unwrap();
+        let writer = tl::TimelineWriter::for_dir(dir.path());
+        let dispatch = writer.begin_run();
+        let open = writer.span(tl::Phase::Request, tl::Ids::new().with_dispatch(dispatch).with_request(1, 0), None);
+        // The span and the run never close on disk (the writer died before
+        // it could record the end); only the registry knows it is over.
+        std::mem::forget(open);
+        assert!(writer.flush());
+
+        let mut v = PanelView::new(&entry(dir.path(), AgentState::Completed), None);
+        assert_eq!(v.switch_tab(), Tab::ModelCalls);
+        let s = draw_text(&v, Rect::new(0, 0, 200, 30));
+        assert!(!s.contains("in flight"), "{s}");
+        assert!(s.contains("end not recorded"), "{s}");
+        assert!(s.contains("ETA: unknown (worker already ended"), "{s}");
+        assert!(s.contains("never recorded a run_end"), "{s}");
     }
 
     #[test]
