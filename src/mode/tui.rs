@@ -141,6 +141,8 @@ enum SlashCmd {
     Reload,
     /// v0.9.3: print current interaction settings + path to settings.toml.
     Settings,
+    /// Inspect or change sudo approval for this conversation.
+    Sudo,
     /// v0.9.3: print the keybindings submenu (list of ActionId + spec + toml key).
     Keybindings,
     /// v0.11.0: a command registered by a WASM plugin. Payload is the
@@ -297,6 +299,11 @@ fn slash_items() -> Vec<MenuItem<SlashCmd>> {
             "/settings",
             "Show interaction settings + settings.toml path",
             SlashCmd::Settings,
+        ),
+        MenuItem::new(
+            "/sudo",
+            "Sudo approval: status | allow 10m | revoke | ask | auto | never | reset",
+            SlashCmd::Sudo,
         ),
         MenuItem::new(
             "/keybindings",
@@ -1765,6 +1772,8 @@ enum KeyAction {
     ShowImage(String),
     /// v0.9.3: `/settings` — dump interaction settings + toml path.
     ShowSettings,
+    /// User-only sudo policy command; handled locally even mid-turn.
+    Sudo(String),
     /// v0.9.3: `/keybindings` — dump keybindings + toml override key.
     ShowKeybindings,
     /// `/skills`: dump the loaded skill list into scrollback.
@@ -3344,6 +3353,7 @@ fn dispatch_slash(cmd: SlashCmd, arg: String) -> KeyAction {
         }
         SlashCmd::Reload => KeyAction::Reload,
         SlashCmd::Settings => KeyAction::ShowSettings,
+        SlashCmd::Sudo => KeyAction::Sudo(arg),
         SlashCmd::Keybindings => KeyAction::ShowKeybindings,
         // `arg` is already the trimmed remainder after the first space,
         // computed by the caller. Reusing it rather than reimplementing
@@ -3503,7 +3513,7 @@ fn poll_sudo_request(term: &mut Term, app: &mut App) -> Result<()> {
             app.sudo_pending = None;
             app.status_note = None;
             insert_line(term, Line::from(Span::styled(
-                "  sudo request withdrawn (the turn was cancelled)",
+                "  sudo request withdrawn (turn cancelled or policy changed)",
                 Style::default().fg(Color::DarkGray),
             )))?;
         }
@@ -3526,41 +3536,63 @@ fn poll_sudo_request(term: &mut Term, app: &mut App) -> Result<()> {
         )))?;
     }
     insert_line(term, Line::from(Span::styled(
-        "  allow?  y = run it   n / Esc / Enter = refuse",
+        "  allow?  y = once   t = allow for 10m   n / Esc / Enter = refuse",
         Style::default().fg(Color::Yellow),
     )))?;
-    app.status_note = Some("sudo: allow? [y/N]".into());
+    app.status_note = Some("sudo: allow? [y/t/N]".into());
     app.sudo_pending = Some(req);
     Ok(())
 }
 
 /// Key handling while a sudo request is shown. Returns `true` when the
-/// key was consumed. Only `y` allows; refusing is the default. Ctrl-C
+/// key was consumed. `y` allows once; `t` grants 10m. Ctrl-C
 /// refuses AND falls through, so it still cancels the turn.
 fn handle_sudo_key(term: &mut Term, app: &mut App, k: KeyEvent) -> Result<bool> {
     let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
-    let Some(allow) = sudo_key_decision(k) else { return Ok(true) };
-    if let Some(req) = app.sudo_pending.take() {
-        req.answer(allow);
-    }
+    let Some(choice) = sudo_key_decision(k) else { return Ok(true) };
+    let Some(req) = app.sudo_pending.take() else { return Ok(true) };
     app.status_note = None;
-    let (text, color) = if allow {
-        ("  sudo allowed", Color::Green)
-    } else {
-        ("  sudo refused", Color::Red)
+    let (text, color) = match choice {
+        SudoChoice::Once => {
+            req.answer(true);
+            ("  sudo allowed once".to_string(), Color::Green)
+        }
+        SudoChoice::Temporary => match req.answer_for(crate::sudo::DEFAULT_GRANT) {
+            Ok(()) => (
+                "  sudo allowed for 10m; /sudo revoke ends approval early".to_string(),
+                Color::Green,
+            ),
+            Err(e) => (format!("  sudo refused: {e}"), Color::Red),
+        },
+        SudoChoice::Refuse => {
+            req.answer(false);
+            ("  sudo refused".to_string(), Color::Red)
+        }
     };
     insert_line(term, Line::from(Span::styled(text, Style::default().fg(color))))?;
     Ok(!(ctrl && k.code == KeyCode::Char('c')))
 }
 
-/// The pure part of [`handle_sudo_key`]: `Some(true)` allow,
-/// `Some(false)` refuse, `None` ignore (swallowed, nothing decided).
-fn sudo_key_decision(k: KeyEvent) -> Option<bool> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SudoChoice {
+    Once,
+    Temporary,
+    Refuse,
+}
+
+/// Ignore modified and repeated key events so they cannot grant approval.
+fn sudo_key_decision(k: KeyEvent) -> Option<SudoChoice> {
+    if k.kind != crossterm::event::KeyEventKind::Press {
+        return None;
+    }
     let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+    let plain = k.modifiers.is_empty() || k.modifiers == KeyModifiers::SHIFT;
     match k.code {
-        KeyCode::Char('c') if ctrl => Some(false),
-        KeyCode::Char('y') | KeyCode::Char('Y') if !ctrl => Some(true),
-        KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc | KeyCode::Enter => Some(false),
+        KeyCode::Char('c') if ctrl => Some(SudoChoice::Refuse),
+        KeyCode::Esc | KeyCode::Enter if plain => Some(SudoChoice::Refuse),
+        KeyCode::Char('y') | KeyCode::Char('Y') if plain => Some(SudoChoice::Once),
+        KeyCode::Char('t') | KeyCode::Char('T') if plain => Some(SudoChoice::Temporary),
+        KeyCode::Char('n') | KeyCode::Char('N') if plain => Some(SudoChoice::Refuse),
         _ => None,
     }
 }
@@ -4082,6 +4114,18 @@ async fn handle_action(
             dim_line(term, "  (compaction is running — try again when it finishes)")?;
         }
         KeyAction::Nothing => {}
+        KeyAction::Sudo(arg) => {
+            let (text, color) = match crate::sudo::command(&arg) {
+                Ok(text) => (text, Color::Green),
+                Err(e) => (format!("sudo: {e}"), Color::Yellow),
+            };
+            for line in text.lines() {
+                insert_line(
+                    term,
+                    Line::from(Span::styled(line.to_string(), Style::default().fg(color))),
+                )?;
+            }
+        }
         KeyAction::Exit => {
             close_agent_panel(term, app)?;
             app.should_exit = true;
@@ -6258,6 +6302,7 @@ async fn swap_agent_with_reason(
     if let Some(outgoing) = g.as_ref() {
         outgoing.fire_session_shutdown(reason).await;
     }
+    crate::sudo::reset_session();
     g.replace(incoming_agent);
     if let Some(incoming) = g.as_ref() {
         incoming.fire_session_start(reason).await;
@@ -7776,6 +7821,20 @@ async fn handle_profile_use(
     if let Err(e) = crate::profile::switch(name) {
         return warn(term, format!("profile: {e}"));
     }
+    // Grants belong to the outgoing profile. Install the selected
+    // profile's configured ceiling and clear process-local overrides.
+    let mode = cfg.sudo.mode();
+    let agents = cfg.sudo.agents();
+    let availability = tokio::task::spawn_blocking(move || {
+        crate::sudo::detect(mode, crate::sudo::Role::Tui, agents)
+    })
+    .await?;
+    crate::sudo::configure(crate::sudo::Policy {
+        mode,
+        agents,
+        availability,
+        role: crate::sudo::Role::Tui,
+    });
 
     app.api_kind = crate::provider::ApiKind::from_config_opt(ep.api_kind.as_deref());
     app.cfg_provider = ep.provider.clone();
@@ -12425,6 +12484,31 @@ mod tests {
         assert!(labels.iter().any(|l| l == "/mcp"), "{labels:?}");
     }
 
+    #[test]
+    fn sudo_is_a_local_command_and_enter_runs_it_mid_stream() {
+        let app = mkapp();
+        assert!(known_command_names(&app).iter().any(|name| name == "sudo"));
+        for status in [Status::Idle, Status::Streaming] {
+            let mut app = mkapp();
+            app.status = status.clone();
+            seed_input(&mut app, "/sudo allow 10m");
+            let got = interpret_key(&mut app, KeyEvent::from(KeyCode::Enter));
+            assert!(matches!(&got, KeyAction::Sudo(arg) if arg == "allow 10m"), "{status:?}: {got:?}");
+        }
+        let mut app = mkapp();
+        seed_input(&mut app, "/su");
+        let labels: Vec<_> = app
+            .palette
+            .as_ref()
+            .unwrap()
+            .visible()
+            .iter()
+            .map(|item| item.label.clone())
+            .collect();
+        assert!(labels.iter().any(|label| label == "/sudo"), "{labels:?}");
+        assert!(crate::command::RESERVED_COMMAND_NAMES.contains(&"sudo"));
+    }
+
     fn mcp_plain(mcp: &crate::mcp::manager::McpManager, orchestrator: bool) -> String {
         mcp_report_lines(mcp, orchestrator, 0)
             .iter()
@@ -13921,29 +14005,46 @@ mod tests {
         assert!(off_text.contains("⎈ solo"), "{off_text}");
     }
 
-    /// Only a plain `y` allows a sudo command; refusing is the default
-    /// (Enter, Esc, n), Ctrl-C refuses, and anything else is ignored
-    /// rather than typed into the input box.
+    /// `y` allows once and `t` grants for ten minutes. Refusing is the
+    /// default (Enter, Esc, n), Ctrl-C refuses, and other keys are ignored.
     #[test]
-    fn sudo_prompt_only_a_plain_y_allows() {
+    fn sudo_prompt_distinguishes_single_temporary_and_refused_approval() {
         let k = |code, mods| KeyEvent::new(code, mods);
-        assert_eq!(sudo_key_decision(k(KeyCode::Char('y'), KeyModifiers::NONE)), Some(true));
-        assert_eq!(sudo_key_decision(k(KeyCode::Char('Y'), KeyModifiers::SHIFT)), Some(true));
+        assert_eq!(
+            sudo_key_decision(k(KeyCode::Char('y'), KeyModifiers::NONE)),
+            Some(SudoChoice::Once)
+        );
+        assert_eq!(
+            sudo_key_decision(k(KeyCode::Char('Y'), KeyModifiers::SHIFT)),
+            Some(SudoChoice::Once)
+        );
+        assert_eq!(
+            sudo_key_decision(k(KeyCode::Char('t'), KeyModifiers::NONE)),
+            Some(SudoChoice::Temporary)
+        );
+        assert_eq!(
+            sudo_key_decision(k(KeyCode::Char('T'), KeyModifiers::SHIFT)),
+            Some(SudoChoice::Temporary)
+        );
         for refuse in [
             k(KeyCode::Char('n'), KeyModifiers::NONE),
             k(KeyCode::Enter, KeyModifiers::NONE),
             k(KeyCode::Esc, KeyModifiers::NONE),
             k(KeyCode::Char('c'), KeyModifiers::CONTROL),
         ] {
-            assert_eq!(sudo_key_decision(refuse), Some(false), "{refuse:?}");
+            assert_eq!(sudo_key_decision(refuse), Some(SudoChoice::Refuse), "{refuse:?}");
         }
         for ignored in [
             k(KeyCode::Char('x'), KeyModifiers::NONE),
             k(KeyCode::Char('y'), KeyModifiers::CONTROL),
+            k(KeyCode::Char('t'), KeyModifiers::CONTROL),
             k(KeyCode::Up, KeyModifiers::NONE),
         ] {
             assert_eq!(sudo_key_decision(ignored), None, "{ignored:?}");
         }
+        let mut repeated = k(KeyCode::Char('t'), KeyModifiers::NONE);
+        repeated.kind = crossterm::event::KeyEventKind::Repeat;
+        assert_eq!(sudo_key_decision(repeated), None);
     }
 }
 
