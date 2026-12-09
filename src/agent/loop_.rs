@@ -33,20 +33,6 @@ pub trait Provider: Send + Sync {
         ctx: &Context,
         tx: mpsc::Sender<AgentEvent>,
     ) -> Result<Usage, String>;
-
-    /// [`Self::stream_turn`] plus the timeline `req` of the reply this turn
-    /// produced (`0` = the adapter does not write a worker timeline, or the
-    /// round did not complete). The loop hands that id to the tool batch so
-    /// tool spans name the request that asked for them, carried through the
-    /// call's return value instead of a process-global slot.
-    async fn stream_turn_round(
-        &self,
-        ctx: &Context,
-        tx: mpsc::Sender<AgentEvent>,
-    ) -> Result<(Usage, u32), String> {
-        let usage = self.stream_turn(ctx, tx).await?;
-        Ok((usage, 0))
-    }
 }
 use crate::tool::{ToolContext, ToolRegistry};
 use crate::util::{time, uuid};
@@ -63,6 +49,14 @@ pub(crate) fn timeline_turn() -> u32 {
     TIMELINE_TURN.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// The provider request (`req`) whose response carried the tool batch now
+/// executing (`0` = unknown). Set from [`worker_timeline::take_completed_request`]
+/// right after the round that produced the calls and cleared after the
+/// batch, so a tool span can name its request instead of a reader matching
+/// them up by time. Same one-turn-at-a-time reasoning as `TIMELINE_TURN`.
+///
+/// [`worker_timeline::take_completed_request`]: crate::agent::worker_timeline::take_completed_request
+static TIMELINE_BATCH_REQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 #[derive(Debug, Error)]
 pub enum AgentError {
@@ -1530,12 +1524,13 @@ impl Agent {
             // plus the spawned collector was the largest single block of
             // live-across-await state in this frame (see the note at
             // `ToolCallEnv` for why frame size matters here).
-            // The round returns the `req` of the request it produced
-            // the calls from, so tool spans name that request directly
-            // (no process-global slot, no clear-then-read race).
-            let (cancelled, stream_result, mut calls, done, assistant_text, round_req) =
+            // Clear before the round so only a request completed by THIS
+            // round can be named as the source of its tool calls.
+            let _ = crate::agent::worker_timeline::take_completed_request();
+            let (cancelled, stream_result, mut calls, done, assistant_text) =
                 Box::pin(stream_one_round(self.provider.as_ref(), &self.context, tx, cancel.as_ref()))
                     .await?;
+            let round_req = crate::agent::worker_timeline::take_completed_request();
 
             if let Err(error) = &stream_result {
                 // Provider error strings are already redacted for display;
@@ -1789,9 +1784,12 @@ impl Agent {
 
                     // Pass the cancel token so Esc can kill an in-flight
                     // bash command instead of waiting for it to finish.
+                    TIMELINE_BATCH_REQ.store(round_req.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
                     let is_errors = self
-                        .execute_tool_calls(calls, tx, cancel.clone(), round_req.unwrap_or(0))
+                        .execute_tool_calls(calls, tx, cancel.clone())
                         .await;
+                    TIMELINE_BATCH_REQ.store(0, std::sync::atomic::Ordering::Relaxed);
+                    let is_errors = is_errors?;
 
                     let all_error = !is_errors.is_empty()
                         && is_errors.iter().all(|e| *e);
@@ -1969,11 +1967,6 @@ impl Agent {
         calls: Vec<ToolCall>,
         tx: &mpsc::Sender<AgentEvent>,
         cancel: Option<tokio_util::sync::CancellationToken>,
-        /// Timeline `req` of the provider request whose response carried
-        /// these calls (`0` = unknown). Passed through the call instead of
-        /// read from a process-global slot: two rounds in one turn, or a
-        /// tool run from another task, must not share the attribution.
-        req: u32,
     ) -> Result<Vec<bool>, AgentError> {
         // Phase 1: Run tool executions per `tool_exec_mode`.
         // - Parallel (default): `tokio::join_all` — all calls concurrently.
@@ -2066,7 +2059,6 @@ impl Agent {
                             ToolCallOrigin::Model,
                             batch,
                         )
-                        .with_req(req)
                         .await;
                         // Recorded through a shared handle rather than
                         // only returned, because `join_all`'s output is
@@ -2317,7 +2309,7 @@ async fn stream_one_round(
     context: &Context,
     tx: &mpsc::Sender<AgentEvent>,
     cancel: Option<&tokio_util::sync::CancellationToken>,
-) -> Result<(bool, Result<Usage, String>, Vec<ToolCall>, Option<(FinishReason, Usage)>, String, u32), AgentError> {
+) -> Result<(bool, Result<Usage, String>, Vec<ToolCall>, Option<(FinishReason, Usage)>, String), AgentError> {
     // Set up a forward channel: provider pushes to `forward_tx`, we
     // both observe (to drive the loop) and forward to `tx`.
     let (forward_tx, mut forward_rx) = mpsc::channel::<AgentEvent>(64);
@@ -2371,25 +2363,15 @@ async fn stream_one_round(
     // `biased` gives priority to the cancel branch when both are ready
     // — otherwise tokio picks randomly and Esc can still get outraced
     // by a single-chunk fast reply.
-    //
-    // `round_req` is the timeline `req` of the reply this round produced:
-    // the adapters return it next to their usage, so the loop can pass it
-    // to `execute_tool_calls` without a process-global slot. A cancel at
-    // the select drops the stream future means no completed request, so
-    // it stays 0 (and no tool span is mis-attributed to a request that
-    // was interrupted).
-    let (cancelled, (stream_result, round_req)) = match cancel {
+    let (cancelled, stream_result) = match cancel {
         Some(ct) => {
             tokio::select! {
                 biased;
-                _ = ct.cancelled() => (true, Ok((Usage::default(), 0))),
-                r = provider.stream_turn_round(context, forward_tx) => (false, r),
+                _ = ct.cancelled() => (true, Ok(Usage::default())),
+                r = provider.stream_turn(context, forward_tx) => (false, r),
             }
         }
-        None => {
-            let r = provider.stream_turn_round(context, forward_tx).await;
-            (false, r)
-        }
+        None => (false, provider.stream_turn(context, forward_tx).await),
     };
 
     // Collect whatever the streaming parser managed to accumulate
@@ -2400,7 +2382,7 @@ async fn stream_one_round(
     let (calls, done, assistant_text) = collect_task
         .await
         .map_err(|e| AgentError::Provider(format!("collect task: {e}")))?;
-    Ok((cancelled, stream_result, calls, done, assistant_text, round_req))
+    Ok((cancelled, stream_result, calls, done, assistant_text))
 }
 
 /// [`run_hooks`] behind a `Box::pin`.
@@ -2645,7 +2627,7 @@ pub(crate) async fn run_one_tool(
         hooks,
         subscribers,
     ));
-    run_one_tool_in_batch(call, env, tx, origin, batch, 0).await
+    run_one_tool_in_batch(call, env, tx, origin, batch).await
 }
 
 /// [`run_one_tool`] with the `execute_tool_calls` batch number, so every tool
@@ -2663,9 +2645,6 @@ pub(crate) async fn run_one_tool_in_batch(
     tx: mpsc::Sender<AgentEvent>,
     origin: ToolCallOrigin,
     batch: u32,
-    /// Timeline `req` of the request that asked for this call (`0` =
-    /// unknown; a plugin call has no provider request).
-    req: u32,
 ) -> ToolCallOutcome {
     // Timeline: one `tool` span covering hooks, execution and persistence,
     // with the tool's fixed enum, its 1-based `call` ordinal in this
@@ -2679,8 +2658,11 @@ pub(crate) async fn run_one_tool_in_batch(
     // The request whose response asked for this call, when the loop knows
     // it (model-origin calls only; `try` stays unset: a tool belongs to the
     // logical request, not to one physical attempt).
-    if matches!(origin, ToolCallOrigin::Model) && req != 0 {
-        ids.req = Some(req);
+    if matches!(origin, ToolCallOrigin::Model) {
+        let req = TIMELINE_BATCH_REQ.load(std::sync::atomic::Ordering::Relaxed);
+        if req != 0 {
+            ids.req = Some(req);
+        }
     }
     let tool_span = tl::span_tool(tl::Phase::Tool, ids, tool);
     let command = tool_span.handle();

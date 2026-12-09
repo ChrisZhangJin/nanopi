@@ -266,44 +266,10 @@ where
 
 /// [`timeline_body`] with the progress sink injected (tests use a writer of
 /// their own instead of the process-global one).
-///
-/// Wraps [`timeline_body_with_outcome`] with "the source ended cleanly": the
-/// byte-counting pass-through has no view of the protocol, so it can only
-/// say `ok` for a clean EOF. Adapters that stop reading at a protocol
-/// terminal event (`message_stop`, `finish_reason` + `[DONE]`/grace) call
-/// [`timeline_body_with_outcome`] to end `ok` themselves.
 pub(crate) fn timeline_body_with<S, E, P>(
     stream: S,
     guard: crate::agent::worker_timeline::SpanGuard,
     progress: P,
-) -> impl Stream<Item = Result<Bytes, E>> + Unpin
-where
-    S: Stream<Item = Result<Bytes, E>> + Unpin,
-    P: Fn(&crate::agent::worker_timeline::SpanGuard, crate::agent::worker_timeline::Fields) -> bool + Send + 'static,
-{
-    // No closure captures the parse state, so a reader without a parser's
-    // say-so only ever reports a clean EOF. Adapters that can name a
-    // protocol terminal event override this via `timeline_body_with_outcome`.
-    timeline_body_with_outcome(stream, guard, progress, |_| Outcome::Ok)
-}
-
-/// [`timeline_body_with`] with the end outcome chosen by the caller.
-///
-/// The adapters' parsers know when a reply ended *on purpose*, so they pass
-/// a closure returning [`Outcome::Ok`] — but only once the protocol's
-/// terminal event arrived (`message_stop`, `finish_reason` + `[DONE]`/EOF,
-/// grace expiry). A stream that errors ends `error`; an idle deadline ends
-/// `timeout`; a dropped future ends `cancelled` (the guard's `Drop`).
-///
-/// Every successful byte is counted, so a normal completion carries its
-/// byte total. Ending at EOF alone is not enough: the archive showed 1047
-/// requests whose `request` span is `ok` while every `body` span said
-/// `cancelled`, because the parser stopped reading at `message_stop` /
-/// `[DONE]` and dropped the guard.
-pub(crate) fn timeline_body_with_outcome<S, E, P>(
-    stream: S,
-    guard: crate::agent::worker_timeline::SpanGuard,
-    apply: P,
 ) -> impl Stream<Item = Result<Bytes, E>> + Unpin
 where
     S: Stream<Item = Result<Bytes, E>> + Unpin,

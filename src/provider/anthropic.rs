@@ -634,13 +634,7 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
             // Headers arrived; the body gets an idle deadline between raw
             // chunks instead (heartbeats count): replies last minutes.
             let byte_stream =
-                // The parser ends the body span itself once the protocol
-                // says the reply is whole (`message_stop`, grace expiry):
-                // it knows the reply ended on purpose, the byte reader only
-                // knows it saw EOF. Ending at EOF alone left every
-                // well-formed reply `cancelled` — the guard was dropped
-                // when reading stopped at `message_stop`.
-                crate::provider::sse::timeline_body_with_outcome(
+                crate::provider::sse::timeline_body(
                     crate::provider::sse::with_idle_timeout(
                         futures_util::TryStreamExt::map_err(
                             crate::provider::sse::observed_bytes(resp.bytes_stream(), crate::diagnostics::Label::Anthropic, diagnostics_request.id()),
@@ -649,18 +643,6 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
                         self.idle_timeout,
                     ),
                     tl::span(Phase::Body, tl_attempt_ids),
-                    |bytes| {
-                        // End `ok` with the byte total once the reply is
-                        // whole; a cut-off stream stays `error` and an idle
-                        // timeout stays `timeout` (its reader ends it `error`
-                        // with the idle text, but see the adapter's own cut
-                        // check below for the span outcome).
-                        if reply_is_whole {
-                            Outcome::Ok
-                        } else {
-                            Outcome::Error
-                        }
-                    },
                 );
             let mut sse = SseStream::new(byte_stream);
 
