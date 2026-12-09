@@ -6,8 +6,8 @@
 //! [`FIGURES`] at random, the dispatching model is shown it and picks the
 //! name that suits each task from it, and an agent dispatched without a
 //! usable name gets a random unused one. The id stays the agent's
-//! identity everywhere (tools, reports, `/agents show a2`); the name is
-//! for people, and `/agents show <name>` finds it too.
+//! identity everywhere (tools, reports, `/agents a2`); the name is
+//! for people and helps filter the `/agents` picker.
 
 use std::sync::OnceLock;
 

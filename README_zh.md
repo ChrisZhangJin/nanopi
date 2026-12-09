@@ -529,8 +529,12 @@ agent 都在后台跑，所以编排者派完活就把这一轮还给你，而�
 `parallel`、`chain`——都会继续跑，结束后照常汇报。要停 agent 只有三种办法：
 `/agents stop <id|名字前缀>`（或 `/agents stop all`）、你要求时由编排者自己调用
 `stop_agent`、退出 nanopi。单独输入 `/agents` 会打开一个选择器，列出本次运行的所有
-agent（包括已结束的）；按 <kbd>Enter</kbd> 会把该 agent 的详情卡片（状态、耗时、模型、
-任务、最近活动、报告、路径）打印到滚动区，`/agents show <id|名字前缀>` 可直接查看某一个；
+agent（包括已结束的）；按 <kbd>Enter</kbd> 打开只读面板，`/agents <id>` 直接打开同一面板。
+面板默认显示该 agent 的**派发任务**（归档 `brief.md` 的 `## Task` 原文，front matter 里的
+模型、账号、路由字段一律不显示）和 `plan.json` 步骤，缺档或没有计划会直接说明；
+<kbd>Tab</kbd> 依次切换：任务 → 逐次响应（该 agent 自己的请求总耗时、等响应头、接收响应体、
+重试、进行中与未知，不用全局均值）→ 活动 → 时间线 → 时间线明细 → 回到任务；
+<kbd>PgUp</kbd>/<kbd>PgDn</kbd> 滚动面板，空输入时按 <kbd>Esc</kbd> 或输入 `/agents close` 关闭；
 `/agents list` 简洁列出本次运行的全部 agent，分为进行中（含排队）和已结束两组；
 已知代号下方附有中文人物简传。详见 [docs/agents.md](docs/agents.md)。
 

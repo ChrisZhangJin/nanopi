@@ -29,7 +29,7 @@ combined result.
 
 In the TUI the model dispatches and steers agents through the tool, and you
 watch and stop them with `/agents`: a picker over every agent of the run,
-`/agents show` for one agent's detail card, `/agents list`, `/agents stop` and
+`/agents <id>` for one agent's panel, `/agents list`, `/agents stop` and
 `/agents clean` (see "Inspecting agents" and "Esc and stopping agents"). While
 agents are running or queued the TUI also shows a read-only agents strip — see
 below.
@@ -185,85 +185,31 @@ The strip briefly keeps agents that just finished before dropping them.
 long as the session lasts (the registry keeps them). All of it is read-only and works while
 a turn is streaming.
 
-- **`/agents`** opens a picker, the same widget as `/resume`: `Up`/`Down` move,
-  typing filters (by name, id or state), `Enter` prints that agent's detail
-  card into scrollback and closes the picker, `Esc` closes the picker and does
-  nothing else (it never cancels the turn or touches an agent). One row per
-  agent — running and queued first (by id), then finished ones, most recently
-  finished first: state glyph, id, name (the agent's label, else its role, else
-  the start of its task), and on the right the state with its elapsed time, or
-  its total duration once finished. With no agents yet it prints
-  `no agents in this session` and opens nothing. The rows are a snapshot taken
-  when the picker opens; the card is read fresh when you choose.
-- **`/agents show <id|name-prefix>`** (or just `/agents <id>`) prints the card
-  without the picker. An id is `a3`; a name is a case-insensitive prefix of an
-  agent's label, role or task and must match exactly one agent of the run,
-  finished or not. An ambiguous name shows nothing and lists the candidate ids;
-  an unknown id or name is a one-line message.
+- **`/agents`** opens a picker over all agents, including finished ones.
+  `Up`/`Down` move, typing filters by name, id or state, and `Enter`
+  opens the selected agent's read-only panel. `Esc` closes the picker without
+  cancelling the turn or touching an agent. Active agents appear first, then
+  finished agents. With no agents it prints `no agents in this session`.
+- **`/agents <id>`** opens the same panel directly, for example `/agents a3`.
+  Unknown IDs produce a one-line message. The panel is read-only and starts on
+  the agent's **dispatch brief**: the task exactly as it was dispatched (the
+  `## Task` body of the archived `brief.md`; front matter — model, account,
+  routing fields — is never shown) plus the `plan.json` steps when the dispatch
+  carried a plan, with a plain line when the archive or the plan is missing.
+  `Tab` cycles **brief → model calls → activity → timeline → timeline · detail
+  → brief**: the first `Tab` opens this agent's own per-request response page
+  (one entry per provider request of *this* agent — total request time, wait
+  for response headers, receive response body, retries, in flight and unknown;
+  no global averages), then the live transcript and the post-run timeline.
+  `PgUp`/`PgDn` scroll whatever is shown, and `Esc` on an empty prompt or
+  `/agents close` closes it. Input still goes to the orchestrator.
 - **`/agents list`** lists all agents in this run under `── active ──`
   (running or queued) and `── finished ──`. Each appears once, with its ID,
   codename if present, state, elapsed time, and a short task label. Known
   historical codenames have a short Chinese biography on the following line.
-  Use `/agents show <id>` for recent activity, paths, and the report.
 
-The card, for an agent that failed:
-
-```
-✗ a3  doc translator
-  failed · took 1s · model gpt-4o · turns 1 · tokens 0
-  tools  read, grep
-task
-  Translate the docs directory into Japanese and ...
-amendments (1 so far)
-  #1 also keep the code blocks untranslated
-activity
-  … 3 earlier entries not shown
-  → read(docs/index.md)
-  ← ok  # Index
-  ◆ Translating the first file now
-  error  provider error: provider returned status 400: quota exceeded
-report
-  /project/.nanopi/agents/<run>/a3/report.md
-  │ # Report
-  │ ## Summary
-  │ error: provider error: ...
-paths
-  dir         /project/.nanopi/agents/<run>/a3
-  transcript  /project/.nanopi/agents/<run>/a3/transcript.jsonl
-```
-
-Fields the card cannot know are left out rather than shown as placeholders:
-`model` comes from the brief, else from the transcript's session header;
-`turns` and `tokens` exist only once the agent has written its report; the
-worktree and branch only for an isolated agent; `tools` (names only) from
-`tools.json`, else the brief. The task is cut at about 300 characters. The
-activity is the last 12 transcript entries (assistant text and your own
-messages by first line, tool calls as `name(argument)`, tool results as
-`ok`/`error` plus their first line); how many earlier ones there are is stated.
-The reason line (`error`, `stopped`, `limit reached`) is the first lines of the
-report's summary, for an agent that did not complete. The report shows its
-first 15 lines. The card is at most 60 lines, and the paths are never cut, so
-you can open the full files.
-
-For a worker routed by a profile, a `routing` block shows the policy
-(`High Quality`, `Fast`, `Auto` or `Fixed`) and eligible-candidate count, the
-route source and reason (`decision`, `auto`, `fast`, `high_quality`,
-`override`, `agent_file`, `default`, `fallback`), Fast completion latency when
-measured, and for Auto a `decision:` line from the brief's `route_decision`:
-`decision service chose`, `random: no decision service`,
-`skipped: pinned model`, `skipped: only one eligible candidate`, or
-`decision service <timed out | request failed | request rejected | invalid reply
-| abstained | routed to review | picked an ineligible model | key unavailable |
-too many candidates>; random fallback`. These are fixed labels; the decision
-reply, its errors and its key are never recorded.
-
-Nothing on the card is trusted: everything that came from a model or from a file
-an agent can write has its control characters (escape sequences included)
-stripped before it is laid out, and is cut by display width, so CJK text and
-narrow terminals are safe. Reads are bounded: the last 64 KiB of the
-transcript, the first 256 KiB of the brief and 16 KiB of the report, so a huge
-or half-written file costs the same as a small one, and an unreadable or
-non-UTF-8 one just leaves its fields out.
+The selected agent's transcript and report remain in its archive directory;
+profile routing decisions are recorded in its `brief.md`.
 
 ## Esc and stopping agents
 
@@ -296,7 +242,7 @@ Agents are stopped only by:
 (or a name that matches nothing, or several agents) is a one-line message, not
 an error: the TUI carries on. A stopped agent ends `stopped` with a partial
 report, which is delivered like any other. `/agents clean` still prunes the
-on-disk archive. `/agents` (the picker) and `/agents show` are how you look at
+on-disk archive. `/agents` (the picker) and `/agents <id>` are how you look at
 an agent before deciding to stop it.
 
 Non-interactive runs are unchanged: in `nanopi -p`, `Ctrl-C` stops every agent,

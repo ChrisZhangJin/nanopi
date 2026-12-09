@@ -938,6 +938,36 @@ impl AccountEditor {
         Ok(Self { home: home.into(), id: id.into(), original, draft, step: AccountEditStep::Endpoint })
     }
 
+    // TUI form navigation is independent of the sequential CLI wizard.
+    pub(crate) fn form_select(&mut self, field: usize) {
+        self.step = match field { 0 => AccountEditStep::Endpoint, 1 => AccountEditStep::Protocol,
+            2 => AccountEditStep::Vendor, _ => AccountEditStep::Source };
+    }
+    pub(crate) fn form_confirm(&mut self) -> Result<(), String> {
+        self.draft.apply(&self.original)?;
+        self.step = AccountEditStep::Confirm;
+        Ok(())
+    }
+    pub(crate) fn form_rows(&self) -> Vec<String> {
+        use crate::account::CredentialEdit;
+        let changed = |b| if b { "changed" } else { "unchanged" };
+        let protocol = match self.draft.api_kind.as_deref() { None => "auto", Some("openai") => "openai", Some("anthropic") => "anthropic", _ => "custom" };
+        let vendor = self.draft.vendor.as_deref().map_or("auto", |v| crate::vendor::named_vendor(v).map_or("custom", |a| a.id()));
+        let source = match &self.draft.credential {
+            CredentialEdit::Keep => crate::account_ui::credential_source(&self.original),
+            CredentialEdit::NewFile(_) => "file", CredentialEdit::Env(_) => "env", CredentialEdit::Keychain(_) => "keychain",
+        };
+        vec![
+            format!("Endpoint: {}  ({})", crate::account_ui::visible_origin(&self.draft.base_url), changed(self.draft.base_url != self.original.base_url)),
+            format!("Protocol: {}  ({})", protocol, changed(self.draft.api_kind != self.original.api_kind)),
+            format!("Vendor: {}  ({})", vendor, changed(self.draft.vendor != self.original.vendor)),
+            format!("Credentials: {}  ({})", source, changed(!matches!(self.draft.credential, CredentialEdit::Keep))),
+        ]
+    }
+    pub(crate) fn form_credential_pending(&self) -> bool {
+        matches!(self.step, AccountEditStep::Key | AccountEditStep::Env | AccountEditStep::Keychain)
+    }
+
     pub(crate) fn title(&self) -> String {
         format!("Edit account `{}` · no network probe", self.id)
     }

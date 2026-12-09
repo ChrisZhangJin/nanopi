@@ -557,7 +557,7 @@ prompts or response content. Workers share the file safely, and Fast reads
 fresh samples at dispatch. Delete the JSON file to reset the averages.
 
 The roster uses relative scores, not prices. Worker model, account, selection
-source and reason are visible in `/agents show <id>` and recorded in
+source and reason are recorded in
 `brief.md`, along with the policy, eligible count and, for Auto, the decision
 outcome (`route_decision`). The worker receives its selected credential through
 `OPENAI_API_KEY`, not command arguments; account `key_env` variables are
@@ -761,14 +761,16 @@ own `stop_agent` when you ask it to, or by quitting nanopi. Bare `/agents`
 opens a picker over every agent of the run, finished ones included
 (<kbd>↑</kbd>/<kbd>↓</kbd> to choose). <kbd>Enter</kbd> opens a **read-only live
 panel** on the right: the screen splits, the conversation and your prompt stay
-on the left, and the panel follows that agent's work as it happens — its
-replies, every tool call, the head of each tool result, its state and time.
-You cannot type to the agent; everything you type still goes to the
-orchestrator. <kbd>PgUp</kbd>/<kbd>PgDn</kbd> scroll the panel; <kbd>Esc</kbd>
-on an empty prompt (or `/agents close`) closes it, and anything printed
-meanwhile lands in your scrollback. Terminals narrower than 90 columns get
-the detail card instead. `/agents show <id|name-prefix>` prints an agent's
-detail card (state, time, model, task, recent activity, report, paths);
+on the left. It opens on that agent's **dispatch brief** — the task as it was
+written in the archived `brief.md` (never the front matter) and the plan steps,
+if the dispatch had a plan — and <kbd>Tab</kbd> moves on to that agent's
+per-request response page (its own request timings and retries, not any global
+average), then its replies, every tool call, the head of each tool result, and
+the post-run timeline. You cannot type to the agent; everything you type still
+goes to the orchestrator. <kbd>PgUp</kbd>/<kbd>PgDn</kbd> scroll the panel;
+<kbd>Esc</kbd> on an empty prompt (or `/agents close`) closes it, and anything
+printed meanwhile lands in your scrollback. `/agents <id>` opens the same panel
+directly;
 `/agents list` is a compact summary of all agents in the current run, grouped
 into active (running or queued) and finished. Known codenames include a short
 Chinese biography. See [docs/agents.md](docs/agents.md).

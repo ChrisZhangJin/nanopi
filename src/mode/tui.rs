@@ -280,7 +280,7 @@ fn slash_items() -> Vec<MenuItem<SlashCmd>> {
         MenuItem::new("/import", "Import a session from JSONL", SlashCmd::Import),
         MenuItem::new(
             "/agents",
-            "Agents: pick one to watch live (Enter) | show <id|name> | list | close | continue <id|name> [message] | stop <id|name|all> | clean [--older <days> | --keep <n>]",
+            "Agents: pick one to watch live (Enter) | <id> | list | close | continue <id|name> [message] | stop <id|name|all> | clean [--older <days> | --keep <n>]",
             SlashCmd::Agents,
         ),
         MenuItem::new("/compact", "Force context compaction", SlashCmd::Compact),
@@ -1321,7 +1321,7 @@ struct App {
     /// `/profile create <name>` in progress: while Some, Enter feeds the
     /// input line to the wizard and Esc / Ctrl-C cancel it.
     profile_wizard: Option<ProfileWizard>,
-    account_editor: Option<crate::wizard::AccountEditor>,
+    account_editor: Option<AccountForm>,
     /// `/backup …` in progress: owns the input line (masked while it
     /// asks for a password) until it finishes or Esc cancels it.
     backup_prompt: Option<crate::backup::cli::Prompt>,
@@ -1983,9 +1983,6 @@ enum KeyAction {
     ListAgents,
     /// Bare `/agents` — open the picker over every agent of this run.
     OpenAgentsPicker,
-    /// `/agents show <id|name-prefix>` (or the picker's Enter, with an id)
-    /// — print one agent's detail card into scrollback.
-    ShowAgent(String),
     /// `/agents continue <agent> [message]`.
     ContinueAgent { query: String, message: Option<String> },
     /// `/agents merge <agent>` / `/agents resolve <agent>` (M5).
@@ -2132,6 +2129,43 @@ fn interpret_key(app: &mut App, k: KeyEvent) -> KeyAction {
             ev => KeyAction::ProfileEditor(ev),
         };
     }
+    if let Some(form) = app.account_editor.as_mut() {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        if k.code == KeyCode::Esc || (ctrl && k.code == KeyCode::Char('c')) {
+            app.input.clear();
+            return KeyAction::ProfileWizardCancel;
+        }
+        if form.confirm {
+            if matches!(k.code, KeyCode::Char('y') | KeyCode::Char('Y')) {
+                return KeyAction::ProfileWizardInput("y".into());
+            }
+            if matches!(k.code, KeyCode::Char('n') | KeyCode::Char('N')) { form.confirm = false; }
+            return KeyAction::Nothing;
+        }
+        if ctrl && k.code == KeyCode::Char('s') && !form.editing {
+            match form.editor.form_confirm() { Ok(()) => { form.confirm = true; form.error = None; }, Err(e) => form.error = Some(e) }
+            return KeyAction::Nothing;
+        }
+        if form.editing {
+            if k.code == KeyCode::Enter && k.modifiers.is_empty() {
+                let text = app.input.as_string(); app.input.clear();
+                return KeyAction::ProfileWizardInput(text);
+            }
+            match k.code {
+                KeyCode::Char(_) if !k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => { app.input.handle_key(k); }
+                KeyCode::Backspace | KeyCode::Delete | KeyCode::Left | KeyCode::Right | KeyCode::Home | KeyCode::End if k.modifiers.is_empty() => { app.input.handle_key(k); }
+                _ => {}
+            }
+        } else {
+            match k.code {
+                KeyCode::Up | KeyCode::BackTab => form.focus = (form.focus + 3) % 4,
+                KeyCode::Down | KeyCode::Tab => form.focus = (form.focus + 1) % 4,
+                KeyCode::Enter => { form.editor.form_select(form.focus); form.editing = true; form.error = None; }
+                _ => {}
+            }
+        }
+        return KeyAction::Nothing;
+    }
     if app.profile_wizard.is_some() || app.account_editor.is_some() || app.backup_prompt.is_some() || app.profile_picker.is_some() {
         let ctrl_c = k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL);
         if (k.code == KeyCode::Esc && k.modifiers.is_empty()) || ctrl_c {
@@ -2247,7 +2281,7 @@ fn interpret_key(app: &mut App, k: KeyEvent) -> KeyAction {
     // Handled here, ahead of the "Esc during a streaming turn" rule below,
     // so that Esc closes the picker and nothing else: it must not reach
     // `CancelTurn`, and no key in here touches the registry. Enter hands
-    // the chosen id to `ShowAgent`, which only reads.
+    // the chosen id to `OpenAgentPanel`, which only reads.
     if app.agents_picker.is_some() {
         let m = app.agents_picker.as_mut().unwrap();
         match m.handle_key(k) {
@@ -2518,10 +2552,18 @@ fn interpret_key(app: &mut App, k: KeyEvent) -> KeyAction {
                         && app.palette.as_ref().is_some_and(|m| m.is_empty())
                     {
                         let text = app.input.as_string();
+                        let account_args = app.palette_arg_prefix.take()
+                            .filter(|prefix| prefix.starts_with("/account "))
+                            .and_then(|_| slash_line(&text).split_once(char::is_whitespace))
+                            .map(|(_, rest)| rest.trim().to_owned());
                         app.palette = None;
                         app.input.push_history(&text);
                         app.input.clear();
-                        return submit_or_chat(app, text);
+                        // No completion match doesn't make `/account` prose.
+                        return match account_args {
+                            Some(arg) => dispatch_slash(SlashCmd::Account, arg),
+                            None => submit_or_chat(app, text),
+                        };
                     }
                     return KeyAction::Nothing;
                 }
@@ -2833,9 +2875,70 @@ fn slash_line(input: &str) -> &str {
     input.lines().next().unwrap_or("").trim_start()
 }
 
+// Account subcommands that already name EXACTLY ONE required account id.
+const ACCOUNT_ID_SUBS: &[&str] = &["show", "edit", "remove", "delete", "rm", "test"];
+
+// The `/account` vocabulary exactly as the dispatcher accepts it.
+const ACCOUNT_SUBS: &[(&str, &str)] = &[
+    ("list", "Show all accounts"),
+    ("show", "Show one account"),
+    ("add", "Add an account (wizard asks for the id if omitted)"),
+    ("edit", "Edit an account"),
+    ("remove", "Remove an account (aliases: delete, rm)"),
+    ("test", "Probe an account's endpoint"),
+    ("import", "Import legacy profiles as accounts"),
+];
+
+/// Complete subcommands or existing local account IDs, never credentials.
+fn account_candidates(
+    command: &str,
+    rest: &str,
+    home: Option<&std::path::Path>,
+    active: &str,
+) -> (String, Vec<MenuItem<SlashCmd>>) {
+    let rest = rest.trim_start();
+    if let Some((sub, partial)) = rest.split_once(char::is_whitespace) {
+        let partial = partial.trim_start();
+        let prefix = format!("{command} {sub} ");
+        if !ACCOUNT_ID_SUBS.contains(&sub) || partial.contains(char::is_whitespace) {
+            return (prefix, Vec::new());
+        }
+        // Read the map keys only; skip all account fields, including inline
+        // credential values. Never resolve credentials or refresh discovery.
+        #[derive(serde::Deserialize)]
+        struct AccountIds {
+            #[serde(default)]
+            accounts: std::collections::BTreeMap<String, serde::de::IgnoredAny>,
+        }
+        let items = home
+            .and_then(|h| std::fs::read_to_string(h.join(crate::account::FILE_NAME)).ok())
+            .and_then(|body| toml::from_str::<AccountIds>(&body).ok())
+            .into_iter()
+            .flat_map(|ids| ids.accounts.into_keys())
+            .filter(|id| id.starts_with(partial) && crate::account::validate_id(id).is_ok())
+            .map(|id| {
+                let desc = if id == active { "active account" } else { "" };
+                MenuItem::new(id, desc, SlashCmd::Account)
+            })
+            .collect();
+        return (prefix, items);
+    }
+    let items = ACCOUNT_SUBS.iter()
+        .filter(|(name, _)| {
+            name.starts_with(rest)
+                || (*name == "remove" && ["delete", "rm"].iter().any(|alias| alias.starts_with(rest)))
+        })
+        .map(|&(name, desc)| MenuItem::new(name, desc, SlashCmd::Account))
+        .collect();
+    (format!("{command} "), items)
+}
+
 /// Complete the final token only, never flags or free-form/multiline arguments.
 fn argument_candidates(line: &str, home: Option<&std::path::Path>, active: &str) -> Option<(String, Vec<MenuItem<SlashCmd>>)> {
     let (command, rest) = line.split_once(char::is_whitespace)?;
+    if command == "/account" {
+        return Some(account_candidates(command, rest, home, active));
+    }
     let (cmd, subs): (_, &[(&str, &str)]) = match command {
         "/orchestrator" => (SlashCmd::Orchestrator, &[
             ("on", "Enable orchestrator mode"), ("off", "Disable orchestrator mode"),
@@ -2847,11 +2950,6 @@ fn argument_candidates(line: &str, home: Option<&std::path::Path>, active: &str)
             ("delete", "Delete a profile (asks for confirmation)"),
         ]),
         "/base" => (SlashCmd::Base, &[("migrate", "Move the global data directory (asks for confirmation)")]),
-        "/account" => (SlashCmd::Account, &[
-            ("list", "Show all accounts"), ("show", "Show one account"), ("add", "Add an account (wizard asks for the id if omitted)"),
-            ("edit", "Edit an account"), ("remove", "Remove an account (alias: delete, rm)"),
-            ("test", "Probe an account's endpoint"), ("import", "Import legacy profiles as accounts"),
-        ]),
         "/feedback" => (SlashCmd::Feedback, &[
             ("on", "Turn feedback recording on (background reviews + decision history)"),
             ("off", "Turn feedback recording off (existing data kept)"),
@@ -2929,7 +3027,14 @@ fn sync_palette(app: &mut App) {
     let first_token = first_line.strip_prefix('/').and_then(|r| r.split_whitespace().next());
     let command_shaped = first_token.map_or(true, looks_like_command_word);
     if let Some((prefix, items)) = (first_line.starts_with('/') && command_shaped && !full.contains('\n'))
-        .then(|| argument_candidates(first_line, crate::paths::nanopi_home().as_deref(), &crate::profile::current()))
+        .then(|| {
+            let active = if first_token == Some("account") {
+                app.account_id.clone()
+            } else {
+                crate::profile::current()
+            };
+            argument_candidates(first_line, crate::paths::nanopi_home().as_deref(), &active)
+        })
         .flatten()
     {
         app.palette = Some(MenuState::new(items));
@@ -2957,7 +3062,7 @@ fn sync_palette(app: &mut App) {
 
 /// `/agents` usage line, shown on any bad/missing argument (T-02-19:
 /// strict parse, anything unrecognized deletes and stops nothing).
-const AGENTS_USAGE: &str = "Usage: /agents | /agents show <id|name-prefix> | /agents <id> | \
+const AGENTS_USAGE: &str = "Usage: /agents | /agents <id> | \
 /agents list | /agents close | /agents stop <id|name-prefix|all> | /agents continue <id|name> [message] | \
 /agents merge <id|name> | /agents resolve <id|name> | /agents clean [--older <days> | --keep <n>]";
 
@@ -3041,8 +3146,8 @@ enum AgentsCmd {
     Pick,
     /// `/agents list`: the non-interactive text listing.
     List,
-    /// `/agents show <q>` or `/agents <id>`.
-    Show(String),
+    /// `/agents <id>`: open the panel.
+    Panel(String),
     Stop(AgentStopTarget),
     Clean(crate::archive::CleanMode),
     /// `/agents close`: close the live panel.
@@ -3058,7 +3163,7 @@ enum AgentsCmd {
 }
 
 /// Parse the argument string after `/agents` (D-10, ARC-05). Accepted:
-/// nothing (the picker); `list`; `show <id|name-prefix>` or a bare agent id
+/// nothing (the picker); `list`; a bare agent id
 /// (`a3`, which no subcommand can be mistaken for); `stop <id|name-prefix|all>`; `clean`,
 /// `clean --older <u64>` and `clean --keep <usize>`. Anything else
 /// (including a non-numeric or trailing-garbage value) is
@@ -3067,16 +3172,8 @@ fn parse_agents_args(arg: &str) -> Result<AgentsCmd, String> {
     let mut parts = arg.trim().split_whitespace();
     match parts.next() {
         None => Ok(AgentsCmd::Pick),
-        Some("show") => {
-            let query = parts.collect::<Vec<_>>().join(" ");
-            if query.is_empty() {
-                Err(AGENTS_USAGE.to_string())
-            } else {
-                Ok(AgentsCmd::Show(query))
-            }
-        }
         Some(id) if looks_like_agent_id(&id.to_lowercase()) => match parts.next() {
-            None => Ok(AgentsCmd::Show(id.to_string())),
+            None => Ok(AgentsCmd::Panel(id.to_lowercase())),
             Some(_) => Err(AGENTS_USAGE.to_string()),
         },
         Some("close") => match parts.next() {
@@ -3716,10 +3813,11 @@ fn merge_or_resolve_agent(query: &str, resolve: bool) -> (String, Color) {
     (format!("⇢ merging {id}'s worktree (verify first, if configured); the outcome follows"), Color::Cyan)
 }
 
-/// `/agents show <query>` (and the picker's Enter): resolve the query over
+/// Resolve a query over
 /// every agent of the run and render its card for `width` columns. `Err`
 /// is the one in-band line to print instead (unknown id, ambiguous name).
 /// Read-only.
+#[allow(dead_code)]
 fn show_agent(
     reg: Option<&crate::agent_registry::AgentRegistry>,
     query: &str,
@@ -3741,6 +3839,7 @@ fn show_agent(
 }
 
 /// How a card line is drawn.
+#[allow(dead_code)]
 fn card_line_style(kind: agent_detail::LineKind, state: crate::agent_registry::AgentState) -> Style {
     use agent_detail::LineKind::*;
     use crate::agent_registry::AgentState as S;
@@ -4040,7 +4139,7 @@ fn dispatch_slash(cmd: SlashCmd, arg: String) -> KeyAction {
             Ok(AgentsCmd::Stop(target)) => KeyAction::StopAgents(target),
             Ok(AgentsCmd::List) => KeyAction::ListAgents,
             Ok(AgentsCmd::Pick) => KeyAction::OpenAgentsPicker,
-            Ok(AgentsCmd::Show(q)) => KeyAction::ShowAgent(q),
+            Ok(AgentsCmd::Panel(id)) => KeyAction::OpenAgentPanel(id),
             Ok(AgentsCmd::Continue { query, message }) => KeyAction::ContinueAgent { query, message },
             Ok(AgentsCmd::Merge(q)) => KeyAction::MergeAgent(q),
             Ok(AgentsCmd::Resolve(q)) => KeyAction::ResolveAgent(q),
@@ -4938,6 +5037,9 @@ async fn run_app(
                     }
                     Some(Ok(Event::Paste(s))) if app.ask_user.is_some() => {
                         if let Some(a) = app.ask_user.as_mut() { a.view.paste(&s); }
+                    }
+                    Some(Ok(Event::Paste(s))) if app.account_editor.is_some() => {
+                        if app.account_editor.as_ref().is_some_and(|f| f.editing && !f.confirm) { app.input.insert_str(&s); }
                     }
                     Some(Ok(Event::Paste(s))) if app.profile_editor.is_some() => {
                         if let Some(e) = app.profile_editor.as_mut() { e.paste(&s); }
@@ -6068,34 +6170,6 @@ async fn handle_action(
         KeyAction::ResolveAgent(query) => {
             let (text, colour) = merge_or_resolve_agent(&query, true);
             insert_line(term, Line::from(Span::styled(text, Style::default().fg(colour))))?;
-        }
-        KeyAction::ShowAgent(query) => {
-            let width = term.size().map(|r| r.width).unwrap_or(80).max(1) as usize;
-            match show_agent(
-                crate::agent_registry::global().as_deref(),
-                &query,
-                width,
-                std::time::Instant::now(),
-            ) {
-                Ok((state, lines)) => {
-                    insert_line(term, Line::from(vec![Span::styled(
-                        "── agent ──",
-                        Style::default().fg(Color::DarkGray),
-                    )]))?;
-                    for l in lines {
-                        insert_line(term, Line::from(vec![Span::styled(
-                            l.text,
-                            card_line_style(l.kind, state),
-                        )]))?;
-                    }
-                }
-                Err(msg) => {
-                    insert_line(term, Line::from(vec![Span::styled(
-                        msg,
-                        Style::default().fg(Color::Yellow),
-                    )]))?;
-                }
-            }
         }
         KeyAction::StopAgents(target) => {
             let lines = match crate::agent_registry::global() {
@@ -9797,23 +9871,61 @@ async fn backup_import_event(term: &mut Term, app: &mut App, ev: crate::mode::ba
     }
 }
 
+struct AccountForm {
+    editor: crate::wizard::AccountEditor,
+    focus: usize,
+    editing: bool,
+    confirm: bool,
+    error: Option<String>,
+}
+
+impl AccountForm {
+    fn masked(&self) -> bool { true }
+    fn draw(&self, buf: &mut Buffer, area: Rect, input: &str) {
+        use ratatui::widgets::{Paragraph, Widget};
+        let hints = "↑/↓ or Tab: select  Enter: edit/apply  Ctrl+S: save  Esc: cancel";
+        let Some(body) = super::overlay::frame(buf, area, "Account edit", &self.editor.title(), hints) else { return; };
+        let mut rows: Vec<Line<'static>> = self.editor.form_rows().into_iter().enumerate().map(|(i, row)| {
+            Line::from(format!(" {} {}", if i == self.focus { ">" } else { " " }, row))
+        }).collect();
+        rows.push(Line::from(""));
+        if self.confirm {
+            rows.push(Line::from(" Save changes without testing? y: save  n: return"));
+        } else if self.editing {
+            rows.push(Line::from(format!(" {}", self.editor.prompt())));
+            rows.push(Line::from(if input.is_empty() { " > ".to_string() } else { " > ••••".to_string() }));
+        } else {
+            rows.push(Line::from(" Select a field to change; Ctrl+S reviews save."));
+        }
+        if let Some(error) = &self.error { rows.push(Line::from(format!(" account: {error}"))); }
+        Paragraph::new(rows).render(body, buf);
+    }
+}
+
 fn account_editor_input(term: &mut Term, app: &mut App, input: &str) -> Result<()> {
     use crate::wizard::{AccountEditReply, ACCOUNT_EDIT_SAVED};
-    let Some(editor) = app.account_editor.as_mut() else { return Ok(()); };
-    // Never echo editor answers to scrollback or to an agent transcript.
-    let message = match editor.answer(input) {
-        Ok(AccountEditReply::Ask) => return command_lines(term, [editor.prompt()]),
-        Err(e) => {
-            return command_lines(term, [format!("account: {e}"), editor.prompt()]);
+    let Some(form) = app.account_editor.as_mut() else { return Ok(()); };
+    let result = form.editor.answer(input);
+    match result {
+        Ok(AccountEditReply::Ask) => {
+            form.error = None;
+            if !form.editor.form_credential_pending() { form.editing = false; }
         }
-        Ok(AccountEditReply::Cancel) => "Account edit cancelled; nothing saved.",
-        Ok(AccountEditReply::Saved(false)) => "Account unchanged.",
-        Ok(AccountEditReply::Saved(true)) => ACCOUNT_EDIT_SAVED,
-    };
-    if message == ACCOUNT_EDIT_SAVED { app.model_probe = None; }
-    app.account_editor = None;
-    app.status_note = None;
-    command_lines(term, [message.into()])
+        Err(e) => { form.error = Some(e); if form.confirm { form.confirm = false; form.editing = false; } }
+        Ok(reply) => {
+            let message = match reply {
+                AccountEditReply::Cancel => "Account edit cancelled; nothing saved.",
+                AccountEditReply::Saved(false) => "Account unchanged.",
+                AccountEditReply::Saved(true) => ACCOUNT_EDIT_SAVED,
+                AccountEditReply::Ask => unreachable!(),
+            };
+            if message == ACCOUNT_EDIT_SAVED { app.model_probe = None; }
+            app.account_editor = None;
+            app.status_note = None;
+            command_lines(term, [message.into()])?;
+        }
+    }
+    Ok(())
 }
 
 fn account_status_lines(accounts: &[crate::account_ui::AccountStatus], width: usize) -> Vec<Line<'static>> {
@@ -9852,8 +9964,7 @@ async fn handle_account_command(term: &mut Term, app: &mut App, arg: &str) -> Re
     if let ["edit", id] = words.as_slice() {
         match wizard::AccountEditor::open(&home, id) {
             Ok(editor) => {
-                command_lines(term, [format!("{} · Esc cancels", editor.title()), editor.prompt()])?;
-                app.account_editor = Some(editor);
+                app.account_editor = Some(AccountForm { editor, focus: 0, editing: false, confirm: false, error: None });
             }
             Err(e) => command_lines(term, [format!("account: {e}")])?,
         }
@@ -11731,6 +11842,7 @@ fn wanted_dock_height(app: &App) -> u16 {
 /// full-width measurement did not count, so the height has to be re-derived
 /// at the width that will actually be drawn.
 fn wanted_dock_height_at(app: &App, width: u16, term_rows: u16) -> u16 {
+    if app.account_editor.is_some() { return super::overlay::wanted_height(term_rows, DOCK_HEIGHT); }
     if app.backup_import.is_some() {
         return crate::mode::backup_import::ImportView::wanted_height(term_rows, DOCK_HEIGHT);
     }
@@ -11873,23 +11985,6 @@ fn open_agent_panel(term: &mut Term, app: &mut App, id: &str) -> Result<()> {
     let Some(entry) = snapshot.iter().find(|e| e.id == id) else {
         return insert_line(term, Line::from(Span::styled(format!("no agent {id} in this session"), Style::default().fg(Color::Yellow))));
     };
-    let width = term.size().map(|r| r.width).unwrap_or(80);
-    if width < crate::mode::agent_panel::MIN_SPLIT_WIDTH {
-        insert_line(term, Line::from(Span::styled(
-            format!("terminal is narrower than {} columns: showing the card instead of the live panel", crate::mode::agent_panel::MIN_SPLIT_WIDTH),
-            Style::default().fg(Color::DarkGray),
-        )))?;
-        let w = width.max(1) as usize;
-        return match show_agent(Some(&reg), id, w, std::time::Instant::now()) {
-            Ok((state, lines)) => {
-                for l in lines {
-                    insert_line(term, Line::from(Span::styled(l.text, card_line_style(l.kind, state))))?;
-                }
-                Ok(())
-            }
-            Err(msg) => insert_line(term, Line::from(Span::styled(msg, Style::default().fg(Color::Yellow)))),
-        };
-    }
     if app.agent_panel.is_some() {
         close_agent_panel(term, app)?;
     }
@@ -12299,6 +12394,7 @@ fn input_block(position: Option<(usize, usize)>) -> Block<'static> {
 fn draw_dock(buf: &mut Buffer, area: Rect, app: &App) {
     // The backup import review takes over the whole dock (no input box:
     // it owns every key, and its own hint line replaces the footer).
+    if let Some(form) = &app.account_editor { form.draw(buf, area, &app.input.as_string()); return; }
     if let Some(b) = &app.backup_import {
         b.view.draw(buf, area);
         return;
@@ -12365,7 +12461,7 @@ fn draw_dock(buf: &mut Buffer, area: Rect, app: &App) {
     // instead of running off the right edge.
     let input_width = (area.width as usize).saturating_sub(2);
     let secret = app.profile_wizard.as_ref().is_some_and(|w| w.flow.asking_secret())
-        || app.account_editor.as_ref().is_some_and(crate::wizard::AccountEditor::masked)
+        || app.account_editor.as_ref().is_some_and(AccountForm::masked)
         || app.backup_prompt.as_ref().is_some_and(crate::backup::cli::Prompt::masked);
     let masked = [if app.input.is_empty() { String::new() } else { "••••".into() }];
     let (lines, cursor) = if secret { (masked.as_slice(), (0, masked[0].len())) }
@@ -14388,6 +14484,121 @@ mod tests {
         assert!(argument_candidates("/profile delete default", Some(h), "work").is_none());
     }
 
+    /// `/account` completion: subcommands complete from the vocabulary the
+    /// dispatcher accepts (list/show/add/edit/remove/test/import), and the
+    /// commands that need an account id complete LOCAL account ids by prefix.
+    /// The store is read through an isolated `NANOPI_HOME` (TempNanopiHome),
+    /// credentials are never resolved and no request is issued.
+    #[test]
+    fn account_argument_candidates_complete_supported_subcommands_and_local_ids() {
+        let home = crate::TempNanopiHome::new();
+        let h = home.path();
+        write_accounts(h, &[
+            ("deepseek", "https://deepseek.example.invalid/v1"),
+            ("ollama", "http://localhost:11434/v1"),
+            ("work-prod", "https://work.example.invalid/v1"),
+        ]);
+        // `/account ` — every supported subcommand, in order.
+        let (prefix, rows) = argument_candidates("/account ", Some(h), "deepseek").unwrap();
+        assert_eq!(prefix, "/account ");
+        assert_eq!(rows.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(),
+            ["list", "show", "add", "edit", "remove", "test", "import"]);
+        // Partial subcommand.
+        for (input, expected) in [
+            ("/account li", "list"), ("/account sho", "show"), ("/account ad", "add"),
+            ("/account ed", "edit"), ("/account rem", "remove"), ("/account tes", "test"),
+            ("/account imp", "import"),
+            // Alias row: `rm` shares the `remove` handler.
+            ("/account rm", "remove"), ("/account del", "remove"),
+        ] {
+            let (_, rows) = argument_candidates(input, Some(h), "deepseek").unwrap();
+            assert_eq!(rows.len(), 1, "{input}");
+            assert_eq!(rows[0].label, expected, "{input}");
+        }
+        // `/account edit ` — local ids by prefix, active marker on the match.
+        for sub in ["edit", "show", "remove", "rm", "delete", "test"] {
+            let input = format!("/account {sub} ");
+            let (prefix, rows) = argument_candidates(input.as_str(), Some(h), "deepseek").unwrap();
+            assert_eq!(prefix, input);
+            assert_eq!(rows.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(),
+                ["deepseek", "ollama", "work-prod"], "{sub}");
+        }
+        // Partial id, including extra whitespace accepted by the dispatcher.
+        let (prefix, rows) = argument_candidates("/account edit  wo", Some(h), "deepseek").unwrap();
+        assert_eq!(prefix, "/account edit ");
+        assert_eq!(rows.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(), ["work-prod"]);
+        let (_, rows) = argument_candidates("/account show ", Some(h), "ollama").unwrap();
+        assert_eq!(rows.iter().map(|r| r.description.as_str()).collect::<Vec<_>>(),
+            ["", "active account", ""]);
+        // A new account ID, flags, and extra words are not completion targets.
+        for input in ["/account nope", "/account edit zz", "/account add x",
+            "/account import --dry-run", "/account edit wo extra"] {
+            assert!(argument_candidates(input, Some(h), "deepseek").unwrap().1.is_empty(), "{input}");
+        }
+        for input in ["/account ed", "/account edit "] {
+            let (_, rows) = argument_candidates(input, None, "deepseek").unwrap();
+            assert_eq!(rows.len(), usize::from(input == "/account ed"));
+        }
+        // A malformed store produces no ID suggestions.
+        std::fs::write(h.join(crate::account::FILE_NAME), "[oops").unwrap();
+        assert!(argument_candidates("/account edit ", Some(h), "deepseek").unwrap().1.is_empty());
+    }
+
+    fn write_accounts(home: &std::path::Path, accounts: &[(&str, &str)]) {
+        let mut body = String::from("[accounts]\n");
+        for (id, base_url) in accounts {
+            // These fields aren't needed to suggest IDs. The path intentionally
+            // doesn't exist, and no inline value should make it into a row.
+            body.push_str(&format!("{id} = {{ base_url = '{base_url}', key_file = 'missing.key', key = 'fixture-secret' }}\n"));
+        }
+        std::fs::write(home.join(crate::account::FILE_NAME), body).unwrap();
+    }
+
+    /// Typing `/account ed` + Tab fills the subcommand, then `/account edit `
+    /// + Tab fills an account id, and Enter dispatches the edit wizard.
+    #[test]
+    fn palette_tab_fills_account_subcommand_and_id_then_enter_dispatches() {
+        let home = crate::TempNanopiHome::new();
+        write_accounts(home.path(), &[("deepseek", "https://deepseek.example.invalid/v1")]);
+        let mut app = mkapp();
+        let key = |key| KeyEvent::new(key, KeyModifiers::NONE);
+        seed_input(&mut app, "/account ed");
+        assert_eq!(app.palette.as_ref().unwrap().selected().unwrap().label, "edit");
+        assert!(matches!(interpret_key(&mut app, key(KeyCode::Tab)), KeyAction::Nothing));
+        assert_eq!(app.input.as_string(), "/account edit ");
+        assert_eq!(app.palette.as_ref().unwrap().visible().len(), 1);
+        assert_eq!(app.palette.as_ref().unwrap().selected().unwrap().label, "deepseek");
+        seed_input(&mut app, "dee");
+        assert!(matches!(interpret_key(&mut app, key(KeyCode::Tab)), KeyAction::Nothing));
+        assert_eq!(app.input.as_string(), "/account edit deepseek ");
+        assert!(matches!(interpret_key(&mut app, key(KeyCode::Enter)),
+            KeyAction::Account(arg) if arg == "edit deepseek"));
+        assert!(app.input.is_empty());
+    }
+
+    #[test]
+    fn account_empty_completion_preserves_existing_dispatch() {
+        let home = crate::TempNanopiHome::new();
+        write_accounts(home.path(), &[("deepseek", "https://api.example.invalid/v1")]);
+        let mut app = mkapp();
+        for arg in ["list", "show missing", "add new", "edit zz", "delete missing", "rm missing",
+            "test missing", "import --dry-run", "bogus"] {
+            let input = format!("/account {arg} ");
+            seed_input(&mut app, &input);
+            assert!(app.palette.as_ref().unwrap().is_empty(), "{input}");
+            assert!(matches!(interpret_key(&mut app, KeyEvent::from(KeyCode::Tab)), KeyAction::Nothing));
+            assert_eq!(app.input.as_string(), input);
+            assert!(matches!(interpret_key(&mut app, KeyEvent::from(KeyCode::Enter)),
+                KeyAction::Account(raw) if raw == arg), "{input}");
+            assert!(app.input.is_empty());
+        }
+        for input in ["/account", "/account "] {
+            seed_input(&mut app, input);
+            assert!(matches!(interpret_key(&mut app, KeyEvent::from(KeyCode::Enter)),
+                KeyAction::Account(raw) if raw.is_empty()));
+        }
+    }
+
     #[test]
     fn palette_tab_fills_subcommand_then_profile_and_enter_dispatches() {
         let home = crate::TempNanopiHome::new();
@@ -15403,57 +15614,30 @@ mod tests {
         assert!(item.description.contains("stop"), "{}", item.description);
     }
 
-    // ─────── /agents picker and /agents show ───────
+    // ─────── /agents picker and direct panel entry ───────
 
     #[test]
-    fn agents_show_and_id_alias_parse() {
-        assert_eq!(parse_agents_args("show a3"), Ok(AgentsCmd::Show("a3".into())));
-        // A name may have spaces in it, as for `stop`.
-        assert_eq!(parse_agents_args("show  code  rev "), Ok(AgentsCmd::Show("code rev".into())));
-        // `/agents a3` is the same as `/agents show a3`; ids cannot collide
-        // with a subcommand.
-        assert_eq!(parse_agents_args("a3"), Ok(AgentsCmd::Show("a3".into())));
-        assert_eq!(parse_agents_args(" A12 "), Ok(AgentsCmd::Show("A12".into())));
-        assert!(parse_agents_args("show").is_err());
-        assert!(parse_agents_args("a3 extra").is_err());
-        // Only an id gets the shorthand: a name needs `show`, and the
-        // subcommand words keep their meaning.
-        assert!(parse_agents_args("alpha").is_err());
-        assert!(parse_agents_args("a").is_err());
-        assert!(parse_agents_args("a1b").is_err());
+    fn agents_panel_id_parse_rejects_removed_show() {
+        assert_eq!(parse_agents_args("a3"), Ok(AgentsCmd::Panel("a3".into())));
+        assert_eq!(parse_agents_args(" A12 "), Ok(AgentsCmd::Panel("a12".into())));
+        for arg in ["show", "show a3", "show code rev", "a3 extra", "alpha", "a", "a1b"] {
+            assert!(parse_agents_args(arg).is_err(), "{arg}");
+        }
         assert_eq!(parse_agents_args("list"), Ok(AgentsCmd::List));
         assert_eq!(parse_agents_args(""), Ok(AgentsCmd::Pick));
     }
 
     #[test]
-    fn dispatch_agents_pick_show_and_list() {
-        assert!(matches!(
-            dispatch_slash(SlashCmd::Agents, String::new()),
-            KeyAction::OpenAgentsPicker
-        ));
-        assert!(matches!(
-            dispatch_slash(SlashCmd::Agents, "list".into()),
-            KeyAction::ListAgents
-        ));
-        assert!(matches!(
-            dispatch_slash(SlashCmd::Agents, "show alp".into()),
-            KeyAction::ShowAgent(q) if q == "alp"
-        ));
-        assert!(matches!(
-            dispatch_slash(SlashCmd::Agents, "a2".into()),
-            KeyAction::ShowAgent(q) if q == "a2"
-        ));
-        assert!(matches!(
-            dispatch_slash(SlashCmd::Agents, "show".into()),
-            KeyAction::AgentsUsage(_)
-        ));
-    }
-
-    #[test]
-    fn agents_usage_and_palette_mention_show() {
-        assert!(AGENTS_USAGE.contains("show <id|name-prefix>"), "{AGENTS_USAGE}");
+    fn dispatch_agents_pick_panel_and_list() {
+        assert!(matches!(dispatch_slash(SlashCmd::Agents, String::new()), KeyAction::OpenAgentsPicker));
+        assert!(matches!(dispatch_slash(SlashCmd::Agents, "list".into()), KeyAction::ListAgents));
+        assert!(matches!(dispatch_slash(SlashCmd::Agents, "A2".into()), KeyAction::OpenAgentPanel(q) if q == "a2"));
+        for arg in ["show", "show alp", "show a2"] {
+            assert!(matches!(dispatch_slash(SlashCmd::Agents, arg.into()), KeyAction::AgentsUsage(_)));
+        }
+        assert!(!AGENTS_USAGE.contains("show"));
         let item = slash_items().into_iter().find(|i| i.label == "/agents").unwrap();
-        assert!(item.description.contains("show"), "{}", item.description);
+        assert!(!item.description.contains("show"), "{}", item.description);
     }
 
     /// Typing `/agents` and pressing Enter reaches the picker action
@@ -15522,7 +15706,7 @@ mod tests {
         assert!(matches!(interpret_key(&mut app, key(KeyCode::Enter)), KeyAction::Nothing));
         assert!(app.agents_picker.is_some(), "no match must not close the picker");
         interpret_key(&mut app, key(KeyCode::Backspace));
-        // Enter on the match opens that agent's card.
+        // Enter on the match opens that agent's panel.
         match interpret_key(&mut app, key(KeyCode::Enter)) {
             KeyAction::OpenAgentPanel(id) => assert_eq!(id, "a1"),
             other => panic!("expected OpenAgentPanel, got {other:?}"),
@@ -15682,18 +15866,18 @@ mod tests {
         assert_eq!(before, after);
     }
 
-    /// `show` and the picker read the registry and a few small files; they
+    /// The panel and picker read the registry and a few small files; they
     /// do not depend on, or wait for, anything the turn holds.
     #[test]
-    fn show_and_picker_work_while_a_turn_is_streaming() {
+    fn panel_and_picker_work_while_a_turn_is_streaming() {
         use crate::agent_registry::AgentState::*;
         let (_d, reg, _view) = agents_fixture(&[("alpha", Running)]);
         let mut app = mkapp();
         app.status = Status::Streaming;
-        seed_input(&mut app, "/agents show a1");
+        seed_input(&mut app, "/agents a1");
         let got = interpret_key(&mut app, key(KeyCode::Enter));
         // While streaming, a slash command is still a command, not a steer.
-        assert!(matches!(got, KeyAction::ShowAgent(ref q) if q == "a1"), "{got:?}");
+        assert!(matches!(got, KeyAction::OpenAgentPanel(ref q) if q == "a1"), "{got:?}");
         assert!(show_agent(Some(&reg), "a1", 60, std::time::Instant::now()).is_ok());
 
         seed_input(&mut app, "/agents");
@@ -16684,13 +16868,39 @@ discovery_ttl_hours = 0
     }
 
     #[test]
+    fn account_form_navigation_validation_and_safe_display() {
+        let home = tempfile::tempdir().unwrap();
+        let file = home.path().join(crate::account::FILE_NAME);
+        let original = "[accounts.office]\nbase_url='https://office.example.invalid/private?token=secret'\nkey_env='OLD_SECRET_LOCATOR'\n";
+        std::fs::write(&file, original).unwrap();
+        let editor = crate::wizard::AccountEditor::open(home.path(), "office").unwrap();
+        let mut app = mkapp();
+        app.account_editor = Some(AccountForm { editor, focus: 0, editing: false, confirm: false, error: None });
+        let key = |c| KeyEvent::new(c, KeyModifiers::NONE);
+        interpret_key(&mut app, key(KeyCode::Down));
+        assert_eq!(app.account_editor.as_ref().unwrap().focus, 1);
+        interpret_key(&mut app, key(KeyCode::Enter));
+        let form = app.account_editor.as_mut().unwrap();
+        form.editor.answer("anthropic").unwrap();
+        form.editing = false;
+        form.editor.form_confirm().unwrap();
+        let area = Rect::new(0, 0, 100, 16);
+        let mut buf = Buffer::empty(area);
+        draw_dock(&mut buf, area, &app);
+        let text: String = (0..area.height).flat_map(|y| (0..area.width).map(move |x| (x,y))).map(|(x,y)| buf[(x,y)].symbol()).collect();
+        assert!(text.contains("anthropic") && text.contains("changed"));
+        assert!(!text.contains("private") && !text.contains("secret") && !text.contains("OLD_SECRET_LOCATOR"));
+        assert_eq!(std::fs::read_to_string(file).unwrap(), original);
+    }
+
+    #[test]
     fn account_editor_masks_input_and_owns_escape() {
         let home = tempfile::tempdir().unwrap();
         std::fs::write(home.path().join(crate::account::FILE_NAME), "[accounts.office]\nbase_url='https://office.example.invalid'\nkey_env='OFFICE_DUMMY'\n").unwrap();
         let mut editor = crate::wizard::AccountEditor::open(home.path(), "office").unwrap();
         for answer in ["", "", "", "file"] { editor.answer(answer).unwrap(); }
         let mut app = mkapp();
-        app.account_editor = Some(editor);
+        app.account_editor = Some(AccountForm { editor, focus: 3, editing: true, confirm: false, error: None });
         app.input.insert_str("/fake-editor-secret");
         sync_palette(&mut app);
         assert!(app.palette.is_none());

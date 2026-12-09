@@ -17,6 +17,10 @@
 //! - `plan.json` (the orchestrator's plan): the estimate, shown next to the
 //!   measured request count and always labelled an estimate.
 //!
+//! This is the panel's first `Tab` destination, and it is strictly this
+//! agent's own `req`/`try` records: no global or cross-agent average feeds
+//! any number here.
+//!
 //! A tool's `ok` means the tool returned without an error, nothing more: it
 //! says nothing about whether an edit was right or a goal was met.
 
@@ -319,6 +323,10 @@ pub fn render(
     let so_far = if calls.ended { "" } else { " so far" };
     out.push(l(Section, "model calls".into()));
     out.push(l(Body, format!("  {n} request(s){so_far} · {retries} retried tr(y/ies) · no model is asked to build this view")));
+    out.push(l(
+        Dim,
+        "  total = whole request incl. retries · headers / body / retry wait are per try · ? = not recorded (measured or not yet closed)".into(),
+    ));
     let estimate = plan.and_then(|p| p.estimated_calls).and_then(|e| e.range());
     match plan {
         Some(p) => {
@@ -381,7 +389,7 @@ pub fn render(
             (None, _) => "in flight / not closed".into(),
         };
         let kind = if matches!(r.outcome, Some(Outcome::Error | Outcome::Timeout)) { Error } else { Body };
-        out.push(l(kind, format!("#{} {at} · {} · {state}", i + 1, dur(r.ms))));
+        out.push(l(kind, format!("#{} {at} · total {} · {state}", i + 1, dur(r.ms))));
         for t in &r.tries {
             let mut parts = vec![format!("headers {}", dur(t.headers_ms))];
             if t.body_ms.is_some() || t.body_outcome.is_some() {
@@ -622,6 +630,31 @@ mod tests {
         assert!(t.contains("incomplete"), "{t}");
         assert!(t.contains("no result recorded"), "{t}");
         assert!(t.contains("never closed"), "{t}");
+    }
+
+    /// Nothing measured stays unknown and is rendered as `?`, never as a
+    /// zero: an open request, an open try, and a run whose journal has no
+    /// samples at all.
+    #[test]
+    fn missing_durations_render_as_unknown_not_zero() {
+        let mut j = J::new(pid(6));
+        j.span(1, Phase::Request, Ids { req: Some(1), ..Ids::default() }, 0, None, Outcome::Ok, Fields::default(), None);
+        j.span(2, Phase::Headers, rq(1, 0), 0, None, Outcome::Ok, Fields::default(), None);
+        let calls = collect(&j.lines);
+        let t = text(&render(&calls, &CommandLabels::default(), None));
+        assert!(t.contains("total ?"), "{t}");
+        assert!(t.contains("headers ?"), "{t}");
+        assert!(t.contains("in flight / not closed"), "{t}");
+        assert!(t.contains("total = whole request"), "the categories are named: {t}");
+        assert!(!t.contains("total 0"), "{t}");
+        assert!(!t.contains("headers 0ms") && !t.contains("body 0ms"), "{t}");
+        assert!(!t.contains("0 B"), "{t}");
+
+        // No journal at all: the samples are missing, said so, not zeroed.
+        let dir = tempfile::tempdir().unwrap();
+        let t = text(&lines(dir.path()));
+        assert!(t.contains("no provider requests recorded"), "{t}");
+        assert!(t.contains("ETA: unknown"), "{t}");
     }
 
     /// Secrets in tool arguments are redacted and control characters

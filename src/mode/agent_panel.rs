@@ -8,11 +8,13 @@
 //! scrollback line produced meanwhile is held back and written to the real
 //! scrollback when the panel closes, so nothing is lost.
 //!
-//! Nothing here touches the agent: the panel only reads its transcript
-//! file (bounded tail, re-read only when the file changes) and the
-//! registry's state.
+//! Nothing here touches the agent: the panel only reads its own agent's
+//! files (transcript tail, archived `brief.md` + `plan.json`, timeline
+//! journal — all bounded, re-read only when the file changes) and the
+//! registry's state. Nothing from another agent's archive is ever read,
+//! and no global average is used anywhere in this view.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Instant, SystemTime};
 
@@ -100,33 +102,41 @@ pub fn recent(n: usize) -> Vec<Recorded> {
 
 /// Which view the panel shows. The Timeline tab reads the agent directory, so
 /// it works while the agent runs and again after the archive is reopened
-/// (design §5, decision 11).
+/// (design §5, decision 11). The default is the dispatch brief, the one view
+/// that says what this agent was asked to do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
+    /// The archived `brief.md` dispatch task plus the `plan.json` steps —
+    /// the default view.
+    Brief,
+    /// One entry per provider request: tries, timing, linked tools, plan
+    /// estimate vs actual (`super::model_calls`).
+    ModelCalls,
     /// The transcript activity (the original panel).
     Activity,
     /// The post-run timeline: reconciled wall clock, tools, jobs, top spans.
     Timeline,
     /// The same, with the drill-down level expanded (groups → spans).
     TimelineDetail,
-    /// One entry per provider request: tries, timing, linked tools, plan
-    /// estimate vs actual (`super::model_calls`).
-    ModelCalls,
 }
 
 impl Tab {
-    /// `activity → timeline → timeline (detail) → model calls → activity`.
+    /// `brief → model calls → activity → timeline → timeline (detail) →
+    /// brief`: the first `Tab` press opens this agent's per-request
+    /// response page, then the original views in their old order.
     fn next(self) -> Self {
         match self {
+            Self::Brief => Self::ModelCalls,
+            Self::ModelCalls => Self::Activity,
             Self::Activity => Self::Timeline,
             Self::Timeline => Self::TimelineDetail,
-            Self::TimelineDetail => Self::ModelCalls,
-            Self::ModelCalls => Self::Activity,
+            Self::TimelineDetail => Self::Brief,
         }
     }
 
     fn label(self) -> &'static str {
         match self {
+            Self::Brief => "brief",
             Self::Activity => "activity",
             Self::Timeline => "timeline",
             Self::TimelineDetail => "timeline · detail",
@@ -142,22 +152,35 @@ impl Tab {
 /// How often the Timeline tab checks whether its source changed.
 const TIMELINE_CHECK: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// Cheap change stamp for the Timeline tab: `metadata` only (length, mtime
-/// and, for the journal, its identity), never a file read.
+/// Cheap change stamp for a tab: `metadata` only (length, mtime and, for
+/// the journal, its identity), never a file read. Each tab stamps only the
+/// files it reads, so a check costs two `metadata` calls (three on the
+/// model-calls tab, which also reads `plan.json`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct TimelineKey {
     journal: Option<(u64, Option<SystemTime>)>,
     transcript: Option<(u64, Option<SystemTime>)>,
+    /// The brief tab's own sources; `None` on every other tab.
+    brief: Option<(u64, Option<SystemTime>)>,
+    /// `plan.json`, read by the brief and model-calls tabs.
+    plan: Option<(u64, Option<SystemTime>)>,
     tab: Tab,
 }
 
 impl TimelineKey {
     fn of(dir: &std::path::Path, transcript: &std::path::Path, tab: Tab) -> Self {
         let stamp = |p: &std::path::Path| std::fs::metadata(p).ok().map(|m| (m.len(), m.modified().ok()));
-        Self {
-            journal: stamp(&dir.join(crate::agent::worker_timeline::FILE)),
-            transcript: stamp(transcript),
-            tab,
+        let journal = || stamp(&dir.join(crate::agent::worker_timeline::FILE));
+        match tab {
+            Tab::Brief => Self {
+                journal: None,
+                transcript: None,
+                brief: stamp(&dir.join("brief.md")),
+                plan: stamp(&dir.join(crate::agent::brief::PLAN_FILE)),
+                tab,
+            },
+            Tab::ModelCalls => Self { journal: journal(), transcript: stamp(transcript), brief: None, plan: stamp(&dir.join(crate::agent::brief::PLAN_FILE)), tab },
+            _ => Self { journal: journal(), transcript: stamp(transcript), brief: None, plan: None, tab },
         }
     }
 }
@@ -209,7 +232,7 @@ impl PanelView {
             transcript: entry.dir.join("transcript.jsonl"),
             seen: None,
             dir: entry.dir.clone(),
-            tab: Tab::Activity,
+            tab: Tab::Brief,
             timeline: TimelineLoad::default(),
             lines: Vec::new(),
             pages_up: std::cell::Cell::new(0),
@@ -251,11 +274,12 @@ impl PanelView {
         changed
     }
 
-    /// The Timeline tab on one UI tick (design §2.4 "UI tick: no file I/O",
-    /// finding 8). The tab is built from the agent directory (journal,
-    /// summary, transcript labels), which can mean reading up to 20 MiB, so:
+    /// A non-activity tab on one UI tick (design §2.4 "UI tick: no file
+    /// I/O", finding 8). The tab is built from the agent directory (brief,
+    /// plan, journal, summary, transcript labels), which can mean reading
+    /// up to 20 MiB, so:
     /// - a finished background build is collected (memory only);
-    /// - the journal/transcript stamp — two `metadata` calls, no read — is
+    /// - the change stamp — two or three `metadata` calls, no read — is
     ///   checked at most once per [`TIMELINE_CHECK`];
     /// - only a changed stamp (or tab) starts a rebuild, on the blocking
     ///   pool, whose lines replace the shown ones when it finishes.
@@ -293,6 +317,7 @@ impl PanelView {
         let build = move || {
             loads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             match tab {
+                Tab::Brief => brief_lines(&dir),
                 Tab::ModelCalls => super::model_calls::lines(&dir),
                 _ => super::agent_detail::timeline_lines(&dir, tab.detail(), TIMELINE_WIDTH),
             }
@@ -308,21 +333,27 @@ impl PanelView {
         changed
     }
 
-    /// Cycle the panel between the transcript activity and the timeline
-    /// (design §5, decision 11). Returns the tab now shown.
+    /// Cycle the panel: brief → model calls → activity → timeline →
+    /// timeline (detail) → brief (design §5, decision 11). The first press
+    /// opens this agent's per-request response page. Returns the tab now
+    /// shown.
     pub fn switch_tab(&mut self) -> Tab {
         self.tab = self.tab.next();
         // Both views are rebuilt from disk on the next `refresh`; a build for
         // the old tab is dropped when it lands.
         self.timeline.checked = None;
         self.timeline.built = None;
-        if self.tab != Tab::Activity {
-            let what = if self.tab == Tab::ModelCalls { "model calls" } else { "timeline" };
-            self.lines = vec![CardLine { kind: LineKind::Dim, text: format!("  loading {what}…") }];
-        }
         self.seen = None;
         self.pages_up.set(0);
         self.anchor.set(None);
+        if self.tab != Tab::Activity {
+            let what = match self.tab {
+                Tab::Brief => "brief",
+                Tab::ModelCalls => "model calls",
+                _ => "timeline",
+            };
+            self.lines = vec![CardLine { kind: LineKind::Dim, text: format!("  loading {what}…") }];
+        }
         self.refresh(None);
         self.tab
     }
@@ -354,6 +385,79 @@ impl PanelView {
     pub fn live(&self) -> bool {
         matches!(self.state, AgentState::Queued | AgentState::Running)
     }
+}
+
+// ── the dispatch brief tab ───────────────────────────────────────────
+
+/// Task lines rendered from the archived brief (rendering bound).
+const BRIEF_MAX_LINES: usize = 200;
+/// Characters kept per task/plan line before it is cut with an ellipsis.
+const BRIEF_LINE_CHARS: usize = 500;
+/// Leading spaces re-added after redaction (which collapses space runs).
+const BRIEF_INDENT: usize = 8;
+
+/// One line of brief or plan text: control characters stripped, secrets
+/// redacted (same helpers as every other view), indentation kept up to
+/// [`BRIEF_INDENT`] columns, length capped at [`BRIEF_LINE_CHARS`].
+fn brief_line(raw: &str) -> String {
+    let indent = raw.chars().take_while(|c| *c == ' ').count().min(BRIEF_INDENT);
+    let body = super::agents_strip::redact(&super::agents_strip::sanitize(raw));
+    let mut text = format!("{}{}", " ".repeat(indent), body);
+    if text.chars().count() > BRIEF_LINE_CHARS {
+        text = text.chars().take(BRIEF_LINE_CHARS).collect();
+        text.push('…');
+    }
+    text
+}
+
+/// The default tab for one agent directory: the archived `brief.md`'s
+/// dispatch task (the `## Task` body, never the front matter — routing
+/// fields, accounts and model stay on disk) plus the `plan.json` steps.
+/// Missing archive or missing plan each get their own line; the task is
+/// shown either way. File I/O — call off the UI tick.
+pub fn brief_lines(dir: &Path) -> Vec<CardLine> {
+    use LineKind::*;
+    let mut out = Vec::new();
+    let l = |kind, text: String| CardLine { kind, text };
+    out.push(l(Section, "dispatch brief".into()));
+
+    match super::agent_detail::read_head(&dir.join("brief.md"), super::agent_detail::BRIEF_CAP) {
+        None => out.push(l(Dim, "  no archived brief.md for this agent: the dispatch task cannot be shown".into())),
+        Some((content, cut)) => match super::agent_detail::task_text(&content) {
+            None => out.push(l(Dim, "  the archived brief.md holds no task text".into())),
+            Some(task) => {
+                out.push(l(Dim, "  task as dispatched (archived brief.md):".into()));
+                let all: Vec<&str> = task.lines().collect();
+                for raw in all.iter().take(BRIEF_MAX_LINES) {
+                    out.push(l(Body, format!("  {}", brief_line(raw))));
+                }
+                if all.len() > BRIEF_MAX_LINES {
+                    out.push(l(Dim, format!("  … {} more line(s) of the task not shown", all.len() - BRIEF_MAX_LINES)));
+                }
+                if cut {
+                    out.push(l(Dim, "  (brief.md was cut at the read cap; its tail is not shown)".into()));
+                }
+            }
+        },
+    }
+
+    match crate::agent::brief::load_plan(dir) {
+        Some(plan) => {
+            out.push(l(
+                Dim,
+                format!(
+                    "  plan: {} step(s) · estimated {} request(s) (orchestrator's estimate, not a measurement)",
+                    plan.steps.len(),
+                    crate::agent::brief::estimated_calls_label(plan.estimated_calls)
+                ),
+            ));
+            for (i, step) in plan.steps.iter().enumerate() {
+                out.push(l(Body, format!("  {}. {}", i + 1, brief_line(step))));
+            }
+        }
+        None => out.push(l(Dim, "  plan: none supplied with this dispatch (the task above is shown as written)".into())),
+    }
+    out
 }
 
 // ── rendering ────────────────────────────────────────────────────────
@@ -517,6 +621,37 @@ mod tests {
         }
     }
 
+    /// An archived brief written the way dispatch writes it: front matter
+    /// carrying routing, account and model, then the task body.
+    fn write_brief(dir: &std::path::Path, task: &str) {
+        let body = format!(
+            "---\nid: a1\nrole: reviewer\nmodel: office/claude-opus-5-5\ntools: read, bash\nstate: running\nstarted: 2026-12-09T17:44:28+08:00\nparent: 20261209-162324-9749ffd6\naccount: office\nroute_source: auto\nroute_reason: Auto: random pick among eligible workers\ndecision_id: 9749ffd6\nroute_policy: Auto\nroute_eligible: 7\n---\n\n# Brief\n\n## Task\n\n{task}\n\n## Role\n\nreviewer\n\n## Tools\n\n- read\n- bash\n\n## Model\n\n(office/claude-opus-5-5)\n\n<!-- nanopi:amendments -->\n"
+        );
+        std::fs::write(dir.join("brief.md"), body).unwrap();
+    }
+
+    /// Cycle tabs until `target` is shown (the panel now opens on `Brief`).
+    fn to_tab(v: &mut PanelView, target: Tab) {
+        for _ in 0..=5 {
+            if v.tab() == target {
+                return;
+            }
+            v.switch_tab();
+        }
+        panic!("tab {target:?} is not in the cycle");
+    }
+
+    fn draw_text(v: &PanelView, area: Rect) -> String {
+        let mut buf = Buffer::empty(area);
+        draw_panel(&mut buf, area, v, Instant::now());
+        text(&buf, area)
+    }
+
+    /// A `brief_lines` / `model_calls::lines` result as plain text.
+    fn card_text(lines: &[CardLine]) -> String {
+        lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n")
+    }
+
     fn text(buf: &Buffer, area: Rect) -> String {
         let mut s = String::new();
         for y in area.y..area.y + area.height {
@@ -528,7 +663,7 @@ mod tests {
         s
     }
 
-    /// Finding 8: the Timeline tab does no file I/O on the 120 ms UI tick.
+    /// Finding 8: the non-activity tabs do no file I/O on the 120 ms UI tick.
     /// Ticks inside the check interval touch nothing; a check with an
     /// unchanged stamp does not rebuild (no journal/transcript read); only a
     /// changed journal starts a rebuild.
@@ -543,10 +678,18 @@ mod tests {
         assert!(writer.flush());
 
         let mut v = PanelView::new(&entry(dir.path(), AgentState::Running), None);
-        v.switch_tab();
         let loads = v.timeline.loads.clone();
         let checks = v.timeline.stats.clone();
-        assert_eq!(loads.load(Relaxed), 1, "the tab is built once when opened");
+        assert_eq!(v.tab(), Tab::Brief, "the panel opens on the brief");
+        assert_eq!(loads.load(Relaxed), 1, "the brief is built once when opened");
+        v.switch_tab(); // → model calls
+        assert_eq!(loads.load(Relaxed), 2, "the per-request page is built once");
+        v.switch_tab(); // → activity
+        assert_eq!(v.tab(), Tab::Activity);
+        assert_eq!(loads.load(Relaxed), 2, "the transcript is read directly, not built");
+        v.switch_tab(); // → timeline
+        assert_eq!(v.tab(), Tab::Timeline);
+        assert_eq!(loads.load(Relaxed), 3, "the timeline is built once when opened");
         let checked = checks.load(Relaxed);
 
         // Many UI ticks inside one check interval: no metadata, no read.
@@ -555,20 +698,20 @@ mod tests {
             v.refresh_timeline(t0 + std::time::Duration::from_millis(120 * i));
         }
         assert_eq!(checks.load(Relaxed), checked, "no stamp check inside the interval");
-        assert_eq!(loads.load(Relaxed), 1, "no rebuild");
+        assert_eq!(loads.load(Relaxed), 3, "no rebuild");
 
         // A check after the interval with the journal unchanged: stamp only.
         v.refresh_timeline(t0 + TIMELINE_CHECK);
         assert_eq!(checks.load(Relaxed), checked + 1);
-        assert_eq!(loads.load(Relaxed), 1, "unchanged stamp: nothing is read");
+        assert_eq!(loads.load(Relaxed), 3, "unchanged stamp: nothing is read");
 
         // The journal grows: the next check rebuilds once.
         writer.end_run(dispatch, tl::Outcome::Ok);
         assert!(writer.flush());
         v.refresh_timeline(t0 + TIMELINE_CHECK * 2);
-        assert_eq!(loads.load(Relaxed), 2, "a changed journal rebuilds");
+        assert_eq!(loads.load(Relaxed), 4, "a changed journal rebuilds");
         v.refresh_timeline(t0 + TIMELINE_CHECK * 3);
-        assert_eq!(loads.load(Relaxed), 2);
+        assert_eq!(loads.load(Relaxed), 4);
     }
 
     /// Finding 8 inside a runtime: the rebuild runs on the blocking pool and
@@ -583,7 +726,8 @@ mod tests {
         writer.end_run(d, tl::Outcome::Ok);
         assert!(writer.flush());
         let mut v = PanelView::new(&entry(dir.path(), AgentState::Completed), None);
-        v.switch_tab();
+        to_tab(&mut v, Tab::Timeline);
+        assert_eq!(v.tab(), Tab::Timeline);
         assert!(v.timeline.pending.is_some(), "the build was handed to the blocking pool");
         // Ticks keep coming while the build runs; one of them collects it.
         // Generous budget: the blocking pool is shared with a loaded suite.
@@ -599,9 +743,11 @@ mod tests {
         assert!(v.lines.iter().any(|l| l.text.contains("where the time went")), "{:?}", v.lines.iter().map(|l| &l.text).collect::<Vec<_>>());
     }
 
-    /// Decision 11: the timeline is a tab of this panel, not a second view.
-    /// It reads the agent directory, so it works for a finished agent whose
-    /// archive was reopened, and switching back restores the transcript.
+    /// Decision 11: every view is a tab of this panel, not a second view.
+    /// It opens on the dispatch brief; the first `Tab` is this agent's
+    /// per-request page, then the original activity and timeline views, and
+    /// the cycle returns to the brief. Each tab reads the agent directory,
+    /// so it works for a finished agent whose archive was reopened.
     #[test]
     fn panel_switches_between_the_activity_and_timeline_tabs() {
         use crate::agent::worker_timeline as tl;
@@ -614,6 +760,12 @@ mod tests {
             })
             .collect();
         std::fs::write(dir.path().join("transcript.jsonl"), body).unwrap();
+        write_brief(dir.path(), "reconcile the timeline fixture");
+        std::fs::write(
+            dir.path().join("plan.json"),
+            r#"{"v":1,"steps":["write the fixture","check the tabs"]}"#,
+        )
+        .unwrap();
 
         // A finished dispatch, written the way the hooks write it.
         let writer = tl::TimelineWriter::for_dir(dir.path());
@@ -627,16 +779,27 @@ mod tests {
 
         let mut v = PanelView::new(&entry(dir.path(), AgentState::Completed), None);
         let area = Rect::new(0, 0, 100, 20);
-        assert_eq!(v.tab(), Tab::Activity);
-        let mut buf = Buffer::empty(area);
-        draw_panel(&mut buf, area, &v, Instant::now());
-        let activity = text(&buf, area);
+
+        // The default view: this agent's dispatch task and plan steps.
+        assert_eq!(v.tab(), Tab::Brief);
+        let brief = draw_text(&v, area);
+        assert!(brief.contains("reconcile the timeline fixture") && brief.contains("1. write the fixture"), "{brief}");
+        assert!(brief.contains("Tab: brief"), "{brief}");
+
+        // First Tab: this agent's own per-request response page.
+        assert_eq!(v.switch_tab(), Tab::ModelCalls);
+        let calls = draw_text(&v, area);
+        assert!(calls.contains("model calls") && calls.contains("no provider requests recorded"), "{calls}");
+        assert!(calls.contains("Tab: model calls"), "{calls}");
+        assert!(!calls.contains("reconcile the timeline fixture"), "the brief is not shown here: {calls}");
+
+        // ... then the original views, in their old order.
+        assert_eq!(v.switch_tab(), Tab::Activity);
+        let activity = draw_text(&v, area);
         assert!(activity.contains("step 2") && activity.contains("Tab: activity"), "{activity}");
 
         assert_eq!(v.switch_tab(), Tab::Timeline);
-        let mut buf = Buffer::empty(area);
-        draw_panel(&mut buf, area, &v, Instant::now());
-        let timeline = text(&buf, area);
+        let timeline = draw_text(&v, area);
         assert!(timeline.contains("where the time went"), "{timeline}");
         assert!(timeline.contains("reconciled"), "{timeline}");
         assert!(timeline.contains("tools"), "{timeline}");
@@ -645,24 +808,12 @@ mod tests {
 
         // The drill-down level lists the tool groups and the longest spans.
         assert_eq!(v.switch_tab(), Tab::TimelineDetail);
-        let mut buf = Buffer::empty(area);
-        draw_panel(&mut buf, area, &v, Instant::now());
-        let detail = text(&buf, area);
+        let detail = draw_text(&v, area);
         assert!(detail.contains("longest spans") && detail.contains("bash #1"), "{detail}");
 
-        // The model calls tab (no requests in this fixture).
-        assert_eq!(v.switch_tab(), Tab::ModelCalls);
-        let mut buf = Buffer::empty(area);
-        draw_panel(&mut buf, area, &v, Instant::now());
-        let calls = text(&buf, area);
-        assert!(calls.contains("model calls") && calls.contains("no provider requests recorded"), "{calls}");
-        assert!(calls.contains("Tab: model calls"), "{calls}");
-
-        // ... and the cycle returns to the transcript.
-        assert_eq!(v.switch_tab(), Tab::Activity);
-        let mut buf = Buffer::empty(area);
-        draw_panel(&mut buf, area, &v, Instant::now());
-        assert!(text(&buf, area).contains("step 2"));
+        // ... and the cycle returns to the brief.
+        assert_eq!(v.switch_tab(), Tab::Brief);
+        assert!(draw_text(&v, area).contains("reconcile the timeline fixture"));
     }
 
     #[test]
@@ -672,10 +823,15 @@ mod tests {
         std::fs::write(&t, "").unwrap();
         let mut v = PanelView::new(&entry(dir.path(), AgentState::Running), Some("migrate".into()));
         let area = Rect::new(0, 0, 50, 8);
-        let mut buf = Buffer::empty(area);
-        draw_panel(&mut buf, area, &v, Instant::now());
-        let s = text(&buf, area);
+        // The default view is the brief; this archive holds none, so it says
+        // so instead of inventing a task.
+        let s = draw_text(&v, area);
         assert!(s.contains("a1 migrate") && s.contains("running") && s.contains("read-only"), "{s}");
+        assert!(s.contains("no archived brief.md"), "{s}");
+        assert!(s.contains("Tab: brief"), "{s}");
+
+        to_tab(&mut v, Tab::Activity);
+        let s = draw_text(&v, area);
         assert!(s.contains("no activity yet"), "{s}");
 
         // The agent writes more; the next refresh shows the newest lines.
@@ -732,6 +888,7 @@ mod tests {
         let t = dir.path().join("transcript.jsonl");
         write_steps(&t, 30);
         let mut v = PanelView::new(&entry(dir.path(), AgentState::Running), None);
+        to_tab(&mut v, Tab::Activity);
         // 8 rows minus 2 borders = 6 visible: 30 rows give 4 pages above the tail.
         let area = Rect::new(0, 0, 50, 8);
         draw_panel(&mut Buffer::empty(area), area, &v, Instant::now());
@@ -751,6 +908,7 @@ mod tests {
         let t = dir.path().join("transcript.jsonl");
         write_steps(&t, 30);
         let mut v = PanelView::new(&entry(dir.path(), AgentState::Running), None);
+        to_tab(&mut v, Tab::Activity);
         let area = Rect::new(0, 0, 50, 8);
         draw_panel(&mut Buffer::empty(area), area, &v, Instant::now());
         v.scroll(1);
@@ -774,6 +932,140 @@ mod tests {
         let (l, r) = split(Rect::new(0, 0, 2000, 10));
         assert_eq!(l.width + r.width, 2000);
         assert_eq!(r.width, 900);
+    }
+
+    // ── the dispatch brief tab ─────────────────────────────────────────
+
+    /// The default view is the archived task text plus the plan steps, and
+    /// never the front matter: routing fields, account, model, role and
+    /// tools stay on disk.
+    #[test]
+    fn default_tab_shows_the_task_and_plan_but_no_routing_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        write_brief(dir.path(), "Fix the parser\nand add a regression test");
+        std::fs::write(
+            dir.path().join("plan.json"),
+            r#"{"v":1,"steps":["read the parser","fix it","run the tests"],"estimated_calls":{"min":5,"max":10}}"#,
+        )
+        .unwrap();
+
+        let v = PanelView::new(&entry(dir.path(), AgentState::Running), None);
+        assert_eq!(v.tab(), Tab::Brief, "the panel opens on the dispatch brief");
+        let s = draw_text(&v, Rect::new(0, 0, 90, 30));
+        assert!(s.contains("dispatch brief") && s.contains("task as dispatched"), "{s}");
+        assert!(s.contains("Fix the parser") && s.contains("and add a regression test"), "{s}");
+        assert!(s.contains("1. read the parser") && s.contains("3. run the tests"), "{s}");
+        assert!(s.contains("estimated 5–10 request(s)"), "{s}");
+        for internal in ["route_reason", "random pick", "decision_id", "9749ffd6", "route_policy", "office/claude", "reviewer", "read, bash"] {
+            assert!(!s.contains(internal), "{internal} leaked into the panel: {s}");
+        }
+    }
+
+    /// Two archives side by side: each panel reads only its own agent's
+    /// files, so no task or plan step of one appears in the other.
+    #[test]
+    fn two_agent_archives_never_mix_in_the_brief_tab() {
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        write_brief(a.path(), "alpha: migrate the CRM export");
+        write_brief(b.path(), "beta: rewrite the billing report");
+        std::fs::write(a.path().join("plan.json"), r#"{"v":1,"steps":["alpha step one"]}"#).unwrap();
+        std::fs::write(b.path().join("plan.json"), r#"{"v":1,"steps":["beta step one"]}"#).unwrap();
+
+        let mut va = PanelView::new(&entry(a.path(), AgentState::Running), None);
+        let vb = PanelView::new(&entry(b.path(), AgentState::Completed), None);
+        let area = Rect::new(0, 0, 90, 30);
+        let sa = draw_text(&va, area);
+        let sb = draw_text(&vb, area);
+        assert!(sa.contains("alpha: migrate the CRM export") && sa.contains("alpha step one"), "{sa}");
+        assert!(!sa.contains("beta"), "b's archive leaked into a: {sa}");
+        assert!(sb.contains("beta: rewrite the billing report") && sb.contains("beta step one"), "{sb}");
+        assert!(!sb.contains("alpha"), "a's archive leaked into b: {sb}");
+
+        // Rebuilding one view after the other changed still shows only its
+        // own archive's new content.
+        write_brief(a.path(), "alpha: migrate the CRM export, take two");
+        va.timeline.checked = None;
+        assert!(va.refresh(None));
+        let sa = draw_text(&va, area);
+        assert!(sa.contains("take two") && !sa.contains("beta"), "{sa}");
+    }
+
+    /// Old, missing or malformed inputs: the task is still shown, and what
+    /// is absent is said out loud rather than invented.
+    #[test]
+    fn a_missing_or_old_archive_still_reports_the_task() {
+        // No brief.md at all: a hint, and no plan either.
+        let d1 = tempfile::tempdir().unwrap();
+        let t1 = card_text(&brief_lines(d1.path()));
+        assert!(t1.contains("no archived brief.md"), "{t1}");
+        assert!(t1.contains("plan: none supplied"), "{t1}");
+
+        // An old or hand-written brief without front matter and without a
+        // `## Task` heading: its whole body is the task.
+        let d2 = tempfile::tempdir().unwrap();
+        std::fs::write(d2.path().join("brief.md"), "just do the thing\nsecond line\n").unwrap();
+        let t2 = card_text(&brief_lines(d2.path()));
+        assert!(t2.contains("just do the thing") && t2.contains("second line"), "{t2}");
+
+        // A malformed or foreign-shape plan.json is ignored; the task stays.
+        let d3 = tempfile::tempdir().unwrap();
+        write_brief(d3.path(), "keep showing this task");
+        std::fs::write(d3.path().join("plan.json"), "{not json").unwrap();
+        let t3 = card_text(&brief_lines(d3.path()));
+        assert!(t3.contains("keep showing this task") && t3.contains("plan: none supplied"), "{t3}");
+
+        // A valid plan beside a missing brief: steps still shown, task
+        // announced as unavailable.
+        let d4 = tempfile::tempdir().unwrap();
+        std::fs::write(d4.path().join("plan.json"), r#"{"v":1,"steps":["only a step"]}"#).unwrap();
+        let t4 = card_text(&brief_lines(d4.path()));
+        assert!(t4.contains("no archived brief.md") && t4.contains("1. only a step"), "{t4}");
+
+        // A front matter block that never closes has no usable body.
+        let d5 = tempfile::tempdir().unwrap();
+        std::fs::write(d5.path().join("brief.md"), "---\nid: a1\n").unwrap();
+        let t5 = card_text(&brief_lines(d5.path()));
+        assert!(t5.contains("holds no task text"), "{t5}");
+    }
+
+    /// Bounded read and render, control characters stripped, secrets
+    /// redacted — whatever the archive happens to contain.
+    #[test]
+    fn the_brief_tab_is_bounded_cleaned_and_redacted() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut task = String::from("first line \u{1b}[31mred\u{1b}[0m token sk-live-abcdefghijklmnopqrstuvwxyz0123\n");
+        for i in 0..500 {
+            task.push_str(&format!("filler line {i} with a longish body of text\n"));
+        }
+        write_brief(dir.path(), &task);
+
+        let lines = brief_lines(dir.path());
+        assert!(lines.len() <= BRIEF_MAX_LINES + 8, "{} rendered lines", lines.len());
+        let t = card_text(&lines);
+        assert!(t.contains("filler line 0"), "{t}");
+        assert!(t.contains("…"), "the tail of a long task is cut: {t}");
+        assert!(!t.contains('\u{1b}'), "escape sequences never reach the panel");
+        assert!(!t.contains("sk-live-abcdefghijklmnopqrstuvwxyz0123"), "secrets are redacted: {t}");
+        for l in &lines {
+            assert!(!l.text.chars().any(|c| c.is_control()), "control char in {:?}", l.text);
+        }
+    }
+
+    /// No journal at all: the per-request page says the samples are missing
+    /// and never fills a duration with `0`.
+    #[test]
+    fn the_per_request_page_reports_missing_samples_without_zeros() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("transcript.jsonl"), "").unwrap();
+        let mut v = PanelView::new(&entry(dir.path(), AgentState::Running), None);
+        assert_eq!(v.switch_tab(), Tab::ModelCalls, "the first Tab is the per-request page");
+        let s = draw_text(&v, Rect::new(0, 0, 100, 24));
+        assert!(s.contains("no provider requests recorded"), "{s}");
+        assert!(s.contains("ETA: unknown"), "{s}");
+        assert!(s.contains("total = whole request"), "{s}");
+        assert!(!s.contains("total 0"), "{s}");
+        assert!(!s.contains("headers 0ms") && !s.contains("body 0ms"), "{s}");
     }
 
     #[test]

@@ -3,7 +3,7 @@
 //! Where [`super::agents_strip`] shows the *live* agents at a glance and
 //! forgets a finished one on the next tick, this module covers every agent of
 //! the run, finished ones included (the registry keeps them for the run):
-//! the interactive `/agents` picker, `/agents show`, and `/agents list`.
+//! the interactive `/agents` picker, panel, and `/agents list`.
 //!
 //! Split in three layers so the interesting part is testable without a
 //! terminal, a registry or a disk:
@@ -52,7 +52,9 @@ const REASON_LINES: usize = 2;
 /// How much of `brief.md` is read for a card. The task and front matter are
 /// at the top and amendments at the bottom; a brief bigger than this loses
 /// its latest amendments, which the card says.
-const BRIEF_CAP: u64 = 256 * 1024;
+/// Bytes of `brief.md` the detail card and the panel's brief tab read
+/// (bounded: a runaway brief is cut, never loaded whole).
+pub(crate) const BRIEF_CAP: u64 = 256 * 1024;
 /// How much of `brief.md` is read to name a picker row (front matter plus
 /// the start of the task).
 const ROW_BRIEF_CAP: u64 = 16 * 1024;
@@ -190,7 +192,9 @@ fn first_line(s: &str, max: usize) -> String {
 
 /// Up to `cap` bytes from the start of `path`, lossily decoded, and whether
 /// the file was longer. `None` if it cannot be opened or read at all.
-fn read_head(path: &Path, cap: u64) -> Option<(String, bool)> {
+/// The first `cap` bytes of `path` as lossy UTF-8, plus whether the file
+/// was longer than that window. `None` when it cannot be opened/read.
+pub(crate) fn read_head(path: &Path, cap: u64) -> Option<(String, bool)> {
     use std::io::Read;
     let file = std::fs::File::open(path).ok()?;
     let mut bytes = Vec::new();
@@ -245,7 +249,8 @@ impl AgentRow {
 /// The task text of a brief: what follows `## Task`, up to the `## Role`
 /// section (or the amendments marker, or the end). A brief without that
 /// heading (hand-written, or from an older version) is its body.
-fn task_text(brief: &str) -> Option<String> {
+/// Front matter (routing fields, accounts, model) is never part of it.
+pub(crate) fn task_text(brief: &str) -> Option<String> {
     let after_fm = body_after_front_matter(brief);
     let task = match after_fm.find("## Task\n") {
         Some(i) => {
@@ -352,7 +357,7 @@ fn row_name_matches(row: &AgentRow, q: &str) -> bool {
         .any(|n| n.trim().to_lowercase().starts_with(q))
 }
 
-/// Resolve what `/agents show` was given to one agent id (pure). Unlike
+/// Resolve a query to one agent id (pure). Unlike
 /// `/agents stop` this ranges over every agent of the run, finished ones
 /// included: showing is harmless, so an id only has to exist. A name must
 /// pick exactly one; an ambiguous prefix shows nothing and lists the ids.
@@ -414,7 +419,7 @@ fn row_summary(row: &AgentRow) -> String {
 }
 
 /// Compact `/agents list` digest. Each registry row appears in exactly one
-/// section; the detailed report and transcript stay behind `/agents show`.
+/// section; the transcript is available in the agent panel.
 pub fn list_lines(rows: &[AgentRow], width: usize) -> Vec<ratatui::text::Line<'static>> {
     use ratatui::style::{Color, Modifier, Style};
     use ratatui::text::{Line, Span};
@@ -458,7 +463,7 @@ pub fn list_lines(rows: &[AgentRow], width: usize) -> Vec<ratatui::text::Line<'s
         }
     }
     out.push(Line::default());
-    out.push(Line::from(Span::styled("/agents show <id> for activity and report", gray)));
+    out.push(Line::from(Span::styled("/agents <id> to open the agent panel", gray)));
     out
 }
 
@@ -1306,7 +1311,7 @@ mod tests {
         assert_eq!(r.label.as_deref(), Some("hi[31mred"));
     }
 
-    /// The agent's name shows next to its id, and `/agents show` finds it.
+    /// The agent's name shows next to its id, and queries can find it.
     #[test]
     fn agents_are_known_by_their_name_too() {
         let brief = "---\nid: a2\nlabel: install the skill\nname: Curie\n---\n\n# Brief\n\n## Task\n\ndo it\n";
