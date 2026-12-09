@@ -201,8 +201,32 @@ a turn is streaming.
   (one entry per provider request of *this* agent — total request time, wait
   for response headers, receive response body, retries, in flight and unknown;
   no global averages), then the live transcript and the post-run timeline.
-  `PgUp`/`PgDn` scroll whatever is shown, and `Esc` on an empty prompt or
-  `/agents close` closes it. Input still goes to the orchestrator.
+
+  On that per-request page each request row shows its number, its time point
+  (`+12.4s` from the first request), the total request time and the result;
+  `try` rows are indented under it and tool rows deeper still and marked
+  `tool …`, so a model request and a bash call are told apart at a glance
+  (tool errors stay red). The HTTP status and the stream result are separate
+  facts — `HTTP 200 · body 2.5s`, and a body that did not finish says
+  `stream cancelled` / `stream error` / `stream timeout` — never a combined
+  `failed HTTP 200`. An old archive whose request ended `ok` while its body
+  span was recorded `cancelled` (a writer bug of those days) reads
+  `ended, not recorded (old journal)` and is not marked as an error. A
+  request with no linked tools says `text-only reply` only when its own
+  process recorded the tool→request links; when the journal is capped, holds
+  unlinked tool calls, or that process recorded no links, it says
+  `tool linkage unknown` instead. The ETA is unknown while the journal is
+  capped, and a worker the panel already knows is finished — even when the
+  journal never recorded a `run_end` — never reads as `in flight` or
+  `running`, but as `end not recorded`.
+
+  `PgUp`/`PgDn` scroll whatever is shown (on a Mac keyboard those are
+  <kbd>Fn</kbd>+<kbd>↑</kbd>/<kbd>↓</kbd>), `Shift+↑`/`Shift+↓` page and
+  `Home`/`End` jump to the top/bottom. The `Shift`/`Home`/`End` keys act only
+  while the panel is open **and the prompt is empty**, so input history
+  (plain `↑`/`↓`), the cursor in typed text and the account/wizard forms are
+  untouched. `Esc` on an empty prompt or `/agents close` closes the panel.
+  Input still goes to the orchestrator.
 - **`/agents list`** lists all agents in this run under `── active ──`
   (running or queued) and `── finished ──`. Each appears once, with its ID,
   codename if present, state, elapsed time, and a short task label. Known

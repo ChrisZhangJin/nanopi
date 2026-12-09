@@ -2029,8 +2029,13 @@ enum KeyAction {
     /// Esc on an empty idle prompt (or `/goal clear`) while a `/goal`
     /// alignment interview is still asking: nothing was started.
     CancelGoalPrep,
-    /// PgUp (+1) / PgDn (-1): scroll the panel by a page.
+    /// PgUp (+1) / PgDn (-1), or Shift+↑/↓ while the prompt is empty:
+    /// scroll the panel by a page.
     ScrollAgentPanel(i32),
+    /// Home with an empty prompt: jump the panel to the top.
+    ScrollAgentPanelTop,
+    /// End with an empty prompt: back to the panel's live bottom.
+    ScrollAgentPanelBottom,
     /// Tab (empty prompt): cycle the panel between activity and timeline.
     SwitchAgentPanelTab,
     /// `/memory …` (raw arguments).
@@ -2315,6 +2320,25 @@ fn interpret_key(app: &mut App, k: KeyEvent) -> KeyAction {
         match k.code {
             KeyCode::PageUp => return KeyAction::ScrollAgentPanel(1),
             KeyCode::PageDown => return KeyAction::ScrollAgentPanel(-1),
+            // Mac keyboards have no PageUp/PageDown keys: Fn+↑/↓ send
+            // them, and Shift+↑/↓ pages here as the portable equivalent.
+            // Home/End jump to the top/bottom. All three are claimed only
+            // with an empty prompt, so input history (plain ↑/↓), cursor
+            // movement in typed text and the account/wizard forms — which
+            // are handled further up and return before this block — stay
+            // untouched.
+            KeyCode::Up | KeyCode::Down
+                if k.modifiers.contains(KeyModifiers::SHIFT) && app.input.is_empty() =>
+            {
+                return KeyAction::ScrollAgentPanel(if k.code == KeyCode::Up { 1 } else { -1 });
+            }
+            KeyCode::Home | KeyCode::End if app.input.is_empty() => {
+                return if k.code == KeyCode::Home {
+                    KeyAction::ScrollAgentPanelTop
+                } else {
+                    KeyAction::ScrollAgentPanelBottom
+                };
+            }
             // Only with an empty prompt, so prompt completion is untouched.
             // Allowed while the orchestrator streams: switching a read-only
             // view cancels nothing (unlike Esc below, which stays the
@@ -5374,6 +5398,16 @@ async fn handle_action(
         KeyAction::ScrollAgentPanel(pages) => {
             if let Some(p) = app.agent_panel.as_mut() {
                 p.view.scroll(pages);
+            }
+        }
+        KeyAction::ScrollAgentPanelTop => {
+            if let Some(p) = app.agent_panel.as_mut() {
+                p.view.scroll_to_top();
+            }
+        }
+        KeyAction::ScrollAgentPanelBottom => {
+            if let Some(p) = app.agent_panel.as_mut() {
+                p.view.scroll_to_bottom();
             }
         }
         KeyAction::SwitchAgentPanelTab => {
@@ -15752,6 +15786,79 @@ mod tests {
         app.input.clear();
         assert!(matches!(interpret_key(&mut app, key(KeyCode::Esc)), KeyAction::CloseAgentPanel));
         assert!(matches!(parse_agents_args("close"), Ok(AgentsCmd::Close)));
+    }
+
+    /// The panel's paging keys with an empty prompt: Shift+↑/↓ page and
+    /// Home/End jump to the top/bottom (the Mac-friendly equivalents of
+    /// PgUp/PgDn, which keep working). With text in the prompt none of
+    /// them scroll — the keys belong to the input again — and plain ↑
+    /// still walks the input history.
+    #[test]
+    fn panel_paging_keys_and_the_input_box_do_not_collide() {
+        let mut app = mkapp();
+        app.agent_panel_id = Some("a1".into());
+        let shift = |c| KeyEvent::new(c, KeyModifiers::SHIFT);
+
+        // Empty prompt: the new keys page/jump the panel.
+        assert!(matches!(interpret_key(&mut app, key(KeyCode::PageUp)), KeyAction::ScrollAgentPanel(1)));
+        assert!(matches!(interpret_key(&mut app, key(KeyCode::PageDown)), KeyAction::ScrollAgentPanel(-1)));
+        assert!(matches!(interpret_key(&mut app, shift(KeyCode::Up)), KeyAction::ScrollAgentPanel(1)));
+        assert!(matches!(interpret_key(&mut app, shift(KeyCode::Down)), KeyAction::ScrollAgentPanel(-1)));
+        assert!(matches!(interpret_key(&mut app, key(KeyCode::Home)), KeyAction::ScrollAgentPanelTop));
+        assert!(matches!(interpret_key(&mut app, key(KeyCode::End)), KeyAction::ScrollAgentPanelBottom));
+
+        // With text in the prompt the new keys never scroll the panel
+        // (the history is still empty here, so ↑/↓ cannot move it either).
+        app.input.insert_str("half a thought");
+        for k in [shift(KeyCode::Up), shift(KeyCode::Down), key(KeyCode::Home), key(KeyCode::End)] {
+            let got = interpret_key(&mut app, k);
+            assert!(
+                !matches!(got, KeyAction::ScrollAgentPanel(_) | KeyAction::ScrollAgentPanelTop | KeyAction::ScrollAgentPanelBottom),
+                "a full prompt keeps its keys: {got:?}"
+            );
+        }
+        assert_eq!(app.input.as_string(), "half a thought", "Home/End only move the cursor");
+
+        // Plain ↑ with an empty prompt still recalls the history.
+        app.input.clear();
+        app.input.push_history("earlier ask");
+        assert!(matches!(interpret_key(&mut app, key(KeyCode::Up)), KeyAction::Nothing));
+        assert!(app.input.history_position().is_some(), "input history is untouched by the new keys");
+        assert_eq!(app.input.as_string(), "earlier ask");
+    }
+
+    /// The account form owns every key while it is open: the panel's
+    /// paging keys never reach it, even with an empty prompt, and the
+    /// form keeps handling ↑/↓ itself.
+    #[test]
+    fn panel_paging_keys_never_reach_the_account_form() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join(crate::account::FILE_NAME),
+            "[accounts.office]\nbase_url='https://office.example.invalid'\nkey_env='OFFICE_DUMMY'\n",
+        )
+        .unwrap();
+        let mut editor = crate::wizard::AccountEditor::open(home.path(), "office").unwrap();
+        for answer in ["", "", "", "file"] {
+            editor.answer(answer).unwrap();
+        }
+        let mut app = mkapp();
+        app.account_editor = Some(AccountForm { editor, focus: 1, editing: false, confirm: false, error: None });
+        app.agent_panel_id = Some("a1".into());
+        let shift = |c| KeyEvent::new(c, KeyModifiers::SHIFT);
+
+        // ↓ is the form's own "next field" key: it moves the focus and
+        // returns Nothing — never a panel scroll.
+        assert!(matches!(interpret_key(&mut app, shift(KeyCode::Down)), KeyAction::Nothing));
+        assert_eq!(app.account_editor.as_ref().unwrap().focus, 2, "the form handled ↓ itself");
+        for k in [shift(KeyCode::Up), key(KeyCode::Home), key(KeyCode::End), key(KeyCode::PageUp), key(KeyCode::PageDown)] {
+            let got = interpret_key(&mut app, k);
+            assert!(
+                !matches!(got, KeyAction::ScrollAgentPanel(_) | KeyAction::ScrollAgentPanelTop | KeyAction::ScrollAgentPanelBottom),
+                "the account form owns the keyboard: {got:?}"
+            );
+        }
+        assert!(app.account_editor.is_some(), "the form is still open");
     }
 
     #[test]

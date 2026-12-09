@@ -766,11 +766,19 @@ written in the archived `brief.md` (never the front matter) and the plan steps,
 if the dispatch had a plan — and <kbd>Tab</kbd> moves on to that agent's
 per-request response page (its own request timings and retries, not any global
 average), then its replies, every tool call, the head of each tool result, and
-the post-run timeline. You cannot type to the agent; everything you type still
-goes to the orchestrator. <kbd>PgUp</kbd>/<kbd>PgDn</kbd> scroll the panel;
-<kbd>Esc</kbd> on an empty prompt (or `/agents close`) closes it, and anything
-printed meanwhile lands in your scrollback. `/agents <id>` opens the same panel
-directly;
+the post-run timeline. On the per-request page the HTTP status and the stream
+result are separate facts (`HTTP 200 · body 2.5s`, never `failed HTTP 200`),
+request rows are numbered and tool rows marked `tool …`. You cannot type to
+the agent; everything you type still
+goes to the orchestrator. <kbd>PgUp</kbd>/<kbd>PgDn</kbd> scroll the panel —
+on a Mac keyboard those are <kbd>Fn</kbd>+<kbd>↑</kbd>/<kbd>↓</kbd> — and
+<kbd>Shift</kbd>+<kbd>↑</kbd>/<kbd>↓</kbd> page while
+<kbd>Home</kbd>/<kbd>End</kbd> jump to the top/bottom; the
+<kbd>Shift</kbd>/<kbd>Home</kbd>/<kbd>End</kbd> keys work only while the
+prompt is empty, so input history and the account forms are untouched.
+<kbd>Esc</kbd> on an empty prompt (or `/agents close`) closes it, and
+anything printed meanwhile lands in your scrollback. `/agents <id>` opens the
+same panel directly;
 `/agents list` is a compact summary of all agents in the current run, grouped
 into active (running or queued) and finished. Known codenames include a short
 Chinese biography. See [docs/agents.md](docs/agents.md).
