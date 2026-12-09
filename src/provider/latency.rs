@@ -27,7 +27,7 @@ const FILE: &str = "model-latency.json";
 /// and converts (÷1000) on load, so an existing `model-latency.json`
 /// keeps its history. The next `record` rewrites the file in the new
 /// format.
-#[derive(Default, serde::Serialize)]
+#[derive(Default, Clone, serde::Serialize)]
 pub(crate) struct Stats {
     complete_count: u64,
     complete_total_ms: u128,
@@ -104,8 +104,37 @@ impl Stats {
     }
 }
 
+/// A read view with case-variant keys merged: one model recorded as
+/// `Xing/Xing4.1-preview` (580 samples) and `Xing/xing4.1-preview` (1
+/// sample) is a single model. Every original key is kept — callers look
+/// labels up with whatever case the server returned (`mode::tui`'s
+/// `/model` picker) — but each key's value is the summed totals of its
+/// whole case-insensitive group, so either spelling resolves to the same
+/// merged stats. The file on disk keeps its original keys: only this
+/// snapshot merges, and [`record`] still writes the id it is given.
 pub(crate) fn snapshot(home: &Path) -> BTreeMap<String, Stats> {
-    read(home).unwrap_or_default()
+    merge_case_insensitive(read(home).unwrap_or_default())
+}
+
+fn merge_case_insensitive(stats: BTreeMap<String, Stats>) -> BTreeMap<String, Stats> {
+    let mut groups: BTreeMap<String, Stats> = BTreeMap::new();
+    for (key, value) in &stats {
+        add_into(groups.entry(key.to_lowercase()).or_default(), value);
+    }
+    stats
+        .into_iter()
+        .map(|(key, _)| {
+            let merged = groups[&key.to_lowercase()].clone();
+            (key, merged)
+        })
+        .collect()
+}
+
+fn add_into(dst: &mut Stats, src: &Stats) {
+    dst.complete_count = dst.complete_count.saturating_add(src.complete_count);
+    dst.complete_total_ms = dst.complete_total_ms.saturating_add(src.complete_total_ms);
+    dst.visible_count = dst.visible_count.saturating_add(src.visible_count);
+    dst.visible_total_ms = dst.visible_total_ms.saturating_add(src.visible_total_ms);
 }
 
 fn read(home: &Path) -> io::Result<BTreeMap<String, Stats>> {
@@ -333,6 +362,46 @@ mod tests {
         assert_eq!(alpha.complete_count, 12);
         assert_eq!(alpha.mean_complete_ms(), Some(13.));
         assert_eq!(alpha.mean_visible_ms(), Some(6.5));
+    }
+
+    /// Keys that differ only in case are one model. The snapshot keeps
+    /// every original key (the `/model` picker looks up whatever case the
+    /// server returned) and gives each of them the merged totals of the
+    /// whole case-insensitive group; an unrelated key is untouched.
+    #[test]
+    fn snapshot_merges_case_variant_keys_but_keeps_each_original_key() {
+        let home = tempfile::tempdir().unwrap();
+        fs::write(
+            home.path().join(FILE),
+            concat!(
+                r#"{"Xing/Xing4.1-preview":{"complete_count":580,"complete_total_ms":58000,"visible_count":500,"visible_total_ms":40000},"#,
+                r#""Xing/xing4.1-preview":{"complete_count":1,"complete_total_ms":100,"visible_count":1,"visible_total_ms":60},"#,
+                r#""alpha/model":{"complete_count":3,"complete_total_ms":300,"visible_count":2,"visible_total_ms":100}}"#,
+            ),
+        )
+        .unwrap();
+        let stats = snapshot(home.path());
+        // No key is dropped and none is added under a new spelling.
+        assert_eq!(stats.len(), 3, "{:?}", stats.keys().collect::<Vec<_>>());
+        for key in ["Xing/Xing4.1-preview", "Xing/xing4.1-preview"] {
+            let merged = &stats[key];
+            // (580 + 1) samples, (58000 + 100) ms.
+            assert_eq!(merged.complete_count(), 581, "{key}");
+            assert_eq!(merged.mean_complete_ms(), Some(100.), "{key}");
+            // (500 + 1) visible, (40000 + 60) ms.
+            assert_eq!(merged.visible_count, 501, "{key}");
+            assert_eq!(merged.mean_visible_ms(), Some(40_060.0 / 501.0), "{key}");
+        }
+        // No case-insensitive conflict: the value stays as stored.
+        let alpha = &stats["alpha/model"];
+        assert_eq!(alpha.complete_count(), 3);
+        assert_eq!(alpha.mean_complete_ms(), Some(100.));
+        assert_eq!(alpha.mean_visible_ms(), Some(50.));
+        // The file on disk keeps its original keys and totals; only the
+        // snapshot merges.
+        let text = fs::read_to_string(home.path().join(FILE)).unwrap();
+        assert!(text.contains("Xing/Xing4.1-preview") && text.contains("Xing/xing4.1-preview"), "{text}");
+        assert!(text.contains(r#""complete_count":580"#), "{text}");
     }
 
     /// An error names the account and model it came from, after the
