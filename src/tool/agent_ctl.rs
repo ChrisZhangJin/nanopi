@@ -469,6 +469,7 @@ mod tests {
                 role: None,
                 tools: vec![],
                 model: None,
+                plan: None,
             },
             &BriefMeta {
                 route: Default::default(),

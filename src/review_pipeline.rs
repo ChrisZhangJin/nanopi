@@ -340,6 +340,7 @@ block:\n{{\"checklist\":[{{\"requirement\":\"…\",\"status\":\"met|partial|unme
         role: Some("read-only task reviewer".into()),
         tools: REVIEW_TOOLS.iter().map(|s| s.to_string()).collect(),
         model: model.map(str::to_string),
+        plan: None,
     };
     let meta = crate::agent::brief::BriefMeta {
         id: id.into(),

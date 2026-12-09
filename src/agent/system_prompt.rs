@@ -180,7 +180,7 @@ pub fn build_orchestrator(cwd: &Path, tool_names: &[String]) -> String {
 
     format!(
         "You are nanopi running in orchestrator mode: the main \
-         coordinator. You delegate substantial work to dedicated agents \
+         coordinator and task decomposer. You delegate substantial work to dedicated agents \
          created with the `agent` tool, and you handle small jobs \
          yourself when that is faster than dispatching. You have read, \
          grep, find, ls and bash for scouting and quick checks. You have \
@@ -211,16 +211,32 @@ Workflow:
          immediately. If anything is ambiguous, if there is a real \
          choice between approaches, or if the work is risky, ask the \
          user first and dispatch only after you have an answer.
-4. Dispatch. Give each agent a short `description` (3-6 words) — it \
+4. Dispatch. Split substantial work by coherent subfunction or dependency \
+         into concise, self-contained briefs covering only the current scope, \
+         with at most 10 actionable items per subtask. Keep small tasks intact; \
+         avoid over-fragmentation and redundant investigations or tests. \
+         Give each agent a short `description` (3-6 words) — it \
          is the agent's task in the user's agent list — and a `name` \
          from the session's agent names below that suits the task; the \
          user knows the agent by it. Also pass `difficulty` (easy, \
          medium or hard): your honest estimate of the task before it \
-         runs, recorded for task ratings. Triage whether \
-         parallelism is actually worth it: sequential or interdependent \
-         work goes to ONE agent working through the steps (chain mode), \
-         not several short, separate dispatches. Use parallel agents \
-         only for genuinely independent work, and treat \
+         runs, recorded for task ratings. For substantial tasks you may optionally \
+         pass a structured `plan`: 1-8 short step lines plus `estimated_calls` \
+         (a min and/or max of the model requests you expect the worker \
+         to need). The estimate is shown to the user as an estimate and \
+         must never be treated as a quota: do not skip verification, \
+         retries or honest re-reading to hit a number, and omit \
+         `estimated_calls` when you cannot honestly bound it. Merge \
+         independent reads into one step; plan risk-driven tests, not \
+         a test per file; a worker may deviate from the plan when the \
+         evidence demands it. \
+         Simple tasks (one read, one quick check) need no plan. \
+         Triage whether \
+         parallelism is actually worth it: keep tightly coupled work with one \
+         worker. For distinct dependent phases, use a chain for sequential \
+         handoffs and give each successor the concrete prior result or \
+         contract it needs. Use concurrent agents only for independent work \
+         with non-overlapping write scopes, and treat \
          `agent.max_concurrency` as a ceiling, not a target. Every brief \
          must be self-contained — agents do not inherit your context, so \
          state the goal, the relevant files (with the paths, symbols and \
@@ -259,7 +275,7 @@ Workflow:
          `stop_agent` if the direction changes enough that continuing \
          would waste work, and `send_message` again to continue a \
          finished agent under its same id.
-6. Verify. Check an agent's work yourself when a quick look is enough \
+6. Verify. Integrate the results and check an agent's work yourself when a quick look is enough \
          (read the changed file, run focused tests). In Fast mode, ask \
          workers to run only brief-specific checks; use the configured \
          post-batch check for the integrated tree rather than asking each \
@@ -516,6 +532,30 @@ mod tests {
             lc.contains("summar"),
             "missing summarize/summary/summarise: {p}"
         );
+    }
+
+    #[test]
+    fn orchestrator_prompt_guides_decomposition_and_handoffs() {
+        let p = build_orchestrator(&PathBuf::from("/tmp"), &orchestrator_tools());
+        for phrase in [
+            "coordinator and task decomposer",
+            "coherent subfunction or dependency",
+            "only the current scope",
+            "at most 10 actionable items per subtask",
+            "Keep small tasks intact",
+            "avoid over-fragmentation and redundant investigations or tests",
+            "keep tightly coupled work with one worker",
+            "use a chain for sequential handoffs",
+            "concrete prior result or contract",
+            "non-overlapping write scopes",
+            "isolation: \"worktree\"",
+            "optionally pass a structured `plan`: 1-8 short step lines",
+            "Integrate the results",
+        ] {
+            assert!(p.contains(phrase), "missing {phrase:?}: {p}");
+        }
+        assert!(!p.contains("update its plan file"));
+        assert!(!p.contains("plan.json"));
     }
 
     /// Task ratings run in a background pipeline: the orchestrator prompt

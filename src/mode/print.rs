@@ -417,7 +417,14 @@ pub async fn run_print_mode(
                 } else {
                     format!("{b}\n\n{message}")
                 };
-                let steps = crate::agent::steps::task_steps(&b);
+                let mut steps = crate::agent::steps::task_steps(&b);
+                // The orchestrator's dispatch plan drives progress when the
+                // task lists no steps of its own.
+                if steps.is_empty() {
+                    if let Some(plan) = p.parent().and_then(crate::agent::brief::plan_progress_steps) {
+                        steps = plan;
+                    }
+                }
                 brief_content = Some(b);
                 match p.parent() {
                     Some(dir) => {

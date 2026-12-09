@@ -109,15 +109,19 @@ pub enum Tab {
     Timeline,
     /// The same, with the drill-down level expanded (groups → spans).
     TimelineDetail,
+    /// One entry per provider request: tries, timing, linked tools, plan
+    /// estimate vs actual (`super::model_calls`).
+    ModelCalls,
 }
 
 impl Tab {
-    /// `activity → timeline → timeline (detail) → activity`.
+    /// `activity → timeline → timeline (detail) → model calls → activity`.
     fn next(self) -> Self {
         match self {
             Self::Activity => Self::Timeline,
             Self::Timeline => Self::TimelineDetail,
-            Self::TimelineDetail => Self::Activity,
+            Self::TimelineDetail => Self::ModelCalls,
+            Self::ModelCalls => Self::Activity,
         }
     }
 
@@ -126,6 +130,7 @@ impl Tab {
             Self::Activity => "activity",
             Self::Timeline => "timeline",
             Self::TimelineDetail => "timeline · detail",
+            Self::ModelCalls => "model calls",
         }
     }
 
@@ -283,11 +288,14 @@ impl PanelView {
             return changed;
         }
         let dir = self.dir.clone();
-        let detail = self.tab.detail();
+        let tab = self.tab;
         let loads = t.loads.clone();
         let build = move || {
             loads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            super::agent_detail::timeline_lines(&dir, detail, TIMELINE_WIDTH)
+            match tab {
+                Tab::ModelCalls => super::model_calls::lines(&dir),
+                _ => super::agent_detail::timeline_lines(&dir, tab.detail(), TIMELINE_WIDTH),
+            }
         };
         match tokio::runtime::Handle::try_current() {
             Ok(handle) => t.pending = Some((key, handle.spawn_blocking(build))),
@@ -309,7 +317,8 @@ impl PanelView {
         self.timeline.checked = None;
         self.timeline.built = None;
         if self.tab != Tab::Activity {
-            self.lines = vec![CardLine { kind: LineKind::Dim, text: "  loading timeline…".into() }];
+            let what = if self.tab == Tab::ModelCalls { "model calls" } else { "timeline" };
+            self.lines = vec![CardLine { kind: LineKind::Dim, text: format!("  loading {what}…") }];
         }
         self.seen = None;
         self.pages_up.set(0);
@@ -640,6 +649,14 @@ mod tests {
         draw_panel(&mut buf, area, &v, Instant::now());
         let detail = text(&buf, area);
         assert!(detail.contains("longest spans") && detail.contains("bash #1"), "{detail}");
+
+        // The model calls tab (no requests in this fixture).
+        assert_eq!(v.switch_tab(), Tab::ModelCalls);
+        let mut buf = Buffer::empty(area);
+        draw_panel(&mut buf, area, &v, Instant::now());
+        let calls = text(&buf, area);
+        assert!(calls.contains("model calls") && calls.contains("no provider requests recorded"), "{calls}");
+        assert!(calls.contains("Tab: model calls"), "{calls}");
 
         // ... and the cycle returns to the transcript.
         assert_eq!(v.switch_tab(), Tab::Activity);

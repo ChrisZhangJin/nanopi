@@ -994,6 +994,7 @@ impl OpenAiProvider {
         if tl_request.try_ > 0 {
             tl::recovered(tl_request.req, tl_request.try_);
         }
+        tl::request_completed(tl_request.req);
         tl_request_span.ok();
         Ok(final_usage)
     }

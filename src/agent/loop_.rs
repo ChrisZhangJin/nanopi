@@ -49,6 +49,15 @@ pub(crate) fn timeline_turn() -> u32 {
     TIMELINE_TURN.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// The provider request (`req`) whose response carried the tool batch now
+/// executing (`0` = unknown). Set from [`worker_timeline::take_completed_request`]
+/// right after the round that produced the calls and cleared after the
+/// batch, so a tool span can name its request instead of a reader matching
+/// them up by time. Same one-turn-at-a-time reasoning as `TIMELINE_TURN`.
+///
+/// [`worker_timeline::take_completed_request`]: crate::agent::worker_timeline::take_completed_request
+static TIMELINE_BATCH_REQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 #[derive(Debug, Error)]
 pub enum AgentError {
     #[error("provider error: {0}")]
@@ -1515,9 +1524,13 @@ impl Agent {
             // plus the spawned collector was the largest single block of
             // live-across-await state in this frame (see the note at
             // `ToolCallEnv` for why frame size matters here).
+            // Clear before the round so only a request completed by THIS
+            // round can be named as the source of its tool calls.
+            let _ = crate::agent::worker_timeline::take_completed_request();
             let (cancelled, stream_result, mut calls, done, assistant_text) =
                 Box::pin(stream_one_round(self.provider.as_ref(), &self.context, tx, cancel.as_ref()))
                     .await?;
+            let round_req = crate::agent::worker_timeline::take_completed_request();
 
             if let Err(error) = &stream_result {
                 // Provider error strings are already redacted for display;
@@ -1771,9 +1784,12 @@ impl Agent {
 
                     // Pass the cancel token so Esc can kill an in-flight
                     // bash command instead of waiting for it to finish.
+                    TIMELINE_BATCH_REQ.store(round_req.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
                     let is_errors = self
                         .execute_tool_calls(calls, tx, cancel.clone())
-                        .await?;
+                        .await;
+                    TIMELINE_BATCH_REQ.store(0, std::sync::atomic::Ordering::Relaxed);
+                    let is_errors = is_errors?;
 
                     let all_error = !is_errors.is_empty()
                         && is_errors.iter().all(|e| *e);
@@ -2636,9 +2652,18 @@ pub(crate) async fn run_one_tool_in_batch(
     // reader reports output growth through `scope_command` while it runs.
     use crate::agent::worker_timeline as tl;
     let tool = tl::ToolKind::from_tool_name(&call.name);
-    let ids = tl::Ids::new()
+    let mut ids = tl::Ids::new()
         .with_turn(timeline_turn())
         .with_tool_call(tl::next_call(), batch);
+    // The request whose response asked for this call, when the loop knows
+    // it (model-origin calls only; `try` stays unset: a tool belongs to the
+    // logical request, not to one physical attempt).
+    if matches!(origin, ToolCallOrigin::Model) {
+        let req = TIMELINE_BATCH_REQ.load(std::sync::atomic::Ordering::Relaxed);
+        if req != 0 {
+            ids.req = Some(req);
+        }
+    }
     let tool_span = tl::span_tool(tl::Phase::Tool, ids, tool);
     let command = tool_span.handle();
 

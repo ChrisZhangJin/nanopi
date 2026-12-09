@@ -294,6 +294,10 @@ struct AgentItem {
     /// (`easy`|`medium`|`hard`), recorded as `difficulty:` in the brief
     /// front matter for task feedback (`crate::feedback`).
     difficulty: Option<String>,
+    /// Optional short execution plan (steps + estimated model calls),
+    /// carried into the brief's `## Plan` section and `plan.json`. Simple
+    /// tasks omit it.
+    plan: Option<crate::agent::brief::DispatchPlan>,
 }
 
 /// Decide which mode the arguments select, enforcing exactly-one-of
@@ -359,6 +363,7 @@ fn parse_item(it: &Value, prefix: &str) -> Result<AgentItem, String> {
             return Err(format!("`{}` must be \"easy\", \"medium\" or \"hard\"", errkey(prefix, "difficulty")));
         }
     }
+    let plan = crate::agent::brief::plan_from_value(it.get("plan"), prefix)?;
     if let Some(v) = &isolation {
         if v != "worktree" {
             return Err(format!(
@@ -423,6 +428,7 @@ fn parse_item(it: &Value, prefix: &str) -> Result<AgentItem, String> {
         isolation,
         scope,
         difficulty: difficulty.map(|d| d.trim().to_ascii_lowercase()),
+        plan,
     })
 }
 
@@ -604,6 +610,28 @@ impl Tool for AgentTool {
         // removed below whenever a profile routes workers, and an explicit
         // `model` is then refused, so the LLM never chooses worker models.
         let model = json!({"type":"string", "description":"optional: model id; must be served by the active provider; defaults to yours."});
+        let plan_schema = json!({
+            "type": "object",
+            "description": "optional short execution plan for substantial tasks. `steps`: 1-8 short lines (one action each, in order; works for single, parallel and chain dispatches — a chain keeps the plan with its one worker). `estimated_calls`: {min?, max?}, both positive integers: your estimate of the model requests the worker will need; omit it when you cannot honestly bound it. The estimate is shown as an estimate, never a quota: do not inflate or deflate it to steer the worker, and do not plan around a call-count target. Simple tasks (a read, a one-command check) need no plan at all.",
+            "properties": {
+                "steps": {
+                    "type": "array",
+                    "items": {"type": "string", "maxLength": 200},
+                    "minItems": 1,
+                    "maxItems": 8,
+                    "description": "the steps, in order, one short line each."
+                },
+                "estimated_calls": {
+                    "type": "object",
+                    "properties": {
+                        "min": {"type": "integer", "minimum": 1, "description": "fewest model calls you realistically expect."},
+                        "max": {"type": "integer", "minimum": 1, "description": "most model calls before the plan should be revisited."}
+                    },
+                    "description": "estimated model calls; at least one of min/max; omit entirely when unknown."
+                }
+            },
+            "required": ["steps"]
+        });
         let mut spec = ToolSpec {
             name: "agent".into(),
             description: concat!(
@@ -620,13 +648,13 @@ impl Tool for AgentTool {
                 "working through a sequence of dependent steps (chain mode) over ",
                 "several short, separate dispatches.\n\n",
                 "Provide EXACTLY ONE of three modes:\n",
-                "- single: {task, agent?, role?, tools?, model?, description?, difficulty?} — one ",
+                "- single: {task, agent?, role?, tools?, model?, description?, difficulty?, plan?} — one ",
                 "agent, returns its final answer.\n",
                 "- parallel: {tasks: [{task, agent?, role?, tools?, model?, ",
-                "description?, difficulty?, cwd?}, ...]} — runs concurrently (max 8 tasks, 4 at a ",
+                "description?, difficulty?, plan?, cwd?}, ...]} — runs concurrently (max 8 tasks, 4 at a ",
                 "time); returns a section per task.\n",
                 "- chain: {chain: [{task, agent?, role?, tools?, model?, ",
-                "description?, difficulty?, cwd?}, ...]} — runs sequentially; the literal ",
+                "description?, difficulty?, plan?, cwd?}, ...]} — runs sequentially; the literal ",
                 "`{previous}` in each task is replaced by the prior step's output ",
                 "(empty for the first step); stops at the first failed step.\n\n",
                 "`background` works in every mode. In the background the call returns ",
@@ -670,6 +698,7 @@ impl Tool for AgentTool {
                         "enum": ["easy", "medium", "hard"],
                         "description": "optional: your estimate of this task's difficulty before dispatch (easy | medium | hard); recorded for task feedback."
                     },
+                    "plan": plan_schema,
                     "isolation": {
                         "type": "string",
                         "enum": ["worktree"],
@@ -688,6 +717,7 @@ impl Tool for AgentTool {
                                 "tools": {"type": "array", "items": {"type": "string"}, "description": "optional: exactly these tools (by name); `agent` is never allowed."},
                                 "model": model,
                                 "difficulty": {"type": "string", "enum": ["easy", "medium", "hard"], "description": "optional: your estimate of this task's difficulty before dispatch (easy | medium | hard); recorded for task feedback."},
+                                "plan": plan_schema,
                                 "description": {"type": "string", "description": "optional: short label (aim for 3-6 words; may be truncated if longer), shown in listings."},
                                 "name": {"type": "string", "description": "optional: the agent's name, shown to the user in place of its id: pick the one that suits the task from this session's agent names in your instructions; never reuse one."},
                                 "isolation": {"type": "string", "enum": ["worktree"], "description": "optional: run this task in its own git worktree/branch; merged into the main tree through a serialized queue when it finishes. The task is not dispatched if isolation is unavailable."},
@@ -709,6 +739,7 @@ impl Tool for AgentTool {
                                 "tools": {"type": "array", "items": {"type": "string"}, "description": "optional: exactly these tools (by name); `agent` is never allowed."},
                                 "model": model,
                                 "difficulty": {"type": "string", "enum": ["easy", "medium", "hard"], "description": "optional: your estimate of this task's difficulty before dispatch (easy | medium | hard); recorded for task feedback."},
+                                "plan": plan_schema,
                                 "description": {"type": "string", "description": "optional: short label (aim for 3-6 words; may be truncated if longer), shown in listings."},
                                 "name": {"type": "string", "description": "optional: the agent's name, shown to the user in place of its id: pick the one that suits the task from this session's agent names in your instructions; never reuse one."}
                             },
@@ -1216,7 +1247,7 @@ async fn run_item(
         Err(soft) => return soft,
     };
     let decided = decide_item(l, &cfg, item, task, run_cwd).await;
-    match prepare_routed_run(l, &cfg, task, run_cwd, item.description.as_deref(), item.name.as_deref(), item.isolation.as_deref(), item.role.as_deref(), decided)
+    match prepare_routed_run(l, &cfg, task, run_cwd, item.description.as_deref(), item.name.as_deref(), item.isolation.as_deref(), item.role.as_deref(), decided, item.plan.as_ref())
         .inspect(|p| record_difficulty(&p.dir, item.difficulty.as_deref()))
     {
         Ok(prepared) if l.registry.detach_foreground() => spawn_detached(&l.registry, prepared).result().await,
@@ -1252,7 +1283,7 @@ async fn prepare_item(
 ) -> Result<PreparedRun, ToolOutput> {
     let cfg = build_item_config(l, item, scope, run_cwd)?;
     let decided = decide_item(l, &cfg, item, task, run_cwd).await;
-    prepare_routed_run(l, &cfg, task, run_cwd, item.description.as_deref(), item.name.as_deref(), item.isolation.as_deref(), item.role.as_deref(), decided)
+    prepare_routed_run(l, &cfg, task, run_cwd, item.description.as_deref(), item.name.as_deref(), item.isolation.as_deref(), item.role.as_deref(), decided, item.plan.as_ref())
         .inspect(|p| record_difficulty(&p.dir, item.difficulty.as_deref()))
 }
 
@@ -2353,7 +2384,7 @@ pub(crate) fn resolve_agent_conflict(reg: &Arc<AgentRegistry>, id: &str) -> Resu
     let task = resolve_brief(&wt, &main, &detail, l.spec.merge.stage_command(l.spec.merge.premerge_command.as_deref()));
     let cfg = AgentConfig::general_purpose();
     // Archived and gitignored under the main tree, but run in the worktree.
-    let mut prepared = prepare_routed_run(&l, &cfg, &task, &wt.repo_root, Some(&format!("resolve {id} conflict")), None, None, Some("conflict resolver"), None)
+    let mut prepared = prepare_routed_run(&l, &cfg, &task, &wt.repo_root, Some(&format!("resolve {id} conflict")), None, None, Some("conflict resolver"), None, None)
         .map_err(|o| o.content)?;
     prepared.command.current_dir(&wt.path);
     if let Some(plan) = prepared.plan.as_mut() { plan.cwd = wt.path.clone(); }
@@ -3024,7 +3055,7 @@ fn prepare_run(
     name: Option<&str>,
     isolation: Option<&str>,
 ) -> Result<PreparedRun, ToolOutput> {
-    prepare_routed_run(l, agent, task, cwd, label, name, isolation, None, None)
+    prepare_routed_run(l, agent, task, cwd, label, name, isolation, None, None, None)
 }
 
 /// Pick the first usable route from the preference order. Auto tries the
@@ -3097,7 +3128,7 @@ fn select_profile_worker(
 fn prepare_routed_run(
     l: &Launcher, agent: &AgentConfig, task: &str, cwd: &Path, label: Option<&str>,
     name: Option<&str>, isolation: Option<&str>, role: Option<&str>,
-    decided: Option<DecisionRun>,
+    decided: Option<DecisionRun>, dispatch_plan: Option<&crate::agent::brief::DispatchPlan>,
 ) -> Result<PreparedRun, ToolOutput> {
     let reg = &*l.registry;
     let tools = agent.tools.clone().unwrap_or_default();
@@ -3256,6 +3287,7 @@ fn prepare_routed_run(
             role,
             tools: tools.clone(),
             model: route.model.clone(),
+            plan: dispatch_plan.cloned(),
         },
         &BriefMeta {
             id: id.clone(),
@@ -3274,6 +3306,15 @@ fn prepare_routed_run(
         ensure_report(&dir, &id, AgentState::Failed, &format!("cannot write brief: {e}"));
         reg.set_state(&id, AgentState::Failed);
         return Err(failed_output(&format!("cannot write brief: {e}"), ""));
+    }
+    // Machine-readable copy of the orchestrator's plan (steps + estimate),
+    // read by the worker (progress steps) and the panel (estimate vs
+    // actual). Written only when a plan was supplied; never rewritten by
+    // the worker, and kept across continuations (same directory).
+    if let Some(dp) = dispatch_plan {
+        if let Err(e) = crate::agent::brief::write_plan(&dir, dp) {
+            crate::note!("nanopi: debug: cannot write plan.json ({}): {e}", dir.display());
+        }
     }
     if let Some((d, service_host)) = dispatched {
         record_decision_attempt(&dir, route.decision_id.as_deref(), plan.as_ref().map_or(1, |p| p.attempt), &route,
@@ -4599,6 +4640,44 @@ mod tests {
         assert!(check(&l).is_err());
     }
 
+    /// A dispatch plan lands in the brief (`## Plan`) and in `plan.json`,
+    /// survives a continuation in the same directory, and a dispatch
+    /// without one writes neither.
+    #[test]
+    fn dispatch_plan_is_written_and_survives_continuation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let l = Launcher {
+            registry: AgentRegistry::new(&crate::config::AgentConfig::default()),
+            spec: ChildLaunchSpec { parent: Some(endpoint_fixture("original")), ..Default::default() },
+            program: ChildProgram { program: PathBuf::from("true"), leading_args: Vec::new() },
+        };
+        let plan = crate::agent::brief::plan_from_value(
+            Some(&json!({"steps": ["inspect", "fix", "test"], "estimated_calls": {"min": 3, "max": 6}})),
+            "",
+        )
+        .unwrap()
+        .unwrap();
+        let p = prepare_routed_run(&l, &agent_fixture(), "task", tmp.path(), None, None, None, None, None, Some(&plan))
+            .unwrap();
+        let brief = std::fs::read_to_string(p.dir.join("brief.md")).unwrap();
+        assert!(brief.contains("## Plan") && brief.contains("3. test"), "{brief}");
+        assert!(brief.contains("Estimated model calls: 3–6 — an estimate"), "{brief}");
+        assert_eq!(crate::agent::brief::load_plan(&p.dir).as_ref(), Some(&plan));
+        assert_eq!(
+            crate::agent::brief::plan_progress_steps(&p.dir).unwrap(),
+            ["inspect", "fix", "test"]
+        );
+        prepare_continue(&l, &p.id, &p.dir, tmp.path()).unwrap();
+        assert_eq!(crate::agent::brief::load_plan(&p.dir), Some(plan));
+
+        let q = prepare_routed_run(&l, &agent_fixture(), "task", tmp.path(), None, None, None, None, None, None)
+            .unwrap();
+        assert!(!q.dir.join(crate::agent::brief::PLAN_FILE).exists());
+        let brief = std::fs::read_to_string(q.dir.join("brief.md")).unwrap();
+        assert!(!brief.contains("## Plan"), "{brief}");
+        assert!(crate::agent::brief::plan_progress_steps(&q.dir).is_none());
+    }
+
     #[test]
     fn cap_report_leaves_small_report_unchanged() {
         let text = "a".repeat(100);
@@ -4737,6 +4816,7 @@ mod tests {
             "chain",
             "agent_scope",
             "cwd",
+            "plan",
         ] {
             assert!(props[key].is_object(), "missing top-level property {key}");
         }
@@ -4745,7 +4825,7 @@ mod tests {
 
         for list in ["tasks", "chain"] {
             let item_props = &props[list]["items"]["properties"];
-            for key in ["agent", "task", "cwd", "role", "tools", "model", "description"] {
+            for key in ["agent", "task", "cwd", "role", "tools", "model", "description", "plan"] {
                 assert!(
                     item_props[key].is_object(),
                     "missing {list} item property {key}"
@@ -4854,6 +4934,41 @@ mod tests {
         assert_eq!(items[0].agent, None);
         // `task` is still required.
         assert!(parse_items(&json!([{"agent": "a"}]), "tasks").is_err());
+    }
+
+    /// The dispatch plan is optional, parsed for every mode's item, and
+    /// invalid shapes fail with the array position in the message.
+    #[test]
+    fn parse_item_carries_an_optional_dispatch_plan() {
+        let item = parse_item(
+            &json!({"task": "t", "plan": {"steps": ["read", "test"], "estimated_calls": {"min": 2, "max": 4}}}),
+            "",
+        )
+        .unwrap();
+        let plan = item.plan.expect("plan parsed");
+        assert_eq!(plan.steps, ["read", "test"]);
+        assert_eq!(plan.estimated_calls.and_then(|e| e.range()), Some((2, 4)));
+
+        // Omitted in all three modes.
+        for args in [json!({"task": "t"}), json!({"tasks": [{"task": "t"}]}), json!({"chain": [{"task": "t"}]})] {
+            let items = match &args {
+                a if a.get("tasks").is_some() || a.get("chain").is_some() => {
+                    parse_items(a.get("tasks").or(a.get("chain")).unwrap(), "x").unwrap()
+                }
+                _ => vec![parse_item(&args, "").unwrap()],
+            };
+            assert!(items.iter().all(|i| i.plan.is_none()));
+        }
+
+        // A bad plan names its item.
+        let err = parse_item(&json!({"task": "t", "plan": {"steps": []}}), "tasks[1]").unwrap_err();
+        assert!(err.starts_with("`tasks[1].plan`"), "{err}");
+        let err = parse_item(
+            &json!({"task": "t", "plan": {"steps": ["a"], "estimated_calls": {"min": 0}}}),
+            "",
+        )
+        .unwrap_err();
+        assert!(err.contains("`estimated_calls.min` must be a positive integer"), "{err}");
     }
 
     #[test]
@@ -5130,7 +5245,7 @@ mod tests {
                 description: None,
                 isolation: None,
                 name: None,
-                scope: Vec::new(), difficulty: None,
+                scope: Vec::new(), difficulty: None, plan: None,
             }],
             AgentScope::Project,
             &dir,
@@ -5157,7 +5272,7 @@ mod tests {
                 description: None,
                 isolation: None,
                 name: None,
-                scope: Vec::new(), difficulty: None,
+                scope: Vec::new(), difficulty: None, plan: None,
             }],
             AgentScope::Project,
             &dir,
@@ -5652,7 +5767,7 @@ pool = ['alpha/gpt-5.4', 'beta/org/fallback', 'alpha/gpt-5.4-mini']
         assert_eq!(routing.ranked(None).iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
             ["alpha/gpt-5.4", "beta/org/fallback", "alpha/gpt-5.4-mini"]);
         let prepared = prepare_routed_run(&l, &agent_fixture(), "fixed brief body", home.path(), None, None, None,
-            None, None).unwrap();
+            None, None, None).unwrap();
         let id = prepared.id.clone();
         let brief = std::fs::read_to_string(prepared.dir.join("brief.md")).unwrap();
         let fm = |key| crate::agent::brief::front_matter_get(&brief, key);
@@ -5751,7 +5866,7 @@ pool = ['alpha/gpt-5.4', 'alpha/gpt-5.4-mini', 'beta/org/third', 'gamma/locked']
     fn auto_item() -> AgentItem {
         AgentItem {
             agent: None, task: "rename a variable".into(), cwd: None, role: None, tools: None, model: None,
-            description: Some("tiny edit".into()), isolation: None, name: None, scope: Vec::new(), difficulty: None,
+            description: Some("tiny edit".into()), isolation: None, name: None, scope: Vec::new(), difficulty: None, plan: None,
         }
     }
 
@@ -5944,7 +6059,7 @@ pool = ['alpha/gpt-5.4', 'alpha/gpt-5.4-mini', 'beta/org/third', 'gamma/locked']
         let cfg = build_item_config(&l, &item, AgentScope::User, cwd.path()).ok().unwrap();
         let decided = decide_item(&l, &cfg, &item, &item.task, cwd.path()).await.unwrap();
         assert_eq!(decided.status, "decision service chose");
-        let prepared = prepare_routed_run(&l, &cfg, &item.task, cwd.path(), item.description.as_deref(), None, None, None, Some(decided)).unwrap();
+        let prepared = prepare_routed_run(&l, &cfg, &item.task, cwd.path(), item.description.as_deref(), None, None, None, Some(decided), None).unwrap();
         let brief = std::fs::read_to_string(prepared.dir.join("brief.md")).unwrap();
         let fm = |b: &str, k| crate::agent::brief::front_matter_get(b, k);
         assert_eq!(fm(&brief, "route_source").as_deref(), Some("decision"));
@@ -6811,7 +6926,7 @@ pool = ['alpha/gpt-5.4', 'alpha/gpt-5.4-mini', 'beta/org/third', 'gamma/locked']
             description: None,
             isolation: None,
             name: None,
-            scope: Vec::new(), difficulty: None,
+            scope: Vec::new(), difficulty: None, plan: None,
         };
         let out = run_item(&l, &item, &item.task, AgentScope::Project, &cwd).await;
         assert!(out.is_error);
@@ -6829,7 +6944,7 @@ pool = ['alpha/gpt-5.4', 'alpha/gpt-5.4-mini', 'beta/org/third', 'gamma/locked']
             description: None,
             isolation: None,
             name: None,
-            scope: Vec::new(), difficulty: None,
+            scope: Vec::new(), difficulty: None, plan: None,
         };
         let out = run_item(&l, &item, &item.task, AgentScope::Project, &cwd).await;
         assert!(out.is_error);

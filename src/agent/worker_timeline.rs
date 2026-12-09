@@ -1614,6 +1614,28 @@ impl RequestIds {
     }
 }
 
+/// `req` of the last provider request that completed successfully in this
+/// process (`0` = none since the last [`take_completed_request`]). A worker
+/// runs one provider request at a time, so the loop can clear it before a
+/// round and read it after: the value then names the request whose response
+/// carried that round's tool calls. Never guessed from timing.
+static COMPLETED_REQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Hook point: the adapter, when a logical request completed (next to the
+/// `request` span's `ok`). A no-op for `req == 0` (outside a worker).
+pub fn request_completed(req: u32) {
+    if req != 0 {
+        COMPLETED_REQ.store(req, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Read and clear the last completed request (`None` when none completed
+/// since the previous call).
+pub fn take_completed_request() -> Option<u32> {
+    let req = COMPLETED_REQ.swap(0, std::sync::atomic::Ordering::Relaxed);
+    (req != 0).then_some(req)
+}
+
 /// Next provider request id for this process (`0` outside a worker).
 pub fn next_req() -> u32 {
     TimelineWriter::global().next_req()
@@ -5166,6 +5188,20 @@ mod tests {
             assert_eq!(ToolKind::from_tool_name(name), expected, "{name}");
         }
         assert_eq!(ToolKind::Bash.label(), "bash");
+    }
+
+    /// The completed-request marker is cleared on read and ignores `req 0`
+    /// (outside a worker), so the loop can only name a request that
+    /// completed during the round it observed.
+    #[test]
+    fn completed_request_marker_is_take_once() {
+        let _ = take_completed_request();
+        request_completed(0);
+        assert_eq!(take_completed_request(), None);
+        request_completed(4);
+        request_completed(5);
+        assert_eq!(take_completed_request(), Some(5));
+        assert_eq!(take_completed_request(), None);
     }
 
     #[test]

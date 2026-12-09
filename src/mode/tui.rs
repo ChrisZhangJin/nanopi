@@ -2282,9 +2282,11 @@ fn interpret_key(app: &mut App, k: KeyEvent) -> KeyAction {
             KeyCode::PageUp => return KeyAction::ScrollAgentPanel(1),
             KeyCode::PageDown => return KeyAction::ScrollAgentPanel(-1),
             // Only with an empty prompt, so prompt completion is untouched.
+            // Allowed while the orchestrator streams: switching a read-only
+            // view cancels nothing (unlike Esc below, which stays the
+            // streaming turn's interrupt).
             KeyCode::Tab
                 if k.modifiers.is_empty()
-                    && app.status != Status::Streaming
                     && app.input.is_empty() =>
             {
                 return KeyAction::SwitchAgentPanelTab
@@ -15553,8 +15555,17 @@ mod tests {
         assert!(matches!(interpret_key(&mut app, key(KeyCode::PageUp)), KeyAction::ScrollAgentPanel(1)));
         assert!(matches!(interpret_key(&mut app, key(KeyCode::PageDown)), KeyAction::ScrollAgentPanel(-1)));
         app.status = Status::Streaming;
+        // Tab switches the panel tab mid-stream with an empty prompt; it
+        // never cancels the turn. Esc keeps interrupting the stream.
+        assert!(matches!(interpret_key(&mut app, key(KeyCode::Tab)), KeyAction::SwitchAgentPanelTab));
+        assert!(!app.turn_was_cancelled);
         assert!(matches!(interpret_key(&mut app, key(KeyCode::Esc)), KeyAction::CancelTurn));
         app.status = Status::Idle;
+        assert!(matches!(interpret_key(&mut app, key(KeyCode::Tab)), KeyAction::SwitchAgentPanelTab));
+        // With text in the prompt Tab is not the panel's.
+        interpret_key(&mut app, key(KeyCode::Char('x')));
+        assert!(!matches!(interpret_key(&mut app, key(KeyCode::Tab)), KeyAction::SwitchAgentPanelTab));
+        app.input.clear();
         assert!(matches!(interpret_key(&mut app, key(KeyCode::Esc)), KeyAction::CloseAgentPanel));
         assert!(matches!(parse_agents_args("close"), Ok(AgentsCmd::Close)));
     }

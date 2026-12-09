@@ -538,6 +538,7 @@ mod tests {
             role: Some(role.into()),
             tools: vec![],
             model: None,
+            plan: None,
         };
         let meta = BriefMeta {
             route: Default::default(),

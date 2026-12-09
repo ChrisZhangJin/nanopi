@@ -260,6 +260,11 @@ impl AgentInfo {
     fn reread_brief_and_report(&mut self) {
         let brief = std::fs::read_to_string(self.dir.join("brief.md")).unwrap_or_default();
         self.steps = crate::agent::steps::task_steps(&brief);
+        if self.steps.is_empty() {
+            if let Some(plan) = crate::agent::brief::plan_progress_steps(&self.dir) {
+                self.steps = plan;
+            }
+        }
         self.role = front_matter_get(&brief, "role").map(|s| sanitize(&s));
         let label = front_matter_get(&brief, "label")
             .filter(|s| !s.trim().is_empty() && s != "(none)");
