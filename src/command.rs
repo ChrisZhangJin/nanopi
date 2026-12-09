@@ -131,6 +131,7 @@ pub const RESERVED_COMMAND_NAMES: &[&str] = &[
     "mcp",
     "reload",
     "settings",
+    "sudo",
     "keybindings",
     "orchestrator",
     "profile",

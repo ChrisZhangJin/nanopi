@@ -609,6 +609,15 @@ or a root shell. By default every such command is shown in the TUI and runs
 only after you press <kbd>y</kbd>; <kbd>n</kbd>, <kbd>Esc</kbd> or
 <kbd>Enter</kbd> refuse it, and the model is told not to retry.
 
+Press <kbd>t</kbd> at a sudo prompt to allow commands for 10 minutes; the
+approval expires automatically and does not renew when used. `/sudo allow 10m`
+sets another duration (up to 24 hours), and `/sudo revoke` returns to asking
+for each command. `/sudo ask`, `/sudo auto`, `/sudo never`, and `/sudo reset`
+change the mode for the current conversation; `/sudo` or `/sudo status` shows
+the active mode and remaining approval time. These controls are local to the
+interactive user, are not saved, and reset when switching conversations or
+profiles. A configured `never` remains a hard limit.
+
 ```toml
 [sudo]
 mode = "ask"     # "ask" (default) | "auto" (no confirmation) | "never"
@@ -621,6 +630,8 @@ agents = false   # let dispatched agents use sudo (they cannot ask)
 - **Password sudo** is not supported yet: the command is refused and the model
   gives you the command to run yourself.
 - **Running as root**, nothing is gated — sudo adds nothing.
+- **Session controls** apply only to the interactive TUI. They do not grant
+  sudo to child agents or change the operating system's sudoers rules.
 - A project's `.nanopi/config.toml` can only make this **stricter**, never
   looser, so a cloned repository cannot turn on unattended root.
 
