@@ -633,7 +633,7 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
 
             // Headers arrived; the body gets an idle deadline between raw
             // chunks instead (heartbeats count): replies last minutes.
-            let byte_stream =
+            let (byte_stream, tl_body) =
                 crate::provider::sse::timeline_body(
                     crate::provider::sse::with_idle_timeout(
                         futures_util::TryStreamExt::map_err(
@@ -642,7 +642,7 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
                         ),
                         self.idle_timeout,
                     ),
-                    tl::span(Phase::Body, tl_attempt_ids),
+                    crate::provider::sse::body_span(tl_attempt_ids),
                 );
             let mut sse = SseStream::new(byte_stream);
 
@@ -883,6 +883,7 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
                     if let Some(delta) = chunk.delta {
                         if let Some(sr) = delta.stop_reason {
                             finished = true;
+                            tl_body.complete();
                             finish_deadline.get_or_insert_with(|| {
                                 tokio::time::Instant::now() + crate::provider::sse::FINISH_GRACE
                             });
@@ -906,11 +907,17 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
                     // protocol's last event: stop reading instead of
                     // waiting for the server to close the connection.
                     finished = true;
+                    tl_body.complete();
                     break;
                 }
                 _ => {}
             }
             }
+            // The read loop is over: `message_stop`, the grace after
+            // `stop_reason`, `[DONE]` or EOF. Close the body span by the
+            // same completeness rule as below (dropping the stream alone
+            // would record `cancelled`).
+            tl_body.finish(finished || sse.saw_done());
             // Same rule as the OpenAI provider: a stream that just stops,
             // with no stop_reason / message_stop / [DONE], was cut off.
             if !finished && !sse.saw_done() {
@@ -1398,5 +1405,72 @@ mod cache_usage_tests {
         assert!(err.starts_with("provider connection failed: "), "{err}");
         assert!(err.to_ascii_lowercase().contains("refused"), "missing cause: {err}");
         assert!(!err.contains("sk-secret-fixture"), "{err}");
+    }
+
+    // Body span outcomes over a loopback gateway: the timeline must record
+    // a reply that ended on the protocol's terms as `ok`, not `cancelled`.
+    use crate::agent::worker_timeline::Outcome;
+    use crate::provider::sse::{test_body_ends as body_ends, test_serve_sse as serve};
+    use crate::provider::Provider;
+
+    const START: &str = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"usage\":{\"input_tokens\":3}}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n";
+    const STOP_REASON: &str = "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n";
+    const MESSAGE_STOP: &str = "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+
+    fn leak(parts: &[&str]) -> &'static str {
+        Box::leak(parts.concat().into_boxed_str())
+    }
+
+    fn provider(base: &str) -> AnthropicProvider {
+        let mut p = AnthropicProvider::new(base, "k", "m")
+            .with_client(reqwest::Client::builder().no_proxy().build().unwrap());
+        p.retry = crate::provider::retry::RetryConfig { max_attempts: 0, transient_max_attempts: 0, ..Default::default() };
+        p
+    }
+
+    async fn turn(p: &AnthropicProvider) -> Result<Usage, String> {
+        let (tx, _rx) = mpsc::channel(64);
+        Provider::stream_turn(p, &Context::default(), tx).await
+    }
+
+    /// `message_stop` with the connection still open: the adapter stops
+    /// reading and the body span ends `ok` with the bytes received.
+    #[tokio::test]
+    async fn body_span_message_stop_ends_body_ok() {
+        let body = leak(&[START, STOP_REASON, MESSAGE_STOP]);
+        let p = provider(&serve(body, true).await);
+        let (res, ends) = body_ends(tokio::time::timeout(std::time::Duration::from_secs(10), turn(&p))).await;
+        res.expect("returns at message_stop").expect("reply ok");
+        assert_eq!(ends, vec![(Outcome::Ok, Some(body.len() as u64))]);
+    }
+
+    /// `stop_reason`, then a gateway that never closes: the grace runs
+    /// out and the reply (and its body span) is complete.
+    #[tokio::test]
+    async fn body_span_stop_reason_then_grace_ends_body_ok() {
+        let body = leak(&[START, STOP_REASON]);
+        let p = provider(&serve(body, true).await);
+        let (res, ends) = body_ends(turn(&p)).await;
+        res.expect("reply ok");
+        assert_eq!(ends, vec![(Outcome::Ok, Some(body.len() as u64))]);
+    }
+
+    /// Closed before any stop marker: a cut-off reply, never `ok`.
+    #[tokio::test]
+    async fn body_span_cut_before_stop_is_not_ok() {
+        let p = provider(&serve(START, false).await);
+        let (res, ends) = body_ends(turn(&p)).await;
+        assert!(res.is_err(), "a cut-off reply is an error");
+        assert_eq!(ends.len(), 1, "{ends:?}");
+        assert_eq!(ends[0].0, Outcome::Error);
+    }
+
+    /// The caller drops the request mid-body (user cancel): `cancelled`.
+    #[tokio::test]
+    async fn body_span_dropped_mid_body_stays_cancelled() {
+        let p = provider(&serve(START, true).await);
+        let (res, ends) = body_ends(tokio::time::timeout(std::time::Duration::from_millis(500), turn(&p))).await;
+        assert!(res.is_err(), "still reading when dropped");
+        assert_eq!(ends.iter().map(|e| e.0).collect::<Vec<_>>(), vec![Outcome::Cancelled]);
     }
 }

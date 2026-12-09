@@ -242,8 +242,134 @@ impl SseContent {
     }
 }
 
-/// End a `body` timeline span when the byte stream finishes, fails or is
-/// dropped, and report progress samples (design §1.2, §1.3).
+/// The adapter's handle on a `body` timeline span (see [`timeline_body`]).
+///
+/// The byte stream alone cannot tell a finished reply from a cut one, and
+/// the adapters stop reading at the protocol's end marker (`message_stop`,
+/// `stop_reason` / `finish_reason` plus [`FINISH_GRACE`], `[DONE]`) without
+/// waiting for EOF. So the adapter marks the reply [`complete`](Self::complete)
+/// when it sees the end marker and [`finish`](Self::finish)es the span after
+/// its read loop. Outcomes:
+/// - `ok` (with the bytes received): marked complete, then EOF, a late
+///   stream error, or `finish(true)`;
+/// - `error` / `timeout`: the stream failed or hit its idle budget before
+///   the reply was complete, or `finish(false)` (EOF with no end marker);
+/// - `cancelled`: nobody ended it (user cancel, dropped mid-body).
+pub(crate) struct BodySpan(std::sync::Arc<std::sync::Mutex<BodyState>>);
+
+struct BodyState {
+    guard: Option<crate::agent::worker_timeline::SpanGuard>,
+    /// Raw body bytes received so far.
+    total: u64,
+    /// The adapter saw the protocol's end marker.
+    complete: bool,
+}
+
+impl BodyState {
+    fn end(&mut self, outcome: crate::agent::worker_timeline::Outcome, cause: Option<crate::provider::Cause>) {
+        use crate::agent::worker_timeline::Fields;
+        if let Some(span) = self.guard.take() {
+            span.end(outcome, Fields { bytes: Some(self.total), cause, ..Fields::default() });
+        }
+    }
+}
+
+fn lock_body(state: &std::sync::Mutex<BodyState>) -> std::sync::MutexGuard<'_, BodyState> {
+    state.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl BodySpan {
+    /// The reply reached its protocol end: whatever the transport does
+    /// next (EOF, a late error, nothing at all), the body was received.
+    pub(crate) fn complete(&self) {
+        lock_body(&self.0).complete = true;
+    }
+
+    /// End the span once the read loop is over, if the stream has not
+    /// already: `ok` when the reply is whole (`complete` here or earlier),
+    /// otherwise `error` (closed before any end marker).
+    pub(crate) fn finish(&self, complete: bool) {
+        use crate::agent::worker_timeline::Outcome;
+        let mut st = lock_body(&self.0);
+        if complete || st.complete {
+            st.end(Outcome::Ok, None);
+        } else {
+            st.end(Outcome::Error, Some(crate::provider::Cause::StreamClosed));
+        }
+    }
+}
+
+/// Open the `body` span for one physical try on this process's writer.
+/// Tests can route it to a writer of their own with [`TEST_TIMELINE`].
+pub(crate) fn body_span(ids: crate::agent::worker_timeline::Ids) -> crate::agent::worker_timeline::SpanGuard {
+    use crate::agent::worker_timeline::{self as tl, Phase};
+    #[cfg(test)]
+    if let Ok(writer) = TEST_TIMELINE.try_with(|w| w.clone()) {
+        return writer.span(Phase::Body, ids, None);
+    }
+    tl::span(Phase::Body, ids)
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    /// Writer [`body_span`] uses inside a test's scope.
+    pub(crate) static TEST_TIMELINE: crate::agent::worker_timeline::TimelineWriter;
+}
+
+/// Test support for the adapters' loopback tests: serves `body` as an SSE
+/// response (no length, so the body ends at close), then closes the
+/// connection, or holds it open when `hold`.
+#[cfg(test)]
+pub(crate) async fn test_serve_sse(body: &'static str, hold: bool) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let Ok((mut s, _)) = listener.accept().await else { return };
+        let mut req = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            let Ok(n) = s.read(&mut buf).await else { return };
+            if n == 0 { return; }
+            req.extend_from_slice(&buf[..n]);
+            if let Some(p) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&req[..p]).to_ascii_lowercase();
+                let len: usize = head.lines().find_map(|l| l.strip_prefix("content-length: ")).and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+                if req.len() >= p + 4 + len { break; }
+            }
+        }
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+        let _ = s.write_all(head.as_bytes()).await;
+        let _ = s.write_all(body.as_bytes()).await;
+        let _ = s.flush().await;
+        if hold {
+            std::future::pending::<()>().await;
+        }
+    });
+    base
+}
+
+/// Test support: run `fut` with `body` spans going to a fresh journal;
+/// returns its output and the `(outcome, bytes)` of every body span end.
+#[cfg(test)]
+pub(crate) async fn test_body_ends<F: std::future::Future>(
+    fut: F,
+) -> (F::Output, Vec<(crate::agent::worker_timeline::Outcome, Option<u64>)>) {
+    use crate::agent::worker_timeline::{Kind, Phase, TimelineWriter};
+    let dir = tempfile::tempdir().unwrap();
+    let writer = TimelineWriter::for_dir(dir.path());
+    let out = TEST_TIMELINE.scope(writer.clone(), fut).await;
+    assert!(writer.flush_async().await, "timeline drained");
+    let ends = crate::agent::worker_timeline::read_lines(dir.path())
+        .into_iter()
+        .filter(|l| l.k == Kind::End && l.ph == Some(Phase::Body))
+        .map(|l| (l.outcome.unwrap(), l.bytes))
+        .collect();
+    (out, ends)
+}
+
+/// Time a `body` timeline span over a byte stream and report progress
+/// samples (design §1.2, §1.3). The returned [`BodySpan`] ends it.
 ///
 /// Only *content* moves the span's progress (finding 5): a sample carries
 /// cumulative `bytes` only when real event data arrived since the previous
@@ -257,9 +383,9 @@ impl SseContent {
 pub(crate) fn timeline_body<S, E>(
     stream: S,
     guard: crate::agent::worker_timeline::SpanGuard,
-) -> impl Stream<Item = Result<Bytes, E>> + Unpin
+) -> (impl Stream<Item = Result<Bytes, StreamFault<E>>> + Unpin, BodySpan)
 where
-    S: Stream<Item = Result<Bytes, E>> + Unpin,
+    S: Stream<Item = Result<Bytes, StreamFault<E>>> + Unpin,
 {
     timeline_body_with(stream, guard, |span, fields| crate::agent::worker_timeline::progress(span, fields))
 }
@@ -270,40 +396,42 @@ pub(crate) fn timeline_body_with<S, E, P>(
     stream: S,
     guard: crate::agent::worker_timeline::SpanGuard,
     progress: P,
-) -> impl Stream<Item = Result<Bytes, E>> + Unpin
+) -> (impl Stream<Item = Result<Bytes, StreamFault<E>>> + Unpin, BodySpan)
 where
-    S: Stream<Item = Result<Bytes, E>> + Unpin,
+    S: Stream<Item = Result<Bytes, StreamFault<E>>> + Unpin,
     P: Fn(&crate::agent::worker_timeline::SpanGuard, crate::agent::worker_timeline::Fields) -> bool + Send + 'static,
 {
     use crate::agent::worker_timeline::{mono_now, Fields, Outcome};
     struct State {
-        total: u64,
         content: u64,
         /// `content` when the last content sample was attempted.
         reported: u64,
         last_content: u64,
         classify: SseContent,
     }
-    let state = State { total: 0, content: 0, reported: 0, last_content: mono_now(), classify: SseContent::default() };
-    Box::pin(futures_util::stream::unfold(
-        (Box::pin(stream), Some(guard), state, progress),
-        |(mut stream, mut guard, mut st, progress)| async move {
-            match stream.next().await {
+    let shared = std::sync::Arc::new(std::sync::Mutex::new(BodyState { guard: Some(guard), total: 0, complete: false }));
+    let state = State { content: 0, reported: 0, last_content: mono_now(), classify: SseContent::default() };
+    let stream = Box::pin(futures_util::stream::unfold(
+        (Box::pin(stream), shared.clone(), state, progress),
+        |(mut stream, shared, mut st, progress)| async move {
+            let item = stream.next().await;
+            let mut body = lock_body(&shared);
+            match &item {
                 Some(Ok(bytes)) => {
-                    st.total = st.total.saturating_add(bytes.len() as u64);
-                    let content = st.classify.feed(&bytes);
+                    body.total = body.total.saturating_add(bytes.len() as u64);
+                    let content = st.classify.feed(bytes);
                     let now = mono_now();
                     if content > 0 {
                         st.content = st.content.saturating_add(content);
                         st.last_content = now;
                     }
-                    if let Some(span) = guard.as_ref() {
+                    if let Some(span) = body.guard.as_ref() {
                         // `quiet_ms` = time since the last content byte; the
                         // reducer dates a byte sample at `mono - quiet_ms`.
                         let quiet = Some(now.saturating_sub(st.last_content));
                         let fresh = st.content > st.reported;
                         let fields = if fresh {
-                            Fields { bytes: Some(st.total), quiet_ms: quiet, ..Fields::default() }
+                            Fields { bytes: Some(body.total), quiet_ms: quiet, ..Fields::default() }
                         } else {
                             Fields { quiet_ms: quiet, ..Fields::default() }
                         };
@@ -314,23 +442,22 @@ where
                             st.reported = st.content;
                         }
                     }
-                    Some((Ok(bytes), (stream, guard, st, progress)))
                 }
-                Some(Err(e)) => {
-                    if let Some(span) = guard.take() {
-                        span.end(Outcome::Error, Fields { bytes: Some(st.total), ..Fields::default() });
-                    }
-                    Some((Err(e), (stream, guard, st, progress)))
-                }
-                None => {
-                    if let Some(span) = guard.take() {
-                        span.end(Outcome::Ok, Fields { bytes: Some(st.total), ..Fields::default() });
-                    }
-                    None
-                }
+                // A late failure cannot undo a reply that already ended.
+                Some(Err(_)) | None if body.complete => body.end(Outcome::Ok, None),
+                Some(Err(StreamFault::Idle(_))) => body.end(Outcome::Timeout, Some(crate::provider::Cause::Timeout)),
+                Some(Err(StreamFault::Inner(_))) => body.end(Outcome::Error, None),
+                // EOF before the end marker: the SSE parser may still hold
+                // a final unterminated event that completes the reply, so
+                // the adapter's `finish` decides. (`[DONE]` never gets here:
+                // the parser stops reading at it.)
+                None => {}
             }
+            drop(body);
+            item.map(|item| (item, (stream, shared, st, progress)))
         },
-    ))
+    ));
+    (stream, BodySpan(shared))
 }
 
 /// One SSE event after parsing.
@@ -660,12 +787,12 @@ mod tests {
             sink.lock().unwrap().push(f);
             true
         };
-        let chunks: Vec<Result<Bytes, String>> = vec![
+        let chunks: Vec<Result<Bytes, StreamFault<String>>> = vec![
             Ok(Bytes::from_static(b"data: a\n\n")),
             Ok(Bytes::from_static(b": ping\n\n")),
             Ok(Bytes::from_static(b"event: ping\ndata: {}\n\n")),
         ];
-        let body = timeline_body_with(stream::iter(chunks), writer.span(Phase::Body, Ids::default(), None), progress);
+        let (body, _span) = timeline_body_with(stream::iter(chunks), writer.span(Phase::Body, Ids::default(), None), progress);
         let got: Vec<_> = body.collect().await;
         assert_eq!(got.len(), 3, "a pass-through");
         let samples = samples.lock().unwrap().clone();
