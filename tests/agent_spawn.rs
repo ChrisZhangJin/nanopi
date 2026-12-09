@@ -473,6 +473,7 @@ fn write_fixture_brief(dir: &std::path::Path, id: &str, state: &str) {
             role: None,
             tools: vec![],
             model: None,
+            plan: None,
         },
         &BriefMeta {
             route: Default::default(),
