@@ -723,13 +723,13 @@ impl OpenAiProvider {
             // Headers arrived; `header_timeout` no longer applies. The body
             // gets an idle deadline between raw chunks instead (heartbeats
             // count), since a full completion legitimately lasts minutes.
-            let byte_stream = crate::provider::sse::timeline_body(
+            let (byte_stream, tl_body) = crate::provider::sse::timeline_body(
                 crate::provider::sse::with_idle_timeout(
                     crate::provider::sse::observed_bytes(resp.bytes_stream(), crate::diagnostics::Label::Openai, diagnostics_request.id())
                         .map_err(|e| OpenAiError::Http(e.without_url())),
                     self.idle_timeout,
                 ),
-                tl::span(Phase::Body, tl_attempt_ids),
+                crate::provider::sse::body_span(tl_attempt_ids),
             );
             let sse = SseStream::new(byte_stream);
 
@@ -881,6 +881,7 @@ impl OpenAiProvider {
                     // Flush completed tool calls on finish_reason.
                     if let Some(fr) = &choice.finish_reason {
                         finished = true;
+                        tl_body.complete();
                         finish_deadline.get_or_insert_with(|| {
                             tokio::time::Instant::now() + crate::provider::sse::FINISH_GRACE
                         });
@@ -934,6 +935,11 @@ impl OpenAiProvider {
                 }
             }
 
+            // The read loop is over (`[DONE]`, the grace after
+            // `finish_reason`, or EOF): close the body span by the same
+            // completeness rule as below, instead of leaving the dropped
+            // stream to record `cancelled`.
+            tl_body.finish(finished || stream.saw_done());
             // Closed with neither a finish_reason nor `[DONE]`: the
             // connection was cut mid-reply. Nothing reached the caller
             // yet → retry like any transport failure; otherwise say so
@@ -1683,5 +1689,89 @@ mod cache_usage_tests {
         assert!(err.starts_with("provider connection failed: "), "{err}");
         assert!(err.to_ascii_lowercase().contains("refused"), "missing cause: {err}");
         assert!(!err.contains("sk-secret-fixture"), "{err}");
+    }
+
+    // Body span outcomes over a loopback gateway (see the Anthropic twin).
+    use crate::agent::worker_timeline::Outcome;
+    use crate::provider::sse::{test_body_ends as body_ends, test_serve_sse as serve};
+    use crate::provider::Provider;
+
+    const DELTA: &str = "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\n";
+    const FINISH: &str = "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n";
+    const DONE: &str = "data: [DONE]\n\n";
+
+    fn leak(parts: &[&str]) -> &'static str {
+        Box::leak(parts.concat().into_boxed_str())
+    }
+
+    fn provider(base: &str) -> OpenAiProvider {
+        let mut p = OpenAiProvider::new(base, "k", "m")
+            .with_client(reqwest::Client::builder().no_proxy().build().unwrap());
+        p.retry = crate::provider::retry::RetryConfig { max_attempts: 0, transient_max_attempts: 0, ..Default::default() };
+        p
+    }
+
+    async fn turn(p: &OpenAiProvider) -> Result<Usage, String> {
+        let (tx, _rx) = mpsc::channel(64);
+        Provider::stream_turn(p, &Context::default(), tx).await
+    }
+
+    /// `finish_reason` then `[DONE]` on a connection left open.
+    #[tokio::test]
+    async fn body_span_finish_and_done_end_body_ok() {
+        let body = leak(&[DELTA, FINISH, DONE]);
+        let p = provider(&serve(body, true).await);
+        let (res, ends) = body_ends(tokio::time::timeout(std::time::Duration::from_secs(10), turn(&p))).await;
+        res.expect("returns at [DONE]").expect("reply ok");
+        assert_eq!(ends, vec![(Outcome::Ok, Some(body.len() as u64))]);
+    }
+
+    /// `finish_reason`, no `[DONE]`, never closed: the grace runs out.
+    #[tokio::test]
+    async fn body_span_finish_then_grace_ends_body_ok() {
+        let body = leak(&[DELTA, FINISH]);
+        let p = provider(&serve(body, true).await);
+        let (res, ends) = body_ends(turn(&p)).await;
+        res.expect("reply ok");
+        assert_eq!(ends, vec![(Outcome::Ok, Some(body.len() as u64))]);
+    }
+
+    /// `finish_reason` then a plain EOF (no `[DONE]`).
+    #[tokio::test]
+    async fn body_span_finish_then_eof_ends_body_ok() {
+        let body = leak(&[DELTA, FINISH]);
+        let p = provider(&serve(body, false).await);
+        let (res, ends) = body_ends(turn(&p)).await;
+        res.expect("reply ok");
+        assert_eq!(ends, vec![(Outcome::Ok, Some(body.len() as u64))]);
+    }
+
+    /// Closed before `finish_reason` / `[DONE]`: cut off, never `ok`.
+    #[tokio::test]
+    async fn body_span_cut_before_finish_is_not_ok() {
+        let p = provider(&serve(DELTA, false).await);
+        let (res, ends) = body_ends(turn(&p)).await;
+        assert!(res.is_err(), "a cut-off reply is an error");
+        assert_eq!(ends.len(), 1, "{ends:?}");
+        assert_eq!(ends[0].0, Outcome::Error);
+    }
+
+    /// Silent before `finish_reason` for the idle budget: `timeout`.
+    #[tokio::test]
+    async fn body_span_idle_before_finish_is_timeout() {
+        let mut p = provider(&serve(DELTA, true).await);
+        p.idle_timeout = Some(std::time::Duration::from_millis(200));
+        let (res, ends) = body_ends(turn(&p)).await;
+        assert!(res.is_err(), "an idle stream is an error");
+        assert_eq!(ends.iter().map(|e| e.0).collect::<Vec<_>>(), vec![Outcome::Timeout]);
+    }
+
+    /// The caller drops the request mid-body (user cancel): `cancelled`.
+    #[tokio::test]
+    async fn body_span_dropped_mid_body_stays_cancelled() {
+        let p = provider(&serve(DELTA, true).await);
+        let (res, ends) = body_ends(tokio::time::timeout(std::time::Duration::from_millis(500), turn(&p))).await;
+        assert!(res.is_err(), "still reading when dropped");
+        assert_eq!(ends.iter().map(|e| e.0).collect::<Vec<_>>(), vec![Outcome::Cancelled]);
     }
 }
