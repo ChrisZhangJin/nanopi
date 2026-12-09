@@ -179,7 +179,11 @@ pub fn estimated_calls_label(est: Option<EstimatedCalls>) -> String {
 /// estimate labelled as an estimate, and the worker's duty to follow it or
 /// say why it deviated. Empty string when there is no plan, so briefs
 /// without one stay byte-identical.
-pub fn render_plan_section(plan: &DispatchPlan) -> String {
+///
+/// `task_has_steps`: the task lists its own numbered steps. Those win as the
+/// progress basis (see [`progress_basis`]), so the section must not ask for
+/// progress against the plan as well.
+pub fn render_plan_section(plan: &DispatchPlan, task_has_steps: bool) -> String {
     if plan.steps.is_empty() {
         return String::new();
     }
@@ -193,18 +197,109 @@ demands it and say so in your report. Never skip verification to hit an estimate
         "\nEstimated model calls: {} — an estimate, not a measurement or a target.\n",
         estimated_calls_label(plan.estimated_calls)
     ));
+    // One progress basis: this sentence must agree with `progress_basis`.
+    if task_has_steps {
+        out.push_str(
+            "Progress markers count the task's own numbered steps, not this plan; the plan only \
+guides how you carry them out.\n",
+        );
+    } else if plan.steps.len() >= 2 {
+        out.push_str(&format!(
+            "Report progress against these {} steps (`[progress k/{}]`).\n",
+            plan.steps.len(),
+            plan.steps.len()
+        ));
+    } else {
+        out.push_str("This plan has a single step, so no progress markers are expected for it.\n");
+    }
     out.push_str(
-        "Report progress against these steps. If the plan materially changes, say what changed \
-and why in your reply and in your final report.\n",
+        "If the plan materially changes, say what changed and why in your reply and in your \
+final report.\n",
     );
     out
 }
 
-/// The plan's steps when they can drive the worker's `[progress k/N]`
-/// markers (`crate::agent::steps` needs at least two). Used only when the
-/// task itself lists no steps, so a task's own numbered list still wins.
+/// The one progress basis of a delegated worker. Worker instruction, the
+/// `[progress k/N]` reporter and the agents strip all derive their step list
+/// from here, so they can never disagree.
+///
+/// Priority: the task's own numbered steps, then the dispatch plan's steps
+/// (needs at least two), else the worker declares its own `[plan N]`.
+/// A one-step dispatch plan is deliberately *not* a basis: a 1/1 bar says
+/// nothing, so such a worker is asked for no progress markers at all.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProgressBasis {
+    TaskSteps(Vec<String>),
+    Plan(Vec<String>),
+    SinglePlan,
+    SelfDeclared,
+}
+
+impl ProgressBasis {
+    /// The steps `[progress k/N]` counts; empty when there is no fixed list.
+    pub fn steps(&self) -> &[String] {
+        match self {
+            Self::TaskSteps(s) | Self::Plan(s) => s,
+            Self::SinglePlan | Self::SelfDeclared => &[],
+        }
+    }
+
+    /// The progress-format instruction appended to the worker's task (and
+    /// reinstated after compaction). Empty for a one-step plan.
+    pub fn instruction(&self) -> String {
+        match self {
+            Self::TaskSteps(s) | Self::Plan(s) => crate::agent::steps::progress_instruction(s.len()),
+            Self::SinglePlan => String::new(),
+            Self::SelfDeclared => crate::agent::steps::plan_instruction(),
+        }
+    }
+}
+
+/// Resolve the progress basis from a rendered brief and the agent dir that
+/// holds its `plan.json`.
+pub fn progress_basis(brief: &str, dir: Option<&Path>) -> ProgressBasis {
+    let steps = crate::agent::steps::task_steps(brief);
+    if !steps.is_empty() {
+        return ProgressBasis::TaskSteps(steps);
+    }
+    match dir.and_then(load_plan).map(|p| p.steps) {
+        Some(s) if s.len() >= 2 => ProgressBasis::Plan(s),
+        Some(s) if s.len() == 1 => ProgressBasis::SinglePlan,
+        _ => ProgressBasis::SelfDeclared,
+    }
+}
+
+/// The plan's steps when they would drive `[progress k/N]` (two or more).
+/// Prefer [`progress_basis`], which also applies the task-steps priority.
 pub fn plan_progress_steps(dir: &Path) -> Option<Vec<String>> {
     load_plan(dir).map(|p| p.steps).filter(|s| s.len() >= 2)
+}
+
+/// Header of the block [`pinned_context`] produces; compaction strips it
+/// from a prior summary so it is never summarised (or duplicated).
+pub const PINNED_HEADER: &str = "[Pinned dispatch context — reinstated from the brief and plan.json, not from the summary]";
+
+/// What must stay in the model's context however history is compacted: the
+/// dispatch plan, the task's progress steps and the progress-format
+/// instruction, rebuilt from the brief file and its `plan.json`. `None` when
+/// the brief cannot be read.
+pub fn pinned_context(brief_path: &Path) -> Option<String> {
+    let brief = std::fs::read_to_string(brief_path).ok()?;
+    let dir = brief_path.parent();
+    let basis = progress_basis(&brief, dir);
+    let mut out = format!("{PINNED_HEADER}\n");
+    if let ProgressBasis::TaskSteps(steps) = &basis {
+        out.push_str("\n## Task steps\n\n");
+        for (i, s) in steps.iter().enumerate() {
+            out.push_str(&format!("{}. {}\n", i + 1, escape_body(s)));
+        }
+    }
+    if let Some(plan) = dir.and_then(load_plan) {
+        out.push_str(&render_plan_section(&plan, matches!(basis, ProgressBasis::TaskSteps(_))));
+    }
+    out.push_str(&basis.instruction());
+    out.push('\n');
+    Some(out)
 }
 
 /// Write `plan.json` (0600). Best-effort on the caller's error handling:
@@ -554,7 +649,7 @@ pub fn render_brief(spec: &BriefSpec) -> String {
     if let Some(plan) = &spec.plan {
         // Between Model and the amendments marker; empty without a plan,
         // so every existing brief stays byte-identical.
-        out.push_str(&render_plan_section(plan));
+        out.push_str(&render_plan_section(plan, !crate::agent::steps::task_steps(&spec.task).is_empty()));
     }
     out.push_str("\n\n");
     out.push_str(AMENDMENTS_MARKER);
@@ -1229,6 +1324,64 @@ mod tests {
         assert_eq!(load_plan(&dir), None);
         std::fs::write(dir.join(PLAN_FILE), r#"{"v":1,"steps":[]}"#).unwrap();
         assert_eq!(load_plan(&dir), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn brief_with_plan(dir: &Path, task: &str, steps: &[&str]) -> std::path::PathBuf {
+        let mut sp = spec(task);
+        let pl = plan(steps, None, None);
+        sp.plan = Some(pl.clone());
+        write_plan(dir, &pl).unwrap();
+        let path = dir.join("brief.md");
+        std::fs::write(&path, render_brief_with_meta(&sp, &meta())).unwrap();
+        path
+    }
+
+    #[test]
+    fn three_task_steps_and_two_plan_steps_have_one_basis() {
+        let dir = crate::ScratchPath::dir("nanopi-basis-");
+        let path = brief_with_plan(&dir, "Do it:\n1. one\n2. two\n3. three", &["plan a", "plan b"]);
+        let brief = std::fs::read_to_string(&path).unwrap();
+        let basis = progress_basis(&brief, Some(&dir));
+        assert_eq!(basis, ProgressBasis::TaskSteps(vec!["one".into(), "two".into(), "three".into()]));
+        // Worker instruction counts 3, the brief's plan section does not ask for 2.
+        assert!(basis.instruction().contains("[progress k/3]"));
+        assert!(brief.contains("Progress markers count the task's own numbered steps"));
+        assert!(!brief.contains("[progress k/2]"));
+        // The pinned block (post-compaction) says the same.
+        let pin = pinned_context(&path).unwrap();
+        assert!(pin.contains("plan a") && pin.contains("[progress k/3]") && !pin.contains("[progress k/2]"));
+        assert!(pin.contains("## Task steps") && pin.contains("3. three"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan_steps_are_the_basis_when_the_task_lists_none() {
+        let dir = crate::ScratchPath::dir("nanopi-basis-");
+        let path = brief_with_plan(&dir, "Just do it", &["plan a", "plan b"]);
+        let brief = std::fs::read_to_string(&path).unwrap();
+        let basis = progress_basis(&brief, Some(&dir));
+        assert_eq!(basis.steps().len(), 2);
+        assert!(basis.instruction().contains("[progress k/2]"));
+        assert!(brief.contains("[progress k/2]"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn single_step_plan_asks_for_no_progress_anywhere() {
+        let dir = crate::ScratchPath::dir("nanopi-basis-");
+        let path = brief_with_plan(&dir, "Just do it", &["only step"]);
+        let brief = std::fs::read_to_string(&path).unwrap();
+        let basis = progress_basis(&brief, Some(&dir));
+        assert_eq!(basis, ProgressBasis::SinglePlan);
+        assert!(basis.steps().is_empty());
+        assert_eq!(basis.instruction(), "");
+        assert!(!brief.contains("[progress"), "brief must not ask for progress: {brief}");
+        assert!(brief.contains("single step"));
+        let pin = pinned_context(&path).unwrap();
+        assert!(pin.contains("only step") && !pin.contains("[progress") && !pin.contains("[plan N]"));
+        // Without a plan at all the worker declares its own.
+        assert_eq!(progress_basis("no steps", None), ProgressBasis::SelfDeclared);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
