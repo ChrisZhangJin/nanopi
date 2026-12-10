@@ -82,6 +82,9 @@ enum SlashCmd {
     /// `/feedback [on | off | recent [n] | models [n | --since DATE] | revise <ref> <verdict> [rationale]]`:
     /// task ratings (`crate::feedback`) and the recording on/off switch.
     Feedback,
+    /// `/stats tools [--all] [filter]`: the watchdog's tool duration
+    /// baseline (`tool_durations` in the feedback store).
+    Stats,
     /// `/backup export [options]` | `/backup import <file> [options]`: encrypted backup of
     /// global user data (`crate::backup`). Asks for the password in a
     /// masked modal; never touches the running session.
@@ -239,6 +242,9 @@ fn cycle_settings_row(app: &mut App, row: SettingsRow) {
     let _ = crate::settings_toml::save(&app.settings_file);
 }
 
+// TUI-only command: reserve its name locally in the plugin palette too.
+const STATS_SLASH: &str = "/stats";
+
 fn slash_items() -> Vec<MenuItem<SlashCmd>> {
     vec![
         MenuItem::new("/model", "Switch the orchestrator model (/model refresh [account] re-discovers models)", SlashCmd::Model),
@@ -247,6 +253,11 @@ fn slash_items() -> Vec<MenuItem<SlashCmd>> {
             "/feedback",
             "Task ratings: on | off | recent [n] | models [n|--since DATE] | revise <id|agent-id> <verdict> [rationale]",
             SlashCmd::Feedback,
+        ),
+        MenuItem::new(
+            STATS_SLASH,
+            "Statistics: tools [--all] [filter] (tool call durations per command class, this repo or all)",
+            SlashCmd::Stats,
         ),
         MenuItem::new(
             "/backup",
@@ -426,6 +437,7 @@ fn palette_desc(desc: &str) -> String {
 /// to know which plugin to look at.
 fn command_menu_items(cmds: &[crate::command::PluginCommand]) -> Vec<MenuItem<SlashCmd>> {
     cmds.iter()
+        .filter(|c| c.spec.name != STATS_SLASH.trim_start_matches('/'))
         .map(|c| {
             MenuItem::new(
                 format!("/{}", c.spec.name),
@@ -1281,32 +1293,14 @@ struct App {
     agent_panel_id: Option<String>,
     /// The panel's full-screen terminal and caches while it is open.
     agent_panel: Option<AgentPanel>,
-    /// One shared status check for all live agents (`crate::agent_watch`).
-    agent_watch: crate::agent_watch::Watch,
-    /// The check in flight, with the snapshot it was asked about.
-    agent_watch_task: Option<AgentWatchTask>,
-    /// The connection the check uses; cached while the agent is in its
-    /// slot, since a running turn takes it out.
-    agent_watch_conn: Option<(String, String, String)>,
-    /// Watch lines waiting for an idle moment to be printed.
+    /// The session's connection `(model, base_url, api_key)`, cached on
+    /// the tick while the agent is in its slot, since a running turn takes
+    /// it out (Dream can then start mid-turn).
+    session_conn: Option<(String, String, String)>,
+    /// Watchdog lines waiting for an idle moment to be printed.
     agent_watch_lines: Vec<(String, Color)>,
-    /// Deterministic warnings already printed (`agent:warning`), so none repeats.
-    agent_watch_warned: std::collections::HashSet<String>,
-    /// When the deterministic warning scan last ran (file reads), so a
-    /// 120 ms UI tick does at most one snapshot per interval.
-    agent_watch_scan_due: Option<std::time::Instant>,
-    /// The watched-set of the last "check unavailable" line: the line prints
-    /// once per state, not again on every 120 s retry while nothing changed.
-    agent_watch_unavailable_seen: Option<Vec<String>>,
-    /// Per-agent live timeline readers, filled by the background poll
-    /// (`poll_agent_timelines`); the UI tick only copies their last view.
-    agent_timelines: std::collections::HashMap<String, AgentTimelineCache>,
-    /// Deterministic watchdog dedup state (design §3.1). Memory only.
-    agent_watchdog: crate::agent_watch::WatchdogNotifier,
-    /// Per-process key for argument fingerprints (design §3.2). Memory only.
-    agent_watchdog_key: crate::agent_watch::RunKey,
-    /// Resolved `[watchdog]` policy, loaded at startup (`config::WatchdogConfig`).
-    watchdog_cfg: crate::config::WatchdogConfig,
+    /// Deterministic watchdog state (`crate::watchdog::runner`). Memory only.
+    watchdog: crate::watchdog::WatchdogState,
     settings_menu: Option<MenuState<SettingsRow>>,
     keybindings_menu: Option<MenuState<crate::keys::ActionId>>,
     capture_key_for: Option<crate::keys::ActionId>,
@@ -1663,17 +1657,9 @@ impl App {
             agents_picker: None,
             agent_panel_id: None,
             agent_panel: None,
-            agent_watch: crate::agent_watch::Watch::default(),
-            agent_watch_task: None,
-            agent_watch_conn: None,
+            session_conn: None,
             agent_watch_lines: Vec::new(),
-            agent_watch_warned: std::collections::HashSet::new(),
-            agent_watch_scan_due: None,
-            agent_watch_unavailable_seen: None,
-            agent_timelines: std::collections::HashMap::new(),
-            agent_watchdog: crate::agent_watch::WatchdogNotifier::default(),
-            agent_watchdog_key: crate::agent_watch::RunKey::random(),
-            watchdog_cfg,
+            watchdog: crate::watchdog::WatchdogState::new(watchdog_cfg),
             settings_menu: None,
             keybindings_menu: None,
             capture_key_for: None,
@@ -1933,6 +1919,8 @@ enum KeyAction {
     SwapModel(ModelChoice),
     Account(String),
     Feedback(String),
+    /// `/stats …` (raw argument string).
+    Stats(String),
     Backup(String),
     /// A decision in the backup import review overlay.
     BackupImport(crate::mode::backup_import::ImportEvent),
@@ -3014,6 +3002,9 @@ fn argument_candidates_cached(
             ("recent", "Show the latest ratings (with the model that did each task)"),
             ("models", "Per-model summary: [n | --since YYYY-MM-DD]"),
             ("revise", "Correct a rating: <id|agent-id> <verdict> [rationale]"),
+        ]),
+        STATS_SLASH => (SlashCmd::Stats, &[
+            ("tools", "Tool call durations per class: [--all] [filter]"),
         ]),
         "/backup" => (SlashCmd::Backup, &[
             ("export", "Write a timestamped encrypted backup in the current directory (asks for a password)"),
@@ -4179,6 +4170,7 @@ fn dispatch_slash(cmd: SlashCmd, arg: String) -> KeyAction {
         }
         SlashCmd::Account => KeyAction::Account(arg),
         SlashCmd::Feedback => KeyAction::Feedback(arg),
+        SlashCmd::Stats => KeyAction::Stats(arg),
         SlashCmd::Backup => KeyAction::Backup(arg),
         SlashCmd::NewSession => KeyAction::NewSession,
         SlashCmd::Resume => KeyAction::OpenResumePicker,
@@ -4732,6 +4724,17 @@ fn handle_feedback_command(term: &mut Term, arg: &str) -> Result<bool> {
     Ok(toggled)
 }
 
+/// Output of `/stats …` for a session in `cwd` (the current repo is the
+/// directory name of its repo root, as the baseline records it).
+fn stats_command_lines(arg: &str, cwd: &std::path::Path) -> Vec<String> {
+    match crate::feedback::parse_stats_args(arg) {
+        crate::feedback::StatsCmd::Tools { all, filter } => {
+            crate::feedback::tool_stats_lines(&crate::watchdog::repo_name(cwd), all, filter.as_deref())
+        }
+        crate::feedback::StatsCmd::Usage(msg) => msg.lines().map(str::to_string).collect(),
+    }
+}
+
 // ─────────────────────────────────────────────────────────────────────
 // Main event loop
 // ─────────────────────────────────────────────────────────────────────
@@ -5056,8 +5059,8 @@ async fn run_app(
                 app.agents_view.refresh(&registry_snapshot, std::time::Instant::now());
                 let became_empty = !was_empty && app.agents_view.is_empty();
                 reset_strip_expanded_on_became_empty(app, became_empty);
-                // One shared status check for every live agent.
-                let watch_wrote_scrollback = poll_agent_watch(term, app, &agent_slot, idle)?;
+                // Deterministic watchdog over every live agent.
+                let watch_wrote_scrollback = poll_watchdog(term, app, &agent_slot, idle)?;
                 poll_agent_timelines(app, &registry_snapshot);
                 // The live agent panel follows its agent's transcript.
                 if let Some(p) = app.agent_panel.as_mut() {
@@ -5079,7 +5082,6 @@ async fn run_app(
                     || !app.agents_view.is_empty()
                     || became_empty
                     || app.agent_panel.is_some()
-                    || app.agent_watch.active()
                     || watch_wrote_scrollback
                     || compact_visible
                     || compact_was_visible
@@ -5498,14 +5500,14 @@ async fn handle_action(
                 return Ok(());
             }
             // During a turn the agent is out of its slot; the connection
-            // the status checks cached serves just as well, so Dream can
-            // start mid-turn.
+            // cached on the tick serves just as well, so Dream can start
+            // mid-turn.
             let conn = agent_slot
                 .lock()
                 .await
                 .as_ref()
                 .map(|a| (a.model.clone(), a.base_url.clone(), a.api_key.clone()))
-                .or_else(|| app.agent_watch_conn.clone());
+                .or_else(|| app.session_conn.clone());
             let Some((model, base_url, api_key)) = conn else {
                 return goal_line(term, "dream: a turn is in flight — try again once it finishes", Color::Yellow);
             };
@@ -5712,6 +5714,7 @@ async fn handle_action(
                 sync_feedback_switch();
             }
         }
+        KeyAction::Stats(arg) => command_lines(term, stats_command_lines(&arg, &app.cwd))?,
         KeyAction::Account(arg) => {
             let mut slot = agent_slot.lock().await;
             let mutating = matches!(arg.split_whitespace().next(), Some("add" | "edit" | "remove" | "import"));
@@ -7972,30 +7975,9 @@ fn loop_status_lines(app: &App, now: std::time::Instant) -> Vec<String> {
     out
 }
 
-/// The shared agent status check, for the agents strip's header.
-fn agent_watch_text(app: &App, now: std::time::Instant) -> Option<String> {
-    if !app.agent_watch.active() {
-        return None;
-    }
-    Some(match app.agent_watch.next_check() {
-        Some(t) => format!(
-            "⊙ next check {}",
-            crate::goal::format_duration(std::time::Duration::from_secs(t.saturating_duration_since(now).as_secs()))
-        ),
-        None => "⊙ checking…".to_string(),
-    })
-}
-
 /// Footer segments for an active goal and loop.
 fn goal_loop_segments(app: &App, now: std::time::Instant) -> Vec<String> {
     let mut out = Vec::new();
-    // The agents strip's header shows the shared status check; the
-    // footer only does when there is no strip to show it.
-    if app.agents_view.is_empty() {
-        if let Some(w) = agent_watch_text(app, now) {
-            out.push(w);
-        }
-    }
     if app.background_pending {
         out.push(if live_agents(crate::agent_registry::global().as_deref()) > 0 {
             "◐ to background after agents report".to_string()
@@ -8913,345 +8895,68 @@ fn sync_wakeup_tool(app: &mut App, agent_slot: &Arc<Mutex<Option<Agent>>>, pace:
     app.wakeup_tool_on = !wanted.is_empty() && a.registry.get(wanted).is_some();
 }
 
-// ── shared agent status check ─────────────────────────────────────────
+// ── deterministic watchdog ────────────────────────────────────────────
 
-/// One worker's timeline reader and its last view (design §2.4). Memory only.
-pub struct AgentTimelineCache {
-    dir: std::path::PathBuf,
-    /// Reader and line buffer. `None` while a read is running on the blocking
-    /// pool; they come back with the result.
-    state: Option<(crate::agent::worker_timeline::TimelineReader, Vec<crate::agent::worker_timeline::TimelineLine>)>,
-    /// The read in flight, if any.
-    pending: Option<tokio::task::JoinHandle<TimelineRead>>,
-    /// When the journal was last read; gates the next read (1 s / 5 s).
-    last_read: Option<std::time::Instant>,
-    /// The last view. `None` for a legacy worker (no journal on disk).
-    pub view: Option<crate::agent::worker_timeline::LiveView>,
-    /// Retry counters derived from the journal (`agent_watch::retry_counters`).
-    pub counters: (u64, u64, u64),
-    /// p90 of the active tool/job (its own tool, class and mode) from the
-    /// local baseline, when known (finding 19).
-    pub tool_p90: Option<u64>,
-    /// Reconciled unknown share, unknown ms and coverage ms (`unknown_high`).
-    pub unknown: Option<(Option<f64>, u64, u64)>,
-    /// Calls already recorded to the baseline (keyed hashes, memory only).
-    pub recorded: crate::agent_watch::RecordedCalls,
-    /// Consecutive edit/write failures and identical failing calls, read
-    /// from the transcript tail (`agent_watch::failure_runs`). Memory only.
-    pub failure_runs: (u64, u64),
-    /// `unknown_high` share computed from the in-memory lines (finding 10).
-    /// Travels with the read like `recorded`.
-    unknown_cache: crate::agent_watch::UnknownCache,
-}
-
-/// What one blocking timeline read hands back to the UI tick.
-type TimelineRead = (
-    crate::agent::worker_timeline::TimelineReader,
-    Vec<crate::agent::worker_timeline::TimelineLine>,
-    crate::agent::worker_timeline::LiveView,
-    (u64, u64, u64),
-    (u64, u64),
-    Option<u64>,
-    Option<(Option<f64>, u64, u64)>,
-    crate::agent_watch::RecordedCalls,
-    crate::agent_watch::UnknownCache,
-);
-
-/// `~/.nanopi/cache`, where the local baseline and its key live (design §3.2).
-fn baseline_dir() -> Option<std::path::PathBuf> {
-    crate::paths::nanopi_home().map(|h| h.join("cache"))
-}
-
-/// Repo label for the baseline scope: the worker's working directory from its
-/// transcript `session` line. Hashed by the caller before use; never stored.
-/// Without a session line the worker directory itself stands in.
-fn repo_label(dir: &std::path::Path) -> String {
-    crate::mode::agents_strip::worker_cwd(&dir.join("transcript.jsonl"))
-        .unwrap_or_else(|| dir.to_string_lossy().into_owned())
-}
-
-/// Refresh the per-agent timeline caches for this tick (design §2.4). The UI
-/// tick never reads files here: reads run on the blocking pool, gated by
-/// `agent_watch::timeline_scan_due`, and their results are taken on a later
-/// tick. The view is then copied into each `AgentInfo`.
+/// Refresh the per-agent timeline caches for this tick and publish each
+/// live view into the strip (`watchdog::poll_timelines`). A worker with no
+/// timeline keeps `live: None`, so the legacy text applies (T20).
 fn poll_agent_timelines(app: &mut App, snapshot: &[crate::agent_registry::AgentEntry]) {
-    let now = std::time::Instant::now();
     let visible: std::collections::HashSet<String> = app.agents_view.agents().iter()
         .filter(|a| !a.state.is_terminal())
         .map(|a| a.id.clone())
         .collect();
-    app.agent_timelines.retain(|id, _| snapshot.iter().any(|e| &e.id == id));
-    for entry in snapshot {
-        let live = !entry.state.is_terminal();
-        let is_visible = visible.contains(&entry.id);
-        let cache = app.agent_timelines.entry(entry.id.clone()).or_insert_with(|| AgentTimelineCache {
-            dir: entry.dir.clone(),
-            state: Some((crate::agent::worker_timeline::TimelineReader::new(&entry.dir), Vec::new())),
-            pending: None,
-            last_read: None,
-            view: None,
-            counters: (0, 0, 0),
-            failure_runs: (0, 0),
-            tool_p90: None,
-            unknown: None,
-            recorded: crate::agent_watch::RecordedCalls::default(),
-            unknown_cache: crate::agent_watch::UnknownCache::default(),
-        });
-        // Collect a finished read first: it hands back the reader and lines.
-        if cache.pending.as_ref().is_some_and(|h| h.is_finished()) {
-            if let Some(handle) = cache.pending.take() {
-                match futures_util::FutureExt::now_or_never(handle) {
-                    Some(Ok((reader, lines, view, counters, runs, p90, unknown, seen, unknown_cache))) => {
-                        cache.recorded = seen;
-                        cache.unknown_cache = unknown_cache;
-                        cache.unknown = unknown;
-                        cache.tool_p90 = p90;
-                        cache.counters = counters;
-                        cache.failure_runs = runs;
-                        cache.state = Some((reader, lines));
-                        cache.view = Some(view);
-                    }
-                    // A panicked read lost its reader; start again from byte 0.
-                    // The journal's `(proc, seq)` keys keep a repeat harmless.
-                    _ => cache.state = Some((crate::agent::worker_timeline::TimelineReader::new(&cache.dir), Vec::new())),
-                }
-            }
-        }
-        if cache.pending.is_some() || !crate::agent_watch::timeline_scan_due(cache.last_read, now, is_visible, live) {
-            continue;
-        }
-        let Some((mut reader, mut lines)) = cache.state.take() else { continue };
-        cache.last_read = Some(now);
-        let dir = cache.dir.clone();
-        let now_mono = crate::agent::worker_timeline::mono_now();
-        let key = app.agent_watchdog_key.clone_handle();
-        let transcript = dir.join("transcript.jsonl");
-        let mut seen = std::mem::take(&mut cache.recorded);
-        let mut unknown_cache = std::mem::take(&mut cache.unknown_cache);
-        cache.pending = Some(tokio::task::spawn_blocking(move || {
-            let view = crate::agent_watch::read_timeline(&dir, &mut reader, &mut lines, now_mono);
-            let counters = crate::agent_watch::retry_counters(&lines, now_mono);
-            let runs = crate::agent_watch::failure_runs(&transcript, &key, 0);
-            let base = baseline_dir();
-            let local = base.as_ref().map(|b| crate::agent_watch::local_key(&b.join("baseline.key")).unwrap_or_default());
-            let repo = repo_label(&dir);
-            // Successful durations feed the local baseline (design §3.2,
-            // §6.7): foreground calls from the transcript, job lanes from the
-            // journal under `mode: "job"` (finding 19). Best-effort.
-            if let (Some(base), Some(local)) = (&base, &local) {
-                let path = base.join("tool-durations.json");
-                let samples = crate::agent_watch::completed_durations(&transcript, local, &repo, 0);
-                crate::agent_watch::update_baseline(&path, &samples, &mut seen, now_mono);
-                let jobs = crate::agent_watch::completed_job_durations(&lines, &transcript, local, &repo);
-                crate::agent_watch::update_baseline_mode(&path, &jobs, &mut seen, now_mono, "job");
-            }
-            // p90 of the span `tool_overrun` judges, by its own tool, class
-            // and mode (finding 19), read back from the baseline.
-            let p90 = match (&base, &local, crate::mode::agents_strip::worker_cwd(&transcript)) {
-                (Some(base), Some(local), Some(_)) => crate::agent_watch::active_baseline_key(&view, &lines, &transcript)
-                    .and_then(|k| crate::agent_watch::active_p90(&base.join("tool-durations.json"), local, &repo, &k)),
-                _ => None,
-            };
-            // Reconciled unknown share (design §5.1, §3.2 unknown_high) from
-            // the lines already in memory — never a full journal re-read
-            // (finding 10).
-            let unknown = crate::agent_watch::unknown_share(&lines, &mut unknown_cache, std::time::Instant::now());
-            (reader, lines, view, counters, runs, p90, unknown, seen, unknown_cache)
-        }));
-    }
-    // Publish the last view of each live agent into the strip. A worker with
-    // no timeline keeps `live: None`, so the legacy text applies (T20).
+    crate::watchdog::poll_timelines(&mut app.watchdog, snapshot, &visible);
     for info in app.agents_view.agents_mut() {
-        if let Some(cache) = app.agent_timelines.get(&info.id) {
+        if let Some(cache) = app.watchdog.timelines.get(&info.id) {
             info.live = cache.view.clone();
         }
+        // Watchdog info findings are shown in place only (row marker and
+        // panel line), never in the scrollback or the orchestrator's outbox.
+        info.watch_note = app.watchdog.info_marker(&info.id);
+        // The running tool's usual duration, when its class has a baseline.
+        info.tool_expect = app.watchdog.expect_hint(&info.id);
+    }
+    if let Some(p) = app.agent_panel.as_mut() {
+        p.view.watch_note = app.watchdog.info_line(&p.view.id);
+        p.view.tool_expect = snapshot.iter().any(|e| e.id == p.view.id && !e.state.is_terminal())
+            .then(|| app.watchdog.expect_line(&p.view.id)).flatten();
     }
 }
 
-type AgentWatchResult = Result<(crate::agent_watch::Decision, crate::event::Usage), String>;
-
-struct AgentWatchTask {
-    handle: tokio::task::JoinHandle<AgentWatchResult>,
-    statuses: Vec<crate::agent_watch::AgentStatus>,
-}
-
-/// Called on every tick: start, run and stop the one watcher that checks
-/// on all live agents. Lines are queued and printed only when idle, so a
-/// check never cuts into a streaming reply.
-fn poll_agent_watch(
+/// Called on every tick: run the deterministic watchdog scan
+/// (`watchdog::scan`) and queue its lines; they are printed only when idle,
+/// so a report never cuts into a streaming reply. Only warnings reach the
+/// scrollback, and each warning's first report also goes to the
+/// orchestrator's outbox through the registry; info findings are shown on
+/// the agent's strip row and panel instead (`poll_agent_timelines`).
+fn poll_watchdog(
     term: &mut Term,
     app: &mut App,
     agent_slot: &Arc<Mutex<Option<Agent>>>,
     idle: bool,
 ) -> Result<bool> {
-    use crate::agent_watch::{Step, RETRY_DELAY};
-    let now = std::time::Instant::now();
     if let Ok(g) = agent_slot.try_lock() {
         if let Some(a) = g.as_ref() {
-            app.agent_watch_conn = Some((a.model.clone(), a.base_url.clone(), a.api_key.clone()));
-        }
-    }
-    // A finished check: schedule the next one on the model's word.
-    if app.agent_watch_task.as_ref().is_some_and(|t| t.handle.is_finished()) {
-        let task = app.agent_watch_task.take().expect("checked");
-        let result = futures_util::FutureExt::now_or_never(task.handle)
-            .unwrap_or_else(|| Ok(Err("agent status check did not finish".into())))
-            .unwrap_or_else(|e| Err(format!("agent status check failed: {e}")));
-        match result {
-            Ok((d, _usage)) => {
-                let next = crate::goal::format_duration(d.delay);
-                app.agent_watch_lines.push((format!("⊙ agents: {} running · next check in {next}", task.statuses.len()), Color::DarkGray));
-                for st in &task.statuses {
-                    let colour = if d.stuck.contains(&st.id) { Color::Yellow } else { Color::DarkGray };
-                    let mark = if d.stuck.contains(&st.id) { " · looks stuck" } else { "" };
-                    app.agent_watch_lines.push((format!("{}{mark}", crate::agent_watch::status_line(st)), colour));
-                }
-                if let Some(n) = &d.note {
-                    app.agent_watch_lines.push((format!("  {n}"), Color::Indexed(108)));
-                }
-                app.agent_watch.checked(d.delay, d.note, now);
-            }
-            Err(e) => {
-                app.agent_watch_lines.push((
-                    format!("⊙ agent status check failed ({e}); next try in {}", crate::goal::format_duration(RETRY_DELAY)),
-                    Color::DarkGray,
-                ));
-                app.agent_watch.checked(RETRY_DELAY, None, now);
-            }
+            app.session_conn = Some((a.model.clone(), a.base_url.clone(), a.api_key.clone()));
         }
     }
     let snap = crate::agent_registry::global().map(|r| r.snapshot()).unwrap_or_default();
-    let live = snap.iter().filter(|e| !e.state.is_terminal()).count();
-    // Deterministic warnings run on every tick, not only on the model's
-    // schedule, so a failing worker is reported promptly. Each warning is
-    // queued once per failure state (`id:warning`), so nothing repeats.
-    // The scan reads files, so it runs at most once per WARNING_SCAN_INTERVAL,
-    // not on every 120 ms tick. A failure still surfaces within one interval.
-    if crate::agent_watch::warning_scan_due(app.agent_watch_scan_due, now, live) {
-        app.agent_watch_scan_due = Some(now);
-        let statuses = crate::agent_watch::snapshot(&snap, now);
-        let mut thresholds = crate::agent_watch::Thresholds::from_config(&app.watchdog_cfg);
-        // stream_silence: max(floor, 0.5 x the adapter's idle timeout) (design §3.2).
-        let idle_secs = std::env::var("NANOPI_STREAM_IDLE_TIMEOUT_SECS").ok().and_then(|v| v.trim().parse::<u64>().ok());
-        thresholds.stream_silence_ms = crate::agent_watch::stream_silence_threshold(thresholds.stream_silence_ms, idle_secs);
-        let mut findings = Vec::new();
-        for st in &statuses {
-            // New rules supersede the legacy warning when a live view exists
-            // (design §3.3); legacy workers keep `deterministic_warning`.
-            let view = app.agent_timelines.get(&st.id).and_then(|c| c.view.clone());
-            match view {
-                Some(view) if app.watchdog_cfg.enabled => {
-                    let (retries, wait, cont) = app.agent_timelines.get(&st.id).map_or((0, 0, 0), |c| c.counters);
-                    let (edit, same) = app.agent_timelines.get(&st.id).map_or((0, 0), |c| c.failure_runs);
-                    let ev = crate::agent_watch::Evidence {
-                        agent: st.id.clone(),
-                        // Suspend/resume or a wall-clock step in the live
-                        // process: heartbeat rules hold off (design T25).
-                        clock_jump: view.clock_jump,
-                        view: Some(view),
-                        retries_10m: retries,
-                        retry_wait_ms: wait,
-                        continuations: cont,
-                        tool_has_output: app.agent_timelines.get(&st.id).and_then(|c| c.view.as_ref()).is_some_and(crate::agent_watch::tool_has_output),
-                        edit_failures: edit,
-                        same_call_failures: same,
-                        unknown_pct: app.agent_timelines.get(&st.id).and_then(|c| c.unknown).and_then(|u| u.0),
-                        unknown_ms: app.agent_timelines.get(&st.id).and_then(|c| c.unknown).map_or(0, |u| u.1),
-                        coverage_ms: app.agent_timelines.get(&st.id).and_then(|c| c.unknown).map_or(0, |u| u.2),
-                        tool_p90_ms: app.agent_timelines.get(&st.id).and_then(|c| c.tool_p90),
-                        exiting: snap.iter().any(|e| e.id == st.id && e.finished.is_some_and(|t| now.saturating_duration_since(t) < std::time::Duration::from_secs(2))),
-                        ..Default::default()
-                    };
-                    findings.extend(crate::agent_watch::evaluate(&ev, &thresholds));
-                }
-                Some(_) => {}
-                None => {
-                    if let Some(w) = crate::agent_watch::deterministic_warning(st) {
-                        let key = format!("{}:{w}", st.id);
-                        if !app.agent_watch_warned.contains(&key) {
-                            app.agent_watch_lines.push((format!("⚠ {} · {w}", st.id), Color::Yellow));
-                            app.agent_watch_warned.insert(key);
-                        }
-                    }
-                }
-            }
-        }
-        // Dedup per `(dispatch, rule, scope)` (design §3.1): each finding
-        // carries its real dispatch id and span/lane scope; "watchdog" only
-        // names this scan group. Notify only: nothing is cancelled, killed or
-        // steered. Each report goes to the scrollback and, as one
-        // batched note, to the orchestrator's outbox (the agent-report channel).
-        let notices = app.agent_watchdog.observe("watchdog", &findings, now);
-        for notice in notices {
-            match notice {
-                crate::agent_watch::Notice::Report { message, severity, .. } => {
-                    let colour = if severity == crate::agent_watch::Severity::Warn { Color::Yellow } else { Color::DarkGray };
-                    app.agent_watch_lines.push((format!("⊙ {message}"), colour));
-                    if let Some(reg) = crate::agent_registry::global() {
-                        reg.push_entry(format!("[watchdog] {message}"));
-                    }
-                }
-                crate::agent_watch::Notice::Cleared { message, .. } => {
-                    app.agent_watch_lines.push((format!("⊙ {message}"), Color::DarkGray));
-                }
-            }
+    let idle_secs = std::env::var("NANOPI_STREAM_IDLE_TIMEOUT_SECS").ok().and_then(|v| v.trim().parse::<u64>().ok());
+    let out = crate::watchdog::scan(&mut app.watchdog, &snap, std::time::Instant::now(), idle_secs);
+    for (text, tone) in out.lines {
+        let colour = match tone {
+            crate::watchdog::Tone::Warn => Color::Yellow,
+            crate::watchdog::Tone::Info => Color::DarkGray,
+        };
+        app.agent_watch_lines.push((text, colour));
+    }
+    if let Some(reg) = crate::agent_registry::global() {
+        for note in out.registry {
+            reg.push_entry(note);
         }
     }
-    match app.agent_watch.tick(live, now) {
-        Step::Nothing => {}
-        Step::Started => app.agent_watch_lines.push((
-            format!(
-                "⊙ watching running agents — one shared status check for all of them, first in {}",
-                crate::goal::format_duration(crate::agent_watch::FIRST_DELAY)
-            ),
-            Color::DarkGray,
-        )),
-        Step::Stopped => app.agent_watch_lines.push(("⊙ all agents finished — status checks stopped".into(), Color::DarkGray)),
-        Step::Check => {
-            let statuses = crate::agent_watch::snapshot(&snap, now);
-            // The reviewer must differ from every watched model.
-            // An agent with no route record runs on the parent's own model, so
-            // that model counts as watched too.
-            let parent = crate::tool::agent::installed_launch_spec().and_then(|s| s.parent);
-            let watched: Vec<(String, String)> = statuses.iter().filter_map(|st| {
-                let e = snap.iter().find(|e| e.id == st.id)?;
-                Some(match (&e.route.account, &e.route.model) {
-                    (Some(a), Some(m)) => (a.clone(), m.clone()),
-                    _ => parent.as_ref().map(|p| (p.account_id.clone(), p.model.clone()))?,
-                })
-            }).collect();
-            let reviewer = independent_reviewer(&watched);
-            match (reviewer, statuses.is_empty()) {
-                (Some(model), false) => {
-                    let provider = reviewer_provider(&model);
-                    let asked = statuses.clone();
-                    let handle = tokio::spawn(async move { crate::agent_watch::check(provider.as_ref(), &asked).await });
-                    app.agent_watch_task = Some(AgentWatchTask { handle, statuses });
-                }
-                (None, false) => {
-                    // One line per stuck state, not one per retry: while the
-                    // same agents stay live and nothing else changes, a repeat
-                    // check only reschedules, without printing again. A new
-                    // agent, an agent leaving, or a changed route makes the
-                    // state new, so the line shows once for that state.
-                    let state_key: Vec<String> = watched.iter().map(|(a, m)| format!("{a}/{m}")).collect();
-                    if app.agent_watch_unavailable_seen.as_deref() != Some(&state_key) {
-                        app.agent_watch_lines.push((crate::agent_watch::UNAVAILABLE_LINE.into(), Color::DarkGray));
-                        app.agent_watch_unavailable_seen = Some(state_key);
-                    }
-                    app.agent_watch.checked(RETRY_DELAY, None, now);
-                }
-                _ => {
-                    // A reviewer was found (or nothing is live any more): a
-                    // later unavailable state may print again.
-                    app.agent_watch_unavailable_seen = None;
-                    app.agent_watch.checked(RETRY_DELAY, None, now);
-                }
-            }
-        }
-    }
-    // Inserting scrollback clears the inline dock, even if the watcher
-    // has already stopped and there will be no further animated frames.
+    // Inserting scrollback clears the inline dock, even when no further
+    // animated frames follow.
     let wrote_scrollback = idle && !app.agent_watch_lines.is_empty();
     if wrote_scrollback {
         for (text, colour) in std::mem::take(&mut app.agent_watch_lines) {
@@ -10266,100 +9971,10 @@ async fn finish_model_probe(term: &mut Term, app: &mut App, agent_slot: &Arc<Mut
     redraw(term, app)
 }
 
-/// The endpoint of a reviewer model for the watcher's own check. Its model
-/// NAME differs from every watched agent's (in any account) and it is not
-/// health-blocked or user-disabled. That is all it guarantees: it may share a
-/// gateway, account or base URL with a watched worker, so it is a *different
-/// model*, not independent infrastructure. Returns `None` when no such model
-/// can be resolved; the caller then calls no model at all.
-///
-/// The endpoint is kept COMPLETE — account id, `api_kind`, vendor and
-/// `inline_think_tags`, not just model/URL/key — because the status check
-/// must speak the reviewer's account protocol and log latency under that
-/// account, never the main session's (see [`reviewer_provider`]).
-type ReviewerEndpoint = crate::account::ResolvedEndpoint;
-
-fn independent_reviewer(watched: &[(String, String)]) -> Option<ReviewerEndpoint> {
-    let spec = crate::tool::agent::installed_launch_spec()?;
-    independent_reviewer_with(watched, &spec, spec.routing.as_deref(), crate::agent_registry::global().as_deref())
-}
-
-/// [`independent_reviewer`] with its process-global inputs passed in, so
-/// tests need no installed launch spec or global registry (the same seam
-/// as `pick_follow_up_with_registry`).
-fn independent_reviewer_with(
-    watched: &[(String, String)],
-    spec: &crate::tool::agent::ChildLaunchSpec,
-    routing: Option<&crate::worker_routing::WorkerRouting>,
-    reg: Option<&crate::agent_registry::AgentRegistry>,
-) -> Option<ReviewerEndpoint> {
-    let routing = routing?;
-    let parent = spec.parent.as_ref()?;
-    // The eligible pool: profile/project policy already applied (`allows`).
-    // Candidates are filtered through the same block rules dispatch uses
-    // (disabled models, account circuit, provider health, budget), so the
-    // watcher never picks a model a worker could not run on.
-    let eligible = routing.ranked(None);
-    let candidates: Vec<crate::agent_watch::Candidate> = eligible.iter()
-        .map(|m| crate::agent_watch::Candidate { account: m.account.clone(), model: m.model.clone() })
-        .collect();
-    let blocked = |account: &str, model: &str| match reg {
-        Some(reg) => crate::tool::agent::worker_block_for_watch(reg, spec, account, model).is_some(),
-        None => true,
-    };
-    let pick = crate::agent_watch::pick_reviewer(&candidates, watched, &blocked)?;
-    let m = eligible.iter().find(|m| m.account == pick.account && m.model == pick.model)?;
-    let ep = routing.endpoint(parent, m, |k| std::env::var(k).ok()).ok()?;
-    Some(ep)
-}
-
 fn session_provider(app: &App, base_url: &str, api_key: &str, model: &str) -> Box<dyn crate::agent::loop_::Provider> {
     let vendor = crate::vendor::pick_vendor(app.cfg_provider.as_deref(), Some(base_url), model);
     let provider = crate::provider::build(app.api_kind, base_url, api_key, model, Some(vendor), app.inline_think_tags);
     crate::provider::latency::wrap(provider, crate::paths::nanopi_home(), &app.account_id, model)
-}
-
-/// Build the watcher's status-check provider from the reviewer endpoint's
-/// OWN settings: its account's `api_kind`, vendor and `inline_think_tags`,
-/// with latency recorded under that account — not the main session's
-/// `App`, which describes a different account. Reusing the session's
-/// protocol for a reviewer on another account speaks the wrong wire (an
-/// `api_kind=anthropic` account checked through an openai session POSTs
-/// `/chat/completions` and 404s) and logs the time under
-/// `default/<model>` instead of the account that served it.
-///
-/// The inputs are split into [`ReviewerProviderParams`] so a test can
-/// assert them without a live request.
-fn reviewer_provider(ep: &ReviewerEndpoint) -> Box<dyn crate::agent::loop_::Provider> {
-    let p = reviewer_provider_params(ep);
-    let vendor = crate::vendor::pick_vendor(p.provider.as_deref(), Some(&p.base_url), &p.model);
-    let provider = crate::provider::build(p.kind, &p.base_url, &p.api_key, &p.model, Some(vendor), p.inline_think_tags);
-    crate::provider::latency::wrap(provider, crate::paths::nanopi_home(), &p.account_id, &p.model)
-}
-
-/// What [`reviewer_provider`] feeds `provider::build` and `latency::wrap`,
-/// taken verbatim from the reviewer's own endpoint. No `Debug`: it holds
-/// the reviewer's API key.
-struct ReviewerProviderParams {
-    kind: Option<crate::provider::ApiKind>,
-    base_url: String,
-    api_key: String,
-    model: String,
-    provider: Option<String>,
-    inline_think_tags: Option<bool>,
-    account_id: String,
-}
-
-fn reviewer_provider_params(ep: &ReviewerEndpoint) -> ReviewerProviderParams {
-    ReviewerProviderParams {
-        kind: crate::provider::ApiKind::from_config_opt(ep.api_kind.as_deref()),
-        base_url: ep.base_url.clone(),
-        api_key: ep.api_key.clone(),
-        model: ep.model.clone(),
-        provider: ep.provider.clone(),
-        inline_think_tags: ep.inline_think_tags,
-        account_id: ep.account_id.clone(),
-    }
 }
 
 fn swap_endpoint(app: &mut App, a: &mut Agent, ep: &crate::account::ResolvedEndpoint) {
@@ -12697,7 +12312,6 @@ fn draw_dock(buf: &mut Buffer, area: Rect, app: &App) {
             term_rows: app.term_rows,
             toggle_key_label,
             now,
-            watch: agent_watch_text(app, now),
         };
         agents_strip::draw_agents_strip(buf, chunks[5], &app.agents_view, &opts);
     }
@@ -14648,6 +14262,48 @@ mod tests {
         }
     }
 
+    /// `/stats` is in the slash menu; Tab completes only its `tools`
+    /// subcommand; Enter dispatches the raw argument.
+    #[test]
+    fn stats_is_registered_with_the_tools_subcommand_only() {
+        let item = slash_items().into_iter().find(|i| i.label == "/stats").expect("/stats in the menu");
+        assert_eq!(item.payload, SlashCmd::Stats);
+        assert!(command_menu_items(&[fake_command("stats", "fixture")]).is_empty());
+        let (prefix, rows) = argument_candidates("/stats ", None, "work").unwrap();
+        assert_eq!(prefix, "/stats ");
+        assert_eq!(rows.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(), ["tools"]);
+        let (_, rows) = argument_candidates("/stats to", None, "work").unwrap();
+        assert_eq!(rows[0].label, "tools");
+        assert!(argument_candidates("/stats mo", None, "work").is_none(), "no model-response");
+        for (text, arg) in [("/stats tools", "tools"), ("/stats tools --all cargo", "tools --all cargo")] {
+            let mut app = mkapp();
+            seed_input(&mut app, text);
+            match interpret_key(&mut app, KeyEvent::from(KeyCode::Enter)) {
+                KeyAction::Stats(a) => assert_eq!(a.trim(), arg, "{text}"),
+                other => panic!("{text:?} dispatched {other:?}"),
+            }
+        }
+    }
+
+    /// `/stats` output for the session's repo (its root directory name).
+    #[test]
+    fn stats_command_lines_use_the_session_repo() {
+        let _home = crate::TempNanopiHome::new();
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path().join("shop");
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join("web")).unwrap();
+        assert!(stats_command_lines("tools", &root.join("web"))[0].contains("for repo `shop`"));
+        let mut store = crate::feedback::Store::open_default().unwrap();
+        store.record_tool_durations(&[crate::feedback::ToolSample {
+            repo: "shop".into(), tool: "bash".into(), class: "npm test".into(), ms: 45_000,
+        }], 1).unwrap();
+        let out = stats_command_lines("tools", &root.join("web"));
+        assert!(out[1].contains("npm test") && out[1].contains("45s"), "{out:?}");
+        assert_eq!(stats_command_lines("", &root), vec![crate::feedback::STATS_USAGE.to_string()]);
+        assert_eq!(stats_command_lines("bogus", &root).len(), 2);
+    }
+
     #[test]
     fn profile_delete_completion_only_suggests_deletable_profiles() {
         let home = tempfile::tempdir().unwrap();
@@ -15157,6 +14813,7 @@ mod tests {
 
         let from_palette: BTreeSet<String> = slash_items()
             .iter()
+            .filter(|it| it.label != STATS_SLASH) // reserved locally by command_menu_items
             .map(|it| it.label.trim_start_matches('/').to_string())
             .collect();
         let reserved: BTreeSet<String> = crate::command::RESERVED_COMMAND_NAMES
@@ -19457,147 +19114,6 @@ pool = ['alpha/*', 'beta/org/custom', 'missing/m']
         ] {
             assert_eq!(sudo_key_decision(ignored), None, "{ignored:?}");
         }
-    }
-
-    // ── watcher reviewer selection (independent_reviewer) and unavailable-line cadence ──
-
-    /// A launch spec with real routing, built exactly as the session builds
-    /// it (`ChildLaunchSpec::configure`) against a temp home holding the
-    /// routing fixture's accounts and a seeded discovery cache. Nothing
-    /// process-global is installed, so parallel tests are untouched.
-    fn reviewer_spec(home: &std::path::Path) -> crate::tool::agent::ChildLaunchSpec {
-        let (_tdir, _store, cfg, ep) = crate::worker_routing::tests::fixture();
-        let accounts = std::fs::read_to_string(_tdir.path().join("accounts.toml")).unwrap();
-        // beta speaks the Anthropic wire EXPLICITLY (api_kind, not just the
-        // vendor hint), so the reviewer tests can assert that the status
-        // check follows the picked account's protocol even when the main
-        // session is openai — the Xing/404 scenario.
-        let accounts = accounts.replace("[accounts.beta]", "[accounts.beta]\napi_kind = 'anthropic'");
-        std::fs::write(home.join("accounts.toml"), &accounts).unwrap();
-        let store = crate::account::AccountStore::load_in(home).unwrap();
-        let alpha = store.accounts()["alpha"].clone();
-        crate::discovery::seed_cache(home, "alpha", &alpha, &["gpt-5.4"]);
-        let beta = store.accounts()["beta"].clone();
-        crate::discovery::seed_cache(home, "beta", &beta, &["org/custom", "claude-sonnet-4-5"]);
-        let mut routing_cfg: crate::config::Config =
-            toml::from_str("[orchestrator]\nmodel = 'alpha/gpt-5.4'\n").unwrap();
-        routing_cfg.workers = cfg.workers.clone();
-        let mut spec = crate::tool::agent::ChildLaunchSpec::default();
-        spec.configure(home, store, &routing_cfg, ep);
-        spec
-    }
-
-    fn reviewer_registry() -> std::sync::Arc<crate::agent_registry::AgentRegistry> {
-        crate::agent_registry::AgentRegistry::with_run_id(
-            &crate::config::AgentConfig::default(), "watcher-reviewer-tests".into())
-    }
-
-    /// The accounts resolve their keys from the environment (fixture
-    /// account key_env names). The caller MUST already hold the test lock
-    /// (via `TempNanopiHome::new()`): `test_lock()` is not reentrant, so
-    /// taking it here again deadlocks the test forever.
-    fn with_fixture_keys<T>(f: impl FnOnce() -> T) -> T {
-        std::env::set_var("ALPHA_TEST_TOKEN", "fixture-alpha");
-        std::env::set_var("BETA_TEST_TOKEN", "fixture-beta");
-        f()
-    }
-
-    /// B2/S5 wiring: with no launch spec installed there is no reviewer and
-    /// nothing to print. Nothing in the test binary installs a spec
-    /// (`set_launch_spec` is a main.rs-only first-call-wins install), so
-    /// this holds for the real `independent_reviewer` wrapper.
-    #[test]
-    fn no_routing_configured_means_no_reviewer() {
-        assert!(independent_reviewer(&[("alpha".to_string(), "gpt-5.4".to_string())]).is_none());
-        assert!(independent_reviewer(&[]).is_none());
-    }
-
-    #[test]
-    fn reviewer_names_a_different_model_and_carries_endpoint() {
-        let home = crate::TempNanopiHome::new();
-        with_fixture_keys(|| {
-            let reg = reviewer_registry();
-            let home_spec = reviewer_spec(home.path());
-            let spec = &home_spec;
-            let watched = [("alpha".to_string(), "gpt-5.4".to_string())];
-            let r = independent_reviewer_with(&watched, &spec, spec.routing.as_deref(), Some(reg.as_ref()))
-                .expect("a pool with beta models exists");
-            assert_eq!(r.model, "claude-sonnet-4-5", "first eligible name-different model: {}", r.model);
-            assert!(!r.api_key.is_empty() && r.base_url.starts_with("http://127.0.0.1"), "{}", r.base_url);
-            // Same model through another account is excluded: name equality
-            // in ANY account blocks the pick, so nothing is left here.
-            let watched_all = [
-                ("alpha".to_string(), "gpt-5.4".to_string()),
-                ("beta".to_string(), "org/custom".to_string()),
-                ("beta".to_string(), "claude-sonnet-4-5".to_string()),
-            ];
-            assert!(independent_reviewer_with(&watched_all, &spec, spec.routing.as_deref(), Some(reg.as_ref())).is_none(),
-                "every pool model is watched");
-            // A health-hold on the first candidate skips it: worker_block
-            // rules apply to the reviewer exactly as they do to a worker.
-            crate::provider::health::observe(home.path(), "beta", "claude-sonnet-4-5",
-                crate::provider::health::now(), Some(crate::provider::ErrorKind::Server)).unwrap();
-            let r = independent_reviewer_with(&watched, &spec, spec.routing.as_deref(), Some(reg.as_ref()))
-                .expect("org/custom is still eligible");
-            assert_eq!(r.model, "org/custom", "health-held claude-sonnet-4-5 skipped: {}", r.model);
-        });
-    }
-
-    /// The status check must speak the REVIEWER's account protocol, not
-    /// the main session's: beta is `api_kind = "anthropic"` while the
-    /// session runs openai, so the provider built for the check must be
-    /// anthropic under `beta` — the Xing/404 scenario (an anthropic
-    /// account checked through the session's openai settings POSTed
-    /// `/chat/completions` and 404ed, and the time was logged under
-    /// `default/<model>`).
-    #[test]
-    fn reviewer_provider_uses_the_account_protocol_not_the_session() {
-        let home = crate::TempNanopiHome::new();
-        with_fixture_keys(|| {
-            let reg = reviewer_registry();
-            let home_spec = reviewer_spec(home.path());
-            let spec = &home_spec;
-            let watched = [("alpha".to_string(), "gpt-5.4".to_string())];
-            let ep = independent_reviewer_with(&watched, &spec, spec.routing.as_deref(), Some(reg.as_ref()))
-                .expect("a pool with beta models exists");
-            assert_eq!(ep.account_id, "beta");
-            assert_eq!(ep.api_kind.as_deref(), Some("anthropic"), "fixture account sets api_kind");
-            // The main session is openai on a different account.
-            let app = mkapp();
-            assert_eq!(app.api_kind, Some(crate::provider::ApiKind::Openai));
-            let p = reviewer_provider_params(&ep);
-            assert_eq!(p.kind, Some(crate::provider::ApiKind::Anthropic),
-                "reviewer builds with its own account's protocol, not the session's");
-            assert_eq!(p.account_id, "beta", "latency is recorded under the reviewer's account");
-            assert_eq!(p.provider.as_deref(), Some("anthropic"));
-            assert_eq!(p.model, "claude-sonnet-4-5", "model name case unchanged");
-            assert!(!p.api_key.is_empty());
-            // End to end: the built provider is the Anthropic adapter,
-            // while the session's own builder would speak openai for the
-            // very same URL and key.
-            assert_eq!(reviewer_provider(&ep).id(), "anthropic");
-            assert_eq!(session_provider(&app, &ep.base_url, &ep.api_key, &ep.model).id(), "openai");
-        });
-    }
-
-    /// S5: the unavailable line prints once per watched-set state, not on
-    /// every 120 s retry. This is the exact comparison the caller performs
-    /// against `agent_watch_unavailable_seen`.
-    #[test]
-    fn unavailable_line_prints_once_per_state_change() {
-        let state_of = |key: &[&str]| key.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        let mut seen: Option<Vec<String>> = None;
-        let key1 = state_of(&["alpha/gpt-5.4"]);
-        assert!(seen.as_deref() != Some(&key1), "first stuck state prints");
-        seen = Some(key1.clone());
-        assert!(seen.as_deref() == Some(&key1), "same agents still live: no repeat while unchanged");
-        let key2 = state_of(&["alpha/gpt-5.4", "beta/claude-sonnet-4-5"]);
-        assert!(seen.as_deref() != Some(&key2), "a new agent (or route) prints once for the new state");
-        seen = Some(key2.clone());
-        assert!(seen.as_deref() == Some(&key2));
-        seen = None;
-        assert!(seen.as_deref() != Some(&key2), "a reviewer became available: a later stuck state prints again");
-        assert!(crate::agent_watch::UNAVAILABLE_LINE.contains("deterministic checks only"));
     }
 
 }

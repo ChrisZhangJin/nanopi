@@ -726,7 +726,9 @@ impl Default for WatchdogConfig {
             retry_storm_count: 5,
             retry_storm_wait_ms: 300_000,
             retry_storm_continuations: 2,
-            heartbeat_lost_ms: 60_000,
+            // 180 s: a busy machine or a long synchronous step can delay the
+            // 15 s heartbeat well past a minute without anything being wrong.
+            heartbeat_lost_ms: 180_000,
             no_progress_ms: 900_000,
             unknown_pct: 10,
             unknown_min_ms: 60_000,
@@ -1919,7 +1921,7 @@ command = "/bin/true"
         assert_eq!(d.same_failing_calls, 3);
         assert_eq!(d.edit_failures, 4);
         assert_eq!(d.retry_storm_count, 5);
-        assert_eq!(d.heartbeat_lost_ms, 60_000);
+        assert_eq!(d.heartbeat_lost_ms, 180_000);
         assert_eq!(d.no_progress_ms, 900_000);
         assert_eq!(d.unknown_pct, 10);
 

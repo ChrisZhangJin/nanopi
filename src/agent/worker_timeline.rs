@@ -3603,6 +3603,15 @@ pub struct LiveView {
     /// NTP step): heartbeat ages are not trustworthy (design T25).
     #[serde(default)]
     pub clock_jump: bool,
+    /// A worker process was started or booted in this dispatch. `false`
+    /// while only the supervisor has written (`run_start`, queue wait): the
+    /// agent is queued and heartbeat/progress rules do not apply.
+    #[serde(default)]
+    pub has_worker: bool,
+    /// Age of the current process's `proc_exit`, when it has one. Lets the
+    /// watchdog wait out a continuation before calling the process dead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exited_ms: Option<u64>,
 }
 
 impl Default for LiveView {
@@ -3625,6 +3634,8 @@ impl Default for LiveView {
             retry: None,
             dropped: 0,
             clock_jump: false,
+            has_worker: false,
+            exited_ms: None,
         }
     }
 }
@@ -3724,9 +3735,16 @@ pub fn live_view(lines: &[TimelineLine], now_mono: u64) -> LiveView {
         .and_then(|r| r.line.cont);
     view.clock_jump = current.is_some_and(|proc| axes.conflicted.contains(&proc));
 
-    let exited = current.is_some_and(|proc| {
-        all.iter().any(|r| r.line.k == Kind::ProcExit && r.line.target_proc == Some(proc))
+    view.has_worker = all.iter().any(|r| r.line.k == Kind::Boot || (r.line.k == Kind::ProcStart && r.line.target_proc.is_some()));
+    // Every process the supervisor has seen exit. Their unclosed spans are
+    // history (cut at the exit by the reducer), never live: an
+    // auto-continuation must not inherit the old child's open headers/body.
+    let exited_procs: std::collections::HashSet<Id> =
+        all.iter().filter(|r| r.line.k == Kind::ProcExit).filter_map(|r| r.line.target_proc).collect();
+    let exit_at = current.and_then(|proc| {
+        all.iter().filter(|r| r.line.k == Kind::ProcExit && r.line.target_proc == Some(proc)).map(|r| r.mono).max()
     });
+    let exited = exit_at.is_some();
     let run_end = all.iter().rev().find(|r| r.line.k == Kind::RunEnd);
     view.liveness = if exited || run_end.is_some() {
         Liveness::Dead
@@ -3743,6 +3761,7 @@ pub fn live_view(lines: &[TimelineLine], now_mono: u64) -> LiveView {
         .max()
         .unwrap_or(now);
     view.heartbeat_age_ms = age(now, heartbeat);
+    view.exited_ms = exit_at.map(|at| age(now, at));
     // A byte sample is dated at its last content byte: `quiet_ms` on the
     // sample is the time since then (samples are rate-limited, so the line
     // itself may be up to 30 s younger than the progress it reports).
@@ -3760,7 +3779,7 @@ pub fn live_view(lines: &[TimelineLine], now_mono: u64) -> LiveView {
 
     // Active spans of the live process, in the strip's display order.
     for span in &spans {
-        let live_proc = current.is_none_or(|proc| span.proc == proc);
+        let live_proc = current.is_none_or(|proc| span.proc == proc) && !exited_procs.contains(&span.proc);
         if span.end.is_some() || !live_proc {
             continue;
         }
@@ -3787,7 +3806,7 @@ pub fn live_view(lines: &[TimelineLine], now_mono: u64) -> LiveView {
 
     let open = |phase: Phase, proc: Option<Id>| {
         spans.iter().any(|s| {
-            s.end.is_none() && s.ph == phase && proc.is_none_or(|want| s.proc == want)
+            s.end.is_none() && s.ph == phase && proc.is_none_or(|want| s.proc == want) && !exited_procs.contains(&s.proc)
         })
     };
     let supervisor_open = |phase: Phase| supervisor.is_some_and(|proc| open(phase, Some(proc)));

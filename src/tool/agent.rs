@@ -2759,12 +2759,6 @@ fn worker_block(reg: &AgentRegistry, spec: &ChildLaunchSpec, account: &str, mode
         .or_else(|| (reg.remaining_tokens(&spec.budget, account, model) == Some(0)).then(|| "budget".into()))
 }
 
-/// The block rule dispatch applies to a worker model, for the watcher's own
-/// reviewer choice. Same function as dispatch, so the two cannot diverge.
-pub(crate) fn worker_block_for_watch(reg: &AgentRegistry, spec: &ChildLaunchSpec, account: &str, model: &str) -> Option<String> {
-    worker_block(reg, spec, account, model)
-}
-
 /// `worker_block` without the provider-health cooldown: a hold that only
 /// a wait (not a different route) resolves.
 fn hard_block(reg: &AgentRegistry, spec: &ChildLaunchSpec, account: &str, model: &str) -> Option<String> {

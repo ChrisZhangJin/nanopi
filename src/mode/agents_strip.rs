@@ -212,6 +212,14 @@ pub struct AgentInfo {
     /// the background timeline poll. `None` for legacy workers (no journal),
     /// which keep the `Phase`/`ProviderState` display (T20).
     pub live: Option<crate::agent::worker_timeline::LiveView>,
+    /// Current watchdog `info` marker (`⊙ headers_slow 47s`), set by the
+    /// TUI from `watchdog::WatchdogState::info_marker` each tick and shown at
+    /// the end of the running status. `None` as soon as the condition is gone.
+    pub watch_note: Option<String>,
+    /// The running tool's usual duration from the watchdog baseline
+    /// (`expected ~45s`), set by the TUI each tick from
+    /// `watchdog::WatchdogState::expect_hint`. `None` without a baseline.
+    pub tool_expect: Option<String>,
 }
 
 fn display_model(entry: &AgentEntry) -> Option<String> {
@@ -273,6 +281,8 @@ impl AgentInfo {
             calls_scanned: 0,
             reported: false,
             live: None,
+            watch_note: None,
+            tool_expect: None,
         };
         info.reread_brief_and_report();
         info
@@ -1138,9 +1148,6 @@ pub struct StripOpts {
     pub term_rows: u16,
     pub toggle_key_label: String,
     pub now: Instant,
-    /// The shared agent status check, e.g. `⊙ next check 30s`; shown in
-    /// the header row.
-    pub watch: Option<String>,
 }
 
 fn style_for_state(state: AgentState) -> Style {
@@ -1403,6 +1410,21 @@ fn status_text(info: &AgentInfo, now: Instant) -> String {
 /// [`status_text`] for a known column width. With a live timeline view the
 /// §2.2 state machine decides; legacy workers keep the old `Phase` text.
 fn status_text_at(info: &AgentInfo, now: Instant, cols: usize) -> String {
+    let mut text = status_text_core(info, now, cols);
+    // The running tool's usual duration follows its elapsed time (wide
+    // rows only; the strip is tight below `NARROW_COLS`).
+    let running_tool = info.live.as_ref().is_some_and(|v| v.state == crate::agent::worker_timeline::LiveState::Tool);
+    if let (Some(hint), AgentState::Running, true, true) = (&info.tool_expect, info.state, running_tool, cols >= NARROW_COLS) {
+        text = format!("{text} / {hint}");
+    }
+    // A current watchdog info finding rides at the end of a running row.
+    match (&info.watch_note, info.state) {
+        (Some(note), AgentState::Running) => format!("{text} · {note}"),
+        _ => text,
+    }
+}
+
+fn status_text_core(info: &AgentInfo, now: Instant, cols: usize) -> String {
     if let Some(view) = &info.live {
         // A live view for a non-running agent: the registry state (queued,
         // finished, …) still wins, as before.
@@ -1488,15 +1510,14 @@ fn agent_line(info: &AgentInfo, name_w: usize, width: usize, now: Instant) -> St
 
 /// The orchestrator's own row: `● agents` plus a dim summary of how many
 /// agents it is waiting on and the details key.
-/// The header row: what the rows below are, how many are working, the
-/// shared status check, and the details key.
+/// The header row: what the rows below are, how many are working, and the
+/// details key.
 fn main_line(view: &AgentsView, opts: &StripOpts) -> (String, String) {
     let live = view.live_count();
     let ended = view.len() - live;
-    let watch = opts.watch.as_deref().map(|w| format!(" · {w}")).unwrap_or_default();
     let working = if live > 0 { format!("{live} working") } else { "none working".to_string() };
     let just = if ended > 0 { format!(" · {ended} just ended") } else { String::new() };
-    let hint = format!("  {working}{just}{watch} · {} details", opts.toggle_key_label);
+    let hint = format!("  {working}{just} · {} details", opts.toggle_key_label);
     (format!("{MAIN_GLYPH} agents"), hint)
 }
 
@@ -1903,7 +1924,7 @@ mod tests {
             let area = Rect::new(0, 0, w, 2);
             let mut buf = Buffer::empty(area);
             draw_agents_strip(&mut buf, area, view, &StripOpts {
-                expanded: false, term_rows: 40, toggle_key_label: "Ctrl+G".into(), now, watch: None,
+                expanded: false, term_rows: 40, toggle_key_label: "Ctrl+G".into(), now,
             });
             strip_text(&buf).pop().unwrap()
         };
@@ -1977,7 +1998,7 @@ mod tests {
         let draw = |now: Instant| {
             let area = Rect::new(0, 0, 100, 3);
             let mut buf = Buffer::empty(area);
-            let opts = StripOpts { expanded: false, term_rows: 40, toggle_key_label: "Ctrl+G".into(), now, watch: None };
+            let opts = StripOpts { expanded: false, term_rows: 40, toggle_key_label: "Ctrl+G".into(), now };
             draw_agents_strip(&mut buf, area, &view, &opts);
             strip_text(&buf)
         };
@@ -1999,7 +2020,7 @@ mod tests {
         // A short area keeps the compact layout.
         let area = Rect::new(0, 0, 100, 2);
         let mut buf = Buffer::empty(area);
-        let opts = StripOpts { expanded: false, term_rows: 40, toggle_key_label: "Ctrl+G".into(), now: t1, watch: None };
+        let opts = StripOpts { expanded: false, term_rows: 40, toggle_key_label: "Ctrl+G".into(), now: t1 };
         draw_agents_strip(&mut buf, area, &view, &opts);
         let rows = strip_text(&buf);
         assert!(rows[0].starts_with("● agents") && rows[1].contains("list_calls"), "{rows:#?}");
@@ -2051,7 +2072,7 @@ mod tests {
         let area = Rect::new(0, 0, 66, 4);
         let mut buf = Buffer::empty(area);
         draw_agents_strip(&mut buf, area, &view, &StripOpts {
-            expanded: false, term_rows: 40, toggle_key_label: "Ctrl+G".into(), now, watch: None,
+            expanded: false, term_rows: 40, toggle_key_label: "Ctrl+G".into(), now,
         });
         assert_eq!(view.draw_width(), 66);
         assert_eq!(detailed_strip_height(&view), detailed_strip_height_at(&view, 66));
@@ -2061,7 +2082,7 @@ mod tests {
         let wide = Rect::new(0, 0, 140, 4);
         let mut buf = Buffer::empty(wide);
         draw_agents_strip(&mut buf, wide, &view, &StripOpts {
-            expanded: false, term_rows: 40, toggle_key_label: "Ctrl+G".into(), now, watch: None,
+            expanded: false, term_rows: 40, toggle_key_label: "Ctrl+G".into(), now,
         });
         assert_eq!(view.draw_width(), 140);
         assert_eq!(detailed_strip_height(&view), detailed_base_height(&view));
@@ -2080,7 +2101,7 @@ mod tests {
         let area = Rect::new(0, 0, 66, height);
         let mut buf = Buffer::empty(area);
         draw_agents_strip(&mut buf, area, &view, &StripOpts {
-            expanded: false, term_rows: 40, toggle_key_label: "Ctrl+G".into(), now, watch: None,
+            expanded: false, term_rows: 40, toggle_key_label: "Ctrl+G".into(), now,
         });
         let rows = strip_text(&buf);
         assert!(rows[0].starts_with("● agents"), "{rows:#?}");
@@ -2265,7 +2286,7 @@ mod tests {
             let area = Rect::new(0, 0, w, h);
             let mut buf = Buffer::empty(area);
             draw_agents_strip(&mut buf, area, view, &StripOpts {
-                expanded: false, term_rows, toggle_key_label: "Ctrl+G".into(), now, watch: None,
+                expanded: false, term_rows, toggle_key_label: "Ctrl+G".into(), now,
             });
             strip_text(&buf)
         };
@@ -2314,7 +2335,7 @@ mod tests {
             let area = Rect::new(0, 0, w, base + 2);
             let mut buf = Buffer::empty(area);
             draw_agents_strip(&mut buf, area, &view, &StripOpts {
-                expanded: false, term_rows: 40, toggle_key_label: "Ctrl+G".into(), now, watch: None,
+                expanded: false, term_rows: 40, toggle_key_label: "Ctrl+G".into(), now,
             });
             for y in 3..5u16 {
                 for x in 0..w {
@@ -2417,7 +2438,7 @@ mod tests {
             let area = Rect::new(0, 0, w, h);
             let mut buf = Buffer::empty(area);
             draw_agents_strip(&mut buf, area, view, &StripOpts {
-                expanded: false, term_rows, toggle_key_label: "Ctrl+G".into(), now, watch: None,
+                expanded: false, term_rows, toggle_key_label: "Ctrl+G".into(), now,
             });
             strip_text(&buf)
         };
@@ -2491,7 +2512,7 @@ mod tests {
         view.refresh(&[entry("a1", AgentState::LimitReached, t0, d.path().to_path_buf())], t1);
         let area = Rect::new(0, 0, 120, 4);
         let mut buf = Buffer::empty(area);
-        let opts = StripOpts { expanded: false, term_rows: 40, toggle_key_label: "Ctrl+G".into(), now: t1, watch: None };
+        let opts = StripOpts { expanded: false, term_rows: 40, toggle_key_label: "Ctrl+G".into(), now: t1 };
         draw_agents_strip(&mut buf, area, &view, &opts);
         let rows = strip_text(&buf);
         assert!(rows[0].contains("none working · 1 just ended"), "{rows:#?}");
@@ -2642,7 +2663,6 @@ mod tests {
             term_rows: 40,
             toggle_key_label: "Ctrl+G".to_string(),
             now,
-            watch: None,
         };
         let area = Rect::new(0, 0, 60, 2);
         let mut buf = Buffer::empty(area);
@@ -2669,7 +2689,7 @@ mod tests {
         info.planned = 4;
         info.steps_done = 1;
         info.reported = true;
-        let opts = StripOpts { expanded: false, term_rows: 40, toggle_key_label: "Ctrl+G".into(), now, watch: None };
+        let opts = StripOpts { expanded: false, term_rows: 40, toggle_key_label: "Ctrl+G".into(), now };
         for codename in [Some("伽利略".into()), None] {
             info.codename = codename;
             let view = AgentsView { agents: vec![info.clone()], ..Default::default() };
@@ -2742,7 +2762,6 @@ mod tests {
                 term_rows: 40,
                 toggle_key_label: "Ctrl+G".to_string(),
                 now,
-                watch: None,
             },
         );
         let row = |y: u16| (0..area.width).map(|x| buf[(x, y)].symbol()).collect::<String>();
@@ -2779,7 +2798,7 @@ mod tests {
                 let mut buf = Buffer::empty(area);
                 let view = AgentsView { agents: vec![info.clone()], ..Default::default() };
                 draw_agents_strip(&mut buf, area, &view, &StripOpts {
-                    expanded: false, term_rows: 40, toggle_key_label: "Ctrl+G".into(), now, watch: None,
+                    expanded: false, term_rows: 40, toggle_key_label: "Ctrl+G".into(), now,
                 });
                 let rows = strip_text(&buf);
                 assert!(rows[1].contains(&format!("a1 · {expected}")), "{}", rows[1]);
@@ -3061,7 +3080,6 @@ mod tests {
             term_rows: 40,
             toggle_key_label: "Ctrl+G".to_string(),
             now,
-            watch: None,
         };
         let area = Rect::new(0, 0, 40, 4);
         let mut buf1 = Buffer::empty(area);
@@ -3129,7 +3147,6 @@ mod tests {
             term_rows: 40,
             toggle_key_label: "Ctrl+G".to_string(),
             now,
-            watch: None,
         };
         let area = Rect::new(0, 0, 40, 4);
         let mut buf = Buffer::empty(area);
@@ -3283,7 +3300,7 @@ mod provider_state_tests {
         assert_eq!(s.failures, 3, "every failure across restarts counted: {:?}", s);
         assert_eq!(s.continuations, 3);
         assert_eq!(s.category, "rate limited", "last failure's category wins");
-        let w = crate::agent_watch::deterministic_warning(&crate::agent_watch::AgentStatus {
+        let w = crate::watchdog::deterministic_warning(&crate::watchdog::AgentStatus {
             id: "a1".into(), label: None, state: "running".into(), elapsed_secs: 5,
             quiet_secs: Some(3), last: None, provider: Some(s),
         }).unwrap();
@@ -3550,5 +3567,55 @@ mod live_strip_tests {
         let info = &view.agents()[0];
         assert!(info.live.is_none(), "no timeline file means no live view");
         assert_eq!(status_text(info, now), "starting…");
+    }
+
+    /// A current watchdog info marker rides at the end of a running row's
+    /// status and disappears when cleared; it never shows on an ended row.
+    #[test]
+    fn watchdog_info_marker_follows_the_running_status() {
+        let now = Instant::now();
+        let entry = AgentEntry {
+            route: Default::default(), id: "a1".into(), pid: None, transcript_start: None,
+            state: AgentState::Running, started: now, finished: None,
+            dir: std::env::temp_dir().join(format!("nanopi-wd-note-{}", std::process::id())),
+        };
+        let mut view = AgentsView::new();
+        view.refresh(&[entry], now);
+        view.agents_mut()[0].watch_note = Some("⊙ headers_slow 50s".into());
+        assert_eq!(status_text(&view.agents()[0], now), "starting… · ⊙ headers_slow 50s");
+        view.agents_mut()[0].watch_note = None;
+        assert_eq!(status_text(&view.agents()[0], now), "starting…");
+        view.agents_mut()[0].watch_note = Some("⊙ headers_slow 50s".into());
+        view.agents_mut()[0].state = AgentState::Completed;
+        assert!(!status_text(&view.agents()[0], now).contains("⊙"));
+    }
+
+    /// The running tool's usual duration follows its elapsed time on a
+    /// wide running row, and is gone without a baseline or once it ended.
+    #[test]
+    fn tool_expect_hint_follows_the_running_tool() {
+        use crate::agent::worker_timeline::{live_view, Id, Fields, Kind, Phase, TimelineLine, ToolKind};
+        let now = Instant::now();
+        let entry = AgentEntry {
+            route: Default::default(), id: "a1".into(), pid: None, transcript_start: None,
+            state: AgentState::Running, started: now, finished: None,
+            dir: std::env::temp_dir().join(format!("nanopi-wd-expect-{}", std::process::id())),
+        };
+        let p = Id::from_hex("01000000000000000000000000000001").unwrap();
+        let lines = vec![
+            TimelineLine::new(Kind::Boot, p, 1, 0),
+            TimelineLine::new(Kind::Begin, p, 2, 0).span(0, Phase::Tool).tool(ToolKind::Bash),
+            TimelineLine::new(Kind::Progress, p, 3, 40_000).span(0, Phase::Tool)
+                .fields(Fields { out_bytes: Some(1), ..Fields::default() }),
+        ];
+        let mut view = AgentsView::new();
+        view.refresh(&[entry], now);
+        view.agents_mut()[0].live = Some(live_view(&lines, 72_000));
+        assert_eq!(status_text(&view.agents()[0], now), "▶ bash · 1m12s");
+        view.agents_mut()[0].tool_expect = Some("expected ~45s".into());
+        assert_eq!(status_text(&view.agents()[0], now), "▶ bash · 1m12s / expected ~45s");
+        assert!(!status_text_at(&view.agents()[0], now, 40).contains("expected"), "narrow rows skip it");
+        view.agents_mut()[0].state = AgentState::Completed;
+        assert!(!status_text(&view.agents()[0], now).contains("expected"));
     }
 }

@@ -232,6 +232,15 @@ pub struct PanelView {
     pub state: AgentState,
     started: Instant,
     finished: Option<Instant>,
+    /// Current watchdog `info` line for this agent (`⊙ a3: waiting 47s for
+    /// response headers (try 0)`), pinned above the tab content while it
+    /// holds. Set by the TUI each tick; `None` once the condition is gone.
+    pub watch_note: Option<String>,
+    /// The running tool with its usual duration from the watchdog baseline
+    /// (`cargo test · 1m12s / expected ~45s`), pinned above the tab content
+    /// while that tool runs. Set by the TUI each tick; `None` without a
+    /// baseline or when no tool is running.
+    pub tool_expect: Option<String>,
 }
 
 impl PanelView {
@@ -252,6 +261,8 @@ impl PanelView {
             state: entry.state,
             started: entry.started,
             finished: entry.finished,
+            watch_note: None,
+            tool_expect: None,
         };
         v.refresh(Some(entry));
         v
@@ -555,7 +566,17 @@ pub fn draw_panel(buf: &mut Buffer, area: Rect, v: &PanelView, now: Instant) {
     // count are built first so the bottom hint can name the pages that
     // are really shown: `Home` may just have asked for the top before
     // any draw knew how many pages there are.
-    let inner = Block::default().borders(Borders::ALL).inner(area);
+    let mut inner = Block::default().borders(Borders::ALL).inner(area);
+    // The running tool's expected duration and a current watchdog info
+    // finding each take a row at the top, outside the scrolled content, and
+    // disappear with their condition. At least one content row is kept.
+    let mut pinned: Vec<(Rect, String, Color)> = Vec::new();
+    for (text, colour) in [(v.tool_expect.as_deref(), Color::Cyan), (v.watch_note.as_deref(), Color::Gray)] {
+        let Some(text) = text.filter(|_| inner.height > 1 && inner.width > 0) else { continue };
+        let row = Rect { height: 1, ..inner };
+        inner = Rect { y: inner.y + 1, height: inner.height - 1, ..inner };
+        pinned.push((row, truncate_to_width(text, row.width as usize), colour));
+    }
     let width = inner.width as usize;
     let height = inner.height as usize;
     let mut rows: Vec<Line> = Vec::new();
@@ -610,6 +631,9 @@ pub fn draw_panel(buf: &mut Buffer, area: Rect, v: &PanelView, now: Instant) {
         ))
         .title_bottom(Span::styled(hint, Style::default().fg(Color::DarkGray)));
     block.render(area, buf);
+    for (row, text, colour) in pinned {
+        Paragraph::new(Line::from(Span::styled(text, Style::default().fg(colour)))).render(row, buf);
+    }
     if width > 0 && height > 0 {
         Paragraph::new(rows[top..bottom].to_vec()).render(inner, buf);
     }
@@ -1167,5 +1191,42 @@ mod tests {
         assert_eq!(wrap("abcdef", 4), ["abcd", "ef"]);
         assert_eq!(wrap("你好世界", 4), ["你好", "世界"]);
         assert_eq!(wrap("a👩\u{200d}💻你", 3), ["a👩\u{200d}💻", "你"]);
+    }
+
+    /// A current watchdog info finding is pinned on the panel's first row
+    /// and goes away with the condition.
+    #[test]
+    fn watchdog_info_line_is_pinned_and_disappears() {
+        let dir = tempfile::tempdir().unwrap();
+        write_brief(dir.path(), "do the thing");
+        let mut v = PanelView::new(&entry(dir.path(), AgentState::Running), None);
+        let area = Rect::new(0, 0, 70, 10);
+        assert!(!draw_text(&v, area).contains("⊙"));
+        v.watch_note = Some("⊙ a1: waiting 50s for response headers (try 0)".into());
+        let shown = draw_text(&v, area);
+        assert!(shown.contains("⊙ a1: waiting 50s for response headers"), "{shown}");
+        assert!(shown.contains("dispatch brief"), "the tab content is still shown: {shown}");
+        v.watch_note = None;
+        assert!(!draw_text(&v, area).contains("⊙"));
+    }
+
+    /// The running tool's expected duration is pinned above the content
+    /// (and above an info line), and disappears without a baseline.
+    #[test]
+    fn tool_expect_line_is_pinned_above_the_content() {
+        let dir = tempfile::tempdir().unwrap();
+        write_brief(dir.path(), "do the thing");
+        let mut v = PanelView::new(&entry(dir.path(), AgentState::Running), None);
+        let area = Rect::new(0, 0, 70, 10);
+        assert!(!draw_text(&v, area).contains("expected"));
+        v.tool_expect = Some("cargo test · 1m12s / expected ~45s".into());
+        v.watch_note = Some("⊙ a1: waiting 50s for response headers (try 0)".into());
+        let shown = draw_text(&v, area);
+        let expect_at = shown.find("cargo test · 1m12s / expected ~45s").expect(&shown);
+        let note_at = shown.find("⊙ a1: waiting 50s").expect(&shown);
+        assert!(expect_at < note_at, "the tool line is first: {shown}");
+        assert!(shown.contains("dispatch brief"), "the tab content is still shown: {shown}");
+        v.tool_expect = None;
+        assert!(!draw_text(&v, area).contains("expected"));
     }
 }

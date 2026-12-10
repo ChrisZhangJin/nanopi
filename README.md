@@ -783,20 +783,24 @@ same panel directly;
 into active (running or queued) and finished. Known codenames include a short
 Chinese biography. See [docs/agents.md](docs/agents.md).
 
-**One shared status check watches all running agents.** As soon as an agent
-starts, nanopi begins checking on every live agent together — never one loop
-per agent. Each check reads only local state (each agent's state, time, how
-long its output has been quiet, and its latest activity) and asks the model
-in one small, tool-free request when to look again (30 s – 15 min: soon when
-something is about to finish or looks wrong, later during steady work) and
-whether anything looks stuck. The result is printed between turns
-(`⊙ agents: 2 running · next check in 5m`, stuck agents in yellow), the
-footer shows when the next check is due, and the checks stop by themselves
-when the last agent finishes. The watcher never stops or messages an agent,
-and it is separate from any `/loop` you run. The check model is picked from
-the model pool and has a different model name from the agents it watches
-(same-provider aliases may still share a backend). `NANOPI_GOAL_MODEL` does
-not change the watcher; it only sets the model for `/goal` evaluation.
+**A deterministic watchdog watches all running agents.** While any agent is
+live, nanopi reads only local state (each worker's timeline journal,
+transcript tail and provider events) and applies fixed rules — stream
+silence, slow response headers, tool overruns against a local duration
+baseline, repeated failing calls, retry storms, lost heartbeats, a dead
+process, no progress. Thresholds live in `[watchdog]` in `config.toml`.
+A finding is printed between turns (`⊙ a3: …`, warnings in yellow) and sent
+to the orchestrator once; it repeats only when the value doubles or after
+10 minutes, and a `cleared` line follows when the condition goes away. No
+model is called, and the watchdog never stops or messages an agent; it is
+separate from any `/loop` you run.
+
+Successful tool calls of background agents feed a per-repo duration
+baseline (`tool_durations` in `~/.nanopi/feedback/ratings.db`: repo
+directory name, tool, command class such as `cargo test`, and summed
+timings — never the full command). The agent panel shows a running tool's
+usual time (`cargo test · 1m12s / expected ~45s`), and `/stats tools
+[--all] [filter]` lists the baseline by total time.
 
 Parallel agents that write code can each get their own git worktree
 (`isolation: "worktree"`, or automatically with `[workers] auto_worktree =

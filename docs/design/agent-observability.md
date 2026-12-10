@@ -24,7 +24,7 @@
 **非目标（本版本）**
 
 - orchestrator / 主会话（顶层 agent）不写时间线，也不在其上做状态条、watchdog 或 jobs 之外的改动；只覆盖 worker。
-- 不做 LLM 复盘：确定性 watchdog 是唯一事实来源；现有 `agent_watch` 的 LLM 状态检查保持原样（§3.3，附录 A）。
+- 不做 LLM 复盘：确定性 watchdog 是唯一事实来源；原 `agent_watch` 的定时 LLM 状态检查已删除（§3.3，附录 A）。
 - 不做任何自动处置：watchdog 只通知，不取消 job、不 kill、不 steer、不暂停。
 - 不处理共享 `target/` 的 cargo 构建锁竞争：这是 orchestrator 的调度责任（§6.8）。
 
@@ -41,13 +41,13 @@
 | `src/agent/loop_.rs` `run_one_tool` / `run_one_tool_inner`（`ToolCall`、`ToolExecute`） | 每个工具调用一个 span；`execute_tool_calls` 可并行执行 | 工具时间，并行工具会重叠。 |
 | `src/agent/worker_events.rs` | 每个 worker 目录下的 `events.jsonl`：`AttemptStart/Resume/ProviderFailure/RetryWait/AutoContinue/Recovered`，固定分类，加锁追加，**超过 200 行时裁剪到 100 行** | 重试/恢复语义已经确定，`ProviderState::from_events` 依赖它。会裁剪，所以**不能作为完整历史**。 |
 | `src/tool/agent.rs` | `WorkerClock`（`Queue`/`Execution`）→ `worker-timings.json`（`LifecycleTimings`）；每次 attempt 前写 `AttemptStart`/`Resume`，失败写 `ProviderFailure`/`AutoContinue`，自动续跑后完成才写 `Recovered`；`archive_first_attempt` 把旧 transcript 移到 `first-attempt/` | supervisor 侧负责：排队、进程边界、跨进程的续跑和换路由。 |
-| `src/agent_watch.rs` `snapshot` / `deterministic_warning` | 读取 transcript 的 mtime（`quiet_secs`）和 `worker_events::tail(…,200)` | 现在的"安静"判断只看 transcript mtime。 |
+| `src/watchdog/evidence.rs` `snapshot` / `deterministic_warning` | 读取 transcript 的 mtime（`quiet_secs`）和 `worker_events::tail(…,200)` | 现在的"安静"判断只看 transcript mtime。 |
 | `src/mode/agents_strip.rs` `ProviderState::from_events`、`status_text`、`Phase` | 实时状态条：`starting… / ▶ tool / thinking · after X / replying / provider unavailable …` | `thinking · after` 这个说法实际上包含了服务端等待，属于本文要修正的措辞。 |
 | `src/mode/agent_panel.rs`、`src/mode/agent_detail.rs` `load_card`/`render_card` | 只读面板和卡片；卡片已显示 `timings: queue · execution · merge …` | 时间线视图挂在这里，读的是磁盘目录，所以任务结束后或重新打开归档时都能用。 |
 | `src/archive.rs` | `mark_interrupted`、`clean_runs`/`auto_prune` | 进程崩溃后的状态和归档保留期限。 |
 | `src/tool/agent_ctl.rs` / `mode/worker_pause.rs` | `pause.request` / `pause.ack` | 暂停时间。 |
 
-`worker_events::events.jsonl` 仍供旧消费者使用。它加锁追加且每次检查行数，200→100 行裁剪；混入阶段事件会挤掉失败证据、改变 `ProviderState::from_events`。独立 `worker_timeline` 共享**代码位置**，不共享 `diagnostics::Span` 的 ID、特性开关、轮转、有损输出或 `Detail`。时间线自身也是尽力记录，但显式报告缺口。`agent_watch::snapshot` 今天还抽 transcript 活动，不作为时间线或 watchdog 的输入。
+`worker_events::events.jsonl` 仍供旧消费者使用。它加锁追加且每次检查行数，200→100 行裁剪；混入阶段事件会挤掉失败证据、改变 `ProviderState::from_events`。独立 `worker_timeline` 共享**代码位置**，不共享 `diagnostics::Span` 的 ID、特性开关、轮转、有损输出或 `Detail`。时间线自身也是尽力记录，但显式报告缺口。`watchdog::snapshot` 今天还抽 transcript 活动，不作为时间线或 watchdog 的输入。
 
 ### 1.2 `TimelineLine` v1：字段及边界
 
@@ -87,7 +87,7 @@
 
 - `LiveView`：当前 `dispatch,proc,attempt,cont`、`AgentState`、活跃 span、`elapsed_ms,quiet_ms,progress_age_ms,heartbeat_age_ms`、`liveness`（上述三值）、`data_quality`（`complete/partial/legacy`）。时龄基于同一单调轴或收到快照的本地时刻；失去可信采样时为未知。仅内存。
 - `TimelineSummary`：`v, dispatch, elapsed_ms, coverage_ms`（可信截止；终态已知时可等于总长）、`data_quality, wall_ms`（按 `ph`，另有 `unknown`）、`unknown_ms, counts, top`（最多 10 个带身份、阶段、起止和实际时长的 span）。未知原因固定 `between_procs/crash_gap/dropped/clock_jump/no_data`；支持已知分母时算 `unknown_pct`。缓存结构另带 journal 的文件身份、长度及最后处理位置，仅本地用于验证，不上传。
-- `Finding`：`rule` 为稳定枚举 `stream_silence/headers_slow/tool_overrun/tool_silent/same_failing_call/edit_failures/retry_storm/heartbeat_lost_alive/process_dead/no_progress/unknown_high`（语义见 §3.2），`severity=info/warn`，匹配的 `dispatch/proc/req/id/job/tool` 按需，`observed, threshold` 与 `unit=ms/count/pct`；仅内存，不记渲染消息。参数诊断只向 reducer 提供同一指纹的失败计数；`fingerprint` 是**仅进程内**分组键，由内存中的每进程随机 `run_key` 计算（§3.2）；本地 `ToolDurationBaseline` 只有 `v, scope, class, tool, mode`（`foreground/job`）和最近 `duration_ms` 样本数组；`scope`/`class` 是用本机随机 `local_key`（存于 `baseline.key`）计算的哈希（§3.2），不含命令或路径。
+- `Finding`：`rule` 为稳定枚举 `stream_silence/headers_slow/tool_overrun/tool_silent/same_failing_call/edit_failures/retry_storm/heartbeat_lost_alive/process_dead/no_progress/unknown_high`（语义见 §3.2），`severity=info/warn`，匹配的 `dispatch/proc/req/id/job/tool` 按需，`observed, threshold` 与 `unit=ms/count/pct`；仅内存，不记渲染消息。参数诊断只向 reducer 提供同一指纹的失败计数；`fingerprint` 是**仅进程内**分组键，由内存中的每进程随机 `run_key` 计算（§3.2）；本地工具用时基线是反馈库 `ratings.db`（schema v5）的 `tool_durations` 表，每个 `(repo, tool, class)` 一行汇总（`calls, total_ms, avg_ms, max_ms, last_ms, updated_at`），明文的 `repo` 是仓库根目录名、`class` 是命令类别或工具名（§3.2），不含完整命令、参数或路径。
 - `JobView` 从同一身份和阶段派生：`job,corr,state,elapsed_ms,quiet_ms,out_bytes,outcome,exit_code`。任务操作的输入输出另有私有工具协议：`command,timeout_secs,max_wait_ms,cursor,max_bytes,next_cursor,output,truncated,lost_bytes,eof`，不进入遥测、基线或复盘；`state` 为 `running/cancelling/exited/failed/cancelled/timed_out`（超出并发上限直接拒绝，不排队；`failed` 指无法启动或被信号终止）。启动参数校验失败不创建 Job。
 
 ### 1.4 有界写读、故障与旧归档
@@ -167,7 +167,7 @@ strip 在 12:00:20–12:10:00 仍显示 "provider unavailable · rate limited ·
 
 - writer 每 ≤ 1 Hz 发布 `timeline.live`；
 - UI tick（120 ms）**只读内存中的 `LiveView`**，只用 `Instant` 推进倒计时与已用时间；
-- 一个后台任务（`spawn_blocking`，与 `agent_watch::warning_scan_due` 同样的门槛）每 1 s 对**可见**的 agent 读 `timeline.live`（≤ 4 KiB）和 `timeline.jsonl` 增量，结果通过 channel 交回；
+- 一个后台任务（`spawn_blocking`，与 `watchdog::warning_scan_due` 同样的门槛）每 1 s 对**可见**的 agent 读 `timeline.live`（≤ 4 KiB）和 `timeline.jsonl` 增量，结果通过 channel 交回；
 - 折叠的行和不可见的 agent 降到 5 s 一次。
 
 ## 3. 确定性 watchdog
@@ -175,8 +175,13 @@ strip 在 12:00:20–12:10:00 仍显示 "provider unavailable · rate limited ·
 ### 3.1 通用规则
 
 - 输入：`LiveView` + reducer 的增量事件 + 本地基线；**只产出 `Finding`**（§1.3），每次扫描 ≤ 1 Hz，与 `warning_scan_due` 同频。
-- 去重键：`(dispatch, rule, 作用域 ID)`。同一键首次触发后，只有 `observed` 越过下一档（×2）或冷却 10 min 后才再报；条件消失后发一条 `info` 解除（可配置为不发）。
-- 去向：默认只**通知**——写入 scrollback 的 `⊙` 行，若有 orchestrator 则作为后台通知注入它的上下文（与 agent 完成报告同一通道）。**只通知：不自动取消任何东西（包括 job）、不 kill、不 steer、不暂停。**
+- 去重键：`(dispatch, rule, 作用域 ID)`。同一键首次触发后，只有 `observed` 越过下一档（×2）或冷却 10 min 后才再报（重报只写 scrollback）；只有报过 warn 的键在条件消失后写一行 `… cleared`（只写 scrollback，不入 registry）；info 键消失时静默。
+- 去向按严重度：
+  - **warn**：写入 scrollback 的 `⊙` 行（黄色）；同一异常的**首次** warn 报告经 `registry.push_entry` 作为后台通知注入 orchestrator 的上下文（与 agent 完成报告同一通道），只一次。
+  - **info**：不写 scrollback、不入 registry，只在该 agent 的状态条行尾显示简短标记（`⊙ headers_slow 47s`，多条时 `+N`）并在 Agent 面板首行显示完整消息；条件消失即消失。
+- **只通知：不自动取消任何东西（包括 job）、不 kill、不 steer、不暂停。**
+- 排队中、尚未启动 worker 进程的 agent（时间线里只有 supervisor 的 `run_start`/queue，没有 `proc_start`/`boot`）不评估心跳/进度/存活类规则（`stream_silence`、`headers_slow`、`tool_*`、`no_progress`、`heartbeat_lost_alive`、`process_dead`）。
+- 自动续跑后，已 `proc_exit` 的旧进程上未关闭的 span 不算 active（`live_view`），不会再触发 `headers_slow`/`stream_silence`。
 - 阈值全部可在 `[watchdog]` 配置中覆盖；`enabled = true` 默认开启（无模型调用，成本仅本地 I/O）。
 
 ### 3.2 规则目录
@@ -184,24 +189,27 @@ strip 在 12:00:20–12:10:00 仍显示 "provider unavailable · rate limited ·
 | `rule` | 信号 / 所需字段 | 默认阈值 | 防误报 | 严重度 | 消息（合成） |
 |---|---|---|---|---|---|
 | `stream_silence` | 活跃 `body`，`progress_age_ms`（SSE ping 只刷新 `quiet_ms`，不刷新内容进展，故以 `progress_age_ms` 为准，`quiet_ms` 写入消息作对照） | `max(60 s, 0.5 × NANOPI_STREAM_IDLE_TIMEOUT_SECS)` | 适配器自身的 120 s 空闲超时仍是唯一的终止者；只要有字节进展就重置 | info→warn（≥ 2×） | `a3: response stream quiet 2m10s (req 18, receiving)` |
-| `headers_slow` | 活跃 `headers` 的已用时间（span `mono` 差）、`try` | 45 s（= 适配器首次响应头超时 60 s 的 3/4；重试时超时逐次加长：60 s → 120 s → 180 s 封顶，`provider::header_timeout_for`；阈值必须低于首次超时，否则 span 先被超时截断、规则不可达） | 每个 `try` 单独计；已触发 retry 的不重复 | info | `a3: waiting 3m05s for response headers (try 0)` |
-| `tool_overrun` | 活跃 `tool`/`job` 的已用时间，对比基线；`tool`、`out_bytes` | `> max(p90 × 3, p90 + 5 min)` 且 `elapsed ≥ 2 min` | 基线样本 < 5 时只用冷启动阈值 30 min（bash/job）、5 min（其他）；有输出进展时降一级 | info，无输出时 warn | `a3: bash running 41m, usually ≤ 9m here (p90 of 12 runs)` |
+| `headers_slow` | 活跃 `headers` 的已用时间（span `mono` 差）、`try` | 45 s（= 适配器首次响应头超时 60 s 的 3/4；重试时超时逐次加长：60 s → 120 s → 180 s 封顶，`provider::header_timeout_for`；阈值必须低于首次超时，否则 span 先被超时截断、规则不可达） | 去重按 agent（不按单次请求 span）：同一 agent 的多个慢请求只有一个键；不升级、不通知（只在状态条/面板显示） | info | `a3: waiting 3m05s for response headers (try 0)` |
+| `tool_overrun` | 活跃 `tool`/`job` 的已用时间，对比该类别的 `avg_ms`；`tool`、`out_bytes` | info：`> max(avg × 3, avg + 2 min)`；warn：`> max(avg × 6, avg + 10 min)` 且该工具无输出；无论如何 `elapsed ≥ 2 min` 才评估 | `calls < 5` 时冷启动：30 min（bash/job）、5 min（其他），有输出进展时降为 info | info / warn | `a3: cargo test running 6m10s, usually ~1m12s` |
 | `tool_silent` | 活跃 `tool`/`job`，`quiet_ms`，`liveness=alive` | 10 min | 仅 `bash`/`job`；进程存活才报；心跳缺失时改走 `heartbeat_*` | info→warn（20 min） | `a3: bash has printed nothing for 10m (process alive)` |
 | `same_failing_call` | 同一 `fingerprint` 的工具连续失败计数 | 3 次（与 `STUCK_LIMIT` 一致） | 只对 `outcome=error`；指纹碰撞见下 | warn | `a3: the same tool call failed 3 times in a row`（所有工具，不只 bash） |
 | `edit_failures` | 连续 `tool ∈ {edit, write}` 的 `end` 且 `outcome=error` | 4 次（任意参数） | 任一成功的 edit/write 清零 | warn | `a3: 4 edit/write failures in a row` |
 | `retry_storm` | 当前 `proc` 内 `retry_wait` 计数与累计 `wait_ms`、`status`/`cause`；跨 proc 的 `cont` | 10 min 内 ≥ 5 次，或累计等待 ≥ 5 min，或 `cont ≥ 2` 且仍未成功 | 被 `recovered` 后计数衰减为 0 | warn | `a3: 6 provider retries in 10m (429 ×5, connection reset ×1)` |
-| `heartbeat_lost_alive` | `heartbeat_age_ms`，supervisor 句柄 `alive` | > 60 s | 系统挂起（`clock_jump`）窗口排除；只报一次 | warn | `a3: no heartbeat for 75s but the process is alive` |
-| `process_dead` | 句柄 `dead`，`AgentState` 非终态 | 立即（下一次扫描） | supervisor 正在收尾的 2 s 宽限 | warn | `a3: worker process exited without a final state` |
+| `heartbeat_lost_alive` | `heartbeat_age_ms`，supervisor 句柄 `alive` | > 180 s | 系统挂起（`clock_jump`）窗口排除；排队中尚未启动 worker 的 agent 不评估；只报一次 | warn | `a3: no heartbeat for 3m05s but the process is alive` |
+| `process_dead` | 句柄 `dead`，`AgentState` 非终态 | 退出持续 ≥ 30 s | `report.md` front matter 的 `state` 已是终态则不报；自动续跑等待中（`continuing`/`retry_wait`，或新进程尚未启动——30 s 宽限覆盖）不报 | warn | `a3: worker process exited without a final state` |
 | `no_progress` | `progress_age_ms` 且心跳正常 | 15 min（不在 pause/retry_wait/job_wait 内） | 进展定义见 §1.3；长工具已有 `tool_overrun`/`tool_silent` 时合并为一条 | info→warn（30 min） | `a3: no progress for 15m (heartbeats normal, phase: local)` |
 | `unknown_high` | `TimelineSummary.unknown_pct` | > 10% 且 `unknown_ms ≥ 60 s` | 只对终态或 `coverage_ms ≥ 10 min` | info | `a3: 14% of elapsed time is unaccounted (dropped records)` |
 
 消息只由 `rule` + 数字 + 固定枚举模板渲染，任何地方都不说「卡住/死锁」。
 
 **基线（`tool_overrun`）：**
-- 存储：`~/.nanopi/cache/tool-durations.json`（0600），每个键最多保留 32 个最近样本，文件 ≤ 256 KiB，LRU 淘汰；
-- 分组键：`scope = HMAC-SHA256(local_key, canonical repo root)` 截断为 16 字节，`class = HMAC(local_key, 命令类别)`。命令类别只取**首个程序名 + 首个子命令**（如 `cargo build`、`npm test`），由内存中的命令解析得出，不落盘；`local_key` 是首次使用时生成的 32 字节随机数，存于同目录 `baseline.key`（0600）。其他工具的 `class` 只是 `tool`。不存储原命令、参数、路径；
-- 只记录 `outcome=ok` 的样本；最少 5 个样本才用 p90，否则冷启动阈值；
-- 用 `ring`（已在 `Cargo.toml` 中）实现 HMAC。
+- 存储：反馈库 `~/.nanopi/feedback/ratings.db`（目录 0700、文件 0600），schema v5 新增表 `tool_durations(repo, tool, class, calls, total_ms, avg_ms, max_ms, last_ms, updated_at)`，主键 `(repo, tool, class)`，索引 `tool_durations_class(tool, class)`。每个类别一行汇总，不存逐次记录；
+- 键：`repo` = 仓库根目录名（不是完整路径；链接 worktree 归入主仓库）；`tool` = `bash/read/grep/edit/…`；`class` 沿用命令类别规则——**固定名单中的程序名或程序与子命令组合**（如 `grep`、`cargo build`）；未识别的命令统一记为 `shell`，非 bash 工具就是工具名。前台 bash 与后台 job 合并统计（都记 `tool=bash`）。明文存储，但只有这三个标签和数字；
+- 每次**成功**调用（`outcome=ok`）一次 UPSERT：`calls+1`、`total_ms+本次`、`max_ms=max`、`last_ms=本次`、`avg_ms` 为指数移动平均（首次 = 本次，之后 `avg × 0.9 + 本次 × 0.1`）。从 transcript（前台调用）与 timeline（job lane）增量收集已完成的调用，内存中记住已记录的调用 id，每条只记一次；
+- 写入在一个后台线程上批量进行（排队中的批次合并为一个事务），该线程复用自己的连接；读取只在出现新的工具调用时查一次，在该调用运行期间复用；
+- v5 迁移时删除旧的 `~/.nanopi/cache/tool-durations.json` 与 `baseline.key`（只删这两个文件，缺失即忽略），旧数据不迁移；
+- 显示：Agent 面板在正在运行的工具上方固定一行 `cargo test · 1m12s / expected ~45s`，状态条宽行在工具用时后附 `/ expected ~45s`；无基线时不显示；
+- `/stats tools [--all] [过滤词]`：默认当前仓库，`--all` 所有仓库（加仓库列），过滤词按 class 子串匹配；按 `total_ms` 降序，最多 50 行；列：工具、类别、调用次数、平均（`avg_ms`）、最长、最近一次。
 
 **参数指纹（`same_failing_call`）：**
 - `fingerprint = HMAC-SHA256(run_key, tool || 0x00 || canonical_json(args))` 截断 16 字节；`run_key` 每个 worker 进程启动时随机生成、只在内存中，进程退出即丢弃，因此指纹无法跨进程关联，也无法离线字典攻击；
@@ -209,15 +217,15 @@ strip 在 12:00:20–12:10:00 仍显示 "provider unavailable · rate limited ·
 - 碰撞：128 位截断下概率可忽略；即使碰撞，后果只是多报一条 warn，不会有破坏性动作。
 - 这与 `loop_.rs` 的 `STUCK_LIMIT` 互补：后者在进程内以原始参数比较并**终止 turn**，保留不变；watchdog 只负责让父侧看到。
 
-### 3.3 与现有 `agent_watch` 的关系
+### 3.3 与旧 `agent_watch` 的关系（现 `src/watchdog/`）
 
 - `deterministic_warning` 与 `REPEATED_FAILURES`/`PROLONGED_CONTINUATIONS` 由 `retry_storm` 取代：条件相同或更严（加入作用域与成功清除），使用同一个通知行格式；旧函数保留给没有 `timeline.jsonl` 的 worker。
 - `AgentStatus.quiet_secs`（transcript mtime）被 `progress_age_ms` 取代；没有时间线时回退 mtime。
-- 现有 LLM 状态检查（`agent_watch::check`，发送 `latest_activity` 文本）**本版本保持原样**，不改输入、不改默认；确定性 watchdog 是事实来源。结构化复盘见附录 A（未计划）。
+- 原定时 LLM 状态检查（`agent_watch::check`，"next check" 调度）已删除；确定性 watchdog 是唯一事实来源。结构化复盘见附录 A（未计划）。代码现位于 `src/watchdog/`（rules / notifier / baseline / evidence / runner）。
 
 ## 4. LLM 复盘（本版本不做）
 
-已移至附录 A「Future (not planned)」。本版本不发送任何复盘请求；§3 的确定性 watchdog 是唯一事实来源，`agent_watch` 的现有 LLM 状态检查保持原样。
+已移至附录 A「Future (not planned)」。本版本不发送任何复盘请求；§3 的确定性 watchdog 是唯一事实来源，原 `agent_watch` 的定时 LLM 状态检查已删除。
 
 ## 5. 任务结束后的时间线（详情视图 Timeline 页签）
 
@@ -347,7 +355,7 @@ job 结束时，`JobManager` 通过与后台 agent 完成报告相同的注入�
 - `JobManager` 为每个 job 写 `job` span（`job`、`corr`、`tool=bash`、`out_bytes` 的 `progress`、`end` 带 `outcome`/`exit_code`）；
 - `job_start` 和 `job_wait` 的 `tool` span 带同一个 `corr`，时间线据此把三者连成一条 lane；
 - strip：工具行之后附 `· 1 job` 计数；宽版显示 `⧗ j-7f3a cargo test 4m12s · quiet 1m`（标签来自 transcript 中该 `job_start` 的调用）；
-- watchdog：`tool_overrun`、`tool_silent` 以 `mode=job` 作用于 job，基线分开存储（§3.2）；只通知，从不自动取消 job。
+- watchdog：`tool_overrun`、`tool_silent` 也作用于 job；job 与前台 bash 的用时合并记入同一基线行（`tool=bash`，§3.2）；只通知，从不自动取消 job。
 
 ### 6.8 解决的问题
 
@@ -362,7 +370,7 @@ job 结束时，`JobManager` 通过与后台 agent 完成报告相同的注入�
 | 数据 | 落盘位置 | 内容约束 |
 |---|---|---|
 | `timeline.jsonl` / `timeline.live` / `timeline-summary.json` | agent 归档目录 | 只有 §1.2 字段；固定枚举 + 数字 + 随机 ID |
-| `tool-durations.json`、`baseline.key` | `~/.nanopi/cache/`，0600 | HMAC 键 + 时长样本 |
+| `tool_durations` 表 | `~/.nanopi/feedback/ratings.db`，0600 | 仓库根目录名、工具名、命令类别（固定标签）与汇总用时；无完整命令、参数、路径 |
 | 参数指纹、`run_key` | 仅内存 | 进程退出即丢弃 |
 | `Finding`、`LiveView` | 仅内存 | 只有 §1.3 字段 |
 | job 输出溢出文件 | 会话私有目录，0600 | 用户命令的原始输出（与今天的 bash 溢出相同），会话结束删除 |
@@ -438,8 +446,8 @@ M1 事件模型 + post-run 时间线 ──┬─> M2 状态条修正（含 stal
 | T21 | 每条规则各一个触发 fixture 和一个刚好低于阈值的 fixture | 触发/不触发；消息与模板逐字一致 |
 | T22 | 去重与冷却：同一 finding 持续 30 min | 首报 1 次，翻倍时 1 次，冷却后 1 次；解除时 1 条 info |
 | T23 | 指纹隐私：参数含合成机密，连续失败 3 次 | 触发 `same_failing_call`；任何文件、finding、通知中都没有指纹或原参数；两个进程的同一参数指纹不同 |
-| T24 | 基线冷启动：样本 < 5 | 使用 30 min 冷启动阈值；第 5 个成功样本后改用 p90；基线文件中无命令字符串 |
-| T25 | heartbeat：快照停止更新 + 进程存活 / 进程已死 | 分别触发 `heartbeat_lost_alive` / `process_dead`；`clock_jump` 窗口不触发 |
+| T24 | 基线冷启动：`calls < 5` | 使用 30 min 冷启动阈值；第 5 次成功调用后用 `avg_ms` 分级（info `max(avg×3, avg+2min)`、warn `max(avg×6, avg+10min)` 且无输出）；`tool_durations` 只有仓库名、工具、类别与数字，失败调用不计，同一调用只计一次 |
+| T25 | heartbeat：快照停止更新 + 进程存活 / 进程已死 | 分别触发 `heartbeat_lost_alive`（> 180 s）/ `process_dead`（退出 ≥ 30 s）；`clock_jump` 窗口不触发 |
 | T26 | 只通知：`tool_silent`/`tool_overrun` 作用于 job 持续 1 h | 从不调用 `job_cancel`、不 kill、不暂停；只有通知行 |
 
 ### M4：托管 jobs
@@ -466,7 +474,7 @@ M1 事件模型 + post-run 时间线 ──┬─> M2 状态条修正（含 stal
 - 命令标签依赖 transcript 仍在；插件/MCP 只显示为 `mcp`/`external`；
 - 20 MiB 上限触发后，细节只剩汇总和 unknown；
 - 进程组清理无法覆盖 `setsid`/double-fork 的后代；
-- 基线只按「程序 + 子命令」分组，同类命令的不同规模会混在一起。
+- 基线只按固定命令标签分组，同类命令的不同规模会混在一起。
 
 **决定（已确认）**
 
@@ -474,11 +482,11 @@ M1 事件模型 + post-run 时间线 ──┬─> M2 状态条修正（含 stal
 2. 只覆盖 worker；orchestrator/主会话是非目标；
 3. 每个 worker 的 `timeline.jsonl` 上限 20 MiB，约 18 MiB 软阈值后停写 progress 与短低优先 span，保留重要 span 的 begin/end，然后 `cap_reached`；运行中从不轮转或删除已写行；
 4. 保留期跟随归档：仅由 `archive::auto_prune`/`clean_runs` 随归档删除（`[agents] archive_keep_days`，默认 2，`0` = 永久）；运行中或非终态 worker 不清理；无单独设置；
-5. 本版本不做 LLM 复盘（附录 A）；确定性 watchdog 是事实来源，`agent_watch` 的 LLM 状态检查保持原样；
+5. 本版本不做 LLM 复盘（附录 A）；确定性 watchdog 是事实来源，原 `agent_watch` 的定时 LLM 状态检查已删除；
 6. watchdog 只通知，不自动取消任何东西；
 7. 共享 `target/` 的 cargo 构建锁由 orchestrator 调度避免；worker 与 job 不做处理；
 8. jobs 使用独立工具组，归属启动它的 worker，其他 agent 不能读取或取消，worker 退出时全部停止，不提供 detach；`timeout_secs` 默认 3600、上限 86400；
-9. 心跳 15 s；`heartbeat_lost_alive` 阈值 60 s；
+9. 心跳 15 s；`heartbeat_lost_alive` 阈值 180 s；
 10. 命令标签从不写入时间线文件，显示时从本地 transcript 生成，回退 `bash #N`；
 11. Timeline 作为现有详情面板（`agent_detail`/`agent_panel`）中的一个**页签**；
 12. 交付顺序：M1 核心 + Timeline 页签 → M2 状态条 → M3 watchdog → M4 jobs。
@@ -535,7 +543,7 @@ M1 事件模型 + post-run 时间线 ──┬─> M2 状态条修正（含 stal
 
 ### A.3 模型选择
 
-复用 `agent_watch::pick_reviewer`：`canonical_model` 必须不同于所有被观察 agent 的模型，并跳过健康保持中的路由。文本如实说明：这只保证**模型名不同**；同一网关/账号会共享故障，网关别名可能把同一模型藏在不同名字后面，因此 UI 不使用「独立」一词。无候选时使用 `UNAVAILABLE_LINE` 的同类文字，仅做确定性检查。
+（若将来实现）参照已删除的 `agent_watch::pick_reviewer`：`canonical_model` 必须不同于所有被观察 agent 的模型，并跳过健康保持中的路由。文本如实说明：这只保证**模型名不同**；同一网关/账号会共享故障，网关别名可能把同一模型藏在不同名字后面，因此 UI 不使用「独立」一词。无候选时使用 `UNAVAILABLE_LINE` 的同类文字，仅做确定性检查。
 
 ### A.4 输出与展示
 
@@ -556,7 +564,7 @@ M1 事件模型 + post-run 时间线 ──┬─> M2 状态条修正（含 stal
 
 ### A.6 默认值
 
-**推荐默认关闭**（`review.enabled = false`）：它花钱、依赖另一个模型、价值依赖确定性规则先成熟。确定性 watchdog 默认开启。启用后取代旧的 LLM 状态检查。
+**推荐默认关闭**（`review.enabled = false`）：它花钱、依赖另一个模型、价值依赖确定性规则先成熟。确定性 watchdog 默认开启。（旧的定时 LLM 状态检查已删除。）
 
 ### A.7 测试（若将来实现）
 

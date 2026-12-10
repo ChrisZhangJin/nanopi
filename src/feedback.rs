@@ -32,8 +32,9 @@ use serde::{Deserialize, Serialize};
 
 /// v1: ratings + revisions. v2: `checklist` (JSON) on ratings, and
 /// `old_checklist` / `new_checklist` on revisions. v3: decision history.
-/// v4: `review_queue` (the background review pipeline).
-pub const SCHEMA_VERSION: i64 = 4;
+/// v4: `review_queue` (the background review pipeline). v5:
+/// `tool_durations` (the watchdog's per-class tool duration baseline).
+pub const SCHEMA_VERSION: i64 = 5;
 /// Agents that ran shorter than this are not queued for review.
 pub const REVIEW_MIN_DURATION_SECS: u64 = 120;
 /// Review attempts per queued agent before it is `failed` for good.
@@ -518,6 +519,70 @@ const REVIEW_QUEUE_V4: &str = "CREATE TABLE IF NOT EXISTS review_queue (
 );
 CREATE INDEX IF NOT EXISTS review_queue_state ON review_queue(state, enqueued_at);";
 
+/// Schema v5: the watchdog's tool duration baseline, one row per
+/// `(repo, tool, class)`. `repo` is the repo root's directory name, `class`
+/// the command class (`cargo build`) or the tool name; no command text.
+const TOOL_DURATIONS_V5: &str = "CREATE TABLE IF NOT EXISTS tool_durations (
+    repo TEXT NOT NULL, tool TEXT NOT NULL, class TEXT NOT NULL,
+    calls INTEGER NOT NULL, total_ms INTEGER NOT NULL, avg_ms REAL NOT NULL,
+    max_ms INTEGER NOT NULL, last_ms INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+    PRIMARY KEY (repo, tool, class));
+CREATE INDEX IF NOT EXISTS tool_durations_class ON tool_durations(tool, class);";
+
+/// Weight of the newest sample in `tool_durations.avg_ms` (an exponential
+/// moving average: the first call sets it, then `avg * 0.9 + ms * 0.1`).
+pub const TOOL_DURATION_EMA_ALPHA: f64 = 0.1;
+
+/// One successful tool call to fold into `tool_durations`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolSample {
+    pub repo: String,
+    pub tool: String,
+    pub class: String,
+    pub ms: u64,
+}
+
+/// One `tool_durations` row.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolDurationRow {
+    pub repo: String,
+    pub tool: String,
+    pub class: String,
+    pub calls: u64,
+    pub total_ms: u64,
+    pub avg_ms: f64,
+    pub max_ms: u64,
+    pub last_ms: u64,
+    /// Unix ms of the last update.
+    pub updated_at: i64,
+}
+
+fn tool_duration_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ToolDurationRow> {
+    let u = |i: usize| -> rusqlite::Result<u64> { r.get::<_, i64>(i).map(|v| v.max(0) as u64) };
+    Ok(ToolDurationRow {
+        repo: r.get(0)?,
+        tool: r.get(1)?,
+        class: r.get(2)?,
+        calls: u(3)?,
+        total_ms: u(4)?,
+        avg_ms: r.get(5)?,
+        max_ms: u(6)?,
+        last_ms: u(7)?,
+        updated_at: r.get(8)?,
+    })
+}
+
+/// The pre-v5 JSON baseline files, removed by the v5 migration (their data
+/// is not carried over): `<nanopi_home>/cache/{tool-durations.json,baseline.key}`,
+/// with `nanopi_home` taken as the parent of the store's `feedback/` dir.
+fn legacy_baseline_files(db: &Path) -> Vec<PathBuf> {
+    let Some(dir) = db.parent().filter(|dir| dir.file_name().is_some_and(|n| n == "feedback")) else { return Vec::new() };
+    if db.file_name().is_none_or(|name| name != "ratings.db") { return Vec::new() }
+    let Some(home) = dir.parent() else { return Vec::new() };
+    let cache = home.join("cache");
+    vec![cache.join("tool-durations.json"), cache.join("baseline.key")]
+}
+
 /// State of a `review_queue` row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QueueState {
@@ -725,16 +790,34 @@ impl Store {
         let conn = Connection::open(path).map_err(sql_err)?;
         conn.busy_timeout(busy).map_err(sql_err)?;
         let mut s = Self { conn };
-        s.migrate()?;
+        let upgraded_to_v5 = s.migrate()?;
+        if upgraded_to_v5 {
+            // Only these two files, and a missing one is fine.
+            for f in legacy_baseline_files(path) {
+                let _ = std::fs::remove_file(f);
+            }
+        }
         Ok(s)
     }
 
-    fn migrate(&mut self) -> Result<(), String> {
-        let version: i64 = self.conn.query_row("PRAGMA user_version", [], |r| r.get(0)).map_err(sql_err)?;
-        if version > SCHEMA_VERSION {
-            return Err(format!("feedback store schema v{version} is newer than this nanopi (v{SCHEMA_VERSION})"));
+    /// Bring the schema to [`SCHEMA_VERSION`]. Returns whether this call
+    /// crossed v5 (the caller then removes the old JSON baseline files).
+    fn migrate(&mut self) -> Result<bool, String> {
+        let version = |conn: &Connection| conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).map_err(sql_err);
+        match version(&self.conn)? {
+            SCHEMA_VERSION => return Ok(false),
+            v if v > SCHEMA_VERSION => return Err(format!("feedback store schema v{v} is newer than this nanopi (v{SCHEMA_VERSION})")),
+            _ => {}
         }
-        let tx = self.conn.transaction().map_err(sql_err)?;
+        // Serialize upgrades and recheck inside the write lock: another
+        // connection may have migrated after our first version read.
+        let tx = self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(sql_err)?;
+        let version = version(&tx)?;
+        if version >= SCHEMA_VERSION {
+            return if version == SCHEMA_VERSION { Ok(false) } else {
+                Err(format!("feedback store schema v{version} is newer than this nanopi (v{SCHEMA_VERSION})"))
+            };
+        }
         if version < 1 {
             tx.execute_batch(
                 "CREATE TABLE IF NOT EXISTS ratings (
@@ -797,8 +880,75 @@ impl Store {
             // Additive: the background review queue.
             tx.execute_batch(REVIEW_QUEUE_V4).map_err(sql_err)?;
         }
+        if version < 5 {
+            // Additive: the tool duration baseline.
+            tx.execute_batch(TOOL_DURATIONS_V5).map_err(sql_err)?;
+        }
         tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}")).map_err(sql_err)?;
-        tx.commit().map_err(sql_err)
+        tx.commit().map_err(sql_err)?;
+        Ok(version < 5)
+    }
+
+    /// Fold successful tool calls into `tool_durations`, one UPSERT per
+    /// sample, all in one transaction: `calls + 1`, `total_ms + ms`,
+    /// `max_ms = max`, `last_ms = ms`, `avg_ms` an EMA
+    /// ([`TOOL_DURATION_EMA_ALPHA`]; the first call sets it).
+    pub fn record_tool_durations(&mut self, samples: &[ToolSample], now_ms: i64) -> Result<usize, String> {
+        if samples.is_empty() {
+            return Ok(0);
+        }
+        let keep = 1.0 - TOOL_DURATION_EMA_ALPHA;
+        let tx = self.conn.transaction().map_err(sql_err)?;
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "INSERT INTO tool_durations (repo, tool, class, calls, total_ms, avg_ms, max_ms, last_ms, updated_at)
+                     VALUES (?1, ?2, ?3, 1, ?4, ?4, ?4, ?4, ?5)
+                     ON CONFLICT(repo, tool, class) DO UPDATE SET
+                        calls = calls + 1,
+                        total_ms = total_ms + excluded.last_ms,
+                        avg_ms = avg_ms * ?6 + excluded.last_ms * ?7,
+                        max_ms = MAX(max_ms, excluded.last_ms),
+                        last_ms = excluded.last_ms,
+                        updated_at = excluded.updated_at",
+                )
+                .map_err(sql_err)?;
+            for s in samples {
+                let ms = s.ms.min(i64::MAX as u64) as i64;
+                stmt.execute(params![s.repo, s.tool, s.class, ms, now_ms, keep, TOOL_DURATION_EMA_ALPHA]).map_err(sql_err)?;
+            }
+        }
+        tx.commit().map_err(sql_err)?;
+        Ok(samples.len())
+    }
+
+    /// The row for one `(repo, tool, class)`, if any call was recorded.
+    pub fn tool_duration(&self, repo: &str, tool: &str, class: &str) -> Result<Option<ToolDurationRow>, String> {
+        self.conn
+            .prepare_cached(
+                "SELECT repo, tool, class, calls, total_ms, avg_ms, max_ms, last_ms, updated_at
+                 FROM tool_durations WHERE repo = ?1 AND tool = ?2 AND class = ?3",
+            )
+            .and_then(|mut s| s.query_row(params![repo, tool, class], tool_duration_row).optional())
+            .map_err(sql_err)
+    }
+
+    /// Rows by `total_ms` descending, at most `limit`. `repo: None` is every
+    /// repo; `filter` keeps classes containing it (plain substring).
+    pub fn tool_durations(&self, repo: Option<&str>, filter: Option<&str>, limit: usize) -> Result<Vec<ToolDurationRow>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT repo, tool, class, calls, total_ms, avg_ms, max_ms, last_ms, updated_at
+                 FROM tool_durations
+                 WHERE (?1 IS NULL OR repo = ?1) AND (?2 IS NULL OR instr(class, ?2) > 0)
+                 ORDER BY total_ms DESC, repo, tool, class LIMIT ?3",
+            )
+            .map_err(sql_err)?;
+        let rows = stmt
+            .query_map(params![repo, filter, limit.min(i64::MAX as usize) as i64], tool_duration_row)
+            .map_err(sql_err)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(sql_err)
     }
 
     pub fn insert(&self, r: &Rating) -> Result<i64, String> {
@@ -1386,6 +1536,118 @@ pub fn format_model_summary(stats: &[ModelStat]) -> Vec<String> {
             .into(),
     );
     out
+}
+
+/// Most rows `/stats tools` shows.
+pub const TOOL_STATS_LIMIT: usize = 50;
+
+/// `/stats` usage text.
+pub const STATS_USAGE: &str = "usage: /stats tools [--all] [filter]";
+
+/// A parsed `/stats` command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StatsCmd {
+    /// `/stats tools [--all] [filter]`: the tool duration baseline.
+    /// `all` lists every repo; `filter` keeps classes containing it.
+    Tools { all: bool, filter: Option<String> },
+    /// Anything else: the message to show.
+    Usage(String),
+}
+
+/// Parse the arguments after `/stats`.
+pub fn parse_stats_args(arg: &str) -> StatsCmd {
+    let mut words = arg.split_whitespace();
+    match words.next() {
+        Some("tools") => {
+            let mut all = false;
+            let mut filter: Option<String> = None;
+            for w in words {
+                if w == "--all" {
+                    all = true;
+                } else if w.starts_with("--") {
+                    return StatsCmd::Usage(format!("stats: unknown option `{w}`\n{STATS_USAGE}"));
+                } else if filter.is_some() {
+                    return StatsCmd::Usage(format!("stats: one filter word only\n{STATS_USAGE}"));
+                } else {
+                    filter = Some(w.to_string());
+                }
+            }
+            StatsCmd::Tools { all, filter }
+        }
+        None => StatsCmd::Usage(STATS_USAGE.into()),
+        Some(other) => StatsCmd::Usage(format!("stats: unknown subcommand `{other}`\n{STATS_USAGE}")),
+    }
+}
+
+/// `/stats tools` table. `repo` is the current repo (`None` with `--all`,
+/// which adds a repo column); `filter` only phrases the empty-data hint.
+pub fn format_tool_stats(rows: &[ToolDurationRow], repo: Option<&str>, filter: Option<&str>) -> Vec<String> {
+    use crate::mode::agents_strip::display_safe;
+    let duration = |ms| if ms < 1000 { format!("{ms}ms") } else { crate::watchdog::format_hms(ms) };
+    if rows.is_empty() {
+        let scope = match repo {
+            Some(r) => format!(" for repo `{}`", display_safe(r)),
+            None => String::new(),
+        };
+        let what = match filter {
+            Some(f) => format!("no tool calls matching `{}` recorded yet{scope}", display_safe(f)),
+            None => format!("no tool calls recorded yet{scope}"),
+        };
+        let hint = if repo.is_some() { " (try /stats tools --all)" } else { "" };
+        return vec![format!(
+            "{what}{hint}; durations of successful agent tool calls are collected while background agents run"
+        )];
+    }
+    const TOOL_COL: usize = 14;
+    const CLASS_COL: usize = 28;
+    const REPO_COL: usize = 20;
+    let repo_w = rows.iter().map(|r| r.repo.chars().count()).max().unwrap_or(4).clamp(4, REPO_COL);
+    let tool_w = rows.iter().map(|r| r.tool.chars().count()).max().unwrap_or(4).clamp(4, TOOL_COL);
+    let class_w = rows.iter().map(|r| r.class.chars().count()).max().unwrap_or(5).clamp(5, CLASS_COL);
+    let line = |repo_cell: Option<String>, cells: [String; 6]| {
+        let lead = repo_cell.map(|r| format!("{r:<repo_w$}  ")).unwrap_or_default();
+        format!(
+            "{lead}{:<tool_w$}  {:<class_w$}  {:>6}  {:>7}  {:>7}  {:>7}",
+            cells[0], cells[1], cells[2], cells[3], cells[4], cells[5]
+        )
+    };
+    let all = repo.is_none();
+    let header = ["tool", "class", "calls", "avg", "max", "last"].map(String::from);
+    let mut out = vec![line(all.then(|| "repo".to_string()), header)];
+    for r in rows {
+        out.push(line(
+            all.then(|| clip_chars(&display_safe(&r.repo), REPO_COL - 1)),
+            [
+                clip_chars(&display_safe(&r.tool), TOOL_COL - 1),
+                clip_chars(&display_safe(&r.class), CLASS_COL - 1),
+                r.calls.to_string(),
+                duration(r.avg_ms.max(0.0).round() as u64),
+                duration(r.max_ms),
+                duration(r.last_ms),
+            ],
+        ));
+    }
+    let scope = repo.map_or_else(|| "all repos".to_string(), |r| format!("repo `{}`", display_safe(r)));
+    out.push(format!(
+        "{scope}; successful calls only, by total time; avg = moving average (recent calls weigh more); \
+         last = most recent call; at most {TOOL_STATS_LIMIT} rows"
+    ));
+    out
+}
+
+/// Run `/stats tools`: `repo` is the current repo's name (ignored with
+/// `--all`). Reads the store only if it exists; never creates it.
+pub fn tool_stats_lines(repo: &str, all: bool, filter: Option<&str>) -> Vec<String> {
+    let scope = (!all).then_some(repo);
+    let rows = match db_path() {
+        Some(p) if p.exists() => match Store::open(&p).and_then(|s| s.tool_durations(scope, filter, TOOL_STATS_LIMIT)) {
+            Ok(rows) => rows,
+            Err(e) => return vec![format!("stats: {e}")],
+        },
+        Some(_) => Vec::new(),
+        None => return vec!["stats: cannot resolve NANOPI_HOME".into()],
+    };
+    format_tool_stats(&rows, scope, filter)
 }
 
 /// Keep ratings created on or after `since` (`YYYY-MM-DD`, compared with the
@@ -2277,7 +2539,7 @@ mod tests {
         Connection::open(&path).unwrap().execute_batch("DROP TABLE review_queue; PRAGMA user_version = 3;").unwrap();
         let s = Store::open_default().unwrap();
         let v: i64 = s.conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 4);
+        assert_eq!(v, SCHEMA_VERSION);
         assert_eq!(s.count().unwrap(), 1);
         let n: i64 = s.conn.query_row("SELECT COUNT(*) FROM decisions", [], |r| r.get(0)).unwrap();
         assert_eq!(n, 1);
@@ -2287,16 +2549,169 @@ mod tests {
         assert!(s.conn.execute("UPDATE review_queue SET state = 'bogus'", []).is_err());
     }
 
-    /// v1 → v4 in one go.
+    fn sample(repo: &str, tool: &str, class: &str, ms: u64) -> ToolSample {
+        ToolSample { repo: repo.into(), tool: tool.into(), class: class.into(), ms }
+    }
+
+    /// v4 → v5: `tool_durations` and its index exist, older data survives,
+    /// and the old JSON baseline and its key (only those) are removed.
     #[test]
-    fn migrates_v1_store_to_v4() {
+    fn migrates_v4_store_to_tool_durations_and_removes_the_json_baseline() {
+        let _home = crate::TempNanopiHome::new();
+        let path = db_path().unwrap();
+        {
+            let s = Store::open(&path).unwrap();
+            s.insert(&Rating::new(&facts(Path::new("/runs/a1")), Verdict::Solved, RATER_USER)).unwrap();
+            s.record_decision(&decision_row("dec-1", "/runs/a1")).unwrap();
+            assert!(s.enqueue_review(Path::new("/runs/a1"), "a1").unwrap());
+        }
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch("DROP INDEX tool_durations_class; DROP TABLE tool_durations; PRAGMA user_version = 4;")
+            .unwrap();
+        let cache = crate::paths::nanopi_home().unwrap().join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(cache.join("tool-durations.json"), "{\"v\":1}").unwrap();
+        std::fs::write(cache.join("baseline.key"), [7u8; 32]).unwrap();
+        std::fs::write(cache.join("other.json"), "keep").unwrap();
+
+        let mut s = Store::open(&path).unwrap();
+        let v: i64 = s.conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(v, 5);
+        let has = |kind: &str, name: &str| -> i64 {
+            s.conn
+                .query_row("SELECT COUNT(*) FROM sqlite_master WHERE type = ?1 AND name = ?2", params![kind, name], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(has("table", "tool_durations"), 1);
+        assert_eq!(has("index", "tool_durations_class"), 1);
+        assert_eq!(s.count().unwrap(), 1, "ratings kept");
+        let n: i64 = s.conn.query_row("SELECT COUNT(*) FROM decisions", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1, "decisions kept");
+        assert_eq!(s.queue_counts().unwrap().pending, 1, "queue kept");
+        assert!(!cache.join("tool-durations.json").exists());
+        assert!(!cache.join("baseline.key").exists());
+        assert!(cache.join("other.json").exists(), "only the two baseline files go");
+        s.record_tool_durations(&[sample("nanopi", "bash", "cargo test", 1_000)], 1).unwrap();
+        drop(s);
+        // Reopening a v5 store neither migrates nor deletes again.
+        std::fs::write(cache.join("baseline.key"), [1u8; 32]).unwrap();
+        let s = Store::open(&path).unwrap();
+        assert!(cache.join("baseline.key").exists());
+        assert_eq!(s.tool_durations(None, None, 10).unwrap().len(), 1);
+    }
+
+    /// A v4 store with no old baseline files migrates without error.
+    #[test]
+    fn v5_migration_ignores_missing_baseline_files() {
+        let _home = crate::TempNanopiHome::new();
+        let path = db_path().unwrap();
+        drop(Store::open(&path).unwrap());
+        Connection::open(&path).unwrap().execute_batch("DROP TABLE tool_durations; PRAGMA user_version = 4;").unwrap();
+        assert!(Store::open(&path).is_ok());
+    }
+
+    /// One UPSERT per call: calls + 1, total + ms, max, last, and an EMA
+    /// average (the first call sets it, then avg × 0.9 + ms × 0.1).
+    #[test]
+    fn tool_duration_upsert_counts_totals_ema_max_and_last() {
+        let _home = crate::TempNanopiHome::new();
+        let mut s = Store::open_default().unwrap();
+        assert_eq!(s.tool_duration("nanopi", "bash", "cargo test").unwrap(), None);
+        s.record_tool_durations(&[sample("nanopi", "bash", "cargo test", 10_000)], 100).unwrap();
+        let r = s.tool_duration("nanopi", "bash", "cargo test").unwrap().unwrap();
+        assert_eq!((r.calls, r.total_ms, r.max_ms, r.last_ms, r.updated_at), (1, 10_000, 10_000, 10_000, 100));
+        assert!((r.avg_ms - 10_000.0).abs() < 1e-9, "first call sets the average");
+        s.record_tool_durations(
+            &[sample("nanopi", "bash", "cargo test", 20_000), sample("nanopi", "bash", "cargo test", 5_000)],
+            200,
+        )
+        .unwrap();
+        let r = s.tool_duration("nanopi", "bash", "cargo test").unwrap().unwrap();
+        assert_eq!((r.calls, r.total_ms, r.max_ms, r.last_ms, r.updated_at), (3, 35_000, 20_000, 5_000, 200));
+        // 10000 → 10000×0.9 + 20000×0.1 = 11000 → 11000×0.9 + 5000×0.1 = 10400.
+        assert!((r.avg_ms - 10_400.0).abs() < 1e-6, "{}", r.avg_ms);
+        // Other keys are separate rows.
+        s.record_tool_durations(&[sample("other", "bash", "cargo test", 1), sample("nanopi", "read", "read", 2)], 300).unwrap();
+        assert_eq!(s.tool_duration("nanopi", "bash", "cargo test").unwrap().unwrap().calls, 3);
+        assert_eq!(s.tool_durations(None, None, 50).unwrap().len(), 3);
+    }
+
+    /// `/stats tools` parsing.
+    #[test]
+    fn stats_args_parse_tools_all_and_filter() {
+        assert_eq!(parse_stats_args("tools"), StatsCmd::Tools { all: false, filter: None });
+        assert_eq!(parse_stats_args(" tools --all "), StatsCmd::Tools { all: true, filter: None });
+        assert_eq!(parse_stats_args("tools cargo"), StatsCmd::Tools { all: false, filter: Some("cargo".into()) });
+        assert_eq!(parse_stats_args("tools --all test"), StatsCmd::Tools { all: true, filter: Some("test".into()) });
+        assert_eq!(parse_stats_args("tools test --all"), StatsCmd::Tools { all: true, filter: Some("test".into()) });
+        assert!(matches!(parse_stats_args(""), StatsCmd::Usage(m) if m == STATS_USAGE));
+        assert!(matches!(parse_stats_args("model-response"), StatsCmd::Usage(m) if m.contains("unknown subcommand")));
+        assert!(matches!(parse_stats_args("tools --bogus"), StatsCmd::Usage(m) if m.contains("unknown option")));
+        assert!(matches!(parse_stats_args("tools a b"), StatsCmd::Usage(m) if m.contains("one filter word")));
+    }
+
+    /// `/stats tools` output: current repo by default, by total time,
+    /// class substring filter, `--all` with a repo column, a friendly line
+    /// with no data, and at most 50 rows.
+    #[test]
+    fn stats_tools_lists_filters_and_spans_repos() {
+        let _home = crate::TempNanopiHome::new();
+        assert!(tool_stats_lines("nanopi", false, None)[0].starts_with("no tool calls recorded yet for repo `nanopi`"));
+        assert!(!db_path().unwrap().exists(), "/stats never creates the store");
+        let mut s = Store::open_default().unwrap();
+        s.record_tool_durations(
+            &[
+                sample("nanopi", "bash", "cargo test", 72_000),
+                sample("nanopi", "bash", "cargo test", 72_000),
+                sample("nanopi", "bash", "cargo build", 30_000),
+                sample("nanopi", "read", "read", 120),
+                sample("webapp", "bash", "npm test", 500_000),
+            ],
+            1,
+        )
+        .unwrap();
+        let out = tool_stats_lines("nanopi", false, None);
+        assert!(out[0].starts_with("tool ") && out[0].contains("class") && out[0].contains("calls"), "{out:?}");
+        assert!(!out[0].contains("repo"), "no repo column for one repo: {out:?}");
+        assert_eq!(out.len(), 1 + 3 + 1, "{out:?}");
+        assert!(out[1].contains("cargo test") && out[1].contains("2") && out[1].contains("1m12s"), "{out:?}");
+        assert!(out[2].contains("cargo build"), "{out:?}");
+        assert!(out[3].contains("read"), "{out:?}");
+        assert!(out.iter().all(|l| !l.contains("npm test")), "other repos hidden: {out:?}");
+        assert!(out.last().unwrap().starts_with("repo `nanopi`"));
+
+        let out = tool_stats_lines("nanopi", false, Some("test"));
+        assert_eq!(out.len(), 3, "{out:?}");
+        assert!(out[1].contains("cargo test"));
+        let out = tool_stats_lines("nanopi", false, Some("zzz"));
+        assert_eq!(out.len(), 1);
+        assert!(out[0].contains("no tool calls matching `zzz`") && out[0].contains("--all"), "{out:?}");
+
+        let out = tool_stats_lines("nanopi", true, None);
+        assert!(out[0].starts_with("repo "), "{out:?}");
+        assert!(out[1].starts_with("webapp") && out[1].contains("npm test") && out[1].contains("8m20s"), "{out:?}");
+        assert_eq!(out.len(), 1 + 4 + 1);
+        assert!(out.last().unwrap().starts_with("all repos"));
+        let out = tool_stats_lines("nanopi", true, Some("test"));
+        assert_eq!(out.len(), 1 + 2 + 1, "{out:?}");
+
+        let many: Vec<ToolSample> = (0..60).map(|i| sample("nanopi", "bash", &format!("tool{i:02}"), 1_000 + i)).collect();
+        s.record_tool_durations(&many, 2).unwrap();
+        assert_eq!(s.tool_durations(Some("nanopi"), None, TOOL_STATS_LIMIT).unwrap().len(), TOOL_STATS_LIMIT);
+        assert_eq!(tool_stats_lines("nanopi", false, None).len(), TOOL_STATS_LIMIT + 2);
+    }
+
+    /// A fresh schema installs the review queue and tool durations.
+    #[test]
+    fn fresh_store_runs_all_migrations() {
         let _home = crate::TempNanopiHome::new();
         let path = db_path().unwrap();
         drop(Store::open(&path).unwrap());
         Connection::open(&path)
             .unwrap()
             .execute_batch(
-                "DROP TABLE review_queue; DROP TABLE decision_attempts; DROP TABLE decisions;
+                "DROP TABLE tool_durations; DROP TABLE review_queue; DROP TABLE decision_attempts; DROP TABLE decisions;
                  DROP TABLE revisions; DROP TABLE ratings; PRAGMA user_version = 0;",
             )
             .unwrap();
