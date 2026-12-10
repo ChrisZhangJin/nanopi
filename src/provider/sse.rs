@@ -285,6 +285,14 @@ impl BodySpan {
         lock_body(&self.0).complete = true;
     }
 
+    /// The adapter gave up on this body (a parse failure, an error event,
+    /// a parser limit): end the span `error` if the stream has not ended
+    /// it already. Without this, returning early drops the span and it
+    /// records `cancelled`, which is reserved for a caller that went away.
+    pub(crate) fn fail(&self) {
+        lock_body(&self.0).end(crate::agent::worker_timeline::Outcome::Error, None);
+    }
+
     /// End the span once the read loop is over, if the stream has not
     /// already: `ok` when the reply is whole (`complete` here or earlier),
     /// otherwise `error` (closed before any end marker).
@@ -321,29 +329,42 @@ tokio::task_local! {
 /// connection, or holds it open when `hold`.
 #[cfg(test)]
 pub(crate) async fn test_serve_sse(body: &'static str, hold: bool) -> String {
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+    test_serve_raw(vec![(head, body)], hold).await
+}
+
+/// Test support: answers one connection per `(head, body)` pair, in order.
+/// `head` is the raw status line and headers (ending in the blank line);
+/// `body` follows with no length, so it ends at close. When `hold`, the
+/// LAST response's connection is held open instead of closed.
+#[cfg(test)]
+pub(crate) async fn test_serve_raw(responses: Vec<(&'static str, &'static str)>, hold: bool) -> String {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move {
-        let Ok((mut s, _)) = listener.accept().await else { return };
-        let mut req = Vec::new();
-        let mut buf = [0u8; 4096];
-        loop {
-            let Ok(n) = s.read(&mut buf).await else { return };
-            if n == 0 { return; }
-            req.extend_from_slice(&buf[..n]);
-            if let Some(p) = req.windows(4).position(|w| w == b"\r\n\r\n") {
-                let head = String::from_utf8_lossy(&req[..p]).to_ascii_lowercase();
-                let len: usize = head.lines().find_map(|l| l.strip_prefix("content-length: ")).and_then(|v| v.trim().parse().ok()).unwrap_or(0);
-                if req.len() >= p + 4 + len { break; }
+        let last = responses.len().saturating_sub(1);
+        for (i, (head, body)) in responses.into_iter().enumerate() {
+            let Ok((mut s, _)) = listener.accept().await else { return };
+            let mut req = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let Ok(n) = s.read(&mut buf).await else { return };
+                if n == 0 { return; }
+                req.extend_from_slice(&buf[..n]);
+                if let Some(p) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&req[..p]).to_ascii_lowercase();
+                    let len: usize = head.lines().find_map(|l| l.strip_prefix("content-length: ")).and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+                    if req.len() >= p + 4 + len { break; }
+                }
             }
-        }
-        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
-        let _ = s.write_all(head.as_bytes()).await;
-        let _ = s.write_all(body.as_bytes()).await;
-        let _ = s.flush().await;
-        if hold {
-            std::future::pending::<()>().await;
+            let _ = s.write_all(head.as_bytes()).await;
+            let _ = s.write_all(body.as_bytes()).await;
+            let _ = s.flush().await;
+            if hold && i == last {
+                std::future::pending::<()>().await;
+            }
+            drop(s);
         }
     });
     base
@@ -487,6 +508,12 @@ impl fmt::Display for SseError {
 
 impl std::error::Error for SseError {}
 
+/// Default cap on the bytes of one SSE event (all its lines, terminators
+/// included, up to the blank line that ends it). Far above any real
+/// provider event; a server that never sends a newline or a blank line
+/// would otherwise grow the parser's buffer until the process dies.
+pub const MAX_EVENT_BYTES: usize = 8 * 1024 * 1024;
+
 /// Buffered SSE parser wrapping a byte stream.
 pub struct SseStream<S, E>
 where
@@ -514,6 +541,13 @@ where
     done: bool,
     /// The inner stream has ended and everything buffered has been flushed.
     ended: bool,
+    /// Bytes of the current event already consumed as lines (since the
+    /// last blank line). With the partial line in `buf` this is what the
+    /// event costs so far.
+    event_bytes: usize,
+    /// Cap on `event_bytes` + the partial line; over it the stream fails
+    /// with [`SseError::Stream`] and ends.
+    max_event: usize,
     _phantom: std::marker::PhantomData<E>,
 }
 
@@ -537,7 +571,16 @@ where
         self.done
     }
 
+    /// A parser with no per-event cap of its own (callers such as the MCP
+    /// transport bound the bytes they feed it themselves). The provider
+    /// adapters use [`SseStream::with_max_event`] with [`MAX_EVENT_BYTES`].
     pub fn new(inner: S) -> Self {
+        Self::with_max_event(inner, usize::MAX)
+    }
+
+    /// A parser that fails the stream once one event needs more than
+    /// `max_event` bytes before it completes.
+    pub fn with_max_event(inner: S, max_event: usize) -> Self {
         Self {
             inner,
             buf: Vec::new(),
@@ -547,6 +590,8 @@ where
             has_data: false,
             done: false,
             ended: false,
+            event_bytes: 0,
+            max_event,
             _phantom: std::marker::PhantomData,
         }
     }
@@ -653,6 +698,7 @@ where
                 this.buf = line;
                 this.buf.drain(..idx + term);
                 this.scanned = 0;
+                this.event_bytes = if blank { 0 } else { this.event_bytes.saturating_add(idx + term) };
                 if blank {
                     match this.dispatch() {
                         Dispatch::Event(ev) => return Poll::Ready(Some(Ok(ev))),
@@ -661,6 +707,22 @@ where
                     }
                 }
                 continue;
+            }
+
+            // No complete line in buf: everything left belongs to the
+            // event being assembled. Refuse to buffer more of it than the
+            // cap (checked only here, so a big chunk holding many small
+            // complete events never trips it).
+            if this.event_bytes.saturating_add(this.buf.len()) > this.max_event {
+                this.ended = true;
+                this.buf = Vec::new();
+                this.data = String::new();
+                this.has_data = false;
+                this.scanned = 0;
+                return Poll::Ready(Some(Err(SseError::Stream(format!(
+                    "an event is larger than {} bytes; refusing to buffer it",
+                    this.max_event
+                )))));
             }
 
             // No complete line in buf. Pull more bytes.
@@ -832,6 +894,33 @@ mod tests {
     /// Unwrap all Ok results from a Vec<Result<SseEvent, _>>.
     fn unwrap_ok(v: Vec<Result<SseEvent, SseError>>) -> Vec<SseEvent> {
         v.into_iter().map(|r| r.unwrap()).collect()
+    }
+
+    /// One event that never completes within `max_event` bytes is a
+    /// stream error (and ends the stream), whether the bytes are one
+    /// endless line or many short `data:` lines.
+    #[tokio::test]
+    async fn event_over_the_cap_is_a_stream_error() {
+        let line = stream::iter((0..64).map(|_| Ok::<_, String>(Bytes::from_static(b"xxxxxxxxxxxxxxxx"))));
+        let mut sse = SseStream::with_max_event(stream::iter([Ok(Bytes::from_static(b"data: "))]).chain(line), 100);
+        let err = sse.next().await.unwrap().unwrap_err();
+        assert!(matches!(err, SseError::Stream(_)), "{err}");
+        assert!(err.to_string().contains("larger than 100 bytes"), "{err}");
+        assert!(sse.next().await.is_none(), "the stream ends after the error");
+
+        let lines = stream::iter((0..64).map(|_| Ok::<_, String>(Bytes::from_static(b"data: abcdefgh\n"))));
+        let mut sse = SseStream::with_max_event(lines, 100);
+        assert!(sse.next().await.unwrap().is_err());
+    }
+
+    /// Events under the cap pass, and the budget resets per event, so a
+    /// long stream of small events is unbounded in total.
+    #[tokio::test]
+    async fn cap_is_per_event_not_per_stream() {
+        let evs = stream::iter((0..50).map(|_| Ok::<_, String>(Bytes::from_static(b"data: 0123456789\n\n"))));
+        let got = unwrap_ok(collect(SseStream::with_max_event(evs, 40)).await);
+        assert_eq!(got.len(), 50);
+        assert_eq!(SseStream::new(chunks(vec![])).max_event, usize::MAX, "opt-in: MCP bounds its own input");
     }
 
     #[tokio::test]
