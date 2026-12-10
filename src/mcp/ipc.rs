@@ -70,12 +70,13 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncWriteExt, BufReader};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
 
+use crate::mcp::framing::{self, Line, Partial};
 use crate::mcp::manager::McpManager;
 use crate::mcp::protocol::method::{TOOLS_CALL, TOOLS_LIST};
 use crate::mcp::protocol::{
@@ -795,44 +796,14 @@ async fn write_line(write: &mut OwnedWriteHalf, line: &str) -> io::Result<()> {
 
 // ------------------------------------------------------------- framing
 
-enum Line {
-    Eof,
-    TooLong,
-    Text(String),
-}
-
-/// Read one non-empty line, holding at most `max` bytes of it.
-///
-/// `take` is what makes the bound real: `read_until` alone buffers until
-/// it sees a newline, so checking the length afterwards (as a simple
-/// reader would) lets a peer that never sends one grow the buffer without
-/// limit. A final line with no newline is discarded as EOF — a message
-/// cut off by the peer dying is not a message.
+/// The channel's framing: bounded by `take` (see `mcp::framing`), and a
+/// final line with no newline is discarded as EOF — a message cut off by
+/// the peer dying is not a message.
 async fn read_line<R>(reader: &mut R, buf: &mut Vec<u8>, max: usize) -> io::Result<Line>
 where
     R: AsyncBufRead + Unpin,
 {
-    loop {
-        buf.clear();
-        let n = (&mut *reader)
-            .take(max as u64 + 1)
-            .read_until(b'\n', buf)
-            .await?;
-        if n == 0 {
-            return Ok(Line::Eof);
-        }
-        if buf.len() > max {
-            return Ok(Line::TooLong);
-        }
-        if buf.last() != Some(&b'\n') {
-            return Ok(Line::Eof);
-        }
-        let text = String::from_utf8_lossy(buf);
-        let text = text.trim();
-        if !text.is_empty() {
-            return Ok(Line::Text(text.to_string()));
-        }
-    }
+    framing::read_line(reader, buf, max, Partial::Discard).await
 }
 
 /// The next *request*, or `None` for anything that should end the
