@@ -1256,6 +1256,9 @@ struct App {
     palette: Option<MenuState<SlashCmd>>,
     /// Prefix before the token being completed; None for command-word rows.
     palette_arg_prefix: Option<String>,
+    /// Disk-backed argument rows for the open `(command, subcommand)` slot,
+    /// so typing filters in memory instead of re-reading accounts/profiles.
+    palette_arg_cache: Option<ArgCandidateCache>,
     /// When Some, the model picker is open — takes priority over the
     /// slash palette. Payload is the target model id.
     model_picker: Option<MenuState<ModelChoice>>,
@@ -1401,6 +1404,9 @@ struct App {
     model: String,
     should_exit: bool,
     cwd: PathBuf,
+    /// Git branch of `cwd` as the dock shows it. `draw_dock` only reads
+    /// this; `refresh_git_branch` (on the tick) re-reads `.git/HEAD`.
+    git_branch: GitBranchCache,
     /// Which wire protocol to build follow-up Providers with — used
     /// by `/model` swap and fork-agent rebuild so a session that
     /// started on Anthropic stays on Anthropic. `None` = unspecified,
@@ -1616,12 +1622,14 @@ impl App {
             input: TextBuffer::with_history(history_path),
             palette: None,
             palette_arg_prefix: None,
+            palette_arg_cache: None,
             model_picker: None,
             model_probe: None,
             status: Status::Idle,
             session_id,
             model,
             should_exit: false,
+            git_branch: GitBranchCache::default(),
             cwd,
             api_kind,
             bindings: crate::keys::KeyBindings::default(),
@@ -2913,20 +2921,27 @@ const ACCOUNT_SUBS: &[(&str, &str)] = &[
     ("import", "Import legacy profiles as accounts"),
 ];
 
-/// Complete subcommands or existing local account IDs, never credentials.
-fn account_candidates(
-    command: &str,
-    rest: &str,
-    home: Option<&std::path::Path>,
-    active: &str,
-) -> (String, Vec<MenuItem<SlashCmd>>) {
-    let rest = rest.trim_start();
-    if let Some((sub, partial)) = rest.split_once(char::is_whitespace) {
-        let partial = partial.trim_start();
-        let prefix = format!("{command} {sub} ");
-        if !ACCOUNT_ID_SUBS.contains(&sub) || partial.contains(char::is_whitespace) {
-            return (prefix, Vec::new());
-        }
+/// Unfiltered candidate rows for one `(command, subcommand)` argument slot.
+///
+/// Filling the slot reads the disk (`accounts.toml`, or every profile and
+/// its config), so `sync_palette` keeps the rows here and narrows them in
+/// memory as the user types the partial argument. The cache is dropped
+/// when the palette closes or the slot (command, subcommand, home, active
+/// marker) changes.
+struct ArgCandidateCache {
+    key: (String, String, Option<PathBuf>, String),
+    items: Vec<MenuItem<SlashCmd>>,
+}
+
+/// Profile subcommands whose next argument names an existing profile.
+fn profile_arg_sub(sub: &str) -> bool {
+    matches!(sub, "use" | "copy_as_new" | "edit" | "rename" | "mv" | "delete" | "rm")
+}
+
+/// Every candidate for `<command> <sub> ` before partial-prefix filtering.
+/// This is the only place argument completion touches the filesystem.
+fn slot_candidates(command: &str, sub: &str, home: Option<&std::path::Path>, active: &str) -> Vec<MenuItem<SlashCmd>> {
+    if command == "/account" {
         // Read the map keys only; skip all account fields, including inline
         // credential values. Never resolve credentials or refresh discovery.
         #[derive(serde::Deserialize)]
@@ -2934,36 +2949,55 @@ fn account_candidates(
             #[serde(default)]
             accounts: std::collections::BTreeMap<String, serde::de::IgnoredAny>,
         }
-        let items = home
+        return home
             .and_then(|h| std::fs::read_to_string(h.join(crate::account::FILE_NAME)).ok())
             .and_then(|body| toml::from_str::<AccountIds>(&body).ok())
             .into_iter()
             .flat_map(|ids| ids.accounts.into_keys())
-            .filter(|id| id.starts_with(partial) && crate::account::validate_id(id).is_ok())
+            .filter(|id| crate::account::validate_id(id).is_ok())
             .map(|id| {
                 let desc = if id == active { "active account" } else { "" };
                 MenuItem::new(id, desc, SlashCmd::Account)
             })
             .collect();
-        return (prefix, items);
     }
-    let items = ACCOUNT_SUBS.iter()
-        .filter(|(name, _)| {
-            name.starts_with(rest)
-                || (*name == "remove" && ["delete", "rm"].iter().any(|alias| alias.starts_with(rest)))
-        })
-        .map(|&(name, desc)| MenuItem::new(name, desc, SlashCmd::Account))
-        .collect();
-    (format!("{command} "), items)
+    let names = home.map(crate::profile::list_in).unwrap_or_else(|| vec![crate::profile::DEFAULT.into()]);
+    names.into_iter().filter(|name| {
+        (sub != "copy_as_new" || home.is_some_and(|h| crate::profile::config_path_in(h, name).is_file())) && (!matches!(sub, "delete" | "rm")
+            || home.is_some_and(|h| check_profile_delete(h, name, active).is_ok()))
+            // Only the first rename argument names an existing profile.
+            && (!matches!(sub, "rename" | "mv") || name != crate::profile::DEFAULT)
+    }).map(|name| {
+        let model = match home.map(|home| crate::config::load_profile_config(&crate::profile::config_path_in(home, &name))) {
+            Some(Ok(cfg)) => profile_model_label(&cfg),
+            Some(Err(_)) => "config could not be loaded".into(),
+            None => "not configured".into(),
+        };
+        let marker = if name == active { "active · " } else { "" };
+        MenuItem::new(name, palette_desc(&format!("{marker}{}", agents_strip::sanitize(&model))), SlashCmd::Profile)
+    }).collect()
 }
 
 /// Complete the final token only, never flags or free-form/multiline arguments.
+/// Uncached form, for tests.
+#[cfg(test)]
 fn argument_candidates(line: &str, home: Option<&std::path::Path>, active: &str) -> Option<(String, Vec<MenuItem<SlashCmd>>)> {
+    argument_candidates_cached(line, home, active, &mut None)
+}
+
+/// [`argument_candidates`] backed by `cache`: the disk is read once per
+/// `(command, subcommand)` slot; each further keystroke filters in memory.
+/// `/account` completes subcommands or existing local account IDs, never
+/// credentials.
+fn argument_candidates_cached(
+    line: &str,
+    home: Option<&std::path::Path>,
+    active: &str,
+    cache: &mut Option<ArgCandidateCache>,
+) -> Option<(String, Vec<MenuItem<SlashCmd>>)> {
     let (command, rest) = line.split_once(char::is_whitespace)?;
-    if command == "/account" {
-        return Some(account_candidates(command, rest, home, active));
-    }
     let (cmd, subs): (_, &[(&str, &str)]) = match command {
+        "/account" => (SlashCmd::Account, ACCOUNT_SUBS),
         "/orchestrator" => (SlashCmd::Orchestrator, &[
             ("on", "Enable orchestrator mode"), ("off", "Disable orchestrator mode"),
         ]),
@@ -2987,37 +3021,42 @@ fn argument_candidates(line: &str, home: Option<&std::path::Path>, active: &str)
         ]),
         _ => return None,
     };
+    // `/account` always answers (an empty list keeps its palette open so
+    // Enter dispatches); other commands close the palette with no rows.
+    let account = cmd == SlashCmd::Account;
     let rest = rest.trim_start();
-    let (prefix, items): (_, Vec<_>) = if let Some((sub, partial)) = rest.split_once(char::is_whitespace) {
-        match (&cmd, sub) {
-            (SlashCmd::Profile, "use" | "copy_as_new" | "edit" | "rename" | "mv" | "delete" | "rm") => {}
-            _ => return None,
-        }
+    if let Some((sub, partial)) = rest.split_once(char::is_whitespace) {
         let partial = partial.trim_start();
-        if partial.contains(char::is_whitespace) { return None; }
-        let names = home.map(crate::profile::list_in).unwrap_or_else(|| vec![crate::profile::DEFAULT.into()]);
-        let items = names.into_iter().filter(|name| {
-            name.starts_with(partial) && (sub != "copy_as_new" || home.is_some_and(|h| crate::profile::config_path_in(h, name).is_file())) && (!matches!(sub, "delete" | "rm")
-                || home.is_some_and(|h| check_profile_delete(h, name, active).is_ok()))
-                // Only the first rename argument names an existing profile.
-                && (!matches!(sub, "rename" | "mv") || name != crate::profile::DEFAULT)
-        }).map(|name| {
-            let model = match home.map(|home| crate::config::load_profile_config(&crate::profile::config_path_in(home, &name))) {
-                Some(Ok(cfg)) => profile_model_label(&cfg),
-                Some(Err(_)) => "config could not be loaded".into(),
-                None => "not configured".into(),
-            };
-            let marker = if name == active { "active · " } else { "" };
-            MenuItem::new(name, palette_desc(&format!("{marker}{}", agents_strip::sanitize(&model))), cmd.clone())
-        }).collect();
-        (format!("{command} {sub} "), items)
-    } else {
-        let items = subs.iter().filter(|(name, _)| name.starts_with(rest)).map(|&(name, desc)| {
-            MenuItem::new(name, desc, cmd.clone())
-        }).collect();
-        (format!("{command} "), items)
-    };
-    (!items.is_empty()).then_some((prefix, items))
+        let prefix = format!("{command} {sub} ");
+        let completes = match cmd {
+            SlashCmd::Account => ACCOUNT_ID_SUBS.contains(&sub),
+            SlashCmd::Profile => profile_arg_sub(sub),
+            _ => false,
+        };
+        if !completes || partial.contains(char::is_whitespace) {
+            *cache = None;
+            return account.then_some((prefix, Vec::new()));
+        }
+        let key = (command.to_owned(), sub.to_owned(), home.map(|h| h.to_path_buf()), active.to_owned());
+        if cache.as_ref().map_or(true, |c| c.key != key) {
+            let items = slot_candidates(command, sub, home, active);
+            *cache = Some(ArgCandidateCache { key, items });
+        }
+        let items: Vec<_> = cache.as_ref().map_or(&[][..], |c| &c.items[..]).iter()
+            .filter(|item| item.label.starts_with(partial))
+            .cloned()
+            .collect();
+        return (account || !items.is_empty()).then_some((prefix, items));
+    }
+    *cache = None;
+    let items: Vec<_> = subs.iter()
+        .filter(|(name, _)| {
+            name.starts_with(rest)
+                || (account && *name == "remove" && ["delete", "rm"].iter().any(|alias| alias.starts_with(rest)))
+        })
+        .map(|&(name, desc)| MenuItem::new(name, desc, cmd.clone()))
+        .collect();
+    (account || !items.is_empty()).then_some((format!("{command} "), items))
 }
 
 /// Sync palette state with the input buffer: open if the first line
@@ -3029,7 +3068,13 @@ fn sync_palette(app: &mut App) {
     if app.base_confirm.is_some() || app.profile_delete.is_some() || app.profile_wizard.is_some() || app.account_editor.is_some() || app.backup_prompt.is_some() || app.backup_import.is_some() || app.profile_editor.is_some() || app.profile_picker.is_some() || app.ask_user.is_some() {
         app.palette = None;
         app.palette_arg_prefix = None;
+        app.palette_arg_cache = None;
         return;
+    }
+    // The palette was closed since the last sync (dispatch, Esc, a modal):
+    // whatever it cached may be stale now, e.g. after `/account remove`.
+    if app.palette.is_none() {
+        app.palette_arg_cache = None;
     }
     let full = app.input.as_string();
     let first_line = slash_line(&full);
@@ -3057,7 +3102,7 @@ fn sync_palette(app: &mut App) {
             } else {
                 crate::profile::current()
             };
-            argument_candidates(first_line, crate::paths::nanopi_home().as_deref(), &active)
+            argument_candidates_cached(first_line, crate::paths::nanopi_home().as_deref(), &active, &mut app.palette_arg_cache)
         })
         .flatten()
     {
@@ -3070,6 +3115,7 @@ fn sync_palette(app: &mut App) {
             // filtering it down to "(no matches)".
             app.palette = None;
             app.palette_arg_prefix = None;
+            app.palette_arg_cache = None;
         } else {
             if app.palette_arg_prefix.take().is_some() || app.palette.is_none() {
                 app.palette = Some(MenuState::new(palette_items(app)));
@@ -3081,6 +3127,7 @@ fn sync_palette(app: &mut App) {
     } else {
         app.palette = None;
         app.palette_arg_prefix = None;
+        app.palette_arg_cache = None;
     }
 }
 
@@ -4727,6 +4774,7 @@ async fn run_app(
     let mut route_notices = crate::agent_registry::global().map(|reg| reg.subscribe_route_notices());
 
     // Initial dock draw.
+    refresh_git_branch(app, std::time::Instant::now());
     redraw(term, app)?;
 
     loop {
@@ -5003,6 +5051,7 @@ async fn run_app(
                 // handling, so the strip can never race ahead of or
                 // stall independent of the registry's own pace.
                 let was_empty = app.agents_view.is_empty();
+                refresh_git_branch(app, std::time::Instant::now());
                 let registry_snapshot = crate::agent_registry::global().map(|reg| reg.snapshot()).unwrap_or_default();
                 app.agents_view.refresh(&registry_snapshot, std::time::Instant::now());
                 let became_empty = !was_empty && app.agents_view.is_empty();
@@ -5790,7 +5839,20 @@ async fn handle_action(
                     Style::default().fg(Color::DarkGray),
                 )]),
             )?;
-            let items_meta = session::list_sessions_for_cwd(&cwd, Some(&current_path));
+            // Scanning every session file is blocking IO; keep it off the
+            // async runtime's worker so the UI loop's other tasks progress.
+            let items_meta = {
+                let (cwd, current_path) = (cwd.clone(), current_path.clone());
+                match tokio::task::spawn_blocking(move || session::list_sessions_for_cwd(&cwd, Some(&current_path)))
+                    .await
+                {
+                    Ok(items) => items,
+                    // Same outcome as the former inline call: a panic in the
+                    // scan still propagates instead of reading as "no sessions".
+                    Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+                    Err(_) => Vec::new(),
+                }
+            };
             if items_meta.is_empty() {
                 insert_line(
                     term,
@@ -12760,9 +12822,45 @@ fn draw_dock(buf: &mut Buffer, area: Rect, app: &App) {
 
     let width = |row: usize| chunks[row].width as usize;
     let cwd = crate::render::status_line::cwd_display(&app.cwd);
-    let branch = crate::render::status_line::git_branch(&app.cwd);
-    Paragraph::new(location_footer(app, &cwd, &branch, width(3))).render(chunks[3], buf);
+    // Cached: a redraw never touches the filesystem (see `refresh_git_branch`).
+    let branch = app.git_branch.branch.as_str();
+    Paragraph::new(location_footer(app, &cwd, branch, width(3))).render(chunks[3], buf);
     Paragraph::new(stats_footer(app, width(4))).render(chunks[4], buf);
+}
+
+/// How often the tick re-reads the branch when `cwd` has not changed.
+const GIT_BRANCH_REFRESH: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The dock's branch label and when/where it was read.
+#[derive(Default)]
+struct GitBranchCache {
+    branch: String,
+    /// The `cwd` the branch was read for; None before the first read.
+    cwd: Option<PathBuf>,
+    read_at: Option<std::time::Instant>,
+    /// Number of `.git/HEAD` reads, for tests.
+    #[cfg(test)]
+    reads: usize,
+}
+
+/// Re-read `app.cwd`'s branch when the cwd changed or the cached value is
+/// at least [`GIT_BRANCH_REFRESH`] old. Called from the tick; returns true
+/// when it read the filesystem.
+fn refresh_git_branch(app: &mut App, now: std::time::Instant) -> bool {
+    let cache = &mut app.git_branch;
+    let fresh = cache.cwd.as_deref() == Some(app.cwd.as_path())
+        && cache.read_at.is_some_and(|at| now.saturating_duration_since(at) < GIT_BRANCH_REFRESH);
+    if fresh {
+        return false;
+    }
+    cache.branch = crate::render::status_line::git_branch(&app.cwd);
+    cache.cwd = Some(app.cwd.clone());
+    cache.read_at = Some(now);
+    #[cfg(test)]
+    {
+        cache.reads += 1;
+    }
+    true
 }
 
 fn location_footer(app: &App, cwd: &str, branch: &str, width: usize) -> Line<'static> {
@@ -14656,6 +14754,121 @@ mod tests {
         assert!(matches!(interpret_key(&mut app, key(KeyCode::Enter)),
             KeyAction::Account(arg) if arg == "edit deepseek"));
         assert!(app.input.is_empty());
+    }
+
+    /// Argument rows for one `(command, subcommand)` slot are read once:
+    /// further keystrokes filter the cached rows (disk edits made meanwhile
+    /// are not seen), and a new slot or a closed palette reads afresh.
+    #[test]
+    fn argument_candidate_cache_reads_once_per_slot_and_resets() {
+        let home = tempfile::tempdir().unwrap();
+        let h = home.path();
+        write_accounts(h, &[("deepseek", "https://a.invalid/v1"), ("work", "https://b.invalid/v1")]);
+        let labels = |rows: Vec<MenuItem<SlashCmd>>| rows.into_iter().map(|r| r.label).collect::<Vec<_>>();
+        let mut cache = None;
+        let rows = argument_candidates_cached("/account edit ", Some(h), "deepseek", &mut cache).unwrap().1;
+        assert_eq!(labels(rows), ["deepseek", "work"]);
+        // Remove the store: a cache hit must not notice (no re-read).
+        std::fs::remove_file(h.join(crate::account::FILE_NAME)).unwrap();
+        for (input, expected) in [("/account edit w", &["work"][..]), ("/account edit  d", &["deepseek"]), ("/account edit ", &["deepseek", "work"])] {
+            let (prefix, rows) = argument_candidates_cached(input, Some(h), "deepseek", &mut cache).unwrap();
+            assert_eq!(prefix, "/account edit ");
+            assert_eq!(labels(rows), expected, "{input}");
+        }
+        // A different subcommand is a different slot: read again.
+        assert!(argument_candidates_cached("/account show ", Some(h), "deepseek", &mut cache).unwrap().1.is_empty());
+        write_accounts(h, &[("ollama", "http://localhost:11434/v1")]);
+        assert!(argument_candidates_cached("/account show o", Some(h), "deepseek", &mut cache).unwrap().1.is_empty(),
+            "same slot still served from cache");
+        // Leaving the argument slot (back to subcommands) drops the cache.
+        argument_candidates_cached("/account sh", Some(h), "deepseek", &mut cache).unwrap();
+        assert!(cache.is_none());
+        let rows = argument_candidates_cached("/account show ", Some(h), "deepseek", &mut cache).unwrap().1;
+        assert_eq!(labels(rows), ["ollama"]);
+
+        // `/profile <sub> ` caches profile names and their loaded configs too.
+        let work = crate::profile::create_in(h, "work", None).unwrap();
+        std::fs::write(&work, "model = \"m1\"\n").unwrap();
+        let rows = argument_candidates_cached("/profile use ", Some(h), "default", &mut cache).unwrap().1;
+        assert_eq!(rows.iter().map(|r| (r.label.as_str(), r.description.as_str())).collect::<Vec<_>>()[1], ("work", "m1"));
+        std::fs::write(&work, "model = \"m2\"\n").unwrap();
+        crate::profile::create_in(h, "wide", None).unwrap();
+        let rows = argument_candidates_cached("/profile use w", Some(h), "default", &mut cache).unwrap().1;
+        assert_eq!(rows.iter().map(|r| (r.label.as_str(), r.description.as_str())).collect::<Vec<_>>(), [("work", "m1")]);
+        // Another profile subcommand is another slot.
+        let rows = argument_candidates_cached("/profile edit w", Some(h), "default", &mut cache).unwrap().1;
+        assert_eq!(labels(rows), ["wide", "work"]);
+        assert_eq!(cache.as_ref().unwrap().key.1, "edit");
+    }
+
+    /// Through `sync_palette`: typing within one slot keeps serving the
+    /// cached rows; closing the palette invalidates them.
+    #[test]
+    fn palette_argument_cache_invalidated_when_palette_closes() {
+        let home = crate::TempNanopiHome::new();
+        write_accounts(home.path(), &[("deepseek", "https://a.invalid/v1")]);
+        let mut app = mkapp();
+        let labels = |app: &App| app.palette.as_ref().unwrap().visible().iter().map(|r| r.label.clone()).collect::<Vec<_>>();
+        seed_input(&mut app, "/account edit ");
+        assert_eq!(labels(&app), ["deepseek"]);
+        assert!(app.palette_arg_cache.is_some());
+        write_accounts(home.path(), &[("deepseek", "https://a.invalid/v1"), ("dev", "https://b.invalid/v1")]);
+        seed_input(&mut app, "d");
+        assert_eq!(labels(&app), ["deepseek"], "cache hit: accounts.toml not re-read");
+        // Esc closes the palette and clears the input.
+        assert!(matches!(interpret_key(&mut app, KeyEvent::from(KeyCode::Esc)), KeyAction::Nothing));
+        assert!(app.palette.is_none());
+        seed_input(&mut app, "hello");
+        assert!(app.palette.is_none() && app.palette_arg_cache.is_none());
+        app.input.clear();
+        seed_input(&mut app, "/account edit d");
+        assert_eq!(labels(&app), ["deepseek", "dev"], "reopened palette reads fresh rows");
+        // A palette closed without a sync in between (e.g. dispatch) also
+        // drops the cache on the next sync.
+        write_accounts(home.path(), &[("deepseek", "https://a.invalid/v1")]);
+        app.palette = None;
+        app.input.clear();
+        seed_input(&mut app, "/account edit d");
+        assert_eq!(labels(&app), ["deepseek"]);
+    }
+
+    /// The dock shows a cached branch; the tick re-reads `.git/HEAD` only
+    /// every `GIT_BRANCH_REFRESH` or when the cwd changes.
+    #[test]
+    fn git_branch_is_cached_and_refreshed_on_interval_or_cwd_change() {
+        let repo = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        for (dir, head) in [(repo.path(), "main"), (other.path(), "other")] {
+            std::fs::create_dir(dir.join(".git")).unwrap();
+            std::fs::write(dir.join(".git/HEAD"), format!("ref: refs/heads/{head}\n")).unwrap();
+        }
+        let mut app = mkapp();
+        app.cwd = repo.path().to_path_buf();
+        let t0 = std::time::Instant::now();
+        assert!(refresh_git_branch(&mut app, t0));
+        assert_eq!((app.git_branch.branch.as_str(), app.git_branch.reads), ("main", 1));
+        std::fs::write(repo.path().join(".git/HEAD"), "ref: refs/heads/dev\n").unwrap();
+        // Within the interval: no read, and drawing never reads either.
+        for ms in [0, 120, 1999] {
+            assert!(!refresh_git_branch(&mut app, t0 + std::time::Duration::from_millis(ms)));
+        }
+        let area = Rect::new(0, 0, 120, DOCK_HEIGHT);
+        let mut buf = Buffer::empty(area);
+        draw_dock(&mut buf, area, &app);
+        let screen: String = (0..area.height)
+            .map(|y| (0..area.width).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(screen.contains("(main)") && !screen.contains("(dev)"), "{screen}");
+        assert_eq!((app.git_branch.branch.as_str(), app.git_branch.reads), ("main", 1));
+        // Interval elapsed: re-read.
+        assert!(refresh_git_branch(&mut app, t0 + GIT_BRANCH_REFRESH));
+        assert_eq!((app.git_branch.branch.as_str(), app.git_branch.reads), ("dev", 2));
+        // cwd change: re-read immediately.
+        app.cwd = other.path().to_path_buf();
+        assert!(refresh_git_branch(&mut app, t0 + GIT_BRANCH_REFRESH));
+        assert_eq!((app.git_branch.branch.as_str(), app.git_branch.reads), ("other", 3));
+        assert!(!refresh_git_branch(&mut app, t0 + GIT_BRANCH_REFRESH));
     }
 
     #[test]
@@ -19110,6 +19323,19 @@ pool = ['alpha/*', 'beta/org/custom', 'missing/m']
         for width in 0..100 {
             assert!(location_footer(&app, cwd, branch, width).width() <= width);
         }
+    }
+
+    #[test]
+    fn location_footer_strips_bidi_override_from_names() {
+        let mut app = mkapp();
+        app.session_id = "ab\u{202e}cdefgh12".into();
+        app.active_profile = "work\u{202e}\u{200b}x".into();
+        let footer = location_footer(&app, "~/proj\u{202e}gpj.exe", "main\u{2066}x\u{2069}", 100).to_string();
+        assert!(!footer.contains('\u{202e}'), "{footer:?}");
+        assert!(!footer.contains(['\u{2066}', '\u{2069}', '\u{200b}']), "{footer:?}");
+        assert!(footer.contains("~/projgpj.exe (mainx)") && footer.contains("session abcdefgh"), "{footer:?}");
+        let stats = stats_footer(&app, 120).to_string();
+        assert!(!stats.contains(['\u{202e}', '\u{200b}']) && stats.contains("profile: workx"), "{stats:?}");
     }
 
     #[test]

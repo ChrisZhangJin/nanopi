@@ -88,8 +88,29 @@ pub fn glyph_for(state: AgentState) -> &'static str {
 /// Strip control characters from model-influenced text before it ever
 /// reaches layout (T-05-01): escape sequences in brief/report/transcript
 /// text must not reach the terminal.
+///
+/// Uses the same per-character rule as `clean_line`: every control char
+/// (C0, C1, DEL) and the invisible format chars that reorder or hide text
+/// (bidi overrides/isolates, zero-width chars, BOM) are dropped, and a tab
+/// becomes one space. Line/paragraph separators are dropped too, so the
+/// result is always one line. Ordinary text, including its spacing, is
+/// left untouched.
 pub(crate) fn sanitize(s: &str) -> String {
-    s.chars().filter(|c| !c.is_control()).collect()
+    s.chars()
+        .filter_map(|c| match c {
+            '\t' => Some(' '),
+            '\u{2028}' | '\u{2029}' => None,
+            c if unsafe_display_char(c) => None,
+            c => Some(c),
+        })
+        .collect()
+}
+
+/// Characters that must never reach the terminal: controls (Cc) and the
+/// Cf chars that can visually reorder or hide text (Trojan Source).
+fn unsafe_display_char(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
 }
 
 /// Width-aware truncation (CJK-safe) using display columns, not chars.
@@ -534,7 +555,7 @@ fn clean_line(s: &str) -> String {
             continue;
         }
         if c == '\t' { out.push(' '); continue; }
-        if c.is_control() || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}') {
+        if unsafe_display_char(c) {
             continue;
         }
         out.push(c);
@@ -1849,6 +1870,17 @@ mod tests {
     use super::*;
     use std::io::Write as _;
     use std::time::Duration;
+
+    #[test]
+    fn sanitize_drops_bidi_and_zero_width_but_keeps_plain_text() {
+        let hostile = "evil\u{202e}txt.exe\u{2066}x\u{2069}\u{200b}\u{200d}\u{feff}\u{1b}[31m\u{9b}\u{7}\u{2028}y\tz";
+        let out = sanitize(hostile);
+        assert_eq!(out, "eviltxt.exex[31my z");
+        assert!(!out.chars().any(|c| c.is_control() || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}' | '\u{2028}' | '\u{2029}')));
+        for plain in ["~/作業/project  name", "feat/東京-branch", "claude-opus-5-5", "a·b — c ✓", ""] {
+            assert_eq!(sanitize(plain), plain);
+        }
+    }
 
     fn entry(id: &str, state: AgentState, started: Instant, dir: PathBuf) -> AgentEntry {
         AgentEntry { route: Default::default(),
