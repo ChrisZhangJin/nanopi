@@ -10,6 +10,8 @@
 
 /// The tool list the orchestrator's system prompt carries (names and capped descriptions).
 pub mod catalogue;
+/// Bounded newline-delimited framing shared by `stdio` and `ipc`.
+pub(crate) mod framing;
 /// Handshake, tool listing/calls and connection state over a transport.
 pub mod client;
 /// Child→parent channel for proxied MCP calls. Unix only; see `docs/mcp-ipc.md`.

@@ -40,13 +40,14 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{oneshot, Mutex as AsyncMutex};
 use tokio::task::JoinHandle;
 
 use crate::agent_registry::ChildGuard;
 use crate::mcp::config::{ServerConfig, ServerSpec};
+use crate::mcp::framing::{self, Frame, Line, Partial};
 use crate::mcp::protocol::method::{CANCELLED, INITIALIZE};
 // Re-exported so `stdio::TransportError` keeps working for existing
 // importers; the type itself is shared with the HTTP transport.
@@ -77,6 +78,12 @@ const STDOUT_NOISE_CAP: usize = 4 * 1024;
 /// block is base64 and routinely megabytes; it exists only so a server
 /// emitting an endless line cannot grow the buffer without bound.
 const MAX_LINE: usize = 16 * 1024 * 1024;
+
+/// A stderr line longer than this is dropped (and reading continues).
+/// Far above anything a human-readable log line needs, and well past
+/// [`STDERR_CAP`] — one line that size would evict the whole tail anyway
+/// — but it bounds what one newline-less write can make us buffer.
+const MAX_STDERR_LINE: usize = 64 * 1024;
 
 /// How long the server gets to exit after its stdin is closed before we
 /// start signalling. The spec names stdin EOF as the graceful stop, and
@@ -688,31 +695,28 @@ async fn read_stdout(
     let mut reader = BufReader::new(stdout);
     let mut buf = Vec::new();
     loop {
-        buf.clear();
-        // `read_until` + lossy decode rather than `lines()`, which
-        // errors out on the first invalid UTF-8 byte and would take the
-        // whole connection down. A server that writes one bad byte to
-        // stdout should cost us that line, not the session.
-        match reader.read_until(b'\n', &mut buf).await {
-            Ok(0) => break,
-            Ok(_) => {}
+        // Bounded read + lossy decode (see `mcp::framing`) rather than
+        // `lines()`, which errors out on the first invalid UTF-8 byte and
+        // would take the whole connection down, and never bounds a line.
+        // A server that writes one bad byte to stdout should cost us that
+        // line, not the session. A last line without a newline is kept:
+        // a server that exits right after replying often omits it.
+        let line = match framing::read_line(&mut reader, &mut buf, MAX_LINE, Partial::Keep).await {
+            Ok(Line::Text(line)) => line,
+            Ok(Line::Eof) => break,
+            Ok(Line::TooLong) => {
+                let size = MAX_LINE / (1024 * 1024);
+                let reason =
+                    format!("server sent a line over {size} MiB, which is not a JSON-RPC message");
+                close_with_stderr(&shared, stderr_drained, reason).await;
+                return;
+            }
             Err(e) => {
                 close_with_stderr(&shared, stderr_drained, format!("reading from the server: {e}")).await;
                 return;
             }
-        }
-        if buf.len() > MAX_LINE {
-            let size = buf.len() / (1024 * 1024);
-            let reason = format!("server sent a {size} MiB line, which is not a JSON-RPC message");
-            close_with_stderr(&shared, stderr_drained, reason).await;
-            return;
-        }
-
-        let line = String::from_utf8_lossy(&buf);
-        let line = line.trim_end_matches('\n').trim_end_matches('\r').trim();
-        if line.is_empty() {
-            continue;
-        }
+        };
+        let line = line.as_str();
 
         match serde_json::from_str::<Incoming>(line) {
             Ok(Incoming::Response(response)) => deliver_response(&shared, response),
@@ -827,10 +831,23 @@ async fn drain_stderr(
     let mut reader = BufReader::new(stderr);
     let mut buf = Vec::new();
     loop {
-        buf.clear();
-        match reader.read_until(b'\n', &mut buf).await {
-            Ok(0) | Err(_) => return,
-            Ok(_) => {}
+        // Bounded per line: a server that writes megabytes to stderr
+        // without a newline must not make us buffer all of it. An
+        // overlong line is skipped to its end, without buffering, and
+        // reading carries on — draining must never stop (see above).
+        match framing::read_frame(&mut reader, &mut buf, MAX_STDERR_LINE, Partial::Keep).await {
+            Ok(Frame::Eof) | Err(_) => return,
+            Ok(Frame::TooLong) => {
+                shared.diagnose(
+                    Source::Stderr,
+                    format!("(a stderr line over {} KiB was dropped)", MAX_STDERR_LINE / 1024),
+                );
+                match framing::skip_rest_of_line(&mut reader).await {
+                    Ok(true) => continue,
+                    Ok(false) | Err(_) => return,
+                }
+            }
+            Ok(Frame::Line) => {}
         }
         let line = String::from_utf8_lossy(&buf);
         let line = line.trim_end();
@@ -1469,6 +1486,81 @@ mod tests {
         // And it still round-trips, i.e. the escaping is lossless.
         let back: Request = serde_json::from_str(&line).unwrap();
         assert_eq!(back, request);
+    }
+
+    /// A server that writes more than `MAX_LINE` without a newline must
+    /// be cut off at the limit. Before the bound moved into `read_line`
+    /// the reader kept buffering until a newline that never came, so the
+    /// request below hung to its timeout with memory growing.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_endless_stdout_line_is_cut_off_at_the_limit() {
+        let over = MAX_LINE + 1024 * 1024;
+        let script = format!("head -c {over} /dev/zero | tr '\\0' x; exec sleep 30");
+        let t = StdioTransport::spawn(&config(&script)).await.unwrap();
+
+        let err = t
+            .request_with_timeout("tools/list", None, Duration::from_secs(20))
+            .await
+            .unwrap_err();
+        match err {
+            TransportError::Closed(reason) => {
+                assert!(reason.contains("MiB"), "not the overlong-line reason: {reason}");
+            }
+            other => panic!("expected Closed for an overlong line, got {other:?}"),
+        }
+
+        assert_no_stray_process(t).await;
+    }
+
+    /// The last message may arrive without a trailing newline when the
+    /// server exits right after writing it; stdio has always kept it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_final_stdout_line_without_a_newline_is_still_delivered() {
+        let script = r#"
+            IFS= read -r line
+            id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"last":true}}' "$id"
+        "#;
+        let t = StdioTransport::spawn(&config(script)).await.unwrap();
+
+        let result = t
+            .request_with_timeout("tools/list", None, Duration::from_secs(10))
+            .await
+            .unwrap();
+        assert_eq!(result["last"], json!(true));
+
+        assert_no_stray_process(t).await;
+    }
+
+    /// An overlong stderr line is dropped — all of it, not just the
+    /// first `MAX_STDERR_LINE` bytes — and the lines around it survive.
+    /// Before the cap, the 1 MiB line was buffered whole and its size
+    /// alone evicted `before` from the diagnostics tail.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_overlong_stderr_line_is_dropped_and_reading_continues() {
+        let script = "printf 'before\\n' >&2; \
+                      head -c 1048576 /dev/zero | tr '\\0' y >&2; \
+                      printf '\\nafter\\n' >&2; \
+                      printf 'tail-without-newline' >&2; \
+                      exit 3";
+        let t = StdioTransport::spawn(&config(script)).await.unwrap();
+
+        let err = t
+            .request_with_timeout("initialize", None, Duration::from_secs(10))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, TransportError::Closed(_)), "got {err:?}");
+
+        let diagnostics = t.diagnostics();
+        assert!(diagnostics.contains("before"), "{diagnostics:?}");
+        assert!(diagnostics.contains("after"), "{diagnostics:?}");
+        assert!(diagnostics.contains("tail-without-newline"), "{diagnostics:?}");
+        assert!(!diagnostics.contains("yyyyyyyy"), "the overlong line leaked: {} bytes", diagnostics.len());
+
+        assert_no_stray_process(t).await;
     }
 
     #[test]
