@@ -1506,14 +1506,11 @@ async fn supervise_chain(
 /// in the brief front matter, where task feedback reads it at finish.
 fn record_difficulty(dir: &Path, difficulty: Option<&str>) {
     let Some(d) = difficulty else { return };
-    let _guard = crate::agent::brief::brief_write_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let path = dir.join("brief.md");
-    if let Ok(content) = std::fs::read_to_string(&path) {
-        if let Some(updated) = crate::agent::brief::upsert_front_matter_field(&content, "difficulty", d) {
-            if let Err(e) = write_private(&path, &updated) {
-                crate::note!("nanopi: debug: cannot record difficulty ({}): {e}", path.display());
-            }
-        }
+    match crate::agent::brief::update_front_matter(dir, &[("difficulty", d)]) {
+        Ok(()) => {}
+        // No brief / no front matter: nothing to annotate (as before).
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidData) => {}
+        Err(e) => crate::note!("nanopi: debug: cannot record difficulty ({}): {e}", dir.join("brief.md").display()),
     }
 }
 
@@ -2257,14 +2254,9 @@ fn record_worktree_outcome(
         use std::io::Write as _;
         let _ = writeln!(f, "\n{line}");
     }
-    let brief_path = dir.join("brief.md");
-    if let Ok(content) = std::fs::read_to_string(&brief_path) {
-        if let Some(updated) =
-            crate::agent::brief::upsert_front_matter_field(&content, "worktree_outcome", outcome.key())
-        {
-            let _ = write_private(&brief_path, &updated);
-        }
-    }
+    // Locked read-modify-write + atomic replace: a concurrent
+    // `set_agent_state` (or amendment) can no longer be overwritten.
+    let _ = crate::agent::brief::update_front_matter(dir, &[("worktree_outcome", outcome.key())]);
 }
 
 fn recorded_worktree_outcome(dir: &Path) -> Option<String> {
@@ -2528,14 +2520,10 @@ fn ensure_report(dir: &Path, id: &str, state: AgentState, error_text: &str) {
     }
 }
 
+/// Private atomic write (0600 from creation, fsync, rename): never a
+/// window where the file is world-readable or half-written.
 fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
-    std::fs::write(path, text)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    }
-    Ok(())
+    crate::agent::brief::write_private_atomic(path, text)
 }
 
 /// Output of [`prepare_run`]: the synchronous half of a dispatch
@@ -2889,38 +2877,48 @@ impl WorkerPlan {
 /// Preserve the brief body/amendments verbatim across a retry. A new
 /// transcript prevents replaying failed-attempt context to another account.
 fn persist_fallback_route(dir: &Path, route: &RouteRecord, previous: &ResolvedEndpoint) -> std::io::Result<()> {
-    use crate::agent::brief::{brief_write_lock, upsert_front_matter_field};
-    let _guard = brief_write_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let path = dir.join("brief.md");
-    let mut text = std::fs::read_to_string(&path)?;
     let from = crate::worker_routing::model_label(&previous.account_id, &previous.model);
-    let attempt = (crate::agent::brief::front_matter_get(&text, "route_attempt")
-        .and_then(|n| n.parse::<u32>().ok()).unwrap_or(1) + 1).to_string();
-    for (key, value) in [("account", route.account.as_deref()), ("model", route.model.as_deref()),
-        ("route_source", route.source.as_deref()), ("route_reason", route.reason.as_deref()),
-        ("route_previous", Some(from.as_str())), ("route_attempt", Some(attempt.as_str())),
-        ("decision_id", route.decision_id.as_deref())] {
-        if let Some(value) = value {
-            text = upsert_front_matter_field(&text, key, value)
+    let record = dir.join(TOOLS_RECORD);
+    let mut saved: Option<Value> = None;
+    // The brief rewrite (and the tools.json update before it) runs inside
+    // `update_front_matter_with`, i.e. under `brief_write_lock`, so the
+    // attempt counter is read and written without a racing rewrite.
+    let result = crate::agent::brief::update_front_matter_with(dir, |text| {
+        let attempt = (crate::agent::brief::front_matter_get(text, "route_attempt")
+            .and_then(|n| n.parse::<u32>().ok()).unwrap_or(1) + 1).to_string();
+        let mut fields = Vec::new();
+        for (key, value) in [("account", route.account.as_deref()), ("model", route.model.as_deref()),
+            ("route_source", route.source.as_deref()), ("route_reason", route.reason.as_deref()),
+            ("route_previous", Some(from.as_str())), ("route_attempt", Some(attempt.as_str())),
+            ("decision_id", route.decision_id.as_deref())] {
+            if let Some(value) = value {
+                fields.push((key.to_string(), value.to_string()));
+            }
+        }
+        // Validate the front matter before touching tools.json.
+        let mut check = text.to_string();
+        for (key, value) in &fields {
+            check = crate::agent::brief::upsert_front_matter_field(&check, key, value)
                 .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid brief front-matter"))?;
         }
+        // Update both records. An interruption between writes leaves them
+        // inconsistent, which disk adoption must reject, not guess through.
+        let mut data: Value = serde_json::from_slice(&std::fs::read(&record)?)?;
+        if !data.is_object() {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid dispatch record"));
+        }
+        let before = data.clone();
+        data["account"] = json!(route.account);
+        data["model"] = json!(route.model);
+        write_private(&record, &serde_json::to_string(&data)?)?;
+        saved = Some(before);
+        Ok(fields)
+    });
+    // The brief write failed after tools.json moved: put the record back.
+    if let (Err(_), Some(saved)) = (&result, &saved) {
+        let _ = write_private(&record, &saved.to_string());
     }
-    // Update both records. An interruption between writes leaves them
-    // inconsistent, which disk adoption must reject, not guess through.
-    let record = dir.join(TOOLS_RECORD);
-    let mut data: Value = serde_json::from_slice(&std::fs::read(&record)?)?;
-    if !data.is_object() {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid dispatch record"));
-    }
-    let saved = data.clone();
-    data["account"] = json!(route.account);
-    data["model"] = json!(route.model);
-    super::file_state::atomic_write(&record, &serde_json::to_vec(&data)?)?;
-    if let Err(e) = super::file_state::atomic_write(&path, text.as_bytes()) {
-        let _ = super::file_state::atomic_write(&record, &serde_json::to_vec(&saved)?);
-        return Err(e);
-    }
-    Ok(())
+    result
 }
 
 fn persist_attempt_cache(dir: &Path, usage: &Value) -> std::io::Result<()> {
@@ -3603,9 +3601,9 @@ pub(crate) async fn run_body(reg: &AgentRegistry, prepared: PreparedRun) -> Tool
                     .unwrap_or_else(|| "other".into());
                 let label = crate::worker_routing::model_label(&ep.account_id, &ep.model);
                 let brief_path = dir.join("brief.md");
-                let next_n = std::fs::read_to_string(&brief_path).map_or(0, |b| crate::agent::brief::parse_amendments(&b).len()) as u32 + 1;
                 let text = format!("The previous model request failed ({kind_name}). Continue the task from where you left off; do not redo finished steps.");
-                if let Err(e) = crate::agent::brief::append_amendment(&brief_path, next_n, &text) {
+                // Numbering and append happen under one brief lock hold.
+                if let Err(e) = crate::agent::brief::append_next_amendment(&brief_path, &text) {
                     notes.push(format!("auto-continue skipped: cannot amend brief ({})", e.kind()));
                     break out;
                 }
@@ -4585,6 +4583,74 @@ fn envelope_output(env: JsonEnvelope, stderr_tail: &str) -> ToolOutput {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn brief_fixture(dir: &Path) {
+        use crate::agent::brief::{render_brief_with_meta, BriefMeta, BriefSpec};
+        std::fs::create_dir_all(dir).unwrap();
+        let spec = BriefSpec { task: "t".into(), role: None, tools: vec![], model: None, plan: None };
+        let meta = BriefMeta {
+            route: Default::default(), id: "a1".into(), state: "running".into(),
+            started: "2026-10-04T10:00:00+08:00".into(), parent: "run".into(),
+            label: None, worktree: None, branch: None, name: None,
+        };
+        std::fs::write(dir.join("brief.md"), render_brief_with_meta(&spec, &meta)).unwrap();
+    }
+
+    #[test]
+    fn concurrent_worktree_outcome_and_state_both_survive() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = crate::worktree::Worktree {
+            path: tmp.path().join("wt"), branch: "b".into(), base: "base".into(), repo_root: tmp.path().into(),
+        };
+        for round in 0..20 {
+            let dir = tmp.path().join("run").join(format!("a{round}"));
+            brief_fixture(&dir);
+            let barrier = std::sync::Barrier::new(3);
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    barrier.wait();
+                    record_worktree_outcome(&dir, &wt, &crate::worktree::WorktreeOutcome::Removed, None);
+                });
+                s.spawn(|| {
+                    barrier.wait();
+                    crate::archive::set_agent_state(&dir, "completed").unwrap();
+                });
+                s.spawn(|| {
+                    barrier.wait();
+                    record_difficulty(&dir, Some("hard"));
+                });
+            });
+            let brief = std::fs::read_to_string(dir.join("brief.md")).unwrap();
+            let get = |k| crate::agent::brief::front_matter_get(&brief, k);
+            assert_eq!(get("state").as_deref(), Some("completed"), "{brief}");
+            assert_eq!(get("worktree_outcome").as_deref(), Some(crate::worktree::WorktreeOutcome::Removed.key()), "{brief}");
+            assert_eq!(get("difficulty").as_deref(), Some("hard"), "{brief}");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(dir.join("brief.md")).unwrap().permissions().mode();
+                assert_eq!(mode & 0o777, 0o600);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_private_creates_and_replaces_with_mode_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("tools.json");
+        std::fs::write(&p, "old").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_private(&p, "new").unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "new");
+        assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+        let fresh = tmp.path().join("fresh.md");
+        write_private(&fresh, "x").unwrap();
+        assert_eq!(std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o777, 0o600);
+        let names: Vec<_> = std::fs::read_dir(tmp.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(names.len(), 2, "{names:?}");
+    }
 
     #[test]
     fn prepare_run_and_prepare_continue_strip_nanopi_run_id_from_child_env() {

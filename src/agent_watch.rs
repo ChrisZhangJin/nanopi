@@ -1948,26 +1948,22 @@ pub fn load_baseline(path: &std::path::Path) -> BaselineFile {
         .unwrap_or(BaselineFile { v: 1, entries: Vec::new() })
 }
 
-/// Atomically write the baseline file with mode 0600 (design §7). Writes a
-/// temp file in the same directory, then renames it over the target.
+/// Atomically write the baseline file with mode 0600 (design §7): a
+/// uniquely named private temp file in the same directory, fsync'd, then
+/// renamed over the target, so concurrent writers never share a temp file.
 pub fn save_baseline(path: &std::path::Path, file: &BaselineFile) -> std::io::Result<()> {
-    use std::io::Write;
-    let dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| std::path::Path::new("."));
     std::fs::create_dir_all(dir)?;
-    let tmp = dir.join(format!(".tool-durations.{}.tmp", std::process::id()));
-    let body = serde_json::to_vec(file).map_err(std::io::Error::other)?;
-    {
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut f = opts.open(&tmp)?;
-        f.write_all(&body)?;
-    }
-    std::fs::rename(&tmp, path)
+    let body = serde_json::to_string(file).map_err(std::io::Error::other)?;
+    crate::migration::publish(path, &body, true)
+}
+
+/// Serialises the baseline read-modify-write within this process: the TUI
+/// polls several workers concurrently, and each update reloads, merges and
+/// rewrites the one shared file.
+fn baseline_lock() -> &'static std::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
 }
 
 /// Load the random local key, creating it (32 bytes, mode 0600) on first use.
@@ -2434,6 +2430,7 @@ pub fn update_baseline_mode(
     if samples.iter().all(|s| seen.0.contains(&s.4)) {
         return false;
     }
+    let _guard = baseline_lock().lock().unwrap_or_else(|e| e.into_inner());
     let mut file = load_baseline(path);
     let mut changed = false;
     for (scope, class, tool, ms, call) in samples {
@@ -2700,6 +2697,63 @@ mod baseline_feed_tests {
             json!({"type":"tool_call","id":id,"timestamp":start,"tool_name":"bash","arguments":{"command":cmd}}),
             json!({"type":"tool_result","tool_call_id":id,"timestamp":end,"is_error":err}),
         ]
+    }
+
+    #[test]
+    fn concurrent_baseline_updates_keep_every_sample_and_stay_private() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache").join("tool-durations.json");
+        std::thread::scope(|s| {
+            for w in 0..8u8 {
+                let path = &path;
+                s.spawn(move || {
+                    let mut seen = RecordedCalls::default();
+                    for i in 0..5u8 {
+                        let mut call = [0u8; 16];
+                        call[0] = w;
+                        call[1] = i;
+                        let sample = (format!("scope{w}"), "class".to_string(), "bash".to_string(), 1_000 + u64::from(i), call);
+                        assert!(update_baseline(path, &[sample], &mut seen, u64::from(i)));
+                    }
+                });
+            }
+        });
+        let file = load_baseline(&path);
+        assert_eq!(file.entries.len(), 8, "one entry per worker, none lost");
+        for e in &file.entries {
+            assert_eq!(e.duration_ms.len(), 5, "{e:?}");
+        }
+        let names: Vec<String> = std::fs::read_dir(path.parent().unwrap()).unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(names, vec!["tool-durations.json".to_string()], "no temp files left");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+    }
+
+    #[test]
+    fn concurrent_save_baseline_never_writes_a_torn_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tool-durations.json");
+        std::thread::scope(|s| {
+            for w in 0..8u64 {
+                let path = &path;
+                s.spawn(move || {
+                    for i in 0..20u64 {
+                        let file = BaselineFile { v: 1, entries: vec![BaselineEntry {
+                            scope: format!("s{w}"), class: "c".into(), tool: "bash".into(), mode: "foreground".into(),
+                            duration_ms: vec![i; (w as usize + 1) * 4], used_at: i,
+                        }] };
+                        save_baseline(path, &file).unwrap();
+                        let bytes = std::fs::read(path).unwrap();
+                        serde_json::from_slice::<BaselineFile>(&bytes).expect("never torn");
+                    }
+                });
+            }
+        });
+        assert_eq!(load_baseline(&path).entries.len(), 1);
     }
 
     #[test]
