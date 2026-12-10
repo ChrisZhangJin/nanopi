@@ -520,22 +520,11 @@ pub fn migrate_flat_in(home: &Path) -> Vec<String> {
 }
 
 /// A profile may hold an inline `api_key`, so its file is owner-only.
+/// Written to a private temp file first and then hard-linked into place,
+/// so the config appears complete or not at all, and an existing file is
+/// never clobbered (`AlreadyExists`).
 fn write_private(path: &Path, body: &str) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(path)?;
-        f.write_all(body.as_bytes())
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::write(path, body)
-    }
+    crate::migration::publish(path, body, false)
 }
 
 fn active_file(home: &Path) -> PathBuf {
@@ -695,6 +684,32 @@ pub fn resolve_endpoint_in(home: &Path, name: &str, cfg: &Config, env: impl Fn(&
 mod tests {
     use super::*;
     use crate::config::load_config_from;
+
+    /// `create_in` writes the profile config in one atomic step at
+    /// 0o600 and still refuses to clobber an existing file.
+    #[test]
+    fn write_private_is_atomic_owner_only_and_never_clobbers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let body = "model = \"m\"\napi_key = \"secret\"\n";
+        write_private(&path, body).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), body);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let err = write_private(&path, "other").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), body);
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["config.toml".to_string()], "no temp files left");
+    }
 
     fn no_env(_: &str) -> Option<String> {
         None

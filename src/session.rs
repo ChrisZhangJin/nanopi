@@ -768,9 +768,13 @@ pub fn set_session_name(path: &Path, name: Option<String>) -> Result<(), Session
         }
         break; // only the first entry is the header
     }
-    std::fs::write(path, lines.join("\n")).map_err(|e| SessionError::Io {
-        path: path.to_path_buf(),
-        source: e,
+    // Atomic replace (temp file + rename, keeping the file's mode): a
+    // crash mid-write must never leave a truncated session behind.
+    crate::tool::file_state::atomic_write(path, lines.join("\n").as_bytes()).map_err(|e| {
+        SessionError::Io {
+            path: path.to_path_buf(),
+            source: e,
+        }
     })?;
     Ok(())
 }
@@ -820,22 +824,12 @@ pub fn list_sessions_for_cwd(cwd: &Path, current_path: Option<&Path>) -> Vec<Ses
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let Ok((header, body)) = read_session(&path) else {
+        let Ok((header, preview)) = read_session_preview(&path) else {
             continue;
         };
         if header.cwd != cwd {
             continue;
         }
-        let preview = body
-            .iter()
-            .find_map(|entry| match entry {
-                SessionEntry::Message { role, content, .. } if role == "user" => {
-                    let one_line: String = content.split_whitespace().collect::<Vec<_>>().join(" ");
-                    Some(one_line.chars().take(72).collect::<String>())
-                }
-                _ => None,
-            })
-            .unwrap_or_default();
         out.push(SessionListItem {
             path,
             header,
@@ -848,14 +842,87 @@ pub fn list_sessions_for_cwd(cwd: &Path, current_path: Option<&Path>) -> Vec<Ses
     out
 }
 
-/// Iterate over entries in a session file. Returns header + body.
-pub fn read_session(path: &Path) -> Result<(SessionHeader, Vec<SessionEntry>), SessionError> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| SessionError::Io {
-            path: parent.to_path_buf(),
+/// Header plus first-user-message preview for the `/resume` picker.
+///
+/// Reads only up to the first `user` message and stops, instead of
+/// parsing the whole transcript like [`read_session`]. Same validation
+/// of the header; lines after the header that fail to parse before the
+/// first user message are an error, exactly as the full read would
+/// report. (A full read would also fail on a corrupt line *after* the
+/// first user message; the picker no longer looks that far.)
+fn read_session_preview(path: &Path) -> Result<(SessionHeader, String), SessionError> {
+    let file = File::open(path).map_err(|e| SessionError::Io {
+        path: path.to_path_buf(),
+        source: e,
+    })?;
+    let reader = BufReader::new(file);
+    let mut header: Option<SessionHeader> = None;
+    for (line_no, line) in reader.lines().enumerate() {
+        let line = line.map_err(|e| SessionError::Io {
+            path: path.to_path_buf(),
             source: e,
         })?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let entry: SessionEntry = serde_json::from_str(&line).map_err(|e| SessionError::Parse {
+            path: path.to_path_buf(),
+            line: line_no + 1,
+            source: e,
+        })?;
+        if line_no == 0 {
+            header = Some(header_from_entry(entry)?);
+            continue;
+        }
+        if let SessionEntry::Message { role, content, .. } = entry {
+            if role == "user" {
+                let one_line: String = content.split_whitespace().collect::<Vec<_>>().join(" ");
+                let preview = one_line.chars().take(72).collect::<String>();
+                return Ok((header.expect("header parsed"), preview));
+            }
+        }
     }
+    Ok((header.expect("header parsed"), String::new()))
+}
+
+/// Validate the first line of a session file and turn it into a header.
+fn header_from_entry(entry: SessionEntry) -> Result<SessionHeader, SessionError> {
+    match entry {
+        SessionEntry::Header {
+            version,
+            id,
+            parent_id,
+            cwd,
+            model,
+            base_url,
+            name,
+            ..
+        } => {
+            if version != 2 {
+                return Err(SessionError::UnsupportedVersion {
+                    found: version,
+                    expected: 2,
+                });
+            }
+            Ok(SessionHeader {
+                id,
+                parent_id,
+                cwd: PathBuf::from(cwd),
+                model,
+                base_url,
+                name,
+            })
+        }
+        _ => Err(SessionError::NotASession),
+    }
+}
+
+/// Iterate over entries in a session file. Returns header + body.
+///
+/// Read-only: it never creates the parent directory. Writers
+/// (`append_entry`, `new_session`, `fork_*`, `set_active_session`)
+/// create what they need themselves.
+pub fn read_session(path: &Path) -> Result<(SessionHeader, Vec<SessionEntry>), SessionError> {
     let file = File::open(path).map_err(|e| SessionError::Io {
         path: path.to_path_buf(),
         source: e,
@@ -879,34 +946,7 @@ pub fn read_session(path: &Path) -> Result<(SessionHeader, Vec<SessionEntry>), S
         if line_no == 0 {
             // First non-empty line is the header. Validate and consume; do
             // NOT push into `entries` (caller wants header separately).
-            match &entry {
-                SessionEntry::Header {
-                    version,
-                    id,
-                    parent_id,
-                    cwd,
-                    model,
-                    base_url,
-                    name,
-                    ..
-                } => {
-                    if *version != 2 {
-                        return Err(SessionError::UnsupportedVersion {
-                            found: *version,
-                            expected: 2,
-                        });
-                    }
-                    header = Some(SessionHeader {
-                        id: id.clone(),
-                        parent_id: parent_id.clone(),
-                        cwd: PathBuf::from(cwd),
-                        model: model.clone(),
-                        base_url: base_url.clone(),
-                        name: name.clone(),
-                    });
-                }
-                _ => return Err(SessionError::NotASession),
-            }
+            header = Some(header_from_entry(entry)?);
             continue;
         }
         entries.push(entry);
@@ -925,29 +965,52 @@ pub fn set_active_session(cwd: &Path, session_path: &Path) -> Result<(), Session
         source: e,
     })?;
     let active_path = dir.join("active");
+    // Serialise the read-modify-write across threads and processes: two
+    // sessions starting at once must not drop each other's line. The lock
+    // lives in a sidecar file because the index itself is replaced by
+    // rename (a lock on the old inode would not exclude the next writer).
+    let lock_path = dir.join(".active.lock");
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|e| SessionError::Io {
+            path: lock_path.clone(),
+            source: e,
+        })?;
+    lock.lock().map_err(|e| SessionError::Io {
+        path: lock_path.clone(),
+        source: e,
+    })?;
     // Read existing entries, replace matching cwd line, append if new.
     let cwd_key = cwd.to_string_lossy().to_string();
-    let mut lines: Vec<String> = if active_path.exists() {
-        std::fs::read_to_string(&active_path)
-            .map_err(|e| SessionError::Io {
-                path: active_path.clone(),
-                source: e,
-            })?
+    let mut lines: Vec<String> = match std::fs::read_to_string(&active_path) {
+        Ok(text) => text
             .lines()
             .filter(|l| !l.starts_with(&format!("{cwd_key}\t")))
             .map(|s| s.to_string())
-            .collect()
-    } else {
-        Vec::new()
+            .collect(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => {
+            return Err(SessionError::Io {
+                path: active_path.clone(),
+                source: e,
+            })
+        }
     };
     // Store just the filename for managed sessions so the index survives
     // relocation. Leave paths outside the managed directory unchanged.
     let target = session_path.strip_prefix(&dir).unwrap_or(session_path);
     lines.push(format!("{cwd_key}\t{}", target.display()));
-    std::fs::write(&active_path, lines.join("\n") + "\n").map_err(|e| SessionError::Io {
-        path: active_path,
-        source: e,
-    })?;
+    // Atomic replace so a crash never leaves a half-written index.
+    crate::tool::file_state::atomic_write(&active_path, (lines.join("\n") + "\n").as_bytes())
+        .map_err(|e| SessionError::Io {
+            path: active_path,
+            source: e,
+        })?;
+    drop(lock);
     Ok(())
 }
 
@@ -1697,5 +1760,166 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&cwd);
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    // ─────── durability / side-effect regression tests ───────
+
+    #[cfg(unix)]
+    #[test]
+    fn set_session_name_is_atomic_and_keeps_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let _h = crate::TempNanopiHome::new();
+        let cwd = home_tmp();
+        let (path, _) = new_session(&cwd, "m", "http://x").unwrap();
+        for i in 0..3 {
+            append_entry(
+                &path,
+                &SessionEntry::Message {
+                    id: format!("u{i}"),
+                    timestamp: "".into(),
+                    role: "user".into(),
+                    content: format!("msg {i}"),
+                },
+            )
+            .unwrap();
+        }
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let before = std::fs::read_to_string(&path).unwrap();
+        set_session_name(&path, Some("named".into())).unwrap();
+        let after = std::fs::read_to_string(&path).unwrap();
+        // Body lines are byte-identical; only the header changed.
+        let b: Vec<&str> = before.split('\n').collect();
+        let a: Vec<&str> = after.split('\n').collect();
+        assert_eq!(a.len(), b.len());
+        assert_eq!(a[1..], b[1..]);
+        let (h, entries) = read_session(&path).unwrap();
+        assert_eq!(h.name.as_deref(), Some("named"));
+        assert_eq!(entries.len(), 3);
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o640);
+        // No temp file left next to the session.
+        let dir = path.parent().unwrap();
+        let leftovers: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    #[test]
+    fn concurrent_set_active_session_keeps_every_entry() {
+        let h = crate::TempNanopiHome::new();
+        let home = h.path().to_path_buf();
+        let base = home_tmp();
+        let n = 16;
+        let handles: Vec<_> = (0..n)
+            .map(|i| {
+                let cwd = base.join(format!("cwd{i}"));
+                let sess = home.join("sessions").join(format!("s{i}.jsonl"));
+                std::thread::spawn(move || {
+                    for _ in 0..5 {
+                        set_active_session(&cwd, &sess).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for t in handles {
+            t.join().unwrap();
+        }
+        let text = std::fs::read_to_string(home.join("sessions/active")).unwrap();
+        assert_eq!(text.lines().count(), n, "{text}");
+        for i in 0..n {
+            let cwd = base.join(format!("cwd{i}"));
+            assert_eq!(
+                active_session(&cwd),
+                Some(home.join("sessions").join(format!("s{i}.jsonl")))
+            );
+        }
+        let leftovers: Vec<_> = std::fs::read_dir(home.join("sessions"))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn read_session_does_not_create_directories() {
+        let base = home_tmp();
+        let missing = base.join("no/such/dir");
+        let r = read_session(&missing.join("x.jsonl"));
+        assert!(matches!(r, Err(SessionError::Io { .. })), "{r:?}");
+        assert!(!base.join("no").exists(), "read_session must not create dirs");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The preview reader must produce exactly what the old full-parse
+    /// path produced: same header, same one-line preview.
+    #[test]
+    fn preview_reader_matches_full_parse() {
+        let _h = crate::TempNanopiHome::new();
+        let cwd = home_tmp();
+        let old_preview = |path: &Path| -> (SessionHeader, String) {
+            let (header, body) = read_session(path).unwrap();
+            let preview = body
+                .iter()
+                .find_map(|entry| match entry {
+                    SessionEntry::Message { role, content, .. } if role == "user" => {
+                        let one_line: String =
+                            content.split_whitespace().collect::<Vec<_>>().join(" ");
+                        Some(one_line.chars().take(72).collect::<String>())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_default();
+            (header, preview)
+        };
+        let msg = |role: &str, content: &str| SessionEntry::Message {
+            id: uuid::v7().to_string(),
+            timestamp: "".into(),
+            role: role.into(),
+            content: content.into(),
+        };
+        // 1: empty session.
+        let (empty, _) = new_session(&cwd, "m", "http://x").unwrap();
+        // 2: assistant first, then a long multi-line user message.
+        let (long, _) = new_session(&cwd, "m2", "http://y").unwrap();
+        append_entry(&long, &msg("assistant", "hi")).unwrap();
+        let long_text = format!("  first\n\tline   {}  end ", "é".repeat(100));
+        append_entry(&long, &msg("user", &long_text)).unwrap();
+        append_entry(&long, &msg("user", "second")).unwrap();
+        set_session_name(&long, Some("named".into())).unwrap();
+        // 3: only assistant messages.
+        let (asst, _) = new_session(&cwd, "m3", "http://z").unwrap();
+        append_entry(&asst, &msg("assistant", "only me")).unwrap();
+
+        for p in [&empty, &long, &asst] {
+            let (oh, op) = old_preview(p);
+            let (nh, np) = read_session_preview(p).unwrap();
+            assert_eq!(oh.id, nh.id);
+            assert_eq!(oh.cwd, nh.cwd);
+            assert_eq!(oh.model, nh.model);
+            assert_eq!(oh.base_url, nh.base_url);
+            assert_eq!(oh.name, nh.name);
+            assert_eq!(oh.parent_id, nh.parent_id);
+            assert_eq!(op, np);
+        }
+
+        // And the public listing still returns the same rows.
+        let items = list_sessions_for_cwd(&cwd, Some(&asst));
+        assert_eq!(items.len(), 2);
+        let by_path = |p: &Path| items.iter().find(|i| i.path == p).unwrap();
+        assert_eq!(by_path(&long).preview, old_preview(&long).1);
+        assert_eq!(by_path(&long).header.name.as_deref(), Some("named"));
+        assert_eq!(by_path(&empty).preview, "");
+
+        // Unsupported version / non-header first line are still rejected.
+        let bad = cwd.join("bad.jsonl");
+        std::fs::write(&bad, "{\"type\":\"message\",\"id\":\"a\",\"timestamp\":\"\",\"role\":\"user\",\"content\":\"x\"}\n").unwrap();
+        assert!(read_session_preview(&bad).is_err());
+        let _ = std::fs::remove_dir_all(&cwd);
     }
 }
