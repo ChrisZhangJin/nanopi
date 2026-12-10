@@ -4379,6 +4379,11 @@ fn orchestrator_aware_base_prompt(agent: &Agent, orchestrator: bool) -> String {
     if orchestrator && tool_names.iter().any(|n| n == "agent") {
         if let Some(routing) = crate::tool::agent::worker_routing() {
             prompt.push_str(&crate::agent::system_prompt::worker_roster(&routing));
+        } else if let Some(parent) = crate::tool::agent::installed_launch_spec().and_then(|s| s.parent) {
+            // Workers inherit this model: its frontier status sets the ceiling.
+            let best = crate::worker_routing::default_max_difficulty(&parent.model);
+            prompt.push_str("\n\n");
+            prompt.push_str(&crate::agent::system_prompt::highest_difficulty_line(Some(best)));
         }
     }
     prompt
@@ -9455,7 +9460,7 @@ fn open_profile_setup(term: &mut Term, app: &mut App, home: &std::path::Path, na
         let path = profile::config_path_in(home, &name);
         let cfg = crate::config::load_config_from(Some(&path), &app.cwd).map_err(|_| "Cannot load profile/project config")?;
         let mut models = worker_routing::discovered(home, &AccountStore::load_in(home)?);
-        for m in &mut models { worker_routing::apply_tier(m, cfg.workers.as_ref()); }
+        for m in &mut models { worker_routing::apply_profile_metadata(m, cfg.workers.as_ref()); }
         let model = (!create).then(|| {
             cfg.named_model().map(ToString::to_string).or_else(|| {
                 profile::resolve_endpoint_in(home, &name, &cfg, |k| std::env::var(k).ok())
@@ -11275,7 +11280,7 @@ fn report_preview(msg: &str, width: usize, key: &str) -> String {
     let summary = msg.split_once("\n## Summary\n").map(|(_, rest)| rest)
         .unwrap_or_else(|| msg.split_once("] ").map_or(msg, |(_, rest)| rest));
     let mut rows = vec![headline];
-    for line in summary.lines().map(str::trim).filter(|l| !l.is_empty() && !((l.starts_with("[progress ") || l.starts_with("[plan ")) && l.ends_with(']'))).take_while(|l| !l.starts_with("## ")).take(REPORT_PREVIEW_LINES) {
+    for line in summary.lines().map(str::trim).filter(|l| !l.is_empty()).take_while(|l| !l.starts_with("## ")).take(REPORT_PREVIEW_LINES) {
         let clean = agents_strip::sanitize(line);
         let short = agents_strip::truncate_to_width(&clean, width.min(100).saturating_sub(5));
         if short.len() < clean.len() {
@@ -13442,9 +13447,7 @@ mod tests {
             Some("⏱ [agent a1 stopped: hit the turn limit · /agents continue a1 · or raise [agent] max_turns]"),
             "{p}"
         );
-        let marked = "[agent a2 finished: done] [plan 4]\n[progress 1/4]\nreal summary line\n";
-        let p = report_preview(marked, 80, "Ctrl+G");
-        assert!(!p.contains("[plan") && !p.contains("[progress") && p.contains("real summary line"), "{p}");
+
     }
 
     #[test]

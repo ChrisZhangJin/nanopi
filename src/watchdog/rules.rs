@@ -17,6 +17,8 @@ pub enum Rule {
     HeartbeatLostAlive,
     ProcessDead,
     NoProgress,
+    StepStalled,
+    StepsUnreported,
     UnknownHigh,
 }
 
@@ -33,6 +35,8 @@ impl Rule {
             Self::HeartbeatLostAlive => "heartbeat_lost_alive",
             Self::ProcessDead => "process_dead",
             Self::NoProgress => "no_progress",
+            Self::StepStalled => "step_stalled",
+            Self::StepsUnreported => "steps_unreported",
             Self::UnknownHigh => "unknown_high",
         }
     }
@@ -160,6 +164,38 @@ pub struct Evidence {
     /// state (`done`, `failed`, …): the run ended normally even if the
     /// registry has not caught up yet, so `process_dead` must not fire.
     pub report_terminal: bool,
+    /// Step count of the archived `plan.json`; `None` without a valid plan.
+    pub planned_steps: Option<u64>,
+}
+
+/// Expected time for the first step, before any step gives a pace.
+pub const STEP_FIRST_EXPECT_MS: u64 = 15 * 60_000;
+/// `step_stalled` never fires before this long without a step.
+pub const STEP_STALLED_FLOOR_MS: u64 = 20 * 60_000;
+/// No tool output and no model content for this long raises it to warn.
+pub const STEP_QUIET_WARN_MS: u64 = 10 * 60_000;
+
+/// `step_stalled` threshold: `max(expected step × 3, 20 min)`, where the
+/// expected step is elapsed ÷ completed steps (15 min before the first).
+pub fn step_stalled_threshold(elapsed_ms: u64, steps_done: u64) -> u64 {
+    let expected = if steps_done == 0 { STEP_FIRST_EXPECT_MS } else { elapsed_ms / steps_done };
+    expected.saturating_mul(3).max(STEP_STALLED_FLOOR_MS)
+}
+
+/// `steps_unreported` for an agent that has ended: fewer submitted steps
+/// than planned is info. Pure; the caller decides the agent is terminal.
+pub fn steps_unreported(agent: &str, view: Option<&crate::agent::worker_timeline::LiveView>, done: u64, total: u64) -> Option<Finding> {
+    (done < total).then(|| Finding {
+        rule: Rule::StepsUnreported,
+        severity: Severity::Info,
+        agent: agent.to_string(),
+        dispatch: view.and_then(|v| v.dispatch).map(|d| d.to_hex()).unwrap_or_default(),
+        scope: agent.to_string(),
+        observed: done,
+        threshold: total,
+        unit: Unit::Count,
+        message: render(agent, crate::agent::brief::steps_unreported(done, total)),
+    })
 }
 
 /// How long the worker must stay dead, with no continuation pending and no
@@ -290,6 +326,18 @@ pub fn evaluate(e: &Evidence, t: &Thresholds) -> Vec<Finding> {
         let severity = if v.progress_age_ms >= 2 * t.no_progress_ms { Severity::Warn } else { Severity::Info };
         push(Rule::NoProgress, severity, v.progress_age_ms, t.no_progress_ms, Unit::Ms, format!("{agent}/{proc}"),
             render(agent, format!("no progress for {} (heartbeats normal, phase: {})", format_hms(v.progress_age_ms), v.state.label())));
+    }
+
+    // step_stalled: no plan step submitted for much longer than this
+    // agent's own pace. Info; warn when output and model content are quiet too.
+    if let Some(total) = e.planned_steps.filter(|&n| v.steps_done < n) {
+        let limit = step_stalled_threshold(v.elapsed_ms, v.steps_done);
+        if v.liveness == Liveness::Alive && !waiting && v.step_age_ms > limit {
+            let severity = if v.output_age_ms >= STEP_QUIET_WARN_MS { Severity::Warn } else { Severity::Info };
+            push(Rule::StepStalled, severity, v.step_age_ms, limit, Unit::Ms, agent.to_string(),
+                render(agent, format!("no plan step submitted for {} ({}/{total} done, limit {})",
+                    format_hms(v.step_age_ms), v.steps_done, format_hms(limit))));
+        }
     }
 
     // heartbeat_lost_alive: the supervisor's handle says alive but the
@@ -820,6 +868,83 @@ pub(super) mod tests {
         let paused = open_span(Phase::Pause, None, 0);
         e.view = Some(live_view(&paused, 900_000));
         assert!(!run(&e).contains(&Rule::NoProgress));
+    }
+
+    fn step_line(seq: u64, mono: u64, n: u8) -> TimelineLine {
+        let mut l = TimelineLine::new(Kind::Step, id(1), seq, mono);
+        l.step = Some(n);
+        l
+    }
+
+    /// A worker that booted at 0, submitted `steps` one a minute, and whose
+    /// last content output was at `output_at`; heartbeats stay fresh.
+    fn stepping(steps: u8, output_at: u64, now: u64) -> Evidence {
+        let p = id(1);
+        let mut lines = vec![TimelineLine::new(Kind::Boot, p, 1, 0)];
+        for n in 1..=steps {
+            lines.push(step_line(u64::from(n) + 1, u64::from(n) * 60_000, n));
+        }
+        lines.push(TimelineLine::new(Kind::Progress, p, 50, output_at).fields(Fields { bytes: Some(1), ..Fields::default() }));
+        lines.push(TimelineLine::new(Kind::Progress, p, 51, now - 1_000));
+        Evidence { agent: "a3".into(), view: Some(live_view(&lines, now)), planned_steps: Some(8), ..Evidence::default() }
+    }
+
+    fn stalled(e: &Evidence) -> Option<Finding> {
+        evaluate(e, &Thresholds::default()).into_iter().find(|f| f.rule == Rule::StepStalled)
+    }
+
+    #[test]
+    fn step_stalled_threshold_uses_pace_first_step_default_and_floor() {
+        assert_eq!(step_stalled_threshold(5 * 60_000, 0), 45 * 60_000, "15 min first step × 3");
+        assert_eq!(step_stalled_threshold(60 * 60_000, 2), 90 * 60_000, "30 min/step × 3");
+        assert_eq!(step_stalled_threshold(26 * 60_000, 6), 20 * 60_000, "never under 20 min");
+    }
+
+    #[test]
+    fn step_stalled_is_info_warn_or_silent_at_its_boundaries() {
+        // Six steps by minute 6: pace 26 min ÷ 6 → floor of 20 min applies.
+        let now = 26 * 60_000;
+        assert!(stalled(&stepping(6, now - 1_000, now)).is_none(), "exactly 20 min is not over");
+        let f = stalled(&stepping(6, now, now + 1)).expect("past 20 min");
+        assert_eq!((f.severity, f.threshold, f.scope.as_str()), (Severity::Info, 20 * 60_000, "a3"));
+        assert!(f.message.contains("6/8 done"), "{}", f.message);
+        // Output 10 min old as well: warn. Just under 10 min: still info.
+        let later = now + 60_000;
+        assert_eq!(stalled(&stepping(6, later - 10 * 60_000, later)).unwrap().severity, Severity::Warn);
+        assert_eq!(stalled(&stepping(6, later - 10 * 60_000 + 1, later)).unwrap().severity, Severity::Info);
+        // Before the first step the expected step is 15 min: 45 min limit.
+        assert!(stalled(&stepping(0, 45 * 60_000, 45 * 60_000)).is_none());
+        assert_eq!(stalled(&stepping(0, 0, 45 * 60_000 + 1)).unwrap().severity, Severity::Warn);
+        // All planned steps in, or no plan: nothing to stall on.
+        let mut done = stepping(6, 0, 2 * 60 * 60_000);
+        done.planned_steps = Some(6);
+        assert!(stalled(&done).is_none());
+        done.planned_steps = None;
+        assert!(stalled(&done).is_none());
+    }
+
+    #[test]
+    fn steps_unreported_is_info_only_when_steps_are_missing() {
+        let f = steps_unreported("a3", None, 2, 8).unwrap();
+        assert_eq!((f.rule, f.severity, f.observed, f.threshold), (Rule::StepsUnreported, Severity::Info, 2, 8));
+        assert_eq!(f.message, "a3: steps_unreported: 2/8 planned steps submitted");
+        assert!(steps_unreported("a3", None, 2, 2).is_none());
+        // A repeated submission of one step counts once.
+        let mut lines = vec![TimelineLine::new(Kind::Boot, id(1), 1, 0), step_line(2, 10, 1), step_line(3, 20, 1)];
+        lines.push(step_line(4, 30, 2));
+        assert_eq!(live_view(&lines, 100).steps_done, 2);
+    }
+
+    #[test]
+    fn a_step_submission_resets_no_progress() {
+        let p = id(1);
+        let now = 16 * 60_000;
+        let mut lines = vec![TimelineLine::new(Kind::Boot, p, 1, 0), TimelineLine::new(Kind::Progress, p, 9, now - 1_000)];
+        let e = Evidence { agent: "a3".into(), view: Some(live_view(&lines, now)), ..Evidence::default() };
+        assert!(run(&e).contains(&Rule::NoProgress));
+        lines.push(step_line(2, 14 * 60_000, 1));
+        let e = Evidence { agent: "a3".into(), view: Some(live_view(&lines, now)), ..Evidence::default() };
+        assert!(!run(&e).contains(&Rule::NoProgress), "a step is progress");
     }
 
     #[test]

@@ -77,7 +77,9 @@ timeout_secs = 10800       # per child wall clock (3 h)
 .nanopi/agents/<run>/<id>/     (0700)
   brief.md         (0600) task brief, amendments appended here
   transcript.jsonl child session (the parent session holds only the tool call and result)
-  report.md        (0600) final report with checklist
+  plan.json        (0600) dispatch goals and steps
+  steps/NN.md      (0600) one file per step submitted with `step_done`
+  report.md        (0600) final report stitched from the steps
 ```
 
 ## Brief and amendments
@@ -112,9 +114,70 @@ worker timeouts still apply while paused.
 
 ## Report
 
-`report.md` always gets written. It contains a checklist with one `- [x]` or
-`- [ ]` line per task item and amendment. The envelope's `report_path` points
-to it, and its text (capped at 64 KiB) becomes the tool result.
+`report.md` always gets written — when the worker finishes, and also when it
+is stopped or fails (then nanopi writes a partial report from what was
+submitted). Every dispatch carries `goals` (`{goal, acceptance}`, at most two)
+and `plan.steps` (`{text, goal}`, 1–12). A worker started from such a brief
+gets the worker-only `step_done` tool and calls it right after each step:
+`step_done({step, summary, files?, checks?})` writes `steps/NN.md` (step text,
+goal and acceptance, UTC completion time, summary, files, checks) and a `step`
+timeline event; resubmitting a step replaces it. The report is stitched from
+those files:
+
+```
+---
+id: a3
+state: stopped
+ended: 2026-12-10T14:30:00+08:00
+turns: (unknown)
+tokens: (unknown)
+---
+
+# Report
+
+State: stopped · Completed 1/3.
+
+steps_unreported: 1/3 planned steps submitted
+
+## Goal 1: report from steps
+
+Acceptance: done, stopped and failed reports list the steps
+
+- Step 1: stitch the report — [submitted](steps/01.md)
+  - Completed: 2026-12-10T06:07:00.000Z · stitched by goal
+- Step 2: partial report on stop — incomplete
+
+## Goal 2: watchdog
+
+Acceptance: rule tests pass
+
+- Step 3: step_stalled — incomplete
+
+## Files changed
+...
+## Open issues
+...
+## Checklist
+...
+
+## Summary
+
+stopped by parent
+```
+
+The checklist has one `- [x]` or `- [ ]` line per task item and amendment.
+The envelope's `report_path` points to it, and its text (capped at 8 KiB, with
+a pointer to the full file) becomes the tool result.
+
+The watchdog counts distinct `step` events as progress, so a submission
+resets `no_progress`. For a live worker with steps remaining, `step_stalled`
+is informational once the time since its last submission (or start) exceeds
+`max(3 × expected step time, 20 minutes)`. Expected step time is elapsed time
+divided by completed steps, or 15 minutes before the first submission. The
+finding is scoped to the agent and becomes a warning if neither tool output
+nor model content has arrived for at least 10 minutes. At termination,
+`steps_unreported` is informational and uses the files on disk, so journal
+drops do not make the final count disagree with the report.
 
 ## Stale writes (ISO-03)
 
@@ -196,6 +259,11 @@ a turn is streaming.
   `## Task` body of the archived `brief.md`; front matter — model, account,
   routing fields — is never shown) plus the `plan.json` steps when the dispatch
   carried a plan, with a plain line when the archive or the plan is missing.
+  Steps are grouped under their goal (`goal 1: … · k/n`), with a note that
+  progress counts plan steps 1–N; submitted steps are ticked with their time
+  and the first line of their summary, and the current (first unsubmitted)
+  step is highlighted. Only `plan.json` and the at most 12 step-file headers
+  are read, and only when they change.
   `Tab` cycles **brief → model calls → activity → timeline → timeline · detail
   → brief**: the first `Tab` opens this agent's own per-request response page
   (one entry per provider request of *this* agent — total request time, wait

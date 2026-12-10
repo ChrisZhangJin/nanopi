@@ -486,6 +486,7 @@ mod tests {
         std::fs::write(dir.join("brief.md"), brief).unwrap();
         if done {
             let report = render_report(
+                &dir,
                 &ReportMeta {
                     id: id.into(),
                     state: "done".into(),

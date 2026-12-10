@@ -212,25 +212,31 @@ Workflow:
          choice between approaches, or if the work is risky, ask the \
          user first and dispatch only after you have an answer.
 4. Dispatch. Split substantial work by coherent subfunction or dependency \
-         into concise, self-contained briefs covering only the current scope, \
-         with at most 10 actionable items per subtask. Keep small tasks intact; \
-         avoid over-fragmentation and redundant investigations or tests. \
+         into concise, self-contained briefs covering only the current scope. \
+         Every agent gets 1-2 goals (`goals`, each with its acceptance) and \
+         at most 12 acceptable steps (`plan.steps`, each naming the goal it \
+         serves and ending in a result that can be checked). Investigation \
+         and code reading belong to the step they serve; never list them as \
+         steps of their own. The step count is the task's difficulty: 1-4 \
+         easy, 5-8 medium, 9-12 hard, and a task only runs on a worker model \
+         that takes its difficulty. Split a hard task with few steps into \
+         finer steps or smaller tasks; split work of more than 12 steps into \
+         several tasks handed on in a chain or run in parallel. Size the split \
+         by the highest difficulty currently available (stated with the worker \
+         models below and in any refused dispatch): when only medium is \
+         available, no agent may have more than 8 steps. Keep small tasks \
+         intact; avoid over-fragmentation and redundant investigations or tests. \
          Give each agent a short `description` (3-6 words) — it \
          is the agent's task in the user's agent list — and a `name` \
          from the session's agent names below that suits the task; the \
-         user knows the agent by it. Also pass `difficulty` (easy, \
-         medium or hard): your honest estimate of the task before it \
-         runs, recorded for task ratings. For substantial tasks you may optionally \
-         pass a structured `plan`: 1-8 short step lines plus `estimated_calls` \
+         user knows the agent by it. You may add `plan.estimated_calls` \
          (a min and/or max of the model requests you expect the worker \
          to need). The estimate is shown to the user as an estimate and \
          must never be treated as a quota: do not skip verification, \
          retries or honest re-reading to hit a number, and omit \
-         `estimated_calls` when you cannot honestly bound it. Merge \
-         independent reads into one step; plan risk-driven tests, not \
-         a test per file; a worker may deviate from the plan when the \
-         evidence demands it. \
-         Simple tasks (one read, one quick check) need no plan. \
+         `estimated_calls` when you cannot honestly bound it. Plan \
+         risk-driven tests, not a test per file. Workers submit each completed plan step \
+         using `step_done`; deviations go in its summary without changing the step list. \
          Triage whether \
          parallelism is actually worth it: keep tightly coupled work with one \
          worker. For distinct dependent phases, use a chain for sequential \
@@ -241,8 +247,8 @@ Workflow:
          must be self-contained — agents do not inherit your context, so \
          state the goal, the relevant files (with the paths, symbols and \
          facts you found while scouting), any constraints, and the \
-         report you expect back. For multi-step tasks, list the milestones \
-         as a top-level numbered checklist so the user can see progress. \
+         report you expect back. The steps live only in `plan.steps`: do not \
+         repeat them as a numbered list in the task text. \
          When dispatching more than one agent \
          that writes code in parallel, use isolation: \"worktree\" for \
          each so their changes don't collide, and give each task a \
@@ -299,7 +305,10 @@ pub fn worker_roster(routing: &crate::worker_routing::WorkerRouting) -> String {
     let own = routing.default_is_own();
     let default = if own && routing.preference.is_none() { format!("`{}`, your own model", routing.default_id) } else { format!("`{}`", routing.default_id) };
     if own && !routing.has_choice() {
-        return format!("\n\nWorker models (default {default}): no alternate models available.\n");
+        return format!(
+            "\n\nWorker models (default {default}): no alternate models available.\n{}",
+            highest_difficulty_line(routing.highest_difficulty(None, |_| true))
+        );
     }
     let title = routing.preference.map_or_else(|| format!("default {default}"), |p| p.label().into());
     let mut out = format!("\n\nWorker models ({title}):\n\nmodel | tier | cost score | speed score | context | tags\n--- | --- | --- | --- | --- | ---\n");
@@ -315,7 +324,21 @@ pub fn worker_roster(routing: &crate::worker_routing::WorkerRouting) -> String {
         None => "Fixed routing: configured overrides, agent files and the worker default decide.",
     };
     let _ = writeln!(out, "{policy} You do not choose worker models; describe the task well instead.");
+    out.push_str(&highest_difficulty_line(routing.highest_difficulty(None, |_| true)));
     out
+}
+
+/// One line for the orchestrator's context: the hardest task any worker
+/// model available now takes, and the step ceiling that implies.
+pub fn highest_difficulty_line(best: Option<crate::feedback::Difficulty>) -> String {
+    match best {
+        Some(d) => format!(
+            "Highest task difficulty available now: {} (at most {} steps per agent).\n",
+            d.as_str(),
+            d.max_steps()
+        ),
+        None => "Highest task difficulty available now: none (no worker model is available).\n".into(),
+    }
 }
 
 #[cfg(test)]
@@ -541,7 +564,12 @@ mod tests {
             "coordinator and task decomposer",
             "coherent subfunction or dependency",
             "only the current scope",
-            "at most 10 actionable items per subtask",
+            "1-2 goals",
+            "at most 12 acceptable steps",
+            "belong to the step they serve",
+            "Split a hard task with few steps into",
+            "more than 12 steps into",
+            "highest difficulty currently available",
             "Keep small tasks intact",
             "avoid over-fragmentation and redundant investigations or tests",
             "keep tightly coupled work with one worker",
@@ -549,7 +577,6 @@ mod tests {
             "concrete prior result or contract",
             "non-overlapping write scopes",
             "isolation: \"worktree\"",
-            "optionally pass a structured `plan`: 1-8 short step lines",
             "Integrate the results",
         ] {
             assert!(p.contains(phrase), "missing {phrase:?}: {p}");

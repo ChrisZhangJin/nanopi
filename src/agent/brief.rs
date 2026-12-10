@@ -19,9 +19,9 @@ pub struct BriefSpec {
     pub role: Option<String>,
     pub tools: Vec<String>,
     pub model: Option<String>,
-    /// Optional short execution plan (steps + estimated model calls) the
-    /// orchestrator wrote for this dispatch. Rendered as a `## Plan`
-    /// section; briefs without one are byte-identical to before.
+    /// The dispatch contract (goals + steps + estimated model calls) the
+    /// orchestrator wrote for this dispatch, rendered as `## Goals` and
+    /// `## Steps` right after the task. Internal dispatches have none.
     pub plan: Option<DispatchPlan>,
 }
 
@@ -48,113 +48,203 @@ impl EstimatedCalls {
     }
 }
 
-/// The orchestrator's short structured execution plan for one dispatch
-/// (each step one line; a parallel/chain batch carries one plan per task).
-/// Stored as `plan.json` beside the brief and rendered into the brief body,
-/// never into `timeline.jsonl` (the journal has no free-text fields by
-/// design). Absent for simple tasks.
+/// One goal of a dispatch: what the agent must achieve and how the result
+/// is accepted.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DispatchGoal {
+    pub goal: String,
+    pub acceptance: String,
+}
+
+/// One step of a dispatch plan and the (1-based) goal it serves.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PlanStep {
+    pub text: String,
+    pub goal: usize,
+}
+
+/// The dispatch contract of one agent: 1–2 goals with acceptance criteria
+/// and at most [`PLAN_MAX_STEPS`] acceptable steps, each tied to a goal.
+/// Stored as `plan.json` beside the brief and rendered into the brief body
+/// (`## Goals`, `## Steps`), never into `timeline.jsonl` (the journal has no
+/// free-text fields by design). The step count decides the task's
+/// difficulty ([`DispatchPlan::difficulty`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DispatchPlan {
     pub v: u8,
+    #[serde(default)]
+    pub goals: Vec<DispatchGoal>,
     /// Steps in order, one short line each.
     #[serde(default)]
-    pub steps: Vec<String>,
+    pub steps: Vec<PlanStep>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub estimated_calls: Option<EstimatedCalls>,
+}
+
+impl DispatchPlan {
+    /// 1–4 steps easy, 5–8 medium, 9–12 hard.
+    pub fn difficulty(&self) -> crate::feedback::Difficulty {
+        crate::feedback::Difficulty::from_steps(self.steps.len())
+    }
+
+    /// The step lines, in order.
+    pub fn step_texts(&self) -> Vec<String> {
+        self.steps.iter().map(|s| s.text.clone()).collect()
+    }
 }
 
 /// Sidecar next to `brief.md`.
 pub const PLAN_FILE: &str = "plan.json";
 
-/// Bounds that keep a plan a *short* plan (the schema enforces the same).
-pub const PLAN_MAX_STEPS: usize = 8;
+/// Bounds of a dispatch contract (the schema enforces the same).
+pub const GOALS_MAX: usize = 2;
+pub const PLAN_MAX_STEPS: usize = 12;
 pub const PLAN_STEP_CHARS: usize = 200;
-const PLAN_VERSION: u8 = 1;
+pub const GOAL_CHARS: usize = 300;
+pub const ACCEPTANCE_CHARS: usize = 500;
+const PLAN_VERSION: u8 = 2;
 
-/// Validate and build a plan from parsed JSON values. Pure; `prefix` names
-/// the argument for error messages (`tasks[0].plan`).
-pub fn plan_from_value(
-    value: Option<&serde_json::Value>,
-    prefix: &str,
-) -> Result<Option<DispatchPlan>, String> {
+/// What every over-limit error tells the orchestrator to do instead.
+pub const SPLIT_HINT: &str =
+    "split the work into several tasks and dispatch them as a chain (one after another) or in parallel";
+
+/// Collapse whitespace to single spaces.
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Validate and build a dispatch contract from one dispatch item's `goals`
+/// and `plan` (both required). Pure; `prefix` names the item for error
+/// messages (`tasks[0]`; empty for single mode).
+pub fn plan_from_value(item: &serde_json::Value, prefix: &str) -> Result<DispatchPlan, String> {
     use serde_json::Value;
-    let Some(v) = value else { return Ok(None) };
-    if v.is_null() {
-        return Ok(None);
+    let key = |k: &str| if prefix.is_empty() { k.to_string() } else { format!("{prefix}.{k}") };
+    let err = |k: &str, msg: String| -> Result<DispatchPlan, String> { Err(format!("`{}` {msg}", key(k))) };
+
+    // ── goals ──
+    let Some(goals_v) = item.get("goals").filter(|v| !v.is_null()) else {
+        return err("goals", format!("is required: 1-{GOALS_MAX} goals, each {{goal, acceptance}}"));
+    };
+    let Value::Array(goals_arr) = goals_v else {
+        return err("goals", "must be an array of {goal, acceptance} objects".into());
+    };
+    if goals_arr.is_empty() || goals_arr.len() > GOALS_MAX {
+        return err("goals", format!(
+            "lists {} goals; an agent takes 1-{GOALS_MAX}. With more, {SPLIT_HINT}",
+            goals_arr.len()
+        ));
     }
-    let err = |msg: String| -> Result<Option<DispatchPlan>, String> {
-        Err(if prefix.is_empty() { format!("`plan` {msg}") } else { format!("`{prefix}.plan` {msg}") })
+    let mut goals = Vec::with_capacity(goals_arr.len());
+    for (i, g) in goals_arr.iter().enumerate() {
+        let field = |name: &str, cap: usize| -> Result<String, String> {
+            let k = key(&format!("goals[{i}].{name}"));
+            let text = g.get(name).and_then(Value::as_str).map(one_line).unwrap_or_default();
+            if text.is_empty() {
+                return Err(format!("`{k}` must be a non-empty string"));
+            }
+            if text.chars().count() > cap {
+                return Err(format!("`{k}` is longer than {cap} characters; keep it to one short line"));
+            }
+            Ok(text)
+        };
+        if !g.is_object() {
+            return err(&format!("goals[{i}]"), "must be an object {goal, acceptance}".into());
+        }
+        goals.push(DispatchGoal { goal: field("goal", GOAL_CHARS)?, acceptance: field("acceptance", ACCEPTANCE_CHARS)? });
+    }
+
+    // ── plan ──
+    let Some(plan_v) = item.get("plan").filter(|v| !v.is_null()) else {
+        return err("plan", format!("is required: {{steps: [{{text, goal}}, ...]}} with 1-{PLAN_MAX_STEPS} steps"));
     };
-    let Some(obj) = v.as_object() else {
-        return err("must be an object".into());
+    let Some(obj) = plan_v.as_object() else {
+        return err("plan", "must be an object".into());
     };
-    let Some(steps) = obj.get("steps") else {
-        return err("needs `steps`".into());
-    };
-    let Value::Array(arr) = steps else {
-        return err("`steps` must be an array of strings".into());
+    let Some(Value::Array(arr)) = obj.get("steps") else {
+        return err("plan.steps", "is required: an array of {text, goal} objects".into());
     };
     if arr.is_empty() {
-        return err("`steps` must list at least one step".into());
+        return err("plan.steps", "must list at least one step".into());
     }
     if arr.len() > PLAN_MAX_STEPS {
-        return err(format!("`steps` lists more than {PLAN_MAX_STEPS} steps; keep the plan short"));
+        return err("plan.steps", format!(
+            "lists {} steps; an agent takes at most {PLAN_MAX_STEPS}. {}",
+            arr.len(),
+            capitalize(SPLIT_HINT)
+        ));
     }
-    let mut parsed = Vec::with_capacity(arr.len());
-    for s in arr {
-        let Some(text) = s.as_str() else {
-            return err("`steps` must be an array of strings".into());
+    let mut steps = Vec::with_capacity(arr.len());
+    for (i, s) in arr.iter().enumerate() {
+        let k = format!("plan.steps[{i}]");
+        let Some(text) = s.get("text").and_then(Value::as_str) else {
+            return err(&k, "must be an object {text, goal} with a string `text`".into());
         };
-        let text: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let text = one_line(text);
         if text.is_empty() {
-            return err("`steps` must not contain empty steps".into());
+            return err(&format!("{k}.text"), "must not be empty".into());
         }
+        let goal = match s.get("goal").and_then(Value::as_u64) {
+            Some(n) if n >= 1 && (n as usize) <= goals.len() => n as usize,
+            _ => return err(&format!("{k}.goal"), format!(
+                "must be the number of the goal this step serves (1..={})", goals.len()
+            )),
+        };
         let long = text.chars().count() > PLAN_STEP_CHARS;
         let mut text = text.chars().take(PLAN_STEP_CHARS).collect::<String>();
         if long {
             text.push('…');
         }
-        parsed.push(text);
+        steps.push(PlanStep { text, goal });
     }
     let estimated_calls = match obj.get("estimated_calls") {
         None | Some(Value::Null) => None,
         Some(est) => {
             let Some(est_obj) = est.as_object() else {
-                return err("`estimated_calls` must be an object with optional positive integer `min`/`max`".into());
+                return err("plan.estimated_calls", "must be an object with optional positive integer `min`/`max`".into());
             };
-            let num = |key: &str| -> Result<Option<u64>, String> {
-                match est_obj.get(key) {
+            let num = |k: &str| -> Result<Option<u64>, String> {
+                match est_obj.get(k) {
                     None | Some(Value::Null) => Ok(None),
                     Some(n) => match n.as_u64() {
                         Some(n) if n >= 1 => Ok(Some(n)),
-                        _ => Err(format!("`estimated_calls.{key}` must be a positive integer")),
+                        _ => Err(format!("`{}` must be a positive integer", key(&format!("plan.estimated_calls.{k}")))),
                     },
                 }
             };
             let min = num("min")?;
             let max = num("max")?;
             if min.is_none() && max.is_none() {
-                return err("`estimated_calls` needs at least one of `min` or `max`".into());
+                return err("plan.estimated_calls", "needs at least one of `min` or `max`".into());
             }
             if matches!((min, max), (Some(min), Some(max)) if min > max) {
-                return err("`estimated_calls.min` must not exceed `max`".into());
+                return err("plan.estimated_calls.min", "must not exceed `max`".into());
             }
             Some(EstimatedCalls { min, max })
         }
     };
-    Ok(Some(DispatchPlan {
-        v: PLAN_VERSION,
-        steps: parsed,
-        estimated_calls,
-    }))
+    Ok(DispatchPlan { v: PLAN_VERSION, goals, steps, estimated_calls })
+}
+
+fn capitalize(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
 }
 
 /// Read `plan.json`; `None` when absent, oversized, or from another shape.
 pub fn load_plan(dir: &Path) -> Option<DispatchPlan> {
-    const CAP: u64 = 16 * 1024;
-    let bytes = read_head_bounded(&dir.join(PLAN_FILE), CAP)?;
+    // Allow for worst-case JSON escapes (six bytes per input character)
+    // as well as the structural overhead of a maximum-sized valid plan.
+    const CAP: usize = 32 * 1024;
+    let bytes = read_head_bounded(&dir.join(PLAN_FILE), CAP as u64 + 1)?;
+    if bytes.len() > CAP {
+        return None;
+    }
     let plan: DispatchPlan = serde_json::from_slice(&bytes).ok()?;
-    (plan.v == PLAN_VERSION && !plan.steps.is_empty()).then_some(plan)
+    (plan.v == PLAN_VERSION
+        && (1..=GOALS_MAX).contains(&plan.goals.len())
+        && (1..=PLAN_MAX_STEPS).contains(&plan.steps.len())
+        && plan.steps.iter().all(|s| (1..=plan.goals.len()).contains(&s.goal)))
+        .then_some(plan)
 }
 
 /// Read at most `cap` bytes of a file; `None` when it cannot be read.
@@ -175,129 +265,93 @@ pub fn estimated_calls_label(est: Option<EstimatedCalls>) -> String {
     }
 }
 
-/// The `## Plan` section of a brief body: the steps verbatim (escaped), the
-/// estimate labelled as an estimate, and the worker's duty to follow it or
-/// say why it deviated. Empty string when there is no plan, so briefs
-/// without one stay byte-identical.
-///
-/// `task_has_steps`: the task lists its own numbered steps. Those win as the
-/// progress basis (see [`progress_basis`]), so the section must not ask for
-/// progress against the plan as well.
-pub fn render_plan_section(plan: &DispatchPlan, task_has_steps: bool) -> String {
+/// The `## Goals` and `## Steps` sections of a brief body: each goal with
+/// its acceptance, then the one step list (each step naming its goal) and
+/// the estimate labelled as an estimate. Empty string when the plan has
+/// no steps.
+pub fn render_plan_section(plan: &DispatchPlan) -> String {
     if plan.steps.is_empty() {
         return String::new();
     }
-    let mut out = String::from("\n## Plan\n\n");
-    out.push_str("Follow this plan; it is a short guide, not a quota. Deviate when the evidence \
-demands it and say so in your report. Never skip verification to hit an estimate.\n\n");
+    let mut out = String::from("\n## Goals\n\n");
+    for (i, g) in plan.goals.iter().enumerate() {
+        out.push_str(&format!(
+            "{}. {}\n   Acceptance: {}\n",
+            i + 1,
+            escape_body(&g.goal),
+            escape_body(&g.acceptance)
+        ));
+    }
+    out.push_str("\n## Steps\n\n");
     for (i, step) in plan.steps.iter().enumerate() {
-        out.push_str(&format!("{}. {}\n", i + 1, escape_body(step)));
+        out.push_str(&format!("{}. {} (goal {})\n", i + 1, escape_body(&step.text), step.goal));
     }
     out.push_str(&format!(
-        "\nEstimated model calls: {} — an estimate, not a measurement or a target.\n",
+        "\nEach step must end in a result you can check. Never skip verification to hit an \
+estimate. Estimated model calls: {} — an estimate, not a measurement or a target.\n",
         estimated_calls_label(plan.estimated_calls)
     ));
-    // One progress basis: this sentence must agree with `progress_basis`.
-    if task_has_steps {
-        out.push_str(
-            "Progress markers count the task's own numbered steps, not this plan; the plan only \
-guides how you carry them out.\n",
-        );
-    } else if plan.steps.len() >= 2 {
-        out.push_str(&format!(
-            "Report progress against these {} steps (`[progress k/{}]`).\n",
-            plan.steps.len(),
-            plan.steps.len()
-        ));
-    } else {
-        out.push_str("This plan has a single step, so no progress markers are expected for it.\n");
-    }
-    out.push_str(
-        "If the plan materially changes, say what changed and why in your reply and in your \
-final report.\n",
-    );
     out
 }
 
-/// The one progress basis of a delegated worker. Worker instruction, the
-/// `[progress k/N]` reporter and the agents strip all derive their step list
-/// from here, so they can never disagree.
-///
-/// Priority: the task's own numbered steps, then the dispatch plan's steps
-/// (needs at least two), else the worker declares its own `[plan N]`.
-/// A one-step dispatch plan is deliberately *not* a basis: a 1/1 bar says
-/// nothing, so such a worker is asked for no progress markers at all.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ProgressBasis {
-    TaskSteps(Vec<String>),
-    Plan(Vec<String>),
-    SinglePlan,
-    SelfDeclared,
+pub(crate) const STEPS_DIR: &str = "steps";
+
+/// `num` is the 1-based step number; no user-supplied path components.
+pub(crate) fn step_file(steps_dir: &Path, num: usize) -> std::path::PathBuf {
+    steps_dir.join(format!("{num:02}.md"))
 }
 
-impl ProgressBasis {
-    /// The steps `[progress k/N]` counts; empty when there is no fixed list.
-    pub fn steps(&self) -> &[String] {
-        match self {
-            Self::TaskSteps(s) | Self::Plan(s) => s,
-            Self::SinglePlan | Self::SelfDeclared => &[],
+/// Bit i is set if plan step i+1 was submitted. Only probe the at most 12
+/// exact filenames; never walk the directory or read the Markdown bodies.
+pub(crate) fn submitted_steps(dir: &Path, total: usize) -> u16 {
+    let steps = dir.join(STEPS_DIR);
+    if total == 0 || !std::fs::symlink_metadata(&steps).is_ok_and(|m| m.is_dir()) {
+        return 0;
+    }
+    (1..=total.min(PLAN_MAX_STEPS)).fold(0, |mask, n| {
+        if std::fs::symlink_metadata(step_file(&steps, n)).is_ok_and(|m| m.is_file()) {
+            mask | (1 << (n - 1))
+        } else {
+            mask
         }
-    }
-
-    /// The progress-format instruction appended to the worker's task (and
-    /// reinstated after compaction). Empty for a one-step plan.
-    pub fn instruction(&self) -> String {
-        match self {
-            Self::TaskSteps(s) | Self::Plan(s) => crate::agent::steps::progress_instruction(s.len()),
-            Self::SinglePlan => String::new(),
-            Self::SelfDeclared => crate::agent::steps::plan_instruction(),
-        }
-    }
+    })
 }
 
-/// Resolve the progress basis from a rendered brief and the agent dir that
-/// holds its `plan.json`.
-pub fn progress_basis(brief: &str, dir: Option<&Path>) -> ProgressBasis {
-    let steps = crate::agent::steps::task_steps(brief);
-    if !steps.is_empty() {
-        return ProgressBasis::TaskSteps(steps);
-    }
-    match dir.and_then(load_plan).map(|p| p.steps) {
-        Some(s) if s.len() >= 2 => ProgressBasis::Plan(s),
-        Some(s) if s.len() == 1 => ProgressBasis::SinglePlan,
-        _ => ProgressBasis::SelfDeclared,
-    }
+/// Read the canonical header for the panel/report, not the attachments.
+/// Worst-case UTF-8 for the plan fields and first summary line fits here.
+pub(crate) fn step_preview(dir: &Path, num: usize) -> Option<(String, String)> {
+    let bytes = read_head_bounded(&step_file(&dir.join(STEPS_DIR), num), 16 * 1024)?;
+    let text = String::from_utf8_lossy(&bytes);
+    let (header, summary) = text.split_once("\n\n## Summary\n\n")?;
+    let at = header.lines().last()?.strip_prefix("Completed: ")?;
+    chrono::DateTime::parse_from_rfc3339(at).ok()?;
+    Some((at.into(), summary.lines().next().unwrap_or_default().into()))
 }
 
-/// The plan's steps when they would drive `[progress k/N]` (two or more).
-/// Prefer [`progress_basis`], which also applies the task-steps priority.
-pub fn plan_progress_steps(dir: &Path) -> Option<Vec<String>> {
-    load_plan(dir).map(|p| p.steps).filter(|s| s.len() >= 2)
+/// Shared wording for the report and terminal watchdog finding.
+pub(crate) fn steps_unreported(done: u64, total: u64) -> String {
+    format!("steps_unreported: {done}/{total} planned steps submitted")
 }
+
+/// Added to a worker task with a plan, and restored after compaction.
+pub(crate) const STEP_DONE_INSTRUCTION: &str = "\n\n---\nAfter completing each planned step, immediately call \
+`step_done` with its 1-based step number and a summary of the result. Do not save submissions \
+until the end. Do not add or remove steps; record deviations in that step's summary. \
+Only submit work that is actually complete.";
 
 /// Header of the block [`pinned_context`] produces; compaction strips it
 /// from a prior summary so it is never summarised (or duplicated).
-pub const PINNED_HEADER: &str = "[Pinned dispatch context — reinstated from the brief and plan.json, not from the summary]";
+pub const PINNED_HEADER: &str = "[Pinned dispatch context — reinstated from plan.json, not from the summary]";
 
 /// What must stay in the model's context however history is compacted: the
-/// dispatch plan, the task's progress steps and the progress-format
-/// instruction, rebuilt from the brief file and its `plan.json`. `None` when
-/// the brief cannot be read.
+/// dispatch goals, steps and the delivery instruction, rebuilt from
+/// the brief's `plan.json`. `None` when there is no plan.
 pub fn pinned_context(brief_path: &Path) -> Option<String> {
-    let brief = std::fs::read_to_string(brief_path).ok()?;
-    let dir = brief_path.parent();
-    let basis = progress_basis(&brief, dir);
+    let dir = brief_path.parent()?;
+    let plan = load_plan(dir)?;
     let mut out = format!("{PINNED_HEADER}\n");
-    if let ProgressBasis::TaskSteps(steps) = &basis {
-        out.push_str("\n## Task steps\n\n");
-        for (i, s) in steps.iter().enumerate() {
-            out.push_str(&format!("{}. {}\n", i + 1, escape_body(s)));
-        }
-    }
-    if let Some(plan) = dir.and_then(load_plan) {
-        out.push_str(&render_plan_section(&plan, matches!(basis, ProgressBasis::TaskSteps(_))));
-    }
-    out.push_str(&basis.instruction());
+    out.push_str(&render_plan_section(&plan));
+    out.push_str(STEP_DONE_INSTRUCTION);
     out.push('\n');
     Some(out)
 }
@@ -629,6 +683,11 @@ pub fn brief_write_lock() -> &'static std::sync::Mutex<()> {
 pub fn render_brief(spec: &BriefSpec) -> String {
     let mut out = String::from("# Brief\n\n## Task\n\n");
     out.push_str(escape_body(spec.task.trim_end()).as_str());
+    if let Some(plan) = &spec.plan {
+        // Goals and steps follow the task: the brief's only step list.
+        out.push('\n');
+        out.push_str(render_plan_section(plan).trim_end());
+    }
     out.push_str("\n\n## Role\n\n");
     // WR-02: every interpolated field is escaped, not just the task —
     // a role (agent system prompt) must not be able to inject amendments.
@@ -643,11 +702,6 @@ pub fn render_brief(spec: &BriefSpec) -> String {
     }
     out.push_str("\n## Model\n\n");
     out.push_str(&escape_body(spec.model.as_deref().unwrap_or("(inherit)")));
-    if let Some(plan) = &spec.plan {
-        // Between Model and the amendments marker; empty without a plan,
-        // so every existing brief stays byte-identical.
-        out.push_str(&render_plan_section(plan, !crate::agent::steps::task_steps(&spec.task).is_empty()));
-    }
     out.push_str("\n\n");
     out.push_str(AMENDMENTS_MARKER);
     out.push('\n');
@@ -844,6 +898,7 @@ fn render_bullets(items: &[String]) -> String {
 }
 
 pub fn render_report(
+    dir: &Path,
     meta: &ReportMeta,
     summary: &str,
     files_changed: &[String],
@@ -877,12 +932,42 @@ pub fn render_report(
     }
     fm.push_str("---\n\n");
 
-    let mut out = format!(
-        "{fm}# Report\n\n## Summary\n\n{}\n\n## Files changed\n\n{}\n## Open issues\n\n{}\n## Checklist\n\n",
-        escape_body(summary.trim_end()),
-        render_bullets(files_changed),
-        render_bullets(open_issues),
-    );
+    let mut out = format!("{fm}# Report\n\n");
+    if let Some(plan) = load_plan(dir) {
+        let total = plan.steps.len();
+        let submitted = submitted_steps(dir, total);
+        let done = submitted.count_ones() as u64;
+        out.push_str(&format!("State: {} · Completed {done}/{total}.\n\n", meta.state));
+        if done < total as u64 {
+            out.push_str(&steps_unreported(done, total as u64));
+            out.push_str("\n\n");
+        }
+        for (i, goal) in plan.goals.iter().enumerate() {
+            out.push_str(&format!("## Goal {}: {}\n\nAcceptance: {}\n\n", i + 1,
+                escape_body(&goal.goal), escape_body(&goal.acceptance)));
+            for (j, step) in plan.steps.iter().enumerate().filter(|(_, step)| step.goal == i + 1) {
+                let num = j + 1;
+                let step_text = escape_body(&step.text);
+                if submitted & (1 << j) == 0 {
+                    out.push_str(&format!("- Step {num}: {step_text} — incomplete\n"));
+                } else {
+                    out.push_str(&format!("- Step {num}: {step_text} — [submitted](steps/{num:02}.md)\n"));
+                    if let Some((at, first_line)) = step_preview(dir, num) {
+                        let mut preview = first_line.chars().take(120).collect::<String>();
+                        if preview.len() < first_line.len() {
+                            preview.push('…');
+                        }
+                        out.push_str(&format!("  - Completed: {at} · {}\n", escape_body(&preview)));
+                    }
+                }
+            }
+            out.push('\n');
+        }
+    }
+    out.push_str(&format!(
+        "## Files changed\n\n{}\n## Open issues\n\n{}\n## Checklist\n\n",
+        render_bullets(files_changed), render_bullets(open_issues),
+    ));
     for it in items {
         let mark = if it.done { "x" } else { " " };
         if it.note.is_empty() {
@@ -891,6 +976,7 @@ pub fn render_report(
             out.push_str(&format!("- [{mark}] {} — {}\n", it.label, it.note));
         }
     }
+    out.push_str(&format!("\n## Summary\n\n{}\n", escape_body(summary.trim_end())));
     out
 }
 
@@ -1084,6 +1170,7 @@ mod tests {
     #[test]
     fn report_checklist() {
         let r = render_report(
+            tempfile::tempdir().unwrap().path(),
             &report_meta(),
             "all good",
             &[],
@@ -1108,7 +1195,7 @@ mod tests {
 
     #[test]
     fn report_front_matter_fields() {
-        let r = render_report(&report_meta(), "summary", &[], &[], &[]);
+        let r = render_report(tempfile::tempdir().unwrap().path(), &report_meta(), "summary", &[], &[], &[]);
         assert_eq!(front_matter_get(&r, "id"), Some("a1".to_string()));
         assert_eq!(front_matter_get(&r, "state"), Some("done".to_string()));
         assert_eq!(
@@ -1126,7 +1213,7 @@ mod tests {
         let mut m = report_meta();
         m.turns = None;
         m.tokens = None;
-        let r = render_report(&m, "summary", &[], &[], &[]);
+        let r = render_report(tempfile::tempdir().unwrap().path(), &m, "summary", &[], &[], &[]);
         assert_eq!(front_matter_get(&r, "turns"), Some("(unknown)".to_string()));
         assert_eq!(front_matter_get(&r, "tokens"), Some("(unknown)".to_string()));
     }
@@ -1136,7 +1223,7 @@ mod tests {
         let mut m = report_meta();
         m.worktree = Some("/tmp/wt".into());
         m.branch = Some("feature/x".into());
-        let r = render_report(&m, "summary", &[], &[], &[]);
+        let r = render_report(tempfile::tempdir().unwrap().path(), &m, "summary", &[], &[], &[]);
         assert_eq!(front_matter_get(&r, "worktree"), Some("/tmp/wt".to_string()));
         assert_eq!(front_matter_get(&r, "branch"), Some("feature/x".to_string()));
     }
@@ -1144,6 +1231,7 @@ mod tests {
     #[test]
     fn report_section_order() {
         let r = render_report(
+            tempfile::tempdir().unwrap().path(),
             &report_meta(),
             "the summary",
             &["src/a.rs".to_string()],
@@ -1158,14 +1246,67 @@ mod tests {
         let f = r.find("## Files changed").unwrap();
         let o = r.find("## Open issues").unwrap();
         let c = r.find("## Checklist").unwrap();
-        assert!(s < f && f < o && o < c, "{r}");
+        assert!(f < o && o < c && c < s, "{r}");
         assert!(r.contains("src/a.rs"));
         assert!(r.contains("issue one"));
     }
 
+    /// A two-goal plan with step 1 (goal 1) and step 3 (goal 2) submitted.
+    fn stepped_archive() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let plan = DispatchPlan {
+            v: PLAN_VERSION,
+            goals: vec![
+                DispatchGoal { goal: "report from steps".into(), acceptance: "all three states".into() },
+                DispatchGoal { goal: "watch steps".into(), acceptance: "rules pass".into() },
+            ],
+            steps: vec![
+                PlanStep { text: "stitch report".into(), goal: 1 },
+                PlanStep { text: "partial report".into(), goal: 1 },
+                PlanStep { text: "step_stalled".into(), goal: 2 },
+            ],
+            estimated_calls: None,
+        };
+        write_plan(dir.path(), &plan).unwrap();
+        std::fs::create_dir(dir.path().join(STEPS_DIR)).unwrap();
+        for (n, line) in [(1, "stitched by goal"), (3, "rule added")] {
+            let body = format!("# Step {n}: x\n\nGoal 1: g\n\nAcceptance: a\n\nCompleted: 2026-12-10T06:00:0{n}.000Z\n\n## Summary\n\n{line}\nsecond line\n");
+            std::fs::write(step_file(&dir.path().join(STEPS_DIR), n), body).unwrap();
+        }
+        dir
+    }
+
+    /// Done, stopped and failed reports all carry the submitted steps by
+    /// goal, mark the rest incomplete, and end with the agent's summary.
+    #[test]
+    fn report_is_stitched_from_steps_in_every_end_state() {
+        let dir = stepped_archive();
+        for state in ["done", "stopped", "failed"] {
+            let mut m = report_meta();
+            m.state = state.into();
+            let r = render_report(dir.path(), &m, "FINAL SUMMARY", &[], &[], &[]);
+            assert_eq!(front_matter_get(&r, "state").as_deref(), Some(state));
+            assert!(r.contains(&format!("State: {state} · Completed 2/3.")), "{r}");
+            assert!(r.contains("steps_unreported: 2/3 planned steps submitted"), "{r}");
+            let (g1, g2) = (r.find("## Goal 1: report from steps").unwrap(), r.find("## Goal 2: watch steps").unwrap());
+            assert!(r.contains("Acceptance: all three states") && r.contains("Acceptance: rules pass"), "{r}");
+            let s1 = r.find("- Step 1: stitch report — [submitted](steps/01.md)").unwrap();
+            let s2 = r.find("- Step 2: partial report — incomplete").unwrap();
+            let s3 = r.find("- Step 3: step_stalled — [submitted](steps/03.md)").unwrap();
+            assert!(g1 < s1 && s1 < s2 && s2 < g2 && g2 < s3, "{r}");
+            assert!(r.contains("Completed: 2026-12-10T06:00:01.000Z · stitched by goal"), "{r}");
+            assert!(!r.contains("second line"), "only the first summary line: {r}");
+            assert!(r.trim_end().ends_with("FINAL SUMMARY") && r.find("## Summary").unwrap() > s3, "{r}");
+        }
+        // Every step in: no steps_unreported line.
+        std::fs::write(step_file(&dir.path().join(STEPS_DIR), 2), "x").unwrap();
+        let r = render_report(dir.path(), &report_meta(), "s", &[], &[], &[]);
+        assert!(r.contains("Completed 3/3.") && !r.contains("steps_unreported"), "{r}");
+    }
+
     #[test]
     fn report_section_order_empty_lists_say_none() {
-        let r = render_report(&report_meta(), "s", &[], &[], &[]);
+        let r = render_report(tempfile::tempdir().unwrap().path(), &report_meta(), "s", &[], &[], &[]);
         let files_idx = r.find("## Files changed").unwrap();
         let issues_idx = r.find("## Open issues").unwrap();
         let files_section = &r[files_idx..issues_idx];
@@ -1363,8 +1504,9 @@ mod tests {
 
     fn plan(steps: &[&str], min: Option<u64>, max: Option<u64>) -> DispatchPlan {
         DispatchPlan {
-            v: 1,
-            steps: steps.iter().map(|s| s.to_string()).collect(),
+            v: PLAN_VERSION,
+            goals: vec![DispatchGoal { goal: "fix the bug".into(), acceptance: "tests pass".into() }],
+            steps: steps.iter().map(|s| PlanStep { text: s.to_string(), goal: 1 }).collect(),
             estimated_calls: if min.is_none() && max.is_none() {
                 None
             } else {
@@ -1373,24 +1515,44 @@ mod tests {
         }
     }
 
-    #[test]
-    fn no_plan_renders_brief_without_plan_section() {
-        let b = render_brief(&spec("t"));
-        assert!(!b.contains("## Plan"), "{b}");
+    fn item(goals: serde_json::Value, steps: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({"task": "t", "goals": goals, "plan": {"steps": steps}})
+    }
+
+    fn goal(n: usize) -> serde_json::Value {
+        serde_json::json!((0..n).map(|i| serde_json::json!({"goal": format!("g{i}"), "acceptance": "ok"})).collect::<Vec<_>>())
+    }
+
+    fn steps(n: usize, goal: usize) -> serde_json::Value {
+        serde_json::json!((0..n).map(|i| serde_json::json!({"text": format!("s{i}"), "goal": goal})).collect::<Vec<_>>())
     }
 
     #[test]
-    fn plan_section_renders_steps_and_labelled_estimate() {
-        let mut s = spec("t");
-        s.plan = Some(plan(&["read the files", "run focused tests"], Some(2), Some(4)));
+    fn no_plan_renders_brief_without_goals_or_steps() {
+        let b = render_brief(&spec("t"));
+        assert!(!b.contains("## Goals") && !b.contains("## Steps"), "{b}");
+    }
+
+    /// Goals and steps follow the task, before `## Role`; the brief has one
+    /// step list and every step names its goal.
+    #[test]
+    fn goals_and_steps_render_after_the_task() {
+        let mut s = spec("Fix the parser.");
+        let mut p = plan(&["read the files", "run focused tests"], Some(2), Some(4));
+        p.goals.push(DispatchGoal { goal: "document it".into(), acceptance: "README updated".into() });
+        p.steps.push(PlanStep { text: "update README".into(), goal: 2 });
+        s.plan = Some(p);
         let b = render_brief(&s);
-        assert!(b.contains("## Plan"), "{b}");
-        assert!(b.contains("1. read the files"), "{b}");
-        assert!(b.contains("2. run focused tests"), "{b}");
+        let (task, goals, steps, role) = (
+            b.find("Fix the parser.").unwrap(), b.find("\n## Goals\n").unwrap(),
+            b.find("\n## Steps\n").unwrap(), b.find("\n## Role\n").unwrap(),
+        );
+        assert!(task < goals && goals < steps && steps < role, "{b}");
+        assert!(b.contains("1. fix the bug\n   Acceptance: tests pass"), "{b}");
+        assert!(b.contains("2. document it\n   Acceptance: README updated"), "{b}");
+        assert!(b.contains("1. read the files (goal 1)") && b.contains("3. update README (goal 2)"), "{b}");
         assert!(b.contains("Estimated model calls: 2–4 — an estimate"), "{b}");
-        // The estimate duty line is present and the plan sits before the marker.
-        let marker = b.find(AMENDMENTS_MARKER).unwrap();
-        assert!(b.find("## Plan").unwrap() < marker);
+        assert!(!b.contains("## Plan"), "{b}");
         assert!(parse_amendments(&b).is_empty());
     }
 
@@ -1412,39 +1574,77 @@ mod tests {
     }
 
     #[test]
-    fn plan_from_value_parses_min_max_and_rejects_bad_shapes() {
-        use serde_json::{json, Value};
-        let mk = |steps: Value, est: Value| {
-            json!({"steps": steps, "estimated_calls": est})
-        };
-        let ok = plan_from_value(Some(&mk(json!(["a", "b"]), json!({"min": 2, "max": 5}))), "").unwrap().unwrap();
-        assert_eq!(ok.steps, ["a", "b"]);
+    fn plan_from_value_parses_goals_steps_and_estimate() {
+        use serde_json::json;
+        let mut v = item(goal(2), json!([{"text": "a", "goal": 1}, {"text": "b", "goal": 2}]));
+        v["plan"]["estimated_calls"] = json!({"min": 2, "max": 5});
+        let ok = plan_from_value(&v, "").unwrap();
+        assert_eq!(ok.goals.len(), 2);
+        assert_eq!(ok.steps, [PlanStep { text: "a".into(), goal: 1 }, PlanStep { text: "b".into(), goal: 2 }]);
         assert_eq!(ok.estimated_calls.map(|e| e.range()), Some(Some((2, 5))));
+        assert_eq!(ok.difficulty(), crate::feedback::Difficulty::Easy);
+        let mut one = item(goal(1), steps(1, 1));
+        one["plan"]["estimated_calls"] = json!({"max": 3});
+        assert_eq!(plan_from_value(&one, "").unwrap().estimated_calls.map(|e| e.range()), Some(Some((3, 3))));
+    }
 
-        // One-sided estimates are fine and fill from the other side.
-        let one = plan_from_value(Some(&mk(json!(["a"]), json!({"max": 3}))), "").unwrap().unwrap();
-        assert_eq!(one.estimated_calls.map(|e| e.range()), Some(Some((3, 3))));
-
-        // Absent/null plan is no plan.
-        assert!(plan_from_value(None, "").unwrap().is_none());
-        assert!(plan_from_value(Some(&Value::Null), "").unwrap().is_none());
-
-        for (bad, why) in [
-            (json!({}), "needs steps"),
-            (json!({"steps": []}), "empty"),
-            (json!({"steps": "a"}), "not array"),
-            (json!({"steps": [1]}), "not strings"),
-            (json!({"steps": [""]}), "empty step"),
-            (mk(json!(["a"]), json!({})), "no min/max"),
-            (mk(json!(["a"]), json!({"min": 0})), "zero"),
-            (mk(json!(["a"]), json!({"min": "3"})), "string"),
-            (mk(json!(["a"]), json!({"min": 9, "max": 2})), "inverted"),
-        ] {
-            assert!(plan_from_value(Some(&bad), "tasks[0]").is_err(), "{why}: {bad}");
+    /// Goals: 1–2 non-empty {goal, acceptance}; 0 or 3 is refused with
+    /// the split hint.
+    #[test]
+    fn goals_zero_or_three_are_refused() {
+        use serde_json::json;
+        for n in [0, 3] {
+            let err = plan_from_value(&item(goal(n), steps(1, 1)), "tasks[0]").unwrap_err();
+            assert!(err.contains("tasks[0].goals") && err.contains("chain") && err.contains("parallel"), "{n}: {err}");
         }
-        // Long plans are capped, not accepted.
-        let many = json!((0..10).map(|i| format!("s{i}")).collect::<Vec<_>>());
-        assert!(plan_from_value(Some(&mk(many, Value::Null)), "").is_err());
+        let missing = json!({"task": "t", "plan": {"steps": steps(1, 1)}});
+        assert!(plan_from_value(&missing, "").unwrap_err().contains("`goals` is required"));
+        for bad in [json!([{"goal": "", "acceptance": "a"}]), json!([{"goal": "g"}]), json!(["g"]),
+            json!([{"goal": "g", "acceptance": "x".repeat(ACCEPTANCE_CHARS + 1)}])] {
+            assert!(plan_from_value(&item(bad.clone(), steps(1, 1)), "").is_err(), "{bad}");
+        }
+    }
+
+    /// Steps: 1–12 {text, goal} with goal in 1..=goals; 13 is refused with
+    /// the split hint, an out-of-range goal names the valid range.
+    #[test]
+    fn steps_thirteen_or_bad_goal_are_refused() {
+        use serde_json::json;
+        assert_eq!(plan_from_value(&item(goal(1), steps(12, 1)), "").unwrap().steps.len(), 12);
+        let err = plan_from_value(&item(goal(1), steps(13, 1)), "chain[1]").unwrap_err();
+        assert!(err.contains("chain[1].plan.steps") && err.contains("at most 12"), "{err}");
+        assert!(err.contains("chain") && err.contains("parallel"), "{err}");
+        let err = plan_from_value(&item(goal(1), steps(2, 2)), "").unwrap_err();
+        assert!(err.contains("plan.steps[0].goal") && err.contains("1..=1"), "{err}");
+        assert!(plan_from_value(&item(goal(2), steps(2, 3)), "").is_err());
+        assert!(plan_from_value(&item(goal(2), steps(2, 0)), "").is_err());
+        for (bad, why) in [
+            (json!({"task": "t", "goals": goal(1)}), "no plan"),
+            (item(goal(1), json!([])), "empty"),
+            (item(goal(1), json!("a")), "not array"),
+            (item(goal(1), json!(["a"])), "plain strings"),
+            (item(goal(1), json!([{"text": " ", "goal": 1}])), "empty step"),
+            (item(goal(1), json!([{"text": "a"}])), "no goal"),
+        ] {
+            assert!(plan_from_value(&bad, "").is_err(), "{why}: {bad}");
+        }
+        let est = |e: serde_json::Value| {
+            let mut v = item(goal(1), steps(1, 1));
+            v["plan"]["estimated_calls"] = e;
+            plan_from_value(&v, "")
+        };
+        for bad in [json!({}), json!({"min": 0}), json!({"min": "3"}), json!({"min": 9, "max": 2})] {
+            assert!(est(bad.clone()).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn difficulty_follows_the_step_count() {
+        use crate::feedback::Difficulty::*;
+        for (n, d) in [(1, Easy), (4, Easy), (5, Medium), (8, Medium), (9, Hard), (12, Hard)] {
+            assert_eq!(plan_from_value(&item(goal(1), steps(n, 1)), "").unwrap().difficulty(), d, "{n} steps");
+        }
+        assert_eq!((Easy.max_steps(), Medium.max_steps(), Hard.max_steps()), (4, 8, 12));
     }
 
     #[test]
@@ -1461,12 +1661,30 @@ mod tests {
             );
         }
         assert_eq!(load_plan(&dir), Some(p));
+        let saved = std::fs::read_to_string(dir.join(PLAN_FILE)).unwrap();
+        assert!(saved.contains("\"goals\"") && saved.contains("\"goal\":1"), "{saved}");
         // Wrong version or empty steps do not load.
-        std::fs::write(dir.join(PLAN_FILE), r#"{"v":99,"steps":["x"]}"#).unwrap();
+        std::fs::write(dir.join(PLAN_FILE), r#"{"v":99,"steps":[{"text":"x","goal":1}]}"#).unwrap();
         assert_eq!(load_plan(&dir), None);
-        std::fs::write(dir.join(PLAN_FILE), r#"{"v":1,"steps":[]}"#).unwrap();
+        std::fs::write(dir.join(PLAN_FILE), r#"{"v":2,"steps":[]}"#).unwrap();
         assert_eq!(load_plan(&dir), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn archived_plan_accepts_max_size_escaped_text_but_rejects_oversized_files() {
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let goals = vec![json!({"goal": "\0".repeat(GOAL_CHARS), "acceptance": "\0".repeat(ACCEPTANCE_CHARS)}); GOALS_MAX];
+        let steps = vec![json!({"text": "\0".repeat(PLAN_STEP_CHARS), "goal": 1}); PLAN_MAX_STEPS];
+        let plan = plan_from_value(&json!({"goals": goals, "plan": {"steps": steps}}), "").unwrap();
+        write_plan(dir.path(), &plan).unwrap();
+        assert_eq!(load_plan(dir.path()), Some(plan));
+        let path = dir.path().join(PLAN_FILE);
+        let mut contents = std::fs::read_to_string(&path).unwrap();
+        contents.push_str(&" ".repeat(32 * 1024));
+        std::fs::write(path, contents).unwrap();
+        assert!(load_plan(dir.path()).is_none());
     }
 
     fn brief_with_plan(dir: &Path, task: &str, steps: &[&str]) -> std::path::PathBuf {
@@ -1479,51 +1697,28 @@ mod tests {
         path
     }
 
+    /// The plan's steps are the only basis: numbered items in the task text
+    /// are not steps.
     #[test]
-    fn three_task_steps_and_two_plan_steps_have_one_basis() {
+    fn plan_steps_are_the_only_progress_basis() {
         let dir = crate::ScratchPath::dir("nanopi-basis-");
         let path = brief_with_plan(&dir, "Do it:\n1. one\n2. two\n3. three", &["plan a", "plan b"]);
-        let brief = std::fs::read_to_string(&path).unwrap();
-        let basis = progress_basis(&brief, Some(&dir));
-        assert_eq!(basis, ProgressBasis::TaskSteps(vec!["one".into(), "two".into(), "three".into()]));
-        // Worker instruction counts 3, the brief's plan section does not ask for 2.
-        assert!(basis.instruction().contains("[progress k/3]"));
-        assert!(brief.contains("Progress markers count the task's own numbered steps"));
-        assert!(!brief.contains("[progress k/2]"));
-        // The pinned block (post-compaction) says the same.
+        // The pinned block (post-compaction) reinstates goals, steps and format.
         let pin = pinned_context(&path).unwrap();
-        assert!(pin.contains("plan a") && pin.contains("[progress k/3]") && !pin.contains("[progress k/2]"));
-        assert!(pin.contains("## Task steps") && pin.contains("3. three"));
+        assert!(pin.contains("## Goals") && pin.contains("Acceptance: tests pass"), "{pin}");
+        assert!(pin.contains("## Steps") && pin.contains("2. plan b (goal 1)"), "{pin}");
+        assert!(pin.contains(STEP_DONE_INSTRUCTION) && !pin.contains("3. three"), "{pin}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn plan_steps_are_the_basis_when_the_task_lists_none() {
-        let dir = crate::ScratchPath::dir("nanopi-basis-");
-        let path = brief_with_plan(&dir, "Just do it", &["plan a", "plan b"]);
-        let brief = std::fs::read_to_string(&path).unwrap();
-        let basis = progress_basis(&brief, Some(&dir));
-        assert_eq!(basis.steps().len(), 2);
-        assert!(basis.instruction().contains("[progress k/2]"));
-        assert!(brief.contains("[progress k/2]"));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn single_step_plan_asks_for_no_progress_anywhere() {
+    fn a_one_step_plan_still_counts_and_no_plan_has_no_basis() {
         let dir = crate::ScratchPath::dir("nanopi-basis-");
         let path = brief_with_plan(&dir, "Just do it", &["only step"]);
-        let brief = std::fs::read_to_string(&path).unwrap();
-        let basis = progress_basis(&brief, Some(&dir));
-        assert_eq!(basis, ProgressBasis::SinglePlan);
-        assert!(basis.steps().is_empty());
-        assert_eq!(basis.instruction(), "");
-        assert!(!brief.contains("[progress"), "brief must not ask for progress: {brief}");
-        assert!(brief.contains("single step"));
-        let pin = pinned_context(&path).unwrap();
-        assert!(pin.contains("only step") && !pin.contains("[progress") && !pin.contains("[plan N]"));
-        // Without a plan at all the worker declares its own.
-        assert_eq!(progress_basis("no steps", None), ProgressBasis::SelfDeclared);
+        assert!(pinned_context(&path).unwrap().contains("1. only step (goal 1)"));
+        let empty = crate::ScratchPath::dir("nanopi-basis-");
+        assert!(pinned_context(&empty.join("brief.md")).is_none());
         let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&empty);
     }
 }

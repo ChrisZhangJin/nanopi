@@ -61,11 +61,11 @@
 | `id, parent, turn, batch` | span 键 `(proc,id)`；`parent` 引用同进程 span；`turn` 与 `batch` 是进程内编号，批次由 `execute_tool_calls` 划定。 |
 | `req, try` | provider 请求键 `(proc,req)`，物理尝试键 `(proc,req,try)`，`try` 从 0 开始；`retry_wait` 用失败 `try` 标记，后继为 `try+1`。 |
 | `call, job, corr` | `call` 为该工具调用在本 dispatch transcript 中 `tool_call` 条目的 1 起序号（子进程续跑时从已有条目数继续；不存上游 call id，标签见 §5.3）；`job` 为会话内随机 128-bit ID，`corr` 为本地生成的跨生命周期随机关联键，连接启动调用、后台 lane 和等待调用，不授权访问。 |
-| `ph, tool, outcome, status, cause, exit_code` | `ph` 见下表；`tool` 为固定枚举 `bash/read/write/edit/find/grep/ls/agent/job_start/job_output/job_wait/job_cancel/job_list/mcp/external`；`outcome` 为 `ok/error/cancelled/timeout/interrupted`；HTTP `status`、`provider::Diagnostic` 封闭 `cause`，以及 job 数值退出码；没有文本回退。 |
+| `ph, tool, outcome, status, cause, exit_code` | `ph` 见下表；`tool` 为固定枚举 `bash/read/write/edit/find/grep/ls/agent/job_start/job_output/job_wait/job_cancel/job_list/step_done/mcp/external`；`outcome` 为 `ok/error/cancelled/timeout/interrupted`；HTTP `status`、`provider::Diagnostic` 封闭 `cause`，以及 job 数值退出码；没有文本回退。 |
 | `bytes, out_bytes, ttfb_ms, quiet_ms, wait_ms, from_mono, dropped` | 累计响应/工具字节，body 首字节偏移，距最近一次对应字节进展（从未有字节则从阶段开始算），计划等待长度；`from_mono` 用于后置完整 span；`dropped` 是 writer 本轮累计失败入队/写入数。未知不写，不等于零。 |
 | `anchor_mono` | 同机器共享单调钟的可选采样，用于时间轴投影；不参与单进程时长计算。 |
 
-`k` 的封闭值为 `run_start/run_end/proc_start/boot/proc_exit/begin/end/progress/recovered/cap_reached`。边界记录提供其作用域的 ID；`begin` 带 `id,ph` 和适用的关联字段，`end` 按 `id` 配对，带终态和可选计数；`end+from_mono+ph` 是自足的完整 span。`recovered` 带 `req,try`，发生在 adapter 确认完整响应成功时，不是收到 HTTP 2xx；即使它丢失，请求/进程终止边界也清除 live 标记。旧 `Recovered` 只作为兼容历史标记，不跨请求复用。跨进程续跑失败不能伪造 `req`，仅由 supervisor 的 `(dispatch,attempt,cont)` 冷却阶段表示。
+`k` 的封闭值为 `run_start/run_end/proc_start/boot/proc_exit/begin/end/progress/recovered/step/cap_reached`。边界记录提供其作用域的 ID；`begin` 带 `id,ph` 和适用的关联字段，`end` 按 `id` 配对，带终态和可选计数；`end+from_mono+ph` 是自足的完整 span。`recovered` 带 `req,try`，发生在 adapter 确认完整响应成功时，不是收到 HTTP 2xx；即使它丢失，请求/进程终止边界也清除 live 标记。旧 `Recovered` 只作为兼容历史标记，不跨请求复用。`step` 只携带 1 起的步骤序号与公共事件元数据，不记录摘要、文件或检查内容。跨进程续跑失败不能伪造 `req`，仅由 supervisor 的 `(dispatch,attempt,cont)` 冷却阶段表示。
 
 | `ph` | 起止与归因 |
 |---|---|
@@ -81,13 +81,13 @@
 
 总耗时是 supervisor `run_start→run_end` 的单调差值（排队至任务终态发布，不含日后归档打开）。同进程 span 用 `mono`；Linux 优先在 supervisor 与子进程同时记录同一系统单调基准 `anchor_mono`（仅同主机、同 boot 的继承执行），向父轴投影；移植回退用 `boot.at−proc_start.at` 作近似偏移，先与启动/退出边界及 `at`/`mono` 漂移校验。墙钟只用于排序、展示和近似定位，不直接相减分配时长。异常或冲突窗口标 `clock_jump` / 未对齐、计未知，不能夹取成伪精确段；系统休眠是否进入累计取决于所选单调钟语义，不用墙钟跳变补造休眠时长。重启绝不拼接不同时钟域；每个 `dispatch` 单独对账，若显示合计则只加各次运行。没有可信结尾则只有已观测下界。
 
-`timeline.live`（每个 writer 单独作用域，替换而非追加）沿用 `TimelineLine` 身份和阶段字段：`progress` 快照含当前活跃 span（最多 32 个，保留请求/暂停和最长的工具）、当前字节统计和各自 `quiet_ms`；独立心跳内存槽每 15 s 更新 `proc,mono,seq`，即使进展未变。快照变更合并至多 1 Hz，writer 原子发布；丢失快照或 I/O 暂停都不是进程死亡证据。进展来自确知边界、收到 body 字节、完成工具、bash 输出增长；SSE ping/注释只算字节活跃、不是内容进展。暂停期间不延长业务进展静默。时间线 `progress` 仅有变化且每 span 最多 30 s 一条，不按块写。supervisor 的活句柄给出 `alive/dead/unknown`，不得用孤立旧 PID 判活。
+`timeline.live`（每个 writer 单独作用域，替换而非追加）沿用 `TimelineLine` 身份和阶段字段：`progress` 快照含当前活跃 span（最多 32 个，保留请求/暂停和最长的工具）、当前字节统计和各自 `quiet_ms`；独立心跳内存槽每 15 s 更新 `proc,mono,seq`，即使进展未变。快照变更合并至多 1 Hz，writer 原子发布；丢失快照或 I/O 暂停都不是进程死亡证据。进展来自确知边界、收到 body 字节、完成工具、bash 输出增长和 `step` 提交；SSE ping/注释只算字节活跃、不是内容进展。暂停期间不延长业务进展静默。时间线 `progress` 仅有变化且每 span 最多 30 s 一条，不按块写。supervisor 的活句柄给出 `alive/dead/unknown`，不得用孤立旧 PID 判活。
 
 以下是**同一 reducer 的派生投影**，不是第二套遥测：
 
 - `LiveView`：当前 `dispatch,proc,attempt,cont`、`AgentState`、活跃 span、`elapsed_ms,quiet_ms,progress_age_ms,heartbeat_age_ms`、`liveness`（上述三值）、`data_quality`（`complete/partial/legacy`）。时龄基于同一单调轴或收到快照的本地时刻；失去可信采样时为未知。仅内存。
 - `TimelineSummary`：`v, dispatch, elapsed_ms, coverage_ms`（可信截止；终态已知时可等于总长）、`data_quality, wall_ms`（按 `ph`，另有 `unknown`）、`unknown_ms, counts, top`（最多 10 个带身份、阶段、起止和实际时长的 span）。未知原因固定 `between_procs/crash_gap/dropped/clock_jump/no_data`；支持已知分母时算 `unknown_pct`。缓存结构另带 journal 的文件身份、长度及最后处理位置，仅本地用于验证，不上传。
-- `Finding`：`rule` 为稳定枚举 `stream_silence/headers_slow/tool_overrun/tool_silent/same_failing_call/edit_failures/retry_storm/heartbeat_lost_alive/process_dead/no_progress/unknown_high`（语义见 §3.2），`severity=info/warn`，匹配的 `dispatch/proc/req/id/job/tool` 按需，`observed, threshold` 与 `unit=ms/count/pct`；仅内存，不记渲染消息。参数诊断只向 reducer 提供同一指纹的失败计数；`fingerprint` 是**仅进程内**分组键，由内存中的每进程随机 `run_key` 计算（§3.2）；本地工具用时基线是反馈库 `ratings.db`（schema v5）的 `tool_durations` 表，每个 `(repo, tool, class)` 一行汇总（`calls, total_ms, avg_ms, max_ms, last_ms, updated_at`），明文的 `repo` 是仓库根目录名、`class` 是命令类别或工具名（§3.2），不含完整命令、参数或路径。
+- `Finding`：`rule` 为稳定枚举 `stream_silence/headers_slow/tool_overrun/tool_silent/same_failing_call/edit_failures/retry_storm/heartbeat_lost_alive/process_dead/no_progress/step_stalled/steps_unreported/unknown_high`（语义见 §3.2），`severity=info/warn`，匹配的 `dispatch/proc/req/id/job/tool` 按需，`observed, threshold` 与 `unit=ms/count/pct`；仅内存，不记渲染消息。参数诊断只向 reducer 提供同一指纹的失败计数；`fingerprint` 是**仅进程内**分组键，由内存中的每进程随机 `run_key` 计算（§3.2）；本地工具用时基线是反馈库 `ratings.db`（schema v5）的 `tool_durations` 表，每个 `(repo, tool, class)` 一行汇总（`calls, total_ms, avg_ms, max_ms, last_ms, updated_at`），明文的 `repo` 是仓库根目录名、`class` 是命令类别或工具名（§3.2），不含完整命令、参数或路径。
 - `JobView` 从同一身份和阶段派生：`job,corr,state,elapsed_ms,quiet_ms,out_bytes,outcome,exit_code`。任务操作的输入输出另有私有工具协议：`command,timeout_secs,max_wait_ms,cursor,max_bytes,next_cursor,output,truncated,lost_bytes,eof`，不进入遥测、基线或复盘；`state` 为 `running/cancelling/exited/failed/cancelled/timed_out`（超出并发上限直接拒绝，不排队；`failed` 指无法启动或被信号终止）。启动参数校验失败不创建 Job。
 
 ### 1.4 有界写读、故障与旧归档
@@ -197,7 +197,9 @@ strip 在 12:00:20–12:10:00 仍显示 "provider unavailable · rate limited ·
 | `retry_storm` | 当前 `proc` 内 `retry_wait` 计数与累计 `wait_ms`、`status`/`cause`；跨 proc 的 `cont` | 10 min 内 ≥ 5 次，或累计等待 ≥ 5 min，或 `cont ≥ 2` 且仍未成功 | 被 `recovered` 后计数衰减为 0 | warn | `a3: 6 provider retries in 10m (429 ×5, connection reset ×1)` |
 | `heartbeat_lost_alive` | `heartbeat_age_ms`，supervisor 句柄 `alive` | > 180 s | 系统挂起（`clock_jump`）窗口排除；排队中尚未启动 worker 的 agent 不评估；只报一次 | warn | `a3: no heartbeat for 3m05s but the process is alive` |
 | `process_dead` | 句柄 `dead`，`AgentState` 非终态 | 退出持续 ≥ 30 s | `report.md` front matter 的 `state` 已是终态则不报；自动续跑等待中（`continuing`/`retry_wait`，或新进程尚未启动——30 s 宽限覆盖）不报 | warn | `a3: worker process exited without a final state` |
-| `no_progress` | `progress_age_ms` 且心跳正常 | 15 min（不在 pause/retry_wait/job_wait 内） | 进展定义见 §1.3；长工具已有 `tool_overrun`/`tool_silent` 时合并为一条 | info→warn（30 min） | `a3: no progress for 15m (heartbeats normal, phase: local)` |
+| `no_progress` | `progress_age_ms` 且心跳正常 | 15 min（不在 pause/retry_wait/job_wait 内） | 进展定义见 §1.3，`step_done` 的 `step` 事件也算进展；长工具已有 `tool_overrun`/`tool_silent` 时合并为一条 | info→warn（30 min） | `a3: no progress for 15m (heartbeats normal, phase: local)` |
+| `step_stalled` | `step` 事件（不同步骤数 `steps_done`、距上次提交 `step_age_ms`）、`elapsed_ms`、距上次工具输出/模型内容 `output_age_ms` | 距上次步骤（或开始）> max(预期单步×3, 20 min)；预期单步 = 已用时 ÷ 已完成步数，第一步前 15 min | 仅有有效 `plan.json`、进程存活、未暂停或等待重试且未全部提交；按 agent 去重 | info；同时 10 min 无工具输出也无模型内容为 warn | `a3: no plan step submitted for 46m (0/6 done, limit 45m)` |
+| `steps_unreported` | agent 终态时已归档的 `steps/NN.md` 数量与计划步骤数 | 已提交 < 计划 | 只评估一次终态读取；最终 `report.md` 同步写 `steps_unreported: k/N planned steps submitted` | info | `a3: steps_unreported: 2/6 planned steps submitted` |
 | `unknown_high` | `TimelineSummary.unknown_pct` | > 10% 且 `unknown_ms ≥ 60 s` | 只对终态或 `coverage_ms ≥ 10 min` | info | `a3: 14% of elapsed time is unaccounted (dropped records)` |
 
 消息只由 `rule` + 数字 + 固定枚举模板渲染，任何地方都不说「卡住/死锁」。
@@ -216,6 +218,8 @@ strip 在 12:00:20–12:10:00 仍显示 "provider unavailable · rate limited ·
 - 指纹从不写入 `timeline.jsonl`、`Finding` 或通知；reducer 内只保留最近 8 个指纹及计数；
 - 碰撞：128 位截断下概率可忽略；即使碰撞，后果只是多报一条 warn，不会有破坏性动作。
 - 这与 `loop_.rs` 的 `STUCK_LIMIT` 互补：后者在进程内以原始参数比较并**终止 turn**，保留不变；watchdog 只负责让父侧看到。
+
+派发契约：每个任务附 `goals`（1–2 项，含验收标准）及 `plan.steps`（1–12 项，每步指向一个目标）。worker 完成一步立即调用 `step_done({step, summary, files?, checks?})`；步骤文件原子写入 `steps/NN.md`，同一步重新提交覆盖原文件。完成、停止和失败统一从步骤归档拼接 `report.md`，按目标列验收、步骤链接和未完成项，最后附总结；终态计数以步骤文件为准，不因时间线丢弃事件而少计。Brief 页按目标展示 `k/n`，有界读取步骤文件头，显示完成时间及摘要首行；运行中的首个未完成步骤高亮。
 
 ### 3.3 与旧 `agent_watch` 的关系（现 `src/watchdog/`）
 

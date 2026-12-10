@@ -763,7 +763,9 @@ opens a picker over every agent of the run, finished ones included
 panel** on the right: the screen splits, the conversation and your prompt stay
 on the left. It opens on that agent's **dispatch brief** — the task as it was
 written in the archived `brief.md` (never the front matter) and the plan steps,
-if the dispatch had a plan — and <kbd>Tab</kbd> moves on to that agent's
+if the dispatch had a plan, grouped under their goals with `k/n` per goal,
+submitted steps ticked with their time and the first line of their summary, and
+the current step highlighted — and <kbd>Tab</kbd> moves on to that agent's
 per-request response page (its own request timings and retries, not any global
 average), then its replies, every tool call, the head of each tool result, and
 the post-run timeline. On the per-request page the HTTP status and the stream
@@ -783,12 +785,28 @@ same panel directly;
 into active (running or queued) and finished. Known codenames include a short
 Chinese biography. See [docs/agents.md](docs/agents.md).
 
+**Workers deliver step by step.** Every dispatch carries `goals` (each with
+its acceptance) and a plan of 1–12 steps, each tied to a goal. A worker calls
+`step_done({step, summary, files?, checks?})` right after finishing a step;
+nanopi writes `steps/NN.md` in the agent's archive and a `step` event to its
+timeline. When the worker ends — done, stopped or failed — nanopi builds
+`report.md` from those files: one section per goal with its acceptance and its
+steps (submitted ones linked, the rest marked incomplete), the state and
+`Completed k/N`, then the agent's own summary. Fewer submitted steps than
+planned is noted as `steps_unreported`.
+
 **A deterministic watchdog watches all running agents.** While any agent is
 live, nanopi reads only local state (each worker's timeline journal,
 transcript tail and provider events) and applies fixed rules — stream
 silence, slow response headers, tool overruns against a local duration
 baseline, repeated failing calls, retry storms, lost heartbeats, a dead
-process, no progress. Thresholds live in `[watchdog]` in `config.toml`.
+process, no progress, and no plan step submitted for much longer than the
+agent's own pace (`step_stalled`). The rule fires after more than three times
+that pace (elapsed time ÷ submitted steps, or 15 minutes before the first
+one), with a 20-minute floor. It is informational unless tool output and
+model content have both been quiet for at least 10 minutes. A step submission
+also resets `no_progress`. General watchdog thresholds live in `[watchdog]`
+in `config.toml`.
 A finding is printed between turns (`⊙ a3: …`, warnings in yellow) and sent
 to the orchestrator once; it repeats only when the value doubles or after
 10 minutes, and a `cleared` line follows when the condition goes away. No

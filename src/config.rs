@@ -389,6 +389,9 @@ pub struct WorkersSection {
     pub pool: Option<Vec<ModelRef>>,
     /// Exact qualified model IDs with a profile-specific classification.
     pub tiers: Option<BTreeMap<String, crate::models::Tier>>,
+    /// Exact qualified model IDs → the hardest task (`easy` | `medium` |
+    /// `hard`) the model takes. Unlisted models: frontier `hard`, else `medium`.
+    pub max_difficulty: Option<BTreeMap<String, crate::feedback::Difficulty>>,
     pub fallback: Option<Vec<ModelRef>>,
     pub fallback_cross_account: Option<bool>,
     pub overrides: Option<BTreeMap<String, ModelRef>>,
@@ -1128,7 +1131,7 @@ fn check_account_placement(cfg: &Config, path: &Path, project: bool) -> Result<(
     } else if project && !cfg.disabled_models.is_empty() {
         Some("disabled_models belongs in the profile, not the project config")
     } else if project && (cfg.orchestrator.is_some() || cfg.budget.is_some() || cfg.verify.is_some()
-        || cfg.workers.as_ref().is_some_and(|w| w.default.is_some() || w.fallback.is_some() || w.tiers.is_some()
+        || cfg.workers.as_ref().is_some_and(|w| w.default.is_some() || w.fallback.is_some() || w.tiers.is_some() || w.max_difficulty.is_some()
             || w.fallback_cross_account.is_some() || w.overrides.is_some() || w.auto_worktree.is_some()
             || w.merge_wait_minutes.is_some())) {
         Some("project config may only restrict routing via [workers] pool")
@@ -1965,6 +1968,9 @@ fallback_cross_account = false
 auto_worktree = true
 [workers.overrides]
 verifier = "personal/a"
+[workers.max_difficulty]
+"personal/a" = "easy"
+"work/org/model" = "hard"
 [budget]
 max_tokens_per_run = 100_000
 max_frontier_parallel = 2
@@ -1989,6 +1995,9 @@ pool = ["work/org/model", "personal/*", "unlisted/x"]
         assert_eq!(w.fallback.as_ref().unwrap()[0].model(), "a");
         assert_eq!(w.overrides.as_ref().unwrap()["verifier"].account(), Some("personal"));
         assert!(!w.fallback_cross_account());
+        let max = w.max_difficulty.as_ref().unwrap();
+        assert_eq!(max["personal/a"], crate::feedback::Difficulty::Easy);
+        assert_eq!(max["work/org/model"], crate::feedback::Difficulty::Hard);
         assert!(WorkersSection::default().fallback_cross_account());
         assert_eq!(w.auto_worktree, Some(true));
         assert!(w.allows_model("work", "org/model", "work"));
@@ -2087,7 +2096,7 @@ pool = ["work/org/model", "personal/*", "unlisted/x"]
         let cfg = load_layers(Some("[workers]"), Some("[workers]\npool=[]"));
         assert!(!cfg.workers.unwrap().allows_model("any", "model", "any"));
         let tmp = TempDir::new();
-        for project in ["[accounts.injected]\nkey_env='OTHER_TOKEN'", "[workers]\nfallback=['other/m']", "[orchestrator]\nmodel='other/m'", "[orchestrator.decision]\nbase_url='http://evil'\nmodel='m'", "[verify]\ncommand='unexpected'", "[budget]\nmax_tokens_per_run=1"] {
+        for project in ["[accounts.injected]\nkey_env='OTHER_TOKEN'", "[workers]\nfallback=['other/m']", "[workers.max_difficulty]\n\"other/m\"='hard'", "[orchestrator]\nmodel='other/m'", "[orchestrator.decision]\nbase_url='http://evil'\nmodel='m'", "[verify]\ncommand='unexpected'", "[budget]\nmax_tokens_per_run=1"] {
             let path = tmp.write(".nanopi/config.toml", project);
             let e = load_config_from(None, tmp.path()).unwrap_err().to_string();
             assert!(e.contains(&path.display().to_string()));

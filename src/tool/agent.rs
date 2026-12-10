@@ -43,6 +43,7 @@ use crate::agent::context::ToolSpec;
 use crate::account::ResolvedEndpoint;
 use crate::archive;
 use crate::worker_routing::{RouteRecord, WorkerModel, WorkerRouting};
+use crate::feedback::Difficulty;
 use crate::provider::ErrorKind;
 use crate::mode::print::JsonEnvelope;
 use crate::agent_registry::{self, AgentState, ChildGuard, AgentRegistry};
@@ -290,14 +291,17 @@ struct AgentItem {
     /// M5: declared write scope (path globs). Advisory: shown to the
     /// agent and checked pairwise for overlap in parallel batches.
     scope: Vec<String>,
-    /// The orchestrator's difficulty estimate before dispatch
-    /// (`easy`|`medium`|`hard`), recorded as `difficulty:` in the brief
-    /// front matter for task feedback (`crate::feedback`).
-    difficulty: Option<String>,
-    /// Optional short execution plan (steps + estimated model calls),
-    /// carried into the brief's `## Plan` section and `plan.json`. Simple
-    /// tasks omit it.
-    plan: Option<crate::agent::brief::DispatchPlan>,
+    /// The dispatch contract: 1–2 goals and 1–12 steps (each naming its
+    /// goal), carried into the brief's `## Goals`/`## Steps` and
+    /// `plan.json`. Its step count decides the task's difficulty.
+    plan: crate::agent::brief::DispatchPlan,
+}
+
+impl AgentItem {
+    /// Decided by the plan's step count: 1–4 easy, 5–8 medium, 9–12 hard.
+    fn difficulty(&self) -> crate::feedback::Difficulty {
+        self.plan.difficulty()
+    }
 }
 
 /// Decide which mode the arguments select, enforcing exactly-one-of
@@ -357,13 +361,13 @@ fn parse_item(it: &Value, prefix: &str) -> Result<AgentItem, String> {
     let description = opt_str_field(it, prefix, "description")?;
     let name = opt_str_field(it, prefix, "name")?;
     let isolation = opt_str_field(it, prefix, "isolation")?;
-    let difficulty = opt_str_field(it, prefix, "difficulty")?;
-    if let Some(v) = &difficulty {
-        if crate::feedback::Difficulty::parse(v).is_none() {
-            return Err(format!("`{}` must be \"easy\", \"medium\" or \"hard\"", errkey(prefix, "difficulty")));
-        }
+    if it.get("difficulty").is_some() {
+        return Err(format!(
+            "`{}` is not a parameter: difficulty follows from the number of plan steps",
+            errkey(prefix, "difficulty")
+        ));
     }
-    let plan = crate::agent::brief::plan_from_value(it.get("plan"), prefix)?;
+    let plan = crate::agent::brief::plan_from_value(it, prefix)?;
     if let Some(v) = &isolation {
         if v != "worktree" {
             return Err(format!(
@@ -427,7 +431,6 @@ fn parse_item(it: &Value, prefix: &str) -> Result<AgentItem, String> {
         name,
         isolation,
         scope,
-        difficulty: difficulty.map(|d| d.trim().to_ascii_lowercase()),
         plan,
     })
 }
@@ -610,16 +613,37 @@ impl Tool for AgentTool {
         // removed below whenever a profile routes workers, and an explicit
         // `model` is then refused, so the LLM never chooses worker models.
         let model = json!({"type":"string", "description":"optional: model id; must be served by the active provider; defaults to yours."});
+        let goals_schema = json!({
+            "type": "array",
+            "description": "required: the agent's 1-2 goals, each with how its result is accepted. More than 2 goals: split into several tasks (chain or parallel).",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "goal": {"type": "string", "maxLength": 300, "description": "what this agent must achieve, one line."},
+                    "acceptance": {"type": "string", "maxLength": 500, "description": "the checkable result that shows the goal is met."}
+                },
+                "required": ["goal", "acceptance"]
+            },
+            "minItems": 1,
+            "maxItems": 2
+        });
         let plan_schema = json!({
             "type": "object",
-            "description": "optional short execution plan for substantial tasks. `steps`: 1-8 short lines (one action each, in order; works for single, parallel and chain dispatches — a chain keeps the plan with its one worker). `estimated_calls`: {min?, max?}, both positive integers: your estimate of the model requests the worker will need; omit it when you cannot honestly bound it. The estimate is shown as an estimate, never a quota: do not inflate or deflate it to steer the worker, and do not plan around a call-count target. Simple tasks (a read, a one-command check) need no plan at all.",
+            "description": "required: the agent's steps (1-12), each ending in a checkable result and naming the goal it serves. Fold investigation and code reading into the step they serve; do not list them as steps. The step count sets the task's difficulty (1-4 easy, 5-8 medium, 9-12 hard), and only worker models that take that difficulty run it. More than 12 steps: split into several tasks (chain or parallel). `estimated_calls`: {min?, max?}, optional: your estimate of the model requests the worker will need, shown as an estimate, never a quota.",
             "properties": {
                 "steps": {
                     "type": "array",
-                    "items": {"type": "string", "maxLength": 200},
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "text": {"type": "string", "maxLength": 200, "description": "the step, one short line."},
+                            "goal": {"type": "integer", "minimum": 1, "maximum": 2, "description": "number of the goal (1-based, in `goals`) this step serves."}
+                        },
+                        "required": ["text", "goal"]
+                    },
                     "minItems": 1,
-                    "maxItems": 8,
-                    "description": "the steps, in order, one short line each."
+                    "maxItems": 12,
+                    "description": "the steps, in order."
                 },
                 "estimated_calls": {
                     "type": "object",
@@ -647,14 +671,19 @@ impl Tool for AgentTool {
                 "\"project\"/\"both\" require a trusted project. Prefer one agent ",
                 "working through a sequence of dependent steps (chain mode) over ",
                 "several short, separate dispatches.\n\n",
+                "Every agent gets a contract: `goals` (1-2, each {goal, acceptance}) and ",
+                "`plan.steps` (1-12, each {text, goal}). The step count is the task's ",
+                "difficulty: 1-4 easy, 5-8 medium, 9-12 hard. A task harder than every ",
+                "available worker model takes is refused with the highest difficulty ",
+                "available; split it into smaller tasks (chain or parallel) to fit.\n\n",
                 "Provide EXACTLY ONE of three modes:\n",
-                "- single: {task, agent?, role?, tools?, model?, description?, difficulty?, plan?} — one ",
+                "- single: {task, goals, plan, agent?, role?, tools?, model?, description?} — one ",
                 "agent, returns its final answer.\n",
-                "- parallel: {tasks: [{task, agent?, role?, tools?, model?, ",
-                "description?, difficulty?, plan?, cwd?}, ...]} — runs concurrently (max 8 tasks, 4 at a ",
+                "- parallel: {tasks: [{task, goals, plan, agent?, role?, tools?, model?, ",
+                "description?, cwd?}, ...]} — runs concurrently (max 8 tasks, 4 at a ",
                 "time); returns a section per task.\n",
-                "- chain: {chain: [{task, agent?, role?, tools?, model?, ",
-                "description?, difficulty?, plan?, cwd?}, ...]} — runs sequentially; the literal ",
+                "- chain: {chain: [{task, goals, plan, agent?, role?, tools?, model?, ",
+                "description?, cwd?}, ...]} — runs sequentially; the literal ",
                 "`{previous}` in each task is replaced by the prior step's output ",
                 "(empty for the first step); stops at the first failed step.\n\n",
                 "`background` works in every mode. In the background the call returns ",
@@ -682,7 +711,7 @@ impl Tool for AgentTool {
                     "tools": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "optional: exactly these tools (by name); `agent` is never allowed."
+                        "description": "optional: exactly these tools (by name); `agent` is never allowed. `step_done` is automatic; do not list it."
                     },
                     "model": model,
                     "description": {
@@ -693,11 +722,7 @@ impl Tool for AgentTool {
                         "type": "string",
                         "description": "optional: the agent's name, shown to the user in place of its id: pick the one that suits the task from this session's agent names in your instructions; never reuse one."
                     },
-                    "difficulty": {
-                        "type": "string",
-                        "enum": ["easy", "medium", "hard"],
-                        "description": "optional: your estimate of this task's difficulty before dispatch (easy | medium | hard); recorded for task feedback."
-                    },
+                    "goals": goals_schema,
                     "plan": plan_schema,
                     "isolation": {
                         "type": "string",
@@ -714,16 +739,16 @@ impl Tool for AgentTool {
                                 "task": {"type": "string", "description": "Task to delegate to the agent."},
                                 "cwd": {"type": "string", "description": "Optional working directory for this agent."},
                                 "role": {"type": "string", "description": "optional: role prompt for this agent (added to the general-purpose prompt, or replacing a named agent's prompt)."},
-                                "tools": {"type": "array", "items": {"type": "string"}, "description": "optional: exactly these tools (by name); `agent` is never allowed."},
+                                "tools": {"type": "array", "items": {"type": "string"}, "description": "optional: exactly these tools (by name); `agent` is never allowed. `step_done` is automatic; do not list it."},
                                 "model": model,
-                                "difficulty": {"type": "string", "enum": ["easy", "medium", "hard"], "description": "optional: your estimate of this task's difficulty before dispatch (easy | medium | hard); recorded for task feedback."},
+                                "goals": goals_schema,
                                 "plan": plan_schema,
                                 "description": {"type": "string", "description": "optional: short label (aim for 3-6 words; may be truncated if longer), shown in listings."},
                                 "name": {"type": "string", "description": "optional: the agent's name, shown to the user in place of its id: pick the one that suits the task from this session's agent names in your instructions; never reuse one."},
                                 "isolation": {"type": "string", "enum": ["worktree"], "description": "optional: run this task in its own git worktree/branch; merged into the main tree through a serialized queue when it finishes. The task is not dispatched if isolation is unavailable."},
                                 "scope": {"type": "array", "items": {"type": "string"}, "description": "optional: path globs this task will write (e.g. [\"src/net/**\"]). Advisory: told to the agent, and overlapping scopes across the batch produce a warning."}
                             },
-                            "required": ["task"]
+                            "required": ["task", "goals", "plan"]
                         }
                     },
                     "chain": {
@@ -736,14 +761,14 @@ impl Tool for AgentTool {
                                 "task": {"type": "string", "description": "Task with optional {previous} placeholder for prior output."},
                                 "cwd": {"type": "string", "description": "Optional working directory for this agent."},
                                 "role": {"type": "string", "description": "optional: role prompt for this agent (added to the general-purpose prompt, or replacing a named agent's prompt)."},
-                                "tools": {"type": "array", "items": {"type": "string"}, "description": "optional: exactly these tools (by name); `agent` is never allowed."},
+                                "tools": {"type": "array", "items": {"type": "string"}, "description": "optional: exactly these tools (by name); `agent` is never allowed. `step_done` is automatic; do not list it."},
                                 "model": model,
-                                "difficulty": {"type": "string", "enum": ["easy", "medium", "hard"], "description": "optional: your estimate of this task's difficulty before dispatch (easy | medium | hard); recorded for task feedback."},
+                                "goals": goals_schema,
                                 "plan": plan_schema,
                                 "description": {"type": "string", "description": "optional: short label (aim for 3-6 words; may be truncated if longer), shown in listings."},
                                 "name": {"type": "string", "description": "optional: the agent's name, shown to the user in place of its id: pick the one that suits the task from this session's agent names in your instructions; never reuse one."}
                             },
-                            "required": ["task"]
+                            "required": ["task", "goals", "plan"]
                         }
                     },
                     "agent_scope": {
@@ -910,6 +935,9 @@ fn validate_tools_with(tools: &[String], mcp_available: &[String]) -> Result<Vec
     let mut bad_mcp: Vec<String> = Vec::new();
     let mut out: Vec<String> = Vec::new();
     for t in tools {
+        if t.trim().eq_ignore_ascii_case(crate::tool::step_done::NAME) {
+            return Err("step_done is added automatically; omit it from tools".into());
+        }
         if DENIED_TOOLS.iter().any(|d| d.eq_ignore_ascii_case(t)) {
             bad.push(t.clone());
             continue;
@@ -1201,8 +1229,9 @@ async fn decide_item(
     }
     let additional = crate::config::project_worker_pool(cwd).ok()?;
     let needs = BriefNeeds::new(task, if cfg.system_prompt.trim().is_empty() { &cfg.description } else { &cfg.system_prompt });
+    let difficulty = item.difficulty();
     let mut candidates: Vec<&WorkerModel> = routing.models.iter().filter(|m| {
-        routing.allows(m, additional.as_ref()) && needs.check(m).is_ok()
+        routing.allows(m, additional.as_ref()) && m.max_difficulty >= difficulty && needs.check(m).is_ok()
             && worker_block(&l.registry, &l.spec, &m.account, &m.model).is_none()
     }).collect();
     if candidates.is_empty() {
@@ -1247,9 +1276,7 @@ async fn run_item(
         Err(soft) => return soft,
     };
     let decided = decide_item(l, &cfg, item, task, run_cwd).await;
-    match prepare_routed_run(l, &cfg, task, run_cwd, item.description.as_deref(), item.name.as_deref(), item.isolation.as_deref(), item.role.as_deref(), decided, item.plan.as_ref())
-        .inspect(|p| record_difficulty(&p.dir, item.difficulty.as_deref()))
-    {
+    match prepare_routed_run(l, &cfg, task, run_cwd, item.description.as_deref(), item.name.as_deref(), item.isolation.as_deref(), item.role.as_deref(), decided, Some(&item.plan)) {
         Ok(prepared) if l.registry.detach_foreground() => spawn_detached(&l.registry, prepared).result().await,
         Ok(prepared) => run_body(&l.registry, prepared).await,
         Err(soft) => soft,
@@ -1283,8 +1310,7 @@ async fn prepare_item(
 ) -> Result<PreparedRun, ToolOutput> {
     let cfg = build_item_config(l, item, scope, run_cwd)?;
     let decided = decide_item(l, &cfg, item, task, run_cwd).await;
-    prepare_routed_run(l, &cfg, task, run_cwd, item.description.as_deref(), item.name.as_deref(), item.isolation.as_deref(), item.role.as_deref(), decided, item.plan.as_ref())
-        .inspect(|p| record_difficulty(&p.dir, item.difficulty.as_deref()))
+    prepare_routed_run(l, &cfg, task, run_cwd, item.description.as_deref(), item.name.as_deref(), item.isolation.as_deref(), item.role.as_deref(), decided, Some(&item.plan))
 }
 
 /// How a queued chain step / batch item is labelled for people.
@@ -1499,18 +1525,6 @@ async fn supervise_chain(
     match verify {
         Some(v) => format!("{head} {v}"),
         None => head,
-    }
-}
-
-/// Persist the orchestrator's prior difficulty estimate as `difficulty:`
-/// in the brief front matter, where task feedback reads it at finish.
-fn record_difficulty(dir: &Path, difficulty: Option<&str>) {
-    let Some(d) = difficulty else { return };
-    match crate::agent::brief::update_front_matter(dir, &[("difficulty", d)]) {
-        Ok(()) => {}
-        // No brief / no front matter: nothing to annotate (as before).
-        Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidData) => {}
-        Err(e) => crate::note!("nanopi: debug: cannot record difficulty ({}): {e}", dir.join("brief.md").display()),
     }
 }
 
@@ -2482,10 +2496,11 @@ fn ensure_gitignore_entry(root: &Path, entry: &str) {
 
 /// D-04: if the child left no `report.md` (killed, crashed, stopped,
 /// timed out), write one atomically so the parent always has something
-/// to return / show. Never overwrites an existing report.
+/// to return / show. A parent stop supersedes a report left by a prior
+/// attempt or a worker that finished while cancellation was being delivered.
 fn ensure_report(dir: &Path, id: &str, state: AgentState, error_text: &str) {
     let report = dir.join("report.md");
-    if report.exists() {
+    if state != AgentState::Stopped && std::fs::metadata(&report).is_ok_and(|m| m.len() > 0) {
         return;
     }
     let ended = chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false);
@@ -2495,6 +2510,7 @@ fn ensure_report(dir: &Path, id: &str, state: AgentState, error_text: &str) {
         error_text.to_string()
     };
     let body = render_report(
+        dir,
         &ReportMeta {
             id: id.to_string(),
             state: state.as_str().to_string(),
@@ -2510,12 +2526,7 @@ fn ensure_report(dir: &Path, id: &str, state: AgentState, error_text: &str) {
         &[summary.clone()],
         &[],
     );
-    // Pre-create at 0600 so the atomic rename preserves perms.
-    if let Err(e) = write_private(&report, "") {
-        crate::note!("nanopi: debug: precreate report({}): {e}", report.display());
-        return;
-    }
-    if let Err(e) = crate::tool::file_state::atomic_write(&report, body.as_bytes()) {
+    if let Err(e) = write_private(&report, &body) {
         crate::note!("nanopi: debug: ensure_report({}): {e}", report.display());
     }
 }
@@ -2675,13 +2686,25 @@ fn names_in_use(reg: &AgentRegistry, except: &str) -> Vec<String> {
 }
 
 fn resolve_worker_model(
-    spec: &ChildLaunchSpec, agent: &AgentConfig, cwd: &Path, role: Option<&str>,
+    spec: &ChildLaunchSpec, agent: &AgentConfig, cwd: &Path, role: Option<&str>, difficulty: Difficulty, steps: usize,
 ) -> Result<(Option<ResolvedEndpoint>, RouteRecord), ToolOutput> {
     if let (Some(routing), Some(parent)) = (&spec.routing, &spec.parent) {
         let restriction = crate::config::project_worker_pool(cwd).map_err(soft_error)?;
-        let (ep, route) = routing.resolve(parent, &agent.name, role, agent.model.as_deref(),
+        let (ep, route) = routing.resolve(parent, difficulty, &agent.name, role, agent.model.as_deref(),
             restriction.as_ref(), |k| std::env::var(k).ok()).map_err(soft_error)?;
         return Ok((Some(ep), route));
+    }
+    // No worker routing: the worker runs on the parent's model (or the
+    // inline/agent-file model), judged by the same frontier rule.
+    if let Some(model) = agent.model.as_deref().or(spec.parent.as_ref().map(|p| p.model.as_str())) {
+        let max = crate::worker_routing::default_max_difficulty(model);
+        if max < difficulty {
+            return Err(soft_error(if agent.model.is_some() {
+                crate::worker_routing::pinned_difficulty_error(model, max, difficulty, steps)
+            } else {
+                crate::worker_routing::difficulty_error(difficulty, steps, Some(max))
+            }));
+        }
     }
     let endpoint = spec.parent.clone().map(|mut p| {
         if let Some(model) = &agent.model {
@@ -3057,9 +3080,18 @@ fn select_profile_worker(
     l: &Launcher, routing: &WorkerRouting, parent: &ResolvedEndpoint, needs: BriefNeeds,
     additional: Option<&crate::config::WorkersSection>,
     decided: Option<String>,
+    difficulty: Difficulty,
+    steps: usize,
     diagnostics: &mut crate::agent::brief::RouteDiagnostics,
 ) -> Result<(ResolvedEndpoint, RouteRecord, Vec<WorkerModel>, Option<String>), ToolOutput> {
-    let (mut candidates, latency) = routing.rank_with_latency(additional);
+    let (mut candidates, latency) = routing.rank_with_latency(additional, difficulty);
+    if candidates.is_empty() {
+        // Nothing in the roster takes this task: say how fine to split.
+        let best = routing.highest_difficulty(additional, |m| {
+            needs.check(m).is_ok() && worker_block(&l.registry, &l.spec, &m.account, &m.model).is_none()
+        });
+        return Err(soft_error(crate::worker_routing::difficulty_error(difficulty, steps, best)));
+    }
     let auto = routing.preference == Some(crate::config::WorkPreference::Auto);
     let mut decision_pick = false;
     let mut note = None;
@@ -3116,6 +3148,12 @@ fn select_profile_worker(
     Err(soft_error(unavailable.unwrap_or_else(|| "No worker models in the active profile/project pool".into())))
 }
 
+/// The task difficulty and step count of a dispatch: from its plan, else
+/// (internal dispatches without a plan) easy.
+fn dispatch_difficulty(plan: Option<&crate::agent::brief::DispatchPlan>) -> (Difficulty, usize) {
+    plan.map_or((Difficulty::Easy, 0), |p| (p.difficulty(), p.steps.len()))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn prepare_routed_run(
     l: &Launcher, agent: &AgentConfig, task: &str, cwd: &Path, label: Option<&str>,
@@ -3124,6 +3162,7 @@ fn prepare_routed_run(
 ) -> Result<PreparedRun, ToolOutput> {
     let reg = &*l.registry;
     let tools = agent.tools.clone().unwrap_or_default();
+    let (difficulty, steps) = dispatch_difficulty(dispatch_plan);
     let mut plan = None;
     let mut route_note = None;
     // The SystemOne decision that drove this route, kept for the local record.
@@ -3161,7 +3200,7 @@ fn prepare_routed_run(
             None => (None, None),
         };
         if routing.preference.is_some() && !pinned {
-            let (ep, mut route, mut fallbacks, note) = select_profile_worker(l, routing, parent, needs, additional.as_ref(), pick, &mut diagnostics)?;
+            let (ep, mut route, mut fallbacks, note) = select_profile_worker(l, routing, parent, needs, additional.as_ref(), pick, difficulty, steps, &mut diagnostics)?;
             route_note = note;
             if let Some(d) = &decision {
                 dispatched = Some((d.clone(), routing.decision.as_ref().and_then(|c| crate::feedback::service_host(&c.base_url))));
@@ -3176,7 +3215,7 @@ fn prepare_routed_run(
                 decision_id: route.decision_id.clone(), attempt: 1 });
             (Some(ep), route)
         } else {
-            let (model, mut route) = routing.select(&agent.name, role, agent.model.as_deref(), additional.as_ref()).map_err(soft_error)?;
+            let (model, mut route) = routing.select(difficulty, &agent.name, role, agent.model.as_deref(), additional.as_ref()).map_err(soft_error)?;
             needs.check(model).map_err(soft_error)?;
             let mut fallbacks = if agent.model.is_some() {
                 Vec::new()
@@ -3189,7 +3228,9 @@ fn prepare_routed_run(
             let mut seen = HashSet::from([model.id.as_str()]);
             let mut worker = WorkerPlan {
                 spec: l.spec.clone(), program: l.program.clone(), cwd: cwd.into(), tools: tools.clone(), needs,
-                fallbacks: fallbacks.into_iter().filter(|m| seen.insert(m.id.as_str())).cloned().collect(),
+                fallbacks: fallbacks.into_iter()
+                    .filter(|m| m.max_difficulty >= difficulty && seen.insert(m.id.as_str()))
+                    .cloned().collect(),
                 decision_id: None, attempt: 1,
             };
             let selected = if let Some(block) = worker_block(reg, &l.spec, &model.account, &model.model) {
@@ -3210,7 +3251,7 @@ fn prepare_routed_run(
             (Some(selected.0), selected.1)
         }
     } else {
-        let resolved = resolve_worker_model(&l.spec, agent, cwd, role)?;
+        let resolved = resolve_worker_model(&l.spec, agent, cwd, role, difficulty, steps)?;
         if let Some(ep) = &resolved.0 {
             if let Some(block) = worker_block(reg, &l.spec, &ep.account_id, &ep.model) {
                 return Err(soft_error(format!("Cannot start worker: {block}")));
@@ -3294,6 +3335,12 @@ fn prepare_routed_run(
         },
     );
     let brief = diagnostics.insert(&brief).unwrap_or(brief);
+    // The task's difficulty follows from its plan's step count; task
+    // feedback reads it from here (`difficulty_prior`).
+    let brief = match dispatch_plan {
+        Some(_) => crate::agent::brief::upsert_front_matter_field(&brief, "difficulty", difficulty.as_str()).unwrap_or(brief),
+        None => brief,
+    };
     if let Err(e) = write_private(&dir.join("brief.md"), &brief) {
         ensure_report(&dir, &id, AgentState::Failed, &format!("cannot write brief: {e}"));
         reg.set_state(&id, AgentState::Failed);
@@ -3635,6 +3682,10 @@ pub(crate) async fn run_body(reg: &AgentRegistry, prepared: PreparedRun) -> Tool
                 reg.clear_pid(&id);
                 notes.push(if secs > 0 { format!("{note} after {secs}s wait") } else { note });
                 last_failure = Some(out);
+                // The failed child report is no longer this dispatch's final
+                // report. Keep it separately so a crash on restart cannot
+                // make the supervisor reuse stale state or progress.
+                archive_attempt_report(&dir, "auto-continued");
                 // Timeline: the continuation cooldown (design §1.2,
                 // `retry_wait` in the supervisor's scope). It carries the
                 // continuation it leads to, so the strip shows the real count.
@@ -3807,6 +3858,7 @@ pub(crate) async fn run_body(reg: &AgentRegistry, prepared: PreparedRun) -> Tool
     }
 
     reg.set_state(&id, state);
+    sg.done = true;
     // Timeline: the dispatch reached its terminal state (design §1.2
     // `run_end`), then drain so the post-run Timeline tab reads every line
     // this dispatch wrote.
@@ -3820,7 +3872,6 @@ pub(crate) async fn run_body(reg: &AgentRegistry, prepared: PreparedRun) -> Tool
     );
     // The wait runs on the blocking pool, not on this tokio worker (finding 22).
     let _drained = timeline.flush_async().await;
-    sg.done = true;
     // Fast: the worker has settled; this may close its repo's round.
     release_round(sg.round.take()).await;
     out
@@ -3973,7 +4024,12 @@ fn spawn_tracked(
                 // cancellation of this branch's sibling, which already
                 // marks the entry Stopped and writes the partial report
                 // (ChildGuard in spawn_and_collect_with kills the group
-                // on drop too). Nothing left to do here but read it back.
+                // on drop too). If cancellation won before the first poll,
+                // there is no guard to publish a report or state.
+                if !dir_task.join("report.md").exists() {
+                    ensure_report(&dir_task, &id_task, AgentState::Stopped, "stopped by parent");
+                    reg_task.set_state(&id_task, AgentState::Stopped);
+                }
                 (AgentState::Stopped, None)
             }
             out = run_body(reg_ref, prepared) => {
@@ -4178,10 +4234,20 @@ fn prepare_continue_with_channel(
     })
 }
 
-/// Continue a finished agent in the background under the same id
-/// (CTL-06/D-05). Unlike [`spawn_background`], the previous `report.md`
-/// (if any) is preserved: the new run's report is appended after a
-/// `## Continued` marker rather than overwriting it.
+/// Preserve the last report without leaving its front matter in the current
+/// report's path. Links to step files remain relative to the same directory.
+fn archive_attempt_report(dir: &Path, reason: &str) {
+    let path = dir.join("report.md");
+    let previous = dir.join(format!("report-{reason}-{}.md", crate::util::uuid::v7()));
+    if let Err(e) = std::fs::rename(&path, previous) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            crate::note!("nanopi: cannot archive previous report: {e}");
+        }
+    }
+}
+
+/// Continue a finished agent under the same id (CTL-06/D-05), keeping the
+/// previous report separately and publishing the current result at report.md.
 pub(crate) fn spawn_continue_background(reg: &Arc<AgentRegistry>, prepared: PreparedRun) {
     let id = prepared.id.clone();
     let dir = prepared.dir.clone();
@@ -4195,7 +4261,7 @@ pub(crate) fn spawn_continue_background(reg: &Arc<AgentRegistry>, prepared: Prep
             }
         }
     }
-    let prev_report = std::fs::read_to_string(dir.join("report.md")).ok();
+    archive_attempt_report(&dir, "continued");
 
     let token = CancellationToken::new();
     let reg_task = Arc::clone(reg);
@@ -4215,14 +4281,10 @@ pub(crate) fn spawn_continue_background(reg: &Arc<AgentRegistry>, prepared: Prep
             }
         };
         let report_path = dir_task.join("report.md");
-        if let Some(prev) = prev_report {
-            if let Ok(new_text) = std::fs::read_to_string(&report_path) {
-                let result = failure.as_deref().unwrap_or(&new_text);
-                let merged = format!("{prev}\n\n## Continued\n\n{result}");
-                if let Err(e) = crate::tool::file_state::atomic_write(&report_path, merged.as_bytes()) {
-                    crate::note!("nanopi: debug: merge continued report({}): {e}", report_path.display());
-                }
-            }
+        if final_state == AgentState::Stopped && !report_path.exists() {
+            // Cancellation can win before run_body is polled at all.
+            ensure_report(&dir_task, &id_task, final_state, "stopped by parent");
+            reg_task.set_state(&id_task, final_state);
         }
         let text = std::fs::read_to_string(&report_path).unwrap_or_default();
         let text = if let Some(ep) = &endpoint { redact(&text, ep) } else { text };
@@ -4578,6 +4640,34 @@ fn envelope_output(env: JsonEnvelope, stderr_tail: &str) -> ToolOutput {
 mod tests {
     use super::*;
 
+    /// A valid dispatch contract (1 goal, 1 step) for fixtures.
+    fn test_plan() -> crate::agent::brief::DispatchPlan {
+        crate::agent::brief::plan_from_value(&with_contract(json!({"task": "t"})), "").unwrap()
+    }
+
+    /// Fill in a valid `goals` + `plan` wherever a dispatch item (top level
+    /// with `task`, or each `tasks`/`chain` entry) lacks one.
+    fn with_contract(mut v: Value) -> Value {
+        fn fill(it: &mut Value) {
+            if let Some(o) = it.as_object_mut() {
+                o.entry("goals").or_insert_with(|| json!([{"goal": "do the task", "acceptance": "it is done"}]));
+                o.entry("plan").or_insert_with(|| json!({"steps": [{"text": "do it", "goal": 1}]}));
+            }
+        }
+        if v.get("task").is_some() {
+            fill(&mut v);
+        }
+        if let Some(arr) = v.as_array_mut() {
+            arr.iter_mut().for_each(fill);
+        }
+        for list in ["tasks", "chain"] {
+            if let Some(arr) = v.get_mut(list).and_then(Value::as_array_mut) {
+                arr.iter_mut().for_each(fill);
+            }
+        }
+        v
+    }
+
     fn brief_fixture(dir: &Path) {
         use crate::agent::brief::{render_brief_with_meta, BriefMeta, BriefSpec};
         std::fs::create_dir_all(dir).unwrap();
@@ -4611,7 +4701,7 @@ mod tests {
                 });
                 s.spawn(|| {
                     barrier.wait();
-                    record_difficulty(&dir, Some("hard"));
+                    crate::agent::brief::update_front_matter(&dir, &[("difficulty", "hard")]).unwrap();
                 });
             });
             let brief = std::fs::read_to_string(dir.join("brief.md")).unwrap();
@@ -4700,9 +4790,10 @@ mod tests {
         assert!(check(&l).is_err());
     }
 
-    /// A dispatch plan lands in the brief (`## Plan`) and in `plan.json`,
-    /// survives a continuation in the same directory, and a dispatch
-    /// without one writes neither.
+    /// A dispatch contract lands in the brief (`## Goals`/`## Steps` and
+    /// front-matter `difficulty`) and in `plan.json`, survives a
+    /// continuation in the same directory, and a dispatch without one
+    /// writes neither.
     #[test]
     fn dispatch_plan_is_written_and_survives_continuation() {
         let tmp = tempfile::tempdir().unwrap();
@@ -4711,22 +4802,20 @@ mod tests {
             spec: ChildLaunchSpec { parent: Some(endpoint_fixture("original")), ..Default::default() },
             program: ChildProgram { program: PathBuf::from("true"), leading_args: Vec::new() },
         };
-        let plan = crate::agent::brief::plan_from_value(
-            Some(&json!({"steps": ["inspect", "fix", "test"], "estimated_calls": {"min": 3, "max": 6}})),
-            "",
-        )
-        .unwrap()
-        .unwrap();
+        let plan = crate::agent::brief::plan_from_value(&json!({
+            "goals": [{"goal": "fix the bug", "acceptance": "tests pass"}],
+            "plan": {"steps": (["inspect", "fix", "test", "lint", "report"].map(|t| json!({"text": t, "goal": 1}))),
+                     "estimated_calls": {"min": 3, "max": 6}}
+        }), "").unwrap();
         let p = prepare_routed_run(&l, &agent_fixture(), "task", tmp.path(), None, None, None, None, None, Some(&plan))
             .unwrap();
         let brief = std::fs::read_to_string(p.dir.join("brief.md")).unwrap();
-        assert!(brief.contains("## Plan") && brief.contains("3. test"), "{brief}");
+        assert!(brief.contains("## Goals\n\n1. fix the bug\n   Acceptance: tests pass"), "{brief}");
+        assert!(brief.contains("## Steps") && brief.contains("3. test (goal 1)"), "{brief}");
         assert!(brief.contains("Estimated model calls: 3–6 — an estimate"), "{brief}");
+        assert_eq!(crate::agent::brief::front_matter_get(&brief, "difficulty").as_deref(), Some("medium"));
         assert_eq!(crate::agent::brief::load_plan(&p.dir).as_ref(), Some(&plan));
-        assert_eq!(
-            crate::agent::brief::plan_progress_steps(&p.dir).unwrap(),
-            ["inspect", "fix", "test"]
-        );
+        assert_eq!(crate::agent::brief::load_plan(&p.dir).unwrap().step_texts(), ["inspect", "fix", "test", "lint", "report"]);
         prepare_continue(&l, &p.id, &p.dir, tmp.path()).unwrap();
         assert_eq!(crate::agent::brief::load_plan(&p.dir), Some(plan));
 
@@ -4734,8 +4823,41 @@ mod tests {
             .unwrap();
         assert!(!q.dir.join(crate::agent::brief::PLAN_FILE).exists());
         let brief = std::fs::read_to_string(q.dir.join("brief.md")).unwrap();
-        assert!(!brief.contains("## Plan"), "{brief}");
-        assert!(crate::agent::brief::plan_progress_steps(&q.dir).is_none());
+        assert!(!brief.contains("## Steps") && !brief.contains("difficulty:"), "{brief}");
+        assert!(crate::agent::brief::load_plan(&q.dir).is_none());
+    }
+
+    fn contract(steps: usize) -> crate::agent::brief::DispatchPlan {
+        crate::agent::brief::plan_from_value(&json!({
+            "goals": [{"goal": "g", "acceptance": "a"}],
+            "plan": {"steps": (0..steps).map(|i| json!({"text": format!("s{i}"), "goal": 1})).collect::<Vec<_>>()}
+        }), "").unwrap()
+    }
+
+    /// Without worker routing the worker runs on the parent's model (or an
+    /// inline/agent-file model), judged by the same frontier rule.
+    #[test]
+    fn unrouted_dispatch_checks_the_parent_or_pinned_model() {
+        let tmp = tempfile::tempdir().unwrap();
+        let launcher = |model: &str| Launcher {
+            registry: AgentRegistry::new(&crate::config::AgentConfig::default()),
+            spec: ChildLaunchSpec { parent: Some(endpoint_fixture(model)), ..Default::default() },
+            program: ChildProgram { program: PathBuf::from("true"), leading_args: Vec::new() },
+        };
+        let run = |l: &Launcher, agent: &AgentConfig, n: usize| {
+            prepare_routed_run(l, agent, "task", tmp.path(), None, None, None, None, None, Some(&contract(n)))
+        };
+        let plain = launcher("plain-model");
+        assert!(run(&plain, &agent_fixture(), 8).is_ok());
+        let err = run(&plain, &agent_fixture(), 9).err().unwrap().content;
+        assert!(err.contains("highest difficulty available now is medium (at most 8 steps"), "{err}");
+        assert!(err.contains("chain") && err.contains("parallel"), "{err}");
+        assert!(run(&launcher("claude-opus-5-5"), &agent_fixture(), 12).is_ok());
+        // An inline model below the task is refused even on a frontier parent.
+        let mut pinned = agent_fixture();
+        pinned.model = Some("plain-model".into());
+        let err = run(&launcher("claude-opus-5-5"), &pinned, 9).err().unwrap().content;
+        assert!(err.contains("plain-model takes at most medium"), "{err}");
     }
 
     #[test]
@@ -4753,6 +4875,33 @@ mod tests {
         assert!(capped.len() <= PARENT_REPORT_CAP + 200);
         assert!(capped.contains("report truncated"));
         assert!(capped.contains("/tmp/agents/run/a1/report.md"));
+    }
+
+    /// A stopped or failed worker with no report of its own still gets the
+    /// submitted steps, its state and k/N; the parent's cap still applies.
+    #[test]
+    fn ensure_report_stitches_partial_steps_and_cap_still_applies() {
+        for (state, why) in [(AgentState::Stopped, "stopped by parent"), (AgentState::Failed, "provider down")] {
+            let dir = tempfile::tempdir().unwrap();
+            let plan = crate::agent::brief::plan_from_value(&json!({
+                "goals": [{"goal": "g", "acceptance": "a"}],
+                "plan": {"steps": [{"text": "one", "goal": 1}, {"text": "two", "goal": 1}]}
+            }), "").unwrap();
+            crate::agent::brief::write_plan(dir.path(), &plan).unwrap();
+            std::fs::create_dir(dir.path().join("steps")).unwrap();
+            std::fs::write(dir.path().join("steps/01.md"),
+                "# Step 1: one\n\nCompleted: 2026-12-10T06:00:00.000Z\n\n## Summary\n\nfirst done\n").unwrap();
+            let reason = format!("{} {why}", "x".repeat(PARENT_REPORT_CAP));
+            ensure_report(dir.path(), "a1", state, &reason);
+            let path = dir.path().join("report.md");
+            let report = std::fs::read_to_string(&path).unwrap();
+            assert_eq!(crate::agent::brief::front_matter_get(&report, "state").as_deref(), Some(state.as_str()));
+            assert!(report.contains(&format!("State: {} · Completed 1/2.", state.as_str())), "{report}");
+            assert!(report.contains("- Step 1: one — [submitted](steps/01.md)") && report.contains("- Step 2: two — incomplete"), "{report}");
+            assert!(report.contains("first done") && report.trim_end().ends_with(why), "{report}");
+            let capped = cap_report(report, &path);
+            assert!(capped.len() < PARENT_REPORT_CAP + 200 && capped.contains("report truncated"), "{}", capped.len());
+        }
     }
 
     #[test]
@@ -4831,7 +4980,7 @@ mod tests {
         let (home, store, cfg, ep) = crate::worker_routing::tests::fixture();
         let mut spec = ChildLaunchSpec::default();
         spec.configure(home.path(), store, &cfg, ep.clone());
-        let (routed, _) = spec.routing.as_ref().unwrap().resolve(&ep, "worker", None,
+        let (routed, _) = spec.routing.as_ref().unwrap().resolve(&ep, Difficulty::Easy, "worker", None,
             Some("beta/org/custom"), None, crate::worker_routing::tests::key).unwrap();
         let mut cmd = Command::new("unused");
         cmd.env("ALPHA_TEST_TOKEN", "fixture-alpha").env("BETA_TEST_TOKEN", "fixture-beta");
@@ -4854,7 +5003,7 @@ mod tests {
         let reg = AgentRegistry::new(&Default::default());
         let tool = AgentTool::with_parts(reg.clone(), spec, ChildProgram::default());
         for model in ["beta/not-allowed", "beta/org/custom"] {
-            let out = tool.execute(json!({"task":"test", "model":model}), &ToolContext { cwd: home.path().into() }).await.unwrap();
+            let out = tool.execute(with_contract(json!({"task":"test", "model":model})), &ToolContext { cwd: home.path().into() }).await.unwrap();
             assert!(out.is_error && out.content.contains("`model` is not accepted") && out.content.contains("[workers.overrides]"), "{}", out.content);
         }
         assert!(reg.snapshot().is_empty());
@@ -4891,7 +5040,8 @@ mod tests {
                     "missing {list} item property {key}"
                 );
             }
-            assert_eq!(props[list]["items"]["required"], json!(["task"]));
+            assert_eq!(props[list]["items"]["required"], json!(["task", "goals", "plan"]));
+            assert!(item_props["goals"].is_object() && item_props.get("difficulty").is_none());
         }
 
         let desc = spec.description;
@@ -4981,7 +5131,7 @@ mod tests {
     #[test]
     fn parse_items_validates_shape() {
         let items = parse_items(
-            &json!([{"agent": "a", "task": "t"}, {"agent": "b", "task": "u", "cwd": "sub"}]),
+            &with_contract(json!([{"agent": "a", "task": "t"}, {"agent": "b", "task": "u", "cwd": "sub"}])),
             "tasks",
         )
         .unwrap();
@@ -4990,74 +5140,106 @@ mod tests {
         assert!(parse_items(&json!({}), "tasks").is_err());
         // `agent` is optional (DYN-01): a bare `{task}` item is valid and
         // resolves to the built-in general-purpose agent downstream.
-        let items = parse_items(&json!([{"task": "t"}]), "tasks").unwrap();
+        let items = parse_items(&with_contract(json!([{"task": "t"}])), "tasks").unwrap();
         assert_eq!(items[0].agent, None);
         // `task` is still required.
-        assert!(parse_items(&json!([{"agent": "a"}]), "tasks").is_err());
+        assert!(parse_items(&with_contract(json!([{"agent": "a"}])), "tasks").is_err());
     }
 
-    /// The dispatch plan is optional, parsed for every mode's item, and
-    /// invalid shapes fail with the array position in the message.
+    /// The dispatch contract is required in every mode's item, `difficulty`
+    /// is no longer a parameter, and errors name the array position.
     #[test]
-    fn parse_item_carries_an_optional_dispatch_plan() {
-        let item = parse_item(
-            &json!({"task": "t", "plan": {"steps": ["read", "test"], "estimated_calls": {"min": 2, "max": 4}}}),
-            "",
-        )
-        .unwrap();
-        let plan = item.plan.expect("plan parsed");
-        assert_eq!(plan.steps, ["read", "test"]);
-        assert_eq!(plan.estimated_calls.and_then(|e| e.range()), Some((2, 4)));
+    fn parse_item_requires_goals_and_plan_in_every_mode() {
+        let item = parse_item(&json!({
+            "task": "t",
+            "goals": [{"goal": "fix", "acceptance": "tests pass"}],
+            "plan": {"steps": [{"text": "read", "goal": 1}, {"text": "test", "goal": 1}], "estimated_calls": {"min": 2, "max": 4}}
+        }), "").unwrap();
+        assert_eq!(item.plan.step_texts(), ["read", "test"]);
+        assert_eq!(item.plan.estimated_calls.and_then(|e| e.range()), Some((2, 4)));
+        assert_eq!(item.difficulty(), Difficulty::Easy);
 
-        // Omitted in all three modes.
-        for args in [json!({"task": "t"}), json!({"tasks": [{"task": "t"}]}), json!({"chain": [{"task": "t"}]})] {
-            let items = match &args {
-                a if a.get("tasks").is_some() || a.get("chain").is_some() => {
-                    parse_items(a.get("tasks").or(a.get("chain")).unwrap(), "x").unwrap()
-                }
-                _ => vec![parse_item(&args, "").unwrap()],
+        // Missing in any of the three modes is refused.
+        for (args, key) in [
+            (json!({"task": "t"}), "`goals`"),
+            (json!({"tasks": [{"task": "t"}]}), "`tasks[0].goals`"),
+            (json!({"chain": [{"task": "t", "goals": [{"goal": "g", "acceptance": "a"}]}]}), "`chain[0].plan`"),
+        ] {
+            let err = match args.get("tasks").or(args.get("chain")) {
+                Some(list) => parse_items(list, if args.get("tasks").is_some() { "tasks" } else { "chain" }).unwrap_err(),
+                None => parse_item(&args, "").unwrap_err(),
             };
-            assert!(items.iter().all(|i| i.plan.is_none()));
+            assert!(err.starts_with(key), "{err}");
         }
-
-        // A bad plan names its item.
-        let err = parse_item(&json!({"task": "t", "plan": {"steps": []}}), "tasks[1]").unwrap_err();
-        assert!(err.starts_with("`tasks[1].plan`"), "{err}");
+        let err = parse_item(&with_contract(json!({"task": "t", "difficulty": "hard"})), "tasks[1]").unwrap_err();
+        assert!(err.contains("tasks[1].difficulty") && err.contains("plan steps"), "{err}");
+        let err = parse_item(&with_contract(json!({"task": "t", "plan": {"steps": []}})), "tasks[1]").unwrap_err();
+        assert!(err.starts_with("`tasks[1].plan.steps`"), "{err}");
         let err = parse_item(
-            &json!({"task": "t", "plan": {"steps": ["a"], "estimated_calls": {"min": 0}}}),
+            &with_contract(json!({"task": "t", "plan": {"steps": [{"text": "a", "goal": 1}], "estimated_calls": {"min": 0}}})),
             "",
         )
         .unwrap_err();
-        assert!(err.contains("`estimated_calls.min` must be a positive integer"), "{err}");
+        assert!(err.contains("`plan.estimated_calls.min` must be a positive integer"), "{err}");
+    }
+
+    /// Over-limit contracts are refused by the tool before anything spawns,
+    /// with the split hint.
+    #[tokio::test]
+    async fn the_tool_refuses_over_limit_contracts() {
+        let tool = AgentTool::with_parts(
+            AgentRegistry::new(&crate::config::AgentConfig::default()),
+            ChildLaunchSpec::default(),
+            ChildProgram { program: PathBuf::from("true"), leading_args: Vec::new() },
+        );
+        let ctx = ToolContext { cwd: std::env::temp_dir() };
+        let goals = |n: usize| json!((0..n).map(|i| json!({"goal": format!("g{i}"), "acceptance": "a"})).collect::<Vec<_>>());
+        let steps = |n: usize, g: usize| json!({"steps": (0..n).map(|i| json!({"text": format!("s{i}"), "goal": g})).collect::<Vec<_>>()});
+        for (args, want) in [
+            (json!({"task": "t", "goals": goals(0), "plan": steps(1, 1)}), "goals"),
+            (json!({"task": "t", "goals": goals(3), "plan": steps(1, 1)}), "goals"),
+            (json!({"task": "t", "goals": goals(1), "plan": steps(13, 1)}), "plan.steps"),
+            (json!({"tasks": [{"task": "t", "goals": goals(1), "plan": steps(2, 2)}]}), "tasks[0].plan.steps[0].goal"),
+            (json!({"chain": [{"task": "t", "goals": goals(2), "plan": steps(13, 1)}]}), "chain[0].plan.steps"),
+        ] {
+            match tool.execute(args.clone(), &ctx).await {
+                Err(ToolError::InvalidArgs(e)) => assert!(e.contains(want), "{args}: {e}"),
+                other => panic!("{args}: expected refusal, got {other:?}"),
+            }
+        }
+        match tool.execute(json!({"task": "t", "goals": goals(1), "plan": steps(13, 1)}), &ctx).await {
+            Err(ToolError::InvalidArgs(e)) => assert!(e.contains("chain") && e.contains("parallel"), "{e}"),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
     fn parse_item_rejects_non_string_optional_fields() {
-        let err = parse_item(&json!({"task": "t", "agent": 1}), "tasks[0]").unwrap_err();
+        let err = parse_item(&with_contract(json!({"task": "t", "agent": 1})), "tasks[0]").unwrap_err();
         assert_eq!(err, "`tasks[0].agent` must be a string");
-        let err = parse_item(&json!({"task": "t", "role": 1}), "tasks[0]").unwrap_err();
+        let err = parse_item(&with_contract(json!({"task": "t", "role": 1})), "tasks[0]").unwrap_err();
         assert_eq!(err, "`tasks[0].role` must be a string");
-        let err = parse_item(&json!({"task": "t", "model": 1}), "tasks[0]").unwrap_err();
+        let err = parse_item(&with_contract(json!({"task": "t", "model": 1})), "tasks[0]").unwrap_err();
         assert_eq!(err, "`tasks[0].model` must be a string");
-        let err = parse_item(&json!({"task": "t", "description": 1}), "tasks[0]").unwrap_err();
+        let err = parse_item(&with_contract(json!({"task": "t", "description": 1})), "tasks[0]").unwrap_err();
         assert_eq!(err, "`tasks[0].description` must be a string");
-        let err = parse_item(&json!({"task": "t", "tools": "read"}), "tasks[0]").unwrap_err();
+        let err = parse_item(&with_contract(json!({"task": "t", "tools": "read"})), "tasks[0]").unwrap_err();
         assert_eq!(err, "`tasks[0].tools` must be an array of strings");
-        let err = parse_item(&json!({"task": "t", "tools": [1]}), "tasks[0]").unwrap_err();
+        let err = parse_item(&with_contract(json!({"task": "t", "tools": [1]})), "tasks[0]").unwrap_err();
         assert_eq!(err, "`tasks[0].tools` must be an array of strings");
-        let err = parse_item(&json!({"task": "t", "tools": []}), "tasks[0]").unwrap_err();
+        let err = parse_item(&with_contract(json!({"task": "t", "tools": []})), "tasks[0]").unwrap_err();
         assert_eq!(
             err,
             "`tasks[0].tools` must list at least one tool; omit it to allow all tools"
         );
         // single-mode: no prefix.
-        let err = parse_item(&json!({"task": "t", "agent": 1}), "").unwrap_err();
+        let err = parse_item(&with_contract(json!({"task": "t", "agent": 1})), "").unwrap_err();
         assert_eq!(err, "`agent` must be a string");
     }
 
     #[test]
     fn single_mode_call_with_only_task_has_no_agent() {
-        let item = parse_item(&json!({"task": "do it"}), "").unwrap();
+        let item = parse_item(&with_contract(json!({"task": "do it"})), "").unwrap();
         assert_eq!(item.agent, None);
         assert_eq!(item.task, "do it");
     }
@@ -5122,6 +5304,16 @@ mod tests {
     fn validate_tools_canonicalizes_and_dedupes() {
         let out = validate_tools(&["read".into(), "GREP".into(), "Bash_tool".into()]).unwrap();
         assert_eq!(out, vec!["read".to_string(), "grep".to_string(), "bash".to_string()]);
+    }
+
+    #[test]
+    fn dispatch_tools_refuse_explicit_step_done() {
+        for name in ["step_done", " STEP_DONE "] {
+            let args = with_contract(json!({"task": "t", "tools": ["read", name]}));
+            let item = parse_item(&args, "").unwrap();
+            let err = validate_tools_with(item.tools.as_deref().unwrap(), &[]).unwrap_err();
+            assert!(err.contains("added automatically; omit it"), "{err}");
+        }
     }
 
     #[test]
@@ -5234,7 +5426,7 @@ mod tests {
             .map(|_| json!({"agent": "x", "task": "y"}))
             .collect();
         let err = tool
-            .execute(json!({"tasks": tasks}), &ctx)
+            .execute(with_contract(json!({"tasks": tasks})), &ctx)
             .await
             .unwrap_err();
         assert!(matches!(err, ToolError::InvalidArgs(_)));
@@ -5305,7 +5497,7 @@ mod tests {
                 description: None,
                 isolation: None,
                 name: None,
-                scope: Vec::new(), difficulty: None, plan: None,
+                scope: Vec::new(), plan: test_plan(),
             }],
             AgentScope::Project,
             &dir,
@@ -5332,7 +5524,7 @@ mod tests {
                 description: None,
                 isolation: None,
                 name: None,
-                scope: Vec::new(), difficulty: None, plan: None,
+                scope: Vec::new(), plan: test_plan(),
             }],
             AgentScope::Project,
             &dir,
@@ -5354,7 +5546,7 @@ mod tests {
         let ctx = ToolContext { cwd: dir.clone() };
         let out = tool
             .execute(
-                json!({"agent": "__definitely_not_an_agent__", "task": "x", "agent_scope": "project"}),
+                with_contract(json!({"agent": "__definitely_not_an_agent__", "task": "x", "agent_scope": "project"})),
                 &ctx,
             )
             .await
@@ -5856,11 +6048,11 @@ pool = ['alpha/gpt-5.4', 'beta/org/fallback', 'alpha/gpt-5.4-mini']
         configure(&mut l, &cfg);
         let r = l.spec.routing.as_ref().unwrap();
         let needs = BriefNeeds::new("", "");
-        let (ep, route, _, _) = select_profile_worker(&l, r, &parent, needs, None, Some("beta/org/fallback".into()), &mut Default::default()).unwrap();
+        let (ep, route, _, _) = select_profile_worker(&l, r, &parent, needs, None, Some("beta/org/fallback".into()), Difficulty::Easy, 0, &mut Default::default()).unwrap();
         assert_eq!((ep.model.as_str(), route.source.as_deref()), ("org/fallback", Some("decision")));
         // A pick the project no longer allows falls back to a random eligible worker.
         let mut diagnostics = Default::default();
-        let (ep, route, _, note) = select_profile_worker(&l, r, &parent, needs, Some(&project), Some("beta/org/fallback".into()), &mut diagnostics).unwrap();
+        let (ep, route, _, note) = select_profile_worker(&l, r, &parent, needs, Some(&project), Some("beta/org/fallback".into()), Difficulty::Easy, 0, &mut diagnostics).unwrap();
         assert_eq!((ep.model.as_str(), route.source.as_deref()), ("gpt-5.4-mini", Some("auto")));
         assert!(note.unwrap().contains("no longer eligible"));
         assert!(diagnostics.decision.unwrap().contains("random fallback"));
@@ -5926,7 +6118,7 @@ pool = ['alpha/gpt-5.4', 'alpha/gpt-5.4-mini', 'beta/org/third', 'gamma/locked']
     fn auto_item() -> AgentItem {
         AgentItem {
             agent: None, task: "rename a variable".into(), cwd: None, role: None, tools: None, model: None,
-            description: Some("tiny edit".into()), isolation: None, name: None, scope: Vec::new(), difficulty: None, plan: None,
+            description: Some("tiny edit".into()), isolation: None, name: None, scope: Vec::new(), plan: test_plan(),
         }
     }
 
@@ -6042,7 +6234,7 @@ pool = ['alpha/gpt-5.4', 'alpha/gpt-5.4-mini', 'beta/org/third', 'gamma/locked']
         let parent = l.spec.parent.clone().unwrap();
         let mut seen = std::collections::BTreeMap::<String, usize>::new();
         for _ in 0..400 {
-            let (ep, route, _, _) = select_profile_worker(&l, r, &parent, BriefNeeds::new("", ""), None, None, &mut Default::default()).unwrap();
+            let (ep, route, _, _) = select_profile_worker(&l, r, &parent, BriefNeeds::new("", ""), None, None, Difficulty::Easy, 0, &mut Default::default()).unwrap();
             assert_eq!(route.source.as_deref(), Some("auto"));
             *seen.entry(format!("{}/{}", ep.account_id, ep.model)).or_default() += 1;
         }
@@ -6052,7 +6244,7 @@ pool = ['alpha/gpt-5.4', 'alpha/gpt-5.4-mini', 'beta/org/third', 'gamma/locked']
         // The decision service picked gamma: its endpoint fails, so a random
         // remaining worker runs instead and the brief says why.
         let mut diagnostics = Default::default();
-        let (ep, route, fallbacks, note) = select_profile_worker(&l, r, &parent, BriefNeeds::new("", ""), None, Some("gamma/locked".into()), &mut diagnostics).unwrap();
+        let (ep, route, fallbacks, note) = select_profile_worker(&l, r, &parent, BriefNeeds::new("", ""), None, Some("gamma/locked".into()), Difficulty::Easy, 0, &mut diagnostics).unwrap();
         assert_ne!(ep.account_id, "gamma");
         assert_eq!(route.source.as_deref(), Some("auto"));
         assert_eq!(note.as_deref(), Some("decision fallback: gamma/locked: endpoint unavailable"));
@@ -6674,7 +6866,7 @@ pool = ['alpha/gpt-5.4', 'alpha/gpt-5.4-mini', 'beta/org/third', 'gamma/locked']
     #[test]
     fn m4_capability_checks_and_context_warning() {
         let (_, _, _, ep) = crate::worker_routing::tests::fixture();
-        let mut model = WorkerModel { id: "tiny".into(), account: ep.account_id, model: ep.model, tags: crate::models::Tags::EMPTY, context: Some(100) };
+        let mut model = WorkerModel { id: "tiny".into(), account: ep.account_id, model: ep.model, tags: crate::models::Tags::EMPTY, context: Some(100), max_difficulty: Difficulty::Medium };
         model.tags.vision = Some(false);
         assert!(BriefNeeds::new("![photo](a.png)", "").check(&model).unwrap_err().contains("vision"));
         assert!(BriefNeeds::new("read metadata from a.png", "").check(&model).is_ok());
@@ -6743,7 +6935,7 @@ pool = ['alpha/gpt-5.4', 'alpha/gpt-5.4-mini', 'beta/org/third', 'gamma/locked']
             l.program.clone(),
         )
         .execute(
-            json!({"task": "slow task", "background": true}),
+            with_contract(json!({"task": "slow task", "background": true})),
             &ToolContext { cwd: cwd.clone() },
         )
         .await
@@ -6771,7 +6963,7 @@ pool = ['alpha/gpt-5.4', 'alpha/gpt-5.4-mini', 'beta/org/third', 'gamma/locked']
         let tool = AgentTool::with_parts(l.registry.clone(), l.spec.clone(), l.program.clone());
         let start = std::time::Instant::now();
         let out = tool
-            .execute(json!({"task": "slow task"}), &ToolContext { cwd: cwd.clone() })
+            .execute(with_contract(json!({"task": "slow task"})), &ToolContext { cwd: cwd.clone() })
             .await
             .expect("in-band dispatch");
         assert!(start.elapsed() < Duration::from_secs(30), "must not block on the child");
@@ -6789,7 +6981,7 @@ pool = ['alpha/gpt-5.4', 'alpha/gpt-5.4-mini', 'beta/org/third', 'gamma/locked']
         let l = launcher(&format!("echo '{OK_ENV}'"), 8, 4);
         let tool = AgentTool::with_parts(l.registry.clone(), l.spec.clone(), l.program.clone());
         let out = tool
-            .execute(json!({"tasks": [{"task": "t1"}], "background": true}), &ToolContext { cwd: cwd.clone() })
+            .execute(with_contract(json!({"tasks": [{"task": "t1"}], "background": true})), &ToolContext { cwd: cwd.clone() })
             .await
             .expect("background is valid in parallel mode");
         assert!(!out.is_error, "{}", out.content);
@@ -6986,7 +7178,7 @@ pool = ['alpha/gpt-5.4', 'alpha/gpt-5.4-mini', 'beta/org/third', 'gamma/locked']
             description: None,
             isolation: None,
             name: None,
-            scope: Vec::new(), difficulty: None, plan: None,
+            scope: Vec::new(), plan: test_plan(),
         };
         let out = run_item(&l, &item, &item.task, AgentScope::Project, &cwd).await;
         assert!(out.is_error);
@@ -7004,7 +7196,7 @@ pool = ['alpha/gpt-5.4', 'alpha/gpt-5.4-mini', 'beta/org/third', 'gamma/locked']
             description: None,
             isolation: None,
             name: None,
-            scope: Vec::new(), difficulty: None, plan: None,
+            scope: Vec::new(), plan: test_plan(),
         };
         let out = run_item(&l, &item, &item.task, AgentScope::Project, &cwd).await;
         assert!(out.is_error);
@@ -7112,18 +7304,18 @@ pool = ['alpha/gpt-5.4', 'alpha/gpt-5.4-mini', 'beta/org/third', 'gamma/locked']
     }
 
     fn scoped(name: &str, scope: &[&str]) -> AgentItem {
-        let mut it = parse_item(&json!({"task": "t", "name": name}), "tasks[0]").unwrap();
+        let mut it = parse_item(&with_contract(json!({"task": "t", "name": name})), "tasks[0]").unwrap();
         it.scope = scope.iter().map(|s| s.to_string()).collect();
         it
     }
 
     #[test]
     fn m5_scope_parses_and_rejects_bad_shapes() {
-        let it = parse_item(&json!({"task": "t", "scope": ["src/a/**", "README.md"]}), "tasks[0]").unwrap();
+        let it = parse_item(&with_contract(json!({"task": "t", "scope": ["src/a/**", "README.md"]})), "tasks[0]").unwrap();
         assert_eq!(it.scope, vec!["src/a/**", "README.md"]);
-        assert!(parse_item(&json!({"task": "t", "scope": "src/**"}), "tasks[0]").unwrap_err().contains("tasks[0].scope"));
-        assert!(parse_item(&json!({"task": "t", "scope": [""]}), "tasks[0]").is_err());
-        assert!(parse_item(&json!({"task": "t", "scope": [1]}), "tasks[0]").is_err());
+        assert!(parse_item(&with_contract(json!({"task": "t", "scope": "src/**"})), "tasks[0]").unwrap_err().contains("tasks[0].scope"));
+        assert!(parse_item(&with_contract(json!({"task": "t", "scope": [""]})), "tasks[0]").is_err());
+        assert!(parse_item(&with_contract(json!({"task": "t", "scope": [1]})), "tasks[0]").is_err());
         let props = &AgentTool::default().spec().parameters["properties"]["tasks"]["items"]["properties"];
         assert_eq!(props["scope"]["type"], "array");
         assert_eq!(props["isolation"]["enum"], json!(["worktree"]));
@@ -7369,10 +7561,10 @@ postbatch_command = "echo postbatch >> '{}'; test -f file-a1.txt && echo integra
         let tool = AgentTool::with_parts(l.registry.clone(), l.spec.clone(), l.program.clone());
         let ctx = ToolContext { cwd: repo.clone() };
 
-        let bg = tool.execute(json!({"task": "slow", "background": true, "isolation": "worktree"}), &ctx).await.unwrap();
+        let bg = tool.execute(with_contract(json!({"task": "slow", "background": true, "isolation": "worktree"})), &ctx).await.unwrap();
         assert!(!bg.is_error, "{}", bg.content);
-        let out = tool.execute(json!({"tasks": [
-            {"task": "a", "isolation": "worktree"}, {"task": "b", "isolation": "worktree"}]}), &ctx).await.unwrap();
+        let out = tool.execute(with_contract(json!({"tasks": [
+            {"task": "a", "isolation": "worktree"}, {"task": "b", "isolation": "worktree"}]})), &ctx).await.unwrap();
         assert!(!out.is_error, "{}", out.content);
         assert!(out.content.contains("integration verify after 2 merge(s): deferred (Fast)"), "{}", out.content);
         assert_eq!(out.metadata.as_ref().unwrap()["integration_verify"], "deferred");
@@ -7408,8 +7600,8 @@ postbatch_command = "echo postbatch >> '{}'; test -f file-a1.txt && echo integra
         let l = fast_launcher(&script, checks.path(), &format!(
             "[verify]\npostbatch_command = '''echo check >> '{}' '''\n", log.display()));
         let tool = AgentTool::with_parts(l.registry.clone(), l.spec.clone(), l.program.clone());
-        let out = tool.execute(json!({"chain": [
-            {"task": "a", "isolation": "worktree"}, {"task": "b {previous}", "isolation": "worktree"}]}),
+        let out = tool.execute(with_contract(json!({"chain": [
+            {"task": "a", "isolation": "worktree"}, {"task": "b {previous}", "isolation": "worktree"}]})),
             &ToolContext { cwd: repo.clone() }).await.unwrap();
         assert!(!out.is_error, "{}", out.content);
         assert!(out.content.contains("deferred (Fast)") && !out.content.contains("integration verify on"), "{}", out.content);
@@ -7436,7 +7628,7 @@ postbatch_command = "echo postbatch >> '{}'; test -f file-a1.txt && echo integra
             log.display(), started.display(), release.display()));
         let tool = AgentTool::with_parts(l.registry.clone(), l.spec.clone(), l.program.clone());
         let ctx = ToolContext { cwd: repo.clone() };
-        let single = json!({"task": "t", "isolation": "worktree"});
+        let single = with_contract(json!({"task": "t", "isolation": "worktree"}));
 
         // a1 cannot merge into a dirty main tree and no waiter retries it.
         std::fs::write(repo.join("README.md"), "user is editing\n").unwrap();
@@ -7512,16 +7704,16 @@ postbatch_command = "echo postbatch >> '{}'; test -f file-a1.txt && echo integra
         };
 
         // a1 is read-only by its allowlist: not watched, even though it wrote.
-        let out = tool.execute(json!({"task": "t", "tools": ["read"]}), &ctx).await.unwrap();
+        let out = tool.execute(with_contract(json!({"task": "t", "tools": ["read"]})), &ctx).await.unwrap();
         assert!(!out.is_error, "{}", out.content);
         quiet("read-only worker");
         // a2 may write but changes nothing.
-        tool.execute(json!({"task": "t"}), &ctx).await.unwrap();
+        tool.execute(with_contract(json!({"task": "t"})), &ctx).await.unwrap();
         quiet("unchanged tree");
         let mut checks_run = 0;
         for (id, what) in [("a3", "tracked edit"), ("a4", "further edit to a modified file"),
                            ("a5", "new untracked file"), ("a6", "rewritten untracked file")] {
-            tool.execute(json!({"task": "t"}), &ctx).await.unwrap();
+            tool.execute(with_contract(json!({"task": "t"})), &ctx).await.unwrap();
             let line = fast_report(&l.registry, &mut String::new(), 20).await;
             assert!(line.contains(&format!("after 0 merge(s) and 1 direct change(s) ({id}): passed")), "{what}: {line}");
             checks_run += 1;
@@ -7543,7 +7735,7 @@ postbatch_command = "echo postbatch >> '{}'; test -f file-a1.txt && echo integra
             "[workers]\nmerge_wait_minutes = 1\n[verify]\npostbatch_command = '''ls file-*.txt >> '{}' '''\n", log.display()));
         let tool = AgentTool::with_parts(l.registry.clone(), l.spec.clone(), l.program.clone());
         std::fs::write(repo.join("README.md"), "user is editing\n").unwrap();
-        let out = tool.execute(json!({"task": "t", "isolation": "worktree"}), &ToolContext { cwd: repo.clone() }).await.unwrap();
+        let out = tool.execute(with_contract(json!({"task": "t", "isolation": "worktree"})), &ToolContext { cwd: repo.clone() }).await.unwrap();
         assert_eq!(out.metadata.as_ref().unwrap()["worktree_outcome"], "pending");
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert!(!log.exists());
@@ -8278,7 +8470,7 @@ postbatch_command = "echo postbatch >> '{}'; test -f file-a1.txt && echo integra
         #[tokio::test]
         async fn foreground_single_survives_esc_and_reports_later() {
             let rig = Rig::new("esc-single");
-            let call = rig.call(json!({"task": "long", "background": false}));
+            let call = rig.call(with_contract(json!({"task": "long", "background": false})));
             rig.started("a1").await;
             Rig::esc(call).await;
 
@@ -8297,7 +8489,7 @@ postbatch_command = "echo postbatch >> '{}'; test -f file-a1.txt && echo integra
         #[tokio::test]
         async fn foreground_parallel_survives_esc_and_reports_later() {
             let rig = Rig::new("esc-par");
-            let call = rig.call(json!({"tasks": [{"task": "one"}, {"task": "two"}], "background": false}));
+            let call = rig.call(with_contract(json!({"tasks": [{"task": "one"}, {"task": "two"}], "background": false})));
             rig.started("a1").await;
             rig.started("a2").await;
             Rig::esc(call).await;
@@ -8320,7 +8512,7 @@ postbatch_command = "echo postbatch >> '{}'; test -f file-a1.txt && echo integra
         #[tokio::test]
         async fn foreground_chain_survives_esc_and_later_steps_still_run() {
             let rig = Rig::new("esc-chain");
-            let call = rig.call(json!({"chain": [{"task": "first"}, {"task": "second after {previous}"}], "background": false}));
+            let call = rig.call(with_contract(json!({"chain": [{"task": "first"}, {"task": "second after {previous}"}], "background": false})));
             rig.started("a1").await;
             Rig::esc(call).await;
 
@@ -8366,9 +8558,9 @@ postbatch_command = "echo postbatch >> '{}'; test -f file-a1.txt && echo integra
         #[tokio::test]
         async fn background_parallel_returns_at_once_and_reports_individually() {
             let rig = Rig::new("bg-par");
-            let call = rig.call(json!({"tasks": [
+            let call = rig.call(with_contract(json!({"tasks": [
                 {"task": "one", "name": "Curie"}, {"task": "two"}, {"task": "three", "description": "third job"}
-            ]}));
+            ]})));
             let v = returns_fast(call).await;
             let agents = v["agents"].as_array().unwrap();
             assert_eq!(agents.len(), 3, "{v}");
@@ -8399,10 +8591,10 @@ postbatch_command = "echo postbatch >> '{}'; test -f file-a1.txt && echo integra
         #[tokio::test]
         async fn background_chain_returns_at_once_and_runs_steps_in_order() {
             let rig = Rig::new("bg-chain");
-            let call = rig.call(json!({"chain": [
+            let call = rig.call(with_contract(json!({"chain": [
                 {"task": "first", "description": "gather facts"},
                 {"task": "second sees: {previous}", "description": "use facts"}
-            ]}));
+            ]})));
             let v = returns_fast(call).await;
             assert_eq!(v["chain"].as_str(), Some("c1"), "{v}");
             assert_eq!(v["steps"].as_array().unwrap().len(), 2, "{v}");
@@ -8438,9 +8630,9 @@ postbatch_command = "echo postbatch >> '{}'; test -f file-a1.txt && echo integra
         #[tokio::test]
         async fn background_chain_stops_at_first_failure() {
             let rig = Rig::new("bg-chain-fail");
-            let call = rig.call(json!({"chain": [
+            let call = rig.call(with_contract(json!({"chain": [
                 {"task": "first"}, {"task": "second", "agent": "no-such-agent-here"}, {"task": "third"}
-            ]}));
+            ]})));
             returns_fast(call).await;
             rig.started("a1").await;
             rig.release("a1");
@@ -8457,7 +8649,7 @@ postbatch_command = "echo postbatch >> '{}'; test -f file-a1.txt && echo integra
         #[tokio::test]
         async fn stop_agent_on_a_background_chain_step_cancels_the_rest() {
             let rig = Rig::new("bg-chain-stop");
-            let call = rig.call(json!({"chain": [{"task": "first"}, {"task": "second"}, {"task": "third"}]}));
+            let call = rig.call(with_contract(json!({"chain": [{"task": "first"}, {"task": "second"}, {"task": "third"}]})));
             returns_fast(call).await;
             rig.started("a1").await;
             let tool = crate::tool::agent_ctl::StopAgentTool::with_registry(rig.l.registry.clone());
@@ -8477,7 +8669,7 @@ postbatch_command = "echo postbatch >> '{}'; test -f file-a1.txt && echo integra
         #[tokio::test]
         async fn stopping_the_chain_id_stops_the_chain() {
             let rig = Rig::new("bg-chain-stop-id");
-            returns_fast(rig.call(json!({"chain": [{"task": "first"}, {"task": "second"}]}))).await;
+            returns_fast(rig.call(with_contract(json!({"chain": [{"task": "first"}, {"task": "second"}]})))).await;
             rig.started("a1").await;
             rig.l.registry.stop("c1").unwrap();
             let text = reports_until(&rig, "the chain notice", |t| t.contains("[chain c1 finished")).await;
@@ -8501,7 +8693,7 @@ postbatch_command = "echo postbatch >> '{}'; test -f file-a1.txt && echo integra
         #[tokio::test]
         async fn background_true_survives_esc() {
             let rig = Rig::new("esc-bg");
-            let call = rig.call(json!({"task": "long", "background": true}));
+            let call = rig.call(with_contract(json!({"task": "long", "background": true})));
             // The call returns at once; wait for the child, then "Esc".
             rig.started("a1").await;
             Rig::esc(call).await;
@@ -8514,7 +8706,7 @@ postbatch_command = "echo postbatch >> '{}'; test -f file-a1.txt && echo integra
         #[tokio::test]
         async fn an_uncancelled_foreground_call_returns_its_result_and_reports_nothing() {
             let rig = Rig::new("fg-normal");
-            let call = rig.call(json!({"task": "long", "background": false}));
+            let call = rig.call(with_contract(json!({"task": "long", "background": false})));
             rig.started("a1").await;
             rig.release("a1");
             let out = call.await.unwrap().unwrap();
@@ -8529,7 +8721,7 @@ postbatch_command = "echo postbatch >> '{}'; test -f file-a1.txt && echo integra
         async fn without_the_tui_flag_a_foreground_call_dies_with_its_caller() {
             let rig = Rig::new("fg-nodetach");
             rig.l.registry.set_detach_foreground(false);
-            let call = rig.call(json!({"task": "long", "background": false}));
+            let call = rig.call(with_contract(json!({"task": "long", "background": false})));
             rig.started("a1").await;
             let (child, grandchild) = (rig.child_pid("a1"), rig.grandchild("a1"));
             Rig::esc(call).await;
@@ -8541,7 +8733,7 @@ postbatch_command = "echo postbatch >> '{}'; test -f file-a1.txt && echo integra
         #[tokio::test]
         async fn stop_by_id_after_esc_kills_the_whole_group_and_reports_stopped() {
             let rig = Rig::new("stop-id");
-            let call = rig.call(json!({"task": "long", "background": false}));
+            let call = rig.call(with_contract(json!({"task": "long", "background": false})));
             rig.started("a1").await;
             Rig::esc(call).await;
             assert_alive(&rig, &["a1"]);
@@ -8563,7 +8755,7 @@ postbatch_command = "echo postbatch >> '{}'; test -f file-a1.txt && echo integra
         #[tokio::test]
         async fn stop_agent_tool_does_not_wait_for_the_others() {
             let rig = Rig::new("stop-tool");
-            let call = rig.call(json!({"tasks": [{"task": "one"}, {"task": "two"}], "background": false}));
+            let call = rig.call(with_contract(json!({"tasks": [{"task": "one"}, {"task": "two"}], "background": false})));
             rig.started("a1").await;
             rig.started("a2").await;
             Rig::esc(call).await;
@@ -8585,7 +8777,7 @@ postbatch_command = "echo postbatch >> '{}'; test -f file-a1.txt && echo integra
         #[tokio::test]
         async fn stop_all_after_esc_stops_every_parallel_agent() {
             let rig = Rig::new("stop-all");
-            let call = rig.call(json!({"tasks": [{"task": "one"}, {"task": "two"}], "background": false}));
+            let call = rig.call(with_contract(json!({"tasks": [{"task": "one"}, {"task": "two"}], "background": false})));
             rig.started("a1").await;
             rig.started("a2").await;
             Rig::esc(call).await;
@@ -8605,7 +8797,7 @@ postbatch_command = "echo postbatch >> '{}'; test -f file-a1.txt && echo integra
         #[tokio::test]
         async fn stopping_a_chain_step_ends_the_chain() {
             let rig = Rig::new("stop-chain");
-            let call = rig.call(json!({"chain": [{"task": "first"}, {"task": "second"}], "background": false}));
+            let call = rig.call(with_contract(json!({"chain": [{"task": "first"}, {"task": "second"}], "background": false})));
             rig.started("a1").await;
             Rig::esc(call).await;
 
@@ -8623,7 +8815,7 @@ postbatch_command = "echo postbatch >> '{}'; test -f file-a1.txt && echo integra
         #[tokio::test]
         async fn stopping_an_awaited_foreground_agent_returns_to_the_caller() {
             let rig = Rig::new("stop-awaited");
-            let call = rig.call(json!({"task": "long", "background": false}));
+            let call = rig.call(with_contract(json!({"task": "long", "background": false})));
             rig.started("a1").await;
             rig.l.registry.stop("a1").unwrap();
             let out = call.await.unwrap().unwrap();
@@ -8638,7 +8830,7 @@ postbatch_command = "echo postbatch >> '{}'; test -f file-a1.txt && echo integra
         #[tokio::test]
         async fn quit_stops_detached_agents_and_closes_the_door() {
             let rig = Rig::new("quit");
-            let call = rig.call(json!({"chain": [{"task": "first"}, {"task": "second"}], "background": false}));
+            let call = rig.call(with_contract(json!({"chain": [{"task": "first"}, {"task": "second"}], "background": false})));
             rig.started("a1").await;
             Rig::esc(call).await;
             let (child, grandchild) = (rig.child_pid("a1"), rig.grandchild("a1"));

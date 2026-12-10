@@ -1356,7 +1356,7 @@ pub(crate) mod tests {
         let mut tags = crate::models::Tags::EMPTY;
         tags.tier = tier;
         tags.tools = Some(true);
-        WorkerModel { id: id.into(), account: account.into(), model: model.into(), tags, context: Some(200_000) }
+        WorkerModel { id: id.into(), account: account.into(), model: model.into(), tags, context: Some(200_000), max_difficulty: crate::worker_routing::default_max_difficulty(model) }
     }
 
     pub(crate) fn catalogue() -> Vec<WorkerModel> {

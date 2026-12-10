@@ -338,7 +338,7 @@ pub async fn summarize_via_provider(
 /// into the UPDATE prompt for incremental compaction.
 pub(crate) const PRIOR_SUMMARY_PREFIX: &str = "[Prior conversation summary]\n\n";
 
-/// Brief file of a delegated worker whose dispatch plan and progress-format
+/// Brief file of a delegated worker whose dispatch plan and step delivery
 /// instruction must survive every compaction. Set once per worker process by
 /// `--brief` runs; unset everywhere else.
 static PINNED_BRIEF: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
@@ -775,7 +775,7 @@ mod tests {
 
     fn pin_text() -> String {
         format!(
-            "{}\n\n## Plan\n\n1. alpha step\n2. beta step\nReport `[progress k/2]`.\n",
+            "{}\n\n## Plan\n\n1. alpha step\n2. beta step\nCall `step_done` immediately.\n",
             crate::agent::brief::PINNED_HEADER
         )
     }
@@ -787,7 +787,7 @@ mod tests {
         assert!(!res.used_llm);
         let head = first_text(&ctx);
         assert!(head.contains("earlier messages truncated"));
-        assert!(head.contains("1. alpha step") && head.contains("[progress k/2]"));
+        assert!(head.contains("1. alpha step") && head.contains("Call `step_done` immediately"));
         // The session entry replays the same text.
         assert!(res.summary.contains("2. beta step"));
     }

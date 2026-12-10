@@ -531,7 +531,9 @@ agent 都在后台跑，所以编排者派完活就把这一轮还给你，而�
 `stop_agent`、退出 nanopi。单独输入 `/agents` 会打开一个选择器，列出本次运行的所有
 agent（包括已结束的）；按 <kbd>Enter</kbd> 打开只读面板，`/agents <id>` 直接打开同一面板。
 面板默认显示该 agent 的**派发任务**（归档 `brief.md` 的 `## Task` 原文，front matter 里的
-模型、账号、路由字段一律不显示）和 `plan.json` 步骤，缺档或没有计划会直接说明；
+模型、账号、路由字段一律不显示）和 `plan.json` 步骤，缺档或没有计划会直接说明；步骤按目标
+分组，组标题显示目标和「k/n」，已提交的打勾并显示完成时间和摘要第一行，当前步骤高亮，顶部注明
+「进度按计划步骤 1–N 计算」；
 <kbd>Tab</kbd> 依次切换：任务 → 逐次响应（该 agent 自己的请求总耗时、等响应头、接收响应体、
 重试、进行中与未知，不用全局均值）→ 活动 → 时间线 → 时间线明细 → 回到任务。逐次响应页里
 每个请求一行，带序号、时间点、总耗时和结果；`try` 行缩进在下、工具行再缩进一层并标 `tool …`，
@@ -548,6 +550,15 @@ journal 达到大小上限时 ETA 显示未知；面板已知 worker 结束、�
 空输入时按 <kbd>Esc</kbd> 或输入 `/agents close` 关闭；
 `/agents list` 简洁列出本次运行的全部 agent，分为进行中（含排队）和已结束两组；
 已知代号下方附有中文人物简传。详见 [docs/agents.md](docs/agents.md)。
+
+**worker 逐步交付。** 每次派发都带 `goals`（各自的验收标准）和 1–12 步的计划，每步归属一个
+目标。worker 完成一步就调用 `step_done({step, summary, files?, checks?})`，nanopi 把它写成归档里的
+`steps/NN.md`，并在时间线里记一条 `step` 事件。worker 结束时（完成、停止或失败）nanopi 用这些文件
+生成 `report.md`：按目标分节，列出验收标准和所属步骤（已提交的链接到步骤文件，未提交的标「incomplete」），
+写明状态与 `Completed k/N`，最后附 agent 自己的总结。已提交步骤少于计划时记为 `steps_unreported`。
+确定性 watchdog 另有 `step_stalled`：预期单步用时 = 已用时 ÷ 已完成步数（第一步前按 15 分钟），
+距上次提交（或开始）超过 max(预期×3, 20 分钟) 为 info；同时 10 分钟既无工具输出也无模型内容则为 warn。
+步骤提交也算 `no_progress` 的进展。
 
 并行写代码的 agent 可以各自用一个 git worktree（`isolation: "worktree"`），
 结束后经合并队列逐个合并，有冲突则保留分支交给你处理。详见

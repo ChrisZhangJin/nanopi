@@ -261,6 +261,8 @@ struct BodyState {
     guard: Option<crate::agent::worker_timeline::SpanGuard>,
     /// Raw body bytes received so far.
     total: u64,
+    /// Monotone timestamp of actual model content, excluding keepalives.
+    last_content: Option<u64>,
     /// The adapter saw the protocol's end marker.
     complete: bool,
 }
@@ -269,7 +271,8 @@ impl BodyState {
     fn end(&mut self, outcome: crate::agent::worker_timeline::Outcome, cause: Option<crate::provider::Cause>) {
         use crate::agent::worker_timeline::Fields;
         if let Some(span) = self.guard.take() {
-            span.end(outcome, Fields { bytes: Some(self.total), cause, ..Fields::default() });
+            let quiet_ms = self.last_content.map(|at| crate::agent::worker_timeline::mono_now().saturating_sub(at));
+            span.end(outcome, Fields { bytes: Some(self.total), quiet_ms, cause, ..Fields::default() });
         }
     }
 }
@@ -430,7 +433,7 @@ where
         last_content: u64,
         classify: SseContent,
     }
-    let shared = std::sync::Arc::new(std::sync::Mutex::new(BodyState { guard: Some(guard), total: 0, complete: false }));
+    let shared = std::sync::Arc::new(std::sync::Mutex::new(BodyState { guard: Some(guard), total: 0, last_content: None, complete: false }));
     let state = State { content: 0, reported: 0, last_content: mono_now(), classify: SseContent::default() };
     let stream = Box::pin(futures_util::stream::unfold(
         (Box::pin(stream), shared.clone(), state, progress),
@@ -445,6 +448,7 @@ where
                     if content > 0 {
                         st.content = st.content.saturating_add(content);
                         st.last_content = now;
+                        body.last_content = Some(now);
                     }
                     if let Some(span) = body.guard.as_ref() {
                         // `quiet_ms` = time since the last content byte; the

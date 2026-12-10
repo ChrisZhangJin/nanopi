@@ -53,6 +53,9 @@ pub struct AgentTimelineCache {
     /// `unknown_high` share computed from the in-memory lines (finding 10).
     /// Travels with the read like `recorded`.
     unknown_cache: UnknownCache,
+    /// Step count of `plan.json`, read once on the blocking pool.
+    planned_steps: Option<Option<u64>>,
+    terminal_steps: Option<(u64, u64)>,
 }
 
 /// What one blocking timeline read hands back to the UI tick.
@@ -67,6 +70,8 @@ type TimelineRead = (
     RecordedCalls,
     TranscriptDurations,
     UnknownCache,
+    Option<u64>,
+    Option<(u64, u64)>,
 );
 
 /// `(process, span id)` of the active tool call a [`ToolExpect`] is for.
@@ -254,12 +259,16 @@ pub fn poll_timelines(state: &mut WatchdogState, snapshot: &[AgentEntry], visibl
             durations: TranscriptDurations::default(),
             final_read: false,
             unknown_cache: UnknownCache::default(),
+            planned_steps: None,
+            terminal_steps: None,
         });
         // Collect a finished read first: it hands back the reader and lines.
         if cache.pending.as_ref().is_some_and(|h| h.is_finished()) {
             if let Some(handle) = cache.pending.take() {
                 match futures_util::FutureExt::now_or_never(handle) {
-                    Some(Ok((reader, lines, view, counters, runs, expect, unknown, seen, durations, unknown_cache))) => {
+                    Some(Ok((reader, lines, view, counters, runs, expect, unknown, seen, durations, unknown_cache, planned, terminal_steps))) => {
+                        cache.planned_steps = Some(planned);
+                        cache.terminal_steps = terminal_steps;
                         cache.recorded = seen;
                         cache.durations = durations;
                         cache.unknown_cache = unknown_cache;
@@ -276,6 +285,10 @@ pub fn poll_timelines(state: &mut WatchdogState, snapshot: &[AgentEntry], visibl
                 }
             }
         }
+        if live {
+            cache.final_read = false;
+            cache.terminal_steps = None;
+        }
         let due = if live { timeline_scan_due(cache.last_read, now, is_visible, true) } else { !cache.final_read };
         if cache.pending.is_some() || !due {
             continue;
@@ -291,6 +304,7 @@ pub fn poll_timelines(state: &mut WatchdogState, snapshot: &[AgentEntry], visibl
         let mut durations = std::mem::take(&mut cache.durations);
         let mut unknown_cache = std::mem::take(&mut cache.unknown_cache);
         let prev_expect = cache.expect.clone();
+        let known_plan = cache.planned_steps;
         cache.pending = Some(tokio::task::spawn_blocking(move || {
             let view = read_timeline(&dir, &mut reader, &mut lines, now_mono);
             let counters = retry_counters(&lines, now_mono);
@@ -319,7 +333,16 @@ pub fn poll_timelines(state: &mut WatchdogState, snapshot: &[AgentEntry], visibl
             // the lines already in memory — never a full journal re-read
             // (finding 10).
             let unknown = unknown_share(&lines, &mut unknown_cache, Instant::now());
-            (reader, lines, view, counters, runs, expect, unknown, seen, durations, unknown_cache)
+            let planned = known_plan.unwrap_or_else(|| {
+                crate::agent::brief::load_plan(&dir).map(|p| p.steps.len() as u64)
+            });
+            // Terminal completeness follows durable submissions, not the
+            // lossy journal (or just the latest continuation's records).
+            let terminal_steps = planned.filter(|_| !live).map(|total| {
+                let done = crate::agent::brief::submitted_steps(&dir, total as usize).count_ones();
+                (u64::from(done), total)
+            });
+            (reader, lines, view, counters, runs, expect, unknown, seen, durations, unknown_cache, planned, terminal_steps)
         }));
     }
 }
@@ -336,15 +359,16 @@ pub fn poll_timelines(state: &mut WatchdogState, snapshot: &[AgentEntry], visibl
 pub fn scan(state: &mut WatchdogState, snap: &[AgentEntry], now: Instant, idle_secs: Option<u64>) -> ScanOutput {
     let mut out = ScanOutput::default();
     let live = snap.iter().filter(|e| !e.state.is_terminal()).count();
-    if live == 0 {
-        // Nothing live: no info is current any more.
+    let terminal = state.cfg.enabled && snap.iter().any(|e| e.state.is_terminal()
+        && state.timelines.get(&e.id).is_some_and(|c| c.terminal_steps.is_some()));
+    if live == 0 && !terminal {
         state.info.clear();
     }
-    if !warning_scan_due(state.scan_at, now, live) {
+    if !warning_scan_due(state.scan_at, now, live + usize::from(terminal)) {
         return out;
     }
     state.scan_at = Some(now);
-    let statuses = snapshot(snap, now);
+    let statuses = if live > 0 { snapshot(snap, now) } else { Vec::new() };
     let mut thresholds = Thresholds::from_config(&state.cfg);
     // stream_silence: max(floor, 0.5 x the adapter's idle timeout) (design §3.2).
     thresholds.stream_silence_ms = stream_silence_threshold(thresholds.stream_silence_ms, idle_secs);
@@ -378,6 +402,7 @@ pub fn scan(state: &mut WatchdogState, snap: &[AgentEntry], now: Instant, idle_s
                     // Only worth a read once the process is gone.
                     report_terminal: view_dead
                         && snap.iter().find(|e| e.id == st.id).is_some_and(|e| report_is_terminal(&e.dir)),
+                    planned_steps: cache.and_then(|c| c.planned_steps.flatten()),
                     ..Default::default()
                 };
                 findings.extend(evaluate(&ev, &thresholds));
@@ -390,6 +415,15 @@ pub fn scan(state: &mut WatchdogState, snap: &[AgentEntry], now: Instant, idle_s
                     }
                 }
             }
+        }
+    }
+    // steps_unreported: the final archive read found missing submissions.
+    // Info, shown in place even when no other worker is live.
+    if state.cfg.enabled {
+        for entry in snap.iter().filter(|e| e.state.is_terminal()) {
+            let Some(cache) = state.timelines.get(&entry.id) else { continue };
+            let Some((done, total)) = cache.terminal_steps else { continue };
+            findings.extend(super::rules::steps_unreported(&entry.id, cache.view.as_ref(), done, total));
         }
     }
     // Info findings are shown in place only: rebuilt every scan, so a
@@ -467,8 +501,24 @@ mod tests {
                 final_read: false,
                 failure_runs: (0, 0),
                 unknown_cache: UnknownCache::default(),
+                planned_steps: None,
+                terminal_steps: None,
             },
         );
+    }
+
+    #[test]
+    fn terminal_info_is_visible_with_no_live_workers() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = Instant::now();
+        let mut entry = live_entry(dir.path(), now);
+        entry.state = crate::agent_registry::AgentState::Stopped;
+        let mut state = WatchdogState::new(crate::config::WatchdogConfig::default());
+        with_view(&mut state, &entry, LiveView::default());
+        state.timelines.get_mut(&entry.id).unwrap().terminal_steps = Some((1, 2));
+        let out = scan(&mut state, std::slice::from_ref(&entry), now, None);
+        assert!(out.lines.is_empty() && out.registry.is_empty());
+        assert_eq!(state.info_line(&entry.id).as_deref(), Some("⊙ a3: steps_unreported: 1/2 planned steps submitted"));
     }
 
     fn headers_open(started: u64, req: u32, span: u32) -> Vec<TimelineLine> {

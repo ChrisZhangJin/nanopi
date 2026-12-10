@@ -222,6 +222,8 @@ pub enum Kind {
     End,
     /// A rate-limited mid-span sample (bytes, quiet time).
     Progress,
+    /// Worker submitted a plan step; only its ordinal is recorded.
+    Step,
     /// The request `(req, try)` succeeded: clears its retry marker.
     Recovered,
     /// The writer stopped recording detail: the journal is capped.
@@ -316,6 +318,7 @@ pub enum ToolKind {
     Grep,
     Ls,
     Agent,
+    StepDone,
     JobStart,
     JobOutput,
     JobWait,
@@ -338,6 +341,7 @@ impl ToolKind {
             "grep" => Self::Grep,
             "ls" => Self::Ls,
             "agent" => Self::Agent,
+            "step_done" => Self::StepDone,
             "job_start" => Self::JobStart,
             "job_output" => Self::JobOutput,
             "job_wait" => Self::JobWait,
@@ -365,6 +369,7 @@ impl ToolKind {
             Self::Grep => "grep",
             Self::Ls => "ls",
             Self::Agent => "agent",
+            Self::StepDone => "step_done",
             Self::JobStart => "job_start",
             Self::JobOutput => "job_output",
             Self::JobWait => "job_wait",
@@ -412,6 +417,9 @@ pub struct TimelineLine {
     pub mono: u64,
     /// Record kind.
     pub k: Kind,
+    /// 1-based plan step number for a `step` record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<u8>,
     /// Execution this record belongs to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dispatch: Option<Id>,
@@ -507,6 +515,7 @@ impl TimelineLine {
             at: mono,
             mono,
             k,
+            step: None,
             dispatch: None,
             target_proc: None,
             attempt: None,
@@ -811,6 +820,7 @@ impl Inner {
             at: at_now(),
             mono: mono_now(),
             k,
+            step: None,
             dispatch: self.dispatch,
             target_proc: None,
             attempt: None,
@@ -955,6 +965,19 @@ impl TimelineWriter {
                 None => Self::default(),
             })
             .clone()
+    }
+
+    /// Prefer the child's adopted identity. A standalone `--brief` run
+    /// has no supervisor-provided writer, so use its archive directly.
+    pub(crate) fn for_worker_archive(dir: &Path) -> Self {
+        let worker = Self::global();
+        if worker.inner.as_ref().is_some_and(|inner| {
+            fs::canonicalize(&inner.dir).is_ok_and(|path| path == dir)
+        }) {
+            worker
+        } else {
+            Self::for_dir(dir)
+        }
     }
 
     /// Writer for a child's directory, for the supervisor side (queue,
@@ -1117,6 +1140,14 @@ impl TimelineWriter {
         if let Some(inner) = &self.inner {
             let mut line = inner.line(Kind::Boot);
             line.anchor_mono = anchor_now();
+            inner.send(line);
+        }
+    }
+
+    pub(crate) fn step(&self, num: u8) {
+        if let Some(inner) = &self.inner {
+            let mut line = inner.line(Kind::Step);
+            line.step = Some(num);
             inner.send(line);
         }
     }
@@ -1830,7 +1861,7 @@ fn admit(len: u64, soft: bool, cap_sent: bool, line: &TimelineLine, caps: &Caps)
         // and run boundaries carry no `ph`, so only a span `end` is filtered
         // by phase importance.
         return match line.k {
-            Kind::RunEnd | Kind::ProcExit | Kind::Recovered => true,
+            Kind::RunEnd | Kind::ProcExit | Kind::Recovered | Kind::Step => true,
             Kind::End => line.ph.is_some_and(Phase::important),
             _ => false,
         };
@@ -3612,6 +3643,15 @@ pub struct LiveView {
     /// watchdog wait out a continuation before calling the process dead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exited_ms: Option<u64>,
+    /// Distinct plan steps submitted in this archive (`step` records).
+    #[serde(default)]
+    pub steps_done: u64,
+    /// Since the last `step` record, or since the run started.
+    #[serde(default)]
+    pub step_age_ms: u64,
+    /// Since the last tool output or model content.
+    #[serde(default)]
+    pub output_age_ms: u64,
 }
 
 impl Default for LiveView {
@@ -3636,6 +3676,9 @@ impl Default for LiveView {
             clock_jump: false,
             has_worker: false,
             exited_ms: None,
+            steps_done: 0,
+            step_age_ms: 0,
+            output_age_ms: 0,
         }
     }
 }
@@ -3881,6 +3924,27 @@ pub fn live_view(lines: &[TimelineLine], now_mono: u64) -> LiveView {
         .find(|r| r.line.k == Kind::RunStart)
         .map_or_else(|| all.first().map_or(now, |r| r.mono), |r| r.mono);
     view.elapsed_ms = age(now, start);
+    let steps: std::collections::BTreeSet<u8> =
+        lines.iter().filter(|l| l.k == Kind::Step).filter_map(|l| l.step)
+            .filter(|&n| (1..=super::brief::PLAN_MAX_STEPS as u8).contains(&n)).collect();
+    view.steps_done = steps.len() as u64;
+    let last_step = all.iter().filter(|r| r.line.k == Kind::Step).map(|r| r.mono).max();
+    view.step_age_ms = age(now, last_step.unwrap_or(start));
+    let output = all
+        .iter()
+        .filter_map(|r| match r.line.k {
+            Kind::Progress if r.line.bytes.is_some() || r.line.out_bytes.is_some() => {
+                Some(r.mono - as_i64(r.line.quiet_ms.unwrap_or(0)))
+            }
+            Kind::End if r.line.ph == Some(Phase::Body) => {
+                r.line.quiet_ms.map(|quiet| r.mono - as_i64(quiet))
+            }
+            Kind::End if matches!(r.line.ph, Some(Phase::Tool | Phase::Exec | Phase::Job))
+                && r.line.out_bytes.unwrap_or(0) > 0 => Some(r.mono),
+            _ => None,
+        })
+        .max();
+    view.output_age_ms = age(now, output.unwrap_or(start));
     view
 }
 
@@ -3894,7 +3958,7 @@ fn age(now: i64, then: i64) -> u64 {
 /// finding 5) is liveness, not progress.
 fn progress_evidence(line: &TimelineLine) -> bool {
     match line.k {
-        Kind::Boot | Kind::RunStart | Kind::Recovered => true,
+        Kind::Boot | Kind::RunStart | Kind::Recovered | Kind::Step => true,
         Kind::Begin | Kind::End => true,
         Kind::Progress => line.bytes.is_some() || line.out_bytes.is_some(),
         _ => false,

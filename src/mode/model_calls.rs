@@ -945,7 +945,12 @@ mod tests {
     }
 
     fn plan(min: Option<u64>, max: Option<u64>) -> DispatchPlan {
-        DispatchPlan { v: 1, steps: vec!["a".into(), "b".into()], estimated_calls: Some(EstimatedCalls { min, max }) }
+        DispatchPlan {
+            v: 2,
+            goals: vec![crate::agent::brief::DispatchGoal { goal: "g".into(), acceptance: "ok".into() }],
+            steps: ["a", "b"].map(|t| crate::agent::brief::PlanStep { text: t.into(), goal: 1 }).to_vec(),
+            estimated_calls: Some(EstimatedCalls { min, max }),
+        }
     }
 
     /// ETA: unknown without an estimate or with too few samples; a rough,

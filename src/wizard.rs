@@ -2235,7 +2235,7 @@ mod profile_setup_tests {
         let (account, model) = id.split_once('/').unwrap();
         let mut tags = crate::models::Tags::EMPTY;
         tags.tier = tier;
-        crate::worker_routing::WorkerModel { id: id.into(), account: account.into(), model: model.into(), tags, context: None }
+        crate::worker_routing::WorkerModel { id: id.into(), account: account.into(), model: model.into(), tags, context: None, max_difficulty: crate::worker_routing::default_max_difficulty(model) }
     }
 
     fn sample() -> ProfileSetup {

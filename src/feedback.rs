@@ -78,7 +78,9 @@ impl Verdict {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Task difficulty. Ordered `Easy < Medium < Hard`; a dispatch's
+/// difficulty is decided by its plan's step count ([`Difficulty::from_steps`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Difficulty {
     Easy,
@@ -87,6 +89,24 @@ pub enum Difficulty {
 }
 
 impl Difficulty {
+    /// 1–4 steps easy, 5–8 medium, 9–12 (or more) hard.
+    pub fn from_steps(steps: usize) -> Self {
+        match steps {
+            0..=4 => Difficulty::Easy,
+            5..=8 => Difficulty::Medium,
+            _ => Difficulty::Hard,
+        }
+    }
+
+    /// The most plan steps a task of this difficulty may have.
+    pub fn max_steps(self) -> usize {
+        match self {
+            Difficulty::Easy => 4,
+            Difficulty::Medium => 8,
+            Difficulty::Hard => 12,
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Difficulty::Easy => "easy",

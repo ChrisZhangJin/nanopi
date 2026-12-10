@@ -152,8 +152,7 @@ const TIMELINE_CHECK: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Cheap change stamp for a tab: `metadata` only (length, mtime and, for
 /// the journal, its identity), never a file read. Each tab stamps only the
-/// files it reads, so a check costs two `metadata` calls (three on the
-/// model-calls tab, which also reads `plan.json`).
+/// files it reads, including at most 12 canonical step paths on the brief tab.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct TimelineKey {
     journal: Option<(u64, Option<SystemTime>)>,
@@ -162,10 +161,10 @@ struct TimelineKey {
     brief: Option<(u64, Option<SystemTime>)>,
     /// `plan.json`, read by the brief and model-calls tabs.
     plan: Option<(u64, Option<SystemTime>)>,
-    /// The worker's terminal state as the registry knows it (model-calls
-    /// tab only): a worker that ended without a `run_end` in its journal
-    /// must rebuild the page when that state arrives, even though no file
-    /// changed.
+    /// File stamps also catch edits to existing submissions.
+    steps: Option<[(u64, Option<SystemTime>); crate::agent::brief::PLAN_MAX_STEPS]>,
+    /// The brief drops its current-step highlight at terminal state;
+    /// model calls also rebuild then, even without a `run_end` event.
     worker_ended: bool,
     tab: Tab,
 }
@@ -180,7 +179,14 @@ impl TimelineKey {
                 transcript: None,
                 brief: stamp(&dir.join("brief.md")),
                 plan: stamp(&dir.join(crate::agent::brief::PLAN_FILE)),
-                worker_ended: false,
+                steps: {
+                    use crate::agent::brief::{step_file, STEPS_DIR};
+                    let steps = dir.join(STEPS_DIR);
+                    std::fs::symlink_metadata(&steps).ok().filter(|m| m.is_dir()).map(|_| {
+                        std::array::from_fn(|i| stamp(&step_file(&steps, i + 1)).unwrap_or((0, None)))
+                    })
+                },
+                worker_ended,
                 tab,
             },
             Tab::ModelCalls => Self {
@@ -188,10 +194,11 @@ impl TimelineKey {
                 transcript: stamp(transcript),
                 brief: None,
                 plan: stamp(&dir.join(crate::agent::brief::PLAN_FILE)),
+                steps: None,
                 worker_ended,
                 tab,
             },
-            _ => Self { journal: journal(), transcript: stamp(transcript), brief: None, plan: None, worker_ended: false, tab },
+            _ => Self { journal: journal(), transcript: stamp(transcript), brief: None, plan: None, steps: None, worker_ended: false, tab },
         }
     }
 }
@@ -204,7 +211,7 @@ struct TimelineLoad {
     built: Option<TimelineKey>,
     /// The build in flight and the stamp it is building.
     pending: Option<(TimelineKey, tokio::task::JoinHandle<Vec<CardLine>>)>,
-    /// Stamp checks performed (each costs two `metadata` calls; tests).
+    /// Stamp checks performed (tests).
     stats: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// Full rebuilds started (each reads the directory; tests).
     loads: std::sync::Arc<std::sync::atomic::AtomicU64>,
@@ -301,7 +308,7 @@ impl PanelView {
     /// plan, journal, summary, transcript labels), which can mean reading
     /// up to 20 MiB, so:
     /// - a finished background build is collected (memory only);
-    /// - the change stamp — two or three `metadata` calls, no read — is
+    /// - the change stamp — bounded metadata calls, no reads — is
     ///   checked at most once per [`TIMELINE_CHECK`];
     /// - only a changed stamp (or tab) starts a rebuild, on the blocking
     ///   pool, whose lines replace the shown ones when it finishes.
@@ -340,7 +347,7 @@ impl PanelView {
         let build = move || {
             loads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             match tab {
-                Tab::Brief => brief_lines(&dir),
+                Tab::Brief => brief_lines(&dir, worker_ended),
                 Tab::ModelCalls => super::model_calls::lines(&dir, worker_ended),
                 _ => super::agent_detail::timeline_lines(&dir, tab.detail(), TIMELINE_WIDTH),
             }
@@ -453,7 +460,7 @@ fn brief_line(raw: &str) -> String {
 /// fields, accounts and model stay on disk) plus the `plan.json` steps.
 /// Missing archive or missing plan each get their own line; the task is
 /// shown either way. File I/O — call off the UI tick.
-pub fn brief_lines(dir: &Path) -> Vec<CardLine> {
+pub fn brief_lines(dir: &Path, worker_ended: bool) -> Vec<CardLine> {
     use LineKind::*;
     let mut out = Vec::new();
     let l = |kind, text: String| CardLine { kind, text };
@@ -481,16 +488,42 @@ pub fn brief_lines(dir: &Path) -> Vec<CardLine> {
 
     match crate::agent::brief::load_plan(dir) {
         Some(plan) => {
+            let submitted = crate::agent::brief::submitted_steps(dir, plan.steps.len());
             out.push(l(
                 Dim,
                 format!(
-                    "  plan: {} step(s) · estimated {} request(s) (orchestrator's estimate, not a measurement)",
-                    plan.steps.len(),
+                    "  plan: {}/{} steps submitted · estimated {} request(s) (orchestrator's estimate, not a measurement)",
+                    submitted.count_ones(), plan.steps.len(),
                     crate::agent::brief::estimated_calls_label(plan.estimated_calls)
                 ),
             ));
-            for (i, step) in plan.steps.iter().enumerate() {
-                out.push(l(Body, format!("  {}. {}", i + 1, brief_line(step))));
+            out.push(l(Dim, format!("  progress counts plan steps 1–{}", plan.steps.len())));
+            // The current step: the first one not yet submitted.
+            let current = (!worker_ended).then(|| (0..plan.steps.len())
+                .find(|i| submitted & (1 << i) == 0)).flatten();
+            for (g, goal) in plan.goals.iter().enumerate() {
+                let members: Vec<usize> = (0..plan.steps.len()).filter(|&i| plan.steps[i].goal == g + 1).collect();
+                let done = members.iter().filter(|&&i| submitted & (1 << i) != 0).count();
+                out.push(l(Section, format!("  goal {}: {} · {done}/{}", g + 1, brief_line(&goal.goal), members.len())));
+                out.push(l(Dim, format!("    acceptance: {}", brief_line(&goal.acceptance))));
+                for i in members {
+                    let text = brief_line(&plan.steps[i].text);
+                    if submitted & (1 << i) != 0 {
+                        // One bounded header read per submitted step.
+                        let (at, first) = crate::agent::brief::step_preview(dir, i + 1).unwrap_or_default();
+                        let at = chrono::DateTime::parse_from_rfc3339(&at)
+                            .map(|t| t.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M:%S").to_string())
+                            .unwrap_or_else(|_| "?".into());
+                        out.push(l(Body, format!("    ✓ {}. {text} · {at}", i + 1)));
+                        if !first.trim().is_empty() {
+                            out.push(l(Dim, format!("        {}", brief_line(&first))));
+                        }
+                    } else if Some(i) == current {
+                        out.push(l(Header, format!("    ▶ {}. {text}", i + 1)));
+                    } else {
+                        out.push(l(Body, format!("    ○ {}. {text}", i + 1)));
+                    }
+                }
             }
         }
         None => out.push(l(Dim, "  plan: none supplied with this dispatch (the task above is shown as written)".into())),
@@ -825,7 +858,7 @@ mod tests {
         write_brief(dir.path(), "reconcile the timeline fixture");
         std::fs::write(
             dir.path().join("plan.json"),
-            r#"{"v":1,"steps":["write the fixture","check the tabs"]}"#,
+            r#"{"v":2,"goals":[{"goal":"fixture goal","acceptance":"fixture accepted"}],"steps":[{"text":"write the fixture","goal":1},{"text":"check the tabs","goal":1}]}"#,
         )
         .unwrap();
 
@@ -1007,7 +1040,7 @@ mod tests {
         write_brief(dir.path(), "Fix the parser\nand add a regression test");
         std::fs::write(
             dir.path().join("plan.json"),
-            r#"{"v":1,"steps":["read the parser","fix it","run the tests"],"estimated_calls":{"min":5,"max":10}}"#,
+            r#"{"v":2,"goals":[{"goal":"fixture goal","acceptance":"fixture accepted"}],"steps":[{"text":"read the parser","goal":1},{"text":"fix it","goal":1},{"text":"run the tests","goal":1}],"estimated_calls":{"min":5,"max":10}}"#,
         )
         .unwrap();
 
@@ -1023,6 +1056,56 @@ mod tests {
         }
     }
 
+    #[test]
+    fn brief_panel_updates_when_a_step_is_submitted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        write_brief(path, "complete the plan");
+        std::fs::write(path.join("plan.json"), r#"{"v":2,"goals":[{"goal":"g","acceptance":"a"}],"steps":[{"text":"first","goal":1},{"text":"second","goal":1}]}"#).unwrap();
+        let worker = entry(path, AgentState::Running);
+        let mut panel = PanelView::new(&worker, None);
+        let area = Rect::new(0, 0, 90, 30);
+        assert!(draw_text(&panel, area).contains("0/2 steps submitted"));
+        std::fs::create_dir(path.join("steps")).unwrap();
+        std::fs::write(path.join("steps/02.md"), "submitted second first").unwrap();
+        panel.timeline.checked = None;
+        assert!(panel.refresh(Some(&worker)));
+        let rendered = draw_text(&panel, area);
+        assert!(rendered.contains("1/2 steps submitted") && rendered.contains("✓ 2. second") && rendered.contains("▶ 1. first"), "{rendered}");
+    }
+
+    /// Steps grouped under their goal with `k/n`, submitted ones ticked
+    /// with time and summary line, the first unsubmitted one highlighted.
+    #[test]
+    fn brief_tab_groups_steps_by_goal_and_highlights_the_current_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        write_brief(path, "two goals");
+        std::fs::write(path.join("plan.json"), r#"{"v":2,"goals":[{"goal":"build","acceptance":"compiles"},{"goal":"ship","acceptance":"docs"}],"steps":[{"text":"write code","goal":1},{"text":"write docs","goal":2},{"text":"run tests","goal":1}]}"#).unwrap();
+        std::fs::create_dir(path.join("steps")).unwrap();
+        std::fs::write(path.join("steps/01.md"), "# Step 1: write code\n\nCompleted: 2026-12-10T06:07:00.000Z\n\n## Summary\n\nparser fixed\nmore detail\n").unwrap();
+        let lines = brief_lines(path, false);
+        let t = card_text(&lines);
+        assert!(t.contains("progress counts plan steps 1–3"), "{t}");
+        let g1 = t.find("goal 1: build · 1/2").unwrap();
+        let g2 = t.find("goal 2: ship · 0/1").unwrap();
+        let s1 = t.find("✓ 1. write code · ").unwrap();
+        let s3 = t.find("○ 3. run tests").unwrap();
+        let s2 = t.find("▶ 2. write docs").unwrap();
+        assert!(g1 < s1 && s1 < s3 && s3 < g2 && g2 < s2, "{t}");
+        assert!(t.contains("parser fixed") && !t.contains("more detail"), "{t}");
+        let current = lines.iter().find(|l| l.text.contains("▶ 2.")).unwrap();
+        assert_eq!(current.kind, LineKind::Header, "the current step is highlighted");
+        let header = lines.iter().find(|l| l.text.contains("goal 2: ship")).unwrap();
+        assert_eq!(header.kind, LineKind::Section);
+        assert!(!card_text(&brief_lines(path, true)).contains('▶'));
+        let mut panel = PanelView::new(&entry(path, AgentState::Running), None);
+        std::fs::write(path.join("steps/01.md"), "Completed: 2026-12-10T06:08:00.000Z\n\n## Summary\n\nreplacement summary\n").unwrap();
+        panel.timeline.checked = None;
+        assert!(panel.refresh(None));
+        assert!(card_text(&panel.lines).contains("replacement summary"));
+    }
+
     /// Two archives side by side: each panel reads only its own agent's
     /// files, so no task or plan step of one appears in the other.
     #[test]
@@ -1031,8 +1114,8 @@ mod tests {
         let b = tempfile::tempdir().unwrap();
         write_brief(a.path(), "alpha: migrate the CRM export");
         write_brief(b.path(), "beta: rewrite the billing report");
-        std::fs::write(a.path().join("plan.json"), r#"{"v":1,"steps":["alpha step one"]}"#).unwrap();
-        std::fs::write(b.path().join("plan.json"), r#"{"v":1,"steps":["beta step one"]}"#).unwrap();
+        std::fs::write(a.path().join("plan.json"), r#"{"v":2,"goals":[{"goal":"fixture goal","acceptance":"fixture accepted"}],"steps":[{"text":"alpha step one","goal":1}]}"#).unwrap();
+        std::fs::write(b.path().join("plan.json"), r#"{"v":2,"goals":[{"goal":"fixture goal","acceptance":"fixture accepted"}],"steps":[{"text":"beta step one","goal":1}]}"#).unwrap();
 
         let mut va = PanelView::new(&entry(a.path(), AgentState::Running), None);
         let vb = PanelView::new(&entry(b.path(), AgentState::Completed), None);
@@ -1059,7 +1142,7 @@ mod tests {
     fn a_missing_or_old_archive_still_reports_the_task() {
         // No brief.md at all: a hint, and no plan either.
         let d1 = tempfile::tempdir().unwrap();
-        let t1 = card_text(&brief_lines(d1.path()));
+        let t1 = card_text(&brief_lines(d1.path(), false));
         assert!(t1.contains("no archived brief.md"), "{t1}");
         assert!(t1.contains("plan: none supplied"), "{t1}");
 
@@ -1067,27 +1150,27 @@ mod tests {
         // `## Task` heading: its whole body is the task.
         let d2 = tempfile::tempdir().unwrap();
         std::fs::write(d2.path().join("brief.md"), "just do the thing\nsecond line\n").unwrap();
-        let t2 = card_text(&brief_lines(d2.path()));
+        let t2 = card_text(&brief_lines(d2.path(), false));
         assert!(t2.contains("just do the thing") && t2.contains("second line"), "{t2}");
 
         // A malformed or foreign-shape plan.json is ignored; the task stays.
         let d3 = tempfile::tempdir().unwrap();
         write_brief(d3.path(), "keep showing this task");
         std::fs::write(d3.path().join("plan.json"), "{not json").unwrap();
-        let t3 = card_text(&brief_lines(d3.path()));
+        let t3 = card_text(&brief_lines(d3.path(), false));
         assert!(t3.contains("keep showing this task") && t3.contains("plan: none supplied"), "{t3}");
 
         // A valid plan beside a missing brief: steps still shown, task
         // announced as unavailable.
         let d4 = tempfile::tempdir().unwrap();
-        std::fs::write(d4.path().join("plan.json"), r#"{"v":1,"steps":["only a step"]}"#).unwrap();
-        let t4 = card_text(&brief_lines(d4.path()));
+        std::fs::write(d4.path().join("plan.json"), r#"{"v":2,"goals":[{"goal":"fixture goal","acceptance":"fixture accepted"}],"steps":[{"text":"only a step","goal":1}]}"#).unwrap();
+        let t4 = card_text(&brief_lines(d4.path(), false));
         assert!(t4.contains("no archived brief.md") && t4.contains("1. only a step"), "{t4}");
 
         // A front matter block that never closes has no usable body.
         let d5 = tempfile::tempdir().unwrap();
         std::fs::write(d5.path().join("brief.md"), "---\nid: a1\n").unwrap();
-        let t5 = card_text(&brief_lines(d5.path()));
+        let t5 = card_text(&brief_lines(d5.path(), false));
         assert!(t5.contains("holds no task text"), "{t5}");
     }
 
@@ -1102,7 +1185,7 @@ mod tests {
         }
         write_brief(dir.path(), &task);
 
-        let lines = brief_lines(dir.path());
+        let lines = brief_lines(dir.path(), false);
         assert!(lines.len() <= BRIEF_MAX_LINES + 8, "{} rendered lines", lines.len());
         let t = card_text(&lines);
         assert!(t.contains("filler line 0"), "{t}");

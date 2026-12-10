@@ -277,6 +277,8 @@ pub async fn run_print_mode(
         }
     }
 
+    let has_step_done = registry.register_step_done(child.brief.as_deref());
+
     // v0.11.0: `tool_exec_mode` + `[[extensions]]` live in config.toml,
     // which isn't threaded through this function's parameter list.
     // Re-read it here rather than widening the signature; a parse
@@ -408,7 +410,6 @@ pub async fn run_print_mode(
     // WR-05: the brief is read once; the same content seeds both the
     // task text and the first watcher's amendment baseline.
     let mut brief_content: Option<String> = None;
-    let mut progress = None;
     let task = match &brief_path {
         Some(p) => match std::fs::read_to_string(p) {
             Ok(b) => {
@@ -417,18 +418,12 @@ pub async fn run_print_mode(
                 } else {
                     format!("{b}\n\n{message}")
                 };
-                // One progress basis (task steps > plan steps > self-declared
-                // > none for a one-step plan); the strip reads the same one.
-                let basis = crate::agent::brief::progress_basis(&b, p.parent());
                 brief_content = Some(b);
-                match p.parent() {
-                    Some(dir) => {
-                        progress = Some(crate::agent::steps::Reporter::new(dir, basis.steps().len()));
-                        // Compaction re-appends the plan and format from disk.
-                        crate::agent::compact::set_pinned_brief(Some(p.clone()));
-                        t + &basis.instruction()
-                    }
-                    None => t,
+                if has_step_done {
+                    crate::agent::compact::set_pinned_brief(Some(p.clone()));
+                    t + crate::agent::brief::STEP_DONE_INSTRUCTION
+                } else {
+                    t
                 }
             }
             // WR-01: an unreadable brief is fatal — never run an empty task.
@@ -779,13 +774,6 @@ pub async fn run_print_mode(
         None
     };
     while let Some(ev) = rx.recv().await {
-        if let Some(progress) = &mut progress {
-            match &ev {
-                AgentEvent::TextDelta { text, .. } => progress.push(text),
-                AgentEvent::Done { .. } => progress.end_line(),
-                _ => {}
-            }
-        }
         if output == OutputFormat::Text {
             if let Some(mut s) = spinner.take() {
                 if stops_spinner(&ev) {
@@ -874,6 +862,7 @@ pub async fn run_print_mode(
             branch: None,
         };
         let body = crate::agent::brief::render_report(
+            rp.parent().unwrap_or_else(|| std::path::Path::new(".")),
             &report_meta,
             &summary,
             &files_changed,
@@ -1385,7 +1374,7 @@ mod report_summary_tests {
     }
 
     #[test]
-    fn rendered_report_has_answer_above_checklist() {
+    fn rendered_report_ends_with_answer() {
         use crate::agent::brief::{render_report, ChecklistItem, ReportMeta};
         let items = vec![ChecklistItem { label: "item".into(), done: true, note: String::new() }];
         let meta = ReportMeta {
@@ -1398,10 +1387,10 @@ mod report_summary_tests {
             worktree: None,
             branch: None,
         };
-        let r = render_report(&meta, &report_summary(Some("THE ANSWER"), &Ok::<_, String>("- [x] item".into())), &[], &[], &items);
+        let r = render_report(tempfile::tempdir().unwrap().path(), &meta, &report_summary(Some("THE ANSWER"), &Ok::<_, String>("- [x] item".into())), &[], &[], &items);
         let a = r.find("THE ANSWER").unwrap();
         let c = r.find("- [x] item").unwrap();
-        assert!(a < c, "{r}");
+        assert!(c < a, "{r}");
     }
 }
 

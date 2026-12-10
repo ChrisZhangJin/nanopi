@@ -427,7 +427,7 @@ pub(crate) mod tests {
 
     pub(crate) fn model(id: &str) -> WorkerModel {
         let (account, model) = id.split_once('/').unwrap();
-        WorkerModel { id: id.into(), account: account.into(), model: model.into(), tags: Tags::EMPTY, context: None }
+        WorkerModel { id: id.into(), account: account.into(), model: model.into(), tags: Tags::EMPTY, context: None, max_difficulty: crate::worker_routing::default_max_difficulty(model) }
     }
 
     pub(crate) fn service(base: &str) -> DecisionService {

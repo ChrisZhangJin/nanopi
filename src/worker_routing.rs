@@ -7,6 +7,7 @@ use crate::{
     account::{AccountStore, ModelRef, ResolvedEndpoint},
     config::{Config, DecisionService, WorkPreference, WorkersSection},
     discovery,
+    feedback::Difficulty,
     models::{Tags, Tier},
 };
 
@@ -17,6 +18,41 @@ pub struct WorkerModel {
     pub model: String,
     pub tags: Tags,
     pub context: Option<u32>,
+    /// The hardest task this model takes: curated frontier models `hard`,
+    /// every other model `medium`, unless `[workers.max_difficulty]` names
+    /// its exact qualified id.
+    pub max_difficulty: Difficulty,
+}
+
+/// Default ceiling of a model before any profile override.
+pub fn default_max_difficulty(model: &str) -> Difficulty {
+    if crate::models::is_frontier(model) { Difficulty::Hard } else { Difficulty::Medium }
+}
+
+/// The refusal for a task harder than every eligible model takes. `best`
+/// is the highest difficulty some eligible model takes; `None` means no
+/// model is available at all (a plain error, nothing to split for).
+pub fn difficulty_error(task: Difficulty, steps: usize, best: Option<Difficulty>) -> String {
+    match best {
+        Some(best) => format!(
+            "No eligible worker model takes a {} task ({steps} plan steps). The highest difficulty \
+             available now is {} (at most {} steps per agent). Split the work into smaller tasks of \
+             at most {} steps each and dispatch them as a chain (one after another) or in parallel.",
+            task.as_str(), best.as_str(), best.max_steps(), best.max_steps()
+        ),
+        None => "No worker models are available in the active profile/project pool".into(),
+    }
+}
+
+/// The refusal for an explicitly chosen model (inline `model`, override or
+/// agent file) below the task's difficulty.
+pub fn pinned_difficulty_error(id: &str, max: Difficulty, task: Difficulty, steps: usize) -> String {
+    format!(
+        "Worker model {id} takes at most {} tasks (up to {} plan steps), but this task is {} \
+         ({steps} steps). Split the work into tasks of at most {} steps and dispatch them as a \
+         chain (one after another) or in parallel, or pin a model that takes {} tasks.",
+        max.as_str(), max.max_steps(), task.as_str(), max.max_steps(), task.as_str()
+    )
 }
 
 #[derive(Clone)]
@@ -94,6 +130,7 @@ pub fn discovered(home: &Path, store: &AccountStore) -> Vec<WorkerModel> {
                     model: m.id.clone(),
                     tags: list.metadata(m),
                     context: list.context_window(m),
+                    max_difficulty: default_max_difficulty(&m.id),
                 })
             })
         })
@@ -136,7 +173,7 @@ impl WorkerRouting {
             if implicit_default.as_ref().is_some_and(|(a, model)| *a == m.account && *model == m.model)
                 || policy.allows_model(&m.account, &m.model, &default_account)
             {
-                apply_tier(&mut m, Some(&policy));
+                apply_profile_metadata(&mut m, Some(&policy));
                 models.entry(m.id.clone()).or_insert(m);
             }
         };
@@ -206,21 +243,24 @@ impl WorkerRouting {
     pub fn resolve(
         &self,
         parent: &ResolvedEndpoint,
+        difficulty: Difficulty,
         name: &str,
         role: Option<&str>,
         file: Option<&str>,
         additional: Option<&WorkersSection>,
         env: impl Fn(&str) -> Option<String>,
     ) -> Result<(ResolvedEndpoint, RouteRecord), String> {
-        let (model, route) = self.select(name, role, file, additional)?;
+        let (model, route) = self.select(difficulty, name, role, file, additional)?;
         Ok((self.endpoint(parent, model, env)?, route))
     }
 
     /// The configured route without dispatch-time guards: an override or
     /// agent-file pin, else the profile preference (Auto picks uniformly
-    /// at random), else the fixed default.
+    /// at random among models that take `difficulty`), else the fixed
+    /// default. A pin or default below `difficulty` is refused.
     pub(crate) fn select(
         &self,
+        difficulty: Difficulty,
         name: &str,
         role: Option<&str>,
         file: Option<&str>,
@@ -228,10 +268,12 @@ impl WorkerRouting {
     ) -> Result<(&WorkerModel, RouteRecord), String> {
         if self.preference.is_some() && !self.pinned(name, role, file) {
             let (source, why) = self.preference_route();
-            let ranked = self.ranked(additional);
+            let ranked = self.rank_with_latency(additional, difficulty).0;
             let m = match self.preference {
                 Some(WorkPreference::Auto) if !ranked.is_empty() => ranked[(self.pick)(ranked.len())],
-                _ => *ranked.first().ok_or("No worker models in the active profile/project pool")?,
+                _ => *ranked.first().ok_or_else(|| {
+                    difficulty_error(difficulty, difficulty.max_steps(), self.highest_difficulty(additional, |_| true))
+                })?,
             };
             return Ok((m, RouteRecord {
                 account: Some(m.account.clone()), model: Some(m.model.clone()),
@@ -279,6 +321,13 @@ impl WorkerRouting {
             })
             .filter(|m| self.allows(m, additional))
             .ok_or_else(reject)?;
+        if m.max_difficulty < difficulty {
+            return Err(if source == "default" {
+                difficulty_error(difficulty, difficulty.max_steps(), Some(m.max_difficulty))
+            } else {
+                pinned_difficulty_error(&m.id, m.max_difficulty, difficulty, difficulty.max_steps())
+            });
+        }
         Ok((
             m,
             RouteRecord {
@@ -320,14 +369,18 @@ impl WorkerRouting {
     /// single snapshot per dispatch; measured models beat unknowns, with
     /// exact qualified IDs breaking ties (and defining cold-start order).
     pub(crate) fn ranked(&self, additional: Option<&WorkersSection>) -> Vec<&WorkerModel> {
-        self.rank_with_latency(additional).0
+        self.rank_with_latency(additional, Difficulty::Easy).0
     }
 
+    /// The routing filter: allowed models that take a `difficulty` task,
+    /// in profile preference order.
     pub(crate) fn rank_with_latency(
-        &self, additional: Option<&WorkersSection>,
+        &self, additional: Option<&WorkersSection>, difficulty: Difficulty,
     ) -> (Vec<&WorkerModel>, BTreeMap<String, crate::provider::latency::Stats>) {
         let mut stats = BTreeMap::new();
-        let mut candidates: Vec<_> = self.models.iter().filter(|m| self.allows(m, additional)).collect();
+        let mut candidates: Vec<_> = self.models.iter()
+            .filter(|m| self.allows(m, additional) && m.max_difficulty >= difficulty)
+            .collect();
         match self.preference {
             Some(WorkPreference::Fast) => {
                 stats = self.latency();
@@ -340,6 +393,19 @@ impl WorkerRouting {
             _ => candidates.sort_by_key(|m| (m.id != self.default_id, m.id.as_str())),
         }
         (candidates, stats)
+    }
+
+    /// The highest difficulty any model a dispatch could route to takes:
+    /// the allowed roster under a preference, the fixed default otherwise.
+    /// `usable` adds dispatch-time guards (health, budget, capabilities).
+    pub fn highest_difficulty(
+        &self, additional: Option<&WorkersSection>, usable: impl Fn(&WorkerModel) -> bool,
+    ) -> Option<Difficulty> {
+        let fixed = self.preference.is_none();
+        self.models.iter()
+            .filter(|m| self.allows(m, additional) && (!fixed || m.id == self.default_id) && usable(m))
+            .map(|m| m.max_difficulty)
+            .max()
     }
 
     pub(crate) fn metadata(&self, account: &str, model: &str) -> Option<&WorkerModel> {
@@ -419,9 +485,14 @@ impl WorkerRouting {
     }
 }
 
-pub(crate) fn apply_tier(m: &mut WorkerModel, workers: Option<&WorkersSection>) {
+/// Profile classifications keyed by exact qualified id: `[workers.tiers]`
+/// and `[workers.max_difficulty]`.
+pub(crate) fn apply_profile_metadata(m: &mut WorkerModel, workers: Option<&WorkersSection>) {
     if let Some(tier) = workers.and_then(|w| w.tiers.as_ref()).and_then(|t| t.get(&m.id)) {
         m.tags.tier = Some(*tier);
+    }
+    if let Some(max) = workers.and_then(|w| w.max_difficulty.as_ref()).and_then(|t| t.get(&m.id)) {
+        m.max_difficulty = *max;
     }
 }
 
@@ -432,6 +503,7 @@ pub(crate) fn catalogue_model(account: &str, model: &str) -> WorkerModel {
         model: model.into(),
         tags: crate::models::lookup(model).map_or(Tags::EMPTY, |m| m.metadata),
         context: crate::models::context_window(model),
+        max_difficulty: default_max_difficulty(model),
     }
 }
 
@@ -534,12 +606,12 @@ verifier = 'beta/claude-sonnet-4-5'
             ("agent", None, Some("beta/org/custom"), "org/custom", "agent_file"),
             ("agent", None, None, "gpt-5.4", "default"),
         ] {
-            let (selected, route) = r.resolve(&ep, name, role, file, None, key).unwrap();
+            let (selected, route) = r.resolve(&ep, Difficulty::Easy, name, role, file, None, key).unwrap();
             assert_eq!(selected.model, expected);
             assert_eq!(route.source.as_deref(), Some(source));
             assert_eq!(selected.api_key, if selected.account_id == "beta" { "fixture-beta" } else { "fixture-alpha" });
         }
-        let err = r.resolve(&ep, "agent", None, Some("beta/outside"), None, key).unwrap_err();
+        let err = r.resolve(&ep, Difficulty::Easy, "agent", None, Some("beta/outside"), None, key).unwrap_err();
         assert!(err.contains("alpha/gpt-5.4, beta/claude-sonnet-4-5, beta/org/custom"));
         assert!(!err.contains("outside"));
     }
@@ -555,14 +627,14 @@ verifier = 'beta/claude-sonnet-4-5'
         assert!(r.decision.is_some() && !r.ids().contains(&"http://127.0.0.1:9"));
         let mut seen = std::collections::BTreeMap::<String, usize>::new();
         for _ in 0..600 {
-            let (_, route) = r.resolve(&ep, "agent", None, None, None, key).unwrap();
+            let (_, route) = r.resolve(&ep, Difficulty::Easy, "agent", None, None, None, key).unwrap();
             assert_eq!(route.source.as_deref(), Some("auto"));
             *seen.entry(route.model.unwrap()).or_default() += 1;
         }
         assert_eq!(seen.keys().map(String::as_str).collect::<Vec<_>>(), ["claude-sonnet-4-5", "gpt-5.4", "org/custom"]);
         assert!(seen.values().all(|n| *n > 100), "not uniform: {seen:?}");
         // Pins still win under Auto.
-        let (e, route) = r.resolve(&ep, "verifier", None, None, None, key).unwrap();
+        let (e, route) = r.resolve(&ep, Difficulty::Easy, "verifier", None, None, None, key).unwrap();
         assert_eq!((e.model.as_str(), route.source.as_deref()), ("claude-sonnet-4-5", Some("override")));
     }
 
@@ -582,7 +654,7 @@ verifier = 'beta/claude-sonnet-4-5'
         )
         .unwrap();
         let r = WorkerRouting::new(home.path(), store, &cfg, &ep).unwrap();
-        let (ranked, stats) = r.rank_with_latency(None);
+        let (ranked, stats) = r.rank_with_latency(None, Difficulty::Easy);
         assert_eq!(
             ranked.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
             ["beta/org/custom", "alpha/gpt-5.4", "beta/claude-sonnet-4-5"]
@@ -614,22 +686,22 @@ verifier = 'beta/claude-sonnet-4-5'
         assert!(r.default_is_own() && r.has_choice());
         assert_eq!(r.default_id, "alpha/gpt-5.4");
         assert_eq!(r.ids(), ["alpha/gpt-5.4", "beta/claude-sonnet-4-5"]);
-        let (e, route) = r.resolve(&ep, "agent", None, None, None, key).unwrap();
+        let (e, route) = r.resolve(&ep, Difficulty::Easy, "agent", None, None, None, key).unwrap();
         assert_eq!((e.account_id.as_str(), e.model.as_str(), route.source.as_deref()), ("alpha", "gpt-5.4", Some("default")));
         // An agent file may still pin a pool model, or the orchestrator's own.
-        let (e, _) = r.resolve(&ep, "agent", None, Some("beta/claude-sonnet-4-5"), None, key).unwrap();
+        let (e, _) = r.resolve(&ep, Difficulty::Easy, "agent", None, Some("beta/claude-sonnet-4-5"), None, key).unwrap();
         assert_eq!(e.api_key, "fixture-beta");
-        assert!(r.resolve(&ep, "agent", None, Some("alpha/gpt-5.4"), None, key).is_ok());
+        assert!(r.resolve(&ep, Difficulty::Easy, "agent", None, Some("alpha/gpt-5.4"), None, key).is_ok());
         // A project pool narrows the alternatives, not the implicit default.
         let project: Config = toml::from_str("[workers]\npool=['beta/org/custom']").unwrap();
-        assert!(r.resolve(&ep, "agent", None, None, project.workers.as_ref(), key).is_ok());
-        assert!(r.resolve(&ep, "agent", None, Some("beta/claude-sonnet-4-5"), project.workers.as_ref(), key).is_err());
+        assert!(r.resolve(&ep, Difficulty::Easy, "agent", None, None, project.workers.as_ref(), key).is_ok());
+        assert!(r.resolve(&ep, Difficulty::Easy, "agent", None, Some("beta/claude-sonnet-4-5"), project.workers.as_ref(), key).is_err());
         // Empty pool: only the orchestrator model; nothing to choose.
         cfg.workers.as_mut().unwrap().pool = Some(vec![]);
         let r = WorkerRouting::new(home.path(), store, &cfg, &ep).unwrap();
         assert_eq!(r.ids(), ["alpha/gpt-5.4"]);
         assert!(!r.has_choice());
-        assert!(r.resolve(&ep, "agent", None, None, None, key).is_ok());
+        assert!(r.resolve(&ep, Difficulty::Easy, "agent", None, None, None, key).is_ok());
     }
 
     #[test]
@@ -642,12 +714,12 @@ verifier = 'beta/claude-sonnet-4-5'
         let r = WorkerRouting::new(home.path(), store.clone(), &cfg, &switched).unwrap();
         assert_eq!(r.default_id, "beta/claude-sonnet-4-5");
         assert_eq!(r.ids(), ["beta/claude-sonnet-4-5"]);
-        let (e, _) = r.resolve(&switched, "agent", None, None, None, key).unwrap();
+        let (e, _) = r.resolve(&switched, Difficulty::Easy, "agent", None, None, None, key).unwrap();
         assert_eq!((e.account_id.as_str(), e.model.as_str(), e.api_key.as_str()), ("beta", "claude-sonnet-4-5", "fixture-beta"));
         // A raw provider id on the current account (no store entry needed).
         let raw = ResolvedEndpoint { model: "org/opaque".into(), ..ep.clone() };
         let r = WorkerRouting::new(home.path(), store.clone(), &cfg, &raw).unwrap();
-        let (e, _) = r.resolve(&raw, "agent", None, None, None, key).unwrap();
+        let (e, _) = r.resolve(&raw, Difficulty::Easy, "agent", None, None, None, key).unwrap();
         assert_eq!((e.model.as_str(), e.api_key.as_str()), ("org/opaque", "fixture-alpha"));
         // Back-compat: a hand-written default still decides, whatever the parent.
         let w = cfg.workers.as_mut().unwrap();
@@ -656,7 +728,7 @@ verifier = 'beta/claude-sonnet-4-5'
         let r = WorkerRouting::new(home.path(), store, &cfg, &switched).unwrap();
         assert!(!r.default_is_own());
         assert_eq!(r.default_id, "beta/org/custom");
-        let (e, route) = r.resolve(&switched, "agent", None, None, None, key).unwrap();
+        let (e, route) = r.resolve(&switched, Difficulty::Easy, "agent", None, None, None, key).unwrap();
         assert_eq!((e.model.as_str(), route.source.as_deref()), ("org/custom", Some("default")));
     }
 
@@ -673,6 +745,7 @@ verifier = 'beta/claude-sonnet-4-5'
         let err = r
             .resolve(
                 &ep,
+                Difficulty::Easy,
                 "agent",
                 None,
                 Some("beta/claude-sonnet-4-5"),
@@ -681,6 +754,52 @@ verifier = 'beta/claude-sonnet-4-5'
             )
             .unwrap_err();
         assert!(err.ends_with("(none)"));
+    }
+
+    /// The model ceiling: frontier `hard`, others `medium`, profile
+    /// `[workers.max_difficulty]` overrides by exact id.
+    #[test]
+    fn max_difficulty_defaults_to_frontier_rule_and_profile_overrides() {
+        let (home, store, mut cfg, ep) = fixture();
+        let w = cfg.workers.as_mut().unwrap();
+        w.pool.as_mut().unwrap().push("beta/claude-opus-5-5".parse().unwrap());
+        w.max_difficulty = Some([("beta/org/custom".to_string(), Difficulty::Easy)].into());
+        let r = WorkerRouting::new(home.path(), store, &cfg, &ep).unwrap();
+        let max = |id: &str| r.models.iter().find(|m| m.id == id).unwrap().max_difficulty;
+        assert_eq!(max("beta/claude-opus-5-5"), Difficulty::Hard);
+        assert_eq!(max("alpha/gpt-5.4"), Difficulty::Medium);
+        assert_eq!(max("beta/org/custom"), Difficulty::Easy);
+    }
+
+    /// Routing filters by task difficulty before the preference order:
+    /// hard → frontier only; medium → every model that takes medium;
+    /// nothing eligible → the error names the highest available.
+    #[test]
+    fn routing_filters_by_difficulty_hard_medium_and_none() {
+        let (home, store, mut cfg, ep) = fixture();
+        cfg.orchestrator.as_mut().unwrap().preference = Some(WorkPreference::Auto);
+        cfg.workers.as_mut().unwrap().pool.as_mut().unwrap().push("beta/claude-opus-5-5".parse().unwrap());
+        let r = WorkerRouting::new(home.path(), store.clone(), &cfg, &ep).unwrap();
+        let ids = |d| r.rank_with_latency(None, d).0.iter().map(|m| m.id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(Difficulty::Hard), ["beta/claude-opus-5-5"]);
+        assert_eq!(ids(Difficulty::Medium).len(), 4);
+        for _ in 0..50 {
+            let (e, route) = r.resolve(&ep, Difficulty::Hard, "agent", None, None, None, key).unwrap();
+            assert_eq!((e.model.as_str(), route.source.as_deref()), ("claude-opus-5-5", Some("auto")));
+        }
+        // An override below the task's difficulty is refused, not swapped.
+        let err = r.resolve(&ep, Difficulty::Hard, "verifier", None, None, None, key).unwrap_err();
+        assert!(err.contains("beta/claude-sonnet-4-5") && err.contains("at most medium") && err.contains("chain"), "{err}");
+        assert!(r.resolve(&ep, Difficulty::Medium, "verifier", None, None, None, key).is_ok());
+        // No frontier model: hard has no candidate; the error says medium = 8 steps.
+        cfg.workers.as_mut().unwrap().pool.as_mut().unwrap().pop();
+        let r = WorkerRouting::new(home.path(), store, &cfg, &ep).unwrap();
+        assert!(r.rank_with_latency(None, Difficulty::Hard).0.is_empty());
+        assert_eq!(r.highest_difficulty(None, |_| true), Some(Difficulty::Medium));
+        let err = r.resolve(&ep, Difficulty::Hard, "agent", None, None, None, key).unwrap_err();
+        assert!(err.contains("highest difficulty available now is medium (at most 8 steps"), "{err}");
+        assert!(err.contains("chain") && err.contains("parallel"), "{err}");
+        assert_eq!(difficulty_error(Difficulty::Easy, 2, None), "No worker models are available in the active profile/project pool");
     }
 
     #[test]

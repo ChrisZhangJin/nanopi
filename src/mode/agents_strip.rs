@@ -181,12 +181,8 @@ pub struct AgentInfo {
     pub report_exists: bool,
     pub dir: PathBuf,
     steps: Vec<String>,
-    steps_done: usize,
-    /// Step count the agent declared itself (`[plan N]`) when the brief
-    /// has no step list.
-    planned: usize,
-    /// Fraction shown when `steps_done` last changed, and when: the bar
-    /// eases from there to the new value instead of jumping.
+    submitted: u16,
+    /// Fraction shown when the submitted count last changed, and when.
     ease_from: f64,
     ease_at: Option<Instant>,
     pid: Option<u32>,
@@ -206,8 +202,6 @@ pub struct AgentInfo {
     /// refresh scans only the newly appended bytes.
     tool_calls: usize,
     calls_scanned: u64,
-    /// A valid `[progress k/N]` marker arrived for this attempt.
-    reported: bool,
     /// Live projection of the worker's timeline (design §2.2), refreshed by
     /// the background timeline poll. `None` for legacy workers (no journal),
     /// which keep the `Phase`/`ProviderState` display (T20).
@@ -265,8 +259,7 @@ impl AgentInfo {
             report_exists: false,
             dir: entry.dir.clone(),
             steps: Vec::new(),
-            steps_done: 0,
-            planned: 0,
+            submitted: 0,
             ease_from: 0.0,
             ease_at: None,
             pid: entry.pid,
@@ -279,7 +272,6 @@ impl AgentInfo {
             cwd: None,
             tool_calls: 0,
             calls_scanned: 0,
-            reported: false,
             live: None,
             watch_note: None,
             tool_expect: None,
@@ -290,10 +282,8 @@ impl AgentInfo {
 
     fn reread_brief_and_report(&mut self) {
         let brief = std::fs::read_to_string(self.dir.join("brief.md")).unwrap_or_default();
-        // Same basis as the worker's instruction and reporter.
-        self.steps = crate::agent::brief::progress_basis(&brief, Some(&self.dir))
-            .steps()
-            .to_vec();
+        self.steps = crate::agent::brief::load_plan(&self.dir)
+            .map(|p| p.step_texts()).unwrap_or_default();
         self.role = front_matter_get(&brief, "role").map(|s| sanitize(&s));
         let label = front_matter_get(&brief, "label")
             .filter(|s| !s.trim().is_empty() && s != "(none)");
@@ -328,10 +318,22 @@ impl AgentInfo {
         }
     }
 
-    /// Steps to measure progress against: the brief's list, else the
-    /// agent's own declared plan; 0 when neither is known.
+    /// Number of archived plan steps; 0 when this dispatch has no plan.
     pub fn total_steps(&self) -> usize {
-        if self.steps.is_empty() { self.planned } else { self.steps.len() }
+        self.steps.len()
+    }
+
+    fn steps_done(&self) -> usize {
+        self.submitted.count_ones() as usize
+    }
+
+    fn reread_submissions(&mut self, now: Instant) {
+        let submitted = crate::agent::brief::submitted_steps(&self.dir, self.total_steps());
+        if submitted.count_ones() != self.submitted.count_ones() {
+            self.ease_from = self.shown_fraction(now).unwrap_or(0.0);
+            self.ease_at = Some(now);
+        }
+        self.submitted = submitted;
     }
 
     /// The bar's fill at `now`: the reported fraction, eased (cubic out,
@@ -339,10 +341,10 @@ impl AgentInfo {
     /// `None` while there is no step count to measure against.
     pub fn shown_fraction(&self, now: Instant) -> Option<f64> {
         let total = self.total_steps();
-        if total == 0 || !self.reported {
+        if total == 0 {
             return None;
         }
-        let target = self.steps_done.min(total) as f64 / total as f64;
+        let target = self.steps_done().min(total) as f64 / total as f64;
         let Some(at) = self.ease_at else {
             return Some(target);
         };
@@ -351,14 +353,12 @@ impl AgentInfo {
         Some(self.ease_from + (target - self.ease_from) * e)
     }
 
-    /// Whether the agent has reported a valid `[progress k/N]` marker (or
-    /// the brief lists steps); otherwise the bar is indeterminate.
+    /// A planned worker has determinate progress, starting at 0/N.
     pub fn has_progress(&self) -> bool {
-        self.reported && self.total_steps() > 0
+        self.total_steps() > 0
     }
 
-    /// Honest busy counts for an agent without a progress marker:
-    /// `12 calls · 4m12s`.
+    /// Honest busy counts for an agent without a plan: `12 calls · 4m12s`.
     fn busy_counts(&self, now: Instant) -> String {
         format!("{} · {}", self.calls_label(), format_elapsed(elapsed_secs_for(self, now)))
     }
@@ -391,25 +391,7 @@ impl AgentInfo {
         self.phase = phase;
         // Events before the latest attempt_start are discarded by from_events.
         self.provider = self.attempt_events(now);
-        if let Some(pid) = self.pid {
-            let path = crate::agent::steps::progress_path(&self.dir, pid);
-            let mut state = String::new();
-            if std::fs::File::open(path).and_then(|f| f.take(32).read_to_string(&mut state)).is_ok() {
-                if let Some((done, total)) = crate::agent::steps::parse_state(&state) {
-                    if self.steps.is_empty() {
-                        self.planned = total;
-                    }
-                    if total == self.total_steps() && !self.reported {
-                        self.reported = true;
-                    }
-                    if self.reported && total == self.total_steps() && done > self.steps_done {
-                        self.ease_from = self.shown_fraction(now).unwrap_or(0.0);
-                        self.ease_at = Some(now);
-                        self.steps_done = done;
-                    }
-                }
-            }
-        }
+        self.reread_submissions(now);
         self.last_activity_read = Some(now);
     }
 }
@@ -959,15 +941,10 @@ impl AgentsView {
                     info.transcript_start = entry.transcript_start;
                     info.pending_tool = None;
                     info.phase = Phase::Starting;
-                    info.steps_done = 0;
-                    info.planned = 0;
-                    info.ease_from = 0.0;
-                    info.ease_at = None;
                     info.last_activity_read = None;
                     info.cwd = None;
                     info.tool_calls = 0;
                     info.calls_scanned = 0;
-                    info.reported = false;
                 }
                 if state_changed {
                     if entry.state.is_terminal() && info.finished_seen.is_none() {
@@ -975,6 +952,9 @@ impl AgentsView {
                     }
                     info.last_state_for_reread = entry.state;
                     info.reread_brief_and_report();
+                    if entry.state != AgentState::Running {
+                        info.reread_submissions(now);
+                    }
                 }
                 if entry.state != AgentState::Running {
                     info.pending_tool = None;
@@ -992,6 +972,8 @@ impl AgentsView {
                 let mut info = AgentInfo::new(entry, now);
                 if entry.state == AgentState::Running {
                     info.reread_activity(now);
+                } else {
+                    info.reread_submissions(now);
                 }
                 self.agents.push(info);
             }
@@ -1494,16 +1476,16 @@ fn agent_line(info: &AgentInfo, name_w: usize, width: usize, now: Instant) -> St
     } else if total == 0 || width < 24 {
         String::new()
     } else if width < 45 {
-        format!(" {}/{total}", info.steps_done)
+        format!(" {}/{total}", info.steps_done())
     } else {
         // Eighths for a smooth leading edge.
-        let units = 64 * info.steps_done / total;
+        let units = 64 * info.steps_done() / total;
         let mut bar = "█".repeat(units / 8);
         if units % 8 > 0 {
             bar.push_str(["", "▏", "▎", "▍", "▌", "▋", "▊", "▉"][units % 8]);
         }
         let cells = bar.chars().count();
-        format!(" {bar}{} {}/{total}", "░".repeat(8 - cells), info.steps_done)
+        format!(" {bar}{} {}/{total}", "░".repeat(8 - cells), info.steps_done())
     };
     pad_line(&left, &format!("{meter} {elapsed}"), width)
 }
@@ -1560,16 +1542,11 @@ pub fn expanded_detail_lines(view: &AgentsView, width: usize, now: Instant) -> V
             out.push(clip_label(&format!("  {mark} {label}"), width));
         }
         for (index, step) in info.steps.iter().enumerate() {
-            let mark = if index < info.steps_done { "✓" } else { "○" };
+            let mark = if info.submitted & (1 << index) != 0 { "✓" } else { "○" };
             out.push(truncate_to_width(&format!("  {mark} {}. {}", index + 1, sanitize(step)), width));
         }
         if info.state == AgentState::Running && !info.has_progress() {
-            out.push(truncate_to_width(&format!("  busy · {} (no progress reported yet)", info.busy_counts(now)), width));
-        } else if info.steps.is_empty() && info.planned > 0 {
-            out.push(truncate_to_width(
-                &format!("  progress {}/{} steps (the agent's own plan)", info.steps_done, info.planned),
-                width,
-            ));
+            out.push(truncate_to_width(&format!("  busy · {} (no dispatch plan)", info.busy_counts(now)), width));
         }
         if info.turns.is_some() || info.tokens.is_some() {
             let turns = info.turns.clone().unwrap_or_else(|| "?".to_string());
@@ -1709,7 +1686,7 @@ fn worker_row(info: &AgentInfo, name_w: usize, width: usize, now: Instant, index
         (AgentState::Queued, _) => " queued".to_string(),
         _ if busy => format!(" {}", info.calls_label()),
         (_, 0) => " plan…".to_string(),
-        _ => format!(" {}/{total}", info.steps_done.min(total)),
+        _ => format!(" {}/{total}", info.steps_done().min(total)),
     };
     let count_w = display_width(&count);
     if width >= 70 && room >= BAR_W + 4 + count_w {
@@ -1760,7 +1737,7 @@ fn running_detail_rows(info: &AgentInfo, width: usize, content_col: usize, now: 
     };
     let total = info.total_steps();
     let busy = !info.has_progress();
-    let count = if busy { info.busy_counts(now) } else { format!("{}/{total}", info.steps_done.min(total)) };
+    let count = if busy { info.busy_counts(now) } else { format!("{}/{total}", info.steps_done().min(total)) };
     let count_w = display_width(&count);
     if width.saturating_sub(content_col) < count_w { return vec![Line::default()]; }
     if content_col > 0 { push(Span::raw(" ".repeat(content_col))); }
@@ -1957,25 +1934,32 @@ mod tests {
         assert!(view.agents()[0].model.is_none());
     }
 
-    /// A running agent's progress shows on its row: from the brief's
-    /// step list, or from the plan the agent declared itself.
+    fn fixture_plan(dir: &std::path::Path, n: usize) {
+        let steps: Vec<_> = (1..=n).map(|i| serde_json::json!({"text": format!("step {i}"), "goal": 1})).collect();
+        let plan = serde_json::json!({"v": 2, "goals": [{"goal": "g", "acceptance": "a"}], "steps": steps});
+        std::fs::write(dir.join("plan.json"), plan.to_string()).unwrap();
+        std::fs::create_dir(dir.join("steps")).unwrap();
+    }
+
+    /// A running agent's progress is the count of its archived deliveries.
     #[test]
-    fn running_agent_row_shows_reported_progress() {
+    fn running_agent_row_shows_submitted_progress() {
         let now = Instant::now();
         let d = tmp_dir();
         std::fs::write(d.path().join("brief.md"), "---\nid: a1\nlabel: list_calls\n---\n\n# Brief\n\n## Task\n\nfix it in prose\n\n## Role\n\n(default)\n").unwrap();
         let mut e = entry("a1", AgentState::Running, now, d.path().to_path_buf());
         e.pid = Some(4242);
+        fixture_plan(d.path(), 4);
         let mut view = AgentsView::new();
         view.refresh(&[e.clone()], now);
         let line = agent_line(&view.agents()[0], 10, 100, now);
-        assert!(line.contains("0 calls · 0s") && !line.contains("0/"), "busy, not a fake 0/N: {line}");
-        std::fs::write(crate::agent::steps::progress_path(d.path(), 4242), "1/4").unwrap();
+        assert!(line.contains("0/4"), "{line}");
+        std::fs::write(d.path().join("steps/03.md"), "done out of order").unwrap();
         view.refresh(&[e.clone()], now + std::time::Duration::from_secs(2));
         let line = agent_line(&view.agents()[0], 10, 100, now);
         assert!(line.contains("██░░░░░░ 1/4"), "{line}");
         let detail = expanded_detail_lines(&view, 100, now).join("\n");
-        assert!(detail.contains("progress 1/4 steps"), "{detail}");
+        assert!(detail.contains("✓ 3. step 3") && detail.contains("○ 1. step 1"), "{detail}");
     }
 
     fn strip_text(buf: &Buffer) -> Vec<String> {
@@ -1988,10 +1972,11 @@ mod tests {
     fn detailed_strip_animates_and_keeps_the_compact_fallback() {
         let t0 = Instant::now();
         let d = tmp_dir();
-        std::fs::write(d.path().join("brief.md"), "---\nid: a1\nlabel: list_calls\nname: Curie\n---\n\n# Brief\n\n## Task\n\n1. read\n2. fix\n3. test\n4. report\n\n## Role\n\n(default)\n").unwrap();
+        std::fs::write(d.path().join("brief.md"), "---\nid: a1\nlabel: list_calls\nname: Curie\n---\n\n# Brief\n\n## Task\n\nfix it\n\n## Role\n\n(default)\n").unwrap();
         let mut e = entry("a1", AgentState::Running, t0, d.path().to_path_buf());
         e.pid = Some(777);
-        std::fs::write(crate::agent::steps::progress_path(d.path(), 777), "1/4").unwrap();
+        fixture_plan(d.path(), 4);
+        std::fs::write(d.path().join("steps/01.md"), "done").unwrap();
         let mut view = AgentsView::new();
         view.refresh(&[e.clone()], t0);
         assert_eq!(detailed_strip_height(&view), 3);
@@ -2009,7 +1994,8 @@ mod tests {
         assert_ne!(draw(t0 + Duration::from_millis(400))[1], rows[1], "the row animates");
 
         // The next step glides in rather than jumping.
-        std::fs::write(crate::agent::steps::progress_path(d.path(), 777), "3/4").unwrap();
+        std::fs::write(d.path().join("steps/02.md"), "done").unwrap();
+        std::fs::write(d.path().join("steps/04.md"), "done").unwrap();
         let t1 = t0 + std::time::Duration::from_secs(2);
         view.refresh(&[e.clone()], t1);
         let info = &view.agents()[0];
@@ -2158,7 +2144,7 @@ mod tests {
     }
 
     #[test]
-    fn busy_bar_without_marker_then_determinate_once_reported() {
+    fn busy_bar_without_plan_then_counts_archived_submissions() {
         use std::io::Write;
         let now = Instant::now();
         let d = tmp_dir();
@@ -2191,7 +2177,14 @@ mod tests {
         writeln!(f, "{}", serde_json::json!({"type":"tool_call","id":"c9","tool_name":"ls","arguments":{}})).unwrap();
         write!(f, "{{\"type\":\"tool_call\",\"id\":\"part").unwrap();
         f.flush().unwrap();
-        std::fs::write(crate::agent::steps::progress_path(d.path(), 77), "1/2").unwrap();
+        std::fs::write(d.path().join("plan.json"), r#"{"v":2,"goals":[{"goal":"g","acceptance":"a"}],"steps":[{"text":"one","goal":1},{"text":"two","goal":1}]}"#).unwrap();
+        // Normally loaded when the entry first appears or changes state.
+        view.agents[0].reread_brief_and_report();
+        assert_eq!(view.agents[0].shown_fraction(now), Some(0.0));
+        let steps = d.path().join("steps");
+        std::fs::create_dir(&steps).unwrap();
+        std::fs::write(steps.join("02.md"), "step two first").unwrap();
+        std::fs::write(steps.join("99.md"), "not a planned step").unwrap();
         let t = now + Duration::from_secs(2);
         view.refresh(&[e.clone()], t);
         let info = &view.agents()[0];
@@ -2204,6 +2197,16 @@ mod tests {
         writeln!(f, "\",\"tool_name\":\"ls\"}}").unwrap();
         view.refresh(&[e.clone()], t + Duration::from_secs(3));
         assert_eq!(view.agents()[0].tool_calls(), 5);
+        assert_eq!(view.agents()[0].submitted, 0b10);
+        // A continuation keeps archived deliveries, and the terminal refresh
+        // records a final submission even within the activity throttle.
+        e.pid = Some(78);
+        view.refresh(&[e.clone()], t + Duration::from_secs(4));
+        assert_eq!(view.agents()[0].steps_done(), 1);
+        std::fs::write(steps.join("01.md"), "last delivery").unwrap();
+        e.state = AgentState::Completed;
+        view.refresh(&[e], t + Duration::from_secs(4));
+        assert_eq!(view.agents()[0].steps_done(), 2);
     }
 
     #[test]
@@ -2686,9 +2689,8 @@ mod tests {
         let mut info = AgentInfo::new(&entry("a1", AgentState::Running, now - Duration::from_secs(117), d.path().to_path_buf()), now);
         info.description = "核对进度".into();
         info.model = Some("a-longer-model-name-than-fits-in-the-narrow-strip".into());
-        info.planned = 4;
-        info.steps_done = 1;
-        info.reported = true;
+        info.steps = vec!["fixture step".into(); 4];
+        info.submitted = 1;
         let opts = StripOpts { expanded: false, term_rows: 40, toggle_key_label: "Ctrl+G".into(), now };
         for codename in [Some("伽利略".into()), None] {
             info.codename = codename;
