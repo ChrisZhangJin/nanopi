@@ -26,12 +26,6 @@ struct FileStamp {
     hash: u64,
 }
 
-fn hash_bytes(bytes: &[u8]) -> u64 {
-    let mut h = DefaultHasher::new();
-    h.write(bytes);
-    h.finish()
-}
-
 /// Incremental form of the same fingerprint used by writes. A paged read
 /// must stamp the whole file without retaining its bytes in memory.
 #[derive(Default)]
@@ -105,20 +99,6 @@ impl FileStateTracker {
         let stamp = stamp_of(path)?;
         self.map.lock().unwrap().insert(key(path), stamp);
         Ok(())
-    }
-
-    /// Record using bytes the caller already read, avoiding a second read
-    /// that could observe a different version than the one returned.
-    pub fn record_bytes(&self, path: &Path, bytes: &[u8]) {
-        let mtime = std::fs::metadata(path).ok().and_then(|m| m.modified().ok());
-        self.map.lock().unwrap().insert(
-            key(path),
-            FileStamp {
-                mtime,
-                len: bytes.len() as u64,
-                hash: hash_bytes(bytes),
-            },
-        );
     }
 
     pub(crate) fn record_fingerprint(

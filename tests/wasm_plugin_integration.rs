@@ -1416,7 +1416,7 @@ fn a_retired_plugin_has_no_live_instance_left() {
 fn a_reload_does_not_refund_a_plugins_spent_session_budget() {
     use nanopi::agent::build::{AgentBuildInputs, SkillLoadPolicy};
     use nanopi::agent::loop_::{Agent, HooksConfig};
-    use nanopi::agent::permission::{PermissionGate, TrustLevel};
+    use nanopi::agent::permission::PermissionGate;
     use nanopi::agent::prompt_override::PromptOverrides;
     use nanopi::config::ExtensionConfig;
     use nanopi::provider::openai::OpenAiProvider;
@@ -1438,7 +1438,7 @@ fn a_reload_does_not_refund_a_plugins_spent_session_budget() {
         provider: Box::new(OpenAiProvider::new("", "", "")),
         session_path: dir.join("session.jsonl"),
         session_id: "test".into(),
-        permission: PermissionGate::new(false, TrustLevel::Distrusted),
+        permission: PermissionGate::new(false),
         hooks: HooksConfig::default(),
         model: "m".into(),
         base_url: "http://localhost".into(),

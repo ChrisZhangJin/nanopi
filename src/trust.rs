@@ -2,7 +2,7 @@
 //!
 //! When a directory has a `.nanopi/` folder, the user is prompted on
 //! first encounter whether to trust it. The choice is persisted to
-//! `~/.nanopi/trust/<encoded-cwd>=<value>` (see `persist_trust_choice`).
+//! `~/.nanopi/trust/<encoded-cwd>=<value>`.
 //!
 //! For v0.5, the TUI prompt logic is stubbed (returns Trusted by default
 //! when --approve is set). The full TUI prompt UI is v0.6.
@@ -49,6 +49,3 @@ fn encode_cwd_key(cwd: &Path) -> String {
         })
         .collect()
 }
-
-/// Re-export for backward compatibility with permission.rs callers.
-pub use crate::agent::permission::persist_trust_choice;

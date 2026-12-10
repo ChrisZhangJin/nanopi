@@ -606,14 +606,13 @@ mod tests {
             self.seq += 1;
         }
         fn span(&mut self, id: u32, ph: Phase, ids: Ids, from: u64, to: Option<u64>, outcome: Outcome, f: Fields, tool: Option<ToolKind>) {
-            let mut b = TimelineLine::new(Kind::Begin, self.proc, self.seq, from).at(1_000_000 + from).span(id, ph).ids(ids);
+            let mut b = TimelineLine::new(Kind::Begin, self.proc, self.seq, from).span(id, ph).ids(ids);
             if let Some(t) = tool {
                 b = b.tool(t);
             }
             self.push(b);
             if let Some(to) = to {
                 let mut e = TimelineLine::new(Kind::End, self.proc, self.seq, to)
-                    .at(1_000_000 + to)
                     .span(id, ph)
                     .ids(ids)
                     .outcome(outcome)

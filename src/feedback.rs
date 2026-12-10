@@ -1221,24 +1221,23 @@ impl Store {
         Ok(n > 0)
     }
 
-    /// The oldest pending row (FIFO by `enqueued_at`), without claiming it.
-    pub fn next_pending(&self) -> Result<Option<QueueRow>, String> {
-        self.conn
-            .query_row(
+    /// Atomically move the oldest pending row to `running`, owned by this
+    /// process, counting the attempt. `None` when nothing is pending.
+    pub fn claim_next(&self) -> Result<Option<QueueRow>, String> {
+        loop {
+            // The oldest pending row (FIFO by `enqueued_at`), without claiming it.
+            let row = match self.conn.query_row(
                 &format!("SELECT {QUEUE_COLUMNS} FROM review_queue WHERE state = 'pending'
                     ORDER BY enqueued_at, rowid LIMIT 1"),
                 [],
                 row_to_queue,
             )
             .optional()
-            .map_err(sql_err)
-    }
-
-    /// Atomically move the oldest pending row to `running`, owned by this
-    /// process, counting the attempt. `None` when nothing is pending.
-    pub fn claim_next(&self) -> Result<Option<QueueRow>, String> {
-        loop {
-            let Some(row) = self.next_pending()? else { return Ok(None) };
+            {
+                Ok(r) => r,
+                Err(e) => return Err(sql_err(e)),
+            };
+            let Some(row) = row else { return Ok(None) };
             let n = self
                 .conn
                 .execute(
@@ -1334,19 +1333,6 @@ impl Store {
             }
         }
         Ok(c)
-    }
-
-    /// Pending, running and failed rows, oldest first (`/feedback queue`).
-    pub fn queue_open(&self) -> Result<Vec<QueueRow>, String> {
-        let mut st = self
-            .conn
-            .prepare(&format!(
-                "SELECT {QUEUE_COLUMNS} FROM review_queue WHERE state IN ('pending','running','failed')
-                 ORDER BY enqueued_at, rowid"
-            ))
-            .map_err(sql_err)?;
-        let rows = st.query_map([], row_to_queue).map_err(sql_err)?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(sql_err)
     }
 
     /// `rating.json` next to the agent's brief/report. Best effort.
@@ -1891,14 +1877,6 @@ pub fn enqueue_review(archive_dir: &Path, agent_id: &str) -> Result<bool, String
     }
     Store::open_with_timeout(&db_path().ok_or("cannot resolve NANOPI_HOME")?, EVENT_BUSY_TIMEOUT)?
         .enqueue_review(archive_dir, agent_id)
-}
-
-/// See [`Store::next_pending`]; `None` without a store.
-pub fn next_pending() -> Result<Option<QueueRow>, String> {
-    match db_path() {
-        Some(p) if p.exists() => Store::open(&p)?.next_pending(),
-        _ => Ok(None),
-    }
 }
 
 /// See [`Store::mark`].
@@ -2745,7 +2723,7 @@ mod tests {
     fn queue_fifo_claim_mark_retry_and_counts() {
         let _home = crate::TempNanopiHome::new();
         let s = Store::open_default().unwrap();
-        assert!(s.next_pending().unwrap().is_none());
+        assert_eq!(s.queue_counts().unwrap().pending, 0);
         assert!(s.enqueue_review(Path::new("/runs/a1"), "a1").unwrap());
         assert!(s.enqueue_review(Path::new("/runs/a2"), "a2").unwrap());
         // Idempotent.
@@ -2753,7 +2731,20 @@ mod tests {
         assert_eq!(s.queue_counts().unwrap().pending, 2);
         let first = s.claim_next().unwrap().unwrap();
         assert_eq!((first.archive_dir.as_str(), first.state, first.attempts), ("/runs/a1", QueueState::Running, 1));
-        assert_eq!(s.next_pending().unwrap().unwrap().archive_dir, "/runs/a2");
+        // a1 claimed; the next pending row is a2 (FIFO). Peeked on a fresh
+        // connection and deliberately not claimed: claiming would leave a2
+        // running, and the assertions below need it still pending.
+        let s = Store::open_default().unwrap();
+        let next: String = s
+            .conn
+            .query_row(
+                "SELECT archive_dir FROM review_queue WHERE state = 'pending'
+                 ORDER BY enqueued_at, rowid LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(next, "/runs/a2");
         // Failure → pending again until the third attempt.
         assert_eq!(s.fail_attempt(Path::new("/runs/a1"), "boom").unwrap(), QueueState::Pending);
         let again = s.claim_next().unwrap().unwrap();
@@ -2768,7 +2759,7 @@ mod tests {
         let c = s.queue_counts().unwrap();
         assert_eq!((c.pending, c.running, c.done, c.failed), (0, 0, 1, 1));
         assert_eq!(c.summary(), "reviews: 0 pending, 0 running, 1 done, 1 failed");
-        assert_eq!(s.queue_open().unwrap().len(), 1);
+        assert_eq!(s.queue_counts().unwrap().failed, 1);
         assert!(s.claim_next().unwrap().is_none());
     }
 
@@ -2811,7 +2802,8 @@ mod tests {
         assert!(enqueue_review(Path::new("/runs/a1"), "a1").unwrap());
         assert!(!enqueue_review(Path::new("/runs/a1"), "a1").unwrap());
         assert_eq!(queue_counts().unwrap().pending, 1);
-        assert_eq!(next_pending().unwrap().unwrap().agent_id.as_deref(), Some("a1"));
+        let s = Store::open_default().unwrap();
+        assert_eq!(s.claim_next().unwrap().unwrap().agent_id.as_deref(), Some("a1"));
         mark(Path::new("/runs/a1"), QueueState::Skipped, Some("no brief")).unwrap();
         assert_eq!(queue_counts().unwrap().skipped, 1);
     }

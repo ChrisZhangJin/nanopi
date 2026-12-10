@@ -2427,7 +2427,8 @@ where
 /// `run_one_tool`.
 #[derive(Clone)]
 pub(crate) struct ToolCallOutcome {
-    #[allow(dead_code)]
+    /// The model's tool_use id: phase 2 matches results back to calls
+    /// (a cancelled batch must not double-write a tool_result).
     pub(crate) call_id: String,
     pub(crate) content: String,
     pub(crate) is_error: bool,

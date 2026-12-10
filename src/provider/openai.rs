@@ -1699,15 +1699,6 @@ mod tests {
             Some("hmm")
         );
     }
-
-    // Suppress unused warnings on tests that import AgentEvent for type
-    // clarity but don't use it directly.
-    #[allow(dead_code)]
-    fn _ensure_event_compiles() -> AgentEvent {
-        AgentEvent::Start {
-            message_id: "x".into(),
-        }
-    }
 }
 
 #[cfg(test)]

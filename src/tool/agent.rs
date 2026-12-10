@@ -6029,9 +6029,11 @@ pool = ['alpha/gpt-5.4', 'beta/org/fallback', 'alpha/gpt-5.4-mini']
         assert_eq!(fm("route_completion_samples").as_deref(), Some("2"));
         let out = run_body(&l.registry, prepared).await.metadata.unwrap();
         let entry = l.registry.snapshot().into_iter().find(|e| e.id == id).unwrap();
-        let card = crate::mode::agent_detail::load_card(&entry, std::time::Instant::now());
-        let lines = crate::mode::agent_detail::render_card(&card, 80);
-        assert!(lines.iter().any(|l| l.text.contains("initial Fast pick: 10.000 ms mean completion · 2 samples")));
+        let brief = std::fs::read_to_string(entry.dir.join("brief.md")).unwrap();
+        let fm = |key| crate::agent::brief::front_matter_get(&brief, key);
+        assert!(fm("route_previous").is_some(), "the fallback keeps the initial pick");
+        assert_eq!(fm("route_completion_us").as_deref(), Some("10000"));
+        assert_eq!(fm("route_completion_samples").as_deref(), Some("2"));
         assert_eq!(out["model"], "org/fallback");
         assert_eq!(out["status"], "completed");
 
@@ -6157,10 +6159,8 @@ pool = ['alpha/gpt-5.4', 'alpha/gpt-5.4-mini', 'beta/org/third', 'gamma/locked']
         assert_eq!((e.route.model.as_deref(), e.route.source.as_deref()), (Some("org/third"), Some("decision")));
         let brief = std::fs::read_to_string(e.dir.join("brief.md")).unwrap();
         assert_eq!(crate::agent::brief::front_matter_get(&brief, "route_decision").as_deref(), Some("decision service chose"));
-        let card = crate::mode::agent_detail::load_card(e, std::time::Instant::now());
-        let lines = crate::mode::agent_detail::render_card(&card, 100);
-        assert!(lines.iter().any(|l| l.text.contains("decision: decision service chose")));
-        assert!(lines.iter().any(|l| l.text.contains("policy: Auto · 3 eligible")));
+        assert_eq!(crate::agent::brief::front_matter_get(&brief, "route_policy").as_deref(), Some("Auto"));
+        assert_eq!(crate::agent::brief::front_matter_get(&brief, "route_eligible").as_deref(), Some("3"));
         // Not a worker: not in the roster, never budgeted or latency-sampled.
         let r = l.spec.routing.as_ref().unwrap();
         assert!(!r.ids().iter().any(|id| id.contains("jev") || id.contains("127.0.0.1")));
@@ -6275,10 +6275,11 @@ pool = ['alpha/gpt-5.4', 'alpha/gpt-5.4-mini', 'beta/org/third', 'gamma/locked']
         let item = auto_item();
         assert!(!run_item(&l, &item, &item.task, AgentScope::User, cwd.path()).await.is_error);
         let entry = l.registry.snapshot().into_iter().find(|e| e.route.source.as_deref() == Some("auto")).unwrap();
-        let card = crate::mode::agent_detail::load_card(&entry, std::time::Instant::now());
-        let lines = crate::mode::agent_detail::render_card(&card, 80);
-        assert!(lines.iter().any(|l| l.text.contains("policy: Auto · 1 eligible")));
-        assert!(lines.iter().any(|l| l.text.contains("decision: skipped: only one eligible candidate")));
+        let brief = std::fs::read_to_string(entry.dir.join("brief.md")).unwrap();
+        let fm = |key| crate::agent::brief::front_matter_get(&brief, key);
+        assert_eq!(fm("route_policy").as_deref(), Some("Auto"));
+        assert_eq!(fm("route_eligible").as_deref(), Some("1"));
+        assert_eq!(fm("route_decision").as_deref(), Some("skipped: only one eligible candidate"));
         assert!(seen.try_recv().is_err(), "no decision request for pins or a single candidate");
     }
 
@@ -6330,10 +6331,6 @@ pool = ['alpha/gpt-5.4', 'alpha/gpt-5.4-mini', 'beta/org/third', 'gamma/locked']
         assert_eq!(fm(&brief, "route_previous").as_deref(), Some("alpha/gpt-5.4"));
         assert_eq!(fm(&brief, "route_attempt").as_deref(), Some("2"));
         assert_eq!(fm(&brief, "decision_id").as_deref(), Some("dec-42"));
-        let card = crate::mode::agent_detail::load_card(&e, std::time::Instant::now());
-        let lines = crate::mode::agent_detail::render_card(&card, 100);
-        assert!(lines.iter().any(|l| l.text.contains("decision id: dec-42")));
-        assert!(lines.iter().any(|l| l.text.contains("route: fallback")));
     }
 
     /// A dispatch and a provider failover write the local decision history:
@@ -6509,10 +6506,13 @@ pool = ['alpha/gpt-5.4', 'alpha/gpt-5.4-mini', 'beta/org/third', 'gamma/locked']
         let brief = std::fs::read_to_string(dir.join("brief.md")).unwrap();
         assert!(brief.contains("route_source: fallback\n") && brief.contains("route_previous: alpha/gpt-5.4"));
         assert!(dir.join("first-attempt/transcript.jsonl").exists());
-        let card = crate::mode::agent_detail::load_card(&entries[0], std::time::Instant::now());
-        let lines = crate::mode::agent_detail::render_card(&card, 80);
-        assert!(lines.iter().any(|l| l.text.contains("cache: not reported")));
-        assert!(lines.iter().any(|l| l.text.contains("cache (first attempt): 0% input hit · 0 tokens read")));
+        assert!(!dir.join(crate::agent::brief::CACHE_SAMPLE_FILE).exists(), "the retry reported no cache sample");
+        let first: crate::event::CacheSample = serde_json::from_str(
+            &std::fs::read_to_string(dir.join("first-attempt").join(crate::agent::brief::CACHE_SAMPLE_FILE)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(first.hits, 0);
+        assert!(first.input > 0);
         let usage = l.registry.worker_usage(&l.spec.budget);
         assert_eq!(usage.accounts.iter().find(|a| a.account == "alpha").unwrap().total.input, 3);
         assert!(!usage.accounts.iter().any(|a| a.account == "untrusted"));

@@ -1863,10 +1863,7 @@ mod tests {
                 provider: Box::new(OpenAiProvider::new("", "", "")),
                 session_path: cwd.join("session.jsonl"),
                 session_id: "test".into(),
-                permission: crate::agent::permission::PermissionGate::new(
-                    false,
-                    crate::agent::permission::TrustLevel::Distrusted,
-                ),
+                permission: crate::agent::permission::PermissionGate::new(false),
                 hooks: HooksConfig::default(),
                 model: "m".into(),
                 base_url: "http://localhost".into(),

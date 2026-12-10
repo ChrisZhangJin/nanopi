@@ -2,13 +2,10 @@
 //!
 //! `StdoutRenderer` (ANSI-colored, no TUI) serves `-p` / piped mode.
 //! The interactive TUI renders itself in `mode::tui` against ratatui,
-//! using the widgets here (`menu`, `panel`, `text_buffer`, `markdown`).
+//! using the widgets here (`menu`, `text_buffer`, `markdown`).
 
-pub mod alt_screen;
-
-/// Human-readable one-line preview of a `agent` tool call, shared by
-/// the `-p` arg preview (`stdout::arg_preview`) and the TUI panel
-/// summary (`panel::ToolPanel`) so their wording cannot drift. Returns
+/// Human-readable one-line preview of a `agent` tool call, used by the
+/// `-p` arg preview (`stdout::arg_preview`). Returns
 /// `None` for arg shapes it doesn't recognize, letting the caller fall
 /// back to its generic preview. Never panics on malformed model input.
 pub(crate) fn agent_preview(args: &serde_json::Value) -> Option<String> {
@@ -65,7 +62,6 @@ pub mod layout;
 pub mod markdown;
 pub mod menu;
 pub mod notice;
-pub mod panel;
 pub mod raw_tty;
 pub mod spinner;
 pub mod status_line;

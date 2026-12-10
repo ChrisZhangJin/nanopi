@@ -1844,14 +1844,14 @@ mod tests {
     /// itself, at the seam reachable without a fake provider.
     #[test]
     fn no_hooks_gate_condition_prevents_delivery() {
-        use crate::agent::permission::{PermissionGate, TrustLevel};
-        let no_hooks_gate = PermissionGate::new(false, TrustLevel::Trusted);
+        use crate::agent::permission::PermissionGate;
+        let no_hooks_gate = PermissionGate::new(false);
         assert!(
             !no_hooks_gate.hooks_active(),
             "a --no-hooks gate must report hooks_active() == false, \
              which is the same condition every deliver_with call site checks"
         );
-        let hooks_on_gate = PermissionGate::new(true, TrustLevel::Trusted);
+        let hooks_on_gate = PermissionGate::new(true);
         assert!(hooks_on_gate.hooks_active());
     }
 }

@@ -1,13 +1,11 @@
-//! Permission gate — hook enable/disable, project trust.
+//! Permission gate — hook enable/disable.
 //!
 //! PI has no per-tool-call permission popups (see the "No permission
 //! popups" line in `packages/coding-agent/README.md`'s Philosophy
-//! section). The remaining gate covers project-trust and hook
-//! toggling, which PI also has.
+//! section). The gate left is project-trust (resolved via `trust.rs`
+//! before an agent is built) and hook toggling.
 //!
 //! See `docs/v0.5-research.md` §4.4 for design.
-
-use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
@@ -33,25 +31,17 @@ impl Default for TrustLevel {
 #[derive(Debug, Clone)]
 pub struct PermissionGate {
     pub hooks_enabled: bool,
-    pub project_trust: TrustLevel,
 }
 
 impl PermissionGate {
-    pub fn new(hooks_enabled: bool, project_trust: TrustLevel) -> Self {
-        Self {
-            hooks_enabled,
-            project_trust,
-        }
+    pub fn new(hooks_enabled: bool) -> Self {
+        Self { hooks_enabled }
     }
 
-    /// Build from CLI args + cwd. Default is Ask/hooks-on.
-    pub fn from_cli(no_hooks: bool, approve: Option<bool>) -> Self {
-        let trust = match approve {
-            Some(true) => TrustLevel::Trusted,
-            Some(false) => TrustLevel::Distrusted,
-            None => TrustLevel::Ask,
-        };
-        Self::new(!no_hooks, trust)
+    /// Build from CLI args. Hook state comes from `--no-hooks`; project
+    /// trust is resolved separately (`trust::check_trust_status`).
+    pub fn from_cli(no_hooks: bool, _approve: Option<bool>) -> Self {
+        Self::new(!no_hooks)
     }
 
     /// Decide whether a ToolExecutionStart block decision should be
@@ -65,48 +55,6 @@ impl PermissionGate {
     pub fn hooks_active(&self) -> bool {
         self.hooks_enabled
     }
-
-    /// Should we even prompt the user about project trust?
-    pub fn should_prompt_trust(&self) -> bool {
-        self.project_trust == TrustLevel::Ask
-    }
-}
-
-/// Result of asking the user (in TUI) about trust.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TrustChoice {
-    Trust,
-    Distrust,
-    SessionOnly,
-}
-
-/// Persist a trust choice to `~/.nanopi/trust/<encoded-cwd>=<value>`.
-/// `SessionOnly` is NOT persisted (it's an in-memory flag).
-pub fn persist_trust_choice(cwd: &Path, choice: TrustChoice) -> std::io::Result<()> {
-    let Some(dir) = crate::paths::trust_dir() else {
-        return Ok(());
-    };
-    std::fs::create_dir_all(&dir)?;
-    let key = encode_cwd_key(cwd);
-    match choice {
-        TrustChoice::SessionOnly => Ok(()),
-        TrustChoice::Trust => std::fs::write(dir.join(format!("{key}=trusted")), ""),
-        TrustChoice::Distrust => std::fs::write(dir.join(format!("{key}=denied")), ""),
-    }
-}
-
-/// Encode a cwd as a safe filename key (replace `/` and other separators).
-fn encode_cwd_key(cwd: &Path) -> String {
-    cwd.to_string_lossy()
-        .chars()
-        .map(|c| {
-            if c.is_alphanumeric() || c == '-' || c == '_' || c == '.' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect()
 }
 
 #[cfg(test)]
@@ -117,8 +65,6 @@ mod tests {
     fn default_is_ask_hooks_on() {
         let p = PermissionGate::from_cli(false, None);
         assert!(p.hooks_active());
-        assert_eq!(p.project_trust, TrustLevel::Ask);
-        assert!(p.should_prompt_trust());
     }
 
     #[test]
@@ -128,46 +74,8 @@ mod tests {
     }
 
     #[test]
-    fn approve_sets_trust_to_trusted() {
-        let p = PermissionGate::from_cli(false, Some(true));
-        assert_eq!(p.project_trust, TrustLevel::Trusted);
-    }
-
-    #[test]
-    fn no_approve_sets_trust_to_distrusted() {
-        let p = PermissionGate::from_cli(false, Some(false));
-        assert_eq!(p.project_trust, TrustLevel::Distrusted);
-    }
-
-    #[test]
     fn tool_execution_start_block_always_honored() {
         let p = PermissionGate::from_cli(false, None);
         assert!(p.should_honor_tool_execution_start_block());
-    }
-
-    #[test]
-    fn encode_cwd_key_replaces_separators() {
-        let key = encode_cwd_key(&Path::new("/home/user/project"));
-        assert!(!key.contains('/'));
-        assert!(key.contains("home"));
-        assert!(key.contains("user"));
-        assert!(key.contains("project"));
-    }
-
-    #[test]
-    fn persist_and_session_only_is_noop() {
-        // Was entirely unlocked before: it mutated NANOPI_HOME while
-        // every other env test ran concurrently.
-        let _h = crate::TempNanopiHome::new();
-        let dir = _h.path().to_path_buf();
-
-        let cwd = Path::new("/tmp/test/cwd");
-        let r = persist_trust_choice(cwd, TrustChoice::SessionOnly);
-        assert!(r.is_ok());
-        // SessionOnly doesn't write any file.
-        let trust_dir = dir.join("trust");
-        assert!(!trust_dir.exists() || std::fs::read_dir(&trust_dir).unwrap().count() == 0);
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

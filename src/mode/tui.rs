@@ -568,10 +568,6 @@ struct OrchestratorDecision {
 /// must never end up granting more. An explicit `orchestrator = true`
 /// still wins — the user named both, so honour the more specific
 /// request and say so rather than silently picking one.
-pub fn startup_orchestrator_enabled(experimental: &crate::config::ExperimentalConfig, tools_allow: &[String]) -> bool {
-    startup_orchestrator_decision(experimental, tools_allow).on
-}
-
 fn startup_orchestrator_decision(
     experimental: &crate::config::ExperimentalConfig,
     tools_allow: &[String],
@@ -1875,8 +1871,6 @@ struct LastTool {
 #[derive(Debug, Clone)]
 struct CollapsedSkill {
     name: String,
-    #[allow(dead_code)]
-    location: String,
     base_dir: String,
     body: String,
     user_message: Option<String>,
@@ -3873,53 +3867,6 @@ fn merge_or_resolve_agent(query: &str, resolve: bool) -> (String, Color) {
         reg2.push_entry(format!("[agent {id2} worktree, /agents merge] {line}"));
     });
     (format!("⇢ merging {id}'s worktree (verify first, if configured); the outcome follows"), Color::Cyan)
-}
-
-/// Resolve a query over
-/// every agent of the run and render its card for `width` columns. `Err`
-/// is the one in-band line to print instead (unknown id, ambiguous name).
-/// Read-only.
-#[allow(dead_code)]
-fn show_agent(
-    reg: Option<&crate::agent_registry::AgentRegistry>,
-    query: &str,
-    width: usize,
-    now: std::time::Instant,
-) -> Result<(crate::agent_registry::AgentState, Vec<agent_detail::CardLine>), String> {
-    let Some(reg) = reg else {
-        return Err("no agent registry in this session".to_string());
-    };
-    let snapshot = reg.snapshot();
-    let rows = agent_detail::collect_rows(&snapshot, now);
-    let id = agent_detail::resolve_agent(query, &rows)?;
-    let entry = snapshot
-        .iter()
-        .find(|e| e.id == id)
-        .ok_or_else(|| format!("no agent {id} in this session"))?;
-    let card = agent_detail::load_card(entry, now);
-    Ok((entry.state, agent_detail::render_card(&card, width)))
-}
-
-/// How a card line is drawn.
-#[allow(dead_code)]
-fn card_line_style(kind: agent_detail::LineKind, state: crate::agent_registry::AgentState) -> Style {
-    use agent_detail::LineKind::*;
-    use crate::agent_registry::AgentState as S;
-    match kind {
-        Header => {
-            let colour = match state {
-                S::Running => Color::Cyan,
-                S::Failed => Color::Red,
-                S::Completed => Color::Green,
-                _ => Color::DarkGray,
-            };
-            Style::default().fg(colour).add_modifier(Modifier::BOLD)
-        }
-        Section => Style::default().fg(Color::Indexed(108)),
-        Body => Style::default(),
-        Dim | Path => Style::default().fg(Color::DarkGray),
-        Error => Style::default().fg(Color::Yellow),
-    }
 }
 
 /// How many agents of this run are still going (queued or running).
@@ -9443,15 +9390,6 @@ fn show_active_profile(term: &mut Term, app: &App, home: &std::path::Path) -> Re
     }
 }
 
-/// Model rows per page and clip width for the text `/profile` model
-/// list ([`crate::wizard::ProfileSetup`]), bounded by the terminal:
-/// roughly a third of the screen, floored at 4 rows and capped at 12.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn profile_setup_layout_for(width: u16, height: u16) -> (usize, usize) {
-    let rows = (usize::from(height) / 3).clamp(4, 12);
-    (rows, usize::from(width.max(20)))
-}
-
 /// Open the `/profile edit|create` overlay on the profile's current
 /// routing and the discovered catalogue.
 fn open_profile_setup(term: &mut Term, app: &mut App, home: &std::path::Path, name: String, create: bool) -> Result<()> {
@@ -10922,7 +10860,7 @@ fn on_agent_event(term: &mut Term, app: &mut App, ev: AgentEvent) -> Result<()> 
         }
         AgentEvent::SkillInvocation {
             name,
-            location,
+            location: _,
             base_dir,
             body,
             user_message,
@@ -10937,7 +10875,6 @@ fn on_agent_event(term: &mut Term, app: &mut App, ev: AgentEvent) -> Result<()> 
             // append-only scrollback).
             app.last_skill_block = Some(CollapsedSkill {
                 name,
-                location,
                 base_dir,
                 body,
                 user_message,
@@ -15864,36 +15801,6 @@ mod tests {
         assert!(!app.turn_was_cancelled);
     }
 
-    #[test]
-    fn show_resolves_finished_agents_by_id_and_name_and_never_mutates() {
-        use crate::agent_registry::AgentState::*;
-        let (_d, reg, _view) = agents_fixture(&[("alpha", Completed), ("bravo", Running), ("alto", Failed)]);
-        let before: Vec<_> = reg.snapshot().iter().map(|e| (e.id.clone(), e.state)).collect();
-        let now = std::time::Instant::now();
-
-        let (state, lines) = show_agent(Some(&reg), "a1", 80, now).expect("finished id resolves");
-        assert_eq!(state, Completed);
-        assert!(lines[0].text.starts_with("✓ a1  alpha"), "{:?}", lines[0]);
-        let all: String = lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n");
-        assert!(all.contains("done · took "), "{all}");
-        assert!(all.contains("do the thing"), "the task: {all}");
-
-        // A name picks a finished agent too; `brav` is a running one.
-        assert_eq!(show_agent(Some(&reg), "bra", 80, now).unwrap().0, Running);
-        // `al` matches alpha and alto: nothing is shown, both ids are named.
-        let err = show_agent(Some(&reg), "al", 80, now).unwrap_err();
-        assert!(err.contains("a1") && err.contains("a3") && !err.contains("a2"), "{err}");
-        // Unknown id and unknown name are one in-band line each.
-        for q in ["a9", "nope"] {
-            let err = show_agent(Some(&reg), q, 80, now).unwrap_err();
-            assert!(!err.contains('\n') && err.starts_with("no agent"), "{err}");
-        }
-        assert!(show_agent(None, "a1", 80, now).is_err());
-
-        let after: Vec<_> = reg.snapshot().iter().map(|e| (e.id.clone(), e.state)).collect();
-        assert_eq!(before, after);
-    }
-
     /// The panel and picker read the registry and a few small files; they
     /// do not depend on, or wait for, anything the turn holds.
     #[test]
@@ -15906,7 +15813,6 @@ mod tests {
         let got = interpret_key(&mut app, key(KeyCode::Enter));
         // While streaming, a slash command is still a command, not a steer.
         assert!(matches!(got, KeyAction::OpenAgentPanel(ref q) if q == "a1"), "{got:?}");
-        assert!(show_agent(Some(&reg), "a1", 60, std::time::Instant::now()).is_ok());
 
         seed_input(&mut app, "/agents");
         let got = interpret_key(&mut app, key(KeyCode::Enter));

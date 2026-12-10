@@ -479,46 +479,6 @@ fn rewrite_key_file_in(
     Ok(Some(doc.to_string()))
 }
 
-/// Move profiles written by the first version of this feature, one flat
-/// file per profile (`profiles/<name>.toml`), into their own folder
-/// (`profiles/<name>/config.toml`). Returns one line per file moved.
-/// A file whose folder already has a config is left alone and reported.
-/// This older API is not used at startup: flat profiles are now first-class
-/// inputs to the account migration (which backs up files before rewriting).
-pub fn migrate_flat_in(home: &Path) -> Vec<String> {
-    let mut notes = Vec::new();
-    let Ok(rd) = std::fs::read_dir(profiles_dir(home)) else {
-        return notes;
-    };
-    let mut flat: Vec<(String, PathBuf)> = rd
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.is_file() && p.extension().and_then(|x| x.to_str()) == Some("toml"))
-        .filter_map(|p| {
-            let stem = p.file_stem()?.to_str()?.to_string();
-            (stem != DEFAULT && validate_name(&stem).is_ok()).then_some((stem, p))
-        })
-        .collect();
-    flat.sort();
-    for (name, old) in flat {
-        let new = dir_in(home, &name).join("config.toml");
-        if new.exists() {
-            notes.push(format!(
-                "profile `{name}`: {} not moved, {} already exists",
-                old.display(),
-                new.display()
-            ));
-            continue;
-        }
-        let moved = create_private_dir(&dir_in(home, &name)).and_then(|()| std::fs::rename(&old, &new));
-        notes.push(match moved {
-            Ok(()) => format!("profile `{name}`: moved {} to {}", old.display(), new.display()),
-            Err(e) => format!("profile `{name}`: could not move {}: {e}", old.display()),
-        });
-    }
-    notes
-}
-
 /// A profile may hold an inline `api_key`, so its file is owner-only.
 /// Written to a private temp file first and then hard-linked into place,
 /// so the config appears complete or not at all, and an existing file is
@@ -856,30 +816,6 @@ mod tests {
             let mode = std::fs::metadata(dir_in(h, "work")).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o700, "the folder holds a key file");
         }
-    }
-
-    /// Flat files from the first version move into folders, keeping
-    /// their contents; one whose folder already exists is left alone.
-    #[test]
-    fn flat_profile_files_migrate_into_folders() {
-        let home = tempfile::tempdir().unwrap();
-        let h = home.path();
-        std::fs::create_dir_all(profiles_dir(h)).unwrap();
-        std::fs::write(profiles_dir(h).join("office.toml"), "model = \"office-m\"\n").unwrap();
-        std::fs::write(profiles_dir(h).join("test01.toml"), "model = \"t-m\"\n").unwrap();
-        create_in(h, "both", None).unwrap();
-        std::fs::write(profiles_dir(h).join("both.toml"), "model = \"old\"\n").unwrap();
-        std::fs::write(profiles_dir(h).join("notes.txt"), "").unwrap();
-
-        let notes = migrate_flat_in(h);
-        assert_eq!(notes.len(), 3, "{notes:?}");
-        assert!(notes.iter().any(|n| n.contains("`both`") && n.contains("not moved")));
-        assert_eq!(list_in(h), vec!["default", "both", "office", "test01"]);
-        let c = load_config_from(Some(&config_path_in(h, "office")), h).unwrap();
-        assert_eq!(c.model.as_deref(), Some("office-m"));
-        assert!(!profiles_dir(h).join("office.toml").exists());
-        assert!(profiles_dir(h).join("both.toml").exists());
-        assert!(migrate_flat_in(h).iter().all(|n| n.contains("`both`")), "idempotent");
     }
 
     #[test]

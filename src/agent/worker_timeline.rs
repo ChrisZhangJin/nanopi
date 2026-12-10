@@ -3006,32 +3006,11 @@ fn cuts(recs: &[Rec<'_>], limit: i64) -> HashMap<Id, (i64, bool)> {
 /// Reconcile one dispatch from journal lines (pure, order-insensitive).
 ///
 /// Returns the newest dispatch in `lines`; use [`aggregate_of`] for a
-/// specific one and [`aggregate_all`] for every dispatch in the file.
+/// specific one.
 pub fn aggregate(lines: &[TimelineLine]) -> TimelineSummary {
     let axes = axes(lines);
     let (primary, table) = dispatch_table(lines, &axes);
     aggregate_of(lines, primary, &table, &axes)
-}
-
-/// Every dispatch found in `lines`, oldest first (each reconciled separately:
-/// two runs in one directory are never summed together).
-pub fn aggregate_all(lines: &[TimelineLine]) -> Vec<TimelineSummary> {
-    let axes = axes(lines);
-    let (_, table) = dispatch_table(lines, &axes);
-    let mut ids: Vec<Id> = table.values().flatten().copied().collect();
-    ids.sort_by_key(|id| {
-        lines
-            .iter()
-            .filter(|l| l.dispatch == Some(*id))
-            .map(|l| project(&axes, l.proc, l.mono))
-            .min()
-            .unwrap_or(i64::MAX)
-    });
-    ids.dedup();
-    if ids.is_empty() {
-        return vec![aggregate_of(lines, None, &table, &axes)];
-    }
-    ids.into_iter().map(|id| aggregate_of(lines, Some(id), &table, &axes)).collect()
 }
 
 fn aggregate_of(

@@ -11,7 +11,6 @@
 use std::path::PathBuf;
 
 use nanopi::agent::build::{AgentBuildInputs, SkillLoadPolicy};
-use nanopi::agent::hook::HookConfig as _HookConfig;
 use nanopi::agent::loop_::Agent;
 use nanopi::agent::loop_::HooksConfig;
 use nanopi::agent::permission::PermissionGate;
@@ -266,6 +265,3 @@ fn disable_model_invocation_hidden_but_expandable() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
-
-#[allow(dead_code)]
-fn _keep_hook_import(_h: _HookConfig) {}

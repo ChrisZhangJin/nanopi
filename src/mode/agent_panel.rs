@@ -570,7 +570,7 @@ fn style_of(kind: LineKind, state: AgentState) -> Style {
         LineKind::Header => Style::default().fg(Color::Cyan),
         LineKind::Section => Style::default().fg(Color::Indexed(108)),
         LineKind::Body => Style::default(),
-        LineKind::Dim | LineKind::Path => Style::default().fg(Color::DarkGray),
+        LineKind::Dim => Style::default().fg(Color::DarkGray),
         LineKind::Error => Style::default().fg(match state {
             AgentState::Failed => Color::Red,
             _ => Color::Yellow,
