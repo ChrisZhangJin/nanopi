@@ -212,7 +212,7 @@ fn json_error_message(v: &serde_json::Value) -> Option<String> {
 /// MCP tool genuinely named `search_tool` arrived here as
 /// `mcp__github__search_tool`, left as `mcp__github__search`, and the
 /// registry then matched a *different* tool exactly and ran it.
-fn normalize_mangled_tool_name(name: &str) -> String {
+pub(super) fn normalize_mangled_tool_name(name: &str) -> String {
     crate::tool::normalize_tool_name(name)
 }
 
@@ -648,7 +648,7 @@ impl OpenAiProvider {
                 Ok(resp) => {
                     let status = resp.status();
                     let hint = crate::provider::retry::parse_retry_after(resp.headers());
-                    let body_text = resp.text().await.unwrap_or_default();
+                    let body_text = super::read_error_body(resp, super::ERROR_BODY_CAP).await;
                     let clean =
                         extract_error_message(&body_text).unwrap_or_else(|| body_text.clone());
                     let clean = super::redact_diagnostic(&clean, &self.api_key, &self.base_url);
@@ -731,7 +731,7 @@ impl OpenAiProvider {
                 ),
                 crate::provider::sse::body_span(tl_attempt_ids),
             );
-            let sse = SseStream::new(byte_stream);
+            let sse = SseStream::with_max_event(byte_stream, crate::provider::sse::MAX_EVENT_BYTES);
 
             let mut pending: std::collections::HashMap<u32, PendingToolCall> = Default::default();
             let mut emitted_call_ids: std::collections::HashSet<String> = Default::default();
@@ -790,13 +790,61 @@ impl OpenAiProvider {
                             .await;
                             tl_request.retry();
                             attempt += 1;
+                            tl_body.fail();
                             continue 'retry;
                         }
+                        tl_body.fail();
                         return Err(OpenAiError::Transport(super::scrub_error_text(&msg)));
                     }
-                    Err(e) => return Err(OpenAiError::Sse(e.to_string())),
+                    Err(e) => {
+                        tl_body.fail();
+                        return Err(OpenAiError::Sse(e.to_string()));
+                    }
                 };
-                let chunk: WireChunk = serde_json::from_str(&ev.data)?;
+                let chunk: WireChunk = match serde_json::from_str(&ev.data) {
+                    Ok(chunk) => chunk,
+                    Err(parse_err) => {
+                        // Not an OpenAI chunk. A gateway may still have sent
+                        // an error in its own shape (HTTP 200 + an SSE error
+                        // event): recognize it with the shared extractor and
+                        // retry by the same rule as Anthropic.
+                        let gateway = serde_json::from_str::<Value>(&ev.data)
+                            .ok()
+                            .and_then(|v| crate::provider::extract_gateway_error(&v));
+                        tl_body.fail();
+                        let Some(msg) = gateway else {
+                            return Err(OpenAiError::Json(parse_err));
+                        };
+                        let msg = super::redact_diagnostic(&msg, &self.api_key, &self.base_url);
+                        let t = crate::provider::retry::is_transient_message(&msg);
+                        if let (false, true, Some(delay)) = (
+                            started,
+                            crate::provider::retry::is_retryable_message(&msg),
+                            retry.next_delay(attempt, t, None, started_at.elapsed()),
+                        ) {
+                            crate::note!(
+                                "[retrying ({}/{}) after {:.1}s: {}]",
+                                attempt + 1,
+                                retry.budget(t),
+                                delay.as_secs_f64(),
+                                truncate(&msg, 100),
+                            );
+                            crate::agent::worker_events::record_retry_wait("transport error", crate::provider::Diagnostic::default(), delay.as_secs(), attempt + 1);
+                            crate::provider::timeline::retry_wait(
+                                crate::diagnostics::Label::Openai,
+                                diagnostics_request.id(),
+                                tl_attempt_ids,
+                                delay,
+                                crate::provider::Diagnostic::default(),
+                            )
+                            .await;
+                            tl_request.retry();
+                            attempt += 1;
+                            continue 'retry;
+                        }
+                        return Err(OpenAiError::Api(format!("gateway: {msg}")));
+                    }
+                };
                 if let Some(err) = chunk.error {
                     let msg = super::redact_diagnostic(err.message(), &self.api_key, &self.base_url);
                     // Retryable mid-stream error BEFORE we sent anything
@@ -825,8 +873,10 @@ impl OpenAiProvider {
                         .await;
                         tl_request.retry();
                         attempt += 1;
+                        tl_body.fail();
                         continue 'retry;
                     }
+                    tl_body.fail();
                     return Err(OpenAiError::Api(msg));
                 }
                 if !started {
@@ -1773,5 +1823,85 @@ mod cache_usage_tests {
         let (res, ends) = body_ends(tokio::time::timeout(std::time::Duration::from_millis(500), turn(&p))).await;
         assert!(res.is_err(), "still reading when dropped");
         assert_eq!(ends.iter().map(|e| e.0).collect::<Vec<_>>(), vec![Outcome::Cancelled]);
+    }
+
+    const SSE_HEAD: &str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+    const ERROR_HEAD: &str = "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n";
+
+    /// An HTTP error body is read only up to `ERROR_BODY_CAP`: an endless
+    /// error page cannot hang the turn or grow memory.
+    #[tokio::test]
+    async fn error_body_is_read_up_to_the_cap_only() {
+        let body: &'static str = Box::leak("x".repeat(crate::provider::ERROR_BODY_CAP * 2).into_boxed_str());
+        let base = crate::provider::sse::test_serve_raw(vec![(ERROR_HEAD, body)], true).await;
+        let p = provider(&base);
+        let res = tokio::time::timeout(std::time::Duration::from_secs(10), turn(&p))
+            .await
+            .expect("an endless error body must not hang the turn");
+        let err = res.unwrap_err();
+        assert!(err.starts_with("provider returned status 500: "), "{err}");
+    }
+
+    /// One SSE event larger than the per-event cap is a stream error.
+    #[tokio::test]
+    async fn oversized_sse_event_is_a_stream_error() {
+        let big = format!("data: {}", "x".repeat(crate::provider::sse::MAX_EVENT_BYTES + 1024));
+        let body: &'static str = Box::leak(big.into_boxed_str());
+        let mut p = provider(&serve(body, true).await);
+        p.idle_timeout = Some(std::time::Duration::from_secs(5));
+        let (res, ends) = body_ends(tokio::time::timeout(std::time::Duration::from_secs(30), turn(&p))).await;
+        let err = res.expect("bounded").unwrap_err();
+        assert!(err.contains("larger than"), "{err}");
+        assert_eq!(ends.iter().map(|e| e.0).collect::<Vec<_>>(), vec![Outcome::Error]);
+    }
+
+    /// A gateway error in a shape `WireChunk` cannot parse is recognized
+    /// by the shared `extract_gateway_error` and retried by the same rule
+    /// as Anthropic (nothing reached the caller yet, retryable message).
+    #[tokio::test]
+    async fn gateway_error_event_is_retried_like_anthropic() {
+        const GATEWAY: &str = "data: {\"error\":{\"message\":\"overloaded, please retry\"},\"choices\":null}\n\n";
+        let ok = leak(&[DELTA, FINISH, DONE]);
+        let base = crate::provider::sse::test_serve_raw(vec![(SSE_HEAD, GATEWAY), (SSE_HEAD, ok)], false).await;
+        let mut p = provider(&base);
+        p.retry = crate::provider::retry::RetryConfig {
+            max_attempts: 2,
+            transient_max_attempts: 2,
+            base_delay: std::time::Duration::from_millis(1),
+            jitter: 0.0,
+            ..Default::default()
+        };
+        let (tx, mut rx) = mpsc::channel(64);
+        Provider::stream_turn(&p, &Context::default(), tx).await.expect("second try succeeds");
+        let mut text = String::new();
+        while let Some(ev) = rx.recv().await {
+            if let AgentEvent::TextDelta { text: t, .. } = ev {
+                text.push_str(&t);
+            }
+        }
+        assert_eq!(text, "hi");
+    }
+
+    /// The same gateway error with retries exhausted surfaces as a
+    /// `gateway:` error and the body span ends `error`.
+    #[tokio::test]
+    async fn gateway_error_event_without_retries_is_an_error() {
+        const GATEWAY: &str = "data: {\"error\":\"Claude API error\",\"status\":401,\"details\":\"nope\",\"choices\":null}\n\n";
+        let p = provider(&serve(GATEWAY, true).await);
+        let (res, ends) = body_ends(tokio::time::timeout(std::time::Duration::from_secs(10), turn(&p))).await;
+        let err = res.expect("bounded").unwrap_err();
+        assert!(err.contains("Claude API error"), "{err}");
+        assert_eq!(ends.iter().map(|e| e.0).collect::<Vec<_>>(), vec![Outcome::Error]);
+    }
+
+    /// A non-JSON event that is no gateway error fails the turn through
+    /// the normal error path: the body span ends `error`, not `cancelled`.
+    #[tokio::test]
+    async fn non_json_event_is_an_error_with_body_span_error() {
+        let p = provider(&serve("data: <html>bad gateway</html>\n\n", true).await);
+        let (res, ends) = body_ends(tokio::time::timeout(std::time::Duration::from_secs(10), turn(&p))).await;
+        let err = res.expect("bounded").unwrap_err();
+        assert!(err.contains("JSON parse error"), "{err}");
+        assert_eq!(ends.iter().map(|e| e.0).collect::<Vec<_>>(), vec![Outcome::Error]);
     }
 }

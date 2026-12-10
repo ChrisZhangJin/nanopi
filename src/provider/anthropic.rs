@@ -372,54 +372,7 @@ struct WireError {
     message: String,
 }
 
-/// Extract a human-readable error message from any SSE event body that
-/// looks like an error but doesn't match Anthropic's own
-/// `{"type":"error","error":{"message":"..."}}` shape.
-///
-/// Real gateways this catches:
-/// - LiteLLM-style: `{"error":"Claude API error","status":401,"details":"..."}`
-/// - Bare Anthropic-like: `{"error":{"message":"..."}}`
-/// - Wrapped inside a `details` field that itself carries the real
-///   Anthropic error payload as a JSON-encoded string.
-///
-/// Returns `None` if nothing error-shaped is present — caller
-/// silently skips non-error unknown events (heartbeats, etc.).
-pub(super) fn extract_gateway_error(v: &Value) -> Option<String> {
-    let err = v.get("error")?;
-
-    // `error` as object with `message` — Anthropic's own shape.
-    if let Some(msg) = err.get("message").and_then(|m| m.as_str()) {
-        return Some(msg.to_string());
-    }
-
-    // `error` as bare string — LiteLLM-style wrapper.
-    if let Some(s) = err.as_str() {
-        let mut msg = s.to_string();
-        if let Some(status) = v.get("status").and_then(|s| s.as_u64()) {
-            msg = format!("{msg} (status {status})");
-        }
-        // If `details` is itself a JSON string carrying the real
-        // Anthropic error, pull the inner message out.
-        if let Some(d) = v.get("details").and_then(|d| d.as_str()) {
-            if let Ok(inner) = serde_json::from_str::<Value>(d) {
-                if let Some(inner_msg) = inner
-                    .get("error")
-                    .and_then(|e| e.get("message"))
-                    .and_then(|m| m.as_str())
-                {
-                    msg = format!("{msg}: {inner_msg}");
-                } else {
-                    msg = format!("{msg}: {d}");
-                }
-            } else {
-                msg = format!("{msg}: {d}");
-            }
-        }
-        return Some(msg);
-    }
-
-    None
-}
+use crate::provider::extract_gateway_error;
 
 #[async_trait::async_trait]
 impl crate::agent::loop_::Provider for AnthropicProvider {
@@ -557,7 +510,7 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
                 Ok(resp) => {
                     let status = resp.status();
                     let hint = parse_retry_after(resp.headers());
-                    let raw = resp.text().await.unwrap_or_default();
+                    let raw = super::read_error_body(resp, super::ERROR_BODY_CAP).await;
                     let body_text = super::redact_diagnostic(&raw, &self.api_key, &self.base_url);
                     let retryable =
                         is_retryable_status(status.as_u16()) || is_retryable_message(&body_text);
@@ -644,7 +597,7 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
                     ),
                     crate::provider::sse::body_span(tl_attempt_ids),
                 );
-            let mut sse = SseStream::new(byte_stream);
+            let mut sse = SseStream::with_max_event(byte_stream, crate::provider::sse::MAX_EVENT_BYTES);
 
             // Per-block state for accumulating tool_use partial_json. Fresh per attempt.
             let mut pending: HashMap<u32, PendingAnthropicTool> = HashMap::new();
@@ -700,8 +653,10 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
                             .await;
                             tl_request.retry();
                             attempt += 1;
+                            tl_body.fail();
                             continue 'retry;
                         }
+                        tl_body.fail();
                         return Err(match e {
                             crate::provider::sse::SseError::Stream(_) => format!("provider transport failed: {}", super::scrub_error_text(&msg)),
                             _ => msg,
@@ -747,8 +702,10 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
                                     .await;
                                     tl_request.retry();
                                     attempt += 1;
+                                    tl_body.fail();
                                     continue 'retry;
                                 }
+                                tl_body.fail();
                                 return Err(format!("gateway: {msg}"));
                             }
                         }
@@ -781,8 +738,10 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
                         .await;
                         tl_request.retry();
                         attempt += 1;
+                        tl_body.fail();
                         continue 'retry;
                     }
+                    tl_body.fail();
                     return Err(format!("api: {msg}"));
                 }
             if !started {
@@ -853,28 +812,37 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
                     }
                 }
                 "content_block_stop" => {
-                    if let Some(mut entry) = pending.remove(&chunk.index) {
-                        if let Some(id) = entry.id.take() {
-                            if !emitted_call_ids.contains(&id) {
-                                emitted_call_ids.insert(id.clone());
-                                let name = entry.name.unwrap_or_else(|| "unknown".into());
-                                let args: serde_json::Value = if entry.args_buf.is_empty() {
-                                    serde_json::json!({})
-                                } else {
-                                    serde_json::from_str(&entry.args_buf)
-                                        .unwrap_or_else(|_| serde_json::json!({}))
-                                };
-                                let _ = tx
-                                    .send(AgentEvent::ToolCall {
-                                        content_index: chunk.index,
-                                        call: ToolCall {
-                                            id,
-                                            name,
-                                            arguments: args,
-                                        },
-                                    })
-                                    .await;
-                            }
+                    if let Some(entry) = pending.remove(&chunk.index) {
+                        // Same rules as the OpenAI adapter's
+                        // `flush_pending_tool_calls`: a block without an id
+                        // gets `call_{index}` instead of vanishing, a
+                        // missing/empty name surfaces as `unknown`, and
+                        // gateway-mangled names (`Bash_tool`) are
+                        // normalized at the source.
+                        let id = entry.id.unwrap_or_else(|| format!("call_{}", chunk.index));
+                        if !emitted_call_ids.contains(&id) {
+                            emitted_call_ids.insert(id.clone());
+                            let raw = entry
+                                .name
+                                .filter(|n| !n.is_empty())
+                                .unwrap_or_else(|| "unknown".into());
+                            let name = super::openai::normalize_mangled_tool_name(&raw);
+                            let args: serde_json::Value = if entry.args_buf.is_empty() {
+                                serde_json::json!({})
+                            } else {
+                                serde_json::from_str(&entry.args_buf)
+                                    .unwrap_or_else(|_| serde_json::json!({}))
+                            };
+                            let _ = tx
+                                .send(AgentEvent::ToolCall {
+                                    content_index: chunk.index,
+                                    call: ToolCall {
+                                        id,
+                                        name,
+                                        arguments: args,
+                                    },
+                                })
+                                .await;
                         }
                     }
                 }
@@ -1472,5 +1440,70 @@ mod cache_usage_tests {
         let (res, ends) = body_ends(tokio::time::timeout(std::time::Duration::from_millis(500), turn(&p))).await;
         assert!(res.is_err(), "still reading when dropped");
         assert_eq!(ends.iter().map(|e| e.0).collect::<Vec<_>>(), vec![Outcome::Cancelled]);
+    }
+
+    const ERROR_HEAD: &str = "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n";
+
+    /// An HTTP error body is read only up to `ERROR_BODY_CAP`: a gateway
+    /// that streams a huge error page and never closes cannot hang the
+    /// turn (or grow memory) waiting for its end.
+    #[tokio::test]
+    async fn error_body_is_read_up_to_the_cap_only() {
+        let body: &'static str = Box::leak("x".repeat(crate::provider::ERROR_BODY_CAP * 2).into_boxed_str());
+        let base = crate::provider::sse::test_serve_raw(vec![(ERROR_HEAD, body)], true).await;
+        let p = provider(&base);
+        let res = tokio::time::timeout(std::time::Duration::from_secs(10), turn(&p))
+            .await
+            .expect("an endless error body must not hang the turn");
+        let err = res.unwrap_err();
+        assert!(err.starts_with("HTTP 500: "), "{err}");
+    }
+
+    /// One SSE event larger than the per-event cap is a stream error, not
+    /// an unbounded buffer.
+    #[tokio::test]
+    async fn oversized_sse_event_is_a_stream_error() {
+        let big = format!("data: {}", "x".repeat(crate::provider::sse::MAX_EVENT_BYTES + 1024));
+        let body: &'static str = Box::leak(big.into_boxed_str());
+        let mut p = provider(&serve(body, true).await);
+        p.idle_timeout = Some(std::time::Duration::from_secs(5));
+        let (res, ends) = body_ends(tokio::time::timeout(std::time::Duration::from_secs(30), turn(&p))).await;
+        let err = res.expect("bounded").unwrap_err();
+        assert!(err.contains("larger than"), "{err}");
+        assert_eq!(ends.iter().map(|e| e.0).collect::<Vec<_>>(), vec![Outcome::Error]);
+    }
+
+    /// `tool_use` blocks get the same treatment as OpenAI tool calls: a
+    /// missing id becomes `call_{index}` (instead of the call vanishing),
+    /// gateway-mangled names are normalized, and an empty name surfaces
+    /// as `unknown`.
+    #[tokio::test]
+    async fn tool_use_without_id_gets_a_synthetic_id_and_normalized_name() {
+        const TOOLS: &str = concat!(
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\"}}\n\n",
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"name\":\"Bash_tool\"}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"command\\\":\\\"ls\\\"}\"}}\n\n",
+            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_2\",\"name\":\"\"}}\n\n",
+            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":2}\n\n",
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"}}\n\n",
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+        );
+        let p = provider(&serve(TOOLS, false).await);
+        let (tx, mut rx) = mpsc::channel(64);
+        Provider::stream_turn(&p, &Context::default(), tx).await.expect("reply ok");
+        let mut calls = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            if let AgentEvent::ToolCall { call, .. } = ev {
+                calls.push((call.id, call.name, call.arguments));
+            }
+        }
+        assert_eq!(
+            calls,
+            vec![
+                ("call_1".to_string(), "bash".to_string(), serde_json::json!({"command": "ls"})),
+                ("toolu_2".to_string(), "unknown".to_string(), serde_json::json!({})),
+            ]
+        );
     }
 }

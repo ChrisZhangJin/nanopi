@@ -45,6 +45,81 @@ pub fn no_headers_text(timeout: std::time::Duration) -> String {
 /// Fixed prefix of every header-timeout message; classification keys on it.
 pub(crate) const NO_HEADERS_PREFIX: &str = "no response headers after ";
 
+/// Most bytes of a non-success HTTP response body either adapter reads.
+/// The text only feeds retry matching and a flattened diagnostic, so a
+/// gateway's multi-megabyte (or endless) error page is cut here instead
+/// of being buffered whole.
+pub(crate) const ERROR_BODY_CAP: usize = 64 * 1024;
+
+/// Read at most `cap` bytes of an error response body, lossily decoded.
+/// Reading stops at the cap (the rest is never pulled off the wire); a
+/// transport error mid-body keeps what arrived so far. Mirrors
+/// `mcp::http::read_capped`.
+pub(crate) async fn read_error_body(resp: reqwest::Response, cap: usize) -> String {
+    use futures_util::StreamExt;
+    let mut stream = resp.bytes_stream();
+    let mut out: Vec<u8> = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let Ok(chunk) = chunk else { break };
+        let room = cap - out.len();
+        if chunk.len() >= room {
+            out.extend_from_slice(&chunk[..room]);
+            break;
+        }
+        out.extend_from_slice(&chunk);
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Extract a human-readable error message from any SSE event body that
+/// looks like an error but doesn't match the adapter's own wire shape.
+/// Shared by both adapters.
+///
+/// Real gateways this catches:
+/// - LiteLLM-style: `{"error":"Claude API error","status":401,"details":"..."}`
+/// - Bare Anthropic/OpenAI-like: `{"error":{"message":"..."}}`
+/// - Wrapped inside a `details` field that itself carries the real
+///   Anthropic error payload as a JSON-encoded string.
+///
+/// Returns `None` if nothing error-shaped is present — the Anthropic
+/// caller silently skips non-error unknown events (heartbeats, etc.).
+pub(crate) fn extract_gateway_error(v: &serde_json::Value) -> Option<String> {
+    let err = v.get("error")?;
+
+    // `error` as object with `message` — Anthropic's own shape.
+    if let Some(msg) = err.get("message").and_then(|m| m.as_str()) {
+        return Some(msg.to_string());
+    }
+
+    // `error` as bare string — LiteLLM-style wrapper.
+    if let Some(s) = err.as_str() {
+        let mut msg = s.to_string();
+        if let Some(status) = v.get("status").and_then(|s| s.as_u64()) {
+            msg = format!("{msg} (status {status})");
+        }
+        // If `details` is itself a JSON string carrying the real
+        // Anthropic error, pull the inner message out.
+        if let Some(d) = v.get("details").and_then(|d| d.as_str()) {
+            if let Ok(inner) = serde_json::from_str::<serde_json::Value>(d) {
+                if let Some(inner_msg) = inner
+                    .get("error")
+                    .and_then(|e| e.get("message"))
+                    .and_then(|m| m.as_str())
+                {
+                    msg = format!("{msg}: {inner_msg}");
+                } else {
+                    msg = format!("{msg}: {d}");
+                }
+            } else {
+                msg = format!("{msg}: {d}");
+            }
+        }
+        return Some(msg);
+    }
+
+    None
+}
+
 /// Provider failures eligible for worker failover, serialized in print-mode JSON.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -433,6 +508,37 @@ fn build_unguarded(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `extract_gateway_error` is shared by both adapters (moved here from
+    /// `anthropic.rs`; its shape tests stay there).
+    #[test]
+    fn gateway_error_extractor_is_shared() {
+        let v: serde_json::Value = serde_json::from_str(r#"{"error":"bad","status":502}"#).unwrap();
+        assert_eq!(extract_gateway_error(&v).as_deref(), Some("bad (status 502)"));
+        assert_eq!(extract_gateway_error(&serde_json::json!({"choices": []})), None);
+    }
+
+    /// `read_error_body` keeps at most `cap` bytes, decodes lossily, and
+    /// stops reading once the cap is reached (the server here never ends
+    /// the body).
+    #[tokio::test]
+    async fn read_error_body_caps_and_stops_reading() {
+        const HEAD: &str = "HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n";
+        let body: &'static str = Box::leak("é".repeat(100).into_boxed_str());
+        let base = sse::test_serve_raw(vec![(HEAD, body)], true).await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let resp = client.get(&base).send().await.unwrap();
+        // 7 bytes = three whole `é` and half of the fourth.
+        let text = tokio::time::timeout(std::time::Duration::from_secs(5), read_error_body(resp, 7))
+            .await
+            .expect("does not wait for the end of an endless body");
+        assert_eq!(text, "ééé\u{FFFD}");
+
+        const SHORT: &str = "HTTP/1.1 400 Bad Request\r\nContent-Length: 5\r\n\r\n";
+        let base = sse::test_serve_raw(vec![(SHORT, "hello")], false).await;
+        let resp = client.get(&base).send().await.unwrap();
+        assert_eq!(read_error_body(resp, ERROR_BODY_CAP).await, "hello");
+    }
 
     #[test]
     fn header_timeout_escalates_per_try_and_caps() {
