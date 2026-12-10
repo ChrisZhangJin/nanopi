@@ -169,6 +169,12 @@ impl StdoutRenderer {
             self.color_armed = false;
         }
         match event {
+            AgentEvent::ChatCommitted => {}
+            // Print mode never sends a `ManualSteer` marker (there is
+            // no keyboard), so there is no pending area to redraw
+            // from — and the text is already in the transcript the
+            // session replay shows. Nothing to print.
+            AgentEvent::SteerTaken { .. } => {}
             AgentEvent::Start { .. } => {
                 // Begin green text.
                 write!(out, "\x1b[1;32m")?;

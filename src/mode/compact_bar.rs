@@ -122,7 +122,7 @@ fn spans_width(spans: &[Span]) -> usize {
 }
 
 /// Draw the panel into `area` (up to [`HEIGHT`] rows are used, bottom-aligned).
-pub fn draw(buf: &mut Buffer, area: Rect, p: &Progress, now: Instant, queued: &std::collections::VecDeque<String>) {
+pub fn draw(buf: &mut Buffer, area: Rect, p: &Progress, now: Instant, n: usize, last_queued: Option<&str>) {
     if area.width < 10 || area.height == 0 {
         return;
     }
@@ -255,8 +255,7 @@ pub fn draw(buf: &mut Buffer, area: Rect, p: &Progress, now: Instant, queued: &s
         }
     };
     row3.extend(stats);
-    if let Some(last) = queued.back() {
-        let n = queued.len();
+    if let Some(last) = last_queued {
         let what = if n == 1 { "message".to_string() } else { format!("{n} messages") };
         let verb = if done { format!("⏎ sending {what}") } else if n == 1 { "⏎ 1 queued".to_string() } else { format!("⏎ {n} queued") };
         row3.push(Span::styled("  ·  ", Style::default().fg(DIM)));
@@ -353,7 +352,7 @@ mod tests {
     fn render(p: &Progress, now: Instant, queued: &[String]) -> String {
         let area = Rect::new(0, 0, 90, 3);
         let mut buf = Buffer::empty(area);
-        draw(&mut buf, area, p, now, &queued.iter().cloned().collect());
+        draw(&mut buf, area, p, now, queued.len(), queued.last().map(String::as_str));
         text(&buf)
     }
 
@@ -460,7 +459,7 @@ mod tests {
         for (width, expected_cells) in [(120, 20), (30, 12)] {
             let area = Rect::new(0, 0, width, 1);
             let mut buf = Buffer::empty(area);
-            draw(&mut buf, area, &p, t0 + Duration::from_millis(12_400), &Default::default());
+            draw(&mut buf, area, &p, t0 + Duration::from_millis(12_400), 0, None);
             let row = text(&buf);
             let track = row.split_once('▕').unwrap().1.split_once('▏').unwrap().0;
             assert_eq!(display_width(track), expected_cells, "{row}");
@@ -475,7 +474,7 @@ mod tests {
         let p = Progress::new("manual", 3, 4000, t0);
         let area = Rect::new(0, 0, 30, 1);
         let mut buf = Buffer::empty(area);
-        draw(&mut buf, area, &p, t0, &Default::default());
+        draw(&mut buf, area, &p, t0, 0, None);
         let s = text(&buf);
         assert!(s.contains('▕') && s.contains('▏'), "{s}");
     }

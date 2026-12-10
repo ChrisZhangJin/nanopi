@@ -74,6 +74,41 @@ impl From<session::SessionError> for AgentError {
     }
 }
 
+/// One decision shared by the event collector and the TUI. A queued
+/// provider event is not a commitment until the collector claims it.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ChatCommit(std::sync::Arc<std::sync::atomic::AtomicU8>);
+
+impl ChatCommit {
+    const PENDING: u8 = 0;
+    const COMMITTED: u8 = 1;
+    const WITHDRAWN: u8 = 2;
+
+    fn claim(&self, state: u8) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.0.compare_exchange(Self::PENDING, state, Relaxed, Relaxed).is_ok()
+    }
+
+    pub(crate) fn withdraw(&self) -> bool {
+        self.claim(Self::WITHDRAWN)
+    }
+
+    fn committed(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Relaxed) == Self::COMMITTED
+    }
+
+    fn withdrawn(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Relaxed) == Self::WITHDRAWN
+    }
+}
+
+struct ChatSubmission {
+    gate: ChatCommit,
+    path: PathBuf,
+    entry: SessionEntry,
+    skill: Option<(AgentEvent, SessionEntry)>,
+}
+
 /// Hook configuration for an Agent.
 #[derive(Debug, Clone, Default)]
 pub struct HooksConfig {
@@ -838,6 +873,14 @@ impl Agent {
     /// c15c8a9 fixed on the send side and missed here. On cancellation
     /// a `Steering` message becomes a follow-up, since there is no
     /// longer a turn for it to steer.
+    ///
+    /// A `ManualSteer` marker is the deliberate exception: its text
+    /// never lived in the channel, it is still sitting in the TUI's
+    /// ledger (the dock's `Queued` area). Demoting the marker here
+    /// would remove the message from ↑'s reach without it ever having
+    /// been shown anywhere — so the marker is dropped and the entry
+    /// stays where the user can see it, take it back, or let the next
+    /// idle pick start it as a turn.
     fn drain_steer_to_follow_ups(
         &mut self,
         steer_rx: &mut Option<mpsc::Receiver<SteerMessage>>,
@@ -848,6 +891,7 @@ impl Agent {
                 match rx.try_recv() {
                     Ok(SteerMessage::Steering { text })
                     | Ok(SteerMessage::FollowUp { text }) => queue.push(text),
+                    Ok(SteerMessage::ManualSteer { .. }) => {}
                     Err(mpsc::error::TryRecvError::Empty)
                     | Err(mpsc::error::TryRecvError::Disconnected) => break,
                 }
@@ -947,7 +991,19 @@ impl Agent {
         cancel: Option<tokio_util::sync::CancellationToken>,
         steer_rx: Option<mpsc::Receiver<SteerMessage>>,
     ) -> Result<String, AgentError> {
-        self.run_turn_observed(user_msg, tx, cancel, steer_rx, None)
+        self.run_turn_observed(user_msg, tx, cancel, steer_rx, None, None)
+            .await
+    }
+
+    pub(crate) async fn run_chat_turn(
+        &mut self,
+        user_msg: &str,
+        tx: &mpsc::Sender<AgentEvent>,
+        cancel: tokio_util::sync::CancellationToken,
+        steer_rx: mpsc::Receiver<SteerMessage>,
+        gate: ChatCommit,
+    ) -> Result<String, AgentError> {
+        self.run_turn_observed(user_msg, tx, Some(cancel), Some(steer_rx), None, Some(gate))
             .await
     }
 
@@ -958,8 +1014,9 @@ impl Agent {
         user_msg: &str,
         tx: &mpsc::Sender<AgentEvent>,
         cancel: Option<tokio_util::sync::CancellationToken>,
-        steer_rx: Option<mpsc::Receiver<SteerMessage>>,
+        mut steer_rx: Option<mpsc::Receiver<SteerMessage>>,
         worker_pause: Option<&WorkerPause>,
+        chat: Option<ChatCommit>,
     ) -> Result<String, AgentError> {
         // Timeline: one `turn` container per `run_turn` (design §1.2). It is
         // opened here rather than in `run_turn_inner` so compaction and every
@@ -971,7 +1028,15 @@ impl Agent {
             crate::agent::worker_timeline::Phase::Turn,
             crate::agent::worker_timeline::Ids::new().with_turn(turn),
         );
-        let result = self.run_turn_scoped(user_msg, tx, cancel, steer_rx, worker_pause).await;
+        let result = self.run_turn_scoped(user_msg, tx, cancel, &mut steer_rx, worker_pause, chat.as_ref()).await;
+        // Anything accepted while the prompt was pending still belongs to
+        // the regular follow-up path, not to the discarded prompt.
+        if chat.is_some() {
+            if let Some(rx) = steer_rx.as_mut() {
+                rx.close();
+            }
+            self.drain_steer_to_follow_ups(&mut steer_rx, &mut Vec::new());
+        }
         TIMELINE_TURN.store(0, std::sync::atomic::Ordering::Relaxed);
         match &result {
             Ok(_) => turn_span.ok(),
@@ -987,11 +1052,12 @@ impl Agent {
         user_msg: &str,
         tx: &mpsc::Sender<AgentEvent>,
         cancel: Option<tokio_util::sync::CancellationToken>,
-        steer_rx: Option<mpsc::Receiver<SteerMessage>>,
+        steer_rx: &mut Option<mpsc::Receiver<SteerMessage>>,
         worker_pause: Option<&WorkerPause>,
+        chat: Option<&ChatCommit>,
     ) -> Result<String, AgentError> {
         if !crate::diagnostics::enabled() {
-            return self.run_turn_inner(user_msg, tx, cancel, steer_rx, worker_pause).await;
+            return self.run_turn_inner(user_msg, tx, cancel, steer_rx, worker_pause, chat).await;
         }
         let mut span = crate::diagnostics::Span::new(crate::diagnostics::Metric::Turn, crate::diagnostics::Label::None);
         span.detail(|| {
@@ -1003,7 +1069,7 @@ impl Agent {
         });
         let result = crate::diagnostics::scope(
             span.id(),
-            self.run_turn_inner(user_msg, tx, cancel, steer_rx, worker_pause),
+            self.run_turn_inner(user_msg, tx, cancel, steer_rx, worker_pause, chat),
         )
         .await;
         span.finish(result.is_ok());
@@ -1018,7 +1084,7 @@ impl Agent {
         steer_rx: mpsc::Receiver<SteerMessage>,
         pause: &WorkerPause,
     ) -> Result<String, AgentError> {
-        self.run_turn_observed(user_msg, tx, Some(cancel), Some(steer_rx), Some(pause))
+        self.run_turn_observed(user_msg, tx, Some(cancel), Some(steer_rx), Some(pause), None)
             .await
     }
 
@@ -1075,9 +1141,14 @@ impl Agent {
         user_msg: &str,
         tx: &mpsc::Sender<AgentEvent>,
         cancel: Option<tokio_util::sync::CancellationToken>,
-        steer_rx: Option<mpsc::Receiver<SteerMessage>>,
+        steer_rx: &mut Option<mpsc::Receiver<SteerMessage>>,
         worker_pause: Option<&WorkerPause>,
+        chat: Option<&ChatCommit>,
     ) -> Result<String, AgentError> {
+        let withdrawn = || chat.is_some_and(ChatCommit::withdrawn);
+        if withdrawn() {
+            return Ok(String::new());
+        }
         // v0.12: fold in any plugin context contributions, BEFORE
         // compaction. Two reasons for that order and that grain:
         //
@@ -1116,6 +1187,9 @@ impl Agent {
         };
         if !pending_pause {
             self.maybe_compact(tx).await;
+        }
+        if withdrawn() {
+            return Ok(String::new());
         }
         self.turn_count = self.turn_count.saturating_add(1);
 
@@ -1217,6 +1291,9 @@ impl Agent {
         // Allow/Block/Transform semantics as tool_execution_start hooks;
         // Block aborts the turn with a synthetic assistant marker so the
         // user sees why. Transform mutates the prompt in place.
+        if withdrawn() {
+            return Ok(String::new());
+        }
         let mut effective_msg = pre_start_msg.unwrap_or_else(|| user_msg.to_string());
         if self.permission.hooks_active() {
             // Pre-transform arguments — shared byte-for-byte by the
@@ -1312,49 +1389,52 @@ impl Agent {
         // Runs AFTER the Input hook so a hook that rewrites
         // the prompt into a /skill: call still triggers expansion.
         // Emits SkillInvocation so the TUI can render its own card.
+        if withdrawn() {
+            return Ok(String::new());
+        }
+        let mut skill = None;
         if let Some(expansion) =
             crate::resources::expand_skill_command(&effective_msg, &self.skills)
         {
-            let _ = tx
-                .send(AgentEvent::SkillInvocation {
-                    name: expansion.name.clone(),
-                    location: expansion.location.display().to_string(),
-                    base_dir: expansion.base_dir.display().to_string(),
-                    body: expansion.body.clone(),
-                    user_message: expansion.user_args.clone(),
-                })
-                .await;
-            // Persist a SkillInvocation entry alongside the expanded
-            // user message so `--continue` and TUI replay reproduce
-            // the card. Written BEFORE the user message so replay
-            // order matches original.
-            session::append_entry(
-                &self.session_path,
-                &SessionEntry::SkillInvocation {
-                    id: uuid::v7().to_string(),
-                    timestamp: time::now_iso8601(),
-                    name: expansion.name,
-                    location: expansion.location.display().to_string(),
-                    base_dir: expansion.base_dir.display().to_string(),
-                    body: expansion.body,
-                    user_message: expansion.user_args,
-                },
-            )?;
+            let event = AgentEvent::SkillInvocation {
+                name: expansion.name.clone(),
+                location: expansion.location.display().to_string(),
+                base_dir: expansion.base_dir.display().to_string(),
+                body: expansion.body.clone(),
+                user_message: expansion.user_args.clone(),
+            };
+            let entry = SessionEntry::SkillInvocation {
+                id: uuid::v7().to_string(),
+                timestamp: time::now_iso8601(),
+                name: expansion.name,
+                location: expansion.location.display().to_string(),
+                base_dir: expansion.base_dir.display().to_string(),
+                body: expansion.body,
+                user_message: expansion.user_args,
+            };
+            if chat.is_some() {
+                skill = Some((event, entry));
+            } else {
+                let _ = tx.send(event).await;
+                // Keep the original replay order for explicit /skill turns.
+                session::append_entry(&self.session_path, &entry)?;
+            }
             effective_msg = expansion.expanded_text;
         }
 
-        // Append user message to context + session.
-        let user_id = uuid::v7().to_string();
-        self.context.push_user_text(effective_msg.clone());
-        session::append_entry(
-            &self.session_path,
-            &SessionEntry::Message {
-                id: user_id,
-                timestamp: time::now_iso8601(),
-                role: "user".into(),
-                content: effective_msg,
-            },
-        )?;
+        let user_entry = SessionEntry::Message {
+            id: uuid::v7().to_string(),
+            timestamp: time::now_iso8601(),
+            role: "user".into(),
+            content: effective_msg.clone(),
+        };
+        let mut submission = if let Some(gate) = chat {
+            Some(ChatSubmission { gate: gate.clone(), path: self.session_path.clone(), entry: user_entry, skill })
+        } else {
+            self.context.push_user_text(effective_msg.clone());
+            session::append_entry(&self.session_path, &user_entry)?;
+            None
+        };
 
         let mut final_text = String::new();
         // Safety belt against runaway tool loops. PI has no hard cap and
@@ -1402,11 +1482,9 @@ impl Agent {
         let mut last_error_sig: Option<Vec<(String, String)>> = None;
 
         // ── Steer / follow-up (v0.11.0) ────────────────────────────────
-        // Mutably held so the loop body can `try_recv()` at each
-        // iteration boundary. `take()` happens once; after that the
-        // Option is `None` (the receiver is moved into the loop
-        // scope).
-        let mut steer_rx = steer_rx;
+        // Keep the receiver available to drain on uncommitted exit.
+        // Before commit, leave messages in the channel so no steer can
+        // enter history ahead of the provisional prompt.
         let mut follow_up_queue: Vec<String> = Vec::new();
 
         for iteration_idx in 0..max_turns {
@@ -1415,7 +1493,7 @@ impl Agent {
                     .worker_pause_checkpoint(Some(pause), cancel.as_ref())
                     .await?
                 {
-                    steer_rx = Some(pause.watch(&brief));
+                    *steer_rx = Some(pause.watch(&brief));
                 }
             }
             if run_scoped {
@@ -1425,7 +1503,7 @@ impl Agent {
             // LLM turn. The user's accumulated context is preserved.
             if let Some(ct) = cancel.as_ref() {
                 if ct.is_cancelled() {
-                    self.drain_steer_to_follow_ups(&mut steer_rx, &mut follow_up_queue);
+                    self.drain_steer_to_follow_ups(steer_rx, &mut follow_up_queue);
                     return Ok(final_text);
                 }
             }
@@ -1437,7 +1515,7 @@ impl Agent {
             // messages are queued — they fire after the turn ends.
             // `try_recv` is non-blocking so the agent loop never
             // stalls waiting for user input.
-            if let Some(rx) = steer_rx.as_mut() {
+            if let Some(rx) = steer_rx.as_mut().filter(|_| submission.is_none()) {
                 loop {
                     match rx.try_recv() {
                         Ok(SteerMessage::Steering { text }) => {
@@ -1454,6 +1532,34 @@ impl Agent {
                         }
                         Ok(SteerMessage::FollowUp { text }) => {
                             follow_up_queue.push(text);
+                        }
+                        // A manual steer: the text lives in the ledger,
+                        // not the channel. Taking it is the ONE
+                        // consumption point — it happens under the
+                        // ledger's lock, so if the user pressed ↑
+                        // first, `take` returns `None`, the message is
+                        // back in the editor, and the turn uses
+                        // nothing (no context entry, no session line,
+                        // no echo). On a hit, the text goes into
+                        // context and the session exactly like a
+                        // `Steering` message, and `SteerTaken` tells
+                        // the TUI to show it in scrollback once — it
+                        // was only in the dock's `Queued` area until
+                        // now, because sending it was never a display.
+                        Ok(SteerMessage::ManualSteer { id, ledger }) => {
+                            if let Some(text) = ledger.take(id) {
+                                self.context.push_user_text(text.clone());
+                                let _ = session::append_entry(
+                                    &self.session_path,
+                                    &SessionEntry::Message {
+                                        id: uuid::v7().to_string(),
+                                        timestamp: time::now_iso8601(),
+                                        role: "user".into(),
+                                        content: text.clone(),
+                                    },
+                                );
+                                let _ = tx.send(AgentEvent::SteerTaken { text }).await;
+                            }
                         }
                         // Empty or disconnected — nothing pending.
                         // Spelled out rather than `_` so adding a
@@ -1515,7 +1621,7 @@ impl Agent {
                     .worker_pause_checkpoint(Some(pause), cancel.as_ref())
                     .await?
                 {
-                    steer_rx = Some(pause.watch(&brief));
+                    *steer_rx = Some(pause.watch(&brief));
                 }
             }
 
@@ -1527,9 +1633,19 @@ impl Agent {
             // Clear before the round so only a request completed by THIS
             // round can be named as the source of its tool calls.
             let _ = crate::agent::worker_timeline::take_completed_request();
-            let (cancelled, stream_result, mut calls, done, assistant_text) =
-                Box::pin(stream_one_round(self.provider.as_ref(), &self.context, tx, cancel.as_ref()))
-                    .await?;
+            let first_chat_round = submission.is_some();
+            // Only the request snapshot sees the uncommitted prompt.
+            let request_context = first_chat_round.then(|| {
+                let mut context = self.context.clone();
+                context.push_user_text(effective_msg.clone());
+                context
+            });
+            let (mut cancelled, stream_result, mut calls, done, assistant_text) = Box::pin(
+                stream_one_round(
+                    self.provider.as_ref(), request_context.as_ref().unwrap_or(&self.context),
+                    tx, cancel.as_ref(), submission.take(),
+                ),
+            ).await?;
             let round_req = crate::agent::worker_timeline::take_completed_request();
 
             if let Err(error) = &stream_result {
@@ -1552,6 +1668,21 @@ impl Agent {
                             .session(&self.session_id)
                     },
                 );
+            }
+
+            if first_chat_round {
+                if !chat.is_some_and(ChatCommit::committed) {
+                    if withdrawn() || cancelled {
+                        return Ok(final_text);
+                    }
+                    return Err(AgentError::Provider(stream_result.err().unwrap_or_else(||
+                        "empty response — no model text or tool call".into()
+                    )));
+                }
+                self.context.push_user_text(effective_msg.clone());
+                // The connection may already have closed while we were
+                // receiving its last events. Still honor a late interrupt.
+                cancelled |= cancel.as_ref().is_some_and(|ct| ct.is_cancelled());
             }
 
             if cancelled {
@@ -1595,7 +1726,7 @@ impl Agent {
                     },
                 )?;
                 self.context.push_assistant_text(marker);
-                self.drain_steer_to_follow_ups(&mut steer_rx, &mut follow_up_queue);
+                self.drain_steer_to_follow_ups(steer_rx, &mut follow_up_queue);
                 return Ok(final_text);
             }
 
@@ -1627,7 +1758,7 @@ impl Agent {
                     .worker_pause_checkpoint(Some(pause), cancel.as_ref())
                     .await?
                 {
-                    steer_rx = Some(pause.watch(&brief));
+                    *steer_rx = Some(pause.watch(&brief));
                     last_error_sig = None;
                     stuck_streak = 0;
                     if token_budget.is_some_and(|budget| turn_tokens >= budget) {
@@ -1933,7 +2064,7 @@ impl Agent {
         {
             // No further iteration in this turn. Do not pass the refreshed
             // brief through a summary request, or deliver stale steers later.
-            steer_rx = None;
+            *steer_rx = None;
         } else {
             self.maybe_compact(tx).await;
         }
@@ -1950,7 +2081,7 @@ impl Agent {
         // interrupted-marker paths already do, and the same contract
         // the WIT docs state for `send_user_message`: steer the running
         // turn, or queue as a follow-up if it arrives too late.
-        self.drain_steer_to_follow_ups(&mut steer_rx, &mut follow_up_queue);
+        self.drain_steer_to_follow_ups(steer_rx, &mut follow_up_queue);
 
         // v0.11.0: surface the first `FollowUp` message (if any)
         // onto the Agent so the caller can auto-trigger another
@@ -2309,11 +2440,14 @@ async fn stream_one_round(
     context: &Context,
     tx: &mpsc::Sender<AgentEvent>,
     cancel: Option<&tokio_util::sync::CancellationToken>,
+    mut submission: Option<ChatSubmission>,
 ) -> Result<(bool, Result<Usage, String>, Vec<ToolCall>, Option<(FinishReason, Usage)>, String), AgentError> {
     // Set up a forward channel: provider pushes to `forward_tx`, we
     // both observe (to drive the loop) and forward to `tx`.
     let (forward_tx, mut forward_rx) = mpsc::channel::<AgentEvent>(64);
     let collector_tx = tx.clone();
+    let persist_failed = tokio_util::sync::CancellationToken::new();
+    let notify_persist_failed = persist_failed.clone();
     // Diagnostics: request start to the first text, thinking or tool call.
     let mut diagnostics_content = crate::diagnostics::enabled().then(|| {
         crate::diagnostics::Span::new(
@@ -2325,7 +2459,52 @@ async fn stream_one_round(
         let mut calls: Vec<ToolCall> = Vec::new();
         let mut done: Option<(FinishReason, Usage)> = None;
         let mut assistant_text = String::new();
+        let mut thinking = Vec::new();
+        let mut thinking_bytes = 0usize;
         while let Some(ev) = forward_rx.recv().await {
+            if let Some(pending) = submission.as_ref() {
+                if pending.gate.withdrawn() {
+                    continue;
+                }
+                let confirms = match &ev {
+                    AgentEvent::TextDelta { text, .. } => !text.is_empty(),
+                    AgentEvent::ToolCall { .. } => true,
+                    _ => false,
+                };
+                if confirms {
+                    if !pending.gate.claim(ChatCommit::COMMITTED) {
+                        continue;
+                    }
+                    let pending = submission.take().expect("claimed submission");
+                    if let Err(error) = session::append_entry(&pending.path, &pending.entry) {
+                        // Don't expose reply content or run its tools after
+                        // a failed prompt write. The select below drops
+                        // the provider future when the collector exits.
+                        notify_persist_failed.cancel();
+                        return Err(error.into());
+                    }
+                    let _ = collector_tx.send(AgentEvent::ChatCommitted).await;
+                    if let Some((event, entry)) = pending.skill {
+                        if let Err(error) = session::append_entry(&pending.path, &entry) {
+                            // The user prompt is already committed. A failed
+                            // optional card must not undo that decision.
+                            let _ = collector_tx.send(AgentEvent::Error { error: error.to_string() }).await;
+                        }
+                        let _ = collector_tx.send(event).await;
+                    }
+                    for delta in thinking.drain(..) {
+                        let _ = collector_tx.send(delta).await;
+                    }
+                } else if let AgentEvent::ThinkingDelta { text, .. } = &ev {
+                    // Show reasoning only after the prompt echo. Bound both
+                    // bytes and event count on a thinking-only stream.
+                    if thinking.len() < 256 && thinking_bytes + text.len() <= 64 * 1024 {
+                        thinking_bytes += text.len();
+                        thinking.push(ev);
+                    }
+                    continue;
+                }
+            }
             if matches!(ev, AgentEvent::TextDelta { .. } | AgentEvent::ThinkingDelta { .. } | AgentEvent::ToolCall { .. }) {
                 if let Some(mut first) = diagnostics_content.take() {
                     first.finish(true);
@@ -2348,7 +2527,7 @@ async fn stream_one_round(
             }
             let _ = collector_tx.send(ev).await;
         }
-        (calls, done, assistant_text)
+        Ok::<_, AgentError>((calls, done, assistant_text))
     });
 
     // Run one streaming assistant turn. To make Esc interrupt
@@ -2363,25 +2542,22 @@ async fn stream_one_round(
     // `biased` gives priority to the cancel branch when both are ready
     // — otherwise tokio picks randomly and Esc can still get outraced
     // by a single-chunk fast reply.
-    let (cancelled, stream_result) = match cancel {
-        Some(ct) => {
-            tokio::select! {
-                biased;
-                _ = ct.cancelled() => (true, Ok(Usage::default())),
-                r = provider.stream_turn(context, forward_tx) => (false, r),
-            }
+    let wait_cancel = async {
+        match cancel {
+            Some(ct) => ct.cancelled().await,
+            None => std::future::pending().await,
         }
-        None => (false, provider.stream_turn(context, forward_tx).await),
+    };
+    let (cancelled, stream_result) = tokio::select! {
+        biased;
+        _ = wait_cancel => (true, Ok(Usage::default())),
+        _ = persist_failed.cancelled() => (false, Ok(Usage::default())),
+        r = provider.stream_turn(context, forward_tx) => (false, r),
     };
 
-    // Collect whatever the streaming parser managed to accumulate
-    // before the connection dropped. Because `forward_tx` has been
-    // dropped by now (either the stream completed or its future was
-    // dropped by cancel), the channel is closed and collect_task
-    // returns promptly.
     let (calls, done, assistant_text) = collect_task
         .await
-        .map_err(|e| AgentError::Provider(format!("collect task: {e}")))?;
+        .map_err(|e| AgentError::Provider(format!("collect task: {e}")))??;
     Ok((cancelled, stream_result, calls, done, assistant_text))
 }
 
@@ -3207,6 +3383,155 @@ mod tests {
     fn fake_provider() -> OpenAiProvider {
         // Provider URL/key/model don't matter — tests don't make HTTP calls.
         OpenAiProvider::new("http://localhost:0", "fake-key", "fake-model")
+    }
+
+    struct ChatMock {
+        first: Option<AgentEvent>,
+        fail: bool,
+        hold: bool,
+        requests: mpsc::UnboundedSender<String>,
+    }
+
+    #[async_trait::async_trait]
+    impl Provider for ChatMock {
+        fn id(&self) -> &'static str { "chat-mock" }
+
+        async fn stream_turn(&self, ctx: &Context, tx: mpsc::Sender<AgentEvent>) -> Result<Usage, String> {
+            self.requests.send(ctx.flatten_range(0, ctx.messages.len())).unwrap();
+            tx.send(AgentEvent::Start { message_id: "mock".into() }).await.unwrap();
+            tx.send(AgentEvent::TextDelta { content_index: 0, text: String::new() }).await.unwrap();
+            tx.send(AgentEvent::ThinkingDelta { content_index: 0, text: "thinking only".into() }).await.unwrap();
+            if let Some(event) = self.first.clone() {
+                tx.send(event).await.unwrap();
+            }
+            if self.hold {
+                std::future::pending::<()>().await;
+            }
+            if self.fail {
+                return Err("mock outage".into());
+            }
+            tx.send(AgentEvent::Done { finish_reason: FinishReason::Stop, usage: Usage::default() }).await.unwrap();
+            Ok(Usage::default())
+        }
+    }
+
+    fn chat_fixture() -> (Agent, crate::ScratchPath) {
+        let dir = tmp();
+        let path = dir.join("session.jsonl");
+        session::open_or_create_at(&path, &dir, "mock", "").unwrap();
+        session::append_entry(&path, &SessionEntry::Message {
+            id: "older".into(), timestamp: time::now_iso8601(), role: "user".into(), content: "older".into(),
+        }).unwrap();
+        (Agent::load_session(&path, &dir).unwrap(), dir)
+    }
+
+    #[tokio::test]
+    async fn manual_chat_withdraw_after_start_leaves_session_and_next_request_clean() {
+        let (mut agent, _dir) = chat_fixture();
+        let path = agent.session_path.clone();
+        let before = std::fs::read(&path).unwrap();
+        let (req_tx, mut req_rx) = mpsc::unbounded_channel();
+        agent.provider = Box::new(ChatMock { first: None, fail: false, hold: true, requests: req_tx.clone() });
+        let (tx, mut rx) = mpsc::channel(16);
+        let (steer_tx, steer_rx) = mpsc::channel(2);
+        let gate = ChatCommit::default();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let ui = async {
+            assert!(req_rx.recv().await.unwrap().contains("withdraw-this"));
+            assert!(matches!(rx.recv().await, Some(AgentEvent::Start { .. })));
+            assert!(matches!(rx.recv().await, Some(AgentEvent::TextDelta { text, .. }) if text.is_empty()));
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+            steer_tx.try_send(SteerMessage::FollowUp { text: "independent follow-up".into() }).unwrap();
+            assert!(gate.withdraw());
+            cancel.cancel();
+        };
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            tokio::join!(agent.run_chat_turn("withdraw-this", &tx, cancel.clone(), steer_rx, gate.clone()), ui)
+        }).await.unwrap();
+        assert_eq!(result.unwrap(), "");
+        assert!(rx.try_recv().is_err(), "no thinking, commit or reply escapes");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(agent.pending_follow_ups.pop_front().as_deref(), Some("independent follow-up"));
+        assert!(agent.pending_follow_ups.is_empty());
+        assert_eq!(agent.context.messages.len(), 1);
+
+        agent.provider = Box::new(ChatMock {
+            first: Some(AgentEvent::TextDelta { content_index: 0, text: "ok".into() }),
+            fail: false, hold: false, requests: req_tx,
+        });
+        agent.run_turn("next", &tx, None, None).await.unwrap();
+        let next = req_rx.recv().await.unwrap();
+        assert!(next.contains("older") && next.contains("next"));
+        assert!(!next.contains("withdraw-this") && !next.contains("aborted"));
+        let (_, entries) = session::read_session(&path).unwrap();
+        assert_eq!(entries.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn manual_chat_text_or_tool_commits_before_reply_and_preserves_interrupt() {
+        for first in [
+            AgentEvent::TextDelta { content_index: 0, text: "reply".into() },
+            AgentEvent::ToolCall { content_index: 0, call: ToolCall {
+                id: "mock-tool".into(), name: "not-a-real-tool".into(), arguments: json!({}),
+            } },
+        ] {
+            let (mut agent, _dir) = chat_fixture();
+            let path = agent.session_path.clone();
+            let (requests, _req_rx) = mpsc::unbounded_channel();
+            agent.provider = Box::new(ChatMock { first: Some(first.clone()), fail: false, hold: true, requests });
+            let (tx, mut rx) = mpsc::channel(16);
+            let (_steer_tx, steer_rx) = mpsc::channel(2);
+            let gate = ChatCommit::default();
+            let cancel = tokio_util::sync::CancellationToken::new();
+            let ui = async {
+                assert!(matches!(rx.recv().await, Some(AgentEvent::Start { .. })));
+                assert!(matches!(rx.recv().await, Some(AgentEvent::TextDelta { text, .. }) if text.is_empty()));
+                assert!(matches!(rx.recv().await, Some(AgentEvent::ChatCommitted)));
+                assert!(!gate.withdraw(), "confirmation already won");
+                let (_, entries) = session::read_session(&path).unwrap();
+                assert_eq!(entries.len(), 2);
+                assert!(matches!(&entries[1], SessionEntry::Message { role, content, .. } if role == "user" && content == "keep-this"));
+                cancel.cancel();
+                assert!(matches!(rx.recv().await, Some(AgentEvent::ThinkingDelta { .. })));
+                assert_eq!(serde_json::to_value(rx.recv().await.unwrap()).unwrap(), serde_json::to_value(&first).unwrap());
+            };
+            let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                tokio::join!(agent.run_chat_turn("keep-this", &tx, cancel.clone(), steer_rx, gate.clone()), ui)
+            }).await.unwrap();
+            result.unwrap();
+            let (_, entries) = session::read_session(&path).unwrap();
+            assert_eq!(entries.len(), 3);
+            assert!(matches!(&entries[2], SessionEntry::Message { role, content, .. } if role == "assistant" && content.contains("aborted")));
+            assert_eq!(agent.context.messages.len(), 3);
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn manual_chat_empty_failure_or_write_error_does_not_expose_reply() {
+        for (fail, bad_path) in [(true, false), (false, false), (false, true)] {
+            let (mut agent, dir) = chat_fixture();
+            let path = agent.session_path.clone();
+            let before = std::fs::read(&path).unwrap();
+            let (requests, _req_rx) = mpsc::unbounded_channel();
+            let first = bad_path.then(|| AgentEvent::TextDelta { content_index: 0, text: "reply".into() });
+            if bad_path {
+                agent.session_path = dir.to_path_buf(); // opening a directory for append fails
+            }
+            agent.provider = Box::new(ChatMock { first, fail, hold: bad_path, requests });
+            let (tx, mut rx) = mpsc::channel(16);
+            let (_steer_tx, steer_rx) = mpsc::channel(2);
+            let result = tokio::time::timeout(std::time::Duration::from_secs(3), agent.run_chat_turn(
+                "not committed", &tx, tokio_util::sync::CancellationToken::new(), steer_rx, ChatCommit::default(),
+            )).await.unwrap();
+            assert!(result.is_err());
+            while let Ok(ev) = rx.try_recv() {
+                assert!(matches!(ev, AgentEvent::Start { .. } | AgentEvent::Done { .. })
+                    || matches!(ev, AgentEvent::TextDelta { text, .. } if text.is_empty()));
+            }
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+            assert_eq!(agent.context.messages.len(), 1);
+        }
     }
 
     #[tokio::test]
@@ -7883,6 +8208,197 @@ mod tests {
         assert!(
             got.contains("ALPHA") && got.contains("BRAVO"),
             "sequential mode must serialise the batch, got {got:?}"
+        );
+    }
+
+    // ── Manual steers through the pending ledger ─────────────────────
+
+    /// One round: Start, one text chunk, Stop. No tool calls, so a
+    /// single `run_turn` pass is all the steer pump gets.
+    struct OneQuietRound;
+    #[async_trait::async_trait]
+    impl Provider for OneQuietRound {
+        fn id(&self) -> &'static str {
+            "quiet"
+        }
+        async fn stream_turn(
+            &self,
+            _ctx: &Context,
+            tx: mpsc::Sender<AgentEvent>,
+        ) -> Result<Usage, String> {
+            let _ = tx.send(AgentEvent::Start { message_id: "m".into() }).await;
+            let _ = tx
+                .send(AgentEvent::TextDelta { content_index: 0, text: "ok".into() })
+                .await;
+            let _ = tx
+                .send(AgentEvent::Done { finish_reason: FinishReason::Stop, usage: Usage::default() })
+                .await;
+            Ok(Usage::default())
+        }
+    }
+
+    fn quiet_agent(dir: &crate::ScratchPath, session_path: &std::path::Path) -> Agent {
+        Agent {
+            context: Context::default(),
+            provider: Box::new(OneQuietRound),
+            registry: ToolRegistry::standard(),
+            session_path: session_path.to_path_buf(),
+            session_id: uuid::v7().to_string(),
+            cwd: dir.to_path_buf(),
+            permission: PermissionGate::from_cli(false, None),
+            hooks: HooksConfig::default(),
+            model: "quiet".into(),
+            base_url: String::new(),
+            api_key: String::new(),
+            usage_total: Usage::default(),
+            main_usage: Default::default(),
+            limits: Default::default(),
+            turn_count: 0,
+            skills: Vec::new(),
+            no_context_files: false,
+            pending_follow_ups: Default::default(),
+            tool_exec_mode: crate::config::ToolExecMode::default(),
+            tool_exec_overrides: Default::default(),
+            plugin_commands: Vec::new(),
+            plugin_grants: Vec::new(),
+            event_subscribers: Default::default(),
+            prompt_overrides: crate::agent::prompt_override::PromptOverrides::default(),
+            system_base: None,
+        }
+    }
+
+    /// The pump's take is the consumption half of the contract: the
+    /// marker names the entry, the take removes it from the ledger
+    /// (the dock row goes with it), the text lands in the session
+    /// exactly once, and `SteerTaken` is the one console echo the TUI
+    /// renders for it.
+    #[tokio::test]
+    async fn a_manual_steer_is_taken_at_the_model_boundary_and_emitted_once() {
+        let dir = tmp();
+        let session_path = dir.join("manual_steer.jsonl");
+        std::fs::write(&session_path, "").unwrap();
+
+        let ledger = std::sync::Arc::new(crate::steer_ledger::SteerLedger::default());
+        let id = ledger.enqueue("mid-turn steer".into());
+        let (steer_tx, steer_rx) = mpsc::channel::<SteerMessage>(8);
+        steer_tx
+            .send(SteerMessage::ManualSteer {
+                id,
+                ledger: std::sync::Arc::clone(&ledger),
+            })
+            .await
+            .unwrap();
+
+        let (tx, mut rx) = mpsc::channel::<AgentEvent>(64);
+        let mut agent = quiet_agent(&dir, &session_path);
+        agent.run_turn("go", &tx, None, Some(steer_rx)).await.expect("turn");
+
+        assert!(ledger.is_empty(), "the pump's take consumed the message");
+        let raw = std::fs::read_to_string(&session_path).expect("session file");
+        assert_eq!(
+            raw.matches("mid-turn steer").count(),
+            1,
+            "the text is persisted exactly once, not echoed anywhere else"
+        );
+        assert!(
+            agent.pending_follow_ups.is_empty(),
+            "a taken steer is not also queued as a follow-up"
+        );
+
+        drop(tx);
+        let mut taken = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            if let AgentEvent::SteerTaken { text } = ev {
+                taken.push(text);
+            }
+        }
+        assert_eq!(
+            taken,
+            vec!["mid-turn steer".to_string()],
+            "one SteerTaken event, verbatim — the TUI's single echo"
+        );
+    }
+
+    /// The other side of the race: the user pressed ↑ before the
+    /// model-call boundary, so the pump's take gets `None` and the
+    /// turn must not use the message at all — no session entry, no
+    /// echo event, nothing in the next request's history.
+    #[tokio::test]
+    async fn a_steer_retrieved_before_the_boundary_is_not_delivered() {
+        let dir = tmp();
+        let session_path = dir.join("retrieved_steer.jsonl");
+        std::fs::write(&session_path, "").unwrap();
+
+        let ledger = std::sync::Arc::new(crate::steer_ledger::SteerLedger::default());
+        let id = ledger.enqueue("retrieved steer".into());
+        // ↑ wins the race before the marker is even processed.
+        assert_eq!(ledger.take_all(), vec!["retrieved steer".to_string()]);
+        let (steer_tx, steer_rx) = mpsc::channel::<SteerMessage>(8);
+        steer_tx
+            .send(SteerMessage::ManualSteer {
+                id,
+                ledger: std::sync::Arc::clone(&ledger),
+            })
+            .await
+            .unwrap();
+
+        let (tx, mut rx) = mpsc::channel::<AgentEvent>(64);
+        let mut agent = quiet_agent(&dir, &session_path);
+        agent.run_turn("go", &tx, None, Some(steer_rx)).await.expect("turn");
+
+        let raw = std::fs::read_to_string(&session_path).expect("session file");
+        assert!(
+            !raw.contains("retrieved steer"),
+            "the turn must not use text that is back in the editor: {raw}"
+        );
+        assert!(agent.pending_follow_ups.is_empty());
+        assert!(ledger.is_empty());
+
+        drop(tx);
+        let mut taken = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            if let AgentEvent::SteerTaken { text } = ev {
+                taken.push(text);
+            }
+        }
+        assert!(
+            taken.is_empty(),
+            "no echo for a message the turn did not take: {taken:?}"
+        );
+    }
+
+    /// Esc/cancel drains the channel, but a `ManualSteer` marker is
+    /// only a claim — the entry stays in the ledger, visible in the
+    /// dock and takeable with ↑, instead of being silently demoted
+    /// into the follow-up queue where ↑ could never reach it.
+    #[test]
+    fn draining_a_turn_leaves_waiting_manual_steers_in_the_ledger() {
+        let dir = tmp();
+        let session_path = dir.join("drain.jsonl");
+        std::fs::write(&session_path, "").unwrap();
+        let mut agent = quiet_agent(&dir, &session_path);
+
+        let ledger = std::sync::Arc::new(crate::steer_ledger::SteerLedger::default());
+        let id = ledger.enqueue("esc must not lose me".into());
+        let (steer_tx, steer_rx) = mpsc::channel::<SteerMessage>(4);
+        steer_tx
+            .try_send(SteerMessage::ManualSteer {
+                id,
+                ledger: std::sync::Arc::clone(&ledger),
+            })
+            .unwrap();
+        let mut steer_rx = Some(steer_rx);
+
+        agent.drain_steer_to_follow_ups(&mut steer_rx, &mut Vec::new());
+
+        assert_eq!(
+            ledger.take_all(),
+            vec!["esc must not lose me".to_string()],
+            "still waiting: the dock shows it, ↑ can retrieve it, the next pick starts it"
+        );
+        assert!(
+            agent.pending_follow_ups.is_empty(),
+            "a marker is never demoted — demoting would hide it from ↑"
         );
     }
 }

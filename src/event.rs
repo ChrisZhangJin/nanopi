@@ -13,6 +13,16 @@ use serde_json::Value;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AgentEvent {
+    /// The manual chat prompt was persisted; emitted before any reply content.
+    ChatCommitted,
+
+    /// A waiting manual steer was taken by the running turn at a
+    /// model-call boundary: the text is already in context and in the
+    /// session file, and this is the TUI's cue to show it in
+    /// scrollback exactly once (it was only in the dock's `Queued`
+    /// area until now — sending it was not a display).
+    SteerTaken { text: String },
+
     /// Stream started; carries the empty assistant message skeleton id.
     Start { message_id: String },
 
@@ -130,6 +140,24 @@ pub enum SteerMessage {
     /// Queue this text for execution AFTER the current turn ends.
     /// Matches Pi's `getFollowUpMessages()`.
     FollowUp { text: String },
+    /// A manual steer from the keyboard: the text itself lives in the
+    /// `SteerLedger` (the waiting room the dock draws and ↑ takes
+    /// back), and this marker only names it. The id is a claim, not a
+    /// delivery: the receiver takes the entry through `ledger.take(id)`
+    /// at its model-call boundary, and if the user has already
+    /// retrieved the message with ↑ the take returns `None` and the
+    /// turn uses nothing — consumption and retrieval can each succeed
+    /// at most once for the same message.
+    ///
+    /// `ledger` travels with the marker instead of sitting on the
+    /// `Agent` so the shared state is created exactly once (by the TUI
+    /// that enqueued) and no `run_turn` signature changes. It is not
+    /// part of the wire format: nothing deserializes a live marker.
+    ManualSteer {
+        id: u64,
+        #[serde(skip)]
+        ledger: std::sync::Arc<crate::steer_ledger::SteerLedger>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -173,8 +173,9 @@ write. Do not upgrade a mark without reading the assertions.
 | steer arrives mid-iteration | pumped at the next iteration top and pushed into context | ✅ |
 | — and persisted to the session | `append_entry` alongside the context push | ✅ `steer_message_injected_as_user_turn` |
 | steer arrives during a turn that ends without tool calls | demoted to a follow-up, which auto-starts the next turn — never dropped | ✅ `b90b27f` |
-| steer arrives after the receiver is dropped | `steer_or_queue` echoes `[queued]` and queues it in the TUI | ✅ |
-| steer arrives during cancellation | `drain_steer_to_follow_ups` keeps it as a follow-up | ✅ |
+| steer arrives after the receiver is dropped | a **manual** line stays in the pending ledger (the dock's `Queued`, takeable with ↑, started by the next idle pick); a **plugin's** `steer_or_queue` echoes `[queued]` and queues it in the TUI | ✅ |
+| steer arrives during cancellation | `drain_steer_to_follow_ups` keeps a plugin steer as a follow-up; a `ManualSteer` marker is dropped instead — its text is still in the ledger, so Esc neither loses it nor hides it from ↑ | ✅ |
+| a manual steer echoed but never delivered | forbidden twice over: nothing is echoed when the marker is sent, and `SteerTaken` is emitted only when the ledger's take succeeded — the console shows the text exactly once, and only if the model got it | ✅ |
 | steer echoed but never delivered | forbidden — the echo is emitted only after the send succeeds | ✅ |
 | a plugin's `host-send-user-message` arrives with a turn running | steers it, same `Steering` variant a typed line takes — the plugin does not get a parallel path | ✅ |
 | — arrives with no live channel | queued in `plugin_send`'s overflow and started as the next turn; **last** of the three follow-up sources, behind the human's queued line | ✅ |

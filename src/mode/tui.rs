@@ -53,7 +53,7 @@ use ratatui::{Terminal, TerminalOptions, Viewport};
 use tokio::sync::{mpsc, Mutex};
 use tokio_util::sync::CancellationToken;
 
-use crate::agent::loop_::{Agent, HooksConfig};
+use crate::agent::loop_::{Agent, ChatCommit, HooksConfig};
 use crate::agent::permission::PermissionGate;
 use crate::event::{AgentEvent, SteerMessage};
 use crate::mode::agent_detail;
@@ -1338,6 +1338,16 @@ struct App {
     /// The next `StartTurn` was typed by the user (keyboard), so it is
     /// attended even while a goal is live: `ask_user` stays available.
     user_typed_turn: bool,
+    pending_chat: Option<PendingChat>,
+    recovered_chats: std::collections::VecDeque<String>,
+    chat_withdrawn: bool,
+    /// Manual steering messages typed while a turn runs that the model
+    /// has not taken yet: the dock's `Queued` area, retrievable with ↑
+    /// on the first editor line. Shared with the running turn by
+    /// `Arc` (the channel marker carries a clone), so the turn's take
+    /// at a model-call boundary and the user's retrieve can each
+    /// succeed at most once for the same message.
+    steer_ledger: std::sync::Arc<crate::steer_ledger::SteerLedger>,
     /// `schedule_wakeup` is registered on the agent (self-paced loop).
     wakeup_tool_on: bool,
     /// Tool calls the current turn has made, `schedule_wakeup` aside —
@@ -1530,7 +1540,7 @@ struct App {
     compact_task: Option<tokio::task::JoinHandle<CompactOutcome>>,
     /// Messages entered while compaction runs. They are handled only
     /// once it finishes, in order.
-    compact_queue: std::collections::VecDeque<String>,
+    compact_queue: std::collections::VecDeque<QueuedTurn>,
     /// The compaction panel was on screen at the last tick (one more
     /// redraw clears it when it goes).
     compact_shown: bool,
@@ -1671,6 +1681,10 @@ impl App {
             loop_state: None,
             loop_turn: false,
             user_typed_turn: false,
+            pending_chat: None,
+            recovered_chats: Default::default(),
+            chat_withdrawn: false,
+            steer_ledger: Default::default(),
             wakeup_tool_on: false,
             turn_tool_calls: 0,
             background_pending: false,
@@ -1704,6 +1718,36 @@ impl App {
             orchestrator: false,
             saved_registry: None,
             mcp: Arc::new(crate::mcp::manager::McpManager::empty()),
+        }
+    }
+}
+
+/// Raw editor contents are distinct from the prompt sent to the model
+/// (which may have been trimmed or unescaped).
+#[derive(Debug)]
+struct PendingChat {
+    gate: ChatCommit,
+    text: String,
+    draft: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum QueuedTurn {
+    Other(String),
+    Chat { text: String, draft: String },
+}
+
+impl QueuedTurn {
+    fn text(&self) -> &str {
+        match self {
+            Self::Other(text) | Self::Chat { text, .. } => text,
+        }
+    }
+
+    fn into_action(self) -> KeyAction {
+        match self {
+            Self::Other(text) => KeyAction::StartTurn(text),
+            Self::Chat { text, draft } => KeyAction::ChatTurn { text, draft },
         }
     }
 }
@@ -1875,6 +1919,7 @@ struct CollapsedSkill {
 enum KeyAction {
     Nothing,
     StartTurn(String),
+    ChatTurn { text: String, draft: String },
     /// v0.11.0: user typed + hit Enter WHILE the agent was streaming.
     /// The text is routed into the running turn's steer channel as a
     /// `SteerMessage::Steering` instead of starting a new turn.
@@ -2368,10 +2413,11 @@ fn interpret_key(app: &mut App, k: KeyEvent) -> KeyAction {
         return KeyAction::CollapseAgentsStrip;
     }
 
-    // ── Esc during a streaming turn = interrupt (PI's app.interrupt,
-    // keybindings.ts:66). Cancels the current run; the turn wrap-up
-    // will insert an "[Operation aborted]" marker.
-    if k.code == KeyCode::Esc && k.modifiers.is_empty() && app.status == Status::Streaming {
+    // Esc interrupts a streaming turn, or withdraws a pending prompt.
+    // During the pending window, let any editor overlay own Esc first.
+    if k.code == KeyCode::Esc && k.modifiers.is_empty() && app.status == Status::Streaming
+        && !(app.pending_chat.is_some() && (app.model_picker.is_some() || app.palette.is_some()))
+    {
         return KeyAction::CancelTurn;
     }
 
@@ -2560,12 +2606,14 @@ fn interpret_key(app: &mut App, k: KeyEvent) -> KeyAction {
                             .and_then(|_| slash_line(&text).split_once(char::is_whitespace))
                             .map(|(_, rest)| rest.trim().to_owned());
                         app.palette = None;
-                        app.input.push_history(&text);
                         app.input.clear();
                         // No completion match doesn't make `/account` prose.
                         return match account_args {
-                            Some(arg) => dispatch_slash(SlashCmd::Account, arg),
-                            None => submit_or_chat(app, text),
+                            Some(arg) => {
+                                app.input.push_history(&text);
+                                dispatch_slash(SlashCmd::Account, arg)
+                            }
+                            None => submit_from_editor(app, text),
                         };
                     }
                     return KeyAction::Nothing;
@@ -2574,8 +2622,50 @@ fn interpret_key(app: &mut App, k: KeyEvent) -> KeyAction {
         }
     }
 
+    // Recover an unsent prompt without replacing the current editor text.
+    if k.code == KeyCode::Char('r') && k.modifiers == KeyModifiers::ALT
+        && !app.recovered_chats.is_empty() && app.capture == CaptureMode::None
+    {
+        if app.input.is_empty() {
+            if let Some(draft) = app.recovered_chats.pop_back() {
+                app.input.restore_draft(&draft);
+                sync_palette(app);
+            }
+        }
+        return KeyAction::Nothing;
+    }
+
+    // ── ↑ on the first editor line takes back waiting steers. ────────
+    // The messages the user typed while the turn was running that the
+    // model has not taken yet (the dock's `Queued` area), oldest first,
+    // placed in front of whatever is in the editor. Taking them out of
+    // the ledger is the retrieval half of the exclusivity contract:
+    // the running turn's take at a model-call boundary now gets `None`
+    // for these ids, so a message is either back here or in the model,
+    // never both, and it reaches scrollback at most once (when a turn
+    // eventually takes it).
+    //
+    // Only a plain ↑ on the first line: elsewhere in the buffer Up
+    // still moves between lines, Shift+Up keeps its own bindings, and
+    // with nothing waiting the key falls through to the normal
+    // history walk untouched. Modals and capture modes never reach
+    // this — they return earlier.
+    if k.code == KeyCode::Up
+        && k.modifiers.is_empty()
+        && app.capture == CaptureMode::None
+        && app.input.cursor().0 == 0
+        && !app.steer_ledger.is_empty()
+    {
+        let taken = app.steer_ledger.take_all();
+        if !taken.is_empty() {
+            app.input.prepend_text(&taken.join("\n"));
+            sync_palette(app);
+            return KeyAction::Nothing;
+        }
+    }
+
     // ── Otherwise route through the text buffer. ────────────────────
-    let action = app.input.handle_key(k);
+    let action = app.input.handle_key_without_submit_history(k);
     let out = match action {
         TbAction::Nothing => KeyAction::Nothing,
         TbAction::SlashChanged(_) => KeyAction::Nothing, // sync below opens palette
@@ -2595,6 +2685,7 @@ fn interpret_key(app: &mut App, k: KeyEvent) -> KeyAction {
             let mode = std::mem::replace(&mut app.capture, CaptureMode::None);
             match mode {
                 CaptureMode::CustomSummary => {
+                    app.input.push_history(&text);
                     let t = text.trim().to_string();
                     if t.is_empty() {
                         KeyAction::SummaryChosen(SummaryChoice::DefaultSummary)
@@ -2602,7 +2693,7 @@ fn interpret_key(app: &mut App, k: KeyEvent) -> KeyAction {
                         KeyAction::RunCustomSummary(t)
                     }
                 }
-                CaptureMode::None => submit_or_chat(app, text),
+                CaptureMode::None => submit_from_editor(app, text),
             }
         }
     };
@@ -2808,7 +2899,17 @@ fn classify_submission(text: &str, known: &[&str]) -> SlashVerdict {
 /// explain that it has never heard of `/greet`. The vocabulary it
 /// checks against is the palette's own, built by [`palette_items`] —
 /// no second list, and plugin commands count because they are in it.
-fn submit_or_chat(app: &App, text: String) -> KeyAction {
+fn submit_from_editor(app: &mut App, draft: String) -> KeyAction {
+    match submit_or_chat(app, &draft) {
+        KeyAction::StartTurn(text) => KeyAction::ChatTurn { text, draft },
+        other => {
+            app.input.push_history(&draft);
+            other
+        }
+    }
+}
+
+fn submit_or_chat(app: &App, text: &str) -> KeyAction {
     let t = text.trim();
     if t.is_empty() {
         return KeyAction::Nothing;
@@ -2832,7 +2933,7 @@ fn submit_or_chat(app: &App, text: String) -> KeyAction {
         SlashVerdict::Prose(s) => s,
     };
     let t = t.as_str();
-    if app.status == Status::Streaming {
+    if app.status == Status::Streaming && !app.chat_withdrawn {
         // v0.11.0: mid-stream Enter steers the running turn instead of
         // silently doing nothing.
         return KeyAction::SteerTurn(t.to_string());
@@ -3862,6 +3963,16 @@ fn cancel_turn(
         crate::diagnostics::Label::None,
         crate::diagnostics::Numbers { items: Some(1), ..Default::default() },
     );
+    if app.pending_chat.as_ref().is_some_and(|chat| chat.gate.withdraw()) {
+        app.chat_withdrawn = true;
+        ct.cancel();
+        recover_pending_chat(app);
+        app.status_note = Some("withdrawing…".into());
+        return;
+    }
+    if app.chat_withdrawn {
+        return;
+    }
     ct.cancel();
     app.turn_was_cancelled = true;
     app.status_note = Some(match live_agents(reg) {
@@ -3871,6 +3982,24 @@ fn cancel_turn(
             agents_phrase(n)
         ),
     });
+}
+
+/// A new draft or an active form owns the editor. Keep the original
+/// verbatim in a separate recovery stack until the editor is empty.
+fn recover_pending_chat(app: &mut App) {
+    let Some(chat) = app.pending_chat.take() else { return };
+    if app.input.is_empty() && !dock_overlay_open(app)
+        && app.capture == CaptureMode::None && app.capture_key_for.is_none()
+        && app.profile_wizard.is_none() && app.account_editor.is_none()
+        && app.profile_editor.is_none() && app.profile_picker.is_none()
+        && app.backup_prompt.is_none() && app.backup_import.is_none()
+        && app.base_confirm.is_none() && app.ask_user.is_none() && app.sudo_pending.is_none()
+    {
+        app.input.restore_draft(&chat.draft);
+        sync_palette(app);
+    } else {
+        app.recovered_chats.push_back(chat.draft);
+    }
 }
 
 const BASE_USAGE: &str = "Usage: /base | /base migrate <directory>";
@@ -4559,7 +4688,7 @@ async fn run_app(
     // A queue, not a slot: two messages can land in the dead window
     // between a turn ending and the completion handler running, and a
     // single slot silently kept only the second — after echoing both.
-    let mut follow_up_slot: std::collections::VecDeque<String> =
+    let mut follow_up_slot: std::collections::VecDeque<QueuedTurn> =
         std::collections::VecDeque::new();
     // Background-agent reports (D-06) that could not be steered into a
     // live turn — kept here rather than dropped so the next idle pick
@@ -4787,9 +4916,9 @@ async fn run_app(
                 if compacting(app) || app.base_confirm.is_some() || app.profile_delete.is_some() || app.profile_editor.is_some() || app.profile_picker.is_some() || app.profile_wizard.is_some() || app.account_editor.is_some() || app.backup_prompt.is_some() || app.backup_import.is_some() {
                     // Nothing new starts while a modal setup or compaction is active.
                 } else if app.status != Status::Streaming && turn_task.is_none() {
-                    if let Some(text) = pick_follow_up(None, &mut follow_up_slot, &mut agent_report_slot) {
+                    if let Some(next) = pick_follow_up(None, &mut follow_up_slot, &mut agent_report_slot, &app.steer_ledger) {
                         handle_action(
-                            KeyAction::StartTurn(text),
+                            next.into_action(),
                             app, term, &agent_slot,
                             &mut ag_rx, &mut steer_tx_slot, &mut follow_up_slot, &mut cancel, &mut turn_task,
                         ).await?;
@@ -4983,6 +5112,9 @@ async fn run_app(
                         // as aborted in the transcript, PI-style. See
                         // interactive-mode.ts:3040-3045 where PI emits
                         // "Operation aborted" for stopReason=="aborted".
+                        let withdrawn = std::mem::take(&mut app.chat_withdrawn);
+                        let uncommitted = withdrawn || app.pending_chat.is_some();
+                        recover_pending_chat(app);
                         let was_cancelled = app.turn_was_cancelled;
                         let mut turn_error: Option<String> = None;
                         if app.turn_was_cancelled {
@@ -5087,17 +5219,20 @@ async fn run_app(
                             g.as_mut().and_then(|a| a.pending_follow_ups.pop_front())
                         };
                         follow_up_slot.append(&mut app.compact_queue);
-                        let follow_up = pick_follow_up(from_agent, &mut follow_up_slot, &mut agent_report_slot);
+                        let follow_up = pick_follow_up(from_agent, &mut follow_up_slot, &mut agent_report_slot, &app.steer_ledger);
                         // /loop: a finished iteration schedules the next.
-                        after_loop_iteration(term, app, was_cancelled, turn_error.as_deref())?;
-                        if app.background_pending && was_cancelled {
+                        after_loop_iteration(term, app, was_cancelled || withdrawn, turn_error.as_deref())?;
+                        if app.background_pending && (was_cancelled || uncommitted) {
                             app.background_pending = false;
                             app.background_note = None;
                             dim_line(term, "◐ background hand-off cancelled")?;
                         }
-                        if let Some(text) = follow_up {
+                        if uncommitted && app.goal.is_some() {
+                            after_goal_turn(term, app, &agent_slot, true, None).await?;
+                        }
+                        if let Some(next) = follow_up {
                             handle_action(
-                                KeyAction::StartTurn(text),
+                                next.into_action(),
                                 app, term, &agent_slot,
                                 &mut ag_rx, &mut steer_tx_slot, &mut follow_up_slot, &mut cancel, &mut turn_task,
                             ).await?;
@@ -5112,6 +5247,8 @@ async fn run_app(
                                 app.goal.as_ref().map(|g| crate::goal::retry_prompt(&g.condition, e))
                             });
                             hand_off_to_background(term, app, &agent_slot, needs_eval, retry).await?;
+                        } else if uncommitted {
+                            // The original prompt is a draft, not a retry candidate.
                         } else if let Some(r) = turn_error.as_deref()
                             .filter(|_| !was_cancelled && app.goal.is_none() && app.loop_state.is_none())
                             .and_then(|e| plan_turn_retry(e, app.turn_retries, std::time::Instant::now()))
@@ -5145,7 +5282,7 @@ async fn handle_action(
     // Text the user typed mid-stream that arrived too late to steer.
     // Drained by the turn-completion handler, which starts it as the
     // next turn instead of letting it vanish.
-    follow_up: &mut std::collections::VecDeque<String>,
+    follow_up: &mut std::collections::VecDeque<QueuedTurn>,
     cancel: &mut Option<CancellationToken>,
     turn_task: &mut Option<tokio::task::JoinHandle<Result<String, String>>>,
 ) -> Result<()> {
@@ -7007,12 +7144,40 @@ async fn handle_action(
                 app.turn_count = out.turn_count;
             }
         }
-        KeyAction::StartTurn(msg) if compacting(app) || !app.compact_queue.is_empty() => app.compact_queue.push_back(msg),
-        KeyAction::SteerTurn(msg) if compacting(app) || !app.compact_queue.is_empty() => app.compact_queue.push_back(msg),
-        KeyAction::StartTurn(msg) => {
+        KeyAction::StartTurn(msg)
+            if compacting(app) || !app.compact_queue.is_empty() => {
+                app.compact_queue.push_back(QueuedTurn::Other(msg));
+            }
+        // A manual steer never waits in the compaction queue and never
+        // echoes into scrollback: it goes straight to the pending
+        // ledger, where the dock shows it and ↑ can take it back. The
+        // running turn is notified with a marker; if no turn is live,
+        // the channel is full, or compaction holds the input, the
+        // entry simply waits for the next idle pick.
+        KeyAction::SteerTurn(msg) => {
+            steer_manual(app, steer_tx.as_ref(), msg);
+        }
+        KeyAction::ChatTurn { text, draft } if compacting(app) || !app.compact_queue.is_empty() => {
+            app.compact_queue.push_back(QueuedTurn::Chat { text, draft });
+        }
+        start @ (KeyAction::StartTurn(_) | KeyAction::ChatTurn { .. }) => {
+            let (msg, draft) = match start {
+                KeyAction::StartTurn(msg) => (msg, None),
+                KeyAction::ChatTurn { text, draft } => (text, Some(draft)),
+                _ => unreachable!(),
+            };
             if app.status == Status::Streaming {
                 app.user_typed_turn = false;
+                if let Some(draft) = draft {
+                    app.compact_queue.push_back(QueuedTurn::Chat { text: msg, draft });
+                }
                 return Ok(());
+            }
+            if draft.is_some() {
+                if let Some(g) = app.goal.as_mut() {
+                    g.resume_on_user_prompt();
+                }
+                app.user_typed_turn = true;
             }
             if std::mem::take(&mut app.retry_turn_starting) {
                 // An automatic retry: the user's message is already in
@@ -7021,8 +7186,14 @@ async fn handle_action(
                 // A new prompt gets a fresh retry allowance.
                 cancel_turn_retry(app);
                 app.turn_retries = 0;
-                render_prompt_echo(term, app, &msg)?;
+                if draft.is_none() {
+                    render_prompt_echo(term, app, &msg)?;
+                }
             }
+            let gate = draft.as_ref().map(|_| ChatCommit::default());
+            app.pending_chat = draft.zip(gate.clone()).map(|(draft, gate)| PendingChat {
+                gate, text: msg.clone(), draft,
+            });
             app.turn_tool_calls = 0;
             // Unattended /goal or /loop turn: nobody can answer
             // ask_user, so hide it and make stale calls fail fast.
@@ -7040,7 +7211,10 @@ async fn handle_action(
                 let mut a = guard.take().ok_or_else(|| "agent slot empty".to_string())?;
                 drop(guard);
                 set_ask_user_schema_visible(&mut a, !unattended);
-                let result = a.run_turn(&msg, &tx, Some(ct_task), Some(steer_rx)).await;
+                let result = match gate {
+                    Some(gate) => a.run_chat_turn(&msg, &tx, ct_task, steer_rx, gate).await,
+                    None => a.run_turn(&msg, &tx, Some(ct_task), Some(steer_rx)).await,
+                };
                 let mut guard = agent_task_slot.lock().await;
                 *guard = Some(a);
                 result.map_err(|e| e.to_string())
@@ -7072,9 +7246,6 @@ async fn handle_action(
             crate::plugin_send::install(crate::plugin_send::Sink {
                 steer_tx: steer_tx.clone(),
             });
-        }
-        KeyAction::SteerTurn(msg) => {
-            steer_or_queue(term, steer_tx.as_ref(), follow_up, msg).await?;
         }
         KeyAction::RunPluginCommand { name, args } => {
             let Some(cmd) = app
@@ -7177,14 +7348,21 @@ async fn handle_action(
     Ok(())
 }
 
-/// Choose the next turn's text from the three follow-up sources, in
-/// order.
+/// Choose the next turn's text from the follow-up sources, in order.
 ///
 /// 1. `Agent::pending_follow_ups` — a `SteerMessage::FollowUp` handled
 ///    inside the turn, or a steer `drain_steer_to_follow_ups` demoted.
 /// 2. `follow_up_slot` — a human's line that missed its turn, noticed
 ///    out here in the window where the agent is out of the slot.
-/// 3. `plugin_send`'s overflow — a plugin message with no live channel.
+/// 3. the pending ledger — a manual steer the running turn never took
+///    (the dock's `Queued` area). Started as a [`QueuedTurn::Chat`] so
+///    the first-reply withdrawal gate applies: no echo until the reply
+///    commits, Esc before that puts the text back in the editor. It
+///    sits behind `follow_up_slot` on purpose: a line already queued
+///    there is older, and the old `steer_or_queue` rule — once an
+///    older message is queued, later ones stay behind it — is what
+///    this ordering preserves.
+/// 4. `plugin_send`'s overflow — a plugin message with no live channel.
 ///
 /// **The plugin goes LAST, and that is a decision rather than an
 /// accident of writing order.** A human's queued line is something the
@@ -7196,7 +7374,7 @@ async fn handle_action(
 /// body it came from needs a live `Term` and agent slot.
 ///
 /// **Caller obligation, and it is load-bearing.** This CONSUMES from
-/// all three sources: source 3 additionally clears §2.4's rule 1 and
+/// all sources: source 4 additionally clears §2.4's rule 1 and
 /// stages the turn origin. So whatever it returns must actually reach
 /// `KeyAction::StartTurn`, which early-returns when
 /// `app.status == Status::Streaming` — and a plugin message dropped in
@@ -7207,19 +7385,20 @@ async fn handle_action(
 /// .is_none()` before calling, and the turn-completion site sets
 /// `status = Idle` well above. Do not add a third call site without it.
 ///
-/// v0.13 adds a FOURTH source, between the human's queued line and the
+/// v0.13 adds a source between the human's queued line and the
 /// plugin overflow: finished background-agent reports (D-06). It reads
 /// `agent_reports` (a send that `send_agent_reports_to_turn` could not
 /// steer into a live turn) before a fresh `take_reports()`, so an
 /// earlier failed send is delivered before a later report leapfrogs it.
-/// Placed after the human source (typed and watched land) but before
+/// Placed after the human sources (typed and watched land) but before
 /// the plugin's, matching the plugin's existing "goes LAST" rationale.
 fn pick_follow_up(
     from_agent: Option<String>,
-    slot: &mut std::collections::VecDeque<String>,
+    slot: &mut std::collections::VecDeque<QueuedTurn>,
     agent_reports: &mut std::collections::VecDeque<String>,
-) -> Option<String> {
-    pick_follow_up_with_registry(from_agent, slot, agent_reports, crate::agent_registry::global().as_deref())
+    ledger: &crate::steer_ledger::SteerLedger,
+) -> Option<QueuedTurn> {
+    pick_follow_up_with_registry(from_agent, slot, agent_reports, crate::agent_registry::global().as_deref(), ledger)
 }
 
 /// Same as [`pick_follow_up`], but takes the registry explicitly so
@@ -7228,19 +7407,28 @@ fn pick_follow_up(
 /// test in this binary).
 fn pick_follow_up_with_registry(
     from_agent: Option<String>,
-    slot: &mut std::collections::VecDeque<String>,
+    slot: &mut std::collections::VecDeque<QueuedTurn>,
     agent_reports: &mut std::collections::VecDeque<String>,
     reg: Option<&crate::agent_registry::AgentRegistry>,
-) -> Option<String> {
-    from_agent
+    ledger: &crate::steer_ledger::SteerLedger,
+) -> Option<QueuedTurn> {
+    from_agent.map(QueuedTurn::Other)
         .or_else(|| slot.pop_front())
-        .or_else(|| agent_reports.pop_front())
-        .or_else(|| reg.and_then(|r| r.take_reports()))
+        // The oldest waiting manual steer, as a Chat turn: the text is
+        // both the prompt and the draft, so Esc before the first reply
+        // hands back exactly what was typed (the delayed-echo
+        // convention), and the reply commits it once.
+        .or_else(|| ledger.take_next().map(|text| QueuedTurn::Chat {
+            draft: text.clone(),
+            text,
+        }))
+        .or_else(|| agent_reports.pop_front().map(QueuedTurn::Other))
+        .or_else(|| reg.and_then(|r| r.take_reports()).map(QueuedTurn::Other))
         // `take_pending` also stages the turn origin, which is what
         // makes §2.4's rule 2 true for a turn a plugin STARTED (as
         // opposed to one it steered). `KeyAction::StartTurn`'s
         // `plugin_send::reset_turn()` promotes it a moment later.
-        .or_else(|| crate::plugin_send::take_pending().map(|p| p.text))
+        .or_else(|| crate::plugin_send::take_pending().map(|p| QueuedTurn::Other(p.text)))
 }
 
 /// D-06's streaming half: hand a finished background agent's batched
@@ -7279,8 +7467,52 @@ fn send_agent_reports_to_turn_with_registry(
     }
 }
 
+/// Park a manual mid-stream message in the pending ledger and notify
+/// the running turn.
+///
+/// This is the keyboard path (`KeyAction::SteerTurn`) and it never
+/// echoes: the message appears in the dock's `Queued` area instead of
+/// scrollback, so the console gets it exactly once — when the turn
+/// actually takes it at a model-call boundary (`SteerTaken`), or when
+/// the next turn starts it (`ChatCommitted`, behind the withdrawn-
+/// prompt gate from the first-reply convention). Nothing here is a
+/// display, and nothing here is consumption: the ledger entry stays
+/// until a consumer takes it, and ↑ can take it back until then.
+///
+/// The marker carries the id plus a clone of the ledger, so the turn's
+/// take and the user's retrieve go through the same lock and exactly
+/// one of them wins. A marker that does not reach a live channel (the
+/// turn ended, the channel is full) costs nothing: the entry is
+/// already waiting, and the next idle pick starts it as a turn.
+fn steer_manual(
+    app: &App,
+    steer_tx: Option<&mpsc::Sender<SteerMessage>>,
+    msg: String,
+) {
+    let id = app.steer_ledger.enqueue(msg);
+    let delivered = steer_tx
+        .is_some_and(|tx| tx.try_send(SteerMessage::ManualSteer {
+            id,
+            ledger: app.steer_ledger.clone(),
+        }).is_ok());
+    if !delivered {
+        crate::diagnostics::emit(
+            crate::diagnostics::Metric::SteerQueued,
+            crate::diagnostics::Label::None,
+            crate::diagnostics::Numbers {
+                items: Some(1),
+                follow_up_depth: Some(app.steer_ledger.len() as u64),
+                ..Default::default()
+            },
+        );
+    }
+}
+
 /// Route a mid-stream message into the running turn, or queue it as the
-/// next turn if the turn ended first.
+/// next turn if the turn ended first. The PLUGIN path (`send_user_message`)
+/// and nothing else: a line the user typed goes through
+/// [`steer_manual`] into the pending ledger instead, where it is
+/// visible and retrievable rather than echoed.
 ///
 /// Extracted so the plugin-command path can reach it: `handle_action`
 /// is `async`, so recursing into it would need boxing, and routing a
@@ -7296,7 +7528,7 @@ fn send_agent_reports_to_turn_with_registry(
 async fn steer_or_queue(
     term: &mut Term,
     steer_tx: Option<&mpsc::Sender<SteerMessage>>,
-    follow_up: &mut std::collections::VecDeque<String>,
+    follow_up: &mut std::collections::VecDeque<QueuedTurn>,
     msg: String,
 ) -> Result<()> {
     // Once an older message is queued, keep later messages behind it even
@@ -7324,7 +7556,7 @@ async fn steer_or_queue(
             // turn-completion handler starts it. Echoed as queued, not
             // as a steer, so the distinction is visible.
             render_user_echo(term, &format!("[queued] {missed}"))?;
-            follow_up.push_back(missed);
+            follow_up.push_back(QueuedTurn::Other(missed));
         }
     }
     Ok(())
@@ -10515,6 +10747,21 @@ fn drain_worker_routes(
 
 fn on_agent_event(term: &mut Term, app: &mut App, ev: AgentEvent) -> Result<()> {
     match ev {
+        AgentEvent::ChatCommitted => {
+            if let Some(chat) = app.pending_chat.take() {
+                app.input.push_history(&chat.draft);
+                render_prompt_echo(term, app, &chat.text)?;
+            }
+        }
+        AgentEvent::SteerTaken { text } => {
+            // The running turn took this message out of the pending
+            // ledger at a model-call boundary: it is in context and in
+            // the session file now, and this is the one moment it is
+            // allowed into scrollback — before this it existed only in
+            // the dock's `Queued` area (sending it was never a
+            // display), and it must not be shown again later.
+            render_prompt_echo(term, app, &text)?;
+        }
         AgentEvent::TextDelta { text, .. } => {
             // Real assistant text → flush any pending thinking, then
             // accumulate + emit full lines through the markdown parser.
@@ -11380,13 +11627,43 @@ fn wanted_dock_height_at(app: &App, width: u16, term_rows: u16) -> u16 {
     if app.ask_user.is_some() {
         return crate::mode::ask_user::AskView::wanted_height(term_rows, DOCK_HEIGHT);
     }
+    // The Queued area grows the dock exactly like the strip does —
+    // and hides under the same conditions, so `draw_dock`'s layout and
+    // this height always agree (a mismatch would squeeze the input
+    // box, since the fixed rows would no longer fit).
+    let queued = queued_area_rows(app);
     if term_rows < agents_strip::DETAIL_TERM_ROWS || dock_overlay_open(app) {
-        return DOCK_HEIGHT;
+        return DOCK_HEIGHT + queued;
     }
     let detailed = agents_strip::detailed_strip_height_at(&app.agents_view, width);
     let compact = agents_strip::strip_height(&app.agents_view, term_rows, false);
-    DOCK_HEIGHT + detailed.saturating_sub(compact)
+    DOCK_HEIGHT + detailed.saturating_sub(compact) + queued
 }
+
+/// Rows the dock's `Queued` area needs: one header, up to
+/// [`QUEUED_PREVIEW_ROWS`] message previews, and a remainder line when
+/// more are waiting. Zero when nothing waits, when a dropdown overlay
+/// owns the top of the dock (the menu wins the slack, exactly like the
+/// compaction bar), or when the terminal cannot hold `DOCK_HEIGHT` plus
+/// the area without pushing the dock off-screen — hidden beats broken.
+fn queued_area_rows(app: &App) -> u16 {
+    if dock_overlay_open(app) {
+        return 0;
+    }
+    let total = app.steer_ledger.len();
+    if total == 0 {
+        return 0;
+    }
+    let shown = total.min(QUEUED_PREVIEW_ROWS) as u16;
+    let want = 1 + shown + u16::from(total > QUEUED_PREVIEW_ROWS);
+    if DOCK_HEIGHT + want > app.term_rows {
+        return 0;
+    }
+    want
+}
+
+/// Message previews the `Queued` area draws before the remainder line.
+const QUEUED_PREVIEW_ROWS: usize = 3;
 
 /// Rows the dock has grown by for the agents strip, as far as `area`
 /// actually has them.
@@ -11940,12 +12217,22 @@ fn draw_dock(buf: &mut Buffer, area: Rect, app: &App) {
     // open, the input box grows into those rows (up to MAX_INPUT_LINES)
     // and scrolls internally to keep the cursor visible.
     let overlay_open = dock_overlay_open(app);
+    // The Queued area: manual steers the model has not taken yet,
+    // directly above the status strip (the chat / thinking / command
+    // line) so a waiting message reads as belonging to the input
+    // rather than to the scrollback. Hidden with nothing waiting or
+    // while an overlay owns the dock — see `queued_area_rows`.
+    let queued_rows = queued_area_rows(app);
     // Agents strip height (D-01/D-07/D-08, 05-03-PLAN.md rendering_decision).
     // When an overlay is open the overlay wins the top slack: the strip
     // collapses to its header line only, or hides entirely if there would
     // be under 5 slack rows left (keeps menus from ever shrinking).
     let now = std::time::Instant::now();
     let compact = if overlay_open { None } else { crate::agent::compact_progress::snapshot(now) };
+    // How much of the dock's growth belongs to the strip: everything
+    // `dock_extra` reports except the Queued area's own rows (they
+    // grow the dock for the queued block, not for the strip).
+    let strip_extra = dock_extra(app, area).saturating_sub(queued_rows);
     let strip_h: u16 = if app.agents_view.is_empty() {
         0
     } else if overlay_open {
@@ -11958,8 +12245,7 @@ fn draw_dock(buf: &mut Buffer, area: Rect, app: &App) {
         if base_slack < OVERLAY_MIN_ROWS { 0 } else { 1 }
     } else {
         // Rows the dock grew by for the strip (see `wanted_dock_height`).
-        let extra = dock_extra(app, area);
-        let height = agents_strip::strip_height(&app.agents_view, app.term_rows, app.agents_strip_expanded) + extra;
+        let height = agents_strip::strip_height(&app.agents_view, app.term_rows, app.agents_strip_expanded) + strip_extra;
         if compact.is_some() {
             height.min(area.height.saturating_sub(1 + 3 + FOOTER_ROWS + super::compact_bar::HEIGHT))
         } else {
@@ -11980,7 +12266,7 @@ fn draw_dock(buf: &mut Buffer, area: Rect, app: &App) {
         1
     } else {
         MAX_INPUT_LINES
-            .saturating_sub((strip_h.saturating_sub(dock_extra(app, area))) as usize + compact_h)
+            .saturating_sub((strip_h.saturating_sub(strip_extra)) as usize + compact_h)
             .max(1)
     };
     // Content width available for the input text: full dock width minus
@@ -12019,10 +12305,13 @@ fn draw_dock(buf: &mut Buffer, area: Rect, app: &App) {
             (cursor_display_index, false)
         };
 
-    // Layout: [overlay/top-slack] + status(1) + input(2 border+content) +
-    // footer(2) + strip(strip_h) = DOCK_HEIGHT. `Min(0)` absorbs the slack
-    // at the top so the input box grows upward; when an overlay is open it
-    // lands in that same top region. The agents strip sits at the very
+    // Layout: [overlay/top-slack] + queued(queued_rows) + status(1) +
+    // input(2 border+content) + footer(2) + strip(strip_h). `Min(0)`
+    // absorbs the slack at the top so the input box grows upward; when
+    // an overlay is open it lands in that same top region. The Queued
+    // area sits directly above the status strip — the chat / thinking
+    // / command line — so waiting messages read as part of the input
+    // rather than of the scrollback. The agents strip sits at the very
     // bottom, under the footer (Claude Code style), drawn from the row
     // budget the input box would otherwise grow into (ratatui 0.29 cannot
     // grow the fixed inline viewport per frame).
@@ -12030,6 +12319,7 @@ fn draw_dock(buf: &mut Buffer, area: Rect, app: &App) {
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Min(0),                      // palette / overlay / slack
+            Constraint::Length(queued_rows),         // Queued (hidden when empty)
             Constraint::Length(1),                   // status strip
             Constraint::Length(2 + input_content_h), // input box (borders + content)
             Constraint::Length(1),                   // cwd + branch
@@ -12059,14 +12349,22 @@ fn draw_dock(buf: &mut Buffer, area: Rect, app: &App) {
     } else if let Some(m) = &app.palette {
         draw_palette(buf, chunks[0], m);
     } else if let Some(p) = &compact {
-        super::compact_bar::draw(buf, chunks[0], p, now, &app.compact_queue);
+        super::compact_bar::draw(buf, chunks[0], p, now, app.compact_queue.len(), app.compact_queue.back().map(QueuedTurn::text));
     } else if let Some(p) = &dream {
         super::compact_bar::draw_dream(buf, chunks[0], p, now);
     }
 
+    // ── Queued area (waiting manual steers) ──────────────────────
+    // Zero-height (and skipped) when nothing waits or an overlay is
+    // open; `queued_area_rows` decided that, and the chunk follows.
+    if queued_rows > 0 {
+        let preview = app.steer_ledger.preview(QUEUED_PREVIEW_ROWS);
+        draw_queued_area(buf, chunks[1], &preview);
+    }
+
     // ── Status strip ─────────────────────────────────────────────
     // Priority: tool running (blue bar) > turn thinking > blank.
-    draw_status_strip(buf, chunks[1], app);
+    draw_status_strip(buf, chunks[2], app);
 
     // ── Agents strip (UI-01, under the footer) ─────────────────────
     if strip_h > 0 {
@@ -12082,7 +12380,7 @@ fn draw_dock(buf: &mut Buffer, area: Rect, app: &App) {
             toggle_key_label,
             now,
         };
-        agents_strip::draw_agents_strip(buf, chunks[5], &app.agents_view, &opts);
+        agents_strip::draw_agents_strip(buf, chunks[6], &app.agents_view, &opts);
     }
 
     // ── Input box ────────────────────────────────────────────────
@@ -12201,14 +12499,14 @@ fn draw_dock(buf: &mut Buffer, area: Rect, app: &App) {
     }
     let input_para = Paragraph::new(input_lines)
         .block(input_block(app.input.history_position()));
-    input_para.render(chunks[2], buf);
+    input_para.render(chunks[3], buf);
 
     let width = |row: usize| chunks[row].width as usize;
     let cwd = crate::render::status_line::cwd_display(&app.cwd);
     // Cached: a redraw never touches the filesystem (see `refresh_git_branch`).
     let branch = app.git_branch.branch.as_str();
-    Paragraph::new(location_footer(app, &cwd, branch, width(3))).render(chunks[3], buf);
-    Paragraph::new(stats_footer(app, width(4))).render(chunks[4], buf);
+    Paragraph::new(location_footer(app, &cwd, branch, width(4))).render(chunks[4], buf);
+    Paragraph::new(stats_footer(app, width(5))).render(chunks[5], buf);
 }
 
 /// How often the tick re-reads the branch when `cwd` has not changed.
@@ -12494,11 +12792,55 @@ fn render_skill_expansion(term: &mut Term, s: &CollapsedSkill) -> Result<()> {
     Ok(())
 }
 
+/// Draw the `Queued` area: a header, up to [`QUEUED_PREVIEW_ROWS`]
+/// waiting message previews, and a remainder line when more are
+/// waiting. `draw_dock` gives it its own chunk directly above
+/// [`draw_status_strip`] — the chat / thinking / command line — so a
+/// message that has been sent but not yet taken reads as waiting on
+/// the input, not as something that already reached the transcript.
+/// Nothing is echoed into scrollback for these; the console sees a
+/// message only when a turn actually takes it.
+fn draw_queued_area(buf: &mut Buffer, area: Rect, preview: &crate::steer_ledger::QueuedPreview) {
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
+    let mut lines: Vec<Line> = Vec::with_capacity(preview.shown.len() + 2);
+    lines.push(Line::from(Span::styled(
+        "Queued",
+        Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+    )));
+    let text_width = (area.width as usize).saturating_sub(2);
+    for text in &preview.shown {
+        // One display line per message: collapse the line breaks of a
+        // multi-line steer so the bounded area stays bounded.
+        let merged: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        lines.push(Line::from(vec![
+            Span::styled("  ", Style::default().fg(Color::DarkGray)),
+            Span::raw(fit_width(&merged, text_width)),
+        ]));
+    }
+    if preview.total > preview.shown.len() {
+        lines.push(Line::from(Span::styled(
+            format!("  +{} more", preview.total - preview.shown.len()),
+            Style::default().fg(Color::DarkGray).add_modifier(Modifier::ITALIC),
+        )));
+    }
+    buf.set_style(area, Style::default());
+    for (i, line) in lines.into_iter().enumerate() {
+        if i as u16 >= area.height {
+            break;
+        }
+        buf.set_line(area.x, area.y + i as u16, &line, area.width);
+    }
+}
+
 /// Draw the 1-row activity strip between palette and input box.
 /// - tool running → blue `$ cmd  Elapsed X.Xs` (matches PI's blue bar
 ///   in img/PI_work_status.jpg)
 /// - streaming with no active tool → `⣷ thinking (X.Xs)` dim
 /// - idle → blank row
+///
+/// The `Queued` area is drawn above this strip by `draw_dock`.
 fn draw_status_strip(buf: &mut Buffer, area: Rect, app: &App) {
     const BRAILLE: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
     let frame = ((std::time::SystemTime::now()
@@ -12566,10 +12908,24 @@ fn draw_status_strip(buf: &mut Buffer, area: Rect, app: &App) {
     }
 
     // Assistant thinking / waiting.
+    if app.chat_withdrawn || (!app.recovered_chats.is_empty() && app.pending_chat.is_none()) {
+        let text = if !app.recovered_chats.is_empty() {
+            "Unsent prompt saved · Alt+R in empty editor"
+        } else {
+            "Withdrawing prompt…"
+        };
+        buf.set_line(area.x, area.y, &Line::styled(text, Style::default().fg(Color::Yellow)), area.width);
+        return;
+    }
     if let Some(started) = app.turn_started_at {
         let elapsed = started.elapsed().as_secs_f64();
+        let status = if app.pending_chat.is_some() {
+            "Waiting for reply · Esc to edit"
+        } else {
+            "thinking"
+        };
         let line = Line::from(vec![Span::styled(
-            format!("{} thinking ({:.1}s)", BRAILLE[frame], elapsed),
+            format!("{} {status} ({elapsed:.1}s)", BRAILLE[frame]),
             Style::default()
                 .fg(Color::Indexed(108))
                 .add_modifier(Modifier::ITALIC),
@@ -12824,26 +13180,26 @@ mod tests {
         let _g = send_guard();
         crate::plugin_send::send("p", "from the plugin").expect("queued, no live channel");
 
-        let mut slot: VecDeque<String> = VecDeque::new();
-        slot.push_back("from the human".to_string());
+        let mut slot: VecDeque<QueuedTurn> = VecDeque::new();
+        slot.push_back(QueuedTurn::Other("from the human".to_string()));
         let mut agent_reports: VecDeque<String> = VecDeque::new();
 
         assert_eq!(
-            pick_follow_up(Some("from the agent".into()), &mut slot, &mut agent_reports).as_deref(),
+            pick_follow_up(Some("from the agent".into()), &mut slot, &mut agent_reports, &Default::default()).as_ref().map(QueuedTurn::text),
             Some("from the agent"),
             "1st: a FollowUp handled inside the turn, or a demoted steer"
         );
         assert_eq!(
-            pick_follow_up(None, &mut slot, &mut agent_reports).as_deref(),
+            pick_follow_up(None, &mut slot, &mut agent_reports, &Default::default()).as_ref().map(QueuedTurn::text),
             Some("from the human"),
             "2nd: the human's queued line must beat the plugin's message"
         );
         assert_eq!(
-            pick_follow_up(None, &mut slot, &mut agent_reports).as_deref(),
+            pick_follow_up(None, &mut slot, &mut agent_reports, &Default::default()).as_ref().map(QueuedTurn::text),
             Some("from the plugin"),
             "3rd, and only once the human has been served"
         );
-        assert_eq!(pick_follow_up(None, &mut slot, &mut agent_reports), None, "and then nothing");
+        assert_eq!(pick_follow_up(None, &mut slot, &mut agent_reports, &Default::default()), None, "and then nothing");
     }
 
     /// **A structural test, and a test of last resort.** The reversion
@@ -12873,7 +13229,7 @@ mod tests {
     fn the_send_sink_is_republished_on_every_turn_not_once_at_startup() {
         let src = include_str!("tui.rs");
         let arm = src
-            .split_once("KeyAction::StartTurn(msg) => {")
+            .split_once("start @ (KeyAction::StartTurn(_) | KeyAction::ChatTurn { .. }) => {")
             .expect("the turn-start arm must exist")
             .1
             .split_once("KeyAction::SteerTurn(")
@@ -12904,9 +13260,9 @@ mod tests {
     fn draining_the_overflow_stages_the_turn_origin() {
         let _g = send_guard();
         crate::plugin_send::send("p", "x").expect("queued");
-        let mut slot: VecDeque<String> = VecDeque::new();
+        let mut slot: VecDeque<QueuedTurn> = VecDeque::new();
         let mut agent_reports: VecDeque<String> = VecDeque::new();
-        assert_eq!(pick_follow_up(None, &mut slot, &mut agent_reports).as_deref(), Some("x"));
+        assert_eq!(pick_follow_up(None, &mut slot, &mut agent_reports, &Default::default()).as_ref().map(QueuedTurn::text), Some("x"));
         crate::plugin_send::reset_turn();
         let err = crate::plugin_send::send("p", "again")
             .expect_err("the turn that just started is this plugin's own");
@@ -12934,14 +13290,14 @@ mod tests {
         reg.push_report("a1", crate::agent_registry::AgentState::Completed, "r1");
         reg.push_report("a2", crate::agent_registry::AgentState::Completed, "r2");
 
-        let mut slot: VecDeque<String> = VecDeque::new();
+        let mut slot: VecDeque<QueuedTurn> = VecDeque::new();
         let mut agent_reports: VecDeque<String> = VecDeque::new();
-        let text = pick_follow_up_with_registry(None, &mut slot, &mut agent_reports, Some(&reg))
+        let text = pick_follow_up_with_registry(None, &mut slot, &mut agent_reports, Some(&reg), &Default::default())
             .expect("one batched follow-up");
-        assert!(text.contains("[agent a1 finished"), "{text}");
-        assert!(text.contains("[agent a2 finished"), "{text}");
+        assert!(text.text().contains("[agent a1 finished"), "{text:?}");
+        assert!(text.text().contains("[agent a2 finished"), "{text:?}");
         assert_eq!(
-            pick_follow_up_with_registry(None, &mut slot, &mut agent_reports, Some(&reg)),
+            pick_follow_up_with_registry(None, &mut slot, &mut agent_reports, Some(&reg), &Default::default()),
             None,
             "drained — a second pick must not resurface the same reports"
         );
@@ -12953,11 +13309,11 @@ mod tests {
     fn idle_pick_surfaces_a_pending_agent_report() {
         let reg = crate::agent_registry::AgentRegistry::new(&reg_cfg());
         reg.push_report("a1", crate::agent_registry::AgentState::Completed, "done");
-        let mut slot: VecDeque<String> = VecDeque::new();
+        let mut slot: VecDeque<QueuedTurn> = VecDeque::new();
         let mut agent_reports: VecDeque<String> = VecDeque::new();
-        let text = pick_follow_up_with_registry(None, &mut slot, &mut agent_reports, Some(&reg))
+        let text = pick_follow_up_with_registry(None, &mut slot, &mut agent_reports, Some(&reg), &Default::default())
             .expect("the idle picker finds it");
-        assert!(text.contains("[agent a1 finished"), "{text}");
+        assert!(text.text().contains("[agent a1 finished"), "{text:?}");
     }
 
     /// Streaming: the report is sent as `SteerMessage::FollowUp` on
@@ -12989,12 +13345,12 @@ mod tests {
         send_agent_reports_to_turn_with_registry(Some(&tx), &mut agent_reports, Some(&reg));
         assert_eq!(agent_reports.len(), 1, "kept, not dropped");
 
-        let mut slot: VecDeque<String> = VecDeque::new();
-        let text = pick_follow_up_with_registry(None, &mut slot, &mut agent_reports, Some(&reg))
+        let mut slot: VecDeque<QueuedTurn> = VecDeque::new();
+        let text = pick_follow_up_with_registry(None, &mut slot, &mut agent_reports, Some(&reg), &Default::default())
             .expect("the next idle pick finds it");
-        assert!(text.contains("[agent a1 finished"), "{text}");
+        assert!(text.text().contains("[agent a1 finished"), "{text:?}");
         assert_eq!(
-            pick_follow_up_with_registry(None, &mut slot, &mut agent_reports, Some(&reg)),
+            pick_follow_up_with_registry(None, &mut slot, &mut agent_reports, Some(&reg), &Default::default()),
             None,
             "never duplicated"
         );
@@ -13006,8 +13362,8 @@ mod tests {
     fn human_follow_up_outranks_a_pending_agent_report() {
         let reg = crate::agent_registry::AgentRegistry::new(&reg_cfg());
         reg.push_report("a1", crate::agent_registry::AgentState::Completed, "done");
-        let mut slot: VecDeque<String> = VecDeque::new();
-        slot.push_back("from the human".to_string());
+        let mut slot: VecDeque<QueuedTurn> = VecDeque::new();
+        slot.push_back(QueuedTurn::Other("from the human".to_string()));
         let mut agent_reports: VecDeque<String> = VecDeque::new();
 
         assert_eq!(
@@ -13015,20 +13371,21 @@ mod tests {
                 Some("from the agent field".into()),
                 &mut slot,
                 &mut agent_reports,
-                Some(&reg)
+                Some(&reg),
+                &Default::default(),
             )
-            .as_deref(),
+            .as_ref().map(QueuedTurn::text),
             Some("from the agent field"),
             "1st: Agent::pending_follow_ups"
         );
         assert_eq!(
-            pick_follow_up_with_registry(None, &mut slot, &mut agent_reports, Some(&reg)).as_deref(),
+            pick_follow_up_with_registry(None, &mut slot, &mut agent_reports, Some(&reg), &Default::default()).as_ref().map(QueuedTurn::text),
             Some("from the human"),
             "2nd: follow_up_slot beats the background-agent report"
         );
-        let text = pick_follow_up_with_registry(None, &mut slot, &mut agent_reports, Some(&reg))
+        let text = pick_follow_up_with_registry(None, &mut slot, &mut agent_reports, Some(&reg), &Default::default())
             .expect("3rd: the background report, once humans are served");
-        assert!(text.contains("[agent a1 finished"), "{text}");
+        assert!(text.text().contains("[agent a1 finished"), "{text:?}");
     }
 
 
@@ -13824,11 +14181,67 @@ mod tests {
     }
 
     #[test]
+    fn manual_chat_esc_restores_raw_input_without_changing_history() {
+        let mut app = mkapp();
+        app.input.push_history("last committed prompt");
+        let raw = "  //not-a-command  ";
+        seed_input(&mut app, raw);
+        let KeyAction::ChatTurn { text, draft } = interpret_key(&mut app, key(KeyCode::Enter)) else {
+            panic!("expected chat action");
+        };
+        assert_eq!(draft, raw);
+        assert_eq!(text, "/not-a-command");
+        let gate = ChatCommit::default();
+        app.pending_chat = Some(PendingChat { gate: gate.clone(), text, draft });
+        app.status = Status::Streaming;
+        app.turn_started_at = Some(std::time::Instant::now());
+        let area = Rect::new(0, 0, 80, 1);
+        let mut buf = Buffer::empty(area);
+        draw_status_strip(&mut buf, area, &app);
+        let status: String = buf.content().iter().map(|cell| cell.symbol()).collect();
+        assert!(status.contains("Waiting for reply · Esc to edit"));
+        assert!(matches!(interpret_key(&mut app, key(KeyCode::Esc)), KeyAction::CancelTurn));
+        let ct = CancellationToken::new();
+        cancel_turn(&mut app, Some(&ct), None);
+        assert!(ct.is_cancelled() && app.chat_withdrawn && !app.turn_was_cancelled);
+        assert!(!gate.withdraw(), "one-shot gate");
+        assert_eq!(app.input.as_string(), raw);
+        app.input.clear();
+        interpret_key(&mut app, key(KeyCode::Up));
+        assert_eq!(app.input.as_string(), "last committed prompt");
+    }
+
+    #[test]
+    fn manual_chat_modal_owns_escape_and_recovery_does_not_replace_new_draft() {
+        let mut app = mkapp();
+        app.status = Status::Streaming;
+        app.pending_chat = Some(PendingChat {
+            gate: ChatCommit::default(), text: "first".into(), draft: "  first  \nsecond  ".into(),
+        });
+        seed_input(&mut app, "/comp");
+        assert!(app.palette.is_some());
+        assert!(matches!(interpret_key(&mut app, key(KeyCode::Esc)), KeyAction::Nothing));
+        assert!(app.pending_chat.is_some());
+        seed_input(&mut app, "new draft");
+        let ct = CancellationToken::new();
+        assert!(matches!(interpret_key(&mut app, key(KeyCode::Esc)), KeyAction::CancelTurn));
+        cancel_turn(&mut app, Some(&ct), None);
+        let recall = KeyEvent::new(KeyCode::Char('r'), KeyModifiers::ALT);
+        interpret_key(&mut app, recall);
+        assert_eq!(app.input.as_string(), "new draft");
+        app.input.clear();
+        interpret_key(&mut app, recall);
+        assert_eq!(app.input.as_string(), "  first  \nsecond  ");
+        assert!(app.recovered_chats.is_empty());
+        assert!(matches!(interpret_key(&mut app, key(KeyCode::Enter)), KeyAction::ChatTurn { .. }));
+    }
+
+    #[test]
     fn enter_submits() {
         let mut app = mkapp();
         seed_input(&mut app, "hi");
         match interpret_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)) {
-            KeyAction::StartTurn(s) => assert_eq!(s, "hi"),
+            KeyAction::ChatTurn { text, .. } => assert_eq!(text, "hi"),
             other => panic!("got {other:?}"),
         }
     }
@@ -14817,7 +15230,7 @@ mod tests {
         seed_input(&mut app, "//greet is not a command, right?");
         let got = interpret_key(&mut app, KeyEvent::from(KeyCode::Enter));
         match got {
-            KeyAction::StartTurn(sent) => {
+            KeyAction::ChatTurn { text: sent, .. } => {
                 assert_eq!(sent, "/greet is not a command, right?")
             }
             other => panic!("expected the escaped line to be sent, got {other:?}"),
@@ -14895,7 +15308,7 @@ mod tests {
             );
             let got = interpret_key(&mut app, KeyEvent::from(KeyCode::Enter));
             match got {
-                KeyAction::StartTurn(sent) => assert_eq!(sent, text.trim()),
+                KeyAction::ChatTurn { text: sent, .. } => assert_eq!(sent, text.trim()),
                 other => panic!("expected {text:?} to be sent as chat, got {other:?}"),
             }
         }
@@ -15064,7 +15477,7 @@ mod tests {
             let mut app = mkapp();
             seed_input(&mut app, &typed);
             match interpret_key(&mut app, KeyEvent::from(KeyCode::Enter)) {
-                KeyAction::StartTurn(s) => assert_eq!(s, expected, "buffer text must reach the turn with the path intact"),
+                KeyAction::ChatTurn { text: s, .. } => assert_eq!(s, expected, "buffer text must reach the turn with the path intact"),
                 other => panic!("{typed:?}: expected a chat turn, got {other:?}"),
             }
         }
@@ -15459,7 +15872,7 @@ mod tests {
         for c in "hi".chars() {
             interpret_key(&mut app, key(KeyCode::Char(c)));
         }
-        assert!(matches!(interpret_key(&mut app, key(KeyCode::Enter)), KeyAction::StartTurn(ref t) if t == "hi"));
+        assert!(matches!(interpret_key(&mut app, key(KeyCode::Enter)), KeyAction::ChatTurn { ref text, .. } if text == "hi"));
         assert!(matches!(interpret_key(&mut app, key(KeyCode::PageUp)), KeyAction::ScrollAgentPanel(1)));
         assert!(matches!(interpret_key(&mut app, key(KeyCode::PageDown)), KeyAction::ScrollAgentPanel(-1)));
         app.status = Status::Streaming;
@@ -18812,6 +19225,254 @@ pool = ['alpha/*', 'beta/org/custom', 'missing/m']
         ] {
             assert_eq!(sudo_key_decision(ignored), None, "{ignored:?}");
         }
+    }
+
+    // ── The pending (Queued) area for manual steers ─────────────────
+
+    /// The whole dock, one plain-string row per terminal line.
+    fn dock_rows(app: &App) -> Vec<String> {
+        let area = Rect::new(0, 0, 80, 24);
+        let mut buf = Buffer::empty(area);
+        draw_dock(&mut buf, area, app);
+        (0..area.height)
+            .map(|y| {
+                (0..area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .collect()
+    }
+
+    /// Enter mid-stream parks the message in the ledger and notifies
+    /// the running turn — and the notification is only a claim: the
+    /// text is still in the ledger (so it is still in the dock and
+    /// still takeable with ↑) until the turn actually takes it.
+    /// Nothing here can echo: `steer_manual` has no `Term`.
+    #[test]
+    fn steer_manual_parks_the_message_and_notifies_without_consuming() {
+        let app = mkapp();
+        let (tx, mut rx) = mpsc::channel::<SteerMessage>(4);
+        steer_manual(&app, Some(&tx), "check the logs".into());
+        assert_eq!(app.steer_ledger.len(), 1, "sending the marker is not consumption");
+        assert_eq!(app.steer_ledger.preview(3).shown, vec!["check the logs".to_string()]);
+
+        let (id, marker_ledger) = match rx.try_recv().expect("the running turn is notified") {
+            SteerMessage::ManualSteer { id, ledger } => (id, ledger),
+            other => panic!("expected a ManualSteer marker, got {other:?}"),
+        };
+        // The turn's take — the same ledger the dock reads.
+        assert_eq!(marker_ledger.take(id).as_deref(), Some("check the logs"));
+        assert!(app.steer_ledger.is_empty(), "consumed exactly once: the dock row goes with it");
+        assert_eq!(marker_ledger.take(id), None, "and the marker cannot take it twice");
+    }
+
+    /// No live turn (the receiver is gone): the message still waits
+    /// in the ledger rather than vanishing, and ↑ can take it.
+    #[test]
+    fn steer_manual_without_a_live_turn_still_parks_the_message() {
+        let app = mkapp();
+        steer_manual(&app, None, "late message".into());
+        assert_eq!(app.steer_ledger.len(), 1, "a message with nowhere to go still waits");
+        assert_eq!(app.steer_ledger.take_all(), vec!["late message".to_string()]);
+    }
+
+    /// ↑ on the first editor line takes every waiting message back,
+    /// in the original order, in front of the draft — the point of
+    /// the whole feature: the text returns for editing, and the turn's
+    /// take can no longer get it.
+    #[test]
+    fn up_on_first_line_retrieves_waiting_steers_in_order_before_the_draft() {
+        let mut app = mkapp();
+        app.steer_ledger.enqueue("first steer".into());
+        app.steer_ledger.enqueue("second steer".into());
+        seed_input(&mut app, "draft");
+
+        assert!(matches!(interpret_key(&mut app, key(KeyCode::Up)), KeyAction::Nothing));
+        assert_eq!(
+            app.input.as_string(),
+            "first steer\nsecond steer\ndraft",
+            "retrieved in original order, draft still behind them"
+        );
+        assert_eq!(
+            app.input.cursor(),
+            (1, "second steer".len()),
+            "cursor at the end of the retrieved text, above the draft"
+        );
+        assert!(app.steer_ledger.is_empty(), "retrieval consumed them — the turn can no longer take them");
+
+        // With nothing waiting, ↑ is the ordinary editor key again.
+        let before = app.input.as_string();
+        interpret_key(&mut app, key(KeyCode::Up));
+        assert_eq!(app.input.as_string(), before, "no pending messages: the buffer is untouched");
+        assert_eq!(app.input.cursor().0, 0, "and Up moves between lines as before");
+        assert!(app.input.history_position().is_none(), "history is empty here, so nothing to walk");
+    }
+
+    /// An empty editor takes a waiting message straight in.
+    #[test]
+    fn up_retrieves_into_an_empty_editor() {
+        let mut app = mkapp();
+        app.steer_ledger.enqueue("taken back".into());
+        assert!(matches!(interpret_key(&mut app, key(KeyCode::Up)), KeyAction::Nothing));
+        assert_eq!(app.input.as_string(), "taken back");
+        assert!(app.steer_ledger.is_empty());
+    }
+
+    /// Nothing pending: the history walk is exactly what it was —
+    /// the new key must not shadow it.
+    #[test]
+    fn up_without_waiting_messages_still_walks_the_history() {
+        let mut app = mkapp();
+        app.input.push_history("older prompt");
+        interpret_key(&mut app, key(KeyCode::Up));
+        assert_eq!(app.input.as_string(), "older prompt");
+        assert!(app.input.history_position().is_some(), "plain history recall, untouched");
+    }
+
+    /// Off the first line Up still moves between lines — retrieval
+    /// only ever fires on row zero, and only for a plain ↑.
+    #[test]
+    fn up_off_first_line_moves_between_lines_and_shift_up_is_not_a_retrieve() {
+        let mut app = mkapp();
+        app.steer_ledger.enqueue("waiting".into());
+        app.input.insert_str("one\ntwo"); // cursor lands on row 1
+        assert_eq!(app.input.cursor().0, 1, "precondition: not the first line");
+
+        interpret_key(&mut app, key(KeyCode::Up));
+        assert_eq!(app.input.cursor().0, 0, "line navigation first");
+        assert_eq!(app.steer_ledger.len(), 1, "row 1 does not retrieve");
+
+        // Shift+Up has its own bindings; it must not become a retrieve.
+        interpret_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Up, KeyModifiers::SHIFT),
+        );
+        assert_eq!(app.steer_ledger.len(), 1, "only a plain ↑ takes messages back");
+    }
+
+    /// The dock area itself: header, at most three previews, the
+    /// remainder count, and positioned directly above the status strip
+    /// (the chat / thinking / command line). The dock grows for it
+    /// instead of squeezing the input box.
+    #[test]
+    fn queued_area_shows_three_previews_and_the_remainder_above_the_status_strip() {
+        let mut app = mkapp();
+        for i in 0..5 {
+            app.steer_ledger.enqueue(format!("message number {i}"));
+        }
+        app.turn_started_at = Some(std::time::Instant::now());
+
+        let rows = dock_rows(&app);
+        let queued_at = rows.iter().position(|r| r.contains("Queued")).expect("the area is shown");
+        let status_at = rows
+            .iter()
+            .position(|r| r.contains("thinking"))
+            .expect("the status strip is drawn");
+        assert!(queued_at < status_at, "Queued sits above the chat/thinking/command line");
+
+        let body = rows.join("\n");
+        assert!(body.contains("message number 0"), "first preview");
+        assert!(body.contains("message number 1"), "second preview");
+        assert!(body.contains("message number 2"), "third preview");
+        assert!(!body.contains("message number 3"), "previews are bounded at three");
+        assert!(!body.contains("message number 4"), "previews are bounded at three");
+        assert!(body.contains("+2 more"), "the remainder is counted, not shown");
+
+        assert_eq!(
+            wanted_dock_height(&app),
+            DOCK_HEIGHT + 5,
+            "header + 3 previews + remainder = 5 dock-growth rows"
+        );
+    }
+
+    /// Empty means hidden; so does an open overlay — the menu wins
+    /// the dock, exactly like the compaction bar.
+    #[test]
+    fn queued_area_is_hidden_when_empty_or_under_an_overlay() {
+        let mut app = mkapp();
+        assert!(
+            dock_rows(&app).iter().all(|r| !r.contains("Queued")),
+            "nothing waiting: no area at all"
+        );
+        assert_eq!(wanted_dock_height(&app), DOCK_HEIGHT, "and no dock growth");
+
+        app.steer_ledger.enqueue("waiting".into());
+        assert!(
+            dock_rows(&app).iter().any(|r| r.contains("Queued")),
+            "a waiting message shows"
+        );
+        assert_eq!(
+            wanted_dock_height(&app),
+            DOCK_HEIGHT + 2,
+            "header + one preview"
+        );
+
+        app.palette = Some(crate::render::menu::MenuState::new(Vec::new()));
+        assert!(
+            dock_rows(&app).iter().all(|r| !r.contains("Queued")),
+            "the overlay owns the dock"
+        );
+        assert_eq!(wanted_dock_height(&app), DOCK_HEIGHT, "and the dock collapses for it");
+    }
+
+    /// The idle pick starts the oldest waiting steer as a Chat turn —
+    /// text and draft identical, so the delayed-echo / Esc-withdraw
+    /// convention from the previous step applies — in FIFO order.
+    #[test]
+    fn pick_follow_up_starts_waiting_steers_as_chat_turns_in_order() {
+        let _g = send_guard();
+        let ledger = crate::steer_ledger::SteerLedger::default();
+        ledger.enqueue("first steer".into());
+        ledger.enqueue("second steer".into());
+        let mut slot = VecDeque::new();
+        let mut reports = VecDeque::new();
+
+        let first = pick_follow_up_with_registry(None, &mut slot, &mut reports, None, &ledger)
+            .expect("a waiting steer starts the next turn");
+        assert_eq!(
+            first,
+            QueuedTurn::Chat { text: "first steer".into(), draft: "first steer".into() },
+            "as a Chat turn: no echo before the first reply, Esc puts it back"
+        );
+        let second = pick_follow_up_with_registry(None, &mut slot, &mut reports, None, &ledger)
+            .expect("the second one follows");
+        assert_eq!(
+            second,
+            QueuedTurn::Chat { text: "second steer".into(), draft: "second steer".into() },
+            "FIFO: the older message first"
+        );
+        assert!(
+            pick_follow_up_with_registry(None, &mut slot, &mut reports, None, &ledger).is_none(),
+            "and then nothing"
+        );
+        assert!(ledger.is_empty());
+    }
+
+    /// A line already waiting in `follow_up_slot` is older than a
+    /// steer that arrived afterwards: the pick keeps it ahead, the
+    /// same rule `steer_or_queue` used to enforce by refusing the
+    /// channel send.
+    #[test]
+    fn an_older_queued_line_starts_before_a_waiting_steer() {
+        let _g = send_guard();
+        let ledger = crate::steer_ledger::SteerLedger::default();
+        ledger.enqueue("typed later".into());
+        let mut slot = VecDeque::new();
+        slot.push_back(QueuedTurn::Other("typed earlier".into()));
+        let mut reports = VecDeque::new();
+
+        assert_eq!(
+            pick_follow_up_with_registry(None, &mut slot, &mut reports, None, &ledger),
+            Some(QueuedTurn::Other("typed earlier".into())),
+            "the queued line keeps its place"
+        );
+        assert_eq!(
+            pick_follow_up_with_registry(None, &mut slot, &mut reports, None, &ledger),
+            Some(QueuedTurn::Chat { text: "typed later".into(), draft: "typed later".into() }),
+            "the waiting steer follows"
+        );
     }
 
 }

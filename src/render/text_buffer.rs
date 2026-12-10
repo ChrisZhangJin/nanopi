@@ -305,6 +305,40 @@ impl TextBuffer {
         self.last_op = LastOp::Other;
     }
 
+    /// Restore already-normalized editor content, byte for byte, without
+    /// going through bracketed-paste normalization or changing history.
+    pub(crate) fn restore_draft(&mut self, text: &str) {
+        self.exit_history_mode();
+        self.load_from_history(text);
+    }
+
+    /// Put `text` in front of whatever is in the editor, as whole
+    /// lines, and leave the cursor at the end of the inserted text —
+    /// right where the old content now begins, so the draft that was
+    /// already there stays under the cursor's line and the retrieved
+    /// text is what gets edited.
+    ///
+    /// Used by ↑ on the first line to take waiting steering messages
+    /// back out of the pending ledger. Exits history mode (the buffer
+    /// is being edited now, not recalled) and records an undo point,
+    /// like every other content mutation.
+    pub(crate) fn prepend_text(&mut self, text: &str) {
+        self.snapshot();
+        self.exit_history_mode();
+        let inserted: Vec<String> = text.split('\n').map(str::to_string).collect();
+        let inserted_rows = inserted.len();
+        let mut new_lines = inserted;
+        if !(self.lines.len() == 1 && self.lines[0].is_empty()) {
+            new_lines.append(&mut self.lines);
+        }
+        self.lines = new_lines;
+        // End of the LAST INSERTED line: the retrieved text is where
+        // the cursor belongs (that is what is being edited), with the
+        // old draft still on the line below it.
+        self.cursor = (inserted_rows - 1, self.lines[inserted_rows - 1].len());
+        self.last_op = LastOp::Other;
+    }
+
     /// Called at the start of every content mutation. If the buffer
     /// was showing a recalled history entry, the user is now editing
     /// that text — exit history mode so a subsequent Down doesn't
@@ -628,6 +662,15 @@ impl TextBuffer {
 
     /// Process one KeyEvent. Returns what the outer loop should do.
     pub fn handle_key(&mut self, k: KeyEvent) -> Action {
+        self.handle_key_inner(k, true)
+    }
+
+    /// The chat dock records history at its own submission boundary.
+    pub(crate) fn handle_key_without_submit_history(&mut self, k: KeyEvent) -> Action {
+        self.handle_key_inner(k, false)
+    }
+
+    fn handle_key_inner(&mut self, k: KeyEvent, record_submit: bool) -> Action {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         let alt = k.modifiers.contains(KeyModifiers::ALT);
         let shift = k.modifiers.contains(KeyModifiers::SHIFT);
@@ -725,7 +768,9 @@ impl TextBuffer {
                     return Action::Nothing;
                 }
                 let text = self.as_string();
-                self.push_history(&text);
+                if record_submit {
+                    self.push_history(&text);
+                }
                 self.clear();
                 return Action::Submit(text);
             }
@@ -1328,5 +1373,41 @@ mod tests {
         }
         b.insert_str("/tmp/head ");
         assert_eq!(b.as_string(), "/tmp/head tail");
+    }
+
+    /// ↑ on the first line pulls waiting steering messages out of the
+    /// pending ledger and puts them, in order, in front of whatever
+    /// was already in the editor — the draft stays, the cursor lands
+    /// at the end of the retrieved text (that is what gets edited),
+    /// and history mode is left behind because the buffer is being
+    /// edited now, not recalled.
+    #[test]
+    fn prepend_text_puts_retrieved_lines_before_the_draft() {
+        let mut b = TextBuffer::new();
+        type_str(&mut b, "draft");
+        b.prepend_text("first\nsecond");
+        assert_eq!(b.as_string(), "first\nsecond\ndraft", "original order, draft untouched behind");
+        assert_eq!(
+            b.cursor(),
+            (1, "second".len()),
+            "cursor at the end of the retrieved text, on the line above the draft"
+        );
+
+        // Into an empty editor: exactly the retrieved text, no
+        // trailing empty line to submit by accident.
+        let mut fresh = TextBuffer::new();
+        fresh.prepend_text("only one");
+        assert_eq!(fresh.as_string(), "only one");
+        assert_eq!(fresh.cursor(), (0, "only one".len()));
+
+        // Prepending while a recalled history entry is showing exits
+        // history mode — Down must not clobber the retrieved text.
+        let mut browsing = TextBuffer::new();
+        browsing.push_history("older prompt");
+        browsing.handle_key(press(KeyCode::Up));
+        assert!(browsing.history_position().is_some(), "precondition: browsing history");
+        browsing.prepend_text("taken back");
+        assert_eq!(browsing.history_position(), None, "editing exits history mode");
+        assert_eq!(browsing.as_string(), "taken back\nolder prompt");
     }
 }

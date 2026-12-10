@@ -42,6 +42,7 @@ pub mod plugin_grants;
 /// ever calls `send`, both drains are always empty, and the loop is
 /// byte-identical.
 pub mod plugin_send;
+pub mod steer_ledger;
 pub mod watchdog;
 pub mod background;
 pub mod goal;
