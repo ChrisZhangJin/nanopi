@@ -6,7 +6,7 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
-use crate::agent::brief::{brief_write_lock, front_matter_get, set_front_matter_field};
+use crate::agent::brief::{front_matter_get, update_front_matter_with};
 use crate::tool::file_state::atomic_write;
 
 /// States that no longer count as "live" (D-05). `waiting_permission` is
@@ -43,19 +43,19 @@ pub fn run_started(run_id: &str) -> Option<chrono::NaiveDateTime> {
 /// update). After the rewrite, the parent run dir's `index.md` is
 /// regenerated.
 pub fn set_agent_state(agent_dir: &Path, state: &str) -> io::Result<()> {
-    let brief_path = agent_dir.join("brief.md");
-    {
-        let _guard = brief_write_lock()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let content = match std::fs::read_to_string(&brief_path) {
-            Ok(c) => c,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(e),
-        };
-        if let Some(updated) = set_front_matter_field(&content, "state", state) {
-            atomic_write(&brief_path, updated.as_bytes())?;
-        }
+    // Only an existing `state:` key is rewritten (never inserted), via the
+    // shared locked read-modify-write + private atomic replace.
+    let updated = update_front_matter_with(agent_dir, |content| {
+        Ok(if front_matter_get(content, "state").is_some() {
+            vec![("state".to_string(), state.to_string())]
+        } else {
+            Vec::new()
+        })
+    });
+    match updated {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
     }
     if let Some(run_dir) = agent_dir.parent() {
         regenerate_index(run_dir)?;

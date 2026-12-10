@@ -107,8 +107,26 @@ pub fn append(dir: &Path, event: &Event) -> io::Result<()> {
     let lines = read_lines(&path)?;
     if lines.len() > MAX_LINES {
         let body = lines[lines.len() - KEEP_LINES..].join("\n") + "\n";
+        // Under the advisory lock, so the fixed temp name is not shared;
+        // created 0600 so the trimmed log is never world-readable.
         let tmp = dir.join(format!("{FILE}.tmp"));
-        fs::write(&tmp, body)?;
+        let mut opts = OpenOptions::new();
+        opts.create(true).write(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp)?;
+        #[cfg(unix)]
+        {
+            // A stale temp from an older build may predate the mode above.
+            use std::os::unix::fs::PermissionsExt;
+            f.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        f.write_all(body.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
         fs::rename(&tmp, &path)?;
     }
     Ok(())
@@ -208,6 +226,22 @@ mod tests {
         let lines = read_lines(&d.path().join(FILE)).unwrap();
         assert!(lines.len() <= MAX_LINES, "{}", lines.len());
         assert_eq!(tail(d.path(), 1)[0].at, MAX_LINES as u64 + 4);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trimmed_event_file_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        // A stale, world-readable temp must not leak its mode into the log.
+        fs::write(d.path().join(format!("{FILE}.tmp")), "").unwrap();
+        fs::set_permissions(d.path().join(format!("{FILE}.tmp")), fs::Permissions::from_mode(0o644)).unwrap();
+        for i in 0..(MAX_LINES as u64 + 1) {
+            append(d.path(), &ev(i, Kind::ProviderFailure, 1)).unwrap();
+        }
+        let mode = fs::metadata(d.path().join(FILE)).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert!(!d.path().join(format!("{FILE}.tmp")).exists());
     }
 
     #[test]

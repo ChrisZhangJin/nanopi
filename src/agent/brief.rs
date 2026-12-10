@@ -305,18 +305,15 @@ pub fn pinned_context(brief_path: &Path) -> Option<String> {
 /// Write `plan.json` (0600). Best-effort on the caller's error handling:
 /// returns the io result so dispatch can log a debug note.
 pub fn write_plan(dir: &Path, plan: &DispatchPlan) -> std::io::Result<()> {
-    let body = serde_json::to_vec(plan).map_err(std::io::Error::other)?;
-    write_private_file(&dir.join(PLAN_FILE), &body)
+    let body = serde_json::to_string(plan).map_err(std::io::Error::other)?;
+    write_private_atomic(&dir.join(PLAN_FILE), &body)
 }
 
-fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    std::fs::write(path, bytes)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    }
-    Ok(())
+/// Private atomic replace: a uniquely named 0600 temp file in the same
+/// directory, fsync'd, then renamed over `path`. Readers see either the old
+/// or the new content, never a torn or briefly world-readable file.
+pub(crate) fn write_private_atomic(path: &Path, text: &str) -> std::io::Result<()> {
+    crate::migration::publish(path, text, true)
 }
 
 /// Neutralise lines that would be mistaken for structure on re-parse.
@@ -664,6 +661,60 @@ pub fn append_amendment(path: &Path, n: u32, text: &str) -> io::Result<()> {
     let _guard = brief_write_lock()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    append_amendment_locked(path, n, text)
+}
+
+/// Append the next amendment, numbering it from the file's current content.
+/// Reading, numbering and appending all happen under [`brief_write_lock`],
+/// so two concurrent appenders never pick the same number. Returns the
+/// number used.
+pub fn append_next_amendment(path: &Path, text: &str) -> io::Result<u32> {
+    let _guard = brief_write_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let n = match std::fs::read_to_string(path) {
+        Ok(content) => next_amendment_number(&content),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => 1,
+        Err(e) => return Err(e),
+    };
+    append_amendment_locked(path, n, text)?;
+    Ok(n)
+}
+
+/// Rewrite front-matter fields of `dir/brief.md` under
+/// [`brief_write_lock`]: read, upsert each field, then a private atomic
+/// write. A missing brief is `NotFound`; a brief without front matter is
+/// `InvalidData`.
+pub fn update_front_matter(dir: &Path, fields: &[(&str, &str)]) -> io::Result<()> {
+    update_front_matter_with(dir, |_| {
+        Ok(fields.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect())
+    })
+}
+
+/// [`update_front_matter`] whose fields are decided from the current brief
+/// content while the lock is held. An empty list leaves the file untouched.
+pub fn update_front_matter_with<F>(dir: &Path, fields: F) -> io::Result<()>
+where
+    F: FnOnce(&str) -> io::Result<Vec<(String, String)>>,
+{
+    let _guard = brief_write_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let path = dir.join("brief.md");
+    let content = std::fs::read_to_string(&path)?;
+    let fields = fields(&content)?;
+    if fields.is_empty() {
+        return Ok(());
+    }
+    let mut text = content;
+    for (key, value) in &fields {
+        text = upsert_front_matter_field(&text, key, value)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid brief front-matter"))?;
+    }
+    write_private_atomic(&path, &text)
+}
+
+fn append_amendment_locked(path: &Path, n: u32, text: &str) -> io::Result<()> {
     let mut opts = std::fs::OpenOptions::new();
     opts.create(true).append(true);
     #[cfg(unix)]
@@ -900,6 +951,97 @@ mod tests {
             vec![(1, "ok".to_string())]
         );
         assert_eq!(parse_amendments_with(&b, true).len(), 2);
+    }
+
+    fn front_matter_brief(dir: &Path) {
+        let meta = BriefMeta {
+            route: Default::default(),
+            id: "a1".into(),
+            state: "queued".into(),
+            started: "2026-10-04T10:00:00+08:00".into(),
+            parent: "run".into(),
+            label: None,
+            worktree: None,
+            branch: None,
+            name: None,
+        };
+        std::fs::write(dir.join("brief.md"), render_brief_with_meta(&spec("t"), &meta)).unwrap();
+    }
+
+    #[test]
+    fn update_front_matter_concurrent_fields_all_survive_and_file_is_private() {
+        let dir = tempfile::tempdir().unwrap();
+        front_matter_brief(dir.path());
+        std::thread::scope(|s| {
+            for i in 0..16 {
+                let d = dir.path();
+                s.spawn(move || {
+                    let key = format!("k{i}");
+                    let value = format!("v{i}");
+                    update_front_matter(d, &[(key.as_str(), value.as_str())]).unwrap();
+                });
+            }
+        });
+        let c = std::fs::read_to_string(dir.path().join("brief.md")).unwrap();
+        for i in 0..16 {
+            assert_eq!(front_matter_get(&c, &format!("k{i}")), Some(format!("v{i}")), "{c}");
+        }
+        assert_eq!(front_matter_get(&c, "state").as_deref(), Some("queued"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dir.path().join("brief.md")).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".tmp")).collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
+
+    #[test]
+    fn update_front_matter_errors_without_brief_or_front_matter() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = update_front_matter(dir.path(), &[("k", "v")]).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::NotFound);
+        std::fs::write(dir.path().join("brief.md"), "# Brief\n").unwrap();
+        let e = update_front_matter(dir.path(), &[("k", "v")]).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(std::fs::read_to_string(dir.path().join("brief.md")).unwrap(), "# Brief\n");
+    }
+
+    #[test]
+    fn append_next_amendment_concurrent_numbers_are_unique() {
+        let dir = tempfile::tempdir().unwrap();
+        front_matter_brief(dir.path());
+        let p = dir.path().join("brief.md");
+        std::thread::scope(|s| {
+            for i in 0..8 {
+                let p = &p;
+                s.spawn(move || {
+                    append_next_amendment(p, &format!("msg {i}")).unwrap();
+                    update_front_matter(p.parent().unwrap(), &[("touched", &i.to_string())]).unwrap();
+                });
+            }
+        });
+        let c = std::fs::read_to_string(&p).unwrap();
+        let mut ns: Vec<u32> = parse_amendments(&c).iter().map(|(n, _)| *n).collect();
+        ns.sort_unstable();
+        assert_eq!(ns, (1..=8).collect::<Vec<_>>(), "{c}");
+        assert!(front_matter_get(&c, "touched").is_some());
+    }
+
+    #[test]
+    fn write_plan_is_private() {
+        let dir = tempfile::tempdir().unwrap();
+        let plan = DispatchPlan::default();
+        write_plan(dir.path(), &plan).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dir.path().join(PLAN_FILE)).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
     }
 
     #[test]
