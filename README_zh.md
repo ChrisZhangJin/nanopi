@@ -335,13 +335,12 @@ TUI 里对应的命令：`/account`、`/model`（只改本次会话编排者的�
 ### Profile 与跨账号模型池
 
 使用 `/profile create <名字>` 或 `/profile edit [名字]` 选择固定的编排者模型、可多选的
-worker 模型池、可选的 Auto 决策服务和工作偏好。TUI 中会打开编辑面板：首页列出各项及当前值，
+worker 模型池和工作偏好。TUI 中会打开编辑面板：首页列出各项及当前值，
 Enter 进入某项，"Review changes" 显示旧值 → 新值和警告，再选 `Back`/`Cancel`/`Save`。
 模型列表来自发现缓存或内置模型表，按账号分组并显示层级、延迟或目录速度、上下文和能力标签；
 直接输入即可过滤，Tab 显示带日期的快照（输入完整 ID 也能找到）。Workers 和禁用模型是复选列表：
 Space 勾选，Ctrl+A 全选、Ctrl+R 清除当前过滤结果；Workers 为空时继承 profile 保存的编排者模型。
-决策服务是一个小表单（URL、模型、密钥环境变量名、超时），输入时即校验；只填环境变量名，不输入密钥，
-`Remove service` 删除该服务。有未保存修改时 Esc 会先确认。`/model refresh` 更新发现缓存，
+有未保存修改时 Esc 会先确认。`/model refresh` 更新发现缓存，
 `/model` 只切换当前会话的对话模型，不改 profile 或其继承路由。
 
 `/profile use [名字]` 选择 profile；`/orchestrator on` 和 `off` 启停编排模式，
@@ -354,7 +353,7 @@ Space 勾选，Ctrl+A 全选、Ctrl+R 清除当前过滤结果；Workers 为空�
 |---|---|
 | High Quality | 内置名单中的 Frontier 模型优先，其他模型按完整 ID 排序。 |
 | Fast | 成功响应的平均完成耗时最短者优先；未测模型排在已测模型后，冷启动和平局按完整 ID 排序。 |
-| Auto | 在通过全部检查（模型池、项目限制、能力、禁用规则、健康状态、账号熔断、预算）的 worker 中均匀随机选择。配置了 `[orchestrator.decision]` 且合格 worker 多于一个时，改为发起一次 SystemOne 选择请求（见下文）。选中模型的端点无法解析时，在其余合格 worker 中随机选择。 |
+| Auto | 在通过全部检查（模型池、项目限制、能力、禁用规则、健康状态、账号熔断、预算）的 worker 中均匀随机选择。不发起任何模型调用或外部服务请求，也不记录历史。首选 worker 的端点无法解析时，在其余合格 worker 中随机选择。 |
 
 ```toml
 [orchestrator]
@@ -363,24 +362,11 @@ preference = "auto"                 # high_quality | fast | auto
 
 [workers]
 pool = ["anthropic/claude-sonnet-4-5", "gateway/org/coder"]
-
-[orchestrator.decision]             # 可选：Jev 兼容的 SystemOne 决策服务
-base_url = "https://api.typesafe.ai" # 请求发往 <base_url>/v1/systemone
-key_env = "TYPESAFE_API_KEY"         # 可选，作为 Bearer 令牌发送
-timeout_ms = 3000                    # 可选，50-30000，默认 3000（3 秒）；本地 Laya 可不配 key_env；base_url 不得含凭据、查询串或片段
-# model = "jev-1.13.0"               # 可选，默认不发送；自托管 SystemOne 只接受自己的 reader id，其他值会被拒绝；旧配置中的 model 仍可加载
 ```
 
-`/profile edit` 中可输入 `URL [KEY_ENV]`，旧格式 `URL MODEL [KEY_ENV]` 仍可用（URL 后只有一个词时，全大写下划线形式视为环境变量名，否则视为模型）。
+`/profile edit` 中可设置工作偏好与 worker 池。
 
 编排者模型不再为 worker 选型：启用 worker 路由时 agent 工具没有 `model` 字段，传入会被拒绝。
-未配置决策服务时 Auto 不发起任何模型调用。决策请求只包含一个 `choice` 问题，选项为合格 worker 及其名单元数据；
-`state` 仅含截短到 1000 字符的任务摘要、描述和角色，不含凭据或账号 URL。读取 `answers.worker_model.choice`；
-Jev 的 `confidence` 与 Laya 的 `prediction_set` 会被容忍但不作为阈值；Laya 的 `abstain: true` 或 `route: "review"` 视为放弃。
-超时、请求失败、非 2xx、无法解析、选了不合格模型、`key_env` 未设置或合格 worker 超过 255 个时，均回退为随机选择，
-只记录固定标签（不记录响应内容、密钥或 URL）。override/agent 文件固定项和只有一个合格 worker 时跳过请求。
-决策服务不属于 worker 池，不计入 worker 预算、健康或延迟统计；该段只能写在 profile 中，未知键（包括内联 `api_key`）会报错。
-决策请求是唯一的联网步骤；结果只记录在本地 `ratings.db` 中，之后可用 `tools/systemone-sync` 导出（见 `docs/systemone.md`）。
 
 `/profile edit` 还可设置仅属于该 profile 的 `disabled_models` 禁用规则：`账号/模型`（模型 ID 可含 `/`）或 `账号/*`（勾选对应行，或输入规则后勾选）；取消全部勾选即清空，当前发现列表中缺失的规则仍会保留。该规则先于 worker 固定项、override、Auto 选择和 fallback 检查。固定编排者被禁用/暂不可用时会明确拒绝，不会静默换模型；工作偏好只在其余合格 worker 中降级。
 
@@ -488,20 +474,6 @@ TUI 里主 agent 是一个**编排者**。除了四个派发工具（`agent`、`
 
 它没有 `write`/`edit` 工具，也被要求不用 `bash` 改文件：所有文件改动都由它写
 brief、派出、盯着跑、最后汇总 report 的专属 agent 完成。
-
-**任务评分。** 编排者核实完一个已结束的 agent（读 report、看改动、跑快速检查）
-后，用 `review_agent` 工具给它评分：按 brief 逐条核对的清单（每条要求标为
-`met`、`partial`、`unmet` 或 `unverified`，并附证据）、结论（`solved`、
-`solved_with_regressions`、`not_solved`、`unsure`）和理由。运行不到两分钟的
-agent 不用评。这是编排者对 worker 解决问题能力的评价，不代表你的看法，也不会
-弹窗让你打分。评分存在 `~/.nanopi/feedback/ratings.db`，并在 agent 的归档目录
-写一份 `rating.json`。`/feedback recent [n]` 列出最近的评分，带完成任务的模型、评分者和清单
-达成数。评分评价的是模型而不是 agent id（id 会跨运行复用），
-`/feedback models [n|--since YYYY-MM-DD]` 按模型汇总（解决率、清单达成率、平均耗时和 token、难度分布）。实际用过之后如果发现结果不同，用 `/feedback revise <id|agent-id>
-<结论> [理由]` 修正，旧结论保留在历史里。
-`/feedback off`（或在 `~/.nanopi/settings.toml` 写 `[feedback] enabled = false`；环境变量
-`NANOPI_FEEDBACK` 优先：`1`/`on`/`true`/`yes` 或 `0`/`off`/`false`/`no`，不区分大小写）立即关闭数据收集：撤下 `review_agent`、暂停记录决策历史，已有数据照常可查；
-`/feedback on` 恢复，`/feedback` 查看当前状态。
 
 agent 都在后台跑，所以编排者派完活就把这一轮还给你，而不是干等。三种派发
 模式都一样：`background` 对 single、`parallel`、`chain` 都有效，TUI 里默认为 true。

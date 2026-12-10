@@ -834,32 +834,19 @@ fn bundles_without_secrets_say_keys_cannot_be_recovered() {
     assert!(overview.contains("cannot be recovered") && overview.contains("NOT included"), "{overview}");
 }
 
-/// A home with a v3 ratings DB (decision tables populated) still exports and
-/// imports; the feedback store is local-only and is not part of the bundle.
+/// A home carrying a leftover local-only database (the retired
+/// `feedback/ratings.db`) still exports and imports; that directory is not
+/// part of the bundle.
 #[test]
-fn export_import_unaffected_by_v3_ratings_db() {
+fn export_import_unaffected_by_retired_local_db() {
     let src = source_home();
     let db = src.path().join("feedback").join("ratings.db");
     fs::create_dir_all(db.parent().unwrap()).unwrap();
-    {
-        let s = crate::feedback::Store::open(&db).unwrap();
-        s.record_decision(&crate::feedback::DecisionRow {
-            decision_id: "dec-bk".into(),
-            agent_id: Some("a1".into()),
-            archive_dir: Some("/runs/a1".into()),
-            ..Default::default()
-        }).unwrap();
-        s.record_attempt(&crate::feedback::AttemptRow {
-            decision_id: "dec-bk".into(), attempt_index: 1, model_used: "acme/model-x".into(), ..Default::default()
-        }).unwrap();
-    }
+    fs::write(&db, b"retired local store").unwrap();
     let (_o, file, _) = export(src.path(), &ExportOptions::default());
     let dst = tempfile::tempdir().unwrap();
     import(dst.path(), &file, ImportOptions::default()).unwrap();
     assert!(dst.path().join("config.toml").is_file());
-    assert!(!dst.path().join("feedback").exists(), "feedback store must not be exported");
-    // Source store is untouched by export.
-    let s = crate::feedback::Store::open(&db).unwrap();
-    let n: i64 = s.conn_for_test().query_row("SELECT COUNT(*) FROM decision_attempts", [], |r| r.get(0)).unwrap();
-    assert_eq!(n, 1);
+    assert!(!dst.path().join("feedback").exists(), "local-only store must not be exported");
+    assert!(db.is_file(), "source store is untouched by export");
 }

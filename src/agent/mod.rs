@@ -9,6 +9,7 @@ pub mod compact;
 pub mod compact_progress;
 pub mod context;
 pub mod context_files;
+pub mod difficulty;
 pub mod hook;
 pub mod loop_;
 pub mod names;

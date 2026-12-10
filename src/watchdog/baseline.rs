@@ -1,8 +1,8 @@
 //! The watchdog's per-process argument fingerprints and the local tool
 //! duration baseline (design §3.2).
 //!
-//! The baseline lives in the `tool_durations` table of the feedback store
-//! (`~/.nanopi/feedback/ratings.db`, schema v5): one row per
+//! The baseline lives in the `tool_durations` table of the stats store
+//! (`~/.nanopi/stats.db`): one row per
 //! `(repo, tool, class)` with call count, total, an exponential moving
 //! average, the longest and the last duration. `repo` is the repo root's
 //! directory name and `class` the command class (`cargo build`) or the tool
@@ -146,7 +146,7 @@ pub fn repo_name(cwd: &std::path::Path) -> String {
 
 /// A successful call to record, and the in-memory key that recognises it
 /// on a later poll (the upstream call id, or `job:<id>` for a job lane).
-pub type Sample = (crate::feedback::ToolSample, String);
+pub type Sample = (crate::stats::tool_durations::ToolSample, String);
 
 /// Incremental transcript reader. Retain unfinished calls and job classes
 /// so that a result can arrive on another poll, even after a large transcript.
@@ -205,7 +205,7 @@ impl TranscriptDurations {
                     }
                     let Some(ms) = start.zip(stamp(&v)).and_then(|(t0, t1)| t1.checked_sub(t0))
                         .and_then(|ms| u64::try_from(ms).ok()) else { continue };
-                    out.push((crate::feedback::ToolSample { repo: repo.into(), tool, class, ms }, format!("call:{id}")));
+                    out.push((crate::stats::tool_durations::ToolSample { repo: repo.into(), tool, class, ms }, format!("call:{id}")));
                 }
                 _ => {}
             }
@@ -222,7 +222,7 @@ impl TranscriptDurations {
                 let hex = l.job?.to_hex();
                 let ms = l.mono.checked_sub(l.from_mono?)?;
                 let class = self.job_classes.get(&hex)?.clone();
-                Some((crate::feedback::ToolSample { repo: repo.into(), tool: "bash".into(), class, ms }, format!("job:{hex}")))
+                Some((crate::stats::tool_durations::ToolSample { repo: repo.into(), tool: "bash".into(), class, ms }, format!("job:{hex}")))
             })
             .collect()
     }
@@ -236,7 +236,7 @@ pub struct RecordedCalls(std::collections::HashSet<String>);
 
 impl RecordedCalls {
     /// The samples not seen before, marking them seen.
-    pub fn fresh(&mut self, samples: Vec<Sample>) -> Vec<crate::feedback::ToolSample> {
+    pub fn fresh(&mut self, samples: Vec<Sample>) -> Vec<crate::stats::tool_durations::ToolSample> {
         samples.into_iter().filter(|(_, key)| self.0.insert(key.clone())).map(|(s, _)| s).collect()
     }
 }
@@ -252,7 +252,7 @@ fn store_allowed() -> bool {
 /// thread keeps its connection (reopened only when the store path changes
 /// or a write failed). Best-effort: errors never reach a worker. Test
 /// builds write inline.
-pub fn submit_samples(samples: Vec<crate::feedback::ToolSample>) {
+pub fn submit_samples(samples: Vec<crate::stats::tool_durations::ToolSample>) {
     if samples.is_empty() || !store_allowed() {
         return;
     }
@@ -260,10 +260,10 @@ pub fn submit_samples(samples: Vec<crate::feedback::ToolSample>) {
         write_batch(&mut None, samples);
         return;
     }
-    type Tx = std::sync::mpsc::Sender<Vec<crate::feedback::ToolSample>>;
+    type Tx = std::sync::mpsc::Sender<Vec<crate::stats::tool_durations::ToolSample>>;
     static WRITER: std::sync::OnceLock<Option<std::sync::Mutex<Tx>>> = std::sync::OnceLock::new();
     let writer = WRITER.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::channel::<Vec<crate::feedback::ToolSample>>();
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<crate::stats::tool_durations::ToolSample>>();
         std::thread::Builder::new()
             .name("tool-durations".into())
             .spawn(move || {
@@ -290,10 +290,11 @@ pub fn submit_samples(samples: Vec<crate::feedback::ToolSample>) {
 }
 
 /// One batched write, reusing `conn` when it is for the current store path.
-fn write_batch(conn: &mut Option<(std::path::PathBuf, crate::feedback::Store)>, samples: Vec<crate::feedback::ToolSample>) {
-    let Some(path) = crate::feedback::db_path() else { return };
+fn write_batch(conn: &mut Option<(std::path::PathBuf, crate::stats::tool_durations::Store)>, samples: Vec<crate::stats::tool_durations::ToolSample>) {
+    let Some(path) = crate::stats::db_path() else { return };
     if conn.as_ref().is_none_or(|(p, _)| *p != path) {
-        *conn = crate::feedback::Store::open_with_timeout(&path, std::time::Duration::from_secs(2)).ok().map(|s| (path, s));
+        *conn =
+            crate::stats::tool_durations::Store::open_with_timeout(&path, std::time::Duration::from_secs(2)).ok().map(|s| (path, s));
     }
     let Some((_, store)) = conn.as_mut() else { return };
     let now = crate::provider::health::now().min(i64::MAX as u64) as i64;
@@ -365,11 +366,11 @@ pub fn lookup_expect(repo: &str, tool: &str, class: &str) -> Option<ToolExpect> 
     if !store_allowed() {
         return None;
     }
-    let path = crate::feedback::db_path()?;
+    let path = crate::stats::db_path()?;
     if !path.exists() {
         return Some(ToolExpect { class: class.into(), calls: 0, avg_ms: 0 });
     }
-    let store = crate::feedback::Store::open_with_timeout(&path, crate::feedback::EVENT_BUSY_TIMEOUT).ok()?;
+    let store = crate::stats::tool_durations::Store::open_with_timeout(&path, std::time::Duration::from_millis(250)).ok()?;
     let row = store.tool_duration(repo, tool, class).ok()?;
     Some(ToolExpect {
         class: class.into(),
@@ -477,8 +478,8 @@ mod baseline_store_tests {
         ]
     }
 
-    fn row(repo: &str, tool: &str, class: &str) -> Option<crate::feedback::ToolDurationRow> {
-        crate::feedback::Store::open_default().unwrap().tool_duration(repo, tool, class).unwrap()
+    fn row(repo: &str, tool: &str, class: &str) -> Option<crate::stats::tool_durations::ToolDurationRow> {
+        crate::stats::tool_durations::Store::open_default().unwrap().tool_duration(repo, tool, class).unwrap()
     }
 
     #[test]
@@ -539,7 +540,7 @@ mod baseline_store_tests {
 
         let expected = lookup_expect("nanopi", &tool, &class).unwrap();
         assert_eq!((expected.calls, expected.avg_ms), (1, 3_000));
-        let store = crate::feedback::Store::open_default().unwrap();
+        let store = crate::stats::tool_durations::Store::open_default().unwrap();
         let rows = store.tool_durations(Some("nanopi"), None, 10).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!((rows[0].tool.as_str(), rows[0].class.as_str()), ("bash", "grep"));
@@ -670,7 +671,7 @@ mod baseline_store_tests {
         assert_eq!((key.0.as_str(), key.1.as_str()), ("bash", "cargo build"));
         // Lookups: no row yet is `calls: 0`; after a record it is known.
         assert_eq!(lookup_expect("nanopi", "bash", "cargo build").unwrap().calls, 0);
-        submit_samples(vec![crate::feedback::ToolSample { repo: "nanopi".into(), tool: "bash".into(), class: "cargo build".into(), ms: 45_000 }]);
+        submit_samples(vec![crate::stats::tool_durations::ToolSample { repo: "nanopi".into(), tool: "bash".into(), class: "cargo build".into(), ms: 45_000 }]);
         let x = lookup_expect("nanopi", "bash", "cargo build").unwrap();
         assert!(x.known());
         assert_eq!((x.calls, x.avg_ms), (1, 45_000));

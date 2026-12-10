@@ -5,9 +5,9 @@ use std::{collections::BTreeMap, path::Path};
 
 use crate::{
     account::{AccountStore, ModelRef, ResolvedEndpoint},
-    config::{Config, DecisionService, WorkPreference, WorkersSection},
+    config::{Config, WorkPreference, WorkersSection},
     discovery,
-    feedback::Difficulty,
+    agent::difficulty::Difficulty,
     models::{Tags, Tier},
 };
 
@@ -67,9 +67,6 @@ pub struct WorkerRouting {
     /// The current endpoint's model when there is no explicit worker default.
     /// Projects can narrow the pool of alternatives, not disable inheritance.
     implicit_default: Option<(String, String)>,
-    /// `[orchestrator.decision]`: the SystemOne service Auto may consult.
-    /// Only answers a routing question; never part of `models`.
-    pub decision: Option<DecisionService>,
     /// Uniform index in `0..n` (`n > 0`). A test hook; random otherwise.
     pub(crate) pick: fn(usize) -> usize,
 }
@@ -93,9 +90,6 @@ pub struct RouteRecord {
     pub model: Option<String>,
     pub source: Option<String>,
     pub reason: Option<String>,
-    /// SystemOne `x_systemone.decision_id` for Auto routes it decided; kept
-    /// across failover attempts so outcomes can be attributed later.
-    pub decision_id: Option<String>,
 }
 
 impl RouteRecord {
@@ -220,7 +214,6 @@ impl WorkerRouting {
             models: models.into_values().collect(),
             default_id,
             implicit_default,
-            decision: cfg.decision_service().cloned(),
             pick: random_index,
         })
     }
@@ -335,13 +328,12 @@ impl WorkerRouting {
                 model: Some(m.model.clone()),
                 source: Some(source.into()),
                 reason: None,
-                decision_id: None,
             },
         ))
     }
 
     /// Whether a configured override or the agent file decides the model,
-    /// so the profile preference (and any decision service) gets no say.
+    /// so the profile preference gets no say.
     pub(crate) fn pinned(&self, name: &str, role: Option<&str>, file: Option<&str>) -> bool {
         file.is_some()
             || self.policy.overrides.as_ref().is_some_and(|m| {
@@ -368,6 +360,7 @@ impl WorkerRouting {
     /// Profile preference order within the effective roster. Fast uses a
     /// single snapshot per dispatch; measured models beat unknowns, with
     /// exact qualified IDs breaking ties (and defining cold-start order).
+    #[cfg(test)]
     pub(crate) fn ranked(&self, additional: Option<&WorkersSection>) -> Vec<&WorkerModel> {
         self.rank_with_latency(additional, Difficulty::Easy).0
     }
@@ -475,13 +468,6 @@ impl WorkerRouting {
         }
         self.policy.allows_model(&m.account, &m.model, &self.default_account)
             && additional.is_none_or(|w| w.allows_model(&m.account, &m.model, &self.default_account))
-    }
-}
-
-#[cfg(test)]
-impl WorkerRouting {
-    pub(crate) fn policy_overrides_for_test(&mut self, name: &str, model: &str) {
-        self.policy.overrides.get_or_insert_with(Default::default).insert(name.into(), model.parse().unwrap());
     }
 }
 
@@ -617,14 +603,12 @@ verifier = 'beta/claude-sonnet-4-5'
     }
 
     #[test]
-    fn auto_without_pin_picks_uniformly_among_allowed_and_never_the_decision_service() {
+    fn auto_without_pin_picks_uniformly_among_allowed() {
         let (home, store, mut cfg, ep) = fixture();
-        let o = cfg.orchestrator.as_mut().unwrap();
-        o.preference = Some(WorkPreference::Auto);
-        o.decision = Some(DecisionService { base_url: "http://127.0.0.1:9".into(), model: Some("beta/org/custom".into()), key_env: None, timeout_ms: None });
+        cfg.orchestrator.as_mut().unwrap().preference = Some(WorkPreference::Auto);
         let r = WorkerRouting::new(home.path(), store, &cfg, &ep).unwrap();
-        // The decision service is configuration only: it never becomes a worker.
-        assert!(r.decision.is_some() && !r.ids().contains(&"http://127.0.0.1:9"));
+        // Only the roster is a worker: no external service can be picked.
+        assert_eq!(r.ids(), ["alpha/gpt-5.4", "beta/claude-sonnet-4-5", "beta/org/custom"]);
         let mut seen = std::collections::BTreeMap::<String, usize>::new();
         for _ in 0..600 {
             let (_, route) = r.resolve(&ep, Difficulty::Easy, "agent", None, None, None, key).unwrap();

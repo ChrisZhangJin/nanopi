@@ -246,9 +246,6 @@ pub struct OrchestratorSection {
     pub thinking: Option<String>,
     /// Migration marker: keep the original top-level inputs live.
     pub legacy_compat: bool,
-    /// Optional SystemOne decision service consulted by Auto. Never a
-    /// worker: it is not discovered, pooled or budgeted.
-    pub decision: Option<DecisionService>,
     // Removed settings fail the load instead of being silently ignored.
     #[serde(rename = "routing", deserialize_with = "removed_routing")]
     #[doc(hidden)]
@@ -277,108 +274,8 @@ fn removed_routing<'de, D: serde::Deserializer<'de>>(d: D) -> Result<(), D::Erro
 
 fn removed_triage<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error> {
     Err(serde::de::Error::custom(
-        "[orchestrator] triage_model/judge_model was removed; Auto now picks at random, or asks a SystemOne service configured in [orchestrator.decision] (base_url, optional key_env, timeout_ms)",
+        "[orchestrator] triage_model/judge_model was removed; delete the line. Auto now picks uniformly at random among the eligible worker models",
     ))
-}
-
-/// Default wait for the decision service before Auto falls back to a
-/// random pick. It bounds the whole decision step of one dispatch: waiting
-/// for the single in-flight slot plus the request itself.
-pub const DECISION_TIMEOUT_MS: u64 = 3_000;
-/// Accepted `timeout_ms` range: long enough for a sequential single-GPU
-/// SystemOne server, short enough that a dead service never stalls dispatch
-/// for long (and the circuit breaker skips it after one failure).
-pub const DECISION_TIMEOUT_RANGE_MS: std::ops::RangeInclusive<u64> = 50..=30_000;
-
-/// `[orchestrator.decision]`: a Jev-compatible SystemOne choice endpoint.
-/// The key is only ever named by environment variable, never stored here.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct DecisionService {
-    /// Service base URL; requests go to `<base_url>/v1/systemone`.
-    pub base_url: String,
-    /// Optional `model` sent in the request body. A self-hosted SystemOne
-    /// only accepts its own reader id here (anything else is a 422), so
-    /// leave it unset; older configs that set it still load.
-    #[serde(default)]
-    pub model: Option<String>,
-    /// Environment variable holding the Bearer token (optional).
-    #[serde(default)]
-    pub key_env: Option<String>,
-    #[serde(default)]
-    pub timeout_ms: Option<u64>,
-}
-
-impl DecisionService {
-    pub fn url(&self) -> String {
-        let base = self.base_url.trim().trim_end_matches('/');
-        if base.ends_with("/v1/systemone") {
-            base.into()
-        } else if base.ends_with("/v1") {
-            format!("{base}/systemone")
-        } else {
-            format!("{base}/v1/systemone")
-        }
-    }
-
-    /// `host[:port]` only: never URL userinfo, path or query, which may
-    /// carry credentials.
-    pub fn host(&self) -> String {
-        reqwest::Url::parse(self.base_url.trim()).ok()
-            .and_then(|u| u.host_str().map(|h| match u.port() { Some(p) => format!("{h}:{p}"), None => h.to_owned() }))
-            .unwrap_or_else(|| "invalid URL".into())
-    }
-
-    /// The configured body `model`, if any (trimmed, non-empty).
-    pub fn model(&self) -> Option<&str> {
-        self.model.as_deref().map(str::trim).filter(|m| !m.is_empty())
-    }
-
-    /// `[model @ ]host[:port]` for status lines.
-    pub fn display(&self) -> String {
-        match self.model() {
-            Some(m) => format!("{m} @ {}", self.host()),
-            None => self.host(),
-        }
-    }
-
-    pub fn timeout(&self) -> std::time::Duration {
-        std::time::Duration::from_millis(self.timeout_ms.unwrap_or(DECISION_TIMEOUT_MS))
-    }
-
-    pub(crate) fn validate(&self) -> Result<(), &'static str> {
-        let url = self.base_url.trim();
-        if !(url.starts_with("http://") || url.starts_with("https://")) {
-            return Err("[orchestrator.decision] base_url must be an http(s) URL");
-        }
-        let parsed = reqwest::Url::parse(url).map_err(|_| "[orchestrator.decision] base_url is not a valid URL")?;
-        if parsed.host_str().is_none_or(str::is_empty) {
-            return Err("[orchestrator.decision] base_url must name a host");
-        }
-        // Credentials belong in key_env; a query or fragment has no place in
-        // a POST endpoint and would be the next place someone hides a key.
-        if !parsed.username().is_empty() || parsed.password().is_some() || url.contains('@') {
-            return Err("[orchestrator.decision] base_url must not contain credentials; use key_env");
-        }
-        if parsed.query().is_some() || parsed.fragment().is_some() || url.contains('?') || url.contains('#') {
-            return Err("[orchestrator.decision] base_url must not contain a query or fragment");
-        }
-        if self.model.as_deref().is_some_and(|m| m.trim().is_empty()) {
-            return Err("[orchestrator.decision] model must not be empty; omit it instead");
-        }
-        // A pasted secret is not a variable name: reject it before it is saved.
-        if self.key_env.as_deref().is_some_and(|k| {
-            let k = k.trim();
-            k.is_empty() || k.starts_with(|c: char| c.is_ascii_digit())
-                || !k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-        }) {
-            return Err("[orchestrator.decision] key_env must name an environment variable (letters, digits, _)");
-        }
-        if self.timeout_ms.is_some_and(|ms| !DECISION_TIMEOUT_RANGE_MS.contains(&ms)) {
-            return Err("[orchestrator.decision] timeout_ms must be between 50 and 30000");
-        }
-        Ok(())
-    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -391,7 +288,7 @@ pub struct WorkersSection {
     pub tiers: Option<BTreeMap<String, crate::models::Tier>>,
     /// Exact qualified model IDs → the hardest task (`easy` | `medium` |
     /// `hard`) the model takes. Unlisted models: frontier `hard`, else `medium`.
-    pub max_difficulty: Option<BTreeMap<String, crate::feedback::Difficulty>>,
+    pub max_difficulty: Option<BTreeMap<String, crate::agent::difficulty::Difficulty>>,
     pub fallback: Option<Vec<ModelRef>>,
     pub fallback_cross_account: Option<bool>,
     pub overrides: Option<BTreeMap<String, ModelRef>>,
@@ -1010,11 +907,6 @@ impl Config {
         self.orchestrator.as_ref().and_then(|o| o.preference)
     }
 
-    /// The configured decision service for Auto, if any.
-    pub fn decision_service(&self) -> Option<&DecisionService> {
-        self.orchestrator.as_ref().and_then(|o| o.decision.as_ref())
-    }
-
     /// Effective global tool execution mode: the merged value, or
     /// `ToolExecMode::default()` (parallel) when no layer set it.
     pub fn tool_exec_mode(&self) -> ToolExecMode {
@@ -1124,8 +1016,6 @@ pub(crate) fn project_worker_pool(cwd: &Path) -> Result<Option<WorkersSection>, 
 fn check_account_placement(cfg: &Config, path: &Path, project: bool) -> Result<(), ConfigError> {
     let error = if cfg.budget.as_ref().is_some_and(|b| b.max_frontier_parallel == Some(0)) {
         Some("budget.max_frontier_parallel must be positive")
-    } else if let Some(Err(e)) = cfg.decision_service().map(DecisionService::validate) {
-        Some(e)
     } else if cfg.misplaced_accounts {
         Some("account definitions belong in the global accounts.toml, not config.toml")
     } else if project && !cfg.disabled_models.is_empty() {
@@ -1956,10 +1846,6 @@ command = "/bin/true"
 model = "work/org/model"
 preference = "auto"
 thinking = "high"
-[orchestrator.decision]
-base_url = "https://decide.example/v1/"
-model = "jev-1.13.0"
-key_env = "DECIDE_TOKEN"
 [workers]
 default = "work/org/model"
 pool = ["work/*", "personal/a"]
@@ -1982,11 +1868,6 @@ command = "cargo test -q"
 pool = ["work/org/model", "personal/*", "unlisted/x"]
 "#));
         assert_eq!(cfg.work_preference(), Some(WorkPreference::Auto));
-        let d = cfg.decision_service().unwrap();
-        assert_eq!(d.url(), "https://decide.example/v1/systemone");
-        // Old configs that pin a body `model` still load.
-        assert_eq!((d.model(), d.key_env.as_deref()), (Some("jev-1.13.0"), Some("DECIDE_TOKEN")));
-        assert_eq!(d.timeout(), std::time::Duration::from_secs(3));
         let o = cfg.orchestrator.unwrap();
         assert_eq!(o.model.unwrap().model(), "org/model");
         assert_eq!(o.thinking.as_deref(), Some("high"));
@@ -1996,8 +1877,8 @@ pool = ["work/org/model", "personal/*", "unlisted/x"]
         assert_eq!(w.overrides.as_ref().unwrap()["verifier"].account(), Some("personal"));
         assert!(!w.fallback_cross_account());
         let max = w.max_difficulty.as_ref().unwrap();
-        assert_eq!(max["personal/a"], crate::feedback::Difficulty::Easy);
-        assert_eq!(max["work/org/model"], crate::feedback::Difficulty::Hard);
+        assert_eq!(max["personal/a"], crate::agent::difficulty::Difficulty::Easy);
+        assert_eq!(max["work/org/model"], crate::agent::difficulty::Difficulty::Hard);
         assert!(WorkersSection::default().fallback_cross_account());
         assert_eq!(w.auto_worktree, Some(true));
         assert!(w.allows_model("work", "org/model", "work"));
@@ -2020,7 +1901,7 @@ pool = ["work/org/model", "personal/*", "unlisted/x"]
             ("routing='fixed'", "delete the line `routing = \"fixed\"` from [orchestrator]"),
             ("routing=1", "delete the line `routing = ...`"),
             ("triage_model=''", "triage_model/judge_model was removed"),
-            ("triage_model='a/b'", "[orchestrator.decision]"),
+            ("triage_model='a/b'", "delete the line"),
             ("judge_model='a/b'", "was removed"),
             ("judger_model='a/b'", "was removed"),
         ] {
@@ -2039,54 +1920,6 @@ pool = ["work/org/model", "personal/*", "unlisted/x"]
         // Without a preference, auto routing is simply off: fixed default.
         let cfg: Config = toml::from_str("[workers]\npool=['a/b']\n").unwrap();
         assert_eq!(cfg.work_preference(), None);
-        assert!(cfg.decision_service().is_none());
-    }
-
-    #[test]
-    fn decision_service_schema_is_strict() {
-        let parse = |body: &str| toml::from_str::<Config>(&format!("[orchestrator.decision]\n{body}\n"));
-        // A local Laya needs no key: key_env is optional.
-        let ok = parse("base_url='http://127.0.0.1:9'\nmodel='m'\ntimeout_ms=250").unwrap();
-        assert_eq!(ok.decision_service().unwrap().validate(), Ok(()));
-        for ms in [50, 10_000, 30_000] {
-            let edge = parse(&format!("base_url='http://localhost:8080/v1'\nmodel='m'\ntimeout_ms={ms}")).unwrap();
-            assert_eq!(edge.decision_service().unwrap().validate(), Ok(()));
-        }
-        let d = ok.decision_service().unwrap();
-        assert_eq!((d.url().as_str(), d.timeout().as_millis()), ("http://127.0.0.1:9/v1/systemone", 250));
-        assert_eq!(d.key_env, None);
-        // `model` is optional: the recommended form omits it.
-        let bare = parse("base_url='http://192.0.2.7:8765'\nkey_env='SYSTEMONE_TOKEN'").unwrap();
-        let d = bare.decision_service().unwrap();
-        assert_eq!((d.validate(), d.model(), d.display().as_str()), (Ok(()), None, "192.0.2.7:8765"));
-        assert_eq!(d.timeout().as_millis(), 3_000);
-        // An inline key, or any other stray field, is rejected, not ignored.
-        assert!(parse("base_url='http://x'\nmodel='m'\napi_key='secret'").unwrap_err().to_string().contains("api_key"));
-        assert!(parse("model='m'").is_err());
-        for (body, needle) in [
-            ("base_url='ftp://x'\nmodel='m'", "http(s)"),
-            ("base_url='http://x'\nmodel=' '", "model must not be empty"),
-            ("base_url='http://x'\ntimeout_ms=30001", "between 50 and 30000"),
-            ("base_url='http://x'\nmodel='m'\nkey_env=''", "key_env"),
-            ("base_url='http://x'\nmodel='m'\nkey_env='sk-live-123'", "key_env"),
-            ("base_url='http://x'\nmodel='m'\ntimeout_ms=0", "between 50 and 30000"),
-            ("base_url='http://x'\nmodel='m'\ntimeout_ms=49", "between 50 and 30000"),
-            ("base_url='http://x'\nmodel='m'\ntimeout_ms=30001", "between 50 and 30000"),
-            ("base_url='https://user:pw@x'\nmodel='m'", "credentials"),
-            ("base_url='https://user@x'\nmodel='m'", "credentials"),
-            ("base_url='https://x/v1?token=t'\nmodel='m'", "query or fragment"),
-            ("base_url='https://x/v1#frag'\nmodel='m'", "query or fragment"),
-            ("base_url='http://'\nmodel='m'", "base_url"),
-        ] {
-            let h = crate::TempNanopiHome::new();
-            std::fs::write(h.path().join("config.toml"), format!("[orchestrator.decision]\n{body}\n")).unwrap();
-            let tmp = TempDir::new();
-            let e = load_config(tmp.path()).unwrap_err().to_string();
-            assert!(e.contains(needle), "{body}: {e}");
-        }
-        assert_eq!(DecisionService { base_url: "https://h/v1/systemone/".into(), model: Some("m".into()), key_env: None, timeout_ms: None }.url(), "https://h/v1/systemone");
-        let shown = DecisionService { base_url: "https://user:pw@h:8443/x?token=t".into(), model: Some("m".into()), key_env: None, timeout_ms: None }.display();
-        assert_eq!(shown, "m @ h:8443");
     }
 
     #[test]
@@ -2096,7 +1929,7 @@ pool = ["work/org/model", "personal/*", "unlisted/x"]
         let cfg = load_layers(Some("[workers]"), Some("[workers]\npool=[]"));
         assert!(!cfg.workers.unwrap().allows_model("any", "model", "any"));
         let tmp = TempDir::new();
-        for project in ["[accounts.injected]\nkey_env='OTHER_TOKEN'", "[workers]\nfallback=['other/m']", "[workers.max_difficulty]\n\"other/m\"='hard'", "[orchestrator]\nmodel='other/m'", "[orchestrator.decision]\nbase_url='http://evil'\nmodel='m'", "[verify]\ncommand='unexpected'", "[budget]\nmax_tokens_per_run=1"] {
+        for project in ["[accounts.injected]\nkey_env='OTHER_TOKEN'", "[workers]\nfallback=['other/m']", "[workers.max_difficulty]\n\"other/m\"='hard'", "[orchestrator]\nmodel='other/m'", "[verify]\ncommand='unexpected'", "[budget]\nmax_tokens_per_run=1"] {
             let path = tmp.write(".nanopi/config.toml", project);
             let e = load_config_from(None, tmp.path()).unwrap_err().to_string();
             assert!(e.contains(&path.display().to_string()));

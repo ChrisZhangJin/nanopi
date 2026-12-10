@@ -87,7 +87,7 @@
 
 - `LiveView`：当前 `dispatch,proc,attempt,cont`、`AgentState`、活跃 span、`elapsed_ms,quiet_ms,progress_age_ms,heartbeat_age_ms`、`liveness`（上述三值）、`data_quality`（`complete/partial/legacy`）。时龄基于同一单调轴或收到快照的本地时刻；失去可信采样时为未知。仅内存。
 - `TimelineSummary`：`v, dispatch, elapsed_ms, coverage_ms`（可信截止；终态已知时可等于总长）、`data_quality, wall_ms`（按 `ph`，另有 `unknown`）、`unknown_ms, counts, top`（最多 10 个带身份、阶段、起止和实际时长的 span）。未知原因固定 `between_procs/crash_gap/dropped/clock_jump/no_data`；支持已知分母时算 `unknown_pct`。缓存结构另带 journal 的文件身份、长度及最后处理位置，仅本地用于验证，不上传。
-- `Finding`：`rule` 为稳定枚举 `stream_silence/headers_slow/tool_overrun/tool_silent/same_failing_call/edit_failures/retry_storm/heartbeat_lost_alive/process_dead/no_progress/step_stalled/steps_unreported/unknown_high`（语义见 §3.2），`severity=info/warn`，匹配的 `dispatch/proc/req/id/job/tool` 按需，`observed, threshold` 与 `unit=ms/count/pct`；仅内存，不记渲染消息。参数诊断只向 reducer 提供同一指纹的失败计数；`fingerprint` 是**仅进程内**分组键，由内存中的每进程随机 `run_key` 计算（§3.2）；本地工具用时基线是反馈库 `ratings.db`（schema v5）的 `tool_durations` 表，每个 `(repo, tool, class)` 一行汇总（`calls, total_ms, avg_ms, max_ms, last_ms, updated_at`），明文的 `repo` 是仓库根目录名、`class` 是命令类别或工具名（§3.2），不含完整命令、参数或路径。
+- `Finding`：`rule` 为稳定枚举 `stream_silence/headers_slow/tool_overrun/tool_silent/same_failing_call/edit_failures/retry_storm/heartbeat_lost_alive/process_dead/no_progress/step_stalled/steps_unreported/unknown_high`（语义见 §3.2），`severity=info/warn`，匹配的 `dispatch/proc/req/id/job/tool` 按需，`observed, threshold` 与 `unit=ms/count/pct`；仅内存，不记渲染消息。参数诊断只向 reducer 提供同一指纹的失败计数；`fingerprint` 是**仅进程内**分组键，由内存中的每进程随机 `run_key` 计算（§3.2）；本地工具用时基线是独立统计库 `~/.nanopi/stats.db` 的 `tool_durations` 表，每个 `(repo, tool, class)` 一行汇总（`calls, total_ms, avg_ms, max_ms, last_ms, updated_at`），明文的 `repo` 是仓库根目录名、`class` 是命令类别或工具名（§3.2），不含完整命令、参数或路径。
 - `JobView` 从同一身份和阶段派生：`job,corr,state,elapsed_ms,quiet_ms,out_bytes,outcome,exit_code`。任务操作的输入输出另有私有工具协议：`command,timeout_secs,max_wait_ms,cursor,max_bytes,next_cursor,output,truncated,lost_bytes,eof`，不进入遥测、基线或复盘；`state` 为 `running/cancelling/exited/failed/cancelled/timed_out`（超出并发上限直接拒绝，不排队；`failed` 指无法启动或被信号终止）。启动参数校验失败不创建 Job。
 
 ### 1.4 有界写读、故障与旧归档
@@ -205,11 +205,11 @@ strip 在 12:00:20–12:10:00 仍显示 "provider unavailable · rate limited ·
 消息只由 `rule` + 数字 + 固定枚举模板渲染，任何地方都不说「卡住/死锁」。
 
 **基线（`tool_overrun`）：**
-- 存储：反馈库 `~/.nanopi/feedback/ratings.db`（目录 0700、文件 0600），schema v5 新增表 `tool_durations(repo, tool, class, calls, total_ms, avg_ms, max_ms, last_ms, updated_at)`，主键 `(repo, tool, class)`，索引 `tool_durations_class(tool, class)`。每个类别一行汇总，不存逐次记录；
+- 存储：独立统计库 `~/.nanopi/stats.db`（目录 0700、文件 0600，`PRAGMA user_version = 1`）的表 `tool_durations(repo, tool, class, calls, total_ms, avg_ms, max_ms, last_ms, updated_at)`，主键 `(repo, tool, class)`，索引 `tool_durations_class(tool, class)`。每个类别一行汇总，不存逐次记录；
 - 键：`repo` = 仓库根目录名（不是完整路径；链接 worktree 归入主仓库）；`tool` = `bash/read/grep/edit/…`；`class` 沿用命令类别规则——**固定名单中的程序名或程序与子命令组合**（如 `grep`、`cargo build`）；未识别的命令统一记为 `shell`，非 bash 工具就是工具名。前台 bash 与后台 job 合并统计（都记 `tool=bash`）。明文存储，但只有这三个标签和数字；
 - 每次**成功**调用（`outcome=ok`）一次 UPSERT：`calls+1`、`total_ms+本次`、`max_ms=max`、`last_ms=本次`、`avg_ms` 为指数移动平均（首次 = 本次，之后 `avg × 0.9 + 本次 × 0.1`）。从 transcript（前台调用）与 timeline（job lane）增量收集已完成的调用，内存中记住已记录的调用 id，每条只记一次；
 - 写入在一个后台线程上批量进行（排队中的批次合并为一个事务），该线程复用自己的连接；读取只在出现新的工具调用时查一次，在该调用运行期间复用；
-- v5 迁移时删除旧的 `~/.nanopi/cache/tool-durations.json` 与 `baseline.key`（只删这两个文件，缺失即忽略），旧数据不迁移；
+- 首次打开 `stats.db` 时把旧的 `~/.nanopi/feedback/ratings.db` 改名为同目录带时间戳的备份（保留，不删除），并删除旧的 `~/.nanopi/cache/tool-durations.json` 与 `baseline.key`（只删这两个文件，缺失即忽略），旧数据不迁移；
 - 显示：Agent 面板在正在运行的工具上方固定一行 `cargo test · 1m12s / expected ~45s`，状态条宽行在工具用时后附 `/ expected ~45s`；无基线时不显示；
 - `/stats tools [--all] [过滤词]`：默认当前仓库，`--all` 所有仓库（加仓库列），过滤词按 class 子串匹配；按 `total_ms` 降序，最多 50 行；列：工具、类别、调用次数、平均（`avg_ms`）、最长、最近一次。
 
@@ -374,7 +374,7 @@ job 结束时，`JobManager` 通过与后台 agent 完成报告相同的注入�
 | 数据 | 落盘位置 | 内容约束 |
 |---|---|---|
 | `timeline.jsonl` / `timeline.live` / `timeline-summary.json` | agent 归档目录 | 只有 §1.2 字段；固定枚举 + 数字 + 随机 ID |
-| `tool_durations` 表 | `~/.nanopi/feedback/ratings.db`，0600 | 仓库根目录名、工具名、命令类别（固定标签）与汇总用时；无完整命令、参数、路径 |
+| `tool_durations` 表 | `~/.nanopi/stats.db`，0600 | 仓库根目录名、工具名、命令类别（固定标签）与汇总用时；无完整命令、参数、路径 |
 | 参数指纹、`run_key` | 仅内存 | 进程退出即丢弃 |
 | `Finding`、`LiveView` | 仅内存 | 只有 §1.3 字段 |
 | job 输出溢出文件 | 会话私有目录，0600 | 用户命令的原始输出（与今天的 bash 溢出相同），会话结束删除 |

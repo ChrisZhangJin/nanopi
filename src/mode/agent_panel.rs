@@ -720,7 +720,7 @@ mod tests {
     /// carrying routing, account and model, then the task body.
     fn write_brief(dir: &std::path::Path, task: &str) {
         let body = format!(
-            "---\nid: a1\nrole: reviewer\nmodel: office/claude-opus-5-5\ntools: read, bash\nstate: running\nstarted: 2026-12-09T17:44:28+08:00\nparent: 20261209-162324-9749ffd6\naccount: office\nroute_source: auto\nroute_reason: Auto: random pick among eligible workers\ndecision_id: 9749ffd6\nroute_policy: Auto\nroute_eligible: 7\n---\n\n# Brief\n\n## Task\n\n{task}\n\n## Role\n\nreviewer\n\n## Tools\n\n- read\n- bash\n\n## Model\n\n(office/claude-opus-5-5)\n\n<!-- nanopi:amendments -->\n"
+            "---\nid: a1\nrole: reviewer\nmodel: office/claude-opus-5-5\ntools: read, bash\nstate: running\nstarted: 2026-12-09T17:44:28+08:00\nparent: 20261209-162324-9749ffd6\naccount: office\nroute_source: auto\nroute_reason: Auto: random pick among eligible workers\nroute_policy: Auto\nroute_eligible: 7\n---\n\n# Brief\n\n## Task\n\n{task}\n\n## Role\n\nreviewer\n\n## Tools\n\n- read\n- bash\n\n## Model\n\n(office/claude-opus-5-5)\n\n<!-- nanopi:amendments -->\n"
         );
         std::fs::write(dir.join("brief.md"), body).unwrap();
     }
@@ -1051,7 +1051,7 @@ mod tests {
         assert!(s.contains("Fix the parser") && s.contains("and add a regression test"), "{s}");
         assert!(s.contains("1. read the parser") && s.contains("3. run the tests"), "{s}");
         assert!(s.contains("estimated 5–10 request(s)"), "{s}");
-        for internal in ["route_reason", "random pick", "decision_id", "9749ffd6", "route_policy", "office/claude", "reviewer", "read, bash"] {
+        for internal in ["route_reason", "random pick", "route_policy", "office/claude", "reviewer", "read, bash"] {
             assert!(!s.contains(internal), "{internal} leaked into the panel: {s}");
         }
     }

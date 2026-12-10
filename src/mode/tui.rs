@@ -79,11 +79,8 @@ enum SlashCmd {
     Base,
     Model,
     Account,
-    /// `/feedback [on | off | recent [n] | models [n | --since DATE] | revise <ref> <verdict> [rationale]]`:
-    /// task ratings (`crate::feedback`) and the recording on/off switch.
-    Feedback,
     /// `/stats tools [--all] [filter]`: the watchdog's tool duration
-    /// baseline (`tool_durations` in the feedback store).
+    /// baseline (`tool_durations` in the stats store, `crate::stats`).
     Stats,
     /// `/backup export [options]` | `/backup import <file> [options]`: encrypted backup of
     /// global user data (`crate::backup`). Asks for the password in a
@@ -249,11 +246,6 @@ fn slash_items() -> Vec<MenuItem<SlashCmd>> {
     vec![
         MenuItem::new("/model", "Switch the orchestrator model (/model refresh [account] re-discovers models)", SlashCmd::Model),
         MenuItem::new("/account", "Manage global provider accounts", SlashCmd::Account),
-        MenuItem::new(
-            "/feedback",
-            "Task ratings: on | off | recent [n] | models [n|--since DATE] | revise <id|agent-id> <verdict> [rationale]",
-            SlashCmd::Feedback,
-        ),
         MenuItem::new(
             STATS_SLASH,
             "Statistics: tools [--all] [filter] (tool call durations per command class, this repo or all)",
@@ -677,8 +669,6 @@ pub async fn run_tui_mode(
     // `--tools` allowlist. Empty = all built-in tools load.
     tools_allow: Vec<String>,
 ) -> Result<i32> {
-    // Hidden serial review worker (the launch spec is installed by main).
-    crate::review_pipeline::start(crate::review_pipeline::Ctx::default());
     let permission = PermissionGate::from_cli(no_hooks, approve);
 
     let choice = session::resolve_session(
@@ -1912,7 +1902,6 @@ enum KeyAction {
     OpenModelPicker,
     SwapModel(ModelChoice),
     Account(String),
-    Feedback(String),
     /// `/stats …` (raw argument string).
     Stats(String),
     Backup(String),
@@ -2990,13 +2979,6 @@ fn argument_candidates_cached(
             ("delete", "Delete a profile (asks for confirmation)"),
         ]),
         "/base" => (SlashCmd::Base, &[("migrate", "Move the global data directory (asks for confirmation)")]),
-        "/feedback" => (SlashCmd::Feedback, &[
-            ("on", "Turn feedback recording on (background reviews + decision history)"),
-            ("off", "Turn feedback recording off (existing data kept)"),
-            ("recent", "Show the latest ratings (with the model that did each task)"),
-            ("models", "Per-model summary: [n | --since YYYY-MM-DD]"),
-            ("revise", "Correct a rating: <id|agent-id> <verdict> [rationale]"),
-        ]),
         STATS_SLASH => (SlashCmd::Stats, &[
             ("tools", "Tool call durations per class: [--all] [filter]"),
         ]),
@@ -3765,21 +3747,6 @@ fn worker_usage_status_lines(usage: Option<&crate::agent_registry::WorkerUsage>,
     block.lines
 }
 
-/// The decision service as shown in status: host (and model, if set) only, so URL
-/// userinfo, paths or query strings never reach the screen.
-fn decision_service_label(d: &crate::config::DecisionService) -> String {
-    crate::mode::agents_strip::sanitize(&format!("SystemOne {} · timeout {} ms", d.display(), d.timeout().as_millis()))
-}
-
-/// Whether the decision key is available, naming only the variable.
-fn decision_key_status(d: &crate::config::DecisionService) -> String {
-    match d.key_env.as_deref().map(str::trim) {
-        None => "no key configured (unauthenticated)".into(),
-        Some(name) if std::env::var(name).is_ok_and(|v| !v.trim().is_empty()) => crate::mode::agents_strip::sanitize(&format!("key from ${name}")),
-        Some(name) => crate::mode::agents_strip::sanitize(&format!("key ${name} is not set; Auto falls back to random")),
-    }
-}
-
 fn orchestrator_mode(enabled: bool) -> &'static str {
     if enabled { "on" } else { "off" }
 }
@@ -4116,7 +4083,6 @@ fn dispatch_slash(cmd: SlashCmd, arg: String) -> KeyAction {
             }
         }
         SlashCmd::Account => KeyAction::Account(arg),
-        SlashCmd::Feedback => KeyAction::Feedback(arg),
         SlashCmd::Stats => KeyAction::Stats(arg),
         SlashCmd::Backup => KeyAction::Backup(arg),
         SlashCmd::NewSession => KeyAction::NewSession,
@@ -4560,130 +4526,14 @@ fn handle_ask_user_key(term: &mut Term, app: &mut App, k: KeyEvent) -> Result<bo
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────
-// Task ratings (`crate::feedback`, `crate::mode::feedback_prompt`)
-// ─────────────────────────────────────────────────────────────────────
-
-/// The feedback switch only gates the background review pipeline
-/// (`crate::review_pipeline`): wake it so a `/feedback on` resumes at once
-/// (off is seen before the next item is taken). The tool set and prompt
-/// never change with the switch.
-fn sync_feedback_switch() {
-    crate::review_pipeline::wake();
-}
-
-/// `/feedback` status lines.
-fn feedback_status_lines() -> Vec<String> {
-    let (on, source) = crate::feedback::switch_state();
-    let count = match crate::feedback::ratings_count() {
-        Ok(n) => n.to_string(),
-        Err(e) => format!("? ({e})"),
-    };
-    let queue = match crate::feedback::queue_counts() {
-        Ok(c) => c.summary(),
-        Err(e) => format!("reviews: ? ({e})"),
-    };
-    vec![
-        format!("feedback: {} ({})", if on { "on" } else { "off" }, source.as_str()),
-        format!(
-            "ratings: {count} · {queue} · store: {}",
-            crate::feedback::db_path().map(|p| p.display().to_string()).unwrap_or_else(|| "(unavailable)".into())
-        ),
-        if on {
-            "finished agents are reviewed in the background, one at a time; decision history is recorded".to_string()
-        } else {
-            "reviews paused (queued ones wait), decision history paused; existing data kept".to_string()
-        },
-        crate::mode::feedback_prompt::USAGE.to_string(),
-    ]
-}
-
-/// `/feedback …`. Returns true when the on/off switch was changed, so the
-/// caller rebuilds the live tool set and prompt.
-fn handle_feedback_command(term: &mut Term, arg: &str) -> Result<bool> {
-    use crate::mode::feedback_prompt::{self as fp, FeedbackCmd, ModelsScope};
-    let mut toggled = false;
-    let lines = match fp::parse_args(arg) {
-        FeedbackCmd::Status => feedback_status_lines(),
-        FeedbackCmd::Switch(on) => match crate::feedback::set_enabled(on) {
-            Ok(()) => {
-                toggled = true;
-                let mut lines = vec![if on {
-                    "feedback recording is now ON: background reviews and decision history resumed".to_string()
-                } else {
-                    "feedback recording is now OFF: background reviews and decision history paused; existing data kept".to_string()
-                }];
-                let (eff, source) = crate::feedback::switch_state();
-                if eff != on && source == crate::feedback::SwitchSource::Env {
-                    lines.push(format!(
-                        "note: NANOPI_FEEDBACK overrides settings.toml; feedback stays {} in this session",
-                        if eff { "on" } else { "off" }
-                    ));
-                }
-                lines
-            }
-            Err(e) => vec![format!("feedback: cannot save settings.toml: {e}")],
-        },
-        FeedbackCmd::Recent(n) => match crate::feedback::Store::open_default().and_then(|s| s.recent(n)) {
-            Ok(rows) => crate::feedback::format_recent(&rows),
-            Err(e) => vec![format!("feedback: {e}")],
-        },
-        FeedbackCmd::Models(scope) => match crate::feedback::Store::open_default().and_then(|s| match &scope {
-            ModelsScope::All => s.all(),
-            ModelsScope::Last(n) => s.recent(*n),
-            ModelsScope::Since(d) => s.all().map(|rows| crate::feedback::filter_since(rows, d)),
-        }) {
-            Ok(rows) => crate::feedback::format_model_summary(&crate::feedback::model_summary(&rows)),
-            Err(e) => vec![format!("feedback: {e}")],
-        },
-        FeedbackCmd::Show(reference) => match crate::feedback::Store::open_default().and_then(|s| s.resolve(&reference)) {
-            Ok(Some(r)) => {
-                let met = crate::feedback::checklist_counts(r.checklist.as_deref())
-                    .map(|(m, t)| format!(", {m}/{t} items met"))
-                    .unwrap_or_default();
-                vec![
-                    format!(
-                        "rating #{} ({}, \"{}\") is {} by {}{met}",
-                        r.id,
-                        r.model_label().unwrap_or_else(|| r.agent_id.clone()),
-                        r.task_description,
-                        r.verdict,
-                        r.rater
-                    ),
-                    format!("to correct it: /feedback revise {} <solved|solved_with_regressions|not_solved|unsure> [rationale]", r.id),
-                ]
-            }
-            Ok(None) => vec![format!("feedback: no rating matches `{reference}`")],
-            Err(e) => vec![format!("feedback: {e}")],
-        },
-        FeedbackCmd::Revise { reference, verdict, rationale } => {
-            let res = crate::feedback::Store::open_default().and_then(|mut s| {
-                s.revise(&reference, verdict, rationale.as_deref(), crate::feedback::RATER_USER)
-            });
-            match res {
-                Ok(r) => vec![format!(
-                    "rating #{} ({}) revised → {} by user",
-                    r.id,
-                    r.model_label().unwrap_or_else(|| r.agent_id.clone()),
-                    r.verdict
-                )],
-                Err(e) => vec![format!("feedback: {e}")],
-            }
-        }
-        FeedbackCmd::Usage(msg) => vec![msg],
-    };
-    command_lines(term, lines)?;
-    Ok(toggled)
-}
-
 /// Output of `/stats …` for a session in `cwd` (the current repo is the
 /// directory name of its repo root, as the baseline records it).
 fn stats_command_lines(arg: &str, cwd: &std::path::Path) -> Vec<String> {
-    match crate::feedback::parse_stats_args(arg) {
-        crate::feedback::StatsCmd::Tools { all, filter } => {
-            crate::feedback::tool_stats_lines(&crate::watchdog::repo_name(cwd), all, filter.as_deref())
+    match crate::stats::tool_durations::parse_stats_args(arg) {
+        crate::stats::tool_durations::StatsCmd::Tools { all, filter } => {
+            crate::stats::tool_durations::stats_lines(&crate::watchdog::repo_name(cwd), all, filter.as_deref())
         }
-        crate::feedback::StatsCmd::Usage(msg) => msg.lines().map(str::to_string).collect(),
+        crate::stats::tool_durations::StatsCmd::Usage(msg) => msg.lines().map(str::to_string).collect(),
     }
 }
 
@@ -5659,11 +5509,6 @@ async fn handle_action(
                 command_lines(term, ["backup: wait for the current turn to finish".into()])?;
             } else {
                 start_backup(term, app, &arg)?;
-            }
-        }
-        KeyAction::Feedback(arg) => {
-            if handle_feedback_command(term, &arg)? {
-                sync_feedback_switch();
             }
         }
         KeyAction::Stats(arg) => command_lines(term, stats_command_lines(&arg, &app.cwd))?,
@@ -9287,16 +9132,6 @@ fn routing_show_lines(
             format!("cached discovery: {count} eligible (not live-verified)")
         }
     };
-    let auto = cfg.work_preference() == Some(crate::config::WorkPreference::Auto);
-    match cfg.decision_service() {
-        Some(d) => {
-            block.field("Decision", decision_service_label(d));
-            let detail = if auto { decision_key_status(d) } else { "not used by current routing policy".into() };
-            block.row(4, &detail, STATUS_DIM);
-        }
-        None if auto => block.field("Decision", "random among eligible workers (no decision service)"),
-        None => {}
-    }
     let workers = cfg.workers.as_ref();
     match workers.and_then(|w| w.pool.as_deref()) {
         None => block.muted("Profile pool", if cfg.work_preference().is_some() { "inherits orchestrator model" } else if workers.is_some() { "not set (no profile allowlist)" } else { "not set (single-endpoint routing)" }),
@@ -9409,9 +9244,8 @@ fn open_profile_setup(term: &mut Term, app: &mut App, home: &std::path::Path, na
             return Err("No chat models available. Add an account with /account add, then use /model refresh.".into());
         }
         let pool = cfg.workers.as_ref().and_then(|w| w.pool.as_ref()).map(|p| p.iter().map(ToString::to_string).collect::<Vec<_>>());
-        let decision = cfg.decision_service().cloned();
         let disabled = cfg.disabled_models.iter().map(ToString::to_string).collect();
-        Ok((models, wizard::ProfileCurrent { model, pool, decision, preference: cfg.work_preference(), disabled }))
+        Ok((models, wizard::ProfileCurrent { model, pool, preference: cfg.work_preference(), disabled }))
     })();
     let (models, current) = match result {
         Ok(v) => v,
@@ -9999,10 +9833,6 @@ fn profile_list_lines(home: &std::path::Path, active: &str, width: usize) -> Vec
                         Some(model) => block.field("Workers", model.to_string()),
                         None => block.muted("Workers", "inherits orchestrator"),
                     },
-                }
-                match cfg.decision_service() {
-                    Some(d) => block.field("Decision", decision_service_label(d)),
-                    None => block.muted("Decision", "none (Auto picks at random)"),
                 }
                 match cfg.work_preference() {
                     Some(pref) => block.field("Preference", pref.label()),
@@ -10652,7 +10482,6 @@ fn worker_route_line(notice: crate::agent_registry::WorkerRouteNotice) -> String
     let model = route.account.as_deref().map_or_else(|| model.to_owned(), |a| crate::worker_routing::model_label(a, model));
     let reason = clean(route.reason.as_deref().unwrap_or_default(), 100);
     let source = match route.source.as_deref() {
-        Some("decision") => "decision service",
         Some("auto") => "Auto",
         Some("fast") => "Fast",
         Some("high_quality") => "High Quality",
@@ -10663,9 +10492,7 @@ fn worker_route_line(notice: crate::agent_registry::WorkerRouteNotice) -> String
         _ => "configured endpoint",
     };
     let changed = if notice.changed && source != "fallback" { "route changed · " } else { "" };
-    let detail = if reason.to_ascii_lowercase().starts_with("decision fallback:") {
-        format!("decision fallback ({source}): {}", reason["decision fallback:".len()..].trim())
-    } else if reason.is_empty() {
+    let detail = if reason.is_empty() {
         source.to_owned()
     } else {
         let reason = reason.strip_prefix(source).and_then(|s| s.strip_prefix(": ")).unwrap_or(&reason);
@@ -14234,13 +14061,18 @@ mod tests {
         std::fs::create_dir_all(root.join(".git")).unwrap();
         std::fs::create_dir_all(root.join("web")).unwrap();
         assert!(stats_command_lines("tools", &root.join("web"))[0].contains("for repo `shop`"));
-        let mut store = crate::feedback::Store::open_default().unwrap();
-        store.record_tool_durations(&[crate::feedback::ToolSample {
-            repo: "shop".into(), tool: "bash".into(), class: "npm test".into(), ms: 45_000,
-        }], 1).unwrap();
+        let mut store = crate::stats::tool_durations::Store::open_default().unwrap();
+        store
+            .record_tool_durations(
+                &[crate::stats::tool_durations::ToolSample {
+                    repo: "shop".into(), tool: "bash".into(), class: "npm test".into(), ms: 45_000,
+                }],
+                1,
+            )
+            .unwrap();
         let out = stats_command_lines("tools", &root.join("web"));
         assert!(out[1].contains("npm test") && out[1].contains("45s"), "{out:?}");
-        assert_eq!(stats_command_lines("", &root), vec![crate::feedback::STATS_USAGE.to_string()]);
+        assert_eq!(stats_command_lines("", &root), vec![crate::stats::tool_durations::STATS_USAGE.to_string()]);
         assert_eq!(stats_command_lines("bogus", &root).len(), 2);
     }
 
@@ -16971,10 +16803,6 @@ discovery_ttl_hours = 0
 [orchestrator]
 model = "office/lead"
 preference = "auto"
-[orchestrator.decision]
-base_url = "https://decide.example/v1"
-model = "jev-1.13.0"
-key_env = "DECIDE_KEY"
 [workers]
 pool = ["office/worker", "other/*"]
 "#).unwrap();
@@ -16988,15 +16816,12 @@ pool = ["office/worker", "other/*"]
             ("Config", work.to_str().unwrap()),
             ("Orchestrator", "office/lead"),
             ("Workers", "office/worker, other/*"),
-            ("Decision", "SystemOne jev-1.13.0 @ decide.example · timeout 3000 ms"),
             ("Preference", "Auto"),
             ("Error", "could not load config"),
         ] {
             assert!(text.iter().any(|line| line.starts_with(&format!("    {label}:")) && line.contains(value)), "{text:?}");
         }
         assert_eq!(text.iter().filter(|l| l.contains("inherits orchestrator")).count(), 1);
-        assert!(text.iter().any(|l| l.contains("none (Auto picks at random)")));
-        assert!(!text.join("\n").contains("/v1"), "only the host is shown");
         assert!(text.iter().any(|l| l.contains("default (fixed routing)")));
         assert!(text.iter().any(|l| l.contains("/profile edit [name]")));
         assert!(text.iter().any(|l| l.trim() == "/profile delete <name>"));
@@ -17166,7 +16991,7 @@ pool = ["office/worker", "other/*"]
         let (old, _) = reg.reserve(dir.path()).unwrap();
         let mut route = RouteRecord {
             account: Some("office".into()), model: Some("org/worker".into()),
-            source: Some("decision".into()), reason: Some("small\nedit\x1b\u{202e}".into()), ..Default::default()
+            source: Some("auto".into()), reason: Some("small\nedit\x1b\u{202e}".into()), ..Default::default()
         };
         reg.record_route(&old, route.clone(), true);
         let mut notices = reg.subscribe_route_notices();
@@ -17179,7 +17004,7 @@ pool = ["office/worker", "other/*"]
         route.reason = Some("fallback: provider server error".into());
         reg.record_route(&id, route, true);
         reg.set_state(&id, crate::agent_registry::AgentState::Completed);
-        assert_eq!(worker_route_line(notices.try_recv().unwrap()), format!("↳ {id} · office/org/worker · decision service: small edit"));
+        assert_eq!(worker_route_line(notices.try_recv().unwrap()), format!("↳ {id} · office/org/worker · Auto: small edit"));
         assert_eq!(worker_route_line(notices.try_recv().unwrap()), format!("↳ {id} · backup/org/worker · fallback: provider server error"));
         assert!(notices.try_recv().is_err());
 
@@ -17188,9 +17013,9 @@ pool = ["office/worker", "other/*"]
             account: Some("@legacy".into()), model: Some("東京".repeat(40)),
             source: Some("default".into()), reason: None, ..Default::default()
         };
-        reg.record_route_with_note(&id, route, true, Some("decision fallback: decision service timed out"));
+        reg.record_route_with_note(&id, route, true, Some("endpoint unavailable; no eligible fallback"));
         let line = worker_route_line(notices.try_recv().unwrap());
-        assert!(line.contains("… · decision fallback (default): decision service timed out"), "{line}");
+        assert!(line.contains("… · default: endpoint unavailable; no eligible fallback"), "{line}");
         assert!(!line.contains("@legacy"));
     }
 
@@ -17362,7 +17187,6 @@ pool = ["office/worker", "other/*"]
         for width in [24, 80] {
             let report = line_texts(&routing_show_lines("default", (&ep.account_id, &ep.model), false, &cfg, &[], Some(&routing), width)).join("\n");
             assert_eq!(report.matches(&id).count(), 1, "{report}");
-            assert!(!report.contains("Decision"), "fixed routing has no decision step: {report}");
             for text in ["empty (no listed alternatives)", "orchestrator model only (inherited)", "Routing:", "fixed"] {
                 assert!(report.contains(text), "missing {text:?}: {report}");
             }
@@ -17376,11 +17200,6 @@ pool = ["office/worker", "other/*"]
 [orchestrator]
 model = 'alpha/gpt-5.4'
 preference = 'auto'
-[orchestrator.decision]
-base_url = 'http://127.0.0.1:9/v1'
-model = 'jev-1.13.0'
-key_env = 'NANOPI_TEST_UNSET_DECISION_KEY'
-timeout_ms = 750
 [workers]
 pool = ['alpha/*', 'beta/org/custom', 'missing/m']
 "#).unwrap();
@@ -17392,7 +17211,6 @@ pool = ['alpha/*', 'beta/org/custom', 'missing/m']
             let rows: Vec<_> = line_texts(&lines).into_iter().map(|line| line.trim().to_string()).collect();
             let report = rows.join("\n");
             for text in ["Profile:", "test", "Orchestrator:", "alpha/session-model", "Work preference:", "Auto",
-                "Decision:", "SystemOne jev-1.13.0 @ 127.0.0.1:9", "NANOPI_TEST_UNSET_DECISION_KEY is not set; Auto falls back to random",
                 "beta/org/custom\nunavailable: excluded by project pool", "missing/m\nunavailable: account not configured",
                 "Project restriction\nalpha/gpt-5.4\nmissing/*", "Runtime roster\nalpha/gpt-5.4"] {
                 assert!(report.contains(text), "missing {text:?}: {report}");
@@ -18277,35 +18095,6 @@ pool = ['alpha/*', 'beta/org/custom', 'missing/m']
         gone.abort();
         let _ = gone.await;
         assert_eq!(ask_user_tick(&mut app), AskUserTick::Nothing);
-    }
-
-    /// `/feedback off|on` never changes the live tool schema or prompt:
-    /// reviews run in the background, not through a tool.
-    #[test]
-    fn feedback_switch_leaves_live_tools_and_prompt_alone() {
-        let _home = crate::TempNanopiHome::new();
-        if std::env::var_os("NANOPI_FEEDBACK").is_some() {
-            return;
-        }
-        crate::feedback::test_switch::read_file();
-        let dir = tmp_dir();
-        let mut agent = agent_with_id(&dir, "sess-fb-switch", HooksConfig::default());
-        agent.registry = crate::tool::ToolRegistry::standard_with_control();
-        let mut app = mkapp();
-        app.orchestrator = true;
-        apply_orchestrator_mode(&mut app, &mut agent, true);
-        let tools = |a: &Agent| a.context.tools.iter().map(|t| t.name.clone()).collect::<Vec<_>>();
-        let before = (tools(&agent), agent.context.system.clone());
-        assert!(!before.0.iter().any(|t| t == "review_agent"));
-        assert!(!before.1.as_deref().unwrap_or("").contains("review_agent"));
-        crate::feedback::set_enabled(false).unwrap();
-        sync_feedback_switch();
-        assert_eq!((tools(&agent), agent.context.system.clone()), before);
-        let lines = feedback_status_lines().join("\n");
-        assert!(lines.contains("feedback: off") && lines.contains("reviews: 0 pending, 0 running, 0 done, 0 failed"), "{lines}");
-        crate::feedback::set_enabled(true).unwrap();
-        sync_feedback_switch();
-        assert_eq!((tools(&agent), agent.context.system.clone()), before);
     }
 
     #[test]

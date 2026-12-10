@@ -319,7 +319,6 @@ pub fn worker_roster(routing: &crate::worker_routing::WorkerRouting) -> String {
     let policy = match routing.preference {
         Some(crate::config::WorkPreference::Fast) => "Fast prefers the lowest observed response completion latency.",
         Some(crate::config::WorkPreference::HighQuality) => "High Quality prefers known frontier models.",
-        Some(crate::config::WorkPreference::Auto) if routing.decision.is_some() => "Auto asks the configured decision service to pick from the eligible roster, else picks at random.",
         Some(crate::config::WorkPreference::Auto) => "Auto picks at random among eligible workers.",
         None => "Fixed routing: configured overrides, agent files and the worker default decide.",
     };
@@ -330,7 +329,7 @@ pub fn worker_roster(routing: &crate::worker_routing::WorkerRouting) -> String {
 
 /// One line for the orchestrator's context: the hardest task any worker
 /// model available now takes, and the step ceiling that implies.
-pub fn highest_difficulty_line(best: Option<crate::feedback::Difficulty>) -> String {
+pub fn highest_difficulty_line(best: Option<crate::agent::difficulty::Difficulty>) -> String {
     match best {
         Some(d) => format!(
             "Highest task difficulty available now: {} (at most {} steps per agent).\n",

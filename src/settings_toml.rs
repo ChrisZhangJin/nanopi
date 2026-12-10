@@ -24,32 +24,8 @@ pub struct SettingsFile {
     pub default_project_trust: Option<TrustLevelSer>,
     #[serde(default)]
     pub keybindings: HashMap<ActionId, KeySpec>,
-    /// `[feedback] enabled = true|false` — the feedback data-collection
-    /// switch (see `crate::feedback::enabled`); `[feedback] reviewer` —
-    /// the background reviewer's model.
-    pub feedback: FeedbackSettings,
     // No `deny_unknown_fields`: retired keys (e.g. the old `[feedback]`
-    // table's `mode` / `min_duration_secs`) are ignored on load and left
-    // untouched by `save`.
-}
-
-/// `[feedback]` table. `enabled` and `reviewer` are live; the retired
-/// `mode` / `min_duration_secs` keys are ignored (and kept on save).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(default)]
-pub struct FeedbackSettings {
-    pub enabled: Option<bool>,
-    /// Model for the background reviewer (`crate::review_pipeline`),
-    /// matched against the worker roster by id (`account/model`) or by
-    /// canonical model label. Hand-edited only: `save` never writes it.
-    pub reviewer: Option<String>,
-}
-
-impl FeedbackSettings {
-    /// Feedback collection is on unless the file says `enabled = false`.
-    pub fn enabled(&self) -> bool {
-        self.enabled.unwrap_or(true)
-    }
+    // table) are ignored on load and left untouched by `save`.
 }
 
 /// Serializable proxy for `TrustLevel` (which lacks serde derives —
@@ -168,23 +144,6 @@ pub fn save(f: &SettingsFile) -> std::io::Result<()> {
             TrustLevelSer::Distrusted => "distrusted".to_string(),
         }),
     );
-
-    // `[feedback] enabled` — touch only that key so retired keys and
-    // comments in the table survive.
-    match f.feedback.enabled {
-        Some(v) => {
-            let has_table = doc.get("feedback").map(|i| i.is_table_like()).unwrap_or(false);
-            if !has_table {
-                doc["feedback"] = toml_edit::Item::Table(toml_edit::Table::new());
-            }
-            doc["feedback"]["enabled"] = toml_edit::value(v);
-        }
-        None => {
-            if let Some(t) = doc.get_mut("feedback").and_then(|i| i.as_table_like_mut()) {
-                t.remove("enabled");
-            }
-        }
-    }
 
     // Keybindings — write only if we have any; write as `[keybindings]` table.
     if f.keybindings.is_empty() {
@@ -333,9 +292,9 @@ command = \"echo hello\"
 
     }
 
-    /// An old settings.toml still loads: the retired `[feedback]` keys
-    /// (`mode`, `min_duration_secs`) are ignored, other settings still apply,
-    /// and saving keeps the user's table and comments as they were.
+    /// An old settings.toml still loads: the retired `[feedback]` table is
+    /// ignored, other settings still apply, and saving keeps the user's
+    /// table and comments as they were.
     #[test]
     fn legacy_feedback_section_is_ignored() {
         let _tmp = crate::TempNanopiHome::new();
@@ -353,39 +312,6 @@ command = \"echo hello\"
         let after = std::fs::read_to_string(&path).unwrap();
         assert!(after.contains("# top comment") && after.contains("mode = \"ask\""), "{after}");
         assert_eq!(load().auto_compact, Some(false));
-    }
-
-    #[test]
-    fn feedback_enabled_roundtrip_keeps_comments_and_legacy_keys() {
-        let _tmp = crate::TempNanopiHome::new();
-        assert!(load().feedback.enabled(), "absent => on");
-        let path = settings_path().unwrap();
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(
-            &path,
-            "# top comment\nhide_thinking = true\n\n[feedback]\n# how I like it\nmode = \"ask\"\nreviewer = \"acme/big-model\"\n",
-        )
-        .unwrap();
-        let mut f = load();
-        assert!(f.feedback.enabled.is_none() && f.feedback.enabled());
-        assert_eq!(f.feedback.reviewer.as_deref(), Some("acme/big-model"), "`reviewer` is live again");
-        f.feedback.enabled = Some(false);
-        save(&f).unwrap();
-        let after = std::fs::read_to_string(&path).unwrap();
-        assert!(after.contains("# top comment") && after.contains("# how I like it"), "{after}");
-        assert!(after.contains("mode = \"ask\"") && after.contains("enabled = false"), "{after}");
-        assert_eq!(after.matches("[feedback]").count(), 1, "{after}");
-        assert_eq!(after.matches("reviewer").count(), 1, "save keeps the hand-written reviewer as is: {after}");
-        let f = load();
-        assert_eq!(f.feedback.enabled, Some(false));
-        assert!(!f.feedback.enabled());
-        assert_eq!(f.hide_thinking, Some(true));
-        // Fresh file: the table is created.
-        std::fs::remove_file(&path).unwrap();
-        let mut f = SettingsFile::default();
-        f.feedback.enabled = Some(true);
-        save(&f).unwrap();
-        assert_eq!(load().feedback.enabled, Some(true));
     }
 
     #[test]

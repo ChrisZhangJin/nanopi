@@ -360,7 +360,7 @@ eight tool calls before it should hand the rest to an agent.
   TUI only — print mode (`-p`) ignores it entirely, so a scripted run is never
   restricted.
 - **Exact toolset:** `agent`, `list_agents`, `stop_agent`, `send_message`,
-  `pause_agent`, `resume_agent`, `review_agent`, plus `read`, `grep`, `find`, `ls` and `bash` — hand-registered (never
+  `pause_agent`, `resume_agent`, plus `read`, `grep`, `find`, `ls` and `bash` — hand-registered (never
   derived by filtering a broader set; a test asserts the exact name list).
   `write` and `edit` are not registered, and plugin and MCP tools never enter
   this set. `bash` is unrestricted at the tool level; the prompt confines it
@@ -372,54 +372,6 @@ eight tool calls before it should hand the rest to an agent.
 - **Status line:** the badge marks the deviation, not the default. In
   orchestrator mode (the default) there is no badge; turning it off shows
   `⎈ solo` next to `think:` and the vendor name.
-
-### Task ratings (`review_agent`)
-
-The orchestrator rates each finished worker after verifying it. The tool is
-main-process-only (in `agent::CONTROL_TOOLS`, never passed to a child) and is
-registered in both `standard_with_control()` (print mode, solo TUI) and
-`orchestrator()`.
-
-```json
-{"agent_id": "a3",
- "checklist": [{"requirement": "...", "status": "met|partial|unmet|unverified", "evidence": "..."}],
- "verdict": "solved|solved_with_regressions|not_solved|unsure",
- "rationale": "...",
- "difficulty_actual": "easy|medium|hard"}
-```
-
-`difficulty_actual` is optional; everything else is required. Each of these is
-an in-band error, so the model can fix its call and retry: an unknown id, an
-agent still queued or running, an empty checklist, an item with no evidence, a
-blank rationale, `solved` with an `unmet` item, and `solved` for an agent that
-ended `failed`, `interrupted`, `limit_reached` or `stopped`. A valid review is
-stored with rater `orchestrator` in `<nanopi_home>/feedback/ratings.db`
-(schema v2: the `checklist` JSON column), and `rating.json` is written into
-the agent dir. Reviewing the same agent again revises that row, and the
-previous verdict and checklist go to `revisions`. The prompt skips agents that
-ran under `feedback::REVIEW_MIN_DURATION_SECS` (120s), but the tool still
-accepts them. The user corrects a rating with `/feedback revise <id|agent-id>
-<verdict> [rationale]` (rater `user`). `/feedback recent [n]` lists ratings
-with the worker's model (never the agent id, which is reused across runs, and
-never the account), checklist items met/total and the rater. `/feedback models
-[n|--since YYYY-MM-DD]` summarises per model: ratings by verdict, solved rate
-(solved ÷ all except unsure), checklist met-rate, average duration and tokens,
-and the easy/medium/hard mix. The model identity is
-`feedback::canonical_model_label`: the last `/`-separated segment of the model
-name (`office`'s `anthropic/claude-haiku-5-5` is `claude-haiku-5-5`). New
-ratings store it in `model`; old rows are normalised the same way when read,
-so they group with new ones. `account` stays raw and is not displayed.
-
-**On/off switch.** `feedback::enabled()` reads `[feedback] enabled` from
-`settings.toml` (default on) on every call; `NANOPI_FEEDBACK=0|1|off|on` wins
-over the file. `/feedback off|on` persists it and rebuilds the live tool set
-and prompt (`sync_feedback_switch` in `src/mode/tui.rs`, like the roster
-reload) — at once when idle, otherwise when the next turn starts. Off:
-`review_agent` is not registered (so the orchestrator prompt has no review
-step), a stale call returns `feedback is off` without writing, `rating.json`
-is not written, and the switch also pauses decision-history recording
-(`decisions` / `decision_attempts`: `feedback::submit_write` queues nothing).
-`/feedback recent|models|revise` keep working; `difficulty` is still accepted.
 
 ## Known gaps
 

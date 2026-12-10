@@ -86,7 +86,6 @@ fn dry_run_auto_import_and_rerun_preserve_flat_profile_and_key() {
     let cfg: config::Config = toml::from_str(&edited).unwrap();
     assert_eq!(cfg.agent_config().max_turns, 8);
     assert_eq!(cfg.work_preference(), None);
-    assert!(cfg.decision_service().is_none());
     let ep = store
         .resolve_profile(
             "work",

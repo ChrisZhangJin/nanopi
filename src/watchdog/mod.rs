@@ -11,7 +11,7 @@
 //! - [`notifier`]: per-`(dispatch, rule, scope)` dedup of warnings and their
 //!   `cleared` lines; info findings stay silent there.
 //! - [`baseline`]: in-memory argument fingerprints and the tool duration
-//!   baseline (`tool_durations` in the feedback store, `/stats tools`).
+//!   baseline (`tool_durations` in `crate::stats`, `/stats tools`).
 //! - [`evidence`]: reading timelines, transcripts and provider events, and
 //!   the legacy provider-failure warning for workers without a timeline.
 //! - [`runner`]: per-tick driver state and entry points for the TUI.

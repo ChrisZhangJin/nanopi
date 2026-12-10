@@ -1626,8 +1626,6 @@ use crate::config::WorkPreference;
 pub(crate) struct ProfileCurrent {
     pub model: Option<String>,
     pub pool: Option<Vec<String>>,
-    /// The stored decision service, if any.
-    pub decision: Option<crate::config::DecisionService>,
     pub preference: Option<WorkPreference>,
     pub disabled: Vec<String>,
 }
@@ -1635,8 +1633,6 @@ pub(crate) struct ProfileCurrent {
 pub(crate) struct ProfileAnswers {
     pub model: Option<String>,
     pub pool: Option<Vec<String>>,
-    /// None keeps the stored decision service; Some(None) removes it.
-    pub decision: Option<Option<crate::config::DecisionService>>,
     pub preference: WorkPreference,
     /// None keeps stored rules; Some(empty) clears them.
     pub disabled: Option<Vec<String>>,
@@ -1722,18 +1718,6 @@ pub(crate) fn save_profile_setup(home: &Path, path: &Path, a: &ProfileAnswers) -
             orch.remove("legacy_compat");
         }
         set_routing_key(orch, "preference", value(a.preference.as_str()));
-        match &a.decision {
-            Some(Some(d)) => {
-                let mut t = toml_edit::Table::new();
-                t.insert("base_url", value(d.base_url.trim()));
-                if let Some(m) = d.model() { t.insert("model", value(m)); }
-                if let Some(k) = &d.key_env { t.insert("key_env", value(k.trim())); }
-                if let Some(ms) = d.timeout_ms { t.insert("timeout_ms", value(ms as i64)); }
-                orch.insert("decision", toml_edit::Item::Table(t));
-            }
-            Some(None) => { orch.remove("decision"); }
-            None => {}
-        }
         if let Some(disabled) = &a.disabled {
             if disabled.is_empty() { doc.remove("disabled_models"); }
             else {
@@ -1791,19 +1775,18 @@ mod profile_setup_tests {
     }
 
     #[test]
-    fn saves_only_target_profile_and_writes_the_decision_service() {
+    fn saves_only_target_profile_and_rewrites_its_routing() {
         let home = tempfile::tempdir().unwrap();
-        let original = "# keep me\n[orchestrator]\nmodel='office/old'\n[orchestrator.decision]\nbase_url='http://old'\nmodel='m0'\ntimeout_ms=400\n[workers]\npool=['office/*']\nauto_worktree=true\n";
+        let original = "# keep me\n[orchestrator]\nmodel='office/old'\n[workers]\npool=['office/*']\nauto_worktree=true\n";
         let active = home.path().join("config.toml");
         std::fs::write(&active, original).unwrap();
         let work = crate::profile::create_in(home.path(), "work", Some(&active)).unwrap();
-        let a = ProfileAnswers { model: Some("office/new".into()), pool: Some(vec![]), decision: None, preference: WorkPreference::HighQuality, disabled: Some(vec!["home/*".into(), "office/org/model".into()]) };
+        let a = ProfileAnswers { model: Some("office/new".into()), pool: Some(vec![]), preference: WorkPreference::HighQuality, disabled: Some(vec!["home/*".into(), "office/org/model".into()]) };
         save_profile_setup(home.path(), &work, &a).unwrap();
         let updated = std::fs::read_to_string(&work).unwrap();
         let cfg: crate::config::Config = toml::from_str(&updated).unwrap();
         assert_eq!(cfg.named_model().unwrap().to_string(), "office/new");
         assert_eq!(cfg.work_preference(), Some(WorkPreference::HighQuality));
-        assert_eq!(cfg.decision_service().unwrap().model(), Some("m0"), "Enter keeps the stored service");
         assert_eq!(cfg.workers.unwrap().auto_worktree, Some(true));
         assert!(updated.contains("# keep me"));
         assert!(updated.find("disabled_models").unwrap() < updated.find("[orchestrator]").unwrap());
@@ -1811,29 +1794,11 @@ mod profile_setup_tests {
         assert!(main.disabled_models.is_empty(), "rules are per profile");
         assert_eq!(std::fs::read_to_string(&active).unwrap(), original);
         assert_eq!(std::fs::read_to_string(work.with_extension("toml.bak")).unwrap(), original);
-        let current = cfg.orchestrator.as_ref().and_then(|o| o.decision.as_ref());
-        let d = crate::config::DecisionService {
-            base_url: "https://decide.example".into(), model: Some("jev-1.13.0".into()), key_env: Some("DECIDE_KEY".into()),
-            timeout_ms: current.and_then(|c| c.timeout_ms),
-        };
-        save_profile_setup(home.path(), &work, &ProfileAnswers { decision: Some(Some(d)), disabled: None, preference: WorkPreference::Auto, ..a }).unwrap();
-        let cfg: crate::config::Config = toml::from_str(&std::fs::read_to_string(&work).unwrap()).unwrap();
-        let d = cfg.decision_service().unwrap();
-        assert_eq!((d.base_url.as_str(), d.key_env.as_deref(), d.timeout_ms), ("https://decide.example", Some("DECIDE_KEY"), Some(400)));
-        assert_eq!(d.model(), Some("jev-1.13.0"));
-        // Without a model the key is not written at all.
-        let bare = crate::config::DecisionService {
-            base_url: "https://decide.example".into(), model: None, key_env: Some("DECIDE_KEY".into()), timeout_ms: None,
-        };
-        save_profile_setup(home.path(), &work, &ProfileAnswers { model: None, pool: None, decision: Some(Some(bare)), preference: WorkPreference::Auto, disabled: None }).unwrap();
-        let text = std::fs::read_to_string(&work).unwrap();
-        let section = &text[text.find("[orchestrator.decision]").unwrap()..];
-        assert!(!section.contains("model"), "{text}");
-        let cfg: crate::config::Config = toml::from_str(&text).unwrap();
-        assert_eq!((cfg.decision_service().unwrap().model(), cfg.decision_service().unwrap().key_env.as_deref()), (None, Some("DECIDE_KEY")));
-        save_profile_setup(home.path(), &work, &ProfileAnswers { model: None, pool: None, decision: Some(None),
+        // Clearing the rules removes the key entirely.
+        save_profile_setup(home.path(), &work, &ProfileAnswers { model: None, pool: None,
             preference: WorkPreference::Auto, disabled: Some(vec![]) }).unwrap();
         let text = std::fs::read_to_string(&work).unwrap();
-        assert!(!text.contains("disabled_models") && !text.contains("decision"), "{text}");
+        assert!(!text.contains("disabled_models"), "{text}");
+        assert_eq!(toml::from_str::<crate::config::Config>(&text).unwrap().work_preference(), Some(WorkPreference::Auto));
     }
 }

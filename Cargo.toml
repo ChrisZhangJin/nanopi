@@ -124,7 +124,8 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 # v0.8: image base64 encoding for the read tool's vision path.
 base64 = { version = "0.22", default-features = false, features = ["std"] }
 
-# Task-feedback ratings store (`crate::feedback`). `bundled` compiles the
+# Local statistics store (`crate::stats`, `~/.nanopi/stats.db`). `bundled`
+# compiles the
 # SQLite amalgamation with cc-rs (musl-gcc on the static target), so there
 # is no runtime libsqlite3 dependency and the binary stays fully static.
 rusqlite = { version = "0.32", features = ["bundled"] }

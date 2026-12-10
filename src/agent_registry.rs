@@ -716,7 +716,6 @@ impl AgentRegistry {
                         account: crate::agent::brief::front_matter_get(&brief, "account"),
                         source: crate::agent::brief::front_matter_get(&brief, "route_source"),
                         reason: crate::agent::brief::front_matter_get(&brief, "route_reason"),
-                        decision_id: crate::agent::brief::front_matter_get(&brief, "decision_id"),
                     },
                     id: id.to_string(),
                     pid: None,
@@ -848,7 +847,7 @@ impl AgentRegistry {
     }
 
     /// A redacted console-only diagnostic can take precedence over the
-    /// archived reason, e.g. if an Auto decision fell back to a random pick.
+    /// archived reason, e.g. a fallback after a blocked route.
     pub(crate) fn record_route_with_note(&self, id: &str, route: RouteRecord, _routed: bool, note: Option<&str>) {
         if let Some(entry) = self.lock().iter_mut().find(|e| e.id == id) {
             let changed = entry.route.model.is_some();

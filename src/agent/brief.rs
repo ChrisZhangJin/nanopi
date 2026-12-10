@@ -83,8 +83,8 @@ pub struct DispatchPlan {
 
 impl DispatchPlan {
     /// 1–4 steps easy, 5–8 medium, 9–12 hard.
-    pub fn difficulty(&self) -> crate::feedback::Difficulty {
-        crate::feedback::Difficulty::from_steps(self.steps.len())
+    pub fn difficulty(&self) -> crate::agent::difficulty::Difficulty {
+        crate::agent::difficulty::Difficulty::from_steps(self.steps.len())
     }
 
     /// The step lines, in order.
@@ -456,7 +456,7 @@ pub fn render_brief_with_meta(spec: &BriefSpec, meta: &BriefMeta) -> String {
     if let Some(b) = meta.branch.as_deref() {
         fm.push_str(&format!("branch: {}\n", fm_value(b)));
     }
-    for (key, value) in [("account", &meta.route.account), ("route_source", &meta.route.source), ("route_reason", &meta.route.reason), ("decision_id", &meta.route.decision_id)] {
+    for (key, value) in [("account", &meta.route.account), ("route_source", &meta.route.source), ("route_reason", &meta.route.reason)] {
         if let Some(value) = value {
             let value = if key == "route_reason" {
                 value.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect()
@@ -469,16 +469,13 @@ pub fn render_brief_with_meta(spec: &BriefSpec, meta: &BriefMeta) -> String {
 }
 
 /// Persisted routing facts, separate from the brief itself and from editable
-/// free-form model suggestions. The policy and decision strings are fixed labels.
+/// free-form model suggestions. The policy string is a fixed label.
 #[derive(Default)]
 pub(crate) struct RouteDiagnostics {
     pub policy: Option<&'static str>,
     pub eligible: Option<usize>,
-    pub decision: Option<String>,
     pub completion_us: Option<u64>,
     pub completion_samples: Option<u64>,
-    /// SystemOne's original choice when `needs_review` escalated the pick.
-    pub escalated_from: Option<String>,
 }
 
 impl RouteDiagnostics {
@@ -487,10 +484,8 @@ impl RouteDiagnostics {
         for (key, value) in [
             ("route_policy", self.policy.map(str::to_owned)),
             ("route_eligible", self.eligible.map(|n| n.to_string())),
-            ("route_decision", self.decision.clone()),
             ("route_completion_us", self.completion_us.map(|n| n.to_string())),
             ("route_completion_samples", self.completion_samples.map(|n| n.to_string())),
-            ("route_escalated_from", self.escalated_from.clone()),
         ] {
             if let Some(value) = value {
                 text = upsert_front_matter_field(&text, key, &value)?;
@@ -1582,7 +1577,7 @@ mod tests {
         assert_eq!(ok.goals.len(), 2);
         assert_eq!(ok.steps, [PlanStep { text: "a".into(), goal: 1 }, PlanStep { text: "b".into(), goal: 2 }]);
         assert_eq!(ok.estimated_calls.map(|e| e.range()), Some(Some((2, 5))));
-        assert_eq!(ok.difficulty(), crate::feedback::Difficulty::Easy);
+        assert_eq!(ok.difficulty(), crate::agent::difficulty::Difficulty::Easy);
         let mut one = item(goal(1), steps(1, 1));
         one["plan"]["estimated_calls"] = json!({"max": 3});
         assert_eq!(plan_from_value(&one, "").unwrap().estimated_calls.map(|e| e.range()), Some(Some((3, 3))));
@@ -1640,7 +1635,7 @@ mod tests {
 
     #[test]
     fn difficulty_follows_the_step_count() {
-        use crate::feedback::Difficulty::*;
+        use crate::agent::difficulty::Difficulty::*;
         for (n, d) in [(1, Easy), (4, Easy), (5, Medium), (8, Medium), (9, Hard), (12, Hard)] {
             assert_eq!(plan_from_value(&item(goal(1), steps(n, 1)), "").unwrap().difficulty(), d, "{n} steps");
         }

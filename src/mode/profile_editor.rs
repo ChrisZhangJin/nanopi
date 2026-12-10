@@ -14,16 +14,13 @@
 //!    orchestrator. Disabled models also offer `account/*` rows and any
 //!    typed `account/model` rule.
 //! 4. **Work preference** — Auto / Fast / High Quality radio.
-//! 5. **Decision service** — URL, model, key env var and timeout fields,
-//!    validated inline with [`DecisionService::validate`]; `Remove`.
-//! 6. **Review** — old → new diff, warnings, `Back` `Cancel` `Save`
+//! 5. **Review** — old → new diff, warnings, `Back` `Cancel` `Save`
 //!    (focus starts on Back). Saving is done by the TUI with the same
 //!    validation and write path as the text setup
 //!    ([`crate::wizard::save_profile_setup`]).
-//! 7. **Done** — saved path, endpoint check and activation note.
+//! 6. **Done** — saved path, endpoint check and activation note.
 //!
-//! The overlay never shows secrets: only the *name* of the decision key
-//! variable, and URL userinfo is masked. Keys go through
+//! The overlay never shows secrets. Keys go through
 //! [`ProfileEditor::handle_key`]; the TUI acts on the returned
 //! [`EditorEvent`].
 
@@ -38,7 +35,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Widget, Wrap};
 
 use super::overlay::{button, dim, follow, frame};
-use crate::config::{DecisionService, WorkPreference};
+use crate::config::WorkPreference;
 use crate::mode::agents_strip::{display_width, sanitize, truncate_to_width};
 use crate::provider::latency::Stats;
 use crate::wizard::{ProfileAnswers, ProfileCurrent};
@@ -52,11 +49,10 @@ pub(crate) enum Section {
     Orchestrator,
     Workers,
     Preference,
-    Decision,
     Disabled,
 }
 
-const SECTIONS: [Section; 5] = [Section::Orchestrator, Section::Workers, Section::Preference, Section::Decision, Section::Disabled];
+const SECTIONS: [Section; 4] = [Section::Orchestrator, Section::Workers, Section::Preference, Section::Disabled];
 
 impl Section {
     fn label(self) -> &'static str {
@@ -64,23 +60,16 @@ impl Section {
             Self::Orchestrator => "Orchestrator model",
             Self::Workers => "Workers",
             Self::Preference => "Work preference",
-            Self::Decision => "Decision service",
             Self::Disabled => "Disabled models",
         }
     }
 }
 
 const PREFERENCES: [(WorkPreference, &str); 3] = [
-    (WorkPreference::Auto, "random among eligible workers, or the decision service picks when configured"),
+    (WorkPreference::Auto, "random among eligible workers"),
     (WorkPreference::Fast, "lowest measured response time first; unmeasured models sort after"),
     (WorkPreference::HighQuality, "curated Frontier models first, then all others"),
 ];
-
-const FIELDS: [&str; 4] = ["Base URL", "Model", "Key env var", "Timeout ms"];
-/// Decision form focus positions after the four fields.
-const F_APPLY: usize = 4;
-const F_REMOVE: usize = 5;
-const F_BACK: usize = 6;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReviewButton {
@@ -95,7 +84,6 @@ pub(crate) enum Screen {
     /// Orchestrator, Workers or Disabled.
     Pick(Section),
     Preference,
-    Decision,
     Review,
     /// Discard unsaved changes? `true` when "Discard" has focus.
     Discard(bool),
@@ -151,53 +139,6 @@ struct Picker {
     chosen: Vec<String>,
 }
 
-#[derive(Default)]
-struct Form {
-    fields: [String; 4],
-    focus: usize,
-    error: Option<String>,
-}
-
-impl Form {
-    fn from(d: Option<&DecisionService>) -> Self {
-        let mut f = Self::default();
-        if let Some(d) = d {
-            f.fields = [
-                d.base_url.clone(),
-                d.model.clone().unwrap_or_default(),
-                d.key_env.clone().unwrap_or_default(),
-                d.timeout_ms.map(|t| t.to_string()).unwrap_or_default(),
-            ];
-        }
-        f
-    }
-
-    fn empty(&self) -> bool {
-        self.fields.iter().all(|f| f.trim().is_empty())
-    }
-
-    /// The service the fields describe; `Ok(None)` when all are empty.
-    fn build(&self) -> Result<Option<DecisionService>, String> {
-        if self.empty() {
-            return Ok(None);
-        }
-        let [url, model, key, timeout] = self.fields.each_ref().map(|f| f.trim());
-        let timeout_ms = if timeout.is_empty() {
-            None
-        } else {
-            Some(timeout.parse::<u64>().map_err(|_| "Timeout must be whole milliseconds (50-30000), or empty for the default".to_string())?)
-        };
-        let d = DecisionService {
-            base_url: url.into(),
-            model: (!model.is_empty()).then(|| model.to_string()),
-            key_env: (!key.is_empty()).then(|| key.to_string()),
-            timeout_ms,
-        };
-        d.validate().map_err(|e| e.replace("[orchestrator.decision] ", "Decision service "))?;
-        Ok(Some(d))
-    }
-}
-
 pub(crate) struct ProfileEditor {
     name: String,
     create: bool,
@@ -209,13 +150,11 @@ pub(crate) struct ProfileEditor {
     model: Option<String>,
     pool: Vec<String>,
     preference: WorkPreference,
-    decision: Option<DecisionService>,
     disabled: Vec<String>,
     // View.
     screen: Screen,
     cursor: usize,
     picker: Picker,
-    form: Form,
     pref_cursor: usize,
     focus: ReviewButton,
     scroll: usize,
@@ -232,18 +171,6 @@ fn typed(k: &KeyEvent) -> Option<char> {
     match k.code {
         KeyCode::Char(c) if !k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) && !c.is_control() => Some(c),
         _ => None,
-    }
-}
-
-/// `scheme://user:pass@host/…` → `scheme://•••@host/…`: never echo
-/// credentials someone pasted into the URL field.
-fn mask_userinfo(url: &str) -> String {
-    let Some(start) = url.find("://").map(|i| i + 3) else { return url.to_string() };
-    let rest = &url[start..];
-    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    match rest[..end].rfind('@') {
-        Some(at) => format!("{}•••{}", &url[..start], &rest[at..]),
-        None => url.to_string(),
     }
 }
 
@@ -273,7 +200,6 @@ impl ProfileEditor {
         let model = current.model.clone();
         let pool = current.pool.clone().unwrap_or_default();
         let preference = current.preference.unwrap_or(WorkPreference::Auto);
-        let decision = current.decision.clone();
         let disabled = current.disabled.clone();
         Self {
             name,
@@ -285,12 +211,10 @@ impl ProfileEditor {
             model,
             pool,
             preference,
-            decision,
             disabled,
             screen: Screen::Home,
             cursor: 0,
             picker: Picker::default(),
-            form: Form::default(),
             pref_cursor: 0,
             focus: ReviewButton::Back,
             scroll: 0,
@@ -339,7 +263,6 @@ impl ProfileEditor {
             Section::Workers => self.pool_changed(),
             // An unset preference saves as Auto; only a real choice is an edit.
             Section::Preference => self.preference != self.current.preference.unwrap_or(WorkPreference::Auto),
-            Section::Decision => self.decision != self.current.decision,
             Section::Disabled => !same_set(&self.disabled, &self.current.disabled),
         }
     }
@@ -361,9 +284,6 @@ impl ProfileEditor {
     /// Non-blocking notes shown on the review screen.
     fn warnings(&self) -> Vec<String> {
         let mut out = Vec::new();
-        if self.decision.is_some() && self.preference != WorkPreference::Auto {
-            out.push(format!("The decision service is kept but only consulted with Auto (preference is {}).", self.preference.label()));
-        }
         let disabled_by = |id: &str| -> Option<&String> {
             let m = self.models.iter().find(|m| m.id == id)?;
             self.disabled.iter().find(|r| rule_matches(r, m))
@@ -395,14 +315,13 @@ impl ProfileEditor {
         }
         let model = if self.create || self.changed(Section::Orchestrator) { self.model.clone() } else { None };
         let pool = (self.create || self.pool_changed()).then(|| self.pool.clone());
-        let decision = self.changed(Section::Decision).then(|| self.decision.clone());
         let disabled = self.changed(Section::Disabled).then(|| {
             let mut d = self.disabled.clone();
             d.sort();
             d.dedup();
             d
         });
-        Ok(ProfileAnswers { model, pool, decision, preference: self.preference, disabled })
+        Ok(ProfileAnswers { model, pool, preference: self.preference, disabled })
     }
 
     /// Catalogue order, then entries the catalogue does not list.
@@ -433,7 +352,6 @@ impl ProfileEditor {
             Screen::Home => return self.home_key(k),
             Screen::Pick(s) => self.pick_key(s, k),
             Screen::Preference => self.preference_key(k),
-            Screen::Decision => self.decision_key(k),
             Screen::Review => return self.review_key(k),
             Screen::Discard(yes) => match k.code {
                 KeyCode::Left | KeyCode::Right | KeyCode::Tab | KeyCode::BackTab => self.screen = Screen::Discard(!yes),
@@ -493,10 +411,6 @@ impl ProfileEditor {
             Section::Preference => {
                 self.pref_cursor = PREFERENCES.iter().position(|(p, _)| *p == self.preference).unwrap_or(0);
                 self.screen = Screen::Preference;
-            }
-            Section::Decision => {
-                self.form = Form::from(self.decision.as_ref());
-                self.screen = Screen::Decision;
             }
         }
     }
@@ -693,46 +607,6 @@ impl ProfileEditor {
         }
     }
 
-    fn decision_key(&mut self, k: KeyEvent) {
-        let f = &mut self.form;
-        let on_field = f.focus < FIELDS.len();
-        if ctrl(&k, 'u') && on_field {
-            f.fields[f.focus].clear();
-            f.error = None;
-            return;
-        }
-        match k.code {
-            KeyCode::Esc => self.back_home(),
-            KeyCode::Up | KeyCode::BackTab => f.focus = (f.focus + F_BACK) % (F_BACK + 1),
-            KeyCode::Down | KeyCode::Tab => f.focus = (f.focus + 1) % (F_BACK + 1),
-            KeyCode::Left if !on_field => f.focus = (f.focus - 1).max(F_APPLY),
-            KeyCode::Right if !on_field => f.focus = (f.focus + 1).min(F_BACK),
-            KeyCode::Backspace if on_field => {
-                f.fields[f.focus].pop();
-                f.error = None;
-            }
-            KeyCode::Enter if on_field => f.focus += 1,
-            KeyCode::Enter if f.focus == F_APPLY => match f.build() {
-                Ok(d) => {
-                    self.decision = d;
-                    self.back_home();
-                }
-                Err(e) => f.error = Some(e),
-            },
-            KeyCode::Enter if f.focus == F_REMOVE => {
-                self.decision = None;
-                self.back_home();
-            }
-            KeyCode::Enter => self.back_home(),
-            _ => {
-                if let (true, Some(c)) = (on_field, typed(&k)) {
-                    f.fields[f.focus].push(c);
-                    f.error = None;
-                }
-            }
-        }
-    }
-
     fn review_key(&mut self, k: KeyEvent) -> EditorEvent {
         match k.code {
             KeyCode::Left | KeyCode::BackTab => {
@@ -771,10 +645,6 @@ impl ProfileEditor {
             Screen::Pick(_) => {
                 let q = format!("{}{}", self.picker.query, line.trim());
                 self.set_query(q);
-            }
-            Screen::Decision if self.form.focus < FIELDS.len() => {
-                self.form.fields[self.form.focus].push_str(line.trim());
-                self.form.error = None;
             }
             _ => {}
         }
@@ -831,7 +701,6 @@ impl ProfileEditor {
                 Span::raw("  "),
                 button("Discard changes", yes, Color::Yellow),
             ])),
-            Screen::Decision => Some(self.form_buttons()),
             _ => None,
         };
         if let Some(f) = footer {
@@ -843,7 +712,6 @@ impl ProfileEditor {
         let (lines, cursor_line) = match self.screen {
             Screen::Home => self.home_lines(compact),
             Screen::Preference => self.preference_lines(compact),
-            Screen::Decision => (self.decision_lines(compact), None),
             Screen::Review => (self.review_lines(), None),
             Screen::Discard(_) => (self.discard_lines(), None),
             Screen::Done => (self.done_lines(), None),
@@ -868,7 +736,6 @@ impl ProfileEditor {
             Screen::Pick(Section::Workers) => "worker pool",
             Screen::Pick(_) => "disabled models",
             Screen::Preference => "work preference",
-            Screen::Decision => "decision service (Auto only)",
             Screen::Review => "review changes · nothing is written yet",
             Screen::Discard(_) => "discard changes?",
             Screen::Done => "saved",
@@ -884,8 +751,6 @@ impl ProfileEditor {
             (Screen::Pick(_), false) => "type to filter · ↑↓ · Space toggle · ^A select shown · ^R clear shown · Tab snapshots · Enter done · Esc discard",
             (Screen::Pick(_), true) => "filter · Space toggle · ^A/^R shown · Enter done · Esc",
             (Screen::Preference, _) => "↑↓ move · Enter/Space choose · Esc back",
-            (Screen::Decision, false) => "Tab/↑↓ field · type to edit · Ctrl+U clear field · Enter next/activate · Esc back (discard)",
-            (Screen::Decision, true) => "Tab field · Enter next · ^U clear · Esc back",
             (Screen::Review, false) => "←→/Tab choose action · Enter activate · ↑↓ scroll · Esc back",
             (Screen::Review, true) => "←→ action · Enter · Esc back",
             (Screen::Discard(_), _) => "←→ choose · Enter activate · Esc keep editing",
@@ -900,17 +765,6 @@ impl ProfileEditor {
             Section::Workers if self.pool.is_empty() => "inherit orchestrator (no pool)".into(),
             Section::Workers => format!("{} selected: {}", self.pool.len(), list_summary(&self.pool, 3)),
             Section::Preference => self.preference.label().into(),
-            Section::Decision => {
-                let base = match &self.decision {
-                    None => "none (Auto picks at random)".to_string(),
-                    Some(d) => format!(
-                        "{}{}",
-                        sanitize(&d.display()),
-                        d.key_env.as_deref().map(|k| format!(" · key ${}", sanitize(k))).unwrap_or_default()
-                    ),
-                };
-                if self.preference != WorkPreference::Auto && self.decision.is_some() { format!("{base} · unused unless Auto") } else { base }
-            }
             Section::Disabled if self.disabled.is_empty() => "none".into(),
             Section::Disabled => format!("{}: {}", self.disabled.len(), list_summary(&self.disabled, 3)),
         }
@@ -1151,89 +1005,7 @@ impl ProfileEditor {
                 lines.push(Line::from(vec![marker, radio, label, Span::styled(format!(" {why}"), dim())]));
             }
         }
-        if self.decision.is_some() {
-            lines.push(Line::raw(""));
-            lines.push(Line::styled("  A decision service is configured; it is only consulted with Auto.", dim()));
-        }
         (lines, Some(cursor_line))
-    }
-
-    fn decision_lines(&self, compact: bool) -> Vec<Line<'static>> {
-        let f = &self.form;
-        let mut lines = vec![Line::styled(
-            if compact { "  Optional SystemOne picker for Auto." } else { "  Optional SystemOne service that picks among eligible workers when the preference is Auto." },
-            dim(),
-        )];
-        let label_w = FIELDS.iter().map(|l| l.len()).max().unwrap_or(0);
-        for (i, label) in FIELDS.iter().enumerate() {
-            let on = f.focus == i;
-            let raw = &f.fields[i];
-            let value = if i == 0 { mask_userinfo(raw) } else { raw.clone() };
-            let value = sanitize(&value);
-            let placeholder = match i {
-                0 => "https://decision.example",
-                1 => "optional; leave empty (a self-hosted SystemOne rejects other ids)",
-                2 => "optional, e.g. DECISION_API_KEY (the name, never the key)",
-                _ => "optional, 50-30000 (default 3000)",
-            };
-            let mut spans = vec![
-                Span::styled(if on { " ▸ " } else { "   " }, Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
-                Span::styled(format!("{label:<label_w$}  "), if on { Style::default().add_modifier(Modifier::BOLD) } else { Style::default() }),
-            ];
-            if value.is_empty() && !on {
-                spans.push(Span::styled(placeholder.to_string(), dim()));
-            } else {
-                spans.push(Span::styled(value, Style::default().fg(Color::Cyan)));
-                if on {
-                    spans.push(Span::styled("▏", Style::default().fg(Color::Cyan)));
-                }
-            }
-            if i == 2 && !raw.trim().is_empty() && !compact {
-                let set = std::env::var_os(raw.trim()).is_some();
-                spans.push(Span::styled(if set { "  (set in this environment)" } else { "  (not set in this environment)" }, dim()));
-            }
-            lines.push(Line::from(spans));
-        }
-        lines.push(Line::raw(""));
-        let status = match (&f.error, f.build()) {
-            (Some(e), _) => Line::styled(format!("  ✗ {e}"), Style::default().fg(Color::Red)),
-            (None, Err(e)) => Line::styled(format!("  … {e}"), Style::default().fg(Color::Yellow)),
-            (None, Ok(None)) => Line::styled("  Empty: Apply (or Remove) leaves no decision service; Auto picks at random.", dim()),
-            (None, Ok(Some(d))) => Line::styled(format!("  ✓ valid: {}", sanitize(&d.display())), Style::default().fg(Color::Green)),
-        };
-        lines.push(status);
-        if self.preference != WorkPreference::Auto {
-            lines.push(Line::styled(format!("  Note: preference is {}; this is only used with Auto.", self.preference.label()), dim()));
-        }
-        lines
-    }
-
-    fn form_buttons(&self) -> Line<'static> {
-        let f = self.form.focus;
-        Line::from(vec![
-            Span::raw("  "),
-            button("Apply", f == F_APPLY, Color::Green),
-            Span::raw("  "),
-            button("Remove service", f == F_REMOVE, Color::Yellow),
-            Span::raw("  "),
-            button("Back", f == F_BACK, Color::Cyan),
-        ])
-    }
-
-    fn decision_text(d: Option<&DecisionService>) -> String {
-        d.map_or_else(
-            || "none".into(),
-            |d| {
-                let mut s = sanitize(&d.display());
-                if let Some(k) = &d.key_env {
-                    s.push_str(&format!(" · key ${}", sanitize(k)));
-                }
-                if let Some(t) = d.timeout_ms {
-                    s.push_str(&format!(" · {t} ms"));
-                }
-                s
-            },
-        )
     }
 
     fn review_lines(&self) -> Vec<Line<'static>> {
@@ -1247,7 +1019,6 @@ impl ProfileEditor {
                 if self.pool.is_empty() { "inherit orchestrator".into() } else { list_summary(&self.pool, 6) },
             ),
             (Section::Preference, self.current.preference.map_or_else(|| "unset (Auto)".into(), |p| p.label().into()), self.preference.label().into()),
-            (Section::Decision, Self::decision_text(self.current.decision.as_ref()), Self::decision_text(self.decision.as_ref())),
             (
                 Section::Disabled,
                 if self.current.disabled.is_empty() { none() } else { list_summary(&self.current.disabled, 6) },
@@ -1379,7 +1150,6 @@ pub(crate) mod tests {
             ProfileCurrent {
                 model: Some("office/claude-opus-5-5".into()),
                 pool: Some(vec!["home/qwen3-max".into()]),
-                decision: None,
                 preference: Some(WorkPreference::Auto),
                 disabled: vec![],
             },
@@ -1401,7 +1171,7 @@ pub(crate) mod tests {
         let e = editor();
         let text = render(&e, 110, 20);
         for want in ["Orchestrator model", "office/claude-opus-5-5", "Workers", "1 selected: home/qwen3-max", "Work preference", "Auto",
-            "Decision service", "none (Auto picks at random)", "Disabled models", "Review changes", "Esc close"] {
+            "Disabled models", "Review changes", "Esc close"] {
             assert!(text.contains(want), "missing {want:?}:\n{text}");
         }
         assert!(!e.dirty());
@@ -1464,14 +1234,14 @@ pub(crate) mod tests {
         assert!(render(&e, 120, 24).contains("home/glm-5"));
         let a = e.answers().unwrap();
         assert_eq!(a.model.as_deref(), Some("home/glm-5"));
-        assert!(a.pool.is_none() && a.decision.is_none() && a.disabled.is_none());
+        assert!(a.pool.is_none() && a.disabled.is_none());
     }
 
     #[test]
     fn untouched_editor_keeps_everything() {
         let e = editor();
         let a = e.answers().unwrap();
-        assert!(a.model.is_none() && a.pool.is_none() && a.decision.is_none() && a.disabled.is_none());
+        assert!(a.model.is_none() && a.pool.is_none() && a.disabled.is_none());
         assert_eq!(a.preference, WorkPreference::Auto);
     }
 
@@ -1530,7 +1300,8 @@ pub(crate) mod tests {
     #[test]
     fn disabled_models_offer_account_wildcards_and_typed_rules() {
         let mut e = editor();
-        for _ in 0..4 {
+        // Home order: Orchestrator, Workers, Work preference, Disabled models.
+        for _ in 0..3 {
             e.handle_key(key(KeyCode::Down));
         }
         e.handle_key(key(KeyCode::Enter));
@@ -1553,67 +1324,6 @@ pub(crate) mod tests {
         e.handle_key(key(KeyCode::Char('r')));
         let text = render(&e, 120, 30);
         assert!(text.contains("matches disabled rule office/*"), "{text}");
-    }
-
-    #[test]
-    fn decision_form_validates_inline_and_never_echoes_credentials() {
-        let mut e = editor();
-        for _ in 0..3 {
-            e.handle_key(key(KeyCode::Down));
-        }
-        e.handle_key(key(KeyCode::Enter));
-        assert_eq!(e.screen(), &Screen::Decision);
-        typ(&mut e, "https://user:hunter2@decide.example");
-        let text = render(&e, 120, 24);
-        assert!(!text.contains("hunter2") && text.contains("https://•••@decide.example"), "{text}");
-        assert!(text.contains("must not contain credentials"), "{text}");
-        e.handle_key(ctrl_key('u'));
-        typ(&mut e, "https://decide.example");
-        e.handle_key(key(KeyCode::Enter)); // → model
-        typ(&mut e, "jev-1");
-        e.handle_key(key(KeyCode::Enter)); // → key env
-        typ(&mut e, "sk-not-a-name!");
-        e.handle_key(key(KeyCode::Enter)); // → timeout
-        typ(&mut e, "200");
-        e.handle_key(key(KeyCode::Enter)); // → Apply
-        e.handle_key(key(KeyCode::Enter));
-        assert_eq!(e.screen(), &Screen::Decision, "invalid key env blocks Apply");
-        assert!(render(&e, 120, 24).contains("key_env must name an environment variable"));
-        // Fix the key env name.
-        e.handle_key(key(KeyCode::Up));
-        e.handle_key(key(KeyCode::Up));
-        e.handle_key(ctrl_key('u'));
-        typ(&mut e, "DECIDE_KEY");
-        assert!(render(&e, 120, 24).contains("✓ valid: jev-1 @ decide.example"));
-        e.handle_key(key(KeyCode::Tab));
-        e.handle_key(key(KeyCode::Tab));
-        e.handle_key(key(KeyCode::Enter));
-        assert_eq!(e.screen(), &Screen::Home);
-        let a = e.answers().unwrap();
-        let d = a.decision.unwrap().unwrap();
-        assert_eq!((d.base_url.as_str(), d.model(), d.key_env.as_deref(), d.timeout_ms), ("https://decide.example", Some("jev-1"), Some("DECIDE_KEY"), Some(200)));
-        // Remove it again.
-        e.handle_key(key(KeyCode::Enter));
-        for _ in 0..5 {
-            e.handle_key(key(KeyCode::Down));
-        }
-        e.handle_key(key(KeyCode::Enter));
-        assert!(e.answers().unwrap().decision.is_none(), "back to the stored (none)");
-    }
-
-    #[test]
-    fn decision_form_model_is_optional() {
-        let f = |fields: [&str; 4]| Form { fields: fields.map(String::from), focus: 0, error: None };
-        let d = f(["https://decide.example", "", "SYSTEMONE_TOKEN", ""]).build().unwrap().unwrap();
-        assert_eq!((d.model.as_deref(), d.key_env.as_deref(), d.display().as_str()), (None, Some("SYSTEMONE_TOKEN"), "decide.example"));
-        let d = f(["https://decide.example", "  ", "", "30000"]).build().unwrap().unwrap();
-        assert_eq!((d.model, d.timeout_ms), (None, Some(30_000)));
-        assert!(f(["https://decide.example", "", "", "30001"]).build().unwrap_err().contains("between 50 and 30000"));
-        // A stored service without a model opens with an empty model field and round-trips.
-        let stored = DecisionService { base_url: "http://h".into(), model: None, key_env: None, timeout_ms: None };
-        let form = Form::from(Some(&stored));
-        assert_eq!(form.fields[1], "");
-        assert_eq!(form.build().unwrap(), Some(stored));
     }
 
     #[test]
