@@ -138,19 +138,7 @@ pub(crate) fn display_width(s: &str) -> usize {
 }
 
 /// Format an elapsed [`std::time::Duration`] as "Ns" / "MmSSs" / "HhMMm".
-pub(crate) fn format_elapsed(secs: u64) -> String {
-    if secs < 60 {
-        format!("{secs}s")
-    } else if secs < 3600 {
-        let m = secs / 60;
-        let s = secs % 60;
-        format!("{m}m{s:02}s")
-    } else {
-        let h = secs / 3600;
-        let m = (secs % 3600) / 60;
-        format!("{h}h{m:02}m")
-    }
-}
+pub(crate) use crate::util::duration::hms as format_elapsed;
 
 /// Cached, display-ready state for one agent. All fields are populated by
 /// [`AgentsView::refresh`]; nothing here is read from disk by draw code.
@@ -859,6 +847,74 @@ pub struct AgentsView {
     wrap_width: std::cell::Cell<u16>,
     /// Terminal rows at the last detailed draw; caps the wrapped rows.
     wrap_term_rows: std::cell::Cell<u16>,
+    /// Latest watchdog result or heartbeat, for the strip's bottom row.
+    watch: WatchStatus,
+}
+
+/// How long a scan's own line (a warning or a `cleared`) stays on the
+/// watchdog row before a current info finding or the heartbeat may
+/// replace it. A newer line always replaces it at once.
+pub const WATCH_EVENT_HOLD: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The strip's bottom row: the most recent watchdog result
+/// (`watchdog 11:04 · a1: headers_slow 62s`) or, with nothing found, a
+/// heartbeat (`watchdog ✓ 11:04 · checked 1 agent`). Fed by the TUI after
+/// each real scan; display only — notifications are unaffected.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WatchStatus {
+    /// Latest result text, whether it is a warning, and its local HH:MM.
+    finding: Option<(String, bool, String)>,
+    /// When `finding` came from a scan line (warning or `cleared`).
+    event_at: Option<Instant>,
+    /// Last real check: local HH:MM and how many agents it covered.
+    checked: Option<(String, usize)>,
+}
+
+impl WatchStatus {
+    /// Record one real scan. `lines` are the scan's own lines (warnings,
+    /// `cleared`), `info` the current info finding if any, `active` whether
+    /// any finding (info or warning) is still current, `checked` how many
+    /// live agents the scan covered and `clock` the local `HH:MM`.
+    pub fn record(
+        &mut self,
+        lines: &[(String, crate::watchdog::Tone)],
+        info: Option<String>,
+        active: bool,
+        checked: usize,
+        now: Instant,
+        clock: &str,
+    ) {
+        use crate::watchdog::Tone;
+        self.checked = Some((clock.to_string(), checked));
+        let newest = lines.iter().rev().find(|(_, t)| *t == Tone::Warn).or(lines.last());
+        if let Some((text, tone)) = newest {
+            let text = text.trim_start_matches(['⊙', '⚠']).trim_start();
+            self.finding = Some((sanitize(text), *tone == Tone::Warn, clock.to_string()));
+            self.event_at = Some(now);
+            return;
+        }
+        if self.event_at.is_some_and(|t| now.saturating_duration_since(t) < WATCH_EVENT_HOLD) {
+            return;
+        }
+        if let Some(info) = info {
+            self.finding = Some((sanitize(&info), false, clock.to_string()));
+            self.event_at = None;
+        } else if !active {
+            self.finding = None;
+            self.event_at = None;
+        }
+        // Otherwise a warning is still current: it stays shown.
+    }
+
+    /// The row's text and whether it is a warning (yellow; else grey).
+    /// `None` before the first scan.
+    pub fn line(&self) -> Option<(String, bool)> {
+        if let Some((text, warn, at)) = &self.finding {
+            return Some((format!("watchdog {at} · {text}"), *warn));
+        }
+        let (at, n) = self.checked.as_ref()?;
+        Some((format!("watchdog ✓ {at} · checked {n} agent{}", if *n == 1 { "" } else { "s" }), false))
+    }
 }
 
 impl AgentsView {
@@ -882,6 +938,23 @@ impl AgentsView {
     /// last `LiveView` into its `AgentInfo`. Only `live` is written there.
     pub fn agents_mut(&mut self) -> &mut [AgentInfo] {
         &mut self.agents
+    }
+
+    /// Latest watchdog result for the strip's bottom row.
+    pub fn watch(&self) -> &WatchStatus {
+        &self.watch
+    }
+
+    pub fn watch_mut(&mut self) -> &mut WatchStatus {
+        &mut self.watch
+    }
+
+    /// Rows the watchdog line adds under the agent rows: one when there is
+    /// something to show and an agent is running, else none. Callers that
+    /// lack room (short terminal, small area) drop it before anything else.
+    pub fn watch_rows(&self) -> u16 {
+        let running = self.agents.iter().any(|a| a.state == AgentState::Running);
+        u16::from(running && self.watch.line().is_some())
     }
 
     /// Agents still queued or running (the rest are lingering after
@@ -1061,11 +1134,20 @@ pub fn detailed_strip_height(view: &AgentsView) -> u16 {
 /// agent panel draws the strip in the narrower left column of its split,
 /// so the dock height must be derived from that width rather than from
 /// the previous full-width draw.
+///
+/// On a detailed-size terminal this includes the watchdog row
+/// ([`AgentsView::watch_rows`]); `draw_agents_strip` draws it only when
+/// the area has a row left over after everything this counts above it.
 pub fn detailed_strip_height_at(view: &AgentsView, width: u16) -> u16 {
+    agent_rows_height_at(view, width, Instant::now()) + view.watch_rows()
+}
+
+/// [`detailed_strip_height_at`] without the watchdog row.
+fn agent_rows_height_at(view: &AgentsView, width: u16, now: Instant) -> u16 {
     let base = detailed_base_height(view);
     if view.len() > 3 { return base; }
     let cap = view.wrap_term_rows.get() / WRAP_ROWS_TERM_DIVISOR;
-    base + detail_wrap_rows(view, width as usize, Instant::now()).min(cap)
+    base + detail_wrap_rows(view, width as usize, now).min(cap)
 }
 
 /// Wrapped activity rows never take more than 1/N of the terminal, so a
@@ -1803,6 +1885,20 @@ pub fn draw_agents_strip(buf: &mut Buffer, area: Rect, view: &AgentsView, opts: 
     // measured from these cells (see `detailed_strip_height_at`), and in
     // the panel split that width is the narrower left column.
     view.note_draw_area(area.width, opts.term_rows);
+    // The watchdog row sits at the very bottom, only on a detailed-size
+    // terminal and only when the area holds every agent row (and wrap
+    // row) the dock height counted above it: short of room it is the
+    // first thing to go. Same rule as `detailed_strip_height_at`.
+    let watch = view.watch.line().filter(|_| {
+        view.watch_rows() > 0 && opts.term_rows >= DETAIL_TERM_ROWS
+            && area.height > agent_rows_height_at(view, area.width, opts.now)
+    });
+    if let Some((text, warn)) = &watch {
+        let y = area.y + area.height - 1;
+        let style = Style::default().fg(if *warn { Color::Yellow } else { Color::DarkGray });
+        buf.set_string(area.x, y, truncate_to_width(text, width), style);
+    }
+    let area = if watch.is_some() { Rect { height: area.height - 1, ..area } } else { area };
     let detailed = opts.term_rows >= DETAIL_TERM_ROWS && view.len() <= 3
         && area.height >= detailed_base_height(view);
     // Rows left for wrapped activity labels; any beyond the area are dropped.
@@ -1960,6 +2056,93 @@ mod tests {
         assert!(line.contains("██░░░░░░ 1/4"), "{line}");
         let detail = expanded_detail_lines(&view, 100, now).join("\n");
         assert!(detail.contains("✓ 3. step 3") && detail.contains("○ 1. step 1"), "{detail}");
+    }
+
+    fn watch_view(state: AgentState) -> (tempfile::TempDir, AgentsView) {
+        let d = tmp_dir();
+        let e = entry("a1", state, Instant::now(), d.path().to_path_buf());
+        let mut view = AgentsView::new();
+        view.refresh(&[e], Instant::now());
+        (d, view)
+    }
+
+    fn watch_draw(view: &AgentsView, area: Rect, term_rows: u16) -> Buffer {
+        let mut buf = Buffer::empty(area);
+        let opts = StripOpts { expanded: false, term_rows, toggle_key_label: "Ctrl+G".into(), now: Instant::now() };
+        draw_agents_strip(&mut buf, area, view, &opts);
+        buf
+    }
+
+    /// A finding shows as `watchdog HH:MM · <text>`; Warn is yellow, the
+    /// rest grey; a newer line replaces it; with none the heartbeat shows.
+    #[test]
+    fn watch_row_shows_latest_finding_or_heartbeat() {
+        use crate::watchdog::Tone;
+        let t0 = Instant::now();
+        let mut w = WatchStatus::default();
+        assert_eq!(w.line(), None, "nothing before the first scan");
+        // Heartbeat, singular and plural.
+        w.record(&[], None, false, 1, t0, "11:04");
+        assert_eq!(w.line(), Some(("watchdog ✓ 11:04 · checked 1 agent".into(), false)));
+        w.record(&[], None, false, 2, t0, "11:05");
+        assert_eq!(w.line(), Some(("watchdog ✓ 11:05 · checked 2 agents".into(), false)));
+        // A current info finding.
+        w.record(&[], Some("a1: headers_slow 62s".into()), true, 1, t0, "11:06");
+        assert_eq!(w.line(), Some(("watchdog 11:06 · a1: headers_slow 62s".into(), false)));
+        // A warning line: yellow, glyph dropped; held while still current.
+        let warn = vec![("⊙ a1: no heartbeat for 3m01s".to_string(), Tone::Warn)];
+        w.record(&warn, None, true, 1, t0, "11:07");
+        assert_eq!(w.line(), Some(("watchdog 11:07 · a1: no heartbeat for 3m01s".into(), true)));
+        let later = t0 + WATCH_EVENT_HOLD + std::time::Duration::from_secs(1);
+        w.record(&[], None, true, 1, later, "11:09");
+        assert_eq!(w.line().unwrap().1, true, "a current warning stays shown");
+        // Cleared: grey, then the heartbeat once the hold has passed.
+        w.record(&[("⊙ a1: process_dead cleared".into(), Tone::Info)], None, false, 1, later, "11:10");
+        assert_eq!(w.line(), Some(("watchdog 11:10 · a1: process_dead cleared".into(), false)));
+        w.record(&[], None, false, 1, later + std::time::Duration::from_secs(5), "11:10");
+        assert!(w.line().unwrap().0.contains("cleared"), "held for a moment");
+        w.record(&[], None, false, 1, later + WATCH_EVENT_HOLD, "11:11");
+        assert_eq!(w.line(), Some(("watchdog ✓ 11:11 · checked 1 agent".into(), false)));
+    }
+
+    /// Drawn on the bottom row, yellow for a warning; counted in the
+    /// detailed height exactly when drawn; hidden with no running agent.
+    #[test]
+    fn watch_row_is_drawn_last_and_counted_in_the_height() {
+        use crate::watchdog::Tone;
+        let (_d, mut view) = watch_view(AgentState::Running);
+        let without = detailed_strip_height_at(&view, 80);
+        assert_eq!(view.watch_rows(), 0, "no row before the first scan");
+        view.watch_mut().record(&[("⊙ a1: no heartbeat for 3m01s".into(), Tone::Warn)], None, true, 1, Instant::now(), "11:04");
+        let h = detailed_strip_height_at(&view, 80);
+        assert_eq!(h, without + 1);
+        let area = Rect::new(0, 0, 80, h);
+        let buf = watch_draw(&view, area, 40);
+        let rows = strip_text(&buf);
+        assert!(rows[h as usize - 1].starts_with("watchdog 11:04 · a1: no heartbeat"), "{rows:#?}");
+        assert_eq!(buf[(0, h - 1)].fg, Color::Yellow);
+        assert!(rows[..h as usize - 1].iter().all(|r| !r.contains("watchdog")), "{rows:#?}");
+        // One row short: the watchdog row goes first, the agent rows stay.
+        let short = watch_draw(&view, Rect::new(0, 0, 80, h - 1), 40);
+        let short_rows = strip_text(&short);
+        assert!(!short_rows.iter().any(|r| r.contains("watchdog")), "{short_rows:#?}");
+        let mut plain = view.clone();
+        *plain.watch_mut() = WatchStatus::default();
+        assert_eq!(short_rows, strip_text(&watch_draw(&plain, Rect::new(0, 0, 80, h - 1), 40)),
+            "agent rows drawn exactly as without the watchdog row");
+        // A short terminal never shows it.
+        assert!(!strip_text(&watch_draw(&view, Rect::new(0, 0, 80, h), 20)).iter().any(|r| r.contains("watchdog")));
+        // Heartbeat is grey.
+        view.watch_mut().record(&[], None, false, 1, Instant::now() + WATCH_EVENT_HOLD, "11:05");
+        let buf = watch_draw(&view, area, 40);
+        assert!(strip_text(&buf)[h as usize - 1].starts_with("watchdog ✓ 11:05 · checked 1 agent"));
+        assert_eq!(buf[(0, h - 1)].fg, Color::DarkGray);
+        // No running agent: no row, no height.
+        let (_d3, mut queued) = watch_view(AgentState::Queued);
+        queued.watch_mut().record(&[], None, false, 1, Instant::now(), "11:05");
+        assert_eq!(queued.watch_rows(), 0);
+        let rows = strip_text(&watch_draw(&queued, Rect::new(0, 0, 80, 4), 40));
+        assert!(!rows.iter().any(|r| r.contains("watchdog")), "{rows:#?}");
     }
 
     fn strip_text(buf: &Buffer) -> Vec<String> {

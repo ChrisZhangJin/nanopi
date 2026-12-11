@@ -491,12 +491,12 @@ pub async fn run_print_mode(
                     // never waits and never claims a criterion nobody
                     // could evidence.
                     let facts = crate::goal::scout(&cwd);
-                    let criteria = match std::env::var("NANOPI_GOAL_CRITERIA") {
-                        Ok(v) if !v.trim().is_empty() => match crate::goal::parse_criteria(&v) {
-                            Ok(c) => Some(c),
-                            Err(e) => anyhow::bail!("{e}"),
-                        },
-                        _ => None,
+                    let criteria = match crate::goal::headless_criteria(
+                        std::env::var("NANOPI_GOAL_CRITERIA").ok().as_deref(),
+                        std::env::var("NANOPI_GOAL_REQUIRE_CRITERIA").ok().as_deref(),
+                    ) {
+                        Ok(c) => c,
+                        Err(e) => anyhow::bail!("{e}"),
                     };
                     let supplied = criteria.is_some();
                     let agreement = crate::goal::implicit_agreement(&condition, &facts, criteria);

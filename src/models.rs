@@ -21,13 +21,12 @@ pub(crate) fn tier_label(model: &str) -> &'static str {
     if is_frontier(model) { "Frontier" } else { "Non-frontier" }
 }
 
-/// `complete_us` is the measured mean completion time in micros, which
-/// is what `provider::latency`'s `mean_complete_us` compatibility
-/// accessor reports (storage itself is milliseconds); the display is
-/// always `avg complete N ms`.
-pub(crate) fn picker_metrics(model: &str, tags: Tags, complete_us: Option<f64>) -> String {
-    let latency = match (complete_us, tags.speed) {
-        (Some(us), _) => format!("avg complete {:.0} ms", us / 1000.0),
+/// `complete_ms` is the measured mean completion time in milliseconds
+/// (`provider::latency`'s `mean_complete_ms`); the display is always
+/// `avg complete N ms`.
+pub(crate) fn picker_metrics(model: &str, tags: Tags, complete_ms: Option<f64>) -> String {
+    let latency = match (complete_ms, tags.speed) {
+        (Some(ms), _) => format!("avg complete {ms:.0} ms"),
         (None, Some(speed)) => format!("catalogue speed {speed}/5"),
         _ => "Unknown latency".into(),
     };
@@ -1659,7 +1658,7 @@ mod frontier_tests {
     fn frontier_is_exact_and_picker_only_shows_tier_and_latency() {
         for id in ["claude-opus-5-5", "anthropic/claude-opus-5-5", "openai/gpt-5.6-sol", "deepseek-v4-pro",
             "z-ai/glm-5.4", "MiniMax-M3", "qwen/qwen3.8-max"] {
-            assert_eq!(picker_metrics(id, Tags::EMPTY, Some(42_000.0)), "Frontier · avg complete 42 ms");
+            assert_eq!(picker_metrics(id, Tags::EMPTY, Some(42.0)), "Frontier · avg complete 42 ms");
         }
         for id in ["gpt-5.4", "gpt-5.5-pro", "claude-opus-4-8", "gpt-5.6-luna", "gpt-5.6-terra",
             "openai/gpt-5.6-mini", "deepseek-v4-flash", "MiniMax-M3.1-Flash", "org/gpt-5.6",

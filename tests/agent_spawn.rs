@@ -16,6 +16,16 @@ use nanopi::tool::agent::{
 };
 use nanopi::tool::agent_ctl::SendMessageTool;
 
+mod common;
+
+/// `with_contract` from tests/common/mod.rs: the minimal goals+plan every
+/// dispatch must carry since the goal/step contract (see `parse_item`).
+/// Kept here so a fixture that drops the contract fails with a clear
+/// panic instead of the tool's "`goals` is required" in-band error.
+fn dispatch(args: serde_json::Value) -> serde_json::Value {
+    common::with_contract(args)
+}
+
 /// Serve the same SSE body to every request (copied from print_mode_e2e).
 fn spawn_sse_server(chunks: Vec<String>) -> u16 {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
@@ -238,7 +248,7 @@ async fn background_dispatch_does_not_block_caller() {
     let tool = AgentTool::with_parts(reg.clone(), spec, program);
 
     let ctx = ToolContext { cwd: cwd.clone() };
-    let args = serde_json::json!({"task": "BG-TASK", "background": true});
+    let args = dispatch(serde_json::json!({"task": "BG-TASK", "background": true}));
     let out = tool.execute(args, &ctx).await.expect("in-band dispatch");
     assert!(!out.is_error, "{}", out.content);
     let v: serde_json::Value = serde_json::from_str(&out.content).expect("json envelope");
@@ -273,9 +283,35 @@ async fn background_dispatch_does_not_block_caller() {
 
 static CONTINUATION_SPEC_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// The previous attempt's report, archived next to `report.md` by
+/// `spawn_continue_background` (`archive_attempt_report`) instead of
+/// being merged into the new report.
+fn archived_attempt_report(dir: &std::path::Path, reason: &str) -> String {
+    let prefix = format!("report-{reason}-");
+    let mut found: Vec<PathBuf> = std::fs::read_dir(dir)
+        .expect("agent dir")
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.to_string_lossy().rsplit('/').next().is_some_and(|n| {
+                    n.starts_with(&prefix) && n.ends_with(".md")
+                })
+        })
+        .collect();
+    assert_eq!(
+        found.len(),
+        1,
+        "exactly one archived {reason} report expected in {}",
+        dir.display()
+    );
+    std::fs::read_to_string(found.pop().unwrap()).expect("read archived report")
+}
+
 /// CTL-06/D-05: `send_message` to a finished agent re-runs it under the
-/// same id and dir; the previous report.md is kept, with the new run's
-/// report appended after a `## Continued` marker.
+/// same id and dir; the previous report.md is archived beside it as
+/// `report-continued-<uuid>.md` and report.md carries the new run's
+/// report.
 #[tokio::test]
 async fn continue_finished_agent_same_id() {
     let port = spawn_sse_server(vec![delta("- [x] task — FIRST-ANSWER"), finish("stop")]);
@@ -330,13 +366,16 @@ async fn continue_finished_agent_same_id() {
     assert!(brief.contains("do more on the original route"), "{brief}");
 
     let final_report = std::fs::read_to_string(dir.join("report.md")).unwrap();
+    // The first attempt's report is archived beside the new one rather
+    // than merged into it (report.md holds the continuation's own run).
+    let archived = archived_attempt_report(&dir, "continued");
     assert!(
-        final_report.contains("## Continued"),
-        "missing continuation marker: {final_report}"
+        archived.contains(first_report.trim()),
+        "previous report lost: {archived}"
     );
     assert!(
-        final_report.contains(first_report.trim()),
-        "previous report lost: {final_report}"
+        final_report.contains("FIRST-ANSWER"),
+        "the continuation's own report must be published at report.md: {final_report}"
     );
 
     let batch = reg.take_reports().expect("continuation outbox entry");
@@ -350,12 +389,13 @@ async fn continue_finished_agent_same_id() {
 /// CTL-06/D-05: a finished agent dispatched by an earlier `AgentRegistry`
 /// (standing in for an earlier nanopi process) is adopted from disk by a
 /// brand-new registry that only shares the run id, and `send_message`
-/// continues it exactly like the same-process path: previous report.md
-/// kept, `## Continued` appended, brief.md amended. (The actual child
-/// re-invoked for the continuation defaults to `current_exe()`, i.e. this
-/// test binary itself, same as `continue_finished_agent_same_id` above —
-/// a real second LLM round-trip for the adopted id is covered by the
-/// two-process `nanopi -p` e2e in `print_mode_e2e.rs`.)
+/// continues it exactly like the same-process path: the previous
+/// report.md is archived beside the new one, brief.md amended, and the
+/// continuation re-invokes the program the original dispatch recorded in
+/// `tools.json` (`env HOME=… <nanopi>` here) instead of `current_exe()`,
+/// which in a test binary is the test binary itself. A real second LLM
+/// round-trip for the adopted id is covered by the two-process
+/// `nanopi -p` e2e in `print_mode_e2e.rs`.
 #[tokio::test]
 async fn continue_finished_agent_from_earlier_process() {
     let port = spawn_sse_server(vec![delta("- [x] task — FIRST-ANSWER"), finish("stop")]);
@@ -423,13 +463,16 @@ async fn continue_finished_agent_from_earlier_process() {
     assert!(brief.contains("CONTINUE-MSG"), "{brief}");
 
     let final_report = std::fs::read_to_string(dir.join("report.md")).unwrap();
+    // The first attempt's report is archived beside the new one rather
+    // than merged into it (report.md holds the continuation's own run).
+    let archived = archived_attempt_report(&dir, "continued");
     assert!(
-        final_report.contains("## Continued"),
-        "missing continuation marker: {final_report}"
+        archived.contains(first_report.trim()),
+        "previous report lost: {archived}"
     );
     assert!(
-        final_report.contains(first_report.trim()),
-        "previous report lost: {final_report}"
+        final_report.contains("FIRST-ANSWER"),
+        "the continuation's own report must be published at report.md: {final_report}"
     );
 
     let batch = reg_b.take_reports().expect("continuation outbox entry");
@@ -696,7 +739,7 @@ async fn worktree_isolation_invalid_value_is_in_band_error() {
             leading_args: vec!["-c".into(), format!("echo '{OK_ENV}'")],
         },
     );
-    let args = serde_json::json!({"task": "t", "isolation": "bogus"});
+    let args = dispatch(serde_json::json!({"task": "t", "isolation": "bogus"}));
     let err = tool.execute(args, &ctx).await.expect_err("should reject before spawn");
     let msg = format!("{err:?}");
     assert!(msg.contains("worktree"), "{msg}");
@@ -718,7 +761,7 @@ async fn worktree_merge_no_conflict_auto_merges_and_cleans_up_background() {
 
     let tool = AgentTool::with_parts(reg.clone(), l.spec.clone(), l.program.clone());
     let ctx = ToolContext { cwd: repo.clone() };
-    let args = serde_json::json!({"task": "t", "background": true, "isolation": "worktree"});
+    let args = dispatch(serde_json::json!({"task": "t", "background": true, "isolation": "worktree"}));
     let out = tool.execute(args, &ctx).await.expect("dispatch");
     assert!(!out.is_error, "{}", out.content);
 
@@ -868,7 +911,7 @@ pool = ['alpha/fake-orchestrator', 'beta/org/fake-worker']
     };
     let reg = AgentRegistry::with_run_id(&AgentLimits::default(), "m3-test-run".into());
     let tool = AgentTool::with_parts(reg.clone(), spec, program);
-    let out = tool.execute(serde_json::json!({"task":"fixture", "background":false}), &ToolContext { cwd: cwd.into() }).await.unwrap();
+    let out = tool.execute(dispatch(serde_json::json!({"task":"fixture", "background":false})), &ToolContext { cwd: cwd.into() }).await.unwrap();
     assert!(!out.is_error && out.content.contains("WORKER-ACCOUNT-ANSWER"), "{}", out.content);
     let entry = &reg.snapshot()[0];
     assert_eq!(entry.route.account.as_deref(), Some("beta"));
@@ -920,17 +963,28 @@ async fn worker_pause_blocks_stale_tools_and_resume_rereads_context() {
         leading_args: vec![format!("HOME={}", root.path().display()),
             format!("NANOPI_HOME={}", root.path().join("home").display()), env!("CARGO_BIN_EXE_nanopi").into()],
     });
-    let launched = launcher.execute(json!({"task":"old premise", "background":true, "tools":["bash"]}), &ctx).await.unwrap();
+    let launched = launcher.execute(dispatch(json!({"task":"old premise", "background":true, "tools":["bash"]})), &ctx).await.unwrap();
     assert!(!launched.is_error, "{}", launched.content);
     let response: Value = serde_json::from_str(&launched.content).unwrap();
     let id = response["id"].as_str().unwrap();
-    assert!(tokio::time::timeout(Duration::from_secs(10), seen.recv()).await.unwrap().unwrap().contains("old premise"));
+    // The pause handshake is cooperative: the worker acknowledges only at a
+    // safe boundary (round start, or the pre-tools discard checkpoint — see
+    // `WorkerPause::wait_for_resume`), never while it is still booting or
+    // waiting on a model response. No code bounds when that boundary is
+    // reached, so a wall-clock cap here only budget machine load: under a
+    // concurrent `cargo test --lib` the child measured 28s to reach its
+    // checkpoint (idle: 0.65s). 60s matches the child's own
+    // `ChildLimits::timeout` and keeps the progress waits from flaking on a
+    // busy box while the 200ms negative assertions below still pin the
+    // stale-tool semantics.
+    const WORKER_PROGRESS: Duration = Duration::from_secs(60);
+    assert!(tokio::time::timeout(WORKER_PROGRESS, seen.recv()).await.unwrap().unwrap().contains("old premise"));
     let pause = PauseAgentTool::with_registry(reg.clone());
     let paused = pause.execute(json!({"id":id}), &ctx).await.unwrap();
     assert!(!paused.is_error, "{}", paused.content);
     assert_eq!(serde_json::from_str::<Value>(&paused.content).unwrap()["state"], "pausing");
     release.send(()).unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(WORKER_PROGRESS, async {
         loop {
             let out = pause.execute(json!({"id":id}), &ctx).await.unwrap();
             assert!(!out.is_error, "{}", out.content);
@@ -945,10 +999,10 @@ async fn worker_pause_blocks_stale_tools_and_resume_rereads_context() {
     std::fs::write(&brief_path, brief).unwrap();
     let out = ResumeAgentTool::with_registry(reg.clone()).execute(json!({"id":id,"message":"resume message marker"}), &ctx).await.unwrap();
     assert!(!out.is_error, "{}", out.content);
-    let next = tokio::time::timeout(Duration::from_secs(10), seen.recv()).await.unwrap().unwrap();
+    let next = tokio::time::timeout(WORKER_PROGRESS, seen.recv()).await.unwrap().unwrap();
     assert!(next.contains("revised premise marker") && next.contains("resume message marker"), "{next}");
     assert!(!root.path().join("stale-action").exists());
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(WORKER_PROGRESS, async {
         while !reg.snapshot()[0].state.is_terminal() { tokio::time::sleep(Duration::from_millis(25)).await; }
     }).await.expect("worker never completed");
     assert_eq!(reg.snapshot()[0].state, AgentState::Completed);

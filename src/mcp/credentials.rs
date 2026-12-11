@@ -390,13 +390,7 @@ fn remember_secret(secrets: &mut Vec<String>, value: &str) {
 /// `text` with every one of `secrets` replaced by `***`, longest first
 /// so a secret that contains another is masked whole.
 pub fn scrub(text: &str, secrets: &[String]) -> String {
-    let mut ordered: Vec<&String> = secrets.iter().collect();
-    ordered.sort_by_key(|s| std::cmp::Reverse(s.len()));
-    let mut out = text.to_string();
-    for s in ordered {
-        out = out.replace(s.as_str(), "***");
-    }
-    out
+    crate::util::redact::mask_longest_first(text, secrets.iter().map(String::as_str), "***")
 }
 
 #[cfg(test)]

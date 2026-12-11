@@ -87,7 +87,7 @@
 
 - `LiveView`：当前 `dispatch,proc,attempt,cont`、`AgentState`、活跃 span、`elapsed_ms,quiet_ms,progress_age_ms,heartbeat_age_ms`、`liveness`（上述三值）、`data_quality`（`complete/partial/legacy`）。时龄基于同一单调轴或收到快照的本地时刻；失去可信采样时为未知。仅内存。
 - `TimelineSummary`：`v, dispatch, elapsed_ms, coverage_ms`（可信截止；终态已知时可等于总长）、`data_quality, wall_ms`（按 `ph`，另有 `unknown`）、`unknown_ms, counts, top`（最多 10 个带身份、阶段、起止和实际时长的 span）。未知原因固定 `between_procs/crash_gap/dropped/clock_jump/no_data`；支持已知分母时算 `unknown_pct`。缓存结构另带 journal 的文件身份、长度及最后处理位置，仅本地用于验证，不上传。
-- `Finding`：`rule` 为稳定枚举 `stream_silence/headers_slow/tool_overrun/tool_silent/same_failing_call/edit_failures/retry_storm/heartbeat_lost_alive/process_dead/no_progress/step_stalled/steps_unreported/unknown_high`（语义见 §3.2），`severity=info/warn`，匹配的 `dispatch/proc/req/id/job/tool` 按需，`observed, threshold` 与 `unit=ms/count/pct`；仅内存，不记渲染消息。参数诊断只向 reducer 提供同一指纹的失败计数；`fingerprint` 是**仅进程内**分组键，由内存中的每进程随机 `run_key` 计算（§3.2）；本地工具用时基线是独立统计库 `~/.nanopi/stats.db` 的 `tool_durations` 表，每个 `(repo, tool, class)` 一行汇总（`calls, total_ms, avg_ms, max_ms, last_ms, updated_at`），明文的 `repo` 是仓库根目录名、`class` 是命令类别或工具名（§3.2），不含完整命令、参数或路径。
+- `Finding`：`rule` 为稳定枚举 `stream_silence/headers_slow/tool_overrun/tool_silent/same_failing_call/edit_failures/retry_storm/heartbeat_lost_alive/process_dead/no_progress/step_stalled/step_overdue/steps_unreported/unknown_high`（语义见 §3.2），`severity=info/warn`，匹配的 `dispatch/proc/req/id/job/tool` 按需，`observed, threshold` 与 `unit=ms/count/pct`；仅内存，不记渲染消息。参数诊断只向 reducer 提供同一指纹的失败计数；`fingerprint` 是**仅进程内**分组键，由内存中的每进程随机 `run_key` 计算（§3.2）；本地工具用时基线是独立统计库 `~/.nanopi/stats.db` 的 `tool_durations` 表，每个 `(repo, tool, class)` 一行汇总（`calls, total_ms, avg_ms, max_ms, last_ms, updated_at`），明文的 `repo` 是仓库根目录名、`class` 是命令类别或工具名（§3.2），不含完整命令、参数或路径。
 - `JobView` 从同一身份和阶段派生：`job,corr,state,elapsed_ms,quiet_ms,out_bytes,outcome,exit_code`。任务操作的输入输出另有私有工具协议：`command,timeout_secs,max_wait_ms,cursor,max_bytes,next_cursor,output,truncated,lost_bytes,eof`，不进入遥测、基线或复盘；`state` 为 `running/cancelling/exited/failed/cancelled/timed_out`（超出并发上限直接拒绝，不排队；`failed` 指无法启动或被信号终止）。启动参数校验失败不创建 Job。
 
 ### 1.4 有界写读、故障与旧归档
@@ -198,19 +198,21 @@ strip 在 12:00:20–12:10:00 仍显示 "provider unavailable · rate limited ·
 | `heartbeat_lost_alive` | `heartbeat_age_ms`，supervisor 句柄 `alive` | > 180 s | 系统挂起（`clock_jump`）窗口排除；排队中尚未启动 worker 的 agent 不评估；只报一次 | warn | `a3: no heartbeat for 3m05s but the process is alive` |
 | `process_dead` | 句柄 `dead`，`AgentState` 非终态 | 退出持续 ≥ 30 s | `report.md` front matter 的 `state` 已是终态则不报；自动续跑等待中（`continuing`/`retry_wait`，或新进程尚未启动——30 s 宽限覆盖）不报 | warn | `a3: worker process exited without a final state` |
 | `no_progress` | `progress_age_ms` 且心跳正常 | 15 min（不在 pause/retry_wait/job_wait 内） | 进展定义见 §1.3，`step_done` 的 `step` 事件也算进展；长工具已有 `tool_overrun`/`tool_silent` 时合并为一条 | info→warn（30 min） | `a3: no progress for 15m (heartbeats normal, phase: local)` |
-| `step_stalled` | `step` 事件（不同步骤数 `steps_done`、距上次提交 `step_age_ms`）、`elapsed_ms`、距上次工具输出/模型内容 `output_age_ms` | 距上次步骤（或开始）> max(预期单步×3, 20 min)；预期单步 = 已用时 ÷ 已完成步数，第一步前 15 min | 仅有有效 `plan.json`、进程存活、未暂停或等待重试且未全部提交；按 agent 去重 | info；同时 10 min 无工具输出也无模型内容为 warn | `a3: no plan step submitted for 46m (0/6 done, limit 45m)` |
+| `step_stalled` | `step` 事件（不同步骤数 `steps_done`、距上次提交 `step_age_ms`）、`elapsed_ms`、距上次工具输出/模型内容 `output_age_ms` | 距上次步骤（或开始）> max(预期单步×3, 20 min)；预期单步 = 已用时 ÷ 已完成步数，第一步前 15 min | 仅有有效 `plan.json`、进程存活、未暂停或等待重试且未全部提交；排队/启动中与自动续跑间隙不报；按 agent 去重 | info（始终 info，不升 warn；硬上限由 `step_overdue` 负责） | `a3: no plan step submitted for 46m (0/6 done, limit 45m)` |
+| `step_overdue` | `step` 事件（`steps_done`、当前步已用时 `step_age_ms`）、计划步骤数 | 单步（距上次 `step_done` 或开始）> `[watchdog] step_max_minutes`（默认 30 min；0 关闭） | 同 `step_stalled` 的前提：有效 `plan.json`、进程存活、未全部提交；暂停、重试等待（`retry_wait`）、排队/启动中、自动续跑间隙不报；按 agent+步骤去重，同一步只通知一次 | warn | `a3: step 2/6 running 31m (limit 30m) — stop it, review the brief, split the remaining work into smaller steps and redispatch` |
 | `steps_unreported` | agent 终态时已归档的 `steps/NN.md` 数量与计划步骤数 | 已提交 < 计划 | 只评估一次终态读取；最终 `report.md` 同步写 `steps_unreported: k/N planned steps submitted` | info | `a3: steps_unreported: 2/6 planned steps submitted` |
 | `unknown_high` | `TimelineSummary.unknown_pct` | > 10% 且 `unknown_ms ≥ 60 s` | 只对终态或 `coverage_ms ≥ 10 min` | info | `a3: 14% of elapsed time is unaccounted (dropped records)` |
 
 消息只由 `rule` + 数字 + 固定枚举模板渲染，任何地方都不说「卡住/死锁」。
 
 **基线（`tool_overrun`）：**
-- 存储：独立统计库 `~/.nanopi/stats.db`（目录 0700、文件 0600，`PRAGMA user_version = 1`）的表 `tool_durations(repo, tool, class, calls, total_ms, avg_ms, max_ms, last_ms, updated_at)`，主键 `(repo, tool, class)`，索引 `tool_durations_class(tool, class)`。每个类别一行汇总，不存逐次记录；
+- 存储：独立统计库 `~/.nanopi/stats.db`（目录 0700、文件 0600，`PRAGMA user_version = 2`）的表 `tool_durations(repo, tool, class, calls, total_ms, avg_ms, max_ms, last_ms, updated_at)`，主键 `(repo, tool, class)`，索引 `tool_durations_class(tool, class)`。每个类别一行汇总，不存逐次记录；
 - 键：`repo` = 仓库根目录名（不是完整路径；链接 worktree 归入主仓库）；`tool` = `bash/read/grep/edit/…`；`class` 沿用命令类别规则——**固定名单中的程序名或程序与子命令组合**（如 `grep`、`cargo build`）；未识别的命令统一记为 `shell`，非 bash 工具就是工具名。前台 bash 与后台 job 合并统计（都记 `tool=bash`）。明文存储，但只有这三个标签和数字；
 - 每次**成功**调用（`outcome=ok`）一次 UPSERT：`calls+1`、`total_ms+本次`、`max_ms=max`、`last_ms=本次`、`avg_ms` 为指数移动平均（首次 = 本次，之后 `avg × 0.9 + 本次 × 0.1`）。从 transcript（前台调用）与 timeline（job lane）增量收集已完成的调用，内存中记住已记录的调用 id，每条只记一次；
 - 写入在一个后台线程上批量进行（排队中的批次合并为一个事务），该线程复用自己的连接；读取只在出现新的工具调用时查一次，在该调用运行期间复用；
 - 首次打开 `stats.db` 时把旧的 `~/.nanopi/feedback/ratings.db` 改名为同目录带时间戳的备份（保留，不删除），并删除旧的 `~/.nanopi/cache/tool-durations.json` 与 `baseline.key`（只删这两个文件，缺失即忽略），旧数据不迁移；
 - 显示：Agent 面板在正在运行的工具上方固定一行 `cargo test · 1m12s / expected ~45s`，状态条宽行在工具用时后附 `/ expected ~45s`；无基线时不显示；
+- 模型响应样本：同库表 `model_responses(id, at, model, ok, total_ms, headers_ms, body_ms, retries, retry_wait_ms)`（v2 新增，保留 30 天、最多 50000 行）。每个已结束的请求一行（含失败），`headers_ms/body_ms` 为最后一次尝试，未测到为 NULL；只含 `account/model` 标识与数字。`/stats model-response [过滤词]` 按模型跨会话汇总：成功数、失败数（单列）、均值/p50/p95（仅成功请求，含重试）、响应头、响应体、重试次数、重试等待；缺样本显示 `—`。
 - `/stats tools [--all] [过滤词]`：默认当前仓库，`--all` 所有仓库（加仓库列），过滤词按 class 子串匹配；按 `total_ms` 降序，最多 50 行；列：工具、类别、调用次数、平均（`avg_ms`）、最长、最近一次。
 
 **参数指纹（`same_failing_call`）：**

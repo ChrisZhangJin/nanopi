@@ -27,6 +27,16 @@
 //! paste, backspace, newline) always snapshots. Cursor motion resets
 //! the coalesce state without snapshotting. No redo.
 //!
+//! Paste chips: a long paste (see [`paste_is_long`]) or a pasted image
+//! path is stored in the buffer as ONE private-use character that stands
+//! for the original text. The editor shows it as `[paste#N · N lines]` /
+//! `[image#N]` ([`TextBuffer::display`]); cursor motion, Backspace and
+//! Delete treat it as a single character, so it moves and dies whole.
+//! [`TextBuffer::as_string`] — what Enter submits and history records —
+//! expands every chip back to the original text, so nothing is lost on
+//! submit, on Esc withdrawal, on history recall or on ↑ retrieval (those
+//! all carry the expanded text).
+//!
 //! Non-goals: multi-slot kill ring, redo, search, IME.
 
 use std::path::PathBuf;
@@ -55,6 +65,52 @@ pub enum Action {
 /// the muscle memory identical between the two tools.
 const HISTORY_CAP: usize = 100;
 
+/// A paste of at least this many lines becomes a chip.
+pub const PASTE_CHIP_MIN_LINES: usize = 5;
+/// …as does a paste of at least this many characters.
+pub const PASTE_CHIP_MIN_CHARS: usize = 1000;
+
+/// Chips live in the buffer as one char from Supplementary Private Use
+/// Area-A: `CHIP_BASE + index into the chip table`. Text that arrives
+/// from outside never keeps such a char (see [`scrub`]), so a char in
+/// this range in `lines` is always one of ours.
+const CHIP_BASE: u32 = 0xF0000;
+const CHIP_LAST: u32 = 0xFFFFD;
+
+fn is_chip_char(c: char) -> bool {
+    (CHIP_BASE..=CHIP_LAST).contains(&(c as u32))
+}
+
+/// Replace any chip-range char in outside text with U+FFFD so typed or
+/// pasted text can never forge a chip.
+fn scrub(s: &str) -> std::borrow::Cow<'_, str> {
+    if s.chars().any(is_chip_char) {
+        s.chars().map(|c| if is_chip_char(c) { '\u{FFFD}' } else { c }).collect::<String>().into()
+    } else {
+        s.into()
+    }
+}
+
+/// Should this (already line-ending-normalized) paste collapse to a chip?
+pub fn paste_is_long(normalized: &str) -> bool {
+    normalized.lines().count() >= PASTE_CHIP_MIN_LINES
+        || normalized.chars().count() >= PASTE_CHIP_MIN_CHARS
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChipKind {
+    Paste,
+    Image,
+}
+
+#[derive(Debug, Clone)]
+struct Chip {
+    /// What the editor shows in place of the original.
+    label: String,
+    /// The original text, expanded on submit.
+    original: String,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct TextBuffer {
     lines: Vec<String>,
@@ -81,6 +137,12 @@ pub struct TextBuffer {
     /// each submit APPENDS one line, so several nanopi windows sharing
     /// the file add to it instead of overwriting each other.
     history_path: Option<PathBuf>,
+    /// Chips referenced from `lines` (and from undo snapshots, the kill
+    /// ring and the history draft). Append-only until `clear()`.
+    chips: Vec<Chip>,
+    /// Per-kind counters for the `#N` in labels; reset by `clear()`.
+    paste_seq: usize,
+    image_seq: usize,
 }
 
 /// Append one entry to the history file (created owner-only: prompts can
@@ -90,7 +152,16 @@ fn append_history(path: &std::path::Path, entry: &str) {
     use std::io::Write;
     let Ok(line) = serde_json::to_string(entry) else { return };
     if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
+        // Owner-only for the directories this creates (the per-workspace
+        // `history/`); existing ones are left as they are.
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        let _ = builder.create(dir);
     }
     let mut opts = std::fs::OpenOptions::new();
     opts.create(true).append(true);
@@ -138,20 +209,12 @@ fn trim_history_file(path: &std::path::Path) {
 /// Replace the history file with exactly `entries`, via a temp file and
 /// a rename so a crash never leaves it half-written.
 fn rewrite_history(path: &std::path::Path, entries: &[String]) {
-    let tmp = path.with_extension("jsonl.tmp");
     let body: String = entries
         .iter()
         .filter_map(|e| serde_json::to_string(e).ok())
         .map(|l| l + "\n")
         .collect();
-    if std::fs::write(&tmp, body).is_ok() {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-        }
-        let _ = std::fs::rename(&tmp, path);
-    }
+    let _ = crate::util::fsx::atomic_write_private(path, body.as_bytes());
 }
 
 #[derive(Debug, Clone)]
@@ -187,6 +250,9 @@ impl TextBuffer {
             history_index: None,
             history_draft: String::new(),
             history_path: None,
+            chips: Vec::new(),
+            paste_seq: 0,
+            image_seq: 0,
         }
     }
 
@@ -210,9 +276,67 @@ impl TextBuffer {
         buf
     }
 
-    /// Full buffer joined with `\n`.
+    /// Full buffer joined with `\n`, every chip expanded to the original
+    /// text it stands for. This is what gets submitted and recorded.
     pub fn as_string(&self) -> String {
-        self.lines.join("\n")
+        self.expand(&self.lines.join("\n"))
+    }
+
+    /// Replace each chip char in `s` with its original text.
+    fn expand(&self, s: &str) -> String {
+        if !s.chars().any(is_chip_char) {
+            return s.to_string();
+        }
+        let mut out = String::with_capacity(s.len());
+        for c in s.chars() {
+            match self.chip_of(c) {
+                Some(chip) => out.push_str(&chip.original),
+                None if is_chip_char(c) => out.push('\u{FFFD}'),
+                None => out.push(c),
+            }
+        }
+        out
+    }
+
+    fn chip_of(&self, c: char) -> Option<&Chip> {
+        is_chip_char(c).then(|| self.chips.get((c as u32 - CHIP_BASE) as usize)).flatten()
+    }
+
+    /// True when the very first character is a chip: the buffer then
+    /// starts with an object, not with text, so it is never a slash command.
+    pub fn starts_with_chip(&self) -> bool {
+        self.lines[0].chars().next().is_some_and(is_chip_char)
+    }
+
+    /// True while the buffer holds at least one chip.
+    pub fn has_chips(&self) -> bool {
+        self.lines.iter().any(|l| l.chars().any(is_chip_char))
+    }
+
+    /// The lines to draw and the cursor in them: chips shown as their
+    /// labels, the cursor `(row, byte col)` mapped into the shown text
+    /// (a cursor on a chip sits at the start of its label).
+    pub fn display(&self) -> (Vec<String>, (usize, usize)) {
+        let mut out = Vec::with_capacity(self.lines.len());
+        let mut cursor = (0, 0);
+        for (row, line) in self.lines.iter().enumerate() {
+            let mut shown = String::with_capacity(line.len());
+            for (i, c) in line.char_indices() {
+                if row == self.cursor.0 && i == self.cursor.1 {
+                    cursor = (row, shown.len());
+                }
+                match self.chip_of(c) {
+                    Some(chip) => shown.push_str(&chip.label),
+                    None if is_chip_char(c) => shown.push('\u{FFFD}'),
+                    None => shown.push(c),
+                }
+            }
+            if row == self.cursor.0 && self.cursor.1 >= line.len() {
+                cursor = (row, shown.len());
+            }
+            out.push(shown);
+        }
+        (out, cursor)
     }
 
     /// True when there's nothing typed.
@@ -264,6 +388,9 @@ impl TextBuffer {
         // submit / palette-open must not wipe recall data.
         self.history_index = None;
         self.history_draft.clear();
+        self.chips.clear();
+        self.paste_seq = 0;
+        self.image_seq = 0;
     }
 
     /// Push a submitted prompt onto the history ring. Blank text and
@@ -293,6 +420,10 @@ impl TextBuffer {
     /// Load `text` into the editor, replacing everything and leaving
     /// the cursor at end-of-content. Used by history navigation.
     fn load_from_history(&mut self, text: &str) {
+        // Loaded text is plain (history and drafts hold expanded
+        // originals), so any chips of the content being replaced are dead.
+        self.chips.clear();
+        let text = scrub(text);
         self.lines = if text.is_empty() {
             vec![String::new()]
         } else {
@@ -325,6 +456,7 @@ impl TextBuffer {
     pub(crate) fn prepend_text(&mut self, text: &str) {
         self.snapshot();
         self.exit_history_mode();
+        let text = scrub(text);
         let inserted: Vec<String> = text.split('\n').map(str::to_string).collect();
         let inserted_rows = inserted.len();
         let mut new_lines = inserted;
@@ -426,19 +558,59 @@ impl TextBuffer {
         self.exit_history_mode();
         self.snapshot();
         let s = Self::normalize_pasted(s);
-        for c in s.chars() {
-            if c == '\n' {
-                let (row, col) = self.cursor;
-                let rest = self.lines[row].split_off(col);
-                self.lines.insert(row + 1, rest);
-                self.cursor = (row + 1, 0);
-            } else {
-                let (row, col) = self.cursor;
-                self.lines[row].insert(col, c);
-                self.cursor.1 = col + c.len_utf8();
+        let s = scrub(&s);
+        self.insert_raw(&s);
+        self.last_op = LastOp::Other;
+    }
+
+    /// Bracketed-paste entry point. A long paste ([`paste_is_long`])
+    /// becomes one `[paste#N · N lines]` chip that expands to the original
+    /// text on submit; anything shorter is inserted as plain text exactly
+    /// like [`insert_str`]. Line endings are normalized to LF either way;
+    /// a chip keeps tabs and every other byte as pasted.
+    pub fn paste(&mut self, s: &str) {
+        let norm = s.replace("\r\n", "\n").replace('\r', "\n");
+        if paste_is_long(&norm) {
+            let lines = norm.split('\n').count();
+            if self.insert_chip(ChipKind::Paste, scrub(&norm).into_owned(), lines) {
+                return;
             }
         }
+        self.insert_str(s);
+    }
+
+    /// Insert an `[image#N]` chip standing for `original` (the pasted
+    /// text, normally the path of an image file) — submitted verbatim.
+    pub fn paste_image(&mut self, original: &str) {
+        if !self.insert_chip(ChipKind::Image, scrub(original).into_owned(), 1) {
+            self.insert_str(original);
+        }
+    }
+
+    /// Returns false (nothing inserted) when the chip table is full.
+    fn insert_chip(&mut self, kind: ChipKind, original: String, lines: usize) -> bool {
+        let Some(c) = char::from_u32(CHIP_BASE + self.chips.len() as u32).filter(|c| is_chip_char(*c)) else {
+            return false;
+        };
+        let label = match kind {
+            ChipKind::Paste => {
+                self.paste_seq += 1;
+                let unit = if lines == 1 { "line" } else { "lines" };
+                format!("[paste#{} · {lines} {unit}]", self.paste_seq)
+            }
+            ChipKind::Image => {
+                self.image_seq += 1;
+                format!("[image#{}]", self.image_seq)
+            }
+        };
+        self.exit_history_mode();
+        self.snapshot();
+        self.chips.push(Chip { label, original });
+        let (row, col) = self.cursor;
+        self.lines[row].insert(col, c);
+        self.cursor.1 = col + c.len_utf8();
         self.last_op = LastOp::Other;
+        true
     }
 
     // ─── Cursor motion ─────────────────────────────────────────────
@@ -527,6 +699,8 @@ impl TextBuffer {
     // ─── Mutations ─────────────────────────────────────────────────
 
     fn insert_char(&mut self, c: char) {
+        // Typed text can never forge a chip.
+        let c = if is_chip_char(c) { '\u{FFFD}' } else { c };
         self.exit_history_mode();
         // Fish-style coalescing:
         //   word char  → snapshot only if the previous op was Other
@@ -612,7 +786,7 @@ impl TextBuffer {
         self.last_op = LastOp::Other;
         let (row, col) = self.cursor;
         let killed = self.lines[row].split_off(col);
-        self.kill_ring = killed;
+        self.kill_ring = self.expand(&killed);
     }
 
     fn kill_to_line_start(&mut self) {
@@ -620,8 +794,8 @@ impl TextBuffer {
         self.snapshot();
         self.last_op = LastOp::Other;
         let (row, col) = self.cursor;
-        let killed = self.lines[row].drain(..col).collect();
-        self.kill_ring = killed;
+        let killed: String = self.lines[row].drain(..col).collect();
+        self.kill_ring = self.expand(&killed);
         self.cursor.1 = 0;
     }
 
@@ -640,8 +814,8 @@ impl TextBuffer {
         while i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_') {
             i -= 1;
         }
-        let killed = self.lines[row].drain(i..col).collect();
-        self.kill_ring = killed;
+        let killed: String = self.lines[row].drain(i..col).collect();
+        self.kill_ring = self.expand(&killed);
         self.cursor.1 = i;
     }
 
@@ -652,10 +826,27 @@ impl TextBuffer {
         self.exit_history_mode();
         self.snapshot();
         self.last_op = LastOp::Other;
+        // A killed chip comes back as its original text, which may span
+        // lines, so insert it newline-aware (no tab rewriting: byte for byte).
         let text = self.kill_ring.clone();
-        let (row, col) = self.cursor;
-        self.lines[row].insert_str(col, &text);
-        self.cursor.1 = col + text.len();
+        self.insert_raw(&text);
+    }
+
+    /// Insert `s` (chip chars already scrubbed) at the cursor, splitting
+    /// lines on `\n`. No normalization, no snapshot.
+    fn insert_raw(&mut self, s: &str) {
+        for c in s.chars() {
+            if c == '\n' {
+                let (row, col) = self.cursor;
+                let rest = self.lines[row].split_off(col);
+                self.lines.insert(row + 1, rest);
+                self.cursor = (row + 1, 0);
+            } else {
+                let (row, col) = self.cursor;
+                self.lines[row].insert(col, c);
+                self.cursor.1 = col + c.len_utf8();
+            }
+        }
     }
 
     // ─── Top-level key handler ─────────────────────────────────────
@@ -1409,5 +1600,176 @@ mod tests {
         browsing.prepend_text("taken back");
         assert_eq!(browsing.history_position(), None, "editing exits history mode");
         assert_eq!(browsing.as_string(), "taken back\nolder prompt");
+    }
+
+    // ─── Paste chips ───────────────────────────────────────────────
+
+    fn long_text() -> String {
+        (1..=6).map(|i| format!("line {i}\twith tab")).collect::<Vec<_>>().join("\n")
+    }
+
+    #[test]
+    fn short_paste_stays_plain_text() {
+        let mut b = TextBuffer::new();
+        b.paste("one\ntwo\nthree\nfour"); // 4 lines, under both thresholds
+        assert!(!b.has_chips());
+        assert_eq!(b.lines().len(), 4);
+        // Same as insert_str: tabs still expand for plain pastes.
+        let mut c = TextBuffer::new();
+        c.paste("a\tb");
+        assert_eq!(c.as_string(), "a    b");
+    }
+
+    #[test]
+    fn long_paste_shows_a_chip_and_submits_the_original_bytes() {
+        let raw = long_text();
+        let mut b = TextBuffer::new();
+        type_str(&mut b, "see: ");
+        b.paste(&raw);
+        type_str(&mut b, " ok");
+        let (shown, cur) = b.display();
+        assert_eq!(shown, vec!["see: [paste#1 · 6 lines] ok".to_string()]);
+        assert_eq!(cur, (0, shown[0].len()), "cursor at the end of the shown text");
+        // Enter submits the exact original, tabs and all.
+        match b.handle_key(press(KeyCode::Enter)) {
+            Action::Submit(s) => assert_eq!(s, format!("see: {raw} ok")),
+            other => panic!("{other:?}"),
+        }
+        assert!(b.is_empty() && !b.has_chips());
+    }
+
+    #[test]
+    fn char_threshold_makes_a_chip_and_crlf_is_normalized() {
+        let one_line = "x".repeat(PASTE_CHIP_MIN_CHARS);
+        let mut b = TextBuffer::new();
+        b.paste(&one_line);
+        assert_eq!(b.display().0, vec!["[paste#1 · 1 line]".to_string()]);
+        assert_eq!(b.as_string(), one_line);
+        let mut b = TextBuffer::new();
+        b.paste(&"x".repeat(PASTE_CHIP_MIN_CHARS - 1));
+        assert!(!b.has_chips(), "one char under the threshold stays text");
+        let mut b = TextBuffer::new();
+        b.paste("a\r\nb\rc\nd\ne");
+        assert_eq!(b.as_string(), "a\nb\nc\nd\ne", "CR/CRLF normalized inside a chip too");
+        assert_eq!(b.display().0, vec!["[paste#1 · 5 lines]".to_string()]);
+    }
+
+    #[test]
+    fn chips_are_numbered_per_kind_and_reset_on_clear() {
+        let mut b = TextBuffer::new();
+        b.paste(&long_text());
+        b.paste_image("/tmp/a.png");
+        b.paste(&long_text());
+        b.paste_image("/tmp/b.png");
+        assert_eq!(b.display().0, vec!["[paste#1 · 6 lines][image#1][paste#2 · 6 lines][image#2]".to_string()]);
+        assert_eq!(
+            b.as_string(),
+            format!("{}/tmp/a.png{}/tmp/b.png", long_text(), long_text())
+        );
+        b.clear();
+        b.paste_image("/tmp/c.png");
+        assert_eq!(b.display().0, vec!["[image#1]".to_string()]);
+    }
+
+    #[test]
+    fn cursor_moves_over_and_deletes_a_chip_as_one_unit() {
+        let raw = long_text();
+        let mut b = TextBuffer::new();
+        type_str(&mut b, "a");
+        b.paste(&raw);
+        type_str(&mut b, "b");
+        // Left x2 puts the cursor before the chip: one Left per unit.
+        b.handle_key(press(KeyCode::Left));
+        b.handle_key(press(KeyCode::Left));
+        let (shown, cur) = b.display();
+        assert_eq!(&shown[0][..cur.1], "a", "cursor sits at the chip's start");
+        // Right steps over the WHOLE chip.
+        b.handle_key(press(KeyCode::Right));
+        let (shown, cur) = b.display();
+        assert_eq!(&shown[0][cur.1..], "b");
+        // Backspace removes the entire chip, nothing of the original left.
+        b.handle_key(press(KeyCode::Backspace));
+        assert_eq!(b.as_string(), "ab");
+        assert!(b.display().0[0] == "ab");
+
+        // Delete at the chip removes it whole too.
+        let mut b = TextBuffer::new();
+        b.paste(&raw);
+        type_str(&mut b, "z");
+        b.handle_key(press(KeyCode::Home));
+        b.handle_key(press(KeyCode::Delete));
+        assert_eq!(b.as_string(), "z");
+    }
+
+    #[test]
+    fn undo_restores_a_deleted_chip_with_its_original() {
+        let raw = long_text();
+        let mut b = TextBuffer::new();
+        b.paste(&raw);
+        b.handle_key(press(KeyCode::Backspace));
+        assert!(b.is_empty());
+        b.handle_key(press_c(KeyCode::Char('z')));
+        assert_eq!(b.as_string(), raw);
+        assert_eq!(b.display().0, vec!["[paste#1 · 6 lines]".to_string()]);
+    }
+
+    #[test]
+    fn kill_and_yank_carry_the_original_text() {
+        let raw = long_text();
+        let mut b = TextBuffer::new();
+        b.paste(&raw);
+        b.handle_key(press_c(KeyCode::Char('u'))); // kill to line start: takes the chip
+        assert!(b.is_empty());
+        b.handle_key(press_c(KeyCode::Char('y')));
+        assert_eq!(b.as_string(), raw, "yank restores the exact text (as plain lines)");
+        assert_eq!(b.lines().len(), 6);
+    }
+
+    #[test]
+    fn outside_text_cannot_forge_a_chip() {
+        let forged = format!("a{}b", char::from_u32(CHIP_BASE).unwrap());
+        let mut b = TextBuffer::new();
+        b.insert_str(&forged);
+        b.paste(&forged);
+        b.prepend_text(&forged);
+        type_str(&mut b, &forged);
+        assert!(!b.has_chips());
+        assert!(!b.as_string().chars().any(is_chip_char));
+    }
+
+    #[test]
+    fn history_recall_and_retrieval_keep_the_original() {
+        let raw = long_text();
+        let mut b = TextBuffer::new();
+        b.paste(&raw);
+        match b.handle_key(press(KeyCode::Enter)) {
+            Action::Submit(s) => assert_eq!(s, raw),
+            other => panic!("{other:?}"),
+        }
+        // Recorded verbatim; Up brings the original back as plain text.
+        b.handle_key(press(KeyCode::Up));
+        assert_eq!(b.as_string(), raw);
+
+        // ↑ retrieval prepends plain text in front of a chip-bearing draft
+        // without losing either.
+        let mut b = TextBuffer::new();
+        b.paste(&raw);
+        b.prepend_text("taken back");
+        assert_eq!(b.as_string(), format!("taken back\n{raw}"));
+        assert_eq!(b.cursor(), (0, "taken back".len()));
+        assert!(b.has_chips(), "the draft's chip survives the prepend");
+        assert_eq!(b.display().0, vec!["taken back".to_string(), "[paste#1 · 6 lines]".to_string()]);
+    }
+
+    #[test]
+    fn a_chip_first_buffer_is_not_a_slash_command() {
+        let mut b = TextBuffer::new();
+        b.paste(&format!("/compact\n{}", long_text()));
+        assert!(b.starts_with_chip());
+        // Typing before it makes the buffer start with text again.
+        let mut c = TextBuffer::new();
+        type_str(&mut c, "x");
+        c.paste(&long_text());
+        assert!(!c.starts_with_chip());
     }
 }

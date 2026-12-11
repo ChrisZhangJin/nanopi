@@ -217,6 +217,27 @@ to start a fresh interactive session without other flags.
 
 Environment variables (`NANOPI_*`, `OPENAI_*`, per-account `key_env`) are listed in [docs/environment.md](docs/environment.md).
 
+## Long pastes and images in the input box
+
+A pasted block of 5 or more lines, or 1000 or more characters, shows in the
+input box as one `[paste#N · N lines]` chip; pasting the path of an existing
+image file (PNG, JPEG, GIF or WebP, judged by file header) shows
+`[image#N]`. A chip moves, deletes and is selected as a single character,
+and expands to the exact pasted text when you press Enter, in the prompt
+history, when Esc withdraws a prompt that has not started, and when ↑ takes
+waiting messages back — nothing is lost.
+
+## Prompt history
+
+↑/↓ in an empty input box recall earlier prompts. History is kept per
+workspace — the git repository root (a linked worktree shares its main
+repository's history), or the current directory outside a repository — in
+`~/.nanopi/history/<dir>-<hash>.jsonl` (folder mode 700, file mode 600), so
+prompts typed in one project never come back in another. Every session in the
+same workspace shares it, across restarts and `/new`. The older global
+`~/.nanopi/history.jsonl` is no longer read and is left in place; delete it if
+you like.
+
 ## Global data directory (`/base`)
 
 In the TUI, `/base` shows the active global data directory. To move it, enter
@@ -742,8 +763,12 @@ baseline, repeated failing calls, retry storms, lost heartbeats, a dead
 process, no progress, and no plan step submitted for much longer than the
 agent's own pace (`step_stalled`). The rule fires after more than three times
 that pace (elapsed time ÷ submitted steps, or 15 minutes before the first
-one), with a 20-minute floor. It is informational unless tool output and
-model content have both been quiet for at least 10 minutes. A step submission
+one), with a 20-minute floor, and is always informational. A single plan
+step that runs past 30 minutes (`[watchdog] step_max_minutes`) is a
+`step_overdue` warning, reported once per step, telling the orchestrator to
+stop the agent, review the brief and redispatch the rest in smaller steps; it
+is skipped while the agent is queued, paused, waiting to retry or between
+auto-continuations. A step submission
 also resets `no_progress`. General watchdog thresholds live in `[watchdog]`
 in `config.toml`.
 A finding is printed between turns (`⊙ a3: …`, warnings in yellow) and sent
@@ -873,7 +898,16 @@ on stderr) and exits non-zero unless the goal is met. There is no dialog in
 a `-p` run: the agreement is derived from the condition, printed on stderr
 and marked as unconfirmed, or supplied exactly with `NANOPI_GOAL_CRITERIA`
 (one criterion per line, `requirement => evidence`). Set `NANOPI_GOAL_MODEL`
-to judge with a cheaper model on the same endpoint.
+to judge with a cheaper model on the same endpoint (it applies to the TUI
+`/goal` too).
+
+For unattended or CI runs that must never be judged on criteria nobody
+wrote, set `NANOPI_GOAL_REQUIRE_CRITERIA=1` (strict mode): a `-p "/goal ..."`
+run without `NANOPI_GOAL_CRITERIA` is then refused before any turn starts,
+with a non-zero exit and an error naming both variables, instead of deriving
+the criteria from the condition. Any value except empty, `0`, `false`, `no`
+or `off` enables it; unset, behaviour is unchanged. See
+[docs/environment.md](docs/environment.md).
 
 **`/loop [interval] [prompt]`** re-runs a prompt while the session is open:
 
@@ -893,7 +927,25 @@ the loop runs; an iteration that neither reschedules nor stops gets one
 fallback check 20 minutes later, and the loop ends if that one does not
 reschedule either. One loop per session (a new `/loop` replaces it); loops
 expire after 7 days and do not survive a restart. The first line of a
-`/skill:<name>` prompt is kept intact so the skill still expands.
+`/skill:<name>` prompt is kept intact so the skill still expands. A due
+iteration also waits while you are typing (a draft in the editor, or a key in
+the last 3 seconds) and runs once the editor is quiet.
+
+**`/schedule`** shows the one-off tasks the model set with its
+`schedule_task` tool (`delay_seconds` 60 s – 24 h, a `task`, an optional
+`reason`). Instead of holding its turn with `sleep` + `job_wait`, the model
+schedules "check back on this later" and ends the turn; when the task is due
+and the session is idle it arrives as `[Scheduled task #2, set 4m ago] <task>`
+and runs once, unattended like a `/loop` iteration (soonest first, one at a
+time, never while you are typing). At most 5 are pending per session; they
+live in memory only and end with the session (`/new`, `/resume`, fork, quit).
+The footer counts down to the next one (`⏲ #2 in 3m40s`, `+N` for more).
+Only the interactive TUI main agent has the tool — not workers, not `-p`.
+
+| Input | Behaviour |
+|---|---|
+| `/schedule` | List pending tasks: id, time left, task |
+| `/schedule cancel <id>` / `/schedule cancel all` | Drop one / all of them |
 
 ### Background mode (`/background`, `nanopi --foreground`)
 

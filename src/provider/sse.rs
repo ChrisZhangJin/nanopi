@@ -265,12 +265,15 @@ struct BodyState {
     last_content: Option<u64>,
     /// The adapter saw the protocol's end marker.
     complete: bool,
+    /// When the body started (for the cross-session response statistics).
+    started: std::time::Instant,
 }
 
 impl BodyState {
     fn end(&mut self, outcome: crate::agent::worker_timeline::Outcome, cause: Option<crate::provider::Cause>) {
         use crate::agent::worker_timeline::Fields;
         if let Some(span) = self.guard.take() {
+            crate::stats::model_response::note_body(self.started.elapsed().as_millis() as u64);
             let quiet_ms = self.last_content.map(|at| crate::agent::worker_timeline::mono_now().saturating_sub(at));
             span.end(outcome, Fields { bytes: Some(self.total), quiet_ms, cause, ..Fields::default() });
         }
@@ -433,7 +436,7 @@ where
         last_content: u64,
         classify: SseContent,
     }
-    let shared = std::sync::Arc::new(std::sync::Mutex::new(BodyState { guard: Some(guard), total: 0, last_content: None, complete: false }));
+    let shared = std::sync::Arc::new(std::sync::Mutex::new(BodyState { guard: Some(guard), total: 0, last_content: None, complete: false, started: std::time::Instant::now() }));
     let state = State { content: 0, reported: 0, last_content: mono_now(), classify: SseContent::default() };
     let stream = Box::pin(futures_util::stream::unfold(
         (Box::pin(stream), shared.clone(), state, progress),

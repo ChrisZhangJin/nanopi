@@ -23,6 +23,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
+mod common;
+
 // ------------------------------------------------------- fake MCP server
 
 /// One tool, `echo`. Every call is logged and then *held until two calls
@@ -195,6 +197,9 @@ fn text(t: &str) -> Vec<String> {
 }
 
 fn call(id: &str, name: &str, arguments: &Value) -> Vec<String> {
+    // Every `agent` dispatch must carry the goals+plan contract (see
+    // `parse_item`); the fixtures only spell out what each test is about.
+    let arguments = &if name == "agent" { common::with_contract(arguments.clone()) } else { arguments.clone() };
     vec![
         json!({"id":"x","choices":[{"index":0,"delta":{"tool_calls":[{
             "index":0,"id":id,"type":"function",
@@ -214,6 +219,12 @@ fn tool_names(req: &Value) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// `step_done` is added automatically to every dispatched agent (it
+/// carries the plan), so it is not part of what the parent granted.
+fn without_step_done(names: Vec<String>) -> Vec<String> {
+    names.into_iter().filter(|n| n != "step_done").collect()
 }
 
 fn roles(req: &Value) -> Vec<String> {
@@ -405,15 +416,20 @@ fn dispatched_agents_call_mcp_tools_through_the_parent_and_leave_nothing_behind(
     // no `agent`, nothing else the parent offers.
     assert!(!child_reqs.is_empty());
     for r in &child_reqs {
-        assert_eq!(tool_names(r), vec!["mcp__demo__echo"], "a child's tools are its grant and nothing more");
+        assert_eq!(
+            without_step_done(tool_names(r)),
+            vec!["mcp__demo__echo"],
+            "a child's tools are its grant and nothing more"
+        );
     }
 
     // The tool's answer reached each child's report, and the parent saw
     // those reports.
-    for (id, answer) in [("a1", "echo:one"), ("a2", "echo:two")] {
-        let report = report_of(&fx.dir, id);
-        assert!(report.contains(answer), "{id}'s report lacks {answer}: {report}");
-    }
+    // a1 is continued afterwards, and report.md holds only the latest
+    // run's summary (`echo:cont`, checked below); its first answer
+    // (`echo:one`) is checked through the parent's request instead.
+    let report = report_of(&fx.dir, "a2");
+    assert!(report.contains("echo:two"), "a2's report lacks echo:two: {report}");
     assert!(
         report_of(&fx.dir, "a1").contains("echo:cont"),
         "the continued agent called the tool again: {}",
@@ -782,7 +798,7 @@ fn an_agent_calls_an_http_mcp_tool_through_the_parent_which_alone_holds_the_sess
         requests.iter().filter(|r| !tool_names(r).iter().any(|t| t == "agent")).collect();
     assert!(!child_reqs.is_empty());
     for r in &child_reqs {
-        assert_eq!(tool_names(r), vec!["mcp__web__echo"]);
+        assert_eq!(without_step_done(tool_names(r)), vec!["mcp__web__echo"]);
     }
 
     // The header value went to the server and nowhere else: not a

@@ -79,6 +79,46 @@ pub fn canonical_json(v: &Value) -> String {
 /// programs and explicit program/subcommand pairs get their own classes.
 /// Never copy a token, even an executable basename, from the command.
 pub fn command_class(command: &str) -> String {
+    // Agent commands often open with setup: `cd /repo && …`, or
+    // `for v in $(env …); do unset $v; done; export …; cargo test`. Split
+    // conservatively on `&&`, `;` and newlines (no quoting, no `||`/`|`),
+    // skip leading setup segments and classify the first meaningful one.
+    // A loop whose body does real work is `shell`.
+    let assignment = |word: &str| word.split_once('=').is_some_and(|(name, _)| {
+        name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    });
+    let setup = |words: &[&str]| match words.first() {
+        None => true,
+        Some(&("cd" | "export" | "unset" | "set")) => true,
+        Some(_) => words.iter().all(|w| assignment(w)),
+    };
+    let mut in_loop = false;
+    for segment in command.split("&&").flat_map(|s| s.split([';', '\n'])) {
+        let words: Vec<&str> = segment.split([' ', '\t']).filter(|w| !w.is_empty()).collect();
+        if in_loop {
+            match words.first() {
+                Some(&"done") => in_loop = false,
+                Some(&"do") if setup(&words[1..]) => {}
+                _ if setup(&words) => {}
+                _ => return "shell".into(),
+            }
+            continue;
+        }
+        if words.first() == Some(&"for") {
+            in_loop = true;
+            continue;
+        }
+        if setup(&words) {
+            continue;
+        }
+        return segment_class(segment).into();
+    }
+    "shell".into()
+}
+
+/// The fixed class of one simple command segment.
+fn segment_class(command: &str) -> &'static str {
     // Recognize only a literal prefix, optionally preceded by simple
     // VAR=value assignments. Do not try to interpret shell syntax.
     let simple_assignment = |word: &str| {
@@ -90,7 +130,7 @@ pub fn command_class(command: &str) -> String {
     let mut words = command.split([' ', '\t']).filter(|w| !w.is_empty()).skip_while(|w| simple_assignment(w));
     let program = words.next().unwrap_or_default();
     let program = program.strip_prefix("/usr/bin/").or_else(|| program.strip_prefix("/bin/")).unwrap_or(program);
-    let class = match (program, words.next()) {
+    match (program, words.next()) {
         ("cargo", Some("build")) => "cargo build",
         ("cargo", Some("check")) => "cargo check",
         ("cargo", Some("test")) => "cargo test",
@@ -109,8 +149,7 @@ pub fn command_class(command: &str) -> String {
         ("curl", _) => "curl",
         ("make", _) => "make",
         _ => "shell",
-    };
-    class.into()
+    }
 }
 
 /// Calls needed before a class's average replaces the cold-start threshold.
@@ -153,24 +192,75 @@ pub type Sample = (crate::stats::tool_durations::ToolSample, String);
 #[derive(Debug, Default)]
 pub(super) struct TranscriptDurations {
     offset: u64,
-    started: std::collections::HashMap<String, (String, String, Option<i64>)>,
+    started: std::collections::HashMap<String, (String, String, Option<i64>, u32)>,
     job_classes: std::collections::HashMap<String, String>,
     calls: Vec<(String, String)>,
+    /// Successful calls waiting for their timeline `Phase::Tool` end, by
+    /// 1-based call ordinal: `(call id, tool, class, transcript ms)`.
+    finished: std::collections::BTreeMap<u32, (String, String, String, Option<u64>)>,
 }
 
 impl TranscriptDurations {
-    pub(super) fn poll(&mut self, transcript: &std::path::Path, repo: &str) -> Vec<Sample> {
+    /// Successful foreground calls, timed in milliseconds by their timeline
+    /// `Phase::Tool` span (`mono - from_mono`), joined by call ordinal. The
+    /// transcript's timestamps (whole seconds) are only a fallback: with no
+    /// timeline at all, or when a later call's span ended but this one's
+    /// never will. A call whose span has not ended yet waits for a later poll.
+    pub(super) fn poll(
+        &mut self,
+        transcript: &std::path::Path,
+        lines: &[crate::agent::worker_timeline::TimelineLine],
+        repo: &str,
+    ) -> Vec<Sample> {
+        use crate::agent::worker_timeline::{Kind, Outcome, Phase, ToolKind};
+        self.read_transcript(transcript);
+        if self.finished.is_empty() {
+            return Vec::new();
+        }
+        let mut spans = std::collections::HashMap::new();
+        let mut last_ended = None;
+        for l in lines.iter().filter(|l| l.k == Kind::End && l.ph == Some(Phase::Tool)) {
+            let Some(call) = l.call else { continue };
+            last_ended = last_ended.max(Some(call));
+            if l.outcome == Some(Outcome::Ok) {
+                if let Some(ms) = l.from_mono.and_then(|t0| l.mono.checked_sub(t0)) {
+                    spans.insert(call, (l.tool, ms));
+                }
+            }
+        }
+        // Bound memory if spans never arrive (timeline writer off): the
+        // oldest waiting calls fall back to the transcript time.
+        let overflow = self.finished.len().saturating_sub(256);
+        let oldest = self.finished.keys().nth(overflow).copied();
+        let mut out = Vec::new();
+        self.finished.retain(|&call, (id, tool, class, fallback)| {
+            let ms = match spans.get(&call) {
+                Some((kind, ms)) if kind.is_none_or(|k| k == ToolKind::from_tool_name(tool)) => Some(*ms),
+                Some(_) => *fallback,
+                None if lines.is_empty() || last_ended.is_some_and(|last| last > call)
+                    || oldest.is_some_and(|o| call < o) => *fallback,
+                None => return true,
+            };
+            if let Some(ms) = ms {
+                let sample = crate::stats::tool_durations::ToolSample { repo: repo.into(), tool: tool.clone(), class: class.clone(), ms };
+                out.push((sample, format!("call:{id}")));
+            }
+            false
+        });
+        out
+    }
+
+    fn read_transcript(&mut self, transcript: &std::path::Path) {
         use std::io::{BufRead, BufReader, Seek, SeekFrom};
-        let Ok(file) = std::fs::File::open(transcript) else { return Vec::new() };
+        let Ok(file) = std::fs::File::open(transcript) else { return };
         if file.metadata().is_ok_and(|m| m.len() < self.offset) {
             *self = Self::default();
         }
         let mut reader = BufReader::new(file);
-        if reader.seek(SeekFrom::Start(self.offset)).is_err() { return Vec::new() }
+        if reader.seek(SeekFrom::Start(self.offset)).is_err() { return }
         let stamp = |v: &Value| v["timestamp"].as_str()
             .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
             .map(|d| d.timestamp_millis());
-        let mut out = Vec::new();
         let mut bytes = Vec::new();
         loop {
             bytes.clear();
@@ -187,12 +277,13 @@ impl TranscriptDurations {
                         tool.to_string()
                     };
                     self.calls.push((tool.into(), class.clone()));
+                    let call = u32::try_from(self.calls.len()).unwrap_or(u32::MAX);
                     let Some(id) = v["id"].as_str() else { continue };
-                    self.started.insert(id.into(), (tool.into(), class, stamp(&v)));
+                    self.started.insert(id.into(), (tool.into(), class, stamp(&v), call));
                 }
                 Some("tool_result") => {
                     let Some(id) = v["tool_call_id"].as_str() else { continue };
-                    let Some((tool, class, start)) = self.started.remove(id) else { continue };
+                    let Some((tool, class, start, call)) = self.started.remove(id) else { continue };
                     if v["is_error"].as_bool() != Some(false) { continue }
                     if tool == "job_start" {
                         // The start result gives the id of the background
@@ -203,14 +294,13 @@ impl TranscriptDurations {
                         }
                         continue;
                     }
-                    let Some(ms) = start.zip(stamp(&v)).and_then(|(t0, t1)| t1.checked_sub(t0))
-                        .and_then(|ms| u64::try_from(ms).ok()) else { continue };
-                    out.push((crate::stats::tool_durations::ToolSample { repo: repo.into(), tool, class, ms }, format!("call:{id}")));
+                    let ms = start.zip(stamp(&v)).and_then(|(t0, t1)| t1.checked_sub(t0))
+                        .and_then(|ms| u64::try_from(ms).ok());
+                    self.finished.insert(call, (id.into(), tool, class, ms));
                 }
                 _ => {}
             }
         }
-        out
     }
 
     /// Successful job lanes, joined to the command class of their launch.
@@ -447,8 +537,19 @@ mod privacy_and_baseline_tests {
             ("$PROGRAM secretword", "shell"),
             ("$(echo grep) secretword", "shell"),
             ("env FOO=secretword grep file", "shell"),
-            ("FOO=secretword\ngrep secretword file", "shell"),
+            ("FOO=secretword\ngrep secretword file", "grep"),
             ("", "shell"),
+            // Leading setup segments are skipped.
+            ("cd /secretword/repo && cargo test --lib", "cargo test"),
+            ("cd x && cargo test", "cargo test"),
+            ("for v in $(env | sed -n 's/^\\(NANOPI_[A-Za-z0-9_]*\\)=.*/\\1/p'); do unset $v; done; export A=1 B=$(mktemp -d); cargo build", "cargo build"),
+            ("export CARGO_TARGET_DIR=/tmp/secretword; unset X; set -e\ngit status", "git status"),
+            ("SECRET=1; cd /a && rg secretword", "rg"),
+            // Only setup, or a loop doing real work, stays `shell`.
+            ("cd /secretword", "shell"),
+            ("for v in a b; do unset $v; done; export A=1", "shell"),
+            ("for f in *; do secretword $f; done; cargo test", "shell"),
+            ("cd x && ./secretword", "shell"),
         ] {
             assert_eq!(command_class(command), class, "{command:?}");
         }
@@ -512,7 +613,7 @@ mod baseline_store_tests {
         lines.extend(call("bad", "bash", "cargo build", "2026-01-01T00:01:00Z", "2026-01-01T00:01:50Z", true));
         lines.extend(call("r1", "read", "", "2026-01-01T00:02:00Z", "2026-01-01T00:02:01Z", false));
         write(&t, &lines);
-        let got: Vec<_> = TranscriptDurations::default().poll(&t, "nanopi").into_iter().map(|(s, _)| (s.tool, s.class, s.ms)).collect();
+        let got: Vec<_> = TranscriptDurations::default().poll(&t, &[], "nanopi").into_iter().map(|(s, _)| (s.tool, s.class, s.ms)).collect();
         assert_eq!(got, vec![("bash".into(), "cargo build".into(), 10_000), ("read".into(), "read".into(), 1_000)]);
     }
 
@@ -524,7 +625,7 @@ mod baseline_store_tests {
         let [start, end] = call("g", "bash", "grep secretword privatefile", "2026-01-01T00:00:00Z", "2026-01-01T00:00:03Z", false);
         write(&path, &[start]);
         let mut transcript = TranscriptDurations::default();
-        assert!(transcript.poll(&path, "nanopi").is_empty());
+        assert!(transcript.poll(&path, &[], "nanopi").is_empty());
         let p = id(1);
         let journal = vec![
             TimelineLine::new(Kind::Boot, p, 1, 0),
@@ -536,7 +637,7 @@ mod baseline_store_tests {
         use std::io::Write;
         let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
         writeln!(file, "{end}").unwrap();
-        submit_samples(RecordedCalls::default().fresh(transcript.poll(&path, "nanopi")));
+        submit_samples(RecordedCalls::default().fresh(transcript.poll(&path, &[], "nanopi")));
 
         let expected = lookup_expect("nanopi", &tool, &class).unwrap();
         assert_eq!((expected.calls, expected.avg_ms), (1, 3_000));
@@ -549,6 +650,42 @@ mod baseline_store_tests {
         }
     }
 
+    /// Foreground calls are timed by their timeline `Phase::Tool` span in
+    /// milliseconds, not by the whole-second transcript timestamps; a call
+    /// whose span has not ended waits, and is still recorded once.
+    #[test]
+    fn foreground_calls_use_timeline_milliseconds() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = dir.path().join("transcript.jsonl");
+        let mut lines = Vec::new();
+        // Same second: the transcript alone would say 0 ms / 1 000 ms.
+        lines.extend(call("a", "read", "", "2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z", false));
+        lines.extend(call("b", "bash", "cd x && cargo test", "2026-01-01T00:00:01Z", "2026-01-01T00:00:02Z", false));
+        lines.extend(call("c", "bash", "ls", "2026-01-01T00:00:03Z", "2026-01-01T00:00:04Z", false));
+        write(&t, &lines);
+        let p = id(1);
+        let tool = |seq, span, call, kind, t0: u64, t1: u64| [
+            TimelineLine::new(Kind::Begin, p, seq, t0).span(span, Phase::Tool).tool(kind).ids(Ids::new().with_tool_call(call, 1)),
+            TimelineLine::new(Kind::End, p, seq + 1, t1).span(span, Phase::Tool).tool(kind).ids(Ids::new().with_tool_call(call, 1))
+                .outcome(Outcome::Ok).from_mono(t0).fields(Fields::default()),
+        ];
+        let mut journal = vec![TimelineLine::new(Kind::Boot, p, 1, 0)];
+        journal.extend(tool(2, 4, 1, ToolKind::Read, 100, 137));
+        journal.extend(tool(4, 5, 2, ToolKind::Bash, 1_000, 1_850));
+        // Call 3's span is still open on this poll.
+        journal.push(TimelineLine::new(Kind::Begin, p, 6, 3_000).span(6, Phase::Tool).tool(ToolKind::Bash).ids(Ids::new().with_tool_call(3, 1)));
+        let mut transcript = TranscriptDurations::default();
+        let mut seen = RecordedCalls::default();
+        let got: Vec<_> = seen.fresh(transcript.poll(&t, &journal, "nanopi")).into_iter().map(|s| (s.tool, s.class, s.ms)).collect();
+        assert_eq!(got, vec![("read".into(), "read".into(), 37), ("bash".into(), "cargo test".into(), 850)]);
+        journal.extend(tool(6, 6, 3, ToolKind::Bash, 3_000, 3_004)[1..].iter().cloned());
+        let got: Vec<_> = seen.fresh(transcript.poll(&t, &journal, "nanopi")).into_iter().map(|s| (s.class, s.ms)).collect();
+        assert_eq!(got, vec![("ls".into(), 4)]);
+        assert!(seen.fresh(transcript.poll(&t, &journal, "nanopi")).is_empty(), "each call once");
+        // A fresh reader over the same files yields the same keys: not re-recorded.
+        assert!(seen.fresh(TranscriptDurations::default().poll(&t, &journal, "nanopi")).is_empty());
+    }
+
     /// The same call seen on two polls is written once.
     #[test]
     fn a_call_is_recorded_once_across_polls() {
@@ -559,15 +696,15 @@ mod baseline_store_tests {
         lines.extend(call("c1", "bash", "cargo test", "2026-01-01T00:00:00Z", "2026-01-01T00:01:00Z", false));
         write(&t, &lines);
         let mut seen = RecordedCalls::default();
-        let first = seen.fresh(TranscriptDurations::default().poll(&t, "nanopi"));
+        let first = seen.fresh(TranscriptDurations::default().poll(&t, &[], "nanopi"));
         assert_eq!(first.len(), 1);
         submit_samples(first);
-        let again = seen.fresh(TranscriptDurations::default().poll(&t, "nanopi"));
+        let again = seen.fresh(TranscriptDurations::default().poll(&t, &[], "nanopi"));
         assert!(again.is_empty(), "already recorded");
         submit_samples(again);
         lines.extend(call("c2", "bash", "cargo test", "2026-01-01T00:02:00Z", "2026-01-01T00:02:30Z", false));
         write(&t, &lines);
-        submit_samples(seen.fresh(TranscriptDurations::default().poll(&t, "nanopi")));
+        submit_samples(seen.fresh(TranscriptDurations::default().poll(&t, &[], "nanopi")));
         let r = row("nanopi", "bash", "cargo test").unwrap();
         assert_eq!((r.calls, r.total_ms, r.max_ms, r.last_ms), (2, 90_000, 60_000, 30_000));
     }
@@ -580,15 +717,15 @@ mod baseline_store_tests {
         let [start, end] = call("c", "bash", "cargo test", "2026-01-01T00:00:00Z", "2026-01-01T00:00:03Z", false);
         write(&path, &[start]);
         let mut transcript = TranscriptDurations::default();
-        assert!(transcript.poll(&path, "nanopi").is_empty());
+        assert!(transcript.poll(&path, &[], "nanopi").is_empty());
         let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
         write!(file, "{end}").unwrap();
-        assert!(transcript.poll(&path, "nanopi").is_empty());
+        assert!(transcript.poll(&path, &[], "nanopi").is_empty());
         writeln!(file).unwrap();
-        let samples = transcript.poll(&path, "nanopi");
+        let samples = transcript.poll(&path, &[], "nanopi");
         assert_eq!(samples.len(), 1);
         assert_eq!(samples[0].0.ms, 3_000);
-        assert!(transcript.poll(&path, "nanopi").is_empty());
+        assert!(transcript.poll(&path, &[], "nanopi").is_empty());
     }
 
     /// A foreground `cargo test` and a background `cargo test` job land in
@@ -615,7 +752,7 @@ mod baseline_store_tests {
         let mut seen = RecordedCalls::default();
         for _ in 0..2 {
             let mut transcript = TranscriptDurations::default();
-            let mut samples = transcript.poll(&t, "nanopi");
+            let mut samples = transcript.poll(&t, &[], "nanopi");
             samples.extend(transcript.completed_jobs(&journal, "nanopi"));
             submit_samples(seen.fresh(samples));
         }
@@ -642,7 +779,7 @@ mod baseline_store_tests {
                 .outcome(Outcome::Error).from_mono(0).fields(Fields::default()),
         ];
         let mut transcript = TranscriptDurations::default();
-        transcript.poll(&t, "nanopi");
+        transcript.poll(&t, &[], "nanopi");
         assert!(transcript.completed_jobs(&journal, "nanopi").is_empty());
     }
 
@@ -660,7 +797,7 @@ mod baseline_store_tests {
             TimelineLine::new(Kind::Begin, p, 2, 0).span(7, Phase::Tool).tool(ToolKind::Read),
         ];
         let mut transcript = TranscriptDurations::default();
-        transcript.poll(&t, "nanopi");
+        transcript.poll(&t, &[], "nanopi");
         let key = active_baseline_key(&live_view(&read, 1_000), &read, &transcript).unwrap();
         assert_eq!((key.0.as_str(), key.1.as_str()), ("read", "read"));
         let bash = vec![

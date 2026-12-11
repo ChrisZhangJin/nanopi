@@ -288,11 +288,19 @@ pub fn render_plan_section(plan: &DispatchPlan) -> String {
     }
     out.push_str(&format!(
         "\nEach step must end in a result you can check. Never skip verification to hit an \
-estimate. Estimated model calls: {} — an estimate, not a measurement or a target.\n",
+estimate. Estimated model calls: {} — an estimate, not a measurement or a target.\n{WORKER_VERIFY_POLICY}\n",
         estimated_calls_label(plan.estimated_calls)
     ));
     out
 }
+
+/// Worker-side verification policy, in every planned brief and the pinned
+/// context: repeated checks belong to the last step only.
+pub(crate) const WORKER_VERIFY_POLICY: &str = "Run repeated verification (builds, tests, lint, \
+diff --check, packaging) only in the last step; earlier steps only read and edit locally. \
+On a small task merge independent reads, make one edit, then check it once. \
+Call `step_done` for each step within 30 minutes; if a step runs longer, first submit \
+the facts you have confirmed so far.";
 
 pub(crate) const STEPS_DIR: &str = "steps";
 
@@ -474,7 +482,7 @@ pub fn render_brief_with_meta(spec: &BriefSpec, meta: &BriefMeta) -> String {
 pub(crate) struct RouteDiagnostics {
     pub policy: Option<&'static str>,
     pub eligible: Option<usize>,
-    pub completion_us: Option<u64>,
+    pub completion_ms: Option<u64>,
     pub completion_samples: Option<u64>,
 }
 
@@ -484,7 +492,7 @@ impl RouteDiagnostics {
         for (key, value) in [
             ("route_policy", self.policy.map(str::to_owned)),
             ("route_eligible", self.eligible.map(|n| n.to_string())),
-            ("route_completion_us", self.completion_us.map(|n| n.to_string())),
+            ("route_completion_ms", self.completion_ms.map(|n| n.to_string())),
             ("route_completion_samples", self.completion_samples.map(|n| n.to_string())),
         ] {
             if let Some(value) = value {
@@ -1703,6 +1711,11 @@ mod tests {
         assert!(pin.contains("## Goals") && pin.contains("Acceptance: tests pass"), "{pin}");
         assert!(pin.contains("## Steps") && pin.contains("2. plan b (goal 1)"), "{pin}");
         assert!(pin.contains(STEP_DONE_INSTRUCTION) && !pin.contains("3. three"), "{pin}");
+        // Worker verification policy is in the brief and survives compaction.
+        assert!(pin.contains(WORKER_VERIFY_POLICY) && pin.contains("only in the last step"), "{pin}");
+        assert!(pin.contains("`step_done` for each step within 30 minutes") && pin.contains("facts you have confirmed"), "{pin}");
+        let brief = std::fs::read_to_string(&path).unwrap();
+        assert!(brief.contains(WORKER_VERIFY_POLICY), "{brief}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

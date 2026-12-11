@@ -34,6 +34,7 @@ pub(crate) async fn retry_wait(
     diag: Diagnostic,
 ) {
     let guard = tl::span(Phase::RetryWait, ids);
+    crate::stats::model_response::note_retry(ms(delay));
     crate::diagnostics::backoff(delay, label, diag_parent).await;
     guard.end(
         Outcome::Ok,

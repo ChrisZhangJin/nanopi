@@ -7,6 +7,8 @@
 //! Run in debug and with `--release` (panic = "abort").
 #![cfg(unix)]
 
+mod common;
+
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -97,6 +99,14 @@ fn is_parent(req: &str) -> bool {
         .as_array()
         .map(|a| a.iter().any(|t| t["function"]["name"] == "agent"))
         .unwrap_or(false)
+}
+
+/// `with_contract` from tests/common/mod.rs: the minimal goals+plan every
+/// dispatch must carry since the goal/step contract (see `parse_item`).
+/// Kept here so a fixture that drops the contract fails with a clear
+/// panic instead of the tool's "`goals` is required" in-band error.
+fn dispatch_args(args: serde_json::Value) -> serde_json::Value {
+    common::with_contract(args)
 }
 
 fn tool_results(req: &str) -> usize {
@@ -288,19 +298,19 @@ fn sc1_single_parallel_chain() {
     };
     let cases = [
         (
-            serde_json::json!({"agent":"scout","task":"T-ALPHA sc1-single"}),
+            dispatch_args(serde_json::json!({"agent":"scout","task":"T-ALPHA sc1-single"})),
             vec!["ALPHA-RESULT"],
         ),
         (
-            serde_json::json!({"tasks":[
+            dispatch_args(serde_json::json!({"tasks":[
                 {"agent":"scout","task":"T-ALPHA sc1-par"},
-                {"agent":"scout","task":"T-BETA sc1-par"}]}),
+                {"agent":"scout","task":"T-BETA sc1-par"}]})),
             vec!["ALPHA-RESULT", "BETA-RESULT"],
         ),
         (
-            serde_json::json!({"chain":[
+            dispatch_args(serde_json::json!({"chain":[
                 {"agent":"scout","task":"T-ALPHA sc1-chain"},
-                {"agent":"scout","task":"{previous} then T-GAMMA"}]}),
+                {"agent":"scout","task":"{previous} then T-GAMMA"}]})),
             vec!["GAMMA-RESULT"],
         ),
     ];
@@ -334,7 +344,7 @@ fn sc1_child_panic_isolated() {
     let sb = Sandbox::new("sc1kill");
     sb.agent("worker", "bash");
     let (port, _log) = spawn_server(handler(
-        serde_json::json!({"agent":"worker","task":"crash sc1-kill"}),
+        dispatch_args(serde_json::json!({"agent":"worker","task":"crash sc1-kill"})),
         |req: &str| {
             if tool_results(req) == 0 {
                 call("bash", serde_json::json!({"command":"kill -9 $PPID; sleep 5"}))
@@ -364,7 +374,7 @@ fn sc2_cancel_kills_group() {
         "bash -c 'sleep 300; true {marker}' >/dev/null 2>&1 & echo $! > gc.pid; echo $PPID > child.pid; sleep 300"
     );
     let (port, _log) = spawn_server(handler(
-        serde_json::json!({"agent":"worker","task":"hang sc2"}),
+        dispatch_args(serde_json::json!({"agent":"worker","task":"hang sc2"})),
         move |req: &str| {
             if tool_results(req) == 0 {
                 call("bash", serde_json::json!({"command": cmd}))
@@ -387,10 +397,14 @@ fn sc2_cancel_kills_group() {
     unsafe {
         libc::kill(parent.id() as libc::pid_t, libc::SIGTERM);
     }
-    let status = wait_exit(&mut parent, 10);
+    // Generous windows: under a loaded machine (parallel test binaries,
+    // CI) the parent's SIGTERM teardown and the group cleanup can take
+    // seconds. The property asserted is unchanged — the whole group must
+    // die — only the polling budget scales with system load.
+    let status = wait_exit(&mut parent, 30);
     assert_eq!(status.code(), Some(143), "{status:?}");
 
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + Duration::from_secs(10);
     while (alive(gc) || alive(ch) || !pgrep_live(&marker).is_empty()) && Instant::now() < deadline
     {
         std::thread::sleep(Duration::from_millis(50));
@@ -407,7 +421,7 @@ fn sc3_transcript_isolated() {
     let sb = Sandbox::new("sc3");
     sb.agent("scout", "bash");
     let (port, _log) = spawn_server(handler(
-        serde_json::json!({"agent":"scout","task":"look sc3"}),
+        dispatch_args(serde_json::json!({"agent":"scout","task":"look sc3"})),
         |req: &str| {
             if tool_results(req) == 0 {
                 call("bash", serde_json::json!({"command":"echo CHILD-INTERNAL-SC3"}))
@@ -458,7 +472,7 @@ fn sc4_tools_limits_cap() {
         let sb = Sandbox::new("sc4tools");
         sb.agent("reader", "read");
         let (port, log) = spawn_server(handler(
-            serde_json::json!({"agent":"reader","task":"sc4 tools"}),
+            dispatch_args(serde_json::json!({"agent":"reader","task":"sc4 tools"})),
             |req: &str| {
                 if tool_results(req) == 0 {
                     call("bash", serde_json::json!({"command":"echo nope"}))
@@ -482,7 +496,7 @@ fn sc4_tools_limits_cap() {
         sb.agent("looper", "ls");
         sb.config("[agent]\nmax_turns = 1\n");
         let (port, _log) = spawn_server(handler(
-            serde_json::json!({"agent":"looper","task":"sc4 loop"}),
+            dispatch_args(serde_json::json!({"agent":"looper","task":"sc4 loop"})),
             |_req: &str| call("ls", serde_json::json!({"path":"."})),
         ));
         let (out, v) = sb.run(port, "dispatch sc4 loop");
@@ -496,9 +510,9 @@ fn sc4_tools_limits_cap() {
         sb.agent("scout", "read");
         sb.config("[agent]\nmax_live = 1\n");
         let (port, _log) = spawn_server(handler(
-            serde_json::json!({"tasks":[
+            dispatch_args(serde_json::json!({"tasks":[
                 {"agent":"scout","task":"sc4 one"},
-                {"agent":"scout","task":"sc4 two"}]}),
+                {"agent":"scout","task":"sc4 two"}]})),
             |_req: &str| {
                 std::thread::sleep(Duration::from_millis(300));
                 text("- [x] ok")
@@ -523,7 +537,7 @@ fn sc5_amendment_and_checklist() {
     sb.agent("scout", "ls");
     let amended = "AMEND-SC5-MARK";
     let (port, log) = spawn_server(handler(
-        serde_json::json!({"agent":"scout","task":"sc5 base task"}),
+        dispatch_args(serde_json::json!({"agent":"scout","task":"sc5 base task"})),
         move |req: &str| {
             if tool_results(req) == 0 {
                 // Delay the first child turn so the amendment lands mid-run.
@@ -585,7 +599,7 @@ fn final_answer_reaches_parent_above_checklist() {
     sb.agent("scout", "read, ls");
     let answer = "FINAL-ANSWER-SRC-SUMMARY: src holds the agent loop";
     let (port, _log) = spawn_server(handler(
-        serde_json::json!({"agent":"scout","task":"summarise src"}),
+        dispatch_args(serde_json::json!({"agent":"scout","task":"summarise src"})),
         move |req: &str| {
             if req.contains("FINAL-ANSWER-SRC-SUMMARY") {
                 // Self-check turn (answer is in history): checklist only.
@@ -598,9 +612,17 @@ fn final_answer_reaches_parent_above_checklist() {
     let (out, v) = sb.run(port, "dispatch answer");
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let tools = tool_texts(&v).join("\n");
+    // The child's contract report (brief.rs `render_report`) ends with
+    // Files changed → Open issues → Checklist → Summary, so the final
+    // answer lives under `## Summary`, after the checklist. The answer
+    // must still reach the parent's tool result — checklist alone is not
+    // enough — and the checklist alone must not be mistaken for it.
     let a = tools.find("FINAL-ANSWER-SRC-SUMMARY").unwrap_or_else(|| panic!("answer lost: {tools}"));
-    let c = tools.find("- [x] summarise src").unwrap_or_else(|| panic!("no checklist: {tools}"));
-    assert!(a < c, "answer must precede checklist: {tools}");
+    let c = tools.find("## Checklist").unwrap_or_else(|| panic!("no checklist: {tools}"));
+    let s = tools.find("## Summary").unwrap_or_else(|| panic!("no summary: {tools}"));
+    assert!(c < a, "answer must arrive inside the report summary: {tools}");
+    assert!(s < a, "answer must sit under `## Summary`: {tools}");
+    assert!(tools.contains("- [x] summarise src"), "no checklist item: {tools}");
 }
 
 // ── SC6: cross-process stale write ──

@@ -199,6 +199,42 @@ nanopi --fork <id>
 
 环境变量（`NANOPI_*`、`OPENAI_*`、各账号的 `key_env`）的完整清单见 [docs/environment.md](docs/environment.md)（英文）。
 
+## 目标（`/goal`）的无头运行
+
+`nanopi -p "/goal <条件>"` 在一次调用里跑完整个循环：每轮结束后由独立的评估模型（不带工具）判断条件是
+*met*、*not met* 还是 *impossible*，未达成就带着理由开始下一轮；进度写在 stderr，未达成则以非零状态退出。
+`-p` 模式下没人能回答对话框，所以成功标准不经过确认流程，而是：
+
+- 默认：由条件推导，打印在 stderr 并标为「未经确认」；
+- `NANOPI_GOAL_CRITERIA`：精确指定，每行一条 `requirement => evidence`，空行和 `#` 注释会被跳过，格式错误的行会直接中止运行；
+- `NANOPI_GOAL_MODEL`：评估所用的模型名，与会话使用同一个端点（base URL、密钥）；留空则用会话的模型。TUI 里的 `/goal`、`-p` 和 `--worker` 的目标检查都会读取它；
+- `NANOPI_GOAL_REQUIRE_CRITERIA`（严格模式）：设为非空且不是 `0`/`false`/`no`/`off` 的值时，没有 `NANOPI_GOAL_CRITERIA`（未设置、为空或只有注释）的 `-p "/goal ..."` 会在第一轮开始之前被拒绝并以非零状态退出，错误信息会点明这两个变量，不再从条件推导。适合无人值守或 CI：不会按没人写过的标准去判定完成。未设置时行为与以前完全一致。TUI 的 `/goal` 有确认对话框，不受影响。
+
+```bash
+export NANOPI_GOAL_REQUIRE_CRITERIA=1
+export NANOPI_GOAL_CRITERIA='测试全部通过 => `cargo test` 输出显示 0 个失败'
+nanopi -p "/goal 修好 auth 模块的测试"
+```
+
+完整说明见 [docs/environment.md](docs/environment.md)（英文）。
+
+## 稍后执行（`/schedule`）
+
+模型需要"过一会儿再看"（部署、CI、限流后重试）时，用 `schedule_task` 工具（`delay_seconds` 60 秒–24 小时、`task`、可选 `reason`）登记一个一次性任务并立即结束回合，不再用 `sleep` 加 `job_wait` 在回合里干等、占住前端。任务到期且会话空闲时，以 `[Scheduled task #2, set 4m ago] <task>` 的用户消息触发一次，按无人值守回合处理（同 `/loop`）；多个到期按先后每次一个，输入框有草稿或 3 秒内有按键时暂缓（`/loop` 到期同样暂缓）。每个会话最多 5 个待执行，只存内存，会话结束（`/new`、`/resume`、fork、退出）即作废。状态行显示最近一个的倒计时（`⏲ #2 in 3m40s`，多个加 `+N`）。只有交互式 TUI 主 agent 有这个工具，worker 和 `-p` 没有。
+
+| 输入 | 作用 |
+|---|---|
+| `/schedule` | 列出待执行任务：id、剩余时间、任务 |
+| `/schedule cancel <id>` / `/schedule cancel all` | 取消一个 / 全部 |
+
+## 输入框里的长粘贴与图片
+
+粘贴 5 行及以上或 1000 字符及以上的文本时，输入框显示为一个整体的 `[paste#N · N lines]` 芯片；粘贴一个已存在的图片文件路径（PNG/JPEG/GIF/WebP，按文件头判断）显示为 `[image#N]`。芯片在光标移动、退格和 Delete 时按一个字符处理，回车提交、输入历史、Esc 撤回和 ↑ 取回时一律展开为粘贴的原文，字节不变。
+
+## 输入历史
+
+输入框为空时按 ↑/↓ 可取回之前输入的内容。历史按 workspace 分开保存——git 仓库根目录（链接工作树与主仓库共用一份），不在仓库中时按当前目录——存放在 `~/.nanopi/history/<目录名>-<哈希>.jsonl`（目录权限 700，文件权限 600），在一个项目里输入的内容不会在另一个项目里出现。同一 workspace 的所有会话共用这份历史，重启或 `/new` 后依然可用。旧的全局 `~/.nanopi/history.jsonl` 不再读取，也不会被删除，可自行删除。
+
 ## 全局数据目录（`/base`）
 
 在 TUI 中，`/base` 显示当前的全局数据目录。输入 `/base migrate ~/NanoPi Data`，
@@ -529,7 +565,9 @@ journal 达到大小上限时 ETA 显示未知；面板已知 worker 结束、�
 生成 `report.md`：按目标分节，列出验收标准和所属步骤（已提交的链接到步骤文件，未提交的标「incomplete」），
 写明状态与 `Completed k/N`，最后附 agent 自己的总结。已提交步骤少于计划时记为 `steps_unreported`。
 确定性 watchdog 另有 `step_stalled`：预期单步用时 = 已用时 ÷ 已完成步数（第一步前按 15 分钟），
-距上次提交（或开始）超过 max(预期×3, 20 分钟) 为 info；同时 10 分钟既无工具输出也无模型内容则为 warn。
+距上次提交（或开始）超过 max(预期×3, 20 分钟) 为 info（不再升为 warn）。单个计划步骤运行超过 30 分钟
+（`[watchdog] step_max_minutes`）为 `step_overdue` warn，每步只通知一次，提示编排者停止该 agent、审视 brief、
+把剩余工作拆成更细步骤后重新下发；排队、暂停、重试等待与自动续跑间隙不计。
 步骤提交也算 `no_progress` 的进展。
 
 并行写代码的 agent 可以各自用一个 git worktree（`isolation: "worktree"`），

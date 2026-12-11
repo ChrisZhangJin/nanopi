@@ -174,6 +174,23 @@ pub fn read_timeline(
     view
 }
 
+/// How long after an auto-continuation's own wait the supervisor may still
+/// take to start the next process (queue for a permit, spawn) before a dead
+/// child counts as lost.
+pub const AUTO_CONTINUE_GRACE_MS: u64 = 60_000;
+
+/// Whether the newest event of the worker's `events.jsonl` is an
+/// `auto_continue` whose wait plus [`AUTO_CONTINUE_GRACE_MS`] has not passed
+/// at `now_ms` (unix ms). A later event of any other kind means the next
+/// attempt already wrote something, so the hold ends.
+pub fn auto_continue_pending(dir: &std::path::Path, now_ms: u64) -> bool {
+    use crate::agent::worker_events::{tail, Kind};
+    let events = tail(dir, 8);
+    let Some(last) = events.last() else { return false };
+    last.kind == Kind::AutoContinue
+        && now_ms < last.at.saturating_add(last.wait_secs.unwrap_or(0).saturating_mul(1000)).saturating_add(AUTO_CONTINUE_GRACE_MS)
+}
+
 /// Consecutive provider failures that make a worker "repeatedly failing".
 pub const REPEATED_FAILURES: u32 = 2;
 /// A continuation count at or above this, while the worker still is not
@@ -642,5 +659,25 @@ mod tests {
         assert_eq!(cache.computed, 2, "a change inside UNKNOWN_EVERY waits");
         unknown_share(&lines, &mut cache, t0 + Duration::from_secs(32) + UNKNOWN_EVERY);
         assert_eq!(cache.computed, 3);
+    }
+
+    /// An `auto_continue` event holds `process_dead` for its wait plus the
+    /// grace; any later event, or no event, does not.
+    #[test]
+    fn auto_continue_pending_follows_the_event_log() {
+        use crate::agent::worker_events::{append, Event, Kind};
+        let d = tempfile::tempdir().unwrap();
+        let ev = |at: u64, kind: Kind, wait: Option<u64>| Event {
+            diag: Default::default(), at, kind, category: None, count: Some(1), wait_secs: wait, attempt: Some(1),
+        };
+        assert!(!auto_continue_pending(d.path(), 1_000_000), "no events");
+        append(d.path(), &ev(1_000_000, Kind::ProviderFailure, None)).unwrap();
+        assert!(!auto_continue_pending(d.path(), 1_000_001), "a failure alone is not a pending continuation");
+        append(d.path(), &ev(1_000_000, Kind::AutoContinue, Some(30))).unwrap();
+        let until = 1_000_000 + 30_000 + AUTO_CONTINUE_GRACE_MS;
+        assert!(auto_continue_pending(d.path(), until - 1));
+        assert!(!auto_continue_pending(d.path(), until), "wait and grace elapsed");
+        append(d.path(), &ev(1_010_000, Kind::Resume, None)).unwrap();
+        assert!(!auto_continue_pending(d.path(), 1_010_001), "the next attempt already wrote");
     }
 }

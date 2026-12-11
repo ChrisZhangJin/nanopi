@@ -41,6 +41,8 @@ pub fn build(cwd: &Path, tool_names: &[String]) -> String {
         "Prefer tools over asking the user.".to_string(),
         "Use bash for shell operations; use read/write/edit for file operations; use grep/find/ls for searching.".to_string(),
         "Read files before editing them so you preserve context.".to_string(),
+        // docs/design/safe-code-editing.md §6 — file-mutation tool choice.
+        "Prefer edit for a local change in one file; prefer apply_patch for coordinated changes across several files or many hunks in one file; use write for new files or full rewrites. Shell-script edits only when the change is mechanical and large and the tools above are unsuitable. After a version-mismatch or stale error: re-read, then retry — do not fall back to write or bash to force the change.".to_string(),
         "Show file paths clearly when reporting changes.".to_string(),
         "Be concise. Skip preamble.".to_string(),
     ];
@@ -57,6 +59,11 @@ pub fn build(cwd: &Path, tool_names: &[String]) -> String {
             "For long commands use job_start, then job_wait (or job_output from its cursor); never `sleep` and tail a log to poll a job."
                 .to_string(),
         );
+    }
+    // Only the interactive TUI main agent has `schedule_task`.
+    if tool_names.iter().any(|n| n == crate::schedule::TOOL_NAME) {
+        guidelines.push(SCHEDULE_TASK_GUIDELINE.to_string());
+        guidelines.push(LONG_JOB_GUIDELINE.to_string());
     }
     let guidelines_block = guidelines
         .iter()
@@ -108,6 +115,16 @@ Guidelines:
 Current working directory: {cwd_str}"
     )
 }
+
+/// When work has to wait (a deploy, CI, a rate limit): schedule it instead
+/// of holding the turn. Said only when `schedule_task` is registered.
+pub(crate) const SCHEDULE_TASK_GUIDELINE: &str = "When something has to be done later (check back on a deploy, CI or a rate limit, retry in a few minutes), call schedule_task with the delay and the task, then end your turn; the task comes back as a new message when it is due. Never wait in the turn with `sleep` (or job_start(\"sleep …\") plus job_wait) for that: it blocks the user.";
+
+/// Long commands in an interactive session: start in the background and
+/// end the turn; the job's completion notification opens a new turn.
+/// Said under the same condition as [`SCHEDULE_TASK_GUIDELINE`] (only the
+/// interactive main agent / orchestrator), never to workers or `-p`.
+pub(crate) const LONG_JOB_GUIDELINE: &str = "For a command expected to take more than 1–2 minutes (full test suite, release build, packaging), start it with job_start, tell the user it is running in the background and roughly how long it will take, then end your turn. The completion notification arrives on its own and starts a new turn: then read the result with job_output and continue the original plan. Do not hold the turn with a long job_wait. Short commands can still use job_wait or bash directly.";
 
 /// Give fresh Fast workers focused verification guidance in their brief.
 pub(crate) fn with_worker_verification(task: &str, preference: Option<crate::config::WorkPreference>) -> String {
@@ -177,6 +194,11 @@ pub fn build_orchestrator(cwd: &Path, tool_names: &[String]) -> String {
     } else {
         tools_line
     };
+    let tools_line = if tool_names.iter().any(|n| n == crate::schedule::TOOL_NAME) {
+        format!("{tools_line}\n\nWaiting: {SCHEDULE_TASK_GUIDELINE}\n\nLong commands: {LONG_JOB_GUIDELINE}")
+    } else {
+        tools_line
+    };
 
     format!(
         "You are nanopi running in orchestrator mode: the main \
@@ -210,7 +232,8 @@ Workflow:
 3. Plan. For a clear task, state the plan briefly and act \
          immediately. If anything is ambiguous, if there is a real \
          choice between approaches, or if the work is risky, ask the \
-         user first and dispatch only after you have an answer.
+         user first and dispatch only after you have an answer. Size every \
+         plan step so it can be finished within 30 minutes.
 4. Dispatch. Split substantial work by coherent subfunction or dependency \
          into concise, self-contained briefs covering only the current scope. \
          Every agent gets 1-2 goals (`goals`, each with its acceptance) and \
@@ -235,7 +258,11 @@ Workflow:
          must never be treated as a quota: do not skip verification, \
          retries or honest re-reading to hit a number, and omit \
          `estimated_calls` when you cannot honestly bound it. Plan \
-         risk-driven tests, not a test per file. Workers submit each completed plan step \
+         risk-driven tests, not a test per file. Put repeated verification (builds, tests, \
+         lint, diff --check, packaging) only in the last step; earlier steps only read and \
+         edit locally. Split the work so each step can be finished within 30 minutes. For a small task keep the brief short: state the facts you already \
+         confirmed, have independent reads merged, and one edit followed by one check. \
+         Workers submit each completed plan step \
          using `step_done`; deviations go in its summary without changing the step list. \
          Triage whether \
          parallelism is actually worth it: keep tightly coupled work with one \
@@ -280,7 +307,13 @@ Workflow:
          confirmation to reread the brief before continuing, \
          `stop_agent` if the direction changes enough that continuing \
          would waste work, and `send_message` again to continue a \
-         finished agent under its same id.
+         finished agent under its same id. When you receive a `step_overdue` \
+         warning (one plan step ran past its 30-minute limit, so it was not \
+         split finely enough): immediately `stop_agent` it, review its submitted \
+         steps, its report and the half-finished work in the tree, rewrite the \
+         brief, split the remaining work into smaller steps (into a chain if \
+         needed), state the facts already confirmed and whether the \
+         half-finished work is to be kept or reverted, then redispatch.
 6. Verify. Integrate the results and check an agent's work yourself when a quick look is enough \
          (read the changed file, run focused tests). In Fast mode, ask \
          workers to run only brief-specific checks; use the configured \
@@ -362,6 +395,26 @@ mod tests {
         let p = build(&PathBuf::from("/tmp"), &tools());
         for t in ["read", "write", "edit", "bash", "grep", "find", "ls"] {
             assert!(p.contains(t), "missing tool {t}");
+        }
+    }
+
+    /// docs/design/safe-code-editing.md §6: file-mutation guidance is
+    /// part of the general prompt, including the "re-read, don't force"
+    /// rule after a version mismatch.
+    #[test]
+    fn build_guides_tool_choice_and_re_read_after_version_mismatch() {
+        let p = build(&PathBuf::from("/tmp"), &tools());
+        let lc = p.to_ascii_lowercase();
+        for phrase in [
+            "prefer edit for a local change in one file",
+            "apply_patch for coordinated changes across several files",
+            "many hunks in one file",
+            "write for new files or full rewrites",
+            "shell-script edits only when the change is mechanical and large",
+            "re-read, then retry",
+            "do not fall back to write or bash to force the change",
+        ] {
+            assert!(lc.contains(phrase), "missing {phrase:?}: {p}");
         }
     }
 
@@ -491,6 +544,48 @@ mod tests {
         );
     }
 
+    /// `schedule_task` guidance (use it and end the turn; never sleep +
+    /// job_wait) appears in both prompts exactly when the tool is there.
+    #[test]
+    fn prompts_steer_waiting_to_schedule_task_only_when_registered() {
+        let cwd = PathBuf::from("/tmp");
+        let mut solo = tools();
+        assert!(!build(&cwd, &solo).contains("schedule_task"));
+        assert!(!build_orchestrator(&cwd, &orchestrator_tools()).contains("schedule_task"));
+        solo.push(crate::schedule::TOOL_NAME.into());
+        let mut orch = orchestrator_tools();
+        orch.push(crate::schedule::TOOL_NAME.into());
+        for p in [build(&cwd, &solo), build_orchestrator(&cwd, &orch)] {
+            assert!(p.contains("call schedule_task with the delay and the task, then end your turn"), "{p}");
+            assert!(p.contains("Never wait in the turn with `sleep`"));
+            assert!(p.contains("job_wait"));
+        }
+    }
+
+    /// Long-command guidance (job_start, tell the user, end the turn, wait
+    /// for the completion notification) is for the interactive main agent
+    /// and orchestrator only; workers and `-p` never see it.
+    #[test]
+    fn long_job_end_turn_rule_only_for_interactive_main_and_orchestrator() {
+        let cwd = PathBuf::from("/tmp");
+        let marker = "tell the user it is running in the background";
+        let mut solo = tools();
+        let mut orch = orchestrator_tools();
+        // Worker / `-p` prompts: no schedule_task registered.
+        assert!(!build(&cwd, &solo).contains(marker));
+        assert!(!build(&cwd, &solo).contains(LONG_JOB_GUIDELINE));
+        assert!(!build_orchestrator(&cwd, &orch).contains(marker));
+        solo.push(crate::schedule::TOOL_NAME.into());
+        orch.push(crate::schedule::TOOL_NAME.into());
+        for p in [build(&cwd, &solo), build_orchestrator(&cwd, &orch)] {
+            assert!(p.contains(LONG_JOB_GUIDELINE), "{p}");
+            assert!(p.contains("start it with job_start"));
+            assert!(p.contains("then end your turn"));
+            assert!(p.contains("read the result with job_output"));
+            assert!(p.contains("Do not hold the turn with a long job_wait"));
+        }
+    }
+
     /// `ask_user` guidance appears only when the tool is registered.
     #[test]
     fn orchestrator_prompt_mentions_ask_user_only_when_registered() {
@@ -518,6 +613,32 @@ mod tests {
         // The solo prompt stays byte-identical to its baseline; there an
         // unoffered name is simply replaced by a random free one.
         assert!(!build(&PathBuf::from("/tmp"), &with).contains("Agent names for this session"));
+    }
+
+    #[test]
+    fn orchestrator_prompt_puts_repeated_verification_last_and_keeps_small_briefs_short() {
+        let p = build_orchestrator(&PathBuf::from("/tmp"), &orchestrator_tools());
+        for phrase in ["only in the last step", "diff --check", "packaging", "keep the brief short",
+                       "facts you already confirmed", "independent reads merged", "one edit followed by one check"] {
+            assert!(p.contains(phrase), "missing {phrase:?}: {p}");
+        }
+    }
+
+    #[test]
+    fn orchestrator_prompt_caps_steps_at_thirty_minutes_and_handles_step_overdue() {
+        let p = build_orchestrator(&PathBuf::from("/tmp"), &orchestrator_tools());
+        let plan = p.find("3. Plan.").unwrap();
+        let dispatch = p.find("4. Dispatch.").unwrap();
+        let monitor = p.find("5. Monitor.").unwrap();
+        let verify = p.find("6. Verify.").unwrap();
+        assert!(p[plan..dispatch].contains("finished within 30 minutes"), "{p}");
+        assert!(p[dispatch..monitor].contains("each step can be finished within 30 minutes"), "{p}");
+        let m = &p[monitor..verify];
+        for phrase in ["`step_overdue`", "immediately `stop_agent`", "submitted steps", "half-finished work",
+                       "rewrite the brief", "smaller steps", "chain", "facts already confirmed",
+                       "kept or reverted", "redispatch"] {
+            assert!(m.contains(phrase), "missing {phrase:?}: {m}");
+        }
     }
 
     #[test]

@@ -262,6 +262,11 @@ pub fn take_pending() -> Option<Pending> {
     Some(p)
 }
 
+/// How many plugin messages are waiting for a turn to start (read-only).
+pub fn pending_count() -> usize {
+    lock().overflow.len()
+}
+
 /// Take the verbatim echoes owed for messages that reached a live turn.
 ///
 /// Drained on the TUI's ticker, beside `notify::drain`, for the same

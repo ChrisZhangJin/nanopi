@@ -612,25 +612,8 @@ pub async fn evaluate_with(
     Ok((eval, usage))
 }
 
-pub fn format_duration(d: Duration) -> String {
-    let s = d.as_secs();
-    if s < 60 {
-        format!("{s}s")
-    } else if s < 3600 {
-        format!("{}m{:02}s", s / 60, s % 60)
-    } else {
-        format!("{}h{:02}m", s / 3600, (s % 3600) / 60)
-    }
-}
-
-fn clip(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        return s.to_string();
-    }
-    let mut out: String = s.chars().take(max).collect();
-    out.push('…');
-    out
-}
+pub use crate::util::duration::format_duration;
+use crate::util::text::clip;
 
 /// Keep the start and the end; for command output the end (exit status,
 /// test summary) usually matters most.
@@ -1118,6 +1101,42 @@ pub fn parse_criteria(s: &str) -> Result<Vec<Criterion>, String> {
     Ok(out)
 }
 
+/// `NANOPI_GOAL_REQUIRE_CRITERIA`: on for any non-empty value other than
+/// `0`, `false`, `no` or `off` (case-insensitive, whitespace trimmed).
+pub fn require_criteria_enabled(v: Option<&str>) -> bool {
+    v.map(str::trim).is_some_and(|v| {
+        !v.is_empty() && !["0", "false", "no", "off"].iter().any(|f| v.eq_ignore_ascii_case(f))
+    })
+}
+
+/// The criteria a headless `-p "/goal ..."` run is judged against.
+///
+/// `criteria` is `NANOPI_GOAL_CRITERIA`, `require` is
+/// `NANOPI_GOAL_REQUIRE_CRITERIA`. Without the switch this is the
+/// long-standing behaviour: unset/blank → `None` (the agreement is derived
+/// from the condition), malformed → error. With it, a run that has no
+/// criteria of its own — unset, blank, or only comments — is refused
+/// instead of derived, because nobody is there to confirm a derived one.
+pub fn headless_criteria(
+    criteria: Option<&str>,
+    require: Option<&str>,
+) -> Result<Option<Vec<Criterion>>, String> {
+    let strict = require_criteria_enabled(require);
+    let parsed = match criteria {
+        Some(v) if !v.trim().is_empty() => Some(parse_criteria(v)?),
+        _ => None,
+    };
+    if strict && parsed.as_ref().map_or(true, |c| c.is_empty()) {
+        return Err(
+            "NANOPI_GOAL_REQUIRE_CRITERIA is set but NANOPI_GOAL_CRITERIA supplies no criteria: \
+             refusing to derive them from the condition. Set NANOPI_GOAL_CRITERIA \
+             (one `requirement => evidence` per line) or unset NANOPI_GOAL_REQUIRE_CRITERIA"
+                .into(),
+        );
+    }
+    Ok(parsed)
+}
+
 async fn ask(tool: &ask_user::AskUserTool, qs: &[ask_user::Question]) -> Result<Option<Answers>, String> {
     if qs.is_empty() {
         return Ok(Some(Answers::new()));
@@ -1499,6 +1518,31 @@ mod tests {
         assert_eq!(a.criteria[0].evidence, "`cargo build` under 10s");
         assert!(parse_criteria("no arrow here").unwrap_err().contains("requirement => evidence"));
         assert!(parse_criteria(" => ev").unwrap_err().contains("empty side"));
+    }
+
+    #[test]
+    fn strict_mode_refuses_to_derive_criteria() {
+        let good = "fast => `cargo build` under 10s";
+        // Off (unset, empty, falsy words): behaviour is exactly as before.
+        for off in [None, Some(""), Some("  "), Some("0"), Some("false"), Some("No"), Some("OFF")] {
+            assert!(!require_criteria_enabled(off), "{off:?}");
+            assert_eq!(headless_criteria(None, off), Ok(None), "{off:?} + no criteria derives as before");
+            assert_eq!(headless_criteria(Some("  \n"), off), Ok(None));
+            assert_eq!(headless_criteria(Some(good), off).unwrap().unwrap().len(), 1);
+            assert!(headless_criteria(Some("no arrow"), off).unwrap_err().contains("requirement => evidence"));
+        }
+        // On: refused without criteria, including comment-only ones.
+        for on in ["1", "true", "yes", "on", "anything"] {
+            let on = Some(on);
+            assert!(require_criteria_enabled(on));
+            for none in [None, Some(""), Some("   "), Some("# just a comment\n\n")] {
+                let e = headless_criteria(none, on).unwrap_err();
+                assert!(e.contains("NANOPI_GOAL_REQUIRE_CRITERIA") && e.contains("NANOPI_GOAL_CRITERIA"), "{e}");
+            }
+            // Supplied criteria pass through unchanged; a malformed line still errors as before.
+            assert_eq!(headless_criteria(Some(good), on).unwrap().unwrap().len(), 1);
+            assert!(headless_criteria(Some("no arrow"), on).unwrap_err().contains("requirement => evidence"));
+        }
     }
 
     #[test]

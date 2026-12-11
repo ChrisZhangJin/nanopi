@@ -18,6 +18,7 @@ pub enum Rule {
     ProcessDead,
     NoProgress,
     StepStalled,
+    StepOverdue,
     StepsUnreported,
     UnknownHigh,
 }
@@ -36,6 +37,7 @@ impl Rule {
             Self::ProcessDead => "process_dead",
             Self::NoProgress => "no_progress",
             Self::StepStalled => "step_stalled",
+            Self::StepOverdue => "step_overdue",
             Self::StepsUnreported => "steps_unreported",
             Self::UnknownHigh => "unknown_high",
         }
@@ -98,6 +100,8 @@ pub struct Thresholds {
     pub retry_storm_cont: u64,
     pub heartbeat_lost_ms: u64,
     pub no_progress_ms: u64,
+    /// `step_overdue`: hard limit for one plan step (default 30 min).
+    pub step_max_ms: u64,
     pub unknown_pct: u64,
     pub unknown_min_ms: u64,
 }
@@ -126,6 +130,7 @@ impl Thresholds {
             retry_storm_cont: c.retry_storm_continuations,
             heartbeat_lost_ms: c.heartbeat_lost_ms,
             no_progress_ms: c.no_progress_ms,
+            step_max_ms: c.step_max_ms,
             unknown_pct: c.unknown_pct,
             unknown_min_ms: c.unknown_min_ms,
         }
@@ -164,6 +169,10 @@ pub struct Evidence {
     /// state (`done`, `failed`, …): the run ended normally even if the
     /// registry has not caught up yet, so `process_dead` must not fire.
     pub report_terminal: bool,
+    /// The worker's event log (`events.jsonl`) says an auto-continuation was
+    /// scheduled and its wait (plus a grace) has not elapsed: the dead child
+    /// is about to be replaced, not lost.
+    pub auto_continuing: bool,
     /// Step count of the archived `plan.json`; `None` without a valid plan.
     pub planned_steps: Option<u64>,
 }
@@ -172,8 +181,6 @@ pub struct Evidence {
 pub const STEP_FIRST_EXPECT_MS: u64 = 15 * 60_000;
 /// `step_stalled` never fires before this long without a step.
 pub const STEP_STALLED_FLOOR_MS: u64 = 20 * 60_000;
-/// No tool output and no model content for this long raises it to warn.
-pub const STEP_QUIET_WARN_MS: u64 = 10 * 60_000;
 
 /// `step_stalled` threshold: `max(expected step × 3, 20 min)`, where the
 /// expected step is elapsed ÷ completed steps (15 min before the first).
@@ -217,7 +224,10 @@ pub fn overrun_limits(avg_ms: u64) -> (u64, u64) {
 /// With a baseline: info past the info limit; warn past the warn limit
 /// only while the tool prints nothing. `(severity, limit, message)`.
 fn overrun(e: &Evidence, t: &Thresholds, kind: &str, ms: u64) -> Option<(Severity, u64, String)> {
-    let expect = e.tool_expect.as_ref();
+    // Waiting tools (`job_wait`, `job_output`) take as long as the job they
+    // wait on: a baseline of their own call durations says nothing, so they
+    // always use the same cold-start limit as bash.
+    let expect = e.tool_expect.as_ref().filter(|_| !matches!(kind, "job_wait" | "job_output"));
     let label = expect.map_or_else(|| kind.to_string(), |x| crate::mode::agents_strip::display_safe(&x.class));
     match expect.filter(|x| x.calls >= BASELINE_MIN_CALLS) {
         Some(x) => {
@@ -229,7 +239,7 @@ fn overrun(e: &Evidence, t: &Thresholds, kind: &str, ms: u64) -> Option<(Severit
             Some((severity, limit, format!("{label} running {}, usually ~{}", format_hms(ms), format_hms(x.avg_ms))))
         }
         None => {
-            let limit = if matches!(kind, "bash" | "job_start") { t.tool_overrun_cold_bash_ms } else { t.tool_overrun_cold_other_ms };
+            let limit = if is_command_class(kind) { t.tool_overrun_cold_bash_ms } else { t.tool_overrun_cold_other_ms };
             if ms <= limit {
                 return None;
             }
@@ -242,6 +252,13 @@ fn overrun(e: &Evidence, t: &Thresholds, kind: &str, ms: u64) -> Option<(Severit
             }))
         }
     }
+}
+
+/// Tool classes that run or wait on a shell command: `bash`, background
+/// `job_start`, and the waiting tools `job_wait` / `job_output` (which may
+/// block for as long as the job runs). They share the cold-start bash limit.
+fn is_command_class(kind: &str) -> bool {
+    matches!(kind, "bash" | "job_start" | "job_wait" | "job_output")
 }
 
 /// A rendered line with its numbers. Templates are fixed; nothing else is in them.
@@ -273,10 +290,9 @@ pub fn evaluate(e: &Evidence, t: &Thresholds) -> Vec<Finding> {
     };
 
     // A queued agent (only the supervisor has written; no worker process
-    // started or booted yet) has no heartbeat or progress to judge: skip
-    // every heartbeat/progress/liveness rule for it.
+    // started or booted yet) has nothing to judge: no findings.
+    // Nothing is reported for it at all: no worker means no counters either.
     if !v.has_worker {
-        push_counters(e, t, agent, &dispatch, &mut out);
         return out;
     }
 
@@ -329,14 +345,25 @@ pub fn evaluate(e: &Evidence, t: &Thresholds) -> Vec<Finding> {
     }
 
     // step_stalled: no plan step submitted for much longer than this
-    // agent's own pace. Info; warn when output and model content are quiet too.
+    // agent's own pace. Always info: the hard limit is step_overdue.
+    // step_overdue: the current step has run past `step_max_ms`. Warn, so
+    // the orchestrator stops, re-plans and redispatches; scoped per step so
+    // the notifier announces each step once.
     if let Some(total) = e.planned_steps.filter(|&n| v.steps_done < n) {
+        let in_gap = e.auto_continuing || matches!(v.state, LiveState::Queued | LiveState::Starting);
+        let running = v.liveness == Liveness::Alive && !waiting && !in_gap;
         let limit = step_stalled_threshold(v.elapsed_ms, v.steps_done);
-        if v.liveness == Liveness::Alive && !waiting && v.step_age_ms > limit {
-            let severity = if v.output_age_ms >= STEP_QUIET_WARN_MS { Severity::Warn } else { Severity::Info };
-            push(Rule::StepStalled, severity, v.step_age_ms, limit, Unit::Ms, agent.to_string(),
+        if running && v.step_age_ms > limit {
+            push(Rule::StepStalled, Severity::Info, v.step_age_ms, limit, Unit::Ms, agent.to_string(),
                 render(agent, format!("no plan step submitted for {} ({}/{total} done, limit {})",
                     format_hms(v.step_age_ms), v.steps_done, format_hms(limit))));
+        }
+        if running && t.step_max_ms > 0 && v.step_age_ms > t.step_max_ms {
+            let step = v.steps_done + 1;
+            push(Rule::StepOverdue, Severity::Warn, v.step_age_ms, t.step_max_ms, Unit::Ms, format!("{agent}/step{step}"),
+                render(agent, format!("step {step}/{total} running {}m (limit {}m) — stop it, review the brief, \
+                    split the remaining work into smaller steps and redispatch",
+                    v.step_age_ms / 60_000, t.step_max_ms / 60_000)));
         }
     }
 
@@ -354,7 +381,11 @@ pub fn evaluate(e: &Evidence, t: &Thresholds) -> Vec<Finding> {
     // exit is PROCESS_DEAD_GRACE_MS old — which also covers the short gap
     // before an auto-continuation writes the next `proc_start` (that makes
     // the new child current, and the view alive again).
-    let continuing = matches!(v.state, LiveState::Continuing | LiveState::RetryWait);
+    // A dead child that already had a worker and is now back in the queue
+    // (`Queued`, waiting for a permit) is the same continuation, and so is
+    // an auto-continue the worker's event log announced that is still due.
+    let continuing = matches!(v.state, LiveState::Continuing | LiveState::RetryWait | LiveState::Queued | LiveState::Starting)
+        || e.auto_continuing;
     let dead_ms = v.exited_ms.unwrap_or(0);
     if v.liveness == Liveness::Dead && !v.state.is_terminal() && !continuing && !e.report_terminal && dead_ms >= PROCESS_DEAD_GRACE_MS {
         push(Rule::ProcessDead, Severity::Warn, 0, 0, Unit::Count, format!("{agent}/{proc}"),
@@ -385,13 +416,36 @@ fn push_counters(e: &Evidence, t: &Thresholds, agent: &str, dispatch: &str, out:
             render(agent, format!("{} edit/write failures in a row", e.edit_failures)));
     }
 
-    // retry_storm: many retries, long cumulative wait, or repeated continuations.
-    let storm = e.retries_10m >= t.retry_storm_count
-        || e.retry_wait_ms >= t.retry_storm_wait_ms
-        || e.continuations >= t.retry_storm_cont;
-    if storm && v.retry.is_some() {
-        push(Rule::RetryStorm, Severity::Warn, e.retries_10m, t.retry_storm_count, Unit::Count, agent.to_string(),
-            render(agent, format!("{} provider retries in 10m, {} of waiting", e.retries_10m, format_hms(e.retry_wait_ms))));
+    // retry_storm: many retries, long cumulative wait, or repeated
+    // continuations. The message carries the measured numbers and says which
+    // limit was crossed, so a reader can tell why it fired.
+    let by_count = e.retries_10m >= t.retry_storm_count;
+    let by_wait = e.retry_wait_ms >= t.retry_storm_wait_ms;
+    let by_cont = e.continuations >= t.retry_storm_cont;
+    if (by_count || by_wait || by_cont) && v.retry.is_some() {
+        let mut why = Vec::new();
+        if by_count {
+            why.push(format!("retries {} >= {}", e.retries_10m, t.retry_storm_count));
+        }
+        if by_wait {
+            why.push(format!("waiting {} >= {}", format_hms(e.retry_wait_ms), format_hms(t.retry_storm_wait_ms)));
+        }
+        if by_cont {
+            why.push(format!("continuations {} >= {}", e.continuations, t.retry_storm_cont));
+        }
+        // The dedup value follows the first limit crossed, in the unit of
+        // that limit, so a doubling means the same thing the message says.
+        let (observed, threshold, unit) = if by_count {
+            (e.retries_10m, t.retry_storm_count, Unit::Count)
+        } else if by_wait {
+            (e.retry_wait_ms, t.retry_storm_wait_ms, Unit::Ms)
+        } else {
+            (e.continuations, t.retry_storm_cont, Unit::Count)
+        };
+        push(Rule::RetryStorm, Severity::Warn, observed, threshold, unit, agent.to_string(),
+            render(agent, format!(
+                "retry_storm ({}): {} provider retries in 10m, {} waiting in total, {} auto-continuations",
+                why.join(", "), e.retries_10m, format_hms(e.retry_wait_ms), e.continuations)));
     }
 
     // unknown_high: too much of the elapsed time is unaccounted for.
@@ -405,14 +459,7 @@ fn push_counters(e: &Evidence, t: &Thresholds, agent: &str, dispatch: &str, out:
 
 /// `1h02m`, `3m05s`, `42s` for finding messages (same shape as the strip).
 pub fn format_hms(ms: u64) -> String {
-    let secs = ms / 1000;
-    if secs < 60 {
-        format!("{secs}s")
-    } else if secs < 3600 {
-        format!("{}m{:02}s", secs / 60, secs % 60)
-    } else {
-        format!("{}h{:02}m", secs / 3600, (secs % 3600) / 60)
-    }
+    crate::util::duration::hms(ms / 1000)
 }
 
 #[cfg(test)]
@@ -908,19 +955,107 @@ pub(super) mod tests {
         let f = stalled(&stepping(6, now, now + 1)).expect("past 20 min");
         assert_eq!((f.severity, f.threshold, f.scope.as_str()), (Severity::Info, 20 * 60_000, "a3"));
         assert!(f.message.contains("6/8 done"), "{}", f.message);
-        // Output 10 min old as well: warn. Just under 10 min: still info.
+        // Quiet output no longer raises it: step_stalled stays info.
         let later = now + 60_000;
-        assert_eq!(stalled(&stepping(6, later - 10 * 60_000, later)).unwrap().severity, Severity::Warn);
+        assert_eq!(stalled(&stepping(6, later - 10 * 60_000, later)).unwrap().severity, Severity::Info);
         assert_eq!(stalled(&stepping(6, later - 10 * 60_000 + 1, later)).unwrap().severity, Severity::Info);
         // Before the first step the expected step is 15 min: 45 min limit.
         assert!(stalled(&stepping(0, 45 * 60_000, 45 * 60_000)).is_none());
-        assert_eq!(stalled(&stepping(0, 0, 45 * 60_000 + 1)).unwrap().severity, Severity::Warn);
+        assert_eq!(stalled(&stepping(0, 0, 45 * 60_000 + 1)).unwrap().severity, Severity::Info);
         // All planned steps in, or no plan: nothing to stall on.
         let mut done = stepping(6, 0, 2 * 60 * 60_000);
         done.planned_steps = Some(6);
         assert!(stalled(&done).is_none());
         done.planned_steps = None;
         assert!(stalled(&done).is_none());
+    }
+
+    fn overdue_with(e: &Evidence, t: &Thresholds) -> Option<Finding> {
+        evaluate(e, t).into_iter().find(|f| f.rule == Rule::StepOverdue)
+    }
+
+    fn overdue(e: &Evidence) -> Option<Finding> {
+        overdue_with(e, &Thresholds::default())
+    }
+
+    #[test]
+    fn step_overdue_warns_past_thirty_minutes_even_with_active_output() {
+        // One step at minute 1, output fresh: 30 min after it is not over.
+        let at = 60_000 + 30 * 60_000;
+        assert!(overdue(&stepping(1, at - 1_000, at)).is_none(), "exactly 30 min is not over");
+        let now = 60_000 + 31 * 60_000;
+        let f = overdue(&stepping(1, now - 1_000, now)).expect("31 min into step 2");
+        assert_eq!((f.severity, f.observed, f.threshold), (Severity::Warn, 31 * 60_000, 30 * 60_000));
+        assert_eq!(f.scope, "a3/step2");
+        assert_eq!(
+            f.message,
+            "a3: step 2/8 running 31m (limit 30m) — stop it, review the brief, split the remaining work into smaller steps and redispatch"
+        );
+        // The first step of an hour with active output: warn (was info-only before).
+        let hour = 60 * 60_000;
+        let first = overdue(&stepping(0, hour - 1_000, hour)).expect("first step past 30 min");
+        assert_eq!((first.severity, first.scope.as_str()), (Severity::Warn, "a3/step1"));
+        // step_stalled is still under its 45 min pace limit here.
+        assert!(stalled(&stepping(0, 40 * 60_000 - 1_000, 40 * 60_000)).is_none());
+        // No plan, or every step submitted: nothing is overdue.
+        let mut e = stepping(1, now - 1_000, now);
+        e.planned_steps = None;
+        assert!(overdue(&e).is_none());
+        e.planned_steps = Some(1);
+        assert!(overdue(&e).is_none());
+    }
+
+    #[test]
+    fn step_overdue_is_quiet_in_waits_and_continuation_gaps() {
+        let now = 40 * 60_000;
+        // Auto-continue gap announced by the worker.
+        let mut e = stepping(0, now - 1_000, now);
+        e.auto_continuing = true;
+        assert!(overdue(&e).is_none(), "auto-continue gap");
+        // Paused, retry wait, continuing, queued and starting.
+        for state in [crate::agent::worker_timeline::LiveState::Paused, crate::agent::worker_timeline::LiveState::RetryWait, crate::agent::worker_timeline::LiveState::Continuing,
+                      crate::agent::worker_timeline::LiveState::Queued, crate::agent::worker_timeline::LiveState::Starting] {
+            let mut e = stepping(0, now - 1_000, now);
+            e.view.as_mut().unwrap().state = state;
+            assert!(overdue(&e).is_none(), "{state:?}");
+        }
+        // A dead process is not running a step.
+        let mut dead = stepping(0, now - 1_000, now);
+        dead.view.as_mut().unwrap().liveness = Liveness::Dead;
+        assert!(overdue(&dead).is_none());
+    }
+
+    #[test]
+    fn step_overdue_threshold_is_configurable() {
+        let cfg: crate::config::Config = toml::from_str("[watchdog]\nstep_max_minutes = 45\n").unwrap();
+        let t = Thresholds::from_config(&cfg.watchdog_config());
+        assert_eq!(t.step_max_ms, 45 * 60_000);
+        let now = 40 * 60_000;
+        assert!(overdue(&stepping(0, now - 1_000, now)).is_some(), "default 30 min");
+        assert!(overdue_with(&stepping(0, now - 1_000, now), &t).is_none(), "under 45 min");
+        let f = overdue_with(&stepping(0, 46 * 60_000 - 1_000, 46 * 60_000), &t).unwrap();
+        assert!(f.message.contains("running 46m (limit 45m)"), "{}", f.message);
+        let off = Thresholds { step_max_ms: 0, ..Thresholds::default() };
+        assert!(overdue_with(&stepping(0, now - 1_000, now), &off).is_none(), "0 disables");
+    }
+
+    #[test]
+    fn step_overdue_notifies_once_per_step() {
+        use crate::watchdog::notifier::{Notice, WatchdogNotifier};
+        let mut n = WatchdogNotifier::default();
+        let t0 = std::time::Instant::now();
+        let reports = |ns: &[Notice]| ns.iter().filter(|x| matches!(x, Notice::Report { key, first: true, .. } if key.rule == Rule::StepOverdue)).count();
+        let scan = |n: &mut WatchdogNotifier, steps: u8, now: u64, secs: u64| {
+            let f = evaluate(&stepping(steps, now - 1_000, now), &Thresholds::default());
+            n.observe("g", &f, t0 + std::time::Duration::from_secs(secs))
+        };
+        // Step 1 overdue: one first report; later scans of the same step add none.
+        assert_eq!(reports(&scan(&mut n, 0, 31 * 60_000, 0)), 1);
+        assert_eq!(reports(&scan(&mut n, 0, 32 * 60_000, 60)), 0);
+        assert_eq!(reports(&scan(&mut n, 0, 50 * 60_000, 1_200)), 0);
+        // Step 1 submitted at minute 1 elsewhere; step 2 overdue is a new step: one report.
+        assert_eq!(reports(&scan(&mut n, 1, 60_000 + 31 * 60_000, 1_300)), 1);
+        assert_eq!(reports(&scan(&mut n, 1, 60_000 + 33 * 60_000, 1_420)), 0);
     }
 
     #[test]
@@ -1079,5 +1214,107 @@ pub(super) mod tests {
         assert!(!run(&e).contains(&Rule::HeartbeatLostAlive), "suppressed in a clock-jump window");
         // Even a caller that forgets the flag cannot lose the suppression.
         assert!(!run(&ev(view)).contains(&Rule::HeartbeatLostAlive));
+    }
+
+    // ---- watchdog false-positive fixes ----
+
+    /// `job_wait` / `job_output` wait as long as their job: they share the
+    /// 30 min cold-start bash limit, not the 5 min one for other tools, and
+    /// never report "tool running 5m00s, no baseline yet".
+    #[test]
+    fn waiting_tools_use_the_bash_cold_start_limit() {
+        for kind in [ToolKind::JobWait, ToolKind::JobOutput, ToolKind::JobStart, ToolKind::Bash] {
+            let lines = open_span(Phase::Tool, Some(kind), 0);
+            let at = |ms| evaluate(&ev(live_view(&lines, ms)), &Thresholds::default());
+            let over = |f: &[Finding]| f.iter().any(|x| x.rule == Rule::ToolOverrun);
+            assert!(!over(&at(5 * 60_000 + 1_000)), "{kind:?} at 5m01s");
+            assert!(!over(&at(30 * 60_000)), "{kind:?} exactly at the limit");
+            let f = at(30 * 60_000 + 1_000);
+            let found = f.iter().find(|x| x.rule == Rule::ToolOverrun).unwrap_or_else(|| panic!("{kind:?} over 30m"));
+            assert_eq!(found.threshold, Thresholds::default().tool_overrun_cold_bash_ms);
+        }
+        // Other tools keep the 5 min limit.
+        let lines = open_span(Phase::Tool, Some(ToolKind::Read), 0);
+        assert!(evaluate(&ev(live_view(&lines, 5 * 60_000 + 1_000)), &Thresholds::default()).iter().any(|x| x.rule == Rule::ToolOverrun));
+        // A waiting tool ignores a baseline of its own (short) calls.
+        let lines = open_span(Phase::Tool, Some(ToolKind::JobWait), 0);
+        let mut e = ev(live_view(&lines, 10 * 60_000));
+        e.tool_expect = Some(crate::watchdog::baseline::ToolExpect { class: "job_wait".into(), calls: 9, avg_ms: 1_000 });
+        assert!(!evaluate(&e, &Thresholds::default()).iter().any(|x| x.rule == Rule::ToolOverrun), "no baseline-driven overrun for a wait");
+    }
+
+    /// A queued agent yields no finding of any kind, counters included.
+    #[test]
+    fn queued_agent_yields_no_findings_even_with_counters() {
+        let sup = id(9);
+        let d = id(7);
+        let lines = vec![
+            TimelineLine::new(Kind::RunStart, sup, 0, 0).dispatch(d),
+            TimelineLine::new(Kind::Begin, sup, 1, 0).span(0, Phase::Queue).dispatch(d),
+        ];
+        let mut e = ev(live_view(&lines, 60 * 60_000));
+        e.same_call_failures = 9;
+        e.edit_failures = 9;
+        e.retries_10m = 9;
+        e.retry_wait_ms = 999_999;
+        e.continuations = 9;
+        assert!(evaluate(&e, &Thresholds::default()).is_empty());
+    }
+
+    /// retry_storm names the measured numbers and why it fired.
+    #[test]
+    fn retry_storm_message_has_measured_numbers_and_the_trigger() {
+        let p = id(1);
+        let retrying = vec![
+            TimelineLine::new(Kind::Boot, p, 1, 0),
+            TimelineLine::new(Kind::Begin, p, 2, 0).span(0, Phase::RetryWait)
+                .ids(Ids { req: Some(3), try_: Some(0), ..Ids::default() })
+                .fields(Fields::failure(Some(429), None)),
+        ];
+        let msg = |retries: u64, wait_ms: u64, cont: u64| {
+            let mut e = Evidence { agent: "a3".into(), view: Some(live_view(&retrying, 1_000)), ..Evidence::default() };
+            e.retries_10m = retries;
+            e.retry_wait_ms = wait_ms;
+            e.continuations = cont;
+            evaluate(&e, &Thresholds::default()).into_iter().find(|f| f.rule == Rule::RetryStorm)
+        };
+        let f = msg(2, 300_000, 0).expect("wait");
+        assert_eq!(
+            f.message,
+            "a3: retry_storm (waiting 5m00s >= 5m00s): 2 provider retries in 10m, 5m00s waiting in total, 0 auto-continuations"
+        );
+        assert_eq!((f.observed, f.unit), (300_000, Unit::Ms), "dedup value follows the crossed limit");
+        let f = msg(5, 0, 0).expect("count");
+        assert!(f.message.contains("(retries 5 >= 5)") && f.message.contains("5 provider retries in 10m, 0s waiting in total, 0 auto-continuations"), "{}", f.message);
+        let f = msg(1, 10_000, 2).expect("continuations");
+        assert!(f.message.contains("(continuations 2 >= 2)") && f.message.contains("1 provider retries"), "{}", f.message);
+        assert!(f.message.contains("10s waiting in total") && f.message.contains("2 auto-continuations"), "{}", f.message);
+        let f = msg(5, 300_000, 2).expect("all");
+        assert!(f.message.contains("retries 5 >= 5, waiting 5m00s >= 5m00s, continuations 2 >= 2"), "{}", f.message);
+        assert!(msg(4, 299_999, 1).is_none());
+    }
+
+    /// The gap before an auto-continuation starts is not a lost process: a
+    /// pending auto-continue (event log), or the new child's queue/startup,
+    /// holds process_dead; without them the same journal reports it.
+    #[test]
+    fn process_dead_is_quiet_during_the_auto_continue_gap() {
+        let lines = dead_worker(500);
+        let mut e = ev(live_view(&lines, 10 * 60_000));
+        assert!(run(&e).contains(&Rule::ProcessDead), "baseline: reported");
+        e.auto_continuing = true;
+        assert!(!run(&e).contains(&Rule::ProcessDead), "auto-continue pending");
+        // The supervisor is already back in the queue for the next child.
+        let sup = id(9);
+        let mut queued = lines.clone();
+        queued.push(TimelineLine::new(Kind::Begin, sup, 4, 1_000).span(7, Phase::Queue).dispatch(id(7)));
+        let view = live_view(&queued, 10 * 60_000);
+        assert_eq!(view.state, crate::agent::worker_timeline::LiveState::Queued);
+        assert!(!run(&ev(view)).contains(&Rule::ProcessDead), "re-queued for the continuation");
+        // The new child is starting: it is the current process, alive again.
+        let mut next = lines.clone();
+        next.push(TimelineLine::new(Kind::ProcStart, sup, 4, 2_000).dispatch(id(7)).target(id(2)).ids(Ids { cont: Some(1), ..Ids::default() }));
+        let view = live_view(&next, 10 * 60_000);
+        assert!(!run(&ev(view)).contains(&Rule::ProcessDead), "next proc_start");
     }
 }

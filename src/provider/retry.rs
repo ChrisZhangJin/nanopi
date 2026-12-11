@@ -256,15 +256,7 @@ pub(crate) fn rand01() -> f64 {
 
 /// Truncate a string to at most `n` characters, appending `…` when cut.
 /// Used by retry logging to keep noisy gateway error bodies from wrapping.
-pub(crate) fn truncate(s: &str, n: usize) -> String {
-    if s.chars().count() <= n {
-        s.to_string()
-    } else {
-        let mut t: String = s.chars().take(n).collect();
-        t.push('…');
-        t
-    }
-}
+pub(crate) use crate::util::text::clip as truncate;
 
 /// Flatten a gateway error body into one printable line, capped at `n`
 /// characters.
@@ -281,7 +273,7 @@ pub(crate) fn flatten_error_body(s: &str, n: usize) -> String {
     } else {
         s.to_string()
     };
-    truncate(&text.split_whitespace().collect::<Vec<_>>().join(" "), n)
+    truncate(&crate::util::text::collapse_ws(&text), n)
 }
 
 /// Cheap sniff — enough to catch the error pages gateways actually

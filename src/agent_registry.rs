@@ -519,6 +519,12 @@ impl AgentRegistry {
         !self.reports_lock().is_empty()
     }
 
+    /// How many report entries are queued (not yet batched by
+    /// [`take_reports`](Self::take_reports)).
+    pub fn pending_report_count(&self) -> usize {
+        self.reports_lock().len()
+    }
+
     /// Whether any background task is currently tracked (D-07: `-p`
     /// with zero background agents must skip the drain entirely rather
     /// than pay for a no-op `select!` and an unused `ctrl_c` listener).

@@ -9,6 +9,7 @@ pub mod openai;
 pub(crate) mod probe;
 pub mod retry;
 pub mod sse;
+pub(crate) mod stream_retry;
 pub mod think_tags;
 pub(crate) mod timeline;
 
@@ -439,8 +440,7 @@ pub fn build(
 /// Strip credential and endpoint literals before shortening a provider
 /// diagnostic, so truncation cannot disclose the start of a credential.
 pub(crate) fn redact_diagnostic(text: &str, key: &str, base_url: &str) -> String {
-    [key, base_url.trim_end_matches('/')].into_iter().filter(|s| !s.is_empty())
-        .fold(text.to_owned(), |text, secret| text.replace(secret, "[redacted]"))
+    crate::util::redact::mask(text, [key, base_url.trim_end_matches('/')], "[redacted]")
 }
 
 /// A reqwest error plus its `source()` chain ("error sending request:

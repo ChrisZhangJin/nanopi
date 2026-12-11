@@ -18,6 +18,15 @@
 use std::io::{Read, Write};
 use std::process::Command;
 
+mod common;
+
+/// `with_contract` from tests/common/mod.rs: the minimal goals+plan every
+/// `agent` dispatch must carry since the goal/step contract (see
+/// `parse_item`), rendered into the scripted tool call below.
+fn dispatch_args(args: serde_json::Value) -> String {
+    common::with_contract(args).to_string()
+}
+
 /// Serve one SSE response, forever, to every connection.
 ///
 /// `chunks` are `data:` payload bodies; `[DONE]` and the framing are
@@ -110,6 +119,57 @@ fn spawn_sse_server_seq(responses: Vec<Vec<String>>) -> u16 {
             // request line, so the script stays aligned.
             let body = &bodies[n.min(bodies.len() - 1)];
             n += 1;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    port
+}
+
+/// Serve each request a response chosen by the request body itself
+/// (`handler`), never by arrival order.
+///
+/// Arrival order stops being stable as soon as two parties share one
+/// server: a worker's self-check turn races its parent's follow-up turn
+/// for the next scripted response, so a fixed sequence hands a parent
+/// turn to the worker (or the reverse) and the script silently lands in
+/// the wrong conversation.
+fn spawn_sse_server_routing(handler: impl Fn(&str) -> Vec<String> + Send + 'static) -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let port = listener.local_addr().expect("local_addr").port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut seen = Vec::new();
+            let mut byte = [0u8; 1];
+            while !seen.ends_with(b"\r\n\r\n") {
+                match stream.read(&mut byte) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => seen.push(byte[0]),
+                }
+            }
+            let head = String::from_utf8_lossy(&seen).to_ascii_lowercase();
+            let len: usize = head
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length:"))
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(0);
+            let mut req = vec![0u8; len];
+            let _ = stream.read_exact(&mut req);
+            let chunks = handler(&String::from_utf8_lossy(&req));
+            let mut body = String::new();
+            for c in &chunks {
+                body.push_str("data: ");
+                body.push_str(c);
+                body.push_str("\n\n");
+            }
+            body.push_str("data: [DONE]\n\n");
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
                  Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -1484,7 +1544,7 @@ fn background_dispatch_script() -> Vec<Vec<String>> {
                 0,
                 "c1",
                 "agent",
-                &serde_json::json!({"task": "child task", "background": true}).to_string(),
+                &dispatch_args(serde_json::json!({"task": "child task", "background": true})),
             ),
             finish("tool_calls"),
         ],
@@ -1730,52 +1790,62 @@ fn print_mode_ctrl_c_stops_all_background_agents() {
 /// FIRST process dispatched and finished — joined via `NANOPI_RUN_ID`.
 ///
 /// This is the genuine two-process case the unit/integration tests in
-/// `agent_registry.rs`/`agent_spawn.rs` cannot exercise: those stay
-/// in-process, so `send_message`'s background continuation always
-/// launches via `current_exe()` (the TEST binary). Here both "processes"
-/// are the real `nanopi` binary, so the child the second process spawns
-/// to continue `a1` is the real binary too — the only place the full
-/// path (join → disk adoption → reactivate → prepare_continue → spawn)
-/// is provably correct end to end.
+/// `agent_registry.rs`/`agent_spawn.rs` cannot exercise: those stay in
+/// one process, so a second `nanopi` starting cold and adopting the
+/// agent from disk is never observed. Here both "processes" are real
+/// `nanopi` binaries, and the child the second one spawns to continue
+/// `a1` re-invokes the program the first dispatch recorded — the only
+/// place the full path (join → disk adoption → reactivate →
+/// prepare_continue → spawn) is provably correct end to end.
 #[test]
 fn continue_agent_from_earlier_print_process() {
     let run_id = "20261004-120000-0badf00d";
-    let port = spawn_sse_server_seq(vec![
-        // req0: process 1's main turn — dispatch a FOREGROUND agent (no
-        // `background: true`): the dispatch blocks until the child
-        // finishes, so by the time process 1 exits, a1 is terminal on
-        // disk.
-        vec![
-            tool_call_delta(
-                0,
-                "call_a",
-                "agent",
-                &serde_json::json!({"task": "FIRST-TASK"}).to_string(),
-            ),
-            finish("tool_calls"),
-        ],
-        // req1 and req2: one is consumed by a1's own single turn, the
-        // other by process 1's own follow-up turn once the tool result
-        // is back in-band. Order between the two is not guaranteed, so
-        // both carry the same FIRST-ANSWER text.
-        vec![delta("content", "FIRST-ANSWER"), finish("stop")],
-        vec![delta("content", "FIRST-ANSWER"), finish("stop")],
-        // req3: process 2's main turn — continue a1.
-        vec![
-            tool_call_delta(
-                0,
-                "call_b",
-                "send_message",
-                &serde_json::json!({"id": "a1", "message": "CONTINUE-MSG"}).to_string(),
-            ),
-            finish("tool_calls"),
-        ],
-        // req4 and req5: one for a1's continued turn, one for process
-        // 2's own follow-up once the (in-band) send_message result is
-        // back.
-        vec![delta("content", "SECOND-ANSWER"), finish("stop")],
-        vec![delta("content", "SECOND-ANSWER"), finish("stop")],
-    ]);
+    // Scripted by request, not by arrival order. A fixed sequence is
+    // wrong here: the worker takes two turns per attempt (answer plus
+    // self-check) while its parent is waiting for its follow-up, so the
+    // next scripted response goes to whoever asks next — which once put
+    // the `send_message` tool call into process 1 instead of process 2
+    // and turned this test into a different scenario than the one it
+    // documents. The parent is the party whose tools advertise `agent`;
+    // a continued worker quotes the amendment in its request.
+    let parent_turn = std::sync::atomic::AtomicUsize::new(0);
+    let port = spawn_sse_server_routing(move |req| {
+        let v: serde_json::Value = serde_json::from_str(req).unwrap_or_default();
+        let is_parent = v["tools"].as_array().is_some_and(|tools| {
+            tools.iter().any(|t| t["function"]["name"] == "agent")
+        });
+        if is_parent {
+            // Two turns per `nanopi -p`: its tool call, then its own
+            // final answer.
+            return match parent_turn.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                0 => vec![
+                    tool_call_delta(
+                        0,
+                        "call_a",
+                        "agent",
+                        &dispatch_args(serde_json::json!({"task": "FIRST-TASK"})),
+                    ),
+                    finish("tool_calls"),
+                ],
+                1 => vec![delta("content", "process 1 done"), finish("stop")],
+                2 => vec![
+                    tool_call_delta(
+                        0,
+                        "call_b",
+                        "send_message",
+                        &serde_json::json!({"id": "a1", "message": "CONTINUE-MSG"}).to_string(),
+                    ),
+                    finish("tool_calls"),
+                ],
+                _ => vec![delta("content", "process 2 done"), finish("stop")],
+            };
+        }
+        if req.contains("CONTINUE-MSG") {
+            vec![delta("content", "SECOND-ANSWER"), finish("stop")]
+        } else {
+            vec![delta("content", "FIRST-ANSWER"), finish("stop")]
+        }
+    });
 
     let dir = fresh_dir("ctl06-join", port);
 
@@ -1831,16 +1901,34 @@ fn continue_agent_from_earlier_print_process() {
 
     let report_after = std::fs::read_to_string(&report_path).expect("read report.md");
     assert!(
-        report_after.contains("## Continued"),
-        "report.md must carry the continuation marker: {report_after}"
-    );
-    assert!(
         report_after.contains("SECOND-ANSWER"),
         "report.md must carry the continued child's own answer: {report_after}"
     );
+
+    // The original report is kept beside the new one as an archived
+    // attempt (`report-continued-<uuid>.md`), not merged into report.md.
+    let mut archived: Vec<_> = std::fs::read_dir(&a1_dir)
+        .expect("a1 dir")
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                    n.starts_with("report-continued-") && n.ends_with(".md")
+                })
+        })
+        .collect();
+    assert_eq!(
+        archived.len(),
+        1,
+        "exactly one archived continuation report expected in {}",
+        a1_dir.display()
+    );
+    let archived_text =
+        std::fs::read_to_string(archived.pop().unwrap()).expect("read archived report");
     assert!(
-        report_after.contains(report_before.trim()) || report_before.trim().is_empty(),
-        "report.md must preserve the original report: before={report_before:?} after={report_after:?}"
+        archived_text.contains(report_before.trim()) || report_before.trim().is_empty(),
+        "the archived report must preserve the original: before={report_before:?} after={archived_text:?}"
     );
 
     // No new agent id was minted for the continuation — it reused a1.

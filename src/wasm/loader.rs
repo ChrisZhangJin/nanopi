@@ -1466,9 +1466,7 @@ fn truncate_chars(s: String, max: usize) -> String {
     if s.chars().count() <= max {
         return s;
     }
-    let mut out: String = s.chars().take(max).collect();
-    out.push('…');
-    out
+    crate::util::text::clip(&s, max)
 }
 
 fn parse_tool_specs(json: &str) -> Result<Vec<ToolSpec>, String> {

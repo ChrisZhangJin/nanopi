@@ -623,8 +623,7 @@ verifier = 'beta/claude-sonnet-4-5'
     }
 
     /// Fast mode ranks by measured mean completion time: ordering is by
-    /// milliseconds, unmeasured models last, ties by id. The file mixes a
-    /// legacy `_us` entry with a new `_ms` entry — both read as ms.
+    /// milliseconds, unmeasured models last, ties by id.
     #[test]
     fn fast_ranking_orders_by_millisecond_samples() {
         let (home, store, mut cfg, ep) = fixture();
@@ -632,7 +631,7 @@ verifier = 'beta/claude-sonnet-4-5'
         std::fs::write(
             home.path().join("model-latency.json"),
             r#"{
-                "beta/org/custom": {"complete_count": 4, "complete_total_us": 800000},
+                "beta/org/custom": {"complete_count": 4, "complete_total_ms": 800},
                 "alpha/gpt-5.4": {"complete_count": 2, "complete_total_ms": 600}
             }"#,
         )

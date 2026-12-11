@@ -840,7 +840,7 @@ impl ProfileEditor {
     }
 
     fn metrics(&self, m: &WorkerModel) -> String {
-        let mut s = crate::models::picker_metrics(&m.model, m.tags, self.latency.get(&m.id).and_then(Stats::mean_complete_us));
+        let mut s = crate::models::picker_metrics(&m.model, m.tags, self.latency.get(&m.id).and_then(Stats::mean_complete_ms));
         if let Some(n) = m.context {
             s.push_str(&if n >= 1000 { format!(" · {}k ctx", n / 1000) } else { format!(" · {n} ctx") });
         }

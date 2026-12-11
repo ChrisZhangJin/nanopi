@@ -527,6 +527,8 @@ pub struct WatchdogSection {
     pub retry_storm_continuations: Option<u64>,
     pub heartbeat_lost_secs: Option<u64>,
     pub no_progress_secs: Option<u64>,
+    /// `step_overdue`: one plan step running longer than this many minutes.
+    pub step_max_minutes: Option<u64>,
     pub unknown_pct: Option<u64>,
     pub unknown_min_secs: Option<u64>,
 }
@@ -549,6 +551,7 @@ impl WatchdogSection {
             retry_storm_continuations: b.retry_storm_continuations.or(a.retry_storm_continuations),
             heartbeat_lost_secs: b.heartbeat_lost_secs.or(a.heartbeat_lost_secs),
             no_progress_secs: b.no_progress_secs.or(a.no_progress_secs),
+            step_max_minutes: b.step_max_minutes.or(a.step_max_minutes),
             unknown_pct: b.unknown_pct.or(a.unknown_pct),
             unknown_min_secs: b.unknown_min_secs.or(a.unknown_min_secs),
         }
@@ -573,6 +576,7 @@ impl WatchdogSection {
             retry_storm_continuations: self.retry_storm_continuations.unwrap_or(d.retry_storm_continuations),
             heartbeat_lost_ms: ms(self.heartbeat_lost_secs, d.heartbeat_lost_ms),
             no_progress_ms: ms(self.no_progress_secs, d.no_progress_ms),
+            step_max_ms: self.step_max_minutes.map_or(d.step_max_ms, |m| m.saturating_mul(60_000)),
             unknown_pct: self.unknown_pct.unwrap_or(d.unknown_pct),
             unknown_min_ms: ms(self.unknown_min_secs, d.unknown_min_ms),
         }
@@ -603,6 +607,8 @@ pub struct WatchdogConfig {
     pub retry_storm_continuations: u64,
     pub heartbeat_lost_ms: u64,
     pub no_progress_ms: u64,
+    /// `step_overdue` limit for one plan step (`step_max_minutes`).
+    pub step_max_ms: u64,
     pub unknown_pct: u64,
     pub unknown_min_ms: u64,
 }
@@ -630,6 +636,9 @@ impl Default for WatchdogConfig {
             // 15 s heartbeat well past a minute without anything being wrong.
             heartbeat_lost_ms: 180_000,
             no_progress_ms: 900_000,
+            // A plan step should fit in 30 minutes; longer means it was
+            // not split finely enough.
+            step_max_ms: 30 * 60_000,
             unknown_pct: 10,
             unknown_min_ms: 60_000,
         }
@@ -1816,6 +1825,7 @@ command = "/bin/true"
         assert_eq!(d.retry_storm_count, 5);
         assert_eq!(d.heartbeat_lost_ms, 180_000);
         assert_eq!(d.no_progress_ms, 900_000);
+        assert_eq!(d.step_max_ms, 30 * 60_000);
         assert_eq!(d.unknown_pct, 10);
 
         let global: Config = toml::from_str("[watchdog]\ntool_silent_secs = 900\nedit_failures = 6\n").unwrap();
@@ -1825,6 +1835,8 @@ command = "/bin/true"
         assert_eq!(merged.edit_failures, 2, "project key wins");
         assert!(!merged.enabled, "project switch wins");
         assert_eq!(merged.same_failing_calls, 3, "unset keys keep the default");
+        let step: Config = toml::from_str("[watchdog]\nstep_max_minutes = 45\n").unwrap();
+        assert_eq!(step.watchdog_config().step_max_ms, 45 * 60_000, "step_max_minutes is minutes");
     }
 
     fn load_layers(global: Option<&str>, project: Option<&str>) -> Config {

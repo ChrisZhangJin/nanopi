@@ -39,6 +39,13 @@ impl FileFingerprint {
         self.hash.write(bytes);
         self.len += bytes.len() as u64;
     }
+
+    /// The whole-file version token this fingerprint names. Same
+    /// formatter as [`version_token`], so a `read` output and the
+    /// `edit expectedVersion` input agree by construction.
+    pub(crate) fn version(&self) -> String {
+        version_token(self.len, self.hash.finish())
+    }
 }
 
 fn key(path: &Path) -> PathBuf {
@@ -150,44 +157,37 @@ pub fn global() -> &'static FileStateTracker {
     G.get_or_init(FileStateTracker::new)
 }
 
-/// Write `bytes` to `path` atomically: temp file in the same directory,
-/// fsync, copy permissions of the existing target, rename over it. The
-/// temp file is removed on any error.
-pub fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-
-    let dir = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "file".into());
-    let nanos = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let tmp = dir.join(format!(".{name}.nanopi-{}-{nanos}.tmp", std::process::id()));
-
-    let result = (|| {
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        drop(f);
-        if let Ok(meta) = std::fs::metadata(path) {
-            std::fs::set_permissions(&tmp, meta.permissions())?;
-        }
-        std::fs::rename(&tmp, path)
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    result
+/// Human/LLM-facing form of the fingerprint [`FileStamp`] is built
+/// from: `"<hash>:<len>"`.
+///
+/// `read` puts this in its metadata (`version`) and `edit` accepts it
+/// back as `expectedVersion` (docs/design/safe-code-editing.md §3).
+/// Both go through this one formatter so the tool output and the tool
+/// input can never disagree about the shape. Not a lock and not a
+/// secret: a stable name for one exact byte sequence, cheap to compare.
+pub(crate) fn version_token(len: u64, hash: u64) -> String {
+    format!("{hash}:{len}")
 }
+
+/// Parse and check a model-supplied `expectedVersion` against the
+/// current stamp of `path`.
+///
+/// `Ok(())` = the file matches exactly. Errors name the mismatch and
+/// tell the model to re-read; nothing about the file is modified here.
+pub(crate) fn check_version(path: &Path, expected: &str) -> Result<(), String> {
+    let stamp = stamp_of(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let now = version_token(stamp.len, stamp.hash);
+    if now == expected {
+        return Ok(());
+    }
+    Err(format!(
+        "expectedVersion does not match: file is at version {now:?}, not {expected:?} — \
+         re-read {p} and retry",
+        p = path.display()
+    ))
+}
+
+pub use crate::util::fsx::atomic_write;
 
 /// Shared safe-write path for `edit` and `write`: stale check, refuse a
 /// symlink (rename would replace it rather than follow it, but a symlink
@@ -284,38 +284,6 @@ mod tests {
         std::fs::write(&f, "two two").unwrap();
         t.update(&f);
         assert!(t.check(&f).is_ok());
-        let _ = std::fs::remove_dir_all(&d);
-    }
-
-    #[test]
-    fn atomic_write_leaves_no_tmp() {
-        let d = tmp();
-        let f = d.join("a.txt");
-        std::fs::write(&f, "old").unwrap();
-        atomic_write(&f, b"new").unwrap();
-        assert_eq!(std::fs::read_to_string(&f).unwrap(), "new");
-        let left: Vec<_> = std::fs::read_dir(&d)
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
-            .collect();
-        assert!(left.is_empty());
-        // Failure path: target dir does not exist -> error, nothing left.
-        assert!(atomic_write(&d.join("nope/x.txt"), b"x").is_err());
-        let _ = std::fs::remove_dir_all(&d);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn atomic_write_preserves_permissions() {
-        use std::os::unix::fs::PermissionsExt;
-        let d = tmp();
-        let f = d.join("s.sh");
-        std::fs::write(&f, "a").unwrap();
-        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o750)).unwrap();
-        atomic_write(&f, b"b").unwrap();
-        let mode = std::fs::metadata(&f).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o750);
         let _ = std::fs::remove_dir_all(&d);
     }
 }

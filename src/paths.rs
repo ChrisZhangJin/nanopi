@@ -160,13 +160,84 @@ pub fn global_mcp_path() -> Option<PathBuf> {
     nanopi_home().map(|h| h.join("mcp.json"))
 }
 
-/// The TUI's prompt history (Up / Down in the input box), shared by
-/// every session and project, like a shell's. One JSON string per line
-/// so multi-line prompts survive. (The rustyline mode that used
-/// `history.txt` is gone; a new name keeps a stale file of that format
-/// from being read as this one.)
-pub fn history_path() -> Option<PathBuf> {
-    nanopi_home().map(|h| h.join("history.jsonl"))
+/// The TUI's prompt history (Up / Down in the input box) for the
+/// workspace `cwd` is in: `<home>/history/<key>.jsonl`, shared by every
+/// session in that workspace but not across workspaces — Up in one repo
+/// used to recall prompts typed in another. The workspace is the git
+/// repo root (a linked worktree counts as its main repo), else `cwd`;
+/// see [`history_key`]. One JSON string per line so multi-line prompts
+/// survive. The old global `history.jsonl` is neither read nor removed:
+/// its entries can't be attributed to a workspace.
+pub fn history_path(cwd: &Path) -> Option<PathBuf> {
+    nanopi_home().map(|h| history_path_in(&h, cwd))
+}
+
+fn history_path_in(home: &Path, cwd: &Path) -> PathBuf {
+    home.join("history").join(format!("{}.jsonl", history_key(cwd)))
+}
+
+/// `<dir-name>-<16 hex>`: the workspace root's directory name (sanitized,
+/// for a human browsing the folder) plus a stable hash of its full path,
+/// so two `app/` checkouts don't collide and the path itself is not
+/// spelled out in the file name.
+pub fn history_key(cwd: &Path) -> String {
+    let root = workspace_root(cwd);
+    let name: String = root
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
+        .chars()
+        .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' || c == '.' { c } else { '_' })
+        .take(48)
+        .collect();
+    let name = if name.is_empty() || name.chars().all(|c| c == '.') { "root".to_string() } else { name };
+    format!("{name}-{:016x}", fnv1a64(root.as_os_str().as_encoded_bytes()))
+}
+
+/// 64-bit FNV-1a: fixed constants, so the key is stable across builds
+/// and Rust versions (std's `DefaultHasher` makes no such promise).
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// The canonical root of the git repo containing `cwd` — a linked
+/// worktree (`.git` file pointing at `<main>/.git/worktrees/<n>`) maps
+/// to its main repo's root — or canonical `cwd` outside any repo.
+/// Like `watchdog::baseline::repo_name`, but the full path.
+pub fn workspace_root(cwd: &Path) -> PathBuf {
+    let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let start = canon(cwd);
+    let mut dir = start.clone();
+    for _ in 0..256 {
+        let git = dir.join(".git");
+        if git.is_dir() {
+            return dir;
+        }
+        if git.is_file() {
+            let main = std::fs::read_to_string(&git).ok().and_then(|t| {
+                let gitdir = t.lines().find_map(|l| l.strip_prefix("gitdir:"))?.trim().to_string();
+                let path = canon(&dir.join(gitdir));
+                let worktrees = path.parent()?;
+                if worktrees.file_name()? != "worktrees" {
+                    return None;
+                }
+                let dot_git = worktrees.parent()?;
+                // `<main>/.git/worktrees/x` → `<main>`; a bare repo's
+                // `<repo>.git/worktrees/x` → `<repo>.git` itself.
+                Some(if dot_git.file_name()? == ".git" { dot_git.parent()?.to_path_buf() } else { dot_git.to_path_buf() })
+            });
+            return main.unwrap_or(dir);
+        }
+        if !dir.pop() {
+            break;
+        }
+    }
+    start
 }
 
 /// Directory holding `<cwd-key>=trusted|denied` markers.
@@ -253,6 +324,81 @@ mod tests {
             Some(PathBuf::from("/tmp/nanopi-test-home/skills"))
         );
 
+    }
+
+    /// Prompt history is per workspace: two repos never see each other's
+    /// entries; a repo's subdirectories and its linked worktrees share
+    /// one file; outside a repo the cwd is the key; files are owner-only.
+    #[test]
+    fn history_is_split_per_workspace() {
+        use crate::render::text_buffer::TextBuffer;
+        let t = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(t.path()).unwrap();
+        let home = root.join("np-home");
+        // Two repos with the same directory name in different places.
+        let a = root.join("x/app");
+        let b = root.join("y/app");
+        for r in [&a, &b] {
+            std::fs::create_dir_all(r.join(".git/worktrees/wt")).unwrap();
+            std::fs::create_dir_all(r.join("src/deep")).unwrap();
+        }
+        // A linked worktree of `a`, living outside it.
+        let wt = root.join("wt-of-a");
+        std::fs::create_dir_all(wt.join("sub")).unwrap();
+        std::fs::write(wt.join(".git"), format!("gitdir: {}\n", a.join(".git/worktrees/wt").display())).unwrap();
+        // Not a repo at all.
+        let plain = root.join("plain/dir");
+        std::fs::create_dir_all(&plain).unwrap();
+
+        let path = |cwd: &Path| history_path_in(&home, cwd);
+        assert_eq!(path(&a), path(&a.join("src/deep")));
+        assert_eq!(path(&a), path(&wt));
+        assert_eq!(path(&a), path(&wt.join("sub")));
+        assert_ne!(path(&a), path(&b));
+        assert_ne!(path(&a), path(&plain));
+        assert_eq!(workspace_root(&plain), plain);
+        assert_ne!(path(&plain), path(&root.join("plain")));
+
+        let name = path(&a).file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.starts_with("app-") && name.ends_with(".jsonl"), "{name}");
+        assert!(!name.contains(&*root.to_string_lossy()), "{name}");
+        assert_eq!(path(&a).parent().unwrap(), home.join("history"));
+
+        let submit = |cwd: &Path, text: &str| {
+            let mut buf = TextBuffer::with_history(path(cwd));
+            buf.insert_str(text);
+            buf.push_history(text);
+        };
+        let recall = |cwd: &Path| {
+            let p = path(cwd);
+            std::fs::read_to_string(p).unwrap_or_default()
+        };
+        // A stale global file is not consulted.
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("history.jsonl"), "\"old global\"\n").unwrap();
+        submit(&a.join("src"), "typed in a");
+        submit(&b, "typed in b");
+        submit(&plain, "typed in plain");
+        assert!(recall(&wt).contains("typed in a"));
+        assert!(!recall(&a).contains("typed in b"));
+        assert!(!recall(&b).contains("typed in a"));
+        assert!(!recall(&a).contains("old global"));
+        assert!(recall(&plain).contains("typed in plain") && !recall(&plain).contains("typed in a"));
+        assert!(home.join("history.jsonl").exists(), "old global file is left alone");
+        let mut fresh = TextBuffer::with_history(path(&wt.join("sub")));
+        fresh.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Up,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        assert_eq!(fresh.as_string(), "typed in a");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&home.join("history")), 0o700);
+            assert_eq!(mode(&path(&a)), 0o600);
+        }
     }
 
     #[test]

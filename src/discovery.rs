@@ -3,7 +3,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -161,26 +160,11 @@ fn read_cache(home: &Path, id: &str, account: &Account) -> Option<Cache> {
 fn write_cache(home: &Path, id: &str, cache: &Cache) -> std::io::Result<()> {
     let path = cache_path(home, id).map_err(std::io::Error::other)?;
     std::fs::create_dir_all(path.parent().unwrap())?;
-    let tmp = path.with_extension(format!("{}.tmp", crate::util::uuid::v7()));
     let body = serde_json::to_vec(cache)?;
     if body.len() > MAX_BODY {
         return Err(std::io::Error::other("model cache too large"));
     }
-    let mut opts = std::fs::OpenOptions::new();
-    opts.create_new(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut file = opts.open(&tmp)?;
-    let result = file.write_all(&body);
-    drop(file);
-    let result = result.and_then(|()| std::fs::rename(&tmp, &path));
-    if result.is_err() {
-        let _ = std::fs::remove_file(tmp);
-    }
-    result
+    crate::util::fsx::atomic_write_private(&path, &body)
 }
 
 fn fresh(cache: &Cache, account: &Account, at: u64) -> bool {

@@ -1,10 +1,16 @@
-# Safer code-editing tools — planned feature
+# Safer code-editing tools
 
-**Status: PLANNED — NOT IMPLEMENTED.** Nothing described below exists yet
-except where a section says "today". This document records the intended
-scope, semantics and acceptance criteria so the work can be picked up later.
-Code locations are written against the tree as of 2026-12-07; check the
-current code before implementing.
+**Status: IMPLEMENTED (v1) — with the deviations listed in §10.**
+What shipped: the §3 optional version validation (`read` metadata
+`version` token, `edit expectedVersion` with a pre-rename re-check) and
+the §4 multi-file `apply_patch` tool (add / update / delete, dryRun,
+exact-context hunks, full pre-validation, staged commit with best-effort
+rollback). Renames are not supported (§9 open question deferred). Code:
+`src/tool/read.rs`, `src/tool/edit.rs`, `src/tool/file_state.rs`
+(`version_token` / `check_version`), `src/tool/apply_patch.rs`
+(+ `apply_patch/tests.rs`), registration in `src/tool/mod.rs`, guidance
+in `src/agent/system_prompt.rs`. Sections marked "today" below describe
+the pre-implementation baseline and are kept for reference.
 
 ## 1. Goal
 
@@ -194,3 +200,41 @@ Every failure is reported, never silently swallowed, and fails closed:
 - Exact `mutation_key` extension for multi-path calls.
 - Whether to support rename in v1.
 - Line-ending (CRLF) and trailing-newline handling for context matching.
+
+## 10. Implementation notes and deviations (v1, 2026-12)
+
+Decisions taken where §9 left the format open, plus the deltas from the
+plan above:
+
+1. **Patch format (§4.1).** A JSON envelope, not a unified diff:
+   `{"files": [{path, add|update|delete, expectedVersion?}, ...],
+   "dryRun"?}` where `update` carries `[{oldText, newText}]` hunks
+   (1..=32 per file, ≤64 files per patch). `add` is the full new-file
+   content, `delete: true` removes the file. Exact context matching
+   only; a single-line `oldText` also matches with its trailing
+   newline (the one spelling concession — no CRLF normalization).
+2. **`write` does not get `expectedVersion`** (deferred). `edit` and
+   `apply_patch` do.
+3. **Concurrency (§4.4).** `apply_patch` declares
+   `ExecutionMode::Sequential`: any batch containing it runs fully
+   serialized, rather than extending `mutation_key` to path sets.
+   Tested (`apply_patch_declares_sequential_execution`).
+4. **No rename in v1** (deferred, as allowed).
+5. **Orchestrator.** `ToolRegistry::orchestrator()` keeps its closed
+   list; `apply_patch` is only in `standard()` (workers, print mode).
+   Asserted by the registry tests.
+6. **Tool-description limit (§8).** `apply_patch`'s description states
+   the cross-file non-atomicity ("Not atomic across files: … best-effort
+   rollback … residual files") and `read`'s schema documents
+   `expectedVersion` usage on `edit`/`apply_patch`.
+7. **Staged-write checks.** Beyond §4.2, staging re-refuses a symlink
+   target and a multiply-linked (`nlink > 1`) target — the same
+   `guarded_write` semantics, so no weaker write path was introduced.
+8. **Rollback coverage.** An update/add rolls back via
+   `file_state::atomic_write` from the kept original bytes; a delete
+   rolls back by recreating the file from those bytes. A rollback
+   failure is reported as residual; a partial apply always returns
+   `is_error: true`.
+9. **`read` version tokens** cover text files only (images keep the
+   pre-existing metadata shape); the token is `"<hash>:<len>"` from the
+   same `DefaultHasher` fingerprint the stale-write guard stores.

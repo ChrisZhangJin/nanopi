@@ -14,6 +14,51 @@ use super::rules::{Finding, Rule, Severity};
 /// Re-report cooldown for a finding that stays over threshold (design §3.1).
 pub const WATCHDOG_COOLDOWN: Duration = Duration::from_secs(10 * 60);
 
+/// Two reports of the same agent and rule closer than this are one: a second
+/// scope (another tool span, a new process) of an anomaly already announced a
+/// moment ago adds nothing for the reader.
+pub const WATCHDOG_REPEAT_WINDOW: Duration = Duration::from_secs(30);
+
+/// Claim the right to announce one notice of `key` across every nanopi
+/// process watching the same run. `run_dir` is the run's archive directory
+/// (the parent of the agent dirs); the claim is an atomic `create_new` of a
+/// small marker file in it, so exactly one process wins. `kind` tells the
+/// notice apart (`first`, `r<n>` for a repeat, `clr`). Returns `true` when
+/// this process may print: it won, or the claim cannot be made (not a run
+/// directory, I/O error), in which case the watchdog fails open.
+pub fn claim_marker(run_dir: &std::path::Path, key: &DedupKey, kind: &str) -> bool {
+    // Only a real run directory (it carries `run.pid`) gets markers.
+    if !run_dir.join("run.pid").is_file() {
+        return true;
+    }
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in key.dispatch.bytes().chain([0]).chain(key.scope.bytes()) {
+        h = (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
+    }
+    let name = format!(".watchdog-{}-{h:016x}-{kind}", key.rule.label());
+    match std::fs::OpenOptions::new().write(true).create_new(true).open(run_dir.join(name)) {
+        Ok(mut f) => {
+            use std::io::Write;
+            let _ = writeln!(f, "{}", std::process::id());
+            true
+        }
+        Err(e) => e.kind() != std::io::ErrorKind::AlreadyExists,
+    }
+}
+
+/// Marker kind of a report: the first one, or a repeat (doubling or
+/// cooldown) told apart by the magnitude of the observed value and a
+/// cooldown-sized time bucket, so two processes agree on it.
+/// `occurrence` counts how often this key has cleared before, so a condition
+/// that comes back later is announced again.
+pub fn report_kind(first: bool, observed: u64, wall_secs: u64, occurrence: u32) -> String {
+    if first {
+        format!("first{occurrence}")
+    } else {
+        format!("r{occurrence}-{}-{}", 64 - observed.leading_zeros(), wall_secs / WATCHDOG_COOLDOWN.as_secs())
+    }
+}
+
 /// Dedup key `(dispatch, rule, scope)` (design §3.1). `scope` is the agent id
 /// or the tool/job lane the finding is about.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -36,6 +81,10 @@ struct Reported {
     /// `cleared` line, and the first one is the one that reaches the
     /// orchestrator.
     warned: bool,
+    /// The key was warned but its report was folded into a recent report of
+    /// the same agent and rule: it never reached the reader, so it has no
+    /// `cleared` line either.
+    folded: bool,
 }
 
 /// What the notifier wants printed this tick.
@@ -45,9 +94,9 @@ pub enum Notice {
     /// the key's first warn report, the only one sent to the orchestrator
     /// (one note per anomaly); repeats on doubling or cooldown are
     /// scrollback only.
-    Report { key: DedupKey, severity: Severity, message: String, first: bool },
+    Report { key: DedupKey, agent: String, severity: Severity, message: String, first: bool, observed: u64 },
     /// A reported warning has cleared: one scrollback line, nothing more.
-    Cleared { key: DedupKey, message: String },
+    Cleared { key: DedupKey, agent: String, message: String },
 }
 
 /// Deduplicates findings across scans (design §3.1). Memory only.
@@ -61,9 +110,28 @@ pub enum Notice {
 #[derive(Debug, Default)]
 pub struct WatchdogNotifier {
     active: std::collections::HashMap<DedupKey, Reported>,
+    /// When a report of `(dispatch, agent, rule)` last went out, whatever its scope.
+    recent: std::collections::HashMap<(String, String, Rule), Instant>,
 }
 
 impl WatchdogNotifier {
+    /// Silently drop every key of an agent that is not in `live` (it ended
+    /// or left the registry): its old warnings are neither repeated nor
+    /// cleared out loud, and its repeat window goes with it.
+    /// Returns the agents that had any state dropped.
+    pub fn retain_agents(&mut self, live: &std::collections::HashSet<&str>) -> Vec<String> {
+        let mut gone: Vec<String> = self.active.values()
+            .filter(|r| !live.contains(r.agent.as_str()))
+            .map(|r| r.agent.clone())
+            .chain(self.recent.keys().filter(|(_, a, _)| !live.contains(a.as_str())).map(|(_, a, _)| a.clone()))
+            .collect();
+        gone.sort();
+        gone.dedup();
+        self.active.retain(|_, r| live.contains(r.agent.as_str()));
+        self.recent.retain(|(_, agent, _), _| live.contains(agent.as_str()));
+        gone
+    }
+
     /// Feed the findings of one complete scan. `group` names the scan (the
     /// TUI's watchdog pass); a finding's own `dispatch` and `scope` form the
     /// key, and `group` stands in for an unknown dispatch. Keys of this group
@@ -86,6 +154,7 @@ impl WatchdogNotifier {
                     group: group.to_string(),
                     agent: f.agent.clone(),
                     warned: false,
+                    folded: false,
                 });
                 continue;
             }
@@ -98,11 +167,28 @@ impl WatchdogNotifier {
                 }
             };
             if report {
+                // The same agent and rule a few seconds ago, under any scope:
+                // one report is enough.
+                let recent_key = (key.dispatch.clone(), f.agent.clone(), f.rule);
+                // Only a key new to the reader is folded: a repeat of an
+                // announced key is already paced by doubling and cooldown.
+                let recent = first && self.recent.get(&recent_key)
+                    .is_some_and(|&at| now.saturating_duration_since(at) < WATCHDOG_REPEAT_WINDOW);
+                if recent {
+                    // Tracked as folded: it never reached the reader, so it
+                    // will not be cleared out loud either.
+                    self.active.insert(
+                        key,
+                        Reported { observed: f.observed, at: now, group: group.to_string(), agent: f.agent.clone(), warned: true, folded: true },
+                    );
+                    continue;
+                }
+                self.recent.insert(recent_key, now);
                 self.active.insert(
                     key.clone(),
-                    Reported { observed: f.observed, at: now, group: group.to_string(), agent: f.agent.clone(), warned: true },
+                    Reported { observed: f.observed, at: now, group: group.to_string(), agent: f.agent.clone(), warned: true, folded: false },
                 );
-                notices.push(Notice::Report { key, severity: f.severity, message: f.message.clone(), first });
+                notices.push(Notice::Report { key, agent: f.agent.clone(), severity: f.severity, message: f.message.clone(), first, observed: f.observed });
             }
         }
         // A key that was active and is no longer found has cleared. Only a
@@ -111,14 +197,14 @@ impl WatchdogNotifier {
             .active
             .iter()
             .filter(|(k, r)| r.group == group && !seen.contains(*k))
-            .map(|(k, r)| (k.clone(), r.agent.clone(), r.warned))
+            .map(|(k, r)| (k.clone(), r.agent.clone(), r.warned && !r.folded))
             .collect();
         cleared.sort_by(|a, b| a.0.scope.cmp(&b.0.scope).then(a.0.rule.label().cmp(b.0.rule.label())));
         for (key, agent, warned) in cleared {
             self.active.remove(&key);
             if warned {
                 let message = format!("{agent}: {} cleared", key.rule.label());
-                notices.push(Notice::Cleared { key, message });
+                notices.push(Notice::Cleared { key, agent, message });
             }
         }
         notices
@@ -303,13 +389,84 @@ mod tests {
         let reports = |out: &[Notice]| out.iter().filter(|x| matches!(x, Notice::Report { .. })).count();
         assert_eq!(reports(&n.observe("watchdog", &[over1.clone()], t0)), 1);
         // The second tool is reported, not swallowed by the first key …
-        let out = n.observe("watchdog", &[over2.clone()], t0 + Duration::from_secs(1));
+        let out = n.observe("watchdog", &[over2.clone()], t0 + WATCHDOG_REPEAT_WINDOW + Duration::from_secs(1));
         assert_eq!(reports(&out), 1, "{out:?}");
         // … and the first one clears.
-        assert!(out.iter().any(|x| matches!(x, Notice::Cleared { key, message } if key.scope == over1.scope && message == "a3: tool_overrun cleared")));
+        assert!(out.iter().any(|x| matches!(x, Notice::Cleared { key, agent, message } if key.scope == over1.scope && message == "a3: tool_overrun cleared")));
         if let Some(Notice::Report { key, .. }) = out.iter().find(|x| matches!(x, Notice::Report { .. })) {
             assert_eq!(key.dispatch, d.to_hex());
             assert_eq!(key.scope, over2.scope);
         }
+    }
+
+    /// Two scopes of one agent and rule inside the repeat window are one
+    /// report (and one clear); after the window the second scope reports.
+    #[test]
+    fn same_agent_and_rule_inside_the_window_reports_once() {
+        let t0 = Instant::now();
+        let mut n = WatchdogNotifier::default();
+        let at = |scope: &str| Finding { scope: scope.into(), ..finding(Rule::ToolOverrun, 1_800_000) };
+        let reports = |o: &[Notice]| o.iter().filter(|x| matches!(x, Notice::Report { .. })).count();
+        let clears = |o: &[Notice]| o.iter().filter(|x| matches!(x, Notice::Cleared { .. })).count();
+        assert_eq!(reports(&n.observe("w", &[at("s1")], t0)), 1);
+        // Another span of the same agent a few seconds later: folded.
+        let o = n.observe("w", &[at("s1"), at("s2")], t0 + Duration::from_secs(5));
+        assert_eq!(reports(&o), 0, "{o:?}");
+        // The folded key stays quiet while it holds, and clears silently.
+        assert_eq!(reports(&n.observe("w", &[at("s1"), at("s2")], t0 + Duration::from_secs(6))), 0);
+        let o = n.observe("w", &[at("s1")], t0 + Duration::from_secs(7));
+        assert_eq!(clears(&o), 0, "a folded key was never announced: {o:?}");
+        // A different rule of the same agent is not folded.
+        let o = n.observe("w", &[at("s1"), finding(Rule::ToolSilent, 700_000)], t0 + Duration::from_secs(8));
+        assert_eq!(reports(&o), 1);
+        // Outside the window a new scope reports.
+        let o = n.observe("w", &[at("s1"), at("s3"), finding(Rule::ToolSilent, 700_000)], t0 + WATCHDOG_REPEAT_WINDOW + Duration::from_secs(1));
+        assert_eq!(reports(&o), 1, "{o:?}");
+    }
+
+    /// An agent that ended: its keys vanish with no cleared line and no
+    /// later repeat.
+    #[test]
+    fn retain_agents_drops_an_ended_agents_state_silently() {
+        let t0 = Instant::now();
+        let mut n = WatchdogNotifier::default();
+        n.observe("w", &[finding(Rule::StreamSilence, 120_000)], t0);
+        assert_eq!(n.active(), 1);
+        let live: std::collections::HashSet<&str> = ["a9"].into_iter().collect();
+        assert_eq!(n.retain_agents(&live), vec!["a3".to_string()]);
+        assert_eq!(n.active(), 0);
+        assert!(n.observe("w", &[], t0 + Duration::from_secs(1)).is_empty(), "no cleared for an ended agent");
+    }
+
+    /// The cross-process claim: one `create_new` winner per marker, fail-open
+    /// outside a run directory, a new kind is a new claim.
+    #[test]
+    fn claim_marker_has_exactly_one_winner_per_notice() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = DedupKey { dispatch: "d1".into(), rule: Rule::ProcessDead, scope: "a3/p".into() };
+        // Not a run directory (no run.pid): never blocks the notice.
+        assert!(claim_marker(dir.path(), &key, "first0"));
+        assert!(claim_marker(dir.path(), &key, "first0"));
+        std::fs::write(dir.path().join("run.pid"), "1").unwrap();
+        assert!(claim_marker(dir.path(), &key, "first0"), "first process wins");
+        assert!(!claim_marker(dir.path(), &key, "first0"), "second process loses");
+        assert!(claim_marker(dir.path(), &key, "r0-17-3"), "a repeat is its own claim");
+        let other = DedupKey { scope: "a4/p".into(), ..key.clone() };
+        assert!(claim_marker(dir.path(), &other, "first0"), "another scope is its own claim");
+        // Racing threads: exactly one wins.
+        let wins = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    if claim_marker(dir.path(), &key, "race") {
+                        wins.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                });
+            }
+        });
+        assert_eq!(wins.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(report_kind(true, 5, 0, 0) != report_kind(false, 5, 0, 0));
+        assert_ne!(report_kind(false, 5, 0, 0), report_kind(false, 5, 601, 0), "cooldown bucket");
+        assert_ne!(report_kind(true, 5, 0, 0), report_kind(true, 5, 0, 1), "a returning condition");
     }
 }

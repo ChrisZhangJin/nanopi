@@ -1,16 +1,23 @@
 //! Independent statistics module (`crate::stats`): time statistics with one
 //! SQLite store, `~/.nanopi/stats.db` (file 0600, dir 0700), schema version
 //! via `PRAGMA user_version`. First dataset: the watchdog's per-class tool
-//! duration baseline ([`tool_durations`], `/stats tools`). Later statistics
-//! each get their own submodule and table here.
+//! duration baseline ([`tool_durations`], `/stats tools`) and per-request model
+//! response samples ([`model_response`], `/stats model-response`). Later
+//! statistics each get their own submodule and table here.
 
+pub mod model_response;
 pub mod tool_durations;
 
 use std::path::{Path, PathBuf};
 
 /// Where the statistics store lives: `<nanopi_home>/stats.db`.
 pub fn db_path() -> Option<PathBuf> {
-    Some(crate::paths::nanopi_home()?.join("stats.db"))
+    Some(db_path_in(&crate::paths::nanopi_home()?))
+}
+
+/// The store inside an explicit home directory.
+pub fn db_path_in(home: &Path) -> PathBuf {
+    home.join("stats.db")
 }
 
 /// Rename `src` (with its possible `-wal` / `-shm` companions) to a
@@ -52,8 +59,7 @@ fn backup_sqlite_file(src: &Path) {
 /// First open of the new store: rename the old ratings database (kept, never
 /// deleted) and remove the two legacy JSON baseline files. Missing files are
 /// fine; failures never block startup.
-fn migrate_old_files() {
-    let Some(home) = crate::paths::nanopi_home() else { return };
+fn migrate_old_files(home: &Path) {
     backup_sqlite_file(&home.join("feedback").join("ratings.db"));
     // Pre-SQLite baseline cache: only these two files, a missing one is fine.
     let cache = home.join("cache");

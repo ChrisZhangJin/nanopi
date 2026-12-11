@@ -275,22 +275,11 @@ pub fn write_in(home: &Path, st: &BgState) -> Result<(), String> {
         let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
     }
     let path = state_path_in(home, &st.session_id);
-    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
     let mut st = st.clone();
     st.updated_unix = unix_now();
     let body = serde_json::to_string_pretty(&st).map_err(|e| e.to_string())?;
-    {
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut f = opts.open(&tmp).map_err(|e| format!("write {}: {e}", tmp.display()))?;
-        std::io::Write::write_all(&mut f, body.as_bytes()).map_err(|e| e.to_string())?;
-    }
-    std::fs::rename(&tmp, &path).map_err(|e| format!("write {}: {e}", path.display()))
+    crate::util::fsx::atomic_write_private(&path, body.as_bytes())
+        .map_err(|e| format!("write {}: {e}", path.display()))
 }
 
 pub fn read_in(home: &Path, session_id: &str) -> Result<BgState, String> {
@@ -425,12 +414,7 @@ pub fn list_lines(states: &[BgState], now_unix: u64, alive: impl Fn(&BgState) ->
 }
 
 fn clip(s: &str, n: usize) -> String {
-    let one_line = s.replace('\n', " ");
-    if one_line.chars().count() <= n {
-        one_line
-    } else {
-        format!("{}…", one_line.chars().take(n).collect::<String>())
-    }
+    crate::util::text::clip(&s.replace('\n', " "), n)
 }
 
 /// Start the worker for `st` (already written) and return its pid. The

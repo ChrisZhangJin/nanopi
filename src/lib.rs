@@ -47,6 +47,7 @@ pub mod watchdog;
 pub mod background;
 pub mod goal;
 pub mod loops;
+pub mod schedule;
 pub mod profile;
 pub mod resources;
 pub mod session;

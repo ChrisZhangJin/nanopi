@@ -435,6 +435,20 @@ pub struct CleanReport {
 /// symlinks) is left alone (T-02-14). Missing `agents_root` -> an empty
 /// report.
 pub fn clean_runs(agents_root: &Path, current_run: &str, mode: CleanMode) -> io::Result<CleanReport> {
+    clean_runs_in(agents_root, current_run, mode, &std::env::temp_dir())
+}
+
+/// [`clean_runs`] with an injectable temp root: the removed runs' per-worker
+/// cargo build dirs are looked up under `temp_root` instead of the global
+/// `std::env::temp_dir()`. Production callers use [`clean_runs`] (which
+/// passes the real temp dir); tests pass their own `tempdir` so they never
+/// write into the shared temp dir (parallel-test collisions, T-02-18).
+pub fn clean_runs_in(
+    agents_root: &Path,
+    current_run: &str,
+    mode: CleanMode,
+    temp_root: &Path,
+) -> io::Result<CleanReport> {
     let entries = match std::fs::read_dir(agents_root) {
         Ok(e) => e,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(CleanReport::default()),
@@ -488,15 +502,51 @@ pub fn clean_runs(agents_root: &Path, current_run: &str, mode: CleanMode) -> io:
         }
     };
 
-    for (_, run_dir) in to_remove {
-        let bytes = dir_size(&run_dir);
-        std::fs::remove_dir_all(&run_dir)?;
+    for (_, run_dir) in &to_remove {
+        let bytes = dir_size(run_dir);
+        std::fs::remove_dir_all(run_dir)?;
         report.removed_runs += 1;
         report.removed_bytes += bytes;
     }
 
+    // The deleted runs' workers each got their own cargo build dir under
+    // the temp dir (`tool::agent::worker_cargo_target_dir`); nothing else
+    // ever cleans those and each can reach gigabytes. Remove them with the
+    // run. Best-effort per run: a leftover there must never fail an
+    // otherwise successful archive prune (T-02-18).
+    for (name, _) in &to_remove {
+        remove_run_target_dirs(name, temp_root);
+    }
+
     Ok(report)
 }
+
+/// Delete the `<tmp>/nanopi-target-<run>-*` build dirs of one removed run
+/// (see [`crate::tool::agent::worker_target_dir_prefix`]). Only entries of
+/// the temp dir matching the naming rule are considered, and symlinks are
+/// never followed (T-02-14), so neither a `nanopi-target-*` symlink nor a
+/// renamed user directory can be widened into a delete target. Per-run
+/// best-effort: errors are ignored, so a leftover temp dir cannot fail the
+/// prune that just succeeded.
+fn remove_run_target_dirs(run: &str, temp_root: &Path) {
+    let prefix = crate::tool::agent::worker_target_dir_prefix(run);
+    let Ok(entries) = std::fs::read_dir(temp_root) else {
+        return;
+    };
+    for entry in entries.filter_map(|e| e.ok()) {
+        if !entry.file_name().to_string_lossy().starts_with(&prefix) {
+            continue;
+        }
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
+        let _ = std::fs::remove_dir_all(entry.path());
+    }
+}
+
 
 /// Startup auto-prune per D-09: `keep_days == 0` disables pruning
 /// entirely (empty report, no filesystem access beyond the check);
@@ -922,6 +972,119 @@ mod tests {
         let missing = tmp.path().join("does-not-exist");
         let report = clean_runs(&missing, "current", CleanMode::AllButCurrent).unwrap();
         assert_eq!(report, CleanReport::default());
+    }
+
+    /// Deleting a run must delete the run's per-worker cargo build dirs
+    /// (`nanopi-target-<run>-*` under the temp dir), including one for an
+    /// agent id whose characters were cleaned (`/` → `_`), and must leave
+    /// other runs' build dirs, a user-set dir, and the current run's dirs
+    /// alone.
+    #[test]
+    fn clean_runs_removes_removed_runs_cargo_target_dirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let current = run_id_days_ago(0, "dddddddd");
+        make_run(root, &current);
+        let old = run_id_days_ago(5, "aaaaaaaa");
+        make_run(root, &old);
+        let kept = run_id_days_ago(1, "cccccccc");
+        make_run(root, &kept);
+
+        let target_tmp = tempfile::tempdir().unwrap();
+        let temp = target_tmp.path();
+        let target = |run: &str, id: &str| {
+            temp.join(format!(
+                "{}{}",
+                crate::tool::agent::worker_target_dir_prefix(run),
+                id
+            ))
+        };
+        let mk = |p: &Path| {
+            std::fs::create_dir_all(p).unwrap();
+            std::fs::write(p.join("mark"), b"x").unwrap();
+        };
+        // Removed run: plain id and a cleaned id (the `a/b` shape).
+        mk(&target(&old, "a1"));
+        mk(&target(&old, "a_2"));
+        // Kept run and current run: must survive.
+        mk(&target(&kept, "a1"));
+        mk(&target(&current, "a1"));
+        // Not ours: a user-set CARGO_TARGET_DIR and a non-matching name.
+        let user_dir = temp.join("nanopi-target-mine");
+        mk(&user_dir);
+        let other = temp.join("cargo-nanopi-keepers");
+        mk(&other);
+
+        let report = clean_runs_in(root, &current, CleanMode::OlderThanDays(2), temp).unwrap();
+        assert_eq!(report.removed_runs, 1);
+        assert!(!root.join(&old).exists());
+        assert!(root.join(&kept).exists());
+
+        assert!(!target(&old, "a1").exists(), "removed run's plain target dir must go");
+        assert!(!target(&old, "a_2").exists(), "removed run's cleaned target dir must go");
+        assert!(target(&kept, "a1").is_dir());
+        assert!(target(&current, "a1").is_dir());
+        assert!(user_dir.is_dir(), "a dir outside the naming rule must never be deleted");
+        assert!(other.is_dir());
+        // Everything lived under the injected temp root, which the TempDir
+        // drop cleans up: the shared temp dir is never touched.
+    }
+
+    /// A `nanopi-target-<run>-*` symlink in the temp dir is never followed:
+    /// the link is left in place and its target is untouched (T-02-14).
+    #[cfg(unix)]
+    #[test]
+    fn clean_runs_never_follows_target_dir_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let current = run_id_days_ago(0, "dddddddd");
+        make_run(root, &current);
+        let old = run_id_days_ago(5, "aaaaaaaa");
+        make_run(root, &old);
+
+        let victim = tempfile::tempdir().unwrap();
+        let target_tmp = tempfile::tempdir().unwrap();
+        let temp = target_tmp.path();
+        let link = temp.join(format!(
+            "{}{}",
+            crate::tool::agent::worker_target_dir_prefix(&old),
+            "a1"
+        ));
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(victim.path(), &link).unwrap();
+
+        let report = clean_runs_in(root, &current, CleanMode::OlderThanDays(2), temp).unwrap();
+        assert_eq!(report.removed_runs, 1);
+        // The link itself must still be there (never followed, never unlinked).
+        assert!(link.symlink_metadata().is_ok(), "symlink must be left in place");
+        assert!(victim.path().exists(), "symlink target must survive");
+    }
+
+    /// A protected (live `run.pid`) run is never removed, and its cargo
+    /// target dirs must survive with it.
+    #[test]
+    fn clean_runs_keeps_live_runs_cargo_target_dirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let current = run_id_days_ago(0, "dddddddd");
+        make_run(root, &current);
+        let live = run_id_days_ago(5, "11111111");
+        let live_dir = make_run(root, &live);
+        write_run_pid(&live_dir).unwrap();
+
+        let target_tmp = tempfile::tempdir().unwrap();
+        let temp = target_tmp.path();
+        let target = temp.join(format!(
+            "{}{}",
+            crate::tool::agent::worker_target_dir_prefix(&live),
+            "a1"
+        ));
+        std::fs::create_dir_all(&target).unwrap();
+
+        let report = clean_runs_in(root, &current, CleanMode::OlderThanDays(2), temp).unwrap();
+        assert_eq!(report.removed_runs, 0);
+        assert!(root.join(&live).exists());
+        assert!(target.is_dir(), "a live run's target dir must not be deleted");
     }
 
     #[test]

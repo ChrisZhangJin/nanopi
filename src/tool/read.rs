@@ -295,6 +295,7 @@ impl Tool for ReadTool {
             page.push(&chunk[..n])?;
         }
         page.finish()?;
+        let version = fingerprint.version();
         crate::tool::file_state::global().record_fingerprint(&abs, &metadata, fingerprint);
         let total = page.total;
         let start = offset.min(total);
@@ -326,13 +327,23 @@ impl Tool for ReadTool {
             }
         }
 
+        // Whole-file version token (docs/design/safe-code-editing.md §3),
+        // derived from the same content hash the stale-write guard uses,
+        // so `edit expectedVersion` and the guard can never disagree.
+        // Always about the whole file, even for a paged read. Only text
+        // files carry one; images keep the pre-existing metadata shape.
+        // (`version` was captured from the fingerprint above, before it
+        // was moved into `record_fingerprint`.)
+        let mut meta = json!({"path": abs.display().to_string(), "lines": total, "offset": start, "limit": limit, "truncated": truncated});
+        if let Some(obj) = meta.as_object_mut() {
+            obj.insert("version".into(), json!(version));
+        }
+
         Ok(ToolOutput {
             content: out,
             is_error: false,
             images: Vec::new(),
-            metadata: Some(
-                json!({"path": abs.display().to_string(), "lines": total, "offset": start, "limit": limit, "truncated": truncated}),
-            ),
+            metadata: Some(meta),
         })
     }
 }
@@ -523,6 +534,53 @@ mod tests {
             .unwrap();
         assert!(out.content.contains("line2"));
         assert!(!out.is_error);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The whole-file version token (§3): present on every text read,
+    /// stable across reads, changes when the bytes change, and the same
+    /// for a paged read as for a full one — it describes the whole file.
+    #[tokio::test]
+    async fn metadata_carries_a_whole_file_version_token() {
+        let dir = tmp();
+        std::fs::write(dir.join("v.txt"), "a\nb\nc\n").unwrap();
+        let ctx = ToolContext { cwd: dir.clone() };
+
+        let full = ReadTool
+            .execute(json!({"path": "v.txt"}), &ctx)
+            .await
+            .unwrap();
+        let v1 = full
+            .metadata
+            .as_ref()
+            .and_then(|m| m["version"].as_str())
+            .expect("text reads carry a version token")
+            .to_string();
+        assert!(v1.contains(':'), "token is \"<hash>:<len>\": {v1}");
+
+        // Paged read: same token, because the token is about the file.
+        let page = ReadTool
+            .execute(json!({"path": "v.txt", "offset": 1, "limit": 1}), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(
+            page.metadata.as_ref().and_then(|m| m["version"].as_str()),
+            Some(v1.as_str()),
+            "a partial read still reports the whole-file version"
+        );
+
+        // Changed bytes → changed token.
+        std::fs::write(dir.join("v.txt"), "a\nb\nc!\n").unwrap();
+        let v2 = ReadTool
+            .execute(json!({"path": "v.txt"}), &ctx)
+            .await
+            .unwrap()
+            .metadata
+            .unwrap()["version"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_ne!(v1, v2, "a content change must move the version token");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

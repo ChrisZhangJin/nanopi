@@ -16,7 +16,7 @@ pub const TOOL_DURATION_EMA_ALPHA: f64 = 0.1;
 pub const TOOL_STATS_LIMIT: usize = 50;
 
 /// `/stats` usage text.
-pub const STATS_USAGE: &str = "usage: /stats tools [--all] [filter]";
+pub const STATS_USAGE: &str = "usage: /stats tools [--all] [filter] | /stats model-response [filter]";
 
 /// One successful tool call to fold into `tool_durations`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,6 +63,9 @@ pub enum StatsCmd {
     /// `/stats tools [--all] [filter]`: the tool duration baseline.
     /// `all` lists every repo; `filter` keeps classes containing it.
     Tools { all: bool, filter: Option<String> },
+    /// `/stats model-response [filter]`: model response times across
+    /// sessions, per model (`filter` keeps model ids containing it).
+    ModelResponse { filter: Option<String> },
     /// Anything else: the message to show.
     Usage(String),
 }
@@ -87,6 +90,19 @@ pub fn parse_stats_args(arg: &str) -> StatsCmd {
             }
             StatsCmd::Tools { all, filter }
         }
+        Some("model-response") => {
+            let mut filter: Option<String> = None;
+            for w in words {
+                if w.starts_with("--") {
+                    return StatsCmd::Usage(format!("stats: unknown option `{w}`\n{STATS_USAGE}"));
+                } else if filter.is_some() {
+                    return StatsCmd::Usage(format!("stats: one filter word only\n{STATS_USAGE}"));
+                } else {
+                    filter = Some(w.to_string());
+                }
+            }
+            StatsCmd::ModelResponse { filter }
+        }
         None => StatsCmd::Usage(STATS_USAGE.into()),
         Some(other) => StatsCmd::Usage(format!("stats: unknown subcommand `{other}`\n{STATS_USAGE}")),
     }
@@ -97,11 +113,13 @@ fn sql_err(e: rusqlite::Error) -> String {
 }
 
 pub struct Store {
-    conn: rusqlite::Connection,
+    /// Shared with the sibling statistics modules (`impl Store` blocks).
+    pub(super) conn: rusqlite::Connection,
 }
 
 /// Schema version of `stats.db`; only additive changes bump it.
-pub const SCHEMA_VERSION: i64 = 1;
+/// v1: `tool_durations`; v2: adds `model_responses`.
+pub const SCHEMA_VERSION: i64 = 2;
 
 /// Schema v1: the watchdog's tool duration baseline.
 const TOOL_DURATIONS_V1: &str = "CREATE TABLE IF NOT EXISTS tool_durations (
@@ -148,12 +166,14 @@ impl Store {
         let conn = rusqlite::Connection::open(path).map_err(sql_err)?;
         conn.busy_timeout(busy).map_err(sql_err)?;
         let mut s = Self { conn };
-        s.migrate()?;
+        s.migrate(path.parent())?;
         Ok(s)
     }
 
-    /// Bring the schema to [`SCHEMA_VERSION`].
-    fn migrate(&mut self) -> Result<(), String> {
+    /// Bring the schema to [`SCHEMA_VERSION`]. `home` is the directory
+    /// holding the store: the legacy files of the very first open live there
+    /// (never the process-wide home, which may be another one).
+    fn migrate(&mut self, home: Option<&Path>) -> Result<(), String> {
         let version = |conn: &rusqlite::Connection| {
             conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).map_err(sql_err)
         };
@@ -179,17 +199,24 @@ impl Store {
                 Err(format!("stats store schema v{version} is newer than this nanopi (v{SCHEMA_VERSION})"))
             };
         }
-        // v0 → v1, the first open of the new store: before any table is
-        // created here, move the old ratings database aside (renamed, with
-        // its `-wal`/`-shm`) and remove the legacy JSON baseline files.
-        // Releasing the write lock first: the renames need no transaction.
         tx.commit().map_err(sql_err)?;
-        super::migrate_old_files();
+        if version == 0 {
+            // v0 → v1, the first open of the new store: before any table is
+            // created here, move the old ratings database aside (renamed,
+            // with its `-wal`/`-shm`) and remove the legacy JSON baseline
+            // files. Releasing the write lock first: the renames need no
+            // transaction.
+            if let Some(home) = home {
+                super::migrate_old_files(home);
+            }
+        }
         let tx = self
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(sql_err)?;
+        // Every statement is `IF NOT EXISTS`: v0 and v1 stores both end at v2.
         tx.execute_batch(TOOL_DURATIONS_V1).map_err(sql_err)?;
+        tx.execute_batch(super::model_response::MODEL_RESPONSES_V2).map_err(sql_err)?;
         tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}")).map_err(sql_err)?;
         tx.commit().map_err(sql_err)?;
         Ok(())
@@ -260,13 +287,7 @@ impl Store {
 }
 
 fn clip_chars(s: &str, max: usize) -> String {
-    let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
-    if s.chars().count() <= max {
-        return s;
-    }
-    let mut out: String = s.chars().take(max).collect();
-    out.push('…');
-    out
+    crate::util::text::clip(&crate::util::text::collapse_ws(s), max)
 }
 
 /// `/stats tools` table. `repo` is the current repo (`None` with `--all`,
@@ -411,7 +432,11 @@ mod tests {
         assert_eq!(parse_stats_args("tools --all test"), StatsCmd::Tools { all: true, filter: Some("test".into()) });
         assert_eq!(parse_stats_args("tools test --all"), StatsCmd::Tools { all: true, filter: Some("test".into()) });
         assert!(matches!(parse_stats_args(""), StatsCmd::Usage(m) if m == STATS_USAGE));
-        assert!(matches!(parse_stats_args("model-response"), StatsCmd::Usage(m) if m.contains("unknown subcommand")));
+        assert_eq!(parse_stats_args("model-response"), StatsCmd::ModelResponse { filter: None });
+        assert_eq!(parse_stats_args(" model-response  opus "), StatsCmd::ModelResponse { filter: Some("opus".into()) });
+        assert!(matches!(parse_stats_args("model-response --all"), StatsCmd::Usage(m) if m.contains("unknown option")));
+        assert!(matches!(parse_stats_args("model-response a b"), StatsCmd::Usage(m) if m.contains("one filter word")));
+        assert!(matches!(parse_stats_args("models"), StatsCmd::Usage(m) if m.contains("unknown subcommand")));
         assert!(matches!(parse_stats_args("tools --bogus"), StatsCmd::Usage(m) if m.contains("unknown option")));
         assert!(matches!(parse_stats_args("tools a b"), StatsCmd::Usage(m) if m.contains("one filter word")));
     }

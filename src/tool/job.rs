@@ -1226,7 +1226,7 @@ impl Tool for JobStartTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "job_start".into(),
-            description: "Start a shell command in the background; returns its job id at once. Read it with job_output, wait with job_wait — never poll with `sleep` and `tail`. Success is only the exit code. At most 4 per agent, 16 per session; never queued.".into(),
+            description: "Start a shell command in the background; returns its job id at once. Read it with job_output, wait with job_wait — never poll with `sleep` and `tail`. Success is only the exit code. When it finishes you are notified automatically. At most 4 per agent, 16 per session; never queued.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -2053,6 +2053,15 @@ mod tests {
 
     fn h_cwd() -> std::path::PathBuf {
         std::env::temp_dir()
+    }
+
+    /// The model is told it gets a completion notice, so it ends the
+    /// turn instead of waiting on the job just to learn that it ended.
+    #[test]
+    fn job_start_description_says_completion_is_notified() {
+        let h = Harness::new(Limits::default());
+        let d = JobStartTool::new(h.manager()).spec().description;
+        assert!(d.contains("When it finishes you are notified automatically."), "{d}");
     }
 
     /// T33: the 5th concurrent job is refused in band, never queued.

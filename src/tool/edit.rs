@@ -13,6 +13,21 @@ use crate::tool::{file_state, Tool, ToolContext, ToolError, ToolOutput};
 
 pub struct EditTool;
 
+/// Parse the optional `expectedVersion` argument.
+///
+/// Absent and `null` are the same thing (no check) so a model emitting
+/// `"expectedVersion": null` gets today's behaviour, not an error — the
+/// argument must stay opt-in (docs/design/safe-code-editing.md §3).
+fn parse_expected_version(args: &Value) -> Result<Option<String>, ToolError> {
+    match args.get("expectedVersion") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        Some(_) => Err(ToolError::InvalidArgs(
+            "expectedVersion must be a string (the `version` value from read metadata)".into(),
+        )),
+    }
+}
+
 #[async_trait]
 impl Tool for EditTool {
     fn spec(&self) -> ToolSpec {
@@ -24,7 +39,8 @@ impl Tool for EditTool {
                 "properties": {
                     "path": {"type": "string"},
                     "oldText": {"type": "string", "description": "Exact text to replace."},
-                    "newText": {"type": "string", "description": "Replacement text."}
+                    "newText": {"type": "string", "description": "Replacement text."},
+                    "expectedVersion": {"type": "string", "description": "Optional: the `version` value from read metadata. If given and the file no longer matches, nothing is written and you are told to re-read."}
                 },
                 "required": ["path", "oldText", "newText"]
             }),
@@ -41,6 +57,7 @@ impl Tool for EditTool {
         let new = args["newText"]
             .as_str()
             .ok_or_else(|| ToolError::InvalidArgs("newText must be a string".into()))?;
+        let expected = parse_expected_version(&args)?;
 
         // Resolve path with cwd boundary check.
         let abs = crate::tool::resolve_in_cwd(&ctx.cwd, path_str)
@@ -50,6 +67,13 @@ impl Tool for EditTool {
         file_state::global()
             .check(&abs)
             .map_err(ToolError::Execution)?;
+
+        // Opt-in optimistic-concurrency check (§3): compare against the
+        // version token `read` reported. Checked early so a stale
+        // expectedVersion fails before the content is even read.
+        if let Some(v) = &expected {
+            file_state::check_version(&abs, v).map_err(ToolError::Execution)?;
+        }
 
         let content = std::fs::read_to_string(&abs)
             .map_err(|e| ToolError::Execution(format!("cannot read {}: {e}", abs.display())))?;
@@ -65,6 +89,13 @@ impl Tool for EditTool {
         }
 
         let updated = content.replacen(old, new, 1);
+
+        // Re-check immediately before the rename. The design narrows
+        // the check-to-rename window (§3: optimistic concurrency, not a
+        // lock) — this halves it relative to checking once up front.
+        if let Some(v) = &expected {
+            file_state::check_version(&abs, v).map_err(ToolError::Execution)?;
+        }
         file_state::guarded_write(&abs, updated.as_bytes()).map_err(ToolError::Execution)?;
 
         // Compute a tiny diff metadata (count of removed/added lines).
@@ -266,6 +297,124 @@ mod tests {
             .unwrap();
         let content = std::fs::read_to_string(dir.join("f.txt")).unwrap();
         assert_eq!(content, "BBB\nkeep me\nCCC\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// §3: `expectedVersion` round-trip. read → version → edit with the
+    /// matching version succeeds; with a stale version nothing is
+    /// written; omitting the argument keeps today's behaviour exactly.
+    #[tokio::test]
+    async fn expected_version_gates_the_write() {
+        let dir = tmp();
+        std::fs::write(dir.join("f.txt"), "one\n").unwrap();
+        let ctx = ToolContext { cwd: dir.clone() };
+
+        let out = crate::tool::read::ReadTool
+            .execute(json!({"path": "f.txt"}), &ctx)
+            .await
+            .unwrap();
+        let v1 = out.metadata.as_ref().unwrap()["version"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Matching version → the edit lands.
+        EditTool
+            .execute(
+                json!({"path": "f.txt", "oldText": "one", "newText": "two", "expectedVersion": v1}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("f.txt")).unwrap(), "two\n");
+
+        // Stale version (v1 predates the edit above) → refused, bytes
+        // untouched, message tells the model to re-read.
+        let r = EditTool
+            .execute(
+                json!({"path": "f.txt", "oldText": "two", "newText": "three", "expectedVersion": v1}),
+                &ctx,
+            )
+            .await;
+        match r {
+            Err(ToolError::Execution(m)) => {
+                assert!(m.contains("expectedVersion does not match"), "{m}");
+                assert!(m.contains("re-read"), "{m}");
+            }
+            other => panic!("stale expectedVersion must be refused, got {other:?}"),
+        }
+        assert_eq!(std::fs::read_to_string(dir.join("f.txt")).unwrap(), "two\n");
+
+        // No expectedVersion → exactly today's behaviour: the edit lands.
+        EditTool
+            .execute(json!({"path": "f.txt", "oldText": "two", "newText": "three"}), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("f.txt")).unwrap(), "three\n");
+
+        // `"expectedVersion": null` is the same as omitting it — models
+        // emit null for "not set" and must not get an error for it.
+        EditTool
+            .execute(
+                json!({"path": "f.txt", "oldText": "three", "newText": "four", "expectedVersion": null}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("f.txt")).unwrap(), "four\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Concurrent external modification between the version check and
+    /// the write: the pre-rename re-check refuses the edit even though
+    /// the model's `expectedVersion` was accurate when it called.
+    #[tokio::test]
+    async fn expected_version_is_rechecked_immediately_before_the_write() {
+        let dir = tmp();
+        std::fs::write(dir.join("f.txt"), "original\n").unwrap();
+        let ctx = ToolContext { cwd: dir.clone() };
+
+        let out = crate::tool::read::ReadTool
+            .execute(json!({"path": "f.txt"}), &ctx)
+            .await
+            .unwrap();
+        let v = out.metadata.unwrap()["version"].as_str().unwrap().to_string();
+
+        // Another process (editor, git, another tool) writes between the
+        // model's read and this edit. Simulated by writing here, exactly
+        // the state that race produces.
+        std::fs::write(dir.join("f.txt"), "swapped in\n").unwrap();
+
+        let r = EditTool
+            .execute(
+                json!({"path": "f.txt", "oldText": "swapped in", "newText": "lost update", "expectedVersion": v}),
+                &ctx,
+            )
+            .await;
+        assert!(r.is_err(), "the re-check must refuse the write");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("f.txt")).unwrap(),
+            "swapped in\n",
+            "the concurrent writer's bytes must survive"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A wrong-typed `expectedVersion` is an argument error before any
+    /// filesystem access, not a silent ignore.
+    #[tokio::test]
+    async fn non_string_expected_version_is_invalid_args() {
+        let dir = tmp();
+        std::fs::write(dir.join("f.txt"), "x\n").unwrap();
+        let ctx = ToolContext { cwd: dir.clone() };
+        let r = EditTool
+            .execute(
+                json!({"path": "f.txt", "oldText": "x", "newText": "y", "expectedVersion": 42}),
+                &ctx,
+            )
+            .await;
+        assert!(matches!(r, Err(ToolError::InvalidArgs(_))));
+        assert_eq!(std::fs::read_to_string(dir.join("f.txt")).unwrap(), "x\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

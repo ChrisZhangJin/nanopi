@@ -236,12 +236,7 @@ fn collect_text(value: &Value, out: &mut String) {
 }
 
 fn clip_chars(text: &str, limit: usize) -> String {
-    let clipped: String = text.chars().take(limit).collect();
-    if text.chars().count() > limit {
-        format!("{}…", clipped.replace('\n', " "))
-    } else {
-        clipped.replace('\n', " ")
-    }
+    crate::util::text::clip(text, limit).replace('\n', " ")
 }
 
 #[cfg(test)]
