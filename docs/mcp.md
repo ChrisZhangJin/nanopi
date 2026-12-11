@@ -5,7 +5,7 @@ and, through the parent↔child channel, for dispatched agents (M1–M6, M8–M1
 H1–H5), plus the read-only `/mcp` command (M7). Still open: the interactive
 `/mcp` (M11) and the legacy HTTP+SSE fallback (H6). The rest of this file is the research and the reasoning behind
 the architecture; `docs/mcp-http.md` and `docs/mcp-ipc.md` are the transport and
-channel designs, `TODO.md` the task list.
+channel designs (open HTTP work is listed at the end of `docs/mcp-http.md`).
 
 Target: let nanopi act as an MCP *client*, so the model can call tools served
 by external MCP servers, with a `/mcp` command to inspect and manage them.

@@ -7,7 +7,7 @@
 //! `~/.nanopi/profiles/NAME/` instead. The questions themselves are the
 //! I/O-free [`Flow`], shared by both front ends.
 //!
-//! Design constraints (see `.planning/quick/260819-ayr-.../PLAN.md`):
+//! Design constraints:
 //! - Zero new crates. Uses only `reqwest`, `serde_json`, `anyhow`,
 //!   `tokio`, `toml`, and `std`.
 //! - Follows `src/trust.rs` style for stdin prompts (plain

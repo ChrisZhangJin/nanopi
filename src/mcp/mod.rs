@@ -1,7 +1,7 @@
 //! MCP (Model Context Protocol) client.
 //!
-//! Design and the option-A/B/C decision: `docs/mcp.md`. Task order and
-//! acceptance criteria: `TODO.md`.
+//! Design and the option-A/B/C decision: `docs/mcp.md`; the HTTP transport
+//! and its open work: `docs/mcp-http.md`.
 //!
 //! Unconditionally compiled — unlike `wasm`, MCP needs no new
 //! dependencies (`tokio` `process`, `serde_json` and `reqwest` are

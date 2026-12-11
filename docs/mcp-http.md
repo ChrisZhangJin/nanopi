@@ -1,6 +1,6 @@
 # MCP over Streamable HTTP — implementation plan
 
-Status: **done** — H1 (transport seam), H2 (HTTP core), H3 (session lifecycle), H4 (credentials) and H5 (wiring, live check) are in. Only the legacy HTTP+SSE fallback (H6) is still to do; see "Not in this plan". Task list is in `TODO.md` under "Streamable HTTP"; user-facing docs are in `README.md` and `docs/mcp.md` ("Configuration").
+Status: **done** — H1 (transport seam), H2 (HTTP core), H3 (session lifecycle), H4 (credentials) and H5 (wiring, live check) are in. Only the legacy HTTP+SSE fallback (H6) is still to do; see "Not done / future work". User-facing docs are in `README.md` and `docs/mcp.md` ("Configuration").
 
 ## Why
 
@@ -11,7 +11,7 @@ running on this machine (`http://127.0.0.1:8931/mcp`), which nanopi could not us
 before this work: `config.rs` reported any `url` entry as "not supported yet".
 
 Only **Streamable HTTP** (spec 2025-06-18). The older HTTP+SSE transport is
-deprecated and is out of scope; see "Not in this plan".
+deprecated and is out of scope; see "Not done / future work".
 
 ## What a real server does
 
@@ -237,7 +237,7 @@ What this does **not** do, plainly:
   (same user; `kernel.yama.ptrace_scope` does not stop it), where the secret
   still is. The removal keeps it out of the child's own environment, so a stray
   `env` or `echo` does not show it. It does not stop a child that goes looking.
-  Sandboxing child file reads is future work (`TODO.md`).
+  Sandboxing child file reads is future work (see "Not done / future work").
 - Stdio servers nanopi launches inherit the parent's environment, `${VAR}`
   secrets included. They are your own configured, full-privilege subprocesses.
 
@@ -252,8 +252,8 @@ OAuth is out of scope. Static headers only.
 2. **Credentials over cleartext `http://` to a non-loopback host: refused** with
    a diagnostic. Loopback `http://` is allowed (the motivating case). The exact
    rules are in "Credentials".
-3. **Legacy HTTP+SSE fallback: deferred to the next phase** (task H6 in
-   `TODO.md`), not dropped.
+3. **Legacy HTTP+SSE fallback: deferred to the next phase** (task H6, see
+   "Not done / future work"), not dropped.
 
 ## Verification
 
@@ -282,7 +282,20 @@ OAuth is out of scope. Static headers only.
   binary on a pty and asserts the `DELETE`, no stdio server left, the terminal
   restored and the exit codes. Only SIGKILL still leaves the session to expire.
 
-## Not in this plan
+## Not done / future work
 
-Legacy HTTP+SSE transport (next phase, H6); the standing `GET` stream and resumability
-(`Last-Event-ID`); `notifications/tools/list_changed`; OAuth; WebSocket.
+- **H6 — legacy HTTP+SSE fallback** (deferred, not dropped). POST `initialize`
+  to the configured URL; on a `4xx` (`405`/`404`), `GET` the URL expecting an
+  SSE stream whose first event is `endpoint`, then use the old transport (`GET`
+  stream for responses, `POST` to the announced endpoint). Reuse H2's SSE
+  parsing and H4's credential handling. Done when a fake legacy-only server is
+  reachable with `type` omitted and a Streamable HTTP server never goes through
+  the legacy path. Pick it up when a server actually in use needs it.
+- **Sandbox child file reads** of `~/.nanopi` (and, on Linux, the parent's
+  `/proc/<pid>/environ`): a child with `read`/`bash` can still read `mcp.json`
+  and `config.toml` secrets; only `${VAR}` environment inheritance is closed
+  ("Nothing toward a child").
+- **Standing `GET` stream** and resumability (`Last-Event-ID`).
+- **`notifications/tools/list_changed`** — re-list on the next turn boundary;
+  dropped today.
+- **OAuth** (static headers only for now) and **WebSocket**.

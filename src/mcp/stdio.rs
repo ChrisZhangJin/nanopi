@@ -725,8 +725,9 @@ async fn read_stdout(
             }
             // `notifications/tools/list_changed` and the logging
             // notifications land here. Dropped on purpose: nothing in
-            // M2 subscribes, and TODO.md defers re-listing to a turn
-            // boundary. Not recorded either, because a server that logs
+            // M2 subscribes, and re-listing at a turn boundary is
+            // deferred (docs/mcp-http.md, "Not done / future work").
+            // Not recorded either, because a server that logs
             // via notifications would flood the diagnostics buffer and
             // push out its own stderr.
             Ok(Incoming::Notification(_)) => {}

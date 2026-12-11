@@ -1,7 +1,6 @@
 //! WASM plugin host. Phase-1 skeleton (v0.11.0).
 //!
-//! See `.planning/quick/260828-wasm-plugin-system/PLAN.md` for the full
-//! design. This module is only compiled when the `wasm` feature is
+//! This module is only compiled when the `wasm` feature is
 //! enabled (`cargo build --features wasm`), keeping the default
 //! binary at its ~4 MB size.
 //!

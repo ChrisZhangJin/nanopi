@@ -28,9 +28,8 @@
 //! it. Retarget it and that backward-compatibility guarantee stops
 //! being tested, silently.
 //!
-//! See `.planning/reference/wasm-toolchain-notes.md` for the
-//! box-specific gotchas (`wasm32-wasip1` is installed by hand and does
-//! not appear in `rustup target list`).
+//! Box-specific gotcha: `wasm32-wasip1` is installed by hand and does
+//! not appear in `rustup target list`.
 
 #![no_std]
 
