@@ -635,7 +635,7 @@ doesn't know to `custom`:
 
 ```json
 {
-  "generated_by": "0.18.8",
+  "generated_by": "0.18.9",
   "custom": [
     { "id": "some-new-model", "vendor": "openai", "context_window": 2000000 }
   ],
