@@ -242,7 +242,9 @@ pub fn snapshot(entries: &[AgentEntry], now: Instant) -> Vec<AgentStatus> {
             let last = crate::mode::agent_detail::panel_lines(&tail, cut)
                 .into_iter()
                 .rev()
-                .find(|l| !l.text.trim().is_empty())
+                // Skip Dim lines (card status, prompt bodies): the last call,
+                // reply or error is the agent's last activity.
+                .find(|l| l.kind != crate::mode::agent_detail::LineKind::Dim && !l.text.trim().is_empty())
                 .map(|l| crate::mode::agents_strip::truncate_to_width(&l.text, 160));
             let row = rows.iter().find(|r| r.id == e.id);
             AgentStatus {

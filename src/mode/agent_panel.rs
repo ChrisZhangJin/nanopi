@@ -110,7 +110,7 @@ pub enum Tab {
     /// One entry per provider request: tries, timing, linked tools, plan
     /// estimate vs actual (`super::model_calls`).
     ModelCalls,
-    /// The transcript activity (the original panel).
+    /// The transcript as a dialog: prompts, replies and tool cards (label "dialog").
     Activity,
     /// The post-run timeline: reconciled wall clock, tools, jobs, top spans.
     Timeline,
@@ -135,7 +135,7 @@ impl Tab {
     fn label(self) -> &'static str {
         match self {
             Self::Brief => "brief",
-            Self::Activity => "activity",
+            Self::Activity => "dialog",
             Self::Timeline => "timeline",
             Self::TimelineDetail => "timeline · detail",
             Self::ModelCalls => "model calls",
@@ -891,7 +891,7 @@ mod tests {
         // ... then the original views, in their old order.
         assert_eq!(v.switch_tab(), Tab::Activity);
         let activity = draw_text(&v, area);
-        assert!(activity.contains("step 2") && activity.contains("Tab: activity"), "{activity}");
+        assert!(activity.contains("step 2") && activity.contains("Tab: dialog"), "{activity}");
 
         assert_eq!(v.switch_tab(), Tab::Timeline);
         let timeline = draw_text(&v, area);
@@ -981,7 +981,8 @@ mod tests {
     fn scrolling_up_is_capped_at_the_top() {
         let dir = tempfile::tempdir().unwrap();
         let t = dir.path().join("transcript.jsonl");
-        write_steps(&t, 30);
+        // Each reply is two rows (`◂ response` + text): 15 replies, 30 rows.
+        write_steps(&t, 15);
         let mut v = PanelView::new(&entry(dir.path(), AgentState::Running), None);
         to_tab(&mut v, Tab::Activity);
         // 8 rows minus 2 borders = 6 visible: 30 rows give 4 pages above the tail.
@@ -1238,7 +1239,7 @@ mod tests {
         assert!(s.contains("page(s)"), "{s}");
         assert!(s.contains("Shift+↓"), "{s}");
         assert!(s.contains("Home top"), "{s}");
-        assert!(s.contains("Tab: activity"), "{s}");
+        assert!(s.contains("Tab: dialog"), "{s}");
     }
 
     /// The panel knows the worker reached a terminal state even when its

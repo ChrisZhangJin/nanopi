@@ -450,6 +450,20 @@ fn is_brief(content: &str) -> bool {
     c.starts_with("---") && c.lines().skip(1).take(12).any(|l| l.starts_with("id: "))
 }
 
+/// A brief's body: the text after its front matter (routing fields, account
+/// and model stay off screen), leading blank lines dropped.
+fn brief_body(content: &str) -> &str {
+    let c = content.trim_start();
+    let mut offset = 0;
+    for (i, l) in c.split_inclusive('\n').enumerate() {
+        offset += l.len();
+        if i > 0 && l.trim_end() == "---" {
+            return c[offset..].trim_start_matches(['\n', '\r']);
+        }
+    }
+    c
+}
+
 // ─────────────────────────────────────────────────────────────────────
 // Panel lines
 // ─────────────────────────────────────────────────────────────────────
@@ -476,35 +490,94 @@ fn line(kind: LineKind, text: impl Into<String>) -> CardLine {
     CardLine { kind, text: text.into() }
 }
 
-/// Lines of a tool result shown in the live panel.
-const PANEL_RESULT_LINES: usize = 5;
 /// One message is capped so a runaway reply cannot fill the panel.
 const PANEL_MESSAGE_LINES: usize = 400;
+/// Head of the brief shown in the dialog (the whole text is on the brief tab).
+const PANEL_BRIEF_LINES: usize = 12;
+/// Other prompts (steers, harness notes) are shown whole up to this many lines.
+const PANEL_PROMPT_LINES: usize = 40;
+/// Tail of a failed tool result shown under its card.
+const PANEL_ERROR_LINES: usize = 3;
 
-/// The live agent panel: the agent's transcript tail as a running log —
-/// full replies, every tool call with its main argument, and the head of
-/// each tool result. Read-only and pure; every string is sanitized.
+/// `a → b` as `32ms` / `1.2s` / `2m05s`, or `None` when either stamp does
+/// not parse or time runs backwards.
+fn took(a: &str, b: &str) -> Option<String> {
+    let a = chrono::DateTime::parse_from_rfc3339(a).ok()?;
+    let b = chrono::DateTime::parse_from_rfc3339(b).ok()?;
+    let ms = (b - a).num_milliseconds();
+    if ms < 0 {
+        return None;
+    }
+    Some(match ms {
+        0..=999 => format!("{ms}ms"),
+        1000..=59_999 => format!("{:.1}s", ms as f64 / 1000.0),
+        _ => format!("{}m{:02}s", ms / 60_000, (ms % 60_000) / 1000),
+    })
+}
+
+/// Push `text` as at most `max` indented Dim lines, then how many were left out.
+fn push_prompt_body(out: &mut Vec<CardLine>, text: &str, max: usize, more_note: &str) {
+    let all: Vec<&str> = text.lines().collect();
+    for l in all.iter().take(max) {
+        out.push(line(LineKind::Dim, format!("  {}", sanitize(&cap_chars(l.trim_end(), ENTRY_CHARS)))));
+    }
+    if all.len() > max {
+        out.push(line(LineKind::Dim, format!("  … {} more lines{more_note}", all.len() - max)));
+    }
+}
+
+/// The live agent panel's dialog: the transcript tail as one conversation —
+/// every prompt sent to the model (the brief's head, other user turns
+/// whole), full replies, and each tool call as a two-line card (`⚙
+/// name(args)` / how long it took, `running…`, or the failure's tail).
+/// Read-only and pure; every string is sanitized.
 pub fn panel_lines(lines: &[String], window_cut: bool) -> Vec<CardLine> {
     let mut out = Vec::new();
     if window_cut {
         out.push(line(LineKind::Dim, "… earlier activity not shown"));
     }
-    for raw in lines {
-        let Ok(v) = serde_json::from_str::<Value>(raw) else { continue };
-        let str_of = |key: &str| v.get(key).and_then(Value::as_str).unwrap_or("");
-        match str_of("type") {
+    let entries: Vec<Value> = lines.iter().filter_map(|raw| serde_json::from_str::<Value>(raw).ok()).collect();
+    let str_in = |v: &Value, key: &str| v.get(key).and_then(Value::as_str).unwrap_or("").to_string();
+    // tool_call_id → index of its result; and which call ids are present.
+    let mut results: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut call_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for (i, v) in entries.iter().enumerate() {
+        match str_in(v, "type").as_str() {
+            "tool_result" => {
+                let id = str_in(v, "tool_call_id");
+                if !id.is_empty() {
+                    results.entry(id).or_insert(i);
+                }
+            }
+            "tool_call" => {
+                call_ids.insert(str_in(v, "id"));
+            }
+            _ => {}
+        }
+    }
+    for v in &entries {
+        let str_of = |key: &str| str_in(v, key);
+        match str_of("type").as_str() {
             "message" => {
                 let content = str_of("content");
-                match str_of("role") {
+                match str_of("role").as_str() {
                     "user" => {
-                        let text = if is_brief(content) {
-                            "(the task brief)".to_string()
+                        if is_brief(&content) {
+                            let body = brief_body(&content);
+                            let n = body.lines().count();
+                            out.push(line(LineKind::Section, format!("▸ prompt · brief · {n} lines")));
+                            push_prompt_body(&mut out, body, PANEL_BRIEF_LINES, " (full text: brief tab)");
                         } else {
-                            first_line(content, ENTRY_CHARS)
-                        };
-                        out.push(line(LineKind::Section, format!("you: {text}")));
+                            let n = content.lines().count();
+                            out.push(line(LineKind::Section, format!("▸ prompt · {n} lines")));
+                            push_prompt_body(&mut out, &content, PANEL_PROMPT_LINES, "");
+                        }
                     }
                     "assistant" => {
+                        if content.trim().is_empty() {
+                            continue;
+                        }
+                        out.push(line(LineKind::Section, "◂ response"));
                         for l in content.lines().take(PANEL_MESSAGE_LINES) {
                             out.push(line(LineKind::Body, sanitize(l.trim_end())));
                         }
@@ -513,22 +586,33 @@ pub fn panel_lines(lines: &[String], window_cut: bool) -> Vec<CardLine> {
                 }
             }
             "tool_call" => {
-                let name = sanitize(&cap_chars(str_of("tool_name"), 60));
+                let name = sanitize(&cap_chars(&str_of("tool_name"), 60));
                 let args = sanitize(&summarize_args(v.get("arguments")));
                 out.push(line(LineKind::Header, format!("⚙ {name}({args})")));
-            }
-            "tool_result" => {
-                let content = str_of("content");
-                if v.get("is_error").and_then(Value::as_bool).unwrap_or(false) {
-                    out.push(line(LineKind::Error, format!("✗ {}", sanitize(&first_line(content, ENTRY_CHARS)))));
+                let Some(r) = results.get(&str_of("id")).map(|&i| &entries[i]) else {
+                    out.push(line(LineKind::Dim, "  running…"));
+                    continue;
+                };
+                let failed = r.get("is_error").and_then(Value::as_bool).unwrap_or(false);
+                let took = took(&str_of("timestamp"), &str_in(r, "timestamp"));
+                if !failed {
+                    out.push(line(LineKind::Dim, took.map_or_else(|| "  done".to_string(), |t| format!("  Took {t}"))));
                     continue;
                 }
-                let all: Vec<&str> = content.lines().collect();
-                for l in all.iter().take(PANEL_RESULT_LINES) {
-                    out.push(line(LineKind::Dim, format!("  {}", sanitize(&cap_chars(l.trim_end(), ENTRY_CHARS)))));
+                out.push(line(LineKind::Error, took.map_or_else(|| "  ✗ failed".to_string(), |t| format!("  ✗ Took {t}"))));
+                let content = str_in(r, "content");
+                let tail: Vec<&str> = content.lines().filter(|l| !l.trim().is_empty()).collect();
+                for l in &tail[tail.len().saturating_sub(PANEL_ERROR_LINES)..] {
+                    out.push(line(LineKind::Error, format!("    {}", sanitize(&cap_chars(l.trim_end(), ENTRY_CHARS)))));
                 }
-                if all.len() > PANEL_RESULT_LINES {
-                    out.push(line(LineKind::Dim, format!("  … {} more lines", all.len() - PANEL_RESULT_LINES)));
+            }
+            "tool_result" if !call_ids.contains(&str_of("tool_call_id")) => {
+                // Its call fell out of the window: one line of summary.
+                let content = str_of("content");
+                if v.get("is_error").and_then(Value::as_bool).unwrap_or(false) {
+                    out.push(line(LineKind::Error, format!("✗ {}", sanitize(&first_line(&content, ENTRY_CHARS)))));
+                } else {
+                    out.push(line(LineKind::Dim, format!("  ↳ {}", sanitize(&first_line(&content, ENTRY_CHARS)))));
                 }
             }
             _ => {}
@@ -540,34 +624,108 @@ pub fn panel_lines(lines: &[String], window_cut: bool) -> Vec<CardLine> {
 #[cfg(test)]
 mod tests {
 
+    fn texts(lines: &[String]) -> Vec<(LineKind, String)> {
+        panel_lines(lines, false).into_iter().map(|l| (l.kind, l.text)).collect()
+    }
+
+    fn msg_line(role: &str, content: &str) -> String {
+        serde_json::json!({"type":"message","id":"m","timestamp":"t","role":role,"content":content}).to_string()
+    }
+
+    fn call_line(id: &str, ts: &str) -> String {
+        serde_json::json!({"type":"tool_call","id":id,"timestamp":ts,"tool_name":"bash","arguments":{"command":"cargo test"}}).to_string()
+    }
+
+    fn result_line(id: &str, ts: &str, content: &str, is_error: bool) -> String {
+        serde_json::json!({"type":"tool_result","tool_call_id":id,"timestamp":ts,"content":content,"is_error":is_error}).to_string()
+    }
+
     #[test]
     fn live_panel_shows_full_replies_tool_calls_and_result_heads() {
-        let msg = |role: &str, content: &str| {
-            serde_json::json!({"type":"message","id":"m","timestamp":"t","role":role,"content":content}).to_string()
-        };
         let lines: Vec<String> = vec![
             r#"{"type":"session","id":"x"}"#.to_string(),
-            msg("user", "---\nid: a1\n---\nrun the tests"),
-            r#"{"type":"tool_call","id":"c1","timestamp":"t","tool_name":"bash","arguments":{"command":"cargo test"}}"#.to_string(),
-            serde_json::json!({"type":"tool_result","tool_call_id":"c1","timestamp":"t","content":"line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7","is_error":false}).to_string(),
-            serde_json::json!({"type":"tool_result","tool_call_id":"c2","timestamp":"t","content":"boom","is_error":true}).to_string(),
-            msg("assistant", "First paragraph.\nSecond \u{1b}[31mline."),
+            msg_line("user", "---\nid: a1\n---\nrun the tests"),
+            call_line("c1", "t"),
+            result_line("c1", "t", "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7", false),
+            result_line("c2", "t", "boom", true),
+            msg_line("assistant", "First paragraph.\nSecond \u{1b}[31mline."),
             "not json".to_string(),
         ];
-        let got: Vec<(LineKind, String)> =
-            panel_lines(&lines, false).into_iter().map(|l| (l.kind, l.text)).collect();
+        let got = texts(&lines);
         let text: Vec<&str> = got.iter().map(|(_, t)| t.as_str()).collect();
-        assert!(text.contains(&"you: (the task brief)"), "{text:?}");
+        assert!(text.contains(&"▸ prompt · brief · 1 lines"), "{text:?}");
+        assert!(!text.iter().any(|t| t.contains("id: a1")), "front matter stays off screen: {text:?}");
+        assert!(text.contains(&"  run the tests"), "{text:?}");
         assert!(text.contains(&"⚙ bash(cargo test)"), "{text:?}");
-        assert!(text.contains(&"  line 1") && text.contains(&"  line 5"), "{text:?}");
-        assert!(!text.contains(&"  line 6"), "result heads are bounded: {text:?}");
-        assert!(text.contains(&"  … 2 more lines"), "{text:?}");
+        // Unparseable stamps: the card says done, and the output is not shown.
+        assert!(text.contains(&"  done"), "{text:?}");
+        assert!(!text.iter().any(|t| t.contains("line 1")), "success output is not shown: {text:?}");
+        // A result whose call fell out of the window still says it failed.
         assert!(got.iter().any(|(k, t)| *k == LineKind::Error && t == "✗ boom"), "{got:?}");
-        // A full reply, every line, with control characters removed.
-        assert!(text.contains(&"First paragraph.") && text.contains(&"Second [31mline."), "{text:?}");
+        // A full reply, every line, under its heading, control characters removed.
+        let at = text.iter().position(|t| *t == "◂ response").expect("response heading");
+        assert_eq!(&text[at + 1..at + 3], &["First paragraph.", "Second [31mline."]);
         assert!(!text.iter().any(|t| t.contains('\u{1b}')));
         // A cut window says so.
         assert_eq!(panel_lines(&lines, true)[0].text, "… earlier activity not shown");
+    }
+
+    /// The brief shows its head and points at the brief tab; other prompts
+    /// (steers, harness notes) are shown whole up to 40 lines.
+    #[test]
+    fn dialog_shows_prompt_blocks() {
+        let brief = format!("---\nid: a1\n---\n{}", (0..20).map(|i| format!("b{i}")).collect::<Vec<_>>().join("\n"));
+        let steer = (0..45).map(|i| format!("s{i}")).collect::<Vec<_>>().join("\n");
+        let got = texts(&[msg_line("user", &brief), msg_line("user", "please \u{7}stop\nand report"), msg_line("user", &steer)]);
+        let text: Vec<&str> = got.iter().map(|(_, t)| t.as_str()).collect();
+        assert_eq!(got[0], (LineKind::Section, "▸ prompt · brief · 20 lines".into()));
+        assert_eq!(text[1], "  b0");
+        assert_eq!(text[12], "  b11");
+        assert_eq!(got[13], (LineKind::Dim, "  … 8 more lines (full text: brief tab)".into()));
+        assert_eq!(got[14], (LineKind::Section, "▸ prompt · 2 lines".into()));
+        assert_eq!(&text[15..17], &["  please stop", "  and report"]);
+        assert_eq!(text[17], "▸ prompt · 45 lines");
+        assert_eq!(text[18], "  s0");
+        assert_eq!(text[57], "  s39");
+        assert_eq!(text[58], "  … 5 more lines");
+        assert_eq!(text.len(), 59);
+        assert!(got[1..13].iter().all(|(k, _)| *k == LineKind::Dim));
+        // An empty reply adds no heading.
+        assert!(texts(&[msg_line("assistant", "  ")]).is_empty());
+    }
+
+    /// Each call is a two-line card: the call, then how long it took,
+    /// `running…`, or the failure with the tail of its output.
+    #[test]
+    fn dialog_tool_cards_show_duration_running_and_failure_tail() {
+        let got = texts(&[
+            call_line("ok", "2026-12-11T10:00:00Z"),
+            result_line("ok", "2026-12-11T10:00:01.234Z", "lots\nof\noutput", false),
+            call_line("fast", "2026-12-11T10:00:00.000Z"),
+            result_line("fast", "2026-12-11T10:00:00.032Z", "x", false),
+            call_line("bad", "2026-12-11T10:00:00Z"),
+            result_line("bad", "2026-12-11T10:00:02Z", "e1\ne2\n\x1b[1me3\ne4\n", true),
+            call_line("live", "2026-12-11T10:00:03Z"),
+        ]);
+        let want: Vec<(LineKind, String)> = [
+            (LineKind::Header, "⚙ bash(cargo test)"),
+            (LineKind::Dim, "  Took 1.2s"),
+            (LineKind::Header, "⚙ bash(cargo test)"),
+            (LineKind::Dim, "  Took 32ms"),
+            (LineKind::Header, "⚙ bash(cargo test)"),
+            (LineKind::Error, "  ✗ Took 2.0s"),
+            (LineKind::Error, "    e2"),
+            (LineKind::Error, "    [1me3"),
+            (LineKind::Error, "    e4"),
+            (LineKind::Header, "⚙ bash(cargo test)"),
+            (LineKind::Dim, "  running…"),
+        ]
+        .into_iter()
+        .map(|(k, t)| (k, t.to_string()))
+        .collect();
+        assert_eq!(got, want);
+        assert_eq!(took("2026-12-11T10:00:00Z", "2026-12-11T10:02:05Z").as_deref(), Some("2m05s"));
+        assert_eq!(took("t", "2026-12-11T10:02:05Z"), None);
     }
 
     use super::*;
