@@ -48,6 +48,8 @@ pub enum Metric {
     EventLoopStalled,
     EventLoopRecovered,
     CancelRequested,
+    TerminalResize,
+    TerminalRebuild,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -109,6 +111,14 @@ pub struct Numbers {
     pub rss_kib: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub peak_rss_kib: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_terminal_width: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_terminal_height: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terminal_width: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terminal_height: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -119,6 +129,7 @@ pub enum UiPhase {
     AgentEvent,
     Render,
     Other,
+    TerminalResize,
 }
 
 static UI_PHASE: AtomicU64 = AtomicU64::new(4);
@@ -134,12 +145,37 @@ pub fn ui_phase(phase: UiPhase) {
         UI_PHASE.store(phase as u64, Relaxed);
     }
 }
+pub fn ui_resize(from_width: u16, from_height: u16, to_width: u16, to_height: u16) {
+    if let Some(shared) = ACTIVE.get() {
+        shared
+            .resize_from_width
+            .store(u64::from(from_width), Relaxed);
+        shared
+            .resize_from_height
+            .store(u64::from(from_height), Relaxed);
+        shared.resize_to_width.store(u64::from(to_width), Relaxed);
+        shared.resize_to_height.store(u64::from(to_height), Relaxed);
+        UI_PHASE.store(UiPhase::TerminalResize as u64, Relaxed);
+    }
+}
+
+fn resize_numbers(shared: &Shared) -> Numbers {
+    Numbers {
+        previous_terminal_width: Some(shared.resize_from_width.load(Relaxed)),
+        previous_terminal_height: Some(shared.resize_from_height.load(Relaxed)),
+        terminal_width: Some(shared.resize_to_width.load(Relaxed)),
+        terminal_height: Some(shared.resize_to_height.load(Relaxed)),
+        ..Default::default()
+    }
+}
+
 fn current_ui_phase() -> UiPhase {
     match UI_PHASE.load(Relaxed) {
         0 => UiPhase::Tick,
         1 => UiPhase::Keyboard,
         2 => UiPhase::AgentEvent,
         3 => UiPhase::Render,
+        5 => UiPhase::TerminalResize,
         _ => UiPhase::Other,
     }
 }
@@ -179,6 +215,10 @@ struct Shared {
     stop: AtomicBool,
     tui: AtomicBool,
     heartbeat_ms: AtomicU64,
+    resize_from_width: AtomicU64,
+    resize_from_height: AtomicU64,
+    resize_to_width: AtomicU64,
+    resize_to_height: AtomicU64,
 }
 
 impl Shared {
@@ -307,6 +347,10 @@ fn start(directory: &Path, file_cap: u64, queue_cap: usize) -> io::Result<(Guard
         stop: AtomicBool::new(false),
         tui: AtomicBool::new(false),
         heartbeat_ms: AtomicU64::new(0),
+        resize_from_width: AtomicU64::new(0),
+        resize_from_height: AtomicU64::new(0),
+        resize_to_width: AtomicU64::new(0),
+        resize_to_height: AtomicU64::new(0),
     });
     let thread_shared = shared.clone();
     let thread_run = run.clone();
@@ -704,41 +748,43 @@ pub fn heartbeat() {
 
 #[derive(Default)]
 struct Monitor {
-    stalled_since_ms: Option<u64>,
+    stalled: Option<(u64, UiPhase, Numbers)>,
 }
 impl Monitor {
     fn poll(&mut self, shared: &Shared, writer: &mut RotatingWriter) {
         let now = shared.now_ms();
         let lag = now.saturating_sub(shared.heartbeat_ms.load(Relaxed));
         let stalled = shared.tui.load(Relaxed) && lag > 2000;
-        if stalled && self.stalled_since_ms.is_none() {
-            self.stalled_since_ms = Some(now.saturating_sub(lag));
-            write_record(
-                writer,
-                shared,
-                &shared.record(
-                    Metric::EventLoopStalled,
+        if stalled && self.stalled.is_none() {
+            let phase = current_ui_phase();
+            let numbers = if matches!(phase, UiPhase::TerminalResize) {
+                resize_numbers(shared)
+            } else {
+                Numbers::default()
+            };
+            self.stalled = Some((now.saturating_sub(lag), phase, numbers.clone()));
+            let mut record = shared.record(
+                Metric::EventLoopStalled,
+                Label::None,
+                Outcome::Ok,
+                0,
+                Some(lag as f64),
+                numbers,
+            );
+            record.ui_phase = Some(phase);
+            write_record(writer, shared, &record);
+        } else if !stalled {
+            if let Some((since, phase, numbers)) = self.stalled.take() {
+                let mut record = shared.record(
+                    Metric::EventLoopRecovered,
                     Label::None,
                     Outcome::Ok,
                     0,
-                    Some(lag as f64),
-                    Numbers::default(),
-                ),
-            );
-        } else if !stalled {
-            if let Some(since) = self.stalled_since_ms.take() {
-                write_record(
-                    writer,
-                    shared,
-                    &shared.record(
-                        Metric::EventLoopRecovered,
-                        Label::None,
-                        Outcome::Ok,
-                        0,
-                        Some(now.saturating_sub(since) as f64),
-                        Numbers::default(),
-                    ),
+                    Some(now.saturating_sub(since) as f64),
+                    numbers,
                 );
+                record.ui_phase = Some(phase);
+                write_record(writer, shared, &record);
             }
         }
     }
@@ -795,6 +841,10 @@ mod tests {
             stop: AtomicBool::new(false),
             tui: AtomicBool::new(false),
             heartbeat_ms: AtomicU64::new(0),
+            resize_from_width: AtomicU64::new(0),
+            resize_from_height: AtomicU64::new(0),
+            resize_to_width: AtomicU64::new(0),
+            resize_to_height: AtomicU64::new(0),
         };
         for _ in 0..50 {
             writer
@@ -835,6 +885,10 @@ mod tests {
             stop: AtomicBool::new(false),
             tui: AtomicBool::new(false),
             heartbeat_ms: AtomicU64::new(0),
+            resize_from_width: AtomicU64::new(0),
+            resize_from_height: AtomicU64::new(0),
+            resize_to_width: AtomicU64::new(0),
+            resize_to_height: AtomicU64::new(0),
         };
         writer
             .write(&shared.record(
@@ -977,12 +1031,22 @@ mod tests {
     fn independent_monitor_detects_and_recovers_without_a_tokio_tick() {
         let home = tempfile::tempdir().unwrap();
         let (guard, run) = start(&home.path().join("private"), 20_000, 32).unwrap();
+        guard.shared.resize_from_width.store(80, Relaxed);
+        guard.shared.resize_from_height.store(24, Relaxed);
+        guard.shared.resize_to_width.store(120, Relaxed);
+        guard.shared.resize_to_height.store(40, Relaxed);
+        UI_PHASE.store(UiPhase::TerminalResize as u64, Relaxed);
         guard.shared.tui.store(true, Relaxed);
         let deadline = Instant::now() + Duration::from_secs(4);
-        while !lines(&run)
-            .iter()
-            .any(|r| r.operation == Metric::EventLoopStalled)
-        {
+        while !lines(&run).iter().any(|r| {
+            r.operation == Metric::EventLoopStalled
+                && r.ui_phase
+                    .is_some_and(|phase| matches!(phase, UiPhase::TerminalResize))
+                && r.numbers.previous_terminal_width == Some(80)
+                && r.numbers.previous_terminal_height == Some(24)
+                && r.numbers.terminal_width == Some(120)
+                && r.numbers.terminal_height == Some(40)
+        }) {
             assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(30));
         }
@@ -1007,6 +1071,9 @@ mod tests {
             recovered.duration_ms.unwrap() >= 2000.0,
             "recovery must retain the full stall duration"
         );
+        assert!(matches!(recovered.ui_phase, Some(UiPhase::TerminalResize)));
+        assert_eq!(recovered.numbers.terminal_width, Some(120));
+        assert_eq!(recovered.numbers.terminal_height, Some(40));
     }
 
     #[test]

@@ -9035,7 +9035,9 @@ async fn next_terminal_event() -> io::Result<Event> {
 }
 
 /// Native reflow moves the dock, so its previous screen coordinates are no
-/// longer safe. Query the cursor parked at its top before any clear or draw.
+/// longer safe. Rebuild at the bottom without querying the cursor: on Unix
+/// crossterm's CPR loop can retry indefinitely when terminal reads fail,
+/// freezing this single-threaded event loop in the keyboard branch.
 fn sync_inline_size(term: &mut Term) -> Result<Size> {
     let screen = term.size()?;
     if crate::mode::agent_panel::is_held()
@@ -9044,52 +9046,49 @@ fn sync_inline_size(term: &mut Term) -> Result<Size> {
     {
         return Ok(screen);
     }
-    let dock = term.get_frame().area();
-    let origin = term.backend_mut().history_origin;
-    let height = term.backend_mut().inline_height;
-    let old_width = dock.width as usize;
-    let width_changed = old_width != screen.width as usize;
-    let tmux_reflow = width_changed && std::env::var_os("TMUX").is_some();
-    // Reflow also moves the start of the managed suffix. Recompute it from
-    // whole records that fit before the resize; retaining its old screen row
-    // would prevent visible tables from being laid out again.
-    let mut managed_rows = 0usize;
-    let mut old_rows = 0usize;
-    for rec in crate::mode::agent_panel::recent(2000).iter().rev() {
-        let lines = rec.lines(rec.layout_width);
-        let before: usize = lines.iter().map(|line| native_row_count(line, old_width, false)).sum();
-        if old_rows + before > usize::from(dock.y.saturating_sub(origin)) { break; }
-        old_rows += before;
-        managed_rows += lines.iter().map(|line| native_row_count(line, screen.width as usize, tmux_reflow)).sum::<usize>();
-    }
-    let position = crossterm::cursor::position();
-    let recovered = position.is_err();
-    let y = match position {
-        Ok((_, y)) => y.min(screen.height - 1),
-        Err(_) => {
-            // An unresponsive terminal must not make us clear at a stale
-            // location. Move everything into scrollback before a fresh dock.
-            io::stdout().write_all("\r\n".repeat(usize::from(screen.height)).as_bytes())?;
-            io::stdout().flush()?;
-            screen.height - 1
-        }
+    let previous = term.backend_mut().inline_size.unwrap_or(screen);
+    crate::diagnostics::ui_resize(
+        previous.width,
+        previous.height,
+        screen.width,
+        screen.height,
+    );
+    let resize_numbers = crate::diagnostics::Numbers {
+        previous_terminal_width: Some(u64::from(previous.width)),
+        previous_terminal_height: Some(u64::from(previous.height)),
+        terminal_width: Some(u64::from(screen.width)),
+        terminal_height: Some(u64::from(screen.height)),
+        ..Default::default()
     };
+    crate::diagnostics::emit(
+        crate::diagnostics::Metric::TerminalResize,
+        crate::diagnostics::Label::None,
+        resize_numbers.clone(),
+    );
+    let mut rebuild = crate::diagnostics::Span::new(
+        crate::diagnostics::Metric::TerminalRebuild,
+        crate::diagnostics::Label::None,
+    );
+    *rebuild.numbers() = resize_numbers;
+    let height = term.backend_mut().inline_height;
+    // Move the old managed region out of the way and start a fresh dock at
+    // the bottom. This preserves terminal input progress when CPR is missing
+    // (for example over a detached or unusual terminal multiplexer).
+    io::stdout().write_all("\r\n".repeat(usize::from(screen.height)).as_bytes())?;
+    io::stdout().flush()?;
+    let y = screen.height - 1;
     term.set_cursor_position((0, y))?;
     *term = Terminal::with_options(
         DockBackend::at((0, y).into()),
         TerminalOptions { viewport: Viewport::Inline(height.min(screen.height)) },
     )?;
     let top = term.get_frame().area().y;
-    // When a shorter screen clips the parked cursor, CPR identifies the
-    // clamped cursor, not the old transcript boundary. Likewise an empty
-    // managed region must stay empty across native reflow. Do not replay
-    // records that may already have moved into terminal scrollback.
-    let boundary_known = !recovered && dock.y < screen.height && origin < dock.y;
     let backend = term.backend_mut();
     backend.inline_size = Some(screen);
     backend.inline_height = height;
-    backend.history_origin = if boundary_known { top.saturating_sub(managed_rows.min(u16::MAX as usize) as u16) } else { top };
-    backend.reflow_pending = boundary_known && width_changed;
+    backend.history_origin = top;
+    backend.reflow_pending = false;
+    rebuild.finish(true);
     Ok(screen)
 }
 
