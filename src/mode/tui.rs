@@ -1486,9 +1486,20 @@ struct App {
     /// line". Flushed to scrollback via insert_before on newline / turn
     /// end.
     stream_buf: String,
-    /// Same, for `ThinkingDelta` events (Anthropic reasoning traces).
-    /// Rendered dim italic to distinguish from the model's actual reply.
+    /// The model's thinking stream (`ThinkingDelta` text: Anthropic
+    /// reasoning traces / `<think>` blocks). Kept only so the status
+    /// strip can scroll it as a single-line ticker — thinking never
+    /// enters scrollback.
     thinking_buf: String,
+    /// While true the status strip shows `✻ thinking · NNs` plus the
+    /// scrolling ticker for `thinking_buf`. Set by the first
+    /// `ThinkingDelta` of a run; cleared by the first real content
+    /// event (text/tool/error/skill), by Esc, and at turn end — the
+    /// ticker vanishes the moment thinking is over.
+    thinking_active: bool,
+    /// When the current thinking run started: the `· NNs` clock on
+    /// the ticker line. `None` unless `thinking_active`.
+    thinking_started_at: Option<std::time::Instant>,
     /// Markdown parser state (mostly: are we inside a ``` fenced block?).
     /// Kept across TextDelta lines within a single turn.
     md_state: crate::render::markdown::MdState,
@@ -1515,8 +1526,10 @@ struct App {
     /// working state, see img/PI_work_status.jpg). Cleared when
     /// ToolResult arrives.
     tool_started_at: Option<std::time::Instant>,
-    /// When the assistant is streaming (or awaiting first token), show
-    /// a `⣷ thinking (X.Xs)` strip in the dock. `None` = idle.
+    /// When the assistant is streaming (or awaiting first token),
+    /// show the thinking strip in the dock — `✻ thinking · NNs` with
+    /// a scrolling ticker while thinking, `⣷ thinking (X.Xs)` while
+    /// waiting on the model. `None` = idle.
     turn_started_at: Option<std::time::Instant>,
     /// Optional short status shown to the right of the input box
     /// (e.g. "cancelling…", "compacting…").
@@ -1686,6 +1699,8 @@ impl App {
             turn_count: 0,
             stream_buf: String::new(),
             thinking_buf: String::new(),
+            thinking_active: false,
+            thinking_started_at: None,
             pending_tool_calls: Vec::new(),
             tool_started_at: None,
             turn_started_at: None,
@@ -4084,6 +4099,9 @@ fn cancel_turn(
     cancel: Option<&CancellationToken>,
     reg: Option<&crate::agent_registry::AgentRegistry>,
 ) {
+    // Esc / Ctrl+C: the thinking ticker dies at once, not when the
+    // turn's event channel finally closes.
+    end_thinking(app);
     let Some(ct) = cancel else { return };
     crate::diagnostics::emit(
         crate::diagnostics::Metric::CancelRequested,
@@ -4892,9 +4910,11 @@ async fn run_app(
                         diagnostics_sample = now;
                     }
                 }
-                // Avoid splitting an in-progress assistant/thinking line.
-                // During dispatch, ToolCall has already flushed both buffers.
-                if app.stream_buf.is_empty() && app.thinking_buf.is_empty() {
+                // Avoid splitting an in-progress assistant line.
+                // Thinking needs no guard of its own: it never draws a
+                // scrollback line (status-strip ticker only). During
+                // dispatch, ToolCall has already flushed the stream buffer.
+                if app.stream_buf.is_empty() {
                     drain_worker_routes(term, &mut route_notices)?;
                 }
                 if discovery_refresh.as_ref().is_some_and(|task| task.is_finished()) {
@@ -5217,7 +5237,6 @@ async fn run_app(
                         // their routing notice ahead of the completed tool card.
                         if matches!(ev, AgentEvent::ToolResult { .. }) {
                             flush_stream_buf(term, app)?;
-                            flush_thinking_buf(term, app)?;
                             drain_worker_routes(term, &mut route_notices)?;
                         }
                         on_agent_event(term, app, ev)?;
@@ -5228,7 +5247,7 @@ async fn run_app(
                         // (tool that didn't get to emit its result marker,
                         // e.g. turn was cancelled).
                         flush_stream_buf(term, app)?;
-                        flush_thinking_buf(term, app)?;
+                        end_thinking(app);
                         drain_worker_routes(term, &mut route_notices)?;
                         // Every call still in flight is orphaned, not
                         // just the newest one — a cancelled parallel
@@ -11166,9 +11185,10 @@ fn on_agent_event(term: &mut Term, app: &mut App, ev: AgentEvent) -> Result<()> 
             render_prompt_echo(term, app, &text)?;
         }
         AgentEvent::TextDelta { text, .. } => {
-            // Real assistant text → flush any pending thinking, then
-            // accumulate + emit full lines through the markdown parser.
-            flush_thinking_buf(term, app)?;
+            // Real assistant text → thinking is over (its ticker dies
+            // here), then accumulate + emit full lines through the
+            // markdown parser.
+            end_thinking(app);
             app.stream_buf.push_str(&text);
             while let Some(nl) = app.stream_buf.find('\n') {
                 let line: String = app.stream_buf.drain(..=nl).collect();
@@ -11178,29 +11198,16 @@ fn on_agent_event(term: &mut Term, app: &mut App, ev: AgentEvent) -> Result<()> 
             }
         }
         AgentEvent::ThinkingDelta { text, .. } => {
-            app.thinking_buf.push_str(&text);
-            while let Some(nl) = app.thinking_buf.find('\n') {
-                let line: String = app.thinking_buf.drain(..=nl).collect();
-                let trimmed = line.trim_end_matches('\n');
-                if !trimmed.is_empty() {
-                    insert_line(
-                        term,
-                        Line::from(vec![Span::styled(
-                            trimmed.to_string(),
-                            Style::default()
-                                .fg(Color::DarkGray)
-                                .add_modifier(Modifier::ITALIC),
-                        )]),
-                    )?;
-                }
-            }
+            // Thinking is status, not transcript: the delta only feeds
+            // the status strip's scrolling ticker — never scrollback.
+            note_thinking_delta(app, &text);
         }
         AgentEvent::ToolCall { call, .. } => {
             if call.name != crate::loops::TOOL_NAME {
                 app.turn_tool_calls += 1;
             }
             flush_stream_buf(term, app)?;
-            flush_thinking_buf(term, app)?;
+            end_thinking(app);
             let (leading, body) = tool_call_bar_text(&call.name, &call.arguments);
             let bg_default = crate::agent_registry::global().is_some_and(|r| r.background_default());
             let wait = bar_wait(&call.name, &call.arguments, bg_default);
@@ -11238,7 +11245,7 @@ fn on_agent_event(term: &mut Term, app: &mut App, ev: AgentEvent) -> Result<()> 
             elapsed_ms,
         } => {
             flush_stream_buf(term, app)?;
-            flush_thinking_buf(term, app)?;
+            end_thinking(app);
             let preview = if matches!(tool_name.as_str(), "agent" | "send_message") && content.contains("# Report\n") {
                 Some(collapsed_report_preview(term, app, &content))
             } else {
@@ -11268,7 +11275,7 @@ fn on_agent_event(term: &mut Term, app: &mut App, ev: AgentEvent) -> Result<()> 
         }
         AgentEvent::Error { error } => {
             flush_stream_buf(term, app)?;
-            flush_thinking_buf(term, app)?;
+            end_thinking(app);
             insert_line(
                 term,
                 Line::from(vec![Span::styled(
@@ -11281,7 +11288,7 @@ fn on_agent_event(term: &mut Term, app: &mut App, ev: AgentEvent) -> Result<()> 
             // The live panel above the input shows the pass; just make
             // sure streamed text so far is in the scrollback first.
             flush_stream_buf(term, app)?;
-            flush_thinking_buf(term, app)?;
+            end_thinking(app);
         }
         AgentEvent::CompactionEnd {
             replaced_count,
@@ -11343,7 +11350,7 @@ fn on_agent_event(term: &mut Term, app: &mut App, ev: AgentEvent) -> Result<()> 
             user_message,
         } => {
             flush_stream_buf(term, app)?;
-            flush_thinking_buf(term, app)?;
+            end_thinking(app);
             render_skill_card(term, &name)?;
             // Stash for Ctrl-O expansion, using a second slot alongside
             // last_tool_output so tool + skill expand paths don't
@@ -11358,7 +11365,10 @@ fn on_agent_event(term: &mut Term, app: &mut App, ev: AgentEvent) -> Result<()> 
                 expanded: false,
             });
         }
-        AgentEvent::Done { .. } | AgentEvent::Start { .. } => {}
+        // A turn's thinking run ends with the turn. `Start` begins a
+        // fresh one with no ticker yet, so clearing there is a no-op
+        // that keeps stale state impossible across messages.
+        AgentEvent::Done { .. } | AgentEvent::Start { .. } => end_thinking(app),
     }
     Ok(())
 }
@@ -11380,21 +11390,67 @@ fn flush_stream_buf(term: &mut Term, app: &mut App) -> Result<()> {
     Ok(())
 }
 
-/// Flush any pending thinking-buffer content as italic dim lines.
-fn flush_thinking_buf(term: &mut Term, app: &mut App) -> Result<()> {
-    if !app.thinking_buf.is_empty() {
-        let text = std::mem::take(&mut app.thinking_buf);
-        insert_line(
-            term,
-            Line::from(vec![Span::styled(
-                text,
-                Style::default()
-                    .fg(Color::DarkGray)
-                    .add_modifier(Modifier::ITALIC),
-            )]),
-        )?;
+/// How much of the thinking stream the status-strip ticker keeps: the
+/// most recent ~400 columns.
+const THINKING_TICKER_WINDOW: usize = 400;
+/// Columns the ticker advances per strip frame (120ms — the braille
+/// spinner's cadence), so it scrolls rather than sits still.
+const THINKING_TICKER_STEP: usize = 3;
+/// Strip widths below this show only `✻ thinking · NNs` — no ticker.
+const THINKING_TICKER_MIN_WIDTH: u16 = 40;
+
+/// A thinking delta arrived: start (or continue) the ticker run and
+/// append the text. Thinking NEVER reaches scrollback — newlines
+/// become spaces so the whole stream stays one scrollable row, and
+/// the window keeps only the most recent [`THINKING_TICKER_WINDOW`]
+/// columns so a long run can't grow without bound.
+fn note_thinking_delta(app: &mut App, text: &str) {
+    if !app.thinking_active {
+        app.thinking_active = true;
+        app.thinking_started_at = Some(std::time::Instant::now());
     }
-    Ok(())
+    for c in text.chars() {
+        app.thinking_buf
+            .push(if matches!(c, '\n' | '\r') { ' ' } else { c });
+    }
+    let len = app.thinking_buf.chars().count();
+    if len > THINKING_TICKER_WINDOW {
+        app.thinking_buf = app
+            .thinking_buf
+            .chars()
+            .skip(len - THINKING_TICKER_WINDOW)
+            .collect();
+    }
+}
+
+/// Thinking is over — first real content event, Esc, or turn end.
+/// Drop the ticker state; nothing was ever written to scrollback, so
+/// there is nothing to erase there (zero residue by construction).
+fn end_thinking(app: &mut App) {
+    app.thinking_active = false;
+    app.thinking_buf.clear();
+    app.thinking_started_at = None;
+}
+
+/// How far the ticker has scrolled: [`THINKING_TICKER_STEP`] columns
+/// per 120ms since the run started.
+fn thinking_ticker_offset(started: std::time::Instant) -> usize {
+    (started.elapsed().as_millis() / 120) as usize * THINKING_TICKER_STEP
+}
+
+/// The visible ticker slice: `window` scrolled by `offset` columns,
+/// doubled so the wrap point reads seamlessly mid-scroll.
+fn thinking_ticker_text(window: &str, offset: usize) -> String {
+    if window.is_empty() {
+        return String::new();
+    }
+    let len = window.chars().count();
+    window
+        .repeat(2)
+        .chars()
+        .skip(offset % len)
+        .take(len)
+        .collect()
 }
 
 /// Build the two parts of the tool-call bar:
@@ -11442,36 +11498,99 @@ fn truncate_bar_body(s: &str) -> String {
     }
 }
 
-/// Number of output lines to show inside a tool card. PI's screenshots
-/// show ~4-6 lines of preview.
-const TOOL_PREVIEW_LINES: usize = 6;
-
-/// Render the full tool card:
-///
-///   (blank)
-///   [green]  $ ls /tmp                              ← command
-///   [green]  file1.txt                              ← output preview
-///   [green]  file2.txt
-///   [green]  ... (K earlier lines, ctrl+o expand)   ← truncation marker
-///   [green]  (blank green row)
-///   [green]  Took 32ms                              ← duration
-///   (blank)
-///
-/// All rows share the same bg (green on success, red on error). The
-/// pending bar text was stashed by the earlier ToolCall event; if
-/// missing (shouldn't happen), we still render output + timing.
 /// Replace `\t` with four spaces so styled backgrounds fill the whole
-/// visible line inside tool / skill / user cards. Bare `\t` bytes
-/// reach the terminal and are expanded by the terminal itself using
-/// its DEFAULT (unstyled) background — the styled span covers only
-/// the one tab character, leaving 3-7 columns of black gap per tab.
-/// Most visible on TypeScript / Go / Makefile output where tabs
-/// are the indent standard. See SCR-20260810-bfry.png for the
-/// bug we're fixing.
+/// visible line inside skill / user cards (and cut error tails in
+/// tool cards). Bare `\t` bytes reach the terminal and are expanded by
+/// the terminal itself using its DEFAULT (unstyled) background — the
+/// styled span covers only the one tab character, leaving 3-7 columns
+/// of black gap per tab. Most visible on TypeScript / Go / Makefile
+/// output where tabs are the indent standard. See SCR-20260810-bfry.png
+/// for the bug we're fixing.
 fn expand_tabs(s: &str) -> String {
     s.replace('\t', "    ")
 }
 
+/// Lines of a failed tool's output echoed under the `Took` row. The
+/// tail of the error is what says why it failed; the full output is
+/// still one Ctrl+O away (`last_tool_output`).
+const TOOL_ERROR_TAIL_LINES: usize = 3;
+
+/// The rows of the minimal tool card: a blank separator, the `⚙ …`
+/// head, the `Took …` row, up to [`TOOL_ERROR_TAIL_LINES`] error tail
+/// lines on failure, and a closing blank:
+///
+///   (blank)
+///   ⚙ $ ls /tmp       ← ⚙ + stashed leading/body, bold
+///   Took 32ms         ← duration, plain
+///   (blank)
+///
+/// No background anywhere: the two outcome colours are Indexed(108)
+/// green (success) and Indexed(131) dusty rose (failure), the head
+/// bold, the rest plain. The output preview, the `ctrl+o to expand`
+/// truncation hint and the tinted divider rows are gone — the output
+/// itself stays reachable with Ctrl+O. Every text row is
+/// tab-expanded and cut to `width` so a long error line can't wrap
+/// the card open.
+fn tool_card_rows(
+    pending: &PendingBar,
+    content: &str,
+    is_error: bool,
+    elapsed_ms: u64,
+    width: usize,
+) -> Vec<Line<'static>> {
+    // 256-colour Indexed(...) so it renders identically on truecolor
+    // and 256-only terminals:
+    //   108 = #87af87  soft green   (success, same as the strip)
+    //   131 = #af5f5f  dusty rose   (failure)
+    let fg = if is_error {
+        Color::Indexed(131)
+    } else {
+        Color::Indexed(108)
+    };
+    let head_style = Style::default().fg(fg).add_modifier(Modifier::BOLD);
+    let plain_style = Style::default().fg(fg);
+
+    let took_str = if elapsed_ms < 50 {
+        format!("Took {}ms", elapsed_ms)
+    } else {
+        format!("Took {:.1}s", elapsed_ms as f64 / 1000.0)
+    };
+
+    let head = fit_width(&format!("⚙{}{}", pending.leading, pending.body), width);
+    let mut rows = vec![
+        Line::from(""),
+        Line::from(vec![Span::styled(head, head_style)]),
+        Line::from(vec![Span::styled(took_str, plain_style)]),
+    ];
+    if is_error {
+        // The last few lines of the failure, oldest of them first.
+        let tail: Vec<&str> = content
+            .lines()
+            .rev()
+            .take(TOOL_ERROR_TAIL_LINES)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        for line in tail {
+            rows.push(Line::from(vec![Span::styled(
+                fit_width(&expand_tabs(line), width),
+                plain_style,
+            )]));
+        }
+    }
+    rows.push(Line::from(""));
+    rows
+}
+
+/// Draw [`tool_card_rows`] into scrollback.
+///
+/// The pending bar text was stashed by the earlier ToolCall event,
+/// matched on call id so a parallel batch can't mislabel a card. If
+/// missing (replayed history, renumbered ids), we fall back to the
+/// tool's name rather than dropping the head row: a card with no
+/// header is unreadable, and the name is the one thing the result
+/// event always carries.
 fn render_tool_card(
     term: &mut Term,
     app: &mut App,
@@ -11481,39 +11600,7 @@ fn render_tool_card(
     is_error: bool,
     elapsed_ms: u64,
 ) -> Result<()> {
-    // Morandi palette (dusty, low-saturation) — reads clearly on both
-    // light and dark terminals without shouting. Use 256-color
-    // Indexed(...) so it renders identically on truecolor and
-    // 256-only terminals.
-    //   65  = #5f875f  muted sage    (success)
-    //   131 = #af5f5f  dusty rose    (error)
-    let (bar_bg, bar_fg) = if is_error {
-        (Color::Indexed(131), Color::Indexed(230))
-    } else {
-        (Color::Indexed(65), Color::Indexed(230))
-    };
-    let bar_style = Style::default()
-        .bg(bar_bg)
-        .fg(bar_fg)
-        .add_modifier(Modifier::BOLD);
-    // Dimmed foreground on the same bg — for output preview + Took.
-    let dim_style = Style::default().bg(bar_bg).fg(Color::Indexed(253));
-    let hint_style = Style::default()
-        .bg(bar_bg)
-        .fg(Color::Indexed(250))
-        .add_modifier(Modifier::ITALIC);
-
-    // Breathing room above.
-    insert_line(term, Line::from(""))?;
-
-    // Row 1: command bar — the stash left by this call's ToolCall
-    // event, matched on call id so a parallel batch can't mislabel a
-    // card. Missing stash falls back to the tool's name rather than
-    // dropping the row: a card with no header is unreadable, and the
-    // name is the one thing the result event always carries.
     let pending = take_pending_bar(app, call_id).unwrap_or_else(|| PendingBar {
-        // Replayed history carries no tool name on the result entry,
-        // so the generic word beats an empty chip.
         leading: match tool_name {
             "" => " tool ".to_string(),
             n => format!(" {} ", n.to_ascii_lowercase()),
@@ -11521,64 +11608,10 @@ fn render_tool_card(
         body: String::new(),
         wait: BarWait::Run,
     });
-    insert_line_bg(
-        term,
-        Line::from(vec![
-            Span::styled(pending.leading, bar_style),
-            Span::styled(pending.body, bar_style),
-        ]),
-        Some(bar_style),
-    )?;
-
-    // Output preview: last N lines. If more, show a truncation marker.
-    let lines: Vec<&str> = content.lines().collect();
-    let total = lines.len();
-    if total > TOOL_PREVIEW_LINES {
-        let hidden = total - TOOL_PREVIEW_LINES;
-        insert_line_bg(
-            term,
-            Line::from(vec![Span::styled(
-                format!("  … ({} earlier lines, ctrl+o to expand)", hidden),
-                hint_style,
-            )]),
-            Some(bar_style),
-        )?;
+    let width = usize::from(term.size()?.width.max(1));
+    for row in tool_card_rows(&pending, content, is_error, elapsed_ms, width) {
+        insert_line(term, row)?;
     }
-    let start = total.saturating_sub(TOOL_PREVIEW_LINES);
-    for line in &lines[start..] {
-        // Prefix with 2 spaces for visual indent inside the card.
-        // Expand tabs so the bg doesn't tear open on tab-indented output.
-        insert_line_bg(
-            term,
-            Line::from(vec![
-                Span::styled("  ", dim_style),
-                Span::styled(expand_tabs(line), dim_style),
-            ]),
-            Some(dim_style),
-        )?;
-    }
-
-    // Empty divider row inside the card.
-    insert_line_bg(
-        term,
-        Line::from(vec![Span::styled("", bar_style)]),
-        Some(bar_style),
-    )?;
-
-    // Took Xs (right-side info, italic dim on the card bg).
-    let took_str = if elapsed_ms < 50 {
-        format!("Took {}ms", elapsed_ms)
-    } else {
-        format!("Took {:.1}s", elapsed_ms as f64 / 1000.0)
-    };
-    insert_line_bg(
-        term,
-        Line::from(vec![Span::styled(format!("  {}", took_str), hint_style)]),
-        Some(bar_style),
-    )?;
-
-    // Breathing room below.
-    insert_line(term, Line::from(""))?;
     Ok(())
 }
 
@@ -11811,7 +11844,7 @@ fn replay_history(term: &mut Term, app: &mut App, entries: &[session::SessionEnt
     // Ensure any live-streaming state is fresh (fenced-block toggle etc).
     app.md_state = crate::render::markdown::MdState::default();
     app.stream_buf.clear();
-    app.thinking_buf.clear();
+    end_thinking(app);
     app.pending_tool_calls.clear();
     app.collapsed_reports.clear();
 
@@ -13385,7 +13418,9 @@ fn draw_pending_area(buf: &mut Buffer, area: Rect, preview_text: &str) {
 /// Draw the 1-row activity strip between palette and input box.
 /// - tool running → blue `$ cmd  Elapsed X.Xs` (matches PI's blue bar
 ///   in img/PI_work_status.jpg)
-/// - streaming with no active tool → `⣷ thinking (X.Xs)` dim
+/// - thinking → `✻ thinking · NNs · <ticker>` — a single-line scroll
+///   of the recent thinking stream, gone the moment thinking ends
+/// - waiting on the model's first token → `⣷ thinking (X.Xs)` dim
 /// - idle → blank row
 ///
 /// The `Queued` area is drawn above this strip by `draw_dock`.
@@ -13471,6 +13506,39 @@ fn draw_status_strip(buf: &mut Buffer, area: Rect, app: &App) {
         return;
     }
     if let Some(started) = app.turn_started_at {
+        // Thinking is live: `✻ thinking · NNs` plus the scrolling
+        // ticker of the recent stream, recomputed every frame — the
+        // strip's 120ms redraw IS the animation (same layer, in
+        // place). The ticker lives only on this row; scrollback keeps
+        // no trace of thinking.
+        if app.thinking_active {
+            let thinking_elapsed = app
+                .thinking_started_at
+                .map(|t| t.elapsed().as_secs())
+                .unwrap_or_else(|| started.elapsed().as_secs());
+            let mut spans = vec![Span::styled(
+                format!("✻ thinking · {thinking_elapsed}s"),
+                Style::default()
+                    .fg(Color::Indexed(108))
+                    .add_modifier(Modifier::ITALIC),
+            )];
+            // Narrow strip (< THINKING_TICKER_MIN_WIDTH): label + clock only.
+            if area.width >= THINKING_TICKER_MIN_WIDTH {
+                if let Some(t0) = app.thinking_started_at {
+                    let window =
+                        thinking_ticker_text(&app.thinking_buf, thinking_ticker_offset(t0));
+                    spans.push(Span::styled(
+                        format!(" · {window}"),
+                        Style::default()
+                            .fg(Color::DarkGray)
+                            .add_modifier(Modifier::ITALIC),
+                    ));
+                }
+            }
+            buf.set_line(area.x, area.y, &Line::from(spans), area.width);
+            return;
+        }
+        // Waiting on the model's first token.
         let elapsed = started.elapsed().as_secs_f64();
         // A pending chat announces itself in the dock's Pending area
         // above (`Pending · Esc to edit`); repeating it here doubled

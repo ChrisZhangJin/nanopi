@@ -281,7 +281,8 @@ mod tests {
     /// A blockquote must not look like the thinking stream.
     ///
     /// The TUI renders thinking as `DarkGray + ITALIC`
-    /// (`flush_thinking_buf`). Blockquotes used the same pair, so a
+    /// (the status strip's ticker in `mode::tui`). Blockquotes used
+    /// the same pair, so a
     /// reply quoting its tool output was indistinguishable from the
     /// model's reasoning. Asserting the *absence* of that exact
     /// combination is the point of the test — any future restyling
