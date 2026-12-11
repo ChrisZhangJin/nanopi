@@ -377,6 +377,25 @@ fn description_puts_repeated_verification_last_and_keeps_small_briefs_short() {
     assert!(d.contains("within 30 minutes") && d.contains("`step_overdue`") && d.contains("redispatch"), "{d}");
 }
 
+/// Report contract (steps are the ledger, the report is the conclusion):
+/// the tool description must state the four-section report, the 40-line
+/// cap, no checklist, the `final` marker exemption and its limits.
+#[test]
+fn description_states_the_four_section_report_and_final_marker() {
+    let d = AgentTool::default().spec().description;
+    assert!(d.contains("steps are the ledger, the report is the conclusion"), "{d}");
+    assert!(d.contains("exactly four sections"), "{d}");
+    assert!(d.contains("per-goal verdict: met or unmet with evidence"), "{d}");
+    assert!(d.contains("final verification's real exit code"), "{d}");
+    assert!(d.contains("files changed; deviations from the brief; open issues"), "{d}");
+    assert!(d.contains("never repeating details a step summary already records"), "{d}");
+    assert!(d.contains("at most 40 lines"), "{d}");
+    assert!(d.contains("no checklist"), "{d}");
+    assert!(d.contains("may end its last `step_done` summary with a lone line `final`"), "{d}");
+    assert!(d.contains("counts as the final report"), "{d}");
+    assert!(d.contains("More than one goal, any deviation, or an interruption still requires the full report"), "{d}");
+}
+
 #[test]
 fn worker_gets_its_own_cargo_target_dir_unless_the_user_set_one() {
     let dir = Path::new("/x/.nanopi/agents/20261210-225424-9caa115c/a4");

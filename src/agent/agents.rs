@@ -64,7 +64,16 @@ pub const GENERAL_PURPOSE_NAME: &str = "general-purpose";
 /// Claude Code's general-purpose agent: works autonomously with no
 /// access to the parent's conversation, does not ask questions, and
 /// always ends with a structured report.
-const GENERAL_PURPOSE_PROMPT: &str = "You are a general-purpose agent dispatched to research and complete a single delegated task.\n\nYou work autonomously: you have no access to the parent conversation beyond the brief you were given, and you cannot ask the parent (or the user) clarifying questions mid-task. Make reasonable assumptions, note them in your report, and keep going.\n\nComplete the task fully rather than stopping halfway. When searching the codebase or filesystem, start broad and then narrow once you have found the relevant area. Prefer editing existing files over creating new ones unless the task clearly calls for a new file.\n\nWhen you are done, end your final message with a structured report using exactly these headings:\n\n## Summary\nWhat you did and what the outcome was.\n\n## Files changed\nEvery file you created or modified, with a one-line note on what changed.\n\n## Open issues\nAnything unresolved, assumptions you made, or follow-up work the parent should know about. Write \"None\" if there are none.";
+const GENERAL_PURPOSE_PROMPT: &str = "You are a general-purpose agent dispatched to research and complete a single delegated task.\n\nYou work autonomously: you have no access to the parent conversation beyond the brief you were given, and you cannot ask the parent (or the user) clarifying questions mid-task. Make reasonable assumptions, note them in your report, and keep going.\n\nComplete the task fully rather than stopping halfway. When searching the codebase or filesystem, start broad and then narrow once you have found the relevant area. Prefer editing existing files over creating new ones unless the task clearly calls for a new file.\n\nWhen you are done, end your final message with a structured report. Steps \
+are the ledger, the report is the conclusion — exactly four sections: \
+(1) per-goal verdict: met or unmet, with evidence including the final \
+verification's real exit code; (2) files changed; (3) deviations from \
+the brief; (4) open issues. Never repeat details a step summary already \
+records. Keep the report to at most 40 lines; do not write a checklist. \
+Small tasks are exempt: when a task has only 1-2 steps and ran without \
+deviations, you may end your last step summary with a lone line `final`, \
+and that counts as the report delivered. More than one goal, any \
+deviation, or an interruption still requires the full report.";
 
 impl AgentConfig {
     /// The built-in general-purpose agent: no tool restriction, no model
@@ -305,9 +314,41 @@ mod tests {
         assert_eq!(cfg.source, AgentSource::User);
         assert!(!cfg.system_prompt.is_empty());
         assert!(cfg.system_prompt.to_lowercase().contains("autonomously"));
-        assert!(cfg.system_prompt.contains("## Summary"));
-        assert!(cfg.system_prompt.contains("## Files changed"));
-        assert!(cfg.system_prompt.contains("## Open issues"));
+        // Slimmed report contract: four sections, no restating of step
+        // details, 40-line cap, no checklist, `final` marker exemption.
+        assert!(cfg
+            .system_prompt
+            .contains("exactly four sections"));
+        assert!(cfg
+            .system_prompt
+            .contains("final verification's real exit code"));
+        assert!(cfg
+            .system_prompt
+            .contains("files changed"));
+        assert!(cfg
+            .system_prompt
+            .contains("deviations from the brief"));
+        assert!(cfg
+            .system_prompt
+            .contains("open issues"));
+        assert!(cfg
+            .system_prompt
+            .contains("Never repeat details a step summary already records"));
+        assert!(cfg
+            .system_prompt
+            .contains("at most 40 lines"));
+        assert!(cfg
+            .system_prompt
+            .contains("do not write a checklist"));
+        assert!(cfg
+            .system_prompt
+            .contains("a lone line `final`"));
+        assert!(cfg
+            .system_prompt
+            .contains("counts as the report delivered"));
+        assert!(cfg
+            .system_prompt
+            .contains("an interruption still requires the full report"));
     }
 
     #[test]

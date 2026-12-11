@@ -274,7 +274,18 @@ Workflow:
          must be self-contained — agents do not inherit your context, so \
          state the goal, the relevant files (with the paths, symbols and \
          facts you found while scouting), any constraints, and the \
-         report you expect back. The steps live only in `plan.steps`: do not \
+         report you expect back: steps are the ledger, the report is the \
+         conclusion — exactly four sections (per-goal verdict: met or \
+         unmet with evidence, including the final verification's real \
+         exit code; files changed; deviations from the brief; open \
+         issues), never repeating details a step summary already \
+         records, at most 40 lines, no checklist. Small tasks are \
+         exempt: when a task has only 1-2 steps and ran without \
+         deviations, the worker may end its last `step_done` summary \
+         with a lone line `final`, and that counts as the report \
+         delivered — receiving a step summary carrying that marker \
+         means the report is in. More than one goal, any deviation, or \
+         an interruption still requires the full report. The steps live only in `plan.steps`: do not \
          repeat them as a numbered list in the task text. \
          When dispatching more than one agent \
          that writes code in parallel, use isolation: \"worktree\" for \
@@ -620,6 +631,33 @@ mod tests {
         let p = build_orchestrator(&PathBuf::from("/tmp"), &orchestrator_tools());
         for phrase in ["only in the last step", "diff --check", "packaging", "keep the brief short",
                        "facts you already confirmed", "independent reads merged", "one edit followed by one check"] {
+            assert!(p.contains(phrase), "missing {phrase:?}: {p}");
+        }
+    }
+
+    /// Report contract in the orchestrator prompt: the four-section
+    /// report (steps are the ledger, the report is the conclusion), the
+    /// 40-line cap, no checklist, and the `final` marker exemption
+    /// (a 1-2 step, deviation-free task's last step summary counts as
+    /// the report; multi-goal, deviating or interrupted tasks do not).
+    #[test]
+    fn orchestrator_prompt_states_the_four_section_report_and_final_marker() {
+        let p = build_orchestrator(&PathBuf::from("/tmp"), &orchestrator_tools());
+        for phrase in [
+            "steps are the ledger, the report is the conclusion",
+            "exactly four sections",
+            "per-goal verdict: met or unmet with evidence",
+            "final verification's real exit code",
+            "files changed; deviations from the brief; open issues",
+            "never repeating details a step summary already records",
+            "at most 40 lines",
+            "no checklist",
+            "1-2 steps and ran without deviations",
+            "lone line `final`",
+            "counts as the report delivered",
+            "receiving a step summary carrying that marker means the report is in",
+            "More than one goal, any deviation, or an interruption still requires the full report",
+        ] {
             assert!(p.contains(phrase), "missing {phrase:?}: {p}");
         }
     }
