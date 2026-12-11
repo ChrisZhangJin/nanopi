@@ -2,6 +2,8 @@
 //! Preserve a structured brief and recent transcript, keep a verbatim tail,
 //! and leave the complete JSONL history searchable with session_recall.
 
+use std::collections::HashMap;
+
 use tokio::sync::mpsc;
 
 use crate::agent::context::{AssistantBlock, ContentBlock, Context, ContextMessage};
@@ -197,6 +199,7 @@ fn is_valid_cut_point(m: &ContextMessage) -> bool {
 const BRIEF_USER_MESSAGES: usize = 15;
 const BRIEF_FILES_PER_KIND: usize = 12;
 const BRIEF_TRANSCRIPT_LINES: usize = 40;
+const BRIEF_TOOL_ERRORS: usize = 8;
 
 #[derive(Default)]
 struct Brief {
@@ -204,6 +207,7 @@ struct Brief {
     read: Vec<String>,
     user: Vec<String>,
     transcript: Vec<String>,
+    tool_errors: Vec<String>,
     earlier: Vec<String>,
 }
 
@@ -311,6 +315,13 @@ fn collect_brief(messages: &[ContextMessage], previous: Option<&str>) -> String 
                 BRIEF_TRANSCRIPT_LINES,
             );
         }
+        for item in section_items(previous, "Recent Tool Errors") {
+            add_recent(
+                &mut brief.tool_errors,
+                one_line(&item, 420),
+                BRIEF_TOOL_ERRORS,
+            );
+        }
         brief.earlier = section_items(previous, "Earlier Summary");
         if !previous.contains("[Session Recall]") {
             brief.earlier = vec![one_line(previous, 3000)];
@@ -332,6 +343,7 @@ fn collect_brief(messages: &[ContextMessage], previous: Option<&str>) -> String 
         }
     }
 
+    let mut tool_calls = HashMap::new();
     for message in messages {
         match message {
             ContextMessage::User { content } => {
@@ -358,6 +370,8 @@ fn collect_brief(messages: &[ContextMessage], previous: Option<&str>) -> String 
                         AssistantBlock::ToolCall { call } => {
                             let args = &call.arguments;
                             let name = call.name.to_ascii_lowercase();
+                            tool_calls
+                                .insert(call.id.clone(), (call.name.clone(), args.to_string()));
                             if let Some(path) = message_path(args) {
                                 match name.as_str() {
                                     "edit" | "write" | "apply_patch" => add_recent(
@@ -392,7 +406,10 @@ fn collect_brief(messages: &[ContextMessage], previous: Option<&str>) -> String 
                 }
             }
             ContextMessage::Tool {
-                content, is_error, ..
+                tool_call_id,
+                content,
+                is_error,
+                ..
             } => {
                 let tag = if *is_error {
                     "tool error"
@@ -404,6 +421,16 @@ fn collect_brief(messages: &[ContextMessage], previous: Option<&str>) -> String 
                     format!("[{tag}] {}", one_line(content, 180)),
                     BRIEF_TRANSCRIPT_LINES,
                 );
+                if *is_error {
+                    let (name, args) = tool_calls
+                        .remove(tool_call_id)
+                        .unwrap_or_else(|| ("unknown tool".into(), "{}".into()));
+                    add_recent(
+                        &mut brief.tool_errors,
+                        one_line(&format!("{name} {args} -> {content}"), 420),
+                        BRIEF_TOOL_ERRORS,
+                    );
+                }
             }
         }
     }
@@ -438,8 +465,15 @@ fn collect_brief(messages: &[ContextMessage], previous: Option<&str>) -> String 
         }
         out.push('\n');
     }
+    if !brief.tool_errors.is_empty() {
+        out.push_str("[Recent Tool Errors]\n");
+        for item in &brief.tool_errors {
+            out.push_str(&format!("- {item}\n"));
+        }
+        out.push_str("- Correct the arguments using the error above; do not repeat an identical failing call.\n\n");
+    }
     out.push_str("[Session Recall]\n");
-    out.push_str("- The complete earlier transcript remains in this session file. Use session_recall(query) to search it; use session_recall(entry, offset) to read a referenced entry in pages before repeating work.");
+    out.push_str("- The complete earlier transcript, including original user text, tool arguments, and results, remains in this session file. Use session_recall with {} to read the 5 most recent entries, {\"limit\":N} to choose 1–10 recent entries, {\"query\":\"keyword\"} to search, or {\"entry\":42,\"offset\":0} to read a referenced entry.");
     out
 }
 
@@ -656,6 +690,14 @@ mod tests {
             tool_call_id: id.into(),
             content: content.into(),
             is_error: false,
+            images: Vec::new(),
+        }
+    }
+    fn tool_error(id: &str, content: &str) -> ContextMessage {
+        ContextMessage::Tool {
+            tool_call_id: id.into(),
+            content: content.into(),
+            is_error: true,
             images: Vec::new(),
         }
     }
@@ -955,6 +997,42 @@ mod tests {
         assert!(merged.contains("Read: src/checklist.rs"), "{merged}");
         assert!(merged.contains("Written: src/launch.rs"), "{merged}");
         assert!(merged.contains("[read]"), "{merged}");
-        assert!(merged.contains("session_recall(query)"), "{merged}");
+        assert!(merged.contains("session_recall"), "{merged}");
+        assert!(merged.contains("{\"query\":\"keyword\"}"), "{merged}");
+    }
+
+    #[test]
+    fn brief_preserves_failed_tool_arguments_and_error_across_compactions() {
+        let mut failed_call = assistant_tool_call("recall-1", "session_recall");
+        if let ContextMessage::Assistant { content } = &mut failed_call {
+            if let AssistantBlock::ToolCall { call } = &mut content[0] {
+                call.arguments = serde_json::json!({});
+            }
+        }
+        let first = collect_brief(
+            &[
+                failed_call,
+                tool_error("recall-1", "invalid arguments: query must contain a word"),
+            ],
+            None,
+        );
+        assert!(
+            first.contains("session_recall {} -> invalid arguments"),
+            "{first}"
+        );
+        assert!(
+            first.contains("do not repeat an identical failing call"),
+            "{first}"
+        );
+
+        let merged = collect_brief(&[user("continue")], Some(&first));
+        assert!(
+            merged.contains("session_recall {} -> invalid arguments"),
+            "{merged}"
+        );
+        assert!(
+            merged.contains("session_recall with {} to read the 5 most recent entries"),
+            "{merged}"
+        );
     }
 }
