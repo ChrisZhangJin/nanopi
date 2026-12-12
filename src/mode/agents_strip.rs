@@ -1696,6 +1696,12 @@ fn worker_row(info: &AgentInfo, name_w: usize, width: usize, now: Instant, index
         other => (glyph_for(other), style_for_state(other)),
     };
     let elapsed = format_elapsed(elapsed_secs_for(info, now));
+    // Appended last, and only when the whole segment fits: never clips or
+    // displaces anything already on the row. `cache 0%` is a warning.
+    let cache_span = crate::agent::brief::cache_label(info.cache).map(|label| {
+        let colour = if label == "cache 0%" { Color::Yellow } else { Color::DarkGray };
+        Span::styled(format!("  {label}"), Style::default().fg(colour))
+    });
     let mut spans = Vec::new();
     let mut room = width;
     let mut push = |span: Span<'static>| {
@@ -1758,7 +1764,10 @@ fn worker_row(info: &AgentInfo, name_w: usize, width: usize, now: Instant, index
         let pad = " ".repeat(label_w.saturating_sub(display_width(&label)));
         room = push(Span::styled(format!("  {label}{pad}"), Style::default().fg(Color::White)));
     }
-    if identity_only { return (ratatui::text::Line::from(spans), content_col); }
+    if identity_only {
+        if let Some(span) = cache_span { push(span); }
+        return (ratatui::text::Line::from(spans), content_col);
+    }
     if info.state.is_terminal() {
         let outcome = info.outcome.as_deref().unwrap_or_else(|| info.state.as_str());
         let colour = match info.state {
@@ -1770,6 +1779,7 @@ fn worker_row(info: &AgentInfo, name_w: usize, width: usize, now: Instant, index
         if room > 2 {
             push(Span::styled(format!("  {}", truncate_to_width(outcome, room - 2)), Style::default().fg(colour)));
         }
+        if let Some(span) = cache_span { push(span); }
         return (ratatui::text::Line::from(spans), content_col);
     }
     let total = info.total_steps();
@@ -1802,6 +1812,7 @@ fn worker_row(info: &AgentInfo, name_w: usize, width: usize, now: Instant, index
     if width >= 40 && info.state != AgentState::Queued && room >= 8 {
         push(Span::styled(format!("  {}", truncate_to_width(&status_text_at(info, now, width), room - 2)), Style::default().fg(Color::Gray)));
     }
+    if let Some(span) = cache_span { push(span); }
     (ratatui::text::Line::from(spans), content_col)
 }
 
@@ -3027,6 +3038,77 @@ mod tests {
         let line = agent_line(&view.agents()[0], name_column_width(view.agents().iter()), 80, now);
         assert!(line.starts_with("○ msg-framework-dev  read"), "{line:?}");
         assert!(display_width(&line) <= 80);
+    }
+
+    fn cache_view(now: Instant, state: AgentState, d: &std::path::Path) -> AgentsView {
+        std::fs::write(
+            d.join("brief.md"),
+            "---\nid: a\nstate: running\nstarted: x\nparent: none\nlabel: build job\n---\nbody\n",
+        )
+        .unwrap();
+        let mut view = AgentsView::new();
+        view.refresh(&[entry("a", state, now, d.to_path_buf())], now);
+        view
+    }
+
+    #[test]
+    fn worker_row_shows_cache_hit_rate() {
+        let now = Instant::now();
+        let d = tmp_dir();
+        let mut view = cache_view(now, AgentState::Running, d.path());
+        view.agents[0].cache = Some(crate::event::CacheSample { hits: 95, input: 100 });
+        let (row, _) = worker_row(&view.agents()[0], 10, 120, now, 0, true);
+        let text = row.to_string();
+        assert!(text.trim_end().ends_with("cache 95%"), "{text:?}");
+        let span = row.spans.iter().find(|s| s.content.contains("cache")).unwrap();
+        assert_eq!(span.style.fg, Some(Color::DarkGray));
+        assert!(display_width(&text) <= 120);
+
+        view.agents[0].state = AgentState::Completed;
+        let (row, _) = worker_row(&view.agents()[0], 10, 120, now, 0, false);
+        let text = row.to_string();
+        assert!(text.contains("  done  cache 95%") && text.trim_end().ends_with("cache 95%"), "{text:?}");
+    }
+
+    #[test]
+    fn worker_row_zero_cache_is_yellow() {
+        let now = Instant::now();
+        let d = tmp_dir();
+        let mut view = cache_view(now, AgentState::Running, d.path());
+        view.agents[0].cache = Some(crate::event::CacheSample { hits: 0, input: 500 });
+        let (row, _) = worker_row(&view.agents()[0], 10, 120, now, 0, true);
+        assert!(row.to_string().contains("cache 0%"), "{row}");
+        let span = row.spans.iter().find(|s| s.content.contains("cache")).unwrap();
+        assert_eq!(span.style.fg, Some(Color::Yellow));
+    }
+
+    #[test]
+    fn worker_row_without_cache_data_has_no_cache() {
+        let now = Instant::now();
+        let d = tmp_dir();
+        let view = cache_view(now, AgentState::Running, d.path());
+        assert!(view.agents()[0].cache.is_none());
+        for identity in [true, false] {
+            let (row, _) = worker_row(&view.agents()[0], 10, 120, now, 0, identity);
+            assert!(!row.to_string().contains("cache "), "{row}");
+        }
+    }
+
+    #[test]
+    fn worker_row_narrow_drops_cache_and_keeps_content() {
+        let now = Instant::now();
+        let d = tmp_dir();
+        let mut view = cache_view(now, AgentState::Running, d.path());
+        for identity in [true, false] {
+            for width in [20, 30] {
+                view.agents[0].cache = None;
+                let (plain, _) = worker_row(&view.agents()[0], 10, width, now, 0, identity);
+                view.agents[0].cache = Some(crate::event::CacheSample { hits: 95, input: 100 });
+                let (with, _) = worker_row(&view.agents()[0], 10, width, now, 0, identity);
+                assert!(!with.to_string().contains("cache"), "{with}");
+                assert_eq!(plain, with);
+            }
+        }
     }
 
     #[test]
