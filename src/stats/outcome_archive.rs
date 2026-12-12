@@ -157,6 +157,84 @@ pub fn outcome_from_archive(dir: &Path) -> Option<OutcomeRow> {
     })
 }
 
+/// Counts of one [`backfill`] pass.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BackfillCounts {
+    pub scanned: usize,
+    pub recorded: usize,
+    /// Not terminal (or no report) / terminal but not a sample (`score` None).
+    pub skipped: usize,
+}
+
+fn is_agent_dir_name(name: &str) -> bool {
+    name.strip_prefix('a').is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Agent archive directories under `root`: `root/<run>/a<N>/`, or
+/// `root/a<N>/` when `root` is itself a run directory. Sorted.
+pub fn archive_dirs(root: &Path) -> Vec<std::path::PathBuf> {
+    let subdirs = |d: &Path| -> Vec<std::path::PathBuf> {
+        let mut v: Vec<_> = std::fs::read_dir(d)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect();
+        v.sort();
+        v
+    };
+    let name_ok = |p: &Path| p.file_name().and_then(|n| n.to_str()).is_some_and(is_agent_dir_name);
+    let mut out = Vec::new();
+    for child in subdirs(root) {
+        if name_ok(&child) {
+            out.push(child);
+        } else {
+            out.extend(subdirs(&child).into_iter().filter(|g| name_ok(g)));
+        }
+    }
+    out
+}
+
+/// Import every finished, scored archive under `root` with
+/// [`super::outcome::Store::record_outcome`] (an upsert on `(run, agent)`,
+/// so a rerun changes nothing). Stops with unknown source score `None`
+/// and are skipped, as are non-terminal archives.
+pub fn backfill(store: &mut super::tool_durations::Store, root: &Path) -> Result<BackfillCounts, String> {
+    let mut c = BackfillCounts::default();
+    for dir in archive_dirs(root) {
+        c.scanned += 1;
+        match outcome_from_archive(&dir) {
+            Some(row) if row.score.is_some() => {
+                store.record_outcome(&row)?;
+                c.recorded += 1;
+            }
+            _ => c.skipped += 1,
+        }
+    }
+    Ok(c)
+}
+
+/// `nanopi stats backfill-outcomes [dir]`: `dir` defaults to the project
+/// archive root of `cwd`. Opens (creating) the default store.
+pub fn backfill_lines(dir: Option<&str>, cwd: &Path) -> Vec<String> {
+    let root = match dir {
+        Some(d) => cwd.join(d),
+        None => crate::paths::project_agents_dir(cwd),
+    };
+    if !root.is_dir() {
+        return vec![format!("stats: no agent archive directory at {}", root.display())];
+    }
+    let result = super::tool_durations::Store::open_default().and_then(|mut s| backfill(&mut s, &root));
+    match result {
+        Ok(c) => vec![format!(
+            "scanned {}, recorded {}, skipped {} (not terminal / unscored)",
+            c.scanned, c.recorded, c.skipped
+        )],
+        Err(e) => vec![format!("stats: {e}")],
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -238,6 +316,31 @@ mod tests {
         let row = outcome_from_archive(&dir).unwrap();
         assert!(row.provider_fault);
         assert_eq!(row.score, None);
+    }
+
+    #[test]
+    fn backfill_records_scored_archives_idempotently() {
+        let _home = crate::TempNanopiHome::new();
+        let (tmp, _dir) = archive("done", 2, 2, "");
+        let run = tmp.path().join("20261212-224135-d579ae6f");
+        // A second, non-terminal agent and a user stop (not a sample).
+        for (id, state, extra) in [("a4", "running", ""), ("a5", "stopped", "stop_by: user\n")] {
+            let d = run.join(id);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("brief.md"), format!("---\nid: {id}\nmodel: m\n{extra}---\n")).unwrap();
+            std::fs::write(d.join("report.md"), format!("---\nid: {id}\nstate: {state}\n---\n")).unwrap();
+        }
+        std::fs::create_dir_all(run.join("not-an-agent")).unwrap();
+        let mut s = crate::stats::tool_durations::Store::open_default().unwrap();
+        let want = BackfillCounts { scanned: 3, recorded: 1, skipped: 2 };
+        assert_eq!(backfill(&mut s, tmp.path()).unwrap(), want);
+        assert_eq!(backfill(&mut s, tmp.path()).unwrap(), want, "rerun");
+        assert_eq!(backfill(&mut s, &run).unwrap(), want, "a run directory works too");
+        let n: i64 = s.conn_for_test().query_row("SELECT COUNT(*) FROM dispatch_outcomes", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(s.outcome("20261212-224135-d579ae6f", "a3").unwrap().unwrap().score, Some(1.0));
+        let lines = backfill_lines(Some(tmp.path().to_str().unwrap()), Path::new("/"));
+        assert_eq!(lines, ["scanned 3, recorded 1, skipped 2 (not terminal / unscored)"]);
     }
 }
 

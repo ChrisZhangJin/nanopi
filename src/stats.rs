@@ -12,6 +12,26 @@ pub mod tool_durations;
 
 use std::path::{Path, PathBuf};
 
+/// Run a `/stats …` argument string for a session in `cwd` (shared by the
+/// TUI and `nanopi stats`). The bool is false for a usage error or a
+/// `stats:` failure line.
+pub fn command_lines(arg: &str, cwd: &Path) -> (Vec<String>, bool) {
+    use tool_durations::StatsCmd;
+    let lines = match tool_durations::parse_stats_args(arg) {
+        StatsCmd::Tools { all, filter } => {
+            tool_durations::stats_lines(&crate::watchdog::repo_name(cwd), all, filter.as_deref())
+        }
+        StatsCmd::ModelResponse { filter } => model_response::stats_lines(filter.as_deref()),
+        StatsCmd::Outcomes { filter } => outcome::stats_lines(filter.as_deref()),
+        StatsCmd::BackfillOutcomes { dir } => outcome_archive::backfill_lines(dir.as_deref(), cwd),
+        StatsCmd::Usage(msg) => {
+            return (msg.lines().map(str::to_string).collect(), arg.trim().is_empty());
+        }
+    };
+    let ok = !lines.first().is_some_and(|l| l.starts_with("stats:"));
+    (lines, ok)
+}
+
 /// Where the statistics store lives: `<nanopi_home>/stats.db`.
 pub fn db_path() -> Option<PathBuf> {
     Some(db_path_in(&crate::paths::nanopi_home()?))

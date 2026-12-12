@@ -260,6 +260,13 @@ enum Command {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         args: Vec<String>,
     },
+    /// Statistics: `tools [--all] [filter]` | `model-response [filter]` |
+    /// `outcomes [filter]` | `backfill-outcomes [dir]` (import finished agent
+    /// archives, default `.nanopi/agents`, into the dispatch outcome store).
+    Stats {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        args: Vec<String>,
+    },
     /// Import legacy global profiles into accounts.toml without changing their live settings.
     Migrate {
         /// Show planned imports without writing any files.
@@ -332,7 +339,7 @@ async fn account_or_models(command: &Command, profile: Option<&str>) -> Result<b
                 (implicit.as_str(), cfg.model.as_deref().unwrap_or("")), |m| (m.account_or(&implicit), m.model()));
             for line in account_ui::model_lines(&lists, &cfg, default_account, (default_account, model), *all) { println!("{line}"); }
         }
-        Command::Migrate { .. } | Command::Backup { .. } => unreachable!("handled separately"),
+        Command::Migrate { .. } | Command::Backup { .. } | Command::Stats { .. } => unreachable!("handled separately"),
     }
     Ok(true)
 }
@@ -579,6 +586,17 @@ async fn run(base_move: &mut Option<nanopi::base::Move>) -> ExitCode {
             Ok(false) => ExitCode::from(1),
             Err(e) => { eprintln!("nanopi backup: {e}"); ExitCode::from(1) }
         };
+    }
+    if let Some(Command::Stats { args: words }) = &args.command {
+        let Ok(cwd) = std::env::current_dir() else {
+            eprintln!("error: cannot resolve current directory");
+            return ExitCode::from(2);
+        };
+        let (lines, ok) = nanopi::stats::command_lines(&words.join(" "), &cwd);
+        for line in lines {
+            if ok { println!("{line}") } else { eprintln!("{line}") }
+        }
+        return if ok { ExitCode::SUCCESS } else { ExitCode::from(1) };
     }
     if let Some(command) = args.command.as_ref() {
         return match account_or_models(command, args.profile.as_deref()).await {

@@ -80,7 +80,8 @@ enum SlashCmd {
     Model,
     Account,
     /// `/stats tools [--all] [filter]`: the watchdog's tool duration
-    /// baseline (`tool_durations` in the stats store, `crate::stats`).
+    /// baseline (`tool_durations` in the stats store, `crate::stats`);
+    /// also `model-response`, `outcomes`, `backfill-outcomes`.
     Stats,
     /// `/backup export [options]` | `/backup import <file> [options]`: encrypted backup of
     /// global user data (`crate::backup`). Asks for the password in a
@@ -313,7 +314,7 @@ fn slash_items() -> Vec<MenuItem<SlashCmd>> {
         MenuItem::new("/account", "Manage global provider accounts", SlashCmd::Account),
         MenuItem::new(
             STATS_SLASH,
-            "Statistics: tools [--all] [filter] (tool call durations per command class, this repo or all) | model-response [filter] (response times per model, all sessions)",
+            "Statistics: tools [--all] [filter] (tool call durations per command class, this repo or all) | model-response [filter] (response times per model, all sessions) | outcomes [filter] (smoothed dispatch success per model × difficulty) | backfill-outcomes [dir] (import agent archives)",
             SlashCmd::Stats,
         ),
         MenuItem::new(
@@ -3289,6 +3290,8 @@ fn argument_candidates_cached(
         STATS_SLASH => (SlashCmd::Stats, &[
             ("tools", "Tool call durations per class: [--all] [filter]"),
             ("model-response", "Model response times across sessions: [filter]"),
+            ("outcomes", "Dispatch success per account/model × difficulty: [filter]"),
+            ("backfill-outcomes", "Import finished agent archives into outcomes: [dir]"),
         ]),
         "/backup" => (SlashCmd::Backup, &[
             ("export", "Write a timestamped encrypted backup in the current directory (asks for a password)"),
@@ -4890,15 +4893,7 @@ fn handle_ask_user_key(term: &mut Term, app: &mut App, k: KeyEvent) -> Result<bo
 /// Output of `/stats …` for a session in `cwd` (the current repo is the
 /// directory name of its repo root, as the baseline records it).
 fn stats_command_lines(arg: &str, cwd: &std::path::Path) -> Vec<String> {
-    match crate::stats::tool_durations::parse_stats_args(arg) {
-        crate::stats::tool_durations::StatsCmd::Tools { all, filter } => {
-            crate::stats::tool_durations::stats_lines(&crate::watchdog::repo_name(cwd), all, filter.as_deref())
-        }
-        crate::stats::tool_durations::StatsCmd::ModelResponse { filter } => {
-            crate::stats::model_response::stats_lines(filter.as_deref())
-        }
-        crate::stats::tool_durations::StatsCmd::Usage(msg) => msg.lines().map(str::to_string).collect(),
-    }
+    crate::stats::command_lines(arg, cwd).0
 }
 
 // ─────────────────────────────────────────────────────────────────────

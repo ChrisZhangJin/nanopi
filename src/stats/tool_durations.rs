@@ -16,7 +16,8 @@ pub const TOOL_DURATION_EMA_ALPHA: f64 = 0.1;
 pub const TOOL_STATS_LIMIT: usize = 50;
 
 /// `/stats` usage text.
-pub const STATS_USAGE: &str = "usage: /stats tools [--all] [filter] | /stats model-response [filter]";
+pub const STATS_USAGE: &str =
+    "usage: /stats tools [--all] [filter] | /stats model-response [filter] | /stats outcomes [filter] | /stats backfill-outcomes [dir]";
 
 /// One successful tool call to fold into `tool_durations`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,6 +67,13 @@ pub enum StatsCmd {
     /// `/stats model-response [filter]`: model response times across
     /// sessions, per model (`filter` keeps model ids containing it).
     ModelResponse { filter: Option<String> },
+    /// `/stats outcomes [filter]`: smoothed dispatch success per
+    /// account/model × difficulty (`filter` keeps `account/model`
+    /// containing it).
+    Outcomes { filter: Option<String> },
+    /// `/stats backfill-outcomes [dir]`: import finished agent archives
+    /// (default: the project's `.nanopi/agents`) into `dispatch_outcomes`.
+    BackfillOutcomes { dir: Option<String> },
     /// Anything else: the message to show.
     Usage(String),
 }
@@ -90,18 +98,23 @@ pub fn parse_stats_args(arg: &str) -> StatsCmd {
             }
             StatsCmd::Tools { all, filter }
         }
-        Some("model-response") => {
+        Some(sub @ ("model-response" | "outcomes" | "backfill-outcomes")) => {
             let mut filter: Option<String> = None;
             for w in words {
                 if w.starts_with("--") {
                     return StatsCmd::Usage(format!("stats: unknown option `{w}`\n{STATS_USAGE}"));
                 } else if filter.is_some() {
-                    return StatsCmd::Usage(format!("stats: one filter word only\n{STATS_USAGE}"));
+                    let what = if sub == "backfill-outcomes" { "directory" } else { "filter word" };
+                    return StatsCmd::Usage(format!("stats: one {what} only\n{STATS_USAGE}"));
                 } else {
                     filter = Some(w.to_string());
                 }
             }
-            StatsCmd::ModelResponse { filter }
+            match sub {
+                "model-response" => StatsCmd::ModelResponse { filter },
+                "outcomes" => StatsCmd::Outcomes { filter },
+                _ => StatsCmd::BackfillOutcomes { dir: filter },
+            }
         }
         None => StatsCmd::Usage(STATS_USAGE.into()),
         Some(other) => StatsCmd::Usage(format!("stats: unknown subcommand `{other}`\n{STATS_USAGE}")),
@@ -436,6 +449,13 @@ mod tests {
         assert!(matches!(parse_stats_args(""), StatsCmd::Usage(m) if m == STATS_USAGE));
         assert_eq!(parse_stats_args("model-response"), StatsCmd::ModelResponse { filter: None });
         assert_eq!(parse_stats_args(" model-response  opus "), StatsCmd::ModelResponse { filter: Some("opus".into()) });
+        assert_eq!(parse_stats_args("outcomes"), StatsCmd::Outcomes { filter: None });
+        assert_eq!(parse_stats_args("outcomes office/glm"), StatsCmd::Outcomes { filter: Some("office/glm".into()) });
+        assert!(matches!(parse_stats_args("outcomes a b"), StatsCmd::Usage(m) if m.contains("one filter word")));
+        assert!(matches!(parse_stats_args("outcomes --x"), StatsCmd::Usage(m) if m.contains("unknown option")));
+        assert_eq!(parse_stats_args("backfill-outcomes"), StatsCmd::BackfillOutcomes { dir: None });
+        assert_eq!(parse_stats_args("backfill-outcomes some/dir"), StatsCmd::BackfillOutcomes { dir: Some("some/dir".into()) });
+        assert!(matches!(parse_stats_args("backfill-outcomes a b"), StatsCmd::Usage(m) if m.contains("one directory")));
         assert!(matches!(parse_stats_args("model-response --all"), StatsCmd::Usage(m) if m.contains("unknown option")));
         assert!(matches!(parse_stats_args("model-response a b"), StatsCmd::Usage(m) if m.contains("one filter word")));
         assert!(matches!(parse_stats_args("models"), StatsCmd::Usage(m) if m.contains("unknown subcommand")));

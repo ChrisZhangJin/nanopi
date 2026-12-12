@@ -1321,7 +1321,10 @@ fn stats_is_registered_with_tools_and_model_response() {
     assert!(command_menu_items(&[fake_command("stats", "fixture")]).is_empty());
     let (prefix, rows) = argument_candidates("/stats ", None, "work").unwrap();
     assert_eq!(prefix, "/stats ");
-    assert_eq!(rows.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(), ["tools", "model-response"]);
+    assert_eq!(
+        rows.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(),
+        ["tools", "model-response", "outcomes", "backfill-outcomes"]
+    );
     let (_, rows) = argument_candidates("/stats to", None, "work").unwrap();
     assert_eq!(rows.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(), ["tools"]);
     let (prefix, rows) = argument_candidates("/stats mo", None, "work").unwrap();
@@ -1367,6 +1370,8 @@ fn stats_command_lines_use_the_session_repo() {
     // model-response spans every repo and session: no cwd needed.
     let out = stats_command_lines("model-response", &root);
     assert!(out[0].starts_with("no model responses recorded yet"), "{out:?}");
+    let out = stats_command_lines("outcomes", &root);
+    assert!(out[0].contains("backfill-outcomes"), "{out:?}");
 }
 
 #[test]

@@ -455,6 +455,115 @@ pub fn mark_superseded_in_background(run: &str, old: &str, new: &str) {
     });
 }
 
+/// Prior strength of [`smoothed_success`]: the prior counts as 4 samples.
+pub const PRIOR_STRENGTH: f64 = 4.0;
+
+/// Success rate shrunk towards `prior`:
+/// `(w_succ + 4·prior) / (w_succ + w_fail + 4)`. With no samples it is the
+/// prior; it moves towards the observed rate as weight accumulates.
+pub fn smoothed_success(w_succ: f64, w_fail: f64, prior: f64) -> f64 {
+    let (s, f) = (w_succ.max(0.0), w_fail.max(0.0));
+    (s + PRIOR_STRENGTH * prior) / (s + f + PRIOR_STRENGTH)
+}
+
+/// Prior success rate by model tier: frontier 0.85, mid 0.7, small 0.55,
+/// unknown 0.65. Frontier is the curated [`crate::models::is_frontier`]
+/// list; other tiers come from the catalogue's `tier` tag.
+pub fn tier_prior(model: &str) -> f64 {
+    use crate::models::Tier;
+    if crate::models::is_frontier(model) {
+        return 0.85;
+    }
+    match crate::models::lookup(model).and_then(|m| m.metadata.tier) {
+        Some(Tier::Frontier) => 0.85,
+        Some(Tier::Mid) => 0.7,
+        Some(Tier::Small) => 0.55,
+        None => 0.65,
+    }
+}
+
+fn fmt_tokens(v: f64) -> String {
+    if v >= 1e6 {
+        format!("{:.1}M", v / 1e6)
+    } else if v >= 1e3 {
+        format!("{:.1}k", v / 1e3)
+    } else {
+        format!("{v:.0}")
+    }
+}
+
+fn fmt_duration(ms: f64) -> String {
+    let s = ms / 1000.0;
+    if s < 60.0 {
+        format!("{s:.0}s")
+    } else if s < 3600.0 {
+        format!("{:.0}m", s / 60.0)
+    } else {
+        format!("{:.1}h", s / 3600.0)
+    }
+}
+
+/// Lines of `/stats outcomes`: one per `(account/model, difficulty)`,
+/// grouped by account/model (groups by total n, descending), rows by n
+/// descending. `filter` keeps `account/model` containing it.
+pub fn format_outcome_stats(aggs: &[OutcomeAgg], filter: Option<&str>) -> Vec<String> {
+    use crate::mode::agents_strip::display_safe;
+    let key = |a: &OutcomeAgg| format!("{}/{}", a.account, a.model);
+    let mut rows: Vec<&OutcomeAgg> = aggs.iter().filter(|a| filter.is_none_or(|f| key(a).contains(f))).collect();
+    if rows.is_empty() {
+        let what = match filter {
+            Some(f) => format!("no dispatch outcomes matching `{}` recorded yet", display_safe(f)),
+            None => "no dispatch outcomes recorded yet".into(),
+        };
+        return vec![format!("{what}; run `nanopi stats backfill-outcomes` to import past agent archives")];
+    }
+    let mut group_n: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+    for a in &rows {
+        *group_n.entry(key(a)).or_default() += a.n;
+    }
+    rows.sort_by(|a, b| {
+        let (ka, kb) = (key(a), key(b));
+        group_n[&kb].cmp(&group_n[&ka]).then_with(|| ka.cmp(&kb)).then_with(|| b.n.cmp(&a.n)).then_with(|| a.difficulty.cmp(&b.difficulty))
+    });
+    let name_w = rows.iter().map(|a| display_safe(&key(a)).chars().count()).max().unwrap_or(5).clamp(5, 50);
+    let diff_w = rows.iter().map(|a| a.difficulty.chars().count().max(1)).max().unwrap_or(1).max(4);
+    let mut out: Vec<String> = rows
+        .iter()
+        .map(|a| {
+            let name = display_safe(&key(a));
+            let diff = if a.difficulty.is_empty() { "-".to_string() } else { display_safe(&a.difficulty) };
+            format!(
+                "{name:<name_w$}  {diff:<diff_w$}  success {:.2}  n {}  turns {:.1}  tokens {}  time {}",
+                smoothed_success(a.w_succ, a.w_fail, tier_prior(&a.model)),
+                a.n,
+                a.avg_turns,
+                fmt_tokens(a.avg_tokens),
+                fmt_duration(a.avg_duration_ms),
+            )
+        })
+        .collect();
+    out.push(format!(
+        "success = decay-weighted ({OUTCOME_HALF_LIFE_DAYS:.0}-day half-life), smoothed towards the model tier prior \
+         (strength {PRIOR_STRENGTH:.0}); turns/tokens/time are per-dispatch averages"
+    ));
+    out
+}
+
+/// Run `/stats outcomes`. Reads the store only if it exists; never creates it.
+pub fn stats_lines(filter: Option<&str>) -> Vec<String> {
+    let aggs = match super::db_path() {
+        Some(p) if p.exists() => {
+            match Store::open(&p).and_then(|s| s.outcome_stats(chrono::Utc::now().timestamp_millis(), OUTCOME_HALF_LIFE_DAYS)) {
+                Ok(a) => a,
+                Err(e) => return vec![format!("stats: {e}")],
+            }
+        }
+        Some(_) => Vec::new(),
+        None => return vec!["stats: cannot resolve NANOPI_HOME".into()],
+    };
+    format_outcome_stats(&aggs, filter)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -620,5 +729,38 @@ mod tests {
         s.add_usage("2026-12-01", "office", "m", 1, 1, 1).unwrap();
         let v: i64 = s.conn_for_test().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
         assert_eq!(v, 3);
+    }
+
+    #[test]
+    fn smoothed_success_shrinks_towards_prior() {
+        assert!((smoothed_success(0.0, 0.0, 0.7) - 0.7).abs() < 1e-12);
+        assert!((smoothed_success(4.0, 0.0, 0.5) - 0.75).abs() < 1e-12);
+        assert!((smoothed_success(0.0, 4.0, 0.5) - 0.25).abs() < 1e-12);
+        assert!((smoothed_success(96.0, 0.0, 0.0) - 0.96).abs() < 1e-12);
+        assert_eq!(tier_prior("claude-opus-5-5"), 0.85);
+        assert_eq!(tier_prior("totally-unknown-model-xyz"), 0.65);
+    }
+
+    #[test]
+    fn outcome_stats_render_groups_by_model_and_n() {
+        let _home = crate::TempNanopiHome::new();
+        let mut s = Store::open_default().unwrap();
+        for (i, (m, d, sc)) in [("m1", "easy", 1.0), ("m1", "hard", 0.0), ("m1", "hard", 1.0), ("m2", "easy", 1.0)].iter().enumerate() {
+            let mut r = row("r", &format!("a{i}"), m, d, NOW, Some(*sc));
+            r.turns = 4;
+            r.tokens = 1_200_000;
+            r.duration_ms = 360_000;
+            s.record_outcome(&r).unwrap();
+        }
+        let out = format_outcome_stats(&s.outcome_stats(NOW, OUTCOME_HALF_LIFE_DAYS).unwrap(), None);
+        assert_eq!(out.len(), 4, "{out:?}");
+        assert!(out[0].starts_with("office/m1") && out[0].contains("hard"), "{out:?}");
+        assert!(out[0].contains("success 0.60  n 2  turns 4.0  tokens 1.2M  time 6m"), "{out:?}");
+        assert!(out[1].starts_with("office/m1") && out[1].contains("easy  ") && out[1].contains("success 0.72"), "{out:?}");
+        assert!(out[2].starts_with("office/m2"), "{out:?}");
+        let only = format_outcome_stats(&s.outcome_stats(NOW, OUTCOME_HALF_LIFE_DAYS).unwrap(), Some("m2"));
+        assert_eq!(only.len(), 2);
+        let none = format_outcome_stats(&[], None);
+        assert!(none[0].contains("backfill-outcomes"), "{none:?}");
     }
 }
