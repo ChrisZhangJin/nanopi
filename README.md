@@ -342,7 +342,7 @@ nanopi                           # then /profile edit → configure routing
 ```
 
 In the TUI: `/account`, `/model` (session-only orchestrator model; `/model refresh` re-runs discovery),
-`/usage` (worker tokens by account and model, budget left), `/agents`
+`/usage` (worker tokens by account and model, budget left, balances), `/agents`
 (`show`, `merge`, `resolve`, `stop`).
 
 Use `/account show <id>` or `nanopi account show <id>` for a single account. Discovery status describes a cache or catalogue, not live health. `/account edit <id>` and `nanopi account edit <id>` keep the ID and profile references. Enter keeps the saved value; the endpoint and credential inputs are hidden. A different URL origin requires a new key or a different environment variable/Keychain item. Nothing is written until you confirm, and no network probe is sent. Restart open nanopi sessions to apply the change; running workers are not modified.
@@ -460,6 +460,31 @@ remove `legacy_compat = true` from the generated `[orchestrator]` section.
 Profiles without a stored credential or with a cwd-relative credential path
 continue to work through the legacy settings without being imported.
 
+#### Balances and usage limits
+
+Accounts on DeepSeek, Moonshot, SiliconFlow and OpenRouter are queried for
+their balance with their own key; nothing else is probed unless configured.
+A self-hosted gateway must name its provider (LiteLLM uses `/key/info`).
+Accounts without a balance endpoint can track usage instead: this period's
+recorded tokens and requests against limits you set. No prices are involved;
+amounts show in the provider's own currency.
+
+```toml
+[accounts.gateway.balance]
+provider = "litellm"        # deepseek | moonshot | siliconflow | openrouter | litellm | usage
+limit_tokens = 50000000     # optional (usage needs at least one limit)
+limit_requests = 5000       # optional
+period = "month"            # day | week | month | total; default month
+low = 0.2                   # "low" below this remaining fraction
+low_amount = 10.0           # endpoint providers: "low" below this amount
+```
+
+The profile editor's account rows and `/usage` show the balance or usage
+(`$42.10`, `12.3M / 50M tokens this month`): yellow when low, red when
+exhausted, grey when stale. Opening either refreshes the cache in the
+background. A billing error marks the account exhausted; an exhausted account
+is skipped for workers (`balance exhausted`) and a low one scores lower.
+
 ### Worker routing
 
 Use `/profile create <name>` or `/profile edit [name]` to pick an
@@ -487,9 +512,46 @@ use `/profile show` for the full roster and availability details.
 
 | Work preference | Worker selection |
 |---|---|
-| **High Quality** | Curated Frontier models first, then all others, with qualified IDs breaking ties. |
-| **Fast** | Lowest measured mean complete response time first. Unmeasured models sort after measured ones; cold starts and ties use qualified-ID order. There is no automatic exploration. |
-| **Auto** | Uniformly random among workers that pass every guard (pool, project restriction, capabilities, disabled rules, health, account circuit, budget). No model call, service or history is involved: the pick is local. If the first candidate's endpoint cannot be resolved, Auto moves on at random among the rest. |
+| **Auto** | Balanced (default). Scores success, cost and speed; draws each candidate's success from its Beta posterior (Thompson sampling) and explores uniformly 5% of the time (`auto_explore`). |
+| **High Quality** | Capability first: tier and measured success dominate, cost and time barely count. |
+| **Economy** | Cost first: trades up to 0.4 expected success for the cheapest worker. Replaces Fast; `preference = "fast"` in an old profile is read as `economy`. |
+
+Every preference scores only workers that pass every guard (pool, project
+restriction, capabilities, disabled rules, health, account circuit, budget,
+exhausted balance). The score is local — no model call or service — and is
+`utility = p − λc·cost − λt·time − penalty`:
+
+- `p` is the smoothed success for the model: a Beta prior from its tier
+  (frontier 0.85, mid 0.70, small 0.60, unknown 0.65; strength 4) updated with
+  recorded dispatch outcomes, each weighted by a 30-day half-life. High Quality
+  and Economy use the posterior mean; Auto samples it.
+- `cost` is the catalogue cost tag × mean tokens per dispatch, and `time` the
+  mean dispatch duration, both normalised across the candidates.
+- `(λc, λt)` is `(0.05, 0.05)` for High Quality, `(0.20, 0.10)` for Auto and
+  `(0.40, 0.10)` for Economy.
+- `penalty` is `0.10 × load` (running and queued workers ÷ account
+  concurrency) plus `0.20 × low balance`.
+
+A dispatch outcome scores 1.0 for a fully completed run, `0.5 × k/n` for a
+partial one, 0.2 for a failed verify or merge conflict and 0 for a failure;
+a run that a later dispatch `supersedes` keeps 0.3 of its score. User stops,
+interrupted runs and account-level provider faults (billing, auth, connect)
+are not counted. Outcomes and daily usage per account are stored in
+`~/.nanopi/stats.db` (schema v3). `nanopi stats backfill-outcomes [dir]`
+(or `/stats backfill-outcomes`) imports finished agent archives, default
+`.nanopi/agents`, once; `nanopi stats outcomes [filter]` (or `/stats outcomes`)
+shows the smoothed success per account/model × difficulty.
+
+Each pick records a one-line reason in `brief.md` and the scrollback, for
+example `Auto: org/coder — success 0.91 (n=14) · beats org/big 0.93 (n=9) (costlier)`;
+`(explore)` and `(low balance)` mark exploration and balance pressure.
+`/profile edit` and the roster show each model's success rate.
+
+```toml
+[orchestrator]
+auto_explore = 0.05         # 0 disables exploration; 0..=1
+auto_strategy = "random"    # previous behaviour: uniform shuffle (default "scored")
+```
 
 A preference never selects the Orchestrator. The orchestrator model never picks
 worker models either: the agent tool has no `model` field while worker routing
@@ -533,8 +595,7 @@ cumulative microseconds by exact account/model. It measures successful provider
 responses from request start to first nonblank visible text (if any) and to
 complete response. Tool-only responses can contribute to completion time;
 private reasoning does not count as visible text. It stores no credentials,
-prompts or response content. Workers share the file safely, and Fast reads
-fresh samples at dispatch. Delete the JSON file to reset the averages.
+prompts or response content. Workers share the file safely. Delete the JSON file to reset the averages.
 
 The roster uses relative scores, not prices. Worker model, account, selection
 source and reason are recorded in
@@ -635,7 +696,7 @@ doesn't know to `custom`:
 
 ```json
 {
-  "generated_by": "0.18.9",
+  "generated_by": "0.19.0",
   "custom": [
     { "id": "some-new-model", "vendor": "openai", "context_window": 2000000 }
   ],
@@ -1331,7 +1392,8 @@ Host-side plugin state survives a reload, deliberately: the plugin's host-store 
 
 | Version | Status | Size | Notes |
 |---|---|---|---|
-| **v0.18.6** | current | 3.5 MB | /goal preflight alignment interview (confirmed agreement; `NANOPI_GOAL_CRITERIA` for headless runs); unattended `/goal` and `/loop` never open `ask_user`; bash tool 120 s default timeout with `timeout_secs` (1..=3600) and process-group kill; provider failure diagnostics and `(recorded failure: …)` health text; watchdog per-agent events, repeated-failure warnings and independent-model LLM check; status strip and slash-palette paste fixes; generic vision detection; latency stats in milliseconds; new `docs/environment.md` |
+| **v0.19.0** | current | — | Measured worker routing: dispatch outcomes (`supersedes`, stop source, daily usage) in `stats.db` v3, `nanopi stats backfill-outcomes` and `/stats outcomes`; scored Auto (Thompson sampling, 5% exploration), High Quality and Economy (replaces Fast) with a reason per pick; account balances and usage limits in the profile editor, `/usage` and routing; Claude prompt-cache breakpoints and worker cache hit rates; slim worker reports, status-strip thinking ticker, panel dialog view, rotating tips |
+| v0.18.6 | released | 3.5 MB | /goal preflight alignment interview (confirmed agreement; `NANOPI_GOAL_CRITERIA` for headless runs); unattended `/goal` and `/loop` never open `ask_user`; bash tool 120 s default timeout with `timeout_secs` (1..=3600) and process-group kill; provider failure diagnostics and `(recorded failure: …)` health text; watchdog per-agent events, repeated-failure warnings and independent-model LLM check; status strip and slash-palette paste fixes; generic vision detection; latency stats in milliseconds; new `docs/environment.md` |
 | v0.18.5 | released | 3.5 MB | Background review pipeline (hidden read-only reviewer, `review_queue`, ratings.db v4) replaces `review_agent`; `[feedback] enabled` / `/feedback on\|off` switch; background parallel/chain dispatch in the TUI; transient provider errors retried and failed workers auto-continue; images kept for routed Claude models |
 | v0.18.4 | released | 3.2 MB | Ratings evaluated per model (`/feedback models` summary, `/feedback recent` shows the model); agents strip phase labels (`▶ <command> · Ns`, `thinking · after …`, `replying`), wrapped long commands and last 3 completed tool calls |
 | v0.18.3 | released | 3.2 MB | `review_agent` checklist reviews (ratings.db v2); SystemOne decision integration with circuit breaker and fallback ladder; local decision history (ratings.db v3); standalone `tools/systemone-sync`; agent strip with redacted real commands and honest busy bar |

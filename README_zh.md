@@ -311,7 +311,7 @@ nanopi                           # 然后 /profile edit → 配置路由
 ```
 
 TUI 里对应的命令：`/account`、`/model`（只改本次会话编排者的模型；`/model refresh [账号]` 先重新拉取模型列表再打开选择器）、
-`/usage`（按账号和模型统计 worker token 用量和剩余预算）、`/agents`
+`/usage`（按账号和模型统计 worker token 用量、剩余预算和余额）、`/agents`
 （`show`、`merge`、`resolve`、`stop`）。
 
 `/account show <id>` 和 `nanopi account show <id>` 查看单个账号。发现状态只说明缓存或内置目录，不代表服务在线。`/account edit <id>` 和 `nanopi account edit <id>` 保留账号 ID 和 profile 引用；回车保留原值，端点和凭据输入不回显。更换 URL 来源（协议、主机或端口）时必须输入新密钥，或选择不同的环境变量/Keychain 条目。确认前不写入，不发网络探测。保存后请重启已打开的 nanopi 会话；正在运行的 worker 不受影响。
@@ -331,6 +331,26 @@ TUI 里对应的命令：`/account`、`/model`（只改本次会话编排者的�
 斜杠后面的部分是服务商真实的模型 ID，里面可以再有 `/`。启动参数和 `OPENAI_*`
 环境变量仍然可以覆盖端点；但要把某个账号的 URL 改掉，必须同时给出覆盖用的密钥，
 避免账号的密钥被悄悄发往别的 URL。
+
+### 余额与用量限额
+
+DeepSeek、Moonshot、硅基流动和 OpenRouter 的账号会用自己的密钥查询余额；没有配置时不会探测其他端点。
+自建网关必须写明 provider（LiteLLM 使用 `/key/info`）。没有余额接口的账号可以按用量累计：
+本周期记录的 token 和请求数对比你设定的限额。不需要单价，金额按服务商原币种显示。
+
+```toml
+[accounts.gateway.balance]
+provider = "litellm"        # deepseek | moonshot | siliconflow | openrouter | litellm | usage
+limit_tokens = 50000000     # 可选（usage 至少要一个限额）
+limit_requests = 5000       # 可选
+period = "month"            # day | week | month | total；默认 month
+low = 0.2                   # 剩余比例低于它算偏低
+low_amount = 10.0           # 有接口的厂商：金额低于它算偏低
+```
+
+profile 编辑器的账号行和 `/usage` 显示余额或用量（`$42.10`、`12.3M / 50M tokens this month`）：
+偏低为黄色，耗尽为红色，陈旧为灰色；打开时会在后台刷新缓存。遇到计费错误会把账号标为耗尽；
+耗尽的账号不再分配 worker（`balance exhausted`），余额偏低的账号评分降低。
 
 ### 自动迁移
 
@@ -387,9 +407,34 @@ Space 勾选，Ctrl+A 全选、Ctrl+R 清除当前过滤结果；Workers 为空�
 
 | 工作偏好 | Worker 选择方式 |
 |---|---|
-| High Quality | 内置名单中的 Frontier 模型优先，其他模型按完整 ID 排序。 |
-| Fast | 成功响应的平均完成耗时最短者优先；未测模型排在已测模型后，冷启动和平局按完整 ID 排序。 |
-| Auto | 在通过全部检查（模型池、项目限制、能力、禁用规则、健康状态、账号熔断、预算）的 worker 中均匀随机选择。不发起任何模型调用或外部服务请求，也不记录历史。首选 worker 的端点无法解析时，在其余合格 worker 中随机选择。 |
+| Auto | 平衡（默认）。综合成功率、成本和速度打分；成功率从各候选的 Beta 后验中抽样（Thompson 抽样），另有 5% 的概率均匀探索（`auto_explore`）。 |
+| High Quality | 能力优先：以 tier 和实测成功率为主，成本和耗时几乎不计。 |
+| Economy | 成本优先：为了最便宜的 worker，最多让出 0.4 的预期成功率。取代 Fast；旧 profile 里的 `preference = "fast"` 按 `economy` 处理。 |
+
+三种偏好都只给通过全部检查（模型池、项目限制、能力、禁用规则、健康状态、账号熔断、预算、余额耗尽）的
+worker 打分。打分在本地完成，不调用模型或外部服务，公式为 `utility = p − λc·cost − λt·time − penalty`：
+
+- `p` 是该模型的平滑成功率：按 tier 取 Beta 先验（frontier 0.85、mid 0.70、small 0.60、未知 0.65，强度 4），
+  再叠加已记录的 dispatch 结果，每条按 30 天半衰期加权。High Quality 和 Economy 用后验均值，Auto 抽样。
+- `cost` 是模型目录的成本标签 × 每次 dispatch 的平均 token，`time` 是 dispatch 平均耗时，二者都在候选间归一化。
+- `(λc, λt)`：High Quality `(0.05, 0.05)`，Auto `(0.20, 0.10)`，Economy `(0.40, 0.10)`。
+- `penalty` 为 `0.10 × 负载`（运行和排队中的 worker ÷ 账号并发）加 `0.20 × 余额偏低程度`。
+
+单次 dispatch 的得分：全部完成 1.0，部分完成 `0.5 × k/n`，验证失败或合并冲突 0.2，失败 0；
+被后续 dispatch 用 `supersedes` 重做的记录得分乘 0.3。用户手动停止、中断以及账号级故障（计费、鉴权、连接）不计入。
+结果和按账号的每日用量保存在 `~/.nanopi/stats.db`（schema v3）。`nanopi stats backfill-outcomes [目录]`
+（或 `/stats backfill-outcomes`）一次性导入已结束的 agent 归档，默认 `.nanopi/agents`；
+`nanopi stats outcomes [过滤]`（或 `/stats outcomes`）按账号/模型 × 难度显示平滑后的成功率。
+
+每次选择都会在 `brief.md` 和滚动区记录一行理由，例如
+`Auto: org/coder — success 0.91 (n=14) · beats org/big 0.93 (n=9) (costlier)`；
+`(explore)` 表示探索，`(low balance)` 表示余额偏低。`/profile edit` 和路由名单会显示各模型的成功率。
+
+```toml
+[orchestrator]
+auto_explore = 0.05         # 0 关闭探索；取值 0..=1
+auto_strategy = "random"    # 回到旧行为：均匀随机（默认 "scored"）
+```
 
 ```toml
 [orchestrator]
@@ -472,7 +517,7 @@ auto-compact 也只能退回到更粗糙的字符数阈值。底栏原来的 `(a
 
 ```json
 {
-  "generated_by": "0.18.9",
+  "generated_by": "0.19.0",
   "custom": [
     { "id": "some-new-model", "vendor": "openai", "context_window": 2000000 }
   ],
@@ -879,7 +924,8 @@ entry 是**模式**，不是主机名 —— 一个「抓模型给的任意 URL�
 
 | 版本 | 状态 | 体积 | 说明 |
 |---|---|---|---|
-| **v0.11.0** | 当前 | ~1.6 MB | WASM 扩展，带门控的 `host-fs-read` / `host-http-get`，以及插件注册的 slash 命令；Pi 生命周期钩子（`before_agent_start`、`turn_start`、`turn_end`、`message_end`）；流式中途转向；可配置的工具执行模式 |
+| **v0.19.0** | 当前 | — | 有依据的 worker 选模型：dispatch 结果（`supersedes`、停止来源、每日用量）写入 `stats.db` v3，`nanopi stats backfill-outcomes` 与 `/stats outcomes`；评分式 Auto（Thompson 抽样、5% 探索）、High Quality 与 Economy（取代 Fast），每次选择附理由；账号余额与用量限额进入 profile 编辑器、`/usage` 和路由；Claude prompt-cache 断点与 worker 缓存命中率；worker 报告精简、状态行思考滚动、面板对话视图、轮换提示 |
+| v0.11.0 | 已发布 | ~1.6 MB | WASM 扩展，带门控的 `host-fs-read` / `host-http-get`，以及插件注册的 slash 命令；Pi 生命周期钩子（`before_agent_start`、`turn_start`、`turn_end`、`message_end`）；流式中途转向；可配置的工具执行模式 |
 | v0.10.0 | 已发布 | 1.6 MB | 自定义 system prompt（`--system-prompt`、`SYSTEM.md`）；显式 `api_kind` 优先于 vendor 嗅探；`-p` 模式工具失败可读；发布产物 UPX 压缩 |
 | v0.9.x | 已发布 | ~3.9 MB | 首次运行向导，`/settings` + `/keybindings`，8 个 vendor 分发，重试封装（0.9.2–0.9.3）；v0.9.1 修了 v0.9.0 的 tool-loop bug |
 | v0.9.0 | 已发布 | ~4.0 MB | Skills（PI-parity），`--skill`/`--no-skills`，折叠 TUI 卡片，`UserPromptSubmit` hook |
