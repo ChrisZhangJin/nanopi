@@ -17,6 +17,20 @@
 # base_url = "https://gateway.example/v1"
 # key_env = "GATEWAY_API_KEY"
 
+# Optional balance / quota tracking. Accounts on api.deepseek.com,
+# moonshot.cn/.ai, siliconflow or openrouter.ai are queried with their own
+# key even without this section; self-hosted gateways must name the
+# provider explicitly (nothing is probed). Amounts show in the provider's
+# own currency. `usage` needs no endpoint: it compares this period's
+# recorded tokens/requests with the limits below.
+# [accounts.gateway.balance]
+# provider = "litellm"                   # deepseek | moonshot | siliconflow | openrouter | litellm | usage
+# limit_tokens = 50000000                # optional (required for usage: at least one limit)
+# limit_requests = 5000                  # optional
+# period = "month"                       # day | week | month | total; default month
+# low = 0.2                              # "low" below this remaining fraction; default 0.2
+# low_amount = 10.0                      # endpoint providers: "low" below this amount
+
 # macOS only: read the key from a Keychain generic password with this
 # service name, e.g. created with
 #   security add-generic-password -s nanopi.work -a nanopi -w

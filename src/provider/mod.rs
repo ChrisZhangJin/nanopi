@@ -1,6 +1,7 @@
 //! LLM provider adapters — OpenAI-compatible + Anthropic-native.
 
 pub mod anthropic;
+pub mod balance;
 #[cfg(test)]
 mod diag_tests;
 pub(crate) mod health;

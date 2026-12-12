@@ -135,6 +135,102 @@ pub struct Account {
     /// account. See `provider::prompt_cache_enabled`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_cache: Option<bool>,
+    /// Balance / usage-quota source. See `provider::balance`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub balance: Option<BalanceConfig>,
+}
+
+/// Balance providers with an official endpoint, plus `usage` (local
+/// token/request accounting against configured limits).
+pub const BALANCE_PROVIDERS: &[&str] =
+    &["deepseek", "moonshot", "siliconflow", "openrouter", "litellm", "usage"];
+pub const BALANCE_PERIODS: &[&str] = &["day", "week", "month", "total"];
+
+/// `[accounts.<id>.balance]`.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BalanceConfig {
+    /// deepseek | moonshot | siliconflow | openrouter | litellm | usage;
+    /// unset = inferred from the base_url host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_requests: Option<u64>,
+    /// day | week | month | total (default month).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub period: Option<String>,
+    /// Remaining fraction below which the account is "low" (default 0.2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub low: Option<f64>,
+    /// Endpoint providers: an amount below this is "low".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub low_amount: Option<f64>,
+}
+
+// `low`/`low_amount` are validated finite, so equality is reflexive.
+impl Eq for BalanceConfig {}
+
+impl BalanceConfig {
+    pub const DEFAULT_LOW: f64 = 0.2;
+    pub fn period(&self) -> &str {
+        self.period.as_deref().unwrap_or("month")
+    }
+    pub fn low(&self) -> f64 {
+        self.low.unwrap_or(Self::DEFAULT_LOW)
+    }
+    fn validate(&self) -> Result<(), String> {
+        if let Some(p) = &self.provider {
+            if !BALANCE_PROVIDERS.contains(&p.as_str()) {
+                return Err(format!("invalid balance.provider: expected one of {}", BALANCE_PROVIDERS.join(", ")));
+            }
+        }
+        if self.provider.as_deref() == Some("usage") && self.limit_tokens.is_none() && self.limit_requests.is_none() {
+            return Err("balance.provider = \"usage\" needs limit_tokens or limit_requests".into());
+        }
+        if self.limit_tokens == Some(0) || self.limit_requests == Some(0) {
+            return Err("balance limits must be positive".into());
+        }
+        if !BALANCE_PERIODS.contains(&self.period()) {
+            return Err("invalid balance.period: expected day, week, month or total".into());
+        }
+        if self.low.is_some_and(|l| !(0.0..=1.0).contains(&l)) {
+            return Err("balance.low must be between 0 and 1".into());
+        }
+        if self.low_amount.is_some_and(|a| !a.is_finite() || a < 0.0) {
+            return Err("balance.low_amount must be a non-negative number".into());
+        }
+        Ok(())
+    }
+}
+
+/// Balance provider implied by a base_url host, if it is a known vendor.
+pub fn infer_balance_provider(base_url: &str) -> Option<&'static str> {
+    let host = url::Url::parse(base_url).ok()?.host_str()?.to_ascii_lowercase();
+    let host = host.as_str();
+    if host.contains("deepseek.com") {
+        Some("deepseek")
+    } else if host.contains("moonshot.cn") || host.contains("moonshot.ai") {
+        Some("moonshot")
+    } else if host.contains("siliconflow") {
+        Some("siliconflow")
+    } else if host.contains("openrouter.ai") {
+        Some("openrouter")
+    } else {
+        None
+    }
+}
+
+impl Account {
+    /// The effective balance provider: explicit `balance.provider`, else
+    /// inferred from the host. `None` = do not query this account.
+    pub fn balance_provider(&self) -> Option<&str> {
+        self.balance
+            .as_ref()
+            .and_then(|b| b.provider.as_deref())
+            .or_else(|| infer_balance_provider(&self.base_url))
+    }
 }
 
 /// The `prompt_cache` override of the named account in `home`, if any.
@@ -173,6 +269,9 @@ impl Account {
         }
         if self.max_concurrency == Some(0) {
             return Err("max_concurrency must be positive".into());
+        }
+        if let Some(b) = &self.balance {
+            b.validate()?;
         }
         if self.key.is_some() && !localhost(&url) {
             return Err("inline key is only allowed for localhost accounts".into());
@@ -810,6 +909,56 @@ mod tests {
 
     fn no_env(_: &str) -> Option<String> {
         None
+    }
+
+    #[test]
+    fn balance_config_validates_and_infers_provider() {
+        let acct = |extra: &str| {
+            AccountStore::parse_file(&format!(
+                "[accounts.a]\nbase_url = 'https://gw.example/v1'\nkey_env = 'K'\n[accounts.a.balance]\n{extra}"
+            ))
+        };
+        let ok = acct("provider = 'usage'\nlimit_tokens = 5000\nperiod = 'week'\nlow = 0.1\n").unwrap();
+        let b = ok.accounts["a"].balance.clone().unwrap();
+        assert_eq!((b.period(), b.low(), b.limit_tokens), ("week", 0.1, Some(5000)));
+        assert_eq!(ok.accounts["a"].balance_provider(), Some("usage"));
+        let d = acct("provider = 'litellm'\n").unwrap();
+        let b = d.accounts["a"].balance.clone().unwrap();
+        assert_eq!((b.period(), b.low()), ("month", 0.2));
+        for bad in [
+            "provider = 'tencentcloud'\n",
+            "provider = 'usage'\n",
+            "provider = 'usage'\nlimit_tokens = 0\n",
+            "limit_requests = 0\n",
+            "low = 1.5\n",
+            "low = -0.1\n",
+            "period = 'year'\n",
+            "low_amount = -1.0\n",
+            "bogus = 1\n",
+        ] {
+            assert!(acct(bad).is_err(), "{bad}");
+        }
+        for (url, p) in [
+            ("https://api.deepseek.com", Some("deepseek")),
+            ("https://api.moonshot.cn/v1", Some("moonshot")),
+            ("https://api.moonshot.ai/v1", Some("moonshot")),
+            ("https://api.siliconflow.cn/v1", Some("siliconflow")),
+            ("https://openrouter.ai/api/v1", Some("openrouter")),
+            ("https://gw.example/v1", None),
+            ("https://api.openai.com/v1", None),
+        ] {
+            assert_eq!(infer_balance_provider(url), p, "{url}");
+            let a = Account { base_url: url.into(), ..Default::default() };
+            assert_eq!(a.balance_provider(), p);
+        }
+        // Explicit provider wins over inference; serialisation omits an absent section.
+        let a = Account {
+            base_url: "https://api.deepseek.com".into(),
+            balance: Some(BalanceConfig { provider: Some("litellm".into()), ..Default::default() }),
+            ..Default::default()
+        };
+        assert_eq!(a.balance_provider(), Some("litellm"));
+        assert!(!toml::to_string(&Account::default()).unwrap().contains("balance"));
     }
 
     #[test]
