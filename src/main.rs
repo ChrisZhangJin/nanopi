@@ -760,6 +760,13 @@ async fn main() -> ExitCode {
     // with a bare "No such device or address".
     let non_interactive = args.print || !std::io::stdin().is_terminal();
 
+    // Validate the shared model catalogue before creating a session,
+    // starting servers, or initializing the interactive terminal.
+    if let Err(e) = nanopi::model_catalogue::init(!non_interactive) {
+        eprintln!("error: {e:#}");
+        return ExitCode::from(1);
+    }
+
     // Per-command sudo policy for the bash tool. Probed once, before any
     // prompt is composed, so the system prompt and the gate agree.
     {

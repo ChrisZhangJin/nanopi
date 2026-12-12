@@ -10,11 +10,6 @@ use std::path::Path;
 use crate::event::Usage;
 use crate::models;
 
-/// Default context window fallback (in tokens) when the model's actual
-/// window is unknown. Matches PI's behavior: assume 128k to avoid hiding
-/// the context indicator entirely.
-pub const DEFAULT_CONTEXT_WINDOW: u32 = 128_000;
-
 /// Human-readable current-directory string, with `$HOME` folded to `~`.
 pub fn cwd_display(cwd: &Path) -> String {
     let s = cwd.to_string_lossy();
@@ -87,7 +82,7 @@ pub fn context_status(model: &str, chars: usize) -> (Option<f64>, String) {
             let pct = context_usage_percent(window, chars);
             (Some(pct), format!("{pct:.1}%/{}", models::fmt_tokens(window)))
         }
-        None => (None, format!("?/{}", models::fmt_tokens(DEFAULT_CONTEXT_WINDOW))),
+        None => (None, format!("?/{}", models::fmt_tokens(models::default_context_window()))),
     }
 }
 

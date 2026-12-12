@@ -10,11 +10,6 @@ use crate::agent::context::{AssistantBlock, ContentBlock, Context, ContextMessag
 use crate::agent::loop_::Provider;
 use crate::event::{AgentEvent, Usage};
 
-/// Fallback char-count threshold used when we don't know the model's
-/// context window (unknown model id). Roughly 25k tokens. Prefer the
-/// token-based check in `should_auto_compact` when a window is known.
-pub const MAX_CONTEXT_CHARS: usize = 100_000;
-
 /// Maximum space (in tokens) to keep between "current context" and the
 /// model's hard window when auto-compacting. Small windows reserve a
 /// quarter instead so the output reserve cannot consume all input.
@@ -56,17 +51,14 @@ const SUMMARIZER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3
 ///
 /// - When `context_window` is `Some(w)`: reserve at most a quarter of
 ///   the window, capped at `RESERVE_TOKENS` for larger models.
-/// - When it's `None` (unknown model): fall back to
-///   `estimated_chars >= MAX_CONTEXT_CHARS`.
+/// - Unknown models use the shared default from `models.json`.
 pub fn should_auto_compact(estimated_chars: usize, context_window: Option<u32>) -> bool {
     estimated_chars / CHARS_PER_TOKEN_ESTIMATE >= auto_compact_threshold(context_window)
 }
 
 pub(crate) fn auto_compact_threshold(context_window: Option<u32>) -> usize {
-    match context_window {
-        Some(window) => window.saturating_sub(RESERVE_TOKENS.min(window / 4)).max(1) as usize,
-        None => MAX_CONTEXT_CHARS / CHARS_PER_TOKEN_ESTIMATE,
-    }
+    let window = context_window.unwrap_or_else(crate::models::default_context_window);
+    window.saturating_sub(RESERVE_TOKENS.min(window / 4)).max(1) as usize
 }
 
 /// Use the same Unicode-aware estimate for triggering and splitting.
@@ -1121,9 +1113,10 @@ mod tests {
     }
 
     #[test]
-    fn should_auto_compact_falls_back_to_char_check_for_unknown_model() {
-        assert!(!should_auto_compact(99_000, None));
-        assert!(should_auto_compact(100_001, None));
+    fn should_auto_compact_uses_shared_default_for_unknown_model() {
+        assert!(!should_auto_compact(100_001, None));
+        assert!(!should_auto_compact(446_463, None));
+        assert!(should_auto_compact(446_464, None));
     }
 
     #[test]
@@ -1135,7 +1128,7 @@ mod tests {
     #[test]
     fn auto_compact_counts_chinese_and_tool_definitions_in_its_budget() {
         let mut ctx = Context::default();
-        ctx.push_user_text("中".repeat(24_000));
+        ctx.push_user_text("中".repeat(auto_compact_threshold(None) - 1_000));
         assert!(estimate_context_tokens(&ctx) < auto_compact_threshold(None));
         ctx.tools.push(crate::agent::context::ToolSpec {
             name: "read".into(),
@@ -1158,7 +1151,7 @@ mod tests {
         ctx.push_assistant_text("latest indivisible message ".repeat(4_000));
         assert!(find_compact_boundary(&ctx.messages, KEEP_RECENT_TOKENS).is_some());
         let before = serde_json::to_string(&ctx).unwrap();
-        assert!(prepare_compaction(&mut ctx, Some(auto_compact_threshold(None))).is_none());
+        assert!(prepare_compaction(&mut ctx, Some(auto_compact_threshold(Some(32_768)))).is_none());
         assert_eq!(serde_json::to_string(&ctx).unwrap(), before);
     }
 
@@ -1212,7 +1205,7 @@ mod tests {
         }
         let mut ctx = Context::default();
         ctx.push_user_text("请保留中文，不要改变原意。");
-        for _ in 0..20 {
+        for _ in 0..80 {
             ctx.push_assistant_text("x".repeat(8_000));
         }
         let threshold = auto_compact_threshold(None);

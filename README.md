@@ -371,8 +371,10 @@ profile leaves out. Names may use `A-Z a-z 0-9 - _` (up to 64 characters).
 nanopi needs a model's **context window** for two things: the usage bar in the
 status line, and deciding when to auto-compact the conversation. It ships a
 built-in table of ~163 models, but that table is baked into the binary — a model
-released after your build shows `?/128.0k` and auto-compaction falls back to a
-cruder char-count heuristic. The former footer suffix `(auto)` referred to
+released after your build shows `?/128.0k`; unknown models use the configured
+default window (128k unless `default_context_window` is changed) for status and
+auto-compaction. Set `default_context_window` in `models.json` to change that shared fallback. A known model always uses its own
+`context_window`. The former footer suffix `(auto)` referred to
 automatic context compaction, not thinking effort. Compaction still runs
 automatically; the footer now shows only the context bar (when it fits) and ratio.
 
@@ -382,10 +384,11 @@ doesn't know to `custom`:
 ```json
 {
   "generated_by": "0.17.5",
+  "default_context_window": 128000,
   "custom": [
     { "id": "some-new-model", "vendor": "openai", "context_window": 2000000 }
   ],
-  "builtin": [ "… the shipped table, for reference …" ]
+  "builtin": []
 }
 ```
 
@@ -403,9 +406,10 @@ models, while keeping your own. Edits made directly inside `builtin` work only w
 is ignored (even in `nanopi -p`, which cannot rewrite the file) and then replaced, so
 put anything you want to keep in `custom`.
 
-A malformed file is never overwritten — nanopi reports the line and falls back to the
-built-in table for that run. `nanopi -p` reads the file but never creates or refreshes
-it, so a scripted run has no side effects.
+A malformed or unreadable file is never overwritten — nanopi reports the path and
+error location, then exits with an error before starting the session. Fix the JSON and
+restart; it does not silently fall back. `nanopi -p` reads the file but never
+creates or refreshes it, so a scripted run has no side effects.
 
 To refresh the shipped table from source: `python3 scripts/gen-models.py <api.json>`
 (from [models.dev](https://models.dev/api.json)). It unions rather than replaces, so

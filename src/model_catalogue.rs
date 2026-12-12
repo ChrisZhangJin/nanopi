@@ -2,8 +2,8 @@
 //!
 //! The compiled-in table (`models::BUILTIN_MODELS`) ships inside the
 //! binary, so a model released after the build is invisible — its
-//! context window reads `?/128.0k` and auto-compaction falls back to a
-//! flat char threshold instead of the token-vs-window check. On a box
+//! context window reads `?/128.0k` and auto-compaction uses the configured
+//! default window. On a box
 //! with no connectivity, which is nanopi's whole premise, there was no
 //! way to fix that short of a rebuild.
 //!
@@ -22,12 +22,12 @@
 //! project-scoped catalogue would silently change the trust posture of
 //! every repo that adopted it. A context window is not worth that.
 //!
-//! Nothing here aborts startup. Only `config.toml` and `settings.toml`
-//! are fatal when malformed; a bad `models.json` degrades to the
-//! compiled table and says so.
+//! An existing invalid or unreadable file aborts startup without modifying it.
+//! A missing file uses the compiled catalogue and shared default window.
 
 use std::path::{Path, PathBuf};
 
+use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
 
 use crate::models::ModelInfo;
@@ -52,6 +52,9 @@ pub struct CatalogueFile {
     /// hand edit to it does not survive one — the `.bak` keeps it.
     #[serde(default, rename = "_comment", skip_serializing_if = "String::is_empty")]
     pub comment: String,
+    /// Window for unknown models; omitted means the compiled 128k default.
+    #[serde(default, deserialize_with = "configured_window", skip_serializing_if = "Option::is_none")]
+    pub default_context_window: Option<u32>,
     /// User-owned. Never rewritten by nanopi. Wins over `builtin`.
     #[serde(default)]
     pub custom: Vec<OwnedModel>,
@@ -63,6 +66,11 @@ pub struct CatalogueFile {
     /// never consulted otherwise.
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+// Omission means default; an explicit null is a configuration error.
+fn configured_window<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<u32>, D::Error> {
+    u32::deserialize(deserializer).map(Some)
 }
 
 const COMMENT: &str = "`builtin` is regenerated when nanopi's version changes (the previous file is \
@@ -78,10 +86,11 @@ pub struct CatalogueDiagnostic {
 }
 
 /// Outcome of [`load`]: the merged catalogue plus anything worth saying.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct LoadResult {
     /// `None` when nothing was loaded and the compiled table stands.
     pub merged: Option<Vec<ModelInfo>>,
+    pub default_context_window: u32,
     pub diagnostics: Vec<CatalogueDiagnostic>,
 }
 
@@ -156,6 +165,7 @@ fn fresh_file(
         custom,
         builtin: to_owned(compiled),
         extra,
+        default_context_window: Some(crate::models::DEFAULT_CONTEXT_WINDOW),
     }
 }
 
@@ -189,61 +199,80 @@ fn write_atomic(path: &Path, file: &CatalogueFile) -> std::io::Result<()> {
 ///   The file's old `builtin` is ignored for this run even when the
 ///   refresh could not happen (print mode, failed backup/write): only
 ///   compiled + `custom` apply
-/// - unparseable → **never overwrite**, diagnose, fall back
+/// - invalid or unreadable → **never overwrite**, return an error
 ///
 /// `allow_write` is false for print mode: a scripted run must not
 /// create files as a side effect. It still reads an existing file.
-pub fn load(path: &Path, compiled: &'static [ModelInfo], version: &str, allow_write: bool)
-    -> LoadResult
-{
+pub fn load(
+    path: &Path,
+    compiled: &'static [ModelInfo],
+    version: &str,
+    allow_write: bool,
+) -> anyhow::Result<LoadResult> {
     let mut diags = Vec::new();
 
     let raw = match std::fs::read_to_string(path) {
         Ok(t) => Some(t),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => {
-            diags.push(CatalogueDiagnostic {
-                message: format!("could not read ({e}); using the built-in catalogue"),
-                path: path.to_path_buf(),
-            });
-            return LoadResult { merged: None, diagnostics: diags };
+            return Err(e)
+                .with_context(|| format!("could not read models.json ({})", path.display()))
         }
     };
 
     let Some(text) = raw else {
         if allow_write {
-            if let Err(e) = write_atomic(path, &fresh_file(compiled, version, Vec::new(), Default::default())) {
+            if let Err(e) = write_atomic(
+                path,
+                &fresh_file(compiled, version, Vec::new(), Default::default()),
+            ) {
                 diags.push(CatalogueDiagnostic {
                     message: format!("could not write ({e}); using the built-in catalogue"),
                     path: path.to_path_buf(),
                 });
             }
         }
-        return LoadResult { merged: None, diagnostics: diags };
+        return Ok(LoadResult {
+            merged: None,
+            default_context_window: crate::models::DEFAULT_CONTEXT_WINDOW,
+            diagnostics: diags,
+        });
     };
 
-    let parsed: CatalogueFile = match serde_json::from_str(&text) {
-        Ok(f) => f,
-        Err(e) => {
-            // Refusing to clobber a file we cannot read is what keeps a
-            // typo from eating someone's additions.
-            diags.push(CatalogueDiagnostic {
-                message: format!(
-                    "invalid JSON at line {} ({e}); leaving it untouched and using the \
-                     built-in catalogue",
-                    e.line()
-                ),
-                path: path.to_path_buf(),
-            });
-            return LoadResult { merged: None, diagnostics: diags };
+    // Validate before any backup, refresh, or installation. Never recover from
+    // a broken user configuration by quietly changing the active model budget.
+    let parsed: CatalogueFile = serde_json::from_str(&text)
+        .with_context(|| format!("invalid models.json ({})", path.display()))?;
+    let default_context_window = parsed
+        .default_context_window
+        .unwrap_or(crate::models::DEFAULT_CONTEXT_WINDOW);
+    anyhow::ensure!(
+        default_context_window > 0,
+        "invalid models.json ({}): default_context_window must be greater than zero",
+        path.display()
+    );
+    for (section, entries) in [("custom", &parsed.custom), ("builtin", &parsed.builtin)] {
+        for (index, model) in entries.iter().enumerate() {
+            for (field, value) in [("id", &model.id), ("vendor", &model.vendor)] {
+                anyhow::ensure!(!value.trim().is_empty() && value.trim() == value,
+                    "invalid models.json ({}): {section}[{index}].{field} must be nonempty with no surrounding whitespace", path.display());
+            }
+            anyhow::ensure!(model.context_window > 0,
+                "invalid models.json ({}): {section}[{index}].context_window must be greater than zero", path.display());
         }
-    };
+    }
 
     if allow_write && parsed.generated_by != version {
         let bak = path.with_extension("json.bak");
         match std::fs::copy(path, &bak) {
             Ok(_) => {
-                let refreshed = fresh_file(compiled, version, parsed.custom.clone(), parsed.extra.clone());
+                let mut refreshed = fresh_file(
+                    compiled,
+                    version,
+                    parsed.custom.clone(),
+                    parsed.extra.clone(),
+                );
+                refreshed.default_context_window = Some(default_context_window);
                 match write_atomic(path, &refreshed) {
                     Ok(()) => diags.push(CatalogueDiagnostic {
                         message: format!(
@@ -251,7 +280,11 @@ pub fn load(path: &Path, compiled: &'static [ModelInfo], version: &str, allow_wr
                              {}); your {} custom {} kept",
                             bak.display(),
                             parsed.custom.len(),
-                            if parsed.custom.len() == 1 { "entry was" } else { "entries were" }
+                            if parsed.custom.len() == 1 {
+                                "entry was"
+                            } else {
+                                "entries were"
+                            }
                         ),
                         path: path.to_path_buf(),
                     }),
@@ -274,9 +307,16 @@ pub fn load(path: &Path, compiled: &'static [ModelInfo], version: &str, allow_wr
     // failed backup, a failed write), that block must not beat the
     // compiled windows — a stale wrong value would win. Only a matching
     // version lets a hand-edited `builtin` through.
-    let builtin: &[OwnedModel] =
-        if parsed.generated_by == version { &parsed.builtin } else { &[] };
-    LoadResult { merged: Some(merge_parts(compiled, builtin, &parsed.custom)), diagnostics: diags }
+    let builtin: &[OwnedModel] = if parsed.generated_by == version {
+        &parsed.builtin
+    } else {
+        &[]
+    };
+    Ok(LoadResult {
+        merged: Some(merge_parts(compiled, builtin, &parsed.custom)),
+        default_context_window,
+        diagnostics: diags,
+    })
 }
 
 /// Print load diagnostics, mirroring `build::print_skill_diagnostics`.
@@ -290,15 +330,24 @@ pub fn print_diagnostics(diags: &[CatalogueDiagnostic]) {
 ///
 /// The one call startup makes. A `None` path (no resolvable home) is
 /// not an error — the compiled table stands.
-pub fn init(allow_write: bool) {
+pub fn init(allow_write: bool) -> anyhow::Result<()> {
     let Some(path) = crate::paths::global_models_path() else {
-        return;
+        return Ok(());
     };
-    let res = load(&path, crate::models::builtin(), env!("CARGO_PKG_VERSION"), allow_write);
+    let res = load(
+        &path,
+        crate::models::builtin(),
+        env!("CARGO_PKG_VERSION"),
+        allow_write,
+    )?;
     print_diagnostics(&res.diagnostics);
     if let Some(merged) = res.merged {
-        crate::models::install(Box::leak(merged.into_boxed_slice()));
+        crate::models::install(
+            Box::leak(merged.into_boxed_slice()),
+            res.default_context_window,
+        );
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -368,20 +417,21 @@ mod tests {
     #[test]
     fn absent_file_is_written_with_the_builtin_table() {
         let p = tmp();
-        let res = load(&p, compiled(), "1.0.0", true);
+        let res = load(&p, compiled(), "1.0.0", true).unwrap();
         assert!(res.diagnostics.is_empty(), "{:?}", res.diagnostics);
         assert!(res.merged.is_none(), "nothing to merge on a fresh write");
         let f: CatalogueFile = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
         assert_eq!(f.generated_by, "1.0.0");
         assert_eq!(f.builtin.len(), 2);
         assert!(f.custom.is_empty());
+        assert_eq!(f.default_context_window, Some(crate::models::DEFAULT_CONTEXT_WINDOW));
         assert!(f.comment.contains("custom"));
     }
 
     #[test]
     fn print_mode_never_creates_the_file() {
         let p = tmp();
-        let res = load(&p, compiled(), "1.0.0", false);
+        let res = load(&p, compiled(), "1.0.0", false).unwrap();
         assert!(!p.exists(), "a scripted -p run must not create files");
         assert!(res.merged.is_none());
         assert!(res.diagnostics.is_empty());
@@ -390,9 +440,9 @@ mod tests {
     #[test]
     fn same_version_leaves_the_file_byte_identical() {
         let p = tmp();
-        load(&p, compiled(), "1.0.0", true);
+        load(&p, compiled(), "1.0.0", true).unwrap();
         let before = std::fs::read_to_string(&p).unwrap();
-        let res = load(&p, compiled(), "1.0.0", true);
+        let res = load(&p, compiled(), "1.0.0", true).unwrap();
         assert_eq!(std::fs::read_to_string(&p).unwrap(), before, "must not rewrite");
         assert!(res.merged.is_some());
         assert!(res.diagnostics.is_empty(), "{:?}", res.diagnostics);
@@ -403,7 +453,7 @@ mod tests {
     #[test]
     fn version_bump_backs_up_and_preserves_custom() {
         let p = tmp();
-        load(&p, compiled(), "1.0.0", true);
+        load(&p, compiled(), "1.0.0", true).unwrap();
         let mut f: CatalogueFile =
             serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
         f.custom.push(owned("my-model", "openai", 7));
@@ -414,13 +464,14 @@ mod tests {
             ModelInfo { id: "gpt-5", vendor: "openai", context_window: 400_000 },
             ModelInfo { id: "gpt-6", vendor: "openai", context_window: 2_000_000 },
         ];
-        let res = load(&p, newer, "2.0.0", true);
+        let res = load(&p, newer, "2.0.0", true).unwrap();
 
         let after: CatalogueFile =
             serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
         assert_eq!(after.generated_by, "2.0.0");
         assert_eq!(after.builtin.len(), 3, "new built-ins must land");
         assert_eq!(after.custom, vec![owned("my-model", "openai", 7)], "custom preserved verbatim");
+        assert_eq!(after.default_context_window, Some(crate::models::DEFAULT_CONTEXT_WINDOW));
 
         let bak: CatalogueFile =
             serde_json::from_str(&std::fs::read_to_string(p.with_extension("json.bak")).unwrap())
@@ -443,6 +494,7 @@ mod tests {
             custom: vec![owned("my-model", "openai", 7), owned("gpt-5.4", "openai", 4242)],
             builtin: vec![owned("gpt-5", "openai", 1_000_000), owned("dropped", "openai", 5)],
             extra: Default::default(),
+            default_context_window: Some(65_536),
         };
         std::fs::write(p, serde_json::to_string_pretty(&f).unwrap()).unwrap();
     }
@@ -460,7 +512,7 @@ mod tests {
         write_stale_file(&p);
         let before = std::fs::read_to_string(&p).unwrap();
 
-        let res = load(&p, compiled(), "2.0.0", false);
+        let res = load(&p, compiled(), "2.0.0", false).unwrap();
 
         assert_eq!(std::fs::read_to_string(&p).unwrap(), before, "print mode must not write");
         assert!(!p.with_extension("json.bak").exists());
@@ -481,7 +533,7 @@ mod tests {
         std::fs::create_dir(p.with_extension("json.bak")).unwrap();
         let before = std::fs::read_to_string(&p).unwrap();
 
-        let res = load(&p, compiled(), "2.0.0", true);
+        let res = load(&p, compiled(), "2.0.0", true).unwrap();
 
         assert_eq!(std::fs::read_to_string(&p).unwrap(), before, "left unchanged on a failed backup");
         assert_eq!(res.diagnostics.len(), 1, "{:?}", res.diagnostics);
@@ -501,7 +553,7 @@ mod tests {
         write_stale_file(&p);
         std::fs::create_dir(p.with_extension("json.tmp")).unwrap();
 
-        let res = load(&p, compiled(), "2.0.0", true);
+        let res = load(&p, compiled(), "2.0.0", true).unwrap();
 
         assert!(
             res.diagnostics.iter().any(|d| d.message.contains("could not refresh")),
@@ -528,7 +580,7 @@ mod tests {
         std::fs::write(&p, serde_json::to_string_pretty(&f).unwrap()).unwrap();
         let before = std::fs::read_to_string(&p).unwrap();
 
-        let res = load(&p, compiled(), "2.0.0", true);
+        let res = load(&p, compiled(), "2.0.0", true).unwrap();
 
         assert_eq!(std::fs::read_to_string(&p).unwrap(), before, "no rewrite on a match");
         let merged = res.merged.unwrap();
@@ -548,7 +600,7 @@ mod tests {
         )
         .unwrap();
 
-        load(&p, compiled(), "2.0.0", true);
+        load(&p, compiled(), "2.0.0", true).unwrap();
 
         let after: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
@@ -587,14 +639,71 @@ mod tests {
 
     /// A typo must never cost the user their additions.
     #[test]
-    fn malformed_file_is_left_untouched_and_falls_back() {
+    fn malformed_file_is_left_untouched_and_fails() {
         let p = tmp();
         std::fs::write(&p, "{ not json at all ").unwrap();
-        let res = load(&p, compiled(), "1.0.0", true);
+        let error = load(&p, compiled(), "1.0.0", true).unwrap_err();
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "{ not json at all ");
         assert!(!p.with_extension("json.bak").exists(), "no backup of a file we refused to touch");
-        assert!(res.merged.is_none(), "must fall back to the compiled table");
-        assert_eq!(res.diagnostics.len(), 1);
-        assert!(res.diagnostics[0].message.contains("invalid JSON"), "{:?}", res.diagnostics);
+        let message = format!("{error:#}");
+        assert!(message.contains("invalid models.json") && message.contains("line 1"), "{message}");
+    }
+
+    #[test]
+    fn configured_default_window_is_loaded_and_zero_is_rejected() {
+        let p = tmp();
+        std::fs::write(
+            &p,
+            r#"{"generated_by":"0.17.5","default_context_window":65536,"custom":[{"id":"qwen-custom","vendor":"qwen","context_window":131072}],"builtin":[]}"#,
+        ).unwrap();
+        let loaded = load(&p, compiled(), "0.17.5", false).unwrap();
+        assert_eq!(loaded.default_context_window, 65_536);
+        assert_eq!(window(loaded.merged.as_ref().unwrap(), "qwen-custom"), Some(131_072));
+
+        std::fs::write(
+            &p,
+            r#"{"generated_by":"0.17.5","default_context_window":0,"custom":[],"builtin":[]}"#,
+        ).unwrap();
+        let error = load(&p, compiled(), "0.17.5", false).unwrap_err();
+        assert!(format!("{error:#}").contains("default_context_window must be greater than zero"));
+    }
+
+    #[test]
+    fn invalid_fields_fail_before_refresh_without_changing_the_file() {
+        for bad in [
+            r#"{"default_context_window":null}"#,
+            r#"{"default_context_window":"131072"}"#,
+            r#"{"custom":[{"id":"bad","vendor":"qwen","context_window":0}]}"#,
+            r#"{"custom":[{"id":"bad","vendor":"qwen"}]}"#,
+            r#"{"custom":[{"id":" bad ","vendor":"qwen","context_window":131072}]}"#,
+            r#"{"custom":[{"id":"bad","vendor":"","context_window":131072}]}"#,
+        ] {
+            for allow_write in [false, true] {
+                let p = tmp();
+                std::fs::write(&p, bad).unwrap();
+                let error = load(&p, compiled(), "new-version", allow_write).unwrap_err();
+                assert!(format!("{error:#}").contains(&p.display().to_string()));
+                assert_eq!(std::fs::read_to_string(&p).unwrap(), bad);
+                assert!(!p.with_extension("json.bak").exists());
+            }
+        }
+    }
+
+    #[test]
+    fn unreadable_catalogue_is_fatal() {
+        let p = tmp();
+        std::fs::create_dir(&p).unwrap();
+        let error = load(&p, compiled(), "1.0.0", false).unwrap_err();
+        assert!(format!("{error:#}").contains("could not read models.json"));
+    }
+
+    #[test]
+    fn version_refresh_preserves_configured_default_window() {
+        let p = tmp();
+        write_stale_file(&p);
+        let loaded = load(&p, compiled(), "2.0.0", true).unwrap();
+        assert_eq!(loaded.default_context_window, 65_536);
+        let refreshed: CatalogueFile = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        assert_eq!(refreshed.default_context_window, Some(65_536));
     }
 }

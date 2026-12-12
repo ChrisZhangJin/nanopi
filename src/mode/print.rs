@@ -277,11 +277,6 @@ pub async fn run_print_mode(
     // to defaults quietly instead of double-reporting.
     let cfg_for_build = crate::config::load_config(&cwd).unwrap_or_default();
 
-    // Read `models.json` if the user has one, but never create or
-    // refresh it: a scripted `-p` run must not write files as a side
-    // effect. The TUI owns materialising it.
-    crate::model_catalogue::init(false);
-
     // Connect `mcp.json` servers and register their tools. A spawned
     // child agent is told apart by `agent_mode` (`--brief` /
     // `NANOPI_AGENT_ID`, both always set by `tool::agent`'s spawn) and

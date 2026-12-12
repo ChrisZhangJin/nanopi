@@ -722,14 +722,6 @@ pub async fn run_tui_mode(
     // without first paying for every MCP server's startup.
     let mut registry = tui_registry(&tools_allow, None).map_err(|e| anyhow::anyhow!("{e}"))?;
 
-    // Merge `<nanopi_home>/models.json` over the compiled catalogue,
-    // creating or refreshing it as needed. Must run before the Agent is
-    // built: `context_window` feeds both the status bar and
-    // auto-compaction, and a user's entry has to be in force from the
-    // first turn. Writes are allowed here (interactive); print mode
-    // passes false.
-    crate::model_catalogue::init(true);
-
     // Connect every `mcp.json` server and register their tools into the
     // standard registry. Before the Agent is built, so the tools are in
     // the prompt and the `tools` array from the first turn, and before

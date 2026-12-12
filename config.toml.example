@@ -404,14 +404,16 @@ base_url = "https://api.openai.com/v1"
 # nanopi needs a model's context window to show the usage bar and to
 # decide when to auto-compact. It ships a built-in table, but that table
 # is baked into the binary, so a model released after your build reads
-# `?/128.0k` and auto-compaction falls back to a cruder heuristic.
+# `?/128.0k`; unknown models use the same 128k default for status and
+# auto-compaction.
 #
 # On first interactive run nanopi writes `~/.nanopi/models.json`:
 #
 #   {
 #     "generated_by": "0.17.5",
+#     "default_context_window": 128000,
 #     "custom":  [],
-#     "builtin": [ { "id": "...", "vendor": "...", "context_window": 0 } ]
+#     "builtin": [ { "id": "...", "vendor": "...", "context_window": 131072 } ]
 #   }
 #
 # Add new models to `custom`:
@@ -422,7 +424,9 @@ base_url = "https://api.openai.com/v1"
 #
 # `custom` wins over `builtin` when the id matches, so it also fixes a
 # wrong window. Matching is a case-insensitive longest-prefix, so
-# `my-model` also covers `my-model-20260101`.
+# `my-model` also covers `my-model-20260101`. Unknown models use
+# `default_context_window` (128000 by default) for status and auto-compaction;
+# known models always use their configured `context_window`.
 #
 # `builtin` is regenerated whenever nanopi's version changes — the old
 # file is copied to `models.json.bak` first and your `custom` entries
@@ -433,9 +437,9 @@ base_url = "https://api.openai.com/v1"
 # which cannot rewrite the file) and then replaced; put anything you
 # want to keep in `custom`.
 #
-# A malformed file is never overwritten: nanopi says so and falls back
-# to the built-in table for that run. `nanopi -p` reads the file but
-# never creates or refreshes it.
+# A malformed or unreadable file is never overwritten: nanopi reports the path
+# and error location, then exits before starting the session. `nanopi -p` reads
+# the file but never creates or refreshes it.
 
 # ─── Orchestrator mode (v0.13) ──────────────────────────────────────
 #

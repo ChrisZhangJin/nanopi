@@ -4309,7 +4309,7 @@ mod tests {
                 "{}[User Messages]\n- [verbatim] {encoded}\n\n[Session Recall]\n- session_recall",
                 crate::agent::compact::PRIOR_SUMMARY_PREFIX,
             ));
-            for i in 0..80 {
+            for i in 0..480 {
                 agent
                     .context
                     .push_assistant_text(format!("earlier explanation {i} {}", "x".repeat(1_000)));
@@ -4427,7 +4427,7 @@ mod tests {
         agent.provider = Box::new(ToolRounds(calls.clone()));
         agent.context.system = Some("s".repeat(48_000));
         agent.context.push_user_text("请保留中文，不要改变原意。");
-        for i in 0..80 {
+        for i in 0..480 {
             agent
                 .context
                 .push_assistant_text(format!("earlier explanation {i} {}", "x".repeat(1_000)));

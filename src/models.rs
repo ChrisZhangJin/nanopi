@@ -59,7 +59,7 @@ fn lookup(model_id: &str) -> Option<&'static ModelInfo> {
 /// `/model` picker, agent validation — without any of them knowing the
 /// catalogue is no longer purely static.
 pub fn catalogue() -> &'static [ModelInfo] {
-    CATALOGUE.get().copied().unwrap_or(BUILTIN_MODELS)
+    CATALOGUE.get().map_or(BUILTIN_MODELS, |(models, _)| *models)
 }
 
 /// Install a merged catalogue for the rest of the process. Called once
@@ -73,8 +73,8 @@ pub fn catalogue() -> &'static [ModelInfo] {
 ///
 /// Returns whether it took effect, so a second call is a visible no-op
 /// rather than a silent one.
-pub fn install(models: &'static [ModelInfo]) -> bool {
-    CATALOGUE.set(models).is_ok()
+pub fn install(models: &'static [ModelInfo], default_context_window: u32) -> bool {
+    CATALOGUE.set((models, default_context_window)).is_ok()
 }
 
 /// The compiled-in table, ignoring any installed catalogue. The base
@@ -83,7 +83,14 @@ pub fn builtin() -> &'static [ModelInfo] {
     BUILTIN_MODELS
 }
 
-static CATALOGUE: std::sync::OnceLock<&'static [ModelInfo]> = std::sync::OnceLock::new();
+/// Default for an unknown model, shared by display and compaction.
+pub const DEFAULT_CONTEXT_WINDOW: u32 = 128_000;
+
+pub fn default_context_window() -> u32 {
+    CATALOGUE.get().map_or(DEFAULT_CONTEXT_WINDOW, |(_, window)| *window)
+}
+
+static CATALOGUE: std::sync::OnceLock<(&'static [ModelInfo], u32)> = std::sync::OnceLock::new();
 
 /// Every model we know `vendor` serves, sorted by id.
 ///

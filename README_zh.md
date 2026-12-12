@@ -275,8 +275,9 @@ TUI 中：
 
 nanopi 需要知道模型的 **context window**，用途有两个：状态栏的用量进度条，
 以及判断什么时候自动压缩（auto-compact）对话。内置表里有约 163 个模型，但
-它是编进二进制的——比你这个构建更晚发布的模型会显示 `?/128.0k`，
-auto-compact 也只能退回到更粗糙的字符数阈值。底栏原来的 `(auto)` 指自动压缩上下文，
+它是编进二进制的——比你这个构建更晚发布的模型会显示 `?/128.0k`。未知模型的
+状态栏和 auto-compact 共用 128k 默认窗口，可用 `default_context_window` 修改；
+目录中已知模型仍使用各自的 `context_window`。底栏原来的 `(auto)` 指自动压缩上下文，
 不是推理强度；现在省略这个标记，自动压缩行为不变。底栏只在服务商请求确实带有
 推理强度或预算时显示 `effort:<级别>` 或 `thinking:<token 数>`，不猜测服务商默认值。
 
@@ -286,10 +287,11 @@ auto-compact 也只能退回到更粗糙的字符数阈值。底栏原来的 `(a
 ```json
 {
   "generated_by": "0.17.5",
+  "default_context_window": 128000,
   "custom": [
     { "id": "some-new-model", "vendor": "openai", "context_window": 2000000 }
   ],
-  "builtin": [ "… 随版本发布的内置表，供参考 …" ]
+  "builtin": []
 }
 ```
 
@@ -304,7 +306,8 @@ nanopi 就能拿到新的内置模型，同时保住你自己加的条目。直�
 只在 `generated_by` 与当前版本一致时有效：升级之后旧的 `builtin` 会被忽略（即使在
 无法改写文件的 `nanopi -p` 里也一样），随后被替换，想长期保留就放进 `custom`。
 
-文件格式错误时**绝不覆盖**——nanopi 会报出错误所在行，并在本次运行回退到内置表。
+文件格式错误或无法读取时**绝不覆盖**——nanopi 会报告文件路径和错误位置，然后以错误退出，
+不会继续启动或静默回退。请修正 JSON 后重启。
 `nanopi -p` 只读取该文件，永远不会创建或刷新它，脚本化运行没有任何副作用。
 
 要从源头刷新内置表：`python3 scripts/gen-models.py <api.json>`
