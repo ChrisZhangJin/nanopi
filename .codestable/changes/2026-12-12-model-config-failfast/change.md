@@ -2,7 +2,7 @@
 doc_type: change
 kind: issue
 slug: 2026-12-12-model-config-failfast
-status: in-progress
+status: accepted
 phase: analyzed
 mode: standard
 model_route:
@@ -75,3 +75,16 @@ models统一存储目录与默认窗口，compact和状态栏均读取它。未�
 ## 6. 验收结果
 
 坏配置在main的模式分流处、TUI或脚本会话建立之前返回非零并打印 models.json 路径与 JSON 行列错误；不会改写该文件或调用模型服务。未知模型状态栏与自动compact共用配置默认窗口（默认128000），已知/自定义模型继续使用其单独的 context_window。更新中英文指南和配置示例。
+
+
+## 7. v0.17.5 打包与交付
+
+- 用户授权打包、提交并推送，版本保持 `0.17.5`。
+- 源码提交 `b578845`；main统一验证模型目录，两个模式不再重复初始化。
+- 调整后 `cargo test --locked --all-targets -- --test-threads=1` → 0；1782个库测试通过、1忽略，全部集成测试通过，日志 `/tmp/nanopi-model-final-push-all.log`。
+- 从干净隔离工作树 `/tmp/nanopi-release-0175-b578845` 构建，显式使用本机 Cargo 镜像配置与已有缓存：`cargo --config /home/aerostone/.cargo/config.toml build --frozen --release --target x86_64-unknown-linux-musl` → 0。
+- 二进制报告 `nanopi 0.17.5 (b578845, built 2026-12-12)`；无 `INTERP` 或 `NEEDED` 动态依赖。
+- `upx --best --lzma` → 0：7,341,576 → 2,493,972 字节；`upx -t`、`--version`、`--help` → 0。
+- 压缩产物冒烟 `/tmp/nanopi-release-model-smoke.py` → 0：缺逗号在脚本/真实伪终端模式均返回非零、显示路径和行列、文件不变、零HTTP连接；合法的三个自定义模型配置可完成一次本地SSE请求。
+- `dist/nanopi-v0.17.5-linux-x86_64-musl`、tar.gz及SHA-256文件与`dist/release-0.17.5/`副本已更新；两处校验通过，压缩包内容与二进制一致。
+- 原有TUI输出恢复改动仍保留在主工作区，未纳入源码提交或本次干净构建。dist沿用忽略规则，不加入Git。
