@@ -613,10 +613,9 @@ impl Agent {
     /// events so the UI can draw a scrollback marker. The manual
     /// `/compact` path passes None and drives its own feedback via
     /// the palette; the auto-trigger passes Some(&turn_tx).
-    /// Returns true if a pass actually ran. False means
-    /// `find_compact_boundary` found nothing to do — the whole context
-    /// already fits inside the verbatim tail budget — and the context is
-    /// byte-for-byte unchanged.
+    /// Returns true if a pass actually ran. False means no useful
+    /// summary boundary exists, or an automatic pass would reclaim too
+    /// little. Cheap tool-output pruning may already have occurred.
     ///
     /// The caller needs this to describe what happened: measuring
     /// `estimate_chars()` either side can't tell "compacted, and the
@@ -628,22 +627,17 @@ impl Agent {
         tx: Option<&mpsc::Sender<AgentEvent>>,
         reason: &str,
     ) -> bool {
-        use crate::agent::compact::compact;
+        use crate::agent::compact::{auto_compact_threshold, compact_prepared, prepare_compaction};
 
-        // Decide whether there is anything to do BEFORE announcing
-        // anything. `compact()` makes this same call internally and
-        // returns None when it comes back empty, but by then the
-        // `session_before_compact` hook has already fired — leaving a
-        // `before` with no matching `after` in every hook log, and no
-        // way for a hook author to tell that pair apart from a crash
-        // mid-compaction. The duplicated boundary scan is a walk over
-        // the message list; the honesty is worth it.
-        let Some(cut) = crate::agent::compact::find_compact_boundary(
-            &self.context.messages,
-            crate::agent::compact::KEEP_RECENT_TOKENS,
-        ) else {
+        // Plan once before announcing anything. A no-op must fire
+        // neither hook; the exact boundary/brief is reused below so
+        // automatic headroom checks and execution cannot disagree.
+        let auto_threshold = (reason == "threshold")
+            .then(|| auto_compact_threshold(crate::models::context_window(&self.model)));
+        let Some(plan) = prepare_compaction(&mut self.context, auto_threshold) else {
             return false;
         };
+        let cut = plan.replaced_count;
         // Live progress for the UI (`compact_progress`): from here until
         // the pass finishes, the TUI shows the bar and holds new input.
         let _pass = crate::agent::compact_progress::begin(reason, cut, self.context.estimate_chars());
@@ -690,12 +684,8 @@ impl Agent {
                 })
                 .await;
         }
-        // The boundary was there a moment ago and nothing has touched
-        // the context since, so this is not expected to be None.
-        let Some(result) = compact(&mut self.context, self.provider.as_ref()).await else {
-            crate::agent::compact_progress::abandon();
-            return false;
-        };
+        // Nothing has touched the context since planning.
+        let result = compact_prepared(&mut self.context, self.provider.as_ref(), plan).await;
 
         if let Some(tx) = tx {
             let _ = tx
@@ -754,14 +744,18 @@ impl Agent {
     }
 
     /// Threshold-gated version of `compact_now`. Called at the top of
-    /// each turn AND after each response completes (matching PI). Uses
-    /// the model's known context window when available, otherwise a
-    /// fixed char threshold. Returns true if a pass was run.
+    /// each turn, before each model request, AND after each response
+    /// completes. It always runs the cheap tool-output prune first, then
+    /// summarizes only if the context still exceeds the model threshold
+    /// and the plan makes meaningful room. Unknown models use a fixed
+    /// fallback token budget. Returns true if a pass was run.
     pub async fn maybe_compact(&mut self, tx: &mpsc::Sender<AgentEvent>) -> bool {
-        use crate::agent::compact::should_auto_compact;
-        let est_chars = self.context.estimate_chars();
+        use crate::agent::compact::{auto_compact_threshold, estimate_context_tokens};
+        // Incremental, no-LLM pruning lets old machine output leave the
+        // prompt between tool rounds instead of waiting for a full compact.
+        crate::agent::compact::prune_tool_outputs(&mut self.context);
         let window = crate::models::context_window(&self.model);
-        if !should_auto_compact(est_chars, window) {
+        if estimate_context_tokens(&self.context) < auto_compact_threshold(window) {
             return false;
         }
         // Over threshold but no boundary (a single message larger than
@@ -1334,6 +1328,12 @@ impl Agent {
                 }
                 (calls, done, assistant_text)
             });
+
+            // Tool results from the previous agent iteration have now
+            // entered the context. Prune stale output and run a full
+            // summary only if those lighter passes still leave us over
+            // the model's input threshold.
+            self.maybe_compact(tx).await;
 
             // Run one streaming assistant turn. To make Esc interrupt
             // immediately (PI's app.interrupt), race the HTTP stream
@@ -4248,12 +4248,12 @@ mod tests {
                     chars_after,
                     usage,
                 } => {
-                    assert!(!used_llm, "compaction should truncate locally");
+                    assert!(used_llm, "compaction should use the configured fake summarizer");
                     assert!(replaced_count > 0);
                     assert!(chars_before > 0);
                     assert!(chars_after > 0);
                     assert!(chars_after < chars_before, "compaction should reduce context size");
-                    assert!(usage.is_none(), "local compaction has no billed usage");
+                    assert!(usage.is_some(), "summarizer usage should be surfaced");
                     got_end = true;
                 }
                 _ => {}
@@ -4276,6 +4276,235 @@ mod tests {
         assert!(!fired);
         // Channel should be empty and closed → recv returns None.
         assert!(rx.recv().await.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn maybe_compact_leaves_headroom_and_does_not_repeat_after_small_tool_rounds() {
+        struct Unavailable;
+        #[async_trait::async_trait]
+        impl Provider for Unavailable {
+            fn id(&self) -> &'static str {
+                "unavailable"
+            }
+            async fn stream_turn(
+                &self,
+                _: &Context,
+                _: mpsc::Sender<AgentEvent>,
+            ) -> Result<Usage, String> {
+                Err("summarizer unavailable".into())
+            }
+        }
+        for model in ["custom-unknown-model", "qwen-max"] {
+            let (mut agent, _dir) = agent_for_compact_test("unused");
+            agent.provider = Box::new(Unavailable);
+            agent.model = model.into();
+            agent.context.system = Some("s".repeat(48_000));
+            let request = format!(
+                "请保留中文，不要翻译或改变原意。{}",
+                "requirement ".repeat(1_300)
+            );
+            let encoded = serde_json::to_string(&request).unwrap();
+            agent.context.push_user_text(format!(
+                "{}[User Messages]\n- [verbatim] {encoded}\n\n[Session Recall]\n- session_recall",
+                crate::agent::compact::PRIOR_SUMMARY_PREFIX,
+            ));
+            for i in 0..80 {
+                agent
+                    .context
+                    .push_assistant_text(format!("earlier explanation {i} {}", "x".repeat(1_000)));
+            }
+            let (tx, mut rx) = mpsc::channel(128);
+            assert!(
+                agent.maybe_compact(&tx).await,
+                "first compact should run for {model}"
+            );
+            assert!(
+                crate::agent::compact::estimate_context_tokens(&agent.context)
+                    < crate::agent::compact::auto_compact_threshold(crate::models::context_window(
+                        model
+                    )),
+                "{model}: compact must leave the context below its trigger; remaining {} chars",
+                agent.context.estimate_chars(),
+            );
+            assert!(
+                agent.context.flatten_range(0, 1).contains(&request),
+                "request must remain verbatim"
+            );
+            for i in 0..5 {
+                let id = format!("small-{i}");
+                agent.context.messages.push(ContextMessage::Assistant {
+                    content: vec![crate::agent::context::AssistantBlock::ToolCall {
+                        call: crate::agent::context::ToolCallBlock {
+                            id: id.clone(),
+                            name: "read".into(),
+                            arguments: json!({"path":"src/main.rs"}),
+                        },
+                    }],
+                });
+                agent
+                    .context
+                    .push_tool_result(&id, "small result".repeat(20), false);
+                assert!(
+                    !agent.maybe_compact(&tx).await,
+                    "{model}: repeated compact after tool round {i}"
+                );
+            }
+            drop(tx);
+            let mut passes = 0;
+            while let Some(event) = rx.recv().await {
+                if matches!(event, AgentEvent::CompactionStart { .. }) {
+                    passes += 1;
+                }
+            }
+            assert_eq!(passes, 1, "one full compact for {model}");
+        }
+    }
+
+    #[tokio::test]
+    async fn run_turn_compacts_once_across_multiple_tool_requests_with_a_large_fixed_prompt() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        struct ToolRounds(Arc<AtomicUsize>);
+        #[async_trait::async_trait]
+        impl Provider for ToolRounds {
+            fn id(&self) -> &'static str {
+                "compact-tool-rounds"
+            }
+            async fn stream_turn(
+                &self,
+                ctx: &Context,
+                tx: mpsc::Sender<AgentEvent>,
+            ) -> Result<Usage, String> {
+                if ctx
+                    .system
+                    .as_deref()
+                    .is_some_and(|s| s.starts_with("You compress conversations."))
+                {
+                    return Err("force local fallback".into());
+                }
+                assert!(
+                    crate::agent::compact::estimate_context_tokens(ctx)
+                        < crate::agent::compact::auto_compact_threshold(None)
+                );
+                let n = self.0.fetch_add(1, Ordering::SeqCst);
+                if n < 5 {
+                    tx.send(AgentEvent::ToolCall {
+                        content_index: 0,
+                        call: ToolCall {
+                            id: format!("round-{n}"),
+                            name: "ls".into(),
+                            arguments: json!({"path":"."}),
+                        },
+                    })
+                    .await
+                    .unwrap();
+                } else {
+                    tx.send(AgentEvent::TextDelta {
+                        content_index: 0,
+                        text: "完成，保留中文原意".into(),
+                    })
+                    .await
+                    .unwrap();
+                }
+                tx.send(AgentEvent::Done {
+                    finish_reason: if n < 5 {
+                        FinishReason::ToolCalls
+                    } else {
+                        FinishReason::Stop
+                    },
+                    usage: Usage::default(),
+                })
+                .await
+                .unwrap();
+                Ok(Usage::default())
+            }
+        }
+        let (mut agent, _dir) = agent_for_compact_test("unused");
+        let calls = Arc::new(AtomicUsize::new(0));
+        agent.provider = Box::new(ToolRounds(calls.clone()));
+        agent.context.system = Some("s".repeat(48_000));
+        agent.context.push_user_text("请保留中文，不要改变原意。");
+        for i in 0..80 {
+            agent
+                .context
+                .push_assistant_text(format!("earlier explanation {i} {}", "x".repeat(1_000)));
+        }
+        let (tx, mut rx) = mpsc::channel(64);
+        let drain = tokio::spawn(async move {
+            let mut passes = 0;
+            while let Some(event) = rx.recv().await {
+                if matches!(event, AgentEvent::CompactionStart { .. }) {
+                    passes += 1;
+                }
+            }
+            passes
+        });
+        assert_eq!(
+            agent
+                .run_turn("继续检查目录", &tx, None, None)
+                .await
+                .unwrap(),
+            "完成，保留中文原意"
+        );
+        drop(tx);
+        assert_eq!(drain.await.unwrap(), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 6);
+        assert!(agent
+            .context
+            .flatten_range(0, 1)
+            .contains("请保留中文，不要改变原意。"));
+        for n in 0..5 {
+            assert!(agent.context.messages.iter().any(|m| matches!(m,
+                ContextMessage::Tool { tool_call_id, is_error: false, .. } if tool_call_id == &format!("round-{n}")
+            )));
+        }
+    }
+
+    #[tokio::test]
+    async fn maybe_compact_prunes_old_tool_output_before_threshold_check() {
+        let (mut agent, dir) = agent_for_compact_test("SUMMARY");
+        agent.model = "claude-opus-4-7".into();
+        agent.context.push_user_text("保留我的要求原文，不要改写。");
+        agent.context.messages.push(crate::agent::context::ContextMessage::Assistant {
+            content: vec![crate::agent::context::AssistantBlock::ToolCall {
+                call: crate::agent::context::ToolCallBlock {
+                    id: "old-output".into(),
+                    name: "bash".into(),
+                    arguments: serde_json::json!({"command":"old command"}),
+                },
+            }],
+        });
+        agent.context.push_tool_result("old-output", "old output ".repeat(120_000), false);
+        agent.context.messages.push(crate::agent::context::ContextMessage::Assistant {
+            content: vec![crate::agent::context::AssistantBlock::ToolCall {
+                call: crate::agent::context::ToolCallBlock {
+                    id: "recent-output".into(),
+                    name: "read".into(),
+                    arguments: serde_json::json!({"path":"src/lib.rs"}),
+                },
+            }],
+        });
+        agent.context.push_tool_result("recent-output", "recent output ".repeat(45_000), false);
+
+        let (tx, mut rx) = mpsc::channel::<AgentEvent>(16);
+        let fired = agent.maybe_compact(&tx).await;
+        drop(tx);
+
+        assert!(!fired, "pruning alone should leave this context under its model limit");
+        assert!(agent.context.messages.iter().any(|message| matches!(
+            message,
+            ContextMessage::Tool { tool_call_id, content, .. }
+                if tool_call_id == "old-output" && content.starts_with("[older successful tool output omitted;")
+        )));
+        assert!(agent.context.messages.iter().any(|message| matches!(
+            message,
+            ContextMessage::Tool { tool_call_id, content, .. }
+                if tool_call_id == "recent-output" && content.starts_with("recent output ")
+        )));
+        assert!(rx.recv().await.is_none(), "pruning alone emits no full-compaction events");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

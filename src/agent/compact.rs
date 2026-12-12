@@ -15,8 +15,10 @@ use crate::event::{AgentEvent, Usage};
 /// token-based check in `should_auto_compact` when a window is known.
 pub const MAX_CONTEXT_CHARS: usize = 100_000;
 
-/// Space (in tokens) to keep between "current context" and the model's
-/// hard window when auto-compacting. Matches PI (see
+/// Maximum space (in tokens) to keep between "current context" and the
+/// model's hard window when auto-compacting. Small windows reserve a
+/// quarter instead so the output reserve cannot consume all input.
+/// Matches PI's upper bound (see
 /// `packages/coding-agent/src/core/compaction/compaction.ts:134`).
 pub const RESERVE_TOKENS: u32 = 16_384;
 
@@ -27,7 +29,8 @@ pub const RESERVE_TOKENS: u32 = 16_384;
 pub const CHARS_PER_TOKEN_ESTIMATE: usize = 4;
 
 /// Approximate token budget for the trailing "keep verbatim" tail.
-/// Matches PI's `keepRecentTokens = 20000`
+/// The manual default and automatic upper bound. Matches PI's
+/// `keepRecentTokens = 20000`
 /// (`packages/coding-agent/src/core/compaction/compaction.ts:135`). We
 /// walk backwards from the newest message, accumulating estimated
 /// tokens, and cut once we've kept ~this many.
@@ -40,20 +43,50 @@ pub const CHARS_PER_TOKEN_ESTIMATE: usize = 4;
 /// that shape).
 pub const KEEP_RECENT_TOKENS: usize = 20_000;
 
+/// Remove bulky, superseded tool payloads before collapsing conversation
+/// turns. Newer results stay available in context; session JSONL remains the
+/// recovery source for omitted results.
+pub const PRUNE_TOOL_KEEP_TOKENS: usize = 40_000;
+pub const PRUNE_TOOL_MIN_RECLAIM_TOKENS: usize = 20_000;
+const PRUNED_TOOL_MARKER_PREFIX: &str = "[older successful tool output omitted;";
+const MAX_USER_VERBATIM_CHARS: usize = 32_000;
+const SUMMARIZER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Decide whether an auto-compact should fire.
 ///
-/// - When `context_window` is `Some(w)`: fire if
-///   `estimated_tokens + RESERVE_TOKENS > w`. This matches PI.
+/// - When `context_window` is `Some(w)`: reserve at most a quarter of
+///   the window, capped at `RESERVE_TOKENS` for larger models.
 /// - When it's `None` (unknown model): fall back to
 ///   `estimated_chars >= MAX_CONTEXT_CHARS`.
 pub fn should_auto_compact(estimated_chars: usize, context_window: Option<u32>) -> bool {
+    estimated_chars / CHARS_PER_TOKEN_ESTIMATE >= auto_compact_threshold(context_window)
+}
+
+pub(crate) fn auto_compact_threshold(context_window: Option<u32>) -> usize {
     match context_window {
-        Some(window) => {
-            let est_tokens = (estimated_chars / CHARS_PER_TOKEN_ESTIMATE) as u32;
-            est_tokens.saturating_add(RESERVE_TOKENS) > window
-        }
-        None => estimated_chars >= MAX_CONTEXT_CHARS,
+        Some(window) => window.saturating_sub(RESERVE_TOKENS.min(window / 4)).max(1) as usize,
+        None => MAX_CONTEXT_CHARS / CHARS_PER_TOKEN_ESTIMATE,
     }
+}
+
+/// Use the same Unicode-aware estimate for triggering and splitting.
+/// Include tool definitions: they occupy input space on every request.
+pub(crate) fn estimate_context_tokens(ctx: &Context) -> usize {
+    fixed_context_tokens(ctx) + ctx.messages.iter().map(message_tokens).sum::<usize>()
+}
+
+fn fixed_context_tokens(ctx: &Context) -> usize {
+    let system = ctx.system.as_deref().map_or(0, estimate_text_tokens);
+    system
+        + ctx
+            .tools
+            .iter()
+            .map(|tool| {
+                estimate_text_tokens(&tool.name)
+                    + estimate_text_tokens(&tool.description)
+                    + estimate_text_tokens(&tool.parameters.to_string())
+            })
+            .sum::<usize>()
 }
 
 /// System prompt used to drive the summarization LLM call.
@@ -73,6 +106,8 @@ Use this EXACT format:\n\n\
 ## Goal\n\
 [What is the user trying to accomplish? Can be multiple items if the \
 session covers different tasks.]\n\n\
+## User Requests (verbatim)\n\
+- [Quote load-bearing user requests exactly; preserve language and negations]\n\n\
 ## Constraints & Preferences\n\
 - [Any constraints, preferences, or requirements mentioned by user]\n\
 - [Or \"(none)\" if none were mentioned]\n\n\
@@ -90,9 +125,13 @@ session covers different tasks.]\n\n\
 ## Critical Context\n\
 - [Any data, examples, or references needed to continue]\n\
 - [Or \"(none)\" if not applicable]\n\n\
-Keep each section concise. Preserve exact file paths, function \
-names, and error messages. Output only the summary — no preamble, no \
-meta-commentary.";
+Keep each section concise. Write the summary in the primary language used \
+by the user. Do not translate or normalize user requirements, negations, \
+preferences, code, paths, commands, or error messages. Preserve exact file \
+paths, function names, and error messages. Do not create or alter the \
+\"## Exact User Messages (source quotes)\" section; it is appended verbatim \
+by the runtime. Output only the summary — no \
+preamble, no meta-commentary.";
 
 /// System prompt for INCREMENTAL compaction — when the context already
 /// contains a prior summary from an earlier compact pass, merge the
@@ -114,6 +153,8 @@ Update the existing structured summary with new information. RULES:\n\
 Use this EXACT format:\n\n\
 ## Goal\n\
 [Preserve existing goals, add new ones if the task expanded]\n\n\
+## User Requests (verbatim)\n\
+- [Preserve existing exact user requests and add new load-bearing ones]\n\n\
 ## Constraints & Preferences\n\
 - [Preserve existing, add new ones discovered]\n\n\
 ## Progress\n\
@@ -129,8 +170,12 @@ Use this EXACT format:\n\n\
 1. [Update based on current state]\n\n\
 ## Critical Context\n\
 - [Preserve important context, add new if needed]\n\n\
-Keep each section concise. Preserve exact file paths, function \
-names, and error messages. Output only the updated summary.";
+Keep each section concise. Write the summary in the primary language used \
+by the user. Do not translate or normalize user requirements, negations, \
+preferences, code, paths, commands, or error messages. Preserve exact file \
+paths, function names, and error messages. Preserve the runtime-appended \
+\"## Exact User Messages (source quotes)\" section verbatim. Output only the \
+updated summary.";
 
 /// Result of one successful compaction pass.
 #[derive(Debug, Clone)]
@@ -155,8 +200,8 @@ pub struct CompactionResult {
     pub usage: Option<Usage>,
 }
 
-/// Approximate token cost of a single message. Chars/4, matching
-/// `Context::estimate_chars` on the whole context. Used by
+/// Approximate token cost of a single message, using the same
+/// Unicode-aware estimate as the automatic trigger. Used by
 /// `find_compact_boundary` to accumulate a tail budget.
 fn message_tokens(m: &ContextMessage) -> usize {
     let mut n = 0usize;
@@ -164,7 +209,7 @@ fn message_tokens(m: &ContextMessage) -> usize {
         ContextMessage::User { content } => {
             for b in content {
                 if let ContentBlock::Text { text } = b {
-                    n += text.len();
+                    n += estimate_text_tokens(text);
                 }
             }
         }
@@ -172,18 +217,117 @@ fn message_tokens(m: &ContextMessage) -> usize {
             for b in content {
                 match b {
                     AssistantBlock::Text { text } | AssistantBlock::Thinking { text } => {
-                        n += text.len();
+                        n += estimate_text_tokens(text);
                     }
                     AssistantBlock::ToolCall { call } => {
-                        n += call.name.len();
-                        n += call.arguments.to_string().len();
+                        n += estimate_text_tokens(&call.name);
+                        n += estimate_text_tokens(&call.arguments.to_string());
                     }
                 }
             }
         }
-        ContextMessage::Tool { content, .. } => n += content.len(),
+        ContextMessage::Tool { content, .. } => n += estimate_text_tokens(content),
     }
-    n / CHARS_PER_TOKEN_ESTIMATE
+    n
+}
+
+/// Estimate English/code at four ASCII characters per token while counting
+/// each non-ASCII scalar as at least one token. The old byte-length estimate
+/// undercounted Chinese and other multibyte scripts in the pruning window.
+fn estimate_text_tokens(text: &str) -> usize {
+    let (ascii, non_ascii) = text.chars().fold((0usize, 0usize), |(ascii, other), c| {
+        if c.is_ascii() {
+            (ascii.saturating_add(1), other)
+        } else {
+            (ascii, other.saturating_add(1))
+        }
+    });
+    ascii
+        .div_ceil(CHARS_PER_TOKEN_ESTIMATE)
+        .saturating_add(non_ascii)
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ToolPruneResult {
+    pub outputs: usize,
+    pub reclaimed_chars: usize,
+}
+
+fn prunable_tool_indices(messages: &[ContextMessage]) -> (Vec<usize>, usize, usize) {
+    let mut protected_tokens = 0usize;
+    let mut candidates = Vec::new();
+    let mut reclaim_chars = 0usize;
+    let mut reclaim_tokens = 0usize;
+    for (index, message) in messages.iter().enumerate().rev() {
+        let ContextMessage::Tool {
+            tool_call_id,
+            content,
+            is_error,
+            images,
+        } = message
+        else {
+            continue;
+        };
+        // Errors are load-bearing: the model needs the failure and its
+        // surrounding arguments to avoid repeating a bad call.
+        if *is_error || !images.is_empty() || content.starts_with(PRUNED_TOOL_MARKER_PREFIX) {
+            continue;
+        }
+        let tokens = estimate_text_tokens(content).max(1);
+        if protected_tokens < PRUNE_TOOL_KEEP_TOKENS {
+            protected_tokens = protected_tokens.saturating_add(tokens);
+        } else {
+            candidates.push(index);
+            reclaim_chars = reclaim_chars.saturating_add(
+                content
+                    .len()
+                    .saturating_sub(pruned_tool_marker(tool_call_id).len()),
+            );
+            reclaim_tokens = reclaim_tokens.saturating_add(
+                tokens.saturating_sub(estimate_text_tokens(&pruned_tool_marker(tool_call_id))),
+            );
+        }
+    }
+    (candidates, reclaim_chars, reclaim_tokens)
+}
+
+pub fn prunable_tool_output_count(messages: &[ContextMessage]) -> usize {
+    let (indices, _, reclaim_tokens) = prunable_tool_indices(messages);
+    if reclaim_tokens >= PRUNE_TOOL_MIN_RECLAIM_TOKENS {
+        indices.len()
+    } else {
+        0
+    }
+}
+
+/// Elide old successful tool payloads while keeping every message boundary,
+/// user request, assistant response, tool call, and error result intact.
+/// The session JSONL remains the lossless source for the omitted text.
+pub fn prune_tool_outputs(ctx: &mut Context) -> Option<ToolPruneResult> {
+    let (indices, reclaim_chars, reclaim_tokens) = prunable_tool_indices(&ctx.messages);
+    if reclaim_tokens < PRUNE_TOOL_MIN_RECLAIM_TOKENS {
+        return None;
+    }
+    for index in &indices {
+        if let ContextMessage::Tool {
+            tool_call_id,
+            content,
+            ..
+        } = &mut ctx.messages[*index]
+        {
+            *content = pruned_tool_marker(tool_call_id);
+        }
+    }
+    Some(ToolPruneResult {
+        outputs: indices.len(),
+        reclaimed_chars: reclaim_chars,
+    })
+}
+
+fn pruned_tool_marker(tool_call_id: &str) -> String {
+    format!(
+        "{PRUNED_TOOL_MARKER_PREFIX} tool_call_id={tool_call_id}; retrieve the original result from session_recall]\n"
+    )
 }
 
 /// True when it's safe to start the KEPT segment at this message. A
@@ -196,7 +340,6 @@ fn is_valid_cut_point(m: &ContextMessage) -> bool {
     !matches!(m, ContextMessage::Tool { .. })
 }
 
-const BRIEF_USER_MESSAGES: usize = 15;
 const BRIEF_FILES_PER_KIND: usize = 12;
 const BRIEF_TRANSCRIPT_LINES: usize = 40;
 const BRIEF_TOOL_ERRORS: usize = 8;
@@ -221,6 +364,22 @@ fn add_recent(items: &mut Vec<String>, value: String, keep: usize) {
     items.push(value);
     if items.len() > keep {
         items.drain(..items.len() - keep);
+    }
+}
+
+fn add_user_verbatim(items: &mut Vec<String>, value: String) {
+    if value.is_empty()
+        || items
+            .iter()
+            .any(|item| item == "(additional user messages omitted; use session_recall)")
+    {
+        return;
+    }
+    let used: usize = items.iter().map(String::len).sum();
+    if used.saturating_add(value.len()) <= MAX_USER_VERBATIM_CHARS {
+        items.push(value);
+    } else {
+        items.push("(additional user messages omitted; use session_recall)".into());
     }
 }
 
@@ -266,20 +425,25 @@ fn one_line(text: &str, max: usize) -> String {
 }
 
 fn section_items(summary: &str, title: &str) -> Vec<String> {
-    let heading = format!("[{title}]");
+    let legacy_heading = format!("[{title}]");
+    let markdown_heading = format!("## {title}");
     let mut lines = summary.lines();
-    if !lines.any(|line| line.trim() == heading) {
+    if !lines.any(|line| {
+        let line = line.trim();
+        line == legacy_heading || line == markdown_heading
+    }) {
         return Vec::new();
     }
     let mut items = Vec::new();
     for line in lines {
-        if line.starts_with('[') && line.ends_with(']') {
+        let trimmed = line.trim();
+        if (trimmed.starts_with('[') && trimmed.ends_with(']')) || trimmed.starts_with("## ") {
             break;
         }
-        if let Some(item) = line.strip_prefix("- ") {
+        if let Some(item) = trimmed.strip_prefix("- ") {
             items.push(item.to_string());
-        } else if !line.trim().is_empty() {
-            items.push(line.trim().to_string());
+        } else if !trimmed.is_empty() {
+            items.push(trimmed.to_string());
         }
     }
     items
@@ -305,8 +469,20 @@ fn message_path(value: &serde_json::Value) -> Option<&str> {
 fn collect_brief(messages: &[ContextMessage], previous: Option<&str>) -> String {
     let mut brief = Brief::default();
     if let Some(previous) = previous {
-        for item in section_items(previous, "User Messages") {
-            add_recent(&mut brief.user, one_line(&item, 240), BRIEF_USER_MESSAGES);
+        for item in section_items(previous, "User Messages")
+            .into_iter()
+            .chain(section_items(
+                previous,
+                "Exact User Messages (source quotes)",
+            ))
+        {
+            if let Some(encoded) = item.strip_prefix("[verbatim] ") {
+                if let Ok(text) = serde_json::from_str::<String>(encoded) {
+                    add_user_verbatim(&mut brief.user, text);
+                    continue;
+                }
+            }
+            add_user_verbatim(&mut brief.user, one_line(&item, 240));
         }
         for item in section_items(previous, "Recent Transcript") {
             add_recent(
@@ -347,12 +523,13 @@ fn collect_brief(messages: &[ContextMessage], previous: Option<&str>) -> String 
     for message in messages {
         match message {
             ContextMessage::User { content } => {
-                let text = one_line(&context_text(content), 240);
+                let text = context_text(content);
                 if !text.is_empty() {
-                    add_recent(&mut brief.user, text.clone(), BRIEF_USER_MESSAGES);
+                    add_user_verbatim(&mut brief.user, text.clone());
+                    let preview = one_line(&text, 240);
                     add_recent(
                         &mut brief.transcript,
-                        format!("[user] {text}"),
+                        format!("[user] {preview}"),
                         BRIEF_TRANSCRIPT_LINES,
                     );
                 }
@@ -454,7 +631,12 @@ fn collect_brief(messages: &[ContextMessage], previous: Option<&str>) -> String 
     if !brief.user.is_empty() {
         out.push_str("[User Messages]\n");
         for item in &brief.user {
-            out.push_str(&format!("- {item}\n"));
+            if item == "(additional user messages omitted; use session_recall)" {
+                out.push_str(&format!("- {item}\n"));
+            } else {
+                let encoded = serde_json::to_string(item).unwrap_or_else(|_| format!("{item:?}"));
+                out.push_str(&format!("- [verbatim] {encoded}\n"));
+            }
         }
         out.push('\n');
     }
@@ -473,7 +655,26 @@ fn collect_brief(messages: &[ContextMessage], previous: Option<&str>) -> String 
         out.push_str("- Correct the arguments using the error above; do not repeat an identical failing call.\n\n");
     }
     out.push_str("[Session Recall]\n");
-    out.push_str("- The complete earlier transcript, including original user text, tool arguments, and results, remains in this session file. Use session_recall with {} to read the 5 most recent entries, {\"limit\":N} to choose 1–10 recent entries, {\"query\":\"keyword\"} to search, or {\"entry\":42,\"offset\":0} to read a referenced entry.");
+    out.push_str("- The complete earlier transcript, including original user text, tool arguments, and results, remains in this session file. Use session_recall with {} to read the 3 most recent entries, {\"limit\":N} to choose 1–10 recent entries, {\"query\":\"keyword\"} to search, or {\"entry\":42,\"offset\":0} to read a referenced entry. Search previews preserve a matching sentence when possible; they are excerpts, so read the full entry before relying on omitted context. Continue detail pages using the exact next offset returned.");
+    out
+}
+
+fn attach_verbatim_user_requests(summary: String, local_summary: &str) -> String {
+    let requests = section_items(local_summary, "User Messages");
+    if requests.is_empty() {
+        return summary;
+    }
+    let mut out = summary;
+    out.push_str("\n\n## Exact User Messages (source quotes)\n");
+    for request in requests {
+        if request == "(additional user messages omitted; use session_recall)" {
+            out.push_str(&format!("- {request}\n"));
+        } else {
+            out.push_str("- ");
+            out.push_str(&request);
+            out.push('\n');
+        }
+    }
     out
 }
 
@@ -541,7 +742,10 @@ pub fn find_compact_boundary(
 
     // Snap to the nearest valid cut point at or after `target`. That's
     // the first message in the KEPT segment.
-    let cut = *cut_points.iter().find(|&&c| c >= target)?;
+    let cut = *cut_points.iter().find(|&&c| c >= target)
+        // A large newest tool result still needs its originating call.
+        // There may be no valid point after it, so keep the whole pair.
+        .or_else(|| cut_points.iter().rev().find(|&&c| c <= target))?;
 
     // Refuse to compact if the cut leaves nothing in the head (or only
     // metadata) — the caller has nothing to summarize.
@@ -621,20 +825,154 @@ pub async fn summarize_via_provider(
 /// with sessions written by earlier versions that generated model summaries.
 pub(crate) const PRIOR_SUMMARY_PREFIX: &str = "[Prior conversation summary]\n\n";
 
-/// Compact `ctx` in place: extract a local brief from the head, keep the tail.
+pub(crate) struct CompactionPlan {
+    pub replaced_count: usize,
+    chars_before: usize,
+    pruned: Option<ToolPruneResult>,
+    local_summary: Option<String>,
+    max_after_tokens: Option<usize>,
+}
+
+/// Plan once, before hooks/progress events. A threshold pass must make
+/// meaningful room; re-summarizing the same checkpoint after one tiny
+/// tool result cannot resolve an oversized fixed prompt.
+pub(crate) fn prepare_compaction(
+    ctx: &mut Context,
+    auto_threshold: Option<usize>,
+) -> Option<CompactionPlan> {
+    let chars_before = ctx.estimate_chars();
+    let pruned = prune_tool_outputs(ctx);
+    let fixed = fixed_context_tokens(ctx) + estimate_text_tokens(PRIOR_SUMMARY_PREFIX);
+    let keep_recent = auto_threshold.map_or(KEEP_RECENT_TOKENS, |threshold| {
+        KEEP_RECENT_TOKENS.min((threshold * 3 / 4).saturating_sub(fixed).max(1))
+    });
+    let Some(mut cut) = find_compact_boundary(&ctx.messages, keep_recent) else {
+        return pruned.map(|pruned| CompactionPlan {
+            replaced_count: pruned.outputs,
+            chars_before,
+            pruned: Some(pruned),
+            local_summary: None,
+            max_after_tokens: None,
+        });
+    };
+    let prior = extract_prior_summary(&ctx.messages);
+    let start = usize::from(prior.is_some());
+    let mut local_summary = collect_brief(&ctx.messages[start..cut], prior.as_deref());
+    let mut max_after_tokens = None;
+    if let Some(threshold) = auto_threshold {
+        let target = threshold * 3 / 4;
+        let current = estimate_context_tokens(ctx);
+        let min_reclaim = (threshold / 10).clamp(512, 8_000);
+        loop {
+            let tail: usize = ctx.messages[cut..].iter().map(message_tokens).sum();
+            let projected = fixed + estimate_text_tokens(&local_summary) + tail;
+            max_after_tokens = Some(projected.max(target));
+            if projected <= target {
+                break;
+            }
+            let keep = tail.saturating_sub(projected - target).max(1);
+            let next_cut = find_compact_boundary(&ctx.messages, keep).filter(|&next| next > cut);
+            let Some(next_cut) = next_cut else {
+                // Fixed prompts, exact user requests, or the latest
+                // indivisible message may exceed the target. Preserve
+                // them rather than clipping their meaning to fit.
+                break;
+            };
+            cut = next_cut;
+            local_summary = collect_brief(&ctx.messages[start..cut], prior.as_deref());
+        }
+        if max_after_tokens? >= current.saturating_sub(min_reclaim) {
+            return None;
+        }
+    }
+    Some(CompactionPlan {
+        replaced_count: cut,
+        chars_before,
+        pruned,
+        local_summary: Some(local_summary),
+        max_after_tokens,
+    })
+}
+
+/// Compact `ctx` in place: first prune old tool payloads, then summarize the
+/// remaining evicted range while keeping the newest tail verbatim.
 /// Returns `Some(CompactionResult)` if anything was compacted, `None`
 /// if no boundary was found (in which case ctx is unchanged).
 ///
-/// The provider parameter is retained for callers of the existing API, but
-/// is never used: a slow or unavailable model cannot delay compaction.
-pub async fn compact(ctx: &mut Context, _provider: &dyn Provider) -> Option<CompactionResult> {
-    let chars_before = ctx.estimate_chars();
-    let cut = find_compact_boundary(&ctx.messages, KEEP_RECENT_TOKENS)?;
+/// A provider failure falls back to the deterministic local brief, so a slow
+/// or unavailable summarizer never makes compaction fail.
+pub async fn compact(ctx: &mut Context, provider: &dyn Provider) -> Option<CompactionResult> {
+    let plan = prepare_compaction(ctx, None)?;
+    Some(compact_prepared(ctx, provider, plan).await)
+}
+
+pub(crate) async fn compact_prepared(
+    ctx: &mut Context,
+    provider: &dyn Provider,
+    plan: CompactionPlan,
+) -> CompactionResult {
+    let CompactionPlan {
+        replaced_count: cut,
+        chars_before,
+        pruned,
+        local_summary,
+        max_after_tokens,
+    } = plan;
+    let Some(local_summary) = local_summary else {
+        let pruned = pruned.expect("a pruning-only plan contains the pruning result");
+        let chars_after = ctx.estimate_chars();
+        let summary = format!(
+            "[Tool output pruning]\n- Omitted {} older successful tool outputs ({} characters reclaimed).\n- User messages, assistant text, tool calls, and tool errors were preserved verbatim.\n- Original results remain in session history and can be retrieved with session_recall.",
+            pruned.outputs, pruned.reclaimed_chars
+        );
+        return CompactionResult {
+            summary,
+            replaced_count: pruned.outputs,
+            used_llm: false,
+            chars_before,
+            chars_after,
+            usage: None,
+        };
+    };
 
     let prior = extract_prior_summary(&ctx.messages);
     let start = usize::from(prior.is_some());
     let replaced_count = cut;
-    let summary = collect_brief(&ctx.messages[start..cut], prior.as_deref());
+    let transcript = ctx.flatten_range(start, cut);
+    let summarized = tokio::time::timeout(
+        SUMMARIZER_TIMEOUT,
+        summarize_via_provider(provider, &transcript, prior.as_deref()),
+    )
+    .await
+    .ok()
+    .flatten();
+    let (mut summary, used_llm, usage) = match summarized {
+        Some((summary, usage)) => {
+            let summary = attach_verbatim_user_requests(summary, &local_summary);
+            let projected = fixed_context_tokens(ctx)
+                + estimate_text_tokens(PRIOR_SUMMARY_PREFIX)
+                + estimate_text_tokens(&summary)
+                + ctx.messages[cut..]
+                    .iter()
+                    .map(message_tokens)
+                    .sum::<usize>();
+            if max_after_tokens.is_some_and(|max| projected > max) {
+                // A verbose model summary must not undo the headroom
+                // established by the plan. The local brief retains the
+                // exact requests; account for the billed attempt anyway.
+                (local_summary, false, Some(usage))
+            } else {
+                (summary, true, Some(usage))
+            }
+        }
+        None => (local_summary, false, None),
+    };
+    if let Some(pruned) = pruned {
+        summary.push_str(&format!(
+            "\n\n[Tool output pruning]\n- Also omitted {} older successful tool outputs ({} characters reclaimed); their call IDs remain in the conversation and the original results remain in session history.",
+            pruned.outputs, pruned.reclaimed_chars
+        ));
+    }
 
     crate::agent::compact_progress::rebuilding();
     let kept: Vec<ContextMessage> = ctx.messages.drain(cut..).collect();
@@ -648,14 +986,14 @@ pub async fn compact(ctx: &mut Context, _provider: &dyn Provider) -> Option<Comp
 
     let chars_after = ctx.estimate_chars();
 
-    Some(CompactionResult {
+    CompactionResult {
         summary,
         replaced_count,
-        used_llm: false,
+        used_llm,
         chars_before,
         chars_after,
-        usage: None,
-    })
+        usage,
+    }
 }
 
 #[cfg(test)]
@@ -693,6 +1031,73 @@ mod tests {
             images: Vec::new(),
         }
     }
+
+    #[test]
+    fn pruning_removes_old_success_payloads_but_keeps_structure_and_errors() {
+        let old = "old output ".repeat(10_000);
+        let recent = "recent output ".repeat(4_800);
+        let newest = "newest output ".repeat(7_000);
+        let mut ctx = Context::default();
+        ctx.messages.push(user("请保留这条要求，不要改变含义"));
+        ctx.messages.push(assistant_tool_call("old", "bash"));
+        ctx.messages.push(tool_result("old", &old));
+        ctx.messages.push(assistant_tool_call("recent", "read"));
+        ctx.messages.push(tool_result("recent", &recent));
+        ctx.messages.push(assistant_tool_call("newest", "read"));
+        ctx.messages.push(tool_result("newest", &newest));
+        ctx.messages.push(assistant_tool_call("failed", "bash"));
+        ctx.messages.push(tool_error("failed", "permission denied"));
+
+        let before = ctx.estimate_chars();
+        let result = prune_tool_outputs(&mut ctx).expect("old output should be pruned");
+        assert_eq!(result.outputs, 1);
+        assert!(ctx.estimate_chars() < before);
+        assert!(ctx.messages.iter().any(|message| matches!(
+            message,
+            ContextMessage::Tool { content, .. } if content.starts_with(PRUNED_TOOL_MARKER_PREFIX)
+        )));
+        assert!(ctx.messages.iter().any(|message| matches!(
+            message,
+            ContextMessage::Tool { content, is_error: true, .. } if content == "permission denied"
+        )));
+        assert!(ctx.messages.iter().any(|message| matches!(
+            message,
+            ContextMessage::Assistant { content } if content.iter().any(|block| matches!(
+                block,
+                AssistantBlock::ToolCall { call } if call.id == "old"
+            ))
+        )));
+        assert!(ctx.messages.iter().any(|message| matches!(
+            message,
+            ContextMessage::Tool { tool_call_id, content, .. }
+                if tool_call_id == "recent" && content.starts_with("recent output ")
+        )));
+        assert!(ctx.messages.iter().any(|message| matches!(
+            message,
+            ContextMessage::Tool { tool_call_id, content, .. }
+                if tool_call_id == "newest" && content.starts_with("newest output ")
+        )));
+    }
+
+    #[test]
+    fn unicode_output_token_estimate_does_not_treat_utf8_bytes_as_characters() {
+        assert!(estimate_text_tokens(&"中".repeat(1_000)) >= 1_000);
+        assert_eq!(estimate_text_tokens(&"a".repeat(1_000)), 250);
+    }
+
+    #[test]
+    fn local_brief_keeps_user_language_and_negation_in_verbatim_checkpoint() {
+        let summary = collect_brief(
+            &[user(
+                "请保留中文，不要翻译这条约束。\n下一步只修改 src/main.rs",
+            )],
+            None,
+        );
+        assert!(summary.contains("请保留中文"), "{summary}");
+        assert!(summary.contains("不要翻译"), "{summary}");
+        assert!(summary.contains("src/main.rs"), "{summary}");
+        assert!(summary.contains("[verbatim]"), "{summary}");
+    }
     fn tool_error(id: &str, content: &str) -> ContextMessage {
         ContextMessage::Tool {
             tool_call_id: id.into(),
@@ -719,6 +1124,109 @@ mod tests {
     fn should_auto_compact_falls_back_to_char_check_for_unknown_model() {
         assert!(!should_auto_compact(99_000, None));
         assert!(should_auto_compact(100_001, None));
+    }
+
+    #[test]
+    fn should_auto_compact_leaves_room_for_input_on_small_models() {
+        assert!(!should_auto_compact(4_000, Some(8_192)));
+        assert!(should_auto_compact(25_000, Some(8_192)));
+    }
+
+    #[test]
+    fn auto_compact_counts_chinese_and_tool_definitions_in_its_budget() {
+        let mut ctx = Context::default();
+        ctx.push_user_text("中".repeat(24_000));
+        assert!(estimate_context_tokens(&ctx) < auto_compact_threshold(None));
+        ctx.tools.push(crate::agent::context::ToolSpec {
+            name: "read".into(),
+            description: "工具".repeat(1_000),
+            parameters: serde_json::json!({"type":"object"}),
+        });
+        assert!(estimate_context_tokens(&ctx) > auto_compact_threshold(None));
+    }
+
+    #[test]
+    fn auto_compact_avoids_low_yield_rewrites_when_fixed_prompt_dominates() {
+        let mut ctx = Context {
+            system: Some("s".repeat(120_000)),
+            ..Default::default()
+        };
+        ctx.push_user_text(format!("{PRIOR_SUMMARY_PREFIX}[User Messages]\n- [verbatim] \"不要改变原意\"\n\n[Session Recall]"));
+        for _ in 0..3 {
+            ctx.push_assistant_text("small update");
+        }
+        ctx.push_assistant_text("latest indivisible message ".repeat(4_000));
+        assert!(find_compact_boundary(&ctx.messages, KEEP_RECENT_TOKENS).is_some());
+        let before = serde_json::to_string(&ctx).unwrap();
+        assert!(prepare_compaction(&mut ctx, Some(auto_compact_threshold(None))).is_none());
+        assert_eq!(serde_json::to_string(&ctx).unwrap(), before);
+    }
+
+    #[test]
+    fn auto_compact_of_small_window_keeps_large_newest_tool_call_and_result_together() {
+        let mut ctx = Context::default();
+        ctx.push_user_text("不要改变原意");
+        ctx.push_assistant_text("old explanation ".repeat(4_000));
+        ctx.messages.push(assistant_tool_call("latest", "read"));
+        ctx.messages
+            .push(tool_result("latest", &"x".repeat(40_000)));
+        let plan = prepare_compaction(&mut ctx, Some(auto_compact_threshold(Some(8_192)))).unwrap();
+        assert_eq!(plan.replaced_count, 2);
+        assert!(matches!(
+            &ctx.messages[plan.replaced_count],
+            ContextMessage::Assistant { .. }
+        ));
+        assert!(plan.local_summary.unwrap().contains("不要改变原意"));
+    }
+
+    #[tokio::test]
+    async fn auto_compact_rejects_a_model_summary_that_refills_the_context() {
+        struct Verbose;
+        #[async_trait::async_trait]
+        impl Provider for Verbose {
+            fn id(&self) -> &'static str {
+                "verbose"
+            }
+            async fn stream_turn(
+                &self,
+                _: &Context,
+                tx: mpsc::Sender<AgentEvent>,
+            ) -> Result<Usage, String> {
+                tx.send(AgentEvent::TextDelta {
+                    content_index: 0,
+                    text: "太长的摘要".repeat(20_000),
+                })
+                .await
+                .unwrap();
+                tx.send(AgentEvent::Done {
+                    finish_reason: crate::event::FinishReason::Stop,
+                    usage: Usage {
+                        output_tokens: 123,
+                        ..Default::default()
+                    },
+                })
+                .await
+                .unwrap();
+                Ok(Usage::default())
+            }
+        }
+        let mut ctx = Context::default();
+        ctx.push_user_text("请保留中文，不要改变原意。");
+        for _ in 0..20 {
+            ctx.push_assistant_text("x".repeat(8_000));
+        }
+        let threshold = auto_compact_threshold(None);
+        let plan = prepare_compaction(&mut ctx, Some(threshold)).unwrap();
+        let result = compact_prepared(&mut ctx, &Verbose, plan).await;
+        assert!(
+            !result.used_llm,
+            "oversized summary must fall back to the planned local brief"
+        );
+        assert_eq!(result.usage.unwrap().output_tokens, 123);
+        assert!(estimate_context_tokens(&ctx) < threshold);
+        assert!(ctx
+            .flatten_range(0, 1)
+            .contains("请保留中文，不要改变原意。"));
     }
 
     /// Build a text message with a target token size (approx). One
@@ -822,9 +1330,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn compact_truncates_locally_without_calling_provider_and_preserves_tail() {
-        // A request would fail this test immediately, even with a provider
-        // that would otherwise hang forever or require network access.
+    async fn compact_uses_a_structured_provider_summary_and_preserves_tail() {
         struct Fake;
         #[async_trait::async_trait]
         impl Provider for Fake {
@@ -834,9 +1340,21 @@ mod tests {
             async fn stream_turn(
                 &self,
                 _ctx: &Context,
-                _tx: mpsc::Sender<AgentEvent>,
+                tx: mpsc::Sender<AgentEvent>,
             ) -> Result<Usage, String> {
-                panic!("local compaction must never call the provider");
+                tx.send(AgentEvent::TextDelta {
+                    content_index: 0,
+                    text: "[User Messages]\n- u1-原始请求\n[Constraints & Preferences]\n- preserve language\n[Session Recall]\n- use session_recall".into(),
+                })
+                .await
+                .unwrap();
+                tx.send(AgentEvent::Done {
+                    finish_reason: crate::event::FinishReason::Stop,
+                    usage: Usage::default(),
+                })
+                .await
+                .unwrap();
+                Ok(Usage::default())
             }
         }
         // Each message ~10k tokens (40k chars) so a handful of them
@@ -852,8 +1370,8 @@ mod tests {
         // tokens (roughly the last 2-3 messages).
         let res = compact(&mut ctx, &Fake).await;
         let res = res.expect("compaction should occur");
-        assert!(!res.used_llm);
-        assert!(res.usage.is_none(), "local truncation has no billed usage");
+        assert!(res.used_llm);
+        assert!(res.usage.is_some(), "provider summary usage is recorded");
         assert!(res.summary.contains("[User Messages]"));
         assert!(res.summary.contains("u1-"));
         assert!(res.summary.contains("session_recall"));
@@ -914,19 +1432,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn repeated_local_compaction_keeps_system_tools_and_complete_tool_pairs() {
-        struct NoRequests;
+    async fn repeated_compaction_prunes_then_summarizes_and_keeps_complete_tool_pairs() {
+        struct Fake;
         #[async_trait::async_trait]
-        impl Provider for NoRequests {
+        impl Provider for Fake {
             fn id(&self) -> &'static str {
-                "no-requests"
+                "fake"
             }
             async fn stream_turn(
                 &self,
                 _: &Context,
-                _: mpsc::Sender<AgentEvent>,
+                tx: mpsc::Sender<AgentEvent>,
             ) -> Result<Usage, String> {
-                panic!("compaction must not request a model summary");
+                tx.send(AgentEvent::TextDelta {
+                    content_index: 0,
+                    text: "## Goal\ncontinue\n## User Requests (verbatim)\n- keep meaning".into(),
+                })
+                .await
+                .unwrap();
+                tx.send(AgentEvent::Done {
+                    finish_reason: crate::event::FinishReason::Stop,
+                    usage: Usage::default(),
+                })
+                .await
+                .unwrap();
+                Ok(Usage::default())
             }
         }
         let mut ctx = Context {
@@ -945,8 +1475,13 @@ mod tests {
                 ctx.messages.push(assistant_tool_call(&id, "bash"));
                 ctx.messages.push(tool_result(&id, &"中".repeat(8_000)));
             }
-            let result = compact(&mut ctx, &NoRequests).await.unwrap();
+            let result = compact(&mut ctx, &Fake).await.unwrap();
             assert!(result.chars_after < result.chars_before);
+            if result.used_llm {
+                assert!(result.summary.contains("## Goal"));
+            } else {
+                assert!(result.summary.contains("[Tool output pruning]"));
+            }
             assert_eq!(ctx.system.as_deref(), Some("project instructions"));
             assert_eq!(ctx.tools[0].name, "bash");
             for (i, m) in ctx.messages.iter().enumerate() {
@@ -1031,7 +1566,7 @@ mod tests {
             "{merged}"
         );
         assert!(
-            merged.contains("session_recall with {} to read the 5 most recent entries"),
+            merged.contains("session_recall with {} to read the 3 most recent entries"),
             "{merged}"
         );
     }
