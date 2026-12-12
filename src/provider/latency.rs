@@ -20,7 +20,7 @@ const FILE: &str = "model-latency.json";
 
 /// Totals are milliseconds: sub-millisecond resolution is meaningless for
 /// "how long does this endpoint take", and the mean is reported in `ms`
-/// everywhere it surfaces (picker metrics, Fast-mode ranking, `/model`).
+/// everywhere it surfaces (picker metrics, Economy-mode ranking, `/model`).
 /// Unparsable or unknown-format files read as empty (see [`read`] callers):
 /// a corrupt file must not stop the provider from serving requests.
 #[derive(Default, Clone, serde::Serialize, serde::Deserialize)]

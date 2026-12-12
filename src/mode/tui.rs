@@ -11205,7 +11205,8 @@ fn worker_route_line(notice: crate::agent_registry::WorkerRouteNotice) -> String
     let reason = clean(route.reason.as_deref().unwrap_or_default(), 100);
     let source = match route.source.as_deref() {
         Some("auto") => "Auto",
-        Some("fast") => "Fast",
+        Some("economy") => "Economy",
+        Some("fast") => "Fast", // archives from before the Economy rename
         Some("high_quality") => "High Quality",
         Some("override") => "routing override",
         Some("agent_file") => "agent file",

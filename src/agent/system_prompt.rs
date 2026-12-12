@@ -126,10 +126,10 @@ pub(crate) const SCHEDULE_TASK_GUIDELINE: &str = "When something has to be done 
 /// interactive main agent / orchestrator), never to workers or `-p`.
 pub(crate) const LONG_JOB_GUIDELINE: &str = "For a command expected to take more than 1–2 minutes (full test suite, release build, packaging), start it with job_start, tell the user it is running in the background and roughly how long it will take, then end your turn. The completion notification arrives on its own and starts a new turn: then read the result with job_output and continue the original plan. Do not hold the turn with a long job_wait. Short commands can still use job_wait or bash directly.";
 
-/// Give fresh Fast workers focused verification guidance in their brief.
+/// Give fresh Economy workers focused verification guidance in their brief.
 pub(crate) fn with_worker_verification(task: &str, preference: Option<crate::config::WorkPreference>) -> String {
-    if preference == Some(crate::config::WorkPreference::Fast) {
-        format!("{task}\n\nVerification (Fast): run only targeted checks relevant to this brief. \
+    if preference == Some(crate::config::WorkPreference::Economy) {
+        format!("{task}\n\nVerification (Economy): run only targeted checks relevant to this brief. \
                  Do not run the full suite unless explicitly required by the task. Report which checks you ran.")
     } else {
         task.to_owned()
@@ -328,7 +328,7 @@ Workflow:
          When a dispatch redoes or replaces a failed or stopped worker, set \
          `supersedes` to that worker's id.
 6. Verify. Integrate the results and check an agent's work yourself when a quick look is enough \
-         (read the changed file, run focused tests). In Fast mode, ask \
+         (read the changed file, run focused tests). In Economy mode, ask \
          workers to run only brief-specific checks; use the configured \
          post-batch check for the integrated tree rather than asking each \
          worker to run the full suite. Do not repeat a passing integration \
@@ -363,7 +363,7 @@ pub fn worker_roster(routing: &crate::worker_routing::WorkerRouting) -> String {
         let _ = writeln!(out, "`{}` | {detail}", m.id);
     }
     let policy = match routing.preference {
-        Some(crate::config::WorkPreference::Fast) => "Fast prefers the lowest observed response completion latency.",
+        Some(crate::config::WorkPreference::Economy) => "Economy prefers the lowest observed response completion latency.",
         Some(crate::config::WorkPreference::HighQuality) => "High Quality prefers known frontier models.",
         Some(crate::config::WorkPreference::Auto) => "Auto picks at random among eligible workers.",
         None => "Fixed routing: configured overrides, agent files and the worker default decide.",

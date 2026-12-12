@@ -1430,7 +1430,7 @@ pool = ['alpha/gpt-5.4', 'beta/org/fallback', 'alpha/gpt-5.4-mini']
     let id = prepared.id.clone();
     let brief = std::fs::read_to_string(prepared.dir.join("brief.md")).unwrap();
     let fm = |key| crate::agent::brief::front_matter_get(&brief, key);
-    assert_eq!(fm("route_policy").as_deref(), Some("Fast"));
+    assert_eq!(fm("route_policy").as_deref(), Some("Economy"));
     assert_eq!(fm("route_eligible").as_deref(), Some("3"));
     assert_eq!(fm("route_completion_ms").as_deref(), Some("10"));
     assert_eq!(fm("route_completion_samples").as_deref(), Some("2"));
@@ -2537,7 +2537,7 @@ async fn o4_split_checks_gate_individual_merges_and_report_integration_failure()
     let mut l = launcher(&script, 8, 4);
     let cfg: crate::config::Config = toml::from_str(&format!(r#"
 [orchestrator]
-preference = "fast"
+preference = "economy"
 [workers]
 auto_worktree = true
 [verify]
@@ -2549,8 +2549,8 @@ postbatch_command = "echo postbatch >> '{}'; test -f file-a1.txt && echo integra
     l.spec.configure(checks.path(), store, &cfg, ep);
     let out = run_parallel(&l, vec![scoped("A", &[]), scoped("B", &[])], AgentScope::User, &repo).await;
     assert!(out.content.contains("verify_failed") && out.content.contains("was NOT merged"), "{}", out.content);
-    // Fast: the batch defers to the repo's integration round.
-    assert!(out.content.contains("integration verify after 1 merge(s): deferred (Fast)"), "{}", out.content);
+    // Economy: the batch defers to the repo's integration round.
+    assert!(out.content.contains("integration verify after 1 merge(s): deferred (Economy)"), "{}", out.content);
     assert_eq!(out.metadata.unwrap()["integration_verify"], "deferred");
     let line = fast_report(&l.registry, &mut String::new(), 20).await;
     assert!(line.contains("after 1 merge(s) (a1): FAILED"), "{line}");
@@ -2563,7 +2563,7 @@ postbatch_command = "echo postbatch >> '{}'; test -f file-a1.txt && echo integra
     let _ = std::fs::remove_dir_all(&repo);
 }
 
-/// A launcher whose profile prefers Fast, configured from `extra` TOML.
+/// A launcher whose profile prefers Economy, configured from `extra` TOML.
 #[cfg(unix)]
 fn fast_launcher(script: &str, home: &Path, extra: &str) -> Launcher {
     let mut l = launcher(script, 8, 4);
@@ -2574,7 +2574,7 @@ fn fast_launcher(script: &str, home: &Path, extra: &str) -> Launcher {
     l
 }
 
-/// Drain the outbox into `seen` until a Fast round report shows up.
+/// Drain the outbox into `seen` until an Economy round report shows up.
 #[cfg(unix)]
 async fn fast_report(reg: &AgentRegistry, seen: &mut String, secs: u64) -> String {
     let deadline = Instant::now() + Duration::from_secs(secs);
@@ -2583,10 +2583,10 @@ async fn fast_report(reg: &AgentRegistry, seen: &mut String, secs: u64) -> Strin
             seen.push_str(&r);
             seen.push('\n');
         }
-        if let Some(line) = seen.lines().find(|l| l.contains("Fast round]")) {
+        if let Some(line) = seen.lines().find(|l| l.contains("Economy round]")) {
             return line.to_string();
         }
-        assert!(Instant::now() < deadline, "no Fast round report; outbox so far:\n{seen}");
+        assert!(Instant::now() < deadline, "no Economy round report; outbox so far:\n{seen}");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
@@ -2607,7 +2607,7 @@ fn git_restore(repo: &Path, file: &str) {
     assert!(ok);
 }
 
-/// Fast: the post-batch check waits for every Fast worker on the repo,
+/// Economy: the post-batch check waits for every Economy worker on the repo,
 /// including an independent background dispatch still running after a
 /// parallel batch merged, then runs exactly once on the final tree.
 #[cfg(unix)]
@@ -2629,14 +2629,14 @@ async fn fast_round_spans_background_and_parallel_dispatches_and_checks_once() {
     let out = tool.execute(with_contract(json!({"tasks": [
         {"task": "a", "isolation": "worktree"}, {"task": "b", "isolation": "worktree"}]})), &ctx).await.unwrap();
     assert!(!out.is_error, "{}", out.content);
-    assert!(out.content.contains("integration verify after 2 merge(s): deferred (Fast)"), "{}", out.content);
+    assert!(out.content.contains("integration verify after 2 merge(s): deferred (Economy)"), "{}", out.content);
     assert_eq!(out.metadata.as_ref().unwrap()["integration_verify"], "deferred");
     assert!(repo.join("file-a2.txt").exists() && repo.join("file-a3.txt").exists());
 
     // a1 is still running: the round is open, nothing has been checked.
     tokio::time::sleep(Duration::from_millis(400)).await;
     let mut seen = l.registry.take_reports().unwrap_or_default();
-    assert!(!log.exists() && !seen.contains("Fast round"), "{seen}");
+    assert!(!log.exists() && !seen.contains("Economy round"), "{seen}");
 
     std::fs::write(&gate, "").unwrap();
     l.registry.wait_background().await;
@@ -2652,7 +2652,7 @@ async fn fast_round_spans_background_and_parallel_dispatches_and_checks_once() {
     let _ = std::fs::remove_dir_all(&repo);
 }
 
-/// Fast: a chain defers like a parallel batch (no second check of its own).
+/// Economy: a chain defers like a parallel batch (no second check of its own).
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fast_chain_defers_to_one_round_check() {
@@ -2667,7 +2667,7 @@ async fn fast_chain_defers_to_one_round_check() {
         {"task": "a", "isolation": "worktree"}, {"task": "b {previous}", "isolation": "worktree"}]})),
         &ToolContext { cwd: repo.clone() }).await.unwrap();
     assert!(!out.is_error, "{}", out.content);
-    assert!(out.content.contains("deferred (Fast)") && !out.content.contains("integration verify on"), "{}", out.content);
+    assert!(out.content.contains("deferred (Economy)") && !out.content.contains("integration verify on"), "{}", out.content);
     let line = fast_report(&l.registry, &mut String::new(), 20).await;
     assert!(line.contains("after 2 merge(s) (a1, a2): passed"), "{line}");
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -2675,7 +2675,7 @@ async fn fast_chain_defers_to_one_round_check() {
     let _ = std::fs::remove_dir_all(&repo);
 }
 
-/// Fast: the round check holds no merge lock. A manual merge that lands
+/// Economy: the round check holds no merge lock. A manual merge that lands
 /// while it runs supersedes that result; the check reruns on the final
 /// tree, and only that result is reported. A failure leaves the merges.
 #[cfg(unix)]
@@ -2719,11 +2719,11 @@ async fn fast_round_rechecks_when_a_merge_lands_during_the_check() {
         seen.push_str(&r);
     }
     // The first run (1 file, would pass) is reported as interim only.
-    let interim = seen.lines().find(|l| l.contains("Fast round superseded]")).expect(&seen);
+    let interim = seen.lines().find(|l| l.contains("Economy round superseded]")).expect(&seen);
     assert!(interim.contains("interim result after 1 merge(s) (a2): passed") && interim.contains("NOT final")
         && interim.contains("1 merge(s) (a1) landed during the check"), "{interim}");
-    assert_eq!(seen.matches("Fast round]").count(), 1, "{seen}");
-    assert_eq!(seen.matches("Fast round superseded]").count(), 1, "{seen}");
+    assert_eq!(seen.matches("Economy round]").count(), 1, "{seen}");
+    assert_eq!(seen.matches("Economy round superseded]").count(), 1, "{seen}");
     assert_eq!(std::fs::read_to_string(&log).unwrap(), "1\n2\n");
     assert!(repo.join("file-a1.txt").exists() && repo.join("file-a2.txt").exists());
 
@@ -2743,7 +2743,7 @@ async fn fast_round_rechecks_when_a_merge_lands_during_the_check() {
     let _ = std::fs::remove_dir_all(&repo);
 }
 
-/// Fast: an unisolated write-capable worker joins the round; a change it
+/// Economy: an unisolated write-capable worker joins the round; a change it
 /// makes in the main tree (tracked edit, further edit to an already
 /// modified file, new or rewritten untracked file) is detected from the
 /// Git state before and after it, and triggers the check. No change,
@@ -2763,7 +2763,7 @@ async fn fast_round_checks_direct_edits_by_unisolated_writers() {
     let quiet = |what: &str| {
         std::thread::sleep(Duration::from_millis(300));
         let reports = l.registry.take_reports().unwrap_or_default();
-        assert!(!reports.contains("Fast round"), "{what}: {reports}");
+        assert!(!reports.contains("Economy round"), "{what}: {reports}");
     };
 
     // a1 is read-only by its allowlist: not watched, even though it wrote.
@@ -2785,7 +2785,7 @@ async fn fast_round_checks_direct_edits_by_unisolated_writers() {
     let _ = std::fs::remove_dir_all(&repo);
 }
 
-/// Fast: an automatic pending merge keeps the round open; the check
+/// Economy: an automatic pending merge keeps the round open; the check
 /// runs only after the waiter lands it.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

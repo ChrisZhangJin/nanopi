@@ -503,7 +503,7 @@ to an unannotated model. Bare IDs are relative to the Orchestrator account.
 ```toml
 [orchestrator]
 model = "anthropic/claude-opus-4-7"
-preference = "auto"                    # high_quality | fast | auto
+preference = "auto"                    # high_quality | economy | auto
 
 [workers]
 pool = ["anthropic/claude-sonnet-4-5", "gateway/org/coder"]

@@ -394,7 +394,7 @@ Space 勾选，Ctrl+A 全选、Ctrl+R 清除当前过滤结果；Workers 为空�
 ```toml
 [orchestrator]
 model = "anthropic/claude-opus-4-7"
-preference = "auto"                 # high_quality | fast | auto
+preference = "auto"                 # high_quality | economy | auto
 
 [workers]
 pool = ["anthropic/claude-sonnet-4-5", "gateway/org/coder"]

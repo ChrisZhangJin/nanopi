@@ -1,8 +1,8 @@
-//! Fast-mode integration rounds.
+//! Economy-mode integration rounds.
 //!
-//! With the Fast work preference, the configured post-batch check does not
+//! With the Economy work preference, the configured post-batch check does not
 //! run after each `parallel`/`chain` batch. It runs once per repository,
-//! after an integration round has settled: no Fast worker for that repo is
+//! after an integration round has settled: no Economy worker for that repo is
 //! queued or running, no automatic pending merge is still waiting, and no
 //! manual merge (`/agents merge`, `/agents resolve`) is in flight. Merges
 //! from independent background dispatches and late merges count too.
@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 use crate::agent::brief::{duration_ms, LifecycleTimings, POSTBATCH_TIMING};
 use crate::agent_registry::AgentRegistry;
 
-/// The check a Fast round runs on the main tree.
+/// The check an Economy round runs on the main tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Check {
     pub command: String,
@@ -96,7 +96,7 @@ pub(crate) fn tree_state(repo: &Path) -> Option<u64> {
     Some(h.finish())
 }
 
-/// One unit of Fast activity on a repo's main tree. Dropping it may start
+/// One unit of Economy activity on a repo's main tree. Dropping it may start
 /// the round's check.
 pub(crate) struct Lease {
     repo: PathBuf,
@@ -234,7 +234,7 @@ fn run_round(repo: PathBuf) {
         if !st.landed.is_empty() {
             // Superseded: the tree changed under the check.
             let line = format!(
-                "[integration verify, Fast round superseded] main tree {}: interim result after {}: {} [{ms} ms] — \
+                "[integration verify, Economy round superseded] main tree {}: interim result after {}: {} [{ms} ms] — \
                  NOT final: {} landed during the check; it runs again on the final tree once activity settles",
                 repo.display(), describe(&st.round), outcome(&v), describe(&st.landed)
             );
@@ -263,7 +263,7 @@ fn run_round(repo: PathBuf) {
             timings.publish(dir, POSTBATCH_TIMING);
         }
         let line = format!(
-            "[integration verify, Fast round] main tree {} after {}: {} [{ms} ms]",
+            "[integration verify, Economy round] main tree {} after {}: {} [{ms} ms]",
             repo.display(), describe(&changes), outcome(&v)
         );
         if let Some(reg) = outbox {

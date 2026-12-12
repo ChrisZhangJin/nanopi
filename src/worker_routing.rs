@@ -351,13 +351,13 @@ impl WorkerRouting {
     pub(crate) fn preference_route(&self) -> (&'static str, &'static str) {
         match self.preference {
             Some(WorkPreference::HighQuality) => ("high_quality", "High Quality: curated Frontier models first"),
-            Some(WorkPreference::Fast) => ("fast", "Fast: measured completion latency first"),
+            Some(WorkPreference::Economy) => ("economy", "Economy: measured completion latency first"),
             Some(WorkPreference::Auto) => ("auto", "Auto: random pick among eligible workers"),
             _ => ("default", "Profile worker roster"),
         }
     }
 
-    /// Profile preference order within the effective roster. Fast uses a
+    /// Profile preference order within the effective roster. Economy uses a
     /// single snapshot per dispatch; measured models beat unknowns, with
     /// exact qualified IDs breaking ties (and defining cold-start order).
     #[cfg(test)]
@@ -375,7 +375,7 @@ impl WorkerRouting {
             .filter(|m| self.allows(m, additional) && m.max_difficulty >= difficulty)
             .collect();
         match self.preference {
-            Some(WorkPreference::Fast) => {
+            Some(WorkPreference::Economy) => {
                 stats = self.latency();
                 let latency = |m: &WorkerModel| stats.get(&m.id).and_then(|s| s.mean_complete_ms()).unwrap_or(f64::INFINITY);
                 candidates.sort_by(|a, b| latency(a).total_cmp(&latency(b)).then_with(|| a.id.cmp(&b.id)));
@@ -622,12 +622,12 @@ verifier = 'beta/claude-sonnet-4-5'
         assert_eq!((e.model.as_str(), route.source.as_deref()), ("claude-sonnet-4-5", Some("override")));
     }
 
-    /// Fast mode ranks by measured mean completion time: ordering is by
+    /// Economy mode ranks by measured mean completion time: ordering is by
     /// milliseconds, unmeasured models last, ties by id.
     #[test]
     fn fast_ranking_orders_by_millisecond_samples() {
         let (home, store, mut cfg, ep) = fixture();
-        cfg.orchestrator.as_mut().unwrap().preference = Some(WorkPreference::Fast);
+        cfg.orchestrator.as_mut().unwrap().preference = Some(WorkPreference::Economy);
         std::fs::write(
             home.path().join("model-latency.json"),
             r#"{

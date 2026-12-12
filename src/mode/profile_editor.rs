@@ -13,7 +13,7 @@
 //!    Enter keeps, Esc discards. An empty worker pool inherits the
 //!    orchestrator. Disabled models also offer `account/*` rows and any
 //!    typed `account/model` rule.
-//! 4. **Work preference** — Auto / Fast / High Quality radio.
+//! 4. **Work preference** — Auto / Economy / High Quality radio.
 //! 5. **Review** — old → new diff, warnings, `Back` `Cancel` `Save`
 //!    (focus starts on Back). Saving is done by the TUI with the same
 //!    validation and write path as the text setup
@@ -67,7 +67,7 @@ impl Section {
 
 const PREFERENCES: [(WorkPreference, &str); 3] = [
     (WorkPreference::Auto, "random among eligible workers"),
-    (WorkPreference::Fast, "lowest measured response time first; unmeasured models sort after"),
+    (WorkPreference::Economy, "lowest measured response time first; unmeasured models sort after"),
     (WorkPreference::HighQuality, "curated Frontier models first, then all others"),
 ];
 
@@ -1185,7 +1185,7 @@ pub(crate) mod tests {
     fn clean_esc_cancels_but_dirty_esc_asks_first() {
         let mut e = editor();
         assert_eq!(e.handle_key(key(KeyCode::Esc)), EditorEvent::Cancel);
-        // Edit the preference: Down×2 to Work preference, Enter, Down (Fast), Enter.
+        // Edit the preference: Down×2 to Work preference, Enter, Down (Economy), Enter.
         e.handle_key(key(KeyCode::Down));
         e.handle_key(key(KeyCode::Down));
         e.handle_key(key(KeyCode::Enter));

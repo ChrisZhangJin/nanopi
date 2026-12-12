@@ -143,10 +143,10 @@ impl ChildLaunchSpec {
         self.parent = Some(parent);
     }
 
-    /// The post-batch check Fast integration rounds run, when the profile
-    /// prefers Fast and a post-batch check is configured.
+    /// The post-batch check Economy integration rounds run, when the profile
+    /// prefers Economy and a post-batch check is configured.
     pub(crate) fn fast_round_check(&self) -> Option<super::fast_rounds::Check> {
-        if self.routing.as_ref()?.preference != Some(crate::config::WorkPreference::Fast) {
+        if self.routing.as_ref()?.preference != Some(crate::config::WorkPreference::Economy) {
             return None;
         }
         let command = self.merge.stage_command(self.merge.postbatch_command.as_deref())?;
@@ -156,7 +156,7 @@ impl ChildLaunchSpec {
         })
     }
 
-    /// Hold a Fast round open on `repo` while some activity may merge there.
+    /// Hold an Economy round open on `repo` while some activity may merge there.
     fn fast_round(&self, repo: &Path, outbox: Option<&Arc<AgentRegistry>>) -> Option<super::fast_rounds::Lease> {
         self.fast_round_check().map(|check| super::fast_rounds::Lease::begin(repo, check, outbox.cloned()))
     }
@@ -1218,7 +1218,7 @@ fn brief_name(dir: &Path) -> Option<String> {
 /// `background: true` parallel: prepare every task, start each as a
 /// tracked background agent, and return at once with one
 /// entry per task. Each report reaches the conversation on its own as
-/// that agent finishes; a batch supervisor holds the batch's Fast rounds
+/// that agent finishes; a batch supervisor holds the batch's Economy rounds
 /// and runs the post-batch integration check once all have finished.
 async fn run_parallel_background(
     l: &Launcher,
@@ -1500,7 +1500,7 @@ async fn run_parallel(
     out
 }
 
-/// Fast: keep the round of every repo a batch works in open for the whole
+/// Economy: keep the round of every repo a batch works in open for the whole
 /// batch, so a gap between items (a chain step, a slow triage) does not
 /// settle the round early.
 fn batch_rounds(l: &Launcher, base: &Path, items: &[AgentItem]) -> Vec<super::fast_rounds::Lease> {
@@ -1595,7 +1595,7 @@ fn apply_auto_worktree(policy: &MergePolicy, items: &mut [AgentItem]) -> Option<
 
 /// Run the integration check once per repo in which this batch landed
 /// changes, with that repo's merge queue held for the duration of the check.
-/// Under Fast the check belongs to the repo's integration round instead
+/// Under Economy the check belongs to the repo's integration round instead
 /// (see `fast_rounds`), so the batch only says it was deferred.
 async fn batch_verify<'a>(
     spec: &ChildLaunchSpec, outs: impl Iterator<Item = &'a ToolOutput>, batch: &mut ToolOutput,
@@ -1618,7 +1618,7 @@ async fn batch_verify<'a>(
         }
         let merged: usize = repos.values().map(Vec::len).sum();
         return Some(format!(
-            "integration verify after {merged} merge(s): deferred (Fast) — runs once on the main tree when all Fast \
+            "integration verify after {merged} merge(s): deferred (Economy) — runs once on the main tree when all Economy \
              worker activity and pending merges there have settled; the result arrives as a separate agent report"
         ));
     }
@@ -1707,7 +1707,7 @@ async fn run_chain_steps(
     base_cwd: &Path,
 ) -> ToolOutput {
     let started = Instant::now();
-    // Fast: one round across all steps, not one per step.
+    // Economy: one round across all steps, not one per step.
     let _rounds = batch_rounds(l, base_cwd, &items);
     let mut previous = String::new();
     let mut steps: Vec<(String, ToolOutput)> = Vec::new();
@@ -1927,7 +1927,7 @@ struct StateGuard<'a> {
     worktree: Option<crate::worktree::Worktree>,
     merge: MergePolicy,
     clock: WorkerClock,
-    /// Fast: keeps the repo's integration round open until the worktree
+    /// Economy: keeps the repo's integration round open until the worktree
     /// is finished (merged, or handed to a pending waiter).
     round: Option<super::fast_rounds::Lease>,
     /// Timeline for this worker directory (design §1.2). Recorded here so a
@@ -2063,7 +2063,7 @@ impl Drop for StateGuard<'_> {
                     finish_worktree_and_record(&dir, &id, &wt, &merge, round.as_ref(), dispatch);
                 }
             }
-            // Fast: a watched (unisolated) lease runs `git` when dropped.
+            // Economy: a watched (unisolated) lease runs `git` when dropped.
             if let Some(r) = self.round.take() {
                 match tokio::runtime::Handle::try_current() {
                     Ok(handle) if r.watching() => { handle.spawn_blocking(move || drop(r)); }
@@ -2156,7 +2156,7 @@ fn finish_worktree_and_record(
 }
 
 /// Append the outcome line to `report.md` and set `worktree_outcome:`.
-/// A landed merge joins the Fast integration round `round`, if any.
+/// A landed merge joins the Economy integration round `round`, if any.
 fn record_worktree_outcome(
     dir: &Path, wt: &crate::worktree::Worktree, outcome: &crate::worktree::WorktreeOutcome,
     round: Option<&super::fast_rounds::Lease>,
@@ -2248,7 +2248,7 @@ pub(crate) fn merge_agent_now(reg: &Arc<AgentRegistry>, id: &str) -> Result<Stri
 
 fn merge_agent_with(reg: &Arc<AgentRegistry>, spec: &ChildLaunchSpec, id: &str) -> Result<String, String> {
     let (dir, wt) = check_mergeable(reg, id)?;
-    // Fast: a manual merge is integration activity too; after settling it
+    // Economy: a manual merge is integration activity too; after settling it
     // starts (or joins) a round.
     let round = spec.fast_round(&wt.repo_root, Some(reg));
     let out = crate::worktree::retry(&wt, id, &spec.merge.options());
@@ -2311,7 +2311,7 @@ pub(crate) fn resolve_agent_conflict(reg: &Arc<AgentRegistry>, id: &str) -> Resu
     let fixer_task = fixer.clone();
     let reg2 = Arc::clone(reg);
     let (id2, policy) = (id.to_string(), l.spec.merge.clone());
-    // Fast: the round stays open from the resolver's start to the re-merge.
+    // Economy: the round stays open from the resolver's start to the re-merge.
     let round = l.spec.fast_round(&wt.repo_root, Some(reg));
     let id_for_note = id.to_string();
     let path_display = wt.path.display().to_string();
@@ -2471,7 +2471,7 @@ pub(crate) struct PreparedRun {
     /// continuation reach, so there is one place that has to be right.
     mcp: McpAccess,
     continuation: bool,
-    /// Fast: this worker's activity in its repo's integration round, from
+    /// Economy: this worker's activity in its repo's integration round, from
     /// reservation until its worktree is finished.
     round: Option<super::fast_rounds::Lease>,
 }
@@ -2900,7 +2900,7 @@ fn tools_can_write(tools: &[String]) -> bool {
     tools.is_empty() || tools.iter().any(|t| !replay_read_only(&crate::tool::normalize_tool_name(t)))
 }
 
-/// Release a Fast round lease off the async executor when dropping it
+/// Release an Economy round lease off the async executor when dropping it
 /// runs `git` (a watched unisolated writer).
 async fn release_round(round: Option<super::fast_rounds::Lease>) {
     if let Some(r) = round.filter(super::fast_rounds::Lease::watching) {
@@ -3137,7 +3137,7 @@ fn prepare_routed_run(
     let (id, dir) = reg
         .reserve(&crate::paths::project_agents_dir(cwd))
         .map_err(|e| soft_error(format!("Cannot start agent {:?}: {e}", agent.name)))?;
-    // Fast: a queued or running worker keeps its repo's round open; an
+    // Economy: a queued or running worker keeps its repo's round open; an
     // unisolated writer is watched for direct edits to the main tree.
     let round = l.spec.fast_round_check().and_then(|check| {
         let repo = isolation_root.clone().or_else(|| crate::worktree::detect(cwd))?;
@@ -3787,7 +3787,7 @@ async fn finalize_run(
     );
     // The wait runs on the blocking pool, not on this tokio worker (finding 22).
     let _drained = timeline.flush_async().await;
-    // Fast: the worker has settled; this may close its repo's round.
+    // Economy: the worker has settled; this may close its repo's round.
     release_round(sg.round.take()).await;
     out
 }

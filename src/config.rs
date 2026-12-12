@@ -224,17 +224,18 @@ fn present<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D:
 #[serde(rename_all = "snake_case")]
 pub enum WorkPreference {
     HighQuality,
-    Fast,
+    #[serde(alias = "fast")]
+    Economy,
     Auto,
 }
 
 impl WorkPreference {
     pub fn label(self) -> &'static str {
-        match self { Self::HighQuality => "High Quality", Self::Fast => "Fast", Self::Auto => "Auto" }
+        match self { Self::HighQuality => "High Quality", Self::Economy => "Economy", Self::Auto => "Auto" }
     }
 
     pub fn as_str(self) -> &'static str {
-        match self { Self::HighQuality => "high_quality", Self::Fast => "fast", Self::Auto => "auto" }
+        match self { Self::HighQuality => "high_quality", Self::Economy => "economy", Self::Auto => "auto" }
     }
 }
 
@@ -1261,6 +1262,16 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
     use std::io::Write;
+
+    #[test]
+    fn economy_preference_accepts_legacy_fast() {
+        for v in ["fast", "economy"] {
+            let cfg: Config = toml::from_str(&format!("[orchestrator]\npreference = \"{v}\"\n")).unwrap();
+            assert_eq!(cfg.work_preference(), Some(WorkPreference::Economy), "{v}");
+        }
+        assert_eq!(WorkPreference::Economy.as_str(), "economy");
+        assert_eq!(WorkPreference::Economy.label(), "Economy");
+    }
 
     /// Build a fresh temp dir; auto-cleaned on drop.
     struct TempDir(PathBuf);
