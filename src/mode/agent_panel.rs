@@ -221,6 +221,11 @@ pub struct PanelView {
     pub id: String,
     pub label: Option<String>,
     model: Option<String>,
+    /// Prompt-cache sample ([`crate::agent::brief::read_cache_sample`]),
+    /// re-read on each refresh with the state, never by draw code.
+    cache: Option<crate::event::CacheSample>,
+    /// (length, mtime) of the final and live cache files when last read.
+    cache_seen: Option<[Option<(u64, Option<SystemTime>)>; 2]>,
     transcript: PathBuf,
     /// (length, mtime) of the transcript when last read.
     seen: Option<(u64, Option<SystemTime>)>,
@@ -256,6 +261,8 @@ impl PanelView {
             id: entry.id.clone(),
             label,
             model: entry.route.short_model().map(super::agents_strip::sanitize),
+            cache: None,
+            cache_seen: None,
             transcript: entry.dir.join("transcript.jsonl"),
             seen: None,
             dir: entry.dir.clone(),
@@ -287,6 +294,15 @@ impl PanelView {
             let model = e.route.short_model().map(super::agents_strip::sanitize);
             changed |= model != self.model;
             self.model = model;
+        }
+        // Metadata only on the tick; the files are read when either changed.
+        let stamp = [crate::agent::brief::CACHE_SAMPLE_FILE, crate::agent::brief::CACHE_LIVE_FILE]
+            .map(|f| std::fs::metadata(self.dir.join(f)).ok().map(|m| (m.len(), m.modified().ok())));
+        if self.cache_seen != Some(stamp) {
+            self.cache_seen = Some(stamp);
+            let cache = crate::agent::brief::read_cache_sample(&self.dir);
+            changed |= cache.map(|c| (c.hits, c.input)) != self.cache.map(|c| (c.hits, c.input));
+            self.cache = cache;
         }
         if self.tab != Tab::Activity {
             changed |= self.refresh_timeline(Instant::now());
@@ -583,7 +599,8 @@ pub fn title(v: &PanelView, now: Instant) -> String {
     let secs = v.finished.unwrap_or(now).saturating_duration_since(v.started).as_secs();
     let label = v.label.as_deref().map(|l| format!(" {l}")).unwrap_or_default();
     let model = v.model.as_deref().map(|m| format!(" · {}", truncate_to_width(m, 25))).unwrap_or_default();
-    format!(" {}{}{model} · {} · {} · read-only ", v.id, label, v.state.as_str(), format_elapsed(secs))
+    let cache = crate::agent::brief::cache_label(v.cache).map(|c| format!(" · {c}")).unwrap_or_default();
+    format!(" {}{}{model}{cache} · {} · {} · read-only ", v.id, label, v.state.as_str(), format_elapsed(secs))
 }
 
 /// Draw the panel into `area` (border included).
@@ -723,6 +740,23 @@ mod tests {
             "---\nid: a1\nrole: reviewer\nmodel: office/claude-opus-5-5\ntools: read, bash\nstate: running\nstarted: 2026-12-09T17:44:28+08:00\nparent: 20261209-162324-9749ffd6\naccount: office\nroute_source: auto\nroute_reason: Auto: random pick among eligible workers\nroute_policy: Auto\nroute_eligible: 7\n---\n\n# Brief\n\n## Task\n\n{task}\n\n## Role\n\nreviewer\n\n## Tools\n\n- read\n- bash\n\n## Model\n\n(office/claude-opus-5-5)\n\n<!-- nanopi:amendments -->\n"
         );
         std::fs::write(dir.join("brief.md"), body).unwrap();
+    }
+
+    #[test]
+    fn title_shows_worker_cache_hit_rate() {
+        use crate::agent::brief::{CACHE_LIVE_FILE, CACHE_SAMPLE_FILE};
+        let dir = tempfile::tempdir().unwrap();
+        let mut worker = entry(dir.path(), AgentState::Running);
+        let mut v = PanelView::new(&worker, None);
+        let now = Instant::now();
+        assert!(!title(&v, now).contains("cache"), "{}", title(&v, now));
+        std::fs::write(dir.path().join(CACHE_LIVE_FILE), r#"{"hits":0,"input":5086186}"#).unwrap();
+        assert!(v.refresh(Some(&worker)), "a new sample is a visible change");
+        assert!(title(&v, now).contains(" · cache 0% · running · "), "{}", title(&v, now));
+        std::fs::write(dir.path().join(CACHE_SAMPLE_FILE), r#"{"hits":1118848,"input":1175650}"#).unwrap();
+        worker.state = AgentState::Completed;
+        v.refresh(Some(&worker));
+        assert!(title(&v, now).contains(" · cache 95% · "), "{}", title(&v, now));
     }
 
     /// Cycle tabs until `target` is shown (the panel now opens on `Brief`).

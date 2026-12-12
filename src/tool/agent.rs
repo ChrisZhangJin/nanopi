@@ -2914,7 +2914,12 @@ fn archive_first_attempt(dir: &Path, route: &RouteRecord, previous: &ResolvedEnd
     std::fs::create_dir(&archive)?;
     // Move files only after the child and its process group are gone.
     // If any move fails, restore files already moved and don't retry.
-    let files = ["transcript.jsonl", "report.md", crate::agent::brief::CACHE_SAMPLE_FILE];
+    let files = [
+        "transcript.jsonl",
+        "report.md",
+        crate::agent::brief::CACHE_SAMPLE_FILE,
+        crate::agent::brief::CACHE_LIVE_FILE,
+    ];
     let mut moved = Vec::new();
     let result = (|| {
         for file in files {
@@ -3413,9 +3418,11 @@ async fn attempt_loop(
         }
         // A continuation reuses the directory, but its usage belongs only to
         // this process. Never carry a prior sample into an unreported attempt.
-        if let Err(e) = std::fs::remove_file(dir.join(crate::agent::brief::CACHE_SAMPLE_FILE)) {
-            if e.kind() != std::io::ErrorKind::NotFound {
-                crate::note!("nanopi: cannot clear prior worker cache sample: {e}");
+        for file in [crate::agent::brief::CACHE_SAMPLE_FILE, crate::agent::brief::CACHE_LIVE_FILE] {
+            if let Err(e) = std::fs::remove_file(dir.join(file)) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    crate::note!("nanopi: cannot clear prior worker cache sample: {e}");
+                }
             }
         }
         let Some(mut cmd) = command.take() else { unreachable!("each attempt has a command") };

@@ -511,6 +511,42 @@ pub(crate) fn valid_cache_sample(sample: crate::event::CacheSample) -> Option<cr
     (sample.input > 0 && sample.hits <= sample.input).then_some(sample)
 }
 
+/// Running cache total of the worker process, rewritten after every model
+/// response that reported a sample. Numbers only; superseded by
+/// [`CACHE_SAMPLE_FILE`] once the parent records the final value.
+pub(crate) const CACHE_LIVE_FILE: &str = "cache-live.json";
+
+/// Atomically replace `<dir>/cache-live.json` with `total`. Invalid or
+/// absent totals write nothing.
+pub(crate) fn write_live_cache(dir: &Path, total: Option<crate::event::CacheSample>) -> io::Result<()> {
+    let Some(sample) = total.and_then(valid_cache_sample) else { return Ok(()) };
+    let body = serde_json::to_string(&sample).map_err(io::Error::other)?;
+    crate::migration::publish(&dir.join(CACHE_LIVE_FILE), &body, true)
+}
+
+/// In a worker process (`NANOPI_WORKER_DIR` set), publish the process's
+/// running cache total. Best effort: every error is ignored.
+pub(crate) fn publish_live_cache(total: Option<crate::event::CacheSample>) {
+    let Some(dir) = std::env::var_os(crate::agent::worker_events::DIR_ENV) else { return };
+    let _ = write_live_cache(Path::new(&dir), total);
+}
+
+/// The cache sample to show for a worker directory: the final
+/// `cache-sample.json` when present, else the running `cache-live.json`.
+pub(crate) fn read_cache_sample(dir: &Path) -> Option<crate::event::CacheSample> {
+    let read = |file: &str| {
+        let bytes = std::fs::read(dir.join(file)).ok()?;
+        serde_json::from_slice::<crate::event::CacheSample>(&bytes).ok().and_then(valid_cache_sample)
+    };
+    read(CACHE_SAMPLE_FILE).or_else(|| read(CACHE_LIVE_FILE))
+}
+
+/// `cache 95%`: whole-percent hit rate; `cache 0%` when nothing hit.
+pub(crate) fn cache_label(sample: Option<crate::event::CacheSample>) -> Option<String> {
+    let s = sample.and_then(valid_cache_sample)?;
+    Some(format!("cache {}%", (s.hits as f64 / s.input as f64 * 100.0).round() as u64))
+}
+
 /// Numeric, per-dispatch wall-clock timings. Absent phases were not measured;
 /// zero means a phase ran for less than one millisecond.
 #[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
@@ -986,6 +1022,45 @@ pub fn render_report(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_cache_accumulates_and_is_written_atomically() {
+        use crate::event::{CacheSample, Usage};
+        let dir = tempfile::tempdir().unwrap();
+        let mut total = Usage::default();
+        for (hits, input) in [(100, 200), (900, 1000)] {
+            total.add(&Usage { cache_sample: Some(CacheSample { hits, input }), ..Usage::default() });
+            write_live_cache(dir.path(), total.cache_sample).unwrap();
+        }
+        // A round without a sample does not change the total.
+        total.add(&Usage::default());
+        write_live_cache(dir.path(), total.cache_sample).unwrap();
+        let body = std::fs::read_to_string(dir.path().join(CACHE_LIVE_FILE)).unwrap();
+        assert_eq!(body, r#"{"hits":1000,"input":1200}"#);
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path()).unwrap()
+            .map(|e| e.unwrap().file_name()).filter(|n| n != CACHE_LIVE_FILE).collect();
+        assert!(leftovers.is_empty(), "no temp files left: {leftovers:?}");
+        // Nothing to write: no file appears; a missing directory is only an error.
+        let empty = tempfile::tempdir().unwrap();
+        write_live_cache(empty.path(), None).unwrap();
+        assert!(!empty.path().join(CACHE_LIVE_FILE).exists());
+        assert!(write_live_cache(&empty.path().join("gone"), total.cache_sample).is_err());
+    }
+
+    #[test]
+    fn cache_sample_prefers_final_then_live_then_none() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(read_cache_sample(dir.path()).is_none());
+        std::fs::write(dir.path().join(CACHE_LIVE_FILE), r#"{"hits":0,"input":5086186}"#).unwrap();
+        let live = read_cache_sample(dir.path()).unwrap();
+        assert_eq!((live.hits, live.input), (0, 5086186));
+        assert_eq!(cache_label(Some(live)).as_deref(), Some("cache 0%"));
+        std::fs::write(dir.path().join(CACHE_SAMPLE_FILE), r#"{"hits":1118848,"input":1175650}"#).unwrap();
+        let fin = read_cache_sample(dir.path()).unwrap();
+        assert_eq!((fin.hits, fin.input), (1118848, 1175650));
+        assert_eq!(cache_label(Some(fin)).as_deref(), Some("cache 95%"));
+        assert_eq!(cache_label(None), None);
+    }
 
     fn spec(task: &str) -> BriefSpec {
         BriefSpec {

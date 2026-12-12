@@ -163,6 +163,9 @@ pub struct AgentInfo {
     pub recent: Vec<(String, bool)>,
     pub turns: Option<String>,
     pub tokens: Option<String>,
+    /// Prompt-cache sample: final `cache-sample.json`, else the running
+    /// `cache-live.json` ([`crate::agent::brief::read_cache_sample`]).
+    pub cache: Option<crate::event::CacheSample>,
     pub worktree: Option<String>,
     pub branch: Option<String>,
     pub report_path: PathBuf,
@@ -241,6 +244,7 @@ impl AgentInfo {
             recent: Vec::new(),
             turns: None,
             tokens: None,
+            cache: None,
             worktree: None,
             branch: None,
             report_path: entry.dir.join("report.md"),
@@ -288,6 +292,7 @@ impl AgentInfo {
         self.report_path = self.dir.join("report.md");
         let report = std::fs::read_to_string(&self.report_path).ok();
         self.report_exists = report.is_some();
+        self.cache = crate::agent::brief::read_cache_sample(&self.dir);
         self.outcome = self
             .state
             .is_terminal()
@@ -379,6 +384,7 @@ impl AgentInfo {
         self.phase = phase;
         // Events before the latest attempt_start are discarded by from_events.
         self.provider = self.attempt_events(now);
+        self.cache = crate::agent::brief::read_cache_sample(&self.dir);
         self.reread_submissions(now);
         self.last_activity_read = Some(now);
     }
@@ -1630,10 +1636,14 @@ pub fn expanded_detail_lines(view: &AgentsView, width: usize, now: Instant) -> V
         if info.state == AgentState::Running && !info.has_progress() {
             out.push(truncate_to_width(&format!("  busy · {} (no dispatch plan)", info.busy_counts(now)), width));
         }
+        let cache = crate::agent::brief::cache_label(info.cache);
         if info.turns.is_some() || info.tokens.is_some() {
             let turns = info.turns.clone().unwrap_or_else(|| "?".to_string());
             let tokens = info.tokens.clone().unwrap_or_else(|| "?".to_string());
-            out.push(truncate_to_width(&format!("  turns {turns} · tokens {tokens}"), width));
+            let cache = cache.map(|c| format!(" · {c}")).unwrap_or_default();
+            out.push(truncate_to_width(&format!("  turns {turns} · tokens {tokens}{cache}"), width));
+        } else if let Some(cache) = cache {
+            out.push(truncate_to_width(&format!("  {cache}"), width));
         }
         if let Some(w) = &info.worktree {
             let branch = info.branch.clone().unwrap_or_default();
@@ -3358,6 +3368,27 @@ mod tests {
         assert!(lines.iter().any(|l| l.contains("turns 3") && l.contains("tokens 1200")));
         assert!(lines.iter().any(|l| l.contains("worktree /tmp/wt (feature/x)")));
         assert!(lines.iter().any(|l| l.contains("report") && l.contains("report.md")));
+        assert!(!lines.iter().any(|l| l.contains("cache")), "no sample, no cache label: {lines:?}");
+    }
+
+    #[test]
+    fn expanded_detail_lines_show_worker_cache_hit_rate() {
+        use crate::agent::brief::{CACHE_LIVE_FILE, CACHE_SAMPLE_FILE};
+        let now = Instant::now();
+        // Running, no report yet: the live sample gets its own line.
+        let d1 = tmp_dir();
+        std::fs::write(d1.path().join("brief.md"), "---\nid: a\nlabel: task\n---\nbody\n").unwrap();
+        std::fs::write(d1.path().join(CACHE_LIVE_FILE), r#"{"hits":0,"input":5086186}"#).unwrap();
+        let mut view = AgentsView::new();
+        view.refresh(&[entry("a", AgentState::Running, now, d1.path().to_path_buf())], now);
+        let lines = expanded_detail_lines(&view, 80, now);
+        assert!(lines.iter().any(|l| l == "  cache 0%"), "{lines:?}");
+        // Finished: the final sample wins and joins the turns/tokens line.
+        std::fs::write(d1.path().join("report.md"), "---\nturns: 3\ntokens: 1200\n---\nsummary\n").unwrap();
+        std::fs::write(d1.path().join(CACHE_SAMPLE_FILE), r#"{"hits":1118848,"input":1175650}"#).unwrap();
+        view.refresh(&[entry("a", AgentState::Completed, now, d1.path().to_path_buf())], now);
+        let lines = expanded_detail_lines(&view, 80, now);
+        assert!(lines.iter().any(|l| l == "  turns 3 · tokens 1200 · cache 95%"), "{lines:?}");
     }
 
 }

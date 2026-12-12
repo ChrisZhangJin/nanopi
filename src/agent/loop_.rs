@@ -1664,6 +1664,10 @@ impl Agent {
                 usage.cache_sample = usage.cache_sample.or(early.cache_sample);
             }
             self.usage_total.add(&usage);
+            if usage.cache_sample.is_some() {
+                // Worker processes only: the running per-worker cache total.
+                crate::agent::brief::publish_live_cache(self.usage_total.cache_sample);
+            }
             self.main_usage.record(&usage);
             let call_tokens = u64::from(usage.input_tokens) + u64::from(usage.output_tokens);
             *turn_tokens = turn_tokens.saturating_add(call_tokens);
