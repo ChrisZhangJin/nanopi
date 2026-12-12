@@ -347,7 +347,6 @@ Current working directory: {cwd_str}"
 /// Render the worker roster the profile routes over. Workers' models are
 /// chosen by configuration and code, never by the orchestrator.
 pub fn worker_roster(routing: &crate::worker_routing::WorkerRouting) -> String {
-    use std::fmt::Write;
     let own = routing.default_is_own();
     let default = if own && routing.preference.is_none() { format!("`{}`, your own model", routing.default_id) } else { format!("`{}`", routing.default_id) };
     if own && !routing.has_choice() {
@@ -357,15 +356,28 @@ pub fn worker_roster(routing: &crate::worker_routing::WorkerRouting) -> String {
         );
     }
     let title = routing.preference.map_or_else(|| format!("default {default}"), |p| p.label().into());
-    let mut out = format!("\n\nWorker models ({title}):\n\nmodel | tier | cost score | speed score | context | tags\n--- | --- | --- | --- | --- | ---\n");
+    let outcomes = crate::worker_routing::load_outcomes(chrono::Utc::now().timestamp_millis());
+    worker_roster_table(routing, &title, &outcomes)
+}
+
+/// The roster table and policy line, with `success` from `outcomes`
+/// (smoothed over all difficulties; `-` without samples).
+pub(crate) fn worker_roster_table(
+    routing: &crate::worker_routing::WorkerRouting, title: &str, outcomes: &[crate::stats::outcome::OutcomeAgg],
+) -> String {
+    use std::fmt::Write;
+    let mut out = format!("\n\nWorker models ({title}):\n\nmodel | tier | cost score | speed score | context | tags | success\n--- | --- | --- | --- | --- | --- | ---\n");
     for (i, m) in routing.models.iter().enumerate() {
         let detail = if i < 12 { crate::worker_routing::describe(m) } else { "– | – | – | – | –".into() };
-        let _ = writeln!(out, "`{}` | {detail}", m.id);
+        let success = crate::worker_routing::model_success(m, outcomes)
+            .map_or_else(|| "-".to_string(), |(p, n)| format!("{p:.2} (n={n})"));
+        let _ = writeln!(out, "`{}` | {detail} | {success}", m.id);
     }
     let policy = match routing.preference {
-        Some(crate::config::WorkPreference::Economy) => "Economy prefers the lowest observed response completion latency.",
-        Some(crate::config::WorkPreference::HighQuality) => "High Quality prefers known frontier models.",
-        Some(crate::config::WorkPreference::Auto) => "Auto picks at random among eligible workers.",
+        Some(crate::config::WorkPreference::Economy) => "Economy prefers the cheapest workers that still succeed.",
+        Some(crate::config::WorkPreference::HighQuality) => "High Quality prefers the strongest workers (tier and measured success).",
+        Some(crate::config::WorkPreference::Auto) if routing.auto_random => "Auto picks at random among eligible workers.",
+        Some(crate::config::WorkPreference::Auto) => "Auto balances measured success, cost and speed, and tries others now and then.",
         None => "Fixed routing: configured overrides, agent files and the worker default decide.",
     };
     let _ = writeln!(out, "{policy} You do not choose worker models; describe the task well instead.");
@@ -401,6 +413,23 @@ mod tests {
             "find".into(),
             "ls".into(),
         ]
+    }
+
+    #[test]
+    fn worker_roster_shows_success_column() {
+        let (home, store, cfg, ep) = crate::worker_routing::tests::fixture();
+        let r = crate::worker_routing::WorkerRouting::new(home.path(), store, &cfg, &ep).unwrap();
+        let row = crate::stats::outcome::OutcomeAgg {
+            account: "beta".into(), model: "org/custom".into(), difficulty: "easy".into(),
+            w_succ: 9.0, w_fail: 1.0, n: 10, avg_turns: 0.0, avg_tokens: 0.0, avg_duration_ms: 0.0,
+        };
+        let t = worker_roster_table(&r, "default", &[row]);
+        assert!(t.contains("| tags | success\n--- | --- | --- | --- | --- | --- | ---\n"), "{t}");
+        let line = |id: &str| t.lines().find(|l| l.starts_with(&format!("`{id}` |"))).unwrap().to_string();
+        assert!(line("alpha/gpt-5.4").ends_with(" | -"), "{t}");
+        let custom = line("beta/org/custom");
+        assert!(custom.ends_with(" (n=10)") && custom.contains(" | 0.8"), "{custom}");
+        assert!(worker_roster(&r).contains("| tags | success\n"));
     }
 
     #[test]

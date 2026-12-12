@@ -1250,11 +1250,13 @@ async fn run_parallel_background(
                 let archive_path = prepared.archive_path();
                 let name = brief_name(&prepared.dir).unwrap_or_else(|| item_label(&item));
                 let route_note = prepared.route_note.clone();
+                let route_meta = prepared.route_meta.clone();
                 let (tx, rx) = tokio::sync::oneshot::channel();
                 spawn_tracked(&l.registry, prepared, Some(tx));
                 waits.push(rx);
                 let mut line = json!({"id": id, "name": name, "state": AgentState::Queued.as_str(), "archive_path": archive_path});
                 if let Some(n) = route_note { line["route_note"] = json!(n); }
+                if let Some(r) = route_meta { line["route"] = r; }
                 agents.push(line);
             }
             Err(soft) => {
@@ -2462,6 +2464,9 @@ pub(crate) struct PreparedRun {
     policy: ChildLaunchSpec,
     plan: Option<WorkerPlan>,
     route_note: Option<String>,
+    /// Scored routing explanation for the dispatch result's metadata
+    /// (`route: {chosen, reason, candidates}`); `None` when not scored.
+    route_meta: Option<Value>,
     timeout: Duration,
     /// ISO-01: the worktree the child runs in, when isolation was
     /// requested. `run_body` finishes it after the child exits.
@@ -3018,8 +3023,6 @@ fn select_profile_worker(
         let rank: BTreeMap<&str, usize> = scored.iter().enumerate().map(|(i, s)| (s.id.as_str(), i)).collect();
         candidates.sort_by_key(|m| rank.get(m.id.as_str()).copied().unwrap_or(usize::MAX));
     }
-    // Not yet consumed: phase 2c renders the route reason from `scored`.
-    let _ = &scored;
     let (source, why) = routing.preference_route();
     let mut remaining = candidates.into_iter();
     let mut unavailable = None;
@@ -3037,8 +3040,27 @@ fn select_profile_worker(
                     diagnostics.completion_ms = stats.mean_complete_ms().map(|ms| ms.round() as u64);
                     diagnostics.completion_samples = diagnostics.completion_ms.map(|_| stats.complete_count());
                 }
+                // The scored paths explain the actual pick against the rest;
+                // Auto's random strategy keeps its fixed text.
+                let reason = if scored.is_empty() {
+                    why.to_string()
+                } else {
+                    let pref = routing.preference.unwrap_or(crate::config::WorkPreference::Auto);
+                    let reason = crate::worker_routing::route_reason(pref, &scored, &m.id);
+                    if let Some(c) = scored.iter().find(|s| s.id == m.id) {
+                        diagnostics.success = Some(c.mean);
+                        diagnostics.samples = Some(c.n);
+                        diagnostics.explore = Some(c.explored);
+                    }
+                    diagnostics.runner_up = scored.iter().find(|s| s.id != m.id).map(|s| s.id.clone());
+                    diagnostics.route_meta = Some(json!({
+                        "chosen": m.id, "reason": reason,
+                        "candidates": crate::worker_routing::route_candidates_json(&scored, 4),
+                    }));
+                    reason
+                };
                 let route = RouteRecord { account: Some(m.account.clone()), model: Some(m.model.clone()),
-                    source: Some(source.into()), reason: Some(why.into()) };
+                    source: Some(source.into()), reason: Some(reason) };
                 let fallbacks = remaining.filter(|next| routing.may_fallback(m, next)).cloned().collect();
                 return Ok((ep, route, fallbacks));
             }
@@ -3265,6 +3287,7 @@ fn prepare_routed_run(
         policy: l.spec.clone(),
         plan,
         route_note,
+        route_meta: diagnostics.route_meta.take(),
         timeout: l.spec.limits.timeout,
         worktree,
         mcp,
@@ -3287,6 +3310,7 @@ pub(crate) async fn run_body(reg: &AgentRegistry, prepared: PreparedRun) -> Tool
         policy,
         plan,
         route_note,
+        route_meta,
         timeout,
         worktree,
         mcp,
@@ -3340,7 +3364,7 @@ pub(crate) async fn run_body(reg: &AgentRegistry, prepared: PreparedRun) -> Tool
     )
     .await;
 
-    finalize_run(
+    let mut out = finalize_run(
         reg,
         &mut sg,
         &id,
@@ -3355,7 +3379,11 @@ pub(crate) async fn run_body(reg: &AgentRegistry, prepared: PreparedRun) -> Tool
         &mut notes,
         out,
     )
-    .await
+    .await;
+    if let (Some(r), Some(m)) = (route_meta, out.metadata.as_mut()) {
+        m["route"] = r;
+    }
+    out
 }
 
 /// Run one dispatch's attempts: queue, spawn, collect, and either finish or
@@ -3831,6 +3859,8 @@ pub(crate) fn spawn_background(reg: &Arc<AgentRegistry>, prepared: PreparedRun) 
     let id = prepared.id.clone();
     let archive_path = prepared.archive_path();
     let route_note = prepared.route_note.clone();
+    let mut metadata = json!({"agent_id": id, "agent_dir": archive_path});
+    if let Some(r) = &prepared.route_meta { metadata["route"] = r.clone(); }
     spawn_tracked(reg, prepared, None);
     ToolOutput {
         content: json!({
@@ -3842,7 +3872,7 @@ pub(crate) fn spawn_background(reg: &Arc<AgentRegistry>, prepared: PreparedRun) 
         })
         .to_string(),
         is_error: false,
-        metadata: Some(json!({"agent_id": id, "agent_dir": archive_path})),
+        metadata: Some(metadata),
         images: Vec::new(),
     }
 }
@@ -4191,7 +4221,7 @@ fn prepare_continue_with_channel(
     });
     Ok(PreparedRun {
         id: id.to_string(), dir: dir.to_path_buf(), command, endpoint: Some(endpoint),
-        policy: l.spec.clone(), plan: Some(plan), route_note: None,
+        policy: l.spec.clone(), plan: Some(plan), route_note: None, route_meta: None,
         timeout: l.spec.limits.timeout, round,
         worktree, mcp, continuation: true,
     })

@@ -484,6 +484,16 @@ pub(crate) struct RouteDiagnostics {
     pub eligible: Option<usize>,
     pub completion_ms: Option<u64>,
     pub completion_samples: Option<u64>,
+    /// Smoothed success of the chosen worker (prior alone with no samples).
+    pub success: Option<f64>,
+    pub samples: Option<u32>,
+    /// Auto picked this worker by exploration, not by its score.
+    pub explore: Option<bool>,
+    /// The best-scored other candidate.
+    pub runner_up: Option<String>,
+    /// `{chosen, reason, candidates}` for the dispatch result's metadata;
+    /// not written to the front matter.
+    pub route_meta: Option<serde_json::Value>,
 }
 
 impl RouteDiagnostics {
@@ -494,6 +504,10 @@ impl RouteDiagnostics {
             ("route_eligible", self.eligible.map(|n| n.to_string())),
             ("route_completion_ms", self.completion_ms.map(|n| n.to_string())),
             ("route_completion_samples", self.completion_samples.map(|n| n.to_string())),
+            ("route_success", self.success.map(|p| format!("{p:.2}"))),
+            ("route_samples", self.samples.map(|n| n.to_string())),
+            ("route_explore", self.explore.map(|b| b.to_string())),
+            ("route_runner_up", self.runner_up.clone()),
         ] {
             if let Some(value) = value {
                 text = upsert_front_matter_field(&text, key, &value)?;

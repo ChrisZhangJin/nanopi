@@ -608,6 +608,9 @@ pub struct Scored {
     pub utility: f64,
     pub explored: bool,
     pub n: u32,
+    /// Smoothed posterior mean (the tier prior alone when `n == 0`); what
+    /// the route reason reports, unlike the Thompson draw in `p`.
+    pub mean: f64,
 }
 
 /// Default Auto exploration rate (`[orchestrator] auto_explore`).
@@ -657,7 +660,8 @@ pub fn score_candidates(
     let mut scored: Vec<Scored> = inputs.iter().enumerate().map(|(i, c)| {
         let prior = c.tier_prior.clamp(0.0, 1.0);
         let (s, f) = (c.w_succ.max(0.0), c.w_fail.max(0.0));
-        let (mut p, mut explored) = ((s + PRIOR_STRENGTH * prior) / (s + f + PRIOR_STRENGTH), false);
+        let mean = (s + PRIOR_STRENGTH * prior) / (s + f + PRIOR_STRENGTH);
+        let (mut p, mut explored) = (mean, false);
         if pref == WorkPreference::Auto {
             if explore > 0.0 && rng() < explore {
                 (p, explored) = (rng(), true);
@@ -667,10 +671,76 @@ pub fn score_candidates(
         }
         let penalty = 0.10 * c.load.clamp(0.0, 1.0) + 0.20 * c.low_balance.clamp(0.0, 1.0);
         let utility = p - lc * cost[i] - lt * time[i] - penalty;
-        Scored { id: c.id.clone(), p, cost: cost[i], time: time[i], penalty, utility, explored, n: c.n }
+        Scored { id: c.id.clone(), p, cost: cost[i], time: time[i], penalty, utility, explored, n: c.n, mean }
     }).collect();
     scored.sort_by(|a, b| b.utility.total_cmp(&a.utility).then_with(|| a.id.cmp(&b.id)));
     scored
+}
+
+/// A model's smoothed success over all difficulties and its raw sample
+/// count, or `None` without samples.
+pub(crate) fn model_success(m: &WorkerModel, outcomes: &[crate::stats::outcome::OutcomeAgg]) -> Option<(f64, u64)> {
+    let rows = outcomes.iter().filter(|o| o.account == m.account && o.model == m.model);
+    let (s, f, n) = rows.fold((0.0, 0.0, 0u64), |(s, f, n), o| (s + o.w_succ, f + o.w_fail, n + o.n));
+    (n > 0).then(|| (crate::stats::outcome::smoothed_success(s, f, model_prior(m)), n))
+}
+
+/// The longest route reason [`route_reason`] renders, in characters.
+pub const ROUTE_REASON_MAX: usize = 200;
+
+/// A roster id without its account prefix (`acct/org/model` → `org/model`).
+fn short_id(id: &str) -> &str {
+    id.split_once('/').map_or(id, |(_, m)| m)
+}
+
+fn success_text(s: &Scored, label: bool) -> String {
+    match (s.n, label) {
+        (0, _) => format!("prior {:.2}", s.mean),
+        (n, true) => format!("success {:.2} (n={n})", s.mean),
+        (n, false) => format!("{:.2} (n={n})", s.mean),
+    }
+}
+
+/// One line explaining why `chosen` won under `pref`: its success (or
+/// prior), whether Auto explored, and how up to two other candidates
+/// compared. `chosen` need not be `scored[0]`: better-scored candidates
+/// skipped by guards are shown as unavailable. At most
+/// [`ROUTE_REASON_MAX`] characters.
+pub fn route_reason(pref: WorkPreference, scored: &[Scored], chosen: &str) -> String {
+    let Some(ci) = scored.iter().position(|s| s.id == chosen) else {
+        return format!("{}: {}", pref.label(), short_id(chosen)).chars().take(ROUTE_REASON_MAX).collect();
+    };
+    let c = &scored[ci];
+    let head = if c.explored { format!("{} (explore)", pref.label()) } else { pref.label().to_string() };
+    let mut line = format!("{head}: {} — {}", short_id(&c.id), success_text(c, true));
+    let others: Vec<String> = scored.iter().enumerate().filter(|(i, _)| *i != ci).take(2).map(|(i, o)| {
+        let why = if i < ci {
+            Some("unavailable")
+        } else if o.mean > c.mean + 0.005 {
+            [(o.cost - c.cost, "costlier"), (o.time - c.time, "slower"), (o.penalty - c.penalty, "busier")]
+                .into_iter().filter(|(d, _)| *d > 1e-9).max_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, w)| w)
+                .or((pref == WorkPreference::Auto).then_some("sampled lower"))
+        } else {
+            None
+        };
+        let base = format!("{} {}", short_id(&o.id), success_text(o, false));
+        why.map_or(base.clone(), |w| format!("{base} ({w})"))
+    }).collect();
+    if !others.is_empty() {
+        line.push_str(&format!(" · beats {}", others.join(", ")));
+    }
+    if line.chars().count() > ROUTE_REASON_MAX {
+        line = line.chars().take(ROUTE_REASON_MAX - 1).collect::<String>() + "…";
+    }
+    line
+}
+
+/// The top `max` scored candidates for dispatch metadata.
+pub fn route_candidates_json(scored: &[Scored], max: usize) -> serde_json::Value {
+    let r = |v: f64| (v * 1000.0).round() / 1000.0;
+    serde_json::Value::Array(scored.iter().take(max).map(|s| serde_json::json!({
+        "id": s.id, "p": r(s.p), "utility": r(s.utility), "n": s.n, "explored": s.explored,
+    })).collect())
 }
 
 /// A standard normal draw (Box–Muller) from two uniforms in [0,1).
@@ -1111,6 +1181,32 @@ verifier = 'beta/claude-sonnet-4-5'
     fn scoring_ties_break_by_id() {
         let inputs = [cand("b", 0.7, 0.0, 0.0, 3.0), cand("a", 0.7, 0.0, 0.0, 3.0)];
         assert_eq!(order(&score_candidates(WorkPreference::Economy, &inputs, 0.0, &mut seeded(1))), ["a", "b"]);
+    }
+
+    fn sc(id: &str, mean: f64, n: u32, cost: f64, utility: f64) -> Scored {
+        Scored { id: id.into(), p: mean, cost, time: 0.5, penalty: 0.0, utility, explored: false, n, mean }
+    }
+
+    #[test]
+    fn route_reason_names_winner_and_compares_others() {
+        let s = [sc("a/mimo-v2.6-flash", 0.86, 9, 0.1, 0.8), sc("b/opus-5-5", 0.93, 4, 1.0, 0.7), sc("a/glm-5.3-flash", 0.58, 8, 0.0, 0.5)];
+        assert_eq!(route_reason(WorkPreference::Auto, &s, "a/mimo-v2.6-flash"),
+            "Auto: mimo-v2.6-flash — success 0.86 (n=9) · beats opus-5-5 0.93 (n=4) (costlier), glm-5.3-flash 0.58 (n=8)");
+        // The pick behind a skipped, better-scored candidate.
+        let r = route_reason(WorkPreference::Economy, &s, "b/opus-5-5");
+        assert!(r.starts_with("Economy: opus-5-5 — success 0.93 (n=4) · beats mimo-v2.6-flash 0.86 (n=9) (unavailable)"), "{r}");
+    }
+
+    #[test]
+    fn route_reason_explore_and_prior_and_length() {
+        let mut s = vec![sc("x/fresh", 0.85, 0, 0.0, 0.9), sc("x/old", 0.6, 3, 0.0, 0.5)];
+        s[0].explored = true;
+        assert_eq!(route_reason(WorkPreference::Auto, &s, "x/fresh"), "Auto (explore): fresh — prior 0.85 · beats old 0.60 (n=3)");
+        assert_eq!(route_reason(WorkPreference::HighQuality, &s[1..], "x/old"), "High Quality: old — success 0.60 (n=3)");
+        let long = [sc(&"m".repeat(150), 0.9, 1, 0.0, 1.0), sc(&"n".repeat(150), 0.5, 1, 0.0, 0.0)];
+        let r = route_reason(WorkPreference::Auto, &long, &long[0].id);
+        assert_eq!(r.chars().count(), ROUTE_REASON_MAX);
+        assert!(r.ends_with('…'));
     }
 
     #[test]

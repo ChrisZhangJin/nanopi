@@ -9973,7 +9973,8 @@ fn open_profile_setup(term: &mut Term, app: &mut App, home: &std::path::Path, na
         Err(e) => return command_lines(term, [format!("Profile `{name}`: {e}")]),
     };
     let editor = crate::mode::profile_editor::ProfileEditor::new(name, create, models, current)
-        .with_latency(crate::provider::latency::snapshot(home));
+        .with_latency(crate::provider::latency::snapshot(home))
+        .with_outcomes(&crate::worker_routing::load_outcomes(chrono::Utc::now().timestamp_millis()));
     app.input.clear();
     app.palette = None;
     app.status_note = None;

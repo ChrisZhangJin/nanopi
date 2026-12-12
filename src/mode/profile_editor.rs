@@ -66,9 +66,9 @@ impl Section {
 }
 
 const PREFERENCES: [(WorkPreference, &str); 3] = [
-    (WorkPreference::Auto, "random among eligible workers"),
-    (WorkPreference::Economy, "lowest measured response time first; unmeasured models sort after"),
-    (WorkPreference::HighQuality, "curated Frontier models first, then all others"),
+    (WorkPreference::Auto, "balanced: measured success, cost and speed; tries others now and then"),
+    (WorkPreference::Economy, "cheapest workers that still succeed"),
+    (WorkPreference::HighQuality, "strongest workers first (tier and measured success)"),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -145,6 +145,8 @@ pub(crate) struct ProfileEditor {
     models: Vec<WorkerModel>,
     hidden: Vec<bool>,
     latency: BTreeMap<String, Stats>,
+    /// Smoothed success and sample count per model id (all difficulties).
+    success: BTreeMap<String, (f64, u64)>,
     current: ProfileCurrent,
     // Draft.
     model: Option<String>,
@@ -207,6 +209,7 @@ impl ProfileEditor {
             models,
             hidden,
             latency: BTreeMap::new(),
+            success: BTreeMap::new(),
             current,
             model,
             pool,
@@ -225,6 +228,14 @@ impl ProfileEditor {
 
     pub(crate) fn with_latency(mut self, stats: BTreeMap<String, Stats>) -> Self {
         self.latency = stats;
+        self
+    }
+
+    /// Success rates from the outcome rows read when the editor opens.
+    pub(crate) fn with_outcomes(mut self, outcomes: &[crate::stats::outcome::OutcomeAgg]) -> Self {
+        self.success = self.models.iter()
+            .filter_map(|m| Some((m.id.clone(), crate::worker_routing::model_success(m, outcomes)?)))
+            .collect();
         self
     }
 
@@ -851,6 +862,9 @@ impl ProfileEditor {
         if !caps.is_empty() {
             s.push_str(&format!(" · {}", caps.join(", ")));
         }
+        if let Some((p, n)) = self.success.get(&m.id) {
+            s.push_str(&format!(" · success {p:.2} (n={n})"));
+        }
         s
     }
 
@@ -1107,6 +1121,25 @@ impl ProfileEditor {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn preferences_describe_scoring_and_metrics_show_success() {
+        assert_eq!(PREFERENCES.map(|(_, why)| why), [
+            "balanced: measured success, cost and speed; tries others now and then",
+            "cheapest workers that still succeed",
+            "strongest workers first (tier and measured success)",
+        ]);
+        let e = ProfileEditor::new("p".into(), true, catalogue(), ProfileCurrent::default());
+        let m = e.models[0].clone();
+        assert!(!e.metrics(&m).contains("success"));
+        let row = |d: &str, s, f, n| crate::stats::outcome::OutcomeAgg {
+            account: m.account.clone(), model: m.model.clone(), difficulty: d.into(), w_succ: s, w_fail: f, n,
+            avg_turns: 0.0, avg_tokens: 0.0, avg_duration_ms: 0.0,
+        };
+        let e = e.with_outcomes(&[row("easy", 6.0, 0.0, 6), row("medium", 2.0, 2.0, 4)]);
+        let p = crate::stats::outcome::smoothed_success(8.0, 2.0, crate::worker_routing::model_prior(&m));
+        assert!(e.metrics(&m).ends_with(&format!(" · success {p:.2} (n=10)")), "{}", e.metrics(&m));
+    }
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)

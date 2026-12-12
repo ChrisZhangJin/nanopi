@@ -1438,7 +1438,12 @@ pool = ['alpha/gpt-5.4', 'beta/org/fallback', 'alpha/gpt-5.4-mini']
     let fm = |key| crate::agent::brief::front_matter_get(&brief, key);
     assert_eq!(fm("route_policy").as_deref(), Some("Economy"));
     assert_eq!(fm("route_eligible").as_deref(), Some("3"));
-    assert_eq!(fm("route_reason").as_deref(), Some("Economy: cost first among workers that succeed"));
+    assert_eq!(fm("route_reason").as_deref(),
+        Some("Economy: org/fallback — prior 0.85 · beats gpt-5.4-mini prior 0.55, gpt-5.4 prior 0.70"));
+    assert_eq!(fm("route_success").as_deref(), Some("0.85"));
+    assert_eq!(fm("route_samples").as_deref(), Some("0"));
+    assert_eq!(fm("route_explore").as_deref(), Some("false"));
+    assert_eq!(fm("route_runner_up").as_deref(), Some("alpha/gpt-5.4-mini"));
     assert_eq!(fm("route_completion_ms").as_deref(), Some("50"));
     assert_eq!(fm("route_completion_samples").as_deref(), Some("1"));
     let out = run_body(&l.registry, prepared).await.metadata.unwrap();
@@ -1448,6 +1453,10 @@ pool = ['alpha/gpt-5.4', 'beta/org/fallback', 'alpha/gpt-5.4-mini']
     assert!(fm("route_previous").is_none(), "the scored pick ran first time");
     assert_eq!(out["model"], "org/fallback");
     assert_eq!(out["status"], "completed");
+    assert_eq!(out["route"]["chosen"], "beta/org/fallback");
+    assert!(out["route"]["reason"].as_str().unwrap().starts_with("Economy: org/fallback"));
+    assert_eq!(out["route"]["candidates"].as_array().unwrap().len(), 3);
+    assert_eq!(out["route"]["candidates"][0]["id"], "beta/org/fallback");
 
     cfg.orchestrator.as_mut().unwrap().preference = Some(WorkPreference::HighQuality);
     cfg.workers.as_mut().unwrap().pool.as_mut().unwrap().push("beta/gpt-5.6".parse().unwrap());
@@ -1575,7 +1584,8 @@ async fn auto_scored_samples_eligible_workers_and_skips_unavailable() {
     let mut seen = std::collections::BTreeMap::<String, usize>::new();
     for _ in 0..400 {
         let (ep, route, fallbacks) = select_profile_worker(&l, &r, &parent, BriefNeeds::new("", ""), None, Difficulty::Easy, 0, &mut Default::default()).unwrap();
-        assert_eq!(route.reason.as_deref(), Some("Auto: scored by measured success, cost and speed"));
+        let reason = route.reason.as_deref().unwrap();
+        assert!(reason.starts_with("Auto") && reason.contains(&ep.model) && reason.chars().count() <= 200, "{reason}");
         assert!(fallbacks.iter().all(|m| m.model != ep.model));
         *seen.entry(format!("{}/{}", ep.account_id, ep.model)).or_default() += 1;
     }
