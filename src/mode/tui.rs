@@ -3652,6 +3652,7 @@ fn stop_agents(
     let out = |text: String, is_error: bool| AgentsOut { text, is_error };
     let ids = match target {
         AgentStopTarget::All => {
+            reg.mark_stop_source("all", "user");
             let stopped = reg.stop_all();
             return if stopped.is_empty() {
                 vec![out("no running agents to stop".into(), true)]
@@ -3665,6 +3666,10 @@ fn stop_agents(
         },
     };
     ids.into_iter()
+        .map(|id| {
+            reg.mark_stop_source(&id, "user");
+            id
+        })
         .map(|id| match reg.stop(&id) {
             Ok(()) => out(format!("stopped {id}"), false),
             Err(e) => out(e, true),

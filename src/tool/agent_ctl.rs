@@ -213,11 +213,13 @@ impl Tool for StopAgentTool {
         let reg = registry_for(&self.registry, &self.fallback);
 
         if id.eq_ignore_ascii_case("all") {
+            reg.mark_stop_source("all", "orchestrator");
             let stopped = reg.stop_all();
             reg.wait_stopped(&stopped).await;
             return Ok(ok_json(json!({ "stopped": stopped })));
         }
 
+        reg.mark_stop_source(&id, "orchestrator");
         match reg.stop(&id) {
             Ok(()) => {
                 reg.wait_stopped(std::slice::from_ref(&id)).await;

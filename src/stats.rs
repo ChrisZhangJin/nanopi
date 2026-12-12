@@ -7,6 +7,7 @@
 
 pub mod model_response;
 pub mod outcome;
+pub mod outcome_archive;
 pub mod tool_durations;
 
 use std::path::{Path, PathBuf};

@@ -343,6 +343,38 @@ impl AgentRegistry {
         Ok(())
     }
 
+    /// Archive directory of agent `id`, if tracked.
+    pub fn dir_of(&self, id: &str) -> Option<PathBuf> {
+        self.lock().iter().find(|e| e.id == id).map(|e| e.dir.clone())
+    }
+
+    /// Record who is about to stop `id` (`orchestrator` | `user`) as
+    /// `stop_by` in the brief front matter, before [`stop`](Self::stop).
+    /// A chain id marks its live step; `all` marks every live agent.
+    /// Terminal or unknown agents are skipped. Best-effort: failures are
+    /// debug-logged only.
+    pub fn mark_stop_source(&self, id: &str, by: &str) {
+        let targets: Vec<String> = if id.eq_ignore_ascii_case("all") {
+            self.lock().iter().filter(|e| !e.state.is_terminal()).map(|e| e.id.clone()).collect()
+        } else if self.chain_token(id).is_some() {
+            self.chain_views().into_iter().filter(|v| v.chain_id == id).filter_map(|v| v.agent_id).collect()
+        } else {
+            vec![id.to_string()]
+        };
+        for t in targets {
+            let dir = {
+                let entries = self.lock();
+                match entries.iter().find(|e| e.id == t) {
+                    Some(e) if !e.state.is_terminal() => e.dir.clone(),
+                    _ => continue,
+                }
+            };
+            if let Err(e) = crate::agent::brief::update_front_matter(&dir, &[("stop_by", by)]) {
+                crate::note!("nanopi: debug: stop_by({}): {e}", dir.display());
+            }
+        }
+    }
+
     fn stop_agent_only(&self, id: &str) -> Result<(), String> {
         let pid = {
             let entries = self.lock();
@@ -895,7 +927,7 @@ impl AgentRegistry {
     }
 
     pub fn set_state(&self, id: &str, state: AgentState) {
-        let dir = {
+        let (dir, first_terminal) = {
             let mut entries = self.lock();
             let Some(e) = entries.iter_mut().find(|e| e.id == id) else {
                 return;
@@ -909,16 +941,20 @@ impl AgentRegistry {
             } else if state != AgentState::Running {
                 e.transcript_start = None;
             }
+            let first_terminal = state.is_terminal() && !e.state.is_terminal();
             e.state = state;
             if state.is_terminal() {
                 e.finished.get_or_insert_with(Instant::now);
             } else {
                 e.finished = None;
             }
-            e.dir.clone()
+            (e.dir.clone(), first_terminal)
         };
         if let Err(e) = archive::set_agent_state(&dir, state.as_str()) {
             crate::note!("nanopi: debug: set_agent_state({}): {e}", dir.display());
+        }
+        if first_terminal {
+            record_outcome_in_background(dir);
         }
     }
 
@@ -939,6 +975,38 @@ impl AgentRegistry {
                 e.finished.get_or_insert_with(Instant::now);
             }
         }
+    }
+}
+
+/// v0.19: parse the finished archive and store its outcome row in
+/// `stats.db` on a background thread. Never blocks the caller, never
+/// panics; failures are debug notes only. Under `cfg(test)` nothing is
+/// written unless `NANOPI_HOME`/`NANOPI_BASE` points somewhere explicit,
+/// so tests never touch the real `~/.nanopi`.
+fn record_outcome_in_background(dir: PathBuf) {
+    if cfg!(test) && crate::paths::base_override().is_none() {
+        return;
+    }
+    let spawned = std::thread::Builder::new().name("outcome-record".into()).spawn(move || {
+        let Some(row) = crate::stats::outcome_archive::outcome_from_archive(&dir) else {
+            crate::note!("nanopi: debug: outcome: no terminal report in {}", dir.display());
+            return;
+        };
+        let Some(path) = crate::stats::db_path() else {
+            crate::note!("nanopi: debug: outcome: cannot resolve stats.db");
+            return;
+        };
+        match crate::stats::tool_durations::Store::open_with_timeout(&path, Duration::from_secs(5)) {
+            Ok(mut store) => {
+                if let Err(e) = store.record_outcome(&row) {
+                    crate::note!("nanopi: debug: outcome record {}/{}: {e}", row.run, row.agent);
+                }
+            }
+            Err(e) => crate::note!("nanopi: debug: outcome store: {e}"),
+        }
+    });
+    if let Err(e) = spawned {
+        crate::note!("nanopi: debug: outcome thread: {e}");
     }
 }
 
@@ -1363,6 +1431,23 @@ mod tests {
             },
         );
         std::fs::write(dir.join("brief.md"), brief).unwrap();
+    }
+
+    #[test]
+    fn mark_stop_source_writes_only_live_agents() {
+        let tmp = tempfile::tempdir().unwrap();
+        let reg = AgentRegistry::new(&cfg(8, 4));
+        let (a, da) = reg.reserve(tmp.path()).unwrap();
+        let (b, db) = reg.reserve(tmp.path()).unwrap();
+        write_brief_state(&da, &a, "queued");
+        write_brief_state(&db, &b, "queued");
+        reg.set_state(&b, AgentState::Completed);
+        assert_eq!(reg.dir_of(&a).as_deref(), Some(da.as_path()));
+        reg.mark_stop_source("all", "user");
+        reg.mark_stop_source(&b, "orchestrator");
+        let get = |d: &Path| crate::agent::brief::front_matter_get(&std::fs::read_to_string(d.join("brief.md")).unwrap(), "stop_by");
+        assert_eq!(get(&da).as_deref(), Some("user"));
+        assert_eq!(get(&db), None, "a terminal agent is never marked");
     }
 
     #[test]
