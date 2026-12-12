@@ -324,7 +324,9 @@ Workflow:
          steps, its report and the half-finished work in the tree, rewrite the \
          brief, split the remaining work into smaller steps (into a chain if \
          needed), state the facts already confirmed and whether the \
-         half-finished work is to be kept or reverted, then redispatch.
+         half-finished work is to be kept or reverted, then redispatch. \
+         When a dispatch redoes or replaces a failed or stopped worker, set \
+         `supersedes` to that worker's id.
 6. Verify. Integrate the results and check an agent's work yourself when a quick look is enough \
          (read the changed file, run focused tests). In Fast mode, ask \
          workers to run only brief-specific checks; use the configured \

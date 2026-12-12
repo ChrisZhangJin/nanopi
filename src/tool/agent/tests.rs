@@ -904,7 +904,7 @@ async fn parallel_item_unknown_agent_is_soft_error() {
             description: None,
             isolation: None,
             name: None,
-            scope: Vec::new(), plan: test_plan(),
+            scope: Vec::new(), supersedes: None, plan: test_plan(),
         }],
         AgentScope::Project,
         &dir,
@@ -931,7 +931,7 @@ async fn chain_stops_at_unknown_agent() {
             description: None,
             isolation: None,
             name: None,
-            scope: Vec::new(), plan: test_plan(),
+            scope: Vec::new(), supersedes: None, plan: test_plan(),
         }],
         AgentScope::Project,
         &dir,
@@ -1525,7 +1525,7 @@ pool = ['alpha/gpt-5.4', 'alpha/gpt-5.4-mini', 'beta/org/third', 'gamma/locked']
 fn auto_item() -> AgentItem {
     AgentItem {
         agent: None, task: "rename a variable".into(), cwd: None, role: None, tools: None, model: None,
-        description: Some("tiny edit".into()), isolation: None, name: None, scope: Vec::new(), plan: test_plan(),
+        description: Some("tiny edit".into()), isolation: None, name: None, scope: Vec::new(), supersedes: None, plan: test_plan(),
     }
 }
 
@@ -2241,7 +2241,7 @@ async fn invalid_inline_override_fails_before_spawn() {
         description: None,
         isolation: None,
         name: None,
-        scope: Vec::new(), plan: test_plan(),
+        scope: Vec::new(), supersedes: None, plan: test_plan(),
     };
     let out = run_item(&l, &item, &item.task, AgentScope::Project, &cwd).await;
     assert!(out.is_error);
@@ -2259,7 +2259,7 @@ async fn invalid_inline_override_fails_before_spawn() {
         description: None,
         isolation: None,
         name: None,
-        scope: Vec::new(), plan: test_plan(),
+        scope: Vec::new(), supersedes: None, plan: test_plan(),
     };
     let out = run_item(&l, &item, &item.task, AgentScope::Project, &cwd).await;
     assert!(out.is_error);
@@ -3901,5 +3901,18 @@ mod esc_survival {
         until("the group to die", || pid_dead(child) && pid_dead(grandchild)).await;
         assert!(rig.l.registry.reserve(&rig.cwd.join(".nanopi/agents")).is_err());
         rig.drain().await;
+    }
+}
+
+#[test]
+fn supersedes_is_an_optional_string_in_every_mode() {
+    let it = parse_item(&with_contract(json!({"task": "t", "supersedes": " a3 "})), "tasks[0]").unwrap();
+    assert_eq!(it.supersedes.as_deref(), Some("a3"));
+    assert!(parse_item(&with_contract(json!({"task": "t"})), "").unwrap().supersedes.is_none());
+    assert!(parse_item(&with_contract(json!({"task": "t", "supersedes": ""})), "").unwrap().supersedes.is_none());
+    assert!(parse_item(&with_contract(json!({"task": "t", "supersedes": 3})), "chain[1]").unwrap_err().contains("chain[1].supersedes"));
+    let params = AgentTool::default().spec().parameters;
+    for props in [&params["properties"], &params["properties"]["tasks"]["items"]["properties"], &params["properties"]["chain"]["items"]["properties"]] {
+        assert_eq!(props["supersedes"]["type"], "string");
     }
 }

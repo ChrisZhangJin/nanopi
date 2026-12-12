@@ -1669,6 +1669,17 @@ impl Agent {
                 crate::agent::brief::publish_live_cache(self.usage_total.cache_sample);
             }
             self.main_usage.record(&usage);
+            // usage_daily: only the main process records its own requests.
+            // A worker child (NANOPI_AGENT_ID set) runs this same loop, but
+            // its usage reaches the parent in the result envelope and is
+            // recorded there once by `record_worker_usage`.
+            if std::env::var_os("NANOPI_AGENT_ID").is_none() {
+                let (account, model) = self.main_usage.endpoint();
+                let model = if model.is_empty() { self.model.as_str() } else { model };
+                crate::stats::outcome::add_usage_in_background(
+                    account, model, u64::from(usage.input_tokens), u64::from(usage.output_tokens), 1,
+                );
+            }
             let call_tokens = u64::from(usage.input_tokens) + u64::from(usage.output_tokens);
             *turn_tokens = turn_tokens.saturating_add(call_tokens);
             if run_scoped {

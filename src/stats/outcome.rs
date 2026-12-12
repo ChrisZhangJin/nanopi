@@ -8,7 +8,8 @@
 //! * `usage_daily`: token and request totals per local day, account and
 //!   model, for the balance estimate of providers without a balance API.
 //!
-//! Data layer only: nothing here is called by the dispatcher yet.
+//! The dispatcher writes through [`add_usage_in_background`] and
+//! [`mark_superseded_in_background`]; both never block or fail the caller.
 
 use rusqlite::params;
 
@@ -407,6 +408,51 @@ pub fn local_day(ms: i64) -> String {
         .single()
         .map(|t| t.format("%Y-%m-%d").to_string())
         .unwrap_or_default()
+}
+
+/// Run `f` on the default store on a background thread. Failures are debug
+/// notes only; never blocks or panics. Under `cfg(test)` nothing runs
+/// unless `NANOPI_HOME`/`NANOPI_BASE` is set, so tests never touch the real
+/// `~/.nanopi`.
+fn in_background(what: &'static str, f: impl FnOnce(&mut Store) -> Result<(), String> + Send + 'static) {
+    if cfg!(test) && crate::paths::base_override().is_none() {
+        return;
+    }
+    let spawned = std::thread::Builder::new().name(format!("stats-{what}")).spawn(move || {
+        match Store::open_default() {
+            Ok(mut store) => {
+                if let Err(e) = f(&mut store) {
+                    crate::note!("nanopi: debug: stats {what}: {e}");
+                }
+            }
+            Err(e) => crate::note!("nanopi: debug: stats {what} store: {e}"),
+        }
+    });
+    if let Err(e) = spawned {
+        crate::note!("nanopi: debug: stats {what} thread: {e}");
+    }
+}
+
+/// Add one request batch to today's `usage_daily` row in the background.
+pub fn add_usage_in_background(account: &str, model: &str, input: u64, output: u64, requests: u64) {
+    if input == 0 && output == 0 && requests == 0 {
+        return;
+    }
+    let (account, model) = (account.to_string(), model.to_string());
+    let day = local_day(chrono::Utc::now().timestamp_millis());
+    in_background("usage", move |s| s.add_usage(&day, &account, &model, input, output, requests));
+}
+
+/// Mark `(run, old)` as redone by `new` in the background. An unknown or
+/// already-superseded id is only a debug note.
+pub fn mark_superseded_in_background(run: &str, old: &str, new: &str) {
+    let (run, old, new) = (run.to_string(), old.to_string(), new.to_string());
+    in_background("supersedes", move |s| {
+        if !s.mark_superseded(&run, &old, &new)? {
+            crate::note!("nanopi: debug: supersedes: no unmarked outcome for {run}/{old} (redone by {new})");
+        }
+        Ok(())
+    });
 }
 
 #[cfg(test)]

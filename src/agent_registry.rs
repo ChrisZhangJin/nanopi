@@ -826,6 +826,10 @@ impl AgentRegistry {
         row.output = row.output.saturating_add(output);
         row.cache_read = row.cache_read.saturating_add(count("cache_read_tokens"));
         row.cache_write = row.cache_write.saturating_add(count("cache_write_tokens"));
+        drop(ledger);
+        // One call per finished worker run (its whole-run usage envelope);
+        // worker processes never write usage_daily themselves.
+        crate::stats::outcome::add_usage_in_background(account, model, input, output, 1);
     }
 
     pub(crate) fn trip_account(&self, account: &str) {

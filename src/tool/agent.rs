@@ -291,6 +291,8 @@ struct AgentItem {
     /// M5: declared write scope (path globs). Advisory: shown to the
     /// agent and checked pairwise for overlap in parallel batches.
     scope: Vec<String>,
+    /// v0.19: id of an earlier agent in this run that this dispatch redoes.
+    supersedes: Option<String>,
     /// The dispatch contract: 1–2 goals and 1–12 steps (each naming its
     /// goal), carried into the brief's `## Goals`/`## Steps` and
     /// `plan.json`. Its step count decides the task's difficulty.
@@ -362,6 +364,9 @@ fn parse_item(it: &Value, prefix: &str) -> Result<AgentItem, String> {
     let description = opt_str_field(it, prefix, "description")?;
     let name = opt_str_field(it, prefix, "name")?;
     let isolation = opt_str_field(it, prefix, "isolation")?;
+    let supersedes = opt_str_field(it, prefix, "supersedes")?
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     if it.get("difficulty").is_some() {
         return Err(format!(
             "`{}` is not a parameter: difficulty follows from the number of plan steps",
@@ -432,6 +437,7 @@ fn parse_item(it: &Value, prefix: &str) -> Result<AgentItem, String> {
         name,
         isolation,
         scope,
+        supersedes,
         plan,
     })
 }
@@ -745,6 +751,10 @@ impl Tool for AgentTool {
                         "enum": ["worktree"],
                         "description": "optional: run the agent in its own git worktree/branch (opt-in). The task is not dispatched if Git or the worktree is unavailable; on finish an unchanged worktree is removed, a changed one is merged or (on conflict) kept with the branch for manual follow-up."
                     },
+                    "supersedes": {
+                        "type": "string",
+                        "description": "id of an earlier agent in this run that this dispatch redoes (its outcome counts against its model)"
+                    },
                     "tasks": {
                         "type": "array",
                         "description": "parallel mode: run these agents concurrently (max 8; up to 4 at a time).",
@@ -762,7 +772,8 @@ impl Tool for AgentTool {
                                 "description": {"type": "string", "description": "optional: short label (aim for 3-6 words; may be truncated if longer), shown in listings."},
                                 "name": {"type": "string", "description": "optional: the agent's name, shown to the user in place of its id: pick the one that suits the task from this session's agent names in your instructions; never reuse one."},
                                 "isolation": {"type": "string", "enum": ["worktree"], "description": "optional: run this task in its own git worktree/branch; merged into the main tree through a serialized queue when it finishes. The task is not dispatched if isolation is unavailable."},
-                                "scope": {"type": "array", "items": {"type": "string"}, "description": "optional: path globs this task will write (e.g. [\"src/net/**\"]). Advisory: told to the agent, and overlapping scopes across the batch produce a warning."}
+                                "scope": {"type": "array", "items": {"type": "string"}, "description": "optional: path globs this task will write (e.g. [\"src/net/**\"]). Advisory: told to the agent, and overlapping scopes across the batch produce a warning."},
+                                "supersedes": {"type": "string", "description": "id of an earlier agent in this run that this dispatch redoes (its outcome counts against its model)"}
                             },
                             "required": ["task", "goals", "plan"]
                         }
@@ -782,7 +793,8 @@ impl Tool for AgentTool {
                                 "goals": goals_schema,
                                 "plan": plan_schema,
                                 "description": {"type": "string", "description": "optional: short label (aim for 3-6 words; may be truncated if longer), shown in listings."},
-                                "name": {"type": "string", "description": "optional: the agent's name, shown to the user in place of its id: pick the one that suits the task from this session's agent names in your instructions; never reuse one."}
+                                "name": {"type": "string", "description": "optional: the agent's name, shown to the user in place of its id: pick the one that suits the task from this session's agent names in your instructions; never reuse one."},
+                                "supersedes": {"type": "string", "description": "id of an earlier agent in this run that this dispatch redoes (its outcome counts against its model)"}
                             },
                             "required": ["task", "goals", "plan"]
                         }
@@ -1125,7 +1137,11 @@ async fn run_item(
         Ok(cfg) => cfg,
         Err(soft) => return soft,
     };
-    match prepare_routed_run(l, &cfg, task, run_cwd, item.description.as_deref(), item.name.as_deref(), item.isolation.as_deref(), item.role.as_deref(), Some(&item.plan)) {
+    let prepared = prepare_routed_run(l, &cfg, task, run_cwd, item.description.as_deref(), item.name.as_deref(), item.isolation.as_deref(), item.role.as_deref(), Some(&item.plan));
+    if let Ok(p) = &prepared {
+        note_supersedes(&l.registry, item, p);
+    }
+    match prepared {
         Ok(prepared) if l.registry.detach_foreground() => spawn_detached(&l.registry, prepared).result().await,
         Ok(prepared) => run_body(&l.registry, prepared).await,
         Err(soft) => soft,
@@ -1158,7 +1174,28 @@ async fn prepare_item(
     run_cwd: &Path,
 ) -> Result<PreparedRun, ToolOutput> {
     let cfg = build_item_config(l, item, scope, run_cwd)?;
-    prepare_routed_run(l, &cfg, task, run_cwd, item.description.as_deref(), item.name.as_deref(), item.isolation.as_deref(), item.role.as_deref(), Some(&item.plan))
+    let prepared = prepare_routed_run(l, &cfg, task, run_cwd, item.description.as_deref(), item.name.as_deref(), item.isolation.as_deref(), item.role.as_deref(), Some(&item.plan))?;
+    note_supersedes(&l.registry, item, &prepared);
+    Ok(prepared)
+}
+
+/// v0.19: a redispatch that names the agent it redoes marks that agent's
+/// outcome superseded (background, best-effort). The run is the new
+/// agent's run directory name. An unknown id is only a note.
+fn note_supersedes(reg: &AgentRegistry, item: &AgentItem, prepared: &PreparedRun) {
+    let Some(old) = item.supersedes.as_deref() else { return };
+    if old == prepared.id {
+        crate::note!("nanopi: debug: supersedes: {old} cannot supersede itself");
+        return;
+    }
+    if !reg.snapshot().iter().any(|e| e.id == old) {
+        crate::note!("nanopi: debug: supersedes: unknown agent {old} in this run");
+    }
+    let Some(run) = prepared.dir.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str()) else {
+        crate::note!("nanopi: debug: supersedes: no run directory for {}", prepared.id);
+        return;
+    };
+    crate::stats::outcome::mark_superseded_in_background(run, old, &prepared.id);
 }
 
 /// How a queued chain step / batch item is labelled for people.
