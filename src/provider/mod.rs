@@ -403,6 +403,23 @@ pub fn effective_kind(
     }
 }
 
+/// Whether requests for `model` carry Claude prompt-cache breakpoints
+/// (docs/design/claude-prompt-cache.md §4.2): the account's
+/// `prompt_cache` when set, otherwise on exactly for Claude models
+/// (`claude-*` after dropping routing prefixes such as
+/// `office/anthropic/`). Other models get none: they cache prefixes on
+/// their own and may reject the unknown field.
+pub fn prompt_cache_enabled(model: &str, account_override: Option<bool>) -> bool {
+    account_override.unwrap_or_else(|| {
+        crate::agent::thinking::normalize_model_id(model).starts_with("claude-")
+    })
+}
+
+/// The `{"type":"ephemeral"}` marker placed on each cache breakpoint.
+pub(crate) fn cache_marker() -> serde_json::Value {
+    serde_json::json!({"type": "ephemeral"})
+}
+
 /// Build a Provider trait object for the given wire kind. Callers
 /// hand the returned Box straight to Agent.provider.
 ///
@@ -418,7 +435,8 @@ pub fn effective_kind(
 /// `inline_think_tags` is `Config::inline_think_tags` — the escape hatch
 /// for the inline `<think>…</think>` splitter (`provider::think_tags`),
 /// which is on by default for every OpenAI-wire vendor. `None` leaves
-/// the default on; `Some(_)` is final. Only meaningful for the
+/// the default on; `Some(_)` is final. `prompt_cache` is the account's
+/// override for `prompt_cache_enabled` (`None` = by model). Only meaningful for the
 /// OpenAI-compat transport; ignored for Anthropic (which already gets
 /// reasoning via its own `thinking` block).
 pub fn build(
@@ -428,11 +446,12 @@ pub fn build(
     model: &str,
     vendor: Option<Box<dyn crate::vendor::Vendor>>,
     inline_think_tags: Option<bool>,
+    prompt_cache: Option<bool>,
 ) -> Box<dyn Provider> {
     // Every provider is wrapped, so each request path (turns, compaction,
     // goal checks, summaries, Dream) applies the memory disclosure check.
     Box::new(crate::memory::DisclosureGuard {
-        inner: build_unguarded(kind, base_url, api_key, model, vendor, inline_think_tags, None),
+        inner: build_unguarded(kind, base_url, api_key, model, vendor, inline_think_tags, prompt_cache, None),
         endpoint: base_url.to_string(),
     })
 }
@@ -462,10 +481,11 @@ pub(crate) fn build_pinned(
     kind: ApiKind,
     ep: &crate::profile::Endpoint,
     vendor: Box<dyn crate::vendor::Vendor>,
+    prompt_cache: Option<bool>,
 ) -> Result<Box<dyn Provider>, reqwest::Error> {
     let client = crate::net::client_builder().redirect(reqwest::redirect::Policy::none()).build()?;
     Ok(Box::new(crate::memory::DisclosureGuard {
-        inner: build_unguarded(Some(kind), &ep.base_url, &ep.api_key, &ep.model, Some(vendor), ep.inline_think_tags, Some(client)),
+        inner: build_unguarded(Some(kind), &ep.base_url, &ep.api_key, &ep.model, Some(vendor), ep.inline_think_tags, prompt_cache, Some(client)),
         endpoint: ep.base_url.clone(),
     }))
 }
@@ -477,12 +497,13 @@ fn build_unguarded(
     model: &str,
     vendor: Option<Box<dyn crate::vendor::Vendor>>,
     inline_think_tags: Option<bool>,
+    prompt_cache: Option<bool>,
     client: Option<reqwest::Client>,
 ) -> Box<dyn Provider> {
     let effective = effective_kind(kind, vendor.as_deref(), base_url);
     match effective {
         ApiKind::Openai => {
-            let p = openai::OpenAiProvider::new(base_url, api_key, model);
+            let p = openai::OpenAiProvider::new(base_url, api_key, model).with_prompt_cache(prompt_cache);
             let p = if let Some(c) = client { p.with_client(c) } else { p };
             let p = match vendor {
                 Some(v) => p.with_vendor(v),
@@ -495,7 +516,7 @@ fn build_unguarded(
             Box::new(p)
         }
         ApiKind::Anthropic => {
-            let p = anthropic::AnthropicProvider::new(base_url, api_key, model);
+            let p = anthropic::AnthropicProvider::new(base_url, api_key, model).with_prompt_cache(prompt_cache);
             let p = if let Some(c) = client { p.with_client(c) } else { p };
             Box::new(match vendor {
                 Some(v) => p.with_vendor(v),
@@ -618,16 +639,16 @@ mod tests {
     #[test]
     fn vendor_transport_wins_when_config_is_silent() {
         let v: Box<dyn crate::vendor::Vendor> = Box::new(crate::vendor::MinimaxVendor);
-        let p = build(None, "https://x", "k", "minimax-M3", Some(v), None);
+        let p = build(None, "https://x", "k", "minimax-M3", Some(v), None, None);
         assert_eq!(p.id(), "anthropic");
 
         // Vendor agrees with config → no surprise, still Anthropic.
         let v: Box<dyn crate::vendor::Vendor> = Box::new(crate::vendor::MinimaxVendor);
-        let p = build(Some(ApiKind::Anthropic), "https://x", "k", "minimax-M3", Some(v), None);
+        let p = build(Some(ApiKind::Anthropic), "https://x", "k", "minimax-M3", Some(v), None, None);
         assert_eq!(p.id(), "anthropic");
 
         // No vendor, no config → OpenAI-compat default.
-        let p = build(None, "https://x", "k", "gpt-4o", None, None);
+        let p = build(None, "https://x", "k", "gpt-4o", None, None, None);
         assert_eq!(p.id(), "openai");
     }
 
@@ -640,7 +661,7 @@ mod tests {
         let base = "https://token-plan-cn.xiaomimimo.com/anthropic";
         let v = crate::vendor::pick_vendor(None, Some(base), "mimo-v2.5");
         assert_eq!(v.id(), "xiaomi", "base_url sniff still picks Xiaomi");
-        let p = build(Some(ApiKind::Anthropic), base, "k", "mimo-v2.5", Some(v), None);
+        let p = build(Some(ApiKind::Anthropic), base, "k", "mimo-v2.5", Some(v), None, None);
         assert_eq!(p.id(), "anthropic");
     }
 
@@ -654,14 +675,14 @@ mod tests {
             "https://token-plan-sgp.xiaomimimo.com/anthropic/",
         ] {
             let v = crate::vendor::pick_vendor(None, Some(base), "mimo-v2.5-pro");
-            let p = build(None, base, "k", "mimo-v2.5-pro", Some(v), None);
+            let p = build(None, base, "k", "mimo-v2.5-pro", Some(v), None, None);
             assert_eq!(p.id(), "anthropic", "{base} should route Anthropic-native");
         }
 
         // The OpenAI-compat surface on the same host stays OpenAI.
         let base = "https://token-plan-cn.xiaomimimo.com/v1";
         let v = crate::vendor::pick_vendor(None, Some(base), "mimo-v2.5-pro");
-        let p = build(None, base, "k", "mimo-v2.5-pro", Some(v), None);
+        let p = build(None, base, "k", "mimo-v2.5-pro", Some(v), None, None);
         assert_eq!(p.id(), "openai");
     }
 
@@ -671,7 +692,7 @@ mod tests {
     fn explicit_openai_overrides_anthropic_surface_url() {
         let base = "https://token-plan-cn.xiaomimimo.com/anthropic";
         let v = crate::vendor::pick_vendor(None, Some(base), "mimo-v2.5");
-        let p = build(Some(ApiKind::Openai), base, "k", "mimo-v2.5", Some(v), None);
+        let p = build(Some(ApiKind::Openai), base, "k", "mimo-v2.5", Some(v), None, None);
         assert_eq!(p.id(), "openai");
     }
 }

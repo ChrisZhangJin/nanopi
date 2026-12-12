@@ -205,6 +205,11 @@ pub async fn run_print_mode(
     }
 
     // Build the agent.
+    // The account's `prompt_cache` override (`None` = by model).
+    let prompt_cache = crate::account::prompt_cache_override(
+        crate::paths::nanopi_home().as_deref(),
+        child.account.as_deref().unwrap_or(""),
+    );
     let vendor = crate::vendor::pick_vendor(cfg_provider.as_deref(), Some(base_url), model);
     let provider = if child.routed_child {
         let ep = crate::account::ResolvedEndpoint {
@@ -212,9 +217,9 @@ pub async fn run_print_mode(
             account_id: String::new(), provider: cfg_provider.clone(), api_kind: None,
             inline_think_tags, legacy_inline_key: false,
         };
-        crate::provider::build_pinned(crate::provider::effective_kind(api_kind, Some(vendor.as_ref()), base_url), &ep, vendor)?
+        crate::provider::build_pinned(crate::provider::effective_kind(api_kind, Some(vendor.as_ref()), base_url), &ep, vendor, prompt_cache)?
     } else {
-        crate::provider::build(api_kind, base_url, api_key, model, Some(vendor), inline_think_tags)
+        crate::provider::build(api_kind, base_url, api_key, model, Some(vendor), inline_think_tags, prompt_cache)
     };
     let provider = crate::provider::latency::wrap(provider, crate::paths::nanopi_home(), child.account.as_deref().unwrap_or(""), model);
     let permission = PermissionGate::from_cli(no_hooks, approve);
@@ -481,6 +486,7 @@ pub async fn run_print_mode(
                         &eval_model,
                         Some(crate::vendor::pick_vendor(cfg_provider.as_deref(), Some(base_url), &eval_model)),
                         inline_think_tags,
+                        prompt_cache,
                     );
                     let evaluator = crate::provider::latency::wrap(evaluator, crate::paths::nanopi_home(), child.account.as_deref().unwrap_or(""), &eval_model);
                     // No interview in a `-p` run: nobody can answer a
@@ -535,6 +541,7 @@ pub async fn run_print_mode(
             &eval_model,
             Some(crate::vendor::pick_vendor(cfg_provider.as_deref(), Some(base_url), &eval_model)),
             inline_think_tags,
+            prompt_cache,
         );
         crate::provider::latency::wrap(provider, crate::paths::nanopi_home(), child.account.as_deref().unwrap_or(""), &eval_model)
     });

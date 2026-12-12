@@ -743,6 +743,7 @@ pub async fn run_tui_mode(
             model,
         )),
         inline_think_tags,
+        crate::account::prompt_cache_override(crate::paths::nanopi_home().as_deref(), &account_id),
     );
     let provider = crate::provider::latency::wrap(provider, crate::paths::nanopi_home(), &account_id, model);
     // TUI is always the top-level, interactive process (never a spawned
@@ -10396,7 +10397,8 @@ async fn finish_model_probe(term: &mut Term, app: &mut App, agent_slot: &Arc<Mut
 
 fn session_provider(app: &App, base_url: &str, api_key: &str, model: &str) -> Box<dyn crate::agent::loop_::Provider> {
     let vendor = crate::vendor::pick_vendor(app.cfg_provider.as_deref(), Some(base_url), model);
-    let provider = crate::provider::build(app.api_kind, base_url, api_key, model, Some(vendor), app.inline_think_tags);
+    let prompt_cache = crate::account::prompt_cache_override(crate::paths::nanopi_home().as_deref(), &app.account_id);
+    let provider = crate::provider::build(app.api_kind, base_url, api_key, model, Some(vendor), app.inline_think_tags, prompt_cache);
     crate::provider::latency::wrap(provider, crate::paths::nanopi_home(), &app.account_id, model)
 }
 

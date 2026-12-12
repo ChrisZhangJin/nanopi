@@ -125,6 +125,7 @@ fn candidate(home: &Path, name: String, path: PathBuf) -> Result<Option<Import>,
         max_concurrency: None,
         discovery: None,
         discovery_ttl_hours: None,
+        prompt_cache: None,
     };
     if account.validate().is_err() {
         return Ok(None);

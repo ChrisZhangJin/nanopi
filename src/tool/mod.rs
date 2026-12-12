@@ -623,8 +623,16 @@ impl ToolRegistry {
         None
     }
 
+    /// Every registered tool's spec, sorted by name.
+    ///
+    /// Sorted because this becomes the request's `tools` list, and the
+    /// registry is a `HashMap`: an unsorted list changes order between
+    /// processes, so workers and restarts never share a prompt-cache
+    /// prefix (docs/design/claude-prompt-cache.md §5 #1).
     pub fn all_specs(&self) -> Vec<ToolSpec> {
-        self.tools.values().map(|t| t.spec()).collect()
+        let mut v: Vec<ToolSpec> = self.tools.values().map(|t| t.spec()).collect();
+        v.sort_by(|a, b| a.name.cmp(&b.name));
+        v
     }
 
     /// Every registered tool as `(spec, source)`, sorted by name.
@@ -1062,6 +1070,22 @@ mod tests {
         let mut r = ToolRegistry::new();
         r.register(Arc::new(EchoTool));
         assert_eq!(r.all_specs().len(), 1);
+    }
+
+    /// The request's tool list must not depend on `HashMap` order, or
+    /// the prompt-cache prefix differs between processes.
+    #[test]
+    fn all_specs_sorted_by_name() {
+        let names: Vec<String> = ToolRegistry::standard_with_control()
+            .all_specs()
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        assert!(names.len() > 5);
+        let mut sorted = names.clone();
+        sorted.sort();
+        assert_eq!(names, sorted);
+        assert_eq!(names, ToolRegistry::standard_with_control().names());
     }
 
     /// Empty allowlist = no restriction: identical to `standard()`.

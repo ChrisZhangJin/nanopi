@@ -130,6 +130,21 @@ pub struct Account {
     pub discovery: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub discovery_ttl_hours: Option<u64>,
+    /// Claude prompt-cache breakpoints: `None` = auto (on for `claude-*`
+    /// models), `Some(b)` forces them on or off for every model of this
+    /// account. See `provider::prompt_cache_enabled`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache: Option<bool>,
+}
+
+/// The `prompt_cache` override of the named account in `home`, if any.
+/// Unknown/implicit accounts and unreadable files mean auto (`None`).
+pub fn prompt_cache_override(home: Option<&Path>, account_id: &str) -> Option<bool> {
+    let home = home?;
+    if account_id.is_empty() || account_id.starts_with('@') {
+        return None;
+    }
+    AccountStore::load_in(home).ok()?.accounts().get(account_id)?.prompt_cache
 }
 
 pub(crate) fn localhost(url: &url::Url) -> bool {
@@ -769,6 +784,29 @@ impl ResolvedEndpoint {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `prompt_cache` round-trips, defaults to auto, and is looked up by
+    /// account id; implicit `@…` and unknown accounts are auto.
+    #[test]
+    fn prompt_cache_parses_and_resolves_per_account() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join(FILE_NAME),
+            "[accounts.off]\nbase_url = \"https://a.example/v1\"\nkey_env = \"A_KEY\"\nprompt_cache = false\n\
+             [accounts.on]\nbase_url = \"https://b.example/v1\"\nkey_env = \"B_KEY\"\nprompt_cache = true\n\
+             [accounts.auto]\nbase_url = \"https://c.example/v1\"\nkey_env = \"C_KEY\"\n",
+        )
+        .unwrap();
+        let h = Some(home.path());
+        assert_eq!(prompt_cache_override(h, "off"), Some(false));
+        assert_eq!(prompt_cache_override(h, "on"), Some(true));
+        assert_eq!(prompt_cache_override(h, "auto"), None);
+        assert_eq!(prompt_cache_override(h, "missing"), None);
+        assert_eq!(prompt_cache_override(h, "@default"), None);
+        assert_eq!(prompt_cache_override(None, "on"), None);
+        let auto = AccountStore::load_in(home.path()).unwrap().accounts()["auto"].clone();
+        assert!(!toml::to_string(&auto).unwrap().contains("prompt_cache"));
+    }
 
     fn no_env(_: &str) -> Option<String> {
         None

@@ -501,7 +501,8 @@ async fn run(store: &Store) -> Result<String> {
         return pause_after_error(store, &mut s, "pinned endpoint, protocol, vendor, or model changed; enable again to approve the new configuration");
     }
     crate::profile::set_current(&s.profile);
-    let provider = crate::provider::build_pinned(kind, &ep, vendor)?;
+    let prompt_cache = crate::account::prompt_cache_override(Some(&home(store)?), &ep.account_id);
+    let provider = crate::provider::build_pinned(kind, &ep, vendor, prompt_cache)?;
     let provider = crate::provider::latency::wrap(provider, Some(home(store)?), &ep.account_id, &ep.model);
     match dream::run(
         provider,

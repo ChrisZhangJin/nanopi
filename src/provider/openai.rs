@@ -115,22 +115,44 @@ struct WireUsage {
     cached_tokens: Option<u32>,
     #[serde(default)]
     prompt_tokens_details: Option<PromptTokensDetails>,
+    /// LiteLLM also mirrors the Anthropic counters at the top level.
+    #[serde(default)]
+    cache_read_input_tokens: Option<u32>,
+    #[serde(default)]
+    cache_creation_input_tokens: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
 struct PromptTokensDetails {
     #[serde(default)]
     cached_tokens: Option<u32>,
+    /// LiteLLM's cache-write count; `cache_creation_tokens` is its
+    /// synonym (both are kept in sync by LiteLLM).
+    #[serde(default)]
+    cache_write_tokens: Option<u32>,
+    #[serde(default)]
+    cache_creation_tokens: Option<u32>,
 }
 
 impl WireUsage {
+    /// `prompt_tokens` already includes cache reads and writes on
+    /// LiteLLM (docs/design/claude-prompt-cache.md §1.3), so it is the
+    /// input count as is — unlike the native Anthropic usage.
     fn normalized(&self) -> Usage {
-        let cached = self.prompt_tokens_details.as_ref().and_then(|d| d.cached_tokens).or(self.cached_tokens);
+        let details = self.prompt_tokens_details.as_ref();
+        let cached = details
+            .and_then(|d| d.cached_tokens)
+            .or(self.cached_tokens)
+            .or(self.cache_read_input_tokens);
+        let written = details
+            .and_then(|d| d.cache_write_tokens)
+            .or_else(|| details.and_then(|d| d.cache_creation_tokens))
+            .or(self.cache_creation_input_tokens);
         Usage {
             input_tokens: self.prompt_tokens,
             output_tokens: self.completion_tokens,
             cache_read_tokens: cached.unwrap_or_default(),
-            cache_write_tokens: 0,
+            cache_write_tokens: written.unwrap_or_default(),
             cache_sample: cached.filter(|&hits| self.prompt_tokens > 0 && hits <= self.prompt_tokens)
                 .map(|hits| crate::event::CacheSample { hits: hits.into(), input: self.prompt_tokens.into() }),
         }
@@ -241,6 +263,9 @@ pub struct OpenAiProvider {
     /// `Config::inline_think_tags` escape hatch): `Some(false)` disables
     /// splitting entirely, `Some(true)` is a no-op (already the default).
     pub split_inline_think: bool,
+    /// Account override for Claude prompt-cache breakpoints; `None` =
+    /// by model (`provider::prompt_cache_enabled`).
+    pub prompt_cache: Option<bool>,
 }
 
 impl OpenAiProvider {
@@ -261,6 +286,7 @@ impl OpenAiProvider {
             idle_timeout: crate::provider::sse::stream_idle_timeout(),
             vendor: None,
             split_inline_think: true,
+            prompt_cache: None,
         }
     }
 
@@ -274,6 +300,12 @@ impl OpenAiProvider {
     /// — it's already on by default from `new()`.
     pub fn with_vendor(mut self, vendor: Box<dyn crate::vendor::Vendor>) -> Self {
         self.vendor = Some(vendor);
+        self
+    }
+
+    /// Account override for prompt-cache breakpoints (`None` = by model).
+    pub fn with_prompt_cache(mut self, prompt_cache: Option<bool>) -> Self {
+        self.prompt_cache = prompt_cache;
         self
     }
 
@@ -314,6 +346,11 @@ struct WireMessage {
     /// For assistant messages that include tool_calls.
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_calls: Option<Vec<WireAssistantToolCall>>,
+    /// Message-level prompt-cache breakpoint. Only for string content:
+    /// LiteLLM drops a message-level mark on array content, so there it
+    /// goes on the last text part instead (see `mark_last_message`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_control: Option<Value>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -335,6 +372,9 @@ struct WireTool {
     #[serde(rename = "type")]
     kind: String, // "function"
     function: WireToolFunction,
+    /// Prompt-cache breakpoint; set on the last tool only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_control: Option<Value>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -345,16 +385,26 @@ struct WireToolFunction {
 }
 
 /// Translate a `Context` into the wire-format OpenAI request body.
-fn build_request<'a>(ctx: &'a Context, model: &'a str) -> WireRequest<'a> {
+///
+/// `cache` adds the three Claude prompt-cache breakpoints
+/// (docs/design/claude-prompt-cache.md §4.1): the last tool, the end of
+/// the system prompt (sent as a text part), and the last message. With
+/// `cache` off the body is exactly what it was before breakpoints.
+fn build_request<'a>(ctx: &'a Context, model: &'a str, cache: bool) -> WireRequest<'a> {
     let mut messages: Vec<WireMessage> = Vec::new();
 
     // OpenAI puts system in the messages array as role:system.
     if let Some(sys) = &ctx.system {
         messages.push(WireMessage {
             role: "system".into(),
-            content: json!(sys),
+            content: if cache {
+                json!([{"type": "text", "text": sys, "cache_control": crate::provider::cache_marker()}])
+            } else {
+                json!(sys)
+            },
             tool_call_id: None,
             tool_calls: None,
+            cache_control: None,
         });
     }
 
@@ -376,6 +426,7 @@ fn build_request<'a>(ctx: &'a Context, model: &'a str) -> WireRequest<'a> {
                     content: json!(text),
                     tool_call_id: None,
                     tool_calls: None,
+                    cache_control: None,
                 });
             }
             crate::agent::context::ContextMessage::Assistant { content } => {
@@ -407,6 +458,7 @@ fn build_request<'a>(ctx: &'a Context, model: &'a str) -> WireRequest<'a> {
                     } else {
                         Some(tool_calls)
                     },
+                    cache_control: None,
                 });
             }
             crate::agent::context::ContextMessage::Tool {
@@ -441,6 +493,7 @@ fn build_request<'a>(ctx: &'a Context, model: &'a str) -> WireRequest<'a> {
                     content: json!(payload),
                     tool_call_id: Some(tool_call_id.clone()),
                     tool_calls: None,
+                    cache_control: None,
                 });
                 if has_images && vision_ok {
                     let mut blocks: Vec<Value> = Vec::new();
@@ -467,13 +520,14 @@ fn build_request<'a>(ctx: &'a Context, model: &'a str) -> WireRequest<'a> {
                         content: Value::Array(blocks),
                         tool_call_id: None,
                         tool_calls: None,
+                        cache_control: None,
                     });
                 }
             }
         }
     }
 
-    let tools = ctx
+    let mut tools: Vec<WireTool> = ctx
         .tools
         .iter()
         .map(|t| WireTool {
@@ -483,8 +537,23 @@ fn build_request<'a>(ctx: &'a Context, model: &'a str) -> WireRequest<'a> {
                 description: t.description.clone(),
                 parameters: t.parameters.clone(),
             },
+            cache_control: None,
         })
         .collect();
+
+    if cache {
+        if let Some(last) = tools.last_mut() {
+            last.cache_control = Some(crate::provider::cache_marker());
+        }
+        // The system message is the first; with nothing after it, its
+        // part already carries the breakpoint.
+        let first_conversation = usize::from(ctx.system.is_some());
+        if messages.len() > first_conversation {
+            if let Some(last) = messages.last_mut() {
+                mark_last_message(last);
+            }
+        }
+    }
 
     WireRequest {
         model,
@@ -497,6 +566,20 @@ fn build_request<'a>(ctx: &'a Context, model: &'a str) -> WireRequest<'a> {
     }
 }
 
+/// Rolling breakpoint on the last message: message level for string
+/// content, else the last `text` part (LiteLLM ignores a message-level
+/// mark on array content); no text part means no breakpoint.
+fn mark_last_message(m: &mut WireMessage) {
+    match &mut m.content {
+        Value::Array(parts) => {
+            if let Some(part) = parts.iter_mut().rev().find(|p| p["type"] == "text") {
+                part["cache_control"] = crate::provider::cache_marker();
+            }
+        }
+        _ => m.cache_control = Some(crate::provider::cache_marker()),
+    }
+}
+
 impl OpenAiProvider {
     /// Stream a single assistant turn. Pushes AgentEvents to `tx`. Returns
     /// final usage.
@@ -506,7 +589,8 @@ impl OpenAiProvider {
         tx: mpsc::Sender<AgentEvent>,
     ) -> Result<Usage, OpenAiError> {
         let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
-        let body_wire = build_request(ctx, &self.model);
+        let cache = crate::provider::prompt_cache_enabled(&self.model, self.prompt_cache);
+        let body_wire = build_request(ctx, &self.model, cache);
         // v0.9.3: serialize to Value so a vendor can add
         // reasoning_effort / thinking / enable_thinking fields.
         let mut body = serde_json::to_value(&body_wire).unwrap_or(serde_json::Value::Null);
@@ -1106,6 +1190,111 @@ mod tests {
     use crate::agent::context::{ContextMessage, ToolSpec};
     use crate::event::AgentEvent;
 
+    /// A conversation touching every message shape: system, user,
+    /// assistant with a tool call, and the tool result last.
+    fn cache_ctx() -> Context {
+        let mut ctx = Context::default();
+        ctx.system = Some("sys".into());
+        ctx.push_user_text("hi");
+        ctx.messages.push(ContextMessage::Assistant {
+            content: vec![crate::agent::context::AssistantBlock::ToolCall {
+                call: crate::agent::context::ToolCallBlock { id: "c1".into(), name: "bash".into(), arguments: json!({"command": "ls"}) },
+            }],
+        });
+        ctx.push_tool_result("c1", "out", false);
+        for name in ["bash", "read"] {
+            ctx.tools.push(ToolSpec { name: name.into(), description: "d".into(), parameters: json!({"type": "object"}) });
+        }
+        ctx
+    }
+
+    fn wire(ctx: &Context, model: &str, account: Option<bool>) -> String {
+        let cache = crate::provider::prompt_cache_enabled(model, account);
+        serde_json::to_string(&build_request(ctx, model, cache)).unwrap()
+    }
+
+    /// Claude (with or without routing prefixes) gets exactly three
+    /// breakpoints: last tool, system part, last message (string content
+    /// → message level).
+    #[test]
+    fn claude_request_carries_three_cache_breakpoints() {
+        for model in ["claude-sonnet-5-5", "anthropic/claude-opus-5-5", "office/anthropic/claude-opus-5-5"] {
+            let body = wire(&cache_ctx(), model, None);
+            assert_eq!(body.matches("cache_control").count(), 3, "{model}: {body}");
+            let v: Value = serde_json::from_str(&body).unwrap();
+            let marker = json!({"type": "ephemeral"});
+            assert_eq!(v["messages"][0]["content"], json!([{"type": "text", "text": "sys", "cache_control": marker}]));
+            assert_eq!(v["tools"][1]["cache_control"], marker);
+            assert!(v["tools"][0].get("cache_control").is_none());
+            let last = &v["messages"][3];
+            assert_eq!((last["role"].as_str(), &last["cache_control"]), (Some("tool"), &marker));
+            assert_eq!(last["content"], "out");
+            for m in &v["messages"].as_array().unwrap()[1..3] {
+                assert!(m.get("cache_control").is_none(), "{m}");
+            }
+        }
+    }
+
+    /// Without breakpoints the body is byte-for-byte the pre-cache wire
+    /// format: system as a plain string, no `cache_control` anywhere.
+    #[test]
+    fn non_claude_request_is_unchanged() {
+        const BEFORE: &str = r#"{"model":"gpt-5.6","messages":[{"role":"system","content":"sys"},{"role":"user","content":"hi"},{"role":"assistant","content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"bash","arguments":"{\"command\":\"ls\"}"}}]},{"role":"tool","content":"out","tool_call_id":"c1"}],"stream":true,"stream_options":{"include_usage":true},"tools":[{"type":"function","function":{"name":"bash","description":"d","parameters":{"type":"object"}}},{"type":"function","function":{"name":"read","description":"d","parameters":{"type":"object"}}}]}"#;
+        for model in ["gpt-5.6", "office/qwen3-coder", "glm-claude-like"] {
+            let body = wire(&cache_ctx(), model, None);
+            assert_eq!(body.matches("cache_control").count(), 0, "{model}");
+            assert_eq!(body, BEFORE.replace("gpt-5.6", model));
+        }
+    }
+
+    /// The account override wins over the model rule both ways.
+    #[test]
+    fn account_prompt_cache_overrides_model_rule() {
+        let off = wire(&cache_ctx(), "anthropic/claude-opus-5-5", Some(false));
+        assert_eq!(off.matches("cache_control").count(), 0);
+        assert_eq!(off, wire(&cache_ctx(), "gpt-5.6", None).replace("gpt-5.6", "anthropic/claude-opus-5-5"));
+        assert_eq!(wire(&cache_ctx(), "gpt-5.6", Some(true)).matches("cache_control").count(), 3);
+    }
+
+    /// Array content takes the mark on its last text part (a message-
+    /// level mark there is dropped by LiteLLM); without a text part the
+    /// breakpoint is skipped. No tools / no system → no such breakpoint.
+    #[test]
+    fn array_last_message_marks_last_text_part() {
+        let mut ctx = Context::default();
+        ctx.system = Some("sys".into());
+        ctx.push_tool_result_with_images(
+            "c1",
+            "img",
+            false,
+            vec![crate::tool::ImageAttachment { media_type: "image/png".into(), data_base64: "AAAA".into() }],
+        );
+        let req = build_request(&ctx, "claude-sonnet-5-5", true);
+        let body = serde_json::to_string(&req).unwrap();
+        // System part + last text part; no tools.
+        assert_eq!(body.matches("cache_control").count(), 2, "{body}");
+        let last = req.messages.last().unwrap();
+        assert!(last.cache_control.is_none());
+        assert_eq!(last.content[0]["type"], "text");
+        assert_eq!(last.content[0]["cache_control"], json!({"type": "ephemeral"}));
+        assert!(last.content[1].get("cache_control").is_none());
+
+        let mut m = WireMessage {
+            role: "user".into(),
+            content: json!([{"type": "image_url", "image_url": {"url": "x"}}]),
+            tool_call_id: None,
+            tool_calls: None,
+            cache_control: None,
+        };
+        mark_last_message(&mut m);
+        assert_eq!(serde_json::to_string(&m).unwrap().matches("cache_control").count(), 0);
+
+        let mut bare = Context::default();
+        bare.push_user_text("hi");
+        let body = serde_json::to_string(&build_request(&bare, "claude-sonnet-5-5", true)).unwrap();
+        assert_eq!(body.matches("cache_control").count(), 1, "{body}");
+    }
+
     /// The gateway-mangling fix-up here and
     /// `ToolRegistry::canonical_name` must stay the same rule. They
     /// were separate copies, and drifted the moment MCP added an
@@ -1180,7 +1369,7 @@ mod tests {
         let mut ctx = Context::default();
         ctx.system = Some("be helpful".into());
         ctx.push_user_text("hi");
-        let req = build_request(&ctx, "m");
+        let req = build_request(&ctx, "m", false);
         assert_eq!(req.model, "m");
         assert_eq!(req.messages.len(), 2); // system + user
         assert_eq!(req.messages[0].role, "system");
@@ -1205,7 +1394,7 @@ mod tests {
                 data_base64: "AAAA".into(),
             }],
         );
-        let req = build_request(&ctx, "gpt-4o");
+        let req = build_request(&ctx, "gpt-4o", false);
         // Two messages: the tool result + the follow-up user with image_url.
         assert_eq!(req.messages.len(), 2);
         assert_eq!(req.messages[0].role, "tool");
@@ -1239,7 +1428,7 @@ mod tests {
                 data_base64: "AAAA".into(),
             }],
         );
-        let req = build_request(&ctx, "some-text-only-model");
+        let req = build_request(&ctx, "some-text-only-model", false);
         assert_eq!(
             req.messages.len(),
             1,
@@ -1259,7 +1448,7 @@ mod tests {
             description: "shell".into(),
             parameters: json!({"type":"object","properties":{"command":{"type":"string"}}}),
         });
-        let req = build_request(&ctx, "m");
+        let req = build_request(&ctx, "m", false);
         assert_eq!(req.tools.len(), 1);
         assert_eq!(req.tools[0].function.name, "bash");
     }
@@ -1352,7 +1541,7 @@ mod tests {
 
         // Wire body — serialize to JSON to actually exercise the
         // `skip_serializing_if` path that hid the bug.
-        let req = build_request(&agent.context, "minimax-M3");
+        let req = build_request(&agent.context, "minimax-M3", false);
         let body = serde_json::to_value(&req).expect("serialize wire body");
         assert_eq!(body["stream_options"]["include_usage"], true);
         let tools = body.get("tools").expect(
@@ -1385,7 +1574,7 @@ mod tests {
             is_error: false,
             images: Vec::new(),
         });
-        let req = build_request(&ctx, "m");
+        let req = build_request(&ctx, "m", false);
         assert_eq!(req.messages.len(), 2);
         assert_eq!(req.messages[1].role, "tool");
         assert_eq!(req.messages[1].tool_call_id.as_deref(), Some("call_1"));
@@ -1598,6 +1787,33 @@ mod cache_usage_tests {
         let u = parse(r#"{"prompt_tokens":100,"cached_tokens":20,"prompt_tokens_details":{"cached_tokens":0}}"#);
         assert_eq!(u.cache_sample.unwrap().hits, 0);
         assert!(parse(r#"{"prompt_tokens":100,"prompt_tokens_details":{}}"#).cache_sample.is_none());
+    }
+
+    /// Real LiteLLM 1.110 usage (docs/design/claude-prompt-cache.md §2),
+    /// plus a variant that wrote and read the cache. `prompt_tokens`
+    /// already counts both, so it is not added to again.
+    #[test]
+    fn litellm_usage_reads_cache_write_and_top_level_fields() {
+        let parse = |body| serde_json::from_str::<WireUsage>(body).unwrap().normalized();
+        let u = parse(r#"{"completion_tokens":4,"prompt_tokens":7994,"total_tokens":7998,"prompt_tokens_details":{"cached_tokens":0,"text_tokens":7994,"cache_write_tokens":0,"cache_creation_tokens":0},"cache_creation_input_tokens":0,"cache_read_input_tokens":0}"#);
+        assert_eq!(
+            (u.input_tokens, u.output_tokens, u.cache_read_tokens, u.cache_write_tokens),
+            (7994, 4, 0, 0)
+        );
+        assert_eq!(u.cache_sample.unwrap().hits, 0);
+
+        let u = parse(r#"{"completion_tokens":4,"prompt_tokens":7994,"total_tokens":7998,"prompt_tokens_details":{"cached_tokens":1000,"text_tokens":994,"cache_write_tokens":6000,"cache_creation_tokens":6000},"cache_creation_input_tokens":6000,"cache_read_input_tokens":1000}"#);
+        assert_eq!(
+            (u.input_tokens, u.output_tokens, u.cache_read_tokens, u.cache_write_tokens),
+            (7994, 4, 1000, 6000)
+        );
+
+        // Fallbacks: details.cache_creation_tokens, then the top level.
+        let u = parse(r#"{"prompt_tokens":50,"prompt_tokens_details":{"cache_creation_tokens":7}}"#);
+        assert_eq!((u.input_tokens, u.cache_read_tokens, u.cache_write_tokens), (50, 0, 7));
+        let u = parse(r#"{"prompt_tokens":50,"cache_creation_input_tokens":9,"cache_read_input_tokens":11}"#);
+        assert_eq!((u.input_tokens, u.cache_read_tokens, u.cache_write_tokens), (50, 11, 9));
+        assert_eq!(u.cache_sample.unwrap().hits, 11);
     }
 
     /// A refused connection must say WHY it failed (the reqwest source

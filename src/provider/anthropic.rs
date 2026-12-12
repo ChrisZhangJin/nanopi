@@ -45,6 +45,9 @@ pub struct AnthropicProvider {
     /// Optional vendor for request caps and thinking-block emission. If `None`,
     /// falls back to the legacy in-`build_request` thinking logic.
     pub vendor: Option<Box<dyn crate::vendor::Vendor>>,
+    /// Account override for Claude prompt-cache breakpoints; `None` =
+    /// by model (`provider::prompt_cache_enabled`).
+    pub prompt_cache: Option<bool>,
 }
 
 impl AnthropicProvider {
@@ -64,11 +67,18 @@ impl AnthropicProvider {
             header_timeout: crate::provider::HEADER_TIMEOUT,
             idle_timeout: crate::provider::sse::stream_idle_timeout(),
             vendor: None,
+            prompt_cache: None,
         }
     }
 
     pub(crate) fn with_client(mut self, client: reqwest::Client) -> Self {
         self.client = client;
+        self
+    }
+
+    /// Account override for prompt-cache breakpoints (`None` = by model).
+    pub fn with_prompt_cache(mut self, prompt_cache: Option<bool>) -> Self {
+        self.prompt_cache = prompt_cache;
         self
     }
 
@@ -80,7 +90,8 @@ impl AnthropicProvider {
 
     /// Final JSON sent to the Messages endpoint.
     fn request_body(&self, ctx: &Context) -> Value {
-        let mut body = build_request(ctx, &self.model);
+        let cache = crate::provider::prompt_cache_enabled(&self.model, self.prompt_cache);
+        let mut body = build_request(ctx, &self.model, cache);
         let Some(vendor) = self.vendor.as_deref() else {
             return body;
         };
@@ -109,7 +120,12 @@ impl AnthropicProvider {
 }
 
 /// Translate a `Context` to the Anthropic `/v1/messages` wire format.
-pub fn build_request<'a>(ctx: &'a Context, model: &'a str) -> serde_json::Value {
+///
+/// `cache` adds the three Claude prompt-cache breakpoints
+/// (docs/design/claude-prompt-cache.md §4.1): the last tool, the system
+/// prompt (sent as one text block), and the last block of the last
+/// message. With `cache` off the body is unchanged.
+pub fn build_request<'a>(ctx: &'a Context, model: &'a str, cache: bool) -> serde_json::Value {
     use serde_json::json;
 
     let mut messages: Vec<serde_json::Value> = Vec::new();
@@ -259,10 +275,22 @@ pub fn build_request<'a>(ctx: &'a Context, model: &'a str) -> serde_json::Value 
         "stream": true,
     });
     if let Some(sys) = &ctx.system {
-        body["system"] = json!(sys);
+        body["system"] = if cache {
+            json!([{"type": "text", "text": sys, "cache_control": crate::provider::cache_marker()}])
+        } else {
+            json!(sys)
+        };
     }
     if !tools.is_empty() {
         body["tools"] = json!(tools);
+    }
+    if cache {
+        if let Some(last) = body["tools"].as_array_mut().and_then(|t| t.last_mut()) {
+            last["cache_control"] = crate::provider::cache_marker();
+        }
+        if let Some(last) = body["messages"].as_array_mut().and_then(|m| m.last_mut()) {
+            mark_last_message(last);
+        }
     }
     // Claude 5 / 4.6-4.8 think adaptively even with no level set, and
     // the thinking counts against max_tokens: 4096 cut long replies off.
@@ -277,6 +305,26 @@ pub fn build_request<'a>(ctx: &'a Context, model: &'a str) -> serde_json::Value 
         crate::agent::thinking::write_anthropic(&mut body, level, model);
     }
     body
+}
+
+/// Rolling breakpoint on the last message: its last content block (a
+/// `tool_result` too); string content becomes one text block to carry
+/// it. An empty string or empty array gets none (an empty text block is
+/// rejected).
+fn mark_last_message(m: &mut serde_json::Value) {
+    let marker = crate::provider::cache_marker();
+    match &mut m["content"] {
+        serde_json::Value::Array(blocks) => {
+            if let Some(last) = blocks.last_mut() {
+                last["cache_control"] = marker;
+            }
+        }
+        serde_json::Value::String(text) if !text.is_empty() => {
+            let text = std::mem::take(text);
+            m["content"] = serde_json::json!([{"type": "text", "text": text, "cache_control": marker}]);
+        }
+        _ => {}
+    }
 }
 
 // ─────── Wire-format types ───────
@@ -824,6 +872,93 @@ mod tests {
     use crate::agent::loop_::Provider as _;
     use serde_json::json;
 
+    fn cache_ctx() -> Context {
+        let mut ctx = Context::default();
+        ctx.system = Some("sys".into());
+        ctx.push_user_text("hi");
+        ctx.messages.push(crate::agent::context::ContextMessage::Assistant {
+            content: vec![crate::agent::context::AssistantBlock::ToolCall {
+                call: crate::agent::context::ToolCallBlock { id: "c1".into(), name: "bash".into(), arguments: json!({"command": "ls"}) },
+            }],
+        });
+        ctx.push_tool_result("c1", "out", false);
+        ctx.push_tool_result("c2", "more", false);
+        for name in ["bash", "read"] {
+            ctx.tools.push(ToolSpec { name: name.into(), description: "d".into(), parameters: json!({"type": "object"}) });
+        }
+        ctx
+    }
+
+    fn wire(ctx: &Context, model: &str, account: Option<bool>) -> String {
+        let p = AnthropicProvider::new("http://x", "k", model).with_prompt_cache(account);
+        serde_json::to_string(&p.request_body(ctx)).unwrap()
+    }
+
+    /// Claude gets exactly three breakpoints: last tool, system block,
+    /// and the last block of the last message (a `tool_result` here).
+    #[test]
+    fn claude_request_carries_three_cache_breakpoints() {
+        for model in ["claude-sonnet-4-5", "anthropic/claude-sonnet-4-5", "office/anthropic/claude-sonnet-4-5"] {
+            let body = wire(&cache_ctx(), model, None);
+            assert_eq!(body.matches("cache_control").count(), 3, "{model}: {body}");
+            let v: Value = serde_json::from_str(&body).unwrap();
+            let marker = json!({"type": "ephemeral"});
+            assert_eq!(v["system"], json!([{"type": "text", "text": "sys", "cache_control": marker}]));
+            assert_eq!(v["tools"][1]["cache_control"], marker);
+            let last = v["messages"].as_array().unwrap().last().unwrap().clone();
+            assert_eq!(last["content"][1]["tool_use_id"], "c2");
+            assert_eq!(last["content"][1]["cache_control"], marker);
+            assert!(last["content"][0].get("cache_control").is_none());
+        }
+        // A plain-string last message becomes one marked text block.
+        let mut ctx = Context::default();
+        ctx.push_user_text("hi");
+        let v = build_request(&ctx, "claude-sonnet-4-5", true);
+        assert_eq!(v["messages"][0]["content"], json!([{"type": "text", "text": "hi", "cache_control": {"type": "ephemeral"}}]));
+        assert_eq!(serde_json::to_string(&v).unwrap().matches("cache_control").count(), 1);
+    }
+
+    /// Without breakpoints the body is exactly the pre-cache format.
+    #[test]
+    fn non_claude_request_is_unchanged() {
+        const BEFORE: &str = r#"{"max_tokens":4096,"messages":[{"content":"hi","role":"user"},{"content":[{"id":"c1","input":{"command":"ls"},"name":"bash","type":"tool_use"}],"role":"assistant"},{"content":[{"content":"out","is_error":false,"tool_use_id":"c1","type":"tool_result"},{"content":"more","is_error":false,"tool_use_id":"c2","type":"tool_result"}],"role":"user"}],"model":"MiniMax-M2.7","stream":true,"system":"sys","tools":[{"description":"d","input_schema":{"type":"object"},"name":"bash"},{"description":"d","input_schema":{"type":"object"},"name":"read"}]}"#;
+        for model in ["MiniMax-M2.7", "office/glm-5"] {
+            let body = wire(&cache_ctx(), model, None);
+            assert_eq!(body.matches("cache_control").count(), 0, "{model}");
+            assert_eq!(body, BEFORE.replace("MiniMax-M2.7", model));
+        }
+    }
+
+    /// The account override wins over the model rule both ways.
+    #[test]
+    fn account_prompt_cache_overrides_model_rule() {
+        let off = wire(&cache_ctx(), "claude-sonnet-4-5", Some(false));
+        assert_eq!(off.matches("cache_control").count(), 0);
+        let v: Value = serde_json::from_str(&off).unwrap();
+        assert_eq!(v["system"], "sys");
+        let plain = build_request(&cache_ctx(), "claude-sonnet-4-5", false);
+        assert_eq!(off, serde_json::to_string(&plain).unwrap());
+        assert_eq!(wire(&cache_ctx(), "MiniMax-M2.7", Some(true)).matches("cache_control").count(), 3);
+    }
+
+    /// Array content: the mark sits on the last block only.
+    #[test]
+    fn array_last_message_marks_last_block() {
+        let mut ctx = Context::default();
+        ctx.push_tool_result_with_images(
+            "c1",
+            "img",
+            false,
+            vec![crate::tool::ImageAttachment { media_type: "image/png".into(), data_base64: "AAAA".into() }],
+        );
+        let v = build_request(&ctx, "claude-sonnet-4-5", true);
+        assert_eq!(serde_json::to_string(&v).unwrap().matches("cache_control").count(), 1);
+        let block = &v["messages"][0]["content"][0];
+        assert_eq!(block["type"], "tool_result");
+        assert_eq!(block["cache_control"], json!({"type": "ephemeral"}));
+        assert!(block["content"][0].get("cache_control").is_none());
+    }
+
     fn tmp() -> std::path::PathBuf {
         let mut p = std::env::temp_dir();
         p.push(format!("nanopi-anthropic-{}", crate::util::uuid::v7()));
@@ -908,7 +1043,7 @@ mod tests {
             description: "shell".into(),
             parameters: json!({"type":"object"}),
         });
-        let v = build_request(&ctx, "claude-3");
+        let v = build_request(&ctx, "claude-3", false);
         assert_eq!(v["model"], "claude-3");
         assert_eq!(v["system"], "be helpful");
         assert_eq!(v["stream"], true);
@@ -1036,7 +1171,7 @@ mod tests {
     #[test]
     fn build_request_omits_thinking_block_when_off() {
         let ctx = Context::default();
-        let v = build_request(&ctx, "claude-opus-4-7");
+        let v = build_request(&ctx, "claude-opus-4-7", false);
         assert!(v.get("thinking").is_none());
     }
 
@@ -1045,14 +1180,14 @@ mod tests {
         let mut ctx = Context::default();
         ctx.thinking = Some(crate::agent::thinking::ThinkingLevel::Medium);
         // An older model: a token budget.
-        let v = build_request(&ctx, "claude-opus-4-5");
+        let v = build_request(&ctx, "claude-opus-4-5", false);
         let t = v.get("thinking").expect("thinking block should be present");
         assert_eq!(t["type"], "enabled");
         assert_eq!(t["budget_tokens"], 8192); // medium
                                               // max_tokens must exceed the budget or Anthropic will reject.
         assert!(v["max_tokens"].as_u64().unwrap() > 8192);
         // A current one: adaptive thinking + effort, never budget_tokens.
-        let v = build_request(&ctx, "claude-opus-5-5");
+        let v = build_request(&ctx, "claude-opus-5-5", false);
         assert_eq!(v["thinking"], serde_json::json!({"type": "adaptive"}));
         assert_eq!(v["output_config"]["effort"], "medium");
         assert_eq!(v["max_tokens"], crate::agent::thinking::ADAPTIVE_MAX_TOKENS);
@@ -1063,11 +1198,11 @@ mod tests {
     #[test]
     fn effort_model_without_a_level_gets_room_but_no_thinking_fields() {
         let ctx = Context::default();
-        let v = build_request(&ctx, "claude-opus-5-5");
+        let v = build_request(&ctx, "claude-opus-5-5", false);
         assert!(v.get("thinking").is_none());
         assert!(v.get("output_config").is_none());
         assert_eq!(v["max_tokens"], crate::agent::thinking::ADAPTIVE_MAX_TOKENS);
-        let v = build_request(&ctx, "claude-opus-4-5");
+        let v = build_request(&ctx, "claude-opus-4-5", false);
         assert_eq!(v["max_tokens"], 4096, "older models unchanged");
     }
 
@@ -1075,7 +1210,7 @@ mod tests {
     fn build_request_skips_thinking_for_unsupported_model() {
         let mut ctx = Context::default();
         ctx.thinking = Some(crate::agent::thinking::ThinkingLevel::High);
-        let v = build_request(&ctx, "claude-haiku-4-5");
+        let v = build_request(&ctx, "claude-haiku-4-5", false);
         // Haiku doesn't support extended thinking → block must not be sent.
         assert!(v.get("thinking").is_none());
     }
@@ -1092,7 +1227,7 @@ mod tests {
                 data_base64: "AAAA".into(),
             }],
         );
-        let v = build_request(&ctx, "claude-opus-4-7");
+        let v = build_request(&ctx, "claude-opus-4-7", false);
         let msgs = v["messages"].as_array().unwrap();
         let tr = msgs
             .iter()
@@ -1124,7 +1259,7 @@ mod tests {
             }],
         );
         // Made-up id nobody supports — supports_vision returns false.
-        let v = build_request(&ctx, "some-text-only-model-2100");
+        let v = build_request(&ctx, "some-text-only-model-2100", false);
         let msgs = v["messages"].as_array().unwrap();
         let tr = msgs
             .iter()
@@ -1142,7 +1277,7 @@ mod tests {
     fn tool_result_without_images_still_emits_string_content() {
         let mut ctx = Context::default();
         ctx.push_tool_result("call_1", "ok", false);
-        let v = build_request(&ctx, "claude-opus-4-7");
+        let v = build_request(&ctx, "claude-opus-4-7", false);
         let msgs = v["messages"].as_array().unwrap();
         let tr = msgs
             .iter()
@@ -1159,7 +1294,7 @@ mod tests {
         let mut ctx = Context::default();
         ctx.push_tool_result("call_1", "ok", false);
         ctx.push_tool_result("call_2", "err", true);
-        let v = build_request(&ctx, "claude-3");
+        let v = build_request(&ctx, "claude-3", false);
         let msgs = v["messages"].as_array().unwrap();
         // Both tool results land in user messages with tool_result blocks.
         let tool_blocks: Vec<_> = msgs
@@ -1194,7 +1329,7 @@ mod tests {
         let mut ctx = Context::default();
         ctx.push_tool_result("call_1", "first", false);
         ctx.push_tool_result("call_2", "second", false);
-        let v = build_request(&ctx, "claude-3");
+        let v = build_request(&ctx, "claude-3", false);
         let msgs = v["messages"].as_array().unwrap();
 
         let user_msgs: Vec<_> = msgs.iter().filter(|m| m["role"] == "user").collect();
@@ -1217,7 +1352,7 @@ mod tests {
         let mut ctx = Context::default();
         ctx.push_user_text("hello");
         ctx.push_tool_result("call_1", "ok", false);
-        let v = build_request(&ctx, "claude-3");
+        let v = build_request(&ctx, "claude-3", false);
         let msgs = v["messages"].as_array().unwrap();
         assert_eq!(msgs.len(), 2, "user text and tool result stay separate: {msgs:?}");
         assert_eq!(msgs[0]["content"], "hello");

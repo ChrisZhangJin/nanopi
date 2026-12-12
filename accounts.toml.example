@@ -11,6 +11,7 @@
 # api_kind = "anthropic"                 # optional; inferred from vendor/URL otherwise
 # key_file = "accounts/anthropic.key"
 # max_concurrency = 4                    # at most this many routed workers on this account at once
+# prompt_cache = true                   # Claude prompt-cache breakpoints; default: on for claude-* models only
 
 # [accounts.gateway]
 # base_url = "https://gateway.example/v1"

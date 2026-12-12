@@ -93,7 +93,7 @@ pub const ADAPTIVE_MAX_TOKENS: u32 = 64_000;
 /// every helper here return false (images stripped, thinking disabled).
 /// `:tag` / `@version` suffixes are left alone — the lists match by
 /// prefix, so they don't stop a match.
-fn normalize_model_id(model_id: &str) -> String {
+pub(crate) fn normalize_model_id(model_id: &str) -> String {
     model_id
         .rsplit('/')
         .map(str::trim)
