@@ -7320,3 +7320,196 @@ fn footer_counts_down_to_the_next_scheduled_task() {
     let segs = goal_loop_segments(&app, now);
     assert_eq!(segs.last().map(String::as_str), Some("⏲ #1 in 3m40s +2"), "{segs:?}");
 }
+
+// ── Tips in the thinking strip (docs/tips-strip-design.md §8.6) ─────
+
+/// One strip row as text. A wide (CJK) symbol covers the next cell, so
+/// that cell is skipped rather than read as a filler.
+fn strip_row(app: &App, width: u16) -> String {
+    let area = Rect::new(0, 0, width, 1);
+    let mut buf = Buffer::empty(area);
+    draw_status_strip(&mut buf, area, app);
+    let mut out = String::new();
+    let mut x = 0u16;
+    while x < width {
+        let sym = buf[(x, 0)].symbol();
+        out.push_str(sym);
+        x += crate::mode::agents_strip::display_width(sym).max(1) as u16;
+    }
+    out
+}
+
+fn started_ago(secs: u64) -> Option<std::time::Instant> {
+    std::time::Instant::now().checked_sub(std::time::Duration::from_secs(secs))
+}
+
+/// A turn waiting on its first token, `secs` old, opening on tip 1 (K02).
+fn waiting_app(secs: u64) -> Option<App> {
+    let mut app = mkapp();
+    app.turn_started_at = Some(started_ago(secs)?);
+    app.tips_start = 1;
+    app.tips_lang = crate::mode::tips::TipLang::En;
+    Some(app)
+}
+
+#[test]
+fn strip_shows_tip_while_waiting() {
+    let Some(app) = waiting_app(5) else { return };
+    let row = strip_row(&app, 120);
+    assert!(row.contains("thinking ("), "{row}");
+    assert!(row.contains("  ·  Tip: "), "{row}");
+    let head: String = crate::mode::tips::TIPS[1].en.chars().take(20).collect();
+    assert!(row.contains(&head), "{row}");
+}
+
+/// No delay: the tip is there from the first frame of the turn.
+#[test]
+fn strip_tip_at_turn_start() {
+    let mut app = mkapp();
+    app.turn_started_at = Some(std::time::Instant::now());
+    app.tips_lang = crate::mode::tips::TipLang::En;
+    let row = strip_row(&app, 120);
+    assert!(row.contains("Tip:"), "{row}");
+}
+
+/// A thinking block with no text yet: the tip fills the row after
+/// `✻ thinking · Ns` instead of an empty ticker.
+#[test]
+fn strip_tip_when_thinking_buf_empty() {
+    let Some(mut app) = waiting_app(5) else { return };
+    app.thinking_active = true;
+    app.thinking_started_at = Some(std::time::Instant::now());
+    for buf in ["", "   "] {
+        app.thinking_buf = buf.into();
+        let row = strip_row(&app, 120);
+        assert!(row.starts_with("✻ thinking · "), "{row}");
+        assert!(row.contains("Tip:"), "{row}");
+    }
+}
+
+/// Thinking text wins: once there is text to scroll, no tip.
+#[test]
+fn strip_thinking_text_beats_tip() {
+    let Some(mut app) = waiting_app(5) else { return };
+    app.thinking_active = true;
+    app.thinking_started_at = Some(std::time::Instant::now());
+    app.thinking_buf = "pondering the question".into();
+    let row = strip_row(&app, 120);
+    assert!(row.contains("pondering"), "{row}");
+    assert!(!row.contains("Tip:"), "{row}");
+}
+
+#[test]
+fn strip_no_tip_when_disabled() {
+    let Some(mut app) = waiting_app(5) else { return };
+    app.settings_file.show_tips = Some(false);
+    let row = strip_row(&app, 120);
+    assert!(row.contains("thinking ("), "{row}");
+    assert!(!row.contains("Tip:"), "{row}");
+    // Thinking with an empty buffer: exactly the pre-tips strip.
+    app.thinking_active = true;
+    app.thinking_started_at = Some(std::time::Instant::now());
+    let row = strip_row(&app, 120);
+    assert!(row.starts_with("✻ thinking · ") && !row.contains("Tip:"), "{row}");
+}
+
+#[test]
+fn strip_no_tip_when_narrow() {
+    let Some(app) = waiting_app(5) else { return };
+    // "⠙ thinking (5.0s)" is 17 columns → 23 left, under TIP_MIN_WIDTH.
+    let row = strip_row(&app, 40);
+    assert!(row.contains("thinking"), "{row}");
+    assert!(!row.contains("Tip:"), "{row}");
+}
+
+#[test]
+fn strip_truncates_with_ellipsis() {
+    let Some(app) = waiting_app(5) else { return };
+    let row = strip_row(&app, 60);
+    assert!(row.contains("Tip:"), "{row}");
+    assert!(row.contains('…'), "{row}");
+    assert!(crate::mode::agents_strip::display_width(&row) <= 60, "{row}");
+}
+
+#[test]
+fn strip_zh_tip() {
+    let Some(mut app) = waiting_app(5) else { return };
+    app.tips_lang = crate::mode::tips::TipLang::Zh;
+    let row = strip_row(&app, 120);
+    assert!(row.contains("提示："), "{row}");
+    assert!(row.contains("Ctrl+C"), "K02 in Chinese: {row}");
+}
+
+#[test]
+fn strip_tool_bar_has_priority() {
+    let Some(mut app) = waiting_app(5) else { return };
+    app.tool_started_at = Some(std::time::Instant::now());
+    app.pending_tool_calls.push((
+        "id".into(),
+        PendingBar { leading: " $ ".into(), body: "ls".into(), wait: BarWait::Run },
+    ));
+    let row = strip_row(&app, 120);
+    assert!(row.contains("Elapsed"), "{row}");
+    assert!(!row.contains("Tip:"), "{row}");
+}
+
+#[test]
+fn strip_idle_blank() {
+    let mut app = mkapp();
+    app.turn_started_at = None;
+    let row = strip_row(&app, 120);
+    assert!(row.chars().all(|c| c == ' '), "{row:?}");
+}
+
+#[test]
+fn strip_zero_width_no_panic() {
+    let Some(mut app) = waiting_app(5) else { return };
+    let area = Rect::new(0, 0, 0, 1);
+    let mut buf = Buffer::empty(area);
+    draw_status_strip(&mut buf, area, &app);
+    app.thinking_active = true;
+    app.thinking_started_at = Some(std::time::Instant::now());
+    draw_status_strip(&mut buf, area, &app);
+    for w in 1..=3 {
+        let _ = strip_row(&app, w);
+    }
+}
+
+#[test]
+fn turn_start_rotates_first_tip() {
+    let mut app = mkapp();
+    reset_tips_for_turn(&mut app);
+    let first = app.tips_start;
+    assert_eq!(app.tips_prev_first, Some(first));
+    assert!(first < crate::mode::tips::TIPS.len());
+    reset_tips_for_turn(&mut app);
+    assert_ne!(app.tips_start, first, "consecutive turns open on different tips");
+    assert_eq!(app.tips_prev_first, Some(app.tips_start));
+}
+
+#[test]
+fn settings_menu_has_tip_rows() {
+    let _home = crate::TempNanopiHome::new();
+    let menu = build_settings_menu(&crate::settings_toml::SettingsFile::default());
+    let labels: Vec<String> = menu.visible().iter().map(|i| i.label.clone()).collect();
+    let hide = labels.iter().position(|l| l.starts_with("Hide thinking output")).expect("hide row");
+    assert_eq!(labels[hide + 1], "Show tips               on", "{labels:?}");
+    assert_eq!(labels[hide + 2], "Tips language           auto", "{labels:?}");
+
+    let mut app = mkapp();
+    cycle_settings_row(&mut app, SettingsRow::TipsLang);
+    assert_eq!(app.settings_file.tips_lang.as_deref(), Some("en"));
+    assert_eq!(app.tips_lang, crate::mode::tips::TipLang::En);
+    cycle_settings_row(&mut app, SettingsRow::TipsLang);
+    assert_eq!(app.settings_file.tips_lang.as_deref(), Some("zh"));
+    assert_eq!(app.tips_lang, crate::mode::tips::TipLang::Zh);
+    cycle_settings_row(&mut app, SettingsRow::TipsLang);
+    assert_eq!(app.settings_file.tips_lang.as_deref(), Some("auto"));
+    assert_eq!(app.tips_lang, crate::mode::tips::env_lang());
+    assert_eq!(crate::settings_toml::load().tips_lang.as_deref(), Some("auto"), "saved");
+
+    cycle_settings_row(&mut app, SettingsRow::ShowTips);
+    assert_eq!(app.settings_file.show_tips, Some(false));
+    let labels: Vec<String> = build_settings_menu(&app.settings_file).visible().iter().map(|i| i.label.clone()).collect();
+    assert!(labels.contains(&"Show tips               off".to_string()), "{labels:?}");
+}

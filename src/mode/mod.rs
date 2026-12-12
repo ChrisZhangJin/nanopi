@@ -13,5 +13,6 @@ pub mod brief_watch;
 pub mod exit_signal;
 mod inline_image;
 pub mod print;
+pub mod tips;
 pub mod tui;
 pub(crate) mod worker_pause;

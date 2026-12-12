@@ -189,12 +189,23 @@ enum SlashCmd {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SettingsRow { Thinking, HideThinking, AutoCompact, DefaultTrust, Keybindings }
+enum SettingsRow { Thinking, HideThinking, ShowTips, TipsLang, AutoCompact, DefaultTrust, Keybindings }
+
+/// `tips_lang` as shown in /settings: "en" / "zh", anything else "auto".
+fn tips_lang_label(sf: &crate::settings_toml::SettingsFile) -> &'static str {
+    match sf.tips_lang.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("en") => "en",
+        Some("zh") => "zh",
+        _ => "auto",
+    }
+}
 
 fn settings_row_label(sf: &crate::settings_toml::SettingsFile, row: SettingsRow) -> String {
     match row {
         SettingsRow::Thinking => format!("Effort (thinking)       {}", sf.thinking_level.map(|l| l.to_string()).unwrap_or_else(|| "auto".into())),
         SettingsRow::HideThinking => format!("Hide thinking output    {}", if sf.hide_thinking.unwrap_or(false) { "on" } else { "off" }),
+        SettingsRow::ShowTips => format!("Show tips               {}", if sf.show_tips.unwrap_or(true) { "on" } else { "off" }),
+        SettingsRow::TipsLang => format!("Tips language           {}", tips_lang_label(sf)),
         SettingsRow::AutoCompact => format!("Auto-compact            {}", if sf.auto_compact.unwrap_or(true) { "on" } else { "off" }),
         SettingsRow::DefaultTrust => format!("Default project trust   {}", match sf.default_project_trust.unwrap_or(crate::settings_toml::TrustLevelSer::Ask) {
             crate::settings_toml::TrustLevelSer::Ask => "ask",
@@ -206,7 +217,7 @@ fn settings_row_label(sf: &crate::settings_toml::SettingsFile, row: SettingsRow)
 }
 
 fn build_settings_menu(sf: &crate::settings_toml::SettingsFile) -> MenuState<SettingsRow> {
-    let rows = [SettingsRow::Thinking, SettingsRow::HideThinking, SettingsRow::AutoCompact, SettingsRow::DefaultTrust, SettingsRow::Keybindings];
+    let rows = [SettingsRow::Thinking, SettingsRow::HideThinking, SettingsRow::ShowTips, SettingsRow::TipsLang, SettingsRow::AutoCompact, SettingsRow::DefaultTrust, SettingsRow::Keybindings];
     MenuState::new(rows.iter().map(|r| MenuItem::new(settings_row_label(sf, *r), "Enter/Space to change", *r)).collect())
 }
 
@@ -232,6 +243,14 @@ fn cycle_settings_row(app: &mut App, row: SettingsRow) {
             app.settings_file.thinking_level = next;
         }
         SettingsRow::HideThinking => { let c = app.settings_file.hide_thinking.unwrap_or(false); app.settings_file.hide_thinking = Some(!c); }
+        SettingsRow::ShowTips => { let c = app.settings_file.show_tips.unwrap_or(true); app.settings_file.show_tips = Some(!c); }
+        SettingsRow::TipsLang => {
+            // auto → en → zh → auto; "auto" is written explicitly so the
+            // file documents the choice.
+            let next = match tips_lang_label(&app.settings_file) { "auto" => "en", "en" => "zh", _ => "auto" };
+            app.settings_file.tips_lang = Some(next.into());
+            refresh_tips_lang(app);
+        }
         SettingsRow::AutoCompact => { let c = app.settings_file.auto_compact.unwrap_or(true); app.settings_file.auto_compact = Some(!c); }
         SettingsRow::DefaultTrust => {
             let c = app.settings_file.default_project_trust.unwrap_or(T::Ask);
@@ -240,6 +259,49 @@ fn cycle_settings_row(app: &mut App, row: SettingsRow) {
         SettingsRow::Keybindings => {}
     }
     let _ = crate::settings_toml::save(&app.settings_file);
+}
+
+/// Re-resolve the cached tip language from settings + env (§3.4).
+fn refresh_tips_lang(app: &mut App) {
+    app.tips_lang = crate::mode::tips::resolve_lang(
+        app.settings_file.tips_lang.as_deref(),
+        crate::mode::tips::env_lang(),
+    );
+}
+
+/// Pick this turn's opening tip: pseudo-random, never the previous
+/// turn's opener.
+fn reset_tips_for_turn(app: &mut App) {
+    let raw = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0)
+        ^ (app.turn_count as u64).rotate_left(32);
+    app.tips_start = crate::mode::tips::first_index(
+        raw,
+        crate::mode::tips::TIPS.len(),
+        app.tips_prev_first,
+    );
+    app.tips_prev_first = Some(app.tips_start);
+}
+
+/// Right-hand tip segment for the thinking strip, or None (§3.1).
+/// `left` is the text the strip branch actually draws before it.
+fn tip_segment(app: &App, elapsed: std::time::Duration, width: usize, left: &str) -> Option<String> {
+    use crate::mode::tips;
+    if app.settings_file.show_tips == Some(false) {
+        return None;
+    }
+    let n = tips::TIPS.len();
+    let mut idx = tips::pick(elapsed, app.tips_start, n)?;
+    let avail = width.saturating_sub(crate::mode::agents_strip::display_width(left));
+    for _ in 0..n {
+        if let Some(text) = tips::tip_text(&tips::TIPS[idx], app.tips_lang, &app.bindings) {
+            return tips::fit_segment(&text, app.tips_lang, avail);
+        }
+        idx = (idx + 1) % n;
+    }
+    None
 }
 
 // TUI-only command: reserve its name locally in the plugin palette too.
@@ -903,6 +965,7 @@ pub async fn run_tui_mode(
     // v0.9.3: apply settings.toml (keybindings, hide_thinking, etc.).
     app.bindings = crate::settings_toml::bindings_from(&settings_file);
     app.settings_file = settings_file;
+    refresh_tips_lang(&mut app);
     app.schedule = schedule;
     // v0.9.3: remember vendor pick for footer + future rebuilds. The
     // `config.provider` override has to be stashed on App too — every
@@ -1419,6 +1482,12 @@ struct App {
     /// The next StartTurn is an automatic retry: no echo, no reset.
     retry_turn_starting: bool,
     settings_file: crate::settings_toml::SettingsFile,
+    /// Catalogue index of this turn's first tip (tips::first_index at turn start).
+    tips_start: usize,
+    /// Previous turn's `tips_start`, so consecutive turns open on different tips.
+    tips_prev_first: Option<usize>,
+    /// Cached tip language (tips::resolve_lang); refreshed on settings change.
+    tips_lang: crate::mode::tips::TipLang,
     /// After picking a fork target: modal asking whether to summarize
     /// the cut-off branch. Three options match PI's UX:
     /// No summary / Summarize (default prompt) / Summarize with custom
@@ -1765,6 +1834,9 @@ impl App {
             turn_retries: 0,
             retry_turn_starting: false,
             settings_file: crate::settings_toml::SettingsFile::default(),
+            tips_start: 0,
+            tips_prev_first: None,
+            tips_lang: crate::mode::tips::env_lang(),
             capture: CaptureMode::None,
             skill_load,
             no_context_files,
@@ -6183,6 +6255,7 @@ async fn handle_action(
             *turn_task = Some(task);
             app.status = Status::Streaming;
             app.turn_started_at = Some(std::time::Instant::now());
+            reset_tips_for_turn(app);
             // Re-arm each plugin's per-turn notify allowance. Done from
             // the TUI's own turn-start path on purpose: the agent loop
             // is off limits, and this is where the TUI already knows a
@@ -7219,6 +7292,7 @@ async fn show_actions(
         }
         KeyAction::ShowSettings => {
             app.settings_file = crate::settings_toml::load();
+            refresh_tips_lang(app);
             app.settings_menu = Some(build_settings_menu(&app.settings_file));
         }
         KeyAction::ShowKeybindings => {
@@ -13513,19 +13587,37 @@ fn draw_status_strip(buf: &mut Buffer, area: Rect, app: &App) {
         // strip's 120ms redraw IS the animation (same layer, in
         // place). The ticker lives only on this row; scrollback keeps
         // no trace of thinking.
+        //
+        // Thinking text wins; when there is none (waiting for the first
+        // token, or a thinking block with no text yet) a rotating usage
+        // tip fills the row instead. Tips run on the turn clock.
+        let turn_elapsed = started.elapsed();
+        let tip_style = Style::default()
+            .fg(Color::DarkGray)
+            .add_modifier(Modifier::ITALIC);
         if app.thinking_active {
             let thinking_elapsed = app
                 .thinking_started_at
                 .map(|t| t.elapsed().as_secs())
                 .unwrap_or_else(|| started.elapsed().as_secs());
+            let left = format!("✻ thinking · {thinking_elapsed}s");
             let mut spans = vec![Span::styled(
-                format!("✻ thinking · {thinking_elapsed}s"),
+                left.clone(),
                 Style::default()
                     .fg(Color::Indexed(108))
                     .add_modifier(Modifier::ITALIC),
             )];
-            // Narrow strip (< THINKING_TICKER_MIN_WIDTH): label + clock only.
-            if area.width >= THINKING_TICKER_MIN_WIDTH {
+            // No thinking text yet: a tip fills the row. Otherwise (or
+            // with tips off / too narrow) the ticker exactly as before.
+            let tip = if app.thinking_buf.trim().is_empty() {
+                tip_segment(app, turn_elapsed, area.width as usize, &left)
+            } else {
+                None
+            };
+            if let Some(seg) = tip {
+                spans.push(Span::styled(seg, tip_style));
+            } else if area.width >= THINKING_TICKER_MIN_WIDTH {
+                // Narrow strip (< THINKING_TICKER_MIN_WIDTH): label + clock only.
                 if let Some(t0) = app.thinking_started_at {
                     let window =
                         thinking_ticker_text(&app.thinking_buf, thinking_ticker_offset(t0));
@@ -13541,17 +13633,21 @@ fn draw_status_strip(buf: &mut Buffer, area: Rect, app: &App) {
             return;
         }
         // Waiting on the model's first token.
-        let elapsed = started.elapsed().as_secs_f64();
+        let elapsed = turn_elapsed.as_secs_f64();
         // A pending chat announces itself in the dock's Pending area
         // above (`Pending · Esc to edit`); repeating it here doubled
         // the message and let the two copies drift out of sync.
-        let line = Line::from(vec![Span::styled(
-            format!("{} thinking ({elapsed:.1}s)", BRAILLE[frame]),
+        let left = format!("{} thinking ({elapsed:.1}s)", BRAILLE[frame]);
+        let mut spans = vec![Span::styled(
+            left.clone(),
             Style::default()
                 .fg(Color::Indexed(108))
                 .add_modifier(Modifier::ITALIC),
-        )]);
-        buf.set_line(area.x, area.y, &line, area.width);
+        )];
+        if let Some(seg) = tip_segment(app, turn_elapsed, area.width as usize, &left) {
+            spans.push(Span::styled(seg, tip_style));
+        }
+        buf.set_line(area.x, area.y, &Line::from(spans), area.width);
     }
     // else: leave blank
 }

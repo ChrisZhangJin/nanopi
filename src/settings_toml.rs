@@ -20,6 +20,11 @@ use crate::keys::{ActionId, KeyBindings, KeySpec};
 pub struct SettingsFile {
     pub thinking_level: Option<ThinkingLevel>,
     pub hide_thinking: Option<bool>,
+    /// Rotating usage tips in the thinking strip. None = default = on.
+    pub show_tips: Option<bool>,
+    /// "auto" | "en" | "zh"; None = auto. A String, not an enum, so a
+    /// typo (`"cn"`) behaves as auto instead of failing the whole file.
+    pub tips_lang: Option<String>,
     pub auto_compact: Option<bool>,
     pub default_project_trust: Option<TrustLevelSer>,
     #[serde(default)]
@@ -134,6 +139,8 @@ pub fn save(f: &SettingsFile) -> std::io::Result<()> {
 
     set_string_opt(&mut doc, "thinking_level", f.thinking_level.map(|l| l.to_string()));
     set_bool_opt(&mut doc, "hide_thinking", f.hide_thinking);
+    set_bool_opt(&mut doc, "show_tips", f.show_tips);
+    set_string_opt(&mut doc, "tips_lang", f.tips_lang.clone());
     set_bool_opt(&mut doc, "auto_compact", f.auto_compact);
     set_string_opt(
         &mut doc,
@@ -214,6 +221,37 @@ mod tests {
         assert_eq!(loaded.auto_compact, Some(false));
         assert_eq!(loaded.default_project_trust, Some(TrustLevelSer::Trusted));
 
+    }
+
+    #[test]
+    fn tips_settings_roundtrip() {
+        let _tmp = crate::TempNanopiHome::new();
+        let mut f = SettingsFile::default();
+        f.show_tips = Some(false);
+        f.tips_lang = Some("zh".into());
+        save(&f).unwrap();
+        let loaded = load();
+        assert_eq!(loaded.show_tips, Some(false));
+        assert_eq!(loaded.tips_lang.as_deref(), Some("zh"));
+    }
+
+    #[test]
+    fn tips_settings_default_none() {
+        let _tmp = crate::TempNanopiHome::new();
+        let f = load();
+        assert!(f.show_tips.is_none());
+        assert!(f.tips_lang.is_none());
+    }
+
+    #[test]
+    fn unknown_tips_lang_does_not_break_file() {
+        let _tmp = crate::TempNanopiHome::new();
+        let path = settings_path().unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "tips_lang = \"cn\"\nhide_thinking = true\n").unwrap();
+        let f = load();
+        assert_eq!(f.tips_lang.as_deref(), Some("cn"));
+        assert_eq!(f.hide_thinking, Some(true));
     }
 
     #[test]
