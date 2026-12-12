@@ -3005,9 +3005,21 @@ fn select_profile_worker(
         });
         return Err(soft_error(crate::worker_routing::difficulty_error(difficulty, steps, best)));
     }
-    if routing.preference == Some(crate::config::WorkPreference::Auto) {
+    // Scored order (best first); the next phase turns it into the route reason.
+    let mut scored: Vec<crate::worker_routing::Scored> = Vec::new();
+    if routing.preference == Some(crate::config::WorkPreference::Auto) && routing.auto_random {
         routing.shuffle(&mut candidates);
+    } else {
+        let outcomes = crate::worker_routing::load_outcomes(chrono::Utc::now().timestamp_millis());
+        scored = routing.score(&candidates, difficulty, &latency, &outcomes, |m| {
+            let cap = l.spec.account_limits.get(&m.account).copied().filter(|&n| n > 0).unwrap_or(4);
+            (l.registry.running_on(&m.account, &m.model) as f64 / cap as f64).min(1.0)
+        });
+        let rank: BTreeMap<&str, usize> = scored.iter().enumerate().map(|(i, s)| (s.id.as_str(), i)).collect();
+        candidates.sort_by_key(|m| rank.get(m.id.as_str()).copied().unwrap_or(usize::MAX));
     }
+    // Not yet consumed: phase 2c renders the route reason from `scored`.
+    let _ = &scored;
     let (source, why) = routing.preference_route();
     let mut remaining = candidates.into_iter();
     let mut unavailable = None;

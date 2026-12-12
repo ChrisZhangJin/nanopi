@@ -1425,6 +1425,12 @@ pool = ['alpha/gpt-5.4', 'beta/org/fallback', 'alpha/gpt-5.4-mini']
     record("alpha/gpt-5.4", 13);
     assert_eq!(routing.ranked(None).iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
         ["alpha/gpt-5.4", "beta/org/fallback", "alpha/gpt-5.4-mini"]);
+    // Economy now scores the roster: the cost-5 gpt-5.4 (mid prior 0.7)
+    // loses to the frontier-tier org/fallback (prior 0.85, unknown cost 3)
+    // and to the cheap mini (small prior 0.55, cost 1).
+    let scored = routing.score(&routing.ranked(None), Difficulty::Easy, &routing.latency(), &[], |_| 0.0);
+    assert_eq!(scored.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+        ["beta/org/fallback", "alpha/gpt-5.4-mini", "alpha/gpt-5.4"]);
     let prepared = prepare_routed_run(&l, &agent_fixture(), "fixed brief body", home.path(), None, None, None,
         None, None).unwrap();
     let id = prepared.id.clone();
@@ -1432,15 +1438,14 @@ pool = ['alpha/gpt-5.4', 'beta/org/fallback', 'alpha/gpt-5.4-mini']
     let fm = |key| crate::agent::brief::front_matter_get(&brief, key);
     assert_eq!(fm("route_policy").as_deref(), Some("Economy"));
     assert_eq!(fm("route_eligible").as_deref(), Some("3"));
-    assert_eq!(fm("route_completion_ms").as_deref(), Some("10"));
-    assert_eq!(fm("route_completion_samples").as_deref(), Some("2"));
+    assert_eq!(fm("route_reason").as_deref(), Some("Economy: cost first among workers that succeed"));
+    assert_eq!(fm("route_completion_ms").as_deref(), Some("50"));
+    assert_eq!(fm("route_completion_samples").as_deref(), Some("1"));
     let out = run_body(&l.registry, prepared).await.metadata.unwrap();
     let entry = l.registry.snapshot().into_iter().find(|e| e.id == id).unwrap();
     let brief = std::fs::read_to_string(entry.dir.join("brief.md")).unwrap();
     let fm = |key| crate::agent::brief::front_matter_get(&brief, key);
-    assert!(fm("route_previous").is_some(), "the fallback keeps the initial pick");
-    assert_eq!(fm("route_completion_ms").as_deref(), Some("10"));
-    assert_eq!(fm("route_completion_samples").as_deref(), Some("2"));
+    assert!(fm("route_previous").is_none(), "the scored pick ran first time");
     assert_eq!(out["model"], "org/fallback");
     assert_eq!(out["status"], "completed");
 
@@ -1509,6 +1514,7 @@ key_env = 'NANOPI_TEST_NEVER_SET_GAMMA_KEY'
 [orchestrator]
 model = 'alpha/gpt-5.4'
 preference = 'auto'
+auto_strategy = 'random'
 [workers]
 pool = ['alpha/gpt-5.4', 'alpha/gpt-5.4-mini', 'beta/org/third', 'gamma/locked']
 "#).unwrap();
@@ -1554,6 +1560,31 @@ async fn auto_is_random_and_skips_unavailable_endpoints() {
     // gamma/locked never resolves (its key is unset), so it is skipped.
     assert_eq!(seen.keys().map(String::as_str).collect::<Vec<_>>(), ["alpha/gpt-5.4", "alpha/gpt-5.4-mini", "beta/org/third"]);
     assert!(seen.values().all(|n| *n > 70), "not uniform: {seen:?}");
+}
+
+/// Scored Auto (the default strategy) still spreads picks by Thompson
+/// sampling, skips the unresolvable endpoint, and explores at rate 1.
+#[cfg(unix)]
+#[tokio::test]
+async fn auto_scored_samples_eligible_workers_and_skips_unavailable() {
+    let (_cwd, l) = auto_launcher(crate::worker_routing::random_index);
+    let mut r = (**l.spec.routing.as_ref().unwrap()).clone();
+    r.auto_random = false;
+    assert_eq!(r.preference_route().1, "Auto: scored by measured success, cost and speed");
+    let parent = l.spec.parent.clone().unwrap();
+    let mut seen = std::collections::BTreeMap::<String, usize>::new();
+    for _ in 0..400 {
+        let (ep, route, fallbacks) = select_profile_worker(&l, &r, &parent, BriefNeeds::new("", ""), None, Difficulty::Easy, 0, &mut Default::default()).unwrap();
+        assert_eq!(route.reason.as_deref(), Some("Auto: scored by measured success, cost and speed"));
+        assert!(fallbacks.iter().all(|m| m.model != ep.model));
+        *seen.entry(format!("{}/{}", ep.account_id, ep.model)).or_default() += 1;
+    }
+    assert_eq!(seen.keys().map(String::as_str).collect::<Vec<_>>(), ["alpha/gpt-5.4", "alpha/gpt-5.4-mini", "beta/org/third"]);
+    // Pure exploration with a constant draw ties p, so the cheapest wins.
+    r.auto_explore = 1.0;
+    r.uniform = || 0.0;
+    let (ep, ..) = select_profile_worker(&l, &r, &parent, BriefNeeds::new("", ""), None, Difficulty::Easy, 0, &mut Default::default()).unwrap();
+    assert_eq!((ep.account_id.as_str(), ep.model.as_str()), ("alpha", "gpt-5.4-mini"));
 }
 
 #[cfg(unix)]

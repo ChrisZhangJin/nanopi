@@ -836,6 +836,15 @@ impl AgentRegistry {
         self.worker_ledger().down_until.insert(account.into(), Instant::now() + AUTH_COOLDOWN);
     }
 
+    /// Live (Running or Queued) workers routed to `account`/`model`: the
+    /// load term of scored routing.
+    pub(crate) fn running_on(&self, account: &str, model: &str) -> usize {
+        self.lock().iter()
+            .filter(|e| matches!(e.state, AgentState::Running | AgentState::Queued))
+            .filter(|e| e.route.account.as_deref() == Some(account) && e.route.model.as_deref() == Some(model))
+            .count()
+    }
+
     pub(crate) fn account_down(&self, account: &str) -> bool {
         self.worker_ledger().down_until.get(account).is_some_and(|until| *until > Instant::now())
     }
@@ -1302,6 +1311,24 @@ mod tests {
         assert!(acquire("b", None).await.is_ok(), "non-frontier on another account is free");
         drop(p1);
         assert!(acquire("a", Some(1)).await.is_ok());
+    }
+
+    #[test]
+    fn running_on_counts_live_entries_of_one_model() {
+        let tmp = tempfile::tempdir().unwrap();
+        let reg = AgentRegistry::new(&cfg(8, 4));
+        let route = |a: &str, m: &str| RouteRecord { account: Some(a.into()), model: Some(m.into()), ..Default::default() };
+        let (a1, _) = reg.reserve(tmp.path()).unwrap();
+        let (a2, _) = reg.reserve(tmp.path()).unwrap();
+        let (a3, _) = reg.reserve(tmp.path()).unwrap();
+        reg.record_route(&a1, route("x", "m"), true);
+        reg.record_route(&a2, route("x", "m"), true);
+        reg.record_route(&a3, route("x", "other"), true);
+        reg.set_state(&a1, AgentState::Running);
+        assert_eq!(reg.running_on("x", "m"), 2, "running + queued");
+        reg.set_state(&a2, AgentState::Completed);
+        assert_eq!(reg.running_on("x", "m"), 1);
+        assert_eq!(reg.running_on("y", "m"), 0);
     }
 
     #[test]

@@ -69,6 +69,12 @@ pub struct WorkerRouting {
     implicit_default: Option<(String, String)>,
     /// Uniform index in `0..n` (`n > 0`). A test hook; random otherwise.
     pub(crate) pick: fn(usize) -> usize,
+    /// Uniform draw in [0,1) for scored routing. A test hook; random otherwise.
+    pub(crate) uniform: fn() -> f64,
+    /// `[orchestrator] auto_explore`: Auto's uniform exploration rate.
+    pub auto_explore: f64,
+    /// `[orchestrator] auto_strategy = "random"`: Auto keeps the uniform shuffle.
+    pub auto_random: bool,
 }
 
 /// A uniformly random index in `0..n` (`n > 0`). Not cryptographic: it only
@@ -215,6 +221,9 @@ impl WorkerRouting {
             default_id,
             implicit_default,
             pick: random_index,
+            uniform: random_uniform,
+            auto_explore: cfg.auto_explore(),
+            auto_random: cfg.auto_strategy() == "random",
         })
     }
 
@@ -350,9 +359,10 @@ impl WorkerRouting {
 
     pub(crate) fn preference_route(&self) -> (&'static str, &'static str) {
         match self.preference {
-            Some(WorkPreference::HighQuality) => ("high_quality", "High Quality: curated Frontier models first"),
-            Some(WorkPreference::Economy) => ("economy", "Economy: measured completion latency first"),
-            Some(WorkPreference::Auto) => ("auto", "Auto: random pick among eligible workers"),
+            Some(WorkPreference::HighQuality) => ("high_quality", "High Quality: capability first"),
+            Some(WorkPreference::Economy) => ("economy", "Economy: cost first among workers that succeed"),
+            Some(WorkPreference::Auto) if self.auto_random => ("auto", "Auto: random pick among eligible workers"),
+            Some(WorkPreference::Auto) => ("auto", "Auto: scored by measured success, cost and speed"),
             _ => ("default", "Profile worker roster"),
         }
     }
@@ -386,6 +396,38 @@ impl WorkerRouting {
             _ => candidates.sort_by_key(|m| (m.id != self.default_id, m.id.as_str())),
         }
         (candidates, stats)
+    }
+
+    /// Score `candidates` for this preference (Auto when unset) from the
+    /// outcome rows of this `difficulty`, latency samples and per-model
+    /// `load` in [0,1]. Missing rows mean "no samples": the tier prior alone.
+    pub(crate) fn score(
+        &self, candidates: &[&WorkerModel], difficulty: Difficulty,
+        latency: &BTreeMap<String, crate::provider::latency::Stats>,
+        outcomes: &[crate::stats::outcome::OutcomeAgg], load: impl Fn(&WorkerModel) -> f64,
+    ) -> Vec<Scored> {
+        let inputs: Vec<CandidateInput> = candidates.iter().map(|m| {
+            let row = outcomes.iter().find(|o| o.account == m.account && o.model == m.model && o.difficulty == difficulty.as_str());
+            let measured = |v: f64| (v.is_finite() && v > 0.0).then_some(v);
+            CandidateInput {
+                id: m.id.clone(),
+                model: m.model.clone(),
+                tier_prior: model_prior(m),
+                w_succ: row.map_or(0.0, |o| o.w_succ),
+                w_fail: row.map_or(0.0, |o| o.w_fail),
+                n: row.map_or(0, |o| o.n.min(u32::MAX as u64) as u32),
+                cost_score: m.tags.cost.map_or(3.0, f64::from),
+                mean_tokens: row.and_then(|o| measured(o.avg_tokens)),
+                mean_ms: row.and_then(|o| measured(o.avg_duration_ms))
+                    .or_else(|| latency.get(&m.id).and_then(|s| s.mean_complete_ms())),
+                load: load(m).clamp(0.0, 1.0),
+                // Phase 3 injects account balance pressure here.
+                low_balance: 0.0,
+            }
+        }).collect();
+        let pref = self.preference.unwrap_or(WorkPreference::Auto);
+        let uniform = self.uniform;
+        score_candidates(pref, &inputs, self.auto_explore, &mut || uniform())
     }
 
     /// The highest difficulty any model a dispatch could route to takes:
@@ -533,6 +575,190 @@ pub fn describe(m: &WorkerModel) -> String {
         score(m.tags.speed),
         notes.join(", ")
     )
+}
+
+/// One eligible worker's measured inputs to [`score_candidates`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct CandidateInput {
+    pub id: String,
+    pub model: String,
+    /// Prior success rate (tier-based, see [`crate::stats::outcome::tier_prior`]).
+    pub tier_prior: f64,
+    pub w_succ: f64,
+    pub w_fail: f64,
+    pub n: u32,
+    /// Catalogue cost score 1–5; 3 when unknown.
+    pub cost_score: f64,
+    pub mean_tokens: Option<f64>,
+    pub mean_ms: Option<f64>,
+    /// Running/queued workers on this model ÷ account concurrency, in [0,1].
+    pub load: f64,
+    /// Low-balance pressure in [0,1] (0 until balances are wired in).
+    pub low_balance: f64,
+}
+
+/// A candidate's utility breakdown: `utility = p − λc·cost − λt·time − penalty`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Scored {
+    pub id: String,
+    pub p: f64,
+    pub cost: f64,
+    pub time: f64,
+    pub penalty: f64,
+    pub utility: f64,
+    pub explored: bool,
+    pub n: u32,
+}
+
+/// Default Auto exploration rate (`[orchestrator] auto_explore`).
+pub const DEFAULT_AUTO_EXPLORE: f64 = 0.05;
+
+/// Prior strength of the Beta posterior (matches `smoothed_success`).
+const PRIOR_STRENGTH: f64 = 4.0;
+
+/// `(λc, λt)` per preference: High Quality barely looks at cost and time,
+/// Economy trades up to 0.4 success for the cheapest worker.
+fn weights(pref: WorkPreference) -> (f64, f64) {
+    match pref {
+        WorkPreference::HighQuality => (0.05, 0.05),
+        WorkPreference::Auto => (0.20, 0.10),
+        WorkPreference::Economy => (0.40, 0.10),
+    }
+}
+
+/// Min-max normalise the known values to [0,1]; unknowns get `unknown`.
+/// With a single known value (or all equal) the known ones are 0.
+fn normalise(values: &[Option<f64>], unknown: f64) -> Vec<f64> {
+    let known = values.iter().flatten().copied();
+    let (lo, hi) = known.fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| (lo.min(v), hi.max(v)));
+    values.iter().map(|v| match v {
+        Some(v) if hi > lo => (v - lo) / (hi - lo),
+        Some(_) => 0.0,
+        None => unknown,
+    }).collect()
+}
+
+/// Score and order `inputs` (best first; ties by id). High Quality and
+/// Economy use the posterior mean and never call `rng`; Auto draws a
+/// Thompson sample from `Beta(w_succ + 4·prior, w_fail + 4·(1 − prior))`
+/// and, with probability `explore`, replaces it with a uniform draw.
+/// `rng` yields uniforms in [0,1).
+pub fn score_candidates(
+    pref: WorkPreference, inputs: &[CandidateInput], explore: f64, rng: &mut dyn FnMut() -> f64,
+) -> Vec<Scored> {
+    let (lc, lt) = weights(pref);
+    let known_tokens: Vec<f64> = inputs.iter().filter_map(|c| c.mean_tokens).collect();
+    let avg_tokens = if known_tokens.is_empty() { 1.0 } else { known_tokens.iter().sum::<f64>() / known_tokens.len() as f64 };
+    let raw_cost: Vec<Option<f64>> = inputs.iter()
+        .map(|c| Some(c.cost_score * c.mean_tokens.unwrap_or(avg_tokens)))
+        .collect();
+    let cost = normalise(&raw_cost, 0.0);
+    let time = normalise(&inputs.iter().map(|c| c.mean_ms).collect::<Vec<_>>(), 0.5);
+    let mut scored: Vec<Scored> = inputs.iter().enumerate().map(|(i, c)| {
+        let prior = c.tier_prior.clamp(0.0, 1.0);
+        let (s, f) = (c.w_succ.max(0.0), c.w_fail.max(0.0));
+        let (mut p, mut explored) = ((s + PRIOR_STRENGTH * prior) / (s + f + PRIOR_STRENGTH), false);
+        if pref == WorkPreference::Auto {
+            if explore > 0.0 && rng() < explore {
+                (p, explored) = (rng(), true);
+            } else {
+                p = sample_beta(s + PRIOR_STRENGTH * prior, f + PRIOR_STRENGTH * (1.0 - prior), rng);
+            }
+        }
+        let penalty = 0.10 * c.load.clamp(0.0, 1.0) + 0.20 * c.low_balance.clamp(0.0, 1.0);
+        let utility = p - lc * cost[i] - lt * time[i] - penalty;
+        Scored { id: c.id.clone(), p, cost: cost[i], time: time[i], penalty, utility, explored, n: c.n }
+    }).collect();
+    scored.sort_by(|a, b| b.utility.total_cmp(&a.utility).then_with(|| a.id.cmp(&b.id)));
+    scored
+}
+
+/// A standard normal draw (Box–Muller) from two uniforms in [0,1).
+fn sample_normal(rng: &mut dyn FnMut() -> f64) -> f64 {
+    let u1 = 1.0 - rng(); // (0,1]
+    let u2 = rng();
+    (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
+}
+
+/// `Gamma(shape, 1)`: Marsaglia–Tsang, boosted for `shape < 1`.
+fn sample_gamma(shape: f64, rng: &mut dyn FnMut() -> f64) -> f64 {
+    if shape < 1.0 {
+        let u = 1.0 - rng(); // (0,1]
+        return sample_gamma(shape + 1.0, rng) * u.powf(1.0 / shape);
+    }
+    let d = shape - 1.0 / 3.0;
+    let c = 1.0 / (9.0 * d).sqrt();
+    // A degenerate source (e.g. a constant test hook) never accepts; fall
+    // back to the mean instead of spinning.
+    for _ in 0..256 {
+        let x = sample_normal(rng);
+        let v = (1.0 + c * x).powi(3);
+        if v <= 0.0 {
+            continue;
+        }
+        let u = 1.0 - rng();
+        if u.ln() < 0.5 * x * x + d - d * v + d * v.ln() {
+            return d * v;
+        }
+    }
+    shape
+}
+
+/// A `Beta(a, b)` draw as `X / (X + Y)` with `X ~ Gamma(a)`, `Y ~ Gamma(b)`.
+pub(crate) fn sample_beta(a: f64, b: f64, rng: &mut dyn FnMut() -> f64) -> f64 {
+    let (a, b) = (a.max(1e-6), b.max(1e-6));
+    let x = sample_gamma(a, rng);
+    let y = sample_gamma(b, rng);
+    if x + y > 0.0 { x / (x + y) } else { 0.5 }
+}
+
+/// A uniform draw in [0,1), seeded like [`random_index`]. Not cryptographic.
+pub(crate) fn random_uniform() -> f64 {
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u64(COUNTER.fetch_add(1, Ordering::Relaxed));
+    h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos()));
+    (h.finish() >> 11) as f64 / (1u64 << 53) as f64
+}
+
+/// Prior success of a roster model: curated frontier, else its (profile
+/// overridable) tier tag, else the unknown prior.
+pub(crate) fn model_prior(m: &WorkerModel) -> f64 {
+    if crate::models::is_frontier(&m.model) {
+        return crate::stats::outcome::tier_prior(&m.model);
+    }
+    match m.tags.tier {
+        Some(Tier::Frontier) => 0.85,
+        Some(Tier::Mid) => 0.7,
+        Some(Tier::Small) => 0.55,
+        None => crate::stats::outcome::tier_prior(&m.model),
+    }
+}
+
+/// Decay-weighted outcome rows from `stats.db`, cached in-process for 60 s.
+/// Any failure (or `cfg(test)` without an explicit home) is "no samples".
+pub(crate) fn load_outcomes(now_ms: i64) -> Vec<crate::stats::outcome::OutcomeAgg> {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    static CACHE: Mutex<Option<(Instant, Vec<crate::stats::outcome::OutcomeAgg>)>> = Mutex::new(None);
+    if cfg!(test) && crate::paths::base_override().is_none() {
+        return Vec::new();
+    }
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, rows)) = cache.as_ref() {
+        if at.elapsed() < Duration::from_secs(60) {
+            return rows.clone();
+        }
+    }
+    let rows = crate::stats::db_path()
+        .ok_or_else(|| "no stats.db".to_string())
+        .and_then(|p| crate::stats::tool_durations::Store::open_with_timeout(&p, Duration::from_millis(200)))
+        .and_then(|s| s.outcome_stats(now_ms, crate::stats::outcome::OUTCOME_HALF_LIFE_DAYS))
+        .unwrap_or_default();
+    *cache = Some((Instant::now(), rows.clone()));
+    rows
 }
 
 #[cfg(test)]
@@ -806,5 +1032,94 @@ verifier = 'beta/claude-sonnet-4-5'
             assert!(!ids.contains(&hidden), "{hidden} leaked into {ids:?}");
         }
         assert!(ids.contains(&"alpha/whisper-1"), "explicit pin is honoured");
+    }
+    fn cand(id: &str, prior: f64, s: f64, f: f64, cost: f64) -> CandidateInput {
+        CandidateInput {
+            id: id.into(), model: id.into(), tier_prior: prior, w_succ: s, w_fail: f, n: (s + f) as u32,
+            cost_score: cost, mean_tokens: None, mean_ms: None, load: 0.0, low_balance: 0.0,
+        }
+    }
+
+    /// A deterministic xorshift64* uniform source in [0,1).
+    fn seeded(seed: u64) -> impl FnMut() -> f64 {
+        let mut x = seed.max(1);
+        move || {
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            (x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 11) as f64 / (1u64 << 53) as f64
+        }
+    }
+
+    fn order(s: &[Scored]) -> Vec<&str> {
+        s.iter().map(|s| s.id.as_str()).collect()
+    }
+
+    #[test]
+    fn scoring_cold_start_high_quality_puts_frontier_first() {
+        let inputs = [cand("small", 0.55, 0.0, 0.0, 1.0), cand("frontier", 0.85, 0.0, 0.0, 5.0)];
+        let s = score_candidates(WorkPreference::HighQuality, &inputs, 0.05, &mut seeded(1));
+        assert_eq!(order(&s), ["frontier", "small"]);
+        assert!(s.iter().all(|s| !s.explored && s.n == 0));
+        assert_eq!((s[0].cost, s[1].cost), (1.0, 0.0));
+        assert_eq!(s[0].time, 0.5, "unknown time is the midpoint");
+    }
+
+    #[test]
+    fn scoring_economy_prefers_cheap_at_equal_success_but_not_a_failing_one() {
+        let even = [cand("dear", 0.7, 6.0, 2.0, 5.0), cand("cheap", 0.7, 6.0, 2.0, 1.0)];
+        assert_eq!(order(&score_candidates(WorkPreference::Economy, &even, 0.0, &mut seeded(2))), ["cheap", "dear"]);
+        // 2/10 successes on the cheap model: posterior ≈ 0.30 < 0.85 − 0.40.
+        let failing = [cand("cheap", 0.55, 2.0, 8.0, 1.0), cand("frontier", 0.85, 0.0, 0.0, 5.0)];
+        let s = score_candidates(WorkPreference::Economy, &failing, 0.0, &mut seeded(3));
+        assert_eq!(order(&s), ["frontier", "cheap"]);
+        assert_eq!(s[1].n, 10);
+    }
+
+    #[test]
+    fn scoring_high_quality_and_economy_ignore_the_rng() {
+        let mut inputs = vec![cand("a", 0.7, 3.0, 1.0, 2.0), cand("b", 0.85, 1.0, 1.0, 5.0), cand("c", 0.55, 9.0, 1.0, 1.0)];
+        inputs[0].mean_ms = Some(1000.0);
+        inputs[2].mean_ms = Some(4000.0);
+        for pref in [WorkPreference::HighQuality, WorkPreference::Economy] {
+            let x = score_candidates(pref, &inputs, 0.5, &mut seeded(7));
+            let y = score_candidates(pref, &inputs, 0.5, &mut || 0.0);
+            assert_eq!(x, y, "{pref:?}");
+        }
+    }
+
+    #[test]
+    fn scoring_auto_explores_with_probability_one() {
+        let inputs = [cand("a", 0.7, 3.0, 1.0, 2.0), cand("b", 0.85, 0.0, 0.0, 5.0)];
+        let s = score_candidates(WorkPreference::Auto, &inputs, 1.0, &mut seeded(11));
+        assert!(s.iter().all(|s| s.explored), "{s:?}");
+        let s = score_candidates(WorkPreference::Auto, &inputs, 0.0, &mut seeded(11));
+        assert!(s.iter().all(|s| !s.explored && (0.0..=1.0).contains(&s.p)), "{s:?}");
+    }
+
+    #[test]
+    fn scoring_load_pushes_a_slightly_better_candidate_back() {
+        let mut inputs = vec![cand("better", 0.75, 0.0, 0.0, 3.0), cand("other", 0.70, 0.0, 0.0, 3.0)];
+        assert_eq!(order(&score_candidates(WorkPreference::HighQuality, &inputs, 0.0, &mut seeded(5))), ["better", "other"]);
+        inputs[0].load = 1.0;
+        let s = score_candidates(WorkPreference::HighQuality, &inputs, 0.0, &mut seeded(5));
+        assert_eq!(order(&s), ["other", "better"]);
+        assert!((s[1].penalty - 0.10).abs() < 1e-12);
+    }
+
+    #[test]
+    fn scoring_ties_break_by_id() {
+        let inputs = [cand("b", 0.7, 0.0, 0.0, 3.0), cand("a", 0.7, 0.0, 0.0, 3.0)];
+        assert_eq!(order(&score_candidates(WorkPreference::Economy, &inputs, 0.0, &mut seeded(1))), ["a", "b"]);
+    }
+
+    #[test]
+    fn beta_sampling_mean_is_close() {
+        let mut rng = seeded(42);
+        for (a, b) in [(2.0, 5.0), (0.5, 0.5), (8.0, 2.0), (0.3, 3.0)] {
+            let mean = (0..1000).map(|_| sample_beta(a, b, &mut rng)).sum::<f64>() / 1000.0;
+            assert!((mean - a / (a + b)).abs() < 0.05, "Beta({a},{b}) mean {mean}");
+        }
+        assert!((0..1000).map(|_| random_uniform()).all(|u| (0.0..1.0).contains(&u)));
     }
 }

@@ -239,12 +239,16 @@ impl WorkPreference {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct OrchestratorSection {
     pub model: Option<ModelRef>,
     pub preference: Option<WorkPreference>,
     pub thinking: Option<String>,
+    /// Auto's uniform exploration rate in [0,1]; unset means 0.05, 0 disables.
+    pub auto_explore: Option<f64>,
+    /// Auto worker choice: `"scored"` (default) or `"random"` (uniform shuffle).
+    pub auto_strategy: Option<String>,
     /// Migration marker: keep the original top-level inputs live.
     pub legacy_compat: bool,
     // Removed settings fail the load instead of being silently ignored.
@@ -917,6 +921,18 @@ impl Config {
         self.orchestrator.as_ref().and_then(|o| o.preference)
     }
 
+    /// `[orchestrator] auto_explore`, default 0.05 (validated at load).
+    pub fn auto_explore(&self) -> f64 {
+        self.orchestrator.as_ref().and_then(|o| o.auto_explore)
+            .filter(|v| (0.0..=1.0).contains(v))
+            .unwrap_or(crate::worker_routing::DEFAULT_AUTO_EXPLORE)
+    }
+
+    /// `[orchestrator] auto_strategy`, default `"scored"` (validated at load).
+    pub fn auto_strategy(&self) -> &str {
+        self.orchestrator.as_ref().and_then(|o| o.auto_strategy.as_deref()).unwrap_or("scored")
+    }
+
     /// Effective global tool execution mode: the merged value, or
     /// `ToolExecMode::default()` (parallel) when no layer set it.
     pub fn tool_exec_mode(&self) -> ToolExecMode {
@@ -1024,8 +1040,13 @@ pub(crate) fn project_worker_pool(cwd: &Path) -> Result<Option<WorkersSection>, 
 }
 
 fn check_account_placement(cfg: &Config, path: &Path, project: bool) -> Result<(), ConfigError> {
+    let orchestrator = cfg.orchestrator.as_ref();
     let error = if cfg.budget.as_ref().is_some_and(|b| b.max_frontier_parallel == Some(0)) {
         Some("budget.max_frontier_parallel must be positive")
+    } else if orchestrator.and_then(|o| o.auto_explore).is_some_and(|v| !(0.0..=1.0).contains(&v)) {
+        Some("[orchestrator] auto_explore must be between 0 and 1")
+    } else if orchestrator.and_then(|o| o.auto_strategy.as_deref()).is_some_and(|v| v != "scored" && v != "random") {
+        Some("[orchestrator] auto_strategy must be \"scored\" or \"random\"")
     } else if cfg.misplaced_accounts {
         Some("account definitions belong in the global accounts.toml, not config.toml")
     } else if project && !cfg.disabled_models.is_empty() {
@@ -1262,6 +1283,27 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
     use std::io::Write;
+
+    #[test]
+    fn auto_explore_and_strategy_default_and_validate() {
+        let cfg: Config = toml::from_str("[orchestrator]\npreference = \"auto\"\n").unwrap();
+        assert_eq!((cfg.auto_explore(), cfg.auto_strategy()), (0.05, "scored"));
+        let cfg: Config = toml::from_str("[orchestrator]\nauto_explore = 0\nauto_strategy = \"random\"\n").unwrap();
+        assert_eq!((cfg.auto_explore(), cfg.auto_strategy()), (0.0, "random"));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        for (body, msg) in [
+            ("[orchestrator]\nauto_explore = 1.5\n", "auto_explore must be between 0 and 1"),
+            ("[orchestrator]\nauto_explore = -0.1\n", "auto_explore must be between 0 and 1"),
+            ("[orchestrator]\nauto_strategy = \"greedy\"\n", "auto_strategy must be"),
+        ] {
+            std::fs::write(&path, body).unwrap();
+            let err = load_profile_config(&path).unwrap_err().to_string();
+            assert!(err.contains(msg), "{body}: {err}");
+        }
+        std::fs::write(&path, "[orchestrator]\nauto_explore = 1\nauto_strategy = \"scored\"\n").unwrap();
+        assert_eq!(load_profile_config(&path).unwrap().auto_explore(), 1.0);
+    }
 
     #[test]
     fn economy_preference_accepts_legacy_fast() {
