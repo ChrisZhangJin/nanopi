@@ -1809,8 +1809,20 @@ fn worker_row(info: &AgentInfo, name_w: usize, width: usize, now: Instant, index
         let st = if total > 0 && !busy { Style::default().fg(Color::White).add_modifier(Modifier::BOLD) } else { dim };
         room = push(Span::styled(count, st));
     }
+    let mut cache_span = cache_span;
     if width >= 40 && info.state != AgentState::Queued && room >= 8 {
-        push(Span::styled(format!("  {}", truncate_to_width(&status_text_at(info, now, width), room - 2)), Style::default().fg(Color::Gray)));
+        // Reserve room for the cache rate only when the status text still
+        // keeps its minimum; otherwise the status wins and cache is dropped.
+        let cache_w = cache_span.as_ref().map_or(0, |s| display_width(&s.content));
+        let reserve = if cache_w > 0 && room >= 8 + cache_w { cache_w } else { 0 };
+        push(Span::styled(
+            format!("  {}", truncate_to_width(&status_text_at(info, now, width), room - 2 - reserve)),
+            Style::default().fg(Color::Gray),
+        ));
+        let cache = cache_span.take();
+        if reserve > 0 {
+            if let Some(span) = cache { push(span); }
+        }
     }
     if let Some(span) = cache_span { push(span); }
     (ratatui::text::Line::from(spans), content_col)
@@ -3108,6 +3120,57 @@ mod tests {
                 assert!(!with.to_string().contains("cache"), "{with}");
                 assert_eq!(plain, with);
             }
+        }
+    }
+
+    #[test]
+    fn running_worker_row_reserves_room_for_cache() {
+        let now = Instant::now();
+        let d = tmp_dir();
+        let mut view = cache_view(now, AgentState::Running, d.path());
+        view.agents[0].cache = Some(crate::event::CacheSample { hits: 95, input: 100 });
+        let (row, _) = worker_row(&view.agents()[0], 10, 120, now, 0, false);
+        let text = row.to_string();
+        assert!(text.contains("cache 95%"), "{text:?}");
+        assert!(display_width(&text) <= 120);
+
+        // A long status fills the row, so the cache threshold is reachable.
+        view.agents[0].watch_note = Some(format!("⊙ {}", "headers_slow ".repeat(12)));
+
+        // Just below the threshold the cache segment is dropped and the row
+        // is identical to one without cache data.
+        let shows = |view: &mut AgentsView, w: usize, cache: bool| {
+            view.agents[0].cache = cache.then_some(crate::event::CacheSample { hits: 95, input: 100 });
+            // A wide name column leaves the status little room at w=40.
+            worker_row(&view.agents()[0], 20, w, now, 0, false).0
+        };
+        let first = (40..=120).find(|&w| shows(&mut view, w, true).to_string().contains("cache")).unwrap();
+        assert!(first > 40, "cache should not fit at the minimum width");
+        let narrow = first - 1;
+        let plain = shows(&mut view, narrow, false);
+        let with = shows(&mut view, narrow, true);
+        assert!(!with.to_string().contains("cache"), "{with}");
+        assert!(with.to_string().contains("⊙"), "{with}");
+        assert_eq!(plain, with);
+        // At the threshold the status is shortened, not dropped.
+        let at = shows(&mut view, first, true).to_string();
+        assert!(at.contains("calls  sta") && at.ends_with("cache 95%"), "{at:?}");
+        assert!(display_width(&at) <= first);
+    }
+
+    #[test]
+    fn running_worker_row_long_status_keeps_cache_at_end() {
+        let now = Instant::now();
+        let d = tmp_dir();
+        let mut view = cache_view(now, AgentState::Running, d.path());
+        view.agents[0].watch_note = Some(format!("⊙ {}", "headers_slow ".repeat(12)));
+        view.agents[0].cache = Some(crate::event::CacheSample { hits: 95, input: 100 });
+        for width in [80, 100, 120] {
+            let (row, _) = worker_row(&view.agents()[0], 10, width, now, 0, false);
+            let text = row.to_string();
+            assert!(text.contains("⊙ headers"), "{text:?}");
+            assert!(text.ends_with("cache 95%"), "{text:?}");
+            assert!(display_width(&text) <= width, "{text:?}");
         }
     }
 
