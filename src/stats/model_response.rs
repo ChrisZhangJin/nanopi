@@ -473,9 +473,9 @@ mod tests {
     }
 
     /// A v1 store (tool durations only) upgrades in place: data stays, the
-    /// new table appears, and the version moves to 2.
+    /// new tables appear, and the version moves to the current one.
     #[test]
-    fn v1_store_upgrades_to_v2_keeping_tool_durations() {
+    fn v1_store_upgrades_to_current_keeping_tool_durations() {
         let _home = crate::TempNanopiHome::new();
         let path = crate::stats::db_path().unwrap();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -496,7 +496,7 @@ mod tests {
         assert_eq!(s.tool_durations(None, None, 10).unwrap().len(), 1);
         s.record_model_responses(&[sample("a/m", true, 5, None, None)], 1).unwrap();
         let v: i64 = s.conn_for_test().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 2);
+        assert_eq!(v, crate::stats::tool_durations::SCHEMA_VERSION);
     }
 
     /// The collector sees only the final try's headers/body, sums retries

@@ -118,8 +118,9 @@ pub struct Store {
 }
 
 /// Schema version of `stats.db`; only additive changes bump it.
-/// v1: `tool_durations`; v2: adds `model_responses`.
-pub const SCHEMA_VERSION: i64 = 2;
+/// v1: `tool_durations`; v2: adds `model_responses`; v3: adds
+/// `dispatch_outcomes` and `usage_daily`.
+pub const SCHEMA_VERSION: i64 = 3;
 
 /// Schema v1: the watchdog's tool duration baseline.
 const TOOL_DURATIONS_V1: &str = "CREATE TABLE IF NOT EXISTS tool_durations (
@@ -214,9 +215,10 @@ impl Store {
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(sql_err)?;
-        // Every statement is `IF NOT EXISTS`: v0 and v1 stores both end at v2.
+        // Every statement is `IF NOT EXISTS`: v0, v1 and v2 stores all end at v3.
         tx.execute_batch(TOOL_DURATIONS_V1).map_err(sql_err)?;
         tx.execute_batch(super::model_response::MODEL_RESPONSES_V2).map_err(sql_err)?;
+        tx.execute_batch(super::outcome::OUTCOMES_V3).map_err(sql_err)?;
         tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}")).map_err(sql_err)?;
         tx.commit().map_err(sql_err)?;
         Ok(())

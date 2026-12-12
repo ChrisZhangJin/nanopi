@@ -6,6 +6,7 @@
 //! statistics each get their own submodule and table here.
 
 pub mod model_response;
+pub mod outcome;
 pub mod tool_durations;
 
 use std::path::{Path, PathBuf};
