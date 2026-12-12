@@ -123,6 +123,10 @@ pub(crate) fn observe(home: &Path, account: &str, model: &str, started: u64, kin
 }
 
 pub(crate) fn observe_detail(home: &Path, account: &str, model: &str, started: u64, kind: Option<ErrorKind>, diag: super::Diagnostic) -> io::Result<()> {
+    if kind == Some(ErrorKind::Billing) {
+        // Best effort: held exhausted until the next successful fetch.
+        super::balance::mark_exhausted(home, account);
+    }
     let failure = match kind {
         None => None,
         Some(kind) => match Reason::from_error(kind) {
@@ -169,6 +173,17 @@ pub(crate) fn observe_detail(home: &Path, account: &str, model: &str, started: u
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn billing_failure_marks_the_balance_exhausted() {
+        let home = tempfile::tempdir().unwrap();
+        let h = home.path();
+        fs::write(h.join(crate::account::FILE_NAME), "[accounts.ds]\nbase_url = 'https://api.deepseek.com'\nkey_env = 'NANOPI_TEST_BALANCE_KEY_UNSET'\n").unwrap();
+        observe(h, "ds", "deepseek-chat", now(), Some(ErrorKind::RateLimit)).unwrap();
+        assert!(!crate::provider::balance::exhausted_for_routing(h, "ds"));
+        observe(h, "ds", "deepseek-chat", now(), Some(ErrorKind::Billing)).unwrap();
+        assert!(crate::provider::balance::exhausted_for_routing(h, "ds"));
+    }
 
     #[test]
     fn scope_cooldown_recovery_and_redaction() {

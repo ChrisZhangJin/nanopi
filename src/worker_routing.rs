@@ -406,6 +406,7 @@ impl WorkerRouting {
         latency: &BTreeMap<String, crate::provider::latency::Stats>,
         outcomes: &[crate::stats::outcome::OutcomeAgg], load: impl Fn(&WorkerModel) -> f64,
     ) -> Vec<Scored> {
+        let balance = self.balance_pressures();
         let inputs: Vec<CandidateInput> = candidates.iter().map(|m| {
             let row = outcomes.iter().find(|o| o.account == m.account && o.model == m.model && o.difficulty == difficulty.as_str());
             let measured = |v: f64| (v.is_finite() && v > 0.0).then_some(v);
@@ -421,13 +422,20 @@ impl WorkerRouting {
                 mean_ms: row.and_then(|o| measured(o.avg_duration_ms))
                     .or_else(|| latency.get(&m.id).and_then(|s| s.mean_complete_ms())),
                 load: load(m).clamp(0.0, 1.0),
-                // Phase 3 injects account balance pressure here.
-                low_balance: 0.0,
+                low_balance: balance.get(&m.account).copied().unwrap_or(0.0),
             }
         }).collect();
         let pref = self.preference.unwrap_or(WorkPreference::Auto);
         let uniform = self.uniform;
         score_candidates(pref, &inputs, self.auto_explore, &mut || uniform())
+    }
+
+    /// Low-balance pressure per account from the balance cache under the
+    /// routing home (never the network), plus a throttled background
+    /// refresh. Unreadable data means no pressure.
+    fn balance_pressures(&self) -> BTreeMap<String, f64> {
+        crate::provider::balance::refresh_throttled(&self.home, &self.store);
+        crate::provider::balance::pressures(&self.home, &self.store)
     }
 
     /// The highest difficulty any model a dispatch could route to takes:
@@ -593,7 +601,7 @@ pub struct CandidateInput {
     pub mean_ms: Option<f64>,
     /// Running/queued workers on this model ÷ account concurrency, in [0,1].
     pub load: f64,
-    /// Low-balance pressure in [0,1] (0 until balances are wired in).
+    /// Low-balance pressure in [0,1] (see [`crate::provider::balance::low_pressure`]).
     pub low_balance: f64,
 }
 
@@ -605,6 +613,8 @@ pub struct Scored {
     pub cost: f64,
     pub time: f64,
     pub penalty: f64,
+    /// The low-balance part of `penalty`.
+    pub balance_penalty: f64,
     pub utility: f64,
     pub explored: bool,
     pub n: u32,
@@ -669,9 +679,10 @@ pub fn score_candidates(
                 p = sample_beta(s + PRIOR_STRENGTH * prior, f + PRIOR_STRENGTH * (1.0 - prior), rng);
             }
         }
-        let penalty = 0.10 * c.load.clamp(0.0, 1.0) + 0.20 * c.low_balance.clamp(0.0, 1.0);
+        let balance_penalty = 0.20 * c.low_balance.clamp(0.0, 1.0);
+        let penalty = 0.10 * c.load.clamp(0.0, 1.0) + balance_penalty;
         let utility = p - lc * cost[i] - lt * time[i] - penalty;
-        Scored { id: c.id.clone(), p, cost: cost[i], time: time[i], penalty, utility, explored, n: c.n, mean }
+        Scored { id: c.id.clone(), p, cost: cost[i], time: time[i], penalty, balance_penalty, utility, explored, n: c.n, mean }
     }).collect();
     scored.sort_by(|a, b| b.utility.total_cmp(&a.utility).then_with(|| a.id.cmp(&b.id)));
     scored
@@ -713,11 +724,16 @@ pub fn route_reason(pref: WorkPreference, scored: &[Scored], chosen: &str) -> St
     let c = &scored[ci];
     let head = if c.explored { format!("{} (explore)", pref.label()) } else { pref.label().to_string() };
     let mut line = format!("{head}: {} — {}", short_id(&c.id), success_text(c, true));
+    if c.balance_penalty > 1e-9 {
+        line.push_str(" (low balance)");
+    }
     let others: Vec<String> = scored.iter().enumerate().filter(|(i, _)| *i != ci).take(2).map(|(i, o)| {
         let why = if i < ci {
             Some("unavailable")
         } else if o.mean > c.mean + 0.005 {
-            [(o.cost - c.cost, "costlier"), (o.time - c.time, "slower"), (o.penalty - c.penalty, "busier")]
+            let busy = |s: &Scored| s.penalty - s.balance_penalty;
+            [(o.cost - c.cost, "costlier"), (o.time - c.time, "slower"), (busy(o) - busy(c), "busier"),
+                (o.balance_penalty - c.balance_penalty, "low balance")]
                 .into_iter().filter(|(d, _)| *d > 1e-9).max_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, w)| w)
                 .or((pref == WorkPreference::Auto).then_some("sampled lower"))
         } else {
@@ -1184,7 +1200,39 @@ verifier = 'beta/claude-sonnet-4-5'
     }
 
     fn sc(id: &str, mean: f64, n: u32, cost: f64, utility: f64) -> Scored {
-        Scored { id: id.into(), p: mean, cost, time: 0.5, penalty: 0.0, utility, explored: false, n, mean }
+        Scored { id: id.into(), p: mean, cost, time: 0.5, penalty: 0.0, balance_penalty: 0.0, utility, explored: false, n, mean }
+    }
+
+    #[test]
+    fn low_balance_lowers_the_score_and_shows_in_the_reason() {
+        let (home, store, cfg, ep) = fixture();
+        let mut r = WorkerRouting::new(home.path(), store, &cfg, &ep).unwrap();
+        r.preference = Some(WorkPreference::HighQuality);
+        let candidates = r.ranked(None);
+        let base = r.score(&candidates, Difficulty::Easy, &BTreeMap::new(), &[], |_| 0.0);
+        let util = |s: &[Scored], id: &str| s.iter().find(|x| x.id == id).unwrap().utility;
+        assert!(base.iter().all(|s| s.balance_penalty == 0.0));
+        // Hand-written cache: alpha (a usage-free LiteLLM gateway) at 5% of budget.
+        std::fs::write(home.path().join("accounts.toml"), std::fs::read_to_string(home.path().join("accounts.toml")).unwrap()
+            + "[accounts.alpha.balance]\nprovider = 'litellm'\n").unwrap();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        std::fs::write(home.path().join("balance.json"), format!(r#"{{"accounts":{{"alpha":{{"status":{{"account":"alpha",
+            "kind":{{"type":"spend","currency":"USD","spent":95.0,"budget":100.0}},"fetched_at":{now},"exhausted":false,
+            "remaining_ratio":0.05,"low":true,"error":null}},"attempted_at":{now}}}}}}}"#)).unwrap();
+        let store = AccountStore::load_in(home.path()).unwrap();
+        let mut r2 = WorkerRouting::new(home.path(), store, &cfg, &ep).unwrap();
+        r2.preference = Some(WorkPreference::HighQuality);
+        let low = r2.score(&candidates, Difficulty::Easy, &BTreeMap::new(), &[], |_| 0.0);
+        let a = low.iter().find(|s| s.id == "alpha/gpt-5.4").unwrap();
+        assert!((a.balance_penalty - 0.15).abs() < 1e-9, "{a:?}");
+        assert!(util(&low, "alpha/gpt-5.4") < util(&base, "alpha/gpt-5.4") - 0.1);
+        assert_eq!(util(&low, "beta/org/custom"), util(&base, "beta/org/custom"));
+        let reason = route_reason(WorkPreference::Economy, &low, "alpha/gpt-5.4");
+        assert!(reason.contains("(low balance)"), "{reason}");
+        let mut s = [sc("a/x", 0.6, 3, 0.0, 0.6), sc("b/y", 0.9, 3, 0.0, 0.5)];
+        s[1].balance_penalty = 0.2;
+        s[1].penalty = 0.2;
+        assert!(route_reason(WorkPreference::Economy, &s, "a/x").ends_with("y 0.90 (n=3) (low balance)"));
     }
 
     #[test]

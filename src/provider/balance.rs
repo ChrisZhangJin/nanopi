@@ -505,14 +505,239 @@ fn spawn_due(home: &Path, store: &AccountStore) -> Vec<std::thread::JoinHandle<(
 /// Refresh every endpoint account whose cache is older than [`TTL_SECS`],
 /// one detached thread per account. Never blocks; `usage` accounts are
 /// skipped (computed in [`status_for`]).
+/// A no-op in unit tests so UI and routing paths never reach the network.
 pub fn refresh_in_background(home: &Path, store: &AccountStore) {
+    if cfg!(test) {
+        return;
+    }
     drop(spawn_due(home, store));
+}
+
+/// Whether routing should skip `account`: exhausted per a fresh status, or
+/// marked by a Billing failure. Stale data never hard-excludes.
+pub fn exhausted_for_routing(home: &Path, account: &str) -> bool {
+    status_for(home, account).is_some_and(|s| {
+        s.exhausted && (!s.stale || read(home).accounts.get(account).is_some_and(|e| e.billing_exhausted))
+    })
+}
+
+/// Routing pressure in [0,1] from a status whose account's `low` threshold
+/// is `low`: `1 − ratio/low` with a ratio, 0.5 when low without one, else 0.
+pub fn low_pressure(s: &BalanceStatus, low: f64) -> f64 {
+    if !s.low {
+        return 0.0;
+    }
+    match s.remaining_ratio {
+        Some(r) if low > 0.0 => (1.0 - r / low).clamp(0.0, 1.0),
+        _ => 0.5,
+    }
+}
+
+/// Low-balance pressure per account with a balance source (cache /
+/// `stats.db` only; failures mean no entry).
+pub fn pressures(home: &Path, store: &AccountStore) -> BTreeMap<String, f64> {
+    store
+        .accounts()
+        .iter()
+        .filter(|(_, a)| a.balance_provider().is_some())
+        .filter_map(|(id, a)| {
+            let low = a.balance.as_ref().map_or(BalanceConfig::DEFAULT_LOW, BalanceConfig::low);
+            let p = low_pressure(&status_for(home, id)?, low);
+            (p > 0.0).then(|| (id.clone(), p))
+        })
+        .collect()
+}
+
+/// [`refresh_in_background`] at most once a minute per process.
+pub fn refresh_throttled(home: &Path, store: &AccountStore) {
+    use std::sync::Mutex;
+    use std::time::Instant;
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    if cfg!(test) {
+        return;
+    }
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if last.is_some_and(|at| at.elapsed() < Duration::from_secs(60)) {
+        return;
+    }
+    *last = Some(Instant::now());
+    drop(last);
+    refresh_in_background(home, store);
+}
+
+// ---------------------------------------------------------------- display
+
+fn money(currency: &str, v: f64) -> String {
+    match currency.to_ascii_uppercase().as_str() {
+        "CNY" | "RMB" => format!("\u{a5}{v:.2}"),
+        "USD" => format!("${v:.2}"),
+        c => format!("{v:.2} {c}"),
+    }
+}
+
+fn count(n: u64) -> String {
+    let f = n as f64;
+    let (v, unit) = if n >= 1_000_000_000 {
+        (f / 1e9, "B")
+    } else if n >= 1_000_000 {
+        (f / 1e6, "M")
+    } else if n >= 1_000 {
+        (f / 1e3, "k")
+    } else {
+        return n.to_string();
+    };
+    let s = format!("{v:.1}");
+    format!("{}{unit}", s.strip_suffix(".0").unwrap_or(&s))
+}
+
+fn ago(secs: u64) -> String {
+    match secs {
+        0..60 => "just now".into(),
+        60..3600 => format!("{}m ago", secs / 60),
+        3600..86400 => format!("{}h ago", secs / 3600),
+        _ => format!("{}d ago", secs / 86400),
+    }
+}
+
+fn label_at(s: &BalanceStatus, stale: bool, now: u64) -> (String, ratatui::style::Color) {
+    use ratatui::style::Color;
+    let age = || ago(now.saturating_sub(s.fetched_at));
+    let mut text = match &s.kind {
+        BalanceKind::Money { currency, remaining, total: None } => format!("{} \u{b7} {}", money(currency, *remaining), age()),
+        BalanceKind::Money { currency, remaining, total: Some(t) } => {
+            format!("{} / {} left \u{b7} {}", money(currency, *remaining), money(currency, *t), age())
+        }
+        BalanceKind::Spend { currency, spent, budget: Some(b) } => {
+            format!("{} / {} spent \u{b7} {}", money(currency, *spent), money(currency, *b), age())
+        }
+        BalanceKind::Spend { currency, spent, budget: None } => format!("{} spent \u{b7} {}", money(currency, *spent), age()),
+        BalanceKind::Usage { tokens, requests, limit_tokens, limit_requests, period } => {
+            let mut parts = Vec::new();
+            if let Some(l) = limit_tokens {
+                parts.push(format!("{} / {} tokens", count(*tokens), count(*l)));
+            }
+            if let Some(l) = limit_requests {
+                parts.push(format!("{} / {} requests", count(*requests), count(*l)));
+            }
+            if parts.is_empty() {
+                parts.push(format!("{} tokens", count(*tokens)));
+            }
+            let when = match period.as_str() {
+                "day" => "today",
+                "week" => "this week",
+                "month" => "this month",
+                _ => "in total",
+            };
+            format!("{} {when}", parts.join(" \u{b7} "))
+        }
+        BalanceKind::Unknown => "balance unknown".into(),
+    };
+    if s.exhausted {
+        text = format!("exhausted \u{b7} {text}");
+    }
+    if let Some(e) = &s.error {
+        text.push_str(&format!(" \u{b7} {e}"));
+    }
+    if stale && !matches!(s.kind, BalanceKind::Unknown) {
+        text.push_str(" (stale)");
+    }
+    let color = if s.exhausted {
+        Color::Red
+    } else if stale {
+        Color::Gray
+    } else if s.low {
+        Color::Yellow
+    } else {
+        Color::DarkGray
+    };
+    (text, color)
+}
+
+/// Display text and colour for a status: exhausted red, low yellow, stale
+/// grey, otherwise dark grey. CNY shows as `¥`, USD as `$`, others by code.
+pub fn balance_label(s: &BalanceStatus, stale: bool) -> (String, ratatui::style::Color) {
+    label_at(s, stale, now_secs())
+}
+
+/// Profile-editor labels for every account in `home`: the balance label,
+/// `balance: not configured` without a source, or `balance: pending`
+/// before the first result.
+pub fn labels(home: &Path) -> BTreeMap<String, (String, ratatui::style::Color)> {
+    use ratatui::style::Color;
+    let Ok(store) = AccountStore::load_in(home) else { return BTreeMap::new() };
+    store
+        .accounts()
+        .iter()
+        .map(|(id, a)| {
+            let label = if a.balance_provider().is_none() {
+                ("balance: not configured".to_string(), Color::DarkGray)
+            } else {
+                status_for(home, id).map_or_else(|| ("balance: pending".to_string(), Color::DarkGray), |s| balance_label(&s, s.stale))
+            };
+            (id.clone(), label)
+        })
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn st(kind: BalanceKind, fetched_at: u64) -> BalanceStatus {
+        BalanceStatus { account: "a".into(), kind, fetched_at, exhausted: false, remaining_ratio: None, low: false, error: None, stale: false }
+    }
+
+    #[test]
+    fn labels_money_spend_usage_exhausted_stale() {
+        use ratatui::style::Color;
+        let now = 10_000;
+        let m = st(BalanceKind::Money { currency: "CNY".into(), remaining: 104.2, total: None }, now - 600);
+        assert_eq!(label_at(&m, false, now), ("\u{a5}104.20 \u{b7} 10m ago".into(), Color::DarkGray));
+        let mut sp = st(BalanceKind::Spend { currency: "USD".into(), spent: 12.4, budget: Some(50.0) }, now);
+        sp.low = true;
+        assert_eq!(label_at(&sp, false, now), ("$12.40 / $50.00 spent \u{b7} just now".into(), Color::Yellow));
+        let eur = st(BalanceKind::Money { currency: "EUR".into(), remaining: 3.0, total: Some(10.0) }, now);
+        assert_eq!(label_at(&eur, false, now).0, "3.00 EUR / 10.00 EUR left \u{b7} just now");
+        let u = st(BalanceKind::Usage { tokens: 12_300_000, requests: 7, limit_tokens: Some(50_000_000), limit_requests: None, period: "month".into() }, now);
+        assert_eq!(label_at(&u, false, now).0, "12.3M / 50M tokens this month");
+        let mut ex = m.clone();
+        ex.exhausted = true;
+        ex.low = true;
+        assert_eq!(label_at(&ex, false, now), ("exhausted \u{b7} \u{a5}104.20 \u{b7} 10m ago".into(), Color::Red));
+        let mut old = m.clone();
+        old.low = true;
+        old.error = Some("HTTP 503".into());
+        assert_eq!(label_at(&old, true, now + 7200), ("\u{a5}104.20 \u{b7} 2h ago \u{b7} HTTP 503 (stale)".into(), Color::Gray));
+    }
+
+    #[test]
+    fn low_pressure_and_routing_exhaustion() {
+        let mut s = st(BalanceKind::Unknown, 0);
+        assert_eq!(low_pressure(&s, 0.2), 0.0);
+        s.low = true;
+        assert_eq!(low_pressure(&s, 0.2), 0.5);
+        s.remaining_ratio = Some(0.05);
+        assert!((low_pressure(&s, 0.2) - 0.75).abs() < 1e-9);
+
+        let home = tempfile::tempdir().unwrap();
+        let h = home.path();
+        write_accounts(h, "[accounts.ds]\nbase_url = 'https://api.deepseek.com'\nkey_env = 'NANOPI_TEST_BALANCE_KEY_UNSET'\n");
+        assert!(!exhausted_for_routing(h, "ds"));
+        // Exhausted but stale: not a hard exclusion.
+        let old = status_from_kind("ds", BalanceKind::Money { currency: "CNY".into(), remaining: 0.0, total: None }, now_secs() - STALE_SECS - 5, None);
+        record(h, "ds", Ok(old));
+        assert!(!exhausted_for_routing(h, "ds"));
+        // A Billing mark excludes even on stale data.
+        mark_exhausted(h, "ds");
+        assert!(exhausted_for_routing(h, "ds"));
+        let fresh = status_from_kind("ds", BalanceKind::Money { currency: "CNY".into(), remaining: 0.0, total: None }, now_secs(), None);
+        record(h, "ds", Ok(fresh));
+        assert!(exhausted_for_routing(h, "ds"));
+        let store = AccountStore::load_in(h).unwrap();
+        // Exhausted without a known total: low, no ratio, half pressure.
+        assert_eq!(pressures(h, &store).get("ds"), Some(&0.5));
+    }
 
     #[test]
     fn parses_deepseek() {

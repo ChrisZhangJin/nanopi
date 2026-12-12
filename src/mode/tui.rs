@@ -4035,6 +4035,24 @@ fn main_usage_status_lines(endpoints: &[crate::event::EndpointUsage], width: usi
     block.lines
 }
 
+/// `/usage`'s balance section: one row per account with a balance status
+/// (cache / `stats.db` only; a refresh runs in the background).
+fn balance_status_lines(home: &std::path::Path, width: usize) -> Vec<Line<'static>> {
+    use crate::provider::balance;
+    let Ok(store) = crate::account::AccountStore::load_in(home) else { return Vec::new() };
+    let rows: Vec<_> = store.accounts().keys().filter_map(|id| balance::status_for(home, id)).collect();
+    let mut block = StatusBlock::new("Balance", width, 10);
+    if rows.is_empty() {
+        block.row(2, "No account balance known yet (fetching in the background where supported).", STATUS_DIM);
+        return block.lines;
+    }
+    for s in rows {
+        let (text, colour) = balance::balance_label(&s, s.stale);
+        block.row(4, &format!("{}  {text}", s.account), Style::new().fg(colour));
+    }
+    block.lines
+}
+
 fn worker_usage_status_lines(usage: Option<&crate::agent_registry::WorkerUsage>, width: usize) -> Vec<Line<'static>> {
     let mut block = StatusBlock::new("Worker usage", width, 10);
     let Some(usage) = usage else {
@@ -6955,6 +6973,12 @@ async fn agent_commands(
             let width = status_width(term);
             let mut lines = main_usage_status_lines(&main, width);
             lines.extend(worker_usage_status_lines(usage.as_ref(), width));
+            if let Some(home) = crate::paths::nanopi_home() {
+                if let Ok(store) = crate::account::AccountStore::load_in(&home) {
+                    crate::provider::balance::refresh_in_background(&home, &store);
+                }
+                lines.extend(balance_status_lines(&home, width));
+            }
             print_status(term, lines)?;
         }
         KeyAction::AgentsUsage(msg) => {
@@ -9972,8 +9996,12 @@ fn open_profile_setup(term: &mut Term, app: &mut App, home: &std::path::Path, na
         Ok(v) => v,
         Err(e) => return command_lines(term, [format!("Profile `{name}`: {e}")]),
     };
+    if let Ok(store) = AccountStore::load_in(home) {
+        crate::provider::balance::refresh_in_background(home, &store);
+    }
     let editor = crate::mode::profile_editor::ProfileEditor::new(name, create, models, current)
         .with_latency(crate::provider::latency::snapshot(home))
+        .with_balances(crate::provider::balance::labels(home))
         .with_outcomes(&crate::worker_routing::load_outcomes(chrono::Utc::now().timestamp_millis()));
     app.input.clear();
     app.palette = None;

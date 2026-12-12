@@ -147,6 +147,8 @@ pub(crate) struct ProfileEditor {
     latency: BTreeMap<String, Stats>,
     /// Smoothed success and sample count per model id (all difficulties).
     success: BTreeMap<String, (f64, u64)>,
+    /// Account → balance label and colour, read when the editor opens.
+    balances: BTreeMap<String, (String, Color)>,
     current: ProfileCurrent,
     // Draft.
     model: Option<String>,
@@ -210,6 +212,7 @@ impl ProfileEditor {
             hidden,
             latency: BTreeMap::new(),
             success: BTreeMap::new(),
+            balances: BTreeMap::new(),
             current,
             model,
             pool,
@@ -236,6 +239,12 @@ impl ProfileEditor {
         self.success = self.models.iter()
             .filter_map(|m| Some((m.id.clone(), crate::worker_routing::model_success(m, outcomes)?)))
             .collect();
+        self
+    }
+
+    /// Balance labels per account (see [`crate::provider::balance::labels`]).
+    pub(crate) fn with_balances(mut self, balances: BTreeMap<String, (String, Color)>) -> Self {
+        self.balances = balances;
         self
     }
 
@@ -968,10 +977,16 @@ impl ProfileEditor {
                 Span::styled(text, if picked { Style::default().fg(Color::Green).add_modifier(Modifier::BOLD) } else { dim() })
             };
             match r {
-                Row::Header { account, count } => lines.push(Line::styled(
-                    format!("  [{}] {count} model{}", sanitize(account), if *count == 1 { "" } else { "s" }),
-                    Style::default().fg(Color::Magenta),
-                )),
+                Row::Header { account, count } => {
+                    let mut spans = vec![Span::styled(
+                        format!("  [{}] {count} model{}", sanitize(account), if *count == 1 { "" } else { "s" }),
+                        Style::default().fg(Color::Magenta),
+                    )];
+                    if let Some((text, colour)) = self.balances.get(account) {
+                        spans.push(Span::styled(format!("  {}", sanitize(text)), Style::default().fg(*colour)));
+                    }
+                    lines.push(Line::from(spans));
+                }
                 Row::Rule(rule) => {
                     let label = if rule.ends_with("/*") { format!("{} (all models)", sanitize(rule)) } else { sanitize(rule) };
                     lines.push(Line::from(vec![marker, check(rule), Span::styled(label, row_style)]));

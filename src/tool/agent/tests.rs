@@ -1642,6 +1642,30 @@ async fn m4_auth_circuit_applies_to_future_dispatch_and_fallback_runs_only_once(
 }
 
 #[cfg(unix)]
+#[test]
+fn exhausted_balance_blocks_the_worker_but_not_hard() {
+    let (home, l) = guarded_launcher("true");
+    let h = home.path();
+    assert_eq!(worker_block(&l.registry, &l.spec, "alpha", "gpt-5.4"), None);
+    let accounts = std::fs::read_to_string(h.join("accounts.toml")).unwrap();
+    std::fs::write(h.join("accounts.toml"), accounts + "[accounts.alpha.balance]\nprovider = 'litellm'\n").unwrap();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let cache = |at: u64, billing: bool| std::fs::write(h.join("balance.json"), format!(r#"{{"accounts":{{"alpha":{{"status":{{"account":"alpha",
+        "kind":{{"type":"spend","currency":"USD","spent":60.0,"budget":50.0}},"fetched_at":{at},"exhausted":true,
+        "remaining_ratio":0.0,"low":true,"error":null}},"attempted_at":{now},"billing_exhausted":{billing}}}}}}}"#)).unwrap();
+    cache(now, false);
+    assert_eq!(worker_block(&l.registry, &l.spec, "alpha", "gpt-5.4").as_deref(), Some("balance exhausted"));
+    assert_eq!(worker_block(&l.registry, &l.spec, "beta", "org/fallback"), None);
+    // Rerouting resolves it: not a hard block.
+    assert_eq!(hard_block(&l.registry, &l.spec, "alpha", "gpt-5.4"), None);
+    // Stale data alone never excludes; a Billing mark does.
+    cache(now - 7200, false);
+    assert_eq!(worker_block(&l.registry, &l.spec, "alpha", "gpt-5.4"), None);
+    cache(now - 7200, true);
+    assert_eq!(worker_block(&l.registry, &l.spec, "alpha", "gpt-5.4").as_deref(), Some("balance exhausted"));
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn disabled_and_unhealthy_workers_are_skipped_before_launch() {
     let (cwd, mut l) = guarded_launcher(&format!("echo \"${{12}}\" >> attempts; echo '{OK_ENV}'"));

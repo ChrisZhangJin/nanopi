@@ -2695,6 +2695,9 @@ fn worker_block(reg: &AgentRegistry, spec: &ChildLaunchSpec, account: &str, mode
         .or_else(|| reg.account_down(account).then(|| "account circuit open".into()))
         .or_else(|| spec.health_home.as_deref().and_then(|home| crate::provider::health::snapshot(home).block(account, model)))
         .or_else(|| (reg.remaining_tokens(&spec.budget, account, model) == Some(0)).then(|| "budget".into()))
+        .or_else(|| spec.health_home.as_deref()
+            .is_some_and(|home| crate::provider::balance::exhausted_for_routing(home, account))
+            .then(|| "balance exhausted".into()))
 }
 
 /// `worker_block` without the provider-health cooldown: a hold that only
