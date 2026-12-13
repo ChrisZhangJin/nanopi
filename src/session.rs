@@ -491,12 +491,9 @@ pub fn resolve_session(
 /// pointing back to the source, and its `cwd` is the caller's cwd
 /// (which may differ from the source cwd — e.g. forking someone else's
 /// session into your own project).
-pub fn fork_session(cwd: &Path, source: &Path) -> Result<(PathBuf, SessionHeader), SessionError> {
-    fork_session_with_id(cwd, source, None)
-}
-
-/// As `fork_session`, but with a caller-chosen id for the *destination*
-/// when `new_id` is `Some` — this is `--fork X --session-id Y`.
+///
+/// The *destination* id is fresh when `new_id` is `None`, or
+/// caller-chosen when `Some` — this is `--fork X --session-id Y`.
 pub fn fork_session_with_id(
     cwd: &Path,
     source: &Path,
@@ -1287,7 +1284,7 @@ mod tests {
         }
     }
 
-    /// fork_session copies body entries and sets parent_id on the new header.
+    /// fork_session_with_id copies body entries and sets parent_id on the new header.
     #[test]
     fn fork_session_copies_history() {
         let _h = crate::TempNanopiHome::new();
@@ -1318,7 +1315,7 @@ mod tests {
         .unwrap();
 
         // Fork it.
-        let (fork_path, fork_hdr) = fork_session(&cwd, &src_path).unwrap();
+        let (fork_path, fork_hdr) = fork_session_with_id(&cwd, &src_path, None).unwrap();
         assert_ne!(fork_hdr.id, src_hdr.id);
         assert_eq!(fork_hdr.parent_id, Some(src_hdr.id));
         // Body should be identical.

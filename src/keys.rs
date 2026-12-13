@@ -236,6 +236,7 @@ impl KeyBindings {
         prev_owner
     }
 
+    #[cfg(test)]
     pub fn unbind(&mut self, action: ActionId) {
         self.map.remove(&action);
     }

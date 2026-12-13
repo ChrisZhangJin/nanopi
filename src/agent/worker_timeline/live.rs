@@ -180,6 +180,7 @@ impl Default for LiveView {
 
 impl LiveView {
     /// Whether the strip may print the "provider unavailable" prefix.
+    #[cfg(test)]
     pub fn provider_unavailable(&self) -> bool {
         self.retry.is_some() && self.state.may_show_provider_unavailable()
     }

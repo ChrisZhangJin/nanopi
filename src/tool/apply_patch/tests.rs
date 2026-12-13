@@ -649,7 +649,7 @@ fn apply_patch_hook_name_is_unchanged() {
 #[tokio::test]
 async fn mid_commit_failure_rolls_back_earlier_files() {
     use super::{commit_staged, stage_one, Staged};
-    let (dir, ctx) = patch_ctx();
+    let (dir, _ctx) = patch_ctx();
     let one = dir.path().join("one.txt");
     let sub = dir.path().join("sub");
     std::fs::create_dir_all(&sub).unwrap();

@@ -150,9 +150,6 @@ pub struct AgentRegistry {
     /// `take_reports` joins and clears them as ONE batched string
     /// (D-06).
     reports: Mutex<Vec<String>>,
-    /// Wakes a consumer when a report is pushed. Only wakes — the text
-    /// itself is pulled via `take_reports` so batching holds.
-    notify_sink: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     /// Set once `reserve` (or `adopt_from_disk`) has scanned an existing
     /// run dir on disk to seed `counter` past any on-disk ids (CTL-06):
     /// a joining process must never mint an id that collides with one
@@ -266,7 +263,6 @@ impl AgentRegistry {
             worker_ledger: Mutex::new(WorkerLedger::default()),
             background: Mutex::new(HashMap::new()),
             reports: Mutex::new(Vec::new()),
-            notify_sink: Mutex::new(None),
             seeded: AtomicBool::new(false),
             background_default: AtomicBool::new(false),
             detach_foreground: AtomicBool::new(false),
@@ -344,6 +340,7 @@ impl AgentRegistry {
     }
 
     /// Archive directory of agent `id`, if tracked.
+    #[cfg(test)]
     pub fn dir_of(&self, id: &str) -> Option<PathBuf> {
         self.lock().iter().find(|e| e.id == id).map(|e| e.dir.clone())
     }
@@ -469,13 +466,6 @@ impl AgentRegistry {
         self.chains_lock().values().flat_map(|c| c.steps.iter().cloned()).collect()
     }
 
-    /// Chain ids whose supervisor has not finished (or been stopped).
-    pub fn live_chains(&self) -> Vec<String> {
-        self.chains_lock().iter().filter(|(_, c)| !c.token.is_cancelled()
-            && c.steps.iter().any(|s| s.state == "queued" || s.state == "started"))
-            .map(|(id, _)| id.clone()).collect()
-    }
-
     /// Remember the full `tools` list `id` was dispatched with (empty =
     /// default set); see the field's docs.
     pub fn record_agent_tools(&self, id: &str, tools: Vec<String>) {
@@ -516,7 +506,7 @@ impl AgentRegistry {
     }
 
     /// Queue a finished-background report (D-06). `capped` must already
-    /// be through `cap_report`. Wakes the installed sink exactly once.
+    /// be through `cap_report`.
     pub fn push_report(&self, id: &str, state: AgentState, capped: &str) {
         self.push_entry(Self::report_entry(id, state, capped));
     }
@@ -527,12 +517,9 @@ impl AgentRegistry {
     }
 
     /// Queue an already-formatted outbox entry (a detached `chain`'s
-    /// combined result has no single agent id). Wakes the sink once.
+    /// combined result has no single agent id).
     pub fn push_entry(&self, entry: String) {
         self.reports_lock().push(entry);
-        if let Some(sink) = self.notify_sink.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-            sink();
-        }
     }
 
     /// Drain every pending report as ONE blank-line-joined string
@@ -581,12 +568,6 @@ impl AgentRegistry {
 
     pub fn detach_foreground(&self) -> bool {
         self.detach_foreground.load(Ordering::Relaxed)
-    }
-
-    /// Install the sink that wakes a consumer when a report arrives.
-    /// Modelled on `plugin_send`'s installed-sink pattern.
-    pub fn install_report_sink(&self, sink: Box<dyn Fn() + Send + Sync>) {
-        *self.notify_sink.lock().unwrap_or_else(|e| e.into_inner()) = Some(sink);
     }
 
     /// Await every tracked background task, including ones registered
@@ -1653,19 +1634,6 @@ mod tests {
         assert!(batch.contains("[agent a1 finished: done] first report"));
         assert!(batch.contains("[agent a2 finished: failed] second report"));
         assert!(reg.take_reports().is_none(), "drained, so None next time");
-    }
-
-    #[test]
-    fn push_report_notifies_sink_once_per_push() {
-        let reg = AgentRegistry::new(&cfg(8, 4));
-        let count = Arc::new(AtomicU64::new(0));
-        let c2 = Arc::clone(&count);
-        reg.install_report_sink(Box::new(move || {
-            c2.fetch_add(1, Ordering::SeqCst);
-        }));
-        reg.push_report("a1", AgentState::Completed, "r1");
-        reg.push_report("a2", AgentState::Completed, "r2");
-        assert_eq!(count.load(Ordering::SeqCst), 2);
     }
 
     #[test]

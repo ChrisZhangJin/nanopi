@@ -1,5 +1,10 @@
 use super::*;
 
+/// [`spawn_and_collect_with`] without a pid hook.
+async fn spawn_and_collect(command: Command, timeout: Duration) -> ToolOutput {
+    spawn_and_collect_with(command, timeout, |_| {}).await
+}
+
 /// A valid dispatch contract (1 goal, 1 step) for fixtures.
 fn test_plan() -> crate::agent::brief::DispatchPlan {
     crate::agent::brief::plan_from_value(&with_contract(json!({"task": "t"})), "").unwrap()

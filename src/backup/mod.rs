@@ -162,6 +162,7 @@ impl Default for ExportOptions {
 
 impl ExportOptions {
     /// Defaults, but leaving every secret value out (`--without-secrets`).
+    #[cfg(test)]
     pub fn without_secrets() -> Self {
         Self { include_secrets: false, ..Self::default() }
     }
@@ -436,20 +437,10 @@ fn timestamped(prefix: &str) -> String {
     format!("{prefix}-{}", chrono::Local::now().format("%Y%m%d-%H%M%S"))
 }
 
-/// Build, compress, encrypt and write a new backup into `dir` under a
-/// fresh timestamped name (`nanopi-backup-YYYYMMDD-HHMMSS[-N].npbak`);
-/// never replaces an existing file. `progress` hears each phase as it
-/// starts. Returns a redacted summary ending with the absolute path.
-pub fn export_to_dir(
-    home: &Path,
-    dir: &Path,
-    opts: &ExportOptions,
-    password: &str,
-    progress: &mut dyn FnMut(Phase),
-) -> Result<ExportReport, String> {
-    export_with_iterations(home, dir, &default_stem(), opts, password, crypto::DEFAULT_ITERATIONS, progress)
-}
-
+/// Build, compress, encrypt and write a new backup into `dir` as
+/// `<stem>[-N].npbak`; never replaces an existing file. `progress` hears
+/// each phase as it starts. Returns a redacted summary ending with the
+/// absolute path.
 pub(crate) fn export_with_iterations(
     home: &Path,
     dir: &Path,
@@ -1019,12 +1010,8 @@ fn bundle_summary(b: &Bundle) -> Vec<String> {
 
 // ── import ───────────────────────────────────────────────────────────
 
-/// Read, authenticate, decrypt and structurally validate a backup file.
-pub fn read_bundle(path: &Path, password: &str) -> Result<Bundle, String> {
-    read_bundle_with(path, password, &mut |_| {})
-}
-
-/// [`read_bundle`], reporting each [`Phase`] as it starts.
+/// Read, authenticate, decrypt and structurally validate a backup file,
+/// reporting each [`Phase`] as it starts.
 pub fn read_bundle_with(path: &Path, password: &str, progress: &mut dyn FnMut(Phase)) -> Result<Bundle, String> {
     // v1 files are at most MAX_BUNDLE_BYTES plus framing; v2 files at most
     // the DEFLATE bound of that. Decompression is capped separately.

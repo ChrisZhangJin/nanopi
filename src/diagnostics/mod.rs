@@ -767,6 +767,7 @@ pub fn emit_detail(operation: Metric, label: Label, numbers: Numbers, detail: im
 }
 
 /// The span id set by the nearest enclosing `scope`, or 0.
+#[cfg(test)]
 pub fn current_parent() -> u64 {
     PARENT_SPAN.try_with(|parent| parent.get()).unwrap_or(0)
 }

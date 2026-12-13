@@ -275,6 +275,7 @@ pub fn capability(model_id: &str) -> ModelKind {
 }
 
 /// Whether `model_id` can drive an agent turn, judged by name only.
+#[cfg(test)]
 pub fn is_chat_model(model_id: &str) -> bool {
     capability(model_id) == ModelKind::Chat
 }

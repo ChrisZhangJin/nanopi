@@ -367,7 +367,8 @@ impl IpcServer {
     }
 
     /// The tools `agent_id` is currently granted, sorted; `None` when it
-    /// has no grant. For tests and diagnostics.
+    /// has no grant. For tests.
+    #[cfg(test)]
     pub fn granted_tools(&self, agent_id: &str) -> Option<Vec<String>> {
         let state = self.inner.state.lock().unwrap();
         let grant = state.grants.get(agent_id)?;
@@ -376,7 +377,8 @@ impl IpcServer {
         Some(tools)
     }
 
-    /// Ids with a live connection. For tests and diagnostics.
+    /// Ids with a live connection. For tests.
+    #[cfg(test)]
     pub fn connected_agents(&self) -> Vec<String> {
         let mut ids: Vec<String> = self.inner.state.lock().unwrap().connected.iter().cloned().collect();
         ids.sort();

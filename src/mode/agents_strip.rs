@@ -1132,11 +1132,12 @@ pub fn strip_height(view: &AgentsView, term_rows: u16, _expanded: bool) -> u16 {
 /// A running worker whose activity label does not fit on its detail row
 /// adds up to [`MAX_WRAP_ROWS`] continuation rows, measured at the width
 /// of the last draw.
+#[cfg(test)]
 pub fn detailed_strip_height(view: &AgentsView) -> u16 {
     detailed_strip_height_at(view, view.wrap_width.get())
 }
 
-/// [`detailed_strip_height`] measured at an explicit column width. The
+/// `detailed_strip_height` measured at an explicit column width. The
 /// agent panel draws the strip in the narrower left column of its split,
 /// so the dock height must be derived from that width rather than from
 /// the previous full-width draw.

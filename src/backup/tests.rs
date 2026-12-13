@@ -5,6 +5,10 @@
 use super::*;
 use std::fs;
 
+fn read_bundle(path: &Path, password: &str) -> Result<Bundle, String> {
+    read_bundle_with(path, password, &mut |_| {})
+}
+
 const PW: &str = "synthetic-password-1";
 const DEFAULT_KEY: &str = "SYNTHETIC-DEFAULT-PROFILE-KEY";
 const ACCOUNT_KEY: &str = "SYNTHETIC-ACCOUNT-KEY";

@@ -308,6 +308,7 @@ impl TimelineWriter {
 
     /// This writer's random process id. The supervisor passes it as
     /// `target_proc` when it references a child.
+    #[cfg(test)]
     pub fn proc_id(&self) -> Option<Id> {
         self.inner.as_ref().map(|i| i.proc)
     }

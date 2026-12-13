@@ -352,11 +352,6 @@ impl TextBuffer {
         self.cursor
     }
 
-    /// How many display rows the buffer wants to occupy — 1 per line.
-    pub fn row_count(&self) -> usize {
-        self.lines.len()
-    }
-
     fn snapshot(&mut self) {
         // Cap the stack so pathological typing doesn't eat memory.
         const MAX_UNDO: usize = 32;

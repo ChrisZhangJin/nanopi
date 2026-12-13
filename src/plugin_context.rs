@@ -182,6 +182,7 @@ fn neutralize(text: &str) -> String {
 /// Drop every contribution. For test isolation only — nothing in the
 /// running program clears all plugins at once, because a contribution
 /// outlives the plugin's trap by design.
+#[cfg(test)]
 pub fn clear_all() {
     lock().clear();
 }

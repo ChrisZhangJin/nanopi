@@ -175,6 +175,7 @@ impl ModelSettings {
         self.period.as_deref().unwrap_or("month")
     }
     /// Every field at its default: the table carries no information.
+    #[cfg(test)]
     pub fn is_default(&self) -> bool {
         self.is_enabled() && self.token_limit() == 0 && self.period() == "month"
     }

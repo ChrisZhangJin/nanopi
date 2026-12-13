@@ -206,6 +206,7 @@ pub struct Response {
 
 impl Response {
     /// Borrowing view for callers that only want to branch.
+    #[cfg(test)]
     pub fn as_result(&self) -> Result<&Value, &RpcError> {
         match &self.payload {
             ResponsePayload::Result(v) => Ok(v),

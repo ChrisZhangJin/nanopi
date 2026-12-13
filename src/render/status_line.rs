@@ -40,6 +40,7 @@ pub fn short_session_id(id: &str) -> String {
 }
 
 /// Main-session token totals and cache-hit proportion for reporting calls.
+#[cfg(test)]
 pub fn tokens_summary(u: &Usage) -> String {
     let mut counts = token_counts(u);
     if let Some(pct) = cache_hit_percent(u) {
@@ -77,6 +78,7 @@ pub(crate) fn token_counts(u: &Usage) -> String {
 /// the window isn't known. `chars` is the current
 /// `Context::estimate_chars` value; we approximate tokens = chars/4.
 /// Full precision so callers can format `.1f` — PI-style.
+#[cfg(test)]
 pub fn context_percent(model: &str, chars: usize) -> Option<f64> {
     Some(context_usage_percent(models::context_window(model)?, chars))
 }

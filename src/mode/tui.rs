@@ -13855,9 +13855,7 @@ fn draw_menu<T: Clone>(buf: &mut Buffer, area: Rect, m: &MenuState<T>, label: &s
         return;
     }
     let max_rows = (area.height as usize).saturating_sub(lines.len()).max(1);
-    let start = if vis.len() <= max_rows {
-        0
-    } else if sel < max_rows / 2 {
+    let start = if vis.len() <= max_rows || sel < max_rows / 2 {
         0
     } else if sel >= vis.len() - (max_rows - max_rows / 2) {
         vis.len().saturating_sub(max_rows)
@@ -13945,9 +13943,7 @@ fn draw_palette(buf: &mut Buffer, area: Rect, m: &MenuState<SlashCmd>) {
     }
     let max_rows = area.height as usize;
     // Center the window around the cursor if items overflow.
-    let start = if vis.len() <= max_rows {
-        0
-    } else if sel < max_rows / 2 {
+    let start = if vis.len() <= max_rows || sel < max_rows / 2 {
         0
     } else if sel >= vis.len() - (max_rows - max_rows / 2) {
         vis.len().saturating_sub(max_rows)

@@ -569,6 +569,7 @@ impl McpManager {
 
     /// Pids of every live server process, for tests that must prove
     /// none survive. HTTP servers have none and contribute nothing.
+    #[cfg(test)]
     pub fn pids(&self) -> Vec<u32> {
         self.servers
             .iter()

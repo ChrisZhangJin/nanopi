@@ -133,7 +133,7 @@ pub fn load_settings(cwd: &Path) -> Result<HooksConfig, SettingsError> {
     }
 
     // Legacy: settings.toml (global + local) hooks append.
-    let global_path = global_settings_path();
+    let global_path = crate::paths::global_settings_path();
     if let Some(p) = global_path {
         if p.exists() {
             let s = load_one(&p)?;
@@ -233,10 +233,6 @@ pub fn load_settings(cwd: &Path) -> Result<HooksConfig, SettingsError> {
     crate::agent::hook::validate_hooks(HookEvent::SessionCompact, &hooks.session_compact).map_err(with_sources)?;
 
     Ok(hooks)
-}
-
-pub fn global_settings_path() -> Option<PathBuf> {
-    crate::paths::global_settings_path()
 }
 
 fn load_one(path: &Path) -> Result<Settings, SettingsError> {

@@ -4409,12 +4409,8 @@ async fn drain_tail<R: tokio::io::AsyncRead + Unpin>(r: R, buf: &mut Vec<u8>, ca
 /// Spawn a child and collect its `-p --output json` envelope. Every
 /// fault (spawn error, non-zero exit, signal, timeout, garbage stdout)
 /// maps to an in-band `failed_output`; this never returns `Err`.
-pub async fn spawn_and_collect(command: Command, timeout: Duration) -> ToolOutput {
-    spawn_and_collect_with(command, timeout, |_| {}).await
-}
-
-/// [`spawn_and_collect`] with a hook invoked with the child pid right
-/// after spawn (used to record it in the registry).
+/// `on_pid` is invoked with the child pid right after spawn (used to
+/// record it in the registry).
 async fn spawn_and_collect_with(
     mut command: Command,
     timeout: Duration,

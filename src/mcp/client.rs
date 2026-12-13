@@ -338,6 +338,7 @@ impl McpClient {
 
     /// The server's `initialize` reply — identity, capabilities,
     /// `instructions`. `None` unless the handshake succeeded.
+    #[cfg(test)]
     pub fn initialize_result(&self) -> Option<&InitializeResult> {
         self.handshake.as_ref()
     }
@@ -507,7 +508,7 @@ impl McpClient {
     /// not change them; if the restarted server now offers different
     /// tools, a call to a vanished one comes back as its own JSON-RPC
     /// error and a new one stays invisible until the next nanopi session.
-    /// Likewise [`initialize_result`](Self::initialize_result) keeps the
+    /// Likewise the stored `handshake` (the `initialize` reply) keeps the
     /// first handshake's capabilities. Reconciling would mean tools
     /// appearing and disappearing under a running turn.
     async fn request<T: DeserializeOwned>(

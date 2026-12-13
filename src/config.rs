@@ -905,11 +905,6 @@ pub(crate) fn disabled_model(rules: &[crate::account::ModelRef], account: &str, 
 }
 
 impl Config {
-    /// Built-in defaults when no config files exist.
-    pub fn builtin_defaults() -> Self {
-        Self::default()
-    }
-
     /// The configured named endpoint, unless the migration marker keeps the
     /// profile on the legacy connection settings.
     pub fn named_model(&self) -> Option<&ModelRef> {
@@ -962,7 +957,7 @@ impl Config {
 /// The global layer is the active profile's file (see `crate::profile`),
 /// which is `~/.nanopi/config.toml` unless a profile is selected.
 pub fn load_config(cwd: &Path) -> Result<Config, ConfigError> {
-    load_config_from(global_config_path().as_deref(), cwd)
+    load_config_from(crate::paths::global_config_path().as_deref(), cwd)
 }
 
 /// True when `path` is `<nanopi home>/config.toml` (the default
@@ -987,7 +982,7 @@ pub(crate) fn load_profile_config(path: &Path) -> Result<Config, ConfigError> {
 }
 
 fn load_config_layers(global_path: Option<&Path>, local_path: Option<PathBuf>) -> Result<Config, ConfigError> {
-    let mut merged = Config::builtin_defaults();
+    let mut merged = Config::default();
 
     if let Some(path) = global_path {
         if path.exists() {
@@ -1093,7 +1088,7 @@ fn validate_tool_exec_overrides(cfg: &Config) -> Result<(), ConfigError> {
     if unknown.is_empty() {
         return Ok(());
     }
-    let path = global_config_path().unwrap_or_else(|| PathBuf::from("config.toml"));
+    let path = crate::paths::global_config_path().unwrap_or_else(|| PathBuf::from("config.toml"));
     Err(ConfigError::Toml {
         path,
         source: toml::de::Error::custom(format!(
@@ -1129,7 +1124,7 @@ fn validate_agent(cfg: &Config) -> Result<(), ConfigError> {
     if zero.is_empty() {
         return Ok(());
     }
-    let path = global_config_path().unwrap_or_else(|| PathBuf::from("config.toml"));
+    let path = crate::paths::global_config_path().unwrap_or_else(|| PathBuf::from("config.toml"));
     Err(ConfigError::Toml {
         path,
         source: toml::de::Error::custom(format!(
@@ -1137,12 +1132,6 @@ fn validate_agent(cfg: &Config) -> Result<(), ConfigError> {
             zero.join(", ")
         )),
     })
-}
-
-/// Path to the global config file. Honors NANOPI_HOME for test
-/// isolation; otherwise falls back to `$HOME/.nanopi/config.toml`.
-pub fn global_config_path() -> Option<PathBuf> {
-    crate::paths::global_config_path()
 }
 
 fn load_one(path: &Path) -> Result<Config, ConfigError> {
@@ -1487,7 +1476,7 @@ mod tests {
 
     #[test]
     fn builtin_defaults() {
-        let c = Config::builtin_defaults();
+        let c = Config::default();
         assert_eq!(c.model, None);
         assert_eq!(c.base_url, None);
     }
@@ -1737,7 +1726,7 @@ command = "/bin/true"
                 }],
                 ..HooksSection::default()
             },
-            ..Config::builtin_defaults()
+            ..Config::default()
         };
         let b = Config {
             hooks: HooksSection {
@@ -1749,7 +1738,7 @@ command = "/bin/true"
                 }],
                 ..HooksSection::default()
             },
-            ..Config::builtin_defaults()
+            ..Config::default()
         };
         let m = merge(a, b);
         assert_eq!(m.hooks.tool_execution_start.len(), 2);
@@ -1761,11 +1750,11 @@ command = "/bin/true"
     fn merge_lets_b_override_a() {
         let a = Config {
             model: Some("a-model".into()),
-            ..Config::builtin_defaults()
+            ..Config::default()
         };
         let b = Config {
             model: Some("b-model".into()),
-            ..Config::builtin_defaults()
+            ..Config::default()
         };
         let m = merge(a, b);
         assert_eq!(m.model.as_deref(), Some("b-model"));
@@ -1774,24 +1763,24 @@ command = "/bin/true"
     #[test]
     fn merge_project_max_replay_entries_wins_else_global() {
         // Project (b) set, global (a) unset -> project wins.
-        let a = Config::builtin_defaults();
+        let a = Config::default();
         let b = Config {
             max_replay_entries: Some(10),
-            ..Config::builtin_defaults()
+            ..Config::default()
         };
         assert_eq!(merge(a, b).max_replay_entries, Some(10));
 
         // Global (a) set, project (b) unset -> global preserved.
         let a = Config {
             max_replay_entries: Some(80),
-            ..Config::builtin_defaults()
+            ..Config::default()
         };
-        let b = Config::builtin_defaults();
+        let b = Config::default();
         assert_eq!(merge(a, b).max_replay_entries, Some(80));
 
         // Both unset -> None (caller applies the 40 default).
         assert_eq!(
-            merge(Config::builtin_defaults(), Config::builtin_defaults()).max_replay_entries,
+            merge(Config::default(), Config::default()).max_replay_entries,
             None
         );
     }
@@ -2164,7 +2153,7 @@ pool = ["work/org/model", "personal/*", "unlisted/x"]
                 max_total_mb: 500,
             }
         );
-        assert_eq!(Config::builtin_defaults().session_config(), SessionConfig::default());
+        assert_eq!(Config::default().session_config(), SessionConfig::default());
     }
 
     #[test]

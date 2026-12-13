@@ -311,10 +311,6 @@ is done. Report a verdict of \"not_met\" naming the criterion that is still unpr
 
 /// The one evaluation request. With an agreement, the criteria ride
 /// along in their own block; the goal text stays as the user wrote it.
-pub fn evaluator_request(condition: &str, transcript: &str) -> String {
-    evaluator_request_with(condition, None, transcript)
-}
-
 pub fn evaluator_request_with(condition: &str, agreement: Option<&Agreement>, transcript: &str) -> String {
     let criteria = agreement_block(agreement, "\n\n<acceptance_criteria>\n");
     let criteria = if criteria.is_empty() { String::new() } else { format!("{criteria}</acceptance_criteria>") };
@@ -322,10 +318,6 @@ pub fn evaluator_request_with(condition: &str, agreement: Option<&Agreement>, tr
 }
 
 /// The message that starts the first goal turn.
-pub fn kickoff_prompt(condition: &str) -> String {
-    kickoff_prompt_with(condition, None)
-}
-
 pub fn kickoff_prompt_with(condition: &str, agreement: Option<&Agreement>) -> String {
     let agreed = agreement_block(
         agreement,
@@ -342,10 +334,6 @@ pub fn kickoff_prompt_with(condition: &str, agreement: Option<&Agreement>) -> St
 }
 
 /// The message that starts each later goal turn.
-pub fn continue_prompt(condition: &str, reason: &str) -> String {
-    continue_prompt_with(condition, reason, None)
-}
-
 pub fn continue_prompt_with(condition: &str, reason: &str, agreement: Option<&Agreement>) -> String {
     let agreed = agreement_block(agreement, "\n");
     format!("[goal not yet met] {reason}\n\nContinue working toward the goal: {condition}{agreed}")
@@ -689,6 +677,7 @@ impl Scout {
         Scout { facts, check: conversation.check, area: conversation.area }
     }
 
+    #[cfg(test)]
     pub fn facts_only(facts: Vec<String>) -> Scout {
         Scout { facts, ..Default::default() }
     }
@@ -1358,10 +1347,10 @@ mod tests {
 
     #[test]
     fn prompts_carry_the_condition() {
-        assert!(kickoff_prompt("C1").contains("Goal: C1"));
-        let p = continue_prompt("C2", "R");
+        assert!(kickoff_prompt_with("C1", None).contains("Goal: C1"));
+        let p = continue_prompt_with("C2", "R", None);
         assert!(p.contains("C2") && p.contains("R"));
-        assert!(evaluator_request("C3", "T").contains("<goal>\nC3\n</goal>"));
+        assert!(evaluator_request_with("C3", None, "T").contains("<goal>\nC3\n</goal>"));
     }
 
     #[test]
@@ -1417,8 +1406,8 @@ mod tests {
         assert!(eval.contains("<acceptance_criteria>") && eval.contains("</acceptance_criteria>"));
         assert!(eval.contains("T"));
         // No agreement: the old prompt shape, with no empty sections.
-        assert!(!kickoff_prompt("c").contains("Goal agreement"));
-        assert!(!evaluator_request("c", "T").contains("acceptance_criteria"));
+        assert!(!kickoff_prompt_with("c", None).contains("Goal agreement"));
+        assert!(!evaluator_request_with("c", None, "T").contains("acceptance_criteria"));
     }
 
     #[test]

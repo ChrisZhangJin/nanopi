@@ -448,6 +448,7 @@ impl SessionSummary {
 
 /// One line per session, newest first, then a total. `files` must
 /// already be sorted newest first (as [`list`] returns them).
+#[cfg(test)]
 pub fn format_list(files: &[SessionFile], now: SystemTime, home: Option<&Path>, cfg: SessionConfig) -> Vec<String> {
     let mut out = format_list_rows(files, now, home);
     if out.is_empty() {

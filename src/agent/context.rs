@@ -108,6 +108,7 @@ impl Context {
     /// Append a text-only tool result message. Prefer
     /// `push_tool_result_with_images` when the tool returned
     /// multimodal content.
+    #[cfg(test)]
     pub fn push_tool_result(
         &mut self,
         tool_call_id: impl Into<String>,
