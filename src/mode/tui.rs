@@ -1353,6 +1353,9 @@ struct App {
     /// slash palette. Payload is the target model id.
     model_picker: Option<MenuState<ModelChoice>>,
     model_probe: Option<ModelProbe>,
+    /// `/account` panel saved a change while the agent slot was busy:
+    /// refresh worker routing on the next tick that can take the slot.
+    account_routing_stale: bool,
     /// When Some, the fork picker (Esc double-tap) is open. Payload is
     /// `(source_session_path, entry_index_in_that_session)` — used to
     /// call `session::fork_session_at` on Enter. The source path may
@@ -1751,6 +1754,7 @@ impl App {
             palette_arg_cache: None,
             model_picker: None,
             model_probe: None,
+            account_routing_stale: false,
             status: Status::Idle,
             session_id,
             model,
@@ -5254,6 +5258,14 @@ async fn run_app(
                 // ONLY here, on the tick — never from agent events or key
                 // handling, so the strip can never race ahead of or
                 // stall independent of the registry's own pace.
+                if app.account_routing_stale {
+                    if let Ok(mut g) = agent_slot.try_lock() {
+                        if g.is_some() {
+                            app.account_routing_stale = false;
+                            refresh_account_routing(app, g.as_mut());
+                        }
+                    }
+                }
                 let was_empty = app.agents_view.is_empty();
                 refresh_git_branch(app, std::time::Instant::now());
                 let registry_snapshot = crate::agent_registry::global().map(|reg| reg.snapshot()).unwrap_or_default();
@@ -10081,7 +10093,17 @@ async fn account_panel_event(term: &mut Term, app: &mut App, agent: &Arc<Mutex<O
         }
         PanelEvent::Changed => {
             app.model_probe = None;
-            refresh_account_routing(app, agent.lock().await.as_mut());
+            // Never wait on the agent from a key press: a running turn or
+            // compaction can hold the slot for minutes and the panel would
+            // stop answering keys. The file is already saved; routing is
+            // refreshed now if the slot is free, otherwise on a later tick.
+            match agent.try_lock() {
+                Ok(mut g) => {
+                    app.account_routing_stale = false;
+                    refresh_account_routing(app, g.as_mut());
+                }
+                Err(_) => app.account_routing_stale = true,
+            }
         }
         PanelEvent::EditAccount(id) => {
             app.account_panel = None;

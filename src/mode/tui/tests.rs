@@ -7544,6 +7544,28 @@ fn account_panel_overlay_owns_the_dock_and_every_key() {
 }
 
 #[test]
+fn account_panel_switches_tabs_after_a_toggle() {
+    use crate::mode::account_panel::{tests as ap, PanelEvent, Tab};
+    let (_dir, panel) = ap::fixture();
+    let mut app = mkapp();
+    app.term_rows = 12;
+    app.account_panel = Some(panel);
+    let k = |c| KeyEvent::new(c, KeyModifiers::NONE);
+    assert!(matches!(interpret_key(&mut app, k(KeyCode::Right)), KeyAction::Nothing));
+    assert!(matches!(interpret_key(&mut app, k(KeyCode::Char(' '))), KeyAction::AccountPanel(PanelEvent::Changed)));
+    assert!(matches!(interpret_key(&mut app, k(KeyCode::Enter)), KeyAction::Nothing), "Enter does not toggle back");
+    assert!(matches!(interpret_key(&mut app, k(KeyCode::Char('2'))), KeyAction::Nothing));
+    assert_eq!(app.account_panel.as_ref().unwrap().tab, Tab::Models);
+    // At the smallest dock the tab bar and the hint line both stay visible.
+    let h = wanted_dock_height(&app);
+    let area = Rect::new(0, 0, 110, h);
+    let mut buf = Buffer::empty(area);
+    draw_dock(&mut buf, area, &app);
+    let text: String = (0..h).map(|y| (0..110).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>() + "\n").collect();
+    assert!(text.contains("2 Models") && text.contains("Esc close"), "{text}");
+}
+
+#[test]
 fn account_menu_keeps_list_and_mentions_the_panel() {
     assert!(ACCOUNT_SUBS.iter().any(|(s, d)| *s == "list" && d.contains("settings panel")));
     for sub in ["list", "show", "add", "edit", "remove", "test", "import"] {

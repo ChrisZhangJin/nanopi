@@ -566,7 +566,9 @@ impl AccountPanel {
             KeyCode::Up | KeyCode::Down => {
                 let down = k.code == KeyCode::Down;
                 match (self.focus, self.tab) {
-                    (Focus::List, _) => {
+                    // Settings has no rows of its own, so ↑↓ still moves
+                    // between accounts after a toggle moved focus there.
+                    (Focus::List, _) | (Focus::Content, Tab::Settings) => {
                         let n = self.accounts.len();
                         let old = self.sel;
                         self.sel = if down { (self.sel + 1).min(n.saturating_sub(1)) } else { self.sel.saturating_sub(1) };
@@ -594,7 +596,6 @@ impl AccountPanel {
                         self.stats_scroll =
                             if down { (self.stats_scroll + 1).min(n.saturating_sub(1)) } else { self.stats_scroll.saturating_sub(1) };
                     }
-                    _ => {}
                 }
             }
             KeyCode::Enter | KeyCode::Char(' ') => {
@@ -602,7 +603,21 @@ impl AccountPanel {
                 match (self.focus, self.tab) {
                     (Focus::List, _) if !space => self.focus = Focus::Content,
                     (Focus::List, _) => {}
-                    (Focus::Content, Tab::Settings) => return self.toggle_account(),
+                    (Focus::Content, Tab::Settings) if space => return self.toggle_account(),
+                    // Enter is what people press to "save": it must not flip
+                    // the switch back. Confirm what is on disk and return to
+                    // the list instead.
+                    (Focus::Content, Tab::Settings) => {
+                        if let Some(a) = self.accounts.get(self.sel) {
+                            self.error = None;
+                            self.note = Some(format!(
+                                "{} is {} · already saved (Space toggles)",
+                                a.id,
+                                if a.enabled { "on" } else { "off" }
+                            ));
+                        }
+                        self.focus = Focus::List;
+                    }
                     (Focus::Content, Tab::Models) if space => return self.toggle_model(),
                     (Focus::Content, Tab::Models) => {
                         if let Some(m) = self.models.get(self.model_cursor) {
@@ -623,11 +638,14 @@ impl AccountPanel {
 
     fn hints(&self) -> &'static str {
         if self.edit.is_some() {
+            if self.error.is_some() {
+                return "fix the limit and press Enter to retry · Esc cancel the edit";
+            }
             return "type limit (0, 500k, 20M) · Tab period · Enter save · Esc cancel";
         }
         match (self.focus, self.tab) {
             (Focus::List, _) => "↑↓ account · →/Tab/Enter content · 1/2/3 tab · e edit · Esc close",
-            (Focus::Content, Tab::Settings) => "Enter/Space toggle account · ←/Tab list · 1/2/3 tab · e edit · Esc close",
+            (Focus::Content, Tab::Settings) => "Space toggle (saved at once) · ↑↓ account · ←/Tab/Enter list · 1/2/3 tab · Esc close",
             (Focus::Content, Tab::Models) => "↑↓ model · Space toggle · Enter edit quota · ←/Tab list · 1/2/3 tab · Esc close",
             (Focus::Content, Tab::Stats) => "↑↓ scroll · ←/Tab list · 1/2/3 tab · Esc close",
         }
@@ -1036,7 +1054,7 @@ pub(crate) mod tests {
         assert!(!AccountStore::load_in(dir.path()).unwrap().accounts()["office"].is_enabled());
         let text = render(&p, 120, 22);
         assert!(text.contains("office off") && text.contains("[ ] Enabled"), "{text}");
-        assert_eq!(p.handle_key(key(KeyCode::Enter)), PanelEvent::Changed);
+        assert_eq!(p.handle_key(key(KeyCode::Char(' '))), PanelEvent::Changed);
         assert_eq!(file(&dir), TOML, "re-enabling removes the key");
     }
 
@@ -1128,5 +1146,89 @@ pub(crate) mod tests {
         assert_eq!(p.handle_key(key(KeyCode::Char('e'))), PanelEvent::EditAccount("office".into()));
         assert_eq!(p.handle_key(key(KeyCode::Esc)), PanelEvent::Close);
         assert_eq!(p.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)), PanelEvent::Close);
+    }
+    /// The user's report: after the first enable/disable nothing else
+    /// seemed to work and the change "did not save". Real cause: focus sat
+    /// on Settings, where ↑↓ did nothing, and every Enter (pressed to
+    /// "save") flipped the switch back. Here a toggle is followed by the
+    /// keys they would try next.
+    #[test]
+    fn keys_keep_working_after_a_toggle_and_enter_does_not_undo_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let toml = "[accounts]\n\n[accounts.alpha]\nbase_url = \"https://a.example/v1\"\nkey_env = \"A_KEY\"\n\n[accounts.alpha.balance]\nprovider = \"deepseek\"\n\n[accounts.beta]\nbase_url = \"https://b.example/v1\"\nkey_env = \"B_KEY\"\nenabled = false\n";
+        std::fs::write(dir.path().join("accounts.toml"), toml).unwrap();
+        let mut p = AccountPanel::open(dir.path()).unwrap();
+        let body = || std::fs::read_to_string(dir.path().join("accounts.toml")).unwrap();
+        assert_eq!(p.selected_id(), Some("alpha"));
+        assert_eq!(p.handle_key(key(KeyCode::Enter)), PanelEvent::None);
+        assert_eq!(p.focus, Focus::Content);
+        assert_eq!(p.handle_key(key(KeyCode::Char(' '))), PanelEvent::Changed);
+        assert!(body().contains("[accounts.alpha]\nbase_url = \"https://a.example/v1\"\nkey_env = \"A_KEY\"\nenabled = false"), "{}", body());
+        assert!(render(&p, 120, 22).contains("✓ alpha disabled"));
+        // Enter confirms, it does not toggle back.
+        let saved = body();
+        assert_eq!(p.handle_key(key(KeyCode::Enter)), PanelEvent::None);
+        assert_eq!(body(), saved);
+        assert_eq!(p.focus, Focus::List);
+        assert!(render(&p, 120, 22).contains("alpha is off · already saved"));
+        // Tabs, focus and selection all still respond.
+        p.handle_key(key(KeyCode::Right));
+        for (c, t) in [('2', Tab::Models), ('3', Tab::Stats), ('1', Tab::Settings)] {
+            assert_eq!(p.handle_key(key(KeyCode::Char(c))), PanelEvent::None);
+            assert_eq!(p.tab, t);
+        }
+        assert_eq!(p.handle_key(key(KeyCode::Down)), PanelEvent::None);
+        assert_eq!(p.selected_id(), Some("beta"), "↑↓ moves between accounts from Settings content");
+        assert_eq!(p.handle_key(key(KeyCode::Char(' '))), PanelEvent::Changed);
+        assert!(AccountStore::load_in(dir.path()).unwrap().accounts()["beta"].is_enabled());
+        p.handle_key(key(KeyCode::Tab));
+        assert_eq!(p.focus, Focus::List);
+        p.handle_key(key(KeyCode::Right));
+        assert_eq!(p.focus, Focus::Content);
+        p.handle_key(key(KeyCode::Left));
+        assert_eq!(p.focus, Focus::List);
+        p.handle_key(key(KeyCode::Up));
+        assert_eq!(p.selected_id(), Some("alpha"));
+        assert_eq!(p.handle_key(key(KeyCode::Esc)), PanelEvent::Close);
+    }
+
+    #[test]
+    fn quota_saves_after_a_toggle_and_a_failed_save_can_be_retried_or_cancelled() {
+        let (dir, mut p) = fixture();
+        p.handle_key(key(KeyCode::Right));
+        assert_eq!(p.handle_key(key(KeyCode::Char(' '))), PanelEvent::Changed);
+        assert_eq!(p.handle_key(key(KeyCode::Char(' '))), PanelEvent::Changed);
+        typ(&mut p, "2");
+        p.handle_key(key(KeyCode::Enter));
+        assert!(p.edit.is_some());
+        typ(&mut p, "20M");
+        assert_eq!(p.handle_key(key(KeyCode::Enter)), PanelEvent::Changed);
+        assert!(p.edit.is_none() && file(&dir).contains("token_limit = 20000000"), "{}", file(&dir));
+        assert!(render(&p, 120, 22).contains("✓ "));
+        // A write that fails keeps the edit, says why, and says how out.
+        p.handle_key(key(KeyCode::Enter));
+        let good = file(&dir);
+        std::fs::write(dir.path().join("accounts.toml"), "not = [valid").unwrap();
+        for _ in 0..4 {
+            p.handle_key(key(KeyCode::Backspace));
+        }
+        typ(&mut p, "5M");
+        assert_eq!(p.handle_key(key(KeyCode::Enter)), PanelEvent::None);
+        let text = render(&p, 120, 22);
+        assert!(p.edit.is_some() && text.contains("save failed") && text.contains("Esc cancel the edit"), "{text}");
+        // Retry after the file is fixed succeeds.
+        std::fs::write(dir.path().join("accounts.toml"), &good).unwrap();
+        assert_eq!(p.handle_key(key(KeyCode::Enter)), PanelEvent::Changed);
+        assert!(p.edit.is_none() && file(&dir).contains("token_limit = 5000000"));
+        // Fail again, then Esc leaves the edit and keys work normally.
+        p.handle_key(key(KeyCode::Enter));
+        std::fs::write(dir.path().join("accounts.toml"), "not = [valid").unwrap();
+        assert_eq!(p.handle_key(key(KeyCode::Enter)), PanelEvent::None);
+        assert!(p.error.is_some());
+        assert_eq!(p.handle_key(key(KeyCode::Esc)), PanelEvent::None);
+        assert!(p.edit.is_none() && p.error.is_none());
+        typ(&mut p, "1");
+        assert_eq!(p.tab, Tab::Settings);
+        assert_eq!(p.handle_key(key(KeyCode::Esc)), PanelEvent::Close);
     }
 }
