@@ -119,6 +119,7 @@ pub(crate) fn ensure_dir(dir: &Path) -> Result<(), String> {
 
 /// Create a NEW owner-only directory; fails if anything exists there.
 pub(crate) fn create_dir(dir: &Path) -> Result<(), String> {
+    #[cfg_attr(not(unix), allow(unused_mut))] // mut only for unix `mode`
     let mut b = fs::DirBuilder::new();
     #[cfg(unix)]
     {

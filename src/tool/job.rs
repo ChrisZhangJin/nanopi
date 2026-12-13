@@ -94,6 +94,7 @@ const MAX_READ_BYTES: u64 = 30_000;
 const PREVIEW_BYTES: usize = 30_000;
 /// SIGTERM → grace → SIGKILL on cancel and on a job timeout (§6.5).
 const CANCEL_GRACE: Duration = Duration::from_secs(3);
+#[cfg(unix)]
 const CANCEL_POLL: Duration = Duration::from_millis(25);
 /// How long to wait for a SIGKILLed leader to be reaped.
 const REAP_GRACE: Duration = Duration::from_secs(2);
@@ -980,6 +981,7 @@ async fn monitor(
             // Grace: poll for the leader's exit WITHOUT reaping it, then
             // SIGKILL whatever is left in the group. Keeping the leader
             // unreaped is what makes the pgid safe to signal here.
+            #[cfg(unix)]
             let grace_started = Instant::now();
             #[cfg(unix)]
             while grace_started.elapsed() < CANCEL_GRACE {

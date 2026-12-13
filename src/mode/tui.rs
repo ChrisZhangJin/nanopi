@@ -32,7 +32,7 @@
 //!
 //! MVP: single-line input; multi-line + Emacs keys come in v0.7 S2.
 
-use std::io::{self, Stdout, Write as _};
+use std::io::{self, Write as _};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -1230,14 +1230,31 @@ type Term = Terminal<DockBackend>;
 /// be read". When the dock is rebuilt the cursor position is known
 /// exactly (it was just put there), so it is handed over instead.
 struct DockBackend {
-    inner: CrosstermBackend<Stdout>,
+    inner: CrosstermBackend<DockOut>,
     cursor: Option<ratatui::layout::Position>,
     inline_size: Option<Size>,
 }
 
+/// Where the dock's bytes go: the real stdout — except in unit tests,
+/// which must never touch (or query) the real terminal: on CI stdout is
+/// a non-blocking pipe and there is no tty, so a write or a size query
+/// fails there (EAGAIN) while passing on a developer's terminal.
+#[cfg(not(test))]
+type DockOut = io::Stdout;
+#[cfg(test)]
+type DockOut = io::Sink;
+
+/// The fixed screen a headless test dock reports.
+#[cfg(test)]
+const TEST_SCREEN: Size = Size { width: 80, height: 24 };
+
 impl DockBackend {
     fn new() -> Self {
-        Self { inner: CrosstermBackend::new(io::stdout()), cursor: None, inline_size: None }
+        #[cfg(not(test))]
+        let out = io::stdout();
+        #[cfg(test)]
+        let out = io::sink();
+        Self { inner: CrosstermBackend::new(out), cursor: None, inline_size: None }
     }
 
     fn at(cursor: ratatui::layout::Position) -> Self {
@@ -1289,9 +1306,15 @@ impl ratatui::backend::Backend for DockBackend {
         self.inner.clear_region(clear_type)
     }
     fn size(&self) -> io::Result<ratatui::layout::Size> {
+        #[cfg(test)]
+        return Ok(TEST_SCREEN);
+        #[cfg(not(test))]
         self.inner.size()
     }
     fn window_size(&mut self) -> io::Result<ratatui::backend::WindowSize> {
+        #[cfg(test)]
+        return Ok(ratatui::backend::WindowSize { columns_rows: TEST_SCREEN, pixels: Size::default() });
+        #[cfg(not(test))]
         self.inner.window_size()
     }
     fn flush(&mut self) -> io::Result<()> {

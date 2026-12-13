@@ -975,6 +975,7 @@ impl Monitor {
 }
 
 fn resource_usage() -> Numbers {
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))] // filled only on linux
     let mut numbers = Numbers::default();
     #[cfg(target_os = "linux")]
     if let Ok(status) = fs::read_to_string("/proc/self/status") {

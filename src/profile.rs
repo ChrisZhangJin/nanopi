@@ -193,6 +193,7 @@ pub fn copy_as_new_in(home: &Path, source: &str, name: &str) -> Result<PathBuf, 
         Err(e) => return Err(format!("cannot check destination: {e}")),
     }
     let dir = dir_in(home, name);
+    #[cfg_attr(not(unix), allow(unused_mut))] // mut only for unix `mode`
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
@@ -373,6 +374,7 @@ pub fn rename_in(home: &Path, old: &str, new: &str) -> Result<PathBuf, String> {
         fs::rename(&old_dir, &new_dir)
             .map_err(|e| format!("cannot rename {}: {e}", old_dir.display()))?;
     } else {
+        #[cfg_attr(not(unix), allow(unused_mut))] // mut only for unix `mode`
         let mut b = fs::DirBuilder::new();
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
