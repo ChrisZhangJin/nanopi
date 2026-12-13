@@ -149,6 +149,12 @@ fn local_launch(port: u16) -> ChildLaunchSpec {
             provider: None, inline_think_tags: None, legacy_inline_key: false,
         }),
         limits: nanopi::tool::agent::ChildLimits { trust: Some(false), timeout: std::time::Duration::from_secs(60), ..Default::default() },
+        // Pin the child's profile. Left unset, `configure_child_env` passes
+        // `profile::current()` — read from the *test process's* NANOPI_HOME
+        // (the developer's real ~/.nanopi when run without isolation) — to a
+        // child whose isolated home has only `default`, and the child exits 2
+        // with "NANOPI_PROFILE: no profile `wiz`" before any request.
+        profile: Some("default".into()),
         ..Default::default()
     }
 }
