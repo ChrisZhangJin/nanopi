@@ -981,15 +981,21 @@ fn record_outcome_in_background(dir: PathBuf) {
     if cfg!(test) && crate::paths::base_override().is_none() {
         return;
     }
+    // The store path is resolved here, before the thread starts: a lookup
+    // inside the thread read whatever `$NANOPI_HOME` was by then (in tests,
+    // the next test's scratch home) and wrote into that test's store.
+    let Some(path) = crate::stats::db_path() else {
+        crate::note!("nanopi: debug: outcome: cannot resolve stats.db");
+        return;
+    };
     let spawned = std::thread::Builder::new().name("outcome-record".into()).spawn(move || {
         let Some(row) = crate::stats::outcome_archive::outcome_from_archive(&dir) else {
             crate::note!("nanopi: debug: outcome: no terminal report in {}", dir.display());
             return;
         };
-        let Some(path) = crate::stats::db_path() else {
-            crate::note!("nanopi: debug: outcome: cannot resolve stats.db");
-            return;
-        };
+        if cfg!(test) && !path.parent().is_some_and(|d| d.exists()) {
+            return; // the scratch home it belonged to is already gone
+        }
         match crate::stats::tool_durations::Store::open_with_timeout(&path, Duration::from_secs(5)) {
             Ok(mut store) => {
                 if let Err(e) = store.record_outcome(&row) {

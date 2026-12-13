@@ -872,7 +872,11 @@ async fn swap_agent_with_reason_fires_shutdown_before_start_in_order() {
         matcher: "*".into(),
         kind: "command".into(),
         command: hook_script.display().to_string(),
-        timeout: 3000,
+        // An upper bound, not a pace: `run_hook` returns as soon as the
+        // script exits (milliseconds when idle). 3 s was too tight under
+        // load (load average 11-20): both hooks were killed with "hook
+        // timed out after 3s" and the transcript stayed empty.
+        timeout: 60_000,
     };
     let hooks = HooksConfig {
         session_start: vec![hook_cfg.clone()],

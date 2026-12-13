@@ -440,8 +440,20 @@ fn in_background(what: &'static str, f: impl FnOnce(&mut Store) -> Result<(), St
     if cfg!(test) && crate::paths::base_override().is_none() {
         return;
     }
+    // Resolve the store path NOW, on the caller's thread, not inside the
+    // spawned one: `$NANOPI_HOME` can change before the thread runs (each
+    // test points it at its own scratch home), and a late lookup wrote this
+    // row into whatever store the *next* test had open, which then failed
+    // with `database is locked` or an unexpected store.
+    let Some(path) = super::db_path() else {
+        crate::note!("nanopi: debug: stats {what} store: cannot resolve NANOPI_HOME");
+        return;
+    };
     let spawned = std::thread::Builder::new().name(format!("stats-{what}")).spawn(move || {
-        match Store::open_default() {
+        if cfg!(test) && !path.parent().is_some_and(|d| d.exists()) {
+            return; // the scratch home it belonged to is already gone
+        }
+        match Store::open(&path) {
             Ok(mut store) => {
                 if let Err(e) = f(&mut store) {
                     crate::note!("nanopi: debug: stats {what}: {e}");
