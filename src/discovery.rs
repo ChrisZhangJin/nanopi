@@ -309,7 +309,7 @@ pub fn parse_models(_kind: ApiKind, body: &Value) -> Result<Vec<ListedModel>, &'
     parse_rows(body, "data", "id")
 }
 
-fn surface_url(base: &Url, suffix: &str) -> Result<Url, &'static str> {
+pub(crate) fn surface_url(base: &Url, suffix: &str) -> Result<Url, &'static str> {
     // Construct only a path on this origin. Never accept redirect targets
     // or a URL/cursor from a provider as the next request destination.
     if !suffix.starts_with('/') {

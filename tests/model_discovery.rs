@@ -253,7 +253,10 @@ fn cli_lists_refreshes_tests_and_removes_without_exposing_credentials() {
 
 #[test]
 fn account_only_wizard_probes_discovers_and_does_not_create_profile() {
-    let server = mock(vec![(200, "{}"), (200, r#"{"data":[{"id":"org/a"}]}"#)]);
+    let server = mock(vec![
+        (200, r#"{"data":[{"id":"org/a"}]}"#),
+        (200, r#"{"data":[{"id":"org/a"}]}"#),
+    ]);
     let home = tempfile::tempdir().unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_nanopi"))
         .current_dir(home.path())
@@ -266,7 +269,7 @@ fn account_only_wizard_probes_discovers_and_does_not_create_profile() {
         .unwrap();
     write!(
         child.stdin.take().unwrap(),
-        "{}\n{}/v1\n\norg/a\n",
+        "{}\n{}/v1\n\n",
         nanopi::wizard::PROVIDER_PRESETS.len(),
         server.origin
     )
@@ -277,13 +280,17 @@ fn account_only_wizard_probes_discovers_and_does_not_create_profile() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(String::from_utf8_lossy(&output.stdout).contains("1 models (api)"));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(!stdout.contains("model ["), "no model question: {stdout}");
+    assert!(stdout.contains(&format!("Probing GET {}/v1/models …", server.origin)), "{stdout}");
+    assert!(stdout.contains("probe OK · 1 chat models"), "{stdout}");
+    assert!(stdout.contains("1 models (api)"), "{stdout}");
     let store = AccountStore::load_in(home.path()).unwrap();
     let saved = &store.accounts()["local"];
     assert!(home.path().join(saved.key_file.as_ref().unwrap()).exists());
     assert!(!home.path().join("config.toml").exists());
     assert!(!home.path().join("profiles").exists());
     let requests = server.requests.lock().unwrap();
-    assert!(requests[0].starts_with("POST /v1/chat/completions HTTP/1.1"));
+    assert!(requests[0].starts_with("GET /v1/models HTTP/1.1"));
     assert!(requests[1].starts_with("GET /v1/models HTTP/1.1"));
 }

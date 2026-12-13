@@ -197,6 +197,232 @@ pub async fn probe_config(
     }
 }
 
+/// The outcome of [`probe_account`]: what was requested and, on failure,
+/// a redacted excerpt of the answer plus a suggestion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbeReport {
+    /// `scheme://host[:port]/path` — never userinfo, query or key.
+    pub url: String,
+    pub ok: bool,
+    pub status: Option<u16>,
+    /// Chat models found in the listing (success only).
+    pub chat_models: Option<usize>,
+    /// Redacted, truncated response text, or a short transport error.
+    pub detail: Option<String>,
+    pub hint: Option<String>,
+}
+
+impl ProbeReport {
+    fn failed(url: String, status: Option<u16>, detail: Option<String>, hint: Option<String>) -> Self {
+        Self { url, ok: false, status, chat_models: None, detail, hint }
+    }
+
+    pub fn ok_line(&self) -> String {
+        format!("probe OK · {} chat models", self.chat_models.unwrap_or(0))
+    }
+
+    /// `probe failed: …`, then `response: …` and `hint: …` when known.
+    pub fn failure_lines(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        match (self.status, &self.detail) {
+            (Some(s), d) => {
+                lines.push(format!("probe failed: HTTP {s}"));
+                if let Some(d) = d { lines.push(format!("response: {d}")); }
+            }
+            (None, Some(d)) => lines.push(format!("probe failed: {d}")),
+            (None, None) => lines.push("probe failed".into()),
+        }
+        if let Some(h) = &self.hint { lines.push(format!("hint: {h}")); }
+        lines
+    }
+}
+
+/// The account's model-list endpoint, by the same rule discovery uses
+/// (`{base}/models` for OpenAI, `/v1/models` for Anthropic, with a
+/// duplicate `/v1` folded). Only HTTP(S) without userinfo is accepted.
+pub fn probe_account_url(base_url: &str, api_kind: &str) -> Result<url::Url, String> {
+    let base = url::Url::parse(base_url.trim()).map_err(|_| "invalid base_url".to_string())?;
+    if !matches!(base.scheme(), "http" | "https") || !base.username().is_empty() || base.password().is_some() {
+        return Err("probe requires an HTTP(S) URL without user information".into());
+    }
+    let (vendor, kind) = account_vendor_kind(base_url, api_kind);
+    let suffix = vendor.list_models_path(kind).ok_or("this provider has no model-list endpoint")?;
+    let mut url = crate::discovery::surface_url(&base, suffix).map_err(str::to_string)?;
+    url.set_query(None);
+    Ok(url)
+}
+
+fn account_vendor_kind(base_url: &str, api_kind: &str) -> (Box<dyn crate::vendor::Vendor>, crate::provider::ApiKind) {
+    let account = crate::account::Account {
+        base_url: base_url.to_string(),
+        api_kind: Some(api_kind.to_string()),
+        vendor: is_local_ollama(base_url).then(|| "ollama".into()),
+        ..Default::default()
+    };
+    let vendor = crate::discovery::resolve_vendor(&account);
+    let kind = crate::provider::effective_kind(
+        crate::provider::ApiKind::from_config_opt(Some(api_kind)), Some(vendor.as_ref()), base_url);
+    (vendor, kind)
+}
+
+/// `scheme://host[:port]/path` of `url`, for display.
+fn display_url(url: &url::Url) -> String {
+    let mut u = url.clone();
+    let _ = u.set_username("");
+    let _ = u.set_password(None);
+    u.set_query(None);
+    u.set_fragment(None);
+    u.to_string()
+}
+
+const DETAIL_CHARS: usize = 400;
+
+/// A provider error body made safe to print: the JSON `error.message` /
+/// `message` when there is one, control characters dropped, the key,
+/// `sk-…` and other long tokens, URL userinfo and queries replaced by
+/// `***`, then cut to 400 characters.
+pub fn redact_detail(body: &str, key: &str) -> String {
+    use std::sync::LazyLock;
+    static USERINFO: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r#"([hH][tT][tT][pP][sS]?://)[^ /@"'<>]+@"#).unwrap());
+    static QUERY: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r#"([hH][tT][tT][pP][sS]?://[^ "'<>?#]*)[?#][^ "'<>]*"#).unwrap());
+    static SK: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"sk-[A-Za-z0-9_\-]+").unwrap());
+    static LONG: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"[A-Za-z0-9_\-+=]{21,}").unwrap());
+    let text = serde_json::from_str::<serde_json::Value>(body).ok().and_then(|v| {
+        let pick = |v: &serde_json::Value| v.as_str().map(str::to_string);
+        v.get("error").and_then(|e| e.get("message")).and_then(pick)
+            .or_else(|| v.get("message").and_then(pick))
+            .or_else(|| v.get("error").and_then(pick))
+            .or_else(|| v.get("detail").and_then(pick))
+    }).unwrap_or_else(|| body.to_string());
+    let mut text: String = text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    if key.trim().len() >= 4 { text = text.replace(key.trim(), "***"); }
+    let text = USERINFO.replace_all(&text, "${1}***@");
+    let text = QUERY.replace_all(&text, "${1}?***");
+    let text = SK.replace_all(&text, "***");
+    let text = LONG.replace_all(&text, "***");
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if text.chars().count() > DETAIL_CHARS {
+        format!("{}…", text.chars().take(DETAIL_CHARS).collect::<String>())
+    } else {
+        text
+    }
+}
+
+/// What to try for a failed HTTP status.
+pub fn status_hint(status: u16) -> Option<String> {
+    Some(match status {
+        400 => "the request was rejected; check base_url and api_kind".into(),
+        401 | 403 => "the API key is wrong or lacks permission to list models".into(),
+        404 => "path not found; check whether base_url needs (or should not have) a trailing /v1".into(),
+        405 => "the service does not allow listing models; choose `s` to save without the probe".into(),
+        429 => "rate limited; wait a moment and retry".into(),
+        500..=599 => "server error at the provider; retry later".into(),
+        _ => return None,
+    })
+}
+
+/// A transport error, described without its text (reqwest errors embed
+/// the URL): what failed and what to check.
+fn transport_failure(e: &reqwest::Error) -> (String, String) {
+    let mut chain = String::new();
+    let mut src: Option<&dyn std::error::Error> = std::error::Error::source(e);
+    while let Some(s) = src {
+        chain.push_str(&s.to_string().to_ascii_lowercase());
+        chain.push(' ');
+        src = s.source();
+    }
+    let check = "check the host, port and any proxy settings";
+    if e.is_timeout() {
+        ("timed out after 15s".into(), format!("no answer; {check}"))
+    } else if chain.contains("dns") || chain.contains("lookup") || chain.contains("resolve") || chain.contains("no record") {
+        ("DNS lookup failed".into(), format!("the host name does not resolve; {check}"))
+    } else if chain.contains("certificate") || chain.contains("tls") || chain.contains("handshake") || chain.contains("ssl") {
+        ("TLS handshake failed".into(), "check http vs https, and the certificate of any intercepting proxy".into())
+    } else if e.is_connect() {
+        ("connection failed".into(), check.to_string())
+    } else if e.is_redirect() {
+        ("unexpected redirect".into(), "redirects are not followed; use the final base_url".into())
+    } else {
+        ("request failed".into(), check.to_string())
+    }
+}
+
+/// Account wizard probe: ONE GET of the model-list endpoint with the
+/// account's auth, 15s bound, no redirects. Never fails silently and
+/// never prints the key: see [`ProbeReport`].
+pub async fn probe_account(base_url: &str, api_kind: &str, api_key: &str) -> ProbeReport {
+    match crate::net::client_builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+    {
+        Ok(client) => probe_account_with(&client, base_url, api_kind, api_key).await,
+        Err(_) => ProbeReport::failed(String::new(), None, Some("cannot build probe client".into()), None),
+    }
+}
+
+async fn probe_account_with(client: &reqwest::Client, base_url: &str, api_kind: &str, api_key: &str) -> ProbeReport {
+    const MAX_BODY: usize = 8 * 1024 * 1024;
+    let url = match probe_account_url(base_url, api_kind) {
+        Ok(u) => u,
+        Err(e) => return ProbeReport::failed(String::new(), None, Some(e),
+            Some("enter a full http(s):// base_url without user:password@".into())),
+    };
+    let shown = display_url(&url);
+    let (vendor, kind) = account_vendor_kind(base_url, api_kind);
+    let mut req = client.get(url);
+    if kind == crate::provider::ApiKind::Anthropic {
+        req = req.header("x-api-key", api_key).header("anthropic-version", "2023-06-01");
+    } else if !api_key.is_empty() {
+        req = req.bearer_auth(api_key);
+    }
+    let mut resp = match req.send().await {
+        Ok(r) => r,
+        Err(e) => {
+            let (what, hint) = transport_failure(&e);
+            return ProbeReport::failed(shown, None, Some(what), Some(hint));
+        }
+    };
+    let status = resp.status().as_u16();
+    let mut bytes = Vec::new();
+    let limit = if resp.status().is_success() { MAX_BODY } else { 64 * 1024 };
+    loop {
+        match resp.chunk().await {
+            Ok(Some(c)) if bytes.len() + c.len() <= limit => bytes.extend_from_slice(&c),
+            Ok(Some(c)) => { bytes.extend_from_slice(&c[..limit - bytes.len()]); break; }
+            Ok(None) => break,
+            Err(_) => return ProbeReport::failed(shown, Some(status), Some("the response was cut off".into()),
+                Some("retry; check any proxy in between".into())),
+        }
+    }
+    let body = String::from_utf8_lossy(&bytes);
+    if !(200..300).contains(&status) {
+        let detail = redact_detail(&body, api_key);
+        let hint = if (300..400).contains(&status) {
+            Some("the endpoint redirects; use the final base_url (redirects are not followed)".into())
+        } else { status_hint(status) };
+        return ProbeReport::failed(shown, Some(status), (!detail.is_empty()).then_some(detail), hint);
+    }
+    let listed = serde_json::from_str::<serde_json::Value>(&body).ok()
+        .and_then(|json| vendor.parse_models(kind, &json).ok());
+    match listed {
+        Some(models) => ProbeReport {
+            url: shown, ok: true, status: Some(status),
+            chat_models: Some(models.iter().filter(|m| m.is_chat()).count()),
+            detail: None, hint: None,
+        },
+        None => {
+            let detail = redact_detail(&body, api_key);
+            ProbeReport::failed(shown, Some(status), Some(format!("not a model list: {detail}")),
+                Some("the endpoint answered, but not with a model list; check base_url and api_kind, or choose `s` to save anyway".into()))
+        }
+    }
+}
+
 /// Write the api key to `path` with Unix mode 0o600. Creates parent
 /// directories if needed. Non-unix platforms fall back to a plain
 /// write (no chmod).
@@ -421,6 +647,9 @@ pub enum Next {
     Probe,
     /// The user aborted; nothing is written.
     Abort,
+    /// Account mode: the user chose to save without a successful probe
+    /// (e.g. the endpoint has no model list). Save as on a probe success.
+    SaveUnprobed,
 }
 
 /// Lines to show (in order), then what to do next.
@@ -454,6 +683,10 @@ pub struct Flow {
     /// The chosen account id; empty until answered. Kept across an
     /// "edit" restart so it becomes the default.
     account_id: String,
+    /// Account mode (with or without an id given up front): no model
+    /// question, the probe lists models, and a failed probe may be
+    /// saved anyway.
+    account: bool,
 }
 
 /// A valid account id derived from free text: invalid characters become
@@ -523,6 +756,7 @@ impl Flow {
             draft,
             account_ids: None,
             account_id: String::new(),
+            account: false,
         };
         let r = f.provider_menu();
         (f, r)
@@ -534,6 +768,15 @@ impl Flow {
     pub fn start_account(existing: Vec<String>) -> (Self, Reply) {
         let (mut f, r) = Self::start(WizardDraft::default());
         f.account_ids = Some(existing);
+        f.account = true;
+        (f, r)
+    }
+
+    /// Begin an account wizard whose id is already known: the same
+    /// questions minus the id (and, like every account flow, no model).
+    pub fn start_account_with_id() -> (Self, Reply) {
+        let (mut f, r) = Self::start(WizardDraft::default());
+        f.account = true;
         (f, r)
     }
 
@@ -558,7 +801,8 @@ impl Flow {
         prompt_default("account id", Some(&self.default_account_id()))
     }
 
-    /// Ask the account id next (account mode), else the model.
+    /// Ask the account id next (account mode), else the model. Accounts
+    /// never ask a model: the probe lists the models instead.
     fn after_endpoint(&mut self) -> Reply {
         let p = &PROVIDER_PRESETS[self.preset];
         let lines = if p.is_custom { Vec::new() } else { vec![format!("default endpoint: {}", p.base_url)] };
@@ -566,9 +810,21 @@ impl Flow {
             self.step = Step::AccountId;
             return Reply::ask(lines, self.account_id_prompt());
         }
-        let mut reply = self.ask_model();
+        let mut reply = if self.account { self.skip_model() } else { self.ask_model() };
         reply.lines = lines;
         reply
+    }
+
+    /// Account mode: take the preset's endpoint (what the model question
+    /// would have done) and go straight to the key.
+    fn skip_model(&mut self) -> Reply {
+        let p = &PROVIDER_PRESETS[self.preset];
+        if !p.is_custom {
+            self.base_url = p.base_url.to_string();
+            self.api_kind = p.api_kind.to_string();
+        }
+        self.model.clear();
+        self.after_model()
     }
 
     fn ask_model(&mut self) -> Reply {
@@ -686,7 +942,7 @@ impl Flow {
                     return Reply::ask(vec![e], self.account_id_prompt());
                 }
                 self.account_id = id;
-                self.ask_model()
+                if self.account { self.skip_model() } else { self.ask_model() }
             }
             Step::Model => {
                 let p = &PROVIDER_PRESETS[self.preset];
@@ -724,6 +980,10 @@ impl Flow {
                     self.draft = self.draft();
                     self.provider_menu()
                 }
+                "s" | "save" if self.account => Reply {
+                    lines: vec!["saving without a successful probe.".to_string()],
+                    next: Next::SaveUnprobed,
+                },
                 "a" | "abort" | "" => Reply {
                     lines: vec!["aborted; no config written.".to_string()],
                     next: Next::Abort,
@@ -762,6 +1022,14 @@ impl Flow {
             lines,
             "retry / edit / abort? [r/e/a]: ".to_string(),
         )
+    }
+
+    /// Account mode: the model-list probe failed. Shows status, the
+    /// redacted response and a hint, then offers retry / edit / save
+    /// anyway / abort.
+    pub fn account_probe_failed(&mut self, report: &ProbeReport) -> Reply {
+        self.step = Step::ProbeFailed;
+        Reply::ask(report.failure_lines(), "retry / edit / save anyway / abort? [r/e/s/a]: ".to_string())
     }
 }
 
@@ -847,12 +1115,13 @@ pub async fn run_wizard_at(target: &WizardTarget, force_overwrite_prompt: bool) 
                 }
             }
             Next::Abort => return Ok(()),
+            Next::SaveUnprobed => return Ok(()),
         };
     }
 }
 
-/// The account-only mode shares the probe and questions, but never saves a
-/// profile or a plaintext draft. The chosen model is only used for the probe.
+/// The account-only mode shares the questions, but never saves a profile
+/// or a plaintext draft, and does not use a model.
 pub fn finish_account(home: &Path, id: &str, a: &Answers) -> Result<(), String> {
     let account = crate::account::Account {
         base_url: a.base_url.clone(),
@@ -1099,7 +1368,7 @@ pub fn start_account_flow(home: &Path, id: Option<&str>) -> Result<(Flow, Reply)
     match id {
         Some(id) => {
             check_new_account(home, id)?;
-            Ok(Flow::start(WizardDraft::default()))
+            Ok(Flow::start_account_with_id())
         }
         None => Ok(Flow::start_account(existing_account_ids(home)?)),
     }
@@ -1114,20 +1383,25 @@ pub async fn run_account_wizard(home: &Path, id: Option<&str>) -> Result<(), Str
                 let answer = if flow.asking_secret() { read_secret(&prompt) } else { read_line(&prompt) }.map_err(|e| e.to_string())?;
                 flow.answer(&answer)
             }
-            Next::Probe => {
+            next @ (Next::Probe | Next::SaveUnprobed) => {
                 let a = flow.answers();
-                println!("Probing endpoint…");
-                match probe_config(&a.base_url, &a.api_kind, &a.model, &a.api_key).await {
-                    Ok(()) => {
-                        let id = id.or(flow.account_id()).ok_or("no account id")?.to_string();
-                        // Re-check: another process may have taken the id meanwhile.
-                        check_new_account(home, &id)?;
-                        finish_account(home, &id, &a)?;
-                        println!("Probe OK. {}", discover_new_account(home, &id).await);
-                        return Ok(());
+                if next == Next::Probe {
+                    if let Ok(url) = probe_account_url(&a.base_url, &a.api_kind) {
+                        println!("Probing GET {url} …");
                     }
-                    Err(e) => flow.probe_failed(&e),
+                    let report = probe_account(&a.base_url, &a.api_kind, &a.api_key).await;
+                    if !report.ok {
+                        reply = flow.account_probe_failed(&report);
+                        continue;
+                    }
+                    println!("{}", report.ok_line());
                 }
+                let id = id.or(flow.account_id()).ok_or("no account id")?.to_string();
+                // Re-check: another process may have taken the id meanwhile.
+                check_new_account(home, &id)?;
+                finish_account(home, &id, &a)?;
+                println!("{}", discover_new_account(home, &id).await);
+                return Ok(());
             }
             Next::Abort => return Ok(()),
         };
@@ -1247,10 +1521,10 @@ discovery_ttl_hours = 3
         assert_eq!(ask(&r), "account id [deepseek]: ");
         assert!(!f.asking_secret());
         let r = f.answer("");
-        assert_eq!(ask(&r), "model [deepseek-chat]: ");
+        assert_eq!(ask(&r), "api key: ", "accounts never ask a model");
         assert_eq!(f.account_id(), Some("deepseek"));
-        f.answer("");
         assert_eq!(f.answer("sk-1").next, Next::Probe);
+        assert_eq!(f.answers().model, "");
         assert_eq!(f.answers().base_url, "https://api.deepseek.com/v1");
         for (i, slug) in [(1, "openai"), (3, "anthropic"), (4, "gemini"), (5, "kimi"), (6, "glm"), (7, "minimax"), (8, "qwen")] {
             let (mut f, _) = Flow::start_account(vec![]);
@@ -1263,7 +1537,9 @@ discovery_ttl_hours = 3
         let (mut f, _) = Flow::start_account(vec![]);
         let r = f.answer("6");
         assert!(r.lines.iter().any(|line| line == "default endpoint: https://open.bigmodel.cn/api/paas/v4"), "{r:?}");
-        assert_eq!(ask(&f.answer("")), "model [glm-5.4]: ");
+        assert_eq!(ask(&f.answer("")), "api key: ", "accounts never ask a model");
+        let (mut f, _) = Flow::start(WizardDraft::default());
+        assert_eq!(ask(&f.answer("6")), "model [glm-5.4]: ");
         assert_eq!(f.answer("glm-5-4").next, Next::Ask("api key: ".into()));
         let r = f.probe_failed("HTTP 400");
         assert!(r.lines.iter().any(|line| line.contains("GLM model IDs use dots, e.g. glm-5.4")), "{r:?}");
@@ -1291,7 +1567,7 @@ discovery_ttl_hours = 3
         assert_eq!(ask(&r), "account id [openai]: ");
         assert_eq!(f.account_id(), None);
         let r = f.answer("office");
-        assert_eq!(ask(&r), "model [gpt-4o-mini]: ");
+        assert_eq!(ask(&r), "api key: ");
         assert_eq!(f.account_id(), Some("office"));
     }
 
@@ -1302,16 +1578,15 @@ discovery_ttl_hours = 3
         f.answer(&custom);
         f.answer("http://localhost:11434/v1");
         assert_eq!(ask(&f.answer("")), "account id [ollama-2]: ");
-        f.answer("");
-        assert_eq!(ask(&f.answer("")), "model: ");
-        assert_eq!(f.answer("qwen3").next, Next::Probe, "localhost needs no key");
+        assert_eq!(f.answer("").next, Next::Probe, "no model; localhost needs no key");
         f.probe_failed("down");
         assert_eq!(ask(&f.answer("e")), "Choice [1]: ");
         f.answer(&custom);
         assert_eq!(ask(&f.answer("")), "api_kind [openai/anthropic] [openai]: ");
         assert_eq!(ask(&f.answer("")), "account id [ollama-2]: ", "edit offers the previous id");
-        assert_eq!(ask(&f.answer("")), "model [qwen3]: ");
+        assert_eq!(f.answer("").next, Next::Probe);
         assert_eq!(f.account_id(), Some("ollama-2"));
+        assert_eq!(f.answers().base_url, "http://localhost:11434/v1");
 
         for (url, slug) in [
             ("http://127.0.0.1:8080/v1", "local"),
@@ -1348,9 +1623,157 @@ discovery_ttl_hours = 3
         assert!(start_account_flow(home.path(), Some("openai")).unwrap_err().contains("already exists"));
         assert!(start_account_flow(home.path(), Some("bad id")).is_err());
         let (mut f, _) = start_account_flow(home.path(), Some("fresh")).unwrap();
-        assert_eq!(ask(&f.answer("1")), "model [gpt-4o-mini]: ", "a given id skips the question");
+        assert_eq!(ask(&f.answer("1")), "api key: ", "a given id skips the id and model questions");
+        assert_eq!(f.answer("sk-1").next, Next::Probe);
+        assert_eq!(f.answers().base_url, "https://api.openai.com/v1");
         let (mut f, _) = start_account_flow(home.path(), None).unwrap();
         assert_eq!(ask(&f.answer("1")), "account id [openai-2]: ");
+    }
+
+    #[test]
+    fn account_flow_never_asks_a_model_and_can_save_after_a_failed_probe() {
+        let custom = PROVIDER_PRESETS.len().to_string();
+        let mut prompts = Vec::new();
+        let (mut f, r) = Flow::start_account(vec![]);
+        prompts.push(ask(&r).to_string());
+        for input in [custom.as_str(), "https://gw.example/v1", "anthropic", "gw"] {
+            let r = f.answer(input);
+            prompts.push(ask(&r).to_string());
+        }
+        assert!(prompts.iter().all(|p| !p.contains("model")), "{prompts:?}");
+        assert_eq!(prompts.last().unwrap(), "api key: ");
+        assert_eq!(f.answer("k-1").next, Next::Probe);
+        let a = f.answers();
+        assert_eq!((a.base_url.as_str(), a.api_kind.as_str(), a.model.as_str()), ("https://gw.example/v1", "anthropic", ""));
+        let report = ProbeReport::failed("https://gw.example/v1/models".into(), Some(405), Some("no".into()), status_hint(405));
+        let r = f.account_probe_failed(&report);
+        assert_eq!(r.lines, ["probe failed: HTTP 405", "response: no",
+            "hint: the service does not allow listing models; choose `s` to save without the probe"]);
+        assert_eq!(ask(&r), "retry / edit / save anyway / abort? [r/e/s/a]: ");
+        assert_eq!(f.answer("s").next, Next::SaveUnprobed);
+        // Profiles have no "save anyway".
+        let (mut f, _) = Flow::start(WizardDraft::default());
+        f.answer("1"); f.answer(""); f.answer("k");
+        f.probe_failed("x");
+        assert_eq!(f.answer("s").next, Next::Abort);
+    }
+
+    #[test]
+    fn probe_account_url_follows_discovery_rules() {
+        for (base, kind, want) in [
+            ("https://api.example.com/v1", "openai", "https://api.example.com/v1/models"),
+            ("https://api.example.com/v1/", "openai", "https://api.example.com/v1/models"),
+            ("https://api.example.com", "openai", "https://api.example.com/models"),
+            ("https://open.bigmodel.cn/api/paas/v4", "openai", "https://open.bigmodel.cn/api/paas/v4/models"),
+            ("https://api.example.com/v1", "anthropic", "https://api.example.com/v1/models"),
+            ("https://api.example.com", "anthropic", "https://api.example.com/v1/models"),
+            ("https://gw.example:8443/anthropic", "anthropic", "https://gw.example:8443/anthropic/v1/models"),
+            ("https://api.example.com/v1?key=SECRET#frag", "openai", "https://api.example.com/v1/models"),
+        ] {
+            let url = probe_account_url(base, kind).unwrap();
+            assert_eq!(display_url(&url), want, "{base} {kind}");
+            assert_eq!(url.query(), None);
+        }
+        assert!(probe_account_url("https://u:p@api.example.com/v1", "openai").is_err());
+        assert!(probe_account_url("ftp://api.example.com", "openai").is_err());
+        assert!(probe_account_url("nope", "openai").is_err());
+    }
+
+    #[test]
+    fn redact_detail_hides_keys_tokens_and_queries() {
+        let key = "my-secret-key-123";
+        let body = format!("bad key {key} or sk-abcDEF012 at https://u:pw@h.example/v1/x?token=T0P&x=1 \u{1b}[31mBearer ABCDEFGHIJKLMNOPQRSTUVWXYZ0123\n done");
+        let d = redact_detail(&body, key);
+        for leak in [key, "sk-abc", "T0P", "pw@", "ABCDEFGHIJ", "\u{1b}", "\n"] {
+            assert!(!d.contains(leak), "{leak} in {d}");
+        }
+        assert!(d.contains("bad key ***") && d.contains("https://***@h.example/v1/x?***") && d.contains("done"), "{d}");
+        assert_eq!(redact_detail(r#"{"error":{"message":"Invalid API key sk-zzz","type":"auth"}}"#, "k"), "Invalid API key ***");
+        assert_eq!(redact_detail(r#"{"message":"Not Found"}"#, ""), "Not Found");
+        let long = "word ".repeat(200);
+        let d = redact_detail(&long, "");
+        assert_eq!(d.chars().count(), DETAIL_CHARS + 1);
+        assert!(d.ends_with('…'));
+    }
+
+    #[test]
+    fn status_hints_name_the_likely_cause() {
+        for (s, needle) in [(401, "API key"), (403, "API key"), (404, "/v1"), (405, "`s`"), (429, "rate limited"), (500, "server error"), (503, "server error")] {
+            assert!(status_hint(s).unwrap().contains(needle), "{s}");
+        }
+        assert_eq!(status_hint(418), None);
+        let r = ProbeReport::failed(String::new(), None, Some("connection failed".into()), Some("check the host".into()));
+        assert_eq!(r.failure_lines(), ["probe failed: connection failed", "hint: check the host"]);
+    }
+
+    /// Answers every connection with `status` and `body`; returns the base
+    /// URL and the request heads seen.
+    async fn mock(status: u16, body: &'static str) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let log = log.clone();
+                tokio::spawn(async move {
+                    let mut req = Vec::new();
+                    let mut buf = [0u8; 2048];
+                    while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match s.read(&mut buf).await { Ok(0) | Err(_) => return, Ok(n) => req.extend_from_slice(&buf[..n]) }
+                    }
+                    log.lock().unwrap().push(String::from_utf8_lossy(&req).into_owned());
+                    let resp = format!("HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        (base, seen)
+    }
+
+    fn local_client() -> reqwest::Client {
+        reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_secs(5)).build().unwrap()
+    }
+
+    #[tokio::test]
+    async fn probe_account_counts_chat_models_and_explains_failures() {
+        let (base, seen) = mock(200, r#"{"data":[{"id":"gpt-4o"},{"id":"text-embedding-3-small"},{"id":"o3"}]}"#).await;
+        let r = probe_account_with(&local_client(), &format!("{base}/v1"), "openai", "sk-local-1").await;
+        assert!(r.ok, "{r:?}");
+        assert_eq!(r.url, format!("{base}/v1/models"));
+        assert_eq!(r.chat_models, Some(2));
+        assert_eq!(r.ok_line(), "probe OK · 2 chat models");
+        let head = seen.lock().unwrap()[0].to_ascii_lowercase();
+        assert!(head.starts_with("get /v1/models ") && head.contains("authorization: bearer sk-local-1"), "{head}");
+
+        let (base, seen) = mock(200, r#"{"data":[{"id":"claude-x"}],"has_more":false}"#).await;
+        let r = probe_account_with(&local_client(), &base, "anthropic", "ak-1").await;
+        assert_eq!(r.chat_models, Some(1), "{r:?}");
+        let head = seen.lock().unwrap()[0].to_ascii_lowercase();
+        assert!(head.starts_with("get /v1/models ") && head.contains("x-api-key: ak-1") && head.contains("anthropic-version: 2023-06-01"), "{head}");
+
+        let (base, _) = mock(401, r#"{"error":{"message":"Incorrect API key provided: sk-local-1. See https://x.example/k?a=b"}}"#).await;
+        let r = probe_account_with(&local_client(), &format!("{base}/v1"), "openai", "sk-local-1").await;
+        assert_eq!((r.ok, r.status), (false, Some(401)));
+        let lines = r.failure_lines();
+        assert_eq!(lines[0], "probe failed: HTTP 401");
+        assert!(lines[1].starts_with("response: Incorrect API key provided: ***") && !lines[1].contains("a=b"), "{lines:?}");
+        assert!(lines[2].contains("API key"), "{lines:?}");
+
+        let (base, _) = mock(404, "<html>nope</html>").await;
+        let r = probe_account_with(&local_client(), &format!("{base}/v1/v1"), "openai", "k").await;
+        assert_eq!(r.failure_lines()[2], format!("hint: {}", status_hint(404).unwrap()));
+
+        let (base, _) = mock(200, "not json").await;
+        let r = probe_account_with(&local_client(), &base, "openai", "k").await;
+        assert!(!r.ok && r.detail.unwrap().starts_with("not a model list"));
+
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let r = probe_account_with(&local_client(), &format!("http://127.0.0.1:{port}/v1"), "openai", "k").await;
+        assert_eq!((r.ok, r.status, r.detail.as_deref()), (false, None, Some("connection failed")));
+        assert!(r.hint.unwrap().contains("host, port"));
     }
 
     #[test]

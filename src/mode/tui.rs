@@ -10952,8 +10952,53 @@ async fn profile_wizard_drive(
                 app.status_note = None;
                 return Ok(());
             }
+            next @ (Next::Probe | Next::SaveUnprobed) if w.account_home.is_some() => {
+                let a = w.flow.answers();
+                if next == Next::Probe {
+                    let msg = match crate::wizard::probe_account_url(&a.base_url, &a.api_kind) {
+                        Ok(url) => format!("Probing GET {url} …"),
+                        Err(_) => "Probing endpoint…".to_string(),
+                    };
+                    say(term, msg.clone(), Color::Indexed(108))?;
+                    app.status_note = Some(msg);
+                    redraw(term, app)?;
+                    let report = crate::wizard::probe_account(&a.base_url, &a.api_kind, &a.api_key).await;
+                    let Some(w) = app.profile_wizard.as_mut() else {
+                        return Ok(());
+                    };
+                    if !report.ok {
+                        let failed = w.flow.account_probe_failed(&report);
+                        // The failure lines are shown in red, not as wizard chatter.
+                        for l in &failed.lines {
+                            say(term, l.clone(), if l.starts_with("hint:") { Color::Yellow } else { Color::Red })?;
+                        }
+                        reply = crate::wizard::Reply { lines: vec![], next: failed.next };
+                        continue;
+                    }
+                    say(term, report.ok_line(), Color::Indexed(108))?;
+                }
+                let mut w = app.profile_wizard.take().expect("checked above");
+                app.status_note = None;
+                if let Some(id) = w.flow.account_id() { w.name = id.to_string(); }
+                let home = w.account_home.take().expect("account mode");
+                // Re-check right before saving: the id may have been taken meanwhile.
+                let saved = crate::wizard::check_new_account(&home, &w.name)
+                    .and_then(|()| crate::wizard::finish_account(&home, &w.name, &a));
+                return match saved {
+                    Ok(()) => {
+                        say(term, crate::wizard::discover_new_account(&home, &w.name).await, Color::Green)?;
+                        say(term, account_pool_hint(&w.name), Color::Green)
+                    }
+                    Err(e) => say(term, format!("account: {e}"), Color::Red),
+                };
+            }
+            Next::SaveUnprobed => {
+                app.profile_wizard = None;
+                app.status_note = None;
+                return Ok(());
+            }
             Next::Probe => {
-                if w.account_home.is_none() { crate::wizard::save_target_draft(&w.target, &w.flow); }
+                crate::wizard::save_target_draft(&w.target, &w.flow);
                 let a = w.flow.answers();
                 say(term, "Probing endpoint…".into(), Color::Indexed(108))?;
                 app.status_note = Some("Probing endpoint…".into());
@@ -10966,22 +11011,9 @@ async fn profile_wizard_drive(
                 match probed {
                     Err(e) => reply = w.flow.probe_failed(&e),
                     Ok(()) => {
-                        let mut w = app.profile_wizard.take().expect("checked above");
+                        let w = app.profile_wizard.take().expect("checked above");
                         app.status_note = None;
                         say(term, "probe OK.".into(), Color::Indexed(108))?;
-                        if let Some(id) = w.flow.account_id() { w.name = id.to_string(); }
-                        if let Some(home) = w.account_home {
-                            // Re-check right before saving: the id may have been taken meanwhile.
-                            let saved = crate::wizard::check_new_account(&home, &w.name)
-                                .and_then(|()| crate::wizard::finish_account(&home, &w.name, &a));
-                            return match saved {
-                                Ok(()) => {
-                                    say(term, crate::wizard::discover_new_account(&home, &w.name).await, Color::Green)?;
-                                    say(term, account_pool_hint(&w.name), Color::Green)
-                                }
-                                Err(e) => say(term, format!("account: {e}"), Color::Red),
-                            };
-                        }
                         return match crate::wizard::finish(&w.target, &a) {
                             Ok(lines) => {
                                 for l in lines {
