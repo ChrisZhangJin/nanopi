@@ -3,6 +3,7 @@
 //! `main.rs` is a thin shim that dispatches to `mode::*`. All real logic lives here.
 
 pub mod account;
+pub mod account_gate;
 pub mod account_ui;
 pub mod backup;
 pub mod command;

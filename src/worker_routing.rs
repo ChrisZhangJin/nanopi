@@ -455,6 +455,12 @@ impl WorkerRouting {
         self.models.iter().find(|m| m.account == account && m.model == model)
     }
 
+    /// The global account/model switch or token quota holding `m` back
+    /// (`crate::account_gate`), from this roster's account snapshot.
+    pub fn gate(&self, m: &WorkerModel) -> Option<String> {
+        crate::account_gate::model_gate(&self.home, &self.store, &m.account, &m.model)
+    }
+
     pub(crate) fn latency(&self) -> BTreeMap<String, crate::provider::latency::Stats> {
         crate::provider::latency::snapshot(&self.home)
     }

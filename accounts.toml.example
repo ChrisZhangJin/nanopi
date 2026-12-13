@@ -31,6 +31,17 @@
 # low = 0.2                              # "low" below this remaining fraction; default 0.2
 # low_amount = 10.0                      # endpoint providers: "low" below this amount
 
+# Global switches and per-model token quotas (apply to every profile).
+# A disabled account disables all of its models; a disabled model, or one
+# whose recorded input+output tokens this period reached token_limit, is
+# never given worker tasks (quota: until the next period).
+# [accounts.glm]
+# enabled = false                        # optional, default true
+# [accounts.glm.models."glm-5.3-flash"]
+# enabled = false                        # optional, default true
+# token_limit = 20000000                 # optional, 0 or unset = unlimited
+# period = "month"                       # optional: day | week | month | total; default month
+
 # macOS only: read the key from a Keychain generic password with this
 # service name, e.g. created with
 #   security add-generic-password -s nanopi.work -a nanopi -w

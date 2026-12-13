@@ -138,6 +138,52 @@ pub struct Account {
     /// Balance / usage-quota source. See `provider::balance`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub balance: Option<BalanceConfig>,
+    /// Global switch (every profile): `false` disables the account and all
+    /// of its models. Unset = enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    /// `[accounts.<id>.models."<model>"]`: per-model global switch and
+    /// token quota. See `crate::account_gate`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub models: BTreeMap<String, ModelSettings>,
+}
+
+/// `[accounts.<id>.models."<model>"]`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelSettings {
+    /// Unset = enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    /// Input + output tokens per `period`; unset or 0 = unlimited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_limit: Option<u64>,
+    /// day | week | month | total (default month).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub period: Option<String>,
+}
+
+impl ModelSettings {
+    pub fn is_enabled(&self) -> bool {
+        self.enabled != Some(false)
+    }
+    /// 0 = unlimited.
+    pub fn token_limit(&self) -> u64 {
+        self.token_limit.unwrap_or(0)
+    }
+    pub fn period(&self) -> &str {
+        self.period.as_deref().unwrap_or("month")
+    }
+    /// Every field at its default: the table carries no information.
+    pub fn is_default(&self) -> bool {
+        self.is_enabled() && self.token_limit() == 0 && self.period() == "month"
+    }
+    fn validate(&self) -> Result<(), String> {
+        if !BALANCE_PERIODS.contains(&self.period()) {
+            return Err("invalid period: expected day, week, month or total".into());
+        }
+        Ok(())
+    }
 }
 
 /// Balance providers with an official endpoint, plus `usage` (local
@@ -223,6 +269,21 @@ pub fn infer_balance_provider(base_url: &str) -> Option<&'static str> {
 }
 
 impl Account {
+    /// Globally enabled (`enabled` unset or `true`).
+    pub fn is_enabled(&self) -> bool {
+        self.enabled != Some(false)
+    }
+
+    /// Settings of `model`, if it has a `models` entry.
+    pub fn model_settings(&self, model: &str) -> Option<&ModelSettings> {
+        self.models.get(model)
+    }
+
+    /// The account is enabled and `model` is not disabled.
+    pub fn model_enabled(&self, model: &str) -> bool {
+        self.is_enabled() && self.models.get(model).is_none_or(ModelSettings::is_enabled)
+    }
+
     /// The effective balance provider: explicit `balance.provider`, else
     /// inferred from the host. `None` = do not query this account.
     pub fn balance_provider(&self) -> Option<&str> {
@@ -230,6 +291,26 @@ impl Account {
             .as_ref()
             .and_then(|b| b.provider.as_deref())
             .or_else(|| infer_balance_provider(&self.base_url))
+    }
+}
+
+/// `None` leaves `key` alone, `Some(None)` removes it, `Some(Some(v))`
+/// sets it, keeping the old value's comments/whitespace.
+fn set_toml_key(table: &mut dyn toml_edit::TableLike, key: &str, value: Option<Option<toml_edit::Value>>) {
+    match value {
+        None => {}
+        Some(None) => {
+            table.remove(key);
+        }
+        Some(Some(mut v)) => match table.get_mut(key).and_then(toml_edit::Item::as_value_mut) {
+            Some(old) => {
+                *v.decor_mut() = old.decor().clone();
+                *old = v;
+            }
+            None => {
+                table.insert(key, toml_edit::Item::Value(v));
+            }
+        },
     }
 }
 
@@ -272,6 +353,12 @@ impl Account {
         }
         if let Some(b) = &self.balance {
             b.validate()?;
+        }
+        for (model, settings) in &self.models {
+            if model.trim().is_empty() || model.chars().any(char::is_control) {
+                return Err("invalid models key: expected a model id".into());
+            }
+            settings.validate().map_err(|e| format!("models.\"{model}\": {e}"))?;
         }
         if self.key.is_some() && !localhost(&url) {
             return Err("inline key is only allowed for localhost accounts".into());
@@ -643,6 +730,79 @@ impl AccountStore {
             doc.get_mut("accounts").and_then(|item| item.as_table_like_mut())
                 .and_then(|table| table.remove(id)).ok_or("unknown account")?;
             if let Ok(path) = crate::discovery::cache_path(home, id) { let _ = std::fs::remove_file(path); }
+            Ok(Vec::new())
+        })
+    }
+
+    /// Globally enable or disable account `id` (every profile). `true`
+    /// removes the key (the default); other keys and comments are kept.
+    pub fn set_account_enabled(home: &Path, id: &str, enabled: bool) -> Result<(), String> {
+        validate_id(id)?;
+        Self::edit_in(home, |doc| {
+            let account = doc.get_mut("accounts").and_then(toml_edit::Item::as_table_like_mut)
+                .and_then(|t| t.get_mut(id)).ok_or("unknown account")?
+                .as_table_like_mut().ok_or("invalid account table")?;
+            set_toml_key(account, "enabled", Some((!enabled).then(|| toml_edit::Value::from(false))));
+            Ok(Vec::new())
+        })
+    }
+
+    /// Change `[accounts.<id>.models."<model>"]`. `None` leaves a field
+    /// unchanged; a default value (`enabled = true`, `token_limit = 0`,
+    /// `period = "month"` or empty) removes its key, and a table left with
+    /// only defaults is removed. Other keys and comments are kept.
+    pub fn set_model_settings(
+        home: &Path,
+        id: &str,
+        model: &str,
+        enabled: Option<bool>,
+        token_limit: Option<u64>,
+        period: Option<String>,
+    ) -> Result<(), String> {
+        use toml_edit::{InlineTable, Item, Table, Value};
+        validate_id(id)?;
+        if model.trim().is_empty() || model.chars().any(char::is_control) {
+            return Err("expected a model id".into());
+        }
+        let period = period.map(|p| p.trim().to_owned());
+        if let Some(p) = period.as_deref().filter(|p| !p.is_empty()) {
+            if !BALANCE_PERIODS.contains(&p) {
+                return Err("invalid period: expected day, week, month or total".into());
+            }
+        }
+        Self::edit_in(home, |doc| {
+            let item = doc.get_mut("accounts").and_then(Item::as_table_like_mut)
+                .and_then(|t| t.get_mut(id)).ok_or("unknown account")?;
+            let new_table = |inline: bool| if inline {
+                Item::Value(Value::InlineTable(InlineTable::new()))
+            } else {
+                Item::Table(Table::new())
+            };
+            let inline = item.is_inline_table();
+            let account = item.as_table_like_mut().ok_or("invalid account table")?;
+            if !account.contains_key("models") {
+                let mut models = new_table(inline);
+                if let Item::Table(t) = &mut models { t.set_implicit(true); }
+                account.insert("models", models);
+            }
+            let models_item = account.get_mut("models").ok_or("invalid models table")?;
+            let inline = models_item.is_inline_table();
+            let models = models_item.as_table_like_mut().ok_or("invalid models table")?;
+            if !models.contains_key(model) {
+                models.insert(model, new_table(inline));
+            }
+            let entry = models.get_mut(model).and_then(Item::as_table_like_mut).ok_or("invalid model table")?;
+            set_toml_key(entry, "enabled", enabled.map(|e| (!e).then(|| Value::from(false))));
+            set_toml_key(entry, "token_limit", token_limit.map(|n| {
+                (n > 0).then(|| Value::from(i64::try_from(n).unwrap_or(i64::MAX)))
+            }));
+            set_toml_key(entry, "period", period.map(|p| (!p.is_empty() && p != "month").then(|| Value::from(p))));
+            if entry.is_empty() {
+                models.remove(model);
+            }
+            if models.is_empty() {
+                account.remove("models");
+            }
             Ok(Vec::new())
         })
     }
@@ -1142,6 +1302,73 @@ mod tests {
             .resolve_model(&r, "a", no_env)
             .unwrap_err()
             .contains("outside"));
+    }
+
+    #[test]
+    fn enabled_and_model_settings_parse_and_validate() {
+        let base = "[accounts.a]\nbase_url = \"https://a.example/v1\"\nkey_env = \"A\"\n";
+        let f = AccountStore::parse_file(&format!(
+            "{base}enabled = false\n[accounts.a.models.\"glm-5.3-flash\"]\nenabled = false\ntoken_limit = 20000000\nperiod = \"week\"\n"
+        )).unwrap();
+        let a = &f.accounts["a"];
+        assert!(!a.is_enabled() && !a.model_enabled("other"));
+        let s = a.model_settings("glm-5.3-flash").unwrap();
+        assert!(!s.is_enabled());
+        assert_eq!((s.token_limit(), s.period()), (20_000_000, "week"));
+        let d = AccountStore::parse_file(base).unwrap();
+        assert!(d.accounts["a"].is_enabled() && d.accounts["a"].model_enabled("x"));
+        assert!(ModelSettings::default().is_default() && ModelSettings::default().period() == "month");
+        // token_limit = 0 means unlimited and is valid.
+        assert!(AccountStore::parse_file(&format!("{base}[accounts.a.models.m]\ntoken_limit = 0\n")).is_ok());
+        let bad = AccountStore::parse_file(&format!("{base}[accounts.a.models.m]\nperiod = \"year\"\n")).err().unwrap();
+        assert!(bad.contains("period"), "{bad}");
+        assert!(AccountStore::parse_file(&format!("{base}[accounts.a.models.m]\nbogus = 1\n")).is_err());
+        assert!(!toml::to_string(&Account::default()).unwrap().contains("models"));
+    }
+
+    #[test]
+    fn set_account_enabled_edits_only_its_key() {
+        let h = tempfile::tempdir().unwrap();
+        let body = "# top comment\n[accounts.a]\nbase_url = \"https://a.example/v1\" # url note\nkey_env = \"A\"\n\n[accounts.b]\nbase_url = \"https://b.example/v1\"\nkey_env = \"B\"\n";
+        std::fs::write(h.path().join(FILE_NAME), body).unwrap();
+        AccountStore::set_account_enabled(h.path(), "a", false).unwrap();
+        let text = std::fs::read_to_string(h.path().join(FILE_NAME)).unwrap();
+        assert!(text.contains("# top comment") && text.contains("# url note") && text.contains("enabled = false"), "{text}");
+        let s = AccountStore::load_in(h.path()).unwrap();
+        assert!(!s.accounts()["a"].is_enabled() && s.accounts()["b"].is_enabled());
+        AccountStore::set_account_enabled(h.path(), "a", true).unwrap();
+        assert_eq!(std::fs::read_to_string(h.path().join(FILE_NAME)).unwrap(), body);
+        assert!(AccountStore::set_account_enabled(h.path(), "zz", false).unwrap_err().contains("unknown"));
+        // Inline account tables work too.
+        std::fs::write(h.path().join(FILE_NAME), "accounts = { c = { base_url = \"https://c.example\", key_env = \"C\" } }\n").unwrap();
+        AccountStore::set_account_enabled(h.path(), "c", false).unwrap();
+        assert!(!AccountStore::load_in(h.path()).unwrap().accounts()["c"].is_enabled());
+    }
+
+    #[test]
+    fn set_model_settings_edits_and_prunes_default_tables() {
+        let h = tempfile::tempdir().unwrap();
+        let body = "[accounts.glm]\nbase_url = \"https://g.example/v1\"\nkey_env = \"G\" # keep me\n";
+        std::fs::write(h.path().join(FILE_NAME), body).unwrap();
+        let m = "glm-5.3-flash";
+        AccountStore::set_model_settings(h.path(), "glm", m, Some(false), Some(20_000_000), Some("week".into())).unwrap();
+        let text = std::fs::read_to_string(h.path().join(FILE_NAME)).unwrap();
+        assert!(text.contains("[accounts.glm.models.\"glm-5.3-flash\"]") && !text.contains("[accounts.glm.models]"), "{text}");
+        assert!(text.contains("# keep me"), "{text}");
+        let s = AccountStore::load_in(h.path()).unwrap();
+        let ms = s.accounts()["glm"].model_settings(m).unwrap().clone();
+        assert_eq!(ms, ModelSettings { enabled: Some(false), token_limit: Some(20_000_000), period: Some("week".into()) });
+        // None leaves fields alone; defaults remove keys.
+        AccountStore::set_model_settings(h.path(), "glm", m, Some(true), None, None).unwrap();
+        let s = AccountStore::load_in(h.path()).unwrap();
+        let ms = s.accounts()["glm"].model_settings(m).unwrap().clone();
+        assert_eq!(ms, ModelSettings { enabled: None, token_limit: Some(20_000_000), period: Some("week".into()) });
+        // All defaults: the model table (and the empty models table) disappear.
+        AccountStore::set_model_settings(h.path(), "glm", m, None, Some(0), Some("month".into())).unwrap();
+        assert_eq!(std::fs::read_to_string(h.path().join(FILE_NAME)).unwrap(), body);
+        assert!(AccountStore::set_model_settings(h.path(), "glm", m, None, None, Some("year".into())).is_err());
+        assert!(AccountStore::set_model_settings(h.path(), "nope", m, Some(false), None, None).is_err());
+        assert_eq!(std::fs::read_to_string(h.path().join(FILE_NAME)).unwrap(), body);
     }
 
     #[cfg(not(target_os = "macos"))]

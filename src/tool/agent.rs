@@ -2692,6 +2692,7 @@ impl BriefNeeds {
 
 fn worker_block(reg: &AgentRegistry, spec: &ChildLaunchSpec, account: &str, model: &str) -> Option<String> {
     crate::config::disabled_model(&spec.disabled_models, account, model)
+        .or_else(|| spec.health_home.as_deref().and_then(|home| crate::account_gate::model_gate_in(home, account, model)))
         .or_else(|| reg.account_down(account).then(|| "account circuit open".into()))
         .or_else(|| spec.health_home.as_deref().and_then(|home| crate::provider::health::snapshot(home).block(account, model)))
         .or_else(|| (reg.remaining_tokens(&spec.budget, account, model) == Some(0)).then(|| "budget".into()))
@@ -2704,6 +2705,7 @@ fn worker_block(reg: &AgentRegistry, spec: &ChildLaunchSpec, account: &str, mode
 /// a wait (not a different route) resolves.
 fn hard_block(reg: &AgentRegistry, spec: &ChildLaunchSpec, account: &str, model: &str) -> Option<String> {
     crate::config::disabled_model(&spec.disabled_models, account, model)
+        .or_else(|| spec.health_home.as_deref().and_then(|home| crate::account_gate::disabled_in(home, account, model)))
         .or_else(|| reg.account_down(account).then(|| "account circuit open".into()))
         .or_else(|| (reg.remaining_tokens(&spec.budget, account, model) == Some(0)).then(|| "budget".into()))
 }
@@ -3103,6 +3105,7 @@ fn prepare_routed_run(
         diagnostics.eligible = Some(routing.models.iter().filter(|m| {
             routing.allows(m, additional.as_ref()) && needs.check(m).is_ok()
                 && crate::config::disabled_model(&l.spec.disabled_models, &m.account, &m.model).is_none()
+                && routing.gate(m).is_none()
                 && !reg.account_down(&m.account)
                 && health.as_ref().is_none_or(|h| h.block(&m.account, &m.model).is_none())
                 && reg.remaining_tokens(&l.spec.budget, &m.account, &m.model) != Some(0)

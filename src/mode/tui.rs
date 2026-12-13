@@ -10000,6 +10000,7 @@ fn open_profile_setup(term: &mut Term, app: &mut App, home: &std::path::Path, na
         crate::provider::balance::refresh_in_background(home, &store);
     }
     let editor = crate::mode::profile_editor::ProfileEditor::new(name, create, models, current)
+        .with_global_disabled(&AccountStore::load_in(home).unwrap_or_default())
         .with_latency(crate::provider::latency::snapshot(home))
         .with_balances(crate::provider::balance::labels(home))
         .with_outcomes(&crate::worker_routing::load_outcomes(chrono::Utc::now().timestamp_millis()));
@@ -10365,6 +10366,7 @@ async fn open_model_picker(term: &mut Term, app: &mut App, agent_slot: &Arc<Mute
                     let ctx = list.context_window(m).map(crate::models::fmt_tokens).unwrap_or_else(|| "?".into());
                     let marker = if id == &app.account_id && m.id == current { " · current" } else { "" };
                     let unavailable = crate::config::disabled_model(&cfg.disabled_models, id, &m.id)
+                        .or_else(|| crate::account_gate::disabled_reason(account, &m.id))
                         .map(|_| " · disabled".to_string())
                         .or_else(|| health.block(id, &m.id).map(|_| " · temporarily unavailable".into()))
                         .unwrap_or_default();
@@ -10443,6 +10445,10 @@ fn picked_endpoint(choice: ModelChoice, app: &App, a: &Agent) -> std::result::Re
         }
     };
     let mut ep = store.resolve_model(&reference, &app.account_id, |k| std::env::var(k).ok())?;
+    // Globally disabled accounts/models (accounts.toml) cannot be switched to.
+    if let Some(why) = store.accounts().get(&ep.account_id).and_then(|acc| crate::account_gate::disabled_reason(acc, &ep.model)) {
+        return Err(format!("{}: {why} in accounts.toml", crate::worker_routing::model_label(&ep.account_id, &ep.model)));
+    }
     ep.inline_think_tags = app.inline_think_tags;
     Ok(ep)
 }

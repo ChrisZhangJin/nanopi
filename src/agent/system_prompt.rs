@@ -352,7 +352,7 @@ pub fn worker_roster(routing: &crate::worker_routing::WorkerRouting) -> String {
     if own && !routing.has_choice() {
         return format!(
             "\n\nWorker models (default {default}): no alternate models available.\n{}",
-            highest_difficulty_line(routing.highest_difficulty(None, |_| true))
+            highest_difficulty_line(routing.highest_difficulty(None, |m| routing.gate(m).is_none()))
         );
     }
     let title = routing.preference.map_or_else(|| format!("default {default}"), |p| p.label().into());
@@ -361,17 +361,23 @@ pub fn worker_roster(routing: &crate::worker_routing::WorkerRouting) -> String {
 }
 
 /// The roster table and policy line, with `success` from `outcomes`
-/// (smoothed over all difficulties; `-` without samples).
+/// (smoothed over all difficulties; `-` without samples). Models gated by
+/// a global account/model switch or an exhausted token quota are left out
+/// (`crate::account_gate`) and only counted.
 pub(crate) fn worker_roster_table(
     routing: &crate::worker_routing::WorkerRouting, title: &str, outcomes: &[crate::stats::outcome::OutcomeAgg],
 ) -> String {
     use std::fmt::Write;
     let mut out = format!("\n\nWorker models ({title}):\n\nmodel | tier | cost score | speed score | context | tags | success\n--- | --- | --- | --- | --- | --- | ---\n");
-    for (i, m) in routing.models.iter().enumerate() {
+    let (listed, gated): (Vec<_>, Vec<_>) = routing.models.iter().partition(|m| routing.gate(m).is_none());
+    for (i, m) in listed.into_iter().enumerate() {
         let detail = if i < 12 { crate::worker_routing::describe(m) } else { "– | – | – | – | –".into() };
         let success = crate::worker_routing::model_success(m, outcomes)
             .map_or_else(|| "-".to_string(), |(p, n)| format!("{p:.2} (n={n})"));
         let _ = writeln!(out, "`{}` | {detail} | {success}", m.id);
+    }
+    if !gated.is_empty() {
+        let _ = writeln!(out, "({} more model(s) are disabled or out of token quota and take no work.)", gated.len());
     }
     let policy = match routing.preference {
         Some(crate::config::WorkPreference::Economy) => "Economy prefers the cheapest workers that still succeed.",
@@ -381,7 +387,7 @@ pub(crate) fn worker_roster_table(
         None => "Fixed routing: configured overrides, agent files and the worker default decide.",
     };
     let _ = writeln!(out, "{policy} You do not choose worker models; describe the task well instead.");
-    out.push_str(&highest_difficulty_line(routing.highest_difficulty(None, |_| true)));
+    out.push_str(&highest_difficulty_line(routing.highest_difficulty(None, |m| routing.gate(m).is_none())));
     out
 }
 
@@ -430,6 +436,19 @@ mod tests {
         let custom = line("beta/org/custom");
         assert!(custom.ends_with(" (n=10)") && custom.contains(" | 0.8"), "{custom}");
         assert!(worker_roster(&r).contains("| tags | success\n"));
+    }
+
+    #[test]
+    fn worker_roster_omits_globally_disabled_models() {
+        let (home, _, cfg, ep) = crate::worker_routing::tests::fixture();
+        let path = home.path().join("accounts.toml");
+        let body = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, format!("{body}[accounts.beta.models.\"org/custom\"]\nenabled = false\n")).unwrap();
+        let store = crate::account::AccountStore::load_in(home.path()).unwrap();
+        let r = crate::worker_routing::WorkerRouting::new(home.path(), store, &cfg, &ep).unwrap();
+        let t = worker_roster_table(&r, "default", &[]);
+        assert!(!t.contains("`beta/org/custom`"), "{t}");
+        assert!(t.contains("`alpha/gpt-5.4`") && t.contains("1 more model(s) are disabled"), "{t}");
     }
 
     #[test]

@@ -378,6 +378,18 @@ impl Store {
             .map_err(sql_err)
     }
 
+    /// One model's totals of `account` for days `>= since_day`.
+    pub fn usage_since_model(&self, account: &str, model: &str, since_day: &str) -> Result<UsageTotals, String> {
+        self.conn
+            .query_row(
+                "SELECT COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0), COALESCE(SUM(requests), 0)
+                 FROM usage_daily WHERE account = ?1 AND model = ?2 AND day >= ?3",
+                params![account, model, since_day],
+                usage_totals,
+            )
+            .map_err(sql_err)
+    }
+
     /// Every account's totals over all models for days `>= since_day`,
     /// sorted by account.
     pub fn usage_since_by_account(&self, since_day: &str) -> Result<Vec<(String, UsageTotals)>, String> {
@@ -705,6 +717,27 @@ mod tests {
             ]
         );
         assert_eq!(local_day(NOW).len(), 10);
+    }
+
+    #[test]
+    fn usage_since_model_filters_account_model_and_day() {
+        let _home = crate::TempNanopiHome::new();
+        let mut s = Store::open_default().unwrap();
+        s.add_usage("2026-12-01", "office", "m1", 100, 10, 1).unwrap();
+        s.add_usage("2026-12-03", "office", "m1", 50, 5, 2).unwrap();
+        s.add_usage("2026-12-02", "office", "m2", 7, 3, 1).unwrap();
+        s.add_usage("2026-11-30", "office", "m1", 1000, 1000, 9).unwrap();
+        s.add_usage("2026-12-05", "home", "m1", 1, 2, 3).unwrap();
+        assert_eq!(
+            s.usage_since_model("office", "m1", "2026-12-01").unwrap(),
+            UsageTotals { input: 150, output: 15, requests: 3 }
+        );
+        assert_eq!(
+            s.usage_since_model("office", "m1", "0000-01-01").unwrap(),
+            UsageTotals { input: 1150, output: 1015, requests: 12 }
+        );
+        assert_eq!(s.usage_since_model("office", "m3", "2026-12-01").unwrap(), UsageTotals::default());
+        assert_eq!(s.usage_since_model("home", "m1", "2026-12-06").unwrap(), UsageTotals::default());
     }
 
     /// A v2 store upgrades to v3 in place, keeping its data.

@@ -149,6 +149,8 @@ pub(crate) struct ProfileEditor {
     success: BTreeMap<String, (f64, u64)>,
     /// Account → balance label and colour, read when the editor opens.
     balances: BTreeMap<String, (String, Color)>,
+    /// Model id → why it is disabled globally (`accounts.toml`).
+    global_disabled: BTreeMap<String, String>,
     current: ProfileCurrent,
     // Draft.
     model: Option<String>,
@@ -213,6 +215,7 @@ impl ProfileEditor {
             latency: BTreeMap::new(),
             success: BTreeMap::new(),
             balances: BTreeMap::new(),
+            global_disabled: BTreeMap::new(),
             current,
             model,
             pool,
@@ -245,6 +248,17 @@ impl ProfileEditor {
     /// Balance labels per account (see [`crate::provider::balance::labels`]).
     pub(crate) fn with_balances(mut self, balances: BTreeMap<String, (String, Color)>) -> Self {
         self.balances = balances;
+        self
+    }
+
+    /// Mark models whose account or model is switched off in `accounts.toml`.
+    pub(crate) fn with_global_disabled(mut self, store: &crate::account::AccountStore) -> Self {
+        self.global_disabled = self.models.iter()
+            .filter_map(|m| {
+                let why = crate::account_gate::disabled_reason(store.accounts().get(&m.account)?, &m.model)?;
+                Some((m.id.clone(), why))
+            })
+            .collect();
         self
     }
 
@@ -515,6 +529,10 @@ impl ProfileEditor {
                 self.back_home();
             }
             KeyCode::Enter | KeyCode::Char(' ') => match at {
+                Some(Row::Model(i)) if self.global_disabled.contains_key(&self.models[i].id) => {
+                    let m = &self.models[i];
+                    self.error = Some(format!("{} is disabled ({}); enable it in /account first", sanitize(&m.id), self.global_disabled[&m.id]));
+                }
                 Some(Row::Model(i)) => {
                     self.model = Some(self.models[i].id.clone());
                     self.back_home();
@@ -855,6 +873,8 @@ impl ProfileEditor {
         }
         if let Some(rule) = disabled.iter().find(|r| rule_matches(r, m)) {
             if rule == &m.id { push("disabled", Color::Red) } else { push(&format!("disabled via {}", sanitize(rule)), Color::Red) }
+        } else if let Some(why) = self.global_disabled.get(&m.id) {
+            push(&format!("disabled ({why})"), Color::Red);
         }
         out
     }
@@ -873,6 +893,9 @@ impl ProfileEditor {
         }
         if let Some((p, n)) = self.success.get(&m.id) {
             s.push_str(&format!(" · success {p:.2} (n={n})"));
+        }
+        if let Some(why) = self.global_disabled.get(&m.id) {
+            s.push_str(&format!(" · disabled ({why})"));
         }
         s
     }
@@ -1283,6 +1306,27 @@ pub(crate) mod tests {
         let a = e.answers().unwrap();
         assert_eq!(a.model.as_deref(), Some("home/glm-5"));
         assert!(a.pool.is_none() && a.disabled.is_none());
+    }
+
+    #[test]
+    fn globally_disabled_models_are_marked_and_not_selectable_as_orchestrator() {
+        let h = tempfile::tempdir().unwrap();
+        std::fs::write(
+            h.path().join(crate::account::FILE_NAME),
+            "[accounts.home]\nbase_url = \"https://h.example/v1\"\nkey_env = \"H\"\n[accounts.home.models.glm-5]\nenabled = false\n",
+        )
+        .unwrap();
+        let store = crate::account::AccountStore::load_in(h.path()).unwrap();
+        let mut e = editor().with_global_disabled(&store);
+        e.handle_key(key(KeyCode::Enter));
+        assert_eq!(e.screen(), &Screen::Pick(Section::Orchestrator));
+        typ(&mut e, "glm");
+        let text = render(&e, 140, 24);
+        assert!(text.contains("disabled (model disabled)"), "{text}");
+        e.handle_key(key(KeyCode::Enter));
+        assert_eq!(e.screen(), &Screen::Pick(Section::Orchestrator));
+        assert!(render(&e, 140, 24).contains("enable it in /account first"));
+        assert_eq!(e.answers().unwrap().model, None);
     }
 
     #[test]

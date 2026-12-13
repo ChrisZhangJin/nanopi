@@ -1666,6 +1666,25 @@ fn exhausted_balance_blocks_the_worker_but_not_hard() {
 }
 
 #[cfg(unix)]
+#[test]
+fn globally_disabled_models_block_hard_but_quota_does_not() {
+    let (home, l) = guarded_launcher("true");
+    let h = home.path();
+    let accounts = std::fs::read_to_string(h.join("accounts.toml")).unwrap();
+    std::fs::write(h.join("accounts.toml"), accounts.clone() + "[accounts.alpha.models.\"gpt-5.4\"]\nenabled = false\n").unwrap();
+    assert_eq!(worker_block(&l.registry, &l.spec, "alpha", "gpt-5.4").as_deref(), Some("model disabled"));
+    assert_eq!(hard_block(&l.registry, &l.spec, "alpha", "gpt-5.4").as_deref(), Some("model disabled"));
+    assert_eq!(worker_block(&l.registry, &l.spec, "beta", "org/fallback"), None);
+    let disabled_account = accounts.replace("[accounts.alpha]\n", "[accounts.alpha]\nenabled = false\n");
+    assert_ne!(disabled_account, accounts, "fixture shape changed");
+    std::fs::write(h.join("accounts.toml"), disabled_account).unwrap();
+    assert_eq!(worker_block(&l.registry, &l.spec, "alpha", "other").as_deref(), Some("account disabled"));
+    assert_eq!(hard_block(&l.registry, &l.spec, "alpha", "other").as_deref(), Some("account disabled"));
+    std::fs::write(h.join("accounts.toml"), accounts).unwrap();
+    assert_eq!(worker_block(&l.registry, &l.spec, "alpha", "gpt-5.4"), None);
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn disabled_and_unhealthy_workers_are_skipped_before_launch() {
     let (cwd, mut l) = guarded_launcher(&format!("echo \"${{12}}\" >> attempts; echo '{OK_ENV}'"));
