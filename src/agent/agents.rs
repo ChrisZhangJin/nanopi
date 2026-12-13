@@ -354,9 +354,9 @@ mod tests {
     #[test]
     fn project_overrides_user_in_both_scope() {
         let root = tmp();
-        // set NANOPI_HOME so user dir is isolated
-        let home = root.join("home");
-        std::env::set_var("NANOPI_HOME", &home);
+        // Isolated NANOPI_HOME under the shared test lock (restored on drop).
+        let scratch_home = crate::TempNanopiHome::new();
+        let home = scratch_home.path().to_owned();
         let user_dir = home.join("agents");
         write_agent(
             &user_dir,
@@ -378,7 +378,7 @@ mod tests {
         );
 
         let result = discover_agents(&cwd, AgentScope::Both);
-        std::env::remove_var("NANOPI_HOME");
+        drop(scratch_home);
 
         let scout = result
             .agents
