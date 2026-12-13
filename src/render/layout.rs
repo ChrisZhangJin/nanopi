@@ -18,7 +18,11 @@ use ratatui::text::{Line, Span};
 /// - A grapheme wider than `width` (e.g. CJK on a one-column terminal) is
 ///   shown as visible `\u{..}` escapes, one column per row, instead of being
 ///   replaced or clipped.
-pub(crate) fn wrap_line(line: &Line<'_>, width: usize, base: Style) -> Vec<Vec<(Span<'static>, usize)>> {
+pub(crate) fn wrap_line(
+    line: &Line<'_>,
+    width: usize,
+    base: Style,
+) -> Vec<Vec<(Span<'static>, usize)>> {
     use unicode_segmentation::UnicodeSegmentation;
     use unicode_width::UnicodeWidthStr;
     let width = width.max(1);

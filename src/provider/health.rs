@@ -1,5 +1,10 @@
 //! Cooldowns from actual inference attempts, separate from discovery caches.
-use std::{collections::BTreeMap, fs, io, path::Path, time::{SystemTime, UNIX_EPOCH}};
+use std::{
+    collections::BTreeMap,
+    fs, io,
+    path::Path,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use super::ErrorKind;
 
@@ -7,7 +12,15 @@ const FILE: &str = "model-health.json";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum Reason { Billing, Auth, Connect, Network, ModelUnavailable, RateLimit, Server }
+enum Reason {
+    Billing,
+    Auth,
+    Connect,
+    Network,
+    ModelUnavailable,
+    RateLimit,
+    Server,
+}
 
 impl Reason {
     fn from_error(kind: ErrorKind) -> Option<(Self, bool, u64)> {
@@ -56,7 +69,12 @@ pub(crate) struct Snapshot {
 }
 
 pub(crate) fn now() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis().try_into().unwrap_or(u64::MAX)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .try_into()
+        .unwrap_or(u64::MAX)
 }
 
 /// `text` without any `(recorded failure: …)` parenthetical. Retry
@@ -80,9 +98,16 @@ fn describe(hold: Hold, scope: &str, at: u64) -> Option<String> {
         // (`retry_in_secs`), so the diagnostic goes before it, never inside it.
         // It is labelled as a *recorded* failure: this string comes from the
         // cooldown cache, not from the request that is being refused.
-        let last = if hold.diag.is_empty() { String::new() } else { format!(" (recorded failure: {})", hold.diag.text()) };
-        format!("{scope} temporarily unavailable: {}{last} (retry in {}s)",
-            hold.reason.label(), (hold.until - at).div_ceil(1000))
+        let last = if hold.diag.is_empty() {
+            String::new()
+        } else {
+            format!(" (recorded failure: {})", hold.diag.text())
+        };
+        format!(
+            "{scope} temporarily unavailable: {}{last} (retry in {}s)",
+            hold.reason.label(),
+            (hold.until - at).div_ceil(1000)
+        )
     })
 }
 
@@ -92,18 +117,32 @@ impl Snapshot {
     }
 
     fn block_at(&self, account: &str, model: &str, at: u64) -> Option<String> {
-        self.accounts.get(account).and_then(|h| describe(*h, "account", at)).or_else(|| {
-            describe(*self.models.get(account)?.get(model)?, "model", at)
-        })
+        self.accounts
+            .get(account)
+            .and_then(|h| describe(*h, "account", at))
+            .or_else(|| describe(*self.models.get(account)?.get(model)?, "model", at))
     }
 
     pub(crate) fn account_lines(&self, account: &str) -> Vec<String> {
         let at = now();
-        self.accounts.get(account).and_then(|h| describe(*h, "account", at)).into_iter()
-            .chain(self.models.get(account).into_iter().flatten().filter_map(|(model, h)| {
-                let text = describe(*h, "model", at)?;
-                Some(format!("{}: {text}", crate::mode::agents_strip::sanitize(model)))
-            })).collect()
+        self.accounts
+            .get(account)
+            .and_then(|h| describe(*h, "account", at))
+            .into_iter()
+            .chain(
+                self.models
+                    .get(account)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|(model, h)| {
+                        let text = describe(*h, "model", at)?;
+                        Some(format!(
+                            "{}: {text}",
+                            crate::mode::agents_strip::sanitize(model)
+                        ))
+                    }),
+            )
+            .collect()
     }
 }
 
@@ -115,14 +154,29 @@ fn read(home: &Path) -> io::Result<Snapshot> {
     }
 }
 
-pub(crate) fn snapshot(home: &Path) -> Snapshot { read(home).unwrap_or_default() }
+pub(crate) fn snapshot(home: &Path) -> Snapshot {
+    read(home).unwrap_or_default()
+}
 
 #[cfg(test)]
-pub(crate) fn observe(home: &Path, account: &str, model: &str, started: u64, kind: Option<ErrorKind>) -> io::Result<()> {
+pub(crate) fn observe(
+    home: &Path,
+    account: &str,
+    model: &str,
+    started: u64,
+    kind: Option<ErrorKind>,
+) -> io::Result<()> {
     observe_detail(home, account, model, started, kind, Default::default())
 }
 
-pub(crate) fn observe_detail(home: &Path, account: &str, model: &str, started: u64, kind: Option<ErrorKind>, diag: super::Diagnostic) -> io::Result<()> {
+pub(crate) fn observe_detail(
+    home: &Path,
+    account: &str,
+    model: &str,
+    started: u64,
+    kind: Option<ErrorKind>,
+    diag: super::Diagnostic,
+) -> io::Result<()> {
     if kind == Some(ErrorKind::Billing) {
         // Best effort: held exhausted until the next successful fetch.
         super::balance::mark_exhausted(home, account);
@@ -134,7 +188,9 @@ pub(crate) fn observe_detail(home: &Path, account: &str, model: &str, started: u
             None => return Ok(()),
         },
     };
-    if crate::discovery::model_ref(account, model).is_none() || (failure.is_none() && !home.join(FILE).exists()) {
+    if crate::discovery::model_ref(account, model).is_none()
+        || (failure.is_none() && !home.join(FILE).exists())
+    {
         return Ok(());
     }
     fs::create_dir_all(home)?;
@@ -152,19 +208,39 @@ pub(crate) fn observe_detail(home: &Path, account: &str, model: &str, started: u
         !models.is_empty()
     });
     if let Some((reason, account_wide, seconds)) = failure {
-        let entries = if account_wide { &mut state.accounts } else { state.models.entry(account.into()).or_default() };
+        let entries = if account_wide {
+            &mut state.accounts
+        } else {
+            state.models.entry(account.into()).or_default()
+        };
         let key = if account_wide { account } else { model };
         // A concurrent, weaker failure should not shorten an existing hold.
-        let hold = Hold { reason, since: at, until: at.saturating_add(seconds * 1000), diag };
-        if entries.get(key).is_none_or(|previous| previous.until <= hold.until) {
+        let hold = Hold {
+            reason,
+            since: at,
+            until: at.saturating_add(seconds * 1000),
+            diag,
+        };
+        if entries
+            .get(key)
+            .is_none_or(|previous| previous.until <= hold.until)
+        {
             entries.insert(key.into(), hold);
         }
     } else {
         // A response already in flight when another request failed is not
         // proof of recovery. A success also says nothing about other models.
-        if state.accounts.get(account).is_some_and(|h| started > h.since) { state.accounts.remove(account); }
+        if state
+            .accounts
+            .get(account)
+            .is_some_and(|h| started > h.since)
+        {
+            state.accounts.remove(account);
+        }
         if let Some(models) = state.models.get_mut(account) {
-            if models.get(model).is_some_and(|h| started > h.since) { models.remove(model); }
+            if models.get(model).is_some_and(|h| started > h.since) {
+                models.remove(model);
+            }
         }
     }
     crate::migration::publish(&home.join(FILE), &serde_json::to_string(&state)?, true)

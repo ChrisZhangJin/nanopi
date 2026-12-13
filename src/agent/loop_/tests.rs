@@ -20,13 +20,35 @@ struct ChatMock {
 
 #[async_trait::async_trait]
 impl Provider for ChatMock {
-    fn id(&self) -> &'static str { "chat-mock" }
+    fn id(&self) -> &'static str {
+        "chat-mock"
+    }
 
-    async fn stream_turn(&self, ctx: &Context, tx: mpsc::Sender<AgentEvent>) -> Result<Usage, String> {
-        self.requests.send(ctx.flatten_range(0, ctx.messages.len())).unwrap();
-        tx.send(AgentEvent::Start { message_id: "mock".into() }).await.unwrap();
-        tx.send(AgentEvent::TextDelta { content_index: 0, text: String::new() }).await.unwrap();
-        tx.send(AgentEvent::ThinkingDelta { content_index: 0, text: "thinking only".into() }).await.unwrap();
+    async fn stream_turn(
+        &self,
+        ctx: &Context,
+        tx: mpsc::Sender<AgentEvent>,
+    ) -> Result<Usage, String> {
+        self.requests
+            .send(ctx.flatten_range(0, ctx.messages.len()))
+            .unwrap();
+        tx.send(AgentEvent::Start {
+            message_id: "mock".into(),
+        })
+        .await
+        .unwrap();
+        tx.send(AgentEvent::TextDelta {
+            content_index: 0,
+            text: String::new(),
+        })
+        .await
+        .unwrap();
+        tx.send(AgentEvent::ThinkingDelta {
+            content_index: 0,
+            text: "thinking only".into(),
+        })
+        .await
+        .unwrap();
         if let Some(event) = self.first.clone() {
             tx.send(event).await.unwrap();
         }
@@ -36,7 +58,12 @@ impl Provider for ChatMock {
         if self.fail {
             return Err("mock outage".into());
         }
-        tx.send(AgentEvent::Done { finish_reason: FinishReason::Stop, usage: Usage::default() }).await.unwrap();
+        tx.send(AgentEvent::Done {
+            finish_reason: FinishReason::Stop,
+            usage: Usage::default(),
+        })
+        .await
+        .unwrap();
         Ok(Usage::default())
     }
 }
@@ -45,9 +72,16 @@ fn chat_fixture() -> (Agent, crate::ScratchPath) {
     let dir = tmp();
     let path = dir.join("session.jsonl");
     session::open_or_create_at(&path, &dir, "mock", "").unwrap();
-    session::append_entry(&path, &SessionEntry::Message {
-        id: "older".into(), timestamp: time::now_iso8601(), role: "user".into(), content: "older".into(),
-    }).unwrap();
+    session::append_entry(
+        &path,
+        &SessionEntry::Message {
+            id: "older".into(),
+            timestamp: time::now_iso8601(),
+            role: "user".into(),
+            content: "older".into(),
+        },
+    )
+    .unwrap();
     (Agent::load_session(&path, &dir).unwrap(), dir)
 }
 
@@ -57,7 +91,12 @@ async fn manual_chat_withdraw_after_start_leaves_session_and_next_request_clean(
     let path = agent.session_path.clone();
     let before = std::fs::read(&path).unwrap();
     let (req_tx, mut req_rx) = mpsc::unbounded_channel();
-    agent.provider = Box::new(ChatMock { first: None, fail: false, hold: true, requests: req_tx.clone() });
+    agent.provider = Box::new(ChatMock {
+        first: None,
+        fail: false,
+        hold: true,
+        requests: req_tx.clone(),
+    });
     let (tx, mut rx) = mpsc::channel(16);
     let (steer_tx, steer_rx) = mpsc::channel(2);
     let gate = ChatCommit::default();
@@ -65,25 +104,47 @@ async fn manual_chat_withdraw_after_start_leaves_session_and_next_request_clean(
     let ui = async {
         assert!(req_rx.recv().await.unwrap().contains("withdraw-this"));
         assert!(matches!(rx.recv().await, Some(AgentEvent::Start { .. })));
-        assert!(matches!(rx.recv().await, Some(AgentEvent::TextDelta { text, .. }) if text.is_empty()));
+        assert!(
+            matches!(rx.recv().await, Some(AgentEvent::TextDelta { text, .. }) if text.is_empty())
+        );
         assert_eq!(std::fs::read(&path).unwrap(), before);
-        steer_tx.try_send(SteerMessage::FollowUp { text: "independent follow-up".into() }).unwrap();
+        steer_tx
+            .try_send(SteerMessage::FollowUp {
+                text: "independent follow-up".into(),
+            })
+            .unwrap();
         assert!(gate.withdraw());
         cancel.cancel();
     };
     let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(3), async {
-        tokio::join!(agent.run_chat_turn("withdraw-this", &tx, cancel.clone(), steer_rx, gate.clone()), ui)
-    }).await.unwrap();
+        tokio::join!(
+            agent.run_chat_turn("withdraw-this", &tx, cancel.clone(), steer_rx, gate.clone()),
+            ui
+        )
+    })
+    .await
+    .unwrap();
     assert_eq!(result.unwrap(), "");
-    assert!(rx.try_recv().is_err(), "no thinking, commit or reply escapes");
+    assert!(
+        rx.try_recv().is_err(),
+        "no thinking, commit or reply escapes"
+    );
     assert_eq!(std::fs::read(&path).unwrap(), before);
-    assert_eq!(agent.pending_follow_ups.pop_front().as_deref(), Some("independent follow-up"));
+    assert_eq!(
+        agent.pending_follow_ups.pop_front().as_deref(),
+        Some("independent follow-up")
+    );
     assert!(agent.pending_follow_ups.is_empty());
     assert_eq!(agent.context.messages.len(), 1);
 
     agent.provider = Box::new(ChatMock {
-        first: Some(AgentEvent::TextDelta { content_index: 0, text: "ok".into() }),
-        fail: false, hold: false, requests: req_tx,
+        first: Some(AgentEvent::TextDelta {
+            content_index: 0,
+            text: "ok".into(),
+        }),
+        fail: false,
+        hold: false,
+        requests: req_tx,
     });
     agent.run_turn("next", &tx, None, None).await.unwrap();
     let next = req_rx.recv().await.unwrap();
@@ -96,38 +157,68 @@ async fn manual_chat_withdraw_after_start_leaves_session_and_next_request_clean(
 #[tokio::test]
 async fn manual_chat_text_or_tool_commits_before_reply_and_preserves_interrupt() {
     for first in [
-        AgentEvent::TextDelta { content_index: 0, text: "reply".into() },
-        AgentEvent::ToolCall { content_index: 0, call: ToolCall {
-            id: "mock-tool".into(), name: "not-a-real-tool".into(), arguments: json!({}),
-        } },
+        AgentEvent::TextDelta {
+            content_index: 0,
+            text: "reply".into(),
+        },
+        AgentEvent::ToolCall {
+            content_index: 0,
+            call: ToolCall {
+                id: "mock-tool".into(),
+                name: "not-a-real-tool".into(),
+                arguments: json!({}),
+            },
+        },
     ] {
         let (mut agent, _dir) = chat_fixture();
         let path = agent.session_path.clone();
         let (requests, _req_rx) = mpsc::unbounded_channel();
-        agent.provider = Box::new(ChatMock { first: Some(first.clone()), fail: false, hold: true, requests });
+        agent.provider = Box::new(ChatMock {
+            first: Some(first.clone()),
+            fail: false,
+            hold: true,
+            requests,
+        });
         let (tx, mut rx) = mpsc::channel(16);
         let (_steer_tx, steer_rx) = mpsc::channel(2);
         let gate = ChatCommit::default();
         let cancel = tokio_util::sync::CancellationToken::new();
         let ui = async {
             assert!(matches!(rx.recv().await, Some(AgentEvent::Start { .. })));
-            assert!(matches!(rx.recv().await, Some(AgentEvent::TextDelta { text, .. }) if text.is_empty()));
+            assert!(
+                matches!(rx.recv().await, Some(AgentEvent::TextDelta { text, .. }) if text.is_empty())
+            );
             assert!(matches!(rx.recv().await, Some(AgentEvent::ChatCommitted)));
             assert!(!gate.withdraw(), "confirmation already won");
             let (_, entries) = session::read_session(&path).unwrap();
             assert_eq!(entries.len(), 2);
-            assert!(matches!(&entries[1], SessionEntry::Message { role, content, .. } if role == "user" && content == "keep-this"));
+            assert!(
+                matches!(&entries[1], SessionEntry::Message { role, content, .. } if role == "user" && content == "keep-this")
+            );
             cancel.cancel();
-            assert!(matches!(rx.recv().await, Some(AgentEvent::ThinkingDelta { .. })));
-            assert_eq!(serde_json::to_value(rx.recv().await.unwrap()).unwrap(), serde_json::to_value(&first).unwrap());
+            assert!(matches!(
+                rx.recv().await,
+                Some(AgentEvent::ThinkingDelta { .. })
+            ));
+            assert_eq!(
+                serde_json::to_value(rx.recv().await.unwrap()).unwrap(),
+                serde_json::to_value(&first).unwrap()
+            );
         };
         let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(3), async {
-            tokio::join!(agent.run_chat_turn("keep-this", &tx, cancel.clone(), steer_rx, gate.clone()), ui)
-        }).await.unwrap();
+            tokio::join!(
+                agent.run_chat_turn("keep-this", &tx, cancel.clone(), steer_rx, gate.clone()),
+                ui
+            )
+        })
+        .await
+        .unwrap();
         result.unwrap();
         let (_, entries) = session::read_session(&path).unwrap();
         assert_eq!(entries.len(), 3);
-        assert!(matches!(&entries[2], SessionEntry::Message { role, content, .. } if role == "assistant" && content.contains("aborted")));
+        assert!(
+            matches!(&entries[2], SessionEntry::Message { role, content, .. } if role == "assistant" && content.contains("aborted"))
+        );
         assert_eq!(agent.context.messages.len(), 3);
         assert!(rx.try_recv().is_err());
     }
@@ -140,20 +231,39 @@ async fn manual_chat_empty_failure_or_write_error_does_not_expose_reply() {
         let path = agent.session_path.clone();
         let before = std::fs::read(&path).unwrap();
         let (requests, _req_rx) = mpsc::unbounded_channel();
-        let first = bad_path.then(|| AgentEvent::TextDelta { content_index: 0, text: "reply".into() });
+        let first = bad_path.then(|| AgentEvent::TextDelta {
+            content_index: 0,
+            text: "reply".into(),
+        });
         if bad_path {
             agent.session_path = dir.to_path_buf(); // opening a directory for append fails
         }
-        agent.provider = Box::new(ChatMock { first, fail, hold: bad_path, requests });
+        agent.provider = Box::new(ChatMock {
+            first,
+            fail,
+            hold: bad_path,
+            requests,
+        });
         let (tx, mut rx) = mpsc::channel(16);
         let (_steer_tx, steer_rx) = mpsc::channel(2);
-        let result = tokio::time::timeout(std::time::Duration::from_secs(3), agent.run_chat_turn(
-            "not committed", &tx, tokio_util::sync::CancellationToken::new(), steer_rx, ChatCommit::default(),
-        )).await.unwrap();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            agent.run_chat_turn(
+                "not committed",
+                &tx,
+                tokio_util::sync::CancellationToken::new(),
+                steer_rx,
+                ChatCommit::default(),
+            ),
+        )
+        .await
+        .unwrap();
         assert!(result.is_err());
         while let Ok(ev) = rx.try_recv() {
-            assert!(matches!(ev, AgentEvent::Start { .. } | AgentEvent::Done { .. })
-                || matches!(ev, AgentEvent::TextDelta { text, .. } if text.is_empty()));
+            assert!(
+                matches!(ev, AgentEvent::Start { .. } | AgentEvent::Done { .. })
+                    || matches!(ev, AgentEvent::TextDelta { text, .. } if text.is_empty())
+            );
         }
         assert_eq!(std::fs::read(&path).unwrap(), before);
         assert_eq!(agent.context.messages.len(), 1);
@@ -294,8 +404,16 @@ async fn ask_user_with_another_call_refuses_the_whole_batch() {
     let errors = agent
         .execute_tool_calls(
             vec![
-                ToolCall { id: "c1".into(), name: "ask_user".into(), arguments: ask_args() },
-                ToolCall { id: "c2".into(), name: "bash".into(), arguments: json!({"command": format!("touch {}", marker.display())}) },
+                ToolCall {
+                    id: "c1".into(),
+                    name: "ask_user".into(),
+                    arguments: ask_args(),
+                },
+                ToolCall {
+                    id: "c2".into(),
+                    name: "bash".into(),
+                    arguments: json!({"command": format!("touch {}", marker.display())}),
+                },
             ],
             &tx,
             None,
@@ -320,7 +438,11 @@ async fn ask_user_with_another_call_refuses_the_whole_batch() {
     assert!(tool_msgs[0].contains("only tool call"), "{tool_msgs:?}");
     assert!(tool_msgs[1].starts_with("not run"), "{tool_msgs:?}");
     let session = std::fs::read_to_string(&agent.session_path).unwrap();
-    assert_eq!(session.matches(r#""type":"tool_result""#).count(), 2, "{session}");
+    assert_eq!(
+        session.matches(r#""type":"tool_result""#).count(),
+        2,
+        "{session}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -332,13 +454,27 @@ async fn ask_user_alone_round_trips_through_the_ui_channel() {
     let ui = tokio::spawn(async move {
         let req = ask_rx.recv().await.unwrap();
         let mut m = std::collections::BTreeMap::new();
-        m.insert("q".to_string(), crate::tool::ask_user::Answer { selected: vec!["b".into()], other: None });
+        m.insert(
+            "q".to_string(),
+            crate::tool::ask_user::Answer {
+                selected: vec!["b".into()],
+                other: None,
+            },
+        );
         req.answer(crate::tool::ask_user::AskUserReply::Answered(m));
     });
     let (tx, mut rx) = mpsc::channel::<AgentEvent>(64);
     let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
     let errors = agent
-        .execute_tool_calls(vec![ToolCall { id: "c1".into(), name: "ask_user".into(), arguments: ask_args() }], &tx, None)
+        .execute_tool_calls(
+            vec![ToolCall {
+                id: "c1".into(),
+                name: "ask_user".into(),
+                arguments: ask_args(),
+            }],
+            &tx,
+            None,
+        )
         .await
         .unwrap();
     drop(tx);
@@ -347,7 +483,10 @@ async fn ask_user_alone_round_trips_through_the_ui_channel() {
     assert_eq!(errors, vec![false]);
     match agent.context.messages.last().unwrap() {
         crate::agent::context::ContextMessage::Tool { content, .. } => {
-            assert_eq!(content, r#"{"answers":{"q":{"other":null,"selected":["b"]}},"status":"answered"}"#);
+            assert_eq!(
+                content,
+                r#"{"answers":{"q":{"other":null,"selected":["b"]}},"status":"answered"}"#
+            );
         }
         other => panic!("{other:?}"),
     }
@@ -378,7 +517,15 @@ async fn ask_user_is_abandoned_when_the_turn_is_cancelled() {
     let (tx, mut rx) = mpsc::channel::<AgentEvent>(64);
     let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
     let errors = agent
-        .execute_tool_calls(vec![ToolCall { id: "c1".into(), name: "ask_user".into(), arguments: ask_args() }], &tx, Some(ct))
+        .execute_tool_calls(
+            vec![ToolCall {
+                id: "c1".into(),
+                name: "ask_user".into(),
+                arguments: ask_args(),
+            }],
+            &tx,
+            Some(ct),
+        )
         .await
         .unwrap();
     drop(tx);
@@ -567,9 +714,7 @@ async fn tool_execution_end_hook_can_transform_result() {
     let last = agent.context.messages.last().expect("message in context");
     match last {
         crate::agent::context::ContextMessage::Tool {
-            content,
-            is_error,
-            ..
+            content, is_error, ..
         } => {
             assert!(
                 content.contains("[REDACTED]"),
@@ -590,7 +735,10 @@ async fn tool_execution_end_hook_can_transform_result() {
     // Drain channel — the renderer also gets the rewritten content.
     let mut found_redacted = false;
     while let Some(ev) = rx.recv().await {
-        if let AgentEvent::ToolResult { content, is_error, .. } = &ev {
+        if let AgentEvent::ToolResult {
+            content, is_error, ..
+        } = &ev
+        {
             if content.contains("[REDACTED]") {
                 found_redacted = true;
                 assert!(is_error, "renderer event should reflect is_error flip");
@@ -742,10 +890,7 @@ async fn compaction_delivers_both_of_its_events() {
     }
     impl EventHandler for Recorder {
         fn handle_event(&self, event: &str, payload: &str) {
-            self.seen
-                .lock()
-                .unwrap()
-                .push(format!("{event}:{payload}"));
+            self.seen.lock().unwrap().push(format!("{event}:{payload}"));
         }
     }
 
@@ -804,7 +949,8 @@ async fn compaction_delivers_both_of_its_events() {
 
     let seen = recorder.seen.lock().unwrap().clone();
     assert!(
-        seen.iter().any(|e| e.starts_with("session_before_compact:")),
+        seen.iter()
+            .any(|e| e.starts_with("session_before_compact:")),
         "session_before_compact not delivered; got {seen:?}"
     );
     assert!(
@@ -841,9 +987,7 @@ impl Provider for SteppedProviderForEvents {
         _ctx: &Context,
         tx: mpsc::Sender<AgentEvent>,
     ) -> Result<Usage, String> {
-        let step = self
-            .step
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let step = self.step.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let _ = tx
             .send(AgentEvent::Start {
                 message_id: "m".into(),
@@ -1070,12 +1214,24 @@ async fn session_recall_reads_the_running_session_only() {
     assert!(!out.is_error, "{}", out.content);
     assert!(out.content.contains("marker-alpha"), "{}", out.content);
     // The query names both markers; only this session's entry matches.
-    assert!(!out.content.contains("their"), "another session leaked in: {}", out.content);
-    assert!(!out.content.contains(&*dir.to_string_lossy()), "path leaked: {}", out.content);
+    assert!(
+        !out.content.contains("their"),
+        "another session leaked in: {}",
+        out.content
+    );
+    assert!(
+        !out.content.contains(&*dir.to_string_lossy()),
+        "path leaked: {}",
+        out.content
+    );
 
     let out = call(PathBuf::new()).await;
     assert!(out.is_error, "{}", out.content);
-    assert!(out.content.contains("no session history is available"), "{}", out.content);
+    assert!(
+        out.content.contains("no session history is available"),
+        "{}",
+        out.content
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1166,7 +1322,7 @@ async fn a_blocking_hook_still_delivers_the_event_to_subscribers() {
             tool_exec_mode: crate::config::ToolExecMode::default(),
             tool_exec_overrides: Default::default(),
             plugin_commands: Vec::new(),
-        plugin_grants: Vec::new(),
+            plugin_grants: Vec::new(),
             event_subscribers: subs,
             prompt_overrides: crate::agent::prompt_override::PromptOverrides::default(),
             system_base: None,
@@ -1333,7 +1489,10 @@ async fn before_agent_start_hook_can_transform_prompt() {
     };
 
     let (tx, _rx) = mpsc::channel::<AgentEvent>(64);
-    agent.run_turn("original prompt", &tx, None, None).await.unwrap();
+    agent
+        .run_turn("original prompt", &tx, None, None)
+        .await
+        .unwrap();
 
     let user_text = agent
         .context
@@ -1390,8 +1549,7 @@ async fn before_agent_start_output_feeds_input() {
         before_agent_start: vec![HookConfig {
             matcher: "*".into(),
             kind: "command".into(),
-            command: r#"echo '{"decision":"allow","updated_input":{"prompt":"FROM_BAS"}}'"#
-                .into(),
+            command: r#"echo '{"decision":"allow","updated_input":{"prompt":"FROM_BAS"}}'"#.into(),
             timeout: 2000,
         }],
         input: vec![HookConfig {
@@ -1633,10 +1791,9 @@ async fn cancelled_parallel_batch_writes_one_result_per_call() {
             tool_exec_mode: mode,
             tool_exec_overrides: Default::default(),
             plugin_commands: Vec::new(),
-        plugin_grants: Vec::new(),
+            plugin_grants: Vec::new(),
             event_subscribers: Default::default(),
-            prompt_overrides:
-                crate::agent::prompt_override::PromptOverrides::default(),
+            prompt_overrides: crate::agent::prompt_override::PromptOverrides::default(),
             system_base: None,
         };
 
@@ -1749,11 +1906,15 @@ async fn cancelled_turn_keeps_pending_steers_as_follow_ups() {
     // `run_turn` takes its very first early return.
     let (steer_tx, steer_rx) = mpsc::channel::<SteerMessage>(8);
     steer_tx
-        .send(SteerMessage::Steering { text: "first".into() })
+        .send(SteerMessage::Steering {
+            text: "first".into(),
+        })
         .await
         .unwrap();
     steer_tx
-        .send(SteerMessage::Steering { text: "second".into() })
+        .send(SteerMessage::Steering {
+            text: "second".into(),
+        })
         .await
         .unwrap();
     let ct = tokio_util::sync::CancellationToken::new();
@@ -1911,7 +2072,9 @@ async fn run_turn_cancel_drops_stream_and_marks_context_aborted() {
     });
 
     let start = std::time::Instant::now();
-    let out = agent.run_turn("do something forever", &tx, Some(ct), None).await;
+    let out = agent
+        .run_turn("do something forever", &tx, Some(ct), None)
+        .await;
     canceller.await.ok();
     let elapsed = start.elapsed();
 
@@ -2067,8 +2230,14 @@ async fn compact_now_emits_start_and_end_when_tx_provided() {
                 assert!(replaced_count > 0);
                 assert!(chars_before > 0);
                 assert!(chars_after > 0);
-                assert!(chars_after < chars_before, "compaction should reduce context size");
-                assert!(usage.is_some(), "used_llm=true should carry the summarization call's usage");
+                assert!(
+                    chars_after < chars_before,
+                    "compaction should reduce context size"
+                );
+                assert!(
+                    usage.is_some(),
+                    "used_llm=true should carry the summarization call's usage"
+                );
                 got_end = true;
             }
             _ => {}
@@ -2534,11 +2703,15 @@ fn load_session_restores_the_last_explicit_thinking_level() {
     let cwd = tempfile::tempdir().unwrap();
     let (path, _) = crate::session::new_session(cwd.path(), "m", "http://x").unwrap();
     for (to, expected) in [(Some("high"), Some(ThinkingLevel::High)), (None, None)] {
-        crate::session::append_entry(&path, &SessionEntry::ThinkingChange {
-            timestamp: time::now_iso8601(),
-            from: None,
-            to: to.map(str::to_owned),
-        }).unwrap();
+        crate::session::append_entry(
+            &path,
+            &SessionEntry::ThinkingChange {
+                timestamp: time::now_iso8601(),
+                from: None,
+                to: to.map(str::to_owned),
+            },
+        )
+        .unwrap();
         let loaded = Agent::load_session(&path, cwd.path()).unwrap();
         assert_eq!(loaded.context.thinking, expected);
     }
@@ -2995,7 +3168,12 @@ fn load_session_replays_tool_calls() {
     let agent = Agent::load_session(&path, &cwd).expect("load");
 
     // Expected: [User, Assistant(Text+ToolCall), Tool(result), Assistant(Text)]
-    assert_eq!(agent.context.messages.len(), 4, "messages: {:#?}", agent.context.messages);
+    assert_eq!(
+        agent.context.messages.len(),
+        4,
+        "messages: {:#?}",
+        agent.context.messages
+    );
 
     match &agent.context.messages[1] {
         ContextMessage::Assistant { content } => {
@@ -3104,11 +3282,18 @@ async fn a_round_that_produces_nothing_errors_even_after_earlier_text() {
             tx: mpsc::Sender<AgentEvent>,
         ) -> Result<Usage, String> {
             let step = self.step.fetch_add(1, Ordering::SeqCst);
-            let _ = tx.send(AgentEvent::Start { message_id: "m".into() }).await;
+            let _ = tx
+                .send(AgentEvent::Start {
+                    message_id: "m".into(),
+                })
+                .await;
             match step {
                 0 => {
                     let _ = tx
-                        .send(AgentEvent::TextDelta { content_index: 0, text: "first".into() })
+                        .send(AgentEvent::TextDelta {
+                            content_index: 0,
+                            text: "first".into(),
+                        })
                         .await;
                     let _ = tx
                         .send(AgentEvent::ToolCall {
@@ -3151,7 +3336,9 @@ async fn a_round_that_produces_nothing_errors_even_after_earlier_text() {
     .unwrap();
     let mut agent = Agent {
         context: Context::default(),
-        provider: Box::new(CutProvider { step: Arc::new(AtomicUsize::new(0)) }),
+        provider: Box::new(CutProvider {
+            step: Arc::new(AtomicUsize::new(0)),
+        }),
         registry: ToolRegistry::standard(),
         session_path,
         session_id: uuid::v7().to_string(),
@@ -3189,14 +3376,23 @@ async fn a_round_that_produces_nothing_errors_even_after_earlier_text() {
     let res = agent.run_turn("go", &tx, None, None).await;
     drop(tx);
     let errors = drain.await.unwrap();
-    assert!(res.is_err(), "the turn must not end as if finished: {res:?}");
-    assert!(errors.iter().any(|e| e.contains("empty response")), "{errors:?}");
+    assert!(
+        res.is_err(),
+        "the turn must not end as if finished: {res:?}"
+    );
+    assert!(
+        errors.iter().any(|e| e.contains("empty response")),
+        "{errors:?}"
+    );
 }
 
 #[test]
 fn output_limit_note_says_the_reply_is_incomplete() {
     let n = output_limit_note(true);
-    assert!(n.contains("output-token limit") && n.contains("before writing any answer"), "{n}");
+    assert!(
+        n.contains("output-token limit") && n.contains("before writing any answer"),
+        "{n}"
+    );
     assert!(n.contains("continue"), "{n}");
     assert!(!output_limit_note(false).contains("before writing any answer"));
 }
@@ -3617,10 +3813,7 @@ async fn identical_failing_tool_calls_break_the_loop() {
     // Streak trips at 3 identical rounds — must fire well before
     // max_turns. Give a little slack for future tweaks: 5.
     let calls = call_counter.load(Ordering::SeqCst);
-    assert!(
-        calls <= 5,
-        "tripwire should fire in ≤5 rounds, got {calls}"
-    );
+    assert!(calls <= 5, "tripwire should fire in ≤5 rounds, got {calls}");
     assert!(
         calls >= 3,
         "tripwire should require ≥3 identical rounds before firing, got {calls}"
@@ -3646,7 +3839,11 @@ impl Provider for AlwaysToolProvider {
         tx: mpsc::Sender<AgentEvent>,
     ) -> Result<Usage, String> {
         let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let _ = tx.send(AgentEvent::Start { message_id: "m".into() }).await;
+        let _ = tx
+            .send(AgentEvent::Start {
+                message_id: "m".into(),
+            })
+            .await;
         let _ = tx
             .send(AgentEvent::ToolCall {
                 content_index: 0,
@@ -3657,15 +3854,27 @@ impl Provider for AlwaysToolProvider {
                 },
             })
             .await;
-        let usage = Usage { input_tokens: self.tokens, ..Usage::default() };
+        let usage = Usage {
+            input_tokens: self.tokens,
+            ..Usage::default()
+        };
         let _ = tx
-            .send(AgentEvent::Done { finish_reason: FinishReason::ToolCalls, usage: usage.clone() })
+            .send(AgentEvent::Done {
+                finish_reason: FinishReason::ToolCalls,
+                usage: usage.clone(),
+            })
             .await;
         Ok(usage)
     }
 }
 
-fn limit_agent(tokens: u32) -> (Agent, std::sync::Arc<std::sync::atomic::AtomicUsize>, crate::ScratchPath) {
+fn limit_agent(
+    tokens: u32,
+) -> (
+    Agent,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    crate::ScratchPath,
+) {
     let dir = tmp();
     let session_path = dir.join("limits.jsonl");
     std::fs::write(
@@ -3676,7 +3885,10 @@ fn limit_agent(tokens: u32) -> (Agent, std::sync::Arc<std::sync::atomic::AtomicU
     let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let agent = Agent {
         context: Context::default(),
-        provider: Box::new(AlwaysToolProvider { calls: calls.clone(), tokens }),
+        provider: Box::new(AlwaysToolProvider {
+            calls: calls.clone(),
+            tokens,
+        }),
         registry: ToolRegistry::standard(),
         session_path,
         session_id: uuid::v7().to_string(),
@@ -3762,7 +3974,11 @@ async fn run_scoped_limits_span_run_turn_calls() {
     // A further call must not reset the budget.
     let r = run_limited(&mut agent).await;
     assert!(r.is_ok());
-    assert_eq!(calls.load(SeqCst), 2, "no extra LLM calls after budget spent");
+    assert_eq!(
+        calls.load(SeqCst),
+        2,
+        "no extra LLM calls after budget spent"
+    );
     assert_eq!(agent.last_limit_hit(), Some("token_budget"));
     let _ = std::fs::remove_dir_all(&dir);
 
@@ -3802,25 +4018,35 @@ async fn steer_message_injected_as_user_turn() {
             tx: mpsc::Sender<AgentEvent>,
         ) -> Result<Usage, String> {
             let step = self.step.fetch_add(1, Ordering::SeqCst);
-            let _ = tx.send(AgentEvent::Start { message_id: "m".into() }).await;
+            let _ = tx
+                .send(AgentEvent::Start {
+                    message_id: "m".into(),
+                })
+                .await;
             match step {
                 0 => {
-                    let _ = tx.send(AgentEvent::TextDelta {
-                        content_index: 0,
-                        text: "first".into(),
-                    }).await;
-                    let _ = tx.send(AgentEvent::ToolCall {
-                        content_index: 0,
-                        call: ToolCall {
-                            id: "c1".into(),
-                            name: "bash".into(),
-                            arguments: json!({"command": "echo hi"}),
-                        },
-                    }).await;
-                    let _ = tx.send(AgentEvent::Done {
-                        finish_reason: FinishReason::ToolCalls,
-                        usage: Usage::default(),
-                    }).await;
+                    let _ = tx
+                        .send(AgentEvent::TextDelta {
+                            content_index: 0,
+                            text: "first".into(),
+                        })
+                        .await;
+                    let _ = tx
+                        .send(AgentEvent::ToolCall {
+                            content_index: 0,
+                            call: ToolCall {
+                                id: "c1".into(),
+                                name: "bash".into(),
+                                arguments: json!({"command": "echo hi"}),
+                            },
+                        })
+                        .await;
+                    let _ = tx
+                        .send(AgentEvent::Done {
+                            finish_reason: FinishReason::ToolCalls,
+                            usage: Usage::default(),
+                        })
+                        .await;
                 }
                 1 => {
                     // The steer message should now be in context
@@ -3837,14 +4063,18 @@ async fn steer_message_injected_as_user_turn() {
                         steer_present,
                         "steer message must be in context by iteration 2"
                     );
-                    let _ = tx.send(AgentEvent::TextDelta {
-                        content_index: 0,
-                        text: "done".into(),
-                    }).await;
-                    let _ = tx.send(AgentEvent::Done {
-                        finish_reason: FinishReason::Stop,
-                        usage: Usage::default(),
-                    }).await;
+                    let _ = tx
+                        .send(AgentEvent::TextDelta {
+                            content_index: 0,
+                            text: "done".into(),
+                        })
+                        .await;
+                    let _ = tx
+                        .send(AgentEvent::Done {
+                            finish_reason: FinishReason::Stop,
+                            usage: Usage::default(),
+                        })
+                        .await;
                 }
                 _ => unreachable!(),
             }
@@ -3896,11 +4126,16 @@ async fn steer_message_injected_as_user_turn() {
     // The real TUI sends it while the user types mid-turn; here
     // we just enqueue it before calling run_turn and let the
     // try_recv drain it on the second iteration boundary.
-    let _ = steer_tx.send(SteerMessage::Steering {
-        text: "hi steer".into(),
-    }).await;
+    let _ = steer_tx
+        .send(SteerMessage::Steering {
+            text: "hi steer".into(),
+        })
+        .await;
 
-    let final_text = agent.run_turn("go", &tx, None, Some(steer_rx)).await.expect("turn");
+    let final_text = agent
+        .run_turn("go", &tx, None, Some(steer_rx))
+        .await
+        .expect("turn");
     assert_eq!(final_text, "firstdone");
 
     // The steer must land in the context the model sees...
@@ -4080,13 +4315,17 @@ async fn follow_up_message_populates_pending() {
     let (steer_tx, steer_rx) = mpsc::channel::<SteerMessage>(32);
 
     // Enqueue a follow-up message before calling run_turn.
-    let _ = steer_tx.send(SteerMessage::FollowUp {
-        text: "next question".into(),
-    }).await;
+    let _ = steer_tx
+        .send(SteerMessage::FollowUp {
+            text: "next question".into(),
+        })
+        .await;
 
     let mut agent = Agent {
         context: Context::default(),
-        provider: Box::new(FakeProvider { response: "ok".into() }),
+        provider: Box::new(FakeProvider {
+            response: "ok".into(),
+        }),
         registry: ToolRegistry::standard(),
         session_path: session_path.clone(),
         session_id: uuid::v7().to_string(),
@@ -4112,7 +4351,10 @@ async fn follow_up_message_populates_pending() {
         event_subscribers: Default::default(),
     };
 
-    agent.run_turn("go", &tx, None, Some(steer_rx)).await.unwrap();
+    agent
+        .run_turn("go", &tx, None, Some(steer_rx))
+        .await
+        .unwrap();
 
     assert_eq!(
         agent.pending_follow_ups.front().map(String::as_str),
@@ -4545,9 +4787,21 @@ fn a_sequential_tool_anywhere_serializes_the_whole_batch() {
     let reg = ToolRegistry::standard();
     let cwd = tmp();
     let calls = vec![
-        ToolCall { id: "r".into(), name: "read".into(), arguments: json!({"path": "a"}) },
-        ToolCall { id: "b".into(), name: "bash".into(), arguments: json!({"command": "true"}) },
-        ToolCall { id: "g".into(), name: "grep".into(), arguments: json!({"pattern": "x"}) },
+        ToolCall {
+            id: "r".into(),
+            name: "read".into(),
+            arguments: json!({"path": "a"}),
+        },
+        ToolCall {
+            id: "b".into(),
+            name: "bash".into(),
+            arguments: json!({"command": "true"}),
+        },
+        ToolCall {
+            id: "g".into(),
+            name: "grep".into(),
+            arguments: json!({"pattern": "x"}),
+        },
     ];
     let groups = group_batch(&reg, &cwd, calls, &Default::default());
     assert_eq!(groups.len(), 1, "one group = serial; got {groups:?}");
@@ -4565,8 +4819,16 @@ fn a_batch_with_no_sequential_tool_still_groups_by_path() {
     let reg = ToolRegistry::standard();
     let cwd = tmp();
     let calls = vec![
-        ToolCall { id: "r".into(), name: "read".into(), arguments: json!({"path": "a"}) },
-        ToolCall { id: "g".into(), name: "grep".into(), arguments: json!({"pattern": "x"}) },
+        ToolCall {
+            id: "r".into(),
+            name: "read".into(),
+            arguments: json!({"path": "a"}),
+        },
+        ToolCall {
+            id: "g".into(),
+            name: "grep".into(),
+            arguments: json!({"pattern": "x"}),
+        },
     ];
     let groups = group_batch(&reg, &cwd, calls, &Default::default());
     assert_eq!(groups.len(), 2, "still concurrent; got {groups:?}");
@@ -4584,8 +4846,16 @@ fn a_user_override_outranks_the_tools_own_declaration() {
     let cwd = tmp();
     let bash_and_read = || {
         vec![
-            ToolCall { id: "b".into(), name: "bash".into(), arguments: json!({"command": "true"}) },
-            ToolCall { id: "r".into(), name: "read".into(), arguments: json!({"path": "a"}) },
+            ToolCall {
+                id: "b".into(),
+                name: "bash".into(),
+                arguments: json!({"command": "true"}),
+            },
+            ToolCall {
+                id: "r".into(),
+                name: "read".into(),
+                arguments: json!({"path": "a"}),
+            },
         ]
     };
 
@@ -4653,7 +4923,7 @@ fn group_by_mutation_key_shapes_the_batch() {
                 json!({"path": "a.txt", "oldText": "x", "newText": "w"}),
             ),
         ],
-        &bash_parallel
+        &bash_parallel,
     );
 
     let ids: Vec<Vec<&str>> = groups
@@ -4705,7 +4975,7 @@ fn group_by_mutation_key_canonicalizes_mangled_tool_names() {
                 arguments: json!({"path": "a.txt", "oldText": "x", "newText": "y"}),
             },
         ],
-        &Default::default()
+        &Default::default(),
     );
 
     assert_eq!(groups.len(), 1, "mangled names must canonicalize and group");
@@ -4852,12 +5122,22 @@ impl Provider for OneQuietRound {
         _ctx: &Context,
         tx: mpsc::Sender<AgentEvent>,
     ) -> Result<Usage, String> {
-        let _ = tx.send(AgentEvent::Start { message_id: "m".into() }).await;
         let _ = tx
-            .send(AgentEvent::TextDelta { content_index: 0, text: "ok".into() })
+            .send(AgentEvent::Start {
+                message_id: "m".into(),
+            })
             .await;
         let _ = tx
-            .send(AgentEvent::Done { finish_reason: FinishReason::Stop, usage: Usage::default() })
+            .send(AgentEvent::TextDelta {
+                content_index: 0,
+                text: "ok".into(),
+            })
+            .await;
+        let _ = tx
+            .send(AgentEvent::Done {
+                finish_reason: FinishReason::Stop,
+                usage: Usage::default(),
+            })
             .await;
         Ok(Usage::default())
     }
@@ -4917,7 +5197,10 @@ async fn a_manual_steer_is_taken_at_the_model_boundary_and_emitted_once() {
 
     let (tx, mut rx) = mpsc::channel::<AgentEvent>(64);
     let mut agent = quiet_agent(&dir, &session_path);
-    agent.run_turn("go", &tx, None, Some(steer_rx)).await.expect("turn");
+    agent
+        .run_turn("go", &tx, None, Some(steer_rx))
+        .await
+        .expect("turn");
 
     assert!(ledger.is_empty(), "the pump's take consumed the message");
     let raw = std::fs::read_to_string(&session_path).expect("session file");
@@ -4970,7 +5253,10 @@ async fn a_steer_retrieved_before_the_boundary_is_not_delivered() {
 
     let (tx, mut rx) = mpsc::channel::<AgentEvent>(64);
     let mut agent = quiet_agent(&dir, &session_path);
-    agent.run_turn("go", &tx, None, Some(steer_rx)).await.expect("turn");
+    agent
+        .run_turn("go", &tx, None, Some(steer_rx))
+        .await
+        .expect("turn");
 
     let raw = std::fs::read_to_string(&session_path).expect("session file");
     assert!(

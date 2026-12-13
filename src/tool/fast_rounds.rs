@@ -63,7 +63,10 @@ struct Repo {
 
 fn repos() -> MutexGuard<'static, HashMap<PathBuf, Repo>> {
     static REPOS: OnceLock<Mutex<HashMap<PathBuf, Repo>>> = OnceLock::new();
-    REPOS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+    REPOS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
 }
 
 /// Fingerprint of the main tree as Git sees it: HEAD, the index/worktree
@@ -71,21 +74,41 @@ fn repos() -> MutexGuard<'static, HashMap<PathBuf, Repo>> {
 /// `None` when any part cannot be read.
 pub(crate) fn tree_state(repo: &Path) -> Option<u64> {
     let git = |args: &[&str]| -> Option<Vec<u8>> {
-        let out = Command::new("git").arg("-C").arg(repo).args(args).stderr(Stdio::null()).output().ok()?;
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(args)
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
         out.status.success().then_some(out.stdout)
     };
     let mut h = std::collections::hash_map::DefaultHasher::new();
     // An unborn HEAD is a state too.
-    git(&["rev-parse", "-q", "--verify", "HEAD"]).unwrap_or_default().hash(&mut h);
+    git(&["rev-parse", "-q", "--verify", "HEAD"])
+        .unwrap_or_default()
+        .hash(&mut h);
     git(&["status", "--porcelain=v1", "-z", "--untracked-files=all"])?.hash(&mut h);
-    git(&["diff", "HEAD", "--binary"]).or_else(|| git(&["diff", "--binary"]))?.hash(&mut h);
+    git(&["diff", "HEAD", "--binary"])
+        .or_else(|| git(&["diff", "--binary"]))?
+        .hash(&mut h);
     let untracked = git(&["ls-files", "-o", "--exclude-standard", "-z"])?;
     if !untracked.is_empty() {
         use std::io::Write as _;
-        let paths: Vec<u8> = untracked.split(|b| *b == 0).filter(|p| !p.is_empty())
-            .flat_map(|p| p.iter().copied().chain(*b"\n")).collect();
-        let mut child = Command::new("git").arg("-C").arg(repo).args(["hash-object", "--stdin-paths"])
-            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+        let paths: Vec<u8> = untracked
+            .split(|b| *b == 0)
+            .filter(|p| !p.is_empty())
+            .flat_map(|p| p.iter().copied().chain(*b"\n"))
+            .collect();
+        let mut child = Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["hash-object", "--stdin-paths"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
         child.stdin.take()?.write_all(&paths).ok()?;
         let out = child.wait_with_output().ok()?;
         if !out.status.success() {
@@ -107,7 +130,10 @@ pub(crate) struct Lease {
 
 impl std::fmt::Debug for Lease {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Lease").field("repo", &self.repo).field("watch", &self.watch.is_some()).finish()
+        f.debug_struct("Lease")
+            .field("repo", &self.repo)
+            .field("watch", &self.watch.is_some())
+            .finish()
     }
 }
 
@@ -121,7 +147,10 @@ impl Lease {
         if outbox.is_some() {
             st.outbox = outbox;
         }
-        Self { repo: repo.to_path_buf(), watch: None }
+        Self {
+            repo: repo.to_path_buf(),
+            watch: None,
+        }
     }
 
     /// Watch the main tree for direct edits by this activity (blocking:
@@ -141,13 +170,22 @@ impl Lease {
     /// outlives the worker that started it).
     pub(crate) fn share(&self) -> Self {
         repos().entry(self.repo.clone()).or_default().active += 1;
-        Self { repo: self.repo.clone(), watch: None }
+        Self {
+            repo: self.repo.clone(),
+            watch: None,
+        }
     }
 
     /// A merge landed on the main tree during this activity.
     pub(crate) fn merged(&self, agent_dir: Option<&Path>) {
-        repos().entry(self.repo.clone()).or_default().landed
-            .push(Landed { dir: agent_dir.map(Path::to_path_buf), direct: false });
+        repos()
+            .entry(self.repo.clone())
+            .or_default()
+            .landed
+            .push(Landed {
+                dir: agent_dir.map(Path::to_path_buf),
+                direct: false,
+            });
     }
 }
 
@@ -159,7 +197,9 @@ impl Drop for Lease {
             (before.is_none() || after.is_none() || before != after).then_some(dir)
         });
         let mut repos = repos();
-        let Some(st) = repos.get_mut(&self.repo) else { return };
+        let Some(st) = repos.get_mut(&self.repo) else {
+            return;
+        };
         if let Some(dir) = direct {
             st.landed.push(Landed { dir, direct: true });
         }
@@ -193,7 +233,11 @@ fn describe(changes: &[Landed]) -> String {
         s.push_str(&format!(" and {direct} direct change(s)"));
     }
     let mut ids: Vec<String> = Vec::new();
-    for id in changes.iter().filter_map(|c| c.dir.as_deref()?.file_name()).map(|n| n.to_string_lossy().into_owned()) {
+    for id in changes
+        .iter()
+        .filter_map(|c| c.dir.as_deref()?.file_name())
+        .map(|n| n.to_string_lossy().into_owned())
+    {
         if !ids.contains(&id) {
             ids.push(id);
         }
@@ -208,7 +252,10 @@ fn outcome(v: &crate::worktree::VerifyResult) -> String {
     if v.ok {
         format!("passed ({})", v.detail)
     } else {
-        format!("FAILED — changes were already merged; no rollback was performed. {}", v.detail)
+        format!(
+            "FAILED — changes were already merged; no rollback was performed. {}",
+            v.detail
+        )
     }
 }
 
@@ -217,20 +264,27 @@ fn run_round(repo: PathBuf) {
     loop {
         let (check, outbox) = {
             let mut repos = repos();
-            let Some(st) = repos.get_mut(&repo) else { return };
+            let Some(st) = repos.get_mut(&repo) else {
+                return;
+            };
             let landed = std::mem::take(&mut st.landed);
             st.round.extend(landed);
             let Some(check) = st.check.clone() else {
                 st.verifying = false;
                 return;
             };
-            (check, st.outbox.clone().or_else(crate::agent_registry::global))
+            (
+                check,
+                st.outbox.clone().or_else(crate::agent_registry::global),
+            )
         };
         let started = Instant::now();
         let v = crate::worktree::run_verify(&check.command, &repo, check.timeout);
         let ms = duration_ms(started.elapsed());
         let mut repos = repos();
-        let Some(st) = repos.get_mut(&repo) else { return };
+        let Some(st) = repos.get_mut(&repo) else {
+            return;
+        };
         if !st.landed.is_empty() {
             // Superseded: the tree changed under the check.
             let line = format!(
@@ -258,13 +312,18 @@ fn run_round(repo: PathBuf) {
             repos.remove(&repo);
         }
         drop(repos);
-        let timings = LifecycleTimings { postbatch_verify_ms: Some(ms), ..Default::default() };
+        let timings = LifecycleTimings {
+            postbatch_verify_ms: Some(ms),
+            ..Default::default()
+        };
         for dir in changes.iter().filter_map(|c| c.dir.as_deref()) {
             timings.publish(dir, POSTBATCH_TIMING);
         }
         let line = format!(
             "[integration verify, Economy round] main tree {} after {}: {} [{ms} ms]",
-            repo.display(), describe(&changes), outcome(&v)
+            repo.display(),
+            describe(&changes),
+            outcome(&v)
         );
         if let Some(reg) = outbox {
             reg.push_entry(line);

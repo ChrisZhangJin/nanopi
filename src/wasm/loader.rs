@@ -41,15 +41,15 @@ use crate::agent::context::ToolSpec;
 use crate::tool::ToolOutput;
 use crate::wasm::host::WasmExecuteBridge;
 
+mod bridge;
 mod gates;
 mod host_fs;
 mod http;
-mod bridge;
 
-use self::{gates::*, host_fs::*, http::*, bridge::*};
+use self::{bridge::*, gates::*, host_fs::*, http::*};
 
-pub use self::http::allowlist_allows_any_host;
 pub use self::bridge::MAX_ACTION_PAYLOAD;
+pub use self::http::allowlist_allows_any_host;
 
 /// Per-plugin host state carried in the wasmtime `Store`. Host
 /// functions read their capability gates from here.
@@ -173,10 +173,7 @@ impl PluginEngine {
     /// hang breaker in milliseconds rather than waiting out the real
     /// half-minute budget. Private: the shipped configuration is the
     /// one above, and a caller has no reason to pick a different one.
-    fn with_epoch(
-        tick: std::time::Duration,
-        budget_ticks: u64,
-    ) -> Result<Self, String> {
+    fn with_epoch(tick: std::time::Duration, budget_ticks: u64) -> Result<Self, String> {
         let mut config = Config::new();
         config.wasm_component_model(true);
         // The component model lowers into reference types, so this is
@@ -187,13 +184,13 @@ impl PluginEngine {
         // Conservative resource caps — a runaway plugin should not
         // allocate gigabytes of linear memory.
         config.max_wasm_stack(512 * 1024); // 512 KiB
-        // Epoch interruption is the only thing standing between a
-        // plugin containing `loop {}` and a permanently wedged nanopi.
-        // `max_wasm_stack` bounds recursion, not iteration, and the
-        // guest holds a real OS thread (see `WasmTool::execute`), so
-        // there is nothing else to cancel it — Esc cannot reach inside
-        // guest code. Instrumentation is inserted at compile time,
-        // which is why it belongs on the Config rather than per-call.
+                                           // Epoch interruption is the only thing standing between a
+                                           // plugin containing `loop {}` and a permanently wedged nanopi.
+                                           // `max_wasm_stack` bounds recursion, not iteration, and the
+                                           // guest holds a real OS thread (see `WasmTool::execute`), so
+                                           // there is nothing else to cancel it — Esc cannot reach inside
+                                           // guest code. Instrumentation is inserted at compile time,
+                                           // which is why it belongs on the Config rather than per-call.
         config.epoch_interruption(true);
         // Silence `libunwind: __unw_add_dynamic_fde: bad fde: FDE is
         // really a CIE` on the static musl build.
@@ -211,8 +208,8 @@ impl PluginEngine {
         // Not on Windows: there the ABI requires the unwind tables.
         #[cfg(not(windows))]
         config.native_unwind_info(false);
-        let engine = Engine::new(&config)
-            .map_err(|e| format!("wasmtime engine init failed: {e}"))?;
+        let engine =
+            Engine::new(&config).map_err(|e| format!("wasmtime engine init failed: {e}"))?;
         let this = Self {
             engine,
             budget_ticks,
@@ -290,15 +287,12 @@ impl PluginEngine {
             .root()
             .func_wrap(
                 "host-fs-read",
-                |store: wasmtime::StoreContextMut<'_, PluginState>,
-                 (path,): (String,)| {
+                |store: wasmtime::StoreContextMut<'_, PluginState>, (path,): (String,)| {
                     let state = store.data();
                     if !state.allow_fs {
-                        return Ok((
-                            "error: filesystem access denied (set allow_fs = true \
+                        return Ok(("error: filesystem access denied (set allow_fs = true \
                              on this plugin's [[extensions]] entry)"
-                                .to_string(),
-                        ));
+                            .to_string(),));
                     }
                     let resolved = match resolve_readable(&state.cwd, &path) {
                         Ok(p) => p,
@@ -321,8 +315,7 @@ impl PluginEngine {
             .root()
             .func_wrap(
                 "host-http-get",
-                |store: wasmtime::StoreContextMut<'_, PluginState>,
-                 (url,): (String,)| {
+                |store: wasmtime::StoreContextMut<'_, PluginState>, (url,): (String,)| {
                     let state = store.data();
                     // GATE ORDER IS LOAD-BEARING. The capability
                     // switch comes first: checking the allowlist
@@ -330,11 +323,9 @@ impl PluginEngine {
                     // allowlist is wrong when the real problem is
                     // that network access is off entirely.
                     if !state.allow_network {
-                        return Ok((
-                            "error: network access denied (set allow_network = true \
+                        return Ok(("error: network access denied (set allow_network = true \
                              on this plugin's [[extensions]] entry)"
-                                .to_string(),
-                        ));
+                            .to_string(),));
                     }
                     // Then the per-host check. The empty-allowlist
                     // case lands here too, which is why the wording
@@ -369,8 +360,7 @@ impl PluginEngine {
             .root()
             .func_wrap(
                 "host-store-get",
-                |store: wasmtime::StoreContextMut<'_, PluginState>,
-                 (key,): (String,)| {
+                |store: wasmtime::StoreContextMut<'_, PluginState>, (key,): (String,)| {
                     let state = store.data();
                     Ok((store_get_gated(state.allow_store, &state.store, &key),))
                 },
@@ -403,8 +393,7 @@ impl PluginEngine {
             .root()
             .func_wrap(
                 "host-notify",
-                |store: wasmtime::StoreContextMut<'_, PluginState>,
-                 (text,): (String,)| {
+                |store: wasmtime::StoreContextMut<'_, PluginState>, (text,): (String,)| {
                     let state = store.data();
                     // A suppressed or truncated line reports as an
                     // error. Returning `""` there would tell the plugin
@@ -430,8 +419,7 @@ impl PluginEngine {
             .root()
             .func_wrap(
                 "host-set-context",
-                |store: wasmtime::StoreContextMut<'_, PluginState>,
-                 (text,): (String,)| {
+                |store: wasmtime::StoreContextMut<'_, PluginState>, (text,): (String,)| {
                     let state = store.data();
                     Ok((set_context_gated(
                         state.allow_context,
@@ -562,12 +550,7 @@ impl PluginEngine {
         // loudly at load time rather than silently registering nothing.
         let list_tools = instance
             .get_typed_func::<(), (String,)>(&mut store, "list-tools")
-            .map_err(|e| {
-                format!(
-                    "{} does not export `list-tools`: {e}",
-                    wasm_path.display()
-                )
-            })?;
+            .map_err(|e| format!("{} does not export `list-tools`: {e}", wasm_path.display()))?;
         // Arm the budget before every guest call. The deadline is
         // relative to the current epoch and is consumed once reached,
         // so it has to be re-armed each time — and with

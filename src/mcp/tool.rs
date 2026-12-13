@@ -27,9 +27,7 @@ use serde_json::{json, Map, Value};
 
 use crate::agent::context::ToolSpec;
 use crate::mcp::client::{ClientError, McpClient};
-use crate::mcp::protocol::{
-    CallToolResult, ContentBlock, ResourceContents, Tool as McpToolDef,
-};
+use crate::mcp::protocol::{CallToolResult, ContentBlock, ResourceContents, Tool as McpToolDef};
 use crate::tool::{
     ExecutionMode, ImageAttachment, Tool, ToolContext, ToolError, ToolOutput, ToolSource,
     MCP_TOOL_PREFIX,
@@ -125,7 +123,11 @@ fn sanitise(part: &str) -> String {
 /// same bytes.
 fn fnv1a32(server: &str, tool: &str) -> u32 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in server.bytes().chain(std::iter::once(0xff)).chain(tool.bytes()) {
+    for b in server
+        .bytes()
+        .chain(std::iter::once(0xff))
+        .chain(tool.bytes())
+    {
         h ^= u64::from(b);
         h = h.wrapping_mul(0x0000_0100_0000_01b3);
     }
@@ -253,7 +255,10 @@ impl Tool for McpTool {
     }
 
     fn source(&self) -> ToolSource {
-        ToolSource::Mcp { server: self.server.clone(), endpoint: self.endpoint.clone() }
+        ToolSource::Mcp {
+            server: self.server.clone(),
+            endpoint: self.endpoint.clone(),
+        }
     }
 
     /// **Sequential, unless the server declares `readOnlyHint`.**
@@ -317,45 +322,47 @@ impl Tool for McpTool {
             }
         };
 
-        Ok(match self.client.call_tool(&self.remote_name, arguments).await {
-            Ok(result) => to_tool_output(result),
-            Err(ClientError::Rpc(e)) => failure(
-                "rpc",
-                format!(
-                    "MCP server \"{}\" rejected the call to \"{}\": {}",
-                    self.server,
-                    self.remote_name,
-                    elide(&e.to_string(), ERROR_DETAIL_BYTES)
+        Ok(
+            match self.client.call_tool(&self.remote_name, arguments).await {
+                Ok(result) => to_tool_output(result),
+                Err(ClientError::Rpc(e)) => failure(
+                    "rpc",
+                    format!(
+                        "MCP server \"{}\" rejected the call to \"{}\": {}",
+                        self.server,
+                        self.remote_name,
+                        elide(&e.to_string(), ERROR_DETAIL_BYTES)
+                    ),
+                    Some(e.code),
                 ),
-                Some(e.code),
-            ),
-            // The message already names the server and carries only the
-            // headline of its failure; the stderr tail stays out of the
-            // model's context (see `ClientError::NotReady`).
-            Err(e @ ClientError::NotReady { .. }) => {
-                failure("not_ready", elide(&e.to_string(), ERROR_DETAIL_BYTES), None)
-            }
-            Err(ClientError::Transport(e)) => failure(
-                "transport",
-                format!(
-                    "MCP server \"{}\" failed during the call to \"{}\": {}",
-                    self.server,
-                    self.remote_name,
-                    elide(&e.to_string(), ERROR_DETAIL_BYTES)
+                // The message already names the server and carries only the
+                // headline of its failure; the stderr tail stays out of the
+                // model's context (see `ClientError::NotReady`).
+                Err(e @ ClientError::NotReady { .. }) => {
+                    failure("not_ready", elide(&e.to_string(), ERROR_DETAIL_BYTES), None)
+                }
+                Err(ClientError::Transport(e)) => failure(
+                    "transport",
+                    format!(
+                        "MCP server \"{}\" failed during the call to \"{}\": {}",
+                        self.server,
+                        self.remote_name,
+                        elide(&e.to_string(), ERROR_DETAIL_BYTES)
+                    ),
+                    None,
                 ),
-                None,
-            ),
-            Err(ClientError::Protocol(m)) => failure(
-                "protocol",
-                format!(
-                    "MCP server \"{}\" sent an unusable reply to \"{}\": {}",
-                    self.server,
-                    self.remote_name,
-                    elide(&m, ERROR_DETAIL_BYTES)
+                Err(ClientError::Protocol(m)) => failure(
+                    "protocol",
+                    format!(
+                        "MCP server \"{}\" sent an unusable reply to \"{}\": {}",
+                        self.server,
+                        self.remote_name,
+                        elide(&m, ERROR_DETAIL_BYTES)
+                    ),
+                    None,
                 ),
-                None,
-            ),
-        })
+            },
+        )
     }
 }
 
@@ -369,7 +376,12 @@ pub(crate) fn failure(kind: &str, message: String, code: Option<i32>) -> ToolOut
     if let Some(code) = code {
         meta["code"] = json!(code);
     }
-    ToolOutput { content: message, is_error: true, metadata: Some(meta), images: Vec::new() }
+    ToolOutput {
+        content: message,
+        is_error: true,
+        metadata: Some(meta),
+        images: Vec::new(),
+    }
 }
 
 pub(crate) fn json_kind(v: &Value) -> &'static str {
@@ -454,7 +466,11 @@ const RENDERABLE_IMAGE_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/gif
 /// can run to megabytes, and a borrow here would mean cloning every one
 /// of them into the `ImageAttachment`.
 pub fn to_tool_output(result: CallToolResult) -> ToolOutput {
-    let CallToolResult { content, structured_content, is_error } = result;
+    let CallToolResult {
+        content,
+        structured_content,
+        is_error,
+    } = result;
 
     let mut segments: Vec<String> = Vec::new();
     let mut images: Vec<ImageAttachment> = Vec::new();
@@ -479,8 +495,7 @@ pub fn to_tool_output(result: CallToolResult) -> ToolOutput {
         if let Some(value) = &structured_content {
             segments.push(format!(
                 "[structured output]\n{}",
-                serde_json::to_string_pretty(value)
-                    .unwrap_or_else(|_| value.to_string())
+                serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string())
             ));
         }
     }
@@ -512,7 +527,12 @@ pub fn to_tool_output(result: CallToolResult) -> ToolOutput {
         cap(joined)
     };
 
-    ToolOutput { content, is_error, metadata: structured_content, images }
+    ToolOutput {
+        content,
+        is_error,
+        metadata: structured_content,
+        images,
+    }
 }
 
 /// Render one block to text, pushing any model-renderable image onto
@@ -525,7 +545,9 @@ fn render_block(block: ContentBlock, images: &mut Vec<ImageAttachment>) -> Strin
     match block {
         ContentBlock::Text { text, .. } => text,
 
-        ContentBlock::Image { data, mime_type, .. } => {
+        ContentBlock::Image {
+            data, mime_type, ..
+        } => {
             let media_type = RENDERABLE_IMAGE_TYPES
                 .iter()
                 .find(|t| t.eq_ignore_ascii_case(&mime_type));
@@ -547,9 +569,9 @@ fn render_block(block: ContentBlock, images: &mut Vec<ImageAttachment>) -> Strin
                     data.len(),
                     MAX_IMAGE_BASE64
                 ),
-                None => format!(
-                    "[image omitted: {mime_type} is not a media type this model accepts]"
-                ),
+                None => {
+                    format!("[image omitted: {mime_type} is not a media type this model accepts]")
+                }
             }
         }
 
@@ -558,7 +580,9 @@ fn render_block(block: ContentBlock, images: &mut Vec<ImageAttachment>) -> Strin
         // note is the whole mapping, and it has to exist: a transcription
         // tool whose audio vanished silently would read as a tool that
         // returned nothing.
-        ContentBlock::Audio { data, mime_type, .. } => {
+        ContentBlock::Audio {
+            data, mime_type, ..
+        } => {
             format!(
                 "[audio omitted: {mime_type}, {} bytes — nanopi cannot send audio to the model]",
                 decoded_len(&data)
@@ -569,7 +593,14 @@ fn render_block(block: ContentBlock, images: &mut Vec<ImageAttachment>) -> Strin
         // calls, so there is nothing to dereference it with; the uri is
         // still worth surfacing because the model may be able to reach
         // it by other means (a `read`, a `bash` curl).
-        ContentBlock::ResourceLink { uri, name, title, description, mime_type, .. } => {
+        ContentBlock::ResourceLink {
+            uri,
+            name,
+            title,
+            description,
+            mime_type,
+            ..
+        } => {
             let mut s = format!("[resource link: {name} <{uri}>");
             if let Some(mime) = &mime_type {
                 s.push_str(&format!(", {mime}"));
@@ -593,9 +624,15 @@ fn render_block(block: ContentBlock, images: &mut Vec<ImageAttachment>) -> Strin
         // the bare type name: a block nanopi has no arm for may still be
         // one the model can read.
         ContentBlock::Unknown(value) => {
-            let kind = value.get("type").and_then(serde_json::Value::as_str).unwrap_or("unknown");
+            let kind = value
+                .get("type")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("unknown");
             let body = serde_json::to_string(&value).unwrap_or_else(|_| value.to_string());
-            format!("[unsupported content: {kind}]\n{}", elide(&body, UNKNOWN_BLOCK_BYTES))
+            format!(
+                "[unsupported content: {kind}]\n{}",
+                elide(&body, UNKNOWN_BLOCK_BYTES)
+            )
         }
     }
 }
@@ -609,7 +646,14 @@ const UNKNOWN_BLOCK_BYTES: usize = 2_000;
 /// An embedded resource: the server already inlined the body, so unlike
 /// a `resource_link` there is something to show.
 fn render_resource(resource: ResourceContents) -> String {
-    let ResourceContents { uri, name, title, mime_type, text, blob } = resource;
+    let ResourceContents {
+        uri,
+        name,
+        title,
+        mime_type,
+        text,
+        blob,
+    } = resource;
     let label = name.or(title).unwrap_or_else(|| uri.clone());
     let mime = mime_type.map(|m| format!(", {m}")).unwrap_or_default();
 

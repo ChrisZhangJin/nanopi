@@ -222,12 +222,20 @@ fn cli_lists_refreshes_tests_and_removes_without_exposing_credentials() {
     std::fs::write(home.path().join("accounts.toml"), format!("# keep this comment\n[accounts.work]\nbase_url = {:?}\nvendor = 'openai'\nkey = 'dummy-test-key'\n", cfg.base_url)).unwrap();
     for (args, want, ok) in [
         (&["account"][..], "untested", true),
-        (&["account", "show", "work"][..], "health is from recent real requests", true),
+        (
+            &["account", "show", "work"][..],
+            "health is from recent real requests",
+            true,
+        ),
         (&["models", "work", "--refresh"][..], "org/a", true),
         (&["models", "work"][..], "cache", true),
         (&["account", "test", "work"][..], "HTTP 401", false),
         (&["account", "list"][..], "down", true),
-        (&["account", "show", "work"][..], "Last discovery attempt failed", true),
+        (
+            &["account", "show", "work"][..],
+            "Last discovery attempt failed",
+            true,
+        ),
         (&["account", "remove", "work"][..], "removed", true),
     ] {
         let output = cli(home.path(), args);
@@ -282,7 +290,10 @@ fn account_only_wizard_probes_discovers_and_does_not_create_profile() {
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(!stdout.contains("model ["), "no model question: {stdout}");
-    assert!(stdout.contains(&format!("Probing GET {}/v1/models …", server.origin)), "{stdout}");
+    assert!(
+        stdout.contains(&format!("Probing GET {}/v1/models …", server.origin)),
+        "{stdout}"
+    );
     assert!(stdout.contains("probe OK · 1 chat models"), "{stdout}");
     assert!(stdout.contains("1 models (api)"), "{stdout}");
     let store = AccountStore::load_in(home.path()).unwrap();

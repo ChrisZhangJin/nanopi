@@ -33,7 +33,11 @@ fn write_brief(agent_dir: &std::path::Path, id: &str, state: &str, run_id: &str)
         branch: None,
         name: None,
     };
-    std::fs::write(agent_dir.join("brief.md"), render_brief_with_meta(&spec, &meta)).unwrap();
+    std::fs::write(
+        agent_dir.join("brief.md"),
+        render_brief_with_meta(&spec, &meta),
+    )
+    .unwrap();
 }
 
 /// D-06: a run left `running` on disk (no `run.pid`, so it's not live) is
@@ -117,7 +121,12 @@ fn clean_modes_report_count_and_size() {
     }
 
     // OlderThanDays(4): only run_a (5 days) qualifies.
-    let report = archive::clean_runs(&agents_root, &current_run, archive::CleanMode::OlderThanDays(4)).unwrap();
+    let report = archive::clean_runs(
+        &agents_root,
+        &current_run,
+        archive::CleanMode::OlderThanDays(4),
+    )
+    .unwrap();
     assert_eq!(report.removed_runs, 1);
     assert!(report.removed_bytes > 0);
     assert!(!agents_root.join(&run_a).exists());
@@ -125,14 +134,24 @@ fn clean_modes_report_count_and_size() {
 
     // KeepRecent(1): of the remaining non-current runs (run_b, run_c),
     // keep the most recent (run_c), remove run_b.
-    let report2 = archive::clean_runs(&agents_root, &current_run, archive::CleanMode::KeepRecent(1)).unwrap();
+    let report2 = archive::clean_runs(
+        &agents_root,
+        &current_run,
+        archive::CleanMode::KeepRecent(1),
+    )
+    .unwrap();
     assert_eq!(report2.removed_runs, 1);
     assert!(!agents_root.join(&run_b).exists());
     assert!(agents_root.join(&run_c).exists());
     assert!(agents_root.join(&current_run).exists());
 
     // AllButCurrent: removes everything except current_run.
-    let report3 = archive::clean_runs(&agents_root, &current_run, archive::CleanMode::AllButCurrent).unwrap();
+    let report3 = archive::clean_runs(
+        &agents_root,
+        &current_run,
+        archive::CleanMode::AllButCurrent,
+    )
+    .unwrap();
     assert_eq!(report3.removed_runs, 1);
     assert!(!agents_root.join(&run_c).exists());
     assert!(agents_root.join(&current_run).exists());

@@ -19,15 +19,21 @@ pub async fn probe_config(
     let client = crate::net::client_builder()
         .timeout(std::time::Duration::from_secs(15))
         .redirect(reqwest::redirect::Policy::none())
-        .build().map_err(|_| "cannot build probe client")?;
+        .build()
+        .map_err(|_| "cannot build probe client")?;
     let mut url = url::Url::parse(base_url).map_err(|_| "invalid probe URL")?;
-    if !matches!(url.scheme(), "http" | "https") || !url.username().is_empty() || url.password().is_some() {
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
         return Err("probe requires an HTTP(S) URL without user information".into());
     }
     let path = url.path().trim_end_matches('/');
     let path = if api_kind == "anthropic" {
         format!("{}/v1/messages", path.strip_suffix("/v1").unwrap_or(path))
-    } else { format!("{path}/chat/completions") };
+    } else {
+        format!("{path}/chat/completions")
+    };
     url.set_path(&path);
     url.set_fragment(None);
     let resp = if api_kind == "anthropic" {
@@ -85,8 +91,20 @@ pub struct ProbeReport {
 }
 
 impl ProbeReport {
-    pub(super) fn failed(url: String, status: Option<u16>, detail: Option<String>, hint: Option<String>) -> Self {
-        Self { url, ok: false, status, chat_models: None, detail, hint }
+    pub(super) fn failed(
+        url: String,
+        status: Option<u16>,
+        detail: Option<String>,
+        hint: Option<String>,
+    ) -> Self {
+        Self {
+            url,
+            ok: false,
+            status,
+            chat_models: None,
+            detail,
+            hint,
+        }
     }
 
     pub fn ok_line(&self) -> String {
@@ -99,12 +117,16 @@ impl ProbeReport {
         match (self.status, &self.detail) {
             (Some(s), d) => {
                 lines.push(format!("probe failed: HTTP {s}"));
-                if let Some(d) = d { lines.push(format!("response: {d}")); }
+                if let Some(d) = d {
+                    lines.push(format!("response: {d}"));
+                }
             }
             (None, Some(d)) => lines.push(format!("probe failed: {d}")),
             (None, None) => lines.push("probe failed".into()),
         }
-        if let Some(h) = &self.hint { lines.push(format!("hint: {h}")); }
+        if let Some(h) = &self.hint {
+            lines.push(format!("hint: {h}"));
+        }
         lines
     }
 }
@@ -114,17 +136,25 @@ impl ProbeReport {
 /// duplicate `/v1` folded). Only HTTP(S) without userinfo is accepted.
 pub fn probe_account_url(base_url: &str, api_kind: &str) -> Result<url::Url, String> {
     let base = url::Url::parse(base_url.trim()).map_err(|_| "invalid base_url".to_string())?;
-    if !matches!(base.scheme(), "http" | "https") || !base.username().is_empty() || base.password().is_some() {
+    if !matches!(base.scheme(), "http" | "https")
+        || !base.username().is_empty()
+        || base.password().is_some()
+    {
         return Err("probe requires an HTTP(S) URL without user information".into());
     }
     let (vendor, kind) = account_vendor_kind(base_url, api_kind);
-    let suffix = vendor.list_models_path(kind).ok_or("this provider has no model-list endpoint")?;
+    let suffix = vendor
+        .list_models_path(kind)
+        .ok_or("this provider has no model-list endpoint")?;
     let mut url = crate::discovery::surface_url(&base, suffix).map_err(str::to_string)?;
     url.set_query(None);
     Ok(url)
 }
 
-pub(super) fn account_vendor_kind(base_url: &str, api_kind: &str) -> (Box<dyn crate::vendor::Vendor>, crate::provider::ApiKind) {
+pub(super) fn account_vendor_kind(
+    base_url: &str,
+    api_kind: &str,
+) -> (Box<dyn crate::vendor::Vendor>, crate::provider::ApiKind) {
     let account = crate::account::Account {
         base_url: base_url.to_string(),
         api_kind: Some(api_kind.to_string()),
@@ -133,7 +163,10 @@ pub(super) fn account_vendor_kind(base_url: &str, api_kind: &str) -> (Box<dyn cr
     };
     let vendor = crate::discovery::resolve_vendor(&account);
     let kind = crate::provider::effective_kind(
-        crate::provider::ApiKind::from_config_opt(Some(api_kind)), Some(vendor.as_ref()), base_url);
+        crate::provider::ApiKind::from_config_opt(Some(api_kind)),
+        Some(vendor.as_ref()),
+        base_url,
+    );
     (vendor, kind)
 }
 
@@ -157,21 +190,32 @@ pub fn redact_detail(body: &str, key: &str) -> String {
     use std::sync::LazyLock;
     static USERINFO: LazyLock<regex::Regex> =
         LazyLock::new(|| regex::Regex::new(r#"([hH][tT][tT][pP][sS]?://)[^ /@"'<>]+@"#).unwrap());
-    static QUERY: LazyLock<regex::Regex> =
-        LazyLock::new(|| regex::Regex::new(r#"([hH][tT][tT][pP][sS]?://[^ "'<>?#]*)[?#][^ "'<>]*"#).unwrap());
+    static QUERY: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r#"([hH][tT][tT][pP][sS]?://[^ "'<>?#]*)[?#][^ "'<>]*"#).unwrap()
+    });
     static SK: LazyLock<regex::Regex> =
         LazyLock::new(|| regex::Regex::new(r"sk-[A-Za-z0-9_\-]+").unwrap());
     static LONG: LazyLock<regex::Regex> =
         LazyLock::new(|| regex::Regex::new(r"[A-Za-z0-9_\-+=]{21,}").unwrap());
-    let text = serde_json::from_str::<serde_json::Value>(body).ok().and_then(|v| {
-        let pick = |v: &serde_json::Value| v.as_str().map(str::to_string);
-        v.get("error").and_then(|e| e.get("message")).and_then(pick)
-            .or_else(|| v.get("message").and_then(pick))
-            .or_else(|| v.get("error").and_then(pick))
-            .or_else(|| v.get("detail").and_then(pick))
-    }).unwrap_or_else(|| body.to_string());
-    let mut text: String = text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
-    if key.trim().len() >= 4 { text = text.replace(key.trim(), "***"); }
+    let text = serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| {
+            let pick = |v: &serde_json::Value| v.as_str().map(str::to_string);
+            v.get("error")
+                .and_then(|e| e.get("message"))
+                .and_then(pick)
+                .or_else(|| v.get("message").and_then(pick))
+                .or_else(|| v.get("error").and_then(pick))
+                .or_else(|| v.get("detail").and_then(pick))
+        })
+        .unwrap_or_else(|| body.to_string());
+    let mut text: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    if key.trim().len() >= 4 {
+        text = text.replace(key.trim(), "***");
+    }
     let text = USERINFO.replace_all(&text, "${1}***@");
     let text = QUERY.replace_all(&text, "${1}?***");
     let text = SK.replace_all(&text, "***");
@@ -189,8 +233,11 @@ pub fn status_hint(status: u16) -> Option<String> {
     Some(match status {
         400 => "the request was rejected; check base_url and api_kind".into(),
         401 | 403 => "the API key is wrong or lacks permission to list models".into(),
-        404 => "path not found; check whether base_url needs (or should not have) a trailing /v1".into(),
-        405 => "the service does not allow listing models; choose `s` to save without the probe".into(),
+        404 => "path not found; check whether base_url needs (or should not have) a trailing /v1"
+            .into(),
+        405 => {
+            "the service does not allow listing models; choose `s` to save without the probe".into()
+        }
         429 => "rate limited; wait a moment and retry".into(),
         500..=599 => "server error at the provider; retry later".into(),
         _ => return None,
@@ -210,14 +257,31 @@ pub(super) fn transport_failure(e: &reqwest::Error) -> (String, String) {
     let check = "check the host, port and any proxy settings";
     if e.is_timeout() {
         ("timed out after 15s".into(), format!("no answer; {check}"))
-    } else if chain.contains("dns") || chain.contains("lookup") || chain.contains("resolve") || chain.contains("no record") {
-        ("DNS lookup failed".into(), format!("the host name does not resolve; {check}"))
-    } else if chain.contains("certificate") || chain.contains("tls") || chain.contains("handshake") || chain.contains("ssl") {
-        ("TLS handshake failed".into(), "check http vs https, and the certificate of any intercepting proxy".into())
+    } else if chain.contains("dns")
+        || chain.contains("lookup")
+        || chain.contains("resolve")
+        || chain.contains("no record")
+    {
+        (
+            "DNS lookup failed".into(),
+            format!("the host name does not resolve; {check}"),
+        )
+    } else if chain.contains("certificate")
+        || chain.contains("tls")
+        || chain.contains("handshake")
+        || chain.contains("ssl")
+    {
+        (
+            "TLS handshake failed".into(),
+            "check http vs https, and the certificate of any intercepting proxy".into(),
+        )
     } else if e.is_connect() {
         ("connection failed".into(), check.to_string())
     } else if e.is_redirect() {
-        ("unexpected redirect".into(), "redirects are not followed; use the final base_url".into())
+        (
+            "unexpected redirect".into(),
+            "redirects are not followed; use the final base_url".into(),
+        )
     } else {
         ("request failed".into(), check.to_string())
     }
@@ -233,22 +297,40 @@ pub async fn probe_account(base_url: &str, api_kind: &str, api_key: &str) -> Pro
         .build()
     {
         Ok(client) => probe_account_with(&client, base_url, api_kind, api_key).await,
-        Err(_) => ProbeReport::failed(String::new(), None, Some("cannot build probe client".into()), None),
+        Err(_) => ProbeReport::failed(
+            String::new(),
+            None,
+            Some("cannot build probe client".into()),
+            None,
+        ),
     }
 }
 
-pub(super) async fn probe_account_with(client: &reqwest::Client, base_url: &str, api_kind: &str, api_key: &str) -> ProbeReport {
+pub(super) async fn probe_account_with(
+    client: &reqwest::Client,
+    base_url: &str,
+    api_kind: &str,
+    api_key: &str,
+) -> ProbeReport {
     const MAX_BODY: usize = 8 * 1024 * 1024;
     let url = match probe_account_url(base_url, api_kind) {
         Ok(u) => u,
-        Err(e) => return ProbeReport::failed(String::new(), None, Some(e),
-            Some("enter a full http(s):// base_url without user:password@".into())),
+        Err(e) => {
+            return ProbeReport::failed(
+                String::new(),
+                None,
+                Some(e),
+                Some("enter a full http(s):// base_url without user:password@".into()),
+            )
+        }
     };
     let shown = display_url(&url);
     let (vendor, kind) = account_vendor_kind(base_url, api_kind);
     let mut req = client.get(url);
     if kind == crate::provider::ApiKind::Anthropic {
-        req = req.header("x-api-key", api_key).header("anthropic-version", "2023-06-01");
+        req = req
+            .header("x-api-key", api_key)
+            .header("anthropic-version", "2023-06-01");
     } else if !api_key.is_empty() {
         req = req.bearer_auth(api_key);
     }
@@ -261,31 +343,58 @@ pub(super) async fn probe_account_with(client: &reqwest::Client, base_url: &str,
     };
     let status = resp.status().as_u16();
     let mut bytes = Vec::new();
-    let limit = if resp.status().is_success() { MAX_BODY } else { 64 * 1024 };
+    let limit = if resp.status().is_success() {
+        MAX_BODY
+    } else {
+        64 * 1024
+    };
     loop {
         match resp.chunk().await {
             Ok(Some(c)) if bytes.len() + c.len() <= limit => bytes.extend_from_slice(&c),
-            Ok(Some(c)) => { bytes.extend_from_slice(&c[..limit - bytes.len()]); break; }
+            Ok(Some(c)) => {
+                bytes.extend_from_slice(&c[..limit - bytes.len()]);
+                break;
+            }
             Ok(None) => break,
-            Err(_) => return ProbeReport::failed(shown, Some(status), Some("the response was cut off".into()),
-                Some("retry; check any proxy in between".into())),
+            Err(_) => {
+                return ProbeReport::failed(
+                    shown,
+                    Some(status),
+                    Some("the response was cut off".into()),
+                    Some("retry; check any proxy in between".into()),
+                )
+            }
         }
     }
     let body = String::from_utf8_lossy(&bytes);
     if !(200..300).contains(&status) {
         let detail = redact_detail(&body, api_key);
         let hint = if (300..400).contains(&status) {
-            Some("the endpoint redirects; use the final base_url (redirects are not followed)".into())
-        } else { status_hint(status) };
-        return ProbeReport::failed(shown, Some(status), (!detail.is_empty()).then_some(detail), hint);
+            Some(
+                "the endpoint redirects; use the final base_url (redirects are not followed)"
+                    .into(),
+            )
+        } else {
+            status_hint(status)
+        };
+        return ProbeReport::failed(
+            shown,
+            Some(status),
+            (!detail.is_empty()).then_some(detail),
+            hint,
+        );
     }
-    let listed = serde_json::from_str::<serde_json::Value>(&body).ok()
+    let listed = serde_json::from_str::<serde_json::Value>(&body)
+        .ok()
         .and_then(|json| vendor.parse_models(kind, &json).ok());
     match listed {
         Some(models) => ProbeReport {
-            url: shown, ok: true, status: Some(status),
+            url: shown,
+            ok: true,
+            status: Some(status),
             chat_models: Some(models.iter().filter(|m| m.is_chat()).count()),
-            detail: None, hint: None,
+            detail: None,
+            hint: None,
         },
         None => {
             let detail = redact_detail(&body, api_key);

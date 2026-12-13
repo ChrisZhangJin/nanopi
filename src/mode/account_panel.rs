@@ -137,7 +137,10 @@ pub(crate) fn account_stats_rows(
     use crate::stats::model_response::{mean, percentile, Row};
     use crate::stats::outcome::{smoothed_success, UsageTotals};
     let prefix = format!("{account}/");
-    let mine: Vec<(&str, &Row)> = rows.iter().filter_map(|r| r.model.strip_prefix(&prefix).map(|m| (m, r))).collect();
+    let mine: Vec<(&str, &Row)> = rows
+        .iter()
+        .filter_map(|r| r.model.strip_prefix(&prefix).map(|m| (m, r)))
+        .collect();
     let my_aggs: Vec<_> = aggs.iter().filter(|a| a.account == account).collect();
     let mut models: Vec<String> = Vec::new();
     let mut add = |m: &str| {
@@ -149,13 +152,23 @@ pub(crate) fn account_stats_rows(
     period.iter().chain(total).for_each(|(m, _)| add(m));
     my_aggs.iter().for_each(|a| add(&a.model));
     let tokens = |u: &UsageTotals| u.input.saturating_add(u.output);
-    let build = |name: String, rs: Vec<&Row>, pu: Vec<UsageTotals>, tu: Vec<UsageTotals>, os: Vec<(f64, f64, u64, f64)>| {
+    let build = |name: String,
+                 rs: Vec<&Row>,
+                 pu: Vec<UsageTotals>,
+                 tu: Vec<UsageTotals>,
+                 os: Vec<(f64, f64, u64, f64)>| {
         let oks: Vec<&Row> = rs.iter().copied().filter(|r| r.ok).collect();
         let mut times: Vec<u64> = oks.iter().map(|r| r.total_ms).collect();
         times.sort_unstable();
-        let (ws, wf, n) = os.iter().fold((0.0, 0.0, 0), |(s, f, n), o| (s + o.0, f + o.1, n + o.2));
+        let (ws, wf, n) = os
+            .iter()
+            .fold((0.0, 0.0, 0), |(s, f, n), o| (s + o.0, f + o.1, n + o.2));
         // Prior weighted by sample count (one model: its own prior).
-        let pr = if n > 0 { os.iter().map(|o| o.3 * o.2 as f64).sum::<f64>() / n as f64 } else { 0.0 };
+        let pr = if n > 0 {
+            os.iter().map(|o| o.3 * o.2 as f64).sum::<f64>() / n as f64
+        } else {
+            0.0
+        };
         StatsRow {
             model: name,
             calls: rs.len() as u64,
@@ -173,12 +186,25 @@ pub(crate) fn account_stats_rows(
             outcomes: n,
         }
     };
-    let usage_of = |list: &[(String, UsageTotals)], m: &str| list.iter().filter(|(x, _)| x == m).map(|(_, u)| *u).collect::<Vec<_>>();
+    let usage_of = |list: &[(String, UsageTotals)], m: &str| {
+        list.iter()
+            .filter(|(x, _)| x == m)
+            .map(|(_, u)| *u)
+            .collect::<Vec<_>>()
+    };
     let mut out: Vec<StatsRow> = models
         .iter()
         .map(|m| {
-            let rs = mine.iter().filter(|(x, _)| x == m).map(|(_, r)| *r).collect();
-            let os = my_aggs.iter().filter(|a| &a.model == m).map(|a| (a.w_succ, a.w_fail, a.n, prior(m))).collect();
+            let rs = mine
+                .iter()
+                .filter(|(x, _)| x == m)
+                .map(|(_, r)| *r)
+                .collect();
+            let os = my_aggs
+                .iter()
+                .filter(|a| &a.model == m)
+                .map(|a| (a.w_succ, a.w_fail, a.n, prior(m)))
+                .collect();
             build(m.clone(), rs, usage_of(period, m), usage_of(total, m), os)
         })
         .collect();
@@ -186,7 +212,10 @@ pub(crate) fn account_stats_rows(
         return out;
     }
     out.sort_by(|a, b| b.calls.cmp(&a.calls).then_with(|| a.model.cmp(&b.model)));
-    let all_os = my_aggs.iter().map(|a| (a.w_succ, a.w_fail, a.n, prior(&a.model))).collect();
+    let all_os = my_aggs
+        .iter()
+        .map(|a| (a.w_succ, a.w_fail, a.n, prior(&a.model)))
+        .collect();
     let sum = build(
         "total".into(),
         mine.iter().map(|(_, r)| *r).collect(),
@@ -214,7 +243,10 @@ const STATS_MODEL_MIN: usize = 10;
 /// Stats table lines for a content area `width` columns wide.
 pub(crate) fn stats_table(rows: &[StatsRow], width: usize) -> Vec<Line<'static>> {
     if rows.is_empty() {
-        return vec![Line::styled("no calls recorded yet for this account", dim())];
+        return vec![Line::styled(
+            "no calls recorded yet for this account",
+            dim(),
+        )];
     }
     // (header, width, optional rank: 0 = always, 1 drops first)
     let cols: [(&str, usize, u8); 11] = [
@@ -231,17 +263,33 @@ pub(crate) fn stats_table(rows: &[StatsRow], width: usize) -> Vec<Line<'static>>
         ("task", 9, 0),
     ];
     let need = |drop: u8| -> usize {
-        STATS_MODEL_MIN + cols.iter().filter(|c| c.2 == 0 || c.2 > drop).map(|c| c.1 + 2).sum::<usize>()
+        STATS_MODEL_MIN
+            + cols
+                .iter()
+                .filter(|c| c.2 == 0 || c.2 > drop)
+                .map(|c| c.1 + 2)
+                .sum::<usize>()
     };
     let drop = (0..=3u8).find(|d| need(*d) <= width).unwrap_or(3);
-    let shown: Vec<usize> = (0..cols.len()).filter(|&i| cols[i].2 == 0 || cols[i].2 > drop).collect();
+    let shown: Vec<usize> = (0..cols.len())
+        .filter(|&i| cols[i].2 == 0 || cols[i].2 > drop)
+        .collect();
     let fixed: usize = shown.iter().map(|&i| cols[i].1 + 2).sum();
-    let longest = rows.iter().map(|r| sanitize(&r.model).chars().count()).max().unwrap_or(5).max(5);
+    let longest = rows
+        .iter()
+        .map(|r| sanitize(&r.model).chars().count())
+        .max()
+        .unwrap_or(5)
+        .max(5);
     let model_w = longest.min(width.saturating_sub(fixed).max(STATS_MODEL_MIN));
     let line = |name: &str, cells: [String; 11]| {
         let mut t = format!("{:<model_w$}", truncate_to_width(name, model_w));
         for &i in &shown {
-            t.push_str(&format!("  {:>w$}", truncate_to_width(&cells[i], cols[i].1), w = cols[i].1));
+            t.push_str(&format!(
+                "  {:>w$}",
+                truncate_to_width(&cells[i], cols[i].1),
+                w = cols[i].1
+            ));
         }
         t
     };
@@ -250,7 +298,13 @@ pub(crate) fn stats_table(rows: &[StatsRow], width: usize) -> Vec<Line<'static>>
         Line::styled(line("model", cols.map(|c| c.0.to_string())), dim().add_modifier(Modifier::BOLD)),
     ];
     for r in rows {
-        let pct = |a: u64, b: u64| if b == 0 { "—".to_string() } else { format!("{:.0}%", a as f64 * 100.0 / b as f64) };
+        let pct = |a: u64, b: u64| {
+            if b == 0 {
+                "—".to_string()
+            } else {
+                format!("{:.0}%", a as f64 * 100.0 / b as f64)
+            }
+        };
         let task = match r.success {
             Some(s) => format!("{:.0}% n{}", s * 100.0, r.outcomes),
             None => "—".into(),
@@ -271,7 +325,11 @@ pub(crate) fn stats_table(rows: &[StatsRow], width: usize) -> Vec<Line<'static>>
                 task,
             ],
         );
-        let style = if r.model == "total" { Style::default().add_modifier(Modifier::BOLD) } else { Style::default() };
+        let style = if r.model == "total" {
+            Style::default().add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+        };
         out.push(Line::styled(text, style));
     }
     out
@@ -279,8 +337,17 @@ pub(crate) fn stats_table(rows: &[StatsRow], width: usize) -> Vec<Line<'static>>
 
 /// `20M`, `500k`, `1.5m`, `1_000`, `0` → tokens.
 pub(crate) fn parse_tokens(s: &str) -> Result<u64, String> {
-    let t: String = s.trim().chars().filter(|c| !matches!(c, '_' | ',')).collect();
-    let bad = || format!("invalid token limit `{}`: use a number like 0, 500k or 20M", sanitize(s.trim()));
+    let t: String = s
+        .trim()
+        .chars()
+        .filter(|c| !matches!(c, '_' | ','))
+        .collect();
+    let bad = || {
+        format!(
+            "invalid token limit `{}`: use a number like 0, 500k or 20M",
+            sanitize(s.trim())
+        )
+    };
     if t.is_empty() {
         return Err(bad());
     }
@@ -358,19 +425,27 @@ impl AccountPanel {
 
     fn rebuild(&mut self) {
         let labels = crate::provider::balance::labels(&self.home);
-        let statuses = crate::account_ui::account_statuses(&self.home, &self.store, None, None).unwrap_or_default();
+        let statuses = crate::account_ui::account_statuses(&self.home, &self.store, None, None)
+            .unwrap_or_default();
         self.accounts = self
             .store
             .accounts()
             .iter()
             .map(|(id, a)| {
-                let chat = crate::discovery::snapshot(&self.home, id, a).models.iter().filter(|m| m.is_chat()).count();
+                let chat = crate::discovery::snapshot(&self.home, id, a)
+                    .models
+                    .iter()
+                    .filter(|m| m.is_chat())
+                    .count();
                 let st = statuses.iter().find(|s| &s.id == id);
                 AccountRow {
                     id: id.clone(),
                     enabled: a.is_enabled(),
                     chat_models: chat,
-                    balance: labels.get(id).cloned().unwrap_or_else(|| ("balance: not configured".into(), Color::DarkGray)),
+                    balance: labels
+                        .get(id)
+                        .cloned()
+                        .unwrap_or_else(|| ("balance: not configured".into(), Color::DarkGray)),
                     endpoint: crate::account_ui::visible_origin(&a.base_url),
                     protocol: st.map_or_else(|| "unknown".into(), |s| s.protocol.clone()),
                     credentials: crate::account_ui::credential_source(a),
@@ -389,8 +464,12 @@ impl AccountPanel {
     /// model that only has settings in `accounts.toml`).
     fn load_models(&mut self) {
         self.models.clear();
-        let Some(id) = self.selected_id().map(str::to_owned) else { return };
-        let Some(account) = self.store.accounts().get(&id) else { return };
+        let Some(id) = self.selected_id().map(str::to_owned) else {
+            return;
+        };
+        let Some(account) = self.store.accounts().get(&id) else {
+            return;
+        };
         let mut ids: Vec<String> = crate::discovery::snapshot(&self.home, &id, account)
             .models
             .into_iter()
@@ -405,7 +484,13 @@ impl AccountPanel {
         let path = crate::stats::db_path_in(&self.home);
         let db = path
             .exists()
-            .then(|| crate::stats::tool_durations::Store::open_with_timeout(&path, std::time::Duration::from_millis(200)).ok())
+            .then(|| {
+                crate::stats::tool_durations::Store::open_with_timeout(
+                    &path,
+                    std::time::Duration::from_millis(200),
+                )
+                .ok()
+            })
             .flatten();
         let now = now_secs();
         self.models = ids
@@ -417,7 +502,13 @@ impl AccountPanel {
                     .as_ref()
                     .and_then(|db| db.usage_since_model(&id, &m, &since).ok())
                     .map_or(0, |t| t.input.saturating_add(t.output));
-                ModelRow { enabled: s.is_enabled(), token_limit: s.token_limit(), period: s.period().to_owned(), used, id: m }
+                ModelRow {
+                    enabled: s.is_enabled(),
+                    token_limit: s.token_limit(),
+                    period: s.period().to_owned(),
+                    used,
+                    id: m,
+                }
             })
             .collect();
         self.model_cursor = self.model_cursor.min(self.models.len().saturating_sub(1));
@@ -437,19 +528,34 @@ impl AccountPanel {
         }
         let read = || -> Result<Vec<StatsRow>, String> {
             use crate::stats::outcome::{tier_prior, OUTCOME_HALF_LIFE_DAYS};
-            let db = crate::stats::tool_durations::Store::open_with_timeout(&path, std::time::Duration::from_millis(300))?;
+            let db = crate::stats::tool_durations::Store::open_with_timeout(
+                &path,
+                std::time::Duration::from_millis(300),
+            )?;
             let rows = db.model_responses(Some(&format!("{id}/")))?;
             let total = db.usage_by_model(&id, "0000-01-01")?;
             let account = self.store.accounts().get(&id);
             let now = now_secs();
             let mut period = Vec::new();
             for (m, _) in &total {
-                let p = account.and_then(|a| a.model_settings(m)).map_or("month", |s| s.period());
+                let p = account
+                    .and_then(|a| a.model_settings(m))
+                    .map_or("month", |s| s.period());
                 let since = crate::provider::balance::period_start_day(p, now);
                 period.push((m.clone(), db.usage_since_model(&id, m, &since)?));
             }
-            let aggs = db.outcome_stats(chrono::Utc::now().timestamp_millis(), OUTCOME_HALF_LIFE_DAYS)?;
-            Ok(account_stats_rows(&id, &rows, &period, &total, &aggs, &tier_prior))
+            let aggs = db.outcome_stats(
+                chrono::Utc::now().timestamp_millis(),
+                OUTCOME_HALF_LIFE_DAYS,
+            )?;
+            Ok(account_stats_rows(
+                &id,
+                &rows,
+                &period,
+                &total,
+                &aggs,
+                &tier_prior,
+            ))
         };
         self.stats = Some(read());
     }
@@ -487,24 +593,39 @@ impl AccountPanel {
     }
 
     fn toggle_account(&mut self) -> PanelEvent {
-        let Some(a) = self.accounts.get(self.sel) else { return PanelEvent::None };
+        let Some(a) = self.accounts.get(self.sel) else {
+            return PanelEvent::None;
+        };
         let (id, on) = (a.id.clone(), !a.enabled);
         let r = AccountStore::set_account_enabled(&self.home, &id, on);
-        self.saved(r, format!("{id} {}", if on { "enabled" } else { "disabled" }))
+        self.saved(
+            r,
+            format!("{id} {}", if on { "enabled" } else { "disabled" }),
+        )
     }
 
     fn toggle_model(&mut self) -> PanelEvent {
-        let (Some(id), Some(m)) = (self.selected_id().map(str::to_owned), self.models.get(self.model_cursor)) else {
+        let (Some(id), Some(m)) = (
+            self.selected_id().map(str::to_owned),
+            self.models.get(self.model_cursor),
+        ) else {
             return PanelEvent::None;
         };
         let (model, on) = (m.id.clone(), !m.enabled);
         let r = AccountStore::set_model_settings(&self.home, &id, &model, Some(on), None, None);
-        self.saved(r, format!("{model} {}", if on { "enabled" } else { "disabled" }))
+        self.saved(
+            r,
+            format!("{model} {}", if on { "enabled" } else { "disabled" }),
+        )
     }
 
     fn save_edit(&mut self) -> PanelEvent {
-        let Some(e) = self.edit.clone() else { return PanelEvent::None };
-        let Some(id) = self.selected_id().map(str::to_owned) else { return PanelEvent::None };
+        let Some(e) = self.edit.clone() else {
+            return PanelEvent::None;
+        };
+        let Some(id) = self.selected_id().map(str::to_owned) else {
+            return PanelEvent::None;
+        };
         let limit = match parse_tokens(&e.input) {
             Ok(n) => n,
             Err(err) => {
@@ -512,8 +633,27 @@ impl AccountPanel {
                 return PanelEvent::None;
             }
         };
-        let r = AccountStore::set_model_settings(&self.home, &id, &e.model, None, Some(limit), Some(e.period.clone()));
-        let ev = self.saved(r, format!("{}: {} per {}", e.model, if limit == 0 { "unlimited".into() } else { human_tokens(limit) }, e.period));
+        let r = AccountStore::set_model_settings(
+            &self.home,
+            &id,
+            &e.model,
+            None,
+            Some(limit),
+            Some(e.period.clone()),
+        );
+        let ev = self.saved(
+            r,
+            format!(
+                "{}: {} per {}",
+                e.model,
+                if limit == 0 {
+                    "unlimited".into()
+                } else {
+                    human_tokens(limit)
+                },
+                e.period
+            ),
+        );
         if ev == PanelEvent::Changed {
             self.edit = None;
         }
@@ -522,7 +662,10 @@ impl AccountPanel {
 
     pub(crate) fn paste(&mut self, s: &str) {
         if let Some(e) = self.edit.as_mut() {
-            e.input.extend(s.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ',')));
+            e.input.extend(
+                s.chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ',')),
+            );
         }
     }
 
@@ -542,15 +685,26 @@ impl AccountPanel {
                 }
                 KeyCode::Enter => return self.save_edit(),
                 KeyCode::Tab | KeyCode::BackTab => {
-                    let i = BALANCE_PERIODS.iter().position(|p| *p == e.period).unwrap_or(2);
+                    let i = BALANCE_PERIODS
+                        .iter()
+                        .position(|p| *p == e.period)
+                        .unwrap_or(2);
                     let n = BALANCE_PERIODS.len();
-                    let j = if k.code == KeyCode::Tab { (i + 1) % n } else { (i + n - 1) % n };
+                    let j = if k.code == KeyCode::Tab {
+                        (i + 1) % n
+                    } else {
+                        (i + n - 1) % n
+                    };
                     e.period = BALANCE_PERIODS[j].to_owned();
                 }
                 KeyCode::Backspace => {
                     e.input.pop();
                 }
-                KeyCode::Char(c) if !ctrl && (c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ',')) => e.input.push(c),
+                KeyCode::Char(c)
+                    if !ctrl && (c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ',')) =>
+                {
+                    e.input.push(c)
+                }
                 _ => {}
             }
             return PanelEvent::None;
@@ -584,7 +738,11 @@ impl AccountPanel {
                     (Focus::List, _) | (Focus::Content, Tab::Settings) => {
                         let n = self.accounts.len();
                         let old = self.sel;
-                        self.sel = if down { (self.sel + 1).min(n.saturating_sub(1)) } else { self.sel.saturating_sub(1) };
+                        self.sel = if down {
+                            (self.sel + 1).min(n.saturating_sub(1))
+                        } else {
+                            self.sel.saturating_sub(1)
+                        };
                         if old != self.sel {
                             self.model_cursor = 0;
                             self.error = None;
@@ -598,16 +756,22 @@ impl AccountPanel {
                     }
                     (Focus::Content, Tab::Models) => {
                         let n = self.models.len();
-                        self.model_cursor =
-                            if down { (self.model_cursor + 1).min(n.saturating_sub(1)) } else { self.model_cursor.saturating_sub(1) };
+                        self.model_cursor = if down {
+                            (self.model_cursor + 1).min(n.saturating_sub(1))
+                        } else {
+                            self.model_cursor.saturating_sub(1)
+                        };
                     }
                     (Focus::Content, Tab::Stats) => {
                         let n = match &self.stats {
                             Some(Ok(rows)) => rows.len(),
                             _ => 0,
                         };
-                        self.stats_scroll =
-                            if down { (self.stats_scroll + 1).min(n.saturating_sub(1)) } else { self.stats_scroll.saturating_sub(1) };
+                        self.stats_scroll = if down {
+                            (self.stats_scroll + 1).min(n.saturating_sub(1))
+                        } else {
+                            self.stats_scroll.saturating_sub(1)
+                        };
                     }
                 }
             }
@@ -634,8 +798,16 @@ impl AccountPanel {
                     (Focus::Content, Tab::Models) if space => return self.toggle_model(),
                     (Focus::Content, Tab::Models) => {
                         if let Some(m) = self.models.get(self.model_cursor) {
-                            let input = if m.token_limit == 0 { String::new() } else { human_tokens(m.token_limit) };
-                            self.edit = Some(ModelEdit { model: m.id.clone(), input, period: m.period.clone() });
+                            let input = if m.token_limit == 0 {
+                                String::new()
+                            } else {
+                                human_tokens(m.token_limit)
+                            };
+                            self.edit = Some(ModelEdit {
+                                model: m.id.clone(),
+                                input,
+                                period: m.period.clone(),
+                            });
                             self.error = None;
                         }
                     }
@@ -674,15 +846,30 @@ impl AccountPanel {
             Some(id) => format!("{} · {tab} · changes are saved at once", sanitize(id)),
             None => "no accounts".into(),
         };
-        let Some(mut body) = frame(buf, area, "Accounts", &subtitle, self.hints()) else { return };
+        let Some(mut body) = frame(buf, area, "Accounts", &subtitle, self.hints()) else {
+            return;
+        };
         let status = match (&self.error, &self.note) {
-            (Some(e), _) => Some(Line::styled(format!(" {}", sanitize(e)), Style::default().fg(Color::Red))),
-            (None, Some(n)) => Some(Line::styled(format!(" ✓ {}", sanitize(n)), Style::default().fg(Color::Green))),
+            (Some(e), _) => Some(Line::styled(
+                format!(" {}", sanitize(e)),
+                Style::default().fg(Color::Red),
+            )),
+            (None, Some(n)) => Some(Line::styled(
+                format!(" ✓ {}", sanitize(n)),
+                Style::default().fg(Color::Green),
+            )),
             _ => None,
         };
         if let Some(s) = status {
             if body.height >= 2 {
-                Paragraph::new(s).render(Rect { y: body.bottom() - 1, height: 1, ..body }, buf);
+                Paragraph::new(s).render(
+                    Rect {
+                        y: body.bottom() - 1,
+                        height: 1,
+                        ..body
+                    },
+                    buf,
+                );
                 body.height -= 1;
             }
         }
@@ -694,10 +881,23 @@ impl AccountPanel {
             .render(body, buf);
             return;
         }
-        let left_w = (body.width / 3).clamp(16, 34).min(body.width.saturating_sub(10));
-        let left = Rect { width: left_w, ..body };
-        let sep = Rect { x: body.x + left_w, width: 1, ..body };
-        let right = Rect { x: body.x + left_w + 2, width: body.width.saturating_sub(left_w + 2), ..body };
+        let left_w = (body.width / 3)
+            .clamp(16, 34)
+            .min(body.width.saturating_sub(10));
+        let left = Rect {
+            width: left_w,
+            ..body
+        };
+        let sep = Rect {
+            x: body.x + left_w,
+            width: 1,
+            ..body
+        };
+        let right = Rect {
+            x: body.x + left_w + 2,
+            width: body.width.saturating_sub(left_w + 2),
+            ..body
+        };
         self.draw_list(buf, left);
         for y in sep.top()..sep.bottom() {
             buf[(sep.x, y)].set_symbol("│").set_style(dim());
@@ -721,22 +921,42 @@ impl AccountPanel {
                     style = style.fg(Color::Black).bg(Color::Cyan);
                 }
             }
-            let head = format!("{mark}{} {} · {} models", sanitize(&a.id), if a.enabled { "on" } else { "off" }, a.chat_models);
+            let head = format!(
+                "{mark}{} {} · {} models",
+                sanitize(&a.id),
+                if a.enabled { "on" } else { "off" },
+                a.chat_models
+            );
             lines.push(Line::styled(truncate_to_width(&head, w), style));
             let (label, color) = &a.balance;
-            lines.push(Line::styled(truncate_to_width(&format!("    {}", sanitize(label)), w), Style::default().fg(*color)));
+            lines.push(Line::styled(
+                truncate_to_width(&format!("    {}", sanitize(label)), w),
+                Style::default().fg(*color),
+            ));
         }
         let visible = area.height as usize;
         let scroll = follow(self.sel * 2 + 1, visible);
-        Paragraph::new(lines).scroll((scroll as u16, 0)).render(area, buf);
+        Paragraph::new(lines)
+            .scroll((scroll as u16, 0))
+            .render(area, buf);
     }
 
     fn tab_bar(&self) -> Line<'static> {
         let mut spans = Vec::new();
-        for (n, t, name) in [(1, Tab::Settings, "Settings"), (2, Tab::Models, "Models"), (3, Tab::Stats, "Stats")] {
+        for (n, t, name) in [
+            (1, Tab::Settings, "Settings"),
+            (2, Tab::Models, "Models"),
+            (3, Tab::Stats, "Stats"),
+        ] {
             let style = if t == self.tab {
-                let s = Style::default().add_modifier(Modifier::BOLD).fg(Color::Cyan);
-                if self.focus == Focus::Content { s.add_modifier(Modifier::UNDERLINED) } else { s }
+                let s = Style::default()
+                    .add_modifier(Modifier::BOLD)
+                    .fg(Color::Cyan);
+                if self.focus == Focus::Content {
+                    s.add_modifier(Modifier::UNDERLINED)
+                } else {
+                    s
+                }
             } else {
                 dim()
             };
@@ -751,7 +971,11 @@ impl AccountPanel {
             return;
         }
         Paragraph::new(self.tab_bar()).render(Rect { height: 1, ..area }, buf);
-        let body = Rect { y: area.y + 1, height: area.height.saturating_sub(1), ..area };
+        let body = Rect {
+            y: area.y + 1,
+            height: area.height.saturating_sub(1),
+            ..area
+        };
         let (lines, cursor) = match self.tab {
             Tab::Settings => (self.settings_lines(), None),
             Tab::Models => self.model_lines(body.width as usize),
@@ -765,38 +989,67 @@ impl AccountPanel {
             // Keep the legend and header fixed; scroll only the rows.
             let (head, rows) = lines.split_at(2);
             Paragraph::new(head.to_vec()).render(Rect { height: 2, ..body }, buf);
-            let rest = Rect { y: body.y + 2, height: body.height - 2, ..body };
-            Paragraph::new(rows.to_vec()).scroll((scroll as u16, 0)).render(rest, buf);
+            let rest = Rect {
+                y: body.y + 2,
+                height: body.height - 2,
+                ..body
+            };
+            Paragraph::new(rows.to_vec())
+                .scroll((scroll as u16, 0))
+                .render(rest, buf);
             return;
         }
-        Paragraph::new(lines).scroll((scroll as u16, 0)).render(body, buf);
+        Paragraph::new(lines)
+            .scroll((scroll as u16, 0))
+            .render(body, buf);
     }
 
     fn stats_lines(&self, width: usize) -> Vec<Line<'static>> {
         match &self.stats {
             Some(Ok(rows)) => stats_table(rows, width),
-            Some(Err(e)) => vec![Line::styled(format!("stats unavailable: {}", sanitize(e)), Style::default().fg(Color::Yellow))],
+            Some(Err(e)) => vec![Line::styled(
+                format!("stats unavailable: {}", sanitize(e)),
+                Style::default().fg(Color::Yellow),
+            )],
             None => vec![Line::styled("stats unavailable", dim())],
         }
     }
 
     fn settings_lines(&self) -> Vec<Line<'static>> {
-        let Some(a) = self.accounts.get(self.sel) else { return Vec::new() };
+        let Some(a) = self.accounts.get(self.sel) else {
+            return Vec::new();
+        };
         let focused = self.focus == Focus::Content;
         let toggle = format!("[{}] Enabled", if a.enabled { "x" } else { " " });
         let toggle_style = if focused {
-            Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD)
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Cyan)
+                .add_modifier(Modifier::BOLD)
         } else {
             Style::default().add_modifier(Modifier::BOLD)
         };
-        let field = |k: &str, v: String, style: Style| Line::from(vec![Span::styled(format!("{k:<13}"), dim()), Span::styled(v, style)]);
+        let field = |k: &str, v: String, style: Style| {
+            Line::from(vec![
+                Span::styled(format!("{k:<13}"), dim()),
+                Span::styled(v, style),
+            ])
+        };
         let mut out = vec![
             Line::raw(""),
             Line::from(vec![
                 Span::styled(toggle, toggle_style),
                 Span::styled(
-                    if a.enabled { "  account on in every profile" } else { "  account off: none of its models take work" },
-                    if a.enabled { dim() } else { Style::default().fg(Color::Yellow) },
+                    if a.enabled {
+                        "  account on in every profile"
+                    } else {
+                        "  account off: none of its models take work"
+                    },
+                    if a.enabled {
+                        dim()
+                    } else {
+                        Style::default().fg(Color::Yellow)
+                    },
                 ),
             ]),
             Line::raw(""),
@@ -804,30 +1057,65 @@ impl AccountPanel {
             field("Protocol", sanitize(&a.protocol), Style::default()),
             field("Credentials", a.credentials.to_string(), Style::default()),
             field("Chat models", a.chat_models.to_string(), Style::default()),
-            field("Balance", sanitize(&a.balance.0), Style::default().fg(a.balance.1)),
+            field(
+                "Balance",
+                sanitize(&a.balance.0),
+                Style::default().fg(a.balance.1),
+            ),
             Line::raw(""),
         ];
-        out.push(Line::styled(format!("e: edit endpoint/credentials (/account edit {})", sanitize(&a.id)), dim()));
+        out.push(Line::styled(
+            format!(
+                "e: edit endpoint/credentials (/account edit {})",
+                sanitize(&a.id)
+            ),
+            dim(),
+        ));
         out
     }
 
     fn model_lines(&self, width: usize) -> (Vec<Line<'static>>, Option<usize>) {
-        let Some(a) = self.accounts.get(self.sel) else { return (Vec::new(), None) };
+        let Some(a) = self.accounts.get(self.sel) else {
+            return (Vec::new(), None);
+        };
         let mut out = Vec::new();
         if !a.enabled {
-            out.push(Line::styled("account disabled: all models off", Style::default().fg(Color::Yellow)));
+            out.push(Line::styled(
+                "account disabled: all models off",
+                Style::default().fg(Color::Yellow),
+            ));
         }
         if self.models.is_empty() {
-            out.push(Line::styled("no chat models known (run /model refresh)", dim()));
+            out.push(Line::styled(
+                "no chat models known (run /model refresh)",
+                dim(),
+            ));
             return (out, None);
         }
-        let id_w = self.models.iter().map(|m| m.id.chars().count()).max().unwrap_or(0).clamp(8, 40).min(width.saturating_sub(34).max(8));
-        out.push(Line::styled(format!("  {:<id_w$}  {:<4}  {:>9}  {:<6}  {}", "model", "on", "limit", "period", "used"), dim()));
+        let id_w = self
+            .models
+            .iter()
+            .map(|m| m.id.chars().count())
+            .max()
+            .unwrap_or(0)
+            .clamp(8, 40)
+            .min(width.saturating_sub(34).max(8));
+        out.push(Line::styled(
+            format!(
+                "  {:<id_w$}  {:<4}  {:>9}  {:<6}  {}",
+                "model", "on", "limit", "period", "used"
+            ),
+            dim(),
+        ));
         let head = out.len();
         for (i, m) in self.models.iter().enumerate() {
             let cur = i == self.model_cursor && self.focus == Focus::Content;
             let name = truncate_to_width(&sanitize(&m.id), id_w);
-            let limit = if m.token_limit == 0 { "unlimited".to_string() } else { human_tokens(m.token_limit) };
+            let limit = if m.token_limit == 0 {
+                "unlimited".to_string()
+            } else {
+                human_tokens(m.token_limit)
+            };
             let used = if m.token_limit == 0 {
                 human_tokens(m.used)
             } else {
@@ -852,9 +1140,17 @@ impl AccountPanel {
             if let Some(e) = self.edit.as_ref().filter(|e| e.model == m.id) {
                 out.push(Line::from(vec![
                     Span::styled("    token_limit: ", dim()),
-                    Span::styled(format!("{}▏", sanitize(&e.input)), Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+                    Span::styled(
+                        format!("{}▏", sanitize(&e.input)),
+                        Style::default()
+                            .fg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD),
+                    ),
                     Span::styled("   period: ", dim()),
-                    Span::styled(format!("< {} >", e.period), Style::default().fg(Color::Cyan)),
+                    Span::styled(
+                        format!("< {} >", e.period),
+                        Style::default().fg(Color::Cyan),
+                    ),
                 ]));
             }
         }

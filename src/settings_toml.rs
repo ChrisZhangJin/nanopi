@@ -137,7 +137,11 @@ pub fn save(f: &SettingsFile) -> std::io::Result<()> {
         }
     }
 
-    set_string_opt(&mut doc, "thinking_level", f.thinking_level.map(|l| l.to_string()));
+    set_string_opt(
+        &mut doc,
+        "thinking_level",
+        f.thinking_level.map(|l| l.to_string()),
+    );
     set_bool_opt(&mut doc, "hide_thinking", f.hide_thinking);
     set_bool_opt(&mut doc, "show_tips", f.show_tips);
     set_string_opt(&mut doc, "tips_lang", f.tips_lang.clone());

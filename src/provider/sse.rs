@@ -41,7 +41,11 @@ pub(crate) const FINISH_GRACE: Duration = Duration::from_secs(2);
 /// when it parses as whole seconds (`0` disables the timer), otherwise
 /// 120 s. Read once per provider construction.
 pub(crate) fn stream_idle_timeout() -> Option<Duration> {
-    parse_idle_timeout(std::env::var("NANOPI_STREAM_IDLE_TIMEOUT_SECS").ok().as_deref())
+    parse_idle_timeout(
+        std::env::var("NANOPI_STREAM_IDLE_TIMEOUT_SECS")
+            .ok()
+            .as_deref(),
+    )
 }
 
 fn parse_idle_timeout(value: Option<&str>) -> Option<Duration> {
@@ -126,7 +130,10 @@ where
     S: Stream<Item = Result<Bytes, E>>,
 {
     Box::pin(futures_util::stream::unfold(
-        (Box::pin(stream), crate::diagnostics::Body::new(label, parent)),
+        (
+            Box::pin(stream),
+            crate::diagnostics::Body::new(label, parent),
+        ),
         |(mut stream, mut metrics)| async move {
             match stream.next().await {
                 Some(result) => {
@@ -270,12 +277,26 @@ struct BodyState {
 }
 
 impl BodyState {
-    fn end(&mut self, outcome: crate::agent::worker_timeline::Outcome, cause: Option<crate::provider::Cause>) {
+    fn end(
+        &mut self,
+        outcome: crate::agent::worker_timeline::Outcome,
+        cause: Option<crate::provider::Cause>,
+    ) {
         use crate::agent::worker_timeline::Fields;
         if let Some(span) = self.guard.take() {
             crate::stats::model_response::note_body(self.started.elapsed().as_millis() as u64);
-            let quiet_ms = self.last_content.map(|at| crate::agent::worker_timeline::mono_now().saturating_sub(at));
-            span.end(outcome, Fields { bytes: Some(self.total), quiet_ms, cause, ..Fields::default() });
+            let quiet_ms = self
+                .last_content
+                .map(|at| crate::agent::worker_timeline::mono_now().saturating_sub(at));
+            span.end(
+                outcome,
+                Fields {
+                    bytes: Some(self.total),
+                    quiet_ms,
+                    cause,
+                    ..Fields::default()
+                },
+            );
         }
     }
 }
@@ -315,7 +336,9 @@ impl BodySpan {
 
 /// Open the `body` span for one physical try on this process's writer.
 /// Tests can route it to a writer of their own with [`TEST_TIMELINE`].
-pub(crate) fn body_span(ids: crate::agent::worker_timeline::Ids) -> crate::agent::worker_timeline::SpanGuard {
+pub(crate) fn body_span(
+    ids: crate::agent::worker_timeline::Ids,
+) -> crate::agent::worker_timeline::SpanGuard {
     use crate::agent::worker_timeline::{self as tl, Phase};
     #[cfg(test)]
     if let Ok(writer) = TEST_TIMELINE.try_with(|w| w.clone()) {
@@ -344,24 +367,39 @@ pub(crate) async fn test_serve_sse(body: &'static str, hold: bool) -> String {
 /// `body` follows with no length, so it ends at close. When `hold`, the
 /// LAST response's connection is held open instead of closed.
 #[cfg(test)]
-pub(crate) async fn test_serve_raw(responses: Vec<(&'static str, &'static str)>, hold: bool) -> String {
+pub(crate) async fn test_serve_raw(
+    responses: Vec<(&'static str, &'static str)>,
+    hold: bool,
+) -> String {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move {
         let last = responses.len().saturating_sub(1);
         for (i, (head, body)) in responses.into_iter().enumerate() {
-            let Ok((mut s, _)) = listener.accept().await else { return };
+            let Ok((mut s, _)) = listener.accept().await else {
+                return;
+            };
             let mut req = Vec::new();
             let mut buf = [0u8; 4096];
             loop {
-                let Ok(n) = s.read(&mut buf).await else { return };
-                if n == 0 { return; }
+                let Ok(n) = s.read(&mut buf).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
                 req.extend_from_slice(&buf[..n]);
                 if let Some(p) = req.windows(4).position(|w| w == b"\r\n\r\n") {
                     let head = String::from_utf8_lossy(&req[..p]).to_ascii_lowercase();
-                    let len: usize = head.lines().find_map(|l| l.strip_prefix("content-length: ")).and_then(|v| v.trim().parse().ok()).unwrap_or(0);
-                    if req.len() >= p + 4 + len { break; }
+                    let len: usize = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length: "))
+                        .and_then(|v| v.trim().parse().ok())
+                        .unwrap_or(0);
+                    if req.len() >= p + 4 + len {
+                        break;
+                    }
                 }
             }
             let _ = s.write_all(head.as_bytes()).await;
@@ -381,7 +419,10 @@ pub(crate) async fn test_serve_raw(responses: Vec<(&'static str, &'static str)>,
 #[cfg(test)]
 pub(crate) async fn test_body_ends<F: std::future::Future>(
     fut: F,
-) -> (F::Output, Vec<(crate::agent::worker_timeline::Outcome, Option<u64>)>) {
+) -> (
+    F::Output,
+    Vec<(crate::agent::worker_timeline::Outcome, Option<u64>)>,
+) {
     use crate::agent::worker_timeline::{Kind, Phase, TimelineWriter};
     let dir = tempfile::tempdir().unwrap();
     let writer = TimelineWriter::for_dir(dir.path());
@@ -410,11 +451,16 @@ pub(crate) async fn test_body_ends<F: std::future::Future>(
 pub(crate) fn timeline_body<S, E>(
     stream: S,
     guard: crate::agent::worker_timeline::SpanGuard,
-) -> (impl Stream<Item = Result<Bytes, StreamFault<E>>> + Unpin, BodySpan)
+) -> (
+    impl Stream<Item = Result<Bytes, StreamFault<E>>> + Unpin,
+    BodySpan,
+)
 where
     S: Stream<Item = Result<Bytes, StreamFault<E>>> + Unpin,
 {
-    timeline_body_with(stream, guard, |span, fields| crate::agent::worker_timeline::progress(span, fields))
+    timeline_body_with(stream, guard, |span, fields| {
+        crate::agent::worker_timeline::progress(span, fields)
+    })
 }
 
 /// [`timeline_body`] with the progress sink injected (tests use a writer of
@@ -423,10 +469,15 @@ pub(crate) fn timeline_body_with<S, E, P>(
     stream: S,
     guard: crate::agent::worker_timeline::SpanGuard,
     progress: P,
-) -> (impl Stream<Item = Result<Bytes, StreamFault<E>>> + Unpin, BodySpan)
+) -> (
+    impl Stream<Item = Result<Bytes, StreamFault<E>>> + Unpin,
+    BodySpan,
+)
 where
     S: Stream<Item = Result<Bytes, StreamFault<E>>> + Unpin,
-    P: Fn(&crate::agent::worker_timeline::SpanGuard, crate::agent::worker_timeline::Fields) -> bool + Send + 'static,
+    P: Fn(&crate::agent::worker_timeline::SpanGuard, crate::agent::worker_timeline::Fields) -> bool
+        + Send
+        + 'static,
 {
     use crate::agent::worker_timeline::{mono_now, Fields, Outcome};
     struct State {
@@ -436,8 +487,19 @@ where
         last_content: u64,
         classify: SseContent,
     }
-    let shared = std::sync::Arc::new(std::sync::Mutex::new(BodyState { guard: Some(guard), total: 0, last_content: None, complete: false, started: std::time::Instant::now() }));
-    let state = State { content: 0, reported: 0, last_content: mono_now(), classify: SseContent::default() };
+    let shared = std::sync::Arc::new(std::sync::Mutex::new(BodyState {
+        guard: Some(guard),
+        total: 0,
+        last_content: None,
+        complete: false,
+        started: std::time::Instant::now(),
+    }));
+    let state = State {
+        content: 0,
+        reported: 0,
+        last_content: mono_now(),
+        classify: SseContent::default(),
+    };
     let stream = Box::pin(futures_util::stream::unfold(
         (Box::pin(stream), shared.clone(), state, progress),
         |(mut stream, shared, mut st, progress)| async move {
@@ -459,9 +521,16 @@ where
                         let quiet = Some(now.saturating_sub(st.last_content));
                         let fresh = st.content > st.reported;
                         let fields = if fresh {
-                            Fields { bytes: Some(body.total), quiet_ms: quiet, ..Fields::default() }
+                            Fields {
+                                bytes: Some(body.total),
+                                quiet_ms: quiet,
+                                ..Fields::default()
+                            }
                         } else {
-                            Fields { quiet_ms: quiet, ..Fields::default() }
+                            Fields {
+                                quiet_ms: quiet,
+                                ..Fields::default()
+                            }
                         };
                         // Rate-limited inside (one sample per span per 30 s):
                         // content counts as reported only once a sample with
@@ -473,7 +542,9 @@ where
                 }
                 // A late failure cannot undo a reply that already ended.
                 Some(Err(_)) | None if body.complete => body.end(Outcome::Ok, None),
-                Some(Err(StreamFault::Idle(_))) => body.end(Outcome::Timeout, Some(crate::provider::Cause::Timeout)),
+                Some(Err(StreamFault::Idle(_))) => {
+                    body.end(Outcome::Timeout, Some(crate::provider::Cause::Timeout))
+                }
                 Some(Err(StreamFault::Inner(_))) => body.end(Outcome::Error, None),
                 // EOF before the end marker: the SSE parser may still hold
                 // a final unterminated event that completes the reply, so
@@ -705,7 +776,11 @@ where
                 this.buf = line;
                 this.buf.drain(..idx + term);
                 this.scanned = 0;
-                this.event_bytes = if blank { 0 } else { this.event_bytes.saturating_add(idx + term) };
+                this.event_bytes = if blank {
+                    0
+                } else {
+                    this.event_bytes.saturating_add(idx + term)
+                };
                 if blank {
                     match this.dispatch() {
                         Dispatch::Event(ev) => return Poll::Ready(Some(Ok(ev))),

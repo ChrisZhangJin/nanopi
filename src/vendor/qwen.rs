@@ -9,8 +9,12 @@ use serde_json::{json, Value};
 pub struct QwenVendor;
 
 impl Vendor for QwenVendor {
-    fn id(&self) -> &'static str { "qwen" }
-    fn transport(&self) -> ApiKind { ApiKind::Openai }
+    fn id(&self) -> &'static str {
+        "qwen"
+    }
+    fn transport(&self) -> ApiKind {
+        ApiKind::Openai
+    }
     fn default_base_url(&self) -> Option<&'static str> {
         Some("https://dashscope.aliyuncs.com/compatible-mode/v1")
     }

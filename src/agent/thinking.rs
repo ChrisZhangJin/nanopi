@@ -140,9 +140,15 @@ pub fn wire(model_id: &str, level: ThinkingLevel) -> ThinkingWire {
         // 4.6 has low/medium/high/max; `xhigh` arrived with Opus 4.7.
         let no_xhigh = m.starts_with("claude-opus-4-6") || m.starts_with("claude-sonnet-4-6");
         if no_xhigh && level == ThinkingLevel::Xhigh {
-            return ThinkingWire::Effort { effort: "high", clamped: true };
+            return ThinkingWire::Effort {
+                effort: "high",
+                clamped: true,
+            };
         }
-        return ThinkingWire::Effort { effort: level.effort(), clamped: false };
+        return ThinkingWire::Effort {
+            effort: level.effort(),
+            clamped: false,
+        };
     }
     if supports_thinking(model_id) {
         return ThinkingWire::Budget(level.budget_tokens());
@@ -161,10 +167,16 @@ pub fn describe(model_id: &str, level: Option<ThinkingLevel>) -> String {
         Some(l) => match wire(model_id, l) {
             ThinkingWire::Effort { effort, clamped } => format!(
                 "thinking: adaptive · output_config.effort = \"{effort}\"{}",
-                if clamped { format!(" ({l} is not available on this model)") } else { String::new() }
+                if clamped {
+                    format!(" ({l} is not available on this model)")
+                } else {
+                    String::new()
+                }
             ),
             ThinkingWire::Budget(b) => format!("thinking.budget_tokens = {b}"),
-            ThinkingWire::Unsupported => "nothing — this model takes no thinking setting".to_string(),
+            ThinkingWire::Unsupported => {
+                "nothing — this model takes no thinking setting".to_string()
+            }
         },
     }
 }

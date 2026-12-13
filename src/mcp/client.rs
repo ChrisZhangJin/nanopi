@@ -162,7 +162,9 @@ pub enum ConnectionState {
     /// line is suitable for a status row and the whole string for a
     /// diagnostic. Stored as a `String` because `TransportError` is
     /// not `Clone`.
-    Failed { reason: String },
+    Failed {
+        reason: String,
+    },
 }
 
 impl ConnectionState {
@@ -272,7 +274,9 @@ impl McpClient {
                 return Self {
                     name: config.name.clone(),
                     transport: None,
-                    state: Mutex::new(ConnectionState::Failed { reason: e.to_string() }),
+                    state: Mutex::new(ConnectionState::Failed {
+                        reason: e.to_string(),
+                    }),
                     handshake: None,
                     recovery: SessionRecovery::default(),
                     options,
@@ -397,8 +401,10 @@ impl McpClient {
         for _ in 0..MAX_LIST_PAGES {
             // `{}` rather than omitted params on the first page: legal
             // either way, but some servers dereference `params`.
-            let params = serde_json::to_value(ListToolsParams { cursor: cursor.clone() })
-                .map_err(|e| ClientError::Transport(TransportError::Encode(e)))?;
+            let params = serde_json::to_value(ListToolsParams {
+                cursor: cursor.clone(),
+            })
+            .map_err(|e| ClientError::Transport(TransportError::Encode(e)))?;
             let page: ListToolsResult = self
                 .request(method::TOOLS_LIST, params, self.options.list_timeout)
                 .await?;
@@ -615,10 +621,7 @@ impl McpClient {
 
 /// `initialize`, judge the answer, then `notifications/initialized`.
 /// `Err` is the failure headline; the caller attaches diagnostics.
-async fn handshake(
-    transport: &Transport,
-    timeout: Duration,
-) -> Result<InitializeResult, String> {
+async fn handshake(transport: &Transport, timeout: Duration) -> Result<InitializeResult, String> {
     let params = serde_json::to_value(InitializeParams::new("nanopi", env!("CARGO_PKG_VERSION")))
         .map_err(|e| format!("encoding `initialize`: {e}"))?;
     let raw = transport

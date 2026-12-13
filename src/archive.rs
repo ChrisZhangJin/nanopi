@@ -26,7 +26,14 @@ pub fn is_terminal_state(s: &str) -> bool {
 pub fn new_run_id() -> String {
     let ts = chrono::Local::now().format("%Y%m%d-%H%M%S");
     let full = uuid::Uuid::now_v7().simple().to_string();
-    let tail: String = full.chars().rev().take(8).collect::<Vec<_>>().into_iter().rev().collect();
+    let tail: String = full
+        .chars()
+        .rev()
+        .take(8)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
     format!("{ts}-{tail}")
 }
 
@@ -115,7 +122,8 @@ pub fn regenerate_index(run_dir: &Path) -> io::Result<()> {
         }
     }
 
-    let mut out = format!("# Run {run_id}\n\n| id | state | role | started |\n| --- | --- | --- | --- |\n");
+    let mut out =
+        format!("# Run {run_id}\n\n| id | state | role | started |\n| --- | --- | --- | --- |\n");
     for (id, state, role, started) in &rows {
         out.push_str(&format!(
             "| {} | {} | {} | {} |\n",
@@ -434,7 +442,11 @@ pub struct CleanReport {
 /// [`is_run_id_shaped`] are considered; anything else (including
 /// symlinks) is left alone (T-02-14). Missing `agents_root` -> an empty
 /// report.
-pub fn clean_runs(agents_root: &Path, current_run: &str, mode: CleanMode) -> io::Result<CleanReport> {
+pub fn clean_runs(
+    agents_root: &Path,
+    current_run: &str,
+    mode: CleanMode,
+) -> io::Result<CleanReport> {
     clean_runs_in(agents_root, current_run, mode, &std::env::temp_dir())
 }
 
@@ -547,16 +559,23 @@ fn remove_run_target_dirs(run: &str, temp_root: &Path) {
     }
 }
 
-
 /// Startup auto-prune per D-09: `keep_days == 0` disables pruning
 /// entirely (empty report, no filesystem access beyond the check);
 /// otherwise delegates to [`clean_runs`] with
 /// `CleanMode::OlderThanDays(keep_days)`.
-pub fn auto_prune(agents_root: &Path, current_run: &str, keep_days: u64) -> io::Result<CleanReport> {
+pub fn auto_prune(
+    agents_root: &Path,
+    current_run: &str,
+    keep_days: u64,
+) -> io::Result<CleanReport> {
     if keep_days == 0 {
         return Ok(CleanReport::default());
     }
-    clean_runs(agents_root, current_run, CleanMode::OlderThanDays(keep_days))
+    clean_runs(
+        agents_root,
+        current_run,
+        CleanMode::OlderThanDays(keep_days),
+    )
 }
 
 /// Human-readable byte count: `B`, `KiB`, `MiB`, `GiB`, one decimal place

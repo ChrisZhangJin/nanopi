@@ -37,11 +37,21 @@ type Ev = (Option<&'static str>, String);
 fn openai_events() -> Vec<Ev> {
     let j = |s: &str| (None, s.to_string());
     vec![
-        j(r#"{"id":"chatcmpl-1","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"hmm"},"finish_reason":null}]}"#),
-        j(r#"{"id":"chatcmpl-1","choices":[{"index":0,"delta":{"content":"Hel"},"finish_reason":null}]}"#),
-        j(r#"{"id":"chatcmpl-1","choices":[{"index":0,"delta":{"content":"lo"},"finish_reason":null}]}"#),
-        j(r#"{"id":"chatcmpl-1","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"bash","arguments":"{\"comm"}}]},"finish_reason":null}]}"#),
-        j(r#"{"id":"chatcmpl-1","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"and\":\"ls\"}"}}]},"finish_reason":null}]}"#),
+        j(
+            r#"{"id":"chatcmpl-1","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"hmm"},"finish_reason":null}]}"#,
+        ),
+        j(
+            r#"{"id":"chatcmpl-1","choices":[{"index":0,"delta":{"content":"Hel"},"finish_reason":null}]}"#,
+        ),
+        j(
+            r#"{"id":"chatcmpl-1","choices":[{"index":0,"delta":{"content":"lo"},"finish_reason":null}]}"#,
+        ),
+        j(
+            r#"{"id":"chatcmpl-1","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"bash","arguments":"{\"comm"}}]},"finish_reason":null}]}"#,
+        ),
+        j(
+            r#"{"id":"chatcmpl-1","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"and\":\"ls\"}"}}]},"finish_reason":null}]}"#,
+        ),
         j(r#"{"id":"chatcmpl-1","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#),
         j(r#"{"id":"chatcmpl-1","choices":[],"usage":{"prompt_tokens":11,"completion_tokens":5}}"#),
     ]
@@ -50,16 +60,46 @@ fn openai_events() -> Vec<Ev> {
 fn anthropic_events() -> Vec<Ev> {
     let e = |n: &'static str, s: &str| (Some(n), s.to_string());
     vec![
-        e("message_start", r#"{"type":"message_start","message":{"id":"msg_1","usage":{"input_tokens":11,"output_tokens":1}}}"#),
-        e("content_block_start", r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#),
-        e("content_block_delta", r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hel"}}"#),
-        e("content_block_delta", r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"lo"}}"#),
-        e("content_block_stop", r#"{"type":"content_block_stop","index":0}"#),
-        e("content_block_start", r#"{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_1","name":"bash"}}"#),
-        e("content_block_delta", r#"{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"comm"}}"#),
-        e("content_block_delta", r#"{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"and\":\"ls\"}"}}"#),
-        e("content_block_stop", r#"{"type":"content_block_stop","index":1}"#),
-        e("message_delta", r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"input_tokens":11,"output_tokens":5}}"#),
+        e(
+            "message_start",
+            r#"{"type":"message_start","message":{"id":"msg_1","usage":{"input_tokens":11,"output_tokens":1}}}"#,
+        ),
+        e(
+            "content_block_start",
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+        ),
+        e(
+            "content_block_delta",
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hel"}}"#,
+        ),
+        e(
+            "content_block_delta",
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"lo"}}"#,
+        ),
+        e(
+            "content_block_stop",
+            r#"{"type":"content_block_stop","index":0}"#,
+        ),
+        e(
+            "content_block_start",
+            r#"{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_1","name":"bash"}}"#,
+        ),
+        e(
+            "content_block_delta",
+            r#"{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"comm"}}"#,
+        ),
+        e(
+            "content_block_delta",
+            r#"{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"and\":\"ls\"}"}}"#,
+        ),
+        e(
+            "content_block_stop",
+            r#"{"type":"content_block_stop","index":1}"#,
+        ),
+        e(
+            "message_delta",
+            r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"input_tokens":11,"output_tokens":5}}"#,
+        ),
         e("message_stop", r#"{"type":"message_stop"}"#),
     ]
 }
@@ -104,7 +144,12 @@ fn render(events: &[Ev], w: Wire) -> Vec<u8> {
 }
 
 fn variants() -> Vec<(&'static str, Wire)> {
-    let w = |space, eol, done, piece| Wire { space, eol, done, piece };
+    let w = |space, eol, done, piece| Wire {
+        space,
+        eol,
+        done,
+        piece,
+    };
     vec![
         ("no space after data:", w(false, "\n", Some(true), None)),
         ("no space, data:[DONE]", w(false, "\n", Some(false), None)),
@@ -112,14 +157,32 @@ fn variants() -> Vec<(&'static str, Wire)> {
         ("space, no [DONE]", w(true, "\n", None, None)),
         ("no space, no [DONE]", w(false, "\n", None, None)),
         ("space, CRLF", w(true, "\r\n", Some(true), None)),
-        ("no space, CRLF, data:[DONE]", w(false, "\r\n", Some(false), None)),
+        (
+            "no space, CRLF, data:[DONE]",
+            w(false, "\r\n", Some(false), None),
+        ),
         ("space, bare CR", w(true, "\r", Some(true), None)),
         ("no space, bare CR", w(false, "\r", Some(false), None)),
-        ("space, split every 7 bytes", w(true, "\n", Some(true), Some(7))),
-        ("no space, split every 7 bytes", w(false, "\n", Some(false), Some(7))),
-        ("no space, CRLF, split every 3 bytes", w(false, "\r\n", Some(false), Some(3))),
-        ("space, CRLF, split every 1 byte", w(true, "\r\n", Some(true), Some(1))),
-        ("no space, CRLF, split every 1 byte", w(false, "\r\n", Some(false), Some(1))),
+        (
+            "space, split every 7 bytes",
+            w(true, "\n", Some(true), Some(7)),
+        ),
+        (
+            "no space, split every 7 bytes",
+            w(false, "\n", Some(false), Some(7)),
+        ),
+        (
+            "no space, CRLF, split every 3 bytes",
+            w(false, "\r\n", Some(false), Some(3)),
+        ),
+        (
+            "space, CRLF, split every 1 byte",
+            w(true, "\r\n", Some(true), Some(1)),
+        ),
+        (
+            "no space, CRLF, split every 1 byte",
+            w(false, "\r\n", Some(false), Some(1)),
+        ),
     ]
 }
 
@@ -192,27 +255,39 @@ fn client() -> reqwest::Client {
 
 /// Run one turn; return the emitted events and the returned usage as
 /// JSON, which is what must be identical across wire variants.
-async fn run_openai(body: Vec<u8>, piece: Option<usize>) -> (Vec<serde_json::Value>, serde_json::Value) {
+async fn run_openai(
+    body: Vec<u8>,
+    piece: Option<usize>,
+) -> (Vec<serde_json::Value>, serde_json::Value) {
     let base = serve(body, piece);
     let mut p = OpenAiProvider::new(base, "k", "m");
     p.client = client();
     let (tx, mut rx) = mpsc::channel::<AgentEvent>(256);
-    let usage = tokio::time::timeout(Duration::from_secs(30), p.stream_turn(&Context::default(), tx))
-        .await
-        .expect("stream_turn must finish")
-        .expect("stream_turn must succeed");
+    let usage = tokio::time::timeout(
+        Duration::from_secs(30),
+        p.stream_turn(&Context::default(), tx),
+    )
+    .await
+    .expect("stream_turn must finish")
+    .expect("stream_turn must succeed");
     (drain(&mut rx), serde_json::to_value(usage).unwrap())
 }
 
-async fn run_anthropic(body: Vec<u8>, piece: Option<usize>) -> (Vec<serde_json::Value>, serde_json::Value) {
+async fn run_anthropic(
+    body: Vec<u8>,
+    piece: Option<usize>,
+) -> (Vec<serde_json::Value>, serde_json::Value) {
     let base = serve(body, piece);
     let mut p = AnthropicProvider::new(base, "k", "m");
     p.client = client();
     let (tx, mut rx) = mpsc::channel::<AgentEvent>(256);
-    let usage = tokio::time::timeout(Duration::from_secs(30), p.stream_turn(&Context::default(), tx))
-        .await
-        .expect("stream_turn must finish")
-        .expect("stream_turn must succeed");
+    let usage = tokio::time::timeout(
+        Duration::from_secs(30),
+        p.stream_turn(&Context::default(), tx),
+    )
+    .await
+    .expect("stream_turn must finish")
+    .expect("stream_turn must succeed");
     (drain(&mut rx), serde_json::to_value(usage).unwrap())
 }
 
@@ -256,10 +331,22 @@ async fn openai_canonical_fixture_decodes_as_expected() {
     assert_eq!(text_of(&evs), "Hello", "{evs:?}");
     assert_eq!(
         tool_calls_of(&evs),
-        vec![("call_1".into(), "bash".into(), serde_json::json!({"command": "ls"}))]
+        vec![(
+            "call_1".into(),
+            "bash".into(),
+            serde_json::json!({"command": "ls"})
+        )]
     );
-    assert!(evs.iter().any(|e| e["type"] == "thinking_delta" && e["text"] == "hmm"), "{evs:?}");
-    assert!(evs.iter().any(|e| e["type"] == "done" && e["finish_reason"] == "tool_calls"), "{evs:?}");
+    assert!(
+        evs.iter()
+            .any(|e| e["type"] == "thinking_delta" && e["text"] == "hmm"),
+        "{evs:?}"
+    );
+    assert!(
+        evs.iter()
+            .any(|e| e["type"] == "done" && e["finish_reason"] == "tool_calls"),
+        "{evs:?}"
+    );
     assert_eq!(usage["input_tokens"], 11);
     assert_eq!(usage["output_tokens"], 5);
 }
@@ -270,9 +357,17 @@ async fn anthropic_canonical_fixture_decodes_as_expected() {
     assert_eq!(text_of(&evs), "Hello", "{evs:?}");
     assert_eq!(
         tool_calls_of(&evs),
-        vec![("toolu_1".into(), "bash".into(), serde_json::json!({"command": "ls"}))]
+        vec![(
+            "toolu_1".into(),
+            "bash".into(),
+            serde_json::json!({"command": "ls"})
+        )]
     );
-    assert!(evs.iter().any(|e| e["type"] == "done" && e["finish_reason"] == "tool_calls"), "{evs:?}");
+    assert!(
+        evs.iter()
+            .any(|e| e["type"] == "done" && e["finish_reason"] == "tool_calls"),
+        "{evs:?}"
+    );
     assert_eq!(usage["input_tokens"], 11);
     assert_eq!(usage["output_tokens"], 5);
 }
@@ -312,7 +407,11 @@ async fn the_reported_gateway_shape_produces_text_not_silence() {
         .to_vec();
     let (evs, _) = run_openai(body, None).await;
     assert_eq!(text_of(&evs), "hi", "{evs:?}");
-    assert!(evs.iter().any(|e| e["type"] == "done" && e["finish_reason"] == "stop"), "{evs:?}");
+    assert!(
+        evs.iter()
+            .any(|e| e["type"] == "done" && e["finish_reason"] == "stop"),
+        "{evs:?}"
+    );
 }
 
 // ── cut-off streams ─────────────────────────────────────────────────
@@ -324,11 +423,19 @@ async fn run_raw(anthropic: bool, body: Vec<u8>) -> (Vec<serde_json::Value>, Res
     let res = if anthropic {
         let mut p = AnthropicProvider::new(base, "k", "m");
         p.client = client();
-        tokio::time::timeout(Duration::from_secs(30), Provider::stream_turn(&p, &Context::default(), tx)).await
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            Provider::stream_turn(&p, &Context::default(), tx),
+        )
+        .await
     } else {
         let mut p = OpenAiProvider::new(base, "k", "m");
         p.client = client();
-        tokio::time::timeout(Duration::from_secs(30), Provider::stream_turn(&p, &Context::default(), tx)).await
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            Provider::stream_turn(&p, &Context::default(), tx),
+        )
+        .await
     }
     .expect("stream_turn must finish");
     (drain(&mut rx), res.map(|_| ()))
@@ -353,10 +460,24 @@ async fn openai_stream_cut_off_mid_reasoning_is_an_error() {
 #[tokio::test]
 async fn anthropic_stream_cut_off_mid_reply_is_an_error() {
     let events: Vec<Ev> = anthropic_events().into_iter().take(4).collect();
-    let (evs, res) = run_raw(true, render(&events, Wire { done: None, ..CANONICAL })).await;
+    let (evs, res) = run_raw(
+        true,
+        render(
+            &events,
+            Wire {
+                done: None,
+                ..CANONICAL
+            },
+        ),
+    )
+    .await;
     let err = res.expect_err("a cut-off stream must not look like a finished reply");
     assert!(err.contains("cut off"), "{err}");
-    assert_eq!(text_of(&evs), "Hello", "what arrived is still delivered: {evs:?}");
+    assert_eq!(
+        text_of(&evs),
+        "Hello",
+        "what arrived is still delivered: {evs:?}"
+    );
 }
 
 /// Some gateways end with `[DONE]` but never send a finish_reason. That

@@ -23,18 +23,21 @@ pub mod rules;
 pub mod runner;
 
 pub use baseline::{
-    canonical_json, command_class, lookup_expect, repo_name, submit_samples, RecordedCalls, RunKey, ToolExpect, BASELINE_MIN_CALLS,
+    canonical_json, command_class, lookup_expect, repo_name, submit_samples, RecordedCalls, RunKey,
+    ToolExpect, BASELINE_MIN_CALLS,
 };
 pub use evidence::{
-    auto_continue_pending, deterministic_warning, failure_runs, provider_line, read_timeline, retry_counters, snapshot, timeline_scan_due,
-    tool_has_output, unknown_share, warning_scan_due, AgentStatus, UnknownCache, PROLONGED_CONTINUATIONS,
-    REPEATED_FAILURES, TIMELINE_SCAN_HIDDEN, TIMELINE_SCAN_VISIBLE, UNKNOWN_EVERY, WARNING_SCAN_INTERVAL,
+    auto_continue_pending, deterministic_warning, failure_runs, provider_line, read_timeline,
+    retry_counters, snapshot, timeline_scan_due, tool_has_output, unknown_share, warning_scan_due,
+    AgentStatus, UnknownCache, PROLONGED_CONTINUATIONS, REPEATED_FAILURES, TIMELINE_SCAN_HIDDEN,
+    TIMELINE_SCAN_VISIBLE, UNKNOWN_EVERY, WARNING_SCAN_INTERVAL,
 };
 pub use notifier::{DedupKey, Notice, WatchdogNotifier, WATCHDOG_COOLDOWN};
 pub use rules::{
-    evaluate, format_hms, overrun_limits, stream_silence_threshold, Evidence, Finding, Rule, Severity, Thresholds, Unit, PROCESS_DEAD_GRACE_MS,
+    evaluate, format_hms, overrun_limits, stream_silence_threshold, Evidence, Finding, Rule,
+    Severity, Thresholds, Unit, PROCESS_DEAD_GRACE_MS,
 };
 pub use runner::{
-    drop_ended_lines, poll_timelines, repo_label, report_is_terminal, scan, ActiveSpan, AgentTimelineCache, InfoNote, ScanOutput, Tone,
-    WatchdogState,
+    drop_ended_lines, poll_timelines, repo_label, report_is_terminal, scan, ActiveSpan,
+    AgentTimelineCache, InfoNote, ScanOutput, Tone, WatchdogState,
 };

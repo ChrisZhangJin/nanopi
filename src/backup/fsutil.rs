@@ -92,7 +92,9 @@ pub(crate) fn safe_component(s: &str) -> bool {
         && s.len() <= 128
         && s != "."
         && s != ".."
-        && !s.chars().any(|c| c == '/' || c == '\\' || c == ':' || c.is_control())
+        && !s
+            .chars()
+            .any(|c| c == '/' || c == '\\' || c == ':' || c.is_control())
 }
 
 /// Split a bundle-relative `a/b/c` path into safe components.
@@ -126,7 +128,8 @@ pub(crate) fn create_dir(dir: &Path) -> Result<(), String> {
         use std::os::unix::fs::DirBuilderExt;
         b.mode(0o700);
     }
-    b.create(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))
+    b.create(dir)
+        .map_err(|e| format!("cannot create {}: {e}", dir.display()))
 }
 
 /// Create a new file (never replacing anything) with owner-only access.
@@ -140,7 +143,9 @@ pub(crate) fn write_new(path: &Path, data: &[u8], executable: bool) -> Result<()
         o.mode(if executable { 0o700 } else { 0o600 });
     }
     let _ = executable;
-    let mut f = o.open(path).map_err(|e| format!("cannot create {}: {e}", path.display()))?;
+    let mut f = o
+        .open(path)
+        .map_err(|e| format!("cannot create {}: {e}", path.display()))?;
     f.write_all(data)
         .and_then(|_| f.sync_all())
         .map_err(|e| format!("cannot write {}: {e}", path.display()))
@@ -167,7 +172,10 @@ pub(crate) fn prepare_parents(root: &Path, parts: &[&str]) -> Result<PathBuf, St
 /// the caller has already saved for rollback.
 pub(crate) fn replace_file(path: &Path, data: &[u8]) -> Result<(), String> {
     let dir = path.parent().ok_or("invalid path")?;
-    let name = path.file_name().and_then(|n| n.to_str()).ok_or("invalid path")?;
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or("invalid path")?;
     let tmp = dir.join(format!(".{name}.{}.tmp", crate::util::uuid::v7()));
     write_new(&tmp, data, false)?;
     let mut guard = TempFile(Some(&tmp));
@@ -192,7 +200,12 @@ impl Drop for TempFile<'_> {
 /// only once the whole, synced file is in place. The data goes to a
 /// hidden temporary file first, which is removed on every failure path.
 /// Returns the final path.
-pub(crate) fn write_unique(dir: &Path, stem: &str, ext: &str, data: &[u8]) -> Result<PathBuf, String> {
+pub(crate) fn write_unique(
+    dir: &Path,
+    stem: &str,
+    ext: &str,
+    data: &[u8],
+) -> Result<PathBuf, String> {
     let tmp = (0..100u32)
         .map(|i| dir.join(format!(".{stem}.{}.{i}.tmp", std::process::id())))
         .find(|p| matches!(kind(p), Ok(Kind::Missing)))
@@ -200,7 +213,11 @@ pub(crate) fn write_unique(dir: &Path, stem: &str, ext: &str, data: &[u8]) -> Re
     write_new(&tmp, data, false)?;
     let mut guard = TempFile(Some(&tmp));
     for n in 1..=1000u32 {
-        let name = if n == 1 { format!("{stem}.{ext}") } else { format!("{stem}-{n}.{ext}") };
+        let name = if n == 1 {
+            format!("{stem}.{ext}")
+        } else {
+            format!("{stem}-{n}.{ext}")
+        };
         let dest = dir.join(name);
         match publish(&tmp, &dest) {
             Ok(()) => {
@@ -212,7 +229,10 @@ pub(crate) fn write_unique(dir: &Path, stem: &str, ext: &str, data: &[u8]) -> Re
             Err(e) => return Err(format!("cannot create {}: {e}", dest.display())),
         }
     }
-    Err(format!("too many backups named {stem}* in {}", dir.display()))
+    Err(format!(
+        "too many backups named {stem}* in {}",
+        dir.display()
+    ))
 }
 
 /// Give the complete temporary file its final name without replacing

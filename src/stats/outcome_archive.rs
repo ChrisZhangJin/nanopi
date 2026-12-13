@@ -12,7 +12,9 @@ use super::outcome::{outcome_score, OutcomeRow};
 const TERMINAL: [&str; 5] = ["done", "limit_reached", "failed", "stopped", "interrupted"];
 
 fn rfc3339_ms(s: &str) -> Option<i64> {
-    chrono::DateTime::parse_from_rfc3339(s.trim()).ok().map(|t| t.timestamp_millis())
+    chrono::DateTime::parse_from_rfc3339(s.trim())
+        .ok()
+        .map(|t| t.timestamp_millis())
 }
 
 /// Step numbers of the submitted `steps/NN.md` files, ascending.
@@ -40,7 +42,11 @@ fn planned_steps(dir: &Path) -> u32 {
     std::fs::read(dir.join("plan.json"))
         .ok()
         .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-        .and_then(|v| v.get("steps").and_then(|s| s.as_array()).map(|a| a.len() as u32))
+        .and_then(|v| {
+            v.get("steps")
+                .and_then(|s| s.as_array())
+                .map(|a| a.len() as u32)
+        })
         .unwrap_or(0)
 }
 
@@ -53,7 +59,8 @@ pub fn count_failed_checks(step_md: &str) -> u32 {
     // Matched against the ASCII-lowercased item (the crate is built without
     // Unicode case folding).
     let re = RE.get_or_init(|| {
-        regex::Regex::new(r"(?:exit(?:[ _]?code)?|退出码?)[ \t]*[:=→]?[ \t]*(-?[0-9]+)").expect("static regex")
+        regex::Regex::new(r"(?:exit(?:[ _]?code)?|退出码?)[ \t]*[:=→]?[ \t]*(-?[0-9]+)")
+            .expect("static regex")
     });
     let mut in_checks = false;
     let mut failed = 0;
@@ -65,12 +72,17 @@ pub fn count_failed_checks(step_md: &str) -> u32 {
         if !in_checks {
             continue;
         }
-        let Some(item) = line.trim_start().strip_prefix("- ") else { continue };
+        let Some(item) = line.trim_start().strip_prefix("- ") else {
+            continue;
+        };
         let lower = item.to_ascii_lowercase();
         if lower.contains("grep") || lower.contains("rg ") || lower.starts_with("rg") {
             continue;
         }
-        if re.captures_iter(&lower).any(|c| c[1].parse::<i64>().map(|n| n != 0).unwrap_or(false)) {
+        if re
+            .captures_iter(&lower)
+            .any(|c| c[1].parse::<i64>().map(|n| n != 0).unwrap_or(false))
+        {
             failed += 1;
         }
     }
@@ -80,11 +92,17 @@ pub fn count_failed_checks(step_md: &str) -> u32 {
 /// Any `provider_failure` event in `events.jsonl` (approximation of an
 /// account-level provider fault).
 fn had_provider_failure(dir: &Path) -> bool {
-    let Ok(text) = std::fs::read_to_string(dir.join("events.jsonl")) else { return false };
+    let Ok(text) = std::fs::read_to_string(dir.join("events.jsonl")) else {
+        return false;
+    };
     text.lines().any(|l| {
         serde_json::from_str::<serde_json::Value>(l)
             .ok()
-            .and_then(|v| v.get("kind").and_then(|k| k.as_str()).map(|k| k == "provider_failure"))
+            .and_then(|v| {
+                v.get("kind")
+                    .and_then(|k| k.as_str())
+                    .map(|k| k == "provider_failure")
+            })
             .unwrap_or(false)
     })
 }
@@ -130,7 +148,11 @@ pub fn outcome_from_archive(dir: &Path) -> Option<OutcomeRow> {
         (Some(s), Some(e)) if e > s => (e - s) as u64,
         _ => 0,
     };
-    let num = |k: &str| front_matter_get(&report, k).and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0);
+    let num = |k: &str| {
+        front_matter_get(&report, k)
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+    };
     let cache = crate::agent::brief::read_cache_sample(dir);
 
     Some(OutcomeRow {
@@ -167,7 +189,8 @@ pub struct BackfillCounts {
 }
 
 fn is_agent_dir_name(name: &str) -> bool {
-    name.strip_prefix('a').is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+    name.strip_prefix('a')
+        .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// Agent archive directories under `root`: `root/<run>/a<N>/`, or
@@ -184,7 +207,11 @@ pub fn archive_dirs(root: &Path) -> Vec<std::path::PathBuf> {
         v.sort();
         v
     };
-    let name_ok = |p: &Path| p.file_name().and_then(|n| n.to_str()).is_some_and(is_agent_dir_name);
+    let name_ok = |p: &Path| {
+        p.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(is_agent_dir_name)
+    };
     let mut out = Vec::new();
     for child in subdirs(root) {
         if name_ok(&child) {
@@ -200,7 +227,10 @@ pub fn archive_dirs(root: &Path) -> Vec<std::path::PathBuf> {
 /// [`super::outcome::Store::record_outcome`] (an upsert on `(run, agent)`,
 /// so a rerun changes nothing). Stops with unknown source score `None`
 /// and are skipped, as are non-terminal archives.
-pub fn backfill(store: &mut super::tool_durations::Store, root: &Path) -> Result<BackfillCounts, String> {
+pub fn backfill(
+    store: &mut super::tool_durations::Store,
+    root: &Path,
+) -> Result<BackfillCounts, String> {
     let mut c = BackfillCounts::default();
     for dir in archive_dirs(root) {
         c.scanned += 1;
@@ -223,9 +253,13 @@ pub fn backfill_lines(dir: Option<&str>, cwd: &Path) -> Vec<String> {
         None => crate::paths::project_agents_dir(cwd),
     };
     if !root.is_dir() {
-        return vec![format!("stats: no agent archive directory at {}", root.display())];
+        return vec![format!(
+            "stats: no agent archive directory at {}",
+            root.display()
+        )];
     }
-    let result = super::tool_durations::Store::open_default().and_then(|mut s| backfill(&mut s, &root));
+    let result =
+        super::tool_durations::Store::open_default().and_then(|mut s| backfill(&mut s, &root));
     match result {
         Ok(c) => vec![format!(
             "scanned {}, recorded {}, skipped {} (not terminal / unscored)",
@@ -234,7 +268,6 @@ pub fn backfill_lines(dir: Option<&str>, cwd: &Path) -> Vec<String> {
         Err(e) => vec![format!("stats: {e}")],
     }
 }
-
 
 /// Manual read-only trial over a real archive:
 /// `NANOPI_TRIAL_ARCHIVE=<dir> cargo test --lib trial_parse -- --ignored --nocapture`.

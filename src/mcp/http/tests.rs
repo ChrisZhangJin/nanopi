@@ -104,7 +104,13 @@ impl Reply {
     }
 
     fn status(status: u16) -> Self {
-        Self { status, headers: vec![], parts: vec![], framing: Framing::Length, hold: None }
+        Self {
+            status,
+            headers: vec![],
+            parts: vec![],
+            framing: Framing::Length,
+            hold: None,
+        }
     }
 
     fn text(status: u16, body: &str) -> Self {
@@ -177,7 +183,9 @@ impl Fake {
     }
 
     async fn start(handler: impl Fn(&Req) -> Reply + Send + Sync + 'static) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind loopback");
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
         let addr = listener.local_addr().unwrap();
         let handler: Handler = Arc::new(handler);
         let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -186,7 +194,9 @@ impl Fake {
             let (requests, arrived) = (Arc::clone(&requests), Arc::clone(&arrived));
             tokio::spawn(async move {
                 loop {
-                    let Ok((conn, _)) = listener.accept().await else { return };
+                    let Ok((conn, _)) = listener.accept().await else {
+                        return;
+                    };
                     tokio::spawn(serve(
                         conn,
                         Arc::clone(&handler),
@@ -196,7 +206,12 @@ impl Fake {
                 }
             })
         };
-        Self { addr, requests, arrived, accept }
+        Self {
+            addr,
+            requests,
+            arrived,
+            accept,
+        }
     }
 
     fn url(&self) -> String {
@@ -204,8 +219,10 @@ impl Fake {
     }
 
     fn config(&self, headers: &[(&str, &str)]) -> ServerConfig {
-        let headers: BTreeMap<String, String> =
-            headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        let headers: BTreeMap<String, String> = headers
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
         ServerConfig::http("fake", self.url(), headers)
     }
 
@@ -272,7 +289,12 @@ async fn read_request(conn: &mut TcpStream) -> Option<Req> {
         }
         body.extend_from_slice(&chunk[..n]);
     }
-    Some(Req { method, path, headers, body: String::from_utf8_lossy(&body).into_owned() })
+    Some(Req {
+        method,
+        path,
+        headers,
+        body: String::from_utf8_lossy(&body).into_owned(),
+    })
 }
 
 async fn serve(
@@ -286,7 +308,9 @@ async fn serve(
     // which weakens a test but cannot make it fail; the splits that must
     // be exact are tested without a socket, on `EventReader`.)
     let _ = conn.set_nodelay(true);
-    let Some(req) = read_request(&mut conn).await else { return };
+    let Some(req) = read_request(&mut conn).await else {
+        return;
+    };
     let reply = handler(&req);
     requests.lock().unwrap().push(req);
     arrived.notify_waiters();
@@ -359,7 +383,10 @@ fn mcp_server(
 }
 
 fn quick(timeout: Duration) -> HttpOptions {
-    HttpOptions { connect_timeout: Duration::from_secs(5), request_timeout: timeout }
+    HttpOptions {
+        connect_timeout: Duration::from_secs(5),
+        request_timeout: timeout,
+    }
 }
 
 async fn session_transport(fake: &Fake) -> HttpTransport {
@@ -372,19 +399,24 @@ async fn session_transport(fake: &Fake) -> HttpTransport {
 
 #[tokio::test]
 async fn json_response_is_one_object() {
-    let fake = Fake::start(|req| {
-        Reply::json(200, &result_of(&req.json()["id"], json!({"tools": []})))
-    })
-    .await;
+    let fake =
+        Fake::start(|req| Reply::json(200, &result_of(&req.json()["id"], json!({"tools": []}))))
+            .await;
     let t = fake.transport().await;
 
-    let result = t.request("tools/list", Some(json!({"cursor": "c"}))).await.unwrap();
+    let result = t
+        .request("tools/list", Some(json!({"cursor": "c"})))
+        .await
+        .unwrap();
     assert_eq!(result, json!({"tools": []}));
 
     let seen = &fake.requests()[0];
     assert_eq!((seen.method.as_str(), seen.path.as_str()), ("POST", "/mcp"));
     assert_eq!(seen.header("content-type"), Some("application/json"));
-    assert_eq!(seen.header("accept"), Some("application/json, text/event-stream"));
+    assert_eq!(
+        seen.header("accept"),
+        Some("application/json, text/event-stream")
+    );
     assert_eq!(seen.json()["method"], json!("tools/list"));
     assert_eq!(seen.json()["params"], json!({"cursor": "c"}));
 }
@@ -392,12 +424,14 @@ async fn json_response_is_one_object() {
 #[tokio::test]
 async fn sse_single_frame_is_the_reply() {
     // The shape the real server uses for every POST.
-    let fake = Fake::start(|req| {
-        Reply::sse_message(&result_of(&req.json()["id"], json!({"ok": true})))
-    })
-    .await;
+    let fake =
+        Fake::start(|req| Reply::sse_message(&result_of(&req.json()["id"], json!({"ok": true}))))
+            .await;
     let t = fake.transport().await;
-    assert_eq!(t.request("tools/list", None).await.unwrap(), json!({"ok": true}));
+    assert_eq!(
+        t.request("tools/list", None).await.unwrap(),
+        json!({"ok": true})
+    );
 }
 
 #[tokio::test]
@@ -406,8 +440,9 @@ async fn sse_reply_pretty_printed_across_several_data_lines() {
     // lines, which the client joins with `\n` before parsing. Sent one
     // byte per part so line and `\r\n` boundaries all get split too.
     let fake = Fake::start(|req| {
-        let pretty = serde_json::to_string_pretty(&result_of(&req.json()["id"], json!({"ok": [1, 2]})))
-            .unwrap();
+        let pretty =
+            serde_json::to_string_pretty(&result_of(&req.json()["id"], json!({"ok": [1, 2]})))
+                .unwrap();
         assert!(pretty.lines().count() > 3);
         let mut wire = String::from("event: message\r\nid: 1\r\n");
         for line in pretty.lines() {
@@ -418,18 +453,26 @@ async fn sse_reply_pretty_printed_across_several_data_lines() {
     })
     .await;
     let t = fake.transport().await;
-    assert_eq!(t.request("tools/list", None).await.unwrap(), json!({"ok": [1, 2]}));
+    assert_eq!(
+        t.request("tools/list", None).await.unwrap(),
+        json!({"ok": [1, 2]})
+    );
 }
 
 #[tokio::test]
 async fn sse_reply_with_data_field_lacking_the_space() {
     let fake = Fake::start(|req| {
         let message = result_of(&req.json()["id"], json!({"nospace": true}));
-        Reply::sse_parts(vec![Part::Bytes(format!("data:{message}\n\n").into_bytes())])
+        Reply::sse_parts(vec![Part::Bytes(
+            format!("data:{message}\n\n").into_bytes(),
+        )])
     })
     .await;
     let t = fake.transport().await;
-    assert_eq!(t.request("tools/list", None).await.unwrap(), json!({"nospace": true}));
+    assert_eq!(
+        t.request("tools/list", None).await.unwrap(),
+        json!({"nospace": true})
+    );
 }
 
 #[tokio::test]
@@ -469,7 +512,10 @@ async fn unrelated_messages_before_the_match_are_ignored() {
     })
     .await;
     let t = fake.transport().await;
-    assert_eq!(t.request("tools/call", None).await.unwrap(), json!({"right": true}));
+    assert_eq!(
+        t.request("tools/call", None).await.unwrap(),
+        json!({"right": true})
+    );
 }
 
 #[tokio::test]
@@ -501,7 +547,10 @@ async fn server_request_on_the_stream_is_refused_with_method_not_found() {
         .unwrap();
     t.request("initialize", Some(json!({}))).await.unwrap();
 
-    assert_eq!(t.request("tools/call", None).await.unwrap(), json!({"done": true}));
+    assert_eq!(
+        t.request("tools/call", None).await.unwrap(),
+        json!({"done": true})
+    );
 
     let refusal = fake
         .requests()
@@ -551,7 +600,9 @@ async fn null_id_error_on_a_stream_is_the_reply_to_our_request() {
 async fn stream_that_ends_before_the_matching_id_is_an_error() {
     let fake = Fake::start(|_| {
         Reply::sse_parts(vec![
-            Part::Bytes(frame(&json!({"jsonrpc": "2.0", "method": "notifications/message"}))),
+            Part::Bytes(frame(
+                &json!({"jsonrpc": "2.0", "method": "notifications/message"}),
+            )),
             Part::Bytes(b"data: garbage\n\n".to_vec()),
         ])
     })
@@ -578,22 +629,34 @@ async fn bodies_that_are_not_a_reply_are_protocol_errors() {
     // Wrong content type.
     let fake = Fake::start(|_| Reply::text(200, "hello")).await;
     let t = fake.transport().await;
-    assert!(matches!(t.request("tools/list", None).await, Err(TransportError::Protocol(_))));
+    assert!(matches!(
+        t.request("tools/list", None).await,
+        Err(TransportError::Protocol(_))
+    ));
 
     // `202` is the answer to a notification, never to a request.
     let fake = Fake::start(|_| Reply::status(202)).await;
     let t = fake.transport().await;
-    assert!(matches!(t.request("tools/list", None).await, Err(TransportError::Protocol(_))));
+    assert!(matches!(
+        t.request("tools/list", None).await,
+        Err(TransportError::Protocol(_))
+    ));
 
     // A JSON body for somebody else's id.
     let fake = Fake::start(|_| Reply::json(200, &result_of(&json!(424242), json!({})))).await;
     let t = fake.transport().await;
-    assert!(matches!(t.request("tools/list", None).await, Err(TransportError::Protocol(_))));
+    assert!(matches!(
+        t.request("tools/list", None).await,
+        Err(TransportError::Protocol(_))
+    ));
 
     // Not JSON-RPC at all.
     let fake = Fake::start(|_| Reply::json(200, &json!({"hello": "world"}))).await;
     let t = fake.transport().await;
-    assert!(matches!(t.request("tools/list", None).await, Err(TransportError::Protocol(_))));
+    assert!(matches!(
+        t.request("tools/list", None).await,
+        Err(TransportError::Protocol(_))
+    ));
 }
 
 // ---------------------------------------------------------- notifications
@@ -648,7 +711,10 @@ async fn failing_without_session(reply: Reply) -> (Fake, HttpTransport) {
 async fn http_400_without_a_jsonrpc_body() {
     let (_f, t) = failing_without_session(Reply::text(400, "Bad Request: missing header")).await;
     match t.request("tools/list", None).await {
-        Err(TransportError::Http { status: 400, detail }) => {
+        Err(TransportError::Http {
+            status: 400,
+            detail,
+        }) => {
             assert!(detail.contains("missing header"), "{detail}")
         }
         other => panic!("{other:?}"),
@@ -663,7 +729,10 @@ async fn http_400_with_a_null_id_jsonrpc_body_is_http_not_rpc() {
         "error": {"code": -32000, "message": "Bad Request: No valid session ID provided"}});
     let (_f, t) = failing_without_session(Reply::json(400, &body)).await;
     match t.request("tools/list", None).await {
-        Err(TransportError::Http { status: 400, detail }) => {
+        Err(TransportError::Http {
+            status: 400,
+            detail,
+        }) => {
             assert!(detail.contains("No valid session ID provided"), "{detail}");
             assert!(detail.contains("-32000"), "{detail}");
         }
@@ -715,7 +784,10 @@ async fn http_404_with_a_session_is_session_expired_and_without_is_not() {
     let e = t.request("tools/list", None).await.unwrap_err();
     assert!(matches!(e, TransportError::SessionExpired), "{e:?}");
     // It carried the session, which is what made the 404 mean that.
-    assert_eq!(fake.requests().last().unwrap().header("mcp-session-id"), Some("sess-abc123"));
+    assert_eq!(
+        fake.requests().last().unwrap().header("mcp-session-id"),
+        Some("sess-abc123")
+    );
     // And a notification is no different.
     assert!(matches!(
         t.notify("notifications/x", None).await,
@@ -733,12 +805,13 @@ async fn http_404_with_a_session_is_session_expired_and_without_is_not() {
 
 #[tokio::test]
 async fn http_429_and_5xx_are_http_errors_with_their_detail() {
-    let (_f, t) = failing_without_session(
-        Reply::text(429, "slow down").header("retry-after", "7"),
-    )
-    .await;
+    let (_f, t) =
+        failing_without_session(Reply::text(429, "slow down").header("retry-after", "7")).await;
     match t.request("tools/list", None).await {
-        Err(TransportError::Http { status: 429, detail }) => {
+        Err(TransportError::Http {
+            status: 429,
+            detail,
+        }) => {
             assert!(detail.contains("slow down"), "{detail}");
             assert!(detail.contains("retry after 7"), "{detail}");
         }
@@ -758,7 +831,10 @@ async fn http_429_and_5xx_are_http_errors_with_their_detail() {
     .await;
     let t = fake.transport().await;
     match t.request("tools/list", None).await {
-        Err(TransportError::Http { status: 503, detail }) => {
+        Err(TransportError::Http {
+            status: 503,
+            detail,
+        }) => {
             assert!(detail.contains("overloaded"), "{detail}")
         }
         other => panic!("{other:?}"),
@@ -766,8 +842,14 @@ async fn http_429_and_5xx_are_http_errors_with_their_detail() {
 
     let (_f, t) = failing_without_session(Reply::status(500)).await;
     match t.request("tools/list", None).await {
-        Err(TransportError::Http { status: 500, detail }) => {
-            assert_eq!(detail, "Internal Server Error", "no body: the status text alone")
+        Err(TransportError::Http {
+            status: 500,
+            detail,
+        }) => {
+            assert_eq!(
+                detail, "Internal Server Error",
+                "no body: the status text alone"
+            )
         }
         other => panic!("{other:?}"),
     }
@@ -783,7 +865,10 @@ async fn redirect_is_refused_and_the_target_never_contacted() {
         .await
         .unwrap();
     match t.request("tools/list", None).await {
-        Err(TransportError::Http { status: 307, detail }) => {
+        Err(TransportError::Http {
+            status: 307,
+            detail,
+        }) => {
             assert!(detail.contains("not followed"), "{detail}")
         }
         other => panic!("{other:?}"),
@@ -793,14 +878,27 @@ async fn redirect_is_refused_and_the_target_never_contacted() {
 
 #[tokio::test]
 async fn error_body_diagnostics_are_capped_and_free_of_control_characters() {
-    let hostile = format!("\x1b]0;pwned\x07\x1b[31mred\x1b[0m\r\n{}", "A".repeat(100_000));
+    let hostile = format!(
+        "\x1b]0;pwned\x07\x1b[31mred\x1b[0m\r\n{}",
+        "A".repeat(100_000)
+    );
     let (_f, t) = failing_without_session(Reply::text(500, &hostile)).await;
-    assert!(t.diagnostics().is_empty(), "nothing is said before something fails");
+    assert!(
+        t.diagnostics().is_empty(),
+        "nothing is said before something fails"
+    );
 
     let e = t.request("tools/list", None).await.unwrap_err();
     let diagnostics = t.diagnostics();
-    assert!(!diagnostics.chars().any(char::is_control), "{diagnostics:?}");
-    assert!(diagnostics.chars().count() <= DIAGNOSTIC_CAP + 1, "{}", diagnostics.len());
+    assert!(
+        !diagnostics.chars().any(char::is_control),
+        "{diagnostics:?}"
+    );
+    assert!(
+        diagnostics.chars().count() <= DIAGNOSTIC_CAP + 1,
+        "{}",
+        diagnostics.len()
+    );
     assert!(diagnostics.contains("red"));
     // The error message quotes far less than the diagnostics keep.
     assert!(e.to_string().chars().count() < DETAIL_CAP + 40, "{e}");
@@ -834,13 +932,21 @@ async fn session_and_version_headers_follow_the_handshake() {
     .await;
     let config = fake.config(&[("Authorization", "Bearer s3cret")]);
     let client = McpClient::connect(&config).await;
-    assert_eq!(client.state(), ConnectionState::Ready, "{:?}", client.state());
+    assert_eq!(
+        client.state(),
+        ConnectionState::Ready,
+        "{:?}",
+        client.state()
+    );
     assert_eq!(client.pid(), None);
     client.list_tools().await.unwrap();
 
     let seen = fake.requests();
     let methods: Vec<_> = seen.iter().map(|r| r.rpc_method().unwrap()).collect();
-    assert_eq!(methods, ["initialize", "notifications/initialized", "tools/list"]);
+    assert_eq!(
+        methods,
+        ["initialize", "notifications/initialized", "tools/list"]
+    );
 
     // `initialize` proposes a version and starts a session: neither header.
     assert_eq!(seen[0].header("mcp-session-id"), None);
@@ -848,7 +954,12 @@ async fn session_and_version_headers_follow_the_handshake() {
     // Everything after carries both, including the notification that
     // completes the handshake.
     for later in &seen[1..] {
-        assert_eq!(later.header("mcp-session-id"), Some("sess-abc123"), "{:?}", later.rpc_method());
+        assert_eq!(
+            later.header("mcp-session-id"),
+            Some("sess-abc123"),
+            "{:?}",
+            later.rpc_method()
+        );
         assert_eq!(later.header("mcp-protocol-version"), Some("2025-06-18"));
     }
     for r in &seen {
@@ -871,10 +982,7 @@ async fn a_second_initialize_starts_a_fresh_session() {
 
 #[tokio::test]
 async fn a_server_without_sessions_gets_no_session_header() {
-    let fake = Fake::start(|req| {
-        Reply::json(200, &result_of(&req.json()["id"], json!({})))
-    })
-    .await;
+    let fake = Fake::start(|req| Reply::json(200, &result_of(&req.json()["id"], json!({})))).await;
     let t = fake.transport().await;
     t.request("initialize", Some(json!({}))).await.unwrap();
     t.request("tools/list", None).await.unwrap();
@@ -890,10 +998,17 @@ async fn connection_refused_fails_fast_and_clearly() {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         l.local_addr().unwrap().port()
     };
-    let config = ServerConfig::http("dead", format!("http://127.0.0.1:{port}/mcp"), BTreeMap::new());
+    let config = ServerConfig::http(
+        "dead",
+        format!("http://127.0.0.1:{port}/mcp"),
+        BTreeMap::new(),
+    );
     let t = HttpTransport::connect_with(
         &config,
-        HttpOptions { connect_timeout: Duration::from_secs(30), request_timeout: Duration::from_secs(30) },
+        HttpOptions {
+            connect_timeout: Duration::from_secs(30),
+            request_timeout: Duration::from_secs(30),
+        },
     )
     .await
     .unwrap();
@@ -902,12 +1017,19 @@ async fn connection_refused_fails_fast_and_clearly() {
     let e = t.request("initialize", None).await.unwrap_err();
     match &e {
         TransportError::Disconnected(m) => {
-            assert!(m.starts_with(&format!("cannot connect to 127.0.0.1:{port}")), "{m}");
+            assert!(
+                m.starts_with(&format!("cannot connect to 127.0.0.1:{port}")),
+                "{m}"
+            );
         }
         other => panic!("{other:?}"),
     }
     // Neither the connect nor the request timeout (30 s each) was waited out.
-    assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
     // A refusal is about one request: the transport is not closed, so a
     // server that comes back is reachable again.
     assert_eq!(t.close_reason(), None);
@@ -917,8 +1039,10 @@ async fn connection_refused_fails_fast_and_clearly() {
 async fn per_request_timeout_fires_on_a_stalled_stream() {
     let fake = Fake::start(|_| {
         // Headers, then half a frame, then silence.
-        Reply::sse_parts(vec![Part::Bytes(b"event: message\ndata: {\"jsonrpc\"".to_vec())])
-            .stalled()
+        Reply::sse_parts(vec![Part::Bytes(
+            b"event: message\ndata: {\"jsonrpc\"".to_vec(),
+        )])
+        .stalled()
     })
     .await;
     let t = fake.transport().await;
@@ -932,7 +1056,11 @@ async fn per_request_timeout_fires_on_a_stalled_stream() {
         matches!(&e, TransportError::Timeout { method, .. } if method == "tools/call"),
         "{e:?}"
     );
-    assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
     assert_eq!(t.close_reason(), None, "a timeout is not a death");
 }
 
@@ -947,7 +1075,9 @@ async fn a_slow_but_alive_stream_is_not_cut_by_a_body_timeout() {
         Fake::start(move |req| {
             let id = req.json()["id"].clone();
             Reply::sse_parts(vec![
-                Part::Bytes(frame(&json!({"jsonrpc": "2.0", "method": "notifications/progress"}))),
+                Part::Bytes(frame(
+                    &json!({"jsonrpc": "2.0", "method": "notifications/progress"}),
+                )),
                 Part::Wait(Arc::clone(&gate)),
                 Part::Bytes(frame(&result_of(&id, json!({"late": true})))),
             ])
@@ -987,8 +1117,14 @@ async fn shutdown_is_idempotent_and_fails_what_is_in_flight() {
     }
     assert!(t.close_reason().unwrap().contains("was shut down"));
     // Refused locally: nothing more reaches the server.
-    assert!(matches!(t.request("tools/list", None).await, Err(TransportError::Closed(_))));
-    assert!(matches!(t.notify("notifications/x", None).await, Err(TransportError::Closed(_))));
+    assert!(matches!(
+        t.request("tools/list", None).await,
+        Err(TransportError::Closed(_))
+    ));
+    assert!(matches!(
+        t.notify("notifications/x", None).await,
+        Err(TransportError::Closed(_))
+    ));
     assert_eq!(fake.requests().len(), 1);
 }
 
@@ -997,10 +1133,9 @@ async fn shutdown_is_idempotent_and_fails_what_is_in_flight() {
 #[tokio::test]
 async fn loopback_server_bypasses_a_configured_proxy() {
     let proxy = Fake::start(|_| Reply::text(502, "proxy cannot reach loopback")).await;
-    let target = Fake::start(|req| {
-        Reply::json(200, &result_of(&req.json()["id"], json!({"direct": true})))
-    })
-    .await;
+    let target =
+        Fake::start(|req| Reply::json(200, &result_of(&req.json()["id"], json!({"direct": true}))))
+            .await;
 
     // Control: this reqwest, given the same proxy, does send loopback
     // traffic through it. Without this the assertion below could pass
@@ -1021,8 +1156,15 @@ async fn loopback_server_bypasses_a_configured_proxy() {
         &|_| None,
     )
     .unwrap();
-    assert_eq!(t.request("tools/list", None).await.unwrap(), json!({"direct": true}));
-    assert_eq!(proxy.requests().len(), 1, "the transport used the proxy for a loopback host");
+    assert_eq!(
+        t.request("tools/list", None).await.unwrap(),
+        json!({"direct": true})
+    );
+    assert_eq!(
+        proxy.requests().len(),
+        1,
+        "the transport used the proxy for a loopback host"
+    );
     assert_eq!(target.requests().len(), 1);
 }
 
@@ -1061,19 +1203,35 @@ fn which_hosts_count_as_loopback() {
 #[tokio::test]
 async fn unusable_configs_are_refused_without_echoing_secrets() {
     let http = |url: &str, headers: &[(&str, &str)]| {
-        let headers = headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        let headers = headers
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
         ServerConfig::http("s", url, headers)
     };
 
-    let e = HttpTransport::connect(&http("ftp://example.com/mcp", &[])).await.unwrap_err();
-    assert!(matches!(&e, TransportError::Unsupported(m) if m.contains("ftp")), "{e:?}");
-
-    let e = HttpTransport::connect(&http("not a url?token=hunter2", &[])).await.unwrap_err();
-    assert!(matches!(e, TransportError::Unsupported(ref m) if !m.contains("hunter2")), "{e:?}");
-
-    let e = HttpTransport::connect(&http("http://localhost/", &[("Authorization", "Bearer a\nb")]))
+    let e = HttpTransport::connect(&http("ftp://example.com/mcp", &[]))
         .await
         .unwrap_err();
+    assert!(
+        matches!(&e, TransportError::Unsupported(m) if m.contains("ftp")),
+        "{e:?}"
+    );
+
+    let e = HttpTransport::connect(&http("not a url?token=hunter2", &[]))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(e, TransportError::Unsupported(ref m) if !m.contains("hunter2")),
+        "{e:?}"
+    );
+
+    let e = HttpTransport::connect(&http(
+        "http://localhost/",
+        &[("Authorization", "Bearer a\nb")],
+    ))
+    .await
+    .unwrap_err();
     match e {
         TransportError::Unsupported(m) => {
             assert!(m.contains("Authorization"), "{m}");
@@ -1092,9 +1250,14 @@ async fn unusable_configs_are_refused_without_echoing_secrets() {
 #[tokio::test]
 async fn a_configured_header_cannot_replace_the_content_type() {
     let fake = Fake::start(|req| Reply::json(200, &result_of(&req.json()["id"], json!({})))).await;
-    let t = HttpTransport::connect(&fake.config(&[("Content-Type", "text/plain")])).await.unwrap();
+    let t = HttpTransport::connect(&fake.config(&[("Content-Type", "text/plain")]))
+        .await
+        .unwrap();
     t.request("tools/list", None).await.unwrap();
-    assert_eq!(fake.requests()[0].header("content-type"), Some("application/json"));
+    assert_eq!(
+        fake.requests()[0].header("content-type"),
+        Some("application/json")
+    );
 }
 
 // ----------------------------------------------------------- credentials
@@ -1108,7 +1271,9 @@ fn build_with(
     vars: &'static [(&'static str, &'static str)],
 ) -> Result<HttpTransport, TransportError> {
     HttpTransport::build(config, HttpOptions::default(), None, &|name: &str| {
-        vars.iter().find(|(k, _)| *k == name).map(|(_, v)| v.to_string())
+        vars.iter()
+            .find(|(k, _)| *k == name)
+            .map(|(_, v)| v.to_string())
     })
 }
 
@@ -1125,7 +1290,10 @@ async fn headers_are_expanded_on_the_wire_and_the_template_never_is() {
     t.request("tools/list", None).await.unwrap();
 
     let req = &fake.requests()[0];
-    assert_eq!(req.header("authorization"), Some(format!("Bearer {SECRET}").as_str()));
+    assert_eq!(
+        req.header("authorization"),
+        Some(format!("Bearer {SECRET}").as_str())
+    );
     assert_eq!(req.header("x-plain"), Some("literal"));
     assert_eq!(req.header("x-escaped"), Some("${NOT_EXPANDED}"));
     assert_eq!(req.header("x-dollar"), Some("$HOME"));
@@ -1147,12 +1315,21 @@ async fn an_unset_variable_stops_the_connect_and_nothing_is_sent() {
         }
         other => panic!("{other:?}"),
     }
-    assert!(fake.requests().is_empty(), "the literal template must never be sent");
+    assert!(
+        fake.requests().is_empty(),
+        "the literal template must never be sent"
+    );
 
     // Through the public entry point, which reads the real environment.
-    let config = fake.config(&[("Authorization", "Bearer ${NANOPI_TEST_H4_SURELY_UNSET_9f2c}")]);
+    let config = fake.config(&[(
+        "Authorization",
+        "Bearer ${NANOPI_TEST_H4_SURELY_UNSET_9f2c}",
+    )]);
     let e = HttpTransport::connect(&config).await.unwrap_err();
-    assert!(matches!(&e, TransportError::Unsupported(m) if m.contains("NANOPI_TEST_H4_SURELY_UNSET_9f2c")), "{e:?}");
+    assert!(
+        matches!(&e, TransportError::Unsupported(m) if m.contains("NANOPI_TEST_H4_SURELY_UNSET_9f2c")),
+        "{e:?}"
+    );
     assert!(fake.requests().is_empty());
 }
 
@@ -1162,12 +1339,19 @@ async fn a_templated_host_is_shown_as_written_never_as_expanded() {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         l.local_addr().unwrap().port()
     };
-    let config = ServerConfig::http("dead", format!("http://${{HOST}}:{port}/mcp"), BTreeMap::new());
+    let config = ServerConfig::http(
+        "dead",
+        format!("http://${{HOST}}:{port}/mcp"),
+        BTreeMap::new(),
+    );
     let t = build_with(&config, &[("HOST", "127.0.0.1")]).unwrap();
     let e = t.request("initialize", None).await.unwrap_err();
     match &e {
         TransportError::Disconnected(m) => {
-            assert!(m.starts_with(&format!("cannot connect to ${{HOST}}:{port}")), "{m}");
+            assert!(
+                m.starts_with(&format!("cannot connect to ${{HOST}}:{port}")),
+                "{m}"
+            );
             assert!(!m.contains("127.0.0.1"), "{m}");
         }
         other => panic!("{other:?}"),
@@ -1190,22 +1374,41 @@ async fn cleartext_credentials_are_refused_at_connect_before_any_io() {
             .unwrap_err();
         match &e {
             TransportError::Unsupported(m) => {
-                assert!(m.contains("cleartext") && m.contains("https://"), "{url}: {m}");
+                assert!(
+                    m.contains("cleartext") && m.contains("https://"),
+                    "{url}: {m}"
+                );
                 assert!(!m.contains(SECRET), "{m}");
             }
             other => panic!("{url}: {other:?}"),
         }
     }
     // Loopback is the motivating case, and https is always the user's call.
-    for url in ["http://127.0.0.1:1/mcp", "http://localhost:1/mcp", "http://[::1]:1/mcp", "https://mcp.example.com/mcp"] {
-        assert!(HttpTransport::connect(&ServerConfig::http("gw", url, headers.clone())).await.is_ok(), "{url}");
+    for url in [
+        "http://127.0.0.1:1/mcp",
+        "http://localhost:1/mcp",
+        "http://[::1]:1/mcp",
+        "https://mcp.example.com/mcp",
+    ] {
+        assert!(
+            HttpTransport::connect(&ServerConfig::http("gw", url, headers.clone()))
+                .await
+                .is_ok(),
+            "{url}"
+        );
     }
 }
 
 /// The reply a server that echoes the credential it just refused sends.
 fn echoing(status: u16) -> Reply {
-    Reply::text(status, &format!("invalid credentials: Bearer {SECRET} (token {SECRET})"))
-        .header("www-authenticate", "Bearer realm=\"internal-realm\", error=\"invalid_token\"")
+    Reply::text(
+        status,
+        &format!("invalid credentials: Bearer {SECRET} (token {SECRET})"),
+    )
+    .header(
+        "www-authenticate",
+        "Bearer realm=\"internal-realm\", error=\"invalid_token\"",
+    )
 }
 
 async fn refused(status: u16, headers: &[(&str, &str)]) -> (Fake, HttpTransport, TransportError) {
@@ -1226,7 +1429,12 @@ async fn a_401_asks_for_the_headers_names_the_scheme_and_repeats_no_secret() {
         "server requires authentication (HTTP 401, Bearer): check the `headers` for server \"fake\""
     );
     // The scheme only: not the realm, not the error description, not the body.
-    for leaked in [SECRET, "internal-realm", "invalid_token", "invalid credentials"] {
+    for leaked in [
+        SECRET,
+        "internal-realm",
+        "invalid_token",
+        "invalid credentials",
+    ] {
         assert!(!m.contains(leaked), "{leaked} in {m}");
     }
     // What the server said is kept for `/mcp`, with our credential scrubbed out.
@@ -1235,14 +1443,20 @@ async fn a_401_asks_for_the_headers_names_the_scheme_and_repeats_no_secret() {
     assert!(!d.contains(SECRET), "{d}");
     assert!(!format!("{t:?}").contains(SECRET));
     // It sent the header; the scrub is not an accident of it being absent.
-    assert_eq!(fake.requests()[0].header("authorization"), Some(auth.as_str()));
+    assert_eq!(
+        fake.requests()[0].header("authorization"),
+        Some(auth.as_str())
+    );
 }
 
 #[tokio::test]
 async fn a_401_without_headers_says_to_add_one() {
     let (_f, _t, e) = refused(401, &[]).await;
     let m = e.to_string();
-    assert!(m.contains("HTTP 401") && m.contains("has no `headers`") && m.contains("Authorization"), "{m}");
+    assert!(
+        m.contains("HTTP 401") && m.contains("has no `headers`") && m.contains("Authorization"),
+        "{m}"
+    );
     assert!(!m.contains(SECRET), "{m}");
 }
 
@@ -1257,10 +1471,19 @@ async fn a_403_says_the_credentials_were_rejected_and_repeats_no_secret() {
         "credentials were rejected or access is forbidden (HTTP 403): check the `headers` for \
          server \"fake\""
     );
-    assert!(!m.contains(SECRET) && !m.contains("invalid credentials"), "{m}");
+    assert!(
+        !m.contains(SECRET) && !m.contains("invalid credentials"),
+        "{m}"
+    );
     assert!(!t.diagnostics().contains(SECRET), "{}", t.diagnostics());
     // 401 and 403 are different answers, and read differently.
-    assert_ne!(m, refused(401, &[("Authorization", auth.as_str())]).await.2.to_string());
+    assert_ne!(
+        m,
+        refused(401, &[("Authorization", auth.as_str())])
+            .await
+            .2
+            .to_string()
+    );
 }
 
 #[tokio::test]
@@ -1277,8 +1500,14 @@ async fn the_www_authenticate_scheme_is_capped_and_deduplicated() {
     .await;
     let t = fake.transport().await;
     let m = t.request("tools/list", None).await.unwrap_err().to_string();
-    assert!(m.contains(&format!("HTTP 401, {}/Basic/Digest)", "A".repeat(20))), "{m}");
-    assert!(!m.contains(&"A".repeat(21)) && !m.contains("nonce") && !m.contains("Negotiate"), "{m}");
+    assert!(
+        m.contains(&format!("HTTP 401, {}/Basic/Digest)", "A".repeat(20))),
+        "{m}"
+    );
+    assert!(
+        !m.contains(&"A".repeat(21)) && !m.contains("nonce") && !m.contains("Negotiate"),
+        "{m}"
+    );
 }
 
 #[tokio::test]
@@ -1292,10 +1521,15 @@ async fn a_server_that_quotes_the_credential_in_a_json_error_is_scrubbed_too() {
     })
     .await;
     let auth = format!("Bearer {SECRET}");
-    let t = HttpTransport::connect(&fake.config(&[("Authorization", auth.as_str())])).await.unwrap();
+    let t = HttpTransport::connect(&fake.config(&[("Authorization", auth.as_str())]))
+        .await
+        .unwrap();
     let e = t.request("tools/list", None).await.unwrap_err();
     match &e {
-        TransportError::Http { status: 500, detail } => {
+        TransportError::Http {
+            status: 500,
+            detail,
+        } => {
             assert!(detail.contains("could not verify"), "{detail}");
             assert!(!detail.contains(SECRET), "{detail}");
         }
@@ -1306,11 +1540,12 @@ async fn a_server_that_quotes_the_credential_in_a_json_error_is_scrubbed_too() {
 
 #[tokio::test]
 async fn a_credential_in_the_url_is_scrubbed_from_what_the_server_says_back() {
-    let fake = Fake::start(|req| {
-        Reply::text(500, &format!("bad request for {}", req.path))
-    })
-    .await;
-    let config = ServerConfig::http("fake", format!("{}?api_key={SECRET}", fake.url()), BTreeMap::new());
+    let fake = Fake::start(|req| Reply::text(500, &format!("bad request for {}", req.path))).await;
+    let config = ServerConfig::http(
+        "fake",
+        format!("{}?api_key={SECRET}", fake.url()),
+        BTreeMap::new(),
+    );
     let t = HttpTransport::connect(&config).await.unwrap();
     let e = t.request("tools/list", None).await.unwrap_err();
     assert!(!e.to_string().contains(SECRET), "{e}");
@@ -1323,12 +1558,18 @@ async fn a_401_or_403_on_a_live_session_is_not_a_session_expiry() {
         let (fake, t) = failing_after_session(Reply::text(status, "no")).await;
         let e = t.request("tools/list", None).await.unwrap_err();
         assert!(
-            matches!(e, TransportError::Unauthorized { .. } | TransportError::Forbidden { .. }),
+            matches!(
+                e,
+                TransportError::Unauthorized { .. } | TransportError::Forbidden { .. }
+            ),
             "{status}: {e:?}"
         );
         assert!(!matches!(e, TransportError::SessionExpired), "{what}");
         // It carried the session id, and still is not `SessionExpired`.
-        assert_eq!(fake.requests().last().unwrap().header("mcp-session-id"), Some("sess-abc123"));
+        assert_eq!(
+            fake.requests().last().unwrap().header("mcp-session-id"),
+            Some("sess-abc123")
+        );
     }
 }
 
@@ -1352,14 +1593,28 @@ async fn a_401_server_is_a_status_row_with_the_advice_and_no_secret() {
     assert_eq!(row.endpoint, format!("{}?***", fake.url()));
     let reason = row.reason.as_deref().unwrap();
     assert!(reason.contains("requires authentication"), "{reason}");
-    assert!(reason.contains("check the `headers` for server \"gw\""), "{reason}");
+    assert!(
+        reason.contains("check the `headers` for server \"gw\""),
+        "{reason}"
+    );
 
     // Everything the manager would show, in one place.
     let everything = format!("{row:?} {:?} {:?}", manager.notices(), manager.status());
-    for leaked in [SECRET, "Authorization", "internal-realm", "invalid credentials"] {
-        assert!(!everything.contains(leaked), "{leaked} leaked: {everything}");
+    for leaked in [
+        SECRET,
+        "Authorization",
+        "internal-realm",
+        "invalid credentials",
+    ] {
+        assert!(
+            !everything.contains(leaked),
+            "{leaked} leaked: {everything}"
+        );
     }
-    assert!(fake.requests().iter().all(|r| r.rpc_method().as_deref() != Some("tools/list")));
+    assert!(fake
+        .requests()
+        .iter()
+        .all(|r| r.rpc_method().as_deref() != Some("tools/list")));
 }
 
 #[tokio::test]
@@ -1369,14 +1624,20 @@ async fn an_unset_variable_at_connect_is_a_status_row_naming_the_variable() {
     let fake = Fake::start(|req| Reply::json(200, &result_of(&req.json()["id"], json!({})))).await;
     let config = ServerConfig::http(
         "gw",
-        format!("{}?api_key=${{NANOPI_TEST_H4_SURELY_UNSET_9f2c}}", fake.url()),
+        format!(
+            "{}?api_key=${{NANOPI_TEST_H4_SURELY_UNSET_9f2c}}",
+            fake.url()
+        ),
         BTreeMap::from([("Authorization".to_string(), format!("Bearer {SECRET}"))]),
     );
     let manager = McpManager::connect(vec![config], ManagerOptions::default()).await;
     let row = &manager.status()[0];
     assert!(!row.connected);
     let reason = row.reason.as_deref().unwrap();
-    assert!(reason.contains("NANOPI_TEST_H4_SURELY_UNSET_9f2c"), "{reason}");
+    assert!(
+        reason.contains("NANOPI_TEST_H4_SURELY_UNSET_9f2c"),
+        "{reason}"
+    );
     assert!(!reason.contains(SECRET), "{reason}");
     // The row shows the template's masked form: the variable's name is
     // inside the masked query, so not even that.
@@ -1399,8 +1660,14 @@ async fn events_survive_being_split_at_every_byte() {
     ]
     .concat();
     let mut reader = EventReader::new(chunks(wire.iter().map(|b| vec![*b]).collect()), MAX_EVENT);
-    assert!(matches!(reader.next().await, Ok(Some(Incoming::Notification(_)))));
-    assert!(matches!(reader.next().await, Ok(Some(Incoming::Response(_)))));
+    assert!(matches!(
+        reader.next().await,
+        Ok(Some(Incoming::Notification(_)))
+    ));
+    assert!(matches!(
+        reader.next().await,
+        Ok(Some(Incoming::Response(_)))
+    ));
     assert!(matches!(reader.next().await, Ok(None)));
 }
 
@@ -1418,7 +1685,10 @@ async fn a_line_that_never_ends_is_refused_after_the_cap() {
     let cap = 256 * 1024;
     let mut reader = EventReader::new(endless, cap);
     let e = reader.next().await.unwrap_err();
-    assert!(matches!(&e, TransportError::Protocol(m) if m.contains("refusing to buffer")), "{e:?}");
+    assert!(
+        matches!(&e, TransportError::Protocol(m) if m.contains("refusing to buffer")),
+        "{e:?}"
+    );
     // It stopped reading: the buffer never held more than the cap plus
     // the one chunk that tripped it.
     let pulled = pulled.load(Ordering::Relaxed);
@@ -1445,12 +1715,18 @@ async fn a_long_stream_of_small_events_is_not_a_big_event() {
 #[tokio::test]
 async fn the_real_cap_admits_a_multi_megabyte_event_and_stops_at_the_limit() {
     // A 3 MiB screenshot-sized event goes through.
-    let big = frame(&result_of(&json!(1), json!({"image": "A".repeat(3 * 1024 * 1024)})));
+    let big = frame(&result_of(
+        &json!(1),
+        json!({"image": "A".repeat(3 * 1024 * 1024)}),
+    ));
     let mut reader = EventReader::new(
         chunks(big.chunks(16 * 1024).map(<[u8]>::to_vec).collect()),
         MAX_EVENT,
     );
-    assert!(matches!(reader.next().await, Ok(Some(Incoming::Response(_)))));
+    assert!(matches!(
+        reader.next().await,
+        Ok(Some(Incoming::Response(_)))
+    ));
 
     // An endless line in 16 KiB chunks is refused at the real cap. This
     // is also the CPU worst case: before `SseStream` resumed its newline
@@ -1458,7 +1734,10 @@ async fn the_real_cap_admits_a_multi_megabyte_event_and_stops_at_the_limit() {
     // half a minute here.
     let over = futures_util::stream::repeat_with(|| Ok(Bytes::from(vec![b'a'; 16 * 1024])));
     let mut reader = EventReader::new(over, MAX_EVENT);
-    assert!(matches!(reader.next().await, Err(TransportError::Protocol(_))));
+    assert!(matches!(
+        reader.next().await,
+        Err(TransportError::Protocol(_))
+    ));
 }
 
 #[tokio::test]

@@ -34,7 +34,10 @@ pub(super) fn effort_label(level: Option<crate::agent::thinking::ThinkingLevel>)
 
 /// Give a fresh TUI session its configured default, and record it so a
 /// later resume is independent of changes to the global setting.
-pub(super) fn seed_default_effort(agent: &mut Agent, default: Option<crate::agent::thinking::ThinkingLevel>) {
+pub(super) fn seed_default_effort(
+    agent: &mut Agent,
+    default: Option<crate::agent::thinking::ThinkingLevel>,
+) {
     if let Some(level) = default {
         let _ = crate::session::append_entry(
             &agent.session_path,
@@ -60,7 +63,11 @@ pub(super) async fn apply_effort(
     let model = {
         let mut g = agent_slot.lock().await;
         let Some(a) = g.as_mut() else {
-            return goal_line(term, "the agent is busy; try again when the turn ends", Color::Yellow);
+            return goal_line(
+                term,
+                "the agent is busy; try again when the turn ends",
+                Color::Yellow,
+            );
         };
         let current = a.context.thinking;
         // Persisted: how hard the model was allowed to think is part of
@@ -87,7 +94,9 @@ pub(super) async fn apply_effort(
                 effort_label(next),
                 crate::agent::thinking::describe(&model, next)
             ),
-            Style::default().fg(Color::Indexed(108)).add_modifier(Modifier::ITALIC),
+            Style::default()
+                .fg(Color::Indexed(108))
+                .add_modifier(Modifier::ITALIC),
         )]),
     )
 }
@@ -108,7 +117,11 @@ pub(super) const BACKGROUND_USAGE: &str = "usage: /background (hand the goal / l
 /// `/background now`: stop this run's live agents and describe them for
 /// the worker — id and the brief that holds the task.
 pub(super) fn stop_agents_for_handoff(reg: &crate::agent_registry::AgentRegistry) -> String {
-    let live: Vec<_> = reg.snapshot().into_iter().filter(|e| !e.state.is_terminal()).collect();
+    let live: Vec<_> = reg
+        .snapshot()
+        .into_iter()
+        .filter(|e| !e.state.is_terminal())
+        .collect();
     reg.stop_all();
     let list = live
         .iter()
@@ -153,20 +166,35 @@ pub(super) async fn hand_off_to_background(
 ) -> Result<()> {
     app.background_pending = false;
     let Some(home) = crate::paths::nanopi_home() else {
-        return goal_line(term, "◐ cannot locate the nanopi home directory", Color::Red);
+        return goal_line(
+            term,
+            "◐ cannot locate the nanopi home directory",
+            Color::Red,
+        );
     };
     let (session_id, session_path, cwd, tokens) = {
         let g = agent_slot.lock().await;
         let Some(a) = g.as_ref() else {
-            return goal_line(term, "◐ the session is busy; try /background again", Color::Red);
+            return goal_line(
+                term,
+                "◐ the session is busy; try /background again",
+                Color::Red,
+            );
         };
-        (a.session_id.clone(), a.session_path.clone(), a.cwd.clone(), usage_tokens(&a.usage_total))
+        (
+            a.session_id.clone(),
+            a.session_path.clone(),
+            a.cwd.clone(),
+            usage_tokens(&a.usage_total),
+        )
     };
     let now = std::time::Instant::now();
     let goal_live = app.goal.as_ref().is_some_and(|g| g.paused.is_none());
     let mut next_goal_prompt = next_goal_prompt.or_else(|| {
         let g = app.goal.as_ref().filter(|_| goal_live && !needs_eval)?;
-        g.retry_at.map(|_| crate::goal::retry_prompt(&g.condition, g.last_reason.as_deref().unwrap_or("")))
+        g.retry_at.map(|_| {
+            crate::goal::retry_prompt(&g.condition, g.last_reason.as_deref().unwrap_or(""))
+        })
     });
     // `/background now` stopped agents: the next goal turn hears which,
     // so their work is not silently lost. Without a goal there is no
@@ -189,9 +217,18 @@ pub(super) async fn hand_off_to_background(
         updated_unix: crate::background::unix_now(),
         status: crate::background::Status::Starting,
         note: stopped_note.clone(),
-        goal: app.goal.as_ref().map(|g| crate::background::GoalSnap::of(g, now, tokens)),
-        goal_done: app.goal_done.as_ref().map(crate::background::FinishedSnap::of),
-        loop_: app.loop_state.as_ref().map(|l| crate::background::LoopSnap::of(l, now)),
+        goal: app
+            .goal
+            .as_ref()
+            .map(|g| crate::background::GoalSnap::of(g, now, tokens)),
+        goal_done: app
+            .goal_done
+            .as_ref()
+            .map(crate::background::FinishedSnap::of),
+        loop_: app
+            .loop_state
+            .as_ref()
+            .map(|l| crate::background::LoopSnap::of(l, now)),
         needs_eval: needs_eval && goal_live,
         last_tool_calls: app.turn_tool_calls,
         next_goal_prompt,
@@ -199,13 +236,22 @@ pub(super) async fn hand_off_to_background(
         log_path: crate::background::log_path_in(&home, &session_id),
     };
     if !st.has_work() {
-        return goal_line(term, "◐ nothing left to run in the background", Color::Yellow);
+        return goal_line(
+            term,
+            "◐ nothing left to run in the background",
+            Color::Yellow,
+        );
     }
-    let started = crate::background::write_in(&home, &st).and_then(|()| crate::background::spawn_worker(&st));
+    let started =
+        crate::background::write_in(&home, &st).and_then(|()| crate::background::spawn_worker(&st));
     match started {
         Err(e) => {
             crate::background::remove_in(&home, &st.session_id);
-            goal_line(term, &format!("◐ could not start the background worker: {e}"), Color::Red)
+            goal_line(
+                term,
+                &format!("◐ could not start the background worker: {e}"),
+                Color::Red,
+            )
         }
         Ok(pid) => {
             // The worker may already have written its own state; only
@@ -223,7 +269,10 @@ pub(super) async fn hand_off_to_background(
             app.loop_turn = false;
             goal_line(
                 term,
-                &format!("◐ working in the background — session {} · worker pid {pid}", st.short_id()),
+                &format!(
+                    "◐ working in the background — session {} · worker pid {pid}",
+                    st.short_id()
+                ),
                 Color::Magenta,
             )?;
             dim_line(term, "  nanopi --foreground brings it back · nanopi --background lists background sessions")?;
@@ -235,7 +284,11 @@ pub(super) async fn hand_off_to_background(
 }
 
 /// Put a background worker's goal and loop back on the TUI.
-pub(super) fn restore_from_background(term: &mut Term, app: &mut App, st: crate::background::BgState) -> Result<()> {
+pub(super) fn restore_from_background(
+    term: &mut Term,
+    app: &mut App,
+    st: crate::background::BgState,
+) -> Result<()> {
     let now = std::time::Instant::now();
     let since = st.since_write();
     app.goal_gen += 1;
@@ -253,9 +306,15 @@ pub(super) fn restore_from_background(term: &mut Term, app: &mut App, st: crate:
     } else if st.needs_eval {
         Some(GoalRestore::Triage(st.last_tool_calls))
     } else {
-        st.next_goal_prompt.clone().map(GoalRestore::Prompt).or_else(|| {
-            app.goal.as_ref().filter(|g| g.retry_at.is_none()).map(|g| GoalRestore::Prompt(g.turn_prompt()))
-        })
+        st.next_goal_prompt
+            .clone()
+            .map(GoalRestore::Prompt)
+            .or_else(|| {
+                app.goal
+                    .as_ref()
+                    .filter(|g| g.retry_at.is_none())
+                    .map(|g| GoalRestore::Prompt(g.turn_prompt()))
+            })
     };
     goal_line(
         term,
@@ -263,11 +322,17 @@ pub(super) fn restore_from_background(term: &mut Term, app: &mut App, st: crate:
             "◐ back from the background: {} after {} turn(s){}",
             st.status.as_str(),
             st.worker_turns,
-            st.note.as_deref().map(|n| format!(" — {n}")).unwrap_or_default()
+            st.note
+                .as_deref()
+                .map(|n| format!(" — {n}"))
+                .unwrap_or_default()
         ),
         Color::Magenta,
     )?;
-    for l in goal_status_lines(app, now).into_iter().filter(|_| app.goal.is_some()) {
+    for l in goal_status_lines(app, now)
+        .into_iter()
+        .filter(|_| app.goal.is_some())
+    {
         dim_line(term, &format!("  {l}"))?;
     }
     if app.loop_state.is_some() {
@@ -275,5 +340,8 @@ pub(super) fn restore_from_background(term: &mut Term, app: &mut App, st: crate:
             dim_line(term, &format!("  {l}"))?;
         }
     }
-    dim_line(term, &format!("  background log: {}", st.log_path.display()))
+    dim_line(
+        term,
+        &format!("  background log: {}", st.log_path.display()),
+    )
 }

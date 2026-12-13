@@ -51,7 +51,13 @@ pub(super) fn pick_follow_up(
     agent_reports: &mut std::collections::VecDeque<String>,
     ledger: &crate::steer_ledger::SteerLedger,
 ) -> Option<QueuedTurn> {
-    pick_follow_up_with_registry(from_agent, slot, agent_reports, crate::agent_registry::global().as_deref(), ledger)
+    pick_follow_up_with_registry(
+        from_agent,
+        slot,
+        agent_reports,
+        crate::agent_registry::global().as_deref(),
+        ledger,
+    )
 }
 
 /// How long after the last editor key the user still counts as typing.
@@ -63,7 +69,9 @@ impl App {
     /// (chips included) or a key reached it within [`TYPING_QUIET`].
     pub(super) fn hold_unsolicited(&self, now: std::time::Instant) -> bool {
         !self.input.is_empty()
-            || self.last_edit_key_at.is_some_and(|t| now.saturating_duration_since(t) < TYPING_QUIET)
+            || self
+                .last_edit_key_at
+                .is_some_and(|t| now.saturating_duration_since(t) < TYPING_QUIET)
     }
 }
 
@@ -89,7 +97,14 @@ pub(super) fn pick_follow_up_held(
     ledger: &crate::steer_ledger::SteerLedger,
     hold: bool,
 ) -> Option<QueuedTurn> {
-    pick_follow_up_with_registry_held(from_agent, slot, agent_reports, crate::agent_registry::global().as_deref(), ledger, hold)
+    pick_follow_up_with_registry_held(
+        from_agent,
+        slot,
+        agent_reports,
+        crate::agent_registry::global().as_deref(),
+        ledger,
+        hold,
+    )
 }
 
 /// Same as [`pick_follow_up`], but takes the registry explicitly so
@@ -117,23 +132,44 @@ pub(super) fn pick_follow_up_with_registry_held(
     ledger: &crate::steer_ledger::SteerLedger,
     hold: bool,
 ) -> Option<QueuedTurn> {
-    from_agent.map(QueuedTurn::Other)
+    from_agent
+        .map(QueuedTurn::Other)
         .or_else(|| slot.pop_front())
         // The oldest waiting manual steer, as a Chat turn: the text is
         // both the prompt and the draft, so Esc before the first reply
         // hands back exactly what was typed (the delayed-echo
         // convention), and the reply commits it once.
-        .or_else(|| ledger.take_next().map(|text| QueuedTurn::Chat {
-            draft: text.clone(),
-            text,
-        }))
-        .or_else(|| if hold { None } else { agent_reports.pop_front().map(QueuedTurn::Other) })
-        .or_else(|| if hold { None } else { reg.and_then(|r| r.take_reports()).map(QueuedTurn::Other) })
+        .or_else(|| {
+            ledger.take_next().map(|text| QueuedTurn::Chat {
+                draft: text.clone(),
+                text,
+            })
+        })
+        .or_else(|| {
+            if hold {
+                None
+            } else {
+                agent_reports.pop_front().map(QueuedTurn::Other)
+            }
+        })
+        .or_else(|| {
+            if hold {
+                None
+            } else {
+                reg.and_then(|r| r.take_reports()).map(QueuedTurn::Other)
+            }
+        })
         // `take_pending` also stages the turn origin, which is what
         // makes §2.4's rule 2 true for a turn a plugin STARTED (as
         // opposed to one it steered). `KeyAction::StartTurn`'s
         // `plugin_send::reset_turn()` promotes it a moment later.
-        .or_else(|| if hold { None } else { crate::plugin_send::take_pending().map(|p| QueuedTurn::Other(p.text)) })
+        .or_else(|| {
+            if hold {
+                None
+            } else {
+                crate::plugin_send::take_pending().map(|p| QueuedTurn::Other(p.text))
+            }
+        })
 }
 
 /// D-06's streaming half: hand a finished background agent's batched
@@ -165,7 +201,10 @@ pub(super) fn send_agent_reports_to_turn_with_registry(
         return;
     };
     let sent = steer_tx
-        .map(|tx| tx.try_send(SteerMessage::FollowUp { text: text.clone() }).is_ok())
+        .map(|tx| {
+            tx.try_send(SteerMessage::FollowUp { text: text.clone() })
+                .is_ok()
+        })
         .unwrap_or(false);
     if !sent {
         agent_report_slot.push_front(text);
@@ -189,17 +228,15 @@ pub(super) fn send_agent_reports_to_turn_with_registry(
 /// one of them wins. A marker that does not reach a live channel (the
 /// turn ended, the channel is full) costs nothing: the entry is
 /// already waiting, and the next idle pick starts it as a turn.
-pub(super) fn steer_manual(
-    app: &App,
-    steer_tx: Option<&mpsc::Sender<SteerMessage>>,
-    msg: String,
-) {
+pub(super) fn steer_manual(app: &App, steer_tx: Option<&mpsc::Sender<SteerMessage>>, msg: String) {
     let id = app.steer_ledger.enqueue(msg);
-    let delivered = steer_tx
-        .is_some_and(|tx| tx.try_send(SteerMessage::ManualSteer {
+    let delivered = steer_tx.is_some_and(|tx| {
+        tx.try_send(SteerMessage::ManualSteer {
             id,
             ledger: app.steer_ledger.clone(),
-        }).is_ok());
+        })
+        .is_ok()
+    });
     if !delivered {
         crate::diagnostics::emit(
             crate::diagnostics::Metric::SteerQueued,
@@ -267,7 +304,9 @@ pub(super) async fn steer_or_queue(
     Ok(())
 }
 
-pub(super) async fn recv_optional(rx: &mut Option<mpsc::Receiver<AgentEvent>>) -> Option<AgentEvent> {
+pub(super) async fn recv_optional(
+    rx: &mut Option<mpsc::Receiver<AgentEvent>>,
+) -> Option<AgentEvent> {
     match rx.as_mut() {
         Some(r) => r.recv().await,
         None => std::future::pending().await,

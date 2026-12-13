@@ -8,7 +8,10 @@ use super::*;
 pub(super) enum KeyAction {
     Nothing,
     StartTurn(String),
-    ChatTurn { text: String, draft: String },
+    ChatTurn {
+        text: String,
+        draft: String,
+    },
     /// v0.11.0: user typed + hit Enter WHILE the agent was streaming.
     /// The text is routed into the running turn's steer channel as a
     /// `SteerMessage::Steering` instead of starting a new turn.
@@ -99,7 +102,10 @@ pub(super) enum KeyAction {
     /// Bare `/agents` — open the picker over every agent of this run.
     OpenAgentsPicker,
     /// `/agents continue <agent> [message]`.
-    ContinueAgent { query: String, message: Option<String> },
+    ContinueAgent {
+        query: String,
+        message: Option<String>,
+    },
     /// `/agents merge <agent>` / `/agents resolve <agent>` (M5).
     MergeAgent(String),
     ResolveAgent(String),
@@ -165,7 +171,10 @@ pub(super) enum KeyAction {
     CompactFinished(CompactOutcome),
     /// A `/goal` line inside a longer message: set the goal; the text
     /// before it goes with the first goal turn.
-    GoalInline { preamble: String, condition: String },
+    GoalInline {
+        preamble: String,
+        condition: String,
+    },
     /// `/copy`: copy the last assistant message via OSC 52.
     CopyLastReply,
     /// `/export [path]` — write the current session to a file.
@@ -230,7 +239,10 @@ pub(super) fn interpret_key(app: &mut App, k: KeyEvent) -> KeyAction {
         return match confirm.menu.handle_key(k) {
             MenuAction::Chosen(ProfileDeleteChoice::Delete) => {
                 let name = app.profile_delete.take().unwrap().name;
-                KeyAction::Profile(ProfileCmd::Delete { name, confirmed: true })
+                KeyAction::Profile(ProfileCmd::Delete {
+                    name,
+                    confirmed: true,
+                })
             }
             MenuAction::Chosen(ProfileDeleteChoice::Cancel) | MenuAction::Cancel => {
                 app.profile_delete = None;
@@ -267,34 +279,67 @@ pub(super) fn interpret_key(app: &mut App, k: KeyEvent) -> KeyAction {
             if matches!(k.code, KeyCode::Char('y') | KeyCode::Char('Y')) {
                 return KeyAction::ProfileWizardInput("y".into());
             }
-            if matches!(k.code, KeyCode::Char('n') | KeyCode::Char('N')) { form.confirm = false; }
+            if matches!(k.code, KeyCode::Char('n') | KeyCode::Char('N')) {
+                form.confirm = false;
+            }
             return KeyAction::Nothing;
         }
         if ctrl && k.code == KeyCode::Char('s') && !form.editing {
-            match form.editor.form_confirm() { Ok(()) => { form.confirm = true; form.error = None; }, Err(e) => form.error = Some(e) }
+            match form.editor.form_confirm() {
+                Ok(()) => {
+                    form.confirm = true;
+                    form.error = None;
+                }
+                Err(e) => form.error = Some(e),
+            }
             return KeyAction::Nothing;
         }
         if form.editing {
             if k.code == KeyCode::Enter && k.modifiers.is_empty() {
-                let text = app.input.as_string(); app.input.clear();
+                let text = app.input.as_string();
+                app.input.clear();
                 return KeyAction::ProfileWizardInput(text);
             }
             match k.code {
-                KeyCode::Char(_) if !k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => { app.input.handle_key(k); }
-                KeyCode::Backspace | KeyCode::Delete | KeyCode::Left | KeyCode::Right | KeyCode::Home | KeyCode::End if k.modifiers.is_empty() => { app.input.handle_key(k); }
+                KeyCode::Char(_)
+                    if !k
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                {
+                    app.input.handle_key(k);
+                }
+                KeyCode::Backspace
+                | KeyCode::Delete
+                | KeyCode::Left
+                | KeyCode::Right
+                | KeyCode::Home
+                | KeyCode::End
+                    if k.modifiers.is_empty() =>
+                {
+                    app.input.handle_key(k);
+                }
                 _ => {}
             }
         } else {
             match k.code {
                 KeyCode::Up | KeyCode::BackTab => form.focus = (form.focus + 3) % 4,
                 KeyCode::Down | KeyCode::Tab => form.focus = (form.focus + 1) % 4,
-                KeyCode::Enter => { form.editor.form_select(form.focus); form.editing = true; form.error = None; }
+                KeyCode::Enter => {
+                    form.editor.form_select(form.focus);
+                    form.editing = true;
+                    form.error = None;
+                }
                 _ => {}
             }
         }
         return KeyAction::Nothing;
     }
-    if app.profile_wizard.is_some() || app.account_editor.is_some() || app.account_panel.is_some() || app.backup_prompt.is_some() || app.profile_picker.is_some() {
+    if app.profile_wizard.is_some()
+        || app.account_editor.is_some()
+        || app.account_panel.is_some()
+        || app.backup_prompt.is_some()
+        || app.profile_picker.is_some()
+    {
         let ctrl_c = k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL);
         if (k.code == KeyCode::Esc && k.modifiers.is_empty()) || ctrl_c {
             app.input.clear();
@@ -307,9 +352,23 @@ pub(super) fn interpret_key(app: &mut App, k: KeyEvent) -> KeyAction {
             return KeyAction::ProfileWizardInput(text);
         }
         match k.code {
-            KeyCode::Char(_) if !k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => { app.input.handle_key(k); }
-            KeyCode::Backspace | KeyCode::Delete | KeyCode::Left | KeyCode::Right | KeyCode::Home | KeyCode::End
-                if k.modifiers.is_empty() => { app.input.handle_key(k); }
+            KeyCode::Char(_)
+                if !k
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                app.input.handle_key(k);
+            }
+            KeyCode::Backspace
+            | KeyCode::Delete
+            | KeyCode::Left
+            | KeyCode::Right
+            | KeyCode::Home
+            | KeyCode::End
+                if k.modifiers.is_empty() =>
+            {
+                app.input.handle_key(k);
+            }
             _ => {}
         }
         return KeyAction::Nothing;
@@ -320,7 +379,10 @@ pub(super) fn interpret_key(app: &mut App, k: KeyEvent) -> KeyAction {
             app.keybindings_menu = Some(build_keybindings_menu(&app.bindings));
             return KeyAction::Nothing;
         }
-        let spec = crate::keys::KeySpec { code: k.code, mods: k.modifiers };
+        let spec = crate::keys::KeySpec {
+            code: k.code,
+            mods: k.modifiers,
+        };
         app.bindings.set(action, spec);
         app.settings_file.keybindings = app.bindings.overrides();
         let _ = crate::settings_toml::save(&app.settings_file);
@@ -331,8 +393,16 @@ pub(super) fn interpret_key(app: &mut App, k: KeyEvent) -> KeyAction {
     if app.keybindings_menu.is_some() {
         let m = app.keybindings_menu.as_mut().unwrap();
         match m.handle_key(k) {
-            MenuAction::Chosen(action) => { app.keybindings_menu = None; app.capture_key_for = Some(action); return KeyAction::Nothing; }
-            MenuAction::Cancel => { app.keybindings_menu = None; app.settings_menu = Some(build_settings_menu(&app.settings_file)); return KeyAction::Nothing; }
+            MenuAction::Chosen(action) => {
+                app.keybindings_menu = None;
+                app.capture_key_for = Some(action);
+                return KeyAction::Nothing;
+            }
+            MenuAction::Cancel => {
+                app.keybindings_menu = None;
+                app.settings_menu = Some(build_settings_menu(&app.settings_file));
+                return KeyAction::Nothing;
+            }
             MenuAction::Nothing | MenuAction::Filled(_) | MenuAction::ChosenRaw(_) => {
                 return KeyAction::Nothing
             }
@@ -351,19 +421,28 @@ pub(super) fn interpret_key(app: &mut App, k: KeyEvent) -> KeyAction {
                 }
                 return KeyAction::Nothing;
             }
-            MenuAction::Cancel => { app.settings_menu = None; return KeyAction::Nothing; }
+            MenuAction::Cancel => {
+                app.settings_menu = None;
+                return KeyAction::Nothing;
+            }
             MenuAction::Nothing | MenuAction::Filled(_) | MenuAction::ChosenRaw(_) => {
                 return KeyAction::Nothing
             }
         }
     }
     // Ctrl+O — expand the last tool output (PI's `app.tools.expand`).
-    if app.bindings.matches(crate::keys::ActionId::ExpandLastTool, k) {
+    if app
+        .bindings
+        .matches(crate::keys::ActionId::ExpandLastTool, k)
+    {
         return KeyAction::ExpandLastTool;
     }
     // Ctrl+G — toggle the agents strip (UI-02, D-05: the ONLY strip key;
     // no key here ever stops/approves/messages an agent).
-    if app.bindings.matches(crate::keys::ActionId::ToggleAgentsStrip, k) {
+    if app
+        .bindings
+        .matches(crate::keys::ActionId::ToggleAgentsStrip, k)
+    {
         return KeyAction::ToggleAgentsStrip;
     }
 
@@ -466,10 +545,7 @@ pub(super) fn interpret_key(app: &mut App, k: KeyEvent) -> KeyAction {
             // Allowed while the orchestrator streams: switching a read-only
             // view cancels nothing (unlike Esc below, which stays the
             // streaming turn's interrupt).
-            KeyCode::Tab
-                if k.modifiers.is_empty()
-                    && app.input.is_empty() =>
-            {
+            KeyCode::Tab if k.modifiers.is_empty() && app.input.is_empty() => {
                 return KeyAction::SwitchAgentPanelTab
             }
             KeyCode::Esc
@@ -514,7 +590,9 @@ pub(super) fn interpret_key(app: &mut App, k: KeyEvent) -> KeyAction {
 
     // Esc interrupts a streaming turn, or withdraws a pending prompt.
     // During the pending window, let any editor overlay own Esc first.
-    if k.code == KeyCode::Esc && k.modifiers.is_empty() && app.status == Status::Streaming
+    if k.code == KeyCode::Esc
+        && k.modifiers.is_empty()
+        && app.status == Status::Streaming
         && !(app.pending_chat.is_some() && (app.model_picker.is_some() || app.palette.is_some()))
     {
         return KeyAction::CancelTurn;
@@ -588,7 +666,10 @@ pub(super) fn interpret_key(app: &mut App, k: KeyEvent) -> KeyAction {
     // ── Shift+Tab cycles thinking level (PI's app.thinking.cycle). ──
     // Fires regardless of streaming state — advancing the setting is
     // safe mid-turn (next turn picks it up), and PI allows the same.
-    if app.bindings.matches(crate::keys::ActionId::ThinkingCycle, k) {
+    if app
+        .bindings
+        .matches(crate::keys::ActionId::ThinkingCycle, k)
+    {
         return KeyAction::CycleThinking;
     }
     // ── Model picker (highest priority when open) ───────────────────
@@ -622,14 +703,13 @@ pub(super) fn interpret_key(app: &mut App, k: KeyEvent) -> KeyAction {
         // While a recalled history entry is shown, Up/Down keep walking
         // history. A recalled `/command` opens the palette, which used to
         // take Up/Down from then on, so history stopped at that entry.
-        let browsing_history = app.input.history_position().is_some()
-            && matches!(k.code, KeyCode::Up | KeyCode::Down);
+        let browsing_history =
+            app.input.history_position().is_some() && matches!(k.code, KeyCode::Up | KeyCode::Down);
         let claims_nav = !browsing_history
             && (matches!(
                 k.code,
                 KeyCode::Up | KeyCode::Down | KeyCode::Esc | KeyCode::Tab
-            ) || (k.code == KeyCode::Enter
-                && !k.modifiers.contains(KeyModifiers::SHIFT)));
+            ) || (k.code == KeyCode::Enter && !k.modifiers.contains(KeyModifiers::SHIFT)));
         if claims_nav {
             let m = app.palette.as_mut().unwrap();
             match m.handle_key(k) {
@@ -652,7 +732,9 @@ pub(super) fn interpret_key(app: &mut App, k: KeyEvent) -> KeyAction {
                     let arg = match (&cmd, full.trim_start().strip_prefix("/goal")) {
                         // Reject rather than silently truncating a pasted migration path.
                         (SlashCmd::Base, _) if full.trim().contains('\n') => "\n".into(),
-                        (SlashCmd::Goal, Some(rest)) if full.contains('\n') => rest.trim().to_string(),
+                        (SlashCmd::Goal, Some(rest)) if full.contains('\n') => {
+                            rest.trim().to_string()
+                        }
                         _ => arg,
                     };
                     app.palette = None;
@@ -700,7 +782,9 @@ pub(super) fn interpret_key(app: &mut App, k: KeyEvent) -> KeyAction {
                         && app.palette.as_ref().is_some_and(|m| m.is_empty())
                     {
                         let text = app.input.as_string();
-                        let account_args = app.palette_arg_prefix.take()
+                        let account_args = app
+                            .palette_arg_prefix
+                            .take()
                             .filter(|prefix| prefix.starts_with("/account "))
                             .and_then(|_| slash_line(&text).split_once(char::is_whitespace))
                             .map(|(_, rest)| rest.trim().to_owned());
@@ -723,8 +807,10 @@ pub(super) fn interpret_key(app: &mut App, k: KeyEvent) -> KeyAction {
     }
 
     // Recover an unsent prompt without replacing the current editor text.
-    if k.code == KeyCode::Char('r') && k.modifiers == KeyModifiers::ALT
-        && !app.recovered_chats.is_empty() && app.capture == CaptureMode::None
+    if k.code == KeyCode::Char('r')
+        && k.modifiers == KeyModifiers::ALT
+        && !app.recovered_chats.is_empty()
+        && app.capture == CaptureMode::None
     {
         if app.input.is_empty() {
             if let Some(draft) = app.recovered_chats.pop_back() {

@@ -28,7 +28,9 @@ pub(super) fn rollback(undo: Vec<Undo>) -> bool {
                     Ok(Kind::Missing) => Ok(()),
                     _ => std::fs::remove_file(&live),
                 };
-                removed.and_then(|_| std::fs::rename(&aside, &live)).map_err(|_| ())
+                removed
+                    .and_then(|_| std::fs::rename(&aside, &live))
+                    .map_err(|_| ())
             }
         };
         ok &= r.is_ok();
@@ -37,11 +39,18 @@ pub(super) fn rollback(undo: Vec<Undo>) -> bool {
 }
 
 pub(super) fn read_old(path: &Path, limit: usize) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
-    Ok(fsutil::read_regular(path, limit).map_err(|e| format!("cannot read {}: {e}", path.display()))?.map(Zeroizing::new))
+    Ok(fsutil::read_regular(path, limit)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?
+        .map(Zeroizing::new))
 }
 
 /// Replace `path` atomically, recording how to undo it.
-pub(super) fn put(path: &Path, data: &[u8], limit: usize, undo: &mut Vec<Undo>) -> Result<(), String> {
+pub(super) fn put(
+    path: &Path,
+    data: &[u8],
+    limit: usize,
+    undo: &mut Vec<Undo>,
+) -> Result<(), String> {
     match read_old(path, limit)? {
         Some(old) => {
             fsutil::replace_file(path, data)?;
@@ -57,12 +66,22 @@ pub(super) fn put(path: &Path, data: &[u8], limit: usize, undo: &mut Vec<Undo>) 
 
 /// Write everything in `plan`. Before replacing anything, saves a rollback
 /// snapshot (see [`SnapshotTo`]). On failure everything written is undone.
-pub fn apply_import(home: &Path, plan: ImportPlan, to: &SnapshotTo, progress: &mut dyn FnMut(Phase)) -> Result<Vec<String>, String> {
+pub fn apply_import(
+    home: &Path,
+    plan: ImportPlan,
+    to: &SnapshotTo,
+    progress: &mut dyn FnMut(Phase),
+) -> Result<Vec<String>, String> {
     apply_import_report(home, plan, to, progress).map(|r| r.lines)
 }
 
 /// [`apply_import`], also returning the rollback snapshot path.
-pub fn apply_import_report(home: &Path, plan: ImportPlan, to: &SnapshotTo, progress: &mut dyn FnMut(Phase)) -> Result<ImportReport, String> {
+pub fn apply_import_report(
+    home: &Path,
+    plan: ImportPlan,
+    to: &SnapshotTo,
+    progress: &mut dyn FnMut(Phase),
+) -> Result<ImportReport, String> {
     plan.check_references(home)?;
     let mut lines = Vec::new();
     let snapshot = if plan.replacements() > 0 {
@@ -83,7 +102,11 @@ pub fn apply_import_report(home: &Path, plan: ImportPlan, to: &SnapshotTo, progr
     match apply_inner(home, &plan, &mut undo, &mut asides) {
         Ok(done) => {
             for a in asides {
-                let _ = if a.is_dir() { std::fs::remove_dir_all(&a) } else { std::fs::remove_file(&a) };
+                let _ = if a.is_dir() {
+                    std::fs::remove_dir_all(&a)
+                } else {
+                    std::fs::remove_file(&a)
+                };
             }
             lines.extend(done);
             Ok(ImportReport { snapshot, lines })
@@ -95,14 +118,24 @@ pub fn apply_import_report(home: &Path, plan: ImportPlan, to: &SnapshotTo, progr
                 }
                 Err(format!("{e} (import rolled back; nothing was changed)"))
             } else {
-                let keep = snapshot.map_or(String::new(), |p| format!("; the rollback snapshot {} holds the replaced items", p.display()));
+                let keep = snapshot.map_or(String::new(), |p| {
+                    format!(
+                        "; the rollback snapshot {} holds the replaced items",
+                        p.display()
+                    )
+                });
                 Err(format!("{e} (rollback was incomplete{keep})"))
             }
         }
     }
 }
 
-pub(super) fn apply_inner(home: &Path, plan: &ImportPlan, undo: &mut Vec<Undo>, asides: &mut Vec<PathBuf>) -> Result<Vec<String>, String> {
+pub(super) fn apply_inner(
+    home: &Path,
+    plan: &ImportPlan,
+    undo: &mut Vec<Undo>,
+    asides: &mut Vec<PathBuf>,
+) -> Result<Vec<String>, String> {
     let b = &plan.bundle;
     let mut lines = Vec::new();
     fsutil::ensure_dir(home)?;
@@ -114,10 +147,21 @@ pub(super) fn apply_inner(home: &Path, plan: &ImportPlan, undo: &mut Vec<Undo>, 
     let mut replace = BTreeSet::new();
     for a in &plan.accounts {
         match act(&a.local, c) {
-            Some(Act::Add) => entries.push((a.id.clone(), a.account.clone(), a.key.as_ref().map(|k| k.to_string()))),
+            Some(Act::Add) => entries.push((
+                a.id.clone(),
+                a.account.clone(),
+                a.key.as_ref().map(|k| k.to_string()),
+            )),
             Some(Act::Replace) => {
-                let (def, key, _) = a.replace.as_ref().ok_or("internal: missing replacement account")?;
-                entries.push((a.id.clone(), def.clone(), key.as_ref().map(|k| k.to_string())));
+                let (def, key, _) = a
+                    .replace
+                    .as_ref()
+                    .ok_or("internal: missing replacement account")?;
+                entries.push((
+                    a.id.clone(),
+                    def.clone(),
+                    key.as_ref().map(|k| k.to_string()),
+                ));
                 replace.insert(a.id.clone());
             }
             _ => {}
@@ -134,8 +178,12 @@ pub(super) fn apply_inner(home: &Path, plan: &ImportPlan, undo: &mut Vec<Undo>, 
         });
         undo.extend(keys.into_iter().map(Undo::File));
         let added: Vec<&String> = ids.iter().filter(|i| !replace.contains(*i)).collect();
-        if !added.is_empty() { lines.push(format!("Imported accounts: {}", list(added))); }
-        if !replace.is_empty() { lines.push(format!("Replaced accounts: {}", list(&replace))); }
+        if !added.is_empty() {
+            lines.push(format!("Imported accounts: {}", list(added)));
+        }
+        if !replace.is_empty() {
+            lines.push(format!("Replaced accounts: {}", list(&replace)));
+        }
     }
 
     for p in &plan.profiles {
@@ -154,28 +202,59 @@ pub(super) fn apply_inner(home: &Path, plan: &ImportPlan, undo: &mut Vec<Undo>, 
         if let Some(key) = &p.key {
             put(&dir.join("api_key"), key.as_bytes(), MAX_KEY_BYTES, undo)?;
         }
-        let config = if a == Some(Act::Replace) { p.replace_config.as_deref().ok_or("internal: missing replacement config")? } else { &p.config };
-        put(&dir.join("config.toml"), config.as_bytes(), MAX_CONFIG_BYTES, undo)?;
-        let verb = if a == Some(Act::Replace) { "Replaced" } else { "Imported" };
+        let config = if a == Some(Act::Replace) {
+            p.replace_config
+                .as_deref()
+                .ok_or("internal: missing replacement config")?
+        } else {
+            &p.config
+        };
+        put(
+            &dir.join("config.toml"),
+            config.as_bytes(),
+            MAX_CONFIG_BYTES,
+            undo,
+        )?;
+        let verb = if a == Some(Act::Replace) {
+            "Replaced"
+        } else {
+            "Imported"
+        };
         lines.push(format!("{verb} profile `{}` (not activated).", p.target));
     }
 
     // Memory, under its lock, then the index.
     let c = choice(Group::Memory);
-    let todo: Vec<(&Indexed, Act)> = plan.memory.iter().filter_map(|m| act(&m.local, c).filter(|a| matches!(a, Act::Add | Act::Replace)).map(|a| (m, a))).collect();
+    let todo: Vec<(&Indexed, Act)> = plan
+        .memory
+        .iter()
+        .filter_map(|m| {
+            act(&m.local, c)
+                .filter(|a| matches!(a, Act::Add | Act::Replace))
+                .map(|a| (m, a))
+        })
+        .collect();
     if !todo.is_empty() {
         let store = crate::memory::Store::at(home);
-        let _lock = store.lock(".lock").map_err(|e| format!("cannot lock memory: {e}"))?;
+        let _lock = store
+            .lock(".lock")
+            .map_err(|e| format!("cannot lock memory: {e}"))?;
         let (mut added, mut replaced) = (0, 0);
         for (m, a) in todo {
             let e = &b.memory[m.index];
-            let path = store.root.join("library").join(&e.kind).join(format!("{}.md", e.id));
+            let path = store
+                .root
+                .join("library")
+                .join(&e.kind)
+                .join(format!("{}.md", e.id));
             match (a, &m.existing) {
                 (Act::Replace, Some(old)) if *old != path => {
                     fsutil::write_new(&path, e.text.as_bytes(), false)?;
                     undo.push(Undo::File(path));
-                    let body = read_old(old, MAX_MEMORY_ENTRY_BYTES)?.ok_or("memory entry vanished during import")?;
-                    std::fs::remove_file(old).map_err(|_| format!("cannot replace memory entry `{}`", e.id))?;
+                    let body = read_old(old, MAX_MEMORY_ENTRY_BYTES)?
+                        .ok_or("memory entry vanished during import")?;
+                    std::fs::remove_file(old)
+                        .map_err(|_| format!("cannot replace memory entry `{}`", e.id))?;
                     undo.push(Undo::Restore(old.clone(), body));
                     replaced += 1;
                 }
@@ -195,14 +274,26 @@ pub(super) fn apply_inner(home: &Path, plan: &ImportPlan, undo: &mut Vec<Undo>, 
             Some(old) => undo.push(Undo::Restore(index, old)),
             None => undo.push(Undo::File(index)),
         }
-        store.write_index_with(&store.state(), &crate::memory::Policy::default()).map_err(|e| format!("cannot update memory index: {e}"))?;
-        lines.push(format!("Memory: {added} entries added, {replaced} replaced; index rebuilt."));
+        store
+            .write_index_with(&store.state(), &crate::memory::Policy::default())
+            .map_err(|e| format!("cannot update memory index: {e}"))?;
+        lines.push(format!(
+            "Memory: {added} entries added, {replaced} replaced; index rebuilt."
+        ));
     }
 
     // Skills: new ones are written in place; replaced ones are staged
     // complete, then swapped in with two renames.
     let c = choice(Group::Skills);
-    let skill_todo: Vec<(&SkillEntry, Act)> = plan.skills.iter().filter_map(|s| act(&s.local, c).filter(|a| matches!(a, Act::Add | Act::Replace)).map(|a| (&b.skills[s.index], a))).collect();
+    let skill_todo: Vec<(&SkillEntry, Act)> = plan
+        .skills
+        .iter()
+        .filter_map(|s| {
+            act(&s.local, c)
+                .filter(|a| matches!(a, Act::Add | Act::Replace))
+                .map(|a| (&b.skills[s.index], a))
+        })
+        .collect();
     if !skill_todo.is_empty() {
         let root = home.join("skills");
         fsutil::ensure_dir(&root)?;
@@ -229,12 +320,25 @@ pub(super) fn apply_inner(home: &Path, plan: &ImportPlan, undo: &mut Vec<Undo>, 
             });
             let _ = std::fs::remove_dir_all(&stage);
             swapped.map_err(|e| format!("cannot replace skill `{}`: {e}", shown(&s.name)))?;
-            undo.push(Undo::Swap { live, aside: aside.clone() });
+            undo.push(Undo::Swap {
+                live,
+                aside: aside.clone(),
+            });
             asides.push(aside);
             replaced.push(s.name.clone());
         }
-        if !added.is_empty() { lines.push(format!("Installed skills: {} (available after the next reload/restart)", list(&added))); }
-        if !replaced.is_empty() { lines.push(format!("Replaced skills: {} (available after the next reload/restart)", list(&replaced))); }
+        if !added.is_empty() {
+            lines.push(format!(
+                "Installed skills: {} (available after the next reload/restart)",
+                list(&added)
+            ));
+        }
+        if !replaced.is_empty() {
+            lines.push(format!(
+                "Replaced skills: {} (available after the next reload/restart)",
+                list(&replaced)
+            ));
+        }
     }
 
     let servers: Vec<(&McpEntry, bool)> = plan
@@ -248,14 +352,38 @@ pub(super) fn apply_inner(home: &Path, plan: &ImportPlan, undo: &mut Vec<Undo>, 
         .collect();
     if !servers.is_empty() {
         install_mcp(home, &servers, undo)?;
-        let names = |r: bool| servers.iter().filter(|(_, x)| *x == r).map(|(m, _)| m.name.clone()).collect::<Vec<_>>();
-        if !names(false).is_empty() { lines.push(format!("Added MCP servers to mcp.json: {} (connect after the next reload/restart)", list(names(false)))); }
-        if !names(true).is_empty() { lines.push(format!("Replaced MCP servers in mcp.json: {} (connect after the next reload/restart)", list(names(true)))); }
+        let names = |r: bool| {
+            servers
+                .iter()
+                .filter(|(_, x)| *x == r)
+                .map(|(m, _)| m.name.clone())
+                .collect::<Vec<_>>()
+        };
+        if !names(false).is_empty() {
+            lines.push(format!(
+                "Added MCP servers to mcp.json: {} (connect after the next reload/restart)",
+                list(names(false))
+            ));
+        }
+        if !names(true).is_empty() {
+            lines.push(format!(
+                "Replaced MCP servers in mcp.json: {} (connect after the next reload/restart)",
+                list(names(true))
+            ));
+        }
     }
 
     // Sessions.
     let c = choice(Group::Sessions);
-    let todo: Vec<(&SessionFile, Act)> = plan.sessions.iter().filter_map(|s| act(&s.local, c).filter(|a| matches!(a, Act::Add | Act::Replace)).map(|a| (&b.sessions[s.index], a))).collect();
+    let todo: Vec<(&SessionFile, Act)> = plan
+        .sessions
+        .iter()
+        .filter_map(|s| {
+            act(&s.local, c)
+                .filter(|a| matches!(a, Act::Add | Act::Replace))
+                .map(|a| (&b.sessions[s.index], a))
+        })
+        .collect();
     if !todo.is_empty() {
         let root = home.join("sessions");
         fsutil::ensure_dir(&root)?;
@@ -266,7 +394,10 @@ pub(super) fn apply_inner(home: &Path, plan: &ImportPlan, undo: &mut Vec<Undo>, 
             let path = root.join(format!("{}.jsonl", f.id));
             if a == Act::Replace {
                 if active.contains(&f.id) {
-                    return Err(format!("session `{}` became active during the import; it is never replaced", f.id));
+                    return Err(format!(
+                        "session `{}` became active during the import; it is never replaced",
+                        f.id
+                    ));
                 }
                 put(&path, f.data.as_bytes(), MAX_SESSION_BYTES, undo)?;
                 replaced += 1;
@@ -293,7 +424,10 @@ pub(super) fn write_skill(root: &Path, s: &SkillEntry, undo: &mut Vec<Undo>) -> 
     }
     for f in &s.files {
         let parts = fsutil::safe_rel_path(&f.path)?;
-        let data = Zeroizing::new(B64.decode(f.data.as_bytes()).map_err(|_| format!("skill `{}` has corrupt data", shown(&s.name)))?);
+        let data = Zeroizing::new(
+            B64.decode(f.data.as_bytes())
+                .map_err(|_| format!("skill `{}` has corrupt data", shown(&s.name)))?,
+        );
         if data.len() > MAX_SKILL_FILE_BYTES {
             return Err(format!("skill `{}` has an oversized file", shown(&s.name)));
         }
@@ -308,27 +442,47 @@ pub(super) fn write_skill(root: &Path, s: &SkillEntry, undo: &mut Vec<Undo>) -> 
 
 /// Add (or, when flagged, replace) servers by name in `mcp.json`; every
 /// other entry and key is kept.
-pub(super) fn install_mcp(home: &Path, servers: &[(&McpEntry, bool)], undo: &mut Vec<Undo>) -> Result<(), String> {
+pub(super) fn install_mcp(
+    home: &Path,
+    servers: &[(&McpEntry, bool)],
+    undo: &mut Vec<Undo>,
+) -> Result<(), String> {
     let path = home.join("mcp.json");
     let original = read_old(&path, MAX_MCP_BYTES)?;
     let mut value: serde_json::Value = match &original {
-        Some(bytes) => serde_json::from_slice(bytes).map_err(|_| "the existing mcp.json is not valid JSON")?,
+        Some(bytes) => {
+            serde_json::from_slice(bytes).map_err(|_| "the existing mcp.json is not valid JSON")?
+        }
         None => serde_json::json!({}),
     };
-    let obj = value.as_object_mut().ok_or("the existing mcp.json is not a JSON object")?;
-    let list = obj.entry("mcpServers").or_insert_with(|| serde_json::json!({}));
-    let list = list.as_object_mut().ok_or("mcpServers in mcp.json is not an object")?;
+    let obj = value
+        .as_object_mut()
+        .ok_or("the existing mcp.json is not a JSON object")?;
+    let list = obj
+        .entry("mcpServers")
+        .or_insert_with(|| serde_json::json!({}));
+    let list = list
+        .as_object_mut()
+        .ok_or("mcpServers in mcp.json is not an object")?;
     for (m, replace) in servers {
         if list.contains_key(&m.name) && !replace {
-            return Err(format!("MCP server `{}` already exists in mcp.json", shown(&m.name)));
+            return Err(format!(
+                "MCP server `{}` already exists in mcp.json",
+                shown(&m.name)
+            ));
         }
-        list.insert(m.name.clone(), serde_json::to_value(&m.server).map_err(|_| "cannot encode an MCP server")?);
+        list.insert(
+            m.name.clone(),
+            serde_json::to_value(&m.server).map_err(|_| "cannot encode an MCP server")?,
+        );
     }
-    let text = Zeroizing::new(serde_json::to_string_pretty(&value).map_err(|_| "cannot encode mcp.json")?);
+    let text =
+        Zeroizing::new(serde_json::to_string_pretty(&value).map_err(|_| "cannot encode mcp.json")?);
     match original {
         Some(body) => {
             let old = std::str::from_utf8(&body).map_err(|_| "mcp.json is not UTF-8")?;
-            crate::migration::backup_preserving_existing(&path, old).map_err(|_| "cannot back up mcp.json")?;
+            crate::migration::backup_preserving_existing(&path, old)
+                .map_err(|_| "cannot back up mcp.json")?;
             fsutil::replace_file(&path, text.as_bytes())?;
             undo.push(Undo::Restore(path, body));
         }

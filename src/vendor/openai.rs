@@ -7,9 +7,15 @@ use crate::provider::ApiKind;
 pub struct OpenAiVendor;
 
 impl Vendor for OpenAiVendor {
-    fn id(&self) -> &'static str { "openai" }
-    fn transport(&self) -> ApiKind { ApiKind::Openai }
-    fn default_base_url(&self) -> Option<&'static str> { Some("https://api.openai.com/v1") }
+    fn id(&self) -> &'static str {
+        "openai"
+    }
+    fn transport(&self) -> ApiKind {
+        ApiKind::Openai
+    }
+    fn default_base_url(&self) -> Option<&'static str> {
+        Some("https://api.openai.com/v1")
+    }
     fn supports_thinking(&self, model: &str) -> bool {
         let m = model.to_ascii_lowercase();
         m.starts_with("o1") || m.starts_with("o3") || m.starts_with("gpt-5")

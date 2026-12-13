@@ -2,7 +2,10 @@ use super::*;
 
 /// Child argv (pure). No credentials; the transcript lives in the agent dir.
 pub fn build_child_args(
-    limits: &ChildLimits, dir: &Path, tools: &[String], endpoint: Option<&ResolvedEndpoint>,
+    limits: &ChildLimits,
+    dir: &Path,
+    tools: &[String],
+    endpoint: Option<&ResolvedEndpoint>,
 ) -> Vec<String> {
     // T-04-06: a control tool name can never reach a child, however it
     // got into `tools` (defense in depth on top of `validate_tools`,
@@ -28,10 +31,22 @@ pub fn build_child_args(
         a.extend(["--token-budget".into(), budget.to_string()]);
     }
     if let Some(ep) = endpoint {
-        let kind = match ep.effective_kind() { crate::provider::ApiKind::Openai => "openai", crate::provider::ApiKind::Anthropic => "anthropic" };
-        a.extend(["--model".into(), ep.model.clone(), "--base-url".into(), ep.base_url.clone(),
-            "--api-kind".into(), kind.into(), "--provider".into(), ep.vendor().id().into(),
-            "--account".into(), ep.account_id.clone()]);
+        let kind = match ep.effective_kind() {
+            crate::provider::ApiKind::Openai => "openai",
+            crate::provider::ApiKind::Anthropic => "anthropic",
+        };
+        a.extend([
+            "--model".into(),
+            ep.model.clone(),
+            "--base-url".into(),
+            ep.base_url.clone(),
+            "--api-kind".into(),
+            kind.into(),
+            "--provider".into(),
+            ep.vendor().id().into(),
+            "--account".into(),
+            ep.account_id.clone(),
+        ]);
     }
     if !tools.is_empty() {
         a.extend(["--tools".into(), tools.join(",")]);
@@ -44,7 +59,10 @@ pub fn build_child_args(
 }
 
 /// Child environment additions (pure).
-pub fn build_child_env(endpoint: Option<&ResolvedEndpoint>, agent_id: &str) -> Vec<(String, String)> {
+pub fn build_child_env(
+    endpoint: Option<&ResolvedEndpoint>,
+    agent_id: &str,
+) -> Vec<(String, String)> {
     let mut e = vec![
         ("NANOPI_AGENT_ID".to_string(), agent_id.to_string()),
         ("NANOPI_ROLE".into(), "worker".into()),
@@ -78,7 +96,14 @@ pub fn build_child_env(endpoint: Option<&ResolvedEndpoint>, agent_id: &str) -> V
 /// the model. Anything starting `NANOPI_` is kept too. Referencing one of
 /// these in `mcp.json` therefore does *not* hide it from children.
 pub(super) const CHILD_KEEPS: &[&str] = &[
-    "PATH", "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TMPDIR", "TMP", "TEMP",
+    "PATH",
+    "HOME",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "TMPDIR",
+    "TMP",
+    "TEMP",
     "OPENAI_API_KEY",
 ];
 
@@ -106,16 +131,26 @@ pub fn child_env_removals(referenced: &[String], sets: &[(String, String)]) -> V
 /// the names the loaded `mcp.json` references. Every child spawn goes
 /// through here (`prepare_run`, `prepare_continue`), so a new spawn site
 /// cannot forget one half.
-pub(crate) fn configure_child_env(command: &mut Command, spec: &ChildLaunchSpec, endpoint: Option<&ResolvedEndpoint>, id: &str) {
+pub(crate) fn configure_child_env(
+    command: &mut Command,
+    spec: &ChildLaunchSpec,
+    endpoint: Option<&ResolvedEndpoint>,
+    id: &str,
+) {
     let sets = build_child_env(endpoint, id);
     for name in child_env_removals(&crate::mcp::credentials::referenced_env_names(), &sets) {
         command.env_remove(name);
     }
     // Account credential names are removed even if they would be kept for
     // MCP (PATH, NANOPI_*, etc.). OPENAI_API_KEY is always cleared first.
-    for name in &spec.account_key_envs { command.env_remove(name); }
+    for name in &spec.account_key_envs {
+        command.env_remove(name);
+    }
     command.env_remove("OPENAI_API_KEY");
-    command.env(crate::profile::ENV, spec.profile.clone().unwrap_or_else(crate::profile::current));
+    command.env(
+        crate::profile::ENV,
+        spec.profile.clone().unwrap_or_else(crate::profile::current),
+    );
     command
         .envs(sets)
         // CTL-06 T-04-06-04: a child never joins its parent's run — if it
@@ -128,12 +163,30 @@ pub(crate) fn configure_child_env(command: &mut Command, spec: &ChildLaunchSpec,
 /// other's (or the user's) cargo build-directory lock. `None` when the
 /// user set `CARGO_TARGET_DIR` explicitly (`inherited`): theirs wins.
 /// The run is the agent directory's parent name (`agents/<run>/<id>`).
-pub(crate) fn worker_cargo_target_dir(inherited: Option<&std::ffi::OsStr>, dir: &Path, id: &str) -> Option<PathBuf> {
+pub(crate) fn worker_cargo_target_dir(
+    inherited: Option<&std::ffi::OsStr>,
+    dir: &Path,
+    id: &str,
+) -> Option<PathBuf> {
     if inherited.is_some_and(|v| !v.is_empty()) {
         return None;
     }
-    let clean = |s: &str| s.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect::<String>();
-    let run = dir.parent().and_then(Path::file_name).map(|s| clean(&s.to_string_lossy())).unwrap_or_else(|| "run".into());
+    let clean = |s: &str| {
+        s.chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect::<String>()
+    };
+    let run = dir
+        .parent()
+        .and_then(Path::file_name)
+        .map(|s| clean(&s.to_string_lossy()))
+        .unwrap_or_else(|| "run".into());
     Some(std::env::temp_dir().join(format!("{}{}", worker_target_dir_prefix(&run), clean(id))))
 }
 
@@ -147,7 +200,9 @@ pub(crate) fn worker_target_dir_prefix(run: &str) -> String {
 
 /// Set the worker's [`worker_cargo_target_dir`] unless the user set one.
 pub(super) fn set_worker_cargo_target_dir(command: &mut Command, dir: &Path, id: &str) {
-    if let Some(target) = worker_cargo_target_dir(std::env::var_os("CARGO_TARGET_DIR").as_deref(), dir, id) {
+    if let Some(target) =
+        worker_cargo_target_dir(std::env::var_os("CARGO_TARGET_DIR").as_deref(), dir, id)
+    {
         command.env("CARGO_TARGET_DIR", target);
     }
 }

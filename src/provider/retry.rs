@@ -114,7 +114,8 @@ impl RetryConfig {
         elapsed: Duration,
     ) -> Option<Duration> {
         let d = self.delay_for(attempt, transient, server_hint, rand01());
-        self.should_retry(attempt, transient, elapsed, d).then_some(d)
+        self.should_retry(attempt, transient, elapsed, d)
+            .then_some(d)
     }
 }
 
@@ -129,7 +130,12 @@ pub fn is_transient_status(status: u16) -> bool {
 /// transient.
 pub fn is_transient_message(msg: &str) -> bool {
     let m = msg.to_ascii_lowercase();
-    for bad in ["insufficient_quota", "out of budget", "quota exceeded", "billing"] {
+    for bad in [
+        "insufficient_quota",
+        "out of budget",
+        "quota exceeded",
+        "billing",
+    ] {
         if m.contains(bad) {
             return false;
         }
@@ -327,7 +333,6 @@ pub fn compute_delay(
     let jittered = Duration::from_secs_f64((raw.as_secs_f64() * factor).max(0.0));
     jittered.min(cfg.max_delay)
 }
-
 
 /// Fixed diagnostic category for an HTTP status. Never includes the body.
 pub(crate) fn status_category(status: u16) -> &'static str {

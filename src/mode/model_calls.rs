@@ -187,7 +187,9 @@ pub fn collect_with(lines: &[TimelineLine], worker_ended: bool) -> ModelCalls {
                     rec.bytes = l.bytes.or(rec.bytes);
                     if rec.start.is_none() {
                         rec.start = l.from_mono;
-                        rec.start_at = l.from_mono.map(|f| l.at.saturating_sub(l.mono.saturating_sub(f)));
+                        rec.start_at = l
+                            .from_mono
+                            .map(|f| l.at.saturating_sub(l.mono.saturating_sub(f)));
                     }
                 }
             }
@@ -202,16 +204,25 @@ pub fn collect_with(lines: &[TimelineLine], worker_ended: bool) -> ModelCalls {
         match rec.ph {
             Some(Phase::Request) => {
                 let Some(req) = rec.req else { continue };
-                let r = requests.entry((proc, req)).or_insert_with(|| empty_request(proc, req));
+                let r = requests
+                    .entry((proc, req))
+                    .or_insert_with(|| empty_request(proc, req));
                 r.start_at = rec.start_at;
                 r.start_mono = rec.start;
                 r.ms = rec.ms();
                 r.outcome = rec.outcome;
             }
             Some(ph @ (Phase::Headers | Phase::Body | Phase::RetryWait)) => {
-                let (Some(req), Some(try_)) = (rec.req, rec.try_) else { continue };
-                requests.entry((proc, req)).or_insert_with(|| empty_request(proc, req));
-                let t = tries.entry((proc, req, try_)).or_insert_with(|| Try { try_, ..Try::default() });
+                let (Some(req), Some(try_)) = (rec.req, rec.try_) else {
+                    continue;
+                };
+                requests
+                    .entry((proc, req))
+                    .or_insert_with(|| empty_request(proc, req));
+                let t = tries.entry((proc, req, try_)).or_insert_with(|| Try {
+                    try_,
+                    ..Try::default()
+                });
                 if rec.end.is_none() {
                     t.open = true;
                 }
@@ -240,7 +251,11 @@ pub fn collect_with(lines: &[TimelineLine], worker_ended: bool) -> ModelCalls {
         }
     }
 
-    let linkage = if tools.iter().any(|(_, t)| t.req.is_some()) { Linkage::Recorded } else { Linkage::Unavailable };
+    let linkage = if tools.iter().any(|(_, t)| t.req.is_some()) {
+        Linkage::Recorded
+    } else {
+        Linkage::Unavailable
+    };
     let mut proc_unlinked: BTreeMap<Id, bool> = BTreeMap::new();
     let mut unlinked_tools = 0;
     let mut orphan_tools = 0;
@@ -253,7 +268,12 @@ pub fn collect_with(lines: &[TimelineLine], worker_ended: bool) -> ModelCalls {
             continue;
         };
         match requests.get_mut(&(proc, req)) {
-            Some(r) => r.tools.push(LinkedTool { call: t.call, tool: t.tool, ms: t.ms(), outcome: t.outcome }),
+            Some(r) => r.tools.push(LinkedTool {
+                call: t.call,
+                tool: t.tool,
+                ms: t.ms(),
+                outcome: t.outcome,
+            }),
             None => orphan_tools += 1,
         }
     }
@@ -261,22 +281,53 @@ pub fn collect_with(lines: &[TimelineLine], worker_ended: bool) -> ModelCalls {
     // no request link, so this process's links are not all recorded.
     let proc_linkage = proc_unlinked
         .into_iter()
-        .map(|(proc, has_unlinked)| (proc, if has_unlinked { Linkage::Unavailable } else { Linkage::Recorded }))
+        .map(|(proc, has_unlinked)| {
+            (
+                proc,
+                if has_unlinked {
+                    Linkage::Unavailable
+                } else {
+                    Linkage::Recorded
+                },
+            )
+        })
         .collect();
     let mut requests: Vec<Request> = requests.into_values().collect();
     requests.sort_by_key(|r| (r.start_at.unwrap_or(u64::MAX), r.req));
-    ModelCalls { requests, linkage, proc_linkage, unlinked_tools, orphan_tools, ended, worker_ended, capped }
+    ModelCalls {
+        requests,
+        linkage,
+        proc_linkage,
+        unlinked_tools,
+        orphan_tools,
+        ended,
+        worker_ended,
+        capped,
+    }
 }
 
 fn empty_request(proc: Id, req: u32) -> Request {
-    Request { proc, req, start_at: None, start_mono: None, ms: None, outcome: None, tries: Vec::new(), tools: Vec::new() }
+    Request {
+        proc,
+        req,
+        start_at: None,
+        start_mono: None,
+        ms: None,
+        outcome: None,
+        tries: Vec::new(),
+        tools: Vec::new(),
+    }
 }
 
 /// ETA for the remaining estimated requests, or why there is none.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Eta {
     /// Rough remaining milliseconds from `samples` completed request cycles.
-    Rough { remaining_ms: u64, samples: usize, remaining_requests: u64 },
+    Rough {
+        remaining_ms: u64,
+        samples: usize,
+        remaining_requests: u64,
+    },
     Unknown(&'static str),
 }
 
@@ -318,7 +369,11 @@ pub fn eta(calls: &ModelCalls, estimate: Option<(u64, u64)>) -> Eta {
     cycles.sort_unstable();
     let median = cycles[cycles.len() / 2];
     let remaining_requests = max - done;
-    Eta::Rough { remaining_ms: median.saturating_mul(remaining_requests), samples: cycles.len(), remaining_requests }
+    Eta::Rough {
+        remaining_ms: median.saturating_mul(remaining_requests),
+        samples: cycles.len(),
+        remaining_requests,
+    }
 }
 
 fn dur(ms: Option<u64>) -> String {
@@ -343,7 +398,9 @@ fn outcome_label(o: Option<Outcome>) -> &'static str {
 
 /// A transcript-derived label, redacted and capped, or `<tool> #n`.
 fn tool_label(labels: &CommandLabels, t: &LinkedTool) -> String {
-    let raw = labels.label(t.tool, t.call).unwrap_or_else(|| t.tool.map_or("tool", ToolKind::label).to_string());
+    let raw = labels
+        .label(t.tool, t.call)
+        .unwrap_or_else(|| t.tool.map_or("tool", ToolKind::label).to_string());
     super::agents_strip::redact(&raw)
 }
 
@@ -393,8 +450,8 @@ fn try_parts(t: &Try, request_ok: bool) -> (Vec<String>, bool) {
     }
     // Red for a real failure only: a stale cancelled body on a request
     // that ended ok is a neutral, not a problem to shout about.
-    let red = headers_failed
-        || (matches!(t.body_outcome, Some(o) if o != Outcome::Ok) && !stale_cancel);
+    let red =
+        headers_failed || (matches!(t.body_outcome, Some(o) if o != Outcome::Ok) && !stale_cancel);
     if let Some(w) = t.retry_wait_ms {
         parts.push(format!("retry wait {}", dur(Some(w))));
     }
@@ -436,7 +493,11 @@ pub fn render(
 
     // ── plan and totals ─────────────────────────────────────────────
     let n = calls.requests.len();
-    let retries: usize = calls.requests.iter().map(|r| r.tries.len().saturating_sub(1)).sum();
+    let retries: usize = calls
+        .requests
+        .iter()
+        .map(|r| r.tries.len().saturating_sub(1))
+        .sum();
     let so_far = if calls.ended_any() { "" } else { " so far" };
     out.push(l(Section, "model calls".into()));
     out.push(l(Body, format!("  {n} request(s){so_far} · {retries} retried tr(y/ies) · no model is asked to build this view")));
@@ -477,10 +538,22 @@ pub fn render(
         )),
     }
     if calls.unlinked_tools > 0 && calls.linkage == Linkage::Recorded {
-        out.push(l(Dim, format!("  {} tool call(s) without a recorded request (not attributed)", calls.unlinked_tools)));
+        out.push(l(
+            Dim,
+            format!(
+                "  {} tool call(s) without a recorded request (not attributed)",
+                calls.unlinked_tools
+            ),
+        ));
     }
     if calls.orphan_tools > 0 {
-        out.push(l(Dim, format!("  {} tool call(s) name a request missing from the journal", calls.orphan_tools)));
+        out.push(l(
+            Dim,
+            format!(
+                "  {} tool call(s) name a request missing from the journal",
+                calls.orphan_tools
+            ),
+        ));
     }
     if calls.capped {
         out.push(l(Dim, "  journal reached its size cap: later detail is missing; the tool link below counts as unknown".into()));
@@ -512,19 +585,35 @@ pub fn render(
             (None, _) if calls.worker_ended => "end not recorded".into(),
             (None, _) => "in flight / not closed".into(),
         };
-        let kind = if matches!(r.outcome, Some(Outcome::Error | Outcome::Timeout)) { Error } else { Body };
-        out.push(l(kind, format!("#{} · {at} · total {} · {state}", i + 1, dur(r.ms))));
+        let kind = if matches!(r.outcome, Some(Outcome::Error | Outcome::Timeout)) {
+            Error
+        } else {
+            Body
+        };
+        out.push(l(
+            kind,
+            format!("#{} · {at} · total {} · {state}", i + 1, dur(r.ms)),
+        ));
         for t in &r.tries {
             let (parts, red) = try_parts(t, r.outcome == Some(Outcome::Ok));
-            let tag = if r.tries.len() > 1 || t.try_ > 0 { format!("try {}", t.try_ + 1) } else { "try".into() };
+            let tag = if r.tries.len() > 1 || t.try_ > 0 {
+                format!("try {}", t.try_ + 1)
+            } else {
+                "try".into()
+            };
             let open = if t.open {
-                Some(if calls.ended_any() { "never closed" } else { "open" })
+                Some(if calls.ended_any() {
+                    "never closed"
+                } else {
+                    "open"
+                })
             } else {
                 None
             };
-            let text = open.map_or_else(|| format!("    {tag}: {}", parts.join(" · ")), |o| {
-                format!("    {tag}: {} · {o}", parts.join(" · "))
-            });
+            let text = open.map_or_else(
+                || format!("    {tag}: {}", parts.join(" · ")),
+                |o| format!("    {tag}: {} · {o}", parts.join(" · ")),
+            );
             out.push(l(if red { Error } else { Dim }, text));
         }
         if r.tools.is_empty() {
@@ -534,7 +623,11 @@ pub fn render(
             match linkage_unknown(calls, r) {
                 Some(why) => out.push(l(Dim, format!("      → tool linkage unknown ({why})"))),
                 None => {
-                    let what = if r.outcome == Some(Outcome::Ok) { "no tool calls (text-only reply)" } else { "no tool calls recorded" };
+                    let what = if r.outcome == Some(Outcome::Ok) {
+                        "no tool calls (text-only reply)"
+                    } else {
+                        "no tool calls recorded"
+                    };
                     out.push(l(Dim, format!("      → {what}")));
                 }
             }
@@ -550,21 +643,38 @@ pub fn render(
                     None => "running".into(),
                     o => outcome_label(o).to_string(),
                 };
-                let kind = if matches!(t.outcome, Some(Outcome::Error | Outcome::Timeout)) { Error } else { Body };
+                let kind = if matches!(t.outcome, Some(Outcome::Error | Outcome::Timeout)) {
+                    Error
+                } else {
+                    Body
+                };
                 let label = tool_label(labels, t);
                 let kind_label = t.tool.map_or("tool", ToolKind::label);
                 // `tool` marks the row as a tool call at a glance; the
                 // kind is named only when the label does not already
                 // carry it (`read(src/a.rs)`, `bash #1`).
-                let head = if label.starts_with(kind_label) { format!("tool {label}") } else { format!("tool {kind_label}: {label}") };
+                let head = if label.starts_with(kind_label) {
+                    format!("tool {label}")
+                } else {
+                    format!("tool {kind_label}: {label}")
+                };
                 out.push(l(kind, format!("      → {head} · {} · {res}", dur(t.ms))));
             }
             if r.tools.len() > MAX_TOOLS_PER_REQ {
-                out.push(l(Dim, format!("      → … {} more tool call(s)", r.tools.len() - MAX_TOOLS_PER_REQ)));
+                out.push(l(
+                    Dim,
+                    format!(
+                        "      → … {} more tool call(s)",
+                        r.tools.len() - MAX_TOOLS_PER_REQ
+                    ),
+                ));
             }
         }
     }
-    out.push(l(Dim, "  `returned ok` = the tool reported no error; it does not verify the change.".into()));
+    out.push(l(
+        Dim,
+        "  `returned ok` = the tool reported no error; it does not verify the change.".into(),
+    ));
     out
 }
 

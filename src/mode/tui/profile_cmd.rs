@@ -5,7 +5,11 @@ pub(super) const FOOTER_SEP_COLS: usize = 3;
 
 /// Add a whole footer field, including its separator, only if it fits.
 pub(super) fn push_footer_field(line: &mut Line<'static>, width: usize, field: Span<'static>) {
-    let sep = if line.spans.is_empty() { 0 } else { FOOTER_SEP_COLS };
+    let sep = if line.spans.is_empty() {
+        0
+    } else {
+        FOOTER_SEP_COLS
+    };
     if field.width() != 0 && line.width() + sep + field.width() <= width {
         if sep != 0 {
             line.spans.push(Span::styled(FOOTER_SEP, STATUS_DIM));
@@ -15,27 +19,41 @@ pub(super) fn push_footer_field(line: &mut Line<'static>, width: usize, field: S
 }
 
 pub(super) fn profile_model_label(cfg: &crate::config::Config) -> String {
-    cfg.named_model().map(ToString::to_string)
+    cfg.named_model()
+        .map(ToString::to_string)
         .or_else(|| cfg.model.clone())
         .unwrap_or_else(|| "not configured".into())
 }
 
 /// `/profile` lists saved settings, without project, CLI or env overrides.
-pub(super) fn profile_list_lines(home: &std::path::Path, active: &str, width: usize) -> Vec<Line<'static>> {
+pub(super) fn profile_list_lines(
+    home: &std::path::Path,
+    active: &str,
+    width: usize,
+) -> Vec<Line<'static>> {
     use crate::{config, profile};
     let mut out = StatusBlock::new("Profiles", width, 18);
     for name in profile::list_in(home) {
         let mut block = StatusBlock::indented(width, 18, 4);
         let path = profile::config_path_in(home, &name);
-        out.row(2, &format!("{name}{}", if name == active { " (active)" } else { "" }),
-            Style::new().add_modifier(Modifier::BOLD));
+        out.row(
+            2,
+            &format!("{name}{}", if name == active { " (active)" } else { "" }),
+            Style::new().add_modifier(Modifier::BOLD),
+        );
         block.field("Config", path.to_string_lossy());
         match config::load_profile_config(&path) {
             Ok(cfg) => {
                 block.field("Orchestrator", profile_model_label(&cfg));
                 let workers = cfg.workers.as_ref();
                 match workers.and_then(|w| w.pool.as_deref()) {
-                    Some(pool) if !pool.is_empty() => block.field("Workers", pool.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ")),
+                    Some(pool) if !pool.is_empty() => block.field(
+                        "Workers",
+                        pool.iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                    ),
                     _ => match workers.and_then(|w| w.default.as_ref()) {
                         Some(model) => block.field("Workers", model.to_string()),
                         None => block.muted("Workers", "inherits orchestrator"),
@@ -48,23 +66,48 @@ pub(super) fn profile_list_lines(home: &std::path::Path, active: &str, width: us
                 if cfg.disabled_models.is_empty() {
                     block.muted("Disabled", "none");
                 } else {
-                    block.field("Disabled", cfg.disabled_models.iter().map(ToString::to_string).collect::<Vec<_>>().join(", "));
+                    block.field(
+                        "Disabled",
+                        cfg.disabled_models
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                    );
                 }
             }
             // TOML diagnostics can include source text, including inline keys.
-            Err(_) => block.field_styled("Error", "could not load config; check the TOML file", Style::new().fg(Color::Yellow)),
+            Err(_) => block.field_styled(
+                "Error",
+                "could not load config; check the TOML file",
+                Style::new().fg(Color::Yellow),
+            ),
         }
         out.lines.extend(block.lines);
     }
-    out.row(2, "/profile create <name> · /profile edit [name] · /profile use [name] · /profile show", STATUS_DIM);
-    out.row(2, "/profile copy_as_new <source> <new> · /profile rename <old> <new>", STATUS_DIM);
+    out.row(
+        2,
+        "/profile create <name> · /profile edit [name] · /profile use [name] · /profile show",
+        STATUS_DIM,
+    );
+    out.row(
+        2,
+        "/profile copy_as_new <source> <new> · /profile rename <old> <new>",
+        STATUS_DIM,
+    );
     out.row(2, "/profile delete <name>", STATUS_DIM);
     out.lines
 }
 
-pub(super) fn check_profile_delete(home: &std::path::Path, name: &str, active: &str) -> std::result::Result<(), String> {
+pub(super) fn check_profile_delete(
+    home: &std::path::Path,
+    name: &str,
+    active: &str,
+) -> std::result::Result<(), String> {
     if name == active && name != crate::profile::DEFAULT {
-        return Err(format!("cannot delete active profile `{name}`; switch first with /profile use <name>"));
+        return Err(format!(
+            "cannot delete active profile `{name}`; switch first with /profile use <name>"
+        ));
     }
     crate::profile::validate_delete_in(home, name)
 }
@@ -89,7 +132,11 @@ pub(super) fn request_profile_delete(
         name: name.into(),
         menu: MenuState::new(vec![
             MenuItem::new("Cancel", "Enter or Esc", ProfileDeleteChoice::Cancel),
-            MenuItem::new("Delete", "Select with ↑/↓, then Enter", ProfileDeleteChoice::Delete),
+            MenuItem::new(
+                "Delete",
+                "Select with ↑/↓, then Enter",
+                ProfileDeleteChoice::Delete,
+            ),
         ]),
     });
     sync_palette(app);
@@ -105,11 +152,18 @@ pub(super) async fn handle_profile(
     fn say(term: &mut Term, msg: String, color: Color) -> Result<()> {
         insert_line(
             term,
-            Line::from(vec![Span::styled(msg, Style::default().fg(color).add_modifier(Modifier::ITALIC))]),
+            Line::from(vec![Span::styled(
+                msg,
+                Style::default().fg(color).add_modifier(Modifier::ITALIC),
+            )]),
         )
     }
     let Some(home) = crate::paths::nanopi_home() else {
-        return say(term, "profile: cannot resolve ~/.nanopi".to_string(), Color::Red);
+        return say(
+            term,
+            "profile: cannot resolve ~/.nanopi".to_string(),
+            Color::Red,
+        );
     };
     match cmd {
         ProfileCmd::List => print_status(term, profile_list_lines(&home, &crate::profile::current(), status_width(term))),
@@ -192,7 +246,11 @@ pub(super) async fn handle_profile(
 /// Why the profile this session uses cannot be renamed right now, if it
 /// cannot. Agent children inherit the name through `NANOPI_PROFILE`, so
 /// live or queued agents would look for a profile that no longer exists.
-pub(super) fn profile_rename_busy(turn_in_flight: bool, compacting: bool, live_agents: usize) -> Option<String> {
+pub(super) fn profile_rename_busy(
+    turn_in_flight: bool,
+    compacting: bool,
+    live_agents: usize,
+) -> Option<String> {
     if turn_in_flight {
         Some("a turn is in flight; try again once it finishes".into())
     } else if compacting {
@@ -212,7 +270,13 @@ pub(super) fn profile_rename_busy(turn_in_flight: bool, compacting: bool, live_a
 /// this process and retarget everything that carries it. The live
 /// endpoint (including a session `/model` choice) is kept; only the
 /// implicit `@<profile>` account label and the worker roster follow.
-pub(super) fn apply_active_profile_rename(app: &mut App, agent: &mut Agent, home: &std::path::Path, old: &str, new: &str) {
+pub(super) fn apply_active_profile_rename(
+    app: &mut App,
+    agent: &mut Agent,
+    home: &std::path::Path,
+    old: &str,
+    new: &str,
+) {
     crate::profile::set_current(new);
     app.active_profile = new.to_string();
     let (old_account, new_account) = (format!("@{old}"), format!("@{new}"));
@@ -221,10 +285,18 @@ pub(super) fn apply_active_profile_rename(app: &mut App, agent: &mut Agent, home
         // Same endpoint under a new label: keep the footer segment.
         agent.main_usage.rename_account(&old_account, &new_account);
         // Latency samples are keyed by account; rebuild the same provider.
-        let (base_url, api_key, model) = (agent.base_url.clone(), agent.api_key.clone(), agent.model.clone());
+        let (base_url, api_key, model) = (
+            agent.base_url.clone(),
+            agent.api_key.clone(),
+            agent.model.clone(),
+        );
         agent.provider = session_provider(app, &base_url, &api_key, &model);
     }
-    if let Some(probe) = app.model_probe.as_mut().filter(|p| p.endpoint.account_id == old_account) {
+    if let Some(probe) = app
+        .model_probe
+        .as_mut()
+        .filter(|p| p.endpoint.account_id == old_account)
+    {
         probe.endpoint.account_id = new_account.clone();
     }
     crate::tool::agent::update_launch_spec(|s| {
@@ -252,8 +324,14 @@ pub(super) fn request_profile_rename(
 ) -> std::result::Result<bool, String> {
     let active = crate::profile::current() == old;
     if active {
-        if let Some(reason) = profile_rename_busy(agent.is_none() || app.status == Status::Streaming, compacting(app), live) {
-            return Err(format!("cannot rename active profile `{old}` now: {reason}"));
+        if let Some(reason) = profile_rename_busy(
+            agent.is_none() || app.status == Status::Streaming,
+            compacting(app),
+            live,
+        ) {
+            return Err(format!(
+                "cannot rename active profile `{old}` now: {reason}"
+            ));
         }
     }
     crate::profile::rename_in(home, old, new)?;
@@ -303,7 +381,11 @@ pub(super) fn wizard_echo(prompt: &str, answer: &str, secret: bool) -> String {
     format!("{prompt}{shown}")
 }
 
-pub(super) async fn profile_wizard_input(term: &mut Term, app: &mut App, text: String) -> Result<()> {
+pub(super) async fn profile_wizard_input(
+    term: &mut Term,
+    app: &mut App,
+    text: String,
+) -> Result<()> {
     let Some(w) = app.profile_wizard.as_mut() else {
         return Ok(());
     };
@@ -312,7 +394,10 @@ pub(super) async fn profile_wizard_input(term: &mut Term, app: &mut App, text: S
     let reply = w.flow.answer(&answer);
     insert_line(
         term,
-        Line::from(vec![Span::styled(echo, Style::default().fg(Color::DarkGray))]),
+        Line::from(vec![Span::styled(
+            echo,
+            Style::default().fg(Color::DarkGray),
+        )]),
     )?;
     profile_wizard_drive(term, app, reply).await
 }
@@ -320,7 +405,11 @@ pub(super) async fn profile_wizard_input(term: &mut Term, app: &mut App, text: S
 /// The status line while a wizard waits for input. An account whose id
 /// is not chosen yet shows as `account (new)`.
 pub(super) fn wizard_status_note(w: &ProfileWizard, prompt: &str) -> String {
-    let kind = if w.account_home.is_some() { "account" } else { "profile" };
+    let kind = if w.account_home.is_some() {
+        "account"
+    } else {
+        "profile"
+    };
     let name = w.flow.account_id().unwrap_or(&w.name);
     let name = if name.is_empty() { "(new)" } else { name };
     format!("{kind} {name}: {}  (Esc cancels)", prompt.trim_end())
@@ -336,7 +425,10 @@ pub(super) async fn profile_wizard_drive(
 ) -> Result<()> {
     use crate::wizard::Next;
     fn say(term: &mut Term, msg: String, color: Color) -> Result<()> {
-        insert_line(term, Line::from(vec![Span::styled(msg, Style::default().fg(color))]))
+        insert_line(
+            term,
+            Line::from(vec![Span::styled(msg, Style::default().fg(color))]),
+        )
     }
     loop {
         for l in reply.lines.iter().filter(|l| !l.is_empty()) {
@@ -366,7 +458,8 @@ pub(super) async fn profile_wizard_drive(
                     say(term, msg.clone(), Color::Indexed(108))?;
                     app.status_note = Some(msg);
                     redraw(term, app)?;
-                    let report = crate::wizard::probe_account(&a.base_url, &a.api_kind, &a.api_key).await;
+                    let report =
+                        crate::wizard::probe_account(&a.base_url, &a.api_kind, &a.api_key).await;
                     let Some(w) = app.profile_wizard.as_mut() else {
                         return Ok(());
                     };
@@ -374,23 +467,40 @@ pub(super) async fn profile_wizard_drive(
                         let failed = w.flow.account_probe_failed(&report);
                         // The failure lines are shown in red, not as wizard chatter.
                         for l in &failed.lines {
-                            say(term, l.clone(), if l.starts_with("hint:") { Color::Yellow } else { Color::Red })?;
+                            say(
+                                term,
+                                l.clone(),
+                                if l.starts_with("hint:") {
+                                    Color::Yellow
+                                } else {
+                                    Color::Red
+                                },
+                            )?;
                         }
-                        reply = crate::wizard::Reply { lines: vec![], next: failed.next };
+                        reply = crate::wizard::Reply {
+                            lines: vec![],
+                            next: failed.next,
+                        };
                         continue;
                     }
                     say(term, report.ok_line(), Color::Indexed(108))?;
                 }
                 let mut w = app.profile_wizard.take().expect("checked above");
                 app.status_note = None;
-                if let Some(id) = w.flow.account_id() { w.name = id.to_string(); }
+                if let Some(id) = w.flow.account_id() {
+                    w.name = id.to_string();
+                }
                 let home = w.account_home.take().expect("account mode");
                 // Re-check right before saving: the id may have been taken meanwhile.
                 let saved = crate::wizard::check_new_account(&home, &w.name)
                     .and_then(|()| crate::wizard::finish_account(&home, &w.name, &a));
                 return match saved {
                     Ok(()) => {
-                        say(term, crate::wizard::discover_new_account(&home, &w.name).await, Color::Green)?;
+                        say(
+                            term,
+                            crate::wizard::discover_new_account(&home, &w.name).await,
+                            Color::Green,
+                        )?;
                         say(term, account_pool_hint(&w.name), Color::Green)
                     }
                     Err(e) => say(term, format!("account: {e}"), Color::Red),
@@ -408,7 +518,8 @@ pub(super) async fn profile_wizard_drive(
                 app.status_note = Some("Probing endpoint…".into());
                 redraw(term, app)?;
                 let probed =
-                    crate::wizard::probe_config(&a.base_url, &a.api_kind, &a.model, &a.api_key).await;
+                    crate::wizard::probe_config(&a.base_url, &a.api_kind, &a.model, &a.api_key)
+                        .await;
                 let Some(w) = app.profile_wizard.as_mut() else {
                     return Ok(());
                 };
@@ -425,7 +536,10 @@ pub(super) async fn profile_wizard_drive(
                                 }
                                 say(
                                     term,
-                                    format!("profile `{0}` created. Switch to it with /profile use {0}", w.name),
+                                    format!(
+                                        "profile `{0}` created. Switch to it with /profile use {0}",
+                                        w.name
+                                    ),
                                     Color::Green,
                                 )
                             }
@@ -454,13 +568,21 @@ pub(super) async fn handle_profile_use(
     fn warn(term: &mut Term, msg: String) -> Result<()> {
         insert_line(
             term,
-            Line::from(vec![Span::styled(msg, Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD))]),
+            Line::from(vec![Span::styled(
+                msg,
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            )]),
         )
     }
     // The Agent is moved out of the slot while a turn runs; switching
     // the provider under it is not possible, so say so.
     if agent.lock().await.is_none() || app.status == Status::Streaming || compacting(app) {
-        return warn(term, "profile: a turn is in flight — try again once it finishes".to_string());
+        return warn(
+            term,
+            "profile: a turn is in flight — try again once it finishes".to_string(),
+        );
     }
     if !crate::profile::exists_in(home, name) {
         return warn(
@@ -474,16 +596,30 @@ pub(super) async fn handle_profile_use(
     let path = crate::profile::config_path_in(home, name);
     let cfg = match crate::config::load_config_from(Some(&path), &app.cwd) {
         Ok(c) => c,
-        Err(_) => return warn(term, format!("profile `{name}`: could not load profile/project TOML")),
+        Err(_) => {
+            return warn(
+                term,
+                format!("profile `{name}`: could not load profile/project TOML"),
+            )
+        }
     };
-    let ep = match crate::profile::resolve_endpoint_in(home, name, &cfg, |k| std::env::var(k).ok()) {
+    let ep = match crate::profile::resolve_endpoint_in(home, name, &cfg, |k| std::env::var(k).ok())
+    {
         Ok(ep) => ep,
-        Err(e) => return warn(term, format!("profile `{name}` not switched: {e} ({})", path.display())),
+        Err(e) => {
+            return warn(
+                term,
+                format!("profile `{name}` not switched: {e} ({})", path.display()),
+            )
+        }
     };
     {
         let mut g = agent.lock().await;
         let Some(a) = g.as_mut() else {
-            return warn(term, "profile: a turn is in flight — try again once it finishes".into());
+            return warn(
+                term,
+                "profile: a turn is in flight — try again once it finishes".into(),
+            );
         };
         if activate {
             if let Err(e) = crate::profile::switch(name) {
@@ -496,7 +632,9 @@ pub(super) async fn handle_profile_use(
         term,
         Line::from(vec![Span::styled(
             format!("[profile → {name}: {} @ {}]", ep.model, ep.base_url),
-            Style::default().fg(Color::Indexed(108)).add_modifier(Modifier::ITALIC),
+            Style::default()
+                .fg(Color::Indexed(108))
+                .add_modifier(Modifier::ITALIC),
         )]),
     )?;
     // Hooks, skills, extensions and the system prompt, from the new
@@ -507,8 +645,13 @@ pub(super) async fn handle_profile_use(
 
 /// Apply the profile connection and routes without changing the live mode
 /// or tool registry. Only startup and explicit on/off own that decision.
-pub(super) fn apply_profile_endpoint(app: &mut App, agent: &mut Agent, home: &std::path::Path,
-    cfg: &crate::config::Config, ep: &crate::account::ResolvedEndpoint) {
+pub(super) fn apply_profile_endpoint(
+    app: &mut App,
+    agent: &mut Agent,
+    home: &std::path::Path,
+    cfg: &crate::config::Config,
+    ep: &crate::account::ResolvedEndpoint,
+) {
     swap_endpoint(app, agent, ep);
     refresh_worker_routing(home, cfg, ep);
     app.active_profile = crate::profile::current();

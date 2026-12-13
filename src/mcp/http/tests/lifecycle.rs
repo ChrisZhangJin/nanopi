@@ -83,7 +83,10 @@ fn session_server(
         if req.header("mcp-session-id") != state.live.lock().unwrap().as_deref() {
             return Reply::text(404, "Session not found");
         }
-        if method.as_deref().is_some_and(|m| m.starts_with("notifications/")) {
+        if method
+            .as_deref()
+            .is_some_and(|m| m.starts_with("notifications/"))
+        {
             return Reply::status(202);
         }
         other(req, &body)
@@ -124,12 +127,20 @@ fn count(fake: &Fake, method: &str) -> usize {
 }
 
 fn deletes(fake: &Fake) -> Vec<Req> {
-    fake.requests().into_iter().filter(|r| r.method == "DELETE").collect()
+    fake.requests()
+        .into_iter()
+        .filter(|r| r.method == "DELETE")
+        .collect()
 }
 
 async fn ready_client(fake: &Fake) -> McpClient {
     let client = McpClient::connect(&fake.config(&[])).await;
-    assert_eq!(client.state(), ConnectionState::Ready, "{:?}", client.state());
+    assert_eq!(
+        client.state(),
+        ConnectionState::Ready,
+        "{:?}",
+        client.state()
+    );
     client
 }
 
@@ -171,7 +182,10 @@ async fn a_dropped_session_is_recovered_transparently_and_the_call_runs_once() {
     assert_eq!(seen[6].header("mcp-protocol-version"), Some("2025-06-18"));
     // The retry is the same request, not a reconstruction of it.
     assert_eq!(seen[3].json()["params"], seen[6].json()["params"]);
-    assert_eq!(seen[6].json()["params"]["arguments"], json!({"q": "needle"}));
+    assert_eq!(
+        seen[6].json()["params"]["arguments"],
+        json!({"q": "needle"})
+    );
     // The recovery's `initialize` offered no session, as any other.
     assert_eq!(seen[4].header("mcp-session-id"), None);
     assert_eq!(client.state(), ConnectionState::Ready);
@@ -195,15 +209,20 @@ async fn a_dropped_session_is_recovered_for_listing_too() {
 async fn the_retry_is_once_a_second_session_expired_is_returned() {
     let state = Sessions::new();
     // Refuses with 404 even on the session it just issued.
-    let fake = Fake::start(session_server(&state, |req, body| match req.rpc_method().as_deref() {
-        Some("tools/call") => Reply::text(404, "Session not found"),
-        _ => standard(req, body),
+    let fake = Fake::start(session_server(&state, |req, body| {
+        match req.rpc_method().as_deref() {
+            Some("tools/call") => Reply::text(404, "Session not found"),
+            _ => standard(req, body),
+        }
     }))
     .await;
     let client = ready_client(&fake).await;
 
     let e = client.call_tool("a", call_args()).await.unwrap_err();
-    assert!(matches!(e, ClientError::Transport(TransportError::SessionExpired)), "{e:?}");
+    assert!(
+        matches!(e, ClientError::Transport(TransportError::SessionExpired)),
+        "{e:?}"
+    );
     assert_eq!(count(&fake, "tools/call"), 2, "one try, one retry, no more");
     assert_eq!(count(&fake, "initialize"), 2, "one recovery, no loop");
     // Not a death: the next call may find the server sane again.
@@ -224,9 +243,16 @@ async fn only_session_expired_is_ever_retried() {
         }))
         .await;
         let client = ready_client(&fake).await;
-        let e = client.call_tool_with_timeout("a", call_args(), timeout).await.unwrap_err();
+        let e = client
+            .call_tool_with_timeout("a", call_args(), timeout)
+            .await
+            .unwrap_err();
         assert_eq!(count(&fake, "tools/call"), 1, "{e:?} was retried");
-        assert_eq!(count(&fake, "initialize"), 1, "{e:?} caused a re-initialize");
+        assert_eq!(
+            count(&fake, "initialize"),
+            1,
+            "{e:?} caused a re-initialize"
+        );
         assert_eq!(client.state(), ConnectionState::Ready);
         e
     }
@@ -251,7 +277,11 @@ async fn only_session_expired_is_ever_retried() {
     ));
     // The reply never comes.
     assert!(matches!(
-        once(Reply::sse_parts(vec![]).stalled(), Duration::from_millis(300)).await,
+        once(
+            Reply::sse_parts(vec![]).stalled(),
+            Duration::from_millis(300)
+        )
+        .await,
         ClientError::Transport(TransportError::Timeout { .. })
     ));
     // 401 is about credentials, which a new session does not change.
@@ -282,7 +312,10 @@ async fn a_404_without_a_session_is_a_wrong_url_not_an_expiry() {
     let client = ready_client(&fake).await;
     let e = client.call_tool("a", call_args()).await.unwrap_err();
     assert!(
-        matches!(e, ClientError::Transport(TransportError::Http { status: 404, .. })),
+        matches!(
+            e,
+            ClientError::Transport(TransportError::Http { status: 404, .. })
+        ),
         "{e:?}"
     );
     assert_eq!(count(&fake, "initialize"), 1);
@@ -316,11 +349,21 @@ async fn concurrent_404s_reinitialize_once_and_every_call_completes() {
     gate.notify_one();
 
     for call in calls {
-        call.await.unwrap().expect("a call that hit the 404 was not recovered");
+        call.await
+            .unwrap()
+            .expect("a call that hit the 404 was not recovered");
     }
-    assert_eq!(count(&fake, "initialize"), 2, "{CALLS} 404s must cost one re-initialize");
+    assert_eq!(
+        count(&fake, "initialize"),
+        2,
+        "{CALLS} 404s must cost one re-initialize"
+    );
     assert_eq!(count(&fake, "notifications/initialized"), 2);
-    assert_eq!(count(&fake, "tools/call"), CALLS * 2, "each retried exactly once");
+    assert_eq!(
+        count(&fake, "tools/call"),
+        CALLS * 2,
+        "each retried exactly once"
+    );
 }
 
 #[tokio::test]
@@ -442,7 +485,10 @@ async fn a_delete_the_server_refuses_is_ignored() {
         let client = ready_client(&fake).await;
         client.shutdown().await;
         assert_eq!(deletes(&fake).len(), 1, "{status}");
-        assert!(matches!(client.state(), ConnectionState::Failed { .. }), "{status}");
+        assert!(
+            matches!(client.state(), ConnectionState::Failed { .. }),
+            "{status}"
+        );
     }
 }
 
@@ -456,7 +502,11 @@ async fn a_server_that_is_gone_does_not_delay_or_break_shutdown() {
 
     let started = Instant::now();
     t.shutdown().await;
-    assert!(started.elapsed() < DELETE_TIMEOUT, "{:?}", started.elapsed());
+    assert!(
+        started.elapsed() < DELETE_TIMEOUT,
+        "{:?}",
+        started.elapsed()
+    );
     assert!(t.close_reason().is_some());
 }
 
@@ -467,8 +517,7 @@ async fn a_hanging_delete_is_bounded_and_does_not_hold_up_what_was_in_flight() {
     let never: Gate = Arc::new(Notify::new());
     let fake = {
         let never = Arc::clone(&never);
-        Fake::start(mcp_server(move |_, _| Reply::status(200).held_by(&never)))
-        .await
+        Fake::start(mcp_server(move |_, _| Reply::status(200).held_by(&never))).await
     };
     let t = Arc::new(session_transport(&fake).await);
     let in_flight = {
@@ -495,7 +544,10 @@ async fn a_hanging_delete_is_bounded_and_does_not_hold_up_what_was_in_flight() {
         },
         Err(_) => panic!("an in-flight call was not cancelled before the DELETE finished"),
     }
-    assert!(!shutdown.is_finished(), "shutdown returned before its DELETE timed out");
+    assert!(
+        !shutdown.is_finished(),
+        "shutdown returned before its DELETE timed out"
+    );
 
     // Shutdown itself gives up on the DELETE at the deadline, not later.
     tokio::time::timeout(DELETE_TIMEOUT + Duration::from_secs(3), shutdown)
@@ -503,7 +555,10 @@ async fn a_hanging_delete_is_bounded_and_does_not_hold_up_what_was_in_flight() {
         .expect("shutdown outlived its DELETE timeout")
         .unwrap();
     let took = started.elapsed();
-    assert!(took >= DELETE_TIMEOUT - Duration::from_millis(100), "gave up early: {took:?}");
+    assert!(
+        took >= DELETE_TIMEOUT - Duration::from_millis(100),
+        "gave up early: {took:?}"
+    );
     assert_eq!(deletes(&fake).len(), 1);
 }
 
@@ -512,7 +567,11 @@ async fn a_hanging_delete_is_bounded_and_does_not_hold_up_what_was_in_flight() {
 /// A multi-threaded runtime: the drop path blocks its thread while the
 /// fake, on another, must keep answering.
 fn multi() -> tokio::runtime::Runtime {
-    tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap()
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap()
 }
 
 fn manager_config(fake: &Fake) -> Vec<ServerConfig> {
@@ -645,7 +704,11 @@ fn a_url_only_entry_is_wired_like_a_stdio_one() {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("mcp.json");
         let url = format!("{}?access=hunter2", fake.url());
-        std::fs::write(&path, json!({"mcpServers": {"web": {"url": url}}}).to_string()).unwrap();
+        std::fs::write(
+            &path,
+            json!({"mcpServers": {"web": {"url": url}}}).to_string(),
+        )
+        .unwrap();
         let loaded = crate::mcp::config::load(&path);
         assert!(loaded.diagnostics.is_empty(), "{:?}", loaded.diagnostics);
         assert_eq!(loaded.servers.len(), 1);
@@ -667,7 +730,10 @@ fn a_url_only_entry_is_wired_like_a_stdio_one() {
             .expect("the HTTP server's tool is registered");
         assert_eq!(
             *source,
-            crate::tool::ToolSource::Mcp { server: "web".into(), endpoint: masked.clone() }
+            crate::tool::ToolSource::Mcp {
+                server: "web".into(),
+                endpoint: masked.clone()
+            }
         );
 
         #[cfg(unix)]
@@ -696,8 +762,11 @@ async fn a_dead_host_fails_the_handshake_in_milliseconds_not_the_call_timeout() 
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         l.local_addr().unwrap().port()
     };
-    let config =
-        ServerConfig::http("dead", format!("http://127.0.0.1:{port}/mcp"), BTreeMap::new());
+    let config = ServerConfig::http(
+        "dead",
+        format!("http://127.0.0.1:{port}/mcp"),
+        BTreeMap::new(),
+    );
 
     let started = Instant::now();
     let client = McpClient::connect(&config).await;
@@ -705,7 +774,10 @@ async fn a_dead_host_fails_the_handshake_in_milliseconds_not_the_call_timeout() 
 
     match client.state() {
         ConnectionState::Failed { reason } => {
-            assert!(reason.contains(&format!("cannot connect to 127.0.0.1:{port}")), "{reason}")
+            assert!(
+                reason.contains(&format!("cannot connect to 127.0.0.1:{port}")),
+                "{reason}"
+            )
         }
         other => panic!("{other:?}"),
     }

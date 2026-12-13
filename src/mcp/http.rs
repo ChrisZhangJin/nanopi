@@ -187,7 +187,11 @@ impl HttpTransport {
         proxy: Option<Proxy>,
         lookup: Lookup,
     ) -> Result<Self, TransportError> {
-        let ServerSpec::Http { url: url_template, headers } = &config.spec else {
+        let ServerSpec::Http {
+            url: url_template,
+            headers,
+        } = &config.spec
+        else {
             return Err(TransportError::Unsupported(format!(
                 "server \"{}\" is not an HTTP server",
                 config.name
@@ -199,7 +203,11 @@ impl HttpTransport {
         // loader used, and none of its messages echoes a value.
         let resolved = credentials::resolve_http(&config.name, url_template, headers, lookup)
             .map_err(TransportError::Unsupported)?;
-        let credentials::ResolvedHttp { url, headers: resolved_headers, secrets } = resolved;
+        let credentials::ResolvedHttp {
+            url,
+            headers: resolved_headers,
+            secrets,
+        } = resolved;
         let endpoint = shown_endpoint(url_template, &url);
 
         let client = make_client(&url, options.connect_timeout, proxy).map_err(|e| {
@@ -517,10 +525,14 @@ impl HttpTransport {
     fn capture_session(&self, headers: &HeaderMap) {
         // Overwritten even when absent: a server that stopped issuing
         // ids on re-initialize must not leave the old one being replayed.
-        let id = headers.get(SESSION_ID).filter(|v| !v.is_empty()).cloned().map(|mut v| {
-            v.set_sensitive(true);
-            v
-        });
+        let id = headers
+            .get(SESSION_ID)
+            .filter(|v| !v.is_empty())
+            .cloned()
+            .map(|mut v| {
+                v.set_sensitive(true);
+                v
+            });
         self.session.lock().unwrap().id = id;
     }
 
@@ -591,7 +603,9 @@ impl HttpTransport {
         if let Err(e) = outcome {
             // Recorded, not raised: our own request may still be answered,
             // and a server that goes quiet is otherwise unexplainable.
-            self.remember(&format!("could not refuse the server's `{method}` request: {e}"));
+            self.remember(&format!(
+                "could not refuse the server's `{method}` request: {e}"
+            ));
         }
     }
 
@@ -603,7 +617,9 @@ impl HttpTransport {
         id: Option<&RequestId>,
     ) -> TransportError {
         let status = response.status();
-        let scheme = (status.as_u16() == 401).then(|| auth_scheme(response.headers())).flatten();
+        let scheme = (status.as_u16() == 401)
+            .then(|| auth_scheme(response.headers()))
+            .flatten();
         if status.is_redirection() {
             return TransportError::Http {
                 status: status.as_u16(),
@@ -617,7 +633,9 @@ impl HttpTransport {
             .map(|v| sanitize(v, 40));
         // Best effort: a body that cannot be read must not replace the
         // status, which is the part that is always reliable.
-        let (body, _) = read_capped(response, ERROR_BODY_READ).await.unwrap_or_default();
+        let (body, _) = read_capped(response, ERROR_BODY_READ)
+            .await
+            .unwrap_or_default();
         let text = String::from_utf8_lossy(&body);
         self.remember(&text);
 
@@ -647,8 +665,13 @@ impl HttpTransport {
         // `Rpc`, as it would be inside a `200`. `429`/`5xx` are about the
         // server's state, and a null id is about the request's framing.
         if status.is_client_error() && status != StatusCode::TOO_MANY_REQUESTS {
-            if let (Some(want), Some(Response { id: Some(got), payload: ResponsePayload::Error(e) })) =
-                (id, &rpc)
+            if let (
+                Some(want),
+                Some(Response {
+                    id: Some(got),
+                    payload: ResponsePayload::Error(e),
+                }),
+            ) = (id, &rpc)
             {
                 if got == want {
                     return TransportError::Rpc(e.clone());
@@ -657,8 +680,15 @@ impl HttpTransport {
         }
 
         let quoted = match &rpc {
-            Some(Response { payload: ResponsePayload::Error(e), .. }) => {
-                format!("{} (code {})", sanitize(&self.scrub(&e.message), DETAIL_CAP), e.code)
+            Some(Response {
+                payload: ResponsePayload::Error(e),
+                ..
+            }) => {
+                format!(
+                    "{} (code {})",
+                    sanitize(&self.scrub(&e.message), DETAIL_CAP),
+                    e.code
+                )
             }
             _ => sanitize(&self.scrub(&text), DETAIL_CAP),
         };
@@ -669,7 +699,10 @@ impl HttpTransport {
         if let Some(after) = retry_after {
             detail = format!("{detail} (retry after {after})");
         }
-        TransportError::Http { status: status.as_u16(), detail }
+        TransportError::Http {
+            status: status.as_u16(),
+            detail,
+        }
     }
 
     fn remember(&self, text: &str) {
@@ -714,7 +747,10 @@ fn base_headers(configured: Vec<(HeaderName, HeaderValue)>) -> HeaderMap {
         map.insert(name, value);
     }
     map.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    map.insert(ACCEPT, HeaderValue::from_static("application/json, text/event-stream"));
+    map.insert(
+        ACCEPT,
+        HeaderValue::from_static("application/json, text/event-stream"),
+    );
     map
 }
 
@@ -800,9 +836,11 @@ async fn delete_session(client: &Client, url: &Url, headers: HeaderMap) {
 /// would send the name out, and that is not a risk to take with a token.
 fn is_loopback(url: &Url) -> bool {
     credentials::is_loopback(url)
-        || url
-            .host_str()
-            .is_some_and(|h| h.trim_end_matches('.').to_ascii_lowercase().ends_with(".localhost"))
+        || url.host_str().is_some_and(|h| {
+            h.trim_end_matches('.')
+                .to_ascii_lowercase()
+                .ends_with(".localhost")
+        })
 }
 
 /// `a: b: c` for an error and its sources. reqwest's own message is the
@@ -849,7 +887,10 @@ enum ContentType {
 
 impl ContentType {
     fn of(headers: &HeaderMap) -> Self {
-        let raw = headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+        let raw = headers
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
         let essence = raw.split(';').next().unwrap_or("").trim();
         if essence.eq_ignore_ascii_case("text/event-stream") {
             Self::EventStream
@@ -899,14 +940,20 @@ async fn read_json(
         )));
     }
     let reply: Response = serde_json::from_slice(&body).map_err(|e| {
-        TransportError::Protocol(format!("reply to `{method}` is not a JSON-RPC response: {e}"))
+        TransportError::Protocol(format!(
+            "reply to `{method}` is not a JSON-RPC response: {e}"
+        ))
     })?;
     // No stream to skip past: a body for someone else's id is not "an
     // unrelated message to ignore", it is the wrong answer.
     if reply.id.as_ref().is_some_and(|rid| rid != id) {
         return Err(TransportError::Protocol(format!(
             "reply to `{method}` answers a different request (id {})",
-            reply.id.as_ref().map(ToString::to_string).unwrap_or_default()
+            reply
+                .id
+                .as_ref()
+                .map(ToString::to_string)
+                .unwrap_or_default()
         )));
     }
     reply.into_result().map_err(TransportError::Rpc)
@@ -945,7 +992,10 @@ impl EventReader {
     where
         S: Stream<Item = Result<Bytes, String>> + Send + 'static,
     {
-        let budget = Arc::new(Budget { fed: AtomicUsize::new(0), tripped: AtomicBool::new(false) });
+        let budget = Arc::new(Budget {
+            fed: AtomicUsize::new(0),
+            tripped: AtomicBool::new(false),
+        });
         let counted = {
             let budget = Arc::clone(&budget);
             bytes.map(move |chunk| {
@@ -972,7 +1022,9 @@ impl EventReader {
                 None => return Ok(None),
                 Some(Err(SseError::Stream(msg))) => {
                     return Err(if self.budget.tripped.load(Ordering::Relaxed) {
-                        TransportError::Protocol(format!("server sent {msg}; refusing to buffer it"))
+                        TransportError::Protocol(format!(
+                            "server sent {msg}; refusing to buffer it"
+                        ))
                     } else {
                         TransportError::Disconnected(format!("the response stream broke: {msg}"))
                     });

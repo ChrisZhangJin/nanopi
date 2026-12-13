@@ -189,8 +189,14 @@ impl ModelSettings {
 
 /// Balance providers with an official endpoint, plus `usage` (local
 /// token/request accounting against configured limits).
-pub const BALANCE_PROVIDERS: &[&str] =
-    &["deepseek", "moonshot", "siliconflow", "openrouter", "litellm", "usage"];
+pub const BALANCE_PROVIDERS: &[&str] = &[
+    "deepseek",
+    "moonshot",
+    "siliconflow",
+    "openrouter",
+    "litellm",
+    "usage",
+];
 pub const BALANCE_PERIODS: &[&str] = &["day", "week", "month", "total"];
 
 /// `[accounts.<id>.balance]`.
@@ -230,10 +236,16 @@ impl BalanceConfig {
     fn validate(&self) -> Result<(), String> {
         if let Some(p) = &self.provider {
             if !BALANCE_PROVIDERS.contains(&p.as_str()) {
-                return Err(format!("invalid balance.provider: expected one of {}", BALANCE_PROVIDERS.join(", ")));
+                return Err(format!(
+                    "invalid balance.provider: expected one of {}",
+                    BALANCE_PROVIDERS.join(", ")
+                ));
             }
         }
-        if self.provider.as_deref() == Some("usage") && self.limit_tokens.is_none() && self.limit_requests.is_none() {
+        if self.provider.as_deref() == Some("usage")
+            && self.limit_tokens.is_none()
+            && self.limit_requests.is_none()
+        {
             return Err("balance.provider = \"usage\" needs limit_tokens or limit_requests".into());
         }
         if self.limit_tokens == Some(0) || self.limit_requests == Some(0) {
@@ -254,7 +266,10 @@ impl BalanceConfig {
 
 /// Balance provider implied by a base_url host, if it is a known vendor.
 pub fn infer_balance_provider(base_url: &str) -> Option<&'static str> {
-    let host = url::Url::parse(base_url).ok()?.host_str()?.to_ascii_lowercase();
+    let host = url::Url::parse(base_url)
+        .ok()?
+        .host_str()?
+        .to_ascii_lowercase();
     let host = host.as_str();
     if host.contains("deepseek.com") {
         Some("deepseek")
@@ -297,7 +312,11 @@ impl Account {
 
 /// `None` leaves `key` alone, `Some(None)` removes it, `Some(Some(v))`
 /// sets it, keeping the old value's comments/whitespace.
-fn set_toml_key(table: &mut dyn toml_edit::TableLike, key: &str, value: Option<Option<toml_edit::Value>>) {
+fn set_toml_key(
+    table: &mut dyn toml_edit::TableLike,
+    key: &str,
+    value: Option<Option<toml_edit::Value>>,
+) {
     match value {
         None => {}
         Some(None) => {
@@ -322,7 +341,11 @@ pub fn prompt_cache_override(home: Option<&Path>, account_id: &str) -> Option<bo
     if account_id.is_empty() || account_id.starts_with('@') {
         return None;
     }
-    AccountStore::load_in(home).ok()?.accounts().get(account_id)?.prompt_cache
+    AccountStore::load_in(home)
+        .ok()?
+        .accounts()
+        .get(account_id)?
+        .prompt_cache
 }
 
 pub(crate) fn localhost(url: &url::Url) -> bool {
@@ -359,7 +382,9 @@ impl Account {
             if model.trim().is_empty() || model.chars().any(char::is_control) {
                 return Err("invalid models key: expected a model id".into());
             }
-            settings.validate().map_err(|e| format!("models.\"{model}\": {e}"))?;
+            settings
+                .validate()
+                .map_err(|e| format!("models.\"{model}\": {e}"))?;
         }
         if self.key.is_some() && !localhost(&url) {
             return Err("inline key is only allowed for localhost accounts".into());
@@ -511,7 +536,9 @@ impl AccountEdit {
             CredentialEdit::NewFile(_) => false,
         };
         if changed_origin && reuses_source {
-            return Err("a new endpoint origin requires a new key or a different credential locator".into());
+            return Err(
+                "a new endpoint origin requires a new key or a different credential locator".into(),
+            );
         }
         if self.base_url != old.base_url && (url.query().is_some() || url.fragment().is_some()) {
             return Err("a new endpoint URL must not have a query or fragment".into());
@@ -528,21 +555,33 @@ impl AccountEdit {
             account.key_source = Some(match &self.credential {
                 CredentialEdit::Keep => unreachable!(),
                 CredentialEdit::NewFile(key) => {
-                    if key.trim().is_empty() || key.len() > 64 * 1024 || key.chars().any(char::is_control) {
-                        return Err("enter a nonempty key without control characters (maximum 64 KiB)".into());
+                    if key.trim().is_empty()
+                        || key.len() > 64 * 1024
+                        || key.chars().any(char::is_control)
+                    {
+                        return Err(
+                            "enter a nonempty key without control characters (maximum 64 KiB)"
+                                .into(),
+                        );
                     }
                     account.key_file = Some("accounts/new.key".into()); // replaced under the save lock
                     KeySource::File
                 }
                 CredentialEdit::Env(name) => {
-                    if name.is_empty() || !name.bytes().enumerate().all(|(i, c)| c.is_ascii_alphabetic() || c == b'_' || (i > 0 && c.is_ascii_digit())) {
+                    if name.is_empty()
+                        || !name.bytes().enumerate().all(|(i, c)| {
+                            c.is_ascii_alphabetic() || c == b'_' || (i > 0 && c.is_ascii_digit())
+                        })
+                    {
                         return Err("invalid environment variable name".into());
                     }
                     account.key_env = Some(name.clone());
                     KeySource::Env
                 }
                 CredentialEdit::Keychain(service) => {
-                    if service.chars().any(char::is_control) { return Err("invalid Keychain service name".into()); }
+                    if service.chars().any(char::is_control) {
+                        return Err("invalid Keychain service name".into());
+                    }
                     account.keychain_service = Some(service.clone());
                     KeySource::Keychain
                 }
@@ -600,7 +639,8 @@ impl AccountStore {
         if !dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
             return Err("accounts/ must not be a symlink".into());
         }
-        crate::migration::publish(path, key, false).map_err(|_| "cannot save private key file".into())
+        crate::migration::publish(path, key, false)
+            .map_err(|_| "cannot save private key file".into())
     }
 
     /// Save a new wizard-created account, without creating or changing a profile.
@@ -611,18 +651,28 @@ impl AccountStore {
         account.validate()?;
         Self::edit_in(home, |doc| {
             use toml_edit::{Item, Table, Value};
-            if !doc.contains_key("accounts") { doc["accounts"] = Item::Table(Table::new()); }
+            if !doc.contains_key("accounts") {
+                doc["accounts"] = Item::Table(Table::new());
+            }
             let inline = doc["accounts"].is_inline_table();
-            let accounts = doc["accounts"].as_table_like_mut().ok_or("invalid accounts table")?;
-            if accounts.contains_key(id) { return Err("account already exists".into()); }
+            let accounts = doc["accounts"]
+                .as_table_like_mut()
+                .ok_or("invalid accounts table")?;
+            if accounts.contains_key(id) {
+                return Err("account already exists".into());
+            }
             let dir = home.join("accounts");
             // A unique file avoids overwriting credentials retained after remove.
             let path = dir.join(format!("{id}-{}.key", crate::util::uuid::v7()));
             account.key_file = Some(Path::new("accounts").join(path.file_name().unwrap()));
-            let entry = toml_edit::ser::to_document(&account).map_err(|_| "cannot serialize account")?.into_table();
+            let entry = toml_edit::ser::to_document(&account)
+                .map_err(|_| "cannot serialize account")?
+                .into_table();
             let entry = if inline || accounts.is_dotted() {
                 Item::Value(Value::InlineTable(entry.into_inline_table()))
-            } else { Item::Table(entry) };
+            } else {
+                Item::Table(entry)
+            };
             accounts.insert(id, entry);
             Self::publish_key(&path, key)?;
             Ok(vec![path])
@@ -645,41 +695,62 @@ impl AccountStore {
         let mut written = Vec::new();
         Self::edit_in(home, |doc| {
             use toml_edit::{Item, Table, Value};
-            if !doc.contains_key("accounts") { doc["accounts"] = Item::Table(Table::new()); }
+            if !doc.contains_key("accounts") {
+                doc["accounts"] = Item::Table(Table::new());
+            }
             let inline = doc["accounts"].is_inline_table();
-            let accounts = doc["accounts"].as_table_like_mut().ok_or("invalid accounts table")?;
+            let accounts = doc["accounts"]
+                .as_table_like_mut()
+                .ok_or("invalid accounts table")?;
             let mut created = Vec::new();
             let result = (|| {
                 for (id, mut account, key) in entries {
                     validate_id(&id)?;
                     let replacing = replace.contains(&id);
                     if accounts.contains_key(&id) != replacing {
-                        return Err(if replacing { format!("account `{id}` no longer exists") } else { format!("account `{id}` already exists") });
+                        return Err(if replacing {
+                            format!("account `{id}` no longer exists")
+                        } else {
+                            format!("account `{id}` already exists")
+                        });
                     }
                     let was_inline = accounts.get(&id).is_some_and(Item::is_inline_table);
                     if let Some(key) = &key {
-                        let path = home.join("accounts").join(format!("{id}-{}.key", crate::util::uuid::v7()));
+                        let path = home
+                            .join("accounts")
+                            .join(format!("{id}-{}.key", crate::util::uuid::v7()));
                         account.key = None;
                         account.key_env = None;
                         account.keychain_service = None;
-                        account.key_file = Some(Path::new("accounts").join(path.file_name().unwrap()));
+                        account.key_file =
+                            Some(Path::new("accounts").join(path.file_name().unwrap()));
                         account.key_source = Some(KeySource::File);
-                        account.validate().map_err(|e| format!("account `{id}`: {e}"))?;
+                        account
+                            .validate()
+                            .map_err(|e| format!("account `{id}`: {e}"))?;
                         Self::publish_key(&path, key)?;
                         created.push(path);
                     } else {
-                        account.validate().map_err(|e| format!("account `{id}`: {e}"))?;
+                        account
+                            .validate()
+                            .map_err(|e| format!("account `{id}`: {e}"))?;
                     }
-                    let entry = toml_edit::ser::to_document(&account).map_err(|_| "cannot serialize account")?.into_table();
+                    let entry = toml_edit::ser::to_document(&account)
+                        .map_err(|_| "cannot serialize account")?
+                        .into_table();
                     let entry = if inline || accounts.is_dotted() || was_inline {
                         Item::Value(Value::InlineTable(entry.into_inline_table()))
-                    } else { Item::Table(entry) };
+                    } else {
+                        Item::Table(entry)
+                    };
                     accounts.insert(&id, entry);
                 }
                 Ok(())
             })();
             if let Err(e) = result {
-                for path in &created { let _ = std::fs::remove_file(path); }
+                for path in &created {
+                    let _ = std::fs::remove_file(path);
+                }
                 return Err(e);
             }
             written = created.clone();
@@ -690,28 +761,54 @@ impl AccountStore {
 
     /// Replace an existing definition under the same global lock as add/remove.
     /// The baseline prevents overwriting edits made while the wizard was open.
-    pub(crate) fn update_in(home: &Path, id: &str, baseline: &Account, edit: AccountEdit) -> Result<bool, String> {
+    pub(crate) fn update_in(
+        home: &Path,
+        id: &str,
+        baseline: &Account,
+        edit: AccountEdit,
+    ) -> Result<bool, String> {
         validate_id(id)?;
         let mut account = edit.apply(baseline)?;
-        let new_key = match edit.credential { CredentialEdit::NewFile(key) => Some(key), _ => None };
-        if new_key.is_none() && account == *baseline { return Ok(false); }
+        let new_key = match edit.credential {
+            CredentialEdit::NewFile(key) => Some(key),
+            _ => None,
+        };
+        if new_key.is_none() && account == *baseline {
+            return Ok(false);
+        }
         Self::edit_in(home, |doc| {
             use toml_edit::{Item, Value};
             let locked = Self::parse_file(&doc.to_string())?;
             let current = locked.accounts.get(id).ok_or("unknown account")?;
-            if current != baseline { return Err("account changed while the wizard was open; reopen it and retry".into()); }
+            if current != baseline {
+                return Err(
+                    "account changed while the wizard was open; reopen it and retry".into(),
+                );
+            }
             let inline = doc["accounts"].is_inline_table();
-            let accounts = doc["accounts"].as_table_like_mut().ok_or("invalid accounts table")?;
+            let accounts = doc["accounts"]
+                .as_table_like_mut()
+                .ok_or("invalid accounts table")?;
             let key_path = if new_key.is_some() {
-                let relative = Path::new("accounts").join(format!("{id}-{}.key", crate::util::uuid::v7()));
+                let relative =
+                    Path::new("accounts").join(format!("{id}-{}.key", crate::util::uuid::v7()));
                 account.key_file = Some(relative.clone());
                 Some(home.join(relative))
-            } else { None };
+            } else {
+                None
+            };
             account.validate()?;
-            let entry = toml_edit::ser::to_document(&account).map_err(|_| "cannot serialize account")?.into_table();
-            let entry = if inline || accounts.is_dotted() || accounts.get(id).is_some_and(Item::is_inline_table) {
+            let entry = toml_edit::ser::to_document(&account)
+                .map_err(|_| "cannot serialize account")?
+                .into_table();
+            let entry = if inline
+                || accounts.is_dotted()
+                || accounts.get(id).is_some_and(Item::is_inline_table)
+            {
                 Item::Value(Value::InlineTable(entry.into_inline_table()))
-            } else { Item::Table(entry) };
+            } else {
+                Item::Table(entry)
+            };
             accounts.insert(id, entry);
             if let (Some(path), Some(key)) = (&key_path, &new_key) {
                 Self::publish_key(path, key)?;
@@ -728,9 +825,13 @@ impl AccountStore {
     pub fn remove_in(home: &Path, id: &str) -> Result<(), String> {
         validate_id(id)?;
         Self::edit_in(home, |doc| {
-            doc.get_mut("accounts").and_then(|item| item.as_table_like_mut())
-                .and_then(|table| table.remove(id)).ok_or("unknown account")?;
-            if let Ok(path) = crate::discovery::cache_path(home, id) { let _ = std::fs::remove_file(path); }
+            doc.get_mut("accounts")
+                .and_then(|item| item.as_table_like_mut())
+                .and_then(|table| table.remove(id))
+                .ok_or("unknown account")?;
+            if let Ok(path) = crate::discovery::cache_path(home, id) {
+                let _ = std::fs::remove_file(path);
+            }
             Ok(Vec::new())
         })
     }
@@ -740,10 +841,18 @@ impl AccountStore {
     pub fn set_account_enabled(home: &Path, id: &str, enabled: bool) -> Result<(), String> {
         validate_id(id)?;
         Self::edit_in(home, |doc| {
-            let account = doc.get_mut("accounts").and_then(toml_edit::Item::as_table_like_mut)
-                .and_then(|t| t.get_mut(id)).ok_or("unknown account")?
-                .as_table_like_mut().ok_or("invalid account table")?;
-            set_toml_key(account, "enabled", Some((!enabled).then(|| toml_edit::Value::from(false))));
+            let account = doc
+                .get_mut("accounts")
+                .and_then(toml_edit::Item::as_table_like_mut)
+                .and_then(|t| t.get_mut(id))
+                .ok_or("unknown account")?
+                .as_table_like_mut()
+                .ok_or("invalid account table")?;
+            set_toml_key(
+                account,
+                "enabled",
+                Some((!enabled).then(|| toml_edit::Value::from(false))),
+            );
             Ok(Vec::new())
         })
     }
@@ -772,32 +881,55 @@ impl AccountStore {
             }
         }
         Self::edit_in(home, |doc| {
-            let item = doc.get_mut("accounts").and_then(Item::as_table_like_mut)
-                .and_then(|t| t.get_mut(id)).ok_or("unknown account")?;
-            let new_table = |inline: bool| if inline {
-                Item::Value(Value::InlineTable(InlineTable::new()))
-            } else {
-                Item::Table(Table::new())
+            let item = doc
+                .get_mut("accounts")
+                .and_then(Item::as_table_like_mut)
+                .and_then(|t| t.get_mut(id))
+                .ok_or("unknown account")?;
+            let new_table = |inline: bool| {
+                if inline {
+                    Item::Value(Value::InlineTable(InlineTable::new()))
+                } else {
+                    Item::Table(Table::new())
+                }
             };
             let inline = item.is_inline_table();
             let account = item.as_table_like_mut().ok_or("invalid account table")?;
             if !account.contains_key("models") {
                 let mut models = new_table(inline);
-                if let Item::Table(t) = &mut models { t.set_implicit(true); }
+                if let Item::Table(t) = &mut models {
+                    t.set_implicit(true);
+                }
                 account.insert("models", models);
             }
             let models_item = account.get_mut("models").ok_or("invalid models table")?;
             let inline = models_item.is_inline_table();
-            let models = models_item.as_table_like_mut().ok_or("invalid models table")?;
+            let models = models_item
+                .as_table_like_mut()
+                .ok_or("invalid models table")?;
             if !models.contains_key(model) {
                 models.insert(model, new_table(inline));
             }
-            let entry = models.get_mut(model).and_then(Item::as_table_like_mut).ok_or("invalid model table")?;
-            set_toml_key(entry, "enabled", enabled.map(|e| (!e).then(|| Value::from(false))));
-            set_toml_key(entry, "token_limit", token_limit.map(|n| {
-                (n > 0).then(|| Value::from(i64::try_from(n).unwrap_or(i64::MAX)))
-            }));
-            set_toml_key(entry, "period", period.map(|p| (!p.is_empty() && p != "month").then(|| Value::from(p))));
+            let entry = models
+                .get_mut(model)
+                .and_then(Item::as_table_like_mut)
+                .ok_or("invalid model table")?;
+            set_toml_key(
+                entry,
+                "enabled",
+                enabled.map(|e| (!e).then(|| Value::from(false))),
+            );
+            set_toml_key(
+                entry,
+                "token_limit",
+                token_limit
+                    .map(|n| (n > 0).then(|| Value::from(i64::try_from(n).unwrap_or(i64::MAX)))),
+            );
+            set_toml_key(
+                entry,
+                "period",
+                period.map(|p| (!p.is_empty() && p != "month").then(|| Value::from(p))),
+            );
             if entry.is_empty() {
                 models.remove(model);
             }
@@ -813,28 +945,37 @@ impl AccountStore {
         edit: impl FnOnce(&mut toml_edit::DocumentMut) -> Result<Vec<PathBuf>, String>,
     ) -> Result<(), String> {
         crate::profile::create_private_dir(home).map_err(|_| "cannot create nanopi home")?;
-        let _lock = crate::migration::lock_accounts(home).map_err(|_| "cannot lock accounts.toml")?;
+        let _lock =
+            crate::migration::lock_accounts(home).map_err(|_| "cannot lock accounts.toml")?;
         let path = home.join(FILE_NAME);
         let original = match path.symlink_metadata() {
-            Ok(meta) if meta.is_file() => Some(std::fs::read_to_string(&path).map_err(|_| "cannot read accounts.toml")?),
+            Ok(meta) if meta.is_file() => {
+                Some(std::fs::read_to_string(&path).map_err(|_| "cannot read accounts.toml")?)
+            }
             Ok(_) => return Err("accounts.toml must be a regular file, not a symlink".into()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(_) => return Err("cannot inspect accounts.toml".into()),
         };
         let body = original.as_deref().unwrap_or("");
         Self::parse_file(body)?;
-        let mut doc = body.parse::<toml_edit::DocumentMut>().map_err(|_| "invalid accounts.toml")?;
+        let mut doc = body
+            .parse::<toml_edit::DocumentMut>()
+            .map_err(|_| "invalid accounts.toml")?;
         let key_paths = edit(&mut doc)?;
         let result = (|| {
             let text = doc.to_string();
             Self::parse_file(&text)?;
             if let Some(body) = original {
-                crate::migration::backup_preserving_existing(&path, &body).map_err(|_| "cannot back up accounts.toml")?;
+                crate::migration::backup_preserving_existing(&path, &body)
+                    .map_err(|_| "cannot back up accounts.toml")?;
             }
-            crate::migration::publish(&path, &text, true).map_err(|_| "cannot save accounts.toml".into())
+            crate::migration::publish(&path, &text, true)
+                .map_err(|_| "cannot save accounts.toml".into())
         })();
         if result.is_err() {
-            for path in key_paths { let _ = std::fs::remove_file(path); }
+            for path in key_paths {
+                let _ = std::fs::remove_file(path);
+            }
         }
         result
     }

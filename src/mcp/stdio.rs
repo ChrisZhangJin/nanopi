@@ -51,10 +51,10 @@ use crate::mcp::framing::{self, Frame, Line, Partial};
 use crate::mcp::protocol::method::{CANCELLED, INITIALIZE};
 // Re-exported so `stdio::TransportError` keeps working for existing
 // importers; the type itself is shared with the HTTP transport.
-pub use crate::mcp::transport::TransportError;
 use crate::mcp::protocol::{
     error_code, Incoming, Notification, Request, RequestId, Response, ResponsePayload, RpcError,
 };
+pub use crate::mcp::transport::TransportError;
 
 /// Default ceiling on a single request. Generous because `tools/call`
 /// reaches real networks — a GitHub search or a browser automation step
@@ -336,7 +336,12 @@ impl StdioTransport {
         config: &ServerConfig,
         options: TransportOptions,
     ) -> Result<Self, TransportError> {
-        let ServerSpec::Stdio { command: program, args, env } = &config.spec else {
+        let ServerSpec::Stdio {
+            command: program,
+            args,
+            env,
+        } = &config.spec
+        else {
             // Unreachable through `Transport::connect`, which dispatches on
             // the spec; here so a direct caller gets an error, not a spawn
             // of nothing.
@@ -421,7 +426,11 @@ impl StdioTransport {
     }
 
     /// Send a request and wait for its reply, under the default timeout.
-    pub async fn request(&self, method: &str, params: Option<Value>) -> Result<Value, TransportError> {
+    pub async fn request(
+        &self,
+        method: &str,
+        params: Option<Value>,
+    ) -> Result<Value, TransportError> {
         self.request_with_timeout(method, params, self.options.request_timeout)
             .await
     }
@@ -477,7 +486,9 @@ impl StdioTransport {
             .insert(tokio::spawn(async move { write_line(&stdin, &line).await }));
         let written = match write.await {
             Ok(result) => result,
-            Err(join) => Err(TransportError::Closed(format!("the write task failed: {join}"))),
+            Err(join) => Err(TransportError::Closed(format!(
+                "the write task failed: {join}"
+            ))),
         };
         in_flight.write = None;
         if let Err(e) = written {
@@ -712,7 +723,12 @@ async fn read_stdout(
                 return;
             }
             Err(e) => {
-                close_with_stderr(&shared, stderr_drained, format!("reading from the server: {e}")).await;
+                close_with_stderr(
+                    &shared,
+                    stderr_drained,
+                    format!("reading from the server: {e}"),
+                )
+                .await;
                 return;
             }
         };
@@ -737,7 +753,10 @@ async fn read_stdout(
                 // line is the only thing that identifies the real cause
                 // — usually a wrapper script printing a banner, or a
                 // server that logged to stdout instead of stderr.
-                shared.diagnose(Source::Stdout, format!("not a JSON-RPC message ({e}): {line}"));
+                shared.diagnose(
+                    Source::Stdout,
+                    format!("not a JSON-RPC message ({e}): {line}"),
+                );
             }
         }
     }
@@ -841,7 +860,10 @@ async fn drain_stderr(
             Ok(Frame::TooLong) => {
                 shared.diagnose(
                     Source::Stderr,
-                    format!("(a stderr line over {} KiB was dropped)", MAX_STDERR_LINE / 1024),
+                    format!(
+                        "(a stderr line over {} KiB was dropped)",
+                        MAX_STDERR_LINE / 1024
+                    ),
                 );
                 match framing::skip_rest_of_line(&mut reader).await {
                     Ok(true) => continue,

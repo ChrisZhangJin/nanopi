@@ -156,9 +156,7 @@ impl Tool for GrepTool {
                 // ENOMEM) must not take the grep tool down with it when
                 // a working engine is compiled in.
                 Err(e) => {
-                    crate::note!(
-                        "grep: ripgrep failed ({e}) — falling back to built-in search"
-                    );
+                    crate::note!("grep: ripgrep failed ({e}) — falling back to built-in search");
                     matches.clear();
                     truncated = false;
                     search_builtin(
@@ -235,7 +233,13 @@ fn ripgrep_path() -> Option<&'static Path> {
 /// the argument vector without needing rg installed — the flags ARE the
 /// compatibility contract, and a silent drop of `--no-config` or
 /// `--sort` would not show up in output on a clean machine.
-fn ripgrep_args(pattern: &str, target: &str, ci: bool, all: bool, agents_glob: Option<&str>) -> Vec<String> {
+fn ripgrep_args(
+    pattern: &str,
+    target: &str,
+    ci: bool,
+    all: bool,
+    agents_glob: Option<&str>,
+) -> Vec<String> {
     let mut a: Vec<String> = [
         "--no-heading",
         "--line-number",

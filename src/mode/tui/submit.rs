@@ -229,14 +229,11 @@ pub(super) fn stage_pending_shown(app: &mut App) {
 /// a pending chat, if it differs from the prompt. Consumed when the
 /// turn actually starts; everything else drops it.
 pub(super) fn capture_pending_shown(app: &mut App, draft: &str) {
-    app.pending_chat_shown = app
-        .pending_chat_shown
-        .take()
-        .filter(|shown| {
-            // Trimmed the same way the prompt text is: a whitespace-only
-            // difference must not decide which form previews.
-            shown.trim() != draft.trim()
-        });
+    app.pending_chat_shown = app.pending_chat_shown.take().filter(|shown| {
+        // Trimmed the same way the prompt text is: a whitespace-only
+        // difference must not decide which form previews.
+        shown.trim() != draft.trim()
+    });
 }
 
 pub(super) fn submit_or_chat(app: &App, text: &str) -> KeyAction {
@@ -248,7 +245,10 @@ pub(super) fn submit_or_chat(app: &App, text: &str) -> KeyAction {
     // the goal, and send what came before it along with the first turn.
     if let Some((preamble, condition)) = split_inline_goal(t) {
         return match crate::goal::parse_args(&condition) {
-            Ok(crate::goal::GoalCmd::Set(condition)) => KeyAction::GoalInline { preamble, condition },
+            Ok(crate::goal::GoalCmd::Set(condition)) => KeyAction::GoalInline {
+                preamble,
+                condition,
+            },
             Ok(_) => KeyAction::StartTurn(t.to_string()),
             Err(msg) => KeyAction::GoalLoopUsage(format!("{msg}\n{}", crate::goal::USAGE)),
         };
@@ -281,7 +281,8 @@ pub(super) fn split_inline_goal(text: &str) -> Option<(String, String)> {
     let lines: Vec<&str> = text.lines().collect();
     let at = lines.iter().position(|l| {
         let l = l.trim_start();
-        l.strip_prefix("/goal").is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+        l.strip_prefix("/goal")
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
     })?;
     let first = lines[at].trim_start().strip_prefix("/goal").unwrap_or("");
     let mut condition = first.trim().to_string();
@@ -314,7 +315,10 @@ pub(super) const ACCOUNT_ID_SUBS: &[&str] = &["show", "edit", "remove", "delete"
 
 // The `/account` vocabulary exactly as the dispatcher accepts it.
 pub(super) const ACCOUNT_SUBS: &[(&str, &str)] = &[
-    ("list", "Show all accounts (no argument opens the settings panel)"),
+    (
+        "list",
+        "Show all accounts (no argument opens the settings panel)",
+    ),
     ("show", "Show one account"),
     ("add", "Add an account (wizard asks for the id if omitted)"),
     ("edit", "Edit an account"),
@@ -337,12 +341,20 @@ pub(super) struct ArgCandidateCache {
 
 /// Profile subcommands whose next argument names an existing profile.
 pub(super) fn profile_arg_sub(sub: &str) -> bool {
-    matches!(sub, "use" | "copy_as_new" | "edit" | "rename" | "mv" | "delete" | "rm")
+    matches!(
+        sub,
+        "use" | "copy_as_new" | "edit" | "rename" | "mv" | "delete" | "rm"
+    )
 }
 
 /// Every candidate for `<command> <sub> ` before partial-prefix filtering.
 /// This is the only place argument completion touches the filesystem.
-pub(super) fn slot_candidates(command: &str, sub: &str, home: Option<&std::path::Path>, active: &str) -> Vec<MenuItem<SlashCmd>> {
+pub(super) fn slot_candidates(
+    command: &str,
+    sub: &str,
+    home: Option<&std::path::Path>,
+    active: &str,
+) -> Vec<MenuItem<SlashCmd>> {
     if command == "/account" {
         // Read the map keys only; skip all account fields, including inline
         // credential values. Never resolve credentials or refresh discovery.
@@ -363,7 +375,9 @@ pub(super) fn slot_candidates(command: &str, sub: &str, home: Option<&std::path:
             })
             .collect();
     }
-    let names = home.map(crate::profile::list_in).unwrap_or_else(|| vec![crate::profile::DEFAULT.into()]);
+    let names = home
+        .map(crate::profile::list_in)
+        .unwrap_or_else(|| vec![crate::profile::DEFAULT.into()]);
     names.into_iter().filter(|name| {
         (sub != "copy_as_new" || home.is_some_and(|h| crate::profile::config_path_in(h, name).is_file())) && (!matches!(sub, "delete" | "rm")
             || home.is_some_and(|h| check_profile_delete(h, name, active).is_ok()))
@@ -383,7 +397,11 @@ pub(super) fn slot_candidates(command: &str, sub: &str, home: Option<&std::path:
 /// Complete the final token only, never flags or free-form/multiline arguments.
 /// Uncached form, for tests.
 #[cfg(test)]
-pub(super) fn argument_candidates(line: &str, home: Option<&std::path::Path>, active: &str) -> Option<(String, Vec<MenuItem<SlashCmd>>)> {
+pub(super) fn argument_candidates(
+    line: &str,
+    home: Option<&std::path::Path>,
+    active: &str,
+) -> Option<(String, Vec<MenuItem<SlashCmd>>)> {
     argument_candidates_cached(line, home, active, &mut None)
 }
 
@@ -442,22 +460,33 @@ pub(super) fn argument_candidates_cached(
             *cache = None;
             return account.then_some((prefix, Vec::new()));
         }
-        let key = (command.to_owned(), sub.to_owned(), home.map(|h| h.to_path_buf()), active.to_owned());
+        let key = (
+            command.to_owned(),
+            sub.to_owned(),
+            home.map(|h| h.to_path_buf()),
+            active.to_owned(),
+        );
         if cache.as_ref().map_or(true, |c| c.key != key) {
             let items = slot_candidates(command, sub, home, active);
             *cache = Some(ArgCandidateCache { key, items });
         }
-        let items: Vec<_> = cache.as_ref().map_or(&[][..], |c| &c.items[..]).iter()
+        let items: Vec<_> = cache
+            .as_ref()
+            .map_or(&[][..], |c| &c.items[..])
+            .iter()
             .filter(|item| item.label.starts_with(partial))
             .cloned()
             .collect();
         return (account || !items.is_empty()).then_some((prefix, items));
     }
     *cache = None;
-    let items: Vec<_> = subs.iter()
+    let items: Vec<_> = subs
+        .iter()
         .filter(|(name, _)| {
             name.starts_with(rest)
-                || (account && *name == "remove" && ["delete", "rm"].iter().any(|alias| alias.starts_with(rest)))
+                || (account
+                    && *name == "remove"
+                    && ["delete", "rm"].iter().any(|alias| alias.starts_with(rest)))
         })
         .map(|&(name, desc)| MenuItem::new(name, desc, cmd.clone()))
         .collect();
@@ -470,7 +499,17 @@ pub(super) fn argument_candidates_cached(
 /// the built-in list — mirrors PI's autocomplete provider
 /// (interactive-mode.ts:649-661).
 pub(super) fn sync_palette(app: &mut App) {
-    if app.base_confirm.is_some() || app.profile_delete.is_some() || app.profile_wizard.is_some() || app.account_editor.is_some() || app.backup_prompt.is_some() || app.backup_import.is_some() || app.profile_editor.is_some() || app.account_panel.is_some() || app.profile_picker.is_some() || app.ask_user.is_some() {
+    if app.base_confirm.is_some()
+        || app.profile_delete.is_some()
+        || app.profile_wizard.is_some()
+        || app.account_editor.is_some()
+        || app.backup_prompt.is_some()
+        || app.backup_import.is_some()
+        || app.profile_editor.is_some()
+        || app.account_panel.is_some()
+        || app.profile_picker.is_some()
+        || app.ask_user.is_some()
+    {
         app.palette = None;
         app.palette_arg_prefix = None;
         app.palette_arg_cache = None;
@@ -506,18 +545,26 @@ pub(super) fn sync_palette(app: &mut App) {
     // filesystem path. `␣/sessions` (leading whitespace stays
     // meaningless) and `/image /tmp/x.png` (only the FIRST token is
     // judged) still open the palette.
-    let first_token = first_line.strip_prefix('/').and_then(|r| r.split_whitespace().next());
+    let first_token = first_line
+        .strip_prefix('/')
+        .and_then(|r| r.split_whitespace().next());
     let command_shaped = first_token.map_or(true, looks_like_command_word);
-    if let Some((prefix, items)) = (first_line.starts_with('/') && command_shaped && !full.contains('\n'))
-        .then(|| {
-            let active = if first_token == Some("account") {
-                app.account_id.clone()
-            } else {
-                crate::profile::current()
-            };
-            argument_candidates_cached(first_line, crate::paths::nanopi_home().as_deref(), &active, &mut app.palette_arg_cache)
-        })
-        .flatten()
+    if let Some((prefix, items)) =
+        (first_line.starts_with('/') && command_shaped && !full.contains('\n'))
+            .then(|| {
+                let active = if first_token == Some("account") {
+                    app.account_id.clone()
+                } else {
+                    crate::profile::current()
+                };
+                argument_candidates_cached(
+                    first_line,
+                    crate::paths::nanopi_home().as_deref(),
+                    &active,
+                    &mut app.palette_arg_cache,
+                )
+            })
+            .flatten()
     {
         app.palette = Some(MenuState::new(items));
         app.palette_arg_prefix = Some(prefix);

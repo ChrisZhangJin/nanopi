@@ -127,7 +127,10 @@ pub(crate) const SCHEDULE_TASK_GUIDELINE: &str = "When something has to be done 
 pub(crate) const LONG_JOB_GUIDELINE: &str = "For a command expected to take more than 1–2 minutes (full test suite, release build, packaging), start it with job_start, tell the user it is running in the background and roughly how long it will take, then end your turn. The completion notification arrives on its own and starts a new turn: then read the result with job_output and continue the original plan. Do not hold the turn with a long job_wait. Short commands can still use job_wait or bash directly.";
 
 /// Give fresh Economy workers focused verification guidance in their brief.
-pub(crate) fn with_worker_verification(task: &str, preference: Option<crate::config::WorkPreference>) -> String {
+pub(crate) fn with_worker_verification(
+    task: &str,
+    preference: Option<crate::config::WorkPreference>,
+) -> String {
     if preference == Some(crate::config::WorkPreference::Economy) {
         format!("{task}\n\nVerification (Economy): run only targeted checks relevant to this brief. \
                  Do not run the full suite unless explicitly required by the task. Report which checks you ran.")
@@ -348,14 +351,22 @@ Current working directory: {cwd_str}"
 /// chosen by configuration and code, never by the orchestrator.
 pub fn worker_roster(routing: &crate::worker_routing::WorkerRouting) -> String {
     let own = routing.default_is_own();
-    let default = if own && routing.preference.is_none() { format!("`{}`, your own model", routing.default_id) } else { format!("`{}`", routing.default_id) };
+    let default = if own && routing.preference.is_none() {
+        format!("`{}`, your own model", routing.default_id)
+    } else {
+        format!("`{}`", routing.default_id)
+    };
     if own && !routing.has_choice() {
         return format!(
             "\n\nWorker models (default {default}): no alternate models available.\n{}",
-            highest_difficulty_line(routing.highest_difficulty(None, |m| routing.gate(m).is_none()))
+            highest_difficulty_line(
+                routing.highest_difficulty(None, |m| routing.gate(m).is_none())
+            )
         );
     }
-    let title = routing.preference.map_or_else(|| format!("default {default}"), |p| p.label().into());
+    let title = routing
+        .preference
+        .map_or_else(|| format!("default {default}"), |p| p.label().into());
     let outcomes = crate::worker_routing::load_outcomes(chrono::Utc::now().timestamp_millis());
     worker_roster_table(routing, &title, &outcomes)
 }
@@ -365,29 +376,55 @@ pub fn worker_roster(routing: &crate::worker_routing::WorkerRouting) -> String {
 /// a global account/model switch or an exhausted token quota are left out
 /// (`crate::account_gate`) and only counted.
 pub(crate) fn worker_roster_table(
-    routing: &crate::worker_routing::WorkerRouting, title: &str, outcomes: &[crate::stats::outcome::OutcomeAgg],
+    routing: &crate::worker_routing::WorkerRouting,
+    title: &str,
+    outcomes: &[crate::stats::outcome::OutcomeAgg],
 ) -> String {
     use std::fmt::Write;
     let mut out = format!("\n\nWorker models ({title}):\n\nmodel | tier | cost score | speed score | context | tags | success\n--- | --- | --- | --- | --- | --- | ---\n");
-    let (listed, gated): (Vec<_>, Vec<_>) = routing.models.iter().partition(|m| routing.gate(m).is_none());
+    let (listed, gated): (Vec<_>, Vec<_>) = routing
+        .models
+        .iter()
+        .partition(|m| routing.gate(m).is_none());
     for (i, m) in listed.into_iter().enumerate() {
-        let detail = if i < 12 { crate::worker_routing::describe(m) } else { "– | – | – | – | –".into() };
+        let detail = if i < 12 {
+            crate::worker_routing::describe(m)
+        } else {
+            "– | – | – | – | –".into()
+        };
         let success = crate::worker_routing::model_success(m, outcomes)
             .map_or_else(|| "-".to_string(), |(p, n)| format!("{p:.2} (n={n})"));
         let _ = writeln!(out, "`{}` | {detail} | {success}", m.id);
     }
     if !gated.is_empty() {
-        let _ = writeln!(out, "({} more model(s) are disabled or out of token quota and take no work.)", gated.len());
+        let _ = writeln!(
+            out,
+            "({} more model(s) are disabled or out of token quota and take no work.)",
+            gated.len()
+        );
     }
     let policy = match routing.preference {
-        Some(crate::config::WorkPreference::Economy) => "Economy prefers the cheapest workers that still succeed.",
-        Some(crate::config::WorkPreference::HighQuality) => "High Quality prefers the strongest workers (tier and measured success).",
-        Some(crate::config::WorkPreference::Auto) if routing.auto_random => "Auto picks at random among eligible workers.",
-        Some(crate::config::WorkPreference::Auto) => "Auto balances measured success, cost and speed, and tries others now and then.",
+        Some(crate::config::WorkPreference::Economy) => {
+            "Economy prefers the cheapest workers that still succeed."
+        }
+        Some(crate::config::WorkPreference::HighQuality) => {
+            "High Quality prefers the strongest workers (tier and measured success)."
+        }
+        Some(crate::config::WorkPreference::Auto) if routing.auto_random => {
+            "Auto picks at random among eligible workers."
+        }
+        Some(crate::config::WorkPreference::Auto) => {
+            "Auto balances measured success, cost and speed, and tries others now and then."
+        }
         None => "Fixed routing: configured overrides, agent files and the worker default decide.",
     };
-    let _ = writeln!(out, "{policy} You do not choose worker models; describe the task well instead.");
-    out.push_str(&highest_difficulty_line(routing.highest_difficulty(None, |m| routing.gate(m).is_none())));
+    let _ = writeln!(
+        out,
+        "{policy} You do not choose worker models; describe the task well instead."
+    );
+    out.push_str(&highest_difficulty_line(
+        routing.highest_difficulty(None, |m| routing.gate(m).is_none()),
+    ));
     out
 }
 
@@ -400,7 +437,9 @@ pub fn highest_difficulty_line(best: Option<crate::agent::difficulty::Difficulty
             d.as_str(),
             d.max_steps()
         ),
-        None => "Highest task difficulty available now: none (no worker model is available).\n".into(),
+        None => {
+            "Highest task difficulty available now: none (no worker model is available).\n".into()
+        }
     }
 }
 

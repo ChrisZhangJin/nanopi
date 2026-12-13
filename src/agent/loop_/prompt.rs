@@ -84,16 +84,16 @@ impl Agent {
             let session_id = self.session_id.to_string();
             let cwd = self.cwd.clone();
             deliver_boxed(&self.event_subscribers, HookEvent::BeforeAgentStart, || {
-                    event_payload_json(
-                        HookEvent::BeforeAgentStart,
-                        Some(&turn_label),
-                        None,
-                        &arguments,
-                        &cwd,
-                        Some(&session_id),
-                    )
-                })
-                .await;
+                event_payload_json(
+                    HookEvent::BeforeAgentStart,
+                    Some(&turn_label),
+                    None,
+                    &arguments,
+                    &cwd,
+                    Some(&session_id),
+                )
+            })
+            .await;
             if let Some(reason) = blocked {
                 let marker = format!("[BeforeAgentStart hook blocked the turn: {reason}]");
                 let _ = tx
@@ -167,16 +167,16 @@ impl Agent {
             let session_id = self.session_id.to_string();
             let cwd = self.cwd.clone();
             deliver_boxed(&self.event_subscribers, HookEvent::Input, || {
-                    event_payload_json(
-                        HookEvent::Input,
-                        Some(""),
-                        None,
-                        &arguments,
-                        &cwd,
-                        Some(&session_id),
-                    )
-                })
-                .await;
+                event_payload_json(
+                    HookEvent::Input,
+                    Some(""),
+                    None,
+                    &arguments,
+                    &cwd,
+                    Some(&session_id),
+                )
+            })
+            .await;
             if let Some(reason) = blocked {
                 // NOT bracketed: both renderers wrap `AgentEvent::Error`
                 // in `[error: …]` themselves, so a self-bracketing
@@ -241,6 +241,9 @@ impl Agent {
             }
             effective_msg = expansion.expanded_text;
         }
-        Ok(PromptPlan::Submit { effective_msg, skill })
+        Ok(PromptPlan::Submit {
+            effective_msg,
+            skill,
+        })
     }
 }

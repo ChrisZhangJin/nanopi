@@ -72,7 +72,9 @@ pub struct ManagerOptions {
 
 impl Default for ManagerOptions {
     fn default() -> Self {
-        Self { startup_deadline: STARTUP_DEADLINE }
+        Self {
+            startup_deadline: STARTUP_DEADLINE,
+        }
     }
 }
 
@@ -261,7 +263,10 @@ impl McpManager {
 
     /// A manager for a session that must not connect, remembering why.
     fn disabled(reason: &'static str) -> Self {
-        Self { disabled: Some(reason), ..Self::empty() }
+        Self {
+            disabled: Some(reason),
+            ..Self::empty()
+        }
     }
 
     /// The one startup call: decide whether this session connects, load
@@ -323,7 +328,12 @@ impl McpManager {
 
         for (cfg, result) in configs.iter().zip(results) {
             let endpoint = endpoint_of(cfg);
-            let BringUp { client, tools, reason, reason_full } = result;
+            let BringUp {
+                client,
+                tools,
+                reason,
+                reason_full,
+            } = result;
 
             let mut skipped: Vec<String> = Vec::new();
             let mut tool_names: Vec<String> = Vec::new();
@@ -341,9 +351,11 @@ impl McpManager {
                         continue;
                     }
                     taken.insert(name.clone(), format!("{:?} of \"{}\"", def.name, cfg.name));
-                    manager
-                        .tools
-                        .push(Arc::new(McpTool::new(client.clone(), endpoint.clone(), def)));
+                    manager.tools.push(Arc::new(McpTool::new(
+                        client.clone(),
+                        endpoint.clone(),
+                        def,
+                    )));
                     tool_names.push(name);
                 }
             }
@@ -365,7 +377,11 @@ impl McpManager {
                     cfg.name,
                     skipped.len(),
                     shown.join(", "),
-                    if more > 0 { format!(" and {more} more") } else { String::new() }
+                    if more > 0 {
+                        format!(" and {more} more")
+                    } else {
+                        String::new()
+                    }
                 ));
             }
 
@@ -416,9 +432,10 @@ impl McpManager {
                     ConnectionState::Ready => {
                         (ServerState::Connected, s.startup_reason_full.clone())
                     }
-                    ConnectionState::Connecting => {
-                        (ServerState::Connecting, Some("still connecting".to_string()))
-                    }
+                    ConnectionState::Connecting => (
+                        ServerState::Connecting,
+                        Some("still connecting".to_string()),
+                    ),
                     ConnectionState::Failed { reason } => (
                         ServerState::Failed,
                         Some(first_line(&reason, REASON_FULL_CHARS)),
@@ -500,7 +517,10 @@ impl McpManager {
             .iter()
             .filter_map(|s| s.client.as_ref())
             .map(|c| c.shutdown());
-        if tokio::time::timeout(SHUTDOWN_BUDGET, join_all(stops)).await.is_ok() {
+        if tokio::time::timeout(SHUTDOWN_BUDGET, join_all(stops))
+            .await
+            .is_ok()
+        {
             self.stopped.store(true, Ordering::SeqCst);
         }
     }
@@ -555,7 +575,8 @@ impl McpManager {
         let pending: Vec<_> = ready().filter_map(|c| c.abandon()).collect();
         let deadline = std::time::Instant::now() + DELETE_TIMEOUT + Duration::from_millis(250);
         for done in pending {
-            let _ = done.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()));
+            let _ =
+                done.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()));
         }
     }
 
@@ -616,14 +637,14 @@ async fn bring_up(cfg: &ServerConfig, deadline: Instant, budget: Duration) -> Br
                     )),
                 ),
             },
-            ConnectionState::Failed { reason } => {
-                (client, Vec::new(), Some(first_line(&reason, REASON_FULL_CHARS)))
-            }
-            ConnectionState::Connecting => (
+            ConnectionState::Failed { reason } => (
                 client,
                 Vec::new(),
-                Some("still connecting".to_string()),
+                Some(first_line(&reason, REASON_FULL_CHARS)),
             ),
+            ConnectionState::Connecting => {
+                (client, Vec::new(), Some("still connecting".to_string()))
+            }
         }
     };
 

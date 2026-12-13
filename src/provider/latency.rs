@@ -155,12 +155,17 @@ impl Provider for Timed {
     ) -> Result<Usage, String> {
         let home = self.home.clone();
         let (account, model) = (self.account.clone(), self.model.clone());
-        let context = |err: String| format!("{err} (account `{}`, model `{}`)", self.account, self.model);
+        let context =
+            |err: String| format!("{err} (account `{}`, model `{}`)", self.account, self.model);
         let blocked = tokio::task::spawn_blocking(move || {
-            if let Some(path) = crate::profile::current_config_path().filter(|_| crate::paths::nanopi_home().as_deref() == Some(home.as_path())) {
+            if let Some(path) = crate::profile::current_config_path()
+                .filter(|_| crate::paths::nanopi_home().as_deref() == Some(home.as_path()))
+            {
                 let cfg = crate::config::load_profile_config(&path)
                     .map_err(|_| "cannot read active profile's model restrictions".to_string())?;
-                if let Some(reason) = crate::config::disabled_model(&cfg.disabled_models, &account, &model) {
+                if let Some(reason) =
+                    crate::config::disabled_model(&cfg.disabled_models, &account, &model)
+                {
                     return Err(reason);
                 }
             }
@@ -168,7 +173,9 @@ impl Provider for Timed {
                 return Err(reason);
             }
             Ok(())
-        }).await.map_err(|_| "could not check provider availability".to_string())?;
+        })
+        .await
+        .map_err(|_| "could not check provider availability".to_string())?;
         blocked.map_err(context)?;
         let started = super::health::now();
         let start = Instant::now();
@@ -176,7 +183,8 @@ impl Provider for Timed {
         let stream = async {
             // The adapters report headers / body / retry timing into this
             // scope for the cross-session response statistics.
-            let (result, timing) = crate::stats::model_response::collect(self.inner.stream_turn(ctx, relay)).await;
+            let (result, timing) =
+                crate::stats::model_response::collect(self.inner.stream_turn(ctx, relay)).await;
             (result, start.elapsed(), timing)
         };
         let forward = async {
@@ -198,19 +206,32 @@ impl Provider for Timed {
             let (home, id) = (self.home.clone(), self.id.clone());
             let (account, model) = (self.account.clone(), self.model.clone());
             let result_ok = result.is_ok();
-            let kind = result.as_ref().err().map(|err| super::ErrorKind::classify(err));
-            let diag = result.as_ref().err().map(|err| super::Diagnostic::from_error(err)).unwrap_or_default();
+            let kind = result
+                .as_ref()
+                .err()
+                .map(|err| super::ErrorKind::classify(err));
+            let diag = result
+                .as_ref()
+                .err()
+                .map(|err| super::Diagnostic::from_error(err))
+                .unwrap_or_default();
             // Await best effort writes so workers don't exit before publishing.
             let _ = tokio::task::spawn_blocking(move || {
                 let _ = super::health::observe_detail(&home, &account, &model, started, kind, diag);
-                if kind.is_none() { let _ = record(&home, &id, visible, complete); }
-                let _ = crate::stats::model_response::record(&home, crate::stats::model_response::Sample {
-                    model: id,
-                    ok: result_ok,
-                    total_ms: u64::try_from(complete.as_millis()).unwrap_or(u64::MAX),
-                    timing,
-                });
-            }).await;
+                if kind.is_none() {
+                    let _ = record(&home, &id, visible, complete);
+                }
+                let _ = crate::stats::model_response::record(
+                    &home,
+                    crate::stats::model_response::Sample {
+                        model: id,
+                        ok: result_ok,
+                        total_ms: u64::try_from(complete.as_millis()).unwrap_or(u64::MAX),
+                        timing,
+                    },
+                );
+            })
+            .await;
         }
         result.map_err(context)
     }

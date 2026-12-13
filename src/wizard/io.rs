@@ -23,8 +23,7 @@ pub fn write_key_file(path: &Path, key: &str) -> anyhow::Result<()> {
     }
     #[cfg(not(unix))]
     {
-        std::fs::write(path, key)
-            .with_context(|| format!("write {}", path.display()))?;
+        std::fs::write(path, key).with_context(|| format!("write {}", path.display()))?;
     }
     Ok(())
 }
@@ -70,9 +69,7 @@ pub(super) fn read_line(prompt: &str) -> anyhow::Result<String> {
     print!("{prompt}");
     io::stdout().flush().ok();
     let mut buf = String::new();
-    let n = io::stdin()
-        .read_line(&mut buf)
-        .context("read stdin")?;
+    let n = io::stdin().read_line(&mut buf).context("read stdin")?;
     if n == 0 {
         // EOF — closed stdin (pipe finished, ^D). Bail so callers'
         // "required" retry loops don't spin forever on empty reads.
@@ -114,11 +111,17 @@ pub struct WizardDraft {
 /// Very small TOML reader for the 4 known keys. Missing file → empty draft.
 pub(super) fn load_draft(path: &Path) -> WizardDraft {
     let mut d = WizardDraft::default();
-    let Ok(s) = std::fs::read_to_string(path) else { return d };
+    let Ok(s) = std::fs::read_to_string(path) else {
+        return d;
+    };
     for line in s.lines() {
         let line = line.trim();
-        if line.is_empty() || line.starts_with('#') { continue; }
-        let Some((k, v)) = line.split_once('=') else { continue };
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
         let k = k.trim();
         let v = v.trim().trim_matches('"').to_string();
         match k {
@@ -140,15 +143,26 @@ pub(super) fn save_draft(path: &Path, d: &WizardDraft) -> anyhow::Result<()> {
     }
     let mut s = String::new();
     s.push_str("# nanopi wizard draft — deleted on successful config write\n");
-    if let Some(v) = &d.base_url { s.push_str(&format!("base_url = {}\n", toml_escape(v))); }
-    if let Some(v) = &d.api_kind { s.push_str(&format!("api_kind = {}\n", toml_escape(v))); }
-    if let Some(v) = &d.model { s.push_str(&format!("model = {}\n", toml_escape(v))); }
-    if let Some(v) = &d.api_key { s.push_str(&format!("api_key = {}\n", toml_escape(v))); }
+    if let Some(v) = &d.base_url {
+        s.push_str(&format!("base_url = {}\n", toml_escape(v)));
+    }
+    if let Some(v) = &d.api_kind {
+        s.push_str(&format!("api_kind = {}\n", toml_escape(v)));
+    }
+    if let Some(v) = &d.model {
+        s.push_str(&format!("model = {}\n", toml_escape(v)));
+    }
+    if let Some(v) = &d.api_key {
+        s.push_str(&format!("api_key = {}\n", toml_escape(v)));
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         let mut f = std::fs::OpenOptions::new()
-            .write(true).create(true).truncate(true).mode(0o600)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
             .open(path)
             .with_context(|| format!("open {} for write", path.display()))?;
         f.write_all(s.as_bytes())
@@ -156,8 +170,7 @@ pub(super) fn save_draft(path: &Path, d: &WizardDraft) -> anyhow::Result<()> {
     }
     #[cfg(not(unix))]
     {
-        std::fs::write(path, s)
-            .with_context(|| format!("write {}", path.display()))?;
+        std::fs::write(path, s).with_context(|| format!("write {}", path.display()))?;
     }
     Ok(())
 }

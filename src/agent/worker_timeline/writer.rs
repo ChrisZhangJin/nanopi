@@ -107,7 +107,11 @@ impl Default for TimelineWriter {
 impl std::fmt::Debug for TimelineWriter {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match &self.inner {
-            Some(i) => f.debug_struct("TimelineWriter").field("dir", &i.dir).field("proc", &i.proc).finish(),
+            Some(i) => f
+                .debug_struct("TimelineWriter")
+                .field("dir", &i.dir)
+                .field("proc", &i.proc)
+                .finish(),
             None => f.write_str("TimelineWriter(inactive)"),
         }
     }
@@ -123,7 +127,9 @@ pub(super) static GLOBAL: OnceLock<TimelineWriter> = OnceLock::new();
 /// Bounded: at most `budget`, then give up (the summary is partial). A no-op
 /// when the writer was never started — it never starts one.
 pub fn shutdown(budget: Duration) -> bool {
-    let Some(writer) = GLOBAL.get() else { return true };
+    let Some(writer) = GLOBAL.get() else {
+        return true;
+    };
     if !writer.active() {
         return true;
     }
@@ -137,21 +143,28 @@ pub fn shutdown(budget: Duration) -> bool {
         if writer.flush_within(left) {
             return true;
         }
-        std::thread::sleep(Duration::from_millis(20).min(deadline.saturating_duration_since(Instant::now())));
+        std::thread::sleep(
+            Duration::from_millis(20).min(deadline.saturating_duration_since(Instant::now())),
+        );
     }
 }
 
 /// The supervisor-side writers, one per worker directory ([`TimelineWriter::for_dir`]).
 pub(super) fn dir_writers() -> std::sync::MutexGuard<'static, HashMap<PathBuf, TimelineWriter>> {
     static DIRS: OnceLock<Mutex<HashMap<PathBuf, TimelineWriter>>> = OnceLock::new();
-    DIRS.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap_or_else(|e| e.into_inner())
+    DIRS.get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
 }
 
 /// `(proc, next seq)` of evicted supervisor writers, per directory: a few
 /// dozen bytes each instead of a thread.
 pub(super) fn retired_identities() -> std::sync::MutexGuard<'static, HashMap<PathBuf, (Id, u64)>> {
     static RETIRED: OnceLock<Mutex<HashMap<PathBuf, (Id, u64)>>> = OnceLock::new();
-    RETIRED.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap_or_else(|e| e.into_inner())
+    RETIRED
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
 }
 
 /// A cached writer whose run ended is evicted after this much quiet.
@@ -168,11 +181,17 @@ pub(super) const EVICT_IDLE: Duration = Duration::from_secs(600);
 /// producer can appear after the check. Returns whether the thread may exit.
 pub(super) fn evict_if_unused(inner: &Arc<Inner>) -> bool {
     let mut map = dir_writers();
-    let ours = map.get(&inner.dir).and_then(|w| w.inner.as_ref()).is_some_and(|i| Arc::ptr_eq(i, inner));
+    let ours = map
+        .get(&inner.dir)
+        .and_then(|w| w.inner.as_ref())
+        .is_some_and(|i| Arc::ptr_eq(i, inner));
     // 2 = the cache entry + this thread's own reference.
     if ours && Arc::strong_count(inner) == 2 {
         map.remove(&inner.dir);
-        retired_identities().insert(inner.dir.clone(), (inner.proc, inner.seq.load(Ordering::Relaxed)));
+        retired_identities().insert(
+            inner.dir.clone(),
+            (inner.proc, inner.seq.load(Ordering::Relaxed)),
+        );
         return true;
     }
     false
@@ -198,9 +217,11 @@ impl TimelineWriter {
     /// has no supervisor-provided writer, so use its archive directly.
     pub(crate) fn for_worker_archive(dir: &Path) -> Self {
         let worker = Self::global();
-        if worker.inner.as_ref().is_some_and(|inner| {
-            fs::canonicalize(&inner.dir).is_ok_and(|path| path == dir)
-        }) {
+        if worker
+            .inner
+            .as_ref()
+            .is_some_and(|inner| fs::canonicalize(&inner.dir).is_ok_and(|path| path == dir))
+        {
             worker
         } else {
             Self::for_dir(dir)
@@ -225,7 +246,12 @@ impl TimelineWriter {
                 // already placed by the earlier `run_start`) and `seq`
                 // continuing above the last one, so `(proc, seq)` stays unique.
                 let retired = retired_identities().remove(&dir);
-                let writer = Self::start_seeded(dir, Caps::default(), retired.map(|(proc, _)| (Some(proc), None)), false);
+                let writer = Self::start_seeded(
+                    dir,
+                    Caps::default(),
+                    retired.map(|(proc, _)| (Some(proc), None)),
+                    false,
+                );
                 if let (Some(inner), Some((_, seq))) = (&writer.inner, retired) {
                     inner.seq.store(seq, Ordering::Relaxed);
                 }
@@ -253,7 +279,12 @@ impl TimelineWriter {
         Self::start_seeded(dir, Caps::default(), adopted_identity(), true)
     }
 
-    pub(super) fn start_seeded(dir: PathBuf, caps: Caps, adopted: Option<(Option<Id>, Option<Id>)>, live: bool) -> Self {
+    pub(super) fn start_seeded(
+        dir: PathBuf,
+        caps: Caps,
+        adopted: Option<(Option<Id>, Option<Id>)>,
+        live: bool,
+    ) -> Self {
         let (proc, dispatch) = adopted.unwrap_or_default();
         let (tx, rx) = mpsc::sync_channel(QUEUE);
         let inner = Arc::new(Inner {
@@ -521,11 +552,15 @@ impl TimelineWriter {
     /// pool, so a tokio worker is never parked for up to a second (finding 22).
     pub async fn flush_async(&self) -> bool {
         let writer = self.clone();
-        tokio::task::spawn_blocking(move || writer.flush()).await.unwrap_or(false)
+        tokio::task::spawn_blocking(move || writer.flush())
+            .await
+            .unwrap_or(false)
     }
 
     pub(super) fn flush_within(&self, wait: Duration) -> bool {
-        let Some(inner) = &self.inner else { return true };
+        let Some(inner) = &self.inner else {
+            return true;
+        };
         let (tx, rx) = mpsc::channel();
         if inner.tx.try_send(Msg::Flush(tx)).is_err() {
             return false;
@@ -535,13 +570,17 @@ impl TimelineWriter {
 
     /// Cumulative number of failed enqueues/writes in this process.
     pub fn dropped(&self) -> u64 {
-        self.inner.as_ref().map_or(0, |i| i.dropped.load(Ordering::Relaxed))
+        self.inner
+            .as_ref()
+            .map_or(0, |i| i.dropped.load(Ordering::Relaxed))
     }
 
     /// Cumulative number of lines the journal cap skipped on purpose. Kept
     /// apart from [`Self::dropped`]: a capped run lost nothing it promised.
     pub fn cap_rejected(&self) -> u64 {
-        self.inner.as_ref().map_or(0, |i| i.cap_rejected.load(Ordering::Relaxed))
+        self.inner
+            .as_ref()
+            .map_or(0, |i| i.cap_rejected.load(Ordering::Relaxed))
     }
 }
 
@@ -633,7 +672,9 @@ impl SpanGuard {
         if !self.active {
             return;
         }
-        let Some(inner) = &self.writer.inner else { return };
+        let Some(inner) = &self.writer.inner else {
+            return;
+        };
         let mut line = inner.line(Kind::Begin);
         line.id = Some(self.id);
         line.ph = Some(self.phase);
@@ -647,7 +688,9 @@ impl SpanGuard {
         if !self.active {
             return;
         }
-        let Some(inner) = &self.writer.inner else { return };
+        let Some(inner) = &self.writer.inner else {
+            return;
+        };
         let mut line = inner.line(Kind::End);
         self.ids.apply(&mut line);
         line.id = Some(self.id);
@@ -681,7 +724,9 @@ impl SpanGuard {
             return false;
         }
         self.last_progress.set(now);
-        let Some(inner) = &writer.inner else { return false };
+        let Some(inner) = &writer.inner else {
+            return false;
+        };
         let mut line = inner.line(Kind::Progress);
         self.ids.apply(&mut line);
         line.id = Some(self.id);
@@ -703,7 +748,9 @@ impl Drop for SpanGuard {
         if !self.active {
             return;
         }
-        let Some(inner) = &self.writer.inner else { return };
+        let Some(inner) = &self.writer.inner else {
+            return;
+        };
         let mut line = inner.line(Kind::End);
         self.ids.apply(&mut line);
         line.id = Some(self.id);
@@ -749,7 +796,9 @@ impl ProgressHandle {
         {
             return;
         }
-        let Some(inner) = &self.writer.inner else { return };
+        let Some(inner) = &self.writer.inner else {
+            return;
+        };
         let mut line = inner.line(Kind::Progress);
         self.ids.apply(&mut line);
         line.id = Some(self.id);
@@ -780,6 +829,9 @@ pub async fn scope_command<F: std::future::Future>(handle: ProgressHandle, f: F)
 /// one relaxed atomic load.
 pub fn command_output(out_bytes: u64) {
     let _ = COMMAND_SPAN.try_with(|handle| {
-        handle.progress(Fields { out_bytes: Some(out_bytes), ..Fields::default() });
+        handle.progress(Fields {
+            out_bytes: Some(out_bytes),
+            ..Fields::default()
+        });
     });
 }

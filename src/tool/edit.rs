@@ -60,8 +60,7 @@ impl Tool for EditTool {
         let expected = parse_expected_version(&args)?;
 
         // Resolve path with cwd boundary check.
-        let abs = crate::tool::resolve_in_cwd(&ctx.cwd, path_str)
-            .map_err(ToolError::Execution)?;
+        let abs = crate::tool::resolve_in_cwd(&ctx.cwd, path_str).map_err(ToolError::Execution)?;
 
         // Stale-write guard (ISO-03).
         file_state::global()

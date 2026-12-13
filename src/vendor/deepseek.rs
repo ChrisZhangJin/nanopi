@@ -9,9 +9,15 @@ use serde_json::{json, Value};
 pub struct DeepSeekVendor;
 
 impl Vendor for DeepSeekVendor {
-    fn id(&self) -> &'static str { "deepseek" }
-    fn transport(&self) -> ApiKind { ApiKind::Openai }
-    fn default_base_url(&self) -> Option<&'static str> { Some("https://api.deepseek.com") }
+    fn id(&self) -> &'static str {
+        "deepseek"
+    }
+    fn transport(&self) -> ApiKind {
+        ApiKind::Openai
+    }
+    fn default_base_url(&self) -> Option<&'static str> {
+        Some("https://api.deepseek.com")
+    }
     fn supports_thinking(&self, model: &str) -> bool {
         let m = model.to_ascii_lowercase();
         m.starts_with("deepseek-reasoner") || m.starts_with("deepseek-v")

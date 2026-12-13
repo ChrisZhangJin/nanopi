@@ -200,7 +200,9 @@ pub async fn run_print_mode(
     // already pruned at its own startup, and a fan-out of children
     // should not each rescan the directory.
     if !no_session && session_file.is_none() {
-        let cfg = crate::config::load_config(&cwd).unwrap_or_default().session_config();
+        let cfg = crate::config::load_config(&cwd)
+            .unwrap_or_default()
+            .session_config();
         let _ = crate::session_gc::startup_prune(cfg, Some(&session_path));
     }
 
@@ -213,15 +215,38 @@ pub async fn run_print_mode(
     let vendor = crate::vendor::pick_vendor(cfg_provider.as_deref(), Some(base_url), model);
     let provider = if child.routed_child {
         let ep = crate::account::ResolvedEndpoint {
-            model: model.into(), base_url: base_url.into(), api_key: api_key.into(),
-            account_id: String::new(), provider: cfg_provider.clone(), api_kind: None,
-            inline_think_tags, legacy_inline_key: false,
+            model: model.into(),
+            base_url: base_url.into(),
+            api_key: api_key.into(),
+            account_id: String::new(),
+            provider: cfg_provider.clone(),
+            api_kind: None,
+            inline_think_tags,
+            legacy_inline_key: false,
         };
-        crate::provider::build_pinned(crate::provider::effective_kind(api_kind, Some(vendor.as_ref()), base_url), &ep, vendor, prompt_cache)?
+        crate::provider::build_pinned(
+            crate::provider::effective_kind(api_kind, Some(vendor.as_ref()), base_url),
+            &ep,
+            vendor,
+            prompt_cache,
+        )?
     } else {
-        crate::provider::build(api_kind, base_url, api_key, model, Some(vendor), inline_think_tags, prompt_cache)
+        crate::provider::build(
+            api_kind,
+            base_url,
+            api_key,
+            model,
+            Some(vendor),
+            inline_think_tags,
+            prompt_cache,
+        )
     };
-    let provider = crate::provider::latency::wrap(provider, crate::paths::nanopi_home(), child.account.as_deref().unwrap_or(""), model);
+    let provider = crate::provider::latency::wrap(
+        provider,
+        crate::paths::nanopi_home(),
+        child.account.as_deref().unwrap_or(""),
+        model,
+    );
     let permission = PermissionGate::from_cli(no_hooks, approve);
 
     // Every `SettingsError` is a mistake in the user's own config —
@@ -294,7 +319,9 @@ pub async fn run_print_mode(
     // Read `models.json` if the user has one, but never create or
     // refresh it: a scripted `-p` run must not write files as a side
     // effect. The TUI owns materialising it.
-    if child.agent_mode { crate::model_catalogue::init(false); }
+    if child.agent_mode {
+        crate::model_catalogue::init(false);
+    }
 
     // Connect `mcp.json` servers and register their tools. A spawned
     // child agent is told apart by `agent_mode` (`--brief` /
@@ -470,7 +497,11 @@ pub async fn run_print_mode(
     // for a user's own run — a brief-driven agent has its own
     // self-check.
     let mut task = task;
-    let mut goal: Option<(String, Box<dyn crate::agent::loop_::Provider>, crate::goal::Agreement)> = None;
+    let mut goal: Option<(
+        String,
+        Box<dyn crate::agent::loop_::Provider>,
+        crate::goal::Agreement,
+    )> = None;
     if brief_path.is_none() {
         if let Some(rest) = goal_arg(&task) {
             match crate::goal::parse_args(rest) {
@@ -484,11 +515,20 @@ pub async fn run_print_mode(
                         base_url,
                         api_key,
                         &eval_model,
-                        Some(crate::vendor::pick_vendor(cfg_provider.as_deref(), Some(base_url), &eval_model)),
+                        Some(crate::vendor::pick_vendor(
+                            cfg_provider.as_deref(),
+                            Some(base_url),
+                            &eval_model,
+                        )),
                         inline_think_tags,
                         prompt_cache,
                     );
-                    let evaluator = crate::provider::latency::wrap(evaluator, crate::paths::nanopi_home(), child.account.as_deref().unwrap_or(""), &eval_model);
+                    let evaluator = crate::provider::latency::wrap(
+                        evaluator,
+                        crate::paths::nanopi_home(),
+                        child.account.as_deref().unwrap_or(""),
+                        &eval_model,
+                    );
                     // No interview in a `-p` run: nobody can answer a
                     // dialog. The agreement is derived from the
                     // condition here (or supplied complete through
@@ -499,7 +539,9 @@ pub async fn run_print_mode(
                     let facts = crate::goal::scout(&cwd);
                     let criteria = match crate::goal::headless_criteria(
                         std::env::var("NANOPI_GOAL_CRITERIA").ok().as_deref(),
-                        std::env::var("NANOPI_GOAL_REQUIRE_CRITERIA").ok().as_deref(),
+                        std::env::var("NANOPI_GOAL_REQUIRE_CRITERIA")
+                            .ok()
+                            .as_deref(),
                     ) {
                         Ok(c) => c,
                         Err(e) => anyhow::bail!("{e}"),
@@ -539,11 +581,20 @@ pub async fn run_print_mode(
             base_url,
             api_key,
             &eval_model,
-            Some(crate::vendor::pick_vendor(cfg_provider.as_deref(), Some(base_url), &eval_model)),
+            Some(crate::vendor::pick_vendor(
+                cfg_provider.as_deref(),
+                Some(base_url),
+                &eval_model,
+            )),
             inline_think_tags,
             prompt_cache,
         );
-        crate::provider::latency::wrap(provider, crate::paths::nanopi_home(), child.account.as_deref().unwrap_or(""), &eval_model)
+        crate::provider::latency::wrap(
+            provider,
+            crate::paths::nanopi_home(),
+            child.account.as_deref().unwrap_or(""),
+            &eval_model,
+        )
     });
     let is_worker = worker.is_some();
 
@@ -559,7 +610,9 @@ pub async fn run_print_mode(
     // drain window) reach `stop_all()`, so no background child is ever
     // orphaned by a stray SIGINT.
     let ctrl_c_interrupted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let worker_pause = brief_path.as_deref().map(super::worker_pause::WorkerPause::new);
+    let worker_pause = brief_path
+        .as_deref()
+        .map(super::worker_pause::WorkerPause::new);
     let worker_cancel = worker_pause
         .as_ref()
         .map(|_| tokio_util::sync::CancellationToken::new());
@@ -601,25 +654,55 @@ pub async fn run_print_mode(
         let goal_interrupted = ctrl_c_interrupted.clone();
         tokio::spawn(async move {
             let pause = worker_pause.as_ref().zip(worker_cancel.as_ref());
-            let mut r = match (worker, worker_eval.as_ref(), pause, brief_content.as_deref()) {
+            let mut r = match (
+                worker,
+                worker_eval.as_ref(),
+                pause,
+                brief_content.as_deref(),
+            ) {
                 (Some(st), Some(ev), _, _) => {
                     let home = crate::paths::nanopi_home().unwrap_or_else(|| PathBuf::from("."));
                     // Boxed: `run_worker`'s state machine would otherwise
                     // be inlined into this block, which already carries the
                     // whole D-07 drain and is polled on a 2 MB worker stack.
-                    let done = Box::pin(crate::background::run_worker(&mut agent, &tx, ev.as_ref(), &home, st)).await;
-                    Ok(format!("background worker finished: {}", done.status.as_str()))
+                    let done = Box::pin(crate::background::run_worker(
+                        &mut agent,
+                        &tx,
+                        ev.as_ref(),
+                        &home,
+                        st,
+                    ))
+                    .await;
+                    Ok(format!(
+                        "background worker finished: {}",
+                        done.status.as_str()
+                    ))
                 }
                 (_, _, Some((pause, cancel)), Some(content)) => {
                     agent
-                        .run_brief_turn(task.as_str(), &tx, cancel.clone(), pause.watch(content), pause)
+                        .run_brief_turn(
+                            task.as_str(),
+                            &tx,
+                            cancel.clone(),
+                            pause.watch(content),
+                            pause,
+                        )
                         .await
                 }
                 _ => agent.run_turn(task.as_str(), &tx, None, None).await,
             };
             if let Some((condition, evaluator, agreement)) = goal.as_ref() {
                 // Boxed for the same reason as `run_worker` above.
-                r = Box::pin(run_goal(&mut agent, condition, agreement, evaluator.as_ref(), r, &tx, &goal_interrupted)).await;
+                r = Box::pin(run_goal(
+                    &mut agent,
+                    condition,
+                    agreement,
+                    evaluator.as_ref(),
+                    r,
+                    &tx,
+                    &goal_interrupted,
+                ))
+                .await;
             }
             let mut limit = agent.last_limit_hit();
             // The task's final answer. Self-check turns below overwrite
@@ -649,7 +732,11 @@ pub async fn run_print_mode(
                     let prompt = self_check_prompt(&current);
                     r = agent
                         .run_brief_turn(
-                            prompt.as_str(), &tx, cancel.clone(), pause.watch(&current), pause,
+                            prompt.as_str(),
+                            &tx,
+                            cancel.clone(),
+                            pause.watch(&current),
+                            pause,
                         )
                         .await;
                     limit = agent.last_limit_hit();
@@ -754,8 +841,8 @@ pub async fn run_print_mode(
                 interrupted |= cancel.is_cancelled();
             }
             let turns = agent.turn_count;
-            let tokens = (agent.usage_total.input_tokens as u64)
-                + (agent.usage_total.output_tokens as u64);
+            let tokens =
+                (agent.usage_total.input_tokens as u64) + (agent.usage_total.output_tokens as u64);
             let files_changed = files_changed_from(&agent.context.messages);
             (
                 r,
@@ -864,7 +951,9 @@ pub async fn run_print_mode(
             ended: chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false),
             turns: Some(turns),
             tokens: Some(tokens),
-            limit: limit_hit.filter(|_| status == "limit_reached").map(str::to_string),
+            limit: limit_hit
+                .filter(|_| status == "limit_reached")
+                .map(str::to_string),
             worktree: None,
             branch: None,
         };
@@ -876,7 +965,11 @@ pub async fn run_print_mode(
             &open_issues,
             &items,
         );
-        let body = if child.routed_child { crate::provider::redact_diagnostic(&body, api_key, base_url) } else { body };
+        let body = if child.routed_child {
+            crate::provider::redact_diagnostic(&body, api_key, base_url)
+        } else {
+            body
+        };
         if let Err(e) = write_report_durable(&rp, &body) {
             eprintln!("nanopi: cannot write report {}: {e}", rp.display());
         }
@@ -896,7 +989,9 @@ pub async fn run_print_mode(
         _ => None,
     };
     let turn_error = match turn_result {
-        Ok(_) if interrupted => Some("interrupted by ctrl-c while waiting for background agents".to_string()),
+        Ok(_) if interrupted => {
+            Some("interrupted by ctrl-c while waiting for background agents".to_string())
+        }
         Ok(_) => None,
         Err(e) if output == OutputFormat::Json || interrupted => Some(e.to_string()),
         Err(e) => return Err(e.into()),
@@ -928,7 +1023,12 @@ pub async fn run_print_mode(
                 model: model.to_string(),
                 account: child.account.clone(),
                 error_kind,
-                finish_reason: if turn_error.is_some() { "error" } else { "stop" }.into(),
+                finish_reason: if turn_error.is_some() {
+                    "error"
+                } else {
+                    "stop"
+                }
+                .into(),
                 duration_ms,
                 usage: json!(usage),
                 // Read entries back BEFORE the ephemeral file is deleted.
@@ -1238,18 +1338,33 @@ async fn run_goal(
                 let msgs = &agent.context.messages;
                 // Compaction can shrink the context mid-turn; then the
                 // whole context counts as this turn's.
-                let from = if turn_start <= msgs.len() { turn_start } else { 0 };
+                let from = if turn_start <= msgs.len() {
+                    turn_start
+                } else {
+                    0
+                };
                 let tool_calls = crate::goal::tool_calls_since(&agent.context, from);
                 let start = crate::goal::kickoff_index(&agent.context, condition);
                 let transcript = crate::goal::transcript(&agent.context, start);
-                let eval = match crate::goal::evaluate_with(evaluator, condition, Some(agreement), &transcript).await {
+                let eval = match crate::goal::evaluate_with(
+                    evaluator,
+                    condition,
+                    Some(agreement),
+                    &transcript,
+                )
+                .await
+                {
                     Ok((e, _)) => e,
                     Err(e) => {
                         eprintln!("◎ {e}");
                         return fail(e);
                     }
                 };
-                let reason = if eval.reason.is_empty() { "(no reason given)".to_string() } else { eval.reason };
+                let reason = if eval.reason.is_empty() {
+                    "(no reason given)".to_string()
+                } else {
+                    eval.reason
+                };
                 match eval.verdict {
                     Verdict::Met => {
                         eprintln!("◎ goal achieved after {turns} turn(s): {reason}");

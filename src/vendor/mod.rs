@@ -83,14 +83,22 @@ pub trait Vendor: Send + Sync + std::fmt::Debug {
         })
     }
     fn parse_models(
-        &self, kind: ApiKind, body: &Value,
+        &self,
+        kind: ApiKind,
+        body: &Value,
     ) -> Result<Vec<crate::discovery::ListedModel>, &'static str> {
         crate::discovery::parse_models(kind, body)
     }
-    fn default_base_url(&self) -> Option<&'static str> { None }
+    fn default_base_url(&self) -> Option<&'static str> {
+        None
+    }
     /// Model-specific request cap for the Anthropic Messages transport.
-    fn anthropic_max_tokens(&self, _model: &str) -> Option<u32> { None }
-    fn supports_thinking(&self, _model: &str) -> bool { false }
+    fn anthropic_max_tokens(&self, _model: &str) -> Option<u32> {
+        None
+    }
+    fn supports_thinking(&self, _model: &str) -> bool {
+        false
+    }
     /// Override thinking for the Anthropic Messages transport when its fields differ.
     fn write_anthropic_thinking(&self, body: &mut Value, level: ThinkingLevel, model: &str) {
         self.write_thinking(body, level, model);
@@ -157,27 +165,58 @@ pub fn pick_vendor(
     model: &str,
 ) -> Box<dyn Vendor> {
     if let Some(p) = cfg_provider {
-        if let Some(vendor) = named_vendor(p) { return vendor; }
-        crate::note!("nanopi: unknown provider `{}` — falling through to sniff", p);
+        if let Some(vendor) = named_vendor(p) {
+            return vendor;
+        }
+        crate::note!(
+            "nanopi: unknown provider `{}` — falling through to sniff",
+            p
+        );
     }
     if let Some(url) = base_url {
         let u = url.to_ascii_lowercase();
-        if u.contains("api.deepseek.com") { return Box::new(DeepSeekVendor); }
-        if u.contains("api.z.ai") || u.contains("open.bigmodel.cn") { return Box::new(ZaiVendor); }
-        if u.contains("dashscope") || u.contains("qwen") { return Box::new(QwenVendor); }
-        if u.contains("minimax") { return Box::new(MinimaxVendor); }
-        if u.contains("xiaomimimo") { return Box::new(XiaomiVendor); }
-        if u.contains("anthropic.com") { return Box::new(AnthropicVendor); }
+        if u.contains("api.deepseek.com") {
+            return Box::new(DeepSeekVendor);
+        }
+        if u.contains("api.z.ai") || u.contains("open.bigmodel.cn") {
+            return Box::new(ZaiVendor);
+        }
+        if u.contains("dashscope") || u.contains("qwen") {
+            return Box::new(QwenVendor);
+        }
+        if u.contains("minimax") {
+            return Box::new(MinimaxVendor);
+        }
+        if u.contains("xiaomimimo") {
+            return Box::new(XiaomiVendor);
+        }
+        if u.contains("anthropic.com") {
+            return Box::new(AnthropicVendor);
+        }
     }
     let m = model.to_ascii_lowercase();
-    if m.starts_with("claude-") { return Box::new(AnthropicVendor); }
-    if m.starts_with("gpt-") || m.starts_with("o1") || m.starts_with("o3") || m.starts_with("chatgpt-") {
+    if m.starts_with("claude-") {
+        return Box::new(AnthropicVendor);
+    }
+    if m.starts_with("gpt-")
+        || m.starts_with("o1")
+        || m.starts_with("o3")
+        || m.starts_with("chatgpt-")
+    {
         return Box::new(OpenAiVendor);
     }
-    if m.starts_with("deepseek-") { return Box::new(DeepSeekVendor); }
-    if m.starts_with("glm-") { return Box::new(ZaiVendor); }
-    if m.starts_with("qwen") || m.starts_with("qwq-") { return Box::new(QwenVendor); }
-    if m.starts_with("minimax-") { return Box::new(MinimaxVendor); }
+    if m.starts_with("deepseek-") {
+        return Box::new(DeepSeekVendor);
+    }
+    if m.starts_with("glm-") {
+        return Box::new(ZaiVendor);
+    }
+    if m.starts_with("qwen") || m.starts_with("qwq-") {
+        return Box::new(QwenVendor);
+    }
+    if m.starts_with("minimax-") {
+        return Box::new(MinimaxVendor);
+    }
     Box::new(FallbackVendor)
 }
 

@@ -8,9 +8,13 @@
 //!
 //! `ToolRegistry` owns the set of available tools and dispatches by name.
 
+pub mod agent;
+pub mod agent_ctl;
 pub mod apply_patch;
+pub mod ask_user;
 pub mod bash;
 pub mod edit;
+pub(crate) mod fast_rounds;
 pub mod file_state;
 pub mod find;
 pub mod grep;
@@ -18,10 +22,6 @@ pub mod job;
 pub mod ls;
 pub mod read;
 pub mod session_recall;
-pub mod agent;
-pub mod agent_ctl;
-pub mod ask_user;
-pub(crate) mod fast_rounds;
 pub(crate) mod step_done;
 pub mod write;
 
@@ -70,8 +70,8 @@ pub(crate) fn resolve_in_cwd(cwd: &Path, requested: &str) -> Result<PathBuf, Str
         cwd.join(requested)
     };
 
-    let real_cwd = std::fs::canonicalize(cwd)
-        .map_err(|e| format!("cannot resolve working directory: {e}"))?;
+    let real_cwd =
+        std::fs::canonicalize(cwd).map_err(|e| format!("cannot resolve working directory: {e}"))?;
     let resolved = canonicalize_deepest_existing(&lexical_normalize(&joined))?;
 
     if !resolved.starts_with(&real_cwd) {
@@ -332,7 +332,10 @@ pub enum ToolSource {
     /// A WASM extension: the plugin's display name (its `.wasm` file
     /// stem) plus the path it was loaded from, so a user who sees an
     /// unexpected tool can find the file that supplied it.
-    Plugin { name: String, path: String },
+    Plugin {
+        name: String,
+        path: String,
+    },
     /// A tool borrowed from an MCP server: the server's name as written
     /// in `mcp.json`, plus where that server actually is.
     ///
@@ -344,7 +347,10 @@ pub enum ToolSource {
     /// an unsandboxed subprocess with the user's full privileges
     /// (`docs/mcp.md`), so "what am I actually running?" is a security
     /// question, not a curiosity.
-    Mcp { server: String, endpoint: String },
+    Mcp {
+        server: String,
+        endpoint: String,
+    },
 }
 
 #[async_trait]
@@ -417,7 +423,10 @@ pub const MCP_TOOL_PREFIX: &str = "mcp__";
 /// `--no-unicode` language, so the grep engines accept the same set.
 /// Non-ASCII *literals* still match their UTF-8 bytes; only Unicode
 /// classes (`\p{L}`, `[é]`) are rejected, by rg as well.
-pub(crate) fn build_regex(pattern: &str, case_insensitive: bool) -> Result<regex::bytes::Regex, regex::Error> {
+pub(crate) fn build_regex(
+    pattern: &str,
+    case_insensitive: bool,
+) -> Result<regex::bytes::Regex, regex::Error> {
     regex::bytes::RegexBuilder::new(pattern)
         .case_insensitive(case_insensitive)
         .unicode(false)
@@ -470,7 +479,9 @@ impl ToolRegistry {
     /// Install the delivery tool after normal allowlist filtering. The
     /// source of its archive is the process's `--brief`, not tool input.
     pub(crate) fn register_step_done(&mut self, brief: Option<&Path>) -> bool {
-        let Some(tool) = brief.and_then(step_done::StepDoneTool::for_brief) else { return false; };
+        let Some(tool) = brief.and_then(step_done::StepDoneTool::for_brief) else {
+            return false;
+        };
         self.register(Arc::new(tool));
         true
     }
@@ -545,7 +556,9 @@ impl ToolRegistry {
         let mut removed: Vec<String> = self
             .tools
             .iter()
-            .filter(|(_, t)| matches!(t.source(), ToolSource::Plugin { name, .. } if name == plugin))
+            .filter(
+                |(_, t)| matches!(t.source(), ToolSource::Plugin { name, .. } if name == plugin),
+            )
             .map(|(n, _)| n.clone())
             .collect();
         removed.sort();

@@ -27,13 +27,19 @@ impl Home {
         std::fs::write(dir.path().join("config.toml"), config).unwrap();
         let prev = std::env::var_os("NANOPI_HOME");
         std::env::set_var("NANOPI_HOME", dir.path());
-        Self { dir, prev, _lock: lock }
+        Self {
+            dir,
+            prev,
+            _lock: lock,
+        }
     }
     fn general() -> Self {
         Self::new("model = \"m\"\n")
     }
     fn full() -> Self {
-        Self::new(&format!("model = \"m\"\nmemory_disclosure = \"full\"\nmemory_full_endpoint = \"{EP}\"\n"))
+        Self::new(&format!(
+            "model = \"m\"\nmemory_disclosure = \"full\"\nmemory_full_endpoint = \"{EP}\"\n"
+        ))
     }
     fn store(&self) -> Store {
         Store::at(self.dir.path())
@@ -55,7 +61,10 @@ impl Drop for Home {
 }
 
 fn rt() -> tokio::runtime::Runtime {
-    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap()
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
 }
 
 fn remember(h: &Home, args: serde_json::Value) -> crate::tool::ToolOutput {
@@ -63,7 +72,9 @@ fn remember(h: &Home, args: serde_json::Value) -> crate::tool::ToolOutput {
 }
 
 fn search_q(h: &Home, q: &str) -> String {
-    rt().block_on(MemorySearchTool.execute(json!({ "query": q }), &h.cwd())).unwrap().content
+    rt().block_on(MemorySearchTool.execute(json!({ "query": q }), &h.cwd()))
+        .unwrap()
+        .content
 }
 
 fn test_box() -> serde_json::Value {
@@ -96,33 +107,69 @@ impl Provider for Mock {
     fn id(&self) -> &'static str {
         "mock"
     }
-    async fn stream_turn(&self, ctx: &Context, tx: mpsc::Sender<AgentEvent>) -> Result<Usage, String> {
-        assert!(ctx.tools.is_empty() || !self.tool_call, "Dream requests must carry no tools");
-        self.seen.lock().unwrap().push(serde_json::to_string(ctx).unwrap());
+    async fn stream_turn(
+        &self,
+        ctx: &Context,
+        tx: mpsc::Sender<AgentEvent>,
+    ) -> Result<Usage, String> {
+        assert!(
+            ctx.tools.is_empty() || !self.tool_call,
+            "Dream requests must carry no tools"
+        );
+        self.seen
+            .lock()
+            .unwrap()
+            .push(serde_json::to_string(ctx).unwrap());
         if self.tool_call {
             let _ = tx
                 .send(AgentEvent::ToolCall {
                     content_index: 0,
-                    call: crate::event::ToolCall { id: "c".into(), name: "bash".into(), arguments: json!({"command": "ssh box"}) },
+                    call: crate::event::ToolCall {
+                        id: "c".into(),
+                        name: "bash".into(),
+                        arguments: json!({"command": "ssh box"}),
+                    },
                 })
                 .await;
         }
-        let _ = tx.send(AgentEvent::TextDelta { content_index: 0, text: self.reply.clone() }).await;
-        let _ = tx.send(AgentEvent::Done { finish_reason: FinishReason::Stop, usage: Usage::default() }).await;
+        let _ = tx
+            .send(AgentEvent::TextDelta {
+                content_index: 0,
+                text: self.reply.clone(),
+            })
+            .await;
+        let _ = tx
+            .send(AgentEvent::Done {
+                finish_reason: FinishReason::Stop,
+                usage: Usage::default(),
+            })
+            .await;
         Ok(Usage::default())
     }
 }
 
 fn mock(reply: &str) -> (Box<dyn Provider>, Arc<Mutex<Vec<String>>>) {
     let seen = Arc::new(Mutex::new(Vec::new()));
-    let p = DisclosureGuard { inner: Box::new(Mock { seen: seen.clone(), reply: reply.into(), tool_call: false }), endpoint: EP.into() };
+    let p = DisclosureGuard {
+        inner: Box::new(Mock {
+            seen: seen.clone(),
+            reply: reply.into(),
+            tool_call: false,
+        }),
+        endpoint: EP.into(),
+    };
     (Box::new(p), seen)
 }
 
 fn dream(h: &Home, reply: &str) -> (anyhow::Result<dream::Report>, Vec<String>) {
     let _ = h;
     let (p, seen) = mock(reply);
-    let r = rt().block_on(dream_run(p, EP.into(), "m".into(), dream::DreamOpts { since: None }));
+    let r = rt().block_on(dream_run(
+        p,
+        EP.into(),
+        "m".into(),
+        dream::DreamOpts { since: None },
+    ));
     let s = seen.lock().unwrap().clone();
     (r, s)
 }
@@ -140,15 +187,28 @@ fn acceptance_1_resource_reuse_finds_alias_purpose_scope_source_without_authoriz
     assert!(out.contains("sources: daily/"), "{out}");
     assert!(out.contains("never authorizes connecting"), "{out}");
     assert!(out.contains("candidate resource"), "{out}");
-    assert!(out.contains(ENV_OPEN) && out.contains(ENV_CLOSE), "environment content must be marked: {out}");
+    assert!(
+        out.contains(ENV_OPEN) && out.contains(ENV_CLOSE),
+        "environment content must be marked: {out}"
+    );
 }
 
 #[test]
 fn acceptance_2_troubleshooting_reuse_recalls_diagnosis_conditions_and_skips() {
     let h = Home::general();
     assert!(!remember(&h, docker_fix()).is_error);
-    let out = search_q(&h, "my docker image build ignores the dependency changes, old layers keep being used");
-    for want in ["Step that worked", "copy the lockfile before", "Applies when", "Attempts to skip", "prune did not help", "check that it still applies"] {
+    let out = search_q(
+        &h,
+        "my docker image build ignores the dependency changes, old layers keep being used",
+    );
+    for want in [
+        "Step that worked",
+        "copy the lockfile before",
+        "Applies when",
+        "Attempts to skip",
+        "prune did not help",
+        "check that it still applies",
+    ] {
         assert!(out.contains(want), "missing {want}: {out}");
     }
 }
@@ -158,7 +218,11 @@ fn acceptance_3_unrelated_task_loads_neither_entry() {
     let h = Home::full();
     remember(&h, test_box());
     remember(&h, docker_fix());
-    for q in ["rename the config struct field and update the README", "write a haiku about autumn", "add a --verbose flag to the CLI parser"] {
+    for q in [
+        "rename the config struct field and update the README",
+        "write a haiku about autumn",
+        "add a --verbose flag to the CLI parser",
+    ] {
         let out = search_q(&h, q);
         assert!(out.starts_with("No memory entry matched"), "{q}: {out}");
     }
@@ -170,7 +234,10 @@ fn acceptance_4_general_disclosure_never_sends_environment_entry() {
     // Saved under general: storing locally is fine.
     assert!(!remember(&h, test_box()).is_error);
     let out = search_q(&h, "run the tests remotely on the test box");
-    assert!(!out.contains("Runs the integration tests remotely"), "{out}");
+    assert!(
+        !out.contains("Runs the integration tests remotely"),
+        "{out}"
+    );
     assert!(!out.contains("test box"), "{out}");
     assert!(out.contains("withheld"), "{out}");
 }
@@ -187,15 +254,32 @@ fn guard_strips_environment_blocks_for_any_endpoint_not_allowed_full() {
     ctx.push_user_text(format!("earlier: {ENV_OPEN}unterminated secret alias"));
 
     let seen = Arc::new(Mutex::new(Vec::new()));
-    let other = DisclosureGuard { inner: Box::new(Mock { seen: seen.clone(), reply: "ok".into(), tool_call: false }), endpoint: "https://other.example.test".into() };
+    let other = DisclosureGuard {
+        inner: Box::new(Mock {
+            seen: seen.clone(),
+            reply: "ok".into(),
+            tool_call: false,
+        }),
+        endpoint: "https://other.example.test".into(),
+    };
     let (tx, _rx) = mpsc::channel(16);
     rt().block_on(other.stream_turn(&ctx, tx)).unwrap();
     let sent = seen.lock().unwrap()[0].clone();
-    assert!(!sent.contains("Runs the integration tests remotely"), "{sent}");
+    assert!(
+        !sent.contains("Runs the integration tests remotely"),
+        "{sent}"
+    );
     assert!(!sent.contains("unterminated secret alias"), "{sent}");
     assert!(sent.contains("withheld"));
 
-    let same = DisclosureGuard { inner: Box::new(Mock { seen: seen.clone(), reply: "ok".into(), tool_call: false }), endpoint: EP.into() };
+    let same = DisclosureGuard {
+        inner: Box::new(Mock {
+            seen: seen.clone(),
+            reply: "ok".into(),
+            tool_call: false,
+        }),
+        endpoint: EP.into(),
+    };
     let (tx, _rx) = mpsc::channel(16);
     rt().block_on(same.stream_turn(&ctx, tx)).unwrap();
     assert!(seen.lock().unwrap()[1].contains("Runs the integration tests remotely"));
@@ -204,7 +288,10 @@ fn guard_strips_environment_blocks_for_any_endpoint_not_allowed_full() {
 #[test]
 fn scrub_fails_closed_on_tampered_markers() {
     assert_eq!(scrub("a b"), "a b");
-    assert_eq!(scrub(&format!("x{ENV_OPEN}y{ENV_CLOSE}z")), format!("x{WITHHELD}z"));
+    assert_eq!(
+        scrub(&format!("x{ENV_OPEN}y{ENV_CLOSE}z")),
+        format!("x{WITHHELD}z")
+    );
     assert_eq!(scrub(&format!("x{ENV_OPEN}y")), format!("x{WITHHELD}"));
     assert_eq!(scrub(&format!("leak{ENV_CLOSE}z")), format!("{WITHHELD}z"));
 }
@@ -212,13 +299,27 @@ fn scrub_fails_closed_on_tampered_markers() {
 #[test]
 fn disclosure_full_requires_the_exact_endpoint_and_project_config_cannot_widen_it() {
     let h = Home::new("memory_disclosure = \"full\"\n");
-    assert!(!Policy::active().full_for(EP), "full without a bound endpoint is general");
+    assert!(
+        !Policy::active().full_for(EP),
+        "full without a bound endpoint is general"
+    );
     let local = h.dir.path().join("proj/.nanopi");
     std::fs::create_dir_all(&local).unwrap();
-    std::fs::write(local.join("config.toml"), format!("memory_disclosure = \"full\"\nmemory_full_endpoint = \"{EP}\"\n")).unwrap();
+    std::fs::write(
+        local.join("config.toml"),
+        format!("memory_disclosure = \"full\"\nmemory_full_endpoint = \"{EP}\"\n"),
+    )
+    .unwrap();
     assert!(!Policy::active().full_for(EP));
-    std::fs::write(h.dir.path().join("config.toml"), "memory_disclosure = \"bogus\"\n").unwrap();
-    assert!(!Policy::active().full_for(EP), "unparseable setting falls back to general");
+    std::fs::write(
+        h.dir.path().join("config.toml"),
+        "memory_disclosure = \"bogus\"\n",
+    )
+    .unwrap();
+    assert!(
+        !Policy::active().full_for(EP),
+        "unparseable setting falls back to general"
+    );
     command("disclosure full", EP).unwrap();
     assert!(Policy::active().full_for(EP));
     assert!(!Policy::active().full_for("https://elsewhere.test"));
@@ -261,9 +362,15 @@ fn files_are_private() {
     {
         use std::os::unix::fs::PermissionsExt;
         let s = h.store();
-        assert_eq!(std::fs::metadata(&s.root).unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!(
+            std::fs::metadata(&s.root).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
         let e = &s.entries("library")[0];
-        assert_eq!(std::fs::metadata(&e.path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            std::fs::metadata(&e.path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
 }
 
@@ -285,7 +392,9 @@ fn forget_restore_and_no_regeneration() {
     remember(&h, docker_fix());
     let s = h.store();
     let id = s.entries("library")[0].id.clone();
-    let out = rt().block_on(ForgetTool.execute(json!({"id": id}), &h.cwd())).unwrap();
+    let out = rt()
+        .block_on(ForgetTool.execute(json!({"id": id}), &h.cwd()))
+        .unwrap();
     assert!(!out.is_error, "{}", out.content);
     assert!(search_q(&h, "docker build stale cache layer").starts_with("No memory"));
     assert!(s.forgotten().contains(&id));
@@ -336,10 +445,19 @@ fn dream_creates_validated_entries_from_notes_tool_free() {
     r.unwrap();
     assert_eq!(seen.len(), 1);
     assert!(seen[0].contains("\"tools\":[]"), "{}", seen[0]);
-    let ids: Vec<_> = h.store().entries("library").into_iter().map(|e| e.id).collect();
+    let ids: Vec<_> = h
+        .store()
+        .entries("library")
+        .into_iter()
+        .map(|e| e.id)
+        .collect();
     assert_eq!(ids, vec!["docker-stale-cache"]);
     let log = std::fs::read_to_string(h.store().root.join("dream-log.md")).unwrap();
-    assert!(log.contains("created `docker-stale-cache`") && log.matches("rejected operation").count() == 3, "{log}");
+    assert!(
+        log.contains("created `docker-stale-cache`")
+            && log.matches("rejected operation").count() == 3,
+        "{log}"
+    );
     // Processed notes are not sent again.
     let (r, seen) = dream(&h, "{}");
     r.unwrap();
@@ -356,13 +474,26 @@ fn dream_withholds_environment_notes_under_general_and_rejects_tool_calls() {
     let (r, seen) = dream(&h, "{\"operations\":[]}");
     r.unwrap();
     assert_eq!(seen.len(), 1);
-    assert!(!seen[0].contains("Runs the integration tests") && !seen[0].contains("test box"), "{}", seen[0]);
+    assert!(
+        !seen[0].contains("Runs the integration tests") && !seen[0].contains("test box"),
+        "{}",
+        seen[0]
+    );
     assert_eq!(h.store().state().last_run.unwrap().withheld, 1);
 
     note(&h, "another lesson");
     let seen = Arc::new(Mutex::new(Vec::new()));
-    let p: Box<dyn Provider> = Box::new(Mock { seen, reply: "{}".into(), tool_call: true });
-    let r = rt().block_on(dream_run(p, EP.into(), "m".into(), dream::DreamOpts { since: None }));
+    let p: Box<dyn Provider> = Box::new(Mock {
+        seen,
+        reply: "{}".into(),
+        tool_call: true,
+    });
+    let r = rt().block_on(dream_run(
+        p,
+        EP.into(),
+        "m".into(),
+        dream::DreamOpts { since: None },
+    ));
     assert!(format!("{:#}", r.err().unwrap()).contains("tool call"));
 }
 
@@ -372,9 +503,20 @@ fn dream_never_overwrites_user_edits_or_recreates_user_deletions() {
     remember(&h, docker_fix());
     let s = h.store();
     let e = s.entries("library")[0].clone();
-    std::fs::write(&e.path, e.raw.replace("prune did not help", "prune did not help (my note)")).unwrap();
+    std::fs::write(
+        &e.path,
+        e.raw
+            .replace("prune did not help", "prune did not help (my note)"),
+    )
+    .unwrap();
     note(&h, "more evidence");
-    let nid = s.daily_notes().iter().find(|n| !s.state().processed.contains(&n.id)).unwrap().id.clone();
+    let nid = s
+        .daily_notes()
+        .iter()
+        .find(|n| !s.state().processed.contains(&n.id))
+        .unwrap()
+        .id
+        .clone();
     let reply = json!({"operations": [
         {"op":"needs_review","id": e.id, "reason":"conflict"},
         {"op":"archive","id": e.id, "reason":"old"},
@@ -383,12 +525,21 @@ fn dream_never_overwrites_user_edits_or_recreates_user_deletions() {
     .to_string();
     dream(&h, &reply).0.unwrap();
     let now = std::fs::read_to_string(&e.path).unwrap();
-    assert!(now.contains("(my note)") && !now.contains("needs_review"), "{now}");
+    assert!(
+        now.contains("(my note)") && !now.contains("needs_review"),
+        "{now}"
+    );
 
     // A hand deletion is respected: marked, never recreated.
     std::fs::remove_file(&e.path).unwrap();
     note(&h, "yet more evidence");
-    let nid = s.daily_notes().iter().find(|n| !s.state().processed.contains(&n.id)).unwrap().id.clone();
+    let nid = s
+        .daily_notes()
+        .iter()
+        .find(|n| !s.state().processed.contains(&n.id))
+        .unwrap()
+        .id
+        .clone();
     let reply = json!({"operations": [{"op":"create","id": e.id,"kind":"method","title":"again","summary":"s","sources":[nid],"reason":"r"}]}).to_string();
     dream(&h, &reply).0.unwrap();
     assert!(s.forgotten().contains(&e.id));
@@ -408,7 +559,10 @@ fn dream_respects_call_budget_and_single_run_lock() {
     let run = st.last_run.unwrap();
     assert!(run.pending > 0 && run.notes_processed > 0, "{run:?}");
 
-    let lock = std::fs::OpenOptions::new().write(true).open(h.store().root.join(".dream.lock")).unwrap();
+    let lock = std::fs::OpenOptions::new()
+        .write(true)
+        .open(h.store().root.join(".dream.lock"))
+        .unwrap();
     lock.lock().unwrap();
     let (r, _) = dream(&h, "{}");
     assert!(format!("{:#}", r.err().unwrap()).contains("already running"));
@@ -421,7 +575,10 @@ fn backfill_needs_confirmation() {
         DreamPlan::Print(t) => assert!(t.contains("Confirm with /dream --since 7d --yes"), "{t}"),
         p => panic!("{p:?}"),
     }
-    assert!(matches!(dream_plan("--since 7d --yes", EP, "m").unwrap(), DreamPlan::Run(dream::DreamOpts { since: Some(_) })));
+    assert!(matches!(
+        dream_plan("--since 7d --yes", EP, "m").unwrap(),
+        DreamPlan::Run(dream::DreamOpts { since: Some(_) })
+    ));
     assert!(dream_plan("--since forever", EP, "m").is_err());
 }
 
@@ -444,7 +601,11 @@ fn empty_library_hides_memory_search_from_the_model() {
         let mut c = crate::agent::context::Context::default();
         c.system = Some(format!("base prompt{}", PROMPT));
         for name in ["memory_search", "remember", "bash"] {
-            c.tools.push(crate::agent::context::ToolSpec { name: name.into(), description: String::new(), parameters: json!({}) });
+            c.tools.push(crate::agent::context::ToolSpec {
+                name: name.into(),
+                description: String::new(),
+                parameters: json!({}),
+            });
         }
         c.push_user_text("why does the build fail again");
         c
@@ -461,15 +622,28 @@ fn empty_library_hides_memory_search_from_the_model() {
         v
     };
     let v = send(&ctx());
-    let tools: Vec<&str> = v["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+    let tools: Vec<&str> = v["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
     assert_eq!(tools, ["remember", "bash"]);
     let system = v["system"].as_str().unwrap();
     assert!(!system.contains("memory_search"), "{system}");
-    assert!(system.contains("remember") && system.starts_with("base prompt"), "{system}");
+    assert!(
+        system.contains("remember") && system.starts_with("base prompt"),
+        "{system}"
+    );
 
     remember(&h, docker_fix());
     let v = send(&ctx());
-    let tools: Vec<&str> = v["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+    let tools: Vec<&str> = v["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
     assert_eq!(tools, ["memory_search", "remember", "bash"]);
     assert!(v["system"].as_str().unwrap().contains("memory_search"));
 }
@@ -483,7 +657,10 @@ fn search_guidance_is_narrow_and_an_empty_result_is_final() {
     remember(&h, docker_fix());
     let out = search_q(&h, "translate this paragraph into French");
     assert!(out.starts_with("No memory"), "{out}");
-    assert!(out.contains("Do not search memory again for this task"), "{out}");
+    assert!(
+        out.contains("Do not search memory again for this task"),
+        "{out}"
+    );
 }
 
 /// When to save: explicit corrections/confirmations as entries, verified
@@ -496,7 +673,10 @@ fn remember_policy_covers_corrections_and_tool_failures() {
         assert!(p.contains("confirms the right answer"), "{p}");
         assert!(p.contains("tool failure"), "{p}");
         assert!(p.contains("verified, reusable"), "{p}");
-        assert!(p.contains("Never store raw logs, guesses, or secrets"), "{p}");
+        assert!(
+            p.contains("Never store raw logs, guesses, or secrets"),
+            "{p}"
+        );
         assert!(p.contains("once per finished piece of work"), "{p}");
     }
     let d = crate::memory::tools::RememberTool.spec().description;

@@ -71,7 +71,11 @@ impl Tool for SessionRecallTool {
 }
 
 fn search(path: &Path, args: &Value) -> Result<ToolOutput, ToolError> {
-    let query = args["query"].as_str().unwrap_or_default().trim().to_lowercase();
+    let query = args["query"]
+        .as_str()
+        .unwrap_or_default()
+        .trim()
+        .to_lowercase();
     let terms: Vec<&str> = query.split_whitespace().take(64).collect();
     let entry = args["entry"].as_u64().filter(|entry| *entry > 0);
     if terms.is_empty() && entry.is_none() {
@@ -79,7 +83,10 @@ fn search(path: &Path, args: &Value) -> Result<ToolOutput, ToolError> {
             "query must contain at least one word, or entry must be a positive number".into(),
         ));
     }
-    let limit = args["limit"].as_u64().unwrap_or(5).clamp(1, MAX_RESULTS as u64) as usize;
+    let limit = args["limit"]
+        .as_u64()
+        .unwrap_or(5)
+        .clamp(1, MAX_RESULTS as u64) as usize;
     // Our own wording: an io error here would otherwise be the only place
     // the tool could surface something about the file.
     let file = match std::fs::File::open(path) {
@@ -112,7 +119,9 @@ fn search(path: &Path, args: &Value) -> Result<ToolOutput, ToolError> {
         if line_number == 1 {
             // The header names the session; shown instead of its path.
             session_id = serde_json::from_slice::<Value>(&line).ok().and_then(|v| {
-                (v["type"] == "session").then(|| v["id"].as_str().map(sanitize_id)).flatten()
+                (v["type"] == "session")
+                    .then(|| v["id"].as_str().map(sanitize_id))
+                    .flatten()
             });
         }
         if entry.is_some_and(|entry| entry != line_number as u64) {
@@ -135,7 +144,12 @@ fn search(path: &Path, args: &Value) -> Result<ToolOutput, ToolError> {
             let lower = text.to_lowercase();
             let score = terms.iter().filter(|term| lower.contains(**term)).count();
             if score > 0 {
-                matches.push((score, line_number, entry_label(&value), excerpt(&text, &terms)));
+                matches.push((
+                    score,
+                    line_number,
+                    entry_label(&value),
+                    excerpt(&text, &terms),
+                ));
                 // Retain only the best bounded excerpts, never the whole transcript.
                 matches.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
                 matches.truncate(limit);
@@ -159,20 +173,32 @@ fn search(path: &Path, args: &Value) -> Result<ToolOutput, ToolError> {
     if let Some(id) = session_id {
         output.push_str(&format!("\nSession: {id}"));
     }
-    Ok(ToolOutput { content: output, is_error: false, metadata: None, images: Vec::new() })
+    Ok(ToolOutput {
+        content: output,
+        is_error: false,
+        metadata: None,
+        images: Vec::new(),
+    })
 }
 
 /// Session ids are validated on creation; still never echo anything but a
 /// short run of id-safe characters back.
 fn sanitize_id(id: &str) -> String {
-    id.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')).take(64).collect()
+    id.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        .take(64)
+        .collect()
 }
 
 fn excerpt(text: &str, terms: &[&str]) -> String {
     // Locate on the original characters: Unicode lowercasing can expand a
     // character, so offsets into a lowercased string are not safe to reuse.
     let lowered = text.to_lowercase();
-    let found = terms.iter().filter_map(|term| lowered.find(term)).min().unwrap_or(0);
+    let found = terms
+        .iter()
+        .filter_map(|term| lowered.find(term))
+        .min()
+        .unwrap_or(0);
     let mut lower_bytes = 0;
     let mut original_index = 0usize;
     for c in text.chars() {
@@ -183,9 +209,16 @@ fn excerpt(text: &str, terms: &[&str]) -> String {
         original_index += 1;
     }
     let start = original_index.saturating_sub(120);
-    let snippet: String = text.chars().skip(start).take(MAX_SNIPPET_CHARS + 1).collect();
+    let snippet: String = text
+        .chars()
+        .skip(start)
+        .take(MAX_SNIPPET_CHARS + 1)
+        .collect();
     let prefix = if start > 0 { "…" } else { "" };
-    format!("{prefix}{}", clip_chars(&snippet, MAX_SNIPPET_CHARS).replace('\t', "    "))
+    format!(
+        "{prefix}{}",
+        clip_chars(&snippet, MAX_SNIPPET_CHARS).replace('\t', "    ")
+    )
 }
 
 fn entry_label(value: &Value) -> String {
@@ -193,7 +226,10 @@ fn entry_label(value: &Value) -> String {
     let role = value["role"].as_str();
     let label = match (kind, role) {
         ("message", Some(role)) => format!("message:{role}"),
-        ("tool_call", _) => format!("tool_call:{}", value["tool_name"].as_str().unwrap_or("tool")),
+        ("tool_call", _) => format!(
+            "tool_call:{}",
+            value["tool_name"].as_str().unwrap_or("tool")
+        ),
         ("tool_result", _) => "tool_result".into(),
         _ => kind.into(),
     };
@@ -212,7 +248,9 @@ fn searchable_text(value: &Value) -> String {
         out.push_str(&arguments.to_string());
     }
     // Model and tool text can carry terminal escapes; keep only layout.
-    out.chars().filter(|c| !c.is_control() || *c == '\n' || *c == '\t').collect()
+    out.chars()
+        .filter(|c| !c.is_control() || *c == '\n' || *c == '\t')
+        .collect()
 }
 
 fn collect_text(value: &Value, out: &mut String) {

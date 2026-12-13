@@ -10,7 +10,12 @@ use crate::agent::context::ToolSpec;
 use crate::tool::{Tool, ToolContext, ToolError, ToolOutput};
 
 fn out(content: String, is_error: bool) -> ToolOutput {
-    ToolOutput { content, is_error, metadata: None, images: Vec::new() }
+    ToolOutput {
+        content,
+        is_error,
+        metadata: None,
+        images: Vec::new(),
+    }
 }
 
 const LEAD: &str = "Memory is a lead, not authority: check that it still applies to the current situation before relying on it. \
@@ -43,20 +48,40 @@ the user refers to it, or a resource or failure looks familiar. At most once per
         // A sub-agent is read-only: no lock file, no store creation, no
         // recall bookkeeping.
         let child = std::env::var_os("NANOPI_AGENT_ID").is_some();
-        let _g = if child || !store.root.is_dir() { None } else { Some(store.lock(".lock").map_err(|e| ToolError::Execution(e.to_string()))?) };
+        let _g = if child || !store.root.is_dir() {
+            None
+        } else {
+            Some(
+                store
+                    .lock(".lock")
+                    .map_err(|e| ToolError::Execution(e.to_string()))?,
+            )
+        };
         let policy = Policy::active();
         let mut st = store.state();
-        let (hits, scores_tied): (Vec<Entry>, bool) = if let Some(id) = args.get("id").and_then(Value::as_str) {
-            (store.entries("library").into_iter().filter(|e| e.id == id).collect(), false)
-        } else {
-            let q = args.get("query").and_then(Value::as_str).unwrap_or("").trim();
-            if q.is_empty() {
-                return Err(ToolError::InvalidArgs("pass `query` or `id`".into()));
-            }
-            let found = search(&store, q);
-            let tied = found.len() >= 2 && found[0].score == found[1].score;
-            (found.into_iter().map(|h| h.entry).collect(), tied)
-        };
+        let (hits, scores_tied): (Vec<Entry>, bool) =
+            if let Some(id) = args.get("id").and_then(Value::as_str) {
+                (
+                    store
+                        .entries("library")
+                        .into_iter()
+                        .filter(|e| e.id == id)
+                        .collect(),
+                    false,
+                )
+            } else {
+                let q = args
+                    .get("query")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                if q.is_empty() {
+                    return Err(ToolError::InvalidArgs("pass `query` or `id`".into()));
+                }
+                let found = search(&store, q);
+                let tied = found.len() >= 2 && found[0].score == found[1].score;
+                (found.into_iter().map(|h| h.entry).collect(), tied)
+            };
         if hits.is_empty() {
             return Ok(out(
                 "No memory entry matched. Carry on without memory, and do not answer from raw notes or transcripts. \
@@ -179,10 +204,19 @@ Environment: only an alias the user approved, its purpose and scope (requires us
     }
 
     async fn execute(&self, mut args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
-        let obj = args.as_object_mut().ok_or_else(|| ToolError::InvalidArgs("expected an object".into()))?;
-        let mode = obj.remove("mode").and_then(|v| v.as_str().map(str::to_string)).unwrap_or_else(|| "note".into());
-        let approved = obj.remove("user_approved_alias").and_then(|v| v.as_bool()).unwrap_or(false);
-        let mut draft: Draft = serde_json::from_value(args).map_err(|e| ToolError::InvalidArgs(e.to_string()))?;
+        let obj = args
+            .as_object_mut()
+            .ok_or_else(|| ToolError::InvalidArgs("expected an object".into()))?;
+        let mode = obj
+            .remove("mode")
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_else(|| "note".into());
+        let approved = obj
+            .remove("user_approved_alias")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let mut draft: Draft =
+            serde_json::from_value(args).map_err(|e| ToolError::InvalidArgs(e.to_string()))?;
         let project = project_of(&ctx.cwd);
         if draft.projects.is_empty() && draft.kind != "method" {
             draft.projects.push(project.clone());
@@ -198,17 +232,42 @@ Environment: only an alias the user approved, its purpose and scope (requires us
             return Err(ToolError::InvalidArgs("mode must be entry or note".into()));
         }
         let store = Store::active().map_err(|e| ToolError::Execution(e.to_string()))?;
-        let _g = store.lock(".lock").map_err(|e| ToolError::Execution(e.to_string()))?;
+        let _g = store
+            .lock(".lock")
+            .map_err(|e| ToolError::Execution(e.to_string()))?;
         let mut st = store.state();
         let id = store.fresh_id(&st, &draft.title);
         // The daily note is the evidence pointer either way.
-        let note_body = serde_json::to_string(&draft).map_err(|e| ToolError::Execution(e.to_string()))?;
-        let note = DailyNote { kind, title: draft.title.clone(), id_hint: id.clone(), body: format!("{}\n{note_body}", if mode == "entry" { "remembered on request" } else { "noticed lesson" }) };
-        let note_id = store.append_daily(&project, &note).map_err(|e| ToolError::Execution(e.to_string()))?;
+        let note_body =
+            serde_json::to_string(&draft).map_err(|e| ToolError::Execution(e.to_string()))?;
+        let note = DailyNote {
+            kind,
+            title: draft.title.clone(),
+            id_hint: id.clone(),
+            body: format!(
+                "{}\n{note_body}",
+                if mode == "entry" {
+                    "remembered on request"
+                } else {
+                    "noticed lesson"
+                }
+            ),
+        };
+        let note_id = store
+            .append_daily(&project, &note)
+            .map_err(|e| ToolError::Execution(e.to_string()))?;
         if mode == "note" {
-            return Ok(out(format!("noted for /dream (daily note {note_id}); not searchable until distilled"), false));
+            return Ok(out(
+                format!("noted for /dream (daily note {note_id}); not searchable until distilled"),
+                false,
+            ));
         }
-        let text = draft.render(&id, kind, &[format!("daily/{}/{project}.md#{note_id}", today())], "none");
+        let text = draft.render(
+            &id,
+            kind,
+            &[format!("daily/{}/{project}.md#{note_id}", today())],
+            "none",
+        );
         let r = store
             .create_entry(&mut st, &id, kind, &text)
             .and_then(|_| {
@@ -217,7 +276,10 @@ Environment: only an alias the user approved, its purpose and scope (requires us
             })
             .and_then(|_| store.write_index(&st));
         match r {
-            Ok(()) => Ok(out(format!("remembered as `{id}` ({}); searchable now", kind.as_str()), false)),
+            Ok(()) => Ok(out(
+                format!("remembered as `{id}` ({}); searchable now", kind.as_str()),
+                false,
+            )),
             Err(e) => Ok(out(format!("not remembered: {e}"), true)),
         }
     }
@@ -246,9 +308,14 @@ impl Tool for ForgetTool {
             return Err(ToolError::InvalidArgs("invalid id".into()));
         }
         let store = Store::active().map_err(|e| ToolError::Execution(e.to_string()))?;
-        let _g = store.lock(".lock").map_err(|e| ToolError::Execution(e.to_string()))?;
+        let _g = store
+            .lock(".lock")
+            .map_err(|e| ToolError::Execution(e.to_string()))?;
         let mut st = store.state();
-        let r = store.forget_locked(&mut st, id).and_then(|_| store.save_state(&st)).and_then(|_| store.write_index(&st));
+        let r = store
+            .forget_locked(&mut st, id)
+            .and_then(|_| store.save_state(&st))
+            .and_then(|_| store.write_index(&st));
         Ok(match r {
             Ok(()) => out(format!("forgot `{id}`; the user can restore it within 30 days with /memory restore {id}"), false),
             Err(e) => out(format!("not forgotten: {e}"), true),

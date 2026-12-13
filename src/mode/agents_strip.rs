@@ -29,9 +29,11 @@ mod transcript;
 use self::{provider_state::*, redact::*, render::*, text::*, transcript::*};
 
 pub use self::provider_state::{ProviderState, STALE_STREAK_MS};
-pub use self::render::{draw_agents_strip, expanded_detail_lines, live_status_text, NARROW_COLS, QUIET_SHOW_MS};
-pub use self::text::glyph_for;
 pub(crate) use self::redact::redact;
+pub use self::render::{
+    draw_agents_strip, expanded_detail_lines, live_status_text, NARROW_COLS, QUIET_SHOW_MS,
+};
+pub use self::text::glyph_for;
 pub(crate) use self::text::{display_safe, display_width, sanitize, truncate_to_width};
 pub(crate) use self::transcript::{read_tail_lines, worker_cwd};
 
@@ -49,9 +51,15 @@ pub const LINGER_SECS: u64 = 30;
 /// timeout_secs`. Built from its state and `report.md`
 /// (which records the `limit:` that stopped it). Pure.
 pub fn outcome_from_report(state: AgentState, report: Option<&str>) -> String {
-    let fm = |key: &str| report.and_then(|r| front_matter_get(r, key)).map(|v| sanitize(&v));
+    let fm = |key: &str| {
+        report
+            .and_then(|r| front_matter_get(r, key))
+            .map(|v| sanitize(&v))
+    };
     // How to pick it up again, when the report names the agent.
-    let resume = fm("id").map(|id| format!(" · /agents continue {id}")).unwrap_or_default();
+    let resume = fm("id")
+        .map(|id| format!(" · /agents continue {id}"))
+        .unwrap_or_default();
     match state {
         AgentState::Completed => "done".to_string(),
         AgentState::LimitReached => match fm("limit").as_deref() {
@@ -158,7 +166,11 @@ pub struct AgentInfo {
 }
 
 fn display_model(entry: &AgentEntry) -> Option<String> {
-    entry.route.short_model().map(sanitize).filter(|model| !model.trim().is_empty() && model != "(inherit)")
+    entry
+        .route
+        .short_model()
+        .map(sanitize)
+        .filter(|model| !model.trim().is_empty() && model != "(inherit)")
 }
 
 fn clip_label(text: &str, width: usize) -> String {
@@ -184,7 +196,11 @@ impl AgentInfo {
             id: entry.id.clone(),
             state: entry.state,
             started: entry.started,
-            finished_seen: if entry.state.is_terminal() { Some(now) } else { None },
+            finished_seen: if entry.state.is_terminal() {
+                Some(now)
+            } else {
+                None
+            },
             role: None,
             model: display_model(entry),
             description: String::new(),
@@ -225,14 +241,14 @@ impl AgentInfo {
     fn reread_brief_and_report(&mut self) {
         let brief = std::fs::read_to_string(self.dir.join("brief.md")).unwrap_or_default();
         self.steps = crate::agent::brief::load_plan(&self.dir)
-            .map(|p| p.step_texts()).unwrap_or_default();
+            .map(|p| p.step_texts())
+            .unwrap_or_default();
         self.role = front_matter_get(&brief, "role").map(|s| sanitize(&s));
-        let label = front_matter_get(&brief, "label")
-            .filter(|s| !s.trim().is_empty() && s != "(none)");
+        let label =
+            front_matter_get(&brief, "label").filter(|s| !s.trim().is_empty() && s != "(none)");
         let description = label.unwrap_or_else(|| {
             // Fall back to the first non-empty line of the brief body, then role.
-            body_first_line(&brief)
-                .unwrap_or_else(|| self.role.clone().unwrap_or_default())
+            body_first_line(&brief).unwrap_or_else(|| self.role.clone().unwrap_or_default())
         });
         self.description = sanitize(&description);
         self.codename = front_matter_get(&brief, "name")
@@ -303,7 +319,11 @@ impl AgentInfo {
 
     /// Honest busy counts for an agent without a plan: `12 calls · 4m12s`.
     fn busy_counts(&self, now: Instant) -> String {
-        format!("{} · {}", self.calls_label(), format_elapsed(elapsed_secs_for(self, now)))
+        format!(
+            "{} · {}",
+            self.calls_label(),
+            format_elapsed(elapsed_secs_for(self, now))
+        )
     }
 
     fn calls_label(&self) -> String {
@@ -325,12 +345,14 @@ impl AgentInfo {
         let (added, scanned) = count_tool_calls(&transcript, start);
         self.tool_calls += added;
         self.calls_scanned = scanned;
-        let (activity, recent, phase) = tail_activity(
-            &transcript, self.transcript_start, self.cwd.as_deref(), now,
-        );
+        let (activity, recent, phase) =
+            tail_activity(&transcript, self.transcript_start, self.cwd.as_deref(), now);
         self.activity = activity;
         self.recent = recent;
-        self.pending_tool = match &phase { Phase::InFlight(tool) => Some(tool.clone()), _ => None };
+        self.pending_tool = match &phase {
+            Phase::InFlight(tool) => Some(tool.clone()),
+            _ => None,
+        };
         self.phase = phase;
         // Events before the latest attempt_start are discarded by from_events.
         self.provider = self.attempt_events(now);
@@ -389,14 +411,21 @@ impl WatchStatus {
     ) {
         use crate::watchdog::Tone;
         self.checked = Some((clock.to_string(), checked));
-        let newest = lines.iter().rev().find(|(_, t)| *t == Tone::Warn).or(lines.last());
+        let newest = lines
+            .iter()
+            .rev()
+            .find(|(_, t)| *t == Tone::Warn)
+            .or(lines.last());
         if let Some((text, tone)) = newest {
             let text = text.trim_start_matches(['⊙', '⚠']).trim_start();
             self.finding = Some((sanitize(text), *tone == Tone::Warn, clock.to_string()));
             self.event_at = Some(now);
             return;
         }
-        if self.event_at.is_some_and(|t| now.saturating_duration_since(t) < WATCH_EVENT_HOLD) {
+        if self
+            .event_at
+            .is_some_and(|t| now.saturating_duration_since(t) < WATCH_EVENT_HOLD)
+        {
             return;
         }
         if let Some(info) = info {
@@ -416,7 +445,13 @@ impl WatchStatus {
             return Some((format!("watchdog {at} · {text}"), *warn));
         }
         let (at, n) = self.checked.as_ref()?;
-        Some((format!("watchdog ✓ {at} · checked {n} agent{}", if *n == 1 { "" } else { "s" }), false))
+        Some((
+            format!(
+                "watchdog ✓ {at} · checked {n} agent{}",
+                if *n == 1 { "" } else { "s" }
+            ),
+            false,
+        ))
     }
 }
 
@@ -463,7 +498,10 @@ impl AgentsView {
     /// Agents still queued or running (the rest are lingering after
     /// they ended).
     pub fn live_count(&self) -> usize {
-        self.agents.iter().filter(|a| !a.state.is_terminal()).count()
+        self.agents
+            .iter()
+            .filter(|a| !a.state.is_terminal())
+            .count()
     }
 
     /// Column width of the last draw (`0` before the first one). The agent
@@ -500,7 +538,8 @@ impl AgentsView {
                 !e.state.is_terminal()
                     || self.agents.iter().any(|a| {
                         a.id == e.id
-                            && a.finished_seen.is_none_or(|t| now.saturating_duration_since(t) < linger)
+                            && a.finished_seen
+                                .is_none_or(|t| now.saturating_duration_since(t) < linger)
                     })
             })
             .collect();
@@ -575,9 +614,15 @@ pub fn collapsed_rows(view: &AgentsView) -> Vec<StripRow<'_>> {
     }
     let shown = &ordered[..2];
     let rest = &ordered[2..];
-    let running = rest.iter().filter(|a| a.state == AgentState::Running).count();
+    let running = rest
+        .iter()
+        .filter(|a| a.state == AgentState::Running)
+        .count();
     let mut rows: Vec<StripRow> = shown.iter().map(|a| StripRow::Agent(a)).collect();
-    rows.push(StripRow::More { count: rest.len(), running });
+    rows.push(StripRow::More {
+        count: rest.len(),
+        running,
+    });
     rows
 }
 
@@ -649,7 +694,9 @@ pub fn detailed_strip_height_at(view: &AgentsView, width: u16) -> u16 {
 /// [`detailed_strip_height_at`] without the watchdog row.
 fn agent_rows_height_at(view: &AgentsView, width: u16, now: Instant) -> u16 {
     let base = detailed_base_height(view);
-    if view.len() > 3 { return base; }
+    if view.len() > 3 {
+        return base;
+    }
     let cap = view.wrap_term_rows.get() / WRAP_ROWS_TERM_DIVISOR;
     base + detail_wrap_rows(view, width as usize, now).min(cap)
 }
@@ -661,20 +708,34 @@ const WRAP_ROWS_TERM_DIVISOR: u16 = 6;
 /// Detailed height without any wrapped activity rows.
 fn detailed_base_height(view: &AgentsView) -> u16 {
     let compact = strip_height(view, DETAIL_TERM_ROWS, false);
-    if view.len() > 3 { return compact; }
-    compact + view.agents.iter().filter(|a| a.state == AgentState::Running).count() as u16
+    if view.len() > 3 {
+        return compact;
+    }
+    compact
+        + view
+            .agents
+            .iter()
+            .filter(|a| a.state == AgentState::Running)
+            .count() as u16
 }
 
 /// Continuation rows the running workers' activity labels need at `width`.
 fn detail_wrap_rows(view: &AgentsView, width: usize, now: Instant) -> u16 {
-    if width == 0 || view.len() > 3 { return 0; }
+    if width == 0 || view.len() > 3 {
+        return 0;
+    }
     let rows = collapsed_rows(view);
-    let agents: Vec<&AgentInfo> = rows.iter().filter_map(|r| match r {
-        StripRow::Agent(info) => Some(*info),
-        StripRow::More { .. } => None,
-    }).collect();
+    let agents: Vec<&AgentInfo> = rows
+        .iter()
+        .filter_map(|r| match r {
+            StripRow::Agent(info) => Some(*info),
+            StripRow::More { .. } => None,
+        })
+        .collect();
     let name_w = name_column_width(agents.iter().copied());
-    agents.iter().enumerate()
+    agents
+        .iter()
+        .enumerate()
         .filter(|(_, info)| info.state == AgentState::Running)
         .map(|(i, info)| {
             let (_, col) = worker_row(info, name_w, width, now, i, true);
@@ -700,7 +761,10 @@ fn split_at_width(text: &str, width: usize) -> (String, String) {
     if !rest.starts_with(' ') {
         if let Some(i) = head.rfind(' ') {
             if display_width(&head[..i]) >= width / 2 {
-                return (head[..i].trim_end().to_owned(), text[i..].trim_start().to_owned());
+                return (
+                    head[..i].trim_end().to_owned(),
+                    text[i..].trim_start().to_owned(),
+                );
             }
         }
     }

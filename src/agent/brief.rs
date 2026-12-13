@@ -118,66 +118,107 @@ fn one_line(text: &str) -> String {
 /// messages (`tasks[0]`; empty for single mode).
 pub fn plan_from_value(item: &serde_json::Value, prefix: &str) -> Result<DispatchPlan, String> {
     use serde_json::Value;
-    let key = |k: &str| if prefix.is_empty() { k.to_string() } else { format!("{prefix}.{k}") };
-    let err = |k: &str, msg: String| -> Result<DispatchPlan, String> { Err(format!("`{}` {msg}", key(k))) };
+    let key = |k: &str| {
+        if prefix.is_empty() {
+            k.to_string()
+        } else {
+            format!("{prefix}.{k}")
+        }
+    };
+    let err = |k: &str, msg: String| -> Result<DispatchPlan, String> {
+        Err(format!("`{}` {msg}", key(k)))
+    };
 
     // ── goals ──
     let Some(goals_v) = item.get("goals").filter(|v| !v.is_null()) else {
-        return err("goals", format!("is required: 1-{GOALS_MAX} goals, each {{goal, acceptance}}"));
+        return err(
+            "goals",
+            format!("is required: 1-{GOALS_MAX} goals, each {{goal, acceptance}}"),
+        );
     };
     let Value::Array(goals_arr) = goals_v else {
-        return err("goals", "must be an array of {goal, acceptance} objects".into());
+        return err(
+            "goals",
+            "must be an array of {goal, acceptance} objects".into(),
+        );
     };
     if goals_arr.is_empty() || goals_arr.len() > GOALS_MAX {
-        return err("goals", format!(
-            "lists {} goals; an agent takes 1-{GOALS_MAX}. With more, {SPLIT_HINT}",
-            goals_arr.len()
-        ));
+        return err(
+            "goals",
+            format!(
+                "lists {} goals; an agent takes 1-{GOALS_MAX}. With more, {SPLIT_HINT}",
+                goals_arr.len()
+            ),
+        );
     }
     let mut goals = Vec::with_capacity(goals_arr.len());
     for (i, g) in goals_arr.iter().enumerate() {
         let field = |name: &str, cap: usize| -> Result<String, String> {
             let k = key(&format!("goals[{i}].{name}"));
-            let text = g.get(name).and_then(Value::as_str).map(one_line).unwrap_or_default();
+            let text = g
+                .get(name)
+                .and_then(Value::as_str)
+                .map(one_line)
+                .unwrap_or_default();
             if text.is_empty() {
                 return Err(format!("`{k}` must be a non-empty string"));
             }
             if text.chars().count() > cap {
-                return Err(format!("`{k}` is longer than {cap} characters; keep it to one short line"));
+                return Err(format!(
+                    "`{k}` is longer than {cap} characters; keep it to one short line"
+                ));
             }
             Ok(text)
         };
         if !g.is_object() {
-            return err(&format!("goals[{i}]"), "must be an object {goal, acceptance}".into());
+            return err(
+                &format!("goals[{i}]"),
+                "must be an object {goal, acceptance}".into(),
+            );
         }
-        goals.push(DispatchGoal { goal: field("goal", GOAL_CHARS)?, acceptance: field("acceptance", ACCEPTANCE_CHARS)? });
+        goals.push(DispatchGoal {
+            goal: field("goal", GOAL_CHARS)?,
+            acceptance: field("acceptance", ACCEPTANCE_CHARS)?,
+        });
     }
 
     // ── plan ──
     let Some(plan_v) = item.get("plan").filter(|v| !v.is_null()) else {
-        return err("plan", format!("is required: {{steps: [{{text, goal}}, ...]}} with 1-{PLAN_MAX_STEPS} steps"));
+        return err(
+            "plan",
+            format!("is required: {{steps: [{{text, goal}}, ...]}} with 1-{PLAN_MAX_STEPS} steps"),
+        );
     };
     let Some(obj) = plan_v.as_object() else {
         return err("plan", "must be an object".into());
     };
     let Some(Value::Array(arr)) = obj.get("steps") else {
-        return err("plan.steps", "is required: an array of {text, goal} objects".into());
+        return err(
+            "plan.steps",
+            "is required: an array of {text, goal} objects".into(),
+        );
     };
     if arr.is_empty() {
         return err("plan.steps", "must list at least one step".into());
     }
     if arr.len() > PLAN_MAX_STEPS {
-        return err("plan.steps", format!(
-            "lists {} steps; an agent takes at most {PLAN_MAX_STEPS}. {}",
-            arr.len(),
-            capitalize(SPLIT_HINT)
-        ));
+        return err(
+            "plan.steps",
+            format!(
+                "lists {} steps; an agent takes at most {PLAN_MAX_STEPS}. {}",
+                arr.len(),
+                capitalize(SPLIT_HINT)
+            ),
+        );
     }
     let mut steps = Vec::with_capacity(arr.len());
     for (i, s) in arr.iter().enumerate() {
         let k = format!("plan.steps[{i}]");
         let Some(text) = s.get("text").and_then(Value::as_str) else {
-            return err(&k, "must be an object {text, goal} with a string `text`".into());
+            return err(
+                &k,
+                "must be an object {text, goal} with a string `text`".into(),
+            );
         };
         let text = one_line(text);
         if text.is_empty() {
@@ -185,9 +226,15 @@ pub fn plan_from_value(item: &serde_json::Value, prefix: &str) -> Result<Dispatc
         }
         let goal = match s.get("goal").and_then(Value::as_u64) {
             Some(n) if n >= 1 && (n as usize) <= goals.len() => n as usize,
-            _ => return err(&format!("{k}.goal"), format!(
-                "must be the number of the goal this step serves (1..={})", goals.len()
-            )),
+            _ => {
+                return err(
+                    &format!("{k}.goal"),
+                    format!(
+                        "must be the number of the goal this step serves (1..={})",
+                        goals.len()
+                    ),
+                )
+            }
         };
         let long = text.chars().count() > PLAN_STEP_CHARS;
         let mut text = text.chars().take(PLAN_STEP_CHARS).collect::<String>();
@@ -200,21 +247,30 @@ pub fn plan_from_value(item: &serde_json::Value, prefix: &str) -> Result<Dispatc
         None | Some(Value::Null) => None,
         Some(est) => {
             let Some(est_obj) = est.as_object() else {
-                return err("plan.estimated_calls", "must be an object with optional positive integer `min`/`max`".into());
+                return err(
+                    "plan.estimated_calls",
+                    "must be an object with optional positive integer `min`/`max`".into(),
+                );
             };
             let num = |k: &str| -> Result<Option<u64>, String> {
                 match est_obj.get(k) {
                     None | Some(Value::Null) => Ok(None),
                     Some(n) => match n.as_u64() {
                         Some(n) if n >= 1 => Ok(Some(n)),
-                        _ => Err(format!("`{}` must be a positive integer", key(&format!("plan.estimated_calls.{k}")))),
+                        _ => Err(format!(
+                            "`{}` must be a positive integer",
+                            key(&format!("plan.estimated_calls.{k}"))
+                        )),
                     },
                 }
             };
             let min = num("min")?;
             let max = num("max")?;
             if min.is_none() && max.is_none() {
-                return err("plan.estimated_calls", "needs at least one of `min` or `max`".into());
+                return err(
+                    "plan.estimated_calls",
+                    "needs at least one of `min` or `max`".into(),
+                );
             }
             if matches!((min, max), (Some(min), Some(max)) if min > max) {
                 return err("plan.estimated_calls.min", "must not exceed `max`".into());
@@ -222,12 +278,19 @@ pub fn plan_from_value(item: &serde_json::Value, prefix: &str) -> Result<Dispatc
             Some(EstimatedCalls { min, max })
         }
     };
-    Ok(DispatchPlan { v: PLAN_VERSION, goals, steps, estimated_calls })
+    Ok(DispatchPlan {
+        v: PLAN_VERSION,
+        goals,
+        steps,
+        estimated_calls,
+    })
 }
 
 fn capitalize(s: &str) -> String {
     let mut c = s.chars();
-    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+    c.next()
+        .map(|f| f.to_uppercase().chain(c).collect())
+        .unwrap_or_default()
 }
 
 /// Read `plan.json`; `None` when absent, oversized, or from another shape.
@@ -243,8 +306,11 @@ pub fn load_plan(dir: &Path) -> Option<DispatchPlan> {
     (plan.v == PLAN_VERSION
         && (1..=GOALS_MAX).contains(&plan.goals.len())
         && (1..=PLAN_MAX_STEPS).contains(&plan.steps.len())
-        && plan.steps.iter().all(|s| (1..=plan.goals.len()).contains(&s.goal)))
-        .then_some(plan)
+        && plan
+            .steps
+            .iter()
+            .all(|s| (1..=plan.goals.len()).contains(&s.goal)))
+    .then_some(plan)
 }
 
 /// Read at most `cap` bytes of a file; `None` when it cannot be read.
@@ -284,7 +350,12 @@ pub fn render_plan_section(plan: &DispatchPlan) -> String {
     }
     out.push_str("\n## Steps\n\n");
     for (i, step) in plan.steps.iter().enumerate() {
-        out.push_str(&format!("{}. {} (goal {})\n", i + 1, escape_body(&step.text), step.goal));
+        out.push_str(&format!(
+            "{}. {} (goal {})\n",
+            i + 1,
+            escape_body(&step.text),
+            step.goal
+        ));
     }
     out.push_str(&format!(
         "\nEach step must end in a result you can check. Never skip verification to hit an \
@@ -342,14 +413,16 @@ pub(crate) fn steps_unreported(done: u64, total: u64) -> String {
 }
 
 /// Added to a worker task with a plan, and restored after compaction.
-pub(crate) const STEP_DONE_INSTRUCTION: &str = "\n\n---\nAfter completing each planned step, immediately call \
+pub(crate) const STEP_DONE_INSTRUCTION: &str =
+    "\n\n---\nAfter completing each planned step, immediately call \
 `step_done` with its 1-based step number and a summary of the result. Do not save submissions \
 until the end. Do not add or remove steps; record deviations in that step's summary. \
 Only submit work that is actually complete.";
 
 /// Header of the block [`pinned_context`] produces; compaction strips it
 /// from a prior summary so it is never summarised (or duplicated).
-pub const PINNED_HEADER: &str = "[Pinned dispatch context — reinstated from plan.json, not from the summary]";
+pub const PINNED_HEADER: &str =
+    "[Pinned dispatch context — reinstated from plan.json, not from the summary]";
 
 /// What must stay in the model's context however history is compacted: the
 /// dispatch goals, steps and the delivery instruction, rebuilt from
@@ -464,11 +537,23 @@ pub fn render_brief_with_meta(spec: &BriefSpec, meta: &BriefMeta) -> String {
     if let Some(b) = meta.branch.as_deref() {
         fm.push_str(&format!("branch: {}\n", fm_value(b)));
     }
-    for (key, value) in [("account", &meta.route.account), ("route_source", &meta.route.source), ("route_reason", &meta.route.reason)] {
+    for (key, value) in [
+        ("account", &meta.route.account),
+        ("route_source", &meta.route.source),
+        ("route_reason", &meta.route.reason),
+    ] {
         if let Some(value) = value {
             let value = if key == "route_reason" {
-                value.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect()
-            } else { fm_value(value) };
+                value
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .chars()
+                    .take(200)
+                    .collect()
+            } else {
+                fm_value(value)
+            };
             fm.push_str(&format!("{key}: {value}\n"));
         }
     }
@@ -502,8 +587,14 @@ impl RouteDiagnostics {
         for (key, value) in [
             ("route_policy", self.policy.map(str::to_owned)),
             ("route_eligible", self.eligible.map(|n| n.to_string())),
-            ("route_completion_ms", self.completion_ms.map(|n| n.to_string())),
-            ("route_completion_samples", self.completion_samples.map(|n| n.to_string())),
+            (
+                "route_completion_ms",
+                self.completion_ms.map(|n| n.to_string()),
+            ),
+            (
+                "route_completion_samples",
+                self.completion_samples.map(|n| n.to_string()),
+            ),
             ("route_success", self.success.map(|p| format!("{p:.2}"))),
             ("route_samples", self.samples.map(|n| n.to_string())),
             ("route_explore", self.explore.map(|b| b.to_string())),
@@ -521,7 +612,9 @@ impl RouteDiagnostics {
 /// The fallback archive moves it alongside that attempt's report/transcript.
 pub(crate) const CACHE_SAMPLE_FILE: &str = "cache-sample.json";
 
-pub(crate) fn valid_cache_sample(sample: crate::event::CacheSample) -> Option<crate::event::CacheSample> {
+pub(crate) fn valid_cache_sample(
+    sample: crate::event::CacheSample,
+) -> Option<crate::event::CacheSample> {
     (sample.input > 0 && sample.hits <= sample.input).then_some(sample)
 }
 
@@ -532,8 +625,13 @@ pub(crate) const CACHE_LIVE_FILE: &str = "cache-live.json";
 
 /// Atomically replace `<dir>/cache-live.json` with `total`. Invalid or
 /// absent totals write nothing.
-pub(crate) fn write_live_cache(dir: &Path, total: Option<crate::event::CacheSample>) -> io::Result<()> {
-    let Some(sample) = total.and_then(valid_cache_sample) else { return Ok(()) };
+pub(crate) fn write_live_cache(
+    dir: &Path,
+    total: Option<crate::event::CacheSample>,
+) -> io::Result<()> {
+    let Some(sample) = total.and_then(valid_cache_sample) else {
+        return Ok(());
+    };
     let body = serde_json::to_string(&sample).map_err(io::Error::other)?;
     crate::migration::publish(&dir.join(CACHE_LIVE_FILE), &body, true)
 }
@@ -541,7 +639,9 @@ pub(crate) fn write_live_cache(dir: &Path, total: Option<crate::event::CacheSamp
 /// In a worker process (`NANOPI_WORKER_DIR` set), publish the process's
 /// running cache total. Best effort: every error is ignored.
 pub(crate) fn publish_live_cache(total: Option<crate::event::CacheSample>) {
-    let Some(dir) = std::env::var_os(crate::agent::worker_events::DIR_ENV) else { return };
+    let Some(dir) = std::env::var_os(crate::agent::worker_events::DIR_ENV) else {
+        return;
+    };
     let _ = write_live_cache(Path::new(&dir), total);
 }
 
@@ -550,7 +650,9 @@ pub(crate) fn publish_live_cache(total: Option<crate::event::CacheSample>) {
 pub(crate) fn read_cache_sample(dir: &Path) -> Option<crate::event::CacheSample> {
     let read = |file: &str| {
         let bytes = std::fs::read(dir.join(file)).ok()?;
-        serde_json::from_slice::<crate::event::CacheSample>(&bytes).ok().and_then(valid_cache_sample)
+        serde_json::from_slice::<crate::event::CacheSample>(&bytes)
+            .ok()
+            .and_then(valid_cache_sample)
     };
     read(CACHE_SAMPLE_FILE).or_else(|| read(CACHE_LIVE_FILE))
 }
@@ -558,7 +660,10 @@ pub(crate) fn read_cache_sample(dir: &Path) -> Option<crate::event::CacheSample>
 /// `cache 95%`: whole-percent hit rate; `cache 0%` when nothing hit.
 pub(crate) fn cache_label(sample: Option<crate::event::CacheSample>) -> Option<String> {
     let s = sample.and_then(valid_cache_sample)?;
-    Some(format!("cache {}%", (s.hits as f64 / s.input as f64 * 100.0).round() as u64))
+    Some(format!(
+        "cache {}%",
+        (s.hits as f64 / s.input as f64 * 100.0).round() as u64
+    ))
 }
 
 /// Numeric, per-dispatch wall-clock timings. Absent phases were not measured;
@@ -625,8 +730,11 @@ impl LifecycleTimings {
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.queue_ms.is_none() && self.execution_ms.is_none() && self.merge_ms.is_none()
-            && self.premerge_verify_ms.is_none() && self.postbatch_verify_ms.is_none()
+        self.queue_ms.is_none()
+            && self.execution_ms.is_none()
+            && self.merge_ms.is_none()
+            && self.premerge_verify_ms.is_none()
+            && self.postbatch_verify_ms.is_none()
     }
 }
 
@@ -794,7 +902,10 @@ pub fn append_next_amendment(path: &Path, text: &str) -> io::Result<u32> {
 /// `InvalidData`.
 pub fn update_front_matter(dir: &Path, fields: &[(&str, &str)]) -> io::Result<()> {
     update_front_matter_with(dir, |_| {
-        Ok(fields.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect())
+        Ok(fields
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect())
     })
 }
 
@@ -815,8 +926,9 @@ where
     }
     let mut text = content;
     for (key, value) in &fields {
-        text = upsert_front_matter_field(&text, key, value)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid brief front-matter"))?;
+        text = upsert_front_matter_field(&text, key, value).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "invalid brief front-matter")
+        })?;
     }
     write_private_atomic(&path, &text)
 }
@@ -990,27 +1102,44 @@ pub fn render_report(
         let total = plan.steps.len();
         let submitted = submitted_steps(dir, total);
         let done = submitted.count_ones() as u64;
-        out.push_str(&format!("State: {} · Completed {done}/{total}.\n\n", meta.state));
+        out.push_str(&format!(
+            "State: {} · Completed {done}/{total}.\n\n",
+            meta.state
+        ));
         if done < total as u64 {
             out.push_str(&steps_unreported(done, total as u64));
             out.push_str("\n\n");
         }
         for (i, goal) in plan.goals.iter().enumerate() {
-            out.push_str(&format!("## Goal {}: {}\n\nAcceptance: {}\n\n", i + 1,
-                escape_body(&goal.goal), escape_body(&goal.acceptance)));
-            for (j, step) in plan.steps.iter().enumerate().filter(|(_, step)| step.goal == i + 1) {
+            out.push_str(&format!(
+                "## Goal {}: {}\n\nAcceptance: {}\n\n",
+                i + 1,
+                escape_body(&goal.goal),
+                escape_body(&goal.acceptance)
+            ));
+            for (j, step) in plan
+                .steps
+                .iter()
+                .enumerate()
+                .filter(|(_, step)| step.goal == i + 1)
+            {
                 let num = j + 1;
                 let step_text = escape_body(&step.text);
                 if submitted & (1 << j) == 0 {
                     out.push_str(&format!("- Step {num}: {step_text} — incomplete\n"));
                 } else {
-                    out.push_str(&format!("- Step {num}: {step_text} — [submitted](steps/{num:02}.md)\n"));
+                    out.push_str(&format!(
+                        "- Step {num}: {step_text} — [submitted](steps/{num:02}.md)\n"
+                    ));
                     if let Some((at, first_line)) = step_preview(dir, num) {
                         let mut preview = first_line.chars().take(120).collect::<String>();
                         if preview.len() < first_line.len() {
                             preview.push('…');
                         }
-                        out.push_str(&format!("  - Completed: {at} · {}\n", escape_body(&preview)));
+                        out.push_str(&format!(
+                            "  - Completed: {at} · {}\n",
+                            escape_body(&preview)
+                        ));
                     }
                 }
             }
@@ -1019,7 +1148,8 @@ pub fn render_report(
     }
     out.push_str(&format!(
         "## Files changed\n\n{}\n## Open issues\n\n{}\n## Checklist\n\n",
-        render_bullets(files_changed), render_bullets(open_issues),
+        render_bullets(files_changed),
+        render_bullets(open_issues),
     ));
     for it in items {
         let mark = if it.done { "x" } else { " " };
@@ -1029,7 +1159,10 @@ pub fn render_report(
             out.push_str(&format!("- [{mark}] {} — {}\n", it.label, it.note));
         }
     }
-    out.push_str(&format!("\n## Summary\n\n{}\n", escape_body(summary.trim_end())));
+    out.push_str(&format!(
+        "\n## Summary\n\n{}\n",
+        escape_body(summary.trim_end())
+    ));
     out
 }
 

@@ -5,33 +5,32 @@
 pub mod account;
 pub mod account_gate;
 pub mod account_ui;
+pub mod agent_registry;
+pub mod archive;
+pub mod background;
 pub mod backup;
+#[doc(hidden)]
+pub mod base;
 pub mod command;
 pub mod config;
 pub mod diagnostics;
+pub mod discovery;
 pub mod event;
+pub mod goal;
 pub mod keys;
+pub mod loops;
 pub mod mcp;
 pub mod memory;
-#[doc(hidden)]
-pub mod base;
 pub mod migration;
-pub mod paths;
 pub mod model_catalogue;
-pub mod discovery;
 pub mod models;
 pub mod net;
+pub mod paths;
 /// Unconditionally compiled, like `subscriber` below and for the same
 /// reason: turn assembly in `agent::loop_` reads it, and that path must
 /// stay free of `#[cfg(feature = "wasm")]`. Without the feature the
 /// registry is simply always empty.
 pub mod plugin_context;
-/// Unconditionally compiled, for the same reason as `plugin_context`
-/// above: `agent::loop_` is on the reading side of this seam, so the
-/// tool-execution path stays free of `#[cfg(feature = "wasm")]`.
-/// Without the feature nothing ever installs a dispatch and nothing
-/// ever calls one.
-pub mod plugin_tools;
 /// Unconditionally compiled, same seam as `plugin_context` and
 /// `subscriber`: `mode::tui` reads this to render `/tools`'s grant
 /// rows, so the TUI needs no `#[cfg(feature = "wasm")]`. Without the
@@ -43,24 +42,25 @@ pub mod plugin_grants;
 /// ever calls `send`, both drains are always empty, and the loop is
 /// byte-identical.
 pub mod plugin_send;
-pub mod steer_ledger;
-pub mod watchdog;
-pub mod background;
-pub mod goal;
-pub mod loops;
-pub mod schedule;
+/// Unconditionally compiled, for the same reason as `plugin_context`
+/// above: `agent::loop_` is on the reading side of this seam, so the
+/// tool-execution path stays free of `#[cfg(feature = "wasm")]`.
+/// Without the feature nothing ever installs a dispatch and nothing
+/// ever calls one.
+pub mod plugin_tools;
 pub mod profile;
 pub mod resources;
+pub mod schedule;
 pub mod session;
 pub mod session_gc;
-pub mod stats;
 pub mod settings;
 pub mod settings_toml;
-pub mod agent_registry;
-pub mod archive;
+pub mod stats;
+pub mod steer_ledger;
 pub mod subscriber;
 pub mod sudo;
 pub mod trust;
+pub mod watchdog;
 pub mod wizard;
 pub mod worker_routing;
 pub mod worktree;
@@ -122,7 +122,10 @@ pub struct ScratchPath {
 impl ScratchPath {
     /// A fresh, existing directory named `<prefix>…` under the temp dir.
     pub fn dir(prefix: &str) -> Self {
-        let dir = tempfile::Builder::new().prefix(prefix).tempdir().expect("scratch dir");
+        let dir = tempfile::Builder::new()
+            .prefix(prefix)
+            .tempdir()
+            .expect("scratch dir");
         let path = dir.path().to_path_buf();
         Self { _dir: dir, path }
     }
@@ -309,7 +312,10 @@ mod test_lock_tests {
                 std::env::var_os("NANOPI_HOME").map(std::path::PathBuf::from),
                 Some(p.clone())
             );
-            panic!("a test failing with the scratch home installed: {}", p.display());
+            panic!(
+                "a test failing with the scratch home installed: {}",
+                p.display()
+            );
         });
         assert!(unwound.is_err(), "the closure must have panicked");
 

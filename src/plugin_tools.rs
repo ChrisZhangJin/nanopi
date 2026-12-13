@@ -85,8 +85,7 @@ const NO_DISPATCH: &str = "error: tool calls are not available right now";
 /// `host-http-get`'s 10s because a legitimate `find` or `cargo` build
 /// needs more, and far below the model path's effectively-unbounded
 /// wait because a plugin's call runs with nothing on screen.
-pub const PLUGIN_TOOL_DEADLINE: std::time::Duration =
-    std::time::Duration::from_secs(30);
+pub const PLUGIN_TOOL_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
 
 static DISPATCH: OnceLock<Mutex<Option<Dispatch>>> = OnceLock::new();
 

@@ -15,7 +15,10 @@ impl ImportPlan {
 
     /// Present groups whose choice has not been made yet, in order.
     pub fn undecided(&self) -> Vec<Group> {
-        Group::ALL.into_iter().filter(|g| self.has(*g) && self.choices.get(*g).is_none()).collect()
+        Group::ALL
+            .into_iter()
+            .filter(|g| self.has(*g) && self.choices.get(*g).is_none())
+            .collect()
     }
 
     pub fn choose(&mut self, g: Group, c: Choice) {
@@ -37,16 +40,32 @@ impl ImportPlan {
                 .profiles
                 .iter()
                 .map(|p| ("profile", p.target.clone(), &p.local))
-                .chain(self.accounts.iter().map(|a| ("account", a.id.clone(), &a.local)))
+                .chain(
+                    self.accounts
+                        .iter()
+                        .map(|a| ("account", a.id.clone(), &a.local)),
+                )
                 .collect(),
             Group::Skills => self
                 .skills
                 .iter()
                 .map(|s| ("skill", b.skills[s.index].name.clone(), &s.local))
-                .chain(self.mcp.iter().map(|m| ("MCP server", b.mcp_servers[m.index].name.clone(), &m.local)))
+                .chain(
+                    self.mcp
+                        .iter()
+                        .map(|m| ("MCP server", b.mcp_servers[m.index].name.clone(), &m.local)),
+                )
                 .collect(),
-            Group::Memory => self.memory.iter().map(|m| ("memory entry", b.memory[m.index].id.clone(), &m.local)).collect(),
-            Group::Sessions => self.sessions.iter().map(|s| ("session", b.sessions[s.index].id.clone(), &s.local)).collect(),
+            Group::Memory => self
+                .memory
+                .iter()
+                .map(|m| ("memory entry", b.memory[m.index].id.clone(), &m.local))
+                .collect(),
+            Group::Sessions => self
+                .sessions
+                .iter()
+                .map(|s| ("session", b.sessions[s.index].id.clone(), &s.local))
+                .collect(),
         }
     }
 
@@ -64,9 +83,15 @@ impl ImportPlan {
                 count(|l| matches!(l, Local::Locked(_))),
             );
             let mut parts = vec![format!("{new} new")];
-            if here > 0 { parts.push(format!("{here} already here")); }
-            if same > 0 { parts.push(format!("{same} identical")); }
-            if locked > 0 { parts.push(format!("{locked} never replaced")); }
+            if here > 0 {
+                parts.push(format!("{here} already here"));
+            }
+            if same > 0 {
+                parts.push(format!("{same} identical"));
+            }
+            if locked > 0 {
+                parts.push(format!("{locked} never replaced"));
+            }
             lines.push(format!("  {}: {}", g.label(), parts.join(", ")));
         }
         lines
@@ -75,14 +100,29 @@ impl ImportPlan {
     /// Detail shown before asking about one group: conflicts by name.
     pub fn group_details(&self, g: Group) -> Vec<String> {
         let items = self.items(g);
-        let names = |f: &dyn Fn(&Local) -> bool| capped(items.iter().filter(|(_, _, l)| f(l)).map(|(k, n, _)| format!("{k} `{}`", shown(n))));
+        let names = |f: &dyn Fn(&Local) -> bool| {
+            capped(
+                items
+                    .iter()
+                    .filter(|(_, _, l)| f(l))
+                    .map(|(k, n, _)| format!("{k} `{}`", shown(n))),
+            )
+        };
         let mut lines = vec![format!("{}:", g.label())];
         let new = names(&|l| *l == Local::Absent);
-        if !new.is_empty() { lines.push(format!("  new: {new}")); }
+        if !new.is_empty() {
+            lines.push(format!("  new: {new}"));
+        }
         let here = names(&|l| *l == Local::Present);
-        if !here.is_empty() { lines.push(format!("  already here (merge keeps yours, overwrite replaces them): {here}")); }
+        if !here.is_empty() {
+            lines.push(format!(
+                "  already here (merge keeps yours, overwrite replaces them): {here}"
+            ));
+        }
         let same = names(&|l| *l == Local::Identical);
-        if !same.is_empty() { lines.push(format!("  identical: {same}")); }
+        if !same.is_empty() {
+            lines.push(format!("  identical: {same}"));
+        }
         for (k, n, l) in &items {
             if let Local::Locked(why) = l {
                 lines.push(format!("  never replaced: {k} `{}` — {why}", shown(n)));
@@ -120,7 +160,9 @@ impl ImportPlan {
                     Some(Act::Replace) => Outcome::Replaced,
                     Some(Act::Keep(_)) => Outcome::Kept,
                 };
-                let note = act(local, c).map(|a| self.item_note(kind, &name, &a)).unwrap_or_default();
+                let note = act(local, c)
+                    .map(|a| self.item_note(kind, &name, &a))
+                    .unwrap_or_default();
                 let mut note = note.trim().to_string();
                 if let Some(rest) = note.strip_prefix("— ") {
                     note = rest.to_owned();
@@ -129,12 +171,24 @@ impl ImportPlan {
                 }
                 let executable = match kind {
                     "skill" | "MCP server" => true,
-                    "profile" => self.profiles.iter().any(|p| p.target == name && p.executable),
+                    "profile" => self
+                        .profiles
+                        .iter()
+                        .any(|p| p.target == name && p.executable),
                     _ => false,
                 };
                 // Only an item being added can end up without a credential.
-                let missing_credential = outcome == Outcome::Added && self.lacks_credential(kind, &name);
-                PlanItem { kind, name, status, outcome, executable, missing_credential, note }
+                let missing_credential =
+                    outcome == Outcome::Added && self.lacks_credential(kind, &name);
+                PlanItem {
+                    kind,
+                    name,
+                    status,
+                    outcome,
+                    executable,
+                    missing_credential,
+                    note,
+                }
             })
             .collect()
     }
@@ -220,21 +274,38 @@ impl ImportPlan {
                 .iter()
                 .find(|p| p.target == name)
                 .is_some_and(|p| self.bundle.profiles[p.index].managed_key && p.key.is_none()),
-            "account" => self.accounts.iter().find(|a| a.id == name).is_some_and(|a| {
-                a.key.is_none() && a.account.key.is_none() && !matches!(a.account.source(), Ok(KeySource::Env | KeySource::Keychain))
-            }),
+            "account" => self
+                .accounts
+                .iter()
+                .find(|a| a.id == name)
+                .is_some_and(|a| {
+                    a.key.is_none()
+                        && a.account.key.is_none()
+                        && !matches!(a.account.source(), Ok(KeySource::Env | KeySource::Keychain))
+                }),
             _ => false,
         }
     }
 
     pub(super) fn acts(&self, g: Group) -> Vec<(&'static str, String, Act)> {
         let c = self.choices.resolved(g);
-        self.items(g).into_iter().filter_map(|(k, n, l)| act(l, c).map(|a| (k, n, a))).collect()
+        self.items(g)
+            .into_iter()
+            .filter_map(|(k, n, l)| act(l, c).map(|a| (k, n, a)))
+            .collect()
     }
 
     /// Number of local items that will be replaced.
     pub fn replacements(&self) -> usize {
-        Group::ALL.into_iter().map(|g| self.acts(g).iter().filter(|(_, _, a)| *a == Act::Replace).count()).sum()
+        Group::ALL
+            .into_iter()
+            .map(|g| {
+                self.acts(g)
+                    .iter()
+                    .filter(|(_, _, a)| *a == Act::Replace)
+                    .count()
+            })
+            .sum()
     }
 
     /// Fixed, redacted description of what [`apply_import`] will do.
@@ -251,14 +322,31 @@ impl ImportPlan {
             let acts = self.acts(g);
             adds += acts.iter().filter(|(_, _, a)| *a == Act::Add).count();
             replaces += acts.iter().filter(|(_, _, a)| *a == Act::Replace).count();
-            kept += acts.iter().filter(|(_, _, a)| matches!(a, Act::Keep(_))).count();
+            kept += acts
+                .iter()
+                .filter(|(_, _, a)| matches!(a, Act::Keep(_)))
+                .count();
             let bulky = matches!(g, Group::Memory | Group::Sessions);
             if bulky {
-                let names = |want: fn(&Act) -> bool| capped(acts.iter().filter(|(_, _, a)| want(a)).map(|(_, n, _)| format!("`{}`", shown(n))));
+                let names = |want: fn(&Act) -> bool| {
+                    capped(
+                        acts.iter()
+                            .filter(|(_, _, a)| want(a))
+                            .map(|(_, n, _)| format!("`{}`", shown(n))),
+                    )
+                };
                 let n = |want: fn(&Act) -> bool| acts.iter().filter(|(_, _, a)| want(a)).count();
-                let what = if g == Group::Memory { "memory entries" } else { "sessions" };
-                if n(|a| *a == Act::Add) > 0 { lines.push(format!("    + {} {what} added", n(|a| *a == Act::Add))); }
-                if n(|a| *a == Act::Replace) > 0 { lines.push(format!("    ~ replaced: {}", names(|a| *a == Act::Replace))); }
+                let what = if g == Group::Memory {
+                    "memory entries"
+                } else {
+                    "sessions"
+                };
+                if n(|a| *a == Act::Add) > 0 {
+                    lines.push(format!("    + {} {what} added", n(|a| *a == Act::Add)));
+                }
+                if n(|a| *a == Act::Replace) > 0 {
+                    lines.push(format!("    ~ replaced: {}", names(|a| *a == Act::Replace)));
+                }
                 for (_, name, a) in &acts {
                     if let Act::Keep(why) = a {
                         lines.push(format!("    = `{}`: {why}", shown(name)));
@@ -273,7 +361,9 @@ impl ImportPlan {
                 let extra = self.item_note(kind, name, a);
                 match a {
                     Act::Add => lines.push(format!("    + {kind} `{}`{extra}", shown(name))),
-                    Act::Replace => lines.push(format!("    ~ {kind} `{}` replaced{extra}", shown(name))),
+                    Act::Replace => {
+                        lines.push(format!("    ~ {kind} `{}` replaced{extra}", shown(name)))
+                    }
                     Act::Keep(why) => lines.push(format!("    = {kind} `{}`: {why}", shown(name))),
                 }
             }
@@ -294,7 +384,10 @@ impl ImportPlan {
             );
         }
         if self.has(Group::Profiles) && self.choices.resolved(Group::Profiles) != Choice::Skip {
-            lines.push("No profile is activated and no trust/sudo/memory-disclosure setting is imported.".into());
+            lines.push(
+                "No profile is activated and no trust/sudo/memory-disclosure setting is imported."
+                    .into(),
+            );
         }
         lines.extend(self.notes.iter().cloned());
         lines
@@ -306,11 +399,21 @@ impl ImportPlan {
             "profile" => {
                 if let Some(p) = self.profiles.iter().find(|p| p.target == name) {
                     let src = &self.bundle.profiles[p.index].name;
-                    if p.key.is_some() { extra.push("with its key file"); }
-                    if p.executable { extra.push("with hooks/extensions/verify commands"); }
-                    if *a == Act::Replace { extra.extend(p.kept_local.iter().copied()); }
+                    if p.key.is_some() {
+                        extra.push("with its key file");
+                    }
+                    if p.executable {
+                        extra.push("with hooks/extensions/verify commands");
+                    }
+                    if *a == Act::Replace {
+                        extra.extend(p.kept_local.iter().copied());
+                    }
                     extra.push("not activated");
-                    let from = if src != name { format!(" (from `{}`)", shown(src)) } else { String::new() };
+                    let from = if src != name {
+                        format!(" (from `{}`)", shown(src))
+                    } else {
+                        String::new()
+                    };
                     return format!("{from} — {}", extra.join("; "));
                 }
             }
@@ -328,16 +431,28 @@ impl ImportPlan {
                     return format!(" ({cred})");
                 }
             }
-            "skill" | "MCP server" if matches!(a, Act::Add | Act::Replace) => return " (live after the next reload/restart)".into(),
+            "skill" | "MCP server" if matches!(a, Act::Add | Act::Replace) => {
+                return " (live after the next reload/restart)".into()
+            }
             _ => {}
         }
         String::new()
     }
 
     fn executable(&self) -> bool {
-        let live = |g: Group| self.acts(g).iter().any(|(k, _, a)| matches!(a, Act::Add | Act::Replace) && (*k == "skill" || *k == "MCP server"));
+        let live = |g: Group| {
+            self.acts(g).iter().any(|(k, _, a)| {
+                matches!(a, Act::Add | Act::Replace) && (*k == "skill" || *k == "MCP server")
+            })
+        };
         let exec_profile = self.choices.resolved(Group::Profiles) != Choice::Skip
-            && self.profiles.iter().any(|p| p.executable && matches!(act(&p.local, self.choices.resolved(Group::Profiles)), Some(Act::Add | Act::Replace)));
+            && self.profiles.iter().any(|p| {
+                p.executable
+                    && matches!(
+                        act(&p.local, self.choices.resolved(Group::Profiles)),
+                        Some(Act::Add | Act::Replace)
+                    )
+            });
         live(Group::Skills) || exec_profile
     }
 

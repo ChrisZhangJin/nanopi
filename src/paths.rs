@@ -27,7 +27,10 @@ pub fn nanopi_home() -> Option<PathBuf> {
 }
 
 pub(crate) fn base_override() -> Option<(&'static str, PathBuf)> {
-    select_base_override(std::env::var_os("NANOPI_BASE"), std::env::var_os("NANOPI_HOME"))
+    select_base_override(
+        std::env::var_os("NANOPI_BASE"),
+        std::env::var_os("NANOPI_HOME"),
+    )
 }
 
 fn select_base_override(
@@ -36,7 +39,10 @@ fn select_base_override(
 ) -> Option<(&'static str, PathBuf)> {
     base.filter(|p| !p.is_empty())
         .map(|p| ("NANOPI_BASE", p.into()))
-        .or_else(|| home.filter(|p| !p.is_empty()).map(|p| ("NANOPI_HOME", p.into())))
+        .or_else(|| {
+            home.filter(|p| !p.is_empty())
+                .map(|p| ("NANOPI_HOME", p.into()))
+        })
 }
 
 /// A migration destination expands the OS-user tilde spelling, not the
@@ -173,7 +179,8 @@ pub fn history_path(cwd: &Path) -> Option<PathBuf> {
 }
 
 fn history_path_in(home: &Path, cwd: &Path) -> PathBuf {
-    home.join("history").join(format!("{}.jsonl", history_key(cwd)))
+    home.join("history")
+        .join(format!("{}.jsonl", history_key(cwd)))
 }
 
 /// `<dir-name>-<16 hex>`: the workspace root's directory name (sanitized,
@@ -187,11 +194,24 @@ pub fn history_key(cwd: &Path) -> String {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default()
         .chars()
-        .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' || c == '.' { c } else { '_' })
+        .map(|c| {
+            if c.is_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                c
+            } else {
+                '_'
+            }
+        })
         .take(48)
         .collect();
-    let name = if name.is_empty() || name.chars().all(|c| c == '.') { "root".to_string() } else { name };
-    format!("{name}-{:016x}", fnv1a64(root.as_os_str().as_encoded_bytes()))
+    let name = if name.is_empty() || name.chars().all(|c| c == '.') {
+        "root".to_string()
+    } else {
+        name
+    };
+    format!(
+        "{name}-{:016x}",
+        fnv1a64(root.as_os_str().as_encoded_bytes())
+    )
 }
 
 /// 64-bit FNV-1a: fixed constants, so the key is stable across builds
@@ -220,7 +240,11 @@ pub fn workspace_root(cwd: &Path) -> PathBuf {
         }
         if git.is_file() {
             let main = std::fs::read_to_string(&git).ok().and_then(|t| {
-                let gitdir = t.lines().find_map(|l| l.strip_prefix("gitdir:"))?.trim().to_string();
+                let gitdir = t
+                    .lines()
+                    .find_map(|l| l.strip_prefix("gitdir:"))?
+                    .trim()
+                    .to_string();
                 let path = canon(&dir.join(gitdir));
                 let worktrees = path.parent()?;
                 if worktrees.file_name()? != "worktrees" {
@@ -229,7 +253,11 @@ pub fn workspace_root(cwd: &Path) -> PathBuf {
                 let dot_git = worktrees.parent()?;
                 // `<main>/.git/worktrees/x` → `<main>`; a bare repo's
                 // `<repo>.git/worktrees/x` → `<repo>.git` itself.
-                Some(if dot_git.file_name()? == ".git" { dot_git.parent()?.to_path_buf() } else { dot_git.to_path_buf() })
+                Some(if dot_git.file_name()? == ".git" {
+                    dot_git.parent()?.to_path_buf()
+                } else {
+                    dot_git.to_path_buf()
+                })
             });
             return main.unwrap_or(dir);
         }
@@ -280,7 +308,10 @@ pub fn is_within_agents_root(path: &Path, agents_root: &Path) -> bool {
     if path == agents_root || path.starts_with(agents_root) {
         return true;
     }
-    if let (Ok(p), Ok(a)) = (std::fs::canonicalize(path), std::fs::canonicalize(agents_root)) {
+    if let (Ok(p), Ok(a)) = (
+        std::fs::canonicalize(path),
+        std::fs::canonicalize(agents_root),
+    ) {
         if p == a || p.starts_with(&a) {
             return true;
         }

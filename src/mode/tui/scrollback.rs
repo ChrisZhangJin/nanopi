@@ -11,11 +11,17 @@ pub(super) fn worker_route_line(notice: crate::agent_registry::WorkerRouteNotice
         let limited: String = s.chars().take(240).map(|c| if c.is_whitespace() { ' ' } else { c })
             .filter(|c| !c.is_control() && !matches!(c, '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
             .collect();
-        fit_width(&limited.split_whitespace().collect::<Vec<_>>().join(" "), width)
+        fit_width(
+            &limited.split_whitespace().collect::<Vec<_>>().join(" "),
+            width,
+        )
     }
     let route = notice.route;
     let model = route.model.as_deref().unwrap_or_default();
-    let model = route.account.as_deref().map_or_else(|| model.to_owned(), |a| crate::worker_routing::model_label(a, model));
+    let model = route.account.as_deref().map_or_else(
+        || model.to_owned(),
+        |a| crate::worker_routing::model_label(a, model),
+    );
     let reason = clean(route.reason.as_deref().unwrap_or_default(), 100);
     let source = match route.source.as_deref() {
         Some("auto") => "Auto",
@@ -28,14 +34,25 @@ pub(super) fn worker_route_line(notice: crate::agent_registry::WorkerRouteNotice
         Some("default") => "default",
         _ => "configured endpoint",
     };
-    let changed = if notice.changed && source != "fallback" { "route changed · " } else { "" };
+    let changed = if notice.changed && source != "fallback" {
+        "route changed · "
+    } else {
+        ""
+    };
     let detail = if reason.is_empty() {
         source.to_owned()
     } else {
-        let reason = reason.strip_prefix(source).and_then(|s| s.strip_prefix(": ")).unwrap_or(&reason);
+        let reason = reason
+            .strip_prefix(source)
+            .and_then(|s| s.strip_prefix(": "))
+            .unwrap_or(&reason);
         format!("{source}: {reason}")
     };
-    format!("↳ {} · {} · {changed}{detail}", notice.id, clean(&model, 64))
+    format!(
+        "↳ {} · {} · {changed}{detail}",
+        notice.id,
+        clean(&model, 64)
+    )
 }
 
 pub(super) fn drain_worker_routes(
@@ -100,10 +117,17 @@ pub(super) fn on_agent_event(term: &mut Term, app: &mut App, ev: AgentEvent) -> 
             flush_stream_buf(term, app)?;
             end_thinking(app);
             let (leading, body) = tool_call_bar_text(&call.name, &call.arguments);
-            let bg_default = crate::agent_registry::global().is_some_and(|r| r.background_default());
+            let bg_default =
+                crate::agent_registry::global().is_some_and(|r| r.background_default());
             let wait = bar_wait(&call.name, &call.arguments, bg_default);
-            app.pending_tool_calls
-                .push((call.id.clone(), PendingBar { leading, body, wait }));
+            app.pending_tool_calls.push((
+                call.id.clone(),
+                PendingBar {
+                    leading,
+                    body,
+                    wait,
+                },
+            ));
             // Start the live "Elapsed X.Xs" clock so the dock can
             // render a blue running-state strip until ToolResult.
             app.tool_started_at = Some(std::time::Instant::now());
@@ -137,7 +161,9 @@ pub(super) fn on_agent_event(term: &mut Term, app: &mut App, ev: AgentEvent) -> 
         } => {
             flush_stream_buf(term, app)?;
             end_thinking(app);
-            let preview = if matches!(tool_name.as_str(), "agent" | "send_message") && content.contains("# Report\n") {
+            let preview = if matches!(tool_name.as_str(), "agent" | "send_message")
+                && content.contains("# Report\n")
+            {
                 Some(collapsed_report_preview(term, app, &content))
             } else {
                 None

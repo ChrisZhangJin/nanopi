@@ -187,7 +187,10 @@ const WRAPPERS: &[&str] = &[
 /// are included on purpose so `bash -c "sudo …"` is caught; the price is
 /// that `echo "sudo …"` asks too, which errs on the safe side.
 fn is_separator(c: char) -> bool {
-    matches!(c, ';' | '&' | '|' | '(' | ')' | '`' | '\n' | '{' | '}' | '"' | '\'' | '$')
+    matches!(
+        c,
+        ';' | '&' | '|' | '(' | ')' | '`' | '\n' | '{' | '}' | '"' | '\'' | '$'
+    )
 }
 
 /// Whether `cmd` runs `sudo` in command position anywhere. `grep sudo
@@ -200,11 +203,13 @@ pub fn invokes_sudo(cmd: &str) -> bool {
             if base == "sudo" {
                 return true;
             }
-            let is_assignment = word
-                .split_once('=')
-                .is_some_and(|(k, _)| !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
+            let is_assignment = word.split_once('=').is_some_and(|(k, _)| {
+                !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            });
             let is_option = word.starts_with('-');
-            let is_number = word.chars().all(|c| c.is_ascii_digit() || c == '.' || c == 's' || c == 'm');
+            let is_number = word
+                .chars()
+                .all(|c| c.is_ascii_digit() || c == '.' || c == 's' || c == 'm');
             if WRAPPERS.contains(&base) || is_assignment || is_option || is_number {
                 continue;
             }
@@ -245,7 +250,10 @@ async fn ask(command: &str) -> bool {
     QUEUE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .push_back(SudoRequest { command: command.to_string(), reply: tx });
+        .push_back(SudoRequest {
+            command: command.to_string(),
+            reply: tx,
+        });
     rx.await.unwrap_or(false)
 }
 
@@ -264,9 +272,11 @@ pub async fn check(cmd: &str) -> Result<(), String> {
             if ask(cmd).await {
                 Ok(())
             } else {
-                Err("the user declined this sudo command. Do not retry it or work around it; \
+                Err(
+                    "the user declined this sudo command. Do not retry it or work around it; \
                      ask the user how they want to proceed."
-                    .to_string())
+                        .to_string(),
+                )
             }
         }
         _ => Ok(()),
@@ -300,7 +310,9 @@ fn static_refusal(p: &Policy) -> Option<String> {
             ))
         }
         Availability::Unavailable => {
-            return Some(format!("sudo is not available to this user. {GIVE_COMMAND}"))
+            return Some(format!(
+                "sudo is not available to this user. {GIVE_COMMAND}"
+            ))
         }
         _ => {}
     }

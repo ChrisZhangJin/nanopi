@@ -237,7 +237,11 @@ fn spawn_sse_server(bodies: Vec<Vec<String>>) -> u16 {
             }
             let length = String::from_utf8_lossy(&seen)
                 .lines()
-                .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0)))
+                .find_map(|l| {
+                    l.to_ascii_lowercase()
+                        .strip_prefix("content-length:")
+                        .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                })
                 .unwrap_or(0);
             let mut body = vec![0u8; length];
             let _ = stream.read_exact(&mut body);
@@ -283,13 +287,25 @@ fn print_turn_with_diagnostics(
 ) -> (String, serde_json::Value) {
     let home = tempfile::tempdir().unwrap();
     let cwd = tempfile::tempdir().unwrap();
-    std::fs::write(cwd.path().join("secret.txt"), "FILE-CONTENT-SENTINEL line\n").unwrap();
+    std::fs::write(
+        cwd.path().join("secret.txt"),
+        "FILE-CONTENT-SENTINEL line\n",
+    )
+    .unwrap();
     let diagnostics = home.path().join("diagnostics");
     let mut rounds: Vec<Vec<String>> = calls
         .iter()
-        .map(|(name, args)| vec![tool_call_chunk(name, &args.to_string()), finish_chunk("tool_calls")])
+        .map(|(name, args)| {
+            vec![
+                tool_call_chunk(name, &args.to_string()),
+                finish_chunk("tool_calls"),
+            ]
+        })
         .collect();
-    rounds.push(vec![text_chunk("diagnostics-turn-done"), finish_chunk("stop")]);
+    rounds.push(vec![
+        text_chunk("diagnostics-turn-done"),
+        finish_chunk("stop"),
+    ]);
     let port = spawn_sse_server(rounds);
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_nanopi"));
     cmd.current_dir(cwd.path())
@@ -314,15 +330,29 @@ fn print_turn_with_diagnostics(
         "stdout: {stdout}\nstderr: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let run = std::fs::read_dir(&diagnostics).unwrap().next().unwrap().unwrap().path();
+    let run = std::fs::read_dir(&diagnostics)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
     assert!(
         run.join("completed").is_file(),
         "run not completed: {:?}\nstderr: {}",
-        std::fs::read_dir(&run).unwrap().flatten().map(|e| e.file_name()).collect::<Vec<_>>(),
+        std::fs::read_dir(&run)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect::<Vec<_>>(),
         String::from_utf8_lossy(&output.stderr)
     );
     let mut log = String::new();
-    for name in ["events.2.jsonl", "events.1.jsonl", "events.jsonl", "summary.json"] {
+    for name in [
+        "events.2.jsonl",
+        "events.1.jsonl",
+        "events.jsonl",
+        "summary.json",
+    ] {
         log.push_str(&std::fs::read_to_string(run.join(name)).unwrap_or_default());
     }
     let summary = Command::new(env!("CARGO_BIN_EXE_nanopi"))
@@ -338,7 +368,13 @@ fn operations(summary: &serde_json::Value) -> Vec<String> {
         .as_array()
         .unwrap()
         .iter()
-        .map(|g| format!("{}/{}", g["operation"].as_str().unwrap(), g["label"].as_str().unwrap()))
+        .map(|g| {
+            format!(
+                "{}/{}",
+                g["operation"].as_str().unwrap(),
+                g["label"].as_str().unwrap()
+            )
+        })
         .collect()
 }
 
@@ -350,7 +386,10 @@ fn a_print_turn_records_provider_and_tool_timings_without_content() {
         &[],
         "PROMPT-SENTINEL please list things",
         &[
-            ("bash", serde_json::json!({"command": "echo OUTPUT-SENTINEL"})),
+            (
+                "bash",
+                serde_json::json!({"command": "echo OUTPUT-SENTINEL"}),
+            ),
             ("read", serde_json::json!({"path": "secret.txt"})),
         ],
     );
@@ -381,9 +420,15 @@ fn a_print_turn_records_provider_and_tool_timings_without_content() {
         "secret.txt",
         "\"detail\"",
     ] {
-        assert!(!log.contains(secret), "{secret} leaked into basic diagnostics");
+        assert!(
+            !log.contains(secret),
+            "{secret} leaked into basic diagnostics"
+        );
     }
-    assert!(summary.get("details").is_none(), "basic summary has no details");
+    assert!(
+        summary.get("details").is_none(),
+        "basic summary has no details"
+    );
 }
 
 /// `detailed` adds the tool name, command prefix, model and file basename,
@@ -404,7 +449,8 @@ fn detailed_level_records_context_but_no_secrets() {
         (&["--diagnostics-level", "detailed"][..], &[][..]),
         (&[][..], &[("NANOPI_DIAGNOSTICS_LEVEL", "detailed")][..]),
     ] {
-        let (log, summary) = print_turn_with_diagnostics(args, env, "PROMPT-SENTINEL do it", &calls);
+        let (log, summary) =
+            print_turn_with_diagnostics(args, env, "PROMPT-SENTINEL do it", &calls);
         assert!(log.contains("\"detail\""), "no detail fields: {log}");
         assert!(log.contains("\"tool\":\"bash\""), "tool name missing");
         assert!(log.contains("\"tool\":\"read\""), "read tool name missing");
@@ -412,7 +458,10 @@ fn detailed_level_records_context_but_no_secrets() {
         assert!(log.contains("\"file\":\"secret.txt\""), "basename missing");
         assert!(log.contains("\"command\":\": -H"), "command prefix missing");
         assert!(log.contains("\"session\":\""), "session id missing");
-        assert!(!log.contains("\"session\":\"***\""), "session id was masked");
+        assert!(
+            !log.contains("\"session\":\"***\""),
+            "session id was masked"
+        );
         for secret in [
             API_KEY,
             "SENTINELkey",
@@ -427,7 +476,10 @@ fn detailed_level_records_context_but_no_secrets() {
             "FILE-CONTENT-SENTINEL",
             "diagnostics-turn-done",
         ] {
-            assert!(!log.contains(secret), "{secret} leaked into detailed diagnostics");
+            assert!(
+                !log.contains(secret),
+                "{secret} leaked into detailed diagnostics"
+            );
         }
         let details = &summary["details"];
         let values = |field: &str| -> Vec<String> {
@@ -448,7 +500,12 @@ fn detailed_level_records_context_but_no_secrets() {
 fn an_unknown_level_is_refused_by_the_flag() {
     let home = tempfile::tempdir().unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_nanopi"))
-        .args(["--diagnostics-level", "verbose", "--dream-schedule", "status"])
+        .args([
+            "--diagnostics-level",
+            "verbose",
+            "--dream-schedule",
+            "status",
+        ])
         .env("NANOPI_HOME", home.path())
         .output()
         .unwrap();

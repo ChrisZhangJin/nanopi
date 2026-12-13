@@ -186,7 +186,11 @@ impl Sandbox {
         let mut out = Vec::new();
         let base = self.cwd.join(".nanopi/agents");
         for run in std::fs::read_dir(&base).into_iter().flatten().flatten() {
-            for a in std::fs::read_dir(run.path()).into_iter().flatten().flatten() {
+            for a in std::fs::read_dir(run.path())
+                .into_iter()
+                .flatten()
+                .flatten()
+            {
                 if a.path().is_dir() {
                     out.push(a.path());
                 }
@@ -243,7 +247,11 @@ fn wait_file(p: &Path, secs: u64) -> String {
                 return s;
             }
         }
-        assert!(Instant::now() < deadline, "timed out waiting for {}", p.display());
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {}",
+            p.display()
+        );
         std::thread::sleep(Duration::from_millis(50));
     }
 }
@@ -319,7 +327,11 @@ fn sc1_single_parallel_chain() {
         sb.agent("scout", "read, ls");
         let (port, _log) = spawn_server(handler(args.clone(), child));
         let (out, v) = sb.run(port, "dispatch sc1");
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         assert_eq!(v["status"], "completed", "{v}");
         let tools = tool_texts(&v).join("\n");
         for e in &expect {
@@ -347,19 +359,31 @@ fn sc1_child_panic_isolated() {
         dispatch_args(serde_json::json!({"agent":"worker","task":"crash sc1-kill"})),
         |req: &str| {
             if tool_results(req) == 0 {
-                call("bash", serde_json::json!({"command":"kill -9 $PPID; sleep 5"}))
+                call(
+                    "bash",
+                    serde_json::json!({"command":"kill -9 $PPID; sleep 5"}),
+                )
             } else {
                 text("- [x] should not get here")
             }
         },
     ));
     let (out, v) = sb.run(port, "dispatch crash");
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert_eq!(v["status"], "completed", "{v}");
     let tools = tool_texts(&v).join("\n");
     assert!(tools.contains("Agent failed"), "{tools}");
     assert!(tools.contains("signal 9"), "{tools}");
-    let last = v["messages"].as_array().unwrap().last().unwrap().to_string();
+    let last = v["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()
+        .to_string();
     assert!(last.contains("PARENT-DONE"), "parent kept running: {last}");
 }
 
@@ -389,8 +413,14 @@ fn sc2_cancel_kills_group() {
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    let gc: u32 = wait_file(&sb.cwd.join("gc.pid"), 60).trim().parse().unwrap();
-    let ch: u32 = wait_file(&sb.cwd.join("child.pid"), 60).trim().parse().unwrap();
+    let gc: u32 = wait_file(&sb.cwd.join("gc.pid"), 60)
+        .trim()
+        .parse()
+        .unwrap();
+    let ch: u32 = wait_file(&sb.cwd.join("child.pid"), 60)
+        .trim()
+        .parse()
+        .unwrap();
     assert!(alive(gc) && alive(ch));
     assert!(!pgrep_live(&marker).is_empty(), "grandchild is findable");
 
@@ -405,8 +435,7 @@ fn sc2_cancel_kills_group() {
     assert_eq!(status.code(), Some(143), "{status:?}");
 
     let deadline = Instant::now() + Duration::from_secs(10);
-    while (alive(gc) || alive(ch) || !pgrep_live(&marker).is_empty()) && Instant::now() < deadline
-    {
+    while (alive(gc) || alive(ch) || !pgrep_live(&marker).is_empty()) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));
     }
     assert!(!alive(ch), "child {ch} survived");
@@ -424,7 +453,10 @@ fn sc3_transcript_isolated() {
         dispatch_args(serde_json::json!({"agent":"scout","task":"look sc3"})),
         |req: &str| {
             if tool_results(req) == 0 {
-                call("bash", serde_json::json!({"command":"echo CHILD-INTERNAL-SC3"}))
+                call(
+                    "bash",
+                    serde_json::json!({"command":"echo CHILD-INTERNAL-SC3"}),
+                )
             } else {
                 text("- [x] looked")
             }
@@ -432,12 +464,19 @@ fn sc3_transcript_isolated() {
     ));
     // Persist the parent session (default), so it can be inspected.
     let (out, _v) = sb.run(port, "dispatch sc3");
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let dirs = sb.agent_dirs();
     assert_eq!(dirs.len(), 1);
     assert!(dirs[0].ends_with("a1"), "{}", dirs[0].display());
     let t = std::fs::read_to_string(dirs[0].join("transcript.jsonl")).unwrap();
-    assert!(t.contains("CHILD-INTERNAL-SC3"), "child transcript has its work");
+    assert!(
+        t.contains("CHILD-INTERNAL-SC3"),
+        "child transcript has its work"
+    );
 
     let mut parent_sessions = Vec::new();
     let mut stack = vec![sb.home.clone()];
@@ -521,11 +560,7 @@ fn sc4_tools_limits_cap() {
         let (out, v) = sb.run(port, "dispatch sc4 cap");
         assert!(out.status.success());
         let tools = tool_texts(&v).join("\n");
-        assert_eq!(
-            tools.matches("agent limit reached").count(),
-            1,
-            "{tools}"
-        );
+        assert_eq!(tools.matches("agent limit reached").count(), 1, "{tools}");
     }
 }
 
@@ -568,7 +603,10 @@ fn sc5_amendment_and_checklist() {
         std::thread::sleep(Duration::from_millis(20));
     };
     {
-        let mut f = std::fs::OpenOptions::new().append(true).open(&brief).unwrap();
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&brief)
+            .unwrap();
         f.write_all(format!("\n## Amendment 1\n\n{amended}\n").as_bytes())
             .unwrap();
     }
@@ -585,7 +623,9 @@ fn sc5_amendment_and_checklist() {
     let report = std::fs::read_to_string(brief.with_file_name("report.md")).unwrap();
     assert!(report.contains("sc5 base task"), "{report}");
     assert!(
-        report.lines().any(|l| l.contains("- [") && l.contains(amended)),
+        report
+            .lines()
+            .any(|l| l.contains("- [") && l.contains(amended)),
         "{report}"
     );
 }
@@ -610,19 +650,35 @@ fn final_answer_reaches_parent_above_checklist() {
         },
     ));
     let (out, v) = sb.run(port, "dispatch answer");
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let tools = tool_texts(&v).join("\n");
     // The child's contract report (brief.rs `render_report`) ends with
     // Files changed → Open issues → Checklist → Summary, so the final
     // answer lives under `## Summary`, after the checklist. The answer
     // must still reach the parent's tool result — checklist alone is not
     // enough — and the checklist alone must not be mistaken for it.
-    let a = tools.find("FINAL-ANSWER-SRC-SUMMARY").unwrap_or_else(|| panic!("answer lost: {tools}"));
-    let c = tools.find("## Checklist").unwrap_or_else(|| panic!("no checklist: {tools}"));
-    let s = tools.find("## Summary").unwrap_or_else(|| panic!("no summary: {tools}"));
-    assert!(c < a, "answer must arrive inside the report summary: {tools}");
+    let a = tools
+        .find("FINAL-ANSWER-SRC-SUMMARY")
+        .unwrap_or_else(|| panic!("answer lost: {tools}"));
+    let c = tools
+        .find("## Checklist")
+        .unwrap_or_else(|| panic!("no checklist: {tools}"));
+    let s = tools
+        .find("## Summary")
+        .unwrap_or_else(|| panic!("no summary: {tools}"));
+    assert!(
+        c < a,
+        "answer must arrive inside the report summary: {tools}"
+    );
     assert!(s < a, "answer must sit under `## Summary`: {tools}");
-    assert!(tools.contains("- [x] summarise src"), "no checklist item: {tools}");
+    assert!(
+        tools.contains("- [x] summarise src"),
+        "no checklist item: {tools}"
+    );
 }
 
 // ── SC6: cross-process stale write ──

@@ -104,7 +104,11 @@ pub fn parse_stats_args(arg: &str) -> StatsCmd {
                 if w.starts_with("--") {
                     return StatsCmd::Usage(format!("stats: unknown option `{w}`\n{STATS_USAGE}"));
                 } else if filter.is_some() {
-                    let what = if sub == "backfill-outcomes" { "directory" } else { "filter word" };
+                    let what = if sub == "backfill-outcomes" {
+                        "directory"
+                    } else {
+                        "filter word"
+                    };
                     return StatsCmd::Usage(format!("stats: one {what} only\n{STATS_USAGE}"));
                 } else {
                     filter = Some(w.to_string());
@@ -117,7 +121,9 @@ pub fn parse_stats_args(arg: &str) -> StatsCmd {
             }
         }
         None => StatsCmd::Usage(STATS_USAGE.into()),
-        Some(other) => StatsCmd::Usage(format!("stats: unknown subcommand `{other}`\n{STATS_USAGE}")),
+        Some(other) => StatsCmd::Usage(format!(
+            "stats: unknown subcommand `{other}`\n{STATS_USAGE}"
+        )),
     }
 }
 
@@ -171,7 +177,11 @@ impl Store {
         {
             use std::os::unix::fs::OpenOptionsExt;
             // Create with 0600 before SQLite ever sees it.
-            let _ = std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(path);
+            let _ = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .mode(0o600)
+                .open(path);
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
         }
@@ -187,12 +197,15 @@ impl Store {
     /// (never the process-wide home, which may be another one).
     fn migrate(&mut self, home: Option<&Path>) -> Result<(), String> {
         let version = |conn: &rusqlite::Connection| {
-            conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).map_err(sql_err)
+            conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                .map_err(sql_err)
         };
         match version(&self.conn)? {
             SCHEMA_VERSION => return Ok(()),
             v if v > SCHEMA_VERSION => {
-                return Err(format!("stats store schema v{v} is newer than this nanopi (v{SCHEMA_VERSION})"))
+                return Err(format!(
+                    "stats store schema v{v} is newer than this nanopi (v{SCHEMA_VERSION})"
+                ))
             }
             _ => {}
         }
@@ -208,7 +221,9 @@ impl Store {
             return if version == SCHEMA_VERSION {
                 Ok(())
             } else {
-                Err(format!("stats store schema v{version} is newer than this nanopi (v{SCHEMA_VERSION})"))
+                Err(format!(
+                    "stats store schema v{version} is newer than this nanopi (v{SCHEMA_VERSION})"
+                ))
             };
         }
         tx.commit().map_err(sql_err)?;
@@ -228,9 +243,12 @@ impl Store {
             .map_err(sql_err)?;
         // Every statement is `IF NOT EXISTS`: v0, v1 and v2 stores all end at v3.
         tx.execute_batch(TOOL_DURATIONS_V1).map_err(sql_err)?;
-        tx.execute_batch(super::model_response::MODEL_RESPONSES_V2).map_err(sql_err)?;
-        tx.execute_batch(super::outcome::OUTCOMES_V3).map_err(sql_err)?;
-        tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}")).map_err(sql_err)?;
+        tx.execute_batch(super::model_response::MODEL_RESPONSES_V2)
+            .map_err(sql_err)?;
+        tx.execute_batch(super::outcome::OUTCOMES_V3)
+            .map_err(sql_err)?;
+        tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))
+            .map_err(sql_err)?;
         tx.commit().map_err(sql_err)?;
         Ok(())
     }
@@ -239,7 +257,11 @@ impl Store {
     /// sample, all in one transaction: `calls + 1`, `total_ms + ms`,
     /// `max_ms = max`, `last_ms = ms`, `avg_ms` an EMA
     /// ([`TOOL_DURATION_EMA_ALPHA`]; the first call sets it).
-    pub fn record_tool_durations(&mut self, samples: &[ToolSample], now_ms: i64) -> Result<usize, String> {
+    pub fn record_tool_durations(
+        &mut self,
+        samples: &[ToolSample],
+        now_ms: i64,
+    ) -> Result<usize, String> {
         if samples.is_empty() {
             return Ok(0);
         }
@@ -261,8 +283,16 @@ impl Store {
                 .map_err(sql_err)?;
             for s in samples {
                 let ms = s.ms.min(i64::MAX as u64) as i64;
-                stmt.execute(params![s.repo, s.tool, s.class, ms, now_ms, keep, TOOL_DURATION_EMA_ALPHA])
-                    .map_err(sql_err)?;
+                stmt.execute(params![
+                    s.repo,
+                    s.tool,
+                    s.class,
+                    ms,
+                    now_ms,
+                    keep,
+                    TOOL_DURATION_EMA_ALPHA
+                ])
+                .map_err(sql_err)?;
             }
         }
         tx.commit().map_err(sql_err)?;
@@ -270,19 +300,32 @@ impl Store {
     }
 
     /// The row for one `(repo, tool, class)`, if any call was recorded.
-    pub fn tool_duration(&self, repo: &str, tool: &str, class: &str) -> Result<Option<ToolDurationRow>, String> {
+    pub fn tool_duration(
+        &self,
+        repo: &str,
+        tool: &str,
+        class: &str,
+    ) -> Result<Option<ToolDurationRow>, String> {
         self.conn
             .prepare_cached(
                 "SELECT repo, tool, class, calls, total_ms, avg_ms, max_ms, last_ms, updated_at
                  FROM tool_durations WHERE repo = ?1 AND tool = ?2 AND class = ?3",
             )
-            .and_then(|mut s| s.query_row(params![repo, tool, class], tool_duration_row).optional())
+            .and_then(|mut s| {
+                s.query_row(params![repo, tool, class], tool_duration_row)
+                    .optional()
+            })
             .map_err(sql_err)
     }
 
     /// Rows by `total_ms` descending, at most `limit`. `repo: None` is every
     /// repo; `filter` keeps classes containing it (plain substring).
-    pub fn tool_durations(&self, repo: Option<&str>, filter: Option<&str>, limit: usize) -> Result<Vec<ToolDurationRow>, String> {
+    pub fn tool_durations(
+        &self,
+        repo: Option<&str>,
+        filter: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ToolDurationRow>, String> {
         let mut stmt = self
             .conn
             .prepare(
@@ -293,7 +336,10 @@ impl Store {
             )
             .map_err(sql_err)?;
         let rows = stmt
-            .query_map(params![repo, filter, limit.min(i64::MAX as usize) as i64], tool_duration_row)
+            .query_map(
+                params![repo, filter, limit.min(i64::MAX as usize) as i64],
+                tool_duration_row,
+            )
             .map_err(sql_err)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(sql_err)
     }
@@ -305,19 +351,36 @@ fn clip_chars(s: &str, max: usize) -> String {
 
 /// `/stats tools` table. `repo` is the current repo (`None` with `--all`,
 /// which adds a repo column); `filter` only phrases the empty-data hint.
-pub fn format_tool_stats(rows: &[ToolDurationRow], repo: Option<&str>, filter: Option<&str>) -> Vec<String> {
+pub fn format_tool_stats(
+    rows: &[ToolDurationRow],
+    repo: Option<&str>,
+    filter: Option<&str>,
+) -> Vec<String> {
     use crate::mode::agents_strip::display_safe;
-    let duration = |ms: u64| if ms < 1000 { format!("{ms}ms") } else { crate::watchdog::format_hms(ms) };
+    let duration = |ms: u64| {
+        if ms < 1000 {
+            format!("{ms}ms")
+        } else {
+            crate::watchdog::format_hms(ms)
+        }
+    };
     if rows.is_empty() {
         let scope = match repo {
             Some(r) => format!(" for repo `{}`", display_safe(r)),
             None => String::new(),
         };
         let what = match filter {
-            Some(f) => format!("no tool calls matching `{}` recorded yet{scope}", display_safe(f)),
+            Some(f) => format!(
+                "no tool calls matching `{}` recorded yet{scope}",
+                display_safe(f)
+            ),
             None => format!("no tool calls recorded yet{scope}"),
         };
-        let hint = if repo.is_some() { " (try /stats tools --all)" } else { "" };
+        let hint = if repo.is_some() {
+            " (try /stats tools --all)"
+        } else {
+            ""
+        };
         return vec![format!(
             "{what}{hint}; durations of successful agent tool calls are collected while background agents run"
         )];
@@ -325,11 +388,28 @@ pub fn format_tool_stats(rows: &[ToolDurationRow], repo: Option<&str>, filter: O
     const TOOL_COL: usize = 14;
     const CLASS_COL: usize = 28;
     const REPO_COL: usize = 20;
-    let repo_w = rows.iter().map(|r| r.repo.chars().count()).max().unwrap_or(4).clamp(4, REPO_COL);
-    let tool_w = rows.iter().map(|r| r.tool.chars().count()).max().unwrap_or(4).clamp(4, TOOL_COL);
-    let class_w = rows.iter().map(|r| r.class.chars().count()).max().unwrap_or(5).clamp(5, CLASS_COL);
+    let repo_w = rows
+        .iter()
+        .map(|r| r.repo.chars().count())
+        .max()
+        .unwrap_or(4)
+        .clamp(4, REPO_COL);
+    let tool_w = rows
+        .iter()
+        .map(|r| r.tool.chars().count())
+        .max()
+        .unwrap_or(4)
+        .clamp(4, TOOL_COL);
+    let class_w = rows
+        .iter()
+        .map(|r| r.class.chars().count())
+        .max()
+        .unwrap_or(5)
+        .clamp(5, CLASS_COL);
     let line = |repo_cell: Option<String>, cells: [String; 6]| {
-        let lead = repo_cell.map(|r| format!("{r:<repo_w$}  ")).unwrap_or_default();
+        let lead = repo_cell
+            .map(|r| format!("{r:<repo_w$}  "))
+            .unwrap_or_default();
         format!(
             "{lead}{:<tool_w$}  {:<class_w$}  {:>6}  {:>7}  {:>7}  {:>7}",
             cells[0], cells[1], cells[2], cells[3], cells[4], cells[5]
@@ -351,7 +431,10 @@ pub fn format_tool_stats(rows: &[ToolDurationRow], repo: Option<&str>, filter: O
             ],
         ));
     }
-    let scope = repo.map_or_else(|| "all repos".to_string(), |r| format!("repo `{}`", display_safe(r)));
+    let scope = repo.map_or_else(
+        || "all repos".to_string(),
+        |r| format!("repo `{}`", display_safe(r)),
+    );
     out.push(format!(
         "{scope}; successful calls only, by total time; avg = moving average (recent calls weigh more); \
          last = most recent call; at most {TOOL_STATS_LIMIT} rows"
@@ -364,10 +447,12 @@ pub fn format_tool_stats(rows: &[ToolDurationRow], repo: Option<&str>, filter: O
 pub fn stats_lines(repo: &str, all: bool, filter: Option<&str>) -> Vec<String> {
     let scope = (!all).then_some(repo);
     let rows = match super::db_path() {
-        Some(p) if p.exists() => match Store::open(&p).and_then(|s| s.tool_durations(scope, filter, TOOL_STATS_LIMIT)) {
-            Ok(rows) => rows,
-            Err(e) => return vec![format!("stats: {e}")],
-        },
+        Some(p) if p.exists() => {
+            match Store::open(&p).and_then(|s| s.tool_durations(scope, filter, TOOL_STATS_LIMIT)) {
+                Ok(rows) => rows,
+                Err(e) => return vec![format!("stats: {e}")],
+            }
+        }
         Some(_) => Vec::new(),
         None => return vec!["stats: cannot resolve NANOPI_HOME".into()],
     };

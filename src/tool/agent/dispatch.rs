@@ -18,12 +18,24 @@ pub(super) async fn run_item(
         Ok(cfg) => cfg,
         Err(soft) => return soft,
     };
-    let prepared = prepare_routed_run(l, &cfg, task, run_cwd, item.description.as_deref(), item.name.as_deref(), item.isolation.as_deref(), item.role.as_deref(), Some(&item.plan));
+    let prepared = prepare_routed_run(
+        l,
+        &cfg,
+        task,
+        run_cwd,
+        item.description.as_deref(),
+        item.name.as_deref(),
+        item.isolation.as_deref(),
+        item.role.as_deref(),
+        Some(&item.plan),
+    );
     if let Ok(p) = &prepared {
         note_supersedes(&l.registry, item, p);
     }
     match prepared {
-        Ok(prepared) if l.registry.detach_foreground() => spawn_detached(&l.registry, prepared).result().await,
+        Ok(prepared) if l.registry.detach_foreground() => {
+            spawn_detached(&l.registry, prepared).result().await
+        }
         Ok(prepared) => run_body(&l.registry, prepared).await,
         Err(soft) => soft,
     }
@@ -55,7 +67,17 @@ pub(super) async fn prepare_item(
     run_cwd: &Path,
 ) -> Result<PreparedRun, ToolOutput> {
     let cfg = build_item_config(l, item, scope, run_cwd)?;
-    let prepared = prepare_routed_run(l, &cfg, task, run_cwd, item.description.as_deref(), item.name.as_deref(), item.isolation.as_deref(), item.role.as_deref(), Some(&item.plan))?;
+    let prepared = prepare_routed_run(
+        l,
+        &cfg,
+        task,
+        run_cwd,
+        item.description.as_deref(),
+        item.name.as_deref(),
+        item.isolation.as_deref(),
+        item.role.as_deref(),
+        Some(&item.plan),
+    )?;
     note_supersedes(&l.registry, item, &prepared);
     Ok(prepared)
 }
@@ -64,7 +86,9 @@ pub(super) async fn prepare_item(
 /// outcome superseded (background, best-effort). The run is the new
 /// agent's run directory name. An unknown id is only a note.
 pub(super) fn note_supersedes(reg: &AgentRegistry, item: &AgentItem, prepared: &PreparedRun) {
-    let Some(old) = item.supersedes.as_deref() else { return };
+    let Some(old) = item.supersedes.as_deref() else {
+        return;
+    };
     if old == prepared.id {
         crate::note!("nanopi: debug: supersedes: {old} cannot supersede itself");
         return;
@@ -72,8 +96,16 @@ pub(super) fn note_supersedes(reg: &AgentRegistry, item: &AgentItem, prepared: &
     if !reg.snapshot().iter().any(|e| e.id == old) {
         crate::note!("nanopi: debug: supersedes: unknown agent {old} in this run");
     }
-    let Some(run) = prepared.dir.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str()) else {
-        crate::note!("nanopi: debug: supersedes: no run directory for {}", prepared.id);
+    let Some(run) = prepared
+        .dir
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+    else {
+        crate::note!(
+            "nanopi: debug: supersedes: no run directory for {}",
+            prepared.id
+        );
         return;
     };
     crate::stats::outcome::mark_superseded_in_background(run, old, &prepared.id);
@@ -81,19 +113,25 @@ pub(super) fn note_supersedes(reg: &AgentRegistry, item: &AgentItem, prepared: &
 
 /// How a queued chain step / batch item is labelled for people.
 pub(super) fn item_label(item: &AgentItem) -> String {
-    item.name.clone()
+    item.name
+        .clone()
         .or_else(|| item.description.clone())
         .or_else(|| item.agent.clone())
         .unwrap_or_else(|| {
             let t: String = item.task.chars().take(60).collect();
-            if t.len() < item.task.len() { format!("{t}…") } else { t }
+            if t.len() < item.task.len() {
+                format!("{t}…")
+            } else {
+                t
+            }
         })
 }
 
 /// The agent's name for people, as written into its brief.
 pub(super) fn brief_name(dir: &Path) -> Option<String> {
     let brief = std::fs::read_to_string(dir.join("brief.md")).ok()?;
-    crate::agent::brief::front_matter_get(&brief, "name").filter(|n| !n.trim().is_empty() && n != "(none)")
+    crate::agent::brief::front_matter_get(&brief, "name")
+        .filter(|n| !n.trim().is_empty() && n != "(none)")
 }
 
 /// `background: true` parallel: prepare every task, start each as a
@@ -112,14 +150,16 @@ pub(super) async fn run_parallel_background(
     if let Some(n) = apply_auto_worktree(&l.spec.merge, &mut items) {
         notes.push(n);
     }
-    let prepared: Vec<(AgentItem, Result<PreparedRun, ToolOutput>)> = join_all(items.into_iter().map(|item| {
-        let run_cwd = resolve_cwd(base_cwd, item.cwd.as_deref());
-        async move {
-            let task = with_scope_note(&item.task, &item.scope);
-            let p = prepare_item(l, &item, &task, scope, &run_cwd).await;
-            (item, p)
-        }
-    })).await;
+    let prepared: Vec<(AgentItem, Result<PreparedRun, ToolOutput>)> =
+        join_all(items.into_iter().map(|item| {
+            let run_cwd = resolve_cwd(base_cwd, item.cwd.as_deref());
+            async move {
+                let task = with_scope_note(&item.task, &item.scope);
+                let p = prepare_item(l, &item, &task, scope, &run_cwd).await;
+                (item, p)
+            }
+        }))
+        .await;
     let batch_id = l.registry.next_group_id('b');
     let mut agents = Vec::new();
     let mut waits = Vec::new();
@@ -136,8 +176,12 @@ pub(super) async fn run_parallel_background(
                 spawn_tracked(&l.registry, prepared, Some(tx));
                 waits.push(rx);
                 let mut line = json!({"id": id, "name": name, "state": AgentState::Queued.as_str(), "archive_path": archive_path});
-                if let Some(n) = route_note { line["route_note"] = json!(n); }
-                if let Some(r) = route_meta { line["route"] = r; }
+                if let Some(n) = route_note {
+                    line["route_note"] = json!(n);
+                }
+                if let Some(r) = route_meta {
+                    line["route"] = r;
+                }
                 agents.push(line);
             }
             Err(soft) => {
@@ -146,7 +190,10 @@ pub(super) async fn run_parallel_background(
             }
         }
     }
-    let started: Vec<Value> = agents.iter().filter_map(|a| a["id"].as_str().map(|s| json!(s))).collect();
+    let started: Vec<Value> = agents
+        .iter()
+        .filter_map(|a| a["id"].as_str().map(|s| json!(s)))
+        .collect();
     if !waits.is_empty() {
         let reg = Arc::clone(&l.registry);
         let spec = l.spec.clone();
@@ -161,13 +208,23 @@ pub(super) async fn run_parallel_background(
                     reg.push_entry(f.entry);
                     Some(f.out)
                 }
-            })).await.into_iter().flatten().collect();
-            let mut summary = format_parallel(&outs.iter().map(|o| (String::new(), o.clone())).collect::<Vec<_>>());
+            }))
+            .await
+            .into_iter()
+            .flatten()
+            .collect();
+            let mut summary = format_parallel(
+                &outs
+                    .iter()
+                    .map(|o| (String::new(), o.clone()))
+                    .collect::<Vec<_>>(),
+            );
             if let Some(v) = batch_verify(&spec, outs.iter(), &mut summary).await {
                 reg.push_entry(format!("[batch {batch} integration] {v}"));
             }
         });
-        l.registry.track_background(&batch_id, handle, CancellationToken::new());
+        l.registry
+            .track_background(&batch_id, handle, CancellationToken::new());
     }
     let mut content = json!({
         "batch": batch_id,
@@ -204,9 +261,15 @@ pub(super) fn run_chain_background(
     let labels: Vec<String> = items.iter().map(item_label).collect();
     let token = CancellationToken::new();
     reg.register_chain(&chain_id, labels.clone(), token.clone());
-    let steps: Vec<Value> = labels.iter().enumerate().map(|(i, label)| json!({
-        "step": format!("{}/{total}", i + 1), "label": label, "state": "queued",
-    })).collect();
+    let steps: Vec<Value> = labels
+        .iter()
+        .enumerate()
+        .map(|(i, label)| {
+            json!({
+                "step": format!("{}/{total}", i + 1), "label": label, "state": "queued",
+            })
+        })
+        .collect();
     let (l2, base, cid) = (l.clone(), base_cwd.to_path_buf(), chain_id.clone());
     let handle = tokio::spawn(async move {
         let notice = supervise_chain(&l2, &cid, items, scope, &base, token).await;
@@ -269,11 +332,18 @@ pub(super) async fn supervise_chain(
             let _ = reg.stop(&id);
         }
         let Ok(f) = rx.await else {
-            ending = Some(format!("failed at step {step}/{total} ({id}): the agent's task ended without a result"));
+            ending = Some(format!(
+                "failed at step {step}/{total} ({id}): the agent's task ended without a result"
+            ));
             break;
         };
         reg.push_entry(f.entry);
-        let state = reg.snapshot().into_iter().find(|e| e.id == id).map(|e| e.state).unwrap_or(AgentState::Failed);
+        let state = reg
+            .snapshot()
+            .into_iter()
+            .find(|e| e.id == id)
+            .map(|e| e.state)
+            .unwrap_or(AgentState::Failed);
         previous = f.out.content.clone();
         outs.push(f.out);
         if state == AgentState::Stopped || token.is_cancelled() {
@@ -281,14 +351,25 @@ pub(super) async fn supervise_chain(
             break;
         }
         if state != AgentState::Completed {
-            ending = Some(format!("failed at step {step}/{total} ({id}: {})", state.as_str()));
+            ending = Some(format!(
+                "failed at step {step}/{total} ({id}: {})",
+                state.as_str()
+            ));
             break;
         }
     }
     token.cancel();
-    let mut summary = format_parallel(&outs.iter().map(|o| (String::new(), o.clone())).collect::<Vec<_>>());
+    let mut summary = format_parallel(
+        &outs
+            .iter()
+            .map(|o| (String::new(), o.clone()))
+            .collect::<Vec<_>>(),
+    );
     let verify = batch_verify(&l.spec, outs.iter(), &mut summary).await;
-    let head = format!("[chain {chain_id} finished: {}]", ending.as_deref().unwrap_or("done"));
+    let head = format!(
+        "[chain {chain_id} finished: {}]",
+        ending.as_deref().unwrap_or("done")
+    );
     match verify {
         Some(v) => format!("{head} {v}"),
         None => head,
@@ -386,14 +467,22 @@ pub(super) async fn run_parallel(
 /// Economy: keep the round of every repo a batch works in open for the whole
 /// batch, so a gap between items (a chain step, a slow triage) does not
 /// settle the round early.
-pub(super) fn batch_rounds(l: &Launcher, base: &Path, items: &[AgentItem]) -> Vec<crate::tool::fast_rounds::Lease> {
+pub(super) fn batch_rounds(
+    l: &Launcher,
+    base: &Path,
+    items: &[AgentItem],
+) -> Vec<crate::tool::fast_rounds::Lease> {
     if l.spec.fast_round_check().is_none() {
         return Vec::new();
     }
-    let repos: std::collections::BTreeSet<PathBuf> = items.iter()
+    let repos: std::collections::BTreeSet<PathBuf> = items
+        .iter()
         .filter_map(|i| crate::worktree::detect(&resolve_cwd(base, i.cwd.as_deref())))
         .collect();
-    repos.iter().filter_map(|repo| l.spec.fast_round(repo, Some(&l.registry))).collect()
+    repos
+        .iter()
+        .filter_map(|repo| l.spec.fast_round(repo, Some(&l.registry)))
+        .collect()
 }
 
 /// Tell the agent the write scope it was given (advisory, M5).
@@ -404,7 +493,11 @@ pub(super) fn with_scope_note(task: &str, scope: &[String]) -> String {
     format!(
         "{task}\n\nWrite scope: {}. Other agents are editing other parts of the repo in parallel; \
          keep your edits inside this scope and say in your report if you had to go outside it.",
-        scope.iter().map(|g| format!("`{g}`")).collect::<Vec<_>>().join(", ")
+        scope
+            .iter()
+            .map(|g| format!("`{g}`"))
+            .collect::<Vec<_>>()
+            .join(", ")
     )
 }
 
@@ -435,12 +528,22 @@ pub(super) fn scopes_overlap(a: &str, b: &str) -> bool {
 
 /// M5: pairwise check of the declared `scope`s of a parallel batch.
 pub(super) fn scope_overlap_warnings(items: &[AgentItem]) -> Vec<String> {
-    let label = |i: usize| items[i].name.clone().or_else(|| items[i].description.clone()).unwrap_or_else(|| format!("tasks[{i}]"));
+    let label = |i: usize| {
+        items[i]
+            .name
+            .clone()
+            .or_else(|| items[i].description.clone())
+            .unwrap_or_else(|| format!("tasks[{i}]"))
+    };
     let mut out = Vec::new();
     for i in 0..items.len() {
         for j in i + 1..items.len() {
             let hit = items[i].scope.iter().find_map(|a| {
-                items[j].scope.iter().find(|b| scopes_overlap(a, b)).map(|b| (a, b))
+                items[j]
+                    .scope
+                    .iter()
+                    .find(|b| scopes_overlap(a, b))
+                    .map(|b| (a, b))
             });
             if let Some((a, b)) = hit {
                 out.push(format!(
@@ -456,9 +559,14 @@ pub(super) fn scope_overlap_warnings(items: &[AgentItem]) -> Vec<String> {
 
 /// Tools that can change files: no explicit list means the default set.
 pub(super) fn writes_files(item: &AgentItem) -> bool {
-    item.tools.as_ref().is_none_or(|tools| tools.iter().any(|tool| {
-        matches!(crate::tool::normalize_tool_name(tool).as_str(), "write" | "edit" | "bash")
-    }))
+    item.tools.as_ref().is_none_or(|tools| {
+        tools.iter().any(|tool| {
+            matches!(
+                crate::tool::normalize_tool_name(tool).as_str(),
+                "write" | "edit" | "bash"
+            )
+        })
+    })
 }
 
 /// Require a worktree for every write-capable task in a parallel batch
@@ -469,7 +577,10 @@ pub(super) fn apply_auto_worktree(policy: &MergePolicy, items: &mut [AgentItem])
         return None;
     }
     let mut n = 0;
-    for item in items.iter_mut().filter(|i| i.isolation.is_none() && writes_files(i)) {
+    for item in items
+        .iter_mut()
+        .filter(|i| i.isolation.is_none() && writes_files(i))
+    {
         item.isolation = Some("worktree".into());
         n += 1;
     }
@@ -481,14 +592,21 @@ pub(super) fn apply_auto_worktree(policy: &MergePolicy, items: &mut [AgentItem])
 /// Under Economy the check belongs to the repo's integration round instead
 /// (see `fast_rounds`), so the batch only says it was deferred.
 pub(super) async fn batch_verify<'a>(
-    spec: &ChildLaunchSpec, outs: impl Iterator<Item = &'a ToolOutput>, batch: &mut ToolOutput,
+    spec: &ChildLaunchSpec,
+    outs: impl Iterator<Item = &'a ToolOutput>,
+    batch: &mut ToolOutput,
 ) -> Option<String> {
     let policy = &spec.merge;
     let cmd = policy.stage_command(policy.postbatch_command.as_deref())?;
     let mut repos = BTreeMap::new();
-    for meta in outs.filter_map(|o| o.metadata.as_ref()).filter(|m| m["worktree_outcome"] == "merged") {
+    for meta in outs
+        .filter_map(|o| o.metadata.as_ref())
+        .filter(|m| m["worktree_outcome"] == "merged")
+    {
         if let Some(root) = meta["worktree_repo"].as_str() {
-            repos.entry(PathBuf::from(root)).or_insert_with(Vec::new)
+            repos
+                .entry(PathBuf::from(root))
+                .or_insert_with(Vec::new)
                 .push(meta["agent_dir"].as_str().map(PathBuf::from));
         }
     }
@@ -505,7 +623,9 @@ pub(super) async fn batch_verify<'a>(
              worker activity and pending merges there have settled; the result arrives as a separate agent report"
         ));
     }
-    let timeout = policy.verify_timeout.unwrap_or(crate::worktree::DEFAULT_VERIFY_TIMEOUT);
+    let timeout = policy
+        .verify_timeout
+        .unwrap_or(crate::worktree::DEFAULT_VERIFY_TIMEOUT);
     let multiple_repos = repos.len() > 1;
     let mut lines = Vec::new();
     let mut passed = true;
@@ -513,7 +633,11 @@ pub(super) async fn batch_verify<'a>(
     let mut measured = false;
     for (root, contributors) in repos {
         let merged = contributors.len();
-        let tree = if multiple_repos { format!("main tree {}", root.display()) } else { "main tree".into() };
+        let tree = if multiple_repos {
+            format!("main tree {}", root.display())
+        } else {
+            "main tree".into()
+        };
         let cmd = cmd.to_owned();
         let result = tokio::task::spawn_blocking(move || {
             let (v, ms) = crate::worktree::with_merge_lock(&root, || {
@@ -521,19 +645,27 @@ pub(super) async fn batch_verify<'a>(
                 let v = crate::worktree::run_verify(&cmd, &root, timeout);
                 (v, duration_ms(started.elapsed()))
             });
-            let timings = LifecycleTimings { postbatch_verify_ms: Some(ms), ..Default::default() };
+            let timings = LifecycleTimings {
+                postbatch_verify_ms: Some(ms),
+                ..Default::default()
+            };
             for dir in contributors.into_iter().flatten() {
                 timings.publish(&dir, POSTBATCH_TIMING);
             }
             (v, ms)
-        }).await;
+        })
+        .await;
         let (ok, detail, timing) = match result {
             Ok((v, ms)) => {
                 measured = true;
                 verification_ms = verification_ms.saturating_add(ms);
                 (v.ok, v.detail, format!(" [{ms} ms]"))
             }
-            Err(e) => (false, format!("could not complete integration check: {e}"), String::new()),
+            Err(e) => (
+                false,
+                format!("could not complete integration check: {e}"),
+                String::new(),
+            ),
         };
         passed &= ok;
         let summary = if ok {
@@ -541,7 +673,9 @@ pub(super) async fn batch_verify<'a>(
         } else {
             format!("FAILED — changes were already merged; no rollback was performed. {detail}")
         };
-        lines.push(format!("integration verify on {tree} after {merged} merge(s): {summary}{timing}"));
+        lines.push(format!(
+            "integration verify on {tree} after {merged} merge(s): {summary}{timing}"
+        ));
     }
     if let Some(meta) = batch.metadata.as_mut() {
         meta["integration_verify"] = json!(if passed { "passed" } else { "failed" });

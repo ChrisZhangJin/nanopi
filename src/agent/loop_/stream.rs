@@ -20,7 +20,16 @@ pub(super) async fn stream_one_round(
     tx: &mpsc::Sender<AgentEvent>,
     cancel: Option<&tokio_util::sync::CancellationToken>,
     mut submission: Option<ChatSubmission>,
-) -> Result<(bool, Result<Usage, String>, Vec<ToolCall>, Option<(FinishReason, Usage)>, String), AgentError> {
+) -> Result<
+    (
+        bool,
+        Result<Usage, String>,
+        Vec<ToolCall>,
+        Option<(FinishReason, Usage)>,
+        String,
+    ),
+    AgentError,
+> {
     // Set up a forward channel: provider pushes to `forward_tx`, we
     // both observe (to drive the loop) and forward to `tx`.
     let (forward_tx, mut forward_rx) = mpsc::channel::<AgentEvent>(64);
@@ -67,7 +76,11 @@ pub(super) async fn stream_one_round(
                         if let Err(error) = session::append_entry(&pending.path, &entry) {
                             // The user prompt is already committed. A failed
                             // optional card must not undo that decision.
-                            let _ = collector_tx.send(AgentEvent::Error { error: error.to_string() }).await;
+                            let _ = collector_tx
+                                .send(AgentEvent::Error {
+                                    error: error.to_string(),
+                                })
+                                .await;
                         }
                         let _ = collector_tx.send(event).await;
                     }
@@ -84,7 +97,12 @@ pub(super) async fn stream_one_round(
                     continue;
                 }
             }
-            if matches!(ev, AgentEvent::TextDelta { .. } | AgentEvent::ThinkingDelta { .. } | AgentEvent::ToolCall { .. }) {
+            if matches!(
+                ev,
+                AgentEvent::TextDelta { .. }
+                    | AgentEvent::ThinkingDelta { .. }
+                    | AgentEvent::ToolCall { .. }
+            ) {
                 if let Some(mut first) = diagnostics_content.take() {
                     first.finish(true);
                 }

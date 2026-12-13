@@ -63,7 +63,9 @@ pub(crate) fn truncate_to_width(s: &str, width: usize) -> String {
 
 pub(crate) fn display_width(s: &str) -> usize {
     use unicode_width::UnicodeWidthChar;
-    s.chars().map(|c| UnicodeWidthChar::width(c).unwrap_or(0)).sum()
+    s.chars()
+        .map(|c| UnicodeWidthChar::width(c).unwrap_or(0))
+        .sum()
 }
 
 /// Display-safe one-line text: drops escape sequences (CSI/OSC/other ESC
@@ -72,11 +74,18 @@ pub(crate) fn display_width(s: &str) -> usize {
 /// line (with ` …` when more lines followed). Nothing left can move the
 /// cursor or restyle the terminal.
 pub(crate) fn display_safe(s: &str) -> String {
-    let mut lines = s.split(['\n', '\r', '\u{2028}', '\u{2029}', '\u{0b}', '\u{0c}', '\u{85}'])
+    let mut lines = s
+        .split([
+            '\n', '\r', '\u{2028}', '\u{2029}', '\u{0b}', '\u{0c}', '\u{85}',
+        ])
         .map(clean_line)
         .filter(|l| !l.is_empty());
     let first = lines.next().unwrap_or_default();
-    if lines.next().is_some() { format!("{first} …") } else { first }
+    if lines.next().is_some() {
+        format!("{first} …")
+    } else {
+        first
+    }
 }
 
 pub(super) fn clean_line(s: &str) -> String {
@@ -84,22 +93,42 @@ pub(super) fn clean_line(s: &str) -> String {
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
         if c == '\u{1b}' || c == '\u{9b}' || c == '\u{9d}' {
-            let kind = if c == '\u{9b}' { Some('[') } else if c == '\u{9d}' { Some(']') } else { chars.next() };
+            let kind = if c == '\u{9b}' {
+                Some('[')
+            } else if c == '\u{9d}' {
+                Some(']')
+            } else {
+                chars.next()
+            };
             match kind {
                 // CSI: parameters/intermediates up to a final byte 0x40..=0x7e.
-                Some('[') => { for n in chars.by_ref() { if ('\u{40}'..='\u{7e}').contains(&n) { break; } } }
+                Some('[') => {
+                    for n in chars.by_ref() {
+                        if ('\u{40}'..='\u{7e}').contains(&n) {
+                            break;
+                        }
+                    }
+                }
                 // OSC/DCS/PM/APC/SOS: up to BEL or ST (ESC \).
                 Some(']' | 'P' | '^' | '_' | 'X') => {
                     while let Some(n) = chars.next() {
-                        if n == '\u{07}' || n == '\u{9c}' { break; }
-                        if n == '\u{1b}' { chars.next(); break; }
+                        if n == '\u{07}' || n == '\u{9c}' {
+                            break;
+                        }
+                        if n == '\u{1b}' {
+                            chars.next();
+                            break;
+                        }
                     }
                 }
                 _ => {}
             }
             continue;
         }
-        if c == '\t' { out.push(' '); continue; }
+        if c == '\t' {
+            out.push(' ');
+            continue;
+        }
         if unsafe_display_char(c) {
             continue;
         }

@@ -190,8 +190,12 @@ fn fresh(cache: &Cache, account: &Account, at: u64) -> bool {
 pub(crate) fn resolve_vendor(account: &Account) -> Box<dyn Vendor> {
     let base = Url::parse(&account.base_url).ok();
     let infer_openai = base.as_ref().and_then(Url::host_str) == Some("api.openai.com");
-    let vendor = account.vendor.as_deref().or(infer_openai.then_some("openai"));
-    vendor.and_then(crate::vendor::named_vendor)
+    let vendor = account
+        .vendor
+        .as_deref()
+        .or(infer_openai.then_some("openai"));
+    vendor
+        .and_then(crate::vendor::named_vendor)
         .unwrap_or_else(|| pick_vendor(None, Some(&account.base_url), ""))
 }
 
@@ -301,7 +305,11 @@ fn listed_kind(entry: &Value) -> Option<models::ModelKind> {
         .get("architecture")
         .and_then(|a| a.get("output_modalities"))
         .and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(|v| sanitized_text(Some(v)).map(str::to_owned)).collect());
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| sanitized_text(Some(v)).map(str::to_owned))
+                .collect()
+        });
     models::ModelKind::from_metadata(mode, outputs.as_deref())
 }
 
@@ -605,7 +613,12 @@ pub(crate) fn seed_cache(home: &Path, id: &str, account: &Account, ids: &[&str])
         down: false,
         ids: ids
             .iter()
-            .map(|m| ListedModel { id: (*m).into(), display_name: None, context_window: None, kind: None })
+            .map(|m| ListedModel {
+                id: (*m).into(),
+                display_name: None,
+                context_window: None,
+                kind: None,
+            })
             .collect(),
     };
     write_cache(home, id, &cache).unwrap();

@@ -192,9 +192,7 @@ pub fn send(plugin: &str, text: &str) -> Result<(), String> {
     // spec's own motivation rests on: B must still be able to send
     // during a turn A started.
     if st.current_turn_origin.as_deref() == Some(plugin) {
-        return Err(
-            "this plugin cannot send during a turn its own message started".to_string(),
-        );
+        return Err("this plugin cannot send during a turn its own message started".to_string());
     }
 
     // §2.4 rule 1, verbatim. Cleared at HAND-OFF, not here — see

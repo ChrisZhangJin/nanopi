@@ -26,8 +26,8 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
 use crate::agent::context::{AssistantBlock, ContentBlock, Context, ContextMessage};
-use crate::event::{AgentEvent, Usage};
 use crate::agent::loop_::Provider;
+use crate::event::{AgentEvent, Usage};
 use crate::tool::ask_user;
 
 /// Longest condition accepted, as in Claude Code.
@@ -231,7 +231,10 @@ impl Agreement {
         if !self.assumptions.is_empty() {
             out.push(format!("  assumptions: {}", self.assumptions.join("; ")));
         }
-        out.push("  acceptance criteria — each needs its evidence shown before the goal counts as met:".into());
+        out.push(
+            "  acceptance criteria — each needs its evidence shown before the goal counts as met:"
+                .into(),
+        );
         for (i, c) in self.criteria.iter().enumerate() {
             out.push(format!("    {}. {}", i + 1, c.requirement.trim()));
             out.push(format!("       evidence: {}", c.evidence.trim()));
@@ -255,7 +258,14 @@ impl Agreement {
     /// so all three read byte-identical criteria.
     pub fn block(&self) -> String {
         let mut s = String::new();
-        s.push_str(&format!("Goal agreement ({}):\n", if self.confirmed { "confirmed by the user" } else { "assumed, nobody could be asked" }));
+        s.push_str(&format!(
+            "Goal agreement ({}):\n",
+            if self.confirmed {
+                "confirmed by the user"
+            } else {
+                "assumed, nobody could be asked"
+            }
+        ));
         s.push_str(&format!("Outcome: {}\n", self.outcome.trim()));
         s.push_str(&format!("Out of scope: {}\n", self.out_of_scope_text()));
         if !self.assumptions.is_empty() {
@@ -263,7 +273,12 @@ impl Agreement {
         }
         s.push_str("Mandatory acceptance criteria — each is met only when its evidence is in the transcript:\n");
         for (i, c) in self.criteria.iter().enumerate() {
-            s.push_str(&format!("{}. {}\n   evidence: {}\n", i + 1, c.requirement.trim(), c.evidence.trim()));
+            s.push_str(&format!(
+                "{}. {}\n   evidence: {}\n",
+                i + 1,
+                c.requirement.trim(),
+                c.evidence.trim()
+            ));
         }
         s
     }
@@ -311,9 +326,17 @@ is done. Report a verdict of \"not_met\" naming the criterion that is still unpr
 
 /// The one evaluation request. With an agreement, the criteria ride
 /// along in their own block; the goal text stays as the user wrote it.
-pub fn evaluator_request_with(condition: &str, agreement: Option<&Agreement>, transcript: &str) -> String {
+pub fn evaluator_request_with(
+    condition: &str,
+    agreement: Option<&Agreement>,
+    transcript: &str,
+) -> String {
     let criteria = agreement_block(agreement, "\n\n<acceptance_criteria>\n");
-    let criteria = if criteria.is_empty() { String::new() } else { format!("{criteria}</acceptance_criteria>") };
+    let criteria = if criteria.is_empty() {
+        String::new()
+    } else {
+        format!("{criteria}</acceptance_criteria>")
+    };
     format!("<goal>\n{condition}\n</goal>{criteria}\n\n<transcript>\n{transcript}\n</transcript>")
 }
 
@@ -334,7 +357,11 @@ pub fn kickoff_prompt_with(condition: &str, agreement: Option<&Agreement>) -> St
 }
 
 /// The message that starts each later goal turn.
-pub fn continue_prompt_with(condition: &str, reason: &str, agreement: Option<&Agreement>) -> String {
+pub fn continue_prompt_with(
+    condition: &str,
+    reason: &str,
+    agreement: Option<&Agreement>,
+) -> String {
     let agreed = agreement_block(agreement, "\n");
     format!("[goal not yet met] {reason}\n\nContinue working toward the goal: {condition}{agreed}")
 }
@@ -358,11 +385,20 @@ pub fn parse_verdict(text: &str) -> Result<Evaluation, String> {
     if e < s {
         return Err(format!("evaluator reply has no JSON: {}", clip(text, 200)));
     }
-    let v: serde_json::Value = serde_json::from_str(&text[s..=e])
-        .map_err(|err| format!("evaluator reply is not valid JSON ({err}): {}", clip(text, 200)))?;
+    let v: serde_json::Value = serde_json::from_str(&text[s..=e]).map_err(|err| {
+        format!(
+            "evaluator reply is not valid JSON ({err}): {}",
+            clip(text, 200)
+        )
+    })?;
     let reason = v["reason"].as_str().unwrap_or("").trim().to_string();
     let verdict = if let Some(s) = v["verdict"].as_str() {
-        match s.trim().to_ascii_lowercase().replace([' ', '-'], "_").as_str() {
+        match s
+            .trim()
+            .to_ascii_lowercase()
+            .replace([' ', '-'], "_")
+            .as_str()
+        {
             "met" | "achieved" | "done" | "yes" => Verdict::Met,
             "not_met" | "not_yet_met" | "notmet" | "no" | "continue" => Verdict::NotMet,
             "impossible" | "failed" => Verdict::Impossible,
@@ -377,7 +413,10 @@ pub fn parse_verdict(text: &str) -> Result<Evaluation, String> {
             Verdict::NotMet
         }
     } else {
-        return Err(format!("evaluator reply has no verdict: {}", clip(text, 200)));
+        return Err(format!(
+            "evaluator reply has no verdict: {}",
+            clip(text, 200)
+        ));
     };
     Ok(Evaluation { verdict, reason })
 }
@@ -407,12 +446,18 @@ pub fn transcript(ctx: &Context, goal_start: usize) -> String {
                         AssistantBlock::Thinking { .. } => {}
                         AssistantBlock::ToolCall { call } => {
                             let args = call.arguments.to_string();
-                            out.push_str(&format!("\n[tool_call {}({})]", call.name, clip(&args, 600)));
+                            out.push_str(&format!(
+                                "\n[tool_call {}({})]",
+                                call.name,
+                                clip(&args, 600)
+                            ));
                         }
                     }
                 }
             }
-            ContextMessage::Tool { content, is_error, .. } => {
+            ContextMessage::Tool {
+                content, is_error, ..
+            } => {
                 out.push_str(if *is_error { "TOOL_ERROR: " } else { "TOOL: " });
                 out.push_str(&clip_middle(content, TOOL_RESULT_CAP));
             }
@@ -475,7 +520,9 @@ pub fn kickoff_index(ctx: &Context, condition: &str) -> usize {
 pub fn blocked_on_user(ctx: &Context, from: usize) -> Option<String> {
     let after = ctx.messages.iter().skip(from);
     let refused = after.clone().any(|m| match m {
-        ContextMessage::Tool { content, .. } => content.contains(crate::tool::ask_user::UNATTENDED_MARKER),
+        ContextMessage::Tool { content, .. } => {
+            content.contains(crate::tool::ask_user::UNATTENDED_MARKER)
+        }
         _ => false,
     });
     if !refused {
@@ -488,7 +535,10 @@ pub fn blocked_on_user(ctx: &Context, from: usize) -> Option<String> {
         }),
         _ => None,
     })?;
-    Some(clip(&last.split_whitespace().collect::<Vec<_>>().join(" "), 400))
+    Some(clip(
+        &last.split_whitespace().collect::<Vec<_>>().join(" "),
+        400,
+    ))
 }
 
 /// Tool calls made in messages from `from` on — the "did this turn do
@@ -543,7 +593,14 @@ pub fn classify_error(e: &str) -> ErrorKind {
         "prompt is too long",
     ]) {
         ErrorKind::Fatal
-    } else if any(&["429", "rate limit", "rate_limit", "too many requests", "usage limit", "hook"]) {
+    } else if any(&[
+        "429",
+        "rate limit",
+        "rate_limit",
+        "too many requests",
+        "usage limit",
+        "hook",
+    ]) {
         ErrorKind::Pause
     } else {
         ErrorKind::Transient
@@ -575,7 +632,9 @@ pub async fn evaluate_with(
     let ctx = Context {
         system: Some(EVALUATOR_SYSTEM.into()),
         messages: vec![ContextMessage::User {
-            content: vec![ContentBlock::Text { text: evaluator_request_with(condition, agreement, transcript) }],
+            content: vec![ContentBlock::Text {
+                text: evaluator_request_with(condition, agreement, transcript),
+            }],
         }],
         tools: vec![],
         thinking: None,
@@ -594,7 +653,9 @@ pub async fn evaluate_with(
         (text, usage)
     });
     let streamed = provider.stream_turn(&ctx, tx).await;
-    let (text, usage) = collect.await.map_err(|e| format!("evaluator task failed: {e}"))?;
+    let (text, usage) = collect
+        .await
+        .map_err(|e| format!("evaluator task failed: {e}"))?;
     streamed.map_err(|e| format!("goal check failed: {e}"))?;
     let eval = parse_verdict(&text)?;
     Ok((eval, usage))
@@ -674,12 +735,19 @@ impl Scout {
     pub fn merge(repo: Vec<String>, conversation: Scout) -> Scout {
         let mut facts = repo;
         facts.extend(conversation.facts);
-        Scout { facts, check: conversation.check, area: conversation.area }
+        Scout {
+            facts,
+            check: conversation.check,
+            area: conversation.area,
+        }
     }
 
     #[cfg(test)]
     pub fn facts_only(facts: Vec<String>) -> Scout {
-        Scout { facts, ..Default::default() }
+        Scout {
+            facts,
+            ..Default::default()
+        }
     }
 }
 
@@ -738,16 +806,18 @@ pub fn scout_conversation(ctx: &Context, limit: usize) -> Scout {
 
 /// The most recent file or path the text mentions, if any.
 fn mentioned_path(text: &str) -> Option<String> {
-    text.split(|c: char| c.is_whitespace() || matches!(c, '`' | '"' | '\'' | '(' | ')' | '[' | ']' | '<' | '>'))
-        .map(|t| t.trim_matches(|c: char| matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | '*')))
-        .find(|t| {
-            t.len() >= 3
-                && t.len() <= 120
-                && !t.contains("://")
-                && !t.eq_ignore_ascii_case("and/or")
-                && names_an_area(t)
-        })
-        .map(str::to_string)
+    text.split(|c: char| {
+        c.is_whitespace() || matches!(c, '`' | '"' | '\'' | '(' | ')' | '[' | ']' | '<' | '>')
+    })
+    .map(|t| t.trim_matches(|c: char| matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | '*')))
+    .find(|t| {
+        t.len() >= 3
+            && t.len() <= 120
+            && !t.contains("://")
+            && !t.eq_ignore_ascii_case("and/or")
+            && names_an_area(t)
+    })
+    .map(str::to_string)
 }
 
 /// Read-only scouting of the repository, before any question: the few
@@ -808,10 +878,28 @@ fn package_name(toml: &str) -> Option<String> {
 /// an ambiguity and the interview does not ask about it.
 pub fn named_check(condition: &str) -> Option<String> {
     const KNOWN: &[&str] = &[
-        "cargo test", "cargo build", "cargo clippy", "cargo check", "cargo run",
-        "npm test", "npm run build", "yarn test", "pnpm test", "pnpm build",
-        "pytest", "python -m pytest", "go test", "go build", "make test", "make check",
-        "ctest", "dotnet test", "mvn test", "gradle test", "ruff check", "tsc --noEmit",
+        "cargo test",
+        "cargo build",
+        "cargo clippy",
+        "cargo check",
+        "cargo run",
+        "npm test",
+        "npm run build",
+        "yarn test",
+        "pnpm test",
+        "pnpm build",
+        "pytest",
+        "python -m pytest",
+        "go test",
+        "go build",
+        "make test",
+        "make check",
+        "ctest",
+        "dotnet test",
+        "mvn test",
+        "gradle test",
+        "ruff check",
+        "tsc --noEmit",
     ];
     let lower = condition.to_ascii_lowercase();
     if let Some(k) = KNOWN.iter().find(|k| lower.contains(**k)) {
@@ -834,8 +922,8 @@ pub fn named_check(condition: &str) -> Option<String> {
 /// or a file with a known extension), which settles "how far".
 pub fn names_an_area(condition: &str) -> bool {
     const EXTS: &[&str] = &[
-        ".rs", ".md", ".toml", ".py", ".js", ".mjs", ".ts", ".tsx", ".jsx", ".go", ".java",
-        ".css", ".html", ".json", ".yaml", ".yml", ".sh", ".sql",
+        ".rs", ".md", ".toml", ".py", ".js", ".mjs", ".ts", ".tsx", ".jsx", ".go", ".java", ".css",
+        ".html", ".json", ".yaml", ".yml", ".sh", ".sql",
     ];
     condition
         .split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')' | ':'))
@@ -857,7 +945,11 @@ fn option(id: &str, label: &str, description: &str) -> ask_user::AskOption {
 /// (repository and conversation) and the condition leave open. Round
 /// two onward re-asks the same set with the previous answers marked, so
 /// "adjust" is a real loop.
-pub fn questions(condition: &str, scout: &Scout, prior: Option<&Answers>) -> Vec<ask_user::Question> {
+pub fn questions(
+    condition: &str,
+    scout: &Scout,
+    prior: Option<&Answers>,
+) -> Vec<ask_user::Question> {
     let prior_sel = |id: &str| -> Vec<String> {
         prior
             .and_then(|p| p.get(id))
@@ -901,11 +993,27 @@ pub fn questions(condition: &str, scout: &Scout, prior: Option<&Answers>) -> Vec
             question: "The condition names no file or area. How far should this goal reach?".into(),
             multi_select: false,
             options: vec![
-                option("minimal", "The smallest change", "touch nothing else: no refactors, no docs"),
-                option("own-area", "One area of the code", "the part it is about, plus its tests"),
-                option("thorough", "Include tests and docs", "leave the codebase consistent, not just working"),
+                option(
+                    "minimal",
+                    "The smallest change",
+                    "touch nothing else: no refactors, no docs",
+                ),
+                option(
+                    "own-area",
+                    "One area of the code",
+                    "the part it is about, plus its tests",
+                ),
+                option(
+                    "thorough",
+                    "Include tests and docs",
+                    "leave the codebase consistent, not just working",
+                ),
             ],
-            recommended: if recommended.is_empty() { vec!["minimal".into()] } else { recommended },
+            recommended: if recommended.is_empty() {
+                vec!["minimal".into()]
+            } else {
+                recommended
+            },
             allow_other: true,
         });
     }
@@ -917,10 +1025,26 @@ pub fn questions(condition: &str, scout: &Scout, prior: Option<&Answers>) -> Vec
         question: "Which constraints apply while it works? Pick any that do.".into(),
         multi_select: true,
         options: vec![
-            option("no-commit", "No commits or pushes", "leave everything uncommitted in the work tree"),
-            option("no-deps", "No new dependencies", "solve it with what the project already has"),
-            option("keep-green", "Keep the suite green", "nothing that worked before may break"),
-            option("ask-before-risky", "Stop before anything destructive", "report and wait instead of deleting or rewriting"),
+            option(
+                "no-commit",
+                "No commits or pushes",
+                "leave everything uncommitted in the work tree",
+            ),
+            option(
+                "no-deps",
+                "No new dependencies",
+                "solve it with what the project already has",
+            ),
+            option(
+                "keep-green",
+                "Keep the suite green",
+                "nothing that worked before may break",
+            ),
+            option(
+                "ask-before-risky",
+                "Stop before anything destructive",
+                "report and wait instead of deleting or rewriting",
+            ),
         ],
         recommended: if recommended.is_empty() {
             vec!["no-commit".into(), "keep-green".into()]
@@ -940,13 +1064,28 @@ fn evidence_for(condition: &str, scout: &Scout, answers: &Answers) -> String {
     if let Some(other) = answers.get("check").and_then(|a| a.other.clone()) {
         return other;
     }
-    match answers.get("check").and_then(|a| a.selected.first()).map(String::as_str) {
-        Some("tests") => "the test command's output in the transcript, ending in `test result: ok` / `0 failed`".into(),
-        Some("build") => "`cargo build` (and `cargo clippy`) output with no errors from this work".into(),
-        Some("artifact") => format!("command output in the transcript that shows: {}", condition.trim()),
+    match answers
+        .get("check")
+        .and_then(|a| a.selected.first())
+        .map(String::as_str)
+    {
+        Some("tests") => {
+            "the test command's output in the transcript, ending in `test result: ok` / `0 failed`"
+                .into()
+        }
+        Some("build") => {
+            "`cargo build` (and `cargo clippy`) output with no errors from this work".into()
+        }
+        Some("artifact") => format!(
+            "command output in the transcript that shows: {}",
+            condition.trim()
+        ),
         _ => match scout.check.clone().or_else(|| named_check(condition)) {
             Some(c) => format!("`{c}` output in the transcript, showing it passes"),
-            None => format!("command output in the transcript that shows: {}", condition.trim()),
+            None => format!(
+                "command output in the transcript that shows: {}",
+                condition.trim()
+            ),
         },
     }
 }
@@ -960,13 +1099,24 @@ pub fn agreement_from(condition: &str, scout: &Scout, answers: &Answers) -> Agre
         confirmed: true,
         ..Default::default()
     };
-    let selected = |id: &str| answers.get(id).map(|x| x.selected.clone()).unwrap_or_default();
+    let selected = |id: &str| {
+        answers
+            .get(id)
+            .map(|x| x.selected.clone())
+            .unwrap_or_default()
+    };
     let other = |id: &str| answers.get(id).and_then(|x| x.other.clone());
 
     match selected("scope").first().map(String::as_str) {
-        Some("minimal") => a.out_of_scope.push("refactors, documentation and unrelated cleanup".into()),
-        Some("own-area") => a.out_of_scope.push("anything outside the area the condition names".into()),
-        Some("thorough") => a.assumptions.push("tests and docs may be updated where behaviour changes".into()),
+        Some("minimal") => a
+            .out_of_scope
+            .push("refactors, documentation and unrelated cleanup".into()),
+        Some("own-area") => a
+            .out_of_scope
+            .push("anything outside the area the condition names".into()),
+        Some("thorough") => a
+            .assumptions
+            .push("tests and docs may be updated where behaviour changes".into()),
         _ => {}
     }
     if let Some(o) = other("scope") {
@@ -975,20 +1125,26 @@ pub fn agreement_from(condition: &str, scout: &Scout, answers: &Answers) -> Agre
 
     let rules = selected("constraints");
     if rules.iter().any(|r| r == "no-commit") {
-        a.out_of_scope.push("commits and pushes (nothing is stashed, reverted or committed)".into());
+        a.out_of_scope
+            .push("commits and pushes (nothing is stashed, reverted or committed)".into());
     }
     if rules.iter().any(|r| r == "no-deps") {
         a.out_of_scope.push("new dependencies".into());
     }
     if rules.iter().any(|r| r == "ask-before-risky") {
-        a.assumptions.push("stop and report before anything destructive".into());
+        a.assumptions
+            .push("stop and report before anything destructive".into());
     }
     if let Some(o) = other("constraints") {
-        a.assumptions.push(format!("extra rule, in your words: {o}"));
+        a.assumptions
+            .push(format!("extra rule, in your words: {o}"));
     }
 
     let evidence = evidence_for(condition, scout, answers);
-    a.criteria.push(Criterion { requirement: condition.trim().to_string(), evidence: evidence.clone() });
+    a.criteria.push(Criterion {
+        requirement: condition.trim().to_string(),
+        evidence: evidence.clone(),
+    });
     let tests_are_the_proof = evidence.contains("test result") || evidence.contains("cargo test");
     if rules.iter().any(|r| r == "keep-green") && !tests_are_the_proof {
         let suite = scout
@@ -1016,19 +1172,32 @@ pub fn agreement_from(condition: &str, scout: &Scout, answers: &Answers) -> Agre
 /// on purpose: a chat message, an interview answer or a "sounds good"
 /// cannot start automation — only this answer can.
 pub fn confirm_question(a: &Agreement) -> ask_user::Question {
-    let preview: String = a.render().chars().take(ask_user::MAX_PREVIEW.min(3_000)).collect();
-    let mut start = option("start", "Confirm and start", "begin the first turn with this agreement");
+    let preview: String = a
+        .render()
+        .chars()
+        .take(ask_user::MAX_PREVIEW.min(3_000))
+        .collect();
+    let mut start = option(
+        "start",
+        "Confirm and start",
+        "begin the first turn with this agreement",
+    );
     start.preview = Some(preview);
     ask_user::Question {
         id: "confirm".into(),
         title: "Confirm".into(),
-        question: "Start the goal with the agreement shown above? Nothing has run yet, and nothing will \
+        question:
+            "Start the goal with the agreement shown above? Nothing has run yet, and nothing will \
                    until you pick Confirm."
-            .into(),
+                .into(),
         multi_select: false,
         options: vec![
             start,
-            option("adjust", "Adjust the answers", "ask the alignment questions again"),
+            option(
+                "adjust",
+                "Adjust the answers",
+                "ask the alignment questions again",
+            ),
             option("cancel", "Cancel", "nothing runs and the goal is not set"),
         ],
         recommended: vec!["start".into()],
@@ -1039,15 +1208,31 @@ pub fn confirm_question(a: &Agreement) -> ask_user::Question {
 /// An agreement nothing asked about: derived from the condition alone,
 /// for a run with nobody to answer (`-p`). `confirmed` stays false, so
 /// every prompt the model and the evaluator read says it was assumed.
-pub fn implicit_agreement(condition: &str, facts: &[String], criteria: Option<Vec<Criterion>>) -> Agreement {
-    let mut a = Agreement { outcome: condition.trim().to_string(), confirmed: false, ..Default::default() };
+pub fn implicit_agreement(
+    condition: &str,
+    facts: &[String],
+    criteria: Option<Vec<Criterion>>,
+) -> Agreement {
+    let mut a = Agreement {
+        outcome: condition.trim().to_string(),
+        confirmed: false,
+        ..Default::default()
+    };
     match criteria {
         Some(c) if !c.is_empty() => a.criteria = c,
         _ => {
             let evidence = named_check(condition)
                 .map(|c| format!("`{c}` output in the transcript, showing it passes"))
-                .unwrap_or_else(|| format!("command output in the transcript that shows: {}", condition.trim()));
-            a.criteria.push(Criterion { requirement: condition.trim().to_string(), evidence });
+                .unwrap_or_else(|| {
+                    format!(
+                        "command output in the transcript that shows: {}",
+                        condition.trim()
+                    )
+                });
+            a.criteria.push(Criterion {
+                requirement: condition.trim().to_string(),
+                evidence,
+            });
             if facts.iter().any(|f| f.contains("`cargo")) {
                 a.criteria.push(Criterion {
                     requirement: "nothing that worked before is broken".into(),
@@ -1083,9 +1268,15 @@ pub fn parse_criteria(s: &str) -> Result<Vec<Criterion>, String> {
         };
         let (req, ev) = (req.trim(), ev.trim());
         if req.is_empty() || ev.is_empty() {
-            return Err(format!("NANOPI_GOAL_CRITERIA line {} has an empty side: {line}", i + 1));
+            return Err(format!(
+                "NANOPI_GOAL_CRITERIA line {} has an empty side: {line}",
+                i + 1
+            ));
         }
-        out.push(Criterion { requirement: req.to_string(), evidence: ev.to_string() });
+        out.push(Criterion {
+            requirement: req.to_string(),
+            evidence: ev.to_string(),
+        });
     }
     Ok(out)
 }
@@ -1094,7 +1285,10 @@ pub fn parse_criteria(s: &str) -> Result<Vec<Criterion>, String> {
 /// `0`, `false`, `no` or `off` (case-insensitive, whitespace trimmed).
 pub fn require_criteria_enabled(v: Option<&str>) -> bool {
     v.map(str::trim).is_some_and(|v| {
-        !v.is_empty() && !["0", "false", "no", "off"].iter().any(|f| v.eq_ignore_ascii_case(f))
+        !v.is_empty()
+            && !["0", "false", "no", "off"]
+                .iter()
+                .any(|f| v.eq_ignore_ascii_case(f))
     })
 }
 
@@ -1126,11 +1320,15 @@ pub fn headless_criteria(
     Ok(parsed)
 }
 
-async fn ask(tool: &ask_user::AskUserTool, qs: &[ask_user::Question]) -> Result<Option<Answers>, String> {
+async fn ask(
+    tool: &ask_user::AskUserTool,
+    qs: &[ask_user::Question],
+) -> Result<Option<Answers>, String> {
     if qs.is_empty() {
         return Ok(Some(Answers::new()));
     }
-    let args = serde_json::json!({ "questions": qs.iter().map(|q| q.to_json()).collect::<Vec<_>>() });
+    let args =
+        serde_json::json!({ "questions": qs.iter().map(|q| q.to_json()).collect::<Vec<_>>() });
     match tool.ask(&args).await? {
         ask_user::AskUserReply::Cancelled => Ok(None),
         ask_user::AskUserReply::Answered(a) => Ok(Some(a)),
@@ -1154,7 +1352,9 @@ pub async fn run_interview(
     // Repository first, then what the conversation settled: both are
     // shown, so a wrong reading is corrected before a question is asked.
     let scouted = Scout::merge(scout(&cwd), conversation);
-    let mut head = vec![format!("◎ aligning the goal (read-only, nothing runs yet): {condition}")];
+    let mut head = vec![format!(
+        "◎ aligning the goal (read-only, nothing runs yet): {condition}"
+    )];
     head.extend(scouted.facts.iter().map(|f| format!("  · {f}")));
     send(InterviewEvent::Lines(head));
 
@@ -1179,7 +1379,10 @@ pub async fn run_interview(
                     "cancelled before confirming: nothing ran".into(),
                 )))
             }
-            Ok(Some(a)) => a.get("confirm").and_then(|x| x.selected.first().cloned()).unwrap_or_default(),
+            Ok(Some(a)) => a
+                .get("confirm")
+                .and_then(|x| x.selected.first().cloned())
+                .unwrap_or_default(),
         };
         match choice.as_str() {
             "start" => return send(InterviewEvent::Done(InterviewOutcome::Confirmed(agreement))),

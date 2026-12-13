@@ -143,8 +143,12 @@ impl Agent {
         // largest term of a ~400 KB prologue. Behind the box this
         // function's frame is a few dozen pointers.
         let cancelled = match self.tool_exec_mode {
-            crate::config::ToolExecMode::Parallel => Box::pin(run_batch_parallel(futs, cancel.as_ref())).await,
-            crate::config::ToolExecMode::Sequential => Box::pin(run_batch_sequential(futs, cancel.as_ref())).await,
+            crate::config::ToolExecMode::Parallel => {
+                Box::pin(run_batch_parallel(futs, cancel.as_ref())).await
+            }
+            crate::config::ToolExecMode::Sequential => {
+                Box::pin(run_batch_sequential(futs, cancel.as_ref())).await
+            }
         };
 
         // Both arms record into `completed`; neither returns outcomes
@@ -231,16 +235,17 @@ impl Agent {
 
 /// One group of a tool batch: runs its calls one after another and
 /// records each outcome through the shared `done` handle.
-type GroupFuture = std::pin::Pin<
-    Box<dyn std::future::Future<Output = ()> + Send>,
->;
+type GroupFuture = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
 
 /// Parallel mode: every group at once, raced as a whole against cancel.
 ///
 /// `biased` gives cancel priority so a fast-arriving Esc cannot lose to a
 /// fast-completing tool. Outcomes are not returned — each group pushes
 /// them through the shared handle as they land (see `execute_tool_calls`).
-async fn run_batch_parallel(futs: Vec<GroupFuture>, cancel: Option<&tokio_util::sync::CancellationToken>) -> bool {
+async fn run_batch_parallel(
+    futs: Vec<GroupFuture>,
+    cancel: Option<&tokio_util::sync::CancellationToken>,
+) -> bool {
     match cancel {
         Some(ct) => {
             tokio::select! {
@@ -263,7 +268,10 @@ async fn run_batch_parallel(futs: Vec<GroupFuture>, cancel: Option<&tokio_util::
 /// since nothing was polling the token while it was awaited. Dropping the
 /// future here has the same effect as the Parallel arm — kill_on_drop
 /// SIGKILLs any live bash child.
-async fn run_batch_sequential(futs: Vec<GroupFuture>, cancel: Option<&tokio_util::sync::CancellationToken>) -> bool {
+async fn run_batch_sequential(
+    futs: Vec<GroupFuture>,
+    cancel: Option<&tokio_util::sync::CancellationToken>,
+) -> bool {
     let mut cancelled = false;
     let mut iter = futs.into_iter();
     loop {
@@ -332,7 +340,15 @@ impl ToolCallEnv {
         hooks: HooksConfig,
         subscribers: crate::subscriber::EventSubscribers,
     ) -> Self {
-        Self { registry, session_path, session_id, cwd, permission, hooks, subscribers }
+        Self {
+            registry,
+            session_path,
+            session_id,
+            cwd,
+            permission,
+            hooks,
+            subscribers,
+        }
     }
 }
 
@@ -591,33 +607,36 @@ pub(crate) async fn run_one_tool_in_batch(
             crate::diagnostics::tool_label(&call.name),
         );
         span.detail(|| {
-            crate::diagnostics::Detail::for_tool_call(&call.name, &call.arguments).session(&env.session_id)
+            crate::diagnostics::Detail::for_tool_call(&call.name, &call.arguments)
+                .session(&env.session_id)
         });
         Some(span)
     } else {
         None
     };
-    let parent = diagnostics_tool.as_ref().map_or(0, crate::diagnostics::Span::id);
-    let run = run_one_tool_inner(
-        call,
-        env,
-        tx,
-        origin,
-        ids,
-        tool,
-    );
+    let parent = diagnostics_tool
+        .as_ref()
+        .map_or(0, crate::diagnostics::Span::id);
+    let run = run_one_tool_inner(call, env, tx, origin, ids, tool);
     // `bash` alone reports output growth through `scope_command`; every
     // other tool would get an empty scope that still cost a frame.
     let needs_command = matches!(tool, tl::ToolKind::Bash);
     // ONE wrapper around `run`, chosen at call time — see `run_scoped`.
-    let ((outcome, out_bytes), job_link) =
-        run_scoped(Box::pin(run), tool, parent, needs_command.then_some(command)).await;
+    let ((outcome, out_bytes), job_link) = run_scoped(
+        Box::pin(run),
+        tool,
+        parent,
+        needs_command.then_some(command),
+    )
+    .await;
     if let Some(mut span) = diagnostics_tool {
         span.numbers().bytes = Some(outcome.content.len() as u64);
         span.finish(!outcome.is_error);
     }
     let fields = tl::Fields {
-        out_bytes: out_bytes.or(Some(u64::try_from(outcome.content.len()).unwrap_or(u64::MAX))),
+        out_bytes: out_bytes.or(Some(
+            u64::try_from(outcome.content.len()).unwrap_or(u64::MAX),
+        )),
         ..Default::default()
     };
     let span_id = tool_span.id();
@@ -634,7 +653,11 @@ pub(crate) async fn run_one_tool_in_batch(
     // (design §6.7). `amend_ids` re-writes `begin` with the merged ids;
     // the reducer's `or_insert` keeps the original start.
     if let Some((job, corr)) = job_link {
-        tl::TimelineWriter::global().amend_ids(span_id, tl::Phase::Tool, tl::Ids::new().with_job(job, corr));
+        tl::TimelineWriter::global().amend_ids(
+            span_id,
+            tl::Phase::Tool,
+            tl::Ids::new().with_job(job, corr),
+        );
     }
     outcome
 }
@@ -663,12 +686,19 @@ async fn run_scoped(
     tool: crate::agent::worker_timeline::ToolKind,
     diagnostics_parent: u64,
     command: Option<crate::agent::worker_timeline::ProgressHandle>,
-) -> ((ToolCallOutcome, Option<u64>), Option<crate::agent::worker_timeline::JobLink>) {
+) -> (
+    (ToolCallOutcome, Option<u64>),
+    Option<crate::agent::worker_timeline::JobLink>,
+) {
     use crate::agent::worker_timeline::ToolKind;
     let needs_diag = diagnostics_parent != 0;
     let needs_job = matches!(
         tool,
-        ToolKind::JobStart | ToolKind::JobOutput | ToolKind::JobWait | ToolKind::JobList | ToolKind::JobCancel
+        ToolKind::JobStart
+            | ToolKind::JobOutput
+            | ToolKind::JobWait
+            | ToolKind::JobList
+            | ToolKind::JobCancel
     );
     // Innermost outwards: the diagnostics parent, then the command-output
     // scope, then the job stash scope outermost so the read below is one
@@ -694,9 +724,8 @@ async fn run_scoped(
 }
 
 /// The instrumented tool future, boxed so no enclosing frame carries it.
-type ToolRunFuture = std::pin::Pin<
-    Box<dyn std::future::Future<Output = (ToolCallOutcome, Option<u64>)> + Send>,
->;
+type ToolRunFuture =
+    std::pin::Pin<Box<dyn std::future::Future<Output = (ToolCallOutcome, Option<u64>)> + Send>>;
 
 async fn run_one_tool_inner(
     call: ToolCall,
@@ -715,8 +744,15 @@ async fn run_one_tool_inner(
         hooks,
         subscribers,
     } = &*env;
-    let (registry, session_path, session_id, cwd, permission, hooks, subscribers) =
-        (registry, session_path, session_id, cwd, permission, hooks, subscribers);
+    let (registry, session_path, session_id, cwd, permission, hooks, subscribers) = (
+        registry,
+        session_path,
+        session_id,
+        cwd,
+        permission,
+        hooks,
+        subscribers,
+    );
     // A failed worker may be replayed on another model. Mark possible
     // side effects before running the tool (or its start/end hooks),
     // even when the normal transcript write later fails.
@@ -724,15 +760,19 @@ async fn run_one_tool_inner(
         && (!crate::tool::agent::replay_read_only(&call.name)
             || !origin.records_session()
             || (permission.hooks_active()
-                && (!hooks.tool_execution_start.is_empty() || !hooks.tool_execution_end.is_empty())))
+                && (!hooks.tool_execution_start.is_empty()
+                    || !hooks.tool_execution_end.is_empty())))
         && crate::tool::agent::block_replay(&session_path).is_err()
     {
-        return (ToolCallOutcome {
-            call_id: call.id,
-            content: "worker tool not run: could not record replay safety evidence".into(),
-            is_error: true,
-            images: Vec::new(),
-        }, None);
+        return (
+            ToolCallOutcome {
+                call_id: call.id,
+                content: "worker tool not run: could not record replay safety evidence".into(),
+                is_error: true,
+                images: Vec::new(),
+            },
+            None,
+        );
     }
     // ToolExecutionStart hooks. `hook::PER_DELTA_EVENTS` (message_update,
     // tool_execution_update) are the two per-delta events that will never
@@ -779,7 +819,8 @@ async fn run_one_tool_inner(
                 .await;
         }
         let session_id_str = session_id.to_string();
-        subscribers.deliver_with(HookEvent::ToolExecutionStart, || {
+        subscribers
+            .deliver_with(HookEvent::ToolExecutionStart, || {
                 event_payload_json(
                     HookEvent::ToolExecutionStart,
                     Some(&call.name),
@@ -840,12 +881,15 @@ async fn run_one_tool_inner(
                     })
                     .await;
             }
-            return (ToolCallOutcome {
-                call_id: call.id,
-                content: result_text,
-                is_error: true,
-                images: Vec::new(),
-            }, None);
+            return (
+                ToolCallOutcome {
+                    call_id: call.id,
+                    content: result_text,
+                    is_error: true,
+                    images: Vec::new(),
+                },
+                None,
+            );
         }
     }
 
@@ -933,26 +977,27 @@ async fn run_one_tool_inner(
             let executed = if session_path.as_os_str().is_empty() {
                 run.await
             } else {
-                crate::tool::session_recall::SESSION_PATH.scope(session_path.clone(), run).await
+                crate::tool::session_recall::SESSION_PATH
+                    .scope(session_path.clone(), run)
+                    .await
             };
             match executed {
                 Ok(Some(o)) => {
                     out_bytes = o
                         .metadata
                         .as_ref()
-                        .and_then(|m| m.get("stdout_bytes").and_then(Value::as_u64).zip(
-                            m.get("stderr_bytes").and_then(Value::as_u64),
-                        ))
+                        .and_then(|m| {
+                            m.get("stdout_bytes")
+                                .and_then(Value::as_u64)
+                                .zip(m.get("stderr_bytes").and_then(Value::as_u64))
+                        })
                         .map(|(out, err)| out.saturating_add(err));
                     (o.content, o.is_error, o.images)
                 }
                 Ok(None) => (
                     format!(
                         "tool call exceeded the {}s plugin deadline",
-                        origin
-                            .deadline()
-                            .map(|d| d.as_secs())
-                            .unwrap_or_default()
+                        origin.deadline().map(|d| d.as_secs()).unwrap_or_default()
                     ),
                     true,
                     Vec::new(),
@@ -991,8 +1036,8 @@ async fn run_one_tool_inner(
     // trailing note out of the model's attention, and out of the
     // 6-line card preview entirely.
     if effective_args != call.arguments {
-        let args_line = serde_json::to_string(&effective_args)
-            .unwrap_or_else(|_| effective_args.to_string());
+        let args_line =
+            serde_json::to_string(&effective_args).unwrap_or_else(|_| effective_args.to_string());
         content = format!(
             "[note: a tool_execution_start hook rewrote the arguments of this \
              call to {args_line} — the output below is from those arguments, \
@@ -1072,7 +1117,8 @@ async fn run_one_tool_inner(
             }
         }
         let session_id_str = session_id.to_string();
-        subscribers.deliver_with(HookEvent::ToolExecutionEnd, || {
+        subscribers
+            .deliver_with(HookEvent::ToolExecutionEnd, || {
                 event_payload_json(
                     HookEvent::ToolExecutionEnd,
                     Some(&call.name),
@@ -1101,10 +1147,13 @@ async fn run_one_tool_inner(
             .await;
     }
 
-    (ToolCallOutcome {
-        call_id: call.id,
-        content,
-        is_error,
-        images,
-    }, out_bytes)
+    (
+        ToolCallOutcome {
+            call_id: call.id,
+            content,
+            is_error,
+            images,
+        },
+        out_bytes,
+    )
 }

@@ -290,7 +290,10 @@ impl Detail {
                 _ => word.to_owned(),
             })
             .collect();
-        self.command = bounded(&crate::provider::scrub_error_text(&masked.join(" ")), COMMAND_PREFIX_CAP);
+        self.command = bounded(
+            &crate::provider::scrub_error_text(&masked.join(" ")),
+            COMMAND_PREFIX_CAP,
+        );
         self
     }
     pub fn model(mut self, model: &str) -> Self {
@@ -313,7 +316,10 @@ impl Detail {
     }
     /// Basename only; the directory part of a path is never kept.
     pub fn file(mut self, path: &str) -> Self {
-        let base = path.rsplit(['/', '\\']).find(|p| !p.is_empty()).unwrap_or("");
+        let base = path
+            .rsplit(['/', '\\'])
+            .find(|p| !p.is_empty())
+            .unwrap_or("");
         self.file = bounded_name(base);
         self
     }
@@ -327,9 +333,11 @@ impl Detail {
         let detail = Self::default().tool(name);
         match (name, arguments.get("command"), arguments.get("path")) {
             ("bash", Some(serde_json::Value::String(command)), _) => detail.command(command),
-            ("read" | "write" | "edit" | "ls" | "find" | "grep", _, Some(serde_json::Value::String(path))) => {
-                detail.file(path)
-            }
+            (
+                "read" | "write" | "edit" | "ls" | "find" | "grep",
+                _,
+                Some(serde_json::Value::String(path)),
+            ) => detail.file(path),
             _ => detail,
         }
     }
@@ -338,7 +346,6 @@ impl Detail {
         take!(tool, command, model, account, error, reason, file, session);
     }
 }
-
 
 struct Shared {
     tx: mpsc::SyncSender<Record>,
@@ -756,7 +763,12 @@ pub fn emit(operation: Metric, label: Label, numbers: Numbers) {
 
 /// `emit` plus detail fields, which are dropped unless the level is
 /// `detailed`. The closure only runs at that level.
-pub fn emit_detail(operation: Metric, label: Label, numbers: Numbers, detail: impl FnOnce() -> Detail) {
+pub fn emit_detail(
+    operation: Metric,
+    label: Label,
+    numbers: Numbers,
+    detail: impl FnOnce() -> Detail,
+) {
     if let Some(shared) = ACTIVE.get() {
         let mut record = shared.record(operation, label, Outcome::Ok, 0, None, numbers);
         if shared.level == Level::Detailed {
@@ -816,7 +828,11 @@ impl Span {
     }
     /// Attach detail fields; the closure runs only at the `detailed` level.
     pub fn detail(&mut self, detail: impl FnOnce() -> Detail) {
-        if self.shared.as_ref().is_some_and(|s| s.level == Level::Detailed) {
+        if self
+            .shared
+            .as_ref()
+            .is_some_and(|s| s.level == Level::Detailed)
+        {
             let d = detail();
             match self.detail.as_mut() {
                 Some(existing) => existing.merge(d),

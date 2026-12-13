@@ -52,7 +52,12 @@ pub(crate) enum Section {
     Disabled,
 }
 
-const SECTIONS: [Section; 4] = [Section::Orchestrator, Section::Workers, Section::Preference, Section::Disabled];
+const SECTIONS: [Section; 4] = [
+    Section::Orchestrator,
+    Section::Workers,
+    Section::Preference,
+    Section::Disabled,
+];
 
 impl Section {
     fn label(self) -> &'static str {
@@ -66,9 +71,18 @@ impl Section {
 }
 
 const PREFERENCES: [(WorkPreference, &str); 3] = [
-    (WorkPreference::Auto, "balanced: measured success, cost and speed; tries others now and then"),
-    (WorkPreference::Economy, "cheapest workers that still succeed"),
-    (WorkPreference::HighQuality, "strongest workers first (tier and measured success)"),
+    (
+        WorkPreference::Auto,
+        "balanced: measured success, cost and speed; tries others now and then",
+    ),
+    (
+        WorkPreference::Economy,
+        "cheapest workers that still succeed",
+    ),
+    (
+        WorkPreference::HighQuality,
+        "strongest workers first (tier and measured success)",
+    ),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -117,7 +131,10 @@ pub(crate) struct Saved {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Row {
-    Header { account: String, count: usize },
+    Header {
+        account: String,
+        count: usize,
+    },
     Model(usize),
     /// `account/*`, a typed rule or an entry not in the catalogue.
     Rule(String),
@@ -175,7 +192,14 @@ fn ctrl(k: &KeyEvent, c: char) -> bool {
 /// Typed text: a character without Ctrl/Alt.
 fn typed(k: &KeyEvent) -> Option<char> {
     match k.code {
-        KeyCode::Char(c) if !k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) && !c.is_control() => Some(c),
+        KeyCode::Char(c)
+            if !k
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                && !c.is_control() =>
+        {
+            Some(c)
+        }
         _ => None,
     }
 }
@@ -193,15 +217,27 @@ fn same_set(a: &[String], b: &[String]) -> bool {
 fn list_summary(items: &[String], max: usize) -> String {
     let shown: Vec<String> = items.iter().take(max).map(|s| sanitize(s)).collect();
     let more = items.len().saturating_sub(max);
-    if more > 0 { format!("{} +{more} more", shown.join(", ")) } else { shown.join(", ") }
+    if more > 0 {
+        format!("{} +{more} more", shown.join(", "))
+    } else {
+        shown.join(", ")
+    }
 }
 
 fn rule_matches(rule: &str, m: &WorkerModel) -> bool {
-    rule == m.id || rule.parse::<crate::account::ModelRef>().is_ok_and(|r| r.matches(&m.account, &m.model, ""))
+    rule == m.id
+        || rule
+            .parse::<crate::account::ModelRef>()
+            .is_ok_and(|r| r.matches(&m.account, &m.model, ""))
 }
 
 impl ProfileEditor {
-    pub(crate) fn new(name: String, create: bool, models: Vec<WorkerModel>, current: ProfileCurrent) -> Self {
+    pub(crate) fn new(
+        name: String,
+        create: bool,
+        models: Vec<WorkerModel>,
+        current: ProfileCurrent,
+    ) -> Self {
         let (models, hidden) = crate::wizard::ordered_catalogue(models);
         let model = current.model.clone();
         let pool = current.pool.clone().unwrap_or_default();
@@ -239,8 +275,15 @@ impl ProfileEditor {
 
     /// Success rates from the outcome rows read when the editor opens.
     pub(crate) fn with_outcomes(mut self, outcomes: &[crate::stats::outcome::OutcomeAgg]) -> Self {
-        self.success = self.models.iter()
-            .filter_map(|m| Some((m.id.clone(), crate::worker_routing::model_success(m, outcomes)?)))
+        self.success = self
+            .models
+            .iter()
+            .filter_map(|m| {
+                Some((
+                    m.id.clone(),
+                    crate::worker_routing::model_success(m, outcomes)?,
+                ))
+            })
             .collect();
         self
     }
@@ -253,9 +296,14 @@ impl ProfileEditor {
 
     /// Mark models whose account or model is switched off in `accounts.toml`.
     pub(crate) fn with_global_disabled(mut self, store: &crate::account::AccountStore) -> Self {
-        self.global_disabled = self.models.iter()
+        self.global_disabled = self
+            .models
+            .iter()
             .filter_map(|m| {
-                let why = crate::account_gate::disabled_reason(store.accounts().get(&m.account)?, &m.model)?;
+                let why = crate::account_gate::disabled_reason(
+                    store.accounts().get(&m.account)?,
+                    &m.model,
+                )?;
                 Some((m.id.clone(), why))
             })
             .collect();
@@ -296,7 +344,9 @@ impl ProfileEditor {
             Section::Orchestrator => self.model != self.current.model,
             Section::Workers => self.pool_changed(),
             // An unset preference saves as Auto; only a real choice is an edit.
-            Section::Preference => self.preference != self.current.preference.unwrap_or(WorkPreference::Auto),
+            Section::Preference => {
+                self.preference != self.current.preference.unwrap_or(WorkPreference::Auto)
+            }
             Section::Disabled => !same_set(&self.disabled, &self.current.disabled),
         }
     }
@@ -324,16 +374,36 @@ impl ProfileEditor {
         };
         if let Some(model) = &self.model {
             if let Some(rule) = disabled_by(model) {
-                out.push(format!("The orchestrator {} matches disabled rule {}.", sanitize(model), sanitize(rule)));
+                out.push(format!(
+                    "The orchestrator {} matches disabled rule {}.",
+                    sanitize(model),
+                    sanitize(rule)
+                ));
             }
         }
-        let blocked: Vec<String> = self.pool.iter().filter(|id| disabled_by(id).is_some()).cloned().collect();
+        let blocked: Vec<String> = self
+            .pool
+            .iter()
+            .filter(|id| disabled_by(id).is_some())
+            .cloned()
+            .collect();
         if !blocked.is_empty() {
-            out.push(format!("Disabled rules block worker(s) {}; they are never picked.", list_summary(&blocked, 4)));
+            out.push(format!(
+                "Disabled rules block worker(s) {}; they are never picked.",
+                list_summary(&blocked, 4)
+            ));
         }
-        let unknown: Vec<String> = self.pool.iter().filter(|id| !id.ends_with("/*") && !self.models.iter().any(|m| &m.id == *id)).cloned().collect();
+        let unknown: Vec<String> = self
+            .pool
+            .iter()
+            .filter(|id| !id.ends_with("/*") && !self.models.iter().any(|m| &m.id == *id))
+            .cloned()
+            .collect();
         if !unknown.is_empty() {
-            out.push(format!("Not in current discovery (kept as typed): {}.", list_summary(&unknown, 4)));
+            out.push(format!(
+                "Not in current discovery (kept as typed): {}.",
+                list_summary(&unknown, 4)
+            ));
         }
         if self.pool.is_empty() {
             out.push("No worker pool: workers inherit the orchestrator model only.".into());
@@ -347,7 +417,11 @@ impl ProfileEditor {
         if let Some(e) = self.errors().into_iter().next() {
             return Err(e);
         }
-        let model = if self.create || self.changed(Section::Orchestrator) { self.model.clone() } else { None };
+        let model = if self.create || self.changed(Section::Orchestrator) {
+            self.model.clone()
+        } else {
+            None
+        };
         let pool = (self.create || self.pool_changed()).then(|| self.pool.clone());
         let disabled = self.changed(Section::Disabled).then(|| {
             let mut d = self.disabled.clone();
@@ -355,12 +429,22 @@ impl ProfileEditor {
             d.dedup();
             d
         });
-        Ok(ProfileAnswers { model, pool, preference: self.preference, disabled })
+        Ok(ProfileAnswers {
+            model,
+            pool,
+            preference: self.preference,
+            disabled,
+        })
     }
 
     /// Catalogue order, then entries the catalogue does not list.
     fn ordered(&self, set: &[String]) -> Vec<String> {
-        let mut out: Vec<String> = self.models.iter().filter(|m| set.contains(&m.id)).map(|m| m.id.clone()).collect();
+        let mut out: Vec<String> = self
+            .models
+            .iter()
+            .filter(|m| set.contains(&m.id))
+            .map(|m| m.id.clone())
+            .collect();
         for s in set {
             if !out.contains(s) {
                 out.push(s.clone());
@@ -380,7 +464,11 @@ impl ProfileEditor {
             return EditorEvent::None;
         }
         if ctrl(&k, 'c') {
-            return if self.screen == Screen::Done { EditorEvent::Close } else { EditorEvent::Cancel };
+            return if self.screen == Screen::Done {
+                EditorEvent::Close
+            } else {
+                EditorEvent::Cancel
+            };
         }
         match self.screen.clone() {
             Screen::Home => return self.home_key(k),
@@ -388,7 +476,9 @@ impl ProfileEditor {
             Screen::Preference => self.preference_key(k),
             Screen::Review => return self.review_key(k),
             Screen::Discard(yes) => match k.code {
-                KeyCode::Left | KeyCode::Right | KeyCode::Tab | KeyCode::BackTab => self.screen = Screen::Discard(!yes),
+                KeyCode::Left | KeyCode::Right | KeyCode::Tab | KeyCode::BackTab => {
+                    self.screen = Screen::Discard(!yes)
+                }
                 KeyCode::Esc => self.screen = Screen::Home,
                 KeyCode::Enter if yes => return EditorEvent::Cancel,
                 KeyCode::Enter => self.screen = Screen::Home,
@@ -406,8 +496,12 @@ impl ProfileEditor {
     fn home_key(&mut self, k: KeyEvent) -> EditorEvent {
         let rows = SECTIONS.len() + 1;
         match k.code {
-            KeyCode::Up | KeyCode::Char('k') | KeyCode::BackTab => self.cursor = (self.cursor + rows - 1) % rows,
-            KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => self.cursor = (self.cursor + 1) % rows,
+            KeyCode::Up | KeyCode::Char('k') | KeyCode::BackTab => {
+                self.cursor = (self.cursor + rows - 1) % rows
+            }
+            KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => {
+                self.cursor = (self.cursor + 1) % rows
+            }
             KeyCode::Enter if self.cursor < SECTIONS.len() => self.open(SECTIONS[self.cursor]),
             KeyCode::Enter | KeyCode::Char('r') => self.open_review(),
             KeyCode::Esc | KeyCode::Char('q') => {
@@ -431,7 +525,10 @@ impl ProfileEditor {
                     Section::Workers => self.pool.clone(),
                     _ => self.disabled.clone(),
                 };
-                self.picker = Picker { chosen, ..Picker::default() };
+                self.picker = Picker {
+                    chosen,
+                    ..Picker::default()
+                };
                 // Start on what is configured today, not on model #1.
                 let rows = self.rows(s);
                 let first = self.selectable(&rows).iter().position(|&r| match &rows[r] {
@@ -443,7 +540,10 @@ impl ProfileEditor {
                 self.screen = Screen::Pick(s);
             }
             Section::Preference => {
-                self.pref_cursor = PREFERENCES.iter().position(|(p, _)| *p == self.preference).unwrap_or(0);
+                self.pref_cursor = PREFERENCES
+                    .iter()
+                    .position(|(p, _)| *p == self.preference)
+                    .unwrap_or(0);
                 self.screen = Screen::Preference;
             }
         }
@@ -470,7 +570,9 @@ impl ProfileEditor {
         let rows = self.rows(s);
         let sel = self.selectable(&rows);
         let n = sel.len();
-        let at = sel.get(self.picker.cursor.min(n.saturating_sub(1))).map(|&r| rows[r].clone());
+        let at = sel
+            .get(self.picker.cursor.min(n.saturating_sub(1)))
+            .map(|&r| rows[r].clone());
         if ctrl(&k, 'u') {
             self.set_query(String::new());
             return;
@@ -492,10 +594,18 @@ impl ProfileEditor {
             return;
         }
         match k.code {
-            KeyCode::Up => self.picker.cursor = self.picker.cursor.min(n.saturating_sub(1)).saturating_sub(1),
+            KeyCode::Up => {
+                self.picker.cursor = self
+                    .picker
+                    .cursor
+                    .min(n.saturating_sub(1))
+                    .saturating_sub(1)
+            }
             KeyCode::Down => self.picker.cursor = (self.picker.cursor + 1).min(n.saturating_sub(1)),
             KeyCode::PageUp => self.picker.cursor = self.picker.cursor.saturating_sub(10),
-            KeyCode::PageDown => self.picker.cursor = (self.picker.cursor + 10).min(n.saturating_sub(1)),
+            KeyCode::PageDown => {
+                self.picker.cursor = (self.picker.cursor + 10).min(n.saturating_sub(1))
+            }
             KeyCode::Home => self.picker.cursor = 0,
             KeyCode::End => self.picker.cursor = n.saturating_sub(1),
             KeyCode::Tab => {
@@ -531,7 +641,11 @@ impl ProfileEditor {
             KeyCode::Enter | KeyCode::Char(' ') => match at {
                 Some(Row::Model(i)) if self.global_disabled.contains_key(&self.models[i].id) => {
                     let m = &self.models[i];
-                    self.error = Some(format!("{} is disabled ({}); enable it in /account first", sanitize(&m.id), self.global_disabled[&m.id]));
+                    self.error = Some(format!(
+                        "{} is disabled ({}); enable it in /account first",
+                        sanitize(&m.id),
+                        self.global_disabled[&m.id]
+                    ));
                 }
                 Some(Row::Model(i)) => {
                     self.model = Some(self.models[i].id.clone());
@@ -565,16 +679,26 @@ impl ProfileEditor {
     }
 
     fn selectable(&self, rows: &[Row]) -> Vec<usize> {
-        rows.iter().enumerate().filter(|(_, r)| r.selectable()).map(|(i, _)| i).collect()
+        rows.iter()
+            .enumerate()
+            .filter(|(_, r)| r.selectable())
+            .map(|(i, _)| i)
+            .collect()
     }
 
     /// Visible catalogue indices for the current filter.
     fn visible(&self) -> Vec<usize> {
         let q = self.picker.query.trim().to_lowercase();
         let hit = |i: usize| q.is_empty() || self.models[i].id.to_lowercase().contains(&q);
-        let exact = |i: usize| !q.is_empty() && (self.models[i].id.to_lowercase() == q || self.models[i].model.to_lowercase() == q);
+        let exact = |i: usize| {
+            !q.is_empty()
+                && (self.models[i].id.to_lowercase() == q
+                    || self.models[i].model.to_lowercase() == q)
+        };
         let n = self.models.len();
-        let shown: Vec<usize> = (0..n).filter(|&i| hit(i) && (!self.hidden[i] || self.picker.show_hidden || exact(i))).collect();
+        let shown: Vec<usize> = (0..n)
+            .filter(|&i| hit(i) && (!self.hidden[i] || self.picker.show_hidden || exact(i)))
+            .collect();
         if shown.is_empty() && !q.is_empty() {
             // Only snapshots match: show them rather than nothing.
             return (0..n).filter(|&i| hit(i)).collect();
@@ -591,8 +715,14 @@ impl ProfileEditor {
         for &i in &visible {
             let account = self.models[i].account.as_str();
             if last != Some(account) {
-                let count = visible.iter().filter(|&&j| self.models[j].account == account).count();
-                out.push(Row::Header { account: account.to_string(), count });
+                let count = visible
+                    .iter()
+                    .filter(|&&j| self.models[j].account == account)
+                    .count();
+                out.push(Row::Header {
+                    account: account.to_string(),
+                    count,
+                });
                 if s == Section::Disabled {
                     let rule = format!("{account}/*");
                     listed.push(rule.clone());
@@ -618,14 +748,19 @@ impl ProfileEditor {
             .cloned()
             .collect();
         let typed = self.picker.query.trim();
-        if typed.parse::<crate::account::ModelRef>().is_ok_and(|r| r.account().is_some())
+        if typed
+            .parse::<crate::account::ModelRef>()
+            .is_ok_and(|r| r.account().is_some())
             && !listed.iter().any(|l| l == typed)
             && !other.iter().any(|o| o == typed)
         {
             other.push(typed.to_string());
         }
         if !other.is_empty() {
-            out.push(Row::Header { account: "other / typed".into(), count: other.len() });
+            out.push(Row::Header {
+                account: "other / typed".into(),
+                count: other.len(),
+            });
             out.extend(other.into_iter().map(Row::Rule));
         }
         out
@@ -634,8 +769,12 @@ impl ProfileEditor {
     fn preference_key(&mut self, k: KeyEvent) {
         let n = PREFERENCES.len();
         match k.code {
-            KeyCode::Up | KeyCode::Char('k') | KeyCode::BackTab => self.pref_cursor = (self.pref_cursor + n - 1) % n,
-            KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => self.pref_cursor = (self.pref_cursor + 1) % n,
+            KeyCode::Up | KeyCode::Char('k') | KeyCode::BackTab => {
+                self.pref_cursor = (self.pref_cursor + n - 1) % n
+            }
+            KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => {
+                self.pref_cursor = (self.pref_cursor + 1) % n
+            }
             KeyCode::Enter | KeyCode::Char(' ') => {
                 self.preference = PREFERENCES[self.pref_cursor].0;
                 self.back_home();
@@ -678,7 +817,13 @@ impl ProfileEditor {
     /// Bracketed paste: into the filter or the focused form field (first
     /// line only, control characters dropped).
     pub(crate) fn paste(&mut self, text: &str) {
-        let line: String = text.lines().next().unwrap_or("").chars().filter(|c| !c.is_control()).collect();
+        let line: String = text
+            .lines()
+            .next()
+            .unwrap_or("")
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect();
         match self.screen {
             Screen::Pick(_) => {
                 let q = format!("{}{}", self.picker.query, line.trim());
@@ -724,9 +869,15 @@ impl ProfileEditor {
 
     pub(crate) fn draw(&self, buf: &mut Buffer, area: Rect) {
         let compact = area.width < COMPACT_WIDTH;
-        let tag = if self.create { "New profile" } else { "Edit profile" };
+        let tag = if self.create {
+            "New profile"
+        } else {
+            "Edit profile"
+        };
         let subtitle = format!("{} · {}", sanitize(&self.name), self.step_label());
-        let Some(mut body) = frame(buf, area, tag, &subtitle, &self.hints(compact)) else { return };
+        let Some(mut body) = frame(buf, area, tag, &subtitle, &self.hints(compact)) else {
+            return;
+        };
         if let Screen::Pick(s) = self.screen {
             self.draw_picker(s, buf, body, compact);
             return;
@@ -743,7 +894,14 @@ impl ProfileEditor {
         };
         if let Some(f) = footer {
             if body.height >= 2 {
-                Paragraph::new(f).render(Rect { y: body.bottom() - 1, height: 1, ..body }, buf);
+                Paragraph::new(f).render(
+                    Rect {
+                        y: body.bottom() - 1,
+                        height: 1,
+                        ..body
+                    },
+                    buf,
+                );
                 body.height -= 1;
             }
         }
@@ -761,7 +919,11 @@ impl ProfileEditor {
             None => self.scroll.min(lines.len().saturating_sub(visible)),
         };
         let mut p = Paragraph::new(lines).scroll((scroll as u16, 0));
-        if matches!(self.screen, Screen::Review | Screen::Done | Screen::Discard(_)) || compact {
+        if matches!(
+            self.screen,
+            Screen::Review | Screen::Done | Screen::Discard(_)
+        ) || compact
+        {
             p = p.wrap(Wrap { trim: false });
         }
         p.render(body, buf);
@@ -799,17 +961,32 @@ impl ProfileEditor {
 
     fn summary(&self, s: Section) -> String {
         match s {
-            Section::Orchestrator => self.model.as_deref().map_or_else(|| "not chosen".into(), sanitize),
+            Section::Orchestrator => self
+                .model
+                .as_deref()
+                .map_or_else(|| "not chosen".into(), sanitize),
             Section::Workers if self.pool.is_empty() => "inherit orchestrator (no pool)".into(),
-            Section::Workers => format!("{} selected: {}", self.pool.len(), list_summary(&self.pool, 3)),
+            Section::Workers => format!(
+                "{} selected: {}",
+                self.pool.len(),
+                list_summary(&self.pool, 3)
+            ),
             Section::Preference => self.preference.label().into(),
             Section::Disabled if self.disabled.is_empty() => "none".into(),
-            Section::Disabled => format!("{}: {}", self.disabled.len(), list_summary(&self.disabled, 3)),
+            Section::Disabled => format!(
+                "{}: {}",
+                self.disabled.len(),
+                list_summary(&self.disabled, 3)
+            ),
         }
     }
 
     fn home_lines(&self, compact: bool) -> (Vec<Line<'static>>, Option<usize>) {
-        let intro = if self.create { "  Set up the new profile, then review and save:" } else { "  Choose a section to edit, then review and save:" };
+        let intro = if self.create {
+            "  Set up the new profile, then review and save:"
+        } else {
+            "  Choose a section to edit, then review and save:"
+        };
         let mut lines = vec![Line::styled(intro, dim()), Line::raw("")];
         let mut cursor_line = 0;
         let label_w = SECTIONS.iter().map(|s| s.label().len()).max().unwrap_or(0);
@@ -818,14 +995,37 @@ impl ProfileEditor {
             if on {
                 cursor_line = lines.len() + usize::from(compact);
             }
-            let marker = Span::styled(if on { " ▸ " } else { "   " }, Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD));
+            let marker = Span::styled(
+                if on { " ▸ " } else { "   " },
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            );
             let changed = self.changed(*s);
-            let mark = Span::styled(if changed { "● " } else { "  " }, Style::default().fg(Color::Yellow));
-            let label_style = if on { Style::default().add_modifier(Modifier::BOLD) } else { Style::default() };
-            let summary_style = if self.model.is_none() && *s == Section::Orchestrator { Style::default().fg(Color::Yellow) } else { dim() };
+            let mark = Span::styled(
+                if changed { "● " } else { "  " },
+                Style::default().fg(Color::Yellow),
+            );
+            let label_style = if on {
+                Style::default().add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+            };
+            let summary_style = if self.model.is_none() && *s == Section::Orchestrator {
+                Style::default().fg(Color::Yellow)
+            } else {
+                dim()
+            };
             if compact {
-                lines.push(Line::from(vec![marker, mark, Span::styled(s.label().to_string(), label_style)]));
-                lines.push(Line::styled(format!("       {}", self.summary(*s)), summary_style));
+                lines.push(Line::from(vec![
+                    marker,
+                    mark,
+                    Span::styled(s.label().to_string(), label_style),
+                ]));
+                lines.push(Line::styled(
+                    format!("       {}", self.summary(*s)),
+                    summary_style,
+                ));
             } else {
                 lines.push(Line::from(vec![
                     marker,
@@ -841,14 +1041,29 @@ impl ProfileEditor {
             cursor_line = lines.len();
         }
         lines.push(Line::from(vec![
-            Span::styled(if on { " ▸ " } else { "   " }, Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                if on { " ▸ " } else { "   " },
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
             Span::styled(
                 "Review changes →",
-                if on { Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD) } else { Style::default().fg(Color::Cyan) },
+                if on {
+                    Style::default()
+                        .fg(Color::Black)
+                        .bg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(Color::Cyan)
+                },
             ),
         ]));
         if self.dirty() {
-            lines.push(Line::styled("  ● edited, not saved yet", Style::default().fg(Color::Yellow)));
+            lines.push(Line::styled(
+                "  ● edited, not saved yet",
+                Style::default().fg(Color::Yellow),
+            ));
         }
         (lines, Some(cursor_line))
     }
@@ -856,8 +1071,16 @@ impl ProfileEditor {
     /// Marks for a model row: what it is configured as today and in the
     /// draft; inside a checklist, its working set counts as the draft.
     fn marks(&self, m: &WorkerModel, s: Section) -> Vec<Span<'static>> {
-        let pool = if s == Section::Workers { &self.picker.chosen } else { &self.pool };
-        let disabled = if s == Section::Disabled { &self.picker.chosen } else { &self.disabled };
+        let pool = if s == Section::Workers {
+            &self.picker.chosen
+        } else {
+            &self.pool
+        };
+        let disabled = if s == Section::Disabled {
+            &self.picker.chosen
+        } else {
+            &self.disabled
+        };
         let mut out = Vec::new();
         let mut push = |t: &str, c: Color| {
             out.push(Span::styled(format!(" {t}"), Style::default().fg(c)));
@@ -872,7 +1095,11 @@ impl ProfileEditor {
             push("worker", Color::Green);
         }
         if let Some(rule) = disabled.iter().find(|r| rule_matches(r, m)) {
-            if rule == &m.id { push("disabled", Color::Red) } else { push(&format!("disabled via {}", sanitize(rule)), Color::Red) }
+            if rule == &m.id {
+                push("disabled", Color::Red)
+            } else {
+                push(&format!("disabled via {}", sanitize(rule)), Color::Red)
+            }
         } else if let Some(why) = self.global_disabled.get(&m.id) {
             push(&format!("disabled ({why})"), Color::Red);
         }
@@ -880,14 +1107,26 @@ impl ProfileEditor {
     }
 
     fn metrics(&self, m: &WorkerModel) -> String {
-        let mut s = crate::models::picker_metrics(&m.model, m.tags, self.latency.get(&m.id).and_then(Stats::mean_complete_ms));
+        let mut s = crate::models::picker_metrics(
+            &m.model,
+            m.tags,
+            self.latency.get(&m.id).and_then(Stats::mean_complete_ms),
+        );
         if let Some(n) = m.context {
-            s.push_str(&if n >= 1000 { format!(" · {}k ctx", n / 1000) } else { format!(" · {n} ctx") });
+            s.push_str(&if n >= 1000 {
+                format!(" · {}k ctx", n / 1000)
+            } else {
+                format!(" · {n} ctx")
+            });
         }
-        let caps: Vec<&str> = [(m.tags.tools, "tools"), (m.tags.vision, "vision"), (m.tags.reasoning, "reasoning")]
-            .into_iter()
-            .filter_map(|(v, l)| (v == Some(true)).then_some(l))
-            .collect();
+        let caps: Vec<&str> = [
+            (m.tags.tools, "tools"),
+            (m.tags.vision, "vision"),
+            (m.tags.reasoning, "reasoning"),
+        ]
+        .into_iter()
+        .filter_map(|(v, l)| (v == Some(true)).then_some(l))
+        .collect();
         if !caps.is_empty() {
             s.push_str(&format!(" · {}", caps.join(", ")));
         }
@@ -911,27 +1150,51 @@ impl ProfileEditor {
         let hidden = self.hidden.iter().filter(|h| **h).count();
         let mut filter = vec![
             Span::styled("  Filter: ", Style::default().add_modifier(Modifier::BOLD)),
-            Span::styled(format!("{}▏", sanitize(&self.picker.query)), Style::default().fg(Color::Cyan)),
+            Span::styled(
+                format!("{}▏", sanitize(&self.picker.query)),
+                Style::default().fg(Color::Cyan),
+            ),
             Span::styled(format!("  {shown} of {} models", self.models.len()), dim()),
         ];
         if hidden > 0 && !compact {
-            let what = if self.picker.show_hidden { format!(" · {hidden} dated snapshots shown (Tab hides)") } else { format!(" · {hidden} dated snapshots hidden (Tab shows)") };
+            let what = if self.picker.show_hidden {
+                format!(" · {hidden} dated snapshots shown (Tab hides)")
+            } else {
+                format!(" · {hidden} dated snapshots hidden (Tab shows)")
+            };
             filter.push(Span::styled(what, dim()));
         }
         let pinned = if multi {
             let n = self.picker.chosen.len();
             let what = match (s, n) {
-                (Section::Workers, 0) => "none → workers inherit the orchestrator model".to_string(),
+                (Section::Workers, 0) => {
+                    "none → workers inherit the orchestrator model".to_string()
+                }
                 (Section::Disabled, 0) => "none → nothing is disabled".to_string(),
-                _ => list_summary(&self.ordered(&self.picker.chosen), if compact { 2 } else { 4 }),
+                _ => list_summary(
+                    &self.ordered(&self.picker.chosen),
+                    if compact { 2 } else { 4 },
+                ),
             };
             Line::from(vec![
-                Span::styled(format!("  Selected: {n}"), Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    format!("  Selected: {n}"),
+                    Style::default()
+                        .fg(Color::Green)
+                        .add_modifier(Modifier::BOLD),
+                ),
                 Span::styled(format!(" · {what}"), dim()),
             ])
         } else {
-            let cur = self.current.model.as_deref().map_or_else(|| "none".into(), sanitize);
-            let new = self.model.as_deref().map_or_else(|| "not chosen".into(), sanitize);
+            let cur = self
+                .current
+                .model
+                .as_deref()
+                .map_or_else(|| "none".into(), sanitize);
+            let new = self
+                .model
+                .as_deref()
+                .map_or_else(|| "not chosen".into(), sanitize);
             Line::from(vec![
                 Span::styled("  Current: ", Style::default().add_modifier(Modifier::BOLD)),
                 Span::styled(cur, Style::default().fg(Color::Cyan)),
@@ -942,7 +1205,14 @@ impl ProfileEditor {
         let bottom = body.bottom();
         let put = |line: Line<'static>, y: &mut u16, buf: &mut Buffer| {
             if *y < bottom {
-                Paragraph::new(line).render(Rect { y: *y, height: 1, ..body }, buf);
+                Paragraph::new(line).render(
+                    Rect {
+                        y: *y,
+                        height: 1,
+                        ..body
+                    },
+                    buf,
+                );
                 *y += 1;
             }
         };
@@ -987,8 +1257,17 @@ impl ProfileEditor {
             if on {
                 cursor_line = lines.len();
             }
-            let marker = Span::styled(if on { " ▸ " } else { "   " }, Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD));
-            let row_style = if on { Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED) } else { Style::default() };
+            let marker = Span::styled(
+                if on { " ▸ " } else { "   " },
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            );
+            let row_style = if on {
+                Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)
+            } else {
+                Style::default()
+            };
             let check = |key: &str| -> Span<'static> {
                 let picked = self.picker.chosen.iter().any(|c| c == key);
                 let text = match (multi, picked) {
@@ -997,29 +1276,61 @@ impl ProfileEditor {
                     (false, true) => "(•) ",
                     (false, false) => "( ) ",
                 };
-                Span::styled(text, if picked { Style::default().fg(Color::Green).add_modifier(Modifier::BOLD) } else { dim() })
+                Span::styled(
+                    text,
+                    if picked {
+                        Style::default()
+                            .fg(Color::Green)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        dim()
+                    },
+                )
             };
             match r {
                 Row::Header { account, count } => {
                     let mut spans = vec![Span::styled(
-                        format!("  [{}] {count} model{}", sanitize(account), if *count == 1 { "" } else { "s" }),
+                        format!(
+                            "  [{}] {count} model{}",
+                            sanitize(account),
+                            if *count == 1 { "" } else { "s" }
+                        ),
                         Style::default().fg(Color::Magenta),
                     )];
                     if let Some((text, colour)) = self.balances.get(account) {
-                        spans.push(Span::styled(format!("  {}", sanitize(text)), Style::default().fg(*colour)));
+                        spans.push(Span::styled(
+                            format!("  {}", sanitize(text)),
+                            Style::default().fg(*colour),
+                        ));
                     }
                     lines.push(Line::from(spans));
                 }
                 Row::Rule(rule) => {
-                    let label = if rule.ends_with("/*") { format!("{} (all models)", sanitize(rule)) } else { sanitize(rule) };
-                    lines.push(Line::from(vec![marker, check(rule), Span::styled(label, row_style)]));
+                    let label = if rule.ends_with("/*") {
+                        format!("{} (all models)", sanitize(rule))
+                    } else {
+                        sanitize(rule)
+                    };
+                    lines.push(Line::from(vec![
+                        marker,
+                        check(rule),
+                        Span::styled(label, row_style),
+                    ]));
                 }
                 Row::Model(i) => {
                     let m = &self.models[*i];
                     let name = sanitize(&m.model);
-                    let name = if display_width(&name) > name_w { format!("{}…", truncate_to_width(&name, name_w.saturating_sub(1))) } else { name };
+                    let name = if display_width(&name) > name_w {
+                        format!("{}…", truncate_to_width(&name, name_w.saturating_sub(1)))
+                    } else {
+                        name
+                    };
                     let pad = name_w.saturating_sub(display_width(&name));
-                    let mut spans = vec![marker, check(&m.id), Span::styled(format!("{name}{}", " ".repeat(pad)), row_style)];
+                    let mut spans = vec![
+                        marker,
+                        check(&m.id),
+                        Span::styled(format!("{name}{}", " ".repeat(pad)), row_style),
+                    ];
                     if self.hidden[*i] {
                         spans.push(Span::styled(" snapshot", dim()));
                     }
@@ -1031,9 +1342,15 @@ impl ProfileEditor {
                 }
             }
         }
-        let list_area = Rect { y, height: list_h, ..body };
+        let list_area = Rect {
+            y,
+            height: list_h,
+            ..body
+        };
         let scroll = follow(cursor_line, list_h as usize);
-        Paragraph::new(lines).scroll((scroll as u16, 0)).render(list_area, buf);
+        Paragraph::new(lines)
+            .scroll((scroll as u16, 0))
+            .render(list_area, buf);
         let mut y = list_area.bottom();
         put(detail, &mut y, buf);
     }
@@ -1047,14 +1364,38 @@ impl ProfileEditor {
                 cursor_line = lines.len();
             }
             let picked = *p == self.preference;
-            let marker = Span::styled(if on { " ▸ " } else { "   " }, Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD));
-            let radio = Span::styled(if picked { "(•) " } else { "( ) " }, if picked { Style::default().fg(Color::Green) } else { dim() });
-            let label = Span::styled(format!("{:<13}", p.label()), if on { Style::default().add_modifier(Modifier::BOLD) } else { Style::default() });
+            let marker = Span::styled(
+                if on { " ▸ " } else { "   " },
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            );
+            let radio = Span::styled(
+                if picked { "(•) " } else { "( ) " },
+                if picked {
+                    Style::default().fg(Color::Green)
+                } else {
+                    dim()
+                },
+            );
+            let label = Span::styled(
+                format!("{:<13}", p.label()),
+                if on {
+                    Style::default().add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default()
+                },
+            );
             if compact {
                 lines.push(Line::from(vec![marker, radio, label]));
                 lines.push(Line::styled(format!("       {why}"), dim()));
             } else {
-                lines.push(Line::from(vec![marker, radio, label, Span::styled(format!(" {why}"), dim())]));
+                lines.push(Line::from(vec![
+                    marker,
+                    radio,
+                    label,
+                    Span::styled(format!(" {why}"), dim()),
+                ]));
             }
         }
         (lines, Some(cursor_line))
@@ -1064,17 +1405,43 @@ impl ProfileEditor {
         let mut lines = Vec::new();
         let none = || "none".to_string();
         let diffs: Vec<(Section, String, String)> = vec![
-            (Section::Orchestrator, self.current.model.as_deref().map_or_else(none, sanitize), self.model.as_deref().map_or_else(none, sanitize)),
+            (
+                Section::Orchestrator,
+                self.current.model.as_deref().map_or_else(none, sanitize),
+                self.model.as_deref().map_or_else(none, sanitize),
+            ),
             (
                 Section::Workers,
-                self.current.pool.as_deref().filter(|p| !p.is_empty()).map_or_else(|| "inherit orchestrator".into(), |p| list_summary(p, 6)),
-                if self.pool.is_empty() { "inherit orchestrator".into() } else { list_summary(&self.pool, 6) },
+                self.current
+                    .pool
+                    .as_deref()
+                    .filter(|p| !p.is_empty())
+                    .map_or_else(|| "inherit orchestrator".into(), |p| list_summary(p, 6)),
+                if self.pool.is_empty() {
+                    "inherit orchestrator".into()
+                } else {
+                    list_summary(&self.pool, 6)
+                },
             ),
-            (Section::Preference, self.current.preference.map_or_else(|| "unset (Auto)".into(), |p| p.label().into()), self.preference.label().into()),
+            (
+                Section::Preference,
+                self.current
+                    .preference
+                    .map_or_else(|| "unset (Auto)".into(), |p| p.label().into()),
+                self.preference.label().into(),
+            ),
             (
                 Section::Disabled,
-                if self.current.disabled.is_empty() { none() } else { list_summary(&self.current.disabled, 6) },
-                if self.disabled.is_empty() { none() } else { list_summary(&self.disabled, 6) },
+                if self.current.disabled.is_empty() {
+                    none()
+                } else {
+                    list_summary(&self.current.disabled, 6)
+                },
+                if self.disabled.is_empty() {
+                    none()
+                } else {
+                    list_summary(&self.disabled, 6)
+                },
             ),
         ];
         let mut changed = 0;
@@ -1083,12 +1450,28 @@ impl ProfileEditor {
             if differs || self.create {
                 changed += usize::from(differs);
                 lines.push(Line::from(vec![
-                    Span::styled(format!("  {}: ", s.label()), Style::default().add_modifier(Modifier::BOLD)),
-                    Span::styled(if self.create { String::new() } else { format!("{old} → ") }, dim()),
-                    Span::styled(new, Style::default().fg(if differs { Color::Yellow } else { Color::Reset })),
+                    Span::styled(
+                        format!("  {}: ", s.label()),
+                        Style::default().add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        if self.create {
+                            String::new()
+                        } else {
+                            format!("{old} → ")
+                        },
+                        dim(),
+                    ),
+                    Span::styled(
+                        new,
+                        Style::default().fg(if differs { Color::Yellow } else { Color::Reset }),
+                    ),
                 ]));
             } else {
-                lines.push(Line::from(vec![Span::styled(format!("  {}: ", s.label()), dim()), Span::styled(format!("{new} (unchanged)"), dim())]));
+                lines.push(Line::from(vec![
+                    Span::styled(format!("  {}: ", s.label()), dim()),
+                    Span::styled(format!("{new} (unchanged)"), dim()),
+                ]));
             }
         }
         lines.push(Line::raw(""));
@@ -1096,21 +1479,33 @@ impl ProfileEditor {
             lines.push(Line::styled("  No changes. Save rewrites the same routing (and reloads it if this profile is active).", dim()));
         }
         for e in self.errors() {
-            lines.push(Line::styled(format!("  ✗ {e} (Back → Orchestrator model)"), Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)));
+            lines.push(Line::styled(
+                format!("  ✗ {e} (Back → Orchestrator model)"),
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            ));
         }
         for w in self.warnings() {
-            lines.push(Line::styled(format!("  ⚠ {w}"), Style::default().fg(Color::Yellow)));
+            lines.push(Line::styled(
+                format!("  ⚠ {w}"),
+                Style::default().fg(Color::Yellow),
+            ));
         }
         lines.push(Line::styled(
             "  Save checks the orchestrator's account and key (no network probe), then writes the profile's routing keys.",
             dim(),
         ));
         if self.create {
-            lines.push(Line::styled("  The new profile is not activated; use /profile use afterwards.", dim()));
+            lines.push(Line::styled(
+                "  The new profile is not activated; use /profile use afterwards.",
+                dim(),
+            ));
         }
         if let Some(e) = &self.error {
             lines.push(Line::raw(""));
-            lines.push(Line::styled(format!("  ✗ Not saved: {e}"), Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)));
+            lines.push(Line::styled(
+                format!("  ✗ Not saved: {e}"),
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            ));
         }
         lines
     }
@@ -1123,14 +1518,31 @@ impl ProfileEditor {
             Span::raw("  "),
             button("Cancel", self.focus == ReviewButton::Cancel, Color::Cyan),
             Span::raw("  "),
-            button("Save", self.focus == ReviewButton::Save, if blocked { Color::DarkGray } else { Color::Green }),
+            button(
+                "Save",
+                self.focus == ReviewButton::Save,
+                if blocked {
+                    Color::DarkGray
+                } else {
+                    Color::Green
+                },
+            ),
         ])
     }
 
     fn discard_lines(&self) -> Vec<Line<'static>> {
-        let edited: Vec<&str> = SECTIONS.iter().filter(|s| self.changed(**s)).map(|s| s.label()).collect();
+        let edited: Vec<&str> = SECTIONS
+            .iter()
+            .filter(|s| self.changed(**s))
+            .map(|s| s.label())
+            .collect();
         vec![
-            Line::styled("  Discard unsaved changes?", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
+            Line::styled(
+                "  Discard unsaved changes?",
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ),
             Line::raw(format!("  Edited: {}", edited.join(", "))),
             Line::raw(""),
             Line::styled("  Nothing has been written to disk.", dim()),
@@ -1138,13 +1550,26 @@ impl ProfileEditor {
     }
 
     fn done_lines(&self) -> Vec<Line<'static>> {
-        let Some(s) = &self.saved else { return Vec::new() };
+        let Some(s) = &self.saved else {
+            return Vec::new();
+        };
         let mut lines = vec![
-            Line::styled(format!("  ✓ Profile `{}` saved", sanitize(&self.name)), Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)),
-            Line::styled(format!("  Path: {}", s.path.display()), Style::default().fg(Color::Cyan)),
+            Line::styled(
+                format!("  ✓ Profile `{}` saved", sanitize(&self.name)),
+                Style::default()
+                    .fg(Color::Green)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Line::styled(
+                format!("  Path: {}", s.path.display()),
+                Style::default().fg(Color::Cyan),
+            ),
         ];
         lines.push(Line::raw(match &s.checked {
-            Some(m) => format!("  Endpoint check: {} resolves to a configured account and key (no network probe).", sanitize(m)),
+            Some(m) => format!(
+                "  Endpoint check: {} resolves to a configured account and key (no network probe).",
+                sanitize(m)
+            ),
             None => "  Endpoint check: orchestrator unchanged; not rechecked.".into(),
         }));
         lines.push(Line::raw(if s.active {

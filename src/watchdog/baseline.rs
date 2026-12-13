@@ -35,7 +35,10 @@ impl RunKey {
         // A failed RNG only weakens fingerprints to "not comparable across
         // runs", which is already the guarantee; the key stays unused elsewhere.
         let _ = ring::rand::SecureRandom::fill(&rng, &mut bytes);
-        Self(std::sync::Arc::new(ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &bytes)))
+        Self(std::sync::Arc::new(ring::hmac::Key::new(
+            ring::hmac::HMAC_SHA256,
+            &bytes,
+        )))
     }
 
     /// `HMAC-SHA256(run_key, tool || 0x00 || canonical_json(args))` truncated
@@ -63,7 +66,13 @@ pub fn canonical_json(v: &Value) -> String {
             keys.sort();
             let body: Vec<String> = keys
                 .into_iter()
-                .map(|k| format!("{}:{}", serde_json::to_string(k).unwrap_or_default(), canonical_json(&map[k])))
+                .map(|k| {
+                    format!(
+                        "{}:{}",
+                        serde_json::to_string(k).unwrap_or_default(),
+                        canonical_json(&map[k])
+                    )
+                })
                 .collect();
             format!("{{{}}}", body.join(","))
         }
@@ -84,10 +93,12 @@ pub fn command_class(command: &str) -> String {
     // conservatively on `&&`, `;` and newlines (no quoting, no `||`/`|`),
     // skip leading setup segments and classify the first meaningful one.
     // A loop whose body does real work is `shell`.
-    let assignment = |word: &str| word.split_once('=').is_some_and(|(name, _)| {
-        name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-    });
+    let assignment = |word: &str| {
+        word.split_once('=').is_some_and(|(name, _)| {
+            name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        })
+    };
     let setup = |words: &[&str]| match words.first() {
         None => true,
         Some(&("cd" | "export" | "unset" | "set")) => true,
@@ -95,7 +106,10 @@ pub fn command_class(command: &str) -> String {
     };
     let mut in_loop = false;
     for segment in command.split("&&").flat_map(|s| s.split([';', '\n'])) {
-        let words: Vec<&str> = segment.split([' ', '\t']).filter(|w| !w.is_empty()).collect();
+        let words: Vec<&str> = segment
+            .split([' ', '\t'])
+            .filter(|w| !w.is_empty())
+            .collect();
         if in_loop {
             match words.first() {
                 Some(&"done") => in_loop = false,
@@ -122,14 +136,24 @@ fn segment_class(command: &str) -> &'static str {
     // Recognize only a literal prefix, optionally preceded by simple
     // VAR=value assignments. Do not try to interpret shell syntax.
     let simple_assignment = |word: &str| {
-        let Some((name, value)) = word.split_once('=') else { return false };
+        let Some((name, value)) = word.split_once('=') else {
+            return false;
+        };
         name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
             && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-            && value.bytes().all(|b| b.is_ascii_alphanumeric() || b"_./:-".contains(&b))
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_./:-".contains(&b))
     };
-    let mut words = command.split([' ', '\t']).filter(|w| !w.is_empty()).skip_while(|w| simple_assignment(w));
+    let mut words = command
+        .split([' ', '\t'])
+        .filter(|w| !w.is_empty())
+        .skip_while(|w| simple_assignment(w));
     let program = words.next().unwrap_or_default();
-    let program = program.strip_prefix("/usr/bin/").or_else(|| program.strip_prefix("/bin/")).unwrap_or(program);
+    let program = program
+        .strip_prefix("/usr/bin/")
+        .or_else(|| program.strip_prefix("/bin/"))
+        .unwrap_or(program);
     match (program, words.next()) {
         ("cargo", Some("build")) => "cargo build",
         ("cargo", Some("check")) => "cargo check",
@@ -169,12 +193,21 @@ pub fn repo_name(cwd: &std::path::Path) -> String {
         if git.is_file() {
             // A linked worktree: `gitdir: <main>/.git/worktrees/<name>`.
             let main = std::fs::read_to_string(&git).ok().and_then(|t| {
-                let gitdir = t.lines().find_map(|l| l.strip_prefix("gitdir:"))?.trim().to_string();
+                let gitdir = t
+                    .lines()
+                    .find_map(|l| l.strip_prefix("gitdir:"))?
+                    .trim()
+                    .to_string();
                 let path = dir.join(gitdir);
                 let worktrees = path.parent()?;
-                (worktrees.file_name()? == "worktrees").then(|| worktrees.parent()?.parent().map(|p| p.to_path_buf()))?
+                (worktrees.file_name()? == "worktrees")
+                    .then(|| worktrees.parent()?.parent().map(|p| p.to_path_buf()))?
             });
-            return main.as_deref().and_then(name).or_else(|| name(&dir)).unwrap_or_default();
+            return main
+                .as_deref()
+                .and_then(name)
+                .or_else(|| name(&dir))
+                .unwrap_or_default();
         }
         if !dir.pop() {
             break;
@@ -219,7 +252,10 @@ impl TranscriptDurations {
         }
         let mut spans = std::collections::HashMap::new();
         let mut last_ended = None;
-        for l in lines.iter().filter(|l| l.k == Kind::End && l.ph == Some(Phase::Tool)) {
+        for l in lines
+            .iter()
+            .filter(|l| l.k == Kind::End && l.ph == Some(Phase::Tool))
+        {
             let Some(call) = l.call else { continue };
             last_ended = last_ended.max(Some(call));
             if l.outcome == Some(Outcome::Ok) {
@@ -235,14 +271,25 @@ impl TranscriptDurations {
         let mut out = Vec::new();
         self.finished.retain(|&call, (id, tool, class, fallback)| {
             let ms = match spans.get(&call) {
-                Some((kind, ms)) if kind.is_none_or(|k| k == ToolKind::from_tool_name(tool)) => Some(*ms),
+                Some((kind, ms)) if kind.is_none_or(|k| k == ToolKind::from_tool_name(tool)) => {
+                    Some(*ms)
+                }
                 Some(_) => *fallback,
-                None if lines.is_empty() || last_ended.is_some_and(|last| last > call)
-                    || oldest.is_some_and(|o| call < o) => *fallback,
+                None if lines.is_empty()
+                    || last_ended.is_some_and(|last| last > call)
+                    || oldest.is_some_and(|o| call < o) =>
+                {
+                    *fallback
+                }
                 None => return true,
             };
             if let Some(ms) = ms {
-                let sample = crate::stats::tool_durations::ToolSample { repo: repo.into(), tool: tool.clone(), class: class.clone(), ms };
+                let sample = crate::stats::tool_durations::ToolSample {
+                    repo: repo.into(),
+                    tool: tool.clone(),
+                    class: class.clone(),
+                    ms,
+                };
                 out.push((sample, format!("call:{id}")));
             }
             false
@@ -252,22 +299,35 @@ impl TranscriptDurations {
 
     fn read_transcript(&mut self, transcript: &std::path::Path) {
         use std::io::{BufRead, BufReader, Seek, SeekFrom};
-        let Ok(file) = std::fs::File::open(transcript) else { return };
+        let Ok(file) = std::fs::File::open(transcript) else {
+            return;
+        };
         if file.metadata().is_ok_and(|m| m.len() < self.offset) {
             *self = Self::default();
         }
         let mut reader = BufReader::new(file);
-        if reader.seek(SeekFrom::Start(self.offset)).is_err() { return }
-        let stamp = |v: &Value| v["timestamp"].as_str()
-            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-            .map(|d| d.timestamp_millis());
+        if reader.seek(SeekFrom::Start(self.offset)).is_err() {
+            return;
+        }
+        let stamp = |v: &Value| {
+            v["timestamp"]
+                .as_str()
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .map(|d| d.timestamp_millis())
+        };
         let mut bytes = Vec::new();
         loop {
             bytes.clear();
-            let Ok(n) = reader.read_until(b'\n', &mut bytes) else { break };
-            if !bytes.ends_with(b"\n") { break }
+            let Ok(n) = reader.read_until(b'\n', &mut bytes) else {
+                break;
+            };
+            if !bytes.ends_with(b"\n") {
+                break;
+            }
             self.offset += n as u64;
-            let Ok(v) = serde_json::from_slice::<Value>(&bytes) else { continue };
+            let Ok(v) = serde_json::from_slice::<Value>(&bytes) else {
+                continue;
+            };
             match v["type"].as_str() {
                 Some("tool_call") => {
                     let tool = v["tool_name"].as_str().unwrap_or("tool");
@@ -279,22 +339,34 @@ impl TranscriptDurations {
                     self.calls.push((tool.into(), class.clone()));
                     let call = u32::try_from(self.calls.len()).unwrap_or(u32::MAX);
                     let Some(id) = v["id"].as_str() else { continue };
-                    self.started.insert(id.into(), (tool.into(), class, stamp(&v), call));
+                    self.started
+                        .insert(id.into(), (tool.into(), class, stamp(&v), call));
                 }
                 Some("tool_result") => {
-                    let Some(id) = v["tool_call_id"].as_str() else { continue };
-                    let Some((tool, class, start, call)) = self.started.remove(id) else { continue };
-                    if v["is_error"].as_bool() != Some(false) { continue }
+                    let Some(id) = v["tool_call_id"].as_str() else {
+                        continue;
+                    };
+                    let Some((tool, class, start, call)) = self.started.remove(id) else {
+                        continue;
+                    };
+                    if v["is_error"].as_bool() != Some(false) {
+                        continue;
+                    }
                     if tool == "job_start" {
                         // The start result gives the id of the background
                         // command. Its execution (not launch time) is counted.
-                        if let Some(job) = v["content"].as_str().and_then(|c| serde_json::from_str::<Value>(c).ok())
-                            .and_then(|c| c["job"].as_str().map(str::to_string)) {
+                        if let Some(job) = v["content"]
+                            .as_str()
+                            .and_then(|c| serde_json::from_str::<Value>(c).ok())
+                            .and_then(|c| c["job"].as_str().map(str::to_string))
+                        {
                             self.job_classes.insert(job, class);
                         }
                         continue;
                     }
-                    let ms = start.zip(stamp(&v)).and_then(|(t0, t1)| t1.checked_sub(t0))
+                    let ms = start
+                        .zip(stamp(&v))
+                        .and_then(|(t0, t1)| t1.checked_sub(t0))
                         .and_then(|ms| u64::try_from(ms).ok());
                     self.finished.insert(call, (id.into(), tool, class, ms));
                 }
@@ -304,15 +376,30 @@ impl TranscriptDurations {
     }
 
     /// Successful job lanes, joined to the command class of their launch.
-    pub(super) fn completed_jobs(&self, lines: &[crate::agent::worker_timeline::TimelineLine], repo: &str) -> Vec<Sample> {
+    pub(super) fn completed_jobs(
+        &self,
+        lines: &[crate::agent::worker_timeline::TimelineLine],
+        repo: &str,
+    ) -> Vec<Sample> {
         use crate::agent::worker_timeline::{Kind, Outcome, Phase};
-        lines.iter()
-            .filter(|l| l.k == Kind::End && l.ph == Some(Phase::Job) && l.outcome == Some(Outcome::Ok))
+        lines
+            .iter()
+            .filter(|l| {
+                l.k == Kind::End && l.ph == Some(Phase::Job) && l.outcome == Some(Outcome::Ok)
+            })
             .filter_map(|l| {
                 let hex = l.job?.to_hex();
                 let ms = l.mono.checked_sub(l.from_mono?)?;
                 let class = self.job_classes.get(&hex)?.clone();
-                Some((crate::stats::tool_durations::ToolSample { repo: repo.into(), tool: "bash".into(), class, ms }, format!("job:{hex}")))
+                Some((
+                    crate::stats::tool_durations::ToolSample {
+                        repo: repo.into(),
+                        tool: "bash".into(),
+                        class,
+                        ms,
+                    },
+                    format!("job:{hex}"),
+                ))
             })
             .collect()
     }
@@ -327,7 +414,11 @@ pub struct RecordedCalls(std::collections::HashSet<String>);
 impl RecordedCalls {
     /// The samples not seen before, marking them seen.
     pub fn fresh(&mut self, samples: Vec<Sample>) -> Vec<crate::stats::tool_durations::ToolSample> {
-        samples.into_iter().filter(|(_, key)| self.0.insert(key.clone())).map(|(s, _)| s).collect()
+        samples
+            .into_iter()
+            .filter(|(_, key)| self.0.insert(key.clone()))
+            .map(|(s, _)| s)
+            .collect()
     }
 }
 
@@ -380,13 +471,24 @@ pub fn submit_samples(samples: Vec<crate::stats::tool_durations::ToolSample>) {
 }
 
 /// One batched write, reusing `conn` when it is for the current store path.
-fn write_batch(conn: &mut Option<(std::path::PathBuf, crate::stats::tool_durations::Store)>, samples: Vec<crate::stats::tool_durations::ToolSample>) {
-    let Some(path) = crate::stats::db_path() else { return };
+fn write_batch(
+    conn: &mut Option<(std::path::PathBuf, crate::stats::tool_durations::Store)>,
+    samples: Vec<crate::stats::tool_durations::ToolSample>,
+) {
+    let Some(path) = crate::stats::db_path() else {
+        return;
+    };
     if conn.as_ref().is_none_or(|(p, _)| *p != path) {
-        *conn =
-            crate::stats::tool_durations::Store::open_with_timeout(&path, std::time::Duration::from_secs(2)).ok().map(|s| (path, s));
+        *conn = crate::stats::tool_durations::Store::open_with_timeout(
+            &path,
+            std::time::Duration::from_secs(2),
+        )
+        .ok()
+        .map(|s| (path, s));
     }
-    let Some((_, store)) = conn.as_mut() else { return };
+    let Some((_, store)) = conn.as_mut() else {
+        return;
+    };
     let now = crate::provider::health::now().min(i64::MAX as u64) as i64;
     if let Err(e) = store.record_tool_durations(&samples, now) {
         *conn = None;
@@ -415,9 +517,13 @@ impl ToolExpect {
 }
 
 /// The span `tool_overrun` judges: the longest-running open tool or job.
-pub(super) fn active_tool(view: &crate::agent::worker_timeline::LiveView) -> Option<&crate::agent::worker_timeline::LiveSpan> {
+pub(super) fn active_tool(
+    view: &crate::agent::worker_timeline::LiveView,
+) -> Option<&crate::agent::worker_timeline::LiveSpan> {
     use crate::agent::worker_timeline::Phase;
-    view.active.iter().filter(|s| matches!(s.ph, Phase::Tool | Phase::Job))
+    view.active
+        .iter()
+        .filter(|s| matches!(s.ph, Phase::Tool | Phase::Job))
         .max_by_key(|s| s.ms)
 }
 
@@ -433,10 +539,14 @@ pub(super) fn active_baseline_key(
 ) -> Option<(String, String)> {
     use crate::agent::worker_timeline::{Kind, Phase, ToolKind};
     let span = active_tool(view)?;
-    let begin = || lines.iter().rev().find(|l| {
-        l.k == Kind::Begin && l.ph == Some(span.ph) && l.id == Some(span.id)
-            && view.proc.is_none_or(|p| l.proc == p)
-    });
+    let begin = || {
+        lines.iter().rev().find(|l| {
+            l.k == Kind::Begin
+                && l.ph == Some(span.ph)
+                && l.id == Some(span.id)
+                && view.proc.is_none_or(|p| l.proc == p)
+        })
+    };
     if span.ph == Phase::Job {
         let class = transcript.job_classes.get(&begin()?.job?.to_hex())?.clone();
         return Some(("bash".into(), class));
@@ -458,9 +568,17 @@ pub fn lookup_expect(repo: &str, tool: &str, class: &str) -> Option<ToolExpect> 
     }
     let path = crate::stats::db_path()?;
     if !path.exists() {
-        return Some(ToolExpect { class: class.into(), calls: 0, avg_ms: 0 });
+        return Some(ToolExpect {
+            class: class.into(),
+            calls: 0,
+            avg_ms: 0,
+        });
     }
-    let store = crate::stats::tool_durations::Store::open_with_timeout(&path, std::time::Duration::from_millis(250)).ok()?;
+    let store = crate::stats::tool_durations::Store::open_with_timeout(
+        &path,
+        std::time::Duration::from_millis(250),
+    )
+    .ok()?;
     let row = store.tool_duration(repo, tool, class).ok()?;
     Some(ToolExpect {
         class: class.into(),

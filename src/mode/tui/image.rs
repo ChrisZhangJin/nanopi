@@ -1,14 +1,22 @@
 use super::*;
 
 pub(super) fn image_note(term: &mut Term, message: String) -> Result<()> {
-    insert_line(term, Line::from(Span::styled(message, Style::default().add_modifier(Modifier::DIM))))
+    insert_line(
+        term,
+        Line::from(Span::styled(
+            message,
+            Style::default().add_modifier(Modifier::DIM),
+        )),
+    )
 }
 
 /// Why an image cannot be drawn here, if it cannot (panel open, or the
 /// terminal does not do inline images). `label` names it in the note.
 pub(super) fn inline_image_blocked(app: &App, label: &str) -> Option<String> {
     if app.agent_panel.is_some() {
-        return Some(format!("[image: {label} — not shown while the agent panel is open]"));
+        return Some(format!(
+            "[image: {label} — not shown while the agent panel is open]"
+        ));
     }
     match inline_image::support() {
         Support::Off(reason) => Some(format!(
@@ -20,7 +28,13 @@ pub(super) fn inline_image_blocked(app: &App, label: &str) -> Option<String> {
 
 /// Draw `data` in a `width` x `rows` box just above the dock. The box is
 /// reserved first, so the image can never push the dock or tear it.
-pub(super) fn draw_inline_image(term: &mut Term, app: &mut App, data: &[u8], width: u16, rows: u16) -> Result<()> {
+pub(super) fn draw_inline_image(
+    term: &mut Term,
+    app: &mut App,
+    data: &[u8],
+    width: u16,
+    rows: u16,
+) -> Result<()> {
     let sequence = inline_image::encode(data, width, rows)?;
     term.insert_before(rows, |_| {})?;
     // insert_before can scroll and can move the dock. The reserved rows
@@ -44,13 +58,16 @@ pub(super) fn show_test_image(term: &mut Term, app: &mut App) -> Result<()> {
     let screen = sync_inline_size(term)?;
     let dock = term.get_frame().area();
     let pixels = inline_image::dimensions(inline_image::LOGO_PNG);
-    let Some((width, rows)) = inline_image::image_box(screen.width.min(44), screen.height, dock.height, pixels) else {
+    let Some((width, rows)) =
+        inline_image::image_box(screen.width.min(44), screen.height, dock.height, pixels)
+    else {
         return image_note(term, "[image: nanopi-logo.png — terminal too small]".into());
     };
     draw_inline_image(term, app, inline_image::LOGO_PNG, width, rows)
 }
 
-pub(super) const IMAGE_USAGE: &str = "usage: /image <path>   (PNG, JPEG or GIF; shown here only, not sent to the model)";
+pub(super) const IMAGE_USAGE: &str =
+    "usage: /image <path>   (PNG, JPEG or GIF; shown here only, not sent to the model)";
 
 /// Resolve `/image`'s argument: surrounding quotes dropped, `~` expanded,
 /// relative paths taken from the session's working directory.
@@ -76,7 +93,9 @@ pub(super) fn pasted_image_path(text: &str, cwd: &std::path::Path) -> bool {
     if t.is_empty() || t.contains(['\n', '\r']) || t.len() > 4096 {
         return false;
     }
-    let Some(path) = image_path(t, cwd) else { return false };
+    let Some(path) = image_path(t, cwd) else {
+        return false;
+    };
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
@@ -84,7 +103,9 @@ pub(super) fn pasted_image_path(text: &str, cwd: &std::path::Path) -> bool {
         use std::os::unix::fs::OpenOptionsExt as _;
         opts.custom_flags(libc::O_NONBLOCK);
     }
-    let Ok(file) = opts.open(&path) else { return false };
+    let Ok(file) = opts.open(&path) else {
+        return false;
+    };
     if !file.metadata().is_ok_and(|m| m.is_file()) {
         return false;
     }
@@ -108,7 +129,9 @@ pub(super) fn paste_into_input(app: &mut App, s: &str) {
 }
 
 /// Read an image file for display, or say in one line why not.
-pub(super) fn load_display_image(path: &std::path::Path) -> std::result::Result<(Vec<u8>, &'static str), String> {
+pub(super) fn load_display_image(
+    path: &std::path::Path,
+) -> std::result::Result<(Vec<u8>, &'static str), String> {
     let shown = path.display();
     let meta = std::fs::metadata(path).map_err(|e| format!("cannot open {shown}: {e}"))?;
     if !meta.is_file() {
@@ -131,8 +154,14 @@ pub(super) fn load_display_image(path: &std::path::Path) -> std::result::Result<
         use std::os::unix::fs::OpenOptionsExt as _;
         options.custom_flags(libc::O_NONBLOCK);
     }
-    let file = options.open(path).map_err(|e| format!("cannot open {shown}: {e}"))?;
-    if !file.metadata().map_err(|e| format!("cannot inspect {shown}: {e}"))?.is_file() {
+    let file = options
+        .open(path)
+        .map_err(|e| format!("cannot open {shown}: {e}"))?;
+    if !file
+        .metadata()
+        .map_err(|e| format!("cannot inspect {shown}: {e}"))?
+        .is_file()
+    {
         return Err(format!("{shown} is not a file"));
     }
     let mut data = Vec::new();
@@ -140,11 +169,16 @@ pub(super) fn load_display_image(path: &std::path::Path) -> std::result::Result<
         .read_to_end(&mut data)
         .map_err(|e| format!("cannot read {shown}: {e}"))?;
     if data.len() as u64 > inline_image::MAX_FILE_BYTES {
-        return Err(format!("{shown}: images up to {} bytes can be shown", inline_image::MAX_FILE_BYTES));
+        return Err(format!(
+            "{shown}: images up to {} bytes can be shown",
+            inline_image::MAX_FILE_BYTES
+        ));
     }
     match crate::util::image_detect::detect_media_type(&data) {
         Some(t) if inline_image::displayable(t) => Ok((data, t)),
-        Some(t) => Err(format!("{shown} is {t}; only PNG, JPEG and GIF can be shown inline")),
+        Some(t) => Err(format!(
+            "{shown} is {t}; only PNG, JPEG and GIF can be shown inline"
+        )),
         None => Err(format!("{shown} is not a PNG, JPEG or GIF image")),
     }
 }
@@ -155,7 +189,10 @@ pub(super) fn show_image_file(term: &mut Term, app: &mut App, arg: &str) -> Resu
     let Some(path) = image_path(arg, &app.cwd) else {
         return image_note(term, IMAGE_USAGE.into());
     };
-    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
     let name = agents_strip::sanitize(&name);
     if let Some(why) = inline_image_blocked(app, &name) {
         return image_note(term, why);
@@ -167,7 +204,9 @@ pub(super) fn show_image_file(term: &mut Term, app: &mut App, arg: &str) -> Resu
     let pixels = inline_image::dimensions(&data);
     let screen = sync_inline_size(term)?;
     let dock = term.get_frame().area();
-    let Some((width, rows)) = inline_image::image_box(screen.width, screen.height, dock.height, pixels) else {
+    let Some((width, rows)) =
+        inline_image::image_box(screen.width, screen.height, dock.height, pixels)
+    else {
         return image_note(term, format!("[image: {name} — terminal too small]"));
     };
     let size = pixels.map(|(w, h)| format!(" {w}x{h}")).unwrap_or_default();
@@ -175,7 +214,11 @@ pub(super) fn show_image_file(term: &mut Term, app: &mut App, arg: &str) -> Resu
     draw_inline_image(term, app, &data, width, rows)
 }
 
-pub(super) fn insert_line_bg_raw(term: &mut Term, line: Line<'_>, bg_style: Option<Style>) -> Result<()> {
+pub(super) fn insert_line_bg_raw(
+    term: &mut Term,
+    line: Line<'_>,
+    bg_style: Option<Style>,
+) -> Result<()> {
     sync_inline_size(term)?;
     let width = term.size()?.width.max(1);
     let rows = wrap_scrollback(&line, usize::from(width), bg_style.unwrap_or_default());
@@ -192,12 +235,16 @@ pub(super) fn insert_line_bg_raw(term: &mut Term, line: Line<'_>, bg_style: Opti
                         // become escapes); stay safe if the width raced.
                         break;
                     }
-                    buf[(x as u16, y)].set_symbol(&glyph.content).set_style(glyph.style);
+                    buf[(x as u16, y)]
+                        .set_symbol(&glyph.content)
+                        .set_style(glyph.style);
                     // Inline insert_before draws every cell (not a buffer diff).
                     // Printing a space here would overwrite the wide glyph's
                     // second column. The glyph has already advanced the cursor.
                     for continuation in x + 1..end {
-                        buf[(continuation as u16, y)].set_symbol("").set_style(glyph.style);
+                        buf[(continuation as u16, y)]
+                            .set_symbol("")
+                            .set_style(glyph.style);
                     }
                     x = end;
                 }

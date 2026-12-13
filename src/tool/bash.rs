@@ -475,10 +475,7 @@ impl OutputSpill {
 
     /// Same, with an explicit cap (tests, and the job manager passing
     /// its own budget through).
-    pub(crate) fn create_with_cap(
-        path: std::path::PathBuf,
-        cap: usize,
-    ) -> std::io::Result<Self> {
+    pub(crate) fn create_with_cap(path: std::path::PathBuf, cap: usize) -> std::io::Result<Self> {
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -510,8 +507,7 @@ impl OutputSpill {
         let Some(file) = self.file.as_mut() else {
             return Ok(());
         };
-        file.write_all(&bytes[..keep])
-            .map_err(|e| e.to_string())?;
+        file.write_all(&bytes[..keep]).map_err(|e| e.to_string())?;
         self.written += keep;
         Ok(())
     }
@@ -668,9 +664,11 @@ impl CapturedOutput {
         };
         stream.total = stream.total.saturating_add(bytes.len() as u64);
         stream.newlines += chunk_newlines;
-        let keep = bytes
-            .len()
-            .min(max_bytes.saturating_add(1).saturating_sub(stream.head.len()));
+        let keep = bytes.len().min(
+            max_bytes
+                .saturating_add(1)
+                .saturating_sub(stream.head.len()),
+        );
         stream.head.extend_from_slice(&bytes[..keep]);
     }
 

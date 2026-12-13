@@ -129,11 +129,18 @@ pub struct Row {
 impl Store {
     /// Store samples, then drop what is past retention or over the row cap,
     /// all in one transaction.
-    pub fn record_model_responses(&mut self, samples: &[Sample], now_ms: i64) -> Result<usize, String> {
+    pub fn record_model_responses(
+        &mut self,
+        samples: &[Sample],
+        now_ms: i64,
+    ) -> Result<usize, String> {
         if samples.is_empty() {
             return Ok(0);
         }
-        let tx = self.conn.transaction().map_err(|e| format!("stats store: {e}"))?;
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|e| format!("stats store: {e}"))?;
         let err = |e: rusqlite::Error| format!("stats store: {e}");
         {
             let mut stmt = tx
@@ -157,7 +164,8 @@ impl Store {
             }
         }
         let cutoff = now_ms.saturating_sub(RETENTION_DAYS * 86_400_000);
-        tx.execute("DELETE FROM model_responses WHERE at < ?1", params![cutoff]).map_err(err)?;
+        tx.execute("DELETE FROM model_responses WHERE at < ?1", params![cutoff])
+            .map_err(err)?;
         tx.execute(
             "DELETE FROM model_responses WHERE id <= COALESCE(
                 (SELECT id FROM model_responses ORDER BY id DESC LIMIT 1 OFFSET ?1), 0)",
@@ -203,8 +211,11 @@ impl Store {
 /// Record one finished request in the store under `home`. Best effort for
 /// the caller: errors are returned, never raised.
 pub fn record(home: &std::path::Path, sample: Sample) -> Result<(), String> {
-    let mut store = Store::open_with_timeout(&super::db_path_in(home), std::time::Duration::from_secs(1))?;
-    store.record_model_responses(&[sample], chrono::Utc::now().timestamp_millis()).map(|_| ())
+    let mut store =
+        Store::open_with_timeout(&super::db_path_in(home), std::time::Duration::from_secs(1))?;
+    store
+        .record_model_responses(&[sample], chrono::Utc::now().timestamp_millis())
+        .map(|_| ())
 }
 
 /// Aggregated statistics of one model. Time figures cover successful
@@ -258,7 +269,11 @@ pub fn summarize(rows: &[Row]) -> Vec<ModelSummary> {
             let oks: Vec<&Row> = rs.iter().copied().filter(|r| r.ok).collect();
             let mut totals: Vec<u64> = oks.iter().map(|r| r.total_ms).collect();
             totals.sort_unstable();
-            let retried: Vec<u64> = oks.iter().filter(|r| r.retries > 0).map(|r| r.retry_wait_ms).collect();
+            let retried: Vec<u64> = oks
+                .iter()
+                .filter(|r| r.retries > 0)
+                .map(|r| r.retry_wait_ms)
+                .collect();
             ModelSummary {
                 model: rs[0].model.clone(),
                 ok: oks.len() as u64,
@@ -273,7 +288,11 @@ pub fn summarize(rows: &[Row]) -> Vec<ModelSummary> {
             }
         })
         .collect();
-    out.sort_by(|a, b| (b.ok + b.failed).cmp(&(a.ok + a.failed)).then_with(|| a.model.cmp(&b.model)));
+    out.sort_by(|a, b| {
+        (b.ok + b.failed)
+            .cmp(&(a.ok + a.failed))
+            .then_with(|| a.model.cmp(&b.model))
+    });
     out
 }
 
@@ -292,7 +311,10 @@ pub fn format_model_stats(rows: &[Row], filter: Option<&str>) -> Vec<String> {
     let all = summarize(rows);
     if all.is_empty() {
         let what = match filter {
-            Some(f) => format!("no model responses matching `{}` recorded yet", display_safe(f)),
+            Some(f) => format!(
+                "no model responses matching `{}` recorded yet",
+                display_safe(f)
+            ),
             None => "no model responses recorded yet".into(),
         };
         return vec![format!(
@@ -300,7 +322,12 @@ pub fn format_model_stats(rows: &[Row], filter: Option<&str>) -> Vec<String> {
         )];
     }
     let shown = &all[..all.len().min(MODEL_STATS_LIMIT)];
-    let name_w = shown.iter().map(|s| display_safe(&s.model).chars().count()).max().unwrap_or(5).clamp(5, 40);
+    let name_w = shown
+        .iter()
+        .map(|s| display_safe(&s.model).chars().count())
+        .max()
+        .unwrap_or(5)
+        .clamp(5, 40);
     let line = |name: String, c: [String; 9]| {
         format!(
             "{name:<name_w$}  {:>5}  {:>6}  {:>7}  {:>7}  {:>7}  {:>7}  {:>7}  {:>7}  {:>10}",
@@ -309,12 +336,26 @@ pub fn format_model_stats(rows: &[Row], filter: Option<&str>) -> Vec<String> {
     };
     let mut out = vec![line(
         "model".into(),
-        ["ok", "failed", "avg", "p50", "p95", "headers", "body", "retries", "retry wait"].map(String::from),
+        [
+            "ok",
+            "failed",
+            "avg",
+            "p50",
+            "p95",
+            "headers",
+            "body",
+            "retries",
+            "retry wait",
+        ]
+        .map(String::from),
     )];
     for s in shown {
         let n = display_safe(&s.model);
-        let name: String =
-            if n.chars().count() > 40 { n.chars().take(39).chain(std::iter::once('…')).collect() } else { n };
+        let name: String = if n.chars().count() > 40 {
+            n.chars().take(39).chain(std::iter::once('…')).collect()
+        } else {
+            n
+        };
         out.push(line(
             name,
             [

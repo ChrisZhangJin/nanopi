@@ -48,8 +48,7 @@ impl Tool for WriteTool {
         // `create_dir_all` below — a rejected path must not leave
         // directories behind outside the tree on its way to being
         // refused.
-        let abs = crate::tool::resolve_in_cwd(&ctx.cwd, path_str)
-            .map_err(ToolError::Execution)?;
+        let abs = crate::tool::resolve_in_cwd(&ctx.cwd, path_str).map_err(ToolError::Execution)?;
 
         // Stale-write guard (ISO-03): refuse if another process changed
         // the file since this process read it.

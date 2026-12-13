@@ -8,9 +8,7 @@ impl Agent {
     /// on prior history. Used by `--continue` and the v0.6 multi-turn
     /// TUI.
     pub fn load_session(session_path: &Path, cwd: &Path) -> Result<Self, AgentError> {
-        use crate::agent::context::{
-            AssistantBlock, ContentBlock, ContextMessage, ToolCallBlock,
-        };
+        use crate::agent::context::{AssistantBlock, ContentBlock, ContextMessage, ToolCallBlock};
         let (header, entries) = crate::session::read_session(session_path)?;
         // Timeline: a child resuming an existing transcript continues the
         // `call` ordinal above the `tool_call` entries already in it, so a
@@ -80,12 +78,7 @@ impl Agent {
                     ..
                 } => {
                     flush(&mut pending, &mut context);
-                    context.push_tool_result_with_images(
-                        tool_call_id,
-                        content,
-                        is_error,
-                        images,
-                    );
+                    context.push_tool_result_with_images(tool_call_id, content, is_error, images);
                 }
                 SessionEntry::Compaction {
                     summary,
@@ -198,7 +191,8 @@ impl Agent {
         .await;
         let session_id = self.session_id.to_string();
         let cwd = self.cwd.clone();
-        self.event_subscribers.deliver_with(HookEvent::SessionStart, || {
+        self.event_subscribers
+            .deliver_with(HookEvent::SessionStart, || {
                 event_payload_json(
                     HookEvent::SessionStart,
                     None,
@@ -236,7 +230,8 @@ impl Agent {
         .await;
         let session_id = self.session_id.to_string();
         let cwd = self.cwd.clone();
-        self.event_subscribers.deliver_with(HookEvent::SessionShutdown, || {
+        self.event_subscribers
+            .deliver_with(HookEvent::SessionShutdown, || {
                 event_payload_json(
                     HookEvent::SessionShutdown,
                     None,

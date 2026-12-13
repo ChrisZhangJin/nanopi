@@ -93,14 +93,22 @@ impl GoalSnap {
             paused: g.paused.clone(),
             no_progress: g.no_progress,
             retries: g.retries,
-            retry_in_secs: g.retry_at.map(|t| t.saturating_duration_since(now).as_secs()),
+            retry_in_secs: g
+                .retry_at
+                .map(|t| t.saturating_duration_since(now).as_secs()),
             agreement: g.agreement.clone(),
         }
     }
 
     /// Back to a live goal. `since_write` is how long ago the snapshot
     /// was written: the goal kept running (or waiting) meanwhile.
-    pub fn to_goal(&self, now: Instant, since_write: Duration, tokens_now: u64, generation: u64) -> Goal {
+    pub fn to_goal(
+        &self,
+        now: Instant,
+        since_write: Duration,
+        tokens_now: u64,
+        generation: u64,
+    ) -> Goal {
         let elapsed = Duration::from_secs(self.elapsed_secs) + since_write;
         let mut g = Goal::new(self.condition.clone(), tokens_now, generation);
         g.started = now.checked_sub(elapsed).unwrap_or(now);
@@ -174,7 +182,9 @@ impl LoopSnap {
                 Pace::SelfPaced => None,
             },
             age_secs: now.duration_since(l.created).as_secs(),
-            next_in_secs: l.next_fire.map(|t| t.saturating_duration_since(now).as_secs()),
+            next_in_secs: l
+                .next_fire
+                .map(|t| t.saturating_duration_since(now).as_secs()),
             iterations: l.iterations,
             on_fallback: l.on_fallback,
             last_reason: l.last_reason.clone(),
@@ -250,7 +260,10 @@ impl BgState {
 }
 
 pub fn unix_now() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 pub fn dir_in(home: &Path) -> PathBuf {
@@ -294,7 +307,9 @@ pub fn remove_in(home: &Path, session_id: &str) {
 
 /// Every state file, newest first. Unreadable ones are skipped.
 pub fn list_in(home: &Path) -> Vec<BgState> {
-    let Ok(rd) = std::fs::read_dir(dir_in(home)) else { return Vec::new() };
+    let Ok(rd) = std::fs::read_dir(dir_in(home)) else {
+        return Vec::new();
+    };
     let mut out: Vec<BgState> = rd
         .flatten()
         .filter_map(|e| {
@@ -325,7 +340,8 @@ pub fn pid_alive(pid: u32) -> bool {
 }
 
 pub fn is_running(st: &BgState) -> bool {
-    st.pid.is_some_and(pid_alive) && !matches!(st.status, Status::Done | Status::Paused | Status::Stopped)
+    st.pid.is_some_and(pid_alive)
+        && !matches!(st.status, Status::Done | Status::Paused | Status::Stopped)
 }
 
 /// Ask a worker to stop (first call: after the current turn; second:
@@ -350,11 +366,17 @@ pub fn pick(states: &[BgState], id: Option<&str>, cwd: &Path) -> Result<BgState,
         return Err("no background sessions".into());
     }
     if let Some(id) = id.filter(|s| !s.is_empty()) {
-        let hits: Vec<&BgState> = states.iter().filter(|s| s.session_id.starts_with(id)).collect();
+        let hits: Vec<&BgState> = states
+            .iter()
+            .filter(|s| s.session_id.starts_with(id))
+            .collect();
         return match hits.as_slice() {
             [one] => Ok((*one).clone()),
             [] => Err(format!("no background session matches `{id}`")),
-            _ => Err(format!("`{id}` matches {} background sessions; give more of the id", hits.len())),
+            _ => Err(format!(
+                "`{id}` matches {} background sessions; give more of the id",
+                hits.len()
+            )),
         };
     }
     if let Some(s) = states.iter().find(|s| s.cwd == cwd) {
@@ -363,19 +385,29 @@ pub fn pick(states: &[BgState], id: Option<&str>, cwd: &Path) -> Result<BgState,
     if states.len() == 1 {
         return Ok(states[0].clone());
     }
-    Err("several background sessions, none started in this directory; pick one with \
+    Err(
+        "several background sessions, none started in this directory; pick one with \
          `nanopi --foreground <id>` (list them with `nanopi --background`)"
-        .into())
+            .into(),
+    )
 }
 
 /// The listing for `nanopi --background` and `/background list`.
-pub fn list_lines(states: &[BgState], now_unix: u64, alive: impl Fn(&BgState) -> bool) -> Vec<String> {
+pub fn list_lines(
+    states: &[BgState],
+    now_unix: u64,
+    alive: impl Fn(&BgState) -> bool,
+) -> Vec<String> {
     if states.is_empty() {
         return vec!["no background sessions".into()];
     }
     let mut out = vec!["background sessions:".to_string()];
     for s in states {
-        let status = if matches!(s.status, Status::Starting | Status::Running | Status::Waiting) && !alive(s) {
+        let status = if matches!(
+            s.status,
+            Status::Starting | Status::Running | Status::Waiting
+        ) && !alive(s)
+        {
             "exited".to_string()
         } else {
             s.status.as_str().to_string()
@@ -401,7 +433,9 @@ pub fn list_lines(states: &[BgState], now_unix: u64, alive: impl Fn(&BgState) ->
             s.short_id(),
             status,
             clip(&what, 70),
-            crate::goal::format_duration(Duration::from_secs(now_unix.saturating_sub(s.started_unix))),
+            crate::goal::format_duration(Duration::from_secs(
+                now_unix.saturating_sub(s.started_unix)
+            )),
             s.worker_turns,
             s.cwd.display()
         ));
@@ -449,7 +483,9 @@ pub fn spawn_worker(st: &BgState) -> Result<u32, String> {
             });
         }
     }
-    let child = cmd.spawn().map_err(|e| format!("start the background worker: {e}"))?;
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("start the background worker: {e}"))?;
     Ok(child.id())
 }
 
@@ -486,7 +522,9 @@ impl StopSignal {
             let (stop, notify, cancel) = (s.stop.clone(), s.notify.clone(), s.cancel.clone());
             tokio::spawn(async move {
                 use tokio::signal::unix::{signal, SignalKind};
-                let Ok(mut term) = signal(SignalKind::terminate()) else { return };
+                let Ok(mut term) = signal(SignalKind::terminate()) else {
+                    return;
+                };
                 // Hang-ups are ignored: there is no terminal to lose.
                 let _hup = signal(SignalKind::hangup());
                 term.recv().await;
@@ -548,7 +586,10 @@ pub async fn run_worker(
     let sig = StopSignal::install();
     let now = Instant::now();
     let since = st.since_write();
-    let mut goal: Option<Goal> = st.goal.take().map(|g| g.to_goal(now, since, tokens(agent), 1));
+    let mut goal: Option<Goal> = st
+        .goal
+        .take()
+        .map(|g| g.to_goal(now, since, tokens(agent), 1));
     let mut lp: Option<LoopState> = st.loop_.take().map(|l| l.to_state(now, since));
     st.pid = Some(std::process::id());
 
@@ -578,7 +619,13 @@ pub async fn run_worker(
         if let Some(reason) = crate::loops::take_stop_request() {
             if let Some(l) = lp.take() {
                 let why = reason.map(|r| format!(" — {r}")).unwrap_or_default();
-                note(&mut st, format!("loop ended by the model after {} iteration(s){why}", l.iterations));
+                note(
+                    &mut st,
+                    format!(
+                        "loop ended by the model after {} iteration(s){why}",
+                        l.iterations
+                    ),
+                );
                 save(&mut st, &goal, &lp, agent);
                 continue;
             }
@@ -602,7 +649,10 @@ pub async fn run_worker(
                 goal.as_mut().expect("goal_live").retry_at = None;
             }
             let g = goal.as_mut().expect("goal_live");
-            let prompt = st.next_goal_prompt.take().unwrap_or_else(|| g.turn_prompt());
+            let prompt = st
+                .next_goal_prompt
+                .take()
+                .unwrap_or_else(|| g.turn_prompt());
             st.status = Status::Running;
             save(&mut st, &goal, &lp, agent);
             let out = run_one(agent, tx, &sig, &prompt).await;
@@ -628,7 +678,10 @@ pub async fn run_worker(
         if let Some(l) = lp.as_mut() {
             let now = Instant::now();
             if l.expired(now) {
-                note(&mut st, format!("loop expired after 7 days ({} iterations)", l.iterations));
+                note(
+                    &mut st,
+                    format!("loop expired after 7 days ({} iterations)", l.iterations),
+                );
                 lp = None;
                 save(&mut st, &goal, &lp, agent);
                 continue;
@@ -665,17 +718,39 @@ pub async fn run_worker(
             if self_paced {
                 let req = crate::loops::take_wakeup();
                 if l.after_self_paced_iteration(req, Instant::now()) {
-                    let left = l.next_fire.map(|t| t.saturating_duration_since(Instant::now())).unwrap_or_default();
+                    let left = l
+                        .next_fire
+                        .map(|t| t.saturating_duration_since(Instant::now()))
+                        .unwrap_or_default();
                     let why = l.last_reason.clone().unwrap_or_default();
-                    note(&mut st, format!("next iteration in {} — {why}", crate::loops::human(Duration::from_secs(left.as_secs()))));
+                    note(
+                        &mut st,
+                        format!(
+                            "next iteration in {} — {why}",
+                            crate::loops::human(Duration::from_secs(left.as_secs()))
+                        ),
+                    );
                 } else {
-                    let why = l.last_reason.clone().map(|r| format!(" — {r}")).unwrap_or_default();
-                    note(&mut st, format!("loop ended after {} iteration(s){why}", l.iterations));
+                    let why = l
+                        .last_reason
+                        .clone()
+                        .map(|r| format!(" — {r}"))
+                        .unwrap_or_default();
+                    note(
+                        &mut st,
+                        format!("loop ended after {} iteration(s){why}", l.iterations),
+                    );
                     lp = None;
                 }
             } else if let Some(t) = l.next_fire {
                 let left = t.saturating_duration_since(Instant::now());
-                note(&mut st, format!("loop iteration {n} done; next in {}", crate::goal::format_duration(left)));
+                note(
+                    &mut st,
+                    format!(
+                        "loop iteration {n} done; next in {}",
+                        crate::goal::format_duration(left)
+                    ),
+                );
             }
             save(&mut st, &goal, &lp, agent);
             continue;
@@ -683,12 +758,19 @@ pub async fn run_worker(
         break;
     }
     if st.status != Status::Stopped {
-        st.status = if goal.as_ref().is_some_and(|g| g.paused.is_some()) { Status::Paused } else { Status::Done };
+        st.status = if goal.as_ref().is_some_and(|g| g.paused.is_some()) {
+            Status::Paused
+        } else {
+            Status::Done
+        };
         let msg = match (&goal, &st.goal_done) {
             (Some(g), _) => format!("goal paused: {}", g.paused.clone().unwrap_or_default()),
             (None, Some(d)) if d.achieved => format!("goal achieved: {}", d.reason),
             (None, Some(d)) => format!("goal failed: {}", d.reason),
-            _ => st.note.clone().unwrap_or_else(|| "nothing left to run".into()),
+            _ => st
+                .note
+                .clone()
+                .unwrap_or_else(|| "nothing left to run".into()),
         };
         note(&mut st, msg);
     } else {
@@ -700,9 +782,16 @@ pub async fn run_worker(
 
 /// One turn, plus one more for background-agent reports that arrive
 /// before the next step (as print mode does).
-async fn run_one(agent: &mut Agent, tx: &mpsc::Sender<AgentEvent>, sig: &StopSignal, prompt: &str) -> TurnOutcome {
+async fn run_one(
+    agent: &mut Agent,
+    tx: &mpsc::Sender<AgentEvent>,
+    sig: &StopSignal,
+    prompt: &str,
+) -> TurnOutcome {
     let start = agent.context.messages.len();
-    let r = agent.run_turn(prompt, tx, Some(sig.cancel.child_token()), None).await;
+    let r = agent
+        .run_turn(prompt, tx, Some(sig.cancel.child_token()), None)
+        .await;
     let mut error = r.err().map(|e| e.to_string());
     if !sig.cancel.is_cancelled() && error.is_none() {
         if let Some(reg) = crate::agent_registry::global() {
@@ -712,14 +801,21 @@ async fn run_one(agent: &mut Agent, tx: &mpsc::Sender<AgentEvent>, sig: &StopSig
                     _ = sig.notify.notified() => {}
                 }
                 if let Some(text) = reg.take_reports() {
-                    if let Err(e) = agent.run_turn(&text, tx, Some(sig.cancel.child_token()), None).await {
+                    if let Err(e) = agent
+                        .run_turn(&text, tx, Some(sig.cancel.child_token()), None)
+                        .await
+                    {
                         error = Some(e.to_string());
                     }
                 }
             }
         }
     }
-    let from = if start <= agent.context.messages.len() { start } else { 0 };
+    let from = if start <= agent.context.messages.len() {
+        start
+    } else {
+        0
+    };
     TurnOutcome {
         error,
         cancelled: sig.cancel.is_cancelled(),
@@ -732,7 +828,10 @@ fn goal_turn_failed(st: &mut BgState, goal: &mut Option<Goal>, e: &str) {
     let Some(g) = goal.as_mut() else { return };
     match classify_error(e) {
         ErrorKind::Fatal => {
-            note(st, format!("goal cleared after an unrecoverable error: {e}"));
+            note(
+                st,
+                format!("goal cleared after an unrecoverable error: {e}"),
+            );
             *goal = None;
         }
         ErrorKind::Pause => {
@@ -747,18 +846,32 @@ fn goal_turn_failed(st: &mut BgState, goal: &mut Option<Goal>, e: &str) {
                 g.retry_at = Some(Instant::now() + d);
                 g.last_reason = Some(format!("the last turn failed: {e}"));
                 st.next_goal_prompt = Some(crate::goal::retry_prompt(&g.condition, e));
-                note(st, format!("turn failed, retrying in {} ({}/{MAX_RETRIES}): {e}", crate::goal::format_duration(d), g.retries));
+                note(
+                    st,
+                    format!(
+                        "turn failed, retrying in {} ({}/{MAX_RETRIES}): {e}",
+                        crate::goal::format_duration(d),
+                        g.retries
+                    ),
+                );
             }
         }
     }
 }
 
-async fn judge_goal(agent: &mut Agent, evaluator: &dyn Provider, st: &mut BgState, goal: &mut Option<Goal>) {
+async fn judge_goal(
+    agent: &mut Agent,
+    evaluator: &dyn Provider,
+    st: &mut BgState,
+    goal: &mut Option<Goal>,
+) {
     use crate::goal::NO_PROGRESS_LIMIT;
     let Some(g) = goal.as_mut() else { return };
     let start = crate::goal::kickoff_index(&agent.context, &g.condition);
     let transcript = crate::goal::transcript(&agent.context, start);
-    match crate::goal::evaluate_with(evaluator, &g.condition, g.agreement.as_ref(), &transcript).await {
+    match crate::goal::evaluate_with(evaluator, &g.condition, g.agreement.as_ref(), &transcript)
+        .await
+    {
         Err(e) => {
             g.paused = Some(e.clone());
             note(st, format!("goal paused — {e}"));
@@ -766,7 +879,11 @@ async fn judge_goal(agent: &mut Agent, evaluator: &dyn Provider, st: &mut BgStat
         Ok((eval, usage)) => {
             g.eval_tokens += u64::from(usage.input_tokens) + u64::from(usage.output_tokens);
             g.turns_evaluated += 1;
-            let reason = if eval.reason.is_empty() { "(no reason given)".to_string() } else { eval.reason };
+            let reason = if eval.reason.is_empty() {
+                "(no reason given)".to_string()
+            } else {
+                eval.reason
+            };
             g.last_reason = Some(reason.clone());
             match eval.verdict {
                 Verdict::Met | Verdict::Impossible => {
@@ -779,14 +896,30 @@ async fn judge_goal(agent: &mut Agent, evaluator: &dyn Provider, st: &mut BgStat
                         turns: g.turns_evaluated,
                         tokens: g.spent(tokens(agent)),
                     };
-                    note(st, format!("goal {}: {reason}", if achieved { "achieved" } else { "judged impossible" }));
+                    note(
+                        st,
+                        format!(
+                            "goal {}: {reason}",
+                            if achieved {
+                                "achieved"
+                            } else {
+                                "judged impossible"
+                            }
+                        ),
+                    );
                     st.goal_done = Some(FinishedSnap::of(&done));
                     *goal = None;
                 }
                 Verdict::NotMet => {
-                    g.no_progress = if st.last_tool_calls == 0 { g.no_progress + 1 } else { 0 };
+                    g.no_progress = if st.last_tool_calls == 0 {
+                        g.no_progress + 1
+                    } else {
+                        0
+                    };
                     if g.no_progress >= NO_PROGRESS_LIMIT {
-                        g.paused = Some(format!("{NO_PROGRESS_LIMIT} turns in a row without tool use"));
+                        g.paused = Some(format!(
+                            "{NO_PROGRESS_LIMIT} turns in a row without tool use"
+                        ));
                         note(st, format!("goal paused: no progress for {NO_PROGRESS_LIMIT} turns. Last check: {reason}"));
                     } else {
                         note(st, format!("not yet: {reason}"));

@@ -20,7 +20,10 @@ pub mod dream_progress;
 pub mod schedule;
 mod tools;
 
-pub(crate) use dream::{plan as dream_plan, run as dream_run, DreamPlan, Report as DreamReport, STATUS_LABEL as DREAM_STATUS_LABEL};
+pub(crate) use dream::{
+    plan as dream_plan, run as dream_run, DreamPlan, Report as DreamReport,
+    STATUS_LABEL as DREAM_STATUS_LABEL,
+};
 pub(crate) use tools::{ForgetTool, MemorySearchTool, RememberTool};
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -45,7 +48,8 @@ use serde::{Deserialize, Serialize};
 pub(crate) const ENV_OPEN: &str = concat!("<<nanopi-", "memory:environment>>");
 pub(crate) const ENV_CLOSE: &str = concat!("<</nanopi-", "memory:environment>>");
 const RESERVED: &[&str] = &[concat!("nanopi-", "memory"), "<!--", "-->"];
-const WITHHELD: &str = "[environment memory withheld: this endpoint is not allowed full memory disclosure]";
+const WITHHELD: &str =
+    "[environment memory withheld: this endpoint is not allowed full memory disclosure]";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -93,7 +97,8 @@ impl Policy {
             .and_then(|s| toml::from_str::<Policy>(&s).ok())
             .map(|mut p| {
                 p.memory_dream_max_calls = p.memory_dream_max_calls.clamp(1, 20);
-                p.memory_dream_max_input_chars = p.memory_dream_max_input_chars.clamp(2_000, 400_000);
+                p.memory_dream_max_input_chars =
+                    p.memory_dream_max_input_chars.clamp(2_000, 400_000);
                 p.memory_env_review_days = p.memory_env_review_days.max(1);
                 p.memory_review_days = p.memory_review_days.max(1);
                 p
@@ -144,7 +149,9 @@ pub(crate) fn scrub(s: &str) -> std::borrow::Cow<'_, str> {
 
 /// Scrub every text a provider may send: system prompt, user and
 /// assistant text, tool arguments and tool results.
-pub(crate) fn scrub_context(ctx: &crate::agent::context::Context) -> Option<crate::agent::context::Context> {
+pub(crate) fn scrub_context(
+    ctx: &crate::agent::context::Context,
+) -> Option<crate::agent::context::Context> {
     let raw = serde_json::to_string(ctx).ok()?;
     // Fast path: the JSON encoding of the markers contains no escapes.
     if !raw.contains(ENV_OPEN) && !raw.contains(ENV_CLOSE) {
@@ -221,7 +228,10 @@ pub(crate) fn secret_problem(text: &str) -> Option<&'static str> {
     if RESERVED.iter().any(|r| text.contains(r)) {
         return Some("contains a reserved memory marker");
     }
-    if text.chars().any(|c| (c.is_control() && c != '\n') || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')) {
+    if text.chars().any(|c| {
+        (c.is_control() && c != '\n')
+            || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    }) {
         return Some("contains control characters");
     }
     if re(&CRED, r"(?i)\b(pass(word|wd|phrase)?|pwd|secret|token|api[_ -]?key|access[_ -]?key|private[_ -]?key|credential|auth)s?\b\s*(is|was|[:=])").is_match(text)
@@ -232,10 +242,13 @@ pub(crate) fn secret_problem(text: &str) -> Option<&'static str> {
     if re(&TOKEN, r"\b(sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_\w{20,}|xox[abprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})|(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{12,}").is_match(text) {
         return Some("looks like an access token");
     }
-    if re(&RANDOM, r"[A-Za-z0-9+/_=-]{32,}").find_iter(text).any(|m| {
-        let s = m.as_str();
-        s.chars().any(|c| c.is_ascii_digit()) && s.chars().any(|c| c.is_ascii_alphabetic())
-    }) {
+    if re(&RANDOM, r"[A-Za-z0-9+/_=-]{32,}")
+        .find_iter(text)
+        .any(|m| {
+            let s = m.as_str();
+            s.chars().any(|c| c.is_ascii_digit()) && s.chars().any(|c| c.is_ascii_alphabetic())
+        })
+    {
         return Some("contains a long random-looking string (possible secret)");
     }
     if re(&APPROVAL, r"(?i)\b(was|were|is|been)\s+(allowed|approved|authori[sz]ed|permitted)\b|\b(allowed|approved)\s+(last time|before|previously)\b|\bpermission (was )?granted\b").is_match(text) {
@@ -256,7 +269,12 @@ pub(crate) fn address_problem(text: &str) -> Option<&'static str> {
     {
         return Some("contains an IP address");
     }
-    if re(&USERHOST, r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*").is_match(text) {
+    if re(
+        &USERHOST,
+        r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*",
+    )
+    .is_match(text)
+    {
         return Some("contains a user@host or e-mail address");
     }
     if re(&URL, r"(?i)\b[a-z][a-z0-9+.-]*://").is_match(text) {
@@ -302,7 +320,9 @@ fn one_line(s: &str, max: usize) -> Result<String, String> {
 pub(crate) fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 64
-        && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
         && !id.starts_with('-')
         && !id.ends_with('-')
 }
@@ -320,7 +340,11 @@ pub(crate) fn slug(s: &str) -> String {
         }
     }
     let out = out.trim_matches('-').to_string();
-    if out.is_empty() { "entry".into() } else { out }
+    if out.is_empty() {
+        "entry".into()
+    } else {
+        out
+    }
 }
 
 pub(crate) fn digest(s: &str) -> String {
@@ -419,13 +443,18 @@ impl Draft {
 
     /// Validate and normalise. Returns the entry kind.
     pub(crate) fn validate(&mut self) -> Result<Kind, String> {
-        let kind = Kind::parse(&self.kind).ok_or("kind must be troubleshooting, method or environment")?;
+        let kind =
+            Kind::parse(&self.kind).ok_or("kind must be troubleshooting, method or environment")?;
         let env = kind == Kind::Environment;
         self.title = one_line(&self.title, 120).map_err(|e| format!("title {e}"))?;
         if self.title.is_empty() {
             return Err("title is required".into());
         }
-        for (name, list) in [("aliases", &mut self.aliases), ("projects", &mut self.projects), ("tags", &mut self.tags)] {
+        for (name, list) in [
+            ("aliases", &mut self.aliases),
+            ("projects", &mut self.projects),
+            ("tags", &mut self.tags),
+        ] {
             if list.len() > 12 {
                 return Err(format!("too many {name}"));
             }
@@ -453,7 +482,9 @@ impl Draft {
             }
         }
         match kind {
-            Kind::Troubleshooting if self.symptom.trim().is_empty() || self.fix.trim().is_empty() => {
+            Kind::Troubleshooting
+                if self.symptom.trim().is_empty() || self.fix.trim().is_empty() =>
+            {
                 return Err("troubleshooting entries need symptom and fix".into());
             }
             Kind::Environment if self.purpose.trim().is_empty() || self.aliases.is_empty() => {
@@ -469,7 +500,12 @@ impl Draft {
     }
 
     fn all_text(&self) -> String {
-        let mut t = vec![self.title.clone(), self.aliases.join(" "), self.projects.join(" "), self.tags.join(" ")];
+        let mut t = vec![
+            self.title.clone(),
+            self.aliases.join(" "),
+            self.projects.join(" "),
+            self.tags.join(" "),
+        ];
         for (k, _) in SECTIONS {
             t.push(self.section(k).to_string());
         }
@@ -477,10 +513,17 @@ impl Draft {
     }
 
     pub(crate) fn render(&self, id: &str, kind: Kind, sources: &[String], pinned: &str) -> String {
-        let status = if kind == Kind::Troubleshooting && !self.verified { "lead" } else { "active" };
+        let status = if kind == Kind::Troubleshooting && !self.verified {
+            "lead"
+        } else {
+            "active"
+        };
         let last_verified = match kind {
             Kind::Method => "n/a".to_string(),
-            _ => self.last_verified.clone().unwrap_or_else(|| "unknown".into()),
+            _ => self
+                .last_verified
+                .clone()
+                .unwrap_or_else(|| "unknown".into()),
         };
         let mut s = format!(
             "---\nid: {id}\nkind: {}\ntitle: {}\nstatus: {status}\naliases: {}\nprojects: {}\ntags: {}\npinned: {pinned}\ncreated: {}\nlast_verified: {last_verified}\nsources: {}\n---\n",
@@ -529,20 +572,26 @@ impl Entry {
         }
         let id = meta.get("id")?.clone();
         let kind = Kind::parse(meta.get("kind")?)?;
-        (valid_id(&id) && path.file_stem().and_then(|s| s.to_str()) == Some(id.as_str())).then(|| Self {
-            id,
-            kind,
-            body: rest[end + 5..].to_string(),
-            meta,
-            raw: raw.to_string(),
-            path,
-        })
+        (valid_id(&id) && path.file_stem().and_then(|s| s.to_str()) == Some(id.as_str())).then(
+            || Self {
+                id,
+                kind,
+                body: rest[end + 5..].to_string(),
+                meta,
+                raw: raw.to_string(),
+                path,
+            },
+        )
     }
     pub(crate) fn get(&self, k: &str) -> &str {
         self.meta.get(k).map(String::as_str).unwrap_or("")
     }
     pub(crate) fn list(&self, k: &str) -> Vec<String> {
-        self.get(k).split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
+        self.get(k)
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
     }
     pub(crate) fn title(&self) -> &str {
         self.get("title")
@@ -577,7 +626,11 @@ impl Entry {
                 return format!("needs_review (not used for {a} days)");
             }
         }
-        if written.is_empty() { "active".into() } else { written.into() }
+        if written.is_empty() {
+            "active".into()
+        } else {
+            written.into()
+        }
     }
 }
 
@@ -650,7 +703,10 @@ fn exists(path: &Path) -> bool {
 fn private_dir(path: &Path) -> io::Result<()> {
     match fs::symlink_metadata(path) {
         Ok(m) if m.file_type().is_symlink() || !m.is_dir() => {
-            return Err(io::Error::other(format!("{} is not a plain directory", path.display())));
+            return Err(io::Error::other(format!(
+                "{} is not a plain directory",
+                path.display()
+            )));
         }
         Ok(_) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -683,18 +739,34 @@ const DAILY_LIMIT: usize = 512 * 1024;
 
 impl Store {
     pub(crate) fn active() -> Result<Self> {
-        Ok(Self::at(&crate::paths::nanopi_home().context("cannot resolve the nanopi home directory")?))
+        Ok(Self::at(
+            &crate::paths::nanopi_home().context("cannot resolve the nanopi home directory")?,
+        ))
     }
     pub(crate) fn at(home: &Path) -> Self {
-        Self { root: home.join("memory") }
+        Self {
+            root: home.join("memory"),
+        }
     }
 
     fn init(&self) -> Result<()> {
         if let Some(parent) = self.root.parent() {
-            ensure!(parent.is_dir(), "nanopi home {} does not exist", parent.display());
+            ensure!(
+                parent.is_dir(),
+                "nanopi home {} does not exist",
+                parent.display()
+            );
         }
         private_dir(&self.root)?;
-        for d in ["daily", "library", "library/environments", "library/troubleshooting", "library/methods", "archive", "trash"] {
+        for d in [
+            "daily",
+            "library",
+            "library/environments",
+            "library/troubleshooting",
+            "library/methods",
+            "archive",
+            "trash",
+        ] {
             private_dir(&self.root.join(d))?;
         }
         Ok(())
@@ -726,7 +798,9 @@ impl Store {
         let mut o = OpenOptions::new();
         o.write(true).create_new(true);
         open_opts(&mut o);
-        let mut f = o.open(path).with_context(|| format!("create {}", path.display()))?;
+        let mut f = o
+            .open(path)
+            .with_context(|| format!("create {}", path.display()))?;
         f.write_all(content.as_bytes())?;
         f.sync_all()?;
         Ok(())
@@ -751,7 +825,10 @@ impl Store {
             .unwrap_or_default()
     }
     pub(crate) fn save_state(&self, st: &State) -> Result<()> {
-        self.replace(&self.root.join("state.json"), &serde_json::to_string_pretty(st)?)
+        self.replace(
+            &self.root.join("state.json"),
+            &serde_json::to_string_pretty(st)?,
+        )
     }
 
     pub(crate) fn forgotten(&self) -> BTreeSet<String> {
@@ -781,7 +858,10 @@ impl Store {
             .filter(|l| l.split_whitespace().next() != Some(id))
             .map(str::to_string)
             .collect();
-        self.replace(&self.root.join(".forgotten"), &(keep.join("\n") + if keep.is_empty() { "" } else { "\n" }))
+        self.replace(
+            &self.root.join(".forgotten"),
+            &(keep.join("\n") + if keep.is_empty() { "" } else { "\n" }),
+        )
     }
 
     fn scan(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -804,14 +884,21 @@ impl Store {
         paths.sort();
         paths
             .into_iter()
-            .filter_map(|p| read_limited(&p, ENTRY_LIMIT).ok().and_then(|raw| Entry::parse(&raw, p)))
+            .filter_map(|p| {
+                read_limited(&p, ENTRY_LIMIT)
+                    .ok()
+                    .and_then(|raw| Entry::parse(&raw, p))
+            })
             .collect()
     }
 
     pub(crate) fn find(&self, id: &str) -> Option<(String, Entry)> {
-        ["library", "archive", "trash"]
-            .into_iter()
-            .find_map(|a| self.entries(a).into_iter().find(|e| e.id == id).map(|e| (a.to_string(), e)))
+        ["library", "archive", "trash"].into_iter().find_map(|a| {
+            self.entries(a)
+                .into_iter()
+                .find(|e| e.id == id)
+                .map(|e| (a.to_string(), e))
+        })
     }
 
     /// Whether nanopi may still modify this entry (it is unchanged since
@@ -823,20 +910,39 @@ impl Store {
     /// An id that is free: not in use anywhere and never forgotten or
     /// deleted by the user.
     fn id_free(&self, st: &State, id: &str) -> bool {
-        valid_id(id) && !st.hashes.contains_key(id) && !self.forgotten().contains(id) && self.find(id).is_none()
+        valid_id(id)
+            && !st.hashes.contains_key(id)
+            && !self.forgotten().contains(id)
+            && self.find(id).is_none()
     }
     pub(crate) fn fresh_id(&self, st: &State, base: &str) -> String {
         let base = slug(base);
         if self.id_free(st, &base) {
             return base;
         }
-        (2..1000).map(|n| format!("{base}-{n}")).find(|c| self.id_free(st, c)).unwrap_or_else(|| format!("{base}-{}", uuid::Uuid::now_v7().simple()))
+        (2..1000)
+            .map(|n| format!("{base}-{n}"))
+            .find(|c| self.id_free(st, c))
+            .unwrap_or_else(|| format!("{base}-{}", uuid::Uuid::now_v7().simple()))
     }
 
     /// Create a library entry. Caller holds the lock.
-    pub(crate) fn create_entry(&self, st: &mut State, id: &str, kind: Kind, text: &str) -> Result<PathBuf> {
-        ensure!(self.id_free(st, id), "memory id `{id}` is taken or was forgotten");
-        let path = self.root.join("library").join(kind.dir()).join(format!("{id}.md"));
+    pub(crate) fn create_entry(
+        &self,
+        st: &mut State,
+        id: &str,
+        kind: Kind,
+        text: &str,
+    ) -> Result<PathBuf> {
+        ensure!(
+            self.id_free(st, id),
+            "memory id `{id}` is taken or was forgotten"
+        );
+        let path = self
+            .root
+            .join("library")
+            .join(kind.dir())
+            .join(format!("{id}.md"));
         self.create_new(&path, text)?;
         st.hashes.insert(id.to_string(), digest(text));
         Ok(path)
@@ -844,7 +950,11 @@ impl Store {
 
     /// Rewrite an entry nanopi owns. Refuses user-edited files.
     pub(crate) fn rewrite_entry(&self, st: &mut State, e: &Entry, text: &str) -> Result<()> {
-        ensure!(self.owned(st, e), "`{}` was edited by the user; left unchanged", e.id);
+        ensure!(
+            self.owned(st, e),
+            "`{}` was edited by the user; left unchanged",
+            e.id
+        );
         let now = read_limited(&e.path, ENTRY_LIMIT)?;
         ensure!(now == e.raw, "`{}` changed on disk; left unchanged", e.id);
         self.replace(&e.path, text)?;
@@ -859,7 +969,11 @@ impl Store {
             a => self.root.join(a),
         };
         let dest = dest_dir.join(format!("{}.md", e.id));
-        ensure!(!exists(&dest), "{} already exists; not overwritten", dest.display());
+        ensure!(
+            !exists(&dest),
+            "{} already exists; not overwritten",
+            dest.display()
+        );
         self.create_new(&dest, &e.raw)?;
         fs::remove_file(&e.path)?;
         Ok(dest)
@@ -868,14 +982,20 @@ impl Store {
     /// Forget: out of recall immediately, body to trash for 30 days, an
     /// ID-only marker kept for good. Caller holds the lock.
     pub(crate) fn forget_locked(&self, st: &mut State, id: &str) -> Result<()> {
-        let e = self.entries("library").into_iter().chain(self.entries("archive")).find(|e| e.id == id).with_context(|| format!("no library or archived entry `{id}`"))?;
+        let e = self
+            .entries("library")
+            .into_iter()
+            .chain(self.entries("archive"))
+            .find(|e| e.id == id)
+            .with_context(|| format!("no library or archived entry `{id}`"))?;
         self.add_forgotten(id)?;
         let owned = self.owned(st, &e);
         let moved = self.move_entry(&e, "trash")?;
         // The trash date lives in the state, not in the file, so restore
         // moves the original bytes back unchanged.
         if owned {
-            st.hashes.insert(id.to_string(), digest(&read_limited(&moved, ENTRY_LIMIT)?));
+            st.hashes
+                .insert(id.to_string(), digest(&read_limited(&moved, ENTRY_LIMIT)?));
         }
         st.recalled.remove(id);
         st.trashed.insert(id.to_string(), today().to_string());
@@ -883,11 +1003,16 @@ impl Store {
     }
 
     pub(crate) fn archive_locked(&self, st: &mut State, id: &str) -> Result<()> {
-        let e = self.entries("library").into_iter().find(|e| e.id == id).with_context(|| format!("no library entry `{id}`"))?;
+        let e = self
+            .entries("library")
+            .into_iter()
+            .find(|e| e.id == id)
+            .with_context(|| format!("no library entry `{id}`"))?;
         let owned = self.owned(st, &e);
         let moved = self.move_entry(&e, "archive")?;
         if owned {
-            st.hashes.insert(id.to_string(), digest(&read_limited(&moved, ENTRY_LIMIT)?));
+            st.hashes
+                .insert(id.to_string(), digest(&read_limited(&moved, ENTRY_LIMIT)?));
         }
         Ok(())
     }
@@ -900,7 +1025,10 @@ impl Store {
         match area.as_str() {
             "library" => bail!("`{id}` is already active"),
             "trash" => {
-                ensure!(!trash_expired(&st, id), "`{id}` is past its 30-day recovery window");
+                ensure!(
+                    !trash_expired(&st, id),
+                    "`{id}` is past its 30-day recovery window"
+                );
                 self.move_entry(&e, "library")?;
                 self.remove_forgotten(id)?;
                 st.trashed.remove(id);
@@ -917,8 +1045,17 @@ impl Store {
     /// Entries the user deleted by hand: known to nanopi, gone from every
     /// area. They get a forget marker so Dream never recreates them.
     pub(crate) fn record_user_deletions(&self, st: &mut State) -> Result<Vec<String>> {
-        let present: BTreeSet<String> = ["library", "archive", "trash"].iter().flat_map(|a| self.entries(a)).map(|e| e.id).collect();
-        let gone: Vec<String> = st.hashes.keys().filter(|id| !present.contains(*id)).cloned().collect();
+        let present: BTreeSet<String> = ["library", "archive", "trash"]
+            .iter()
+            .flat_map(|a| self.entries(a))
+            .map(|e| e.id)
+            .collect();
+        let gone: Vec<String> = st
+            .hashes
+            .keys()
+            .filter(|id| !present.contains(*id))
+            .cloned()
+            .collect();
         for id in &gone {
             self.add_forgotten(id)?;
         }
@@ -954,7 +1091,11 @@ impl Store {
                 e.kind.as_str(),
                 e.effective_status(st, policy),
                 e.title(),
-                if e.get("aliases").is_empty() { String::new() } else { format!(" (aka {})", e.get("aliases")) }
+                if e.get("aliases").is_empty() {
+                    String::new()
+                } else {
+                    format!(" (aka {})", e.get("aliases"))
+                }
             ));
         }
         self.replace(&self.root.join("MEMORY.md"), &s)
@@ -980,18 +1121,35 @@ impl Store {
     /// Every note in `daily/`, oldest date first.
     pub(crate) fn daily_notes(&self) -> Vec<ParsedNote> {
         let mut out = Vec::new();
-        let Ok(rd) = fs::read_dir(self.root.join("daily")) else { return out };
+        let Ok(rd) = fs::read_dir(self.root.join("daily")) else {
+            return out;
+        };
         let mut dates: Vec<(NaiveDate, PathBuf)> = rd
             .flatten()
             .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-            .filter_map(|e| Some((NaiveDate::parse_from_str(e.file_name().to_str()?, "%Y-%m-%d").ok()?, e.path())))
+            .filter_map(|e| {
+                Some((
+                    NaiveDate::parse_from_str(e.file_name().to_str()?, "%Y-%m-%d").ok()?,
+                    e.path(),
+                ))
+            })
             .collect();
         dates.sort();
         for (date, dir) in dates {
-            let mut files: Vec<PathBuf> = fs::read_dir(&dir).into_iter().flatten().flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_file())).map(|e| e.path()).collect();
+            let mut files: Vec<PathBuf> = fs::read_dir(&dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+                .map(|e| e.path())
+                .collect();
             files.sort();
             for f in files {
-                let project = f.file_stem().and_then(|s| s.to_str()).unwrap_or("general").to_string();
+                let project = f
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("general")
+                    .to_string();
                 if let Ok(text) = read_limited(&f, DAILY_LIMIT) {
                     out.extend(ParsedNote::split(&text, date, &project));
                 }
@@ -1045,12 +1203,18 @@ pub(crate) struct ParsedNote {
 impl ParsedNote {
     fn split(text: &str, date: NaiveDate, project: &str) -> Vec<Self> {
         static HEAD: OnceLock<Regex> = OnceLock::new();
-        let head = re(&HEAD, r"(?m)^<!-- note:([0-9a-f-]{36}) kind:([a-z]+) id-hint:([a-z0-9-]*) -->");
+        let head = re(
+            &HEAD,
+            r"(?m)^<!-- note:([0-9a-f-]{36}) kind:([a-z]+) id-hint:([a-z0-9-]*) -->",
+        );
         let caps: Vec<_> = head.captures_iter(text).collect();
         let mut out = Vec::new();
         for (i, c) in caps.iter().enumerate() {
             let m = c.get(0).unwrap();
-            let end = caps.get(i + 1).map(|n| n.get(0).unwrap().start()).unwrap_or(text.len());
+            let end = caps
+                .get(i + 1)
+                .map(|n| n.get(0).unwrap().start())
+                .unwrap_or(text.len());
             // Unknown kinds are treated as environment: the strictest
             // disclosure class.
             let kind = Kind::parse(&c[2]).unwrap_or(Kind::Environment);
@@ -1069,27 +1233,56 @@ impl ParsedNote {
 
 /// Project tag for the current directory.
 pub(crate) fn project_of(cwd: &Path) -> String {
-    let name = cwd.file_name().and_then(|s| s.to_str()).unwrap_or("general");
+    let name = cwd
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("general");
     let s = slug(name);
-    if check_text(&s, true).is_ok() { s } else { "general".into() }
+    if check_text(&s, true).is_ok() {
+        s
+    } else {
+        "general".into()
+    }
 }
 
 // ── search ───────────────────────────────────────────────────────────
 
 const STOP: &[&str] = &[
-    "the", "a", "an", "to", "and", "or", "of", "in", "on", "for", "with", "like", "ago", "days", "day", "two", "three", "we", "used", "use",
-    "last", "time", "it", "this", "that", "is", "was", "how", "do", "i", "my", "me", "again", "please", "can", "you", "what", "when", "did",
-    "before", "same", "as", "at", "be", "from", "by", "our", "us", "run", "get", "got", "fix", "help", "make", "some", "there", "here", "just",
+    "the", "a", "an", "to", "and", "or", "of", "in", "on", "for", "with", "like", "ago", "days",
+    "day", "two", "three", "we", "used", "use", "last", "time", "it", "this", "that", "is", "was",
+    "how", "do", "i", "my", "me", "again", "please", "can", "you", "what", "when", "did", "before",
+    "same", "as", "at", "be", "from", "by", "our", "us", "run", "get", "got", "fix", "help",
+    "make", "some", "there", "here", "just",
 ];
 
 const SYNONYMS: &[&[&str]] = &[
-    &["box", "server", "machine", "host", "environment", "env", "vm", "node"],
+    &[
+        "box",
+        "server",
+        "machine",
+        "host",
+        "environment",
+        "env",
+        "vm",
+        "node",
+    ],
     &["test", "tests", "testing", "ci"],
     &["remote", "remotely"],
-    &["fail", "fails", "failed", "failing", "failure", "error", "errors", "broken", "breaks"],
-    &["build", "builds", "building", "compile", "compiles", "compiling"],
+    &[
+        "fail", "fails", "failed", "failing", "failure", "error", "errors", "broken", "breaks",
+    ],
+    &[
+        "build",
+        "builds",
+        "building",
+        "compile",
+        "compiles",
+        "compiling",
+    ],
     &["cache", "cached", "caching", "stale"],
-    &["slow", "slowly", "hang", "hangs", "hanging", "timeout", "stuck"],
+    &[
+        "slow", "slowly", "hang", "hangs", "hanging", "timeout", "stuck",
+    ],
 ];
 
 fn tokens(s: &str) -> BTreeSet<String> {
@@ -1097,7 +1290,13 @@ fn tokens(s: &str) -> BTreeSet<String> {
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| w.len() >= 2 && !STOP.contains(w))
         .map(|w| w.trim_end_matches("ing").to_string())
-        .map(|w| if w.len() > 3 && w.ends_with('s') && !w.ends_with("ss") { w[..w.len() - 1].to_string() } else { w })
+        .map(|w| {
+            if w.len() > 3 && w.ends_with('s') && !w.ends_with("ss") {
+                w[..w.len() - 1].to_string()
+            } else {
+                w
+            }
+        })
         .collect()
 }
 
@@ -1143,7 +1342,11 @@ pub(crate) fn search(store: &Store, query: &str) -> Vec<Hit> {
             hits.push(Hit { score, entry: e });
         }
     }
-    hits.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.entry.id.cmp(&b.entry.id)));
+    hits.sort_by(|a, b| {
+        b.score
+            .cmp(&a.score)
+            .then_with(|| a.entry.id.cmp(&b.entry.id))
+    });
     hits.truncate(3);
     hits
 }
@@ -1167,18 +1370,36 @@ impl Store {
     pub(crate) fn status(&self, policy: &Policy, endpoint: &str) -> MemoryStatus {
         let state = self.state();
         let mut recent = self.entries("library");
-        recent.sort_by(|a, b| b.get("created").cmp(a.get("created")).then_with(|| a.id.cmp(&b.id)));
+        recent.sort_by(|a, b| {
+            b.get("created")
+                .cmp(a.get("created"))
+                .then_with(|| a.id.cmp(&b.id))
+        });
         MemoryStatus {
             active: recent.len(),
             archived: self.entries("archive").len(),
             trash: self.entries("trash").len(),
             full_disclosure: policy.full_for(endpoint),
             root: self.root.clone(),
-            recent: recent.iter().take(30).map(|e| format!(
-                "{} · {} · {} · {} · {}", e.get("created"), e.id, e.kind.as_str(),
-                e.effective_status(&state, policy), e.title()
-            )).collect(),
-            pending_notes: self.daily_notes().iter().filter(|n| !state.processed.contains(&n.id)).count(),
+            recent: recent
+                .iter()
+                .take(30)
+                .map(|e| {
+                    format!(
+                        "{} · {} · {} · {} · {}",
+                        e.get("created"),
+                        e.id,
+                        e.kind.as_str(),
+                        e.effective_status(&state, policy),
+                        e.title()
+                    )
+                })
+                .collect(),
+            pending_notes: self
+                .daily_notes()
+                .iter()
+                .filter(|n| !state.processed.contains(&n.id))
+                .count(),
         }
     }
 }
@@ -1203,15 +1424,25 @@ pub(crate) fn command(args: &str, endpoint: &str) -> Result<MemoryCommandOutput>
     memory_entry_command(&store, &policy, verb, arg, endpoint).map(MemoryCommandOutput::Text)
 }
 
-fn memory_entry_command(store: &Store, policy: &Policy, verb: &str, arg: &str, endpoint: &str) -> Result<String> {
+fn memory_entry_command(
+    store: &Store,
+    policy: &Policy,
+    verb: &str,
+    arg: &str,
+    endpoint: &str,
+) -> Result<String> {
     match verb {
         "show" => {
             ensure!(valid_id(arg), "{MEMORY_USAGE}");
             let st = store.state();
             if store.forgotten().contains(arg) && store.find(arg).is_none() {
-                return Ok(format!("`{arg}` was forgotten and purged; only its ID marker remains"));
+                return Ok(format!(
+                    "`{arg}` was forgotten and purged; only its ID marker remains"
+                ));
             }
-            let (area, e) = store.find(arg).with_context(|| format!("no entry `{arg}`"))?;
+            let (area, e) = store
+                .find(arg)
+                .with_context(|| format!("no entry `{arg}`"))?;
             let status = match area.as_str() {
                 "trash" => "forgotten (in trash; /memory restore within 30 days)".to_string(),
                 "archive" => "archived".to_string(),
@@ -1248,12 +1479,18 @@ fn memory_entry_command(store: &Store, policy: &Policy, verb: &str, arg: &str, e
                  general: only general methods are sent; environment entries stay local.\n\
                  full: environment entries may be sent to this exact endpoint.\n\
                  Set with /memory disclosure general|full",
-                if policy.full_for(endpoint) { "full" } else { "general" },
+                if policy.full_for(endpoint) {
+                    "full"
+                } else {
+                    "general"
+                },
                 endpoint
             )),
             "general" | "full" => {
                 set_disclosure(arg, endpoint)?;
-                Ok(format!("memory disclosure set to {arg} for this profile ({endpoint})"))
+                Ok(format!(
+                    "memory disclosure set to {arg} for this profile ({endpoint})"
+                ))
             }
             _ => bail!("{MEMORY_USAGE}"),
         },
@@ -1262,13 +1499,16 @@ fn memory_entry_command(store: &Store, policy: &Policy, verb: &str, arg: &str, e
 }
 
 fn set_disclosure(value: &str, endpoint: &str) -> Result<()> {
-    let path = crate::profile::current_config_path().context("cannot resolve the profile config")?;
+    let path =
+        crate::profile::current_config_path().context("cannot resolve the profile config")?;
     let text = match read_limited(&path, 256 * 1024) {
         Ok(t) => t,
         Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(e.into()),
     };
-    let mut doc: toml_edit::DocumentMut = text.parse().context("profile config is not valid TOML; not changed")?;
+    let mut doc: toml_edit::DocumentMut = text
+        .parse()
+        .context("profile config is not valid TOML; not changed")?;
     doc["memory_disclosure"] = toml_edit::value(value);
     if value == "full" {
         doc["memory_full_endpoint"] = toml_edit::value(endpoint);
@@ -1314,7 +1554,9 @@ const PROMPT_EMPTY: &str = concat!(
 /// While the library holds no entry, searching can only come back empty:
 /// drop `memory_search` and the instruction to use it from a request.
 /// `None` when there is nothing to change.
-pub(crate) fn hide_search_when_empty(ctx: &crate::agent::context::Context) -> Option<crate::agent::context::Context> {
+pub(crate) fn hide_search_when_empty(
+    ctx: &crate::agent::context::Context,
+) -> Option<crate::agent::context::Context> {
     if !ctx.tools.iter().any(|t| t.name == "memory_search") {
         return None;
     }

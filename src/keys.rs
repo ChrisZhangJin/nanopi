@@ -97,9 +97,7 @@ impl std::str::FromStr for KeySpec {
             "end" => KeyCode::End,
             "pageup" | "pgup" => KeyCode::PageUp,
             "pagedown" | "pgdn" => KeyCode::PageDown,
-            single if single.chars().count() == 1 => {
-                KeyCode::Char(single.chars().next().unwrap())
-            }
+            single if single.chars().count() == 1 => KeyCode::Char(single.chars().next().unwrap()),
             other => return Err(KeySpecParseError::UnknownKey(other.to_string())),
         };
         Ok(KeySpec { code, mods })
@@ -109,9 +107,15 @@ impl std::str::FromStr for KeySpec {
 impl fmt::Display for KeySpec {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut parts: Vec<String> = Vec::new();
-        if self.mods.contains(KeyModifiers::CONTROL) { parts.push("ctrl".into()); }
-        if self.mods.contains(KeyModifiers::SHIFT) { parts.push("shift".into()); }
-        if self.mods.contains(KeyModifiers::ALT) { parts.push("alt".into()); }
+        if self.mods.contains(KeyModifiers::CONTROL) {
+            parts.push("ctrl".into());
+        }
+        if self.mods.contains(KeyModifiers::SHIFT) {
+            parts.push("shift".into());
+        }
+        if self.mods.contains(KeyModifiers::ALT) {
+            parts.push("alt".into());
+        }
         let key_str: String = match self.code {
             KeyCode::Tab => "tab".into(),
             KeyCode::BackTab => "backtab".into(),
@@ -159,27 +163,45 @@ impl KeyBindings {
         let mut map = HashMap::new();
         map.insert(
             ActionId::ThinkingCycle,
-            KeySpec { code: KeyCode::BackTab, mods: KeyModifiers::NONE },
+            KeySpec {
+                code: KeyCode::BackTab,
+                mods: KeyModifiers::NONE,
+            },
         );
         map.insert(
             ActionId::ToolCancel,
-            KeySpec { code: KeyCode::Esc, mods: KeyModifiers::NONE },
+            KeySpec {
+                code: KeyCode::Esc,
+                mods: KeyModifiers::NONE,
+            },
         );
         map.insert(
             ActionId::ExpandLastTool,
-            KeySpec { code: KeyCode::Char('o'), mods: KeyModifiers::CONTROL },
+            KeySpec {
+                code: KeyCode::Char('o'),
+                mods: KeyModifiers::CONTROL,
+            },
         );
         map.insert(
             ActionId::ToggleAgentsStrip,
-            KeySpec { code: KeyCode::Char('g'), mods: KeyModifiers::CONTROL },
+            KeySpec {
+                code: KeyCode::Char('g'),
+                mods: KeyModifiers::CONTROL,
+            },
         );
         map.insert(
             ActionId::NewlineInInput,
-            KeySpec { code: KeyCode::Char('j'), mods: KeyModifiers::CONTROL },
+            KeySpec {
+                code: KeyCode::Char('j'),
+                mods: KeyModifiers::CONTROL,
+            },
         );
         map.insert(
             ActionId::OpenSlashPalette,
-            KeySpec { code: KeyCode::Char('/'), mods: KeyModifiers::NONE },
+            KeySpec {
+                code: KeyCode::Char('/'),
+                mods: KeyModifiers::NONE,
+            },
         );
         // OpenSettings has NO default binding — only reachable via the
         // `/settings` slash command.
@@ -204,7 +226,9 @@ impl KeyBindings {
     /// depending on the terminal / raw-mode config, so a binding
     /// stored in either shape matches events in either shape.
     pub fn matches(&self, action: ActionId, ev: KeyEvent) -> bool {
-        let Some(spec) = self.map.get(&action) else { return false; };
+        let Some(spec) = self.map.get(&action) else {
+            return false;
+        };
         if spec.code == ev.code && spec.mods == ev.modifiers {
             return true;
         }

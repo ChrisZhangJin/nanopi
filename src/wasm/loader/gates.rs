@@ -237,7 +237,10 @@ pub(super) fn send_gated(allow_send_message: bool, plugin_name: &str, text: &str
             // one.
             crate::wasm::notify::disclose(
                 plugin_name,
-                &format!("sent a message to the agent ({} bytes) — this starts or steers a turn", text.len()),
+                &format!(
+                    "sent a message to the agent ({} bytes) — this starts or steers a turn",
+                    text.len()
+                ),
             );
             String::new()
         }
@@ -252,10 +255,7 @@ pub(super) fn set_context_gated(allow_context: bool, plugin_name: &str, text: &s
     match crate::plugin_context::set(plugin_name, text) {
         Ok(true) => {
             if text.is_empty() {
-                crate::wasm::notify::disclose(
-                    plugin_name,
-                    "cleared its context contribution",
-                );
+                crate::wasm::notify::disclose(plugin_name, "cleared its context contribution");
             } else {
                 crate::wasm::notify::disclose(
                     plugin_name,

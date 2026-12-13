@@ -356,10 +356,9 @@ impl WasmExecuteBridge for ComponentBridge {
         // call. A plugin that blows the budget traps, and the trap is
         // reported to the model as a failed tool call below.
         inner.store.set_epoch_deadline(self.budget_ticks);
-        let called = inner.execute.call(
-            &mut inner.store,
-            (name.to_string(), args_json.to_string()),
-        );
+        let called = inner
+            .execute
+            .call(&mut inner.store, (name.to_string(), args_json.to_string()));
 
         let out_json = match called {
             Ok((out,)) => {
@@ -399,9 +398,8 @@ impl WasmExecuteBridge for ComponentBridge {
             return Err(refusal);
         }
 
-        let wire: WireToolOutput = serde_json::from_str(&out_json).map_err(|e| {
-            format!("execute-tool returned invalid JSON: {e} (got {out_json:?})")
-        })?;
+        let wire: WireToolOutput = serde_json::from_str(&out_json)
+            .map_err(|e| format!("execute-tool returned invalid JSON: {e} (got {out_json:?})"))?;
         Ok(ToolOutput {
             content: wire.content,
             is_error: wire.is_error,
@@ -439,10 +437,7 @@ impl WasmExecuteBridge for ComponentBridge {
                 "plugin no longer exports `execute-command` after trap recovery".to_string(),
             );
         };
-        let called = execute_command.call(
-            &mut inner.store,
-            (name.to_string(), args.to_string()),
-        );
+        let called = execute_command.call(&mut inner.store, (name.to_string(), args.to_string()));
 
         let out_json = match called {
             Ok((out,)) => match execute_command.post_return(&mut inner.store) {
@@ -520,9 +515,7 @@ impl WasmExecuteBridge for ComponentBridge {
             Ok(guard) => guard,
             Err(TryLockError::WouldBlock) => {
                 self.dropped_events.fetch_add(1, Ordering::Relaxed);
-                crate::note!(
-                    "nanopi: dropped event delivery, plugin busy [event={event}]"
-                );
+                crate::note!("nanopi: dropped event delivery, plugin busy [event={event}]");
                 return;
             }
             // Poisoned must NOT be treated as busy — that would leave
@@ -556,9 +549,7 @@ impl WasmExecuteBridge for ComponentBridge {
                 }
             }
             Err(e) => {
-                crate::note!(
-                    "nanopi: handle-event trapped, resetting plugin [event={event}]: {e}"
-                );
+                crate::note!("nanopi: handle-event trapped, resetting plugin [event={event}]: {e}");
                 Self::reset(inner, &self.rebuild, self.budget_ticks);
             }
         }

@@ -319,7 +319,9 @@ impl AgentRegistry {
             // A chain id: cancel the supervisor (later steps never start)
             // and stop whichever step is live.
             token.cancel();
-            let live: Vec<String> = self.chain_views().into_iter()
+            let live: Vec<String> = self
+                .chain_views()
+                .into_iter()
                 .filter(|v| v.chain_id == id)
                 .filter_map(|v| v.agent_id)
                 .collect();
@@ -342,7 +344,10 @@ impl AgentRegistry {
     /// Archive directory of agent `id`, if tracked.
     #[cfg(test)]
     pub fn dir_of(&self, id: &str) -> Option<PathBuf> {
-        self.lock().iter().find(|e| e.id == id).map(|e| e.dir.clone())
+        self.lock()
+            .iter()
+            .find(|e| e.id == id)
+            .map(|e| e.dir.clone())
     }
 
     /// Record who is about to stop `id` (`orchestrator` | `user`) as
@@ -352,9 +357,17 @@ impl AgentRegistry {
     /// debug-logged only.
     pub fn mark_stop_source(&self, id: &str, by: &str) {
         let targets: Vec<String> = if id.eq_ignore_ascii_case("all") {
-            self.lock().iter().filter(|e| !e.state.is_terminal()).map(|e| e.id.clone()).collect()
+            self.lock()
+                .iter()
+                .filter(|e| !e.state.is_terminal())
+                .map(|e| e.id.clone())
+                .collect()
         } else if self.chain_token(id).is_some() {
-            self.chain_views().into_iter().filter(|v| v.chain_id == id).filter_map(|v| v.agent_id).collect()
+            self.chain_views()
+                .into_iter()
+                .filter(|v| v.chain_id == id)
+                .filter_map(|v| v.agent_id)
+                .collect()
         } else {
             vec![id.to_string()]
         };
@@ -397,9 +410,14 @@ impl AgentRegistry {
     /// terminal between the snapshot and the stop call are an accepted
     /// gap (research A3).
     pub fn stop_all(&self) -> Vec<String> {
-        let chain_ids: Vec<String> = self.chains_lock().iter()
+        let chain_ids: Vec<String> = self
+            .chains_lock()
+            .iter()
             .filter(|(_, c)| !c.token.is_cancelled())
-            .map(|(id, c)| { c.token.cancel(); id.clone() })
+            .map(|(id, c)| {
+                c.token.cancel();
+                id.clone()
+            })
             .collect();
         let ids: Vec<String> = self
             .lock()
@@ -407,7 +425,10 @@ impl AgentRegistry {
             .filter(|e| !e.state.is_terminal())
             .map(|e| e.id.clone())
             .collect();
-        let mut stopped: Vec<String> = ids.into_iter().filter(|id| self.stop_agent_only(id).is_ok()).collect();
+        let mut stopped: Vec<String> = ids
+            .into_iter()
+            .filter(|id| self.stop_agent_only(id).is_ok())
+            .collect();
         stopped.extend(chain_ids);
         stopped
     }
@@ -418,22 +439,45 @@ impl AgentRegistry {
 
     /// Mint a supervisor id: `c<N>` for a chain, `b<N>` for a batch.
     pub fn next_group_id(&self, prefix: char) -> String {
-        format!("{prefix}{}", self.group_counter.fetch_add(1, Ordering::Relaxed) + 1)
+        format!(
+            "{prefix}{}",
+            self.group_counter.fetch_add(1, Ordering::Relaxed) + 1
+        )
     }
 
     /// Register a background chain's steps (all `queued`) and its cancel
     /// token, before its supervisor task starts.
     pub fn register_chain(&self, chain_id: &str, labels: Vec<String>, token: CancellationToken) {
         let total = labels.len();
-        let steps = labels.into_iter().enumerate().map(|(i, label)| ChainStepView {
-            chain_id: chain_id.to_string(), step: i + 1, total, label, state: "queued", agent_id: None,
-        }).collect();
-        self.chains_lock().insert(chain_id.to_string(), ChainRun { token, steps });
+        let steps = labels
+            .into_iter()
+            .enumerate()
+            .map(|(i, label)| ChainStepView {
+                chain_id: chain_id.to_string(),
+                step: i + 1,
+                total,
+                label,
+                state: "queued",
+                agent_id: None,
+            })
+            .collect();
+        self.chains_lock()
+            .insert(chain_id.to_string(), ChainRun { token, steps });
     }
 
     /// Record a chain step's state (and its agent once it has one).
-    pub fn set_chain_step(&self, chain_id: &str, step: usize, state: &'static str, agent_id: Option<&str>) {
-        if let Some(s) = self.chains_lock().get_mut(chain_id).and_then(|c| c.steps.get_mut(step.wrapping_sub(1))) {
+    pub fn set_chain_step(
+        &self,
+        chain_id: &str,
+        step: usize,
+        state: &'static str,
+        agent_id: Option<&str>,
+    ) {
+        if let Some(s) = self
+            .chains_lock()
+            .get_mut(chain_id)
+            .and_then(|c| c.steps.get_mut(step.wrapping_sub(1)))
+        {
             s.state = state;
             if let Some(a) = agent_id {
                 s.agent_id = Some(a.to_string());
@@ -452,7 +496,9 @@ impl AgentRegistry {
 
     /// The chain step `agent_id` runs, if it is one: `(chain id, step, total)`.
     pub fn chain_step_of(&self, agent_id: &str) -> Option<(String, usize, usize)> {
-        self.chains_lock().values().flat_map(|c| c.steps.iter())
+        self.chains_lock()
+            .values()
+            .flat_map(|c| c.steps.iter())
             .find(|s| s.agent_id.as_deref() == Some(agent_id))
             .map(|s| (s.chain_id.clone(), s.step, s.total))
     }
@@ -463,7 +509,10 @@ impl AgentRegistry {
 
     /// Every step of every background chain, in chain then step order.
     pub fn chain_views(&self) -> Vec<ChainStepView> {
-        self.chains_lock().values().flat_map(|c| c.steps.iter().cloned()).collect()
+        self.chains_lock()
+            .values()
+            .flat_map(|c| c.steps.iter().cloned())
+            .collect()
     }
 
     /// Remember the full `tools` list `id` was dispatched with (empty =
@@ -593,7 +642,10 @@ impl AgentRegistry {
     pub async fn wait_stopped(&self, ids: &[String]) {
         let handles: Vec<JoinHandle<()>> = {
             let mut bg = self.bg_lock();
-            ids.iter().filter_map(|id| bg.remove(id)).map(|b| b.handle).collect()
+            ids.iter()
+                .filter_map(|id| bg.remove(id))
+                .map(|b| b.handle)
+                .collect()
         };
         for h in handles {
             let _ = h.await;
@@ -721,7 +773,9 @@ impl AgentRegistry {
             return Err(format!("no such agent: {id}"));
         };
         if !state.is_terminal() || state == AgentState::Interrupted {
-            return Err(format!("agent {id} is not continuable (state: {state_str})"));
+            return Err(format!(
+                "agent {id} is not continuable (state: {state_str})"
+            ));
         }
 
         let entry = {
@@ -731,7 +785,8 @@ impl AgentRegistry {
             } else {
                 let e = AgentEntry {
                     route: crate::worker_routing::RouteRecord {
-                        model: crate::agent::brief::front_matter_get(&brief, "model").filter(|s| s != "(inherit)"),
+                        model: crate::agent::brief::front_matter_get(&brief, "model")
+                            .filter(|s| s != "(inherit)"),
                         account: crate::agent::brief::front_matter_get(&brief, "account"),
                         source: crate::agent::brief::front_matter_get(&brief, "route_source"),
                         reason: crate::agent::brief::front_matter_get(&brief, "route_reason"),
@@ -777,17 +832,29 @@ impl AgentRegistry {
     ) -> Vec<OwnedSemaphorePermit> {
         let mut permits = vec![self.acquire_run().await];
         if let Some((id, limit)) = account {
-            let sem = self.account_semaphores.lock().unwrap_or_else(|e| e.into_inner())
+            let sem = self
+                .account_semaphores
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
                 .entry(id.to_owned())
                 .or_insert_with(|| Arc::new(Semaphore::new(limit.clamp(1, Semaphore::MAX_PERMITS))))
                 .clone();
-            permits.push(sem.acquire_owned().await.expect("agent semaphore never closed"));
+            permits.push(
+                sem.acquire_owned()
+                    .await
+                    .expect("agent semaphore never closed"),
+            );
         }
         if let Some(limit) = frontier {
-            let sem = self.frontier_semaphore.get_or_init(|| {
-                Arc::new(Semaphore::new(limit.clamp(1, Semaphore::MAX_PERMITS)))
-            });
-            permits.push(sem.clone().acquire_owned().await.expect("agent semaphore never closed"));
+            let sem = self
+                .frontier_semaphore
+                .get_or_init(|| Arc::new(Semaphore::new(limit.clamp(1, Semaphore::MAX_PERMITS))));
+            permits.push(
+                sem.clone()
+                    .acquire_owned()
+                    .await
+                    .expect("agent semaphore never closed"),
+            );
         }
         permits
     }
@@ -796,13 +863,21 @@ impl AgentRegistry {
         self.worker_ledger.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub(crate) fn record_worker_usage(&self, account: &str, model: &str, usage: &serde_json::Value) {
+    pub(crate) fn record_worker_usage(
+        &self,
+        account: &str,
+        model: &str,
+        usage: &serde_json::Value,
+    ) {
         let count = |key: &str| usage[key].as_u64().unwrap_or(0);
         let mut ledger = self.worker_ledger();
         let input = count("input_tokens");
         let output = count("output_tokens");
         ledger.total = ledger.total.saturating_add(input).saturating_add(output);
-        let row = ledger.usage.entry((account.into(), model.into())).or_default();
+        let row = ledger
+            .usage
+            .entry((account.into(), model.into()))
+            .or_default();
         row.input = row.input.saturating_add(input);
         row.output = row.output.saturating_add(output);
         row.cache_read = row.cache_read.saturating_add(count("cache_read_tokens"));
@@ -814,28 +889,56 @@ impl AgentRegistry {
     }
 
     pub(crate) fn trip_account(&self, account: &str) {
-        self.worker_ledger().down_until.insert(account.into(), Instant::now() + AUTH_COOLDOWN);
+        self.worker_ledger()
+            .down_until
+            .insert(account.into(), Instant::now() + AUTH_COOLDOWN);
     }
 
     /// Live (Running or Queued) workers routed to `account`/`model`: the
     /// load term of scored routing.
     pub(crate) fn running_on(&self, account: &str, model: &str) -> usize {
-        self.lock().iter()
+        self.lock()
+            .iter()
             .filter(|e| matches!(e.state, AgentState::Running | AgentState::Queued))
-            .filter(|e| e.route.account.as_deref() == Some(account) && e.route.model.as_deref() == Some(model))
+            .filter(|e| {
+                e.route.account.as_deref() == Some(account)
+                    && e.route.model.as_deref() == Some(model)
+            })
             .count()
     }
 
     pub(crate) fn account_down(&self, account: &str) -> bool {
-        self.worker_ledger().down_until.get(account).is_some_and(|until| *until > Instant::now())
+        self.worker_ledger()
+            .down_until
+            .get(account)
+            .is_some_and(|until| *until > Instant::now())
     }
 
-    pub(crate) fn remaining_tokens(&self, budget: &BudgetSection, account: &str, model: &str) -> Option<u64> {
+    pub(crate) fn remaining_tokens(
+        &self,
+        budget: &BudgetSection,
+        account: &str,
+        model: &str,
+    ) -> Option<u64> {
         let ledger = self.worker_ledger();
         let key = crate::worker_routing::model_label(account, model);
-        let model_remaining = budget.per_model_tokens.as_ref().and_then(|caps| caps.get(&key))
-            .map(|cap| cap.saturating_sub(ledger.usage.get(&(account.into(), model.into())).copied().unwrap_or_default().total()));
-        let run_remaining = budget.max_tokens_per_run.map(|cap| cap.saturating_sub(ledger.total));
+        let model_remaining = budget
+            .per_model_tokens
+            .as_ref()
+            .and_then(|caps| caps.get(&key))
+            .map(|cap| {
+                cap.saturating_sub(
+                    ledger
+                        .usage
+                        .get(&(account.into(), model.into()))
+                        .copied()
+                        .unwrap_or_default()
+                        .total(),
+                )
+            });
+        let run_remaining = budget
+            .max_tokens_per_run
+            .map(|cap| cap.saturating_sub(ledger.total));
         model_remaining.into_iter().chain(run_remaining).min()
     }
 
@@ -844,26 +947,41 @@ impl AgentRegistry {
         let mut accounts = BTreeMap::new();
         let mut model_totals = BTreeMap::new();
         for ((account, model), row) in &ledger.usage {
-            let usage = accounts.entry(account).or_insert_with(|| WorkerAccountUsage {
-                account: account.clone(),
-                total: WorkerTokens::default(),
-                models: Vec::new(),
-            });
+            let usage = accounts
+                .entry(account)
+                .or_insert_with(|| WorkerAccountUsage {
+                    account: account.clone(),
+                    total: WorkerTokens::default(),
+                    models: Vec::new(),
+                });
             let sum = &mut usage.total;
             sum.input = sum.input.saturating_add(row.input);
             sum.output = sum.output.saturating_add(row.output);
             sum.cache_read = sum.cache_read.saturating_add(row.cache_read);
             sum.cache_write = sum.cache_write.saturating_add(row.cache_write);
             usage.models.push((model.clone(), *row));
-            model_totals.insert(crate::worker_routing::model_label(account, model), row.total());
+            model_totals.insert(
+                crate::worker_routing::model_label(account, model),
+                row.total(),
+            );
         }
         WorkerUsage {
             total: ledger.total,
-            run_remaining: budget.max_tokens_per_run.map(|cap| cap.saturating_sub(ledger.total)),
+            run_remaining: budget
+                .max_tokens_per_run
+                .map(|cap| cap.saturating_sub(ledger.total)),
             accounts: accounts.into_values().collect(),
-            model_remaining: budget.per_model_tokens.iter().flatten().map(|(id, cap)| {
-                (id.clone(), cap.saturating_sub(model_totals.get(id).copied().unwrap_or(0)))
-            }).collect(),
+            model_remaining: budget
+                .per_model_tokens
+                .iter()
+                .flatten()
+                .map(|(id, cap)| {
+                    (
+                        id.clone(),
+                        cap.saturating_sub(model_totals.get(id).copied().unwrap_or(0)),
+                    )
+                })
+                .collect(),
         }
     }
 
@@ -880,28 +998,56 @@ impl AgentRegistry {
 
     /// A redacted console-only diagnostic can take precedence over the
     /// archived reason, e.g. a fallback after a blocked route.
-    pub(crate) fn record_route_with_note(&self, id: &str, route: RouteRecord, _routed: bool, note: Option<&str>) {
+    pub(crate) fn record_route_with_note(
+        &self,
+        id: &str,
+        route: RouteRecord,
+        _routed: bool,
+        note: Option<&str>,
+    ) {
         if let Some(entry) = self.lock().iter_mut().find(|e| e.id == id) {
             let changed = entry.route.model.is_some();
-            if route.model.is_some() && (entry.route.model != route.model || entry.route.account != route.account) {
-                if let Some(tx) = self.route_notices.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            if route.model.is_some()
+                && (entry.route.model != route.model || entry.route.account != route.account)
+            {
+                if let Some(tx) = self
+                    .route_notices
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                {
                     let mut route = route.clone();
                     if let Some(note) = note {
                         route.reason = Some(note.into());
                     }
-                    let _ = tx.send(WorkerRouteNotice { id: id.into(), route, changed });
+                    let _ = tx.send(WorkerRouteNotice {
+                        id: id.into(),
+                        route,
+                        changed,
+                    });
                 }
             }
             entry.route = route;
         }
     }
 
-    pub(crate) fn record_original_worktree(&self, id: &str, worktree: Option<crate::worktree::Worktree>) {
-        self.original_worktrees.lock().unwrap_or_else(|e| e.into_inner()).insert(id.into(), worktree);
+    pub(crate) fn record_original_worktree(
+        &self,
+        id: &str,
+        worktree: Option<crate::worktree::Worktree>,
+    ) {
+        self.original_worktrees
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id.into(), worktree);
     }
 
     pub(crate) fn original_worktree(&self, id: &str) -> Option<Option<crate::worktree::Worktree>> {
-        self.original_worktrees.lock().unwrap_or_else(|e| e.into_inner()).get(id).cloned()
+        self.original_worktrees
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+            .cloned()
     }
 
     pub(crate) fn is_closed(&self) -> bool {
@@ -988,23 +1134,35 @@ fn record_outcome_in_background(dir: PathBuf) {
         crate::note!("nanopi: debug: outcome: cannot resolve stats.db");
         return;
     };
-    let spawned = std::thread::Builder::new().name("outcome-record".into()).spawn(move || {
-        let Some(row) = crate::stats::outcome_archive::outcome_from_archive(&dir) else {
-            crate::note!("nanopi: debug: outcome: no terminal report in {}", dir.display());
-            return;
-        };
-        if cfg!(test) && !path.parent().is_some_and(|d| d.exists()) {
-            return; // the scratch home it belonged to is already gone
-        }
-        match crate::stats::tool_durations::Store::open_with_timeout(&path, Duration::from_secs(5)) {
-            Ok(mut store) => {
-                if let Err(e) = store.record_outcome(&row) {
-                    crate::note!("nanopi: debug: outcome record {}/{}: {e}", row.run, row.agent);
-                }
+    let spawned = std::thread::Builder::new()
+        .name("outcome-record".into())
+        .spawn(move || {
+            let Some(row) = crate::stats::outcome_archive::outcome_from_archive(&dir) else {
+                crate::note!(
+                    "nanopi: debug: outcome: no terminal report in {}",
+                    dir.display()
+                );
+                return;
+            };
+            if cfg!(test) && !path.parent().is_some_and(|d| d.exists()) {
+                return; // the scratch home it belonged to is already gone
             }
-            Err(e) => crate::note!("nanopi: debug: outcome store: {e}"),
-        }
-    });
+            match crate::stats::tool_durations::Store::open_with_timeout(
+                &path,
+                Duration::from_secs(5),
+            ) {
+                Ok(mut store) => {
+                    if let Err(e) = store.record_outcome(&row) {
+                        crate::note!(
+                            "nanopi: debug: outcome record {}/{}: {e}",
+                            row.run,
+                            row.agent
+                        );
+                    }
+                }
+                Err(e) => crate::note!("nanopi: debug: outcome store: {e}"),
+            }
+        });
     if let Err(e) = spawned {
         crate::note!("nanopi: debug: outcome thread: {e}");
     }
@@ -1067,16 +1225,30 @@ fn kill_group(pgid: u32) {
 #[cfg(target_os = "linux")]
 fn descendant_groups(root: libc::pid_t) -> Vec<libc::pid_t> {
     use std::collections::{HashMap, HashSet};
-    let Ok(dir) = std::fs::read_dir("/proc") else { return Vec::new() };
+    let Ok(dir) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
     // pid -> (ppid, pgrp)
     let mut procs: HashMap<libc::pid_t, (libc::pid_t, libc::pid_t)> = HashMap::new();
     for entry in dir.flatten() {
-        let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse::<libc::pid_t>().ok()) else { continue };
-        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else { continue };
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|n| n.parse::<libc::pid_t>().ok())
+        else {
+            continue;
+        };
+        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
         // "pid (comm) S ppid pgrp ..." — comm may contain spaces/parens.
-        let Some(rest) = stat.rsplit_once(") ").map(|(_, r)| r) else { continue };
+        let Some(rest) = stat.rsplit_once(") ").map(|(_, r)| r) else {
+            continue;
+        };
         let mut f = rest.split_whitespace();
-        let (Some(_state), Some(ppid), Some(pgrp)) = (f.next(), f.next(), f.next()) else { continue };
+        let (Some(_state), Some(ppid), Some(pgrp)) = (f.next(), f.next(), f.next()) else {
+            continue;
+        };
         if let (Ok(ppid), Ok(pgrp)) = (ppid.parse(), pgrp.parse()) {
             procs.insert(pid, (ppid, pgrp));
         }

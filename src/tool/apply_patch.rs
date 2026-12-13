@@ -96,12 +96,17 @@ pub(crate) fn parse_files(entries: &[Value]) -> Result<Vec<(String, PatchOp)>, S
             let content = v
                 .as_str()
                 .ok_or_else(|| format!("files[{i}].add must be a string of file content"))?;
-            ops.push(("add", PatchOp::Add { content: content.to_string() }));
+            ops.push((
+                "add",
+                PatchOp::Add {
+                    content: content.to_string(),
+                },
+            ));
         }
         if let Some(v) = obj.get("update") {
-            let updates = v
-                .as_array()
-                .ok_or_else(|| format!("files[{i}].update must be an array of {{oldText, newText}} hunks"))?;
+            let updates = v.as_array().ok_or_else(|| {
+                format!("files[{i}].update must be an array of {{oldText, newText}} hunks")
+            })?;
             if updates.is_empty() {
                 return Err(format!("files[{i}].update: at least one hunk is required"));
             }
@@ -236,7 +241,10 @@ pub(crate) fn apply_located(original: &str, located: &[LocatedHunk]) -> String {
     let mut out = String::with_capacity(original.len());
     let mut cursor = 0usize;
     for hunk in located {
-        debug_assert!(hunk.at >= cursor, "hunks must be sorted and non-overlapping");
+        debug_assert!(
+            hunk.at >= cursor,
+            "hunks must be sorted and non-overlapping"
+        );
         debug_assert_eq!(&original[hunk.at..hunk.at + hunk.old.len()], hunk.old);
         out.push_str(&original[cursor..hunk.at]);
         out.push_str(&hunk.new);
@@ -260,7 +268,9 @@ pub(crate) fn locate_hunks(
     let mut located: Vec<LocatedHunk> = Vec::new();
     for (i, (old, new)) in hunks.iter().enumerate() {
         if old.is_empty() {
-            return Err(format!("{path}: hunk {i} has empty oldText — use add for new files"));
+            return Err(format!(
+                "{path}: hunk {i} has empty oldText — use add for new files"
+            ));
         }
         // Accept the common "context line without its newline" spelling:
         // a single-line hunk also matches at end-of-file / before \n.
@@ -292,7 +302,9 @@ pub(crate) fn locate_hunks(
             let a_prev = prev.at..prev.at + prev.old.len();
             let a_new = at..at + matched.len();
             if a_prev.start < a_new.end && a_new.start < a_prev.end {
-                return Err(format!("{path}: hunk {i} overlaps hunk {pi} — split or merge them"));
+                return Err(format!(
+                    "{path}: hunk {i} overlaps hunk {pi} — split or merge them"
+                ));
             }
         }
         located.push(LocatedHunk {
@@ -334,7 +346,9 @@ pub(crate) fn read_plan_inputs(
             }
             // A not-yet-existing add contributes no content; every
             // other read error fails the patch.
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && matches!(op, PatchOp::Add { .. }) => {}
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    && matches!(op, PatchOp::Add { .. }) => {}
             Err(e) => return Err(format!("cannot read {path}: {e}")),
         }
     }
@@ -540,10 +554,9 @@ fn commit_staged(
             match s.original.clone() {
                 Some(bytes) => {
                     if let Err(e) = file_state::atomic_write(&s.target, &bytes) {
-                        report.residual.push((
-                            s.requested.clone(),
-                            format!("delete not rolled back: {e}"),
-                        ));
+                        report
+                            .residual
+                            .push((s.requested.clone(), format!("delete not rolled back: {e}")));
                     } else {
                         report.rolled_back.push(s.requested.clone());
                     }
@@ -559,10 +572,9 @@ fn commit_staged(
             match s.original.clone() {
                 Some(bytes) => {
                     if let Err(e) = file_state::atomic_write(&s.target, &bytes) {
-                        report.residual.push((
-                            s.requested.clone(),
-                            format!("update not rolled back: {e}"),
-                        ));
+                        report
+                            .residual
+                            .push((s.requested.clone(), format!("update not rolled back: {e}")));
                     } else {
                         file_state::global().update(&s.target);
                         report.rolled_back.push(s.requested.clone());
@@ -599,7 +611,10 @@ pub(crate) fn format_commit_report(report: &CommitReport) -> String {
         return out;
     }
     out.push_str(&format!("patch failed: {}\n", report.error));
-    out.push_str(&format!("applied then rolled back: {}\n", list(&report.rolled_back)));
+    out.push_str(&format!(
+        "applied then rolled back: {}\n",
+        list(&report.rolled_back)
+    ));
     if !report.residual.is_empty() {
         out.push_str("failed to roll back (residual, files are NEW):\n");
         for (path, why) in &report.residual {
@@ -702,8 +717,8 @@ impl Tool for ApplyPatchTool {
         let mut seen: BTreeMap<PathBuf, String> = BTreeMap::new();
         let mut resolved_paths: Vec<(String, PathBuf)> = Vec::new();
         for (requested, _op) in &ops {
-            let resolved = crate::tool::resolve_in_cwd(&ctx.cwd, requested)
-                .map_err(ToolError::Execution)?;
+            let resolved =
+                crate::tool::resolve_in_cwd(&ctx.cwd, requested).map_err(ToolError::Execution)?;
             if let Some(first_spelling) = seen.get(&resolved) {
                 return Err(ToolError::Execution(format!(
                     "duplicate or aliased path in one patch: {requested:?} and \
@@ -762,7 +777,11 @@ impl Tool for ApplyPatchTool {
                         content.lines().count()
                     ));
                 }
-                PlannedOp::Update { original, content, hunks } => {
+                PlannedOp::Update {
+                    original,
+                    content,
+                    hunks,
+                } => {
                     let (removed, added) = count_changed_lines(original, content);
                     preview.push_str(&format!(
                         "~ {}: {} hunk(s), -{removed} +{added} lines\n",

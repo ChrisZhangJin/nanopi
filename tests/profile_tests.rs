@@ -58,22 +58,35 @@ fn profiles_switch_stay_isolated_and_persist() {
         profile::persist_in(h, "work").unwrap();
         let c = load_after_restart(h, cwd.path());
         let ep = profile::resolve_endpoint(&c, |_| None).unwrap();
-        assert_eq!((ep.model.as_str(), ep.api_key.as_str()), ("work-model", "k-work"));
+        assert_eq!(
+            (ep.model.as_str(), ep.api_key.as_str()),
+            ("work-model", "k-work")
+        );
         assert_eq!(ep.base_url, "https://work.example/v1");
         assert_eq!(c.agent_config().max_turns, 7);
 
         profile::persist_in(h, "local").unwrap();
         let c = load_after_restart(h, cwd.path());
         let ep = profile::resolve_endpoint(&c, |_| None).unwrap();
-        assert_eq!((ep.model.as_str(), ep.api_key.as_str()), ("local-model", "k-local"));
+        assert_eq!(
+            (ep.model.as_str(), ep.api_key.as_str()),
+            ("local-model", "k-local")
+        );
         assert_eq!(ep.base_url, "http://localhost:11434/v1");
-        assert_ne!(c.agent_config().max_turns, 7, "work's [agent] setting must not leak into local");
+        assert_ne!(
+            c.agent_config().max_turns,
+            7,
+            "work's [agent] setting must not leak into local"
+        );
     }
 
     // Persisted: a "restart" still lands on local; --profile overrides it
     // for one run without changing what is saved.
     assert_eq!(profile::resolve_startup(h, None, None).unwrap().0, "local");
-    assert_eq!(profile::resolve_startup(h, Some("work"), None).unwrap().0, "work");
+    assert_eq!(
+        profile::resolve_startup(h, Some("work"), None).unwrap().0,
+        "work"
+    );
     assert_eq!(profile::read_persisted_in(h).as_deref(), Some("local"));
     assert!(profile::resolve_startup(h, Some("missing"), None).is_err());
 
@@ -105,9 +118,19 @@ fn switch_redirects_load_config() {
     assert_eq!(model().as_deref(), Some("local-model"));
     profile::switch("work").unwrap();
     assert_eq!(model().as_deref(), Some("work-model"));
-    assert!(profile::switch("missing").is_err(), "unknown profile is refused");
-    assert_eq!(profile::current(), "work", "a failed switch changes nothing");
-    assert_eq!(profile::read_persisted_in(home.path()).as_deref(), Some("work"));
+    assert!(
+        profile::switch("missing").is_err(),
+        "unknown profile is refused"
+    );
+    assert_eq!(
+        profile::current(),
+        "work",
+        "a failed switch changes nothing"
+    );
+    assert_eq!(
+        profile::read_persisted_in(home.path()).as_deref(),
+        Some("work")
+    );
 
     profile::switch(profile::DEFAULT).unwrap();
     assert_eq!(model().as_deref(), Some("legacy-model"));

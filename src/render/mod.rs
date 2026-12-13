@@ -11,7 +11,10 @@
 pub(crate) fn agent_preview(args: &serde_json::Value) -> Option<String> {
     // single: `<agent>: <first ~60 chars of task>`
     if let Some(task) = args.get("task").and_then(|v| v.as_str()) {
-        let agent = args.get("agent").and_then(|v| v.as_str()).unwrap_or("agent");
+        let agent = args
+            .get("agent")
+            .and_then(|v| v.as_str())
+            .unwrap_or("agent");
         return Some(format!("{agent}: {}", agent_one_line(task, 60)));
     }
     // parallel: `parallel xN: agentA, agentB, ...`
@@ -24,10 +27,7 @@ pub(crate) fn agent_preview(args: &serde_json::Value) -> Option<String> {
     }
     // chain: `chain: agentA -> agentB -> ...`
     if let Some(chain) = args.get("chain").and_then(|v| v.as_array()) {
-        return Some(format!(
-            "chain: {}",
-            agent_names(chain).join(" -> ")
-        ));
+        return Some(format!("chain: {}", agent_names(chain).join(" -> ")));
     }
     None
 }

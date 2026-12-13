@@ -1,6 +1,10 @@
 use crate::mode::tui::*;
 
-pub(in crate::mode::tui) fn handle_loop_cmd(term: &mut Term, app: &mut App, cmd: crate::loops::LoopCmd) -> Result<()> {
+pub(in crate::mode::tui) fn handle_loop_cmd(
+    term: &mut Term,
+    app: &mut App,
+    cmd: crate::loops::LoopCmd,
+) -> Result<()> {
     use crate::loops::{LoopCmd, LoopState, Pace};
     match cmd {
         LoopCmd::Status => {
@@ -12,7 +16,11 @@ pub(in crate::mode::tui) fn handle_loop_cmd(term: &mut Term, app: &mut App, cmd:
             Some(l) => {
                 let _ = crate::loops::take_wakeup();
                 let _ = crate::loops::take_stop_request();
-                goal_line(term, &format!("⟳ loop stopped after {} iteration(s)", l.iterations), Color::Magenta)?;
+                goal_line(
+                    term,
+                    &format!("⟳ loop stopped after {} iteration(s)", l.iterations),
+                    Color::Magenta,
+                )?;
             }
             None => goal_line(term, "No loop running", Color::DarkGray)?,
         },
@@ -52,16 +60,28 @@ pub(in crate::mode::tui) fn handle_loop_cmd(term: &mut Term, app: &mut App, cmd:
 }
 
 /// `/new`, `/resume`, fork: a goal, loop or scheduled task belongs to its conversation.
-pub(in crate::mode::tui) fn end_goal_and_loop(term: &mut Term, app: &mut App, why: &str) -> Result<()> {
+pub(in crate::mode::tui) fn end_goal_and_loop(
+    term: &mut Term,
+    app: &mut App,
+    why: &str,
+) -> Result<()> {
     abort_goal_eval(app);
     app.goal_gen += 1;
     if app.goal_prep.take().is_some() {
         close_open_ask_user(app);
-        goal_line(term, &format!("Goal alignment cancelled ({why})"), Color::Magenta)?;
+        goal_line(
+            term,
+            &format!("Goal alignment cancelled ({why})"),
+            Color::Magenta,
+        )?;
     }
     app.goal_kickoff = None;
     if let Some(g) = app.goal.take() {
-        goal_line(term, &format!("Goal cleared ({why}): {}", g.condition), Color::Magenta)?;
+        goal_line(
+            term,
+            &format!("Goal cleared ({why}): {}", g.condition),
+            Color::Magenta,
+        )?;
     }
     if app.loop_state.take().is_some() {
         let _ = crate::loops::take_wakeup();
@@ -71,14 +91,23 @@ pub(in crate::mode::tui) fn end_goal_and_loop(term: &mut Term, app: &mut App, wh
     // Scheduled tasks belong to their conversation too.
     let n = app.schedule.cancel_all();
     if n > 0 {
-        goal_line(term, &format!("⏲ {n} scheduled task(s) dropped ({why})"), Color::Magenta)?;
+        goal_line(
+            term,
+            &format!("⏲ {n} scheduled task(s) dropped ({why})"),
+            Color::Magenta,
+        )?;
     }
     app.schedule_turn = false;
     Ok(())
 }
 
 /// A loop iteration ended: schedule the next one, or end the loop.
-pub(in crate::mode::tui) fn after_loop_iteration(term: &mut Term, app: &mut App, cancelled: bool, error: Option<&str>) -> Result<()> {
+pub(in crate::mode::tui) fn after_loop_iteration(
+    term: &mut Term,
+    app: &mut App,
+    cancelled: bool,
+    error: Option<&str>,
+) -> Result<()> {
     // `stop_loop`, from any turn — an iteration, or the user asking for
     // it in chat.
     if let Some(reason) = crate::loops::take_stop_request() {
@@ -86,7 +115,14 @@ pub(in crate::mode::tui) fn after_loop_iteration(term: &mut Term, app: &mut App,
         let _ = crate::loops::take_wakeup();
         if let Some(l) = app.loop_state.take() {
             let why = reason.map(|r| format!(" — {r}")).unwrap_or_default();
-            return goal_line(term, &format!("⟳ loop ended by the model after {} iteration(s){why}", l.iterations), Color::Magenta);
+            return goal_line(
+                term,
+                &format!(
+                    "⟳ loop ended by the model after {} iteration(s){why}",
+                    l.iterations
+                ),
+                Color::Magenta,
+            );
         }
         return Ok(());
     }
@@ -102,31 +138,51 @@ pub(in crate::mode::tui) fn after_loop_iteration(term: &mut Term, app: &mut App,
         let n = l.iterations;
         app.loop_state = None;
         let _ = crate::loops::take_wakeup();
-        return goal_line(term, &format!("⟳ loop stopped: iteration {n} was interrupted"), Color::Magenta);
+        return goal_line(
+            term,
+            &format!("⟳ loop stopped: iteration {n} was interrupted"),
+            Color::Magenta,
+        );
     }
     if let Some(e) = error {
         dim_line(term, &format!("⟳ iteration {} failed: {e}", l.iterations))?;
     }
     match l.pace {
         crate::loops::Pace::Fixed(_) => {
-            let left = l.next_fire.map(|t| t.saturating_duration_since(now)).unwrap_or_default();
-            dim_line(term, &format!("⟳ next iteration in {}", crate::goal::format_duration(left)))
+            let left = l
+                .next_fire
+                .map(|t| t.saturating_duration_since(now))
+                .unwrap_or_default();
+            dim_line(
+                term,
+                &format!("⟳ next iteration in {}", crate::goal::format_duration(left)),
+            )
         }
         crate::loops::Pace::SelfPaced => {
             let req = crate::loops::take_wakeup();
             if l.after_self_paced_iteration(req, now) {
-                let left = l.next_fire.map(|t| t.saturating_duration_since(now)).unwrap_or_default();
+                let left = l
+                    .next_fire
+                    .map(|t| t.saturating_duration_since(now))
+                    .unwrap_or_default();
                 let reason = l.last_reason.clone().unwrap_or_default();
                 dim_line(
                     term,
-                    &format!("⟳ next iteration in {} — {reason}", crate::loops::human(std::time::Duration::from_secs(left.as_secs()))),
+                    &format!(
+                        "⟳ next iteration in {} — {reason}",
+                        crate::loops::human(std::time::Duration::from_secs(left.as_secs()))
+                    ),
                 )
             } else {
                 let n = l.iterations;
                 let reason = l.last_reason.clone();
                 app.loop_state = None;
                 let why = reason.map(|r| format!(" — {r}")).unwrap_or_default();
-                goal_line(term, &format!("⟳ loop ended after {n} iteration(s){why}"), Color::Magenta)
+                goal_line(
+                    term,
+                    &format!("⟳ loop ended after {n} iteration(s){why}"),
+                    Color::Magenta,
+                )
             }
         }
     }
@@ -136,12 +192,14 @@ pub(in crate::mode::tui) fn after_loop_iteration(term: &mut Term, app: &mut App,
 /// provider errors.
 pub(in crate::mode::tui) const MAX_TURN_RETRIES: u32 = 2;
 /// Longest wait before an automatic turn retry.
-pub(in crate::mode::tui) const TURN_RETRY_CAP: std::time::Duration = std::time::Duration::from_secs(60);
+pub(in crate::mode::tui) const TURN_RETRY_CAP: std::time::Duration =
+    std::time::Duration::from_secs(60);
 pub(in crate::mode::tui) const TURN_RETRY_NOTE_PREFIX: &str = "provider unavailable — retrying in ";
 /// Sent as the retry turn. The failed turn already put the user's
 /// message (and any finished tool rounds) into context, so the retry
 /// continues from there instead of repeating the message.
-pub(in crate::mode::tui) const TURN_RETRY_NUDGE: &str = "[The previous request failed with a temporary provider error and is being \
+pub(in crate::mode::tui) const TURN_RETRY_NUDGE: &str =
+    "[The previous request failed with a temporary provider error and is being \
      retried automatically. Continue where you left off; if you had not started yet, respond to \
      my last message above.]";
 
@@ -205,13 +263,22 @@ pub(in crate::mode::tui) fn turn_retry_hint(e: &str) -> Option<std::time::Durati
 
 /// Decide whether a failed turn is retried, given the retries already
 /// spent on this prompt.
-pub(in crate::mode::tui) fn plan_turn_retry(e: &str, done: u32, now: std::time::Instant) -> Option<TurnRetry> {
+pub(in crate::mode::tui) fn plan_turn_retry(
+    e: &str,
+    done: u32,
+    now: std::time::Instant,
+) -> Option<TurnRetry> {
     if done >= MAX_TURN_RETRIES || !turn_error_is_transient(e) {
         return None;
     }
     let attempt = done + 1;
-    let d = turn_retry_hint(e).unwrap_or_else(|| crate::goal::retry_delay(attempt)).min(TURN_RETRY_CAP);
-    Some(TurnRetry { at: now + d, attempt })
+    let d = turn_retry_hint(e)
+        .unwrap_or_else(|| crate::goal::retry_delay(attempt))
+        .min(TURN_RETRY_CAP);
+    Some(TurnRetry {
+        at: now + d,
+        attempt,
+    })
 }
 
 pub(in crate::mode::tui) fn turn_retry_note(r: &TurnRetry, now: std::time::Instant) -> String {
@@ -245,13 +312,19 @@ pub(in crate::mode::tui) async fn after_goal_turn(
     error: Option<String>,
 ) -> Result<()> {
     use crate::goal::{classify_error, retry_delay, ErrorKind, MAX_RETRIES};
-    let Some(g) = app.goal.as_mut() else { return Ok(()) };
+    let Some(g) = app.goal.as_mut() else {
+        return Ok(());
+    };
     if g.paused.is_some() {
         return Ok(());
     }
     if cancelled {
         g.paused = Some("the turn was interrupted".into());
-        return goal_line(term, "◎ goal paused (turn interrupted) — send a message to resume, or /goal clear", Color::Yellow);
+        return goal_line(
+            term,
+            "◎ goal paused (turn interrupted) — send a message to resume, or /goal clear",
+            Color::Yellow,
+        );
     }
     if let Some(e) = error {
         match classify_error(&e) {
@@ -259,8 +332,15 @@ pub(in crate::mode::tui) async fn after_goal_turn(
                 let c = g.condition.clone();
                 app.goal = None;
                 app.goal_gen += 1;
-                goal_line(term, &format!("Goal cleared after an unrecoverable error: {e}"), Color::Red)?;
-                return dim_line(term, &format!("  goal was: {c} — fix the cause, then run /goal again to continue"));
+                goal_line(
+                    term,
+                    &format!("Goal cleared after an unrecoverable error: {e}"),
+                    Color::Red,
+                )?;
+                return dim_line(
+                    term,
+                    &format!("  goal was: {c} — fix the cause, then run /goal again to continue"),
+                );
             }
             ErrorKind::Pause => {
                 g.paused = Some(format!("error: {e}"));
@@ -277,7 +357,11 @@ pub(in crate::mode::tui) async fn after_goal_turn(
                 g.last_reason = Some(format!("the last turn failed: {e}"));
                 return goal_line(
                     term,
-                    &format!("◎ Goal still active — retrying in {} ({}/{MAX_RETRIES})", crate::goal::format_duration(d), g.retries),
+                    &format!(
+                        "◎ Goal still active — retrying in {} ({}/{MAX_RETRIES})",
+                        crate::goal::format_duration(d),
+                        g.retries
+                    ),
                     Color::Yellow,
                 );
             }
@@ -287,13 +371,22 @@ pub(in crate::mode::tui) async fn after_goal_turn(
     // turn, which is judged when it ends.
     let live = live_agents(crate::agent_registry::global().as_deref());
     if live > 0 {
-        return dim_line(term, &format!("◎ goal check deferred: {} still running", agents_phrase(live)));
+        return dim_line(
+            term,
+            &format!(
+                "◎ goal check deferred: {} still running",
+                agents_phrase(live)
+            ),
+        );
     }
     spawn_goal_eval(app, agent_slot).await;
     Ok(())
 }
 
-pub(in crate::mode::tui) async fn spawn_goal_eval(app: &mut App, agent_slot: &Arc<Mutex<Option<Agent>>>) {
+pub(in crate::mode::tui) async fn spawn_goal_eval(
+    app: &mut App,
+    agent_slot: &Arc<Mutex<Option<Agent>>>,
+) {
     let Some(g) = app.goal.as_ref() else { return };
     let condition = g.condition.clone();
     let generation = g.generation;
@@ -315,11 +408,20 @@ pub(in crate::mode::tui) async fn spawn_goal_eval(app: &mut App, agent_slot: &Ar
         )
     };
     // The evaluator can run on a cheaper model of the same endpoint.
-    let model = std::env::var("NANOPI_GOAL_MODEL").ok().filter(|m| !m.trim().is_empty()).unwrap_or(model);
+    let model = std::env::var("NANOPI_GOAL_MODEL")
+        .ok()
+        .filter(|m| !m.trim().is_empty())
+        .unwrap_or(model);
     let provider = session_provider(app, &base_url, &api_key, &model);
     let tool_calls = app.turn_tool_calls;
     app.goal_eval = Some(tokio::spawn(async move {
-        let r = crate::goal::evaluate_with(provider.as_ref(), &condition, agreement.as_ref(), &transcript).await;
+        let r = crate::goal::evaluate_with(
+            provider.as_ref(),
+            &condition,
+            agreement.as_ref(),
+            &transcript,
+        )
+        .await;
         (generation, tool_calls, blocked, r)
     }));
     app.status_note = Some("◎ checking the goal…".into());
@@ -365,8 +467,12 @@ pub(in crate::mode::tui) async fn poll_goal_and_loop(
             if app.status_note.as_deref() == Some("◎ checking the goal…") {
                 app.status_note = None;
             }
-            let Ok((generation, tool_calls, blocked, result)) = task.await else { return Ok(None) };
-            let Some(g) = app.goal.as_mut() else { return Ok(None) };
+            let Ok((generation, tool_calls, blocked, result)) = task.await else {
+                return Ok(None);
+            };
+            let Some(g) = app.goal.as_mut() else {
+                return Ok(None);
+            };
             // Replaced or cleared meanwhile, or the user already started
             // another turn (judged when it ends).
             if g.generation != generation || !idle {
@@ -383,7 +489,11 @@ pub(in crate::mode::tui) async fn poll_goal_and_loop(
                     g.turns_evaluated += 1;
                     g.retries = 0;
                     g.last_reason = Some(eval.reason.clone());
-                    let reason = if eval.reason.is_empty() { "(no reason given)".to_string() } else { eval.reason.clone() };
+                    let reason = if eval.reason.is_empty() {
+                        "(no reason given)".to_string()
+                    } else {
+                        eval.reason.clone()
+                    };
                     match eval.verdict {
                         Verdict::Met | Verdict::Impossible => {
                             let achieved = eval.verdict == Verdict::Met;
@@ -398,9 +508,17 @@ pub(in crate::mode::tui) async fn poll_goal_and_loop(
                                 tokens: g.spent(usage_tokens(&app.usage)),
                             };
                             if achieved {
-                                goal_line(term, &format!("◎ Goal achieved: {}", g.condition), Color::Green)?;
+                                goal_line(
+                                    term,
+                                    &format!("◎ Goal achieved: {}", g.condition),
+                                    Color::Green,
+                                )?;
                             } else {
-                                goal_line(term, &format!("◎ Goal failed — judged impossible: {}", g.condition), Color::Red)?;
+                                goal_line(
+                                    term,
+                                    &format!("◎ Goal failed — judged impossible: {}", g.condition),
+                                    Color::Red,
+                                )?;
                             }
                             dim_line(
                                 term,
@@ -432,9 +550,15 @@ pub(in crate::mode::tui) async fn poll_goal_and_loop(
                             )?;
                         }
                         Verdict::NotMet => {
-                            g.no_progress = if tool_calls == 0 { g.no_progress + 1 } else { 0 };
+                            g.no_progress = if tool_calls == 0 {
+                                g.no_progress + 1
+                            } else {
+                                0
+                            };
                             if g.no_progress >= NO_PROGRESS_LIMIT {
-                                g.paused = Some(format!("{NO_PROGRESS_LIMIT} turns in a row without tool use"));
+                                g.paused = Some(format!(
+                                    "{NO_PROGRESS_LIMIT} turns in a row without tool use"
+                                ));
                                 goal_line(
                                     term,
                                     &format!("◎ goal paused: {NO_PROGRESS_LIMIT} turns in a row made no progress (no tool use)"),
@@ -465,7 +589,9 @@ pub(in crate::mode::tui) async fn poll_goal_and_loop(
         || app.account_editor.is_some()
         || app.backup_prompt.is_some()
         || app.backup_import.is_some()
-        || app.profile_editor.is_some() || app.account_panel.is_some() || app.profile_picker.is_some()
+        || app.profile_editor.is_some()
+        || app.account_panel.is_some()
+        || app.profile_picker.is_some()
         || app.summarize_task.is_some()
         || app.command_task.is_some()
         || app.pending_fork.is_some()
@@ -509,7 +635,11 @@ pub(in crate::mode::tui) async fn poll_goal_and_loop(
     match poll_loop(app, now, want_tool) {
         LoopPoll::Fire(text) => Ok(Some(text)),
         LoopPoll::Expired(n) => {
-            goal_line(term, &format!("⟳ loop expired after 7 days ({n} iterations)"), Color::Magenta)?;
+            goal_line(
+                term,
+                &format!("⟳ loop expired after 7 days ({n} iterations)"),
+                Color::Magenta,
+            )?;
             Ok(None)
         }
         LoopPoll::Nothing => Ok(None),
@@ -520,7 +650,10 @@ pub(in crate::mode::tui) async fn poll_goal_and_loop(
 /// is not writing (a draft or a key within the last few seconds holds
 /// it, like agent reports: [`App::hold_unsolicited`]). Marks the turn
 /// as a scheduled one, which runs unattended.
-pub(in crate::mode::tui) fn take_due_scheduled(app: &mut App, now: std::time::Instant) -> Option<String> {
+pub(in crate::mode::tui) fn take_due_scheduled(
+    app: &mut App,
+    now: std::time::Instant,
+) -> Option<String> {
     if app.hold_unsolicited(now) {
         return None;
     }
@@ -540,9 +673,15 @@ pub(in crate::mode::tui) enum LoopPoll {
 /// The `/loop` part of the idle tick: expire it, or fire an iteration
 /// that is due — unless the user is writing ([`App::hold_unsolicited`]),
 /// in which case it stays due and fires once the editor is quiet.
-pub(in crate::mode::tui) fn poll_loop(app: &mut App, now: std::time::Instant, want_tool: bool) -> LoopPoll {
+pub(in crate::mode::tui) fn poll_loop(
+    app: &mut App,
+    now: std::time::Instant,
+    want_tool: bool,
+) -> LoopPoll {
     let hold = app.hold_unsolicited(now);
-    let Some(l) = app.loop_state.as_mut() else { return LoopPoll::Nothing };
+    let Some(l) = app.loop_state.as_mut() else {
+        return LoopPoll::Nothing;
+    };
     if l.expired(now) {
         let n = l.iterations;
         app.loop_state = None;
@@ -569,11 +708,17 @@ pub(in crate::mode::tui) fn poll_loop(app: &mut App, now: std::time::Instant, wa
 /// Keep `schedule_wakeup` on the agent exactly while a self-paced loop
 /// runs. Re-checked every idle tick because `/model`, `/reload` and
 /// profile switches rebuild the agent's tool set.
-pub(in crate::mode::tui) fn sync_wakeup_tool(app: &mut App, agent_slot: &Arc<Mutex<Option<Agent>>>, pace: Option<crate::loops::Pace>) {
+pub(in crate::mode::tui) fn sync_wakeup_tool(
+    app: &mut App,
+    agent_slot: &Arc<Mutex<Option<Agent>>>,
+    pace: Option<crate::loops::Pace>,
+) {
     if pace.is_none() && !app.wakeup_tool_on {
         return;
     }
-    let Ok(mut guard) = agent_slot.try_lock() else { return };
+    let Ok(mut guard) = agent_slot.try_lock() else {
+        return;
+    };
     let Some(a) = guard.as_mut() else { return };
     if crate::loops::sync_tools(&mut a.registry, pace) {
         a.context.tools = a.registry.all_specs();
@@ -592,8 +737,14 @@ pub(in crate::mode::tui) fn sync_wakeup_tool(app: &mut App, agent_slot: &Arc<Mut
 /// Refresh the per-agent timeline caches for this tick and publish each
 /// live view into the strip (`watchdog::poll_timelines`). A worker with no
 /// timeline keeps `live: None`, so the legacy text applies (T20).
-pub(in crate::mode::tui) fn poll_agent_timelines(app: &mut App, snapshot: &[crate::agent_registry::AgentEntry]) {
-    let visible: std::collections::HashSet<String> = app.agents_view.agents().iter()
+pub(in crate::mode::tui) fn poll_agent_timelines(
+    app: &mut App,
+    snapshot: &[crate::agent_registry::AgentEntry],
+) {
+    let visible: std::collections::HashSet<String> = app
+        .agents_view
+        .agents()
+        .iter()
         .filter(|a| !a.state.is_terminal())
         .map(|a| a.id.clone())
         .collect();
@@ -610,8 +761,11 @@ pub(in crate::mode::tui) fn poll_agent_timelines(app: &mut App, snapshot: &[crat
     }
     if let Some(p) = app.agent_panel.as_mut() {
         p.view.watch_note = app.watchdog.info_line(&p.view.id);
-        p.view.tool_expect = snapshot.iter().any(|e| e.id == p.view.id && !e.state.is_terminal())
-            .then(|| app.watchdog.expect_line(&p.view.id)).flatten();
+        p.view.tool_expect = snapshot
+            .iter()
+            .any(|e| e.id == p.view.id && !e.state.is_terminal())
+            .then(|| app.watchdog.expect_line(&p.view.id))
+            .flatten();
     }
 }
 
@@ -632,8 +786,12 @@ pub(in crate::mode::tui) fn poll_watchdog(
             app.session_conn = Some((a.model.clone(), a.base_url.clone(), a.api_key.clone()));
         }
     }
-    let snap = crate::agent_registry::global().map(|r| r.snapshot()).unwrap_or_default();
-    let idle_secs = std::env::var("NANOPI_STREAM_IDLE_TIMEOUT_SECS").ok().and_then(|v| v.trim().parse::<u64>().ok());
+    let snap = crate::agent_registry::global()
+        .map(|r| r.snapshot())
+        .unwrap_or_default();
+    let idle_secs = std::env::var("NANOPI_STREAM_IDLE_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok());
     // A line still waiting for an idle prompt belongs to an agent that may
     // have ended meanwhile: its old notice is dropped, not printed late.
     crate::watchdog::drop_ended_lines(&mut app.agent_watch_lines, &snap);
@@ -643,14 +801,22 @@ pub(in crate::mode::tui) fn poll_watchdog(
     // The strip's watchdog row shows the newest result, or a heartbeat
     // after a real scan that found nothing. Display only: the lines below
     // and the orchestrator notes are unchanged.
-    if !snap.iter().any(|e| e.state == crate::agent_registry::AgentState::Running) {
+    if !snap
+        .iter()
+        .any(|e| e.state == crate::agent_registry::AgentState::Running)
+    {
         // Nothing running: the row hides, and a later run starts afresh.
         *app.agents_view.watch_mut() = Default::default();
     } else if app.watchdog.scan_at() != scanned_before {
-        let checked = snap.iter().filter(|e| e.state == crate::agent_registry::AgentState::Running).count();
+        let checked = snap
+            .iter()
+            .filter(|e| e.state == crate::agent_registry::AgentState::Running)
+            .count();
         let clock = chrono::Local::now().format("%H:%M").to_string();
         let (info, active) = (app.watchdog.first_info(), app.watchdog.has_findings());
-        app.agents_view.watch_mut().record(&out.lines, info, active, checked, now, &clock);
+        app.agents_view
+            .watch_mut()
+            .record(&out.lines, info, active, checked, now, &clock);
     }
     for ((text, tone), agent) in out.lines.into_iter().zip(out.line_agents) {
         let colour = match tone {

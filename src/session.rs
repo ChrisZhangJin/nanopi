@@ -1035,7 +1035,9 @@ pub(crate) fn active_target(dir: &Path, value: &str) -> PathBuf {
     if let Some(name) = path.file_name() {
         let parent = path.parent().unwrap_or(Path::new(""));
         if (parent.as_os_str().is_empty() || parent.file_name().is_some_and(|p| p == "sessions"))
-            && name.to_str().and_then(|n| n.strip_suffix(".jsonl"))
+            && name
+                .to_str()
+                .and_then(|n| n.strip_suffix(".jsonl"))
                 .is_some_and(|id| validate_session_id(id).is_ok())
         {
             return dir.join(name);

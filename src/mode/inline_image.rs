@@ -109,7 +109,11 @@ fn query_terminal_name(timeout: std::time::Duration) -> Option<String> {
         if left.is_zero() {
             break;
         }
-        let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
         // SAFETY: one valid pollfd for a borrowed, open descriptor.
         let ready = unsafe { libc::poll(&mut pfd, 1, left.as_millis().clamp(1, 1000) as i32) };
         if ready <= 0 {
@@ -164,7 +168,10 @@ pub(super) fn init_support() -> &'static Support {
 pub(super) fn support() -> Support {
     match SUPPORT.get() {
         Some(s) => s.clone(),
-        None => detect(|key| std::env::var_os(key), std::io::IsTerminal::is_terminal(&std::io::stdout())),
+        None => detect(
+            |key| std::env::var_os(key),
+            std::io::IsTerminal::is_terminal(&std::io::stdout()),
+        ),
     }
 }
 
@@ -213,7 +220,12 @@ pub(super) fn dimensions(d: &[u8]) -> Option<(u32, u32)> {
 /// `dock_rows`: about 8 px per cell so small images are not blown up,
 /// at most 64 cells wide, the aspect kept with cells ~twice as tall as
 /// wide, and never taller than the space above the dock.
-pub(super) fn image_box(cols: u16, rows: u16, dock_rows: u16, pixels: Option<(u32, u32)>) -> Option<(u16, u16)> {
+pub(super) fn image_box(
+    cols: u16,
+    rows: u16,
+    dock_rows: u16,
+    pixels: Option<(u32, u32)>,
+) -> Option<(u16, u16)> {
     let (pw, ph) = pixels.unwrap_or((2, 1));
     let max_w = cols.saturating_sub(4).min(64);
     let available = rows.saturating_sub(dock_rows).min(24);

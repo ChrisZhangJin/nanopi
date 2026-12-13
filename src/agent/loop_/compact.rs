@@ -52,7 +52,8 @@ impl Agent {
         );
         // Live progress for the UI (`compact_progress`): from here until
         // the pass finishes, the TUI shows the bar and holds new input.
-        let _pass = crate::agent::compact_progress::begin(reason, cut, self.context.estimate_chars());
+        let _pass =
+            crate::agent::compact_progress::begin(reason, cut, self.context.estimate_chars());
 
         // ── SessionBeforeCompact hook (v0.11.0) ──────────────────
         // Advisory only — fires before compaction runs. `subject`
@@ -75,7 +76,8 @@ impl Agent {
             }
             let session_id = self.session_id.to_string();
             let cwd = self.cwd.clone();
-            self.event_subscribers.deliver_with(HookEvent::SessionBeforeCompact, || {
+            self.event_subscribers
+                .deliver_with(HookEvent::SessionBeforeCompact, || {
                     event_payload_json(
                         HookEvent::SessionBeforeCompact,
                         None,
@@ -133,7 +135,8 @@ impl Agent {
             }
             let session_id = self.session_id.to_string();
             let cwd = self.cwd.clone();
-            self.event_subscribers.deliver_with(HookEvent::SessionCompact, || {
+            self.event_subscribers
+                .deliver_with(HookEvent::SessionCompact, || {
                     event_payload_json(
                         HookEvent::SessionCompact,
                         None,
@@ -213,8 +216,9 @@ impl Agent {
         if let Some(rx) = steer_rx.as_mut() {
             loop {
                 match rx.try_recv() {
-                    Ok(SteerMessage::Steering { text })
-                    | Ok(SteerMessage::FollowUp { text }) => queue.push(text),
+                    Ok(SteerMessage::Steering { text }) | Ok(SteerMessage::FollowUp { text }) => {
+                        queue.push(text)
+                    }
                     Ok(SteerMessage::ManualSteer { .. }) => {}
                     Err(mpsc::error::TryRecvError::Empty)
                     | Err(mpsc::error::TryRecvError::Disconnected) => break,

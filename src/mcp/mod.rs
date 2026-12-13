@@ -10,27 +10,27 @@
 
 /// The tool list the orchestrator's system prompt carries (names and capped descriptions).
 pub mod catalogue;
-/// Bounded newline-delimited framing shared by `stdio` and `ipc`.
-pub(crate) mod framing;
 /// Handshake, tool listing/calls and connection state over a transport.
 pub mod client;
+/// Server definitions read from `<nanopi_home>/mcp.json`.
+pub mod config;
+/// `${VAR}` expansion, the cleartext refusal and the shared masking rules.
+pub mod credentials;
+/// Bounded newline-delimited framing shared by `stdio` and `ipc`.
+pub(crate) mod framing;
+/// Streamable HTTP transport. See `docs/mcp-http.md`.
+pub mod http;
 /// Child→parent channel for proxied MCP calls. Unix only; see `docs/mcp-ipc.md`.
 #[cfg(unix)]
 pub mod ipc;
-/// Streamable HTTP transport. See `docs/mcp-http.md`.
-pub mod http;
-/// `${VAR}` expansion, the cleartext refusal and the shared masking rules.
-pub mod credentials;
 /// Owns all server connections: concurrent connect, registration, shutdown.
 pub mod manager;
-/// The text of `/mcp`: a pure function from status rows to lines.
-pub mod report;
-/// A child agent's MCP tools: `Tool`s that forward each call to the parent.
-pub mod proxy;
-/// Server definitions read from `<nanopi_home>/mcp.json`.
-pub mod config;
 /// JSON-RPC envelope and the MCP wire types. Pure serde, no I/O.
 pub mod protocol;
+/// A child agent's MCP tools: `Tool`s that forward each call to the parent.
+pub mod proxy;
+/// The text of `/mcp`: a pure function from status rows to lines.
+pub mod report;
 /// stdio transport: server as a child process over newline-delimited JSON.
 pub mod stdio;
 /// `Tool` adapter and `CallToolResult` -> `ToolOutput` mapping.

@@ -231,11 +231,19 @@ pub enum WorkPreference {
 
 impl WorkPreference {
     pub fn label(self) -> &'static str {
-        match self { Self::HighQuality => "High Quality", Self::Economy => "Economy", Self::Auto => "Auto" }
+        match self {
+            Self::HighQuality => "High Quality",
+            Self::Economy => "Economy",
+            Self::Auto => "Auto",
+        }
     }
 
     pub fn as_str(self) -> &'static str {
-        match self { Self::HighQuality => "high_quality", Self::Economy => "economy", Self::Auto => "auto" }
+        match self {
+            Self::HighQuality => "high_quality",
+            Self::Economy => "economy",
+            Self::Auto => "auto",
+        }
     }
 }
 
@@ -269,7 +277,11 @@ pub struct OrchestratorSection {
 fn removed_routing<'de, D: serde::Deserializer<'de>>(d: D) -> Result<(), D::Error> {
     // Quote the stale line back so the fix is a copy-paste deletion.
     let line = match toml::Value::deserialize(d) {
-        Ok(toml::Value::String(v)) if v.len() <= 40 && v.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') => format!("routing = \"{v}\""),
+        Ok(toml::Value::String(v))
+            if v.len() <= 40 && v.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') =>
+        {
+            format!("routing = \"{v}\"")
+        }
         _ => "routing = ...".into(),
     };
     Err(serde::de::Error::custom(format!(
@@ -317,7 +329,8 @@ impl WorkersSection {
     /// the optional, independently matched project restriction.
     pub fn allows_model(&self, account: &str, model: &str, default_account: &str) -> bool {
         let allows = |pool: &Option<Vec<ModelRef>>| {
-            pool.as_ref().is_none_or(|p| p.iter().any(|r| r.matches(account, model, default_account)))
+            pool.as_ref()
+                .is_none_or(|p| p.iter().any(|r| r.matches(account, model, default_account)))
         };
         allows(&self.pool) && allows(&self.project_pool)
     }
@@ -546,8 +559,12 @@ impl WatchdogSection {
             stream_silence_secs: b.stream_silence_secs.or(a.stream_silence_secs),
             headers_slow_secs: b.headers_slow_secs.or(a.headers_slow_secs),
             tool_overrun_min_secs: b.tool_overrun_min_secs.or(a.tool_overrun_min_secs),
-            tool_overrun_cold_bash_secs: b.tool_overrun_cold_bash_secs.or(a.tool_overrun_cold_bash_secs),
-            tool_overrun_cold_other_secs: b.tool_overrun_cold_other_secs.or(a.tool_overrun_cold_other_secs),
+            tool_overrun_cold_bash_secs: b
+                .tool_overrun_cold_bash_secs
+                .or(a.tool_overrun_cold_bash_secs),
+            tool_overrun_cold_other_secs: b
+                .tool_overrun_cold_other_secs
+                .or(a.tool_overrun_cold_other_secs),
             tool_silent_secs: b.tool_silent_secs.or(a.tool_silent_secs),
             same_failing_calls: b.same_failing_calls.or(a.same_failing_calls),
             edit_failures: b.edit_failures.or(a.edit_failures),
@@ -571,17 +588,27 @@ impl WatchdogSection {
             stream_silence_ms: ms(self.stream_silence_secs, d.stream_silence_ms),
             headers_slow_ms: ms(self.headers_slow_secs, d.headers_slow_ms),
             tool_overrun_min_ms: ms(self.tool_overrun_min_secs, d.tool_overrun_min_ms),
-            tool_overrun_cold_bash_ms: ms(self.tool_overrun_cold_bash_secs, d.tool_overrun_cold_bash_ms),
-            tool_overrun_cold_other_ms: ms(self.tool_overrun_cold_other_secs, d.tool_overrun_cold_other_ms),
+            tool_overrun_cold_bash_ms: ms(
+                self.tool_overrun_cold_bash_secs,
+                d.tool_overrun_cold_bash_ms,
+            ),
+            tool_overrun_cold_other_ms: ms(
+                self.tool_overrun_cold_other_secs,
+                d.tool_overrun_cold_other_ms,
+            ),
             tool_silent_ms: ms(self.tool_silent_secs, d.tool_silent_ms),
             same_failing_calls: self.same_failing_calls.unwrap_or(d.same_failing_calls),
             edit_failures: self.edit_failures.unwrap_or(d.edit_failures),
             retry_storm_count: self.retry_storm_count.unwrap_or(d.retry_storm_count),
             retry_storm_wait_ms: ms(self.retry_storm_wait_secs, d.retry_storm_wait_ms),
-            retry_storm_continuations: self.retry_storm_continuations.unwrap_or(d.retry_storm_continuations),
+            retry_storm_continuations: self
+                .retry_storm_continuations
+                .unwrap_or(d.retry_storm_continuations),
             heartbeat_lost_ms: ms(self.heartbeat_lost_secs, d.heartbeat_lost_ms),
             no_progress_ms: ms(self.no_progress_secs, d.no_progress_ms),
-            step_max_ms: self.step_max_minutes.map_or(d.step_max_ms, |m| m.saturating_mul(60_000)),
+            step_max_ms: self
+                .step_max_minutes
+                .map_or(d.step_max_ms, |m| m.saturating_mul(60_000)),
             unknown_pct: self.unknown_pct.unwrap_or(d.unknown_pct),
             unknown_min_ms: ms(self.unknown_min_secs, d.unknown_min_ms),
         }
@@ -891,16 +918,26 @@ pub struct TrustConfig {
     pub default: Option<String>,
 }
 
-fn qualified_disabled_models<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<crate::account::ModelRef>, D::Error> {
+fn qualified_disabled_models<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Vec<crate::account::ModelRef>, D::Error> {
     let refs = <Vec<crate::account::ModelRef> as serde::Deserialize>::deserialize(d)?;
     if refs.iter().any(|r| r.account().is_none()) {
-        return Err(serde::de::Error::custom("disabled_models requires account/model or account/*"));
+        return Err(serde::de::Error::custom(
+            "disabled_models requires account/model or account/*",
+        ));
     }
     Ok(refs)
 }
 
-pub(crate) fn disabled_model(rules: &[crate::account::ModelRef], account: &str, model: &str) -> Option<String> {
-    rules.iter().find(|r| r.matches(account, model, ""))
+pub(crate) fn disabled_model(
+    rules: &[crate::account::ModelRef],
+    account: &str,
+    model: &str,
+) -> Option<String> {
+    rules
+        .iter()
+        .find(|r| r.matches(account, model, ""))
         .map(|r| format!("disabled by profile rule {r}"))
 }
 
@@ -908,8 +945,11 @@ impl Config {
     /// The configured named endpoint, unless the migration marker keeps the
     /// profile on the legacy connection settings.
     pub fn named_model(&self) -> Option<&ModelRef> {
-        self.orchestrator.as_ref().filter(|o| !o.legacy_compat)
-            .and_then(|o| o.model.as_ref()).filter(|m| m.account().is_some())
+        self.orchestrator
+            .as_ref()
+            .filter(|o| !o.legacy_compat)
+            .and_then(|o| o.model.as_ref())
+            .filter(|m| m.account().is_some())
     }
 
     pub fn work_preference(&self) -> Option<WorkPreference> {
@@ -918,14 +958,19 @@ impl Config {
 
     /// `[orchestrator] auto_explore`, default 0.05 (validated at load).
     pub fn auto_explore(&self) -> f64 {
-        self.orchestrator.as_ref().and_then(|o| o.auto_explore)
+        self.orchestrator
+            .as_ref()
+            .and_then(|o| o.auto_explore)
             .filter(|v| (0.0..=1.0).contains(v))
             .unwrap_or(crate::worker_routing::DEFAULT_AUTO_EXPLORE)
     }
 
     /// `[orchestrator] auto_strategy`, default `"scored"` (validated at load).
     pub fn auto_strategy(&self) -> &str {
-        self.orchestrator.as_ref().and_then(|o| o.auto_strategy.as_deref()).unwrap_or("scored")
+        self.orchestrator
+            .as_ref()
+            .and_then(|o| o.auto_strategy.as_deref())
+            .unwrap_or("scored")
     }
 
     /// Effective global tool execution mode: the merged value, or
@@ -981,7 +1026,10 @@ pub(crate) fn load_profile_config(path: &Path) -> Result<Config, ConfigError> {
     load_config_layers(Some(path), None)
 }
 
-fn load_config_layers(global_path: Option<&Path>, local_path: Option<PathBuf>) -> Result<Config, ConfigError> {
+fn load_config_layers(
+    global_path: Option<&Path>,
+    local_path: Option<PathBuf>,
+) -> Result<Config, ConfigError> {
     let mut merged = Config::default();
 
     if let Some(path) = global_path {
@@ -1028,35 +1076,62 @@ fn load_config_layers(global_path: Option<&Path>, local_path: Option<PathBuf>) -
 /// to (never instead of) the profile and the starting project's pool.
 pub(crate) fn project_worker_pool(cwd: &Path) -> Result<Option<WorkersSection>, String> {
     let path = cwd.join(".nanopi/config.toml");
-    if !path.exists() || is_home_config(&path) { return Ok(None); }
+    if !path.exists() || is_home_config(&path) {
+        return Ok(None);
+    }
     let cfg = load_one(&path).map_err(|_| "Cannot read dispatch project's worker restrictions")?;
-    check_account_placement(&cfg, &path, true).map_err(|_| "Invalid dispatch project worker restrictions")?;
+    check_account_placement(&cfg, &path, true)
+        .map_err(|_| "Invalid dispatch project worker restrictions")?;
     Ok(cfg.workers)
 }
 
 fn check_account_placement(cfg: &Config, path: &Path, project: bool) -> Result<(), ConfigError> {
     let orchestrator = cfg.orchestrator.as_ref();
-    let error = if cfg.budget.as_ref().is_some_and(|b| b.max_frontier_parallel == Some(0)) {
+    let error = if cfg
+        .budget
+        .as_ref()
+        .is_some_and(|b| b.max_frontier_parallel == Some(0))
+    {
         Some("budget.max_frontier_parallel must be positive")
-    } else if orchestrator.and_then(|o| o.auto_explore).is_some_and(|v| !(0.0..=1.0).contains(&v)) {
+    } else if orchestrator
+        .and_then(|o| o.auto_explore)
+        .is_some_and(|v| !(0.0..=1.0).contains(&v))
+    {
         Some("[orchestrator] auto_explore must be between 0 and 1")
-    } else if orchestrator.and_then(|o| o.auto_strategy.as_deref()).is_some_and(|v| v != "scored" && v != "random") {
+    } else if orchestrator
+        .and_then(|o| o.auto_strategy.as_deref())
+        .is_some_and(|v| v != "scored" && v != "random")
+    {
         Some("[orchestrator] auto_strategy must be \"scored\" or \"random\"")
     } else if cfg.misplaced_accounts {
         Some("account definitions belong in the global accounts.toml, not config.toml")
     } else if project && !cfg.disabled_models.is_empty() {
         Some("disabled_models belongs in the profile, not the project config")
-    } else if project && (cfg.orchestrator.is_some() || cfg.budget.is_some() || cfg.verify.is_some()
-        || cfg.workers.as_ref().is_some_and(|w| w.default.is_some() || w.fallback.is_some() || w.tiers.is_some() || w.max_difficulty.is_some()
-            || w.fallback_cross_account.is_some() || w.overrides.is_some() || w.auto_worktree.is_some()
-            || w.merge_wait_minutes.is_some())) {
+    } else if project
+        && (cfg.orchestrator.is_some()
+            || cfg.budget.is_some()
+            || cfg.verify.is_some()
+            || cfg.workers.as_ref().is_some_and(|w| {
+                w.default.is_some()
+                    || w.fallback.is_some()
+                    || w.tiers.is_some()
+                    || w.max_difficulty.is_some()
+                    || w.fallback_cross_account.is_some()
+                    || w.overrides.is_some()
+                    || w.auto_worktree.is_some()
+                    || w.merge_wait_minutes.is_some()
+            }))
+    {
         Some("project config may only restrict routing via [workers] pool")
     } else {
         None
     };
     match error {
         None => Ok(()),
-        Some(e) => Err(ConfigError::Toml { path: path.to_owned(), source: toml::de::Error::custom(e) }),
+        Some(e) => Err(ConfigError::Toml {
+            path: path.to_owned(),
+            source: toml::de::Error::custom(e),
+        }),
     }
 }
 
@@ -1179,7 +1254,9 @@ fn merge(a: Config, b: Config) -> Config {
         session_before_compact: a.hooks.session_before_compact,
         session_compact: a.hooks.session_compact,
     };
-    hooks.tool_execution_start.extend(b.hooks.tool_execution_start);
+    hooks
+        .tool_execution_start
+        .extend(b.hooks.tool_execution_start);
     hooks.tool_execution_end.extend(b.hooks.tool_execution_end);
     hooks.input.extend(b.hooks.input);
     hooks.session_start.extend(b.hooks.session_start);

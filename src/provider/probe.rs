@@ -2,10 +2,10 @@
 //! retries, transcript, provider diagnostics, usage or latency recording.
 use crate::{
     account::ResolvedEndpoint,
-    provider::{ApiKind, sse::SseStream},
+    provider::{sse::SseStream, ApiKind},
 };
 use futures_util::{StreamExt, TryStreamExt};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::time::Duration;
 
 pub(crate) async fn model(ep: &ResolvedEndpoint) -> Result<(), String> {

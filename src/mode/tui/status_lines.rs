@@ -25,7 +25,12 @@ impl StatusBlock {
     }
 
     pub(super) fn indented(width: usize, label_width: usize, field_indent: usize) -> Self {
-        Self { lines: Vec::new(), width, label_width, field_indent }
+        Self {
+            lines: Vec::new(),
+            width,
+            label_width,
+            field_indent,
+        }
     }
 
     pub(super) fn field(&mut self, label: &'static str, value: impl AsRef<str>) {
@@ -39,10 +44,12 @@ impl StatusBlock {
     pub(super) fn field_styled(&mut self, label: &'static str, value: &str, style: Style) {
         let value = agents_strip::sanitize(value);
         let label_width = self.label_width.max(label.len());
-        let inline = label_width + self.field_indent + 2 + agents_strip::display_width(&value) <= self.width;
-        let mut spans = vec![self.indent(self.field_indent), Span::styled(
-            format!("{label}:"), Style::new().fg(Color::Magenta),
-        )];
+        let inline =
+            label_width + self.field_indent + 2 + agents_strip::display_width(&value) <= self.width;
+        let mut spans = vec![
+            self.indent(self.field_indent),
+            Span::styled(format!("{label}:"), Style::new().fg(Color::Magenta)),
+        ];
         if inline {
             spans.push(Span::raw(" ".repeat(label_width - label.len() + 1)));
             spans.push(Span::styled(value, style));
@@ -54,9 +61,10 @@ impl StatusBlock {
     }
 
     pub(super) fn group(&mut self, title: &'static str) {
-        self.lines.push(Line::from(vec![self.indent(2), Span::styled(
-            title, Style::new().fg(Color::Magenta),
-        )]));
+        self.lines.push(Line::from(vec![
+            self.indent(2),
+            Span::styled(title, Style::new().fg(Color::Magenta)),
+        ]));
     }
 
     // Drop padding rather than splitting a value that fits on its own.
@@ -68,7 +76,10 @@ impl StatusBlock {
         } else {
             indent.min(self.width.saturating_sub(16))
         };
-        self.lines.push(Line::from(vec![Span::raw(" ".repeat(indent)), Span::styled(text, style)]));
+        self.lines.push(Line::from(vec![
+            Span::raw(" ".repeat(indent)),
+            Span::styled(text, style),
+        ]));
     }
 
     pub(super) fn indent(&self, columns: usize) -> Span<'static> {
@@ -87,11 +98,25 @@ pub(super) fn print_status(term: &mut Term, lines: Vec<Line<'static>>) -> Result
     Ok(())
 }
 
-pub(super) fn sessions_status_lines(summary: &crate::session_gc::SessionSummary, rows: Vec<String>, width: usize) -> Vec<Line<'static>> {
+pub(super) fn sessions_status_lines(
+    summary: &crate::session_gc::SessionSummary,
+    rows: Vec<String>,
+    width: usize,
+) -> Vec<Line<'static>> {
     let mut block = StatusBlock::new("Sessions", width, 9);
-    block.field("Stored", format!("{} · {}", summary.count, crate::archive::format_bytes(summary.total_bytes)));
+    block.field(
+        "Stored",
+        format!(
+            "{} · {}",
+            summary.count,
+            crate::archive::format_bytes(summary.total_bytes)
+        ),
+    );
     block.field("Protected", summary.protected.to_string());
-    block.muted("Policy", &format!("keep {}, cap {}", summary.keep, summary.cap));
+    block.muted(
+        "Policy",
+        &format!("keep {}, cap {}", summary.keep, summary.cap),
+    );
     if rows.is_empty() {
         block.row(2, "No sessions on this machine yet.", STATUS_DIM);
     } else {
@@ -103,16 +128,43 @@ pub(super) fn sessions_status_lines(summary: &crate::session_gc::SessionSummary,
     block.lines
 }
 
-pub(super) fn memory_status_lines(status: &crate::memory::MemoryStatus, width: usize) -> Vec<Line<'static>> {
+pub(super) fn memory_status_lines(
+    status: &crate::memory::MemoryStatus,
+    width: usize,
+) -> Vec<Line<'static>> {
     let mut block = StatusBlock::new("Memory", width, 11);
-    block.field("Entries", format!("{} active · {} archived · {} in trash", status.active, status.archived, status.trash));
-    block.field("Disclosure", if status.full_disclosure { "full for this endpoint" } else { "general for this endpoint" });
-    block.field("Daily notes", format!("{} waiting for /dream", status.pending_notes));
+    block.field(
+        "Entries",
+        format!(
+            "{} active · {} archived · {} in trash",
+            status.active, status.archived, status.trash
+        ),
+    );
+    block.field(
+        "Disclosure",
+        if status.full_disclosure {
+            "full for this endpoint"
+        } else {
+            "general for this endpoint"
+        },
+    );
+    block.field(
+        "Daily notes",
+        format!("{} waiting for /dream", status.pending_notes),
+    );
     block.muted("Store", &status.root.to_string_lossy());
     if status.recent.is_empty() {
-        block.row(2, "No library entries yet — ask nanopi to remember something, or run /dream.", STATUS_DIM);
+        block.row(
+            2,
+            "No library entries yet — ask nanopi to remember something, or run /dream.",
+            STATUS_DIM,
+        );
     } else {
-        block.group(if status.active > status.recent.len() { "Recent entries (latest 30)" } else { "Recent entries" });
+        block.group(if status.active > status.recent.len() {
+            "Recent entries (latest 30)"
+        } else {
+            "Recent entries"
+        });
         for row in &status.recent {
             block.row(4, row, Style::default());
         }
@@ -123,10 +175,16 @@ pub(super) fn memory_status_lines(status: &crate::memory::MemoryStatus, width: u
 /// `/usage`'s main-model section: every account/model the main agent used
 /// this run, repeated segments summed. Cache hit is hits over the input of
 /// reporting calls, so it is never an average of per-segment percentages.
-pub(super) fn main_usage_status_lines(endpoints: &[crate::event::EndpointUsage], width: usize) -> Vec<Line<'static>> {
+pub(super) fn main_usage_status_lines(
+    endpoints: &[crate::event::EndpointUsage],
+    width: usize,
+) -> Vec<Line<'static>> {
     let mut block = StatusBlock::new("Main model usage", width, 10);
-    let used: Vec<_> = endpoints.iter()
-        .filter(|e| e.usage.input_tokens > 0 || e.usage.output_tokens > 0 || e.usage.cache_sample.is_some())
+    let used: Vec<_> = endpoints
+        .iter()
+        .filter(|e| {
+            e.usage.input_tokens > 0 || e.usage.output_tokens > 0 || e.usage.cache_sample.is_some()
+        })
         .collect();
     if used.is_empty() {
         block.row(2, "No main-model usage recorded for this run.", STATUS_DIM);
@@ -135,14 +193,21 @@ pub(super) fn main_usage_status_lines(endpoints: &[crate::event::EndpointUsage],
     block.group("By account and model");
     for e in used {
         let u = &e.usage;
-        let label = agents_strip::sanitize(&crate::worker_routing::model_label(&e.account, &e.model));
+        let label =
+            agents_strip::sanitize(&crate::worker_routing::model_label(&e.account, &e.model));
         block.row(4, &label, Style::new().add_modifier(Modifier::BOLD));
-        let cache = crate::render::status_line::cache_hit_percent(u)
-            .map_or_else(|| "cache hit n/a".to_string(), |pct| format!("cache hit {pct:.1}%"));
-        block.row(6, &format!(
-            "input {} · output {} · cache read {} · cache write {} · {cache}",
-            u.input_tokens, u.output_tokens, u.cache_read_tokens, u.cache_write_tokens,
-        ), STATUS_DIM);
+        let cache = crate::render::status_line::cache_hit_percent(u).map_or_else(
+            || "cache hit n/a".to_string(),
+            |pct| format!("cache hit {pct:.1}%"),
+        );
+        block.row(
+            6,
+            &format!(
+                "input {} · output {} · cache read {} · cache write {} · {cache}",
+                u.input_tokens, u.output_tokens, u.cache_read_tokens, u.cache_write_tokens,
+            ),
+            STATUS_DIM,
+        );
     }
     block.lines
 }
@@ -151,39 +216,71 @@ pub(super) fn main_usage_status_lines(endpoints: &[crate::event::EndpointUsage],
 /// (cache / `stats.db` only; a refresh runs in the background).
 pub(super) fn balance_status_lines(home: &std::path::Path, width: usize) -> Vec<Line<'static>> {
     use crate::provider::balance;
-    let Ok(store) = crate::account::AccountStore::load_in(home) else { return Vec::new() };
-    let rows: Vec<_> = store.accounts().keys().filter_map(|id| balance::status_for(home, id)).collect();
+    let Ok(store) = crate::account::AccountStore::load_in(home) else {
+        return Vec::new();
+    };
+    let rows: Vec<_> = store
+        .accounts()
+        .keys()
+        .filter_map(|id| balance::status_for(home, id))
+        .collect();
     let mut block = StatusBlock::new("Balance", width, 10);
     if rows.is_empty() {
-        block.row(2, "No account balance known yet (fetching in the background where supported).", STATUS_DIM);
+        block.row(
+            2,
+            "No account balance known yet (fetching in the background where supported).",
+            STATUS_DIM,
+        );
         return block.lines;
     }
     for s in rows {
         let (text, colour) = balance::balance_label(&s, s.stale);
-        block.row(4, &format!("{}  {text}", s.account), Style::new().fg(colour));
+        block.row(
+            4,
+            &format!("{}  {text}", s.account),
+            Style::new().fg(colour),
+        );
     }
     block.lines
 }
 
-pub(super) fn worker_usage_status_lines(usage: Option<&crate::agent_registry::WorkerUsage>, width: usize) -> Vec<Line<'static>> {
+pub(super) fn worker_usage_status_lines(
+    usage: Option<&crate::agent_registry::WorkerUsage>,
+    width: usize,
+) -> Vec<Line<'static>> {
     let mut block = StatusBlock::new("Worker usage", width, 10);
     let Some(usage) = usage else {
         block.row(2, "No worker usage recorded for this run.", STATUS_DIM);
         return block.lines;
     };
     block.field("Total", format!("{} tokens", usage.total));
-    block.field("Run budget", usage.run_remaining.map_or_else(|| "unlimited".into(), |n| format!("{n} tokens remaining")));
-    block.row(2, "Total counts input (including cache) and output.", STATUS_DIM);
-    let describe = |row: &crate::agent_registry::WorkerTokens| format!(
-        "input {} · output {} · cache read {} · cache write {}",
-        row.input, row.output, row.cache_read, row.cache_write,
+    block.field(
+        "Run budget",
+        usage
+            .run_remaining
+            .map_or_else(|| "unlimited".into(), |n| format!("{n} tokens remaining")),
     );
+    block.row(
+        2,
+        "Total counts input (including cache) and output.",
+        STATUS_DIM,
+    );
+    let describe = |row: &crate::agent_registry::WorkerTokens| {
+        format!(
+            "input {} · output {} · cache read {} · cache write {}",
+            row.input, row.output, row.cache_read, row.cache_write,
+        )
+    };
     if usage.accounts.is_empty() {
         block.row(2, "No worker usage recorded for this run.", STATUS_DIM);
     } else {
         block.group("By account and model");
         for account in &usage.accounts {
-            block.row(4, &account.account, Style::new().add_modifier(Modifier::BOLD));
+            block.row(
+                4,
+                &account.account,
+                Style::new().add_modifier(Modifier::BOLD),
+            );
             block.row(6, &describe(&account.total), STATUS_DIM);
             for (model, tokens) in &account.models {
                 block.row(6, model, Style::default());
@@ -202,13 +299,21 @@ pub(super) fn worker_usage_status_lines(usage: Option<&crate::agent_registry::Wo
 }
 
 pub(super) fn orchestrator_mode(enabled: bool) -> &'static str {
-    if enabled { "on" } else { "off" }
+    if enabled {
+        "on"
+    } else {
+        "off"
+    }
 }
 
 pub(super) fn orchestrator_status_lines(enabled: bool, width: usize) -> Vec<Line<'static>> {
     let mut block = StatusBlock::new("Orchestrator", width, 4);
     block.field("Mode", orchestrator_mode(enabled));
-    block.row(2, "/orchestrator on|off toggles it · /profile use|show for profiles and routing", STATUS_DIM);
+    block.row(
+        2,
+        "/orchestrator on|off toggles it · /profile use|show for profiles and routing",
+        STATUS_DIM,
+    );
     block.lines
 }
 

@@ -13,15 +13,17 @@ use crate::agent::worker_timeline::{LiveView, TimelineLine, TimelineReader};
 use crate::agent_registry::AgentEntry;
 
 use super::baseline::{
-    active_baseline_key, active_tool, lookup_expect, repo_name, submit_samples,
-    RecordedCalls, RunKey, ToolExpect, TranscriptDurations,
+    active_baseline_key, active_tool, lookup_expect, repo_name, submit_samples, RecordedCalls,
+    RunKey, ToolExpect, TranscriptDurations,
 };
 use super::evidence::{
-    deterministic_warning, failure_runs, read_timeline, retry_counters, snapshot, timeline_scan_due, tool_has_output,
-    unknown_share, warning_scan_due, UnknownCache,
+    deterministic_warning, failure_runs, read_timeline, retry_counters, snapshot,
+    timeline_scan_due, tool_has_output, unknown_share, warning_scan_due, UnknownCache,
 };
 use super::notifier::{claim_marker, report_kind, Notice, WatchdogNotifier};
-use super::rules::{evaluate, format_hms, stream_silence_threshold, Evidence, Finding, Severity, Thresholds, Unit};
+use super::rules::{
+    evaluate, format_hms, stream_silence_threshold, Evidence, Finding, Severity, Thresholds, Unit,
+};
 
 /// One worker's timeline reader and its last view (design §2.4). Memory only.
 pub struct AgentTimelineCache {
@@ -140,7 +142,11 @@ impl WatchdogState {
     pub fn info_marker(&self, id: &str) -> Option<String> {
         let notes = self.info_notes(id);
         let first = notes.first()?;
-        Some(if notes.len() > 1 { format!("{} +{}", first.short, notes.len() - 1) } else { first.short.clone() })
+        Some(if notes.len() > 1 {
+            format!("{} +{}", first.short, notes.len() - 1)
+        } else {
+            first.short.clone()
+        })
     }
 
     /// The baseline of agent `id`'s running tool, when its class has any
@@ -158,12 +164,18 @@ impl WatchdogState {
     pub fn expect_line(&self, id: &str) -> Option<String> {
         let expect = self.tool_expect(id)?;
         let ms = active_tool(self.view(id)?)?.ms;
-        Some(format!("{} · {} / expected ~{}", crate::mode::agents_strip::display_safe(&expect.class), format_hms(ms), format_hms(expect.avg_ms)))
+        Some(format!(
+            "{} · {} / expected ~{}",
+            crate::mode::agents_strip::display_safe(&expect.class),
+            format_hms(ms),
+            format_hms(expect.avg_ms)
+        ))
     }
 
     /// Strip-row hint for agent `id`'s running tool: `expected ~45s`.
     pub fn expect_hint(&self, id: &str) -> Option<String> {
-        self.tool_expect(id).map(|x| format!("expected ~{}", format_hms(x.avg_ms)))
+        self.tool_expect(id)
+            .map(|x| format!("expected ~{}", format_hms(x.avg_ms)))
     }
 
     /// When the last warning scan ran (`None` before the first). The TUI
@@ -180,11 +192,19 @@ impl WatchdogState {
     /// The current info finding to show on the strip's watchdog row:
     /// `a1: headers_slow 62s` for the lowest agent id that has one.
     pub fn first_info(&self) -> Option<String> {
-        let mut ids: Vec<&String> = self.info.iter().filter(|(_, n)| !n.is_empty()).map(|(id, _)| id).collect();
+        let mut ids: Vec<&String> = self
+            .info
+            .iter()
+            .filter(|(_, n)| !n.is_empty())
+            .map(|(id, _)| id)
+            .collect();
         ids.sort();
         let id = ids.first()?;
         let short = &self.info[*id][0].short;
-        Some(format!("{id}: {}", short.strip_prefix("⊙ ").unwrap_or(short)))
+        Some(format!(
+            "{id}: {}",
+            short.strip_prefix("⊙ ").unwrap_or(short)
+        ))
     }
 
     /// Panel line for agent `id`: every current info message, joined.
@@ -193,7 +213,14 @@ impl WatchdogState {
         if notes.is_empty() {
             return None;
         }
-        Some(format!("⊙ {}", notes.iter().map(|n| n.message.as_str()).collect::<Vec<_>>().join(" · ")))
+        Some(format!(
+            "⊙ {}",
+            notes
+                .iter()
+                .map(|n| n.message.as_str())
+                .collect::<Vec<_>>()
+                .join(" · ")
+        ))
     }
 }
 
@@ -211,12 +238,16 @@ fn short_note(f: &Finding) -> String {
 /// state. Reads at most the first 4 KiB (the front matter is at the top).
 pub fn report_is_terminal(dir: &std::path::Path) -> bool {
     use std::io::Read;
-    let Ok(file) = std::fs::File::open(dir.join("report.md")) else { return false };
+    let Ok(file) = std::fs::File::open(dir.join("report.md")) else {
+        return false;
+    };
     let mut head = String::new();
     if file.take(4096).read_to_string(&mut head).is_err() {
         // A cut UTF-8 sequence at the 4 KiB edge: retry lossily.
         let mut bytes = Vec::new();
-        let Ok(file) = std::fs::File::open(dir.join("report.md")) else { return false };
+        let Ok(file) = std::fs::File::open(dir.join("report.md")) else {
+            return false;
+        };
         if file.take(4096).read_to_end(&mut bytes).is_err() {
             return false;
         }
@@ -238,7 +269,10 @@ fn state_expect(cache: Option<&AgentTimelineCache>) -> Option<ToolExpect> {
 
 /// The run directory an agent belongs to: the parent of its agent dir.
 fn run_dir_of(snap: &[AgentEntry], agent: &str) -> Option<std::path::PathBuf> {
-    snap.iter().find(|e| e.id == agent).and_then(|e| e.dir.parent()).map(std::path::Path::to_path_buf)
+    snap.iter()
+        .find(|e| e.id == agent)
+        .and_then(|e| e.dir.parent())
+        .map(std::path::Path::to_path_buf)
 }
 
 /// Drop queued watchdog lines whose agent is no longer live. Each item is
@@ -246,7 +280,11 @@ fn run_dir_of(snap: &[AgentEntry], agent: &str) -> Option<std::path::PathBuf> {
 /// stays. The TUI holds lines until the prompt is idle, so an agent may end
 /// before its old notice is printed.
 pub fn drop_ended_lines<C>(lines: &mut Vec<(String, C, String)>, snap: &[AgentEntry]) {
-    let live: HashSet<&str> = snap.iter().filter(|e| !e.state.is_terminal()).map(|e| e.id.as_str()).collect();
+    let live: HashSet<&str> = snap
+        .iter()
+        .filter(|e| !e.state.is_terminal())
+        .map(|e| e.id.as_str())
+        .collect();
     lines.retain(|(_, _, agent)| agent.is_empty() || live.contains(agent.as_str()));
 }
 
@@ -282,34 +320,56 @@ pub fn repo_label(dir: &std::path::Path) -> Option<String> {
 /// [`timeline_scan_due`], and their results are taken on a later tick.
 /// `visible` is the set of live agent ids shown in the strip (read at 1 Hz;
 /// hidden ones at 5 s). The caller copies [`WatchdogState::view`] into its rows.
-pub fn poll_timelines(state: &mut WatchdogState, snapshot: &[AgentEntry], visible: &HashSet<String>) {
+pub fn poll_timelines(
+    state: &mut WatchdogState,
+    snapshot: &[AgentEntry],
+    visible: &HashSet<String>,
+) {
     let now = Instant::now();
-    state.timelines.retain(|id, _| snapshot.iter().any(|e| &e.id == id));
+    state
+        .timelines
+        .retain(|id, _| snapshot.iter().any(|e| &e.id == id));
     for entry in snapshot {
         let live = !entry.state.is_terminal();
         let is_visible = visible.contains(&entry.id);
-        let cache = state.timelines.entry(entry.id.clone()).or_insert_with(|| AgentTimelineCache {
-            dir: entry.dir.clone(),
-            state: Some((TimelineReader::new(&entry.dir), Vec::new())),
-            pending: None,
-            last_read: None,
-            view: None,
-            counters: (0, 0, 0),
-            failure_runs: (0, 0),
-            expect: None,
-            unknown: None,
-            recorded: RecordedCalls::default(),
-            durations: TranscriptDurations::default(),
-            final_read: false,
-            unknown_cache: UnknownCache::default(),
-            planned_steps: None,
-            terminal_steps: None,
-        });
+        let cache = state
+            .timelines
+            .entry(entry.id.clone())
+            .or_insert_with(|| AgentTimelineCache {
+                dir: entry.dir.clone(),
+                state: Some((TimelineReader::new(&entry.dir), Vec::new())),
+                pending: None,
+                last_read: None,
+                view: None,
+                counters: (0, 0, 0),
+                failure_runs: (0, 0),
+                expect: None,
+                unknown: None,
+                recorded: RecordedCalls::default(),
+                durations: TranscriptDurations::default(),
+                final_read: false,
+                unknown_cache: UnknownCache::default(),
+                planned_steps: None,
+                terminal_steps: None,
+            });
         // Collect a finished read first: it hands back the reader and lines.
         if cache.pending.as_ref().is_some_and(|h| h.is_finished()) {
             if let Some(handle) = cache.pending.take() {
                 match futures_util::FutureExt::now_or_never(handle) {
-                    Some(Ok((reader, lines, view, counters, runs, expect, unknown, seen, durations, unknown_cache, planned, terminal_steps))) => {
+                    Some(Ok((
+                        reader,
+                        lines,
+                        view,
+                        counters,
+                        runs,
+                        expect,
+                        unknown,
+                        seen,
+                        durations,
+                        unknown_cache,
+                        planned,
+                        terminal_steps,
+                    ))) => {
                         cache.planned_steps = Some(planned);
                         cache.terminal_steps = terminal_steps;
                         cache.recorded = seen;
@@ -332,11 +392,17 @@ pub fn poll_timelines(state: &mut WatchdogState, snapshot: &[AgentEntry], visibl
             cache.final_read = false;
             cache.terminal_steps = None;
         }
-        let due = if live { timeline_scan_due(cache.last_read, now, is_visible, true) } else { !cache.final_read };
+        let due = if live {
+            timeline_scan_due(cache.last_read, now, is_visible, true)
+        } else {
+            !cache.final_read
+        };
         if cache.pending.is_some() || !due {
             continue;
         }
-        let Some((mut reader, mut lines)) = cache.state.take() else { continue };
+        let Some((mut reader, mut lines)) = cache.state.take() else {
+            continue;
+        };
         cache.last_read = Some(now);
         cache.final_read = !live;
         let dir = cache.dir.clone();
@@ -385,7 +451,20 @@ pub fn poll_timelines(state: &mut WatchdogState, snapshot: &[AgentEntry], visibl
                 let done = crate::agent::brief::submitted_steps(&dir, total as usize).count_ones();
                 (u64::from(done), total)
             });
-            (reader, lines, view, counters, runs, expect, unknown, seen, durations, unknown_cache, planned, terminal_steps)
+            (
+                reader,
+                lines,
+                view,
+                counters,
+                runs,
+                expect,
+                unknown,
+                seen,
+                durations,
+                unknown_cache,
+                planned,
+                terminal_steps,
+            )
         }));
     }
 }
@@ -399,16 +478,31 @@ pub fn poll_timelines(state: &mut WatchdogState, snapshot: &[AgentEntry], visibl
 /// through the rules and the dedup notifier; legacy workers (no timeline)
 /// keep `deterministic_warning`, queued once per failure state
 /// (`id:warning`). Notify only: nothing is cancelled, killed or steered.
-pub fn scan(state: &mut WatchdogState, snap: &[AgentEntry], now: Instant, idle_secs: Option<u64>) -> ScanOutput {
+pub fn scan(
+    state: &mut WatchdogState,
+    snap: &[AgentEntry],
+    now: Instant,
+    idle_secs: Option<u64>,
+) -> ScanOutput {
     let mut out = ScanOutput::default();
     let live = snap.iter().filter(|e| !e.state.is_terminal()).count();
     // An agent that is no longer live (ended, or gone from the registry)
     // gets no repeat and no `cleared` line: its keys are dropped silently,
     // even when no other agent is live to trigger a full scan.
-    let live_ids: HashSet<&str> = snap.iter().filter(|e| !e.state.is_terminal()).map(|e| e.id.as_str()).collect();
+    let live_ids: HashSet<&str> = snap
+        .iter()
+        .filter(|e| !e.state.is_terminal())
+        .map(|e| e.id.as_str())
+        .collect();
     state.notifier.retain_agents(&live_ids);
-    let terminal = state.cfg.enabled && snap.iter().any(|e| e.state.is_terminal()
-        && state.timelines.get(&e.id).is_some_and(|c| c.terminal_steps.is_some()));
+    let terminal = state.cfg.enabled
+        && snap.iter().any(|e| {
+            e.state.is_terminal()
+                && state
+                    .timelines
+                    .get(&e.id)
+                    .is_some_and(|c| c.terminal_steps.is_some())
+        });
     if live == 0 && !terminal {
         state.info.clear();
     }
@@ -416,14 +510,22 @@ pub fn scan(state: &mut WatchdogState, snap: &[AgentEntry], now: Instant, idle_s
         return out;
     }
     state.scan_at = Some(now);
-    let statuses = if live > 0 { snapshot(snap, now) } else { Vec::new() };
+    let statuses = if live > 0 {
+        snapshot(snap, now)
+    } else {
+        Vec::new()
+    };
     let mut thresholds = Thresholds::from_config(&state.cfg);
     // stream_silence: max(floor, 0.5 x the adapter's idle timeout) (design §3.2).
-    thresholds.stream_silence_ms = stream_silence_threshold(thresholds.stream_silence_ms, idle_secs);
+    thresholds.stream_silence_ms =
+        stream_silence_threshold(thresholds.stream_silence_ms, idle_secs);
     let mut findings = Vec::new();
     for st in &statuses {
         // A queued agent has not started: nothing to judge, nothing to say.
-        if snap.iter().any(|e| e.id == st.id && e.state == crate::agent_registry::AgentState::Queued) {
+        if snap
+            .iter()
+            .any(|e| e.id == st.id && e.state == crate::agent_registry::AgentState::Queued)
+        {
             continue;
         }
         // New rules supersede the legacy warning when a live view exists
@@ -453,12 +555,19 @@ pub fn scan(state: &mut WatchdogState, snap: &[AgentEntry], now: Instant, idle_s
                     tool_expect: state_expect(cache),
                     // Only worth a read once the process is gone.
                     report_terminal: view_dead
-                        && snap.iter().find(|e| e.id == st.id).is_some_and(|e| report_is_terminal(&e.dir)),
+                        && snap
+                            .iter()
+                            .find(|e| e.id == st.id)
+                            .is_some_and(|e| report_is_terminal(&e.dir)),
                     planned_steps: cache.and_then(|c| c.planned_steps.flatten()),
                     // Same: only a dead process can be mistaken for a lost one.
                     auto_continuing: view_dead
-                        && snap.iter().find(|e| e.id == st.id)
-                            .is_some_and(|e| super::evidence::auto_continue_pending(&e.dir, crate::provider::health::now())),
+                        && snap.iter().find(|e| e.id == st.id).is_some_and(|e| {
+                            super::evidence::auto_continue_pending(
+                                &e.dir,
+                                crate::provider::health::now(),
+                            )
+                        }),
                     ..Default::default()
                 };
                 findings.extend(evaluate(&ev, &thresholds));
@@ -478,9 +587,18 @@ pub fn scan(state: &mut WatchdogState, snap: &[AgentEntry], now: Instant, idle_s
     // Info, shown in place even when no other worker is live.
     if state.cfg.enabled {
         for entry in snap.iter().filter(|e| e.state.is_terminal()) {
-            let Some(cache) = state.timelines.get(&entry.id) else { continue };
-            let Some((done, total)) = cache.terminal_steps else { continue };
-            findings.extend(super::rules::steps_unreported(&entry.id, cache.view.as_ref(), done, total));
+            let Some(cache) = state.timelines.get(&entry.id) else {
+                continue;
+            };
+            let Some((done, total)) = cache.terminal_steps else {
+                continue;
+            };
+            findings.extend(super::rules::steps_unreported(
+                &entry.id,
+                cache.view.as_ref(),
+                done,
+                total,
+            ));
         }
     }
     // Info findings are shown in place only: rebuilt every scan, so a
@@ -488,7 +606,10 @@ pub fn scan(state: &mut WatchdogState, snap: &[AgentEntry], now: Instant, idle_s
     state.info.clear();
     for f in findings.iter().filter(|f| f.severity == Severity::Info) {
         let notes = state.info.entry(f.agent.clone()).or_default();
-        let note = InfoNote { short: short_note(f), message: f.message.clone() };
+        let note = InfoNote {
+            short: short_note(f),
+            message: f.message.clone(),
+        };
         if !notes.contains(&note) {
             notes.push(note);
         }
@@ -500,23 +621,49 @@ pub fn scan(state: &mut WatchdogState, snap: &[AgentEntry], now: Instant, idle_s
     // `cleared` line (only for a reported warning) is scrollback only.
     for notice in state.notifier.observe("watchdog", &findings, now) {
         match notice {
-            Notice::Report { message, severity, first, agent, key, observed } => {
+            Notice::Report {
+                message,
+                severity,
+                first,
+                agent,
+                key,
+                observed,
+            } => {
                 // Several nanopi processes may watch this run: only the one
                 // that claims the marker says it.
-                let wall = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+                let wall = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs());
                 if let Some(dir) = run_dir_of(snap, &agent) {
-                    if !claim_marker(&dir, &key, &report_kind(first, observed, wall, state.occurrences.get(&key).copied().unwrap_or(0))) {
+                    if !claim_marker(
+                        &dir,
+                        &key,
+                        &report_kind(
+                            first,
+                            observed,
+                            wall,
+                            state.occurrences.get(&key).copied().unwrap_or(0),
+                        ),
+                    ) {
                         continue;
                     }
                 }
-                let tone = if severity == Severity::Warn { Tone::Warn } else { Tone::Info };
+                let tone = if severity == Severity::Warn {
+                    Tone::Warn
+                } else {
+                    Tone::Info
+                };
                 out.lines.push((format!("⊙ {message}"), tone));
                 out.line_agents.push(agent);
                 if first && severity == Severity::Warn {
                     out.registry.push(format!("[watchdog] {message}"));
                 }
             }
-            Notice::Cleared { message, agent, key } => {
+            Notice::Cleared {
+                message,
+                agent,
+                key,
+            } => {
                 // One `clr<n>` marker per clearing of the key.
                 let n = state.occurrences.entry(key.clone()).or_insert(0);
                 let kind = format!("clr{n}");

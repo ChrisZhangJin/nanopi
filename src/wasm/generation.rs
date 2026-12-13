@@ -42,8 +42,7 @@ use std::sync::{LazyLock, Mutex};
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 /// plugin name → the instance id currently allowed to run.
-static ACTIVE: LazyLock<Mutex<HashMap<String, u64>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+static ACTIVE: LazyLock<Mutex<HashMap<String, u64>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn lock() -> std::sync::MutexGuard<'static, HashMap<String, u64>> {
     // Recovered rather than propagated, for the reason `notify::lock`

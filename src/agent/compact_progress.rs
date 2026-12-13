@@ -98,13 +98,19 @@ impl Progress {
     }
 
     fn line(&mut self, line: &str) {
-        let Some(title) = line.strip_prefix("### ").or_else(|| line.strip_prefix("## ")) else {
+        let Some(title) = line
+            .strip_prefix("### ")
+            .or_else(|| line.strip_prefix("## "))
+        else {
             return;
         };
         let title = title.trim();
         // Only move forward: a later section never moves the bar back.
         let from = self.section.map_or(0, |s| s + 1);
-        if let Some(k) = SECTIONS[from.min(SECTIONS.len())..].iter().position(|s| s.eq_ignore_ascii_case(title)) {
+        if let Some(k) = SECTIONS[from.min(SECTIONS.len())..]
+            .iter()
+            .position(|s| s.eq_ignore_ascii_case(title))
+        {
             self.section = Some(from + k);
             self.in_section = 0;
         }
@@ -131,7 +137,9 @@ impl Progress {
     }
 
     pub fn elapsed(&self, now: Instant) -> Duration {
-        self.finished.unwrap_or(now).saturating_duration_since(self.started)
+        self.finished
+            .unwrap_or(now)
+            .saturating_duration_since(self.started)
     }
 }
 
@@ -161,7 +169,12 @@ impl Drop for PassGuard {
 /// A pass starts (after the boundary check found something to do).
 /// Keep the guard until the pass is over.
 pub fn begin(reason: &str, messages: usize, chars_before: usize) -> PassGuard {
-    *state() = Some(Progress::new(reason, messages, chars_before, Instant::now()));
+    *state() = Some(Progress::new(
+        reason,
+        messages,
+        chars_before,
+        Instant::now(),
+    ));
     PassGuard(())
 }
 
@@ -195,7 +208,10 @@ pub fn abandon() {
 /// What to show now: the running pass, or a finished one for [`LINGER`].
 pub fn snapshot(now: Instant) -> Option<Progress> {
     let mut s = state();
-    if s.as_ref().and_then(|p| p.finished).is_some_and(|t| now.saturating_duration_since(t) > LINGER) {
+    if s.as_ref()
+        .and_then(|p| p.finished)
+        .is_some_and(|t| now.saturating_duration_since(t) > LINGER)
+    {
         *s = None;
     }
     s.clone()

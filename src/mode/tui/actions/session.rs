@@ -47,25 +47,26 @@ pub(in crate::mode::tui) async fn session_actions(
             // config for exec mode + extensions the same way startup
             // does. Picks up an edited config.toml without a restart.
             let cfg_now = crate::config::load_config(&cwd).unwrap_or_default();
-            let (mut new_agent, diags) = Agent::build_fresh(crate::agent::build::AgentBuildInputs {
-                cwd: cwd.clone(),
-                registry,
-                provider: session_provider(app, &base_url, &api_key, &model),
-                session_path: new_path,
-                session_id: new_header.id.clone(),
-                permission,
-                hooks,
-                model: model.clone(),
-                base_url,
-                api_key,
-                skill_load: app.skill_load.clone(),
-                no_context_files: app.no_context_files,
-                prompt_overrides: app.prompt_overrides.clone(),
-                initial_follow_up: None,
-                tool_exec_mode: cfg_now.tool_exec_mode(),
-                tool_exec_overrides: cfg_now.tool_exec_overrides.clone(),
-                extensions: cfg_now.extensions,
-            });
+            let (mut new_agent, diags) =
+                Agent::build_fresh(crate::agent::build::AgentBuildInputs {
+                    cwd: cwd.clone(),
+                    registry,
+                    provider: session_provider(app, &base_url, &api_key, &model),
+                    session_path: new_path,
+                    session_id: new_header.id.clone(),
+                    permission,
+                    hooks,
+                    model: model.clone(),
+                    base_url,
+                    api_key,
+                    skill_load: app.skill_load.clone(),
+                    no_context_files: app.no_context_files,
+                    prompt_overrides: app.prompt_overrides.clone(),
+                    initial_follow_up: None,
+                    tool_exec_mode: cfg_now.tool_exec_mode(),
+                    tool_exec_overrides: cfg_now.tool_exec_overrides.clone(),
+                    extensions: cfg_now.extensions,
+                });
             crate::agent::build::print_skill_diagnostics(&diags);
             // ORC-01: `/new`, `/resume`, `/fork` rebuild the Agent from
             // scratch, so the freshly built registry becomes the new
@@ -127,8 +128,10 @@ pub(in crate::mode::tui) async fn session_actions(
             // async runtime's worker so the UI loop's other tasks progress.
             let items_meta = {
                 let (cwd, current_path) = (cwd.clone(), current_path.clone());
-                match tokio::task::spawn_blocking(move || session::list_sessions_for_cwd(&cwd, Some(&current_path)))
-                    .await
+                match tokio::task::spawn_blocking(move || {
+                    session::list_sessions_for_cwd(&cwd, Some(&current_path))
+                })
+                .await
                 {
                     Ok(items) => items,
                     // Same outcome as the former inline call: a panic in the
@@ -409,35 +412,48 @@ pub(in crate::mode::tui) async fn session_actions(
             // Listing reads one line per file and cleaning deletes;
             // both stay off the event-loop task like `/agents clean`.
             let width = status_width(term);
-            let result = tokio::task::spawn_blocking(move || -> std::io::Result<Vec<Line<'static>>> {
-                use crate::session_gc as gc;
-                let now = std::time::SystemTime::now();
-                match clean {
-                    None => {
-                        let files = gc::list_at(&dir, current.as_deref(), now)?;
-                        let rows = gc::format_list_rows(&files, now, home.as_deref());
-                        Ok(sessions_status_lines(&gc::SessionSummary::new(&files, cfg), rows, width))
+            let result =
+                tokio::task::spawn_blocking(move || -> std::io::Result<Vec<Line<'static>>> {
+                    use crate::session_gc as gc;
+                    let now = std::time::SystemTime::now();
+                    match clean {
+                        None => {
+                            let files = gc::list_at(&dir, current.as_deref(), now)?;
+                            let rows = gc::format_list_rows(&files, now, home.as_deref());
+                            Ok(sessions_status_lines(
+                                &gc::SessionSummary::new(&files, cfg),
+                                rows,
+                                width,
+                            ))
+                        }
+                        Some(m) => {
+                            let mode = match m {
+                                SessionsClean::Policy => gc::CleanMode::Policy(cfg),
+                                SessionsClean::OlderThanDays(d) => gc::CleanMode::OlderThanDays(d),
+                                SessionsClean::AllButActive => gc::CleanMode::AllButActive,
+                            };
+                            let report = gc::prune_at(&dir, mode, current.as_deref(), now)?;
+                            let mut lines = gc::format_report(&report, home.as_deref());
+                            lines.extend(report.errors.iter().map(|e| format!("  failed: {e}")));
+                            let n = lines.len();
+                            // Keep the existing clean-result presentation.
+                            Ok(lines
+                                .into_iter()
+                                .enumerate()
+                                .map(|(i, line)| {
+                                    let color = if i + 1 == n {
+                                        Color::Indexed(108)
+                                    } else {
+                                        Color::DarkGray
+                                    };
+                                    Line::from(Span::styled(line, Style::default().fg(color)))
+                                })
+                                .collect())
+                        }
                     }
-                    Some(m) => {
-                        let mode = match m {
-                            SessionsClean::Policy => gc::CleanMode::Policy(cfg),
-                            SessionsClean::OlderThanDays(d) => gc::CleanMode::OlderThanDays(d),
-                            SessionsClean::AllButActive => gc::CleanMode::AllButActive,
-                        };
-                        let report = gc::prune_at(&dir, mode, current.as_deref(), now)?;
-                        let mut lines = gc::format_report(&report, home.as_deref());
-                        lines.extend(report.errors.iter().map(|e| format!("  failed: {e}")));
-                        let n = lines.len();
-                        // Keep the existing clean-result presentation.
-                        Ok(lines.into_iter().enumerate().map(|(i, line)| {
-                            let color = if i + 1 == n { Color::Indexed(108) } else { Color::DarkGray };
-                            Line::from(Span::styled(line, Style::default().fg(color)))
-                        }).collect())
-                    }
-                }
-            })
-            .await
-            .unwrap_or_else(|e| Err(std::io::Error::other(format!("task panicked: {e}"))));
+                })
+                .await
+                .unwrap_or_else(|e| Err(std::io::Error::other(format!("task panicked: {e}"))));
             match result {
                 Ok(lines) => print_status(term, lines)?,
                 Err(e) => {

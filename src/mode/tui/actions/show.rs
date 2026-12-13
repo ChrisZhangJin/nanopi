@@ -196,10 +196,7 @@ pub(in crate::mode::tui) async fn show_actions(
                             format!("  {:<20} ", spec.name),
                             Style::default().fg(Color::Cyan),
                         ),
-                        Span::styled(
-                            format!("{tag} "),
-                            Style::default().fg(Color::DarkGray),
-                        ),
+                        Span::styled(format!("{tag} "), Style::default().fg(Color::DarkGray)),
                         // First line only: a plugin author's
                         // description can be a paragraph, and the
                         // point here is the inventory, not the docs.

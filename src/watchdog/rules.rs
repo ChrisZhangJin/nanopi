@@ -185,18 +185,30 @@ pub const STEP_STALLED_FLOOR_MS: u64 = 20 * 60_000;
 /// `step_stalled` threshold: `max(expected step × 3, 20 min)`, where the
 /// expected step is elapsed ÷ completed steps (15 min before the first).
 pub fn step_stalled_threshold(elapsed_ms: u64, steps_done: u64) -> u64 {
-    let expected = if steps_done == 0 { STEP_FIRST_EXPECT_MS } else { elapsed_ms / steps_done };
+    let expected = if steps_done == 0 {
+        STEP_FIRST_EXPECT_MS
+    } else {
+        elapsed_ms / steps_done
+    };
     expected.saturating_mul(3).max(STEP_STALLED_FLOOR_MS)
 }
 
 /// `steps_unreported` for an agent that has ended: fewer submitted steps
 /// than planned is info. Pure; the caller decides the agent is terminal.
-pub fn steps_unreported(agent: &str, view: Option<&crate::agent::worker_timeline::LiveView>, done: u64, total: u64) -> Option<Finding> {
+pub fn steps_unreported(
+    agent: &str,
+    view: Option<&crate::agent::worker_timeline::LiveView>,
+    done: u64,
+    total: u64,
+) -> Option<Finding> {
     (done < total).then(|| Finding {
         rule: Rule::StepsUnreported,
         severity: Severity::Info,
         agent: agent.to_string(),
-        dispatch: view.and_then(|v| v.dispatch).map(|d| d.to_hex()).unwrap_or_default(),
+        dispatch: view
+            .and_then(|v| v.dispatch)
+            .map(|d| d.to_hex())
+            .unwrap_or_default(),
         scope: agent.to_string(),
         observed: done,
         threshold: total,
@@ -227,29 +239,68 @@ fn overrun(e: &Evidence, t: &Thresholds, kind: &str, ms: u64) -> Option<(Severit
     // Waiting tools (`job_wait`, `job_output`) take as long as the job they
     // wait on: a baseline of their own call durations says nothing, so they
     // always use the same cold-start limit as bash.
-    let expect = e.tool_expect.as_ref().filter(|_| !matches!(kind, "job_wait" | "job_output"));
-    let label = expect.map_or_else(|| kind.to_string(), |x| crate::mode::agents_strip::display_safe(&x.class));
+    let expect = e
+        .tool_expect
+        .as_ref()
+        .filter(|_| !matches!(kind, "job_wait" | "job_output"));
+    let label = expect.map_or_else(
+        || kind.to_string(),
+        |x| crate::mode::agents_strip::display_safe(&x.class),
+    );
     match expect.filter(|x| x.calls >= BASELINE_MIN_CALLS) {
         Some(x) => {
             let (info, warn) = overrun_limits(x.avg_ms);
             if ms <= info {
                 return None;
             }
-            let (severity, limit) = if ms > warn && !e.tool_has_output { (Severity::Warn, warn) } else { (Severity::Info, info) };
-            Some((severity, limit, format!("{label} running {}, usually ~{}", format_hms(ms), format_hms(x.avg_ms))))
+            let (severity, limit) = if ms > warn && !e.tool_has_output {
+                (Severity::Warn, warn)
+            } else {
+                (Severity::Info, info)
+            };
+            Some((
+                severity,
+                limit,
+                format!(
+                    "{label} running {}, usually ~{}",
+                    format_hms(ms),
+                    format_hms(x.avg_ms)
+                ),
+            ))
         }
         None => {
-            let limit = if is_command_class(kind) { t.tool_overrun_cold_bash_ms } else { t.tool_overrun_cold_other_ms };
+            let limit = if is_command_class(kind) {
+                t.tool_overrun_cold_bash_ms
+            } else {
+                t.tool_overrun_cold_other_ms
+            };
             if ms <= limit {
                 return None;
             }
             // Output progress lowers the severity one step, as §3.2 says.
-            let severity = if e.tool_has_output { Severity::Info } else { Severity::Warn };
-            Some((severity, limit, if let Some(x) = expect.filter(|x| x.known()) {
-                format!("{label} running {}, usually ~{} (cold-start limit {})", format_hms(ms), format_hms(x.avg_ms), format_hms(limit))
+            let severity = if e.tool_has_output {
+                Severity::Info
             } else {
-                format!("{label} running {}, no baseline yet (limit {})", format_hms(ms), format_hms(limit))
-            }))
+                Severity::Warn
+            };
+            Some((
+                severity,
+                limit,
+                if let Some(x) = expect.filter(|x| x.known()) {
+                    format!(
+                        "{label} running {}, usually ~{} (cold-start limit {})",
+                        format_hms(ms),
+                        format_hms(x.avg_ms),
+                        format_hms(limit)
+                    )
+                } else {
+                    format!(
+                        "{label} running {}, no baseline yet (limit {})",
+                        format_hms(ms),
+                        format_hms(limit)
+                    )
+                },
+            ))
         }
     }
 }
@@ -284,9 +335,21 @@ pub fn evaluate(e: &Evidence, t: &Thresholds) -> Vec<Finding> {
     // span / request / job lane so two overruns in one agent stay apart.
     let dispatch = v.dispatch.map(|d| d.to_hex()).unwrap_or_default();
     let proc = v.proc.map(|p| p.short()).unwrap_or_default();
-    let span_scope = |s: &crate::agent::worker_timeline::LiveSpan| format!("{agent}/{proc}/{}:{}", s.ph.label(), s.id);
+    let span_scope = |s: &crate::agent::worker_timeline::LiveSpan| {
+        format!("{agent}/{proc}/{}:{}", s.ph.label(), s.id)
+    };
     let mut push = |rule, severity, observed, threshold, unit, scope: String, message: String| {
-        out.push(Finding { rule, severity, agent: agent.to_string(), dispatch: dispatch.clone(), scope, observed, threshold, unit, message });
+        out.push(Finding {
+            rule,
+            severity,
+            agent: agent.to_string(),
+            dispatch: dispatch.clone(),
+            scope,
+            observed,
+            threshold,
+            unit,
+            message,
+        });
     };
 
     // A queued agent (only the supervisor has written; no worker process
@@ -299,9 +362,23 @@ pub fn evaluate(e: &Evidence, t: &Thresholds) -> Vec<Finding> {
     // stream_silence: an open body whose content progress is old.
     if let Some(body) = v.active.iter().find(|s| s.ph == Phase::Body) {
         if v.progress_age_ms >= t.stream_silence_ms {
-            let severity = if v.progress_age_ms >= 2 * t.stream_silence_ms { Severity::Warn } else { Severity::Info };
-            push(Rule::StreamSilence, severity, v.progress_age_ms, t.stream_silence_ms, Unit::Ms, span_scope(body),
-                render(agent, format!("response stream quiet {}", format_hms(v.progress_age_ms))));
+            let severity = if v.progress_age_ms >= 2 * t.stream_silence_ms {
+                Severity::Warn
+            } else {
+                Severity::Info
+            };
+            push(
+                Rule::StreamSilence,
+                severity,
+                v.progress_age_ms,
+                t.stream_silence_ms,
+                Unit::Ms,
+                span_scope(body),
+                render(
+                    agent,
+                    format!("response stream quiet {}", format_hms(v.progress_age_ms)),
+                ),
+            );
         }
     }
 
@@ -311,37 +388,102 @@ pub fn evaluate(e: &Evidence, t: &Thresholds) -> Vec<Finding> {
             let try_no = h.try_.unwrap_or(0);
             // Deduplicated per agent, not per request span: a slow provider
             // makes every request slow and is one condition. Always info.
-            push(Rule::HeadersSlow, Severity::Info, h.ms, t.headers_slow_ms, Unit::Ms, agent.to_string(),
-                render(agent, format!("waiting {} for response headers (try {try_no})", format_hms(h.ms))));
+            push(
+                Rule::HeadersSlow,
+                Severity::Info,
+                h.ms,
+                t.headers_slow_ms,
+                Unit::Ms,
+                agent.to_string(),
+                render(
+                    agent,
+                    format!(
+                        "waiting {} for response headers (try {try_no})",
+                        format_hms(h.ms)
+                    ),
+                ),
+            );
         }
     }
 
     // tool_overrun / tool_silent / no_progress use the active tool or job.
     let tool = super::baseline::active_tool(v);
     if let Some(tool) = tool {
-        let class = if tool.ph == Phase::Job { "bash" } else { tool.tool.map_or("tool", |k| k.label()) };
+        let class = if tool.ph == Phase::Job {
+            "bash"
+        } else {
+            tool.tool.map_or("tool", |k| k.label())
+        };
         if tool.ms >= t.tool_overrun_min_ms.max(120_000) {
             if let Some((severity, limit, message)) = overrun(e, t, class, tool.ms) {
-                push(Rule::ToolOverrun, severity, tool.ms, limit, Unit::Ms, span_scope(tool), render(agent, message));
+                push(
+                    Rule::ToolOverrun,
+                    severity,
+                    tool.ms,
+                    limit,
+                    Unit::Ms,
+                    span_scope(tool),
+                    render(agent, message),
+                );
             }
         }
         // tool_silent: bash/job only, process alive, long quiet.
-        if matches!(class, "bash" | "job_start") && v.liveness == Liveness::Alive && v.quiet_ms >= t.tool_silent_ms {
-            let severity = if v.quiet_ms >= 2 * t.tool_silent_ms { Severity::Warn } else { Severity::Info };
-            push(Rule::ToolSilent, severity, v.quiet_ms, t.tool_silent_ms, Unit::Ms, span_scope(tool),
-                render(agent, format!("{class} has printed nothing for {} (process alive)", format_hms(v.quiet_ms))));
+        if matches!(class, "bash" | "job_start")
+            && v.liveness == Liveness::Alive
+            && v.quiet_ms >= t.tool_silent_ms
+        {
+            let severity = if v.quiet_ms >= 2 * t.tool_silent_ms {
+                Severity::Warn
+            } else {
+                Severity::Info
+            };
+            push(
+                Rule::ToolSilent,
+                severity,
+                v.quiet_ms,
+                t.tool_silent_ms,
+                Unit::Ms,
+                span_scope(tool),
+                render(
+                    agent,
+                    format!(
+                        "{class} has printed nothing for {} (process alive)",
+                        format_hms(v.quiet_ms)
+                    ),
+                ),
+            );
         }
     }
 
     // no_progress: long silence on content with healthy heartbeats, outside
     // waits that have their own rules. A long tool already reports itself.
-    let waiting = matches!(v.state, LiveState::Paused | LiveState::RetryWait | LiveState::Continuing)
-        || v.active.iter().any(|s| s.ph == Phase::Pause);
+    let waiting = matches!(
+        v.state,
+        LiveState::Paused | LiveState::RetryWait | LiveState::Continuing
+    ) || v.active.iter().any(|s| s.ph == Phase::Pause);
     let heartbeat_ok = v.heartbeat_age_ms < t.heartbeat_lost_ms;
     if !waiting && tool.is_none() && heartbeat_ok && v.progress_age_ms >= t.no_progress_ms {
-        let severity = if v.progress_age_ms >= 2 * t.no_progress_ms { Severity::Warn } else { Severity::Info };
-        push(Rule::NoProgress, severity, v.progress_age_ms, t.no_progress_ms, Unit::Ms, format!("{agent}/{proc}"),
-            render(agent, format!("no progress for {} (heartbeats normal, phase: {})", format_hms(v.progress_age_ms), v.state.label())));
+        let severity = if v.progress_age_ms >= 2 * t.no_progress_ms {
+            Severity::Warn
+        } else {
+            Severity::Info
+        };
+        push(
+            Rule::NoProgress,
+            severity,
+            v.progress_age_ms,
+            t.no_progress_ms,
+            Unit::Ms,
+            format!("{agent}/{proc}"),
+            render(
+                agent,
+                format!(
+                    "no progress for {} (heartbeats normal, phase: {})",
+                    format_hms(v.progress_age_ms),
+                    v.state.label()
+                ),
+            ),
+        );
     }
 
     // step_stalled: no plan step submitted for much longer than this
@@ -350,20 +492,48 @@ pub fn evaluate(e: &Evidence, t: &Thresholds) -> Vec<Finding> {
     // the orchestrator stops, re-plans and redispatches; scoped per step so
     // the notifier announces each step once.
     if let Some(total) = e.planned_steps.filter(|&n| v.steps_done < n) {
-        let in_gap = e.auto_continuing || matches!(v.state, LiveState::Queued | LiveState::Starting);
+        let in_gap =
+            e.auto_continuing || matches!(v.state, LiveState::Queued | LiveState::Starting);
         let running = v.liveness == Liveness::Alive && !waiting && !in_gap;
         let limit = step_stalled_threshold(v.elapsed_ms, v.steps_done);
         if running && v.step_age_ms > limit {
-            push(Rule::StepStalled, Severity::Info, v.step_age_ms, limit, Unit::Ms, agent.to_string(),
-                render(agent, format!("no plan step submitted for {} ({}/{total} done, limit {})",
-                    format_hms(v.step_age_ms), v.steps_done, format_hms(limit))));
+            push(
+                Rule::StepStalled,
+                Severity::Info,
+                v.step_age_ms,
+                limit,
+                Unit::Ms,
+                agent.to_string(),
+                render(
+                    agent,
+                    format!(
+                        "no plan step submitted for {} ({}/{total} done, limit {})",
+                        format_hms(v.step_age_ms),
+                        v.steps_done,
+                        format_hms(limit)
+                    ),
+                ),
+            );
         }
         if running && t.step_max_ms > 0 && v.step_age_ms > t.step_max_ms {
             let step = v.steps_done + 1;
-            push(Rule::StepOverdue, Severity::Warn, v.step_age_ms, t.step_max_ms, Unit::Ms, format!("{agent}/step{step}"),
-                render(agent, format!("step {step}/{total} running {}m (limit {}m) — stop it, review the brief, \
+            push(
+                Rule::StepOverdue,
+                Severity::Warn,
+                v.step_age_ms,
+                t.step_max_ms,
+                Unit::Ms,
+                format!("{agent}/step{step}"),
+                render(
+                    agent,
+                    format!(
+                        "step {step}/{total} running {}m (limit {}m) — stop it, review the brief, \
                     split the remaining work into smaller steps and redispatch",
-                    v.step_age_ms / 60_000, t.step_max_ms / 60_000)));
+                        v.step_age_ms / 60_000,
+                        t.step_max_ms / 60_000
+                    ),
+                ),
+            );
         }
     }
 
@@ -371,8 +541,21 @@ pub fn evaluate(e: &Evidence, t: &Thresholds) -> Vec<Finding> {
     // heartbeat is old. A clock jump suppresses it (design §3.2).
     let clock_jump = e.clock_jump || v.clock_jump;
     if v.liveness == Liveness::Alive && v.heartbeat_age_ms > t.heartbeat_lost_ms && !clock_jump {
-        push(Rule::HeartbeatLostAlive, Severity::Warn, v.heartbeat_age_ms, t.heartbeat_lost_ms, Unit::Ms, format!("{agent}/{proc}"),
-            render(agent, format!("no heartbeat for {} but the process is alive", format_hms(v.heartbeat_age_ms))));
+        push(
+            Rule::HeartbeatLostAlive,
+            Severity::Warn,
+            v.heartbeat_age_ms,
+            t.heartbeat_lost_ms,
+            Unit::Ms,
+            format!("{agent}/{proc}"),
+            render(
+                agent,
+                format!(
+                    "no heartbeat for {} but the process is alive",
+                    format_hms(v.heartbeat_age_ms)
+                ),
+            ),
+        );
     }
 
     // process_dead: the handle is dead while the registry still says live.
@@ -384,12 +567,26 @@ pub fn evaluate(e: &Evidence, t: &Thresholds) -> Vec<Finding> {
     // A dead child that already had a worker and is now back in the queue
     // (`Queued`, waiting for a permit) is the same continuation, and so is
     // an auto-continue the worker's event log announced that is still due.
-    let continuing = matches!(v.state, LiveState::Continuing | LiveState::RetryWait | LiveState::Queued | LiveState::Starting)
-        || e.auto_continuing;
+    let continuing = matches!(
+        v.state,
+        LiveState::Continuing | LiveState::RetryWait | LiveState::Queued | LiveState::Starting
+    ) || e.auto_continuing;
     let dead_ms = v.exited_ms.unwrap_or(0);
-    if v.liveness == Liveness::Dead && !v.state.is_terminal() && !continuing && !e.report_terminal && dead_ms >= PROCESS_DEAD_GRACE_MS {
-        push(Rule::ProcessDead, Severity::Warn, 0, 0, Unit::Count, format!("{agent}/{proc}"),
-            render(agent, "worker process exited without a final state".into()));
+    if v.liveness == Liveness::Dead
+        && !v.state.is_terminal()
+        && !continuing
+        && !e.report_terminal
+        && dead_ms >= PROCESS_DEAD_GRACE_MS
+    {
+        push(
+            Rule::ProcessDead,
+            Severity::Warn,
+            0,
+            0,
+            Unit::Count,
+            format!("{agent}/{proc}"),
+            render(agent, "worker process exited without a final state".into()),
+        );
     }
     drop(push);
     push_counters(e, t, agent, &dispatch, &mut out);
@@ -398,22 +595,61 @@ pub fn evaluate(e: &Evidence, t: &Thresholds) -> Vec<Finding> {
 
 /// The counter rules (failing calls, edit failures, retry storm, unknown
 /// share): they need no heartbeat, so they also run for a queued agent.
-fn push_counters(e: &Evidence, t: &Thresholds, agent: &str, dispatch: &str, out: &mut Vec<Finding>) {
+fn push_counters(
+    e: &Evidence,
+    t: &Thresholds,
+    agent: &str,
+    dispatch: &str,
+    out: &mut Vec<Finding>,
+) {
     let Some(v) = e.view.as_ref() else { return };
     let mut push = |rule, severity, observed, threshold, unit, scope: String, message: String| {
-        out.push(Finding { rule, severity, agent: agent.to_string(), dispatch: dispatch.to_string(), scope, observed, threshold, unit, message });
+        out.push(Finding {
+            rule,
+            severity,
+            agent: agent.to_string(),
+            dispatch: dispatch.to_string(),
+            scope,
+            observed,
+            threshold,
+            unit,
+            message,
+        });
     };
 
     // same_failing_call: a fingerprint failed `same_failing_calls` times in a row.
     if e.same_call_failures >= t.same_failing_calls {
-        push(Rule::SameFailingCall, Severity::Warn, e.same_call_failures, t.same_failing_calls, Unit::Count, agent.to_string(),
-            render(agent, format!("the same tool call failed {} times in a row", e.same_call_failures)));
+        push(
+            Rule::SameFailingCall,
+            Severity::Warn,
+            e.same_call_failures,
+            t.same_failing_calls,
+            Unit::Count,
+            agent.to_string(),
+            render(
+                agent,
+                format!(
+                    "the same tool call failed {} times in a row",
+                    e.same_call_failures
+                ),
+            ),
+        );
     }
 
     // edit_failures: consecutive edit/write errors.
     if e.edit_failures >= t.edit_failures {
-        push(Rule::EditFailures, Severity::Warn, e.edit_failures, t.edit_failures, Unit::Count, agent.to_string(),
-            render(agent, format!("{} edit/write failures in a row", e.edit_failures)));
+        push(
+            Rule::EditFailures,
+            Severity::Warn,
+            e.edit_failures,
+            t.edit_failures,
+            Unit::Count,
+            agent.to_string(),
+            render(
+                agent,
+                format!("{} edit/write failures in a row", e.edit_failures),
+            ),
+        );
     }
 
     // retry_storm: many retries, long cumulative wait, or repeated
@@ -425,13 +661,23 @@ fn push_counters(e: &Evidence, t: &Thresholds, agent: &str, dispatch: &str, out:
     if (by_count || by_wait || by_cont) && v.retry.is_some() {
         let mut why = Vec::new();
         if by_count {
-            why.push(format!("retries {} >= {}", e.retries_10m, t.retry_storm_count));
+            why.push(format!(
+                "retries {} >= {}",
+                e.retries_10m, t.retry_storm_count
+            ));
         }
         if by_wait {
-            why.push(format!("waiting {} >= {}", format_hms(e.retry_wait_ms), format_hms(t.retry_storm_wait_ms)));
+            why.push(format!(
+                "waiting {} >= {}",
+                format_hms(e.retry_wait_ms),
+                format_hms(t.retry_storm_wait_ms)
+            ));
         }
         if by_cont {
-            why.push(format!("continuations {} >= {}", e.continuations, t.retry_storm_cont));
+            why.push(format!(
+                "continuations {} >= {}",
+                e.continuations, t.retry_storm_cont
+            ));
         }
         // The dedup value follows the first limit crossed, in the unit of
         // that limit, so a doubling means the same thing the message says.
@@ -450,9 +696,22 @@ fn push_counters(e: &Evidence, t: &Thresholds, agent: &str, dispatch: &str, out:
 
     // unknown_high: too much of the elapsed time is unaccounted for.
     if let Some(pct) = e.unknown_pct {
-        if pct > t.unknown_pct as f64 && e.unknown_ms >= t.unknown_min_ms && e.coverage_ms >= 600_000 {
-            push(Rule::UnknownHigh, Severity::Info, pct.round() as u64, t.unknown_pct, Unit::Pct, agent.to_string(),
-                render(agent, format!("{}% of elapsed time is unaccounted", pct.round() as u64)));
+        if pct > t.unknown_pct as f64
+            && e.unknown_ms >= t.unknown_min_ms
+            && e.coverage_ms >= 600_000
+        {
+            push(
+                Rule::UnknownHigh,
+                Severity::Info,
+                pct.round() as u64,
+                t.unknown_pct,
+                Unit::Pct,
+                agent.to_string(),
+                render(
+                    agent,
+                    format!("{}% of elapsed time is unaccounted", pct.round() as u64),
+                ),
+            );
         }
     }
 }

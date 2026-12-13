@@ -47,7 +47,9 @@ const NOT_AVAILABLE: &str = "MCP is not available to agents on this platform yet
 /// (`registered_tool_name`) and a model-written list is matched the way
 /// `ToolRegistry::canonical_name` matches built-ins.
 pub fn is_mcp_name(name: &str) -> bool {
-    name.trim().to_ascii_lowercase().starts_with(MCP_TOOL_PREFIX)
+    name.trim()
+        .to_ascii_lowercase()
+        .starts_with(MCP_TOOL_PREFIX)
 }
 
 /// Split a `--tools` list into `(mcp, rest)`.
@@ -103,7 +105,11 @@ impl ProxyTool {
             .and_then(|r| r.split_once("__"))
             .map(|(s, _)| s.to_string())
             .unwrap_or_default();
-        Self { spec, server, backend }
+        Self {
+            spec,
+            server,
+            backend,
+        }
     }
 }
 
@@ -114,7 +120,10 @@ impl Tool for ProxyTool {
     }
 
     fn source(&self) -> ToolSource {
-        ToolSource::Mcp { server: self.server.clone(), endpoint: "via the parent agent".to_string() }
+        ToolSource::Mcp {
+            server: self.server.clone(),
+            endpoint: "via the parent agent".to_string(),
+        }
     }
 
     /// Sequential: the parent's `readOnlyHint` for the tool does not
@@ -189,7 +198,10 @@ impl ProxyTool {
 /// What the child learned from the parent at startup.
 enum Link {
     #[cfg(unix)]
-    Up { client: Arc<IpcClient>, granted: Vec<McpToolDef> },
+    Up {
+        client: Arc<IpcClient>,
+        granted: Vec<McpToolDef>,
+    },
     Down(String),
 }
 
@@ -200,7 +212,10 @@ async fn connect() -> Link {
         Err(e) => return Link::Down(e.to_string()),
     };
     match client.list_tools().await {
-        Ok(granted) => Link::Up { client: Arc::new(client), granted },
+        Ok(granted) => Link::Up {
+            client: Arc::new(client),
+            granted,
+        },
         Err(e) => Link::Down(format!("could not list the tools the parent granted: {e}")),
     }
 }
@@ -271,7 +286,10 @@ pub async fn register_proxies(registry: &mut ToolRegistry, names: &[String]) {
     let link = connect().await;
     match &link {
         Link::Down(reason) => {
-            crate::note!("nanopi: mcp: tools {} are unavailable to this agent: {reason}", names.join(", "));
+            crate::note!(
+                "nanopi: mcp: tools {} are unavailable to this agent: {reason}",
+                names.join(", ")
+            );
         }
         #[cfg(unix)]
         Link::Up { .. } => {}
@@ -282,7 +300,9 @@ pub async fn register_proxies(registry: &mut ToolRegistry, names: &[String]) {
 fn register_with(registry: &mut ToolRegistry, names: &[String], link: &Link) {
     for tool in build(names, link) {
         if let Err(name) = registry.register_external(Arc::new(tool)) {
-            crate::note!("nanopi: mcp: tool \"{name}\" collides with another tool and was not registered");
+            crate::note!(
+                "nanopi: mcp: tool \"{name}\" collides with another tool and was not registered"
+            );
         }
     }
 }

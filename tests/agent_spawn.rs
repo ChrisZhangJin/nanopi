@@ -8,13 +8,13 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use nanopi::agent::agents::{AgentConfig, AgentSource};
+use nanopi::agent_registry::{AgentRegistry, AgentState};
 use nanopi::config::AgentConfig as AgentLimits;
-use nanopi::agent_registry::{AgentState, AgentRegistry};
-use nanopi::tool::{Tool, ToolContext};
 use nanopi::tool::agent::{
-    build_child_args, build_child_env, run_single, ChildLaunchSpec, ChildProgram, AgentTool,
+    build_child_args, build_child_env, run_single, AgentTool, ChildLaunchSpec, ChildProgram,
 };
 use nanopi::tool::agent_ctl::SendMessageTool;
+use nanopi::tool::{Tool, ToolContext};
 
 mod common;
 
@@ -144,11 +144,20 @@ fn finish(reason: &str) -> String {
 fn local_launch(port: u16) -> ChildLaunchSpec {
     ChildLaunchSpec {
         parent: Some(nanopi::account::ResolvedEndpoint {
-            model: "fake-model".into(), base_url: format!("http://127.0.0.1:{port}"),
-            api_kind: Some("openai".into()), api_key: "not-a-real-key".into(), account_id: "fixture".into(),
-            provider: None, inline_think_tags: None, legacy_inline_key: false,
+            model: "fake-model".into(),
+            base_url: format!("http://127.0.0.1:{port}"),
+            api_kind: Some("openai".into()),
+            api_key: "not-a-real-key".into(),
+            account_id: "fixture".into(),
+            provider: None,
+            inline_think_tags: None,
+            legacy_inline_key: false,
         }),
-        limits: nanopi::tool::agent::ChildLimits { trust: Some(false), timeout: std::time::Duration::from_secs(60), ..Default::default() },
+        limits: nanopi::tool::agent::ChildLimits {
+            trust: Some(false),
+            timeout: std::time::Duration::from_secs(60),
+            ..Default::default()
+        },
         // Pin the child's profile. Left unset, `configure_child_env` passes
         // `profile::current()` — read from the *test process's* NANOPI_HOME
         // (the developer's real ~/.nanopi when run without isolation) — to a
@@ -198,7 +207,16 @@ async fn spawn_real_child() {
         file_path: PathBuf::from("/nonexistent/scout.md"),
     };
 
-    let out = run_single(&tool.launcher(), &agent, "SPAWN-TASK", &cwd, None, None, None).await;
+    let out = run_single(
+        &tool.launcher(),
+        &agent,
+        "SPAWN-TASK",
+        &cwd,
+        None,
+        None,
+        None,
+    )
+    .await;
     assert!(!out.is_error, "child failed: {}", out.content);
 
     let dir = cwd.join(".nanopi/agents").join(reg.run_id()).join("a1");
@@ -226,7 +244,10 @@ async fn spawn_real_child() {
     let snap = reg.snapshot();
     assert_eq!(snap.len(), 1);
     assert_eq!(snap[0].state, AgentState::Completed);
-    assert!(snap[0].pid.is_none(), "a completed worker no longer has a live PID");
+    assert!(
+        snap[0].pid.is_none(),
+        "a completed worker no longer has a live PID"
+    );
     let _ = std::fs::remove_dir_all(&cwd);
 }
 
@@ -300,9 +321,10 @@ fn archived_attempt_report(dir: &std::path::Path, reason: &str) -> String {
         .map(|e| e.path())
         .filter(|p| {
             p.is_file()
-                && p.to_string_lossy().rsplit('/').next().is_some_and(|n| {
-                    n.starts_with(&prefix) && n.ends_with(".md")
-                })
+                && p.to_string_lossy()
+                    .rsplit('/')
+                    .next()
+                    .is_some_and(|n| n.starts_with(&prefix) && n.ends_with(".md"))
         })
         .collect();
     assert_eq!(
@@ -347,7 +369,16 @@ async fn continue_finished_agent_same_id() {
         file_path: PathBuf::from("/nonexistent/scout.md"),
     };
 
-    let out = run_single(&tool.launcher(), &agent, "FIRST-TASK", &cwd, None, None, None).await;
+    let out = run_single(
+        &tool.launcher(),
+        &agent,
+        "FIRST-TASK",
+        &cwd,
+        None,
+        None,
+        None,
+    )
+    .await;
     assert!(!out.is_error, "first run failed: {}", out.content);
     let dir = cwd.join(".nanopi/agents").join(reg.run_id()).join("a1");
     let first_report = std::fs::read_to_string(dir.join("report.md")).unwrap();
@@ -435,7 +466,16 @@ async fn continue_finished_agent_from_earlier_process() {
         source: AgentSource::User,
         file_path: PathBuf::from("/nonexistent/scout.md"),
     };
-    let out = run_single(&tool_a.launcher(), &agent, "FIRST-TASK", &cwd, None, None, None).await;
+    let out = run_single(
+        &tool_a.launcher(),
+        &agent,
+        "FIRST-TASK",
+        &cwd,
+        None,
+        None,
+        None,
+    )
+    .await;
     assert!(!out.is_error, "first run failed: {}", out.content);
     let dir = cwd.join(".nanopi/agents").join(&run_id).join("a1");
     let first_report = std::fs::read_to_string(dir.join("report.md")).unwrap();
@@ -498,7 +538,8 @@ async fn send_message_from_earlier_process_unknown_id_is_in_band_error() {
     let _ = std::fs::remove_dir_all(&cwd);
     std::fs::create_dir_all(&cwd).unwrap();
 
-    let reg = AgentRegistry::with_run_id(&AgentLimits::default(), "20261004-000000-aaaaaaaa".into());
+    let reg =
+        AgentRegistry::with_run_id(&AgentLimits::default(), "20261004-000000-aaaaaaaa".into());
     let tool = SendMessageTool::with_registry(reg);
     let out = tool
         .execute(
@@ -568,7 +609,10 @@ async fn send_message_from_earlier_process_refuses_non_continuable_states() {
         assert!(out.content.contains("not continuable"), "{}", out.content);
 
         let after = std::fs::read_to_string(agent_dir.join("brief.md")).unwrap();
-        assert_eq!(before, after, "brief.md must be unchanged for state={state}");
+        assert_eq!(
+            before, after,
+            "brief.md must be unchanged for state={state}"
+        );
 
         let _ = std::fs::remove_dir_all(&cwd);
     }
@@ -635,10 +679,7 @@ fn iso_launcher(script: &str) -> nanopi::tool::agent::Launcher {
 }
 
 fn tmp_repo(tag: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!(
-        "nanopi-iso-{tag}-{}",
-        nanopi::util::uuid::v7()
-    ));
+    let d = std::env::temp_dir().join(format!("nanopi-iso-{tag}-{}", nanopi::util::uuid::v7()));
     std::fs::create_dir_all(&d).unwrap();
     let run = |args: &[&str]| {
         let out = std::process::Command::new("git")
@@ -647,7 +688,12 @@ fn tmp_repo(tag: &str) -> PathBuf {
             .args(args)
             .output()
             .expect("spawn git");
-        assert!(out.status.success(), "git {:?}: {}", args, String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "git {:?}: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
     };
     run(&["init", "-q"]);
     run(&["config", "user.name", "nanopi-test"]);
@@ -667,7 +713,16 @@ async fn worktree_isolation_creates_branch_and_path_and_removes_when_unchanged()
     let repo = tmp_repo("create");
     let script = format!("pwd > \"$(dirname \"$4\")/where\"; echo '{OK_ENV}'");
     let l = iso_launcher(&script);
-    let out = run_single(&l, &agent_fixture(), "t", &repo, None, None, Some("worktree")).await;
+    let out = run_single(
+        &l,
+        &agent_fixture(),
+        "t",
+        &repo,
+        None,
+        None,
+        Some("worktree"),
+    )
+    .await;
     assert!(!out.is_error, "{}", out.content);
 
     let dir = repo
@@ -675,7 +730,9 @@ async fn worktree_isolation_creates_branch_and_path_and_removes_when_unchanged()
         .join(l.registry.run_id())
         .join("a1");
     let where_path = std::fs::read_to_string(dir.join("where")).unwrap();
-    let want = repo.join(".nanopi/worktrees").join(format!("{}-a1", l.registry.run_id()));
+    let want = repo
+        .join(".nanopi/worktrees")
+        .join(format!("{}-a1", l.registry.run_id()));
     let repo_canon = std::fs::canonicalize(&repo).unwrap();
     let want_canon = repo_canon
         .join(".nanopi/worktrees")
@@ -715,16 +772,27 @@ async fn worktree_isolation_creates_branch_and_path_and_removes_when_unchanged()
 /// Explicit isolation must fail closed when there is no Git repository.
 #[tokio::test]
 async fn worktree_isolation_refuses_outside_git_repo() {
-    let non_repo = std::env::temp_dir().join(format!(
-        "nanopi-iso-norepo-{}",
-        nanopi::util::uuid::v7()
-    ));
+    let non_repo =
+        std::env::temp_dir().join(format!("nanopi-iso-norepo-{}", nanopi::util::uuid::v7()));
     std::fs::create_dir_all(&non_repo).unwrap();
     let script = format!("pwd > \"$(dirname \"$4\")/where\"; echo '{OK_ENV}'");
     let l = iso_launcher(&script);
-    let out = run_single(&l, &agent_fixture(), "t", &non_repo, None, None, Some("worktree")).await;
+    let out = run_single(
+        &l,
+        &agent_fixture(),
+        "t",
+        &non_repo,
+        None,
+        None,
+        Some("worktree"),
+    )
+    .await;
     assert!(out.is_error, "{}", out.content);
-    assert!(out.content.contains("agent not dispatched"), "{}", out.content);
+    assert!(
+        out.content.contains("agent not dispatched"),
+        "{}",
+        out.content
+    );
     assert!(l.registry.snapshot().is_empty());
     assert!(!non_repo.join(".nanopi/agents").exists());
 
@@ -746,10 +814,16 @@ async fn worktree_isolation_invalid_value_is_in_band_error() {
         },
     );
     let args = dispatch(serde_json::json!({"task": "t", "isolation": "bogus"}));
-    let err = tool.execute(args, &ctx).await.expect_err("should reject before spawn");
+    let err = tool
+        .execute(args, &ctx)
+        .await
+        .expect_err("should reject before spawn");
     let msg = format!("{err:?}");
     assert!(msg.contains("worktree"), "{msg}");
-    assert!(!cwd.join(".nanopi").exists(), "no agent dir should have been reserved");
+    assert!(
+        !cwd.join(".nanopi").exists(),
+        "no agent dir should have been reserved"
+    );
 
     let _ = std::fs::remove_dir_all(&cwd);
 }
@@ -767,13 +841,17 @@ async fn worktree_merge_no_conflict_auto_merges_and_cleans_up_background() {
 
     let tool = AgentTool::with_parts(reg.clone(), l.spec.clone(), l.program.clone());
     let ctx = ToolContext { cwd: repo.clone() };
-    let args = dispatch(serde_json::json!({"task": "t", "background": true, "isolation": "worktree"}));
+    let args =
+        dispatch(serde_json::json!({"task": "t", "background": true, "isolation": "worktree"}));
     let out = tool.execute(args, &ctx).await.expect("dispatch");
     assert!(!out.is_error, "{}", out.content);
 
     reg.wait_background().await;
 
-    assert!(repo.join("feature.txt").exists(), "merged file missing from main tree");
+    assert!(
+        repo.join("feature.txt").exists(),
+        "merged file missing from main tree"
+    );
     let dir = repo.join(".nanopi/agents").join(reg.run_id()).join("a1");
     let report = std::fs::read_to_string(dir.join("report.md")).unwrap();
     assert!(report.contains("worktree: merged"), "{report}");
@@ -887,7 +965,10 @@ async fn routed_real_child_uses_worker_account_instead_of_profile_endpoint() {
     let offline = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let offline_port = offline.local_addr().unwrap().port();
     drop(offline);
-    std::fs::write(home.join("accounts.toml"), format!(r#"
+    std::fs::write(
+        home.join("accounts.toml"),
+        format!(
+            r#"
 [accounts.alpha]
 base_url = 'http://127.0.0.1:{offline_port}/v1'
 vendor = 'openai'
@@ -896,7 +977,10 @@ key_env = 'ROUTING_TEST_ALPHA_NOT_SET'
 base_url = 'http://127.0.0.1:{port}/v1'
 vendor = 'openai'
 key = 'loopback-beta-fixture'
-"#)).unwrap();
+"#
+        ),
+    )
+    .unwrap();
     let config = r#"
 [orchestrator]
 model = 'alpha/fake-orchestrator'
@@ -907,24 +991,47 @@ pool = ['alpha/fake-orchestrator', 'beta/org/fake-worker']
     std::fs::write(home.join("config.toml"), config).unwrap();
     let cfg = toml::from_str(config).unwrap();
     let store = nanopi::account::AccountStore::load_in(&home).unwrap();
-    let parent = store.resolve_profile("default", &cfg, |_| Some("loopback-alpha-fixture".into()), Default::default()).unwrap();
+    let parent = store
+        .resolve_profile(
+            "default",
+            &cfg,
+            |_| Some("loopback-alpha-fixture".into()),
+            Default::default(),
+        )
+        .unwrap();
     let mut spec = local_launch(port);
     spec.configure(&home, store, &cfg, parent);
     spec.profile = Some("default".into());
     let program = ChildProgram {
         program: "env".into(),
-        leading_args: vec![format!("HOME={}", home.display()), format!("NANOPI_HOME={}", home.display()), env!("CARGO_BIN_EXE_nanopi").into()],
+        leading_args: vec![
+            format!("HOME={}", home.display()),
+            format!("NANOPI_HOME={}", home.display()),
+            env!("CARGO_BIN_EXE_nanopi").into(),
+        ],
     };
     let reg = AgentRegistry::with_run_id(&AgentLimits::default(), "m3-test-run".into());
     let tool = AgentTool::with_parts(reg.clone(), spec, program);
-    let out = tool.execute(dispatch(serde_json::json!({"task":"fixture", "background":false})), &ToolContext { cwd: cwd.into() }).await.unwrap();
-    assert!(!out.is_error && out.content.contains("WORKER-ACCOUNT-ANSWER"), "{}", out.content);
+    let out = tool
+        .execute(
+            dispatch(serde_json::json!({"task":"fixture", "background":false})),
+            &ToolContext { cwd: cwd.into() },
+        )
+        .await
+        .unwrap();
+    assert!(
+        !out.is_error && out.content.contains("WORKER-ACCOUNT-ANSWER"),
+        "{}",
+        out.content
+    );
     let entry = &reg.snapshot()[0];
     assert_eq!(entry.route.account.as_deref(), Some("beta"));
     let brief = std::fs::read_to_string(entry.dir.join("brief.md")).unwrap();
     assert!(brief.contains("model: org/fake-worker\n"));
     assert!(brief.contains("account: beta\nroute_source: default\nroute_reason: Configured or inherited worker default\n"), "{brief}");
-    assert!(!brief.contains("loopback-beta-fixture") && !out.content.contains("loopback-beta-fixture"));
+    assert!(
+        !brief.contains("loopback-beta-fixture") && !out.content.contains("loopback-beta-fixture")
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -943,17 +1050,34 @@ async fn worker_pause_blocks_stale_tools_and_resume_rereads_context() {
             let mut header = Vec::new();
             let mut byte = [0];
             while !header.ends_with(b"\r\n\r\n") {
-                if stream.read_exact(&mut byte).is_err() { return; }
+                if stream.read_exact(&mut byte).is_err() {
+                    return;
+                }
                 header.push(byte[0]);
             }
-            let size = String::from_utf8_lossy(&header).to_ascii_lowercase().lines()
-                .find_map(|l| l.strip_prefix("content-length:").and_then(|s| s.trim().parse::<usize>().ok())).unwrap();
+            let size = String::from_utf8_lossy(&header)
+                .to_ascii_lowercase()
+                .lines()
+                .find_map(|l| {
+                    l.strip_prefix("content-length:")
+                        .and_then(|s| s.trim().parse::<usize>().ok())
+                })
+                .unwrap();
             let mut request = vec![0; size];
-            if stream.read_exact(&mut request).is_err() { return; }
-            if requests.send(String::from_utf8(request).unwrap()).is_err() { return; }
+            if stream.read_exact(&mut request).is_err() {
+                return;
+            }
+            if requests.send(String::from_utf8(request).unwrap()).is_err() {
+                return;
+            }
             let chunks = if n == 0 {
-                if gate.recv_timeout(Duration::from_secs(15)).is_err() { return; }
-                vec![tool_call_delta(0, "old", "bash", r#"{"command":"touch stale-action"}"#), finish("tool_calls")]
+                if gate.recv_timeout(Duration::from_secs(15)).is_err() {
+                    return;
+                }
+                vec![
+                    tool_call_delta(0, "old", "bash", r#"{"command":"touch stale-action"}"#),
+                    finish("tool_calls"),
+                ]
             } else {
                 vec![delta("- [x] done"), finish("stop")]
             };
@@ -962,14 +1086,29 @@ async fn worker_pause_blocks_stale_tools_and_resume_rereads_context() {
         }
     });
     let root = tempfile::tempdir().unwrap();
-    let ctx = ToolContext { cwd: root.path().into() };
+    let ctx = ToolContext {
+        cwd: root.path().into(),
+    };
     let reg = AgentRegistry::new(&AgentLimits::default());
-    let launcher = AgentTool::with_parts(reg.clone(), local_launch(port), ChildProgram {
-        program: "env".into(),
-        leading_args: vec![format!("HOME={}", root.path().display()),
-            format!("NANOPI_HOME={}", root.path().join("home").display()), env!("CARGO_BIN_EXE_nanopi").into()],
-    });
-    let launched = launcher.execute(dispatch(json!({"task":"old premise", "background":true, "tools":["bash"]})), &ctx).await.unwrap();
+    let launcher = AgentTool::with_parts(
+        reg.clone(),
+        local_launch(port),
+        ChildProgram {
+            program: "env".into(),
+            leading_args: vec![
+                format!("HOME={}", root.path().display()),
+                format!("NANOPI_HOME={}", root.path().join("home").display()),
+                env!("CARGO_BIN_EXE_nanopi").into(),
+            ],
+        },
+    );
+    let launched = launcher
+        .execute(
+            dispatch(json!({"task":"old premise", "background":true, "tools":["bash"]})),
+            &ctx,
+        )
+        .await
+        .unwrap();
     assert!(!launched.is_error, "{}", launched.content);
     let response: Value = serde_json::from_str(&launched.content).unwrap();
     let id = response["id"].as_str().unwrap();
@@ -984,32 +1123,62 @@ async fn worker_pause_blocks_stale_tools_and_resume_rereads_context() {
     // busy box while the 200ms negative assertions below still pin the
     // stale-tool semantics.
     const WORKER_PROGRESS: Duration = Duration::from_secs(60);
-    assert!(tokio::time::timeout(WORKER_PROGRESS, seen.recv()).await.unwrap().unwrap().contains("old premise"));
+    assert!(tokio::time::timeout(WORKER_PROGRESS, seen.recv())
+        .await
+        .unwrap()
+        .unwrap()
+        .contains("old premise"));
     let pause = PauseAgentTool::with_registry(reg.clone());
     let paused = pause.execute(json!({"id":id}), &ctx).await.unwrap();
     assert!(!paused.is_error, "{}", paused.content);
-    assert_eq!(serde_json::from_str::<Value>(&paused.content).unwrap()["state"], "pausing");
+    assert_eq!(
+        serde_json::from_str::<Value>(&paused.content).unwrap()["state"],
+        "pausing"
+    );
     release.send(()).unwrap();
     tokio::time::timeout(WORKER_PROGRESS, async {
         loop {
             let out = pause.execute(json!({"id":id}), &ctx).await.unwrap();
             assert!(!out.is_error, "{}", out.content);
-            if serde_json::from_str::<Value>(&out.content).unwrap()["state"] == "paused" { break; }
+            if serde_json::from_str::<Value>(&out.content).unwrap()["state"] == "paused" {
+                break;
+            }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-    }).await.expect("worker never acknowledged pause");
-    assert!(tokio::time::timeout(Duration::from_millis(200), seen.recv()).await.is_err());
+    })
+    .await
+    .expect("worker never acknowledged pause");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), seen.recv())
+            .await
+            .is_err()
+    );
     assert!(!root.path().join("stale-action").exists());
     let brief_path = reg.snapshot()[0].dir.join("brief.md");
-    let brief = std::fs::read_to_string(&brief_path).unwrap().replace("old premise", "revised premise marker");
+    let brief = std::fs::read_to_string(&brief_path)
+        .unwrap()
+        .replace("old premise", "revised premise marker");
     std::fs::write(&brief_path, brief).unwrap();
-    let out = ResumeAgentTool::with_registry(reg.clone()).execute(json!({"id":id,"message":"resume message marker"}), &ctx).await.unwrap();
+    let out = ResumeAgentTool::with_registry(reg.clone())
+        .execute(json!({"id":id,"message":"resume message marker"}), &ctx)
+        .await
+        .unwrap();
     assert!(!out.is_error, "{}", out.content);
-    let next = tokio::time::timeout(WORKER_PROGRESS, seen.recv()).await.unwrap().unwrap();
-    assert!(next.contains("revised premise marker") && next.contains("resume message marker"), "{next}");
+    let next = tokio::time::timeout(WORKER_PROGRESS, seen.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        next.contains("revised premise marker") && next.contains("resume message marker"),
+        "{next}"
+    );
     assert!(!root.path().join("stale-action").exists());
     tokio::time::timeout(WORKER_PROGRESS, async {
-        while !reg.snapshot()[0].state.is_terminal() { tokio::time::sleep(Duration::from_millis(25)).await; }
-    }).await.expect("worker never completed");
+        while !reg.snapshot()[0].state.is_terminal() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("worker never completed");
     assert_eq!(reg.snapshot()[0].state, AgentState::Completed);
 }

@@ -84,20 +84,28 @@ impl FakeHttp {
             }
         }
         let head = String::from_utf8_lossy(&head).to_ascii_lowercase();
-        let method = head.split_whitespace().next().unwrap_or("").to_ascii_uppercase();
+        let method = head
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .to_ascii_uppercase();
         let header = |name: &str| {
             head.lines()
                 .find_map(|l| l.strip_prefix(&format!("{name}:")))
                 .map(|v| v.trim().to_string())
         };
-        let len: usize = header("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
+        let len: usize = header("content-length")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
         let mut body = vec![0u8; len];
         if stream.read_exact(&mut body).is_err() {
             return;
         }
         let rpc: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
         let rpc_method = rpc["method"].as_str().unwrap_or("").to_string();
-        log.lock().unwrap().push((method.clone(), rpc_method.clone(), header("mcp-session-id")));
+        log.lock()
+            .unwrap()
+            .push((method.clone(), rpc_method.clone(), header("mcp-session-id")));
 
         let reply = |status: &str, extra: &str, body: &str| {
             let r = format!(
@@ -117,7 +125,11 @@ impl FakeHttp {
                 let result = json!({"jsonrpc":"2.0","id":id,"result":{
                     "protocolVersion":"2025-06-18","capabilities":{"tools":{}},
                     "serverInfo":{"name":"fake-http","version":"1"}}});
-                reply("200 OK", &format!("{sse}Mcp-Session-Id: sess-1\r\n"), &message(result));
+                reply(
+                    "200 OK",
+                    &format!("{sse}Mcp-Session-Id: sess-1\r\n"),
+                    &message(result),
+                );
             }
             "notifications/initialized" => reply("202 Accepted", "", ""),
             "tools/list" => {
@@ -130,7 +142,12 @@ impl FakeHttp {
     }
 
     fn count(&self, method: &str, rpc: &str) -> usize {
-        self.log.lock().unwrap().iter().filter(|(m, r, _)| m == method && r == rpc).count()
+        self.log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, r, _)| m == method && r == rpc)
+            .count()
     }
 
     fn deletes(&self) -> Vec<Option<String>> {
@@ -159,10 +176,21 @@ struct Tui {
 impl Tui {
     fn spawn(fx: &Fixture) -> Self {
         let (mut master, mut slave) = (0, 0);
-        let ws = libc::winsize { ws_row: 30, ws_col: 100, ws_xpixel: 0, ws_ypixel: 0 };
+        let ws = libc::winsize {
+            ws_row: 30,
+            ws_col: 100,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
         // SAFETY: out-pointers to two ints and a winsize that outlives the call.
         let rc = unsafe {
-            libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null(), &ws)
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                &ws,
+            )
         };
         assert_eq!(rc, 0, "openpty");
         // SAFETY: both fds were just created and are owned here.
@@ -231,7 +259,12 @@ impl Tui {
                 }
             }
         });
-        Tui { child, master, out, cpr_queries }
+        Tui {
+            child,
+            master,
+            out,
+            cpr_queries,
+        }
     }
 
     /// Up, handlers installed, drawing: it has asked where the cursor is.
@@ -253,7 +286,10 @@ impl Tui {
 
     fn signal(&self, sig: libc::c_int) {
         // SAFETY: a plain syscall.
-        assert_eq!(unsafe { libc::kill(self.child.id() as libc::pid_t, sig) }, 0);
+        assert_eq!(
+            unsafe { libc::kill(self.child.id() as libc::pid_t, sig) },
+            0
+        );
     }
 
     /// `(ICANON, ECHO)` as the terminal currently has them. Raw mode
@@ -261,7 +297,11 @@ impl Tui {
     fn line_discipline(&self) -> (bool, bool) {
         // SAFETY: a zeroed termios is a valid out-parameter.
         let mut t: libc::termios = unsafe { std::mem::zeroed() };
-        assert_eq!(unsafe { libc::tcgetattr(self.master, &mut t) }, 0, "tcgetattr");
+        assert_eq!(
+            unsafe { libc::tcgetattr(self.master, &mut t) },
+            0,
+            "tcgetattr"
+        );
         (t.c_lflag & libc::ICANON != 0, t.c_lflag & libc::ECHO != 0)
     }
 
@@ -315,7 +355,12 @@ impl Fixture {
         }});
         std::fs::write(home.join("mcp.json"), config.to_string()).expect("mcp.json");
         std::fs::write(home.join("config.toml"), config_toml).expect("config.toml");
-        Self { dir, server_pid, helper_pid, extra_args: vec!["--no-hooks".into()] }
+        Self {
+            dir,
+            server_pid,
+            helper_pid,
+            extra_args: vec!["--no-hooks".into()],
+        }
     }
 
     fn with_hooks(mut self) -> Self {
@@ -340,7 +385,11 @@ impl Drop for Fixture {
 }
 
 fn read_pid(path: &Path) -> u32 {
-    std::fs::read_to_string(path).expect("pid file").trim().parse().expect("pid")
+    std::fs::read_to_string(path)
+        .expect("pid file")
+        .trim()
+        .parse()
+        .expect("pid")
 }
 
 fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
@@ -353,7 +402,10 @@ fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
 
 /// Alive = exists and is not a zombie.
 fn alive(pid: u32) -> bool {
-    let out = Command::new("ps").args(["-o", "stat=", "-p", &pid.to_string()]).output().expect("ps");
+    let out = Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+        .expect("ps");
     let stat = String::from_utf8_lossy(&out.stdout);
     !stat.trim().is_empty() && !stat.trim().starts_with('Z')
 }
@@ -361,7 +413,10 @@ fn alive(pid: u32) -> bool {
 fn assert_dies(what: &str, pid: u32) {
     let deadline = Instant::now() + Duration::from_secs(20);
     while alive(pid) {
-        assert!(Instant::now() < deadline, "{what} (pid {pid}) is still running");
+        assert!(
+            Instant::now() < deadline,
+            "{what} (pid {pid}) is still running"
+        );
         std::thread::sleep(Duration::from_millis(20));
     }
 }
@@ -372,31 +427,61 @@ fn run_signal_case(tag: &str, sig: libc::c_int, expect_code: i32) {
     let fx = Fixture::new(tag, http.port, "");
     let mut tui = Tui::spawn(&fx);
     tui.wait_ready(&fx);
-    wait_until("the HTTP session to be open", || http.count("POST", "tools/list") > 0);
+    wait_until("the HTTP session to be open", || {
+        http.count("POST", "tools/list") > 0
+    });
 
     let pid = tui.child.id();
     let (server, helper) = fx.pids();
-    assert!(fx.ipc_dir(pid).join("mcp.sock").exists(), "no channel socket while live");
-    assert!(http.deletes().is_empty(), "nothing has ended the session yet");
+    assert!(
+        fx.ipc_dir(pid).join("mcp.sock").exists(),
+        "no channel socket while live"
+    );
+    assert!(
+        http.deletes().is_empty(),
+        "nothing has ended the session yet"
+    );
     // Raw mode while it runs, so "restored" below means something.
-    assert_eq!(tui.line_discipline(), (false, false), "not in raw mode while live");
+    assert_eq!(
+        tui.line_discipline(),
+        (false, false),
+        "not in raw mode while live"
+    );
 
     tui.signal(sig);
     let status = tui.wait_exit();
-    assert_eq!(status.code(), Some(expect_code), "{status:?}\n{}", tui.output());
+    assert_eq!(
+        status.code(),
+        Some(expect_code),
+        "{status:?}\n{}",
+        tui.output()
+    );
 
     // The session was ended, by id.
-    assert_eq!(http.deletes(), vec![Some("sess-1".to_string())], "{:?}", http.log.lock().unwrap());
+    assert_eq!(
+        http.deletes(),
+        vec![Some("sess-1".to_string())],
+        "{:?}",
+        http.log.lock().unwrap()
+    );
     // No stdio server and no helper it left running.
     assert_dies("stdio MCP server", server);
     assert_dies("the helper the server backgrounded", helper);
     // No channel directory.
     assert!(!fx.ipc_dir(pid).exists(), "the channel directory survived");
     // Terminal modes back: cooked again, bracketed paste turned off.
-    assert_eq!(tui.line_discipline(), (true, true), "terminal left in raw mode");
+    assert_eq!(
+        tui.line_discipline(),
+        (true, true),
+        "terminal left in raw mode"
+    );
     let out = tui.output();
-    let on = out.rfind("\x1b[?2004h").expect("bracketed paste was enabled");
-    let off = out.rfind("\x1b[?2004l").expect("bracketed paste was never turned off");
+    let on = out
+        .rfind("\x1b[?2004h")
+        .expect("bracketed paste was enabled");
+    let off = out
+        .rfind("\x1b[?2004l")
+        .expect("bracketed paste was never turned off");
     assert!(off > on, "bracketed paste left on");
     // The orderly path's last line, same as `/quit`.
     assert!(out.contains("To resume:"), "{out}");
@@ -426,7 +511,9 @@ fn run_wedged(tag: &str) -> (Fixture, Tui, FakeHttp) {
     let fx = Fixture::new(tag, http.port, WEDGED_HOOK).with_hooks();
     let mut tui = Tui::spawn(&fx);
     tui.wait_ready(&fx);
-    wait_until("the HTTP session to be open", || http.count("POST", "tools/list") > 0);
+    wait_until("the HTTP session to be open", || {
+        http.count("POST", "tools/list") > 0
+    });
     (fx, tui, http)
 }
 
@@ -446,21 +533,33 @@ fn a_wedged_shutdown_is_cut_off_by_its_bound() {
 
     tui.signal(libc::SIGTERM);
     let signalled = Instant::now();
-    wait_until("the shutdown hook to start", || fx.dir.join("home/.nanopi/hook.pid").exists());
+    wait_until("the shutdown hook to start", || {
+        fx.dir.join("home/.nanopi/hook.pid").exists()
+    });
     let status = tui.wait_exit();
     let took = signalled.elapsed();
     kill_hook(&fx);
 
     assert_eq!(status.code(), Some(143), "{status:?}");
     // The hook alone would take 120 s; the bound is 7 s.
-    assert!(took >= Duration::from_secs(5), "cut off too early to be the bound: {took:?}");
-    assert!(took < Duration::from_secs(20), "the bound did not hold: {took:?}");
+    assert!(
+        took >= Duration::from_secs(5),
+        "cut off too early to be the bound: {took:?}"
+    );
+    assert!(
+        took < Duration::from_secs(20),
+        "the bound did not hold: {took:?}"
+    );
     // The MCP half of shutdown ran before the hook, so it was not skipped.
     assert_eq!(http.deletes().len(), 1);
     assert_dies("stdio MCP server", server);
     assert_dies("the helper the server backgrounded", helper);
     assert!(!fx.ipc_dir(tui.child.id()).exists());
-    assert_eq!(tui.line_discipline(), (true, true), "terminal left in raw mode");
+    assert_eq!(
+        tui.line_discipline(),
+        (true, true),
+        "terminal left in raw mode"
+    );
 }
 
 #[test]
@@ -469,7 +568,9 @@ fn a_second_signal_during_shutdown_exits_at_once() {
     let (server, helper) = fx.pids();
 
     tui.signal(libc::SIGTERM);
-    wait_until("the shutdown hook to start", || fx.dir.join("home/.nanopi/hook.pid").exists());
+    wait_until("the shutdown hook to start", || {
+        fx.dir.join("home/.nanopi/hook.pid").exists()
+    });
     let second = Instant::now();
     tui.signal(libc::SIGTERM);
     let status = tui.wait_exit();
@@ -477,10 +578,17 @@ fn a_second_signal_during_shutdown_exits_at_once() {
     kill_hook(&fx);
 
     assert_eq!(status.code(), Some(143), "{status:?}");
-    assert!(took < Duration::from_secs(3), "a second signal did not cut shutdown short: {took:?}");
+    assert!(
+        took < Duration::from_secs(3),
+        "a second signal did not cut shutdown short: {took:?}"
+    );
     assert_eq!(http.deletes().len(), 1);
     assert_dies("stdio MCP server", server);
     assert_dies("the helper the server backgrounded", helper);
     assert!(!fx.ipc_dir(tui.child.id()).exists());
-    assert_eq!(tui.line_discipline(), (true, true), "terminal left in raw mode");
+    assert_eq!(
+        tui.line_discipline(),
+        (true, true),
+        "terminal left in raw mode"
+    );
 }

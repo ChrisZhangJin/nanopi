@@ -22,10 +22,7 @@ use crate::agent::loop_::{Agent, HooksConfig, Provider};
 use crate::agent::permission::PermissionGate;
 use crate::agent::prompt_override::PromptOverrides;
 use crate::event::Usage;
-use crate::resources::{
-    load_skills, LoadSkillsOptions, LoadSkillsResult, Skill,
-    SkillDiagnostic,
-};
+use crate::resources::{load_skills, LoadSkillsOptions, LoadSkillsResult, Skill, SkillDiagnostic};
 use crate::tool::ToolRegistry;
 
 /// Where skills should be loaded from for a given run. Callers derive
@@ -101,8 +98,7 @@ pub struct AgentBuildInputs {
     /// v0.12: per-tool `executionMode` overrides from
     /// `[tool_exec_overrides]`, already validated against the registry
     /// by `config::load_config`.
-    pub tool_exec_overrides:
-        std::collections::BTreeMap<String, crate::tool::ExecutionMode>,
+    pub tool_exec_overrides: std::collections::BTreeMap<String, crate::tool::ExecutionMode>,
     /// v0.11.0: `[[extensions]]` from config.toml. Each entry points at
     /// a `.wasm` component (or a directory of them) whose exported
     /// tools get registered alongside the built-ins. Ignored entirely
@@ -176,7 +172,10 @@ fn load_extensions(
     }
     for (subject, mut names) in registered {
         names.sort();
-        notices.push(Notice::info(subject, format!("tools: {}", names.join(", "))));
+        notices.push(Notice::info(
+            subject,
+            format!("tools: {}", names.join(", ")),
+        ));
     }
 
     // Commands are judged as a set, not one at a time: a name claimed
@@ -193,11 +192,15 @@ fn load_extensions(
     }
     for (plugin, mut cmds) in by_plugin {
         cmds.sort();
-        notices.push(Notice::info(plugin, format!("commands: {}", cmds.join(", "))));
+        notices.push(Notice::info(
+            plugin,
+            format!("commands: {}", cmds.join(", ")),
+        ));
     }
 
     crate::render::notice::emit("Extensions", &notices);
-    let event_subscribers = crate::subscriber::EventSubscribers::from_subscribers(summary.subscribers);
+    let event_subscribers =
+        crate::subscriber::EventSubscribers::from_subscribers(summary.subscribers);
     (resolved.commands, event_subscribers, grants)
 }
 
@@ -618,8 +621,7 @@ impl Agent {
             .iter()
             .map(|(path, e)| (crate::wasm::plugin_stem(path).to_string(), e.clone()))
             .collect();
-        let failed_names: Vec<String> =
-            report.failed.iter().map(|(n, _)| n.clone()).collect();
+        let failed_names: Vec<String> = report.failed.iter().map(|(n, _)| n.clone()).collect();
 
         report.retired = previous
             .iter()
@@ -780,7 +782,15 @@ pub fn compose_system_prompt(
     no_context_files: bool,
     overrides: &PromptOverrides,
 ) -> String {
-    compose_system_prompt_mode(cwd, tool_names, skills, no_context_files, overrides, false, &[])
+    compose_system_prompt_mode(
+        cwd,
+        tool_names,
+        skills,
+        no_context_files,
+        overrides,
+        false,
+        &[],
+    )
 }
 
 /// Mode-aware variant of [`compose_system_prompt`] (ORC-03/ORC-04).

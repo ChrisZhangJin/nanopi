@@ -7,18 +7,32 @@
 /// Exact and case-sensitive: catalogue or gateway tier metadata is not an
 /// authority here, and suffixes (including snapshots) do not inherit the label.
 pub(crate) fn is_frontier(model: &str) -> bool {
-    matches!(model,
-        "claude-opus-5-5" | "anthropic/claude-opus-5-5"
-        | "gpt-5.6" | "openai/gpt-5.6" | "gpt-5.6-sol" | "openai/gpt-5.6-sol"
-        | "deepseek-v4-pro" | "deepseek/deepseek-v4-pro"
-        | "glm-5.4" | "zai/glm-5.4" | "z-ai/glm-5.4"
-        | "MiniMax-M3" | "minimax/MiniMax-M3"
-        | "qwen3.8-max" | "qwen/qwen3.8-max"
+    matches!(
+        model,
+        "claude-opus-5-5"
+            | "anthropic/claude-opus-5-5"
+            | "gpt-5.6"
+            | "openai/gpt-5.6"
+            | "gpt-5.6-sol"
+            | "openai/gpt-5.6-sol"
+            | "deepseek-v4-pro"
+            | "deepseek/deepseek-v4-pro"
+            | "glm-5.4"
+            | "zai/glm-5.4"
+            | "z-ai/glm-5.4"
+            | "MiniMax-M3"
+            | "minimax/MiniMax-M3"
+            | "qwen3.8-max"
+            | "qwen/qwen3.8-max"
     )
 }
 
 pub(crate) fn tier_label(model: &str) -> &'static str {
-    if is_frontier(model) { "Frontier" } else { "Non-frontier" }
+    if is_frontier(model) {
+        "Frontier"
+    } else {
+        "Non-frontier"
+    }
 }
 
 /// `complete_ms` is the measured mean completion time in milliseconds
@@ -36,7 +50,11 @@ pub(crate) fn picker_metrics(model: &str, tags: Tags, complete_ms: Option<f64>) 
 /// Routing metadata. Relative scores are not prices.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Tier { Small, Mid, Frontier }
+pub enum Tier {
+    Small,
+    Mid,
+    Frontier,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default, bound(deserialize = "T: serde::Deserialize<'de> + Default"))]
@@ -63,8 +81,14 @@ pub type Tags = ModelTags<&'static [&'static str]>;
 
 impl Tags {
     pub const EMPTY: Self = Self {
-        tier: None, cost: None, speed: None, vision: None, tools: None,
-        reasoning: None, max_output: None, tags: None,
+        tier: None,
+        cost: None,
+        speed: None,
+        vision: None,
+        tools: None,
+        reasoning: None,
+        max_output: None,
+        tags: None,
     };
 }
 
@@ -120,13 +144,25 @@ pub fn lookup(model_id: &str) -> Option<&'static ModelInfo> {
     find(model_id).or_else(|| {
         let last = model_id.rsplit('/').next().unwrap_or(model_id);
         let bare = strip_vendor_dot(last);
-        (bare != model_id && !bare.is_empty()).then(|| find(bare)).flatten()
+        (bare != model_id && !bare.is_empty())
+            .then(|| find(bare))
+            .flatten()
     })
 }
 
 /// Bedrock-style `anthropic.claude-…` / `us.anthropic.claude-…` → `claude-…`.
 fn strip_vendor_dot(id: &str) -> &str {
-    const VENDORS: &[&str] = &["anthropic.", "meta.", "amazon.", "mistral.", "cohere.", "ai21.", "deepseek.", "qwen.", "openai."];
+    const VENDORS: &[&str] = &[
+        "anthropic.",
+        "meta.",
+        "amazon.",
+        "mistral.",
+        "cohere.",
+        "ai21.",
+        "deepseek.",
+        "qwen.",
+        "openai.",
+    ];
     let lc = id.to_ascii_lowercase();
     for region in ["", "us.", "eu.", "apac.", "global.", "jp.", "au."] {
         for v in VENDORS {
@@ -186,7 +222,9 @@ impl ModelKind {
     pub fn from_metadata(mode: Option<&str>, output_modalities: Option<&[String]>) -> Option<Self> {
         let from_mode = mode.and_then(|m| {
             Some(match m.to_ascii_lowercase().as_str() {
-                "chat" | "responses" | "language" | "code" | "llm" | "text-generation" => Self::Chat,
+                "chat" | "responses" | "language" | "code" | "llm" | "text-generation" => {
+                    Self::Chat
+                }
                 "completion" | "completions" => Self::Completion,
                 "embedding" | "embeddings" => Self::Embedding,
                 "rerank" | "reranker" => Self::Other,
@@ -194,7 +232,13 @@ impl ModelKind {
                 "video_generation" | "video" => Self::Video,
                 "3d" | "3d_generation" | "three_d" => Self::ThreeD,
                 "search" => Self::Search,
-                "audio_transcription" | "audio_speech" | "audio" | "transcription" | "tts" | "speech" | "stt" => Self::Audio,
+                "audio_transcription"
+                | "audio_speech"
+                | "audio"
+                | "transcription"
+                | "tts"
+                | "speech"
+                | "stt" => Self::Audio,
                 "moderation" | "moderations" => Self::Moderation,
                 "realtime" => Self::Realtime,
                 _ => return None,
@@ -203,12 +247,19 @@ impl ModelKind {
         from_mode.or_else(|| {
             let out = output_modalities?;
             let has = |k: &str| out.iter().any(|o| o.eq_ignore_ascii_case(k));
-            if has("text") { Some(Self::Chat) }
-            else if has("image") { Some(Self::Image) }
-            else if has("audio") { Some(Self::Audio) }
-            else if has("video") { Some(Self::Video) }
-            else if has("embeddings") || has("embedding") { Some(Self::Embedding) }
-            else { None }
+            if has("text") {
+                Some(Self::Chat)
+            } else if has("image") {
+                Some(Self::Image)
+            } else if has("audio") {
+                Some(Self::Audio)
+            } else if has("video") {
+                Some(Self::Video)
+            } else if has("embeddings") || has("embedding") {
+                Some(Self::Embedding)
+            } else {
+                None
+            }
         })
     }
 }
@@ -220,7 +271,10 @@ impl ModelKind {
 pub fn capability(model_id: &str) -> ModelKind {
     let full = model_id.to_ascii_lowercase();
     let seg = full.rsplit('/').next().unwrap_or(&full);
-    let tokens: Vec<&str> = seg.split(|c: char| !c.is_ascii_alphanumeric()).filter(|t| !t.is_empty()).collect();
+    let tokens: Vec<&str> = seg
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
     let tok = |t: &str| tokens.contains(&t);
     let tok_prefix = |p: &str| tokens.iter().any(|t| t.starts_with(p));
     let tok_suffix = |s: &str| tokens.iter().any(|t| t.ends_with(s));
@@ -231,9 +285,16 @@ pub fn capability(model_id: &str) -> ModelKind {
         matches!((it.next(), it.next(), it.next()), (Some(a), Some(b), None)
             if !a.is_empty() && !b.is_empty() && a.bytes().all(|c| c.is_ascii_digit()) && b.bytes().all(|c| c.is_ascii_digit()))
     });
-    if seg.starts_with("ft:") || full.contains("/ft:") || seg.starts_with("babbage") || seg.starts_with("davinci")
-        || seg.starts_with("text-davinci") || seg.starts_with("text-curie") || seg.starts_with("text-ada") || seg.starts_with("text-babbage")
-        || has("gpt-3.5-turbo-instruct") {
+    if seg.starts_with("ft:")
+        || full.contains("/ft:")
+        || seg.starts_with("babbage")
+        || seg.starts_with("davinci")
+        || seg.starts_with("text-davinci")
+        || seg.starts_with("text-curie")
+        || seg.starts_with("text-ada")
+        || seg.starts_with("text-babbage")
+        || has("gpt-3.5-turbo-instruct")
+    {
         return ModelKind::Completion;
     }
     if has("embedding") || tok_prefix("embed") || tok("rerank") || tok_prefix("reranker") {
@@ -243,16 +304,36 @@ pub fn capability(model_id: &str) -> ModelKind {
         return ModelKind::Moderation;
     }
     // `indextts-2`, `funasr`: speech brands glued onto tts/asr.
-    if tok("tts") || tok("asr") || tok("stt") || tok("speech") || tok_prefix("whisper") || tok_prefix("transcribe")
-        || has("transcription") || tok_suffix("tts") || tok_suffix("asr") || tok_prefix("voiceclone")
-        || tok_prefix("voicedesign") || seg.starts_with("gpt-audio") || has("-audio-preview") {
+    if tok("tts")
+        || tok("asr")
+        || tok("stt")
+        || tok("speech")
+        || tok_prefix("whisper")
+        || tok_prefix("transcribe")
+        || has("transcription")
+        || tok_suffix("tts")
+        || tok_suffix("asr")
+        || tok_prefix("voiceclone")
+        || tok_prefix("voicedesign")
+        || seg.starts_with("gpt-audio")
+        || has("-audio-preview")
+    {
         return ModelKind::Audio;
     }
     if tok("realtime") || tok("live") || has("native-audio") {
         return ModelKind::Realtime;
     }
-    if sized || tok("image") || tok("images") || seg.starts_with("dall-e") || tok_prefix("imagen") || tok("flux")
-        || has("stable-diffusion") || tok("sdxl") || tok("midjourney") || tok_prefix("hidream") {
+    if sized
+        || tok("image")
+        || tok("images")
+        || seg.starts_with("dall-e")
+        || tok_prefix("imagen")
+        || tok("flux")
+        || has("stable-diffusion")
+        || tok("sdxl")
+        || tok("midjourney")
+        || tok_prefix("hidream")
+    {
         return ModelKind::Image;
     }
     // `hy-3d-3.0` splits into `hy`,`3d`,`3`,`0`; `hi3d-2.1`, `hunyuan3d-2`.
@@ -264,8 +345,11 @@ pub fn capability(model_id: &str) -> ModelKind {
     if tok("sora") || tok("veo") || (tok_prefix("video") && !has("vision")) {
         return ModelKind::Video;
     }
-    if has("search-preview") || has("search-api") || seg.starts_with("o3-deep-research")
-        || seg.starts_with("o4-mini-deep-research") {
+    if has("search-preview")
+        || has("search-api")
+        || seg.starts_with("o3-deep-research")
+        || seg.starts_with("o4-mini-deep-research")
+    {
         return ModelKind::Search;
     }
     if seg == "container" || has("computer-use") {
@@ -285,7 +369,8 @@ pub fn is_chat_model(model_id: &str) -> bool {
 /// id carries no trailing date.
 pub fn undated_alias(model_id: &str) -> Option<&str> {
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
-    let year_ok = |y: &str| y.len() == 4 && digits(y) && (y.starts_with("19") || y.starts_with("20"));
+    let year_ok =
+        |y: &str| y.len() == 4 && digits(y) && (y.starts_with("19") || y.starts_with("20"));
     let b = model_id.as_bytes();
     let n = b.len();
     // -YYYYMMDD
@@ -297,7 +382,11 @@ pub fn undated_alias(model_id: &str) -> Option<&str> {
     }
     // -YYYY-MM-DD
     if n > 11 && b[n - 11] == b'-' && b[n - 6] == b'-' && b[n - 3] == b'-' {
-        let (y, m, d) = (&model_id[n - 10..n - 6], &model_id[n - 5..n - 3], &model_id[n - 2..]);
+        let (y, m, d) = (
+            &model_id[n - 10..n - 6],
+            &model_id[n - 5..n - 3],
+            &model_id[n - 2..],
+        );
         if year_ok(y) && digits(m) && digits(d) {
             return Some(&model_id[..n - 11]);
         }
@@ -374,21 +463,39 @@ pub fn fmt_tokens(n: u32) -> String {
 /// what it rewrites. It unions rather than replaces, so an entry here
 /// is never dropped by a refresh.
 const FRONTIER: Tags = Tags {
-    tier: Some(Tier::Frontier), cost: Some(5), speed: Some(2), vision: Some(true),
-    tools: Some(true), reasoning: Some(true),
-    tags: Some(&["refactor", "architecture", "debug-hard"]), ..Tags::EMPTY
+    tier: Some(Tier::Frontier),
+    cost: Some(5),
+    speed: Some(2),
+    vision: Some(true),
+    tools: Some(true),
+    reasoning: Some(true),
+    tags: Some(&["refactor", "architecture", "debug-hard"]),
+    ..Tags::EMPTY
 };
 const BALANCED: Tags = Tags {
-    tier: Some(Tier::Mid), cost: Some(3), speed: Some(3),
-    tools: Some(true), reasoning: Some(true), tags: Some(&["edit", "debug"]), ..Tags::EMPTY
+    tier: Some(Tier::Mid),
+    cost: Some(3),
+    speed: Some(3),
+    tools: Some(true),
+    reasoning: Some(true),
+    tags: Some(&["edit", "debug"]),
+    ..Tags::EMPTY
 };
 const FAST: Tags = Tags {
-    tier: Some(Tier::Small), cost: Some(1), speed: Some(5),
-    tools: Some(true), tags: Some(&["search", "tests"]), ..Tags::EMPTY
+    tier: Some(Tier::Small),
+    cost: Some(1),
+    speed: Some(5),
+    tools: Some(true),
+    tags: Some(&["search", "tests"]),
+    ..Tags::EMPTY
 };
 const BULK: Tags = Tags {
-    tier: Some(Tier::Mid), cost: Some(1), speed: Some(4), tools: Some(true),
-    tags: Some(&["bulk-edit", "tests"]), ..Tags::EMPTY
+    tier: Some(Tier::Mid),
+    cost: Some(1),
+    speed: Some(4),
+    tools: Some(true),
+    tags: Some(&["bulk-edit", "tests"]),
+    ..Tags::EMPTY
 };
 
 const BUILTIN_MODELS: &[ModelInfo] = &[

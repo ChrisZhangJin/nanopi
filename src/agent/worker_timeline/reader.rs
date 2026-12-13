@@ -107,7 +107,9 @@ impl TimelineReader {
             self.stamp.file_len = meta.len();
             return poll;
         }
-        let Ok(mut file) = File::open(&self.path) else { return poll };
+        let Ok(mut file) = File::open(&self.path) else {
+            return poll;
+        };
         if file.seek(SeekFrom::Start(self.offset)).is_err() {
             return poll;
         }

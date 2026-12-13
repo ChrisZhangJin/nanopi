@@ -48,8 +48,8 @@ mod fsutil;
 pub mod import;
 
 pub use import::{
-    apply_import, apply_import_report, plan_import, Choice, Choices, Group, GroupCounts, ImportPlan, ImportReport, ItemStatus, Outcome,
-    PlanItem, PlanTotals, SnapshotTo,
+    apply_import, apply_import_report, plan_import, Choice, Choices, Group, GroupCounts,
+    ImportPlan, ImportReport, ItemStatus, Outcome, PlanItem, PlanTotals, SnapshotTo,
 };
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -109,29 +109,57 @@ impl Sections {
 
     /// Every section except sessions.
     pub fn all() -> Self {
-        Self { profiles: true, accounts: true, skills: true, mcp: true, memory: true, sessions: false }
+        Self {
+            profiles: true,
+            accounts: true,
+            skills: true,
+            mcp: true,
+            memory: true,
+            sessions: false,
+        }
     }
 
     /// Every section including sessions (what import considers by default).
     pub fn everything() -> Self {
-        Self { sessions: true, ..Self::all() }
+        Self {
+            sessions: true,
+            ..Self::all()
+        }
     }
 
-    const NONE: Self = Self { profiles: false, accounts: false, skills: false, mcp: false, memory: false, sessions: false };
+    const NONE: Self = Self {
+        profiles: false,
+        accounts: false,
+        skills: false,
+        mcp: false,
+        memory: false,
+        sessions: false,
+    };
 
     /// `profiles,skills` → just those. `all` selects everything but sessions.
     pub fn parse(list: &str) -> Result<Self, String> {
         let mut s = Self::NONE;
         for word in list.split(',').map(str::trim).filter(|w| !w.is_empty()) {
             match word {
-                "all" => s = Self { sessions: s.sessions, ..Self::all() },
+                "all" => {
+                    s = Self {
+                        sessions: s.sessions,
+                        ..Self::all()
+                    }
+                }
                 "sessions" | "session" => s.sessions = true,
                 "profiles" | "profile" => s.profiles = true,
                 "accounts" | "account" => s.accounts = true,
                 "skills" | "skill" => s.skills = true,
                 "mcp" => s.mcp = true,
                 "memory" => s.memory = true,
-                other => return Err(format!("unknown backup section `{}` (use {})", shown(other), Self::NAMES)),
+                other => {
+                    return Err(format!(
+                        "unknown backup section `{}` (use {})",
+                        shown(other),
+                        Self::NAMES
+                    ))
+                }
             }
         }
         if s == Self::NONE {
@@ -156,7 +184,12 @@ pub struct ExportOptions {
 
 impl Default for ExportOptions {
     fn default() -> Self {
-        Self { sections: Sections::default(), profiles: Vec::new(), skills: Vec::new(), include_secrets: true }
+        Self {
+            sections: Sections::default(),
+            profiles: Vec::new(),
+            skills: Vec::new(),
+            include_secrets: true,
+        }
     }
 }
 
@@ -164,7 +197,10 @@ impl ExportOptions {
     /// Defaults, but leaving every secret value out (`--without-secrets`).
     #[cfg(test)]
     pub fn without_secrets() -> Self {
-        Self { include_secrets: false, ..Self::default() }
+        Self {
+            include_secrets: false,
+            ..Self::default()
+        }
     }
 }
 
@@ -180,7 +216,11 @@ pub struct ImportOptions {
 
 impl Default for ImportOptions {
     fn default() -> Self {
-        Self { sections: Sections::everything(), renames: Vec::new(), choices: Choices::default() }
+        Self {
+            sections: Sections::everything(),
+            renames: Vec::new(),
+            choices: Choices::default(),
+        }
     }
 }
 
@@ -236,7 +276,9 @@ struct ProfileEntry {
 impl Drop for ProfileEntry {
     fn drop(&mut self) {
         self.config.zeroize();
-        if let Some(k) = &mut self.api_key { k.zeroize(); }
+        if let Some(k) = &mut self.api_key {
+            k.zeroize();
+        }
     }
 }
 
@@ -253,8 +295,12 @@ struct AccountEntry {
 
 impl Drop for AccountEntry {
     fn drop(&mut self) {
-        if let Some(k) = &mut self.key { k.zeroize(); }
-        if let Some(k) = &mut self.account.key { k.zeroize(); }
+        if let Some(k) = &mut self.key {
+            k.zeroize();
+        }
+        if let Some(k) = &mut self.account.key {
+            k.zeroize();
+        }
     }
 }
 
@@ -302,8 +348,12 @@ struct McpServer {
 
 impl Drop for McpServer {
     fn drop(&mut self) {
-        for v in self.env.values_mut().chain(self.headers.values_mut()) { v.zeroize(); }
-        if let Some(u) = &mut self.url { u.zeroize(); }
+        for v in self.env.values_mut().chain(self.headers.values_mut()) {
+            v.zeroize();
+        }
+        if let Some(u) = &mut self.url {
+            u.zeroize();
+        }
     }
 }
 
@@ -338,14 +388,24 @@ impl Drop for SessionFile {
 /// A user-supplied or bundle-supplied name made safe to print: control
 /// characters replaced and length capped.
 fn shown(s: &str) -> String {
-    let mut out: String = s.chars().take(64).map(|c| if c.is_control() { '?' } else { c }).collect();
-    if s.chars().count() > 64 { out.push('…'); }
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('…');
+    }
     out
 }
 
 fn list(names: impl IntoIterator<Item = impl AsRef<str>>) -> String {
     let v: Vec<String> = names.into_iter().map(|n| shown(n.as_ref())).collect();
-    if v.is_empty() { "none".into() } else { v.join(", ") }
+    if v.is_empty() {
+        "none".into()
+    } else {
+        v.join(", ")
+    }
 }
 
 // ── export ───────────────────────────────────────────────────────────
@@ -398,12 +458,18 @@ impl Phase {
     /// e.g. `[2/4] Compressing 3.1 MiB…`
     pub fn describe(self) -> String {
         let what = match self {
-            Self::Collecting => "Collecting profiles, accounts, skills, MCP, memory and sessions…".to_string(),
+            Self::Collecting => {
+                "Collecting profiles, accounts, skills, MCP, memory and sessions…".to_string()
+            }
             Self::Compressing { bytes } => format!("Compressing {}…", human_bytes(bytes)),
-            Self::Encrypting { bytes } => format!("Deriving key and encrypting {}…", human_bytes(bytes)),
+            Self::Encrypting { bytes } => {
+                format!("Deriving key and encrypting {}…", human_bytes(bytes))
+            }
             Self::Writing { bytes } => format!("Writing {}…", human_bytes(bytes)),
             Self::Reading { bytes } => format!("Reading {}…", human_bytes(bytes)),
-            Self::Decrypting { bytes } => format!("Deriving key and decrypting {}…", human_bytes(bytes)),
+            Self::Decrypting { bytes } => {
+                format!("Deriving key and decrypting {}…", human_bytes(bytes))
+            }
             Self::Decompressing { bytes } => format!("Decompressing {}…", human_bytes(bytes)),
             Self::Checking => "Validating contents and comparing with this machine…".to_string(),
             Self::Snapshot => "Saving the rollback snapshot…".to_string(),
@@ -460,19 +526,30 @@ pub(crate) fn export_with_iterations(
     let (bundle, mut warnings) = collect(home, opts)?;
     let plain = Zeroizing::new(serde_json::to_vec(&bundle).map_err(|_| "cannot encode backup")?);
     if plain.len() > MAX_BUNDLE_BYTES {
-        return Err(format!("backup is larger than the {} limit; export fewer sections", human_bytes(MAX_BUNDLE_BYTES)));
+        return Err(format!(
+            "backup is larger than the {} limit; export fewer sections",
+            human_bytes(MAX_BUNDLE_BYTES)
+        ));
     }
     progress(Phase::Compressing { bytes: plain.len() });
     let packed = crypto::compress(&plain)?;
     drop(plain);
-    progress(Phase::Encrypting { bytes: packed.len() });
+    progress(Phase::Encrypting {
+        bytes: packed.len(),
+    });
     let sealed = crypto::seal_packed(&packed, password, iterations)?;
     drop(packed);
-    progress(Phase::Writing { bytes: sealed.len() });
+    progress(Phase::Writing {
+        bytes: sealed.len(),
+    });
     let path = fsutil::write_unique(&dir, stem, EXTENSION, &sealed)?;
     let mut lines = bundle_summary(&bundle);
     lines.append(&mut warnings);
-    lines.push(format!("Backup written ({}, compressed and encrypted): {}", human_bytes(sealed.len()), path.display()));
+    lines.push(format!(
+        "Backup written ({}, compressed and encrypted): {}",
+        human_bytes(sealed.len()),
+        path.display()
+    ));
     Ok(ExportReport { path, lines })
 }
 
@@ -504,7 +581,8 @@ fn collect(home: &Path, opts: &ExportOptions) -> Result<(Bundle, Vec<String>), S
             if !path.exists() {
                 continue; // `default` without a config.toml: nothing to save
             }
-            if let Some(entry) = export_profile(home, &name, &path, &store, secrets, &mut warnings)? {
+            if let Some(entry) = export_profile(home, &name, &path, &store, secrets, &mut warnings)?
+            {
                 needed_accounts.extend(entry.accounts.iter().cloned());
                 profiles.push(entry);
             }
@@ -518,13 +596,20 @@ fn collect(home: &Path, opts: &ExportOptions) -> Result<(Bundle, Vec<String>), S
         needed_accounts.iter().cloned().collect()
     };
     if !opts.sections.accounts && !ids.is_empty() {
-        warnings.push(format!("note: included accounts required by the selected profiles: {}", list(&ids)));
+        warnings.push(format!(
+            "note: included accounts required by the selected profiles: {}",
+            list(&ids)
+        ));
     }
     let mut omitted = BTreeSet::new();
     for id in ids {
-        let Some(account) = store.accounts().get(&id) else { continue };
+        let Some(account) = store.accounts().get(&id) else {
+            continue;
+        };
         if !secrets && credential_url(&account.base_url) {
-            warnings.push(format!("account `{id}` omitted: its base_url has a query or fragment (--without-secrets)"));
+            warnings.push(format!(
+                "account `{id}` omitted: its base_url has a query or fragment (--without-secrets)"
+            ));
             omitted.insert(id);
             continue;
         }
@@ -534,7 +619,10 @@ fn collect(home: &Path, opts: &ExportOptions) -> Result<(Bundle, Vec<String>), S
     profiles.retain(|p| {
         let keep = !p.accounts.iter().any(|a| omitted.contains(a));
         if !keep {
-            warnings.push(format!("profile `{}` omitted: it depends on an omitted account", p.name));
+            warnings.push(format!(
+                "profile `{}` omitted: it depends on an omitted account",
+                p.name
+            ));
         }
         keep
     });
@@ -543,10 +631,26 @@ fn collect(home: &Path, opts: &ExportOptions) -> Result<(Bundle, Vec<String>), S
         accounts.retain(|a| needed.contains(&a.id));
     }
 
-    let skills = if opts.sections.skills { export_skills(home, &opts.skills, &mut warnings)? } else { Vec::new() };
-    let mcp_servers = if opts.sections.mcp { export_mcp(home, secrets, &mut warnings)? } else { Vec::new() };
-    let memory = if opts.sections.memory { export_memory(home, secrets, &mut warnings)? } else { Vec::new() };
-    let sessions = if opts.sections.sessions { export_sessions(home, &mut warnings)? } else { Vec::new() };
+    let skills = if opts.sections.skills {
+        export_skills(home, &opts.skills, &mut warnings)?
+    } else {
+        Vec::new()
+    };
+    let mcp_servers = if opts.sections.mcp {
+        export_mcp(home, secrets, &mut warnings)?
+    } else {
+        Vec::new()
+    };
+    let memory = if opts.sections.memory {
+        export_memory(home, secrets, &mut warnings)?
+    } else {
+        Vec::new()
+    };
+    let sessions = if opts.sections.sessions {
+        export_sessions(home, &mut warnings)?
+    } else {
+        Vec::new()
+    };
     if opts.sections.sessions {
         warnings.push(
             "WARNING: sessions are full conversation transcripts and may contain sensitive content (code, tool output, pasted secrets); \
@@ -586,7 +690,12 @@ fn export_sessions(home: &Path, warnings: &mut Vec<String>) -> Result<Vec<Sessio
     let mut ids: Vec<String> = std::fs::read_dir(&root)
         .map_err(|_| "cannot read the sessions directory")?
         .flatten()
-        .filter_map(|e| e.file_name().to_str()?.strip_suffix(".jsonl").map(str::to_owned))
+        .filter_map(|e| {
+            e.file_name()
+                .to_str()?
+                .strip_suffix(".jsonl")
+                .map(str::to_owned)
+        })
         .filter(|id| crate::session::validate_session_id(id).is_ok())
         .collect();
     ids.sort();
@@ -597,7 +706,10 @@ fn export_sessions(home: &Path, warnings: &mut Vec<String>) -> Result<Vec<Sessio
             Ok(Some(d)) => Zeroizing::new(d),
             Ok(None) => continue,
             Err(_) => {
-                warnings.push(format!("session `{id}` skipped: not a regular file or larger than {}", human_bytes(MAX_SESSION_BYTES)));
+                warnings.push(format!(
+                    "session `{id}` skipped: not a regular file or larger than {}",
+                    human_bytes(MAX_SESSION_BYTES)
+                ));
                 continue;
             }
         };
@@ -612,7 +724,10 @@ fn export_sessions(home: &Path, warnings: &mut Vec<String>) -> Result<Vec<Sessio
         if out.len() >= MAX_ITEMS {
             return Err("too many sessions".into());
         }
-        out.push(SessionFile { id, data: text.to_owned() });
+        out.push(SessionFile {
+            id,
+            data: text.to_owned(),
+        });
     }
     Ok(out)
 }
@@ -638,7 +753,9 @@ fn strings(v: &toml::Value, out: &mut Vec<String>) {
 
 /// Account ids a profile references through `account/model` strings.
 fn referenced_accounts(text: &str, known: &dyn Fn(&str) -> bool) -> Vec<String> {
-    let Ok(value) = text.parse::<toml::Value>() else { return Vec::new() };
+    let Ok(value) = text.parse::<toml::Value>() else {
+        return Vec::new();
+    };
     let mut all = Vec::new();
     strings(&value, &mut all);
     let mut ids: BTreeSet<String> = BTreeSet::new();
@@ -661,19 +778,27 @@ fn export_profile(
     warnings: &mut Vec<String>,
 ) -> Result<Option<ProfileEntry>, String> {
     let bad = || format!("profile `{name}`: cannot read a valid configuration");
-    let bytes = Zeroizing::new(fsutil::read_following(path, MAX_CONFIG_BYTES).map_err(|_| bad())?.ok_or_else(bad)?);
+    let bytes = Zeroizing::new(
+        fsutil::read_following(path, MAX_CONFIG_BYTES)
+            .map_err(|_| bad())?
+            .ok_or_else(bad)?,
+    );
     let text = Zeroizing::new(String::from_utf8(bytes.to_vec()).map_err(|_| bad())?);
     // Validate without surfacing TOML diagnostics (they echo source lines).
     toml::from_str::<crate::config::Config>(&text).map_err(|_| bad())?;
     let mut doc = text.parse::<toml_edit::DocumentMut>().map_err(|_| bad())?;
     for key in TRUST_KEYS {
         if doc.remove(key).is_some() {
-            warnings.push(format!("profile `{name}`: `{key}` is a trust setting and was not exported"));
+            warnings.push(format!(
+                "profile `{name}`: `{key}` is a trust setting and was not exported"
+            ));
         }
     }
     if doc.contains_key("api_key") && !secrets {
         doc.remove("api_key");
-        warnings.push(format!("profile `{name}`: inline api_key omitted (--without-secrets)"));
+        warnings.push(format!(
+            "profile `{name}`: inline api_key omitted (--without-secrets)"
+        ));
     }
     if !secrets {
         let value: toml::Value = doc.to_string().parse().map_err(|_| bad())?;
@@ -686,7 +811,11 @@ fn export_profile(
     }
     let mut managed_key = false;
     let mut api_key = None;
-    if let Some(file) = doc.get("api_key_file").and_then(|i| i.as_str()).map(str::to_owned) {
+    if let Some(file) = doc
+        .get("api_key_file")
+        .and_then(|i| i.as_str())
+        .map(str::to_owned)
+    {
         let expanded = crate::paths::expand_home_in(&file, home);
         let managed = profile::dir_in(home, name).join("api_key");
         if expanded == managed && fsutil::kind(&managed).ok() == Some(Kind::File) {
@@ -698,10 +827,14 @@ fn export_profile(
                     .and_then(|b| String::from_utf8(b).ok());
                 match key {
                     Some(k) => api_key = Some(k.trim().to_owned()),
-                    None => warnings.push(format!("profile `{name}`: its api_key file could not be read and was not exported")),
+                    None => warnings.push(format!(
+                        "profile `{name}`: its api_key file could not be read and was not exported"
+                    )),
                 }
             } else {
-                warnings.push(format!("profile `{name}`: api_key file omitted (--without-secrets)"));
+                warnings.push(format!(
+                    "profile `{name}`: api_key file omitted (--without-secrets)"
+                ));
             }
         } else {
             warnings.push(format!(
@@ -713,10 +846,22 @@ fn export_profile(
         warnings.push(format!("profile `{name}`: contains hooks/extensions/verify commands (installed live on import)"));
     }
     let accounts = referenced_accounts(&doc.to_string(), &|id| store.accounts().contains_key(id));
-    Ok(Some(ProfileEntry { name: name.to_owned(), config: doc.to_string(), managed_key, api_key, accounts }))
+    Ok(Some(ProfileEntry {
+        name: name.to_owned(),
+        config: doc.to_string(),
+        managed_key,
+        api_key,
+        accounts,
+    }))
 }
 
-fn export_account(home: &Path, id: &str, account: &Account, secrets: bool, warnings: &mut Vec<String>) -> AccountEntry {
+fn export_account(
+    home: &Path,
+    id: &str,
+    account: &Account,
+    secrets: bool,
+    warnings: &mut Vec<String>,
+) -> AccountEntry {
     let credential = account.source().unwrap_or(KeySource::File);
     let mut def = account.clone();
     def.key = None;
@@ -725,7 +870,9 @@ fn export_account(home: &Path, id: &str, account: &Account, secrets: bool, warni
     match credential {
         KeySource::File if secrets => match account.resolve_key(home, &|_| None) {
             Ok(k) => key = Some(k),
-            Err(_) => warnings.push(format!("account `{id}`: key file could not be read and was not exported")),
+            Err(_) => warnings.push(format!(
+                "account `{id}`: key file could not be read and was not exported"
+            )),
         },
         KeySource::Plain if secrets => key = account.key.clone(),
         KeySource::File | KeySource::Plain => {
@@ -739,14 +886,25 @@ fn export_account(home: &Path, id: &str, account: &Account, secrets: bool, warni
             "account `{id}`: uses a Keychain item; only the service name is exported"
         )),
     }
-    AccountEntry { id: id.to_owned(), account: def, credential, key }
+    AccountEntry {
+        id: id.to_owned(),
+        account: def,
+        credential,
+        key,
+    }
 }
 
-fn export_skills(home: &Path, only: &[String], warnings: &mut Vec<String>) -> Result<Vec<SkillEntry>, String> {
+fn export_skills(
+    home: &Path,
+    only: &[String],
+    warnings: &mut Vec<String>,
+) -> Result<Vec<SkillEntry>, String> {
     let root = home.join("skills");
     match fsutil::kind(&root).map_err(|_| "cannot inspect skills directory")? {
         Kind::Missing => {
-            if !only.is_empty() { return Err("no user skills directory".into()); }
+            if !only.is_empty() {
+                return Err("no user skills directory".into());
+            }
             return Ok(Vec::new());
         }
         Kind::Dir => {}
@@ -761,7 +919,9 @@ fn export_skills(home: &Path, only: &[String], warnings: &mut Vec<String>) -> Re
     names.sort();
     if !only.is_empty() {
         for n in only {
-            if !names.contains(n) { return Err(format!("no user skill `{}`", shown(n))); }
+            if !names.contains(n) {
+                return Err(format!("no user skill `{}`", shown(n)));
+            }
         }
         names.retain(|n| only.contains(n));
     }
@@ -769,7 +929,10 @@ fn export_skills(home: &Path, only: &[String], warnings: &mut Vec<String>) -> Re
     let mut total = 0usize;
     for name in names {
         if !fsutil::safe_component(&name) {
-            warnings.push(format!("skill `{}` has an unsupported name and was skipped", shown(&name)));
+            warnings.push(format!(
+                "skill `{}` has an unsupported name and was skipped",
+                shown(&name)
+            ));
             continue;
         }
         let path = root.join(&name);
@@ -777,19 +940,30 @@ fn export_skills(home: &Path, only: &[String], warnings: &mut Vec<String>) -> Re
             Kind::Dir => {
                 let mut files = Vec::new();
                 walk_skill(&path, "", 0, &mut files, &mut total, &name, warnings)?;
-                out.push(SkillEntry { name, single_file: false, files });
+                out.push(SkillEntry {
+                    name,
+                    single_file: false,
+                    files,
+                });
             }
             Kind::File if name.ends_with(".md") => {
                 let data = read_skill_file(&path)?;
                 total += 1;
                 out.push(SkillEntry {
-                    files: vec![FileEntry { path: name.clone(), executable: false, data: B64.encode(data) }],
+                    files: vec![FileEntry {
+                        path: name.clone(),
+                        executable: false,
+                        data: B64.encode(data),
+                    }],
                     name,
                     single_file: true,
                 });
             }
             Kind::File => {}
-            _ => warnings.push(format!("skill `{}` is a symlink or special file and was skipped", shown(&name))),
+            _ => warnings.push(format!(
+                "skill `{}` is a symlink or special file and was skipped",
+                shown(&name)
+            )),
         }
     }
     Ok(out)
@@ -820,18 +994,32 @@ fn walk_skill(
     entries.sort_by_key(|e| e.file_name());
     for e in entries {
         let Some(name) = e.file_name().to_str().map(str::to_owned) else {
-            warnings.push(format!("skill `{}`: skipped a file with a non-UTF-8 name", shown(skill)));
+            warnings.push(format!(
+                "skill `{}`: skipped a file with a non-UTF-8 name",
+                shown(skill)
+            ));
             continue;
         };
         if !fsutil::safe_component(&name) {
-            warnings.push(format!("skill `{}`: skipped an unsupported file name", shown(skill)));
+            warnings.push(format!(
+                "skill `{}`: skipped an unsupported file name",
+                shown(skill)
+            ));
             continue;
         }
-        let child_rel = if rel.is_empty() { name.clone() } else { format!("{rel}/{name}") };
+        let child_rel = if rel.is_empty() {
+            name.clone()
+        } else {
+            format!("{rel}/{name}")
+        };
         let path = e.path();
         let meta = std::fs::symlink_metadata(&path).map_err(|_| "cannot inspect skill file")?;
         if meta.file_type().is_symlink() {
-            warnings.push(format!("skill `{}`: symlink {} not exported", shown(skill), shown(&child_rel)));
+            warnings.push(format!(
+                "skill `{}`: symlink {} not exported",
+                shown(skill),
+                shown(&child_rel)
+            ));
         } else if meta.is_dir() {
             walk_skill(&path, &child_rel, depth + 1, files, total, skill, warnings)?;
         } else if meta.is_file() {
@@ -847,7 +1035,11 @@ fn walk_skill(
             #[cfg(not(unix))]
             let executable = false;
             let data = read_skill_file(&path)?;
-            files.push(FileEntry { path: format!("{skill}/{child_rel}"), executable, data: B64.encode(data) });
+            files.push(FileEntry {
+                path: format!("{skill}/{child_rel}"),
+                executable,
+                data: B64.encode(data),
+            });
         }
     }
     Ok(())
@@ -862,7 +1054,10 @@ fn reference_only(v: &str) -> bool {
     }
     let rest = re.replace_all(v, "");
     let rest = rest.trim();
-    rest.is_empty() || ["bearer", "basic", "token"].iter().any(|s| rest.eq_ignore_ascii_case(s))
+    rest.is_empty()
+        || ["bearer", "basic", "token"]
+            .iter()
+            .any(|s| rest.eq_ignore_ascii_case(s))
 }
 
 /// A URL carrying userinfo, a query or a fragment. Tokens ride in all
@@ -876,7 +1071,13 @@ fn credential_url(s: &str) -> bool {
 }
 
 /// Keys that name a credential *locator*, not a credential.
-const LOCATOR_KEYS: &[&str] = &["api_key_file", "key_file", "key_env", "keychain_service", "key_source"];
+const LOCATOR_KEYS: &[&str] = &[
+    "api_key_file",
+    "key_file",
+    "key_env",
+    "keychain_service",
+    "key_source",
+];
 
 /// Whether a saved config holds something that may be a secret: a string
 /// under a credential-like key, or a credential-bearing URL anywhere.
@@ -884,7 +1085,9 @@ fn ambiguous_config(v: &toml::Value, key: &str) -> bool {
     match v {
         toml::Value::String(s) => {
             credential_url(s)
-                || (!s.is_empty() && !LOCATOR_KEYS.contains(&key) && crate::mcp::credentials::is_credential_name(key))
+                || (!s.is_empty()
+                    && !LOCATOR_KEYS.contains(&key)
+                    && crate::mcp::credentials::is_credential_name(key))
         }
         toml::Value::Array(a) => a.iter().any(|x| ambiguous_config(x, key)),
         toml::Value::Table(t) => t.iter().any(|(k, x)| ambiguous_config(x, k)),
@@ -892,35 +1095,59 @@ fn ambiguous_config(v: &toml::Value, key: &str) -> bool {
     }
 }
 
-fn export_mcp(home: &Path, secrets: bool, warnings: &mut Vec<String>) -> Result<Vec<McpEntry>, String> {
+fn export_mcp(
+    home: &Path,
+    secrets: bool,
+    warnings: &mut Vec<String>,
+) -> Result<Vec<McpEntry>, String> {
     let path = home.join("mcp.json");
-    let Some(bytes) = fsutil::read_following(&path, MAX_MCP_BYTES).map_err(|_| "cannot read mcp.json")? else {
+    let Some(bytes) =
+        fsutil::read_following(&path, MAX_MCP_BYTES).map_err(|_| "cannot read mcp.json")?
+    else {
         return Ok(Vec::new());
     };
     let bytes = Zeroizing::new(bytes);
-    let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| "mcp.json is not valid JSON; fix it or skip the mcp section")?;
-    let Some(servers) = value.get("mcpServers").and_then(|v| v.as_object()) else { return Ok(Vec::new()) };
+    let value: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|_| "mcp.json is not valid JSON; fix it or skip the mcp section")?;
+    let Some(servers) = value.get("mcpServers").and_then(|v| v.as_object()) else {
+        return Ok(Vec::new());
+    };
     let mut out = Vec::new();
     for (name, raw) in servers {
         if !safe_server_name(name) {
-            warnings.push(format!("MCP server `{}` has an unsupported name and was skipped", shown(name)));
+            warnings.push(format!(
+                "MCP server `{}` has an unsupported name and was skipped",
+                shown(name)
+            ));
             continue;
         }
         let Ok(mut server) = serde_json::from_value::<McpServer>(raw.clone()) else {
-            warnings.push(format!("MCP server `{}` is malformed and was skipped", shown(name)));
+            warnings.push(format!(
+                "MCP server `{}` is malformed and was skipped",
+                shown(name)
+            ));
             continue;
         };
         if !secrets {
             let mut dropped = Vec::new();
             for (field, map) in [("env", &mut server.env), ("header", &mut server.headers)] {
-                let literal: Vec<String> = map.iter().filter(|(_, v)| !reference_only(v)).map(|(k, _)| k.clone()).collect();
+                let literal: Vec<String> = map
+                    .iter()
+                    .filter(|(_, v)| !reference_only(v))
+                    .map(|(k, _)| k.clone())
+                    .collect();
                 for k in literal {
-                    if let Some(mut v) = map.remove(&k) { v.zeroize(); }
+                    if let Some(mut v) = map.remove(&k) {
+                        v.zeroize();
+                    }
                     dropped.push(format!("{field} {}", shown(&k)));
                 }
             }
             let risky_url = server.url.as_deref().is_some_and(credential_url);
-            let risky_arg = server.args.iter().any(|a| crate::mcp::credentials::redact_arg(a) != *a);
+            let risky_arg = server
+                .args
+                .iter()
+                .any(|a| crate::mcp::credentials::redact_arg(a) != *a);
             if risky_url || risky_arg {
                 warnings.push(format!(
                     "MCP server `{}` omitted: its {} may carry a credential (--without-secrets)",
@@ -937,7 +1164,10 @@ fn export_mcp(home: &Path, secrets: bool, warnings: &mut Vec<String>) -> Result<
                 ));
             }
         }
-        out.push(McpEntry { name: name.clone(), server });
+        out.push(McpEntry {
+            name: name.clone(),
+            server,
+        });
     }
     Ok(out)
 }
@@ -946,7 +1176,11 @@ fn safe_server_name(name: &str) -> bool {
     !name.is_empty() && name.len() <= 128 && !name.chars().any(char::is_control)
 }
 
-fn export_memory(home: &Path, secrets: bool, warnings: &mut Vec<String>) -> Result<Vec<MemoryEntry>, String> {
+fn export_memory(
+    home: &Path,
+    secrets: bool,
+    warnings: &mut Vec<String>,
+) -> Result<Vec<MemoryEntry>, String> {
     let lib = home.join("memory").join("library");
     if fsutil::kind(&lib).map_err(|_| "cannot inspect memory")? == Kind::Missing {
         return Ok(Vec::new());
@@ -958,24 +1192,50 @@ fn export_memory(home: &Path, secrets: bool, warnings: &mut Vec<String>) -> Resu
         if fsutil::kind(&dir).map_err(|_| "cannot inspect memory")? != Kind::Dir {
             continue;
         }
-        let mut entries: Vec<_> = std::fs::read_dir(&dir).map_err(|_| "cannot read memory")?.flatten().collect();
+        let mut entries: Vec<_> = std::fs::read_dir(&dir)
+            .map_err(|_| "cannot read memory")?
+            .flatten()
+            .collect();
         entries.sort_by_key(|e| e.file_name());
         for e in entries {
-            let Some(id) = e.file_name().to_str().and_then(|n| n.strip_suffix(".md")).map(str::to_owned) else { continue };
-            if !crate::memory::valid_id(&id) { continue; }
-            let Ok(Some(bytes)) = fsutil::read_regular(&e.path(), MAX_MEMORY_ENTRY_BYTES) else { continue };
-            let Ok(text) = String::from_utf8(bytes) else { continue };
-            if crate::memory::Entry::parse(&text, e.path()).is_none() { continue; }
+            let Some(id) = e
+                .file_name()
+                .to_str()
+                .and_then(|n| n.strip_suffix(".md"))
+                .map(str::to_owned)
+            else {
+                continue;
+            };
+            if !crate::memory::valid_id(&id) {
+                continue;
+            }
+            let Ok(Some(bytes)) = fsutil::read_regular(&e.path(), MAX_MEMORY_ENTRY_BYTES) else {
+                continue;
+            };
+            let Ok(text) = String::from_utf8(bytes) else {
+                continue;
+            };
+            if crate::memory::Entry::parse(&text, e.path()).is_none() {
+                continue;
+            }
             if *kind == "environments" && !secrets {
                 withheld += 1;
                 continue;
             }
-            out.push(MemoryEntry { kind: (*kind).into(), id, text });
-            if out.len() > MAX_ITEMS { return Err("too many memory entries".into()); }
+            out.push(MemoryEntry {
+                kind: (*kind).into(),
+                id,
+                text,
+            });
+            if out.len() > MAX_ITEMS {
+                return Err("too many memory entries".into());
+            }
         }
     }
     if withheld > 0 {
-        warnings.push(format!("memory: {withheld} environment entries withheld (--without-secrets)"));
+        warnings.push(format!(
+            "memory: {withheld} environment entries withheld (--without-secrets)"
+        ));
     }
     Ok(out)
 }
@@ -991,15 +1251,38 @@ fn bundle_summary(b: &Bundle) -> Vec<String> {
         b.version,
         shown(&b.nanopi_version),
         shown(&b.created_at),
-        if b.includes_secrets { "INCLUDED" } else { "NOT included" }
+        if b.includes_secrets {
+            "INCLUDED"
+        } else {
+            "NOT included"
+        }
     )];
-    lines.push(format!("  profiles ({}): {}", b.profiles.len(), list(b.profiles.iter().map(|p| &p.name))));
-    lines.push(format!("  accounts ({}): {}", b.accounts.len(), list(b.accounts.iter().map(|a| &a.id))));
-    lines.push(format!("  skills ({}): {}", b.skills.len(), list(b.skills.iter().map(|s| &s.name))));
-    lines.push(format!("  MCP servers ({}): {}", b.mcp_servers.len(), list(b.mcp_servers.iter().map(|m| &m.name))));
+    lines.push(format!(
+        "  profiles ({}): {}",
+        b.profiles.len(),
+        list(b.profiles.iter().map(|p| &p.name))
+    ));
+    lines.push(format!(
+        "  accounts ({}): {}",
+        b.accounts.len(),
+        list(b.accounts.iter().map(|a| &a.id))
+    ));
+    lines.push(format!(
+        "  skills ({}): {}",
+        b.skills.len(),
+        list(b.skills.iter().map(|s| &s.name))
+    ));
+    lines.push(format!(
+        "  MCP servers ({}): {}",
+        b.mcp_servers.len(),
+        list(b.mcp_servers.iter().map(|m| &m.name))
+    ));
     lines.push(format!("  memory entries: {}", b.memory.len()));
     if !b.sessions.is_empty() {
-        lines.push(format!("  sessions: {} (conversation transcripts; may contain sensitive content)", b.sessions.len()));
+        lines.push(format!(
+            "  sessions: {} (conversation transcripts; may contain sensitive content)",
+            b.sessions.len()
+        ));
     }
     if !b.includes_secrets {
         lines.push(NO_SECRETS_NOTE.into());
@@ -1012,28 +1295,45 @@ fn bundle_summary(b: &Bundle) -> Vec<String> {
 
 /// Read, authenticate, decrypt and structurally validate a backup file,
 /// reporting each [`Phase`] as it starts.
-pub fn read_bundle_with(path: &Path, password: &str, progress: &mut dyn FnMut(Phase)) -> Result<Bundle, String> {
+pub fn read_bundle_with(
+    path: &Path,
+    password: &str,
+    progress: &mut dyn FnMut(Phase),
+) -> Result<Bundle, String> {
     // v1 files are at most MAX_BUNDLE_BYTES plus framing; v2 files at most
     // the DEFLATE bound of that. Decompression is capped separately.
     let limit = crypto::sealed_bound(MAX_BUNDLE_BYTES);
     if let Ok(m) = std::fs::symlink_metadata(path) {
-        progress(Phase::Reading { bytes: m.len().min(limit as u64) as usize });
+        progress(Phase::Reading {
+            bytes: m.len().min(limit as u64) as usize,
+        });
     }
     let data = fsutil::read_regular(path, limit)
         .map_err(|e| format!("cannot read {}: {e}", path.display()))?
         .ok_or_else(|| format!("{} does not exist", path.display()))?;
     let plain = crypto::open_with(&data, password, MAX_BUNDLE_BYTES, progress)?;
     progress(Phase::Checking);
-    let bundle: Bundle = serde_json::from_slice(&plain).map_err(|_| "backup contents are malformed")?;
+    let bundle: Bundle =
+        serde_json::from_slice(&plain).map_err(|_| "backup contents are malformed")?;
     if bundle.format != PAYLOAD_FORMAT {
         return Err("backup contents are malformed".into());
     }
     if bundle.version != PAYLOAD_VERSION {
-        return Err(format!("unsupported backup contents version {}", bundle.version));
+        return Err(format!(
+            "unsupported backup contents version {}",
+            bundle.version
+        ));
     }
-    if [bundle.profiles.len(), bundle.accounts.len(), bundle.skills.len(), bundle.mcp_servers.len(), bundle.memory.len(), bundle.sessions.len()]
-        .iter()
-        .any(|n| *n > MAX_ITEMS)
+    if [
+        bundle.profiles.len(),
+        bundle.accounts.len(),
+        bundle.skills.len(),
+        bundle.mcp_servers.len(),
+        bundle.memory.len(),
+        bundle.sessions.len(),
+    ]
+    .iter()
+    .any(|n| *n > MAX_ITEMS)
     {
         return Err("backup has too many entries".into());
     }

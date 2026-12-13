@@ -30,7 +30,13 @@ fn kind_str(k: provider::ApiKind) -> &'static str {
 /// it this is (`nanopi::build_id`).
 fn nanopi_version() -> &'static str {
     static VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    VERSION.get_or_init(|| format!("{} ({})", include_str!("../VERSION").trim(), nanopi::build_id()))
+    VERSION.get_or_init(|| {
+        format!(
+            "{} ({})",
+            include_str!("../VERSION").trim(),
+            nanopi::build_id()
+        )
+    })
 }
 
 /// Minimal CLI — covers the v0.5 acceptance criteria.
@@ -279,13 +285,23 @@ enum Command {
 enum AccountCommand {
     List,
     /// Add an account with an interactive wizard; asks for the id when omitted.
-    Add { id: Option<String> },
+    Add {
+        id: Option<String>,
+    },
     /// Show an account using an offline discovery snapshot.
-    Show { id: String },
+    Show {
+        id: String,
+    },
     /// Interactively edit an existing account, without a network probe.
-    Edit { id: String },
-    Remove { id: String },
-    Test { id: String },
+    Edit {
+        id: String,
+    },
+    Remove {
+        id: String,
+    },
+    Test {
+        id: String,
+    },
     Import {
         #[arg(long)]
         dry_run: bool,
@@ -296,32 +312,56 @@ async fn account_or_models(command: &Command, profile: Option<&str>) -> Result<b
     use nanopi::{account_ui, discovery};
     let home = nanopi::paths::nanopi_home().ok_or("cannot resolve ~/.nanopi")?;
     match command {
-        Command::Account { action: Some(AccountCommand::Add { id }) } => wizard::run_account_wizard(&home, id.as_deref()).await?,
-        Command::Account { action: Some(AccountCommand::Edit { id }) } => wizard::run_account_editor(&home, id)?,
-        Command::Account { action: Some(AccountCommand::Show { id }) } => {
+        Command::Account {
+            action: Some(AccountCommand::Add { id }),
+        } => wizard::run_account_wizard(&home, id.as_deref()).await?,
+        Command::Account {
+            action: Some(AccountCommand::Edit { id }),
+        } => wizard::run_account_editor(&home, id)?,
+        Command::Account {
+            action: Some(AccountCommand::Show { id }),
+        } => {
             let store = AccountStore::load_in(&home)?;
-            for line in account_ui::account_show_lines(&home, &store, id)? { println!("{line}"); }
+            for line in account_ui::account_show_lines(&home, &store, id)? {
+                println!("{line}");
+            }
         }
-        Command::Account { action: Some(AccountCommand::Remove { id }) } => {
+        Command::Account {
+            action: Some(AccountCommand::Remove { id }),
+        } => {
             AccountStore::remove_in(&home, id)?;
             println!("account `{id}` removed (credentials and profile references retained)");
         }
-        Command::Account { action: Some(AccountCommand::Import { dry_run }) } => {
+        Command::Account {
+            action: Some(AccountCommand::Import { dry_run }),
+        } => {
             let (lines, ok) = account_ui::import_lines(&home, *dry_run);
-            for line in lines { println!("{line}"); }
+            for line in lines {
+                println!("{line}");
+            }
             return Ok(ok);
         }
-        Command::Account { action: Some(AccountCommand::Test { id }) } => {
+        Command::Account {
+            action: Some(AccountCommand::Test { id }),
+        } => {
             let store = AccountStore::load_in(&home)?;
-            let list = discovery::refresh_accounts(&home, &store, Some(id), true).await?.remove(0);
+            let list = discovery::refresh_accounts(&home, &store, Some(id), true)
+                .await?
+                .remove(0);
             println!("{}", account_ui::test_line(&list));
             return Ok(list.source == discovery::Source::Api);
         }
         Command::Account { .. } => {
             let store = AccountStore::load_in(&home)?;
-            for line in account_ui::account_lines(&home, &store) { println!("{line}"); }
+            for line in account_ui::account_lines(&home, &store) {
+                println!("{line}");
+            }
         }
-        Command::Models { account, refresh, all } => {
+        Command::Models {
+            account,
+            refresh,
+            all,
+        } => {
             if let Some(name) = profile {
                 nanopi::profile::validate_name(name)?;
                 nanopi::profile::set_current(name);
@@ -331,15 +371,30 @@ async fn account_or_models(command: &Command, profile: Option<&str>) -> Result<b
             // Invalid chat config must not prevent account maintenance.
             let cfg = config::load_config(&cwd).unwrap_or_default();
             let store = AccountStore::load_in(&home)?;
-            let lists = if *refresh { discovery::refresh_accounts(&home, &store, account.as_deref(), true).await? }
-                else { discovery::snapshots(&home, &store, account.as_deref())? };
+            let lists = if *refresh {
+                discovery::refresh_accounts(&home, &store, account.as_deref(), true).await?
+            } else {
+                discovery::snapshots(&home, &store, account.as_deref())?
+            };
             let name = nanopi::profile::current();
             let implicit = format!("@{name}");
             let (default_account, model) = cfg.named_model().map_or(
-                (implicit.as_str(), cfg.model.as_deref().unwrap_or("")), |m| (m.account_or(&implicit), m.model()));
-            for line in account_ui::model_lines(&lists, &cfg, default_account, (default_account, model), *all) { println!("{line}"); }
+                (implicit.as_str(), cfg.model.as_deref().unwrap_or("")),
+                |m| (m.account_or(&implicit), m.model()),
+            );
+            for line in account_ui::model_lines(
+                &lists,
+                &cfg,
+                default_account,
+                (default_account, model),
+                *all,
+            ) {
+                println!("{line}");
+            }
         }
-        Command::Migrate { .. } | Command::Backup { .. } | Command::Stats { .. } => unreachable!("handled separately"),
+        Command::Migrate { .. } | Command::Backup { .. } | Command::Stats { .. } => {
+            unreachable!("handled separately")
+        }
     }
     Ok(true)
 }
@@ -347,7 +402,10 @@ async fn account_or_models(command: &Command, profile: Option<&str>) -> Result<b
 /// `--foreground`: pick the background session, stop its worker at a
 /// turn boundary, and return its final state (the state file is
 /// consumed; the log stays).
-async fn foreground_prepare(home: &std::path::Path, id: &str) -> Result<nanopi::background::BgState, String> {
+async fn foreground_prepare(
+    home: &std::path::Path,
+    id: &str,
+) -> Result<nanopi::background::BgState, String> {
     use nanopi::background as bg;
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let st = bg::pick(&bg::list_in(home), Some(id), &cwd)?;
@@ -384,7 +442,10 @@ async fn foreground_prepare(home: &std::path::Path, id: &str) -> Result<nanopi::
         st.short_id(),
         st.status.as_str(),
         st.worker_turns,
-        st.note.as_deref().map(|n| format!(": {n}")).unwrap_or_default()
+        st.note
+            .as_deref()
+            .map(|n| format!(": {n}"))
+            .unwrap_or_default()
     );
     eprintln!("nanopi: its log: {}", st.log_path.display());
     Ok(st)
@@ -497,7 +558,10 @@ fn main() -> ExitCode {
     if code == ExitCode::SUCCESS {
         if let Some(plan) = base_move {
             match plan.execute() {
-                Ok(path) => eprintln!("nanopi: moved global data to {}. Restart nanopi to use it.", path.display()),
+                Ok(path) => eprintln!(
+                    "nanopi: moved global data to {}. Restart nanopi to use it.",
+                    path.display()
+                ),
                 Err(e) => {
                     eprintln!("nanopi: base migration failed: {e:#}");
                     return ExitCode::from(1);
@@ -513,7 +577,10 @@ async fn run(base_move: &mut Option<nanopi::base::Move>) -> ExitCode {
     if let Some(directory) = &args.diagnostics_summary {
         return match nanopi::diagnostics::summarize(directory) {
             Ok(summary) => {
-                println!("{}", serde_json::to_string_pretty(&summary).unwrap_or_default());
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&summary).unwrap_or_default()
+                );
                 ExitCode::SUCCESS
             }
             Err(e) => {
@@ -525,23 +592,33 @@ async fn run(base_move: &mut Option<nanopi::base::Move>) -> ExitCode {
     // Off unless asked for. Held until `run` returns; a failure to start
     // never fails the command itself.
     let diagnostics_dir = args.diagnostics.take().or_else(|| {
-        std::env::var_os("NANOPI_DIAGNOSTICS_DIR").filter(|v| !v.is_empty()).map(PathBuf::from)
+        std::env::var_os("NANOPI_DIAGNOSTICS_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
     });
     let diagnostics_level = match args.diagnostics_level.as_deref() {
         Some(flag) => nanopi::diagnostics::Level::parse(flag).unwrap_or_default(),
         None => match std::env::var("NANOPI_DIAGNOSTICS_LEVEL") {
-            Ok(value) if !value.trim().is_empty() => nanopi::diagnostics::Level::parse(&value).unwrap_or_else(|| {
-                eprintln!("nanopi: NANOPI_DIAGNOSTICS_LEVEL must be basic or detailed; using basic");
-                nanopi::diagnostics::Level::Basic
-            }),
+            Ok(value) if !value.trim().is_empty() => nanopi::diagnostics::Level::parse(&value)
+                .unwrap_or_else(|| {
+                    eprintln!(
+                        "nanopi: NANOPI_DIAGNOSTICS_LEVEL must be basic or detailed; using basic"
+                    );
+                    nanopi::diagnostics::Level::Basic
+                }),
             _ => nanopi::diagnostics::Level::Basic,
         },
     };
-    let _diagnostics = diagnostics_dir.and_then(|directory| match nanopi::diagnostics::init(&directory, diagnostics_level) {
-        Ok(guard) => Some(guard),
-        Err(e) => {
-            eprintln!("diagnostics disabled: initialization failed ({:?})", e.kind());
-            None
+    let _diagnostics = diagnostics_dir.and_then(|directory| {
+        match nanopi::diagnostics::init(&directory, diagnostics_level) {
+            Ok(guard) => Some(guard),
+            Err(e) => {
+                eprintln!(
+                    "diagnostics disabled: initialization failed ({:?})",
+                    e.kind()
+                );
+                None
+            }
         }
     });
     if args.command.is_none() && args.dream_schedule.is_some() {
@@ -574,7 +651,11 @@ async fn run(base_move: &mut Option<nanopi::base::Move>) -> ExitCode {
         for error in &report.errors {
             eprintln!("nanopi: {error}");
         }
-        return if report.errors.is_empty() { ExitCode::SUCCESS } else { ExitCode::from(1) };
+        return if report.errors.is_empty() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(1)
+        };
     }
     if let Some(Command::Backup { args: words }) = &args.command {
         let Some(home) = nanopi::paths::nanopi_home() else {
@@ -584,7 +665,10 @@ async fn run(base_move: &mut Option<nanopi::base::Move>) -> ExitCode {
         return match nanopi::backup::cli::run_cli(&home, words) {
             Ok(true) => ExitCode::SUCCESS,
             Ok(false) => ExitCode::from(1),
-            Err(e) => { eprintln!("nanopi backup: {e}"); ExitCode::from(1) }
+            Err(e) => {
+                eprintln!("nanopi backup: {e}");
+                ExitCode::from(1)
+            }
         };
     }
     if let Some(Command::Stats { args: words }) = &args.command {
@@ -594,15 +678,26 @@ async fn run(base_move: &mut Option<nanopi::base::Move>) -> ExitCode {
         };
         let (lines, ok) = nanopi::stats::command_lines(&words.join(" "), &cwd);
         for line in lines {
-            if ok { println!("{line}") } else { eprintln!("{line}") }
+            if ok {
+                println!("{line}")
+            } else {
+                eprintln!("{line}")
+            }
         }
-        return if ok { ExitCode::SUCCESS } else { ExitCode::from(1) };
+        return if ok {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(1)
+        };
     }
     if let Some(command) = args.command.as_ref() {
         return match account_or_models(command, args.profile.as_deref()).await {
             Ok(true) => ExitCode::SUCCESS,
             Ok(false) => ExitCode::from(1),
-            Err(e) => { eprintln!("nanopi: {e}"); ExitCode::from(1) }
+            Err(e) => {
+                eprintln!("nanopi: {e}");
+                ExitCode::from(1)
+            }
         };
     }
     if let Some(action) = &args.dream_schedule {
@@ -614,8 +709,14 @@ async fn run(base_move: &mut Option<nanopi::base::Move>) -> ExitCode {
             nanopi::profile::set_current(profile);
         }
         return match nanopi::memory::schedule::cli(action).await {
-            Ok(text) => { println!("{text}"); ExitCode::SUCCESS }
-            Err(e) => { eprintln!("error: {e:#}"); ExitCode::from(1) }
+            Ok(text) => {
+                println!("{text}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("error: {e:#}");
+                ExitCode::from(1)
+            }
         };
     }
 
@@ -716,12 +817,17 @@ async fn run(base_move: &mut Option<nanopi::base::Move>) -> ExitCode {
     if let Some(home) = nanopi::paths::nanopi_home() {
         if !worker {
             let report = nanopi::migration::migrate_in(&home, false);
-            for note in report.notes.into_iter().chain(report.errors) { eprintln!("nanopi: {note}"); }
+            for note in report.notes.into_iter().chain(report.errors) {
+                eprintln!("nanopi: {note}");
+            }
         }
         // `nanopi --profile NAME init` configures NAME, creating its
         // folder first when it is new (it has no config.toml yet, so the
         // normal resolution below would reject it).
-        let init_profile = args.profile.as_deref().filter(|_| is_init_subcommand(&args));
+        let init_profile = args
+            .profile
+            .as_deref()
+            .filter(|_| is_init_subcommand(&args));
         let selected = match init_profile {
             Some(name) if nanopi::profile::exists_in(&home, name) => Ok((name.to_string(), None)),
             Some(name) => nanopi::profile::prepare_dir_in(&home, name)
@@ -772,12 +878,16 @@ async fn run(base_move: &mut Option<nanopi::base::Move>) -> ExitCode {
     };
 
     let non_interactive = args.print || !std::io::stdin().is_terminal();
-    let setup_home = (!non_interactive && !is_agent_mode(&args)
-        && cfg.named_model().is_none()).then(nanopi::paths::nanopi_home).flatten();
-    let setup_models = setup_home.as_ref().and_then(|home| {
-        let store = AccountStore::load_in(home).ok()?;
-        Some(nanopi::worker_routing::discovered(home, &store))
-    }).unwrap_or_default();
+    let setup_home = (!non_interactive && !is_agent_mode(&args) && cfg.named_model().is_none())
+        .then(nanopi::paths::nanopi_home)
+        .flatten();
+    let setup_models = setup_home
+        .as_ref()
+        .and_then(|home| {
+            let store = AccountStore::load_in(home).ok()?;
+            Some(nanopi::worker_routing::discovered(home, &store))
+        })
+        .unwrap_or_default();
 
     // First-run fallthrough: if the user provided no CLI creds, no env
     // creds, and no on-disk config, launch the wizard and then re-load
@@ -788,7 +898,11 @@ async fn run(base_move: &mut Option<nanopi::base::Move>) -> ExitCode {
     let model_missing = args.model.is_none()
         && std::env::var("OPENAI_MODEL").is_err()
         && cfg.model.is_none()
-        && cfg.orchestrator.as_ref().and_then(|o| o.model.as_ref()).is_none();
+        && cfg
+            .orchestrator
+            .as_ref()
+            .and_then(|o| o.model.as_ref())
+            .is_none();
     let key_missing = args.api_key.is_none()
         && std::env::var("OPENAI_API_KEY").is_err()
         && cfg.api_key.is_none()
@@ -819,38 +933,62 @@ async fn run(base_move: &mut Option<nanopi::base::Move>) -> ExitCode {
         api_key: args.api_key.clone().or_else(|| env("OPENAI_API_KEY")),
         api_kind: args.api_kind.clone(),
     };
-    let store = if worker { AccountStore::default() } else { match nanopi::paths::nanopi_home().as_deref().map(AccountStore::load_in) {
-        Some(Ok(store)) => store,
-        Some(Err(e)) if cfg.named_model().is_some() => {
-            eprintln!("error: {e}");
-            return ExitCode::from(2);
+    let store = if worker {
+        AccountStore::default()
+    } else {
+        match nanopi::paths::nanopi_home()
+            .as_deref()
+            .map(AccountStore::load_in)
+        {
+            Some(Ok(store)) => store,
+            Some(Err(e)) if cfg.named_model().is_some() => {
+                eprintln!("error: {e}");
+                return ExitCode::from(2);
+            }
+            Some(Err(e)) => {
+                eprintln!("nanopi: {e}");
+                AccountStore::default()
+            }
+            None => AccountStore::default(),
         }
-        Some(Err(e)) => {
-            eprintln!("nanopi: {e}");
-            AccountStore::default()
-        }
-        None => AccountStore::default(),
-    }};
+    };
     let mut temporary_profile_endpoint = false;
     let resolved = if worker {
-        match (args.model.clone(), args.base_url.clone(), env("OPENAI_API_KEY")) {
+        match (
+            args.model.clone(),
+            args.base_url.clone(),
+            env("OPENAI_API_KEY"),
+        ) {
             (Some(model), Some(base_url), Some(api_key)) => Ok(nanopi::account::ResolvedEndpoint {
-                account_id: args.account.clone().unwrap_or_else(|| "@worker".into()), model, base_url, api_key,
-                provider: args.provider.clone(), api_kind: args.api_kind.clone(),
-                inline_think_tags: cfg.inline_think_tags, legacy_inline_key: false,
+                account_id: args.account.clone().unwrap_or_else(|| "@worker".into()),
+                model,
+                base_url,
+                api_key,
+                provider: args.provider.clone(),
+                api_kind: args.api_kind.clone(),
+                inline_think_tags: cfg.inline_think_tags,
+                legacy_inline_key: false,
             }),
             _ => Err("worker launch requires an explicit model, base URL and injected key".into()),
         }
     } else {
-        store.resolve_profile(&nanopi::profile::current(), &cfg, env, overrides).or_else(|err| {
-            if args.model.is_some() || args.base_url.is_some() || args.api_key.is_some() { return Err(err); }
-            // A profile with only configured accounts can reach setup before
-            // it has a saved orchestrator. This is a local resolution only.
-            setup_models.iter().find_map(|m| {
-                let reference = nanopi::discovery::model_ref(&m.account, &m.model)?;
-                store.resolve_model(&reference, "", env).ok()
-            }).inspect(|_| temporary_profile_endpoint = true).ok_or(err)
-        })
+        store
+            .resolve_profile(&nanopi::profile::current(), &cfg, env, overrides)
+            .or_else(|err| {
+                if args.model.is_some() || args.base_url.is_some() || args.api_key.is_some() {
+                    return Err(err);
+                }
+                // A profile with only configured accounts can reach setup before
+                // it has a saved orchestrator. This is a local resolution only.
+                setup_models
+                    .iter()
+                    .find_map(|m| {
+                        let reference = nanopi::discovery::model_ref(&m.account, &m.model)?;
+                        store.resolve_model(&reference, "", env).ok()
+                    })
+                    .inspect(|_| temporary_profile_endpoint = true)
+                    .ok_or(err)
+            })
     };
     let mut ep = match resolved {
         Ok(ep) => ep,
@@ -859,8 +997,12 @@ async fn run(base_move: &mut Option<nanopi::base::Move>) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    if let Some(provider) = &args.provider { ep.provider = Some(provider.clone()); }
-    if let Some(account) = &args.account { ep.account_id = account.clone(); }
+    if let Some(provider) = &args.provider {
+        ep.provider = Some(provider.clone());
+    }
+    if let Some(account) = &args.account {
+        ep.account_id = account.clone();
+    }
     if ep.legacy_inline_key {
         eprintln!("⚠ api_key is inline in config.toml — consider api_key_file or OPENAI_API_KEY env var to avoid accidental commits");
     }
@@ -969,7 +1111,10 @@ async fn run(base_move: &mut Option<nanopi::base::Move>) -> ExitCode {
         let agents_root = nanopi::paths::project_agents_dir(&cwd);
         let run_id = agent_registry.run_id();
         if let Err(e) = nanopi::archive::mark_interrupted(&agents_root, run_id) {
-            eprintln!("nanopi: debug: mark_interrupted({}): {e}", agents_root.display());
+            eprintln!(
+                "nanopi: debug: mark_interrupted({}): {e}",
+                agents_root.display()
+            );
         }
         if let Err(e) =
             nanopi::archive::auto_prune(&agents_root, run_id, agent_limits.archive_keep_days)
@@ -980,23 +1125,40 @@ async fn run(base_move: &mut Option<nanopi::base::Move>) -> ExitCode {
 
     let mut launch = nanopi::tool::agent::ChildLaunchSpec {
         limits: nanopi::tool::agent::ChildLimits {
-            trust: Some(project_trusted), max_turns: agent_limits.max_turns,
-            token_budget: agent_limits.token_budget, timeout: std::time::Duration::from_secs(agent_limits.timeout_secs),
+            trust: Some(project_trusted),
+            max_turns: agent_limits.max_turns,
+            token_budget: agent_limits.token_budget,
+            timeout: std::time::Duration::from_secs(agent_limits.timeout_secs),
         },
         ..Default::default()
     };
     if !worker {
         nanopi::model_catalogue::init(!non_interactive);
-        let routing_ep = if cfg.work_preference().is_some() && ep.account_id.starts_with('@') && cfg.named_model().is_some() {
-            match store.resolve_profile(&nanopi::profile::current(), &cfg, env, StartupOverrides::default()) {
+        let routing_ep = if cfg.work_preference().is_some()
+            && ep.account_id.starts_with('@')
+            && cfg.named_model().is_some()
+        {
+            match store.resolve_profile(
+                &nanopi::profile::current(),
+                &cfg,
+                env,
+                StartupOverrides::default(),
+            ) {
                 Ok(saved) => saved,
                 Err(e) => {
                     eprintln!("error: cannot resolve profile routing endpoint: {e}");
                     return ExitCode::from(2);
                 }
             }
-        } else { ep.clone() };
-        launch.configure(&nanopi::paths::nanopi_home().unwrap_or_default(), store.clone(), &cfg, routing_ep);
+        } else {
+            ep.clone()
+        };
+        launch.configure(
+            &nanopi::paths::nanopi_home().unwrap_or_default(),
+            store.clone(),
+            &cfg,
+            routing_ep,
+        );
     }
     nanopi::tool::agent::set_launch_spec(launch);
 
@@ -1019,7 +1181,12 @@ async fn run(base_move: &mut Option<nanopi::base::Move>) -> ExitCode {
         let mode = cfg.sudo.mode();
         let agents = cfg.sudo.agents();
         let availability = sudo::detect(mode, role, agents);
-        sudo::set_policy(sudo::Policy { mode, agents, availability, role });
+        sudo::set_policy(sudo::Policy {
+            mode,
+            agents,
+            availability,
+            role,
+        });
     }
 
     if !non_interactive && !agent_mode && std::io::stderr().is_terminal() {
@@ -1103,15 +1270,15 @@ async fn run(base_move: &mut Option<nanopi::base::Move>) -> ExitCode {
         // SIGINT/SIGTERM in print mode: kill every agent child, then exit
         // 130/143. Dropping the print future also drops each child's guard.
         {
-        tokio::select! {
-            r = print_fut => r,
-            code = wait_for_term_signal() => {
-                if let Some(reg) = nanopi::agent_registry::global() {
-                    reg.kill_all();
+            tokio::select! {
+                r = print_fut => r,
+                code = wait_for_term_signal() => {
+                    if let Some(reg) = nanopi::agent_registry::global() {
+                        reg.kill_all();
+                    }
+                    Ok(code)
                 }
-                Ok(code)
             }
-        }
         }
     } else {
         // Ephemeral runs are only wired through the non-interactive print
@@ -1122,7 +1289,9 @@ async fn run(base_move: &mut Option<nanopi::base::Move>) -> ExitCode {
             eprintln!("error: --no-session is only supported in print mode (-p)");
             return ExitCode::from(2);
         }
-        let discovery_refresh = (!agent_mode).then(nanopi::paths::nanopi_home).flatten()
+        let discovery_refresh = (!agent_mode)
+            .then(nanopi::paths::nanopi_home)
+            .flatten()
             .map(|home| nanopi::discovery::spawn_refresh(home, store));
         tui::run_tui_mode(
             base_move,
@@ -1191,8 +1360,16 @@ mod args_tests {
 
     #[test]
     fn startup_resumes_only_for_no_arguments_or_explicit_continue() {
-        for argv in [&["nanopi"][..], &["nanopi", "--continue"], &["nanopi", "-c"]] {
-            assert!(parse_startup_args(argv.iter().copied()).unwrap().continue_session);
+        for argv in [
+            &["nanopi"][..],
+            &["nanopi", "--continue"],
+            &["nanopi", "-c"],
+        ] {
+            assert!(
+                parse_startup_args(argv.iter().copied())
+                    .unwrap()
+                    .continue_session
+            );
         }
         for argv in [
             &["nanopi", "--"][..],
@@ -1202,17 +1379,27 @@ mod args_tests {
             &["nanopi", "--model", "m"],
             &["nanopi", "hello"],
         ] {
-            assert!(!parse_startup_args(argv.iter().copied()).unwrap().continue_session);
+            assert!(
+                !parse_startup_args(argv.iter().copied())
+                    .unwrap()
+                    .continue_session
+            );
         }
         assert_eq!(
-            parse_startup_args(["nanopi", "--", "--continue"]).unwrap().positional_message.as_deref(),
+            parse_startup_args(["nanopi", "--", "--continue"])
+                .unwrap()
+                .positional_message
+                .as_deref(),
             Some("--continue")
         );
         for (arg, kind) in [
             ("--help", clap::error::ErrorKind::DisplayHelp),
             ("--version", clap::error::ErrorKind::DisplayVersion),
         ] {
-            assert_eq!(parse_startup_args(["nanopi", arg]).unwrap_err().kind(), kind);
+            assert_eq!(
+                parse_startup_args(["nanopi", arg]).unwrap_err().kind(),
+                kind
+            );
         }
     }
 
@@ -1257,7 +1444,10 @@ mod args_tests {
         ] {
             let mut v = vec!["nanopi", "-p", "--session-file", "/t.jsonl"];
             v.extend_from_slice(extra);
-            assert!(Args::try_parse_from(v).is_err(), "{extra:?} should conflict");
+            assert!(
+                Args::try_parse_from(v).is_err(),
+                "{extra:?} should conflict"
+            );
         }
     }
 }

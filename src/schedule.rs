@@ -71,7 +71,13 @@ impl Schedule {
 
     /// Record a task due `delay` after `now`. Refuses an out-of-range
     /// delay, an empty task, or a sixth pending task.
-    pub fn add(&self, delay: Duration, task: &str, reason: Option<String>, now: Instant) -> Result<ScheduledTask, String> {
+    pub fn add(
+        &self,
+        delay: Duration,
+        task: &str,
+        reason: Option<String>,
+        now: Instant,
+    ) -> Result<ScheduledTask, String> {
         let secs = delay.as_secs();
         if !(MIN_DELAY_SECS..=MAX_DELAY_SECS).contains(&secs) {
             return Err(delay_error(&secs.to_string()));
@@ -89,7 +95,13 @@ impl Schedule {
             ));
         }
         g.last_id += 1;
-        let t = ScheduledTask { id: g.last_id, task, reason, created: now, due: now + delay };
+        let t = ScheduledTask {
+            id: g.last_id,
+            task,
+            reason,
+            created: now,
+            due: now + delay,
+        };
         g.tasks.push(t.clone());
         Ok(t)
     }
@@ -136,7 +148,9 @@ impl Schedule {
 
     /// The tool, bound to this schedule.
     pub fn tool(&self) -> ScheduleTaskTool {
-        ScheduleTaskTool { schedule: self.clone() }
+        ScheduleTaskTool {
+            schedule: self.clone(),
+        }
     }
 }
 
@@ -157,7 +171,11 @@ pub fn coarse(d: Duration) -> String {
         format!("{}m", s / 60)
     } else if s < 86_400 {
         let (h, m) = (s / 3600, (s % 3600) / 60);
-        if m == 0 { format!("{h}h") } else { format!("{h}h{m:02}m") }
+        if m == 0 {
+            format!("{h}h")
+        } else {
+            format!("{h}h{m:02}m")
+        }
     } else {
         format!("{}d", s / 86_400)
     }
@@ -177,7 +195,11 @@ pub fn fire_prompt(t: &ScheduledTask, now: Instant) -> String {
 pub fn footer_segment(tasks: &[ScheduledTask], now: Instant) -> Option<String> {
     let first = tasks.iter().min_by_key(|t| (t.due, t.id))?;
     let left = crate::util::duration::format_duration(first.due.saturating_duration_since(now));
-    let more = if tasks.len() > 1 { format!(" +{}", tasks.len() - 1) } else { String::new() };
+    let more = if tasks.len() > 1 {
+        format!(" +{}", tasks.len() - 1)
+    } else {
+        String::new()
+    };
     Some(format!("⏲ #{} in {left}{more}", first.id))
 }
 
@@ -263,10 +285,17 @@ impl Tool for ScheduleTaskTool {
         let raw = &args["delay_seconds"];
         let secs = raw
             .as_u64()
-            .or_else(|| raw.as_f64().filter(|f| f.fract() == 0.0 && *f >= 0.0).map(|f| f as u64))
+            .or_else(|| {
+                raw.as_f64()
+                    .filter(|f| f.fract() == 0.0 && *f >= 0.0)
+                    .map(|f| f as u64)
+            })
             .ok_or_else(|| ToolError::InvalidArgs(delay_error(&raw.to_string())))?;
         let task = args["task"].as_str().unwrap_or_default();
-        let reason = args["reason"].as_str().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        let reason = args["reason"]
+            .as_str()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         let now = Instant::now();
         let t = self
             .schedule
@@ -280,7 +309,12 @@ impl Tool for ScheduleTaskTool {
             "pending": self.schedule.len(),
             "note": "Scheduled. End your turn now; the task arrives as a new message when it is due and the session is idle."
         });
-        Ok(ToolOutput { content: text.to_string(), is_error: false, metadata: None, images: Vec::new() })
+        Ok(ToolOutput {
+            content: text.to_string(),
+            is_error: false,
+            metadata: None,
+            images: Vec::new(),
+        })
     }
 }
 

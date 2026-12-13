@@ -6,7 +6,14 @@ use std::process::Command;
 
 /// What a source change means here: uncommitted edits to these make the
 /// build `-dirty`. Edits to anything else (notes, local files) do not.
-const SOURCE: [&str; 6] = ["src", "assets", "Cargo.toml", "Cargo.lock", "VERSION", "build.rs"];
+const SOURCE: [&str; 6] = [
+    "src",
+    "assets",
+    "Cargo.toml",
+    "Cargo.lock",
+    "VERSION",
+    "build.rs",
+];
 
 fn git(dir: &str, args: &[&str]) -> Option<String> {
     let out = Command::new("git")

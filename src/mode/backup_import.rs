@@ -98,8 +98,12 @@ fn cycle(c: Choice, forward: bool) -> Choice {
 impl ImportView {
     pub(crate) fn new(plan: ImportPlan, file: &Path, snapshot_dir: &Path) -> Self {
         let groups = plan.groups();
-        let file = file.file_name().map_or_else(|| file.display().to_string(), |n| n.to_string_lossy().into_owned());
-        let snapshot_dir = std::path::absolute(snapshot_dir).unwrap_or_else(|_| snapshot_dir.to_owned());
+        let file = file.file_name().map_or_else(
+            || file.display().to_string(),
+            |n| n.to_string_lossy().into_owned(),
+        );
+        let snapshot_dir =
+            std::path::absolute(snapshot_dir).unwrap_or_else(|_| snapshot_dir.to_owned());
         Self {
             plan: Some(plan),
             file,
@@ -164,14 +168,22 @@ impl ImportView {
         }
         let ctrl_c = k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL);
         if ctrl_c {
-            return if self.screen == Screen::Done { ImportEvent::Close } else { ImportEvent::Cancel };
+            return if self.screen == Screen::Done {
+                ImportEvent::Close
+            } else {
+                ImportEvent::Cancel
+            };
         }
         let rows = self.groups.len() + 1;
         match self.screen.clone() {
             Screen::Sections => match k.code {
                 KeyCode::Up | KeyCode::Char('k') => self.cursor = (self.cursor + rows - 1) % rows,
-                KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => self.cursor = (self.cursor + 1) % rows,
-                KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') if self.cursor < self.groups.len() => {
+                KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => {
+                    self.cursor = (self.cursor + 1) % rows
+                }
+                KeyCode::Left | KeyCode::Right | KeyCode::Char(' ')
+                    if self.cursor < self.groups.len() =>
+                {
                     self.change(self.groups[self.cursor], k.code != KeyCode::Left);
                 }
                 KeyCode::Enter if self.cursor < self.groups.len() => {
@@ -188,8 +200,12 @@ impl ImportView {
                 KeyCode::Down | KeyCode::Char('j') => self.scroll += 1,
                 KeyCode::PageUp => self.scroll = self.scroll.saturating_sub(10),
                 KeyCode::PageDown => self.scroll += 10,
-                KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') => self.change(g, k.code != KeyCode::Left),
-                KeyCode::Esc | KeyCode::Enter | KeyCode::Backspace | KeyCode::Char('q') => self.screen = Screen::Sections,
+                KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') => {
+                    self.change(g, k.code != KeyCode::Left)
+                }
+                KeyCode::Esc | KeyCode::Enter | KeyCode::Backspace | KeyCode::Char('q') => {
+                    self.screen = Screen::Sections
+                }
                 _ => {}
             },
             Screen::Plan => match k.code {
@@ -211,13 +227,17 @@ impl ImportView {
                 KeyCode::Enter => match self.focus {
                     PlanButton::Back => self.screen = Screen::Sections,
                     PlanButton::Cancel => return ImportEvent::Cancel,
-                    PlanButton::Import if self.replaces() > 0 => self.screen = Screen::Confirm(false),
+                    PlanButton::Import if self.replaces() > 0 => {
+                        self.screen = Screen::Confirm(false)
+                    }
                     PlanButton::Import => return ImportEvent::Apply,
                 },
                 _ => {}
             },
             Screen::Confirm(yes) => match k.code {
-                KeyCode::Left | KeyCode::Right | KeyCode::Tab | KeyCode::BackTab => self.screen = Screen::Confirm(!yes),
+                KeyCode::Left | KeyCode::Right | KeyCode::Tab | KeyCode::BackTab => {
+                    self.screen = Screen::Confirm(!yes)
+                }
                 KeyCode::Esc => self.screen = Screen::Plan,
                 KeyCode::Enter if yes => return ImportEvent::Apply,
                 KeyCode::Enter => self.screen = Screen::Plan,
@@ -254,8 +274,18 @@ impl ImportView {
 
     pub(crate) fn finish(&mut self, result: Result<ImportReport, String>) {
         let finished = match result {
-            Ok(r) => Finished { ok: true, snapshot: r.snapshot, lines: r.lines, follow_ups: std::mem::take(&mut self.follow_ups) },
-            Err(e) => Finished { ok: false, snapshot: None, lines: vec![format!("backup: {e}")], follow_ups: Vec::new() },
+            Ok(r) => Finished {
+                ok: true,
+                snapshot: r.snapshot,
+                lines: r.lines,
+                follow_ups: std::mem::take(&mut self.follow_ups),
+            },
+            Err(e) => Finished {
+                ok: false,
+                snapshot: None,
+                lines: vec![format!("backup: {e}")],
+                follow_ups: Vec::new(),
+            },
         };
         self.finished = Some(finished);
         self.scroll = 0;
@@ -266,7 +296,11 @@ impl ImportView {
     pub(crate) fn transcript(&self) -> Vec<String> {
         match &self.finished {
             Some(f) => {
-                let mut lines = vec![if f.ok { "Backup import complete.".to_string() } else { "Backup import failed.".to_string() }];
+                let mut lines = vec![if f.ok {
+                    "Backup import complete.".to_string()
+                } else {
+                    "Backup import failed.".to_string()
+                }];
                 lines.extend(f.lines.iter().cloned());
                 lines.extend(f.follow_ups.iter().map(|l| format!("next: {l}")));
                 if f.ok && !f.lines.iter().any(|l| l.contains("not reloaded")) {
@@ -288,23 +322,44 @@ impl ImportView {
     pub(crate) fn draw(&self, buf: &mut Buffer, area: Rect) {
         let compact = area.width < COMPACT_WIDTH;
         let subtitle = format!("{} · {}", self.file, self.step_label());
-        let Some(body) = frame(buf, area, "Backup import", &subtitle, &self.hints(compact)) else { return };
+        let Some(body) = frame(buf, area, "Backup import", &subtitle, &self.hints(compact)) else {
+            return;
+        };
         let (lines, footer) = match &self.screen {
             Screen::Sections => (self.sections_lines(compact), None),
             Screen::Details(g) => (self.details_lines(*g, compact), None),
             Screen::Plan => (self.plan_lines(), Some(self.plan_buttons())),
             Screen::Confirm(yes) => (self.confirm_lines(), Some(confirm_buttons(*yes))),
-            Screen::Applying => (vec![Line::raw(""), Line::styled(format!("  ⏳ {}", self.phase), Style::default().fg(Color::Yellow))], None),
+            Screen::Applying => (
+                vec![
+                    Line::raw(""),
+                    Line::styled(
+                        format!("  ⏳ {}", self.phase),
+                        Style::default().fg(Color::Yellow),
+                    ),
+                ],
+                None,
+            ),
             Screen::Done => (self.done_lines(), None),
         };
         let mut body = body;
         if let Some(f) = footer {
             if body.height >= 2 {
-                Paragraph::new(f).render(Rect { y: body.bottom() - 1, height: 1, ..body }, buf);
+                Paragraph::new(f).render(
+                    Rect {
+                        y: body.bottom() - 1,
+                        height: 1,
+                        ..body
+                    },
+                    buf,
+                );
                 body.height -= 1;
             }
         }
-        let wrap = matches!(self.screen, Screen::Done | Screen::Confirm(_) | Screen::Plan) || (compact && self.screen == Screen::Sections);
+        let wrap = matches!(
+            self.screen,
+            Screen::Done | Screen::Confirm(_) | Screen::Plan
+        ) || (compact && self.screen == Screen::Sections);
         let visible = body.height as usize;
         let max_scroll = lines.len().saturating_sub(visible);
         let scroll = match self.screen {
@@ -353,29 +408,70 @@ impl ImportView {
     }
 
     fn sections_lines(&self, compact: bool) -> Vec<Line<'static>> {
-        let Some(plan) = &self.plan else { return Vec::new() };
-        let intro = if compact { "  Choose per section:" } else { "  Choose what to import for each section in this backup:" };
+        let Some(plan) = &self.plan else {
+            return Vec::new();
+        };
+        let intro = if compact {
+            "  Choose per section:"
+        } else {
+            "  Choose what to import for each section in this backup:"
+        };
         let mut lines = vec![Line::styled(intro, dim()), Line::raw("")];
-        let label_w = self.groups.iter().map(|g| g.label().chars().count()).max().unwrap_or(0);
+        let label_w = self
+            .groups
+            .iter()
+            .map(|g| g.label().chars().count())
+            .max()
+            .unwrap_or(0);
         for (i, g) in self.groups.iter().enumerate() {
             let on = i == self.cursor;
-            let marker = Span::styled(if on { " ▸ " } else { "   " }, Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD));
-            let label_style = if on { Style::default().add_modifier(Modifier::BOLD) } else { Style::default() };
+            let marker = Span::styled(
+                if on { " ▸ " } else { "   " },
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            );
+            let label_style = if on {
+                Style::default().add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+            };
             let c = plan.counts(*g);
-            let mut counts = vec![format!("{} new", c.new), format!("{} conflict", c.conflict), format!("{} identical", c.identical)];
+            let mut counts = vec![
+                format!("{} new", c.new),
+                format!("{} conflict", c.conflict),
+                format!("{} identical", c.identical),
+            ];
             if c.protected > 0 {
                 counts.push(format!("{} protected", c.protected));
             }
             let counts = counts.join(" · ");
             let choice = plan.choice(*g);
             if compact {
-                let short = format!("  +{} !{} ={}{}", c.new, c.conflict, c.identical, if c.protected > 0 { format!(" ⊘{}", c.protected) } else { String::new() });
-                lines.push(Line::from(vec![marker, Span::styled(g.label().to_string(), label_style), Span::styled(short, dim())]));
+                let short = format!(
+                    "  +{} !{} ={}{}",
+                    c.new,
+                    c.conflict,
+                    c.identical,
+                    if c.protected > 0 {
+                        format!(" ⊘{}", c.protected)
+                    } else {
+                        String::new()
+                    }
+                );
+                lines.push(Line::from(vec![
+                    marker,
+                    Span::styled(g.label().to_string(), label_style),
+                    Span::styled(short, dim()),
+                ]));
                 let mut row = vec![Span::raw("     ")];
                 row.extend(segmented(choice, on));
                 lines.push(Line::from(row));
             } else {
-                let mut row = vec![marker, Span::styled(format!("{:<label_w$}  ", g.label()), label_style)];
+                let mut row = vec![
+                    marker,
+                    Span::styled(format!("{:<label_w$}  ", g.label()), label_style),
+                ];
                 row.extend(segmented(choice, on));
                 row.push(Span::styled(format!("   {counts}"), dim()));
                 lines.push(Line::from(row));
@@ -384,10 +480,22 @@ impl ImportView {
         let on = self.cursor == self.groups.len();
         lines.push(Line::raw(""));
         lines.push(Line::from(vec![
-            Span::styled(if on { " ▸ " } else { "   " }, Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                if on { " ▸ " } else { "   " },
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
             Span::styled(
                 "Review plan →",
-                if on { Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD) } else { Style::default().fg(Color::Cyan) },
+                if on {
+                    Style::default()
+                        .fg(Color::Black)
+                        .bg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(Color::Cyan)
+                },
             ),
         ]));
         if let Some(g) = self.groups.get(self.cursor) {
@@ -401,14 +509,22 @@ impl ImportView {
                 ),
             };
             lines.push(Line::raw(""));
-            lines.push(Line::styled(format!("  {}: {what}", g.label()), choice_style(plan.choice(*g))));
+            lines.push(Line::styled(
+                format!("  {}: {what}", g.label()),
+                choice_style(plan.choice(*g)),
+            ));
         }
         lines
     }
 
     fn details_lines(&self, g: Group, compact: bool) -> Vec<Line<'static>> {
-        let Some(plan) = &self.plan else { return Vec::new() };
-        let mut head = vec![Span::styled(format!("  {}  ", g.label()), Style::default().add_modifier(Modifier::BOLD))];
+        let Some(plan) = &self.plan else {
+            return Vec::new();
+        };
+        let mut head = vec![Span::styled(
+            format!("  {}  ", g.label()),
+            Style::default().add_modifier(Modifier::BOLD),
+        )];
         head.extend(segmented(plan.choice(g), true));
         let mut lines = vec![Line::from(head)];
         lines.push(Line::styled(
@@ -416,7 +532,12 @@ impl ImportView {
             dim(),
         ));
         let items = plan.group_items(g);
-        let name_w = items.iter().map(|i| i.name.chars().count()).max().unwrap_or(0).min(28);
+        let name_w = items
+            .iter()
+            .map(|i| i.name.chars().count())
+            .max()
+            .unwrap_or(0)
+            .min(28);
         for item in &items {
             lines.extend(item_lines(item, name_w, compact));
         }
@@ -427,16 +548,30 @@ impl ImportView {
     }
 
     fn plan_lines(&self) -> Vec<Line<'static>> {
-        let Some(plan) = &self.plan else { return Vec::new() };
+        let Some(plan) = &self.plan else {
+            return Vec::new();
+        };
         let t = plan.totals();
         let mut lines = vec![Line::from(vec![
-            Span::styled(format!("  + {} to add", t.adds), Style::default().fg(Color::Green)),
+            Span::styled(
+                format!("  + {} to add", t.adds),
+                Style::default().fg(Color::Green),
+            ),
             Span::raw("   "),
             Span::styled(
                 format!("~ {} to replace", t.replaces),
-                if t.replaces > 0 { Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD) } else { Style::default() },
+                if t.replaces > 0 {
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default()
+                },
             ),
-            Span::raw(format!("   = {} kept unchanged   – {} section(s) skipped", t.kept, t.skipped_groups)),
+            Span::raw(format!(
+                "   = {} kept unchanged   – {} section(s) skipped",
+                t.kept, t.skipped_groups
+            )),
         ])];
         for g in &self.groups {
             let c = plan.choice(*g);
@@ -444,7 +579,12 @@ impl ImportView {
             let n = |o: Outcome| items.iter().filter(|i| i.outcome == o).count();
             let detail = match c {
                 Choice::Skip => format!("{} item(s) not imported", items.len()),
-                _ => format!("{} add, {} replace, {} kept", n(Outcome::Added), n(Outcome::Replaced), n(Outcome::Kept)),
+                _ => format!(
+                    "{} add, {} replace, {} kept",
+                    n(Outcome::Added),
+                    n(Outcome::Replaced),
+                    n(Outcome::Kept)
+                ),
             };
             lines.push(Line::from(vec![
                 Span::raw(format!("    {}: ", g.label())),
@@ -453,7 +593,9 @@ impl ImportView {
             ]));
         }
         lines.push(Line::raw(""));
-        lines.push(Line::raw("  Nothing local is deleted; unrelated items are left alone."));
+        lines.push(Line::raw(
+            "  Nothing local is deleted; unrelated items are left alone.",
+        ));
         if t.replaces > 0 {
             lines.push(Line::styled(
                 format!(
@@ -475,7 +617,10 @@ impl ImportView {
         if !missing.is_empty() {
             let names: Vec<String> = missing.iter().map(|(k, n)| format!("{k} `{n}`")).collect();
             lines.push(Line::styled(
-                format!("  ⚠ Added without a credential (set one afterwards): {}", names.join(", ")),
+                format!(
+                    "  ⚠ Added without a credential (set one afterwards): {}",
+                    names.join(", ")
+                ),
                 Style::default().fg(Color::Yellow),
             ));
         }
@@ -492,7 +637,10 @@ impl ImportView {
             lines.push(Line::styled(format!("  {note}"), dim()));
         }
         if t.adds + t.replaces == 0 {
-            lines.push(Line::styled("  Nothing would be written with these choices.", Style::default().fg(Color::Yellow)));
+            lines.push(Line::styled(
+                "  Nothing would be written with these choices.",
+                Style::default().fg(Color::Yellow),
+            ));
         }
         lines
     }
@@ -506,12 +654,22 @@ impl ImportView {
             Span::raw("  "),
             button("Cancel", self.focus == PlanButton::Cancel, Color::Cyan),
             Span::raw("  "),
-            button(import, self.focus == PlanButton::Import, if overwrite { Color::Yellow } else { Color::Green }),
+            button(
+                import,
+                self.focus == PlanButton::Import,
+                if overwrite {
+                    Color::Yellow
+                } else {
+                    Color::Green
+                },
+            ),
         ])
     }
 
     fn confirm_lines(&self) -> Vec<Line<'static>> {
-        let Some(plan) = &self.plan else { return Vec::new() };
+        let Some(plan) = &self.plan else {
+            return Vec::new();
+        };
         let replaced: Vec<String> = self
             .groups
             .iter()
@@ -519,14 +677,21 @@ impl ImportView {
             .filter(|i| i.outcome == Outcome::Replaced)
             .map(|i| format!("{} `{}`", i.kind, i.name))
             .collect();
-        let mut shown = replaced.iter().take(8).cloned().collect::<Vec<_>>().join(", ");
+        let mut shown = replaced
+            .iter()
+            .take(8)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
         if replaced.len() > 8 {
             shown.push_str(&format!(", … ({} more)", replaced.len() - 8));
         }
         vec![
             Line::styled(
                 format!("  Replace {} local item(s)?", replaced.len()),
-                Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
             ),
             Line::raw(format!("  {shown}")),
             Line::raw(""),
@@ -538,14 +703,27 @@ impl ImportView {
     }
 
     fn done_lines(&self) -> Vec<Line<'static>> {
-        let Some(f) = &self.finished else { return Vec::new() };
+        let Some(f) = &self.finished else {
+            return Vec::new();
+        };
         let mut lines = vec![if f.ok {
-            Line::styled("  ✓ Import complete", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD))
+            Line::styled(
+                "  ✓ Import complete",
+                Style::default()
+                    .fg(Color::Green)
+                    .add_modifier(Modifier::BOLD),
+            )
         } else {
-            Line::styled("  ✗ Import failed", Style::default().fg(Color::Red).add_modifier(Modifier::BOLD))
+            Line::styled(
+                "  ✗ Import failed",
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            )
         }];
         if let Some(p) = &f.snapshot {
-            lines.push(Line::styled(format!("  Rollback snapshot: {}", p.display()), Style::default().fg(Color::Cyan)));
+            lines.push(Line::styled(
+                format!("  Rollback snapshot: {}", p.display()),
+                Style::default().fg(Color::Cyan),
+            ));
         }
         for l in &f.lines {
             if f.snapshot.is_some() && l.starts_with("Rollback snapshot") {
@@ -555,11 +733,17 @@ impl ImportView {
         }
         if !f.follow_ups.is_empty() {
             lines.push(Line::raw(""));
-            lines.push(Line::styled("  Next steps:", Style::default().add_modifier(Modifier::BOLD)));
+            lines.push(Line::styled(
+                "  Next steps:",
+                Style::default().add_modifier(Modifier::BOLD),
+            ));
             lines.extend(f.follow_ups.iter().map(|l| Line::raw(format!("   • {l}"))));
         }
         if f.ok && !f.lines.iter().any(|l| l.contains("not reloaded")) {
-            lines.push(Line::styled("  Nothing was reloaded or activated in this session.", dim()));
+            lines.push(Line::styled(
+                "  Nothing was reloaded or activated in this session.",
+                dim(),
+            ));
         }
         lines
     }
@@ -584,21 +768,30 @@ fn choice_style(c: Choice) -> Style {
     match c {
         Choice::Skip => dim(),
         Choice::Merge => Style::default().fg(Color::Green),
-        Choice::Overwrite => Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+        Choice::Overwrite => Style::default()
+            .fg(Color::Yellow)
+            .add_modifier(Modifier::BOLD),
     }
 }
 
 /// `skip | merge | overwrite`, the current choice highlighted.
 fn segmented(current: Choice, active: bool) -> Vec<Span<'static>> {
     let mut out = Vec::new();
-    for (i, c) in [Choice::Skip, Choice::Merge, Choice::Overwrite].into_iter().enumerate() {
+    for (i, c) in [Choice::Skip, Choice::Merge, Choice::Overwrite]
+        .into_iter()
+        .enumerate()
+    {
         if i > 0 {
             out.push(Span::styled("│", dim()));
         }
         let text = format!(" {} {} ", if c == current { "●" } else { "○" }, c.as_str());
         let style = if c == current {
             let base = choice_style(c).add_modifier(Modifier::BOLD);
-            if active { base.add_modifier(Modifier::REVERSED) } else { base }
+            if active {
+                base.add_modifier(Modifier::REVERSED)
+            } else {
+                base
+            }
         } else {
             dim()
         };
@@ -618,11 +811,25 @@ fn confirm_buttons(yes: bool) -> Line<'static> {
 
 fn item_lines(item: &PlanItem, name_w: usize, compact: bool) -> Vec<Line<'static>> {
     let (icon, status, style) = match (&item.status, item.outcome) {
-        (ItemStatus::Conflict, Outcome::Replaced) => ("~", "conflict · will replace".to_string(), Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
+        (ItemStatus::Conflict, Outcome::Replaced) => (
+            "~",
+            "conflict · will replace".to_string(),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ),
         (ItemStatus::Conflict, Outcome::Skipped) => ("!", "conflict · skipped".to_string(), dim()),
-        (ItemStatus::Conflict, _) => ("!", "conflict · yours kept".to_string(), Style::default().fg(Color::Magenta)),
+        (ItemStatus::Conflict, _) => (
+            "!",
+            "conflict · yours kept".to_string(),
+            Style::default().fg(Color::Magenta),
+        ),
         (ItemStatus::New, Outcome::Skipped) => ("+", "new · skipped".to_string(), dim()),
-        (ItemStatus::New, _) => ("+", "new · will add".to_string(), Style::default().fg(Color::Green)),
+        (ItemStatus::New, _) => (
+            "+",
+            "new · will add".to_string(),
+            Style::default().fg(Color::Green),
+        ),
         (ItemStatus::Identical, _) => ("=", "identical · unchanged".to_string(), dim()),
         (ItemStatus::Protected(why), _) => ("⊘", format!("protected · {why}"), dim()),
     };
@@ -633,8 +840,17 @@ fn item_lines(item: &PlanItem, name_w: usize, compact: bool) -> Vec<Line<'static
     if item.missing_credential {
         flags.push_str(" ⚠ no credential");
     }
-    let note = if item.note.is_empty() || item.outcome == Outcome::Skipped || item.missing_credential { String::new() } else { format!(" — {}", item.note) };
-    let name: String = if item.name.chars().count() > 28 { item.name.chars().take(27).chain(['…']).collect() } else { item.name.clone() };
+    let note =
+        if item.note.is_empty() || item.outcome == Outcome::Skipped || item.missing_credential {
+            String::new()
+        } else {
+            format!(" — {}", item.note)
+        };
+    let name: String = if item.name.chars().count() > 28 {
+        item.name.chars().take(27).chain(['…']).collect()
+    } else {
+        item.name.clone()
+    };
     if compact {
         vec![
             Line::from(vec![

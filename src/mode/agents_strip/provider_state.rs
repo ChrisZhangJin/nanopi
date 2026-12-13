@@ -34,14 +34,23 @@ impl ProviderState {
     pub fn from_events(events: &[crate::agent::worker_events::Event], now_ms: u64) -> Option<Self> {
         use crate::agent::worker_events::Kind;
         let mut state: Option<Self> = None;
-        let fresh = || Self { failures: 0, continuations: 0, category: "other".into(), diag: Default::default(), cooldown_until: None, last_failure_at: None };
+        let fresh = || Self {
+            failures: 0,
+            continuations: 0,
+            category: "other".into(),
+            diag: Default::default(),
+            cooldown_until: None,
+            last_failure_at: None,
+        };
         for e in events {
             match e.kind {
                 Kind::ProviderFailure => {
                     let s = state.get_or_insert_with(fresh);
                     s.failures += 1;
                     s.category = e.category.clone().unwrap_or_else(|| "other".into());
-                    if !e.diag.is_empty() { s.diag = e.diag; }
+                    if !e.diag.is_empty() {
+                        s.diag = e.diag;
+                    }
                     s.last_failure_at = Some(e.at);
                 }
                 Kind::RetryWait => {
@@ -49,14 +58,20 @@ impl ProviderState {
                     let s = state.get_or_insert_with(fresh);
                     s.failures += 1;
                     s.category = e.category.clone().unwrap_or_else(|| "other".into());
-                    if !e.diag.is_empty() { s.diag = e.diag; }
+                    if !e.diag.is_empty() {
+                        s.diag = e.diag;
+                    }
                     s.last_failure_at = Some(e.at);
-                    s.cooldown_until = e.wait_secs.map(|w| e.at.saturating_add(w.saturating_mul(1000)));
+                    s.cooldown_until = e
+                        .wait_secs
+                        .map(|w| e.at.saturating_add(w.saturating_mul(1000)));
                 }
                 Kind::AutoContinue => {
                     let s = state.get_or_insert_with(fresh);
                     s.continuations = e.count.unwrap_or(s.continuations + 1);
-                    s.cooldown_until = e.wait_secs.map(|w| e.at.saturating_add(w.saturating_mul(1000)));
+                    s.cooldown_until = e
+                        .wait_secs
+                        .map(|w| e.at.saturating_add(w.saturating_mul(1000)));
                 }
                 // Same-route restart: the streak carries over.
                 Kind::Resume => {}
@@ -66,12 +81,16 @@ impl ProviderState {
         let s = state?;
         // Decay: no event since the last failure for too long.
         let last = s.last_failure_at.unwrap_or(0);
-        if now_ms.saturating_sub(last) > STALE_STREAK_MS && s.cooldown_until.is_none_or(|t| t <= now_ms) {
+        if now_ms.saturating_sub(last) > STALE_STREAK_MS
+            && s.cooldown_until.is_none_or(|t| t <= now_ms)
+        {
             return None;
         }
         let mut s = s;
         // A cooldown that has already passed is no longer a wait.
-        if s.cooldown_until.is_some_and(|t| t <= now_ms) { s.cooldown_until = None; }
+        if s.cooldown_until.is_some_and(|t| t <= now_ms) {
+            s.cooldown_until = None;
+        }
         Some(s)
     }
 

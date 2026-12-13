@@ -70,8 +70,7 @@ use nanopi::command::CommandAction;
 use nanopi::wasm::loader::PluginEngine;
 
 fn fixture() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/example-plugin.component.wasm")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/example-plugin.component.wasm")
 }
 
 /// A plugin name no other load in this test binary will use.
@@ -94,8 +93,7 @@ fn unique_name() -> std::sync::Arc<str> {
 }
 
 fn events_fixture() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/events-plugin.component.wasm")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/events-plugin.component.wasm")
 }
 
 /// The whole path: compile the component, read its tool list, call
@@ -104,7 +102,20 @@ fn events_fixture() -> PathBuf {
 fn loads_real_component_and_executes_its_tools() {
     let engine = PluginEngine::new().expect("engine init");
     let (bridge, specs) = engine
-        .load(&fixture(), Vec::new(), std::env::temp_dir(), false, false, false, false, Vec::new(), false, std::env::temp_dir(), unique_name(), Vec::new())
+        .load(
+            &fixture(),
+            Vec::new(),
+            std::env::temp_dir(),
+            false,
+            false,
+            false,
+            false,
+            Vec::new(),
+            false,
+            std::env::temp_dir(),
+            unique_name(),
+            Vec::new(),
+        )
         .expect("example component must load");
 
     // list-tools reached the host intact.
@@ -144,7 +155,20 @@ fn loads_real_component_and_executes_its_tools() {
 fn events_fixture_loads_through_the_current_loader() {
     let engine = PluginEngine::new().expect("engine init");
     let (bridge, specs) = engine
-        .load(&events_fixture(), Vec::new(), std::env::temp_dir(), false, false, false, false, Vec::new(), false, std::env::temp_dir(), unique_name(), Vec::new())
+        .load(
+            &events_fixture(),
+            Vec::new(),
+            std::env::temp_dir(),
+            false,
+            false,
+            false,
+            false,
+            Vec::new(),
+            false,
+            std::env::temp_dir(),
+            unique_name(),
+            Vec::new(),
+        )
         .expect("events component must load");
 
     let mut names: Vec<&str> = specs.iter().map(|s| s.name.as_str()).collect();
@@ -188,11 +212,7 @@ fn an_event_in_both_lists_is_delivered() {
     let out = bridge
         .execute_tool("events_seen", "{}")
         .expect("events_seen call");
-    assert!(
-        out.content.contains("\"turn_start\":1"),
-        "{}",
-        out.content
-    );
+    assert!(out.content.contains("\"turn_start\":1"), "{}", out.content);
     assert!(out.content.contains("\"total\":1"), "{}", out.content);
 }
 
@@ -411,7 +431,10 @@ fn a_busy_plugin_drops_the_event_and_counts_it() {
 
     bridge.handle_event("turn_start", "{}");
 
-    busy_call.join().expect("busy call thread").expect("busy tool call");
+    busy_call
+        .join()
+        .expect("busy call thread")
+        .expect("busy tool call");
 
     assert_eq!(
         bridge.dropped_events(),
@@ -432,7 +455,22 @@ fn a_busy_plugin_drops_the_event_and_counts_it() {
 #[test]
 fn repeated_calls_stay_correct() {
     let engine = PluginEngine::new().expect("engine init");
-    let (bridge, _) = engine.load(&fixture(), Vec::new(), std::env::temp_dir(), false, false, false, false, Vec::new(), false, std::env::temp_dir(), unique_name(), Vec::new()).expect("load");
+    let (bridge, _) = engine
+        .load(
+            &fixture(),
+            Vec::new(),
+            std::env::temp_dir(),
+            false,
+            false,
+            false,
+            false,
+            Vec::new(),
+            false,
+            std::env::temp_dir(),
+            unique_name(),
+            Vec::new(),
+        )
+        .expect("load");
 
     for _ in 0..20 {
         let out = bridge
@@ -447,7 +485,22 @@ fn repeated_calls_stay_correct() {
 #[test]
 fn unknown_tool_name_is_rejected() {
     let engine = PluginEngine::new().expect("engine init");
-    let (bridge, _) = engine.load(&fixture(), Vec::new(), std::env::temp_dir(), false, false, false, false, Vec::new(), false, std::env::temp_dir(), unique_name(), Vec::new()).expect("load");
+    let (bridge, _) = engine
+        .load(
+            &fixture(),
+            Vec::new(),
+            std::env::temp_dir(),
+            false,
+            false,
+            false,
+            false,
+            Vec::new(),
+            false,
+            std::env::temp_dir(),
+            unique_name(),
+            Vec::new(),
+        )
+        .expect("load");
 
     let err = bridge
         .execute_tool("definitely_not_a_tool", "{}")
@@ -460,7 +513,22 @@ fn unknown_tool_name_is_rejected() {
 #[test]
 fn plugin_reports_bad_arguments_as_tool_error() {
     let engine = PluginEngine::new().expect("engine init");
-    let (bridge, _) = engine.load(&fixture(), Vec::new(), std::env::temp_dir(), false, false, false, false, Vec::new(), false, std::env::temp_dir(), unique_name(), Vec::new()).expect("load");
+    let (bridge, _) = engine
+        .load(
+            &fixture(),
+            Vec::new(),
+            std::env::temp_dir(),
+            false,
+            false,
+            false,
+            false,
+            Vec::new(),
+            false,
+            std::env::temp_dir(),
+            unique_name(),
+            Vec::new(),
+        )
+        .expect("load");
 
     // `text` missing entirely.
     let out = bridge.execute_tool("rot13", r#"{}"#).expect("no trap");
@@ -484,7 +552,20 @@ fn core_module_is_rejected_with_a_useful_message() {
     // Smallest valid core module: magic + version.
     std::fs::write(&p, [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]).unwrap();
 
-    match engine.load(&p, Vec::new(), std::env::temp_dir(), false, false, false, false, Vec::new(), false, std::env::temp_dir(), unique_name(), Vec::new()) {
+    match engine.load(
+        &p,
+        Vec::new(),
+        std::env::temp_dir(),
+        false,
+        false,
+        false,
+        false,
+        Vec::new(),
+        false,
+        std::env::temp_dir(),
+        unique_name(),
+        Vec::new(),
+    ) {
         Ok(_) => panic!("a core module is not a component and must be refused"),
         Err(e) => assert!(e.contains("compile") || e.contains("list-tools"), "{e}"),
     }
@@ -509,7 +590,20 @@ fn fs_read_denied_without_allow_fs() {
 
     let engine = PluginEngine::new().expect("engine");
     let (bridge, _) = engine
-        .load(&fixture(), Vec::new(), dir.clone(), false, false, false, false, Vec::new(), false, std::env::temp_dir(), unique_name(), Vec::new())
+        .load(
+            &fixture(),
+            Vec::new(),
+            dir.clone(),
+            false,
+            false,
+            false,
+            false,
+            Vec::new(),
+            false,
+            std::env::temp_dir(),
+            unique_name(),
+            Vec::new(),
+        )
         .expect("load");
 
     let out = bridge
@@ -529,7 +623,20 @@ fn fs_read_allowed_inside_cwd() {
 
     let engine = PluginEngine::new().expect("engine");
     let (bridge, _) = engine
-        .load(&fixture(), Vec::new(), dir.clone(), true, false, false, false, Vec::new(), false, std::env::temp_dir(), unique_name(), Vec::new())
+        .load(
+            &fixture(),
+            Vec::new(),
+            dir.clone(),
+            true,
+            false,
+            false,
+            false,
+            Vec::new(),
+            false,
+            std::env::temp_dir(),
+            unique_name(),
+            Vec::new(),
+        )
         .expect("load");
 
     let out = bridge
@@ -550,7 +657,20 @@ fn fs_read_refuses_traversal_out_of_cwd() {
     let dir = scratch_dir("traversal");
     let engine = PluginEngine::new().expect("engine");
     let (bridge, _) = engine
-        .load(&fixture(), Vec::new(), dir.clone(), true, false, false, false, Vec::new(), false, std::env::temp_dir(), unique_name(), Vec::new())
+        .load(
+            &fixture(),
+            Vec::new(),
+            dir.clone(),
+            true,
+            false,
+            false,
+            false,
+            Vec::new(),
+            false,
+            std::env::temp_dir(),
+            unique_name(),
+            Vec::new(),
+        )
         .expect("load");
 
     for probe in [
@@ -558,7 +678,11 @@ fn fs_read_refuses_traversal_out_of_cwd() {
         r#"{"path":"/etc/hostname"}"#,
     ] {
         let out = bridge.execute_tool("readfile", probe).expect("no trap");
-        assert!(out.is_error, "{probe} should be refused, got {}", out.content);
+        assert!(
+            out.is_error,
+            "{probe} should be refused, got {}",
+            out.content
+        );
         // Either containment refused it, or the path didn't resolve —
         // both are correct refusals; what matters is no contents leak.
         assert!(
@@ -582,13 +706,30 @@ fn fs_read_refuses_symlink_escape() {
 
     let engine = PluginEngine::new().expect("engine");
     let (bridge, _) = engine
-        .load(&fixture(), Vec::new(), dir.clone(), true, false, false, false, Vec::new(), false, std::env::temp_dir(), unique_name(), Vec::new())
+        .load(
+            &fixture(),
+            Vec::new(),
+            dir.clone(),
+            true,
+            false,
+            false,
+            false,
+            Vec::new(),
+            false,
+            std::env::temp_dir(),
+            unique_name(),
+            Vec::new(),
+        )
         .expect("load");
 
     let out = bridge
         .execute_tool("readfile", r#"{"path":"sneaky"}"#)
         .expect("no trap");
-    assert!(out.is_error, "symlink escape must be refused: {}", out.content);
+    assert!(
+        out.is_error,
+        "symlink escape must be refused: {}",
+        out.content
+    );
     assert!(out.content.contains("escapes"), "{}", out.content);
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -730,7 +871,20 @@ fn http_get_empty_allowlist_denies_everything() {
     let port = spawn_test_server("SERVED-BODY-EMPTY-CASE");
     let engine = PluginEngine::new().expect("engine");
     let (bridge, _) = engine
-        .load(&fixture(), Vec::new(), std::env::temp_dir(), false, true, false, false, Vec::new(), false, std::env::temp_dir(), unique_name(), Vec::new())
+        .load(
+            &fixture(),
+            Vec::new(),
+            std::env::temp_dir(),
+            false,
+            true,
+            false,
+            false,
+            Vec::new(),
+            false,
+            std::env::temp_dir(),
+            unique_name(),
+            Vec::new(),
+        )
         .expect("load");
 
     let out = bridge
@@ -958,7 +1112,20 @@ fn http_get_does_not_follow_redirect_off_the_allowlist() {
 fn loads_and_executes_slash_commands() {
     let engine = PluginEngine::new().expect("engine init");
     let (bridge, _specs) = engine
-        .load(&fixture(), Vec::new(), std::env::temp_dir(), false, false, false, false, Vec::new(), false, std::env::temp_dir(), unique_name(), Vec::new())
+        .load(
+            &fixture(),
+            Vec::new(),
+            std::env::temp_dir(),
+            false,
+            false,
+            false,
+            false,
+            Vec::new(),
+            false,
+            std::env::temp_dir(),
+            unique_name(),
+            Vec::new(),
+        )
         .expect("example component must load");
 
     let mut cmds: Vec<String> = bridge.command_specs().into_iter().map(|c| c.name).collect();
@@ -999,7 +1166,20 @@ fn loads_and_executes_slash_commands() {
 fn command_args_reach_the_guest_verbatim() {
     let engine = PluginEngine::new().expect("engine init");
     let (bridge, _) = engine
-        .load(&fixture(), Vec::new(), std::env::temp_dir(), false, false, false, false, Vec::new(), false, std::env::temp_dir(), unique_name(), Vec::new())
+        .load(
+            &fixture(),
+            Vec::new(),
+            std::env::temp_dir(),
+            false,
+            false,
+            false,
+            false,
+            Vec::new(),
+            false,
+            std::env::temp_dir(),
+            unique_name(),
+            Vec::new(),
+        )
         .expect("load");
 
     match bridge
@@ -1018,7 +1198,20 @@ fn command_args_reach_the_guest_verbatim() {
 fn an_unknown_command_is_refused_without_entering_the_guest() {
     let engine = PluginEngine::new().expect("engine init");
     let (bridge, _) = engine
-        .load(&fixture(), Vec::new(), std::env::temp_dir(), false, false, false, false, Vec::new(), false, std::env::temp_dir(), unique_name(), Vec::new())
+        .load(
+            &fixture(),
+            Vec::new(),
+            std::env::temp_dir(),
+            false,
+            false,
+            false,
+            false,
+            Vec::new(),
+            false,
+            std::env::temp_dir(),
+            unique_name(),
+            Vec::new(),
+        )
         .expect("load");
 
     let err = bridge.execute_command("nope", "").unwrap_err();
@@ -1041,7 +1234,20 @@ fn a_component_without_list_commands_still_loads() {
         .join("tests/fixtures/runaway-plugin.component.wasm");
     let engine = PluginEngine::new().expect("engine init");
     let (bridge, specs) = engine
-        .load(&path, Vec::new(), std::env::temp_dir(), false, false, false, false, Vec::new(), false, std::env::temp_dir(), unique_name(), Vec::new())
+        .load(
+            &path,
+            Vec::new(),
+            std::env::temp_dir(),
+            false,
+            false,
+            false,
+            false,
+            Vec::new(),
+            false,
+            std::env::temp_dir(),
+            unique_name(),
+            Vec::new(),
+        )
         .expect("a command-less component must still load");
 
     assert!(!specs.is_empty(), "its tools still register");
@@ -1061,7 +1267,20 @@ fn a_component_without_list_commands_still_loads() {
 fn a_trap_on_either_side_leaves_the_other_callable() {
     let engine = PluginEngine::new().expect("engine init");
     let (bridge, _) = engine
-        .load(&fixture(), Vec::new(), std::env::temp_dir(), false, false, false, false, Vec::new(), false, std::env::temp_dir(), unique_name(), Vec::new())
+        .load(
+            &fixture(),
+            Vec::new(),
+            std::env::temp_dir(),
+            false,
+            false,
+            false,
+            false,
+            Vec::new(),
+            false,
+            std::env::temp_dir(),
+            unique_name(),
+            Vec::new(),
+        )
         .expect("load");
 
     // Baseline.
@@ -1099,7 +1318,20 @@ fn a_trap_on_either_side_leaves_the_other_callable() {
 fn the_command_path_rearms_the_epoch_deadline() {
     let engine = PluginEngine::new().expect("engine init");
     let (bridge, _) = engine
-        .load(&fixture(), Vec::new(), std::env::temp_dir(), false, false, false, false, Vec::new(), false, std::env::temp_dir(), unique_name(), Vec::new())
+        .load(
+            &fixture(),
+            Vec::new(),
+            std::env::temp_dir(),
+            false,
+            false,
+            false,
+            false,
+            Vec::new(),
+            false,
+            std::env::temp_dir(),
+            unique_name(),
+            Vec::new(),
+        )
         .expect("load");
 
     bridge
@@ -1179,7 +1411,20 @@ fn a_replaced_bridge_refuses_instead_of_running_the_old_instance() {
     let name = unique_name();
     let load = |n: std::sync::Arc<str>| {
         engine
-            .load(&fixture(), Vec::new(), std::env::temp_dir(), false, false, false, false, Vec::new(), false, std::env::temp_dir(), n, Vec::new())
+            .load(
+                &fixture(),
+                Vec::new(),
+                std::env::temp_dir(),
+                false,
+                false,
+                false,
+                false,
+                Vec::new(),
+                false,
+                std::env::temp_dir(),
+                n,
+                Vec::new(),
+            )
             .expect("fixture must load")
             .0
     };
@@ -1188,7 +1433,9 @@ fn a_replaced_bridge_refuses_instead_of_running_the_old_instance() {
     // Works before the reload — otherwise the assertion below would
     // pass for the wrong reason.
     assert_eq!(
-        old.execute_tool("rot13", r#"{"text":"abc"}"#).unwrap().content,
+        old.execute_tool("rot13", r#"{"text":"abc"}"#)
+            .unwrap()
+            .content,
         "nop"
     );
 
@@ -1205,7 +1452,9 @@ fn a_replaced_bridge_refuses_instead_of_running_the_old_instance() {
     // And the replacement is fully callable — a refusal mechanism that
     // also broke the new instance would pass the assertion above.
     assert_eq!(
-        new.execute_tool("rot13", r#"{"text":"abc"}"#).unwrap().content,
+        new.execute_tool("rot13", r#"{"text":"abc"}"#)
+            .unwrap()
+            .content,
         "nop"
     );
 }
@@ -1228,7 +1477,20 @@ fn a_refused_call_never_enters_the_guest() {
     let name = unique_name();
     let load = |n: std::sync::Arc<str>| {
         engine
-            .load(&events_fixture(), Vec::new(), std::env::temp_dir(), false, false, false, false, Vec::new(), false, std::env::temp_dir(), n, Vec::new())
+            .load(
+                &events_fixture(),
+                Vec::new(),
+                std::env::temp_dir(),
+                false,
+                false,
+                false,
+                false,
+                Vec::new(),
+                false,
+                std::env::temp_dir(),
+                n,
+                Vec::new(),
+            )
             .expect("events fixture must load")
             .0
     };
@@ -1237,7 +1499,8 @@ fn a_refused_call_never_enters_the_guest() {
     // Establish the cost of actually running it, on this machine, so
     // the bound below is not a guess about CPU speed.
     let started = std::time::Instant::now();
-    old.execute_tool("busy", "{}").expect("busy must run while live");
+    old.execute_tool("busy", "{}")
+        .expect("busy must run while live");
     let ran_for = started.elapsed();
     assert!(
         ran_for > std::time::Duration::from_millis(60),
@@ -1270,7 +1533,20 @@ fn a_replaced_bridge_refuses_commands_too() {
     // fixture deliberately has none.
     let load = |n: std::sync::Arc<str>| {
         engine
-            .load(&fixture(), Vec::new(), std::env::temp_dir(), false, false, false, false, Vec::new(), false, std::env::temp_dir(), n, Vec::new())
+            .load(
+                &fixture(),
+                Vec::new(),
+                std::env::temp_dir(),
+                false,
+                false,
+                false,
+                false,
+                Vec::new(),
+                false,
+                std::env::temp_dir(),
+                n,
+                Vec::new(),
+            )
             .expect("fixture must load")
             .0
     };
@@ -1282,7 +1558,9 @@ fn a_replaced_bridge_refuses_commands_too() {
         .expect("the events fixture exports at least one command");
     assert!(matches!(
         old.execute_command(&command, ""),
-        Ok(CommandAction::Print(_)) | Ok(CommandAction::Error(_)) | Ok(CommandAction::SendUserMessage(_))
+        Ok(CommandAction::Print(_))
+            | Ok(CommandAction::Error(_))
+            | Ok(CommandAction::SendUserMessage(_))
     ));
 
     let _new = load(name.clone());
@@ -1312,7 +1590,20 @@ fn a_reload_landing_mid_call_refuses_the_result_rather_than_reporting_it() {
     let name = unique_name();
     let load = |n: std::sync::Arc<str>| {
         engine
-            .load(&events_fixture(), Vec::new(), std::env::temp_dir(), false, false, false, false, Vec::new(), false, std::env::temp_dir(), n, Vec::new())
+            .load(
+                &events_fixture(),
+                Vec::new(),
+                std::env::temp_dir(),
+                false,
+                false,
+                false,
+                false,
+                Vec::new(),
+                false,
+                std::env::temp_dir(),
+                n,
+                Vec::new(),
+            )
             .expect("events fixture must load")
             .0
     };
@@ -1358,7 +1649,20 @@ fn a_replaced_bridge_receives_no_more_events() {
     let name = unique_name();
     let load = |n: std::sync::Arc<str>| {
         engine
-            .load(&events_fixture(), Vec::new(), std::env::temp_dir(), false, false, false, false, Vec::new(), false, std::env::temp_dir(), n, vec!["turn_start".to_string()])
+            .load(
+                &events_fixture(),
+                Vec::new(),
+                std::env::temp_dir(),
+                false,
+                false,
+                false,
+                false,
+                Vec::new(),
+                false,
+                std::env::temp_dir(),
+                n,
+                vec!["turn_start".to_string()],
+            )
             .expect("events fixture must load")
             .0
     };
@@ -1407,7 +1711,20 @@ fn a_retired_plugin_has_no_live_instance_left() {
     let engine = PluginEngine::new().expect("engine init");
     let name = unique_name();
     let (bridge, _) = engine
-        .load(&fixture(), Vec::new(), std::env::temp_dir(), false, false, false, false, Vec::new(), false, std::env::temp_dir(), name.clone(), Vec::new())
+        .load(
+            &fixture(),
+            Vec::new(),
+            std::env::temp_dir(),
+            false,
+            false,
+            false,
+            false,
+            Vec::new(),
+            false,
+            std::env::temp_dir(),
+            name.clone(),
+            Vec::new(),
+        )
         .expect("fixture must load");
     assert!(bridge.execute_tool("rot13", r#"{"text":"abc"}"#).is_ok());
 
@@ -1490,14 +1807,17 @@ fn a_reload_does_not_refund_a_plugins_spent_session_budget() {
         nanopi::plugin_send::mark_turn_origin(None);
         nanopi::plugin_send::reset_turn();
     }
-    let spent = nanopi::plugin_send::send("reload-budget", "hi")
-        .expect_err("the cap must be reached");
+    let spent =
+        nanopi::plugin_send::send("reload-budget", "hi").expect_err("the cap must be reached");
 
     let report = agent.reload_extensions(&[ext()]);
     assert_eq!(report.replaced, vec!["reload-budget".to_string()]);
 
     let after = nanopi::plugin_send::send("reload-budget", "hi")
         .expect_err("a reload must not refund the cap");
-    assert_eq!(after, spent, "the same refusal, before and after the reload");
+    assert_eq!(
+        after, spent,
+        "the same refusal, before and after the reload"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

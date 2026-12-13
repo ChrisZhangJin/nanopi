@@ -66,7 +66,8 @@ struct Fixture {
 
 impl Fixture {
     fn new(tag: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("nanopi-mcp-agent-{tag}-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("nanopi-mcp-agent-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let home = dir.join("home/.nanopi");
         std::fs::create_dir_all(&home).expect("home");
@@ -147,7 +148,10 @@ fn alive(pid: u32) -> bool {
 fn assert_dies(what: &str, pid: u32) {
     let deadline = Instant::now() + Duration::from_secs(20);
     while alive(pid) {
-        assert!(Instant::now() < deadline, "{what} (pid {pid}) is still running");
+        assert!(
+            Instant::now() < deadline,
+            "{what} (pid {pid}) is still running"
+        );
         std::thread::sleep(Duration::from_millis(20));
     }
 }
@@ -191,7 +195,8 @@ fn sse(chunks: &[String]) -> String {
 
 fn text(t: &str) -> Vec<String> {
     vec![
-        json!({"id":"x","choices":[{"index":0,"delta":{"content":t},"finish_reason":null}]}).to_string(),
+        json!({"id":"x","choices":[{"index":0,"delta":{"content":t},"finish_reason":null}]})
+            .to_string(),
         json!({"id":"x","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}).to_string(),
     ]
 }
@@ -199,14 +204,19 @@ fn text(t: &str) -> Vec<String> {
 fn call(id: &str, name: &str, arguments: &Value) -> Vec<String> {
     // Every `agent` dispatch must carry the goals+plan contract (see
     // `parse_item`); the fixtures only spell out what each test is about.
-    let arguments = &if name == "agent" { common::with_contract(arguments.clone()) } else { arguments.clone() };
+    let arguments = &if name == "agent" {
+        common::with_contract(arguments.clone())
+    } else {
+        arguments.clone()
+    };
     vec![
         json!({"id":"x","choices":[{"index":0,"delta":{"tool_calls":[{
             "index":0,"id":id,"type":"function",
             "function":{"name":name,"arguments":arguments.to_string()}
         }]},"finish_reason":null}]})
         .to_string(),
-        json!({"id":"x","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}).to_string(),
+        json!({"id":"x","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]})
+            .to_string(),
     ]
 }
 
@@ -230,7 +240,11 @@ fn without_step_done(names: Vec<String>) -> Vec<String> {
 fn roles(req: &Value) -> Vec<String> {
     req["messages"]
         .as_array()
-        .map(|a| a.iter().filter_map(|m| m["role"].as_str().map(str::to_string)).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(|m| m["role"].as_str().map(str::to_string))
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -390,12 +404,19 @@ fn dispatched_agents_call_mcp_tools_through_the_parent_and_leave_nothing_behind(
     let mut parent = fx.spawn(model.port);
     let parent_pid = parent.id();
     let (status, stdout, stderr) = wait_exit(&mut parent);
-    assert!(status.success(), "{status:?}\nstdout={stdout}\nstderr={stderr}");
+    assert!(
+        status.success(),
+        "{status:?}\nstdout={stdout}\nstderr={stderr}"
+    );
 
     // One server for the parent and both agents: the second agent did
     // not start one, and neither did the continued one.
     let pids = fx.server_pids();
-    assert_eq!(pids.len(), 1, "exactly one MCP server process was ever started: {pids:?}");
+    assert_eq!(
+        pids.len(),
+        1,
+        "exactly one MCP server process was ever started: {pids:?}"
+    );
 
     // Both agents' calls reached the server — and had to be in flight
     // together for it to answer at all (see `SERVER_SH`) — and the
@@ -409,8 +430,9 @@ fn dispatched_agents_call_mcp_tools_through_the_parent_and_leave_nothing_behind(
         .iter()
         .map(|r| serde_json::from_str(r).unwrap())
         .collect();
-    let (parent_reqs, child_reqs): (Vec<&Value>, Vec<&Value>) =
-        requests.iter().partition(|r| tool_names(r).iter().any(|t| t == "agent"));
+    let (parent_reqs, child_reqs): (Vec<&Value>, Vec<&Value>) = requests
+        .iter()
+        .partition(|r| tool_names(r).iter().any(|t| t == "agent"));
 
     // The child's registry is exactly what it was granted: no built-in,
     // no `agent`, nothing else the parent offers.
@@ -429,7 +451,10 @@ fn dispatched_agents_call_mcp_tools_through_the_parent_and_leave_nothing_behind(
     // run's summary (`echo:cont`, checked below); its first answer
     // (`echo:one`) is checked through the parent's request instead.
     let report = report_of(&fx.dir, "a2");
-    assert!(report.contains("echo:two"), "a2's report lacks echo:two: {report}");
+    assert!(
+        report.contains("echo:two"),
+        "a2's report lacks echo:two: {report}"
+    );
     assert!(
         report_of(&fx.dir, "a1").contains("echo:cont"),
         "the continued agent called the tool again: {}",
@@ -472,24 +497,38 @@ fn an_unknown_mcp_tool_is_refused_at_dispatch_with_the_available_names() {
         if roles(&req).iter().any(|r| r == "tool") {
             return text("done");
         }
-        call("p1", "agent", &json!({"task": "go", "tools": ["mcp__demo__nope"]}))
+        call(
+            "p1",
+            "agent",
+            &json!({"task": "go", "tools": ["mcp__demo__nope"]}),
+        )
     }
     let fx = Fixture::new("unknown");
     let model = spawn_model(respond_unknown);
 
     let mut parent = fx.spawn(model.port);
     let (status, stdout, stderr) = wait_exit(&mut parent);
-    assert!(status.success(), "{status:?}\nstdout={stdout}\nstderr={stderr}");
+    assert!(
+        status.success(),
+        "{status:?}\nstdout={stdout}\nstderr={stderr}"
+    );
 
     let requests = model.requests.lock().unwrap().clone();
-    assert_eq!(requests.len(), 2, "no agent was dispatched, so no child ever spoke to the model");
+    assert_eq!(
+        requests.len(),
+        2,
+        "no agent was dispatched, so no child ever spoke to the model"
+    );
     assert!(
         requests[1].contains("unknown MCP tool(s): mcp__demo__nope")
             && requests[1].contains("Available MCP tools: mcp__demo__echo"),
         "{}",
         requests[1]
     );
-    assert!(!fx.dir.join(".nanopi/agents").exists(), "nothing was reserved or spawned");
+    assert!(
+        !fx.dir.join(".nanopi/agents").exists(),
+        "nothing was reserved or spawned"
+    );
     for pid in fx.server_pids() {
         assert_dies("MCP server", pid);
     }
@@ -550,13 +589,19 @@ impl FakeMcp {
             }
         }
         let head = String::from_utf8_lossy(&seen).to_ascii_lowercase();
-        let method = head.split_whitespace().next().unwrap_or("").to_ascii_uppercase();
+        let method = head
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .to_ascii_uppercase();
         let header = |name: &str| {
             head.lines()
                 .find_map(|l| l.strip_prefix(&format!("{name}:")))
                 .map(|v| v.trim().to_string())
         };
-        let len: usize = header("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
+        let len: usize = header("content-length")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
         let mut body = vec![0u8; len];
         if stream.read_exact(&mut body).is_err() {
             return;
@@ -586,7 +631,9 @@ impl FakeMcp {
         }
         let is_initialize = rpc["method"] == "initialize";
         if !is_initialize {
-            let known = session.as_ref().is_some_and(|s| issued.lock().unwrap().contains(s));
+            let known = session
+                .as_ref()
+                .is_some_and(|s| issued.lock().unwrap().contains(s));
             if !known {
                 return reply("404 Not Found", "", "");
             }
@@ -602,7 +649,11 @@ impl FakeMcp {
                 let result = json!({"jsonrpc":"2.0","id":id,"result":{
                     "protocolVersion":"2025-06-18","capabilities":{"tools":{}},
                     "serverInfo":{"name":"fake-http","version":"1"}}});
-                reply("200 OK", &format!("{sse}Mcp-Session-Id: {sid}\r\n"), &message(result));
+                reply(
+                    "200 OK",
+                    &format!("{sse}Mcp-Session-Id: {sid}\r\n"),
+                    &message(result),
+                );
             }
             "notifications/initialized" => reply("202 Accepted", "", ""),
             "tools/list" => {
@@ -626,11 +677,17 @@ impl FakeMcp {
     }
 
     fn count(&self, method: &str, rpc: &str) -> usize {
-        self.seen().iter().filter(|s| s.method == method && s.rpc == rpc).count()
+        self.seen()
+            .iter()
+            .filter(|s| s.method == method && s.rpc == rpc)
+            .count()
     }
 
     fn deletes(&self) -> Vec<Seen> {
-        self.seen().into_iter().filter(|s| s.method == "DELETE").collect()
+        self.seen()
+            .into_iter()
+            .filter(|s| s.method == "DELETE")
+            .collect()
     }
 }
 
@@ -645,7 +702,8 @@ struct HttpFixture {
 
 impl HttpFixture {
     fn new(tag: &str, url: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("nanopi-mcp-http-{tag}-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("nanopi-mcp-http-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let home = dir.join("home/.nanopi");
         std::fs::create_dir_all(&home).expect("home");
@@ -696,7 +754,8 @@ fn files_containing(dir: &Path, needle: &str) -> Vec<PathBuf> {
             }
             if p.is_dir() {
                 walk(&p, skip, needle, out);
-            } else if std::fs::read(&p).is_ok_and(|b| String::from_utf8_lossy(&b).contains(needle)) {
+            } else if std::fs::read(&p).is_ok_and(|b| String::from_utf8_lossy(&b).contains(needle))
+            {
                 out.push(p);
             }
         }
@@ -716,7 +775,11 @@ fn respond_http(raw: &str) -> Vec<String> {
         return if roles.iter().any(|r| r == "tool") {
             text("done")
         } else {
-            call("p1", "agent", &json!({"task": "call the echo tool", "tools": ["mcp__web__echo"]}))
+            call(
+                "p1",
+                "agent",
+                &json!({"task": "call the echo tool", "tools": ["mcp__web__echo"]}),
+            )
         };
     }
     if roles.iter().any(|r| r == "tool") {
@@ -770,7 +833,10 @@ fn an_agent_calls_an_http_mcp_tool_through_the_parent_which_alone_holds_the_sess
 
     let mut parent = fx.spawn(model.port);
     let (status, stdout, stderr) = wait_exit(&mut parent);
-    assert!(status.success(), "{status:?}\nstdout={stdout}\nstderr={stderr}");
+    assert!(
+        status.success(),
+        "{status:?}\nstdout={stdout}\nstderr={stderr}"
+    );
 
     // The child got the tool's answer.
     let report = report_of(&fx.dir, "a1");
@@ -794,8 +860,10 @@ fn an_agent_calls_an_http_mcp_tool_through_the_parent_which_alone_holds_the_sess
         .iter()
         .map(|r| serde_json::from_str(r).unwrap())
         .collect();
-    let child_reqs: Vec<&Value> =
-        requests.iter().filter(|r| !tool_names(r).iter().any(|t| t == "agent")).collect();
+    let child_reqs: Vec<&Value> = requests
+        .iter()
+        .filter(|r| !tool_names(r).iter().any(|t| t == "agent"))
+        .collect();
     assert!(!child_reqs.is_empty());
     for r in &child_reqs {
         assert_eq!(without_step_done(tool_names(r)), vec!["mcp__web__echo"]);
@@ -804,15 +872,24 @@ fn an_agent_calls_an_http_mcp_tool_through_the_parent_which_alone_holds_the_sess
     // The header value went to the server and nowhere else: not a
     // model, an output, or any file the run left (briefs, reports,
     // session logs).
-    assert!(fake.seen().iter().any(|s| s.head.contains(&HTTP_SECRET.to_ascii_lowercase())));
+    assert!(fake
+        .seen()
+        .iter()
+        .any(|s| s.head.contains(&HTTP_SECRET.to_ascii_lowercase())));
     assert!(!stdout.contains(HTTP_SECRET) && !stderr.contains(HTTP_SECRET));
     assert!(!requests.iter().any(|r| r.to_string().contains(HTTP_SECRET)));
-    assert_eq!(files_containing(&fx.dir, HTTP_SECRET), Vec::<PathBuf>::new());
+    assert_eq!(
+        files_containing(&fx.dir, HTTP_SECRET),
+        Vec::<PathBuf>::new()
+    );
 
     // The run ended the session before exiting (print completion).
     let deletes = fake.deletes();
     assert_eq!(deletes.len(), 1, "{:?}", fake.seen());
-    assert_eq!(deletes[0].session.as_deref(), sessions.iter().next().map(String::as_str));
+    assert_eq!(
+        deletes[0].session.as_deref(),
+        sessions.iter().next().map(String::as_str)
+    );
 }
 
 /// SIGTERM drops the print future, so only `McpManager::kill_now` (via
@@ -825,8 +902,15 @@ fn sigterm_ends_the_http_session() {
 
     let mut parent = fx.spawn(model_port);
     wait_until("the run to reach the model", || *hits.lock().unwrap() > 0);
-    assert!(fake.deletes().is_empty(), "nothing has ended the session yet");
-    assert!(Command::new("kill").args(["-TERM", &parent.id().to_string()]).status().unwrap().success());
+    assert!(
+        fake.deletes().is_empty(),
+        "nothing has ended the session yet"
+    );
+    assert!(Command::new("kill")
+        .args(["-TERM", &parent.id().to_string()])
+        .status()
+        .unwrap()
+        .success());
     let (status, stdout, stderr) = wait_exit(&mut parent);
     assert_eq!(status.code(), Some(143), "stdout={stdout}\nstderr={stderr}");
     assert_eq!(fake.deletes().len(), 1, "{:?}", fake.seen());
@@ -843,7 +927,11 @@ fn sigint_ends_the_http_session() {
     let mut parent = fx.spawn(model_port);
     wait_until("the run to reach the model", || *hits.lock().unwrap() > 0);
     assert!(fake.deletes().is_empty());
-    assert!(Command::new("kill").args(["-INT", &parent.id().to_string()]).status().unwrap().success());
+    assert!(Command::new("kill")
+        .args(["-INT", &parent.id().to_string()])
+        .status()
+        .unwrap()
+        .success());
     // The run itself is parked on a model that never answers, so it is
     // the DELETE that is awaited, and the process is ended by hand.
     wait_until("the DELETE", || !fake.deletes().is_empty());

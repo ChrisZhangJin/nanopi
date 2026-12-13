@@ -25,7 +25,10 @@ pub fn command_lines(arg: &str, cwd: &Path) -> (Vec<String>, bool) {
         StatsCmd::Outcomes { filter } => outcome::stats_lines(filter.as_deref()),
         StatsCmd::BackfillOutcomes { dir } => outcome_archive::backfill_lines(dir.as_deref(), cwd),
         StatsCmd::Usage(msg) => {
-            return (msg.lines().map(str::to_string).collect(), arg.trim().is_empty());
+            return (
+                msg.lines().map(str::to_string).collect(),
+                arg.trim().is_empty(),
+            );
         }
     };
     let ok = !lines.first().is_some_and(|l| l.starts_with("stats:"));
@@ -57,7 +60,9 @@ pub(crate) fn clamp_i64(v: u64) -> i64 {
 /// file is not an error, failures are debug-logged, startup never fails here.
 /// The old database is kept, never deleted.
 fn backup_sqlite_file(src: &Path) {
-    let Ok(meta) = std::fs::metadata(src) else { return };
+    let Ok(meta) = std::fs::metadata(src) else {
+        return;
+    };
     if !meta.is_file() {
         return;
     }
@@ -79,7 +84,9 @@ fn backup_sqlite_file(src: &Path) {
     }
     // A stale `-wal`/`-shm` of the old database would corrupt a future
     // `ratings.db`; move it next to the backup. Missing companions are fine.
-    let Some(backup) = target.file_name().and_then(|f| f.to_str()) else { return };
+    let Some(backup) = target.file_name().and_then(|f| f.to_str()) else {
+        return;
+    };
     for suffix in ["-wal", "-shm"] {
         let old = dir.join(format!("{name}{suffix}"));
         if old.is_file() {

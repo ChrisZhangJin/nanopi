@@ -86,7 +86,11 @@ impl ServerConfig {
     ) -> Self {
         Self {
             name: name.into(),
-            spec: ServerSpec::Stdio { command: command.into(), args, env },
+            spec: ServerSpec::Stdio {
+                command: command.into(),
+                args,
+                env,
+            },
         }
     }
 
@@ -97,7 +101,10 @@ impl ServerConfig {
     ) -> Self {
         Self {
             name: name.into(),
-            spec: ServerSpec::Http { url: url.into(), headers },
+            spec: ServerSpec::Http {
+                url: url.into(),
+                headers,
+            },
         }
     }
 }
@@ -330,7 +337,10 @@ pub fn load_with(path: &Path, lookup: Lookup) -> LoadResult {
         match validate(&name, raw, lookup) {
             Ok(cfg) => out.servers.push(cfg),
             Err(message) => {
-                out.skipped.push(SkippedServer { name: name.clone(), reason: message.clone() });
+                out.skipped.push(SkippedServer {
+                    name: name.clone(),
+                    reason: message.clone(),
+                });
                 out.diagnostics.push(ConfigDiagnostic {
                     message,
                     path: path.to_path_buf(),
@@ -362,7 +372,9 @@ fn record_references(parsed: &ConfigFile) {
 /// inherit what the file names. Silent: an unreadable or unparseable file
 /// is [`load`]'s to diagnose, and there is nothing to record from it.
 pub fn note_global_references() {
-    let Some(path) = crate::paths::global_mcp_path() else { return };
+    let Some(path) = crate::paths::global_mcp_path() else {
+        return;
+    };
     if let Some(parsed) = std::fs::read_to_string(path)
         .ok()
         .and_then(|t| serde_json::from_str::<ConfigFile>(&t).ok())
@@ -390,7 +402,10 @@ pub fn note_global_references() {
 fn validate(name: &str, raw: RawServer, lookup: Lookup) -> Result<ServerConfig, String> {
     let command = raw.command.as_deref().map(str::trim).unwrap_or("");
     let url = raw.url.as_deref().map(str::trim).filter(|u| !u.is_empty());
-    let kind = raw.transport_type.as_deref().map(|t| t.trim().to_ascii_lowercase());
+    let kind = raw
+        .transport_type
+        .as_deref()
+        .map(|t| t.trim().to_ascii_lowercase());
     let kind = kind.as_deref();
 
     if !command.is_empty() && url.is_some() {
@@ -422,7 +437,9 @@ fn validate(name: &str, raw: RawServer, lookup: Lookup) -> Result<ServerConfig, 
 
     if let Some(url) = url {
         if kind == Some("stdio") {
-            return Err(format!("server \"{name}\" has \"type\": \"stdio\" but a \"url\""));
+            return Err(format!(
+                "server \"{name}\" has \"type\": \"stdio\" but a \"url\""
+            ));
         }
         // Resolved here, and the result thrown away, so that a typo, an
         // unset `${VAR}`, an unusable header or cleartext credentials
@@ -436,16 +453,16 @@ fn validate(name: &str, raw: RawServer, lookup: Lookup) -> Result<ServerConfig, 
     }
 
     if kind == Some("http") {
-        return Err(format!("server \"{name}\" has \"type\": \"http\" but no \"url\"; skipped"));
+        return Err(format!(
+            "server \"{name}\" has \"type\": \"http\" but no \"url\"; skipped"
+        ));
     }
     if command.is_empty() {
         return Err(format!("server \"{name}\" has no \"command\"; skipped"));
     }
 
     Ok(ServerConfig::stdio(
-        name,
-        command,
-        raw.args,
+        name, command, raw.args,
         // Not expanded. `${VAR}` is left verbatim for now: expansion
         // needs a decided syntax (`${VAR}` vs `$VAR`), an escape for a
         // literal `$` — Postgres and GitHub tokens contain one — and a

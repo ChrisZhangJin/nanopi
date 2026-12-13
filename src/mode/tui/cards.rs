@@ -159,9 +159,13 @@ pub(super) const REPORT_PREVIEW_LINES: usize = 3;
 pub(super) fn report_header(line: &str) -> Option<(&str, &str)> {
     let (header, _) = line.strip_prefix("[agent ")?.split_once(']')?;
     let (id, state) = header.split_once(" finished: ")?;
-    (id.strip_prefix('a').is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-        && matches!(state, "done" | "failed" | "stopped" | "limit_reached" | "interrupted"))
-        .then_some((id, state))
+    (id.strip_prefix('a')
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        && matches!(
+            state,
+            "done" | "failed" | "stopped" | "limit_reached" | "interrupted"
+        ))
+    .then_some((id, state))
 }
 
 /// The name of agent `id` in this run, from its brief.
@@ -175,7 +179,8 @@ pub(super) fn agent_codename(id: &str) -> Option<String> {
 }
 
 pub(super) fn is_agent_report(msg: &str) -> bool {
-    msg.lines().next().and_then(report_header).is_some() || msg.starts_with("[chain finished] ")
+    msg.lines().next().and_then(report_header).is_some()
+        || msg.starts_with("[chain finished] ")
         || group_notice(msg).is_some()
 }
 
@@ -184,8 +189,11 @@ pub(super) fn is_agent_report(msg: &str) -> bool {
 pub(super) fn group_notice(msg: &str) -> Option<&str> {
     let head = msg.lines().next()?;
     let (header, _) = head.split_once(']')?;
-    let rest = header.strip_prefix("[chain c").or_else(|| header.strip_prefix("[batch b"))?;
-    rest.split_once(' ').is_some_and(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    let rest = header
+        .strip_prefix("[chain c")
+        .or_else(|| header.strip_prefix("[batch b"))?;
+    rest.split_once(' ')
+        .is_some_and(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
         .then(|| &head[..=header.len()])
 }
 
@@ -214,10 +222,18 @@ pub(super) fn report_preview(msg: &str, width: usize, key: &str) -> String {
     } else {
         "[agent report]".into()
     };
-    let summary = msg.split_once("\n## Summary\n").map(|(_, rest)| rest)
+    let summary = msg
+        .split_once("\n## Summary\n")
+        .map(|(_, rest)| rest)
         .unwrap_or_else(|| msg.split_once("] ").map_or(msg, |(_, rest)| rest));
     let mut rows = vec![headline];
-    for line in summary.lines().map(str::trim).filter(|l| !l.is_empty()).take_while(|l| !l.starts_with("## ")).take(REPORT_PREVIEW_LINES) {
+    for line in summary
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .take_while(|l| !l.starts_with("## "))
+        .take(REPORT_PREVIEW_LINES)
+    {
         let clean = agents_strip::sanitize(line);
         let short = agents_strip::truncate_to_width(&clean, width.min(100).saturating_sub(5));
         if short.len() < clean.len() {
@@ -233,20 +249,41 @@ pub(super) fn report_preview(msg: &str, width: usize, key: &str) -> String {
 /// Recover a capped report only from the registered agent directory, and
 /// only if the file still starts with that report's exact delivered text.
 pub(super) fn expand_agent_report(report: &str) -> String {
-    let Some(registry) = crate::agent_registry::global() else { return report.to_owned() };
+    let Some(registry) = crate::agent_registry::global() else {
+        return report.to_owned();
+    };
     let entries = registry.snapshot();
     let mut expanded = report.to_owned();
     // Also handles multiple finished reports batched into one prompt.
-    for part in report.split_inclusive("\n").filter(|line| line.starts_with("…(report truncated at ")) {
+    for part in report
+        .split_inclusive("\n")
+        .filter(|line| line.starts_with("…(report truncated at "))
+    {
         let marker = part.trim_end();
-        let Some((_, path)) = marker.split_once(" KiB; full report: ") else { continue };
-        let Some(path) = path.strip_suffix(')') else { continue };
-        let Some(file) = entries.iter().map(|e| e.dir.join("report.md")).find(|p| p.to_string_lossy() == path) else { continue };
-        let Ok(full) = crate::memory::read_limited(&file, 8 * 1024 * 1024) else { continue };
+        let Some((_, path)) = marker.split_once(" KiB; full report: ") else {
+            continue;
+        };
+        let Some(path) = path.strip_suffix(')') else {
+            continue;
+        };
+        let Some(file) = entries
+            .iter()
+            .map(|e| e.dir.join("report.md"))
+            .find(|p| p.to_string_lossy() == path)
+        else {
+            continue;
+        };
+        let Ok(full) = crate::memory::read_limited(&file, 8 * 1024 * 1024) else {
+            continue;
+        };
         let prefix_len = 8192.min(full.len());
         let mut boundary = prefix_len;
-        while !full.is_char_boundary(boundary) { boundary -= 1; }
-        if full.len() <= boundary { continue; }
+        while !full.is_char_boundary(boundary) {
+            boundary -= 1;
+        }
+        if full.len() <= boundary {
+            continue;
+        }
         let capped = format!("{}\n{marker}", &full[..boundary]);
         if let Some(index) = expanded.find(&capped) {
             expanded.replace_range(index..index + capped.len(), &full);
@@ -265,7 +302,9 @@ pub(super) fn cache_report(app: &mut App, report: &str) {
 
 pub(super) fn collapsed_report_preview(term: &Term, app: &mut App, report: &str) -> String {
     let width = term.size().map(|size| size.width).unwrap_or(80) as usize;
-    let key = app.bindings.get(crate::keys::ActionId::ToggleAgentsStrip)
+    let key = app
+        .bindings
+        .get(crate::keys::ActionId::ToggleAgentsStrip)
         .map_or_else(|| "Ctrl+G".to_owned(), |key| key.to_string());
     cache_report(app, report);
     report_preview(report, width, &key)
@@ -330,7 +369,11 @@ pub(super) fn render_user_echo(term: &mut Term, msg: &str) -> Result<()> {
 /// fallback when the field is unset.
 pub(super) const DEFAULT_MAX_REPLAY_ENTRIES: usize = 40;
 
-pub(super) fn replay_history(term: &mut Term, app: &mut App, entries: &[session::SessionEntry]) -> Result<()> {
+pub(super) fn replay_history(
+    term: &mut Term,
+    app: &mut App,
+    entries: &[session::SessionEntry],
+) -> Result<()> {
     // Ensure any live-streaming state is fresh (fenced-block toggle etc).
     app.md_state = crate::render::markdown::MdState::default();
     app.stream_buf.clear();

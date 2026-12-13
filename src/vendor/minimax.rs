@@ -9,13 +9,19 @@ use serde_json::{json, Value};
 pub struct MinimaxVendor;
 
 impl Vendor for MinimaxVendor {
-    fn id(&self) -> &'static str { "minimax" }
-    fn transport(&self) -> ApiKind { ApiKind::Anthropic }
+    fn id(&self) -> &'static str {
+        "minimax"
+    }
+    fn transport(&self) -> ApiKind {
+        ApiKind::Anthropic
+    }
     /// Both surfaces on both hosts: `/anthropic/v1/messages` and
     /// `/v1/chat/completions`. `transport()` above names only the
     /// DEFAULT (what `default_base_url` points at) — a `base_url`
     /// ending in `/v1` is the OpenAI surface and is equally valid.
-    fn dual_surface(&self) -> bool { true }
+    fn dual_surface(&self) -> bool {
+        true
+    }
     /// MiniMax answers on two hosts — the older `api.minimax.chat` and
     /// the current `api.minimaxi.com` (the one behind the
     /// `platform.minimaxi.com` console). Both still serve
@@ -30,8 +36,9 @@ impl Vendor for MinimaxVendor {
         // these two models. Use 32K to give thinking and output room
         // without adopting the much larger service recommendation.
         // https://platform.minimax.io/docs/api-reference/text-chat-anthropic
-        (model.eq_ignore_ascii_case("MiniMax-M3") || model.eq_ignore_ascii_case("MiniMax-M3.1-Flash"))
-            .then_some(32_768)
+        (model.eq_ignore_ascii_case("MiniMax-M3")
+            || model.eq_ignore_ascii_case("MiniMax-M3.1-Flash"))
+        .then_some(32_768)
     }
     fn write_anthropic_thinking(&self, body: &mut Value, level: ThinkingLevel, model: &str) {
         if self.anthropic_max_tokens(model).is_some() {

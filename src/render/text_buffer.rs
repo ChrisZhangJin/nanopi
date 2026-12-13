@@ -85,7 +85,10 @@ fn is_chip_char(c: char) -> bool {
 /// pasted text can never forge a chip.
 fn scrub(s: &str) -> std::borrow::Cow<'_, str> {
     if s.chars().any(is_chip_char) {
-        s.chars().map(|c| if is_chip_char(c) { '\u{FFFD}' } else { c }).collect::<String>().into()
+        s.chars()
+            .map(|c| if is_chip_char(c) { '\u{FFFD}' } else { c })
+            .collect::<String>()
+            .into()
     } else {
         s.into()
     }
@@ -150,7 +153,9 @@ pub struct TextBuffer {
 /// history that cannot be written must never cost the user a prompt.
 fn append_history(path: &std::path::Path, entry: &str) {
     use std::io::Write;
-    let Ok(line) = serde_json::to_string(entry) else { return };
+    let Ok(line) = serde_json::to_string(entry) else {
+        return;
+    };
     if let Some(dir) = path.parent() {
         // Owner-only for the directories this creates (the per-workspace
         // `history/`); existing ones are left as they are.
@@ -195,7 +200,9 @@ fn parse_history(contents: &str) -> Vec<String> {
 /// that, the oldest entries roll off. Re-read rather than taken from
 /// memory, so entries other windows appended are kept.
 fn trim_history_file(path: &std::path::Path) {
-    let Ok(contents) = std::fs::read_to_string(path) else { return };
+    let Ok(contents) = std::fs::read_to_string(path) else {
+        return;
+    };
     if contents.lines().count() <= HISTORY_CAP {
         return;
     }
@@ -299,7 +306,9 @@ impl TextBuffer {
     }
 
     fn chip_of(&self, c: char) -> Option<&Chip> {
-        is_chip_char(c).then(|| self.chips.get((c as u32 - CHIP_BASE) as usize)).flatten()
+        is_chip_char(c)
+            .then(|| self.chips.get((c as u32 - CHIP_BASE) as usize))
+            .flatten()
     }
 
     /// True when the very first character is a chip: the buffer then
@@ -483,7 +492,10 @@ impl TextBuffer {
         let target = row.saturating_add_signed(delta).min(self.lines.len() - 1);
         let chars = self.lines[row][..col].chars().count();
         let line = &self.lines[target];
-        let byte = line.char_indices().nth(chars).map_or(line.len(), |(i, _)| i);
+        let byte = line
+            .char_indices()
+            .nth(chars)
+            .map_or(line.len(), |(i, _)| i);
         self.cursor = (target, byte);
     }
 
@@ -584,7 +596,9 @@ impl TextBuffer {
 
     /// Returns false (nothing inserted) when the chip table is full.
     fn insert_chip(&mut self, kind: ChipKind, original: String, lines: usize) -> bool {
-        let Some(c) = char::from_u32(CHIP_BASE + self.chips.len() as u32).filter(|c| is_chip_char(*c)) else {
+        let Some(c) =
+            char::from_u32(CHIP_BASE + self.chips.len() as u32).filter(|c| is_chip_char(*c))
+        else {
             return false;
         };
         let label = match kind {

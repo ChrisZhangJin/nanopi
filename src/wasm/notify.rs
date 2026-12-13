@@ -241,9 +241,7 @@ pub fn drain() -> Vec<String> {
         emit(format!("… {dropped} more suppressed"));
     }
     if host_dropped > 0 {
-        emit(format!(
-            "… {host_dropped} more context change(s) not shown"
-        ));
+        emit(format!("… {host_dropped} more context change(s) not shown"));
     }
     out
 }

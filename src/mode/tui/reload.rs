@@ -14,14 +14,13 @@ pub(super) async fn handle_reload(
     // running plugin. A config that failed to parse says nothing about
     // what the user wants loaded, and acting on it would turn a typo in
     // `[skills]` into the silent removal of every plugin.
-    let (extensions, config_note, routing_cfg) =
-        match crate::config::load_config(&app.cwd) {
-            Ok(cfg) => {
-                app.skill_load.disabled = cfg.skills.disabled.clone();
-                (Some(cfg.extensions.clone()), None, Some(cfg))
-            }
-            Err(e) => (None, Some(format!("config.toml: {e}")), None),
-        };
+    let (extensions, config_note, routing_cfg) = match crate::config::load_config(&app.cwd) {
+        Ok(cfg) => {
+            app.skill_load.disabled = cfg.skills.disabled.clone();
+            (Some(cfg.extensions.clone()), None, Some(cfg))
+        }
+        Err(e) => (None, Some(format!("config.toml: {e}")), None),
+    };
 
     // ── 2. settings.toml → hooks ──
     let (hooks_new, settings_note): (Option<HooksConfig>, Option<String>) =

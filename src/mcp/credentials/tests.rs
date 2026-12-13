@@ -5,11 +5,19 @@
 use super::*;
 
 fn env<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
-    move |name| pairs.iter().find(|(k, _)| *k == name).map(|(_, v)| v.to_string())
+    move |name| {
+        pairs
+            .iter()
+            .find(|(k, _)| *k == name)
+            .map(|(_, v)| v.to_string())
+    }
 }
 
 fn headers(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
-    pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    pairs
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
 }
 
 fn ex(template: &str, vars: &[(&str, &str)]) -> Result<String, ExpandError> {
@@ -85,9 +93,15 @@ fn dollar_dollar_brace_is_the_one_escape() {
 fn malformed_references_are_errors_never_passed_through() {
     let vars = [("A", "1"), ("B", "2")];
     for unterminated in ["${A", "x ${", "Bearer ${A and more", "${A}${B"] {
-        assert_eq!(ex(unterminated, &vars).unwrap_err(), ExpandError::Unterminated, "{unterminated}");
+        assert_eq!(
+            ex(unterminated, &vars).unwrap_err(),
+            ExpandError::Unterminated,
+            "{unterminated}"
+        );
     }
-    for bad in ["${}", "${A B}", "${A-B}", "${A:-d}", "${1A}", "${A${B}}", "${ A }", "${é}", "${A}${}"] {
+    for bad in [
+        "${}", "${A B}", "${A-B}", "${A:-d}", "${1A}", "${A${B}}", "${ A }", "${é}", "${A}${}",
+    ] {
         assert_eq!(ex(bad, &vars).unwrap_err(), ExpandError::BadName, "{bad}");
     }
 }
@@ -99,7 +113,10 @@ fn an_error_never_quotes_the_template_text_it_rejected() {
         assert!(!shown.contains("s3cret"), "{shown}");
     }
     // Not even a variable's name is echoed unless it is a valid name.
-    assert_eq!(ex("${s3cret hunter2}", &[]).unwrap_err(), ExpandError::BadName);
+    assert_eq!(
+        ex("${s3cret hunter2}", &[]).unwrap_err(),
+        ExpandError::BadName
+    );
 }
 
 #[test]
@@ -115,8 +132,14 @@ fn redact_url_masks_userinfo_and_query_and_leaves_the_rest() {
     for (input, want) in [
         ("http://127.0.0.1:8931/mcp", "http://127.0.0.1:8931/mcp"),
         ("https://u:p@h.example/mcp", "https://***@h.example/mcp"),
-        ("https://h.example/mcp?token=abc#frag", "https://h.example/mcp?***"),
-        ("https://h.example/mcp#only-a-fragment", "https://h.example/mcp?***"),
+        (
+            "https://h.example/mcp?token=abc#frag",
+            "https://h.example/mcp?***",
+        ),
+        (
+            "https://h.example/mcp#only-a-fragment",
+            "https://h.example/mcp?***",
+        ),
         // Userinfo with no path, and with a query straight after the host.
         ("https://u:p@h.example", "https://***@h.example"),
         ("https://u:p@h.example?k=v", "https://***@h.example?***"),
@@ -132,7 +155,10 @@ fn redact_url_masks_userinfo_and_query_and_leaves_the_rest() {
         ("not a url?token=abc", "not a url?***"),
         // Templates are shown as written.
         ("https://${HOST}/${PATH}", "https://${HOST}/${PATH}"),
-        ("https://h.example/mcp?key=${KEY}", "https://h.example/mcp?***"),
+        (
+            "https://h.example/mcp?key=${KEY}",
+            "https://h.example/mcp?***",
+        ),
     ] {
         assert_eq!(redact_url(input), want, "{input}");
     }
@@ -148,12 +174,21 @@ fn redact_arg_masks_credential_keys_and_urls_and_nothing_else() {
         ("--api-key=abc", "--api-key=***"),
         ("DB_PASSWORD=hunter2", "DB_PASSWORD=***"),
         ("CLIENT_SECRET=x", "CLIENT_SECRET=***"),
-        ("postgresql://admin:hunter2@db.internal:5432/app", "postgresql://***@db.internal:5432/app"),
+        (
+            "postgresql://admin:hunter2@db.internal:5432/app",
+            "postgresql://***@db.internal:5432/app",
+        ),
         // A URL argument loses its query too, which the old helper kept.
         ("https://h.example/x?api_key=abc", "https://h.example/x?***"),
         // A flag whose value is a URL.
-        ("--url=https://u:p@h.example/x", "--url=https://***@h.example/x"),
-        ("--url=https://h.example/x?t=1", "--url=https://h.example/x?***"),
+        (
+            "--url=https://u:p@h.example/x",
+            "--url=https://***@h.example/x",
+        ),
+        (
+            "--url=https://h.example/x?t=1",
+            "--url=https://h.example/x?***",
+        ),
         // A credential key wins over the URL in its value.
         ("API_KEY=https://u:p@h/x", "API_KEY=***"),
     ] {
@@ -164,13 +199,34 @@ fn redact_arg_masks_credential_keys_and_urls_and_nothing_else() {
 #[test]
 fn credential_looking_names() {
     for yes in [
-        "token", "Token", "access_token", "api_key", "apikey", "X-Api-Key", "key", "secret",
-        "client_secret", "password", "passwd", "auth", "Authorization", "sig", "X-Amz-Sig",
-        "signature", "X-Amz-Signature", "bearer", "cookie", "jwt", "credentials", "accessToken",
+        "token",
+        "Token",
+        "access_token",
+        "api_key",
+        "apikey",
+        "X-Api-Key",
+        "key",
+        "secret",
+        "client_secret",
+        "password",
+        "passwd",
+        "auth",
+        "Authorization",
+        "sig",
+        "X-Amz-Sig",
+        "signature",
+        "X-Amz-Signature",
+        "bearer",
+        "cookie",
+        "jwt",
+        "credentials",
+        "accessToken",
     ] {
         assert!(is_credential_name(yes), "{yes}");
     }
-    for no in ["page", "q", "limit", "design", "signal", "name", "sort", "id"] {
+    for no in [
+        "page", "q", "limit", "design", "signal", "name", "sort", "id",
+    ] {
         assert!(!is_credential_name(no), "{no}");
     }
 }
@@ -178,7 +234,10 @@ fn credential_looking_names() {
 #[test]
 fn scrub_masks_every_secret_longest_first() {
     let secrets = vec!["abcd".to_string(), "Bearer abcd".to_string()];
-    assert_eq!(scrub("rejected: Bearer abcd (abcd)", &secrets), "rejected: *** (***)");
+    assert_eq!(
+        scrub("rejected: Bearer abcd (abcd)", &secrets),
+        "rejected: *** (***)"
+    );
     assert_eq!(scrub("nothing to hide", &secrets), "nothing to hide");
     assert_eq!(scrub("anything", &[]), "anything");
 }
@@ -231,7 +290,11 @@ fn which_hosts_are_loopback() {
 
 // ------------------------------------------------- the cleartext refusal
 
-fn resolve(url: &str, hdrs: &[(&str, &str)], vars: &[(&str, &str)]) -> Result<ResolvedHttp, String> {
+fn resolve(
+    url: &str,
+    hdrs: &[(&str, &str)],
+    vars: &[(&str, &str)],
+) -> Result<ResolvedHttp, String> {
     resolve_http("gw", url, &headers(hdrs), &env(vars))
 }
 
@@ -253,11 +316,16 @@ fn cleartext_credentials_to_a_remote_host_are_refused() {
         "http://playwright.localhost/mcp",
         "HTTP://MCP.EXAMPLE.COM/mcp",
     ] {
-        let Err(e) = resolve(url, &[AUTH], &[]) else { panic!("{url} was accepted") };
+        let Err(e) = resolve(url, &[AUTH], &[]) else {
+            panic!("{url} was accepted")
+        };
         assert!(e.contains("\"gw\""), "{e}");
         assert!(e.contains("cleartext"), "{e}");
         assert!(e.contains("https://"), "suggests the fix: {e}");
-        assert!(e.contains("headers"), "says what carried the credential: {e}");
+        assert!(
+            e.contains("headers"),
+            "says what carried the credential: {e}"
+        );
         assert!(!e.contains("s3cret") && !e.contains("Bearer"), "{e}");
     }
 }
@@ -280,7 +348,9 @@ fn userinfo_tricks_cannot_make_a_remote_host_look_local() {
         "http://user:pass@evil.com/mcp",
     ] {
         // No headers at all: the userinfo is itself the credential.
-        let Err(e) = resolve(url, &[], &[]) else { panic!("{url} was accepted") };
+        let Err(e) = resolve(url, &[], &[]) else {
+            panic!("{url} was accepted")
+        };
         assert!(e.contains("evil.com") && e.contains("userinfo"), "{e}");
         assert!(!e.contains("pass"), "{e}");
     }
@@ -296,7 +366,9 @@ fn a_credential_looking_query_parameter_counts_as_a_credential() {
         "http://mcp.example.com/mcp?sig=abc",
         "http://mcp.example.com/mcp?X-Amz-Signature=abc",
     ] {
-        let Err(e) = resolve(url, &[], &[]) else { panic!("{url} was accepted") };
+        let Err(e) = resolve(url, &[], &[]) else {
+            panic!("{url} was accepted")
+        };
         assert!(e.contains("query parameter"), "{e}");
         assert!(!e.contains("abc"), "{e}");
     }
@@ -334,7 +406,11 @@ fn loopback_http_with_credentials_is_fine_and_https_is_always_fine() {
 fn the_refusal_judges_the_expanded_url() {
     // The host comes from the environment, so the scheme and host that
     // matter are the ones after expansion.
-    let vars = [("HOST", "evil.com"), ("LOCAL", "localhost"), ("SCHEME", "http")];
+    let vars = [
+        ("HOST", "evil.com"),
+        ("LOCAL", "localhost"),
+        ("SCHEME", "http"),
+    ];
     assert!(resolve("http://${HOST}/mcp", &[AUTH], &vars).is_err());
     assert!(resolve("http://${LOCAL}:8931/mcp", &[AUTH], &vars).is_ok());
     assert!(resolve("${SCHEME}://${HOST}/mcp", &[AUTH], &vars).is_err());
@@ -348,10 +424,18 @@ fn the_refusal_judges_the_expanded_url() {
 
 #[test]
 fn resolving_expands_the_url_and_every_header_value() {
-    let vars = [("HOST", "mcp.example.com"), ("TOK", "s3cret"), ("TEAM", "blue")];
+    let vars = [
+        ("HOST", "mcp.example.com"),
+        ("TOK", "s3cret"),
+        ("TEAM", "blue"),
+    ];
     let r = resolve(
         "https://${HOST}/mcp?team=${TEAM}",
-        &[("Authorization", "Bearer ${TOK}"), ("X-Team", "${TEAM}"), ("X-Plain", "v")],
+        &[
+            ("Authorization", "Bearer ${TOK}"),
+            ("X-Team", "${TEAM}"),
+            ("X-Plain", "v"),
+        ],
         &vars,
     )
     .unwrap();
@@ -381,26 +465,47 @@ fn header_names_are_not_expanded() {
 #[test]
 fn an_unset_variable_names_the_server_and_the_variable_never_a_value() {
     let vars = [("OTHER", "other-secret-value")];
-    let Err(e) = resolve("https://h/mcp", &[("Authorization", "Bearer ${GW_TOKEN}")], &vars)
-    else {
+    let Err(e) = resolve(
+        "https://h/mcp",
+        &[("Authorization", "Bearer ${GW_TOKEN}")],
+        &vars,
+    ) else {
         panic!("accepted")
     };
-    assert!(e.contains("\"gw\"") && e.contains("GW_TOKEN") && e.contains("Authorization"), "{e}");
+    assert!(
+        e.contains("\"gw\"") && e.contains("GW_TOKEN") && e.contains("Authorization"),
+        "{e}"
+    );
     assert!(e.contains("skipped"), "{e}");
-    assert!(!e.contains("other-secret-value") && !e.contains("Bearer"), "{e}");
+    assert!(
+        !e.contains("other-secret-value") && !e.contains("Bearer"),
+        "{e}"
+    );
 
-    let Err(e) = resolve("https://${GW_HOST}/mcp", &[], &vars) else { panic!("accepted") };
-    assert!(e.contains("\"gw\"") && e.contains("GW_HOST") && e.contains("url"), "{e}");
+    let Err(e) = resolve("https://${GW_HOST}/mcp", &[], &vars) else {
+        panic!("accepted")
+    };
+    assert!(
+        e.contains("\"gw\"") && e.contains("GW_HOST") && e.contains("url"),
+        "{e}"
+    );
 }
 
 #[test]
 fn a_value_invalid_after_expansion_is_diagnosed_without_echoing_it() {
     // A trailing newline, as from `export TOK="$(cat token-file)"`.
     let vars = [("TOK", "s3cr\net")];
-    let Err(e) = resolve("https://h/mcp", &[("Authorization", "Bearer ${TOK}")], &vars) else {
+    let Err(e) = resolve(
+        "https://h/mcp",
+        &[("Authorization", "Bearer ${TOK}")],
+        &vars,
+    ) else {
         panic!("accepted")
     };
-    assert!(e.contains("Authorization") && e.contains("not valid"), "{e}");
+    assert!(
+        e.contains("Authorization") && e.contains("not valid"),
+        "{e}"
+    );
     assert!(!e.contains("s3cr"), "{e}");
     // Other control characters too.
     let vars = [("TOK", "a\u{1}b"), ("DEL", "a\u{7f}b")];
@@ -408,7 +513,9 @@ fn a_value_invalid_after_expansion_is_diagnosed_without_echoing_it() {
         assert!(resolve("https://h/mcp", &[("X", t)], &vars).is_err(), "{t}");
     }
     // An invalid name, and a template that never expands.
-    let Err(e) = resolve("https://h/mcp", &[("Bad Name", "v")], &[]) else { panic!("accepted") };
+    let Err(e) = resolve("https://h/mcp", &[("Bad Name", "v")], &[]) else {
+        panic!("accepted")
+    };
     assert!(e.contains("Bad Name"), "{e}");
     assert!(resolve("https://h/mcp", &[("X", "${UNTERMINATED")], &[]).is_err());
 }
@@ -417,12 +524,18 @@ fn a_value_invalid_after_expansion_is_diagnosed_without_echoing_it() {
 fn an_expansion_that_is_not_a_url_is_diagnosed_without_echoing_it() {
     let vars = [("BASE", "not a url with s3cret")];
     for url in ["${BASE}", "${BASE}/mcp"] {
-        let Err(e) = resolve(url, &[], &vars) else { panic!("{url} accepted") };
+        let Err(e) = resolve(url, &[], &vars) else {
+            panic!("{url} accepted")
+        };
         assert!(!e.contains("s3cret"), "{e}");
     }
-    let Err(e) = resolve("example.com/mcp", &[], &[]) else { panic!("accepted") };
+    let Err(e) = resolve("example.com/mcp", &[], &[]) else {
+        panic!("accepted")
+    };
     assert!(e.contains("http://"), "{e}");
-    let Err(e) = resolve("ftp://example.com/mcp", &[], &[]) else { panic!("accepted") };
+    let Err(e) = resolve("ftp://example.com/mcp", &[], &[]) else {
+        panic!("accepted")
+    };
     assert!(e.contains("ftp"), "{e}");
 }
 
@@ -447,7 +560,10 @@ fn a_literal_dollar_brace_never_reaches_the_wire_unless_escaped() {
 fn referenced_names_lists_every_reference_in_order() {
     assert_eq!(referenced_names("Bearer ${TOKEN}"), vec!["TOKEN"]);
     assert_eq!(referenced_names("${A}-${B}/${A}"), vec!["A", "B", "A"]);
-    assert_eq!(referenced_names("https://${HOST}:${PORT}/mcp"), vec!["HOST", "PORT"]);
+    assert_eq!(
+        referenced_names("https://${HOST}:${PORT}/mcp"),
+        vec!["HOST", "PORT"]
+    );
     assert!(referenced_names("plain").is_empty());
 }
 
@@ -466,7 +582,10 @@ fn referenced_names_follows_the_expansion_grammar_and_never_fails() {
 #[test]
 fn the_recorded_set_holds_names_only_and_only_grows() {
     record_referenced_env(["CRED_UNIT_TEST_ONE".to_string()]);
-    record_referenced_env(["CRED_UNIT_TEST_TWO".to_string(), "CRED_UNIT_TEST_ONE".to_string()]);
+    record_referenced_env([
+        "CRED_UNIT_TEST_TWO".to_string(),
+        "CRED_UNIT_TEST_ONE".to_string(),
+    ]);
     let all = referenced_env_names();
     assert_eq!(all.iter().filter(|n| *n == "CRED_UNIT_TEST_ONE").count(), 1);
     assert!(all.iter().any(|n| n == "CRED_UNIT_TEST_TWO"));

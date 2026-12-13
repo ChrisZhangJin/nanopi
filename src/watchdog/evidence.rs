@@ -11,7 +11,6 @@ use crate::agent_registry::AgentEntry;
 
 use super::baseline::RunKey;
 
-
 /// One live agent as the warning scan sees it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentStatus {
@@ -50,11 +49,20 @@ pub const TIMELINE_SCAN_HIDDEN: Duration = Duration::from_secs(5);
 /// Whether one agent's timeline should be read on this tick. Same gate as
 /// [`warning_scan_due`]: a read is due when the last one is old enough, and
 /// never for an agent that has already ended (its view is final).
-pub fn timeline_scan_due(last_read: Option<Instant>, now: Instant, visible: bool, live: bool) -> bool {
+pub fn timeline_scan_due(
+    last_read: Option<Instant>,
+    now: Instant,
+    visible: bool,
+    live: bool,
+) -> bool {
     if !live {
         return last_read.is_none();
     }
-    let every = if visible { TIMELINE_SCAN_VISIBLE } else { TIMELINE_SCAN_HIDDEN };
+    let every = if visible {
+        TIMELINE_SCAN_VISIBLE
+    } else {
+        TIMELINE_SCAN_HIDDEN
+    };
     last_read.is_none_or(|t| now >= t + every)
 }
 
@@ -69,20 +77,47 @@ pub fn timeline_scan_due(last_read: Option<Instant>, now: Instant, visible: bool
 /// a child that cannot be placed (no `proc_start`) is measured on its own
 /// axis, with its last line as "now" (finding 3). `cont` is the supervisor's
 /// count from the last `proc_start`, never a child's own line.
-pub fn retry_counters(lines: &[crate::agent::worker_timeline::TimelineLine], now_mono: u64) -> (u64, u64, u64) {
+pub fn retry_counters(
+    lines: &[crate::agent::worker_timeline::TimelineLine],
+    now_mono: u64,
+) -> (u64, u64, u64) {
     use crate::agent::worker_timeline::{Kind, Phase, Projection};
-    let cont = lines.iter().rev().find(|l| l.k == Kind::ProcStart).and_then(|l| l.cont).map_or(0, u64::from);
-    let Some(proc) = lines.iter().rev().find(|l| l.k == Kind::Boot).map(|l| l.proc) else { return (0, 0, cont) };
+    let cont = lines
+        .iter()
+        .rev()
+        .find(|l| l.k == Kind::ProcStart)
+        .and_then(|l| l.cont)
+        .map_or(0, u64::from);
+    let Some(proc) = lines
+        .iter()
+        .rev()
+        .find(|l| l.k == Kind::Boot)
+        .map(|l| l.proc)
+    else {
+        return (0, 0, cont);
+    };
     let projection = Projection::new(lines);
-    let own_now = lines.iter().filter(|l| l.proc == proc).map(|l| l.mono).max().unwrap_or(0);
+    let own_now = lines
+        .iter()
+        .filter(|l| l.proc == proc)
+        .map(|l| l.mono)
+        .max()
+        .unwrap_or(0);
     let age = |mono: u64| match projection.mono(proc, mono) {
-        Some(at) => i64::try_from(now_mono).unwrap_or(i64::MAX).saturating_sub(at).max(0).unsigned_abs(),
+        Some(at) => i64::try_from(now_mono)
+            .unwrap_or(i64::MAX)
+            .saturating_sub(at)
+            .max(0)
+            .unsigned_abs(),
         None => own_now.saturating_sub(mono),
     };
     let window = 10 * 60_000;
     let mut count = 0u64;
     let mut wait = 0u64;
-    for l in lines.iter().filter(|l| l.k == Kind::Begin && l.ph == Some(Phase::RetryWait) && l.proc == proc) {
+    for l in lines
+        .iter()
+        .filter(|l| l.k == Kind::Begin && l.ph == Some(Phase::RetryWait) && l.proc == proc)
+    {
         if age(l.mono) <= window {
             count += 1;
             wait += l.wait_ms.unwrap_or(0);
@@ -186,9 +221,15 @@ pub const AUTO_CONTINUE_GRACE_MS: u64 = 60_000;
 pub fn auto_continue_pending(dir: &std::path::Path, now_ms: u64) -> bool {
     use crate::agent::worker_events::{tail, Kind};
     let events = tail(dir, 8);
-    let Some(last) = events.last() else { return false };
+    let Some(last) = events.last() else {
+        return false;
+    };
     last.kind == Kind::AutoContinue
-        && now_ms < last.at.saturating_add(last.wait_secs.unwrap_or(0).saturating_mul(1000)).saturating_add(AUTO_CONTINUE_GRACE_MS)
+        && now_ms
+            < last
+                .at
+                .saturating_add(last.wait_secs.unwrap_or(0).saturating_mul(1000))
+                .saturating_add(AUTO_CONTINUE_GRACE_MS)
 }
 
 /// Consecutive provider failures that make a worker "repeatedly failing".
@@ -222,7 +263,10 @@ pub fn provider_line(s: &AgentStatus, now_ms: u64) -> Option<String> {
         Some(t) if t > now_ms => format!("cooldown {}s left", (t - now_ms).div_ceil(1000)),
         _ => "no cooldown".into(),
     };
-    Some(format!("provider: {} failures, {} continuations, last {}, {cool}", p.failures, p.continuations, p.category))
+    Some(format!(
+        "provider: {} failures, {} continuations, last {}, {cool}",
+        p.failures, p.continuations, p.category
+    ))
 }
 
 /// Snapshot every live agent. Reads only metadata and a bounded tail.
@@ -244,7 +288,9 @@ pub fn snapshot(entries: &[AgentEntry], now: Instant) -> Vec<AgentStatus> {
                 .rev()
                 // Skip Dim lines (card status, prompt bodies): the last call,
                 // reply or error is the agent's last activity.
-                .find(|l| l.kind != crate::mode::agent_detail::LineKind::Dim && !l.text.trim().is_empty())
+                .find(|l| {
+                    l.kind != crate::mode::agent_detail::LineKind::Dim && !l.text.trim().is_empty()
+                })
                 .map(|l| crate::mode::agents_strip::truncate_to_width(&l.text, 160));
             let row = rows.iter().find(|r| r.id == e.id);
             AgentStatus {
@@ -271,13 +317,21 @@ pub fn snapshot(entries: &[AgentEntry], now: Instant) -> Vec<AgentStatus> {
 /// memory.
 pub fn failure_runs(transcript: &std::path::Path, key: &RunKey, from: u64) -> (u64, u64) {
     use std::io::{Read, Seek, SeekFrom};
-    let Ok(mut file) = std::fs::File::open(transcript) else { return (0, 0) };
-    let Ok(len) = file.metadata().map(|m| m.len()) else { return (0, 0) };
+    let Ok(mut file) = std::fs::File::open(transcript) else {
+        return (0, 0);
+    };
+    let Ok(len) = file.metadata().map(|m| m.len()) else {
+        return (0, 0);
+    };
     // Only the tail matters for a run; cap the read.
     let start = from.max(len.saturating_sub(1024 * 1024));
-    if file.seek(SeekFrom::Start(start)).is_err() { return (0, 0) }
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return (0, 0);
+    }
     let mut text = String::new();
-    if file.read_to_string(&mut text).is_err() { return (0, 0) }
+    if file.read_to_string(&mut text).is_err() {
+        return (0, 0);
+    }
 
     // tool_call id -> (tool name, fingerprint) for the calls seen so far.
     let mut calls = std::collections::HashMap::<String, (String, Option<[u8; 16]>)>::new();
@@ -285,7 +339,9 @@ pub fn failure_runs(transcript: &std::path::Path, key: &RunKey, from: u64) -> (u
     let mut same_run = 0u64;
     let mut same_fp: Option<[u8; 16]> = None;
     for line in text.lines() {
-        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
         match v["type"].as_str() {
             Some("tool_call") => {
                 let name = v["tool_name"].as_str().unwrap_or("tool").to_string();
@@ -295,8 +351,12 @@ pub fn failure_runs(transcript: &std::path::Path, key: &RunKey, from: u64) -> (u
                 }
             }
             Some("tool_result") => {
-                let Some(id) = v["tool_call_id"].as_str() else { continue };
-                let Some((name, fp)) = calls.get(id).cloned() else { continue };
+                let Some(id) = v["tool_call_id"].as_str() else {
+                    continue;
+                };
+                let Some((name, fp)) = calls.get(id).cloned() else {
+                    continue;
+                };
                 let failed = v["is_error"].as_bool() == Some(true);
                 if matches!(name.as_str(), "edit" | "write") {
                     edit_run = if failed { edit_run + 1 } else { 0 };

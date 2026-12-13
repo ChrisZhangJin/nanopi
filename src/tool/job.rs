@@ -75,9 +75,9 @@ use crate::agent::context::ToolSpec;
 use crate::agent::worker_timeline::{
     self as timeline, Fields, Id, Ids, Outcome, Phase, SpanGuard, TimelineWriter, ToolKind,
 };
-use crate::tool::bash::{self, OutputSpill};
 #[cfg(unix)]
 use crate::tool::bash::pgroup::GroupKill;
+use crate::tool::bash::{self, OutputSpill};
 use crate::tool::{Tool, ToolContext, ToolError, ToolOutput};
 
 /// `job_start.timeout_secs` default and hard bound (design §6.1). Longer
@@ -136,7 +136,10 @@ impl JobState {
 
     /// Whether nothing will change this job any more.
     pub fn is_terminal(self) -> bool {
-        matches!(self, Self::Exited | Self::Failed | Self::Cancelled | Self::TimedOut)
+        matches!(
+            self,
+            Self::Exited | Self::Failed | Self::Cancelled | Self::TimedOut
+        )
     }
 }
 
@@ -232,7 +235,11 @@ impl Job {
 
     fn elapsed_ms(&self) -> u64 {
         let ended = self.ended.load(Ordering::Relaxed);
-        let end = if ended > 0 { ended } else { timeline::mono_now() };
+        let end = if ended > 0 {
+            ended
+        } else {
+            timeline::mono_now()
+        };
         end.saturating_sub(self.started_mono)
     }
 
@@ -254,7 +261,9 @@ impl Job {
             self.saved.store(spill.written() as u64, Ordering::Relaxed);
         }
         self.lost.store(
-            self.total.load(Ordering::Relaxed).saturating_sub(self.saved.load(Ordering::Relaxed)),
+            self.total
+                .load(Ordering::Relaxed)
+                .saturating_sub(self.saved.load(Ordering::Relaxed)),
             Ordering::Relaxed,
         );
         let mut tail = lock(&self.tail);
@@ -272,7 +281,11 @@ impl Job {
         if let Some(guard) = span.as_ref() {
             self.timeline.progress(
                 guard,
-                Fields { out_bytes: Some(self.out_bytes()), quiet_ms: Some(self.quiet_ms()), ..Fields::default() },
+                Fields {
+                    out_bytes: Some(self.out_bytes()),
+                    quiet_ms: Some(self.quiet_ms()),
+                    ..Fields::default()
+                },
             );
         }
     }
@@ -306,7 +319,8 @@ impl Job {
         }
         *lock(&self.exit_code) = exit_code;
         *lock(&self.outcome) = Some(outcome);
-        self.ended.store(timeline::mono_now().max(1), Ordering::Relaxed);
+        self.ended
+            .store(timeline::mono_now().max(1), Ordering::Relaxed);
         self.end_span(outcome);
         if !self.notified.swap(true, Ordering::Relaxed) {
             let text = self.notice_text(state, exit_code, outcome);
@@ -449,7 +463,13 @@ impl JobManager {
 
     #[cfg(test)]
     fn for_test(owner: &str, limits: Limits, timeline: TimelineWriter, notify: Notifier) -> Self {
-        Self::with(owner.to_string(), limits, timeline, notify, Arc::new(AtomicUsize::new(0)))
+        Self::with(
+            owner.to_string(),
+            limits,
+            timeline,
+            notify,
+            Arc::new(AtomicUsize::new(0)),
+        )
     }
 
     fn find(&self, handle: &str) -> Option<Arc<Job>> {
@@ -474,8 +494,9 @@ impl JobManager {
             return Ok(dir.clone());
         }
         let dir = std::env::temp_dir().join(format!("nanopi-jobs-{}", crate::util::uuid::v7()));
-        std::fs::create_dir_all(&dir)
-            .map_err(|e| ToolError::Execution(format!("cannot create the job spool directory: {e}")))?;
+        std::fs::create_dir_all(&dir).map_err(|e| {
+            ToolError::Execution(format!("cannot create the job spool directory: {e}"))
+        })?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -514,8 +535,7 @@ impl JobManager {
         // Check and reserve under one lock: two concurrent starts can
         // never both see a free slot.
         let mut jobs = lock(&self.jobs);
-        let agent_running =
-            jobs.values().filter(|j| !j.is_terminal()).count();
+        let agent_running = jobs.values().filter(|j| !j.is_terminal()).count();
         if agent_running >= self.limits.agent {
             return Ok((limit_error(format!(
                 "job not started: this agent already has {} running (max {}). Use job_wait or job_cancel on one of them first — jobs are never queued.",
@@ -606,7 +626,14 @@ impl JobManager {
         self.session_running.fetch_add(1, Ordering::Relaxed);
         jobs.insert(id, job.clone());
         drop(jobs);
-        tokio::spawn(monitor(job.clone(), child, stdout, stderr, Some(spill), timeout));
+        tokio::spawn(monitor(
+            job.clone(),
+            child,
+            stdout,
+            stderr,
+            Some(spill),
+            timeout,
+        ));
         Ok((
             ToolOutput {
                 content: json!({"job": id.to_hex(), "state": JobState::Running.as_str()})
@@ -836,7 +863,8 @@ fn ok_json(value: Value, is_error: bool) -> ToolOutput {
 /// trailing UTF-8 sequence.
 fn read_from(path: &Path, cursor: u64, max: u64) -> Result<Vec<u8>, String> {
     let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
-    file.seek(SeekFrom::Start(cursor)).map_err(|e| e.to_string())?;
+    file.seek(SeekFrom::Start(cursor))
+        .map_err(|e| e.to_string())?;
     let want = usize::try_from(max).unwrap_or(usize::MAX).saturating_add(4);
     let mut buf = Vec::with_capacity(want.min(64 * 1024));
     file.take(want as u64)
@@ -1052,7 +1080,11 @@ fn finish_spill(spill: Option<OutputSpill>) {
 ///
 /// Returns the terminal state forced by such a kill, if any.
 #[cfg(unix)]
-async fn reap_ready(job: &Job, child: &Child, deadline: tokio::time::Instant) -> Option<(JobState, Outcome)> {
+async fn reap_ready(
+    job: &Job,
+    child: &Child,
+    deadline: tokio::time::Instant,
+) -> Option<(JobState, Outcome)> {
     let mut forced = None;
     while !leader_exited(child) {
         if forced.is_none() {
@@ -1078,7 +1110,9 @@ async fn reap_ready(job: &Job, child: &Child, deadline: tokio::time::Instant) ->
 #[cfg(unix)]
 fn leader_exited(child: &Child) -> bool {
     let Some(pid) = child.id() else { return true };
-    let Ok(pid) = i32::try_from(pid) else { return true };
+    let Ok(pid) = i32::try_from(pid) else {
+        return true;
+    };
     let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
     // SAFETY: `info` is a valid, zeroed siginfo_t and the pid is a live
     // child of this process; WNOWAIT only observes.
@@ -1191,7 +1225,9 @@ pub fn take_job_corr() -> Option<(Id, Id)> {
 /// running — its completion notice not yet queued — when the drain
 /// fires, so the notice would be lost at process exit.
 pub async fn wait_all_session_jobs(max: std::time::Duration) {
-    let Some(manager) = JobManager::shared_peeked() else { return };
+    let Some(manager) = JobManager::shared_peeked() else {
+        return;
+    };
     let deadline = tokio::time::Instant::now() + max;
     while manager.session_running.load(Ordering::Acquire) > 0 {
         if tokio::time::Instant::now() >= deadline {
@@ -1321,7 +1357,13 @@ impl Tool for JobOutputTool {
         };
         let span = tool_span(&self.jobs, ToolKind::JobOutput, Some((job.id, job.corr)));
         let out = self.jobs.output(&job, cursor, max_bytes);
-        span.end(Outcome::Ok, Fields { out_bytes: Some(job.out_bytes()), ..Fields::default() });
+        span.end(
+            Outcome::Ok,
+            Fields {
+                out_bytes: Some(job.out_bytes()),
+                ..Fields::default()
+            },
+        );
         Ok(out)
     }
 }
@@ -1363,15 +1405,29 @@ impl Tool for JobWaitTool {
 
     async fn execute(&self, args: Value, _ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
         let handle = job_arg(&args)?;
-        let max_wait = Duration::from_millis(int_arg(&args, "max_wait_ms", DEFAULT_WAIT_MS, 0, MAX_WAIT_MS)?);
+        let max_wait = Duration::from_millis(int_arg(
+            &args,
+            "max_wait_ms",
+            DEFAULT_WAIT_MS,
+            0,
+            MAX_WAIT_MS,
+        )?);
         let Some(job) = self.jobs.find(&handle) else {
             return Ok(unknown_job(&handle));
         };
         let span = tool_span(&self.jobs, ToolKind::JobWait, Some((job.id, job.corr)));
         let out = self.jobs.wait(&job, max_wait).await;
         span.end(
-            if out.is_error { Outcome::Error } else { Outcome::Ok },
-            Fields { out_bytes: Some(job.out_bytes()), exit_code: *lock(&job.exit_code), ..Fields::default() },
+            if out.is_error {
+                Outcome::Error
+            } else {
+                Outcome::Ok
+            },
+            Fields {
+                out_bytes: Some(job.out_bytes()),
+                exit_code: *lock(&job.exit_code),
+                ..Fields::default()
+            },
         );
         Ok(out)
     }

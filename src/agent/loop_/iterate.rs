@@ -147,24 +147,21 @@ impl Agent {
                         Some(&self.session_id.to_string()),
                     )
                     .await;
-                    crate::agent::hook::report_advisory_outcome(
-                        HookEvent::TurnStart,
-                        outcome,
-                    );
+                    crate::agent::hook::report_advisory_outcome(HookEvent::TurnStart, outcome);
                 }
                 let session_id = self.session_id.to_string();
                 let cwd = self.cwd.clone();
                 deliver_boxed(&self.event_subscribers, HookEvent::TurnStart, || {
-                        event_payload_json(
-                            HookEvent::TurnStart,
-                            Some(&turn_label),
-                            None,
-                            &arguments,
-                            &cwd,
-                            Some(&session_id),
-                        )
-                    })
-                    .await;
+                    event_payload_json(
+                        HookEvent::TurnStart,
+                        Some(&turn_label),
+                        None,
+                        &arguments,
+                        &cwd,
+                        Some(&session_id),
+                    )
+                })
+                .await;
             }
 
             // A turn-start hook may have taken time: check again before
@@ -193,12 +190,15 @@ impl Agent {
                 context.push_user_text(effective_msg.clone());
                 context
             });
-            let (mut cancelled, stream_result, mut calls, done, assistant_text) = Box::pin(
-                stream_one_round(
-                    self.provider.as_ref(), request_context.as_ref().unwrap_or(&self.context),
-                    tx, cancel.as_ref(), submission.take(),
-                ),
-            ).await?;
+            let (mut cancelled, stream_result, mut calls, done, assistant_text) =
+                Box::pin(stream_one_round(
+                    self.provider.as_ref(),
+                    request_context.as_ref().unwrap_or(&self.context),
+                    tx,
+                    cancel.as_ref(),
+                    submission.take(),
+                ))
+                .await?;
             let round_req = crate::agent::worker_timeline::take_completed_request();
 
             if let Err(error) = &stream_result {
@@ -211,7 +211,10 @@ impl Agent {
                 crate::diagnostics::emit_detail(
                     crate::diagnostics::Metric::ProviderError,
                     crate::diagnostics::provider_label(self.provider.id()),
-                    crate::diagnostics::Numbers { status, ..Default::default() },
+                    crate::diagnostics::Numbers {
+                        status,
+                        ..Default::default()
+                    },
                     || {
                         let (account, _) = self.main_usage.endpoint();
                         crate::diagnostics::Detail::default()
@@ -228,8 +231,8 @@ impl Agent {
                     if withdrawn() || cancelled {
                         return Ok(true);
                     }
-                    return Err(AgentError::Provider(stream_result.err().unwrap_or_else(||
-                        "empty response — no model text or tool call".into()
+                    return Err(AgentError::Provider(stream_result.err().unwrap_or_else(
+                        || "empty response — no model text or tool call".into(),
                     )));
                 }
                 self.context.push_user_text(effective_msg.clone());
@@ -306,9 +309,17 @@ impl Agent {
             // recorded there once by `record_worker_usage`.
             if std::env::var_os("NANOPI_AGENT_ID").is_none() {
                 let (account, model) = self.main_usage.endpoint();
-                let model = if model.is_empty() { self.model.as_str() } else { model };
+                let model = if model.is_empty() {
+                    self.model.as_str()
+                } else {
+                    model
+                };
                 crate::stats::outcome::add_usage_in_background(
-                    account, model, u64::from(usage.input_tokens), u64::from(usage.output_tokens), 1,
+                    account,
+                    model,
+                    u64::from(usage.input_tokens),
+                    u64::from(usage.output_tokens),
+                    1,
                 );
             }
             let call_tokens = u64::from(usage.input_tokens) + u64::from(usage.output_tokens);
@@ -465,7 +476,10 @@ impl Agent {
                     // is right (there is nothing to execute), but silently
                     // it looks like the model chose to stop — and with a
                     // long reasoning pass there may be no answer at all.
-                    crate::note!("{}", output_limit_note(assistant_text.is_empty() && calls.is_empty()));
+                    crate::note!(
+                        "{}",
+                        output_limit_note(assistant_text.is_empty() && calls.is_empty())
+                    );
                     break;
                 }
                 FinishReason::ToolCalls => {
@@ -483,15 +497,13 @@ impl Agent {
 
                     // Pass the cancel token so Esc can kill an in-flight
                     // bash command instead of waiting for it to finish.
-                    TIMELINE_BATCH_REQ.store(round_req.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
-                    let is_errors = self
-                        .execute_tool_calls(calls, tx, cancel.clone())
-                        .await;
+                    TIMELINE_BATCH_REQ
+                        .store(round_req.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
+                    let is_errors = self.execute_tool_calls(calls, tx, cancel.clone()).await;
                     TIMELINE_BATCH_REQ.store(0, std::sync::atomic::Ordering::Relaxed);
                     let is_errors = is_errors?;
 
-                    let all_error = !is_errors.is_empty()
-                        && is_errors.iter().all(|e| *e);
+                    let all_error = !is_errors.is_empty() && is_errors.iter().all(|e| *e);
                     if all_error && last_error_sig.as_ref() == Some(&sig) {
                         stuck_streak += 1;
                     } else {
@@ -543,24 +555,21 @@ impl Agent {
                         Some(&self.session_id.to_string()),
                     )
                     .await;
-                    crate::agent::hook::report_advisory_outcome(
-                        HookEvent::TurnEnd,
-                        outcome,
-                    );
+                    crate::agent::hook::report_advisory_outcome(HookEvent::TurnEnd, outcome);
                 }
                 let session_id = self.session_id.to_string();
                 let cwd = self.cwd.clone();
                 deliver_boxed(&self.event_subscribers, HookEvent::TurnEnd, || {
-                        event_payload_json(
-                            HookEvent::TurnEnd,
-                            Some(&turn_label),
-                            None,
-                            &arguments,
-                            &cwd,
-                            Some(&session_id),
-                        )
-                    })
-                    .await;
+                    event_payload_json(
+                        HookEvent::TurnEnd,
+                        Some(&turn_label),
+                        None,
+                        &arguments,
+                        &cwd,
+                        Some(&session_id),
+                    )
+                })
+                .await;
             }
 
             // ── Turn limits (RT-06) ─────────────────────────────────────

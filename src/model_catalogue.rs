@@ -67,7 +67,8 @@ pub struct CatalogueFile {
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
-const COMMENT: &str = "`builtin` is regenerated when nanopi's version changes (the previous file is \
+const COMMENT: &str =
+    "`builtin` is regenerated when nanopi's version changes (the previous file is \
 saved alongside as models.json.bak). Put your own entries in `custom` — those are never touched, \
 and they win over `builtin` when the id matches. Edits inside `builtin` only apply while \
 generated_by matches the running nanopi; after an upgrade `builtin` is ignored and replaced.";
@@ -117,11 +118,16 @@ fn merge_parts(
             if m.id.trim().is_empty() || m.context_window == 0 {
                 continue;
             }
-            let previous = by_id.get(&m.id.to_ascii_lowercase())
-                .filter(|entry| entry.vendor == m.vendor).map_or(Tags::EMPTY, |entry| entry.metadata);
+            let previous = by_id
+                .get(&m.id.to_ascii_lowercase())
+                .filter(|entry| entry.vendor == m.vendor)
+                .map_or(Tags::EMPTY, |entry| entry.metadata);
             let fields = &m.metadata;
             let tags = fields.tags.as_ref().map(|tags| {
-                let tags: Vec<&'static str> = tags.iter().map(|tag| &*Box::leak(tag.clone().into_boxed_str())).collect();
+                let tags: Vec<&'static str> = tags
+                    .iter()
+                    .map(|tag| &*Box::leak(tag.clone().into_boxed_str()))
+                    .collect();
                 &*Box::leak(tags.into_boxed_slice())
             });
             by_id.insert(
@@ -135,8 +141,14 @@ fn merge_parts(
                     context_window: m.context_window,
                     metadata: Tags {
                         tier: fields.tier.or(previous.tier),
-                        cost: fields.cost.filter(|v| (1..=5).contains(v)).or(previous.cost),
-                        speed: fields.speed.filter(|v| (1..=5).contains(v)).or(previous.speed),
+                        cost: fields
+                            .cost
+                            .filter(|v| (1..=5).contains(v))
+                            .or(previous.cost),
+                        speed: fields
+                            .speed
+                            .filter(|v| (1..=5).contains(v))
+                            .or(previous.speed),
                         vision: fields.vision.or(previous.vision),
                         tools: fields.tools.or(previous.tools),
                         reasoning: fields.reasoning.or(previous.reasoning),
@@ -160,10 +172,17 @@ fn to_owned(models: &[ModelInfo]) -> Vec<OwnedModel> {
             vendor: m.vendor.to_string(),
             context_window: m.context_window,
             metadata: ModelTags {
-                tier: m.metadata.tier, cost: m.metadata.cost, speed: m.metadata.speed,
-                vision: m.metadata.vision, tools: m.metadata.tools, reasoning: m.metadata.reasoning,
+                tier: m.metadata.tier,
+                cost: m.metadata.cost,
+                speed: m.metadata.speed,
+                vision: m.metadata.vision,
+                tools: m.metadata.tools,
+                reasoning: m.metadata.reasoning,
                 max_output: m.metadata.max_output,
-                tags: m.metadata.tags.map(|tags| tags.iter().map(|t| t.to_string()).collect()),
+                tags: m
+                    .metadata
+                    .tags
+                    .map(|tags| tags.iter().map(|t| t.to_string()).collect()),
             },
         })
         .collect()
@@ -218,9 +237,12 @@ fn write_atomic(path: &Path, file: &CatalogueFile) -> std::io::Result<()> {
 ///
 /// `allow_write` is false for print mode: a scripted run must not
 /// create files as a side effect. It still reads an existing file.
-pub fn load(path: &Path, compiled: &'static [ModelInfo], version: &str, allow_write: bool)
-    -> LoadResult
-{
+pub fn load(
+    path: &Path,
+    compiled: &'static [ModelInfo],
+    version: &str,
+    allow_write: bool,
+) -> LoadResult {
     let mut diags = Vec::new();
 
     let raw = match std::fs::read_to_string(path) {
@@ -231,20 +253,29 @@ pub fn load(path: &Path, compiled: &'static [ModelInfo], version: &str, allow_wr
                 message: format!("could not read ({e}); using the built-in catalogue"),
                 path: path.to_path_buf(),
             });
-            return LoadResult { merged: None, diagnostics: diags };
+            return LoadResult {
+                merged: None,
+                diagnostics: diags,
+            };
         }
     };
 
     let Some(text) = raw else {
         if allow_write {
-            if let Err(e) = write_atomic(path, &fresh_file(compiled, version, Vec::new(), Default::default())) {
+            if let Err(e) = write_atomic(
+                path,
+                &fresh_file(compiled, version, Vec::new(), Default::default()),
+            ) {
                 diags.push(CatalogueDiagnostic {
                     message: format!("could not write ({e}); using the built-in catalogue"),
                     path: path.to_path_buf(),
                 });
             }
         }
-        return LoadResult { merged: None, diagnostics: diags };
+        return LoadResult {
+            merged: None,
+            diagnostics: diags,
+        };
     };
 
     let parsed: CatalogueFile = match serde_json::from_str(&text) {
@@ -260,7 +291,10 @@ pub fn load(path: &Path, compiled: &'static [ModelInfo], version: &str, allow_wr
                 ),
                 path: path.to_path_buf(),
             });
-            return LoadResult { merged: None, diagnostics: diags };
+            return LoadResult {
+                merged: None,
+                diagnostics: diags,
+            };
         }
     };
 
@@ -268,7 +302,12 @@ pub fn load(path: &Path, compiled: &'static [ModelInfo], version: &str, allow_wr
         let bak = path.with_extension("json.bak");
         match std::fs::copy(path, &bak) {
             Ok(_) => {
-                let refreshed = fresh_file(compiled, version, parsed.custom.clone(), parsed.extra.clone());
+                let refreshed = fresh_file(
+                    compiled,
+                    version,
+                    parsed.custom.clone(),
+                    parsed.extra.clone(),
+                );
                 match write_atomic(path, &refreshed) {
                     Ok(()) => diags.push(CatalogueDiagnostic {
                         message: format!(
@@ -276,7 +315,11 @@ pub fn load(path: &Path, compiled: &'static [ModelInfo], version: &str, allow_wr
                              {}); your {} custom {} kept",
                             bak.display(),
                             parsed.custom.len(),
-                            if parsed.custom.len() == 1 { "entry was" } else { "entries were" }
+                            if parsed.custom.len() == 1 {
+                                "entry was"
+                            } else {
+                                "entries were"
+                            }
                         ),
                         path: path.to_path_buf(),
                     }),
@@ -299,9 +342,15 @@ pub fn load(path: &Path, compiled: &'static [ModelInfo], version: &str, allow_wr
     // failed backup, a failed write), that block must not beat the
     // compiled windows — a stale wrong value would win. Only a matching
     // version lets a hand-edited `builtin` through.
-    let builtin: &[OwnedModel] =
-        if parsed.generated_by == version { &parsed.builtin } else { &[] };
-    LoadResult { merged: Some(merge_parts(compiled, builtin, &parsed.custom)), diagnostics: diags }
+    let builtin: &[OwnedModel] = if parsed.generated_by == version {
+        &parsed.builtin
+    } else {
+        &[]
+    };
+    LoadResult {
+        merged: Some(merge_parts(compiled, builtin, &parsed.custom)),
+        diagnostics: diags,
+    }
 }
 
 /// Print load diagnostics, mirroring `build::print_skill_diagnostics`.
@@ -319,7 +368,12 @@ pub fn init(allow_write: bool) {
     let Some(path) = crate::paths::global_models_path() else {
         return;
     };
-    let res = load(&path, crate::models::builtin(), env!("CARGO_PKG_VERSION"), allow_write);
+    let res = load(
+        &path,
+        crate::models::builtin(),
+        env!("CARGO_PKG_VERSION"),
+        allow_write,
+    );
     print_diagnostics(&res.diagnostics);
     if let Some(merged) = res.merged {
         crate::models::install(Box::leak(merged.into_boxed_slice()));

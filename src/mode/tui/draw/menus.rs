@@ -24,18 +24,25 @@ pub(in crate::mode::tui) fn draw_status_strip(buf: &mut Buffer, area: Rect, app:
     // the elapsed clock actually belongs to. A background `agent`
     // dispatch returns at once and shows nothing of its own; a
     // foreground one only waits on workers and says so.
-    let shown = app.pending_tool_calls.iter().find(|(_, b)| b.wait != BarWait::Quiet);
+    let shown = app
+        .pending_tool_calls
+        .iter()
+        .find(|(_, b)| b.wait != BarWait::Quiet);
     if let (Some(started), Some((_, bar))) = (app.tool_started_at, shown) {
         let elapsed = started.elapsed().as_secs_f64();
         if let BarWait::Workers(who) = &bar.wait {
             let line = Line::from(vec![
                 Span::styled(
                     format!("⏳ waiting for {who}"),
-                    Style::default().fg(Color::Indexed(180)).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(Color::Indexed(180))
+                        .add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
                     format!("  ({elapsed:.1}s)"),
-                    Style::default().fg(Color::Indexed(245)).add_modifier(Modifier::ITALIC),
+                    Style::default()
+                        .fg(Color::Indexed(245))
+                        .add_modifier(Modifier::ITALIC),
                 ),
             ]);
             buf.set_line(area.x, area.y, &line, area.width);
@@ -82,12 +89,22 @@ pub(in crate::mode::tui) fn draw_status_strip(buf: &mut Buffer, area: Rect, app:
         } else {
             "Withdrawing prompt…"
         };
-        buf.set_line(area.x, area.y, &Line::styled(text, Style::default().fg(Color::Yellow)), area.width);
+        buf.set_line(
+            area.x,
+            area.y,
+            &Line::styled(text, Style::default().fg(Color::Yellow)),
+            area.width,
+        );
         return;
     }
     // Reports held back while the user types: dock only, not scrollback.
     if let Some(hint) = reports_waiting_hint(app.reports_waiting) {
-        buf.set_line(area.x, area.y, &Line::styled(hint, Style::default().fg(Color::Yellow)), area.width);
+        buf.set_line(
+            area.x,
+            area.y,
+            &Line::styled(hint, Style::default().fg(Color::Yellow)),
+            area.width,
+        );
         return;
     }
     if let Some(started) = app.turn_started_at {
@@ -167,20 +184,35 @@ pub(in crate::mode::tui) fn split_at_col(s: &str, col: usize) -> (&str, &str) {
     s.split_at(clamped)
 }
 
-pub(in crate::mode::tui) fn draw_profile_delete(buf: &mut Buffer, area: Rect, confirm: &ProfileDeleteConfirm) {
+pub(in crate::mode::tui) fn draw_profile_delete(
+    buf: &mut Buffer,
+    area: Rect,
+    confirm: &ProfileDeleteConfirm,
+) {
     let rows = Layout::vertical([Constraint::Length(2), Constraint::Min(2)]).split(area);
     let title = format!("  Delete `{}`?", confirm.name);
     Paragraph::new(vec![
-        Line::styled(title, Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
+        Line::styled(
+            title,
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ),
         Line::raw("  Profile files are removed. Shared accounts are unaffected."),
-    ]).render(rows[0], buf);
+    ])
+    .render(rows[0], buf);
     draw_menu(buf, rows[1], &confirm.menu, "delete profile");
 }
 
 /// Same as draw_palette but for MenuState<String> (model picker etc).
 /// A minimal re-implementation — TODO: unify via a trait once we have
 /// a third menu type.
-pub(in crate::mode::tui) fn draw_menu<T: Clone>(buf: &mut Buffer, area: Rect, m: &MenuState<T>, label: &str) {
+pub(in crate::mode::tui) fn draw_menu<T: Clone>(
+    buf: &mut Buffer,
+    area: Rect,
+    m: &MenuState<T>,
+    label: &str,
+) {
     let vis = m.visible();
     let sel = m.cursor();
     let dim = Style::default()
@@ -257,18 +289,24 @@ pub(in crate::mode::tui) fn draw_menu<T: Clone>(buf: &mut Buffer, area: Rect, m:
         // Model metrics sit next to the name. Leave the name usable when
         // the metrics cannot all fit; clip the description at the edge.
         let inline = label == "model";
-        let label_max = if inline { content_w.saturating_sub(content_w / 2) }
-            else { content_w.saturating_sub(desc_w) };
+        let label_max = if inline {
+            content_w.saturating_sub(content_w / 2)
+        } else {
+            content_w.saturating_sub(desc_w)
+        };
         let label_w = agents_strip::display_width(&item.label);
         let label_str = if label_w > label_max {
-            let mut s =
-                agents_strip::truncate_to_width(&item.label, label_max.saturating_sub(1));
+            let mut s = agents_strip::truncate_to_width(&item.label, label_max.saturating_sub(1));
             s.push('…');
             s
         } else {
             item.label.clone()
         };
-        let pad = if inline { 0 } else { label_max.saturating_sub(agents_strip::display_width(&label_str)) };
+        let pad = if inline {
+            0
+        } else {
+            label_max.saturating_sub(agents_strip::display_width(&label_str))
+        };
         let label_padded = format!("{}{}", label_str, " ".repeat(pad));
 
         lines.push(Line::from(vec![

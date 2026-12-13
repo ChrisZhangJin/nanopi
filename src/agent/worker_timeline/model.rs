@@ -139,7 +139,10 @@ impl Phase {
     /// (`turn`, `request`, `proc`), the inner `exec` detail span and the
     /// separate `job` lane do not (design §5.1 step 3).
     pub fn is_leaf(self) -> bool {
-        !matches!(self, Self::Turn | Self::Request | Self::Proc | Self::Exec | Self::Job)
+        !matches!(
+            self,
+            Self::Turn | Self::Request | Self::Proc | Self::Exec | Self::Job
+        )
     }
 
     /// Priority for the sweep line: lower wins (design §5.1).
@@ -183,7 +186,10 @@ impl Phase {
 
     /// Phases whose `begin` line survives the cap (design §1.4).
     pub(super) fn important(self) -> bool {
-        matches!(self, Self::Pause | Self::RetryWait | Self::Tool | Self::Headers | Self::Body | Self::Compact)
+        matches!(
+            self,
+            Self::Pause | Self::RetryWait | Self::Tool | Self::Headers | Self::Body | Self::Compact
+        )
     }
 }
 
@@ -512,12 +518,19 @@ pub struct Fields {
 impl Fields {
     /// A `wait_ms` for a retry/cooldown span.
     pub fn wait(wait_ms: u64) -> Self {
-        Self { wait_ms: Some(wait_ms), ..Self::default() }
+        Self {
+            wait_ms: Some(wait_ms),
+            ..Self::default()
+        }
     }
 
     /// A failure described by an HTTP status and/or a closed cause.
     pub fn failure(status: Option<u16>, cause: Option<Cause>) -> Self {
-        Self { status, cause, ..Self::default() }
+        Self {
+            status,
+            cause,
+            ..Self::default()
+        }
     }
 
     pub(super) fn apply(self, line: &mut TimelineLine) {
@@ -635,7 +648,10 @@ pub fn mono_now() -> u64 {
 pub fn anchor_now() -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
-        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
         // SAFETY: valid out-pointer; CLOCK_MONOTONIC is always available.
         if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } == 0 {
             let ms = i128::from(ts.tv_sec) * 1000 + i128::from(ts.tv_nsec) / 1_000_000;

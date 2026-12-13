@@ -23,19 +23,33 @@ pub(super) fn aggregate_of(
 ) -> TimelineSummary {
     let mut all = recs(lines, axes);
     all.retain(|rec| in_dispatch(rec, dispatch, table));
-    let mut summary = TimelineSummary { v: VERSION, dispatch, ..TimelineSummary::default() };
+    let mut summary = TimelineSummary {
+        v: VERSION,
+        dispatch,
+        ..TimelineSummary::default()
+    };
     summary.counts.lines = u64::try_from(all.len()).unwrap_or(u64::MAX);
     if all.is_empty() {
         summary.data_quality = DataQuality::Partial;
-        summary.unknown.push(UnknownMs { reason: UnknownReason::NoData, ms: 0 });
+        summary.unknown.push(UnknownMs {
+            reason: UnknownReason::NoData,
+            ms: 0,
+        });
         return summary;
     }
     let dropped = all.iter().filter_map(|r| r.line.dropped).max().unwrap_or(0);
     summary.counts.dropped = dropped;
 
     // 1. Bounds: the supervisor's run window, else the recorded extent.
-    let run_start = all.iter().find(|r| r.line.k == Kind::RunStart).map(|r| r.mono);
-    let run_end = all.iter().rev().find(|r| r.line.k == Kind::RunEnd).map(|r| r.mono);
+    let run_start = all
+        .iter()
+        .find(|r| r.line.k == Kind::RunStart)
+        .map(|r| r.mono);
+    let run_end = all
+        .iter()
+        .rev()
+        .find(|r| r.line.k == Kind::RunEnd)
+        .map(|r| r.mono);
     let first = all.first().map_or(0, |r| r.mono);
     let last = all.last().map_or(first, |r| r.mono);
     let t0 = run_start.unwrap_or(first);
@@ -89,13 +103,19 @@ pub(super) fn aggregate_of(
     // Liveness per process and the windows that cannot be attributed. The
     // supervisor is the accounting reference, not a worker: its own time is
     // never "local".
-    let supervisor = all.iter().find(|r| r.line.k == Kind::RunStart).map(|r| r.line.proc);
+    let supervisor = all
+        .iter()
+        .find(|r| r.line.k == Kind::RunStart)
+        .map(|r| r.line.proc);
     let mut alive: Vec<(Id, i64, i64)> = Vec::new();
     for (proc, (at, _exited)) in &cut {
         if Some(*proc) == supervisor {
             continue;
         }
-        let start = all.iter().find(|r| r.line.proc == *proc).map_or(t0, |r| r.mono);
+        let start = all
+            .iter()
+            .find(|r| r.line.proc == *proc)
+            .map_or(t0, |r| r.mono);
         alive.push((*proc, start, (*at).max(start)));
     }
     alive.sort_by_key(|(_, start, _)| *start);
@@ -104,16 +124,21 @@ pub(super) fn aggregate_of(
         if rec.line.k != Kind::ProcExit {
             continue;
         }
-        let abnormal = !matches!(rec.line.outcome, Some(Outcome::Ok | Outcome::Cancelled) | None);
+        let abnormal = !matches!(
+            rec.line.outcome,
+            Some(Outcome::Ok | Outcome::Cancelled) | None
+        );
         if !abnormal {
             continue;
         }
         // An errored child the supervisor restarts in this dispatch is an
         // auto-continue, not a crash: the hole is `between_procs` (design
         // §5.4, finding 27).
-        let restarted = all
-            .iter()
-            .any(|r| r.line.k == Kind::ProcStart && r.mono >= rec.mono && r.line.target_proc != rec.line.target_proc);
+        let restarted = all.iter().any(|r| {
+            r.line.k == Kind::ProcStart
+                && r.mono >= rec.mono
+                && r.line.target_proc != rec.line.target_proc
+        });
         if restarted {
             continue;
         }
@@ -166,7 +191,10 @@ pub(super) fn aggregate_of(
         }
         let mut reason = None;
         let mut local = false;
-        if let Some((proc, _, _)) = alive.iter().find(|(_, start, end)| *start <= a && *end >= b) {
+        if let Some((proc, _, _)) = alive
+            .iter()
+            .find(|(_, start, end)| *start <= a && *end >= b)
+        {
             if axes.conflicted.contains(proc) {
                 reason = Some(UnknownReason::ClockJump);
             } else {
@@ -186,14 +214,18 @@ pub(super) fn aggregate_of(
         if local {
             wall.local_ms = wall.local_ms.saturating_add(len);
         } else {
-            let slot = unknown.entry(reason.unwrap_or(UnknownReason::BetweenProcs)).or_insert(0);
+            let slot = unknown
+                .entry(reason.unwrap_or(UnknownReason::BetweenProcs))
+                .or_insert(0);
             *slot = slot.saturating_add(len);
         }
     }
     summary.wall = wall;
     summary.unknown_ms = unknown.values().copied().sum();
-    let mut unknown_list: Vec<UnknownMs> =
-        unknown.into_iter().map(|(reason, ms)| UnknownMs { reason, ms }).collect();
+    let mut unknown_list: Vec<UnknownMs> = unknown
+        .into_iter()
+        .map(|(reason, ms)| UnknownMs { reason, ms })
+        .collect();
     unknown_list.sort_by(|a, b| b.ms.cmp(&a.ms).then(a.reason.cmp(&b.reason)));
     summary.unknown = unknown_list;
 
@@ -204,8 +236,13 @@ pub(super) fn aggregate_of(
     collect_jobs(&mut summary, &spans, t0);
     collect_top(&mut summary, &spans, t0, t1);
 
-    let complete = run_end.is_some() && unclosed == 0 && dropped == 0 && summary.counts.clock_jumps == 0;
-    summary.data_quality = if complete { DataQuality::Complete } else { DataQuality::Partial };
+    let complete =
+        run_end.is_some() && unclosed == 0 && dropped == 0 && summary.counts.clock_jumps == 0;
+    summary.data_quality = if complete {
+        DataQuality::Complete
+    } else {
+        DataQuality::Partial
+    };
     if !summary.reconciled() {
         // Rounding must never fake a reconciliation.
         summary.data_quality = DataQuality::Partial;
@@ -213,13 +250,21 @@ pub(super) fn aggregate_of(
     summary
 }
 
-pub(super) fn collect_counts(summary: &mut TimelineSummary, all: &[Rec<'_>], spans: &[Span], axes: &Axes) {
+pub(super) fn collect_counts(
+    summary: &mut TimelineSummary,
+    all: &[Rec<'_>],
+    spans: &[Span],
+    axes: &Axes,
+) {
     let mut procs: HashSet<Id> = HashSet::new();
     let mut attempts: HashSet<u32> = HashSet::new();
     let mut turns: HashSet<u32> = HashSet::new();
     let mut continuations: HashSet<Id> = HashSet::new();
     let mut conflicts: HashSet<Id> = HashSet::new();
-    let supervisor = all.iter().find(|r| r.line.k == Kind::RunStart).map(|r| r.line.proc);
+    let supervisor = all
+        .iter()
+        .find(|r| r.line.k == Kind::RunStart)
+        .map(|r| r.line.proc);
     for rec in all {
         let line = rec.line;
         let supervisor_line = Some(line.proc) == supervisor;
@@ -260,7 +305,8 @@ pub(super) fn collect_counts(summary: &mut TimelineSummary, all: &[Rec<'_>], spa
     summary.counts.continuations = u32::try_from(continuations.len()).unwrap_or(u32::MAX);
     summary.counts.requests = u32::try_from(requests.len()).unwrap_or(u32::MAX);
     summary.counts.retries =
-        u32::try_from(spans.iter().filter(|s| s.ph == Phase::RetryWait).count()).unwrap_or(u32::MAX);
+        u32::try_from(spans.iter().filter(|s| s.ph == Phase::RetryWait).count())
+            .unwrap_or(u32::MAX);
     summary.counts.tools =
         u32::try_from(spans.iter().filter(|s| s.ph == Phase::Tool).count()).unwrap_or(u32::MAX);
     summary.counts.jobs =
@@ -346,19 +392,24 @@ pub(super) fn collect_tools(summary: &mut TimelineSummary, spans: &[Span], t0: i
     }
     let mut cumulative: u64 = 0;
     let mut groups: BTreeMap<&'static str, (ToolKind, u32, u64, Vec<(i64, i64)>)> = BTreeMap::new();
-    let mut batches: BTreeMap<u32, (u32, u64, Vec<(i64, i64)>, Option<u32>, i64, i64)> = BTreeMap::new();
+    let mut batches: BTreeMap<u32, (u32, u64, Vec<(i64, i64)>, Option<u32>, i64, i64)> =
+        BTreeMap::new();
     for span in &tools {
         let start = span.start.clamp(t0, i64::MAX);
         let end = span.end.unwrap_or(start).max(start);
         let ms = u64::try_from(end - start).unwrap_or(0);
         cumulative = cumulative.saturating_add(ms);
         let tool = span.tool.unwrap_or(ToolKind::External);
-        let entry = groups.entry(tool.label()).or_insert((tool, 0, 0, Vec::new()));
+        let entry = groups
+            .entry(tool.label())
+            .or_insert((tool, 0, 0, Vec::new()));
         entry.1 += 1;
         entry.2 = entry.2.saturating_add(ms);
         entry.3.push((start, end));
         if let Some(batch) = span.batch {
-            let slot = batches.entry(batch).or_insert((0, 0, Vec::new(), None, i64::MIN, 0));
+            let slot = batches
+                .entry(batch)
+                .or_insert((0, 0, Vec::new(), None, i64::MIN, 0));
             slot.0 += 1;
             slot.1 = slot.1.saturating_add(ms);
             slot.2.push((start, end));
@@ -378,17 +429,23 @@ pub(super) fn collect_tools(summary: &mut TimelineSummary, spans: &[Span], t0: i
             union_ms: union_ms(&intervals),
         })
         .collect();
-    list.sort_by(|a, b| b.union_ms.cmp(&a.union_ms).then(b.cumulative_ms.cmp(&a.cumulative_ms)));
+    list.sort_by(|a, b| {
+        b.union_ms
+            .cmp(&a.union_ms)
+            .then(b.cumulative_ms.cmp(&a.cumulative_ms))
+    });
     let mut batch_list: Vec<BatchSummary> = batches
         .into_iter()
-        .map(|(batch, (spans, cumulative_ms, intervals, critical, _, critical_ms))| BatchSummary {
-            batch,
-            spans,
-            wall_ms: union_ms(&intervals),
-            cumulative_ms,
-            critical_id: critical,
-            critical_ms: u64::try_from(critical_ms).unwrap_or(0),
-        })
+        .map(
+            |(batch, (spans, cumulative_ms, intervals, critical, _, critical_ms))| BatchSummary {
+                batch,
+                spans,
+                wall_ms: union_ms(&intervals),
+                cumulative_ms,
+                critical_id: critical,
+                critical_ms: u64::try_from(critical_ms).unwrap_or(0),
+            },
+        )
         .collect();
     batch_list.sort_by_key(|b| b.batch);
     let wall = summary.wall.tool_ms;
@@ -419,7 +476,9 @@ pub(super) fn collect_jobs(summary: &mut TimelineSummary, spans: &[Span], t0: i6
         });
         lane.spans += 1;
         lane.corr = lane.corr.or(span.corr);
-        lane.ms = lane.ms.saturating_add(u64::try_from((end - span.start).max(0)).unwrap_or(0));
+        lane.ms = lane
+            .ms
+            .saturating_add(u64::try_from((end - span.start).max(0)).unwrap_or(0));
         lane.to_ms = u64::try_from((end - t0).max(0)).unwrap_or(0);
         lane.outcome = span.outcome.or(lane.outcome);
         lane.exit_code = span.exit_code.or(lane.exit_code);

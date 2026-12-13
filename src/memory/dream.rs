@@ -21,7 +21,8 @@ use crate::agent::context::Context;
 use crate::agent::loop_::Provider;
 use crate::event::AgentEvent;
 
-pub(crate) const DREAM_USAGE: &str = "Usage: /dream [--since <N>d [--yes]] | /dream status | /dream log | /dream schedule";
+pub(crate) const DREAM_USAGE: &str =
+    "Usage: /dream [--since <N>d [--yes]] | /dream status | /dream log | /dream schedule";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DreamOpts {
@@ -51,13 +52,23 @@ pub(crate) fn plan(args: &str, endpoint: &str, model: &str) -> Result<DreamPlan>
         )),
         [] => Ok(DreamPlan::Run(DreamOpts { since: None })),
         ["--since", n, rest @ ..] => {
-            let days: u64 = n.strip_suffix('d').and_then(|d| d.parse().ok()).filter(|d| (1..=365).contains(d)).context(DREAM_USAGE)?;
-            let since = today().checked_sub_days(Days::new(days)).context("bad range")?;
+            let days: u64 = n
+                .strip_suffix('d')
+                .and_then(|d| d.parse().ok())
+                .filter(|d| (1..=365).contains(d))
+                .context(DREAM_USAGE)?;
+            let since = today()
+                .checked_sub_days(Days::new(days))
+                .context("bad range")?;
             match rest {
                 ["--yes"] => Ok(DreamPlan::Run(DreamOpts { since: Some(since) })),
                 [] => {
                     let st = store.state();
-                    let n = store.daily_notes().into_iter().filter(|x| x.date >= since && !st.processed.contains(&x.id)).count();
+                    let n = store
+                        .daily_notes()
+                        .into_iter()
+                        .filter(|x| x.date >= since && !st.processed.contains(&x.id))
+                        .count();
                     let p = Policy::active();
                     Ok(DreamPlan::Print(format!(
                         "Backfill range: {since} .. {} ({n} unprocessed daily notes).\n\
@@ -85,22 +96,30 @@ fn tail(s: &str, lines: usize) -> String {
 /// Render a stored timestamp without changing its on-disk UTC format.
 fn display_time(timestamp: &str, tz: &impl chrono::TimeZone) -> String {
     chrono::DateTime::parse_from_rfc3339(timestamp)
-        .map(|t| t.with_timezone(tz).fixed_offset().format("%Y-%m-%d %H:%M:%S %:z").to_string())
+        .map(|t| {
+            t.with_timezone(tz)
+                .fixed_offset()
+                .format("%Y-%m-%d %H:%M:%S %:z")
+                .to_string()
+        })
         .unwrap_or_else(|_| timestamp.to_owned())
 }
 
 /// Convert only the timestamp in a Dream run heading, not text saved in
 /// summaries, reasons or other log entries.
 fn localize_log_headings(log: &str, tz: &impl chrono::TimeZone) -> String {
-    log.lines().map(|line| {
-        for prefix in ["## Dream ", "## Scheduled Dream "] {
-            if let Some(rest) = line.strip_prefix(prefix) {
-                let (timestamp, suffix) = rest.split_at(rest.find(' ').unwrap_or(rest.len()));
-                return format!("{prefix}{}{suffix}", display_time(timestamp, tz));
+    log.lines()
+        .map(|line| {
+            for prefix in ["## Dream ", "## Scheduled Dream "] {
+                if let Some(rest) = line.strip_prefix(prefix) {
+                    let (timestamp, suffix) = rest.split_at(rest.find(' ').unwrap_or(rest.len()));
+                    return format!("{prefix}{}{suffix}", display_time(timestamp, tz));
+                }
             }
-        }
-        line.to_owned()
-    }).collect::<Vec<_>>().join("\n")
+            line.to_owned()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Bytes for people: `812 B`, `3.8 KB`, `1.2 MB`.
@@ -124,11 +143,23 @@ pub(crate) const STATUS_LABEL: usize = 12;
 fn status(store: &Store, endpoint: &str) -> String {
     let st = store.state();
     let notes = store.daily_notes();
-    let pending = notes.iter().filter(|n| !st.processed.contains(&n.id)).count();
+    let pending = notes
+        .iter()
+        .filter(|n| !st.processed.contains(&n.id))
+        .count();
     let mut rows: Vec<(&str, String)> = Vec::new();
     match &st.last_run {
         Some(r) => {
-            rows.push(("Last run", format!("{} · {} · {} at {}", display_time(&r.at, &chrono::Local), r.result, r.model, r.endpoint)));
+            rows.push((
+                "Last run",
+                format!(
+                    "{} · {} · {} at {}",
+                    display_time(&r.at, &chrono::Local),
+                    r.result,
+                    r.model,
+                    r.endpoint
+                ),
+            ));
             rows.push((
                 "",
                 format!(
@@ -146,7 +177,10 @@ fn status(store: &Store, endpoint: &str) -> String {
         }
         None => rows.push(("Last run", "never".to_string())),
     }
-    rows.push(("Backlog", plural(pending, "unprocessed daily note", "unprocessed daily notes")));
+    rows.push((
+        "Backlog",
+        plural(pending, "unprocessed daily note", "unprocessed daily notes"),
+    ));
     // The schedule's own text, its first line under the label and the
     // rest (a long startup-check reason) on lines of their own.
     let schedule = schedule::status(store);
@@ -165,7 +199,14 @@ fn status(store: &Store, endpoint: &str) -> String {
     ));
     rows.push((
         "Disclosure",
-        format!("{} for {endpoint}", if p.full_for(endpoint) { "full" } else { "general" }),
+        format!(
+            "{} for {endpoint}",
+            if p.full_for(endpoint) {
+                "full"
+            } else {
+                "general"
+            }
+        ),
     ));
     rows.into_iter()
         .map(|(label, value)| format!("{label:<w$}{value}", w = STATUS_LABEL))
@@ -206,11 +247,26 @@ enum Op {
         sources: Vec<String>,
         reason: String,
     },
-    NeedsReview { id: String, reason: String },
-    Archive { id: String, reason: String },
-    Forget { id: String, reason: String },
-    Pin { id: String, reason: String },
-    Unpin { id: String, reason: String },
+    NeedsReview {
+        id: String,
+        reason: String,
+    },
+    Archive {
+        id: String,
+        reason: String,
+    },
+    Forget {
+        id: String,
+        reason: String,
+    },
+    Pin {
+        id: String,
+        reason: String,
+    },
+    Unpin {
+        id: String,
+        reason: String,
+    },
 }
 
 const SYSTEM: &str = "You maintain a personal experience library for a coding agent. You only reorganize memory text; \
@@ -237,8 +293,17 @@ fn extract_json(text: &str) -> Option<&str> {
 }
 
 /// One tool-free request. Returns the reply text.
-async fn call(provider: &dyn Provider, system: &str, user: String) -> Result<(String, crate::event::Usage), String> {
-    let ctx = Context { system: Some(system.to_string()), messages: Vec::new(), tools: Vec::new(), thinking: None };
+async fn call(
+    provider: &dyn Provider,
+    system: &str,
+    user: String,
+) -> Result<(String, crate::event::Usage), String> {
+    let ctx = Context {
+        system: Some(system.to_string()),
+        messages: Vec::new(),
+        tools: Vec::new(),
+        thinking: None,
+    };
     let mut ctx = ctx;
     ctx.push_user_text(user);
     let (tx, mut rx) = mpsc::channel::<AgentEvent>(256);
@@ -252,16 +317,21 @@ async fn call(provider: &dyn Provider, system: &str, user: String) -> Result<(St
                         text.push_str(&t);
                     }
                 }
-                AgentEvent::ToolCall { .. } => bad = Some("the model attempted a tool call; Dream has no tools".to_string()),
+                AgentEvent::ToolCall { .. } => {
+                    bad = Some("the model attempted a tool call; Dream has no tools".to_string())
+                }
                 AgentEvent::Error { error } => bad = Some(error),
                 _ => {}
             }
         }
         (text, bad)
     });
-    let usage = tokio::time::timeout(std::time::Duration::from_secs(300), provider.stream_turn(&ctx, tx))
-        .await
-        .map_err(|_| "model request timed out after 300s".to_string())??;
+    let usage = tokio::time::timeout(
+        std::time::Duration::from_secs(300),
+        provider.stream_turn(&ctx, tx),
+    )
+    .await
+    .map_err(|_| "model request timed out after 300s".to_string())??;
     let (text, bad) = collect.await.map_err(|e| e.to_string())?;
     if let Some(b) = bad {
         return Err(b);
@@ -286,7 +356,12 @@ pub(crate) struct Report {
 }
 
 /// Run Dream. Holds the single-run lock for its whole duration.
-pub(crate) async fn run(provider: Box<dyn Provider>, endpoint: String, model: String, opts: DreamOpts) -> Result<Report> {
+pub(crate) async fn run(
+    provider: Box<dyn Provider>,
+    endpoint: String,
+    model: String,
+    opts: DreamOpts,
+) -> Result<Report> {
     let store = Store::active()?;
     store.lock(".lock").map(drop)?; // ensures the store exists
     let dream_lock = {
@@ -308,19 +383,34 @@ pub(crate) async fn run(provider: Box<dyn Provider>, endpoint: String, model: St
     let _progress = super::dream_progress::begin(&model, &range, policy.memory_dream_max_calls);
     let mut changes: Vec<String> = Vec::new();
     let mut summaries: Vec<String> = Vec::new();
-    let mut log = format!("\n## Dream {} · {range} · model {model}\n", crate::util::time::now_iso8601());
-    let mut summary = RunSummary { at: crate::util::time::now_iso8601(), endpoint: endpoint.clone(), model: model.clone(), range: range.clone(), ..Default::default() };
+    let mut log = format!(
+        "\n## Dream {} · {range} · model {model}\n",
+        crate::util::time::now_iso8601()
+    );
+    let mut summary = RunSummary {
+        at: crate::util::time::now_iso8601(),
+        endpoint: endpoint.clone(),
+        model: model.clone(),
+        range: range.clone(),
+        ..Default::default()
+    };
 
     // ── local maintenance (no model) ──
     {
         let _g = store.lock(".lock")?;
         let mut st = store.state();
         for id in store.record_user_deletions(&mut st)? {
-            let _ = writeln!(log, "- kept deleted: `{id}` was removed by the user; marked so it is never recreated");
+            let _ = writeln!(
+                log,
+                "- kept deleted: `{id}` was removed by the user; marked so it is never recreated"
+            );
             st.hashes.remove(&id);
         }
         for id in store.purge_trash(&mut st)? {
-            let _ = writeln!(log, "- purged: body of forgotten `{id}` (30-day recovery window over); ID marker kept");
+            let _ = writeln!(
+                log,
+                "- purged: body of forgotten `{id}` (30-day recovery window over); ID marker kept"
+            );
         }
         store.save_state(&st)?;
     }
@@ -361,19 +451,32 @@ pub(crate) async fn run(provider: Box<dyn Provider>, endpoint: String, model: St
     let mut review_only = batch_notes.is_empty();
     while idx < batch_notes.len() || review_only {
         if calls >= policy.memory_dream_max_calls {
-            let _ = writeln!(log, "- budget: model-call limit reached; remaining notes wait for the next run");
+            let _ = writeln!(
+                log,
+                "- budget: model-call limit reached; remaining notes wait for the next run"
+            );
             break;
         }
         let remaining = policy.memory_dream_max_input_chars - input_bytes;
         let payload = |index: &[serde_json::Value], notes: &[serde_json::Value]| {
-            serde_json::to_string(&json!({"today": today().to_string(), "existing_entries": index, "new_notes": notes}))
+            serde_json::to_string(
+                &json!({"today": today().to_string(), "existing_entries": index, "new_notes": notes}),
+            )
         };
         let start = idx;
         let mut notes = Vec::new();
         while let Some(n) = batch_notes.get(idx) {
-            let text = if n.kind == Kind::Environment { format!("{ENV_OPEN}{}{ENV_CLOSE}", n.text) } else { n.text.clone() };
+            let text = if n.kind == Kind::Environment {
+                format!("{ENV_OPEN}{}{ENV_CLOSE}", n.text)
+            } else {
+                n.text.clone()
+            };
             let fallback = "general";
-            let project = if check_text(&n.project, true).is_ok() { &n.project } else { fallback };
+            let project = if check_text(&n.project, true).is_ok() {
+                &n.project
+            } else {
+                fallback
+            };
             notes.push(json!({"note_id": n.id, "date": n.date.to_string(), "project": project, "kind": n.kind.as_str(), "text": text}));
             if payload(&[], &notes)?.len() > remaining {
                 notes.pop();
@@ -382,7 +485,10 @@ pub(crate) async fn run(provider: Box<dyn Provider>, endpoint: String, model: St
             idx += 1;
         }
         if notes.is_empty() && !review_only {
-            let _ = writeln!(log, "- budget: next note does not fit the remaining input allowance; it stays pending");
+            let _ = writeln!(
+                log,
+                "- budget: next note does not fit the remaining input allowance; it stays pending"
+            );
             break;
         }
         let mut entries = store.entries("library");
@@ -390,21 +496,37 @@ pub(crate) async fn run(provider: Box<dyn Provider>, endpoint: String, model: St
         let mut index = Vec::new();
         for e in entries {
             let env = e.kind == Kind::Environment;
-            if (env && !full) || check_text(e.title(), env).is_err() || check_text(e.get("aliases"), env).is_err() { continue; }
+            if (env && !full)
+                || check_text(e.title(), env).is_err()
+                || check_text(e.get("aliases"), env).is_err()
+            {
+                continue;
+            }
             let status = e.effective_status(&st, &policy);
-            if review_only && !status.starts_with("needs_review") { continue; }
+            if review_only && !status.starts_with("needs_review") {
+                continue;
+            }
             let data = json!({"id": e.id, "kind": e.kind.as_str(), "title": e.title(), "aliases": e.get("aliases"), "status": status, "pinned": e.pinned()});
-            let row = if env { json!({"environment": format!("{ENV_OPEN}{data}{ENV_CLOSE}")}) } else { data };
+            let row = if env {
+                json!({"environment": format!("{ENV_OPEN}{data}{ENV_CLOSE}")})
+            } else {
+                data
+            };
             index.push((e.id, row));
         }
         let mut visible = BTreeSet::new();
         let mut rows = Vec::new();
         for (id, row) in index {
             rows.push(row);
-            if payload(&rows, &notes)?.len() > remaining { rows.pop(); break; }
+            if payload(&rows, &notes)?.len() > remaining {
+                rows.pop();
+                break;
+            }
             visible.insert(id);
         }
-        if review_only && rows.is_empty() { break; }
+        if review_only && rows.is_empty() {
+            break;
+        }
         review_only = false;
         let batch = &batch_notes[start..idx];
         let user = payload(&rows, &notes)?;
@@ -416,13 +538,18 @@ pub(crate) async fn run(provider: Box<dyn Provider>, endpoint: String, model: St
             Err(e) => {
                 // A response body can echo the request. Do not retain it in
                 // the local log or print it to the unattended service journal.
-                failure = Some(if ["HTTP 401", "HTTP 403", "status 401", "status 403"].iter().any(|p| e.contains(p)) {
-                    "model call failed: provider rejected credentials (HTTP 401/403)".into()
-                } else if e.contains("attempted a tool call") {
-                    "model attempted a tool call; Dream has no tools".into()
-                } else {
-                    "model call failed (check provider connectivity and configuration)".into()
-                });
+                failure = Some(
+                    if ["HTTP 401", "HTTP 403", "status 401", "status 403"]
+                        .iter()
+                        .any(|p| e.contains(p))
+                    {
+                        "model call failed: provider rejected credentials (HTTP 401/403)".into()
+                    } else if e.contains("attempted a tool call") {
+                        "model attempted a tool call; Dream has no tools".into()
+                    } else {
+                        "model call failed (check provider connectivity and configuration)".into()
+                    },
+                );
                 break;
             }
         };
@@ -437,7 +564,8 @@ pub(crate) async fn run(provider: Box<dyn Provider>, endpoint: String, model: St
                 break;
             }
         };
-        let notes_by_id: BTreeMap<String, &ParsedNote> = batch.iter().map(|n| (n.id.clone(), n)).collect();
+        let notes_by_id: BTreeMap<String, &ParsedNote> =
+            batch.iter().map(|n| (n.id.clone(), n)).collect();
         super::dream_progress::applying();
         {
             let _g = store.lock(".lock")?;
@@ -463,7 +591,12 @@ pub(crate) async fn run(provider: Box<dyn Provider>, endpoint: String, model: St
         }
         super::dream_progress::applied(processed, applied);
         if check_text(&parsed.summary, true).is_ok() && !parsed.summary.trim().is_empty() {
-            let s: String = parsed.summary.chars().filter(|c| !c.is_control()).take(400).collect();
+            let s: String = parsed
+                .summary
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(400)
+                .collect();
             let _ = writeln!(log, "- summary: {s}");
             summaries.push(s);
         }
@@ -476,7 +609,11 @@ pub(crate) async fn run(provider: Box<dyn Provider>, endpoint: String, model: St
             st.processed.insert(id.clone());
             let _ = writeln!(log, "- skipped note {id}: {why}");
         }
-        let pending = store.daily_notes().iter().filter(|n| !st.processed.contains(&n.id)).count();
+        let pending = store
+            .daily_notes()
+            .iter()
+            .filter(|n| !st.processed.contains(&n.id))
+            .count();
         if withheld > 0 {
             let _ = writeln!(log, "- withheld: {withheld} environment notes not sent (memory disclosure = general for this endpoint); they stay pending");
         }
@@ -488,7 +625,11 @@ pub(crate) async fn run(provider: Box<dyn Provider>, endpoint: String, model: St
         summary.notes_processed = processed;
         summary.pending = pending;
         summary.withheld = withheld;
-        summary.result = if failure.is_some() { "failed".into() } else { format!("ok, {applied} changes") };
+        summary.result = if failure.is_some() {
+            "failed".into()
+        } else {
+            format!("ok, {applied} changes")
+        };
         summary.failure = failure.clone();
         st.last_run = Some(summary.clone());
         store.save_state(&st)?;
@@ -519,7 +660,7 @@ pub(crate) async fn run(provider: Box<dyn Provider>, endpoint: String, model: St
 
 /// Keep the local log readable over long-running schedules. Take the
 /// log lock independently of the library state and retain recent runs.
- pub(super) fn append_log(store: &Store, text: &str) -> Result<()> {
+pub(super) fn append_log(store: &Store, text: &str) -> Result<()> {
     let _lock = store.lock(".dream-log.lock")?;
     let path = store.root.join("dream-log.md");
     let old = match read_limited(&path, 1024 * 1024) {
@@ -529,7 +670,9 @@ pub(crate) async fn run(provider: Box<dyn Provider>, endpoint: String, model: St
     };
     let combined = old + text;
     let mut start = combined.len().saturating_sub(512 * 1024);
-    while !combined.is_char_boundary(start) { start += 1; }
+    while !combined.is_char_boundary(start) {
+        start += 1;
+    }
     store.replace(&path, &combined[start..])
 }
 
@@ -542,54 +685,100 @@ fn reason(r: &str) -> Result<String> {
     Ok(r.chars().filter(|c| !c.is_control()).take(300).collect())
 }
 
-fn apply(store: &Store, st: &mut State, op: Op, notes: &BTreeMap<String, &ParsedNote>, visible: &BTreeSet<String>, full: bool) -> Result<String> {
+fn apply(
+    store: &Store,
+    st: &mut State,
+    op: Op,
+    notes: &BTreeMap<String, &ParsedNote>,
+    visible: &BTreeSet<String>,
+    full: bool,
+) -> Result<String> {
     let sources_ok = |s: &[String]| -> Result<Vec<String>> {
         if s.is_empty() {
             bail!("no evidence: sources must name notes from this batch");
         }
         s.iter()
-            .map(|id| notes.get(id).map(|n| format!("daily/{}/{}.md#{}", n.date, n.project, n.id)).with_context(|| format!("unknown source note `{id}`")))
+            .map(|id| {
+                notes
+                    .get(id)
+                    .map(|n| format!("daily/{}/{}.md#{}", n.date, n.project, n.id))
+                    .with_context(|| format!("unknown source note `{id}`"))
+            })
             .collect()
     };
     let existing = |id: &str| -> Result<Entry> {
         if !visible.contains(id) {
             bail!("`{id}` is not an entry shown to this run");
         }
-        store.entries("library").into_iter().find(|e| e.id == id).with_context(|| format!("`{id}` no longer exists"))
+        store
+            .entries("library")
+            .into_iter()
+            .find(|e| e.id == id)
+            .with_context(|| format!("`{id}` no longer exists"))
     };
     match op {
-        Op::Create { id, mut draft, sources, reason: r } => {
+        Op::Create {
+            id,
+            mut draft,
+            sources,
+            reason: r,
+        } => {
             let r = reason(&r)?;
             if !valid_id(&id) {
                 bail!("invalid id `{id}`");
             }
-            let kind = draft.validate().map_err(|e| anyhow::anyhow!("create `{id}`: {e}"))?;
+            let kind = draft
+                .validate()
+                .map_err(|e| anyhow::anyhow!("create `{id}`: {e}"))?;
             let srcs = sources_ok(&sources)?;
             if kind == Kind::Environment {
                 if !full {
                     bail!("create `{id}`: environment entries cannot come from a general-disclosure run");
                 }
-                if sources.iter().any(|s| notes.get(s).is_none_or(|n| n.kind != Kind::Environment)) {
+                if sources
+                    .iter()
+                    .any(|s| notes.get(s).is_none_or(|n| n.kind != Kind::Environment))
+                {
                     bail!("create `{id}`: environment entries must come from notes the user approved as environments");
                 }
             }
-            if sources.iter().any(|s| notes.get(s).is_some_and(|n| !n.id_hint.is_empty() && store.forgotten().contains(&n.id_hint))) {
+            if sources.iter().any(|s| {
+                notes.get(s).is_some_and(|n| {
+                    !n.id_hint.is_empty() && store.forgotten().contains(&n.id_hint)
+                })
+            }) {
                 bail!("create `{id}`: evidence belongs to a forgotten entry");
             }
             store.create_entry(st, &id, kind, &draft.render(&id, kind, &srcs, "none"))?;
             Ok(format!("created `{id}` ({}): {r}", kind.as_str()))
         }
-        Op::Merge { id, aliases, tags, projects, sources, reason: r } => {
+        Op::Merge {
+            id,
+            aliases,
+            tags,
+            projects,
+            sources,
+            reason: r,
+        } => {
             let r = reason(&r)?;
             let e = existing(&id)?;
             let srcs = sources_ok(&sources)?;
             let env = e.kind == Kind::Environment;
             let mut text = e.raw.clone();
-            for (key, add) in [("aliases", aliases), ("tags", tags), ("projects", projects), ("sources", srcs)] {
+            for (key, add) in [
+                ("aliases", aliases),
+                ("tags", tags),
+                ("projects", projects),
+                ("sources", srcs),
+            ] {
                 let mut list = e.list(key);
                 for a in add {
                     let a = a.trim().to_string();
-                    if a.is_empty() || a.contains(',') || a.contains('\n') || a.chars().count() > 120 {
+                    if a.is_empty()
+                        || a.contains(',')
+                        || a.contains('\n')
+                        || a.chars().count() > 120
+                    {
                         bail!("merge `{id}`: invalid {key} item");
                     }
                     check_text(&a, env).map_err(|p| anyhow::anyhow!("merge `{id}`: {p}"))?;
@@ -657,11 +846,16 @@ fn guard_cleanup(store: &Store, st: &State, e: &Entry) -> Result<()> {
 
 /// Set one front-matter key, keeping everything else byte-for-byte.
 fn set_meta(raw: &str, key: &str, value: &str) -> Result<String> {
-    let rest = raw.strip_prefix("---\n").context("entry has no front matter")?;
+    let rest = raw
+        .strip_prefix("---\n")
+        .context("entry has no front matter")?;
     let end = rest.find("\n---\n").context("entry has no front matter")?;
     let mut lines: Vec<String> = rest[..end].lines().map(str::to_string).collect();
     let line = format!("{key}: {value}");
-    match lines.iter_mut().find(|l| l.split_once(':').is_some_and(|(k, _)| k.trim() == key)) {
+    match lines
+        .iter_mut()
+        .find(|l| l.split_once(':').is_some_and(|(k, _)| k.trim() == key))
+    {
         Some(l) => *l = line,
         None => lines.push(line),
     }

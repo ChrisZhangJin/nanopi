@@ -98,7 +98,12 @@ impl SteerLedger {
     pub fn preview(&self, max: usize) -> QueuedPreview {
         let inner = self.lock();
         QueuedPreview {
-            shown: inner.entries.iter().take(max).map(|e| e.text.clone()).collect(),
+            shown: inner
+                .entries
+                .iter()
+                .take(max)
+                .map(|e| e.text.clone())
+                .collect(),
             total: inner.entries.len(),
         }
     }

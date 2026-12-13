@@ -250,8 +250,7 @@ pub(super) fn fetch_url(url: String) -> Result<String, String> {
                 let mut stream = resp.bytes_stream();
                 let mut body: Vec<u8> = Vec::new();
                 while let Some(chunk) = stream.next().await {
-                    let chunk =
-                        chunk.map_err(|e| format!("cannot read response body: {e}"))?;
+                    let chunk = chunk.map_err(|e| format!("cannot read response body: {e}"))?;
                     if body.len() + chunk.len() > MAX_HOST_READ_BYTES as usize {
                         return Err(format!(
                             "response too large (> {MAX_HOST_READ_BYTES} bytes)"
@@ -259,8 +258,7 @@ pub(super) fn fetch_url(url: String) -> Result<String, String> {
                     }
                     body.extend_from_slice(&chunk);
                 }
-                String::from_utf8(body)
-                    .map_err(|_| "response body is not valid UTF-8".to_string())
+                String::from_utf8(body).map_err(|_| "response body is not valid UTF-8".to_string())
             }),
         };
         // Receiver gone means the host stopped waiting; nothing to do.

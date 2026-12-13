@@ -9,7 +9,9 @@ use std::path::{Path, PathBuf};
 
 use zeroize::Zeroizing;
 
-use super::{crypto, Choice, ExportOptions, Group, ImportOptions, ImportPlan, Phase, Sections, SnapshotTo};
+use super::{
+    crypto, Choice, ExportOptions, Group, ImportOptions, ImportPlan, Phase, Sections, SnapshotTo,
+};
 
 pub const USAGE: &str = "\
 usage:
@@ -37,14 +39,29 @@ CLI only: --password-stdin reads the password from standard input.";
 #[derive(Debug)]
 pub enum Request {
     /// Writes a new timestamped file in `dir` (the working directory).
-    Export { dir: PathBuf, opts: ExportOptions, password_stdin: bool },
+    Export {
+        dir: PathBuf,
+        opts: ExportOptions,
+        password_stdin: bool,
+    },
     /// `dir` (the working directory) receives any rollback snapshot.
-    Import { file: PathBuf, dir: PathBuf, opts: ImportOptions, dry_run: bool, yes: bool, password_stdin: bool },
+    Import {
+        file: PathBuf,
+        dir: PathBuf,
+        opts: ImportOptions,
+        dry_run: bool,
+        yes: bool,
+        password_stdin: bool,
+    },
 }
 
 fn resolve(path: &str, cwd: &Path) -> PathBuf {
     let p = crate::paths::expand_home(path);
-    if p.is_absolute() { p } else { cwd.join(p) }
+    if p.is_absolute() {
+        p
+    } else {
+        cwd.join(p)
+    }
 }
 
 /// Parse `export …` / `import …` words. Shared by the CLI and the TUI.
@@ -63,7 +80,11 @@ pub fn parse_words(words: &[String], cwd: &Path) -> Result<Request, String> {
         _ => return Err(USAGE.into()),
     };
     while let Some(w) = it.next() {
-        let mut value = |flag: &str| it.next().cloned().ok_or_else(|| format!("{flag} needs a value"));
+        let mut value = |flag: &str| {
+            it.next()
+                .cloned()
+                .ok_or_else(|| format!("{flag} needs a value"))
+        };
         match (w.as_str(), export) {
             ("--only", _) => sections = Sections::parse(&value("--only")?)?,
             ("--password-stdin", _) => stdin = true,
@@ -107,17 +128,30 @@ pub fn parse_words(words: &[String], cwd: &Path) -> Result<Request, String> {
         }
         return Ok(Request::Export {
             dir: cwd.to_owned(),
-            opts: ExportOptions { sections, profiles, skills, include_secrets: secrets },
+            opts: ExportOptions {
+                sections,
+                profiles,
+                skills,
+                include_secrets: secrets,
+            },
             password_stdin: stdin,
         });
     }
     let file = file.ok_or_else(|| format!("missing <FILE>\n{USAGE}"))?;
     // Without --only, import considers every section in the bundle.
-    let sections = if rest.iter().any(|w| w == "--only") { sections } else { Sections::everything() };
+    let sections = if rest.iter().any(|w| w == "--only") {
+        sections
+    } else {
+        Sections::everything()
+    };
     Ok(Request::Import {
         file,
         dir: cwd.to_owned(),
-        opts: ImportOptions { sections, renames, choices },
+        opts: ImportOptions {
+            sections,
+            renames,
+            choices,
+        },
         dry_run,
         yes,
         password_stdin: stdin,
@@ -162,7 +196,16 @@ const CONFIRM_WORD: &str = "import";
 
 impl Prompt {
     pub(crate) fn new(home: &Path, request: Request) -> Self {
-        Self { home: home.to_owned(), request, step: Step::Password, password: None, plan: None, iterations: crypto::DEFAULT_ITERATIONS, stem: None, review: false }
+        Self {
+            home: home.to_owned(),
+            request,
+            step: Step::Password,
+            password: None,
+            plan: None,
+            iterations: crypto::DEFAULT_ITERATIONS,
+            stem: None,
+            review: false,
+        }
     }
 
     /// Review the import plan interactively (TUI) instead of answering
@@ -182,15 +225,29 @@ impl Prompt {
 
     /// The plan, once the bundle is read, when reviewing interactively.
     pub(crate) fn take_review(&mut self) -> Option<ImportPlan> {
-        if self.step == Step::Review { self.plan.take() } else { None }
+        if self.step == Step::Review {
+            self.plan.take()
+        } else {
+            None
+        }
     }
 
     /// Apply a reviewed plan (TUI). Sealing the rollback snapshot uses the
     /// password given for the bundle.
-    pub(crate) fn apply_reviewed(&mut self, plan: ImportPlan, progress: &mut dyn FnMut(Phase)) -> Result<super::ImportReport, String> {
-        let Request::Import { dir, .. } = &self.request else { return Err("internal: not an import".into()) };
+    pub(crate) fn apply_reviewed(
+        &mut self,
+        plan: ImportPlan,
+        progress: &mut dyn FnMut(Phase),
+    ) -> Result<super::ImportReport, String> {
+        let Request::Import { dir, .. } = &self.request else {
+            return Err("internal: not an import".into());
+        };
         let password = self.password.take().unwrap_or_default();
-        let to = SnapshotTo { dir, password: &password, iterations: self.iterations };
+        let to = SnapshotTo {
+            dir,
+            password: &password,
+            iterations: self.iterations,
+        };
         super::apply_import_report(&self.home, plan, &to, progress)
     }
 
@@ -213,7 +270,9 @@ impl Prompt {
 
     pub(crate) fn title(&self) -> &'static str {
         match self.request {
-            Request::Export { .. } => "Backup export · compressed + encrypted into the current directory",
+            Request::Export { .. } => {
+                "Backup export · compressed + encrypted into the current directory"
+            }
             Request::Import { .. } => "Backup import · nothing is written before you confirm",
         }
     }
@@ -221,12 +280,19 @@ impl Prompt {
     pub(crate) fn prompt(&self) -> String {
         match (self.step, &self.request) {
             (Step::Password, Request::Export { .. }) => {
-                format!("New backup password (at least {} characters, input hidden):", crypto::MIN_PASSWORD_CHARS)
+                format!(
+                    "New backup password (at least {} characters, input hidden):",
+                    crypto::MIN_PASSWORD_CHARS
+                )
             }
             (Step::Password, Request::Import { .. }) => "Backup password (input hidden):".into(),
             (Step::ConfirmPassword, _) => "Repeat the password (input hidden):".into(),
-            (Step::Choose(g), _) => format!("{}: skip, merge or overwrite? (Enter = merge)", g.label()),
-            (Step::ConfirmApply, _) => format!("Type `{CONFIRM_WORD}` to apply the plan above (anything else cancels):"),
+            (Step::Choose(g), _) => {
+                format!("{}: skip, merge or overwrite? (Enter = merge)", g.label())
+            }
+            (Step::ConfirmApply, _) => {
+                format!("Type `{CONFIRM_WORD}` to apply the plan above (anything else cancels):")
+            }
             (Step::Review, _) => "Review the import plan.".into(),
         }
     }
@@ -237,8 +303,15 @@ impl Prompt {
     }
 
     /// Like `answer`; long steps report each [`Phase`] as it starts.
-    pub(crate) fn answer_with_progress(&mut self, input: &str, progress: &mut dyn FnMut(Phase)) -> Reply {
-        let fail = |e: String| Reply::Done { lines: vec![format!("backup: {e}")], ok: false };
+    pub(crate) fn answer_with_progress(
+        &mut self,
+        input: &str,
+        progress: &mut dyn FnMut(Phase),
+    ) -> Reply {
+        let fail = |e: String| Reply::Done {
+            lines: vec![format!("backup: {e}")],
+            ok: false,
+        };
         match self.step {
             Step::Password => {
                 let password = Zeroizing::new(input.trim_end_matches(['\r', '\n']).to_owned());
@@ -251,7 +324,13 @@ impl Prompt {
                         self.step = Step::ConfirmPassword;
                         Reply::Ask(Vec::new())
                     }
-                    Request::Import { file, opts, dry_run, yes, .. } => {
+                    Request::Import {
+                        file,
+                        opts,
+                        dry_run,
+                        yes,
+                        ..
+                    } => {
                         let mut plan = match super::read_bundle_with(file, &password, progress)
                             .and_then(|b| super::plan_import(&self.home, b, opts.clone()))
                         {
@@ -287,16 +366,33 @@ impl Prompt {
                     self.step = Step::Password;
                     return Reply::Ask(vec!["backup: the passwords differ; try again.".into()]);
                 }
-                let Request::Export { dir, opts, .. } = &self.request else { unreachable!() };
+                let Request::Export { dir, opts, .. } = &self.request else {
+                    unreachable!()
+                };
                 let stem = self.stem.clone().unwrap_or_else(super::default_stem);
-                match super::export_with_iterations(&self.home, dir, &stem, opts, &first, self.iterations, progress) {
-                    Ok(report) => Reply::Done { lines: report.lines, ok: true },
+                match super::export_with_iterations(
+                    &self.home,
+                    dir,
+                    &stem,
+                    opts,
+                    &first,
+                    self.iterations,
+                    progress,
+                ) {
+                    Ok(report) => Reply::Done {
+                        lines: report.lines,
+                        ok: true,
+                    },
                     Err(e) => fail(e),
                 }
             }
             Step::Choose(g) => {
                 let answer = input.trim();
-                let choice = if answer.is_empty() { Ok(Choice::Merge) } else { Choice::parse(answer) };
+                let choice = if answer.is_empty() {
+                    Ok(Choice::Merge)
+                } else {
+                    Choice::parse(answer)
+                };
                 match (choice, self.plan.as_mut()) {
                     (Ok(c), Some(plan)) => {
                         plan.choose(g, c);
@@ -306,12 +402,20 @@ impl Prompt {
                     (_, None) => fail("internal: no import plan".into()),
                 }
             }
-            Step::Review => Reply::Done { lines: vec!["Backup import cancelled; nothing was written.".into()], ok: false },
+            Step::Review => Reply::Done {
+                lines: vec!["Backup import cancelled; nothing was written.".into()],
+                ok: false,
+            },
             Step::ConfirmApply => {
                 let plan = self.plan.take();
                 match plan {
-                    Some(plan) if input.trim() == CONFIRM_WORD => self.apply(plan, Vec::new(), progress),
-                    _ => Reply::Done { lines: vec!["Backup import cancelled; nothing was written.".into()], ok: false },
+                    Some(plan) if input.trim() == CONFIRM_WORD => {
+                        self.apply(plan, Vec::new(), progress)
+                    }
+                    _ => Reply::Done {
+                        lines: vec!["Backup import cancelled; nothing was written.".into()],
+                        ok: false,
+                    },
                 }
             }
         }
@@ -319,7 +423,12 @@ impl Prompt {
 
     /// Ask about the next undecided group, or show the final plan.
     fn next_choice(&mut self, mut lines: Vec<String>) -> Reply {
-        let Some(plan) = self.plan.as_ref() else { return Reply::Done { lines: vec!["backup: internal: no import plan".into()], ok: false } };
+        let Some(plan) = self.plan.as_ref() else {
+            return Reply::Done {
+                lines: vec!["backup: internal: no import plan".into()],
+                ok: false,
+            };
+        };
         if let Some(g) = plan.undecided().first().copied() {
             lines.extend(plan.group_details(g));
             self.step = Step::Choose(g);
@@ -330,10 +439,21 @@ impl Prompt {
         Reply::Ask(lines)
     }
 
-    fn apply(&mut self, plan: ImportPlan, mut lines: Vec<String>, progress: &mut dyn FnMut(Phase)) -> Reply {
-        let Request::Import { dir, .. } = &self.request else { unreachable!() };
+    fn apply(
+        &mut self,
+        plan: ImportPlan,
+        mut lines: Vec<String>,
+        progress: &mut dyn FnMut(Phase),
+    ) -> Reply {
+        let Request::Import { dir, .. } = &self.request else {
+            unreachable!()
+        };
         let password = self.password.take().unwrap_or_default();
-        let to = SnapshotTo { dir, password: &password, iterations: self.iterations };
+        let to = SnapshotTo {
+            dir,
+            password: &password,
+            iterations: self.iterations,
+        };
         match super::apply_import(&self.home, plan, &to, progress) {
             Ok(done) => {
                 lines.extend(done);
@@ -351,7 +471,10 @@ impl Prompt {
 
 /// Read a line without echo. Requires a terminal.
 fn read_hidden(prompt: &str) -> Result<Zeroizing<String>, String> {
-    use crossterm::{event::{self, Event, KeyCode, KeyEventKind, KeyModifiers}, terminal};
+    use crossterm::{
+        event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
+        terminal,
+    };
     if !io::stdin().is_terminal() {
         return Err("password input needs a terminal (or pass --password-stdin)".into());
     }
@@ -371,9 +494,13 @@ fn read_hidden(prompt: &str) -> Result<Zeroizing<String>, String> {
         match event::read().map_err(|_| "cannot read from the terminal")? {
             Event::Key(k) if k.kind != KeyEventKind::Release => match k.code {
                 KeyCode::Enter => return Ok(secret),
-                KeyCode::Backspace => { secret.pop(); }
+                KeyCode::Backspace => {
+                    secret.pop();
+                }
                 KeyCode::Esc => return Err("cancelled".into()),
-                KeyCode::Char('c' | 'd') if k.modifiers.contains(KeyModifiers::CONTROL) => return Err("cancelled".into()),
+                KeyCode::Char('c' | 'd') if k.modifiers.contains(KeyModifiers::CONTROL) => {
+                    return Err("cancelled".into())
+                }
                 KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) => secret.push(c),
                 _ => {}
             },
@@ -423,7 +550,12 @@ pub fn run_cli(home: &Path, words: &[String]) -> Result<bool, String> {
     let request = parse_words(words, &cwd)?;
     let stdin = match &request {
         Request::Export { password_stdin, .. } => *password_stdin,
-        Request::Import { password_stdin, yes, dry_run, .. } => {
+        Request::Import {
+            password_stdin,
+            yes,
+            dry_run,
+            ..
+        } => {
             if *password_stdin && !*yes && !*dry_run {
                 return Err("with --password-stdin, review with --dry-run first and then pass --yes to apply".into());
             }
@@ -438,7 +570,9 @@ pub fn run_cli(home: &Path, words: &[String]) -> Result<bool, String> {
             .take(crypto::MAX_PASSWORD_BYTES as u64 + 2)
             .read_line(&mut line)
             .map_err(|_| "cannot read the password from stdin")?;
-        Some(Zeroizing::new(line.trim_end_matches(['\r', '\n']).to_owned()))
+        Some(Zeroizing::new(
+            line.trim_end_matches(['\r', '\n']).to_owned(),
+        ))
     } else {
         None
     };
@@ -446,7 +580,10 @@ pub fn run_cli(home: &Path, words: &[String]) -> Result<bool, String> {
     eprintln!("{}", prompt.title());
     // Progress overwrites one stderr line on a terminal; scripts and pipes
     // get only the final summary.
-    let mut progress = TermProgress { live: io::stderr().is_terminal(), shown: false };
+    let mut progress = TermProgress {
+        live: io::stderr().is_terminal(),
+        shown: false,
+    };
     loop {
         let answer = if prompt.masked() {
             match &stdin_password {
@@ -455,25 +592,34 @@ pub fn run_cli(home: &Path, words: &[String]) -> Result<bool, String> {
             }
         } else {
             if !io::stdin().is_terminal() {
-                return Err("confirmation needs a terminal; review with --dry-run, then pass --yes".into());
+                return Err(
+                    "confirmation needs a terminal; review with --dry-run, then pass --yes".into(),
+                );
             }
             eprint!("{} ", prompt.prompt());
             let _ = io::stderr().flush();
             let mut line = String::new();
-            io::stdin().lock().read_line(&mut line).map_err(|_| "cannot read confirmation")?;
+            io::stdin()
+                .lock()
+                .read_line(&mut line)
+                .map_err(|_| "cannot read confirmation")?;
             Zeroizing::new(line)
         };
         let reply = prompt.answer_with_progress(&answer, &mut |phase| progress.show(phase));
         progress.clear();
         match reply {
             Reply::Ask(lines) => {
-                for l in lines { println!("{l}"); }
+                for l in lines {
+                    println!("{l}");
+                }
                 if stdin_password.is_some() && prompt.step == Step::Password {
                     return Err("the password from stdin was rejected".into());
                 }
             }
             Reply::Done { lines, ok } => {
-                for l in lines { println!("{l}"); }
+                for l in lines {
+                    println!("{l}");
+                }
                 return Ok(ok);
             }
         }

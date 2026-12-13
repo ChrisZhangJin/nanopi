@@ -24,8 +24,8 @@ pub(super) fn resolve_readable(cwd: &Path, requested: &str) -> Result<PathBuf, S
     // plugin author can tell the two apart.
     let real = std::fs::canonicalize(&joined)
         .map_err(|e| format!("cannot resolve {}: {e}", joined.display()))?;
-    let real_cwd = std::fs::canonicalize(cwd)
-        .map_err(|e| format!("cannot resolve working directory: {e}"))?;
+    let real_cwd =
+        std::fs::canonicalize(cwd).map_err(|e| format!("cannot resolve working directory: {e}"))?;
 
     if !real.starts_with(&real_cwd) {
         return Err(format!(
@@ -43,8 +43,8 @@ pub(super) fn resolve_readable(cwd: &Path, requested: &str) -> Result<PathBuf, S
     // and hold this plugin's bridge lock for the life of the process.
     // Character devices (`/dev/zero`) are the unbounded-length version
     // of the same problem.
-    let meta = std::fs::metadata(&real)
-        .map_err(|e| format!("cannot stat {}: {e}", real.display()))?;
+    let meta =
+        std::fs::metadata(&real).map_err(|e| format!("cannot stat {}: {e}", real.display()))?;
     if !meta.is_file() {
         return Err(format!("not a regular file: {}", real.display()));
     }

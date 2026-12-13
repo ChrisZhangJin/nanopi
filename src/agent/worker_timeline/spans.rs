@@ -47,7 +47,10 @@ pub(super) fn axes(lines: &[TimelineLine]) -> Axes {
     // supervisor itself keeps shift 0. Without an anchored supervisor (or
     // off Linux) the wall-clock fallback below applies.
     let anchor_offset = |group: &[&TimelineLine]| {
-        group.iter().find_map(|l| l.anchor_mono.map(|a| (as_i64(a) - as_i64(l.mono), as_i64(l.at) - as_i64(l.mono))))
+        group.iter().find_map(|l| {
+            l.anchor_mono
+                .map(|a| (as_i64(a) - as_i64(l.mono), as_i64(l.at) - as_i64(l.mono)))
+        })
     };
     let sup_offset = lines
         .iter()
@@ -64,13 +67,14 @@ pub(super) fn axes(lines: &[TimelineLine]) -> Axes {
         group.sort_by_key(|l| l.seq);
         // Sanity check against the wall clock: a process from another boot
         // (the shared clock restarted) disagrees wildly and is not anchored.
-        let anchored = sup_offset
-            .filter(|(sup, _)| *sup != proc)
-            .and_then(|(_, (sup, sup_wall))| {
-                let (own, own_wall) = anchor_offset(&group)?;
-                let shift = own - sup;
-                ((shift - (own_wall - sup_wall)).abs() <= ANCHOR_TOLERANCE_MS).then_some(shift)
-            });
+        let anchored =
+            sup_offset
+                .filter(|(sup, _)| *sup != proc)
+                .and_then(|(_, (sup, sup_wall))| {
+                    let (own, own_wall) = anchor_offset(&group)?;
+                    let shift = own - sup;
+                    ((shift - (own_wall - sup_wall)).abs() <= ANCHOR_TOLERANCE_MS).then_some(shift)
+                });
         let shift = if let Some(shift) = anchored {
             out.placed.insert(proc);
             shift
@@ -78,7 +82,11 @@ pub(super) fn axes(lines: &[TimelineLine]) -> Axes {
             out.placed.insert(proc);
             // A child's monotone zero sits at wall time `at - mono`; place it
             // between the supervisor's `proc_start` sample and that wall time.
-            match group.iter().find(|l| l.k == Kind::Boot).or_else(|| group.first()) {
+            match group
+                .iter()
+                .find(|l| l.k == Kind::Boot)
+                .or_else(|| group.first())
+            {
                 Some(first) => {
                     let zero_wall = as_i64(first.at) - as_i64(first.mono);
                     as_i64(*start_mono) + zero_wall - as_i64(*start_at)
@@ -116,14 +124,22 @@ pub struct Projection {
 
 impl Projection {
     pub fn new(lines: &[TimelineLine]) -> Self {
-        let supervisors = lines.iter().filter(|l| l.k == Kind::RunStart).map(|l| l.proc).collect();
-        Self { axes: axes(lines), supervisors }
+        let supervisors = lines
+            .iter()
+            .filter(|l| l.k == Kind::RunStart)
+            .map(|l| l.proc)
+            .collect();
+        Self {
+            axes: axes(lines),
+            supervisors,
+        }
     }
 
     /// `mono` of `proc` on the supervisor axis, or `None` when that process
     /// has no reference that places it there.
     pub fn mono(&self, proc: Id, mono: u64) -> Option<i64> {
-        (self.supervisors.contains(&proc) || self.axes.placed.contains(&proc)).then(|| project(&self.axes, proc, mono))
+        (self.supervisors.contains(&proc) || self.axes.placed.contains(&proc))
+            .then(|| project(&self.axes, proc, mono))
     }
 
     /// Whether `proc`'s wall and monotone clocks disagree (a clock jump).
@@ -141,7 +157,10 @@ pub(super) struct Rec<'a> {
 pub(super) fn recs<'a>(lines: &'a [TimelineLine], axes: &Axes) -> Vec<Rec<'a>> {
     let mut out: Vec<Rec<'_>> = lines
         .iter()
-        .map(|line| Rec { line, mono: project(axes, line.proc, line.mono) })
+        .map(|line| Rec {
+            line,
+            mono: project(axes, line.proc, line.mono),
+        })
         .collect();
     out.sort_by(|a, b| a.mono.cmp(&b.mono).then(a.line.seq.cmp(&b.line.seq)));
     out
@@ -150,7 +169,10 @@ pub(super) fn recs<'a>(lines: &'a [TimelineLine], axes: &Axes) -> Vec<Rec<'a>> {
 /// The newest dispatch and the `proc → dispatch` table derived from
 /// `run_start` / `proc_start`. A journal without any dispatch marker (a
 /// worker-only file) yields `None`, meaning "one anonymous dispatch".
-pub(super) fn dispatch_table(lines: &[TimelineLine], axes: &Axes) -> (Option<Id>, HashMap<Id, Option<Id>>) {
+pub(super) fn dispatch_table(
+    lines: &[TimelineLine],
+    axes: &Axes,
+) -> (Option<Id>, HashMap<Id, Option<Id>>) {
     let mut table: HashMap<Id, Option<Id>> = HashMap::new();
     let mut run: Option<(i64, Id)> = None;
     let mut proc: Option<(i64, Id)> = None;
@@ -180,7 +202,11 @@ pub(super) fn dispatch_table(lines: &[TimelineLine], axes: &Axes) -> (Option<Id>
     (run.map(|(_, d)| d).or(proc.map(|(_, d)| d)), table)
 }
 
-pub(super) fn in_dispatch(rec: &Rec<'_>, primary: Option<Id>, table: &HashMap<Id, Option<Id>>) -> bool {
+pub(super) fn in_dispatch(
+    rec: &Rec<'_>,
+    primary: Option<Id>,
+    table: &HashMap<Id, Option<Id>>,
+) -> bool {
     match primary {
         None => true,
         Some(pid) => match rec.line.dispatch {
@@ -347,7 +373,8 @@ pub(super) fn rebuild(recs: &[Rec<'_>]) -> Vec<Span> {
                 } else if let (Some(ph), Some(from)) = (line.ph, line.from_mono) {
                     // `complete()` writes no span id: give it a synthetic one.
                     synthetic += 1;
-                    let mut span = Span::from_line(rec, u32::MAX - synthetic, ph, project_of(rec, from));
+                    let mut span =
+                        Span::from_line(rec, u32::MAX - synthetic, ph, project_of(rec, from));
                     span.end = Some(rec.mono);
                     span.closed = true;
                     span.absorb(line);

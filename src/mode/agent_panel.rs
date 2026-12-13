@@ -50,7 +50,10 @@ struct Ring {
     held: Option<Vec<Recorded>>,
 }
 
-static RING: Mutex<Ring> = Mutex::new(Ring { lines: std::collections::VecDeque::new(), held: None });
+static RING: Mutex<Ring> = Mutex::new(Ring {
+    lines: std::collections::VecDeque::new(),
+    held: None,
+});
 
 fn ring() -> std::sync::MutexGuard<'static, Ring> {
     RING.lock().unwrap_or_else(|e| e.into_inner())
@@ -60,7 +63,11 @@ fn ring() -> std::sync::MutexGuard<'static, Ring> {
 /// to the terminal now (the panel is open; it is held for later).
 pub fn record(line: &Line<'_>, bg: Option<Style>) -> bool {
     let rec = Recorded {
-        spans: line.spans.iter().map(|s| (s.content.to_string(), s.style)).collect(),
+        spans: line
+            .spans
+            .iter()
+            .map(|s| (s.content.to_string(), s.style))
+            .collect(),
         bg,
     };
     let mut r = ring();
@@ -93,7 +100,11 @@ pub fn release() -> Vec<Recorded> {
 /// The last `n` recorded lines, oldest first.
 pub fn recent(n: usize) -> Vec<Recorded> {
     let r = ring();
-    r.lines.iter().skip(r.lines.len().saturating_sub(n)).cloned().collect()
+    r.lines
+        .iter()
+        .skip(r.lines.len().saturating_sub(n))
+        .cloned()
+        .collect()
 }
 
 // ── the panel's view state ───────────────────────────────────────────
@@ -170,8 +181,17 @@ struct TimelineKey {
 }
 
 impl TimelineKey {
-    fn of(dir: &std::path::Path, transcript: &std::path::Path, tab: Tab, worker_ended: bool) -> Self {
-        let stamp = |p: &std::path::Path| std::fs::metadata(p).ok().map(|m| (m.len(), m.modified().ok()));
+    fn of(
+        dir: &std::path::Path,
+        transcript: &std::path::Path,
+        tab: Tab,
+        worker_ended: bool,
+    ) -> Self {
+        let stamp = |p: &std::path::Path| {
+            std::fs::metadata(p)
+                .ok()
+                .map(|m| (m.len(), m.modified().ok()))
+        };
         let journal = || stamp(&dir.join(crate::agent::worker_timeline::FILE));
         match tab {
             Tab::Brief => Self {
@@ -182,9 +202,14 @@ impl TimelineKey {
                 steps: {
                     use crate::agent::brief::{step_file, STEPS_DIR};
                     let steps = dir.join(STEPS_DIR);
-                    std::fs::symlink_metadata(&steps).ok().filter(|m| m.is_dir()).map(|_| {
-                        std::array::from_fn(|i| stamp(&step_file(&steps, i + 1)).unwrap_or((0, None)))
-                    })
+                    std::fs::symlink_metadata(&steps)
+                        .ok()
+                        .filter(|m| m.is_dir())
+                        .map(|_| {
+                            std::array::from_fn(|i| {
+                                stamp(&step_file(&steps, i + 1)).unwrap_or((0, None))
+                            })
+                        })
                 },
                 worker_ended,
                 tab,
@@ -198,7 +223,15 @@ impl TimelineKey {
                 worker_ended,
                 tab,
             },
-            _ => Self { journal: journal(), transcript: stamp(transcript), brief: None, plan: None, steps: None, worker_ended: false, tab },
+            _ => Self {
+                journal: journal(),
+                transcript: stamp(transcript),
+                brief: None,
+                plan: None,
+                steps: None,
+                worker_ended: false,
+                tab,
+            },
         }
     }
 }
@@ -296,8 +329,15 @@ impl PanelView {
             self.model = model;
         }
         // Metadata only on the tick; the files are read when either changed.
-        let stamp = [crate::agent::brief::CACHE_SAMPLE_FILE, crate::agent::brief::CACHE_LIVE_FILE]
-            .map(|f| std::fs::metadata(self.dir.join(f)).ok().map(|m| (m.len(), m.modified().ok())));
+        let stamp = [
+            crate::agent::brief::CACHE_SAMPLE_FILE,
+            crate::agent::brief::CACHE_LIVE_FILE,
+        ]
+        .map(|f| {
+            std::fs::metadata(self.dir.join(f))
+                .ok()
+                .map(|m| (m.len(), m.modified().ok()))
+        });
         if self.cache_seen != Some(stamp) {
             self.cache_seen = Some(stamp);
             let cache = crate::agent::brief::read_cache_sample(&self.dir);
@@ -398,7 +438,10 @@ impl PanelView {
                 Tab::ModelCalls => "model calls",
                 _ => "timeline",
             };
-            self.lines = vec![CardLine { kind: LineKind::Dim, text: format!("  loading {what}…") }];
+            self.lines = vec![CardLine {
+                kind: LineKind::Dim,
+                text: format!("  loading {what}…"),
+            }];
         }
         self.refresh(None);
         self.tab
@@ -461,7 +504,11 @@ const BRIEF_INDENT: usize = 8;
 /// redacted (same helpers as every other view), indentation kept up to
 /// [`BRIEF_INDENT`] columns, length capped at [`BRIEF_LINE_CHARS`].
 fn brief_line(raw: &str) -> String {
-    let indent = raw.chars().take_while(|c| *c == ' ').count().min(BRIEF_INDENT);
+    let indent = raw
+        .chars()
+        .take_while(|c| *c == ' ')
+        .count()
+        .min(BRIEF_INDENT);
     let body = super::agents_strip::redact(&super::agents_strip::sanitize(raw));
     let mut text = format!("{}{}", " ".repeat(indent), body);
     if text.chars().count() > BRIEF_LINE_CHARS {
@@ -483,7 +530,10 @@ pub fn brief_lines(dir: &Path, worker_ended: bool) -> Vec<CardLine> {
     out.push(l(Section, "dispatch brief".into()));
 
     match super::agent_detail::read_head(&dir.join("brief.md"), super::agent_detail::BRIEF_CAP) {
-        None => out.push(l(Dim, "  no archived brief.md for this agent: the dispatch task cannot be shown".into())),
+        None => out.push(l(
+            Dim,
+            "  no archived brief.md for this agent: the dispatch task cannot be shown".into(),
+        )),
         Some((content, cut)) => match super::agent_detail::task_text(&content) {
             None => out.push(l(Dim, "  the archived brief.md holds no task text".into())),
             Some(task) => {
@@ -493,10 +543,19 @@ pub fn brief_lines(dir: &Path, worker_ended: bool) -> Vec<CardLine> {
                     out.push(l(Body, format!("  {}", brief_line(raw))));
                 }
                 if all.len() > BRIEF_MAX_LINES {
-                    out.push(l(Dim, format!("  … {} more line(s) of the task not shown", all.len() - BRIEF_MAX_LINES)));
+                    out.push(l(
+                        Dim,
+                        format!(
+                            "  … {} more line(s) of the task not shown",
+                            all.len() - BRIEF_MAX_LINES
+                        ),
+                    ));
                 }
                 if cut {
-                    out.push(l(Dim, "  (brief.md was cut at the read cap; its tail is not shown)".into()));
+                    out.push(l(
+                        Dim,
+                        "  (brief.md was cut at the read cap; its tail is not shown)".into(),
+                    ));
                 }
             }
         },
@@ -513,22 +572,47 @@ pub fn brief_lines(dir: &Path, worker_ended: bool) -> Vec<CardLine> {
                     crate::agent::brief::estimated_calls_label(plan.estimated_calls)
                 ),
             ));
-            out.push(l(Dim, format!("  progress counts plan steps 1–{}", plan.steps.len())));
+            out.push(l(
+                Dim,
+                format!("  progress counts plan steps 1–{}", plan.steps.len()),
+            ));
             // The current step: the first one not yet submitted.
-            let current = (!worker_ended).then(|| (0..plan.steps.len())
-                .find(|i| submitted & (1 << i) == 0)).flatten();
+            let current = (!worker_ended)
+                .then(|| (0..plan.steps.len()).find(|i| submitted & (1 << i) == 0))
+                .flatten();
             for (g, goal) in plan.goals.iter().enumerate() {
-                let members: Vec<usize> = (0..plan.steps.len()).filter(|&i| plan.steps[i].goal == g + 1).collect();
-                let done = members.iter().filter(|&&i| submitted & (1 << i) != 0).count();
-                out.push(l(Section, format!("  goal {}: {} · {done}/{}", g + 1, brief_line(&goal.goal), members.len())));
-                out.push(l(Dim, format!("    acceptance: {}", brief_line(&goal.acceptance))));
+                let members: Vec<usize> = (0..plan.steps.len())
+                    .filter(|&i| plan.steps[i].goal == g + 1)
+                    .collect();
+                let done = members
+                    .iter()
+                    .filter(|&&i| submitted & (1 << i) != 0)
+                    .count();
+                out.push(l(
+                    Section,
+                    format!(
+                        "  goal {}: {} · {done}/{}",
+                        g + 1,
+                        brief_line(&goal.goal),
+                        members.len()
+                    ),
+                ));
+                out.push(l(
+                    Dim,
+                    format!("    acceptance: {}", brief_line(&goal.acceptance)),
+                ));
                 for i in members {
                     let text = brief_line(&plan.steps[i].text);
                     if submitted & (1 << i) != 0 {
                         // One bounded header read per submitted step.
-                        let (at, first) = crate::agent::brief::step_preview(dir, i + 1).unwrap_or_default();
+                        let (at, first) =
+                            crate::agent::brief::step_preview(dir, i + 1).unwrap_or_default();
                         let at = chrono::DateTime::parse_from_rfc3339(&at)
-                            .map(|t| t.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M:%S").to_string())
+                            .map(|t| {
+                                t.with_timezone(&chrono::Local)
+                                    .format("%Y-%m-%d %H:%M:%S")
+                                    .to_string()
+                            })
                             .unwrap_or_else(|_| "?".into());
                         out.push(l(Body, format!("    ✓ {}. {text} · {at}", i + 1)));
                         if !first.trim().is_empty() {
@@ -542,7 +626,10 @@ pub fn brief_lines(dir: &Path, worker_ended: bool) -> Vec<CardLine> {
                 }
             }
         }
-        None => out.push(l(Dim, "  plan: none supplied with this dispatch (the task above is shown as written)".into())),
+        None => out.push(l(
+            Dim,
+            "  plan: none supplied with this dispatch (the task above is shown as written)".into(),
+        )),
     }
     out
 }
@@ -554,8 +641,15 @@ pub fn split(area: Rect) -> (Rect, Rect) {
     // In u32: `width * 45` overflows u16 above 1456 columns.
     let right_w = (u32::from(area.width) * 45 / 100) as u16;
     let right_w = right_w.max(40).min(area.width.saturating_sub(40));
-    let left = Rect { width: area.width - right_w, ..area };
-    let right = Rect { x: area.x + left.width, width: right_w, ..area };
+    let left = Rect {
+        width: area.width - right_w,
+        ..area
+    };
+    let right = Rect {
+        x: area.x + left.width,
+        width: right_w,
+        ..area
+    };
     (left, right)
 }
 
@@ -596,11 +690,31 @@ fn style_of(kind: LineKind, state: AgentState) -> Style {
 
 /// The panel's title: id, label, state, elapsed, and that it is read-only.
 pub fn title(v: &PanelView, now: Instant) -> String {
-    let secs = v.finished.unwrap_or(now).saturating_duration_since(v.started).as_secs();
-    let label = v.label.as_deref().map(|l| format!(" {l}")).unwrap_or_default();
-    let model = v.model.as_deref().map(|m| format!(" · {}", truncate_to_width(m, 25))).unwrap_or_default();
-    let cache = crate::agent::brief::cache_label(v.cache).map(|c| format!(" · {c}")).unwrap_or_default();
-    format!(" {}{}{model}{cache} · {} · {} · read-only ", v.id, label, v.state.as_str(), format_elapsed(secs))
+    let secs = v
+        .finished
+        .unwrap_or(now)
+        .saturating_duration_since(v.started)
+        .as_secs();
+    let label = v
+        .label
+        .as_deref()
+        .map(|l| format!(" {l}"))
+        .unwrap_or_default();
+    let model = v
+        .model
+        .as_deref()
+        .map(|m| format!(" · {}", truncate_to_width(m, 25)))
+        .unwrap_or_default();
+    let cache = crate::agent::brief::cache_label(v.cache)
+        .map(|c| format!(" · {c}"))
+        .unwrap_or_default();
+    format!(
+        " {}{}{model}{cache} · {} · {} · read-only ",
+        v.id,
+        label,
+        v.state.as_str(),
+        format_elapsed(secs)
+    )
 }
 
 /// Draw the panel into `area` (border included).
@@ -621,10 +735,19 @@ pub fn draw_panel(buf: &mut Buffer, area: Rect, v: &PanelView, now: Instant) {
     // finding each take a row at the top, outside the scrolled content, and
     // disappear with their condition. At least one content row is kept.
     let mut pinned: Vec<(Rect, String, Color)> = Vec::new();
-    for (text, colour) in [(v.tool_expect.as_deref(), Color::Cyan), (v.watch_note.as_deref(), Color::Gray)] {
-        let Some(text) = text.filter(|_| inner.height > 1 && inner.width > 0) else { continue };
+    for (text, colour) in [
+        (v.tool_expect.as_deref(), Color::Cyan),
+        (v.watch_note.as_deref(), Color::Gray),
+    ] {
+        let Some(text) = text.filter(|_| inner.height > 1 && inner.width > 0) else {
+            continue;
+        };
         let row = Rect { height: 1, ..inner };
-        inner = Rect { y: inner.y + 1, height: inner.height - 1, ..inner };
+        inner = Rect {
+            y: inner.y + 1,
+            height: inner.height - 1,
+            ..inner
+        };
         pinned.push((row, truncate_to_width(text, row.width as usize), colour));
     }
     let width = inner.width as usize;
@@ -668,9 +791,16 @@ pub fn draw_panel(buf: &mut Buffer, area: Rect, v: &PanelView, now: Instant) {
     // narrow panel), then the paging keys — spelled out for Mac keyboards,
     // where PageUp/PageDown are Fn+↑/↓.
     let hint = if v.pages_up() > 0 {
-        format!(" Tab: {} · ↑{} page(s) · Shift+↓/PgDn live · Home top · Esc ", v.tab.label(), v.pages_up())
+        format!(
+            " Tab: {} · ↑{} page(s) · Shift+↓/PgDn live · Home top · Esc ",
+            v.tab.label(),
+            v.pages_up()
+        )
     } else {
-        format!(" Tab: {} · PgUp/PgDn (Fn+↑/↓) · Shift+↑/↓ · Home/End · Esc ", v.tab.label())
+        format!(
+            " Tab: {} · PgUp/PgDn (Fn+↑/↓) · Shift+↑/↓ · Home/End · Esc ",
+            v.tab.label()
+        )
     };
     let block = Block::default()
         .borders(Borders::ALL)
@@ -682,7 +812,8 @@ pub fn draw_panel(buf: &mut Buffer, area: Rect, v: &PanelView, now: Instant) {
         .title_bottom(Span::styled(hint, Style::default().fg(Color::DarkGray)));
     block.render(area, buf);
     for (row, text, colour) in pinned {
-        Paragraph::new(Line::from(Span::styled(text, Style::default().fg(colour)))).render(row, buf);
+        Paragraph::new(Line::from(Span::styled(text, Style::default().fg(colour))))
+            .render(row, buf);
     }
     if width > 0 && height > 0 {
         Paragraph::new(rows[top..bottom].to_vec()).render(inner, buf);
@@ -701,7 +832,10 @@ pub fn draw_conversation(buf: &mut Buffer, area: Rect) {
         // Same wrapping as the real scrollback (graphemes, tabs, wide
         // characters, break at spaces), with the record's row background.
         let line = Line::from(
-            rec.spans.iter().map(|(t, st)| Span::styled(t.as_str(), *st)).collect::<Vec<_>>(),
+            rec.spans
+                .iter()
+                .map(|(t, st)| Span::styled(t.as_str(), *st))
+                .collect::<Vec<_>>(),
         );
         rows.extend(
             crate::render::layout::wrap_line(&line, width, rec.bg.unwrap_or_default())
@@ -712,7 +846,11 @@ pub fn draw_conversation(buf: &mut Buffer, area: Rect) {
     let top = rows.len().saturating_sub(height);
     let shown = rows[top..].to_vec();
     let pad = height - shown.len();
-    let area = Rect { y: area.y + pad as u16, height: shown.len() as u16, ..area };
+    let area = Rect {
+        y: area.y + pad as u16,
+        height: shown.len() as u16,
+        ..area
+    };
     Paragraph::new(shown).render(area, buf);
 }
 

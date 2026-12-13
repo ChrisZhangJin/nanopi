@@ -16,7 +16,13 @@ pub(crate) fn dim() -> Style {
 /// `[ label ]`, filled when focused.
 pub(crate) fn button(label: &str, focused: bool, color: Color) -> Span<'static> {
     if focused {
-        Span::styled(format!("[ {label} ]"), Style::default().fg(Color::Black).bg(color).add_modifier(Modifier::BOLD))
+        Span::styled(
+            format!("[ {label} ]"),
+            Style::default()
+                .fg(Color::Black)
+                .bg(color)
+                .add_modifier(Modifier::BOLD),
+        )
     } else {
         Span::styled(format!("[ {label} ]"), Style::default().fg(color))
     }
@@ -25,7 +31,13 @@ pub(crate) fn button(label: &str, focused: bool, color: Color) -> Span<'static> 
 /// Clear `area`, draw ` {tag} ` + `subtitle` on the first row and `hints`
 /// on the last, and return the body between them (`None` when the area
 /// is too small for a body).
-pub(crate) fn frame(buf: &mut Buffer, area: Rect, tag: &str, subtitle: &str, hints: &str) -> Option<Rect> {
+pub(crate) fn frame(
+    buf: &mut Buffer,
+    area: Rect,
+    tag: &str,
+    subtitle: &str,
+    hints: &str,
+) -> Option<Rect> {
     if area.height == 0 || area.width == 0 {
         return None;
     }
@@ -35,16 +47,30 @@ pub(crate) fn frame(buf: &mut Buffer, area: Rect, tag: &str, subtitle: &str, hin
         }
     }
     let title = Line::from(vec![
-        Span::styled(format!(" {tag} "), Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD)),
+        Span::styled(
+            format!(" {tag} "),
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ),
         Span::styled(format!(" {subtitle}"), Style::default().fg(Color::Cyan)),
     ]);
     Paragraph::new(title).render(Rect { height: 1, ..area }, buf);
     if area.height < 3 {
         return None;
     }
-    let hint_area = Rect { y: area.bottom() - 1, height: 1, ..area };
+    let hint_area = Rect {
+        y: area.bottom() - 1,
+        height: 1,
+        ..area
+    };
     Paragraph::new(Line::styled(format!(" {hints}"), dim())).render(hint_area, buf);
-    Some(Rect { y: area.y + 1, height: area.height - 2, ..area })
+    Some(Rect {
+        y: area.y + 1,
+        height: area.height - 2,
+        ..area
+    })
 }
 
 /// First line to show so `cursor_line` stays visible in `visible` rows.

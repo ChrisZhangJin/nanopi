@@ -35,11 +35,18 @@ pub enum Line {
     /// Something wrong with the file as a whole; stands out.
     Warn(String),
     /// A server's row. `summary` is everything after the state badge.
-    Row { name: String, state: ServerState, summary: String },
+    Row {
+        name: String,
+        state: ServerState,
+        summary: String,
+    },
     /// Indented under a row: endpoint or tool names, dim.
     Detail(String),
     /// Indented under a row: why it is not working.
-    Reason { state: ServerState, text: String },
+    Reason {
+        state: ServerState,
+        text: String,
+    },
     Blank,
 }
 
@@ -48,9 +55,13 @@ impl Line {
     pub fn plain(&self) -> String {
         match self {
             Line::Heading(t) | Line::Note(t) | Line::Warn(t) => t.clone(),
-            Line::Row { name, state, summary } => {
-                format!("  {name} [{}] {summary}", state.label()).trim_end().to_string()
-            }
+            Line::Row {
+                name,
+                state,
+                summary,
+            } => format!("  {name} [{}] {summary}", state.label())
+                .trim_end()
+                .to_string(),
             Line::Detail(t) => format!("      {t}"),
             Line::Reason { text, .. } => format!("      {text}"),
             Line::Blank => String::new(),
@@ -107,7 +118,12 @@ pub fn report(input: &Input<'_>) -> Vec<Line> {
         } else {
             out.push(Line::Heading("No MCP servers are active".to_string()));
             for note in input.config_notes {
-                push_wrapped(&mut out, input.width, &format!("mcp.json: {}", one_line(note)), Line::Warn);
+                push_wrapped(
+                    &mut out,
+                    input.width,
+                    &format!("mcp.json: {}", one_line(note)),
+                    Line::Warn,
+                );
             }
         }
         out.push(Line::Blank);
@@ -128,10 +144,21 @@ pub fn report(input: &Input<'_>) -> Vec<Line> {
         );
     }
     for note in input.config_notes {
-        push_wrapped(&mut out, input.width, &format!("mcp.json: {}", one_line(note)), Line::Warn);
+        push_wrapped(
+            &mut out,
+            input.width,
+            &format!("mcp.json: {}", one_line(note)),
+            Line::Warn,
+        );
     }
 
-    let width = input.rows.iter().map(|r| r.name.chars().count()).max().unwrap_or(0).min(24);
+    let width = input
+        .rows
+        .iter()
+        .map(|r| r.name.chars().count())
+        .max()
+        .unwrap_or(0)
+        .min(24);
     for row in input.rows {
         out.push(Line::Row {
             name: format!("{:<width$}", row.name),
@@ -155,7 +182,10 @@ pub fn report(input: &Input<'_>) -> Vec<Line> {
                 _ => reason.clone(),
             };
             for piece in wrap(&text, input.width) {
-                out.push(Line::Reason { state: row.state, text: piece });
+                out.push(Line::Reason {
+                    state: row.state,
+                    text: piece,
+                });
             }
         }
     }
@@ -202,7 +232,12 @@ fn tools_line(row: &ServerStatus) -> Option<String> {
     if row.tool_names.is_empty() {
         return None;
     }
-    let shown = row.tool_names.iter().take(TOOLS_SHOWN).cloned().collect::<Vec<_>>();
+    let shown = row
+        .tool_names
+        .iter()
+        .take(TOOLS_SHOWN)
+        .cloned()
+        .collect::<Vec<_>>();
     let more = row.tool_names.len().saturating_sub(shown.len());
     let mut line = shown.join(", ");
     if more > 0 {
@@ -218,7 +253,10 @@ const INDENT: usize = 6;
 /// continuation lines so a wrapped note does not read as a new row.
 fn push_wrapped(out: &mut Vec<Line>, width: usize, text: &str, make: fn(String) -> Line) {
     for (i, piece) in wrap_at(text, width, 4).into_iter().enumerate() {
-        out.push(make(format!("{}{piece}", if i == 0 { "  " } else { "    " })));
+        out.push(make(format!(
+            "{}{piece}",
+            if i == 0 { "  " } else { "    " }
+        )));
     }
 }
 
@@ -242,7 +280,11 @@ fn wrap_at(text: &str, width: usize, indent: usize) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut cur = String::new();
     for word in text.split(' ').filter(|w| !w.is_empty()) {
-        let need = if cur.is_empty() { 0 } else { cur.chars().count() + 1 };
+        let need = if cur.is_empty() {
+            0
+        } else {
+            cur.chars().count() + 1
+        };
         if !cur.is_empty() && need + word.chars().count() > room {
             out.push(std::mem::take(&mut cur));
         }

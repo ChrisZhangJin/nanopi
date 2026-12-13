@@ -77,12 +77,25 @@ impl AskView {
         let states = questions
             .iter()
             .map(|q| QState {
-                cursor: q.recommended.first().and_then(|r| q.options.iter().position(|o| &o.id == r)).unwrap_or(0),
+                cursor: q
+                    .recommended
+                    .first()
+                    .and_then(|r| q.options.iter().position(|o| &o.id == r))
+                    .unwrap_or(0),
                 picked: vec![false; q.options.len()],
                 ..QState::default()
             })
             .collect();
-        Self { questions, states, page: 0, focus: ReviewButton::Back, confirm_cancel: None, dirty: false, preview_scroll: 0, notice: None }
+        Self {
+            questions,
+            states,
+            page: 0,
+            focus: ReviewButton::Back,
+            confirm_cancel: None,
+            dirty: false,
+            preview_scroll: 0,
+            notice: None,
+        }
     }
 
     pub(crate) fn wanted_height(term_rows: u16, min: u16) -> u16 {
@@ -116,7 +129,13 @@ impl AskView {
             .iter()
             .zip(&self.states)
             .map(|(q, s)| {
-                let selected = q.options.iter().zip(&s.picked).filter(|(_, p)| **p).map(|(o, _)| o.id.clone()).collect();
+                let selected = q
+                    .options
+                    .iter()
+                    .zip(&s.picked)
+                    .filter(|(_, p)| **p)
+                    .map(|(o, _)| o.id.clone())
+                    .collect();
                 let text = s.other.trim();
                 let other = (s.other_on && !text.is_empty()).then(|| text.to_string());
                 (q.id.clone(), Answer { selected, other })
@@ -137,7 +156,12 @@ impl AskView {
                 let mut parts: Vec<String> = a
                     .selected
                     .iter()
-                    .filter_map(|id| q.options.iter().find(|o| &o.id == id).map(|o| o.label.clone()))
+                    .filter_map(|id| {
+                        q.options
+                            .iter()
+                            .find(|o| &o.id == id)
+                            .map(|o| o.label.clone())
+                    })
                     .collect();
                 if let Some(o) = &a.other {
                     parts.push(format!("Other: {o}"));
@@ -169,7 +193,11 @@ impl AskView {
         self.page = page.min(self.questions.len());
         self.preview_scroll = 0;
         if self.on_review() {
-            self.focus = if self.all_answered() { ReviewButton::Submit } else { ReviewButton::Back };
+            self.focus = if self.all_answered() {
+                ReviewButton::Submit
+            } else {
+                ReviewButton::Back
+            };
         }
     }
 
@@ -225,7 +253,9 @@ impl AskView {
     }
 
     pub(crate) fn handle_key(&mut self, k: KeyEvent) -> AskEvent {
-        if k.kind == KeyEventKind::Release || (k.kind == KeyEventKind::Repeat && k.code == KeyCode::Enter) {
+        if k.kind == KeyEventKind::Release
+            || (k.kind == KeyEventKind::Repeat && k.code == KeyCode::Enter)
+        {
             return AskEvent::None;
         }
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
@@ -234,10 +264,14 @@ impl AskView {
         }
         if let Some(discard) = self.confirm_cancel {
             match k.code {
-                KeyCode::Left | KeyCode::Right | KeyCode::Tab | KeyCode::BackTab => self.confirm_cancel = Some(!discard),
+                KeyCode::Left | KeyCode::Right | KeyCode::Tab | KeyCode::BackTab => {
+                    self.confirm_cancel = Some(!discard)
+                }
                 KeyCode::Enter if discard => return AskEvent::Cancel,
                 KeyCode::Char('y') | KeyCode::Char('Y') => return AskEvent::Cancel,
-                KeyCode::Enter | KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => self.confirm_cancel = None,
+                KeyCode::Enter | KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
+                    self.confirm_cancel = None
+                }
                 _ => {}
             }
             return AskEvent::None;
@@ -338,8 +372,13 @@ impl AskView {
                     if self.all_answered() {
                         return AskEvent::Submit(self.answers());
                     }
-                    let gap = (0..self.questions.len()).find(|i| !self.answered(*i)).unwrap_or(0);
-                    self.notice = Some(format!("“{}” needs an answer before submitting", self.questions[gap].title));
+                    let gap = (0..self.questions.len())
+                        .find(|i| !self.answered(*i))
+                        .unwrap_or(0);
+                    self.notice = Some(format!(
+                        "“{}” needs an answer before submitting",
+                        self.questions[gap].title
+                    ));
                     self.go(gap);
                 }
             },
@@ -355,22 +394,45 @@ impl AskView {
         let subtitle = if self.on_review() {
             format!("from the orchestrator · review {n} answer(s)")
         } else {
-            format!("from the orchestrator · {}/{n} {}", self.page + 1, self.questions[self.page].title)
+            format!(
+                "from the orchestrator · {}/{n} {}",
+                self.page + 1,
+                self.questions[self.page].title
+            )
         };
-        let Some(body) = frame(buf, area, "Question", &subtitle, self.hints()) else { return };
+        let Some(body) = frame(buf, area, "Question", &subtitle, self.hints()) else {
+            return;
+        };
         // Page tabs.
         Paragraph::new(self.tabs()).render(Rect { height: 1, ..body }, buf);
         if body.height < 2 {
             return;
         }
-        let body = Rect { y: body.y + 1, height: body.height - 1, ..body };
+        let body = Rect {
+            y: body.y + 1,
+            height: body.height - 1,
+            ..body
+        };
         if let Some(discard) = self.confirm_cancel {
             let lines = vec![
                 Line::raw(""),
-                Line::styled("  Discard your answers and cancel the question?", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
-                Line::styled("  The orchestrator is told the question was cancelled.", dim()),
+                Line::styled(
+                    "  Discard your answers and cancel the question?",
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Line::styled(
+                    "  The orchestrator is told the question was cancelled.",
+                    dim(),
+                ),
                 Line::raw(""),
-                Line::from(vec![Span::raw("  "), button("Keep editing", !discard, Color::Cyan), Span::raw("  "), button("Discard", discard, Color::Red)]),
+                Line::from(vec![
+                    Span::raw("  "),
+                    button("Keep editing", !discard, Color::Cyan),
+                    Span::raw("  "),
+                    button("Discard", discard, Color::Red),
+                ]),
             ];
             Paragraph::new(lines).render(body, buf);
             return;
@@ -402,7 +464,10 @@ impl AskView {
             let mark = if self.answered(i) { "✓" } else { "·" };
             let text = format!(" {mark} {} ", truncate_to_width(&q.title, 20));
             let style = if i == self.page {
-                Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD)
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD)
             } else if self.answered(i) {
                 Style::default().fg(Color::Green)
             } else {
@@ -411,7 +476,14 @@ impl AskView {
             spans.push(Span::styled(text, style));
             spans.push(Span::raw(" "));
         }
-        let style = if self.on_review() { Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD) } else { dim() };
+        let style = if self.on_review() {
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Cyan)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            dim()
+        };
         spans.push(Span::styled(" Review ", style));
         Line::from(spans)
     }
@@ -424,10 +496,30 @@ impl AskView {
         let side = has_preview && body.width >= SIDE_PREVIEW_WIDTH;
         let (list_area, preview_area) = if side {
             let left = body.width * 55 / 100;
-            (Rect { width: left, ..body }, Some(Rect { x: body.x + left, width: body.width - left, ..body }))
+            (
+                Rect {
+                    width: left,
+                    ..body
+                },
+                Some(Rect {
+                    x: body.x + left,
+                    width: body.width - left,
+                    ..body
+                }),
+            )
         } else if has_preview && body.height >= 10 {
             let top = body.height * 3 / 5;
-            (Rect { height: top, ..body }, Some(Rect { y: body.y + top, height: body.height - top, ..body }))
+            (
+                Rect {
+                    height: top,
+                    ..body
+                },
+                Some(Rect {
+                    y: body.y + top,
+                    height: body.height - top,
+                    ..body
+                }),
+            )
         } else {
             (body, None)
         };
@@ -435,12 +527,22 @@ impl AskView {
         let w = list_area.width.saturating_sub(4).max(10) as usize;
         let mut lines: Vec<Line<'static>> = vec![Line::raw("")];
         for l in wrap_plain(&q.question, w) {
-            lines.push(Line::styled(format!("  {l}"), Style::default().add_modifier(Modifier::BOLD)));
+            lines.push(Line::styled(
+                format!("  {l}"),
+                Style::default().add_modifier(Modifier::BOLD),
+            ));
         }
-        let kind = if q.multi_select { "  pick any that apply" } else { "  pick one" };
+        let kind = if q.multi_select {
+            "  pick any that apply"
+        } else {
+            "  pick one"
+        };
         lines.push(Line::styled(kind, dim()));
         if let Some(n) = &self.notice {
-            lines.push(Line::styled(format!("  {n}"), Style::default().fg(Color::Yellow)));
+            lines.push(Line::styled(
+                format!("  {n}"),
+                Style::default().fg(Color::Yellow),
+            ));
         }
         lines.push(Line::raw(""));
         let mut cursor_line = 0;
@@ -455,14 +557,33 @@ impl AskView {
                 (false, true) => "(•)",
                 (false, false) => "( )",
             };
-            let label_style = if on { Style::default().add_modifier(Modifier::BOLD) } else { Style::default() };
+            let label_style = if on {
+                Style::default().add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+            };
             let mut row = vec![
-                Span::styled(if on { " ▸ " } else { "   " }, Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
-                Span::styled(format!("{} {mark} ", i + 1), if s.picked[i] { Style::default().fg(Color::Green) } else { dim() }),
+                Span::styled(
+                    if on { " ▸ " } else { "   " },
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("{} {mark} ", i + 1),
+                    if s.picked[i] {
+                        Style::default().fg(Color::Green)
+                    } else {
+                        dim()
+                    },
+                ),
                 Span::styled(o.label.clone(), label_style),
             ];
             if q.recommended.contains(&o.id) {
-                row.push(Span::styled("  ★ recommended", Style::default().fg(Color::Green)));
+                row.push(Span::styled(
+                    "  ★ recommended",
+                    Style::default().fg(Color::Green),
+                ));
             }
             lines.push(Line::from(row));
             if let Some(d) = &o.description {
@@ -484,9 +605,28 @@ impl AskView {
                 (false, false) => "( )",
             };
             let mut row = vec![
-                Span::styled(if on { " ▸ " } else { "   " }, Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
-                Span::styled(format!("{} {mark} ", i + 1), if s.other_on { Style::default().fg(Color::Green) } else { dim() }),
-                Span::styled("Other: ", if on { Style::default().add_modifier(Modifier::BOLD) } else { Style::default() }),
+                Span::styled(
+                    if on { " ▸ " } else { "   " },
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("{} {mark} ", i + 1),
+                    if s.other_on {
+                        Style::default().fg(Color::Green)
+                    } else {
+                        dim()
+                    },
+                ),
+                Span::styled(
+                    "Other: ",
+                    if on {
+                        Style::default().add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default()
+                    },
+                ),
             ];
             // Keep the end of the text (where typing happens) in view.
             let room = w.saturating_sub(14).max(8);
@@ -508,7 +648,9 @@ impl AskView {
             lines.push(Line::from(row));
         }
         let top = follow(cursor_line, list_area.height as usize);
-        Paragraph::new(lines).scroll((top as u16, 0)).render(list_area, buf);
+        Paragraph::new(lines)
+            .scroll((top as u16, 0))
+            .render(list_area, buf);
 
         if let Some(pa) = preview_area {
             self.draw_preview(buf, pa, side);
@@ -517,23 +659,41 @@ impl AskView {
 
     fn draw_preview(&self, buf: &mut Buffer, area: Rect, side: bool) {
         let q = &self.questions[self.page];
-        let preview = q.options.get(self.states[self.page].cursor).and_then(|o| o.preview.as_deref());
-        let head = if side { "│ Preview" } else { "── Preview ──" };
+        let preview = q
+            .options
+            .get(self.states[self.page].cursor)
+            .and_then(|o| o.preview.as_deref());
+        let head = if side {
+            "│ Preview"
+        } else {
+            "── Preview ──"
+        };
         let edge = if side { "│ " } else { "" };
         let mut lines = vec![Line::styled(head.to_string(), dim())];
         match preview {
-            None => lines.push(Line::styled(format!("{edge}(no preview for this option)"), dim())),
+            None => lines.push(Line::styled(
+                format!("{edge}(no preview for this option)"),
+                dim(),
+            )),
             Some(p) => {
                 let all: Vec<&str> = p.lines().collect();
                 let visible = (area.height as usize).saturating_sub(2).max(1);
                 let start = self.preview_scroll.min(all.len().saturating_sub(1));
-                let width = (area.width as usize).saturating_sub(display_width(edge)).max(1);
+                let width = (area.width as usize)
+                    .saturating_sub(display_width(edge))
+                    .max(1);
                 for l in all.iter().skip(start).take(visible) {
-                    lines.push(Line::from(vec![Span::styled(edge.to_string(), dim()), Span::raw(truncate_to_width(l, width))]));
+                    lines.push(Line::from(vec![
+                        Span::styled(edge.to_string(), dim()),
+                        Span::raw(truncate_to_width(l, width)),
+                    ]));
                 }
                 let rest = all.len().saturating_sub(start + visible);
                 if rest > 0 {
-                    lines.push(Line::styled(format!("{edge}… {rest} more line(s) · PgDn"), dim()));
+                    lines.push(Line::styled(
+                        format!("{edge}… {rest} more line(s) · PgDn"),
+                        dim(),
+                    ));
                 }
             }
         }
@@ -545,24 +705,48 @@ impl AskView {
         let answers = self.answers();
         let mut lines: Vec<Line<'static>> = vec![Line::raw("")];
         for (i, q) in self.questions.iter().enumerate() {
-            lines.push(Line::styled(format!("  {}. {}", i + 1, q.title), Style::default().add_modifier(Modifier::BOLD)));
-            lines.push(Line::styled(format!("     {}", truncate_to_width(q.question.lines().next().unwrap_or(""), w)), dim()));
+            lines.push(Line::styled(
+                format!("  {}. {}", i + 1, q.title),
+                Style::default().add_modifier(Modifier::BOLD),
+            ));
+            lines.push(Line::styled(
+                format!(
+                    "     {}",
+                    truncate_to_width(q.question.lines().next().unwrap_or(""), w)
+                ),
+                dim(),
+            ));
             let a = &answers[&q.id];
             if !self.answered(i) {
-                lines.push(Line::styled("     — not answered", Style::default().fg(Color::Yellow)));
+                lines.push(Line::styled(
+                    "     — not answered",
+                    Style::default().fg(Color::Yellow),
+                ));
                 continue;
             }
             for id in &a.selected {
                 if let Some(o) = q.options.iter().find(|o| &o.id == id) {
-                    lines.push(Line::styled(format!("     → {}", truncate_to_width(&o.label, w)), Style::default().fg(Color::Green)));
+                    lines.push(Line::styled(
+                        format!("     → {}", truncate_to_width(&o.label, w)),
+                        Style::default().fg(Color::Green),
+                    ));
                 }
             }
             if let Some(o) = &a.other {
-                lines.push(Line::styled(format!("     → Other: {}", truncate_to_width(o, w.saturating_sub(7))), Style::default().fg(Color::Green)));
+                lines.push(Line::styled(
+                    format!(
+                        "     → Other: {}",
+                        truncate_to_width(o, w.saturating_sub(7))
+                    ),
+                    Style::default().fg(Color::Green),
+                ));
             }
         }
         lines.push(Line::raw(""));
-        lines.push(Line::styled("  Your answers are sent as choices; they do not approve any action by themselves.", dim()));
+        lines.push(Line::styled(
+            "  Your answers are sent as choices; they do not approve any action by themselves.",
+            dim(),
+        ));
         let mut list = body;
         if body.height >= 2 {
             let buttons = Line::from(vec![
@@ -571,9 +755,24 @@ impl AskView {
                 Span::raw("  "),
                 button("Cancel", self.focus == ReviewButton::Cancel, Color::Red),
                 Span::raw("  "),
-                button("Submit", self.focus == ReviewButton::Submit, if self.all_answered() { Color::Green } else { Color::DarkGray }),
+                button(
+                    "Submit",
+                    self.focus == ReviewButton::Submit,
+                    if self.all_answered() {
+                        Color::Green
+                    } else {
+                        Color::DarkGray
+                    },
+                ),
             ]);
-            Paragraph::new(buttons).render(Rect { y: body.bottom() - 1, height: 1, ..body }, buf);
+            Paragraph::new(buttons).render(
+                Rect {
+                    y: body.bottom() - 1,
+                    height: 1,
+                    ..body
+                },
+                buf,
+            );
             list.height -= 1;
         }
         Paragraph::new(lines).render(list, buf);

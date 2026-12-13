@@ -170,8 +170,7 @@ impl InlineThinkSplitter {
 
             // Still eligible for a leading block: look for the opener.
             if let Some(idx) = self.carry.find(OPEN) {
-                let before_is_whitespace =
-                    self.carry[..idx].chars().all(char::is_whitespace);
+                let before_is_whitespace = self.carry[..idx].chars().all(char::is_whitespace);
                 if before_is_whitespace {
                     let before = self.carry[..idx].to_string();
                     if !before.is_empty() {

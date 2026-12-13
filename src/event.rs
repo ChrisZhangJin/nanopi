@@ -207,7 +207,9 @@ pub struct CacheSample {
 impl Usage {
     pub(crate) fn record_cache_sample(&mut self, sample: Option<CacheSample>) {
         if let Some(sample) = sample {
-            let total = self.cache_sample.get_or_insert(CacheSample { hits: 0, input: 0 });
+            let total = self
+                .cache_sample
+                .get_or_insert(CacheSample { hits: 0, input: 0 });
             total.hits = total.hits.saturating_add(sample.hits);
             total.input = total.input.saturating_add(sample.input);
         }
@@ -217,8 +219,12 @@ impl Usage {
     pub(crate) fn add(&mut self, usage: &Usage) {
         self.input_tokens = self.input_tokens.saturating_add(usage.input_tokens);
         self.output_tokens = self.output_tokens.saturating_add(usage.output_tokens);
-        self.cache_read_tokens = self.cache_read_tokens.saturating_add(usage.cache_read_tokens);
-        self.cache_write_tokens = self.cache_write_tokens.saturating_add(usage.cache_write_tokens);
+        self.cache_read_tokens = self
+            .cache_read_tokens
+            .saturating_add(usage.cache_read_tokens);
+        self.cache_write_tokens = self
+            .cache_write_tokens
+            .saturating_add(usage.cache_write_tokens);
         self.record_cache_sample(usage.cache_sample);
     }
 }
@@ -257,7 +263,11 @@ impl MainUsageLedger {
             cur.model = model.into();
             return;
         }
-        let next = EndpointUsage { account: account.into(), model: model.into(), usage: Usage::default() };
+        let next = EndpointUsage {
+            account: account.into(),
+            model: model.into(),
+            usage: Usage::default(),
+        };
         self.previous.push(std::mem::replace(cur, next));
     }
 
@@ -291,9 +301,18 @@ impl MainUsageLedger {
     /// The active endpoint is always included; idle earlier ones are not.
     pub fn by_endpoint(&self) -> Vec<EndpointUsage> {
         let mut out: Vec<EndpointUsage> = Vec::new();
-        let used = |u: &Usage| u.input_tokens > 0 || u.output_tokens > 0 || u.cache_sample.is_some();
-        for seg in self.previous.iter().filter(|s| used(&s.usage)).chain(std::iter::once(&self.current)) {
-            match out.iter_mut().find(|e| e.account == seg.account && e.model == seg.model) {
+        let used =
+            |u: &Usage| u.input_tokens > 0 || u.output_tokens > 0 || u.cache_sample.is_some();
+        for seg in self
+            .previous
+            .iter()
+            .filter(|s| used(&s.usage))
+            .chain(std::iter::once(&self.current))
+        {
+            match out
+                .iter_mut()
+                .find(|e| e.account == seg.account && e.model == seg.model)
+            {
                 Some(e) => e.usage.add(&seg.usage),
                 None => out.push(seg.clone()),
             }

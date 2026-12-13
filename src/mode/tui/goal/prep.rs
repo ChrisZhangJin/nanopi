@@ -76,7 +76,14 @@ pub(in crate::mode::tui) fn begin_goal_prep(
     // that is going away) must not block this one.
     close_open_ask_user(app);
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-    app.goal_prep = Some(GoalPrep { condition: condition.clone(), preamble, previous, scout, tx, rx });
+    app.goal_prep = Some(GoalPrep {
+        condition: condition.clone(),
+        preamble,
+        previous,
+        scout,
+        tx,
+        rx,
+    });
     let mut lines = vec![(
         format!("◎ goal not set yet — aligning it first: {condition}"),
         Color::Magenta,
@@ -89,7 +96,10 @@ pub(in crate::mode::tui) fn begin_goal_prep(
     ));
     if let Some(g) = app.goal_prep.as_ref().and_then(|p| p.previous.as_ref()) {
         lines.push((
-            format!("  it replaces the goal <{}>: that goal waits, and resumes if you cancel", g.condition),
+            format!(
+                "  it replaces the goal <{}>: that goal waits, and resumes if you cancel",
+                g.condition
+            ),
             Color::DarkGray,
         ));
     }
@@ -103,7 +113,8 @@ pub(in crate::mode::tui) fn begin_goal_prep(
 pub(in crate::mode::tui) fn close_open_ask_user(app: &mut App) -> bool {
     match app.ask_user.take() {
         Some(p) => {
-            p.request.answer(crate::tool::ask_user::AskUserReply::Cancelled);
+            p.request
+                .answer(crate::tool::ask_user::AskUserReply::Cancelled);
             true
         }
         None => false,
@@ -133,15 +144,22 @@ pub(in crate::mode::tui) fn goal_prep_tick(app: &mut App, idle: bool) -> GoalPre
         }
     }
     let Some(outcome) = done else { return out };
-    let Some(prep) = app.goal_prep.take() else { return out };
+    let Some(prep) = app.goal_prep.take() else {
+        return out;
+    };
     use crate::goal::InterviewOutcome;
     match outcome {
         InterviewOutcome::Confirmed(a) => {
             app.goal_gen += 1;
-            let mut g = crate::goal::Goal::new(prep.condition.clone(), usage_tokens(&app.usage), app.goal_gen);
+            let mut g = crate::goal::Goal::new(
+                prep.condition.clone(),
+                usage_tokens(&app.usage),
+                app.goal_gen,
+            );
             g.agreement = Some(a.clone());
             app.goal = Some(g);
-            out.lines.push((format!("◎ goal set: {}", prep.condition), Color::Green));
+            out.lines
+                .push((format!("◎ goal set: {}", prep.condition), Color::Green));
             out.lines.push((
                 "  confirmed — judged after every turn against the agreement · /goal for status · /goal clear to stop"
                     .into(),
@@ -168,15 +186,18 @@ pub(in crate::mode::tui) fn goal_prep_tick(app: &mut App, idle: bool) -> GoalPre
             });
         }
         InterviewOutcome::Cancelled(why) => {
-            out.lines.push((format!("◎ goal not started — {why}"), Color::Yellow));
-            out.lines.extend(restore_previous_goal(app, prep.previous, &prep.condition));
+            out.lines
+                .push((format!("◎ goal not started — {why}"), Color::Yellow));
+            out.lines
+                .extend(restore_previous_goal(app, prep.previous, &prep.condition));
         }
         InterviewOutcome::Unavailable(e) => {
             out.lines.push((
                 format!("◎ goal not started — the alignment interview needs an interactive session: {e}"),
                 Color::Yellow,
             ));
-            out.lines.extend(restore_previous_goal(app, prep.previous, &prep.condition));
+            out.lines
+                .extend(restore_previous_goal(app, prep.previous, &prep.condition));
         }
     }
     out
@@ -199,17 +220,29 @@ pub(in crate::mode::tui) fn restore_previous_goal(
     let condition = g.condition.clone();
     let paused = g.paused.is_some();
     app.goal = Some(g);
-    let mut out = vec![(format!("  the previous goal is still set: {condition}"), Color::Magenta)];
+    let mut out = vec![(
+        format!("  the previous goal is still set: {condition}"),
+        Color::Magenta,
+    )];
     out.push(if paused {
-        ("  it stays paused — send a message to resume, or /goal clear".into(), Color::DarkGray)
+        (
+            "  it stays paused — send a message to resume, or /goal clear".into(),
+            Color::DarkGray,
+        )
     } else {
-        ("  it is set again — send a message to continue it, or /goal clear".into(), Color::DarkGray)
+        (
+            "  it is set again — send a message to continue it, or /goal clear".into(),
+            Color::DarkGray,
+        )
     });
     out
 }
 
 /// Print what an interview step produced.
-pub(in crate::mode::tui) fn print_prep_lines(term: &mut Term, lines: Vec<(String, Color)>) -> Result<()> {
+pub(in crate::mode::tui) fn print_prep_lines(
+    term: &mut Term,
+    lines: Vec<(String, Color)>,
+) -> Result<()> {
     for (l, c) in lines {
         goal_line(term, &l, c)?;
     }
@@ -219,8 +252,12 @@ pub(in crate::mode::tui) fn print_prep_lines(term: &mut Term, lines: Vec<(String
 /// What the conversation already settled, read off the agent's context
 /// without blocking the tick. Read-only; an empty scout when the agent
 /// is busy or absent, which only means the interview asks more.
-pub(in crate::mode::tui) fn goal_scout(agent_slot: &Arc<Mutex<Option<Agent>>>) -> crate::goal::Scout {
-    let Ok(guard) = agent_slot.try_lock() else { return crate::goal::Scout::default() };
+pub(in crate::mode::tui) fn goal_scout(
+    agent_slot: &Arc<Mutex<Option<Agent>>>,
+) -> crate::goal::Scout {
+    let Ok(guard) = agent_slot.try_lock() else {
+        return crate::goal::Scout::default();
+    };
     match guard.as_ref() {
         Some(a) => crate::goal::scout_conversation(&a.context, 12),
         None => crate::goal::Scout::default(),
@@ -231,7 +268,9 @@ pub(in crate::mode::tui) fn goal_scout(agent_slot: &Arc<Mutex<Option<Agent>>>) -
 /// the user is at the keyboard, so a stale "unattended" flag from a
 /// goal turn must not refuse every question.
 pub(in crate::mode::tui) fn spawn_goal_interview(app: &mut App) {
-    let Some(p) = app.goal_prep.as_ref() else { return };
+    let Some(p) = app.goal_prep.as_ref() else {
+        return;
+    };
     app.ask_user_tool.set_unattended(false);
     let tool = app.ask_user_tool.clone();
     let condition = p.condition.clone();
@@ -245,7 +284,11 @@ pub(in crate::mode::tui) fn spawn_goal_interview(app: &mut App) {
 
 /// Called on every tick; prints what the interview reported and hands
 /// back the kickoff prompt once the agreement was confirmed.
-pub(in crate::mode::tui) fn poll_goal_prep(term: &mut Term, app: &mut App, idle: bool) -> Result<Option<String>> {
+pub(in crate::mode::tui) fn poll_goal_prep(
+    term: &mut Term,
+    app: &mut App,
+    idle: bool,
+) -> Result<Option<String>> {
     let tick = goal_prep_tick(app, idle);
     print_prep_lines(term, tick.lines)?;
     Ok(tick.kickoff)
@@ -272,10 +315,18 @@ pub(in crate::mode::tui) fn handle_goal_cmd(
             if let Some(p) = app.goal_prep.take() {
                 close_open_ask_user(app);
                 app.goal_kickoff = None;
-                goal_line(term, &format!("Goal alignment cancelled: {}", p.condition), Color::Magenta)?;
+                goal_line(
+                    term,
+                    &format!("Goal alignment cancelled: {}", p.condition),
+                    Color::Magenta,
+                )?;
             }
             match app.goal.take() {
-                Some(g) => goal_line(term, &format!("Goal cleared: {}", g.condition), Color::Magenta)?,
+                Some(g) => goal_line(
+                    term,
+                    &format!("Goal cleared: {}", g.condition),
+                    Color::Magenta,
+                )?,
                 None => goal_line(term, "No goal set", Color::DarkGray)?,
             }
             Ok(None)
@@ -293,7 +344,11 @@ pub(in crate::mode::tui) fn handle_goal_cmd(
 }
 
 /// Run a `/schedule` command; the lines to print. Pure so it can be tested.
-pub(in crate::mode::tui) fn schedule_cmd_lines(app: &App, cmd: crate::schedule::ScheduleCmd, now: std::time::Instant) -> Vec<String> {
+pub(in crate::mode::tui) fn schedule_cmd_lines(
+    app: &App,
+    cmd: crate::schedule::ScheduleCmd,
+    now: std::time::Instant,
+) -> Vec<String> {
     use crate::schedule::{CancelTarget, ScheduleCmd};
     match cmd {
         ScheduleCmd::List => crate::schedule::status_lines(&app.schedule.pending(), now),
@@ -302,7 +357,11 @@ pub(in crate::mode::tui) fn schedule_cmd_lines(app: &App, cmd: crate::schedule::
             n => vec![format!("⏲ cancelled {n} scheduled task(s)")],
         },
         ScheduleCmd::Cancel(CancelTarget::Id(id)) => match app.schedule.cancel(id) {
-            Some(t) => vec![format!("⏲ cancelled #{}: {}", t.id, t.task.split_whitespace().collect::<Vec<_>>().join(" "))],
+            Some(t) => vec![format!(
+                "⏲ cancelled #{}: {}",
+                t.id,
+                t.task.split_whitespace().collect::<Vec<_>>().join(" ")
+            )],
             None => vec![format!("No scheduled task #{id} (see /schedule)")],
         },
     }

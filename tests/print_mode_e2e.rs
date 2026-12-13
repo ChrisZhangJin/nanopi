@@ -200,9 +200,7 @@ fn tool_call_delta(index: u32, id: &str, name: &str, arguments: &str) -> String 
 /// and then nothing runs — which is exactly what this fixture did
 /// before the field was added.
 fn finish(reason: &str) -> String {
-    format!(
-        r#"{{"id":"x","choices":[{{"index":0,"delta":{{}},"finish_reason":"{reason}"}}]}}"#
-    )
+    format!(r#"{{"id":"x","choices":[{{"index":0,"delta":{{}},"finish_reason":"{reason}"}}]}}"#)
 }
 
 fn delta(field: &str, text: &str) -> String {
@@ -243,12 +241,16 @@ fn named_account_starts_print_mode_without_flat_endpoint_fields() {
     let cwd = tempfile::tempdir().unwrap();
     std::fs::write(
         home.path().join("accounts.toml"),
-        format!("[accounts.local]\nbase_url='http://127.0.0.1:{port}'\nkey_env='TEST_ACCOUNT_KEY'\n"),
-    ).unwrap();
+        format!(
+            "[accounts.local]\nbase_url='http://127.0.0.1:{port}'\nkey_env='TEST_ACCOUNT_KEY'\n"
+        ),
+    )
+    .unwrap();
     std::fs::write(
         home.path().join("config.toml"),
         "[orchestrator]\nmodel='local/org/test-model'\n",
-    ).unwrap();
+    )
+    .unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_nanopi"))
         .current_dir(cwd.path())
         .env("NANOPI_HOME", home.path())
@@ -257,8 +259,15 @@ fn named_account_starts_print_mode_without_flat_endpoint_fields() {
         .env_remove("OPENAI_MODEL")
         .env_remove("OPENAI_BASE_URL")
         .env_remove("OPENAI_API_KEY")
-        .args(["-p", "--no-hooks", "--no-skills", "--no-context-files", "test"])
-        .output().unwrap();
+        .args([
+            "-p",
+            "--no-hooks",
+            "--no-skills",
+            "--no-context-files",
+            "test",
+        ])
+        .output()
+        .unwrap();
     assert!(out.status.success());
     assert!(strip_sgr(&String::from_utf8_lossy(&out.stdout)).contains("named-account-ok"));
 }
@@ -605,12 +614,7 @@ fn inline_think_excluded_from_json_envelope() {
         finish("stop"),
     ]);
 
-    let out = run_p_with_provider(
-        port,
-        "xiaomi",
-        "",
-        &["--output", "json", "greet Tom"],
-    );
+    let out = run_p_with_provider(port, "xiaomi", "", &["--output", "json", "greet Tom"]);
     let v: serde_json::Value =
         serde_json::from_str(out.trim()).unwrap_or_else(|e| panic!("not JSON: {e}\n{out}"));
 
@@ -689,12 +693,7 @@ fn inline_think_tags_false_disables_splitting_even_for_leading_block() {
         finish("stop"),
     ]);
 
-    let out = run_p_with_provider(
-        port,
-        "xiaomi",
-        "inline_think_tags = false",
-        &["greet Tom"],
-    );
+    let out = run_p_with_provider(port, "xiaomi", "inline_think_tags = false", &["greet Tom"]);
 
     assert!(
         out.contains("<think>reasoning</think>"),
@@ -836,8 +835,8 @@ fn no_session_leaves_no_session_file_behind() {
     let stdout = strip_sgr(&String::from_utf8_lossy(&out.stdout));
 
     // The envelope still carries the exchange.
-    let v: serde_json::Value = serde_json::from_str(stdout.trim())
-        .unwrap_or_else(|e| panic!("not JSON: {e}\n{stdout}"));
+    let v: serde_json::Value =
+        serde_json::from_str(stdout.trim()).unwrap_or_else(|e| panic!("not JSON: {e}\n{stdout}"));
     let has_answer = v
         .get("messages")
         .and_then(|m| m.as_array())
@@ -864,8 +863,10 @@ fn no_session_leaves_no_session_file_behind() {
 #[test]
 fn no_session_rejects_incompatible_resume_flags() {
     for flag in ["--continue", "--fork=abc", "--session=abc"] {
-        let dir = std::env::temp_dir()
-            .join(format!("nanopi-p-e2e-nosession-bad{}", flag.replace(['-', '='], "")));
+        let dir = std::env::temp_dir().join(format!(
+            "nanopi-p-e2e-nosession-bad{}",
+            flag.replace(['-', '='], "")
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("tmp cwd");
 
@@ -1096,12 +1097,22 @@ fn session_file_resume_appends_and_replays_history() {
 
 #[test]
 fn json_envelope_reports_account_usage_and_provider_error_kind() {
-    let port = spawn_sse_server(vec![delta("content", "ok"), finish_with_usage("stop", 7, 3)]);
+    let port = spawn_sse_server(vec![
+        delta("content", "ok"),
+        finish_with_usage("stop", 7, 3),
+    ]);
     let dir = fresh_dir("envelope-usage", port);
     let (status, v, stderr) = run_child(&dir, port, &["--account", "fixture", "go"], &[]);
     assert!(status.success(), "{stderr}");
-    assert_eq!((v["account"].as_str(), v["usage"]["input_tokens"].as_u64(), v["usage"]["output_tokens"].as_u64()),
-        (Some("fixture"), Some(7), Some(3)), "{v}");
+    assert_eq!(
+        (
+            v["account"].as_str(),
+            v["usage"]["input_tokens"].as_u64(),
+            v["usage"]["output_tokens"].as_u64()
+        ),
+        (Some("fixture"), Some(7), Some(3)),
+        "{v}"
+    );
     assert!(v.get("error_kind").is_none());
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1118,8 +1129,15 @@ fn json_envelope_reports_account_usage_and_provider_error_kind() {
     let dir = fresh_dir("envelope-auth", port);
     let (status, v, stderr) = run_child(&dir, port, &["--account", "fixture", "go"], &[]);
     assert_eq!(status.code(), Some(1), "{stderr}");
-    assert_eq!((v["status"].as_str(), v["error_kind"].as_str(), v["finish_reason"].as_str()),
-        (Some("failed"), Some("auth"), Some("error")), "{v}");
+    assert_eq!(
+        (
+            v["status"].as_str(),
+            v["error_kind"].as_str(),
+            v["finish_reason"].as_str()
+        ),
+        (Some("failed"), Some("auth"), Some("error")),
+        "{v}"
+    );
     assert!(!v.to_string().contains("not-a-real-key"));
 }
 
@@ -1162,7 +1180,11 @@ fn tools_allowlist_agent_strips_agent_and_denies_unlisted_in_band() {
     ]);
     let dir = fresh_dir("agentallow", port);
     let brief = dir.join("brief.md");
-    std::fs::write(&brief, "# Brief\n\n## Task\n\ngo\n\n<!-- nanopi:amendments -->\n").unwrap();
+    std::fs::write(
+        &brief,
+        "# Brief\n\n## Task\n\ngo\n\n<!-- nanopi:amendments -->\n",
+    )
+    .unwrap();
     let (status, v, stderr) = run_child(
         &dir,
         port,
@@ -1177,7 +1199,11 @@ fn tools_allowlist_agent_strips_agent_and_denies_unlisted_in_band() {
     );
     assert!(status.success(), "{stderr}");
     assert_eq!(v["agent_id"], "a1", "{v}");
-    assert_eq!(v["report_path"], dir.join("report.md").to_str().unwrap(), "{v}");
+    assert_eq!(
+        v["report_path"],
+        dir.join("report.md").to_str().unwrap(),
+        "{v}"
+    );
     let msgs = v["messages"].as_array().unwrap();
     let tool = msgs
         .iter()
@@ -1212,7 +1238,10 @@ fn unreadable_brief_fails_without_calling_model() {
     let (status, v, stderr) = run_child(&dir, port, &["--brief", missing.to_str().unwrap()], &[]);
     assert_eq!(status.code(), Some(1), "{stderr}");
     assert_eq!(v["status"], "failed", "{v}");
-    assert!(v["error"].as_str().unwrap().contains("cannot read brief"), "{v}");
+    assert!(
+        v["error"].as_str().unwrap().contains("cannot read brief"),
+        "{v}"
+    );
     assert!(log.lock().unwrap().is_empty(), "model must not be called");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1249,7 +1278,9 @@ fn brief_task_is_sent_as_the_user_task() {
     assert_eq!(v["status"], "completed", "{v}");
     let reqs = log.lock().unwrap().clone();
     assert!(
-        req_user_texts(&reqs[0]).join("\n").contains("BRIEF-TASK-TEXT"),
+        req_user_texts(&reqs[0])
+            .join("\n")
+            .contains("BRIEF-TASK-TEXT"),
         "{}",
         reqs[0]
     );
@@ -1376,7 +1407,10 @@ fn brief_report_on_limit_has_no_self_check() {
     assert_eq!(v["status"], "limit_reached", "{v}");
     assert_eq!(log.lock().unwrap().len(), 1, "no self-check after a limit");
     let r = std::fs::read_to_string(b.parent().unwrap().join("report.md")).expect("report.md");
-    assert!(r.contains("limit_reached") && r.contains("## Checklist"), "{r}");
+    assert!(
+        r.contains("limit_reached") && r.contains("## Checklist"),
+        "{r}"
+    );
     assert!(r.contains("- [ ] checklist missing"), "{r}");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1578,10 +1612,7 @@ fn spawn_p(dir: &std::path::Path, port: u16, args: &[&str]) -> std::process::Chi
         .expect("spawn nanopi -p")
 }
 
-fn wait_with_deadline(
-    child: &mut std::process::Child,
-    secs: u64,
-) -> std::process::ExitStatus {
+fn wait_with_deadline(child: &mut std::process::Child, secs: u64) -> std::process::ExitStatus {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
     loop {
         if let Some(s) = child.try_wait().expect("try_wait") {
@@ -1639,7 +1670,10 @@ fn background_report_starts_new_turn_when_idle() {
             .map(|c| c.contains("ack: child finished"))
             .unwrap_or(false)
     });
-    assert!(has_ack, "the extra turn's reply must be in the transcript: {v}");
+    assert!(
+        has_ack,
+        "the extra turn's reply must be in the transcript: {v}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1811,9 +1845,9 @@ fn continue_agent_from_earlier_print_process() {
     let parent_turn = std::sync::atomic::AtomicUsize::new(0);
     let port = spawn_sse_server_routing(move |req| {
         let v: serde_json::Value = serde_json::from_str(req).unwrap_or_default();
-        let is_parent = v["tools"].as_array().is_some_and(|tools| {
-            tools.iter().any(|t| t["function"]["name"] == "agent")
-        });
+        let is_parent = v["tools"]
+            .as_array()
+            .is_some_and(|tools| tools.iter().any(|t| t["function"]["name"] == "agent"));
         if is_parent {
             // Two turns per `nanopi -p`: its tool call, then its own
             // final answer.
@@ -1850,8 +1884,7 @@ fn continue_agent_from_earlier_print_process() {
     let dir = fresh_dir("ctl06-join", port);
 
     // Process 1: dispatch and finish a1.
-    let (status1, v1, stderr1) =
-        run_child(&dir, port, &["start"], &[("NANOPI_RUN_ID", run_id)]);
+    let (status1, v1, stderr1) = run_child(&dir, port, &["start"], &[("NANOPI_RUN_ID", run_id)]);
     assert!(status1.success(), "process 1 failed: {stderr1}\n{v1}");
     assert_eq!(v1["status"], "completed", "{v1}");
 
@@ -1878,8 +1911,7 @@ fn continue_agent_from_earlier_print_process() {
     // Process 2: a brand-new `nanopi` process, same run id, continues a1
     // via `send_message` — this is the CTL-06 gap: a1 is not in this
     // process's in-memory registry, only on disk.
-    let (status2, v2, stderr2) =
-        run_child(&dir, port, &["continue"], &[("NANOPI_RUN_ID", run_id)]);
+    let (status2, v2, stderr2) = run_child(&dir, port, &["continue"], &[("NANOPI_RUN_ID", run_id)]);
     assert!(status2.success(), "process 2 failed: {stderr2}\n{v2}");
     assert_eq!(v2["status"], "completed", "{v2}");
 
@@ -1913,9 +1945,9 @@ fn continue_agent_from_earlier_print_process() {
         .map(|e| e.path())
         .filter(|p| {
             p.is_file()
-                && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
-                    n.starts_with("report-continued-") && n.ends_with(".md")
-                })
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("report-continued-") && n.ends_with(".md"))
         })
         .collect();
     assert_eq!(

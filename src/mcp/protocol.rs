@@ -129,7 +129,12 @@ pub struct Request {
 
 impl Request {
     pub fn new(id: impl Into<RequestId>, method: &str, params: Option<Value>) -> Self {
-        Self { jsonrpc: JsonRpcVersion, id: id.into(), method: method.to_string(), params }
+        Self {
+            jsonrpc: JsonRpcVersion,
+            id: id.into(),
+            method: method.to_string(),
+            params,
+        }
     }
 }
 
@@ -147,7 +152,11 @@ pub struct Notification {
 
 impl Notification {
     pub fn new(method: &str, params: Option<Value>) -> Self {
-        Self { jsonrpc: JsonRpcVersion, method: method.to_string(), params }
+        Self {
+            jsonrpc: JsonRpcVersion,
+            method: method.to_string(),
+            params,
+        }
     }
 }
 
@@ -259,7 +268,12 @@ impl From<Response> for WireResponse {
             ResponsePayload::Result(v) => (Some(v), None),
             ResponsePayload::Error(e) => (None, Some(e)),
         };
-        Self { jsonrpc: JsonRpcVersion, id: r.id, result, error }
+        Self {
+            jsonrpc: JsonRpcVersion,
+            id: r.id,
+            result,
+            error,
+        }
     }
 }
 
@@ -453,7 +467,10 @@ pub struct CallToolParams {
 
 impl CallToolParams {
     pub fn new(name: &str, arguments: Map<String, Value>) -> Self {
-        Self { name: name.to_string(), arguments }
+        Self {
+            name: name.to_string(),
+            arguments,
+        }
     }
 }
 

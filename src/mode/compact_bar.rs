@@ -42,7 +42,11 @@ const DIM: Color = Color::DarkGray;
 const QUEUE: Color = Color::Indexed(179);
 
 fn ramp(i: usize, n: usize) -> Color {
-    let k = if n <= 1 { 0 } else { i.min(n - 1) * (RAMP.len() - 1) / (n - 1) };
+    let k = if n <= 1 {
+        0
+    } else {
+        i.min(n - 1) * (RAMP.len() - 1) / (n - 1)
+    };
     Color::Indexed(RAMP[k])
 }
 
@@ -69,7 +73,12 @@ fn tokens(chars: usize) -> String {
 
 /// The bar's cells: `(symbol, style)` for `width` columns.
 /// `frac == None` draws the indeterminate comet.
-pub fn bar_cells(width: usize, frac: Option<f64>, done: bool, ms: u128) -> Vec<(&'static str, Style)> {
+pub fn bar_cells(
+    width: usize,
+    frac: Option<f64>,
+    done: bool,
+    ms: u128,
+) -> Vec<(&'static str, Style)> {
     let mut cells = vec![("░", Style::default().fg(TRACK)); width];
     if width == 0 {
         return cells;
@@ -90,10 +99,20 @@ pub fn bar_cells(width: usize, frac: Option<f64>, done: bool, ms: u128) -> Vec<(
         } else {
             let period = 2 * span;
             let t = t % period;
-            if t <= span { t } else { period - t }
+            if t <= span {
+                t
+            } else {
+                period - t
+            }
         };
         for j in 0..len {
-            let sym = if j == 0 || j + 1 == len { "▒" } else if j == 1 || j + 2 == len { "▓" } else { "█" };
+            let sym = if j == 0 || j + 1 == len {
+                "▒"
+            } else if j == 1 || j + 2 == len {
+                "▓"
+            } else {
+                "█"
+            };
             cells[pos + j] = (sym, Style::default().fg(ramp(pos + j, width)));
         }
         return cells;
@@ -122,12 +141,23 @@ fn spans_width(spans: &[Span]) -> usize {
 }
 
 /// Draw the panel into `area` (up to [`HEIGHT`] rows are used, bottom-aligned).
-pub fn draw(buf: &mut Buffer, area: Rect, p: &Progress, now: Instant, n: usize, last_queued: Option<&str>) {
+pub fn draw(
+    buf: &mut Buffer,
+    area: Rect,
+    p: &Progress,
+    now: Instant,
+    n: usize,
+    last_queued: Option<&str>,
+) {
     if area.width < 10 || area.height == 0 {
         return;
     }
     let h = area.height.min(HEIGHT);
-    let area = Rect { y: area.y + area.height - h, height: h, ..area };
+    let area = Rect {
+        y: area.y + area.height - h,
+        height: h,
+        ..area
+    };
     let width = area.width as usize;
     let ms = now.saturating_duration_since(p.started).as_millis();
     let done = p.phase == Phase::Done;
@@ -135,12 +165,30 @@ pub fn draw(buf: &mut Buffer, area: Rect, p: &Progress, now: Instant, n: usize, 
 
     // ── Row 1: title, bar, percent, clock ────────────────────────────
     let head = if done {
-        vec![Span::styled(" ✓ ", Style::default().fg(GREEN).add_modifier(Modifier::BOLD)),
-             Span::styled("Context compacted ", Style::default().fg(GREEN).add_modifier(Modifier::BOLD))]
+        vec![
+            Span::styled(
+                " ✓ ",
+                Style::default().fg(GREEN).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "Context compacted ",
+                Style::default().fg(GREEN).add_modifier(Modifier::BOLD),
+            ),
+        ]
     } else {
         vec![
-            Span::styled(format!(" {} ", spinner(ms)), Style::default().fg(ramp((ms / 120) as usize % RAMP.len(), RAMP.len())).add_modifier(Modifier::BOLD)),
-            Span::styled("Compacting context ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                format!(" {} ", spinner(ms)),
+                Style::default()
+                    .fg(ramp((ms / 120) as usize % RAMP.len(), RAMP.len()))
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "Compacting context ",
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
         ]
     };
     let pct = match frac {
@@ -148,8 +196,16 @@ pub fn draw(buf: &mut Buffer, area: Rect, p: &Progress, now: Instant, n: usize, 
         None => format!(" {:<4}", ".".repeat((ms / 300) as usize % 4)),
     };
     let tail = vec![
-        Span::styled(pct, Style::default().fg(if done { GREEN } else { Color::White }).add_modifier(Modifier::BOLD)),
-        Span::styled(format!("  {}", fmt_elapsed(p.elapsed(now))), Style::default().fg(DIM)),
+        Span::styled(
+            pct,
+            Style::default()
+                .fg(if done { GREEN } else { Color::White })
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!("  {}", fmt_elapsed(p.elapsed(now))),
+            Style::default().fg(DIM),
+        ),
     ];
     let mut head = head;
     let mut bar_w = width.saturating_sub(spans_width(&head) + spans_width(&tail) + 2 + 1);
@@ -187,7 +243,14 @@ pub fn draw(buf: &mut Buffer, area: Rect, p: &Progress, now: Instant, n: usize, 
                 ("●", Style::default().fg(GREEN))
             } else if k == current && p.section.is_some() {
                 let pulse = (ms / 400) % 2 == 0;
-                ("◉", Style::default().fg(if pulse { Color::Indexed(213) } else { Color::Indexed(51) }))
+                (
+                    "◉",
+                    Style::default().fg(if pulse {
+                        Color::Indexed(213)
+                    } else {
+                        Color::Indexed(51)
+                    }),
+                )
             } else {
                 ("○", Style::default().fg(TRACK))
             };
@@ -196,13 +259,21 @@ pub fn draw(buf: &mut Buffer, area: Rect, p: &Progress, now: Instant, n: usize, 
     };
     match p.phase {
         Phase::Waiting => {
-            row2.push(Span::styled(format!("{} waiting for the model", spinner(ms)), Style::default().fg(Color::Cyan)));
+            row2.push(Span::styled(
+                format!("{} waiting for the model", spinner(ms)),
+                Style::default().fg(Color::Cyan),
+            ));
             row2.push(sep());
             row2.push(Span::styled("○ rebuild", Style::default().fg(DIM)));
         }
         Phase::Writing => {
             let name = p.section_name().unwrap_or("Summary");
-            row2.push(Span::styled(format!("✎ {name}"), Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)));
+            row2.push(Span::styled(
+                format!("✎ {name}"),
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ));
             dots(&mut row2, false);
             row2.push(Span::styled(
                 format!(" {}/{}", p.section.map_or(0, |s| s + 1), SECTIONS.len()),
@@ -218,7 +289,10 @@ pub fn draw(buf: &mut Buffer, area: Rect, p: &Progress, now: Instant, n: usize, 
             if done {
                 row2.push(Span::styled("✓ saved", ok));
             } else {
-                row2.push(Span::styled(format!("{} rebuilding", spinner(ms)), Style::default().fg(Color::Yellow)));
+                row2.push(Span::styled(
+                    format!("{} rebuilding", spinner(ms)),
+                    Style::default().fg(Color::Yellow),
+                ));
             }
         }
     }
@@ -236,10 +310,20 @@ pub fn draw(buf: &mut Buffer, area: Rect, p: &Progress, now: Instant, n: usize, 
             } else {
                 0
             };
-            let via = if p.used_llm { "" } else { " · truncated (no summary)" };
+            let via = if p.used_llm {
+                ""
+            } else {
+                " · truncated (no summary)"
+            };
             vec![
-                Span::styled(format!("~{} → {} tokens ", tokens(p.chars_before), tokens(after)), Style::default().fg(Color::White)),
-                Span::styled(format!("(−{saved}%)"), Style::default().fg(GREEN).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    format!("~{} → {} tokens ", tokens(p.chars_before), tokens(after)),
+                    Style::default().fg(Color::White),
+                ),
+                Span::styled(
+                    format!("(−{saved}%)"),
+                    Style::default().fg(GREEN).add_modifier(Modifier::BOLD),
+                ),
                 Span::styled(via.to_string(), Style::default().fg(DIM)),
             ]
         }
@@ -256,14 +340,33 @@ pub fn draw(buf: &mut Buffer, area: Rect, p: &Progress, now: Instant, n: usize, 
     };
     row3.extend(stats);
     if let Some(last) = last_queued {
-        let what = if n == 1 { "message".to_string() } else { format!("{n} messages") };
-        let verb = if done { format!("⏎ sending {what}") } else if n == 1 { "⏎ 1 queued".to_string() } else { format!("⏎ {n} queued") };
+        let what = if n == 1 {
+            "message".to_string()
+        } else {
+            format!("{n} messages")
+        };
+        let verb = if done {
+            format!("⏎ sending {what}")
+        } else if n == 1 {
+            "⏎ 1 queued".to_string()
+        } else {
+            format!("⏎ {n} queued")
+        };
         row3.push(Span::styled("  ·  ", Style::default().fg(DIM)));
-        row3.push(Span::styled(verb, Style::default().fg(QUEUE).add_modifier(Modifier::BOLD)));
+        row3.push(Span::styled(
+            verb,
+            Style::default().fg(QUEUE).add_modifier(Modifier::BOLD),
+        ));
         let room = width.saturating_sub(spans_width(&row3) + 4);
         if room >= 8 {
             let first_line = last.lines().next().unwrap_or("");
-            row3.push(Span::styled(format!(": “{}”", truncate_to_width(&super::agents_strip::sanitize(first_line), room)), Style::default().fg(QUEUE)));
+            row3.push(Span::styled(
+                format!(
+                    ": “{}”",
+                    truncate_to_width(&super::agents_strip::sanitize(first_line), room)
+                ),
+                Style::default().fg(QUEUE),
+            ));
         }
     }
     buf.set_line(area.x, area.y + 2, &Line::from(row3), area.width);
@@ -278,13 +381,22 @@ pub const DREAM_HEIGHT: u16 = 2;
 ///  ⠹ Dream · claude-opus-5-5 · 3 notes · unprocessed notes        12.4s
 ///    ▕██████▊░░░░░░░░░░░░░░░░░▏ asking the model · call 1 of 3 · 2 changes
 /// ```
-pub fn draw_dream(buf: &mut Buffer, area: Rect, p: &crate::memory::dream_progress::Progress, now: Instant) {
+pub fn draw_dream(
+    buf: &mut Buffer,
+    area: Rect,
+    p: &crate::memory::dream_progress::Progress,
+    now: Instant,
+) {
     use crate::memory::dream_progress::Phase;
     if area.width < 20 || area.height == 0 {
         return;
     }
     let h = area.height.min(DREAM_HEIGHT);
-    let area = Rect { y: area.y + area.height - h, height: h, ..area };
+    let area = Rect {
+        y: area.y + area.height - h,
+        height: h,
+        ..area
+    };
     let width = area.width as usize;
     let ms = now.saturating_duration_since(p.started).as_millis();
     let dim = Style::default().fg(DIM);
@@ -295,8 +407,18 @@ pub fn draw_dream(buf: &mut Buffer, area: Rect, p: &crate::memory::dream_progres
         n => format!(" · {n} notes"),
     };
     let left = vec![
-        Span::styled(format!(" {} ", spinner(ms)), Style::default().fg(Color::Magenta).add_modifier(Modifier::BOLD)),
-        Span::styled("Dream", Style::default().fg(Color::Magenta).add_modifier(Modifier::BOLD)),
+        Span::styled(
+            format!(" {} ", spinner(ms)),
+            Style::default()
+                .fg(Color::Magenta)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            "Dream",
+            Style::default()
+                .fg(Color::Magenta)
+                .add_modifier(Modifier::BOLD),
+        ),
         Span::styled(format!(" · {}{notes} · {}", p.model, p.range), dim),
     ];
     let clock = format!("{} ", fmt_elapsed(now.saturating_duration_since(p.started)));
@@ -312,7 +434,10 @@ pub fn draw_dream(buf: &mut Buffer, area: Rect, p: &crate::memory::dream_progres
     }
     let what = match p.phase {
         Phase::Preparing => "reading notes…".to_string(),
-        Phase::Asking => format!("asking the model · call {} of at most {}", p.calls, p.max_calls),
+        Phase::Asking => format!(
+            "asking the model · call {} of at most {}",
+            p.calls, p.max_calls
+        ),
         Phase::Applying => "writing changes into the library".to_string(),
     };
     let changes = match p.changes {
@@ -323,7 +448,10 @@ pub fn draw_dream(buf: &mut Buffer, area: Rect, p: &crate::memory::dream_progres
     // Determinate by notes once some are done; a comet while it waits.
     let frac = p.fraction().filter(|f| *f > 0.0);
     let bar_w = (width / 4).clamp(8, 28);
-    let mut row2 = vec![Span::raw("   "), Span::styled("▕", Style::default().fg(TRACK))];
+    let mut row2 = vec![
+        Span::raw("   "),
+        Span::styled("▕", Style::default().fg(TRACK)),
+    ];
     for (sym, st) in bar_cells(bar_w, frac, false, ms) {
         row2.push(Span::styled(sym, st));
     }

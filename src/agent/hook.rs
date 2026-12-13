@@ -25,9 +25,9 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 #[cfg(test)]
 use serde_json::json;
+use serde_json::Value;
 use thiserror::Error;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
@@ -165,9 +165,7 @@ impl HookEvent {
     /// config-load time, long before any emit site runs.
     pub fn matcher_subject(self) -> MatcherSubject {
         match self {
-            HookEvent::ToolExecutionStart | HookEvent::ToolExecutionEnd => {
-                MatcherSubject::ToolName
-            }
+            HookEvent::ToolExecutionStart | HookEvent::ToolExecutionEnd => MatcherSubject::ToolName,
             HookEvent::BeforeAgentStart
             | HookEvent::TurnStart
             | HookEvent::TurnEnd
@@ -243,7 +241,10 @@ pub fn parse_event_grants(granted: &[String]) -> (Vec<&'static str>, Vec<String>
             }
             continue;
         }
-        if let Some((old, new)) = RETIRED_EVENT_NAMES.iter().find(|(old, _)| *old == g.as_str()) {
+        if let Some((old, new)) = RETIRED_EVENT_NAMES
+            .iter()
+            .find(|(old, _)| *old == g.as_str())
+        {
             reports.push(format!(
                 "unknown event {old:?} — did you mean {new:?}? (see docs/v0.12-events.md §2.1)"
             ));

@@ -11,12 +11,11 @@
 pub fn with_contract(mut v: serde_json::Value) -> serde_json::Value {
     fn fill(it: &mut serde_json::Value) {
         if let Some(o) = it.as_object_mut() {
-            o.entry("goals").or_insert_with(|| {
-                serde_json::json!([{"goal": "do the task", "acceptance": "it is done"}])
-            });
-            o.entry("plan").or_insert_with(|| {
-                serde_json::json!({"steps": [{"text": "do it", "goal": 1}]})
-            });
+            o.entry("goals").or_insert_with(
+                || serde_json::json!([{"goal": "do the task", "acceptance": "it is done"}]),
+            );
+            o.entry("plan")
+                .or_insert_with(|| serde_json::json!({"steps": [{"text": "do it", "goal": 1}]}));
         }
     }
     if v.get("task").is_some() {

@@ -35,11 +35,17 @@ mod profile_setup;
 #[allow(unused_imports)]
 use self::{account_editor::*, file_io::*, probe::*, profile_setup::*};
 
-pub use self::account_editor::{existing_account_ids, run_account_editor, run_account_wizard, start_account_flow};
+pub use self::account_editor::{
+    existing_account_ids, run_account_editor, run_account_wizard, start_account_flow,
+};
 pub(crate) use self::account_editor::{AccountEditReply, AccountEditor, ACCOUNT_EDIT_SAVED};
 pub use self::file_io::{clean_input, write_config_toml, write_key_file, WizardDraft};
-pub use self::probe::{probe_account, probe_account_url, probe_config, redact_detail, status_hint, ProbeReport};
-pub(crate) use self::profile_setup::{ordered_catalogue, save_profile_setup, ProfileAnswers, ProfileCurrent};
+pub use self::probe::{
+    probe_account, probe_account_url, probe_config, redact_detail, status_hint, ProbeReport,
+};
+pub(crate) use self::profile_setup::{
+    ordered_catalogue, save_profile_setup, ProfileAnswers, ProfileCurrent,
+};
 
 /// A canned provider entry the wizard offers on the pick-list.
 #[derive(Debug, Clone)]
@@ -127,7 +133,8 @@ pub static PROVIDER_PRESETS: &[ProviderPreset] = &[
 ];
 
 /// Shown before the Custom `base_url` prompt.
-const CUSTOM_HINT: &str = "Any OpenAI- or Anthropic-compatible endpoint. Local backends need no key, \
+const CUSTOM_HINT: &str =
+    "Any OpenAI- or Anthropic-compatible endpoint. Local backends need no key, \
 e.g. Ollama: http://localhost:11434/v1";
 
 /// Ollama's default port on a local host; tags the account so discovery
@@ -218,7 +225,10 @@ pub struct Reply {
 
 impl Reply {
     fn ask(lines: Vec<String>, prompt: String) -> Self {
-        Self { lines, next: Next::Ask(prompt) }
+        Self {
+            lines,
+            next: Next::Ask(prompt),
+        }
     }
 }
 
@@ -251,12 +261,20 @@ pub struct Flow {
 fn sanitize_id(raw: &str) -> String {
     let mut out = String::new();
     for c in raw.chars() {
-        let c = if c.is_ascii_alphanumeric() || c == '_' { c.to_ascii_lowercase() } else { '-' };
-        if c == '-' && (out.is_empty() || out.ends_with('-')) { continue; }
+        let c = if c.is_ascii_alphanumeric() || c == '_' {
+            c.to_ascii_lowercase()
+        } else {
+            '-'
+        };
+        if c == '-' && (out.is_empty() || out.ends_with('-')) {
+            continue;
+        }
         out.push(c);
     }
     let mut out: String = out.trim_end_matches('-').chars().take(48).collect();
-    while out.ends_with('-') { out.pop(); }
+    while out.ends_with('-') {
+        out.pop();
+    }
     out
 }
 
@@ -270,27 +288,54 @@ fn preset_slug(p: &ProviderPreset) -> String {
 /// `api.foo.com` → `foo`, `gateway.example` → `gateway`.
 fn custom_slug(base_url: &str) -> String {
     const GENERIC: &[&str] = &["api", "www", "openai", "llm", "v1"];
-    let Ok(url) = url::Url::parse(base_url) else { return "custom".into() };
+    let Ok(url) = url::Url::parse(base_url) else {
+        return "custom".into();
+    };
     if crate::account::localhost(&url) {
-        return if url.port() == Some(11434) { "ollama" } else { "local" }.into();
+        return if url.port() == Some(11434) {
+            "ollama"
+        } else {
+            "local"
+        }
+        .into();
     }
     let slug = match url.host() {
         Some(url::Host::Domain(host)) => {
-            let labels: Vec<&str> = host.trim_end_matches('.').split('.').filter(|l| !l.is_empty()).collect();
-            let body = if labels.len() > 1 { &labels[..labels.len() - 1] } else { &labels[..] };
-            body.iter().find(|l| !GENERIC.contains(&l.to_ascii_lowercase().as_str()))
-                .or(body.last()).map(|l| sanitize_id(l)).unwrap_or_default()
+            let labels: Vec<&str> = host
+                .trim_end_matches('.')
+                .split('.')
+                .filter(|l| !l.is_empty())
+                .collect();
+            let body = if labels.len() > 1 {
+                &labels[..labels.len() - 1]
+            } else {
+                &labels[..]
+            };
+            body.iter()
+                .find(|l| !GENERIC.contains(&l.to_ascii_lowercase().as_str()))
+                .or(body.last())
+                .map(|l| sanitize_id(l))
+                .unwrap_or_default()
         }
         _ => String::new(),
     };
-    if slug.is_empty() { "custom".into() } else { slug }
+    if slug.is_empty() {
+        "custom".into()
+    } else {
+        slug
+    }
 }
 
 /// `base`, or `base-2`, `base-3`, … whichever is not yet taken.
 fn unique_id(base: &str, existing: &[String]) -> String {
     let taken = |id: &str| existing.iter().any(|e| e == id);
-    if !taken(base) { return base.to_string(); }
-    (2..).map(|n| format!("{base}-{n}")).find(|id| !taken(id)).expect("unbounded")
+    if !taken(base) {
+        return base.to_string();
+    }
+    (2..)
+        .map(|n| format!("{base}-{n}"))
+        .find(|id| !taken(id))
+        .expect("unbounded")
 }
 
 fn prompt_default(label: &str, default: Option<&str>) -> String {
@@ -349,8 +394,16 @@ impl Flow {
             return self.account_id.clone();
         }
         let p = &PROVIDER_PRESETS[self.preset];
-        let base = if p.is_custom { custom_slug(&self.base_url) } else { preset_slug(p) };
-        let base = if base.is_empty() { "account".to_string() } else { base };
+        let base = if p.is_custom {
+            custom_slug(&self.base_url)
+        } else {
+            preset_slug(p)
+        };
+        let base = if base.is_empty() {
+            "account".to_string()
+        } else {
+            base
+        };
         unique_id(&base, existing)
     }
 
@@ -362,12 +415,20 @@ impl Flow {
     /// never ask a model: the probe lists the models instead.
     fn after_endpoint(&mut self) -> Reply {
         let p = &PROVIDER_PRESETS[self.preset];
-        let lines = if p.is_custom { Vec::new() } else { vec![format!("default endpoint: {}", p.base_url)] };
+        let lines = if p.is_custom {
+            Vec::new()
+        } else {
+            vec![format!("default endpoint: {}", p.base_url)]
+        };
         if self.account_ids.is_some() {
             self.step = Step::AccountId;
             return Reply::ask(lines, self.account_id_prompt());
         }
-        let mut reply = if self.account { self.skip_model() } else { self.ask_model() };
+        let mut reply = if self.account {
+            self.skip_model()
+        } else {
+            self.ask_model()
+        };
         reply.lines = lines;
         reply
     }
@@ -432,7 +493,10 @@ impl Flow {
     fn after_model(&mut self) -> Reply {
         if is_localhost(&self.base_url) {
             self.api_key.clear();
-            return Reply { lines: vec![], next: Next::Probe };
+            return Reply {
+                lines: vec![],
+                next: Next::Probe,
+            };
         }
         self.step = Step::ApiKey;
         Reply::ask(vec![], self.api_key_prompt())
@@ -442,7 +506,11 @@ impl Flow {
     /// [`clean_input`]).
     pub fn answer(&mut self, input: &str) -> Reply {
         let or_default = |v: &str, d: Option<&str>| {
-            if v.is_empty() { d.unwrap_or("").to_string() } else { v.to_string() }
+            if v.is_empty() {
+                d.unwrap_or("").to_string()
+            } else {
+                v.to_string()
+            }
         };
         match self.step {
             Step::Provider => {
@@ -453,7 +521,10 @@ impl Flow {
                         let p = &PROVIDER_PRESETS[self.preset];
                         if p.is_custom {
                             self.step = Step::BaseUrl;
-                            Reply::ask(vec![CUSTOM_HINT.to_string()], prompt_default("base_url", self.draft.base_url.as_deref()))
+                            Reply::ask(
+                                vec![CUSTOM_HINT.to_string()],
+                                prompt_default("base_url", self.draft.base_url.as_deref()),
+                            )
                         } else {
                             self.after_endpoint()
                         }
@@ -477,7 +548,10 @@ impl Flow {
                 Reply::ask(vec![], self.api_kind_prompt())
             }
             Step::ApiKind => {
-                let v = or_default(input, Some(self.draft.api_kind.as_deref().unwrap_or("openai")));
+                let v = or_default(
+                    input,
+                    Some(self.draft.api_kind.as_deref().unwrap_or("openai")),
+                );
                 if v != "openai" && v != "anthropic" {
                     return Reply::ask(
                         vec!["api_kind must be `openai` or `anthropic`.".to_string()],
@@ -488,18 +562,28 @@ impl Flow {
                 self.after_endpoint()
             }
             Step::AccountId => {
-                let id = if input.is_empty() { self.default_account_id() } else { input.to_string() };
+                let id = if input.is_empty() {
+                    self.default_account_id()
+                } else {
+                    input.to_string()
+                };
                 let existing = self.account_ids.as_deref().unwrap_or(&[]);
                 let err = match crate::account::validate_id(&id) {
                     Err(e) => Some(e),
-                    Ok(()) if existing.contains(&id) => Some(format!("account `{id}` already exists.")),
+                    Ok(()) if existing.contains(&id) => {
+                        Some(format!("account `{id}` already exists."))
+                    }
                     Ok(()) => None,
                 };
                 if let Some(e) = err {
                     return Reply::ask(vec![e], self.account_id_prompt());
                 }
                 self.account_id = id;
-                if self.account { self.skip_model() } else { self.ask_model() }
+                if self.account {
+                    self.skip_model()
+                } else {
+                    self.ask_model()
+                }
             }
             Step::Model => {
                 let p = &PROVIDER_PRESETS[self.preset];
@@ -528,10 +612,16 @@ impl Flow {
                     );
                 }
                 self.api_key = v;
-                Reply { lines: vec![], next: Next::Probe }
+                Reply {
+                    lines: vec![],
+                    next: Next::Probe,
+                }
             }
             Step::ProbeFailed => match input.to_ascii_lowercase().as_str() {
-                "r" | "retry" => Reply { lines: vec![], next: Next::Probe },
+                "r" | "retry" => Reply {
+                    lines: vec![],
+                    next: Next::Probe,
+                },
                 "e" | "edit" => {
                     // Start over with what was typed as the defaults.
                     self.draft = self.draft();
@@ -572,13 +662,14 @@ impl Flow {
     pub fn probe_failed(&mut self, err: &str) -> Reply {
         self.step = Step::ProbeFailed;
         let mut lines = vec![format!("probe failed: {err}")];
-        if err == "HTTP 400" && self.base_url.contains("open.bigmodel.cn") && self.model.starts_with("glm-") && !self.model.contains('.') {
+        if err == "HTTP 400"
+            && self.base_url.contains("open.bigmodel.cn")
+            && self.model.starts_with("glm-")
+            && !self.model.contains('.')
+        {
             lines.push("Check the model ID: GLM model IDs use dots, e.g. glm-5.4.".into());
         }
-        Reply::ask(
-            lines,
-            "retry / edit / abort? [r/e/a]: ".to_string(),
-        )
+        Reply::ask(lines, "retry / edit / abort? [r/e/a]: ".to_string())
     }
 
     /// Account mode: the model-list probe failed. Shows status, the
@@ -586,7 +677,10 @@ impl Flow {
     /// anyway / abort.
     pub fn account_probe_failed(&mut self, report: &ProbeReport) -> Reply {
         self.step = Step::ProbeFailed;
-        Reply::ask(report.failure_lines(), "retry / edit / save anyway / abort? [r/e/s/a]: ".to_string())
+        Reply::ask(
+            report.failure_lines(),
+            "retry / edit / save anyway / abort? [r/e/s/a]: ".to_string(),
+        )
     }
 }
 
@@ -635,7 +729,10 @@ pub async fn run_wizard(force_overwrite_prompt: bool) -> anyhow::Result<()> {
 }
 
 /// The stdin front end over [`Flow`].
-pub async fn run_wizard_at(target: &WizardTarget, force_overwrite_prompt: bool) -> anyhow::Result<()> {
+pub async fn run_wizard_at(
+    target: &WizardTarget,
+    force_overwrite_prompt: bool,
+) -> anyhow::Result<()> {
     if force_overwrite_prompt && target.cfg_path.exists() {
         let ans = read_line(&format!(
             "{} already exists. Overwrite? [y/N]: ",
@@ -691,44 +788,70 @@ pub fn finish_account(home: &Path, id: &str, a: &Answers) -> Result<(), String> 
 
 async fn account_discovery(home: &Path, id: &str) -> Result<crate::discovery::ModelList, String> {
     let store = crate::account::AccountStore::load_in(home)?;
-    let account = store.accounts().get(id).ok_or("account not found after saving")?;
+    let account = store
+        .accounts()
+        .get(id)
+        .ok_or("account not found after saving")?;
     Ok(crate::discovery::refresh(home, id, account, true).await)
 }
 
 pub async fn discover_new_account(home: &Path, id: &str) -> String {
     match account_discovery(home, id).await {
-        Ok(list) => format!("account `{id}` created · {} models ({}){}", list.models.len(), list.source.as_str(),
-            list.diagnostic.map(|e| format!(" · {e}")).unwrap_or_default()),
+        Ok(list) => format!(
+            "account `{id}` created · {} models ({}){}",
+            list.models.len(),
+            list.source.as_str(),
+            list.diagnostic
+                .map(|e| format!(" · {e}"))
+                .unwrap_or_default()
+        ),
         Err(e) => format!("account `{id}` created · discovery: {e}"),
     }
 }
 
 pub fn check_new_account(home: &Path, id: &str) -> Result<(), String> {
     crate::account::validate_id(id)?;
-    if crate::account::AccountStore::load_in(home)?.accounts().contains_key(id) {
+    if crate::account::AccountStore::load_in(home)?
+        .accounts()
+        .contains_key(id)
+    {
         return Err("account already exists".into());
     }
     Ok(())
 }
 
 fn read_secret(prompt: &str) -> anyhow::Result<String> {
-    use crossterm::{event::{self, Event, KeyCode, KeyEventKind, KeyModifiers}, terminal};
+    use crossterm::{
+        event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
+        terminal,
+    };
     use std::io::IsTerminal;
-    if !io::stdin().is_terminal() { return read_line(prompt); }
+    if !io::stdin().is_terminal() {
+        return read_line(prompt);
+    }
     print!("{prompt}");
     io::stdout().flush()?;
     terminal::enable_raw_mode()?;
     struct Raw;
-    impl Drop for Raw { fn drop(&mut self) { let _ = terminal::disable_raw_mode(); println!(); } }
+    impl Drop for Raw {
+        fn drop(&mut self) {
+            let _ = terminal::disable_raw_mode();
+            println!();
+        }
+    }
     let _raw = Raw;
     let mut secret = String::new();
     loop {
         match event::read()? {
             Event::Key(k) if k.kind != KeyEventKind::Release => match k.code {
                 KeyCode::Enter => return Ok(clean_input(&secret)),
-                KeyCode::Backspace => { secret.pop(); }
+                KeyCode::Backspace => {
+                    secret.pop();
+                }
                 KeyCode::Esc => anyhow::bail!("wizard cancelled"),
-                KeyCode::Char('c' | 'd') if k.modifiers.contains(KeyModifiers::CONTROL) => anyhow::bail!("wizard cancelled"),
+                KeyCode::Char('c' | 'd') if k.modifiers.contains(KeyModifiers::CONTROL) => {
+                    anyhow::bail!("wizard cancelled")
+                }
                 KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) => secret.push(c),
                 _ => {}
             },

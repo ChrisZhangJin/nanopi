@@ -136,10 +136,16 @@ figures! {
 pub fn biography(codename: &str) -> Option<&'static str> {
     let codename = codename.trim();
     let base = match codename.rsplit_once(' ') {
-        Some((base, suffix)) if !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()) => base.trim_end(),
+        Some((base, suffix))
+            if !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            base.trim_end()
+        }
         _ => codename,
     };
-    BIOGRAPHIES.iter().find_map(|(name, bio)| name.eq_ignore_ascii_case(base).then_some(*bio))
+    BIOGRAPHIES
+        .iter()
+        .find_map(|(name, bio)| name.eq_ignore_ascii_case(base).then_some(*bio))
 }
 
 /// Names offered to the model per run.
@@ -211,7 +217,11 @@ pub fn prompt_line() -> String {
 /// nothing usable is left.
 pub fn clean(name: &str) -> Option<String> {
     let words: Vec<&str> = name.split_whitespace().collect();
-    let joined: String = words.join(" ").chars().filter(|c| !c.is_control()).collect();
+    let joined: String = words
+        .join(" ")
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
     let cut: String = joined.chars().take(MAX_CHARS).collect();
     let cut = cut.trim().to_string();
     (!cut.is_empty()).then_some(cut)

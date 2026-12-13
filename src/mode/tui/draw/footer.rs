@@ -1,7 +1,8 @@
 use crate::mode::tui::*;
 
 /// How often the tick re-reads the branch when `cwd` has not changed.
-pub(in crate::mode::tui) const GIT_BRANCH_REFRESH: std::time::Duration = std::time::Duration::from_secs(2);
+pub(in crate::mode::tui) const GIT_BRANCH_REFRESH: std::time::Duration =
+    std::time::Duration::from_secs(2);
 
 /// The dock's branch label and when/where it was read.
 #[derive(Default)]
@@ -21,7 +22,9 @@ pub(in crate::mode::tui) struct GitBranchCache {
 pub(in crate::mode::tui) fn refresh_git_branch(app: &mut App, now: std::time::Instant) -> bool {
     let cache = &mut app.git_branch;
     let fresh = cache.cwd.as_deref() == Some(app.cwd.as_path())
-        && cache.read_at.is_some_and(|at| now.saturating_duration_since(at) < GIT_BRANCH_REFRESH);
+        && cache
+            .read_at
+            .is_some_and(|at| now.saturating_duration_since(at) < GIT_BRANCH_REFRESH);
     if fresh {
         return false;
     }
@@ -35,35 +38,54 @@ pub(in crate::mode::tui) fn refresh_git_branch(app: &mut App, now: std::time::In
     true
 }
 
-pub(in crate::mode::tui) fn location_footer(app: &App, cwd: &str, branch: &str, width: usize) -> Line<'static> {
+pub(in crate::mode::tui) fn location_footer(
+    app: &App,
+    cwd: &str,
+    branch: &str,
+    width: usize,
+) -> Line<'static> {
     use crate::render::status_line::short_session_id;
     use unicode_width::UnicodeWidthStr;
 
     let cwd = agents_strip::sanitize(cwd);
     let branch = agents_strip::sanitize(branch);
-    let session = format!("session {}", short_session_id(&agents_strip::sanitize(&app.session_id)));
+    let session = format!(
+        "session {}",
+        short_session_id(&agents_strip::sanitize(&app.session_id))
+    );
     // Protect the session and a useful piece of the path on narrow terminals.
     let session_w = session.width() + FOOTER_SEP_COLS;
     let show_session = width >= session_w + 6;
     let path_and_branch = width - if show_session { session_w } else { 0 };
     let branch_room = if path_and_branch >= 18 && !branch.is_empty() {
         let inner = path_and_branch - 3; // " (" and ")"
-        branch.width().min((inner / 2).max(inner.saturating_sub(cwd.width())))
+        branch
+            .width()
+            .min((inner / 2).max(inner.saturating_sub(cwd.width())))
     } else {
         0
     };
     let path_room = path_and_branch - if branch_room > 0 { branch_room + 3 } else { 0 };
-    let mut line = Line::from(Span::styled(fit_width(&cwd, path_room), Style::new().fg(Color::Cyan)));
+    let mut line = Line::from(Span::styled(
+        fit_width(&cwd, path_room),
+        Style::new().fg(Color::Cyan),
+    ));
     if branch_room > 0 {
         line.spans.push(Span::styled(" (", STATUS_DIM));
-        line.spans.push(Span::styled(fit_width(&branch, branch_room), Style::new().fg(Color::Magenta)));
+        line.spans.push(Span::styled(
+            fit_width(&branch, branch_room),
+            Style::new().fg(Color::Magenta),
+        ));
         line.spans.push(Span::styled(")", STATUS_DIM));
     }
     if show_session {
         push_footer_field(&mut line, width, Span::styled(session, STATUS_DIM));
     }
     if let Some(brief) = footer_brief(app, width.saturating_sub(line.width())) {
-        line.spans.push(Span::styled(agents_strip::sanitize(&brief), Style::new().fg(Color::Magenta)));
+        line.spans.push(Span::styled(
+            agents_strip::sanitize(&brief),
+            Style::new().fg(Color::Magenta),
+        ));
     }
     line
 }
@@ -78,7 +100,9 @@ pub(in crate::mode::tui) fn footer_effort(app: &App) -> Option<String> {
     if native {
         crate::agent::thinking::write_anthropic(&mut fields, level, &app.model);
     }
-    if let Some(vendor) = vendor.filter(|v| (!native || v.id() != "anthropic") && v.supports_thinking(&app.model)) {
+    if let Some(vendor) =
+        vendor.filter(|v| (!native || v.id() != "anthropic") && v.supports_thinking(&app.model))
+    {
         if native {
             fields.as_object_mut()?.remove("thinking");
             vendor.write_anthropic_thinking(&mut fields, level, &app.model);
@@ -86,11 +110,17 @@ pub(in crate::mode::tui) fn footer_effort(app: &App) -> Option<String> {
             vendor.write_thinking(&mut fields, level, &app.model);
         }
     }
-    if let Some(effort) = fields["output_config"]["effort"].as_str().or(fields["reasoning_effort"].as_str()) {
+    if let Some(effort) = fields["output_config"]["effort"]
+        .as_str()
+        .or(fields["reasoning_effort"].as_str())
+    {
         Some(format!("effort:{effort}"))
     } else {
         let budget = fields["thinking"]["budget_tokens"].as_u64()?;
-        Some(format!("thinking:{}", crate::models::fmt_tokens(budget as u32)))
+        Some(format!(
+            "thinking:{}",
+            crate::models::fmt_tokens(budget as u32)
+        ))
     }
 }
 
@@ -109,7 +139,8 @@ pub(in crate::mode::tui) fn stats_footer(app: &App, width: usize) -> Line<'stati
         _ => Color::Indexed(108),
     };
     let mut context = format!("ctx {ratio}");
-    let mut cache = status_line::cache_hit_percent(&app.endpoint_usage).map(|pct| format!("cache {pct:.1}%"));
+    let mut cache =
+        status_line::cache_hit_percent(&app.endpoint_usage).map(|pct| format!("cache {pct:.1}%"));
     let metrics_width = |ctx: &str, cache: Option<&str>| {
         ctx.width() + cache.map_or(0, |s| FOOTER_SEP_COLS + s.width())
     };
@@ -129,8 +160,12 @@ pub(in crate::mode::tui) fn stats_footer(app: &App, width: usize) -> Line<'stati
     let profile = format!("profile: {}", agents_strip::sanitize(&app.active_profile));
     let profile_room = available.saturating_sub(2 * FOOTER_SEP_COLS + 6).min(28);
     let profile = (profile_room >= 11).then(|| fit_width(&profile, profile_room));
-    let mut model_room = available.saturating_sub(FOOTER_SEP_COLS
-        + profile.as_deref().map_or(0, |p| FOOTER_SEP_COLS + p.width()));
+    let mut model_room = available.saturating_sub(
+        FOOTER_SEP_COLS
+            + profile
+                .as_deref()
+                .map_or(0, |p| FOOTER_SEP_COLS + p.width()),
+    );
     let mut operational = Vec::new();
     if !app.orchestrator {
         operational.push(Span::styled("⎈ solo", Style::new().fg(Color::Yellow)));
@@ -151,36 +186,73 @@ pub(in crate::mode::tui) fn stats_footer(app: &App, width: usize) -> Line<'stati
     let mut line = Line::default();
     if model_room >= 6 {
         let id = crate::worker_routing::model_label(&app.account_id, &app.model);
-        push_footer_field(&mut line, width, Span::styled(
-            fit_width(&agents_strip::sanitize(&id), model_room),
-            Style::new().fg(Color::LightBlue).add_modifier(Modifier::BOLD),
-        ));
+        push_footer_field(
+            &mut line,
+            width,
+            Span::styled(
+                fit_width(&agents_strip::sanitize(&id), model_room),
+                Style::new()
+                    .fg(Color::LightBlue)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        );
     }
-    push_footer_field(&mut line, width, Span::styled(fit_width(&context, width), Style::new().fg(ctx_color)));
+    push_footer_field(
+        &mut line,
+        width,
+        Span::styled(fit_width(&context, width), Style::new().fg(ctx_color)),
+    );
     let bar_position = line.spans.len();
     if let Some(cache) = cache {
-        push_footer_field(&mut line, width, Span::styled(cache, Style::new().fg(Color::LightCyan)));
+        push_footer_field(
+            &mut line,
+            width,
+            Span::styled(cache, Style::new().fg(Color::LightCyan)),
+        );
     }
     if let Some(profile) = profile {
-        push_footer_field(&mut line, width, Span::styled(profile, Style::new().fg(Color::Cyan)));
+        push_footer_field(
+            &mut line,
+            width,
+            Span::styled(profile, Style::new().fg(Color::Cyan)),
+        );
     }
     for field in operational {
         push_footer_field(&mut line, width, field);
     }
     if let Some(effort) = footer_effort(app) {
-        push_footer_field(&mut line, width, Span::styled(effort, Style::new().fg(Color::Gray)));
+        push_footer_field(
+            &mut line,
+            width,
+            Span::styled(effort, Style::new().fg(Color::Gray)),
+        );
     }
-    if let Some(vendor) = app.footer_vendor.as_deref().filter(|v| v.id() != "fallback") {
-        push_footer_field(&mut line, width, Span::styled(vendor.id().to_string(), STATUS_DIM));
+    if let Some(vendor) = app
+        .footer_vendor
+        .as_deref()
+        .filter(|v| v.id() != "fallback")
+    {
+        push_footer_field(
+            &mut line,
+            width,
+            Span::styled(vendor.id().to_string(), STATUS_DIM),
+        );
     }
-    push_footer_field(&mut line, width, Span::styled(status_line::token_counts(&app.endpoint_usage), STATUS_DIM));
+    push_footer_field(
+        &mut line,
+        width,
+        Span::styled(status_line::token_counts(&app.endpoint_usage), STATUS_DIM),
+    );
     if let Some(pct) = pct.filter(|_| width >= line.width() + 1 + status_line::CONTEXT_BAR_CELLS) {
         let (filled, empty) = status_line::context_bar_parts(pct, status_line::CONTEXT_BAR_CELLS);
-        line.spans.splice(bar_position..bar_position, [
-            Span::raw(" "),
-            Span::styled(filled, Style::new().fg(ctx_color)),
-            Span::styled(empty, STATUS_DIM),
-        ]);
+        line.spans.splice(
+            bar_position..bar_position,
+            [
+                Span::raw(" "),
+                Span::styled(filled, Style::new().fg(ctx_color)),
+                Span::styled(empty, STATUS_DIM),
+            ],
+        );
     }
     line
 }
@@ -189,7 +261,11 @@ pub(in crate::mode::tui) fn stats_footer(app: &App, width: usize) -> Line<'stati
 /// same green (or red) bg, with the whole content this time (not the
 /// 6-line preview). Matches PI's behavior: the expanded output lives
 /// INSIDE the colored zone (see tool-execution.ts:265).
-pub(in crate::mode::tui) fn render_tool_expansion(term: &mut Term, content: &str, is_error: bool) -> Result<()> {
+pub(in crate::mode::tui) fn render_tool_expansion(
+    term: &mut Term,
+    content: &str,
+    is_error: bool,
+) -> Result<()> {
     let (bar_bg, hint_fg) = if is_error {
         (Color::Indexed(131), Color::Indexed(250))
     } else {
@@ -238,7 +314,10 @@ pub(in crate::mode::tui) fn render_tool_expansion(term: &mut Term, content: &str
 /// collapsed row. If the user passed args after `/skill:name`, they
 /// appear as an italic footer. PI equivalent: expanded
 /// `SkillInvocationMessageComponent`.
-pub(in crate::mode::tui) fn render_skill_expansion(term: &mut Term, s: &CollapsedSkill) -> Result<()> {
+pub(in crate::mode::tui) fn render_skill_expansion(
+    term: &mut Term,
+    s: &CollapsedSkill,
+) -> Result<()> {
     let bg = Style::default()
         .bg(Color::Indexed(236))
         .fg(Color::Indexed(255));
@@ -291,14 +370,20 @@ pub(in crate::mode::tui) fn render_skill_expansion(term: &mut Term, s: &Collapse
 /// the input, not as something that already reached the transcript.
 /// Nothing is echoed into scrollback for these; the console sees a
 /// message only when a turn actually takes it.
-pub(in crate::mode::tui) fn draw_queued_area(buf: &mut Buffer, area: Rect, preview: &crate::steer_ledger::QueuedPreview) {
+pub(in crate::mode::tui) fn draw_queued_area(
+    buf: &mut Buffer,
+    area: Rect,
+    preview: &crate::steer_ledger::QueuedPreview,
+) {
     if area.height == 0 || area.width == 0 {
         return;
     }
     let mut lines: Vec<Line> = Vec::with_capacity(preview.shown.len() + 2);
     lines.push(Line::from(Span::styled(
         "Queued",
-        Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+        Style::default()
+            .fg(Color::Yellow)
+            .add_modifier(Modifier::BOLD),
     )));
     let text_width = (area.width as usize).saturating_sub(2);
     for text in &preview.shown {
@@ -313,7 +398,9 @@ pub(in crate::mode::tui) fn draw_queued_area(buf: &mut Buffer, area: Rect, previ
     if preview.total > preview.shown.len() {
         lines.push(Line::from(Span::styled(
             format!("  +{} more", preview.total - preview.shown.len()),
-            Style::default().fg(Color::DarkGray).add_modifier(Modifier::ITALIC),
+            Style::default()
+                .fg(Color::DarkGray)
+                .add_modifier(Modifier::ITALIC),
         )));
     }
     buf.set_style(area, Style::default());
@@ -343,19 +430,26 @@ pub(in crate::mode::tui) fn draw_pending_area(buf: &mut Buffer, area: Rect, prev
     let mut lines: Vec<Line> = Vec::with_capacity(shown.len() + 2);
     lines.push(Line::from(Span::styled(
         "Pending · Esc to edit",
-        Style::default().fg(Color::DarkGray).add_modifier(Modifier::BOLD),
+        Style::default()
+            .fg(Color::DarkGray)
+            .add_modifier(Modifier::BOLD),
     )));
     for text in shown {
         // Gray: a preview of what was sent, not a reply.
         lines.push(Line::from(vec![
             Span::styled("  ", Style::default().fg(Color::DarkGray)),
-            Span::styled(fit_width(text, text_width), Style::default().fg(Color::DarkGray)),
+            Span::styled(
+                fit_width(text, text_width),
+                Style::default().fg(Color::DarkGray),
+            ),
         ]));
     }
     if total_lines > QUEUED_PREVIEW_ROWS {
         lines.push(Line::from(Span::styled(
             format!("  …(+{} lines)", total_lines - QUEUED_PREVIEW_ROWS),
-            Style::default().fg(Color::DarkGray).add_modifier(Modifier::ITALIC),
+            Style::default()
+                .fg(Color::DarkGray)
+                .add_modifier(Modifier::ITALIC),
         )));
     }
     buf.set_style(area, Style::default());

@@ -111,9 +111,12 @@ impl Tool for WasmTool {
         }
     }
 
-    async fn execute(&self, args: Value, _ctx: &ToolContext) -> Result<ToolOutput, crate::tool::ToolError> {
-        let args_json =
-            serde_json::to_string(&args).unwrap_or_else(|_| "{}".to_string());
+    async fn execute(
+        &self,
+        args: Value,
+        _ctx: &ToolContext,
+    ) -> Result<ToolOutput, crate::tool::ToolError> {
+        let args_json = serde_json::to_string(&args).unwrap_or_else(|_| "{}".to_string());
 
         // `execute_tool` is wasmtime's synchronous API — it runs guest
         // code to completion on the calling thread. Awaiting it inline

@@ -139,8 +139,7 @@ pub fn referenced_names(template: &str) -> Vec<String> {
 
 /// Every environment variable an `mcp.json` has *referenced* so far in
 /// this process, by name only. See [`record_referenced_env`].
-static REFERENCED_ENV: std::sync::Mutex<BTreeSet<String>> =
-    std::sync::Mutex::new(BTreeSet::new());
+static REFERENCED_ENV: std::sync::Mutex<BTreeSet<String>> = std::sync::Mutex::new(BTreeSet::new());
 
 /// Remember that `mcp.json` references `names`. Called by the config
 /// loader for every configured server, including ones that end up
@@ -151,13 +150,21 @@ static REFERENCED_ENV: std::sync::Mutex<BTreeSet<String>> =
 /// `mcp::ipc::global()`: the code that spawns child agents has no handle
 /// on the session's manager. Names only, never a value.
 pub fn record_referenced_env<I: IntoIterator<Item = String>>(names: I) {
-    REFERENCED_ENV.lock().unwrap_or_else(|e| e.into_inner()).extend(names);
+    REFERENCED_ENV
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .extend(names);
 }
 
 /// The names recorded by [`record_referenced_env`], sorted. What a child
 /// agent must not inherit: see `tool::agent::child_env_removals`.
 pub fn referenced_env_names() -> Vec<String> {
-    REFERENCED_ENV.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect()
+    REFERENCED_ENV
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .cloned()
+        .collect()
 }
 
 // ------------------------------------------------------------ loopback
@@ -191,8 +198,18 @@ pub fn is_loopback(url: &Url) -> bool {
 /// toward masking too much, which costs a word of display, rather than
 /// too little.
 const CREDENTIAL_WORDS: [&str; 12] = [
-    "token", "secret", "password", "passwd", "pwd", "key", "auth", "credential", "signature",
-    "bearer", "cookie", "jwt",
+    "token",
+    "secret",
+    "password",
+    "passwd",
+    "pwd",
+    "key",
+    "auth",
+    "credential",
+    "signature",
+    "bearer",
+    "cookie",
+    "jwt",
 ];
 
 /// Whether `name` looks like it carries a credential. `sig` is matched
@@ -201,7 +218,9 @@ const CREDENTIAL_WORDS: [&str; 12] = [
 pub fn is_credential_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     CREDENTIAL_WORDS.iter().any(|w| lower.contains(w))
-        || lower.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w == "sig")
+        || lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|w| w == "sig")
 }
 
 /// A URL that is safe to print: userinfo (`user:pass@`) masked and any
@@ -354,7 +373,11 @@ pub fn resolve_http(
             remember_secret(&mut secrets, &v);
         }
     }
-    Ok(ResolvedHttp { url, headers: out, secrets })
+    Ok(ResolvedHttp {
+        url,
+        headers: out,
+        secrets,
+    })
 }
 
 /// What in this request is a credential, for the cleartext refusal. Any

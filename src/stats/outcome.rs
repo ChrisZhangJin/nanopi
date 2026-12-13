@@ -148,7 +148,10 @@ pub fn outcome_score(
         "done" | "limit_reached" => {}
         _ => return None,
     }
-    if matches!(worktree_outcome, Some("verify_failed" | "conflict" | "error")) {
+    if matches!(
+        worktree_outcome,
+        Some("verify_failed" | "conflict" | "error")
+    ) {
         return Some(0.2);
     }
     let all_steps = steps_total == 0 || steps_done >= steps_total;
@@ -213,7 +216,11 @@ impl Store {
         )
         .map_err(sql_err)?;
         let cutoff = row.at.saturating_sub(OUTCOME_RETENTION_DAYS * 86_400_000);
-        tx.execute("DELETE FROM dispatch_outcomes WHERE at < ?1", params![cutoff]).map_err(sql_err)?;
+        tx.execute(
+            "DELETE FROM dispatch_outcomes WHERE at < ?1",
+            params![cutoff],
+        )
+        .map_err(sql_err)?;
         tx.execute(
             "DELETE FROM dispatch_outcomes WHERE id <= COALESCE(
                 (SELECT id FROM dispatch_outcomes ORDER BY id DESC LIMIT 1 OFFSET ?1), 0)",
@@ -281,7 +288,11 @@ impl Store {
     /// Decay-weighted totals per `(account, model, difficulty)` over the
     /// rows with a score: w = 0.5^(age / `half_life_days`), age clamped at
     /// 0 for future rows. Sorted by account, model, difficulty.
-    pub fn outcome_stats(&self, now_ms: i64, half_life_days: f64) -> Result<Vec<OutcomeAgg>, String> {
+    pub fn outcome_stats(
+        &self,
+        now_ms: i64,
+        half_life_days: f64,
+    ) -> Result<Vec<OutcomeAgg>, String> {
         let mut stmt = self
             .conn
             .prepare(
@@ -291,7 +302,11 @@ impl Store {
             )
             .map_err(sql_err)?;
         let mut rows = stmt.query([]).map_err(sql_err)?;
-        let half_life = if half_life_days > 0.0 { half_life_days } else { OUTCOME_HALF_LIFE_DAYS };
+        let half_life = if half_life_days > 0.0 {
+            half_life_days
+        } else {
+            OUTCOME_HALF_LIFE_DAYS
+        };
         let mut out: Vec<OutcomeAgg> = Vec::new();
         let mut sums = (0.0f64, 0.0f64, 0.0f64);
         let finish = |agg: &mut OutcomeAgg, s: (f64, f64, f64)| {
@@ -301,15 +316,18 @@ impl Store {
             agg.avg_duration_ms = s.2 / n;
         };
         while let Some(r) = rows.next().map_err(sql_err)? {
-            let (account, model, difficulty): (String, String, String) =
-                (r.get(0).map_err(sql_err)?, r.get(1).map_err(sql_err)?, r.get(2).map_err(sql_err)?);
+            let (account, model, difficulty): (String, String, String) = (
+                r.get(0).map_err(sql_err)?,
+                r.get(1).map_err(sql_err)?,
+                r.get(2).map_err(sql_err)?,
+            );
             let at: i64 = r.get(3).map_err(sql_err)?;
             let score = r.get::<_, f64>(4).map_err(sql_err)?.clamp(0.0, 1.0);
             let num = |i: usize| r.get::<_, i64>(i).map(|v| v.max(0) as f64).map_err(sql_err);
             let (turns, tokens, dur) = (num(5)?, num(6)?, num(7)?);
-            let same = out
-                .last()
-                .is_some_and(|a| a.account == account && a.model == model && a.difficulty == difficulty);
+            let same = out.last().is_some_and(|a| {
+                a.account == account && a.model == model && a.difficulty == difficulty
+            });
             if !same {
                 if let Some(prev) = out.last_mut() {
                     finish(prev, sums);
@@ -345,7 +363,15 @@ impl Store {
 
     /// Add to the `(day, account, model)` usage totals (UPSERT).
     /// `day` is the local date `YYYY-MM-DD` (see [`local_day`]).
-    pub fn add_usage(&mut self, day: &str, account: &str, model: &str, input: u64, output: u64, requests: u64) -> Result<(), String> {
+    pub fn add_usage(
+        &mut self,
+        day: &str,
+        account: &str,
+        model: &str,
+        input: u64,
+        output: u64,
+        requests: u64,
+    ) -> Result<(), String> {
         self.conn
             .execute(
                 "INSERT INTO usage_daily (day, account, model, input_tokens, output_tokens, requests)
@@ -373,7 +399,12 @@ impl Store {
     }
 
     /// One model's totals of `account` for days `>= since_day`.
-    pub fn usage_since_model(&self, account: &str, model: &str, since_day: &str) -> Result<UsageTotals, String> {
+    pub fn usage_since_model(
+        &self,
+        account: &str,
+        model: &str,
+        since_day: &str,
+    ) -> Result<UsageTotals, String> {
         self.conn
             .query_row(
                 "SELECT COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0), COALESCE(SUM(requests), 0)
@@ -386,7 +417,11 @@ impl Store {
 
     /// One account's totals per model for days `>= since_day`, sorted by
     /// model.
-    pub fn usage_by_model(&self, account: &str, since_day: &str) -> Result<Vec<(String, UsageTotals)>, String> {
+    pub fn usage_by_model(
+        &self,
+        account: &str,
+        since_day: &str,
+    ) -> Result<Vec<(String, UsageTotals)>, String> {
         let mut stmt = self
             .conn
             .prepare(
@@ -395,14 +430,19 @@ impl Store {
             )
             .map_err(sql_err)?;
         let rows = stmt
-            .query_map(params![account, since_day], |r| Ok((r.get::<_, String>(3)?, usage_totals(r)?)))
+            .query_map(params![account, since_day], |r| {
+                Ok((r.get::<_, String>(3)?, usage_totals(r)?))
+            })
             .map_err(sql_err)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(sql_err)
     }
 
     /// Every account's totals over all models for days `>= since_day`,
     /// sorted by account.
-    pub fn usage_since_by_account(&self, since_day: &str) -> Result<Vec<(String, UsageTotals)>, String> {
+    pub fn usage_since_by_account(
+        &self,
+        since_day: &str,
+    ) -> Result<Vec<(String, UsageTotals)>, String> {
         let mut stmt = self
             .conn
             .prepare(
@@ -411,7 +451,9 @@ impl Store {
             )
             .map_err(sql_err)?;
         let rows = stmt
-            .query_map(params![since_day], |r| Ok((r.get::<_, String>(3)?, usage_totals(r)?)))
+            .query_map(params![since_day], |r| {
+                Ok((r.get::<_, String>(3)?, usage_totals(r)?))
+            })
             .map_err(sql_err)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(sql_err)
     }
@@ -419,7 +461,11 @@ impl Store {
 
 fn usage_totals(r: &rusqlite::Row<'_>) -> rusqlite::Result<UsageTotals> {
     let u = |i: usize| r.get::<_, i64>(i).map(|v| v.max(0) as u64);
-    Ok(UsageTotals { input: u(0)?, output: u(1)?, requests: u(2)? })
+    Ok(UsageTotals {
+        input: u(0)?,
+        output: u(1)?,
+        requests: u(2)?,
+    })
 }
 
 /// The local date `YYYY-MM-DD` of `ms` since the epoch, the `usage_daily` key.
@@ -436,7 +482,10 @@ pub fn local_day(ms: i64) -> String {
 /// notes only; never blocks or panics. Under `cfg(test)` nothing runs
 /// unless `NANOPI_HOME`/`NANOPI_BASE` is set, so tests never touch the real
 /// `~/.nanopi`.
-fn in_background(what: &'static str, f: impl FnOnce(&mut Store) -> Result<(), String> + Send + 'static) {
+fn in_background(
+    what: &'static str,
+    f: impl FnOnce(&mut Store) -> Result<(), String> + Send + 'static,
+) {
     if cfg!(test) && crate::paths::base_override().is_none() {
         return;
     }
@@ -449,19 +498,21 @@ fn in_background(what: &'static str, f: impl FnOnce(&mut Store) -> Result<(), St
         crate::note!("nanopi: debug: stats {what} store: cannot resolve NANOPI_HOME");
         return;
     };
-    let spawned = std::thread::Builder::new().name(format!("stats-{what}")).spawn(move || {
-        if cfg!(test) && !path.parent().is_some_and(|d| d.exists()) {
-            return; // the scratch home it belonged to is already gone
-        }
-        match Store::open(&path) {
-            Ok(mut store) => {
-                if let Err(e) = f(&mut store) {
-                    crate::note!("nanopi: debug: stats {what}: {e}");
-                }
+    let spawned = std::thread::Builder::new()
+        .name(format!("stats-{what}"))
+        .spawn(move || {
+            if cfg!(test) && !path.parent().is_some_and(|d| d.exists()) {
+                return; // the scratch home it belonged to is already gone
             }
-            Err(e) => crate::note!("nanopi: debug: stats {what} store: {e}"),
-        }
-    });
+            match Store::open(&path) {
+                Ok(mut store) => {
+                    if let Err(e) = f(&mut store) {
+                        crate::note!("nanopi: debug: stats {what}: {e}");
+                    }
+                }
+                Err(e) => crate::note!("nanopi: debug: stats {what} store: {e}"),
+            }
+        });
     if let Err(e) = spawned {
         crate::note!("nanopi: debug: stats {what} thread: {e}");
     }
@@ -474,7 +525,9 @@ pub fn add_usage_in_background(account: &str, model: &str, input: u64, output: u
     }
     let (account, model) = (account.to_string(), model.to_string());
     let day = local_day(chrono::Utc::now().timestamp_millis());
-    in_background("usage", move |s| s.add_usage(&day, &account, &model, input, output, requests));
+    in_background("usage", move |s| {
+        s.add_usage(&day, &account, &model, input, output, requests)
+    });
 }
 
 /// Mark `(run, old)` as redone by `new` in the background. An unknown or
@@ -483,7 +536,9 @@ pub fn mark_superseded_in_background(run: &str, old: &str, new: &str) {
     let (run, old, new) = (run.to_string(), old.to_string(), new.to_string());
     in_background("supersedes", move |s| {
         if !s.mark_superseded(&run, &old, &new)? {
-            crate::note!("nanopi: debug: supersedes: no unmarked outcome for {run}/{old} (redone by {new})");
+            crate::note!(
+                "nanopi: debug: supersedes: no unmarked outcome for {run}/{old} (redone by {new})"
+            );
         }
         Ok(())
     });
@@ -535,13 +590,21 @@ fn fmt_duration(ms: f64) -> String {
 pub fn format_outcome_stats(aggs: &[OutcomeAgg], filter: Option<&str>) -> Vec<String> {
     use crate::mode::agents_strip::display_safe;
     let key = |a: &OutcomeAgg| format!("{}/{}", a.account, a.model);
-    let mut rows: Vec<&OutcomeAgg> = aggs.iter().filter(|a| filter.is_none_or(|f| key(a).contains(f))).collect();
+    let mut rows: Vec<&OutcomeAgg> = aggs
+        .iter()
+        .filter(|a| filter.is_none_or(|f| key(a).contains(f)))
+        .collect();
     if rows.is_empty() {
         let what = match filter {
-            Some(f) => format!("no dispatch outcomes matching `{}` recorded yet", display_safe(f)),
+            Some(f) => format!(
+                "no dispatch outcomes matching `{}` recorded yet",
+                display_safe(f)
+            ),
             None => "no dispatch outcomes recorded yet".into(),
         };
-        return vec![format!("{what}; run `nanopi stats backfill-outcomes` to import past agent archives")];
+        return vec![format!(
+            "{what}; run `nanopi stats backfill-outcomes` to import past agent archives"
+        )];
     }
     let mut group_n: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
     for a in &rows {
@@ -549,10 +612,24 @@ pub fn format_outcome_stats(aggs: &[OutcomeAgg], filter: Option<&str>) -> Vec<St
     }
     rows.sort_by(|a, b| {
         let (ka, kb) = (key(a), key(b));
-        group_n[&kb].cmp(&group_n[&ka]).then_with(|| ka.cmp(&kb)).then_with(|| b.n.cmp(&a.n)).then_with(|| a.difficulty.cmp(&b.difficulty))
+        group_n[&kb]
+            .cmp(&group_n[&ka])
+            .then_with(|| ka.cmp(&kb))
+            .then_with(|| b.n.cmp(&a.n))
+            .then_with(|| a.difficulty.cmp(&b.difficulty))
     });
-    let name_w = rows.iter().map(|a| display_safe(&key(a)).chars().count()).max().unwrap_or(5).clamp(5, 50);
-    let diff_w = rows.iter().map(|a| a.difficulty.chars().count().max(1)).max().unwrap_or(1).max(4);
+    let name_w = rows
+        .iter()
+        .map(|a| display_safe(&key(a)).chars().count())
+        .max()
+        .unwrap_or(5)
+        .clamp(5, 50);
+    let diff_w = rows
+        .iter()
+        .map(|a| a.difficulty.chars().count().max(1))
+        .max()
+        .unwrap_or(1)
+        .max(4);
     let mut out: Vec<String> = rows
         .iter()
         .map(|a| {
@@ -579,7 +656,12 @@ pub fn format_outcome_stats(aggs: &[OutcomeAgg], filter: Option<&str>) -> Vec<St
 pub fn stats_lines(filter: Option<&str>) -> Vec<String> {
     let aggs = match super::db_path() {
         Some(p) if p.exists() => {
-            match Store::open(&p).and_then(|s| s.outcome_stats(chrono::Utc::now().timestamp_millis(), OUTCOME_HALF_LIFE_DAYS)) {
+            match Store::open(&p).and_then(|s| {
+                s.outcome_stats(
+                    chrono::Utc::now().timestamp_millis(),
+                    OUTCOME_HALF_LIFE_DAYS,
+                )
+            }) {
                 Ok(a) => a,
                 Err(e) => return vec![format!("stats: {e}")],
             }

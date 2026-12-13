@@ -87,7 +87,12 @@ mod scrollback;
 mod status_lines;
 mod submit;
 mod terminal;
-use self::{actions::*, cards::*, commands::*, dock_layout::*, draw::*, effort_background::*, event_loop::*, follow_up::*, goal::*, image::*, keymap::*, model_picker::*, panels::*, profile_cmd::*, prompts::*, reload::*, routing::*, scrollback::*, status_lines::*, submit::*, terminal::*};
+use self::{
+    actions::*, cards::*, commands::*, dock_layout::*, draw::*, effort_background::*,
+    event_loop::*, follow_up::*, goal::*, image::*, keymap::*, model_picker::*, panels::*,
+    profile_cmd::*, prompts::*, reload::*, routing::*, scrollback::*, status_lines::*, submit::*,
+    terminal::*,
+};
 
 /// Slash commands available in the palette.
 ///
@@ -213,11 +218,24 @@ enum SlashCmd {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SettingsRow { Thinking, HideThinking, ShowTips, TipsLang, AutoCompact, DefaultTrust, Keybindings }
+enum SettingsRow {
+    Thinking,
+    HideThinking,
+    ShowTips,
+    TipsLang,
+    AutoCompact,
+    DefaultTrust,
+    Keybindings,
+}
 
 /// `tips_lang` as shown in /settings: "en" / "zh", anything else "auto".
 fn tips_lang_label(sf: &crate::settings_toml::SettingsFile) -> &'static str {
-    match sf.tips_lang.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+    match sf
+        .tips_lang
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
         Some("en") => "en",
         Some("zh") => "zh",
         _ => "auto",
@@ -226,30 +244,84 @@ fn tips_lang_label(sf: &crate::settings_toml::SettingsFile) -> &'static str {
 
 fn settings_row_label(sf: &crate::settings_toml::SettingsFile, row: SettingsRow) -> String {
     match row {
-        SettingsRow::Thinking => format!("Effort (thinking)       {}", sf.thinking_level.map(|l| l.to_string()).unwrap_or_else(|| "auto".into())),
-        SettingsRow::HideThinking => format!("Hide thinking output    {}", if sf.hide_thinking.unwrap_or(false) { "on" } else { "off" }),
-        SettingsRow::ShowTips => format!("Show tips               {}", if sf.show_tips.unwrap_or(true) { "on" } else { "off" }),
+        SettingsRow::Thinking => format!(
+            "Effort (thinking)       {}",
+            sf.thinking_level
+                .map(|l| l.to_string())
+                .unwrap_or_else(|| "auto".into())
+        ),
+        SettingsRow::HideThinking => format!(
+            "Hide thinking output    {}",
+            if sf.hide_thinking.unwrap_or(false) {
+                "on"
+            } else {
+                "off"
+            }
+        ),
+        SettingsRow::ShowTips => format!(
+            "Show tips               {}",
+            if sf.show_tips.unwrap_or(true) {
+                "on"
+            } else {
+                "off"
+            }
+        ),
         SettingsRow::TipsLang => format!("Tips language           {}", tips_lang_label(sf)),
-        SettingsRow::AutoCompact => format!("Auto-compact            {}", if sf.auto_compact.unwrap_or(true) { "on" } else { "off" }),
-        SettingsRow::DefaultTrust => format!("Default project trust   {}", match sf.default_project_trust.unwrap_or(crate::settings_toml::TrustLevelSer::Ask) {
-            crate::settings_toml::TrustLevelSer::Ask => "ask",
-            crate::settings_toml::TrustLevelSer::Trusted => "trusted",
-            crate::settings_toml::TrustLevelSer::Distrusted => "distrusted",
-        }),
+        SettingsRow::AutoCompact => format!(
+            "Auto-compact            {}",
+            if sf.auto_compact.unwrap_or(true) {
+                "on"
+            } else {
+                "off"
+            }
+        ),
+        SettingsRow::DefaultTrust => format!(
+            "Default project trust   {}",
+            match sf
+                .default_project_trust
+                .unwrap_or(crate::settings_toml::TrustLevelSer::Ask)
+            {
+                crate::settings_toml::TrustLevelSer::Ask => "ask",
+                crate::settings_toml::TrustLevelSer::Trusted => "trusted",
+                crate::settings_toml::TrustLevelSer::Distrusted => "distrusted",
+            }
+        ),
         SettingsRow::Keybindings => "Keybindings             >".into(),
     }
 }
 
 fn build_settings_menu(sf: &crate::settings_toml::SettingsFile) -> MenuState<SettingsRow> {
-    let rows = [SettingsRow::Thinking, SettingsRow::HideThinking, SettingsRow::ShowTips, SettingsRow::TipsLang, SettingsRow::AutoCompact, SettingsRow::DefaultTrust, SettingsRow::Keybindings];
-    MenuState::new(rows.iter().map(|r| MenuItem::new(settings_row_label(sf, *r), "Enter/Space to change", *r)).collect())
+    let rows = [
+        SettingsRow::Thinking,
+        SettingsRow::HideThinking,
+        SettingsRow::ShowTips,
+        SettingsRow::TipsLang,
+        SettingsRow::AutoCompact,
+        SettingsRow::DefaultTrust,
+        SettingsRow::Keybindings,
+    ];
+    MenuState::new(
+        rows.iter()
+            .map(|r| MenuItem::new(settings_row_label(sf, *r), "Enter/Space to change", *r))
+            .collect(),
+    )
 }
 
 fn build_keybindings_menu(bindings: &crate::keys::KeyBindings) -> MenuState<crate::keys::ActionId> {
-    let items: Vec<_> = crate::keys::ActionId::all().iter().map(|a| {
-        let spec = bindings.get(*a).map(|s| s.to_string()).unwrap_or_else(|| "(unbound)".into());
-        MenuItem::new(format!("{:<32} {}", a.label(), spec), "Enter to rebind, Esc to cancel", *a)
-    }).collect();
+    let items: Vec<_> = crate::keys::ActionId::all()
+        .iter()
+        .map(|a| {
+            let spec = bindings
+                .get(*a)
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| "(unbound)".into());
+            MenuItem::new(
+                format!("{:<32} {}", a.label(), spec),
+                "Enter to rebind, Esc to cancel",
+                *a,
+            )
+        })
+        .collect();
     MenuState::new(items)
 }
 
@@ -259,26 +331,46 @@ fn cycle_settings_row(app: &mut App, row: SettingsRow) {
     match row {
         SettingsRow::Thinking => {
             let next = match app.settings_file.thinking_level {
-                None => Some(L::Minimal), Some(L::Minimal) => Some(L::Low),
-                Some(L::Low) => Some(L::Medium), Some(L::Medium) => Some(L::High),
-                Some(L::High) => Some(L::Xhigh), Some(L::Xhigh) => Some(L::Max),
+                None => Some(L::Minimal),
+                Some(L::Minimal) => Some(L::Low),
+                Some(L::Low) => Some(L::Medium),
+                Some(L::Medium) => Some(L::High),
+                Some(L::High) => Some(L::Xhigh),
+                Some(L::Xhigh) => Some(L::Max),
                 Some(L::Max) => None,
             };
             app.settings_file.thinking_level = next;
         }
-        SettingsRow::HideThinking => { let c = app.settings_file.hide_thinking.unwrap_or(false); app.settings_file.hide_thinking = Some(!c); }
-        SettingsRow::ShowTips => { let c = app.settings_file.show_tips.unwrap_or(true); app.settings_file.show_tips = Some(!c); }
+        SettingsRow::HideThinking => {
+            let c = app.settings_file.hide_thinking.unwrap_or(false);
+            app.settings_file.hide_thinking = Some(!c);
+        }
+        SettingsRow::ShowTips => {
+            let c = app.settings_file.show_tips.unwrap_or(true);
+            app.settings_file.show_tips = Some(!c);
+        }
         SettingsRow::TipsLang => {
             // auto → en → zh → auto; "auto" is written explicitly so the
             // file documents the choice.
-            let next = match tips_lang_label(&app.settings_file) { "auto" => "en", "en" => "zh", _ => "auto" };
+            let next = match tips_lang_label(&app.settings_file) {
+                "auto" => "en",
+                "en" => "zh",
+                _ => "auto",
+            };
             app.settings_file.tips_lang = Some(next.into());
             refresh_tips_lang(app);
         }
-        SettingsRow::AutoCompact => { let c = app.settings_file.auto_compact.unwrap_or(true); app.settings_file.auto_compact = Some(!c); }
+        SettingsRow::AutoCompact => {
+            let c = app.settings_file.auto_compact.unwrap_or(true);
+            app.settings_file.auto_compact = Some(!c);
+        }
         SettingsRow::DefaultTrust => {
             let c = app.settings_file.default_project_trust.unwrap_or(T::Ask);
-            app.settings_file.default_project_trust = Some(match c { T::Ask => T::Trusted, T::Trusted => T::Distrusted, T::Distrusted => T::Ask });
+            app.settings_file.default_project_trust = Some(match c {
+                T::Ask => T::Trusted,
+                T::Trusted => T::Distrusted,
+                T::Distrusted => T::Ask,
+            });
         }
         SettingsRow::Keybindings => {}
     }
@@ -301,17 +393,19 @@ fn reset_tips_for_turn(app: &mut App) {
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(0)
         ^ (app.turn_count as u64).rotate_left(32);
-    app.tips_start = crate::mode::tips::first_index(
-        raw,
-        crate::mode::tips::TIPS.len(),
-        app.tips_prev_first,
-    );
+    app.tips_start =
+        crate::mode::tips::first_index(raw, crate::mode::tips::TIPS.len(), app.tips_prev_first);
     app.tips_prev_first = Some(app.tips_start);
 }
 
 /// Right-hand tip segment for the thinking strip, or None (§3.1).
 /// `left` is the text the strip branch actually draws before it.
-fn tip_segment(app: &App, elapsed: std::time::Duration, width: usize, left: &str) -> Option<String> {
+fn tip_segment(
+    app: &App,
+    elapsed: std::time::Duration,
+    width: usize,
+    left: &str,
+) -> Option<String> {
     use crate::mode::tips;
     if app.settings_file.show_tips == Some(false) {
         return None;
@@ -553,10 +647,7 @@ fn subscriptions_section(subs: &[(String, Vec<String>)]) -> Vec<Line<'static>> {
     )])];
     for (plugin, events) in subs {
         lines.push(Line::from(vec![
-            Span::styled(
-                format!("  {plugin:<20} "),
-                Style::default().fg(Color::Cyan),
-            ),
+            Span::styled(format!("  {plugin:<20} "), Style::default().fg(Color::Cyan)),
             Span::styled(events.join(", "), Style::default().fg(Color::DarkGray)),
         ]));
     }
@@ -660,7 +751,10 @@ fn startup_orchestrator_decision(
 ) -> OrchestratorDecision {
     let wanted = experimental.orchestrator_enabled();
     if tools_allow.is_empty() {
-        return OrchestratorDecision { on: wanted, note: None };
+        return OrchestratorDecision {
+            on: wanted,
+            note: None,
+        };
     }
     if wanted && experimental.orchestrator_is_explicit() {
         return OrchestratorDecision {
@@ -671,7 +765,10 @@ fn startup_orchestrator_decision(
             ),
         };
     }
-    OrchestratorDecision { on: false, note: None }
+    OrchestratorDecision {
+        on: false,
+        note: None,
+    }
 }
 
 /// The non-orchestrator tool registry for a TUI session, honouring an
@@ -734,7 +831,11 @@ fn rebuild_registry(app: &App) -> ToolRegistry {
 /// `schedule_task` on the interactive main agent's default registry.
 /// Not under a `--tools` allowlist: that names exactly the tools the
 /// user wants, like the control tools it also leaves out.
-fn add_schedule_tool(r: &mut ToolRegistry, tools_allow: &[String], schedule: &crate::schedule::Schedule) {
+fn add_schedule_tool(
+    r: &mut ToolRegistry,
+    tools_allow: &[String],
+    schedule: &crate::schedule::Schedule,
+) {
     if tools_allow.is_empty() {
         r.add_schedule_task(schedule.tool());
     }
@@ -810,7 +911,9 @@ pub async fn run_tui_mode(
     // is known. Runs before the terminal enters raw mode, so a debug
     // line from it lands on a normal stderr. Never fails startup.
     {
-        let cfg = crate::config::load_config(&cwd).unwrap_or_default().session_config();
+        let cfg = crate::config::load_config(&cwd)
+            .unwrap_or_default()
+            .session_config();
         let current = session_path.clone();
         let _ = tokio::task::spawn_blocking(move || {
             crate::session_gc::startup_prune(cfg, Some(&current))
@@ -831,7 +934,8 @@ pub async fn run_tui_mode(
         inline_think_tags,
         crate::account::prompt_cache_override(crate::paths::nanopi_home().as_deref(), &account_id),
     );
-    let provider = crate::provider::latency::wrap(provider, crate::paths::nanopi_home(), &account_id, model);
+    let provider =
+        crate::provider::latency::wrap(provider, crate::paths::nanopi_home(), &account_id, model);
     // TUI is always the top-level, interactive process (never a spawned
     // child): wire up CTL-02/03/04/06's main-process-only control tools
     // (only meaningful with the unrestricted default set).
@@ -844,7 +948,6 @@ pub async fn run_tui_mode(
     // the same handle goes to `App` below.
     let schedule = crate::schedule::Schedule::new();
     add_schedule_tool(&mut registry, &tools_allow, &schedule);
-
 
     // Connect every `mcp.json` server and register their tools into the
     // standard registry. Before the Agent is built, so the tools are in
@@ -984,7 +1087,8 @@ pub async fn run_tui_mode(
         // also after a restart or /new, but never another project's
         // prompts. It used to be global, so ↑ in one repo surfaced
         // prompts typed in another.
-        crate::paths::history_path(&cwd).unwrap_or_else(|| session_path.with_extension("history.txt")),
+        crate::paths::history_path(&cwd)
+            .unwrap_or_else(|| session_path.with_extension("history.txt")),
     );
     // v0.9.3: apply settings.toml (keybindings, hide_thinking, etc.).
     app.bindings = crate::settings_toml::bindings_from(&settings_file);
@@ -1069,11 +1173,23 @@ pub async fn run_tui_mode(
     }
     if temporary_profile_endpoint {
         if let Some(home) = crate::paths::nanopi_home() {
-            open_profile_setup(&mut terminal, &mut app, &home, crate::profile::current(), false)?;
+            open_profile_setup(
+                &mut terminal,
+                &mut app,
+                &home,
+                crate::profile::current(),
+                false,
+            )?;
         }
     }
-    let mut result =
-        run_app(&mut terminal, &mut app, agent_slot.clone(), &mut exit_signals, &mut discovery_refresh).await;
+    let mut result = run_app(
+        &mut terminal,
+        &mut app,
+        agent_slot.clone(),
+        &mut exit_signals,
+        &mut discovery_refresh,
+    )
+    .await;
     // SIGHUP means the terminal is gone, so the next draw usually fails
     // before the signal arm gets a turn and `run_app` returns that error.
     // The signal is the real reason; report it rather than a draw error.
@@ -1170,9 +1286,12 @@ pub async fn run_tui_mode(
 /// image, the banner starts on the line under it.
 fn print_startup_logo() {
     let (cols, rows) = crossterm::terminal::size().unwrap_or((80, 24));
-    let Some((width, height)) =
-        inline_image::image_box(cols.min(40), rows, 0, inline_image::dimensions(inline_image::LOGO_PNG))
-    else {
+    let Some((width, height)) = inline_image::image_box(
+        cols.min(40),
+        rows,
+        0,
+        inline_image::dimensions(inline_image::LOGO_PNG),
+    ) else {
         return;
     };
     let Ok(sequence) = inline_image::encode(inline_image::LOGO_PNG, width, height) else {
@@ -1238,7 +1357,6 @@ fn print_startup_skills(skills: &[crate::resources::Skill]) {
         println!("  \x1b[2m{src}:\x1b[0m {}", names.join(", "));
     }
 }
-
 
 // ─────────────────────────────────────────────────────────────────────
 // App state (dock only — scrollback content is stdout, no buffer)
@@ -1638,7 +1756,8 @@ struct App {
 
 impl App {
     fn set_footer_vendor(&mut self, vendor: Box<dyn crate::vendor::Vendor>, base_url: &str) {
-        self.footer_api_kind = crate::provider::effective_kind(self.api_kind, Some(vendor.as_ref()), base_url);
+        self.footer_api_kind =
+            crate::provider::effective_kind(self.api_kind, Some(vendor.as_ref()), base_url);
         self.footer_vendor = Some(vendor);
     }
 
@@ -1657,7 +1776,9 @@ impl App {
         let (ask_user_tool, ask_user_rx) = crate::tool::ask_user::channel();
         // Read once at startup, not per tick: the watchdog policy is fixed for
         // the session (design §3.1).
-        let watchdog_cfg = crate::config::load_config(&cwd).unwrap_or_default().watchdog_config();
+        let watchdog_cfg = crate::config::load_config(&cwd)
+            .unwrap_or_default()
+            .watchdog_config();
         Self {
             input: TextBuffer::with_history(history_path),
             palette: None,
@@ -1808,7 +1929,10 @@ impl PendingChat {
         };
         // Per line: `sanitize` drops every control char, `\n` included,
         // which would fold a multi-line prompt into one preview line.
-        raw.lines().map(agents_strip::sanitize).collect::<Vec<_>>().join("\n")
+        raw.lines()
+            .map(agents_strip::sanitize)
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 }
 
@@ -1920,10 +2044,15 @@ enum BarWait {
 /// registry's background default for omitted `background`.
 fn bar_wait(name: &str, args: &serde_json::Value, bg_default: bool) -> BarWait {
     let names = |list: &[serde_json::Value]| -> String {
-        let named: Vec<String> = list.iter().filter_map(|t| {
-            t.get("name").or_else(|| t.get("description")).and_then(|v| v.as_str())
-                .map(|s| agents_strip::sanitize(s))
-        }).collect();
+        let named: Vec<String> = list
+            .iter()
+            .filter_map(|t| {
+                t.get("name")
+                    .or_else(|| t.get("description"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| agents_strip::sanitize(s))
+            })
+            .collect();
         match (named.len(), list.len()) {
             (n, total) if n == total && n > 0 && n <= 3 => named.join(", "),
             (_, 1) => "1 agent".to_string(),
@@ -1932,7 +2061,10 @@ fn bar_wait(name: &str, args: &serde_json::Value, bg_default: bool) -> BarWait {
     };
     match name.to_ascii_lowercase().as_str() {
         "agent" => {
-            let background = args.get("background").and_then(|v| v.as_bool()).unwrap_or(bg_default);
+            let background = args
+                .get("background")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(bg_default);
             if background {
                 return BarWait::Quiet;
             }
@@ -1945,7 +2077,9 @@ fn bar_wait(name: &str, args: &serde_json::Value, bg_default: bool) -> BarWait {
             }
         }
         "stop_agent" => BarWait::Workers(
-            args.get("id").and_then(|v| v.as_str()).map(|s| agents_strip::sanitize(s))
+            args.get("id")
+                .and_then(|v| v.as_str())
+                .map(|s| agents_strip::sanitize(s))
                 .unwrap_or_else(|| "agents".into()),
         ),
         _ => BarWait::Run,

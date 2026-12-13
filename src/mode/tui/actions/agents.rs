@@ -25,9 +25,7 @@ pub(in crate::mode::tui) async fn agent_commands(
                 crate::archive::clean_runs(&root, &current, mode)
             })
             .await
-            .unwrap_or_else(|e| {
-                Err(std::io::Error::other(format!("clean task panicked: {e}")))
-            });
+            .unwrap_or_else(|e| Err(std::io::Error::other(format!("clean task panicked: {e}"))));
             match clean_result {
                 Ok(report) => {
                     insert_line(
@@ -65,7 +63,9 @@ pub(in crate::mode::tui) async fn agent_commands(
         KeyAction::ListAgents => {
             let width = term.size().map(|r| r.width).unwrap_or(80).max(1) as usize;
             let now = std::time::Instant::now();
-            let snapshot = crate::agent_registry::global().map(|reg| reg.snapshot()).unwrap_or_default();
+            let snapshot = crate::agent_registry::global()
+                .map(|reg| reg.snapshot())
+                .unwrap_or_default();
             let rows = agent_detail::collect_rows(&snapshot, now);
             for line in agent_detail::list_lines(&rows, width) {
                 insert_line(term, line)?;
@@ -78,44 +78,69 @@ pub(in crate::mode::tui) async fn agent_commands(
             ) {
                 Ok(picker) => app.agents_picker = Some(picker),
                 Err(msg) => {
-                    insert_line(term, Line::from(vec![Span::styled(
-                        msg,
-                        Style::default().fg(Color::DarkGray),
-                    )]))?;
+                    insert_line(
+                        term,
+                        Line::from(vec![Span::styled(
+                            msg,
+                            Style::default().fg(Color::DarkGray),
+                        )]),
+                    )?;
                 }
             }
         }
         KeyAction::ContinueAgent { query, message } => {
             for (text, colour) in continue_agent(&query, message.as_deref(), &app.cwd) {
-                insert_line(term, Line::from(Span::styled(text, Style::default().fg(colour))))?;
+                insert_line(
+                    term,
+                    Line::from(Span::styled(text, Style::default().fg(colour))),
+                )?;
             }
         }
         KeyAction::MergeAgent(query) => {
             let (text, colour) = merge_or_resolve_agent(&query, false);
-            insert_line(term, Line::from(Span::styled(text, Style::default().fg(colour))))?;
+            insert_line(
+                term,
+                Line::from(Span::styled(text, Style::default().fg(colour))),
+            )?;
         }
         KeyAction::ResolveAgent(query) => {
             let (text, colour) = merge_or_resolve_agent(&query, true);
-            insert_line(term, Line::from(Span::styled(text, Style::default().fg(colour))))?;
+            insert_line(
+                term,
+                Line::from(Span::styled(text, Style::default().fg(colour))),
+            )?;
         }
         KeyAction::StopAgents(target) => {
             let lines = match crate::agent_registry::global() {
                 Some(reg) => {
-                    app.agents_view.refresh(&reg.snapshot(), std::time::Instant::now());
+                    app.agents_view
+                        .refresh(&reg.snapshot(), std::time::Instant::now());
                     stop_agents(&reg, app.agents_view.agents(), &target)
                 }
-                None => vec![AgentsOut { text: "no agent registry in this session".into(), is_error: true }],
+                None => vec![AgentsOut {
+                    text: "no agent registry in this session".into(),
+                    is_error: true,
+                }],
             };
             for l in lines {
-                let colour = if l.is_error { Color::Yellow } else { Color::Indexed(108) };
-                insert_line(term, Line::from(vec![Span::styled(
-                    l.text,
-                    Style::default().fg(colour),
-                )]))?;
+                let colour = if l.is_error {
+                    Color::Yellow
+                } else {
+                    Color::Indexed(108)
+                };
+                insert_line(
+                    term,
+                    Line::from(vec![Span::styled(l.text, Style::default().fg(colour))]),
+                )?;
             }
         }
         KeyAction::ShowWorkerUsage => {
-            let main = agent_slot.lock().await.as_ref().map(|a| a.main_usage.by_endpoint()).unwrap_or_default();
+            let main = agent_slot
+                .lock()
+                .await
+                .as_ref()
+                .map(|a| a.main_usage.by_endpoint())
+                .unwrap_or_default();
             let usage = crate::tool::agent::worker_usage();
             let width = status_width(term);
             let mut lines = main_usage_status_lines(&main, width);
@@ -161,7 +186,10 @@ pub(in crate::mode::tui) async fn agent_commands(
             }
         }
         KeyAction::ShowOrchestrator => {
-            print_status(term, orchestrator_status_lines(app.orchestrator, status_width(term)))?;
+            print_status(
+                term,
+                orchestrator_status_lines(app.orchestrator, status_width(term)),
+            )?;
         }
         KeyAction::OrchestratorUsage(msg) => {
             insert_line(

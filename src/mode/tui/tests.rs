@@ -37,21 +37,36 @@ fn the_plugin_overflow_is_drained_last_of_the_three_sources() {
     let mut agent_reports: VecDeque<String> = VecDeque::new();
 
     assert_eq!(
-        pick_follow_up(Some("from the agent".into()), &mut slot, &mut agent_reports, &Default::default()).as_ref().map(QueuedTurn::text),
+        pick_follow_up(
+            Some("from the agent".into()),
+            &mut slot,
+            &mut agent_reports,
+            &Default::default()
+        )
+        .as_ref()
+        .map(QueuedTurn::text),
         Some("from the agent"),
         "1st: a FollowUp handled inside the turn, or a demoted steer"
     );
     assert_eq!(
-        pick_follow_up(None, &mut slot, &mut agent_reports, &Default::default()).as_ref().map(QueuedTurn::text),
+        pick_follow_up(None, &mut slot, &mut agent_reports, &Default::default())
+            .as_ref()
+            .map(QueuedTurn::text),
         Some("from the human"),
         "2nd: the human's queued line must beat the plugin's message"
     );
     assert_eq!(
-        pick_follow_up(None, &mut slot, &mut agent_reports, &Default::default()).as_ref().map(QueuedTurn::text),
+        pick_follow_up(None, &mut slot, &mut agent_reports, &Default::default())
+            .as_ref()
+            .map(QueuedTurn::text),
         Some("from the plugin"),
         "3rd, and only once the human has been served"
     );
-    assert_eq!(pick_follow_up(None, &mut slot, &mut agent_reports, &Default::default()), None, "and then nothing");
+    assert_eq!(
+        pick_follow_up(None, &mut slot, &mut agent_reports, &Default::default()),
+        None,
+        "and then nothing"
+    );
 }
 
 /// **A structural test, and a test of last resort.** The reversion
@@ -114,7 +129,12 @@ fn draining_the_overflow_stages_the_turn_origin() {
     crate::plugin_send::send("p", "x").expect("queued");
     let mut slot: VecDeque<QueuedTurn> = VecDeque::new();
     let mut agent_reports: VecDeque<String> = VecDeque::new();
-    assert_eq!(pick_follow_up(None, &mut slot, &mut agent_reports, &Default::default()).as_ref().map(QueuedTurn::text), Some("x"));
+    assert_eq!(
+        pick_follow_up(None, &mut slot, &mut agent_reports, &Default::default())
+            .as_ref()
+            .map(QueuedTurn::text),
+        Some("x")
+    );
     crate::plugin_send::reset_turn();
     let err = crate::plugin_send::send("p", "again")
         .expect_err("the turn that just started is this plugin's own");
@@ -144,12 +164,24 @@ fn pending_follow_ups_batches_concurrent_reports() {
 
     let mut slot: VecDeque<QueuedTurn> = VecDeque::new();
     let mut agent_reports: VecDeque<String> = VecDeque::new();
-    let text = pick_follow_up_with_registry(None, &mut slot, &mut agent_reports, Some(&reg), &Default::default())
-        .expect("one batched follow-up");
+    let text = pick_follow_up_with_registry(
+        None,
+        &mut slot,
+        &mut agent_reports,
+        Some(&reg),
+        &Default::default(),
+    )
+    .expect("one batched follow-up");
     assert!(text.text().contains("[agent a1 finished"), "{text:?}");
     assert!(text.text().contains("[agent a2 finished"), "{text:?}");
     assert_eq!(
-        pick_follow_up_with_registry(None, &mut slot, &mut agent_reports, Some(&reg), &Default::default()),
+        pick_follow_up_with_registry(
+            None,
+            &mut slot,
+            &mut agent_reports,
+            Some(&reg),
+            &Default::default()
+        ),
         None,
         "drained — a second pick must not resurface the same reports"
     );
@@ -163,8 +195,14 @@ fn idle_pick_surfaces_a_pending_agent_report() {
     reg.push_report("a1", crate::agent_registry::AgentState::Completed, "done");
     let mut slot: VecDeque<QueuedTurn> = VecDeque::new();
     let mut agent_reports: VecDeque<String> = VecDeque::new();
-    let text = pick_follow_up_with_registry(None, &mut slot, &mut agent_reports, Some(&reg), &Default::default())
-        .expect("the idle picker finds it");
+    let text = pick_follow_up_with_registry(
+        None,
+        &mut slot,
+        &mut agent_reports,
+        Some(&reg),
+        &Default::default(),
+    )
+    .expect("the idle picker finds it");
     assert!(text.text().contains("[agent a1 finished"), "{text:?}");
 }
 
@@ -198,11 +236,23 @@ fn streaming_send_failure_keeps_the_report_for_the_next_idle_pick() {
     assert_eq!(agent_reports.len(), 1, "kept, not dropped");
 
     let mut slot: VecDeque<QueuedTurn> = VecDeque::new();
-    let text = pick_follow_up_with_registry(None, &mut slot, &mut agent_reports, Some(&reg), &Default::default())
-        .expect("the next idle pick finds it");
+    let text = pick_follow_up_with_registry(
+        None,
+        &mut slot,
+        &mut agent_reports,
+        Some(&reg),
+        &Default::default(),
+    )
+    .expect("the next idle pick finds it");
     assert!(text.text().contains("[agent a1 finished"), "{text:?}");
     assert_eq!(
-        pick_follow_up_with_registry(None, &mut slot, &mut agent_reports, Some(&reg), &Default::default()),
+        pick_follow_up_with_registry(
+            None,
+            &mut slot,
+            &mut agent_reports,
+            Some(&reg),
+            &Default::default()
+        ),
         None,
         "never duplicated"
     );
@@ -226,20 +276,34 @@ fn human_follow_up_outranks_a_pending_agent_report() {
             Some(&reg),
             &Default::default(),
         )
-        .as_ref().map(QueuedTurn::text),
+        .as_ref()
+        .map(QueuedTurn::text),
         Some("from the agent field"),
         "1st: Agent::pending_follow_ups"
     );
     assert_eq!(
-        pick_follow_up_with_registry(None, &mut slot, &mut agent_reports, Some(&reg), &Default::default()).as_ref().map(QueuedTurn::text),
+        pick_follow_up_with_registry(
+            None,
+            &mut slot,
+            &mut agent_reports,
+            Some(&reg),
+            &Default::default()
+        )
+        .as_ref()
+        .map(QueuedTurn::text),
         Some("from the human"),
         "2nd: follow_up_slot beats the background-agent report"
     );
-    let text = pick_follow_up_with_registry(None, &mut slot, &mut agent_reports, Some(&reg), &Default::default())
-        .expect("3rd: the background report, once humans are served");
+    let text = pick_follow_up_with_registry(
+        None,
+        &mut slot,
+        &mut agent_reports,
+        Some(&reg),
+        &Default::default(),
+    )
+    .expect("3rd: the background report, once humans are served");
     assert!(text.text().contains("[agent a1 finished"), "{text:?}");
 }
-
 
 /// One flattened string per rendered `Line`, for assertions that
 /// don't care about per-span styling.
@@ -305,7 +369,10 @@ fn subscriptions_section_is_empty_when_nothing_subscribed() {
 #[test]
 fn subscriptions_section_lists_header_and_one_line_per_plugin() {
     let subs = vec![
-        ("watcher".to_string(), vec!["turn_end".to_string(), "turn_start".to_string()]),
+        (
+            "watcher".to_string(),
+            vec!["turn_end".to_string(), "turn_start".to_string()],
+        ),
         ("logger".to_string(), vec!["input".to_string()]),
     ];
     let lines = subscriptions_section(&subs);
@@ -389,7 +456,10 @@ fn grants_section_gives_a_powerless_plugin_a_row_saying_so() {
     let texts = line_texts(&grants_section(&grants));
     assert_eq!(texts.len(), 3, "header + one row per plugin: {texts:?}");
     assert!(texts[0].contains("Plugin grants"), "{texts:?}");
-    assert!(texts[0].contains('2'), "header counts the plugins: {texts:?}");
+    assert!(
+        texts[0].contains('2'),
+        "header counts the plugins: {texts:?}"
+    );
     assert!(texts[1].contains("indexer"), "{texts:?}");
     assert!(texts[1].contains("allow_tools(find, read)"), "{texts:?}");
     assert!(texts[2].contains("formatter"), "{texts:?}");
@@ -420,35 +490,58 @@ fn agent_reports_are_collapsed_and_other_messages_are_not() {
         Some("⏱ [agent a1 stopped: hit the turn limit · /agents continue a1 · or raise [agent] max_turns]"),
         "{p}"
     );
-
 }
 
 #[test]
 fn image_command_resolves_paths_and_refuses_what_it_cannot_show() {
-    assert!(matches!(dispatch_slash(SlashCmd::Image, "a.png".into()), KeyAction::ShowImage(ref a) if a == "a.png"));
+    assert!(
+        matches!(dispatch_slash(SlashCmd::Image, "a.png".into()), KeyAction::ShowImage(ref a) if a == "a.png")
+    );
     let root = tempfile::tempdir().unwrap();
     let cwd = root.path();
     assert_eq!(image_path("shot.png", cwd).unwrap(), cwd.join("shot.png"));
     let absolute = cwd.join("my shot.png");
-    assert_eq!(image_path(&format!("  '{}'  ", absolute.display()), cwd).unwrap(), absolute);
+    assert_eq!(
+        image_path(&format!("  '{}'  ", absolute.display()), cwd).unwrap(),
+        absolute
+    );
     assert_eq!(image_path("\"a b.gif\"", cwd).unwrap(), cwd.join("a b.gif"));
-    assert!(image_path("   ", cwd).is_none(), "empty argument shows usage");
+    assert!(
+        image_path("   ", cwd).is_none(),
+        "empty argument shows usage"
+    );
 
     let dir = tempfile::tempdir().unwrap();
     let png = dir.path().join("ok.png");
     std::fs::write(&png, inline_image::LOGO_PNG).unwrap();
-    assert_eq!(load_display_image(&png).unwrap(), (inline_image::LOGO_PNG.to_vec(), "image/png"));
+    assert_eq!(
+        load_display_image(&png).unwrap(),
+        (inline_image::LOGO_PNG.to_vec(), "image/png")
+    );
     let webp = dir.path().join("x.webp");
     std::fs::write(&webp, b"RIFF\0\0\0\0WEBPVP8 ").unwrap();
-    assert!(load_display_image(&webp).unwrap_err().contains("only PNG, JPEG and GIF"));
+    assert!(load_display_image(&webp)
+        .unwrap_err()
+        .contains("only PNG, JPEG and GIF"));
     let txt = dir.path().join("notes.txt");
     std::fs::write(&txt, "hello").unwrap();
-    assert!(load_display_image(&txt).unwrap_err().contains("not a PNG, JPEG or GIF"));
-    assert!(load_display_image(&dir.path().join("missing.png")).unwrap_err().starts_with("cannot open"));
-    assert!(load_display_image(dir.path()).unwrap_err().contains("is not a file"));
+    assert!(load_display_image(&txt)
+        .unwrap_err()
+        .contains("not a PNG, JPEG or GIF"));
+    assert!(load_display_image(&dir.path().join("missing.png"))
+        .unwrap_err()
+        .starts_with("cannot open"));
+    assert!(load_display_image(dir.path())
+        .unwrap_err()
+        .contains("is not a file"));
     let big = dir.path().join("big.png");
-    std::fs::File::create(&big).unwrap().set_len(inline_image::MAX_FILE_BYTES + 1).unwrap();
-    assert!(load_display_image(&big).unwrap_err().contains("images up to"));
+    std::fs::File::create(&big)
+        .unwrap()
+        .set_len(inline_image::MAX_FILE_BYTES + 1)
+        .unwrap();
+    assert!(load_display_image(&big)
+        .unwrap_err()
+        .contains("images up to"));
 }
 
 fn line_text(l: &Line) -> String {
@@ -461,17 +554,63 @@ fn line_text(l: &Line) -> String {
 #[test]
 fn dream_output_has_structure() {
     let cases = [
-        ("created `fs-core-build` (troubleshooting): a verified fix", "+", "created", "fs-core-build", "troubleshooting · a verified fix"),
-        ("merged new evidence into `fs-core-build`: same symptom again", "~", "merged", "fs-core-build", "same symptom again"),
-        ("marked `old-entry` needs review: contradicted", "!", "review", "old-entry", "contradicted"),
-        ("archived `old-entry`: superseded", "▫", "archived", "old-entry", "superseded"),
-        ("forgot `stale` (recoverable 30 days): no value", "−", "forgot", "stale", "recoverable 30 days · no value"),
-        ("pinned `recovery`: rare but vital", "↑", "pinned", "recovery", "rare but vital"),
-        ("unpinned `recovery`: no longer needed", "↓", "unpinned", "recovery", "no longer needed"),
+        (
+            "created `fs-core-build` (troubleshooting): a verified fix",
+            "+",
+            "created",
+            "fs-core-build",
+            "troubleshooting · a verified fix",
+        ),
+        (
+            "merged new evidence into `fs-core-build`: same symptom again",
+            "~",
+            "merged",
+            "fs-core-build",
+            "same symptom again",
+        ),
+        (
+            "marked `old-entry` needs review: contradicted",
+            "!",
+            "review",
+            "old-entry",
+            "contradicted",
+        ),
+        (
+            "archived `old-entry`: superseded",
+            "▫",
+            "archived",
+            "old-entry",
+            "superseded",
+        ),
+        (
+            "forgot `stale` (recoverable 30 days): no value",
+            "−",
+            "forgot",
+            "stale",
+            "recoverable 30 days · no value",
+        ),
+        (
+            "pinned `recovery`: rare but vital",
+            "↑",
+            "pinned",
+            "recovery",
+            "rare but vital",
+        ),
+        (
+            "unpinned `recovery`: no longer needed",
+            "↓",
+            "unpinned",
+            "recovery",
+            "no longer needed",
+        ),
     ];
     for (line, icon, verb, id, detail) in cases {
         let (i, v, _, got_id, got_detail) = dream_change(line).unwrap_or_else(|| panic!("{line}"));
-        assert_eq!((i, v, got_id.as_str(), got_detail.as_str()), (icon, verb, id, detail), "{line}");
+        assert_eq!(
+            (i, v, got_id.as_str(), got_detail.as_str()),
+            (icon, verb, id, detail),
+            "{line}"
+        );
     }
     assert!(dream_change("budget: model-call limit reached").is_none());
 
@@ -489,28 +628,55 @@ fn dream_output_has_structure() {
         ],
         summaries: vec!["Created two troubleshooting entries.".into()],
     };
-    let lines: Vec<String> = dream_report_lines(&report, 120).iter().map(line_text).collect();
-    assert_eq!(lines[0], "◆ Dream finished · 14.2s · 3 notes → 2 changes · claude-opus-5-5");
-    assert!(lines[1].starts_with("  + created  freeswitch-core-build   troubleshooting · verified fix"), "{lines:#?}");
-    assert!(lines[2].starts_with("  + created  rpi-cron                troubleshooting"), "ids align: {lines:#?}");
+    let lines: Vec<String> = dream_report_lines(&report, 120)
+        .iter()
+        .map(line_text)
+        .collect();
+    assert_eq!(
+        lines[0],
+        "◆ Dream finished · 14.2s · 3 notes → 2 changes · claude-opus-5-5"
+    );
+    assert!(
+        lines[1].starts_with("  + created  freeswitch-core-build   troubleshooting · verified fix"),
+        "{lines:#?}"
+    );
+    assert!(
+        lines[2].starts_with("  + created  rpi-cron                troubleshooting"),
+        "ids align: {lines:#?}"
+    );
     assert_eq!(lines[3], "  “Created two troubleshooting entries.”");
     assert_eq!(lines[4], "  ↳ 1 pending · /dream log for details");
 
     let status = "Last run    2026-11-26 02:03:11 +08:00 · ok, 3 changes\n            unprocessed notes · 1 model call\nBacklog     1 unprocessed daily note";
     let lines = dream_text_lines(status, 120);
-    assert_eq!(lines[0].spans[0].content, "Last run    ", "label column styled apart");
-    assert_eq!(lines[1].spans[0].style.fg, Some(Color::DarkGray), "details under the label are dim");
+    assert_eq!(
+        lines[0].spans[0].content, "Last run    ",
+        "label column styled apart"
+    );
+    assert_eq!(
+        lines[1].spans[0].style.fg,
+        Some(Color::DarkGray),
+        "details under the label are dim"
+    );
     let log = "\n## Dream 2026-11-26 02:03:11 +08:00 · unprocessed notes · model m\n- created `a` (method): why\n- summary: did things";
     let lines: Vec<String> = dream_text_lines(log, 120).iter().map(line_text).collect();
-    assert!(lines.iter().any(|l| l.starts_with("◆ Dream 2026-11-26")), "{lines:#?}");
-    assert!(lines.iter().any(|l| l.starts_with("  + created  a")), "{lines:#?}");
+    assert!(
+        lines.iter().any(|l| l.starts_with("◆ Dream 2026-11-26")),
+        "{lines:#?}"
+    );
+    assert!(
+        lines.iter().any(|l| l.starts_with("  + created  a")),
+        "{lines:#?}"
+    );
     assert!(lines.iter().any(|l| l == "  “did things”"), "{lines:#?}");
 }
 
 #[test]
 fn parse_agents_merge_and_resolve() {
     assert!(matches!(parse_agents_args("merge a3"), Ok(AgentsCmd::Merge(q)) if q == "a3"));
-    assert!(matches!(parse_agents_args("resolve fourier"), Ok(AgentsCmd::Resolve(q)) if q == "fourier"));
+    assert!(
+        matches!(parse_agents_args("resolve fourier"), Ok(AgentsCmd::Resolve(q)) if q == "fourier")
+    );
     assert!(parse_agents_args("merge").is_err());
     assert!(parse_agents_args("resolve a1 a2").is_err());
     assert!(AGENTS_USAGE.contains("/agents merge") && AGENTS_USAGE.contains("/agents resolve"));
@@ -519,7 +685,9 @@ fn parse_agents_merge_and_resolve() {
 #[test]
 fn agents_continue_parses_target_and_optional_message() {
     match parse_agents_args("continue a1") {
-        Ok(AgentsCmd::Continue { query, message }) => assert_eq!((query.as_str(), message), ("a1", None)),
+        Ok(AgentsCmd::Continue { query, message }) => {
+            assert_eq!((query.as_str(), message), ("a1", None))
+        }
         other => panic!("{other:?}"),
     }
     match parse_agents_args("continue fourier scan the remaining six days") {
@@ -544,15 +712,23 @@ fn history_walks_past_recalled_slash_commands() {
     let mut app = mkapp();
     for t in ["plain older prompt", "/agents", "plain newest prompt"] {
         app.input.insert_str(t);
-        app.input.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        app.input
+            .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     }
     let up = KeyEvent::new(KeyCode::Up, KeyModifiers::NONE);
     interpret_key(&mut app, up);
     interpret_key(&mut app, up);
     assert_eq!(app.input.as_string(), "/agents");
-    assert!(app.palette.is_some(), "the recalled command shows its palette");
+    assert!(
+        app.palette.is_some(),
+        "the recalled command shows its palette"
+    );
     interpret_key(&mut app, up);
-    assert_eq!(app.input.as_string(), "plain older prompt", "Up went on through history");
+    assert_eq!(
+        app.input.as_string(),
+        "plain older prompt",
+        "Up went on through history"
+    );
     assert!(app.palette.is_none());
     interpret_key(&mut app, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
     assert_eq!(app.input.as_string(), "/agents");
@@ -569,7 +745,11 @@ fn input_box_shows_the_history_position_while_browsing() {
         let mut buf = Buffer::empty(area);
         draw_dock(&mut buf, area, app);
         (0..area.height)
-            .map(|y| (0..area.width).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .map(|y| {
+                (0..area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
             .collect::<Vec<_>>()
             .into_iter()
             .take_while(|r| !r.starts_with("> "))
@@ -579,10 +759,13 @@ fn input_box_shows_the_history_position_while_browsing() {
     assert!(!row0(&app).contains("History"), "{}", row0(&app));
     for t in ["one", "two", "three"] {
         app.input.insert_str(t);
-        app.input.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        app.input
+            .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     }
-    app.input.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
-    app.input.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+    app.input
+        .handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+    app.input
+        .handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
     let top = row0(&app);
     assert!(top.starts_with("── History 2/3 ─"), "{top}");
 }
@@ -591,8 +774,13 @@ fn input_box_shows_the_history_position_while_browsing() {
 fn scrollback_wraps_by_display_width() {
     let wrap = |text: &str, width| {
         let line = Line::raw(text);
-        wrap_scrollback(&line, width, Style::default()).iter()
-            .map(|row| row.iter().map(|(g, _)| g.content.as_ref()).collect::<String>())
+        wrap_scrollback(&line, width, Style::default())
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|(g, _)| g.content.as_ref())
+                    .collect::<String>()
+            })
             .collect::<Vec<_>>()
     };
     assert_eq!(wrap("你好世界吗", 5), ["你好", "世界", "吗"]);
@@ -618,14 +806,28 @@ fn scrollback_wrap_keeps_every_character_across_styles() {
     let strip = |s: &str| s.chars().filter(|c| *c != ' ').collect::<String>();
     for width in 2..=80 {
         let rows = wrap_scrollback(&line, width, Style::default());
-        let texts: Vec<String> =
-            rows.iter().map(|row| row.iter().map(|(g, _)| g.content.as_ref()).collect()).collect();
+        let texts: Vec<String> = rows
+            .iter()
+            .map(|row| row.iter().map(|(g, _)| g.content.as_ref()).collect())
+            .collect();
         let restored = texts.concat();
-        assert_eq!(strip(&restored), strip(&source), "content changed at width {width}");
+        assert_eq!(
+            strip(&restored),
+            strip(&source),
+            "content changed at width {width}"
+        );
         let lost = source.matches(' ').count() - restored.matches(' ').count();
-        assert!(lost < rows.len(), "more than one space per break dropped at width {width}");
-        assert!(rows.iter().all(|row| row.iter().map(|(_, w)| w).sum::<usize>() <= width));
-        assert!(rows.iter().flatten().any(|(g, w)| g.content == "👩\u{200d}💻" && *w == 2));
+        assert!(
+            lost < rows.len(),
+            "more than one space per break dropped at width {width}"
+        );
+        assert!(rows
+            .iter()
+            .all(|row| row.iter().map(|(_, w)| w).sum::<usize>() <= width));
+        assert!(rows
+            .iter()
+            .flatten()
+            .any(|(g, w)| g.content == "👩\u{200d}💻" && *w == 2));
         assert!(rows.iter().flatten().any(|(g, _)| g.content == "e\u{301}"));
     }
 }
@@ -635,8 +837,10 @@ fn scrollback_wrap_honors_newlines_tabs_and_line_styles() {
     let style = Style::default().fg(Color::Green);
     let line = Line::from(vec![Span::raw(""), Span::raw("first\n\tlast")]).style(style);
     let rows = wrap_scrollback(&line, 5, Style::default());
-    let text: Vec<String> =
-        rows.iter().map(|row| row.iter().map(|(g, _)| g.content.as_ref()).collect()).collect();
+    let text: Vec<String> = rows
+        .iter()
+        .map(|row| row.iter().map(|(g, _)| g.content.as_ref()).collect())
+        .collect();
     assert_eq!(text, ["first", "    l", "ast"]);
     assert!(rows.iter().flatten().all(|(g, _)| g.style.fg == style.fg));
 }
@@ -645,11 +849,19 @@ fn scrollback_wrap_honors_newlines_tabs_and_line_styles() {
 fn scrollback_wrap_keeps_zero_width_and_drops_other_controls() {
     let line = Line::raw("a\u{200b}b\u{7}c\u{1b}[31m");
     let rows = wrap_scrollback(&line, 80, Style::default());
-    let text: String = rows.iter().flatten().map(|(g, _)| g.content.as_ref()).collect();
+    let text: String = rows
+        .iter()
+        .flatten()
+        .map(|(g, _)| g.content.as_ref())
+        .collect();
     assert_eq!(text, "a\u{200b}bc[31m");
     // A leading combining mark gets a visible base instead of vanishing.
     let rows = wrap_scrollback(&Line::raw("\u{301}x"), 80, Style::default());
-    let text: String = rows.iter().flatten().map(|(g, _)| g.content.as_ref()).collect();
+    let text: String = rows
+        .iter()
+        .flatten()
+        .map(|(g, _)| g.content.as_ref())
+        .collect();
     assert_eq!(text, "◌\u{301}x");
 }
 
@@ -657,9 +869,15 @@ fn scrollback_wrap_keeps_zero_width_and_drops_other_controls() {
 fn scrollback_wrap_preserves_wide_graphemes_on_a_one_column_terminal() {
     let line = Line::raw("a中b👩\u{200d}💻x");
     let rows = wrap_scrollback(&line, 1, Style::default());
-    let displayed: String = rows.iter().flatten().map(|(g, _)| g.content.as_ref()).collect();
+    let displayed: String = rows
+        .iter()
+        .flatten()
+        .map(|(g, _)| g.content.as_ref())
+        .collect();
     assert_eq!(displayed, r"a\u{4e2d}b\u{1f469}\u{200d}\u{1f4bb}x");
-    assert!(rows.iter().all(|row| row.iter().map(|(_, width)| width).sum::<usize>() <= 1));
+    assert!(rows
+        .iter()
+        .all(|row| row.iter().map(|(_, width)| width).sum::<usize>() <= 1));
 }
 
 #[test]
@@ -715,7 +933,11 @@ fn input_wrap_preserves_combined_emoji_and_a_visible_cursor_at_the_right_edge() 
 
     let lines = vec!["你好".to_string()];
     let (rows, cur) = wrap_input_lines(&lines, 4, (0, lines[0].len()));
-    assert_eq!(rows.len(), 2, "the full row needs a new cell for the cursor");
+    assert_eq!(
+        rows.len(),
+        2,
+        "the full row needs a new cell for the cursor"
+    );
     assert_eq!(cur, 1);
     assert_eq!(rows[cur].start, lines[0].len());
     // A cursor elsewhere does not get the extra row.
@@ -730,8 +952,12 @@ fn narrow_input_renders_the_tail_and_the_cursor_without_clipping() {
     let area = Rect::new(0, 0, 10, DOCK_HEIGHT);
     let mut buf = Buffer::empty(area);
     draw_dock(&mut buf, area, &app);
-    assert!(buf.content.iter().any(|c| c.modifier.contains(Modifier::REVERSED)),
-        "a full-width final input row must still show its cursor");
+    assert!(
+        buf.content
+            .iter()
+            .any(|c| c.modifier.contains(Modifier::REVERSED)),
+        "a full-width final input row must still show its cursor"
+    );
 }
 
 #[test]
@@ -745,11 +971,17 @@ fn input_cursor_covers_a_whole_combined_emoji() {
     let area = Rect::new(0, 0, 40, DOCK_HEIGHT);
     let mut buf = Buffer::empty(area);
     draw_dock(&mut buf, area, &app);
-    let cursor: Vec<&str> = buf.content.iter()
+    let cursor: Vec<&str> = buf
+        .content
+        .iter()
         .filter(|c| c.modifier.contains(Modifier::REVERSED))
         .map(|c| c.symbol())
         .collect();
-    assert_eq!(cursor, ["👩\u{200d}💻"], "the cursor must cover the whole emoji");
+    assert_eq!(
+        cursor,
+        ["👩\u{200d}💻"],
+        "the cursor must cover the whole emoji"
+    );
 }
 
 #[test]
@@ -892,7 +1124,11 @@ async fn swap_agent_with_reason_fires_shutdown_before_start_in_order() {
 
     let text = std::fs::read_to_string(&transcript).unwrap();
     let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
-    assert_eq!(lines.len(), 2, "expected exactly two hook firings, got:\n{text}");
+    assert_eq!(
+        lines.len(),
+        2,
+        "expected exactly two hook firings, got:\n{text}"
+    );
 
     let first: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
     let second: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
@@ -1011,8 +1247,10 @@ fn mkapp() -> App {
 fn fresh_history_path() -> std::path::PathBuf {
     static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let p = std::env::temp_dir()
-        .join(format!("nanopi-test-history-{}-{n}.jsonl", std::process::id()));
+    let p = std::env::temp_dir().join(format!(
+        "nanopi-test-history-{}-{n}.jsonl",
+        std::process::id()
+    ));
     let _ = std::fs::remove_file(&p);
     p
 }
@@ -1058,7 +1296,12 @@ fn manual_chat_esc_restores_raw_input_without_changing_history() {
     assert_eq!(draft, raw);
     assert_eq!(text, "/not-a-command");
     let gate = ChatCommit::default();
-    app.pending_chat = Some(PendingChat { gate: gate.clone(), text, draft, shown: None });
+    app.pending_chat = Some(PendingChat {
+        gate: gate.clone(),
+        text,
+        draft,
+        shown: None,
+    });
     app.status = Status::Streaming;
     app.turn_started_at = Some(std::time::Instant::now());
     // The dock announces the pending prompt in the Pending area
@@ -1069,12 +1312,27 @@ fn manual_chat_esc_restores_raw_input_without_changing_history() {
     let rows: Vec<String> = (0..area.height)
         .map(|y| (0..area.width).map(|x| buf[(x, y)].symbol()).collect())
         .collect();
-    let pending_at = rows.iter().position(|r| r.contains("Pending · Esc to edit")).expect("pending area shown");
-    let status_at = rows.iter().position(|r| r.contains("thinking")).expect("status strip drawn");
-    assert!(pending_at < status_at, "Pending sits above the status strip");
+    let pending_at = rows
+        .iter()
+        .position(|r| r.contains("Pending · Esc to edit"))
+        .expect("pending area shown");
+    let status_at = rows
+        .iter()
+        .position(|r| r.contains("thinking"))
+        .expect("status strip drawn");
+    assert!(
+        pending_at < status_at,
+        "Pending sits above the status strip"
+    );
     let pending_text: String = rows[pending_at + 1].trim().to_string();
-    assert!(pending_text.contains("/not-a-command"), "prompt previewed: {pending_text}");
-    assert!(matches!(interpret_key(&mut app, key(KeyCode::Esc)), KeyAction::CancelTurn));
+    assert!(
+        pending_text.contains("/not-a-command"),
+        "prompt previewed: {pending_text}"
+    );
+    assert!(matches!(
+        interpret_key(&mut app, key(KeyCode::Esc)),
+        KeyAction::CancelTurn
+    ));
     let ct = CancellationToken::new();
     cancel_turn(&mut app, Some(&ct), None);
     assert!(ct.is_cancelled() && app.chat_withdrawn && !app.turn_was_cancelled);
@@ -1090,15 +1348,24 @@ fn manual_chat_modal_owns_escape_and_recovery_does_not_replace_new_draft() {
     let mut app = mkapp();
     app.status = Status::Streaming;
     app.pending_chat = Some(PendingChat {
-        gate: ChatCommit::default(), text: "first".into(), draft: "  first  \nsecond  ".into(), shown: None,
+        gate: ChatCommit::default(),
+        text: "first".into(),
+        draft: "  first  \nsecond  ".into(),
+        shown: None,
     });
     seed_input(&mut app, "/comp");
     assert!(app.palette.is_some());
-    assert!(matches!(interpret_key(&mut app, key(KeyCode::Esc)), KeyAction::Nothing));
+    assert!(matches!(
+        interpret_key(&mut app, key(KeyCode::Esc)),
+        KeyAction::Nothing
+    ));
     assert!(app.pending_chat.is_some());
     seed_input(&mut app, "new draft");
     let ct = CancellationToken::new();
-    assert!(matches!(interpret_key(&mut app, key(KeyCode::Esc)), KeyAction::CancelTurn));
+    assert!(matches!(
+        interpret_key(&mut app, key(KeyCode::Esc)),
+        KeyAction::CancelTurn
+    ));
     cancel_turn(&mut app, Some(&ct), None);
     let recall = KeyEvent::new(KeyCode::Char('r'), KeyModifiers::ALT);
     interpret_key(&mut app, recall);
@@ -1107,7 +1374,10 @@ fn manual_chat_modal_owns_escape_and_recovery_does_not_replace_new_draft() {
     interpret_key(&mut app, recall);
     assert_eq!(app.input.as_string(), "  first  \nsecond  ");
     assert!(app.recovered_chats.is_empty());
-    assert!(matches!(interpret_key(&mut app, key(KeyCode::Enter)), KeyAction::ChatTurn { .. }));
+    assert!(matches!(
+        interpret_key(&mut app, key(KeyCode::Enter)),
+        KeyAction::ChatTurn { .. }
+    ));
 }
 
 #[test]
@@ -1179,7 +1449,10 @@ async fn steer_that_missed_its_turn_is_handed_back() {
 #[tokio::test]
 async fn steer_with_a_full_channel_is_handed_back_without_waiting() {
     let (tx, mut rx) = mpsc::channel::<SteerMessage>(1);
-    tx.try_send(SteerMessage::Steering { text: "first".into() }).unwrap();
+    tx.try_send(SteerMessage::Steering {
+        text: "first".into(),
+    })
+    .unwrap();
     let got = tokio::time::timeout(
         std::time::Duration::from_millis(100),
         try_steer(Some(&tx), "second".into()),
@@ -1226,11 +1499,26 @@ fn slash_command_while_streaming_resolves_as_a_command() {
 
 #[test]
 fn slash_base_dispatch_and_completion() {
-    assert!(matches!(dispatch_slash(SlashCmd::Base, "".into()), KeyAction::ShowBase));
-    for arg in ["migrate ~/new root", "migrate \"~/new root\"", "migrate '~/new root'"] {
-        assert!(matches!(parse_base_args(arg), KeyAction::RequestBaseMove(path) if path == "~/new root"));
+    assert!(matches!(
+        dispatch_slash(SlashCmd::Base, "".into()),
+        KeyAction::ShowBase
+    ));
+    for arg in [
+        "migrate ~/new root",
+        "migrate \"~/new root\"",
+        "migrate '~/new root'",
+    ] {
+        assert!(
+            matches!(parse_base_args(arg), KeyAction::RequestBaseMove(path) if path == "~/new root")
+        );
     }
-    for arg in ["migrate", "migrate ''", "migrate \"unclosed", "move /somewhere", "migrate /first\nsecond"] {
+    for arg in [
+        "migrate",
+        "migrate ''",
+        "migrate \"unclosed",
+        "move /somewhere",
+        "migrate /first\nsecond",
+    ] {
         assert!(matches!(parse_base_args(arg), KeyAction::BaseUsage));
     }
     let mut app = mkapp();
@@ -1239,8 +1527,10 @@ fn slash_base_dispatch_and_completion() {
     assert_eq!(app.input.as_string(), "/base migrate ");
     app.input.insert_str("a path with spaces");
     sync_palette(&mut app);
-    assert!(matches!(interpret_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
-        KeyAction::RequestBaseMove(path) if path == "a path with spaces"));
+    assert!(
+        matches!(interpret_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+        KeyAction::RequestBaseMove(path) if path == "a path with spaces")
+    );
 }
 
 #[test]
@@ -1288,17 +1578,28 @@ fn profile_argument_candidates_match_names_and_show_model_and_active_status() {
     let broken = crate::profile::create_in(h, "work-broken", None).unwrap();
     std::fs::write(broken, "[oops").unwrap();
     let (_, rows) = argument_candidates("/profile use ", Some(h), "work").unwrap();
-    assert_eq!(rows.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(), ["default", "work", "work-broken"]);
+    assert_eq!(
+        rows.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(),
+        ["default", "work", "work-broken"]
+    );
     assert_eq!(rows[1].description, "active · work-model");
     assert_eq!(rows[2].description, "config could not be loaded");
     for (input, expected) in [
-        ("/profile sh", "show"), ("/profile us", "use"), ("/orchestrator of", "off"),
-        ("/profile use work-b", "work-broken"), ("/profile ed", "edit"),
-        ("/profile ren", "rename"), ("/profile rename work-b", "work-broken"),
+        ("/profile sh", "show"),
+        ("/profile us", "use"),
+        ("/orchestrator of", "off"),
+        ("/profile use work-b", "work-broken"),
+        ("/profile ed", "edit"),
+        ("/profile ren", "rename"),
+        ("/profile rename work-b", "work-broken"),
         ("/profile mv work-b", "work-broken"),
-        ("/profile copy_as_new work-b", "work-broken"), ("/profile edit work-b", "work-broken"),
-        ("/profile delete work-b", "work-broken"), ("/profile rm work-b", "work-broken"),
-        ("/account ad", "add"), ("/account rem", "remove"), ("/account ed", "edit"),
+        ("/profile copy_as_new work-b", "work-broken"),
+        ("/profile edit work-b", "work-broken"),
+        ("/profile delete work-b", "work-broken"),
+        ("/profile rm work-b", "work-broken"),
+        ("/account ad", "add"),
+        ("/account rem", "remove"),
+        ("/account ed", "edit"),
     ] {
         let (prefix, rows) = argument_candidates(input, Some(h), "work").unwrap();
         assert!(input.starts_with(&prefix));
@@ -1307,12 +1608,27 @@ fn profile_argument_candidates_match_names_and_show_model_and_active_status() {
     }
     for command in ["/profile rename ", "/profile mv "] {
         let (_, rows) = argument_candidates(command, Some(h), "work").unwrap();
-        assert_eq!(rows.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(), ["work", "work-broken"]);
+        assert_eq!(
+            rows.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(),
+            ["work", "work-broken"]
+        );
     }
-    for input in ["/etc/hosts is missing", "/profile edit missing", "/profile delete work --yes",
-        "/profile rename work ", "/profile mv default", "/orchestrator", "/orchestrator sh",
-        "/orchestrator us", "/orchestrator use ", "/profile show "] {
-        assert!(argument_candidates(input, Some(h), "work").is_none(), "{input}");
+    for input in [
+        "/etc/hosts is missing",
+        "/profile edit missing",
+        "/profile delete work --yes",
+        "/profile rename work ",
+        "/profile mv default",
+        "/orchestrator",
+        "/orchestrator sh",
+        "/orchestrator us",
+        "/orchestrator use ",
+        "/profile show ",
+    ] {
+        assert!(
+            argument_candidates(input, Some(h), "work").is_none(),
+            "{input}"
+        );
     }
 }
 
@@ -1320,7 +1636,10 @@ fn profile_argument_candidates_match_names_and_show_model_and_active_status() {
 /// `model-response` subcommands; Enter dispatches the raw argument.
 #[test]
 fn stats_is_registered_with_tools_and_model_response() {
-    let item = slash_items().into_iter().find(|i| i.label == "/stats").expect("/stats in the menu");
+    let item = slash_items()
+        .into_iter()
+        .find(|i| i.label == "/stats")
+        .expect("/stats in the menu");
     assert_eq!(item.payload, SlashCmd::Stats);
     assert!(command_menu_items(&[fake_command("stats", "fixture")]).is_empty());
     let (prefix, rows) = argument_candidates("/stats ", None, "work").unwrap();
@@ -1330,10 +1649,16 @@ fn stats_is_registered_with_tools_and_model_response() {
         ["tools", "model-response", "outcomes", "backfill-outcomes"]
     );
     let (_, rows) = argument_candidates("/stats to", None, "work").unwrap();
-    assert_eq!(rows.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(), ["tools"]);
+    assert_eq!(
+        rows.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(),
+        ["tools"]
+    );
     let (prefix, rows) = argument_candidates("/stats mo", None, "work").unwrap();
     assert_eq!(prefix, "/stats ");
-    assert_eq!(rows.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(), ["model-response"]);
+    assert_eq!(
+        rows.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(),
+        ["model-response"]
+    );
     assert!(argument_candidates("/stats bogus", None, "work").is_none());
     for (text, arg) in [
         ("/stats tools", "tools"),
@@ -1362,18 +1687,30 @@ fn stats_command_lines_use_the_session_repo() {
     store
         .record_tool_durations(
             &[crate::stats::tool_durations::ToolSample {
-                repo: "shop".into(), tool: "bash".into(), class: "npm test".into(), ms: 45_000,
+                repo: "shop".into(),
+                tool: "bash".into(),
+                class: "npm test".into(),
+                ms: 45_000,
             }],
             1,
         )
         .unwrap();
     let out = stats_command_lines("tools", &root.join("web"));
-    assert!(out[1].contains("npm test") && out[1].contains("45s"), "{out:?}");
-    assert_eq!(stats_command_lines("", &root), vec![crate::stats::tool_durations::STATS_USAGE.to_string()]);
+    assert!(
+        out[1].contains("npm test") && out[1].contains("45s"),
+        "{out:?}"
+    );
+    assert_eq!(
+        stats_command_lines("", &root),
+        vec![crate::stats::tool_durations::STATS_USAGE.to_string()]
+    );
     assert_eq!(stats_command_lines("bogus", &root).len(), 2);
     // model-response spans every repo and session: no cwd needed.
     let out = stats_command_lines("model-response", &root);
-    assert!(out[0].starts_with("no model responses recorded yet"), "{out:?}");
+    assert!(
+        out[0].starts_with("no model responses recorded yet"),
+        "{out:?}"
+    );
     let out = stats_command_lines("outcomes", &root);
     assert!(out[0].contains("backfill-outcomes"), "{out:?}");
 }
@@ -1385,10 +1722,14 @@ fn profile_delete_completion_only_suggests_deletable_profiles() {
     let work = crate::profile::create_in(h, "work", None).unwrap();
     crate::profile::create_in(h, "office", None).unwrap();
     #[cfg(unix)]
-    std::os::unix::fs::symlink(work.parent().unwrap(), crate::profile::dir_in(h, "linked")).unwrap();
+    std::os::unix::fs::symlink(work.parent().unwrap(), crate::profile::dir_in(h, "linked"))
+        .unwrap();
     for command in ["/profile delete ", "/profile rm "] {
         let (_, rows) = argument_candidates(command, Some(h), "work").unwrap();
-        assert_eq!(rows.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(), ["office"]);
+        assert_eq!(
+            rows.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(),
+            ["office"]
+        );
     }
     assert!(argument_candidates("/profile delete work", Some(h), "work").is_none());
     assert!(argument_candidates("/profile delete default", Some(h), "work").is_none());
@@ -1403,23 +1744,33 @@ fn profile_delete_completion_only_suggests_deletable_profiles() {
 fn account_argument_candidates_complete_supported_subcommands_and_local_ids() {
     let home = crate::TempNanopiHome::new();
     let h = home.path();
-    write_accounts(h, &[
-        ("deepseek", "https://deepseek.example.invalid/v1"),
-        ("ollama", "http://localhost:11434/v1"),
-        ("work-prod", "https://work.example.invalid/v1"),
-    ]);
+    write_accounts(
+        h,
+        &[
+            ("deepseek", "https://deepseek.example.invalid/v1"),
+            ("ollama", "http://localhost:11434/v1"),
+            ("work-prod", "https://work.example.invalid/v1"),
+        ],
+    );
     // `/account ` — every supported subcommand, in order.
     let (prefix, rows) = argument_candidates("/account ", Some(h), "deepseek").unwrap();
     assert_eq!(prefix, "/account ");
-    assert_eq!(rows.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(),
-        ["list", "show", "add", "edit", "remove", "test", "import"]);
+    assert_eq!(
+        rows.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(),
+        ["list", "show", "add", "edit", "remove", "test", "import"]
+    );
     // Partial subcommand.
     for (input, expected) in [
-        ("/account li", "list"), ("/account sho", "show"), ("/account ad", "add"),
-        ("/account ed", "edit"), ("/account rem", "remove"), ("/account tes", "test"),
+        ("/account li", "list"),
+        ("/account sho", "show"),
+        ("/account ad", "add"),
+        ("/account ed", "edit"),
+        ("/account rem", "remove"),
+        ("/account tes", "test"),
         ("/account imp", "import"),
         // Alias row: `rm` shares the `remove` handler.
-        ("/account rm", "remove"), ("/account del", "remove"),
+        ("/account rm", "remove"),
+        ("/account del", "remove"),
     ] {
         let (_, rows) = argument_candidates(input, Some(h), "deepseek").unwrap();
         assert_eq!(rows.len(), 1, "{input}");
@@ -1430,20 +1781,41 @@ fn account_argument_candidates_complete_supported_subcommands_and_local_ids() {
         let input = format!("/account {sub} ");
         let (prefix, rows) = argument_candidates(input.as_str(), Some(h), "deepseek").unwrap();
         assert_eq!(prefix, input);
-        assert_eq!(rows.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(),
-            ["deepseek", "ollama", "work-prod"], "{sub}");
+        assert_eq!(
+            rows.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(),
+            ["deepseek", "ollama", "work-prod"],
+            "{sub}"
+        );
     }
     // Partial id, including extra whitespace accepted by the dispatcher.
     let (prefix, rows) = argument_candidates("/account edit  wo", Some(h), "deepseek").unwrap();
     assert_eq!(prefix, "/account edit ");
-    assert_eq!(rows.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(), ["work-prod"]);
+    assert_eq!(
+        rows.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(),
+        ["work-prod"]
+    );
     let (_, rows) = argument_candidates("/account show ", Some(h), "ollama").unwrap();
-    assert_eq!(rows.iter().map(|r| r.description.as_str()).collect::<Vec<_>>(),
-        ["", "active account", ""]);
+    assert_eq!(
+        rows.iter()
+            .map(|r| r.description.as_str())
+            .collect::<Vec<_>>(),
+        ["", "active account", ""]
+    );
     // A new account ID, flags, and extra words are not completion targets.
-    for input in ["/account nope", "/account edit zz", "/account add x",
-        "/account import --dry-run", "/account edit wo extra"] {
-        assert!(argument_candidates(input, Some(h), "deepseek").unwrap().1.is_empty(), "{input}");
+    for input in [
+        "/account nope",
+        "/account edit zz",
+        "/account add x",
+        "/account import --dry-run",
+        "/account edit wo extra",
+    ] {
+        assert!(
+            argument_candidates(input, Some(h), "deepseek")
+                .unwrap()
+                .1
+                .is_empty(),
+            "{input}"
+        );
     }
     for input in ["/account ed", "/account edit "] {
         let (_, rows) = argument_candidates(input, None, "deepseek").unwrap();
@@ -1451,7 +1823,10 @@ fn account_argument_candidates_complete_supported_subcommands_and_local_ids() {
     }
     // A malformed store produces no ID suggestions.
     std::fs::write(h.join(crate::account::FILE_NAME), "[oops").unwrap();
-    assert!(argument_candidates("/account edit ", Some(h), "deepseek").unwrap().1.is_empty());
+    assert!(argument_candidates("/account edit ", Some(h), "deepseek")
+        .unwrap()
+        .1
+        .is_empty());
 }
 
 fn write_accounts(home: &std::path::Path, accounts: &[(&str, &str)]) {
@@ -1469,17 +1844,32 @@ fn write_accounts(home: &std::path::Path, accounts: &[(&str, &str)]) {
 #[test]
 fn palette_tab_fills_account_subcommand_and_id_then_enter_dispatches() {
     let home = crate::TempNanopiHome::new();
-    write_accounts(home.path(), &[("deepseek", "https://deepseek.example.invalid/v1")]);
+    write_accounts(
+        home.path(),
+        &[("deepseek", "https://deepseek.example.invalid/v1")],
+    );
     let mut app = mkapp();
     let key = |key| KeyEvent::new(key, KeyModifiers::NONE);
     seed_input(&mut app, "/account ed");
-    assert_eq!(app.palette.as_ref().unwrap().selected().unwrap().label, "edit");
-    assert!(matches!(interpret_key(&mut app, key(KeyCode::Tab)), KeyAction::Nothing));
+    assert_eq!(
+        app.palette.as_ref().unwrap().selected().unwrap().label,
+        "edit"
+    );
+    assert!(matches!(
+        interpret_key(&mut app, key(KeyCode::Tab)),
+        KeyAction::Nothing
+    ));
     assert_eq!(app.input.as_string(), "/account edit ");
     assert_eq!(app.palette.as_ref().unwrap().visible().len(), 1);
-    assert_eq!(app.palette.as_ref().unwrap().selected().unwrap().label, "deepseek");
+    assert_eq!(
+        app.palette.as_ref().unwrap().selected().unwrap().label,
+        "deepseek"
+    );
     seed_input(&mut app, "dee");
-    assert!(matches!(interpret_key(&mut app, key(KeyCode::Tab)), KeyAction::Nothing));
+    assert!(matches!(
+        interpret_key(&mut app, key(KeyCode::Tab)),
+        KeyAction::Nothing
+    ));
     assert_eq!(app.input.as_string(), "/account edit deepseek ");
     assert!(matches!(interpret_key(&mut app, key(KeyCode::Enter)),
         KeyAction::Account(arg) if arg == "edit deepseek"));
@@ -1493,40 +1883,82 @@ fn palette_tab_fills_account_subcommand_and_id_then_enter_dispatches() {
 fn argument_candidate_cache_reads_once_per_slot_and_resets() {
     let home = tempfile::tempdir().unwrap();
     let h = home.path();
-    write_accounts(h, &[("deepseek", "https://a.invalid/v1"), ("work", "https://b.invalid/v1")]);
-    let labels = |rows: Vec<MenuItem<SlashCmd>>| rows.into_iter().map(|r| r.label).collect::<Vec<_>>();
+    write_accounts(
+        h,
+        &[
+            ("deepseek", "https://a.invalid/v1"),
+            ("work", "https://b.invalid/v1"),
+        ],
+    );
+    let labels =
+        |rows: Vec<MenuItem<SlashCmd>>| rows.into_iter().map(|r| r.label).collect::<Vec<_>>();
     let mut cache = None;
-    let rows = argument_candidates_cached("/account edit ", Some(h), "deepseek", &mut cache).unwrap().1;
+    let rows = argument_candidates_cached("/account edit ", Some(h), "deepseek", &mut cache)
+        .unwrap()
+        .1;
     assert_eq!(labels(rows), ["deepseek", "work"]);
     // Remove the store: a cache hit must not notice (no re-read).
     std::fs::remove_file(h.join(crate::account::FILE_NAME)).unwrap();
-    for (input, expected) in [("/account edit w", &["work"][..]), ("/account edit  d", &["deepseek"]), ("/account edit ", &["deepseek", "work"])] {
-        let (prefix, rows) = argument_candidates_cached(input, Some(h), "deepseek", &mut cache).unwrap();
+    for (input, expected) in [
+        ("/account edit w", &["work"][..]),
+        ("/account edit  d", &["deepseek"]),
+        ("/account edit ", &["deepseek", "work"]),
+    ] {
+        let (prefix, rows) =
+            argument_candidates_cached(input, Some(h), "deepseek", &mut cache).unwrap();
         assert_eq!(prefix, "/account edit ");
         assert_eq!(labels(rows), expected, "{input}");
     }
     // A different subcommand is a different slot: read again.
-    assert!(argument_candidates_cached("/account show ", Some(h), "deepseek", &mut cache).unwrap().1.is_empty());
+    assert!(
+        argument_candidates_cached("/account show ", Some(h), "deepseek", &mut cache)
+            .unwrap()
+            .1
+            .is_empty()
+    );
     write_accounts(h, &[("ollama", "http://localhost:11434/v1")]);
-    assert!(argument_candidates_cached("/account show o", Some(h), "deepseek", &mut cache).unwrap().1.is_empty(),
-        "same slot still served from cache");
+    assert!(
+        argument_candidates_cached("/account show o", Some(h), "deepseek", &mut cache)
+            .unwrap()
+            .1
+            .is_empty(),
+        "same slot still served from cache"
+    );
     // Leaving the argument slot (back to subcommands) drops the cache.
     argument_candidates_cached("/account sh", Some(h), "deepseek", &mut cache).unwrap();
     assert!(cache.is_none());
-    let rows = argument_candidates_cached("/account show ", Some(h), "deepseek", &mut cache).unwrap().1;
+    let rows = argument_candidates_cached("/account show ", Some(h), "deepseek", &mut cache)
+        .unwrap()
+        .1;
     assert_eq!(labels(rows), ["ollama"]);
 
     // `/profile <sub> ` caches profile names and their loaded configs too.
     let work = crate::profile::create_in(h, "work", None).unwrap();
     std::fs::write(&work, "model = \"m1\"\n").unwrap();
-    let rows = argument_candidates_cached("/profile use ", Some(h), "default", &mut cache).unwrap().1;
-    assert_eq!(rows.iter().map(|r| (r.label.as_str(), r.description.as_str())).collect::<Vec<_>>()[1], ("work", "m1"));
+    let rows = argument_candidates_cached("/profile use ", Some(h), "default", &mut cache)
+        .unwrap()
+        .1;
+    assert_eq!(
+        rows.iter()
+            .map(|r| (r.label.as_str(), r.description.as_str()))
+            .collect::<Vec<_>>()[1],
+        ("work", "m1")
+    );
     std::fs::write(&work, "model = \"m2\"\n").unwrap();
     crate::profile::create_in(h, "wide", None).unwrap();
-    let rows = argument_candidates_cached("/profile use w", Some(h), "default", &mut cache).unwrap().1;
-    assert_eq!(rows.iter().map(|r| (r.label.as_str(), r.description.as_str())).collect::<Vec<_>>(), [("work", "m1")]);
+    let rows = argument_candidates_cached("/profile use w", Some(h), "default", &mut cache)
+        .unwrap()
+        .1;
+    assert_eq!(
+        rows.iter()
+            .map(|r| (r.label.as_str(), r.description.as_str()))
+            .collect::<Vec<_>>(),
+        [("work", "m1")]
+    );
     // Another profile subcommand is another slot.
-    let rows = argument_candidates_cached("/profile edit w", Some(h), "default", &mut cache).unwrap().1;
+    let rows = argument_candidates_cached("/profile edit w", Some(h), "default", &mut cache)
+        .unwrap()
+        .1;
     assert_eq!(labels(rows), ["wide", "work"]);
     assert_eq!(cache.as_ref().unwrap().key.1, "edit");
 }
@@ -1538,21 +1970,46 @@ fn palette_argument_cache_invalidated_when_palette_closes() {
     let home = crate::TempNanopiHome::new();
     write_accounts(home.path(), &[("deepseek", "https://a.invalid/v1")]);
     let mut app = mkapp();
-    let labels = |app: &App| app.palette.as_ref().unwrap().visible().iter().map(|r| r.label.clone()).collect::<Vec<_>>();
+    let labels = |app: &App| {
+        app.palette
+            .as_ref()
+            .unwrap()
+            .visible()
+            .iter()
+            .map(|r| r.label.clone())
+            .collect::<Vec<_>>()
+    };
     seed_input(&mut app, "/account edit ");
     assert_eq!(labels(&app), ["deepseek"]);
     assert!(app.palette_arg_cache.is_some());
-    write_accounts(home.path(), &[("deepseek", "https://a.invalid/v1"), ("dev", "https://b.invalid/v1")]);
+    write_accounts(
+        home.path(),
+        &[
+            ("deepseek", "https://a.invalid/v1"),
+            ("dev", "https://b.invalid/v1"),
+        ],
+    );
     seed_input(&mut app, "d");
-    assert_eq!(labels(&app), ["deepseek"], "cache hit: accounts.toml not re-read");
+    assert_eq!(
+        labels(&app),
+        ["deepseek"],
+        "cache hit: accounts.toml not re-read"
+    );
     // Esc closes the palette and clears the input.
-    assert!(matches!(interpret_key(&mut app, KeyEvent::from(KeyCode::Esc)), KeyAction::Nothing));
+    assert!(matches!(
+        interpret_key(&mut app, KeyEvent::from(KeyCode::Esc)),
+        KeyAction::Nothing
+    ));
     assert!(app.palette.is_none());
     seed_input(&mut app, "hello");
     assert!(app.palette.is_none() && app.palette_arg_cache.is_none());
     app.input.clear();
     seed_input(&mut app, "/account edit d");
-    assert_eq!(labels(&app), ["deepseek", "dev"], "reopened palette reads fresh rows");
+    assert_eq!(
+        labels(&app),
+        ["deepseek", "dev"],
+        "reopened palette reads fresh rows"
+    );
     // A palette closed without a sync in between (e.g. dispatch) also
     // drops the cache on the next sync.
     write_accounts(home.path(), &[("deepseek", "https://a.invalid/v1")]);
@@ -1576,51 +2033,93 @@ fn git_branch_is_cached_and_refreshed_on_interval_or_cwd_change() {
     app.cwd = repo.path().to_path_buf();
     let t0 = std::time::Instant::now();
     assert!(refresh_git_branch(&mut app, t0));
-    assert_eq!((app.git_branch.branch.as_str(), app.git_branch.reads), ("main", 1));
+    assert_eq!(
+        (app.git_branch.branch.as_str(), app.git_branch.reads),
+        ("main", 1)
+    );
     std::fs::write(repo.path().join(".git/HEAD"), "ref: refs/heads/dev\n").unwrap();
     // Within the interval: no read, and drawing never reads either.
     for ms in [0, 120, 1999] {
-        assert!(!refresh_git_branch(&mut app, t0 + std::time::Duration::from_millis(ms)));
+        assert!(!refresh_git_branch(
+            &mut app,
+            t0 + std::time::Duration::from_millis(ms)
+        ));
     }
     let area = Rect::new(0, 0, 120, DOCK_HEIGHT);
     let mut buf = Buffer::empty(area);
     draw_dock(&mut buf, area, &app);
     let screen: String = (0..area.height)
-        .map(|y| (0..area.width).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>())
+        .map(|y| {
+            (0..area.width)
+                .map(|x| buf[(x, y)].symbol().to_string())
+                .collect::<String>()
+        })
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(screen.contains("(main)") && !screen.contains("(dev)"), "{screen}");
-    assert_eq!((app.git_branch.branch.as_str(), app.git_branch.reads), ("main", 1));
+    assert!(
+        screen.contains("(main)") && !screen.contains("(dev)"),
+        "{screen}"
+    );
+    assert_eq!(
+        (app.git_branch.branch.as_str(), app.git_branch.reads),
+        ("main", 1)
+    );
     // Interval elapsed: re-read.
     assert!(refresh_git_branch(&mut app, t0 + GIT_BRANCH_REFRESH));
-    assert_eq!((app.git_branch.branch.as_str(), app.git_branch.reads), ("dev", 2));
+    assert_eq!(
+        (app.git_branch.branch.as_str(), app.git_branch.reads),
+        ("dev", 2)
+    );
     // cwd change: re-read immediately.
     app.cwd = other.path().to_path_buf();
     assert!(refresh_git_branch(&mut app, t0 + GIT_BRANCH_REFRESH));
-    assert_eq!((app.git_branch.branch.as_str(), app.git_branch.reads), ("other", 3));
+    assert_eq!(
+        (app.git_branch.branch.as_str(), app.git_branch.reads),
+        ("other", 3)
+    );
     assert!(!refresh_git_branch(&mut app, t0 + GIT_BRANCH_REFRESH));
 }
 
 #[test]
 fn account_empty_completion_preserves_existing_dispatch() {
     let home = crate::TempNanopiHome::new();
-    write_accounts(home.path(), &[("deepseek", "https://api.example.invalid/v1")]);
+    write_accounts(
+        home.path(),
+        &[("deepseek", "https://api.example.invalid/v1")],
+    );
     let mut app = mkapp();
-    for arg in ["list", "show missing", "add new", "edit zz", "delete missing", "rm missing",
-        "test missing", "import --dry-run", "bogus"] {
+    for arg in [
+        "list",
+        "show missing",
+        "add new",
+        "edit zz",
+        "delete missing",
+        "rm missing",
+        "test missing",
+        "import --dry-run",
+        "bogus",
+    ] {
         let input = format!("/account {arg} ");
         seed_input(&mut app, &input);
         assert!(app.palette.as_ref().unwrap().is_empty(), "{input}");
-        assert!(matches!(interpret_key(&mut app, KeyEvent::from(KeyCode::Tab)), KeyAction::Nothing));
+        assert!(matches!(
+            interpret_key(&mut app, KeyEvent::from(KeyCode::Tab)),
+            KeyAction::Nothing
+        ));
         assert_eq!(app.input.as_string(), input);
-        assert!(matches!(interpret_key(&mut app, KeyEvent::from(KeyCode::Enter)),
-            KeyAction::Account(raw) if raw == arg), "{input}");
+        assert!(
+            matches!(interpret_key(&mut app, KeyEvent::from(KeyCode::Enter)),
+            KeyAction::Account(raw) if raw == arg),
+            "{input}"
+        );
         assert!(app.input.is_empty());
     }
     for input in ["/account", "/account "] {
         seed_input(&mut app, input);
-        assert!(matches!(interpret_key(&mut app, KeyEvent::from(KeyCode::Enter)),
-            KeyAction::Account(raw) if raw.is_empty()));
+        assert!(
+            matches!(interpret_key(&mut app, KeyEvent::from(KeyCode::Enter)),
+            KeyAction::Account(raw) if raw.is_empty())
+        );
     }
 }
 
@@ -1631,12 +2130,21 @@ fn palette_tab_fills_subcommand_then_profile_and_enter_dispatches() {
     let mut app = mkapp();
     let key = |key| KeyEvent::new(key, KeyModifiers::NONE);
     seed_input(&mut app, "/profile u");
-    assert_eq!(app.palette.as_ref().unwrap().selected().unwrap().label, "use");
-    assert!(matches!(interpret_key(&mut app, key(KeyCode::Tab)), KeyAction::Nothing));
+    assert_eq!(
+        app.palette.as_ref().unwrap().selected().unwrap().label,
+        "use"
+    );
+    assert!(matches!(
+        interpret_key(&mut app, key(KeyCode::Tab)),
+        KeyAction::Nothing
+    ));
     assert_eq!(app.input.as_string(), "/profile use ");
     assert_eq!(app.palette.as_ref().unwrap().visible().len(), 2);
     interpret_key(&mut app, key(KeyCode::Down));
-    assert!(matches!(interpret_key(&mut app, key(KeyCode::Tab)), KeyAction::Nothing));
+    assert!(matches!(
+        interpret_key(&mut app, key(KeyCode::Tab)),
+        KeyAction::Nothing
+    ));
     assert_eq!(app.input.as_string(), "/profile use work ");
     assert!(matches!(interpret_key(&mut app, key(KeyCode::Enter)),
         KeyAction::Profile(ProfileCmd::Use(Some(name))) if name == "work"));
@@ -1657,13 +2165,22 @@ fn profile_use_without_name_and_bare_orchestrator_each_dispatch_once() {
     let enter = KeyEvent::from(KeyCode::Enter);
     for text in ["/profile use", "/profile use "] {
         seed_input(&mut app, text);
-        assert!(matches!(interpret_key(&mut app, enter), KeyAction::Profile(ProfileCmd::Use(None))), "{text:?}");
+        assert!(
+            matches!(
+                interpret_key(&mut app, enter),
+                KeyAction::Profile(ProfileCmd::Use(None))
+            ),
+            "{text:?}"
+        );
         assert!(app.input.is_empty());
         assert!(matches!(interpret_key(&mut app, enter), KeyAction::Nothing));
     }
     for text in ["/orchestrator", "/orchestrator "] {
         seed_input(&mut app, text);
-        assert!(matches!(interpret_key(&mut app, enter), KeyAction::ShowOrchestrator), "{text:?}");
+        assert!(
+            matches!(interpret_key(&mut app, enter), KeyAction::ShowOrchestrator),
+            "{text:?}"
+        );
         assert!(app.input.is_empty());
     }
 }
@@ -1702,23 +2219,46 @@ fn recorded_failure_status_does_not_change_retry_classification() {
     use std::time::Duration;
     let base = "provider error: model temporarily unavailable: rate limited";
     for status in [400, 401, 403] {
-        let with = format!("{base} (recorded failure: HTTP {status} (response body omitted)) (retry in 28s)");
+        let with = format!(
+            "{base} (recorded failure: HTTP {status} (response body omitted)) (retry in 28s)"
+        );
         let bare = format!("{base} (retry in 28s)");
-        assert_eq!(turn_error_is_transient(&with), turn_error_is_transient(&bare), "{with}");
+        assert_eq!(
+            turn_error_is_transient(&with),
+            turn_error_is_transient(&bare),
+            "{with}"
+        );
         assert!(turn_error_is_transient(&with), "{with}");
-        assert_eq!(crate::goal::classify_error(&with), crate::goal::classify_error(&bare), "{with}");
-        assert_eq!(turn_retry_hint(&with), Some(Duration::from_secs(28)), "{with}");
+        assert_eq!(
+            crate::goal::classify_error(&with),
+            crate::goal::classify_error(&bare),
+            "{with}"
+        );
+        assert_eq!(
+            turn_retry_hint(&with),
+            Some(Duration::from_secs(28)),
+            "{with}"
+        );
     }
     let t = crate::provider::health::without_recorded_failure;
-    assert_eq!(t("a (recorded failure: HTTP 403 (x)) (retry in 5s)"), "a (retry in 5s)");
+    assert_eq!(
+        t("a (recorded failure: HTTP 403 (x)) (retry in 5s)"),
+        "a (retry in 5s)"
+    );
     assert_eq!(t("plain"), "plain");
 }
 
 #[test]
 fn turn_retry_delay_uses_hint_with_cap() {
     use std::time::Duration;
-    assert_eq!(turn_retry_hint("x (retry in 28s)"), Some(Duration::from_secs(28)));
-    assert_eq!(turn_retry_hint("x (retry in 600s)"), Some(Duration::from_secs(60)));
+    assert_eq!(
+        turn_retry_hint("x (retry in 28s)"),
+        Some(Duration::from_secs(28))
+    );
+    assert_eq!(
+        turn_retry_hint("x (retry in 600s)"),
+        Some(Duration::from_secs(60))
+    );
     assert_eq!(turn_retry_hint("x (retry in soon)"), None);
     assert_eq!(turn_retry_hint("no hint"), None);
     let now = std::time::Instant::now();
@@ -1729,7 +2269,10 @@ fn turn_retry_delay_uses_hint_with_cap() {
     assert_eq!(r.at - now, crate::goal::retry_delay(1).min(TURN_RETRY_CAP));
     let r = plan_turn_retry("send timeout: no response headers after 60s", 1, now).unwrap();
     assert_eq!((r.at - now, r.attempt), (TURN_RETRY_CAP, 2));
-    assert_eq!(turn_retry_note(&r, now), "provider unavailable — retrying in 60s (Esc cancels)");
+    assert_eq!(
+        turn_retry_note(&r, now),
+        "provider unavailable — retrying in 60s (Esc cancels)"
+    );
 }
 
 #[test]
@@ -1749,7 +2292,10 @@ fn esc_cancels_pending_turn_retry() {
     let r = plan_turn_retry("provider transport failed: x (retry in 5s)", 0, now).unwrap();
     app.status_note = Some(turn_retry_note(&r, now));
     app.turn_retry = Some(r);
-    assert!(matches!(interpret_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)), KeyAction::Nothing));
+    assert!(matches!(
+        interpret_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+        KeyAction::Nothing
+    ));
     assert!(app.turn_retry.is_none());
     assert!(app.status_note.is_none());
     // An unrelated note survives a cancel.
@@ -1970,11 +2516,7 @@ fn a_refusal_never_becomes_a_turn_even_mid_stream() {
 fn a_plugin_command_is_not_unknown() {
     struct H;
     impl crate::command::CommandHandler for H {
-        fn run(
-            &self,
-            _n: &str,
-            _a: &str,
-        ) -> Result<crate::command::CommandAction, String> {
+        fn run(&self, _n: &str, _a: &str) -> Result<crate::command::CommandAction, String> {
             Ok(crate::command::CommandAction::Print("ok".into()))
         }
     }
@@ -2015,7 +2557,9 @@ fn a_loaded_skill_is_in_the_vocabulary() {
         source: crate::resources::SkillSource::Project,
         disable_model_invocation: false,
     }];
-    assert!(known_command_names(&app).iter().any(|n| n == "skill:review"));
+    assert!(known_command_names(&app)
+        .iter()
+        .any(|n| n == "skill:review"));
 }
 
 /// The single-source-of-truth rule, asserted directly: everything
@@ -2028,11 +2572,7 @@ fn the_vocabulary_is_exactly_the_palette() {
     // and the test comes back green when the two are separated.
     struct H;
     impl crate::command::CommandHandler for H {
-        fn run(
-            &self,
-            _n: &str,
-            _a: &str,
-        ) -> Result<crate::command::CommandAction, String> {
+        fn run(&self, _n: &str, _a: &str) -> Result<crate::command::CommandAction, String> {
             Ok(crate::command::CommandAction::Print("ok".into()))
         }
     }
@@ -2063,10 +2603,7 @@ fn the_vocabulary_is_exactly_the_palette() {
     for (label, name) in labels.iter().zip(&known) {
         assert_eq!(label, &format!("/{name}"));
         assert_eq!(
-            classify_submission(
-                label,
-                &known.iter().map(String::as_str).collect::<Vec<_>>()
-            ),
+            classify_submission(label, &known.iter().map(String::as_str).collect::<Vec<_>>()),
             SlashVerdict::Prose(label.clone()),
             "{label} must not read as unknown"
         );
@@ -2188,7 +2725,10 @@ fn a_leading_space_does_not_corrupt_the_argument() {
 #[test]
 fn an_unmatched_slash_line_is_sent_as_chat() {
     // Path-shaped first tokens are chat from the start: no palette.
-    for text in ["/etc/nginx/nginx.conf is misconfigured", " /usr/bin/env is missing"] {
+    for text in [
+        "/etc/nginx/nginx.conf is misconfigured",
+        " /usr/bin/env is missing",
+    ] {
         let mut app = mkapp();
         seed_input(&mut app, text);
         assert!(
@@ -2303,7 +2843,10 @@ fn leading_space_pasted_path_never_opens_palette_and_renders_from_the_start() {
         // this used to land in the same "(no matches)" state.
         let mut app = mkapp();
         seed_input(&mut app, pasted);
-        assert!(app.palette.is_none(), "width {width}: bare path must not open the palette");
+        assert!(
+            app.palette.is_none(),
+            "width {width}: bare path must not open the palette"
+        );
 
         // Layer 2 (induce the squeeze via a real overlay — the
         // palette itself on a genuine `/`): one visible row must
@@ -2366,14 +2909,20 @@ fn whitespace_prefixed_path_submits_as_chat_unchanged() {
         let mut app = mkapp();
         seed_input(&mut app, &typed);
         match interpret_key(&mut app, KeyEvent::from(KeyCode::Enter)) {
-            KeyAction::ChatTurn { text: s, .. } => assert_eq!(s, expected, "buffer text must reach the turn with the path intact"),
+            KeyAction::ChatTurn { text: s, .. } => assert_eq!(
+                s, expected,
+                "buffer text must reach the turn with the path intact"
+            ),
             other => panic!("{typed:?}: expected a chat turn, got {other:?}"),
         }
     }
 }
 
 fn long_paste() -> String {
-    (1..=8).map(|i| format!("row {i}")).collect::<Vec<_>>().join("\n")
+    (1..=8)
+        .map(|i| format!("row {i}"))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// A long paste is drawn as one chip, and Enter sends the original.
@@ -2387,7 +2936,11 @@ fn long_paste_renders_as_a_chip_and_submits_the_original() {
     assert!(rows[0].contains("[paste#1 · 8 lines]"), "{rows:#?}");
     // One input row (the next collected row is the box border, not row 2 of the text).
     assert!(rows[1].starts_with('─'), "{rows:#?}");
-    assert!(rows.iter().all(|r| !r.contains("row 1") && !r.contains("row 2")), "{rows:#?}");
+    assert!(
+        rows.iter()
+            .all(|r| !r.contains("row 1") && !r.contains("row 2")),
+        "{rows:#?}"
+    );
     let KeyAction::ChatTurn { text, draft } = interpret_key(&mut app, key(KeyCode::Enter)) else {
         panic!("expected a chat turn");
     };
@@ -2406,12 +2959,24 @@ fn chip_survives_esc_withdrawal_and_queued_retrieval() {
         panic!("expected a chat turn");
     };
     assert_eq!(draft, raw);
-    app.pending_chat = Some(PendingChat { gate: ChatCommit::default(), text, draft, shown: None });
+    app.pending_chat = Some(PendingChat {
+        gate: ChatCommit::default(),
+        text,
+        draft,
+        shown: None,
+    });
     app.status = Status::Streaming;
-    assert!(matches!(interpret_key(&mut app, key(KeyCode::Esc)), KeyAction::CancelTurn));
+    assert!(matches!(
+        interpret_key(&mut app, key(KeyCode::Esc)),
+        KeyAction::CancelTurn
+    ));
     let ct = CancellationToken::new();
     cancel_turn(&mut app, Some(&ct), None);
-    assert_eq!(app.input.as_string(), raw, "withdrawn prompt returns byte for byte");
+    assert_eq!(
+        app.input.as_string(),
+        raw,
+        "withdrawn prompt returns byte for byte"
+    );
 
     // New chip draft + a waiting steer: ↑ prepends the steer, draft intact.
     app.input.clear();
@@ -2445,7 +3010,10 @@ fn pasted_image_path_becomes_an_image_chip() {
     app.input.clear();
     paste_into_input(&mut app, &path);
     let rows = render_input_rows(&app);
-    assert!(rows[0].contains("[image#1]") && !rows[0].contains("shot.png"), "{rows:#?}");
+    assert!(
+        rows[0].contains("[image#1]") && !rows[0].contains("shot.png"),
+        "{rows:#?}"
+    );
     assert_eq!(app.input.as_string(), path);
 }
 
@@ -2456,14 +3024,18 @@ fn chip_first_paste_never_opens_the_palette() {
     paste_into_input(&mut app, &format!("/compact\n{}", long_paste()));
     sync_palette(&mut app);
     assert!(app.palette.is_none());
-    assert!(matches!(interpret_key(&mut app, key(KeyCode::Enter)), KeyAction::ChatTurn { .. }));
+    assert!(matches!(
+        interpret_key(&mut app, key(KeyCode::Enter)),
+        KeyAction::ChatTurn { .. }
+    ));
 }
 
 /// A multi-line paste must occupy multiple rows in the input box.
 /// Terminals in raw mode send bare CR for line breaks inside a
 /// bracketed paste, so all three encodings must land the same way.
 #[test]
-fn multiline_paste_renders_on_multiple_rows() {        for (name, pasted) in [
+fn multiline_paste_renders_on_multiple_rows() {
+    for (name, pasted) in [
         ("LF", "alpha\nbravo\ncharlie"),
         ("CRLF", "alpha\r\nbravo\r\ncharlie"),
         ("CR", "alpha\rbravo\rcharlie"),
@@ -2516,7 +3088,10 @@ fn skill_card_is_a_padded_block() {
         .map(|s| s.content.as_ref())
         .collect();
     assert!(mid.contains("[skill]"), "middle row: {mid:?}");
-    assert!(mid.contains("wiz-system-prompt-njoffice"), "middle row: {mid:?}");
+    assert!(
+        mid.contains("wiz-system-prompt-njoffice"),
+        "middle row: {mid:?}"
+    );
 
     // The rows flanking the block are unstyled separators.
     assert!(rows.first().unwrap().1.is_none());
@@ -2570,13 +3145,24 @@ fn strip_text(app: &App) -> String {
     let area = Rect::new(0, 0, 100, 1);
     let mut buf = Buffer::empty(area);
     draw_status_strip(&mut buf, area, app);
-    (0..area.width).map(|x| buf[(x, 0)].symbol()).collect::<String>().trim_end().to_string()
+    (0..area.width)
+        .map(|x| buf[(x, 0)].symbol())
+        .collect::<String>()
+        .trim_end()
+        .to_string()
 }
 
 fn pending(app: &mut App, id: &str, name: &str, args: serde_json::Value, bg_default: bool) {
     let (leading, body) = tool_call_bar_text(name, &args);
     let wait = bar_wait(name, &args, bg_default);
-    app.pending_tool_calls.push((id.into(), PendingBar { leading, body, wait }));
+    app.pending_tool_calls.push((
+        id.into(),
+        PendingBar {
+            leading,
+            body,
+            wait,
+        },
+    ));
     app.tool_started_at = Some(std::time::Instant::now());
 }
 
@@ -2586,18 +3172,37 @@ fn pending(app: &mut App, id: &str, name: &str, args: serde_json::Value, bg_defa
 fn status_strip_foreground_agent_call_shows_waiting_for() {
     let mut app = mkapp();
     app.turn_started_at = Some(std::time::Instant::now());
-    pending(&mut app, "c1", "agent", serde_json::json!({
-        "tasks": [{"task": "x", "name": "Curie"}, {"task": "y", "name": "Hopper"}],
-        "background": false,
-    }), true);
+    pending(
+        &mut app,
+        "c1",
+        "agent",
+        serde_json::json!({
+            "tasks": [{"task": "x", "name": "Curie"}, {"task": "y", "name": "Hopper"}],
+            "background": false,
+        }),
+        true,
+    );
     let text = strip_text(&app);
-    assert!(text.starts_with('⏳') && text.contains("waiting for Curie, Hopper"), "{text}");
+    assert!(
+        text.starts_with('⏳') && text.contains("waiting for Curie, Hopper"),
+        "{text}"
+    );
     assert!(text.contains('s'), "elapsed shown: {text}");
     assert!(!text.contains("Elapsed"), "{text}");
 
     let mut app = mkapp();
-    pending(&mut app, "c1", "agent", serde_json::json!({"chain": [{"task": "a"}, {"task": "b"}, {"task": "c"}, {"task": "d"}]}), false);
-    assert!(strip_text(&app).contains("waiting for chain of 4 agents"), "{}", strip_text(&app));
+    pending(
+        &mut app,
+        "c1",
+        "agent",
+        serde_json::json!({"chain": [{"task": "a"}, {"task": "b"}, {"task": "c"}, {"task": "d"}]}),
+        false,
+    );
+    assert!(
+        strip_text(&app).contains("waiting for chain of 4 agents"),
+        "{}",
+        strip_text(&app)
+    );
 }
 
 /// A background `agent` call returns at once: no bar or clock of its
@@ -2605,18 +3210,36 @@ fn status_strip_foreground_agent_call_shows_waiting_for() {
 #[test]
 fn status_strip_background_agent_call_shows_no_clock() {
     let mut app = mkapp();
-    pending(&mut app, "c1", "agent", serde_json::json!({"tasks": [{"task": "x"}]}), true);
+    pending(
+        &mut app,
+        "c1",
+        "agent",
+        serde_json::json!({"tasks": [{"task": "x"}]}),
+        true,
+    );
     let text = strip_text(&app);
-    assert!(!text.contains("Elapsed") && !text.contains("waiting"), "{text:?}");
+    assert!(
+        !text.contains("Elapsed") && !text.contains("waiting"),
+        "{text:?}"
+    );
     assert!(text.is_empty(), "idle turn: blank strip: {text:?}");
     // A real tool run alongside it still gets the blue bar.
-    pending(&mut app, "c2", "bash", serde_json::json!({"command": "cargo test"}), true);
+    pending(
+        &mut app,
+        "c2",
+        "bash",
+        serde_json::json!({"command": "cargo test"}),
+        true,
+    );
     assert!(strip_text(&app).contains("Elapsed"), "{}", strip_text(&app));
     // Idle turn with agents running elsewhere: nothing, no "thinking".
     let mut app = mkapp();
     assert!(!strip_text(&app).contains("thinking"));
     app.turn_started_at = Some(std::time::Instant::now());
-    assert!(strip_text(&app).contains("thinking"), "model generation keeps its clock");
+    assert!(
+        strip_text(&app).contains("thinking"),
+        "model generation keeps its clock"
+    );
 }
 
 // ── Thinking: a status-strip ticker, never scrollback ───────────────
@@ -2764,12 +3387,7 @@ fn thinking_text_tool_sequence_leaves_no_thinking_residue() {
     let held = crate::mode::agent_panel::release();
     let all: String = held
         .iter()
-        .map(|r| {
-            r.spans
-                .iter()
-                .map(|(t, _)| t.as_str())
-                .collect::<String>()
-        })
+        .map(|r| r.spans.iter().map(|(t, _)| t.as_str()).collect::<String>())
         .collect::<Vec<_>>()
         .join("\n");
     assert!(
@@ -2797,14 +3415,16 @@ fn narrow_strip_shows_label_and_clock_only() {
     app.turn_started_at = Some(std::time::Instant::now());
     app.thinking_active = true;
     app.thinking_started_at = Some(std::time::Instant::now());
-    app.thinking_buf =
-        "a pondering stream that would never fit a narrow terminal".into();
+    app.thinking_buf = "a pondering stream that would never fit a narrow terminal".into();
     let area = Rect::new(0, 0, 30, 1);
     let mut buf = Buffer::empty(area);
     draw_status_strip(&mut buf, area, &app);
     let text: String = (0..30).map(|x| buf[(x, 0)].symbol()).collect();
     assert!(text.contains("✻ thinking ·"), "{text:?}");
-    assert!(!text.contains("pondering"), "no ticker below 40 cols: {text:?}");
+    assert!(
+        !text.contains("pondering"),
+        "no ticker below 40 cols: {text:?}"
+    );
     let wide = strip_text(&app);
     assert!(wide.contains("pondering"), "wide strip keeps it: {wide}");
 }
@@ -2826,7 +3446,10 @@ fn esc_interrupt_clears_the_thinking_ticker() {
         "ticker state dropped on cancel"
     );
     let text = strip_text(&app);
-    assert!(!text.contains("half a thought") && !text.contains('✻'), "{text}");
+    assert!(
+        !text.contains("half a thought") && !text.contains('✻'),
+        "{text}"
+    );
 }
 
 /// The ticker window: most recent ~400 columns, scrolling 3 columns
@@ -2940,7 +3563,10 @@ fn tool_card_success_is_two_plain_green_rows() {
     let head = &rows[1].spans[0];
     assert_eq!(head.style.fg, Some(Color::Indexed(108)), "success green");
     assert!(head.style.bg.is_none(), "head must have no background");
-    assert!(head.style.add_modifier.contains(Modifier::BOLD), "head is bold");
+    assert!(
+        head.style.add_modifier.contains(Modifier::BOLD),
+        "head is bold"
+    );
 
     let took = &rows[2].spans[0];
     assert_eq!(took.style.fg, Some(Color::Indexed(108)), "same green");
@@ -2994,7 +3620,10 @@ fn tool_card_error_tail_expands_tabs_and_cuts_to_width() {
     let content = "keep\n\tindented\ttail";
     let rows = tool_card_rows(&card_bar(" $ ", "cmd"), content, true, 9, 80);
     let body = card_body(&rows);
-    let tab_line = body.iter().find(|t| t.contains("indented")).expect("tab row");
+    let tab_line = body
+        .iter()
+        .find(|t| t.contains("indented"))
+        .expect("tab row");
     assert_eq!(tab_line, "    indented    tail", "tabs become four spaces");
 
     let long = format!("keep\n{}", "x".repeat(200));
@@ -3022,11 +3651,18 @@ fn tool_card_never_previews_output_or_paints_a_background() {
         .join("\n");
     let rows = tool_card_rows(&card_bar(" $ ", "yes"), &content, false, 100, 80);
     let body = card_body(&rows);
-    assert_eq!(body.len(), 2, "huge output must not grow the card: {body:?}");
+    assert_eq!(
+        body.len(),
+        2,
+        "huge output must not grow the card: {body:?}"
+    );
 
     let all = card_texts(&rows).join("\n");
     assert!(!all.contains("ctrl+o"), "no expand hint: {all:?}");
-    assert!(!all.contains("earlier lines"), "no truncation marker: {all:?}");
+    assert!(
+        !all.contains("earlier lines"),
+        "no truncation marker: {all:?}"
+    );
     assert!(!all.contains("output line"), "no preview rows: {all:?}");
 
     for row in &rows {
@@ -3080,7 +3716,10 @@ fn a_tool_result_event_draws_only_the_two_card_rows() {
         .map(|r| r.spans.iter().map(|(t, _)| t.as_str()).collect())
         .collect();
 
-    let head = texts.iter().find(|t| t.starts_with('⚙')).expect("⚙ head row");
+    let head = texts
+        .iter()
+        .find(|t| t.starts_with('⚙'))
+        .expect("⚙ head row");
     assert_eq!(head, "⚙ $ echo hi", "stash body drives the head: {texts:?}");
     assert!(texts.iter().any(|t| t == "Took 32ms"), "{texts:?}");
     assert!(
@@ -3089,7 +3728,10 @@ fn a_tool_result_event_draws_only_the_two_card_rows() {
             .any(|t| t.contains("ctrl+o") || t.contains("earlier lines") || t.contains("output")),
         "no preview or hint rows: {texts:?}"
     );
-    assert!(held.iter().all(|r| r.bg.is_none()), "no row carries a background");
+    assert!(
+        held.iter().all(|r| r.bg.is_none()),
+        "no row carries a background"
+    );
 
     let head_rec = held
         .iter()
@@ -3101,7 +3743,10 @@ fn a_tool_result_event_draws_only_the_two_card_rows() {
 #[test]
 fn agents_clean_parses_bare_and_flags() {
     use crate::archive::CleanMode;
-    assert_eq!(parse_agents_args("clean"), Ok(AgentsCmd::Clean(CleanMode::AllButCurrent)));
+    assert_eq!(
+        parse_agents_args("clean"),
+        Ok(AgentsCmd::Clean(CleanMode::AllButCurrent))
+    );
     assert_eq!(
         parse_agents_args("clean --older 3"),
         Ok(AgentsCmd::Clean(CleanMode::OlderThanDays(3)))
@@ -3126,8 +3771,14 @@ fn agents_clean_rejects_bad_args() {
 fn agents_list_and_stop_parse() {
     assert_eq!(parse_agents_args(""), Ok(AgentsCmd::Pick));
     assert_eq!(parse_agents_args("list"), Ok(AgentsCmd::List));
-    assert_eq!(parse_agents_args("stop all"), Ok(AgentsCmd::Stop(AgentStopTarget::All)));
-    assert_eq!(parse_agents_args("stop ALL"), Ok(AgentsCmd::Stop(AgentStopTarget::All)));
+    assert_eq!(
+        parse_agents_args("stop all"),
+        Ok(AgentsCmd::Stop(AgentStopTarget::All))
+    );
+    assert_eq!(
+        parse_agents_args("stop ALL"),
+        Ok(AgentsCmd::Stop(AgentStopTarget::All))
+    );
     assert_eq!(
         parse_agents_args("stop a3"),
         Ok(AgentsCmd::Stop(AgentStopTarget::Query("a3".into())))
@@ -3149,14 +3800,23 @@ fn dispatch_agents_stop_and_list() {
         dispatch_slash(SlashCmd::Agents, "stop all".into()),
         KeyAction::StopAgents(AgentStopTarget::All)
     ));
-    assert!(matches!(dispatch_slash(SlashCmd::Agents, String::new()), KeyAction::OpenAgentsPicker));
-    assert!(matches!(dispatch_slash(SlashCmd::Agents, "list".into()), KeyAction::ListAgents));
+    assert!(matches!(
+        dispatch_slash(SlashCmd::Agents, String::new()),
+        KeyAction::OpenAgentsPicker
+    ));
+    assert!(matches!(
+        dispatch_slash(SlashCmd::Agents, "list".into()),
+        KeyAction::ListAgents
+    ));
 }
 
 #[test]
 fn agents_usage_and_palette_mention_stop() {
     assert!(AGENTS_USAGE.contains("stop <id|name-prefix|all>"));
-    let item = slash_items().into_iter().find(|i| i.label == "/agents").unwrap();
+    let item = slash_items()
+        .into_iter()
+        .find(|i| i.label == "/agents")
+        .unwrap();
     assert!(item.description.contains("stop"), "{}", item.description);
 }
 
@@ -3165,8 +3825,19 @@ fn agents_usage_and_palette_mention_stop() {
 #[test]
 fn agents_panel_id_parse_rejects_removed_show() {
     assert_eq!(parse_agents_args("a3"), Ok(AgentsCmd::Panel("a3".into())));
-    assert_eq!(parse_agents_args(" A12 "), Ok(AgentsCmd::Panel("a12".into())));
-    for arg in ["show", "show a3", "show code rev", "a3 extra", "alpha", "a", "a1b"] {
+    assert_eq!(
+        parse_agents_args(" A12 "),
+        Ok(AgentsCmd::Panel("a12".into()))
+    );
+    for arg in [
+        "show",
+        "show a3",
+        "show code rev",
+        "a3 extra",
+        "alpha",
+        "a",
+        "a1b",
+    ] {
         assert!(parse_agents_args(arg).is_err(), "{arg}");
     }
     assert_eq!(parse_agents_args("list"), Ok(AgentsCmd::List));
@@ -3175,14 +3846,28 @@ fn agents_panel_id_parse_rejects_removed_show() {
 
 #[test]
 fn dispatch_agents_pick_panel_and_list() {
-    assert!(matches!(dispatch_slash(SlashCmd::Agents, String::new()), KeyAction::OpenAgentsPicker));
-    assert!(matches!(dispatch_slash(SlashCmd::Agents, "list".into()), KeyAction::ListAgents));
-    assert!(matches!(dispatch_slash(SlashCmd::Agents, "A2".into()), KeyAction::OpenAgentPanel(q) if q == "a2"));
+    assert!(matches!(
+        dispatch_slash(SlashCmd::Agents, String::new()),
+        KeyAction::OpenAgentsPicker
+    ));
+    assert!(matches!(
+        dispatch_slash(SlashCmd::Agents, "list".into()),
+        KeyAction::ListAgents
+    ));
+    assert!(
+        matches!(dispatch_slash(SlashCmd::Agents, "A2".into()), KeyAction::OpenAgentPanel(q) if q == "a2")
+    );
     for arg in ["show", "show alp", "show a2"] {
-        assert!(matches!(dispatch_slash(SlashCmd::Agents, arg.into()), KeyAction::AgentsUsage(_)));
+        assert!(matches!(
+            dispatch_slash(SlashCmd::Agents, arg.into()),
+            KeyAction::AgentsUsage(_)
+        ));
     }
     assert!(!AGENTS_USAGE.contains("show"));
-    let item = slash_items().into_iter().find(|i| i.label == "/agents").unwrap();
+    let item = slash_items()
+        .into_iter()
+        .find(|i| i.label == "/agents")
+        .unwrap();
     assert!(!item.description.contains("show"), "{}", item.description);
 }
 
@@ -3220,9 +3905,8 @@ fn picker_lists_live_first_then_finished_and_filters_by_typing() {
         ("waiting", Queued),
     ]);
     let mut app = mkapp();
-    app.agents_picker = Some(
-        open_agents_picker(Some(&reg), std::time::Instant::now()).expect("agents exist"),
-    );
+    app.agents_picker =
+        Some(open_agents_picker(Some(&reg), std::time::Instant::now()).expect("agents exist"));
     // Live (a2 running, a4 queued) by id, then the finished ones.
     let ids = picker_ids(&app);
     assert_eq!(&ids[..2], ["a2", "a4"], "{ids:?}");
@@ -3232,10 +3916,20 @@ fn picker_lists_live_first_then_finished_and_filters_by_typing() {
     // Rows carry glyph, id, name and a state clock.
     let vis = app.agents_picker.as_ref().unwrap().visible();
     assert_eq!(vis[0].label, "● a2  jade audit");
-    assert!(vis[0].description.starts_with("running "), "{}", vis[0].description);
+    assert!(
+        vis[0].description.starts_with("running "),
+        "{}",
+        vis[0].description
+    );
     let finished: Vec<String> = vis[2..].iter().map(|i| i.label.clone()).collect();
-    assert!(finished.iter().any(|l| l == "✓ a1  kimi migrate"), "{finished:?}");
-    assert!(finished.iter().any(|l| l == "✗ a3  bad build"), "{finished:?}");
+    assert!(
+        finished.iter().any(|l| l == "✓ a1  kimi migrate"),
+        "{finished:?}"
+    );
+    assert!(
+        finished.iter().any(|l| l == "✗ a3  bad build"),
+        "{finished:?}"
+    );
 
     // Typing filters. `k` and `j` are letters here, not navigation: a
     // picker that cannot filter for "kimi" is not much of one.
@@ -3249,8 +3943,14 @@ fn picker_lists_live_first_then_finished_and_filters_by_typing() {
     // A filter that matches nothing leaves the picker open and Enter inert.
     interpret_key(&mut app, key(KeyCode::Char('z')));
     assert!(picker_ids(&app).is_empty());
-    assert!(matches!(interpret_key(&mut app, key(KeyCode::Enter)), KeyAction::Nothing));
-    assert!(app.agents_picker.is_some(), "no match must not close the picker");
+    assert!(matches!(
+        interpret_key(&mut app, key(KeyCode::Enter)),
+        KeyAction::Nothing
+    ));
+    assert!(
+        app.agents_picker.is_some(),
+        "no match must not close the picker"
+    );
     interpret_key(&mut app, key(KeyCode::Backspace));
     // Enter on the match opens that agent's panel.
     match interpret_key(&mut app, key(KeyCode::Enter)) {
@@ -3281,22 +3981,45 @@ fn picker_enter_opens_the_live_panel_and_keys_stay_with_the_orchestrator() {
     for c in "hi".chars() {
         interpret_key(&mut app, key(KeyCode::Char(c)));
     }
-    assert!(matches!(interpret_key(&mut app, key(KeyCode::Enter)), KeyAction::ChatTurn { ref text, .. } if text == "hi"));
-    assert!(matches!(interpret_key(&mut app, key(KeyCode::PageUp)), KeyAction::ScrollAgentPanel(1)));
-    assert!(matches!(interpret_key(&mut app, key(KeyCode::PageDown)), KeyAction::ScrollAgentPanel(-1)));
+    assert!(
+        matches!(interpret_key(&mut app, key(KeyCode::Enter)), KeyAction::ChatTurn { ref text, .. } if text == "hi")
+    );
+    assert!(matches!(
+        interpret_key(&mut app, key(KeyCode::PageUp)),
+        KeyAction::ScrollAgentPanel(1)
+    ));
+    assert!(matches!(
+        interpret_key(&mut app, key(KeyCode::PageDown)),
+        KeyAction::ScrollAgentPanel(-1)
+    ));
     app.status = Status::Streaming;
     // Tab switches the panel tab mid-stream with an empty prompt; it
     // never cancels the turn. Esc keeps interrupting the stream.
-    assert!(matches!(interpret_key(&mut app, key(KeyCode::Tab)), KeyAction::SwitchAgentPanelTab));
+    assert!(matches!(
+        interpret_key(&mut app, key(KeyCode::Tab)),
+        KeyAction::SwitchAgentPanelTab
+    ));
     assert!(!app.turn_was_cancelled);
-    assert!(matches!(interpret_key(&mut app, key(KeyCode::Esc)), KeyAction::CancelTurn));
+    assert!(matches!(
+        interpret_key(&mut app, key(KeyCode::Esc)),
+        KeyAction::CancelTurn
+    ));
     app.status = Status::Idle;
-    assert!(matches!(interpret_key(&mut app, key(KeyCode::Tab)), KeyAction::SwitchAgentPanelTab));
+    assert!(matches!(
+        interpret_key(&mut app, key(KeyCode::Tab)),
+        KeyAction::SwitchAgentPanelTab
+    ));
     // With text in the prompt Tab is not the panel's.
     interpret_key(&mut app, key(KeyCode::Char('x')));
-    assert!(!matches!(interpret_key(&mut app, key(KeyCode::Tab)), KeyAction::SwitchAgentPanelTab));
+    assert!(!matches!(
+        interpret_key(&mut app, key(KeyCode::Tab)),
+        KeyAction::SwitchAgentPanelTab
+    ));
     app.input.clear();
-    assert!(matches!(interpret_key(&mut app, key(KeyCode::Esc)), KeyAction::CloseAgentPanel));
+    assert!(matches!(
+        interpret_key(&mut app, key(KeyCode::Esc)),
+        KeyAction::CloseAgentPanel
+    ));
     assert!(matches!(parse_agents_args("close"), Ok(AgentsCmd::Close)));
 }
 
@@ -3312,30 +4035,68 @@ fn panel_paging_keys_and_the_input_box_do_not_collide() {
     let shift = |c| KeyEvent::new(c, KeyModifiers::SHIFT);
 
     // Empty prompt: the new keys page/jump the panel.
-    assert!(matches!(interpret_key(&mut app, key(KeyCode::PageUp)), KeyAction::ScrollAgentPanel(1)));
-    assert!(matches!(interpret_key(&mut app, key(KeyCode::PageDown)), KeyAction::ScrollAgentPanel(-1)));
-    assert!(matches!(interpret_key(&mut app, shift(KeyCode::Up)), KeyAction::ScrollAgentPanel(1)));
-    assert!(matches!(interpret_key(&mut app, shift(KeyCode::Down)), KeyAction::ScrollAgentPanel(-1)));
-    assert!(matches!(interpret_key(&mut app, key(KeyCode::Home)), KeyAction::ScrollAgentPanelTop));
-    assert!(matches!(interpret_key(&mut app, key(KeyCode::End)), KeyAction::ScrollAgentPanelBottom));
+    assert!(matches!(
+        interpret_key(&mut app, key(KeyCode::PageUp)),
+        KeyAction::ScrollAgentPanel(1)
+    ));
+    assert!(matches!(
+        interpret_key(&mut app, key(KeyCode::PageDown)),
+        KeyAction::ScrollAgentPanel(-1)
+    ));
+    assert!(matches!(
+        interpret_key(&mut app, shift(KeyCode::Up)),
+        KeyAction::ScrollAgentPanel(1)
+    ));
+    assert!(matches!(
+        interpret_key(&mut app, shift(KeyCode::Down)),
+        KeyAction::ScrollAgentPanel(-1)
+    ));
+    assert!(matches!(
+        interpret_key(&mut app, key(KeyCode::Home)),
+        KeyAction::ScrollAgentPanelTop
+    ));
+    assert!(matches!(
+        interpret_key(&mut app, key(KeyCode::End)),
+        KeyAction::ScrollAgentPanelBottom
+    ));
 
     // With text in the prompt the new keys never scroll the panel
     // (the history is still empty here, so ↑/↓ cannot move it either).
     app.input.insert_str("half a thought");
-    for k in [shift(KeyCode::Up), shift(KeyCode::Down), key(KeyCode::Home), key(KeyCode::End)] {
+    for k in [
+        shift(KeyCode::Up),
+        shift(KeyCode::Down),
+        key(KeyCode::Home),
+        key(KeyCode::End),
+    ] {
         let got = interpret_key(&mut app, k);
         assert!(
-            !matches!(got, KeyAction::ScrollAgentPanel(_) | KeyAction::ScrollAgentPanelTop | KeyAction::ScrollAgentPanelBottom),
+            !matches!(
+                got,
+                KeyAction::ScrollAgentPanel(_)
+                    | KeyAction::ScrollAgentPanelTop
+                    | KeyAction::ScrollAgentPanelBottom
+            ),
             "a full prompt keeps its keys: {got:?}"
         );
     }
-    assert_eq!(app.input.as_string(), "half a thought", "Home/End only move the cursor");
+    assert_eq!(
+        app.input.as_string(),
+        "half a thought",
+        "Home/End only move the cursor"
+    );
 
     // Plain ↑ with an empty prompt still recalls the history.
     app.input.clear();
     app.input.push_history("earlier ask");
-    assert!(matches!(interpret_key(&mut app, key(KeyCode::Up)), KeyAction::Nothing));
-    assert!(app.input.history_position().is_some(), "input history is untouched by the new keys");
+    assert!(matches!(
+        interpret_key(&mut app, key(KeyCode::Up)),
+        KeyAction::Nothing
+    ));
+    assert!(
+        app.input.history_position().is_some(),
+        "input history is untouched by the new keys"
+    );
     assert_eq!(app.input.as_string(), "earlier ask");
 }
 
@@ -3355,18 +4116,42 @@ fn panel_paging_keys_never_reach_the_account_form() {
         editor.answer(answer).unwrap();
     }
     let mut app = mkapp();
-    app.account_editor = Some(AccountForm { editor, focus: 1, editing: false, confirm: false, error: None });
+    app.account_editor = Some(AccountForm {
+        editor,
+        focus: 1,
+        editing: false,
+        confirm: false,
+        error: None,
+    });
     app.agent_panel_id = Some("a1".into());
     let shift = |c| KeyEvent::new(c, KeyModifiers::SHIFT);
 
     // ↓ is the form's own "next field" key: it moves the focus and
     // returns Nothing — never a panel scroll.
-    assert!(matches!(interpret_key(&mut app, shift(KeyCode::Down)), KeyAction::Nothing));
-    assert_eq!(app.account_editor.as_ref().unwrap().focus, 2, "the form handled ↓ itself");
-    for k in [shift(KeyCode::Up), key(KeyCode::Home), key(KeyCode::End), key(KeyCode::PageUp), key(KeyCode::PageDown)] {
+    assert!(matches!(
+        interpret_key(&mut app, shift(KeyCode::Down)),
+        KeyAction::Nothing
+    ));
+    assert_eq!(
+        app.account_editor.as_ref().unwrap().focus,
+        2,
+        "the form handled ↓ itself"
+    );
+    for k in [
+        shift(KeyCode::Up),
+        key(KeyCode::Home),
+        key(KeyCode::End),
+        key(KeyCode::PageUp),
+        key(KeyCode::PageDown),
+    ] {
         let got = interpret_key(&mut app, k);
         assert!(
-            !matches!(got, KeyAction::ScrollAgentPanel(_) | KeyAction::ScrollAgentPanelTop | KeyAction::ScrollAgentPanelBottom),
+            !matches!(
+                got,
+                KeyAction::ScrollAgentPanel(_)
+                    | KeyAction::ScrollAgentPanelTop
+                    | KeyAction::ScrollAgentPanelBottom
+            ),
             "the account form owns the keyboard: {got:?}"
         );
     }
@@ -3390,7 +4175,9 @@ fn picker_arrows_move_the_selection() {
 fn empty_or_missing_registry_means_a_message_not_an_overlay() {
     let reg = crate::agent_registry::AgentRegistry::new(&reg_cfg());
     assert_eq!(
-        open_agents_picker(Some(&reg), std::time::Instant::now()).err().as_deref(),
+        open_agents_picker(Some(&reg), std::time::Instant::now())
+            .err()
+            .as_deref(),
         Some("no agents in this session")
     );
     assert!(open_agents_picker(None, std::time::Instant::now()).is_err());
@@ -3405,29 +4192,47 @@ fn empty_or_missing_registry_means_a_message_not_an_overlay() {
 fn esc_in_the_picker_closes_it_without_cancelling_or_touching_agents() {
     use crate::agent_registry::AgentState::*;
     let (_d, reg, _view) = agents_fixture(&[("alpha", Running), ("bravo", Queued)]);
-    let before: Vec<_> = reg.snapshot().iter().map(|e| (e.id.clone(), e.state, e.pid)).collect();
+    let before: Vec<_> = reg
+        .snapshot()
+        .iter()
+        .map(|e| (e.id.clone(), e.state, e.pid))
+        .collect();
 
     for streaming in [true, false] {
         let status = if streaming { "streaming" } else { "idle" };
         let mut app = mkapp();
-        app.status = if streaming { Status::Streaming } else { Status::Idle };
+        app.status = if streaming {
+            Status::Streaming
+        } else {
+            Status::Idle
+        };
         app.agents_picker =
             Some(open_agents_picker(Some(&reg), std::time::Instant::now()).unwrap());
         let got = interpret_key(&mut app, key(KeyCode::Esc));
         assert!(matches!(got, KeyAction::Nothing), "{status:?}: {got:?}");
-        assert!(app.agents_picker.is_none(), "{status:?}: Esc closes the picker");
+        assert!(
+            app.agents_picker.is_none(),
+            "{status:?}: Esc closes the picker"
+        );
         assert!(!app.turn_was_cancelled, "{status:?}");
         assert!(app.status_note.is_none(), "{status:?}");
         assert_eq!(app.status == Status::Streaming, streaming);
     }
-    let after: Vec<_> = reg.snapshot().iter().map(|e| (e.id.clone(), e.state, e.pid)).collect();
+    let after: Vec<_> = reg
+        .snapshot()
+        .iter()
+        .map(|e| (e.id.clone(), e.state, e.pid))
+        .collect();
     assert_eq!(before, after, "no agent may change");
 
     // With the picker closed, Esc while streaming is the orchestrator
     // interrupt again, exactly as before.
     let mut app = mkapp();
     app.status = Status::Streaming;
-    assert!(matches!(interpret_key(&mut app, key(KeyCode::Esc)), KeyAction::CancelTurn));
+    assert!(matches!(
+        interpret_key(&mut app, key(KeyCode::Esc)),
+        KeyAction::CancelTurn
+    ));
 }
 
 /// Every key the picker can receive, while a turn is streaming, leaves
@@ -3466,7 +4271,10 @@ fn panel_and_picker_work_while_a_turn_is_streaming() {
     seed_input(&mut app, "/agents a1");
     let got = interpret_key(&mut app, key(KeyCode::Enter));
     // While streaming, a slash command is still a command, not a steer.
-    assert!(matches!(got, KeyAction::OpenAgentPanel(ref q) if q == "a1"), "{got:?}");
+    assert!(
+        matches!(got, KeyAction::OpenAgentPanel(ref q) if q == "a1"),
+        "{got:?}"
+    );
 
     seed_input(&mut app, "/agents");
     let got = interpret_key(&mut app, key(KeyCode::Enter));
@@ -3478,7 +4286,11 @@ fn panel_and_picker_work_while_a_turn_is_streaming() {
 /// names them, and the view the TUI would hold over it.
 fn agents_fixture(
     specs: &[(&str, crate::agent_registry::AgentState)],
-) -> (tempfile::TempDir, std::sync::Arc<crate::agent_registry::AgentRegistry>, AgentsView) {
+) -> (
+    tempfile::TempDir,
+    std::sync::Arc<crate::agent_registry::AgentRegistry>,
+    AgentsView,
+) {
     let root = tempfile::tempdir().unwrap();
     let reg = crate::agent_registry::AgentRegistry::new(&reg_cfg());
     for (label, state) in specs {
@@ -3510,7 +4322,8 @@ fn stop_by_id_stops_that_agent_only_and_names_it() {
 #[test]
 fn stop_all_reports_every_id_stopped() {
     use crate::agent_registry::AgentState::*;
-    let (_d, reg, view) = agents_fixture(&[("alpha", Running), ("bravo", Queued), ("done", Completed)]);
+    let (_d, reg, view) =
+        agents_fixture(&[("alpha", Running), ("bravo", Queued), ("done", Completed)]);
     let out = stop_agents(&reg, view.agents(), &AgentStopTarget::All);
     assert_eq!(texts(&out), vec![("stopped a1, a2", false)]);
     // Nothing live is a message, not a failure.
@@ -3540,21 +4353,36 @@ fn stop_by_name_prefix_needs_exactly_one_live_match() {
     ]);
     let q = |s: &str| AgentStopTarget::Query(s.into());
     // Case-insensitive prefix of the label, one live match.
-    assert_eq!(texts(&stop_agents(&reg, view.agents(), &q("BUILD"))), vec![("stopped a3", false)]);
+    assert_eq!(
+        texts(&stop_agents(&reg, view.agents(), &q("BUILD"))),
+        vec![("stopped a3", false)]
+    );
     // Two live matches: nothing is stopped, the ids are listed.
     let out = stop_agents(&reg, view.agents(), &q("review"));
     assert!(out[0].is_error && out[0].text.contains("a1, a2"), "{out:?}");
     // A finished agent is not in the view, so its name picks nothing;
     // its id still says what became of it.
     let out = stop_agents(&reg, view.agents(), &q("old"));
-    assert!(out[0].is_error && out[0].text.contains("no running agent matches"), "{out:?}");
-    assert_eq!(texts(&stop_agents(&reg, view.agents(), &q("a4"))), vec![("agent a4 is already done", true)]);
+    assert!(
+        out[0].is_error && out[0].text.contains("no running agent matches"),
+        "{out:?}"
+    );
+    assert_eq!(
+        texts(&stop_agents(&reg, view.agents(), &q("a4"))),
+        vec![("agent a4 is already done", true)]
+    );
     // Matches nothing.
     let out = stop_agents(&reg, view.agents(), &q("zzz"));
-    assert!(out[0].is_error && out[0].text.contains("no running agent matches"), "{out:?}");
+    assert!(
+        out[0].is_error && out[0].text.contains("no running agent matches"),
+        "{out:?}"
+    );
     // The role is a name too (all three live agents are `worker`s).
     let out = stop_agents(&reg, view.agents(), &q("work"));
-    assert!(out[0].is_error && out[0].text.contains("matches 3 running agents"), "{out:?}");
+    assert!(
+        out[0].is_error && out[0].text.contains("matches 3 running agents"),
+        "{out:?}"
+    );
 }
 
 /// Esc touches the turn and only the turn: the token is cancelled, the
@@ -3562,11 +4390,14 @@ fn stop_by_name_prefix_needs_exactly_one_live_match() {
 #[test]
 fn cancel_turn_cancels_the_turn_and_leaves_agents_alone() {
     use crate::agent_registry::AgentState::*;
-    let (_d, reg, _view) = agents_fixture(&[("alpha", Running), ("bravo", Queued), ("done", Completed)]);
+    let (_d, reg, _view) =
+        agents_fixture(&[("alpha", Running), ("bravo", Queued), ("done", Completed)]);
     // Give a1 a tracked task, as a dispatched agent has: `stop` would
     // cancel its token, so an untouched token shows nothing stopped it.
     let agent_token = CancellationToken::new();
-    let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
     let handle = rt.spawn(async {});
     reg.track_background("a1", handle, agent_token.clone());
     let mut app = mkapp();
@@ -3576,9 +4407,16 @@ fn cancel_turn_cancels_the_turn_and_leaves_agents_alone() {
     assert!(!agent_token.is_cancelled(), "Esc must not stop an agent");
     assert!(app.turn_was_cancelled);
     let note = app.status_note.clone().unwrap();
-    assert!(note.contains("2 agents still running") && note.contains("/agents stop"), "{note}");
+    assert!(
+        note.contains("2 agents still running") && note.contains("/agents stop"),
+        "{note}"
+    );
     let states: Vec<_> = reg.snapshot().iter().map(|e| e.state).collect();
-    assert_eq!(states, vec![Running, Queued, Completed], "no agent may be touched");
+    assert_eq!(
+        states,
+        vec![Running, Queued, Completed],
+        "no agent may be touched"
+    );
     assert!(!reg.has_pending_reports());
 }
 
@@ -3625,10 +4463,19 @@ fn parse_sessions_args_accepts_the_documented_forms() {
         ("list", SessionsCmd::List),
         ("  list  ", SessionsCmd::List),
         ("clean", SessionsCmd::Clean(Policy)),
-        ("clean --older-than 7d", SessionsCmd::Clean(OlderThanDays(7))),
+        (
+            "clean --older-than 7d",
+            SessionsCmd::Clean(OlderThanDays(7)),
+        ),
         ("clean --older-than 7", SessionsCmd::Clean(OlderThanDays(7))),
-        ("clean --older-than=14d", SessionsCmd::Clean(OlderThanDays(14))),
-        ("clean --older-than 0d", SessionsCmd::Clean(OlderThanDays(0))),
+        (
+            "clean --older-than=14d",
+            SessionsCmd::Clean(OlderThanDays(14)),
+        ),
+        (
+            "clean --older-than 0d",
+            SessionsCmd::Clean(OlderThanDays(0)),
+        ),
         ("clean --all-but-active", SessionsCmd::Clean(AllButActive)),
     ] {
         assert_eq!(parse_sessions_args(arg), Ok(want), "{arg:?}");
@@ -3649,13 +4496,20 @@ fn parse_sessions_args_rejects_anything_else() {
         "clean --older-than 3d --older-than 4d",
         "clean junk",
     ] {
-        assert_eq!(parse_sessions_args(arg), Err(SESSIONS_USAGE.to_string()), "{arg:?}");
+        assert_eq!(
+            parse_sessions_args(arg),
+            Err(SESSIONS_USAGE.to_string()),
+            "{arg:?}"
+        );
     }
 }
 
 #[test]
 fn dispatch_sessions_yields_list_clean_and_usage() {
-    assert!(matches!(dispatch_slash(SlashCmd::Sessions, String::new()), KeyAction::ListSessions));
+    assert!(matches!(
+        dispatch_slash(SlashCmd::Sessions, String::new()),
+        KeyAction::ListSessions
+    ));
     assert!(matches!(
         dispatch_slash(SlashCmd::Sessions, "clean --older-than 3d".into()),
         KeyAction::CleanSessions(SessionsClean::OlderThanDays(3))
@@ -3678,7 +4532,10 @@ fn sessions_usage_and_resume_do_not_shadow_each_other() {
     let mut app = mkapp();
     assert!(known_command_names(&app).iter().any(|n| n == "sessions"));
     for (text, check) in [
-        ("/sessions", (|a: &KeyAction| matches!(a, KeyAction::ListSessions)) as fn(&KeyAction) -> bool),
+        (
+            "/sessions",
+            (|a: &KeyAction| matches!(a, KeyAction::ListSessions)) as fn(&KeyAction) -> bool,
+        ),
         ("/sessions list", |a| matches!(a, KeyAction::ListSessions)),
         ("/sessions clean --all-but-active", |a| {
             matches!(a, KeyAction::CleanSessions(SessionsClean::AllButActive))
@@ -3702,20 +4559,32 @@ async fn model_probe_applies_only_latest_success_while_idle() {
     let mut a = agent_with_id(dir.path(), "probe", HooksConfig::default());
     let original = std::fs::read_to_string(&a.session_path).unwrap();
     let endpoint = |model: &str| crate::account::ResolvedEndpoint {
-        model: model.into(), account_id: "office".into(), base_url: "http://127.0.0.1:1".into(),
-        api_key: "test-only".into(), api_kind: Some("openai".into()), provider: None,
-        inline_think_tags: None, legacy_inline_key: false,
+        model: model.into(),
+        account_id: "office".into(),
+        base_url: "http://127.0.0.1:1".into(),
+        api_key: "test-only".into(),
+        api_kind: Some("openai".into()),
+        provider: None,
+        inline_think_tags: None,
+        legacy_inline_key: false,
     };
-    let ready = |model: &str, result| ModelProbe { endpoint: endpoint(model), task: tokio::spawn(async move { result }) };
+    let ready = |model: &str, result| ModelProbe {
+        endpoint: endpoint(model),
+        task: tokio::spawn(async move { result }),
+    };
     async fn wait(probe: &ModelProbe) {
-        while !probe.task.is_finished() { tokio::task::yield_now().await; }
+        while !probe.task.is_finished() {
+            tokio::task::yield_now().await;
+        }
     }
     app.model_probe = Some(ready("stale", Ok(())));
     wait(app.model_probe.as_ref().unwrap()).await;
     app.model_probe = Some(ready("fails", Err("HTTP 404".into())));
     wait(app.model_probe.as_ref().unwrap()).await;
-    assert_eq!(apply_ready_model_probe(&mut app, &mut a).await,
-        Some(("office/fails".into(), Err("HTTP 404".into()))));
+    assert_eq!(
+        apply_ready_model_probe(&mut app, &mut a).await,
+        Some(("office/fails".into(), Err("HTTP 404".into())))
+    );
     assert_eq!(a.model, "m");
     assert_eq!(std::fs::read_to_string(&a.session_path).unwrap(), original);
 
@@ -3725,10 +4594,15 @@ async fn model_probe_applies_only_latest_success_while_idle() {
     assert!(apply_ready_model_probe(&mut app, &mut a).await.is_none());
     assert_eq!(a.model, "m");
     app.status = Status::Idle;
-    assert_eq!(apply_ready_model_probe(&mut app, &mut a).await, Some(("office/new".into(), Ok(()))));
+    assert_eq!(
+        apply_ready_model_probe(&mut app, &mut a).await,
+        Some(("office/new".into(), Ok(())))
+    );
     assert_eq!(a.model, "new");
     assert_eq!(app.model, "new");
-    assert!(std::fs::read_to_string(&a.session_path).unwrap().contains("office/new"));
+    assert!(std::fs::read_to_string(&a.session_path)
+        .unwrap()
+        .contains("office/new"));
 
     app.model_probe = Some(ready("superseded-by-profile", Ok(())));
     swap_endpoint(&mut app, &mut a, &endpoint("profile"));
@@ -3749,11 +4623,18 @@ impl crate::agent::loop_::Provider for UsageProvider {
         _ctx: &crate::agent::context::Context,
         tx: mpsc::Sender<AgentEvent>,
     ) -> Result<crate::event::Usage, String> {
-        let _ = tx.send(AgentEvent::TextDelta { content_index: 0, text: "ok".into() }).await;
-        let _ = tx.send(AgentEvent::Done {
-            finish_reason: crate::event::FinishReason::Stop,
-            usage: self.0.clone(),
-        }).await;
+        let _ = tx
+            .send(AgentEvent::TextDelta {
+                content_index: 0,
+                text: "ok".into(),
+            })
+            .await;
+        let _ = tx
+            .send(AgentEvent::Done {
+                finish_reason: crate::event::FinishReason::Stop,
+                usage: self.0.clone(),
+            })
+            .await;
         Ok(self.0.clone())
     }
 }
@@ -3761,8 +4642,10 @@ impl crate::agent::loop_::Provider for UsageProvider {
 /// Switch the main endpoint the way /model and /profile do, run one
 /// turn on it if given a usage, and refresh as the TUI does after a turn.
 async fn segment_turn(
-    app: &mut App, slot: &Arc<Mutex<Option<Agent>>>,
-    ep: &crate::account::ResolvedEndpoint, usage: Option<crate::event::Usage>,
+    app: &mut App,
+    slot: &Arc<Mutex<Option<Agent>>>,
+    ep: &crate::account::ResolvedEndpoint,
+    usage: Option<crate::event::Usage>,
 ) {
     {
         let mut g = slot.lock().await;
@@ -3788,37 +4671,89 @@ async fn footer_usage_follows_main_endpoint_and_usage_report_keeps_history() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = mkapp();
     let endpoint = |account: &str, model: &str| crate::account::ResolvedEndpoint {
-        model: model.into(), account_id: account.into(), base_url: "http://127.0.0.1:1".into(),
-        api_key: "test-only".into(), api_kind: Some("openai".into()), provider: None,
-        inline_think_tags: None, legacy_inline_key: false,
+        model: model.into(),
+        account_id: account.into(),
+        base_url: "http://127.0.0.1:1".into(),
+        api_key: "test-only".into(),
+        api_kind: Some("openai".into()),
+        provider: None,
+        inline_think_tags: None,
+        legacy_inline_key: false,
     };
     let request = |input: u32, hits: Option<u64>| crate::event::Usage {
         input_tokens: input,
         output_tokens: 7,
         cache_read_tokens: hits.unwrap_or(0) as u32,
         cache_write_tokens: 0,
-        cache_sample: hits.map(|hits| crate::event::CacheSample { hits, input: u64::from(input) }),
+        cache_sample: hits.map(|hits| crate::event::CacheSample {
+            hits,
+            input: u64::from(input),
+        }),
     };
-    let slot = Arc::new(Mutex::new(Some(agent_with_id(dir.path(), "segments", HooksConfig::default()))));
+    let slot = Arc::new(Mutex::new(Some(agent_with_id(
+        dir.path(),
+        "segments",
+        HooksConfig::default(),
+    ))));
     let footer = |app: &App| stats_footer(app, 200).to_string();
     refresh_status(&mut app, &slot).await;
-    assert!(!footer(&app).contains("cache"), "no sample yet: {}", footer(&app));
+    assert!(
+        !footer(&app).contains("cache"),
+        "no sample yet: {}",
+        footer(&app)
+    );
 
-    segment_turn(&mut app, &slot, &endpoint("alpha", "model-a"), Some(request(100, Some(50)))).await;
+    segment_turn(
+        &mut app,
+        &slot,
+        &endpoint("alpha", "model-a"),
+        Some(request(100, Some(50))),
+    )
+    .await;
     assert!(footer(&app).contains("cache 50.0%"), "{}", footer(&app));
     assert!(footer(&app).contains("↑100"), "{}", footer(&app));
 
     segment_turn(&mut app, &slot, &endpoint("beta", "model-b"), None).await;
     let fresh = footer(&app);
-    assert!(!fresh.contains("cache") && !fresh.contains('↑'), "fresh endpoint shows no old totals: {fresh}");
-    assert_eq!(app.usage.input_tokens, 100, "cumulative session usage is kept");
+    assert!(
+        !fresh.contains("cache") && !fresh.contains('↑'),
+        "fresh endpoint shows no old totals: {fresh}"
+    );
+    assert_eq!(
+        app.usage.input_tokens, 100,
+        "cumulative session usage is kept"
+    );
 
-    segment_turn(&mut app, &slot, &endpoint("beta", "model-b"), Some(request(40, Some(0)))).await;
-    assert!(footer(&app).contains("cache 0.0%"), "reported zero shows 0%: {}", footer(&app));
-    assert!(footer(&app).contains("↑40") && !footer(&app).contains("↑140"), "{}", footer(&app));
+    segment_turn(
+        &mut app,
+        &slot,
+        &endpoint("beta", "model-b"),
+        Some(request(40, Some(0))),
+    )
+    .await;
+    assert!(
+        footer(&app).contains("cache 0.0%"),
+        "reported zero shows 0%: {}",
+        footer(&app)
+    );
+    assert!(
+        footer(&app).contains("↑40") && !footer(&app).contains("↑140"),
+        "{}",
+        footer(&app)
+    );
 
-    segment_turn(&mut app, &slot, &endpoint("alpha", "model-a"), Some(request(300, Some(30)))).await;
-    assert!(footer(&app).contains("cache 10.0%"), "only the new A segment: {}", footer(&app));
+    segment_turn(
+        &mut app,
+        &slot,
+        &endpoint("alpha", "model-a"),
+        Some(request(300, Some(30))),
+    )
+    .await;
+    assert!(
+        footer(&app).contains("cache 10.0%"),
+        "only the new A segment: {}",
+        footer(&app)
+    );
     assert!(footer(&app).contains("↑300"), "{}", footer(&app));
 
     // A plain refresh (turn end, compaction, resume) keeps the segment.
@@ -3830,30 +4765,46 @@ async fn footer_usage_follows_main_endpoint_and_usage_report_keeps_history() {
     assert!(report.starts_with("◆ Main model usage\n"), "{report}");
     // A: (50 + 30) / (100 + 300) = 20%, not the 30% mean of 50% and 10%.
     assert_eq!(report.matches("alpha/model-a").count(), 1, "{report}");
-    assert!(report.contains("input 400 · output 14 · cache read 80 · cache write 0 · cache hit 20.0%"), "{report}");
+    assert!(
+        report.contains("input 400 · output 14 · cache read 80 · cache write 0 · cache hit 20.0%"),
+        "{report}"
+    );
     assert!(report.contains("beta/model-b"), "{report}");
-    assert!(report.contains("input 40 · output 7 · cache read 0 · cache write 0 · cache hit 0.0%"), "{report}");
+    assert!(
+        report.contains("input 40 · output 7 · cache read 0 · cache write 0 · cache hit 0.0%"),
+        "{report}"
+    );
 
     let total = &app.usage;
     assert_eq!((total.input_tokens, total.output_tokens), (440, 21));
     let sample = total.cache_sample.unwrap();
     assert_eq!((sample.hits, sample.input), (80, 440));
-    assert!(line_texts(&main_usage_status_lines(&[], 80)).join("\n").contains("No main-model usage"));
+    assert!(line_texts(&main_usage_status_lines(&[], 80))
+        .join("\n")
+        .contains("No main-model usage"));
 }
 
 #[test]
 fn model_refresh_dispatches_refresh_not_swap() {
-    assert!(matches!(dispatch_slash(SlashCmd::Model, "refresh".into()), KeyAction::RefreshModels(None)));
+    assert!(matches!(
+        dispatch_slash(SlashCmd::Model, "refresh".into()),
+        KeyAction::RefreshModels(None)
+    ));
     assert!(matches!(
         dispatch_slash(SlashCmd::Model, " refresh  work ".into()),
         KeyAction::RefreshModels(Some(ref id)) if id == "work"
     ));
-    assert!(matches!(dispatch_slash(SlashCmd::Model, "".into()), KeyAction::OpenModelPicker));
+    assert!(matches!(
+        dispatch_slash(SlashCmd::Model, "".into()),
+        KeyAction::OpenModelPicker
+    ));
     assert!(matches!(
         dispatch_slash(SlashCmd::Model, "gpt-5".into()),
         KeyAction::SwapModel(ModelChoice::Raw(ref m)) if m == "gpt-5"
     ));
-    assert!(!slash_items().iter().any(|i| i.label == "/models" || i.label == "/session"));
+    assert!(!slash_items()
+        .iter()
+        .any(|i| i.label == "/models" || i.label == "/session"));
 }
 
 #[test]
@@ -3869,7 +4820,10 @@ fn mcp_is_in_the_palette_and_dispatches_to_show_mcp() {
         .expect("/mcp must be offered by the palette");
     assert_eq!(item.payload, SlashCmd::Mcp);
     assert!(!item.description.is_empty());
-    assert!(matches!(dispatch_slash(SlashCmd::Mcp, String::new()), KeyAction::ShowMcp));
+    assert!(matches!(
+        dispatch_slash(SlashCmd::Mcp, String::new()),
+        KeyAction::ShowMcp
+    ));
     // A stray argument is ignored rather than becoming a usage error:
     // the command is read-only and takes none.
     assert!(matches!(
@@ -3899,7 +4853,12 @@ fn mcp_is_a_known_command_and_enter_runs_it_even_mid_stream() {
 fn mcp_plain(mcp: &crate::mcp::manager::McpManager, orchestrator: bool) -> String {
     mcp_report_lines(mcp, orchestrator, 0)
         .iter()
-        .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>())
+        .map(|l| {
+            l.spans
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect::<String>()
+        })
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -3914,7 +4873,10 @@ fn mcp_report_lines_renders_every_state_from_the_apps_manager() {
     assert!(out.contains("mcp.json"), "{out}");
 
     let skipped = McpManager::empty().with_config_problems(
-        vec![SkippedServer { name: "gw".into(), reason: "server \"gw\": WebSocket is not supported".into() }],
+        vec![SkippedServer {
+            name: "gw".into(),
+            reason: "server \"gw\": WebSocket is not supported".into(),
+        }],
         vec!["could not read (denied); no MCP servers configured (/x/mcp.json)".into()],
     );
     let out = mcp_plain(&skipped, true);
@@ -4013,16 +4975,19 @@ fn agents_strip_hidden_when_empty() {
             found = true;
         }
     }
-    assert!(!found, "strip header must not render when the view is empty");
+    assert!(
+        !found,
+        "strip header must not render when the view is empty"
+    );
 }
 
 #[test]
 fn agents_strip_shows_entries() {
     let mut app = mkapp();
     let (_d1, e1) = fabricate_agent("a1", crate::agent_registry::AgentState::Running, "alpha");
-    let (_d2, e2) =
-        fabricate_agent("a2", crate::agent_registry::AgentState::Queued, "bravo");
-    app.agents_view.refresh(&[e1, e2], std::time::Instant::now());
+    let (_d2, e2) = fabricate_agent("a2", crate::agent_registry::AgentState::Queued, "bravo");
+    app.agents_view
+        .refresh(&[e1, e2], std::time::Instant::now());
 
     let area = Rect::new(0, 0, 80, 24);
     let mut buf = Buffer::empty(area);
@@ -4038,13 +5003,19 @@ fn agents_strip_shows_entries() {
     assert!(all.contains("● agents"), "{all}");
     assert!(all.contains("● agents  2 working"), "{all}");
     assert!(all.contains(" alpha"), "{all}");
-    assert!(all.contains("◌ a2 · 0s  bravo"), "queued agents get the dim pulse; unnamed ones show their id: {all}");
+    assert!(
+        all.contains("◌ a2 · 0s  bravo"),
+        "queued agents get the dim pulse; unnamed ones show their id: {all}"
+    );
     assert!(all.contains("a1 · 0s  alpha"), "{all}");
     // The strip sits under the footer: `● agents` comes after the input
     // box and the last dock row is an agent row.
     let main_idx = rows.iter().position(|r| r.contains("● agents")).unwrap();
     let input_idx = rows.iter().position(|r| r.starts_with("> ")).unwrap();
-    assert!(main_idx > input_idx + 2, "strip must be below the footer: {rows:#?}");
+    assert!(
+        main_idx > input_idx + 2,
+        "strip must be below the footer: {rows:#?}"
+    );
     assert!(rows.last().unwrap().contains("bravo"), "{rows:#?}");
 }
 
@@ -4143,7 +5114,10 @@ fn strip_short_terminal_header_only() {
     // On a short terminal the `● agents` row is the whole strip: it is
     // the last dock row and no agent row is drawn.
     assert!(rows.last().unwrap().starts_with("● agents"), "{rows:#?}");
-    assert!(!rows.iter().any(|r| r.starts_with("○ ")), "no agent rows: {rows:#?}");
+    assert!(
+        !rows.iter().any(|r| r.starts_with("○ ")),
+        "no agent rows: {rows:#?}"
+    );
 }
 
 // ── Task 2: Ctrl+G toggle / Esc collapse / display-only ─────────
@@ -4160,7 +5134,11 @@ fn ctrl_g_toggles_strip() {
         KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
     );
     assert!(matches!(action, KeyAction::ToggleAgentsStrip), "{action:?}");
-    assert_eq!(app.input.as_string(), "hello", "Ctrl+G must not touch the input buffer");
+    assert_eq!(
+        app.input.as_string(),
+        "hello",
+        "Ctrl+G must not touch the input buffer"
+    );
 
     assert!(!app.agents_strip_expanded);
     apply_toggle_for_test(&mut app);
@@ -4186,13 +5164,19 @@ fn strip_expanded_resets_when_agents_view_becomes_empty() {
     let mut app = mkapp();
     app.agents_strip_expanded = true;
     reset_strip_expanded_on_became_empty(&mut app, true);
-    assert!(!app.agents_strip_expanded, "became_empty=true must clear the expand flag");
+    assert!(
+        !app.agents_strip_expanded,
+        "became_empty=true must clear the expand flag"
+    );
 
     // Sanity: when the view did NOT become empty, the flag is untouched.
     let mut app2 = mkapp();
     app2.agents_strip_expanded = true;
     reset_strip_expanded_on_became_empty(&mut app2, false);
-    assert!(app2.agents_strip_expanded, "became_empty=false must not touch the expand flag");
+    assert!(
+        app2.agents_strip_expanded,
+        "became_empty=false must not touch the expand flag"
+    );
 }
 
 #[test]
@@ -4217,8 +5201,14 @@ fn esc_collapses_strip() {
 
     // Idle: Esc collapses instead of arming the double-Esc timer.
     let action = interpret_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-    assert!(matches!(action, KeyAction::CollapseAgentsStrip), "{action:?}");
-    assert!(app.last_esc_at.is_none(), "collapse must not arm the double-Esc timer");
+    assert!(
+        matches!(action, KeyAction::CollapseAgentsStrip),
+        "{action:?}"
+    );
+    assert!(
+        app.last_esc_at.is_none(),
+        "collapse must not arm the double-Esc timer"
+    );
 
     // Turn running: Esc keeps its existing cancel behavior.
     let mut app2 = mkapp();
@@ -4295,7 +5285,10 @@ fn strip_is_display_only_no_mutation() {
     }
 
     let snap = reg.snapshot();
-    let entry = snap.iter().find(|e| e.id == id).expect("entry still present");
+    let entry = snap
+        .iter()
+        .find(|e| e.id == id)
+        .expect("entry still present");
     assert_eq!(
         entry.state,
         crate::agent_registry::AgentState::Queued,
@@ -4312,26 +5305,62 @@ fn profile_editor_overlay_owns_the_dock_and_every_key() {
     app.term_rows = 40;
     app.profile_editor = Some(pe::editor());
     // No slash palette, no text answer: the overlay takes the keys.
-    assert!(matches!(interpret_key(&mut app, KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE)), KeyAction::Nothing));
+    assert!(matches!(
+        interpret_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE)
+        ),
+        KeyAction::Nothing
+    ));
     sync_palette(&mut app);
     assert!(app.palette.is_none() && app.input.as_string().is_empty());
-    assert!(wanted_dock_height(&app) > DOCK_HEIGHT, "the overlay grows the dock");
+    assert!(
+        wanted_dock_height(&app) > DOCK_HEIGHT,
+        "the overlay grows the dock"
+    );
     // Enter opens the orchestrator picker; typing filters it.
-    assert!(matches!(interpret_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)), KeyAction::Nothing));
-    assert!(matches!(interpret_key(&mut app, KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE)), KeyAction::Nothing));
+    assert!(matches!(
+        interpret_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+        KeyAction::Nothing
+    ));
+    assert!(matches!(
+        interpret_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE)
+        ),
+        KeyAction::Nothing
+    ));
     let area = Rect::new(0, 0, 100, 20);
     let mut buf = Buffer::empty(area);
     draw_dock(&mut buf, area, &app);
-    let text: String = (0..20).map(|y| (0..100).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>() + "\n").collect();
-    assert!(text.contains("Edit profile") && text.contains("Filter: g"), "{text}");
+    let text: String = (0..20)
+        .map(|y| {
+            (0..100)
+                .map(|x| buf[(x, y)].symbol().to_string())
+                .collect::<String>()
+                + "\n"
+        })
+        .collect();
+    assert!(
+        text.contains("Edit profile") && text.contains("Filter: g"),
+        "{text}"
+    );
     // Esc clears the filter, then goes back home; a clean Esc cancels.
     for _ in 0..2 {
-        assert!(matches!(interpret_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)), KeyAction::Nothing));
+        assert!(matches!(
+            interpret_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            KeyAction::Nothing
+        ));
     }
-    assert!(matches!(interpret_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
-        KeyAction::ProfileEditor(EditorEvent::Cancel)));
+    assert!(matches!(
+        interpret_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+        KeyAction::ProfileEditor(EditorEvent::Cancel)
+    ));
     let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
-    assert!(matches!(interpret_key(&mut app, ctrl_c), KeyAction::ProfileEditor(EditorEvent::Cancel)));
+    assert!(matches!(
+        interpret_key(&mut app, ctrl_c),
+        KeyAction::ProfileEditor(EditorEvent::Cancel)
+    ));
 }
 
 #[test]
@@ -4339,27 +5368,93 @@ fn profile_slash_parses_subcommands() {
     for (arg, want) in [
         ("", ProfileCmd::List),
         ("list", ProfileCmd::List),
-        ("create work", ProfileCmd::Create { name: "work".into(), copy: false }),
-        ("create work --copy", ProfileCmd::Create { name: "work".into(), copy: true }),
-        ("copy_as_new work local", ProfileCmd::CopyAsNew { source: "work".into(), name: "local".into() }),
-        ("rename work office", ProfileCmd::Rename { old: "work".into(), new: "office".into() }),
-        ("mv work office", ProfileCmd::Rename { old: "work".into(), new: "office".into() }),
+        (
+            "create work",
+            ProfileCmd::Create {
+                name: "work".into(),
+                copy: false,
+            },
+        ),
+        (
+            "create work --copy",
+            ProfileCmd::Create {
+                name: "work".into(),
+                copy: true,
+            },
+        ),
+        (
+            "copy_as_new work local",
+            ProfileCmd::CopyAsNew {
+                source: "work".into(),
+                name: "local".into(),
+            },
+        ),
+        (
+            "rename work office",
+            ProfileCmd::Rename {
+                old: "work".into(),
+                new: "office".into(),
+            },
+        ),
+        (
+            "mv work office",
+            ProfileCmd::Rename {
+                old: "work".into(),
+                new: "office".into(),
+            },
+        ),
         ("edit", ProfileCmd::Edit(None)),
         ("use", ProfileCmd::Use(None)),
         ("use work", ProfileCmd::Use(Some("work".into()))),
         ("show", ProfileCmd::Show),
-        ("delete work", ProfileCmd::Delete { name: "work".into(), confirmed: false }),
-        ("delete work --yes", ProfileCmd::Delete { name: "work".into(), confirmed: true }),
-        ("rm work --yes", ProfileCmd::Delete { name: "work".into(), confirmed: true }),
+        (
+            "delete work",
+            ProfileCmd::Delete {
+                name: "work".into(),
+                confirmed: false,
+            },
+        ),
+        (
+            "delete work --yes",
+            ProfileCmd::Delete {
+                name: "work".into(),
+                confirmed: true,
+            },
+        ),
+        (
+            "rm work --yes",
+            ProfileCmd::Delete {
+                name: "work".into(),
+                confirmed: true,
+            },
+        ),
     ] {
         match dispatch_slash(SlashCmd::Profile, arg.to_string()) {
             KeyAction::Profile(cmd) => assert_eq!(cmd, want, "{arg:?}"),
             other => panic!("{arg:?}: got {other:?}"),
         }
     }
-    for bad in ["rename work", "rename work office extra", "mv work ../office", "mv ../work office", "switch local", "show now", "copy_as_new work", "copy_as_new work ../local", "create", "use a b", "bogus x", "use ../etc", "delete ../work --yes", "delete work --force"] {
+    for bad in [
+        "rename work",
+        "rename work office extra",
+        "mv work ../office",
+        "mv ../work office",
+        "switch local",
+        "show now",
+        "copy_as_new work",
+        "copy_as_new work ../local",
+        "create",
+        "use a b",
+        "bogus x",
+        "use ../etc",
+        "delete ../work --yes",
+        "delete work --force",
+    ] {
         assert!(
-            matches!(dispatch_slash(SlashCmd::Profile, bad.to_string()), KeyAction::ProfileUsage(_)),
+            matches!(
+                dispatch_slash(SlashCmd::Profile, bad.to_string()),
+                KeyAction::ProfileUsage(_)
+            ),
             "{bad:?} must be a usage error"
         );
     }
@@ -4372,10 +5467,19 @@ fn profile_wizard_owns_enter_esc_and_ctrl_c() {
     let mut app = mkapp();
     let (flow, _) = crate::wizard::Flow::start(Default::default());
     let target = crate::wizard::WizardTarget::in_dir(std::path::Path::new("/nonexistent"));
-    app.profile_wizard = Some(ProfileWizard { name: "w".into(), flow, target, account_home: None, prompt: String::new() });
+    app.profile_wizard = Some(ProfileWizard {
+        name: "w".into(),
+        flow,
+        target,
+        account_home: None,
+        prompt: String::new(),
+    });
 
     for c in "2".chars() {
-        interpret_key(&mut app, KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        interpret_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE),
+        );
     }
     match interpret_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)) {
         KeyAction::ProfileWizardInput(t) => assert_eq!(t, "2"),
@@ -4388,17 +5492,26 @@ fn profile_wizard_owns_enter_esc_and_ctrl_c() {
     }
     // Answers (the API key among them) never enter the input history.
     for c in "sk-secret".chars() {
-        interpret_key(&mut app, KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        interpret_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE),
+        );
     }
     interpret_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     interpret_key(&mut app, KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
-    assert!(!app.input.as_string().contains("sk-secret"), "key leaked into history");
+    assert!(
+        !app.input.as_string().contains("sk-secret"),
+        "key leaked into history"
+    );
     assert!(matches!(
         interpret_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
         KeyAction::ProfileWizardCancel
     ));
     assert!(matches!(
-        interpret_key(&mut app, KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+        interpret_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)
+        ),
         KeyAction::ProfileWizardCancel
     ));
 }
@@ -4406,42 +5519,85 @@ fn profile_wizard_owns_enter_esc_and_ctrl_c() {
 #[test]
 fn a_limit_ended_turn_is_announced() {
     assert_eq!(turn_limit_notice(None, 50), None);
-    assert!(turn_limit_notice(Some("max_turns"), 50).unwrap().contains("after 50 model rounds"));
-    assert!(turn_limit_notice(Some("token_budget"), 50).unwrap().contains("token budget"));
+    assert!(turn_limit_notice(Some("max_turns"), 50)
+        .unwrap()
+        .contains("after 50 model rounds"));
+    assert!(turn_limit_notice(Some("token_budget"), 50)
+        .unwrap()
+        .contains("token budget"));
 }
 
 #[test]
 fn account_status_distinguishes_cache_and_protocol_and_redacts_secrets_at_narrow_widths() {
     let home = tempfile::tempdir().unwrap();
-    std::fs::write(home.path().join(crate::account::FILE_NAME), r#"[accounts.office]
+    std::fs::write(
+        home.path().join(crate::account::FILE_NAME),
+        r#"[accounts.office]
 base_url = "http://localhost:8642/private-path?token=private-query#private-fragment"
 key = "fake-local-secret"
 vendor = "fallback"
 api_kind = "anthropic"
-"#).unwrap();
+"#,
+    )
+    .unwrap();
     let store = crate::account::AccountStore::load_in(home.path()).unwrap();
     let account = &store.accounts()["office"];
     crate::discovery::seed_cache(home.path(), "office", account, &["gpt-5.4", "tts-1"]);
-    crate::provider::health::observe(home.path(), "office", "gpt-5.4", crate::provider::health::now(),
-        Some(crate::provider::ErrorKind::RateLimit)).unwrap();
-    let statuses = crate::account_ui::account_statuses(home.path(), &store, None, Some("office")).unwrap();
+    crate::provider::health::observe(
+        home.path(),
+        "office",
+        "gpt-5.4",
+        crate::provider::health::now(),
+        Some(crate::provider::ErrorKind::RateLimit),
+    )
+    .unwrap();
+    let statuses =
+        crate::account_ui::account_statuses(home.path(), &store, None, Some("office")).unwrap();
     for width in [24, 80] {
         let lines = account_status_lines(&statuses, width);
         let report = line_texts(&lines).join("\n");
-        for text in ["office (active)", "http://localhost:8642", "Generic gateway (fallback adapter)", "Anthropic Messages (configured)", "local inline key", "1 chat / 2 total", "Fresh cache", "UTC", "gpt-5.4: model temporarily unavailable: rate limited", "health is from recent real requests"] {
+        for text in [
+            "office (active)",
+            "http://localhost:8642",
+            "Generic gateway (fallback adapter)",
+            "Anthropic Messages (configured)",
+            "local inline key",
+            "1 chat / 2 total",
+            "Fresh cache",
+            "UTC",
+            "gpt-5.4: model temporarily unavailable: rate limited",
+            "health is from recent real requests",
+        ] {
             assert!(report.contains(text), "missing {text:?}: {report}");
         }
-        for secret in ["fake-local-secret", "private-path", "private-query", "private-fragment"] {
+        for secret in [
+            "fake-local-secret",
+            "private-path",
+            "private-query",
+            "private-fragment",
+        ] {
             assert!(!report.contains(secret));
         }
         for line in &lines {
-            assert!(wrap_scrollback(line, width, Style::default()).iter().all(|row| row.iter().map(|(_, w)| w).sum::<usize>() <= width));
+            assert!(wrap_scrollback(line, width, Style::default())
+                .iter()
+                .all(|row| row.iter().map(|(_, w)| w).sum::<usize>() <= width));
         }
     }
-    assert!(crate::account_ui::account_statuses(home.path(), &store, Some("missing"), None).is_err());
-    assert!(line_texts(&account_status_lines(&[], 80)).join("\n").contains("No accounts configured"));
-    let cli = crate::account_ui::account_show_lines(home.path(), &store, "office").unwrap().join("\n");
-    assert!(cli.contains("Fresh cache") && !cli.contains("fake-local-secret") && !cli.contains("private-query"));
+    assert!(
+        crate::account_ui::account_statuses(home.path(), &store, Some("missing"), None).is_err()
+    );
+    assert!(line_texts(&account_status_lines(&[], 80))
+        .join("\n")
+        .contains("No accounts configured"));
+    let cli = crate::account_ui::account_show_lines(home.path(), &store, "office")
+        .unwrap()
+        .join("\n");
+    assert!(
+        cli.contains("Fresh cache")
+            && !cli.contains("fake-local-secret")
+            && !cli.contains("private-query")
+    );
     let replacement = r#"[accounts.office]
 base_url = "http://localhost:8642/private-path?token=private-query#private-fragment"
 key = "fake-local-secret"
@@ -4451,7 +5607,8 @@ discovery_ttl_hours = 0
 "#;
     std::fs::write(home.path().join(crate::account::FILE_NAME), replacement).unwrap();
     let store = crate::account::AccountStore::load_in(home.path()).unwrap();
-    let statuses = crate::account_ui::account_statuses(home.path(), &store, Some("office"), None).unwrap();
+    let statuses =
+        crate::account_ui::account_statuses(home.path(), &store, Some("office"), None).unwrap();
     assert!(statuses[0].discovery.contains("Stale cache"));
 }
 
@@ -4463,7 +5620,13 @@ fn account_form_navigation_validation_and_safe_display() {
     std::fs::write(&file, original).unwrap();
     let editor = crate::wizard::AccountEditor::open(home.path(), "office").unwrap();
     let mut app = mkapp();
-    app.account_editor = Some(AccountForm { editor, focus: 0, editing: false, confirm: false, error: None });
+    app.account_editor = Some(AccountForm {
+        editor,
+        focus: 0,
+        editing: false,
+        confirm: false,
+        error: None,
+    });
     let key = |c| KeyEvent::new(c, KeyModifiers::NONE);
     interpret_key(&mut app, key(KeyCode::Down));
     assert_eq!(app.account_editor.as_ref().unwrap().focus, 1);
@@ -4475,30 +5638,54 @@ fn account_form_navigation_validation_and_safe_display() {
     let area = Rect::new(0, 0, 100, 16);
     let mut buf = Buffer::empty(area);
     draw_dock(&mut buf, area, &app);
-    let text: String = (0..area.height).flat_map(|y| (0..area.width).map(move |x| (x,y))).map(|(x,y)| buf[(x,y)].symbol()).collect();
+    let text: String = (0..area.height)
+        .flat_map(|y| (0..area.width).map(move |x| (x, y)))
+        .map(|(x, y)| buf[(x, y)].symbol())
+        .collect();
     assert!(text.contains("anthropic") && text.contains("changed"));
-    assert!(!text.contains("private") && !text.contains("secret") && !text.contains("OLD_SECRET_LOCATOR"));
+    assert!(
+        !text.contains("private")
+            && !text.contains("secret")
+            && !text.contains("OLD_SECRET_LOCATOR")
+    );
     assert_eq!(std::fs::read_to_string(file).unwrap(), original);
 }
 
 #[test]
 fn account_editor_masks_input_and_owns_escape() {
     let home = tempfile::tempdir().unwrap();
-    std::fs::write(home.path().join(crate::account::FILE_NAME), "[accounts.office]\nbase_url='https://office.example.invalid'\nkey_env='OFFICE_DUMMY'\n").unwrap();
+    std::fs::write(
+        home.path().join(crate::account::FILE_NAME),
+        "[accounts.office]\nbase_url='https://office.example.invalid'\nkey_env='OFFICE_DUMMY'\n",
+    )
+    .unwrap();
     let mut editor = crate::wizard::AccountEditor::open(home.path(), "office").unwrap();
-    for answer in ["", "", "", "file"] { editor.answer(answer).unwrap(); }
+    for answer in ["", "", "", "file"] {
+        editor.answer(answer).unwrap();
+    }
     let mut app = mkapp();
-    app.account_editor = Some(AccountForm { editor, focus: 3, editing: true, confirm: false, error: None });
+    app.account_editor = Some(AccountForm {
+        editor,
+        focus: 3,
+        editing: true,
+        confirm: false,
+        error: None,
+    });
     app.input.insert_str("/fake-editor-secret");
     sync_palette(&mut app);
     assert!(app.palette.is_none());
     let area = Rect::new(0, 0, 80, 24);
     let mut buf = Buffer::empty(area);
     draw_dock(&mut buf, area, &app);
-    let rows: String = (0..area.height).flat_map(|y| (0..area.width).map(move |x| (x, y)))
-        .map(|(x, y)| buf[(x, y)].symbol()).collect();
+    let rows: String = (0..area.height)
+        .flat_map(|y| (0..area.width).map(move |x| (x, y)))
+        .map(|(x, y)| buf[(x, y)].symbol())
+        .collect();
     assert!(rows.contains("••••") && !rows.contains("fake-editor-secret"));
-    assert!(matches!(interpret_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)), KeyAction::ProfileWizardCancel));
+    assert!(matches!(
+        interpret_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+        KeyAction::ProfileWizardCancel
+    ));
     assert!(app.input.is_empty());
 }
 
@@ -4515,14 +5702,21 @@ fn backup_prompt_masks_password_and_owns_escape() {
     let area = Rect::new(0, 0, 80, 24);
     let mut buf = Buffer::empty(area);
     draw_dock(&mut buf, area, &app);
-    let rows: String = (0..area.height).flat_map(|y| (0..area.width).map(move |x| (x, y)))
-        .map(|(x, y)| buf[(x, y)].symbol()).collect();
+    let rows: String = (0..area.height)
+        .flat_map(|y| (0..area.width).map(move |x| (x, y)))
+        .map(|(x, y)| buf[(x, y)].symbol())
+        .collect();
     assert!(rows.contains("••••") && !rows.contains("synthetic-backup-password"));
     // Enter hands the line to the modal and keeps it out of history.
-    assert!(matches!(interpret_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
-        KeyAction::ProfileWizardInput(s) if s == "/synthetic-backup-password"));
+    assert!(
+        matches!(interpret_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+        KeyAction::ProfileWizardInput(s) if s == "/synthetic-backup-password")
+    );
     assert!(app.input.is_empty());
-    assert!(matches!(interpret_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)), KeyAction::ProfileWizardCancel));
+    assert!(matches!(
+        interpret_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+        KeyAction::ProfileWizardCancel
+    ));
 }
 
 #[test]
@@ -4532,7 +5726,10 @@ fn backup_import_review_owns_the_dock_and_every_key() {
     let (prompt, view) = bi::open(&f);
     let mut app = mkapp();
     app.term_rows = 40;
-    app.backup_import = Some(BackupImport { view, prompt: Some(prompt) });
+    app.backup_import = Some(BackupImport {
+        view,
+        prompt: Some(prompt),
+    });
     // The dock grows for the overlay and nothing else draws in it.
     let h = wanted_dock_height(&app);
     assert!(h > DOCK_HEIGHT && h <= 38, "{h}");
@@ -4540,22 +5737,58 @@ fn backup_import_review_owns_the_dock_and_every_key() {
     let mut buf = Buffer::empty(area);
     draw_dock(&mut buf, area, &app);
     let rows: String = (0..area.height)
-        .map(|y| (0..area.width).map(|x| buf[(x, y)].symbol()).collect::<String>() + "\n")
+        .map(|y| {
+            (0..area.width)
+                .map(|x| buf[(x, y)].symbol())
+                .collect::<String>()
+                + "\n"
+        })
         .collect();
-    assert!(rows.contains("Backup import") && rows.contains("Profiles & accounts") && rows.contains("Esc cancel"), "{rows}");
+    assert!(
+        rows.contains("Backup import")
+            && rows.contains("Profiles & accounts")
+            && rows.contains("Esc cancel"),
+        "{rows}"
+    );
     // Typed characters never reach the input line or the palette.
-    assert!(matches!(interpret_key(&mut app, KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE)), KeyAction::Nothing));
+    assert!(matches!(
+        interpret_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE)
+        ),
+        KeyAction::Nothing
+    ));
     sync_palette(&mut app);
     assert!(app.input.is_empty() && app.palette.is_none());
     // Navigation is handled in place; the plan screen's first Enter is Back.
-    assert!(matches!(interpret_key(&mut app, KeyEvent::new(KeyCode::Right, KeyModifiers::NONE)), KeyAction::Nothing));
-    assert!(matches!(interpret_key(&mut app, KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE)), KeyAction::Nothing));
-    assert!(matches!(interpret_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)), KeyAction::Nothing));
-    assert!(matches!(interpret_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
-        KeyAction::BackupImport(ImportEvent::Cancel)));
+    assert!(matches!(
+        interpret_key(&mut app, KeyEvent::new(KeyCode::Right, KeyModifiers::NONE)),
+        KeyAction::Nothing
+    ));
+    assert!(matches!(
+        interpret_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE)
+        ),
+        KeyAction::Nothing
+    ));
+    assert!(matches!(
+        interpret_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+        KeyAction::Nothing
+    ));
+    assert!(matches!(
+        interpret_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+        KeyAction::BackupImport(ImportEvent::Cancel)
+    ));
     let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
-    assert!(matches!(interpret_key(&mut app, ctrl_c), KeyAction::BackupImport(ImportEvent::Cancel)));
-    assert!(!f.dst.path().join("skills/beta").exists(), "nothing written");
+    assert!(matches!(
+        interpret_key(&mut app, ctrl_c),
+        KeyAction::BackupImport(ImportEvent::Cancel)
+    ));
+    assert!(
+        !f.dst.path().join("skills/beta").exists(),
+        "nothing written"
+    );
 }
 
 #[test]
@@ -4566,9 +5799,11 @@ fn account_wizard_masks_secret_in_live_dock_and_owns_slash_input() {
     flow.answer("");
     assert!(flow.asking_secret());
     app.profile_wizard = Some(ProfileWizard {
-        name: "w".into(), flow,
+        name: "w".into(),
+        flow,
         target: crate::wizard::WizardTarget::in_dir(std::path::Path::new("/nonexistent")),
-        account_home: Some(PathBuf::from("/nonexistent")), prompt: "api key: ".into(),
+        account_home: Some(PathBuf::from("/nonexistent")),
+        prompt: "api key: ".into(),
     });
     app.status_note = Some("api key: ".into());
     app.input.insert_str("/dummy-wizard-secret");
@@ -4577,13 +5812,17 @@ fn account_wizard_masks_secret_in_live_dock_and_owns_slash_input() {
     let area = Rect::new(0, 0, 80, 24);
     let mut buf = Buffer::empty(area);
     draw_dock(&mut buf, area, &app);
-    let rows: String = (0..area.height).flat_map(|y| (0..area.width).map(move |x| (x, y)))
-        .map(|(x, y)| buf[(x, y)].symbol()).collect();
+    let rows: String = (0..area.height)
+        .flat_map(|y| (0..area.width).map(move |x| (x, y)))
+        .map(|(x, y)| buf[(x, y)].symbol())
+        .collect();
     assert!(rows.contains("api key:"));
     assert!(rows.contains("••••"));
     assert!(!rows.contains("dummy-wizard-secret"));
-    assert!(matches!(interpret_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
-        KeyAction::ProfileWizardInput(s) if s == "/dummy-wizard-secret"));
+    assert!(
+        matches!(interpret_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+        KeyAction::ProfileWizardInput(s) if s == "/dummy-wizard-secret")
+    );
     assert!(app.input.is_empty());
 }
 
@@ -4591,26 +5830,40 @@ fn account_wizard_masks_secret_in_live_dock_and_owns_slash_input() {
 fn account_wizard_status_note_shows_new_until_the_id_is_chosen() {
     let (mut flow, _) = crate::wizard::Flow::start_account(vec![]);
     let mut w = ProfileWizard {
-        name: String::new(), flow: flow.clone(),
+        name: String::new(),
+        flow: flow.clone(),
         target: crate::wizard::WizardTarget::in_dir(std::path::Path::new("/nonexistent")),
-        account_home: Some(PathBuf::from("/nonexistent")), prompt: String::new(),
+        account_home: Some(PathBuf::from("/nonexistent")),
+        prompt: String::new(),
     };
-    assert_eq!(wizard_status_note(&w, "Choice [1]: "), "account (new): Choice [1]:  (Esc cancels)");
+    assert_eq!(
+        wizard_status_note(&w, "Choice [1]: "),
+        "account (new): Choice [1]:  (Esc cancels)"
+    );
     flow.answer("2");
     flow.answer("");
     w.flow = flow;
-    assert_eq!(wizard_status_note(&w, "model [deepseek-chat]: "), "account deepseek: model [deepseek-chat]:  (Esc cancels)");
+    assert_eq!(
+        wizard_status_note(&w, "model [deepseek-chat]: "),
+        "account deepseek: model [deepseek-chat]:  (Esc cancels)"
+    );
     w.account_home = None;
     w.name = "work".into();
     let (flow, _) = crate::wizard::Flow::start(Default::default());
     w.flow = flow;
-    assert_eq!(wizard_status_note(&w, "model: "), "profile work: model:  (Esc cancels)");
+    assert_eq!(
+        wizard_status_note(&w, "model: "),
+        "profile work: model:  (Esc cancels)"
+    );
 }
 
 #[test]
 fn wizard_masks_only_the_key() {
     assert_eq!(wizard_echo("model: ", "gpt", false), "model: gpt");
-    assert_eq!(wizard_echo("api key: ", "sk-secret", true), "api key: •••• (9 chars)");
+    assert_eq!(
+        wizard_echo("api key: ", "sk-secret", true),
+        "api key: •••• (9 chars)"
+    );
     assert!(!wizard_echo("api key: ", "sk-secret", true).contains("secret"));
 }
 
@@ -4621,19 +5874,25 @@ fn profile_list_shows_saved_settings_and_continues_after_an_error() {
     let broken = crate::profile::create_in(h, "broken", None).unwrap();
     std::fs::write(broken, "api_key = \"do-not-print\"\n[broken").unwrap();
     let work = crate::profile::create_in(h, "work", None).unwrap();
-    std::fs::write(&work, r#"
+    std::fs::write(
+        &work,
+        r#"
 [orchestrator]
 model = "office/lead"
 preference = "auto"
 [workers]
 pool = ["office/worker", "other/*"]
-"#).unwrap();
+"#,
+    )
+    .unwrap();
     let lines = profile_list_lines(h, "work", 120);
     let text = line_texts(&lines);
     assert!(text.contains(&"  default".into()));
     assert!(text.contains(&"  work (active)".into()));
     assert!(!text.join("\n").contains("do-not-print"));
-    assert!(!text.iter().any(|line| line.trim_start().starts_with("Account:")));
+    assert!(!text
+        .iter()
+        .any(|line| line.trim_start().starts_with("Account:")));
     for (label, value) in [
         ("Config", work.to_str().unwrap()),
         ("Orchestrator", "office/lead"),
@@ -4641,9 +5900,18 @@ pool = ["office/worker", "other/*"]
         ("Preference", "Auto"),
         ("Error", "could not load config"),
     ] {
-        assert!(text.iter().any(|line| line.starts_with(&format!("    {label}:")) && line.contains(value)), "{text:?}");
+        assert!(
+            text.iter()
+                .any(|line| line.starts_with(&format!("    {label}:")) && line.contains(value)),
+            "{text:?}"
+        );
     }
-    assert_eq!(text.iter().filter(|l| l.contains("inherits orchestrator")).count(), 1);
+    assert_eq!(
+        text.iter()
+            .filter(|l| l.contains("inherits orchestrator"))
+            .count(),
+        1
+    );
     assert!(text.iter().any(|l| l.contains("default (fixed routing)")));
     assert!(text.iter().any(|l| l.contains("/profile edit [name]")));
     assert!(text.iter().any(|l| l.trim() == "/profile delete <name>"));
@@ -4660,7 +5928,10 @@ fn profile_delete_confirmation_owns_keys_and_defaults_to_cancel() {
     for cancel in [KeyCode::Enter, KeyCode::Esc] {
         seed_input(&mut app, "/profile rm office");
         let KeyAction::Profile(ProfileCmd::Delete { name, confirmed }) =
-            interpret_key(&mut app, key(KeyCode::Enter)) else { panic!("expected delete command") };
+            interpret_key(&mut app, key(KeyCode::Enter))
+        else {
+            panic!("expected delete command")
+        };
         assert!(!confirmed);
         assert!(!request_profile_delete(&mut app, h, "default", &name, confirmed).unwrap());
         assert!(app.input.is_empty());
@@ -4675,14 +5946,20 @@ fn profile_delete_confirmation_owns_keys_and_defaults_to_cancel() {
         assert!(text.contains("→ Cancel"));
 
         for ignored in [KeyCode::Char('/'), KeyCode::Char('y'), KeyCode::Tab] {
-            assert!(matches!(interpret_key(&mut app, key(ignored)), KeyAction::Nothing));
+            assert!(matches!(
+                interpret_key(&mut app, key(ignored)),
+                KeyAction::Nothing
+            ));
         }
         if cancel == KeyCode::Esc {
             // Esc cancels even after selecting Delete.
             interpret_key(&mut app, key(KeyCode::Down));
             assert_eq!(app.profile_delete.as_ref().unwrap().menu.cursor(), 1);
         }
-        assert!(matches!(interpret_key(&mut app, key(cancel)), KeyAction::Nothing));
+        assert!(matches!(
+            interpret_key(&mut app, key(cancel)),
+            KeyAction::Nothing
+        ));
         assert!(app.profile_delete.is_none());
         assert!(app.input.is_empty() && app.palette.is_none() && app.palette_arg_prefix.is_none());
         assert!(config.is_file());
@@ -4702,10 +5979,16 @@ fn profile_delete_requires_selection_and_rechecks_at_confirmation() {
     // Confirm once with the profile now active, then again while inactive.
     for active_at_confirm in ["office", "default"] {
         assert!(!request_profile_delete(&mut app, h, "default", "office", false).unwrap());
-        assert!(matches!(interpret_key(&mut app, key(KeyCode::Down)), KeyAction::Nothing));
+        assert!(matches!(
+            interpret_key(&mut app, key(KeyCode::Down)),
+            KeyAction::Nothing
+        ));
         assert!(config.is_file(), "selection alone must not delete");
         let KeyAction::Profile(ProfileCmd::Delete { name, confirmed }) =
-            interpret_key(&mut app, key(KeyCode::Enter)) else { panic!("expected confirmed delete") };
+            interpret_key(&mut app, key(KeyCode::Enter))
+        else {
+            panic!("expected confirmed delete")
+        };
         assert!(confirmed);
         assert_eq!(name, "office");
         assert!(app.profile_delete.is_none());
@@ -4761,28 +6044,74 @@ fn profile_rename_only_requires_idle_for_the_active_profile() {
     let mut a = agent_with_id(h, "profile-rename", HooksConfig::default());
     let model = a.model.clone();
     a.main_usage.select("@work", &model);
-    a.main_usage.record(&crate::event::Usage { input_tokens: 120, ..Default::default() });
+    a.main_usage.record(&crate::event::Usage {
+        input_tokens: 120,
+        ..Default::default()
+    });
     app.status = Status::Streaming;
-    assert!(request_profile_rename(&mut app, Some(&mut a), h, "work", "office", 0).unwrap_err().contains("turn"));
+    assert!(
+        request_profile_rename(&mut app, Some(&mut a), h, "work", "office", 0)
+            .unwrap_err()
+            .contains("turn")
+    );
     assert!(!request_profile_rename(&mut app, None, h, "local", "staging", 1).unwrap());
     assert_eq!(crate::profile::current(), "work");
     app.status = Status::Idle;
-    assert!(request_profile_rename(&mut app, None, h, "work", "office", 0).unwrap_err().contains("turn"));
+    assert!(
+        request_profile_rename(&mut app, None, h, "work", "office", 0)
+            .unwrap_err()
+            .contains("turn")
+    );
     let reg = crate::agent_registry::AgentRegistry::new(&crate::config::AgentConfig::default());
     let (worker, _) = reg.reserve(h).unwrap();
-    assert!(request_profile_rename(&mut app, Some(&mut a), h, "work", "office", live_agents(Some(&reg))).unwrap_err().contains("queued"));
-    assert!(profile_rename_busy(false, true, 0).unwrap().contains("compaction"));
+    assert!(request_profile_rename(
+        &mut app,
+        Some(&mut a),
+        h,
+        "work",
+        "office",
+        live_agents(Some(&reg))
+    )
+    .unwrap_err()
+    .contains("queued"));
+    assert!(profile_rename_busy(false, true, 0)
+        .unwrap()
+        .contains("compaction"));
     assert!(work.is_file());
     assert!(!crate::profile::exists_in(h, "office"));
     reg.set_state(&worker, crate::agent_registry::AgentState::Completed);
-    assert!(request_profile_rename(&mut app, Some(&mut a), h, "work", "office", live_agents(Some(&reg))).unwrap());
+    assert!(request_profile_rename(
+        &mut app,
+        Some(&mut a),
+        h,
+        "work",
+        "office",
+        live_agents(Some(&reg))
+    )
+    .unwrap());
     assert_eq!(crate::profile::current(), "office");
-    assert_eq!(crate::profile::read_persisted_in(h).as_deref(), Some("office"));
+    assert_eq!(
+        crate::profile::read_persisted_in(h).as_deref(),
+        Some("office")
+    );
     assert_eq!(app.account_id, "@office");
     assert_eq!(a.model, model, "rename does not switch the endpoint");
-    assert_eq!(a.main_usage.current().input_tokens, 120, "rename keeps the footer segment");
-    assert_eq!(a.main_usage.by_endpoint().iter().map(|e| e.account.as_str()).collect::<Vec<_>>(), ["@office"]);
-    assert!(stats_footer(&app, 120).to_string().contains("profile: office"));
+    assert_eq!(
+        a.main_usage.current().input_tokens,
+        120,
+        "rename keeps the footer segment"
+    );
+    assert_eq!(
+        a.main_usage
+            .by_endpoint()
+            .iter()
+            .map(|e| e.account.as_str())
+            .collect::<Vec<_>>(),
+        ["@office"]
+    );
+    assert!(stats_footer(&app, 120)
+        .to_string()
+        .contains("profile: office"));
     assert!(!work.exists());
 }
 
@@ -4801,7 +6130,9 @@ fn applying_profile_endpoint_does_not_enable_orchestrator_mode() {
     assert!(app.saved_registry.is_none());
     assert_eq!(a.model, "fixture-model");
     assert_eq!(app.active_profile, "office");
-    assert!(stats_footer(&app, 120).to_string().contains("profile: office"));
+    assert!(stats_footer(&app, 120)
+        .to_string()
+        .contains("profile: office"));
 }
 
 #[test]
@@ -4812,8 +6143,11 @@ fn worker_route_notices_are_live_deduplicated_and_keep_failover() {
     let reg = AgentRegistry::new(&crate::config::AgentConfig::default());
     let (old, _) = reg.reserve(dir.path()).unwrap();
     let mut route = RouteRecord {
-        account: Some("office".into()), model: Some("org/worker".into()),
-        source: Some("auto".into()), reason: Some("small\nedit\x1b\u{202e}".into()), ..Default::default()
+        account: Some("office".into()),
+        model: Some("org/worker".into()),
+        source: Some("auto".into()),
+        reason: Some("small\nedit\x1b\u{202e}".into()),
+        ..Default::default()
     };
     reg.record_route(&old, route.clone(), true);
     let mut notices = reg.subscribe_route_notices();
@@ -4826,18 +6160,35 @@ fn worker_route_notices_are_live_deduplicated_and_keep_failover() {
     route.reason = Some("fallback: provider server error".into());
     reg.record_route(&id, route, true);
     reg.set_state(&id, crate::agent_registry::AgentState::Completed);
-    assert_eq!(worker_route_line(notices.try_recv().unwrap()), format!("↳ {id} · office/org/worker · Auto: small edit"));
-    assert_eq!(worker_route_line(notices.try_recv().unwrap()), format!("↳ {id} · backup/org/worker · fallback: provider server error"));
+    assert_eq!(
+        worker_route_line(notices.try_recv().unwrap()),
+        format!("↳ {id} · office/org/worker · Auto: small edit")
+    );
+    assert_eq!(
+        worker_route_line(notices.try_recv().unwrap()),
+        format!("↳ {id} · backup/org/worker · fallback: provider server error")
+    );
     assert!(notices.try_recv().is_err());
 
     let (id, _) = reg.reserve(dir.path()).unwrap();
     let route = RouteRecord {
-        account: Some("@legacy".into()), model: Some("東京".repeat(40)),
-        source: Some("default".into()), reason: None, ..Default::default()
+        account: Some("@legacy".into()),
+        model: Some("東京".repeat(40)),
+        source: Some("default".into()),
+        reason: None,
+        ..Default::default()
     };
-    reg.record_route_with_note(&id, route, true, Some("endpoint unavailable; no eligible fallback"));
+    reg.record_route_with_note(
+        &id,
+        route,
+        true,
+        Some("endpoint unavailable; no eligible fallback"),
+    );
     let line = worker_route_line(notices.try_recv().unwrap());
-    assert!(line.contains("… · default: endpoint unavailable; no eligible fallback"), "{line}");
+    assert!(
+        line.contains("… · default: endpoint unavailable; no eligible fallback"),
+        "{line}"
+    );
     assert!(!line.contains("@legacy"));
 }
 
@@ -4849,7 +6200,13 @@ fn merged_footer_shows_profile_without_routing_details() {
     app.orchestrator = false;
     app.status = Status::Streaming;
     let wide = stats_footer(&app, 120).to_string();
-    for expected in ["office/very-long-model-name", "profile: 工作-東京", "ctx", "⎈ solo", "streaming"] {
+    for expected in [
+        "office/very-long-model-name",
+        "profile: 工作-東京",
+        "ctx",
+        "⎈ solo",
+        "streaming",
+    ] {
         assert!(wide.contains(expected), "{wide}");
     }
     for omitted in ["decision", "workers", "session override"] {
@@ -4889,27 +6246,49 @@ fn orchestrator_slash_toggles_flag() {
 
 #[test]
 fn orchestrator_rejects_removed_profile_subcommands_and_account_hint() {
-    for (arg, hint) in [("use", "/profile use"), ("use work", "/profile use"), ("show", "/profile show")] {
+    for (arg, hint) in [
+        ("use", "/profile use"),
+        ("use work", "/profile use"),
+        ("show", "/profile show"),
+    ] {
         match dispatch_slash(SlashCmd::Orchestrator, arg.into()) {
-            KeyAction::OrchestratorUsage(msg) => assert!(msg.contains("removed") && msg.contains(hint), "{arg}: {msg}"),
+            KeyAction::OrchestratorUsage(msg) => assert!(
+                msg.contains("removed") && msg.contains(hint),
+                "{arg}: {msg}"
+            ),
             other => panic!("{arg}: got {other:?}"),
         }
     }
-    for (arg, want) in [("use", ProfileCmd::Use(None)), ("use work", ProfileCmd::Use(Some("work".into()))),
-        ("show", ProfileCmd::Show)] {
+    for (arg, want) in [
+        ("use", ProfileCmd::Use(None)),
+        ("use work", ProfileCmd::Use(Some("work".into()))),
+        ("show", ProfileCmd::Show),
+    ] {
         assert_eq!(parse_profile_args(arg), Ok(want), "{arg}");
     }
     assert!(parse_profile_args("use ../x").is_err());
     assert!(parse_profile_args("show work").is_err());
-    for bad in ["pool add raw-id", "pool add work/foo*", "pool add work/", "pool rm", "setup", "setup now", "show now"] {
+    for bad in [
+        "pool add raw-id",
+        "pool add work/foo*",
+        "pool add work/",
+        "pool rm",
+        "setup",
+        "setup now",
+        "show now",
+    ] {
         assert!(parse_orchestrator_args(bad).is_err(), "{bad}");
     }
-    assert_eq!(account_pool_hint("work"), "Profile unchanged. Use /profile edit to select models from work." );
+    assert_eq!(
+        account_pool_hint("work"),
+        "Profile unchanged. Use /profile edit to select models from work."
+    );
 }
 
 #[test]
 fn command_status_empty_sections_and_toggle_share_the_same_layout() {
-    let summary = crate::session_gc::SessionSummary::new(&[], crate::config::SessionConfig::default());
+    let summary =
+        crate::session_gc::SessionSummary::new(&[], crate::config::SessionConfig::default());
     let sessions = line_texts(&sessions_status_lines(&summary, vec![], 80)).join("\n");
     assert!(sessions.starts_with("◆ Sessions\n"));
     assert!(sessions.contains("0 · 0 B") && sessions.contains("keep 30d, cap 500 MiB"));
@@ -4921,20 +6300,37 @@ fn command_status_empty_sections_and_toggle_share_the_same_layout() {
     let report = line_texts(&memory).join("\n");
     assert!(report.starts_with("◆ Memory\n"));
     assert!(report.contains("0 active · 0 archived · 0 in trash"));
-    assert!(report.contains("0 waiting for /dream") && report.contains("general for this endpoint"));
-    assert_eq!(memory.last().unwrap().spans.last().unwrap().style, STATUS_DIM);
+    assert!(
+        report.contains("0 waiting for /dream") && report.contains("general for this endpoint")
+    );
+    assert_eq!(
+        memory.last().unwrap().spans.last().unwrap().style,
+        STATUS_DIM
+    );
     assert!(report.contains("No library entries yet"));
 
-    let registry = crate::agent_registry::AgentRegistry::with_run_id(&Default::default(), "status-test".into());
+    let registry = crate::agent_registry::AgentRegistry::with_run_id(
+        &Default::default(),
+        "status-test".into(),
+    );
     let usage = registry.worker_usage(&Default::default());
     let report = line_texts(&worker_usage_status_lines(Some(&usage), 80)).join("\n");
     assert!(report.starts_with("◆ Worker usage\n") && report.contains("0 tokens"));
     assert!(report.contains("unlimited") && report.contains("No worker usage recorded"));
-    assert!(line_texts(&worker_usage_status_lines(None, 80)).join("\n").contains("No worker usage recorded"));
+    assert!(line_texts(&worker_usage_status_lines(None, 80))
+        .join("\n")
+        .contains("No worker usage recorded"));
 
     for (enabled, label) in [(true, "on"), (false, "off")] {
         let lines = line_texts(&orchestrator_toggle_lines(enabled, 80));
-        assert_eq!(lines, ["◆ Orchestrator", &format!("  Mode: {label}"), "  Takes effect from the next turn."]);
+        assert_eq!(
+            lines,
+            [
+                "◆ Orchestrator",
+                &format!("  Mode: {label}"),
+                "  Takes effect from the next turn."
+            ]
+        );
     }
 }
 
@@ -4942,39 +6338,82 @@ fn command_status_empty_sections_and_toggle_share_the_same_layout() {
 fn command_status_populated_sections_keep_details() {
     let now = std::time::SystemTime::now();
     let files = [crate::session_gc::SessionFile {
-        path: "/tmp/session.jsonl".into(), id: "0190aaaa-bbbb".into(), size: 1024,
-        mtime: now, cwd: Some("/tmp/工程".into()), name: Some("实验".into()),
+        path: "/tmp/session.jsonl".into(),
+        id: "0190aaaa-bbbb".into(),
+        size: 1024,
+        mtime: now,
+        cwd: Some("/tmp/工程".into()),
+        name: Some("实验".into()),
         protection: Some(crate::session_gc::Protection::Named),
     }];
-    let summary = crate::session_gc::SessionSummary::new(&files, crate::config::SessionConfig { keep_days: 0, max_total_mb: 0 });
+    let summary = crate::session_gc::SessionSummary::new(
+        &files,
+        crate::config::SessionConfig {
+            keep_days: 0,
+            max_total_mb: 0,
+        },
+    );
     let rows = crate::session_gc::format_list_rows(&files, now, None);
     let report = line_texts(&sessions_status_lines(&summary, rows, 80)).join("\n");
-    for text in ["1 · 1.0 KiB", "keep off, cap off", "0190aaaa", "named", "/tmp/工程", "实验"] {
+    for text in [
+        "1 · 1.0 KiB",
+        "keep off, cap off",
+        "0190aaaa",
+        "named",
+        "/tmp/工程",
+        "实验",
+    ] {
         assert!(report.contains(text), "missing {text:?}: {report}");
     }
 
     let memory = crate::memory::MemoryStatus {
-        active: 1, archived: 2, trash: 3, full_disclosure: true,
-        root: "/tmp/记忆/memory".into(), recent: vec!["2026-12-03 · notes · method · active · 记录".into()],
+        active: 1,
+        archived: 2,
+        trash: 3,
+        full_disclosure: true,
+        root: "/tmp/记忆/memory".into(),
+        recent: vec!["2026-12-03 · notes · method · active · 记录".into()],
         pending_notes: 4,
     };
     let report = line_texts(&memory_status_lines(&memory, 80)).join("\n");
-    for text in ["1 active · 2 archived · 3 in trash", "full for this endpoint", "4 waiting for /dream", "/tmp/记忆/memory", "Recent entries", "记录"] {
+    for text in [
+        "1 active · 2 archived · 3 in trash",
+        "full for this endpoint",
+        "4 waiting for /dream",
+        "/tmp/记忆/memory",
+        "Recent entries",
+        "记录",
+    ] {
         assert!(report.contains(text), "missing {text:?}: {report}");
     }
     assert!(!report.contains("No library entries"));
 
-    let registry = crate::agent_registry::AgentRegistry::with_run_id(&Default::default(), "status-test".into());
-    registry.record_worker_usage("alpha", "org/worker", &serde_json::json!({
-        "input_tokens": 7, "output_tokens": 3, "cache_read_tokens": 4, "cache_write_tokens": 2,
-    }));
+    let registry = crate::agent_registry::AgentRegistry::with_run_id(
+        &Default::default(),
+        "status-test".into(),
+    );
+    registry.record_worker_usage(
+        "alpha",
+        "org/worker",
+        &serde_json::json!({
+            "input_tokens": 7, "output_tokens": 3, "cache_read_tokens": 4, "cache_write_tokens": 2,
+        }),
+    );
     let budget = crate::config::BudgetSection {
-        max_tokens_per_run: Some(40), per_model_tokens: Some([("alpha/org/worker".into(), 14)].into()),
+        max_tokens_per_run: Some(40),
+        per_model_tokens: Some([("alpha/org/worker".into(), 14)].into()),
         ..Default::default()
     };
     let usage = registry.worker_usage(&budget);
     let report = line_texts(&worker_usage_status_lines(Some(&usage), 80)).join("\n");
-    for text in ["10 tokens", "30 tokens remaining", "input 7 · output 3 · cache read 4 · cache write 2", "org/worker", "alpha/org/worker", "4 tokens remaining"] {
+    for text in [
+        "10 tokens",
+        "30 tokens remaining",
+        "input 7 · output 3 · cache read 4 · cache write 2",
+        "org/worker",
+        "alpha/org/worker",
+        "4 tokens remaining",
+    ] {
         assert!(report.contains(text), "missing {text:?}: {report}");
     }
 }
@@ -4988,10 +6427,15 @@ fn command_status_narrow_layout_preserves_cjk_and_keeps_model_ids_whole_when_pos
     block.muted("Store", path);
     let lines = block.lines;
     let wrapped = |line: &Line| -> Vec<String> {
-        wrap_scrollback(line, 16, Style::default()).into_iter().map(|row| {
-            assert!(row.iter().map(|(_, columns)| columns).sum::<usize>() <= 16);
-            row.into_iter().map(|(glyph, _)| glyph.content.into_owned()).collect()
-        }).collect()
+        wrap_scrollback(line, 16, Style::default())
+            .into_iter()
+            .map(|row| {
+                assert!(row.iter().map(|(_, columns)| columns).sum::<usize>() <= 16);
+                row.into_iter()
+                    .map(|(glyph, _)| glyph.content.into_owned())
+                    .collect()
+            })
+            .collect()
     };
     assert_eq!(line_text(&lines[1]), "  Model:");
     assert_eq!(wrapped(&lines[2])[0].trim(), model);
@@ -5007,9 +6451,23 @@ fn orchestrator_show_inherited_single_model_never_repeats_its_id() {
     let routing = crate::worker_routing::WorkerRouting::new(home.path(), store, &cfg, &ep).unwrap();
     let id = crate::worker_routing::model_label(&ep.account_id, &ep.model);
     for width in [24, 80] {
-        let report = line_texts(&routing_show_lines("default", (&ep.account_id, &ep.model), false, &cfg, &[], Some(&routing), width)).join("\n");
+        let report = line_texts(&routing_show_lines(
+            "default",
+            (&ep.account_id, &ep.model),
+            false,
+            &cfg,
+            &[],
+            Some(&routing),
+            width,
+        ))
+        .join("\n");
         assert_eq!(report.matches(&id).count(), 1, "{report}");
-        for text in ["empty (no listed alternatives)", "orchestrator model only (inherited)", "Routing:", "fixed"] {
+        for text in [
+            "empty (no listed alternatives)",
+            "orchestrator model only (inherited)",
+            "Routing:",
+            "fixed",
+        ] {
             assert!(report.contains(text), "missing {text:?}: {report}");
         }
     }
@@ -5018,30 +6476,79 @@ fn orchestrator_show_inherited_single_model_never_repeats_its_id() {
 #[test]
 fn orchestrator_show_distinguishes_offline_excluded_and_missing_models() {
     let (home, store, _, ep) = crate::worker_routing::tests::fixture();
-    let mut cfg: crate::config::Config = toml::from_str(r#"
+    let mut cfg: crate::config::Config = toml::from_str(
+        r#"
 [orchestrator]
 model = 'alpha/gpt-5.4'
 preference = 'auto'
 [workers]
 pool = ['alpha/*', 'beta/org/custom', 'missing/m']
-"#).unwrap();
-    cfg.workers.as_mut().unwrap().project_pool = Some(vec!["alpha/gpt-5.4".parse().unwrap(), "missing/*".parse().unwrap()]);
+"#,
+    )
+    .unwrap();
+    cfg.workers.as_mut().unwrap().project_pool = Some(vec![
+        "alpha/gpt-5.4".parse().unwrap(),
+        "missing/*".parse().unwrap(),
+    ]);
     let lists = crate::discovery::snapshots(home.path(), &store, None).unwrap();
-    let routing = crate::worker_routing::WorkerRouting::new(home.path(), store.clone(), &cfg, &ep).unwrap();
+    let routing =
+        crate::worker_routing::WorkerRouting::new(home.path(), store.clone(), &cfg, &ep).unwrap();
     for width in [24, 100] {
-        let lines = routing_show_lines("test", ("alpha", "session-model"), true, &cfg, &lists, Some(&routing), width);
-        let rows: Vec<_> = line_texts(&lines).into_iter().map(|line| line.trim().to_string()).collect();
+        let lines = routing_show_lines(
+            "test",
+            ("alpha", "session-model"),
+            true,
+            &cfg,
+            &lists,
+            Some(&routing),
+            width,
+        );
+        let rows: Vec<_> = line_texts(&lines)
+            .into_iter()
+            .map(|line| line.trim().to_string())
+            .collect();
         let report = rows.join("\n");
-        for text in ["Profile:", "test", "Orchestrator:", "alpha/session-model", "Work preference:", "Auto",
-            "beta/org/custom\nunavailable: excluded by project pool", "missing/m\nunavailable: account not configured",
-            "Project restriction\nalpha/gpt-5.4\nmissing/*", "Runtime roster\nalpha/gpt-5.4"] {
+        for text in [
+            "Profile:",
+            "test",
+            "Orchestrator:",
+            "alpha/session-model",
+            "Work preference:",
+            "Auto",
+            "beta/org/custom\nunavailable: excluded by project pool",
+            "missing/m\nunavailable: account not configured",
+            "Project restriction\nalpha/gpt-5.4\nmissing/*",
+            "Runtime roster\nalpha/gpt-5.4",
+        ] {
             assert!(report.contains(text), "missing {text:?}: {report}");
         }
     }
-    assert!(pool_overlaps_project(&"alpha/*".parse().unwrap(), &["gpt-5.4".parse().unwrap()], "alpha"));
-    assert!(!pool_overlaps_project(&"beta/*".parse().unwrap(), &["gpt-5.4".parse().unwrap()], "alpha"));
-    assert!(validate_named_chat_model(home.path(), &store, &"unknown/gpt".parse().unwrap(), "alpha").unwrap_err().contains("Unknown account"));
-    assert!(validate_named_chat_model(home.path(), &store, &"alpha/tts-1".parse().unwrap(), "alpha").unwrap_err().contains("not chat-capable"));
+    assert!(pool_overlaps_project(
+        &"alpha/*".parse().unwrap(),
+        &["gpt-5.4".parse().unwrap()],
+        "alpha"
+    ));
+    assert!(!pool_overlaps_project(
+        &"beta/*".parse().unwrap(),
+        &["gpt-5.4".parse().unwrap()],
+        "alpha"
+    ));
+    assert!(validate_named_chat_model(
+        home.path(),
+        &store,
+        &"unknown/gpt".parse().unwrap(),
+        "alpha"
+    )
+    .unwrap_err()
+    .contains("Unknown account"));
+    assert!(validate_named_chat_model(
+        home.path(),
+        &store,
+        &"alpha/tts-1".parse().unwrap(),
+        "alpha"
+    )
+    .unwrap_err()
+    .contains("not chat-capable"));
 }
 
 // ── /goal and /loop ─────────────────────────────────────────────
@@ -5051,7 +6558,10 @@ fn goal_and_loop_commands_route_from_the_palette() {
     use crate::goal::GoalCmd;
     use crate::loops::LoopCmd;
     let cases: Vec<(&str, KeyAction)> = vec![
-        ("/goal all tests pass", KeyAction::Goal(GoalCmd::Set("all tests pass".into()))),
+        (
+            "/goal all tests pass",
+            KeyAction::Goal(GoalCmd::Set("all tests pass".into())),
+        ),
         ("/goal", KeyAction::Goal(GoalCmd::Status)),
         ("/goal clear", KeyAction::Goal(GoalCmd::Clear)),
         ("/loop stop", KeyAction::Loop(LoopCmd::Stop)),
@@ -5077,16 +6587,26 @@ fn goal_and_loop_commands_route_from_the_palette() {
 
 #[test]
 fn a_goal_line_inside_a_message_sets_the_goal() {
-    assert_eq!(split_inline_goal("/goal one line"), None, "one line: the palette's job");
+    assert_eq!(
+        split_inline_goal("/goal one line"),
+        None,
+        "one line: the palette's job"
+    );
     assert_eq!(
         split_inline_goal("1. A 2 保持现状\n/goal 镜像构建得小一点，然后跑起来"),
-        Some(("1. A 2 保持现状".into(), "镜像构建得小一点，然后跑起来".into()))
+        Some((
+            "1. A 2 保持现状".into(),
+            "镜像构建得小一点，然后跑起来".into()
+        ))
     );
     assert_eq!(
         split_inline_goal("ok\n  /goal first\nsecond line"),
         Some(("ok".into(), "first\nsecond line".into()))
     );
-    assert_eq!(split_inline_goal("/goal\nall tests pass"), Some((String::new(), "all tests pass".into())));
+    assert_eq!(
+        split_inline_goal("/goal\nall tests pass"),
+        Some((String::new(), "all tests pass".into()))
+    );
     // Not a /goal line.
     assert_eq!(split_inline_goal("see /goal docs\nthanks"), None);
     assert_eq!(split_inline_goal("a\n/goals are nice"), None);
@@ -5095,32 +6615,55 @@ fn a_goal_line_inside_a_message_sets_the_goal() {
     // Through the submit path, typed with Shift+Enter between lines.
     let mut app = mkapp();
     for c in "1. A 2".chars() {
-        interpret_key(&mut app, KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        interpret_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE),
+        );
     }
     interpret_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
     for c in "/goal build it small".chars() {
-        interpret_key(&mut app, KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        interpret_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE),
+        );
     }
     let got = interpret_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     match got {
-        KeyAction::GoalInline { preamble, condition } => {
-            assert_eq!((preamble.as_str(), condition.as_str()), ("1. A 2", "build it small"));
+        KeyAction::GoalInline {
+            preamble,
+            condition,
+        } => {
+            assert_eq!(
+                (preamble.as_str(), condition.as_str()),
+                ("1. A 2", "build it small")
+            );
         }
         other => panic!("expected GoalInline, got {other:?}"),
     }
     // A multi-line message that starts with /goal keeps every line.
     let mut app = mkapp();
     for c in "/goal tests pass".chars() {
-        interpret_key(&mut app, KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        interpret_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE),
+        );
     }
     interpret_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
     for c in "and lint is clean".chars() {
-        interpret_key(&mut app, KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        interpret_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE),
+        );
     }
     let got = interpret_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     assert_eq!(
         format!("{got:?}"),
-        format!("{:?}", KeyAction::Goal(crate::goal::GoalCmd::Set("tests pass\nand lint is clean".into())))
+        format!(
+            "{:?}",
+            KeyAction::Goal(crate::goal::GoalCmd::Set(
+                "tests pass\nand lint is clean".into()
+            ))
+        )
     );
 }
 
@@ -5134,7 +6677,10 @@ fn goal_and_loop_names_are_reserved_from_plugins() {
 fn esc_on_an_empty_idle_prompt_stops_a_loop() {
     let mut app = mkapp();
     // No loop: Esc only arms the fork picker's double tap.
-    assert!(matches!(interpret_key(&mut app, key(KeyCode::Esc)), KeyAction::Nothing));
+    assert!(matches!(
+        interpret_key(&mut app, key(KeyCode::Esc)),
+        KeyAction::Nothing
+    ));
     let mut app = mkapp();
     app.loop_state = Some(crate::loops::LoopState::new(
         None,
@@ -5147,7 +6693,10 @@ fn esc_on_an_empty_idle_prompt_stops_a_loop() {
     ));
     // Mid-turn, Esc still cancels the turn.
     app.status = Status::Streaming;
-    assert!(matches!(interpret_key(&mut app, key(KeyCode::Esc)), KeyAction::CancelTurn));
+    assert!(matches!(
+        interpret_key(&mut app, key(KeyCode::Esc)),
+        KeyAction::CancelTurn
+    ));
 }
 
 // ── /goal's preflight alignment interview ───────────────────────
@@ -5183,10 +6732,18 @@ fn a_confirmed_agreement() -> crate::goal::Agreement {
 #[test]
 fn a_goal_waits_for_the_alignment_interview_and_its_confirmation() {
     let mut app = mkapp();
-    let lines = begin_goal_prep(&mut app, "make the build fast".into(), String::new(), crate::goal::Scout::default());
+    let lines = begin_goal_prep(
+        &mut app,
+        "make the build fast".into(),
+        String::new(),
+        crate::goal::Scout::default(),
+    );
     assert!(lines.iter().any(|(l, _)| l.contains("goal not set yet")));
     assert!(app.goal.is_none(), "no goal before the confirmation");
-    assert!(!unattended_automation_turn(&app), "the user is at the keyboard, ask_user stays");
+    assert!(
+        !unattended_automation_turn(&app),
+        "the user is at the keyboard, ask_user stays"
+    );
     assert!(goal_status_lines(&app, std::time::Instant::now())[0].contains("aligning goal"));
     // No kickoff yet: a tick with nothing to report starts nothing.
     assert!(goal_prep_tick(&mut app, true).kickoff.is_none());
@@ -5195,7 +6752,9 @@ fn a_goal_waits_for_the_alignment_interview_and_its_confirmation() {
         .as_ref()
         .unwrap()
         .tx
-        .send(crate::goal::InterviewEvent::Lines(vec!["◎ goal agreement".into()]))
+        .send(crate::goal::InterviewEvent::Lines(vec![
+            "◎ goal agreement".into()
+        ]))
         .unwrap();
     let tick = goal_prep_tick(&mut app, true);
     assert!(tick.kickoff.is_none() && app.goal.is_none());
@@ -5204,12 +6763,20 @@ fn a_goal_waits_for_the_alignment_interview_and_its_confirmation() {
     // The confirmation: now — and only now — the goal exists, with
     // the agreement, and its kickoff carries the criteria.
     let agreement = a_confirmed_agreement();
-    let tick = prep_done(&mut app, crate::goal::InterviewOutcome::Confirmed(agreement.clone()));
+    let tick = prep_done(
+        &mut app,
+        crate::goal::InterviewOutcome::Confirmed(agreement.clone()),
+    );
     let g = app.goal.as_ref().expect("the confirmed goal must be set");
     assert_eq!(g.agreement.as_ref(), Some(&agreement));
-    let kickoff = tick.kickoff.expect("the kickoff prompt starts the first turn");
+    let kickoff = tick
+        .kickoff
+        .expect("the kickoff prompt starts the first turn");
     assert!(kickoff.starts_with("Goal: make the build fast"));
-    assert!(kickoff.contains("`cargo build` output under 10s"), "{kickoff}");
+    assert!(
+        kickoff.contains("`cargo build` output under 10s"),
+        "{kickoff}"
+    );
     assert!(kickoff.contains("commits and pushes"), "{kickoff}");
     assert!(tick.lines.iter().any(|(l, _)| l.contains("goal set")));
     assert!(app.goal_prep.is_none());
@@ -5223,22 +6790,41 @@ fn a_goal_waits_for_the_alignment_interview_and_its_confirmation() {
 fn a_confirmation_during_a_turn_waits_for_it_to_end() {
     let mut app = mkapp();
     app.status = Status::Streaming;
-    begin_goal_prep(&mut app, "make the build fast".into(), String::new(), crate::goal::Scout::default());
+    begin_goal_prep(
+        &mut app,
+        "make the build fast".into(),
+        String::new(),
+        crate::goal::Scout::default(),
+    );
     app.goal_prep
         .as_ref()
         .unwrap()
         .tx
-        .send(crate::goal::InterviewEvent::Done(crate::goal::InterviewOutcome::Confirmed(
-            a_confirmed_agreement(),
-        )))
+        .send(crate::goal::InterviewEvent::Done(
+            crate::goal::InterviewOutcome::Confirmed(a_confirmed_agreement()),
+        ))
         .unwrap();
     let tick = goal_prep_tick(&mut app, false);
-    assert!(tick.kickoff.is_some(), "the kickoff is ready, the turn is not");
+    assert!(
+        tick.kickoff.is_some(),
+        "the kickoff is ready, the turn is not"
+    );
     let g = app.goal.as_ref().unwrap();
-    assert!(g.paused.as_deref().is_some_and(|p| p.contains("running turn")), "{:?}", g.paused);
-    assert!(!unattended_automation_turn(&app), "a waiting goal drives nothing");
+    assert!(
+        g.paused
+            .as_deref()
+            .is_some_and(|p| p.contains("running turn")),
+        "{:?}",
+        g.paused
+    );
+    assert!(
+        !unattended_automation_turn(&app),
+        "a waiting goal drives nothing"
+    );
     // The running turn ending must not spawn a verdict for the new goal.
-    assert!(goal_status_lines(&app, std::time::Instant::now()).iter().any(|l| l.contains("paused")));
+    assert!(goal_status_lines(&app, std::time::Instant::now())
+        .iter()
+        .any(|l| l.contains("paused")));
 }
 
 /// An inline `/goal` line keeps its preamble out of the first turn
@@ -5246,11 +6832,22 @@ fn a_confirmation_during_a_turn_waits_for_it_to_end() {
 #[test]
 fn an_inline_goal_sends_its_preamble_only_after_the_confirmation() {
     let mut app = mkapp();
-    begin_goal_prep(&mut app, "make the build fast".into(), "1. keep the CLI stable".into(), crate::goal::Scout::default());
+    begin_goal_prep(
+        &mut app,
+        "make the build fast".into(),
+        "1. keep the CLI stable".into(),
+        crate::goal::Scout::default(),
+    );
     assert!(app.goal.is_none());
-    let tick = prep_done(&mut app, crate::goal::InterviewOutcome::Confirmed(a_confirmed_agreement()));
+    let tick = prep_done(
+        &mut app,
+        crate::goal::InterviewOutcome::Confirmed(a_confirmed_agreement()),
+    );
     let kickoff = tick.kickoff.unwrap();
-    assert!(kickoff.starts_with("1. keep the CLI stable\n\nGoal: make the build fast"), "{kickoff}");
+    assert!(
+        kickoff.starts_with("1. keep the CLI stable\n\nGoal: make the build fast"),
+        "{kickoff}"
+    );
 }
 
 /// Cancelling — Esc, `/goal clear`, or the questions being answered
@@ -5261,17 +6858,34 @@ fn cancelling_the_interview_starts_nothing_and_restores_the_previous_goal() {
     let mut previous = crate::goal::Goal::new("tests pass".into(), 0, 1);
     previous.turns_evaluated = 2;
     app.goal = Some(previous);
-    let lines = begin_goal_prep(&mut app, "make the build fast".into(), String::new(), crate::goal::Scout::default());
-    assert!(lines.iter().any(|(l, _)| l.contains("tests pass")), "{lines:?}");
-    assert!(app.goal.is_none(), "the previous goal must not drive turns meanwhile");
+    let lines = begin_goal_prep(
+        &mut app,
+        "make the build fast".into(),
+        String::new(),
+        crate::goal::Scout::default(),
+    );
+    assert!(
+        lines.iter().any(|(l, _)| l.contains("tests pass")),
+        "{lines:?}"
+    );
+    assert!(
+        app.goal.is_none(),
+        "the previous goal must not drive turns meanwhile"
+    );
 
-    let tick = prep_done(&mut app, crate::goal::InterviewOutcome::Cancelled("you cancelled".into()));
+    let tick = prep_done(
+        &mut app,
+        crate::goal::InterviewOutcome::Cancelled("you cancelled".into()),
+    );
     assert!(tick.kickoff.is_none(), "nothing may start");
     let g = app.goal.as_ref().expect("the previous goal is back");
     assert_eq!(g.condition, "tests pass");
     assert_eq!(g.turns_evaluated, 2);
     assert!(g.paused.is_none(), "it was live, so it resumes");
-    assert!(tick.lines.iter().any(|(l, _)| l.contains("previous goal is still set")));
+    assert!(tick
+        .lines
+        .iter()
+        .any(|(l, _)| l.contains("previous goal is still set")));
 }
 
 /// A headless-shaped refusal (no UI to ask) must not start the goal
@@ -5279,11 +6893,25 @@ fn cancelling_the_interview_starts_nothing_and_restores_the_previous_goal() {
 #[test]
 fn an_unavailable_interview_does_not_start_the_goal() {
     let mut app = mkapp();
-    begin_goal_prep(&mut app, "make the build fast".into(), String::new(), crate::goal::Scout::default());
-    let tick = prep_done(&mut app, crate::goal::InterviewOutcome::Unavailable("no interactive UI".into()));
+    begin_goal_prep(
+        &mut app,
+        "make the build fast".into(),
+        String::new(),
+        crate::goal::Scout::default(),
+    );
+    let tick = prep_done(
+        &mut app,
+        crate::goal::InterviewOutcome::Unavailable("no interactive UI".into()),
+    );
     assert!(app.goal.is_none() && tick.kickoff.is_none());
-    assert!(tick.lines.iter().any(|(l, _)| l.contains("needs an interactive session")));
-    assert!(tick.lines.iter().any(|(l, _)| l.contains("nothing was started")));
+    assert!(tick
+        .lines
+        .iter()
+        .any(|(l, _)| l.contains("needs an interactive session")));
+    assert!(tick
+        .lines
+        .iter()
+        .any(|(l, _)| l.contains("nothing was started")));
 }
 
 /// Esc on an empty idle prompt aborts the interview; mid-turn it
@@ -5291,7 +6919,12 @@ fn an_unavailable_interview_does_not_start_the_goal() {
 #[test]
 fn esc_aborts_the_alignment_interview() {
     let mut app = mkapp();
-    begin_goal_prep(&mut app, "make the build fast".into(), String::new(), crate::goal::Scout::default());
+    begin_goal_prep(
+        &mut app,
+        "make the build fast".into(),
+        String::new(),
+        crate::goal::Scout::default(),
+    );
     assert!(matches!(
         interpret_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
         KeyAction::CancelGoalPrep
@@ -5315,11 +6948,21 @@ fn status_shows_the_agreement_and_the_turn_prompt_carries_it() {
     app.goal = Some(g);
     let lines = goal_status_lines(&app, now);
     assert_eq!(lines[0], "◎ goal: make the build fast");
-    assert!(lines.iter().any(|l| l.contains("evidence: `cargo build` output under 10s")), "{lines:?}");
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("evidence: `cargo build` output under 10s")),
+        "{lines:?}"
+    );
     // A legacy goal: no agreement, the old prompt shape.
     app.goal = Some(crate::goal::Goal::new("c".into(), 0, 1));
     assert!(goal_status_lines(&app, now).len() >= 2);
-    assert!(!app.goal.as_ref().unwrap().turn_prompt().contains("Goal agreement"));
+    assert!(!app
+        .goal
+        .as_ref()
+        .unwrap()
+        .turn_prompt()
+        .contains("Goal agreement"));
 }
 
 #[test]
@@ -5340,7 +6983,9 @@ fn goal_status_and_footer() {
     assert!(goal_loop_segments(&app, now)[0].starts_with("◎ goal "));
     app.goal.as_mut().unwrap().paused = Some("x".into());
     assert_eq!(goal_loop_segments(&app, now), ["◎ goal paused"]);
-    assert!(goal_status_lines(&app, now).iter().any(|l| l.contains("paused: x")));
+    assert!(goal_status_lines(&app, now)
+        .iter()
+        .any(|l| l.contains("paused: x")));
 
     app.goal = None;
     app.goal_done = Some(crate::goal::Finished {
@@ -5352,7 +6997,10 @@ fn goal_status_and_footer() {
         tokens: 1234,
     });
     let lines = goal_status_lines(&app, now);
-    assert!(lines[0].contains("last goal achieved: tests pass"), "{lines:?}");
+    assert!(
+        lines[0].contains("last goal achieved: tests pass"),
+        "{lines:?}"
+    );
     assert!(lines[1].contains("3 turn(s)") && lines[1].contains("all green"));
 }
 
@@ -5369,7 +7017,10 @@ fn loop_status_and_footer() {
     l.fired(now);
     app.loop_state = Some(l);
     let lines = loop_status_lines(&app, now);
-    assert!(lines[0].contains("every 5m") && lines[0].contains("check CI"), "{lines:?}");
+    assert!(
+        lines[0].contains("every 5m") && lines[0].contains("check CI"),
+        "{lines:?}"
+    );
     assert_eq!(goal_loop_segments(&app, now), ["⟳ loop 5m · next 5m00s"]);
     app.loop_state.as_mut().unwrap().next_fire = None;
     assert_eq!(goal_loop_segments(&app, now), ["⟳ loop 5m · running"]);
@@ -5381,16 +7032,27 @@ fn footer_shows_the_goal_fitted_to_the_line() {
     let mut app = mkapp();
     assert_eq!(footer_brief(&app, 200), None);
     app.goal = Some(crate::goal::Goal::new("all tests\n  pass".into(), 0, 1));
-    assert_eq!(footer_brief(&app, 200).as_deref(), Some("  · ◎ all tests pass"));
+    assert_eq!(
+        footer_brief(&app, 200).as_deref(),
+        Some("  · ◎ all tests pass")
+    );
     // Too long: cut with an ellipsis, never wider than the room.
-    app.goal = Some(crate::goal::Goal::new("清理磁盘直到根分区可用空间超过一百GB并且报告每一项释放的空间".into(), 0, 1));
+    app.goal = Some(crate::goal::Goal::new(
+        "清理磁盘直到根分区可用空间超过一百GB并且报告每一项释放的空间".into(),
+        0,
+        1,
+    ));
     let b = footer_brief(&app, 30).unwrap();
     assert!(b.ends_with('…'), "{b}");
     assert!(b.width() <= 30, "{b} is {} wide", b.width());
     assert_eq!(footer_brief(&app, 9), None, "no room, no sliver");
     // No goal: the loop's prompt.
     app.goal = None;
-    app.loop_state = Some(crate::loops::LoopState::new(Some("check CI".into()), crate::loops::Pace::SelfPaced, std::time::Instant::now()));
+    app.loop_state = Some(crate::loops::LoopState::new(
+        Some("check CI".into()),
+        crate::loops::Pace::SelfPaced,
+        std::time::Instant::now(),
+    ));
     assert_eq!(footer_brief(&app, 200).as_deref(), Some("  · ⟳ check CI"));
 }
 
@@ -5403,7 +7065,11 @@ fn background_needs_a_goal_or_loop() {
     // A paused goal alone has nothing to run.
     app.goal.as_mut().unwrap().paused = Some("x".into());
     assert!(background_refusal(&app).is_some());
-    app.loop_state = Some(crate::loops::LoopState::new(None, crate::loops::Pace::SelfPaced, std::time::Instant::now()));
+    app.loop_state = Some(crate::loops::LoopState::new(
+        None,
+        crate::loops::Pace::SelfPaced,
+        std::time::Instant::now(),
+    ));
     assert_eq!(background_refusal(&app), None);
     app.background_pending = true;
     assert!(background_refusal(&app).unwrap().contains("already"));
@@ -5415,17 +7081,28 @@ fn effort_command_parses_and_routes() {
     use crate::agent::thinking::ThinkingLevel as L;
     assert_eq!(parse_effort_args(""), Ok(EffortCmd::Show));
     assert_eq!(parse_effort_args("HIGH"), Ok(EffortCmd::Set(Some(L::High))));
-    assert_eq!(parse_effort_args("xhigh"), Ok(EffortCmd::Set(Some(L::Xhigh))));
+    assert_eq!(
+        parse_effort_args("xhigh"),
+        Ok(EffortCmd::Set(Some(L::Xhigh)))
+    );
     assert_eq!(parse_effort_args("max"), Ok(EffortCmd::Set(Some(L::Max))));
-    assert_eq!(parse_effort_args("minimal"), Ok(EffortCmd::Set(Some(L::Minimal))));
+    assert_eq!(
+        parse_effort_args("minimal"),
+        Ok(EffortCmd::Set(Some(L::Minimal)))
+    );
     for a in ["auto", "default", "off"] {
         assert_eq!(parse_effort_args(a), Ok(EffortCmd::Set(None)), "{a}");
     }
-    assert!(parse_effort_args("ultra").unwrap_err().contains("usage: /effort"));
+    assert!(parse_effort_args("ultra")
+        .unwrap_err()
+        .contains("usage: /effort"));
     let mut app = mkapp();
     seed_input(&mut app, "/effort high");
     let got = interpret_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-    assert!(matches!(got, KeyAction::Effort(EffortCmd::Set(Some(L::High)))), "{got:?}");
+    assert!(
+        matches!(got, KeyAction::Effort(EffortCmd::Set(Some(L::High)))),
+        "{got:?}"
+    );
     assert!(crate::command::RESERVED_COMMAND_NAMES.contains(&"effort"));
     assert_eq!(effort_label(None), "auto");
     assert_eq!(effort_label(Some(L::Minimal)), "minimal (= low)");
@@ -5436,7 +7113,10 @@ fn background_command_routes() {
     let mut app = mkapp();
     seed_input(&mut app, "/background list");
     let got = interpret_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-    assert!(matches!(got, KeyAction::Background(ref a) if a == "list"), "{got:?}");
+    assert!(
+        matches!(got, KeyAction::Background(ref a) if a == "list"),
+        "{got:?}"
+    );
     assert!(crate::command::RESERVED_COMMAND_NAMES.contains(&"background"));
 }
 
@@ -5453,7 +7133,10 @@ fn wakeup_tool_follows_the_loop() {
         let a = g.as_ref().unwrap();
         (
             a.registry.get(crate::loops::TOOL_NAME).is_some(),
-            a.context.tools.iter().any(|t| t.name == crate::loops::TOOL_NAME),
+            a.context
+                .tools
+                .iter()
+                .any(|t| t.name == crate::loops::TOOL_NAME),
         )
     };
     sync_wakeup_tool(&mut app, &slot, None);
@@ -5504,7 +7187,11 @@ fn orchestrator_toggle_updates_context_tools() {
     tool_spec_names.sort();
     assert_eq!(tool_spec_names, after_names);
     assert!(
-        agent.system_base.as_deref().unwrap().contains("orchestrator")
+        agent
+            .system_base
+            .as_deref()
+            .unwrap()
+            .contains("orchestrator")
             || agent
                 .system_base
                 .as_deref()
@@ -5712,28 +7399,45 @@ fn every_orchestrator_recompose_carries_the_mcp_catalogue() {
 
         apply_orchestrator_mode(&mut app, &mut agent, true);
         assert!(
-            agent.context.system.as_deref().unwrap().contains("mcp__demo__echo"),
+            agent
+                .context
+                .system
+                .as_deref()
+                .unwrap()
+                .contains("mcp__demo__echo"),
             "startup / new / resume / import / fork: {:?}",
             agent.context.system
         );
         // The registry is still exactly the orchestrator closed list:
         // the catalogue is text for the model, never a callable.
-        assert_eq!(
-            agent.registry.names(),
-            interactive_orchestrator_names()
-        );
+        assert_eq!(agent.registry.names(), interactive_orchestrator_names());
 
         // /reload: same registry, recomposed in place.
         agent.set_system_base(String::from("stale"));
         let base = orchestrator_aware_base_prompt(&agent, true);
         agent.set_system_base(base);
-        assert!(agent.context.system.as_deref().unwrap().contains("mcp__demo__echo"));
+        assert!(agent
+            .context
+            .system
+            .as_deref()
+            .unwrap()
+            .contains("mcp__demo__echo"));
 
         // Out of orchestrator mode the agent has the tools itself.
         apply_orchestrator_mode(&mut app, &mut agent, false);
-        assert!(!agent.context.system.as_deref().unwrap().contains("mcp__demo__echo"));
+        assert!(!agent
+            .context
+            .system
+            .as_deref()
+            .unwrap()
+            .contains("mcp__demo__echo"));
         apply_orchestrator_mode(&mut app, &mut agent, true);
-        assert!(agent.context.system.as_deref().unwrap().contains("mcp__demo__echo"));
+        assert!(agent
+            .context
+            .system
+            .as_deref()
+            .unwrap()
+            .contains("mcp__demo__echo"));
     });
 }
 
@@ -5774,7 +7478,10 @@ fn ask_user_schema_hidden_only_for_unattended_automation_turns() {
     assert!(unattended_automation_turn(&app));
     set_ask_user_schema_visible(&mut agent, !unattended_automation_turn(&app));
     assert!(!has(&agent));
-    assert!(agent.registry.get("ask_user").is_some(), "registry keeps the tool");
+    assert!(
+        agent.registry.get("ask_user").is_some(),
+        "registry keeps the tool"
+    );
     let n = agent.context.tools.len();
     set_ask_user_schema_visible(&mut agent, false);
     assert_eq!(agent.context.tools.len(), n, "idempotent");
@@ -5785,12 +7492,24 @@ fn ask_user_schema_hidden_only_for_unattended_automation_turns() {
     set_ask_user_schema_visible(&mut agent, !unattended_automation_turn(&app));
     assert!(has(&agent));
     set_ask_user_schema_visible(&mut agent, true);
-    assert_eq!(agent.context.tools.iter().filter(|t| t.name == "ask_user").count(), 1);
+    assert_eq!(
+        agent
+            .context
+            .tools
+            .iter()
+            .filter(|t| t.name == "ask_user")
+            .count(),
+        1
+    );
 
     // /loop iteration: hidden; a chat turn between iterations, or
     // after the loop ends: restored.
     app.goal = None;
-    app.loop_state = Some(crate::loops::LoopState::new(Some("check".into()), crate::loops::Pace::SelfPaced, std::time::Instant::now()));
+    app.loop_state = Some(crate::loops::LoopState::new(
+        Some("check".into()),
+        crate::loops::Pace::SelfPaced,
+        std::time::Instant::now(),
+    ));
     app.loop_turn = true;
     assert!(unattended_automation_turn(&app));
     set_ask_user_schema_visible(&mut agent, !unattended_automation_turn(&app));
@@ -5826,7 +7545,11 @@ async fn stale_ask_user_during_automation_never_opens_and_restores_after() {
     )
     .await
     .unwrap();
-    assert!(out.is_error && out.content.contains("unattended /goal or /loop"), "{}", out.content);
+    assert!(
+        out.is_error && out.content.contains("unattended /goal or /loop"),
+        "{}",
+        out.content
+    );
     settle().await;
     assert_eq!(ask_user_tick(&mut app), AskUserTick::Nothing);
     assert!(app.ask_user.is_none());
@@ -5839,7 +7562,10 @@ async fn stale_ask_user_during_automation_never_opens_and_restores_after() {
     // `cancelled` instead of opening a prompt.
     app.ask_user_tool.set_unattended(true);
     assert_eq!(ask_user_tick(&mut app), AskUserTick::Nothing);
-    assert_eq!(pending.await.unwrap(), crate::tool::ask_user::AskUserReply::Cancelled);
+    assert_eq!(
+        pending.await.unwrap(),
+        crate::tool::ask_user::AskUserReply::Cancelled
+    );
     app.ask_user_tool.set_unattended(false);
     let pending = ask_request(&app);
     settle().await;
@@ -5870,18 +7596,34 @@ async fn ask_user_overlay_answers_owns_keys_and_draws_in_the_dock() {
     settle().await;
     assert_eq!(ask_user_tick(&mut app), AskUserTick::Opened);
     assert!(app.ask_user.is_some());
-    assert_eq!(wanted_dock_height(&app), crate::mode::ask_user::AskView::wanted_height(app.term_rows, DOCK_HEIGHT));
+    assert_eq!(
+        wanted_dock_height(&app),
+        crate::mode::ask_user::AskView::wanted_height(app.term_rows, DOCK_HEIGHT)
+    );
     // Esc on an untouched prompt cancels instead of interrupting the turn.
     let key = |c| KeyEvent::new(c, KeyModifiers::NONE);
-    assert_eq!(ask_user_key(&mut app, key(KeyCode::Down)), AskUserKey::Consumed);
-    assert_eq!(ask_user_key(&mut app, key(KeyCode::Enter)), AskUserKey::Consumed);
+    assert_eq!(
+        ask_user_key(&mut app, key(KeyCode::Down)),
+        AskUserKey::Consumed
+    );
+    assert_eq!(
+        ask_user_key(&mut app, key(KeyCode::Enter)),
+        AskUserKey::Consumed
+    );
     match ask_user_key(&mut app, key(KeyCode::Enter)) {
-        AskUserKey::Closed { lines, submitted: true, pass_through: false } => assert_eq!(lines, vec!["T → B"]),
+        AskUserKey::Closed {
+            lines,
+            submitted: true,
+            pass_through: false,
+        } => assert_eq!(lines, vec!["T → B"]),
         other => panic!("{other:?}"),
     }
     assert!(app.ask_user.is_none());
     let reply = pending.await.unwrap();
-    assert_eq!(reply.to_json(), serde_json::json!({"status": "answered", "answers": {"q": {"selected": ["b"], "other": null}}}));
+    assert_eq!(
+        reply.to_json(),
+        serde_json::json!({"status": "answered", "answers": {"q": {"selected": ["b"], "other": null}}})
+    );
 }
 
 #[tokio::test]
@@ -5891,8 +7633,18 @@ async fn ask_user_ctrl_c_cancels_and_passes_through() {
     settle().await;
     ask_user_tick(&mut app);
     let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
-    assert!(matches!(ask_user_key(&mut app, ctrl_c), AskUserKey::Closed { submitted: false, pass_through: true, .. }));
-    assert_eq!(pending.await.unwrap(), crate::tool::ask_user::AskUserReply::Cancelled);
+    assert!(matches!(
+        ask_user_key(&mut app, ctrl_c),
+        AskUserKey::Closed {
+            submitted: false,
+            pass_through: true,
+            ..
+        }
+    ));
+    assert_eq!(
+        pending.await.unwrap(),
+        crate::tool::ask_user::AskUserReply::Cancelled
+    );
 }
 
 #[tokio::test]
@@ -5938,7 +7690,10 @@ fn apply_orchestrator_mode_off_with_no_saved_registry_does_not_panic() {
     after_names.sort();
     let mut before_sorted = before_names.clone();
     before_sorted.sort();
-    assert_eq!(after_names, before_sorted, "registry must be left untouched");
+    assert_eq!(
+        after_names, before_sorted,
+        "registry must be left untouched"
+    );
 }
 
 /// Every other `draw_dock` test renders into an 80x24 `Rect`, where
@@ -6003,13 +7758,21 @@ fn dock_fits_at_real_height_for_every_strip_size() {
 /// Rows of the left column's dock for one panel frame, plus the dock
 /// height the frame settled on. `draw_split` re-derives that height for
 /// the narrower column, so every panel test reads it back from `app`.
-fn split_frame(app: &mut App, area: Rect, view: &crate::mode::agent_panel::PanelView) -> (u16, Vec<String>) {
+fn split_frame(
+    app: &mut App,
+    area: Rect,
+    view: &crate::mode::agent_panel::PanelView,
+) -> (u16, Vec<String>) {
     let mut buf = Buffer::empty(area);
     draw_split(&mut buf, area, app, view);
     let (left, _) = crate::mode::agent_panel::split(area);
     let dock_h = app.dock_h;
     let rows = (left.height - dock_h..left.height)
-        .map(|y| (left.x..left.x + left.width).map(|x| buf[(x, y)].symbol()).collect::<String>())
+        .map(|y| {
+            (left.x..left.x + left.width)
+                .map(|x| buf[(x, y)].symbol())
+                .collect::<String>()
+        })
         .collect();
     (dock_h, rows)
 }
@@ -6020,14 +7783,22 @@ fn panel_for(entry: &crate::agent_registry::AgentEntry) -> crate::mode::agent_pa
 
 /// A running worker caught mid tool call, whose activity label
 /// (`▶ $ <command>`) is the text the detail row wraps.
-fn agent_running_command(id: &str, command: &str) -> (tempfile::TempDir, crate::agent_registry::AgentEntry) {
+fn agent_running_command(
+    id: &str,
+    command: &str,
+) -> (tempfile::TempDir, crate::agent_registry::AgentEntry) {
     use std::io::Write as _;
     let (dir, mut e) = fabricate_agent(id, crate::agent_registry::AgentState::Running, "alpha");
     let transcript = dir.path().join("transcript.jsonl");
     let stamp = (chrono::Utc::now() - chrono::Duration::seconds(3)).to_rfc3339();
     let mut f = std::fs::File::create(&transcript).unwrap();
-    writeln!(f, "{}", serde_json::json!({"type": "tool_call", "id": "c1", "tool_name": "bash",
-        "timestamp": stamp, "arguments": {"command": command}})).unwrap();
+    writeln!(
+        f,
+        "{}",
+        serde_json::json!({"type": "tool_call", "id": "c1", "tool_name": "bash",
+        "timestamp": stamp, "arguments": {"command": command}})
+    )
+    .unwrap();
     e.transcript_start = Some(0);
     (dir, e)
 }
@@ -6049,11 +7820,27 @@ fn split_keeps_the_detailed_strip_when_the_dock_height_is_stale() {
     let area = Rect::new(0, 0, 120, 40);
     let (dock_h, rows) = split_frame(&mut app, area, &panel_for(&e));
 
-    assert_eq!(dock_h, DOCK_HEIGHT + 1, "the split re-derives the dock height: {rows:#?}");
-    let detail: Vec<usize> = (0..rows.len()).filter(|&i| rows[i].trim_start().starts_with('▕')).collect();
-    assert_eq!(detail.len(), 1, "one running worker keeps its detail row: {rows:#?}");
-    assert!(rows[detail[0] - 1].contains("a1"), "identity row above it: {rows:#?}");
-    assert!(rows[detail[0]].contains("0 calls"), "activity on the detail row: {rows:#?}");
+    assert_eq!(
+        dock_h,
+        DOCK_HEIGHT + 1,
+        "the split re-derives the dock height: {rows:#?}"
+    );
+    let detail: Vec<usize> = (0..rows.len())
+        .filter(|&i| rows[i].trim_start().starts_with('▕'))
+        .collect();
+    assert_eq!(
+        detail.len(),
+        1,
+        "one running worker keeps its detail row: {rows:#?}"
+    );
+    assert!(
+        rows[detail[0] - 1].contains("a1"),
+        "identity row above it: {rows:#?}"
+    );
+    assert!(
+        rows[detail[0]].contains("0 calls"),
+        "activity on the detail row: {rows:#?}"
+    );
 }
 
 /// The detail row's wrapped continuation rows have to be counted at the
@@ -6067,8 +7854,10 @@ fn split_measures_wrap_rows_at_the_left_column_width() {
     app.term_rows = 40;
     // Fits on the full-width detail row, needs a continuation row at the
     // panel's ~55% left column.
-    let (_d, e) = agent_running_command("a1",
-        "cargo test --lib agents_strip agent_detail mode::tui -- --nocapture --test-threads 1");
+    let (_d, e) = agent_running_command(
+        "a1",
+        "cargo test --lib agents_strip agent_detail mode::tui -- --nocapture --test-threads 1",
+    );
     app.agents_view.refresh(&[e.clone()], now);
     let area = Rect::new(0, 0, 120, 40);
     // The inline screen's own measurement (see `redraw`): full width.
@@ -6077,16 +7866,34 @@ fn split_measures_wrap_rows_at_the_left_column_width() {
     assert_eq!(full, DOCK_HEIGHT + 2, "one continuation row at 120 columns");
 
     let (dock_h, rows) = split_frame(&mut app, area, &panel_for(&e));
-    assert_eq!(app.agents_view.draw_width(), 66, "measured at the left column");
-    assert_eq!(dock_h, full + 1, "the narrow column needs one more continuation row: {rows:#?}");
-    let detail: Vec<usize> = (0..rows.len()).filter(|&i| rows[i].trim_start().starts_with('▕')).collect();
+    assert_eq!(
+        app.agents_view.draw_width(),
+        66,
+        "measured at the left column"
+    );
+    assert_eq!(
+        dock_h,
+        full + 1,
+        "the narrow column needs one more continuation row: {rows:#?}"
+    );
+    let detail: Vec<usize> = (0..rows.len())
+        .filter(|&i| rows[i].trim_start().starts_with('▕'))
+        .collect();
     assert_eq!(detail.len(), 1, "{rows:#?}");
     // The label wraps onto rows indented to the activity column rather
     // than being clipped with an ellipsis, and the tail survives.
     let cont = &rows[detail[0] + 1];
-    assert!(cont.trim_start().len() > 4, "indented continuation: {rows:#?}");
-    assert!(rows.last().unwrap().trim_end().ends_with("--test-threads 1"),
-        "the wrapped tail is not clipped away: {rows:#?}");
+    assert!(
+        cont.trim_start().len() > 4,
+        "indented continuation: {rows:#?}"
+    );
+    assert!(
+        rows.last()
+            .unwrap()
+            .trim_end()
+            .ends_with("--test-threads 1"),
+        "the wrapped tail is not clipped away: {rows:#?}"
+    );
 }
 
 /// Closing the panel must put the dock back to the full-width height: the
@@ -6097,8 +7904,10 @@ fn closing_the_panel_restores_the_full_width_dock_height() {
     let now = std::time::Instant::now();
     let mut app = mkapp();
     app.term_rows = 40;
-    let (_d, e) = agent_running_command("a1",
-        "cargo test --lib agents_strip agent_detail mode::tui -- --nocapture --test-threads 1");
+    let (_d, e) = agent_running_command(
+        "a1",
+        "cargo test --lib agents_strip agent_detail mode::tui -- --nocapture --test-threads 1",
+    );
     app.agents_view.refresh(&[e.clone()], now);
     let area = Rect::new(0, 0, 120, 40);
     // The inline screen's measurement (see `redraw`): full width.
@@ -6108,7 +7917,10 @@ fn closing_the_panel_restores_the_full_width_dock_height() {
 
     let (left, _) = crate::mode::agent_panel::split(area);
     let opened = split_dock_height(&mut app, left);
-    assert!(opened > full, "opening the panel grows the dock for the wrap row");
+    assert!(
+        opened > full,
+        "opening the panel grows the dock for the wrap row"
+    );
 
     // What the inline redraw does once the panel is gone (see `redraw`):
     // note the terminal width, then measure again.
@@ -6130,9 +7942,14 @@ fn split_falls_back_to_compact_rows_on_a_short_terminal() {
     let (dock_h, rows) = split_frame(&mut app, area, &panel_for(&e));
 
     assert_eq!(dock_h, DOCK_HEIGHT, "no growth below DETAIL_TERM_ROWS");
-    assert!(!rows.iter().any(|r| r.trim_start().starts_with('▕')), "no detail row: {rows:#?}");
-    assert!(rows.iter().any(|r| r.contains("a1") && r.contains("alpha")),
-        "identity and activity share one row: {rows:#?}");
+    assert!(
+        !rows.iter().any(|r| r.trim_start().starts_with('▕')),
+        "no detail row: {rows:#?}"
+    );
+    assert!(
+        rows.iter().any(|r| r.contains("a1") && r.contains("alpha")),
+        "identity and activity share one row: {rows:#?}"
+    );
 }
 
 /// The dock never grows past the column it lives in, however tall the
@@ -6142,8 +7959,15 @@ fn split_dock_never_exceeds_the_left_column() {
     let now = std::time::Instant::now();
     let mut app = mkapp();
     app.term_rows = 40;
-    let entries: Vec<_> = (0..3).map(|i| fabricate_agent(&format!("a{i}"),
-        crate::agent_registry::AgentState::Running, "alpha")).collect();
+    let entries: Vec<_> = (0..3)
+        .map(|i| {
+            fabricate_agent(
+                &format!("a{i}"),
+                crate::agent_registry::AgentState::Running,
+                "alpha",
+            )
+        })
+        .collect();
     let snapshot: Vec<_> = entries.iter().map(|(_, e)| e.clone()).collect();
     app.agents_view.refresh(&snapshot, now);
     let area = Rect::new(0, 0, 120, 12);
@@ -6155,18 +7979,30 @@ fn split_dock_never_exceeds_the_left_column() {
 fn detailed_worker_dock_grows_only_for_small_rosters_on_tall_terminals() {
     let mut app = mkapp();
     app.term_rows = 40;
-    let entries: Vec<_> = (0..4).map(|i| fabricate_agent(&format!("a{i}"),
-        crate::agent_registry::AgentState::Running, "task")).collect();
+    let entries: Vec<_> = (0..4)
+        .map(|i| {
+            fabricate_agent(
+                &format!("a{i}"),
+                crate::agent_registry::AgentState::Running,
+                "task",
+            )
+        })
+        .collect();
     let snapshot: Vec<_> = entries.iter().map(|(_, e)| e.clone()).collect();
     for count in 1..=4 {
-        app.agents_view.refresh(&snapshot[..count], std::time::Instant::now());
+        app.agents_view
+            .refresh(&snapshot[..count], std::time::Instant::now());
         app.dock_h = wanted_dock_height(&app);
-        assert_eq!(app.dock_h, DOCK_HEIGHT + if count <= 3 { count as u16 } else { 0 });
+        assert_eq!(
+            app.dock_h,
+            DOCK_HEIGHT + if count <= 3 { count as u16 } else { 0 }
+        );
         let area = Rect::new(0, 0, 80, app.dock_h);
         let mut buf = Buffer::empty(area);
         draw_dock(&mut buf, area, &app);
-        let rows: Vec<String> = (0..area.height).map(|y|
-            (0..area.width).map(|x| buf[(x, y)].symbol()).collect()).collect();
+        let rows: Vec<String> = (0..area.height)
+            .map(|y| (0..area.width).map(|x| buf[(x, y)].symbol()).collect())
+            .collect();
         assert!(rows.iter().any(|r| r.starts_with("> ")), "{rows:?}");
         // A running worker gets a second, progress-bar row. Since the
         // two-row redesign that row is not the old inline "    ▕"
@@ -6175,7 +8011,9 @@ fn detailed_worker_dock_grows_only_for_small_rosters_on_tall_terminals() {
         // the bar lines up under the name. Assert that contract —
         // exactly one detail row per running worker while the
         // detailed layout applies (<= 3 agents), and none past it.
-        let detail: Vec<usize> = (0..rows.len()).filter(|&i| rows[i].trim_start().starts_with('▕')).collect();
+        let detail: Vec<usize> = (0..rows.len())
+            .filter(|&i| rows[i].trim_start().starts_with('▕'))
+            .collect();
         assert_eq!(detail.len(), if count <= 3 { count } else { 0 }, "{rows:?}");
         for (k, i) in detail.iter().enumerate() {
             // The bar starts in the same column as the agent id on the
@@ -6186,10 +8024,15 @@ fn detailed_worker_dock_grows_only_for_small_rosters_on_tall_terminals() {
             let bar_col = cur.iter().position(|c| *c == '▕').unwrap();
             let id: Vec<char> = format!("a{k}").chars().collect();
             let id_col = (0..=prev.len() - id.len()).find(|&s| prev[s..s + id.len()] == id[..]);
-            assert_eq!(Some(bar_col), id_col, "the bar must align with the agent id: {rows:?}");
+            assert_eq!(
+                Some(bar_col),
+                id_col,
+                "the bar must align with the agent id: {rows:?}"
+            );
         }
     }
-    app.agents_view.refresh(&snapshot[..1], std::time::Instant::now());
+    app.agents_view
+        .refresh(&snapshot[..1], std::time::Instant::now());
     app.term_rows = 23;
     assert_eq!(wanted_dock_height(&app), DOCK_HEIGHT);
     app.term_rows = 40;
@@ -6226,7 +8069,10 @@ fn overlay_keeps_its_full_height_at_real_dock_height() {
     );
     assert!(rows.iter().any(|r| r.starts_with("> ")), "{rows:#?}");
     assert_eq!(wanted_dock_height(&mkapp()), 10);
-    assert!(rows[8].contains("session ") && rows[9].contains("profile: "), "{rows:#?}");
+    assert!(
+        rows[8].contains("session ") && rows[9].contains("profile: "),
+        "{rows:#?}"
+    );
 }
 
 /// ORC-01/02: a plain TUI session — no config, no `--tools` — must
@@ -6243,7 +8089,10 @@ fn default_session_starts_as_a_restricted_orchestrator() {
     let decision = startup_orchestrator_decision(&ExperimentalConfig::default(), &[]);
     assert_eq!(
         decision,
-        OrchestratorDecision { on: true, note: None },
+        OrchestratorDecision {
+            on: true,
+            note: None
+        },
         "a bare session must default to orchestrator mode"
     );
 
@@ -6255,10 +8104,7 @@ fn default_session_starts_as_a_restricted_orchestrator() {
 
     let mut app = mkapp();
     apply_orchestrator_mode(&mut app, &mut agent, decision.on);
-    assert_eq!(
-        agent.registry.names(),
-        interactive_orchestrator_names()
-    );
+    assert_eq!(agent.registry.names(), interactive_orchestrator_names());
     for t in ["write", "edit"] {
         assert!(
             agent.registry.get(t).is_none(),
@@ -6279,23 +8125,39 @@ fn explicit_tools_allowlist_suppresses_the_orchestrator_default() {
 
     // Default (implicit) orchestrator yields to the allowlist.
     let d = startup_orchestrator_decision(&ExperimentalConfig::default(), &allow);
-    assert_eq!(d, OrchestratorDecision { on: false, note: None });
+    assert_eq!(
+        d,
+        OrchestratorDecision {
+            on: false,
+            note: None
+        }
+    );
 
     // An explicit `orchestrator = true` still wins, but says so.
-    let explicit_on = ExperimentalConfig { orchestrator: Some(true) };
+    let explicit_on = ExperimentalConfig {
+        orchestrator: Some(true),
+    };
     let d = startup_orchestrator_decision(&explicit_on, &allow);
     assert!(d.on);
     assert!(d.note.is_some(), "a conflict must never be silent");
 
     // An explicit `false` is off either way, with no note.
-    let explicit_off = ExperimentalConfig { orchestrator: Some(false) };
+    let explicit_off = ExperimentalConfig {
+        orchestrator: Some(false),
+    };
     assert_eq!(
         startup_orchestrator_decision(&explicit_off, &allow),
-        OrchestratorDecision { on: false, note: None }
+        OrchestratorDecision {
+            on: false,
+            note: None
+        }
     );
     assert_eq!(
         startup_orchestrator_decision(&explicit_off, &[]),
-        OrchestratorDecision { on: false, note: None }
+        OrchestratorDecision {
+            on: false,
+            note: None
+        }
     );
 }
 
@@ -6324,8 +8186,8 @@ fn tui_registry_keeps_control_tools_when_no_allowlist() {
 /// user asked for exactly these tools.
 #[test]
 fn tui_registry_honours_an_explicit_allowlist() {
-    let built = tui_registry(&["read".to_string(), "grep".to_string()], None)
-        .expect("known tool names");
+    let built =
+        tui_registry(&["read".to_string(), "grep".to_string()], None).expect("known tool names");
     assert_eq!(built.names(), vec!["grep", "read"]);
     assert!(built.get("send_message").is_none());
     assert!(built.get("agent").is_none());
@@ -6381,12 +8243,20 @@ fn mcp_tools_stay_out_of_orchestrator_mode_and_survive_leaving_it() {
             interactive_orchestrator_names(),
             "orchestrator mode must stay exactly the closed list"
         );
-        assert!(agent.context.tools.iter().all(|t| !t.name.starts_with("mcp__")));
+        assert!(agent
+            .context
+            .tools
+            .iter()
+            .all(|t| !t.name.starts_with("mcp__")));
 
         apply_orchestrator_mode(&mut app, &mut agent, false);
         assert_eq!(names_with_mcp(&agent.registry), MCP_NAMES);
         assert!(agent.registry.get("bash").is_some());
-        assert!(agent.context.tools.iter().any(|t| t.name == "mcp__fs__read_file"));
+        assert!(agent
+            .context
+            .tools
+            .iter()
+            .any(|t| t.name == "mcp__fs__read_file"));
     }
     rt.block_on(app.mcp.shutdown());
 }
@@ -6406,7 +8276,10 @@ fn a_rebuilt_registry_keeps_mcp_and_control_tools() {
     for _ in 0..3 {
         let rebuilt = rebuild_registry(&app);
         assert_eq!(names_with_mcp(&rebuilt), MCP_NAMES);
-        assert!(rebuilt.get("list_agents").is_some(), "control tools must survive too");
+        assert!(
+            rebuilt.get("list_agents").is_some(),
+            "control tools must survive too"
+        );
     }
     assert_eq!(app.mcp.pids(), pids, "a rebuild must reuse the connections");
 
@@ -6429,12 +8302,17 @@ fn a_rebuilt_registry_keeps_mcp_and_control_tools() {
 #[test]
 fn no_rebuild_site_calls_tui_registry_directly() {
     fn collect(dir: &std::path::Path, out: &mut String) {
-        let mut entries: Vec<_> = std::fs::read_dir(dir).expect("read tui dir").map(|e| e.expect("dir entry").path()).collect();
+        let mut entries: Vec<_> = std::fs::read_dir(dir)
+            .expect("read tui dir")
+            .map(|e| e.expect("dir entry").path())
+            .collect();
         entries.sort();
         for path in entries {
             if path.is_dir() {
                 collect(&path, out);
-            } else if path.extension().is_some_and(|e| e == "rs") && path.file_name().is_some_and(|n| n != "tests.rs") {
+            } else if path.extension().is_some_and(|e| e == "rs")
+                && path.file_name().is_some_and(|n| n != "tests.rs")
+            {
                 out.push_str(&std::fs::read_to_string(&path).expect("read tui source"));
             }
         }
@@ -6475,16 +8353,26 @@ fn footer_prioritizes_numeric_context_and_cache_over_decoration() {
     app.context_chars = 2_000_000;
     app.set_footer_vendor(crate::vendor::pick_vendor(None, None, &app.model), "");
     app.endpoint_usage.input_tokens = 1_000_000; // includes calls that did not report hits
-    app.endpoint_usage.record_cache_sample(Some(CacheSample { hits: 0, input: 20 }));
+    app.endpoint_usage
+        .record_cache_sample(Some(CacheSample { hits: 0, input: 20 }));
     let actual = |app: &App, width| stats_footer(app, width).to_string();
     assert!(actual(&app, 100).contains("ctx 50.0%/1.0M ███░░░ · cache 0.0%"));
-    app.endpoint_usage.record_cache_sample(Some(CacheSample { hits: 20, input: 60 }));
+    app.endpoint_usage.record_cache_sample(Some(CacheSample {
+        hits: 20,
+        input: 60,
+    }));
     let wide = actual(&app, 100);
     assert!(wide.starts_with("claude-opus-4-7 · ctx "), "{wide}");
-    assert!(wide.contains("cache 25.0% · profile: default · anthropic · ↑1.0M"), "{wide}");
+    assert!(
+        wide.contains("cache 25.0% · profile: default · anthropic · ↑1.0M"),
+        "{wide}"
+    );
     assert_eq!(wide.matches("cache").count(), 1);
     let without_extra_cell = actual(&app, stats_footer(&app, 100).width() - 1);
-    assert!(!without_extra_cell.contains(['█', '░']), "{without_extra_cell}");
+    assert!(
+        !without_extra_cell.contains(['█', '░']),
+        "{without_extra_cell}"
+    );
     assert_eq!(actual(&app, 32), "ctx 50.0%/1.0M · cache 25.0%");
     assert_eq!(actual(&app, 24), "50.0%/1.0M · cache 25.0%");
     for width in 0..100 {
@@ -6495,8 +8383,14 @@ fn footer_prioritizes_numeric_context_and_cache_over_decoration() {
     app.endpoint_usage.cache_sample = None;
     app.endpoint_usage.cache_read_tokens = 200;
     let unknown = actual(&app, 100);
-    assert!(unknown.contains("ctx ?/128.0k") && unknown.contains("R200"), "{unknown}");
-    assert!(!unknown.contains("cache") && !unknown.contains(['█', '░']), "{unknown}");
+    assert!(
+        unknown.contains("ctx ?/128.0k") && unknown.contains("R200"),
+        "{unknown}"
+    );
+    assert!(
+        !unknown.contains("cache") && !unknown.contains(['█', '░']),
+        "{unknown}"
+    );
 }
 
 #[test]
@@ -6506,9 +8400,15 @@ fn location_footer_preserves_session_and_clips_unicode_fields() {
     let cwd = "~/作業/project-with-long-name";
     let branch = "feat/東京-long-branch";
     let wide = location_footer(&app, cwd, branch, 100).to_string();
-    assert_eq!(wide, "~/作業/project-with-long-name (feat/東京-long-branch) · session 東京a12345");
+    assert_eq!(
+        wide,
+        "~/作業/project-with-long-name (feat/東京-long-branch) · session 東京a12345"
+    );
     let narrow = location_footer(&app, cwd, branch, 44).to_string();
-    assert!(narrow.contains(" (feat/") && narrow.ends_with(" · session 東京a12345"), "{narrow}");
+    assert!(
+        narrow.contains(" (feat/") && narrow.ends_with(" · session 東京a12345"),
+        "{narrow}"
+    );
     for width in 0..100 {
         assert!(location_footer(&app, cwd, branch, width).width() <= width);
     }
@@ -6519,12 +8419,22 @@ fn location_footer_strips_bidi_override_from_names() {
     let mut app = mkapp();
     app.session_id = "ab\u{202e}cdefgh12".into();
     app.active_profile = "work\u{202e}\u{200b}x".into();
-    let footer = location_footer(&app, "~/proj\u{202e}gpj.exe", "main\u{2066}x\u{2069}", 100).to_string();
+    let footer =
+        location_footer(&app, "~/proj\u{202e}gpj.exe", "main\u{2066}x\u{2069}", 100).to_string();
     assert!(!footer.contains('\u{202e}'), "{footer:?}");
-    assert!(!footer.contains(['\u{2066}', '\u{2069}', '\u{200b}']), "{footer:?}");
-    assert!(footer.contains("~/projgpj.exe (mainx)") && footer.contains("session abcdefgh"), "{footer:?}");
+    assert!(
+        !footer.contains(['\u{2066}', '\u{2069}', '\u{200b}']),
+        "{footer:?}"
+    );
+    assert!(
+        footer.contains("~/projgpj.exe (mainx)") && footer.contains("session abcdefgh"),
+        "{footer:?}"
+    );
     let stats = stats_footer(&app, 120).to_string();
-    assert!(!stats.contains(['\u{202e}', '\u{200b}']) && stats.contains("profile: workx"), "{stats:?}");
+    assert!(
+        !stats.contains(['\u{202e}', '\u{200b}']) && stats.contains("profile: workx"),
+        "{stats:?}"
+    );
 }
 
 #[test]
@@ -6619,7 +8529,10 @@ fn status_line_omits_mode_segment_in_default_orchestrator_mode() {
     };
     let on_text = render(&buf_on);
     let off_text = render(&buf_off);
-    assert!(!on_text.contains('⎈'), "no badge in the default mode: {on_text}");
+    assert!(
+        !on_text.contains('⎈'),
+        "no badge in the default mode: {on_text}"
+    );
     assert!(off_text.contains("⎈ solo"), "{off_text}");
 }
 
@@ -6629,8 +8542,14 @@ fn status_line_omits_mode_segment_in_default_orchestrator_mode() {
 #[test]
 fn sudo_prompt_only_a_plain_y_allows() {
     let k = |code, mods| KeyEvent::new(code, mods);
-    assert_eq!(sudo_key_decision(k(KeyCode::Char('y'), KeyModifiers::NONE)), Some(true));
-    assert_eq!(sudo_key_decision(k(KeyCode::Char('Y'), KeyModifiers::SHIFT)), Some(true));
+    assert_eq!(
+        sudo_key_decision(k(KeyCode::Char('y'), KeyModifiers::NONE)),
+        Some(true)
+    );
+    assert_eq!(
+        sudo_key_decision(k(KeyCode::Char('Y'), KeyModifiers::SHIFT)),
+        Some(true)
+    );
     for refuse in [
         k(KeyCode::Char('n'), KeyModifiers::NONE),
         k(KeyCode::Enter, KeyModifiers::NONE),
@@ -6676,8 +8595,15 @@ fn steer_manual_parks_the_message_and_notifies_without_consuming() {
     let app = mkapp();
     let (tx, mut rx) = mpsc::channel::<SteerMessage>(4);
     steer_manual(&app, Some(&tx), "check the logs".into());
-    assert_eq!(app.steer_ledger.len(), 1, "sending the marker is not consumption");
-    assert_eq!(app.steer_ledger.preview(3).shown, vec!["check the logs".to_string()]);
+    assert_eq!(
+        app.steer_ledger.len(),
+        1,
+        "sending the marker is not consumption"
+    );
+    assert_eq!(
+        app.steer_ledger.preview(3).shown,
+        vec!["check the logs".to_string()]
+    );
 
     let (id, marker_ledger) = match rx.try_recv().expect("the running turn is notified") {
         SteerMessage::ManualSteer { id, ledger } => (id, ledger),
@@ -6685,8 +8611,15 @@ fn steer_manual_parks_the_message_and_notifies_without_consuming() {
     };
     // The turn's take — the same ledger the dock reads.
     assert_eq!(marker_ledger.take(id).as_deref(), Some("check the logs"));
-    assert!(app.steer_ledger.is_empty(), "consumed exactly once: the dock row goes with it");
-    assert_eq!(marker_ledger.take(id), None, "and the marker cannot take it twice");
+    assert!(
+        app.steer_ledger.is_empty(),
+        "consumed exactly once: the dock row goes with it"
+    );
+    assert_eq!(
+        marker_ledger.take(id),
+        None,
+        "and the marker cannot take it twice"
+    );
 }
 
 /// No live turn (the receiver is gone): the message still waits
@@ -6695,8 +8628,15 @@ fn steer_manual_parks_the_message_and_notifies_without_consuming() {
 fn steer_manual_without_a_live_turn_still_parks_the_message() {
     let app = mkapp();
     steer_manual(&app, None, "late message".into());
-    assert_eq!(app.steer_ledger.len(), 1, "a message with nowhere to go still waits");
-    assert_eq!(app.steer_ledger.take_all(), vec!["late message".to_string()]);
+    assert_eq!(
+        app.steer_ledger.len(),
+        1,
+        "a message with nowhere to go still waits"
+    );
+    assert_eq!(
+        app.steer_ledger.take_all(),
+        vec!["late message".to_string()]
+    );
 }
 
 /// ↑ on the first editor line takes every waiting message back,
@@ -6710,7 +8650,10 @@ fn up_on_first_line_retrieves_waiting_steers_in_order_before_the_draft() {
     app.steer_ledger.enqueue("second steer".into());
     seed_input(&mut app, "draft");
 
-    assert!(matches!(interpret_key(&mut app, key(KeyCode::Up)), KeyAction::Nothing));
+    assert!(matches!(
+        interpret_key(&mut app, key(KeyCode::Up)),
+        KeyAction::Nothing
+    ));
     assert_eq!(
         app.input.as_string(),
         "first steer\nsecond steer\ndraft",
@@ -6721,14 +8664,28 @@ fn up_on_first_line_retrieves_waiting_steers_in_order_before_the_draft() {
         (1, "second steer".len()),
         "cursor at the end of the retrieved text, above the draft"
     );
-    assert!(app.steer_ledger.is_empty(), "retrieval consumed them — the turn can no longer take them");
+    assert!(
+        app.steer_ledger.is_empty(),
+        "retrieval consumed them — the turn can no longer take them"
+    );
 
     // With nothing waiting, ↑ is the ordinary editor key again.
     let before = app.input.as_string();
     interpret_key(&mut app, key(KeyCode::Up));
-    assert_eq!(app.input.as_string(), before, "no pending messages: the buffer is untouched");
-    assert_eq!(app.input.cursor().0, 0, "and Up moves between lines as before");
-    assert!(app.input.history_position().is_none(), "history is empty here, so nothing to walk");
+    assert_eq!(
+        app.input.as_string(),
+        before,
+        "no pending messages: the buffer is untouched"
+    );
+    assert_eq!(
+        app.input.cursor().0,
+        0,
+        "and Up moves between lines as before"
+    );
+    assert!(
+        app.input.history_position().is_none(),
+        "history is empty here, so nothing to walk"
+    );
 }
 
 /// An empty editor takes a waiting message straight in.
@@ -6736,7 +8693,10 @@ fn up_on_first_line_retrieves_waiting_steers_in_order_before_the_draft() {
 fn up_retrieves_into_an_empty_editor() {
     let mut app = mkapp();
     app.steer_ledger.enqueue("taken back".into());
-    assert!(matches!(interpret_key(&mut app, key(KeyCode::Up)), KeyAction::Nothing));
+    assert!(matches!(
+        interpret_key(&mut app, key(KeyCode::Up)),
+        KeyAction::Nothing
+    ));
     assert_eq!(app.input.as_string(), "taken back");
     assert!(app.steer_ledger.is_empty());
 }
@@ -6749,7 +8709,10 @@ fn up_without_waiting_messages_still_walks_the_history() {
     app.input.push_history("older prompt");
     interpret_key(&mut app, key(KeyCode::Up));
     assert_eq!(app.input.as_string(), "older prompt");
-    assert!(app.input.history_position().is_some(), "plain history recall, untouched");
+    assert!(
+        app.input.history_position().is_some(),
+        "plain history recall, untouched"
+    );
 }
 
 /// Off the first line Up still moves between lines — retrieval
@@ -6766,11 +8729,12 @@ fn up_off_first_line_moves_between_lines_and_shift_up_is_not_a_retrieve() {
     assert_eq!(app.steer_ledger.len(), 1, "row 1 does not retrieve");
 
     // Shift+Up has its own bindings; it must not become a retrieve.
-    interpret_key(
-        &mut app,
-        KeyEvent::new(KeyCode::Up, KeyModifiers::SHIFT),
+    interpret_key(&mut app, KeyEvent::new(KeyCode::Up, KeyModifiers::SHIFT));
+    assert_eq!(
+        app.steer_ledger.len(),
+        1,
+        "only a plain ↑ takes messages back"
     );
-    assert_eq!(app.steer_ledger.len(), 1, "only a plain ↑ takes messages back");
 }
 
 /// The dock area itself: header, at most three previews, the
@@ -6786,20 +8750,35 @@ fn queued_area_shows_three_previews_and_the_remainder_above_the_status_strip() {
     app.turn_started_at = Some(std::time::Instant::now());
 
     let rows = dock_rows(&app);
-    let queued_at = rows.iter().position(|r| r.contains("Queued")).expect("the area is shown");
+    let queued_at = rows
+        .iter()
+        .position(|r| r.contains("Queued"))
+        .expect("the area is shown");
     let status_at = rows
         .iter()
         .position(|r| r.contains("thinking"))
         .expect("the status strip is drawn");
-    assert!(queued_at < status_at, "Queued sits above the chat/thinking/command line");
+    assert!(
+        queued_at < status_at,
+        "Queued sits above the chat/thinking/command line"
+    );
 
     let body = rows.join("\n");
     assert!(body.contains("message number 0"), "first preview");
     assert!(body.contains("message number 1"), "second preview");
     assert!(body.contains("message number 2"), "third preview");
-    assert!(!body.contains("message number 3"), "previews are bounded at three");
-    assert!(!body.contains("message number 4"), "previews are bounded at three");
-    assert!(body.contains("+2 more"), "the remainder is counted, not shown");
+    assert!(
+        !body.contains("message number 3"),
+        "previews are bounded at three"
+    );
+    assert!(
+        !body.contains("message number 4"),
+        "previews are bounded at three"
+    );
+    assert!(
+        body.contains("+2 more"),
+        "the remainder is counted, not shown"
+    );
 
     assert_eq!(
         wanted_dock_height(&app),
@@ -6835,7 +8814,11 @@ fn queued_area_is_hidden_when_empty_or_under_an_overlay() {
         dock_rows(&app).iter().all(|r| !r.contains("Queued")),
         "the overlay owns the dock"
     );
-    assert_eq!(wanted_dock_height(&app), DOCK_HEIGHT, "and the dock collapses for it");
+    assert_eq!(
+        wanted_dock_height(&app),
+        DOCK_HEIGHT,
+        "and the dock collapses for it"
+    );
 }
 
 /// The idle pick starts the oldest waiting steer as a Chat turn —
@@ -6854,14 +8837,20 @@ fn pick_follow_up_starts_waiting_steers_as_chat_turns_in_order() {
         .expect("a waiting steer starts the next turn");
     assert_eq!(
         first,
-        QueuedTurn::Chat { text: "first steer".into(), draft: "first steer".into() },
+        QueuedTurn::Chat {
+            text: "first steer".into(),
+            draft: "first steer".into()
+        },
         "as a Chat turn: no echo before the first reply, Esc puts it back"
     );
     let second = pick_follow_up_with_registry(None, &mut slot, &mut reports, None, &ledger)
         .expect("the second one follows");
     assert_eq!(
         second,
-        QueuedTurn::Chat { text: "second steer".into(), draft: "second steer".into() },
+        QueuedTurn::Chat {
+            text: "second steer".into(),
+            draft: "second steer".into()
+        },
         "FIFO: the older message first"
     );
     assert!(
@@ -6891,7 +8880,10 @@ fn an_older_queued_line_starts_before_a_waiting_steer() {
     );
     assert_eq!(
         pick_follow_up_with_registry(None, &mut slot, &mut reports, None, &ledger),
-        Some(QueuedTurn::Chat { text: "typed later".into(), draft: "typed later".into() }),
+        Some(QueuedTurn::Chat {
+            text: "typed later".into(),
+            draft: "typed later".into()
+        }),
         "the waiting steer follows"
     );
 }
@@ -6899,7 +8891,12 @@ fn an_older_queued_line_starts_before_a_waiting_steer() {
 // ── The Pending area (this turn's prompt, before its first reply) ──
 
 fn pending_chat(text: &str) -> PendingChat {
-    PendingChat { gate: ChatCommit::default(), text: text.into(), draft: text.into(), shown: None }
+    PendingChat {
+        gate: ChatCommit::default(),
+        text: text.into(),
+        draft: text.into(),
+        shown: None,
+    }
 }
 
 /// Up to 3 gray preview lines then `…(+N lines)`; control and bidi
@@ -6912,23 +8909,46 @@ fn pending_area_previews_three_lines_and_a_remainder() {
     let text = format!("one\u{202e}evil\u{1b}[31m\ntwo\n{long}\nfour\nfive");
     app.pending_chat = Some(pending_chat(&text));
     let rows = dock_rows(&app);
-    let at = rows.iter().position(|r| r.contains("Pending · Esc to edit")).expect("pending header");
-    assert_eq!(rows[at + 1].trim(), "oneevil[31m", "sanitized, own line: {rows:#?}");
+    let at = rows
+        .iter()
+        .position(|r| r.contains("Pending · Esc to edit"))
+        .expect("pending header");
+    assert_eq!(
+        rows[at + 1].trim(),
+        "oneevil[31m",
+        "sanitized, own line: {rows:#?}"
+    );
     assert_eq!(rows[at + 2].trim(), "two");
     let third = rows[at + 3].trim();
-    assert!(third.starts_with('宽') && third.ends_with('…'), "cut to width: {third}");
+    assert!(
+        third.starts_with('宽') && third.ends_with('…'),
+        "cut to width: {third}"
+    );
     // Two-column chars: the "  " indent plus the cut text fits 80 cols.
-    assert!(2 + 2 * third.matches('宽').count() + 1 <= 80, "cut by display width, not chars: {third}");
+    assert!(
+        2 + 2 * third.matches('宽').count() + 1 <= 80,
+        "cut by display width, not chars: {third}"
+    );
     assert_eq!(rows[at + 4].trim(), "…(+2 lines)");
-    assert!(!rows.iter().any(|r| r.contains("four")), "only 3 preview lines");
-    assert!(!rows.iter().any(|r| r.contains("Waiting for reply")), "status strip does not repeat it");
+    assert!(
+        !rows.iter().any(|r| r.contains("four")),
+        "only 3 preview lines"
+    );
+    assert!(
+        !rows.iter().any(|r| r.contains("Waiting for reply")),
+        "status strip does not repeat it"
+    );
 
     // The preview text is gray, not the normal foreground.
     let area = Rect::new(0, 0, 80, 24);
     let mut buf = Buffer::empty(area);
     draw_dock(&mut buf, area, &app);
     let x = rows[at + 1].find("one").unwrap() as u16;
-    assert_eq!(buf[(x, (at + 1) as u16)].fg, Color::DarkGray, "preview drawn gray");
+    assert_eq!(
+        buf[(x, (at + 1) as u16)].fg,
+        Color::DarkGray,
+        "preview drawn gray"
+    );
 
     // Exactly three lines: no remainder row.
     app.pending_chat = Some(pending_chat("a\nb\nc"));
@@ -6949,12 +8969,23 @@ fn pending_area_shows_chip_labels_for_a_pasted_prompt() {
     assert_eq!(draft, raw);
     let shown = app.pending_chat_shown.take();
     assert_eq!(shown.as_deref(), Some("[paste#1 · 8 lines]"));
-    app.pending_chat = Some(PendingChat { gate: ChatCommit::default(), text, draft, shown });
+    app.pending_chat = Some(PendingChat {
+        gate: ChatCommit::default(),
+        text,
+        draft,
+        shown,
+    });
     app.status = Status::Streaming;
     let rows = dock_rows(&app);
-    let at = rows.iter().position(|r| r.contains("Pending · Esc to edit")).expect("pending header");
+    let at = rows
+        .iter()
+        .position(|r| r.contains("Pending · Esc to edit"))
+        .expect("pending header");
     assert_eq!(rows[at + 1].trim(), "[paste#1 · 8 lines]");
-    assert!(!rows.iter().any(|r| r.contains("row 2")), "raw paste not previewed");
+    assert!(
+        !rows.iter().any(|r| r.contains("row 2")),
+        "raw paste not previewed"
+    );
 
     // A plain prompt stages nothing.
     seed_input(&mut app, "plain");
@@ -6970,7 +9001,10 @@ fn esc_takes_back_only_the_pending_prompt() {
     app.status = Status::Streaming;
     app.pending_chat = Some(pending_chat("pending prompt"));
     app.steer_ledger.enqueue("queued steer".into());
-    assert!(matches!(interpret_key(&mut app, key(KeyCode::Esc)), KeyAction::CancelTurn));
+    assert!(matches!(
+        interpret_key(&mut app, key(KeyCode::Esc)),
+        KeyAction::CancelTurn
+    ));
     cancel_turn(&mut app, Some(&CancellationToken::new()), None);
     assert_eq!(app.input.as_string(), "pending prompt");
     assert!(app.pending_chat.is_none());
@@ -6992,12 +9026,25 @@ fn first_reply_moves_pending_to_output_once() {
     let mut app = mkapp();
     app.status = Status::Streaming;
     app.pending_chat = Some(pending_chat("hello there"));
-    assert_eq!(commit_pending_chat(&mut app).as_deref(), Some("hello there"));
-    assert_eq!(commit_pending_chat(&mut app), None, "a second commit echoes nothing");
+    assert_eq!(
+        commit_pending_chat(&mut app).as_deref(),
+        Some("hello there")
+    );
+    assert_eq!(
+        commit_pending_chat(&mut app),
+        None,
+        "a second commit echoes nothing"
+    );
     assert!(app.pending_chat.is_none());
-    assert!(!dock_rows(&app).iter().any(|r| r.contains("Pending · Esc to edit")));
+    assert!(!dock_rows(&app)
+        .iter()
+        .any(|r| r.contains("Pending · Esc to edit")));
     interpret_key(&mut app, key(KeyCode::Up));
-    assert_eq!(app.input.as_string(), "hello there", "committed prompt is in history");
+    assert_eq!(
+        app.input.as_string(),
+        "hello there",
+        "committed prompt is in history"
+    );
     // Esc after commit has nothing to recover.
     app.input.clear();
     cancel_turn(&mut app, Some(&CancellationToken::new()), None);
@@ -7018,8 +9065,15 @@ fn failed_turn_recovers_the_pending_prompt() {
     seed_input(&mut app, "newer draft");
     app.pending_chat = Some(pending_chat("older"));
     recover_pending_chat(&mut app);
-    assert_eq!(app.input.as_string(), "newer draft", "a new draft is never replaced");
-    assert_eq!(app.recovered_chats.front().map(String::as_str), Some("older"));
+    assert_eq!(
+        app.input.as_string(),
+        "newer draft",
+        "a new draft is never replaced"
+    );
+    assert_eq!(
+        app.recovered_chats.front().map(String::as_str),
+        Some("older")
+    );
 }
 
 /// Pending and Queued coexist: Pending sits above Queued, both above
@@ -7032,12 +9086,23 @@ fn pending_and_queued_areas_coexist() {
     app.pending_chat = Some(pending_chat("the prompt"));
     app.steer_ledger.enqueue("a steer".into());
     let rows = dock_rows(&app);
-    let pending_at = rows.iter().position(|r| r.contains("Pending · Esc to edit")).expect("pending");
-    let queued_at = rows.iter().position(|r| r.trim_start().starts_with("Queued")).expect("queued");
-    let status_at = rows.iter().position(|r| r.contains("thinking")).expect("status");
+    let pending_at = rows
+        .iter()
+        .position(|r| r.contains("Pending · Esc to edit"))
+        .expect("pending");
+    let queued_at = rows
+        .iter()
+        .position(|r| r.trim_start().starts_with("Queued"))
+        .expect("queued");
+    let status_at = rows
+        .iter()
+        .position(|r| r.contains("thinking"))
+        .expect("status");
     assert!(pending_at < queued_at && queued_at < status_at, "{rows:#?}");
     assert!(rows[pending_at + 1].contains("the prompt"));
-    assert!(rows[queued_at + 1..status_at].iter().any(|r| r.contains("a steer")));
+    assert!(rows[queued_at + 1..status_at]
+        .iter()
+        .any(|r| r.contains("a steer")));
 }
 
 // ── Typing guard: agent reports / watchdog warns never start a turn
@@ -7050,7 +9115,14 @@ fn held_pick(
     now: std::time::Instant,
 ) -> Option<QueuedTurn> {
     let mut reports: VecDeque<String> = VecDeque::new();
-    pick_follow_up_with_registry_held(None, slot, &mut reports, Some(reg), &app.steer_ledger, app.hold_unsolicited(now))
+    pick_follow_up_with_registry_held(
+        None,
+        slot,
+        &mut reports,
+        Some(reg),
+        &app.steer_ledger,
+        app.hold_unsolicited(now),
+    )
 }
 
 #[test]
@@ -7061,10 +9133,20 @@ fn draft_in_editor_holds_agent_report() {
     seed_input(&mut app, "half a thought");
     let later = std::time::Instant::now() + std::time::Duration::from_secs(60);
     let mut slot = VecDeque::new();
-    assert!(app.hold_unsolicited(later), "a draft holds no matter how old the last key");
+    assert!(
+        app.hold_unsolicited(later),
+        "a draft holds no matter how old the last key"
+    );
     assert_eq!(held_pick(&reg, &mut slot, &app, later), None);
-    assert!(reg.has_pending_reports(), "the report stays queued, untouched");
-    assert_eq!(reg.pending_report_count(), 1, "the dock count source sees it");
+    assert!(
+        reg.has_pending_reports(),
+        "the report stays queued, untouched"
+    );
+    assert_eq!(
+        reg.pending_report_count(),
+        1,
+        "the dock count source sees it"
+    );
 }
 
 #[test]
@@ -7075,7 +9157,15 @@ fn recent_key_holds_report_even_with_empty_editor() {
     let t0 = std::time::Instant::now();
     app.last_edit_key_at = Some(t0);
     let mut slot = VecDeque::new();
-    assert_eq!(held_pick(&reg, &mut slot, &app, t0 + std::time::Duration::from_millis(2900)), None);
+    assert_eq!(
+        held_pick(
+            &reg,
+            &mut slot,
+            &app,
+            t0 + std::time::Duration::from_millis(2900)
+        ),
+        None
+    );
     assert!(reg.has_pending_reports());
 }
 
@@ -7091,10 +9181,23 @@ fn cleared_and_quiet_editor_delivers_held_report() {
     assert_eq!(held_pick(&reg, &mut slot, &app, t0), None);
     app.input.clear();
     // Cleared but a key was just pressed: still held.
-    assert_eq!(held_pick(&reg, &mut slot, &app, t0 + std::time::Duration::from_secs(1)), None);
+    assert_eq!(
+        held_pick(
+            &reg,
+            &mut slot,
+            &app,
+            t0 + std::time::Duration::from_secs(1)
+        ),
+        None
+    );
     // Cleared and 3 s quiet: the original logic runs.
-    let got = held_pick(&reg, &mut slot, &app, t0 + std::time::Duration::from_secs(3))
-        .expect("delivered once idle");
+    let got = held_pick(
+        &reg,
+        &mut slot,
+        &app,
+        t0 + std::time::Duration::from_secs(3),
+    )
+    .expect("delivered once idle");
     assert!(got.text().contains("[watchdog] warn"), "{got:?}");
     assert!(!reg.has_pending_reports());
 }
@@ -7120,10 +9223,20 @@ fn user_sources_are_never_held() {
     let mut slot: VecDeque<QueuedTurn> = VecDeque::new();
     slot.push_back(QueuedTurn::Other("user line".into()));
     let mut reports: VecDeque<String> = VecDeque::new();
-    let got = pick_follow_up_with_registry_held(None, &mut slot, &mut reports, Some(&reg), &app.steer_ledger, true)
-        .expect("the user's queued line still goes");
+    let got = pick_follow_up_with_registry_held(
+        None,
+        &mut slot,
+        &mut reports,
+        Some(&reg),
+        &app.steer_ledger,
+        true,
+    )
+    .expect("the user's queued line still goes");
     assert_eq!(got.text(), "user line");
-    assert!(reg.has_pending_reports(), "the report did not leapfrog or vanish");
+    assert!(
+        reg.has_pending_reports(),
+        "the report did not leapfrog or vanish"
+    );
 }
 
 #[test]
@@ -7132,8 +9245,14 @@ fn user_enter_is_unaffected_by_the_guard() {
     seed_input(&mut app, "hello");
     let k = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
     let action = interpret_key(&mut app, k);
-    assert!(!matches!(action, KeyAction::Nothing), "Enter still submits: {action:?}");
-    assert!(app.last_edit_key_at.is_some(), "and the keypress was stamped");
+    assert!(
+        !matches!(action, KeyAction::Nothing),
+        "Enter still submits: {action:?}"
+    );
+    assert!(
+        app.last_edit_key_at.is_some(),
+        "and the keypress was stamped"
+    );
 }
 
 #[test]
@@ -7146,7 +9265,10 @@ fn held_reports_show_dock_hint_only() {
     let mut app = mkapp();
     assert_eq!(strip_text(&app), "");
     app.reports_waiting = 3;
-    assert_eq!(strip_text(&app), "3 agent report(s) waiting · send or clear input to deliver");
+    assert_eq!(
+        strip_text(&app),
+        "3 agent report(s) waiting · send or clear input to deliver"
+    );
 }
 
 /// The watchdog row under the agent rows grows the dock by exactly the row
@@ -7163,26 +9285,52 @@ fn watchdog_row_dock_height_matches_the_draw() {
     app.agents_view.note_draw_area(80, app.term_rows);
     let before = wanted_dock_height(&app);
     assert_eq!(before, DOCK_HEIGHT + 1);
-    app.agents_view.watch_mut().record(&[("⊙ a1: headers_slow 62s".into(), Tone::Warn)], None, true, 1, now, "11:04");
+    app.agents_view.watch_mut().record(
+        &[("⊙ a1: headers_slow 62s".into(), Tone::Warn)],
+        None,
+        true,
+        1,
+        now,
+        "11:04",
+    );
     app.dock_h = wanted_dock_height(&app);
     assert_eq!(app.dock_h, before + 1, "one row for the watchdog line");
     let area = Rect::new(0, 0, 80, app.dock_h);
     let mut buf = Buffer::empty(area);
     draw_dock(&mut buf, area, &app);
-    let rows: Vec<String> = (0..area.height).map(|y| (0..area.width).map(|x| buf[(x, y)].symbol()).collect()).collect();
+    let rows: Vec<String> = (0..area.height)
+        .map(|y| (0..area.width).map(|x| buf[(x, y)].symbol()).collect())
+        .collect();
     assert!(rows.iter().any(|r| r.starts_with("> ")), "{rows:#?}");
-    assert!(rows.last().unwrap().starts_with("watchdog 11:04 · a1: headers_slow 62s"), "{rows:#?}");
+    assert!(
+        rows.last()
+            .unwrap()
+            .starts_with("watchdog 11:04 · a1: headers_slow 62s"),
+        "{rows:#?}"
+    );
     assert_eq!(buf[(0, area.height - 1)].fg, Color::Yellow);
-    let detail: Vec<usize> = (0..rows.len()).filter(|&i| rows[i].trim_start().starts_with('▕')).collect();
-    assert_eq!(detail, vec![rows.len() - 2], "the detail row stays, right above it: {rows:#?}");
+    let detail: Vec<usize> = (0..rows.len())
+        .filter(|&i| rows[i].trim_start().starts_with('▕'))
+        .collect();
+    assert_eq!(
+        detail,
+        vec![rows.len() - 2],
+        "the detail row stays, right above it: {rows:#?}"
+    );
     assert!(rows[rows.len() - 3].contains("a1"), "{rows:#?}");
 
     // Panel split: same accounting at the left column.
     let split = Rect::new(0, 0, 120, 40);
     let (dock_h, rows) = split_frame(&mut app, split, &panel_for(&e));
     assert_eq!(dock_h, DOCK_HEIGHT + 2, "{rows:#?}");
-    assert!(rows.last().unwrap().starts_with("watchdog 11:04"), "{rows:#?}");
-    assert!(rows[rows.len() - 2].trim_start().starts_with('▕'), "{rows:#?}");
+    assert!(
+        rows.last().unwrap().starts_with("watchdog 11:04"),
+        "{rows:#?}"
+    );
+    assert!(
+        rows[rows.len() - 2].trim_start().starts_with('▕'),
+        "{rows:#?}"
+    );
 
     // Short terminal: no growth and no row.
     app.term_rows = 20;
@@ -7191,11 +9339,12 @@ fn watchdog_row_dock_height_matches_the_draw() {
     let area = Rect::new(0, 0, 80, DOCK_HEIGHT);
     let mut buf = Buffer::empty(area);
     draw_dock(&mut buf, area, &app);
-    let rows: Vec<String> = (0..area.height).map(|y| (0..area.width).map(|x| buf[(x, y)].symbol()).collect()).collect();
+    let rows: Vec<String> = (0..area.height)
+        .map(|y| (0..area.width).map(|x| buf[(x, y)].symbol()).collect())
+        .collect();
     assert!(!rows.iter().any(|r| r.contains("watchdog")), "{rows:#?}");
     assert!(rows.iter().any(|r| r.starts_with("> ")), "{rows:#?}");
 }
-
 
 // ── schedule_task / /schedule ───────────────────────────────────
 
@@ -7207,28 +9356,51 @@ fn watchdog_row_dock_height_matches_the_draw() {
 fn schedule_task_is_only_on_the_interactive_main_agent() {
     let name = crate::schedule::TOOL_NAME;
     let app = mkapp();
-    assert!(rebuild_registry(&app).get(name).is_some(), "TUI default registry");
-    assert!(interactive_orchestrator_registry(&app).get(name).is_some(), "TUI orchestrator registry");
+    assert!(
+        rebuild_registry(&app).get(name).is_some(),
+        "TUI default registry"
+    );
+    assert!(
+        interactive_orchestrator_registry(&app).get(name).is_some(),
+        "TUI orchestrator registry"
+    );
     for (what, r) in [
-        ("standard (workers, children)", crate::tool::ToolRegistry::standard()),
-        ("standard_with_control (-p)", crate::tool::ToolRegistry::standard_with_control()),
-        ("orchestrator() closed list", crate::tool::ToolRegistry::orchestrator()),
+        (
+            "standard (workers, children)",
+            crate::tool::ToolRegistry::standard(),
+        ),
+        (
+            "standard_with_control (-p)",
+            crate::tool::ToolRegistry::standard_with_control(),
+        ),
+        (
+            "orchestrator() closed list",
+            crate::tool::ToolRegistry::orchestrator(),
+        ),
     ] {
         assert!(r.get(name).is_none(), "{what} must not have {name}");
     }
     assert!(crate::tool::ToolRegistry::standard_with_allowlist(&[name.to_string()]).is_err());
     let mut narrowed = mkapp();
     narrowed.tools_allow = vec!["read".into()];
-    assert!(rebuild_registry(&narrowed).get(name).is_none(), "an allowlist names exactly its tools");
+    assert!(
+        rebuild_registry(&narrowed).get(name).is_none(),
+        "an allowlist names exactly its tools"
+    );
     // The tool and the TUI share one schedule.
     let dir = tmp_dir();
     let mut agent = agent_with_id(&dir, "sess-sched-reg", HooksConfig::default());
     agent.registry = rebuild_registry(&app);
     let tool = agent.registry.get(name).unwrap();
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let ctx = crate::tool::ToolContext { cwd: std::path::PathBuf::from("/tmp") };
+    let ctx = crate::tool::ToolContext {
+        cwd: std::path::PathBuf::from("/tmp"),
+    };
     let out = rt
-        .block_on(tool.execute(serde_json::json!({"delay_seconds": 60, "task": "check CI"}), &ctx))
+        .block_on(tool.execute(
+            serde_json::json!({"delay_seconds": 60, "task": "check CI"}),
+            &ctx,
+        ))
         .unwrap();
     assert!(out.content.contains("\"id\":1"), "{}", out.content);
     assert_eq!(app.schedule.len(), 1);
@@ -7240,8 +9412,14 @@ fn due_scheduled_task_fires_once_soonest_first_and_waits_for_typing() {
     let t0 = std::time::Instant::now();
     let s = |secs| std::time::Duration::from_secs(secs);
     app.schedule.add(s(600), "later one", None, t0).unwrap();
-    app.schedule.add(s(240), "check the deploy", Some("rollout".into()), t0).unwrap();
-    assert_eq!(take_due_scheduled(&mut app, t0 + s(239)), None, "not due yet");
+    app.schedule
+        .add(s(240), "check the deploy", Some("rollout".into()), t0)
+        .unwrap();
+    assert_eq!(
+        take_due_scheduled(&mut app, t0 + s(239)),
+        None,
+        "not due yet"
+    );
     assert!(!app.schedule_turn);
     // Due, but the user is writing: held, nothing taken.
     seed_input(&mut app, "half a thought");
@@ -7249,16 +9427,33 @@ fn due_scheduled_task_fires_once_soonest_first_and_waits_for_typing() {
     assert_eq!(app.schedule.len(), 2);
     app.input.clear();
     app.last_edit_key_at = Some(t0 + s(699));
-    assert_eq!(take_due_scheduled(&mut app, t0 + s(700)), None, "a key 1 s ago still holds");
+    assert_eq!(
+        take_due_scheduled(&mut app, t0 + s(700)),
+        None,
+        "a key 1 s ago still holds"
+    );
     // Quiet editor: one per tick, soonest due first.
     let first = take_due_scheduled(&mut app, t0 + s(705)).expect("fires");
-    assert!(first.starts_with("[Scheduled task #2, set 11m ago] check the deploy"), "{first}");
+    assert!(
+        first.starts_with("[Scheduled task #2, set 11m ago] check the deploy"),
+        "{first}"
+    );
     assert!(app.schedule_turn);
-    assert!(unattended_automation_turn(&app), "runs unattended: ask_user hidden");
+    assert!(
+        unattended_automation_turn(&app),
+        "runs unattended: ask_user hidden"
+    );
     app.schedule_turn = false;
     let second = take_due_scheduled(&mut app, t0 + s(705)).expect("then the next");
-    assert!(second.starts_with("[Scheduled task #1, set 11m ago] later one"), "{second}");
-    assert_eq!(take_due_scheduled(&mut app, t0 + s(9999)), None, "each fires once");
+    assert!(
+        second.starts_with("[Scheduled task #1, set 11m ago] later one"),
+        "{second}"
+    );
+    assert_eq!(
+        take_due_scheduled(&mut app, t0 + s(9999)),
+        None,
+        "each fires once"
+    );
 }
 
 #[test]
@@ -7271,12 +9466,19 @@ fn due_loop_iteration_waits_while_the_user_types() {
         t0,
     ));
     seed_input(&mut app, "typing");
-    assert_eq!(poll_loop(&mut app, t0, false), LoopPoll::Nothing, "a draft holds the loop");
+    assert_eq!(
+        poll_loop(&mut app, t0, false),
+        LoopPoll::Nothing,
+        "a draft holds the loop"
+    );
     assert_eq!(app.loop_state.as_ref().unwrap().iterations, 0);
     assert!(!app.loop_turn);
     app.input.clear();
     app.last_edit_key_at = Some(t0);
-    assert_eq!(poll_loop(&mut app, t0 + std::time::Duration::from_secs(2), false), LoopPoll::Nothing);
+    assert_eq!(
+        poll_loop(&mut app, t0 + std::time::Duration::from_secs(2), false),
+        LoopPoll::Nothing
+    );
     match poll_loop(&mut app, t0 + std::time::Duration::from_secs(3), false) {
         LoopPoll::Fire(text) => assert!(text.contains("check CI"), "{text}"),
         other => panic!("expected the held iteration to fire: {other:?}"),
@@ -7290,8 +9492,14 @@ fn schedule_command_lists_cancels_and_completes() {
     use crate::schedule::{CancelTarget, ScheduleCmd};
     let cases: Vec<(&str, KeyAction)> = vec![
         ("/schedule", KeyAction::Schedule(ScheduleCmd::List)),
-        ("/schedule cancel 2", KeyAction::Schedule(ScheduleCmd::Cancel(CancelTarget::Id(2)))),
-        ("/schedule cancel all", KeyAction::Schedule(ScheduleCmd::Cancel(CancelTarget::All))),
+        (
+            "/schedule cancel 2",
+            KeyAction::Schedule(ScheduleCmd::Cancel(CancelTarget::Id(2))),
+        ),
+        (
+            "/schedule cancel all",
+            KeyAction::Schedule(ScheduleCmd::Cancel(CancelTarget::All)),
+        ),
     ];
     for (typed, want) in cases {
         let mut app = mkapp();
@@ -7307,22 +9515,43 @@ fn schedule_command_lists_cancels_and_completes() {
     // Tab completion of the subcommands.
     let (prefix, items) = argument_candidates("/schedule c", None, "").expect("completes");
     assert_eq!(prefix, "/schedule ");
-    assert_eq!(items.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(), ["cancel"]);
+    assert_eq!(
+        items.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(),
+        ["cancel"]
+    );
     let (_, items) = argument_candidates("/schedule ", None, "").unwrap();
     assert_eq!(items.len(), 2);
 
     let app = mkapp();
     let now = std::time::Instant::now();
     let s = |secs| std::time::Duration::from_secs(secs);
-    assert_eq!(schedule_cmd_lines(&app, ScheduleCmd::List, now)[0], "No scheduled tasks.");
+    assert_eq!(
+        schedule_cmd_lines(&app, ScheduleCmd::List, now)[0],
+        "No scheduled tasks."
+    );
     app.schedule.add(s(600), "a", None, now).unwrap();
     app.schedule.add(s(220), "b", None, now).unwrap();
     app.schedule.add(s(900), "c", None, now).unwrap();
     let lines = schedule_cmd_lines(&app, ScheduleCmd::List, now);
-    assert_eq!(lines[1..3], ["  #2 in 3m40s · b".to_string(), "  #1 in 10m00s · a".to_string()]);
-    assert_eq!(schedule_cmd_lines(&app, ScheduleCmd::Cancel(CancelTarget::Id(2)), now), ["⏲ cancelled #2: b"]);
-    assert!(schedule_cmd_lines(&app, ScheduleCmd::Cancel(CancelTarget::Id(2)), now)[0].contains("No scheduled task #2"));
-    assert_eq!(schedule_cmd_lines(&app, ScheduleCmd::Cancel(CancelTarget::All), now), ["⏲ cancelled 2 scheduled task(s)"]);
+    assert_eq!(
+        lines[1..3],
+        [
+            "  #2 in 3m40s · b".to_string(),
+            "  #1 in 10m00s · a".to_string()
+        ]
+    );
+    assert_eq!(
+        schedule_cmd_lines(&app, ScheduleCmd::Cancel(CancelTarget::Id(2)), now),
+        ["⏲ cancelled #2: b"]
+    );
+    assert!(
+        schedule_cmd_lines(&app, ScheduleCmd::Cancel(CancelTarget::Id(2)), now)[0]
+            .contains("No scheduled task #2")
+    );
+    assert_eq!(
+        schedule_cmd_lines(&app, ScheduleCmd::Cancel(CancelTarget::All), now),
+        ["⏲ cancelled 2 scheduled task(s)"]
+    );
     assert!(app.schedule.is_empty());
 }
 
@@ -7337,9 +9566,17 @@ fn footer_counts_down_to_the_next_scheduled_task() {
     app.schedule.add(s(600), "a", None, now).unwrap();
     app.schedule.add(s(900), "c", None, now).unwrap();
     assert_eq!(goal_loop_segments(&app, now), ["⏲ #1 in 3m40s +2"]);
-    app.loop_state = Some(crate::loops::LoopState::new(None, crate::loops::Pace::SelfPaced, now));
+    app.loop_state = Some(crate::loops::LoopState::new(
+        None,
+        crate::loops::Pace::SelfPaced,
+        now,
+    ));
     let segs = goal_loop_segments(&app, now);
-    assert_eq!(segs.last().map(String::as_str), Some("⏲ #1 in 3m40s +2"), "{segs:?}");
+    assert_eq!(
+        segs.last().map(String::as_str),
+        Some("⏲ #1 in 3m40s +2"),
+        "{segs:?}"
+    );
 }
 
 // ── Tips in the thinking strip (docs/tips-strip-design.md §8.6) ─────
@@ -7397,7 +9634,9 @@ fn strip_tip_at_turn_start() {
 /// `✻ thinking · Ns` instead of an empty ticker.
 #[test]
 fn strip_tip_when_thinking_buf_empty() {
-    let Some(mut app) = waiting_app(5) else { return };
+    let Some(mut app) = waiting_app(5) else {
+        return;
+    };
     app.thinking_active = true;
     app.thinking_started_at = Some(std::time::Instant::now());
     for buf in ["", "   "] {
@@ -7411,7 +9650,9 @@ fn strip_tip_when_thinking_buf_empty() {
 /// Thinking text wins: once there is text to scroll, no tip.
 #[test]
 fn strip_thinking_text_beats_tip() {
-    let Some(mut app) = waiting_app(5) else { return };
+    let Some(mut app) = waiting_app(5) else {
+        return;
+    };
     app.thinking_active = true;
     app.thinking_started_at = Some(std::time::Instant::now());
     app.thinking_buf = "pondering the question".into();
@@ -7422,7 +9663,9 @@ fn strip_thinking_text_beats_tip() {
 
 #[test]
 fn strip_no_tip_when_disabled() {
-    let Some(mut app) = waiting_app(5) else { return };
+    let Some(mut app) = waiting_app(5) else {
+        return;
+    };
     app.settings_file.show_tips = Some(false);
     let row = strip_row(&app, 120);
     assert!(row.contains("thinking ("), "{row}");
@@ -7431,7 +9674,10 @@ fn strip_no_tip_when_disabled() {
     app.thinking_active = true;
     app.thinking_started_at = Some(std::time::Instant::now());
     let row = strip_row(&app, 120);
-    assert!(row.starts_with("✻ thinking · ") && !row.contains("Tip:"), "{row}");
+    assert!(
+        row.starts_with("✻ thinking · ") && !row.contains("Tip:"),
+        "{row}"
+    );
 }
 
 #[test]
@@ -7449,12 +9695,17 @@ fn strip_truncates_with_ellipsis() {
     let row = strip_row(&app, 60);
     assert!(row.contains("Tip:"), "{row}");
     assert!(row.contains('…'), "{row}");
-    assert!(crate::mode::agents_strip::display_width(&row) <= 60, "{row}");
+    assert!(
+        crate::mode::agents_strip::display_width(&row) <= 60,
+        "{row}"
+    );
 }
 
 #[test]
 fn strip_zh_tip() {
-    let Some(mut app) = waiting_app(5) else { return };
+    let Some(mut app) = waiting_app(5) else {
+        return;
+    };
     app.tips_lang = crate::mode::tips::TipLang::Zh;
     let row = strip_row(&app, 120);
     assert!(row.contains("提示："), "{row}");
@@ -7463,11 +9714,17 @@ fn strip_zh_tip() {
 
 #[test]
 fn strip_tool_bar_has_priority() {
-    let Some(mut app) = waiting_app(5) else { return };
+    let Some(mut app) = waiting_app(5) else {
+        return;
+    };
     app.tool_started_at = Some(std::time::Instant::now());
     app.pending_tool_calls.push((
         "id".into(),
-        PendingBar { leading: " $ ".into(), body: "ls".into(), wait: BarWait::Run },
+        PendingBar {
+            leading: " $ ".into(),
+            body: "ls".into(),
+            wait: BarWait::Run,
+        },
     ));
     let row = strip_row(&app, 120);
     assert!(row.contains("Elapsed"), "{row}");
@@ -7484,7 +9741,9 @@ fn strip_idle_blank() {
 
 #[test]
 fn strip_zero_width_no_panic() {
-    let Some(mut app) = waiting_app(5) else { return };
+    let Some(mut app) = waiting_app(5) else {
+        return;
+    };
     let area = Rect::new(0, 0, 0, 1);
     let mut buf = Buffer::empty(area);
     draw_status_strip(&mut buf, area, &app);
@@ -7504,7 +9763,10 @@ fn turn_start_rotates_first_tip() {
     assert_eq!(app.tips_prev_first, Some(first));
     assert!(first < crate::mode::tips::TIPS.len());
     reset_tips_for_turn(&mut app);
-    assert_ne!(app.tips_start, first, "consecutive turns open on different tips");
+    assert_ne!(
+        app.tips_start, first,
+        "consecutive turns open on different tips"
+    );
     assert_eq!(app.tips_prev_first, Some(app.tips_start));
 }
 
@@ -7513,9 +9775,16 @@ fn settings_menu_has_tip_rows() {
     let _home = crate::TempNanopiHome::new();
     let menu = build_settings_menu(&crate::settings_toml::SettingsFile::default());
     let labels: Vec<String> = menu.visible().iter().map(|i| i.label.clone()).collect();
-    let hide = labels.iter().position(|l| l.starts_with("Hide thinking output")).expect("hide row");
+    let hide = labels
+        .iter()
+        .position(|l| l.starts_with("Hide thinking output"))
+        .expect("hide row");
     assert_eq!(labels[hide + 1], "Show tips               on", "{labels:?}");
-    assert_eq!(labels[hide + 2], "Tips language           auto", "{labels:?}");
+    assert_eq!(
+        labels[hide + 2],
+        "Tips language           auto",
+        "{labels:?}"
+    );
 
     let mut app = mkapp();
     cycle_settings_row(&mut app, SettingsRow::TipsLang);
@@ -7527,12 +9796,23 @@ fn settings_menu_has_tip_rows() {
     cycle_settings_row(&mut app, SettingsRow::TipsLang);
     assert_eq!(app.settings_file.tips_lang.as_deref(), Some("auto"));
     assert_eq!(app.tips_lang, crate::mode::tips::env_lang());
-    assert_eq!(crate::settings_toml::load().tips_lang.as_deref(), Some("auto"), "saved");
+    assert_eq!(
+        crate::settings_toml::load().tips_lang.as_deref(),
+        Some("auto"),
+        "saved"
+    );
 
     cycle_settings_row(&mut app, SettingsRow::ShowTips);
     assert_eq!(app.settings_file.show_tips, Some(false));
-    let labels: Vec<String> = build_settings_menu(&app.settings_file).visible().iter().map(|i| i.label.clone()).collect();
-    assert!(labels.contains(&"Show tips               off".to_string()), "{labels:?}");
+    let labels: Vec<String> = build_settings_menu(&app.settings_file)
+        .visible()
+        .iter()
+        .map(|i| i.label.clone())
+        .collect();
+    assert!(
+        labels.contains(&"Show tips               off".to_string()),
+        "{labels:?}"
+    );
 }
 
 #[test]
@@ -7542,21 +9822,56 @@ fn account_panel_overlay_owns_the_dock_and_every_key() {
     let mut app = mkapp();
     app.term_rows = 40;
     app.account_panel = Some(panel);
-    assert!(matches!(interpret_key(&mut app, KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE)), KeyAction::Nothing));
+    assert!(matches!(
+        interpret_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE)
+        ),
+        KeyAction::Nothing
+    ));
     sync_palette(&mut app);
     assert!(app.palette.is_none() && app.input.as_string().is_empty());
-    assert!(wanted_dock_height(&app) > DOCK_HEIGHT, "the overlay grows the dock");
-    assert!(matches!(interpret_key(&mut app, KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE)), KeyAction::Nothing));
+    assert!(
+        wanted_dock_height(&app) > DOCK_HEIGHT,
+        "the overlay grows the dock"
+    );
+    assert!(matches!(
+        interpret_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE)
+        ),
+        KeyAction::Nothing
+    ));
     let area = Rect::new(0, 0, 110, 20);
     let mut buf = Buffer::empty(area);
     draw_dock(&mut buf, area, &app);
-    let text: String = (0..20).map(|y| (0..110).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>() + "\n").collect();
-    assert!(text.contains("Accounts") && text.contains("2 Models") && text.contains("gpt-4.1"), "{text}");
-    assert!(matches!(interpret_key(&mut app, KeyEvent::new(KeyCode::Right, KeyModifiers::NONE)), KeyAction::Nothing));
-    assert!(matches!(interpret_key(&mut app, KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE)),
-        KeyAction::AccountPanel(PanelEvent::Changed)));
-    assert!(matches!(interpret_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
-        KeyAction::AccountPanel(PanelEvent::Close)));
+    let text: String = (0..20)
+        .map(|y| {
+            (0..110)
+                .map(|x| buf[(x, y)].symbol().to_string())
+                .collect::<String>()
+                + "\n"
+        })
+        .collect();
+    assert!(
+        text.contains("Accounts") && text.contains("2 Models") && text.contains("gpt-4.1"),
+        "{text}"
+    );
+    assert!(matches!(
+        interpret_key(&mut app, KeyEvent::new(KeyCode::Right, KeyModifiers::NONE)),
+        KeyAction::Nothing
+    ));
+    assert!(matches!(
+        interpret_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE)
+        ),
+        KeyAction::AccountPanel(PanelEvent::Changed)
+    ));
+    assert!(matches!(
+        interpret_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+        KeyAction::AccountPanel(PanelEvent::Close)
+    ));
 }
 
 #[test]
@@ -7567,27 +9882,64 @@ fn account_panel_switches_tabs_after_a_toggle() {
     app.term_rows = 12;
     app.account_panel = Some(panel);
     let k = |c| KeyEvent::new(c, KeyModifiers::NONE);
-    assert!(matches!(interpret_key(&mut app, k(KeyCode::Right)), KeyAction::Nothing));
-    assert!(matches!(interpret_key(&mut app, k(KeyCode::Char(' '))), KeyAction::AccountPanel(PanelEvent::Changed)));
-    assert!(matches!(interpret_key(&mut app, k(KeyCode::Enter)), KeyAction::Nothing), "Enter does not toggle back");
-    assert!(matches!(interpret_key(&mut app, k(KeyCode::Char('2'))), KeyAction::Nothing));
+    assert!(matches!(
+        interpret_key(&mut app, k(KeyCode::Right)),
+        KeyAction::Nothing
+    ));
+    assert!(matches!(
+        interpret_key(&mut app, k(KeyCode::Char(' '))),
+        KeyAction::AccountPanel(PanelEvent::Changed)
+    ));
+    assert!(
+        matches!(
+            interpret_key(&mut app, k(KeyCode::Enter)),
+            KeyAction::Nothing
+        ),
+        "Enter does not toggle back"
+    );
+    assert!(matches!(
+        interpret_key(&mut app, k(KeyCode::Char('2'))),
+        KeyAction::Nothing
+    ));
     assert_eq!(app.account_panel.as_ref().unwrap().tab, Tab::Models);
-    assert!(matches!(interpret_key(&mut app, k(KeyCode::Tab)), KeyAction::Nothing));
-    assert_eq!(app.account_panel.as_ref().unwrap().tab, Tab::Stats, "Tab cycles tabs");
-    assert!(matches!(interpret_key(&mut app, k(KeyCode::BackTab)), KeyAction::Nothing));
+    assert!(matches!(
+        interpret_key(&mut app, k(KeyCode::Tab)),
+        KeyAction::Nothing
+    ));
+    assert_eq!(
+        app.account_panel.as_ref().unwrap().tab,
+        Tab::Stats,
+        "Tab cycles tabs"
+    );
+    assert!(matches!(
+        interpret_key(&mut app, k(KeyCode::BackTab)),
+        KeyAction::Nothing
+    ));
     assert_eq!(app.account_panel.as_ref().unwrap().tab, Tab::Models);
     // At the smallest dock the tab bar and the hint line both stay visible.
     let h = wanted_dock_height(&app);
     let area = Rect::new(0, 0, 110, h);
     let mut buf = Buffer::empty(area);
     draw_dock(&mut buf, area, &app);
-    let text: String = (0..h).map(|y| (0..110).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>() + "\n").collect();
-    assert!(text.contains("2 Models") && text.contains("Esc close"), "{text}");
+    let text: String = (0..h)
+        .map(|y| {
+            (0..110)
+                .map(|x| buf[(x, y)].symbol().to_string())
+                .collect::<String>()
+                + "\n"
+        })
+        .collect();
+    assert!(
+        text.contains("2 Models") && text.contains("Esc close"),
+        "{text}"
+    );
 }
 
 #[test]
 fn account_menu_keeps_list_and_mentions_the_panel() {
-    assert!(ACCOUNT_SUBS.iter().any(|(s, d)| *s == "list" && d.contains("settings panel")));
+    assert!(ACCOUNT_SUBS
+        .iter()
+        .any(|(s, d)| *s == "list" && d.contains("settings panel")));
     for sub in ["list", "show", "add", "edit", "remove", "test", "import"] {
         assert!(ACCOUNT_SUBS.iter().any(|(s, _)| *s == sub), "{sub}");
     }

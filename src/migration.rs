@@ -311,7 +311,10 @@ fn apply_one(
 }
 
 pub(crate) fn lock_accounts(home: &Path) -> io::Result<File> {
-    let lock = private_options().create(true).truncate(false).open(home.join(".accounts-migrate.lock"))?;
+    let lock = private_options()
+        .create(true)
+        .truncate(false)
+        .open(home.join(".accounts-migrate.lock"))?;
     lock.lock()?;
     Ok(lock)
 }

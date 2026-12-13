@@ -7,6 +7,10 @@ use crate::provider::ApiKind;
 pub struct FallbackVendor;
 
 impl Vendor for FallbackVendor {
-    fn id(&self) -> &'static str { "fallback" }
-    fn transport(&self) -> ApiKind { ApiKind::Openai }
+    fn id(&self) -> &'static str {
+        "fallback"
+    }
+    fn transport(&self) -> ApiKind {
+        ApiKind::Openai
+    }
 }

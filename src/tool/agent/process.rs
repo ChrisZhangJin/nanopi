@@ -76,7 +76,11 @@ pub(super) fn failed_output(reason: &str, stderr_tail: &str) -> ToolOutput {
 
 /// Read `r` to EOF keeping at most `cap` bytes (head). Returns whether
 /// anything was dropped.
-pub(super) async fn drain_head<R: tokio::io::AsyncRead + Unpin>(r: R, buf: &mut Vec<u8>, cap: usize) -> bool {
+pub(super) async fn drain_head<R: tokio::io::AsyncRead + Unpin>(
+    r: R,
+    buf: &mut Vec<u8>,
+    cap: usize,
+) -> bool {
     let mut r = BufReader::new(r);
     let mut chunk = [0u8; 8192];
     let mut truncated = false;
@@ -95,7 +99,11 @@ pub(super) async fn drain_head<R: tokio::io::AsyncRead + Unpin>(r: R, buf: &mut 
 }
 
 /// Read `r` to EOF keeping only the last `cap` bytes.
-pub(super) async fn drain_tail<R: tokio::io::AsyncRead + Unpin>(r: R, buf: &mut Vec<u8>, cap: usize) {
+pub(super) async fn drain_tail<R: tokio::io::AsyncRead + Unpin>(
+    r: R,
+    buf: &mut Vec<u8>,
+    cap: usize,
+) {
     let mut r = BufReader::new(r);
     let mut chunk = [0u8; 8192];
     loop {
@@ -181,7 +189,10 @@ pub(super) async fn spawn_and_collect_with(
                 drop(guard); // SIGKILL the group
                 let _ = child.start_kill();
                 let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
-                (Err(format!("timed out after {}s", timeout.as_secs_f64())), false)
+                (
+                    Err(format!("timed out after {}s", timeout.as_secs_f64())),
+                    false,
+                )
             }
             Ok(Err(e)) => (Err(format!("waiting for agent: {e}")), false),
             Ok(Ok(())) => {
@@ -255,7 +266,10 @@ pub(super) async fn spawn_and_collect_with(
 /// Resolve once the child has exited. On unix this uses
 /// `waitid(WNOWAIT)` so the child is left as a zombie (not reaped) and
 /// its pid/pgid cannot be reused until `child.wait()` is called.
-pub(super) async fn wait_exited(child: &mut tokio::process::Child, pid: Option<u32>) -> std::io::Result<()> {
+pub(super) async fn wait_exited(
+    child: &mut tokio::process::Child,
+    pid: Option<u32>,
+) -> std::io::Result<()> {
     #[cfg(unix)]
     if let Some(pid) = pid {
         return tokio::task::spawn_blocking(move || loop {

@@ -34,7 +34,10 @@
 use std::num::NonZeroU32;
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
-use ring::{aead, pbkdf2, rand::{SecureRandom, SystemRandom}};
+use ring::{
+    aead, pbkdf2,
+    rand::{SecureRandom, SystemRandom},
+};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
@@ -75,11 +78,14 @@ const KDF: &str = "pbkdf2-hmac-sha256";
 const CIPHER: &str = "aes-256-gcm";
 
 /// Fixed, content-free error: never says *why* authentication failed.
-pub(crate) const OPEN_FAILED: &str = "cannot decrypt backup: wrong password or corrupted/tampered file";
+pub(crate) const OPEN_FAILED: &str =
+    "cannot decrypt backup: wrong password or corrupted/tampered file";
 
 pub(crate) fn check_password(password: &str) -> Result<(), String> {
     if password.chars().count() < MIN_PASSWORD_CHARS {
-        return Err(format!("password must be at least {MIN_PASSWORD_CHARS} characters"));
+        return Err(format!(
+            "password must be at least {MIN_PASSWORD_CHARS} characters"
+        ));
     }
     if password.len() > MAX_PASSWORD_BYTES {
         return Err("password is too long".into());
@@ -90,8 +96,15 @@ pub(crate) fn check_password(password: &str) -> Result<(), String> {
 fn derive(password: &str, salt: &[u8], iterations: u32) -> Result<aead::LessSafeKey, String> {
     let iterations = NonZeroU32::new(iterations).ok_or("invalid iteration count")?;
     let mut key = Zeroizing::new([0u8; 32]);
-    pbkdf2::derive(pbkdf2::PBKDF2_HMAC_SHA256, iterations, salt, password.as_bytes(), key.as_mut());
-    let unbound = aead::UnboundKey::new(&aead::AES_256_GCM, key.as_ref()).map_err(|_| "cannot create cipher key")?;
+    pbkdf2::derive(
+        pbkdf2::PBKDF2_HMAC_SHA256,
+        iterations,
+        salt,
+        password.as_bytes(),
+        key.as_mut(),
+    );
+    let unbound = aead::UnboundKey::new(&aead::AES_256_GCM, key.as_ref())
+        .map_err(|_| "cannot create cipher key")?;
     Ok(aead::LessSafeKey::new(unbound))
 }
 
@@ -106,7 +119,12 @@ fn aad(header: &[u8]) -> Vec<u8> {
 /// Largest sealed file a payload of `plain_len` bytes can produce: the
 /// DEFLATE output buffer bound, the length prefix, header and tag.
 pub(crate) fn sealed_bound(plain_len: usize) -> usize {
-    deflate_bound(plain_len) + LEN_PREFIX + MAGIC.len() + 4 + MAX_HEADER + aead::AES_256_GCM.tag_len()
+    deflate_bound(plain_len)
+        + LEN_PREFIX
+        + MAGIC.len()
+        + 4
+        + MAX_HEADER
+        + aead::AES_256_GCM.tag_len()
 }
 
 fn deflate_bound(n: usize) -> usize {
@@ -117,12 +135,16 @@ fn deflate_bound(n: usize) -> usize {
 /// `plain length (u64 BE) ‖ raw DEFLATE(plain)`, in a wiped buffer that
 /// is allocated once (no reallocation copies of the plaintext).
 pub(crate) fn compress(plain: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
-    use miniz_oxide::deflate::core::{compress as deflate, create_comp_flags_from_zip_params, CompressorOxide, TDEFLFlush, TDEFLStatus};
+    use miniz_oxide::deflate::core::{
+        compress as deflate, create_comp_flags_from_zip_params, CompressorOxide, TDEFLFlush,
+        TDEFLStatus,
+    };
     let mut out = Zeroizing::new(vec![0u8; LEN_PREFIX + deflate_bound(plain.len())]);
     out[..LEN_PREFIX].copy_from_slice(&(plain.len() as u64).to_be_bytes());
     // Level 6, negative window bits = raw DEFLATE (no zlib wrapper).
     let mut c = CompressorOxide::new(create_comp_flags_from_zip_params(6, -15, 0));
-    let (status, read, written) = deflate(&mut c, plain, &mut out[LEN_PREFIX..], TDEFLFlush::Finish);
+    let (status, read, written) =
+        deflate(&mut c, plain, &mut out[LEN_PREFIX..], TDEFLFlush::Finish);
     if status != TDEFLStatus::Done || read != plain.len() {
         return Err("cannot compress backup".into());
     }
@@ -136,7 +158,11 @@ fn decompress(packed: &[u8], max_plain: usize) -> Result<Zeroizing<Vec<u8>>, Str
     use miniz_oxide::inflate::core::{decompress as inflate, inflate_flags, DecompressorOxide};
     use miniz_oxide::inflate::TINFLStatus;
     let malformed = || "backup contents are malformed".to_string();
-    let len_bytes: [u8; LEN_PREFIX] = packed.get(..LEN_PREFIX).ok_or_else(malformed)?.try_into().unwrap();
+    let len_bytes: [u8; LEN_PREFIX] = packed
+        .get(..LEN_PREFIX)
+        .ok_or_else(malformed)?
+        .try_into()
+        .unwrap();
     let len = u64::from_be_bytes(len_bytes);
     if len > max_plain as u64 {
         return Err("backup contents exceed the size limit".into());
@@ -145,7 +171,13 @@ fn decompress(packed: &[u8], max_plain: usize) -> Result<Zeroizing<Vec<u8>>, Str
     let mut out = Zeroizing::new(vec![0u8; len]);
     let mut d = Box::<DecompressorOxide>::default();
     let stream = &packed[LEN_PREFIX..];
-    let (status, read, written) = inflate(&mut d, stream, &mut out, 0, inflate_flags::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF);
+    let (status, read, written) = inflate(
+        &mut d,
+        stream,
+        &mut out,
+        0,
+        inflate_flags::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF,
+    );
     if status != TINFLStatus::Done || read != stream.len() || written != len {
         return Err(malformed());
     }
@@ -159,7 +191,11 @@ pub(crate) fn seal(plain: &[u8], password: &str, iterations: u32) -> Result<Vec<
 }
 
 /// Encrypt the output of [`compress`] (a version 2 file).
-pub(crate) fn seal_packed(packed: &[u8], password: &str, iterations: u32) -> Result<Vec<u8>, String> {
+pub(crate) fn seal_packed(
+    packed: &[u8],
+    password: &str,
+    iterations: u32,
+) -> Result<Vec<u8>, String> {
     seal_version(packed, password, iterations, VERSION)
 }
 
@@ -170,7 +206,12 @@ pub(crate) fn seal_v1(plain: &[u8], password: &str, iterations: u32) -> Result<V
     seal_version(plain, password, iterations, VERSION_PLAIN)
 }
 
-fn seal_version(payload: &[u8], password: &str, iterations: u32, version: u32) -> Result<Vec<u8>, String> {
+fn seal_version(
+    payload: &[u8],
+    password: &str,
+    iterations: u32,
+    version: u32,
+) -> Result<Vec<u8>, String> {
     check_password(password)?;
     if !(MIN_ITERATIONS..=MAX_ITERATIONS).contains(&iterations) {
         return Err("iteration count out of range".into());
@@ -192,10 +233,16 @@ fn seal_version(payload: &[u8], password: &str, iterations: u32, version: u32) -
     })
     .map_err(|_| "cannot encode header")?;
     let key = derive(password, &salt, iterations)?;
-    let mut buf = Zeroizing::new(Vec::with_capacity(payload.len() + aead::AES_256_GCM.tag_len()));
+    let mut buf = Zeroizing::new(Vec::with_capacity(
+        payload.len() + aead::AES_256_GCM.tag_len(),
+    ));
     buf.extend_from_slice(payload);
-    key.seal_in_place_append_tag(aead::Nonce::assume_unique_for_key(nonce), aead::Aad::from(aad(&header)), &mut *buf)
-        .map_err(|_| "encryption failed")?;
+    key.seal_in_place_append_tag(
+        aead::Nonce::assume_unique_for_key(nonce),
+        aead::Aad::from(aad(&header)),
+        &mut *buf,
+    )
+    .map_err(|_| "encryption failed")?;
     let mut out = aad(&header);
     out.extend_from_slice(&buf);
     Ok(out)
@@ -204,7 +251,11 @@ fn seal_version(payload: &[u8], password: &str, iterations: u32, version: u32) -
 /// Authenticate, decrypt and (version 2) decompress a bundle into at most
 /// `max_plain` bytes. The returned buffer is wiped on drop.
 #[cfg(test)]
-pub(crate) fn open(data: &[u8], password: &str, max_plain: usize) -> Result<Zeroizing<Vec<u8>>, String> {
+pub(crate) fn open(
+    data: &[u8],
+    password: &str,
+    max_plain: usize,
+) -> Result<Zeroizing<Vec<u8>>, String> {
     open_with(data, password, max_plain, &mut |_| {})
 }
 
@@ -216,14 +267,19 @@ pub(crate) fn open_with(
     progress: &mut dyn FnMut(super::Phase),
 ) -> Result<Zeroizing<Vec<u8>>, String> {
     let rest = data.strip_prefix(MAGIC).ok_or("not a nanopi backup file")?;
-    let len_bytes: [u8; 4] = rest.get(..4).ok_or("truncated backup header")?.try_into().unwrap();
+    let len_bytes: [u8; 4] = rest
+        .get(..4)
+        .ok_or("truncated backup header")?
+        .try_into()
+        .unwrap();
     let len = u32::from_be_bytes(len_bytes) as usize;
     if len == 0 || len > MAX_HEADER {
         return Err("invalid backup header".into());
     }
     let header_bytes = rest.get(4..4 + len).ok_or("truncated backup header")?;
     let body = &rest[4 + len..];
-    let header: Header = serde_json::from_slice(header_bytes).map_err(|_| "invalid backup header")?;
+    let header: Header =
+        serde_json::from_slice(header_bytes).map_err(|_| "invalid backup header")?;
     if header.format != FORMAT {
         return Err("not a nanopi backup file".into());
     }
@@ -239,7 +295,9 @@ pub(crate) fn open_with(
     if !(MIN_ITERATIONS..=MAX_ITERATIONS).contains(&header.iterations) {
         return Err("backup KDF iteration count is outside the accepted range".into());
     }
-    let salt = B64.decode(header.salt.as_bytes()).map_err(|_| "invalid backup header")?;
+    let salt = B64
+        .decode(header.salt.as_bytes())
+        .map_err(|_| "invalid backup header")?;
     if !(SALT_LEN..=64).contains(&salt.len()) {
         return Err("invalid backup header".into());
     }
@@ -258,7 +316,11 @@ pub(crate) fn open_with(
     let key = derive(password, &salt, header.iterations)?;
     let mut buf = Zeroizing::new(body.to_vec());
     let plain_len = key
-        .open_in_place(aead::Nonce::assume_unique_for_key(nonce), aead::Aad::from(aad(header_bytes)), buf.as_mut_slice())
+        .open_in_place(
+            aead::Nonce::assume_unique_for_key(nonce),
+            aead::Aad::from(aad(header_bytes)),
+            buf.as_mut_slice(),
+        )
         .map_err(|_| OPEN_FAILED)?
         .len();
     buf.truncate(plain_len);

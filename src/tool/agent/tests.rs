@@ -15,8 +15,10 @@ fn test_plan() -> crate::agent::brief::DispatchPlan {
 fn with_contract(mut v: Value) -> Value {
     fn fill(it: &mut Value) {
         if let Some(o) = it.as_object_mut() {
-            o.entry("goals").or_insert_with(|| json!([{"goal": "do the task", "acceptance": "it is done"}]));
-            o.entry("plan").or_insert_with(|| json!({"steps": [{"text": "do it", "goal": 1}]}));
+            o.entry("goals")
+                .or_insert_with(|| json!([{"goal": "do the task", "acceptance": "it is done"}]));
+            o.entry("plan")
+                .or_insert_with(|| json!({"steps": [{"text": "do it", "goal": 1}]}));
         }
     }
     if v.get("task").is_some() {
@@ -36,11 +38,23 @@ fn with_contract(mut v: Value) -> Value {
 fn brief_fixture(dir: &Path) {
     use crate::agent::brief::{render_brief_with_meta, BriefMeta, BriefSpec};
     std::fs::create_dir_all(dir).unwrap();
-    let spec = BriefSpec { task: "t".into(), role: None, tools: vec![], model: None, plan: None };
+    let spec = BriefSpec {
+        task: "t".into(),
+        role: None,
+        tools: vec![],
+        model: None,
+        plan: None,
+    };
     let meta = BriefMeta {
-        route: Default::default(), id: "a1".into(), state: "running".into(),
-        started: "2026-10-04T10:00:00+08:00".into(), parent: "run".into(),
-        label: None, worktree: None, branch: None, name: None,
+        route: Default::default(),
+        id: "a1".into(),
+        state: "running".into(),
+        started: "2026-10-04T10:00:00+08:00".into(),
+        parent: "run".into(),
+        label: None,
+        worktree: None,
+        branch: None,
+        name: None,
     };
     std::fs::write(dir.join("brief.md"), render_brief_with_meta(&spec, &meta)).unwrap();
 }
@@ -49,7 +63,10 @@ fn brief_fixture(dir: &Path) {
 fn concurrent_worktree_outcome_and_state_both_survive() {
     let tmp = tempfile::tempdir().unwrap();
     let wt = crate::worktree::Worktree {
-        path: tmp.path().join("wt"), branch: "b".into(), base: "base".into(), repo_root: tmp.path().into(),
+        path: tmp.path().join("wt"),
+        branch: "b".into(),
+        base: "base".into(),
+        repo_root: tmp.path().into(),
     };
     for round in 0..20 {
         let dir = tmp.path().join("run").join(format!("a{round}"));
@@ -58,7 +75,12 @@ fn concurrent_worktree_outcome_and_state_both_survive() {
         std::thread::scope(|s| {
             s.spawn(|| {
                 barrier.wait();
-                record_worktree_outcome(&dir, &wt, &crate::worktree::WorktreeOutcome::Removed, None);
+                record_worktree_outcome(
+                    &dir,
+                    &wt,
+                    &crate::worktree::WorktreeOutcome::Removed,
+                    None,
+                );
             });
             s.spawn(|| {
                 barrier.wait();
@@ -72,12 +94,19 @@ fn concurrent_worktree_outcome_and_state_both_survive() {
         let brief = std::fs::read_to_string(dir.join("brief.md")).unwrap();
         let get = |k| crate::agent::brief::front_matter_get(&brief, k);
         assert_eq!(get("state").as_deref(), Some("completed"), "{brief}");
-        assert_eq!(get("worktree_outcome").as_deref(), Some(crate::worktree::WorktreeOutcome::Removed.key()), "{brief}");
+        assert_eq!(
+            get("worktree_outcome").as_deref(),
+            Some(crate::worktree::WorktreeOutcome::Removed.key()),
+            "{brief}"
+        );
         assert_eq!(get("difficulty").as_deref(), Some("hard"), "{brief}");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(dir.join("brief.md")).unwrap().permissions().mode();
+            let mode = std::fs::metadata(dir.join("brief.md"))
+                .unwrap()
+                .permissions()
+                .mode();
             assert_eq!(mode & 0o777, 0o600);
         }
     }
@@ -93,11 +122,20 @@ fn write_private_creates_and_replaces_with_mode_0600() {
     std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
     write_private(&p, "new").unwrap();
     assert_eq!(std::fs::read_to_string(&p).unwrap(), "new");
-    assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+    assert_eq!(
+        std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
     let fresh = tmp.path().join("fresh.md");
     write_private(&fresh, "x").unwrap();
-    assert_eq!(std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o777, 0o600);
-    let names: Vec<_> = std::fs::read_dir(tmp.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert_eq!(
+        std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let names: Vec<_> = std::fs::read_dir(tmp.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
     assert_eq!(names.len(), 2, "{names:?}");
 }
 
@@ -107,7 +145,10 @@ fn prepare_run_and_prepare_continue_strip_nanopi_run_id_from_child_env() {
     let reg = AgentRegistry::new(&crate::config::AgentConfig::default());
     let l = Launcher {
         registry: reg,
-        spec: ChildLaunchSpec { parent: Some(endpoint_fixture("M")), ..Default::default() },
+        spec: ChildLaunchSpec {
+            parent: Some(endpoint_fixture("M")),
+            ..Default::default()
+        },
         program: ChildProgram {
             program: PathBuf::from("true"),
             leading_args: Vec::new(),
@@ -125,14 +166,17 @@ fn prepare_run_and_prepare_continue_strip_nanopi_run_id_from_child_env() {
     let prepared = prepare_run(&l, &agent, "task", tmp.path(), None, None, None).unwrap();
     let envs: Vec<_> = prepared.command.as_std().get_envs().collect();
     assert!(
-        envs.iter().any(|(k, v)| *k == "NANOPI_RUN_ID" && v.is_none()),
+        envs.iter()
+            .any(|(k, v)| *k == "NANOPI_RUN_ID" && v.is_none()),
         "{envs:?}"
     );
 
     let continued = prepare_continue(&l, &prepared.id, &prepared.dir, tmp.path()).unwrap();
     let envs2: Vec<_> = continued.command.as_std().get_envs().collect();
     assert!(
-        envs2.iter().any(|(k, v)| *k == "NANOPI_RUN_ID" && v.is_none()),
+        envs2
+            .iter()
+            .any(|(k, v)| *k == "NANOPI_RUN_ID" && v.is_none()),
         "{envs2:?}"
     );
 }
@@ -142,8 +186,14 @@ fn o6_legacy_continuation_refuses_a_different_model_or_account() {
     let tmp = tempfile::tempdir().unwrap();
     let mut l = Launcher {
         registry: AgentRegistry::new(&crate::config::AgentConfig::default()),
-        spec: ChildLaunchSpec { parent: Some(endpoint_fixture("original")), ..Default::default() },
-        program: ChildProgram { program: PathBuf::from("true"), leading_args: Vec::new() },
+        spec: ChildLaunchSpec {
+            parent: Some(endpoint_fixture("original")),
+            ..Default::default()
+        },
+        program: ChildProgram {
+            program: PathBuf::from("true"),
+            leading_args: Vec::new(),
+        },
     };
     let p = prepare_run(&l, &agent_fixture(), "task", tmp.path(), None, None, None).unwrap();
     let check = |l: &Launcher| prepare_continue(l, &p.id, &p.dir, tmp.path());
@@ -164,31 +214,75 @@ fn dispatch_plan_is_written_and_survives_continuation() {
     let tmp = tempfile::tempdir().unwrap();
     let l = Launcher {
         registry: AgentRegistry::new(&crate::config::AgentConfig::default()),
-        spec: ChildLaunchSpec { parent: Some(endpoint_fixture("original")), ..Default::default() },
-        program: ChildProgram { program: PathBuf::from("true"), leading_args: Vec::new() },
+        spec: ChildLaunchSpec {
+            parent: Some(endpoint_fixture("original")),
+            ..Default::default()
+        },
+        program: ChildProgram {
+            program: PathBuf::from("true"),
+            leading_args: Vec::new(),
+        },
     };
     let plan = crate::agent::brief::plan_from_value(&json!({
         "goals": [{"goal": "fix the bug", "acceptance": "tests pass"}],
         "plan": {"steps": (["inspect", "fix", "test", "lint", "report"].map(|t| json!({"text": t, "goal": 1}))),
                  "estimated_calls": {"min": 3, "max": 6}}
     }), "").unwrap();
-    let p = prepare_routed_run(&l, &agent_fixture(), "task", tmp.path(), None, None, None, None, Some(&plan))
-        .unwrap();
+    let p = prepare_routed_run(
+        &l,
+        &agent_fixture(),
+        "task",
+        tmp.path(),
+        None,
+        None,
+        None,
+        None,
+        Some(&plan),
+    )
+    .unwrap();
     let brief = std::fs::read_to_string(p.dir.join("brief.md")).unwrap();
-    assert!(brief.contains("## Goals\n\n1. fix the bug\n   Acceptance: tests pass"), "{brief}");
-    assert!(brief.contains("## Steps") && brief.contains("3. test (goal 1)"), "{brief}");
-    assert!(brief.contains("Estimated model calls: 3–6 — an estimate"), "{brief}");
-    assert_eq!(crate::agent::brief::front_matter_get(&brief, "difficulty").as_deref(), Some("medium"));
+    assert!(
+        brief.contains("## Goals\n\n1. fix the bug\n   Acceptance: tests pass"),
+        "{brief}"
+    );
+    assert!(
+        brief.contains("## Steps") && brief.contains("3. test (goal 1)"),
+        "{brief}"
+    );
+    assert!(
+        brief.contains("Estimated model calls: 3–6 — an estimate"),
+        "{brief}"
+    );
+    assert_eq!(
+        crate::agent::brief::front_matter_get(&brief, "difficulty").as_deref(),
+        Some("medium")
+    );
     assert_eq!(crate::agent::brief::load_plan(&p.dir).as_ref(), Some(&plan));
-    assert_eq!(crate::agent::brief::load_plan(&p.dir).unwrap().step_texts(), ["inspect", "fix", "test", "lint", "report"]);
+    assert_eq!(
+        crate::agent::brief::load_plan(&p.dir).unwrap().step_texts(),
+        ["inspect", "fix", "test", "lint", "report"]
+    );
     prepare_continue(&l, &p.id, &p.dir, tmp.path()).unwrap();
     assert_eq!(crate::agent::brief::load_plan(&p.dir), Some(plan));
 
-    let q = prepare_routed_run(&l, &agent_fixture(), "task", tmp.path(), None, None, None, None, None)
-        .unwrap();
+    let q = prepare_routed_run(
+        &l,
+        &agent_fixture(),
+        "task",
+        tmp.path(),
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
     assert!(!q.dir.join(crate::agent::brief::PLAN_FILE).exists());
     let brief = std::fs::read_to_string(q.dir.join("brief.md")).unwrap();
-    assert!(!brief.contains("## Steps") && !brief.contains("difficulty:"), "{brief}");
+    assert!(
+        !brief.contains("## Steps") && !brief.contains("difficulty:"),
+        "{brief}"
+    );
     assert!(crate::agent::brief::load_plan(&q.dir).is_none());
 }
 
@@ -206,22 +300,44 @@ fn unrouted_dispatch_checks_the_parent_or_pinned_model() {
     let tmp = tempfile::tempdir().unwrap();
     let launcher = |model: &str| Launcher {
         registry: AgentRegistry::new(&crate::config::AgentConfig::default()),
-        spec: ChildLaunchSpec { parent: Some(endpoint_fixture(model)), ..Default::default() },
-        program: ChildProgram { program: PathBuf::from("true"), leading_args: Vec::new() },
+        spec: ChildLaunchSpec {
+            parent: Some(endpoint_fixture(model)),
+            ..Default::default()
+        },
+        program: ChildProgram {
+            program: PathBuf::from("true"),
+            leading_args: Vec::new(),
+        },
     };
     let run = |l: &Launcher, agent: &AgentConfig, n: usize| {
-        prepare_routed_run(l, agent, "task", tmp.path(), None, None, None, None, Some(&contract(n)))
+        prepare_routed_run(
+            l,
+            agent,
+            "task",
+            tmp.path(),
+            None,
+            None,
+            None,
+            None,
+            Some(&contract(n)),
+        )
     };
     let plain = launcher("plain-model");
     assert!(run(&plain, &agent_fixture(), 8).is_ok());
     let err = run(&plain, &agent_fixture(), 9).err().unwrap().content;
-    assert!(err.contains("highest difficulty available now is medium (at most 8 steps"), "{err}");
+    assert!(
+        err.contains("highest difficulty available now is medium (at most 8 steps"),
+        "{err}"
+    );
     assert!(err.contains("chain") && err.contains("parallel"), "{err}");
     assert!(run(&launcher("claude-opus-5-5"), &agent_fixture(), 12).is_ok());
     // An inline model below the task is refused even on a frontier parent.
     let mut pinned = agent_fixture();
     pinned.model = Some("plain-model".into());
-    let err = run(&launcher("claude-opus-5-5"), &pinned, 9).err().unwrap().content;
+    let err = run(&launcher("claude-opus-5-5"), &pinned, 9)
+        .err()
+        .unwrap()
+        .content;
     assert!(err.contains("plain-model takes at most medium"), "{err}");
 }
 
@@ -246,26 +362,53 @@ fn cap_report_truncates_at_8kb_with_path_note() {
 /// submitted steps, its state and k/N; the parent's cap still applies.
 #[test]
 fn ensure_report_stitches_partial_steps_and_cap_still_applies() {
-    for (state, why) in [(AgentState::Stopped, "stopped by parent"), (AgentState::Failed, "provider down")] {
+    for (state, why) in [
+        (AgentState::Stopped, "stopped by parent"),
+        (AgentState::Failed, "provider down"),
+    ] {
         let dir = tempfile::tempdir().unwrap();
-        let plan = crate::agent::brief::plan_from_value(&json!({
-            "goals": [{"goal": "g", "acceptance": "a"}],
-            "plan": {"steps": [{"text": "one", "goal": 1}, {"text": "two", "goal": 1}]}
-        }), "").unwrap();
+        let plan = crate::agent::brief::plan_from_value(
+            &json!({
+                "goals": [{"goal": "g", "acceptance": "a"}],
+                "plan": {"steps": [{"text": "one", "goal": 1}, {"text": "two", "goal": 1}]}
+            }),
+            "",
+        )
+        .unwrap();
         crate::agent::brief::write_plan(dir.path(), &plan).unwrap();
         std::fs::create_dir(dir.path().join("steps")).unwrap();
-        std::fs::write(dir.path().join("steps/01.md"),
-            "# Step 1: one\n\nCompleted: 2026-12-10T06:00:00.000Z\n\n## Summary\n\nfirst done\n").unwrap();
+        std::fs::write(
+            dir.path().join("steps/01.md"),
+            "# Step 1: one\n\nCompleted: 2026-12-10T06:00:00.000Z\n\n## Summary\n\nfirst done\n",
+        )
+        .unwrap();
         let reason = format!("{} {why}", "x".repeat(PARENT_REPORT_CAP));
         ensure_report(dir.path(), "a1", state, &reason);
         let path = dir.path().join("report.md");
         let report = std::fs::read_to_string(&path).unwrap();
-        assert_eq!(crate::agent::brief::front_matter_get(&report, "state").as_deref(), Some(state.as_str()));
-        assert!(report.contains(&format!("State: {} · Completed 1/2.", state.as_str())), "{report}");
-        assert!(report.contains("- Step 1: one — [submitted](steps/01.md)") && report.contains("- Step 2: two — incomplete"), "{report}");
-        assert!(report.contains("first done") && report.trim_end().ends_with(why), "{report}");
+        assert_eq!(
+            crate::agent::brief::front_matter_get(&report, "state").as_deref(),
+            Some(state.as_str())
+        );
+        assert!(
+            report.contains(&format!("State: {} · Completed 1/2.", state.as_str())),
+            "{report}"
+        );
+        assert!(
+            report.contains("- Step 1: one — [submitted](steps/01.md)")
+                && report.contains("- Step 2: two — incomplete"),
+            "{report}"
+        );
+        assert!(
+            report.contains("first done") && report.trim_end().ends_with(why),
+            "{report}"
+        );
         let capped = cap_report(report, &path);
-        assert!(capped.len() < PARENT_REPORT_CAP + 200 && capped.contains("report truncated"), "{}", capped.len());
+        assert!(
+            capped.len() < PARENT_REPORT_CAP + 200 && capped.contains("report truncated"),
+            "{}",
+            capped.len()
+        );
     }
 }
 
@@ -289,15 +432,28 @@ fn roster_and_all_schema_shapes_share_exactly_the_same_ids() {
     let mut spec = ChildLaunchSpec::default();
     spec.configure(home.path(), store, &cfg, ep);
     let r = spec.routing.clone().unwrap();
-    let tool = AgentTool { spec: Some(spec), ..Default::default() };
+    let tool = AgentTool {
+        spec: Some(spec),
+        ..Default::default()
+    };
     let schema = tool.spec().parameters;
     let p = &schema["properties"];
     // Profile routing picks worker models in code: no model field at all.
-    for p in [p, &p["tasks"]["items"]["properties"], &p["chain"]["items"]["properties"]] {
-        assert!(p.get("model").is_none() && p.get("model_reason").is_none(), "{p}");
+    for p in [
+        p,
+        &p["tasks"]["items"]["properties"],
+        &p["chain"]["items"]["properties"],
+    ] {
+        assert!(
+            p.get("model").is_none() && p.get("model_reason").is_none(),
+            "{p}"
+        );
     }
     let prompt = crate::agent::system_prompt::worker_roster(&r);
-    let ids: Vec<_> = prompt.lines().filter_map(|l| l.strip_prefix('`')?.split_once("` | ").map(|(id, _)| id)).collect();
+    let ids: Vec<_> = prompt
+        .lines()
+        .filter_map(|l| l.strip_prefix('`')?.split_once("` | ").map(|(id, _)| id))
+        .collect();
     assert_eq!(ids, r.ids());
     assert!(!prompt.contains("fixture-alpha") && !prompt.contains("127.0.0.1"));
 }
@@ -308,7 +464,13 @@ fn pool_refresh_replaces_roster_for_future_launches_not_existing_snapshots() {
     let mut spec = ChildLaunchSpec::default();
     spec.configure(home.path(), store.clone(), &cfg, ep.clone());
     let running = spec.clone();
-    cfg.workers.as_mut().unwrap().pool.as_mut().unwrap().retain(|r| r.to_string() != "beta/org/custom");
+    cfg.workers
+        .as_mut()
+        .unwrap()
+        .pool
+        .as_mut()
+        .unwrap()
+        .retain(|r| r.to_string() != "beta/org/custom");
     spec.configure(home.path(), store, &cfg, ep);
     let new = spec.routing.as_ref().unwrap();
     let old = running.routing.as_ref().unwrap();
@@ -327,17 +489,28 @@ fn orchestrator_only_pool_offers_no_enum_and_roster_says_own_model() {
     let mut spec = ChildLaunchSpec::default();
     spec.configure(home.path(), store.clone(), &cfg, ep.clone());
     let r = spec.routing.clone().unwrap();
-    let tool = AgentTool { spec: Some(spec), ..Default::default() };
+    let tool = AgentTool {
+        spec: Some(spec),
+        ..Default::default()
+    };
     assert!(tool.spec().parameters["properties"].get("model").is_none());
     let roster = crate::agent::system_prompt::worker_roster(&r);
-    assert!(roster.contains("`alpha/gpt-5.4`, your own model") && !roster.contains(" | "), "{roster}");
+    assert!(
+        roster.contains("`alpha/gpt-5.4`, your own model") && !roster.contains(" | "),
+        "{roster}"
+    );
     // With a pool: the roster is listed, but the orchestrator never picks.
     cfg.workers.as_mut().unwrap().pool = Some(vec!["beta/claude-sonnet-4-5".parse().unwrap()]);
     let mut spec = ChildLaunchSpec::default();
     spec.configure(home.path(), store, &cfg, ep);
     let r = spec.routing.clone().unwrap();
     let roster = crate::agent::system_prompt::worker_roster(&r);
-    assert!(roster.contains("`beta/claude-sonnet-4-5` |") && roster.contains("Fixed routing") && roster.contains("You do not choose worker models"), "{roster}");
+    assert!(
+        roster.contains("`beta/claude-sonnet-4-5` |")
+            && roster.contains("Fixed routing")
+            && roster.contains("You do not choose worker models"),
+        "{roster}"
+    );
 }
 
 #[test]
@@ -345,12 +518,29 @@ fn child_injects_only_selected_credential_and_strips_account_env_names() {
     let (home, store, cfg, ep) = crate::worker_routing::tests::fixture();
     let mut spec = ChildLaunchSpec::default();
     spec.configure(home.path(), store, &cfg, ep.clone());
-    let (routed, _) = spec.routing.as_ref().unwrap().resolve(&ep, Difficulty::Easy, "worker", None,
-        Some("beta/org/custom"), None, crate::worker_routing::tests::key).unwrap();
+    let (routed, _) = spec
+        .routing
+        .as_ref()
+        .unwrap()
+        .resolve(
+            &ep,
+            Difficulty::Easy,
+            "worker",
+            None,
+            Some("beta/org/custom"),
+            None,
+            crate::worker_routing::tests::key,
+        )
+        .unwrap();
     let mut cmd = Command::new("unused");
-    cmd.env("ALPHA_TEST_TOKEN", "fixture-alpha").env("BETA_TEST_TOKEN", "fixture-beta");
+    cmd.env("ALPHA_TEST_TOKEN", "fixture-alpha")
+        .env("BETA_TEST_TOKEN", "fixture-beta");
     configure_child_env(&mut cmd, &spec, Some(&routed), "a1");
-    let env: std::collections::BTreeMap<_, _> = cmd.as_std().get_envs().map(|(k,v)| (k.to_str().unwrap(), v.map(|v| v.to_str().unwrap()))).collect();
+    let env: std::collections::BTreeMap<_, _> = cmd
+        .as_std()
+        .get_envs()
+        .map(|(k, v)| (k.to_str().unwrap(), v.map(|v| v.to_str().unwrap())))
+        .collect();
     assert_eq!(env["ALPHA_TEST_TOKEN"], None);
     assert_eq!(env["BETA_TEST_TOKEN"], None);
     assert_eq!(env["OPENAI_API_KEY"], Some("fixture-beta"));
@@ -368,8 +558,22 @@ async fn out_of_pool_is_soft_and_does_not_reserve_an_agent() {
     let reg = AgentRegistry::new(&Default::default());
     let tool = AgentTool::with_parts(reg.clone(), spec, ChildProgram::default());
     for model in ["beta/not-allowed", "beta/org/custom"] {
-        let out = tool.execute(with_contract(json!({"task":"test", "model":model})), &ToolContext { cwd: home.path().into() }).await.unwrap();
-        assert!(out.is_error && out.content.contains("`model` is not accepted") && out.content.contains("[workers.overrides]"), "{}", out.content);
+        let out = tool
+            .execute(
+                with_contract(json!({"task":"test", "model":model})),
+                &ToolContext {
+                    cwd: home.path().into(),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            out.is_error
+                && out.content.contains("`model` is not accepted")
+                && out.content.contains("[workers.overrides]"),
+            "{}",
+            out.content
+        );
     }
     assert!(reg.snapshot().is_empty());
 }
@@ -377,9 +581,18 @@ async fn out_of_pool_is_soft_and_does_not_reserve_an_agent() {
 #[test]
 fn description_puts_repeated_verification_last_and_keeps_small_briefs_short() {
     let d = AgentTool::default().spec().description;
-    assert!(d.contains("only in the last step") && d.contains("diff --check"), "{d}");
-    assert!(d.contains("small task's brief short") && d.contains("one edit then one check"), "{d}");
-    assert!(d.contains("within 30 minutes") && d.contains("`step_overdue`") && d.contains("redispatch"), "{d}");
+    assert!(
+        d.contains("only in the last step") && d.contains("diff --check"),
+        "{d}"
+    );
+    assert!(
+        d.contains("small task's brief short") && d.contains("one edit then one check"),
+        "{d}"
+    );
+    assert!(
+        d.contains("within 30 minutes") && d.contains("`step_overdue`") && d.contains("redispatch"),
+        "{d}"
+    );
 }
 
 /// Report contract (steps are the ledger, the report is the conclusion):
@@ -388,35 +601,71 @@ fn description_puts_repeated_verification_last_and_keeps_small_briefs_short() {
 #[test]
 fn description_states_the_four_section_report_and_final_marker() {
     let d = AgentTool::default().spec().description;
-    assert!(d.contains("steps are the ledger, the report is the conclusion"), "{d}");
+    assert!(
+        d.contains("steps are the ledger, the report is the conclusion"),
+        "{d}"
+    );
     assert!(d.contains("exactly four sections"), "{d}");
-    assert!(d.contains("per-goal verdict: met or unmet with evidence"), "{d}");
+    assert!(
+        d.contains("per-goal verdict: met or unmet with evidence"),
+        "{d}"
+    );
     assert!(d.contains("final verification's real exit code"), "{d}");
-    assert!(d.contains("files changed; deviations from the brief; open issues"), "{d}");
-    assert!(d.contains("never repeating details a step summary already records"), "{d}");
+    assert!(
+        d.contains("files changed; deviations from the brief; open issues"),
+        "{d}"
+    );
+    assert!(
+        d.contains("never repeating details a step summary already records"),
+        "{d}"
+    );
     assert!(d.contains("at most 40 lines"), "{d}");
     assert!(d.contains("no checklist"), "{d}");
-    assert!(d.contains("may end its last `step_done` summary with a lone line `final`"), "{d}");
+    assert!(
+        d.contains("may end its last `step_done` summary with a lone line `final`"),
+        "{d}"
+    );
     assert!(d.contains("counts as the final report"), "{d}");
-    assert!(d.contains("More than one goal, any deviation, or an interruption still requires the full report"), "{d}");
+    assert!(
+        d.contains(
+            "More than one goal, any deviation, or an interruption still requires the full report"
+        ),
+        "{d}"
+    );
 }
 
 #[test]
 fn worker_gets_its_own_cargo_target_dir_unless_the_user_set_one() {
     let dir = Path::new("/x/.nanopi/agents/20261210-225424-9caa115c/a4");
     let own = worker_cargo_target_dir(None, dir, "a4").unwrap();
-    assert_eq!(own, std::env::temp_dir().join("nanopi-target-20261210-225424-9caa115c-a4"));
+    assert_eq!(
+        own,
+        std::env::temp_dir().join("nanopi-target-20261210-225424-9caa115c-a4")
+    );
     let other = worker_cargo_target_dir(None, &dir.with_file_name("a5"), "a5").unwrap();
     assert_ne!(own, other);
-    assert_eq!(worker_cargo_target_dir(Some(std::ffi::OsStr::new("")), dir, "a4"), Some(own.clone()));
-    assert_eq!(worker_cargo_target_dir(Some(std::ffi::OsStr::new("/mine")), dir, "a4"), None);
+    assert_eq!(
+        worker_cargo_target_dir(Some(std::ffi::OsStr::new("")), dir, "a4"),
+        Some(own.clone())
+    );
+    assert_eq!(
+        worker_cargo_target_dir(Some(std::ffi::OsStr::new("/mine")), dir, "a4"),
+        None
+    );
 
     // Applied to the spawned command; the user's value is never overridden.
     let mut cmd = Command::new("unused");
     set_worker_cargo_target_dir(&mut cmd, dir, "a4");
-    let got = cmd.as_std().get_envs().find(|(k, _)| *k == "CARGO_TARGET_DIR").and_then(|(_, v)| v.map(PathBuf::from));
+    let got = cmd
+        .as_std()
+        .get_envs()
+        .find(|(k, _)| *k == "CARGO_TARGET_DIR")
+        .and_then(|(_, v)| v.map(PathBuf::from));
     match std::env::var_os("CARGO_TARGET_DIR").filter(|v| !v.is_empty()) {
-        Some(_) => assert_eq!(got, None, "user CARGO_TARGET_DIR must be inherited, not overridden"),
+        Some(_) => assert_eq!(
+            got, None,
+            "user CARGO_TARGET_DIR must be inherited, not overridden"
+        ),
         None => assert_eq!(got, Some(own)),
     }
 }
@@ -446,13 +695,25 @@ fn spec_schema_exposes_inline_overrides_and_optional_agent() {
 
     for list in ["tasks", "chain"] {
         let item_props = &props[list]["items"]["properties"];
-        for key in ["agent", "task", "cwd", "role", "tools", "model", "description", "plan"] {
+        for key in [
+            "agent",
+            "task",
+            "cwd",
+            "role",
+            "tools",
+            "model",
+            "description",
+            "plan",
+        ] {
             assert!(
                 item_props[key].is_object(),
                 "missing {list} item property {key}"
             );
         }
-        assert_eq!(props[list]["items"]["required"], json!(["task", "goals", "plan"]));
+        assert_eq!(
+            props[list]["items"]["required"],
+            json!(["task", "goals", "plan"])
+        );
         assert!(item_props["goals"].is_object() && item_props.get("difficulty").is_none());
     }
 
@@ -543,7 +804,9 @@ fn substitute_previous_replaces_all_occurrences() {
 #[test]
 fn parse_items_validates_shape() {
     let items = parse_items(
-        &with_contract(json!([{"agent": "a", "task": "t"}, {"agent": "b", "task": "u", "cwd": "sub"}])),
+        &with_contract(
+            json!([{"agent": "a", "task": "t"}, {"agent": "b", "task": "u", "cwd": "sub"}]),
+        ),
         "tasks",
     )
     .unwrap();
@@ -568,31 +831,59 @@ fn parse_item_requires_goals_and_plan_in_every_mode() {
         "plan": {"steps": [{"text": "read", "goal": 1}, {"text": "test", "goal": 1}], "estimated_calls": {"min": 2, "max": 4}}
     }), "").unwrap();
     assert_eq!(item.plan.step_texts(), ["read", "test"]);
-    assert_eq!(item.plan.estimated_calls.and_then(|e| e.range()), Some((2, 4)));
+    assert_eq!(
+        item.plan.estimated_calls.and_then(|e| e.range()),
+        Some((2, 4))
+    );
     assert_eq!(item.difficulty(), Difficulty::Easy);
 
     // Missing in any of the three modes is refused.
     for (args, key) in [
         (json!({"task": "t"}), "`goals`"),
         (json!({"tasks": [{"task": "t"}]}), "`tasks[0].goals`"),
-        (json!({"chain": [{"task": "t", "goals": [{"goal": "g", "acceptance": "a"}]}]}), "`chain[0].plan`"),
+        (
+            json!({"chain": [{"task": "t", "goals": [{"goal": "g", "acceptance": "a"}]}]}),
+            "`chain[0].plan`",
+        ),
     ] {
         let err = match args.get("tasks").or(args.get("chain")) {
-            Some(list) => parse_items(list, if args.get("tasks").is_some() { "tasks" } else { "chain" }).unwrap_err(),
+            Some(list) => parse_items(
+                list,
+                if args.get("tasks").is_some() {
+                    "tasks"
+                } else {
+                    "chain"
+                },
+            )
+            .unwrap_err(),
             None => parse_item(&args, "").unwrap_err(),
         };
         assert!(err.starts_with(key), "{err}");
     }
-    let err = parse_item(&with_contract(json!({"task": "t", "difficulty": "hard"})), "tasks[1]").unwrap_err();
-    assert!(err.contains("tasks[1].difficulty") && err.contains("plan steps"), "{err}");
-    let err = parse_item(&with_contract(json!({"task": "t", "plan": {"steps": []}})), "tasks[1]").unwrap_err();
+    let err = parse_item(
+        &with_contract(json!({"task": "t", "difficulty": "hard"})),
+        "tasks[1]",
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("tasks[1].difficulty") && err.contains("plan steps"),
+        "{err}"
+    );
+    let err = parse_item(
+        &with_contract(json!({"task": "t", "plan": {"steps": []}})),
+        "tasks[1]",
+    )
+    .unwrap_err();
     assert!(err.starts_with("`tasks[1].plan.steps`"), "{err}");
     let err = parse_item(
         &with_contract(json!({"task": "t", "plan": {"steps": [{"text": "a", "goal": 1}], "estimated_calls": {"min": 0}}})),
         "",
     )
     .unwrap_err();
-    assert!(err.contains("`plan.estimated_calls.min` must be a positive integer"), "{err}");
+    assert!(
+        err.contains("`plan.estimated_calls.min` must be a positive integer"),
+        "{err}"
+    );
 }
 
 /// Over-limit contracts are refused by the tool before anything spawns,
@@ -602,25 +893,57 @@ async fn the_tool_refuses_over_limit_contracts() {
     let tool = AgentTool::with_parts(
         AgentRegistry::new(&crate::config::AgentConfig::default()),
         ChildLaunchSpec::default(),
-        ChildProgram { program: PathBuf::from("true"), leading_args: Vec::new() },
+        ChildProgram {
+            program: PathBuf::from("true"),
+            leading_args: Vec::new(),
+        },
     );
-    let ctx = ToolContext { cwd: std::env::temp_dir() };
-    let goals = |n: usize| json!((0..n).map(|i| json!({"goal": format!("g{i}"), "acceptance": "a"})).collect::<Vec<_>>());
+    let ctx = ToolContext {
+        cwd: std::env::temp_dir(),
+    };
+    let goals = |n: usize| {
+        json!((0..n)
+            .map(|i| json!({"goal": format!("g{i}"), "acceptance": "a"}))
+            .collect::<Vec<_>>())
+    };
     let steps = |n: usize, g: usize| json!({"steps": (0..n).map(|i| json!({"text": format!("s{i}"), "goal": g})).collect::<Vec<_>>()});
     for (args, want) in [
-        (json!({"task": "t", "goals": goals(0), "plan": steps(1, 1)}), "goals"),
-        (json!({"task": "t", "goals": goals(3), "plan": steps(1, 1)}), "goals"),
-        (json!({"task": "t", "goals": goals(1), "plan": steps(13, 1)}), "plan.steps"),
-        (json!({"tasks": [{"task": "t", "goals": goals(1), "plan": steps(2, 2)}]}), "tasks[0].plan.steps[0].goal"),
-        (json!({"chain": [{"task": "t", "goals": goals(2), "plan": steps(13, 1)}]}), "chain[0].plan.steps"),
+        (
+            json!({"task": "t", "goals": goals(0), "plan": steps(1, 1)}),
+            "goals",
+        ),
+        (
+            json!({"task": "t", "goals": goals(3), "plan": steps(1, 1)}),
+            "goals",
+        ),
+        (
+            json!({"task": "t", "goals": goals(1), "plan": steps(13, 1)}),
+            "plan.steps",
+        ),
+        (
+            json!({"tasks": [{"task": "t", "goals": goals(1), "plan": steps(2, 2)}]}),
+            "tasks[0].plan.steps[0].goal",
+        ),
+        (
+            json!({"chain": [{"task": "t", "goals": goals(2), "plan": steps(13, 1)}]}),
+            "chain[0].plan.steps",
+        ),
     ] {
         match tool.execute(args.clone(), &ctx).await {
             Err(ToolError::InvalidArgs(e)) => assert!(e.contains(want), "{args}: {e}"),
             other => panic!("{args}: expected refusal, got {other:?}"),
         }
     }
-    match tool.execute(json!({"task": "t", "goals": goals(1), "plan": steps(13, 1)}), &ctx).await {
-        Err(ToolError::InvalidArgs(e)) => assert!(e.contains("chain") && e.contains("parallel"), "{e}"),
+    match tool
+        .execute(
+            json!({"task": "t", "goals": goals(1), "plan": steps(13, 1)}),
+            &ctx,
+        )
+        .await
+    {
+        Err(ToolError::InvalidArgs(e)) => {
+            assert!(e.contains("chain") && e.contains("parallel"), "{e}")
+        }
         other => panic!("{other:?}"),
     }
 }
@@ -633,13 +956,29 @@ fn parse_item_rejects_non_string_optional_fields() {
     assert_eq!(err, "`tasks[0].role` must be a string");
     let err = parse_item(&with_contract(json!({"task": "t", "model": 1})), "tasks[0]").unwrap_err();
     assert_eq!(err, "`tasks[0].model` must be a string");
-    let err = parse_item(&with_contract(json!({"task": "t", "description": 1})), "tasks[0]").unwrap_err();
+    let err = parse_item(
+        &with_contract(json!({"task": "t", "description": 1})),
+        "tasks[0]",
+    )
+    .unwrap_err();
     assert_eq!(err, "`tasks[0].description` must be a string");
-    let err = parse_item(&with_contract(json!({"task": "t", "tools": "read"})), "tasks[0]").unwrap_err();
+    let err = parse_item(
+        &with_contract(json!({"task": "t", "tools": "read"})),
+        "tasks[0]",
+    )
+    .unwrap_err();
     assert_eq!(err, "`tasks[0].tools` must be an array of strings");
-    let err = parse_item(&with_contract(json!({"task": "t", "tools": [1]})), "tasks[0]").unwrap_err();
+    let err = parse_item(
+        &with_contract(json!({"task": "t", "tools": [1]})),
+        "tasks[0]",
+    )
+    .unwrap_err();
     assert_eq!(err, "`tasks[0].tools` must be an array of strings");
-    let err = parse_item(&with_contract(json!({"task": "t", "tools": []})), "tasks[0]").unwrap_err();
+    let err = parse_item(
+        &with_contract(json!({"task": "t", "tools": []})),
+        "tasks[0]",
+    )
+    .unwrap_err();
     assert_eq!(
         err,
         "`tasks[0].tools` must list at least one tool; omit it to allow all tools"
@@ -666,9 +1005,12 @@ fn resolve_agent_config_none_is_general_purpose() {
 #[test]
 fn resolve_agent_config_unknown_name_is_soft_error() {
     let dir = std::env::temp_dir();
-    let out =
-        resolve_agent_config(Some("__definitely_not_an_agent__"), AgentScope::Project, &dir)
-            .unwrap_err();
+    let out = resolve_agent_config(
+        Some("__definitely_not_an_agent__"),
+        AgentScope::Project,
+        &dir,
+    )
+    .unwrap_err();
     assert!(out.is_error);
     assert!(out.content.contains("Unknown agent"));
 }
@@ -715,7 +1057,10 @@ fn apply_inline_overrides_absent_fields_untouched() {
 #[test]
 fn validate_tools_canonicalizes_and_dedupes() {
     let out = validate_tools(&["read".into(), "GREP".into(), "Bash_tool".into()]).unwrap();
-    assert_eq!(out, vec!["read".to_string(), "grep".to_string(), "bash".to_string()]);
+    assert_eq!(
+        out,
+        vec!["read".to_string(), "grep".to_string(), "bash".to_string()]
+    );
 }
 
 #[test]
@@ -753,13 +1098,20 @@ fn validate_tools_denies_mangled_agent_names() {
 }
 
 fn mcp_names() -> Vec<String> {
-    vec!["mcp__demo__echo".to_string(), "mcp__demo__other".to_string()]
+    vec![
+        "mcp__demo__echo".to_string(),
+        "mcp__demo__other".to_string(),
+    ]
 }
 
 #[test]
 fn validate_tools_accepts_an_mcp_name_the_channel_serves() {
     let out = validate_tools_with(
-        &["read".into(), "MCP__Demo__Echo".into(), "mcp__demo__echo".into()],
+        &[
+            "read".into(),
+            "MCP__Demo__Echo".into(),
+            "mcp__demo__echo".into(),
+        ],
         &mcp_names(),
     )
     .unwrap();
@@ -771,7 +1123,10 @@ fn validate_tools_accepts_an_mcp_name_the_channel_serves() {
 fn validate_tools_rejects_an_unknown_mcp_name_and_lists_the_available_ones() {
     let err = validate_tools_with(&["mcp__demo__nope".into()], &mcp_names()).unwrap_err();
     assert!(err.contains("mcp__demo__nope"), "{err}");
-    assert!(err.contains("mcp__demo__echo") && err.contains("mcp__demo__other"), "{err}");
+    assert!(
+        err.contains("mcp__demo__echo") && err.contains("mcp__demo__other"),
+        "{err}"
+    );
     // A name that merely looks like another tool's is not accepted by
     // prefix or by `_tool` stripping.
     assert!(validate_tools_with(&["mcp__demo__echo_tool".into()], &mcp_names()).is_err());
@@ -786,13 +1141,20 @@ fn validate_tools_says_so_when_no_mcp_tool_exists_at_all() {
 #[test]
 fn validate_tools_still_denies_agent_next_to_mcp_names() {
     let err = validate_tools_with(
-        &["mcp__demo__echo".into(), "agent".into(), "mcp__demo__nope".into()],
+        &[
+            "mcp__demo__echo".into(),
+            "agent".into(),
+            "mcp__demo__nope".into(),
+        ],
         &mcp_names(),
     )
     .unwrap_err();
     // Both complaints survive, and neither hides the other.
     assert!(err.contains("unknown or denied tool(s): agent"), "{err}");
-    assert!(err.contains("unknown MCP tool(s): mcp__demo__nope"), "{err}");
+    assert!(
+        err.contains("unknown MCP tool(s): mcp__demo__nope"),
+        "{err}"
+    );
 }
 
 #[test]
@@ -805,20 +1167,27 @@ fn validate_tools_lists_mcp_names_among_the_allowed_for_a_typo() {
 
 #[test]
 fn validate_model_parent_model_always_ok() {
-    assert!(validate_legacy_model("some-weird-model", Some("some-weird-model"), Some("anthropic")).is_ok());
+    assert!(validate_legacy_model(
+        "some-weird-model",
+        Some("some-weird-model"),
+        Some("anthropic")
+    )
+    .is_ok());
 }
 
 #[test]
 fn validate_model_known_model_same_vendor_ok_other_vendor_errors() {
     assert!(validate_legacy_model("claude-opus-4-7", Some("other"), Some("anthropic")).is_ok());
-    let err = validate_legacy_model("claude-opus-4-7", Some("other"), Some("deepseek")).unwrap_err();
+    let err =
+        validate_legacy_model("claude-opus-4-7", Some("other"), Some("deepseek")).unwrap_err();
     assert!(err.contains("anthropic"), "{err}");
     assert!(err.contains("deepseek"), "{err}");
 }
 
 #[test]
 fn validate_model_unknown_id_lists_vendor_models() {
-    let err = validate_legacy_model("no-such-model-xyz", Some("other"), Some("anthropic")).unwrap_err();
+    let err =
+        validate_legacy_model("no-such-model-xyz", Some("other"), Some("anthropic")).unwrap_err();
     assert!(err.contains("anthropic"), "{err}");
 }
 
@@ -909,7 +1278,9 @@ async fn parallel_item_unknown_agent_is_soft_error() {
             description: None,
             isolation: None,
             name: None,
-            scope: Vec::new(), supersedes: None, plan: test_plan(),
+            scope: Vec::new(),
+            supersedes: None,
+            plan: test_plan(),
         }],
         AgentScope::Project,
         &dir,
@@ -936,7 +1307,9 @@ async fn chain_stops_at_unknown_agent() {
             description: None,
             isolation: None,
             name: None,
-            scope: Vec::new(), supersedes: None, plan: test_plan(),
+            scope: Vec::new(),
+            supersedes: None,
+            plan: test_plan(),
         }],
         AgentScope::Project,
         &dir,
@@ -1108,7 +1481,11 @@ async fn failed_envelope_with_exit_1_surfaces_error() {
     let out = spawn_and_collect(sh(&format!("echo '{bad}'; exit 1")), Duration::from_secs(5)).await;
     assert!(out.is_error);
     assert_eq!(status_of(&out), "failed");
-    assert!(out.content.contains("provider down: 503"), "{}", out.content);
+    assert!(
+        out.content.contains("provider down: 503"),
+        "{}",
+        out.content
+    );
     let m = out.metadata.as_ref().unwrap();
     assert_eq!(m["agent_id"], "a1");
     assert_eq!(m["report_path"], "/tmp/x/report.md");
@@ -1157,7 +1534,11 @@ async fn grandchild_holding_stdout_does_not_cause_timeout() {
     let out = spawn_and_collect(sh(&script), Duration::from_secs(60)).await;
     assert!(!out.is_error, "{}", out.content);
     assert_eq!(status_of(&out), "completed");
-    assert!(started.elapsed() < Duration::from_secs(20), "{:?}", started.elapsed());
+    assert!(
+        started.elapsed() < Duration::from_secs(20),
+        "{:?}",
+        started.elapsed()
+    );
 }
 
 #[cfg(unix)]
@@ -1198,9 +1579,14 @@ async fn kill_on_cancel_kills_backgrounded_grandchild() {
 
 fn endpoint_fixture(model: &str) -> ResolvedEndpoint {
     ResolvedEndpoint {
-        model: model.into(), base_url: "U".into(), api_kind: Some("openai".into()),
-        api_key: "sk-SECRET-123".into(), account_id: "fixture".into(), provider: Some("deepseek".into()),
-        inline_think_tags: None, legacy_inline_key: false,
+        model: model.into(),
+        base_url: "U".into(),
+        api_kind: Some("openai".into()),
+        api_key: "sk-SECRET-123".into(),
+        account_id: "fixture".into(),
+        provider: Some("deepseek".into()),
+        inline_think_tags: None,
+        legacy_inline_key: false,
     }
 }
 
@@ -1216,11 +1602,19 @@ fn effective_token_budget_none_is_unlimited() {
 #[test]
 fn build_child_args_contract() {
     let dir = Path::new("/tmp/agents/run/a1");
-    let a = build_child_args(&ChildLimits::default(), dir, &["a".into(), "b".into()], Some(&endpoint_fixture("M")));
+    let a = build_child_args(
+        &ChildLimits::default(),
+        dir,
+        &["a".into(), "b".into()],
+        Some(&endpoint_fixture("M")),
+    );
     let j = a.join(" ");
     assert!(j.starts_with("-p --output json --brief /tmp/agents/run/a1/brief.md --session-file /tmp/agents/run/a1/transcript.jsonl --max-turns 200"), "{j}");
     assert!(!j.contains("--token-budget"), "unlimited by default: {j}");
-    let capped = ChildLimits { token_budget: Some(1234), ..ChildLimits::default() };
+    let capped = ChildLimits {
+        token_budget: Some(1234),
+        ..ChildLimits::default()
+    };
     let j2 = build_child_args(&capped, dir, &[], None).join(" ");
     assert!(j2.contains("--max-turns 200 --token-budget 1234"), "{j2}");
     for want in [
@@ -1236,7 +1630,12 @@ fn build_child_args_contract() {
     }
     assert!(!a.iter().any(|x| x == "--no-session"));
     // agent model overrides the inherited one
-    let a = build_child_args(&ChildLimits::default(), dir, &[], Some(&endpoint_fixture("X")));
+    let a = build_child_args(
+        &ChildLimits::default(),
+        dir,
+        &[],
+        Some(&endpoint_fixture("X")),
+    );
     assert!(a.join(" ").contains("--model X"));
     assert!(!a.iter().any(|x| x == "--tools"));
 }
@@ -1250,7 +1649,12 @@ fn build_child_args_strips_control_tools() {
     let a = build_child_args(
         &ChildLimits::default(),
         dir,
-        &["read".into(), "send_message".into(), "stop_agent".into(), "list_agents".into()],
+        &[
+            "read".into(),
+            "send_message".into(),
+            "stop_agent".into(),
+            "list_agents".into(),
+        ],
         None,
     );
     let j = a.join(" ");
@@ -1262,7 +1666,12 @@ fn build_child_args_strips_control_tools() {
 
 #[test]
 fn no_key_in_argv() {
-    let a = build_child_args(&ChildLimits::default(), Path::new("/d"), &[], Some(&endpoint_fixture("M")));
+    let a = build_child_args(
+        &ChildLimits::default(),
+        Path::new("/d"),
+        &[],
+        Some(&endpoint_fixture("M")),
+    );
     assert!(
         !a.iter().any(|x| x.contains("SECRET")),
         "api key must not contain argv: {a:?}"
@@ -1275,13 +1684,31 @@ fn no_key_in_argv() {
 #[test]
 fn failure_diag_comes_from_the_error_prefix_only() {
     let out = |msg: &str| failed_output(msg, "");
-    assert_eq!(failure_diag(&out("provider error: HTTP 503: x")).status, Some(503));
-    assert_eq!(failure_diag(&out("provider error: provider transport failed: tls handshake")).cause,
-        Some(crate::provider::Cause::Tls));
+    assert_eq!(
+        failure_diag(&out("provider error: HTTP 503: x")).status,
+        Some(503)
+    );
+    assert_eq!(
+        failure_diag(&out(
+            "provider error: provider transport failed: tls handshake"
+        ))
+        .cause,
+        Some(crate::provider::Cause::Tls)
+    );
     assert!(failure_diag(&out("exit code 1: connection refused")).is_empty());
-    assert!(failure_diag(&ToolOutput { content: String::new(), is_error: true, metadata: None, images: vec![] }).is_empty());
-    let scrubbed = crate::provider::scrub_error_text("Agent failed: see https://u:p@h.example/x?k=1 now");
-    assert!(!scrubbed.contains("h.example") && !scrubbed.contains("u:p"), "{scrubbed}");
+    assert!(failure_diag(&ToolOutput {
+        content: String::new(),
+        is_error: true,
+        metadata: None,
+        images: vec![]
+    })
+    .is_empty());
+    let scrubbed =
+        crate::provider::scrub_error_text("Agent failed: see https://u:p@h.example/x?k=1 now");
+    assert!(
+        !scrubbed.contains("h.example") && !scrubbed.contains("u:p"),
+        "{scrubbed}"
+    );
 }
 
 /// Integration regression: the real health block, with a `last:`
@@ -1289,11 +1716,26 @@ fn failure_diag_comes_from_the_error_prefix_only() {
 #[test]
 fn health_block_with_a_last_diagnostic_still_yields_the_retry_hint() {
     let home = tempfile::tempdir().unwrap();
-    crate::provider::health::observe_detail(home.path(), "alpha", "gpt-5.4",
-        crate::provider::health::now(), Some(crate::provider::ErrorKind::Network),
-        crate::provider::Diagnostic::from_error("provider transport failed: send timeout: no response headers after 60s")).unwrap();
-    let block = crate::provider::health::snapshot(home.path()).block("alpha", "gpt-5.4").unwrap();
-    assert!(block.contains("recorded failure: no response headers before the timeout (raw error text omitted)"), "{block}");
+    crate::provider::health::observe_detail(
+        home.path(),
+        "alpha",
+        "gpt-5.4",
+        crate::provider::health::now(),
+        Some(crate::provider::ErrorKind::Network),
+        crate::provider::Diagnostic::from_error(
+            "provider transport failed: send timeout: no response headers after 60s",
+        ),
+    )
+    .unwrap();
+    let block = crate::provider::health::snapshot(home.path())
+        .block("alpha", "gpt-5.4")
+        .unwrap();
+    assert!(
+        block.contains(
+            "recorded failure: no response headers before the timeout (raw error text omitted)"
+        ),
+        "{block}"
+    );
     let secs = retry_in_secs(&block).expect("retry hint must still parse");
     assert!((1..=30).contains(&secs), "{secs}");
 }
@@ -1309,14 +1751,33 @@ fn b3_every_health_describe_shape_round_trips_through_retry_in_secs() {
     let h = home.path();
     let at = health::now();
     health::observe(h, "alpha", "gpt-5.4", at, Some(ErrorKind::RateLimit)).unwrap();
-    health::observe_detail(h, "alpha", "org/m2", at, Some(ErrorKind::Server),
-        Diagnostic::from_error("HTTP 503: upstream (edge) down")).unwrap();
-    health::observe_detail(h, "beta", "x/y", at, Some(ErrorKind::Billing),
-        Diagnostic::from_error("HTTP 402 payment")).unwrap();
+    health::observe_detail(
+        h,
+        "alpha",
+        "org/m2",
+        at,
+        Some(ErrorKind::Server),
+        Diagnostic::from_error("HTTP 503: upstream (edge) down"),
+    )
+    .unwrap();
+    health::observe_detail(
+        h,
+        "beta",
+        "x/y",
+        at,
+        Some(ErrorKind::Billing),
+        Diagnostic::from_error("HTTP 402 payment"),
+    )
+    .unwrap();
     let snap = health::snapshot(h);
     for (acct, model) in [("alpha", "gpt-5.4"), ("alpha", "org/m2"), ("beta", "x/y")] {
-        let block = snap.block(acct, model).unwrap_or_else(|| panic!("no block for {acct}/{model}"));
-        assert!(block.ends_with("s)") && block.contains("(retry in "), "{block}");
+        let block = snap
+            .block(acct, model)
+            .unwrap_or_else(|| panic!("no block for {acct}/{model}"));
+        assert!(
+            block.ends_with("s)") && block.contains("(retry in "),
+            "{block}"
+        );
         let secs = retry_in_secs(&block).unwrap_or_else(|| panic!("unparseable: {block}"));
         assert!((1..=3600).contains(&secs), "{block}");
         let bare = health::without_recorded_failure(&block);
@@ -1363,7 +1824,10 @@ fn launcher(script: &str, max_live: usize, max_conc: usize) -> Launcher {
     };
     AgentTool::with_parts(
         AgentRegistry::new(&cfg),
-        ChildLaunchSpec { parent: Some(endpoint_fixture("M")), ..Default::default() },
+        ChildLaunchSpec {
+            parent: Some(endpoint_fixture("M")),
+            ..Default::default()
+        },
         ChildProgram {
             program: "sh".into(),
             leading_args: vec!["-c".into(), script.into()],
@@ -1375,7 +1839,9 @@ fn launcher(script: &str, max_live: usize, max_conc: usize) -> Launcher {
 #[cfg(unix)]
 fn guarded_launcher(script: &str) -> (tempfile::TempDir, Launcher) {
     let home = tempfile::tempdir().unwrap();
-    std::fs::write(home.path().join("accounts.toml"), r#"
+    std::fs::write(
+        home.path().join("accounts.toml"),
+        r#"
 [accounts.alpha]
 base_url = 'http://127.0.0.1:11/v1'
 key = 'm4-fake-key-alpha'
@@ -1383,7 +1849,9 @@ max_concurrency = 1
 [accounts.beta]
 base_url = 'http://127.0.0.1:12/v1'
 key = 'm4-fake-key-beta'
-"#).unwrap();
+"#,
+    )
+    .unwrap();
     let cfg = toml::from_str(r#"
 [orchestrator]
 model = 'alpha/gpt-5.4'
@@ -1393,7 +1861,9 @@ pool = ['alpha/gpt-5.4', 'alpha/gpt-5.4-mini', 'beta/org/fallback', 'beta/org/th
 fallback = ['beta/org/fallback', 'beta/org/third']
 "#).unwrap();
     let store = crate::account::AccountStore::load_in(home.path()).unwrap();
-    let parent = store.resolve_profile("default", &cfg, |_| None, Default::default()).unwrap();
+    let parent = store
+        .resolve_profile("default", &cfg, |_| None, Default::default())
+        .unwrap();
     let mut l = launcher(script, 8, 4);
     // The fixture scripts read argv by position (`${10}` budget,
     // `${12}` model, `${14}` base url), which assumes
@@ -1412,7 +1882,8 @@ async fn profile_preferences_route_only_eligible_workers_and_fail_over() {
     let (home, mut l) = guarded_launcher(&fake_provider("server", ""));
     let store = crate::account::AccountStore::load_in(home.path()).unwrap();
     let parent = l.spec.parent.clone().unwrap();
-    let mut cfg: crate::config::Config = toml::from_str(r#"
+    let mut cfg: crate::config::Config = toml::from_str(
+        r#"
 [orchestrator]
 model = 'alpha/gpt-5.4'
 preference = 'fast'
@@ -1421,25 +1892,56 @@ pool = ['alpha/gpt-5.4', 'beta/org/fallback', 'alpha/gpt-5.4-mini']
 [workers.tiers]
 'beta/org/fallback' = 'frontier'
 'alpha/gpt-5.4' = 'mid'
-"#).unwrap();
-    let configure = |l: &mut Launcher, cfg: &crate::config::Config| l.spec.configure(home.path(), store.clone(), cfg, parent.clone());
+"#,
+    )
+    .unwrap();
+    let configure = |l: &mut Launcher, cfg: &crate::config::Config| {
+        l.spec
+            .configure(home.path(), store.clone(), cfg, parent.clone())
+    };
     configure(&mut l, &cfg);
     let routing = l.spec.routing.as_ref().unwrap();
     assert_eq!(routing.ranked(None)[0].id, "alpha/gpt-5.4");
-    let record = |id, ms| crate::provider::latency::record(home.path(), id, None, Duration::from_millis(ms)).unwrap();
+    let record = |id, ms| {
+        crate::provider::latency::record(home.path(), id, None, Duration::from_millis(ms)).unwrap()
+    };
     record("beta/org/fallback", 50);
     record("alpha/gpt-5.4", 7);
     record("alpha/gpt-5.4", 13);
-    assert_eq!(routing.ranked(None).iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
-        ["alpha/gpt-5.4", "beta/org/fallback", "alpha/gpt-5.4-mini"]);
+    assert_eq!(
+        routing
+            .ranked(None)
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect::<Vec<_>>(),
+        ["alpha/gpt-5.4", "beta/org/fallback", "alpha/gpt-5.4-mini"]
+    );
     // Economy now scores the roster: the cost-5 gpt-5.4 (mid prior 0.7)
     // loses to the frontier-tier org/fallback (prior 0.85, unknown cost 3)
     // and to the cheap mini (small prior 0.55, cost 1).
-    let scored = routing.score(&routing.ranked(None), Difficulty::Easy, &routing.latency(), &[], |_| 0.0);
-    assert_eq!(scored.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
-        ["beta/org/fallback", "alpha/gpt-5.4-mini", "alpha/gpt-5.4"]);
-    let prepared = prepare_routed_run(&l, &agent_fixture(), "fixed brief body", home.path(), None, None, None,
-        None, None).unwrap();
+    let scored = routing.score(
+        &routing.ranked(None),
+        Difficulty::Easy,
+        &routing.latency(),
+        &[],
+        |_| 0.0,
+    );
+    assert_eq!(
+        scored.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+        ["beta/org/fallback", "alpha/gpt-5.4-mini", "alpha/gpt-5.4"]
+    );
+    let prepared = prepare_routed_run(
+        &l,
+        &agent_fixture(),
+        "fixed brief body",
+        home.path(),
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
     let id = prepared.id.clone();
     let brief = std::fs::read_to_string(prepared.dir.join("brief.md")).unwrap();
     let fm = |key| crate::agent::brief::front_matter_get(&brief, key);
@@ -1454,24 +1956,44 @@ pool = ['alpha/gpt-5.4', 'beta/org/fallback', 'alpha/gpt-5.4-mini']
     assert_eq!(fm("route_completion_ms").as_deref(), Some("50"));
     assert_eq!(fm("route_completion_samples").as_deref(), Some("1"));
     let out = run_body(&l.registry, prepared).await.metadata.unwrap();
-    let entry = l.registry.snapshot().into_iter().find(|e| e.id == id).unwrap();
+    let entry = l
+        .registry
+        .snapshot()
+        .into_iter()
+        .find(|e| e.id == id)
+        .unwrap();
     let brief = std::fs::read_to_string(entry.dir.join("brief.md")).unwrap();
     let fm = |key| crate::agent::brief::front_matter_get(&brief, key);
-    assert!(fm("route_previous").is_none(), "the scored pick ran first time");
+    assert!(
+        fm("route_previous").is_none(),
+        "the scored pick ran first time"
+    );
     assert_eq!(out["model"], "org/fallback");
     assert_eq!(out["status"], "completed");
     assert_eq!(out["route"]["chosen"], "beta/org/fallback");
-    assert!(out["route"]["reason"].as_str().unwrap().starts_with("Economy: org/fallback"));
+    assert!(out["route"]["reason"]
+        .as_str()
+        .unwrap()
+        .starts_with("Economy: org/fallback"));
     assert_eq!(out["route"]["candidates"].as_array().unwrap().len(), 3);
     assert_eq!(out["route"]["candidates"][0]["id"], "beta/org/fallback");
 
     cfg.orchestrator.as_mut().unwrap().preference = Some(WorkPreference::HighQuality);
-    cfg.workers.as_mut().unwrap().pool.as_mut().unwrap().push("beta/gpt-5.6".parse().unwrap());
+    cfg.workers
+        .as_mut()
+        .unwrap()
+        .pool
+        .as_mut()
+        .unwrap()
+        .push("beta/gpt-5.6".parse().unwrap());
     configure(&mut l, &cfg);
     let r = l.spec.routing.as_ref().unwrap();
     assert_eq!(r.ranked(None)[0].id, "beta/gpt-5.6");
     cfg.workers.as_mut().unwrap().pool.as_mut().unwrap().pop();
-    let project = crate::config::WorkersSection { pool: Some(vec!["alpha/gpt-5.4-mini".parse().unwrap()]), ..Default::default() };
+    let project = crate::config::WorkersSection {
+        pool: Some(vec!["alpha/gpt-5.4-mini".parse().unwrap()]),
+        ..Default::default()
+    };
     assert_eq!(r.ranked(Some(&project))[0].id, "alpha/gpt-5.4-mini");
 
     cfg.orchestrator.as_mut().unwrap().preference = Some(WorkPreference::Auto);
@@ -1481,8 +2003,21 @@ pool = ['alpha/gpt-5.4', 'beta/org/fallback', 'alpha/gpt-5.4-mini']
     // Auto still ranks the whole roster; a project restriction narrows
     // the candidates to the models it allows.
     let mut diagnostics = Default::default();
-    let (ep, route, _) = select_profile_worker(&l, r, &parent, needs, Some(&project), Difficulty::Easy, 0, &mut diagnostics).unwrap();
-    assert_eq!((ep.model.as_str(), route.source.as_deref()), ("gpt-5.4-mini", Some("auto")));
+    let (ep, route, _) = select_profile_worker(
+        &l,
+        r,
+        &parent,
+        needs,
+        Some(&project),
+        Difficulty::Easy,
+        0,
+        &mut diagnostics,
+    )
+    .unwrap();
+    assert_eq!(
+        (ep.model.as_str(), route.source.as_deref()),
+        ("gpt-5.4-mini", Some("auto"))
+    );
     // The rest of the roster is still there for failover.
     assert!(r.models.iter().any(|m| m.id == "alpha/gpt-5.4-mini"));
 }
@@ -1494,7 +2029,8 @@ fn fake_provider(kind: &str, extra: &str) -> String {
         "status":"failed","error_kind":kind,"error":"fixture failure"});
     let header = json!({"type":"session", "version":2, "id":"s", "timestamp":"now",
         "cwd":"unused", "model":"gpt-5.4", "base_url":"http://127.0.0.1:11/v1"});
-    format!(r#"
+    format!(
+        r#"
         case "${{12}}" in
             gpt-5.4)
                 printf '{header}\n' > "$6"
@@ -1507,7 +2043,8 @@ fn fake_provider(kind: &str, extra: &str) -> String {
                 echo '{OK_ENV}' ;;
             *) exit 9 ;;
         esac
-    "#)
+    "#
+    )
 }
 
 /// An Auto profile over three workers on two accounts plus `gamma`,
@@ -1515,7 +2052,9 @@ fn fake_provider(kind: &str, extra: &str) -> String {
 #[cfg(unix)]
 fn auto_launcher(pick: fn(usize) -> usize) -> (tempfile::TempDir, Launcher) {
     let home = tempfile::tempdir().unwrap();
-    std::fs::write(home.path().join("accounts.toml"), r#"
+    std::fs::write(
+        home.path().join("accounts.toml"),
+        r#"
 [accounts.alpha]
 base_url = 'http://127.0.0.1:11/v1'
 key = 'm4-fake-key-alpha'
@@ -1525,17 +2064,24 @@ key = 'm4-fake-key-beta'
 [accounts.gamma]
 base_url = 'http://127.0.0.1:13/v1'
 key_env = 'NANOPI_TEST_NEVER_SET_GAMMA_KEY'
-"#).unwrap();
-    let cfg: crate::config::Config = toml::from_str(r#"
+"#,
+    )
+    .unwrap();
+    let cfg: crate::config::Config = toml::from_str(
+        r#"
 [orchestrator]
 model = 'alpha/gpt-5.4'
 preference = 'auto'
 auto_strategy = 'random'
 [workers]
 pool = ['alpha/gpt-5.4', 'alpha/gpt-5.4-mini', 'beta/org/third', 'gamma/locked']
-"#).unwrap();
+"#,
+    )
+    .unwrap();
     let store = crate::account::AccountStore::load_in(home.path()).unwrap();
-    let parent = store.resolve_profile("default", &cfg, |_| None, Default::default()).unwrap();
+    let parent = store
+        .resolve_profile("default", &cfg, |_| None, Default::default())
+        .unwrap();
     let mut l = launcher(&format!("echo '{OK_ENV}'"), 8, 4);
     l.spec.configure(home.path(), store, &cfg, parent);
     let mut r = (**l.spec.routing.as_ref().unwrap()).clone();
@@ -1546,8 +2092,18 @@ pool = ['alpha/gpt-5.4', 'alpha/gpt-5.4-mini', 'beta/org/third', 'gamma/locked']
 
 fn auto_item() -> AgentItem {
     AgentItem {
-        agent: None, task: "rename a variable".into(), cwd: None, role: None, tools: None, model: None,
-        description: Some("tiny edit".into()), isolation: None, name: None, scope: Vec::new(), supersedes: None, plan: test_plan(),
+        agent: None,
+        task: "rename a variable".into(),
+        cwd: None,
+        role: None,
+        tools: None,
+        model: None,
+        description: Some("tiny edit".into()),
+        isolation: None,
+        name: None,
+        scope: Vec::new(),
+        supersedes: None,
+        plan: test_plan(),
     }
 }
 
@@ -1563,18 +2119,36 @@ async fn auto_is_random_and_skips_unavailable_endpoints() {
     let e = &l.registry.snapshot()[0];
     assert_eq!(e.route.source.as_deref(), Some("auto"));
     let brief = std::fs::read_to_string(e.dir.join("brief.md")).unwrap();
-    assert!(brief.contains("route_reason: Auto: random pick among eligible workers"), "{brief}");
+    assert!(
+        brief.contains("route_reason: Auto: random pick among eligible workers"),
+        "{brief}"
+    );
 
     let r = l.spec.routing.as_ref().unwrap();
     let parent = l.spec.parent.clone().unwrap();
     let mut seen = std::collections::BTreeMap::<String, usize>::new();
     for _ in 0..400 {
-        let (ep, route, _) = select_profile_worker(&l, r, &parent, BriefNeeds::new("", ""), None, Difficulty::Easy, 0, &mut Default::default()).unwrap();
+        let (ep, route, _) = select_profile_worker(
+            &l,
+            r,
+            &parent,
+            BriefNeeds::new("", ""),
+            None,
+            Difficulty::Easy,
+            0,
+            &mut Default::default(),
+        )
+        .unwrap();
         assert_eq!(route.source.as_deref(), Some("auto"));
-        *seen.entry(format!("{}/{}", ep.account_id, ep.model)).or_default() += 1;
+        *seen
+            .entry(format!("{}/{}", ep.account_id, ep.model))
+            .or_default() += 1;
     }
     // gamma/locked never resolves (its key is unset), so it is skipped.
-    assert_eq!(seen.keys().map(String::as_str).collect::<Vec<_>>(), ["alpha/gpt-5.4", "alpha/gpt-5.4-mini", "beta/org/third"]);
+    assert_eq!(
+        seen.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["alpha/gpt-5.4", "alpha/gpt-5.4-mini", "beta/org/third"]
+    );
     assert!(seen.values().all(|n| *n > 70), "not uniform: {seen:?}");
 }
 
@@ -1586,46 +2160,114 @@ async fn auto_scored_samples_eligible_workers_and_skips_unavailable() {
     let (_cwd, l) = auto_launcher(crate::worker_routing::random_index);
     let mut r = (**l.spec.routing.as_ref().unwrap()).clone();
     r.auto_random = false;
-    assert_eq!(r.preference_route().1, "Auto: scored by measured success, cost and speed");
+    assert_eq!(
+        r.preference_route().1,
+        "Auto: scored by measured success, cost and speed"
+    );
     let parent = l.spec.parent.clone().unwrap();
     let mut seen = std::collections::BTreeMap::<String, usize>::new();
     for _ in 0..400 {
-        let (ep, route, fallbacks) = select_profile_worker(&l, &r, &parent, BriefNeeds::new("", ""), None, Difficulty::Easy, 0, &mut Default::default()).unwrap();
+        let (ep, route, fallbacks) = select_profile_worker(
+            &l,
+            &r,
+            &parent,
+            BriefNeeds::new("", ""),
+            None,
+            Difficulty::Easy,
+            0,
+            &mut Default::default(),
+        )
+        .unwrap();
         let reason = route.reason.as_deref().unwrap();
-        assert!(reason.starts_with("Auto") && reason.contains(&ep.model) && reason.chars().count() <= 200, "{reason}");
+        assert!(
+            reason.starts_with("Auto")
+                && reason.contains(&ep.model)
+                && reason.chars().count() <= 200,
+            "{reason}"
+        );
         assert!(fallbacks.iter().all(|m| m.model != ep.model));
-        *seen.entry(format!("{}/{}", ep.account_id, ep.model)).or_default() += 1;
+        *seen
+            .entry(format!("{}/{}", ep.account_id, ep.model))
+            .or_default() += 1;
     }
-    assert_eq!(seen.keys().map(String::as_str).collect::<Vec<_>>(), ["alpha/gpt-5.4", "alpha/gpt-5.4-mini", "beta/org/third"]);
+    assert_eq!(
+        seen.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["alpha/gpt-5.4", "alpha/gpt-5.4-mini", "beta/org/third"]
+    );
     // Pure exploration with a constant draw ties p, so the cheapest wins.
     r.auto_explore = 1.0;
     r.uniform = || 0.0;
-    let (ep, ..) = select_profile_worker(&l, &r, &parent, BriefNeeds::new("", ""), None, Difficulty::Easy, 0, &mut Default::default()).unwrap();
-    assert_eq!((ep.account_id.as_str(), ep.model.as_str()), ("alpha", "gpt-5.4-mini"));
+    let (ep, ..) = select_profile_worker(
+        &l,
+        &r,
+        &parent,
+        BriefNeeds::new("", ""),
+        None,
+        Difficulty::Easy,
+        0,
+        &mut Default::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        (ep.account_id.as_str(), ep.model.as_str()),
+        ("alpha", "gpt-5.4-mini")
+    );
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn m4_rate_limit_restarts_once_with_same_brief_and_fresh_session() {
     let (cwd, l) = guarded_launcher(&fake_provider("rate_limit", ""));
-    let out = run_single(&l, &agent_fixture(), "fixed brief body", cwd.path(), None, None, None).await;
-    assert!(!out.is_error && out.content.contains("fallback: provider rate_limit"), "{}", out.content);
+    let out = run_single(
+        &l,
+        &agent_fixture(),
+        "fixed brief body",
+        cwd.path(),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert!(
+        !out.is_error && out.content.contains("fallback: provider rate_limit"),
+        "{}",
+        out.content
+    );
     let entries = l.registry.snapshot();
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].route.account.as_deref(), Some("beta"));
     let dir = &entries[0].dir;
     let brief = std::fs::read_to_string(dir.join("brief.md")).unwrap();
-    assert!(brief.contains("route_source: fallback\n") && brief.contains("route_previous: alpha/gpt-5.4"));
+    assert!(
+        brief.contains("route_source: fallback\n")
+            && brief.contains("route_previous: alpha/gpt-5.4")
+    );
     assert!(dir.join("first-attempt/transcript.jsonl").exists());
-    assert!(!dir.join(crate::agent::brief::CACHE_SAMPLE_FILE).exists(), "the retry reported no cache sample");
+    assert!(
+        !dir.join(crate::agent::brief::CACHE_SAMPLE_FILE).exists(),
+        "the retry reported no cache sample"
+    );
     let first: crate::event::CacheSample = serde_json::from_str(
-        &std::fs::read_to_string(dir.join("first-attempt").join(crate::agent::brief::CACHE_SAMPLE_FILE)).unwrap(),
+        &std::fs::read_to_string(
+            dir.join("first-attempt")
+                .join(crate::agent::brief::CACHE_SAMPLE_FILE),
+        )
+        .unwrap(),
     )
     .unwrap();
     assert_eq!(first.hits, 0);
     assert!(first.input > 0);
     let usage = l.registry.worker_usage(&l.spec.budget);
-    assert_eq!(usage.accounts.iter().find(|a| a.account == "alpha").unwrap().total.input, 3);
+    assert_eq!(
+        usage
+            .accounts
+            .iter()
+            .find(|a| a.account == "alpha")
+            .unwrap()
+            .total
+            .input,
+        3
+    );
     assert!(!usage.accounts.iter().any(|a| a.account == "untrusted"));
 }
 
@@ -1633,19 +2275,51 @@ async fn m4_rate_limit_restarts_once_with_same_brief_and_fresh_session() {
 #[tokio::test]
 async fn m4_auth_circuit_applies_to_future_dispatch_and_fallback_runs_only_once() {
     let (cwd, mut l) = guarded_launcher(&fake_provider("auth", ""));
-    let out = run_single(&l, &agent_fixture(), "fixed brief body", cwd.path(), None, None, None).await;
+    let out = run_single(
+        &l,
+        &agent_fixture(),
+        "fixed brief body",
+        cwd.path(),
+        None,
+        None,
+        None,
+    )
+    .await;
     assert!(!out.is_error && l.registry.account_down("alpha"));
-    let out = run_single(&l, &agent_fixture(), "fixed brief body", cwd.path(), None, None, None).await;
+    let out = run_single(
+        &l,
+        &agent_fixture(),
+        "fixed brief body",
+        cwd.path(),
+        None,
+        None,
+        None,
+    )
+    .await;
     assert!(!out.is_error && out.content.contains("fallback: account circuit open"));
     // The primary was skipped before spawn; allow only one started retry.
     let failed = r#"{"session_id":"s","model":"m","finish_reason":"error","duration_ms":0,"usage":{},"messages":[],"status":"failed","error_kind":"server"}"#;
-    l.program.leading_args[1] = format!(r#"
+    l.program.leading_args[1] = format!(
+        r#"
         echo "${{12}}" >> attempts
         printf '{{"type":"session","version":2,"id":"s","timestamp":"now","cwd":"%s","model":"%s","base_url":"%s"}}\n' "$PWD" "${{12}}" "${{14}}" > "$6"
-        echo '{failed}'; exit 1"#);
-    let out = run_single(&l, &agent_fixture(), "fixed brief body", cwd.path(), None, None, None).await;
+        echo '{failed}'; exit 1"#
+    );
+    let out = run_single(
+        &l,
+        &agent_fixture(),
+        "fixed brief body",
+        cwd.path(),
+        None,
+        None,
+        None,
+    )
+    .await;
     assert!(out.is_error);
-    assert_eq!(std::fs::read_to_string(cwd.path().join("attempts")).unwrap(), "org/fallback\norg/third\n");
+    assert_eq!(
+        std::fs::read_to_string(cwd.path().join("attempts")).unwrap(),
+        "org/fallback\norg/third\n"
+    );
 }
 
 #[cfg(unix)]
@@ -1655,21 +2329,39 @@ fn exhausted_balance_blocks_the_worker_but_not_hard() {
     let h = home.path();
     assert_eq!(worker_block(&l.registry, &l.spec, "alpha", "gpt-5.4"), None);
     let accounts = std::fs::read_to_string(h.join("accounts.toml")).unwrap();
-    std::fs::write(h.join("accounts.toml"), accounts + "[accounts.alpha.balance]\nprovider = 'litellm'\n").unwrap();
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
-    let cache = |at: u64, billing: bool| std::fs::write(h.join("balance.json"), format!(r#"{{"accounts":{{"alpha":{{"status":{{"account":"alpha",
+    std::fs::write(
+        h.join("accounts.toml"),
+        accounts + "[accounts.alpha.balance]\nprovider = 'litellm'\n",
+    )
+    .unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let cache = |at: u64, billing: bool| {
+        std::fs::write(h.join("balance.json"), format!(r#"{{"accounts":{{"alpha":{{"status":{{"account":"alpha",
         "kind":{{"type":"spend","currency":"USD","spent":60.0,"budget":50.0}},"fetched_at":{at},"exhausted":true,
-        "remaining_ratio":0.0,"low":true,"error":null}},"attempted_at":{now},"billing_exhausted":{billing}}}}}}}"#)).unwrap();
+        "remaining_ratio":0.0,"low":true,"error":null}},"attempted_at":{now},"billing_exhausted":{billing}}}}}}}"#)).unwrap()
+    };
     cache(now, false);
-    assert_eq!(worker_block(&l.registry, &l.spec, "alpha", "gpt-5.4").as_deref(), Some("balance exhausted"));
-    assert_eq!(worker_block(&l.registry, &l.spec, "beta", "org/fallback"), None);
+    assert_eq!(
+        worker_block(&l.registry, &l.spec, "alpha", "gpt-5.4").as_deref(),
+        Some("balance exhausted")
+    );
+    assert_eq!(
+        worker_block(&l.registry, &l.spec, "beta", "org/fallback"),
+        None
+    );
     // Rerouting resolves it: not a hard block.
     assert_eq!(hard_block(&l.registry, &l.spec, "alpha", "gpt-5.4"), None);
     // Stale data alone never excludes; a Billing mark does.
     cache(now - 7200, false);
     assert_eq!(worker_block(&l.registry, &l.spec, "alpha", "gpt-5.4"), None);
     cache(now - 7200, true);
-    assert_eq!(worker_block(&l.registry, &l.spec, "alpha", "gpt-5.4").as_deref(), Some("balance exhausted"));
+    assert_eq!(
+        worker_block(&l.registry, &l.spec, "alpha", "gpt-5.4").as_deref(),
+        Some("balance exhausted")
+    );
 }
 
 #[cfg(unix)]
@@ -1678,15 +2370,35 @@ fn globally_disabled_models_block_hard_but_quota_does_not() {
     let (home, l) = guarded_launcher("true");
     let h = home.path();
     let accounts = std::fs::read_to_string(h.join("accounts.toml")).unwrap();
-    std::fs::write(h.join("accounts.toml"), accounts.clone() + "[accounts.alpha.models.\"gpt-5.4\"]\nenabled = false\n").unwrap();
-    assert_eq!(worker_block(&l.registry, &l.spec, "alpha", "gpt-5.4").as_deref(), Some("model disabled"));
-    assert_eq!(hard_block(&l.registry, &l.spec, "alpha", "gpt-5.4").as_deref(), Some("model disabled"));
-    assert_eq!(worker_block(&l.registry, &l.spec, "beta", "org/fallback"), None);
-    let disabled_account = accounts.replace("[accounts.alpha]\n", "[accounts.alpha]\nenabled = false\n");
+    std::fs::write(
+        h.join("accounts.toml"),
+        accounts.clone() + "[accounts.alpha.models.\"gpt-5.4\"]\nenabled = false\n",
+    )
+    .unwrap();
+    assert_eq!(
+        worker_block(&l.registry, &l.spec, "alpha", "gpt-5.4").as_deref(),
+        Some("model disabled")
+    );
+    assert_eq!(
+        hard_block(&l.registry, &l.spec, "alpha", "gpt-5.4").as_deref(),
+        Some("model disabled")
+    );
+    assert_eq!(
+        worker_block(&l.registry, &l.spec, "beta", "org/fallback"),
+        None
+    );
+    let disabled_account =
+        accounts.replace("[accounts.alpha]\n", "[accounts.alpha]\nenabled = false\n");
     assert_ne!(disabled_account, accounts, "fixture shape changed");
     std::fs::write(h.join("accounts.toml"), disabled_account).unwrap();
-    assert_eq!(worker_block(&l.registry, &l.spec, "alpha", "other").as_deref(), Some("account disabled"));
-    assert_eq!(hard_block(&l.registry, &l.spec, "alpha", "other").as_deref(), Some("account disabled"));
+    assert_eq!(
+        worker_block(&l.registry, &l.spec, "alpha", "other").as_deref(),
+        Some("account disabled")
+    );
+    assert_eq!(
+        hard_block(&l.registry, &l.spec, "alpha", "other").as_deref(),
+        Some("account disabled")
+    );
     std::fs::write(h.join("accounts.toml"), accounts).unwrap();
     assert_eq!(worker_block(&l.registry, &l.spec, "alpha", "gpt-5.4"), None);
 }
@@ -1698,33 +2410,81 @@ async fn disabled_and_unhealthy_workers_are_skipped_before_launch() {
     let home = tempfile::tempdir().unwrap();
     l.spec.health_home = Some(home.path().into());
     l.spec.disabled_models = vec!["alpha/*".parse().unwrap()];
-    let out = run_single(&l, &agent_fixture(), "fixed brief body", cwd.path(), None, None, None).await;
-    assert!(!out.is_error && out.content.contains("fallback: disabled by profile rule alpha/*"), "{}", out.content);
+    let out = run_single(
+        &l,
+        &agent_fixture(),
+        "fixed brief body",
+        cwd.path(),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert!(
+        !out.is_error
+            && out
+                .content
+                .contains("fallback: disabled by profile rule alpha/*"),
+        "{}",
+        out.content
+    );
     assert_eq!(out.metadata.unwrap()["account"], "beta");
     l.spec.disabled_models.clear();
-    crate::provider::health::observe(home.path(), "alpha", "gpt-5.4", crate::provider::health::now(),
-        Some(crate::provider::ErrorKind::RateLimit)).unwrap();
-    let out = run_single(&l, &agent_fixture(), "fixed brief body", cwd.path(), None, None, None).await;
-    assert!(out.content.contains("model temporarily unavailable: rate limited"), "{}", out.content);
+    crate::provider::health::observe(
+        home.path(),
+        "alpha",
+        "gpt-5.4",
+        crate::provider::health::now(),
+        Some(crate::provider::ErrorKind::RateLimit),
+    )
+    .unwrap();
+    let out = run_single(
+        &l,
+        &agent_fixture(),
+        "fixed brief body",
+        cwd.path(),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert!(
+        out.content
+            .contains("model temporarily unavailable: rate limited"),
+        "{}",
+        out.content
+    );
     assert_eq!(out.metadata.unwrap()["account"], "beta");
-    assert!(!std::fs::read_to_string(cwd.path().join("attempts")).unwrap().contains("gpt-5.4"));
+    assert!(!std::fs::read_to_string(cwd.path().join("attempts"))
+        .unwrap()
+        .contains("gpt-5.4"));
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn m4_budget_downgrades_queued_work_then_stops_at_run_cap() {
-    let success = OK_ENV.replace(r#""usage":{}"#, r#""usage":{"input_tokens":8,"output_tokens":2,"cache_read_tokens":4}"#);
+    let success = OK_ENV.replace(
+        r#""usage":{}"#,
+        r#""usage":{"input_tokens":8,"output_tokens":2,"cache_read_tokens":4}"#,
+    );
     let (cwd, mut l) = guarded_launcher(&format!("echo '{success}'"));
-    l.spec.budget = toml::from_str(r#"
+    l.spec.budget = toml::from_str(
+        r#"
         max_tokens_per_run = 20
         per_model_tokens = { 'alpha/gpt-5.4' = 10 }
-    "#).unwrap();
+    "#,
+    )
+    .unwrap();
     let cfg = agent_fixture();
     let first = prepare_run(&l, &cfg, "job", cwd.path(), None, None, None).unwrap();
     let queued = prepare_run(&l, &cfg, "queued job", cwd.path(), None, None, None).unwrap();
     assert!(!run_body(&l.registry, first).await.is_error);
     let out = run_body(&l.registry, queued).await;
-    assert!(!out.is_error && out.content.contains("downgraded: budget"), "{}", out.content);
+    assert!(
+        !out.is_error && out.content.contains("downgraded: budget"),
+        "{}",
+        out.content
+    );
     assert_eq!(out.metadata.unwrap()["account"], "beta");
     let out = run_single(&l, &cfg, "third job", cwd.path(), None, None, None).await;
     assert!(out.is_error && out.content.contains("budget"));
@@ -1738,19 +2498,43 @@ async fn m4_budget_downgrades_queued_work_then_stops_at_run_cap() {
 #[tokio::test]
 async fn m4_worktree_dirty_blocks_provider_retry() {
     for dirty in [false, true] {
-        let script = fake_provider("server", if dirty { "echo preserved > changed.txt" } else { "" });
+        let script = fake_provider(
+            "server",
+            if dirty {
+                "echo preserved > changed.txt"
+            } else {
+                ""
+            },
+        );
         let (cwd, l) = guarded_launcher(&script);
         let git = |args: &[&str]| {
-            assert!(std::process::Command::new("git").current_dir(cwd.path()).args(args).status().unwrap().success());
+            assert!(std::process::Command::new("git")
+                .current_dir(cwd.path())
+                .args(args)
+                .status()
+                .unwrap()
+                .success());
         };
         git(&["init", "-q"]);
         git(&["config", "user.name", "nanopi"]);
         git(&["config", "user.email", "test@example.invalid"]);
         git(&["commit", "-q", "--allow-empty", "-m", "init"]);
-        let out = run_single(&l, &agent_fixture(), "fixed brief body", cwd.path(), None, None, Some("worktree")).await;
+        let out = run_single(
+            &l,
+            &agent_fixture(),
+            "fixed brief body",
+            cwd.path(),
+            None,
+            None,
+            Some("worktree"),
+        )
+        .await;
         assert_eq!(out.is_error, dirty, "{}", out.content);
         assert_eq!(cwd.path().join("changed.txt").exists(), dirty);
-        assert_eq!(out.content.contains("fallback skipped: worktree changed"), dirty);
+        assert_eq!(
+            out.content.contains("fallback skipped: worktree changed"),
+            dirty
+        );
     }
 }
 
@@ -1758,17 +2542,35 @@ async fn m4_worktree_dirty_blocks_provider_retry() {
 #[tokio::test]
 async fn o6_retry_retains_side_effect_or_ambiguous_attempt_evidence() {
     for (extra, reason) in [
-        (r#"printf '%s\n' '{"type":"tool_call","id":"x","timestamp":"now","tool_name":"bash","arguments":{}}' >> "$6""#,
-            "potentially side-effecting tool"),
-        (r#"touch "$(dirname "$6")/tool-dispatched""#, "potentially side-effecting tool"),
+        (
+            r#"printf '%s\n' '{"type":"tool_call","id":"x","timestamp":"now","tool_name":"bash","arguments":{}}' >> "$6""#,
+            "potentially side-effecting tool",
+        ),
+        (
+            r#"touch "$(dirname "$6")/tool-dispatched""#,
+            "potentially side-effecting tool",
+        ),
         (r#"echo corrupt >> "$6""#, "invalid, or ambiguous"),
         (r#"rm "$6""#, "missing, invalid"),
     ] {
         let (cwd, l) = guarded_launcher(&fake_provider("rate_limit", extra));
-        let out = run_single(&l, &agent_fixture(), "fixed brief body", cwd.path(), None, None, None).await;
+        let out = run_single(
+            &l,
+            &agent_fixture(),
+            "fixed brief body",
+            cwd.path(),
+            None,
+            None,
+            None,
+        )
+        .await;
         // A transient failure after work continues in place first; the
         // replay refusal applies once the auto-continues are exhausted.
-        assert!(out.is_error && out.content.contains(reason), "{}", out.content);
+        assert!(
+            out.is_error && out.content.contains(reason),
+            "{}",
+            out.content
+        );
         assert!(out.content.contains("auto-continue 3/3"), "{}", out.content);
         let entry = &l.registry.snapshot()[0];
         assert_eq!(entry.route.account.as_deref(), Some("alpha"));
@@ -1784,29 +2586,53 @@ async fn o6_retry_retains_side_effect_or_ambiguous_attempt_evidence() {
 fn flaky_worker(kind: &str, fail_runs: usize) -> String {
     let failure = json!({"session_id":"s","model":"m","finish_reason":"error","duration_ms":1,"usage":{},"messages":[],
         "status":"failed","error_kind":kind,"error":"provider transport failed: send timeout"});
-    format!(r#"
+    format!(
+        r#"
         echo "${{12}}" >> attempts
         test -e "$6" || printf '{{"type":"session","version":2,"id":"s","timestamp":"now","cwd":"%s","model":"%s","base_url":"%s"}}\n' "$PWD" "${{12}}" "${{14}}" > "$6"
         touch "$(dirname "$6")/tool-dispatched"
         if [ "$(wc -l < attempts)" -le {fail_runs} ]; then echo '{failure}'; exit 1; fi
-        echo '{OK_ENV}'"#)
+        echo '{OK_ENV}'"#
+    )
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn transient_failure_after_work_auto_continues_same_transcript() {
     let (cwd, l) = guarded_launcher(&flaky_worker("server", 1));
-    let out = run_single(&l, &agent_fixture(), "fixed brief body", cwd.path(), None, None, None).await;
+    let out = run_single(
+        &l,
+        &agent_fixture(),
+        "fixed brief body",
+        cwd.path(),
+        None,
+        None,
+        None,
+    )
+    .await;
     assert!(!out.is_error, "{}", out.content);
-    assert!(out.content.contains("auto-continue 1/3: provider server on alpha/gpt-5.4 → alpha/gpt-5.4"), "{}", out.content);
-    assert_eq!(std::fs::read_to_string(cwd.path().join("attempts")).unwrap(), "gpt-5.4\ngpt-5.4\n");
+    assert!(
+        out.content
+            .contains("auto-continue 1/3: provider server on alpha/gpt-5.4 → alpha/gpt-5.4"),
+        "{}",
+        out.content
+    );
+    assert_eq!(
+        std::fs::read_to_string(cwd.path().join("attempts")).unwrap(),
+        "gpt-5.4\ngpt-5.4\n"
+    );
     let snap = l.registry.snapshot();
     assert_eq!(snap.len(), 1);
     assert_eq!(snap[0].state, AgentState::Completed);
     let brief = std::fs::read_to_string(snap[0].dir.join("brief.md")).unwrap();
     let amendments = crate::agent::brief::parse_amendments(&brief);
     assert_eq!(amendments.len(), 1);
-    assert!(amendments[0].1.contains("previous model request failed (server)"), "{brief}");
+    assert!(
+        amendments[0]
+            .1
+            .contains("previous model request failed (server)"),
+        "{brief}"
+    );
     assert!(!snap[0].dir.join("first-attempt").exists());
 }
 
@@ -1814,19 +2640,65 @@ async fn transient_failure_after_work_auto_continues_same_transcript() {
 #[tokio::test]
 async fn auto_continue_gives_up_after_limit_and_skips_non_transient() {
     let (cwd, l) = guarded_launcher(&flaky_worker("server", 99));
-    let out = run_single(&l, &agent_fixture(), "fixed brief body", cwd.path(), None, None, None).await;
+    let out = run_single(
+        &l,
+        &agent_fixture(),
+        "fixed brief body",
+        cwd.path(),
+        None,
+        None,
+        None,
+    )
+    .await;
     assert!(out.is_error);
-    for n in 1..=3 { assert!(out.content.contains(&format!("auto-continue {n}/3")), "{}", out.content); }
+    for n in 1..=3 {
+        assert!(
+            out.content.contains(&format!("auto-continue {n}/3")),
+            "{}",
+            out.content
+        );
+    }
     assert!(!out.content.contains("auto-continue 4/"), "{}", out.content);
-    assert!(out.content.contains("fallback skipped: a potentially side-effecting tool"), "{}", out.content);
-    assert_eq!(std::fs::read_to_string(cwd.path().join("attempts")).unwrap().lines().count(), 4);
+    assert!(
+        out.content
+            .contains("fallback skipped: a potentially side-effecting tool"),
+        "{}",
+        out.content
+    );
+    assert_eq!(
+        std::fs::read_to_string(cwd.path().join("attempts"))
+            .unwrap()
+            .lines()
+            .count(),
+        4
+    );
     assert_eq!(l.registry.snapshot()[0].state, AgentState::Failed);
 
     for kind in ["auth", "billing", "other"] {
         let (cwd, l) = guarded_launcher(&flaky_worker(kind, 1));
-        let out = run_single(&l, &agent_fixture(), "fixed brief body", cwd.path(), None, None, None).await;
-        assert!(out.is_error && !out.content.contains("auto-continue"), "{kind}: {}", out.content);
-        assert_eq!(std::fs::read_to_string(cwd.path().join("attempts")).unwrap().lines().count(), 1, "{kind}");
+        let out = run_single(
+            &l,
+            &agent_fixture(),
+            "fixed brief body",
+            cwd.path(),
+            None,
+            None,
+            None,
+        )
+        .await;
+        assert!(
+            out.is_error && !out.content.contains("auto-continue"),
+            "{kind}: {}",
+            out.content
+        );
+        assert_eq!(
+            std::fs::read_to_string(cwd.path().join("attempts"))
+                .unwrap()
+                .lines()
+                .count(),
+            1,
+            "{kind}"
+        );
     }
 }
 
@@ -1839,13 +2711,28 @@ async fn supervisor_lifecycle_is_written_to_the_child_timeline() {
     use crate::agent::worker_timeline as tl;
     // The child prints the identity it was handed, so the hand-off is
     // observable without the real binary.
-    let script = format!(r#"
+    let script = format!(
+        r#"
         printf '%s\n%s\n' "$NANOPI_TIMELINE_PROC" "$NANOPI_TIMELINE_DISPATCH" > "$(dirname "$6")/identity"
-        echo '{OK_ENV}'"#);
+        echo '{OK_ENV}'"#
+    );
     let (cwd, l) = guarded_launcher(&script);
-    let out = run_single(&l, &agent_fixture(), "fixed brief body", cwd.path(), None, None, None).await;
+    let out = run_single(
+        &l,
+        &agent_fixture(),
+        "fixed brief body",
+        cwd.path(),
+        None,
+        None,
+        None,
+    )
+    .await;
     assert!(!out.is_error, "{}", out.content);
-    let dir = PathBuf::from(out.metadata.as_ref().unwrap()["agent_dir"].as_str().unwrap());
+    let dir = PathBuf::from(
+        out.metadata.as_ref().unwrap()["agent_dir"]
+            .as_str()
+            .unwrap(),
+    );
 
     // The child received the identity the supervisor recorded.
     let identity = std::fs::read_to_string(dir.join("identity")).expect("child wrote identity");
@@ -1860,19 +2747,33 @@ async fn supervisor_lifecycle_is_written_to_the_child_timeline() {
     assert!(has(tl::Kind::ProcExit), "proc_exit written");
     assert!(has(tl::Kind::RunEnd), "run_end written");
     assert!(
-        journal.iter().any(|l| l.k == tl::Kind::ProcStart && l.target_proc == Some(proc_id) && l.dispatch == Some(dispatch)),
+        journal.iter().any(|l| l.k == tl::Kind::ProcStart
+            && l.target_proc == Some(proc_id)
+            && l.dispatch == Some(dispatch)),
         "proc_start names the child the supervisor handed over"
     );
     assert!(
-        journal.iter().any(|l| l.k == tl::Kind::RunEnd && l.dispatch == Some(dispatch)),
+        journal
+            .iter()
+            .any(|l| l.k == tl::Kind::RunEnd && l.dispatch == Some(dispatch)),
         "run_end closes the same dispatch"
     );
     // Supervisor phases are recorded, and the whole dispatch reconciles.
-    assert!(journal.iter().any(|l| l.ph == Some(tl::Phase::Queue)), "queue wait recorded");
+    assert!(
+        journal.iter().any(|l| l.ph == Some(tl::Phase::Queue)),
+        "queue wait recorded"
+    );
     let summary = tl::summary(&dir).expect("summary");
-    assert_eq!(summary.data_quality, tl::DataQuality::Complete, "{summary:?}");
+    assert_eq!(
+        summary.data_quality,
+        tl::DataQuality::Complete,
+        "{summary:?}"
+    );
     assert!(summary.reconciled(), "{summary:?}");
-    assert!(summary.wall.queue_ms > 0 || summary.wall.local_ms > 0, "{summary:?}");
+    assert!(
+        summary.wall.queue_ms > 0 || summary.wall.local_ms > 0,
+        "{summary:?}"
+    );
 }
 
 /// Finding 1 / design §1.2: every spawn of one dispatch (auto-continue)
@@ -1883,50 +2784,125 @@ async fn supervisor_lifecycle_is_written_to_the_child_timeline() {
 #[tokio::test]
 async fn auto_continue_gives_every_spawn_a_fresh_proc_id() {
     use crate::agent::worker_timeline as tl;
-    let script = format!(r#"
+    let script = format!(
+        r#"
         printf '%s\n' "$NANOPI_TIMELINE_PROC" >> "$(dirname "$6")/identities"
-        {}"#, flaky_worker("server", 1));
+        {}"#,
+        flaky_worker("server", 1)
+    );
     let (cwd, l) = guarded_launcher(&script);
-    let out = run_single(&l, &agent_fixture(), "fixed brief body", cwd.path(), None, None, None).await;
+    let out = run_single(
+        &l,
+        &agent_fixture(),
+        "fixed brief body",
+        cwd.path(),
+        None,
+        None,
+        None,
+    )
+    .await;
     assert!(!out.is_error, "{}", out.content);
     assert!(out.content.contains("auto-continue 1/3"), "{}", out.content);
-    let dir = PathBuf::from(out.metadata.as_ref().unwrap()["agent_dir"].as_str().unwrap());
+    let dir = PathBuf::from(
+        out.metadata.as_ref().unwrap()["agent_dir"]
+            .as_str()
+            .unwrap(),
+    );
 
-    let handed: Vec<tl::Id> = std::fs::read_to_string(dir.join("identities")).unwrap()
-        .lines().map(|l| tl::Id::from_hex(l).expect("proc id")).collect();
+    let handed: Vec<tl::Id> = std::fs::read_to_string(dir.join("identities"))
+        .unwrap()
+        .lines()
+        .map(|l| tl::Id::from_hex(l).expect("proc id"))
+        .collect();
     assert_eq!(handed.len(), 2, "two spawns");
     assert_ne!(handed[0], handed[1], "each spawn gets its own proc id");
 
     let journal = tl::read_lines(&dir);
-    let starts: Vec<tl::Id> = journal.iter().filter(|l| l.k == tl::Kind::ProcStart).filter_map(|l| l.target_proc).collect();
-    let exits: Vec<tl::Id> = journal.iter().filter(|l| l.k == tl::Kind::ProcExit).filter_map(|l| l.target_proc).collect();
+    let starts: Vec<tl::Id> = journal
+        .iter()
+        .filter(|l| l.k == tl::Kind::ProcStart)
+        .filter_map(|l| l.target_proc)
+        .collect();
+    let exits: Vec<tl::Id> = journal
+        .iter()
+        .filter(|l| l.k == tl::Kind::ProcExit)
+        .filter_map(|l| l.target_proc)
+        .collect();
     assert_eq!(starts, handed, "proc_start names each handed-over id");
     assert_eq!(exits, handed, "proc_exit pairs with its own proc_start");
 
     // Replay the two children on top of the supervisor's real lines:
     // both number their spans from 0, attempt 1 dies with its tool open.
-    let supervisor: Vec<tl::TimelineLine> = journal.iter().filter(|l| l.k != tl::Kind::RunEnd).cloned().collect();
-    let start2 = supervisor.iter().filter(|l| l.k == tl::Kind::ProcStart).nth(1).unwrap().clone();
-    let exit2_pos = supervisor.iter().rposition(|l| l.k == tl::Kind::ProcExit).unwrap();
+    let supervisor: Vec<tl::TimelineLine> = journal
+        .iter()
+        .filter(|l| l.k != tl::Kind::RunEnd)
+        .cloned()
+        .collect();
+    let start2 = supervisor
+        .iter()
+        .filter(|l| l.k == tl::Kind::ProcStart)
+        .nth(1)
+        .unwrap()
+        .clone();
+    let exit2_pos = supervisor
+        .iter()
+        .rposition(|l| l.k == tl::Kind::ProcExit)
+        .unwrap();
     let mut mid: Vec<tl::TimelineLine> = supervisor[..exit2_pos].to_vec();
-    let first_start = supervisor.iter().find(|l| l.k == tl::Kind::ProcStart).unwrap();
+    let first_start = supervisor
+        .iter()
+        .find(|l| l.k == tl::Kind::ProcStart)
+        .unwrap();
     mid.push(tl::TimelineLine::new(tl::Kind::Boot, handed[0], 0, 0).at(first_start.at));
-    mid.push(tl::TimelineLine::new(tl::Kind::Begin, handed[0], 1, 1).at(first_start.at + 1).span(0, tl::Phase::Tool).tool(tl::ToolKind::Bash));
+    mid.push(
+        tl::TimelineLine::new(tl::Kind::Begin, handed[0], 1, 1)
+            .at(first_start.at + 1)
+            .span(0, tl::Phase::Tool)
+            .tool(tl::ToolKind::Bash),
+    );
     mid.push(tl::TimelineLine::new(tl::Kind::Boot, handed[1], 0, 0).at(start2.at));
-    mid.push(tl::TimelineLine::new(tl::Kind::Begin, handed[1], 1, 1).at(start2.at + 1).span(0, tl::Phase::Tool).tool(tl::ToolKind::Bash));
+    mid.push(
+        tl::TimelineLine::new(tl::Kind::Begin, handed[1], 1, 1)
+            .at(start2.at + 1)
+            .span(0, tl::Phase::Tool)
+            .tool(tl::ToolKind::Bash),
+    );
     let view = tl::live_view(&mid, start2.mono + 5);
     assert_eq!(view.proc, Some(handed[1]), "{view:?}");
-    assert_ne!(view.liveness, tl::Liveness::Dead, "attempt 2 is alive: {view:?}");
+    assert_ne!(
+        view.liveness,
+        tl::Liveness::Dead,
+        "attempt 2 is alive: {view:?}"
+    );
     assert_eq!(view.state, tl::LiveState::Tool, "{view:?}");
 
-    mid.push(tl::TimelineLine::new(tl::Kind::End, handed[1], 2, 3).at(start2.at + 3).span(0, tl::Phase::Tool).tool(tl::ToolKind::Bash).outcome(tl::Outcome::Ok));
+    mid.push(
+        tl::TimelineLine::new(tl::Kind::End, handed[1], 2, 3)
+            .at(start2.at + 3)
+            .span(0, tl::Phase::Tool)
+            .tool(tl::ToolKind::Bash)
+            .outcome(tl::Outcome::Ok),
+    );
     let mut all = mid.clone();
     all.extend(journal[exit2_pos..].iter().cloned());
     let summary = tl::aggregate(&all);
     assert_eq!(summary.counts.procs, 2, "{summary:?}");
-    let tool_tops: Vec<_> = summary.top.iter().filter(|t| t.ph == tl::Phase::Tool).collect();
-    assert!(tool_tops.iter().any(|t| t.closed && t.ms == 2), "attempt 2's end closes its own begin: {tool_tops:?}");
-    assert!(tool_tops.iter().filter(|t| t.closed).all(|t| t.ms == 2 && t.proc == handed[1]), "no cross-attempt pairing: {tool_tops:?}");
+    let tool_tops: Vec<_> = summary
+        .top
+        .iter()
+        .filter(|t| t.ph == tl::Phase::Tool)
+        .collect();
+    assert!(
+        tool_tops.iter().any(|t| t.closed && t.ms == 2),
+        "attempt 2's end closes its own begin: {tool_tops:?}"
+    );
+    assert!(
+        tool_tops
+            .iter()
+            .filter(|t| t.closed)
+            .all(|t| t.ms == 2 && t.proc == handed[1]),
+        "no cross-attempt pairing: {tool_tops:?}"
+    );
     assert!(summary.reconciled(), "{summary:?}");
 }
 
@@ -1935,99 +2911,233 @@ async fn auto_continue_gives_every_spawn_a_fresh_proc_id() {
 async fn auto_continue_waits_out_health_cooldown() {
     // No hold recorded: the per-attempt backoff applies.
     let (cwd, l) = guarded_launcher(&flaky_worker("rate_limit", 1));
-    let out = run_single(&l, &agent_fixture(), "fixed brief body", cwd.path(), None, None, None).await;
-    assert!(!out.is_error && out.content.contains("auto-continue 1/3") && out.content.contains("after 15s wait"), "{}", out.content);
+    let out = run_single(
+        &l,
+        &agent_fixture(),
+        "fixed brief body",
+        cwd.path(),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert!(
+        !out.is_error
+            && out.content.contains("auto-continue 1/3")
+            && out.content.contains("after 15s wait"),
+        "{}",
+        out.content
+    );
 
     // The child records a 40s model hold (as the real provider layer
     // does); its hint wins and the relaunch stays on the held model.
     let home = tempfile::tempdir().unwrap();
-    let hold = format!(r#"printf '{{"accounts":{{}},"models":{{"alpha":{{"gpt-5.4":{{"reason":"rate_limit","since":%s,"until":%s}}}}}}}}' "$(($(date +%s)*1000))" "$(($(date +%s)*1000+40000))" > '{}/model-health.json'"#,
-        home.path().display());
+    let hold = format!(
+        r#"printf '{{"accounts":{{}},"models":{{"alpha":{{"gpt-5.4":{{"reason":"rate_limit","since":%s,"until":%s}}}}}}}}' "$(($(date +%s)*1000))" "$(($(date +%s)*1000+40000))" > '{}/model-health.json'"#,
+        home.path().display()
+    );
     let (cwd, mut l) = guarded_launcher(&format!("{hold}\n{}", flaky_worker("rate_limit", 1)));
     l.spec.health_home = Some(home.path().into());
-    let out = run_single(&l, &agent_fixture(), "fixed brief body", cwd.path(), None, None, None).await;
+    let out = run_single(
+        &l,
+        &agent_fixture(),
+        "fixed brief body",
+        cwd.path(),
+        None,
+        None,
+        None,
+    )
+    .await;
     assert!(!out.is_error, "{}", out.content);
-    assert!(out.content.contains("auto-continue 1/3")
-        && (out.content.contains("after 40s wait") || out.content.contains("after 39s wait")), "{}", out.content);
-    assert_eq!(std::fs::read_to_string(cwd.path().join("attempts")).unwrap(), "gpt-5.4\ngpt-5.4\n");
+    assert!(
+        out.content.contains("auto-continue 1/3")
+            && (out.content.contains("after 40s wait") || out.content.contains("after 39s wait")),
+        "{}",
+        out.content
+    );
+    assert_eq!(
+        std::fs::read_to_string(cwd.path().join("attempts")).unwrap(),
+        "gpt-5.4\ngpt-5.4\n"
+    );
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn continuation_waits_out_short_cooldown_of_original_route() {
-    let script = format!(r#"
+    let script = format!(
+        r#"
         printf '{{"type":"session","version":2,"id":"s","timestamp":"now","cwd":"%s","model":"%s","base_url":"%s"}}\n' "$PWD" "${{12}}" "${{14}}" > "$6"
-        echo '{OK_ENV}'"#);
+        echo '{OK_ENV}'"#
+    );
     let (cwd, mut first) = guarded_launcher(&script);
     let home = tempfile::tempdir().unwrap();
     first.spec.health_home = Some(home.path().into());
-    assert!(!run_single(&first, &agent_fixture(), "task", cwd.path(), None, None, None).await.is_error);
+    assert!(
+        !run_single(
+            &first,
+            &agent_fixture(),
+            "task",
+            cwd.path(),
+            None,
+            None,
+            None
+        )
+        .await
+        .is_error
+    );
     let mut later = first.clone();
-    later.registry = AgentRegistry::with_run_id(&crate::config::AgentConfig::default(), first.registry.run_id().into());
-    let entry = later.registry.adopt_from_disk(&crate::paths::project_agents_dir(cwd.path()), "a1").unwrap();
-    crate::provider::health::observe(home.path(), "alpha", "gpt-5.4", crate::provider::health::now(),
-        Some(crate::provider::ErrorKind::RateLimit)).unwrap();
+    later.registry = AgentRegistry::with_run_id(
+        &crate::config::AgentConfig::default(),
+        first.registry.run_id().into(),
+    );
+    let entry = later
+        .registry
+        .adopt_from_disk(&crate::paths::project_agents_dir(cwd.path()), "a1")
+        .unwrap();
+    crate::provider::health::observe(
+        home.path(),
+        "alpha",
+        "gpt-5.4",
+        crate::provider::health::now(),
+        Some(crate::provider::ErrorKind::RateLimit),
+    )
+    .unwrap();
     let p = prepare_continue(&later, "a1", &entry.dir, cwd.path()).unwrap();
     later.registry.reactivate("a1").unwrap();
     let out = run_body(&later.registry, p).await;
-    assert!(!out.is_error && out.content.contains("continuation waited"), "{}", out.content);
+    assert!(
+        !out.is_error && out.content.contains("continuation waited"),
+        "{}",
+        out.content
+    );
     assert_eq!(out.metadata.unwrap()["account"], "alpha");
     // A long (auth, 600s) hold still refuses up front.
-    crate::provider::health::observe(home.path(), "alpha", "gpt-5.4", crate::provider::health::now(),
-        Some(crate::provider::ErrorKind::Auth)).unwrap();
-    assert!(prepare_continue(&later, "a1", &entry.dir, cwd.path()).err().unwrap().contains("original route blocked"));
+    crate::provider::health::observe(
+        home.path(),
+        "alpha",
+        "gpt-5.4",
+        crate::provider::health::now(),
+        Some(crate::provider::ErrorKind::Auth),
+    )
+    .unwrap();
+    assert!(prepare_continue(&later, "a1", &entry.dir, cwd.path())
+        .err()
+        .unwrap()
+        .contains("original route blocked"));
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn o6_adopted_worker_resumes_exact_route_with_current_budget() {
-    let script = format!(r#"
+    let script = format!(
+        r#"
         printf '{{"type":"session","version":2,"id":"s","timestamp":"now","cwd":"%s","model":"%s","base_url":"%s"}}\n' "$PWD" "${{12}}" "${{14}}" > "$6"
         echo "${{10}}" > "$(dirname "$6")/budget"
-        echo '{OK_ENV}'"#);
+        echo '{OK_ENV}'"#
+    );
     let (cwd, first) = guarded_launcher(&script);
-    assert!(!run_single(&first, &agent_fixture(), "task", cwd.path(), None, None, None).await.is_error);
+    assert!(
+        !run_single(
+            &first,
+            &agent_fixture(),
+            "task",
+            cwd.path(),
+            None,
+            None,
+            None
+        )
+        .await
+        .is_error
+    );
     let mut later = first.clone();
-    later.registry = AgentRegistry::with_run_id(&crate::config::AgentConfig::default(), first.registry.run_id().into());
-    let entry = later.registry.adopt_from_disk(&crate::paths::project_agents_dir(cwd.path()), "a1").unwrap();
+    later.registry = AgentRegistry::with_run_id(
+        &crate::config::AgentConfig::default(),
+        first.registry.run_id().into(),
+    );
+    let entry = later
+        .registry
+        .adopt_from_disk(&crate::paths::project_agents_dir(cwd.path()), "a1")
+        .unwrap();
     later.spec.budget.max_tokens_per_run = Some(30);
     let record = entry.dir.join(TOOLS_RECORD);
     let saved = std::fs::read_to_string(&record).unwrap();
-    std::fs::write(&record, saved.replace(r#""account":"alpha""#, r#""account":"beta""#)).unwrap();
-    assert!(prepare_continue(&later, "a1", &entry.dir, cwd.path()).err().unwrap()
+    std::fs::write(
+        &record,
+        saved.replace(r#""account":"alpha""#, r#""account":"beta""#),
+    )
+    .unwrap();
+    assert!(prepare_continue(&later, "a1", &entry.dir, cwd.path())
+        .err()
+        .unwrap()
         .contains("original account/model cannot be confirmed"));
     std::fs::write(&record, saved).unwrap();
     let p = prepare_continue(&later, "a1", &entry.dir, cwd.path()).unwrap();
     assert_eq!(p.endpoint.as_ref().unwrap().account_id, "alpha");
-    later.registry.record_worker_usage("alpha", "gpt-5.4", &json!({"input_tokens":11}));
+    later
+        .registry
+        .record_worker_usage("alpha", "gpt-5.4", &json!({"input_tokens":11}));
     later.registry.reactivate("a1").unwrap();
     assert!(!run_body(&later.registry, p).await.is_error);
-    assert_eq!(std::fs::read_to_string(entry.dir.join("budget")).unwrap().trim(), "19");
+    assert_eq!(
+        std::fs::read_to_string(entry.dir.join("budget"))
+            .unwrap()
+            .trim(),
+        "19"
+    );
     later.spec.disabled_models = vec!["alpha/*".parse().unwrap()];
-    assert!(prepare_continue(&later, "a1", &entry.dir, cwd.path()).err().unwrap().contains("original route blocked"));
+    assert!(prepare_continue(&later, "a1", &entry.dir, cwd.path())
+        .err()
+        .unwrap()
+        .contains("original route blocked"));
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn o6_explicit_agent_model_never_fails_over() {
     let (cwd, l) = guarded_launcher(&fake_provider("server", ""));
-    let agent = AgentConfig { model: Some("alpha/gpt-5.4".into()), ..agent_fixture() };
+    let agent = AgentConfig {
+        model: Some("alpha/gpt-5.4".into()),
+        ..agent_fixture()
+    };
     let out = run_single(&l, &agent, "fixed brief body", cwd.path(), None, None, None).await;
     assert!(out.is_error);
-    assert_eq!(l.registry.snapshot()[0].route.account.as_deref(), Some("alpha"));
+    assert_eq!(
+        l.registry.snapshot()[0].route.account.as_deref(),
+        Some("alpha")
+    );
 }
 
 #[test]
 fn m4_capability_checks_and_context_warning() {
     let (_, _, _, ep) = crate::worker_routing::tests::fixture();
-    let mut model = WorkerModel { id: "tiny".into(), account: ep.account_id, model: ep.model, tags: crate::models::Tags::EMPTY, context: Some(100), max_difficulty: Difficulty::Medium };
+    let mut model = WorkerModel {
+        id: "tiny".into(),
+        account: ep.account_id,
+        model: ep.model,
+        tags: crate::models::Tags::EMPTY,
+        context: Some(100),
+        max_difficulty: Difficulty::Medium,
+    };
     model.tags.vision = Some(false);
-    assert!(BriefNeeds::new("![photo](a.png)", "").check(&model).unwrap_err().contains("vision"));
-    assert!(BriefNeeds::new("read metadata from a.png", "").check(&model).is_ok());
+    assert!(BriefNeeds::new("![photo](a.png)", "")
+        .check(&model)
+        .unwrap_err()
+        .contains("vision"));
+    assert!(BriefNeeds::new("read metadata from a.png", "")
+        .check(&model)
+        .is_ok());
     model.tags.tools = Some(false);
-    assert!(BriefNeeds::new("task", "").check(&model).unwrap_err().contains("tools"));
-    assert!(BriefNeeds::new(&"x".repeat(240), "").context_warning(&model).is_none());
-    assert!(BriefNeeds::new(&"x".repeat(241), "").context_warning(&model).unwrap().contains("60%"));
+    assert!(BriefNeeds::new("task", "")
+        .check(&model)
+        .unwrap_err()
+        .contains("tools"));
+    assert!(BriefNeeds::new(&"x".repeat(240), "")
+        .context_warning(&model)
+        .is_none());
+    assert!(BriefNeeds::new(&"x".repeat(241), "")
+        .context_warning(&model)
+        .unwrap()
+        .contains("60%"));
 }
 
 #[cfg(unix)]
@@ -2047,7 +3157,16 @@ async fn brief_and_dir_exist_before_spawn() {
         "[ -f \"$4\" ] || exit 7; [ \"$NANOPI_AGENT_ID\" = a1 ] || exit 8; echo '{OK_ENV}'"
     );
     let l = launcher(&script, 8, 4);
-    let out = run_single(&l, &agent_fixture(), "find the thing", &cwd, None, None, None).await;
+    let out = run_single(
+        &l,
+        &agent_fixture(),
+        "find the thing",
+        &cwd,
+        None,
+        None,
+        None,
+    )
+    .await;
     assert!(!out.is_error, "{}", out.content);
     let dir = cwd
         .join(".nanopi/agents")
@@ -2071,7 +3190,10 @@ async fn brief_and_dir_exist_before_spawn() {
         assert!(b.contains(want), "brief missing {want}: {b}");
     }
     assert_eq!(l.registry.snapshot()[0].state, AgentState::Completed);
-    assert!(l.registry.snapshot()[0].pid.is_none(), "the reaped child must not be controllable");
+    assert!(
+        l.registry.snapshot()[0].pid.is_none(),
+        "the reaped child must not be controllable"
+    );
     let _ = std::fs::remove_dir_all(&cwd);
 }
 
@@ -2083,18 +3205,17 @@ async fn background_dispatch_returns_immediately() {
     // below is generous enough to hold on a loaded machine.
     let l = launcher(&format!("sleep 60; echo '{OK_ENV}'"), 8, 4);
     let start = std::time::Instant::now();
-    let out = AgentTool::with_parts(
-        l.registry.clone(),
-        l.spec.clone(),
-        l.program.clone(),
-    )
-    .execute(
-        with_contract(json!({"task": "slow task", "background": true})),
-        &ToolContext { cwd: cwd.clone() },
-    )
-    .await
-    .expect("in-band dispatch");
-    assert!(start.elapsed() < Duration::from_secs(30), "must not block on the child");
+    let out = AgentTool::with_parts(l.registry.clone(), l.spec.clone(), l.program.clone())
+        .execute(
+            with_contract(json!({"task": "slow task", "background": true})),
+            &ToolContext { cwd: cwd.clone() },
+        )
+        .await
+        .expect("in-band dispatch");
+    assert!(
+        start.elapsed() < Duration::from_secs(30),
+        "must not block on the child"
+    );
     assert!(!out.is_error, "{}", out.content);
     let v: Value = serde_json::from_str(&out.content).unwrap();
     assert_eq!(v["id"].as_str(), Some("a1"));
@@ -2117,10 +3238,16 @@ async fn background_default_applies_when_flag_omitted() {
     let tool = AgentTool::with_parts(l.registry.clone(), l.spec.clone(), l.program.clone());
     let start = std::time::Instant::now();
     let out = tool
-        .execute(with_contract(json!({"task": "slow task"})), &ToolContext { cwd: cwd.clone() })
+        .execute(
+            with_contract(json!({"task": "slow task"})),
+            &ToolContext { cwd: cwd.clone() },
+        )
         .await
         .expect("in-band dispatch");
-    assert!(start.elapsed() < Duration::from_secs(30), "must not block on the child");
+    assert!(
+        start.elapsed() < Duration::from_secs(30),
+        "must not block on the child"
+    );
     let v: Value = serde_json::from_str(&out.content).unwrap();
     assert_eq!(v["id"].as_str(), Some("a1"));
     l.registry.stop_all();
@@ -2135,7 +3262,10 @@ async fn background_parallel_is_accepted_outside_single_mode() {
     let l = launcher(&format!("echo '{OK_ENV}'"), 8, 4);
     let tool = AgentTool::with_parts(l.registry.clone(), l.spec.clone(), l.program.clone());
     let out = tool
-        .execute(with_contract(json!({"tasks": [{"task": "t1"}], "background": true})), &ToolContext { cwd: cwd.clone() })
+        .execute(
+            with_contract(json!({"tasks": [{"task": "t1"}], "background": true})),
+            &ToolContext { cwd: cwd.clone() },
+        )
         .await
         .expect("background is valid in parallel mode");
     assert!(!out.is_error, "{}", out.content);
@@ -2168,7 +3298,10 @@ async fn max_concurrency_one_runs_sequentially() {
     let l = launcher(&format!("sleep 0.4; echo '{OK_ENV}'"), 8, 1);
     let a = agent_fixture();
     let t0 = std::time::Instant::now();
-    let (x, y) = tokio::join!(run_single(&l, &a, "1", &cwd, None, None, None), run_single(&l, &a, "2", &cwd, None, None, None));
+    let (x, y) = tokio::join!(
+        run_single(&l, &a, "1", &cwd, None, None, None),
+        run_single(&l, &a, "2", &cwd, None, None, None)
+    );
     assert!(!x.is_error && !y.is_error);
     assert!(
         t0.elapsed() >= Duration::from_millis(800),
@@ -2237,9 +3370,7 @@ async fn fallback_report_written_when_child_leaves_none() {
 #[tokio::test]
 async fn fallback_report_not_overwritten_when_child_writes_one() {
     let cwd = tmp("fallback-keep");
-    let script = format!(
-        "echo MINE > \"$(dirname \"$4\")/report.md\"; echo '{OK_ENV}'"
-    );
+    let script = format!("echo MINE > \"$(dirname \"$4\")/report.md\"; echo '{OK_ENV}'");
     let l = launcher(&script, 8, 4);
     let out = run_single(&l, &agent_fixture(), "t", &cwd, None, None, None).await;
     assert!(!out.is_error);
@@ -2297,7 +3428,10 @@ fn ensure_gitignore_entry_skips_when_prefix_dir_already_ignored() {
     std::fs::write(dir.join(".gitignore"), ".nanopi/\n").unwrap();
     ensure_gitignore_entry(&dir, ".nanopi/worktrees/");
     let gi = std::fs::read_to_string(dir.join(".gitignore")).unwrap();
-    assert_eq!(gi, ".nanopi/\n", "should not append a redundant entry: {gi}");
+    assert_eq!(
+        gi, ".nanopi/\n",
+        "should not append a redundant entry: {gi}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -2332,11 +3466,17 @@ async fn invalid_inline_override_fails_before_spawn() {
         description: None,
         isolation: None,
         name: None,
-        scope: Vec::new(), supersedes: None, plan: test_plan(),
+        scope: Vec::new(),
+        supersedes: None,
+        plan: test_plan(),
     };
     let out = run_item(&l, &item, &item.task, AgentScope::Project, &cwd).await;
     assert!(out.is_error);
-    assert!(out.content.contains("unknown or denied tool"), "{}", out.content);
+    assert!(
+        out.content.contains("unknown or denied tool"),
+        "{}",
+        out.content
+    );
     let run_dir = cwd.join(".nanopi/agents").join(l.registry.run_id());
     assert!(!run_dir.exists(), "no agent dir should have been reserved");
 
@@ -2350,7 +3490,9 @@ async fn invalid_inline_override_fails_before_spawn() {
         description: None,
         isolation: None,
         name: None,
-        scope: Vec::new(), supersedes: None, plan: test_plan(),
+        scope: Vec::new(),
+        supersedes: None,
+        plan: test_plan(),
     };
     let out = run_item(&l, &item, &item.task, AgentScope::Project, &cwd).await;
     assert!(out.is_error);
@@ -2371,7 +3513,11 @@ fn tmp_repo(tag: &str) -> PathBuf {
             .args(args)
             .output()
             .expect("spawn git");
-        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     };
     run(&["init", "-q"]);
     run(&["config", "user.name", "nanopi-test"]);
@@ -2387,12 +3533,28 @@ fn tmp_repo(tag: &str) -> PathBuf {
 fn o6_continuation_uses_the_original_worktree_or_refuses() {
     let cwd = tmp_repo("o6-cont-worktree");
     let l = launcher("exit 0", 8, 4);
-    let first = prepare_run(&l, &agent_fixture(), "task", &cwd, None, None, Some("worktree")).unwrap();
+    let first = prepare_run(
+        &l,
+        &agent_fixture(),
+        "task",
+        &cwd,
+        None,
+        None,
+        Some("worktree"),
+    )
+    .unwrap();
     let wt = first.worktree.as_ref().unwrap();
     let again = prepare_continue(&l, &first.id, &first.dir, &cwd).unwrap();
-    assert_eq!(again.command.as_std().get_current_dir(), Some(wt.path.as_path()));
-    let status = std::process::Command::new("git").arg("-C").arg(&wt.path)
-        .args(["checkout", "-q", "--detach"]).status().unwrap();
+    assert_eq!(
+        again.command.as_std().get_current_dir(),
+        Some(wt.path.as_path())
+    );
+    let status = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&wt.path)
+        .args(["checkout", "-q", "--detach"])
+        .status()
+        .unwrap();
     assert!(status.success());
     assert!(prepare_continue(&l, &first.id, &first.dir, &cwd).is_err());
     std::fs::remove_dir_all(&cwd).unwrap();
@@ -2411,8 +3573,16 @@ async fn worktree_merge_conflict_aborts_and_keeps_branch() {
     let script = "echo 'worktree change' > README.md; echo '{OK_ENV}'".replace("{OK_ENV}", OK_ENV);
     let l = launcher(&script, 8, 4);
 
-    let prepared = prepare_run(&l, &agent_fixture(), "t", &repo, None, None, Some("worktree"))
-        .expect("prepare_run should create the worktree");
+    let prepared = prepare_run(
+        &l,
+        &agent_fixture(),
+        "t",
+        &repo,
+        None,
+        None,
+        Some("worktree"),
+    )
+    .expect("prepare_run should create the worktree");
     let wt = prepared.worktree.clone().expect("worktree created");
 
     // Diverge the main tree on the same file *after* the worktree's
@@ -2452,25 +3622,52 @@ async fn worktree_merge_conflict_aborts_and_keeps_branch() {
         .arg(&wt.branch)
         .output()
         .unwrap();
-    assert!(!String::from_utf8_lossy(&branch_list.stdout).trim().is_empty(), "branch should be kept");
+    assert!(
+        !String::from_utf8_lossy(&branch_list.stdout)
+            .trim()
+            .is_empty(),
+        "branch should be kept"
+    );
 
     let _ = std::fs::remove_dir_all(&repo);
 }
 
 fn scoped(name: &str, scope: &[&str]) -> AgentItem {
-    let mut it = parse_item(&with_contract(json!({"task": "t", "name": name})), "tasks[0]").unwrap();
+    let mut it = parse_item(
+        &with_contract(json!({"task": "t", "name": name})),
+        "tasks[0]",
+    )
+    .unwrap();
     it.scope = scope.iter().map(|s| s.to_string()).collect();
     it
 }
 
 #[test]
 fn m5_scope_parses_and_rejects_bad_shapes() {
-    let it = parse_item(&with_contract(json!({"task": "t", "scope": ["src/a/**", "README.md"]})), "tasks[0]").unwrap();
+    let it = parse_item(
+        &with_contract(json!({"task": "t", "scope": ["src/a/**", "README.md"]})),
+        "tasks[0]",
+    )
+    .unwrap();
     assert_eq!(it.scope, vec!["src/a/**", "README.md"]);
-    assert!(parse_item(&with_contract(json!({"task": "t", "scope": "src/**"})), "tasks[0]").unwrap_err().contains("tasks[0].scope"));
-    assert!(parse_item(&with_contract(json!({"task": "t", "scope": [""]})), "tasks[0]").is_err());
-    assert!(parse_item(&with_contract(json!({"task": "t", "scope": [1]})), "tasks[0]").is_err());
-    let props = &AgentTool::default().spec().parameters["properties"]["tasks"]["items"]["properties"];
+    assert!(parse_item(
+        &with_contract(json!({"task": "t", "scope": "src/**"})),
+        "tasks[0]"
+    )
+    .unwrap_err()
+    .contains("tasks[0].scope"));
+    assert!(parse_item(
+        &with_contract(json!({"task": "t", "scope": [""]})),
+        "tasks[0]"
+    )
+    .is_err());
+    assert!(parse_item(
+        &with_contract(json!({"task": "t", "scope": [1]})),
+        "tasks[0]"
+    )
+    .is_err());
+    let props =
+        &AgentTool::default().spec().parameters["properties"]["tasks"]["items"]["properties"];
     assert_eq!(props["scope"]["type"], "array");
     assert_eq!(props["isolation"]["enum"], json!(["worktree"]));
     assert!(with_scope_note("do it", &["src/a/**".into()]).contains("Write scope: `src/a/**`"));
@@ -2487,15 +3684,27 @@ fn m5_scope_overlap_is_a_pairwise_soft_warning() {
     assert!(!scopes_overlap("src/a/**", "src/b/**"));
     assert!(!scopes_overlap("src/a.rs", "src/ab.rs"));
     assert!(!scopes_overlap("src/a/**", "docs/**"));
-    let items = vec![scoped("Ada", &["src/net/**"]), scoped("Bo", &["src/ui/**"]), scoped("Cy", &["src/net/http.rs"]), scoped("Di", &[])];
+    let items = vec![
+        scoped("Ada", &["src/net/**"]),
+        scoped("Bo", &["src/ui/**"]),
+        scoped("Cy", &["src/net/http.rs"]),
+        scoped("Di", &[]),
+    ];
     let w = scope_overlap_warnings(&items);
     assert_eq!(w.len(), 1, "{w:?}");
-    assert!(w[0].contains("Ada") && w[0].contains("Cy") && w[0].contains("chain"), "{}", w[0]);
+    assert!(
+        w[0].contains("Ada") && w[0].contains("Cy") && w[0].contains("chain"),
+        "{}",
+        w[0]
+    );
 }
 
 #[test]
 fn o5_auto_worktree_requires_isolation_only_for_parallel_writers() {
-    let on = MergePolicy { auto_worktree: true, ..Default::default() };
+    let on = MergePolicy {
+        auto_worktree: true,
+        ..Default::default()
+    };
     let mut items = vec![scoped("A", &[]), scoped("B", &[]), scoped("R", &[])];
     items[1].tools = Some(vec!["Bash_tool".into()]);
     items[2].tools = Some(vec!["read".into(), "grep".into()]);
@@ -2503,7 +3712,13 @@ fn o5_auto_worktree_requires_isolation_only_for_parallel_writers() {
     assert!(items.iter().all(|i| i.isolation.is_none()));
     let note = apply_auto_worktree(&on, &mut items).expect("note");
     assert!(note.contains("2 parallel write task"), "{note}");
-    assert_eq!(items.iter().map(|i| i.isolation.is_some()).collect::<Vec<_>>(), [true, true, false]);
+    assert_eq!(
+        items
+            .iter()
+            .map(|i| i.isolation.is_some())
+            .collect::<Vec<_>>(),
+        [true, true, false]
+    );
     let mut single = vec![scoped("A", &[]), items[2].clone()];
     assert!(apply_auto_worktree(&on, &mut single).is_none());
 }
@@ -2513,20 +3728,32 @@ fn o5_auto_worktree_requires_isolation_only_for_parallel_writers() {
 async fn o5_requested_worktrees_refuse_dispatch_without_isolation() {
     let plain = tempfile::tempdir().unwrap();
     let unborn = tempfile::tempdir().unwrap();
-    assert!(std::process::Command::new("git").args(["init", "-q"])
-        .current_dir(unborn.path()).status().unwrap().success());
+    assert!(std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(unborn.path())
+        .status()
+        .unwrap()
+        .success());
     let marker = plain.path().join("child-started");
     let script = format!("touch '{}'; echo '{OK_ENV}'", marker.display());
     let mut l = launcher(&script, 1, 1);
     l.spec.merge.auto_worktree = true;
     for cwd in [plain.path(), unborn.path()] {
         let out = run_single(&l, &agent_fixture(), "t", cwd, None, None, Some("worktree")).await;
-        assert!(out.is_error && out.content.contains("not dispatched"), "{}", out.content);
+        assert!(
+            out.is_error && out.content.contains("not dispatched"),
+            "{}",
+            out.content
+        );
         assert!(!marker.exists());
     }
     let items = vec![scoped("A", &[]), scoped("B", &[])];
     let out = run_parallel(&l, items, AgentScope::User, plain.path()).await;
-    assert!(out.is_error && out.content.matches("not dispatched").count() == 2, "{}", out.content);
+    assert!(
+        out.is_error && out.content.matches("not dispatched").count() == 2,
+        "{}",
+        out.content
+    );
     assert!(!marker.exists());
 
     // A failed reservation/creation must not consume the only live slot.
@@ -2542,18 +3769,43 @@ async fn o5_worktree_requirement_with_git_missing() {
     if std::env::var_os(CHILD).is_none() {
         let repo = tmp_repo("o5-no-git");
         let result = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "tool::agent::tests::o5_worktree_requirement_with_git_missing"])
-            .env(CHILD, "1").env("PATH", "").current_dir(&repo).output().unwrap();
+            .args([
+                "--exact",
+                "tool::agent::tests::o5_worktree_requirement_with_git_missing",
+            ])
+            .env(CHILD, "1")
+            .env("PATH", "")
+            .current_dir(&repo)
+            .output()
+            .unwrap();
         let _ = std::fs::remove_dir_all(&repo);
-        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stdout));
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stdout)
+        );
         return;
     }
     let cwd = std::env::current_dir().unwrap();
     assert!(cwd.join(".git").is_dir());
     let l = launcher("exit 99", 1, 1);
-    let out = run_single(&l, &agent_fixture(), "t", &cwd, None, None, Some("worktree")).await;
-    assert!(out.is_error && out.content.contains("Git is unavailable")
-        && out.content.contains("not dispatched"), "{}", out.content);
+    let out = run_single(
+        &l,
+        &agent_fixture(),
+        "t",
+        &cwd,
+        None,
+        None,
+        Some("worktree"),
+    )
+    .await;
+    assert!(
+        out.is_error
+            && out.content.contains("Git is unavailable")
+            && out.content.contains("not dispatched"),
+        "{}",
+        out.content
+    );
 }
 
 #[cfg(unix)]
@@ -2566,7 +3818,9 @@ async fn o7_queue_execution_and_cancellation_are_distinct() {
     let dir = prepared.dir.clone();
     let run = run_body(&l.registry, prepared);
     tokio::pin!(run);
-    assert!(tokio::time::timeout(Duration::from_millis(40), &mut run).await.is_err());
+    assert!(tokio::time::timeout(Duration::from_millis(40), &mut run)
+        .await
+        .is_err());
     assert_eq!(l.registry.snapshot()[0].state, AgentState::Queued);
     drop(permit);
     let out = run.await;
@@ -2581,7 +3835,11 @@ async fn o7_queue_execution_and_cancellation_are_distinct() {
     let _permit = l.registry.acquire_run().await;
     let prepared = prepare_run(&l, &agent_fixture(), "task", cwd.path(), None, None, None).unwrap();
     let dir = prepared.dir.clone();
-    assert!(tokio::time::timeout(Duration::from_millis(40), run_body(&l.registry, prepared)).await.is_err());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(40), run_body(&l.registry, prepared))
+            .await
+            .is_err()
+    );
     let timings = LifecycleTimings::load(&dir);
     assert!(timings.queue_ms.unwrap() >= 40);
     assert_eq!(timings.execution_ms, None);
@@ -2592,7 +3850,8 @@ async fn o7_queue_execution_and_cancellation_are_distinct() {
 #[tokio::test]
 async fn o7_batch_times_premerge_and_shared_verification_separately() {
     let repo = tmp_repo("o7-timing");
-    let script = "echo x > \"file-$NANOPI_AGENT_ID.txt\"; echo '{OK_ENV}'".replace("{OK_ENV}", OK_ENV);
+    let script =
+        "echo x > \"file-$NANOPI_AGENT_ID.txt\"; echo '{OK_ENV}'".replace("{OK_ENV}", OK_ENV);
     let mut l = launcher(&script, 8, 4);
     l.spec.merge = MergePolicy {
         premerge_command: Some("sleep 0.08; test ! -f file-a2.txt".into()),
@@ -2602,17 +3861,32 @@ async fn o7_batch_times_premerge_and_shared_verification_separately() {
     };
     let items = vec![scoped("A", &[]), scoped("B", &[])];
     let out = run_parallel(&l, items, AgentScope::User, &repo).await;
-    assert!(out.is_error && out.content.contains("verify_failed"), "{}", out.content);
+    assert!(
+        out.is_error && out.content.contains("verify_failed"),
+        "{}",
+        out.content
+    );
     let meta = out.metadata.unwrap();
     let shared = meta["postbatch_verify_ms"].as_u64().unwrap();
     assert!(shared >= 80);
     assert!(meta["batch_elapsed_ms"].as_u64().unwrap() >= shared + 80);
-    for (entry, item) in l.registry.snapshot().iter().zip(meta["tasks"].as_array().unwrap()) {
+    for (entry, item) in l
+        .registry
+        .snapshot()
+        .iter()
+        .zip(meta["tasks"].as_array().unwrap())
+    {
         let timings = LifecycleTimings::load(&entry.dir);
         assert!(timings.premerge_verify_ms.unwrap() >= 80);
         assert!(timings.merge_ms.is_some());
-        assert_eq!(timings.postbatch_verify_ms, (entry.id == "a1").then_some(shared));
-        assert_eq!(item["timings"]["premerge_verify_ms"], json!(timings.premerge_verify_ms));
+        assert_eq!(
+            timings.postbatch_verify_ms,
+            (entry.id == "a1").then_some(shared)
+        );
+        assert_eq!(
+            item["timings"]["premerge_verify_ms"],
+            json!(timings.premerge_verify_ms)
+        );
         assert!(item["timings"].get("postbatch_verify_ms").is_none());
     }
     let _ = std::fs::remove_dir_all(&repo);
@@ -2624,9 +3898,11 @@ async fn o4_split_checks_gate_individual_merges_and_report_integration_failure()
     let repo = tmp_repo("o4checks");
     let checks = tempfile::tempdir().unwrap();
     let log = checks.path().join("checks.log");
-    let script = "echo x > \"file-$NANOPI_AGENT_ID.txt\"; echo '{OK_ENV}'".replace("{OK_ENV}", OK_ENV);
+    let script =
+        "echo x > \"file-$NANOPI_AGENT_ID.txt\"; echo '{OK_ENV}'".replace("{OK_ENV}", OK_ENV);
     let mut l = launcher(&script, 8, 4);
-    let cfg: crate::config::Config = toml::from_str(&format!(r#"
+    let cfg: crate::config::Config = toml::from_str(&format!(
+        r#"
 [orchestrator]
 preference = "economy"
 [workers]
@@ -2635,22 +3911,52 @@ auto_worktree = true
 command = "exit 99"
 premerge_command = "echo premerge >> '{}'; test ! -f file-a2.txt"
 postbatch_command = "echo postbatch >> '{}'; test -f file-a1.txt && echo integrated >&2; exit 3"
-"#, log.display(), log.display())).unwrap();
+"#,
+        log.display(),
+        log.display()
+    ))
+    .unwrap();
     let (_, store, _, ep) = crate::worker_routing::tests::fixture();
     l.spec.configure(checks.path(), store, &cfg, ep);
-    let out = run_parallel(&l, vec![scoped("A", &[]), scoped("B", &[])], AgentScope::User, &repo).await;
-    assert!(out.content.contains("verify_failed") && out.content.contains("was NOT merged"), "{}", out.content);
+    let out = run_parallel(
+        &l,
+        vec![scoped("A", &[]), scoped("B", &[])],
+        AgentScope::User,
+        &repo,
+    )
+    .await;
+    assert!(
+        out.content.contains("verify_failed") && out.content.contains("was NOT merged"),
+        "{}",
+        out.content
+    );
     // Economy: the batch defers to the repo's integration round.
-    assert!(out.content.contains("integration verify after 1 merge(s): deferred (Economy)"), "{}", out.content);
+    assert!(
+        out.content
+            .contains("integration verify after 1 merge(s): deferred (Economy)"),
+        "{}",
+        out.content
+    );
     assert_eq!(out.metadata.unwrap()["integration_verify"], "deferred");
     let line = fast_report(&l.registry, &mut String::new(), 20).await;
     assert!(line.contains("after 1 merge(s) (a1): FAILED"), "{line}");
-    assert!(line.contains("already merged; no rollback was performed") && line.contains("integrated"), "{line}");
+    assert!(
+        line.contains("already merged; no rollback was performed") && line.contains("integrated"),
+        "{line}"
+    );
     assert!(repo.join("file-a1.txt").exists());
     assert!(!repo.join("file-a2.txt").exists());
-    assert_eq!(std::fs::read_to_string(log).unwrap(), "premerge\npremerge\npostbatch\n");
-    let brief = repo.join(".nanopi/agents").join(l.registry.run_id()).join("a1/brief.md");
-    assert!(std::fs::read_to_string(brief).unwrap().contains("run only targeted checks relevant to this brief"));
+    assert_eq!(
+        std::fs::read_to_string(log).unwrap(),
+        "premerge\npremerge\npostbatch\n"
+    );
+    let brief = repo
+        .join(".nanopi/agents")
+        .join(l.registry.run_id())
+        .join("a1/brief.md");
+    assert!(std::fs::read_to_string(brief)
+        .unwrap()
+        .contains("run only targeted checks relevant to this brief"));
     let _ = std::fs::remove_dir_all(&repo);
 }
 
@@ -2677,7 +3983,10 @@ async fn fast_report(reg: &AgentRegistry, seen: &mut String, secs: u64) -> Strin
         if let Some(line) = seen.lines().find(|l| l.contains("Economy round]")) {
             return line.to_string();
         }
-        assert!(Instant::now() < deadline, "no Economy round report; outbox so far:\n{seen}");
+        assert!(
+            Instant::now() < deadline,
+            "no Economy round report; outbox so far:\n{seen}"
+        );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
@@ -2686,15 +3995,24 @@ async fn fast_report(reg: &AgentRegistry, seen: &mut String, secs: u64) -> Strin
 async fn wait_file(path: &Path, secs: u64) {
     let deadline = Instant::now() + Duration::from_secs(secs);
     while !path.exists() {
-        assert!(Instant::now() < deadline, "{} never appeared", path.display());
+        assert!(
+            Instant::now() < deadline,
+            "{} never appeared",
+            path.display()
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
 
 #[cfg(unix)]
 fn git_restore(repo: &Path, file: &str) {
-    let ok = std::process::Command::new("git").arg("-C").arg(repo)
-        .args(["checkout", "-q", file]).status().unwrap().success();
+    let ok = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["checkout", "-q", file])
+        .status()
+        .unwrap()
+        .success();
     assert!(ok);
 }
 
@@ -2709,19 +4027,47 @@ async fn fast_round_spans_background_and_parallel_dispatches_and_checks_once() {
     let (log, gate) = (checks.path().join("checks.log"), checks.path().join("gate"));
     let script = format!(
         "echo x > \"file-$NANOPI_AGENT_ID.txt\"; if [ \"$NANOPI_AGENT_ID\" = a1 ]; then \
-         while [ ! -f '{}' ]; do sleep 0.05; done; fi; echo '{OK_ENV}'", gate.display());
-    let l = fast_launcher(&script, checks.path(), &format!(
-        "[verify]\npostbatch_command = '''ls file-*.txt | wc -l | tr -d ' ' >> '{}' '''\n", log.display()));
+         while [ ! -f '{}' ]; do sleep 0.05; done; fi; echo '{OK_ENV}'",
+        gate.display()
+    );
+    let l = fast_launcher(
+        &script,
+        checks.path(),
+        &format!(
+            "[verify]\npostbatch_command = '''ls file-*.txt | wc -l | tr -d ' ' >> '{}' '''\n",
+            log.display()
+        ),
+    );
     let tool = AgentTool::with_parts(l.registry.clone(), l.spec.clone(), l.program.clone());
     let ctx = ToolContext { cwd: repo.clone() };
 
-    let bg = tool.execute(with_contract(json!({"task": "slow", "background": true, "isolation": "worktree"})), &ctx).await.unwrap();
+    let bg = tool
+        .execute(
+            with_contract(json!({"task": "slow", "background": true, "isolation": "worktree"})),
+            &ctx,
+        )
+        .await
+        .unwrap();
     assert!(!bg.is_error, "{}", bg.content);
-    let out = tool.execute(with_contract(json!({"tasks": [
-        {"task": "a", "isolation": "worktree"}, {"task": "b", "isolation": "worktree"}]})), &ctx).await.unwrap();
+    let out = tool
+        .execute(
+            with_contract(json!({"tasks": [
+        {"task": "a", "isolation": "worktree"}, {"task": "b", "isolation": "worktree"}]})),
+            &ctx,
+        )
+        .await
+        .unwrap();
     assert!(!out.is_error, "{}", out.content);
-    assert!(out.content.contains("integration verify after 2 merge(s): deferred (Economy)"), "{}", out.content);
-    assert_eq!(out.metadata.as_ref().unwrap()["integration_verify"], "deferred");
+    assert!(
+        out.content
+            .contains("integration verify after 2 merge(s): deferred (Economy)"),
+        "{}",
+        out.content
+    );
+    assert_eq!(
+        out.metadata.as_ref().unwrap()["integration_verify"],
+        "deferred"
+    );
     assert!(repo.join("file-a2.txt").exists() && repo.join("file-a3.txt").exists());
 
     // a1 is still running: the round is open, nothing has been checked.
@@ -2732,13 +4078,25 @@ async fn fast_round_spans_background_and_parallel_dispatches_and_checks_once() {
     std::fs::write(&gate, "").unwrap();
     l.registry.wait_background().await;
     let line = fast_report(&l.registry, &mut seen, 20).await;
-    assert!(line.contains("after 3 merge(s)") && line.contains(": passed"), "{line}");
+    assert!(
+        line.contains("after 3 merge(s)") && line.contains(": passed"),
+        "{line}"
+    );
     for id in ["a1", "a2", "a3"] {
         assert!(line.contains(id), "{line}");
     }
     tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(std::fs::read_to_string(&log).unwrap(), "3\n", "one check, on the final tree");
-    let shared = LifecycleTimings::load(&repo.join(".nanopi/agents").join(l.registry.run_id()).join("a1"));
+    assert_eq!(
+        std::fs::read_to_string(&log).unwrap(),
+        "3\n",
+        "one check, on the final tree"
+    );
+    let shared = LifecycleTimings::load(
+        &repo
+            .join(".nanopi/agents")
+            .join(l.registry.run_id())
+            .join("a1"),
+    );
     assert!(shared.postbatch_verify_ms.is_some());
     let _ = std::fs::remove_dir_all(&repo);
 }
@@ -2751,14 +4109,25 @@ async fn fast_chain_defers_to_one_round_check() {
     let checks = tempfile::tempdir().unwrap();
     let log = checks.path().join("checks.log");
     let script = format!("echo x > \"file-$NANOPI_AGENT_ID.txt\"; echo '{OK_ENV}'");
-    let l = fast_launcher(&script, checks.path(), &format!(
-        "[verify]\npostbatch_command = '''echo check >> '{}' '''\n", log.display()));
+    let l = fast_launcher(
+        &script,
+        checks.path(),
+        &format!(
+            "[verify]\npostbatch_command = '''echo check >> '{}' '''\n",
+            log.display()
+        ),
+    );
     let tool = AgentTool::with_parts(l.registry.clone(), l.spec.clone(), l.program.clone());
     let out = tool.execute(with_contract(json!({"chain": [
         {"task": "a", "isolation": "worktree"}, {"task": "b {previous}", "isolation": "worktree"}]})),
         &ToolContext { cwd: repo.clone() }).await.unwrap();
     assert!(!out.is_error, "{}", out.content);
-    assert!(out.content.contains("deferred (Economy)") && !out.content.contains("integration verify on"), "{}", out.content);
+    assert!(
+        out.content.contains("deferred (Economy)")
+            && !out.content.contains("integration verify on"),
+        "{}",
+        out.content
+    );
     let line = fast_report(&l.registry, &mut String::new(), 20).await;
     assert!(line.contains("after 2 merge(s) (a1, a2): passed"), "{line}");
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -2774,7 +4143,11 @@ async fn fast_chain_defers_to_one_round_check() {
 async fn fast_round_rechecks_when_a_merge_lands_during_the_check() {
     let repo = tmp_repo("fast-recheck");
     let checks = tempfile::tempdir().unwrap();
-    let (log, started, release) = (checks.path().join("checks.log"), checks.path().join("started"), checks.path().join("release"));
+    let (log, started, release) = (
+        checks.path().join("checks.log"),
+        checks.path().join("started"),
+        checks.path().join("release"),
+    );
     let script = format!("echo x > \"file-$NANOPI_AGENT_ID.txt\"; echo '{OK_ENV}'");
     let l = fast_launcher(&script, checks.path(), &format!(
         "[workers]\nmerge_wait_minutes = 0\n[verify]\npostbatch_command = '''n=$(ls file-*.txt | wc -l | tr -d ' '); \
@@ -2787,7 +4160,10 @@ async fn fast_round_rechecks_when_a_merge_lands_during_the_check() {
     // a1 cannot merge into a dirty main tree and no waiter retries it.
     std::fs::write(repo.join("README.md"), "user is editing\n").unwrap();
     let out = tool.execute(single.clone(), &ctx).await.unwrap();
-    assert_eq!(out.metadata.as_ref().unwrap()["worktree_outcome"], "pending");
+    assert_eq!(
+        out.metadata.as_ref().unwrap()["worktree_outcome"],
+        "pending"
+    );
     git_restore(&repo, "README.md");
 
     // a2 merges; the round settles and the check starts.
@@ -2797,7 +4173,10 @@ async fn fast_round_rechecks_when_a_merge_lands_during_the_check() {
 
     // `/agents merge a1` while the check runs: not blocked by it.
     let (reg, spec) = (l.registry.clone(), l.spec.clone());
-    let merged = tokio::task::spawn_blocking(move || merge_agent_with(&reg, &spec, "a1")).await.unwrap().unwrap();
+    let merged = tokio::task::spawn_blocking(move || merge_agent_with(&reg, &spec, "a1"))
+        .await
+        .unwrap()
+        .unwrap();
     assert!(merged.contains("merged"), "{merged}");
     assert!(!release.exists());
     std::fs::write(&release, "").unwrap();
@@ -2810,11 +4189,22 @@ async fn fast_round_rechecks_when_a_merge_lands_during_the_check() {
         seen.push_str(&r);
     }
     // The first run (1 file, would pass) is reported as interim only.
-    let interim = seen.lines().find(|l| l.contains("Economy round superseded]")).expect(&seen);
-    assert!(interim.contains("interim result after 1 merge(s) (a2): passed") && interim.contains("NOT final")
-        && interim.contains("1 merge(s) (a1) landed during the check"), "{interim}");
+    let interim = seen
+        .lines()
+        .find(|l| l.contains("Economy round superseded]"))
+        .expect(&seen);
+    assert!(
+        interim.contains("interim result after 1 merge(s) (a2): passed")
+            && interim.contains("NOT final")
+            && interim.contains("1 merge(s) (a1) landed during the check"),
+        "{interim}"
+    );
     assert_eq!(seen.matches("Economy round]").count(), 1, "{seen}");
-    assert_eq!(seen.matches("Economy round superseded]").count(), 1, "{seen}");
+    assert_eq!(
+        seen.matches("Economy round superseded]").count(),
+        1,
+        "{seen}"
+    );
     assert_eq!(std::fs::read_to_string(&log).unwrap(), "1\n2\n");
     assert!(repo.join("file-a1.txt").exists() && repo.join("file-a2.txt").exists());
 
@@ -2822,12 +4212,18 @@ async fn fast_round_rechecks_when_a_merge_lands_during_the_check() {
     std::fs::remove_file(&started).unwrap();
     std::fs::write(repo.join("README.md"), "editing again\n").unwrap();
     let out = tool.execute(single, &ctx).await.unwrap();
-    assert_eq!(out.metadata.as_ref().unwrap()["worktree_outcome"], "pending");
+    assert_eq!(
+        out.metadata.as_ref().unwrap()["worktree_outcome"],
+        "pending"
+    );
     git_restore(&repo, "README.md");
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(!started.exists(), "nothing landed, so no check");
     let (reg, spec) = (l.registry.clone(), l.spec.clone());
-    tokio::task::spawn_blocking(move || merge_agent_with(&reg, &spec, "a3")).await.unwrap().unwrap();
+    tokio::task::spawn_blocking(move || merge_agent_with(&reg, &spec, "a3"))
+        .await
+        .unwrap()
+        .unwrap();
     let line = fast_report(&l.registry, &mut String::new(), 20).await;
     assert!(line.contains("after 1 merge(s) (a3): FAILED"), "{line}");
     assert_eq!(std::fs::read_to_string(&log).unwrap(), "1\n2\n3\n");
@@ -2845,10 +4241,18 @@ async fn fast_round_checks_direct_edits_by_unisolated_writers() {
     let repo = tmp_repo("fast-direct");
     let checks = tempfile::tempdir().unwrap();
     let log = checks.path().join("checks.log");
-    let script = format!("case \"$NANOPI_AGENT_ID\" in a1|a3|a4) echo edit >> README.md;; \
-         a5) echo new > notes.txt;; a6) echo rewritten > notes.txt;; esac; echo '{OK_ENV}'");
-    let l = fast_launcher(&script, checks.path(), &format!(
-        "[verify]\npostbatch_command = '''echo check >> '{}' '''\n", log.display()));
+    let script = format!(
+        "case \"$NANOPI_AGENT_ID\" in a1|a3|a4) echo edit >> README.md;; \
+         a5) echo new > notes.txt;; a6) echo rewritten > notes.txt;; esac; echo '{OK_ENV}'"
+    );
+    let l = fast_launcher(
+        &script,
+        checks.path(),
+        &format!(
+            "[verify]\npostbatch_command = '''echo check >> '{}' '''\n",
+            log.display()
+        ),
+    );
     let tool = AgentTool::with_parts(l.registry.clone(), l.spec.clone(), l.program.clone());
     let ctx = ToolContext { cwd: repo.clone() };
     let quiet = |what: &str| {
@@ -2858,21 +4262,40 @@ async fn fast_round_checks_direct_edits_by_unisolated_writers() {
     };
 
     // a1 is read-only by its allowlist: not watched, even though it wrote.
-    let out = tool.execute(with_contract(json!({"task": "t", "tools": ["read"]})), &ctx).await.unwrap();
+    let out = tool
+        .execute(with_contract(json!({"task": "t", "tools": ["read"]})), &ctx)
+        .await
+        .unwrap();
     assert!(!out.is_error, "{}", out.content);
     quiet("read-only worker");
     // a2 may write but changes nothing.
-    tool.execute(with_contract(json!({"task": "t"})), &ctx).await.unwrap();
+    tool.execute(with_contract(json!({"task": "t"})), &ctx)
+        .await
+        .unwrap();
     quiet("unchanged tree");
     let mut checks_run = 0;
-    for (id, what) in [("a3", "tracked edit"), ("a4", "further edit to a modified file"),
-                       ("a5", "new untracked file"), ("a6", "rewritten untracked file")] {
-        tool.execute(with_contract(json!({"task": "t"})), &ctx).await.unwrap();
+    for (id, what) in [
+        ("a3", "tracked edit"),
+        ("a4", "further edit to a modified file"),
+        ("a5", "new untracked file"),
+        ("a6", "rewritten untracked file"),
+    ] {
+        tool.execute(with_contract(json!({"task": "t"})), &ctx)
+            .await
+            .unwrap();
         let line = fast_report(&l.registry, &mut String::new(), 20).await;
-        assert!(line.contains(&format!("after 0 merge(s) and 1 direct change(s) ({id}): passed")), "{what}: {line}");
+        assert!(
+            line.contains(&format!(
+                "after 0 merge(s) and 1 direct change(s) ({id}): passed"
+            )),
+            "{what}: {line}"
+        );
         checks_run += 1;
     }
-    assert_eq!(std::fs::read_to_string(&log).unwrap(), "check\n".repeat(checks_run));
+    assert_eq!(
+        std::fs::read_to_string(&log).unwrap(),
+        "check\n".repeat(checks_run)
+    );
     let _ = std::fs::remove_dir_all(&repo);
 }
 
@@ -2889,8 +4312,17 @@ async fn fast_round_waits_for_pending_merge_waiter() {
         "[workers]\nmerge_wait_minutes = 1\n[verify]\npostbatch_command = '''ls file-*.txt >> '{}' '''\n", log.display()));
     let tool = AgentTool::with_parts(l.registry.clone(), l.spec.clone(), l.program.clone());
     std::fs::write(repo.join("README.md"), "user is editing\n").unwrap();
-    let out = tool.execute(with_contract(json!({"task": "t", "isolation": "worktree"})), &ToolContext { cwd: repo.clone() }).await.unwrap();
-    assert_eq!(out.metadata.as_ref().unwrap()["worktree_outcome"], "pending");
+    let out = tool
+        .execute(
+            with_contract(json!({"task": "t", "isolation": "worktree"})),
+            &ToolContext { cwd: repo.clone() },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        out.metadata.as_ref().unwrap()["worktree_outcome"],
+        "pending"
+    );
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!log.exists());
     git_restore(&repo, "README.md");
@@ -2909,18 +4341,32 @@ async fn fast_round_waits_for_pending_merge_waiter() {
 async fn m5_parallel_worktrees_merge_then_verify_on_main_tree() {
     let repo = tmp_repo("m5par");
     // The child writes a file named after its agent id.
-    let script = "echo x > \"file-$NANOPI_AGENT_ID.txt\"; echo '{OK_ENV}'".replace("{OK_ENV}", OK_ENV);
+    let script =
+        "echo x > \"file-$NANOPI_AGENT_ID.txt\"; echo '{OK_ENV}'".replace("{OK_ENV}", OK_ENV);
     let mut l = launcher(&script, 8, 4);
     l.spec.merge = MergePolicy {
-        verify: Some("ls file-*.txt > /dev/null && touch .verified-$(ls file-*.txt | wc -l | tr -d ' ')".into()),
+        verify: Some(
+            "ls file-*.txt > /dev/null && touch .verified-$(ls file-*.txt | wc -l | tr -d ' ')"
+                .into(),
+        ),
         auto_worktree: true,
         ..Default::default()
     };
     let items = vec![scoped("A", &["file-a1.txt"]), scoped("B", &["file-a2.txt"])];
     let out = run_parallel(&l, items, AgentScope::User, &repo).await;
     assert!(!out.is_error, "{}", out.content);
-    assert!(out.content.contains("auto_worktree: required isolation for 2"), "{}", out.content);
-    assert!(out.content.contains("integration verify on main tree after 2 merge(s): passed"), "{}", out.content);
+    assert!(
+        out.content
+            .contains("auto_worktree: required isolation for 2"),
+        "{}",
+        out.content
+    );
+    assert!(
+        out.content
+            .contains("integration verify on main tree after 2 merge(s): passed"),
+        "{}",
+        out.content
+    );
     assert!(repo.join("file-a1.txt").exists() && repo.join("file-a2.txt").exists());
     // Verify in each worktree saw 1 file; on the main tree, 2.
     assert!(repo.join(".verified-2").exists());
@@ -2933,10 +4379,18 @@ async fn m5_parallel_worktrees_merge_then_verify_on_main_tree() {
     item.isolation = Some("worktree".into());
     let out = run_item(&l, &item, &task, AgentScope::User, &repo).await;
     assert!(out.content.contains("verify_failed"), "{}", out.content);
-    assert_eq!(out.metadata.as_ref().unwrap()["worktree_outcome"], "verify_failed");
+    assert_eq!(
+        out.metadata.as_ref().unwrap()["worktree_outcome"],
+        "verify_failed"
+    );
     assert!(!repo.join("file-a3.txt").exists());
-    let dir = repo.join(".nanopi/agents").join(l.registry.run_id()).join("a3");
-    assert!(std::fs::read_to_string(dir.join("report.md")).unwrap().contains("VERIFY FAILED"));
+    let dir = repo
+        .join(".nanopi/agents")
+        .join(l.registry.run_id())
+        .join("a3");
+    assert!(std::fs::read_to_string(dir.join("report.md"))
+        .unwrap()
+        .contains("VERIFY FAILED"));
 
     // `/agents merge` with a passing verify lands the kept branch.
     l.spec.merge.verify = None;
@@ -2948,8 +4402,12 @@ async fn m5_parallel_worktrees_merge_then_verify_on_main_tree() {
     };
     assert!(line.contains("merged"), "{line}");
     assert!(repo.join("file-a3.txt").exists());
-    assert!(check_mergeable(&l.registry, "a3").unwrap_err().contains("merged"));
-    assert!(check_mergeable(&l.registry, "a1").unwrap_err().contains("merged"));
+    assert!(check_mergeable(&l.registry, "a3")
+        .unwrap_err()
+        .contains("merged"));
+    assert!(check_mergeable(&l.registry, "a1")
+        .unwrap_err()
+        .contains("merged"));
     let _ = std::fs::remove_dir_all(&repo);
 }
 
@@ -2961,21 +4419,47 @@ async fn m5_dirty_main_tree_records_pending() {
     let repo = tmp_repo("m5pend");
     let script = "echo 'worktree change' > other.txt; echo '{OK_ENV}'".replace("{OK_ENV}", OK_ENV);
     let l = launcher(&script, 8, 4);
-    let prepared = prepare_run(&l, &agent_fixture(), "t", &repo, None, None, Some("worktree")).unwrap();
+    let prepared = prepare_run(
+        &l,
+        &agent_fixture(),
+        "t",
+        &repo,
+        None,
+        None,
+        Some("worktree"),
+    )
+    .unwrap();
     std::fs::write(repo.join("README.md"), "user is editing\n").unwrap();
     let out = run_body(&l.registry, prepared).await;
-    assert_eq!(out.metadata.as_ref().unwrap()["worktree_outcome"], "pending");
-    let dir = repo.join(".nanopi/agents").join(l.registry.run_id()).join("a1");
-    assert!(std::fs::read_to_string(dir.join("report.md")).unwrap().contains("PENDING"));
-    assert_eq!(std::fs::read_to_string(repo.join("README.md")).unwrap(), "user is editing\n");
+    assert_eq!(
+        out.metadata.as_ref().unwrap()["worktree_outcome"],
+        "pending"
+    );
+    let dir = repo
+        .join(".nanopi/agents")
+        .join(l.registry.run_id())
+        .join("a1");
+    assert!(std::fs::read_to_string(dir.join("report.md"))
+        .unwrap()
+        .contains("PENDING"));
+    assert_eq!(
+        std::fs::read_to_string(repo.join("README.md")).unwrap(),
+        "user is editing\n"
+    );
     assert!(!repo.join("other.txt").exists());
     let _ = std::fs::remove_dir_all(&repo);
 }
 
 #[test]
 fn m5_resolve_brief_stays_in_the_worktree() {
-    let wt = crate::worktree::from_front_matter("/r/.nanopi/worktrees/x-a4", "nanopi/x/a4").unwrap();
-    let b = resolve_brief(&wt, "main", "CONFLICT (content): README.md", Some("cargo test -q"));
+    let wt =
+        crate::worktree::from_front_matter("/r/.nanopi/worktrees/x-a4", "nanopi/x/a4").unwrap();
+    let b = resolve_brief(
+        &wt,
+        "main",
+        "CONFLICT (content): README.md",
+        Some("cargo test -q"),
+    );
     assert!(b.contains("git merge main") && b.contains("/r/.nanopi/worktrees/x-a4"));
     assert!(b.contains("never edit") && b.contains("cargo test -q") && b.contains("README.md"));
 }
@@ -2988,8 +4472,16 @@ async fn stopped_agent_still_finishes_worktree() {
     let repo = tmp_repo("wtstop");
     let script = "echo feature > feature.txt; sleep 300";
     let l = launcher(script, 8, 4);
-    let prepared = prepare_run(&l, &agent_fixture(), "t", &repo, None, None, Some("worktree"))
-        .expect("prepare_run should create the worktree");
+    let prepared = prepare_run(
+        &l,
+        &agent_fixture(),
+        "t",
+        &repo,
+        None,
+        None,
+        Some("worktree"),
+    )
+    .expect("prepare_run should create the worktree");
     let wt = prepared.worktree.clone().expect("worktree created");
     let reg = l.registry.clone();
 
@@ -3045,7 +4537,14 @@ fn child_env_removals_are_the_referenced_names_less_what_a_child_needs() {
     // Kept even when referenced: what the child cannot run without,
     // the provider key, and everything NANOPI_*.
     assert!(child_env_removals(
-        &names(&["PATH", "HOME", "TMPDIR", "OPENAI_API_KEY", "NANOPI_HOME", "NANOPI_RUN_ID"]),
+        &names(&[
+            "PATH",
+            "HOME",
+            "TMPDIR",
+            "OPENAI_API_KEY",
+            "NANOPI_HOME",
+            "NANOPI_RUN_ID"
+        ]),
         &sets
     )
     .is_empty());
@@ -3126,17 +4625,27 @@ mod child_env_hygiene {
         let again = prepare_continue(
             &l,
             "a1",
-            &cwd.join(".nanopi/agents").join(l.registry.run_id()).join("a1"),
+            &cwd.join(".nanopi/agents")
+                .join(l.registry.run_id())
+                .join("a1"),
             &cwd,
-        ).unwrap();
+        )
+        .unwrap();
         let out = run_body(&l.registry, again).await;
         assert!(!out.is_error, "{}", out.content);
 
         let seen = runs(&cwd, &l);
-        assert_eq!(seen.len(), 2, "the dispatch and the send_message continuation");
+        assert_eq!(
+            seen.len(),
+            2,
+            "the dispatch and the send_message continuation"
+        );
         for (which, env) in ["dispatch", "continuation"].iter().zip(&seen) {
             for gone in [IN_HEADER, IN_URL, IN_SKIPPED] {
-                assert!(!env.contains_key(gone), "{which}: {gone} leaked into the child");
+                assert!(
+                    !env.contains_key(gone),
+                    "{which}: {gone} leaked into the child"
+                );
             }
             assert!(
                 !env.values().any(|v| v == SECRET),
@@ -3147,8 +4656,16 @@ mod child_env_hygiene {
             if std::env::var_os("HOME").is_some() {
                 assert!(env.contains_key("HOME"), "{which}: HOME");
             }
-            assert_eq!(env.get(UNREFERENCED).map(String::as_str), Some("plain"), "{which}");
-            assert_eq!(env.get("NANOPI_AGENT_ID").map(String::as_str), Some("a1"), "{which}");
+            assert_eq!(
+                env.get(UNREFERENCED).map(String::as_str),
+                Some("plain"),
+                "{which}"
+            );
+            assert_eq!(
+                env.get("NANOPI_AGENT_ID").map(String::as_str),
+                Some("a1"),
+                "{which}"
+            );
         }
         let _ = std::fs::remove_dir_all(&cwd);
     }
@@ -3163,13 +4680,17 @@ mod continuation_tools {
 
     /// Records its argv and exits at once.
     fn logging_script() -> String {
-        format!(r#"d="$(dirname "$4")"; echo "$*" >> "$d/argv.log";
+        format!(
+            r#"d="$(dirname "$4")"; echo "$*" >> "$d/argv.log";
             printf '{{"type":"session","version":2,"id":"s","timestamp":"now","cwd":"%s","model":"M","base_url":"U"}}\n' "$PWD" > "$6";
-            echo '{OK_ENV}'"#)
+            echo '{OK_ENV}'"#
+        )
     }
 
     fn dir(l: &Launcher, cwd: &Path, id: &str) -> PathBuf {
-        cwd.join(".nanopi/agents").join(l.registry.run_id()).join(id)
+        cwd.join(".nanopi/agents")
+            .join(l.registry.run_id())
+            .join(id)
     }
 
     fn with_tools(tools: Option<Vec<&str>>) -> AgentConfig {
@@ -3190,7 +4711,9 @@ mod continuation_tools {
 
     /// The value after `--tools`, if the flag is there at all.
     fn tools_flag(argv: &[String]) -> Option<String> {
-        argv.iter().position(|a| a == "--tools").map(|i| argv[i + 1].clone())
+        argv.iter()
+            .position(|a| a == "--tools")
+            .map(|i| argv[i + 1].clone())
     }
 
     /// What `send_message` does to a finished agent, minus the
@@ -3230,7 +4753,10 @@ mod continuation_tools {
         let runs: Vec<&str> = argv.lines().collect();
         assert_eq!(runs.len(), 2, "{argv}");
         for r in &runs {
-            assert!(r.contains("--tools read,grep"), "every run keeps the restriction: {r}");
+            assert!(
+                r.contains("--tools read,grep"),
+                "every run keeps the restriction: {r}"
+            );
         }
         let _ = std::fs::remove_dir_all(&cwd);
     }
@@ -3289,17 +4815,29 @@ mod continuation_tools {
     async fn what_an_agent_writes_into_its_records_does_not_widen_its_own_process_continuation() {
         let cwd = tmp("cont-forged");
         let l = launcher(&logging_script(), 8, 4);
-        run_single(&l, &with_tools(Some(vec!["read"])), "t", &cwd, None, None, None).await;
+        run_single(
+            &l,
+            &with_tools(Some(vec!["read"])),
+            "t",
+            &cwd,
+            None,
+            None,
+            None,
+        )
+        .await;
         let d = dir(&l, &cwd, "a1");
         std::fs::write(d.join(TOOLS_RECORD), r#"{"tools":["bash"]}"#).unwrap();
         let brief = std::fs::read_to_string(d.join("brief.md")).unwrap();
-        std::fs::write(d.join("brief.md"), brief.replace("tools: read", "tools: (all)")).unwrap();
+        std::fs::write(
+            d.join("brief.md"),
+            brief.replace("tools: read", "tools: (all)"),
+        )
+        .unwrap();
 
         let again = continue_it(&l, &cwd, "a1");
         assert_eq!(tools_flag(&argv_of(&again)).as_deref(), Some("read"));
         let _ = std::fs::remove_dir_all(&cwd);
     }
-
 }
 
 /// The parent's side of MCP for agents: a real channel in front of a
@@ -3337,7 +4875,12 @@ mod mcp_grants {
             assert_eq!(manager.tool_count(), 1, "{:?}", manager.status());
             let server = IpcServer::start_in(&cwd, &manager).expect("channel");
             let l = launcher(&waiting_script(), 8, 4);
-            Self { manager, server, cwd, l }
+            Self {
+                manager,
+                server,
+                cwd,
+                l,
+            }
         }
 
         fn agent(&self) -> AgentConfig {
@@ -3348,7 +4891,10 @@ mod mcp_grants {
         }
 
         fn dir(&self, id: &str) -> PathBuf {
-            self.cwd.join(".nanopi/agents").join(self.l.registry.run_id()).join(id)
+            self.cwd
+                .join(".nanopi/agents")
+                .join(self.l.registry.run_id())
+                .join(id)
         }
 
         /// Run `prepared` to completion on its own task, with this
@@ -3391,13 +4937,19 @@ mod mcp_grants {
         until("the child to start", || dir.join("started").exists()).await;
         // The child is up, so the grant must already be there: it was
         // made before the spawn, not after.
-        assert_eq!(granted(w, id), Some(vec![TOOL.to_string()]), "grant before spawn");
+        assert_eq!(
+            granted(w, id),
+            Some(vec![TOOL.to_string()]),
+            "grant before spawn"
+        );
 
         // The grant is bound to the spawned process: this test
         // process is not that process, so it cannot use the id.
         match IpcClient::connect(w.server.socket_path(), id).await {
             Err(IpcError::Refused(_)) => {}
-            Ok(_) => panic!("a stranger connected as {id}: the grant was not bound to the child's pid"),
+            Ok(_) => {
+                panic!("a stranger connected as {id}: the grant was not bound to the child's pid")
+            }
             Err(e) => panic!("unexpected: {e}"),
         }
 
@@ -3432,8 +4984,11 @@ mod mcp_grants {
         // What `send_message` does for a finished agent.
         w.l.registry.reactivate("a1").unwrap();
         assert!(prepare_continue(&w.l, "a1", &w.dir("a1"), &w.cwd)
-            .err().unwrap().contains("MCP grants are unavailable"));
-        let again = prepare_continue_with_channel(&w.l, "a1", &w.dir("a1"), Some(w.server.clone())).unwrap();
+            .err()
+            .unwrap()
+            .contains("MCP grants are unavailable"));
+        let again = prepare_continue_with_channel(&w.l, "a1", &w.dir("a1"), Some(w.server.clone()))
+            .unwrap();
         assert_eq!(again.mcp.tools, vec![TOOL.to_string()]);
         one_run(&w, "a1", again).await;
 
@@ -3466,7 +5021,10 @@ mod mcp_grants {
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
-        let i = args.iter().position(|a| a == "--tools").expect("restriction kept");
+        let i = args
+            .iter()
+            .position(|a| a == "--tools")
+            .expect("restriction kept");
         assert_eq!(args[i + 1], "read,grep", "{args:?}");
         w.finish().await;
     }
@@ -3481,7 +5039,11 @@ mod mcp_grants {
         drop(prepared);
         let brief = w.dir("a1").join("brief.md");
         let text = std::fs::read_to_string(&brief).unwrap();
-        std::fs::write(&brief, text.replace("tools: read, grep", &format!("tools: read, {TOOL}"))).unwrap();
+        std::fs::write(
+            &brief,
+            text.replace("tools: read, grep", &format!("tools: read, {TOOL}")),
+        )
+        .unwrap();
         w.l.registry.reactivate("a1").ok();
         let again = prepare_continue(&w.l, "a1", &w.dir("a1"), &w.cwd).unwrap();
         assert!(again.mcp.tools.is_empty(), "{:?}", again.mcp.tools);
@@ -3495,7 +5057,10 @@ mod mcp_grants {
         let w = World::new("grant-stop").await;
         let prepared = prepare_run(&w.l, &w.agent(), "t", &w.cwd, None, None, None).unwrap();
         let run = w.run(prepared);
-        until("the child to start", || w.dir("a1").join("started").exists()).await;
+        until("the child to start", || {
+            w.dir("a1").join("started").exists()
+        })
+        .await;
         assert!(granted(&w, "a1").is_some());
 
         run.abort();
@@ -3539,7 +5104,10 @@ mod esc_survival {
         }
 
         fn dir(&self, id: &str) -> PathBuf {
-            self.cwd.join(".nanopi/agents").join(self.l.registry.run_id()).join(id)
+            self.cwd
+                .join(".nanopi/agents")
+                .join(self.l.registry.run_id())
+                .join(id)
         }
 
         /// Run one `agent` tool call on its own task.
@@ -3554,7 +5122,12 @@ mod esc_survival {
         }
 
         fn state(&self, id: &str) -> Option<AgentState> {
-            self.l.registry.snapshot().into_iter().find(|e| e.id == id).map(|e| e.state)
+            self.l
+                .registry
+                .snapshot()
+                .into_iter()
+                .find(|e| e.id == id)
+                .map(|e| e.state)
         }
 
         async fn started(&self, id: &str) {
@@ -3592,9 +5165,16 @@ mod esc_survival {
 
         async fn reaped(&self, ids: &[&str]) {
             for id in ids {
-                let c = std::fs::read_to_string(self.dir(id).join("child.pid")).unwrap().trim().parse().unwrap();
+                let c = std::fs::read_to_string(self.dir(id).join("child.pid"))
+                    .unwrap()
+                    .trim()
+                    .parse()
+                    .unwrap();
                 let g = self.grandchild(id);
-                until(&format!("{id}'s process group to be gone"), || pid_dead(c) && pid_dead(g)).await;
+                until(&format!("{id}'s process group to be gone"), || {
+                    pid_dead(c) && pid_dead(g)
+                })
+                .await;
             }
         }
 
@@ -3615,9 +5195,16 @@ mod esc_survival {
 
     fn assert_alive(rig: &Rig, ids: &[&str]) {
         for id in ids {
-            assert_eq!(rig.state(id), Some(AgentState::Running), "{id} must still be running");
+            assert_eq!(
+                rig.state(id),
+                Some(AgentState::Running),
+                "{id} must still be running"
+            );
             assert!(!pid_dead(rig.child_pid(id)), "{id}'s child was killed");
-            assert!(!pid_dead(rig.grandchild(id)), "{id}'s grandchild was killed");
+            assert!(
+                !pid_dead(rig.grandchild(id)),
+                "{id}'s grandchild was killed"
+            );
         }
     }
 
@@ -3629,10 +5216,16 @@ mod esc_survival {
         Rig::esc(call).await;
 
         assert_alive(&rig, &["a1"]);
-        assert!(!rig.l.registry.has_pending_reports(), "nothing reported while it runs");
+        assert!(
+            !rig.l.registry.has_pending_reports(),
+            "nothing reported while it runs"
+        );
 
         rig.release("a1");
-        until("the report to reach the outbox", || rig.l.registry.has_pending_reports()).await;
+        until("the report to reach the outbox", || {
+            rig.l.registry.has_pending_reports()
+        })
+        .await;
         let text = rig.l.registry.take_reports().unwrap();
         assert!(text.contains("[agent a1 finished: done]"), "{text}");
         assert_eq!(rig.state("a1"), Some(AgentState::Completed));
@@ -3643,7 +5236,9 @@ mod esc_survival {
     #[tokio::test]
     async fn foreground_parallel_survives_esc_and_reports_later() {
         let rig = Rig::new("esc-par");
-        let call = rig.call(with_contract(json!({"tasks": [{"task": "one"}, {"task": "two"}], "background": false})));
+        let call = rig.call(with_contract(
+            json!({"tasks": [{"task": "one"}, {"task": "two"}], "background": false}),
+        ));
         rig.started("a1").await;
         rig.started("a2").await;
         Rig::esc(call).await;
@@ -3675,9 +5270,15 @@ mod esc_survival {
         // The chain driver outlived the turn: step 2 starts on its own.
         rig.started("a2").await;
         assert_alive(&rig, &["a2"]);
-        assert!(!rig.l.registry.has_pending_reports(), "the chain has not finished yet");
+        assert!(
+            !rig.l.registry.has_pending_reports(),
+            "the chain has not finished yet"
+        );
         rig.release("a2");
-        until("the chain's report", || rig.l.registry.has_pending_reports()).await;
+        until("the chain's report", || {
+            rig.l.registry.has_pending_reports()
+        })
+        .await;
         let text = rig.l.registry.take_reports().unwrap();
         assert!(text.contains("Step 1") && text.contains("Step 2"), "{text}");
         rig.drain().await;
@@ -3720,9 +5321,17 @@ mod esc_survival {
         assert_eq!(agents.len(), 3, "{v}");
         let ids: Vec<&str> = agents.iter().map(|a| a["id"].as_str().unwrap()).collect();
         assert_eq!(ids, ["a1", "a2", "a3"]);
-        assert!(agents.iter().all(|a| a["name"].as_str().is_some_and(|n| !n.is_empty())), "{v}");
+        assert!(
+            agents
+                .iter()
+                .all(|a| a["name"].as_str().is_some_and(|n| !n.is_empty())),
+            "{v}"
+        );
         for a in agents {
-            assert!(matches!(a["state"].as_str(), Some("queued" | "running")), "{a}");
+            assert!(
+                matches!(a["state"].as_str(), Some("queued" | "running")),
+                "{a}"
+            );
             assert!(a["archive_path"].as_str().is_some(), "{a}");
         }
         for id in ids.iter() {
@@ -3730,12 +5339,21 @@ mod esc_survival {
         }
         assert!(!rig.l.registry.has_pending_reports());
         rig.release("a2");
-        let text = reports_until(&rig, "a2's report", |t| t.contains("[agent a2 finished: done]")).await;
-        assert!(!text.contains("a1 finished") && !text.contains("a3 finished"), "{text}");
+        let text = reports_until(&rig, "a2's report", |t| {
+            t.contains("[agent a2 finished: done]")
+        })
+        .await;
+        assert!(
+            !text.contains("a1 finished") && !text.contains("a3 finished"),
+            "{text}"
+        );
         assert_alive(&rig, &["a1", "a3"]);
         rig.release("a1");
         rig.release("a3");
-        reports_until(&rig, "the rest", |t| t.contains("a1 finished: done") && t.contains("a3 finished: done")).await;
+        reports_until(&rig, "the rest", |t| {
+            t.contains("a1 finished: done") && t.contains("a3 finished: done")
+        })
+        .await;
         rig.drain().await;
     }
 
@@ -3753,27 +5371,68 @@ mod esc_survival {
         assert_eq!(v["chain"].as_str(), Some("c1"), "{v}");
         assert_eq!(v["steps"].as_array().unwrap().len(), 2, "{v}");
         rig.started("a1").await;
-        assert_eq!(rig.l.registry.snapshot().len(), 1, "step 2 waits for step 1");
+        assert_eq!(
+            rig.l.registry.snapshot().len(),
+            1,
+            "step 2 waits for step 1"
+        );
         // list_agents shows the step not yet started.
         let list = crate::tool::agent_ctl::ListAgentsTool::with_registry(rig.l.registry.clone())
-            .execute(json!({}), &ToolContext { cwd: rig.cwd.clone() }).await.unwrap();
+            .execute(
+                json!({}),
+                &ToolContext {
+                    cwd: rig.cwd.clone(),
+                },
+            )
+            .await
+            .unwrap();
         let lv: Value = serde_json::from_str(&list.content).unwrap();
-        let queued: Vec<&Value> = lv["agents"].as_array().unwrap().iter().filter(|a| a["state"] == "queued").collect();
+        let queued: Vec<&Value> = lv["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|a| a["state"] == "queued")
+            .collect();
         assert_eq!(queued.len(), 1, "{lv}");
         assert_eq!(queued[0]["description"].as_str(), Some("use facts"), "{lv}");
-        assert_eq!(queued[0]["chain_step"].as_str(), Some("chain step 2/2"), "{lv}");
-        let a1 = lv["agents"].as_array().unwrap().iter().find(|a| a["id"] == "a1").unwrap();
+        assert_eq!(
+            queued[0]["chain_step"].as_str(),
+            Some("chain step 2/2"),
+            "{lv}"
+        );
+        let a1 = lv["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["id"] == "a1")
+            .unwrap();
         assert_eq!(a1["chain_step"].as_str(), Some("chain step 1/2"), "{lv}");
 
         rig.release("a1");
         rig.started("a2").await;
         let brief = std::fs::read_to_string(rig.dir("a2").join("brief.md")).unwrap();
         let report1 = std::fs::read_to_string(rig.dir("a1").join("report.md")).unwrap();
-        let body1 = report1.lines().rev().find(|l| !l.trim().is_empty()).unwrap().trim().to_string();
-        assert!(brief.contains("second sees:") && brief.contains(&body1), "{{previous}} = step 1's report: {brief}");
+        let body1 = report1
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .unwrap()
+            .trim()
+            .to_string();
+        assert!(
+            brief.contains("second sees:") && brief.contains(&body1),
+            "{{previous}} = step 1's report: {brief}"
+        );
         rig.release("a2");
-        let text = reports_until(&rig, "the chain notice", |t| t.contains("[chain c1 finished")).await;
-        let (p1, p2, pc) = (text.find("[agent a1 finished: done]"), text.find("[agent a2 finished: done]"), text.find("[chain c1 finished: done]"));
+        let text = reports_until(&rig, "the chain notice", |t| {
+            t.contains("[chain c1 finished")
+        })
+        .await;
+        let (p1, p2, pc) = (
+            text.find("[agent a1 finished: done]"),
+            text.find("[agent a2 finished: done]"),
+            text.find("[chain c1 finished: done]"),
+        );
         assert!(p1.is_some() && p2.is_some() && pc.is_some(), "{text}");
         assert!(p1 < p2 && p2 < pc, "in order: {text}");
         rig.drain().await;
@@ -3790,8 +5449,14 @@ mod esc_survival {
         returns_fast(call).await;
         rig.started("a1").await;
         rig.release("a1");
-        let text = reports_until(&rig, "the chain notice", |t| t.contains("[chain c1 finished")).await;
-        assert!(text.contains("[chain c1 finished: failed at step 2/3"), "{text}");
+        let text = reports_until(&rig, "the chain notice", |t| {
+            t.contains("[chain c1 finished")
+        })
+        .await;
+        assert!(
+            text.contains("[chain c1 finished: failed at step 2/3"),
+            "{text}"
+        );
         assert_eq!(rig.l.registry.snapshot().len(), 1, "step 3 never starts");
         let views = rig.l.registry.chain_views();
         assert_eq!(views[2].state, "skipped", "{views:?}");
@@ -3803,17 +5468,43 @@ mod esc_survival {
     #[tokio::test]
     async fn stop_agent_on_a_background_chain_step_cancels_the_rest() {
         let rig = Rig::new("bg-chain-stop");
-        let call = rig.call(with_contract(json!({"chain": [{"task": "first"}, {"task": "second"}, {"task": "third"}]})));
+        let call = rig.call(with_contract(
+            json!({"chain": [{"task": "first"}, {"task": "second"}, {"task": "third"}]}),
+        ));
         returns_fast(call).await;
         rig.started("a1").await;
         let tool = crate::tool::agent_ctl::StopAgentTool::with_registry(rig.l.registry.clone());
-        let out = tool.execute(json!({"id": "a1"}), &ToolContext { cwd: rig.cwd.clone() }).await.unwrap();
+        let out = tool
+            .execute(
+                json!({"id": "a1"}),
+                &ToolContext {
+                    cwd: rig.cwd.clone(),
+                },
+            )
+            .await
+            .unwrap();
         assert!(!out.is_error, "{}", out.content);
-        let text = reports_until(&rig, "the chain notice", |t| t.contains("[chain c1 finished")).await;
+        let text = reports_until(&rig, "the chain notice", |t| {
+            t.contains("[chain c1 finished")
+        })
+        .await;
         assert!(text.contains("[agent a1 finished: stopped]"), "{text}");
-        assert!(text.contains("[chain c1 finished: stopped at step 1/3"), "{text}");
-        assert_eq!(rig.l.registry.snapshot().len(), 1, "later steps never start");
-        let states: Vec<&str> = rig.l.registry.chain_views().iter().map(|v| v.state).collect();
+        assert!(
+            text.contains("[chain c1 finished: stopped at step 1/3"),
+            "{text}"
+        );
+        assert_eq!(
+            rig.l.registry.snapshot().len(),
+            1,
+            "later steps never start"
+        );
+        let states: Vec<&str> = rig
+            .l
+            .registry
+            .chain_views()
+            .iter()
+            .map(|v| v.state)
+            .collect();
         assert_eq!(states, ["started", "skipped", "skipped"]);
         rig.reaped(&["a1"]).await;
         rig.drain().await;
@@ -3823,10 +5514,16 @@ mod esc_survival {
     #[tokio::test]
     async fn stopping_the_chain_id_stops_the_chain() {
         let rig = Rig::new("bg-chain-stop-id");
-        returns_fast(rig.call(with_contract(json!({"chain": [{"task": "first"}, {"task": "second"}]})))).await;
+        returns_fast(rig.call(with_contract(
+            json!({"chain": [{"task": "first"}, {"task": "second"}]}),
+        )))
+        .await;
         rig.started("a1").await;
         rig.l.registry.stop("c1").unwrap();
-        let text = reports_until(&rig, "the chain notice", |t| t.contains("[chain c1 finished")).await;
+        let text = reports_until(&rig, "the chain notice", |t| {
+            t.contains("[chain c1 finished")
+        })
+        .await;
         assert!(text.contains("stopped at step 1/2"), "{text}");
         assert_eq!(rig.l.registry.snapshot().len(), 1);
         assert!(rig.l.registry.stop("c1").is_err(), "already finished");
@@ -3838,10 +5535,19 @@ mod esc_survival {
     #[test]
     fn the_cancelled_agent_call_says_the_agents_keep_running() {
         let n = cancelled_call_note_with("agent", true);
-        assert!(n.contains("NOT stopped") && n.contains("keep running"), "{n}");
+        assert!(
+            n.contains("NOT stopped") && n.contains("keep running"),
+            "{n}"
+        );
         // Other tools, and sessions where dispatch is not detached, are as before.
-        assert_eq!(cancelled_call_note_with("bash", true), "[cancelled by user before tool completed]");
-        assert_eq!(cancelled_call_note_with("agent", false), "[cancelled by user before tool completed]");
+        assert_eq!(
+            cancelled_call_note_with("bash", true),
+            "[cancelled by user before tool completed]"
+        );
+        assert_eq!(
+            cancelled_call_note_with("agent", false),
+            "[cancelled by user before tool completed]"
+        );
     }
 
     #[tokio::test]
@@ -3866,7 +5572,10 @@ mod esc_survival {
         let out = call.await.unwrap().unwrap();
         assert!(!out.is_error, "{}", out.content);
         assert_eq!(rig.state("a1"), Some(AgentState::Completed));
-        assert!(!rig.l.registry.has_pending_reports(), "result was already returned");
+        assert!(
+            !rig.l.registry.has_pending_reports(),
+            "result was already returned"
+        );
         rig.drain().await;
     }
 
@@ -3880,7 +5589,10 @@ mod esc_survival {
         let (child, grandchild) = (rig.child_pid("a1"), rig.grandchild("a1"));
         Rig::esc(call).await;
         assert_eq!(rig.state("a1"), Some(AgentState::Stopped));
-        until("the group to die", || pid_dead(child) && pid_dead(grandchild)).await;
+        until("the group to die", || {
+            pid_dead(child) && pid_dead(grandchild)
+        })
+        .await;
         rig.drain().await;
     }
 
@@ -3899,8 +5611,18 @@ mod esc_survival {
         assert_eq!(rig.state("a1"), Some(AgentState::Stopped));
         rig.reaped(&["a1"]).await;
         // Stopping what is already over is a soft error, not a panic.
-        assert!(rig.l.registry.stop("a1").unwrap_err().contains("already stopped"));
-        assert!(rig.l.registry.stop("a99").unwrap_err().contains("no such agent"));
+        assert!(rig
+            .l
+            .registry
+            .stop("a1")
+            .unwrap_err()
+            .contains("already stopped"));
+        assert!(rig
+            .l
+            .registry
+            .stop("a99")
+            .unwrap_err()
+            .contains("no such agent"));
         rig.drain().await;
     }
 
@@ -3909,7 +5631,9 @@ mod esc_survival {
     #[tokio::test]
     async fn stop_agent_tool_does_not_wait_for_the_others() {
         let rig = Rig::new("stop-tool");
-        let call = rig.call(with_contract(json!({"tasks": [{"task": "one"}, {"task": "two"}], "background": false})));
+        let call = rig.call(with_contract(
+            json!({"tasks": [{"task": "one"}, {"task": "two"}], "background": false}),
+        ));
         rig.started("a1").await;
         rig.started("a2").await;
         Rig::esc(call).await;
@@ -3917,7 +5641,12 @@ mod esc_survival {
         let tool = crate::tool::agent_ctl::StopAgentTool::with_registry(rig.l.registry.clone());
         let out = tokio::time::timeout(
             Duration::from_secs(15),
-            tool.execute(json!({"id": "a1"}), &ToolContext { cwd: rig.cwd.clone() }),
+            tool.execute(
+                json!({"id": "a1"}),
+                &ToolContext {
+                    cwd: rig.cwd.clone(),
+                },
+            ),
         )
         .await
         .expect("stop_agent must return while a2 is still running")
@@ -3931,7 +5660,9 @@ mod esc_survival {
     #[tokio::test]
     async fn stop_all_after_esc_stops_every_parallel_agent() {
         let rig = Rig::new("stop-all");
-        let call = rig.call(with_contract(json!({"tasks": [{"task": "one"}, {"task": "two"}], "background": false})));
+        let call = rig.call(with_contract(
+            json!({"tasks": [{"task": "one"}, {"task": "two"}], "background": false}),
+        ));
         rig.started("a1").await;
         rig.started("a2").await;
         Rig::esc(call).await;
@@ -3951,15 +5682,24 @@ mod esc_survival {
     #[tokio::test]
     async fn stopping_a_chain_step_ends_the_chain() {
         let rig = Rig::new("stop-chain");
-        let call = rig.call(with_contract(json!({"chain": [{"task": "first"}, {"task": "second"}], "background": false})));
+        let call = rig.call(with_contract(
+            json!({"chain": [{"task": "first"}, {"task": "second"}], "background": false}),
+        ));
         rig.started("a1").await;
         Rig::esc(call).await;
 
         rig.l.registry.stop("a1").unwrap();
-        until("the chain's report", || rig.l.registry.has_pending_reports()).await;
+        until("the chain's report", || {
+            rig.l.registry.has_pending_reports()
+        })
+        .await;
         let text = rig.l.registry.take_reports().unwrap();
         assert!(text.contains("Chain stopped at step 1"), "{text}");
-        assert_eq!(rig.l.registry.snapshot().len(), 1, "step 2 must never start");
+        assert_eq!(
+            rig.l.registry.snapshot().len(),
+            1,
+            "step 2 must never start"
+        );
         rig.reaped(&["a1"]).await;
         rig.drain().await;
     }
@@ -3973,7 +5713,11 @@ mod esc_survival {
         rig.started("a1").await;
         rig.l.registry.stop("a1").unwrap();
         let out = call.await.unwrap().unwrap();
-        assert!(out.is_error && out.content.contains("stopped"), "{}", out.content);
+        assert!(
+            out.is_error && out.content.contains("stopped"),
+            "{}",
+            out.content
+        );
         assert!(!rig.l.registry.has_pending_reports());
         rig.reaped(&["a1"]).await;
         rig.drain().await;
@@ -3984,26 +5728,56 @@ mod esc_survival {
     #[tokio::test]
     async fn quit_stops_detached_agents_and_closes_the_door() {
         let rig = Rig::new("quit");
-        let call = rig.call(with_contract(json!({"chain": [{"task": "first"}, {"task": "second"}], "background": false})));
+        let call = rig.call(with_contract(
+            json!({"chain": [{"task": "first"}, {"task": "second"}], "background": false}),
+        ));
         rig.started("a1").await;
         Rig::esc(call).await;
         let (child, grandchild) = (rig.child_pid("a1"), rig.grandchild("a1"));
         rig.l.registry.kill_all();
-        until("the group to die", || pid_dead(child) && pid_dead(grandchild)).await;
-        assert!(rig.l.registry.reserve(&rig.cwd.join(".nanopi/agents")).is_err());
+        until("the group to die", || {
+            pid_dead(child) && pid_dead(grandchild)
+        })
+        .await;
+        assert!(rig
+            .l
+            .registry
+            .reserve(&rig.cwd.join(".nanopi/agents"))
+            .is_err());
         rig.drain().await;
     }
 }
 
 #[test]
 fn supersedes_is_an_optional_string_in_every_mode() {
-    let it = parse_item(&with_contract(json!({"task": "t", "supersedes": " a3 "})), "tasks[0]").unwrap();
+    let it = parse_item(
+        &with_contract(json!({"task": "t", "supersedes": " a3 "})),
+        "tasks[0]",
+    )
+    .unwrap();
     assert_eq!(it.supersedes.as_deref(), Some("a3"));
-    assert!(parse_item(&with_contract(json!({"task": "t"})), "").unwrap().supersedes.is_none());
-    assert!(parse_item(&with_contract(json!({"task": "t", "supersedes": ""})), "").unwrap().supersedes.is_none());
-    assert!(parse_item(&with_contract(json!({"task": "t", "supersedes": 3})), "chain[1]").unwrap_err().contains("chain[1].supersedes"));
+    assert!(parse_item(&with_contract(json!({"task": "t"})), "")
+        .unwrap()
+        .supersedes
+        .is_none());
+    assert!(
+        parse_item(&with_contract(json!({"task": "t", "supersedes": ""})), "")
+            .unwrap()
+            .supersedes
+            .is_none()
+    );
+    assert!(parse_item(
+        &with_contract(json!({"task": "t", "supersedes": 3})),
+        "chain[1]"
+    )
+    .unwrap_err()
+    .contains("chain[1].supersedes"));
     let params = AgentTool::default().spec().parameters;
-    for props in [&params["properties"], &params["properties"]["tasks"]["items"]["properties"], &params["properties"]["chain"]["items"]["properties"]] {
+    for props in [
+        &params["properties"],
+        &params["properties"]["tasks"]["items"]["properties"],
+        &params["properties"]["chain"]["items"]["properties"],
+    ] {
         assert_eq!(props["supersedes"]["type"], "string");
     }
 }

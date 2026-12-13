@@ -36,7 +36,11 @@ pub fn claim_marker(run_dir: &std::path::Path, key: &DedupKey, kind: &str) -> bo
         h = (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
     }
     let name = format!(".watchdog-{}-{h:016x}-{kind}", key.rule.label());
-    match std::fs::OpenOptions::new().write(true).create_new(true).open(run_dir.join(name)) {
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(run_dir.join(name))
+    {
         Ok(mut f) => {
             use std::io::Write;
             let _ = writeln!(f, "{}", std::process::id());
@@ -55,7 +59,11 @@ pub fn report_kind(first: bool, observed: u64, wall_secs: u64, occurrence: u32) 
     if first {
         format!("first{occurrence}")
     } else {
-        format!("r{occurrence}-{}-{}", 64 - observed.leading_zeros(), wall_secs / WATCHDOG_COOLDOWN.as_secs())
+        format!(
+            "r{occurrence}-{}-{}",
+            64 - observed.leading_zeros(),
+            wall_secs / WATCHDOG_COOLDOWN.as_secs()
+        )
     }
 }
 
@@ -94,9 +102,20 @@ pub enum Notice {
     /// the key's first warn report, the only one sent to the orchestrator
     /// (one note per anomaly); repeats on doubling or cooldown are
     /// scrollback only.
-    Report { key: DedupKey, agent: String, severity: Severity, message: String, first: bool, observed: u64 },
+    Report {
+        key: DedupKey,
+        agent: String,
+        severity: Severity,
+        message: String,
+        first: bool,
+        observed: u64,
+    },
     /// A reported warning has cleared: one scrollback line, nothing more.
-    Cleared { key: DedupKey, agent: String, message: String },
+    Cleared {
+        key: DedupKey,
+        agent: String,
+        message: String,
+    },
 }
 
 /// Deduplicates findings across scans (design §3.1). Memory only.
@@ -120,15 +139,23 @@ impl WatchdogNotifier {
     /// cleared out loud, and its repeat window goes with it.
     /// Returns the agents that had any state dropped.
     pub fn retain_agents(&mut self, live: &std::collections::HashSet<&str>) -> Vec<String> {
-        let mut gone: Vec<String> = self.active.values()
+        let mut gone: Vec<String> = self
+            .active
+            .values()
             .filter(|r| !live.contains(r.agent.as_str()))
             .map(|r| r.agent.clone())
-            .chain(self.recent.keys().filter(|(_, a, _)| !live.contains(a.as_str())).map(|(_, a, _)| a.clone()))
+            .chain(
+                self.recent
+                    .keys()
+                    .filter(|(_, a, _)| !live.contains(a.as_str()))
+                    .map(|(_, a, _)| a.clone()),
+            )
             .collect();
         gone.sort();
         gone.dedup();
         self.active.retain(|_, r| live.contains(r.agent.as_str()));
-        self.recent.retain(|(_, agent, _), _| live.contains(agent.as_str()));
+        self.recent
+            .retain(|(_, agent, _), _| live.contains(agent.as_str()));
         gone
     }
 
@@ -140,9 +167,21 @@ impl WatchdogNotifier {
         let mut notices = Vec::new();
         let mut seen = std::collections::HashSet::new();
         for f in findings {
-            let dispatch = if f.dispatch.is_empty() { group.to_string() } else { f.dispatch.clone() };
-            let scope = if f.scope.is_empty() { f.agent.clone() } else { f.scope.clone() };
-            let key = DedupKey { dispatch, rule: f.rule, scope };
+            let dispatch = if f.dispatch.is_empty() {
+                group.to_string()
+            } else {
+                f.dispatch.clone()
+            };
+            let scope = if f.scope.is_empty() {
+                f.agent.clone()
+            } else {
+                f.scope.clone()
+            };
+            let key = DedupKey {
+                dispatch,
+                rule: f.rule,
+                scope,
+            };
             if !seen.insert(key.clone()) {
                 continue;
             }
@@ -162,8 +201,12 @@ impl WatchdogNotifier {
                 None => (true, true),
                 Some(prev) if !prev.warned => (true, true),
                 Some(prev) => {
-                    let grew = f.observed > prev.observed && f.observed >= prev.observed.saturating_mul(2);
-                    (grew || now.saturating_duration_since(prev.at) >= WATCHDOG_COOLDOWN, false)
+                    let grew =
+                        f.observed > prev.observed && f.observed >= prev.observed.saturating_mul(2);
+                    (
+                        grew || now.saturating_duration_since(prev.at) >= WATCHDOG_COOLDOWN,
+                        false,
+                    )
                 }
             };
             if report {
@@ -172,23 +215,46 @@ impl WatchdogNotifier {
                 let recent_key = (key.dispatch.clone(), f.agent.clone(), f.rule);
                 // Only a key new to the reader is folded: a repeat of an
                 // announced key is already paced by doubling and cooldown.
-                let recent = first && self.recent.get(&recent_key)
-                    .is_some_and(|&at| now.saturating_duration_since(at) < WATCHDOG_REPEAT_WINDOW);
+                let recent = first
+                    && self.recent.get(&recent_key).is_some_and(|&at| {
+                        now.saturating_duration_since(at) < WATCHDOG_REPEAT_WINDOW
+                    });
                 if recent {
                     // Tracked as folded: it never reached the reader, so it
                     // will not be cleared out loud either.
                     self.active.insert(
                         key,
-                        Reported { observed: f.observed, at: now, group: group.to_string(), agent: f.agent.clone(), warned: true, folded: true },
+                        Reported {
+                            observed: f.observed,
+                            at: now,
+                            group: group.to_string(),
+                            agent: f.agent.clone(),
+                            warned: true,
+                            folded: true,
+                        },
                     );
                     continue;
                 }
                 self.recent.insert(recent_key, now);
                 self.active.insert(
                     key.clone(),
-                    Reported { observed: f.observed, at: now, group: group.to_string(), agent: f.agent.clone(), warned: true, folded: false },
+                    Reported {
+                        observed: f.observed,
+                        at: now,
+                        group: group.to_string(),
+                        agent: f.agent.clone(),
+                        warned: true,
+                        folded: false,
+                    },
                 );
-                notices.push(Notice::Report { key, agent: f.agent.clone(), severity: f.severity, message: f.message.clone(), first, observed: f.observed });
+                notices.push(Notice::Report {
+                    key,
+                    agent: f.agent.clone(),
+                    severity: f.severity,
+                    message: f.message.clone(),
+                    first,
+                    observed: f.observed,
+                });
             }
         }
         // A key that was active and is no longer found has cleared. Only a
@@ -199,12 +265,20 @@ impl WatchdogNotifier {
             .filter(|(k, r)| r.group == group && !seen.contains(*k))
             .map(|(k, r)| (k.clone(), r.agent.clone(), r.warned && !r.folded))
             .collect();
-        cleared.sort_by(|a, b| a.0.scope.cmp(&b.0.scope).then(a.0.rule.label().cmp(b.0.rule.label())));
+        cleared.sort_by(|a, b| {
+            a.0.scope
+                .cmp(&b.0.scope)
+                .then(a.0.rule.label().cmp(b.0.rule.label()))
+        });
         for (key, agent, warned) in cleared {
             self.active.remove(&key);
             if warned {
                 let message = format!("{agent}: {} cleared", key.rule.label());
-                notices.push(Notice::Cleared { key, agent, message });
+                notices.push(Notice::Cleared {
+                    key,
+                    agent,
+                    message,
+                });
             }
         }
         notices

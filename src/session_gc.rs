@@ -159,7 +159,11 @@ fn active_targets(dir: &Path) -> Vec<PathBuf> {
 
 /// List every managed session file in `dir`, newest first, with its
 /// protection status as of `now`. A missing dir is an empty list.
-pub fn list_at(dir: &Path, current: Option<&Path>, now: SystemTime) -> io::Result<Vec<SessionFile>> {
+pub fn list_at(
+    dir: &Path,
+    current: Option<&Path>,
+    now: SystemTime,
+) -> io::Result<Vec<SessionFile>> {
     let entries = match std::fs::read_dir(dir) {
         Ok(e) => e,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -191,7 +195,10 @@ pub fn list_at(dir: &Path, current: Option<&Path>, now: SystemTime) -> io::Resul
         let mtime = meta.modified().unwrap_or(now);
         let (cwd, session_name) = read_header(&path);
         let key = canon_dir.join(name);
-        let recent = now.duration_since(mtime).map(|age| age < RECENT_GRACE).unwrap_or(true);
+        let recent = now
+            .duration_since(mtime)
+            .map(|age| age < RECENT_GRACE)
+            .unwrap_or(true);
         let protection = if current.as_deref() == Some(key.as_path()) {
             Some(Protection::Current)
         } else if active.iter().any(|a| *a == key) {
@@ -230,7 +237,12 @@ pub fn list(dir: &Path, current: Option<&Path>) -> io::Result<Vec<SessionFile>> 
 /// session files is above `max_total_mb` MiB (skipped when 0), the
 /// oldest unprotected files go. Protected files count toward the total
 /// but are never deleted, so the cap is best-effort.
-pub fn prune_at(dir: &Path, mode: CleanMode, current: Option<&Path>, now: SystemTime) -> io::Result<Report> {
+pub fn prune_at(
+    dir: &Path,
+    mode: CleanMode,
+    current: Option<&Path>,
+    now: SystemTime,
+) -> io::Result<Report> {
     let mut files = list_at(dir, current, now)?;
     // Oldest first for both rules.
     files.reverse();
@@ -307,7 +319,9 @@ pub fn prune_at(dir: &Path, mode: CleanMode, current: Option<&Path>, now: System
 
     match drop_dangling_active(dir) {
         Ok(n) => report.active_lines_dropped = n,
-        Err(e) => report.errors.push(format!("{}: {e}", dir.join("active").display())),
+        Err(e) => report
+            .errors
+            .push(format!("{}: {e}", dir.join("active").display())),
     }
     Ok(report)
 }
@@ -332,7 +346,9 @@ fn drop_dangling_active(dir: &Path) -> io::Result<usize> {
     let mut dropped = 0;
     for line in text.lines() {
         match line.split_once('\t') {
-            Some((_, target)) if !crate::session::active_target(dir, target).exists() => dropped += 1,
+            Some((_, target)) if !crate::session::active_target(dir, target).exists() => {
+                dropped += 1
+            }
             _ => kept.push(line),
         }
     }
@@ -398,7 +414,11 @@ pub fn shorten_cwd(cwd: &Path, home: Option<&Path>, max: usize) -> String {
     format!("…{tail}")
 }
 
-pub(crate) fn format_list_rows(files: &[SessionFile], now: SystemTime, home: Option<&Path>) -> Vec<String> {
+pub(crate) fn format_list_rows(
+    files: &[SessionFile],
+    now: SystemTime,
+    home: Option<&Path>,
+) -> Vec<String> {
     let mut out = Vec::with_capacity(files.len());
     for f in files {
         let marker = f.protection.map(|p| p.label()).unwrap_or("");
@@ -434,7 +454,11 @@ pub(crate) struct SessionSummary {
 impl SessionSummary {
     pub(crate) fn new(files: &[SessionFile], cfg: SessionConfig) -> Self {
         let policy = |v: u64, unit: &str| {
-            if v == 0 { "off".to_string() } else { format!("{v}{unit}") }
+            if v == 0 {
+                "off".to_string()
+            } else {
+                format!("{v}{unit}")
+            }
         };
         Self {
             count: files.len(),
@@ -449,7 +473,12 @@ impl SessionSummary {
 /// One line per session, newest first, then a total. `files` must
 /// already be sorted newest first (as [`list`] returns them).
 #[cfg(test)]
-pub fn format_list(files: &[SessionFile], now: SystemTime, home: Option<&Path>, cfg: SessionConfig) -> Vec<String> {
+pub fn format_list(
+    files: &[SessionFile],
+    now: SystemTime,
+    home: Option<&Path>,
+    cfg: SessionConfig,
+) -> Vec<String> {
     let mut out = format_list_rows(files, now, home);
     if out.is_empty() {
         out.push("No sessions on this machine yet.".to_string());
@@ -457,8 +486,11 @@ pub fn format_list(files: &[SessionFile], now: SystemTime, home: Option<&Path>, 
     let summary = SessionSummary::new(files, cfg);
     out.push(format!(
         "{} session(s), {} total, {} protected · policy: keep {}, cap {}",
-        summary.count, crate::archive::format_bytes(summary.total_bytes), summary.protected,
-        summary.keep, summary.cap,
+        summary.count,
+        crate::archive::format_bytes(summary.total_bytes),
+        summary.protected,
+        summary.keep,
+        summary.cap,
     ));
     out
 }

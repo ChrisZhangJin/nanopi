@@ -4,7 +4,11 @@ use crate::mode::tui::*;
 /// the message the way the `send_message` tool does: a running agent
 /// gets it in its brief, an ended one is continued with its context. The
 /// lines to print say which happened (or why nothing did).
-pub(in crate::mode::tui) fn continue_agent(query: &str, message: Option<&str>, cwd: &std::path::Path) -> Vec<(String, Color)> {
+pub(in crate::mode::tui) fn continue_agent(
+    query: &str,
+    message: Option<&str>,
+    cwd: &std::path::Path,
+) -> Vec<(String, Color)> {
     let Some(reg) = crate::agent_registry::global() else {
         return vec![("no agent registry in this session".into(), Color::Yellow)];
     };
@@ -21,16 +25,31 @@ pub(in crate::mode::tui) fn continue_agent(query: &str, message: Option<&str>, c
     let message = message.unwrap_or(CONTINUE_DEFAULT);
     let out = crate::tool::agent_ctl::deliver_message(&reg, &id, message, cwd);
     if out.is_error {
-        return vec![(format!("cannot continue {who}: {}", out.content), Color::Yellow)];
+        return vec![(
+            format!("cannot continue {who}: {}", out.content),
+            Color::Yellow,
+        )];
     }
     let delivered = serde_json::from_str::<serde_json::Value>(&out.content)
         .ok()
         .and_then(|v| v["delivered"].as_str().map(str::to_string));
     let mut lines = vec![match delivered.as_deref() {
-        Some("amended") => (format!("✎ {who} is still running: your message was added to its brief"), Color::Cyan),
-        _ => (format!("↻ {who} continues where it stopped, with its earlier context"), Color::Cyan),
+        Some("amended") => (
+            format!("✎ {who} is still running: your message was added to its brief"),
+            Color::Cyan,
+        ),
+        _ => (
+            format!("↻ {who} continues where it stopped, with its earlier context"),
+            Color::Cyan,
+        ),
     }];
-    lines.push((format!("  {}", agents_strip::truncate_to_width(&agents_strip::sanitize(message), 200)), Color::DarkGray));
+    lines.push((
+        format!(
+            "  {}",
+            agents_strip::truncate_to_width(&agents_strip::sanitize(message), 200)
+        ),
+        Color::DarkGray,
+    ));
     if let Some(note) = serde_json::from_str::<serde_json::Value>(&out.content)
         .ok()
         .and_then(|v| v["note"].as_str().map(str::to_string))
@@ -65,15 +84,26 @@ pub(in crate::mode::tui) fn merge_or_resolve_agent(query: &str, resolve: bool) -
     let reg2 = reg.clone();
     let id2 = id.clone();
     tokio::task::spawn_blocking(move || {
-        let line = crate::tool::agent::merge_agent_now(&reg2, &id2).unwrap_or_else(|e| format!("cannot merge: {e}"));
+        let line = crate::tool::agent::merge_agent_now(&reg2, &id2)
+            .unwrap_or_else(|e| format!("cannot merge: {e}"));
         reg2.push_entry(format!("[agent {id2} worktree, /agents merge] {line}"));
     });
-    (format!("⇢ merging {id}'s worktree (verify first, if configured); the outcome follows"), Color::Cyan)
+    (
+        format!("⇢ merging {id}'s worktree (verify first, if configured); the outcome follows"),
+        Color::Cyan,
+    )
 }
 
 /// How many agents of this run are still going (queued or running).
-pub(in crate::mode::tui) fn live_agents(reg: Option<&crate::agent_registry::AgentRegistry>) -> usize {
-    reg.map_or(0, |r| r.snapshot().iter().filter(|e| !e.state.is_terminal()).count())
+pub(in crate::mode::tui) fn live_agents(
+    reg: Option<&crate::agent_registry::AgentRegistry>,
+) -> usize {
+    reg.map_or(0, |r| {
+        r.snapshot()
+            .iter()
+            .filter(|e| !e.state.is_terminal())
+            .count()
+    })
 }
 
 /// Plural-aware "N agent(s)".
@@ -98,9 +128,16 @@ pub(in crate::mode::tui) fn cancel_turn(
     crate::diagnostics::emit(
         crate::diagnostics::Metric::CancelRequested,
         crate::diagnostics::Label::None,
-        crate::diagnostics::Numbers { items: Some(1), ..Default::default() },
+        crate::diagnostics::Numbers {
+            items: Some(1),
+            ..Default::default()
+        },
     );
-    if app.pending_chat.as_ref().is_some_and(|chat| chat.gate.withdraw()) {
+    if app
+        .pending_chat
+        .as_ref()
+        .is_some_and(|chat| chat.gate.withdraw())
+    {
         app.chat_withdrawn = true;
         ct.cancel();
         recover_pending_chat(app);
@@ -124,13 +161,23 @@ pub(in crate::mode::tui) fn cancel_turn(
 /// A new draft or an active form owns the editor. Keep the original
 /// verbatim in a separate recovery stack until the editor is empty.
 pub(in crate::mode::tui) fn recover_pending_chat(app: &mut App) {
-    let Some(chat) = app.pending_chat.take() else { return };
-    if app.input.is_empty() && !dock_overlay_open(app)
-        && app.capture == CaptureMode::None && app.capture_key_for.is_none()
-        && app.profile_wizard.is_none() && app.account_editor.is_none()
-        && app.profile_editor.is_none() && app.account_panel.is_none() && app.profile_picker.is_none()
-        && app.backup_prompt.is_none() && app.backup_import.is_none()
-        && app.base_confirm.is_none() && app.ask_user.is_none() && app.sudo_pending.is_none()
+    let Some(chat) = app.pending_chat.take() else {
+        return;
+    };
+    if app.input.is_empty()
+        && !dock_overlay_open(app)
+        && app.capture == CaptureMode::None
+        && app.capture_key_for.is_none()
+        && app.profile_wizard.is_none()
+        && app.account_editor.is_none()
+        && app.profile_editor.is_none()
+        && app.account_panel.is_none()
+        && app.profile_picker.is_none()
+        && app.backup_prompt.is_none()
+        && app.backup_import.is_none()
+        && app.base_confirm.is_none()
+        && app.ask_user.is_none()
+        && app.sudo_pending.is_none()
     {
         app.input.restore_draft(&chat.draft);
         sync_palette(app);
@@ -172,9 +219,14 @@ pub(in crate::mode::tui) fn parse_base_args(arg: &str) -> KeyAction {
 }
 
 pub(in crate::mode::tui) fn base_move_busy(app: &App, turn_active: bool) -> bool {
-    turn_active || app.status == Status::Streaming || compacting(app)
-        || app.summarize_task.is_some() || app.command_task.is_some()
-        || app.dream_task.is_some() || app.goal_eval.is_some() || app.background_pending
+    turn_active
+        || app.status == Status::Streaming
+        || compacting(app)
+        || app.summarize_task.is_some()
+        || app.command_task.is_some()
+        || app.dream_task.is_some()
+        || app.goal_eval.is_some()
+        || app.background_pending
         || live_agents(crate::agent_registry::global().as_deref()) > 0
 }
 
@@ -222,12 +274,24 @@ pub(in crate::mode::tui) enum ProfileCmd {
     Show,
     /// `/profile create <name>`: run the setup wizard for a new profile.
     /// With `--copy`, copy the active profile's config instead.
-    Create { name: String, copy: bool },
-    CopyAsNew { source: String, name: String },
+    Create {
+        name: String,
+        copy: bool,
+    },
+    CopyAsNew {
+        source: String,
+        name: String,
+    },
     /// `/profile rename <old> <new>` (alias `mv`).
-    Rename { old: String, new: String },
+    Rename {
+        old: String,
+        new: String,
+    },
     Edit(Option<String>),
-    Delete { name: String, confirmed: bool },
+    Delete {
+        name: String,
+        confirmed: bool,
+    },
 }
 
 pub(in crate::mode::tui) fn parse_profile_args(arg: &str) -> Result<ProfileCmd, String> {
@@ -244,15 +308,24 @@ pub(in crate::mode::tui) fn parse_profile_args(arg: &str) -> Result<ProfileCmd, 
         ["create", name, "--copy"] | ["new", name, "--copy"] => {
             named(name).map(|name| ProfileCmd::Create { name, copy: true })
         }
-        ["copy_as_new", source, name] => Ok(ProfileCmd::CopyAsNew { source: named(source)?, name: named(name)? }),
-        ["rename" | "mv", old, new] => Ok(ProfileCmd::Rename { old: named(old)?, new: named(new)? }),
+        ["copy_as_new", source, name] => Ok(ProfileCmd::CopyAsNew {
+            source: named(source)?,
+            name: named(name)?,
+        }),
+        ["rename" | "mv", old, new] => Ok(ProfileCmd::Rename {
+            old: named(old)?,
+            new: named(new)?,
+        }),
         ["use"] => Ok(ProfileCmd::Use(None)),
         ["use", name] => named(name).map(|n| ProfileCmd::Use(Some(n))),
         ["show"] => Ok(ProfileCmd::Show),
         ["edit"] => Ok(ProfileCmd::Edit(None)),
         ["edit", name] => named(name).map(|n| ProfileCmd::Edit(Some(n))),
         ["delete" | "rm", name] | ["delete" | "rm", name, "--yes"] => {
-            named(name).map(|name| ProfileCmd::Delete { name, confirmed: words.len() == 3 })
+            named(name).map(|name| ProfileCmd::Delete {
+                name,
+                confirmed: words.len() == 3,
+            })
         }
         _ => Err(PROFILE_USAGE.to_string()),
     }
@@ -266,8 +339,12 @@ pub(in crate::mode::tui) fn parse_orchestrator_args(arg: &str) -> Result<Option<
         [] => Ok(None),
         ["on"] => Ok(Some(true)),
         ["off"] => Ok(Some(false)),
-        ["use", ..] => Err("/orchestrator use was removed; switch profiles with /profile use [name].".into()),
-        ["show", ..] => Err("/orchestrator show was removed; see routing with /profile show.".into()),
+        ["use", ..] => {
+            Err("/orchestrator use was removed; switch profiles with /profile use [name].".into())
+        }
+        ["show", ..] => {
+            Err("/orchestrator show was removed; see routing with /profile show.".into())
+        }
         _ => Err(ORCHESTRATOR_USAGE.into()),
     }
 }
@@ -310,7 +387,11 @@ pub(in crate::mode::tui) fn mcp_report_lines(
             )]),
             R::Note(t) => Line::from(vec![Span::styled(t, dim)]),
             R::Warn(t) => Line::from(vec![Span::styled(t, Style::default().fg(Color::Yellow))]),
-            R::Row { name, state, summary } => Line::from(vec![
+            R::Row {
+                name,
+                state,
+                summary,
+            } => Line::from(vec![
                 Span::styled(format!("  {name} "), Style::default().fg(Color::Cyan)),
                 Span::styled(
                     format!("[{}]", state.label()),
@@ -382,7 +463,9 @@ pub(in crate::mode::tui) fn dispatch_slash(cmd: SlashCmd, arg: String) -> KeyAct
             Ok(AgentsCmd::List) => KeyAction::ListAgents,
             Ok(AgentsCmd::Pick) => KeyAction::OpenAgentsPicker,
             Ok(AgentsCmd::Panel(id)) => KeyAction::OpenAgentPanel(id),
-            Ok(AgentsCmd::Continue { query, message }) => KeyAction::ContinueAgent { query, message },
+            Ok(AgentsCmd::Continue { query, message }) => {
+                KeyAction::ContinueAgent { query, message }
+            }
             Ok(AgentsCmd::Merge(q)) => KeyAction::MergeAgent(q),
             Ok(AgentsCmd::Resolve(q)) => KeyAction::ResolveAgent(q),
             Ok(AgentsCmd::Close) => KeyAction::CloseAgentPanel,
@@ -532,7 +615,9 @@ pub(in crate::mode::tui) fn unattended_automation_turn(app: &App) -> bool {
 /// registered, so non-orchestrator and print-mode agents are untouched.
 pub(in crate::mode::tui) fn set_ask_user_schema_visible(agent: &mut Agent, visible: bool) {
     const NAME: &str = "ask_user";
-    let Some(tool) = agent.registry.get(NAME) else { return };
+    let Some(tool) = agent.registry.get(NAME) else {
+        return;
+    };
     let present = agent.context.tools.iter().any(|t| t.name == NAME);
     if visible && !present {
         agent.context.tools.push(tool.spec());
@@ -553,7 +638,10 @@ pub(in crate::mode::tui) fn set_ask_user_schema_visible(agent: &mut Agent, visib
 /// drifted from the others; the catalogue would have drifted the same
 /// way. Read at call time, not cached: it is whatever the channel serves
 /// now.
-pub(in crate::mode::tui) fn orchestrator_aware_base_prompt(agent: &Agent, orchestrator: bool) -> String {
+pub(in crate::mode::tui) fn orchestrator_aware_base_prompt(
+    agent: &Agent,
+    orchestrator: bool,
+) -> String {
     let tool_names = agent.registry.names();
     let mut prompt = crate::agent::build::compose_system_prompt_mode(
         &agent.cwd,
@@ -567,11 +655,15 @@ pub(in crate::mode::tui) fn orchestrator_aware_base_prompt(agent: &Agent, orches
     if orchestrator && tool_names.iter().any(|n| n == "agent") {
         if let Some(routing) = crate::tool::agent::worker_routing() {
             prompt.push_str(&crate::agent::system_prompt::worker_roster(&routing));
-        } else if let Some(parent) = crate::tool::agent::installed_launch_spec().and_then(|s| s.parent) {
+        } else if let Some(parent) =
+            crate::tool::agent::installed_launch_spec().and_then(|s| s.parent)
+        {
             // Workers inherit this model: its frontier status sets the ceiling.
             let best = crate::worker_routing::default_max_difficulty(&parent.model);
             prompt.push_str("\n\n");
-            prompt.push_str(&crate::agent::system_prompt::highest_difficulty_line(Some(best)));
+            prompt.push_str(&crate::agent::system_prompt::highest_difficulty_line(Some(
+                best,
+            )));
         }
     }
     prompt

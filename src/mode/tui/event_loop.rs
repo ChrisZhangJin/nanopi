@@ -39,7 +39,8 @@ pub(super) async fn run_app(
     let mut tick = tokio::time::interval(std::time::Duration::from_millis(120));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-    let mut route_notices = crate::agent_registry::global().map(|reg| reg.subscribe_route_notices());
+    let mut route_notices =
+        crate::agent_registry::global().map(|reg| reg.subscribe_route_notices());
 
     // Initial dock draw.
     refresh_git_branch(app, std::time::Instant::now());

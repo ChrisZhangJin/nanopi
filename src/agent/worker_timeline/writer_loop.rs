@@ -44,12 +44,23 @@ pub(super) fn writer_loop(inner: Arc<Inner>, rx: mpsc::Receiver<Msg>) {
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 let quiet = last_msg.elapsed();
-                if (quiet >= EVICT_AFTER_END && track.ended || quiet >= EVICT_IDLE) && evict_if_unused(&inner) {
+                if (quiet >= EVICT_AFTER_END && track.ended || quiet >= EVICT_IDLE)
+                    && evict_if_unused(&inner)
+                {
                     // No producer is left: whatever is still queued is
                     // written by the drain below, then the thread ends.
                     let mut out = Vec::new();
                     while let Ok(msg) = rx.try_recv() {
-                        take_msg(&inner, msg, &mut out, &mut len, &mut soft, &mut cap_sent, &mut track, &mut dirty);
+                        take_msg(
+                            &inner,
+                            msg,
+                            &mut out,
+                            &mut len,
+                            &mut soft,
+                            &mut cap_sent,
+                            &mut track,
+                            &mut dirty,
+                        );
                     }
                     let _ = append(&inner, &path, &out);
                     break;
@@ -60,7 +71,16 @@ pub(super) fn writer_loop(inner: Arc<Inner>, rx: mpsc::Receiver<Msg>) {
                 // Drain whatever the producers already queued, then stop.
                 let mut out = Vec::new();
                 while let Ok(msg) = rx.try_recv() {
-                    take_msg(&inner, msg, &mut out, &mut len, &mut soft, &mut cap_sent, &mut track, &mut dirty);
+                    take_msg(
+                        &inner,
+                        msg,
+                        &mut out,
+                        &mut len,
+                        &mut soft,
+                        &mut cap_sent,
+                        &mut track,
+                        &mut dirty,
+                    );
                 }
                 let _ = append(&inner, &path, &out);
                 break;
@@ -68,12 +88,30 @@ pub(super) fn writer_loop(inner: Arc<Inner>, rx: mpsc::Receiver<Msg>) {
         };
         let mut out: Vec<String> = Vec::new();
         if let Some(msg) = first {
-            take_msg(&inner, msg, &mut out, &mut len, &mut soft, &mut cap_sent, &mut track, &mut dirty);
+            take_msg(
+                &inner,
+                msg,
+                &mut out,
+                &mut len,
+                &mut soft,
+                &mut cap_sent,
+                &mut track,
+                &mut dirty,
+            );
         }
         // Coalesce a burst into one append and one lock acquisition.
         for _ in 0..256 {
             match rx.try_recv() {
-                Ok(msg) => take_msg(&inner, msg, &mut out, &mut len, &mut soft, &mut cap_sent, &mut track, &mut dirty),
+                Ok(msg) => take_msg(
+                    &inner,
+                    msg,
+                    &mut out,
+                    &mut len,
+                    &mut soft,
+                    &mut cap_sent,
+                    &mut track,
+                    &mut dirty,
+                ),
                 Err(_) => break,
             }
         }
@@ -164,7 +202,13 @@ pub(super) fn take_msg(
 /// low-priority `begin` lines stop; terminal and important records survive
 /// until the hard budget, which is never crossed. Written lines are never
 /// rotated or deleted.
-pub(super) fn admit(len: u64, soft: bool, cap_sent: bool, line: &TimelineLine, caps: &Caps) -> bool {
+pub(super) fn admit(
+    len: u64,
+    soft: bool,
+    cap_sent: bool,
+    line: &TimelineLine,
+    caps: &Caps,
+) -> bool {
     if line.k == Kind::CapReached {
         return !cap_sent && len < caps.hard;
     }
@@ -203,7 +247,11 @@ pub(super) fn append(inner: &Arc<Inner>, path: &Path, lines: &[String]) -> io::R
     if lines.is_empty() {
         return Ok(file_len(path));
     }
-    let lock = OpenOptions::new().create(true).write(true).truncate(false).open(inner.dir.join(LOCK))?;
+    let lock = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(inner.dir.join(LOCK))?;
     lock.lock()?;
     let mut file = OpenOptions::new().create(true).append(true).open(path)?;
     let mut written = 0u64;
@@ -236,17 +284,31 @@ pub(super) fn append(inner: &Arc<Inner>, path: &Path, lines: &[String]) -> io::R
 /// lands at the true end even if the length moved before the lock.
 pub(super) fn seal_torn_tail(path: &Path) {
     let Some(dir) = path.parent() else { return };
-    let Ok(lock) = OpenOptions::new().create(true).write(true).truncate(false).open(dir.join(LOCK)) else { return };
+    let Ok(lock) = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(dir.join(LOCK))
+    else {
+        return;
+    };
     if lock.lock().is_err() {
         return;
     }
-    let Ok(mut file) = OpenOptions::new().read(true).append(true).open(path) else { return };
+    let Ok(mut file) = OpenOptions::new().read(true).append(true).open(path) else {
+        return;
+    };
     let Ok(meta) = file.metadata() else { return };
     if meta.len() == 0 {
         return;
     }
     let mut last = [0u8; 1];
-    if file.seek(SeekFrom::End(-1)).and_then(|_| file.read_exact(&mut last)).is_ok() && last[0] != b'\n' {
+    if file
+        .seek(SeekFrom::End(-1))
+        .and_then(|_| file.read_exact(&mut last))
+        .is_ok()
+        && last[0] != b'\n'
+    {
         let _ = file.write_all(b"\n");
     }
     // Dropping `lock` releases the advisory lock.
@@ -291,7 +353,9 @@ pub(super) fn publish_live(inner: &Arc<Inner>, track: &LiveTrack, _changed: bool
     };
     // 4 KiB budget: drop the least important spans until it fits.
     loop {
-        let Ok(body) = serde_json::to_string(&snapshot) else { return };
+        let Ok(body) = serde_json::to_string(&snapshot) else {
+            return;
+        };
         if body.len() <= LIVE_BYTES {
             let _ = crate::migration::publish(&inner.dir.join(LIVE_FILE), &body, true);
             inner.live_writes.fetch_add(1, Ordering::Relaxed);

@@ -1,5 +1,5 @@
 mod agents;
-mod dream;
 mod dispatch;
+mod dream;
 
-pub(super) use self::{agents::*, dream::*, dispatch::*};
+pub(super) use self::{agents::*, dispatch::*, dream::*};

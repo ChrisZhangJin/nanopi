@@ -47,7 +47,16 @@ impl Agent {
             crate::agent::worker_timeline::Phase::Turn,
             crate::agent::worker_timeline::Ids::new().with_turn(turn),
         );
-        let result = self.run_turn_scoped(user_msg, tx, cancel, &mut steer_rx, worker_pause, chat.as_ref()).await;
+        let result = self
+            .run_turn_scoped(
+                user_msg,
+                tx,
+                cancel,
+                &mut steer_rx,
+                worker_pause,
+                chat.as_ref(),
+            )
+            .await;
         // Anything accepted while the prompt was pending still belongs to
         // the regular follow-up path, not to the discarded prompt.
         if chat.is_some() {
@@ -59,7 +68,10 @@ impl Agent {
         TIMELINE_TURN.store(0, std::sync::atomic::Ordering::Relaxed);
         match &result {
             Ok(_) => turn_span.ok(),
-            Err(_) => turn_span.end(crate::agent::worker_timeline::Outcome::Error, Default::default()),
+            Err(_) => turn_span.end(
+                crate::agent::worker_timeline::Outcome::Error,
+                Default::default(),
+            ),
         }
         result
     }
@@ -76,9 +88,14 @@ impl Agent {
         chat: Option<&ChatCommit>,
     ) -> Result<String, AgentError> {
         if !crate::diagnostics::enabled() {
-            return self.run_turn_inner(user_msg, tx, cancel, steer_rx, worker_pause, chat).await;
+            return self
+                .run_turn_inner(user_msg, tx, cancel, steer_rx, worker_pause, chat)
+                .await;
         }
-        let mut span = crate::diagnostics::Span::new(crate::diagnostics::Metric::Turn, crate::diagnostics::Label::None);
+        let mut span = crate::diagnostics::Span::new(
+            crate::diagnostics::Metric::Turn,
+            crate::diagnostics::Label::None,
+        );
         span.detail(|| {
             let (account, _) = self.main_usage.endpoint();
             crate::diagnostics::Detail::default()
@@ -103,8 +120,15 @@ impl Agent {
         steer_rx: mpsc::Receiver<SteerMessage>,
         pause: &WorkerPause,
     ) -> Result<String, AgentError> {
-        self.run_turn_observed(user_msg, tx, Some(cancel), Some(steer_rx), Some(pause), None)
-            .await
+        self.run_turn_observed(
+            user_msg,
+            tx,
+            Some(cancel),
+            Some(steer_rx),
+            Some(pause),
+            None,
+        )
+        .await
     }
 
     /// Returns the full brief on resume, so a live amendment watcher can
@@ -215,10 +239,15 @@ impl Agent {
         // ── Prompt hooks and /skill expansion ─────────────────────────
         // BeforeAgentStart → Input → /skill:name, in that order.
         let (effective_msg, skill) = match self
-            .prepare_prompt(user_msg, chat, tx, || chat.is_some_and(ChatCommit::withdrawn))
+            .prepare_prompt(user_msg, chat, tx, || {
+                chat.is_some_and(ChatCommit::withdrawn)
+            })
             .await?
         {
-            PromptPlan::Submit { effective_msg, skill } => (effective_msg, skill),
+            PromptPlan::Submit {
+                effective_msg,
+                skill,
+            } => (effective_msg, skill),
             PromptPlan::Stop(text) => return Ok(text),
         };
 
@@ -229,7 +258,12 @@ impl Agent {
             content: effective_msg.clone(),
         };
         let mut submission = if let Some(gate) = chat {
-            Some(ChatSubmission { gate: gate.clone(), path: self.session_path.clone(), entry: user_entry, skill })
+            Some(ChatSubmission {
+                gate: gate.clone(),
+                path: self.session_path.clone(),
+                entry: user_entry,
+                skill,
+            })
         } else {
             self.context.push_user_text(effective_msg.clone());
             session::append_entry(&self.session_path, &user_entry)?;
@@ -249,9 +283,16 @@ impl Agent {
         let run_scoped = self.limits.run_scoped;
         let token_budget = self.limits.token_budget;
         // Run-scoped mode: start from what earlier calls already used.
-        let mut turn_tokens: u64 = if run_scoped { self.limits.run_tokens } else { 0 };
+        let mut turn_tokens: u64 = if run_scoped {
+            self.limits.run_tokens
+        } else {
+            0
+        };
         let max_turns = if run_scoped {
-            self.limits.max_turns.max(1).saturating_sub(self.limits.run_turns)
+            self.limits
+                .max_turns
+                .max(1)
+                .saturating_sub(self.limits.run_turns)
         } else {
             self.limits.max_turns.max(1)
         };
@@ -308,8 +349,7 @@ impl Agent {
             // in `hook.rs` so the truncation bound and its self-
             // announcement live next to the payload type and stay
             // unit-testable in both builds.
-            let arguments =
-                crate::agent::hook::message_end_arguments(self.turn_count, &final_text);
+            let arguments = crate::agent::hook::message_end_arguments(self.turn_count, &final_text);
             if !self.hooks.message_end.is_empty() {
                 let (outcome, _) = run_hooks_boxed(
                     &self.hooks.message_end,
@@ -321,24 +361,21 @@ impl Agent {
                     Some(&self.session_id.to_string()),
                 )
                 .await;
-                crate::agent::hook::report_advisory_outcome(
-                    HookEvent::MessageEnd,
-                    outcome,
-                );
+                crate::agent::hook::report_advisory_outcome(HookEvent::MessageEnd, outcome);
             }
             let session_id = self.session_id.to_string();
             let cwd = self.cwd.clone();
             deliver_boxed(&self.event_subscribers, HookEvent::MessageEnd, || {
-                    event_payload_json(
-                        HookEvent::MessageEnd,
-                        Some(&turn_label),
-                        None,
-                        &arguments,
-                        &cwd,
-                        Some(&session_id),
-                    )
-                })
-                .await;
+                event_payload_json(
+                    HookEvent::MessageEnd,
+                    Some(&turn_label),
+                    None,
+                    &arguments,
+                    &cwd,
+                    Some(&session_id),
+                )
+            })
+            .await;
         }
         // Post-turn compaction check. Matches PI (`agent-session.ts`
         // `_handlePostAgentRun`). Firing here means the user sees the

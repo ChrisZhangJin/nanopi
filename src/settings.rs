@@ -109,14 +109,18 @@ pub fn load_settings(cwd: &Path) -> Result<HooksConfig, SettingsError> {
     // v0.6+: hooks in config.toml (global + local) come first.
     match crate::config::load_config(cwd) {
         Ok(cfg) => {
-            hooks.tool_execution_start.extend(cfg.hooks.tool_execution_start);
-            hooks.tool_execution_end.extend(cfg.hooks.tool_execution_end);
             hooks
-                .input
-                .extend(cfg.hooks.input);
+                .tool_execution_start
+                .extend(cfg.hooks.tool_execution_start);
+            hooks
+                .tool_execution_end
+                .extend(cfg.hooks.tool_execution_end);
+            hooks.input.extend(cfg.hooks.input);
             hooks.session_start.extend(cfg.hooks.session_start);
             hooks.session_shutdown.extend(cfg.hooks.session_shutdown);
-            hooks.before_agent_start.extend(cfg.hooks.before_agent_start);
+            hooks
+                .before_agent_start
+                .extend(cfg.hooks.before_agent_start);
             hooks.turn_start.extend(cfg.hooks.turn_start);
             hooks.turn_end.extend(cfg.hooks.turn_end);
             hooks.message_end.extend(cfg.hooks.message_end);
@@ -137,7 +141,9 @@ pub fn load_settings(cwd: &Path) -> Result<HooksConfig, SettingsError> {
     if let Some(p) = global_path {
         if p.exists() {
             let s = load_one(&p)?;
-            hooks.tool_execution_start.extend(s.hooks.tool_execution_start);
+            hooks
+                .tool_execution_start
+                .extend(s.hooks.tool_execution_start);
             hooks.tool_execution_end.extend(s.hooks.tool_execution_end);
             hooks.input.extend(s.hooks.input);
             hooks.session_start.extend(s.hooks.session_start);
@@ -156,7 +162,9 @@ pub fn load_settings(cwd: &Path) -> Result<HooksConfig, SettingsError> {
     let local_path = cwd.join(".nanopi").join("settings.toml");
     if local_path.exists() {
         let s = load_one(&local_path)?;
-        hooks.tool_execution_start.extend(s.hooks.tool_execution_start);
+        hooks
+            .tool_execution_start
+            .extend(s.hooks.tool_execution_start);
         hooks.tool_execution_end.extend(s.hooks.tool_execution_end);
         hooks.input.extend(s.hooks.input);
         hooks.session_start.extend(s.hooks.session_start);
@@ -217,20 +225,30 @@ pub fn load_settings(cwd: &Path) -> Result<HooksConfig, SettingsError> {
     };
 
     // Validate regex matchers up front; surface errors at startup.
-    crate::agent::hook::validate_hooks(HookEvent::ToolExecutionStart, &hooks.tool_execution_start).map_err(with_sources)?;
-    crate::agent::hook::validate_hooks(HookEvent::ToolExecutionEnd, &hooks.tool_execution_end).map_err(with_sources)?;
-    crate::agent::hook::validate_hooks(HookEvent::Input, &hooks.input)
+    crate::agent::hook::validate_hooks(HookEvent::ToolExecutionStart, &hooks.tool_execution_start)
         .map_err(with_sources)?;
-    crate::agent::hook::validate_hooks(HookEvent::SessionStart, &hooks.session_start).map_err(with_sources)?;
-    crate::agent::hook::validate_hooks(HookEvent::SessionShutdown, &hooks.session_shutdown).map_err(with_sources)?;
+    crate::agent::hook::validate_hooks(HookEvent::ToolExecutionEnd, &hooks.tool_execution_end)
+        .map_err(with_sources)?;
+    crate::agent::hook::validate_hooks(HookEvent::Input, &hooks.input).map_err(with_sources)?;
+    crate::agent::hook::validate_hooks(HookEvent::SessionStart, &hooks.session_start)
+        .map_err(with_sources)?;
+    crate::agent::hook::validate_hooks(HookEvent::SessionShutdown, &hooks.session_shutdown)
+        .map_err(with_sources)?;
     crate::agent::hook::validate_hooks(HookEvent::BeforeAgentStart, &hooks.before_agent_start)
         .map_err(with_sources)?;
-    crate::agent::hook::validate_hooks(HookEvent::TurnStart, &hooks.turn_start).map_err(with_sources)?;
-    crate::agent::hook::validate_hooks(HookEvent::TurnEnd, &hooks.turn_end).map_err(with_sources)?;
-    crate::agent::hook::validate_hooks(HookEvent::MessageEnd, &hooks.message_end).map_err(with_sources)?;
-    crate::agent::hook::validate_hooks(HookEvent::SessionBeforeCompact, &hooks.session_before_compact)
+    crate::agent::hook::validate_hooks(HookEvent::TurnStart, &hooks.turn_start)
         .map_err(with_sources)?;
-    crate::agent::hook::validate_hooks(HookEvent::SessionCompact, &hooks.session_compact).map_err(with_sources)?;
+    crate::agent::hook::validate_hooks(HookEvent::TurnEnd, &hooks.turn_end)
+        .map_err(with_sources)?;
+    crate::agent::hook::validate_hooks(HookEvent::MessageEnd, &hooks.message_end)
+        .map_err(with_sources)?;
+    crate::agent::hook::validate_hooks(
+        HookEvent::SessionBeforeCompact,
+        &hooks.session_before_compact,
+    )
+    .map_err(with_sources)?;
+    crate::agent::hook::validate_hooks(HookEvent::SessionCompact, &hooks.session_compact)
+        .map_err(with_sources)?;
 
     Ok(hooks)
 }

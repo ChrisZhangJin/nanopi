@@ -8,7 +8,8 @@ pub(in crate::mode::tui) const AGENTS_USAGE: &str = "Usage: /agents | /agents <i
 
 /// `/sessions` usage line, shown on any bad argument (strict parse:
 /// anything unrecognized deletes nothing).
-pub(in crate::mode::tui) const SESSIONS_USAGE: &str = "Usage: /sessions [list] | /sessions clean [--older-than <N>d] [--all-but-active]";
+pub(in crate::mode::tui) const SESSIONS_USAGE: &str =
+    "Usage: /sessions [list] | /sessions clean [--older-than <N>d] [--all-but-active]";
 
 /// What `/sessions clean` should delete. Protected sessions (current,
 /// active, named, modified in the last hour) are kept in every mode.
@@ -95,7 +96,10 @@ pub(in crate::mode::tui) enum AgentsCmd {
     /// `/agents continue <agent> [message]`: continue an agent that ended
     /// (a limit, a failure, done) with its context, or add the message
     /// to the brief of one still running.
-    Continue { query: String, message: Option<String> },
+    Continue {
+        query: String,
+        message: Option<String>,
+    },
     /// `/agents merge <agent>`: retry a kept worktree's merge now (M5).
     Merge(String),
     /// `/agents resolve <agent>`: dispatch a conflict-fix agent (M5).
@@ -160,7 +164,9 @@ pub(in crate::mode::tui) fn parse_agents_args(arg: &str) -> Result<AgentsCmd, St
                 if parts.next().is_some() {
                     return Err(AGENTS_USAGE.to_string());
                 }
-                Ok(AgentsCmd::Clean(crate::archive::CleanMode::OlderThanDays(days)))
+                Ok(AgentsCmd::Clean(crate::archive::CleanMode::OlderThanDays(
+                    days,
+                )))
             }
             Some("--keep") => {
                 let n = parts
@@ -185,19 +191,28 @@ pub(in crate::mode::tui) fn looks_like_agent_id(q: &str) -> bool {
 
 /// What a name query matches: the agent's role (its agent name, or the
 /// inline role) or its label, case-insensitively, as a prefix.
-pub(in crate::mode::tui) fn agent_name_matches(info: &agents_strip::AgentInfo, query: &str) -> bool {
+pub(in crate::mode::tui) fn agent_name_matches(
+    info: &agents_strip::AgentInfo,
+    query: &str,
+) -> bool {
     let q = query.to_lowercase();
-    info.role.iter().chain(std::iter::once(&info.description)).any(|n| {
-        let n = n.trim().to_lowercase();
-        !n.is_empty() && n.starts_with(&q)
-    })
+    info.role
+        .iter()
+        .chain(std::iter::once(&info.description))
+        .any(|n| {
+            let n = n.trim().to_lowercase();
+            !n.is_empty() && n.starts_with(&q)
+        })
 }
 
 /// Resolve a `/agents stop <query>` query to one agent id (pure). An id
 /// is taken as is, and the registry says whether it exists or is already
 /// over. A name must pick exactly one live agent: stopping is not
 /// undoable, so an ambiguous prefix stops nothing and lists the ids.
-pub(in crate::mode::tui) fn resolve_agent_query(query: &str, agents: &[agents_strip::AgentInfo]) -> Result<String, String> {
+pub(in crate::mode::tui) fn resolve_agent_query(
+    query: &str,
+    agents: &[agents_strip::AgentInfo],
+) -> Result<String, String> {
     let q = query.trim();
     if looks_like_agent_id(&q.to_lowercase()) {
         return Ok(q.to_lowercase());
@@ -210,11 +225,16 @@ pub(in crate::mode::tui) fn resolve_agent_query(query: &str, agents: &[agents_st
         .collect();
     match matching.as_slice() {
         [one] => Ok(one.id.clone()),
-        [] => Err(format!("no running agent matches {q:?} (/agents lists them)")),
+        [] => Err(format!(
+            "no running agent matches {q:?} (/agents lists them)"
+        )),
         many => Err(format!(
             "{q:?} matches {} running agents ({}): give an id, or use `all`",
             many.len(),
-            many.iter().map(|a| a.id.as_str()).collect::<Vec<_>>().join(", "),
+            many.iter()
+                .map(|a| a.id.as_str())
+                .collect::<Vec<_>>()
+                .join(", "),
         )),
     }
 }
@@ -266,7 +286,9 @@ pub(in crate::mode::tui) fn stop_agents(
 /// The bare `/agents` picker over every agent of this run, finished ones
 /// included (pure over `rows`; see [`open_agents_picker`] for the IO).
 /// `None` when there is nothing to pick from.
-pub(in crate::mode::tui) fn build_agents_picker(rows: &[agent_detail::AgentRow]) -> Option<MenuState<String>> {
+pub(in crate::mode::tui) fn build_agents_picker(
+    rows: &[agent_detail::AgentRow],
+) -> Option<MenuState<String>> {
     if rows.is_empty() {
         return None;
     }

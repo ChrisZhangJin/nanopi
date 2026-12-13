@@ -116,8 +116,7 @@ fn write_stderr(msg: &str) {
 }
 
 /// Queued notices, oldest first, waiting for whoever owns the screen.
-static PENDING: LazyLock<Mutex<VecDeque<String>>> =
-    LazyLock::new(|| Mutex::new(VecDeque::new()));
+static PENDING: LazyLock<Mutex<VecDeque<String>>> = LazyLock::new(|| Mutex::new(VecDeque::new()));
 
 /// How many notices may wait for a drain.
 ///
@@ -141,7 +140,10 @@ fn push(msg: &str) {
             crate::diagnostics::emit(
                 crate::diagnostics::Metric::NoticeDropped,
                 crate::diagnostics::Label::None,
-                crate::diagnostics::Numbers { items: Some(1), ..Default::default() },
+                crate::diagnostics::Numbers {
+                    items: Some(1),
+                    ..Default::default()
+                },
             );
         }
         q.push_back(line.to_string());

@@ -5,9 +5,9 @@ use std::{collections::BTreeMap, path::Path};
 
 use crate::{
     account::{AccountStore, ModelRef, ResolvedEndpoint},
+    agent::difficulty::Difficulty,
     config::{Config, WorkPreference, WorkersSection},
     discovery,
-    agent::difficulty::Difficulty,
     models::{Tags, Tier},
 };
 
@@ -26,7 +26,11 @@ pub struct WorkerModel {
 
 /// Default ceiling of a model before any profile override.
 pub fn default_max_difficulty(model: &str) -> Difficulty {
-    if crate::models::is_frontier(model) { Difficulty::Hard } else { Difficulty::Medium }
+    if crate::models::is_frontier(model) {
+        Difficulty::Hard
+    } else {
+        Difficulty::Medium
+    }
 }
 
 /// The refusal for a task harder than every eligible model takes. `best`
@@ -46,12 +50,21 @@ pub fn difficulty_error(task: Difficulty, steps: usize, best: Option<Difficulty>
 
 /// The refusal for an explicitly chosen model (inline `model`, override or
 /// agent file) below the task's difficulty.
-pub fn pinned_difficulty_error(id: &str, max: Difficulty, task: Difficulty, steps: usize) -> String {
+pub fn pinned_difficulty_error(
+    id: &str,
+    max: Difficulty,
+    task: Difficulty,
+    steps: usize,
+) -> String {
     format!(
         "Worker model {id} takes at most {} tasks (up to {} plan steps), but this task is {} \
          ({steps} steps). Split the work into tasks of at most {} steps and dispatch them as a \
          chain (one after another) or in parallel, or pin a model that takes {} tasks.",
-        max.as_str(), max.max_steps(), task.as_str(), max.max_steps(), task.as_str()
+        max.as_str(),
+        max.max_steps(),
+        task.as_str(),
+        max.max_steps(),
+        task.as_str()
     )
 }
 
@@ -86,7 +99,11 @@ pub(crate) fn random_index(n: usize) -> usize {
     assert!(n > 0, "random_index needs a non-empty range");
     let mut h = std::collections::hash_map::RandomState::new().build_hasher();
     h.write_u64(COUNTER.fetch_add(1, Ordering::Relaxed));
-    h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos()));
+    h.write_u128(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos()),
+    );
     (h.finish() % n as u64) as usize
 }
 
@@ -170,7 +187,9 @@ impl WorkerRouting {
         let mut models = BTreeMap::new();
         let implicit_default = inherited.then(|| (parent.account_id.clone(), parent.model.clone()));
         let mut insert = |mut m: WorkerModel| {
-            if implicit_default.as_ref().is_some_and(|(a, model)| *a == m.account && *model == m.model)
+            if implicit_default
+                .as_ref()
+                .is_some_and(|(a, model)| *a == m.account && *model == m.model)
                 || policy.allows_model(&m.account, &m.model, &default_account)
             {
                 apply_profile_metadata(&mut m, Some(&policy));
@@ -178,7 +197,12 @@ impl WorkerRouting {
             }
         };
         for m in discovered(home, &store) {
-            if m.tags != Tags::EMPTY || (preference.is_some() && policy.pool.iter().flatten().any(|r| !r.is_wildcard() && r.matches(&m.account, &m.model, &default_account))) {
+            if m.tags != Tags::EMPTY
+                || (preference.is_some()
+                    && policy.pool.iter().flatten().any(|r| {
+                        !r.is_wildcard() && r.matches(&m.account, &m.model, &default_account)
+                    }))
+            {
                 insert(m);
             }
         }
@@ -209,7 +233,9 @@ impl WorkerRouting {
             insert(catalogue_model(&parent.account_id, &parent.model));
         }
         if preference.is_some() && !models.contains_key(&default_id) {
-            if let Some(first) = models.keys().next() { default_id = first.clone(); }
+            if let Some(first) = models.keys().next() {
+                default_id = first.clone();
+            }
         }
         Some(Self {
             store,
@@ -272,15 +298,27 @@ impl WorkerRouting {
             let (source, why) = self.preference_route();
             let ranked = self.rank_with_latency(additional, difficulty).0;
             let m = match self.preference {
-                Some(WorkPreference::Auto) if !ranked.is_empty() => ranked[(self.pick)(ranked.len())],
+                Some(WorkPreference::Auto) if !ranked.is_empty() => {
+                    ranked[(self.pick)(ranked.len())]
+                }
                 _ => *ranked.first().ok_or_else(|| {
-                    difficulty_error(difficulty, difficulty.max_steps(), self.highest_difficulty(additional, |_| true))
+                    difficulty_error(
+                        difficulty,
+                        difficulty.max_steps(),
+                        self.highest_difficulty(additional, |_| true),
+                    )
                 })?,
             };
-            return Ok((m, RouteRecord {
-                account: Some(m.account.clone()), model: Some(m.model.clone()),
-                source: Some(source.into()), reason: Some(why.into()), ..Default::default()
-            }));
+            return Ok((
+                m,
+                RouteRecord {
+                    account: Some(m.account.clone()),
+                    model: Some(m.model.clone()),
+                    source: Some(source.into()),
+                    reason: Some(why.into()),
+                    ..Default::default()
+                },
+            ));
         }
         let pinned = self
             .policy
@@ -345,9 +383,11 @@ impl WorkerRouting {
     /// so the profile preference gets no say.
     pub(crate) fn pinned(&self, name: &str, role: Option<&str>, file: Option<&str>) -> bool {
         file.is_some()
-            || self.policy.overrides.as_ref().is_some_and(|m| {
-                m.contains_key(name) || role.is_some_and(|r| m.contains_key(r))
-            })
+            || self
+                .policy
+                .overrides
+                .as_ref()
+                .is_some_and(|m| m.contains_key(name) || role.is_some_and(|r| m.contains_key(r)))
     }
 
     /// Shuffle in place with [`pick`](Self::pick) (Fisher–Yates).
@@ -360,9 +400,15 @@ impl WorkerRouting {
     pub(crate) fn preference_route(&self) -> (&'static str, &'static str) {
         match self.preference {
             Some(WorkPreference::HighQuality) => ("high_quality", "High Quality: capability first"),
-            Some(WorkPreference::Economy) => ("economy", "Economy: cost first among workers that succeed"),
-            Some(WorkPreference::Auto) if self.auto_random => ("auto", "Auto: random pick among eligible workers"),
-            Some(WorkPreference::Auto) => ("auto", "Auto: scored by measured success, cost and speed"),
+            Some(WorkPreference::Economy) => {
+                ("economy", "Economy: cost first among workers that succeed")
+            }
+            Some(WorkPreference::Auto) if self.auto_random => {
+                ("auto", "Auto: random pick among eligible workers")
+            }
+            Some(WorkPreference::Auto) => {
+                ("auto", "Auto: scored by measured success, cost and speed")
+            }
             _ => ("default", "Profile worker roster"),
         }
     }
@@ -378,17 +424,33 @@ impl WorkerRouting {
     /// The routing filter: allowed models that take a `difficulty` task,
     /// in profile preference order.
     pub(crate) fn rank_with_latency(
-        &self, additional: Option<&WorkersSection>, difficulty: Difficulty,
-    ) -> (Vec<&WorkerModel>, BTreeMap<String, crate::provider::latency::Stats>) {
+        &self,
+        additional: Option<&WorkersSection>,
+        difficulty: Difficulty,
+    ) -> (
+        Vec<&WorkerModel>,
+        BTreeMap<String, crate::provider::latency::Stats>,
+    ) {
         let mut stats = BTreeMap::new();
-        let mut candidates: Vec<_> = self.models.iter()
+        let mut candidates: Vec<_> = self
+            .models
+            .iter()
             .filter(|m| self.allows(m, additional) && m.max_difficulty >= difficulty)
             .collect();
         match self.preference {
             Some(WorkPreference::Economy) => {
                 stats = self.latency();
-                let latency = |m: &WorkerModel| stats.get(&m.id).and_then(|s| s.mean_complete_ms()).unwrap_or(f64::INFINITY);
-                candidates.sort_by(|a, b| latency(a).total_cmp(&latency(b)).then_with(|| a.id.cmp(&b.id)));
+                let latency = |m: &WorkerModel| {
+                    stats
+                        .get(&m.id)
+                        .and_then(|s| s.mean_complete_ms())
+                        .unwrap_or(f64::INFINITY)
+                };
+                candidates.sort_by(|a, b| {
+                    latency(a)
+                        .total_cmp(&latency(b))
+                        .then_with(|| a.id.cmp(&b.id))
+                });
             }
             Some(WorkPreference::HighQuality) => {
                 candidates.sort_by_key(|m| (!crate::models::is_frontier(&m.model), m.id.as_str()));
@@ -402,29 +464,40 @@ impl WorkerRouting {
     /// outcome rows of this `difficulty`, latency samples and per-model
     /// `load` in [0,1]. Missing rows mean "no samples": the tier prior alone.
     pub(crate) fn score(
-        &self, candidates: &[&WorkerModel], difficulty: Difficulty,
+        &self,
+        candidates: &[&WorkerModel],
+        difficulty: Difficulty,
         latency: &BTreeMap<String, crate::provider::latency::Stats>,
-        outcomes: &[crate::stats::outcome::OutcomeAgg], load: impl Fn(&WorkerModel) -> f64,
+        outcomes: &[crate::stats::outcome::OutcomeAgg],
+        load: impl Fn(&WorkerModel) -> f64,
     ) -> Vec<Scored> {
         let balance = self.balance_pressures();
-        let inputs: Vec<CandidateInput> = candidates.iter().map(|m| {
-            let row = outcomes.iter().find(|o| o.account == m.account && o.model == m.model && o.difficulty == difficulty.as_str());
-            let measured = |v: f64| (v.is_finite() && v > 0.0).then_some(v);
-            CandidateInput {
-                id: m.id.clone(),
-                model: m.model.clone(),
-                tier_prior: model_prior(m),
-                w_succ: row.map_or(0.0, |o| o.w_succ),
-                w_fail: row.map_or(0.0, |o| o.w_fail),
-                n: row.map_or(0, |o| o.n.min(u32::MAX as u64) as u32),
-                cost_score: m.tags.cost.map_or(3.0, f64::from),
-                mean_tokens: row.and_then(|o| measured(o.avg_tokens)),
-                mean_ms: row.and_then(|o| measured(o.avg_duration_ms))
-                    .or_else(|| latency.get(&m.id).and_then(|s| s.mean_complete_ms())),
-                load: load(m).clamp(0.0, 1.0),
-                low_balance: balance.get(&m.account).copied().unwrap_or(0.0),
-            }
-        }).collect();
+        let inputs: Vec<CandidateInput> = candidates
+            .iter()
+            .map(|m| {
+                let row = outcomes.iter().find(|o| {
+                    o.account == m.account
+                        && o.model == m.model
+                        && o.difficulty == difficulty.as_str()
+                });
+                let measured = |v: f64| (v.is_finite() && v > 0.0).then_some(v);
+                CandidateInput {
+                    id: m.id.clone(),
+                    model: m.model.clone(),
+                    tier_prior: model_prior(m),
+                    w_succ: row.map_or(0.0, |o| o.w_succ),
+                    w_fail: row.map_or(0.0, |o| o.w_fail),
+                    n: row.map_or(0, |o| o.n.min(u32::MAX as u64) as u32),
+                    cost_score: m.tags.cost.map_or(3.0, f64::from),
+                    mean_tokens: row.and_then(|o| measured(o.avg_tokens)),
+                    mean_ms: row
+                        .and_then(|o| measured(o.avg_duration_ms))
+                        .or_else(|| latency.get(&m.id).and_then(|s| s.mean_complete_ms())),
+                    load: load(m).clamp(0.0, 1.0),
+                    low_balance: balance.get(&m.account).copied().unwrap_or(0.0),
+                }
+            })
+            .collect();
         let pref = self.preference.unwrap_or(WorkPreference::Auto);
         let uniform = self.uniform;
         score_candidates(pref, &inputs, self.auto_explore, &mut || uniform())
@@ -442,17 +515,24 @@ impl WorkerRouting {
     /// the allowed roster under a preference, the fixed default otherwise.
     /// `usable` adds dispatch-time guards (health, budget, capabilities).
     pub fn highest_difficulty(
-        &self, additional: Option<&WorkersSection>, usable: impl Fn(&WorkerModel) -> bool,
+        &self,
+        additional: Option<&WorkersSection>,
+        usable: impl Fn(&WorkerModel) -> bool,
     ) -> Option<Difficulty> {
         let fixed = self.preference.is_none();
-        self.models.iter()
-            .filter(|m| self.allows(m, additional) && (!fixed || m.id == self.default_id) && usable(m))
+        self.models
+            .iter()
+            .filter(|m| {
+                self.allows(m, additional) && (!fixed || m.id == self.default_id) && usable(m)
+            })
             .map(|m| m.max_difficulty)
             .max()
     }
 
     pub(crate) fn metadata(&self, account: &str, model: &str) -> Option<&WorkerModel> {
-        self.models.iter().find(|m| m.account == account && m.model == model)
+        self.models
+            .iter()
+            .find(|m| m.account == account && m.model == model)
     }
 
     /// The global account/model switch or token quota holding `m` back
@@ -474,10 +554,13 @@ impl WorkerRouting {
         primary: &WorkerModel,
         additional: Option<&WorkersSection>,
     ) -> Vec<&'a WorkerModel> {
-        self.policy.fallback.iter().flatten().filter(|r| !r.is_wildcard())
+        self.policy
+            .fallback
+            .iter()
+            .flatten()
+            .filter(|r| !r.is_wildcard())
             .filter_map(|r| self.metadata(r.account_or(&self.default_account), r.model()))
-            .filter(|m| self.allows(m, additional)
-                && self.may_fallback(primary, m))
+            .filter(|m| self.allows(m, additional) && self.may_fallback(primary, m))
             .collect()
     }
 
@@ -506,7 +589,8 @@ impl WorkerRouting {
         m: &WorkerModel,
         env: impl Fn(&str) -> Option<String>,
     ) -> Result<ResolvedEndpoint, String> {
-        if parent.account_id == m.account && (m.model == parent.model || m.account.starts_with('@')) {
+        if parent.account_id == m.account && (m.model == parent.model || m.account.starts_with('@'))
+        {
             Ok(ResolvedEndpoint {
                 model: m.model.clone(),
                 ..parent.clone()
@@ -519,21 +603,33 @@ impl WorkerRouting {
     }
 
     pub(crate) fn allows(&self, m: &WorkerModel, additional: Option<&WorkersSection>) -> bool {
-        if self.implicit_default.as_ref().is_some_and(|(a, model)| *a == m.account && *model == m.model) {
+        if self
+            .implicit_default
+            .as_ref()
+            .is_some_and(|(a, model)| *a == m.account && *model == m.model)
+        {
             return true;
         }
-        self.policy.allows_model(&m.account, &m.model, &self.default_account)
-            && additional.is_none_or(|w| w.allows_model(&m.account, &m.model, &self.default_account))
+        self.policy
+            .allows_model(&m.account, &m.model, &self.default_account)
+            && additional
+                .is_none_or(|w| w.allows_model(&m.account, &m.model, &self.default_account))
     }
 }
 
 /// Profile classifications keyed by exact qualified id: `[workers.tiers]`
 /// and `[workers.max_difficulty]`.
 pub(crate) fn apply_profile_metadata(m: &mut WorkerModel, workers: Option<&WorkersSection>) {
-    if let Some(tier) = workers.and_then(|w| w.tiers.as_ref()).and_then(|t| t.get(&m.id)) {
+    if let Some(tier) = workers
+        .and_then(|w| w.tiers.as_ref())
+        .and_then(|t| t.get(&m.id))
+    {
         m.tags.tier = Some(*tier);
     }
-    if let Some(max) = workers.and_then(|w| w.max_difficulty.as_ref()).and_then(|t| t.get(&m.id)) {
+    if let Some(max) = workers
+        .and_then(|w| w.max_difficulty.as_ref())
+        .and_then(|t| t.get(&m.id))
+    {
         m.max_difficulty = *max;
     }
 }
@@ -550,7 +646,9 @@ pub(crate) fn catalogue_model(account: &str, model: &str) -> WorkerModel {
 }
 
 pub fn describe(m: &WorkerModel) -> String {
-    let tier = if crate::models::is_frontier(&m.model) { "frontier" } else {
+    let tier = if crate::models::is_frontier(&m.model) {
+        "frontier"
+    } else {
         match m.tags.tier {
             Some(Tier::Small) => "small",
             Some(Tier::Mid) => "mid",
@@ -649,12 +747,17 @@ fn weights(pref: WorkPreference) -> (f64, f64) {
 /// With a single known value (or all equal) the known ones are 0.
 fn normalise(values: &[Option<f64>], unknown: f64) -> Vec<f64> {
     let known = values.iter().flatten().copied();
-    let (lo, hi) = known.fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| (lo.min(v), hi.max(v)));
-    values.iter().map(|v| match v {
-        Some(v) if hi > lo => (v - lo) / (hi - lo),
-        Some(_) => 0.0,
-        None => unknown,
-    }).collect()
+    let (lo, hi) = known.fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| {
+        (lo.min(v), hi.max(v))
+    });
+    values
+        .iter()
+        .map(|v| match v {
+            Some(v) if hi > lo => (v - lo) / (hi - lo),
+            Some(_) => 0.0,
+            None => unknown,
+        })
+        .collect()
 }
 
 /// Score and order `inputs` (best first; ties by id). High Quality and
@@ -663,43 +766,86 @@ fn normalise(values: &[Option<f64>], unknown: f64) -> Vec<f64> {
 /// and, with probability `explore`, replaces it with a uniform draw.
 /// `rng` yields uniforms in [0,1).
 pub fn score_candidates(
-    pref: WorkPreference, inputs: &[CandidateInput], explore: f64, rng: &mut dyn FnMut() -> f64,
+    pref: WorkPreference,
+    inputs: &[CandidateInput],
+    explore: f64,
+    rng: &mut dyn FnMut() -> f64,
 ) -> Vec<Scored> {
     let (lc, lt) = weights(pref);
     let known_tokens: Vec<f64> = inputs.iter().filter_map(|c| c.mean_tokens).collect();
-    let avg_tokens = if known_tokens.is_empty() { 1.0 } else { known_tokens.iter().sum::<f64>() / known_tokens.len() as f64 };
-    let raw_cost: Vec<Option<f64>> = inputs.iter()
+    let avg_tokens = if known_tokens.is_empty() {
+        1.0
+    } else {
+        known_tokens.iter().sum::<f64>() / known_tokens.len() as f64
+    };
+    let raw_cost: Vec<Option<f64>> = inputs
+        .iter()
         .map(|c| Some(c.cost_score * c.mean_tokens.unwrap_or(avg_tokens)))
         .collect();
     let cost = normalise(&raw_cost, 0.0);
     let time = normalise(&inputs.iter().map(|c| c.mean_ms).collect::<Vec<_>>(), 0.5);
-    let mut scored: Vec<Scored> = inputs.iter().enumerate().map(|(i, c)| {
-        let prior = c.tier_prior.clamp(0.0, 1.0);
-        let (s, f) = (c.w_succ.max(0.0), c.w_fail.max(0.0));
-        let mean = (s + PRIOR_STRENGTH * prior) / (s + f + PRIOR_STRENGTH);
-        let (mut p, mut explored) = (mean, false);
-        if pref == WorkPreference::Auto {
-            if explore > 0.0 && rng() < explore {
-                (p, explored) = (rng(), true);
-            } else {
-                p = sample_beta(s + PRIOR_STRENGTH * prior, f + PRIOR_STRENGTH * (1.0 - prior), rng);
+    let mut scored: Vec<Scored> = inputs
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let prior = c.tier_prior.clamp(0.0, 1.0);
+            let (s, f) = (c.w_succ.max(0.0), c.w_fail.max(0.0));
+            let mean = (s + PRIOR_STRENGTH * prior) / (s + f + PRIOR_STRENGTH);
+            let (mut p, mut explored) = (mean, false);
+            if pref == WorkPreference::Auto {
+                if explore > 0.0 && rng() < explore {
+                    (p, explored) = (rng(), true);
+                } else {
+                    p = sample_beta(
+                        s + PRIOR_STRENGTH * prior,
+                        f + PRIOR_STRENGTH * (1.0 - prior),
+                        rng,
+                    );
+                }
             }
-        }
-        let balance_penalty = 0.20 * c.low_balance.clamp(0.0, 1.0);
-        let penalty = 0.10 * c.load.clamp(0.0, 1.0) + balance_penalty;
-        let utility = p - lc * cost[i] - lt * time[i] - penalty;
-        Scored { id: c.id.clone(), p, cost: cost[i], time: time[i], penalty, balance_penalty, utility, explored, n: c.n, mean }
-    }).collect();
-    scored.sort_by(|a, b| b.utility.total_cmp(&a.utility).then_with(|| a.id.cmp(&b.id)));
+            let balance_penalty = 0.20 * c.low_balance.clamp(0.0, 1.0);
+            let penalty = 0.10 * c.load.clamp(0.0, 1.0) + balance_penalty;
+            let utility = p - lc * cost[i] - lt * time[i] - penalty;
+            Scored {
+                id: c.id.clone(),
+                p,
+                cost: cost[i],
+                time: time[i],
+                penalty,
+                balance_penalty,
+                utility,
+                explored,
+                n: c.n,
+                mean,
+            }
+        })
+        .collect();
+    scored.sort_by(|a, b| {
+        b.utility
+            .total_cmp(&a.utility)
+            .then_with(|| a.id.cmp(&b.id))
+    });
     scored
 }
 
 /// A model's smoothed success over all difficulties and its raw sample
 /// count, or `None` without samples.
-pub(crate) fn model_success(m: &WorkerModel, outcomes: &[crate::stats::outcome::OutcomeAgg]) -> Option<(f64, u64)> {
-    let rows = outcomes.iter().filter(|o| o.account == m.account && o.model == m.model);
-    let (s, f, n) = rows.fold((0.0, 0.0, 0u64), |(s, f, n), o| (s + o.w_succ, f + o.w_fail, n + o.n));
-    (n > 0).then(|| (crate::stats::outcome::smoothed_success(s, f, model_prior(m)), n))
+pub(crate) fn model_success(
+    m: &WorkerModel,
+    outcomes: &[crate::stats::outcome::OutcomeAgg],
+) -> Option<(f64, u64)> {
+    let rows = outcomes
+        .iter()
+        .filter(|o| o.account == m.account && o.model == m.model);
+    let (s, f, n) = rows.fold((0.0, 0.0, 0u64), |(s, f, n), o| {
+        (s + o.w_succ, f + o.w_fail, n + o.n)
+    });
+    (n > 0).then(|| {
+        (
+            crate::stats::outcome::smoothed_success(s, f, model_prior(m)),
+            n,
+        )
+    })
 }
 
 /// The longest route reason [`route_reason`] renders, in characters.
@@ -725,29 +871,49 @@ fn success_text(s: &Scored, label: bool) -> String {
 /// [`ROUTE_REASON_MAX`] characters.
 pub fn route_reason(pref: WorkPreference, scored: &[Scored], chosen: &str) -> String {
     let Some(ci) = scored.iter().position(|s| s.id == chosen) else {
-        return format!("{}: {}", pref.label(), short_id(chosen)).chars().take(ROUTE_REASON_MAX).collect();
+        return format!("{}: {}", pref.label(), short_id(chosen))
+            .chars()
+            .take(ROUTE_REASON_MAX)
+            .collect();
     };
     let c = &scored[ci];
-    let head = if c.explored { format!("{} (explore)", pref.label()) } else { pref.label().to_string() };
+    let head = if c.explored {
+        format!("{} (explore)", pref.label())
+    } else {
+        pref.label().to_string()
+    };
     let mut line = format!("{head}: {} — {}", short_id(&c.id), success_text(c, true));
     if c.balance_penalty > 1e-9 {
         line.push_str(" (low balance)");
     }
-    let others: Vec<String> = scored.iter().enumerate().filter(|(i, _)| *i != ci).take(2).map(|(i, o)| {
-        let why = if i < ci {
-            Some("unavailable")
-        } else if o.mean > c.mean + 0.005 {
-            let busy = |s: &Scored| s.penalty - s.balance_penalty;
-            [(o.cost - c.cost, "costlier"), (o.time - c.time, "slower"), (busy(o) - busy(c), "busier"),
-                (o.balance_penalty - c.balance_penalty, "low balance")]
-                .into_iter().filter(|(d, _)| *d > 1e-9).max_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, w)| w)
+    let others: Vec<String> = scored
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != ci)
+        .take(2)
+        .map(|(i, o)| {
+            let why = if i < ci {
+                Some("unavailable")
+            } else if o.mean > c.mean + 0.005 {
+                let busy = |s: &Scored| s.penalty - s.balance_penalty;
+                [
+                    (o.cost - c.cost, "costlier"),
+                    (o.time - c.time, "slower"),
+                    (busy(o) - busy(c), "busier"),
+                    (o.balance_penalty - c.balance_penalty, "low balance"),
+                ]
+                .into_iter()
+                .filter(|(d, _)| *d > 1e-9)
+                .max_by(|a, b| a.0.total_cmp(&b.0))
+                .map(|(_, w)| w)
                 .or((pref == WorkPreference::Auto).then_some("sampled lower"))
-        } else {
-            None
-        };
-        let base = format!("{} {}", short_id(&o.id), success_text(o, false));
-        why.map_or(base.clone(), |w| format!("{base} ({w})"))
-    }).collect();
+            } else {
+                None
+            };
+            let base = format!("{} {}", short_id(&o.id), success_text(o, false));
+            why.map_or(base.clone(), |w| format!("{base} ({w})"))
+        })
+        .collect();
     if !others.is_empty() {
         line.push_str(&format!(" · beats {}", others.join(", ")));
     }
@@ -801,7 +967,11 @@ pub(crate) fn sample_beta(a: f64, b: f64, rng: &mut dyn FnMut() -> f64) -> f64 {
     let (a, b) = (a.max(1e-6), b.max(1e-6));
     let x = sample_gamma(a, rng);
     let y = sample_gamma(b, rng);
-    if x + y > 0.0 { x / (x + y) } else { 0.5 }
+    if x + y > 0.0 {
+        x / (x + y)
+    } else {
+        0.5
+    }
 }
 
 /// A uniform draw in [0,1), seeded like [`random_index`]. Not cryptographic.
@@ -811,7 +981,11 @@ pub(crate) fn random_uniform() -> f64 {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let mut h = std::collections::hash_map::RandomState::new().build_hasher();
     h.write_u64(COUNTER.fetch_add(1, Ordering::Relaxed));
-    h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos()));
+    h.write_u128(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos()),
+    );
     (h.finish() >> 11) as f64 / (1u64 << 53) as f64
 }
 
@@ -835,7 +1009,11 @@ pub(crate) fn model_prior(m: &WorkerModel) -> f64 {
 pub(crate) fn load_outcomes(now_ms: i64) -> Vec<crate::stats::outcome::OutcomeAgg> {
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
-    type Cached = (std::path::PathBuf, Instant, Vec<crate::stats::outcome::OutcomeAgg>);
+    type Cached = (
+        std::path::PathBuf,
+        Instant,
+        Vec<crate::stats::outcome::OutcomeAgg>,
+    );
     static CACHE: Mutex<Option<Cached>> = Mutex::new(None);
     if cfg!(test) && crate::paths::base_override().is_none() {
         return Vec::new();
@@ -849,9 +1027,10 @@ pub(crate) fn load_outcomes(now_ms: i64) -> Vec<crate::stats::outcome::OutcomeAg
             return rows.clone();
         }
     }
-    let rows = crate::stats::tool_durations::Store::open_with_timeout(&path, Duration::from_millis(200))
-        .and_then(|s| s.outcome_stats(now_ms, crate::stats::outcome::OUTCOME_HALF_LIFE_DAYS))
-        .unwrap_or_default();
+    let rows =
+        crate::stats::tool_durations::Store::open_with_timeout(&path, Duration::from_millis(200))
+            .and_then(|s| s.outcome_stats(now_ms, crate::stats::outcome::OUTCOME_HALF_LIFE_DAYS))
+            .unwrap_or_default();
     *cache = Some((path, Instant::now(), rows.clone()));
     rows
 }

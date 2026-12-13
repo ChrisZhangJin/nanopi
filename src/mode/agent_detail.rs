@@ -22,9 +22,7 @@ use std::time::Instant;
 
 use serde_json::Value;
 
-use super::agents_strip::{
-    display_width, format_elapsed, glyph_for, sanitize, truncate_to_width,
-};
+use super::agents_strip::{display_width, format_elapsed, glyph_for, sanitize, truncate_to_width};
 use crate::agent::brief::{front_matter_get, AMENDMENTS_MARKER};
 use crate::agent_registry::{AgentEntry, AgentState};
 
@@ -50,7 +48,9 @@ pub fn is_agent_id(q: &str) -> bool {
 
 /// Numeric suffix of an agent id, for ordering (`a10` after `a9`).
 fn id_number(id: &str) -> u64 {
-    id.strip_prefix('a').and_then(|d| d.parse().ok()).unwrap_or(u64::MAX)
+    id.strip_prefix('a')
+        .and_then(|d| d.parse().ok())
+        .unwrap_or(u64::MAX)
 }
 
 /// Whitespace-collapsed, control-stripped single line.
@@ -115,8 +115,13 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
 
 /// A placeholder the writer of a brief/report used for "no value".
 fn known(v: Option<String>) -> Option<String> {
-    v.map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty() && !matches!(s.as_str(), "(none)" | "(unknown)" | "(inherit)" | "(default)"))
+    v.map(|s| s.trim().to_string()).filter(|s| {
+        !s.is_empty()
+            && !matches!(
+                s.as_str(),
+                "(none)" | "(unknown)" | "(inherit)" | "(default)"
+            )
+    })
 }
 
 /// First non-blank line of `s`, trimmed, at most `max` characters.
@@ -243,7 +248,8 @@ pub fn build_row(
         elapsed_secs,
         finished_ago_secs,
         role: text(front_matter_get(brief, "role")),
-        model: text(front_matter_get(brief, "model")).map(|s| s.rsplit('/').next().unwrap_or(&s).to_owned()),
+        model: text(front_matter_get(brief, "model"))
+            .map(|s| s.rsplit('/').next().unwrap_or(&s).to_owned()),
         label: text(front_matter_get(brief, "label")),
         codename: text(front_matter_get(brief, "name")),
         task_line: task_text(brief)
@@ -266,10 +272,13 @@ pub fn collect_rows(snapshot: &[AgentEntry], now: Instant) -> Vec<AgentRow> {
                 &e.id,
                 e.state,
                 end.saturating_duration_since(e.started).as_secs(),
-                e.finished.map(|f| now.saturating_duration_since(f).as_secs()),
+                e.finished
+                    .map(|f| now.saturating_duration_since(f).as_secs()),
                 &brief,
             );
-            if let Some(model) = e.route.short_model() { row.model = Some(one_line(model)); }
+            if let Some(model) = e.route.short_model() {
+                row.model = Some(one_line(model));
+            }
             row
         })
         .collect();
@@ -322,7 +331,10 @@ pub fn resolve_agent(query: &str, rows: &[AgentRow]) -> Result<String, String> {
         many => Err(format!(
             "{query:?} matches {} agents ({}): give an id",
             many.len(),
-            many.iter().map(|r| r.id.as_str()).collect::<Vec<_>>().join(", "),
+            many.iter()
+                .map(|r| r.id.as_str())
+                .collect::<Vec<_>>()
+                .join(", "),
         )),
     }
 }
@@ -330,7 +342,11 @@ pub fn resolve_agent(query: &str, rows: &[AgentRow]) -> Result<String, String> {
 /// `done 1m05s` / `running 12s`: the state word and the clock that goes
 /// with it.
 fn state_clock(row: &AgentRow) -> String {
-    format!("{} {}", row.state.as_str(), format_elapsed(row.elapsed_secs))
+    format!(
+        "{} {}",
+        row.state.as_str(),
+        format_elapsed(row.elapsed_secs)
+    )
 }
 
 /// Widest name the picker shows before clipping it.
@@ -342,7 +358,11 @@ pub fn picker_items(rows: &[AgentRow]) -> Vec<(String, String, String)> {
     rows.iter()
         .map(|r| {
             let name = clip(&r.name(), PICKER_NAME_COLS);
-            let who = r.codename.as_deref().map(|c| format!("{c} · ")).unwrap_or_default();
+            let who = r
+                .codename
+                .as_deref()
+                .map(|c| format!("{c} · "))
+                .unwrap_or_default();
             (
                 format!("{} {:<3} {who}{name}", glyph_for(r.state), r.id),
                 row_summary(r),
@@ -371,7 +391,10 @@ pub fn list_lines(rows: &[AgentRow], width: usize) -> Vec<ratatui::text::Line<'s
         return vec![Line::from(Span::styled("no agents in this run", gray))];
     }
     let mut out = Vec::new();
-    for (live, title, color) in [(true, "── active ──", Color::Cyan), (false, "── finished ──", Color::Green)] {
+    for (live, title, color) in [
+        (true, "── active ──", Color::Cyan),
+        (false, "── finished ──", Color::Green),
+    ] {
         let mut group = rows.iter().filter(|r| r.is_live() == live).peekable();
         if group.peek().is_none() {
             continue;
@@ -379,21 +402,44 @@ pub fn list_lines(rows: &[AgentRow], width: usize) -> Vec<ratatui::text::Line<'s
         if !out.is_empty() {
             out.push(Line::default());
         }
-        out.push(Line::from(Span::styled(title, Style::default().fg(color).add_modifier(Modifier::BOLD))));
+        out.push(Line::from(Span::styled(
+            title,
+            Style::default().fg(color).add_modifier(Modifier::BOLD),
+        )));
         for r in group {
             let id = one_line(&r.id);
-            let who = r.codename.as_deref().map(one_line).filter(|name| !name.is_empty());
+            let who = r
+                .codename
+                .as_deref()
+                .map(one_line)
+                .filter(|name| !name.is_empty());
             let status = row_summary(r);
             let core = format!("{} {id} · {status}", glyph_for(r.state));
             let name_room = width.saturating_sub(display_width(&core) + 1);
             let identity = match who.as_deref() {
-                Some(name) if name_room > 0 => format!("{} {id} {} · {}", glyph_for(r.state), clip(name, name_room), status),
+                Some(name) if name_room > 0 => format!(
+                    "{} {id} {} · {}",
+                    glyph_for(r.state),
+                    clip(name, name_room),
+                    status
+                ),
                 _ => core,
             };
             let task_room = width.saturating_sub(display_width(&identity) + 3).min(44);
-            let mut line = Line::from(Span::styled(identity, Style::default().add_modifier(Modifier::BOLD)));
-            if let Some(task) = r.label.as_deref().or(r.task_line.as_deref()).filter(|_| task_room > 0) {
-                line.spans.push(Span::raw(format!(" · {}", clip(&one_line(task), task_room))));
+            let mut line = Line::from(Span::styled(
+                identity,
+                Style::default().add_modifier(Modifier::BOLD),
+            ));
+            if let Some(task) = r
+                .label
+                .as_deref()
+                .or(r.task_line.as_deref())
+                .filter(|_| task_room > 0)
+            {
+                line.spans.push(Span::raw(format!(
+                    " · {}",
+                    clip(&one_line(task), task_room)
+                )));
             }
             out.push(line);
             if let Some(bio) = who.as_deref().and_then(crate::agent::names::biography) {
@@ -405,7 +451,10 @@ pub fn list_lines(rows: &[AgentRow], width: usize) -> Vec<ratatui::text::Line<'s
         }
     }
     out.push(Line::default());
-    out.push(Line::from(Span::styled("/agents <id> to open the agent panel", gray)));
+    out.push(Line::from(Span::styled(
+        "/agents <id> to open the agent panel",
+        gray,
+    )));
     out
 }
 
@@ -433,7 +482,10 @@ fn summarize_args(args: Option<&Value>) -> String {
 /// Collapse to one line and bound the size, without the control-character
 /// pass (that is [`panel_lines`]'s job).
 fn one_line_raw(s: &str) -> String {
-    cap_chars(&s.split_whitespace().collect::<Vec<_>>().join(" "), ENTRY_CHARS)
+    cap_chars(
+        &s.split_whitespace().collect::<Vec<_>>().join(" "),
+        ENTRY_CHARS,
+    )
 }
 
 /// Is this message the agent's own `brief.md` (front matter and all)?
@@ -479,7 +531,10 @@ pub struct CardLine {
 }
 
 fn line(kind: LineKind, text: impl Into<String>) -> CardLine {
-    CardLine { kind, text: text.into() }
+    CardLine {
+        kind,
+        text: text.into(),
+    }
 }
 
 /// One message is capped so a runaway reply cannot fill the panel.
@@ -511,10 +566,16 @@ fn took(a: &str, b: &str) -> Option<String> {
 fn push_prompt_body(out: &mut Vec<CardLine>, text: &str, max: usize, more_note: &str) {
     let all: Vec<&str> = text.lines().collect();
     for l in all.iter().take(max) {
-        out.push(line(LineKind::Dim, format!("  {}", sanitize(&cap_chars(l.trim_end(), ENTRY_CHARS)))));
+        out.push(line(
+            LineKind::Dim,
+            format!("  {}", sanitize(&cap_chars(l.trim_end(), ENTRY_CHARS))),
+        ));
     }
     if all.len() > max {
-        out.push(line(LineKind::Dim, format!("  … {} more lines{more_note}", all.len() - max)));
+        out.push(line(
+            LineKind::Dim,
+            format!("  … {} more lines{more_note}", all.len() - max),
+        ));
     }
 }
 
@@ -528,8 +589,12 @@ pub fn panel_lines(lines: &[String], window_cut: bool) -> Vec<CardLine> {
     if window_cut {
         out.push(line(LineKind::Dim, "… earlier activity not shown"));
     }
-    let entries: Vec<Value> = lines.iter().filter_map(|raw| serde_json::from_str::<Value>(raw).ok()).collect();
-    let str_in = |v: &Value, key: &str| v.get(key).and_then(Value::as_str).unwrap_or("").to_string();
+    let entries: Vec<Value> = lines
+        .iter()
+        .filter_map(|raw| serde_json::from_str::<Value>(raw).ok())
+        .collect();
+    let str_in =
+        |v: &Value, key: &str| v.get(key).and_then(Value::as_str).unwrap_or("").to_string();
     // tool_call_id → index of its result; and which call ids are present.
     let mut results: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     let mut call_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -557,8 +622,16 @@ pub fn panel_lines(lines: &[String], window_cut: bool) -> Vec<CardLine> {
                         if is_brief(&content) {
                             let body = brief_body(&content);
                             let n = body.lines().count();
-                            out.push(line(LineKind::Section, format!("▸ prompt · brief · {n} lines")));
-                            push_prompt_body(&mut out, body, PANEL_BRIEF_LINES, " (full text: brief tab)");
+                            out.push(line(
+                                LineKind::Section,
+                                format!("▸ prompt · brief · {n} lines"),
+                            ));
+                            push_prompt_body(
+                                &mut out,
+                                body,
+                                PANEL_BRIEF_LINES,
+                                " (full text: brief tab)",
+                            );
                         } else {
                             let n = content.lines().count();
                             out.push(line(LineKind::Section, format!("▸ prompt · {n} lines")));
@@ -588,23 +661,38 @@ pub fn panel_lines(lines: &[String], window_cut: bool) -> Vec<CardLine> {
                 let failed = r.get("is_error").and_then(Value::as_bool).unwrap_or(false);
                 let took = took(&str_of("timestamp"), &str_in(r, "timestamp"));
                 if !failed {
-                    out.push(line(LineKind::Dim, took.map_or_else(|| "  done".to_string(), |t| format!("  Took {t}"))));
+                    out.push(line(
+                        LineKind::Dim,
+                        took.map_or_else(|| "  done".to_string(), |t| format!("  Took {t}")),
+                    ));
                     continue;
                 }
-                out.push(line(LineKind::Error, took.map_or_else(|| "  ✗ failed".to_string(), |t| format!("  ✗ Took {t}"))));
+                out.push(line(
+                    LineKind::Error,
+                    took.map_or_else(|| "  ✗ failed".to_string(), |t| format!("  ✗ Took {t}")),
+                ));
                 let content = str_in(r, "content");
                 let tail: Vec<&str> = content.lines().filter(|l| !l.trim().is_empty()).collect();
                 for l in &tail[tail.len().saturating_sub(PANEL_ERROR_LINES)..] {
-                    out.push(line(LineKind::Error, format!("    {}", sanitize(&cap_chars(l.trim_end(), ENTRY_CHARS)))));
+                    out.push(line(
+                        LineKind::Error,
+                        format!("    {}", sanitize(&cap_chars(l.trim_end(), ENTRY_CHARS))),
+                    ));
                 }
             }
             "tool_result" if !call_ids.contains(&str_of("tool_call_id")) => {
                 // Its call fell out of the window: one line of summary.
                 let content = str_of("content");
                 if v.get("is_error").and_then(Value::as_bool).unwrap_or(false) {
-                    out.push(line(LineKind::Error, format!("✗ {}", sanitize(&first_line(&content, ENTRY_CHARS)))));
+                    out.push(line(
+                        LineKind::Error,
+                        format!("✗ {}", sanitize(&first_line(&content, ENTRY_CHARS))),
+                    ));
                 } else {
-                    out.push(line(LineKind::Dim, format!("  ↳ {}", sanitize(&first_line(&content, ENTRY_CHARS)))));
+                    out.push(line(
+                        LineKind::Dim,
+                        format!("  ↳ {}", sanitize(&first_line(&content, ENTRY_CHARS))),
+                    ));
                 }
             }
             _ => {}
@@ -612,7 +700,6 @@ pub fn panel_lines(lines: &[String], window_cut: bool) -> Vec<CardLine> {
     }
     out
 }
-
 
 // ─────────────────────────────────────────────────────────────────────
 // Timeline tab (design §5)
@@ -657,7 +744,9 @@ impl CommandLabels {
         };
         let mut calls = Vec::new();
         for line in body.lines() {
-            let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+            let Ok(v) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
             // Session entries are `{"type":"tool_call","tool_name":…,
             // "arguments":{…}}`; anything else is not a call.
             if v.get("type").and_then(Value::as_str) != Some("tool_call") {
@@ -677,7 +766,11 @@ impl CommandLabels {
 
     /// `Some("$ cargo build --release")`-style label for the span, or `None`
     /// when the transcript cannot answer.
-    pub fn label(&self, tool: Option<crate::agent::worker_timeline::ToolKind>, call: Option<u32>) -> Option<String> {
+    pub fn label(
+        &self,
+        tool: Option<crate::agent::worker_timeline::ToolKind>,
+        call: Option<u32>,
+    ) -> Option<String> {
         let fallback = |call: Option<u32>| {
             let tool = tool.map_or("tool", crate::agent::worker_timeline::ToolKind::label);
             call.map(|n| format!("{tool} #{n}"))
@@ -692,9 +785,7 @@ impl CommandLabels {
         if args.is_empty() {
             return Some(one_line(name));
         }
-        let text = if crate::agent::worker_timeline::ToolKind::from_tool_name(name)
-            .is_command()
-        {
+        let text = if crate::agent::worker_timeline::ToolKind::from_tool_name(name).is_command() {
             format!("$ {args}")
         } else {
             format!("{}({args})", one_line(name))
@@ -728,14 +819,21 @@ struct Bucket {
 fn buckets(s: &crate::agent::worker_timeline::TimelineSummary) -> Vec<Bucket> {
     let w = &s.wall;
     let tool = if s.counts.tools > 0 {
-        Some(format!("{} call(s), {} batch(es)", s.counts.tools, s.tools.batches.len()))
+        Some(format!(
+            "{} call(s), {} batch(es)",
+            s.counts.tools,
+            s.tools.batches.len()
+        ))
     } else {
         None
     };
     let headers = if s.counts.requests > 0 {
         let mut note = format!("{} request(s)", s.counts.requests);
         if s.requests.headers_failed_ms > 0 {
-            note.push_str(&format!("; failed tries {}", phase_duration(s.requests.headers_failed_ms)));
+            note.push_str(&format!(
+                "; failed tries {}",
+                phase_duration(s.requests.headers_failed_ms)
+            ));
         }
         Some(note)
     } else {
@@ -746,7 +844,11 @@ fn buckets(s: &crate::agent::worker_timeline::TimelineSummary) -> Vec<Bucket> {
         let statuses: Vec<String> = s
             .failed_tries
             .iter()
-            .filter_map(|f| f.status.map(|code| code.to_string()).or_else(|| f.cause.map(|c| c.label().to_string())))
+            .filter_map(|f| {
+                f.status
+                    .map(|code| code.to_string())
+                    .or_else(|| f.cause.map(|c| c.label().to_string()))
+            })
             .collect();
         if !statuses.is_empty() {
             note.push_str(&format!(": {}", statuses.join(", ")));
@@ -768,18 +870,66 @@ fn buckets(s: &crate::agent::worker_timeline::TimelineSummary) -> Vec<Bucket> {
     };
     let startup = (s.counts.procs > 0).then(|| format!("{} proc(s)", s.counts.procs));
     [
-        Bucket { label: "tools", ms: w.tool_ms, note: tool },
-        Bucket { label: "receiving responses", ms: w.body_ms, note: None },
-        Bucket { label: "waiting for headers", ms: w.headers_ms, note: headers },
-        Bucket { label: "retry waits", ms: w.retry_wait_ms, note: retries },
-        Bucket { label: "paused", ms: w.pause_ms, note: None },
-        Bucket { label: "context compaction", ms: w.compact_ms, note: None },
-        Bucket { label: "queue", ms: w.queue_ms, note: None },
-        Bucket { label: "local processing", ms: w.local_ms, note: None },
-        Bucket { label: "startup", ms: w.startup_ms, note: startup },
-        Bucket { label: "merge", ms: w.merge_ms, note: None },
-        Bucket { label: "verify", ms: w.verify_ms, note: None },
-        Bucket { label: "unknown", ms: s.unknown_ms, note: unknown },
+        Bucket {
+            label: "tools",
+            ms: w.tool_ms,
+            note: tool,
+        },
+        Bucket {
+            label: "receiving responses",
+            ms: w.body_ms,
+            note: None,
+        },
+        Bucket {
+            label: "waiting for headers",
+            ms: w.headers_ms,
+            note: headers,
+        },
+        Bucket {
+            label: "retry waits",
+            ms: w.retry_wait_ms,
+            note: retries,
+        },
+        Bucket {
+            label: "paused",
+            ms: w.pause_ms,
+            note: None,
+        },
+        Bucket {
+            label: "context compaction",
+            ms: w.compact_ms,
+            note: None,
+        },
+        Bucket {
+            label: "queue",
+            ms: w.queue_ms,
+            note: None,
+        },
+        Bucket {
+            label: "local processing",
+            ms: w.local_ms,
+            note: None,
+        },
+        Bucket {
+            label: "startup",
+            ms: w.startup_ms,
+            note: startup,
+        },
+        Bucket {
+            label: "merge",
+            ms: w.merge_ms,
+            note: None,
+        },
+        Bucket {
+            label: "verify",
+            ms: w.verify_ms,
+            note: None,
+        },
+        Bucket {
+            label: "unknown",
+            ms: s.unknown_ms,
+            note: unknown,
+        },
     ]
     .into_iter()
     .filter(|b| b.ms > 0)
@@ -864,7 +1014,10 @@ pub fn timeline_lines(dir: &Path, detail: bool, width: usize) -> Vec<CardLine> {
         procs.push_str(&format!(", {} route attempt(s)", s.counts.attempts));
     }
     for l in wrap(
-        &format!("{state} · {procs} · data: {}", quality_label(s.data_quality)),
+        &format!(
+            "{state} · {procs} · data: {}",
+            quality_label(s.data_quality)
+        ),
         inner,
     ) {
         out.push(line(Header, format!("  {l}")));
@@ -879,7 +1032,11 @@ pub fn timeline_lines(dir: &Path, detail: bool, width: usize) -> Vec<CardLine> {
     for b in &rows {
         #[allow(clippy::cast_precision_loss)]
         let share = (b.ms as f64) * 100.0 / (total as f64);
-        #[allow(clippy::cast_precision_loss, clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+        #[allow(
+            clippy::cast_precision_loss,
+            clippy::cast_sign_loss,
+            clippy::cast_possible_truncation
+        )]
         let filled = (((b.ms as f64) / (total as f64)) * bar_w as f64).round() as usize;
         let bar = "█".repeat(filled.min(bar_w));
         let mut text = format!(
@@ -893,7 +1050,10 @@ pub fn timeline_lines(dir: &Path, detail: bool, width: usize) -> Vec<CardLine> {
         }
         out.push(line(Body, clip(&text, width)));
     }
-    out.push(line(Dim, clip(&format!("  {}", "─".repeat(inner.saturating_sub(4))), width)));
+    out.push(line(
+        Dim,
+        clip(&format!("  {}", "─".repeat(inner.saturating_sub(4))), width),
+    ));
     let verdict = if s.reconciled() {
         "✓ reconciled".to_string()
     } else {
@@ -904,7 +1064,14 @@ pub fn timeline_lines(dir: &Path, detail: bool, width: usize) -> Vec<CardLine> {
     };
     out.push(line(
         Body,
-        clip(&format!("  {:<label_w$}  {:>9}  100%   {verdict}", "total", phase_duration(s.elapsed_ms)), width),
+        clip(
+            &format!(
+                "  {:<label_w$}  {:>9}  100%   {verdict}",
+                "total",
+                phase_duration(s.elapsed_ms)
+            ),
+            width,
+        ),
     ));
 
     // ── tools ───────────────────────────────────────────────────────
@@ -939,7 +1106,8 @@ pub fn timeline_lines(dir: &Path, detail: bool, width: usize) -> Vec<CardLine> {
                     b.spans,
                     phase_duration(b.wall_ms),
                     phase_duration(b.cumulative_ms),
-                    b.critical_id.map_or_else(|| "—".to_string(), |id| format!("#{id}")),
+                    b.critical_id
+                        .map_or_else(|| "—".to_string(), |id| format!("#{id}")),
                 );
                 out.push(line(Dim, clip(&text, width)));
             }
@@ -950,7 +1118,9 @@ pub fn timeline_lines(dir: &Path, detail: bool, width: usize) -> Vec<CardLine> {
     if !s.jobs.is_empty() {
         out.push(line(Section, "background jobs (not in wall time)"));
         for job in &s.jobs {
-            let name = job.job.map_or_else(|| "job".to_string(), |j| format!("j-{}", j.short()));
+            let name = job
+                .job
+                .map_or_else(|| "job".to_string(), |j| format!("j-{}", j.short()));
             let outcome = job.outcome.map_or("open", |o| match o {
                 tl::Outcome::Ok => "ok",
                 tl::Outcome::Error => "error",
@@ -958,8 +1128,14 @@ pub fn timeline_lines(dir: &Path, detail: bool, width: usize) -> Vec<CardLine> {
                 tl::Outcome::Timeout => "timeout",
                 tl::Outcome::Interrupted => "interrupted",
             });
-            let code = job.exit_code.map(|c| format!(" exit {c}")).unwrap_or_default();
-            let bytes = job.out_bytes.map(|b| format!(" · {b} B")).unwrap_or_default();
+            let code = job
+                .exit_code
+                .map(|c| format!(" exit {c}"))
+                .unwrap_or_default();
+            let bytes = job
+                .out_bytes
+                .map(|b| format!(" · {b} B"))
+                .unwrap_or_default();
             let text = format!(
                 "  {name} {}{code} · {} · {} span(s){bytes}",
                 phase_duration(job.ms),
@@ -1008,13 +1184,16 @@ pub fn timeline_lines(dir: &Path, detail: bool, width: usize) -> Vec<CardLine> {
                     text.push_str(&format!(" · out {ob} B"));
                 }
                 if let Some(o) = t.outcome {
-                    text.push_str(&format!(" · {}", match o {
-                        tl::Outcome::Ok => "ok",
-                        tl::Outcome::Error => "error",
-                        tl::Outcome::Cancelled => "cancelled",
-                        tl::Outcome::Timeout => "timeout",
-                        tl::Outcome::Interrupted => "interrupted",
-                    }));
+                    text.push_str(&format!(
+                        " · {}",
+                        match o {
+                            tl::Outcome::Ok => "ok",
+                            tl::Outcome::Error => "error",
+                            tl::Outcome::Cancelled => "cancelled",
+                            tl::Outcome::Timeout => "timeout",
+                            tl::Outcome::Interrupted => "interrupted",
+                        }
+                    ));
                 }
             }
             out.push(line(Body, clip(&text, width)));
@@ -1055,7 +1234,11 @@ pub fn timeline_lines(dir: &Path, detail: bool, width: usize) -> Vec<CardLine> {
                             phase_duration(f.headers_ms),
                             phase_duration(f.body_ms),
                             phase_duration(f.wait_ms),
-                            if diag.is_empty() { String::new() } else { format!(" · {diag}") }
+                            if diag.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" · {diag}")
+                            }
                         ),
                         width,
                     ),

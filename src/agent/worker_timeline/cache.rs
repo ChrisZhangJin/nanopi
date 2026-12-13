@@ -27,7 +27,9 @@ pub fn stamp_of(dir: &Path) -> SourceStamp {
     if len == 0 {
         return stamp;
     }
-    let Ok(mut file) = File::open(&path) else { return stamp };
+    let Ok(mut file) = File::open(&path) else {
+        return stamp;
+    };
     let tail_start = len.saturating_sub(4096);
     if file.seek(SeekFrom::Start(tail_start)).is_err() {
         return stamp;
@@ -110,13 +112,24 @@ pub fn summary(dir: &Path) -> Option<TimelineSummary> {
     let poll = TimelineReader::read_all(dir);
     if poll.lines.is_empty() {
         return legacy_summary(dir).or_else(|| {
-            let mut empty = TimelineSummary { v: VERSION, data_quality: DataQuality::Partial, ..Default::default() };
-            empty.unknown.push(UnknownMs { reason: UnknownReason::NoData, ms: 0 });
+            let mut empty = TimelineSummary {
+                v: VERSION,
+                data_quality: DataQuality::Partial,
+                ..Default::default()
+            };
+            empty.unknown.push(UnknownMs {
+                reason: UnknownReason::NoData,
+                ms: 0,
+            });
             Some(empty)
         });
     }
     let summary = aggregate(&poll.lines);
-    let cache = SummaryCache { v: VERSION, stamp, summary: summary.clone() };
+    let cache = SummaryCache {
+        v: VERSION,
+        stamp,
+        summary: summary.clone(),
+    };
     let _ = save_summary(dir, &cache);
     Some(summary)
 }

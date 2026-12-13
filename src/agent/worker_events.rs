@@ -85,12 +85,20 @@ pub const CATEGORIES: &[&str] = &[
 pub fn sanitize_category(text: &str) -> String {
     let t = text.trim();
     if let Some(rest) = t.strip_prefix(crate::provider::NO_HEADERS_PREFIX) {
-        let digits = rest.strip_suffix("ms").or_else(|| rest.strip_suffix('s')).unwrap_or("");
+        let digits = rest
+            .strip_suffix("ms")
+            .or_else(|| rest.strip_suffix('s'))
+            .unwrap_or("");
         if (1..=9).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit()) {
             return t.to_string();
         }
     }
-    CATEGORIES.iter().find(|c| **c == t).copied().unwrap_or("other").to_string()
+    CATEGORIES
+        .iter()
+        .find(|c| **c == t)
+        .copied()
+        .unwrap_or("other")
+        .to_string()
 }
 
 /// Append one event. Never returns an error to the caller's flow: failures
@@ -98,7 +106,11 @@ pub fn sanitize_category(text: &str) -> String {
 pub fn append(dir: &Path, event: &Event) -> io::Result<()> {
     let line = serde_json::to_string(event).map_err(io::Error::other)?;
     fs::create_dir_all(dir)?;
-    let lock = OpenOptions::new().create(true).write(true).truncate(false).open(dir.join(LOCK))?;
+    let lock = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(dir.join(LOCK))?;
     lock.lock()?;
     let path = dir.join(FILE);
     let mut f = OpenOptions::new().create(true).append(true).open(&path)?;
@@ -144,7 +156,12 @@ fn read_lines(path: &Path) -> io::Result<Vec<String>> {
 /// `RetryWait` in the worker directory when this process has one, else does
 /// nothing. The attempt number is not known here, so it is `None`; the reader
 /// attaches it to the latest attempt. Never fails.
-pub fn record_retry_wait(category: &str, diag: crate::provider::Diagnostic, wait_secs: u64, count: u32) {
+pub fn record_retry_wait(
+    category: &str,
+    diag: crate::provider::Diagnostic,
+    wait_secs: u64,
+    count: u32,
+) {
     crate::diagnostics::emit_detail(
         crate::diagnostics::Metric::RetryScheduled,
         crate::diagnostics::Label::None,
@@ -156,15 +173,30 @@ pub fn record_retry_wait(category: &str, diag: crate::provider::Diagnostic, wait
         },
         || crate::diagnostics::Detail::default().reason(category),
     );
-    let Some(dir) = std::env::var_os(DIR_ENV).map(std::path::PathBuf::from) else { return };
-    let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+    let Some(dir) = std::env::var_os(DIR_ENV).map(std::path::PathBuf::from) else {
+        return;
+    };
+    let at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
     // Attach to the latest attempt marker; a bounded tail keeps this O(1)-ish.
-    let attempt = tail(&dir, 32).iter().rev().find(|e| e.kind == Kind::AttemptStart).and_then(|e| e.attempt);
-    let _ = append(&dir, &Event {
-        at, kind: Kind::RetryWait, category: Some(sanitize_category(category)),
-        count: Some(count), wait_secs: Some(wait_secs), attempt, diag,
-    });
+    let attempt = tail(&dir, 32)
+        .iter()
+        .rev()
+        .find(|e| e.kind == Kind::AttemptStart)
+        .and_then(|e| e.attempt);
+    let _ = append(
+        &dir,
+        &Event {
+            at,
+            kind: Kind::RetryWait,
+            category: Some(sanitize_category(category)),
+            count: Some(count),
+            wait_secs: Some(wait_secs),
+            attempt,
+            diag,
+        },
+    );
 }
 
 /// Events of the given attempt only. Lines that fail to parse are skipped.

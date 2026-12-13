@@ -6,7 +6,6 @@
 //!
 //! See `docs/v0.5-research.md` §1 for the wire format comparison.
 
-
 use futures_util::{StreamExt, TryStreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -153,8 +152,12 @@ impl WireUsage {
             output_tokens: self.completion_tokens,
             cache_read_tokens: cached.unwrap_or_default(),
             cache_write_tokens: written.unwrap_or_default(),
-            cache_sample: cached.filter(|&hits| self.prompt_tokens > 0 && hits <= self.prompt_tokens)
-                .map(|hits| crate::event::CacheSample { hits: hits.into(), input: self.prompt_tokens.into() }),
+            cache_sample: cached
+                .filter(|&hits| self.prompt_tokens > 0 && hits <= self.prompt_tokens)
+                .map(|hits| crate::event::CacheSample {
+                    hits: hits.into(),
+                    input: self.prompt_tokens.into(),
+                }),
         }
     }
 }
@@ -610,7 +613,10 @@ impl OpenAiProvider {
             read_status_failure, Envelope, Plan, TryHeaders, What,
         };
         // Diagnostics: Error unless the success path below marks it Ok.
-        let mut diagnostics_request = crate::diagnostics::Span::new(crate::diagnostics::Metric::ProviderRequest, crate::diagnostics::Label::Openai);
+        let mut diagnostics_request = crate::diagnostics::Span::new(
+            crate::diagnostics::Metric::ProviderRequest,
+            crate::diagnostics::Label::Openai,
+        );
         diagnostics_request.finish(false);
         diagnostics_request.detail(|| crate::diagnostics::Detail::default().model(&self.model));
         // Timeline: one `request` container per logical request, one `headers`
@@ -618,7 +624,10 @@ impl OpenAiProvider {
         use crate::agent::worker_timeline::{self as tl, Ids, Phase};
         let mut env = Envelope::new(crate::diagnostics::Label::Openai, self.retry.clone());
         let tl_turn = crate::agent::loop_::timeline_turn();
-        let tl_request_span = tl::span(Phase::Request, env.tl_request.with(Ids::new().with_turn(tl_turn)));
+        let tl_request_span = tl::span(
+            Phase::Request,
+            env.tl_request.with(Ids::new().with_turn(tl_turn)),
+        );
 
         // These vars are set by the loop body on success, then used
         // AFTER the loop for the drain phase. Rust's borrow checker
@@ -659,34 +668,51 @@ impl OpenAiProvider {
                 env.attempt(),
                 tl_attempt_ids,
             );
-            let send_res =
-                match tokio::time::timeout(try_timeout, send_fut).await {
-                    Ok(res) => res,
-                    Err(_elapsed) => {
-                        headers.on_timeout(try_timeout);
-                        // The next try waits longer; counted whether or not
-                        // the budget allows that next try.
-                        env.note_header_timeout();
-                        let text = crate::provider::no_headers_text(try_timeout);
-                        if env.schedule(&diagnostics_request, tl_attempt_ids, Plan {
-                            retryable: true,
-                            transient: true,
-                            hint: None,
-                            what: What::SendTimeout(text.clone()),
-                            category: text,
-                            diag: crate::provider::Diagnostic{ status: None, cause: Some(crate::provider::Cause::NoHeaders) },
-                        }).await.is_some() {
-                            continue 'retry;
-                        }
-                        return Err(OpenAiError::Transport(
-                            format!("send timeout: {}", crate::provider::no_headers_text(try_timeout)),
-                        ));
+            let send_res = match tokio::time::timeout(try_timeout, send_fut).await {
+                Ok(res) => res,
+                Err(_elapsed) => {
+                    headers.on_timeout(try_timeout);
+                    // The next try waits longer; counted whether or not
+                    // the budget allows that next try.
+                    env.note_header_timeout();
+                    let text = crate::provider::no_headers_text(try_timeout);
+                    if env
+                        .schedule(
+                            &diagnostics_request,
+                            tl_attempt_ids,
+                            Plan {
+                                retryable: true,
+                                transient: true,
+                                hint: None,
+                                what: What::SendTimeout(text.clone()),
+                                category: text,
+                                diag: crate::provider::Diagnostic {
+                                    status: None,
+                                    cause: Some(crate::provider::Cause::NoHeaders),
+                                },
+                            },
+                        )
+                        .await
+                        .is_some()
+                    {
+                        continue 'retry;
                     }
-                };
+                    return Err(OpenAiError::Transport(format!(
+                        "send timeout: {}",
+                        crate::provider::no_headers_text(try_timeout)
+                    )));
+                }
+            };
             // Both header spans close here: the diagnostics one records the
             // status and, on a retry, which try got headers under which
             // timeout; the timeline one by the send's outcome.
-            headers.finish(&send_res, try_timeout, env.attempt(), &self.api_key, &self.base_url);
+            headers.finish(
+                &send_res,
+                try_timeout,
+                env.attempt(),
+                &self.api_key,
+                &self.base_url,
+            );
             let resp = match send_res {
                 Ok(resp) if resp.status().is_success() => resp,
                 Ok(resp) => {
@@ -698,17 +724,25 @@ impl OpenAiProvider {
                         |raw| extract_error_message(raw).unwrap_or_else(|| raw.to_string()),
                     )
                     .await;
-                    if env.schedule(&diagnostics_request, tl_attempt_ids, Plan {
-                        retryable: f.retryable,
-                        transient: f.transient,
-                        hint: f.hint,
-                        what: What::Status {
-                            status: f.status,
-                            body: crate::provider::retry::flatten_error_body(&f.clean, 100),
-                        },
-                        category: crate::provider::retry::status_category(f.status).into(),
-                        diag: crate::provider::Diagnostic::from_status(f.status),
-                    }).await.is_some() {
+                    if env
+                        .schedule(
+                            &diagnostics_request,
+                            tl_attempt_ids,
+                            Plan {
+                                retryable: f.retryable,
+                                transient: f.transient,
+                                hint: f.hint,
+                                what: What::Status {
+                                    status: f.status,
+                                    body: crate::provider::retry::flatten_error_body(&f.clean, 100),
+                                },
+                                category: crate::provider::retry::status_category(f.status).into(),
+                                diag: crate::provider::Diagnostic::from_status(f.status),
+                            },
+                        )
+                        .await
+                        .is_some()
+                    {
                         continue 'retry;
                     }
                     // Flatten only on the way out — `retryable` above
@@ -720,18 +754,33 @@ impl OpenAiProvider {
                     });
                 }
                 Err(e) => {
-                    let msg = super::redact_diagnostic(&e.to_string(), &self.api_key, &self.base_url);
+                    let msg =
+                        super::redact_diagnostic(&e.to_string(), &self.api_key, &self.base_url);
                     let transient = crate::provider::retry::is_transient_message(&msg)
                         || e.is_connect()
                         || e.is_timeout();
-                    if env.schedule(&diagnostics_request, tl_attempt_ids, Plan {
-                        retryable: is_retryable_message(&msg),
-                        transient,
-                        hint: None,
-                        what: What::Message(truncate(&msg, 100)),
-                        category: "transport error".into(),
-                        diag: crate::provider::Diagnostic::from_transport(&crate::provider::request_error_detail(&e, &self.api_key, &self.base_url)),
-                    }).await.is_some() {
+                    if env
+                        .schedule(
+                            &diagnostics_request,
+                            tl_attempt_ids,
+                            Plan {
+                                retryable: is_retryable_message(&msg),
+                                transient,
+                                hint: None,
+                                what: What::Message(truncate(&msg, 100)),
+                                category: "transport error".into(),
+                                diag: crate::provider::Diagnostic::from_transport(
+                                    &crate::provider::request_error_detail(
+                                        &e,
+                                        &self.api_key,
+                                        &self.base_url,
+                                    ),
+                                ),
+                            },
+                        )
+                        .await
+                        .is_some()
+                    {
                         continue 'retry;
                     }
                     return Err(OpenAiError::Http(e.without_url()));
@@ -743,8 +792,12 @@ impl OpenAiProvider {
             // count), since a full completion legitimately lasts minutes.
             let (byte_stream, tl_body) = crate::provider::sse::timeline_body(
                 crate::provider::sse::with_idle_timeout(
-                    crate::provider::sse::observed_bytes(resp.bytes_stream(), crate::diagnostics::Label::Openai, diagnostics_request.id())
-                        .map_err(|e| OpenAiError::Http(e.without_url())),
+                    crate::provider::sse::observed_bytes(
+                        resp.bytes_stream(),
+                        crate::diagnostics::Label::Openai,
+                        diagnostics_request.id(),
+                    )
+                    .map_err(|e| OpenAiError::Http(e.without_url())),
                     self.idle_timeout,
                 ),
                 crate::provider::sse::body_span(tl_attempt_ids),
@@ -765,13 +818,19 @@ impl OpenAiProvider {
             let mut stream = Box::pin(sse);
             loop {
                 let next = match finish_deadline {
-                    Some(deadline) => match tokio::time::timeout_at(deadline, stream.next()).await {
-                        Ok(next) => next,
-                        Err(_) => {
-                            crate::diagnostics::emit(crate::diagnostics::Metric::FinishGraceExpired, crate::diagnostics::Label::Openai, Default::default());
-                            break;
+                    Some(deadline) => {
+                        match tokio::time::timeout_at(deadline, stream.next()).await {
+                            Ok(next) => next,
+                            Err(_) => {
+                                crate::diagnostics::emit(
+                                    crate::diagnostics::Metric::FinishGraceExpired,
+                                    crate::diagnostics::Label::Openai,
+                                    Default::default(),
+                                );
+                                break;
+                            }
                         }
-                    },
+                    }
                     None => stream.next().await,
                 };
                 let Some(event) = next else { break };
@@ -781,19 +840,27 @@ impl OpenAiProvider {
                     // closes, or a late stream error, cannot fail it.
                     Err(_) if finished => break,
                     Err(e @ crate::provider::sse::SseError::Stream(_)) => {
-                        let msg = super::redact_diagnostic(&e.to_string(), &self.api_key, &self.base_url);
+                        let msg =
+                            super::redact_diagnostic(&e.to_string(), &self.api_key, &self.base_url);
                         // Cut or stalled before anything reached `tx`:
                         // retry like a failed send (same rule as Anthropic).
                         let t = crate::provider::retry::is_transient_message(&msg);
                         if !started
-                            && env.schedule(&diagnostics_request, tl_attempt_ids, Plan {
-                                retryable: is_retryable_message(&msg),
-                                transient: t,
-                                hint: None,
-                                what: What::Message(truncate(&msg, 100)),
-                                category: "transport error".into(),
-                                diag: crate::provider::Diagnostic::from_transport(&msg),
-                            }).await.is_some()
+                            && env
+                                .schedule(
+                                    &diagnostics_request,
+                                    tl_attempt_ids,
+                                    Plan {
+                                        retryable: is_retryable_message(&msg),
+                                        transient: t,
+                                        hint: None,
+                                        what: What::Message(truncate(&msg, 100)),
+                                        category: "transport error".into(),
+                                        diag: crate::provider::Diagnostic::from_transport(&msg),
+                                    },
+                                )
+                                .await
+                                .is_some()
                         {
                             tl_body.fail();
                             continue 'retry;
@@ -823,14 +890,21 @@ impl OpenAiProvider {
                         let msg = super::redact_diagnostic(&msg, &self.api_key, &self.base_url);
                         let t = crate::provider::retry::is_transient_message(&msg);
                         if !started
-                            && env.schedule(&diagnostics_request, tl_attempt_ids, Plan {
-                                retryable: is_retryable_message(&msg),
-                                transient: t,
-                                hint: None,
-                                what: What::Message(truncate(&msg, 100)),
-                                category: "transport error".into(),
-                                diag: crate::provider::Diagnostic::default(),
-                            }).await.is_some()
+                            && env
+                                .schedule(
+                                    &diagnostics_request,
+                                    tl_attempt_ids,
+                                    Plan {
+                                        retryable: is_retryable_message(&msg),
+                                        transient: t,
+                                        hint: None,
+                                        what: What::Message(truncate(&msg, 100)),
+                                        category: "transport error".into(),
+                                        diag: crate::provider::Diagnostic::default(),
+                                    },
+                                )
+                                .await
+                                .is_some()
                         {
                             continue 'retry;
                         }
@@ -838,19 +912,27 @@ impl OpenAiProvider {
                     }
                 };
                 if let Some(err) = chunk.error {
-                    let msg = super::redact_diagnostic(err.message(), &self.api_key, &self.base_url);
+                    let msg =
+                        super::redact_diagnostic(err.message(), &self.api_key, &self.base_url);
                     // Retryable mid-stream error BEFORE we sent anything
                     // to `tx` → back to the top of 'retry.
                     let t = crate::provider::retry::is_transient_message(&msg);
                     if !started
-                        && env.schedule(&diagnostics_request, tl_attempt_ids, Plan {
-                            retryable: is_retryable_message(&msg),
-                            transient: t,
-                            hint: None,
-                            what: What::Message(truncate(&msg, 100)),
-                            category: "transport error".into(),
-                            diag: crate::provider::Diagnostic::default(),
-                        }).await.is_some()
+                        && env
+                            .schedule(
+                                &diagnostics_request,
+                                tl_attempt_ids,
+                                Plan {
+                                    retryable: is_retryable_message(&msg),
+                                    transient: t,
+                                    hint: None,
+                                    what: What::Message(truncate(&msg, 100)),
+                                    category: "transport error".into(),
+                                    diag: crate::provider::Diagnostic::default(),
+                                },
+                            )
+                            .await
+                            .is_some()
                     {
                         tl_body.fail();
                         continue 'retry;
@@ -975,14 +1057,24 @@ impl OpenAiProvider {
             // instead of passing the fragment off as a complete reply.
             if !finished && !stream.saw_done() {
                 if !started
-                    && env.schedule(&diagnostics_request, tl_attempt_ids, Plan {
-                        retryable: true,
-                        transient: true,
-                        hint: None,
-                        what: What::StreamClosed,
-                        category: "transport error".into(),
-                        diag: crate::provider::Diagnostic{ status: None, cause: Some(crate::provider::Cause::StreamClosed) },
-                    }).await.is_some()
+                    && env
+                        .schedule(
+                            &diagnostics_request,
+                            tl_attempt_ids,
+                            Plan {
+                                retryable: true,
+                                transient: true,
+                                hint: None,
+                                what: What::StreamClosed,
+                                category: "transport error".into(),
+                                diag: crate::provider::Diagnostic {
+                                    status: None,
+                                    cause: Some(crate::provider::Cause::StreamClosed),
+                                },
+                            },
+                        )
+                        .await
+                        .is_some()
                 {
                     continue 'retry;
                 }
@@ -1038,10 +1130,18 @@ impl crate::agent::loop_::Provider for OpenAiProvider {
             .await
             .map_err(|e| match e {
                 OpenAiError::Http(e) if e.is_connect() && !e.is_timeout() => {
-                    format!("provider connection failed: {}", super::request_error_detail(&e, &self.api_key, &self.base_url))
+                    format!(
+                        "provider connection failed: {}",
+                        super::request_error_detail(&e, &self.api_key, &self.base_url)
+                    )
                 }
                 OpenAiError::Http(e) if e.is_timeout() || e.is_request() && !e.is_builder() => {
-                    OpenAiError::Transport(super::request_error_detail(&e, &self.api_key, &self.base_url)).to_string()
+                    OpenAiError::Transport(super::request_error_detail(
+                        &e,
+                        &self.api_key,
+                        &self.base_url,
+                    ))
+                    .to_string()
                 }
                 e => e.to_string(),
             })

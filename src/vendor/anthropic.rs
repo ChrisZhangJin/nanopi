@@ -9,9 +9,15 @@ use serde_json::Value;
 pub struct AnthropicVendor;
 
 impl Vendor for AnthropicVendor {
-    fn id(&self) -> &'static str { "anthropic" }
-    fn transport(&self) -> ApiKind { ApiKind::Anthropic }
-    fn default_base_url(&self) -> Option<&'static str> { Some("https://api.anthropic.com") }
+    fn id(&self) -> &'static str {
+        "anthropic"
+    }
+    fn transport(&self) -> ApiKind {
+        ApiKind::Anthropic
+    }
+    fn default_base_url(&self) -> Option<&'static str> {
+        Some("https://api.anthropic.com")
+    }
     fn supports_thinking(&self, model: &str) -> bool {
         crate::agent::thinking::supports_thinking(model)
     }

@@ -32,7 +32,10 @@ pub enum LiveState {
 impl LiveState {
     /// Terminal states never change again.
     pub fn is_terminal(self) -> bool {
-        matches!(self, Self::Finished | Self::Failed | Self::Stopped | Self::Interrupted)
+        matches!(
+            self,
+            Self::Finished | Self::Failed | Self::Stopped | Self::Interrupted
+        )
     }
 
     /// Stable lowercase name.
@@ -193,7 +196,12 @@ impl LiveView {
     /// from the live process and `projection` can place that process on the
     /// supervisor axis; otherwise the journal-derived value stays (finding 4).
     /// A snapshot can only make the heartbeat fresher, never older.
-    pub fn apply_snapshot(&mut self, snapshot: &LiveSnapshot, projection: &Projection, now_mono: u64) {
+    pub fn apply_snapshot(
+        &mut self,
+        snapshot: &LiveSnapshot,
+        projection: &Projection,
+        now_mono: u64,
+    ) {
         let same_proc = self.proc.is_none_or(|proc| proc == snapshot.proc);
         if same_proc {
             if let Some(at) = projection.mono(snapshot.proc, snapshot.mono) {
@@ -239,18 +247,27 @@ pub fn live_view(lines: &[TimelineLine], now_mono: u64) -> LiveView {
     view.data_quality = DataQuality::Complete;
 
     let spans = rebuild(&all);
-    let supervisor = all.iter().find(|r| r.line.k == Kind::RunStart).map(|r| r.line.proc);
+    let supervisor = all
+        .iter()
+        .find(|r| r.line.k == Kind::RunStart)
+        .map(|r| r.line.proc);
 
     // Which process is live: a child that was started but has not booted yet
     // wins, then the youngest `boot`.
-    let last_boot = all.iter().rev().find(|r| r.line.k == Kind::Boot).map(|r| (r.line.proc, r.mono));
+    let last_boot = all
+        .iter()
+        .rev()
+        .find(|r| r.line.k == Kind::Boot)
+        .map(|r| (r.line.proc, r.mono));
     let last_start = all
         .iter()
         .rev()
         .find(|r| r.line.k == Kind::ProcStart)
         .and_then(|r| r.line.target_proc.map(|target| (target, r.mono)));
     let (current, pending_start) = match (last_boot, last_start) {
-        (Some((proc, mono)), Some((target, started))) if started >= mono => (Some(target), Some(target) != Some(proc)),
+        (Some((proc, mono)), Some((target, started))) if started >= mono => {
+            (Some(target), Some(target) != Some(proc))
+        }
         (Some((proc, _)), _) => (Some(proc), false),
         (None, Some((target, _))) => (Some(target), true),
         (None, None) => (all.last().map(|r| r.line.proc), false),
@@ -267,21 +284,30 @@ pub fn live_view(lines: &[TimelineLine], now_mono: u64) -> LiveView {
         .rev()
         .find(|r| {
             Some(r.line.proc) == supervisor
-                && (r.line.k == Kind::ProcStart || (r.line.k == Kind::Begin && r.line.ph == Some(Phase::RetryWait)))
+                && (r.line.k == Kind::ProcStart
+                    || (r.line.k == Kind::Begin && r.line.ph == Some(Phase::RetryWait)))
                 && r.line.cont.is_some()
         })
         .or(last_proc_start)
         .and_then(|r| r.line.cont);
     view.clock_jump = current.is_some_and(|proc| axes.conflicted.contains(&proc));
 
-    view.has_worker = all.iter().any(|r| r.line.k == Kind::Boot || (r.line.k == Kind::ProcStart && r.line.target_proc.is_some()));
+    view.has_worker = all.iter().any(|r| {
+        r.line.k == Kind::Boot || (r.line.k == Kind::ProcStart && r.line.target_proc.is_some())
+    });
     // Every process the supervisor has seen exit. Their unclosed spans are
     // history (cut at the exit by the reducer), never live: an
     // auto-continuation must not inherit the old child's open headers/body.
-    let exited_procs: std::collections::HashSet<Id> =
-        all.iter().filter(|r| r.line.k == Kind::ProcExit).filter_map(|r| r.line.target_proc).collect();
+    let exited_procs: std::collections::HashSet<Id> = all
+        .iter()
+        .filter(|r| r.line.k == Kind::ProcExit)
+        .filter_map(|r| r.line.target_proc)
+        .collect();
     let exit_at = current.and_then(|proc| {
-        all.iter().filter(|r| r.line.k == Kind::ProcExit && r.line.target_proc == Some(proc)).map(|r| r.mono).max()
+        all.iter()
+            .filter(|r| r.line.k == Kind::ProcExit && r.line.target_proc == Some(proc))
+            .map(|r| r.mono)
+            .max()
     });
     let exited = exit_at.is_some();
     let run_end = all.iter().rev().find(|r| r.line.k == Kind::RunEnd);
@@ -318,7 +344,8 @@ pub fn live_view(lines: &[TimelineLine], now_mono: u64) -> LiveView {
 
     // Active spans of the live process, in the strip's display order.
     for span in &spans {
-        let live_proc = current.is_none_or(|proc| span.proc == proc) && !exited_procs.contains(&span.proc);
+        let live_proc =
+            current.is_none_or(|proc| span.proc == proc) && !exited_procs.contains(&span.proc);
         if span.end.is_some() || !live_proc {
             continue;
         }
@@ -334,7 +361,10 @@ pub fn live_view(lines: &[TimelineLine], now_mono: u64) -> LiveView {
             out_bytes: span.out_bytes,
             // Since the last reported byte, or since the span began when no
             // sample has reported one yet (design §1.2 `quiet_ms`).
-            quiet_ms: Some(age(now, span.quiet_from.unwrap_or(span.start).max(span.start))),
+            quiet_ms: Some(age(
+                now,
+                span.quiet_from.unwrap_or(span.start).max(span.start),
+            )),
             wait_ms: span.wait_ms,
         });
         if !span.closed {
@@ -345,7 +375,10 @@ pub fn live_view(lines: &[TimelineLine], now_mono: u64) -> LiveView {
 
     let open = |phase: Phase, proc: Option<Id>| {
         spans.iter().any(|s| {
-            s.end.is_none() && s.ph == phase && proc.is_none_or(|want| s.proc == want) && !exited_procs.contains(&s.proc)
+            s.end.is_none()
+                && s.ph == phase
+                && proc.is_none_or(|want| s.proc == want)
+                && !exited_procs.contains(&s.proc)
         })
     };
     let supervisor_open = |phase: Phase| supervisor.is_some_and(|proc| open(phase, Some(proc)));
@@ -420,11 +453,18 @@ pub fn live_view(lines: &[TimelineLine], now_mono: u64) -> LiveView {
         .find(|r| r.line.k == Kind::RunStart)
         .map_or_else(|| all.first().map_or(now, |r| r.mono), |r| r.mono);
     view.elapsed_ms = age(now, start);
-    let steps: std::collections::BTreeSet<u8> =
-        lines.iter().filter(|l| l.k == Kind::Step).filter_map(|l| l.step)
-            .filter(|&n| (1..=crate::agent::brief::PLAN_MAX_STEPS as u8).contains(&n)).collect();
+    let steps: std::collections::BTreeSet<u8> = lines
+        .iter()
+        .filter(|l| l.k == Kind::Step)
+        .filter_map(|l| l.step)
+        .filter(|&n| (1..=crate::agent::brief::PLAN_MAX_STEPS as u8).contains(&n))
+        .collect();
     view.steps_done = steps.len() as u64;
-    let last_step = all.iter().filter(|r| r.line.k == Kind::Step).map(|r| r.mono).max();
+    let last_step = all
+        .iter()
+        .filter(|r| r.line.k == Kind::Step)
+        .map(|r| r.mono)
+        .max();
     view.step_age_ms = age(now, last_step.unwrap_or(start));
     let output = all
         .iter()
@@ -435,8 +475,12 @@ pub fn live_view(lines: &[TimelineLine], now_mono: u64) -> LiveView {
             Kind::End if r.line.ph == Some(Phase::Body) => {
                 r.line.quiet_ms.map(|quiet| r.mono - as_i64(quiet))
             }
-            Kind::End if matches!(r.line.ph, Some(Phase::Tool | Phase::Exec | Phase::Job))
-                && r.line.out_bytes.unwrap_or(0) > 0 => Some(r.mono),
+            Kind::End
+                if matches!(r.line.ph, Some(Phase::Tool | Phase::Exec | Phase::Job))
+                    && r.line.out_bytes.unwrap_or(0) > 0 =>
+            {
+                Some(r.mono)
+            }
             _ => None,
         })
         .max();

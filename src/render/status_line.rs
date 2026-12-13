@@ -53,7 +53,9 @@ pub fn tokens_summary(u: &Usage) -> String {
 }
 
 pub(crate) fn cache_hit_percent(u: &Usage) -> Option<f64> {
-    let sample = u.cache_sample.filter(|s| s.input > 0 && s.hits <= s.input)?;
+    let sample = u
+        .cache_sample
+        .filter(|s| s.input > 0 && s.hits <= s.input)?;
     Some(sample.hits as f64 / sample.input as f64 * 100.0)
 }
 
@@ -95,9 +97,15 @@ pub fn context_status(model: &str, chars: usize) -> (Option<f64>, String) {
     match models::context_window(model) {
         Some(window) => {
             let pct = context_usage_percent(window, chars);
-            (Some(pct), format!("{pct:.1}%/{}", models::fmt_tokens(window)))
+            (
+                Some(pct),
+                format!("{pct:.1}%/{}", models::fmt_tokens(window)),
+            )
         }
-        None => (None, format!("?/{}", models::fmt_tokens(DEFAULT_CONTEXT_WINDOW))),
+        None => (
+            None,
+            format!("?/{}", models::fmt_tokens(DEFAULT_CONTEXT_WINDOW)),
+        ),
     }
 }
 

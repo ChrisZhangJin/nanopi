@@ -27,16 +27,26 @@ impl Drop for AgentPanelScreen {
             if std::thread::panicking() {
                 let _ = disable_raw_mode();
                 crate::render::raw_tty::set_raw_mode(false);
-                let _ = crossterm::execute!(io::stdout(), DisableBracketedPaste, crossterm::cursor::Show);
+                let _ = crossterm::execute!(
+                    io::stdout(),
+                    DisableBracketedPaste,
+                    crossterm::cursor::Show
+                );
             }
         }
     }
 }
 
 pub(super) fn dock_overlay_open(app: &App) -> bool {
-    app.profile_delete.is_some() || app.summary_prompt.is_some() || app.resume_picker.is_some()
-        || app.agents_picker.is_some() || app.fork_picker.is_some() || app.model_picker.is_some()
-        || app.palette.is_some() || app.settings_menu.is_some() || app.keybindings_menu.is_some()
+    app.profile_delete.is_some()
+        || app.summary_prompt.is_some()
+        || app.resume_picker.is_some()
+        || app.agents_picker.is_some()
+        || app.fork_picker.is_some()
+        || app.model_picker.is_some()
+        || app.palette.is_some()
+        || app.settings_menu.is_some()
+        || app.keybindings_menu.is_some()
 }
 
 /// Grow only for optional running-worker detail rows, and only on a tall
@@ -51,7 +61,9 @@ pub(super) fn wanted_dock_height(app: &App) -> u16 {
 /// full-width measurement did not count, so the height has to be re-derived
 /// at the width that will actually be drawn.
 pub(super) fn wanted_dock_height_at(app: &App, width: u16, term_rows: u16) -> u16 {
-    if app.account_editor.is_some() { return crate::mode::overlay::wanted_height(term_rows, DOCK_HEIGHT); }
+    if app.account_editor.is_some() {
+        return crate::mode::overlay::wanted_height(term_rows, DOCK_HEIGHT);
+    }
     if app.backup_import.is_some() {
         return crate::mode::backup_import::ImportView::wanted_height(term_rows, DOCK_HEIGHT);
     }
@@ -177,13 +189,23 @@ pub(super) fn set_dock_height(term: &mut Term, app: &mut App, height: u16) -> Re
     let old = term.get_frame().area();
     let screen = term.size()?;
     let old_bottom = old.y.saturating_add(old.height);
-    let bottom = if old_bottom == screen.height { screen.height } else { old_bottom.min(screen.height) };
-    let top = if height < old.height { bottom.saturating_sub(height) } else { old.y };
+    let bottom = if old_bottom == screen.height {
+        screen.height
+    } else {
+        old_bottom.min(screen.height)
+    };
+    let top = if height < old.height {
+        bottom.saturating_sub(height)
+    } else {
+        old.y
+    };
     term.clear()?;
     term.set_cursor_position((0, top))?;
     *term = Terminal::with_options(
         DockBackend::at(ratatui::layout::Position { x: 0, y: top }),
-        TerminalOptions { viewport: Viewport::Inline(height) },
+        TerminalOptions {
+            viewport: Viewport::Inline(height),
+        },
     )?;
     term.backend_mut().inline_size = Some(screen);
     app.dock_h = height;
@@ -197,7 +219,10 @@ pub(super) fn redraw(term: &mut Term, app: &mut App) -> Result<()> {
         return redraw_inner(term, app);
     }
     crate::diagnostics::ui_phase(crate::diagnostics::UiPhase::Render);
-    let mut span = crate::diagnostics::Span::new(crate::diagnostics::Metric::Redraw, crate::diagnostics::Label::None);
+    let mut span = crate::diagnostics::Span::new(
+        crate::diagnostics::Metric::Redraw,
+        crate::diagnostics::Label::None,
+    );
     let result = redraw_inner(term, app);
     span.finish(result.is_ok());
     result
@@ -206,7 +231,9 @@ pub(super) fn redraw(term: &mut Term, app: &mut App) -> Result<()> {
 pub(super) fn redraw_inner(term: &mut Term, app: &mut App) -> Result<()> {
     if let Some(mut p) = app.agent_panel.take() {
         let r = {
-            let AgentPanel { term: full, view, .. } = &mut p;
+            let AgentPanel {
+                term: full, view, ..
+            } = &mut p;
             full.draw(|f| {
                 let area = f.area();
                 draw_split(f.buffer_mut(), area, app, view);
@@ -249,12 +276,24 @@ pub(super) fn split_dock_height(app: &mut App, left: Rect) -> u16 {
 }
 
 /// Left: the recent conversation above the usual dock. Right: the panel.
-pub(super) fn draw_split(buf: &mut Buffer, area: Rect, app: &mut App, view: &crate::mode::agent_panel::PanelView) {
+pub(super) fn draw_split(
+    buf: &mut Buffer,
+    area: Rect,
+    app: &mut App,
+    view: &crate::mode::agent_panel::PanelView,
+) {
     use crate::mode::agent_panel as ap;
     let (left, right) = ap::split(area);
     let dock_h = split_dock_height(app, left);
-    let convo = Rect { height: left.height - dock_h, ..left };
-    let dock = Rect { y: left.y + convo.height, height: dock_h, ..left };
+    let convo = Rect {
+        height: left.height - dock_h,
+        ..left
+    };
+    let dock = Rect {
+        y: left.y + convo.height,
+        height: dock_h,
+        ..left
+    };
     ap::draw_conversation(buf, convo);
     draw_dock(buf, dock, app);
     ap::draw_panel(buf, right, view, std::time::Instant::now());
@@ -264,11 +303,23 @@ pub(super) fn draw_split(buf: &mut Buffer, area: Rect, app: &mut App, view: &cra
 /// start holding scrollback output for later.
 pub(super) fn open_agent_panel(term: &mut Term, app: &mut App, id: &str) -> Result<()> {
     let Some(reg) = crate::agent_registry::global() else {
-        return insert_line(term, Line::from(Span::styled("no agent registry in this session", Style::default().fg(Color::Yellow))));
+        return insert_line(
+            term,
+            Line::from(Span::styled(
+                "no agent registry in this session",
+                Style::default().fg(Color::Yellow),
+            )),
+        );
     };
     let snapshot = reg.snapshot();
     let Some(entry) = snapshot.iter().find(|e| e.id == id) else {
-        return insert_line(term, Line::from(Span::styled(format!("no agent {id} in this session"), Style::default().fg(Color::Yellow))));
+        return insert_line(
+            term,
+            Line::from(Span::styled(
+                format!("no agent {id} in this session"),
+                Style::default().fg(Color::Yellow),
+            )),
+        );
     };
     if app.agent_panel.is_some() {
         close_agent_panel(term, app)?;
@@ -284,7 +335,11 @@ pub(super) fn open_agent_panel(term: &mut Term, app: &mut App, id: &str) -> Resu
     full.clear()?;
     crate::mode::agent_panel::hold();
     app.agent_panel_id = Some(id.to_string());
-    app.agent_panel = Some(AgentPanel { term: full, view, screen });
+    app.agent_panel = Some(AgentPanel {
+        term: full,
+        view,
+        screen,
+    });
     redraw(term, app)
 }
 
@@ -302,7 +357,11 @@ pub(super) fn close_agent_panel(term: &mut Term, app: &mut App) -> Result<()> {
     // screen; synchronize it before inserting any rows into scrollback.
     sync_inline_size(term)?;
     for rec in held {
-        let spans: Vec<Span> = rec.spans.into_iter().map(|(t, st)| Span::styled(t, st)).collect();
+        let spans: Vec<Span> = rec
+            .spans
+            .into_iter()
+            .map(|(t, st)| Span::styled(t, st))
+            .collect();
         match rec.bg {
             Some(bg) => insert_line_bg_raw(term, Line::from(spans), Some(bg))?,
             None => insert_line_raw(term, Line::from(spans))?,
@@ -334,14 +393,22 @@ pub(super) fn insert_line_raw(term: &mut Term, line: Line<'_>) -> Result<()> {
 /// wraps without dropping characters; tabs expand, zero-width characters
 /// stay attached, combined emoji are never split (see
 /// [`crate::render::layout::wrap_line`]).
-pub(super) fn wrap_scrollback(line: &Line<'_>, width: usize, base: Style) -> Vec<Vec<(Span<'static>, usize)>> {
+pub(super) fn wrap_scrollback(
+    line: &Line<'_>,
+    width: usize,
+    base: Style,
+) -> Vec<Vec<(Span<'static>, usize)>> {
     crate::render::layout::wrap_line(line, width, base)
 }
 
 /// Insert one line with an optional full-row background style. If
 /// `bg_style` is Some, unset cells beyond the text get that style
 /// (PI's "user echo" gray bar effect).
-pub(super) fn insert_line_bg(term: &mut Term, line: Line<'_>, bg_style: Option<Style>) -> Result<()> {
+pub(super) fn insert_line_bg(
+    term: &mut Term,
+    line: Line<'_>,
+    bg_style: Option<Style>,
+) -> Result<()> {
     if crate::mode::agent_panel::record(&line, bg_style) {
         return Ok(());
     }

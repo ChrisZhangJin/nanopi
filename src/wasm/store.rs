@@ -108,10 +108,7 @@ impl PluginStore {
     /// valid JSON — a plugin storing JSON can always tell the two
     /// apart (`plugin-capabilities.md` §2.1).
     pub fn get(&self, key: &str) -> String {
-        self.read_map()
-            .get(key)
-            .cloned()
-            .unwrap_or_default()
+        self.read_map().get(key).cloned().unwrap_or_default()
     }
 
     /// Replace this plugin's value at `key`.
@@ -136,13 +133,11 @@ impl PluginStore {
         // the key cap — otherwise a plugin at the cap could never
         // update what it already stored.
         if !map.contains_key(key) && map.len() >= MAX_KEYS {
-            return Err(format!(
-                "store key limit exceeded ({MAX_KEYS} keys)"
-            ));
+            return Err(format!("store key limit exceeded ({MAX_KEYS} keys)"));
         }
         map.insert(key.to_string(), value.to_string());
-        let serialized = serde_json::to_string(&map)
-            .map_err(|e| format!("store serialize failed: {e}"))?;
+        let serialized =
+            serde_json::to_string(&map).map_err(|e| format!("store serialize failed: {e}"))?;
         if serialized.len() > MAX_STORE_BYTES {
             return Err(QUOTA_MSG.to_string());
         }
@@ -162,9 +157,8 @@ impl PluginStore {
     /// atomic. A different directory would make it a copy on some
     /// filesystems and could fail across mount points.
     fn commit(&self, serialized: &str) -> Result<(), String> {
-        std::fs::create_dir_all(&self.dir).map_err(|e| {
-            format!("cannot create store dir {}: {e}", self.dir.display())
-        })?;
+        std::fs::create_dir_all(&self.dir)
+            .map_err(|e| format!("cannot create store dir {}: {e}", self.dir.display()))?;
         let tmp = self.dir.join(format!(
             "store.json.tmp.{}-{}",
             std::process::id(),

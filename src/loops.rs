@@ -50,7 +50,10 @@ pub const USAGE: &str = "usage: /loop [interval] [prompt] · /loop status · /lo
 pub enum LoopCmd {
     Status,
     Stop,
-    Start { interval: Option<Duration>, prompt: Option<String> },
+    Start {
+        interval: Option<Duration>,
+        prompt: Option<String>,
+    },
 }
 
 pub fn parse_args(arg: &str) -> Result<LoopCmd, String> {
@@ -125,7 +128,9 @@ pub fn parse_duration(word: &str) -> Result<Option<Duration>, String> {
     let Some(unit) = unit_secs(&w[digits.len()..]) else {
         return Ok(None);
     };
-    let n: u64 = digits.parse().map_err(|_| format!("interval `{word}` is too large"))?;
+    let n: u64 = digits
+        .parse()
+        .map_err(|_| format!("interval `{word}` is too large"))?;
     if n == 0 {
         return Err("the interval must be longer than zero".into());
     }
@@ -136,9 +141,15 @@ pub fn parse_duration(word: &str) -> Result<Option<Duration>, String> {
 /// interval and, when it changed, a note for the user.
 pub fn clamp_interval(d: Duration) -> (Duration, Option<String>) {
     if d < MIN_INTERVAL {
-        (MIN_INTERVAL, Some(format!("interval {} raised to the 1m minimum", human(d))))
+        (
+            MIN_INTERVAL,
+            Some(format!("interval {} raised to the 1m minimum", human(d))),
+        )
     } else if d > MAX_INTERVAL {
-        (MAX_INTERVAL, Some(format!("interval {} lowered to the 7d maximum", human(d))))
+        (
+            MAX_INTERVAL,
+            Some(format!("interval {} lowered to the 7d maximum", human(d))),
+        )
     } else {
         (d, None)
     }
@@ -197,7 +208,10 @@ pub fn default_prompt(cwd: &Path) -> (String, String) {
             }
         }
     }
-    (MAINTENANCE_PROMPT.to_string(), "built-in maintenance prompt".to_string())
+    (
+        MAINTENANCE_PROMPT.to_string(),
+        "built-in maintenance prompt".to_string(),
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -355,8 +369,12 @@ pub fn sync_tools(reg: &mut crate::tool::ToolRegistry, pace: Option<Pace>) -> bo
             changed = true;
         }
     };
-    want(STOP_TOOL_NAME, pace.is_some(), &|| std::sync::Arc::new(StopLoopTool));
-    want(TOOL_NAME, pace == Some(Pace::SelfPaced), &|| std::sync::Arc::new(ScheduleWakeupTool));
+    want(STOP_TOOL_NAME, pace.is_some(), &|| {
+        std::sync::Arc::new(StopLoopTool)
+    });
+    want(TOOL_NAME, pace == Some(Pace::SelfPaced), &|| {
+        std::sync::Arc::new(ScheduleWakeupTool)
+    });
     changed
 }
 
@@ -369,10 +387,11 @@ impl Tool for StopLoopTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: STOP_TOOL_NAME.into(),
-            description: "End the running /loop (fixed or self-paced) after this turn. Call it when \
+            description:
+                "End the running /loop (fixed or self-paced) after this turn. Call it when \
                           the loop's task is complete or no longer needed, or when the user asks \
                           to stop the loop."
-                .into(),
+                    .into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -383,7 +402,10 @@ impl Tool for StopLoopTool {
     }
 
     async fn execute(&self, args: Value, _ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
-        let reason = args["reason"].as_str().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        let reason = args["reason"]
+            .as_str()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         *STOP.lock().unwrap_or_else(|e| e.into_inner()) = Some(reason);
         Ok(ToolOutput {
             content: "The loop will end when this turn finishes.".into(),
@@ -420,9 +442,14 @@ impl Tool for ScheduleWakeupTool {
     }
 
     async fn execute(&self, args: Value, _ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
-        let reason = args["reason"].as_str().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        let reason = args["reason"]
+            .as_str()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         let text = if args["stop"].as_bool() == Some(true) {
-            set_wakeup(WakeupRequest::Stop { reason: reason.clone() });
+            set_wakeup(WakeupRequest::Stop {
+                reason: reason.clone(),
+            });
             "Loop will stop after this iteration.".to_string()
         } else {
             let Some(raw) = args["delay_seconds"]
@@ -441,10 +468,18 @@ impl Tool for ScheduleWakeupTool {
             if secs == raw {
                 format!("Next iteration in {}.", human(Duration::from_secs(secs)))
             } else {
-                format!("Next iteration in {} (clamped from {raw}s).", human(Duration::from_secs(secs)))
+                format!(
+                    "Next iteration in {} (clamped from {raw}s).",
+                    human(Duration::from_secs(secs))
+                )
             }
         };
-        Ok(ToolOutput { content: text, is_error: false, metadata: None, images: Vec::new() })
+        Ok(ToolOutput {
+            content: text,
+            is_error: false,
+            metadata: None,
+            images: Vec::new(),
+        })
     }
 }
 

@@ -63,7 +63,13 @@ pub(super) fn narrow_elapsed(ms: u64) -> String {
 pub fn live_status_text(view: &crate::agent::worker_timeline::LiveView, cols: usize) -> String {
     use crate::agent::worker_timeline::{LiveState, Phase};
     let narrow = cols < NARROW_COLS;
-    let t = |ms: u64| if narrow { narrow_elapsed(ms) } else { format_elapsed(ms / 1000) };
+    let t = |ms: u64| {
+        if narrow {
+            narrow_elapsed(ms)
+        } else {
+            format_elapsed(ms / 1000)
+        }
+    };
     let span_ms = |ph: Phase| view.active.iter().find(|s| s.ph == ph).map(|s| s.ms);
     let retry = view.retry;
     match view.state {
@@ -73,41 +79,84 @@ pub fn live_status_text(view: &crate::agent::worker_timeline::LiveView, cols: us
         LiveState::Queued => format!("queued {}", t(view.elapsed_ms)),
         LiveState::Starting => {
             let ms = span_ms(Phase::Startup).unwrap_or(view.elapsed_ms);
-            if narrow { format!("start {}", t(ms)) } else { format!("starting… {}", t(ms)) }
+            if narrow {
+                format!("start {}", t(ms))
+            } else {
+                format!("starting… {}", t(ms))
+            }
         }
         LiveState::Paused => format!("paused {}", t(span_ms(Phase::Pause).unwrap_or(0))),
         LiveState::RetryWait => {
-            let Some(r) = retry else { return format!("retry in {}", t(0)) };
-            let left = r.wait_ms.unwrap_or(0).saturating_sub(span_ms(Phase::RetryWait).unwrap_or(0));
+            let Some(r) = retry else {
+                return format!("retry in {}", t(0));
+            };
+            let left = r
+                .wait_ms
+                .unwrap_or(0)
+                .saturating_sub(span_ms(Phase::RetryWait).unwrap_or(0));
             if narrow {
                 format!("retry in {}", t(left))
             } else {
-                format!("provider unavailable · last: {} · retry in {} (try {})", recorded(&retry), t(left), r.try_ + 1)
+                format!(
+                    "provider unavailable · last: {} · retry in {} (try {})",
+                    recorded(&retry),
+                    t(left),
+                    r.try_ + 1
+                )
             }
         }
         LiveState::Continuing => {
             let cont = view.cont.unwrap_or(1);
-            if narrow { format!("cont#{cont}") } else { format!("continuing (continuation {cont})") }
+            if narrow {
+                format!("cont#{cont}")
+            } else {
+                format!("continuing (continuation {cont})")
+            }
         }
         LiveState::Compacting => {
             let ms = span_ms(Phase::Compact).unwrap_or(0);
-            if narrow { format!("compact {}", t(ms)) } else { format!("compacting context {}", t(ms)) }
+            if narrow {
+                format!("compact {}", t(ms))
+            } else {
+                format!("compacting context {}", t(ms))
+            }
         }
         LiveState::Tool => {
-            let mut tools: Vec<&crate::agent::worker_timeline::LiveSpan> =
-                view.active.iter().filter(|s| matches!(s.ph, Phase::Tool | Phase::Job)).collect();
+            let mut tools: Vec<&crate::agent::worker_timeline::LiveSpan> = view
+                .active
+                .iter()
+                .filter(|s| matches!(s.ph, Phase::Tool | Phase::Job))
+                .collect();
             tools.sort_by(|a, b| b.ms.cmp(&a.ms));
-            let Some(top) = tools.first() else { return "running".into() };
+            let Some(top) = tools.first() else {
+                return "running".into();
+            };
             let name = top.tool.map_or("tool", |k| k.label());
             let extra = tools.len() - 1;
             let quiet = view.quiet_ms >= QUIET_SHOW_MS;
             if narrow {
-                let more = if extra > 0 { format!(" +{extra}") } else { String::new() };
-                let q = if quiet { format!(" quiet {}", narrow_elapsed(view.quiet_ms)) } else { String::new() };
+                let more = if extra > 0 {
+                    format!(" +{extra}")
+                } else {
+                    String::new()
+                };
+                let q = if quiet {
+                    format!(" quiet {}", narrow_elapsed(view.quiet_ms))
+                } else {
+                    String::new()
+                };
                 format!("▶ {name}{more} {}{q}", narrow_elapsed(top.ms))
             } else {
-                let more = if extra > 0 { format!(" · +{extra} more") } else { String::new() };
-                let q = if quiet { format!(" · quiet {}", t(view.quiet_ms)) } else { String::new() };
+                let more = if extra > 0 {
+                    format!(" · +{extra} more")
+                } else {
+                    String::new()
+                };
+                let q = if quiet {
+                    format!(" · quiet {}", t(view.quiet_ms))
+                } else {
+                    String::new()
+                };
                 format!("▶ {name} · {}{more}{q}", t(top.ms))
             }
         }
@@ -117,7 +166,11 @@ pub fn live_status_text(view: &crate::agent::worker_timeline::LiveView, cols: us
             // The live view carries no body byte count (`LiveSpan.out_bytes` is
             // tool output only), so the byte figure of §2.3 is omitted rather
             // than shown from the wrong counter.
-            if narrow { format!("recv {}", t(ms)) } else { format!("receiving {}", t(ms)) }
+            if narrow {
+                format!("recv {}", t(ms))
+            } else {
+                format!("receiving {}", t(ms))
+            }
         }
         LiveState::Headers => {
             let ms = span_ms(Phase::Headers).unwrap_or(0);
@@ -125,7 +178,9 @@ pub fn live_status_text(view: &crate::agent::worker_timeline::LiveView, cols: us
                 (Some(r), true) => format!("retry#{} hdr {}", r.try_ + 1, t(ms)),
                 (Some(r), false) => format!(
                     "provider unavailable · {} · try {} · waiting for response headers {}",
-                    recorded(&retry), r.try_ + 1, t(ms)
+                    recorded(&retry),
+                    r.try_ + 1,
+                    t(ms)
                 ),
                 (None, true) => format!("wait hdr {}", t(ms)),
                 (None, false) => format!("waiting for response headers {}", t(ms)),
@@ -133,9 +188,19 @@ pub fn live_status_text(view: &crate::agent::worker_timeline::LiveView, cols: us
         }
         LiveState::Local => {
             let ms = view.progress_age_ms.min(view.elapsed_ms);
-            if narrow { format!("local {}", t(ms)) } else { format!("working (local) {}", t(ms)) }
+            if narrow {
+                format!("local {}", t(ms))
+            } else {
+                format!("working (local) {}", t(ms))
+            }
         }
-        LiveState::NoData => if narrow { "running".into() } else { "running · no live data".into() },
+        LiveState::NoData => {
+            if narrow {
+                "running".into()
+            } else {
+                "running · no live data".into()
+            }
+        }
     }
 }
 
@@ -163,8 +228,16 @@ pub(super) fn status_text_at(info: &AgentInfo, now: Instant, cols: usize) -> Str
     let mut text = status_text_core(info, now, cols);
     // The running tool's usual duration follows its elapsed time (wide
     // rows only; the strip is tight below `NARROW_COLS`).
-    let running_tool = info.live.as_ref().is_some_and(|v| v.state == crate::agent::worker_timeline::LiveState::Tool);
-    if let (Some(hint), AgentState::Running, true, true) = (&info.tool_expect, info.state, running_tool, cols >= NARROW_COLS) {
+    let running_tool = info
+        .live
+        .as_ref()
+        .is_some_and(|v| v.state == crate::agent::worker_timeline::LiveState::Tool);
+    if let (Some(hint), AgentState::Running, true, true) = (
+        &info.tool_expect,
+        info.state,
+        running_tool,
+        cols >= NARROW_COLS,
+    ) {
         text = format!("{text} / {hint}");
     }
     // A current watchdog info finding rides at the end of a running row.
@@ -181,7 +254,12 @@ pub(super) fn status_text_core(info: &AgentInfo, now: Instant, cols: usize) -> S
         match info.state {
             AgentState::Running => return live_status_text(view, cols),
             AgentState::Queued => return "queued".to_string(),
-            other => return info.outcome.clone().unwrap_or_else(|| other.as_str().to_string()),
+            other => {
+                return info
+                    .outcome
+                    .clone()
+                    .unwrap_or_else(|| other.as_str().to_string())
+            }
         }
     }
     match info.state {
@@ -189,14 +267,20 @@ pub(super) fn status_text_core(info: &AgentInfo, now: Instant, cols: usize) -> S
             (Some(p), _) => p.describe(now),
             (None, Phase::InFlight(tool)) => format!("▶ {}", tool.label),
             (None, Phase::AfterResult { label, at }) => match at {
-                Some(at) => format!("thinking · after {label} ({}s ago)", now.saturating_duration_since(*at).as_secs()),
+                Some(at) => format!(
+                    "thinking · after {label} ({}s ago)",
+                    now.saturating_duration_since(*at).as_secs()
+                ),
                 None => format!("thinking · after {label}"),
             },
             (None, Phase::Replying) => "replying".to_string(),
             (None, Phase::Starting) => "starting…".to_string(),
         },
         AgentState::Queued => "queued".to_string(),
-        other => info.outcome.clone().unwrap_or_else(|| other.as_str().to_string()),
+        other => info
+            .outcome
+            .clone()
+            .unwrap_or_else(|| other.as_str().to_string()),
     }
 }
 
@@ -224,11 +308,22 @@ pub(super) fn agent_line(info: &AgentInfo, name_w: usize, width: usize, now: Ins
     let elapsed = format_elapsed(elapsed_secs_for(info, now));
     let name = truncate_to_width(&display_name(info), name_w);
     let name_pad = " ".repeat(name_w.saturating_sub(display_width(&name)));
-    let who = info.codename.as_deref().map(|c| format!("{c} ({}) ", info.id)).unwrap_or_default();
+    let who = info
+        .codename
+        .as_deref()
+        .map(|c| format!("{c} ({}) ", info.id))
+        .unwrap_or_default();
     let left = if width < 40 {
         format!("{WORKER_GLYPH} {who}{name}")
     } else {
-        let text = if info.live.is_some() { status_text_at(info, now, width) } else { info.activity.last().cloned().unwrap_or_else(|| status_text(info, now)) };
+        let text = if info.live.is_some() {
+            status_text_at(info, now, width)
+        } else {
+            info.activity
+                .last()
+                .cloned()
+                .unwrap_or_else(|| status_text(info, now))
+        };
         format!("{WORKER_GLYPH} {who}{name}{name_pad}  {text}")
     };
     let total = info.total_steps();
@@ -238,7 +333,10 @@ pub(super) fn agent_line(info: &AgentInfo, name_w: usize, width: usize, now: Ins
             String::new()
         } else {
             let ms = now.saturating_duration_since(info.started).as_millis();
-            let bar: String = crate::mode::compact_bar::bar_cells(8, None, false, ms).into_iter().map(|(c, _)| c).collect();
+            let bar: String = crate::mode::compact_bar::bar_cells(8, None, false, ms)
+                .into_iter()
+                .map(|(c, _)| c)
+                .collect();
             format!(" {bar} {} ·", info.calls_label())
         }
     } else if total == 0 || width < 24 {
@@ -253,7 +351,11 @@ pub(super) fn agent_line(info: &AgentInfo, name_w: usize, width: usize, now: Ins
             bar.push_str(["", "▏", "▎", "▍", "▌", "▋", "▊", "▉"][units % 8]);
         }
         let cells = bar.chars().count();
-        format!(" {bar}{} {}/{total}", "░".repeat(8 - cells), info.steps_done())
+        format!(
+            " {bar}{} {}/{total}",
+            "░".repeat(8 - cells),
+            info.steps_done()
+        )
     };
     pad_line(&left, &format!("{meter} {elapsed}"), width)
 }
@@ -265,8 +367,16 @@ pub(super) fn agent_line(info: &AgentInfo, name_w: usize, width: usize, now: Ins
 pub(super) fn main_line(view: &AgentsView, opts: &StripOpts) -> (String, String) {
     let live = view.live_count();
     let ended = view.len() - live;
-    let working = if live > 0 { format!("{live} working") } else { "none working".to_string() };
-    let just = if ended > 0 { format!(" · {ended} just ended") } else { String::new() };
+    let working = if live > 0 {
+        format!("{live} working")
+    } else {
+        "none working".to_string()
+    };
+    let just = if ended > 0 {
+        format!(" · {ended} just ended")
+    } else {
+        String::new()
+    };
     let hint = format!("  {working}{just} · {} details", opts.toggle_key_label);
     (format!("{MAIN_GLYPH} agents"), hint)
 }
@@ -299,10 +409,19 @@ pub fn expanded_detail_lines(view: &AgentsView, width: usize, now: Instant) -> V
             out.push(clip_label(&format!("  task: {}", info.description), width));
         }
         if let Some(tool) = &info.pending_tool {
-            let elapsed = tool.started.map(|t| {
-                format!(" · {}", format_elapsed(now.saturating_duration_since(t).as_secs()))
-            }).unwrap_or_default();
-            out.push(clip_label(&format!("  current: {}{elapsed}", tool.label), width));
+            let elapsed = tool
+                .started
+                .map(|t| {
+                    format!(
+                        " · {}",
+                        format_elapsed(now.saturating_duration_since(t).as_secs())
+                    )
+                })
+                .unwrap_or_default();
+            out.push(clip_label(
+                &format!("  current: {}{elapsed}", tool.label),
+                width,
+            ));
         }
         // Recent completed calls, oldest first, under the current one.
         for (label, ok) in &info.recent {
@@ -310,18 +429,31 @@ pub fn expanded_detail_lines(view: &AgentsView, width: usize, now: Instant) -> V
             out.push(clip_label(&format!("  {mark} {label}"), width));
         }
         for (index, step) in info.steps.iter().enumerate() {
-            let mark = if info.submitted & (1 << index) != 0 { "✓" } else { "○" };
-            out.push(truncate_to_width(&format!("  {mark} {}. {}", index + 1, sanitize(step)), width));
+            let mark = if info.submitted & (1 << index) != 0 {
+                "✓"
+            } else {
+                "○"
+            };
+            out.push(truncate_to_width(
+                &format!("  {mark} {}. {}", index + 1, sanitize(step)),
+                width,
+            ));
         }
         if info.state == AgentState::Running && !info.has_progress() {
-            out.push(truncate_to_width(&format!("  busy · {} (no dispatch plan)", info.busy_counts(now)), width));
+            out.push(truncate_to_width(
+                &format!("  busy · {} (no dispatch plan)", info.busy_counts(now)),
+                width,
+            ));
         }
         let cache = crate::agent::brief::cache_label(info.cache);
         if info.turns.is_some() || info.tokens.is_some() {
             let turns = info.turns.clone().unwrap_or_else(|| "?".to_string());
             let tokens = info.tokens.clone().unwrap_or_else(|| "?".to_string());
             let cache = cache.map(|c| format!(" · {c}")).unwrap_or_default();
-            out.push(truncate_to_width(&format!("  turns {turns} · tokens {tokens}{cache}"), width));
+            out.push(truncate_to_width(
+                &format!("  turns {turns} · tokens {tokens}{cache}"),
+                width,
+            ));
         } else if let Some(cache) = cache {
             out.push(truncate_to_width(&format!("  {cache}"), width));
         }
@@ -334,7 +466,10 @@ pub fn expanded_detail_lines(view: &AgentsView, width: usize, now: Instant) -> V
             };
             out.push(truncate_to_width(&line, width));
         }
-        out.push(truncate_to_width(&format!("  report {}", info.report_path.display()), width));
+        out.push(truncate_to_width(
+            &format!("  report {}", info.report_path.display()),
+            width,
+        ));
     }
     out
 }
@@ -353,12 +488,25 @@ pub(super) fn spinner_color(phase: usize) -> Color {
 
 /// One worker row, with its elapsed time beside the name and id. The
 /// task and progress fields are secondary when the terminal is narrow.
-pub(super) fn agent_row(info: &AgentInfo, name_w: usize, width: usize, now: Instant, index: usize) -> ratatui::text::Line<'static> {
+pub(super) fn agent_row(
+    info: &AgentInfo,
+    name_w: usize,
+    width: usize,
+    now: Instant,
+    index: usize,
+) -> ratatui::text::Line<'static> {
     worker_row(info, name_w, width, now, index, false).0
 }
 
 /// Return the rendered row and the display column where its name or ID starts.
-pub(super) fn worker_row(info: &AgentInfo, name_w: usize, width: usize, now: Instant, index: usize, identity_only: bool) -> (ratatui::text::Line<'static>, usize) {
+pub(super) fn worker_row(
+    info: &AgentInfo,
+    name_w: usize,
+    width: usize,
+    now: Instant,
+    index: usize,
+    identity_only: bool,
+) -> (ratatui::text::Line<'static>, usize) {
     use ratatui::style::Modifier;
     use ratatui::text::Span;
     let ms = now.saturating_duration_since(info.started).as_millis();
@@ -367,19 +515,48 @@ pub(super) fn worker_row(info: &AgentInfo, name_w: usize, width: usize, now: Ins
         AgentState::Running => {
             const FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
             let f = (ms / 80) as usize + index * 3;
-            (FRAMES[f % FRAMES.len()], Style::default().fg(spinner_color((ms / 160) as usize + index)).add_modifier(Modifier::BOLD))
+            (
+                FRAMES[f % FRAMES.len()],
+                Style::default()
+                    .fg(spinner_color((ms / 160) as usize + index))
+                    .add_modifier(Modifier::BOLD),
+            )
         }
-        AgentState::Queued => ("◌", Style::default().fg(if (ms / 600) % 2 == 0 { Color::Gray } else { Color::DarkGray })),
-        AgentState::Failed => ("✗", Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)),
-        AgentState::LimitReached => ("⏱", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
-        AgentState::Completed => ("✓", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)),
+        AgentState::Queued => (
+            "◌",
+            Style::default().fg(if (ms / 600) % 2 == 0 {
+                Color::Gray
+            } else {
+                Color::DarkGray
+            }),
+        ),
+        AgentState::Failed => (
+            "✗",
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        ),
+        AgentState::LimitReached => (
+            "⏱",
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ),
+        AgentState::Completed => (
+            "✓",
+            Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD),
+        ),
         other => (glyph_for(other), style_for_state(other)),
     };
     let elapsed = format_elapsed(elapsed_secs_for(info, now));
     // Appended last, and only when the whole segment fits: never clips or
     // displaces anything already on the row. `cache 0%` is a warning.
     let cache_span = crate::agent::brief::cache_label(info.cache).map(|label| {
-        let colour = if label == "cache 0%" { Color::Yellow } else { Color::DarkGray };
+        let colour = if label == "cache 0%" {
+            Color::Yellow
+        } else {
+            Color::DarkGray
+        };
         Span::styled(format!("  {label}"), Style::default().fg(colour))
     });
     let mut spans = Vec::new();
@@ -392,7 +569,9 @@ pub(super) fn worker_row(info: &AgentInfo, name_w: usize, width: usize, now: Ins
         }
         room
     };
-    let who_style = Style::default().fg(name_color(index)).add_modifier(Modifier::BOLD);
+    let who_style = Style::default()
+        .fg(name_color(index))
+        .add_modifier(Modifier::BOLD);
     let id_w = display_width(&info.id);
     let glyph_w = display_width(glyph);
     if width < id_w + glyph_w + 1 {
@@ -416,17 +595,33 @@ pub(super) fn worker_row(info: &AgentInfo, name_w: usize, width: usize, now: Ins
     let model_min = if model_w > 0 { model_w.min(10) + 2 } else { 0 };
     // In the detailed layout keep the worker clock even when the model must
     // be clipped; the clock on the second row is for the pending tool only.
-    let reserved = if identity_only && spare >= clock_w { clock_w + model_min }
-        else if model_min > 0 { model_min } else { clock_w };
+    let reserved = if identity_only && spare >= clock_w {
+        clock_w + model_min
+    } else if model_min > 0 {
+        model_min
+    } else {
+        clock_w
+    };
     let who_room = who_w.min(spare.saturating_sub(reserved + 1));
-    let who_room = if who_room < 3 && who_room < who_w { 0 } else { who_room };
+    let who_room = if who_room < 3 && who_room < who_w {
+        0
+    } else {
+        who_room
+    };
     if who_room > 0 {
         push(Span::styled(clip_label(who, who_room), who_style));
         push(Span::raw(" "));
         spare -= who_room + 1;
     }
-    push(Span::styled(info.id.clone(), if who_room > 0 { dim } else { who_style }));
-    let clock_budget = if identity_only { clock_w } else { clock_w + if model_w > 0 { model_w + 2 } else { 0 } };
+    push(Span::styled(
+        info.id.clone(),
+        if who_room > 0 { dim } else { who_style },
+    ));
+    let clock_budget = if identity_only {
+        clock_w
+    } else {
+        clock_w + if model_w > 0 { model_w + 2 } else { 0 }
+    };
     if spare >= clock_budget {
         push(Span::styled(clock, Style::default().fg(Color::Gray)));
         spare -= clock_w;
@@ -442,14 +637,22 @@ pub(super) fn worker_row(info: &AgentInfo, name_w: usize, width: usize, now: Ins
         let label_w = name_w.min(room - 2);
         let label = truncate_to_width(&info.description, label_w);
         let pad = " ".repeat(label_w.saturating_sub(display_width(&label)));
-        room = push(Span::styled(format!("  {label}{pad}"), Style::default().fg(Color::White)));
+        room = push(Span::styled(
+            format!("  {label}{pad}"),
+            Style::default().fg(Color::White),
+        ));
     }
     if identity_only {
-        if let Some(span) = cache_span { push(span); }
+        if let Some(span) = cache_span {
+            push(span);
+        }
         return (ratatui::text::Line::from(spans), content_col);
     }
     if info.state.is_terminal() {
-        let outcome = info.outcome.as_deref().unwrap_or_else(|| info.state.as_str());
+        let outcome = info
+            .outcome
+            .as_deref()
+            .unwrap_or_else(|| info.state.as_str());
         let colour = match info.state {
             AgentState::Completed => Color::Green,
             AgentState::LimitReached => Color::Yellow,
@@ -457,9 +660,14 @@ pub(super) fn worker_row(info: &AgentInfo, name_w: usize, width: usize, now: Ins
             _ => Color::Gray,
         };
         if room > 2 {
-            push(Span::styled(format!("  {}", truncate_to_width(outcome, room - 2)), Style::default().fg(colour)));
+            push(Span::styled(
+                format!("  {}", truncate_to_width(outcome, room - 2)),
+                Style::default().fg(colour),
+            ));
         }
-        if let Some(span) = cache_span { push(span); }
+        if let Some(span) = cache_span {
+            push(span);
+        }
         return (ratatui::text::Line::from(spans), content_col);
     }
     let total = info.total_steps();
@@ -486,7 +694,13 @@ pub(super) fn worker_row(info: &AgentInfo, name_w: usize, width: usize, now: Ins
         room = push(Span::styled("▏", edge));
     }
     if (width >= 45 || info.state == AgentState::Queued) && room >= count_w {
-        let st = if total > 0 && !busy { Style::default().fg(Color::White).add_modifier(Modifier::BOLD) } else { dim };
+        let st = if total > 0 && !busy {
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            dim
+        };
         room = push(Span::styled(count, st));
     }
     let mut cache_span = cache_span;
@@ -494,22 +708,38 @@ pub(super) fn worker_row(info: &AgentInfo, name_w: usize, width: usize, now: Ins
         // Reserve room for the cache rate only when the status text still
         // keeps its minimum; otherwise the status wins and cache is dropped.
         let cache_w = cache_span.as_ref().map_or(0, |s| display_width(&s.content));
-        let reserve = if cache_w > 0 && room >= 8 + cache_w { cache_w } else { 0 };
+        let reserve = if cache_w > 0 && room >= 8 + cache_w {
+            cache_w
+        } else {
+            0
+        };
         push(Span::styled(
-            format!("  {}", truncate_to_width(&status_text_at(info, now, width), room - 2 - reserve)),
+            format!(
+                "  {}",
+                truncate_to_width(&status_text_at(info, now, width), room - 2 - reserve)
+            ),
             Style::default().fg(Color::Gray),
         ));
         let cache = cache_span.take();
         if reserve > 0 {
-            if let Some(span) = cache { push(span); }
+            if let Some(span) = cache {
+                push(span);
+            }
         }
     }
-    if let Some(span) = cache_span { push(span); }
+    if let Some(span) = cache_span {
+        push(span);
+    }
     (ratatui::text::Line::from(spans), content_col)
 }
 
 #[cfg(test)]
-pub(super) fn running_detail(info: &AgentInfo, width: usize, content_col: usize, now: Instant) -> ratatui::text::Line<'static> {
+pub(super) fn running_detail(
+    info: &AgentInfo,
+    width: usize,
+    content_col: usize,
+    now: Instant,
+) -> ratatui::text::Line<'static> {
     running_detail_rows(info, width, content_col, now, 0).swap_remove(0)
 }
 
@@ -517,9 +747,15 @@ pub(super) fn running_detail(info: &AgentInfo, width: usize, content_col: usize,
 /// continuation rows, indented to the activity column, for an activity
 /// label too long for it. The last continuation row ends in `…` if the
 /// label is longer still. With `max_extra == 0` the label is clipped.
-pub(super) fn running_detail_rows(info: &AgentInfo, width: usize, content_col: usize, now: Instant, max_extra: usize) -> Vec<ratatui::text::Line<'static>> {
-    use ratatui::text::{Line, Span};
+pub(super) fn running_detail_rows(
+    info: &AgentInfo,
+    width: usize,
+    content_col: usize,
+    now: Instant,
+    max_extra: usize,
+) -> Vec<ratatui::text::Line<'static>> {
     use ratatui::style::Modifier;
+    use ratatui::text::{Line, Span};
     let mut room = width;
     let mut spans = Vec::new();
     let mut push = |span: Span<'static>| {
@@ -532,28 +768,49 @@ pub(super) fn running_detail_rows(info: &AgentInfo, width: usize, content_col: u
     };
     let total = info.total_steps();
     let busy = !info.has_progress();
-    let count = if busy { info.busy_counts(now) } else { format!("{}/{total}", info.steps_done().min(total)) };
+    let count = if busy {
+        info.busy_counts(now)
+    } else {
+        format!("{}/{total}", info.steps_done().min(total))
+    };
     let count_w = display_width(&count);
-    if width.saturating_sub(content_col) < count_w { return vec![Line::default()]; }
-    if content_col > 0 { push(Span::raw(" ".repeat(content_col))); }
+    if width.saturating_sub(content_col) < count_w {
+        return vec![Line::default()];
+    }
+    if content_col > 0 {
+        push(Span::raw(" ".repeat(content_col)));
+    }
     let dim = Style::default().fg(Color::DarkGray);
     if width >= content_col + BAR_W + 3 + count_w + 12 {
         let phase = now.saturating_duration_since(info.started).as_millis();
         push(Span::styled("▕", dim));
-        for (sym, st) in crate::mode::compact_bar::bar_cells(BAR_W, info.shown_fraction(now), false, phase) {
+        for (sym, st) in
+            crate::mode::compact_bar::bar_cells(BAR_W, info.shown_fraction(now), false, phase)
+        {
             push(Span::styled(sym, st));
         }
         push(Span::styled("▏ ", dim));
     }
-    let count_style = if busy { Style::default().fg(Color::Gray) } else { Style::default().fg(Color::White).add_modifier(Modifier::BOLD) };
+    let count_style = if busy {
+        Style::default().fg(Color::Gray)
+    } else {
+        Style::default()
+            .fg(Color::White)
+            .add_modifier(Modifier::BOLD)
+    };
     let remaining = push(Span::styled(count, count_style));
     let mut extra = Vec::new();
     if remaining >= 5 {
         push(Span::raw("  "));
         let activity = status_text_at(info, now, width);
-        let in_flight = match &info.phase { Phase::InFlight(tool) => Some(tool), _ => None };
-        let clock = in_flight.and_then(|t| t.started)
-            .map(|t| format!(" · {}s", now.saturating_duration_since(t).as_secs())).unwrap_or_default();
+        let in_flight = match &info.phase {
+            Phase::InFlight(tool) => Some(tool),
+            _ => None,
+        };
+        let clock = in_flight
+            .and_then(|t| t.started)
+            .map(|t| format!(" · {}s", now.saturating_duration_since(t).as_secs()))
+            .unwrap_or_default();
         let remaining = remaining - 2;
         let clock_w = display_width(&clock);
         let show_clock = remaining >= clock_w + 5;
@@ -564,9 +821,13 @@ pub(super) fn running_detail_rows(info: &AgentInfo, width: usize, content_col: u
         if max_extra > 0 && remaining >= MIN_WRAP_W && display_width(&activity) > first_w {
             let (head, mut rest) = split_at_width(&activity, first_w);
             push(Span::styled(head, gray));
-            if show_clock { push(Span::styled(clock, dim)); }
+            if show_clock {
+                push(Span::styled(clock, dim));
+            }
             for k in 0..max_extra {
-                if rest.is_empty() { break; }
+                if rest.is_empty() {
+                    break;
+                }
                 let text = if k + 1 == max_extra {
                     clip_label(&std::mem::take(&mut rest), remaining)
                 } else {
@@ -574,11 +835,16 @@ pub(super) fn running_detail_rows(info: &AgentInfo, width: usize, content_col: u
                     rest = r;
                     h
                 };
-                extra.push(Line::from(vec![Span::raw(" ".repeat(act_col)), Span::styled(text, gray)]));
+                extra.push(Line::from(vec![
+                    Span::raw(" ".repeat(act_col)),
+                    Span::styled(text, gray),
+                ]));
             }
         } else {
             push(Span::styled(clip_label(&activity, first_w), gray));
-            if show_clock { push(Span::styled(clock, dim)); }
+            if show_clock {
+                push(Span::styled(clock, dim));
+            }
         }
     }
     let mut out = vec![Line::from(spans)];
@@ -603,19 +869,37 @@ pub fn draw_agents_strip(buf: &mut Buffer, area: Rect, view: &AgentsView, opts: 
     // row) the dock height counted above it: short of room it is the
     // first thing to go. Same rule as `detailed_strip_height_at`.
     let watch = view.watch.line().filter(|_| {
-        view.watch_rows() > 0 && opts.term_rows >= DETAIL_TERM_ROWS
+        view.watch_rows() > 0
+            && opts.term_rows >= DETAIL_TERM_ROWS
             && area.height > agent_rows_height_at(view, area.width, opts.now)
     });
     if let Some((text, warn)) = &watch {
         let y = area.y + area.height - 1;
-        let style = Style::default().fg(if *warn { Color::Yellow } else { Color::DarkGray });
+        let style = Style::default().fg(if *warn {
+            Color::Yellow
+        } else {
+            Color::DarkGray
+        });
         buf.set_string(area.x, y, truncate_to_width(text, width), style);
     }
-    let area = if watch.is_some() { Rect { height: area.height - 1, ..area } } else { area };
-    let detailed = opts.term_rows >= DETAIL_TERM_ROWS && view.len() <= 3
+    let area = if watch.is_some() {
+        Rect {
+            height: area.height - 1,
+            ..area
+        }
+    } else {
+        area
+    };
+    let detailed = opts.term_rows >= DETAIL_TERM_ROWS
+        && view.len() <= 3
         && area.height >= detailed_base_height(view);
     // Rows left for wrapped activity labels; any beyond the area are dropped.
-    let mut wrap_budget = (area.height - if detailed { detailed_base_height(view) } else { area.height }) as usize;
+    let mut wrap_budget = (area.height
+        - if detailed {
+            detailed_base_height(view)
+        } else {
+            area.height
+        }) as usize;
     let top = area.y;
 
     let (main, hint) = main_line(view, opts);
@@ -624,11 +908,18 @@ pub fn draw_agents_strip(buf: &mut Buffer, area: Rect, view: &AgentsView, opts: 
         area.x,
         top,
         &main,
-        Style::default().fg(Color::White).add_modifier(ratatui::style::Modifier::BOLD),
+        Style::default()
+            .fg(Color::White)
+            .add_modifier(ratatui::style::Modifier::BOLD),
     );
     let hint_x = display_width(&main);
     let hint = truncate_to_width(&hint, width.saturating_sub(hint_x));
-    buf.set_string(area.x + hint_x as u16, top, &hint, Style::default().fg(Color::DarkGray));
+    buf.set_string(
+        area.x + hint_x as u16,
+        top,
+        &hint,
+        Style::default().fg(Color::DarkGray),
+    );
 
     if opts.term_rows < 15 || area.height < 2 {
         return;
@@ -637,10 +928,12 @@ pub fn draw_agents_strip(buf: &mut Buffer, area: Rect, view: &AgentsView, opts: 
     // Measure only the agents that actually get a row — see
     // `name_column_width`.
     let rows = collapsed_rows(view);
-    let drawn = || rows.iter().filter_map(|r| match r {
-        StripRow::Agent(info) => Some(*info),
-        StripRow::More { .. } => None,
-    });
+    let drawn = || {
+        rows.iter().filter_map(|r| match r {
+            StripRow::Agent(info) => Some(*info),
+            StripRow::More { .. } => None,
+        })
+    };
     let name_w = name_column_width(drawn());
     let mut y = top + 1;
     for (i, row) in rows.iter().enumerate() {
@@ -652,19 +945,35 @@ pub fn draw_agents_strip(buf: &mut Buffer, area: Rect, view: &AgentsView, opts: 
                 if detailed && info.state == AgentState::Running {
                     let (line, content_col) = worker_row(info, name_w, width, opts.now, i, true);
                     buf.set_line(area.x, y, &line, area.width);
-                    let lines = running_detail_rows(info, width, content_col, opts.now, wrap_budget.min(MAX_WRAP_ROWS));
+                    let lines = running_detail_rows(
+                        info,
+                        width,
+                        content_col,
+                        opts.now,
+                        wrap_budget.min(MAX_WRAP_ROWS),
+                    );
                     wrap_budget -= lines.len() - 1;
                     for line in &lines {
                         y += 1;
-                        if y >= area.y + area.height { break; }
+                        if y >= area.y + area.height {
+                            break;
+                        }
                         buf.set_line(area.x, y, line, area.width);
                     }
                 } else {
-                    buf.set_line(area.x, y, &agent_row(info, name_w, width, opts.now, i), area.width);
+                    buf.set_line(
+                        area.x,
+                        y,
+                        &agent_row(info, name_w, width, opts.now, i),
+                        area.width,
+                    );
                 }
             }
             StripRow::More { count, running } => {
-                let text = truncate_to_width(&format!(" {WORKER_GLYPH} +{count} more ({running} running)"), width);
+                let text = truncate_to_width(
+                    &format!(" {WORKER_GLYPH} +{count} more ({running} running)"),
+                    width,
+                );
                 buf.set_string(area.x, y, &text, Style::default().fg(Color::DarkGray));
             }
         }

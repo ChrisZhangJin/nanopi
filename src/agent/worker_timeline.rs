@@ -103,7 +103,11 @@ pub struct Caps {
 
 impl Default for Caps {
     fn default() -> Self {
-        Self { soft: SOFT_CAP, hard: HARD_CAP, reserve: RESERVE }
+        Self {
+            soft: SOFT_CAP,
+            hard: HARD_CAP,
+            reserve: RESERVE,
+        }
     }
 }
 /// Minimum spacing between two `progress` lines of the same span.
@@ -119,26 +123,26 @@ const LIVE_BYTES: usize = 4096;
 /// Summary cache budget.
 pub const SUMMARY_MAX: usize = 16 * 1024;
 
-mod model;
-mod writer;
-mod producer;
-mod writer_loop;
-mod reader;
-mod types;
-mod spans;
 mod aggregate;
-mod live;
 mod cache;
+mod live;
+mod model;
+mod producer;
+mod reader;
+mod spans;
 #[cfg(test)]
 mod tests;
+mod types;
+mod writer;
+mod writer_loop;
 
-pub use model::*;
-pub use writer::*;
-pub use producer::*;
-pub use writer_loop::*;
-pub use reader::*;
-pub use types::*;
-pub use spans::*;
 pub use aggregate::*;
-pub use live::*;
 pub use cache::*;
+pub use live::*;
+pub use model::*;
+pub use producer::*;
+pub use reader::*;
+pub use spans::*;
+pub use types::*;
+pub use writer::*;
+pub use writer_loop::*;

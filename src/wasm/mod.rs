@@ -148,10 +148,7 @@ impl PluginHost {
                 // No engine means no plugins at all; report once
                 // against the first configured path so the message
                 // has somewhere to anchor.
-                let anchor = configs
-                    .first()
-                    .map(|c| c.path.clone())
-                    .unwrap_or_default();
+                let anchor = configs.first().map(|c| c.path.clone()).unwrap_or_default();
                 return PluginLoadSummary {
                     tools,
                     commands,
@@ -292,7 +289,8 @@ impl PluginHost {
                 .filter(|t| !builtins.iter().any(|b| b == *t))
                 .cloned()
                 .collect();
-            let (events_granted, refusal_reports) = crate::agent::hook::parse_event_grants(&cfg.events);
+            let (events_granted, refusal_reports) =
+                crate::agent::hook::parse_event_grants(&cfg.events);
             for report in &refusal_reports {
                 notices.push(crate::render::notice::Notice::warn(
                     cfg.path.display().to_string(),
@@ -355,8 +353,7 @@ impl PluginHost {
                     events_granted.clone(),
                 ) {
                     Ok((bridge, specs)) => {
-                        let plugin_path: std::sync::Arc<str> =
-                            path.display().to_string().into();
+                        let plugin_path: std::sync::Arc<str> = path.display().to_string().into();
                         if cfg.allow_context {
                             context_holders.push(plugin_name.to_string());
                         }
@@ -468,10 +465,7 @@ impl PluginHost {
     /// only behavior needed before phase-2 wires wasmtime; later
     /// phases replace this with a full `wasmtime::Engine` /
     /// `Component` instantiate.
-    pub fn resolve_paths(
-        &self,
-        configs: &[ExtensionConfig],
-    ) -> Vec<std::path::PathBuf> {
+    pub fn resolve_paths(&self, configs: &[ExtensionConfig]) -> Vec<std::path::PathBuf> {
         let mut out = Vec::new();
         for cfg in configs {
             let expanded = expand_path(&cfg.path);
@@ -491,10 +485,7 @@ impl PluginHost {
                         }
                     }
                     Err(e) => {
-                        crate::note!(
-                            "nanopi: skipping extension dir {}: {e}",
-                            expanded.display()
-                        );
+                        crate::note!("nanopi: skipping extension dir {}: {e}", expanded.display());
                     }
                 }
             } else if expanded.is_file() {

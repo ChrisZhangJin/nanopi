@@ -19,8 +19,12 @@ fn locate_hunks_match_exact_context() {
 /// 0 matches → error naming file and hunk.
 #[test]
 fn zero_matches_are_an_error_naming_file_and_hunk() {
-    let err = locate_hunks("src/app.rs", "hello\n", &[("gone".to_string(), "x".to_string())])
-        .unwrap_err();
+    let err = locate_hunks(
+        "src/app.rs",
+        "hello\n",
+        &[("gone".to_string(), "x".to_string())],
+    )
+    .unwrap_err();
     assert!(err.contains("src/app.rs"), "{err}");
     assert!(err.contains("hunk 0"), "{err}");
     assert!(err.contains("not found"), "{err}");
@@ -117,7 +121,11 @@ fn plan_content(original: &str, hunks: &[(&str, &str)]) -> String {
     )
     .unwrap();
     match &planned[0].op {
-        PlannedOp::Update { content, hunks: located, .. } => {
+        PlannedOp::Update {
+            content,
+            hunks: located,
+            ..
+        } => {
             assert_eq!(located.len(), hunks.len());
             // `hunks` stays in original-file coordinates (preview counts).
             for h in located {
@@ -147,7 +155,10 @@ fn many_hunks_growing_and_shrinking_match_sequential_edits() {
     let cases: &[&[(&str, &str)]] = &[
         // growth, growth, growth (insertions, like the config.rs patch)
         &[
-            ("fn a() {}\n", "fn a() {}\n// inserted line one\n// inserted line two\n"),
+            (
+                "fn a() {}\n",
+                "fn a() {}\n// inserted line one\n// inserted line two\n",
+            ),
             ("fn b() {}\n", "fn b() {}\n// more\n"),
             ("fn c() {}\n", "fn c() {}\n// and more\n"),
             ("fn e() {}\n", "fn e() { assert_eq!(x, 3); }\n"),
@@ -235,17 +246,18 @@ fn random_multi_hunk_patches_match_sequential_edits() {
 fn add_update_delete_preconditions() {
     let contents = BTreeMap::from([("exists.txt".to_string(), "x".to_string())]);
     let err = plan_files(
-        &[("exists.txt".to_string(), PatchOp::Add { content: "y".into() })],
+        &[(
+            "exists.txt".to_string(),
+            PatchOp::Add {
+                content: "y".into(),
+            },
+        )],
         &contents,
     )
     .unwrap_err();
     assert!(err.contains("already exists"), "{err}");
 
-    let err = plan_files(
-        &[("missing.txt".to_string(), PatchOp::Delete)],
-        &contents,
-    )
-    .unwrap_err();
+    let err = plan_files(&[("missing.txt".to_string(), PatchOp::Delete)], &contents).unwrap_err();
     assert!(err.contains("does not exist"), "{err}");
 
     let err = plan_files(
@@ -266,7 +278,10 @@ fn add_update_delete_preconditions() {
 fn parse_files_requires_exactly_one_op() {
     use serde_json::json;
     let err = parse_files(&[json!({"path": "a"})]).unwrap_err();
-    assert!(err.contains("exactly one of add / update / delete"), "{err}");
+    assert!(
+        err.contains("exactly one of add / update / delete"),
+        "{err}"
+    );
 
     let err = parse_files(&[json!({"path": "a", "add": "x", "delete": true})]).unwrap_err();
     assert!(err.contains("mutually exclusive"), "{err}");
@@ -321,7 +336,15 @@ fn patch_ctx() -> (tempfile::TempDir, ToolContext) {
     (dir, ctx)
 }
 
-fn patch_call(args: serde_json::Value, ctx: &ToolContext) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<crate::tool::ToolOutput, crate::tool::ToolError>> + '_>> {
+fn patch_call(
+    args: serde_json::Value,
+    ctx: &ToolContext,
+) -> std::pin::Pin<
+    Box<
+        dyn std::future::Future<Output = Result<crate::tool::ToolOutput, crate::tool::ToolError>>
+            + '_,
+    >,
+> {
     let tool = super::ApplyPatchTool;
     Box::pin(async move { tool.execute(args, ctx).await })
 }
@@ -380,11 +403,11 @@ async fn dry_run_writes_nothing() {
         "alpha\n",
         "dry run must not write"
     );
-    assert!(!dir.path().join("b.txt").exists(), "dry run must not create");
-    assert_eq!(
-        out.metadata.unwrap()["dry_run"],
-        serde_json::json!(true)
+    assert!(
+        !dir.path().join("b.txt").exists(),
+        "dry run must not create"
     );
+    assert_eq!(out.metadata.unwrap()["dry_run"], serde_json::json!(true));
 }
 
 /// Multi-file patch where only the LAST file fails validation →
@@ -479,7 +502,10 @@ async fn stale_expected_version_refuses_the_patch() {
         .execute(serde_json::json!({"path": "v.txt"}), &ctx)
         .await
         .unwrap();
-    let v = read.metadata.unwrap()["version"].as_str().unwrap().to_string();
+    let v = read.metadata.unwrap()["version"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     // External change after the read.
     std::fs::write(dir.path().join("v.txt"), "second\n").unwrap();
@@ -523,15 +549,30 @@ async fn cwd_boundary_refusals_for_every_op() {
 
     let cases: Vec<(&str, serde_json::Value)> = vec![
         // update outside via `..`
-        ("update ..", serde_json::json!({"files": [{"path": "../victim.txt", "update": [{"oldText": "original", "newText": "pwned"}]}]})),
+        (
+            "update ..",
+            serde_json::json!({"files": [{"path": "../victim.txt", "update": [{"oldText": "original", "newText": "pwned"}]}]}),
+        ),
         // delete outside via absolute path
-        ("delete abs", serde_json::json!({"files": [{"path": outside.display().to_string(), "delete": true}]})),
+        (
+            "delete abs",
+            serde_json::json!({"files": [{"path": outside.display().to_string(), "delete": true}]}),
+        ),
         // add through a symlinked dir
-        ("add symlink dir", serde_json::json!({"files": [{"path": "dirlink/pwned.txt", "add": "x"}]})),
+        (
+            "add symlink dir",
+            serde_json::json!({"files": [{"path": "dirlink/pwned.txt", "add": "x"}]}),
+        ),
         // update through a dangling symlink
-        ("update dangling", serde_json::json!({"files": [{"path": "danglink", "update": [{"oldText": "original", "newText": "pwned"}]}]})),
+        (
+            "update dangling",
+            serde_json::json!({"files": [{"path": "danglink", "update": [{"oldText": "original", "newText": "pwned"}]}]}),
+        ),
         // delete a hard link (multiply-linked target)
-        ("delete hardlink", serde_json::json!({"files": [{"path": "hardlink.txt", "delete": true}]})),
+        (
+            "delete hardlink",
+            serde_json::json!({"files": [{"path": "hardlink.txt", "delete": true}]}),
+        ),
     ];
     for (what, args) in &cases {
         let out = patch_call(args.clone(), &ctx).await;
@@ -661,8 +702,18 @@ async fn mid_commit_failure_rolls_back_earlier_files() {
     // the state right before phase 4).
     let planned = super::plan_files(
         &[
-            (one.display().to_string(), PatchOp::Update { hunks: vec![("original one".into(), "patched one".into())] }),
-            (two.display().to_string(), PatchOp::Update { hunks: vec![("original two".into(), "patched two".into())] }),
+            (
+                one.display().to_string(),
+                PatchOp::Update {
+                    hunks: vec![("original one".into(), "patched one".into())],
+                },
+            ),
+            (
+                two.display().to_string(),
+                PatchOp::Update {
+                    hunks: vec![("original two".into(), "patched two".into())],
+                },
+            ),
         ],
         &std::collections::BTreeMap::from([
             (one.display().to_string(), "original one\n".to_string()),
@@ -710,7 +761,11 @@ fn walk_temps(root: &std::path::Path) -> Vec<std::path::PathBuf> {
         let p = entry.path();
         if p.is_dir() {
             out.extend(walk_temps(&p));
-        } else if p.file_name().map(|n| n.to_string_lossy().contains(".nanopi-patch-")).unwrap_or(false) {
+        } else if p
+            .file_name()
+            .map(|n| n.to_string_lossy().contains(".nanopi-patch-"))
+            .unwrap_or(false)
+        {
             out.push(p);
         }
     }

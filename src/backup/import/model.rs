@@ -120,9 +120,13 @@ pub(super) struct AccountItem {
 
 impl Drop for AccountItem {
     fn drop(&mut self) {
-        if let Some(k) = &mut self.account.key { k.zeroize(); }
+        if let Some(k) = &mut self.account.key {
+            k.zeroize();
+        }
         if let Some((a, _, _)) = &mut self.replace {
-            if let Some(k) = &mut a.key { k.zeroize(); }
+            if let Some(k) = &mut a.key {
+                k.zeroize();
+            }
         }
     }
 }
@@ -149,20 +153,27 @@ pub struct ImportPlan {
 }
 
 pub(super) fn exists(path: &Path) -> Result<bool, String> {
-    Ok(fsutil::kind(path).map_err(|_| format!("cannot inspect {}", path.display()))? != Kind::Missing)
+    Ok(
+        fsutil::kind(path).map_err(|_| format!("cannot inspect {}", path.display()))?
+            != Kind::Missing,
+    )
 }
 
 /// Session ids named in `sessions/active`: the live session of every
 /// directory (the TUI, print mode and agents keep it current).
 pub(super) fn active_sessions(home: &Path) -> BTreeSet<String> {
     let dir = home.join("sessions");
-    let Ok(Some(text)) = fsutil::read_regular(&dir.join("active"), 4 * 1024 * 1024) else { return BTreeSet::new() };
+    let Ok(Some(text)) = fsutil::read_regular(&dir.join("active"), 4 * 1024 * 1024) else {
+        return BTreeSet::new();
+    };
     String::from_utf8_lossy(&text)
         .lines()
         .filter_map(|l| l.split_once('\t'))
         .filter_map(|(_, v)| {
             let p = crate::session::active_target(&dir, v);
-            (p.parent() == Some(dir.as_path())).then(|| p.file_stem()?.to_str().map(str::to_owned)).flatten()
+            (p.parent() == Some(dir.as_path()))
+                .then(|| p.file_stem()?.to_str().map(str::to_owned))
+                .flatten()
         })
         .collect()
 }

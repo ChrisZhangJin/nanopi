@@ -15,7 +15,6 @@
 //!
 //! See `docs/v0.5-research.md` §1 for the wire-format comparison.
 
-
 use serde::Deserialize;
 use serde_json::Value;
 use tokio::sync::mpsc;
@@ -321,7 +320,8 @@ fn mark_last_message(m: &mut serde_json::Value) {
         }
         serde_json::Value::String(text) if !text.is_empty() => {
             let text = std::mem::take(text);
-            m["content"] = serde_json::json!([{"type": "text", "text": text, "cache_control": marker}]);
+            m["content"] =
+                serde_json::json!([{"type": "text", "text": text, "cache_control": marker}]);
         }
         _ => {}
     }
@@ -396,21 +396,32 @@ impl WireUsage {
     fn merge(&mut self, next: Self) {
         self.input_tokens = self.input_tokens.max(next.input_tokens);
         self.output_tokens = self.output_tokens.max(next.output_tokens);
-        self.cache_read_input_tokens = self.cache_read_input_tokens.max(next.cache_read_input_tokens);
-        self.cache_creation_input_tokens = self.cache_creation_input_tokens.max(next.cache_creation_input_tokens);
+        self.cache_read_input_tokens = self
+            .cache_read_input_tokens
+            .max(next.cache_read_input_tokens);
+        self.cache_creation_input_tokens = self
+            .cache_creation_input_tokens
+            .max(next.cache_creation_input_tokens);
     }
 
     fn normalized(&self) -> Usage {
         let read = self.cache_read_input_tokens.unwrap_or_default();
         let write = self.cache_creation_input_tokens.unwrap_or_default();
-        let input = u64::from(self.input_tokens.unwrap_or_default()) + u64::from(read) + u64::from(write);
+        let input =
+            u64::from(self.input_tokens.unwrap_or_default()) + u64::from(read) + u64::from(write);
         Usage {
             input_tokens: input.min(u64::from(u32::MAX)) as u32,
             output_tokens: self.output_tokens.unwrap_or_default(),
             cache_read_tokens: read,
             cache_write_tokens: write,
-            cache_sample: self.cache_read_input_tokens.zip(self.input_tokens).filter(|_| input > 0)
-                .map(|(hits, _)| crate::event::CacheSample { hits: hits.into(), input }),
+            cache_sample: self
+                .cache_read_input_tokens
+                .zip(self.input_tokens)
+                .filter(|_| input > 0)
+                .map(|(hits, _)| crate::event::CacheSample {
+                    hits: hits.into(),
+                    input,
+                }),
         }
     }
 }
@@ -449,7 +460,10 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
         };
         use std::collections::HashMap;
         // Diagnostics: Error unless the success path below marks it Ok.
-        let mut diagnostics_request = crate::diagnostics::Span::new(crate::diagnostics::Metric::ProviderRequest, crate::diagnostics::Label::Anthropic);
+        let mut diagnostics_request = crate::diagnostics::Span::new(
+            crate::diagnostics::Metric::ProviderRequest,
+            crate::diagnostics::Label::Anthropic,
+        );
         diagnostics_request.finish(false);
         diagnostics_request.detail(|| crate::diagnostics::Detail::default().model(&self.model));
         // Timeline: one `request` container per logical request, one `headers`
@@ -457,7 +471,10 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
         use crate::agent::worker_timeline::{self as tl, Ids, Phase};
         let mut env = Envelope::new(crate::diagnostics::Label::Anthropic, self.retry.clone());
         let tl_turn = crate::agent::loop_::timeline_turn();
-        let tl_request_span = tl::span(Phase::Request, env.tl_request.with(Ids::new().with_turn(tl_turn)));
+        let tl_request_span = tl::span(
+            Phase::Request,
+            env.tl_request.with(Ids::new().with_turn(tl_turn)),
+        );
         let final_usage;
 
         'retry: loop {
@@ -486,32 +503,51 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
                 env.attempt(),
                 tl_attempt_ids,
             );
-            let send_res =
-                match tokio::time::timeout(try_timeout, send_fut).await {
-                    Ok(res) => res,
-                    Err(_elapsed) => {
-                        headers.on_timeout(try_timeout);
-                        // The next try waits longer; counted whether or not
-                        // the budget allows that next try.
-                        env.note_header_timeout();
-                        let text = crate::provider::no_headers_text(try_timeout);
-                        if env.schedule(&diagnostics_request, tl_attempt_ids, Plan {
-                            retryable: true,
-                            transient: true,
-                            hint: None,
-                            what: What::SendTimeout(text.clone()),
-                            category: text,
-                            diag: crate::provider::Diagnostic{ status: None, cause: Some(crate::provider::Cause::NoHeaders) },
-                        }).await.is_some() {
-                            continue 'retry;
-                        }
-                        return Err(format!("provider transport failed: send timeout: {}", crate::provider::no_headers_text(try_timeout)));
+            let send_res = match tokio::time::timeout(try_timeout, send_fut).await {
+                Ok(res) => res,
+                Err(_elapsed) => {
+                    headers.on_timeout(try_timeout);
+                    // The next try waits longer; counted whether or not
+                    // the budget allows that next try.
+                    env.note_header_timeout();
+                    let text = crate::provider::no_headers_text(try_timeout);
+                    if env
+                        .schedule(
+                            &diagnostics_request,
+                            tl_attempt_ids,
+                            Plan {
+                                retryable: true,
+                                transient: true,
+                                hint: None,
+                                what: What::SendTimeout(text.clone()),
+                                category: text,
+                                diag: crate::provider::Diagnostic {
+                                    status: None,
+                                    cause: Some(crate::provider::Cause::NoHeaders),
+                                },
+                            },
+                        )
+                        .await
+                        .is_some()
+                    {
+                        continue 'retry;
                     }
-                };
+                    return Err(format!(
+                        "provider transport failed: send timeout: {}",
+                        crate::provider::no_headers_text(try_timeout)
+                    ));
+                }
+            };
             // Both header spans close here: the diagnostics one records the
             // status and, on a retry, which try got headers under which
             // timeout; the timeline one by the send's outcome.
-            headers.finish(&send_res, try_timeout, env.attempt(), &self.api_key, &self.base_url);
+            headers.finish(
+                &send_res,
+                try_timeout,
+                env.attempt(),
+                &self.api_key,
+                &self.base_url,
+            );
             // The body span opens where the body reader takes over (below);
             // it reports bytes as progress from inside the stream.
             let resp = match send_res {
@@ -525,17 +561,25 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
                         |raw| raw.to_string(),
                     )
                     .await;
-                    if env.schedule(&diagnostics_request, tl_attempt_ids, Plan {
-                        retryable: f.retryable,
-                        transient: f.transient,
-                        hint: f.hint,
-                        what: What::Status {
-                            status: f.status,
-                            body: crate::provider::retry::flatten_error_body(&f.clean, 100),
-                        },
-                        category: crate::provider::retry::status_category(f.status).into(),
-                        diag: crate::provider::Diagnostic::from_status(f.status),
-                    }).await.is_some() {
+                    if env
+                        .schedule(
+                            &diagnostics_request,
+                            tl_attempt_ids,
+                            Plan {
+                                retryable: f.retryable,
+                                transient: f.transient,
+                                hint: f.hint,
+                                what: What::Status {
+                                    status: f.status,
+                                    body: crate::provider::retry::flatten_error_body(&f.clean, 100),
+                                },
+                                category: crate::provider::retry::status_category(f.status).into(),
+                                diag: crate::provider::Diagnostic::from_status(f.status),
+                            },
+                        )
+                        .await
+                        .is_some()
+                    {
                         continue 'retry;
                     }
                     // `retryable` above saw the full body; only the
@@ -547,39 +591,62 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
                     ));
                 }
                 Err(e) => {
-                    let msg = super::redact_diagnostic(&e.to_string(), &self.api_key, &self.base_url);
+                    let msg =
+                        super::redact_diagnostic(&e.to_string(), &self.api_key, &self.base_url);
                     let transient = is_transient_message(&msg) || e.is_connect() || e.is_timeout();
-                    if env.schedule(&diagnostics_request, tl_attempt_ids, Plan {
-                        retryable: is_retryable_message(&msg),
-                        transient,
-                        hint: None,
-                        what: What::Message(truncate(&msg, 100)),
-                        category: "transport error".into(),
-                        diag: crate::provider::Diagnostic::from_transport(&crate::provider::request_error_detail(&e, &self.api_key, &self.base_url)),
-                    }).await.is_some() {
+                    if env
+                        .schedule(
+                            &diagnostics_request,
+                            tl_attempt_ids,
+                            Plan {
+                                retryable: is_retryable_message(&msg),
+                                transient,
+                                hint: None,
+                                what: What::Message(truncate(&msg, 100)),
+                                category: "transport error".into(),
+                                diag: crate::provider::Diagnostic::from_transport(
+                                    &crate::provider::request_error_detail(
+                                        &e,
+                                        &self.api_key,
+                                        &self.base_url,
+                                    ),
+                                ),
+                            },
+                        )
+                        .await
+                        .is_some()
+                    {
                         continue 'retry;
                     }
                     let msg = super::request_error_detail(&e, &self.api_key, &self.base_url);
-                    return Err(if e.is_builder() { format!("invalid provider request: {msg}") }
-                        else if e.is_connect() && !e.is_timeout() { format!("provider connection failed: {msg}") }
-                        else { format!("provider transport failed: {msg}") });
+                    return Err(if e.is_builder() {
+                        format!("invalid provider request: {msg}")
+                    } else if e.is_connect() && !e.is_timeout() {
+                        format!("provider connection failed: {msg}")
+                    } else {
+                        format!("provider transport failed: {msg}")
+                    });
                 }
             };
 
             // Headers arrived; the body gets an idle deadline between raw
             // chunks instead (heartbeats count): replies last minutes.
-            let (byte_stream, tl_body) =
-                crate::provider::sse::timeline_body(
-                    crate::provider::sse::with_idle_timeout(
-                        futures_util::TryStreamExt::map_err(
-                            crate::provider::sse::observed_bytes(resp.bytes_stream(), crate::diagnostics::Label::Anthropic, diagnostics_request.id()),
-                            |e| e.without_url(),
+            let (byte_stream, tl_body) = crate::provider::sse::timeline_body(
+                crate::provider::sse::with_idle_timeout(
+                    futures_util::TryStreamExt::map_err(
+                        crate::provider::sse::observed_bytes(
+                            resp.bytes_stream(),
+                            crate::diagnostics::Label::Anthropic,
+                            diagnostics_request.id(),
                         ),
-                        self.idle_timeout,
+                        |e| e.without_url(),
                     ),
-                    crate::provider::sse::body_span(tl_attempt_ids),
-                );
-            let mut sse = SseStream::with_max_event(byte_stream, crate::provider::sse::MAX_EVENT_BYTES);
+                    self.idle_timeout,
+                ),
+                crate::provider::sse::body_span(tl_attempt_ids),
+            );
+            let mut sse =
+                SseStream::with_max_event(byte_stream, crate::provider::sse::MAX_EVENT_BYTES);
 
             // Per-block state for accumulating tool_use partial_json. Fresh per attempt.
             let mut pending: HashMap<u32, PendingAnthropicTool> = HashMap::new();
@@ -597,7 +664,11 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
                     Some(deadline) => match tokio::time::timeout_at(deadline, sse.next()).await {
                         Ok(next) => next,
                         Err(_) => {
-                            crate::diagnostics::emit(crate::diagnostics::Metric::FinishGraceExpired, crate::diagnostics::Label::Anthropic, Default::default());
+                            crate::diagnostics::emit(
+                                crate::diagnostics::Metric::FinishGraceExpired,
+                                crate::diagnostics::Label::Anthropic,
+                                Default::default(),
+                            );
                             break;
                         }
                     },
@@ -610,24 +681,35 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
                     // or idle gateway cannot fail it.
                     Err(_) if finished => break,
                     Err(e) => {
-                        let msg = super::redact_diagnostic(&e.to_string(), &self.api_key, &self.base_url);
+                        let msg =
+                            super::redact_diagnostic(&e.to_string(), &self.api_key, &self.base_url);
                         let t = is_transient_message(&msg);
                         if !started
-                            && env.schedule(&diagnostics_request, tl_attempt_ids, Plan {
-                                retryable: is_retryable_message(&msg),
-                                transient: t,
-                                hint: None,
-                                what: What::Message(truncate(&msg, 100)),
-                                category: "transport error".into(),
-                                diag: crate::provider::Diagnostic::from_transport(&msg),
-                            }).await.is_some()
+                            && env
+                                .schedule(
+                                    &diagnostics_request,
+                                    tl_attempt_ids,
+                                    Plan {
+                                        retryable: is_retryable_message(&msg),
+                                        transient: t,
+                                        hint: None,
+                                        what: What::Message(truncate(&msg, 100)),
+                                        category: "transport error".into(),
+                                        diag: crate::provider::Diagnostic::from_transport(&msg),
+                                    },
+                                )
+                                .await
+                                .is_some()
                         {
                             tl_body.fail();
                             continue 'retry;
                         }
                         tl_body.fail();
                         return Err(match e {
-                            crate::provider::sse::SseError::Stream(_) => format!("provider transport failed: {}", super::scrub_error_text(&msg)),
+                            crate::provider::sse::SseError::Stream(_) => format!(
+                                "provider transport failed: {}",
+                                super::scrub_error_text(&msg)
+                            ),
                             _ => msg,
                         });
                     }
@@ -646,17 +728,25 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
                         // silently — the user saw nothing printed.
                         if let Ok(v) = serde_json::from_str::<Value>(&ev.data) {
                             if let Some(msg) = extract_gateway_error(&v) {
-                                let msg = super::redact_diagnostic(&msg, &self.api_key, &self.base_url);
+                                let msg =
+                                    super::redact_diagnostic(&msg, &self.api_key, &self.base_url);
                                 let t = is_transient_message(&msg);
                                 if !started
-                                    && env.schedule(&diagnostics_request, tl_attempt_ids, Plan {
-                                        retryable: is_retryable_message(&msg),
-                                        transient: t,
-                                        hint: None,
-                                        what: What::Message(truncate(&msg, 100)),
-                                        category: "transport error".into(),
-                                        diag: crate::provider::Diagnostic::default(),
-                                    }).await.is_some()
+                                    && env
+                                        .schedule(
+                                            &diagnostics_request,
+                                            tl_attempt_ids,
+                                            Plan {
+                                                retryable: is_retryable_message(&msg),
+                                                transient: t,
+                                                hint: None,
+                                                what: What::Message(truncate(&msg, 100)),
+                                                category: "transport error".into(),
+                                                diag: crate::provider::Diagnostic::default(),
+                                            },
+                                        )
+                                        .await
+                                        .is_some()
                                 {
                                     tl_body.fail();
                                     continue 'retry;
@@ -672,14 +762,21 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
                     let msg = super::redact_diagnostic(&err.message, &self.api_key, &self.base_url);
                     let t = is_transient_message(&msg);
                     if !started
-                        && env.schedule(&diagnostics_request, tl_attempt_ids, Plan {
-                            retryable: is_retryable_message(&msg),
-                            transient: t,
-                            hint: None,
-                            what: What::Message(truncate(&msg, 100)),
-                            category: "transport error".into(),
-                            diag: crate::provider::Diagnostic::default(),
-                        }).await.is_some()
+                        && env
+                            .schedule(
+                                &diagnostics_request,
+                                tl_attempt_ids,
+                                Plan {
+                                    retryable: is_retryable_message(&msg),
+                                    transient: t,
+                                    hint: None,
+                                    what: What::Message(truncate(&msg, 100)),
+                                    category: "transport error".into(),
+                                    diag: crate::provider::Diagnostic::default(),
+                                },
+                            )
+                            .await
+                            .is_some()
                     {
                         tl_body.fail();
                         continue 'retry;
@@ -687,142 +784,144 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
                     tl_body.fail();
                     return Err(format!("api: {msg}"));
                 }
-            if !started {
-                if let Some(msg) = chunk.message {
-                    started = true;
-                    if let Some(u) = msg.usage {
-                        wire_usage.merge(u);
+                if !started {
+                    if let Some(msg) = chunk.message {
+                        started = true;
+                        if let Some(u) = msg.usage {
+                            wire_usage.merge(u);
+                        }
+                        let id = msg.id.unwrap_or_else(|| "msg".into());
+                        let _ = tx.send(AgentEvent::Start { message_id: id }).await;
+                    } else {
+                        started = true;
+                        let _ = tx
+                            .send(AgentEvent::Start {
+                                message_id: "msg".into(),
+                            })
+                            .await;
                     }
-                    let id = msg.id.unwrap_or_else(|| "msg".into());
-                    let _ = tx.send(AgentEvent::Start { message_id: id }).await;
-                } else {
-                    started = true;
-                    let _ = tx
-                        .send(AgentEvent::Start {
-                            message_id: "msg".into(),
-                        })
-                        .await;
                 }
-            }
-            match chunk.kind.as_str() {
-                "content_block_start" => {
-                    if let Some(cb) = chunk.content_block {
-                        if cb.kind == "tool_use" {
-                            let entry = pending.entry(chunk.index).or_insert_with(|| {
-                                PendingAnthropicTool {
-                                    id: cb.id.clone(),
-                                    name: cb.name.clone(),
-                                    args_buf: String::new(),
-                                }
-                            });
-                            entry.id = cb.id.or(entry.id.clone());
-                            entry.name = cb.name.or(entry.name.clone());
+                match chunk.kind.as_str() {
+                    "content_block_start" => {
+                        if let Some(cb) = chunk.content_block {
+                            if cb.kind == "tool_use" {
+                                let entry = pending.entry(chunk.index).or_insert_with(|| {
+                                    PendingAnthropicTool {
+                                        id: cb.id.clone(),
+                                        name: cb.name.clone(),
+                                        args_buf: String::new(),
+                                    }
+                                });
+                                entry.id = cb.id.or(entry.id.clone());
+                                entry.name = cb.name.or(entry.name.clone());
+                            }
                         }
                     }
-                }
-                "content_block_delta" => {
-                    if let Some(delta) = chunk.delta {
-                        match delta.kind.as_deref() {
-                            Some("text_delta") => {
-                                if let Some(t) = delta.text {
-                                    let _ = tx
-                                        .send(AgentEvent::TextDelta {
-                                            content_index: chunk.index,
-                                            text: t,
-                                        })
-                                        .await;
-                                }
-                            }
-                            Some("thinking_delta") => {
-                                if let Some(t) = delta.text {
-                                    let _ = tx
-                                        .send(AgentEvent::ThinkingDelta {
-                                            content_index: chunk.index,
-                                            text: t,
-                                        })
-                                        .await;
-                                }
-                            }
-                            Some("input_json_delta") => {
-                                if let Some(p) = delta.partial_json {
-                                    if let Some(entry) = pending.get_mut(&chunk.index) {
-                                        entry.args_buf.push_str(&p);
+                    "content_block_delta" => {
+                        if let Some(delta) = chunk.delta {
+                            match delta.kind.as_deref() {
+                                Some("text_delta") => {
+                                    if let Some(t) = delta.text {
+                                        let _ = tx
+                                            .send(AgentEvent::TextDelta {
+                                                content_index: chunk.index,
+                                                text: t,
+                                            })
+                                            .await;
                                     }
                                 }
+                                Some("thinking_delta") => {
+                                    if let Some(t) = delta.text {
+                                        let _ = tx
+                                            .send(AgentEvent::ThinkingDelta {
+                                                content_index: chunk.index,
+                                                text: t,
+                                            })
+                                            .await;
+                                    }
+                                }
+                                Some("input_json_delta") => {
+                                    if let Some(p) = delta.partial_json {
+                                        if let Some(entry) = pending.get_mut(&chunk.index) {
+                                            entry.args_buf.push_str(&p);
+                                        }
+                                    }
+                                }
+                                _ => {}
                             }
-                            _ => {}
                         }
                     }
-                }
-                "content_block_stop" => {
-                    if let Some(entry) = pending.remove(&chunk.index) {
-                        // Same rules as the OpenAI adapter's
-                        // `flush_pending_tool_calls`: a block without an id
-                        // gets `call_{index}` instead of vanishing, a
-                        // missing/empty name surfaces as `unknown`, and
-                        // gateway-mangled names (`Bash_tool`) are
-                        // normalized at the source.
-                        let id = entry.id.unwrap_or_else(|| format!("call_{}", chunk.index));
-                        if !emitted_call_ids.contains(&id) {
-                            emitted_call_ids.insert(id.clone());
-                            let raw = entry
-                                .name
-                                .filter(|n| !n.is_empty())
-                                .unwrap_or_else(|| "unknown".into());
-                            let name = super::openai::normalize_mangled_tool_name(&raw);
-                            let args: serde_json::Value = if entry.args_buf.is_empty() {
-                                serde_json::json!({})
-                            } else {
-                                serde_json::from_str(&entry.args_buf)
-                                    .unwrap_or_else(|_| serde_json::json!({}))
-                            };
-                            let _ = tx
-                                .send(AgentEvent::ToolCall {
-                                    content_index: chunk.index,
-                                    call: ToolCall {
-                                        id,
-                                        name,
-                                        arguments: args,
-                                    },
-                                })
-                                .await;
+                    "content_block_stop" => {
+                        if let Some(entry) = pending.remove(&chunk.index) {
+                            // Same rules as the OpenAI adapter's
+                            // `flush_pending_tool_calls`: a block without an id
+                            // gets `call_{index}` instead of vanishing, a
+                            // missing/empty name surfaces as `unknown`, and
+                            // gateway-mangled names (`Bash_tool`) are
+                            // normalized at the source.
+                            let id = entry.id.unwrap_or_else(|| format!("call_{}", chunk.index));
+                            if !emitted_call_ids.contains(&id) {
+                                emitted_call_ids.insert(id.clone());
+                                let raw = entry
+                                    .name
+                                    .filter(|n| !n.is_empty())
+                                    .unwrap_or_else(|| "unknown".into());
+                                let name = super::openai::normalize_mangled_tool_name(&raw);
+                                let args: serde_json::Value = if entry.args_buf.is_empty() {
+                                    serde_json::json!({})
+                                } else {
+                                    serde_json::from_str(&entry.args_buf)
+                                        .unwrap_or_else(|_| serde_json::json!({}))
+                                };
+                                let _ = tx
+                                    .send(AgentEvent::ToolCall {
+                                        content_index: chunk.index,
+                                        call: ToolCall {
+                                            id,
+                                            name,
+                                            arguments: args,
+                                        },
+                                    })
+                                    .await;
+                            }
                         }
                     }
-                }
-                "message_delta" => {
-                    if let Some(u) = chunk.usage { wire_usage.merge(u); }
-                    if let Some(delta) = chunk.delta {
-                        if let Some(sr) = delta.stop_reason {
-                            finished = true;
-                            tl_body.complete();
-                            finish_deadline.get_or_insert_with(|| {
-                                tokio::time::Instant::now() + crate::provider::sse::FINISH_GRACE
-                            });
-                            let finish = match sr.as_str() {
-                                "end_turn" | "stop_sequence" => FinishReason::Stop,
-                                "tool_use" => FinishReason::ToolCalls,
-                                "max_tokens" => FinishReason::Length,
-                                _ => FinishReason::Unknown,
-                            };
-                            let _ = tx
-                                .send(AgentEvent::Done {
-                                    finish_reason: finish,
-                                    usage: wire_usage.normalized(),
-                                })
-                                .await;
+                    "message_delta" => {
+                        if let Some(u) = chunk.usage {
+                            wire_usage.merge(u);
+                        }
+                        if let Some(delta) = chunk.delta {
+                            if let Some(sr) = delta.stop_reason {
+                                finished = true;
+                                tl_body.complete();
+                                finish_deadline.get_or_insert_with(|| {
+                                    tokio::time::Instant::now() + crate::provider::sse::FINISH_GRACE
+                                });
+                                let finish = match sr.as_str() {
+                                    "end_turn" | "stop_sequence" => FinishReason::Stop,
+                                    "tool_use" => FinishReason::ToolCalls,
+                                    "max_tokens" => FinishReason::Length,
+                                    _ => FinishReason::Unknown,
+                                };
+                                let _ = tx
+                                    .send(AgentEvent::Done {
+                                        finish_reason: finish,
+                                        usage: wire_usage.normalized(),
+                                    })
+                                    .await;
+                            }
                         }
                     }
+                    "message_stop" => {
+                        // Already emitted Done via message_delta. This is the
+                        // protocol's last event: stop reading instead of
+                        // waiting for the server to close the connection.
+                        finished = true;
+                        tl_body.complete();
+                        break;
+                    }
+                    _ => {}
                 }
-                "message_stop" => {
-                    // Already emitted Done via message_delta. This is the
-                    // protocol's last event: stop reading instead of
-                    // waiting for the server to close the connection.
-                    finished = true;
-                    tl_body.complete();
-                    break;
-                }
-                _ => {}
-            }
             }
             // The read loop is over: `message_stop`, the grace after
             // `stop_reason`, `[DONE]` or EOF. Close the body span by the
@@ -833,14 +932,24 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
             // with no stop_reason / message_stop / [DONE], was cut off.
             if !finished && !sse.saw_done() {
                 if !started
-                    && env.schedule(&diagnostics_request, tl_attempt_ids, Plan {
-                        retryable: true,
-                        transient: true,
-                        hint: None,
-                        what: What::StreamClosed,
-                        category: "transport error".into(),
-                        diag: crate::provider::Diagnostic{ status: None, cause: Some(crate::provider::Cause::StreamClosed) },
-                    }).await.is_some()
+                    && env
+                        .schedule(
+                            &diagnostics_request,
+                            tl_attempt_ids,
+                            Plan {
+                                retryable: true,
+                                transient: true,
+                                hint: None,
+                                what: What::StreamClosed,
+                                category: "transport error".into(),
+                                diag: crate::provider::Diagnostic {
+                                    status: None,
+                                    cause: Some(crate::provider::Cause::StreamClosed),
+                                },
+                            },
+                        )
+                        .await
+                        .is_some()
                 {
                     continue 'retry;
                 }

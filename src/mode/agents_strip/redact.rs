@@ -1,6 +1,7 @@
 use super::*;
 
-pub(super) const SENSITIVE: [&str; 6] = ["KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL"];
+pub(super) const SENSITIVE: [&str; 6] =
+    ["KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL"];
 
 pub(super) fn sensitive_name(name: &str) -> bool {
     let name = name.trim_start_matches('-').to_ascii_uppercase();
@@ -17,7 +18,9 @@ pub(super) fn skip_quoted(words: &[&str], mut i: usize, q: char) -> usize {
     while i < words.len() {
         let done = words[i].ends_with(q);
         i += 1;
-        if done { break; }
+        if done {
+            break;
+        }
     }
     i
 }
@@ -28,7 +31,9 @@ pub(super) fn redact_url_userinfo(word: &str) -> String {
     while let Some(at) = rest.find("://") {
         let (head, tail) = rest.split_at(at + 3);
         out.push_str(head);
-        let auth_end = tail.find(['/', '?', '#', ' ', '"', '\'']).unwrap_or(tail.len());
+        let auth_end = tail
+            .find(['/', '?', '#', ' ', '"', '\''])
+            .unwrap_or(tail.len());
         if let Some(userinfo) = tail[..auth_end].rfind('@') {
             out.push_str("***");
             rest = &tail[userinfo..];
@@ -41,11 +46,27 @@ pub(super) fn redact_url_userinfo(word: &str) -> String {
 }
 
 pub(super) fn looks_secret(run: &str) -> bool {
-    const PREFIXES: [&str; 10] = ["sk-", "sk_", "ghp_", "gho_", "ghs_", "ghu_", "github_pat_", "glpat-", "xoxb-", "xoxp-"];
-    if run.len() >= 12 && (PREFIXES.iter().any(|p| run.starts_with(p)) || (run.starts_with("AKIA") && run.len() >= 16)) {
+    const PREFIXES: [&str; 10] = [
+        "sk-",
+        "sk_",
+        "ghp_",
+        "gho_",
+        "ghs_",
+        "ghu_",
+        "github_pat_",
+        "glpat-",
+        "xoxb-",
+        "xoxp-",
+    ];
+    if run.len() >= 12
+        && (PREFIXES.iter().any(|p| run.starts_with(p))
+            || (run.starts_with("AKIA") && run.len() >= 16))
+    {
         return true;
     }
-    if run.len() < 32 { return false; }
+    if run.len() < 32 {
+        return false;
+    }
     let digits = run.bytes().filter(u8::is_ascii_digit).count();
     let letters = run.bytes().filter(u8::is_ascii_alphabetic).count();
     let seps = run.bytes().filter(|b| matches!(b, b'_' | b'-')).count();
@@ -60,7 +81,11 @@ pub(super) fn redact_entropy(word: &str) -> String {
     let mut run = String::new();
     let mut hide_next = false;
     let flush = |run: &mut String, out: &mut String, hide: bool| {
-        out.push_str(if !run.is_empty() && (hide || looks_secret(run)) { "***" } else { run });
+        out.push_str(if !run.is_empty() && (hide || looks_secret(run)) {
+            "***"
+        } else {
+            run
+        });
         run.clear();
     };
     for c in word.chars() {
@@ -98,14 +123,21 @@ pub(crate) fn redact(text: &str) -> String {
             match quote {
                 Some(q) if !inline.ends_with(q) => i = skip_quoted(&words, i, q),
                 _ if inline.is_empty() => {
-                    if words.get(i).is_some_and(|n| matches!(n.to_ascii_lowercase().as_str(), "bearer" | "basic" | "token")) {
+                    if words.get(i).is_some_and(|n| {
+                        matches!(
+                            n.to_ascii_lowercase().as_str(),
+                            "bearer" | "basic" | "token"
+                        )
+                    }) {
                         i += 1;
                     }
                     i = (i + 1).min(words.len());
                 }
                 _ => {}
             }
-            if let Some(q) = quote { out.last_mut().unwrap().push(q); }
+            if let Some(q) = quote {
+                out.last_mut().unwrap().push(q);
+            }
             continue;
         }
         if lower == "bearer" {
@@ -119,9 +151,16 @@ pub(crate) fn redact(text: &str) -> String {
         }
         // NAME=value / --name=value with a sensitive name.
         if let Some((name, value)) = bare.split_once('=') {
-            if sensitive_name(name) && !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+            if sensitive_name(name)
+                && !name.is_empty()
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            {
                 out.push(format!("{}{name}=***", &word[..word.len() - bare.len()]));
-                if let Some(q) = quote_open(value) { i = skip_quoted(&words, i, q); }
+                if let Some(q) = quote_open(value) {
+                    i = skip_quoted(&words, i, q);
+                }
                 continue;
             }
         }
@@ -131,7 +170,9 @@ pub(crate) fn redact(text: &str) -> String {
             if let Some(next) = words.get(i) {
                 if !next.starts_with('-') {
                     i += 1;
-                    if let Some(q) = quote_open(next) { i = skip_quoted(&words, i, q); }
+                    if let Some(q) = quote_open(next) {
+                        i = skip_quoted(&words, i, q);
+                    }
                     out.push("***".into());
                 }
             }
@@ -146,13 +187,22 @@ pub(crate) fn redact(text: &str) -> String {
 pub(super) fn strip_command_prefixes(mut cmd: &str) -> &str {
     loop {
         let t = cmd.trim_start();
-        let first = t.split(|c: char| c.is_whitespace() || c == ';' || c == '&').next().unwrap_or("");
-        if !matches!(first, "cd" | "pushd" | "export" | "set" | "source" | ".") { return t; }
+        let first = t
+            .split(|c: char| c.is_whitespace() || c == ';' || c == '&')
+            .next()
+            .unwrap_or("");
+        if !matches!(first, "cd" | "pushd" | "export" | "set" | "source" | ".") {
+            return t;
+        }
         let amp = t.find("&&").map(|p| (p, 2));
         let semi = t.find(';').map(|p| (p, 1));
-        let Some((pos, len)) = [amp, semi].into_iter().flatten().min_by_key(|(p, _)| *p) else { return t; };
+        let Some((pos, len)) = [amp, semi].into_iter().flatten().min_by_key(|(p, _)| *p) else {
+            return t;
+        };
         let rest = t[pos + len..].trim_start();
-        if rest.is_empty() { return t; }
+        if rest.is_empty() {
+            return t;
+        }
         cmd = rest;
     }
 }

@@ -65,11 +65,14 @@ impl McpAccess {
     }
 
     pub(super) fn available(&self) -> bool {
-        if self.tools.is_empty() { return true; }
+        if self.tools.is_empty() {
+            return true;
+        }
         #[cfg(unix)]
         if let Some(server) = &self.server {
             let names = server.tool_names();
-            return server.socket_path().exists() && self.tools.iter().all(|tool| names.contains(tool));
+            return server.socket_path().exists()
+                && self.tools.iter().all(|tool| names.contains(tool));
         }
         false
     }
@@ -95,7 +98,9 @@ impl McpGrant {
         {
             if let (false, Some(server)) = (access.tools.is_empty(), &access.server) {
                 server.grant(id, access.tools.iter().cloned());
-                return Self { held: Some((Arc::clone(server), id.to_string())) };
+                return Self {
+                    held: Some((Arc::clone(server), id.to_string())),
+                };
             }
             Self { held: None }
         }
@@ -152,17 +157,35 @@ pub(super) fn names_in_use(reg: &AgentRegistry, except: &str) -> Vec<String> {
 }
 
 pub(super) fn resolve_worker_model(
-    spec: &ChildLaunchSpec, agent: &AgentConfig, cwd: &Path, role: Option<&str>, difficulty: Difficulty, steps: usize,
+    spec: &ChildLaunchSpec,
+    agent: &AgentConfig,
+    cwd: &Path,
+    role: Option<&str>,
+    difficulty: Difficulty,
+    steps: usize,
 ) -> Result<(Option<ResolvedEndpoint>, RouteRecord), ToolOutput> {
     if let (Some(routing), Some(parent)) = (&spec.routing, &spec.parent) {
         let restriction = crate::config::project_worker_pool(cwd).map_err(soft_error)?;
-        let (ep, route) = routing.resolve(parent, difficulty, &agent.name, role, agent.model.as_deref(),
-            restriction.as_ref(), |k| std::env::var(k).ok()).map_err(soft_error)?;
+        let (ep, route) = routing
+            .resolve(
+                parent,
+                difficulty,
+                &agent.name,
+                role,
+                agent.model.as_deref(),
+                restriction.as_ref(),
+                |k| std::env::var(k).ok(),
+            )
+            .map_err(soft_error)?;
         return Ok((Some(ep), route));
     }
     // No worker routing: the worker runs on the parent's model (or the
     // inline/agent-file model), judged by the same frontier rule.
-    if let Some(model) = agent.model.as_deref().or(spec.parent.as_ref().map(|p| p.model.as_str())) {
+    if let Some(model) = agent
+        .model
+        .as_deref()
+        .or(spec.parent.as_ref().map(|p| p.model.as_str()))
+    {
         let max = crate::worker_routing::default_max_difficulty(model);
         if max < difficulty {
             return Err(soft_error(if agent.model.is_some() {
@@ -183,8 +206,22 @@ pub(super) fn resolve_worker_model(
     let route = RouteRecord {
         account: endpoint.as_ref().map(|p| p.account_id.clone()),
         model: endpoint.as_ref().map(|p| p.model.clone()),
-        source: Some(if agent.model.is_some() { "agent_file" } else { "default" }.into()),
-        reason: Some(if agent.model.is_some() { "Agent file pins this model" } else { "Inherited parent endpoint" }.into()),
+        source: Some(
+            if agent.model.is_some() {
+                "agent_file"
+            } else {
+                "default"
+            }
+            .into(),
+        ),
+        reason: Some(
+            if agent.model.is_some() {
+                "Agent file pins this model"
+            } else {
+                "Inherited parent endpoint"
+            }
+            .into(),
+        ),
     };
     Ok((endpoint, route))
 }
@@ -224,8 +261,15 @@ impl BriefNeeds {
     pub(super) fn check(self, m: &WorkerModel) -> Result<(), String> {
         // An empty explicit list means the default worker toolset, not no tools.
         if (self.vision && m.tags.vision == Some(false)) || m.tags.tools == Some(false) {
-            let capability = if self.vision && m.tags.vision == Some(false) { "vision" } else { "tools" };
-            return Err(format!("Worker model {} does not support required {capability}", m.id));
+            let capability = if self.vision && m.tags.vision == Some(false) {
+                "vision"
+            } else {
+                "tools"
+            };
+            return Err(format!(
+                "Worker model {} does not support required {capability}",
+                m.id
+            ));
         }
         Ok(())
     }
@@ -233,29 +277,67 @@ impl BriefNeeds {
     pub(super) fn context_warning(self, m: &WorkerModel) -> Option<String> {
         let ctx = m.context?;
         (self.estimated_tokens.saturating_mul(5) > u64::from(ctx) * 3).then(|| {
-            format!("estimated brief context ({} tokens) exceeds 60% of {}'s context window ({ctx})", self.estimated_tokens, m.id)
+            format!(
+                "estimated brief context ({} tokens) exceeds 60% of {}'s context window ({ctx})",
+                self.estimated_tokens, m.id
+            )
         })
     }
 }
 
-pub(super) fn worker_block(reg: &AgentRegistry, spec: &ChildLaunchSpec, account: &str, model: &str) -> Option<String> {
+pub(super) fn worker_block(
+    reg: &AgentRegistry,
+    spec: &ChildLaunchSpec,
+    account: &str,
+    model: &str,
+) -> Option<String> {
     crate::config::disabled_model(&spec.disabled_models, account, model)
-        .or_else(|| spec.health_home.as_deref().and_then(|home| crate::account_gate::model_gate_in(home, account, model)))
-        .or_else(|| reg.account_down(account).then(|| "account circuit open".into()))
-        .or_else(|| spec.health_home.as_deref().and_then(|home| crate::provider::health::snapshot(home).block(account, model)))
-        .or_else(|| (reg.remaining_tokens(&spec.budget, account, model) == Some(0)).then(|| "budget".into()))
-        .or_else(|| spec.health_home.as_deref()
-            .is_some_and(|home| crate::provider::balance::exhausted_for_routing(home, account))
-            .then(|| "balance exhausted".into()))
+        .or_else(|| {
+            spec.health_home
+                .as_deref()
+                .and_then(|home| crate::account_gate::model_gate_in(home, account, model))
+        })
+        .or_else(|| {
+            reg.account_down(account)
+                .then(|| "account circuit open".into())
+        })
+        .or_else(|| {
+            spec.health_home
+                .as_deref()
+                .and_then(|home| crate::provider::health::snapshot(home).block(account, model))
+        })
+        .or_else(|| {
+            (reg.remaining_tokens(&spec.budget, account, model) == Some(0)).then(|| "budget".into())
+        })
+        .or_else(|| {
+            spec.health_home
+                .as_deref()
+                .is_some_and(|home| crate::provider::balance::exhausted_for_routing(home, account))
+                .then(|| "balance exhausted".into())
+        })
 }
 
 /// `worker_block` without the provider-health cooldown: a hold that only
 /// a wait (not a different route) resolves.
-pub(super) fn hard_block(reg: &AgentRegistry, spec: &ChildLaunchSpec, account: &str, model: &str) -> Option<String> {
+pub(super) fn hard_block(
+    reg: &AgentRegistry,
+    spec: &ChildLaunchSpec,
+    account: &str,
+    model: &str,
+) -> Option<String> {
     crate::config::disabled_model(&spec.disabled_models, account, model)
-        .or_else(|| spec.health_home.as_deref().and_then(|home| crate::account_gate::disabled_in(home, account, model)))
-        .or_else(|| reg.account_down(account).then(|| "account circuit open".into()))
-        .or_else(|| (reg.remaining_tokens(&spec.budget, account, model) == Some(0)).then(|| "budget".into()))
+        .or_else(|| {
+            spec.health_home
+                .as_deref()
+                .and_then(|home| crate::account_gate::disabled_in(home, account, model))
+        })
+        .or_else(|| {
+            reg.account_down(account)
+                .then(|| "account circuit open".into())
+        })
+        .or_else(|| {
+            (reg.remaining_tokens(&spec.budget, account, model) == Some(0)).then(|| "budget".into())
+        })
 }
 
 /// Same-transcript continuations after a transient provider failure.
@@ -277,20 +359,36 @@ pub(super) fn retry_in_secs(block: &str) -> Option<u64> {
 }
 
 #[cfg(test)]
-pub(crate) fn retry_in_secs_for_test(block: &str) -> Option<u64> { retry_in_secs(block) }
+pub(crate) fn retry_in_secs_for_test(block: &str) -> Option<u64> {
+    retry_in_secs(block)
+}
 
 /// A health-only block that a short in-place wait resolves.
-pub(super) fn short_cooldown(reg: &AgentRegistry, spec: &ChildLaunchSpec, account: &str, model: &str) -> Option<u64> {
-    if hard_block(reg, spec, account, model).is_some() { return None; }
-    let block = spec.health_home.as_deref().and_then(|home| crate::provider::health::snapshot(home).block(account, model))?;
+pub(super) fn short_cooldown(
+    reg: &AgentRegistry,
+    spec: &ChildLaunchSpec,
+    account: &str,
+    model: &str,
+) -> Option<u64> {
+    if hard_block(reg, spec, account, model).is_some() {
+        return None;
+    }
+    let block = spec
+        .health_home
+        .as_deref()
+        .and_then(|home| crate::provider::health::snapshot(home).block(account, model))?;
     retry_in_secs(&block).filter(|&s| s <= MAX_COOLDOWN_WAIT_SECS)
 }
 
 /// HTTP status / network cause of a failed child, read from the adapter-owned
 /// prefix of the child's error string. Never carries provider text.
 pub(super) fn failure_diag(out: &ToolOutput) -> crate::provider::Diagnostic {
-    out.metadata.as_ref().and_then(|m| m.get("error")).and_then(Value::as_str)
-        .map(crate::provider::Diagnostic::from_error).unwrap_or_default()
+    out.metadata
+        .as_ref()
+        .and_then(|m| m.get("error"))
+        .and_then(Value::as_str)
+        .map(crate::provider::Diagnostic::from_error)
+        .unwrap_or_default()
 }
 
 /// Fixed category text for a transient failure kind (no provider text).
@@ -302,52 +400,85 @@ pub(super) fn transient_category(kind: ErrorKind) -> String {
         ErrorKind::Network => "response interrupted or timed out",
         ErrorKind::ModelUnavailable => "model unavailable",
         _ => "other",
-    }.into()
+    }
+    .into()
 }
 
 pub(super) fn now_millis() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 pub(super) fn transient(kind: ErrorKind) -> bool {
-    matches!(kind, ErrorKind::RateLimit | ErrorKind::Server | ErrorKind::Connect | ErrorKind::Network | ErrorKind::ModelUnavailable)
+    matches!(
+        kind,
+        ErrorKind::RateLimit
+            | ErrorKind::Server
+            | ErrorKind::Connect
+            | ErrorKind::Network
+            | ErrorKind::ModelUnavailable
+    )
 }
 
 pub(super) fn blocked_route_note(block: &str) -> String {
-    if block == "budget" { "downgraded: budget".into() } else { format!("fallback: {block}") }
+    if block == "budget" {
+        "downgraded: budget".into()
+    } else {
+        format!("fallback: {block}")
+    }
 }
 
 impl WorkerPlan {
-    pub(super) fn fallback(&mut self, reg: &AgentRegistry, reason: &str) -> Option<(ResolvedEndpoint, RouteRecord)> {
+    pub(super) fn fallback(
+        &mut self,
+        reg: &AgentRegistry,
+        reason: &str,
+    ) -> Option<(ResolvedEndpoint, RouteRecord)> {
         let (routing, parent) = (self.spec.routing.as_ref()?, self.spec.parent.as_ref()?);
         // Recheck the target project's whitelist, even when it changed while
         // the first child was running. Do not re-resolve any failed route.
         let additional = crate::config::project_worker_pool(&self.cwd).ok()?;
         while !self.fallbacks.is_empty() {
             let m = self.fallbacks.remove(0);
-            if !routing.allows(&m, additional.as_ref()) || self.needs.check(&m).is_err()
+            if !routing.allows(&m, additional.as_ref())
+                || self.needs.check(&m).is_err()
                 || worker_block(reg, &self.spec, &m.account, &m.model).is_some()
             {
                 continue;
             }
             if let Ok(ep) = routing.endpoint(parent, &m, |k| std::env::var(k).ok()) {
                 self.attempt += 1;
-                return Some((ep, RouteRecord {
-                    account: Some(m.account), model: Some(m.model), source: Some("fallback".into()), reason: Some(reason.into()),
-                }));
+                return Some((
+                    ep,
+                    RouteRecord {
+                        account: Some(m.account),
+                        model: Some(m.model),
+                        source: Some("fallback".into()),
+                        reason: Some(reason.into()),
+                    },
+                ));
             }
         }
         None
     }
 
-    pub(super) fn command(&self, endpoint: &ResolvedEndpoint, dir: &Path, cwd: &Path, id: &str, remaining: Option<u64>) -> Command {
+    pub(super) fn command(
+        &self,
+        endpoint: &ResolvedEndpoint,
+        dir: &Path,
+        cwd: &Path,
+        id: &str,
+        remaining: Option<u64>,
+    ) -> Command {
         let mut limits = self.spec.limits.clone();
         if let Some(remaining) = remaining {
             limits.token_budget = effective_token_budget(limits.token_budget, Some(remaining));
         }
         let mut command = self.program.command();
-        command.args(build_child_args(&limits, dir, &self.tools, Some(endpoint))).current_dir(cwd);
+        command
+            .args(build_child_args(&limits, dir, &self.tools, Some(endpoint)))
+            .current_dir(cwd);
         configure_child_env(&mut command, &self.spec, Some(endpoint), id);
         set_worker_cargo_target_dir(&mut command, dir, id);
         command.env(crate::agent::worker_events::DIR_ENV, dir);
@@ -355,13 +486,22 @@ impl WorkerPlan {
     }
 
     pub(super) fn context_warning(&self, endpoint: &ResolvedEndpoint) -> Option<String> {
-        self.needs.context_warning(self.spec.routing.as_ref()?.metadata(&endpoint.account_id, &endpoint.model)?)
+        self.needs.context_warning(
+            self.spec
+                .routing
+                .as_ref()?
+                .metadata(&endpoint.account_id, &endpoint.model)?,
+        )
     }
 }
 
 /// Preserve the brief body/amendments verbatim across a retry. A new
 /// transcript prevents replaying failed-attempt context to another account.
-pub(super) fn persist_fallback_route(dir: &Path, route: &RouteRecord, previous: &ResolvedEndpoint) -> std::io::Result<()> {
+pub(super) fn persist_fallback_route(
+    dir: &Path,
+    route: &RouteRecord,
+    previous: &ResolvedEndpoint,
+) -> std::io::Result<()> {
     let from = crate::worker_routing::model_label(&previous.account_id, &previous.model);
     let record = dir.join(TOOLS_RECORD);
     let mut saved: Option<Value> = None;
@@ -370,11 +510,19 @@ pub(super) fn persist_fallback_route(dir: &Path, route: &RouteRecord, previous: 
     // attempt counter is read and written without a racing rewrite.
     let result = crate::agent::brief::update_front_matter_with(dir, |text| {
         let attempt = (crate::agent::brief::front_matter_get(text, "route_attempt")
-            .and_then(|n| n.parse::<u32>().ok()).unwrap_or(1) + 1).to_string();
+            .and_then(|n| n.parse::<u32>().ok())
+            .unwrap_or(1)
+            + 1)
+        .to_string();
         let mut fields = Vec::new();
-        for (key, value) in [("account", route.account.as_deref()), ("model", route.model.as_deref()),
-            ("route_source", route.source.as_deref()), ("route_reason", route.reason.as_deref()),
-            ("route_previous", Some(from.as_str())), ("route_attempt", Some(attempt.as_str()))] {
+        for (key, value) in [
+            ("account", route.account.as_deref()),
+            ("model", route.model.as_deref()),
+            ("route_source", route.source.as_deref()),
+            ("route_reason", route.reason.as_deref()),
+            ("route_previous", Some(from.as_str())),
+            ("route_attempt", Some(attempt.as_str())),
+        ] {
             if let Some(value) = value {
                 fields.push((key.to_string(), value.to_string()));
             }
@@ -382,14 +530,23 @@ pub(super) fn persist_fallback_route(dir: &Path, route: &RouteRecord, previous: 
         // Validate the front matter before touching tools.json.
         let mut check = text.to_string();
         for (key, value) in &fields {
-            check = crate::agent::brief::upsert_front_matter_field(&check, key, value)
-                .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid brief front-matter"))?;
+            check = crate::agent::brief::upsert_front_matter_field(&check, key, value).ok_or_else(
+                || {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "invalid brief front-matter",
+                    )
+                },
+            )?;
         }
         // Update both records. An interruption between writes leaves them
         // inconsistent, which disk adoption must reject, not guess through.
         let mut data: Value = serde_json::from_slice(&std::fs::read(&record)?)?;
         if !data.is_object() {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid dispatch record"));
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "invalid dispatch record",
+            ));
         }
         let before = data.clone();
         data["account"] = json!(route.account);
@@ -406,9 +563,10 @@ pub(super) fn persist_fallback_route(dir: &Path, route: &RouteRecord, previous: 
 }
 
 pub(super) fn persist_attempt_cache(dir: &Path, usage: &Value) -> std::io::Result<()> {
-    let sample = usage.get("cache_sample").and_then(|v| {
-        serde_json::from_value::<crate::event::CacheSample>(v.clone()).ok()
-    }).and_then(crate::agent::brief::valid_cache_sample);
+    let sample = usage
+        .get("cache_sample")
+        .and_then(|v| serde_json::from_value::<crate::event::CacheSample>(v.clone()).ok())
+        .and_then(crate::agent::brief::valid_cache_sample);
     if let Some(sample) = sample {
         let path = dir.join(crate::agent::brief::CACHE_SAMPLE_FILE);
         crate::migration::publish(&path, &serde_json::to_string(&sample)?, true)?;
@@ -418,17 +576,52 @@ pub(super) fn persist_attempt_cache(dir: &Path, usage: &Value) -> std::io::Resul
 
 /// Unlike the general session reader, reject a missing or misplaced
 /// header and incomplete records without panicking on an empty file.
-pub(super) fn read_attempt(path: &Path) -> Result<(crate::session::SessionHeader, Vec<crate::session::SessionEntry>), ()> {
-    use std::io::{BufRead, BufReader};
+pub(super) fn read_attempt(
+    path: &Path,
+) -> Result<
+    (
+        crate::session::SessionHeader,
+        Vec<crate::session::SessionEntry>,
+    ),
+    (),
+> {
     use crate::session::SessionEntry;
+    use std::io::{BufRead, BufReader};
     let mut lines = BufReader::new(std::fs::File::open(path).map_err(|_| ())?).lines();
-    let parse = |line: std::io::Result<String>| serde_json::from_str::<SessionEntry>(&line.map_err(|_| ())?).map_err(|_| ());
-    let SessionEntry::Header { version: 2, id, parent_id, cwd, model, base_url, name, .. } = parse(lines.next().ok_or(())?)? else {
+    let parse = |line: std::io::Result<String>| {
+        serde_json::from_str::<SessionEntry>(&line.map_err(|_| ())?).map_err(|_| ())
+    };
+    let SessionEntry::Header {
+        version: 2,
+        id,
+        parent_id,
+        cwd,
+        model,
+        base_url,
+        name,
+        ..
+    } = parse(lines.next().ok_or(())?)?
+    else {
         return Err(());
     };
     let entries = lines.map(parse).collect::<Result<Vec<_>, _>>()?;
-    if entries.iter().any(|e| matches!(e, SessionEntry::Header { .. })) { return Err(()); }
-    Ok((crate::session::SessionHeader { id, parent_id, cwd: cwd.into(), model, base_url, name }, entries))
+    if entries
+        .iter()
+        .any(|e| matches!(e, SessionEntry::Header { .. }))
+    {
+        return Err(());
+    }
+    Ok((
+        crate::session::SessionHeader {
+            id,
+            parent_id,
+            cwd: cwd.into(),
+            model,
+            base_url,
+            name,
+        },
+        entries,
+    ))
 }
 
 pub(super) const REPLAY_BLOCK_FILE: &str = "tool-dispatched";
@@ -455,7 +648,10 @@ pub(crate) fn replay_read_only(tool: &str) -> bool {
 /// Whether a worker with this allowlist may change files (an empty list
 /// is the default tool set, which can).
 pub(super) fn tools_can_write(tools: &[String]) -> bool {
-    tools.is_empty() || tools.iter().any(|t| !replay_read_only(&crate::tool::normalize_tool_name(t)))
+    tools.is_empty()
+        || tools
+            .iter()
+            .any(|t| !replay_read_only(&crate::tool::normalize_tool_name(t)))
 }
 
 /// Release an Economy round lease off the async executor when dropping it
@@ -468,8 +664,13 @@ pub(super) async fn release_round(round: Option<crate::tool::fast_rounds::Lease>
 
 /// Record before dispatch, independently of best-effort session appends.
 pub(crate) fn block_replay(session: &Path) -> std::io::Result<()> {
-    let dir = session.parent().ok_or_else(|| std::io::Error::other("missing worker session directory"))?;
-    std::fs::OpenOptions::new().write(true).create(true).truncate(false)
+    let dir = session
+        .parent()
+        .ok_or_else(|| std::io::Error::other("missing worker session directory"))?;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
         .open(dir.join(REPLAY_BLOCK_FILE))?;
     Ok(())
 }
@@ -478,14 +679,18 @@ pub(super) fn replay_check(dir: &Path, ep: &ResolvedEndpoint) -> Result<(), &'st
     use crate::session::SessionEntry;
     match std::fs::symlink_metadata(dir.join(REPLAY_BLOCK_FILE)) {
         Ok(_) => return Err("a potentially side-effecting tool was dispatched"),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(_) => return Err("could not verify worker replay evidence"),
     }
     let path = dir.join("transcript.jsonl");
     let ambiguous = "started attempt transcript is missing, invalid, or ambiguous";
-    if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) { return Err(ambiguous); }
+    if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
+        return Err(ambiguous);
+    }
     let (header, entries) = read_attempt(&path).map_err(|_| ambiguous)?;
-    if header.model != ep.model || header.base_url != ep.base_url { return Err(ambiguous); }
+    if header.model != ep.model || header.base_url != ep.base_url {
+        return Err(ambiguous);
+    }
     let mut calls = HashSet::new();
     for entry in &entries {
         match entry {
@@ -493,18 +698,28 @@ pub(super) fn replay_check(dir: &Path, ep: &ResolvedEndpoint) -> Result<(), &'st
                 if !replay_read_only(tool_name) {
                     return Err("a potentially side-effecting tool was dispatched");
                 }
-                if !calls.insert(id) { return Err(ambiguous); }
+                if !calls.insert(id) {
+                    return Err(ambiguous);
+                }
             }
-            SessionEntry::ToolResult { tool_call_id, .. } if !calls.remove(tool_call_id) => return Err(ambiguous),
+            SessionEntry::ToolResult { tool_call_id, .. } if !calls.remove(tool_call_id) => {
+                return Err(ambiguous)
+            }
             SessionEntry::ModelChange { .. } => return Err(ambiguous),
             _ => {}
         }
     }
-    if !calls.is_empty() { return Err(ambiguous); }
+    if !calls.is_empty() {
+        return Err(ambiguous);
+    }
     Ok(())
 }
 
-pub(super) fn archive_first_attempt(dir: &Path, route: &RouteRecord, previous: &ResolvedEndpoint) -> std::io::Result<()> {
+pub(super) fn archive_first_attempt(
+    dir: &Path,
+    route: &RouteRecord,
+    previous: &ResolvedEndpoint,
+) -> std::io::Result<()> {
     let archive = dir.join("first-attempt");
     std::fs::create_dir(&archive)?;
     // Move files only after the child and its process group are gone.
@@ -520,14 +735,16 @@ pub(super) fn archive_first_attempt(dir: &Path, route: &RouteRecord, previous: &
         for file in files {
             match std::fs::rename(dir.join(file), archive.join(file)) {
                 Ok(()) => moved.push(file),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e),
             }
         }
         persist_fallback_route(dir, route, previous)
     })();
     if result.is_err() {
-        for file in moved { let _ = std::fs::rename(archive.join(file), dir.join(file)); }
+        for file in moved {
+            let _ = std::fs::rename(archive.join(file), dir.join(file));
+        }
         let _ = std::fs::remove_dir(&archive);
     }
     result
@@ -549,7 +766,10 @@ pub(super) fn prepare_run(
 /// roster in preference order, uniformly shuffled first under Auto.
 /// Return the remaining roster for failover.
 pub(super) fn select_profile_worker(
-    l: &Launcher, routing: &WorkerRouting, parent: &ResolvedEndpoint, needs: BriefNeeds,
+    l: &Launcher,
+    routing: &WorkerRouting,
+    parent: &ResolvedEndpoint,
+    needs: BriefNeeds,
     additional: Option<&crate::config::WorkersSection>,
     difficulty: Difficulty,
     steps: usize,
@@ -559,9 +779,12 @@ pub(super) fn select_profile_worker(
     if candidates.is_empty() {
         // Nothing in the roster takes this task: say how fine to split.
         let best = routing.highest_difficulty(additional, |m| {
-            needs.check(m).is_ok() && worker_block(&l.registry, &l.spec, &m.account, &m.model).is_none()
+            needs.check(m).is_ok()
+                && worker_block(&l.registry, &l.spec, &m.account, &m.model).is_none()
         });
-        return Err(soft_error(crate::worker_routing::difficulty_error(difficulty, steps, best)));
+        return Err(soft_error(crate::worker_routing::difficulty_error(
+            difficulty, steps, best,
+        )));
     }
     // Scored order (best first); the next phase turns it into the route reason.
     let mut scored: Vec<crate::worker_routing::Scored> = Vec::new();
@@ -570,10 +793,20 @@ pub(super) fn select_profile_worker(
     } else {
         let outcomes = crate::worker_routing::load_outcomes(chrono::Utc::now().timestamp_millis());
         scored = routing.score(&candidates, difficulty, &latency, &outcomes, |m| {
-            let cap = l.spec.account_limits.get(&m.account).copied().filter(|&n| n > 0).unwrap_or(4);
+            let cap = l
+                .spec
+                .account_limits
+                .get(&m.account)
+                .copied()
+                .filter(|&n| n > 0)
+                .unwrap_or(4);
             (l.registry.running_on(&m.account, &m.model) as f64 / cap as f64).min(1.0)
         });
-        let rank: BTreeMap<&str, usize> = scored.iter().enumerate().map(|(i, s)| (s.id.as_str(), i)).collect();
+        let rank: BTreeMap<&str, usize> = scored
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (s.id.as_str(), i))
+            .collect();
         candidates.sort_by_key(|m| rank.get(m.id.as_str()).copied().unwrap_or(usize::MAX));
     }
     let (source, why) = routing.preference_route();
@@ -584,47 +817,66 @@ pub(super) fn select_profile_worker(
             if let Some(block) = worker_block(&l.registry, &l.spec, &m.account, &m.model) {
                 return Err(format!("{}: {block}", m.id));
             }
-            routing.endpoint(parent, m, |k| std::env::var(k).ok())
+            routing
+                .endpoint(parent, m, |k| std::env::var(k).ok())
                 .map_err(|_| format!("{}: endpoint unavailable", m.id))
         });
         match resolved {
             Ok(ep) => {
                 if let Some(stats) = latency.get(&m.id) {
-                    diagnostics.completion_ms = stats.mean_complete_ms().map(|ms| ms.round() as u64);
-                    diagnostics.completion_samples = diagnostics.completion_ms.map(|_| stats.complete_count());
+                    diagnostics.completion_ms =
+                        stats.mean_complete_ms().map(|ms| ms.round() as u64);
+                    diagnostics.completion_samples =
+                        diagnostics.completion_ms.map(|_| stats.complete_count());
                 }
                 // The scored paths explain the actual pick against the rest;
                 // Auto's random strategy keeps its fixed text.
                 let reason = if scored.is_empty() {
                     why.to_string()
                 } else {
-                    let pref = routing.preference.unwrap_or(crate::config::WorkPreference::Auto);
+                    let pref = routing
+                        .preference
+                        .unwrap_or(crate::config::WorkPreference::Auto);
                     let reason = crate::worker_routing::route_reason(pref, &scored, &m.id);
                     if let Some(c) = scored.iter().find(|s| s.id == m.id) {
                         diagnostics.success = Some(c.mean);
                         diagnostics.samples = Some(c.n);
                         diagnostics.explore = Some(c.explored);
                     }
-                    diagnostics.runner_up = scored.iter().find(|s| s.id != m.id).map(|s| s.id.clone());
+                    diagnostics.runner_up =
+                        scored.iter().find(|s| s.id != m.id).map(|s| s.id.clone());
                     diagnostics.route_meta = Some(json!({
                         "chosen": m.id, "reason": reason,
                         "candidates": crate::worker_routing::route_candidates_json(&scored, 4),
                     }));
                     reason
                 };
-                let route = RouteRecord { account: Some(m.account.clone()), model: Some(m.model.clone()),
-                    source: Some(source.into()), reason: Some(reason) };
-                let fallbacks = remaining.filter(|next| routing.may_fallback(m, next)).cloned().collect();
+                let route = RouteRecord {
+                    account: Some(m.account.clone()),
+                    model: Some(m.model.clone()),
+                    source: Some(source.into()),
+                    reason: Some(reason),
+                };
+                let fallbacks = remaining
+                    .filter(|next| routing.may_fallback(m, next))
+                    .cloned()
+                    .collect();
                 return Ok((ep, route, fallbacks));
             }
-            Err(e) => { unavailable.get_or_insert(e); }
+            Err(e) => {
+                unavailable.get_or_insert(e);
+            }
         }
     }
-    Err(soft_error(unavailable.unwrap_or_else(|| "No worker models in the active profile/project pool".into())))
+    Err(soft_error(unavailable.unwrap_or_else(|| {
+        "No worker models in the active profile/project pool".into()
+    })))
 }
 
 /// The task difficulty and step count of a dispatch: from its plan, else
 /// (internal dispatches without a plan) easy.
-pub(super) fn dispatch_difficulty(plan: Option<&crate::agent::brief::DispatchPlan>) -> (Difficulty, usize) {
+pub(super) fn dispatch_difficulty(
+    plan: Option<&crate::agent::brief::DispatchPlan>,
+) -> (Difficulty, usize) {
     plan.map_or((Difficulty::Easy, 0), |p| (p.difficulty(), p.steps.len()))
 }

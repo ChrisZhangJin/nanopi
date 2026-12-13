@@ -41,8 +41,12 @@ pub fn gate_from(account: &Account, model: &str, used_tokens: u64) -> Option<Str
     disabled_reason(account, model).or_else(|| {
         let s = account.model_settings(model)?;
         let limit = s.token_limit();
-        (limit > 0 && used_tokens >= limit)
-            .then(|| format!("token quota used ({used_tokens} / {limit} {})", period_phrase(s.period())))
+        (limit > 0 && used_tokens >= limit).then(|| {
+            format!(
+                "token quota used ({used_tokens} / {limit} {})",
+                period_phrase(s.period())
+            )
+        })
     })
 }
 
@@ -54,10 +58,21 @@ fn used_tokens(home: &Path, account: &str, model: &str, period: &str) -> u64 {
     if cfg!(test) && crate::paths::base_override().is_none() {
         return 0;
     }
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
     let since = crate::provider::balance::period_start_day(period, now);
-    let key = (home.to_owned(), account.to_owned(), model.to_owned(), since.clone());
-    if let Some((at, n)) = CACHE.lock().ok().and_then(|c| c.as_ref()?.get(&key).copied()) {
+    let key = (
+        home.to_owned(),
+        account.to_owned(),
+        model.to_owned(),
+        since.clone(),
+    );
+    if let Some((at, n)) = CACHE
+        .lock()
+        .ok()
+        .and_then(|c| c.as_ref()?.get(&key).copied())
+    {
         if at.elapsed() < CACHE_TTL {
             return n;
         }
@@ -71,7 +86,8 @@ fn used_tokens(home: &Path, account: &str, model: &str, period: &str) -> u64 {
         0
     };
     if let Ok(mut c) = CACHE.lock() {
-        c.get_or_insert_with(HashMap::new).insert(key, (Instant::now(), used));
+        c.get_or_insert_with(HashMap::new)
+            .insert(key, (Instant::now(), used));
     }
     used
 }
@@ -97,7 +113,10 @@ pub fn model_gate_in(home: &Path, account: &str, model: &str) -> Option<String> 
 
 /// Only the global switches (no quota): a hold that waiting never resolves.
 pub fn disabled_in(home: &Path, account: &str, model: &str) -> Option<String> {
-    disabled_reason(AccountStore::load_in(home).ok()?.accounts().get(account)?, model)
+    disabled_reason(
+        AccountStore::load_in(home).ok()?.accounts().get(account)?,
+        model,
+    )
 }
 
 #[cfg(test)]

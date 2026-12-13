@@ -132,7 +132,12 @@ impl AskUserReply {
             AskUserReply::Answered(answers) => {
                 let map: serde_json::Map<String, Value> = answers
                     .iter()
-                    .map(|(qid, a)| (qid.clone(), json!({"selected": a.selected, "other": a.other})))
+                    .map(|(qid, a)| {
+                        (
+                            qid.clone(),
+                            json!({"selected": a.selected, "other": a.other}),
+                        )
+                    })
                     .collect();
                 json!({"status": "answered", "answers": map})
             }
@@ -185,7 +190,14 @@ pub struct AskUserTool {
 /// A connected tool and the receiver the TUI drains.
 pub fn channel() -> (AskUserTool, AskUserReceiver) {
     let (tx, rx) = mpsc::unbounded_channel();
-    (AskUserTool { tx, open: Arc::new(AtomicBool::new(false)), unattended: Arc::new(AtomicBool::new(false)) }, rx)
+    (
+        AskUserTool {
+            tx,
+            open: Arc::new(AtomicBool::new(false)),
+            unattended: Arc::new(AtomicBool::new(false)),
+        },
+        rx,
+    )
 }
 
 /// Clears the open flag however the call ends, cancellation included.
@@ -214,8 +226,15 @@ impl AskUserTool {
             return Err(UNATTENDED_MESSAGE.into());
         }
         let questions = parse_questions(args)?;
-        if self.open.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
-            return Err("another ask_user prompt is already open; wait for its answer before asking again".into());
+        if self
+            .open
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Err(
+                "another ask_user prompt is already open; wait for its answer before asking again"
+                    .into(),
+            );
         }
         let _guard = OpenGuard(self.open.clone());
         let (reply, rx) = oneshot::channel();
@@ -289,7 +308,12 @@ impl Tool for AskUserTool {
             Ok(reply) => (reply.to_json().to_string(), false),
             Err(e) => (format!("ask_user: {e}"), true),
         };
-        Ok(ToolOutput { content, is_error, metadata: None, images: Vec::new() })
+        Ok(ToolOutput {
+            content,
+            is_error,
+            metadata: None,
+            images: Vec::new(),
+        })
     }
 }
 
@@ -352,13 +376,24 @@ pub fn sanitize_text(s: &str, keep_newlines: bool) -> String {
 fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && id.chars().count() <= MAX_ID
-        && id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
 }
 
-fn text_field(v: Option<String>, what: &str, max: usize, multiline: bool) -> Result<String, String> {
+fn text_field(
+    v: Option<String>,
+    what: &str,
+    max: usize,
+    multiline: bool,
+) -> Result<String, String> {
     let raw = v.ok_or_else(|| format!("{what} is required"))?;
     let s = sanitize_text(&raw, multiline);
-    let s = if multiline { s.trim_end().to_string() } else { s.trim().to_string() };
+    let s = if multiline {
+        s.trim_end().to_string()
+    } else {
+        s.trim().to_string()
+    };
     if s.is_empty() {
         return Err(format!("{what} must not be empty"));
     }
@@ -368,7 +403,12 @@ fn text_field(v: Option<String>, what: &str, max: usize, multiline: bool) -> Res
     Ok(s)
 }
 
-fn opt_field(v: Option<String>, what: &str, max: usize, multiline: bool) -> Result<Option<String>, String> {
+fn opt_field(
+    v: Option<String>,
+    what: &str,
+    max: usize,
+    multiline: bool,
+) -> Result<Option<String>, String> {
     match v {
         None => Ok(None),
         Some(raw) if sanitize_text(&raw, multiline).trim().is_empty() => Ok(None),
@@ -379,14 +419,20 @@ fn opt_field(v: Option<String>, what: &str, max: usize, multiline: bool) -> Resu
 /// Parse and validate `ask_user` arguments. The error is written for
 /// the model and names the offending field.
 pub fn parse_questions(args: &Value) -> Result<Vec<Question>, String> {
-    let size = serde_json::to_string(args).map(|s| s.len()).unwrap_or(usize::MAX);
+    let size = serde_json::to_string(args)
+        .map(|s| s.len())
+        .unwrap_or(usize::MAX);
     if size > MAX_PAYLOAD_BYTES {
         return Err(format!("arguments are {size} bytes; the limit is {MAX_PAYLOAD_BYTES}. Shorten previews and descriptions"));
     }
-    let raw: RawArgs = serde_json::from_value(args.clone()).map_err(|e| format!("invalid arguments: {e}"))?;
+    let raw: RawArgs =
+        serde_json::from_value(args.clone()).map_err(|e| format!("invalid arguments: {e}"))?;
     let raw_qs = raw.questions.ok_or("`questions` is required")?;
     if raw_qs.is_empty() || raw_qs.len() > MAX_QUESTIONS {
-        return Err(format!("ask 1 to {MAX_QUESTIONS} questions (got {})", raw_qs.len()));
+        return Err(format!(
+            "ask 1 to {MAX_QUESTIONS} questions (got {})",
+            raw_qs.len()
+        ));
     }
     let mut qids = HashSet::new();
     let mut out = Vec::with_capacity(raw_qs.len());
@@ -394,17 +440,26 @@ pub fn parse_questions(args: &Value) -> Result<Vec<Question>, String> {
         let at = format!("questions[{qi}]");
         let id = rq.id.ok_or_else(|| format!("{at}.id is required"))?;
         if !valid_id(&id) {
-            return Err(format!("{at}.id {id:?} must be 1-{MAX_ID} characters of letters, digits, '_', '-' or '.'"));
+            return Err(format!(
+                "{at}.id {id:?} must be 1-{MAX_ID} characters of letters, digits, '_', '-' or '.'"
+            ));
         }
         if !qids.insert(id.clone()) {
             return Err(format!("duplicate question id {id:?}"));
         }
         let title = text_field(rq.title, &format!("{at}.title"), MAX_TITLE, false)?;
         let question = text_field(rq.question, &format!("{at}.question"), MAX_QUESTION, true)?;
-        let multi_select = rq.multi_select.ok_or_else(|| format!("{at}.multi_select is required"))?;
-        let raw_opts = rq.options.ok_or_else(|| format!("{at}.options is required"))?;
+        let multi_select = rq
+            .multi_select
+            .ok_or_else(|| format!("{at}.multi_select is required"))?;
+        let raw_opts = rq
+            .options
+            .ok_or_else(|| format!("{at}.options is required"))?;
         if raw_opts.len() < MIN_OPTIONS || raw_opts.len() > MAX_OPTIONS {
-            return Err(format!("{at} needs {MIN_OPTIONS} to {MAX_OPTIONS} options (got {})", raw_opts.len()));
+            return Err(format!(
+                "{at} needs {MIN_OPTIONS} to {MAX_OPTIONS} options (got {})",
+                raw_opts.len()
+            ));
         }
         let mut oids = HashSet::new();
         let mut options = Vec::with_capacity(raw_opts.len());
@@ -418,14 +473,26 @@ pub fn parse_questions(args: &Value) -> Result<Vec<Question>, String> {
                 return Err(format!("{at}: duplicate option id {oid:?}"));
             }
             let label = text_field(ro.label, &format!("{oat}.label"), MAX_LABEL, false)?;
-            let description = opt_field(ro.description, &format!("{oat}.description"), MAX_DESCRIPTION, true)?;
+            let description = opt_field(
+                ro.description,
+                &format!("{oat}.description"),
+                MAX_DESCRIPTION,
+                true,
+            )?;
             let preview = opt_field(ro.preview, &format!("{oat}.preview"), MAX_PREVIEW, true)?;
             if let Some(p) = &preview {
                 if p.lines().count() > MAX_PREVIEW_LINES {
-                    return Err(format!("{oat}.preview has more than {MAX_PREVIEW_LINES} lines"));
+                    return Err(format!(
+                        "{oat}.preview has more than {MAX_PREVIEW_LINES} lines"
+                    ));
                 }
             }
-            options.push(AskOption { id: oid, label, description, preview });
+            options.push(AskOption {
+                id: oid,
+                label,
+                description,
+                preview,
+            });
         }
         let recommended = match rq.recommended {
             None => Vec::new(),
@@ -435,14 +502,18 @@ pub fn parse_questions(args: &Value) -> Result<Vec<Question>, String> {
         let mut seen = HashSet::new();
         for r in &recommended {
             if !oids.contains(r) {
-                return Err(format!("{at}.recommended {r:?} is not one of its option ids"));
+                return Err(format!(
+                    "{at}.recommended {r:?} is not one of its option ids"
+                ));
             }
             if !seen.insert(r) {
                 return Err(format!("{at}.recommended lists {r:?} twice"));
             }
         }
         if !multi_select && recommended.len() > 1 {
-            return Err(format!("{at} is single-select, so recommend at most one option"));
+            return Err(format!(
+                "{at} is single-select, so recommend at most one option"
+            ));
         }
         out.push(Question {
             id,
@@ -476,10 +547,19 @@ struct Refused {
 #[async_trait]
 impl Tool for Refused {
     fn spec(&self) -> ToolSpec {
-        ToolSpec { name: self.name.clone(), description: String::new(), parameters: json!({"type": "object"}) }
+        ToolSpec {
+            name: self.name.clone(),
+            description: String::new(),
+            parameters: json!({"type": "object"}),
+        }
     }
     async fn execute(&self, _args: Value, _ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
-        Ok(ToolOutput { content: self.message.to_string(), is_error: true, metadata: None, images: Vec::new() })
+        Ok(ToolOutput {
+            content: self.message.to_string(),
+            is_error: true,
+            metadata: None,
+            images: Vec::new(),
+        })
     }
 }
 
@@ -489,7 +569,10 @@ impl Tool for Refused {
 /// The calls still go through the normal per-call path, which keeps
 /// the session's tool_call/tool_result pairs and the UI's cards intact.
 /// `None` when the batch is fine as it is.
-pub(crate) fn exclusive_batch_registry(registry: &ToolRegistry, calls: &[ToolCall]) -> Option<ToolRegistry> {
+pub(crate) fn exclusive_batch_registry(
+    registry: &ToolRegistry,
+    calls: &[ToolCall],
+) -> Option<ToolRegistry> {
     if calls.len() < 2 {
         return None;
     }
@@ -499,9 +582,16 @@ pub(crate) fn exclusive_batch_registry(registry: &ToolRegistry, calls: &[ToolCal
     }
     let mut r = registry.clone();
     for c in calls {
-        let name = registry.canonical_name(&c.name).unwrap_or_else(|| c.name.clone());
-        let message = if name == NAME { MIXED_BATCH_ASK } else { MIXED_BATCH_OTHER };
-        r.tools.insert(name.clone(), Arc::new(Refused { name, message }));
+        let name = registry
+            .canonical_name(&c.name)
+            .unwrap_or_else(|| c.name.clone());
+        let message = if name == NAME {
+            MIXED_BATCH_ASK
+        } else {
+            MIXED_BATCH_OTHER
+        };
+        r.tools
+            .insert(name.clone(), Arc::new(Refused { name, message }));
     }
     Some(r)
 }

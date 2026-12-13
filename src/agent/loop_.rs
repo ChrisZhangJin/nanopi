@@ -6,7 +6,6 @@
 
 use std::path::{Path, PathBuf};
 
-
 use futures_util::future::join_all;
 use serde_json::Value;
 use thiserror::Error;
@@ -39,20 +38,20 @@ use crate::util::{time, uuid};
 
 // `session.rs` is mounted as `session_impl`: a child module named `session`
 // would collide with the `crate::session` import above.
-#[path = "loop_/session.rs"]
-mod session_impl;
 mod compact;
 mod iterate;
 mod prompt;
+#[path = "loop_/session.rs"]
+mod session_impl;
 mod stream;
 mod tools;
 mod turn;
 
-#[allow(unused_imports)]
-use self::{stream::*, tools::*};
 pub(crate) use self::tools::{
     run_one_tool, ToolCallOrigin, ToolCallOutcome, PLUGIN_BLOCKED_PREFIX,
 };
+#[allow(unused_imports)]
+use self::{stream::*, tools::*};
 
 /// Turn number of the `run_turn` currently running in this process, for the
 /// provider adapters' timeline hooks (`0` when none). Only a worker writes
@@ -103,7 +102,9 @@ impl ChatCommit {
 
     fn claim(&self, state: u8) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
-        self.0.compare_exchange(Self::PENDING, state, Relaxed, Relaxed).is_ok()
+        self.0
+            .compare_exchange(Self::PENDING, state, Relaxed, Relaxed)
+            .is_ok()
     }
 
     pub(crate) fn withdraw(&self) -> bool {
@@ -152,7 +153,11 @@ pub(crate) fn output_limit_note(no_answer: bool) -> String {
     format!(
         "[the model hit its output-token limit (finish_reason = length){} — \
          the reply is incomplete. Say \"continue\" to resume]",
-        if no_answer { " before writing any answer" } else { "" }
+        if no_answer {
+            " before writing any answer"
+        } else {
+            ""
+        }
     )
 }
 
@@ -449,7 +454,6 @@ fn session_ended_mid_turn(context: &Context) -> bool {
     )
 }
 
-
 /// What the prompt-preparation phase of a turn produced.
 enum PromptPlan {
     /// Submit this prompt: the hooks rewrote it and `/skill:` expanded it.
@@ -568,8 +572,17 @@ fn run_hooks_boxed<'a>(
     arguments: Value,
     cwd: &'a Path,
     session_id: Option<&'a str>,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = (HookOutcome, Option<Value>)> + Send + 'a>> {
-    Box::pin(run_hooks(hooks, event, tool_name, tool_call_id, arguments, cwd, session_id))
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = (HookOutcome, Option<Value>)> + Send + 'a>>
+{
+    Box::pin(run_hooks(
+        hooks,
+        event,
+        tool_name,
+        tool_call_id,
+        arguments,
+        cwd,
+        session_id,
+    ))
 }
 
 /// [`crate::subscriber::EventSubscribers::deliver_with`] behind a `Box::pin`

@@ -30,7 +30,10 @@ pub(super) type DockOut = io::Sink;
 
 /// The fixed screen a headless test dock reports.
 #[cfg(test)]
-pub(super) const TEST_SCREEN: Size = Size { width: 80, height: 24 };
+pub(super) const TEST_SCREEN: Size = Size {
+    width: 80,
+    height: 24,
+};
 
 impl DockBackend {
     pub(super) fn new() -> Self {
@@ -38,11 +41,18 @@ impl DockBackend {
         let out = io::stdout();
         #[cfg(test)]
         let out = io::sink();
-        Self { inner: CrosstermBackend::new(out), cursor: None, inline_size: None }
+        Self {
+            inner: CrosstermBackend::new(out),
+            cursor: None,
+            inline_size: None,
+        }
     }
 
     pub(super) fn at(cursor: ratatui::layout::Position) -> Self {
-        Self { cursor: Some(cursor), ..Self::new() }
+        Self {
+            cursor: Some(cursor),
+            ..Self::new()
+        }
     }
 }
 
@@ -79,7 +89,10 @@ impl ratatui::backend::Backend for DockBackend {
             None => self.inner.get_cursor_position(),
         }
     }
-    fn set_cursor_position<P: Into<ratatui::layout::Position>>(&mut self, position: P) -> io::Result<()> {
+    fn set_cursor_position<P: Into<ratatui::layout::Position>>(
+        &mut self,
+        position: P,
+    ) -> io::Result<()> {
         self.cursor = None;
         self.inner.set_cursor_position(position)
     }
@@ -97,7 +110,10 @@ impl ratatui::backend::Backend for DockBackend {
     }
     fn window_size(&mut self) -> io::Result<ratatui::backend::WindowSize> {
         #[cfg(test)]
-        return Ok(ratatui::backend::WindowSize { columns_rows: TEST_SCREEN, pixels: Size::default() });
+        return Ok(ratatui::backend::WindowSize {
+            columns_rows: TEST_SCREEN,
+            pixels: Size::default(),
+        });
         #[cfg(not(test))]
         self.inner.window_size()
     }

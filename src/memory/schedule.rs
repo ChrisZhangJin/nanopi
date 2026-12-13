@@ -95,7 +95,8 @@ fn connection(home: &Path, profile: &str) -> Result<crate::profile::Endpoint> {
             "scheduled Dream requires an absolute or ~/ credential file path"
         );
     }
-    let ep = crate::profile::resolve_endpoint_in(home, profile, &cfg, |_| None).map_err(anyhow::Error::msg)?;
+    let ep = crate::profile::resolve_endpoint_in(home, profile, &cfg, |_| None)
+        .map_err(anyhow::Error::msg)?;
     ensure!(
         !ep.api_key.trim().is_empty(),
         "empty credential in pinned profile"
@@ -250,8 +251,7 @@ fn install_inner(
     let _g = store
         .try_lock(".schedule.lock")
         .context("Dream schedule is busy; try again after the current run finishes")?;
-    if approved.is_some()
-        && (exists(&store.root.join("schedule-choice")) || load(store)?.is_some())
+    if approved.is_some() && (exists(&store.root.join("schedule-choice")) || load(store)?.is_some())
     {
         return Ok(None);
     }
@@ -503,7 +503,8 @@ async fn run(store: &Store) -> Result<String> {
     crate::profile::set_current(&s.profile);
     let prompt_cache = crate::account::prompt_cache_override(Some(&home(store)?), &ep.account_id);
     let provider = crate::provider::build_pinned(kind, &ep, vendor, prompt_cache)?;
-    let provider = crate::provider::latency::wrap(provider, Some(home(store)?), &ep.account_id, &ep.model);
+    let provider =
+        crate::provider::latency::wrap(provider, Some(home(store)?), &ep.account_id, &ep.model);
     match dream::run(
         provider,
         ep.base_url,

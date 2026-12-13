@@ -34,46 +34,50 @@ use tokio::io::{AsyncReadExt, BufReader};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
-use crate::agent::agents::{discover_agents, AgentConfig, AgentScope, AgentSource, GENERAL_PURPOSE_NAME};
+use crate::account::ResolvedEndpoint;
+use crate::agent::agents::{
+    discover_agents, AgentConfig, AgentScope, AgentSource, GENERAL_PURPOSE_NAME,
+};
 use crate::agent::brief::{
     duration_ms, render_brief_with_meta, render_report, BriefMeta, BriefSpec, LifecycleTimings,
     ReportMeta, POSTBATCH_TIMING, WORKER_TIMINGS, WORKTREE_TIMINGS,
 };
 use crate::agent::context::ToolSpec;
-use crate::account::ResolvedEndpoint;
-use crate::archive;
-use crate::worker_routing::{RouteRecord, WorkerModel, WorkerRouting};
 use crate::agent::difficulty::Difficulty;
-use crate::provider::ErrorKind;
+use crate::agent_registry::{self, AgentRegistry, AgentState, ChildGuard};
+use crate::archive;
 use crate::mode::print::JsonEnvelope;
-use crate::agent_registry::{self, AgentState, ChildGuard, AgentRegistry};
+use crate::provider::ErrorKind;
 use crate::tool::{ExecutionMode, Tool, ToolContext, ToolError, ToolOutput};
+use crate::worker_routing::{RouteRecord, WorkerModel, WorkerRouting};
 
-mod parse;
-mod dispatch;
 mod child_env;
-mod worktree;
+mod continue_;
+mod dispatch;
+mod parse;
+mod process;
 mod routing;
 mod run;
-mod continue_;
-mod process;
+mod worktree;
 
-use self::{parse::*, dispatch::*, child_env::*, worktree::*, routing::*, run::*, continue_::*, process::*};
+use self::{
+    child_env::*, continue_::*, dispatch::*, parse::*, process::*, routing::*, run::*, worktree::*,
+};
 
-pub(crate) use self::parse::CONTROL_TOOLS;
 pub use self::child_env::{build_child_args, build_child_env, child_env_removals};
 pub(crate) use self::child_env::{configure_child_env, worker_target_dir_prefix};
+pub(crate) use self::parse::CONTROL_TOOLS;
 // Only used inside this module today; re-exported to keep the pre-split path.
 #[allow(unused_imports)]
 pub(crate) use self::child_env::worker_cargo_target_dir;
-pub(crate) use self::worktree::{merge_agent_now, check_mergeable, resolve_agent_conflict};
-pub(crate) use self::routing::{PreparedRun, replay_read_only, block_replay};
-#[cfg(test)]
-pub(crate) use self::routing::retry_in_secs_for_test;
-pub use self::run::run_single;
-pub(crate) use self::run::{run_body, spawn_background, cancelled_call_note};
 pub(crate) use self::continue_::{prepare_continue, spawn_continue_background};
 pub use self::process::ChildProgram;
+#[cfg(test)]
+pub(crate) use self::routing::retry_in_secs_for_test;
+pub(crate) use self::routing::{block_replay, replay_read_only, PreparedRun};
+pub use self::run::run_single;
+pub(crate) use self::run::{cancelled_call_note, run_body, spawn_background};
+pub(crate) use self::worktree::{check_mergeable, merge_agent_now, resolve_agent_conflict};
 
 /// Common settings plus the parent's fallback endpoint and a fixed roster
 /// snapshot. Every actual child gets its own resolved endpoint at dispatch.
@@ -111,13 +115,17 @@ pub struct MergePolicy {
 impl MergePolicy {
     pub fn options(&self) -> crate::worktree::MergeOptions {
         crate::worktree::MergeOptions {
-            verify: self.stage_command(self.premerge_command.as_deref()).map(str::to_owned),
+            verify: self
+                .stage_command(self.premerge_command.as_deref())
+                .map(str::to_owned),
             verify_timeout: self.verify_timeout,
         }
     }
 
     fn stage_command<'a>(&'a self, stage: Option<&'a str>) -> Option<&'a str> {
-        stage.or(self.verify.as_deref()).filter(|cmd| !cmd.trim().is_empty())
+        stage
+            .or(self.verify.as_deref())
+            .filter(|cmd| !cmd.trim().is_empty())
     }
 }
 
@@ -133,7 +141,10 @@ pub struct ChildLimits {
 /// The per-child budget actually passed to a child: the configured
 /// `[agent] token_budget` (`None` = unlimited) capped by the account
 /// `[budget]` remainder when one applies.
-pub(crate) fn effective_token_budget(configured: Option<u64>, remaining: Option<u64>) -> Option<u64> {
+pub(crate) fn effective_token_budget(
+    configured: Option<u64>,
+    remaining: Option<u64>,
+) -> Option<u64> {
     match (configured, remaining) {
         (Some(c), Some(r)) => Some(c.min(r)),
         (c, r) => c.or(r),
@@ -143,17 +154,36 @@ pub(crate) fn effective_token_budget(configured: Option<u64>, remaining: Option<
 impl Default for ChildLimits {
     fn default() -> Self {
         let c = crate::config::AgentConfig::default();
-        Self { trust: None, max_turns: c.max_turns, token_budget: c.token_budget, timeout: Duration::from_secs(c.timeout_secs) }
+        Self {
+            trust: None,
+            max_turns: c.max_turns,
+            token_budget: c.token_budget,
+            timeout: Duration::from_secs(c.timeout_secs),
+        }
     }
 }
 
 impl ChildLaunchSpec {
-    pub fn configure(&mut self, home: &Path, store: crate::account::AccountStore, cfg: &crate::config::Config, parent: ResolvedEndpoint) {
+    pub fn configure(
+        &mut self,
+        home: &Path,
+        store: crate::account::AccountStore,
+        cfg: &crate::config::Config,
+        parent: ResolvedEndpoint,
+    ) {
         self.profile = Some(crate::profile::current());
         self.health_home = Some(home.into());
         self.disabled_models = cfg.disabled_models.clone();
-        self.account_key_envs = store.accounts().values().filter_map(|a| a.key_env.clone()).collect();
-        self.account_limits = store.accounts().iter().filter_map(|(id, a)| Some((id.clone(), a.max_concurrency?))).collect();
+        self.account_key_envs = store
+            .accounts()
+            .values()
+            .filter_map(|a| a.key_env.clone())
+            .collect();
+        self.account_limits = store
+            .accounts()
+            .iter()
+            .filter_map(|(id, a)| Some((id.clone(), a.max_concurrency?)))
+            .collect();
         self.budget = cfg.budget.clone().unwrap_or_default();
         let workers = cfg.workers.clone().unwrap_or_default();
         let verify = cfg.verify.clone().unwrap_or_default();
@@ -175,16 +205,26 @@ impl ChildLaunchSpec {
         if self.routing.as_ref()?.preference != Some(crate::config::WorkPreference::Economy) {
             return None;
         }
-        let command = self.merge.stage_command(self.merge.postbatch_command.as_deref())?;
+        let command = self
+            .merge
+            .stage_command(self.merge.postbatch_command.as_deref())?;
         Some(super::fast_rounds::Check {
             command: command.to_owned(),
-            timeout: self.merge.verify_timeout.unwrap_or(crate::worktree::DEFAULT_VERIFY_TIMEOUT),
+            timeout: self
+                .merge
+                .verify_timeout
+                .unwrap_or(crate::worktree::DEFAULT_VERIFY_TIMEOUT),
         })
     }
 
     /// Hold an Economy round open on `repo` while some activity may merge there.
-    fn fast_round(&self, repo: &Path, outbox: Option<&Arc<AgentRegistry>>) -> Option<super::fast_rounds::Lease> {
-        self.fast_round_check().map(|check| super::fast_rounds::Lease::begin(repo, check, outbox.cloned()))
+    fn fast_round(
+        &self,
+        repo: &Path,
+        outbox: Option<&Arc<AgentRegistry>>,
+    ) -> Option<super::fast_rounds::Lease> {
+        self.fast_round_check()
+            .map(|check| super::fast_rounds::Lease::begin(repo, check, outbox.cloned()))
     }
 }
 
@@ -201,21 +241,35 @@ pub fn set_launch_spec(spec: ChildLaunchSpec) {
 /// Change the installed launch settings in place (a `/profile use`
 /// switched the model/endpoint/key). No-op when none was installed.
 pub fn update_launch_spec(f: impl FnOnce(&mut ChildLaunchSpec)) {
-    if let Some(spec) = LAUNCH_SPEC.write().unwrap_or_else(|e| e.into_inner()).as_mut() {
+    if let Some(spec) = LAUNCH_SPEC
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+    {
         f(spec);
     }
 }
 
 pub(crate) fn installed_launch_spec() -> Option<ChildLaunchSpec> {
-    LAUNCH_SPEC.read().unwrap_or_else(|e| e.into_inner()).clone()
+    LAUNCH_SPEC
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
 }
 
 pub fn worker_routing() -> Option<Arc<WorkerRouting>> {
-    LAUNCH_SPEC.read().unwrap_or_else(|e| e.into_inner()).as_ref()?.routing.clone()
+    LAUNCH_SPEC
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()?
+        .routing
+        .clone()
 }
 
 pub(crate) fn worker_usage() -> Option<agent_registry::WorkerUsage> {
-    let budget = installed_launch_spec().map(|s| s.budget).unwrap_or_default();
+    let budget = installed_launch_spec()
+        .map(|s| s.budget)
+        .unwrap_or_default();
     agent_registry::global().map(|reg| reg.worker_usage(&budget))
 }
 
@@ -256,9 +310,7 @@ impl AgentTool {
             .or_else(agent_registry::global)
             .unwrap_or_else(|| {
                 self.fallback
-                    .get_or_init(
-                        || AgentRegistry::new(&crate::config::AgentConfig::default()),
-                    )
+                    .get_or_init(|| AgentRegistry::new(&crate::config::AgentConfig::default()))
                     .clone()
             });
         Launcher {
@@ -383,7 +435,10 @@ impl Tool for AgentTool {
     }
 
     fn spec(&self) -> ToolSpec {
-        let routing = self.spec.as_ref().map_or_else(worker_routing, |s| s.routing.clone());
+        let routing = self
+            .spec
+            .as_ref()
+            .map_or_else(worker_routing, |s| s.routing.clone());
         // Single-endpoint mode only (no profile worker routing): the field is
         // removed below whenever a profile routes workers, and an explicit
         // `model` is then refused, so the LLM never chooses worker models.
@@ -589,7 +644,10 @@ impl Tool for AgentTool {
             let p = &mut spec.parameters["properties"];
             p.as_object_mut().unwrap().remove("model");
             for list in ["tasks", "chain"] {
-                p[list]["items"]["properties"].as_object_mut().unwrap().remove("model");
+                p[list]["items"]["properties"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("model");
             }
         }
         spec
@@ -602,7 +660,11 @@ impl Tool for AgentTool {
         let background = match args.get("background") {
             None | Some(Value::Null) => l.registry.background_default(),
             Some(Value::Bool(b)) => *b,
-            Some(_) => return Err(ToolError::InvalidArgs("`background` must be a boolean".into())),
+            Some(_) => {
+                return Err(ToolError::InvalidArgs(
+                    "`background` must be a boolean".into(),
+                ))
+            }
         };
 
         match mode {

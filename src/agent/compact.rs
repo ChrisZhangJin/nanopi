@@ -351,7 +351,10 @@ pub fn set_pinned_brief(path: Option<std::path::PathBuf>) {
 }
 
 fn pinned_context() -> Option<String> {
-    let path = PINNED_BRIEF.lock().unwrap_or_else(|p| p.into_inner()).clone()?;
+    let path = PINNED_BRIEF
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone()?;
     crate::agent::brief::pinned_context(&path)
 }
 
@@ -463,7 +466,9 @@ pub(crate) async fn compact_with_pin(
 
 /// The pin without its own header line (the separator already carries it).
 fn pin_body(pin: &str) -> &str {
-    let rest = pin.strip_prefix(crate::agent::brief::PINNED_HEADER).unwrap_or(pin);
+    let rest = pin
+        .strip_prefix(crate::agent::brief::PINNED_HEADER)
+        .unwrap_or(pin);
     rest.trim_start_matches('\n')
 }
 

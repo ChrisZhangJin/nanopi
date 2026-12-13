@@ -55,7 +55,10 @@ impl DetailCounts {
         for (name, (values, other)) in &self.fields {
             let mut list: Vec<(&String, &u64)> = values.iter().collect();
             list.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
-            let list: Vec<Value> = list.into_iter().map(|(v, c)| json!({"value": v, "count": c})).collect();
+            let list: Vec<Value> = list
+                .into_iter()
+                .map(|(v, c)| json!({"value": v, "count": c}))
+                .collect();
             out.insert((*name).into(), json!({"values": list, "other": other}));
         }
         Value::Object(out)

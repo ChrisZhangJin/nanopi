@@ -122,13 +122,20 @@ impl Envelope {
         attempt_ids: Ids,
         plan: Plan,
     ) -> Option<Duration> {
-        let Plan { retryable, transient, hint, what, category, diag } = plan;
+        let Plan {
+            retryable,
+            transient,
+            hint,
+            what,
+            category,
+            diag,
+        } = plan;
         if !retryable {
             return None;
         }
-        let delay = self
-            .cfg
-            .next_delay(self.attempt, transient, hint, self.started_at.elapsed())?;
+        let delay =
+            self.cfg
+                .next_delay(self.attempt, transient, hint, self.started_at.elapsed())?;
         // `attempt` and the budget are read BEFORE the counter moves: the
         // note and the event name the try that is being retried, not the
         // one about to start.
@@ -144,7 +151,9 @@ impl Envelope {
             }
             What::Message(msg) => crate::note!("[retrying ({n}/{budget}) after {secs:.1}s: {msg}]"),
             What::StreamClosed => {
-                crate::note!("[retrying ({n}/{budget}) after {secs:.1}s: stream closed before any data]")
+                crate::note!(
+                    "[retrying ({n}/{budget}) after {secs:.1}s: stream closed before any data]"
+                )
             }
         }
         crate::agent::worker_events::record_retry_wait(&category, diag, delay.as_secs(), n);
@@ -191,7 +200,11 @@ impl TryHeaders {
         diagnostics.numbers().attempt = Some(u64::from(attempt));
         let tl = tl::span(Phase::Headers, attempt_ids);
         crate::stats::model_response::begin_try();
-        Self { diagnostics: Some(diagnostics), tl: Some(tl), started: Instant::now() }
+        Self {
+            diagnostics: Some(diagnostics),
+            tl: Some(tl),
+            started: Instant::now(),
+        }
     }
 
     /// The try lost its headers to the timeout: end the timeline span as
@@ -245,7 +258,7 @@ impl TryHeaders {
             match send_res {
                 Ok(response) => {
                     crate::stats::model_response::note_headers(
-                        self.started.elapsed().as_millis() as u64,
+                        self.started.elapsed().as_millis() as u64
                     );
                     span.end(
                         Outcome::Ok,

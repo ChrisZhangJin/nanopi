@@ -22,11 +22,23 @@ pub(in crate::mode::tui) fn usage_tokens(u: &crate::event::Usage) -> u64 {
 }
 
 pub(in crate::mode::tui) fn dim_line(term: &mut Term, text: &str) -> Result<()> {
-    insert_line(term, Line::from(vec![Span::styled(text.to_string(), Style::default().fg(Color::DarkGray))]))
+    insert_line(
+        term,
+        Line::from(vec![Span::styled(
+            text.to_string(),
+            Style::default().fg(Color::DarkGray),
+        )]),
+    )
 }
 
 pub(in crate::mode::tui) fn goal_line(term: &mut Term, text: &str, color: Color) -> Result<()> {
-    insert_line(term, Line::from(vec![Span::styled(text.to_string(), Style::default().fg(color))]))
+    insert_line(
+        term,
+        Line::from(vec![Span::styled(
+            text.to_string(),
+            Style::default().fg(color),
+        )]),
+    )
 }
 
 /// `/goal` status, as lines. Pure so it can be tested.
@@ -37,7 +49,10 @@ pub(in crate::mode::tui) fn goal_status_lines(app: &App, now: std::time::Instant
         out.push(format!("◎ aligning goal (not started): {}", p.condition));
         out.push("  the alignment interview is asking; nothing runs until you confirm".into());
         if let Some(g) = &p.previous {
-            out.push(format!("  replaces the goal: {} (resumes if you cancel)", g.condition));
+            out.push(format!(
+                "  replaces the goal: {} (resumes if you cancel)",
+                g.condition
+            ));
         }
         return out;
     }
@@ -62,10 +77,15 @@ pub(in crate::mode::tui) fn goal_status_lines(app: &App, now: std::time::Instant
             out.push(format!("  last check: {r}"));
         }
         if let Some(p) = &g.paused {
-            out.push(format!("  paused: {p} — send a message to resume, or /goal clear"));
+            out.push(format!(
+                "  paused: {p} — send a message to resume, or /goal clear"
+            ));
         }
         if let Some(t) = g.retry_at {
-            out.push(format!("  retrying in {}", fd(t.saturating_duration_since(now))));
+            out.push(format!(
+                "  retrying in {}",
+                fd(t.saturating_duration_since(now))
+            ));
         }
     } else if let Some(d) = &app.goal_done {
         out.push(format!(
@@ -95,11 +115,18 @@ pub(in crate::mode::tui) fn loop_status_lines(app: &App, now: std::time::Instant
         let (_, src) = crate::loops::default_prompt(&app.cwd);
         format!("({src})")
     });
-    let mut out = vec![format!("⟳ loop {} · {} iteration(s) · {}", l.describe_pace(), l.iterations, prompt)];
+    let mut out = vec![format!(
+        "⟳ loop {} · {} iteration(s) · {}",
+        l.describe_pace(),
+        l.iterations,
+        prompt
+    )];
     match l.next_fire {
         Some(t) => out.push(format!(
             "  next in {}",
-            crate::loops::human(std::time::Duration::from_secs(t.saturating_duration_since(now).as_secs()))
+            crate::loops::human(std::time::Duration::from_secs(
+                t.saturating_duration_since(now).as_secs()
+            ))
         )),
         None => out.push("  iteration running".into()),
     }
@@ -114,11 +141,13 @@ pub(in crate::mode::tui) fn loop_status_lines(app: &App, now: std::time::Instant
 pub(in crate::mode::tui) fn goal_loop_segments(app: &App, now: std::time::Instant) -> Vec<String> {
     let mut out = Vec::new();
     if app.background_pending {
-        out.push(if live_agents(crate::agent_registry::global().as_deref()) > 0 {
-            "◐ to background after agents report".to_string()
-        } else {
-            "◐ to background after this turn".to_string()
-        });
+        out.push(
+            if live_agents(crate::agent_registry::global().as_deref()) > 0 {
+                "◐ to background after agents report".to_string()
+            } else {
+                "◐ to background after this turn".to_string()
+            },
+        );
     }
     if app.goal_prep.is_some() {
         out.push("◎ goal: aligning".to_string());
@@ -127,7 +156,10 @@ pub(in crate::mode::tui) fn goal_loop_segments(app: &App, now: std::time::Instan
         out.push(if g.paused.is_some() {
             "◎ goal paused".to_string()
         } else {
-            format!("◎ goal {}", crate::goal::format_duration(now.duration_since(g.started)))
+            format!(
+                "◎ goal {}",
+                crate::goal::format_duration(now.duration_since(g.started))
+            )
         });
     }
     if let Some(l) = &app.loop_state {
@@ -138,12 +170,18 @@ pub(in crate::mode::tui) fn goal_loop_segments(app: &App, now: std::time::Instan
         out.push(match l.next_fire {
             Some(t) => {
                 let left = t.saturating_duration_since(now).as_secs();
-                format!("⟳ loop {pace} · next {}", crate::goal::format_duration(std::time::Duration::from_secs(left)))
+                format!(
+                    "⟳ loop {pace} · next {}",
+                    crate::goal::format_duration(std::time::Duration::from_secs(left))
+                )
             }
             None => format!("⟳ loop {pace} · running"),
         });
     }
-    out.extend(crate::schedule::footer_segment(&app.schedule.pending(), now));
+    out.extend(crate::schedule::footer_segment(
+        &app.schedule.pending(),
+        now,
+    ));
     out
 }
 
@@ -154,7 +192,12 @@ pub(in crate::mode::tui) fn footer_brief(app: &App, room: usize) -> Option<Strin
     let (mark, text) = if let Some(g) = &app.goal {
         ("◎", g.condition.clone())
     } else if let Some(l) = &app.loop_state {
-        ("⟳", l.prompt.clone().unwrap_or_else(|| "loop.md / maintenance prompt".into()))
+        (
+            "⟳",
+            l.prompt
+                .clone()
+                .unwrap_or_else(|| "loop.md / maintenance prompt".into()),
+        )
     } else {
         return None;
     };

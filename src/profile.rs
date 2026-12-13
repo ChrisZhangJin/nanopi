@@ -81,7 +81,9 @@ pub fn config_path_in(home: &Path, name: &str) -> PathBuf {
     let nested = dir_in(home, name).join("config.toml");
     if name != DEFAULT && validate_name(name).is_ok() && !nested.exists() {
         let flat = profiles_dir(home).join(format!("{name}.toml"));
-        if flat.is_file() { return flat; }
+        if flat.is_file() {
+            return flat;
+        }
     }
     nested
 }
@@ -135,7 +137,10 @@ pub fn prepare_dir_in(home: &Path, name: &str) -> Result<PathBuf, String> {
     }
     let path = config_path_in(home, name);
     if path.exists() {
-        return Err(format!("profile `{name}` already exists ({})", path.display()));
+        return Err(format!(
+            "profile `{name}` already exists ({})",
+            path.display()
+        ));
     }
     let dir = dir_in(home, name);
     create_private_dir(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
@@ -175,8 +180,8 @@ pub fn copy_as_new_in(home: &Path, source: &str, name: &str) -> Result<PathBuf, 
     if !source_path.is_file() {
         return Err(format!("no saved configuration for profile `{source}`"));
     }
-    let body = fs::read_to_string(&source_path)
-        .map_err(|_| format!("cannot read profile `{source}`"))?;
+    let body =
+        fs::read_to_string(&source_path).map_err(|_| format!("cannot read profile `{source}`"))?;
     // Do not include TOML diagnostics: those can echo inline credentials.
     crate::config::load_profile_config(&source_path)
         .map_err(|_| format!("invalid configuration for profile `{source}`"))?;
@@ -189,7 +194,7 @@ pub fn copy_as_new_in(home: &Path, source: &str, name: &str) -> Result<PathBuf, 
     let flat = root.join(format!("{name}.toml"));
     match fs::symlink_metadata(&flat) {
         Ok(_) => return Err(format!("profile `{name}` already exists")),
-        Err(e) if e.kind() == NotFound => {},
+        Err(e) if e.kind() == NotFound => {}
         Err(e) => return Err(format!("cannot check destination: {e}")),
     }
     let dir = dir_in(home, name);
@@ -197,7 +202,9 @@ pub fn copy_as_new_in(home: &Path, source: &str, name: &str) -> Result<PathBuf, 
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder.create(&dir).map_err(|e| format!("cannot create new profile `{name}`: {e}"))?;
+    builder
+        .create(&dir)
+        .map_err(|e| format!("cannot create new profile `{name}`: {e}"))?;
     let path = dir.join("config.toml");
     if let Err(e) = crate::migration::publish(&path, &body, false) {
         let _ = fs::remove_dir(&dir);
@@ -263,7 +270,8 @@ pub fn delete_in(home: &Path, name: &str) -> Result<(), String> {
         std::fs::remove_dir_all(&nested).map_err(|e| remove_error(&nested, e))?;
     }
     if read_persisted_in(home).as_deref() == Some(name) {
-        persist_in(home, DEFAULT).map_err(|e| format!("profile removed, but cannot clear active profile: {e}"))?;
+        persist_in(home, DEFAULT)
+            .map_err(|e| format!("profile removed, but cannot clear active profile: {e}"))?;
     }
     Ok(())
 }
@@ -327,11 +335,12 @@ pub fn rename_in(home: &Path, old: &str, new: &str) -> Result<PathBuf, String> {
 
     let dir_meta = entry(&old_dir)?;
     let old_dir_is_dir = dir_meta.as_ref().is_some_and(|m| m.is_dir());
-    let nested = old_dir_is_dir && match entry(&old_dir.join("config.toml"))? {
-        Some(meta) if meta.is_file() => true,
-        Some(_) => return Err(format!("profile `{old}` config is not a regular file")),
-        None => false,
-    };
+    let nested = old_dir_is_dir
+        && match entry(&old_dir.join("config.toml"))? {
+            Some(meta) if meta.is_file() => true,
+            Some(_) => return Err(format!("profile `{old}` config is not a regular file")),
+            None => false,
+        };
     let flat = entry(&old_flat)?.is_some_and(|m| m.is_file());
     if !nested && !flat {
         return Err(missing());
@@ -345,7 +354,10 @@ pub fn rename_in(home: &Path, old: &str, new: &str) -> Result<PathBuf, String> {
     }
     for target in [&new_dir, &new_flat] {
         if entry(target)?.is_some() {
-            return Err(format!("profile `{new}` already exists ({})", target.display()));
+            return Err(format!(
+                "profile `{new}` already exists ({})",
+                target.display()
+            ));
         }
     }
 
@@ -356,7 +368,11 @@ pub fn rename_in(home: &Path, old: &str, new: &str) -> Result<PathBuf, String> {
         None => false,
     };
     // Plan the credential rewrite before moving anything.
-    let source = if nested { old_dir.join("config.toml") } else { old_flat.clone() };
+    let source = if nested {
+        old_dir.join("config.toml")
+    } else {
+        old_flat.clone()
+    };
     let body = if old_dir_is_dir {
         fs::read_to_string(&source).map_err(|_| format!("cannot read profile `{old}`"))?
     } else {
@@ -368,7 +384,11 @@ pub fn rename_in(home: &Path, old: &str, new: &str) -> Result<PathBuf, String> {
     // Undo the folder step: move a pre-existing folder back, or remove
     // the one this call created.
     let undo_dir = || {
-        let _ = if old_dir_is_dir { fs::rename(&new_dir, &old_dir) } else { fs::remove_dir(&new_dir) };
+        let _ = if old_dir_is_dir {
+            fs::rename(&new_dir, &old_dir)
+        } else {
+            fs::remove_dir(&new_dir)
+        };
     };
     if old_dir_is_dir {
         fs::rename(&old_dir, &new_dir)
@@ -378,7 +398,8 @@ pub fn rename_in(home: &Path, old: &str, new: &str) -> Result<PathBuf, String> {
         let mut b = fs::DirBuilder::new();
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
-        b.create(&new_dir).map_err(|e| format!("cannot create {}: {e}", new_dir.display()))?;
+        b.create(&new_dir)
+            .map_err(|e| format!("cannot create {}: {e}", new_dir.display()))?;
     }
     if !nested {
         // Do not silently accept looser permissions on a legacy profile.
@@ -393,7 +414,10 @@ pub fn rename_in(home: &Path, old: &str, new: &str) -> Result<PathBuf, String> {
         })();
         if let Err(e) = moved {
             undo_dir();
-            return Err(format!("cannot move {} into a private folder: {e}", old_flat.display()));
+            return Err(format!(
+                "cannot move {} into a private folder: {e}",
+                old_flat.display()
+            ));
         }
     }
 
@@ -406,7 +430,9 @@ pub fn rename_in(home: &Path, old: &str, new: &str) -> Result<PathBuf, String> {
     if let Some(updated) = &rewritten {
         if let Err(e) = crate::migration::publish(&new_config, updated, true) {
             undo_move();
-            return Err(format!("cannot update api_key_file for profile `{new}`: {e}"));
+            return Err(format!(
+                "cannot update api_key_file for profile `{new}`: {e}"
+            ));
         }
     }
 
@@ -439,7 +465,9 @@ fn rewrite_key_file_in(
     let Some(value) = doc.get("api_key_file").and_then(toml_edit::Item::as_value) else {
         return Ok(None);
     };
-    let Some(raw) = value.as_str() else { return Ok(None) };
+    let Some(raw) = value.as_str() else {
+        return Ok(None);
+    };
     let expanded = crate::paths::expand_home_in(raw, home);
     // Do not rebase cwd-relative references. Home-prefixed paths can
     // expand to a relative path when NANOPI_HOME itself is relative.
@@ -448,7 +476,9 @@ fn rewrite_key_file_in(
     }
     let expanded = std::path::absolute(expanded).map_err(|_| ())?;
     let old_dir = std::path::absolute(old_dir).map_err(|_| ())?;
-    let Ok(rest) = expanded.strip_prefix(old_dir) else { return Ok(None) };
+    let Ok(rest) = expanded.strip_prefix(old_dir) else {
+        return Ok(None);
+    };
     let target = std::path::absolute(new_dir).map_err(|_| ())?.join(rest);
     // Keep the user's form (`~/.nanopi/profiles/<old>/api_key`, `$HOME/…`,
     // absolute) by swapping the last `profiles<sep><old>` component, and
@@ -461,9 +491,13 @@ fn rewrite_key_file_in(
             boundary.then(|| format!("{}{sep}{new}{}", &raw[..i], &raw[end..]))
         })
     });
-    let replacement = swapped
-        .filter(|s| std::path::absolute(crate::paths::expand_home_in(s, home)).is_ok_and(|p| p == target));
-    let replacement = replacement.as_deref().or_else(|| target.to_str()).ok_or(())?;
+    let replacement = swapped.filter(|s| {
+        std::path::absolute(crate::paths::expand_home_in(s, home)).is_ok_and(|p| p == target)
+    });
+    let replacement = replacement
+        .as_deref()
+        .or_else(|| target.to_str())
+        .ok_or(())?;
     let mut v = toml_edit::Value::from(replacement);
     *v.decor_mut() = value.decor().clone();
     if let Some(item) = doc.get_mut("api_key_file") {
@@ -583,7 +617,9 @@ pub fn current_config_path() -> Option<PathBuf> {
 
 /// Every profile under the current home.
 pub fn list() -> Vec<String> {
-    home().map(|h| list_in(&h)).unwrap_or_else(|| vec![DEFAULT.to_string()])
+    home()
+        .map(|h| list_in(&h))
+        .unwrap_or_else(|| vec![DEFAULT.to_string()])
 }
 
 /// Create a profile under the current home, copying the active
@@ -615,7 +651,10 @@ pub use crate::account::ResolvedEndpoint as Endpoint;
 
 /// Profile-first endpoint resolution for switches. Environment variables are
 /// fallbacks for legacy profiles, not startup overrides.
-pub fn resolve_endpoint(cfg: &Config, env: impl Fn(&str) -> Option<String>) -> Result<Endpoint, String> {
+pub fn resolve_endpoint(
+    cfg: &Config,
+    env: impl Fn(&str) -> Option<String>,
+) -> Result<Endpoint, String> {
     let home = home();
     let name = current();
     if cfg.named_model().is_some() {
@@ -627,9 +666,18 @@ pub fn resolve_endpoint(cfg: &Config, env: impl Fn(&str) -> Option<String>) -> R
 
 /// Same resolution, with explicit roots for callers switching or pinning
 /// a profile before making it current.
-pub fn resolve_endpoint_in(home: &Path, name: &str, cfg: &Config, env: impl Fn(&str) -> Option<String>) -> Result<Endpoint, String> {
+pub fn resolve_endpoint_in(
+    home: &Path,
+    name: &str,
+    cfg: &Config,
+    env: impl Fn(&str) -> Option<String>,
+) -> Result<Endpoint, String> {
     let named = cfg.named_model().is_some();
-    let store = if named { crate::account::AccountStore::load_in(home)? } else { Default::default() };
+    let store = if named {
+        crate::account::AccountStore::load_in(home)?
+    } else {
+        Default::default()
+    };
     store.resolve_profile(name, cfg, env, Default::default())
 }
 

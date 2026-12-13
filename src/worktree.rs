@@ -164,7 +164,9 @@ pub fn create(root: &Path, run: &str, id: &str) -> Result<Worktree, String> {
             git_stderr(&base_output)
         ));
     }
-    let base = String::from_utf8_lossy(&base_output.stdout).trim().to_string();
+    let base = String::from_utf8_lossy(&base_output.stdout)
+        .trim()
+        .to_string();
 
     let branch = format!("nanopi/{run}/{id}");
     let dir_name = format!("{run}-{id}");
@@ -199,11 +201,25 @@ pub fn create(root: &Path, run: &str, id: &str) -> Result<Worktree, String> {
 /// A retry is safe only if git can positively confirm the original HEAD
 /// and no staged, unstaged, untracked, or ignored changes in this checkout.
 pub(crate) fn unchanged(wt: &Worktree) -> bool {
-    let git = |args: &[&str]| Command::new("git").arg("-C").arg(&wt.path).args(args).output().ok()
-        .filter(|o| o.status.success());
-    git(&["rev-parse", "HEAD"]).is_some_and(|o| String::from_utf8_lossy(&o.stdout).trim() == wt.base)
-        && git(&["status", "--porcelain", "--untracked-files=all", "--ignored=matching", "--ignore-submodules=none"])
-            .is_some_and(|o| o.stdout.is_empty())
+    let git = |args: &[&str]| {
+        Command::new("git")
+            .arg("-C")
+            .arg(&wt.path)
+            .args(args)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+    };
+    git(&["rev-parse", "HEAD"])
+        .is_some_and(|o| String::from_utf8_lossy(&o.stdout).trim() == wt.base)
+        && git(&[
+            "status",
+            "--porcelain",
+            "--untracked-files=all",
+            "--ignored=matching",
+            "--ignore-submodules=none",
+        ])
+        .is_some_and(|o| o.stdout.is_empty())
 }
 
 pub const DEFAULT_VERIFY_TIMEOUT: Duration = Duration::from_secs(600);
@@ -232,7 +248,10 @@ impl MergeOptions {
 fn merge_lock(root: &Path) -> Arc<Mutex<()>> {
     static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
     let key = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    let mut map = LOCKS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    let mut map = LOCKS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     map.entry(key).or_default().clone()
 }
 
@@ -272,17 +291,34 @@ pub fn run_verify(command: &str, dir: &Path, timeout: Duration) -> VerifyResult 
         .spawn()
     {
         Ok(c) => c,
-        Err(e) => return VerifyResult { ok: false, detail: format!("cannot spawn verify command: {e}") },
+        Err(e) => {
+            return VerifyResult {
+                ok: false,
+                detail: format!("cannot spawn verify command: {e}"),
+            }
+        }
     };
     let pipe = |r: Option<Box<dyn std::io::Read + Send>>| {
         std::thread::spawn(move || {
             let mut buf = Vec::new();
-            if let Some(mut r) = r { let _ = r.read_to_end(&mut buf); }
+            if let Some(mut r) = r {
+                let _ = r.read_to_end(&mut buf);
+            }
             buf
         })
     };
-    let out = pipe(child.stdout.take().map(|r| Box::new(r) as Box<dyn std::io::Read + Send>));
-    let err = pipe(child.stderr.take().map(|r| Box::new(r) as Box<dyn std::io::Read + Send>));
+    let out = pipe(
+        child
+            .stdout
+            .take()
+            .map(|r| Box::new(r) as Box<dyn std::io::Read + Send>),
+    );
+    let err = pipe(
+        child
+            .stderr
+            .take()
+            .map(|r| Box::new(r) as Box<dyn std::io::Read + Send>),
+    );
     let deadline = Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
@@ -305,14 +341,27 @@ pub fn run_verify(command: &str, dir: &Path, timeout: Duration) -> VerifyResult 
         chars[chars.len().saturating_sub(1500)..].iter().collect()
     };
     match status {
-        Some(s) if s.success() => VerifyResult { ok: true, detail: format!("`{command}` passed") },
-        Some(s) => VerifyResult { ok: false, detail: format!("`{command}` failed ({s}): {tail}") },
-        None => VerifyResult { ok: false, detail: format!("`{command}` timed out after {}s: {tail}", timeout.as_secs()) },
+        Some(s) if s.success() => VerifyResult {
+            ok: true,
+            detail: format!("`{command}` passed"),
+        },
+        Some(s) => VerifyResult {
+            ok: false,
+            detail: format!("`{command}` failed ({s}): {tail}"),
+        },
+        None => VerifyResult {
+            ok: false,
+            detail: format!("`{command}` timed out after {}s: {tail}", timeout.as_secs()),
+        },
     }
 }
 
 fn git_in(dir: &Path, args: &[&str]) -> Result<std::process::Output, String> {
-    Command::new("git").arg("-C").arg(dir).args(args).output()
+    Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
         .map_err(|e| format!("failed to spawn git: {e}"))
 }
 
@@ -329,7 +378,10 @@ fn commit_outstanding(wt: &Worktree, agent_id: &str) -> Result<(), String> {
     if !add.status.success() {
         return Err(format!("git add failed: {}", git_stderr(&add)));
     }
-    let commit = git_in(&wt.path, &["commit", "-m", &format!("nanopi agent {agent_id}")])?;
+    let commit = git_in(
+        &wt.path,
+        &["commit", "-m", &format!("nanopi agent {agent_id}")],
+    )?;
     if !commit.status.success() {
         return Err(format!("git commit failed: {}", git_stderr(&commit)));
     }
@@ -342,7 +394,10 @@ fn commits_ahead(dir: &Path, base: &str, branch: &str) -> Result<u64, String> {
     if !o.status.success() {
         return Err(format!("git rev-list failed: {}", git_stderr(&o)));
     }
-    Ok(String::from_utf8_lossy(&o.stdout).trim().parse().unwrap_or(0))
+    Ok(String::from_utf8_lossy(&o.stdout)
+        .trim()
+        .parse()
+        .unwrap_or(0))
 }
 
 /// Paths with uncommitted tracked changes (staged or not) in the main
@@ -358,9 +413,12 @@ fn dirty_paths(root: &Path) -> Result<Vec<String>, String> {
     }
     // nanopi's own worktrees are never the user's work in progress (they
     // only show up here if one was committed as a gitlink).
-    Ok(String::from_utf8_lossy(&o.stdout).lines().filter_map(|l| l.get(3..))
+    Ok(String::from_utf8_lossy(&o.stdout)
+        .lines()
+        .filter_map(|l| l.get(3..))
         .filter(|p| !p.starts_with(".nanopi/worktrees/"))
-        .map(str::to_string).collect())
+        .map(str::to_string)
+        .collect())
 }
 
 /// git refused to start the merge because of local changes (no merge
@@ -380,15 +438,24 @@ fn dirty_pending(wt: &Worktree) -> Option<WorktreeOutcome> {
         Ok(paths) if paths.is_empty() => None,
         Ok(paths) => {
             let mut shown = paths.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
-            if paths.len() > 5 { shown.push_str(", …"); }
-            Some(pending(wt, format!("main tree has uncommitted changes: {shown}")))
+            if paths.len() > 5 {
+                shown.push_str(", …");
+            }
+            Some(pending(
+                wt,
+                format!("main tree has uncommitted changes: {shown}"),
+            ))
         }
         Err(e) => Some(WorktreeOutcome::Error(e)),
     }
 }
 
 fn pending(wt: &Worktree, detail: impl Into<String>) -> WorktreeOutcome {
-    WorktreeOutcome::Pending { branch: wt.branch.clone(), path: wt.path.clone(), detail: detail.into() }
+    WorktreeOutcome::Pending {
+        branch: wt.branch.clone(),
+        path: wt.path.clone(),
+        detail: detail.into(),
+    }
 }
 
 /// Finish a worktree with the default options (no verify).
@@ -407,7 +474,10 @@ pub fn finish_with(wt: &Worktree, agent_id: &str, opts: &MergeOptions) -> Worktr
 /// Report the verify command's wall time, if it ran, separately from the
 /// surrounding Git work and wait for the repo's merge lock.
 pub(crate) fn finish_with_verify_observer(
-    wt: &Worktree, agent_id: &str, opts: &MergeOptions, verified: impl FnOnce(Duration),
+    wt: &Worktree,
+    agent_id: &str,
+    opts: &MergeOptions,
+    verified: impl FnOnce(Duration),
 ) -> WorktreeOutcome {
     if let Err(e) = commit_outstanding(wt, agent_id) {
         return WorktreeOutcome::Error(e);
@@ -451,20 +521,28 @@ pub fn merge_into_main(wt: &Worktree) -> WorktreeOutcome {
         };
         if merge.status.success() {
             return match remove_worktree_and_branch(wt) {
-                WorktreeOutcome::Removed | WorktreeOutcome::Error(_) => {
-                    WorktreeOutcome::Merged { branch: wt.branch.clone() }
-                }
+                WorktreeOutcome::Removed | WorktreeOutcome::Error(_) => WorktreeOutcome::Merged {
+                    branch: wt.branch.clone(),
+                },
                 other => other,
             };
         }
         let detail = git_stderr(&merge);
-        let detail = if detail.is_empty() { String::from_utf8_lossy(&merge.stdout).trim().to_string() } else { detail };
+        let detail = if detail.is_empty() {
+            String::from_utf8_lossy(&merge.stdout).trim().to_string()
+        } else {
+            detail
+        };
         // Abort whatever merge state resulted (ignored if none started).
         let _ = git_in(&wt.repo_root, &["merge", "--abort"]);
         if blocked_by_local_changes(&detail) {
             return pending(wt, detail);
         }
-        WorktreeOutcome::Conflict { branch: wt.branch.clone(), path: wt.path.clone(), detail }
+        WorktreeOutcome::Conflict {
+            branch: wt.branch.clone(),
+            path: wt.path.clone(),
+            detail,
+        }
     })
 }
 
@@ -477,10 +555,15 @@ pub fn retry(wt: &Worktree, agent_id: &str, opts: &MergeOptions) -> WorktreeOutc
     }
     let head = match git_in(&wt.repo_root, &["rev-parse", "HEAD"]) {
         Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
-        Ok(o) => return WorktreeOutcome::Error(format!("git rev-parse HEAD failed: {}", git_stderr(&o))),
+        Ok(o) => {
+            return WorktreeOutcome::Error(format!("git rev-parse HEAD failed: {}", git_stderr(&o)))
+        }
         Err(e) => return WorktreeOutcome::Error(e),
     };
-    let wt = Worktree { base: head, ..wt.clone() };
+    let wt = Worktree {
+        base: head,
+        ..wt.clone()
+    };
     finish_with(&wt, agent_id, opts)
 }
 
@@ -489,7 +572,11 @@ pub fn retry(wt: &Worktree, agent_id: &str, opts: &MergeOptions) -> WorktreeOutc
 /// before each retry (e.g. the user already ran `/agents merge`); `None`
 /// when it said stop, else the last outcome (still `Pending` on expiry).
 pub fn wait_pending(
-    wt: &Worktree, agent_id: &str, opts: &MergeOptions, deadline: Instant, poll: Duration,
+    wt: &Worktree,
+    agent_id: &str,
+    opts: &MergeOptions,
+    deadline: Instant,
+    poll: Duration,
     keep_going: impl Fn() -> bool,
 ) -> Option<WorktreeOutcome> {
     loop {
@@ -512,13 +599,31 @@ pub fn wait_pending(
 pub fn from_front_matter(worktree: &str, branch: &str) -> Result<Worktree, String> {
     let path = PathBuf::from(worktree);
     let parent = path.parent();
-    let ok = parent.and_then(Path::file_name).is_some_and(|n| n == "worktrees")
-        && parent.and_then(Path::parent).and_then(Path::file_name).is_some_and(|n| n == ".nanopi");
-    if !ok || !branch.starts_with("nanopi/") || branch.contains("..") || branch.chars().any(char::is_whitespace) {
+    let ok = parent
+        .and_then(Path::file_name)
+        .is_some_and(|n| n == "worktrees")
+        && parent
+            .and_then(Path::parent)
+            .and_then(Path::file_name)
+            .is_some_and(|n| n == ".nanopi");
+    if !ok
+        || !branch.starts_with("nanopi/")
+        || branch.contains("..")
+        || branch.chars().any(char::is_whitespace)
+    {
         return Err(format!("not a nanopi worktree: {worktree} ({branch})"));
     }
-    let repo_root = parent.and_then(Path::parent).and_then(Path::parent).unwrap().to_path_buf();
-    Ok(Worktree { path, branch: branch.to_string(), base: String::new(), repo_root })
+    let repo_root = parent
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+        .unwrap()
+        .to_path_buf();
+    Ok(Worktree {
+        path,
+        branch: branch.to_string(),
+        base: String::new(),
+        repo_root,
+    })
 }
 
 /// Verify and reopen an existing kept worktree for continuation. Never
@@ -526,22 +631,34 @@ pub fn from_front_matter(worktree: &str, branch: &str) -> Result<Worktree, Strin
 pub(crate) fn reopen(wt: &Worktree) -> Result<Worktree, String> {
     let git = |cwd: &Path, args: &[&str]| {
         let out = git_in(cwd, args)?;
-        if out.status.success() { Ok(out.stdout) } else { Err(git_stderr(&out)) }
+        if out.status.success() {
+            Ok(out.stdout)
+        } else {
+            Err(git_stderr(&out))
+        }
     };
     let unavailable = || "original worktree is not registered on its recorded branch".to_string();
     let path = wt.path.canonicalize().map_err(|_| unavailable())?;
     let branch = format!("refs/heads/{}", wt.branch);
     let listed = git(&wt.repo_root, &["worktree", "list", "--porcelain", "-z"])?;
-    let registered = listed.split(|b| *b == 0).fold((false, false), |(current, found), field| {
-        if let Some(p) = field.strip_prefix(b"worktree ") {
-            (p == path.to_string_lossy().as_bytes(), found)
-        } else {
-            (current, found || (current && field.strip_prefix(b"branch ") == Some(branch.as_bytes())))
-        }
-    }).1;
+    let registered = listed
+        .split(|b| *b == 0)
+        .fold((false, false), |(current, found), field| {
+            if let Some(p) = field.strip_prefix(b"worktree ") {
+                (p == path.to_string_lossy().as_bytes(), found)
+            } else {
+                (
+                    current,
+                    found || (current && field.strip_prefix(b"branch ") == Some(branch.as_bytes())),
+                )
+            }
+        })
+        .1;
     let checked_out = git(&path, &["symbolic-ref", "HEAD"])?;
-    if !registered || checked_out.strip_suffix(b"\n") != Some(branch.as_bytes())
-        || detect(&path).as_deref() != Some(path.as_path()) {
+    if !registered
+        || checked_out.strip_suffix(b"\n") != Some(branch.as_bytes())
+        || detect(&path).as_deref() != Some(path.as_path())
+    {
         return Err(unavailable());
     }
     let base = git(&wt.repo_root, &["rev-parse", "HEAD"])?;
@@ -552,7 +669,9 @@ pub(crate) fn reopen(wt: &Worktree) -> Result<Worktree, String> {
 /// Name of the branch checked out in the main tree (for the resolver brief).
 pub fn current_branch(root: &Path) -> Option<String> {
     let o = git_in(root, &["rev-parse", "--abbrev-ref", "HEAD"]).ok()?;
-    o.status.success().then(|| String::from_utf8_lossy(&o.stdout).trim().to_string())
+    o.status
+        .success()
+        .then(|| String::from_utf8_lossy(&o.stdout).trim().to_string())
 }
 
 fn remove_worktree_and_branch(wt: &Worktree) -> WorktreeOutcome {
@@ -566,7 +685,9 @@ fn remove_worktree_and_branch(wt: &Worktree) -> WorktreeOutcome {
         .output();
     match remove {
         Ok(o) if o.status.success() => {}
-        Ok(o) => return WorktreeOutcome::Error(format!("worktree remove failed: {}", git_stderr(&o))),
+        Ok(o) => {
+            return WorktreeOutcome::Error(format!("worktree remove failed: {}", git_stderr(&o)))
+        }
         Err(e) => return WorktreeOutcome::Error(format!("failed to spawn git: {e}")),
     }
 

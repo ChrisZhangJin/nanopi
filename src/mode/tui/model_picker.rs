@@ -1,7 +1,11 @@
 use super::*;
 
 /// Bare `/model`: picker over every account's discovered (cached) models.
-pub(super) async fn open_model_picker(term: &mut Term, app: &mut App, agent_slot: &Arc<Mutex<Option<Agent>>>) -> Result<()> {
+pub(super) async fn open_model_picker(
+    term: &mut Term,
+    app: &mut App,
+    agent_slot: &Arc<Mutex<Option<Agent>>>,
+) -> Result<()> {
     let mut items = Vec::new();
     let (current, base_url) = {
         let g = agent_slot.lock().await;
@@ -15,43 +19,94 @@ pub(super) async fn open_model_picker(term: &mut Term, app: &mut App, agent_slot
         let cfg = crate::config::load_config(&app.cwd).unwrap_or_default();
         let latency = crate::provider::latency::snapshot(&home);
         match crate::account::AccountStore::load_in(&home) {
-            Ok(store) => for (id, account) in store.accounts() {
-                let list = crate::discovery::snapshot(&home, id, account);
-                for m in &list.models {
-                    // Speech/image/embedding ids can't drive a chat; still reachable by typing the id.
-                    if !m.is_chat() && !(id == &app.account_id && m.id == current) { continue; }
-                    let Some(reference) = crate::discovery::model_ref(id, &m.id) else { continue; };
-                    let ctx = list.context_window(m).map(crate::models::fmt_tokens).unwrap_or_else(|| "?".into());
-                    let marker = if id == &app.account_id && m.id == current { " · current" } else { "" };
-                    let unavailable = crate::config::disabled_model(&cfg.disabled_models, id, &m.id)
-                        .or_else(|| crate::account_gate::disabled_reason(account, &m.id))
-                        .map(|_| " · disabled".to_string())
-                        .or_else(|| health.block(id, &m.id).map(|_| " · temporarily unavailable".into()))
-                        .unwrap_or_default();
-                    let mut tags = list.metadata(m);
-                    let label = reference.to_string();
-                    if let Some(tier) = cfg.workers.as_ref().and_then(|w| w.tiers.as_ref()).and_then(|tiers| tiers.get(&label)) {
-                        tags.tier = Some(*tier);
+            Ok(store) => {
+                for (id, account) in store.accounts() {
+                    let list = crate::discovery::snapshot(&home, id, account);
+                    for m in &list.models {
+                        // Speech/image/embedding ids can't drive a chat; still reachable by typing the id.
+                        if !m.is_chat() && !(id == &app.account_id && m.id == current) {
+                            continue;
+                        }
+                        let Some(reference) = crate::discovery::model_ref(id, &m.id) else {
+                            continue;
+                        };
+                        let ctx = list
+                            .context_window(m)
+                            .map(crate::models::fmt_tokens)
+                            .unwrap_or_else(|| "?".into());
+                        let marker = if id == &app.account_id && m.id == current {
+                            " · current"
+                        } else {
+                            ""
+                        };
+                        let unavailable =
+                            crate::config::disabled_model(&cfg.disabled_models, id, &m.id)
+                                .or_else(|| crate::account_gate::disabled_reason(account, &m.id))
+                                .map(|_| " · disabled".to_string())
+                                .or_else(|| {
+                                    health
+                                        .block(id, &m.id)
+                                        .map(|_| " · temporarily unavailable".into())
+                                })
+                                .unwrap_or_default();
+                        let mut tags = list.metadata(m);
+                        let label = reference.to_string();
+                        if let Some(tier) = cfg
+                            .workers
+                            .as_ref()
+                            .and_then(|w| w.tiers.as_ref())
+                            .and_then(|tiers| tiers.get(&label))
+                        {
+                            tags.tier = Some(*tier);
+                        }
+                        let metrics = crate::models::picker_metrics(
+                            &m.id,
+                            tags,
+                            latency.get(&label).and_then(|x| x.mean_complete_ms()),
+                        );
+                        items.push(MenuItem::new(
+                            label,
+                            format!(
+                                "{metrics}{marker}{unavailable} · {ctx} ctx · {}",
+                                list.source.as_str()
+                            ),
+                            ModelChoice::Named(reference),
+                        ));
                     }
-                    let metrics = crate::models::picker_metrics(&m.id, tags, latency.get(&label).and_then(|x| x.mean_complete_ms()));
-                    items.push(MenuItem::new(label, format!("{metrics}{marker}{unavailable} · {ctx} ctx · {}", list.source.as_str()), ModelChoice::Named(reference)));
                 }
-            },
+            }
             Err(e) => command_lines(term, [format!("model: {e}")])?,
         }
     }
     // Keep the legacy/CLI account usable even with no named accounts.
     if app.account_id.starts_with('@') {
-        let vendor = crate::vendor::pick_vendor(app.cfg_provider.as_deref(), Some(&base_url), &current);
+        let vendor =
+            crate::vendor::pick_vendor(app.cfg_provider.as_deref(), Some(&base_url), &current);
         let mut active = crate::models::models_for_vendor(vendor.id());
         if !active.iter().any(|m| m.id == current) {
-            let metrics = crate::models::picker_metrics(&current, crate::models::lookup(&current).map_or(crate::models::Tags::EMPTY, |m| m.metadata), None);
-            items.push(MenuItem::new(&current, format!("{metrics} · current"), ModelChoice::Current(current.clone())));
+            let metrics = crate::models::picker_metrics(
+                &current,
+                crate::models::lookup(&current).map_or(crate::models::Tags::EMPTY, |m| m.metadata),
+                None,
+            );
+            items.push(MenuItem::new(
+                &current,
+                format!("{metrics} · current"),
+                ModelChoice::Current(current.clone()),
+            ));
         }
-        items.extend(active.drain(..).map(|m| MenuItem::new(
-            m.id, format!("{}{} · {} ctx", crate::models::picker_metrics(m.id, m.metadata, None), if m.id == current { " · current" } else { "" }, crate::models::fmt_tokens(m.context_window)),
-            ModelChoice::Current(m.id.to_owned()),
-        )));
+        items.extend(active.drain(..).map(|m| {
+            MenuItem::new(
+                m.id,
+                format!(
+                    "{}{} · {} ctx",
+                    crate::models::picker_metrics(m.id, m.metadata, None),
+                    if m.id == current { " · current" } else { "" },
+                    crate::models::fmt_tokens(m.context_window)
+                ),
+                ModelChoice::Current(m.id.to_owned()),
+            )
+        }));
     }
     app.model_picker = Some(MenuState::new(items).with_free_text());
     Ok(())
@@ -65,26 +120,59 @@ pub(super) async fn refresh_models(term: &mut Term, id: Option<&str>) -> Result<
         let home = crate::paths::nanopi_home().ok_or("cannot resolve ~/.nanopi")?;
         let store = AccountStore::load_in(&home)?;
         let lists = discovery::refresh_accounts(&home, &store, id, true).await?;
-        if lists.is_empty() { return Ok(vec!["model refresh: no accounts configured".into()]); }
-        Ok(lists.iter().map(|l| match &l.diagnostic {
-            Some(note) => format!("[refreshed {} · {} · {} models · {note}]", l.account, l.source.as_str(), l.models.len()),
-            None => format!("[refreshed {} · {} · {} models]", l.account, l.source.as_str(), l.models.len()),
-        }).collect())
-    }.await;
-    command_lines(term, result.unwrap_or_else(|e| vec![format!("model refresh: {e}")]))
+        if lists.is_empty() {
+            return Ok(vec!["model refresh: no accounts configured".into()]);
+        }
+        Ok(lists
+            .iter()
+            .map(|l| match &l.diagnostic {
+                Some(note) => format!(
+                    "[refreshed {} · {} · {} models · {note}]",
+                    l.account,
+                    l.source.as_str(),
+                    l.models.len()
+                ),
+                None => format!(
+                    "[refreshed {} · {} · {} models]",
+                    l.account,
+                    l.source.as_str(),
+                    l.models.len()
+                ),
+            })
+            .collect())
+    }
+    .await;
+    command_lines(
+        term,
+        result.unwrap_or_else(|e| vec![format!("model refresh: {e}")]),
+    )
 }
 
-pub(super) fn picked_endpoint(choice: ModelChoice, app: &App, a: &Agent) -> std::result::Result<crate::account::ResolvedEndpoint, String> {
+pub(super) fn picked_endpoint(
+    choice: ModelChoice,
+    app: &App,
+    a: &Agent,
+) -> std::result::Result<crate::account::ResolvedEndpoint, String> {
     use crate::account::{AccountStore, ModelRef, ResolvedEndpoint};
     let current = |model: String| {
-        if model.is_empty() || model == "*" || model.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        if model.is_empty()
+            || model == "*"
+            || model.chars().any(|c| c.is_control() || c.is_whitespace())
+        {
             return Err("expected a model id or account/model".into());
         }
         Ok(ResolvedEndpoint {
-            account_id: app.account_id.clone(), model, base_url: a.base_url.clone(), api_key: a.api_key.clone(),
+            account_id: app.account_id.clone(),
+            model,
+            base_url: a.base_url.clone(),
+            api_key: a.api_key.clone(),
             api_kind: app.api_kind.map(|k| match k {
-                crate::provider::ApiKind::Openai => "openai".into(), crate::provider::ApiKind::Anthropic => "anthropic".into(),
-            }), provider: app.cfg_provider.clone(), inline_think_tags: app.inline_think_tags, legacy_inline_key: false,
+                crate::provider::ApiKind::Openai => "openai".into(),
+                crate::provider::ApiKind::Anthropic => "anthropic".into(),
+            }),
+            provider: app.cfg_provider.clone(),
+            inline_think_tags: app.inline_think_tags,
+            legacy_inline_key: false,
         })
     };
     let (reference, store) = match choice {
@@ -94,18 +182,31 @@ pub(super) fn picked_endpoint(choice: ModelChoice, app: &App, a: &Agent) -> std:
             (reference, AccountStore::load_in(&home)?)
         }
         ModelChoice::Raw(model) => {
-            let Some((first, _)) = model.split_once('/') else { return current(model); };
-            let Some(home) = crate::paths::nanopi_home() else { return current(model); };
+            let Some((first, _)) = model.split_once('/') else {
+                return current(model);
+            };
+            let Some(home) = crate::paths::nanopi_home() else {
+                return current(model);
+            };
             let store = AccountStore::load_in(&home)?;
             // An unrecognized prefix is a raw provider ID (e.g. org/model).
-            if !store.accounts().contains_key(first) { return current(model); }
+            if !store.accounts().contains_key(first) {
+                return current(model);
+            }
             (model.parse::<ModelRef>()?, store)
         }
     };
     let mut ep = store.resolve_model(&reference, &app.account_id, |k| std::env::var(k).ok())?;
     // Globally disabled accounts/models (accounts.toml) cannot be switched to.
-    if let Some(why) = store.accounts().get(&ep.account_id).and_then(|acc| crate::account_gate::disabled_reason(acc, &ep.model)) {
-        return Err(format!("{}: {why} in accounts.toml", crate::worker_routing::model_label(&ep.account_id, &ep.model)));
+    if let Some(why) = store
+        .accounts()
+        .get(&ep.account_id)
+        .and_then(|acc| crate::account_gate::disabled_reason(acc, &ep.model))
+    {
+        return Err(format!(
+            "{}: {why} in accounts.toml",
+            crate::worker_routing::model_label(&ep.account_id, &ep.model)
+        ));
     }
     ep.inline_think_tags = app.inline_think_tags;
     Ok(ep)
@@ -125,16 +226,31 @@ impl ModelProbe {
 }
 
 impl Drop for ModelProbe {
-    fn drop(&mut self) { self.task.abort(); }
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 
 pub(super) fn model_probe_label(endpoint: &crate::account::ResolvedEndpoint) -> String {
-    fit_width(&agents_strip::sanitize(&crate::worker_routing::model_label(&endpoint.account_id, &endpoint.model)), 80)
+    fit_width(
+        &agents_strip::sanitize(&crate::worker_routing::model_label(
+            &endpoint.account_id,
+            &endpoint.model,
+        )),
+        80,
+    )
 }
 
-pub(super) async fn apply_ready_model_probe(app: &mut App, agent: &mut Agent) -> Option<(String, std::result::Result<(), String>)> {
-    if app.status == Status::Streaming || compacting(app)
-        || !app.model_probe.as_ref().is_some_and(|p| p.task.is_finished())
+pub(super) async fn apply_ready_model_probe(
+    app: &mut App,
+    agent: &mut Agent,
+) -> Option<(String, std::result::Result<(), String>)> {
+    if app.status == Status::Streaming
+        || compacting(app)
+        || !app
+            .model_probe
+            .as_ref()
+            .is_some_and(|p| p.task.is_finished())
     {
         return None;
     }
@@ -142,7 +258,9 @@ pub(super) async fn apply_ready_model_probe(app: &mut App, agent: &mut Agent) ->
     let label = model_probe_label(&probe.endpoint);
     // No network wait here: the task is finished and only the most recent
     // selection is still in the slot.
-    let outcome = (&mut probe.task).await.unwrap_or_else(|_| Err("probe stopped".into()));
+    let outcome = (&mut probe.task)
+        .await
+        .unwrap_or_else(|_| Err("probe stopped".into()));
     if outcome.is_ok() {
         swap_endpoint(app, agent, &probe.endpoint);
         retarget_worker_routing(app, Some(agent), Some(&probe.endpoint));
@@ -150,10 +268,22 @@ pub(super) async fn apply_ready_model_probe(app: &mut App, agent: &mut Agent) ->
     Some((label, outcome))
 }
 
-pub(super) async fn finish_model_probe(term: &mut Term, app: &mut App, agent_slot: &Arc<Mutex<Option<Agent>>>) -> Result<()> {
-    if !app.model_probe.as_ref().is_some_and(|p| p.task.is_finished()) { return Ok(()); }
+pub(super) async fn finish_model_probe(
+    term: &mut Term,
+    app: &mut App,
+    agent_slot: &Arc<Mutex<Option<Agent>>>,
+) -> Result<()> {
+    if !app
+        .model_probe
+        .as_ref()
+        .is_some_and(|p| p.task.is_finished())
+    {
+        return Ok(());
+    }
     let mut slot = agent_slot.lock().await;
-    let Some(agent) = slot.as_mut() else { return Ok(()); };
+    let Some(agent) = slot.as_mut() else {
+        return Ok(());
+    };
     match apply_ready_model_probe(app, agent).await {
         Some((label, Ok(()))) => command_lines(term, [format!("[probe passed · session model → {label}] Use /profile edit to change the saved profile.")])?,
         Some((label, Err(reason))) => goal_line(term, &format!("[probe failed · {label}: {reason}] Current model unchanged."), Color::Yellow)?,
@@ -162,23 +292,52 @@ pub(super) async fn finish_model_probe(term: &mut Term, app: &mut App, agent_slo
     redraw(term, app)
 }
 
-pub(super) fn session_provider(app: &App, base_url: &str, api_key: &str, model: &str) -> Box<dyn crate::agent::loop_::Provider> {
+pub(super) fn session_provider(
+    app: &App,
+    base_url: &str,
+    api_key: &str,
+    model: &str,
+) -> Box<dyn crate::agent::loop_::Provider> {
     let vendor = crate::vendor::pick_vendor(app.cfg_provider.as_deref(), Some(base_url), model);
-    let prompt_cache = crate::account::prompt_cache_override(crate::paths::nanopi_home().as_deref(), &app.account_id);
-    let provider = crate::provider::build(app.api_kind, base_url, api_key, model, Some(vendor), app.inline_think_tags, prompt_cache);
-    crate::provider::latency::wrap(provider, crate::paths::nanopi_home(), &app.account_id, model)
+    let prompt_cache = crate::account::prompt_cache_override(
+        crate::paths::nanopi_home().as_deref(),
+        &app.account_id,
+    );
+    let provider = crate::provider::build(
+        app.api_kind,
+        base_url,
+        api_key,
+        model,
+        Some(vendor),
+        app.inline_think_tags,
+        prompt_cache,
+    );
+    crate::provider::latency::wrap(
+        provider,
+        crate::paths::nanopi_home(),
+        &app.account_id,
+        model,
+    )
 }
 
 pub(super) fn swap_endpoint(app: &mut App, a: &mut Agent, ep: &crate::account::ResolvedEndpoint) {
     app.model_probe = None; // profile/endpoint changes supersede pending probes
     if a.model != ep.model || app.account_id != ep.account_id {
         let qualify = |account: &str, model: &str| {
-            if account.starts_with('@') { model.into() } else { format!("{account}/{model}") }
+            if account.starts_with('@') {
+                model.into()
+            } else {
+                format!("{account}/{model}")
+            }
         };
-        let _ = crate::session::append_entry(&a.session_path, &crate::session::SessionEntry::ModelChange {
-            timestamp: crate::util::time::now_iso8601(),
-            from: qualify(&app.account_id, &a.model), to: qualify(&ep.account_id, &ep.model),
-        });
+        let _ = crate::session::append_entry(
+            &a.session_path,
+            &crate::session::SessionEntry::ModelChange {
+                timestamp: crate::util::time::now_iso8601(),
+                from: qualify(&app.account_id, &a.model),
+                to: qualify(&ep.account_id, &ep.model),
+            },
+        );
     }
     app.api_kind = crate::provider::ApiKind::from_config_opt(ep.api_kind.as_deref());
     app.cfg_provider = ep.provider.clone();
@@ -197,7 +356,11 @@ pub(super) fn swap_endpoint(app: &mut App, a: &mut Agent, ep: &crate::account::R
     // A session-only selection never rewrites profile settings.
 }
 
-pub(super) fn refresh_worker_routing(home: &std::path::Path, cfg: &crate::config::Config, ep: &crate::account::ResolvedEndpoint) {
+pub(super) fn refresh_worker_routing(
+    home: &std::path::Path,
+    cfg: &crate::config::Config,
+    ep: &crate::account::ResolvedEndpoint,
+) {
     let store = crate::account::AccountStore::load_in(home).unwrap_or_default();
     crate::tool::agent::update_launch_spec(|s| {
         s.configure(home, store, cfg, ep.clone());

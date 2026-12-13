@@ -41,12 +41,22 @@ pub(super) fn parse_item(it: &Value, prefix: &str) -> Result<AgentItem, String> 
             for x in arr {
                 match x.as_str().map(str::trim).filter(|s| !s.is_empty()) {
                     Some(s) => v.push(s.to_string()),
-                    None => return Err(format!("`{}` must be an array of non-empty strings", errkey(prefix, "scope"))),
+                    None => {
+                        return Err(format!(
+                            "`{}` must be an array of non-empty strings",
+                            errkey(prefix, "scope")
+                        ))
+                    }
                 }
             }
             v
         }
-        Some(_) => return Err(format!("`{}` must be an array of strings", errkey(prefix, "scope"))),
+        Some(_) => {
+            return Err(format!(
+                "`{}` must be an array of strings",
+                errkey(prefix, "scope")
+            ))
+        }
     };
     let tools = match it.get("tools") {
         None | Some(Value::Null) => None,
@@ -315,7 +325,13 @@ pub(super) const DENIED_TOOLS: &[&str] = &["agent", "subagent"];
 /// Main-process-only control tools (CTL-02/03/04): never valid as an
 /// inline `tools` override and never passed to a child's `--tools`
 /// (T-04-06). Checked case-insensitively, same as [`DENIED_TOOLS`].
-pub(crate) const CONTROL_TOOLS: &[&str] = &["send_message", "stop_agent", "list_agents", "pause_agent", "resume_agent"];
+pub(crate) const CONTROL_TOOLS: &[&str] = &[
+    "send_message",
+    "stop_agent",
+    "list_agents",
+    "pause_agent",
+    "resume_agent",
+];
 
 /// Canonicalize and validate an inline `tools` override before spawn
 /// (D-04). Rejects deny-listed names (`agent`/`subagent`, elevation of
@@ -335,7 +351,10 @@ pub(super) fn validate_tools(tools: &[String]) -> Result<Vec<String>, String> {
 
 /// [`validate_tools`] with the MCP names that exist given explicitly,
 /// which is what lets it stay pure and be tested without a live channel.
-pub(super) fn validate_tools_with(tools: &[String], mcp_available: &[String]) -> Result<Vec<String>, String> {
+pub(super) fn validate_tools_with(
+    tools: &[String],
+    mcp_available: &[String],
+) -> Result<Vec<String>, String> {
     let registry = crate::tool::ToolRegistry::standard();
     let allowed: Vec<String> = registry
         .names()
@@ -369,7 +388,11 @@ pub(super) fn validate_tools_with(tools: &[String], mcp_available: &[String]) ->
             // Re-check the deny-list on the *canonical* name — canonicalization
             // can fold a mangled name (e.g. "agent_tool") back onto a denied
             // literal ("agent"), and that must still be denied.
-            Some(canonical) if DENIED_TOOLS.iter().any(|d| d.eq_ignore_ascii_case(&canonical)) => {
+            Some(canonical)
+                if DENIED_TOOLS
+                    .iter()
+                    .any(|d| d.eq_ignore_ascii_case(&canonical)) =>
+            {
                 bad.push(t.clone());
             }
             Some(canonical) => {
@@ -477,7 +500,11 @@ pub(super) fn build_item_config(
         is_builtin,
         item.role.as_deref(),
         item.tools.clone(),
-        if l.spec.routing.is_none() { item.model.as_deref() } else { None },
+        if l.spec.routing.is_none() {
+            item.model.as_deref()
+        } else {
+            None
+        },
     );
     // Pre-spawn validation (D-04/D-05): only for inline overrides — an
     // agent file's own tools/model are unchanged behaviour (DYN-03).
@@ -488,7 +515,9 @@ pub(super) fn build_item_config(
         }
     }
     if let (Some(_), Some(routing)) = (&item.model, &l.spec.routing) {
-        let policy = routing.preference.map_or("fixed worker default", |p| p.label());
+        let policy = routing
+            .preference
+            .map_or("fixed worker default", |p| p.label());
         return Err(soft_error(format!(
             "`model` is not accepted: the active profile ({policy}) selects worker models. \
              Omit it; pin a model with [workers.overrides] or an agent file's `model:`."
@@ -496,7 +525,11 @@ pub(super) fn build_item_config(
     }
     if let Some(model) = item.model.as_ref().filter(|_| l.spec.routing.is_none()) {
         let vendor = l.spec.parent.as_ref().map(|p| p.vendor());
-        if let Err(e) = validate_legacy_model(model, l.spec.parent.as_ref().map(|p| p.model.as_str()), vendor.as_ref().map(|v| v.id())) {
+        if let Err(e) = validate_legacy_model(
+            model,
+            l.spec.parent.as_ref().map(|p| p.model.as_str()),
+            vendor.as_ref().map(|v| v.id()),
+        ) {
             return Err(soft_error(e));
         }
     }

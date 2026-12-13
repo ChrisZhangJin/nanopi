@@ -19,8 +19,14 @@ pub(super) struct DetachedWait {
 }
 
 impl DetachedWait {
-    pub(super) fn new(rx: tokio::sync::oneshot::Receiver<Finished>, reg: &Arc<AgentRegistry>) -> Self {
-        Self { rx: Some(rx), reg: Arc::clone(reg) }
+    pub(super) fn new(
+        rx: tokio::sync::oneshot::Receiver<Finished>,
+        reg: &Arc<AgentRegistry>,
+    ) -> Self {
+        Self {
+            rx: Some(rx),
+            reg: Arc::clone(reg),
+        }
     }
 
     pub(super) async fn result(mut self) -> ToolOutput {
@@ -106,18 +112,32 @@ pub(super) fn spawn_tracked(
         };
         let report_path = dir_task.join("report.md");
         let text = std::fs::read_to_string(&report_path).unwrap_or_default();
-        let text = if let Some(ep) = &endpoint { redact(&text, ep) } else { text };
+        let text = if let Some(ep) = &endpoint {
+            redact(&text, ep)
+        } else {
+            text
+        };
         let capped = cap_report(text, &report_path);
-        let notes = out.as_ref().and_then(|out| out.metadata.as_ref())
+        let notes = out
+            .as_ref()
+            .and_then(|out| out.metadata.as_ref())
             .and_then(|meta| meta["route_notes"].as_array());
-        let routed_report = notes.and(out.as_ref()).map(|out| cap_report(out.content.clone(), &report_path));
-        let entry = AgentRegistry::report_entry(&id_task, final_state, routed_report.as_deref().unwrap_or(&capped));
+        let routed_report = notes
+            .and(out.as_ref())
+            .map(|out| cap_report(out.content.clone(), &report_path));
+        let entry = AgentRegistry::report_entry(
+            &id_task,
+            final_state,
+            routed_report.as_deref().unwrap_or(&capped),
+        );
         match reply {
             Some(tx) => {
                 let out = out.unwrap_or_else(|| ToolOutput {
                     content: format!("[agent {id_task} stopped]\n\n{capped}"),
                     is_error: true,
-                    metadata: Some(json!({"agent_id": id_task, "agent_dir": dir_task.to_string_lossy()})),
+                    metadata: Some(
+                        json!({"agent_id": id_task, "agent_dir": dir_task.to_string_lossy()}),
+                    ),
                     images: Vec::new(),
                 });
                 if let Err(f) = tx.send(Finished { out, entry }) {
@@ -135,25 +155,35 @@ pub(super) fn spawn_tracked(
 /// tend to keep the turn open and poll (`list_agents`, `bash sleep`),
 /// which blocks the foreground conversation the dispatch was meant to
 /// free up.
-pub(super) const BACKGROUND_NOTE: &str = "The agent is running in the background. Its report will be \
+pub(super) const BACKGROUND_NOTE: &str =
+    "The agent is running in the background. Its report will be \
 added to the conversation automatically when it finishes. Do not wait, poll list_agents, \
 or sleep for it: tell the user it has started and end your turn.";
 
 /// Parent-written dispatch record, separate from the lossy brief.
 pub(super) const TOOLS_RECORD: &str = "tools.json";
 
-pub(super) fn persist_tools(dir: &Path, tools: &[String], endpoint: Option<&ResolvedEndpoint>, program: &ChildProgram) -> std::io::Result<()> {
-    write_private(&dir.join(TOOLS_RECORD), &json!({
-        "tools": tools,
-        "account": endpoint.map(|ep| &ep.account_id),
-        "model": endpoint.map(|ep| &ep.model),
-        // The exact executable (plus leading args) this dispatch ran.
-        // A continuation re-invokes exactly this, never `current_exe()`:
-        // an embedding or test harness supplies its own program, and
-        // there `current_exe()` is not `nanopi` at all.
-        "program": program.program.to_string_lossy(),
-        "leading_args": program.leading_args,
-    }).to_string())
+pub(super) fn persist_tools(
+    dir: &Path,
+    tools: &[String],
+    endpoint: Option<&ResolvedEndpoint>,
+    program: &ChildProgram,
+) -> std::io::Result<()> {
+    write_private(
+        &dir.join(TOOLS_RECORD),
+        &json!({
+            "tools": tools,
+            "account": endpoint.map(|ep| &ep.account_id),
+            "model": endpoint.map(|ep| &ep.model),
+            // The exact executable (plus leading args) this dispatch ran.
+            // A continuation re-invokes exactly this, never `current_exe()`:
+            // an embedding or test harness supplies its own program, and
+            // there `current_exe()` is not `nanopi` at all.
+            "program": program.program.to_string_lossy(),
+            "leading_args": program.leading_args,
+        })
+        .to_string(),
+    )
 }
 
 /// The child program recorded by the original dispatch, when the record
@@ -171,76 +201,134 @@ pub(super) fn recorded_program(record: &Value) -> Option<ChildProgram> {
         .iter()
         .map(|a| a.as_str().map(str::to_string))
         .collect::<Option<Vec<String>>>()?;
-    Some(ChildProgram { program: program.into(), leading_args })
+    Some(ChildProgram {
+        program: program.into(),
+        leading_args,
+    })
 }
 
 /// An adopted worker's allowlist must agree with the complete original
 /// record. Neither file is a source of MCP authority.
 pub(super) fn recover_tools(record: &Value, brief_tools: &str) -> Option<Vec<String>> {
     let tools: Vec<String> = serde_json::from_value(record.get("tools")?.clone()).ok()?;
-    let rendered = if tools.is_empty() { "(all)".into() } else { tools.join(", ") };
+    let rendered = if tools.is_empty() {
+        "(all)".into()
+    } else {
+        tools.join(", ")
+    };
     (rendered == brief_tools).then_some(tools)
 }
 
 /// Continue only the recorded route and privileges. In particular, never
 /// call the fresh route selector with an existing transcript.
-pub(crate) fn prepare_continue(l: &Launcher, id: &str, dir: &Path, _cwd: &Path) -> Result<PreparedRun, String> {
-    prepare_continue_with_channel(l, id, dir, #[cfg(unix)] crate::mcp::ipc::global())
+pub(crate) fn prepare_continue(
+    l: &Launcher,
+    id: &str,
+    dir: &Path,
+    _cwd: &Path,
+) -> Result<PreparedRun, String> {
+    prepare_continue_with_channel(
+        l,
+        id,
+        dir,
+        #[cfg(unix)]
+        crate::mcp::ipc::global(),
+    )
 }
 
 pub(super) fn prepare_continue_with_channel(
-    l: &Launcher, id: &str, dir: &Path,
+    l: &Launcher,
+    id: &str,
+    dir: &Path,
     #[cfg(unix)] server: Option<Arc<crate::mcp::ipc::IpcServer>>,
 ) -> Result<PreparedRun, String> {
     let error = |why: &str| format!("Cannot continue agent {id}: {why}");
-    let original = dir.ancestors().nth(4).filter(|p| !p.as_os_str().is_empty())
+    let original = dir
+        .ancestors()
+        .nth(4)
+        .filter(|p| !p.as_os_str().is_empty())
         .ok_or_else(|| error("original project directory unavailable"))?;
-    let original = original.canonicalize().map_err(|_| error("original project directory unavailable"))?;
+    let original = original
+        .canonicalize()
+        .map_err(|_| error("original project directory unavailable"))?;
     let original = original.as_path();
-    let brief = std::fs::read_to_string(dir.join("brief.md")).map_err(|_| error("original brief unavailable"))?;
+    let brief = std::fs::read_to_string(dir.join("brief.md"))
+        .map_err(|_| error("original brief unavailable"))?;
     if brief.lines().next() != Some("---") || !brief.lines().skip(1).any(|line| line == "---") {
         return Err(error("invalid original brief"));
     }
     let fields = crate::agent::brief::parse_front_matter(&brief);
     let get = |key: &str| -> Result<Option<&str>, String> {
-        let mut values = fields.iter().filter(|(k, _)| k == key).map(|(_, v)| v.as_str());
+        let mut values = fields
+            .iter()
+            .filter(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str());
         let first = values.next();
-        if values.next().is_some() { return Err(error("ambiguous original dispatch record")); }
+        if values.next().is_some() {
+            return Err(error("ambiguous original dispatch record"));
+        }
         Ok(first)
     };
     if get("id")? != Some(id) || get("parent")? != Some(l.registry.run_id()) {
-        return Err(error("original dispatch record does not match this agent and run"));
+        return Err(error(
+            "original dispatch record does not match this agent and run",
+        ));
     }
     let live_tools = l.registry.recorded_agent_tools(id);
     // The parent-written dispatch record (tools.json), read once: the
     // privileges check below and the program the original dispatch ran
     // both come from it. Missing or malformed is not fatal here — the
     // `live_tools` path only needs it for the program.
-    let record: Option<Value> = std::fs::read(dir.join(TOOLS_RECORD)).ok()
+    let record: Option<Value> = std::fs::read(dir.join(TOOLS_RECORD))
+        .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok());
     // A continuation re-invokes exactly the program the first attempt
     // ran. `l.program` is only a fallback for records written before the
     // program was recorded: defaulting to `current_exe()` would run
     // whatever binary happens to be executing — a test harness or an
     // embedding, where that is not `nanopi` at all.
-    let program = record.as_ref().and_then(recorded_program).unwrap_or_else(|| l.program.clone());
-    let entry = l.registry.snapshot().into_iter().find(|e| e.id == id && e.dir == dir);
+    let program = record
+        .as_ref()
+        .and_then(recorded_program)
+        .unwrap_or_else(|| l.program.clone());
+    let entry = l
+        .registry
+        .snapshot()
+        .into_iter()
+        .find(|e| e.id == id && e.dir == dir);
     let route = entry.as_ref().map(|e| &e.route);
     let (account, model) = if live_tools.is_some() {
-        (route.and_then(|r| r.account.as_deref()), route.and_then(|r| r.model.as_deref()))
+        (
+            route.and_then(|r| r.account.as_deref()),
+            route.and_then(|r| r.model.as_deref()),
+        )
     } else {
         (get("account")?, get("model")?)
     };
-    let (Some(account), Some(model)) = (account.filter(|s| !s.is_empty()), model.filter(|s| !s.is_empty() && *s != "(inherit)")) else {
+    let (Some(account), Some(model)) = (
+        account.filter(|s| !s.is_empty()),
+        model.filter(|s| !s.is_empty() && *s != "(inherit)"),
+    ) else {
         return Err(error("original account/model not recorded"));
     };
-    let parent = l.spec.parent.as_ref().ok_or_else(|| error("no active worker endpoint"))?;
+    let parent = l
+        .spec
+        .parent
+        .as_ref()
+        .ok_or_else(|| error("no active worker endpoint"))?;
     let restriction = crate::config::project_worker_pool(original)?;
     let endpoint = if let Some(routing) = &l.spec.routing {
-        routing.resume(parent, account, model, restriction.as_ref(), |k| std::env::var(k).ok())
+        routing
+            .resume(parent, account, model, restriction.as_ref(), |k| {
+                std::env::var(k).ok()
+            })
             .map_err(|_| error("original account/model is not available in the active pool"))?
-    } else if parent.account_id == account && parent.model == model
-        && restriction.as_ref().is_none_or(|r| r.allows_model(account, model, &parent.account_id)) {
+    } else if parent.account_id == account
+        && parent.model == model
+        && restriction
+            .as_ref()
+            .is_none_or(|r| r.allows_model(account, model, &parent.account_id))
+    {
         parent.clone()
     } else {
         return Err(error("original account/model is not the active endpoint"));
@@ -254,16 +342,23 @@ pub(super) fn prepare_continue_with_channel(
     let tools = match live_tools {
         Some(ref tools) => tools.clone(),
         None => {
-            let record = record.as_ref().ok_or_else(|| error("original tool privileges cannot be confirmed"))?;
+            let record = record
+                .as_ref()
+                .ok_or_else(|| error("original tool privileges cannot be confirmed"))?;
             let tools = recover_tools(record, get("tools")?.unwrap_or_default())
                 .ok_or_else(|| error("original tool privileges cannot be confirmed"))?;
-            if record["account"].as_str() != Some(account) || record["model"].as_str() != Some(model) {
+            if record["account"].as_str() != Some(account)
+                || record["model"].as_str() != Some(model)
+            {
                 return Err(error("original account/model cannot be confirmed"));
             }
             if tools.iter().any(|t| crate::mcp::proxy::is_mcp_name(t)) {
-                return Err(error("MCP grants do not carry over between processes; dispatch a new agent"));
+                return Err(error(
+                    "MCP grants do not carry over between processes; dispatch a new agent",
+                ));
             }
-            validate_tools_with(&tools, &[]).map_err(|_| error("original tools are no longer available"))?
+            validate_tools_with(&tools, &[])
+                .map_err(|_| error("original tools are no longer available"))?
         }
     };
     let mcp = McpAccess::for_tools(&tools);
@@ -273,8 +368,10 @@ pub(super) fn prepare_continue_with_channel(
     let worktree = match l.registry.original_worktree(id) {
         Some(worktree) => worktree,
         None => match (get("worktree")?, get("branch")?) {
-            (Some(path), Some(branch)) => Some(crate::worktree::from_front_matter(path, branch)
-                .map_err(|_| error("invalid original worktree record"))?),
+            (Some(path), Some(branch)) => Some(
+                crate::worktree::from_front_matter(path, branch)
+                    .map_err(|_| error("invalid original worktree record"))?,
+            ),
             (None, None) if get("worktree_outcome")?.is_none() => None,
             _ => return Err(error("incomplete original worktree record")),
         },
@@ -286,7 +383,8 @@ pub(super) fn prepare_continue_with_channel(
         let expected = format!("{}-{id}", l.registry.run_id());
         if wt.path.file_name().and_then(|n| n.to_str()) != Some(&expected)
             || wt.branch != format!("nanopi/{}/{id}", l.registry.run_id())
-            || crate::worktree::detect(original).as_deref() != Some(wt.repo_root.as_path()) {
+            || crate::worktree::detect(original).as_deref() != Some(wt.repo_root.as_path())
+        {
             return Err(error("worktree does not match the original dispatch"));
         }
     }
@@ -296,37 +394,72 @@ pub(super) fn prepare_continue_with_channel(
     // the brief. Refuse a moved endpoint even if its account id was reused.
     match std::fs::symlink_metadata(&transcript) {
         Ok(meta) if meta.is_file() && meta.len() > 0 => {
-            let (header, entries) = read_attempt(&transcript).map_err(|_| error("invalid original transcript"))?;
-            if header.model != model || header.base_url != endpoint.base_url || header.cwd != child_cwd
-                || entries.iter().any(|e| matches!(e, crate::session::SessionEntry::ModelChange { .. })) {
-                return Err(error("original transcript endpoint or cwd does not match the authorized route"));
+            let (header, entries) =
+                read_attempt(&transcript).map_err(|_| error("invalid original transcript"))?;
+            if header.model != model
+                || header.base_url != endpoint.base_url
+                || header.cwd != child_cwd
+                || entries
+                    .iter()
+                    .any(|e| matches!(e, crate::session::SessionEntry::ModelChange { .. }))
+            {
+                return Err(error(
+                    "original transcript endpoint or cwd does not match the authorized route",
+                ));
             }
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound && live_tools.is_some() => {},
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && live_tools.is_some() => {}
         _ => return Err(error("original transcript cannot be confirmed")),
     }
     if !mcp.available() {
         return Err(error("original MCP grants are unavailable"));
     }
-    let worktree = worktree.as_ref().map(crate::worktree::reopen).transpose()
-        .map_err(|_| error("original worktree is unavailable or no longer on its recorded branch"))?;
+    let worktree = worktree
+        .as_ref()
+        .map(crate::worktree::reopen)
+        .transpose()
+        .map_err(|_| {
+            error("original worktree is unavailable or no longer on its recorded branch")
+        })?;
     let child_cwd = worktree.as_ref().map_or(original, |wt| wt.path.as_path());
     let plan = WorkerPlan {
-        spec: l.spec.clone(), program, cwd: original.to_path_buf(),
-        tools, needs: BriefNeeds::new("", ""), fallbacks: Vec::new(), attempt: 1,
+        spec: l.spec.clone(),
+        program,
+        cwd: original.to_path_buf(),
+        tools,
+        needs: BriefNeeds::new("", ""),
+        fallbacks: Vec::new(),
+        attempt: 1,
     };
     let remaining = l.registry.remaining_tokens(&l.spec.budget, account, model);
     let command = plan.command(&endpoint, dir, child_cwd, id, remaining);
     let round = l.spec.fast_round_check().and_then(|check| {
-        let repo = worktree.as_ref().map(|wt| wt.repo_root.clone()).or_else(|| crate::worktree::detect(original))?;
-        let lease = crate::tool::fast_rounds::Lease::begin(&repo, check, Some(&l.registry).cloned());
-        Some(if worktree.is_none() && tools_can_write(&plan.tools) { lease.watch_tree(dir) } else { lease })
+        let repo = worktree
+            .as_ref()
+            .map(|wt| wt.repo_root.clone())
+            .or_else(|| crate::worktree::detect(original))?;
+        let lease =
+            crate::tool::fast_rounds::Lease::begin(&repo, check, Some(&l.registry).cloned());
+        Some(if worktree.is_none() && tools_can_write(&plan.tools) {
+            lease.watch_tree(dir)
+        } else {
+            lease
+        })
     });
     Ok(PreparedRun {
-        id: id.to_string(), dir: dir.to_path_buf(), command, endpoint: Some(endpoint),
-        policy: l.spec.clone(), plan: Some(plan), route_note: None, route_meta: None,
-        timeout: l.spec.limits.timeout, round,
-        worktree, mcp, continuation: true,
+        id: id.to_string(),
+        dir: dir.to_path_buf(),
+        command,
+        endpoint: Some(endpoint),
+        policy: l.spec.clone(),
+        plan: Some(plan),
+        route_note: None,
+        route_meta: None,
+        timeout: l.spec.limits.timeout,
+        round,
+        worktree,
+        mcp,
+        continuation: true,
     })
 }
 
@@ -383,7 +516,11 @@ pub(crate) fn spawn_continue_background(reg: &Arc<AgentRegistry>, prepared: Prep
             reg_task.set_state(&id_task, final_state);
         }
         let text = std::fs::read_to_string(&report_path).unwrap_or_default();
-        let text = if let Some(ep) = &endpoint { redact(&text, ep) } else { text };
+        let text = if let Some(ep) = &endpoint {
+            redact(&text, ep)
+        } else {
+            text
+        };
         let capped = cap_report(failure.unwrap_or(text), &report_path);
         reg_task.push_report(&id_task, final_state, &capped);
     });

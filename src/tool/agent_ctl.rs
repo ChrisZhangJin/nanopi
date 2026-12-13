@@ -22,11 +22,14 @@ fn registry_for(
     explicit: &Option<Arc<AgentRegistry>>,
     fallback: &OnceLock<Arc<AgentRegistry>>,
 ) -> Arc<AgentRegistry> {
-    explicit.clone().or_else(agent_registry::global).unwrap_or_else(|| {
-        fallback
-            .get_or_init(|| AgentRegistry::new(&crate::config::AgentConfig::default()))
-            .clone()
-    })
+    explicit
+        .clone()
+        .or_else(agent_registry::global)
+        .unwrap_or_else(|| {
+            fallback
+                .get_or_init(|| AgentRegistry::new(&crate::config::AgentConfig::default()))
+                .clone()
+        })
 }
 
 fn in_band_error(msg: impl Into<String>) -> ToolOutput {
@@ -65,11 +68,20 @@ impl ListAgentsTool {
 
     /// Test/embedding constructor bound to an explicit registry.
     pub fn with_registry(reg: Arc<AgentRegistry>) -> Self {
-        Self { registry: Some(reg), fallback: OnceLock::new() }
+        Self {
+            registry: Some(reg),
+            fallback: OnceLock::new(),
+        }
     }
 }
 
-fn describe_entry(dir: &Path, id: &str, state: &str, elapsed_secs: u64, route: &crate::worker_routing::RouteRecord) -> Value {
+fn describe_entry(
+    dir: &Path,
+    id: &str,
+    state: &str,
+    elapsed_secs: u64,
+    route: &crate::worker_routing::RouteRecord,
+) -> Value {
     let brief = std::fs::read_to_string(dir.join("brief.md")).unwrap_or_default();
     let description = front_matter_get(&brief, "label")
         .filter(|s| !s.trim().is_empty() && s != "(none)")
@@ -96,8 +108,15 @@ fn describe_entry(dir: &Path, id: &str, state: &str, elapsed_secs: u64, route: &
         "tokens": tokens,
         "report_path": dir.join("report.md").to_string_lossy(),
     });
-    for (key, value) in [("account", &route.account), ("model", &route.model), ("route_source", &route.source), ("route_reason", &route.reason)] {
-        if let Some(value) = value.as_ref() { entry[key] = json!(value); }
+    for (key, value) in [
+        ("account", &route.account),
+        ("model", &route.model),
+        ("route_source", &route.source),
+        ("route_reason", &route.reason),
+    ] {
+        if let Some(value) = value.as_ref() {
+            entry[key] = json!(value);
+        }
     }
     let timings = crate::agent::brief::LifecycleTimings::load(dir);
     if !timings.is_empty() {
@@ -142,7 +161,9 @@ impl Tool for ListAgentsTool {
                     &e.id,
                     if e.state == agent_registry::AgentState::Running && e.pid.is_some() {
                         pause_state(&e.dir).unwrap_or("running")
-                    } else { e.state.as_str() },
+                    } else {
+                        e.state.as_str()
+                    },
                     e.started.elapsed().as_secs(),
                     &e.route,
                 );
@@ -154,13 +175,20 @@ impl Tool for ListAgentsTool {
             })
             .collect();
         // Background chain steps that have no agent yet (or never will).
-        agents.extend(chain_views.iter().filter(|s| s.agent_id.is_none()).map(|s| json!({
-            "id": null,
-            "chain": s.chain_id,
-            "chain_step": format!("chain step {}/{}", s.step, s.total),
-            "description": s.label,
-            "state": s.state,
-        })));
+        agents.extend(
+            chain_views
+                .iter()
+                .filter(|s| s.agent_id.is_none())
+                .map(|s| {
+                    json!({
+                        "id": null,
+                        "chain": s.chain_id,
+                        "chain_step": format!("chain step {}/{}", s.step, s.total),
+                        "description": s.label,
+                        "state": s.state,
+                    })
+                }),
+        );
         Ok(ok_json(json!({ "agents": agents })))
     }
 }
@@ -181,7 +209,10 @@ impl StopAgentTool {
 
     /// Test/embedding constructor bound to an explicit registry.
     pub fn with_registry(reg: Arc<AgentRegistry>) -> Self {
-        Self { registry: Some(reg), fallback: OnceLock::new() }
+        Self {
+            registry: Some(reg),
+            fallback: OnceLock::new(),
+        }
     }
 }
 
@@ -249,7 +280,10 @@ impl SendMessageTool {
 
     /// Test/embedding constructor bound to an explicit registry.
     pub fn with_registry(reg: Arc<AgentRegistry>) -> Self {
-        Self { registry: Some(reg), fallback: OnceLock::new() }
+        Self {
+            registry: Some(reg),
+            fallback: OnceLock::new(),
+        }
     }
 }
 
@@ -295,62 +329,68 @@ impl Tool for SendMessageTool {
 /// continued under the same id with its transcript and the message as
 /// its next task. Shared by the `send_message` tool and `/agents
 /// continue`. Every outcome is in-band.
-pub fn deliver_message(reg: &Arc<AgentRegistry>, id: &str, message: &str, cwd: &std::path::Path) -> ToolOutput {
+pub fn deliver_message(
+    reg: &Arc<AgentRegistry>,
+    id: &str,
+    message: &str,
+    cwd: &std::path::Path,
+) -> ToolOutput {
     let id = id.to_string();
-        let entry = match reg.snapshot().into_iter().find(|e| e.id == id) {
-            Some(e) => e,
-            None => {
-                // CTL-06: not in this process's in-memory snapshot — it
-                // may have been dispatched by an earlier nanopi process
-                // in the same run (joined via NANOPI_RUN_ID). Adopt it
-                // from disk before giving up; any rejection (missing,
-                // malformed, non-terminal, interrupted, other-run) is
-                // surfaced in-band unchanged.
-                match reg.adopt_from_disk(&crate::paths::project_agents_dir(cwd), &id) {
-                    Ok(e) => e,
-                    Err(e) => return in_band_error(e),
-                }
+    let entry = match reg.snapshot().into_iter().find(|e| e.id == id) {
+        Some(e) => e,
+        None => {
+            // CTL-06: not in this process's in-memory snapshot — it
+            // may have been dispatched by an earlier nanopi process
+            // in the same run (joined via NANOPI_RUN_ID). Adopt it
+            // from disk before giving up; any rejection (missing,
+            // malformed, non-terminal, interrupted, other-run) is
+            // surfaced in-band unchanged.
+            match reg.adopt_from_disk(&crate::paths::project_agents_dir(cwd), &id) {
+                Ok(e) => e,
+                Err(e) => return in_band_error(e),
             }
-        };
-
-        let brief_path = entry.dir.join("brief.md");
-        let existing = std::fs::read_to_string(&brief_path).unwrap_or_default();
-        let next_n = brief::parse_amendments(&existing).len() as u32 + 1;
-
-        if !entry.state.is_terminal() {
-            if let Err(e) = brief::append_amendment(&brief_path, next_n, &message) {
-                return in_band_error(format!("cannot amend brief: {e}"));
-            }
-            return ok_json(json!({ "id": id, "delivered": "amended" }));
         }
+    };
 
-        // Terminal: continue under the same id (CTL-06/D-05). Same-run
-        // only — a dir from a different run id is refused.
-        if entry.dir.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str())
-            != Some(reg.run_id())
-        {
-            return in_band_error(
-                "cannot continue agents from other runs".to_string(),
-            );
-        }
+    let brief_path = entry.dir.join("brief.md");
+    let existing = std::fs::read_to_string(&brief_path).unwrap_or_default();
+    let next_n = brief::parse_amendments(&existing).len() as u32 + 1;
 
-        let mut l = AgentTool::new().launcher();
-        l.registry = reg.clone();
-        let prepared = match agent::prepare_continue(&l, &id, &entry.dir, cwd) {
-            Ok(prepared) => prepared,
-            Err(e) => return in_band_error(e),
-        };
+    if !entry.state.is_terminal() {
         if let Err(e) = brief::append_amendment(&brief_path, next_n, &message) {
             return in_band_error(format!("cannot amend brief: {e}"));
         }
-        if let Err(e) = reg.reactivate(&id) {
-            return in_band_error(e);
-        }
+        return ok_json(json!({ "id": id, "delivered": "amended" }));
+    }
 
-        agent::spawn_continue_background(&reg, prepared);
-        ok_json(json!({ "id": id, "delivered": "continuing" }))
+    // Terminal: continue under the same id (CTL-06/D-05). Same-run
+    // only — a dir from a different run id is refused.
+    if entry
+        .dir
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        != Some(reg.run_id())
+    {
+        return in_band_error("cannot continue agents from other runs".to_string());
+    }
+
+    let mut l = AgentTool::new().launcher();
+    l.registry = reg.clone();
+    let prepared = match agent::prepare_continue(&l, &id, &entry.dir, cwd) {
+        Ok(prepared) => prepared,
+        Err(e) => return in_band_error(e),
+    };
+    if let Err(e) = brief::append_amendment(&brief_path, next_n, &message) {
+        return in_band_error(format!("cannot amend brief: {e}"));
+    }
+    if let Err(e) = reg.reactivate(&id) {
+        return in_band_error(e);
+    }
+
+    agent::spawn_continue_background(&reg, prepared);
+    ok_json(json!({ "id": id, "delivered": "continuing" }))
 }
-
 
 /// Serialize pause/resume transitions within the supervisor. The worker
 /// acknowledges only at a checkpoint, independently of this lock.
@@ -391,25 +431,38 @@ fn change_pause(reg: &AgentRegistry, id: &str, resume: bool, message: Option<&st
     let result = (|| -> std::io::Result<&str> {
         let state = pause_state(&entry.dir)?;
         if resume {
-            if state != "paused" { return Ok(state); }
+            if state != "paused" {
+                return Ok(state);
+            }
             let brief_path = entry.dir.join("brief.md");
             let existing = std::fs::read_to_string(&brief_path)?;
             if let Some(msg) = message.filter(|m| !m.trim().is_empty()) {
-                brief::append_amendment(&brief_path, brief::parse_amendments(&existing).len() as u32 + 1, msg)?;
+                brief::append_amendment(
+                    &brief_path,
+                    brief::parse_amendments(&existing).len() as u32 + 1,
+                    msg,
+                )?;
             }
             std::fs::remove_file(&request)?;
             Ok("resuming")
         } else {
             if state == "running" {
-                std::fs::OpenOptions::new().write(true).create_new(true).open(request)?;
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(request)?;
                 return pause_state(&entry.dir);
             }
             Ok(state)
         }
     })();
     match result {
-        Ok(state) if resume && state != "resuming" => in_band_error(format!("agent {id} is {state}; resume requires confirmed pause")),
-        Ok(state) if !resume && state == "resuming" => in_band_error(format!("agent {id} is resuming; try again after context reload")),
+        Ok(state) if resume && state != "resuming" => in_band_error(format!(
+            "agent {id} is {state}; resume requires confirmed pause"
+        )),
+        Ok(state) if !resume && state == "resuming" => in_band_error(format!(
+            "agent {id} is resuming; try again after context reload"
+        )),
         Ok(state) => ok_json(json!({"id":id, "state":state})),
         Err(e) => in_band_error(format!("cannot update pause state for agent {id}: {e}")),
     }

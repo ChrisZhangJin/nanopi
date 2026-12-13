@@ -8,7 +8,11 @@ use crate::mode::tui::*;
 /// box so the cursor row stays visible. Once the buffer overflows the
 /// `visible` window, the window anchors to the bottom (cursor pinned to
 /// the last visible row) — Claude Code's bounded-viewport scroll.
-pub(in crate::mode::tui) fn input_scroll_window(cursor_row: usize, total: usize, visible: usize) -> (usize, usize) {
+pub(in crate::mode::tui) fn input_scroll_window(
+    cursor_row: usize,
+    total: usize,
+    visible: usize,
+) -> (usize, usize) {
     let visible = visible.max(1);
     let start = if cursor_row < visible {
         0
@@ -118,7 +122,10 @@ pub(in crate::mode::tui) fn agents_detail_block(app: &App, width: usize) -> Vec<
 /// Without this, an expand left over from a previous run would leak into
 /// the next agent's first appearance and immediately dump a detail block
 /// into scrollback with no user action.
-pub(in crate::mode::tui) fn reset_strip_expanded_on_became_empty(app: &mut App, became_empty: bool) {
+pub(in crate::mode::tui) fn reset_strip_expanded_on_became_empty(
+    app: &mut App,
+    became_empty: bool,
+) {
     if became_empty {
         app.agents_strip_expanded = false;
     }
@@ -150,7 +157,10 @@ pub(in crate::mode::tui) fn input_block(position: Option<(usize, usize)>) -> Blo
         // the line rather than starting flush at the left edge.
         Some((at, total)) => block.title(Line::from(vec![
             Span::raw("──"),
-            Span::styled(format!(" History {at}/{total} "), Style::default().fg(Color::DarkGray)),
+            Span::styled(
+                format!(" History {at}/{total} "),
+                Style::default().fg(Color::DarkGray),
+            ),
         ])),
         None => block,
     }
@@ -159,7 +169,10 @@ pub(in crate::mode::tui) fn input_block(position: Option<(usize, usize)>) -> Blo
 pub(in crate::mode::tui) fn draw_dock(buf: &mut Buffer, area: Rect, app: &App) {
     // The backup import review takes over the whole dock (no input box:
     // it owns every key, and its own hint line replaces the footer).
-    if let Some(form) = &app.account_editor { form.draw(buf, area, &app.input.as_string()); return; }
+    if let Some(form) = &app.account_editor {
+        form.draw(buf, area, &app.input.as_string());
+        return;
+    }
     if let Some(b) = &app.backup_import {
         b.view.draw(buf, area);
         return;
@@ -196,7 +209,11 @@ pub(in crate::mode::tui) fn draw_dock(buf: &mut Buffer, area: Rect, app: &App) {
     // collapses to its header line only, or hides entirely if there would
     // be under 5 slack rows left (keeps menus from ever shrinking).
     let now = std::time::Instant::now();
-    let compact = if overlay_open { None } else { crate::agent::compact_progress::snapshot(now) };
+    let compact = if overlay_open {
+        None
+    } else {
+        crate::agent::compact_progress::snapshot(now)
+    };
     // How much of the dock's growth belongs to the strip: everything
     // `dock_extra` reports except the Queued/Pending areas' own rows
     // (they grow the dock for their blocks, not for the strip).
@@ -210,19 +227,32 @@ pub(in crate::mode::tui) fn draw_dock(buf: &mut Buffer, area: Rect, app: &App) {
         // 2 here overstated the slack by a row and let the strip take
         // one anyway, shrinking the dropdown it was meant to protect.
         let base_slack = area.height.saturating_sub(1 + 3 + FOOTER_ROWS); // status + input + footer
-        if base_slack < OVERLAY_MIN_ROWS { 0 } else { 1 }
+        if base_slack < OVERLAY_MIN_ROWS {
+            0
+        } else {
+            1
+        }
     } else {
         // Rows the dock grew by for the strip (see `wanted_dock_height`).
-        let height = agents_strip::strip_height(&app.agents_view, app.term_rows, app.agents_strip_expanded) + strip_extra;
+        let height =
+            agents_strip::strip_height(&app.agents_view, app.term_rows, app.agents_strip_expanded)
+                + strip_extra;
         if compact.is_some() {
-            height.min(area.height.saturating_sub(1 + 3 + FOOTER_ROWS + crate::mode::compact_bar::HEIGHT))
+            height.min(
+                area.height
+                    .saturating_sub(1 + 3 + FOOTER_ROWS + crate::mode::compact_bar::HEIGHT),
+            )
         } else {
             height
         }
     };
     // The live compaction panel takes the top slack unless a menu does.
     // Dream's live panel, when no compaction (which wins) or menu shows.
-    let dream = if overlay_open || compact.is_some() { None } else { crate::memory::dream_progress::snapshot() };
+    let dream = if overlay_open || compact.is_some() {
+        None
+    } else {
+        crate::memory::dream_progress::snapshot()
+    };
     let compact_h = if compact.is_some() {
         crate::mode::compact_bar::HEIGHT as usize
     } else if dream.is_some() {
@@ -242,15 +272,28 @@ pub(in crate::mode::tui) fn draw_dock(buf: &mut Buffer, area: Rect, app: &App) {
     // the buffer to that width so long lines occupy several display rows
     // instead of running off the right edge.
     let input_width = (area.width as usize).saturating_sub(2);
-    let secret = app.profile_wizard.as_ref().is_some_and(|w| w.flow.asking_secret())
+    let secret = app
+        .profile_wizard
+        .as_ref()
+        .is_some_and(|w| w.flow.asking_secret())
         || app.account_editor.as_ref().is_some_and(AccountForm::masked)
-        || app.backup_prompt.as_ref().is_some_and(crate::backup::cli::Prompt::masked);
-    let masked = [if app.input.is_empty() { String::new() } else { "••••".into() }];
+        || app
+            .backup_prompt
+            .as_ref()
+            .is_some_and(crate::backup::cli::Prompt::masked);
+    let masked = [if app.input.is_empty() {
+        String::new()
+    } else {
+        "••••".into()
+    }];
     // Paste/image chips are drawn as their `[paste#N · N lines]` labels;
     // the buffer (and what Enter submits) keeps the original text.
     let (shown_lines, shown_cursor) = app.input.display();
-    let (lines, cursor) = if secret { (masked.as_slice(), (0, masked[0].len())) }
-        else { (shown_lines.as_slice(), shown_cursor) };
+    let (lines, cursor) = if secret {
+        (masked.as_slice(), (0, masked[0].len()))
+    } else {
+        (shown_lines.as_slice(), shown_cursor)
+    };
     let (wrapped_rows, cursor_display_index) = wrap_input_lines(lines, input_width, cursor);
     let input_content_h = wrapped_rows.len().clamp(1, max_input_lines) as u16;
 
@@ -322,7 +365,14 @@ pub(in crate::mode::tui) fn draw_dock(buf: &mut Buffer, area: Rect, app: &App) {
     } else if let Some(m) = &app.palette {
         draw_palette(buf, chunks[0], m);
     } else if let Some(p) = &compact {
-        crate::mode::compact_bar::draw(buf, chunks[0], p, now, app.compact_queue.len(), app.compact_queue.back().map(QueuedTurn::text));
+        crate::mode::compact_bar::draw(
+            buf,
+            chunks[0],
+            p,
+            now,
+            app.compact_queue.len(),
+            app.compact_queue.back().map(QueuedTurn::text),
+        );
     } else if let Some(p) = &dream {
         crate::mode::compact_bar::draw_dream(buf, chunks[0], p, now);
     }
@@ -448,7 +498,9 @@ pub(in crate::mode::tui) fn draw_dock(buf: &mut Buffer, area: Rect, app: &App) {
                 cursor_char.to_string(),
                 Style::default().add_modifier(Modifier::REVERSED),
             ));
-            spans.push(Span::raw(post.get(cursor_char.len()..).unwrap_or("").to_string()));
+            spans.push(Span::raw(
+                post.get(cursor_char.len()..).unwrap_or("").to_string(),
+            ));
             if let Some(note) = &app.status_note {
                 spans.push(Span::raw("  "));
                 spans.push(Span::styled(
@@ -465,7 +517,9 @@ pub(in crate::mode::tui) fn draw_dock(buf: &mut Buffer, area: Rect, app: &App) {
         if head_clip {
             spans.push(Span::styled(
                 "…",
-                Style::default().fg(Color::DarkGray).add_modifier(Modifier::ITALIC),
+                Style::default()
+                    .fg(Color::DarkGray)
+                    .add_modifier(Modifier::ITALIC),
             ));
         }
         // Only when the buffer overflows the box do we hint at scroll
@@ -481,8 +535,7 @@ pub(in crate::mode::tui) fn draw_dock(buf: &mut Buffer, area: Rect, app: &App) {
         }
         input_lines.push(Line::from(spans));
     }
-    let input_para = Paragraph::new(input_lines)
-        .block(input_block(app.input.history_position()));
+    let input_para = Paragraph::new(input_lines).block(input_block(app.input.history_position()));
     input_para.render(chunks[4], buf);
 
     let width = |row: usize| chunks[row].width as usize;

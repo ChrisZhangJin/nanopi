@@ -142,10 +142,13 @@ impl ErrorKind {
     /// adapter-owned prefix, never text from an HTTP error response body.
     pub(crate) fn classify(error: &str) -> Self {
         for prefix in ["provider returned status ", "HTTP "] {
-            if let Some((status, body)) = error.strip_prefix(prefix).and_then(|s| s.split_once(':')) {
+            if let Some((status, body)) = error.strip_prefix(prefix).and_then(|s| s.split_once(':'))
+            {
                 return match status.parse::<u16>() {
                     Ok(402) => Self::Billing,
-                    Ok(400 | 403 | 404 | 503) if body.starts_with(" [model unavailable]") => Self::ModelUnavailable,
+                    Ok(400 | 403 | 404 | 503) if body.starts_with(" [model unavailable]") => {
+                        Self::ModelUnavailable
+                    }
                     Ok(429) => Self::RateLimit,
                     Ok(401 | 403) => Self::Auth,
                     Ok(500..=599) => Self::Server,
@@ -220,12 +223,18 @@ impl Diagnostic {
     }
 
     pub(crate) fn from_status(status: u16) -> Self {
-        Self { status: Some(status).filter(|s| (100..=599).contains(s)), cause: None }
+        Self {
+            status: Some(status).filter(|s| (100..=599).contains(s)),
+            cause: None,
+        }
     }
 
     /// Recognise a cause in a local transport/connect error message.
     pub(crate) fn from_transport(msg: &str) -> Self {
-        Self { status: None, cause: Some(Cause::from_transport_text(msg)) }
+        Self {
+            status: None,
+            cause: Some(Cause::from_transport_text(msg)),
+        }
     }
 
     /// Diagnose an adapter error string by its adapter-owned prefix only.
@@ -236,18 +245,34 @@ impl Diagnostic {
         let error = error.strip_prefix("provider error: ").unwrap_or(error);
         for prefix in ["provider returned status ", "HTTP "] {
             if let Some((status, _)) = error.strip_prefix(prefix).and_then(|s| s.split_once(':')) {
-                return status.parse::<u16>().map(Self::from_status).unwrap_or_default();
+                return status
+                    .parse::<u16>()
+                    .map(Self::from_status)
+                    .unwrap_or_default();
             }
         }
         if error.starts_with("the response stream was closed after ") {
-            return Self { status: None, cause: Some(Cause::StreamClosed) };
+            return Self {
+                status: None,
+                cause: Some(Cause::StreamClosed),
+            };
         }
         if error.contains(NO_HEADERS_PREFIX) && error.starts_with("provider transport failed: ") {
-            return Self { status: None, cause: Some(Cause::NoHeaders) };
+            return Self {
+                status: None,
+                cause: Some(Cause::NoHeaders),
+            };
         }
         if let Some(rest) = error.strip_prefix("provider connection failed: ") {
             let c = Cause::from_transport_text(rest);
-            return Self { status: None, cause: Some(if c == Cause::TransportFailed { Cause::ConnectFailed } else { c }) };
+            return Self {
+                status: None,
+                cause: Some(if c == Cause::TransportFailed {
+                    Cause::ConnectFailed
+                } else {
+                    c
+                }),
+            };
         }
         if let Some(rest) = error.strip_prefix("provider transport failed: ") {
             return Self::from_transport(rest);
@@ -270,26 +295,51 @@ impl Cause {
     fn from_transport_text(msg: &str) -> Self {
         let l = msg.to_ascii_lowercase();
         let has = |w: &str| l.contains(w);
-        if has(NO_HEADERS_PREFIX) { Self::NoHeaders }
+        if has(NO_HEADERS_PREFIX) {
+            Self::NoHeaders
+        }
         // Body went silent after headers (`sse::with_idle_timeout`).
-        else if has("stream idle timeout") { Self::Timeout }
-        else if has("connection refused") { Self::ConnectionRefused }
-        else if has("connection reset") || has("broken pipe") { Self::ConnectionReset }
-        else if has("dns") || has("failed to lookup") || has("name or service not known") || has("no such host") { Self::Dns }
-        else if has("certificate") || has("tls") || has("ssl") || has("handshake") { Self::Tls }
-        else if has("timed out") || has("timeout") || has("deadline") { Self::Timeout }
-        else if has("unexpected eof") || has("end of file") || has("incomplete message") || has("connection closed") { Self::UnexpectedEof }
-        else { Self::TransportFailed }
+        else if has("stream idle timeout") {
+            Self::Timeout
+        } else if has("connection refused") {
+            Self::ConnectionRefused
+        } else if has("connection reset") || has("broken pipe") {
+            Self::ConnectionReset
+        } else if has("dns")
+            || has("failed to lookup")
+            || has("name or service not known")
+            || has("no such host")
+        {
+            Self::Dns
+        } else if has("certificate") || has("tls") || has("ssl") || has("handshake") {
+            Self::Tls
+        } else if has("timed out") || has("timeout") || has("deadline") {
+            Self::Timeout
+        } else if has("unexpected eof")
+            || has("end of file")
+            || has("incomplete message")
+            || has("connection closed")
+        {
+            Self::UnexpectedEof
+        } else {
+            Self::TransportFailed
+        }
     }
 }
 
 // Do not treat a generic 404 (wrong route) or arbitrary prose as evidence
 // that a model is down. Check only known structured provider error codes.
 pub(super) fn explicit_model_error(body: &str) -> bool {
-    let Ok(body) = serde_json::from_str::<serde_json::Value>(body.trim()) else { return false };
+    let Ok(body) = serde_json::from_str::<serde_json::Value>(body.trim()) else {
+        return false;
+    };
     let error = &body["error"];
-    ["code", "type"].into_iter().any(|key| matches!(error[key].as_str(),
-        Some("model_not_found" | "model_unavailable" | "model_not_available")))
+    ["code", "type"].into_iter().any(|key| {
+        matches!(
+            error[key].as_str(),
+            Some("model_not_found" | "model_unavailable" | "model_not_available")
+        )
+    })
 }
 
 /// Last-line scrub for provider text that is about to be shown to a user:
@@ -301,15 +351,23 @@ pub(super) fn explicit_model_error(body: &str) -> bool {
 /// output is not a guarantee of safety: `detailed` diagnostics persist it
 /// to local files, which must be reviewed before sharing.
 pub(crate) fn scrub_error_text(text: &str) -> String {
-    let no_urls = text.split(' ').map(|w| match w.find("://") {
-        Some(i) => {
-            // Keep any leading punctuation/quote that is not part of the scheme.
-            let start = w[..i].rfind(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'))).map_or(0, |p| p + 1);
-            let end = w[i..].find(['"', '\'', ')', '>', ',']).map_or(w.len(), |e| i + e);
-            format!("{}[url]{}", &w[..start], &w[end..])
-        }
-        None => w.to_string(),
-    }).collect::<Vec<_>>().join(" ");
+    let no_urls = text
+        .split(' ')
+        .map(|w| match w.find("://") {
+            Some(i) => {
+                // Keep any leading punctuation/quote that is not part of the scheme.
+                let start = w[..i]
+                    .rfind(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-')))
+                    .map_or(0, |p| p + 1);
+                let end = w[i..]
+                    .find(['"', '\'', ')', '>', ','])
+                    .map_or(w.len(), |e| i + e);
+                format!("{}[url]{}", &w[..start], &w[end..])
+            }
+            None => w.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
     crate::mode::agents_strip::redact(&no_urls)
 }
 
@@ -411,9 +469,8 @@ pub fn effective_kind(
 /// `office/anthropic/`). Other models get none: they cache prefixes on
 /// their own and may reject the unknown field.
 pub fn prompt_cache_enabled(model: &str, account_override: Option<bool>) -> bool {
-    account_override.unwrap_or_else(|| {
-        crate::agent::thinking::normalize_model_id(model).starts_with("claude-")
-    })
+    account_override
+        .unwrap_or_else(|| crate::agent::thinking::normalize_model_id(model).starts_with("claude-"))
 }
 
 /// The `{"type":"ephemeral"}` marker placed on each cache breakpoint.
@@ -452,7 +509,16 @@ pub fn build(
     // Every provider is wrapped, so each request path (turns, compaction,
     // goal checks, summaries, Dream) applies the memory disclosure check.
     Box::new(crate::memory::DisclosureGuard {
-        inner: build_unguarded(kind, base_url, api_key, model, vendor, inline_think_tags, prompt_cache, None),
+        inner: build_unguarded(
+            kind,
+            base_url,
+            api_key,
+            model,
+            vendor,
+            inline_think_tags,
+            prompt_cache,
+            None,
+        ),
         endpoint: base_url.to_string(),
     })
 }
@@ -471,7 +537,9 @@ pub(crate) fn request_error_detail(e: &reqwest::Error, key: &str, base_url: &str
     let mut source = std::error::Error::source(e);
     while let Some(cause) = source {
         let text = cause.to_string();
-        if !parts.last().is_some_and(|last| last.contains(&text)) { parts.push(text); }
+        if !parts.last().is_some_and(|last| last.contains(&text)) {
+            parts.push(text);
+        }
         source = cause.source();
     }
     scrub_error_text(&redact_diagnostic(&parts.join(": "), key, base_url))
@@ -484,9 +552,20 @@ pub(crate) fn build_pinned(
     vendor: Box<dyn crate::vendor::Vendor>,
     prompt_cache: Option<bool>,
 ) -> Result<Box<dyn Provider>, reqwest::Error> {
-    let client = crate::net::client_builder().redirect(reqwest::redirect::Policy::none()).build()?;
+    let client = crate::net::client_builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
     Ok(Box::new(crate::memory::DisclosureGuard {
-        inner: build_unguarded(Some(kind), &ep.base_url, &ep.api_key, &ep.model, Some(vendor), ep.inline_think_tags, prompt_cache, Some(client)),
+        inner: build_unguarded(
+            Some(kind),
+            &ep.base_url,
+            &ep.api_key,
+            &ep.model,
+            Some(vendor),
+            ep.inline_think_tags,
+            prompt_cache,
+            Some(client),
+        ),
         endpoint: ep.base_url.clone(),
     }))
 }
@@ -504,8 +583,13 @@ fn build_unguarded(
     let effective = effective_kind(kind, vendor.as_deref(), base_url);
     match effective {
         ApiKind::Openai => {
-            let p = openai::OpenAiProvider::new(base_url, api_key, model).with_prompt_cache(prompt_cache);
-            let p = if let Some(c) = client { p.with_client(c) } else { p };
+            let p = openai::OpenAiProvider::new(base_url, api_key, model)
+                .with_prompt_cache(prompt_cache);
+            let p = if let Some(c) = client {
+                p.with_client(c)
+            } else {
+                p
+            };
             let p = match vendor {
                 Some(v) => p.with_vendor(v),
                 None => p,
@@ -517,8 +601,13 @@ fn build_unguarded(
             Box::new(p)
         }
         ApiKind::Anthropic => {
-            let p = anthropic::AnthropicProvider::new(base_url, api_key, model).with_prompt_cache(prompt_cache);
-            let p = if let Some(c) = client { p.with_client(c) } else { p };
+            let p = anthropic::AnthropicProvider::new(base_url, api_key, model)
+                .with_prompt_cache(prompt_cache);
+            let p = if let Some(c) = client {
+                p.with_client(c)
+            } else {
+                p
+            };
             Box::new(match vendor {
                 Some(v) => p.with_vendor(v),
                 None => p,

@@ -69,7 +69,10 @@ impl RequestIds {
     /// Allocate a new request on this process's writer (`req` is 0 outside a
     /// worker, where every hook is a no-op anyway).
     pub fn next() -> Self {
-        Self { req: next_req(), try_: 0 }
+        Self {
+            req: next_req(),
+            try_: 0,
+        }
     }
 
     /// Scope ids for the current attempt: `(req, try_)`.
@@ -79,7 +82,11 @@ impl RequestIds {
 
     /// Scope ids for the current attempt plus `extra` (turn, batch, …).
     pub fn with(&self, extra: Ids) -> Ids {
-        Ids { req: Some(self.req), try_: Some(self.try_), ..extra }
+        Ids {
+            req: Some(self.req),
+            try_: Some(self.try_),
+            ..extra
+        }
     }
 
     /// Move to the next physical attempt of the same request.
@@ -94,7 +101,8 @@ impl RequestIds {
 /// runs one provider request at a time, so the loop can clear it before a
 /// round and read it after: the value then names the request whose response
 /// carried that round's tool calls. Never guessed from timing.
-pub(super) static COMPLETED_REQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+pub(super) static COMPLETED_REQ: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
 
 /// Hook point: the adapter, when a logical request completed (next to the
 /// `request` span's `ok`). A no-op for `req == 0` (outside a worker).

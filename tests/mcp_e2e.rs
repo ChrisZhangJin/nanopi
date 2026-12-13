@@ -82,7 +82,11 @@ impl Fixture {
             }}
         });
         std::fs::write(home.join("mcp.json"), config.to_string()).expect("mcp.json");
-        Self { dir, server_pid, helper_pid }
+        Self {
+            dir,
+            server_pid,
+            helper_pid,
+        }
     }
 
     fn spawn(&self, port: u16, extra_args: &[&str], envs: &[(&str, &str)]) -> std::process::Child {
@@ -119,12 +123,19 @@ impl Fixture {
     /// "gone afterwards" assertions mean something.
     fn assert_ipc_socket_exists(&self, child: &std::process::Child) {
         let socket = self.ipc_dir(child).join("mcp.sock");
-        assert!(socket.exists(), "no channel socket at {} while the run is live", socket.display());
+        assert!(
+            socket.exists(),
+            "no channel socket at {} while the run is live",
+            socket.display()
+        );
     }
 
     /// Pids once the server has started. Waits on the file, not a clock.
     fn pids(&self) -> (u32, u32) {
-        (wait_for_pid(&self.server_pid), wait_for_pid(&self.helper_pid))
+        (
+            wait_for_pid(&self.server_pid),
+            wait_for_pid(&self.helper_pid),
+        )
     }
 }
 
@@ -145,7 +156,11 @@ fn wait_for_pid(path: &Path) -> u32 {
                 return pid;
             }
         }
-        assert!(Instant::now() < deadline, "{} never appeared", path.display());
+        assert!(
+            Instant::now() < deadline,
+            "{} never appeared",
+            path.display()
+        );
         std::thread::sleep(Duration::from_millis(10));
     }
 }
@@ -167,7 +182,10 @@ fn alive(pid: u32) -> bool {
 fn assert_dies(what: &str, pid: u32) {
     let deadline = Instant::now() + Duration::from_secs(20);
     while alive(pid) {
-        assert!(Instant::now() < deadline, "{what} (pid {pid}) is still running");
+        assert!(
+            Instant::now() < deadline,
+            "{what} (pid {pid}) is still running"
+        );
         std::thread::sleep(Duration::from_millis(20));
     }
 }
@@ -272,7 +290,10 @@ fn spawn_model(script: Vec<Vec<String>>, hold_first: bool) -> Model {
                     .unwrap_or(0);
                 let mut req = vec![0u8; len];
                 let _ = stream.read_exact(&mut req);
-                requests.lock().unwrap().push(String::from_utf8_lossy(&req).into_owned());
+                requests
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&req).into_owned());
 
                 let n = counter.fetch_add(1, Ordering::SeqCst);
                 in_flight.store(true, Ordering::SeqCst);
@@ -292,7 +313,12 @@ fn spawn_model(script: Vec<Vec<String>>, hold_first: bool) -> Model {
             });
         }
     });
-    Model { port, in_flight, release, requests }
+    Model {
+        port,
+        in_flight,
+        release,
+        requests,
+    }
 }
 
 /// Wait for the run to be mid-turn, failing fast with the process's own
@@ -303,7 +329,9 @@ fn wait_in_flight(model: &Model, child: &mut std::process::Child) {
     while !model.in_flight.load(Ordering::SeqCst) {
         if let Some(status) = child.try_wait().expect("try_wait") {
             let (out, err) = output_of(child);
-            panic!("nanopi exited ({status:?}) before reaching the model\nstdout={out}\nstderr={err}");
+            panic!(
+                "nanopi exited ({status:?}) before reaching the model\nstdout={out}\nstderr={err}"
+            );
         }
         assert!(Instant::now() < deadline, "the model request never arrived");
         std::thread::sleep(Duration::from_millis(10));
@@ -330,7 +358,10 @@ fn a_print_run_calls_an_mcp_tool_and_leaves_no_server_behind() {
     let mut child = fx.spawn(model.port, &[], &[]);
     let status = wait_exit(&mut child);
     let (stdout, stderr) = output_of(&mut child);
-    assert!(status.success(), "{status:?}\nstdout={stdout}\nstderr={stderr}");
+    assert!(
+        status.success(),
+        "{status:?}\nstdout={stdout}\nstderr={stderr}"
+    );
 
     let requests = model.requests.lock().unwrap().clone();
     assert!(requests.len() >= 2, "{requests:?}");
@@ -353,7 +384,10 @@ fn a_print_run_calls_an_mcp_tool_and_leaves_no_server_behind() {
     assert_dies("MCP server", server);
     assert_dies("the helper the server backgrounded", helper);
     // The socket and its directory go with the run.
-    assert!(!fx.ipc_dir(&child).exists(), "the channel directory survived a normal exit");
+    assert!(
+        !fx.ipc_dir(&child).exists(),
+        "the channel directory survived a normal exit"
+    );
 }
 
 /// The Ctrl-C path. The run is held mid-turn by the model, so the
@@ -377,7 +411,10 @@ fn ctrl_c_stops_every_mcp_server_before_the_run_ends() {
     // Removed by the interrupt itself, like the servers: the run is
     // still alive here. Ordered before the servers stop, so by now it
     // has happened.
-    assert!(!fx.ipc_dir(&child).exists(), "the channel directory survived Ctrl-C");
+    assert!(
+        !fx.ipc_dir(&child).exists(),
+        "the channel directory survived Ctrl-C"
+    );
     assert!(
         child.try_wait().unwrap().is_none(),
         "the run is still mid-turn, so it was the interrupt that stopped the servers"
@@ -386,7 +423,10 @@ fn ctrl_c_stops_every_mcp_server_before_the_run_ends() {
     model.release.store(true, Ordering::SeqCst);
     let status = wait_exit(&mut child);
     let (stdout, stderr) = output_of(&mut child);
-    assert!(status.code().is_some(), "{status:?}\nstdout={stdout}\nstderr={stderr}");
+    assert!(
+        status.code().is_some(),
+        "{status:?}\nstdout={stdout}\nstderr={stderr}"
+    );
 }
 
 /// SIGTERM drops the whole print future (`main.rs`); the servers must
@@ -407,7 +447,10 @@ fn sigterm_leaves_no_mcp_server_behind() {
     assert_dies("MCP server", server);
     assert_dies("the helper the server backgrounded", helper);
     // Only a destructor runs on this path (the whole future is dropped).
-    assert!(!fx.ipc_dir(&child).exists(), "the channel directory survived SIGTERM");
+    assert!(
+        !fx.ipc_dir(&child).exists(),
+        "the channel directory survived SIGTERM"
+    );
     model.release.store(true, Ordering::SeqCst);
 }
 
@@ -470,13 +513,22 @@ fn a_spawned_child_agent_connects_to_no_mcp_server() {
     );
     let status = wait_exit(&mut child);
     let (stdout, stderr) = output_of(&mut child);
-    assert!(status.success(), "{status:?}\nstdout={stdout}\nstderr={stderr}");
+    assert!(
+        status.success(),
+        "{status:?}\nstdout={stdout}\nstderr={stderr}"
+    );
 
     // The process has exited, so startup is entirely in the past: if it
     // were going to spawn the server it already has.
-    assert!(!fx.server_pid.exists(), "a child agent started an MCP server");
+    assert!(
+        !fx.server_pid.exists(),
+        "a child agent started an MCP server"
+    );
     // Nor does a child listen for other children: it has nothing to proxy.
-    assert!(!fx.ipc_dir(&child).exists(), "a child agent created a channel directory");
+    assert!(
+        !fx.ipc_dir(&child).exists(),
+        "a child agent created a channel directory"
+    );
     let requests = model.requests.lock().unwrap().clone();
     assert!(!requests.is_empty());
     assert!(
@@ -495,8 +547,14 @@ fn a_tools_allowlist_starts_no_mcp_server_and_offers_no_mcp_tool() {
     let mut child = fx.spawn(model.port, &["--tools", "read,grep"], &[]);
     let status = wait_exit(&mut child);
     let (stdout, stderr) = output_of(&mut child);
-    assert!(status.success(), "{status:?}\nstdout={stdout}\nstderr={stderr}");
-    assert!(!fx.server_pid.exists(), "--tools must not start MCP servers");
+    assert!(
+        status.success(),
+        "{status:?}\nstdout={stdout}\nstderr={stderr}"
+    );
+    assert!(
+        !fx.server_pid.exists(),
+        "--tools must not start MCP servers"
+    );
     let requests = model.requests.lock().unwrap().clone();
     assert!(requests.iter().all(|r| !r.contains("mcp__")));
 }

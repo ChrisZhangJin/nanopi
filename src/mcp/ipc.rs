@@ -76,6 +76,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
 
+use crate::mcp::client::ClientError;
 use crate::mcp::framing::{self, Line, Partial};
 use crate::mcp::manager::McpManager;
 use crate::mcp::protocol::method::{TOOLS_CALL, TOOLS_LIST};
@@ -84,7 +85,6 @@ use crate::mcp::protocol::{
     Response, ResponsePayload, RpcError, Tool,
 };
 use crate::mcp::tool::{first_line, McpTool};
-use crate::mcp::client::ClientError;
 
 /// Environment variable carrying the socket path to a child. Set by
 /// `tool::agent::build_child_env`, next to `NANOPI_AGENT_ID`.
@@ -269,7 +269,10 @@ impl IpcServer {
             .iter()
             .map(|t| (t.definition().name, Arc::clone(t)))
             .collect();
-        let inner = Arc::new(Inner { tools, state: Mutex::new(State::default()) });
+        let inner = Arc::new(Inner {
+            tools,
+            state: Mutex::new(State::default()),
+        });
 
         let (dir, socket_path) = make_socket_dir(base)?;
         let listener = match bind_private(&socket_path) {
@@ -314,7 +317,9 @@ impl IpcServer {
         let mcp_tools = tools.into_iter().map(Into::into).collect();
         let mut state = self.inner.state.lock().unwrap();
         let pid = state.grants.get(agent_id).and_then(|g| g.pid);
-        state.grants.insert(agent_id.to_string(), Grant { mcp_tools, pid });
+        state
+            .grants
+            .insert(agent_id.to_string(), Grant { mcp_tools, pid });
     }
 
     /// Tie `agent_id`'s grant to the process the parent spawned for it.
@@ -380,7 +385,15 @@ impl IpcServer {
     /// Ids with a live connection. For tests.
     #[cfg(test)]
     pub fn connected_agents(&self) -> Vec<String> {
-        let mut ids: Vec<String> = self.inner.state.lock().unwrap().connected.iter().cloned().collect();
+        let mut ids: Vec<String> = self
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .connected
+            .iter()
+            .cloned()
+            .collect();
         ids.sort();
         ids
     }
@@ -512,7 +525,12 @@ struct Registration<'a> {
 
 impl Drop for Registration<'_> {
     fn drop(&mut self) {
-        self.inner.state.lock().unwrap().connected.remove(&self.agent_id);
+        self.inner
+            .state
+            .lock()
+            .unwrap()
+            .connected
+            .remove(&self.agent_id);
     }
 }
 
@@ -550,8 +568,14 @@ async fn serve_connection(inner: Arc<Inner>, stream: UnixStream) {
             return;
         }
     };
-    let _registration = Registration { inner: &inner, agent_id: agent_id.clone() };
-    let ack = reply_ok(hello.id, json!({ "version": WIRE_VERSION, "capabilities": ["mcp"] }));
+    let _registration = Registration {
+        inner: &inner,
+        agent_id: agent_id.clone(),
+    };
+    let ack = reply_ok(
+        hello.id,
+        json!({ "version": WIRE_VERSION, "capabilities": ["mcp"] }),
+    );
     if write_response(&mut write, ack).await.is_err() {
         return;
     }
@@ -643,7 +667,9 @@ async fn serve_requests(
         let agent_id = agent_id.clone();
         let outbox = outbox.clone();
         requests.spawn(async move {
-            let Request { id, method, params, .. } = request;
+            let Request {
+                id, method, params, ..
+            } = request;
             let reply = match dispatch(&inner, &agent_id, &method, params).await {
                 Ok(value) => reply_ok(id, value),
                 Err(e) => reply_err(id, e),
@@ -690,7 +716,10 @@ fn mcp_list(inner: &Inner, agent_id: &str) -> Result<Value, RpcError> {
         .map(|t| t.definition())
         .collect();
     tools.sort_by(|a, b| a.name.cmp(&b.name));
-    to_value(&ListToolsResult { tools, next_cursor: None })
+    to_value(&ListToolsResult {
+        tools,
+        next_cursor: None,
+    })
 }
 
 async fn mcp_call(inner: &Inner, agent_id: &str, params: Option<Value>) -> Result<Value, RpcError> {
@@ -735,7 +764,11 @@ async fn mcp_call(inner: &Inner, agent_id: &str, params: Option<Value>) -> Resul
         // The server's own refusal keeps its code: it is what the model
         // should see, and it is the same text the parent's own model
         // would have got in solo mode.
-        Err(ClientError::Rpc(e)) => Err(RpcError { code: e.code, message: first_line(&e.message, 1000), data: None }),
+        Err(ClientError::Rpc(e)) => Err(RpcError {
+            code: e.code,
+            message: first_line(&e.message, 1000),
+            data: None,
+        }),
         // Headlines only, as `McpTool` does: these can embed a stderr
         // tail, which belongs in `/mcp`, not in a child's context.
         Err(e) => Err(RpcError {
@@ -747,11 +780,17 @@ async fn mcp_call(inner: &Inner, agent_id: &str, params: Option<Value>) -> Resul
 }
 
 fn reply_ok(id: RequestId, value: Value) -> Response {
-    Response { id: Some(id), payload: ResponsePayload::Result(value) }
+    Response {
+        id: Some(id),
+        payload: ResponsePayload::Result(value),
+    }
 }
 
 fn reply_err(id: RequestId, error: RpcError) -> Response {
-    Response { id: Some(id), payload: ResponsePayload::Error(error) }
+    Response {
+        id: Some(id),
+        payload: ResponsePayload::Error(error),
+    }
 }
 
 fn not_registered() -> RpcError {
@@ -840,7 +879,10 @@ pub fn global() -> Option<Arc<IpcServer>> {
 
 fn uninstall(server: &IpcServer) {
     let mut global = GLOBAL.lock().unwrap();
-    if global.as_ref().is_some_and(|g| std::ptr::eq(Arc::as_ptr(g), server)) {
+    if global
+        .as_ref()
+        .is_some_and(|g| std::ptr::eq(Arc::as_ptr(g), server))
+    {
         *global = None;
     }
 }
@@ -1052,22 +1094,23 @@ impl IpcClient {
         agent_id: &str,
         options: ClientOptions,
     ) -> Result<Self, IpcError> {
-        let stream = match tokio::time::timeout(options.connect_timeout, UnixStream::connect(path)).await {
-            Ok(Ok(stream)) => stream,
-            Ok(Err(e)) => {
-                return Err(IpcError::Unreachable(format!(
-                    "cannot reach the parent's MCP channel at {}: {e}",
-                    path.display()
-                )))
-            }
-            Err(_) => {
-                return Err(IpcError::Unreachable(format!(
-                    "the parent's MCP channel at {} did not accept a connection within {:.1}s",
-                    path.display(),
-                    options.connect_timeout.as_secs_f32()
-                )))
-            }
-        };
+        let stream =
+            match tokio::time::timeout(options.connect_timeout, UnixStream::connect(path)).await {
+                Ok(Ok(stream)) => stream,
+                Ok(Err(e)) => {
+                    return Err(IpcError::Unreachable(format!(
+                        "cannot reach the parent's MCP channel at {}: {e}",
+                        path.display()
+                    )))
+                }
+                Err(_) => {
+                    return Err(IpcError::Unreachable(format!(
+                        "the parent's MCP channel at {} did not accept a connection within {:.1}s",
+                        path.display(),
+                        options.connect_timeout.as_secs_f32()
+                    )))
+                }
+            };
         let (read, mut write) = stream.into_split();
         let mut reader = BufReader::new(read);
 
@@ -1098,7 +1141,10 @@ impl IpcClient {
             }
         };
         match serde_json::from_str::<Incoming>(&text) {
-            Ok(Incoming::Response(Response { payload: ResponsePayload::Result(v), .. })) => {
+            Ok(Incoming::Response(Response {
+                payload: ResponsePayload::Result(v),
+                ..
+            })) => {
                 let version = v.get("version").and_then(Value::as_u64);
                 if version != Some(u64::from(WIRE_VERSION)) {
                     return Err(IpcError::Protocol(format!(
@@ -1106,13 +1152,22 @@ impl IpcClient {
                     )));
                 }
             }
-            Ok(Incoming::Response(Response { payload: ResponsePayload::Error(e), .. })) => {
+            Ok(Incoming::Response(Response {
+                payload: ResponsePayload::Error(e),
+                ..
+            })) => {
                 return Err(IpcError::Refused(e.message));
             }
-            _ => return Err(IpcError::Protocol("the parent's handshake reply was not understood".to_string())),
+            _ => {
+                return Err(IpcError::Protocol(
+                    "the parent's handshake reply was not understood".to_string(),
+                ))
+            }
         }
 
-        let shared = Arc::new(ClientShared { slots: Mutex::new(Slots::Open(HashMap::new())) });
+        let shared = Arc::new(ClientShared {
+            slots: Mutex::new(Slots::Open(HashMap::new())),
+        });
         let (outbox, queue) = mpsc::channel::<String>(OUTBOX);
         let reader = tokio::spawn(client_read_loop(reader, Arc::clone(&shared)));
         let writer = tokio::spawn(client_write_loop(write, queue, Arc::clone(&shared)));
@@ -1156,7 +1211,9 @@ impl IpcClient {
     ) -> Result<CallToolResult, IpcError> {
         let params = serde_json::to_value(CallToolParams::new(name, arguments))
             .map_err(|e| IpcError::Protocol(e.to_string()))?;
-        let value = self.request(TOOLS_CALL, params, self.options.call_timeout).await?;
+        let value = self
+            .request(TOOLS_CALL, params, self.options.call_timeout)
+            .await?;
         serde_json::from_value(value)
             .map_err(|e| IpcError::Protocol(format!("unusable tool result from the parent: {e}")))
     }
@@ -1169,25 +1226,27 @@ impl IpcClient {
         let (tx, rx) = oneshot::channel();
         // Before the send, so a reply racing the queue has somewhere to go.
         self.shared.register(id.clone(), tx)?;
-        let _slot = SlotGuard { shared: &self.shared, id };
+        let _slot = SlotGuard {
+            shared: &self.shared,
+            id,
+        };
 
         if self.outbox.send(line).await.is_err() {
-            return Err(IpcError::Closed(
-                self.shared
-                    .close_reason()
-                    .unwrap_or_else(|| "the MCP channel to the parent is closed".to_string()),
-            ));
+            return Err(IpcError::Closed(self.shared.close_reason().unwrap_or_else(
+                || "the MCP channel to the parent is closed".to_string(),
+            )));
         }
         match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(reply)) => reply,
             // `close` always sends, so a dropped sender means the reader
             // task died outright.
-            Ok(Err(_)) => Err(IpcError::Closed(
-                self.shared
-                    .close_reason()
-                    .unwrap_or_else(|| "the MCP channel to the parent stopped reading".to_string()),
-            )),
-            Err(_) => Err(IpcError::Timeout { method: method.to_string(), timeout }),
+            Ok(Err(_)) => Err(IpcError::Closed(self.shared.close_reason().unwrap_or_else(
+                || "the MCP channel to the parent stopped reading".to_string(),
+            ))),
+            Err(_) => Err(IpcError::Timeout {
+                method: method.to_string(),
+                timeout,
+            }),
         }
     }
 }
@@ -1206,7 +1265,10 @@ async fn client_read_loop(mut reader: BufReader<OwnedReadHalf>, shared: Arc<Clie
     let reason = loop {
         match read_line(&mut reader, &mut buf, MAX_REPLY_LINE).await {
             Ok(Line::Text(text)) => match serde_json::from_str::<Incoming>(&text) {
-                Ok(Incoming::Response(Response { id: Some(id), payload })) => {
+                Ok(Incoming::Response(Response {
+                    id: Some(id),
+                    payload,
+                })) => {
                     let reply = match payload {
                         ResponsePayload::Result(v) => Ok(v),
                         ResponsePayload::Error(e) => Err(error_from_wire(e)),
@@ -1221,7 +1283,10 @@ async fn client_read_loop(mut reader: BufReader<OwnedReadHalf>, shared: Arc<Clie
                 break "the parent closed the MCP channel (it has exited or shut down)".to_string()
             }
             Ok(Line::TooLong) => {
-                break format!("the parent sent a reply over {} MiB", MAX_REPLY_LINE / (1024 * 1024))
+                break format!(
+                    "the parent sent a reply over {} MiB",
+                    MAX_REPLY_LINE / (1024 * 1024)
+                )
             }
             Err(e) => break format!("reading from the parent: {e}"),
         }

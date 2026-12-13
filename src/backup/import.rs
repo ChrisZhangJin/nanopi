@@ -52,6 +52,8 @@ use self::{apply::*, choices::*, model::*, plan::*, query::*, rollback::*, valid
 
 pub use self::apply::{apply_import, apply_import_report};
 pub use self::choices::{Choice, Choices, Group};
-pub use self::model::{GroupCounts, ImportPlan, ImportReport, ItemStatus, Outcome, PlanItem, PlanTotals};
+pub use self::model::{
+    GroupCounts, ImportPlan, ImportReport, ItemStatus, Outcome, PlanItem, PlanTotals,
+};
 pub use self::plan::plan_import;
 pub use self::rollback::SnapshotTo;

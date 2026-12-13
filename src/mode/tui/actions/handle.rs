@@ -15,14 +15,27 @@ pub(in crate::mode::tui) async fn handle_action(
     turn_task: &mut Option<tokio::task::JoinHandle<Result<String, String>>>,
 ) -> Result<()> {
     // A pending turn retry belongs to the session it failed in.
-    if matches!(action, KeyAction::NewSession | KeyAction::ResumeSession(_) | KeyAction::ApplyImport(_) | KeyAction::ForkChosen(..)) {
+    if matches!(
+        action,
+        KeyAction::NewSession
+            | KeyAction::ResumeSession(_)
+            | KeyAction::ApplyImport(_)
+            | KeyAction::ForkChosen(..)
+    ) {
         cancel_turn_retry(app);
     }
     match action {
         // The agent is out of its slot while `/compact` runs.
-        KeyAction::NewSession | KeyAction::ResumeSession(_) | KeyAction::ApplyImport(_) | KeyAction::ForkChosen(..)
-            if compacting(app) || !app.compact_queue.is_empty() => {
-            dim_line(term, "  (compaction is running — try again when it finishes)")?;
+        KeyAction::NewSession
+        | KeyAction::ResumeSession(_)
+        | KeyAction::ApplyImport(_)
+        | KeyAction::ForkChosen(..)
+            if compacting(app) || !app.compact_queue.is_empty() =>
+        {
+            dim_line(
+                term,
+                "  (compaction is running — try again when it finishes)",
+            )?;
         }
         KeyAction::Nothing => {}
         KeyAction::Exit => {
@@ -35,8 +48,15 @@ pub(in crate::mode::tui) async fn handle_action(
                 Some(root) => {
                     let root = std::path::absolute(&root).unwrap_or(root);
                     let source = crate::paths::base_override().map_or("", |(name, _)| name);
-                    let suffix = if source.is_empty() { String::new() } else { format!(" (from {source})") };
-                    format!("Global data directory: {}{suffix}", agents_strip::sanitize(&root.display().to_string()))
+                    let suffix = if source.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" (from {source})")
+                    };
+                    format!(
+                        "Global data directory: {}{suffix}",
+                        agents_strip::sanitize(&root.display().to_string())
+                    )
                 }
                 None => "Cannot resolve the global data directory".to_owned(),
             };
@@ -45,25 +65,44 @@ pub(in crate::mode::tui) async fn handle_action(
         KeyAction::BaseUsage => dim_line(term, BASE_USAGE)?,
         KeyAction::RequestBaseMove(path) => {
             if base_move_busy(app, turn_task.is_some()) {
-                return goal_line(term, "base migration requires an idle session with no running agents or jobs", Color::Yellow);
+                return goal_line(
+                    term,
+                    "base migration requires an idle session with no running agents or jobs",
+                    Color::Yellow,
+                );
             }
             match crate::base::Move::prepare(&path, &app.cwd) {
                 Ok(plan) => {
                     let from = agents_strip::sanitize(&plan.source().display().to_string());
                     let to = agents_strip::sanitize(&plan.destination().display().to_string());
-                    goal_line(term, &format!("Move all global NanoPi data from {from} to {to}?"), Color::Yellow)?;
+                    goal_line(
+                        term,
+                        &format!("Move all global NanoPi data from {from} to {to}?"),
+                        Color::Yellow,
+                    )?;
                     dim_line(term, "The original directory will be gone. Stop other NanoPi clients, background workers and scheduled Dream jobs first.")?;
                     dim_line(term, "Confirm with y: NanoPi will exit after the move. Restart to apply. Enter / Esc / n cancels.")?;
                     app.status_note = Some("migrate global base? [y/N]".into());
                     app.base_confirm = Some(plan);
                 }
-                Err(e) => goal_line(term, &format!("base migration: {}", agents_strip::sanitize(&format!("{e:#}"))), Color::Yellow)?,
+                Err(e) => goal_line(
+                    term,
+                    &format!(
+                        "base migration: {}",
+                        agents_strip::sanitize(&format!("{e:#}"))
+                    ),
+                    Color::Yellow,
+                )?,
             }
         }
         KeyAction::ConfirmBaseMove(plan) => {
             app.status_note = None;
             if base_move_busy(app, turn_task.is_some()) {
-                return goal_line(term, "base migration cancelled: the session is no longer idle", Color::Yellow);
+                return goal_line(
+                    term,
+                    "base migration cancelled: the session is no longer idle",
+                    Color::Yellow,
+                );
             }
             app.base_move = Some(plan);
             app.should_exit = true;
@@ -73,11 +112,21 @@ pub(in crate::mode::tui) async fn handle_action(
             dim_line(term, "Base migration cancelled.")?;
         }
         KeyAction::CancelTurn => {
-            cancel_turn(app, cancel.as_ref(), crate::agent_registry::global().as_deref());
+            cancel_turn(
+                app,
+                cancel.as_ref(),
+                crate::agent_registry::global().as_deref(),
+            );
         }
         KeyAction::GoalLoopUsage(msg) => {
             for l in msg.lines() {
-                insert_line(term, Line::from(vec![Span::styled(l.to_string(), Style::default().fg(Color::Yellow))]))?;
+                insert_line(
+                    term,
+                    Line::from(vec![Span::styled(
+                        l.to_string(),
+                        Style::default().fg(Color::Yellow),
+                    )]),
+                )?;
             }
         }
         KeyAction::Goal(cmd) => {
@@ -85,11 +134,21 @@ pub(in crate::mode::tui) async fn handle_action(
                 if app.status != Status::Streaming && turn_task.is_none() {
                     Box::pin(handle_action(
                         KeyAction::StartTurn(text),
-                        app, term, agent_slot, ag_rx, steer_tx, follow_up, cancel, turn_task,
+                        app,
+                        term,
+                        agent_slot,
+                        ag_rx,
+                        steer_tx,
+                        follow_up,
+                        cancel,
+                        turn_task,
                     ))
                     .await?;
                 } else {
-                    dim_line(term, "  (a turn is running — the goal is checked when it ends)")?;
+                    dim_line(
+                        term,
+                        "  (a turn is running — the goal is checked when it ends)",
+                    )?;
                 }
             }
         }
@@ -99,7 +158,10 @@ pub(in crate::mode::tui) async fn handle_action(
                 goal_line(term, &l, Color::Magenta)?;
             }
         }
-        KeyAction::GoalInline { preamble, condition } => {
+        KeyAction::GoalInline {
+            preamble,
+            condition,
+        } => {
             // The same alignment interview as `/goal`, with the text the
             // user wrote before the `/goal` line sent only once the
             // goal is confirmed — nothing runs before that.
@@ -111,7 +173,11 @@ pub(in crate::mode::tui) async fn handle_action(
             if let Some(p) = app.goal_prep.take() {
                 close_open_ask_user(app);
                 app.goal_kickoff = None;
-                goal_line(term, &format!("◎ goal not started — alignment cancelled: {}", p.condition), Color::Yellow)?;
+                goal_line(
+                    term,
+                    &format!("◎ goal not started — alignment cancelled: {}", p.condition),
+                    Color::Yellow,
+                )?;
                 let lines = restore_previous_goal(app, p.previous, &p.condition);
                 print_prep_lines(term, lines)?;
             }
@@ -138,27 +204,59 @@ pub(in crate::mode::tui) async fn handle_action(
                 p.view.switch_tab();
             }
         }
-        KeyAction::Effort(EffortCmd::Set(level)) => apply_effort(term, app, agent_slot, level).await?,
+        KeyAction::Effort(EffortCmd::Set(level)) => {
+            apply_effort(term, app, agent_slot, level).await?
+        }
         KeyAction::Effort(EffortCmd::Show) => {
             let level = app.thinking;
             let model = app.model.clone();
-            goal_line(term, &format!("effort: {}", effort_label(level)), Color::Indexed(108))?;
-            dim_line(term, &format!("  {model} receives: {}", crate::agent::thinking::describe(&model, level)))?;
-            dim_line(term, &format!("  {EFFORT_USAGE} · Shift+Tab cycles · /settings sets the default"))?;
+            goal_line(
+                term,
+                &format!("effort: {}", effort_label(level)),
+                Color::Indexed(108),
+            )?;
+            dim_line(
+                term,
+                &format!(
+                    "  {model} receives: {}",
+                    crate::agent::thinking::describe(&model, level)
+                ),
+            )?;
+            dim_line(
+                term,
+                &format!("  {EFFORT_USAGE} · Shift+Tab cycles · /settings sets the default"),
+            )?;
         }
         KeyAction::Memory(arg) => {
-            let endpoint = agent_slot.lock().await.as_ref().map(|a| a.base_url.clone()).unwrap_or_default();
+            let endpoint = agent_slot
+                .lock()
+                .await
+                .as_ref()
+                .map(|a| a.base_url.clone())
+                .unwrap_or_default();
             use crate::memory::MemoryCommandOutput;
             match crate::memory::command(&arg, &endpoint) {
-                Ok(MemoryCommandOutput::Status(status)) => print_status(term, memory_status_lines(&status, status_width(term)))?,
-                Ok(MemoryCommandOutput::Text(text)) => text.lines().try_for_each(|l| dim_line(term, l))?,
+                Ok(MemoryCommandOutput::Status(status)) => {
+                    print_status(term, memory_status_lines(&status, status_width(term)))?
+                }
+                Ok(MemoryCommandOutput::Text(text)) => {
+                    text.lines().try_for_each(|l| dim_line(term, l))?
+                }
                 Err(e) => goal_line(term, &format!("memory: {e:#}"), Color::Yellow)?,
             }
         }
         KeyAction::Dream(arg) => {
-            let local = matches!(arg.split_whitespace().next(), Some("status" | "log" | "schedule"));
+            let local = matches!(
+                arg.split_whitespace().next(),
+                Some("status" | "log" | "schedule")
+            );
             if local {
-                let endpoint = agent_slot.lock().await.as_ref().map(|a| a.base_url.clone()).unwrap_or_default();
+                let endpoint = agent_slot
+                    .lock()
+                    .await
+                    .as_ref()
+                    .map(|a| a.base_url.clone())
+                    .unwrap_or_default();
                 match crate::memory::dream_plan(&arg, &endpoint, &app.model) {
                     Ok(crate::memory::DreamPlan::Print(text)) => {
                         let width = term.size().map(|r| r.width).unwrap_or(80) as usize;
@@ -181,7 +279,11 @@ pub(in crate::mode::tui) async fn handle_action(
                 .map(|a| (a.model.clone(), a.base_url.clone(), a.api_key.clone()))
                 .or_else(|| app.session_conn.clone());
             let Some((model, base_url, api_key)) = conn else {
-                return goal_line(term, "dream: a turn is in flight — try again once it finishes", Color::Yellow);
+                return goal_line(
+                    term,
+                    "dream: a turn is in flight — try again once it finishes",
+                    Color::Yellow,
+                );
             };
             match crate::memory::dream_plan(&arg, &base_url, &model) {
                 Err(e) => goal_line(term, &format!("dream: {e:#}"), Color::Yellow)?,
@@ -225,7 +327,11 @@ pub(in crate::mode::tui) async fn handle_action(
             if arg == "list" || arg == "ls" {
                 let home = crate::paths::nanopi_home().unwrap_or_default();
                 let states = crate::background::list_in(&home);
-                for l in crate::background::list_lines(&states, crate::background::unix_now(), crate::background::is_running) {
+                for l in crate::background::list_lines(
+                    &states,
+                    crate::background::unix_now(),
+                    crate::background::is_running,
+                ) {
                     goal_line(term, &l, Color::Magenta)?;
                 }
             } else if arg == "cancel" {
@@ -246,28 +352,44 @@ pub(in crate::mode::tui) async fn handle_action(
                     // Agents are children of this process and would die
                     // with it anyway: stop them, and tell the worker
                     // which ones, so it can dispatch them again.
-                    let stopped = reg.as_ref().map(|r| stop_agents_for_handoff(r)).unwrap_or_default();
-                    goal_line(term, &format!("◐ stopped {} for the hand-off", agents_phrase(live)), Color::Magenta)?;
+                    let stopped = reg
+                        .as_ref()
+                        .map(|r| stop_agents_for_handoff(r))
+                        .unwrap_or_default();
+                    goal_line(
+                        term,
+                        &format!("◐ stopped {} for the hand-off", agents_phrase(live)),
+                        Color::Magenta,
+                    )?;
                     app.background_note = Some(stopped);
                 }
                 let live = live_agents(reg.as_deref());
-                let busy = app.status == Status::Streaming || turn_task.is_some() || compacting(app);
+                let busy =
+                    app.status == Status::Streaming || turn_task.is_some() || compacting(app);
                 if busy || live > 0 {
                     app.background_pending = true;
                     let when = match (busy, live > 0) {
-                        (_, true) => format!("once {} report{} and the turn ends", agents_phrase(live), if live == 1 { "s" } else { "" }),
+                        (_, true) => format!(
+                            "once {} report{} and the turn ends",
+                            agents_phrase(live),
+                            if live == 1 { "s" } else { "" }
+                        ),
                         _ => "when this turn ends".to_string(),
                     };
-                    goal_line(term, &format!("◐ going to the background {when} — the TUI then quits by itself"), Color::Magenta)?;
+                    goal_line(
+                        term,
+                        &format!("◐ going to the background {when} — the TUI then quits by itself"),
+                        Color::Magenta,
+                    )?;
                     dim_line(term, "  /background now stops the agents and goes at once · /background cancel · Esc cancels a running turn and the hand-off")?;
                 } else {
-                // Idle. A check in flight is redone by the worker.
-                let needs_eval = app.goal_eval.is_some();
-                abort_goal_eval(app);
-                if app.status_note.as_deref() == Some("◎ checking the goal…") {
-                    app.status_note = None;
-                }
-                hand_off_to_background(term, app, agent_slot, needs_eval, None).await?;
+                    // Idle. A check in flight is redone by the worker.
+                    let needs_eval = app.goal_eval.is_some();
+                    abort_goal_eval(app);
+                    if app.status_note.as_deref() == Some("◎ checking the goal…") {
+                        app.status_note = None;
+                    }
+                    hand_off_to_background(term, app, agent_slot, needs_eval, None).await?;
                 }
             }
         }
@@ -312,10 +434,13 @@ pub(in crate::mode::tui) async fn handle_action(
                 app.agents_strip_expanded = !app.agents_strip_expanded;
                 if app.agents_strip_expanded {
                     let width = term.size().map(|r| r.width).unwrap_or(80).max(1) as usize;
-                    insert_line(term, Line::from(vec![Span::styled(
-                        "── agents ──",
-                        Style::default().fg(Color::DarkGray),
-                    )]))?;
+                    insert_line(
+                        term,
+                        Line::from(vec![Span::styled(
+                            "── agents ──",
+                            Style::default().fg(Color::DarkGray),
+                        )]),
+                    )?;
                     for text in agents_detail_block(app, width) {
                         insert_line(term, Line::from(vec![Span::raw(text)]))?;
                     }
@@ -358,8 +483,14 @@ pub(in crate::mode::tui) async fn handle_action(
             app.model_probe = None;
             let endpoint = {
                 let g = agent_slot.lock().await;
-                let Some(a) = g.as_ref().filter(|_| app.status != Status::Streaming && !compacting(app)) else {
-                    return command_lines(term, ["model: wait for the current turn to finish".into()]);
+                let Some(a) = g
+                    .as_ref()
+                    .filter(|_| app.status != Status::Streaming && !compacting(app))
+                else {
+                    return command_lines(
+                        term,
+                        ["model: wait for the current turn to finish".into()],
+                    );
                 };
                 match picked_endpoint(choice, app, a) {
                     Ok(ep) if a.model == ep.model && app.account_id == ep.account_id => {
@@ -369,7 +500,10 @@ pub(in crate::mode::tui) async fn handle_action(
                     Err(e) => return command_lines(term, [format!("model: {e}")]),
                 }
             };
-            command_lines(term, [format!("[probing {}…]", model_probe_label(&endpoint))])?;
+            command_lines(
+                term,
+                [format!("[probing {}…]", model_probe_label(&endpoint))],
+            )?;
             app.model_probe = Some(ModelProbe::start(endpoint));
         }
         KeyAction::BackupImport(ev) => backup_import_event(term, app, ev).await?,
@@ -385,9 +519,15 @@ pub(in crate::mode::tui) async fn handle_action(
         KeyAction::Stats(arg) => command_lines(term, stats_command_lines(&arg, &app.cwd))?,
         KeyAction::Account(arg) => {
             let mut slot = agent_slot.lock().await;
-            let mutating = matches!(arg.split_whitespace().next(), Some("add" | "edit" | "remove" | "import"));
+            let mutating = matches!(
+                arg.split_whitespace().next(),
+                Some("add" | "edit" | "remove" | "import")
+            );
             if mutating && (slot.is_none() || app.status == Status::Streaming || compacting(app)) {
-                command_lines(term, ["account: wait for the current turn to finish".into()])?;
+                command_lines(
+                    term,
+                    ["account: wait for the current turn to finish".into()],
+                )?;
             } else {
                 let changed = handle_account_command(term, app, &arg).await?;
                 if changed {
@@ -396,9 +536,13 @@ pub(in crate::mode::tui) async fn handle_action(
                 }
             }
         }
-        KeyAction::NewSession | KeyAction::OpenResumePicker | KeyAction::ResumeSession(_)
-            | KeyAction::ShowCurrentName | KeyAction::ApplyName(_)
-            | KeyAction::ListSessions | KeyAction::CleanSessions(_) => {
+        KeyAction::NewSession
+        | KeyAction::OpenResumePicker
+        | KeyAction::ResumeSession(_)
+        | KeyAction::ShowCurrentName
+        | KeyAction::ApplyName(_)
+        | KeyAction::ListSessions
+        | KeyAction::CleanSessions(_) => {
             return session_actions(action, app, term, agent_slot).await;
         }
         KeyAction::SessionsUsage(msg) => {
@@ -412,11 +556,18 @@ pub(in crate::mode::tui) async fn handle_action(
                 )]),
             )?;
         }
-        KeyAction::CleanAgents(_) | KeyAction::ListAgents | KeyAction::OpenAgentsPicker
-            | KeyAction::ContinueAgent { .. } | KeyAction::MergeAgent(_)
-            | KeyAction::ResolveAgent(_) | KeyAction::StopAgents(_) | KeyAction::ShowWorkerUsage
-            | KeyAction::AgentsUsage(_) | KeyAction::SetOrchestrator(_)
-            | KeyAction::ShowOrchestrator | KeyAction::OrchestratorUsage(_) => {
+        KeyAction::CleanAgents(_)
+        | KeyAction::ListAgents
+        | KeyAction::OpenAgentsPicker
+        | KeyAction::ContinueAgent { .. }
+        | KeyAction::MergeAgent(_)
+        | KeyAction::ResolveAgent(_)
+        | KeyAction::StopAgents(_)
+        | KeyAction::ShowWorkerUsage
+        | KeyAction::AgentsUsage(_)
+        | KeyAction::SetOrchestrator(_)
+        | KeyAction::ShowOrchestrator
+        | KeyAction::OrchestratorUsage(_) => {
             return agent_commands(action, app, term, agent_slot).await;
         }
         KeyAction::CopyLastReply => {
@@ -493,14 +644,22 @@ pub(in crate::mode::tui) async fn handle_action(
         KeyAction::ApplyExport(_) | KeyAction::ApplyImport(_) => {
             return export_import_actions(action, app, term, agent_slot).await;
         }
-        KeyAction::ShowHotkeys | KeyAction::ShowSettings | KeyAction::ShowKeybindings
-            | KeyAction::ShowSkills | KeyAction::ShowTestImage | KeyAction::ShowImage(_)
-            | KeyAction::ShowMcp | KeyAction::ShowTools => {
+        KeyAction::ShowHotkeys
+        | KeyAction::ShowSettings
+        | KeyAction::ShowKeybindings
+        | KeyAction::ShowSkills
+        | KeyAction::ShowTestImage
+        | KeyAction::ShowImage(_)
+        | KeyAction::ShowMcp
+        | KeyAction::ShowTools => {
             return show_actions(action, app, term, agent_slot).await;
         }
-        KeyAction::OpenForkPicker | KeyAction::ForkChosen(..) | KeyAction::SummaryChosen(_)
-            | KeyAction::RunCustomSummary(_) | KeyAction::SummaryFinished(_)
-            | KeyAction::CancelPendingFork => {
+        KeyAction::OpenForkPicker
+        | KeyAction::ForkChosen(..)
+        | KeyAction::SummaryChosen(_)
+        | KeyAction::RunCustomSummary(_)
+        | KeyAction::SummaryFinished(_)
+        | KeyAction::CancelPendingFork => {
             return fork_summary_actions(action, app, term, agent_slot).await;
         }
         KeyAction::Reload => {
@@ -530,14 +689,22 @@ pub(in crate::mode::tui) async fn handle_action(
                     app.profile_picker = None;
                     app.status_note = None;
                     match crate::paths::nanopi_home() {
-                        Some(home) => handle_profile_use(term, app, agent_slot, &home, &name, true).await?,
+                        Some(home) => {
+                            handle_profile_use(term, app, agent_slot, &home, &name, true).await?
+                        }
                         None => command_lines(term, ["Cannot locate nanopi home".into()])?,
                     }
                 } else {
-                    command_lines(term, ["Choose a listed profile number or name (Esc cancels).".into()])?;
+                    command_lines(
+                        term,
+                        ["Choose a listed profile number or name (Esc cancels).".into()],
+                    )?;
                 }
             } else {
-                let account_wizard = app.profile_wizard.as_ref().is_some_and(|w| w.account_home.is_some());
+                let account_wizard = app
+                    .profile_wizard
+                    .as_ref()
+                    .is_some_and(|w| w.account_home.is_some());
                 profile_wizard_input(term, app, text).await?;
                 if account_wizard && app.profile_wizard.is_none() {
                     refresh_account_routing(app, agent_slot.lock().await.as_mut());
@@ -555,21 +722,32 @@ pub(in crate::mode::tui) async fn handle_action(
             }
             if app.profile_picker.take().is_some() {
                 app.status_note = None;
-                command_lines(term, ["Profile selection/edit cancelled; nothing saved.".into()])?;
+                command_lines(
+                    term,
+                    ["Profile selection/edit cancelled; nothing saved.".into()],
+                )?;
             }
             if let Some(w) = app.profile_wizard.take() {
                 app.status_note = None;
                 // An untouched folder goes away; one holding a draft stays
                 // so the next `/profile create` resumes with those answers.
                 if w.account_home.is_none() {
-                    if let Some(dir) = w.target.cfg_path.parent() { let _ = std::fs::remove_dir(dir); }
+                    if let Some(dir) = w.target.cfg_path.parent() {
+                        let _ = std::fs::remove_dir(dir);
+                    }
                 }
-                let kind = if w.account_home.is_some() { "account" } else { "profile" };
+                let kind = if w.account_home.is_some() {
+                    "account"
+                } else {
+                    "profile"
+                };
                 insert_line(
                     term,
                     Line::from(vec![Span::styled(
                         format!("{kind} `{}` not created (wizard cancelled)", w.name),
-                        Style::default().fg(Color::Yellow).add_modifier(Modifier::ITALIC),
+                        Style::default()
+                            .fg(Color::Yellow)
+                            .add_modifier(Modifier::ITALIC),
                     )]),
                 )?;
             }
@@ -579,7 +757,9 @@ pub(in crate::mode::tui) async fn handle_action(
                 term,
                 Line::from(vec![Span::styled(
                     msg,
-                    Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
                 )]),
             )?;
         }
@@ -597,7 +777,14 @@ pub(in crate::mode::tui) async fn handle_action(
                 let mut a = match slot.lock().await.take() {
                     Some(a) => a,
                     None => {
-                        return CompactOutcome { ran: false, before: 0, after: 0, usage: Default::default(), endpoint_usage: Default::default(), turn_count: 0 };
+                        return CompactOutcome {
+                            ran: false,
+                            before: 0,
+                            after: 0,
+                            usage: Default::default(),
+                            endpoint_usage: Default::default(),
+                            turn_count: 0,
+                        };
                     }
                 };
                 let before = a.context.estimate_chars();
@@ -620,7 +807,11 @@ pub(in crate::mode::tui) async fn handle_action(
             // context fits inside the verbatim tail budget, so there is
             // no head to summarize — the right call, but say so.
             let msg = if out.ran {
-                let saved = if out.before > 0 { out.before.saturating_sub(out.after) * 100 / out.before } else { 0 };
+                let saved = if out.before > 0 {
+                    out.before.saturating_sub(out.after) * 100 / out.before
+                } else {
+                    0
+                };
                 format!(
                     "[compacted: ~{} → {} tokens (-{saved}%)]",
                     crate::models::fmt_tokens((out.before / 4) as u32),
@@ -638,7 +829,9 @@ pub(in crate::mode::tui) async fn handle_action(
                 term,
                 Line::from(vec![Span::styled(
                     msg,
-                    Style::default().fg(Color::DarkGray).add_modifier(Modifier::ITALIC),
+                    Style::default()
+                        .fg(Color::DarkGray)
+                        .add_modifier(Modifier::ITALIC),
                 )]),
             )?;
             if out.ran || out.before > 0 {
@@ -648,10 +841,9 @@ pub(in crate::mode::tui) async fn handle_action(
                 app.turn_count = out.turn_count;
             }
         }
-        KeyAction::StartTurn(msg)
-            if compacting(app) || !app.compact_queue.is_empty() => {
-                app.compact_queue.push_back(QueuedTurn::Other(msg));
-            }
+        KeyAction::StartTurn(msg) if compacting(app) || !app.compact_queue.is_empty() => {
+            app.compact_queue.push_back(QueuedTurn::Other(msg));
+        }
         // A manual steer never waits in the compaction queue and never
         // echoes into scrollback: it goes straight to the pending
         // ledger, where the dock shows it and ↑ can take it back. The
@@ -663,7 +855,8 @@ pub(in crate::mode::tui) async fn handle_action(
         }
         KeyAction::ChatTurn { text, draft } if compacting(app) || !app.compact_queue.is_empty() => {
             app.pending_chat_shown = None;
-            app.compact_queue.push_back(QueuedTurn::Chat { text, draft });
+            app.compact_queue
+                .push_back(QueuedTurn::Chat { text, draft });
         }
         start @ (KeyAction::StartTurn(_) | KeyAction::ChatTurn { .. }) => {
             let (msg, draft) = match start {
@@ -677,7 +870,8 @@ pub(in crate::mode::tui) async fn handle_action(
                 // must not leak into whichever turn starts next.
                 app.pending_chat_shown = None;
                 if let Some(draft) = draft {
-                    app.compact_queue.push_back(QueuedTurn::Chat { text: msg, draft });
+                    app.compact_queue
+                        .push_back(QueuedTurn::Chat { text: msg, draft });
                 }
                 return Ok(());
             }
@@ -713,7 +907,8 @@ pub(in crate::mode::tui) async fn handle_action(
             // ask_user, so hide it and make stale calls fail fast.
             // Recomputed every turn, so it comes back by itself once
             // automation ends or pauses for the user.
-            let unattended = !std::mem::take(&mut app.user_typed_turn) && unattended_automation_turn(app);
+            let unattended =
+                !std::mem::take(&mut app.user_typed_turn) && unattended_automation_turn(app);
             app.ask_user_tool.set_unattended(unattended);
             let (tx, rx) = mpsc::channel::<AgentEvent>(64);
             let (steer_tx_inner, steer_rx) = mpsc::channel::<SteerMessage>(32);

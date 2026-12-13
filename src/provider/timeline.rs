@@ -38,7 +38,12 @@ pub(crate) async fn retry_wait(
     crate::diagnostics::backoff(delay, label, diag_parent).await;
     guard.end(
         Outcome::Ok,
-        Fields { wait_ms: Some(ms(delay)), status: diag.status, cause: diag.cause, ..Fields::default() },
+        Fields {
+            wait_ms: Some(ms(delay)),
+            status: diag.status,
+            cause: diag.cause,
+            ..Fields::default()
+        },
     );
 }
 

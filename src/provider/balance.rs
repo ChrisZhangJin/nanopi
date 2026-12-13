@@ -11,12 +11,7 @@
 //!
 //! Error strings carry only an HTTP status or a fixed cause, never a URL or
 //! a key.
-use std::{
-    collections::BTreeMap,
-    fs, io,
-    path::Path,
-    time::Duration,
-};
+use std::{collections::BTreeMap, fs, io, path::Path, time::Duration};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -36,9 +31,17 @@ const FETCH_TIMEOUT: Duration = Duration::from_secs(5);
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum BalanceKind {
     /// Prepaid balance; `total` only when the provider reports a cap.
-    Money { currency: String, remaining: f64, total: Option<f64> },
+    Money {
+        currency: String,
+        remaining: f64,
+        total: Option<f64>,
+    },
     /// Spend against an optional budget (LiteLLM, uncapped OpenRouter keys).
-    Spend { currency: String, spent: f64, budget: Option<f64> },
+    Spend {
+        currency: String,
+        spent: f64,
+        budget: Option<f64>,
+    },
     /// Locally recorded usage in the current period against configured limits.
     Usage {
         tokens: u64,
@@ -116,8 +119,13 @@ pub fn parse_moonshot(v: &Value) -> Result<BalanceKind, String> {
 /// `GET /v1/user/info`: `data.totalBalance` (string), falling back to
 /// `data.balance`.
 pub fn parse_siliconflow(v: &Value) -> Result<BalanceKind, String> {
-    let remaining = field(v, &["data", "totalBalance"]).or_else(|_| field(v, &["data", "balance"]))?;
-    Ok(BalanceKind::Money { currency: "CNY".into(), remaining, total: None })
+    let remaining =
+        field(v, &["data", "totalBalance"]).or_else(|_| field(v, &["data", "balance"]))?;
+    Ok(BalanceKind::Money {
+        currency: "CNY".into(),
+        remaining,
+        total: None,
+    })
 }
 
 /// `GET /api/v1/key`: a key with `limit` reports `limit_remaining` of
@@ -130,10 +138,15 @@ pub fn parse_openrouter(v: &Value) -> Result<BalanceKind, String> {
     match num(&d["limit"]) {
         Some(limit) => Ok(BalanceKind::Money {
             currency: "USD".into(),
-            remaining: num(&d["limit_remaining"]).unwrap_or(limit - num(&d["usage"]).unwrap_or(0.0)),
+            remaining: num(&d["limit_remaining"])
+                .unwrap_or(limit - num(&d["usage"]).unwrap_or(0.0)),
             total: Some(limit),
         }),
-        None => Ok(BalanceKind::Spend { currency: "USD".into(), spent: field(d, &["usage"])?, budget: None }),
+        None => Ok(BalanceKind::Spend {
+            currency: "USD".into(),
+            spent: field(d, &["usage"])?,
+            budget: None,
+        }),
     }
 }
 
@@ -149,11 +162,18 @@ pub fn parse_litellm(v: &Value) -> Result<BalanceKind, String> {
 
 // ---------------------------------------------------------------- status
 
-fn status_from_kind(account: &str, kind: BalanceKind, fetched_at: u64, cfg: Option<&BalanceConfig>) -> BalanceStatus {
+fn status_from_kind(
+    account: &str,
+    kind: BalanceKind,
+    fetched_at: u64,
+    cfg: Option<&BalanceConfig>,
+) -> BalanceStatus {
     let low_ratio = cfg.map_or(BalanceConfig::DEFAULT_LOW, |c| c.low());
     let low_amount = cfg.and_then(|c| c.low_amount);
     let (remaining, total) = match &kind {
-        BalanceKind::Money { remaining, total, .. } => (Some(*remaining), *total),
+        BalanceKind::Money {
+            remaining, total, ..
+        } => (Some(*remaining), *total),
         BalanceKind::Spend { spent, budget, .. } => (budget.map(|b| b - spent), *budget),
         _ => (None, None),
     };
@@ -182,12 +202,21 @@ fn status_from_kind(account: &str, kind: BalanceKind, fetched_at: u64, cfg: Opti
 /// `account` is left empty for the caller to fill in.
 pub fn usage_status(cfg: &BalanceConfig, totals: UsageTotals, now: u64) -> BalanceStatus {
     let tokens = totals.input.saturating_add(totals.output);
-    let dims = [(tokens, cfg.limit_tokens), (totals.requests, cfg.limit_requests)];
+    let dims = [
+        (tokens, cfg.limit_tokens),
+        (totals.requests, cfg.limit_requests),
+    ];
     let ratio = dims
         .iter()
-        .filter_map(|&(used, limit)| limit.filter(|&l| l > 0).map(|l| (1.0 - used as f64 / l as f64).max(0.0)))
+        .filter_map(|&(used, limit)| {
+            limit
+                .filter(|&l| l > 0)
+                .map(|l| (1.0 - used as f64 / l as f64).max(0.0))
+        })
         .reduce(f64::min);
-    let exhausted = dims.iter().any(|&(used, limit)| limit.is_some_and(|l| used >= l));
+    let exhausted = dims
+        .iter()
+        .any(|&(used, limit)| limit.is_some_and(|l| used >= l));
     BalanceStatus {
         account: String::new(),
         kind: BalanceKind::Usage {
@@ -224,7 +253,12 @@ pub fn period_start_day(period: &str, now: u64) -> String {
     start.format("%Y-%m-%d").to_string()
 }
 
-fn usage_for(home: &Path, account: &str, cfg: &BalanceConfig, now: u64) -> Result<BalanceStatus, String> {
+fn usage_for(
+    home: &Path,
+    account: &str,
+    cfg: &BalanceConfig,
+    now: u64,
+) -> Result<BalanceStatus, String> {
     let since = period_start_day(cfg.period(), now);
     let path = crate::stats::db_path_in(home);
     let totals = if path.exists() {
@@ -277,7 +311,10 @@ struct Cache {
 }
 
 fn read(home: &Path) -> Cache {
-    fs::read(home.join(FILE)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    fs::read(home.join(FILE))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
 }
 
 /// Read-modify-write under the sidecar lock, published atomically.
@@ -296,7 +333,11 @@ fn update<T>(home: &Path, f: impl FnOnce(&mut Cache) -> T) -> io::Result<T> {
 }
 
 fn load_account(home: &Path, account: &str) -> Option<Account> {
-    AccountStore::load_in(home).ok()?.accounts().get(account).cloned()
+    AccountStore::load_in(home)
+        .ok()?
+        .accounts()
+        .get(account)
+        .cloned()
 }
 
 /// The account's balance status from the cache (endpoint providers) or
@@ -319,7 +360,9 @@ pub fn status_for(home: &Path, account: &str) -> Option<BalanceStatus> {
     }
     let entry = read(home).accounts.remove(account);
     let mut status = match &entry {
-        Some(Entry { status: Some(s), .. }) => {
+        Some(Entry {
+            status: Some(s), ..
+        }) => {
             let mut s = s.clone();
             s.stale = now.saturating_sub(s.fetched_at) > STALE_SECS;
             s
@@ -358,7 +401,12 @@ pub fn status_for(home: &Path, account: &str) -> Option<BalanceStatus> {
 /// Mark the account exhausted (a Billing failure) until the next
 /// successful fetch.
 pub fn mark_exhausted(home: &Path, account: &str) {
-    if let Err(e) = update(home, |c| c.accounts.entry(account.into()).or_default().billing_exhausted = true) {
+    if let Err(e) = update(home, |c| {
+        c.accounts
+            .entry(account.into())
+            .or_default()
+            .billing_exhausted = true
+    }) {
         crate::note!("nanopi: debug: balance mark {account}: {e}");
     }
 }
@@ -369,7 +417,10 @@ pub fn mark_exhausted(home: &Path, account: &str) {
 fn claim(home: &Path, account: &str, now: u64) -> bool {
     update(home, |c| {
         let e = c.accounts.entry(account.into()).or_default();
-        if e.attempted_at != 0 && now.saturating_sub(e.attempted_at) < TTL_SECS && e.attempted_at <= now {
+        if e.attempted_at != 0
+            && now.saturating_sub(e.attempted_at) < TTL_SECS
+            && e.attempted_at <= now
+        {
             return false;
         }
         e.attempted_at = now;
@@ -400,7 +451,11 @@ fn record(home: &Path, account: &str, result: Result<BalanceStatus, String>) {
 /// kept.
 pub fn endpoint_url(provider: &str, base_url: &str) -> Option<String> {
     let mut root = base_url.trim_end_matches('/');
-    let suffixes: &[&str] = if provider == "openrouter" { &["/api/v1", "/v1"] } else { &["/v1"] };
+    let suffixes: &[&str] = if provider == "openrouter" {
+        &["/api/v1", "/v1"]
+    } else {
+        &["/v1"]
+    };
     for s in suffixes {
         if let Some(r) = root.strip_suffix(s) {
             root = r;
@@ -428,8 +483,12 @@ fn parse(provider: &str, base_url: &str, v: &Value) -> Result<BalanceKind, Strin
         _ => Err("unsupported balance provider".into()),
     }?;
     // International hosts bill in USD.
-    let host = url::Url::parse(base_url).ok().and_then(|u| u.host_str().map(str::to_ascii_lowercase)).unwrap_or_default();
-    let usd = (provider == "moonshot" && host.ends_with("moonshot.ai")) || (provider == "siliconflow" && host.ends_with("siliconflow.com"));
+    let host = url::Url::parse(base_url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+        .unwrap_or_default();
+    let usd = (provider == "moonshot" && host.ends_with("moonshot.ai"))
+        || (provider == "siliconflow" && host.ends_with("siliconflow.com"));
     if let (true, BalanceKind::Money { currency, .. }) = (usd, &mut kind) {
         *currency = "USD".into();
     }
@@ -455,7 +514,10 @@ async fn fetch(provider: &str, base_url: &str, key: &str) -> Result<BalanceKind,
     if !status.is_success() {
         return Err(format!("HTTP {}", status.as_u16()));
     }
-    let v: Value = resp.json().await.map_err(|_| "invalid response: not JSON".to_string())?;
+    let v: Value = resp
+        .json()
+        .await
+        .map_err(|_| "invalid response: not JSON".to_string())?;
     parse(provider, base_url, &v)
 }
 
@@ -469,7 +531,12 @@ fn refresh_one(home: &Path, id: &str, acct: &Account, provider: &str) {
             .build()
             .map_err(|_| "cannot start runtime".to_string())?;
         let kind = rt.block_on(fetch(provider, &acct.base_url, &key))?;
-        Ok(status_from_kind(id, kind, now_secs(), acct.balance.as_ref()))
+        Ok(status_from_kind(
+            id,
+            kind,
+            now_secs(),
+            acct.balance.as_ref(),
+        ))
     })();
     record(home, id, result);
 }
@@ -481,7 +548,8 @@ fn claim_due(home: &Path, store: &AccountStore, now: u64) -> Vec<(String, Accoun
         .iter()
         .filter_map(|(id, a)| {
             let p = a.balance_provider()?;
-            (p != "usage" && endpoint_url(p, &a.base_url).is_some()).then(|| (id.clone(), a.clone(), p.to_string()))
+            (p != "usage" && endpoint_url(p, &a.base_url).is_some())
+                .then(|| (id.clone(), a.clone(), p.to_string()))
         })
         .filter(|(id, _, _)| claim(home, id, now))
         .collect()
@@ -515,7 +583,12 @@ pub fn refresh_in_background(home: &Path, store: &AccountStore) {
 /// marked by a Billing failure. Stale data never hard-excludes.
 pub fn exhausted_for_routing(home: &Path, account: &str) -> bool {
     status_for(home, account).is_some_and(|s| {
-        s.exhausted && (!s.stale || read(home).accounts.get(account).is_some_and(|e| e.billing_exhausted))
+        s.exhausted
+            && (!s.stale
+                || read(home)
+                    .accounts
+                    .get(account)
+                    .is_some_and(|e| e.billing_exhausted))
     })
 }
 
@@ -539,7 +612,10 @@ pub fn pressures(home: &Path, store: &AccountStore) -> BTreeMap<String, f64> {
         .iter()
         .filter(|(_, a)| a.balance_provider().is_some())
         .filter_map(|(id, a)| {
-            let low = a.balance.as_ref().map_or(BalanceConfig::DEFAULT_LOW, BalanceConfig::low);
+            let low = a
+                .balance
+                .as_ref()
+                .map_or(BalanceConfig::DEFAULT_LOW, BalanceConfig::low);
             let p = low_pressure(&status_for(home, id)?, low);
             (p > 0.0).then(|| (id.clone(), p))
         })
@@ -601,15 +677,47 @@ fn label_at(s: &BalanceStatus, stale: bool, now: u64) -> (String, ratatui::style
     use ratatui::style::Color;
     let age = || ago(now.saturating_sub(s.fetched_at));
     let mut text = match &s.kind {
-        BalanceKind::Money { currency, remaining, total: None } => format!("{} \u{b7} {}", money(currency, *remaining), age()),
-        BalanceKind::Money { currency, remaining, total: Some(t) } => {
-            format!("{} / {} left \u{b7} {}", money(currency, *remaining), money(currency, *t), age())
+        BalanceKind::Money {
+            currency,
+            remaining,
+            total: None,
+        } => format!("{} \u{b7} {}", money(currency, *remaining), age()),
+        BalanceKind::Money {
+            currency,
+            remaining,
+            total: Some(t),
+        } => {
+            format!(
+                "{} / {} left \u{b7} {}",
+                money(currency, *remaining),
+                money(currency, *t),
+                age()
+            )
         }
-        BalanceKind::Spend { currency, spent, budget: Some(b) } => {
-            format!("{} / {} spent \u{b7} {}", money(currency, *spent), money(currency, *b), age())
+        BalanceKind::Spend {
+            currency,
+            spent,
+            budget: Some(b),
+        } => {
+            format!(
+                "{} / {} spent \u{b7} {}",
+                money(currency, *spent),
+                money(currency, *b),
+                age()
+            )
         }
-        BalanceKind::Spend { currency, spent, budget: None } => format!("{} spent \u{b7} {}", money(currency, *spent), age()),
-        BalanceKind::Usage { tokens, requests, limit_tokens, limit_requests, period } => {
+        BalanceKind::Spend {
+            currency,
+            spent,
+            budget: None,
+        } => format!("{} spent \u{b7} {}", money(currency, *spent), age()),
+        BalanceKind::Usage {
+            tokens,
+            requests,
+            limit_tokens,
+            limit_requests,
+            period,
+        } => {
             let mut parts = Vec::new();
             if let Some(l) = limit_tokens {
                 parts.push(format!("{} / {} tokens", count(*tokens), count(*l)));
@@ -662,7 +770,9 @@ pub fn balance_label(s: &BalanceStatus, stale: bool) -> (String, ratatui::style:
 /// before the first result.
 pub fn labels(home: &Path) -> BTreeMap<String, (String, ratatui::style::Color)> {
     use ratatui::style::Color;
-    let Ok(store) = AccountStore::load_in(home) else { return BTreeMap::new() };
+    let Ok(store) = AccountStore::load_in(home) else {
+        return BTreeMap::new();
+    };
     store
         .accounts()
         .iter()
@@ -670,7 +780,10 @@ pub fn labels(home: &Path) -> BTreeMap<String, (String, ratatui::style::Color)> 
             let label = if a.balance_provider().is_none() {
                 ("balance: not configured".to_string(), Color::DarkGray)
             } else {
-                status_for(home, id).map_or_else(|| ("balance: pending".to_string(), Color::DarkGray), |s| balance_label(&s, s.stale))
+                status_for(home, id).map_or_else(
+                    || ("balance: pending".to_string(), Color::DarkGray),
+                    |s| balance_label(&s, s.stale),
+                )
             };
             (id.clone(), label)
         })
