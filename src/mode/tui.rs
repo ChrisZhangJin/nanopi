@@ -1406,6 +1406,8 @@ struct App {
     backup_import: Option<BackupImport>,
     /// `/profile edit|create` overlay (owns every key while open).
     profile_editor: Option<crate::mode::profile_editor::ProfileEditor>,
+    /// `/account` (no argument) settings overlay (owns every key while open).
+    account_panel: Option<crate::mode::account_panel::AccountPanel>,
     profile_picker: Option<Vec<String>>,
     profile_delete: Option<ProfileDeleteConfirm>,
     base_confirm: Option<crate::base::Move>,
@@ -1804,6 +1806,7 @@ impl App {
             backup_prompt: None,
             backup_import: None,
             profile_editor: None,
+            account_panel: None,
             profile_picker: None,
             profile_delete: None,
             base_confirm: None,
@@ -2117,6 +2120,8 @@ enum KeyAction {
     BackupImport(crate::mode::backup_import::ImportEvent),
     /// A decision in the `/profile edit|create` overlay.
     ProfileEditor(crate::mode::profile_editor::EditorEvent),
+    /// A change or close in the `/account` settings overlay.
+    AccountPanel(crate::mode::account_panel::PanelEvent),
     /// `/model refresh [account]`: force model discovery, then open the picker.
     RefreshModels(Option<String>),
     /// Shift+Tab (PI's `app.thinking.cycle`): step through Off →
@@ -2323,6 +2328,12 @@ fn interpret_key(app: &mut App, k: KeyEvent) -> KeyAction {
             ev => KeyAction::ProfileEditor(ev),
         };
     }
+    if let Some(p) = app.account_panel.as_mut() {
+        return match p.handle_key(k) {
+            crate::mode::account_panel::PanelEvent::None => KeyAction::Nothing,
+            ev => KeyAction::AccountPanel(ev),
+        };
+    }
     if let Some(form) = app.account_editor.as_mut() {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         if k.code == KeyCode::Esc || (ctrl && k.code == KeyCode::Char('c')) {
@@ -2360,7 +2371,7 @@ fn interpret_key(app: &mut App, k: KeyEvent) -> KeyAction {
         }
         return KeyAction::Nothing;
     }
-    if app.profile_wizard.is_some() || app.account_editor.is_some() || app.backup_prompt.is_some() || app.profile_picker.is_some() {
+    if app.profile_wizard.is_some() || app.account_editor.is_some() || app.account_panel.is_some() || app.backup_prompt.is_some() || app.profile_picker.is_some() {
         let ctrl_c = k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL);
         if (k.code == KeyCode::Esc && k.modifiers.is_empty()) || ctrl_c {
             app.input.clear();
@@ -3187,7 +3198,7 @@ const ACCOUNT_ID_SUBS: &[&str] = &["show", "edit", "remove", "delete", "rm", "te
 
 // The `/account` vocabulary exactly as the dispatcher accepts it.
 const ACCOUNT_SUBS: &[(&str, &str)] = &[
-    ("list", "Show all accounts"),
+    ("list", "Show all accounts (no argument opens the settings panel)"),
     ("show", "Show one account"),
     ("add", "Add an account (wizard asks for the id if omitted)"),
     ("edit", "Edit an account"),
@@ -3343,7 +3354,7 @@ fn argument_candidates_cached(
 /// the built-in list — mirrors PI's autocomplete provider
 /// (interactive-mode.ts:649-661).
 fn sync_palette(app: &mut App) {
-    if app.base_confirm.is_some() || app.profile_delete.is_some() || app.profile_wizard.is_some() || app.account_editor.is_some() || app.backup_prompt.is_some() || app.backup_import.is_some() || app.profile_editor.is_some() || app.profile_picker.is_some() || app.ask_user.is_some() {
+    if app.base_confirm.is_some() || app.profile_delete.is_some() || app.profile_wizard.is_some() || app.account_editor.is_some() || app.backup_prompt.is_some() || app.backup_import.is_some() || app.profile_editor.is_some() || app.account_panel.is_some() || app.profile_picker.is_some() || app.ask_user.is_some() {
         app.palette = None;
         app.palette_arg_prefix = None;
         app.palette_arg_cache = None;
@@ -4235,7 +4246,7 @@ fn recover_pending_chat(app: &mut App) {
     if app.input.is_empty() && !dock_overlay_open(app)
         && app.capture == CaptureMode::None && app.capture_key_for.is_none()
         && app.profile_wizard.is_none() && app.account_editor.is_none()
-        && app.profile_editor.is_none() && app.profile_picker.is_none()
+        && app.profile_editor.is_none() && app.account_panel.is_none() && app.profile_picker.is_none()
         && app.backup_prompt.is_none() && app.backup_import.is_none()
         && app.base_confirm.is_none() && app.ask_user.is_none() && app.sudo_pending.is_none()
     {
@@ -4828,7 +4839,7 @@ fn ask_user_tick(app: &mut App) -> AskUserTick {
         }
         return AskUserTick::Nothing;
     }
-    if app.sudo_pending.is_some() || app.backup_import.is_some() || app.profile_editor.is_some() {
+    if app.sudo_pending.is_some() || app.backup_import.is_some() || app.profile_editor.is_some() || app.account_panel.is_some() {
         return AskUserTick::Nothing;
     }
     while let Ok(request) = app.ask_user_rx.try_recv() {
@@ -5163,7 +5174,7 @@ async fn run_app(
                 // ever run — would sit unheard until the user typed
                 // something, which is the silent-drop shape all over
                 // again.
-                if compacting(app) || app.base_confirm.is_some() || app.profile_delete.is_some() || app.profile_editor.is_some() || app.profile_picker.is_some() || app.profile_wizard.is_some() || app.account_editor.is_some() || app.backup_prompt.is_some() || app.backup_import.is_some() {
+                if compacting(app) || app.base_confirm.is_some() || app.profile_delete.is_some() || app.profile_editor.is_some() || app.account_panel.is_some() || app.profile_picker.is_some() || app.profile_wizard.is_some() || app.account_editor.is_some() || app.backup_prompt.is_some() || app.backup_import.is_some() {
                     // Nothing new starts while a modal setup or compaction is active.
                 } else if app.status != Status::Streaming && turn_task.is_none() {
                     // Agent reports / plugin messages never start a turn
@@ -5201,7 +5212,7 @@ async fn run_app(
                 // close it when the asking turn went away.
                 poll_ask_user(term, app)?;
                 // /goal verdicts and retries, /loop iterations.
-                let idle = app.status != Status::Streaming && turn_task.is_none() && !compacting(app) && app.base_confirm.is_none() && app.profile_delete.is_none() && app.profile_editor.is_none() && app.profile_picker.is_none() && app.profile_wizard.is_none() && app.account_editor.is_none() && app.backup_prompt.is_none() && app.backup_import.is_none();
+                let idle = app.status != Status::Streaming && turn_task.is_none() && !compacting(app) && app.base_confirm.is_none() && app.profile_delete.is_none() && app.profile_editor.is_none() && app.account_panel.is_none() && app.profile_picker.is_none() && app.profile_wizard.is_none() && app.account_editor.is_none() && app.backup_prompt.is_none() && app.backup_import.is_none();
                 // A hand-off that waited for agents: go once everything
                 // has settled (their reports normally arrive as a turn,
                 // and that turn's end hands off; this covers the rest).
@@ -5309,6 +5320,9 @@ async fn run_app(
                     }
                     Some(Ok(Event::Paste(s))) if app.profile_editor.is_some() => {
                         if let Some(e) = app.profile_editor.as_mut() { e.paste(&s); }
+                    }
+                    Some(Ok(Event::Paste(s))) if app.account_panel.is_some() => {
+                        if let Some(p) = app.account_panel.as_mut() { p.paste(&s); }
                     }
                     Some(Ok(Event::Paste(s))) if app.base_confirm.is_none() && app.profile_delete.is_none() && app.backup_import.is_none() => {
                         paste_into_input(app, &s);
@@ -5909,6 +5923,7 @@ async fn handle_action(
         }
         KeyAction::BackupImport(ev) => backup_import_event(term, app, ev).await?,
         KeyAction::ProfileEditor(ev) => profile_editor_event(term, app, agent_slot, ev).await?,
+        KeyAction::AccountPanel(ev) => account_panel_event(term, app, agent_slot, ev).await?,
         KeyAction::Backup(arg) => {
             if app.status == Status::Streaming || compacting(app) {
                 command_lines(term, ["backup: wait for the current turn to finish".into()])?;
@@ -9298,7 +9313,7 @@ async fn poll_goal_and_loop(
         || app.account_editor.is_some()
         || app.backup_prompt.is_some()
         || app.backup_import.is_some()
-        || app.profile_editor.is_some() || app.profile_picker.is_some()
+        || app.profile_editor.is_some() || app.account_panel.is_some() || app.profile_picker.is_some()
         || app.summarize_task.is_some()
         || app.command_task.is_some()
         || app.pending_fork.is_some()
@@ -10056,6 +10071,30 @@ async fn profile_editor_event(term: &mut Term, app: &mut App, agent: &Arc<Mutex<
     }
 }
 
+async fn account_panel_event(term: &mut Term, app: &mut App, agent: &Arc<Mutex<Option<Agent>>>, ev: crate::mode::account_panel::PanelEvent) -> Result<()> {
+    use crate::mode::account_panel::PanelEvent;
+    match ev {
+        PanelEvent::None => {}
+        PanelEvent::Close => {
+            app.account_panel = None;
+            app.status_note = None;
+        }
+        PanelEvent::Changed => {
+            app.model_probe = None;
+            refresh_account_routing(app, agent.lock().await.as_mut());
+        }
+        PanelEvent::EditAccount(id) => {
+            app.account_panel = None;
+            match crate::paths::nanopi_home().ok_or_else(|| "cannot resolve ~/.nanopi".to_string())
+                .and_then(|home| crate::wizard::AccountEditor::open(&home, &id)) {
+                Ok(editor) => app.account_editor = Some(AccountForm { editor, focus: 0, editing: false, confirm: false, error: None }),
+                Err(e) => { redraw(term, app)?; return command_lines(term, [format!("account: {e}")]); }
+            }
+        }
+    }
+    redraw(term, app)
+}
+
 fn refresh_account_routing(app: &mut App, agent: Option<&mut Agent>) {
     retarget_worker_routing(app, agent, None);
 }
@@ -10311,7 +10350,14 @@ async fn handle_account_command(term: &mut Term, app: &mut App, arg: &str) -> Re
         });
         return profile_wizard_drive(term, app, reply).await.map(|_| false);
     }
-    if matches!(words.as_slice(), [] | ["list"] | ["show", _]) {
+    if words.is_empty() {
+        match crate::mode::account_panel::AccountPanel::open(&home) {
+            Ok(panel) => app.account_panel = Some(panel),
+            Err(e) => command_lines(term, [format!("account: {e}")])?,
+        }
+        return Ok(false);
+    }
+    if matches!(words.as_slice(), ["list"] | ["show", _]) {
         let id = words.get(1).copied();
         match AccountStore::load_in(&home).and_then(|store| {
             account_ui::account_statuses(&home, &store, id, Some(&app.account_id))
@@ -12172,6 +12218,9 @@ fn wanted_dock_height_at(app: &App, width: u16, term_rows: u16) -> u16 {
     if app.profile_editor.is_some() {
         return crate::mode::profile_editor::ProfileEditor::wanted_height(term_rows, DOCK_HEIGHT);
     }
+    if app.account_panel.is_some() {
+        return crate::mode::account_panel::AccountPanel::wanted_height(term_rows, DOCK_HEIGHT);
+    }
     if app.ask_user.is_some() {
         return crate::mode::ask_user::AskView::wanted_height(term_rows, DOCK_HEIGHT);
     }
@@ -12837,6 +12886,10 @@ fn draw_dock(buf: &mut Buffer, area: Rect, app: &App) {
     }
     if let Some(e) = &app.profile_editor {
         e.draw(buf, area);
+        return;
+    }
+    if let Some(p) = &app.account_panel {
+        p.draw(buf, area);
         return;
     }
     if let Some(a) = &app.ask_user {

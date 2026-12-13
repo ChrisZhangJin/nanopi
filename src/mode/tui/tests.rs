@@ -7518,3 +7518,35 @@ fn settings_menu_has_tip_rows() {
     let labels: Vec<String> = build_settings_menu(&app.settings_file).visible().iter().map(|i| i.label.clone()).collect();
     assert!(labels.contains(&"Show tips               off".to_string()), "{labels:?}");
 }
+
+#[test]
+fn account_panel_overlay_owns_the_dock_and_every_key() {
+    use crate::mode::account_panel::{tests as ap, PanelEvent};
+    let (_dir, panel) = ap::fixture();
+    let mut app = mkapp();
+    app.term_rows = 40;
+    app.account_panel = Some(panel);
+    assert!(matches!(interpret_key(&mut app, KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE)), KeyAction::Nothing));
+    sync_palette(&mut app);
+    assert!(app.palette.is_none() && app.input.as_string().is_empty());
+    assert!(wanted_dock_height(&app) > DOCK_HEIGHT, "the overlay grows the dock");
+    assert!(matches!(interpret_key(&mut app, KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE)), KeyAction::Nothing));
+    let area = Rect::new(0, 0, 110, 20);
+    let mut buf = Buffer::empty(area);
+    draw_dock(&mut buf, area, &app);
+    let text: String = (0..20).map(|y| (0..110).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>() + "\n").collect();
+    assert!(text.contains("Accounts") && text.contains("2 Models") && text.contains("gpt-4.1"), "{text}");
+    assert!(matches!(interpret_key(&mut app, KeyEvent::new(KeyCode::Right, KeyModifiers::NONE)), KeyAction::Nothing));
+    assert!(matches!(interpret_key(&mut app, KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE)),
+        KeyAction::AccountPanel(PanelEvent::Changed)));
+    assert!(matches!(interpret_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+        KeyAction::AccountPanel(PanelEvent::Close)));
+}
+
+#[test]
+fn account_menu_keeps_list_and_mentions_the_panel() {
+    assert!(ACCOUNT_SUBS.iter().any(|(s, d)| *s == "list" && d.contains("settings panel")));
+    for sub in ["list", "show", "add", "edit", "remove", "test", "import"] {
+        assert!(ACCOUNT_SUBS.iter().any(|(s, _)| *s == sub), "{sub}");
+    }
+}

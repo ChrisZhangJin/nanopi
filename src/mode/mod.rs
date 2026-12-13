@@ -6,6 +6,7 @@ pub mod model_calls;
 pub mod agents_strip;
 pub(crate) mod ask_user;
 pub(crate) mod backup_import;
+pub(crate) mod account_panel;
 pub(crate) mod overlay;
 pub(crate) mod profile_editor;
 pub mod compact_bar;
