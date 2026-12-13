@@ -18,6 +18,18 @@ pub fn atomic_write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     replace(path, bytes, Some(0o600))
 }
 
+/// Create `dir` and any missing parents, owner-only (`0700` on unix).
+pub fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    let mut b = std::fs::DirBuilder::new();
+    b.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        b.mode(0o700);
+    }
+    b.create(dir)
+}
+
 fn temp_beside(path: &Path) -> PathBuf {
     let dir = path
         .parent()

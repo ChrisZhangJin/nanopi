@@ -121,9 +121,7 @@ pub fn parse_stats_args(arg: &str) -> StatsCmd {
     }
 }
 
-fn sql_err(e: rusqlite::Error) -> String {
-    format!("stats store: {e}")
-}
+use super::sql_err;
 
 pub struct Store {
     /// Shared with the sibling statistics modules (`impl Store` blocks).

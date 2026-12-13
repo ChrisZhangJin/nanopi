@@ -315,9 +315,7 @@ pub(crate) fn human_tokens(n: u64) -> String {
     }
 }
 
-fn now_secs() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
-}
+use crate::util::time::now_secs;
 
 impl AccountPanel {
     /// Load `home`'s accounts and kick off one background balance refresh.

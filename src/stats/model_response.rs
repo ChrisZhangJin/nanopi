@@ -111,9 +111,7 @@ pub fn note_retry(wait_ms: u64) {
     });
 }
 
-fn clamp_i64(v: u64) -> i64 {
-    v.min(i64::MAX as u64) as i64
-}
+use super::clamp_i64;
 
 /// One stored row.
 #[derive(Debug, Clone, PartialEq, Eq)]

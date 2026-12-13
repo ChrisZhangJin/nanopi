@@ -42,6 +42,16 @@ pub fn db_path_in(home: &Path) -> PathBuf {
     home.join("stats.db")
 }
 
+/// A store error as the `stats store: …` line every submodule reports.
+pub(crate) fn sql_err(e: rusqlite::Error) -> String {
+    format!("stats store: {e}")
+}
+
+/// `v` as an SQLite INTEGER, saturating at `i64::MAX`.
+pub(crate) fn clamp_i64(v: u64) -> i64 {
+    v.min(i64::MAX as u64) as i64
+}
+
 /// Rename `src` (with its possible `-wal` / `-shm` companions) to a
 /// non-clobbering timestamped backup next to itself. Best-effort: a missing
 /// file is not an error, failures are debug-logged, startup never fails here.

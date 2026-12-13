@@ -9,13 +9,13 @@
 //! agents' briefs/reports/transcripts. This exclusion is path-based, not
 //! name-based, so `.nanopi/skills` stays searchable with `all=true`.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
 use crate::agent::context::ToolSpec;
-use crate::tool::{Tool, ToolContext, ToolError, ToolOutput};
+use crate::tool::{resolve_dir, Tool, ToolContext, ToolError, ToolOutput};
 
 const MAX_RESULTS: usize = 1000;
 const MAX_DEPTH: usize = 32;
@@ -159,28 +159,10 @@ fn walk(
     }
 }
 
-fn resolve_dir(cwd: &Path, p: &str) -> Result<PathBuf, ToolError> {
-    let candidate = if Path::new(p).is_absolute() {
-        PathBuf::from(p)
-    } else {
-        cwd.join(p)
-    };
-    let normalized = std::fs::canonicalize(&candidate).map_err(|e| {
-        ToolError::Execution(format!("cannot resolve {}: {e}", candidate.display()))
-    })?;
-    // v0.9.2: no cwd-escape guard on read-only tools (see tool/read.rs).
-    if !normalized.is_dir() {
-        return Err(ToolError::Execution(format!(
-            "not a directory: {}",
-            normalized.display()
-        )));
-    }
-    Ok(normalized)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     fn tmp() -> PathBuf {
         let mut p = std::env::temp_dir();

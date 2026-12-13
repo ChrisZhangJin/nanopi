@@ -71,15 +71,7 @@ fn clip(s: &str, width: usize) -> String {
     out
 }
 
-/// `s` cut to `max` characters with a trailing `…`.
-fn cap_chars(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        return s.to_string();
-    }
-    let mut out: String = s.chars().take(max).collect();
-    out.push('…');
-    out
-}
+use crate::util::text::clip as cap_chars;
 
 /// Break `text` into lines of at most `width` display columns: at spaces
 /// when there is one to break at, mid-word when there is not.

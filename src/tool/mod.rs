@@ -893,6 +893,29 @@ pub fn split_tool_allowlist(
     (builtin, plugin, unknown)
 }
 
+/// `p` (absolute, or relative to `cwd`) canonicalised, and required to be a
+/// directory. Shared by the read-only `ls` and `find` tools.
+// v0.9.2: no cwd-escape guard on read-only tools (see tool/read.rs
+// for the rationale — PI / Claude Code don't sandbox these, and
+// bash bypasses them anyway).
+pub(crate) fn resolve_dir(cwd: &Path, p: &str) -> Result<PathBuf, ToolError> {
+    let candidate = if Path::new(p).is_absolute() {
+        PathBuf::from(p)
+    } else {
+        cwd.join(p)
+    };
+    let normalized = std::fs::canonicalize(&candidate).map_err(|e| {
+        ToolError::Execution(format!("cannot resolve {}: {e}", candidate.display()))
+    })?;
+    if !normalized.is_dir() {
+        return Err(ToolError::Execution(format!(
+            "not a directory: {}",
+            normalized.display()
+        )));
+    }
+    Ok(normalized)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

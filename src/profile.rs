@@ -142,16 +142,7 @@ pub fn prepare_dir_in(home: &Path, name: &str) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
-pub(crate) fn create_private_dir(dir: &Path) -> std::io::Result<()> {
-    let mut b = std::fs::DirBuilder::new();
-    b.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        b.mode(0o700);
-    }
-    b.create(dir)
-}
+pub(crate) use crate::util::fsx::create_private_dir;
 
 /// Create profile `name` WITHOUT the wizard. Its config starts as a
 /// copy of `copy_from` when that file exists (so the new profile works

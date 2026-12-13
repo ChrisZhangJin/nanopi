@@ -1021,20 +1021,7 @@ fn valid_agent_id(id: &str) -> Option<u64> {
     rest.parse::<u64>().ok()
 }
 
-fn create_private_dir(dir: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::create_dir_all(dir)
-    }
-}
+use crate::util::fsx::create_private_dir;
 
 /// SIGKILL a process group. ESRCH (already gone) is ignored. The pid-reuse
 /// window between child exit and this call is accepted (research A1).

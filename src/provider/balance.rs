@@ -15,7 +15,7 @@ use std::{
     collections::BTreeMap,
     fs, io,
     path::Path,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 
 use serde::{Deserialize, Serialize};
@@ -67,9 +67,7 @@ pub struct BalanceStatus {
     pub stale: bool,
 }
 
-fn now_secs() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or_default()
-}
+use crate::util::time::now_secs;
 
 // ---------------------------------------------------------------- parsing
 

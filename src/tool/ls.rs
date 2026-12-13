@@ -4,13 +4,11 @@
 //! with dirs before files. Capped at 1000 entries; overflow noted in
 //! metadata.
 
-use std::path::{Path, PathBuf};
-
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
 use crate::agent::context::ToolSpec;
-use crate::tool::{Tool, ToolContext, ToolError, ToolOutput};
+use crate::tool::{resolve_dir, Tool, ToolContext, ToolError, ToolOutput};
 
 const MAX_ENTRIES: usize = 1000;
 
@@ -85,30 +83,10 @@ impl Tool for LsTool {
     }
 }
 
-fn resolve_dir(cwd: &Path, p: &str) -> Result<PathBuf, ToolError> {
-    let candidate = if Path::new(p).is_absolute() {
-        PathBuf::from(p)
-    } else {
-        cwd.join(p)
-    };
-    let normalized = std::fs::canonicalize(&candidate).map_err(|e| {
-        ToolError::Execution(format!("cannot resolve {}: {e}", candidate.display()))
-    })?;
-    // v0.9.2: no cwd-escape guard on read-only tools (see tool/read.rs
-    // for the rationale — PI / Claude Code don't sandbox these, and
-    // bash bypasses them anyway).
-    if !normalized.is_dir() {
-        return Err(ToolError::Execution(format!(
-            "not a directory: {}",
-            normalized.display()
-        )));
-    }
-    Ok(normalized)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     fn tmp() -> PathBuf {
         let mut p = std::env::temp_dir();

@@ -61,13 +61,7 @@ CREATE TABLE IF NOT EXISTS usage_daily (
     requests INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (day, account, model));";
 
-fn sql_err(e: rusqlite::Error) -> String {
-    format!("stats store: {e}")
-}
-
-fn clamp_i64(v: u64) -> i64 {
-    v.min(i64::MAX as u64) as i64
-}
+use super::{clamp_i64, sql_err};
 
 /// One finished dispatch. `score` is stored as given (normally
 /// [`outcome_score`] of the other fields; already ×0.3 when the row arrives
@@ -510,15 +504,7 @@ pub fn tier_prior(model: &str) -> f64 {
     }
 }
 
-fn fmt_tokens(v: f64) -> String {
-    if v >= 1e6 {
-        format!("{:.1}M", v / 1e6)
-    } else if v >= 1e3 {
-        format!("{:.1}k", v / 1e3)
-    } else {
-        format!("{v:.0}")
-    }
-}
+use crate::util::text::fmt_tokens;
 
 fn fmt_duration(ms: f64) -> String {
     let s = ms / 1000.0;

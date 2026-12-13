@@ -356,13 +356,7 @@ pub fn models_for_vendor(vendor: &str) -> Vec<ModelInfo> {
 
 /// Format a token count: 1234 -> "1.2k", 1_234_567 -> "1.2M".
 pub fn fmt_tokens(n: u32) -> String {
-    if n >= 1_000_000 {
-        format!("{:.1}M", n as f64 / 1_000_000.0)
-    } else if n >= 1_000 {
-        format!("{:.1}k", n as f64 / 1_000.0)
-    } else {
-        n.to_string()
-    }
+    crate::util::text::fmt_tokens(f64::from(n))
 }
 
 /// Model catalogue: id, vendor, context window.
