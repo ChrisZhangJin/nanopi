@@ -1,6 +1,6 @@
 //! User-rebindable keybindings (spec §2.3).
 //!
-//! Every runtime chord check in `mode::tui::interpret_key` goes
+//! Every runtime chord check in `mode::tui::keymap::interpret_key` goes
 //! through `KeyBindings::matches`. Defaults match today's hardcoded
 //! behaviour; the user's overrides are persisted by `settings_toml`.
 

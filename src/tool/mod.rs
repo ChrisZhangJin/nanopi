@@ -787,7 +787,7 @@ impl ToolRegistry {
     /// Add the interactive `ask_user` tool. Typed to that one tool so
     /// this cannot become a general door into a closed list. Only the
     /// TUI calls it, on its orchestrator registry
-    /// (`mode::tui::apply_orchestrator_mode`); no generic constructor
+    /// (`mode::tui::commands::dispatch::apply_orchestrator_mode`); no generic constructor
     /// here ever registers `ask_user`, so children, workers and print
     /// mode cannot get it.
     pub(crate) fn add_ask_user(&mut self, tool: ask_user::AskUserTool) {

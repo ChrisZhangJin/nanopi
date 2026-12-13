@@ -2,7 +2,8 @@
 //! structured questions and waits for the answers.
 //!
 //! **Where it exists.** Only the TUI's main orchestrator agent gets it,
-//! registered by `mode::tui::apply_orchestrator_mode` on top of the
+//! registered by `mode::tui::commands::dispatch::apply_orchestrator_mode`
+//! on top of the
 //! closed [`ToolRegistry::orchestrator`](super::ToolRegistry::orchestrator)
 //! list. It is in none of the generic sets (`standard*`, `orchestrator()`),
 //! so children, workers, print mode, plugins and MCP never see it: there

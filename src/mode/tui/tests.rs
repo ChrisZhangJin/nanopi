@@ -79,7 +79,7 @@ fn the_plugin_overflow_is_drained_last_of_the_three_sources() {
 /// home still runs once per turn.
 #[test]
 fn the_send_sink_is_republished_on_every_turn_not_once_at_startup() {
-    let src = include_str!("../tui.rs");
+    let src = include_str!("actions/handle.rs");
     let arm = src
         .split_once("start @ (KeyAction::StartTurn(_) | KeyAction::ChatTurn { .. }) => {")
         .expect("the turn-start arm must exist")
@@ -6424,8 +6424,20 @@ fn a_rebuilt_registry_keeps_mcp_and_control_tools() {
 /// call below is the old per-site shape, which no site may use.
 #[test]
 fn no_rebuild_site_calls_tui_registry_directly() {
-    let src = include_str!("../tui.rs");
-    let production = &src[..src.find("#[cfg(test)]\nmod tests").expect("test module marker")];
+    fn collect(dir: &std::path::Path, out: &mut String) {
+        let mut entries: Vec<_> = std::fs::read_dir(dir).expect("read tui dir").map(|e| e.expect("dir entry").path()).collect();
+        entries.sort();
+        for path in entries {
+            if path.is_dir() {
+                collect(&path, out);
+            } else if path.extension().is_some_and(|e| e == "rs") && path.file_name().is_some_and(|n| n != "tests.rs") {
+                out.push_str(&std::fs::read_to_string(&path).expect("read tui source"));
+            }
+        }
+    }
+    let root = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/src/mode/tui"));
+    let mut production = std::fs::read_to_string(root.with_extension("rs")).expect("read tui.rs");
+    collect(root, &mut production);
     let needle = ["tui_registry(", "&app"].concat();
     assert_eq!(
         production.matches(&needle).count(),
