@@ -829,27 +829,30 @@ pub(crate) fn model_prior(m: &WorkerModel) -> f64 {
     }
 }
 
-/// Decay-weighted outcome rows from `stats.db`, cached in-process for 60 s.
+/// Decay-weighted outcome rows from `stats.db`, cached in-process for 60 s
+/// per db path (so tests with their own home never see another's rows).
 /// Any failure (or `cfg(test)` without an explicit home) is "no samples".
 pub(crate) fn load_outcomes(now_ms: i64) -> Vec<crate::stats::outcome::OutcomeAgg> {
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
-    static CACHE: Mutex<Option<(Instant, Vec<crate::stats::outcome::OutcomeAgg>)>> = Mutex::new(None);
+    type Cached = (std::path::PathBuf, Instant, Vec<crate::stats::outcome::OutcomeAgg>);
+    static CACHE: Mutex<Option<Cached>> = Mutex::new(None);
     if cfg!(test) && crate::paths::base_override().is_none() {
         return Vec::new();
     }
+    let Some(path) = crate::stats::db_path() else {
+        return Vec::new();
+    };
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((at, rows)) = cache.as_ref() {
-        if at.elapsed() < Duration::from_secs(60) {
+    if let Some((cached, at, rows)) = cache.as_ref() {
+        if *cached == path && at.elapsed() < Duration::from_secs(60) {
             return rows.clone();
         }
     }
-    let rows = crate::stats::db_path()
-        .ok_or_else(|| "no stats.db".to_string())
-        .and_then(|p| crate::stats::tool_durations::Store::open_with_timeout(&p, Duration::from_millis(200)))
+    let rows = crate::stats::tool_durations::Store::open_with_timeout(&path, Duration::from_millis(200))
         .and_then(|s| s.outcome_stats(now_ms, crate::stats::outcome::OUTCOME_HALF_LIFE_DAYS))
         .unwrap_or_default();
-    *cache = Some((Instant::now(), rows.clone()));
+    *cache = Some((path, Instant::now(), rows.clone()));
     rows
 }
 

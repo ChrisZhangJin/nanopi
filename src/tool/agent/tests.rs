@@ -1407,6 +1407,8 @@ fallback = ['beta/org/fallback', 'beta/org/third']
 #[tokio::test]
 async fn profile_preferences_route_only_eligible_workers_and_fail_over() {
     use crate::config::WorkPreference;
+    // Own stats.db: the shared NANOPI_HOME holds earlier tests' outcomes.
+    let _stats_home = crate::TempNanopiHome::new();
     let (home, mut l) = guarded_launcher(&fake_provider("server", ""));
     let store = crate::account::AccountStore::load_in(home.path()).unwrap();
     let parent = l.spec.parent.clone().unwrap();
