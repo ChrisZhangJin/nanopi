@@ -1114,6 +1114,10 @@ type Term = Terminal<DockBackend>;
 struct DockBackend {
     inner: CrosstermBackend<Stdout>,
     cursor: Option<ratatui::layout::Position>,
+    /// Last cursor row explicitly placed by the inline renderer. Keeping this
+    /// hint lets a resize recover the dock without forcing a CPR round trip
+    /// when the terminal has stopped answering queries.
+    cursor_hint: Option<ratatui::layout::Position>,
     inline_size: Option<Size>,
     /// Requested height, retained when the screen temporarily clips the dock.
     inline_height: u16,
@@ -1123,13 +1127,23 @@ struct DockBackend {
 
 impl DockBackend {
     fn new() -> Self {
-        Self { inner: CrosstermBackend::new(io::stdout()), cursor: None, inline_size: None,
+        Self {
+            inner: CrosstermBackend::new(io::stdout()),
+            cursor: None,
+            cursor_hint: None,
+            inline_size: None,
             inline_height: DOCK_HEIGHT,
-            history_origin: 0, reflow_pending: false }
+            history_origin: 0,
+            reflow_pending: false,
+        }
     }
 
     fn at(cursor: ratatui::layout::Position) -> Self {
-        Self { cursor: Some(cursor), ..Self::new() }
+        Self {
+            cursor: Some(cursor),
+            cursor_hint: Some(cursor),
+            ..Self::new()
+        }
     }
 }
 
@@ -1166,9 +1180,15 @@ impl ratatui::backend::Backend for DockBackend {
             None => self.inner.get_cursor_position(),
         }
     }
-    fn set_cursor_position<P: Into<ratatui::layout::Position>>(&mut self, position: P) -> io::Result<()> {
+    fn set_cursor_position<P: Into<ratatui::layout::Position>>(
+        &mut self,
+        position: P,
+    ) -> io::Result<()> {
+        let position = position.into();
+        self.inner.set_cursor_position(position)?;
         self.cursor = None;
-        self.inner.set_cursor_position(position)
+        self.cursor_hint = Some(position);
+        Ok(())
     }
     fn clear(&mut self) -> io::Result<()> {
         self.inner.clear()
@@ -9026,10 +9046,63 @@ async fn next_terminal_event() -> io::Result<Event> {
     }
 }
 
-/// Native reflow moves the dock, so its previous screen coordinates are no
-/// longer safe. Rebuild at the bottom without querying the cursor: on Unix
-/// crossterm's CPR loop can retry indefinitely when terminal reads fail,
-/// freezing this single-threaded event loop in the keyboard branch.
+fn inline_rebuild_anchor(
+    cursor_hint: Option<ratatui::layout::Position>,
+    dock_y: u16,
+    inline_height: u16,
+    previous_height: u16,
+    screen_height: u16,
+) -> ratatui::layout::Position {
+    // Ratatui treats the inline anchor as the viewport's TOP row: it only
+    // clamps the row upward when the viewport would not fit below it. The
+    // anchor therefore must be the desired top row — passing the bottom row
+    // lands a mid-screen viewport one viewport too low and the dock sinks by
+    // that offset on every rebuild (the resize drift).
+    let new_height = inline_height.min(screen_height);
+    let max_top = screen_height.saturating_sub(new_height);
+    let (old_top, old_height) = match cursor_hint {
+        // No dock anchor recorded yet: first successful size query. Keep the
+        // viewport where Ratatui originally put it (the initial cursor row,
+        // i.e. the top of the screen) instead of jumping to the bottom.
+        None => (dock_y, 0),
+        Some(position) => (position.y, inline_height.min(previous_height)),
+    };
+    let new_top = if old_top.saturating_add(old_height) == previous_height {
+        // Bottom-pinned: the conversation has scrolled and the input belongs
+        // at the bottom of the new screen.
+        max_top
+    } else {
+        // Mid-screen: keep the dock where it was, clamped to fit.
+        old_top.min(max_top)
+    };
+    ratatui::layout::Position { x: 0, y: new_top }
+}
+
+fn write_inline_rebuild_anchor<W: io::Write>(
+    writer: &mut W,
+    anchor: ratatui::layout::Position,
+) -> io::Result<()> {
+    // Clear the whole visible screen with J from the top: unlike 2J it never
+    // touches scrollback and never scrolls, so nothing can be pushed into
+    // history or lost. Then park the physical cursor at the viewport's top
+    // row: Ratatui's viewport setup appends inline_height - 1 newlines from
+    // the physical cursor, and anchor.y + inline_height <= screen_height
+    // keeps that append on screen, so it cannot scroll either.
+    use crossterm::{
+        cursor::MoveTo,
+        terminal::{Clear, ClearType},
+        QueueableCommand,
+    };
+    writer
+        .queue(MoveTo(0, 0))?
+        .queue(Clear(ClearType::FromCursorDown))?
+        .queue(MoveTo(anchor.x, anchor.y))?;
+    writer.flush()
+}
+
+/// Native reflow moves the dock, so its previous screen coordinates may no
+/// longer be safe. Use the cursor row tracked by our own writes; asking the
+/// terminal for CPR here would compete with the event loop's terminal reader.
 fn sync_inline_size(term: &mut Term) -> Result<Size> {
     let screen = term.size()?;
     if crate::mode::agent_panel::is_held()
@@ -9038,7 +9111,55 @@ fn sync_inline_size(term: &mut Term) -> Result<Size> {
     {
         return Ok(screen);
     }
+    let dock = term.get_frame().area();
+    let origin = term.backend_mut().history_origin;
+    let height = term.backend_mut().inline_height;
+    let old_width = dock.width as usize;
+    let width_changed = old_width != screen.width as usize;
+    let tmux_reflow = width_changed && std::env::var_os("TMUX").is_some();
+    let cursor_hint = term.backend_mut().cursor_hint;
     let previous = term.backend_mut().inline_size.unwrap_or(screen);
+    let anchor = inline_rebuild_anchor(
+        cursor_hint,
+        dock.y,
+        height,
+        previous.height,
+        screen.height,
+    );
+    // The managed window is the region above the dock that the reflow can
+    // repaint: the rows that were visible before the resize. A stale origin
+    // at or past the dock (left behind when a rebuild could not verify the
+    // boundary) would shrink that window to zero and keep the conversation
+    // hidden forever, so treat it as "boundary unknown" and assume the whole
+    // region above the dock is managed.
+    // On a grow the new screen has room for more than the old visible rows;
+    // allow repainting up to the full new visible height so the restored
+    // screen is filled instead of showing a short history.
+    let window = if origin < dock.y {
+        usize::from(dock.y - origin).max(anchor.y as usize)
+    } else {
+        usize::from(dock.y).max(anchor.y as usize)
+    };
+    // Retain the renderer-owned tail so a resize can repaint it into the
+    // replacement viewport after Ratatui has appended the new inline area.
+    let mut managed_rows = 0usize;
+    let mut old_rows = 0usize;
+    for rec in crate::mode::agent_panel::recent(2000).iter().rev() {
+        let lines = rec.lines(rec.layout_width);
+        let before: usize = lines
+            .iter()
+            .map(|line| native_row_count(line, old_width, false))
+            .sum();
+        if old_rows + before > window {
+            break;
+        }
+        old_rows += before;
+        managed_rows += lines
+            .iter()
+            .map(|line| native_row_count(line, screen.width as usize, tmux_reflow))
+            .sum::<usize>();
+    }
+    let y = anchor.y;
     crate::diagnostics::ui_resize(
         previous.width,
         previous.height,
@@ -9062,24 +9183,48 @@ fn sync_inline_size(term: &mut Term) -> Result<Size> {
         crate::diagnostics::Label::None,
     );
     *rebuild.numbers() = resize_numbers;
-    let height = term.backend_mut().inline_height;
-    // Move the old managed region out of the way and start a fresh dock at
-    // the bottom. This preserves terminal input progress when CPR is missing
-    // (for example over a detached or unusual terminal multiplexer).
-    io::stdout().write_all("\r\n".repeat(usize::from(screen.height)).as_bytes())?;
+    // Before clearing, push the rows that no longer fit into the native
+    // scrollback — exactly what a real terminal does on resize: scroll the
+    // oldest visible rows off the bottom. Without this, a shrink that covers
+    // more than the reflow can repaint would lose those rows entirely (the
+    // J clear below erases them, and J never pushes into scrollback).
+    let old_visible = usize::from(dock.y).saturating_sub(usize::from(origin));
+    let overflow = old_visible.saturating_sub(anchor.y as usize);
+    if overflow > 0 && screen.height > 0 && !crate::mode::agent_panel::recent(1).is_empty() {
+        use crossterm::{cursor::MoveTo, style::Print, QueueableCommand};
+        let mut scroll_bytes = Vec::new();
+        scroll_bytes.queue(MoveTo(0, screen.height - 1))?;
+        for _ in 0..overflow { scroll_bytes.queue(Print("\r\n"))?; }
+        io::stdout().write_all(&scroll_bytes)?;
+        io::stdout().flush()?;
+    }
+    // Rebuild cleanly: clear the visible screen (J from the top — never
+    // touches scrollback, never scrolls) so any dock remnants and duplicated
+    // output left behind by a previous viewport are erased before the
+    // replacement viewport is allocated. Ratatui's inline construction would
+    // otherwise `append_lines` over old rows. Keep the renderer-owned records
+    // in memory; they are repainted by the reflow below into the new viewport.
+    let mut clear_bytes = Vec::new();
+    write_inline_rebuild_anchor(&mut clear_bytes, anchor)?;
+    io::stdout().write_all(&clear_bytes)?;
     io::stdout().flush()?;
-    let y = screen.height - 1;
-    term.set_cursor_position((0, y))?;
     *term = Terminal::with_options(
         DockBackend::at((0, y).into()),
         TerminalOptions { viewport: Viewport::Inline(height.min(screen.height)) },
     )?;
-    let top = term.get_frame().area().y;
     let backend = term.backend_mut();
     backend.inline_size = Some(screen);
     backend.inline_height = height;
-    backend.history_origin = top;
-    backend.reflow_pending = false;
+    // The rebuild clears the entire visible screen (see
+    // write_inline_rebuild_anchor), so nothing above the reflowed tail is
+    // preserved: the managed region starts at row 0 and the reflow repaints
+    // as much of the tail as fits. A stale guess here would leave a blank
+    // band at the top of a grown screen.
+    backend.history_origin = 0;
+    // Height-only changes also scroll rows when the new inline viewport is
+    // allocated, and a width change reflows wrapping — so repaint the
+    // visible managed tail after every rebuild that selected records.
+    backend.reflow_pending = managed_rows > 0;
     rebuild.finish(true);
     Ok(screen)
 }
@@ -9526,8 +9671,10 @@ fn reflow_if_resized(term: &mut Term) -> Result<()> {
     if screen.width == 0 || screen.height == 0 { return Ok(()); }
     let dock = term.get_frame().area();
     let height = term.backend_mut().inline_height;
-    let origin = term.backend_mut().history_origin.min(dock.y);
-    let capacity = dock.y.saturating_sub(origin) as usize;
+    // The sync rebuild cleared the whole visible screen, so the entire
+    // region above the dock is repaintable: select the longest record-aligned
+    // tail that fits there, regardless of the previous origin.
+    let capacity = dock.y as usize;
     let records = crate::mode::agent_panel::recent(2000);
     let tmux_reflow = std::env::var_os("TMUX").is_some();
     let mut old_rows = 0;
@@ -9550,7 +9697,9 @@ fn reflow_if_resized(term: &mut Term) -> Result<()> {
     )?;
     term.backend_mut().inline_size = Some(screen);
     term.backend_mut().inline_height = height;
-    term.backend_mut().history_origin = origin;
+    // The repainted tail now starts at `top`: rows above it are blank
+    // (cleared by the rebuild), so the managed region starts there too.
+    term.backend_mut().history_origin = top;
     // Only the old block must fit the known region. A narrower layout may
     // grow beyond it: insertion scrolls the preserved prefix up safely.
     for rec in &records[records.len() - count..] {
@@ -11002,6 +11151,35 @@ mod tests {
         app.input.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
         let top = row0(&app);
         assert!(top.starts_with("── History 2/3 ─"), "{top}");
+    }
+
+    #[test]
+    fn resize_rebuild_moves_to_existing_dock_without_scrolling_history() {
+        // The anchor is the viewport's TOP row (Ratatui clamps upward only
+        // when the viewport would not fit). Passing the bottom row instead
+        // drifts a mid-screen dock down by one viewport on every rebuild.
+        // Bottom-pinned dock keeps the bottom across a height change.
+        // (The alternating 50/48 heights were captured while switching away
+        // from and back to the terminal.)
+        let shrink = inline_rebuild_anchor(Some((0, 45).into()), 45, 5, 50, 48);
+        assert_eq!(shrink, (0, 43).into());
+        let grow = inline_rebuild_anchor(Some((0, 43).into()), 43, 5, 48, 50);
+        assert_eq!(grow, (0, 45).into());
+        // A mid-screen dock keeps its position, clamped to fit.
+        let mid = inline_rebuild_anchor(Some((0, 18).into()), 18, 5, 50, 48);
+        assert_eq!(mid, (0, 18).into());
+        let mid_clamped = inline_rebuild_anchor(Some((0, 46).into()), 46, 5, 50, 48);
+        assert_eq!(mid_clamped, (0, 43).into());
+        // First rebuild (no dock anchor recorded yet) keeps the launch
+        // viewport at the top, matching the original top-anchored viewport.
+        let first = inline_rebuild_anchor(None, 0, 5, 50, 50);
+        assert_eq!(first, (0, 0).into());
+
+        // The clear is a J from the top: no CRLF, so nothing can scroll.
+        let mut output = Vec::new();
+        write_inline_rebuild_anchor(&mut output, shrink).unwrap();
+        assert!(!output.contains(&b'\r') && !output.contains(&b'\n'));
+        assert!(output.starts_with(b"\x1b[1;1H\x1b[J"));
     }
 
     #[test]
