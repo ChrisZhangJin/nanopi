@@ -331,7 +331,7 @@ nanopi separates **where a key works** from **how you work**:
 Quick tour:
 
 ```sh
-nanopi account add work          # wizard: URL, protocol, key source; probes one chat request
+nanopi account add work          # wizard: URL, protocol, key source; no model needed, probes the model list
 nanopi account add               # same, but the wizard also asks for the id (default e.g. `deepseek`)
 nanopi account list              # vendor, host, key source, discovery status (never key values)
 nanopi account show work         # protocol, adapter, credential source, offline discovery snapshot
@@ -341,7 +341,7 @@ nanopi migrate --dry-run         # preview importing legacy profiles into accoun
 nanopi                           # then /profile edit → configure routing
 ```
 
-In the TUI: `/account`, `/model` (session-only orchestrator model; `/model refresh` re-runs discovery),
+In the TUI: `/account` (no argument opens the [settings panel](#the-account-settings-panel)), `/model` (session-only orchestrator model; `/model refresh` re-runs discovery),
 `/usage` (worker tokens by account and model, budget left, balances), `/agents`
 (`show`, `merge`, `resolve`, `stop`).
 
@@ -485,6 +485,39 @@ exhausted, grey when stale. Opening either refreshes the cache in the
 background. A billing error marks the account exhausted; an exhausted account
 is skipped for workers (`balance exhausted`) and a low one scores lower.
 
+#### Enabling, disabling and token quotas
+
+Accounts and single models can be switched off globally (for every profile),
+and a model can get a token quota. A disabled account disables all of its
+models; the orchestrator never gives worker tasks to a disabled model or to
+one that has used up its quota (until the next period). Quotas count input +
+output tokens recorded in `usage_daily`.
+
+```toml
+[accounts.glm]
+enabled = true              # optional, default true; false disables every model
+
+[accounts.glm.models."glm-5.3-flash"]
+enabled = true              # optional, default true
+token_limit = 20000000      # optional, 0 or unset = unlimited
+period = "month"            # day | week | month | total; default month
+```
+
+#### The `/account` settings panel
+
+`/account` without arguments opens a panel with the accounts on the left and
+three tabs on the right. `1`/`2`/`3` switch tabs, ←/→ or Tab move between the
+list and the tab, `e` edits the selected account, Esc closes. Every change is
+written to `accounts.toml` at once.
+
+| Tab | Shows | Keys |
+|---|---|---|
+| **Settings** | Account switch and balance | Space toggles the account; Enter confirms it is already saved and returns to the list; ↑↓ changes the account |
+| **Models** | Chat models only, with switch, limit, period and usage | ↑↓ model; Space toggles; Enter edits the quota (`20M`, `500k`, `0` = unlimited), Tab cycles the period, Enter saves, Esc cancels |
+| **Stats** | Per model: calls, success rate, avg/p50/p90 response time, time to first byte, retries, tokens this period and in total, task success and samples | ↑↓ scroll; narrow terminals drop columns |
+
+If a save fails, the edit stays open; fix it and press Enter again.
+
 ### Worker routing
 
 Use `/profile create <name>` or `/profile edit [name]` to pick an
@@ -493,7 +526,10 @@ overlay: a home screen lists each section with its current value; Enter opens
 a section and "Review changes" shows old → new with warnings before
 `Back`/`Cancel`/`Save`. Both model pickers list account-qualified chat models
 from cached discovery or the offline catalogue, grouped by account with tier,
-latency or catalogue speed, context and capability tags. Type to filter; Tab
+latency or catalogue speed, context and capability tags. Non-chat models
+(image, video, 3D, speech, search/deep-research only) never appear in a
+picker, even when a gateway labels them chat; vision/VL chat models do.
+Type to filter; Tab
 shows dated snapshots (an exact ID always finds one). The Workers and disabled
 models checklists toggle with Space; Ctrl+A selects and Ctrl+R clears what the
 filter shows, and an empty Workers pool inherits the saved Orchestrator. Esc
@@ -645,8 +681,9 @@ Parallel writers can each work in their own git worktree. See
 
 | TUI | CLI | What it does |
 |---|---|---|
-| `/account [list]` | `nanopi account [list]` | Show vendor, host, credential source and discovery status, never credential values. |
-| `/account add [id]` | `nanopi account add [id]` | Create an account without changing the profile. Without an id, the wizard asks for one after the provider (default derived from the provider or endpoint host, e.g. `deepseek`, `ollama`). The wizard probes the selected model with a small chat request, then attempts discovery. |
+| `/account` | — | Open the settings panel (Settings / Models / Stats tabs; see [above](#the-account-settings-panel)). |
+| `/account list` | `nanopi account [list]` | Show vendor, host, credential source and discovery status, never credential values. |
+| `/account add [id]` | `nanopi account add [id]` | Create an account without changing the profile. Without an id, the wizard asks for one after the provider (default derived from the provider or endpoint host, e.g. `deepseek`, `ollama`). No model is asked for: the wizard prints `Probing GET <url> …` (no query or credentials) and probes the model-list endpoint. On success it reports the number of chat models found; on failure it shows the status, a redacted and truncated response body and a hint, and offers retry / edit / save anyway (`s`) / abort. |
 | `/account show <id>` | `nanopi account show <id>` | Show a single account and its offline discovery snapshot. |
 | `/account edit <id>` | `nanopi account edit <id>` | Edit endpoint, protocol, adapter and credentials without probing or changing the account ID. |
 | `/account test <id>` | `nanopi account test <id>` | Test the account's model-list endpoint; this does not test chat. |
@@ -1392,7 +1429,7 @@ Host-side plugin state survives a reload, deliberately: the plugin's host-store 
 
 | Version | Status | Size | Notes |
 |---|---|---|---|
-| **v0.19.0** | current | — | Measured worker routing: dispatch outcomes (`supersedes`, stop source, daily usage) in `stats.db` v3, `nanopi stats backfill-outcomes` and `/stats outcomes`; scored Auto (Thompson sampling, 5% exploration), High Quality and Economy (replaces Fast) with a reason per pick; account balances and usage limits in the profile editor, `/usage` and routing; Claude prompt-cache breakpoints and worker cache hit rates; slim worker reports, status-strip thinking ticker, panel dialog view, rotating tips |
+| **v0.19.0** | current | — | Measured worker routing: dispatch outcomes (`supersedes`, stop source, daily usage) in `stats.db` v3, `nanopi stats backfill-outcomes` and `/stats outcomes`; scored Auto (Thompson sampling, 5% exploration), High Quality and Economy (replaces Fast) with a reason per pick; account balances and usage limits in the profile editor, `/usage` and routing; Claude prompt-cache breakpoints and worker cache hit rates; slim worker reports, status-strip thinking ticker, panel dialog view, rotating tips; `/account` settings panel (Settings / Models / Stats), global account/model switches and per-model token quotas; `account add` probes the model list instead of asking for a model; non-chat models hidden from pickers |
 | v0.18.6 | released | 3.5 MB | /goal preflight alignment interview (confirmed agreement; `NANOPI_GOAL_CRITERIA` for headless runs); unattended `/goal` and `/loop` never open `ask_user`; bash tool 120 s default timeout with `timeout_secs` (1..=3600) and process-group kill; provider failure diagnostics and `(recorded failure: …)` health text; watchdog per-agent events, repeated-failure warnings and independent-model LLM check; status strip and slash-palette paste fixes; generic vision detection; latency stats in milliseconds; new `docs/environment.md` |
 | v0.18.5 | released | 3.5 MB | Background review pipeline (hidden read-only reviewer, `review_queue`, ratings.db v4) replaces `review_agent`; `[feedback] enabled` / `/feedback on\|off` switch; background parallel/chain dispatch in the TUI; transient provider errors retried and failed workers auto-continue; images kept for routed Claude models |
 | v0.18.4 | released | 3.2 MB | Ratings evaluated per model (`/feedback models` summary, `/feedback recent` shows the model); agents strip phase labels (`▶ <command> · Ns`, `thinking · after …`, `replying`), wrapped long commands and last 3 completed tool calls |

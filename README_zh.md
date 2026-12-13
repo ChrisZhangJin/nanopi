@@ -300,7 +300,7 @@ nanopi 把**密钥在哪里能用**和**你怎么工作**分开管理：
 快速上手：
 
 ```sh
-nanopi account add work          # 向导：URL、协议、密钥来源；会发一个很小的对话请求做探测
+nanopi account add work          # 向导：URL、协议、密钥来源；不用填模型，会探测模型列表
 nanopi account add               # 同上，但由向导询问账户 id（默认如 `deepseek`）
 nanopi account list              # 显示 vendor、主机、密钥来源、模型发现状态（从不显示密钥）
 nanopi account show work         # 查看协议、适配器、密钥来源和离线发现快照
@@ -310,9 +310,11 @@ nanopi migrate --dry-run         # 预览把旧 profile 导入为账号
 nanopi                           # 然后 /profile edit → 配置路由
 ```
 
-TUI 里对应的命令：`/account`、`/model`（只改本次会话编排者的模型；`/model refresh [账号]` 先重新拉取模型列表再打开选择器）、
+TUI 里对应的命令：`/account`（不带参数打开[设置面板](#account-设置面板)；`/account list` 打印账号表）、`/model`（只改本次会话编排者的模型；`/model refresh [账号]` 先重新拉取模型列表再打开选择器）、
 `/usage`（按账号和模型统计 worker token 用量、剩余预算和余额）、`/agents`
 （`show`、`merge`、`resolve`、`stop`）。
+
+`/account add [id]` 和 `nanopi account add [id]` 不再要求填写模型：向导会打印 `Probing GET <url> …`（不含 query 和凭据）并探测模型列表端点。成功时显示发现的 chat 模型数；失败时显示状态码、脱敏截断后的响应体和针对该状态码的建议，可选择重试 / 修改 / 跳过探测直接保存（`s`）/ 放弃。
 
 `/account show <id>` 和 `nanopi account show <id>` 查看单个账号。发现状态只说明缓存或内置目录，不代表服务在线。`/account edit <id>` 和 `nanopi account edit <id>` 保留账号 ID 和 profile 引用；回车保留原值，端点和凭据输入不回显。更换 URL 来源（协议、主机或端口）时必须输入新密钥，或选择不同的环境变量/Keychain 条目。确认前不写入，不发网络探测。保存后请重启已打开的 nanopi 会话；正在运行的 worker 不受影响。
 
@@ -351,6 +353,35 @@ low_amount = 10.0           # 有接口的厂商：金额低于它算偏低
 profile 编辑器的账号行和 `/usage` 显示余额或用量（`$42.10`、`12.3M / 50M tokens this month`）：
 偏低为黄色，耗尽为红色，陈旧为灰色；打开时会在后台刷新缓存。遇到计费错误会把账号标为耗尽；
 耗尽的账号不再分配 worker（`balance exhausted`），余额偏低的账号评分降低。
+
+### 启用、禁用与 token 配额
+
+账号和单个模型都可以全局（对所有 profile）禁用，单个模型还可以设 token 配额。禁用账号即禁用其下全部模型；
+被禁用的模型、或本周期已用满配额的模型（直到下一周期），编排者都不会再派给它 worker 任务。
+配额按 `usage_daily` 中记录的输入 + 输出 token 累计。
+
+```toml
+[accounts.glm]
+enabled = true              # 可选，默认 true；false 会禁用其下全部模型
+
+[accounts.glm.models."glm-5.3-flash"]
+enabled = true              # 可选，默认 true
+token_limit = 20000000      # 可选，0 或不写 = 不限
+period = "month"            # day | week | month | total；默认 month
+```
+
+### `/account` 设置面板
+
+不带参数的 `/account` 打开设置面板：左侧是账号列表，右侧三个 tab。`1`/`2`/`3` 切换 tab，←/→ 或 Tab
+在列表和 tab 之间切换焦点，`e` 编辑当前账号，Esc 关闭。每次改动立即写入 `accounts.toml`。
+
+| Tab | 内容 | 按键 |
+|---|---|---|
+| **Settings** | 账号开关与余额 | Space 启停账号；Enter 不翻转开关，只提示已保存并回到列表；↑↓ 切换账号 |
+| **Models** | 只列 chat 模型，含开关、配额、周期和用量 | ↑↓ 选模型；Space 启停；Enter 编辑配额（`20M`、`500k`、`0` = 不限），Tab 切换周期，Enter 保存，Esc 取消 |
+| **Stats** | 每个模型的调用次数、成功率、响应时间 avg/p50/p90、首字节时间、重试、本周期与累计 token、任务成功率与样本数 | ↑↓ 滚动；终端较窄时自动省略列 |
+
+保存失败时编辑框保留，改正后再按 Enter 重试。
 
 ### 自动迁移
 
@@ -394,6 +425,7 @@ profile 编辑器的账号行和 `/usage` 显示余额或用量（`$42.10`、`12
 worker 模型池和工作偏好。TUI 中会打开编辑面板：首页列出各项及当前值，
 Enter 进入某项，"Review changes" 显示旧值 → 新值和警告，再选 `Back`/`Cancel`/`Save`。
 模型列表来自发现缓存或内置模型表，按账号分组并显示层级、延迟或目录速度、上下文和能力标签；
+非 chat 模型（图像、视频、3D、语音、搜索/深度研究专用）即使被网关标成 chat 也不会出现在选择器里，vision/VL 多模态对话模型照常显示；
 直接输入即可过滤，Tab 显示带日期的快照（输入完整 ID 也能找到）。Workers 和禁用模型是复选列表：
 Space 勾选，Ctrl+A 全选、Ctrl+R 清除当前过滤结果；Workers 为空时继承 profile 保存的编排者模型。
 有未保存修改时 Esc 会先确认。`/model refresh` 更新发现缓存，
@@ -924,7 +956,7 @@ entry 是**模式**，不是主机名 —— 一个「抓模型给的任意 URL�
 
 | 版本 | 状态 | 体积 | 说明 |
 |---|---|---|---|
-| **v0.19.0** | 当前 | — | 有依据的 worker 选模型：dispatch 结果（`supersedes`、停止来源、每日用量）写入 `stats.db` v3，`nanopi stats backfill-outcomes` 与 `/stats outcomes`；评分式 Auto（Thompson 抽样、5% 探索）、High Quality 与 Economy（取代 Fast），每次选择附理由；账号余额与用量限额进入 profile 编辑器、`/usage` 和路由；Claude prompt-cache 断点与 worker 缓存命中率；worker 报告精简、状态行思考滚动、面板对话视图、轮换提示 |
+| **v0.19.0** | 当前 | — | 有依据的 worker 选模型：dispatch 结果（`supersedes`、停止来源、每日用量）写入 `stats.db` v3，`nanopi stats backfill-outcomes` 与 `/stats outcomes`；评分式 Auto（Thompson 抽样、5% 探索）、High Quality 与 Economy（取代 Fast），每次选择附理由；账号余额与用量限额进入 profile 编辑器、`/usage` 和路由；Claude prompt-cache 断点与 worker 缓存命中率；worker 报告精简、状态行思考滚动、面板对话视图、轮换提示；`/account` 设置面板（Settings / Models / Stats）、账号/模型全局启停与单模型 token 配额；`account add` 不再填模型、改为探测模型列表；选择器隐藏非 chat 模型 |
 | v0.11.0 | 已发布 | ~1.6 MB | WASM 扩展，带门控的 `host-fs-read` / `host-http-get`，以及插件注册的 slash 命令；Pi 生命周期钩子（`before_agent_start`、`turn_start`、`turn_end`、`message_end`）；流式中途转向；可配置的工具执行模式 |
 | v0.10.0 | 已发布 | 1.6 MB | 自定义 system prompt（`--system-prompt`、`SYSTEM.md`）；显式 `api_kind` 优先于 vendor 嗅探；`-p` 模式工具失败可读；发布产物 UPX 压缩 |
 | v0.9.x | 已发布 | ~3.9 MB | 首次运行向导，`/settings` + `/keybindings`，8 个 vendor 分发，重试封装（0.9.2–0.9.3）；v0.9.1 修了 v0.9.0 的 tool-loop bug |
