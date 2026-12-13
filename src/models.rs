@@ -151,6 +151,11 @@ pub enum ModelKind {
     Audio,
     Image,
     Video,
+    /// 3D asset generation (meshes, textures, rigging, UVs).
+    #[serde(rename = "3d")]
+    ThreeD,
+    /// Search-only / deep-research endpoints that cannot drive tool turns.
+    Search,
     Moderation,
     Realtime,
     Completion,
@@ -165,6 +170,8 @@ impl ModelKind {
             Self::Audio => "audio",
             Self::Image => "image",
             Self::Video => "video",
+            Self::ThreeD => "3d",
+            Self::Search => "search",
             Self::Moderation => "moderation",
             Self::Realtime => "realtime",
             Self::Completion => "completion",
@@ -185,6 +192,8 @@ impl ModelKind {
                 "rerank" | "reranker" => Self::Other,
                 "image_generation" | "image_edit" | "image" | "images" => Self::Image,
                 "video_generation" | "video" => Self::Video,
+                "3d" | "3d_generation" | "three_d" => Self::ThreeD,
+                "search" => Self::Search,
                 "audio_transcription" | "audio_speech" | "audio" | "transcription" | "tts" | "speech" | "stt" => Self::Audio,
                 "moderation" | "moderations" => Self::Moderation,
                 "realtime" => Self::Realtime,
@@ -214,6 +223,7 @@ pub fn capability(model_id: &str) -> ModelKind {
     let tokens: Vec<&str> = seg.split(|c: char| !c.is_ascii_alphanumeric()).filter(|t| !t.is_empty()).collect();
     let tok = |t: &str| tokens.contains(&t);
     let tok_prefix = |p: &str| tokens.iter().any(|t| t.starts_with(p));
+    let tok_suffix = |s: &str| tokens.iter().any(|t| t.ends_with(s));
     let has = |s: &str| seg.contains(s);
     // Gateway size/quality routes: `…/1024-x-1024/…`.
     let sized = full.split('/').any(|part| {
@@ -232,22 +242,33 @@ pub fn capability(model_id: &str) -> ModelKind {
     if has("moderation") {
         return ModelKind::Moderation;
     }
+    // `indextts-2`, `funasr`: speech brands glued onto tts/asr.
     if tok("tts") || tok("asr") || tok("stt") || tok("speech") || tok_prefix("whisper") || tok_prefix("transcribe")
-        || has("transcription") {
+        || has("transcription") || tok_suffix("tts") || tok_suffix("asr") || tok_prefix("voiceclone")
+        || tok_prefix("voicedesign") || seg.starts_with("gpt-audio") || has("-audio-preview") {
         return ModelKind::Audio;
     }
-    if tok("realtime") || tok("live") || seg.starts_with("gpt-audio") || has("-audio-preview") || has("native-audio") {
+    if tok("realtime") || tok("live") || has("native-audio") {
         return ModelKind::Realtime;
     }
     if sized || tok("image") || tok("images") || seg.starts_with("dall-e") || tok_prefix("imagen") || tok("flux")
-        || has("stable-diffusion") || tok("sdxl") || tok("midjourney") {
+        || has("stable-diffusion") || tok("sdxl") || tok("midjourney") || tok_prefix("hidream") {
         return ModelKind::Image;
     }
-    if tok("sora") || tok("veo") || tok("video") {
+    // `hy-3d-3.0` splits into `hy`,`3d`,`3`,`0`; `hi3d-2.1`, `hunyuan3d-2`.
+    if tok("3d") || tok_prefix("hi3d") || tok_prefix("hunyuan3d") {
+        return ModelKind::ThreeD;
+    }
+    // `video` (standalone, or glued like `Video2`) means generation unless the
+    // name also says `vision`: those are video-understanding chat models.
+    if tok("sora") || tok("veo") || (tok_prefix("video") && !has("vision")) {
         return ModelKind::Video;
     }
-    if seg == "container" || has("computer-use") || has("search-preview") || has("search-api")
-        || seg.starts_with("o3-deep-research") || seg.starts_with("o4-mini-deep-research") {
+    if has("search-preview") || has("search-api") || seg.starts_with("o3-deep-research")
+        || seg.starts_with("o4-mini-deep-research") {
+        return ModelKind::Search;
+    }
+    if seg == "container" || has("computer-use") {
         return ModelKind::Other;
     }
     ModelKind::Chat
@@ -1386,6 +1407,14 @@ mod tests {
         "gpt-4o-search-preview", "gpt-4o-mini-search-preview-2025-03-11", "gpt-5-search-api",
         "gpt-5-search-api-2025-10-14", "o3-deep-research", "o3-deep-research-2025-06-26", "o4-mini-deep-research",
         "o4-mini-deep-research-2025-06-26", "veo-3.0-generate-001", "imagen-4.0-generate-001",
+        // Real cache misses: 3D, image, video, speech, gateway-labelled chat.
+        "hy-3d-3.0", "hy-3d-polygen-mesh-3.0", "hy-3d-texture", "hy-3d-rigging", "hy-3d-uv", "hi3d-2.1",
+        "hy-image-v3.5-preview", "hidream-image-o1-1.5", "hidream-image-o1-1.5-edit", "hy-video-v1.5",
+        "Xing-Video2.1", "hy-asr-3.0", "mimo-v2.5-asr", "mimo-v2.5-tts", "mimo-v2.5-tts-voiceclone",
+        "mimo-v2.5-tts-voicedesign", "indextts-2", "gemini-2.5-pro-preview-tts", "openai/gpt-audio",
+        "openai/gpt-audio-mini-2025-10-06", "openai/gpt-4o-audio-preview-2024-12-17",
+        "openai/gpt-4o-mini-search-preview", "openai/gpt-5-search-api", "openai/o3-deep-research",
+        "openai/o4-mini-deep-research-2025-06-26",
     ];
     pub(crate) const CHAT: &[&str] = &[
         "claude-opus-4-6", "claude-sonnet-4-5", "claude-haiku-4-5-20251001", "anthropic/claude-sonnet-4-5",
@@ -1399,6 +1428,9 @@ mod tests {
         "meta-llama/Llama-3.3-70B-Instruct", "vertex_ai/claude-opus-4-5", "bedrock/anthropic.claude-sonnet-4-5",
         "qwen-deep-research", "grok-4", "mistral-large-latest", "codestral-latest",
         "some-brand-new-llm-9000",
+        // Multimodal chat models that must stay selectable.
+        "hunyuan-t1-vision-20250916", "hy-vision-2.0-instruct", "xing-vl2.0", "deepseek/deepseek-v4-flash-vision-exp",
+        "hunyuan-turbos-vision-video-20250728", "glm-5.3-flash", "claude-opus-5-5", "mimo-v2.6-flash", "hy4-flash",
     ];
 
     #[test]
@@ -1419,6 +1451,20 @@ mod tests {
         assert_eq!(capability("gpt-realtime"), ModelKind::Realtime);
         assert_eq!(capability("davinci-002"), ModelKind::Completion);
         assert_eq!(capability("container"), ModelKind::Other);
+        assert_eq!(capability("hy-3d-3.0"), ModelKind::ThreeD);
+        assert_eq!(capability("hi3d-2.1"), ModelKind::ThreeD);
+        assert_eq!(capability("hidream-image-o1-1.5-edit"), ModelKind::Image);
+        assert_eq!(capability("Xing-Video2.1"), ModelKind::Video);
+        assert_eq!(capability("hy-video-v1.5"), ModelKind::Video);
+        assert_eq!(capability("indextts-2"), ModelKind::Audio);
+        assert_eq!(capability("mimo-v2.5-tts-voicedesign"), ModelKind::Audio);
+        assert_eq!(capability("openai/gpt-audio"), ModelKind::Audio);
+        assert_eq!(capability("openai/gpt-4o-audio-preview-2024-12-17"), ModelKind::Audio);
+        assert_eq!(capability("openai/gpt-5-search-api"), ModelKind::Search);
+        assert_eq!(capability("openai/o3-deep-research"), ModelKind::Search);
+        assert_eq!(ModelKind::ThreeD.as_str(), "3d");
+        assert_eq!(serde_json::to_string(&ModelKind::ThreeD).unwrap(), "\"3d\"");
+        assert_eq!(ModelKind::from_metadata(Some("search"), None), Some(ModelKind::Search));
     }
 
     #[test]
