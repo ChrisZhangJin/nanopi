@@ -956,7 +956,7 @@ entry 是**模式**，不是主机名 —— 一个「抓模型给的任意 URL�
 
 | 版本 | 状态 | 体积 | 说明 |
 |---|---|---|---|
-| **v0.19.0** | 当前 | — | 有依据的 worker 选模型：dispatch 结果（`supersedes`、停止来源、每日用量）写入 `stats.db` v3，`nanopi stats backfill-outcomes` 与 `/stats outcomes`；评分式 Auto（Thompson 抽样、5% 探索）、High Quality 与 Economy（取代 Fast），每次选择附理由；账号余额与用量限额进入 profile 编辑器、`/usage` 和路由；Claude prompt-cache 断点与 worker 缓存命中率；worker 报告精简、状态行思考滚动、面板对话视图、轮换提示；`/account` 设置面板（Settings / Models / Stats）、账号/模型全局启停与单模型 token 配额；`account add` 不再填模型、改为探测模型列表；选择器隐藏非 chat 模型 |
+| **v0.19.0** | 当前 | 3.7 MB | 有依据的 worker 选模型：dispatch 结果（`supersedes`、停止来源、每日用量）写入 `stats.db` v3，`nanopi stats backfill-outcomes` 与 `/stats outcomes`；评分式 Auto（Thompson 抽样、5% 探索）、High Quality 与 Economy（取代 Fast），每次选择附理由；账号余额与用量限额进入 profile 编辑器、`/usage` 和路由；Claude prompt-cache 断点与 worker 缓存命中率；worker 报告精简、状态行思考滚动、面板对话视图、轮换提示；`/account` 设置面板（Settings / Models / Stats）、账号/模型全局启停与单模型 token 配额；`account add` 不再填模型、改为探测模型列表；选择器隐藏非 chat 模型 |
 | v0.11.0 | 已发布 | ~1.6 MB | WASM 扩展，带门控的 `host-fs-read` / `host-http-get`，以及插件注册的 slash 命令；Pi 生命周期钩子（`before_agent_start`、`turn_start`、`turn_end`、`message_end`）；流式中途转向；可配置的工具执行模式 |
 | v0.10.0 | 已发布 | 1.6 MB | 自定义 system prompt（`--system-prompt`、`SYSTEM.md`）；显式 `api_kind` 优先于 vendor 嗅探；`-p` 模式工具失败可读；发布产物 UPX 压缩 |
 | v0.9.x | 已发布 | ~3.9 MB | 首次运行向导，`/settings` + `/keybindings`，8 个 vendor 分发，重试封装（0.9.2–0.9.3）；v0.9.1 修了 v0.9.0 的 tool-loop bug |
