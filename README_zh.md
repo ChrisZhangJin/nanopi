@@ -372,7 +372,7 @@ period = "month"            # day | week | month | total；默认 month
 
 ### `/account` 设置面板
 
-不带参数的 `/account` 打开设置面板：左侧是账号列表，右侧三个 tab。`1`/`2`/`3` 切换 tab，←/→ 或 Tab
+不带参数的 `/account` 打开设置面板：左侧是账号列表，右侧三个 tab。Tab/Shift+Tab 或 1/2/3 切换 tab，←/→
 在列表和 tab 之间切换焦点，`e` 编辑当前账号，Esc 关闭。每次改动立即写入 `accounts.toml`。
 
 | Tab | 内容 | 按键 |

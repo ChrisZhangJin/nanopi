@@ -506,7 +506,7 @@ period = "month"            # day | week | month | total; default month
 #### The `/account` settings panel
 
 `/account` without arguments opens a panel with the accounts on the left and
-three tabs on the right. `1`/`2`/`3` switch tabs, ←/→ or Tab move between the
+three tabs on the right. Tab/Shift+Tab or 1/2/3 switch tabs, ←/→ move between the
 list and the tab, `e` edits the selected account, Esc closes. Every change is
 written to `accounts.toml` at once.
 

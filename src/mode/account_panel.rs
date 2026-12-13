@@ -456,6 +456,15 @@ impl AccountPanel {
         self.stats = Some(read());
     }
 
+    /// Switch tabs and drop the previous tab's ✓ note.
+    fn switch_tab(&mut self, tab: Tab) {
+        self.note = None;
+        match tab {
+            Tab::Stats => self.show_stats_tab(),
+            _ => self.tab = tab,
+        }
+    }
+
     fn show_stats_tab(&mut self) {
         self.tab = Tab::Stats;
         if self.stats.is_none() {
@@ -550,9 +559,9 @@ impl AccountPanel {
         }
         match k.code {
             KeyCode::Esc => return PanelEvent::Close,
-            KeyCode::Char('1') => self.tab = Tab::Settings,
-            KeyCode::Char('2') => self.tab = Tab::Models,
-            KeyCode::Char('3') => self.show_stats_tab(),
+            KeyCode::Char('1') => self.switch_tab(Tab::Settings),
+            KeyCode::Char('2') => self.switch_tab(Tab::Models),
+            KeyCode::Char('3') => self.switch_tab(Tab::Stats),
             KeyCode::Char('e') => {
                 if let Some(id) = self.selected_id() {
                     return PanelEvent::EditAccount(id.to_owned());
@@ -561,7 +570,13 @@ impl AccountPanel {
             KeyCode::Left => self.focus = Focus::List,
             KeyCode::Right => self.focus = Focus::Content,
             KeyCode::Tab | KeyCode::BackTab => {
-                self.focus = if self.focus == Focus::List { Focus::Content } else { Focus::List };
+                let next = match (self.tab, k.code == KeyCode::Tab) {
+                    (Tab::Settings, true) | (Tab::Stats, false) => Tab::Models,
+                    (Tab::Models, true) | (Tab::Settings, false) => Tab::Stats,
+                    (Tab::Stats, true) | (Tab::Models, false) => Tab::Settings,
+                };
+                self.switch_tab(next);
+                self.focus = Focus::Content;
             }
             KeyCode::Up | KeyCode::Down => {
                 let down = k.code == KeyCode::Down;
@@ -644,10 +659,10 @@ impl AccountPanel {
             return "type limit (0, 500k, 20M) · Tab period · Enter save · Esc cancel";
         }
         match (self.focus, self.tab) {
-            (Focus::List, _) => "↑↓ account · →/Tab/Enter content · 1/2/3 tab · e edit · Esc close",
-            (Focus::Content, Tab::Settings) => "Space toggle (saved at once) · ↑↓ account · ←/Tab/Enter list · 1/2/3 tab · Esc close",
-            (Focus::Content, Tab::Models) => "↑↓ model · Space toggle · Enter edit quota · ←/Tab list · 1/2/3 tab · Esc close",
-            (Focus::Content, Tab::Stats) => "↑↓ scroll · ←/Tab list · 1/2/3 tab · Esc close",
+            (Focus::List, _) => "↑↓ account · →/Enter content · Tab/1/2/3 tab · e edit · Esc close",
+            (Focus::Content, Tab::Settings) => "Space toggle (saved at once) · ↑↓ account · ←/Enter list · Tab/1/2/3 tab · Esc close",
+            (Focus::Content, Tab::Models) => "↑↓ model · Space toggle · Enter edit quota · ← list · Tab/1/2/3 tab · Esc close",
+            (Focus::Content, Tab::Stats) => "↑↓ scroll · ← list · Tab/1/2/3 tab · Esc close",
         }
     }
 
@@ -1062,7 +1077,7 @@ pub(crate) mod tests {
     fn models_tab_lists_chat_models_and_edits_the_quota() {
         let (dir, mut p) = fixture();
         typ(&mut p, "2");
-        p.handle_key(key(KeyCode::Tab));
+        p.handle_key(key(KeyCode::Right));
         let text = render(&p, 120, 22);
         assert!(text.contains("gpt-4.1") && text.contains("glm-5") && text.contains("unlimited"), "{text}");
         assert!(!text.contains("embedding"), "only chat models:\n{text}");
@@ -1182,6 +1197,8 @@ pub(crate) mod tests {
         assert_eq!(p.handle_key(key(KeyCode::Char(' '))), PanelEvent::Changed);
         assert!(AccountStore::load_in(dir.path()).unwrap().accounts()["beta"].is_enabled());
         p.handle_key(key(KeyCode::Tab));
+        assert_eq!((p.tab, p.focus), (Tab::Models, Focus::Content));
+        p.handle_key(key(KeyCode::Left));
         assert_eq!(p.focus, Focus::List);
         p.handle_key(key(KeyCode::Right));
         assert_eq!(p.focus, Focus::Content);
@@ -1190,6 +1207,29 @@ pub(crate) mod tests {
         p.handle_key(key(KeyCode::Up));
         assert_eq!(p.selected_id(), Some("alpha"));
         assert_eq!(p.handle_key(key(KeyCode::Esc)), PanelEvent::Close);
+    }
+
+    #[test]
+    fn tab_key_cycles_settings_models_stats() {
+        let (_dir, mut p) = fixture();
+        assert_eq!((p.tab, p.focus), (Tab::Settings, Focus::List));
+        p.handle_key(key(KeyCode::Tab));
+        assert_eq!((p.tab, p.focus), (Tab::Models, Focus::Content), "Tab from the list switches tab and focuses content");
+        p.handle_key(key(KeyCode::Tab));
+        assert_eq!(p.tab, Tab::Stats);
+        assert!(p.stats.is_some(), "Stats is loaded when Tab reaches it");
+        p.handle_key(key(KeyCode::Tab));
+        assert_eq!(p.tab, Tab::Settings);
+        p.handle_key(key(KeyCode::BackTab));
+        assert_eq!((p.tab, p.focus), (Tab::Stats, Focus::Content));
+        // While editing a quota Tab cycles the period, not the tab.
+        typ(&mut p, "2");
+        p.handle_key(key(KeyCode::Right));
+        p.handle_key(key(KeyCode::Enter));
+        let before = p.edit.as_ref().expect("editing").period.clone();
+        p.handle_key(key(KeyCode::Tab));
+        assert_eq!(p.tab, Tab::Models);
+        assert_ne!(p.edit.as_ref().unwrap().period, before);
     }
 
     #[test]

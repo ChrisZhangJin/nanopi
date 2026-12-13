@@ -7556,6 +7556,10 @@ fn account_panel_switches_tabs_after_a_toggle() {
     assert!(matches!(interpret_key(&mut app, k(KeyCode::Enter)), KeyAction::Nothing), "Enter does not toggle back");
     assert!(matches!(interpret_key(&mut app, k(KeyCode::Char('2'))), KeyAction::Nothing));
     assert_eq!(app.account_panel.as_ref().unwrap().tab, Tab::Models);
+    assert!(matches!(interpret_key(&mut app, k(KeyCode::Tab)), KeyAction::Nothing));
+    assert_eq!(app.account_panel.as_ref().unwrap().tab, Tab::Stats, "Tab cycles tabs");
+    assert!(matches!(interpret_key(&mut app, k(KeyCode::BackTab)), KeyAction::Nothing));
+    assert_eq!(app.account_panel.as_ref().unwrap().tab, Tab::Models);
     // At the smallest dock the tab bar and the hint line both stay visible.
     let h = wanted_dock_height(&app);
     let area = Rect::new(0, 0, 110, h);
