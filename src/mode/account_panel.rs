@@ -85,6 +85,196 @@ pub(crate) struct AccountPanel {
     pub(crate) edit: Option<ModelEdit>,
     pub(crate) error: Option<String>,
     note: Option<String>,
+    /// Stats tab data of the selected account, read once when the tab
+    /// opens or the account changes; `Err` = store unavailable.
+    pub(crate) stats: Option<Result<Vec<StatsRow>, String>>,
+    pub(crate) stats_scroll: usize,
+}
+
+/// One model's figures on the Stats tab (the last row is the account
+/// total, `model == "total"`). Time figures cover successful requests;
+/// `None` means no sample.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct StatsRow {
+    pub model: String,
+    /// Recorded requests (ok + failed).
+    pub calls: u64,
+    pub ok: u64,
+    pub mean_ms: Option<f64>,
+    pub p50_ms: Option<u64>,
+    pub p90_ms: Option<u64>,
+    /// Mean wait for response headers (first byte).
+    pub mean_headers_ms: Option<f64>,
+    /// Retried tries over every request.
+    pub retries: u64,
+    /// Input + output tokens since the model's quota period start.
+    pub period_tokens: u64,
+    pub period_requests: u64,
+    /// Input + output tokens since the first record.
+    pub total_tokens: u64,
+    pub total_requests: u64,
+    /// Smoothed dispatch success; `None` without outcome samples.
+    pub success: Option<f64>,
+    pub outcomes: u64,
+}
+
+/// Per-model Stats rows of `account`, most calls first, plus a `total` row
+/// (none when there is no data at all).
+///
+/// - `rows`: request samples; only `account/<model>` ids are used.
+/// - `period` / `total`: per-model `usage_daily` totals since the model's
+///   period start and since `0000-01-01`.
+/// - `aggs`: outcome totals; only `account`'s are used, summed over
+///   difficulties and smoothed towards `prior(model)`.
+pub(crate) fn account_stats_rows(
+    account: &str,
+    rows: &[crate::stats::model_response::Row],
+    period: &[(String, crate::stats::outcome::UsageTotals)],
+    total: &[(String, crate::stats::outcome::UsageTotals)],
+    aggs: &[crate::stats::outcome::OutcomeAgg],
+    prior: &dyn Fn(&str) -> f64,
+) -> Vec<StatsRow> {
+    use crate::stats::model_response::{mean, percentile, Row};
+    use crate::stats::outcome::{smoothed_success, UsageTotals};
+    let prefix = format!("{account}/");
+    let mine: Vec<(&str, &Row)> = rows.iter().filter_map(|r| r.model.strip_prefix(&prefix).map(|m| (m, r))).collect();
+    let my_aggs: Vec<_> = aggs.iter().filter(|a| a.account == account).collect();
+    let mut models: Vec<String> = Vec::new();
+    let mut add = |m: &str| {
+        if !models.iter().any(|x| x == m) {
+            models.push(m.to_owned());
+        }
+    };
+    mine.iter().for_each(|(m, _)| add(m));
+    period.iter().chain(total).for_each(|(m, _)| add(m));
+    my_aggs.iter().for_each(|a| add(&a.model));
+    let tokens = |u: &UsageTotals| u.input.saturating_add(u.output);
+    let build = |name: String, rs: Vec<&Row>, pu: Vec<UsageTotals>, tu: Vec<UsageTotals>, os: Vec<(f64, f64, u64, f64)>| {
+        let oks: Vec<&Row> = rs.iter().copied().filter(|r| r.ok).collect();
+        let mut times: Vec<u64> = oks.iter().map(|r| r.total_ms).collect();
+        times.sort_unstable();
+        let (ws, wf, n) = os.iter().fold((0.0, 0.0, 0), |(s, f, n), o| (s + o.0, f + o.1, n + o.2));
+        // Prior weighted by sample count (one model: its own prior).
+        let pr = if n > 0 { os.iter().map(|o| o.3 * o.2 as f64).sum::<f64>() / n as f64 } else { 0.0 };
+        StatsRow {
+            model: name,
+            calls: rs.len() as u64,
+            ok: oks.len() as u64,
+            mean_ms: mean(times.iter().copied()),
+            p50_ms: percentile(&times, 0.50),
+            p90_ms: percentile(&times, 0.90),
+            mean_headers_ms: mean(oks.iter().filter_map(|r| r.headers_ms)),
+            retries: rs.iter().map(|r| r.retries).sum(),
+            period_tokens: pu.iter().map(tokens).sum(),
+            period_requests: pu.iter().map(|u| u.requests).sum(),
+            total_tokens: tu.iter().map(tokens).sum(),
+            total_requests: tu.iter().map(|u| u.requests).sum(),
+            success: (n > 0).then(|| smoothed_success(ws, wf, pr)),
+            outcomes: n,
+        }
+    };
+    let usage_of = |list: &[(String, UsageTotals)], m: &str| list.iter().filter(|(x, _)| x == m).map(|(_, u)| *u).collect::<Vec<_>>();
+    let mut out: Vec<StatsRow> = models
+        .iter()
+        .map(|m| {
+            let rs = mine.iter().filter(|(x, _)| x == m).map(|(_, r)| *r).collect();
+            let os = my_aggs.iter().filter(|a| &a.model == m).map(|a| (a.w_succ, a.w_fail, a.n, prior(m))).collect();
+            build(m.clone(), rs, usage_of(period, m), usage_of(total, m), os)
+        })
+        .collect();
+    if out.is_empty() {
+        return out;
+    }
+    out.sort_by(|a, b| b.calls.cmp(&a.calls).then_with(|| a.model.cmp(&b.model)));
+    let all_os = my_aggs.iter().map(|a| (a.w_succ, a.w_fail, a.n, prior(&a.model))).collect();
+    let sum = build(
+        "total".into(),
+        mine.iter().map(|(_, r)| *r).collect(),
+        period.iter().map(|(_, u)| *u).collect(),
+        total.iter().map(|(_, u)| *u).collect(),
+        all_os,
+    );
+    out.push(sum);
+    out
+}
+
+/// Millisecond cell; a missing figure is `—`.
+fn cell_ms(v: Option<f64>) -> String {
+    match v {
+        None => "—".into(),
+        Some(ms) if ms < 1000.0 => format!("{ms:.0}ms"),
+        Some(ms) if ms < 100_000.0 => format!("{:.1}s", ms / 1000.0),
+        Some(ms) => format!("{:.0}s", ms / 1000.0),
+    }
+}
+
+/// Narrowest model column of the Stats table.
+const STATS_MODEL_MIN: usize = 10;
+
+/// Stats table lines for a content area `width` columns wide.
+pub(crate) fn stats_table(rows: &[StatsRow], width: usize) -> Vec<Line<'static>> {
+    if rows.is_empty() {
+        return vec![Line::styled("no calls recorded yet for this account", dim())];
+    }
+    // (header, width, optional rank: 0 = always, 1 drops first)
+    let cols: [(&str, usize, u8); 11] = [
+        ("calls", 5, 0),
+        ("ok", 4, 0),
+        ("avg", 6, 0),
+        ("p50", 6, 0),
+        ("p90", 6, 1),
+        ("ttfb", 6, 2),
+        ("retry", 5, 3),
+        ("period", 7, 0),
+        ("req", 5, 0),
+        ("total", 7, 0),
+        ("task", 9, 0),
+    ];
+    let need = |drop: u8| -> usize {
+        STATS_MODEL_MIN + cols.iter().filter(|c| c.2 == 0 || c.2 > drop).map(|c| c.1 + 2).sum::<usize>()
+    };
+    let drop = (0..=3u8).find(|d| need(*d) <= width).unwrap_or(3);
+    let shown: Vec<usize> = (0..cols.len()).filter(|&i| cols[i].2 == 0 || cols[i].2 > drop).collect();
+    let fixed: usize = shown.iter().map(|&i| cols[i].1 + 2).sum();
+    let longest = rows.iter().map(|r| sanitize(&r.model).chars().count()).max().unwrap_or(5).max(5);
+    let model_w = longest.min(width.saturating_sub(fixed).max(STATS_MODEL_MIN));
+    let line = |name: &str, cells: [String; 11]| {
+        let mut t = format!("{:<model_w$}", truncate_to_width(name, model_w));
+        for &i in &shown {
+            t.push_str(&format!("  {:>w$}", truncate_to_width(&cells[i], cols[i].1), w = cols[i].1));
+        }
+        t
+    };
+    let mut out = vec![
+        Line::styled("requests: last 30 days · period/req: tokens and requests this quota period · task: dispatch success (n)", dim()),
+        Line::styled(line("model", cols.map(|c| c.0.to_string())), dim().add_modifier(Modifier::BOLD)),
+    ];
+    for r in rows {
+        let pct = |a: u64, b: u64| if b == 0 { "—".to_string() } else { format!("{:.0}%", a as f64 * 100.0 / b as f64) };
+        let task = match r.success {
+            Some(s) => format!("{:.0}% n{}", s * 100.0, r.outcomes),
+            None => "—".into(),
+        };
+        let text = line(
+            &sanitize(&r.model),
+            [
+                r.calls.to_string(),
+                pct(r.ok, r.calls),
+                cell_ms(r.mean_ms),
+                cell_ms(r.p50_ms.map(|v| v as f64)),
+                cell_ms(r.p90_ms.map(|v| v as f64)),
+                cell_ms(r.mean_headers_ms),
+                r.retries.to_string(),
+                human_tokens(r.period_tokens),
+                r.period_requests.to_string(),
+                human_tokens(r.total_tokens),
+                task,
+            ],
+        );
+        let style = if r.model == "total" { Style::default().add_modifier(Modifier::BOLD) } else { Style::default() };
+        out.push(Line::styled(text, style));
+    }
+    out
 }
 
 /// `20M`, `500k`, `1.5m`, `1_000`, `0` → tokens.
@@ -146,6 +336,8 @@ impl AccountPanel {
             edit: None,
             error: None,
             note: None,
+            stats: None,
+            stats_scroll: 0,
         };
         p.rebuild();
         Ok(p)
@@ -189,6 +381,10 @@ impl AccountPanel {
             .collect();
         self.sel = self.sel.min(self.accounts.len().saturating_sub(1));
         self.load_models();
+        self.stats = None;
+        if self.tab == Tab::Stats {
+            self.load_stats();
+        }
     }
 
     /// Chat models of the selected account (discovery snapshot, plus any
@@ -227,6 +423,44 @@ impl AccountPanel {
             })
             .collect();
         self.model_cursor = self.model_cursor.min(self.models.len().saturating_sub(1));
+    }
+
+    /// Read the selected account's Stats data from the store once.
+    fn load_stats(&mut self) {
+        self.stats_scroll = 0;
+        let Some(id) = self.selected_id().map(str::to_owned) else {
+            self.stats = Some(Ok(Vec::new()));
+            return;
+        };
+        let path = crate::stats::db_path_in(&self.home);
+        if !path.exists() {
+            self.stats = Some(Ok(Vec::new()));
+            return;
+        }
+        let read = || -> Result<Vec<StatsRow>, String> {
+            use crate::stats::outcome::{tier_prior, OUTCOME_HALF_LIFE_DAYS};
+            let db = crate::stats::tool_durations::Store::open_with_timeout(&path, std::time::Duration::from_millis(300))?;
+            let rows = db.model_responses(Some(&format!("{id}/")))?;
+            let total = db.usage_by_model(&id, "0000-01-01")?;
+            let account = self.store.accounts().get(&id);
+            let now = now_secs();
+            let mut period = Vec::new();
+            for (m, _) in &total {
+                let p = account.and_then(|a| a.model_settings(m)).map_or("month", |s| s.period());
+                let since = crate::provider::balance::period_start_day(p, now);
+                period.push((m.clone(), db.usage_since_model(&id, m, &since)?));
+            }
+            let aggs = db.outcome_stats(chrono::Utc::now().timestamp_millis(), OUTCOME_HALF_LIFE_DAYS)?;
+            Ok(account_stats_rows(&id, &rows, &period, &total, &aggs, &tier_prior))
+        };
+        self.stats = Some(read());
+    }
+
+    fn show_stats_tab(&mut self) {
+        self.tab = Tab::Stats;
+        if self.stats.is_none() {
+            self.load_stats();
+        }
     }
 
     /// After a write: re-read, or report why it failed.
@@ -318,7 +552,7 @@ impl AccountPanel {
             KeyCode::Esc => return PanelEvent::Close,
             KeyCode::Char('1') => self.tab = Tab::Settings,
             KeyCode::Char('2') => self.tab = Tab::Models,
-            KeyCode::Char('3') => self.tab = Tab::Stats,
+            KeyCode::Char('3') => self.show_stats_tab(),
             KeyCode::Char('e') => {
                 if let Some(id) = self.selected_id() {
                     return PanelEvent::EditAccount(id.to_owned());
@@ -341,12 +575,24 @@ impl AccountPanel {
                             self.error = None;
                             self.note = None;
                             self.load_models();
+                            self.stats = None;
+                            if self.tab == Tab::Stats {
+                                self.load_stats();
+                            }
                         }
                     }
                     (Focus::Content, Tab::Models) => {
                         let n = self.models.len();
                         self.model_cursor =
                             if down { (self.model_cursor + 1).min(n.saturating_sub(1)) } else { self.model_cursor.saturating_sub(1) };
+                    }
+                    (Focus::Content, Tab::Stats) => {
+                        let n = match &self.stats {
+                            Some(Ok(rows)) => rows.len(),
+                            _ => 0,
+                        };
+                        self.stats_scroll =
+                            if down { (self.stats_scroll + 1).min(n.saturating_sub(1)) } else { self.stats_scroll.saturating_sub(1) };
                     }
                     _ => {}
                 }
@@ -383,7 +629,7 @@ impl AccountPanel {
             (Focus::List, _) => "↑↓ account · →/Tab/Enter content · 1/2/3 tab · e edit · Esc close",
             (Focus::Content, Tab::Settings) => "Enter/Space toggle account · ←/Tab list · 1/2/3 tab · e edit · Esc close",
             (Focus::Content, Tab::Models) => "↑↓ model · Space toggle · Enter edit quota · ←/Tab list · 1/2/3 tab · Esc close",
-            (Focus::Content, Tab::Stats) => "←/Tab list · 1/2/3 tab · Esc close",
+            (Focus::Content, Tab::Stats) => "↑↓ scroll · ←/Tab list · 1/2/3 tab · Esc close",
         }
     }
 
@@ -478,11 +724,29 @@ impl AccountPanel {
         let (lines, cursor) = match self.tab {
             Tab::Settings => (self.settings_lines(), None),
             Tab::Models => self.model_lines(body.width as usize),
-            // The Stats tab is filled in by the next step.
-            Tab::Stats => (vec![Line::raw(""), Line::styled("stats: coming in the next step", dim())], None),
+            Tab::Stats => (self.stats_lines(body.width as usize), None),
         };
-        let scroll = cursor.map_or(0, |c| follow(c, body.height as usize));
+        let scroll = match self.tab {
+            Tab::Stats => self.stats_scroll,
+            _ => cursor.map_or(0, |c| follow(c, body.height as usize)),
+        };
+        if self.tab == Tab::Stats && lines.len() > 2 && body.height > 2 {
+            // Keep the legend and header fixed; scroll only the rows.
+            let (head, rows) = lines.split_at(2);
+            Paragraph::new(head.to_vec()).render(Rect { height: 2, ..body }, buf);
+            let rest = Rect { y: body.y + 2, height: body.height - 2, ..body };
+            Paragraph::new(rows.to_vec()).scroll((scroll as u16, 0)).render(rest, buf);
+            return;
+        }
         Paragraph::new(lines).scroll((scroll as u16, 0)).render(body, buf);
+    }
+
+    fn stats_lines(&self, width: usize) -> Vec<Line<'static>> {
+        match &self.stats {
+            Some(Ok(rows)) => stats_table(rows, width),
+            Some(Err(e)) => vec![Line::styled(format!("stats unavailable: {}", sanitize(e)), Style::default().fg(Color::Yellow))],
+            None => vec![Line::styled("stats unavailable", dim())],
+        }
     }
 
     fn settings_lines(&self) -> Vec<Line<'static>> {
@@ -612,6 +876,127 @@ pub(crate) mod tests {
         std::fs::read_to_string(dir.path().join("accounts.toml")).unwrap()
     }
 
+    fn resp(model: &str, ok: bool, total_ms: u64, headers_ms: Option<u64>, retries: u64) -> crate::stats::model_response::Row {
+        crate::stats::model_response::Row {
+            at: 0,
+            model: model.into(),
+            ok,
+            total_ms,
+            headers_ms,
+            body_ms: None,
+            retries,
+            retry_wait_ms: 0,
+        }
+    }
+
+    fn usage(m: &str, input: u64, output: u64, requests: u64) -> (String, crate::stats::outcome::UsageTotals) {
+        (m.into(), crate::stats::outcome::UsageTotals { input, output, requests })
+    }
+
+    fn agg(account: &str, model: &str, difficulty: &str, w_succ: f64, w_fail: f64, n: u64) -> crate::stats::outcome::OutcomeAgg {
+        crate::stats::outcome::OutcomeAgg {
+            account: account.into(),
+            model: model.into(),
+            difficulty: difficulty.into(),
+            w_succ,
+            w_fail,
+            n,
+            avg_turns: 0.0,
+            avg_tokens: 0.0,
+            avg_duration_ms: 0.0,
+        }
+    }
+
+    fn sample_rows() -> Vec<StatsRow> {
+        let mut rows: Vec<_> = (1..=10).map(|i| resp("office/a", true, i * 100, Some(i * 10), 0)).collect();
+        rows.push(resp("office/a", false, 99_999, None, 2));
+        rows.push(resp("office/b", true, 500, Some(50), 1));
+        rows.push(resp("other/a", true, 7, Some(1), 5)); // another account
+        rows.push(resp("myoffice/a", true, 7, Some(1), 5)); // prefix look-alike
+        let period = [usage("a", 100, 50, 3), usage("b", 10, 0, 1)];
+        let total = [usage("a", 1000, 500, 30), usage("b", 10, 0, 1), usage("c", 7, 3, 2)];
+        let aggs = [
+            agg("office", "a", "easy", 3.0, 1.0, 4),
+            agg("office", "a", "hard", 1.0, 0.0, 1),
+            agg("other", "a", "easy", 0.0, 9.0, 9),
+        ];
+        account_stats_rows("office", &rows, &period, &total, &aggs, &|_| 0.5)
+    }
+
+    #[test]
+    fn stats_rows_aggregate_per_model_and_total() {
+        let r = sample_rows();
+        assert_eq!(r.iter().map(|x| x.model.as_str()).collect::<Vec<_>>(), ["a", "b", "c", "total"]);
+        let a = &r[0];
+        assert_eq!((a.calls, a.ok, a.retries), (11, 10, 2));
+        assert_eq!(a.mean_ms, Some(550.0));
+        assert_eq!((a.p50_ms, a.p90_ms), (Some(500), Some(900)));
+        assert_eq!(a.mean_headers_ms, Some(55.0));
+        assert_eq!((a.period_tokens, a.period_requests, a.total_tokens, a.total_requests), (150, 3, 1500, 30));
+        // (3 + 1 + 4·0.5) / (5 + 4) = 6/9.
+        assert_eq!(a.outcomes, 5);
+        assert!((a.success.unwrap() - 6.0 / 9.0).abs() < 1e-9);
+        let c = &r[2];
+        assert_eq!((c.calls, c.mean_ms, c.success, c.total_tokens), (0, None, None, 10));
+        let t = &r[3];
+        assert_eq!((t.calls, t.ok, t.retries), (12, 11, 3));
+        assert_eq!((t.p50_ms, t.p90_ms), (Some(500), Some(900)));
+        assert_eq!((t.period_tokens, t.period_requests, t.total_tokens, t.total_requests), (160, 4, 1520, 33));
+        assert_eq!(t.outcomes, 5);
+    }
+
+    #[test]
+    fn stats_table_drops_columns_when_narrow_and_says_when_empty() {
+        let rows = sample_rows();
+        let text = |w: usize| stats_table(&rows, w).iter().map(|l| l.to_string()).collect::<Vec<_>>().join("\n");
+        let wide = text(140);
+        for h in ["calls", "p50", "p90", "ttfb", "retry", "period", "total", "task", "67% n5", "91%", "1.5k"] {
+            assert!(wide.contains(h), "missing {h}:\n{wide}");
+        }
+        let header = |w: usize| stats_table(&rows, w)[1].to_string();
+        let h = header(95);
+        assert!(!h.contains("p90") && h.contains("ttfb") && h.contains("retry"), "{h}");
+        let h = header(85);
+        assert!(!h.contains("p90") && !h.contains("ttfb") && h.contains("retry"), "{h}");
+        let h = header(76);
+        assert!(!h.contains("p90") && !h.contains("ttfb") && !h.contains("retry") && h.contains("p50"), "{h}");
+        assert!(stats_table(&rows, 76).iter().all(|l| l.width() <= 76 || l.to_string().starts_with("requests:")));
+        let empty = account_stats_rows("office", &[], &[], &[], &[], &|_| 0.5);
+        assert!(empty.is_empty());
+        assert_eq!(stats_table(&empty, 100)[0].to_string(), "no calls recorded yet for this account");
+    }
+
+    #[test]
+    fn stats_tab_reads_the_store_once_and_scrolls() {
+        let (dir, mut p) = fixture();
+        let mut db = crate::stats::tool_durations::Store::open(&crate::stats::db_path_in(dir.path())).unwrap();
+        let sample = |m: &str, ms| crate::stats::model_response::Sample {
+            model: m.into(),
+            ok: true,
+            total_ms: ms,
+            timing: Default::default(),
+        };
+        let now = chrono::Utc::now().timestamp_millis();
+        db.record_model_responses(&[sample("office/gpt-4.1", 1200), sample("office/glm-5", 300), sample("other/x", 1)], now).unwrap();
+        db.add_usage(&crate::stats::outcome::local_day(now), "office", "gpt-4.1", 2000, 500, 2).unwrap();
+        typ(&mut p, "3");
+        let text = render(&p, 160, 22);
+        assert!(text.contains("gpt-4.1") && text.contains("glm-5") && text.contains("total") && text.contains("2.5k"), "{text}");
+        assert!(!text.contains("other/x"));
+        // Cached: new rows are not seen until the account changes.
+        db.record_model_responses(&[sample("office/new-model", 5)], now).unwrap();
+        assert!(!render(&p, 160, 22).contains("new-model"));
+        p.handle_key(key(KeyCode::Right));
+        p.handle_key(key(KeyCode::Down));
+        assert_eq!(p.stats_scroll, 1);
+        p.handle_key(key(KeyCode::Left));
+        p.handle_key(key(KeyCode::Up));
+        assert_eq!(p.selected_id(), Some("home"));
+        assert!(render(&p, 160, 22).contains("no calls recorded yet for this account"));
+        p.handle_key(key(KeyCode::Down));
+        assert!(render(&p, 160, 22).contains("new-model"));
+    }
+
     #[test]
     fn parses_token_suffixes() {
         assert_eq!(parse_tokens("20M"), Ok(20_000_000));
@@ -732,7 +1117,7 @@ pub(crate) mod tests {
     fn tabs_focus_selection_and_close() {
         let (_d, mut p) = fixture();
         typ(&mut p, "3");
-        assert!(render(&p, 120, 22).contains("stats: coming in the next step"));
+        assert!(render(&p, 120, 22).contains("no calls recorded yet for this account"));
         typ(&mut p, "1");
         assert_eq!(p.tab, Tab::Settings);
         p.handle_key(key(KeyCode::Up));

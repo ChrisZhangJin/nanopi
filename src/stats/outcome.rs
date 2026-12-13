@@ -390,6 +390,22 @@ impl Store {
             .map_err(sql_err)
     }
 
+    /// One account's totals per model for days `>= since_day`, sorted by
+    /// model.
+    pub fn usage_by_model(&self, account: &str, since_day: &str) -> Result<Vec<(String, UsageTotals)>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT SUM(input_tokens), SUM(output_tokens), SUM(requests), model
+                 FROM usage_daily WHERE account = ?1 AND day >= ?2 GROUP BY model ORDER BY model",
+            )
+            .map_err(sql_err)?;
+        let rows = stmt
+            .query_map(params![account, since_day], |r| Ok((r.get::<_, String>(3)?, usage_totals(r)?)))
+            .map_err(sql_err)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(sql_err)
+    }
+
     /// Every account's totals over all models for days `>= since_day`,
     /// sorted by account.
     pub fn usage_since_by_account(&self, since_day: &str) -> Result<Vec<(String, UsageTotals)>, String> {

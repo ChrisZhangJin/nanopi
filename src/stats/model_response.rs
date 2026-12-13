@@ -230,7 +230,7 @@ pub struct ModelSummary {
 }
 
 /// Nearest-rank percentile of an ascending slice (`q` in 0..=1).
-fn percentile(sorted: &[u64], q: f64) -> Option<u64> {
+pub(crate) fn percentile(sorted: &[u64], q: f64) -> Option<u64> {
     if sorted.is_empty() {
         return None;
     }
@@ -238,7 +238,7 @@ fn percentile(sorted: &[u64], q: f64) -> Option<u64> {
     Some(sorted[rank.clamp(1, sorted.len()) - 1])
 }
 
-fn mean(values: impl Iterator<Item = u64>) -> Option<f64> {
+pub(crate) fn mean(values: impl Iterator<Item = u64>) -> Option<f64> {
     let (sum, n) = values.fold((0u128, 0u64), |(s, n), v| (s + u128::from(v), n + 1));
     (n > 0).then(|| sum as f64 / n as f64)
 }
