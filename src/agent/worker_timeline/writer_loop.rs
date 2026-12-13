@@ -10,7 +10,15 @@ pub(super) struct LiveTrack {
     pub(super) dispatch: Option<Id>,
     pub(super) attempt: Option<u32>,
     pub(super) cont: Option<u32>,
+    /// Recently ended span ids (bounded, oldest evicted first): a `begin`
+    /// for one of them is a post-end id amend, never a new live span.
+    pub(super) ended_ids: HashSet<u32>,
+    pub(super) ended_order: std::collections::VecDeque<u32>,
 }
+
+/// How many ended span ids the live track remembers for amend detection.
+/// An amend follows its `end` immediately, so a small window is plenty.
+pub(super) const ENDED_IDS_CAP: usize = 1024;
 
 pub(super) fn writer_loop(inner: Arc<Inner>, rx: mpsc::Receiver<Msg>) {
     let path = inner.dir.join(FILE);
@@ -312,9 +320,14 @@ impl LiveTrack {
                     // A re-`begin` for a live span id is an id amend (see
                     // `TimelineWriter::amend_ids`): merge into the existing
                     // entry instead of resetting it — an amend line carries
-                    // no `tool` label and must not clear one.
+                    // no `tool` label and must not clear one. A re-`begin`
+                    // for an id that already ended is a post-end amend (the
+                    // `job_*` link): the live view needs no job/corr, so it
+                    // is ignored instead of reopening the span.
                     use std::collections::btree_map::Entry;
-                    if let Entry::Vacant(e) = self.spans.entry(id) {
+                    if self.ended_ids.contains(&id) {
+                        // Nothing to open; fall through to the age refresh.
+                    } else if let Entry::Vacant(e) = self.spans.entry(id) {
                         let at = line.mono;
                         e.insert(LiveSpan {
                             id,
@@ -342,7 +355,14 @@ impl LiveTrack {
             Kind::RunEnd => self.ended = true,
             Kind::End | Kind::Recovered => {
                 if let Some(id) = line.id {
-                    self.spans.remove(&id);
+                    if self.spans.remove(&id).is_some() && self.ended_ids.insert(id) {
+                        self.ended_order.push_back(id);
+                        if self.ended_order.len() > ENDED_IDS_CAP {
+                            if let Some(old) = self.ended_order.pop_front() {
+                                self.ended_ids.remove(&old);
+                            }
+                        }
+                    }
                 }
             }
             Kind::Progress => {

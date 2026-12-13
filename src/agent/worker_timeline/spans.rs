@@ -267,6 +267,18 @@ impl Span {
         self.wait_ms = line.wait_ms.or(self.wait_ms);
     }
 
+    /// Merge the scope ids of a post-end id amend (a re-`begin` line for a
+    /// span that already closed): never its clock, outcome or labels.
+    pub(super) fn amend(&mut self, line: &TimelineLine) {
+        self.turn = self.turn.or(line.turn);
+        self.batch = self.batch.or(line.batch);
+        self.req = self.req.or(line.req);
+        self.try_ = self.try_.or(line.try_);
+        self.call = self.call.or(line.call);
+        self.job = line.job.or(self.job);
+        self.corr = line.corr.or(self.corr);
+    }
+
     pub(super) fn duration(&self, now_or_end: i64) -> i64 {
         self.end.unwrap_or(now_or_end).max(self.start) - self.start
     }
@@ -277,12 +289,22 @@ impl Span {
 pub(super) fn rebuild(recs: &[Rec<'_>]) -> Vec<Span> {
     let mut open: HashMap<(Id, u32), Span> = HashMap::new();
     let mut spans: Vec<Span> = Vec::new();
+    // Where each closed `(proc, id)` landed in `spans`: a later `begin` for
+    // it is an id amend written after the end (`TimelineWriter::amend_ids`
+    // on a `job_*` tool span), not a new span.
+    let mut closed: HashMap<(Id, u32), usize> = HashMap::new();
     let mut synthetic = 0u32;
     for rec in recs {
         let line = rec.line;
         match line.k {
             Kind::Begin => {
                 if let (Some(id), Some(ph)) = (line.id, line.ph) {
+                    if !open.contains_key(&(line.proc, id)) {
+                        if let Some(&at) = closed.get(&(line.proc, id)) {
+                            spans[at].amend(line);
+                            continue;
+                        }
+                    }
                     let span = Span::from_line(rec, id, ph, rec.mono);
                     // A cancelled-then-restarted id never happens (ids are
                     // unique per process); keep the older start if it does.
@@ -309,6 +331,7 @@ pub(super) fn rebuild(recs: &[Rec<'_>]) -> Vec<Span> {
                         span.end = Some(rec.mono);
                         span.closed = true;
                         span.absorb(line);
+                        closed.insert((line.proc, id), spans.len());
                         spans.push(span);
                         continue;
                     }
@@ -318,6 +341,7 @@ pub(super) fn rebuild(recs: &[Rec<'_>]) -> Vec<Span> {
                         span.end = Some(rec.mono);
                         span.closed = true;
                         span.absorb(line);
+                        closed.insert((line.proc, id), spans.len());
                         spans.push(span);
                     }
                 } else if let (Some(ph), Some(from)) = (line.ph, line.from_mono) {

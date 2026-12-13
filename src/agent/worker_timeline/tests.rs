@@ -1371,3 +1371,78 @@ fn ids_round_trip_as_hex() {
     assert_ne!(id, Id::random());
     assert_eq!(id.short().len(), 4);
 }
+
+// ---- post-end id amend (job_* tool spans) ---------------------------
+
+/// The real order a `job_start` then a `job_wait` write: the tool span
+/// ends, then `amend_ids` re-writes `begin` for the same id with the job
+/// link. Optionally a second job that never ends.
+fn post_end_amend_fixture(with_open_job: bool) -> (Vec<TimelineLine>, Id, Id) {
+    let proc = id(1);
+    let job = id(0x2a);
+    let corr = id(0x2b);
+    let link = Ids { job: Some(job), corr: Some(corr), ..Ids::default() };
+    let mut lines = vec![
+        TimelineLine::new(Kind::Boot, proc, 0, 0),
+        TimelineLine::new(Kind::Begin, proc, 1, 1_000).span(90, Phase::Tool).tool(ToolKind::JobStart).ids(Ids::new().with_tool_call(1, 1)),
+        TimelineLine::new(Kind::Begin, proc, 2, 1_100).span(91, Phase::Job).ids(link),
+        TimelineLine::new(Kind::End, proc, 3, 1_200).span(90, Phase::Tool).tool(ToolKind::JobStart).outcome(Outcome::Ok).from_mono(1_000),
+        TimelineLine::new(Kind::Begin, proc, 4, 1_200).span(90, Phase::Tool).ids(link),
+        TimelineLine::new(Kind::Begin, proc, 5, 2_000).span(92, Phase::Tool).tool(ToolKind::JobWait).ids(Ids::new().with_tool_call(2, 2)),
+        TimelineLine::new(Kind::End, proc, 6, 5_000).span(91, Phase::Job).ids(link).outcome(Outcome::Ok).from_mono(1_100),
+        TimelineLine::new(Kind::End, proc, 7, 5_000).span(92, Phase::Tool).tool(ToolKind::JobWait).outcome(Outcome::Ok).from_mono(2_000),
+        TimelineLine::new(Kind::Begin, proc, 8, 5_000).span(92, Phase::Tool).ids(link),
+    ];
+    if with_open_job {
+        let open = Ids { job: Some(id(0x3a)), corr: Some(id(0x3b)), ..Ids::default() };
+        lines.push(TimelineLine::new(Kind::Begin, proc, 9, 6_000).span(93, Phase::Job).ids(open));
+    }
+    (lines, job, corr)
+}
+
+#[test]
+fn post_end_amend_does_not_reopen_the_span_in_the_live_track() {
+    let (lines, _, _) = post_end_amend_fixture(true);
+    let mut track = LiveTrack::default();
+    for line in &lines {
+        track.observe(line);
+    }
+    let open: Vec<(u32, Phase)> = track.spans.values().map(|s| (s.id, s.ph)).collect();
+    assert_eq!(open, vec![(93, Phase::Job)], "only the job that never ended is live");
+    assert_eq!(track.counters.tools, 2, "an amend is not counted as a new tool call");
+    assert_eq!(track.counters.jobs, 2);
+    // A re-`begin` while the span is still open still merges (no reset).
+    let mut track = LiveTrack::default();
+    track.observe(&lines[1]);
+    track.observe(&TimelineLine::new(Kind::Begin, id(1), 9, 1_050).span(90, Phase::Tool).ids(Ids::new().with_job(id(4), id(5))));
+    assert_eq!(track.spans[&90].tool, Some(ToolKind::JobStart));
+    assert_eq!(track.spans[&90].since_ms, 1_000);
+}
+
+#[test]
+fn post_end_amend_merges_the_job_link_into_the_closed_span_on_rebuild() {
+    let (lines, job, corr) = post_end_amend_fixture(true);
+    let axes = axes(&lines);
+    let all = recs(&lines, &axes);
+    let spans = rebuild(&all);
+    for tool_id in [90u32, 92] {
+        let matching: Vec<&Span> = spans.iter().filter(|s| s.id == tool_id).collect();
+        assert_eq!(matching.len(), 1, "span {tool_id} is not duplicated");
+        let span = matching[0];
+        assert!(span.closed && span.end.is_some(), "span {tool_id} stays closed");
+        assert_eq!(span.ph, Phase::Tool);
+        assert_eq!((span.job, span.corr), (Some(job), Some(corr)), "job link kept on {tool_id}");
+        assert!(span.tool.is_some(), "the tool label survives the amend");
+        assert!(span.call.is_some());
+    }
+    assert_eq!(spans.iter().find(|s| s.id == 90).unwrap().start, 1_000, "original start kept");
+    let open: Vec<u32> = spans.iter().filter(|s| s.end.is_none()).map(|s| s.id).collect();
+    assert_eq!(open, vec![93], "only the never-ended job stays open");
+
+    // The live view derived from the journal agrees, 6 minutes later.
+    let view = live_view(&lines, 6_000 + 6 * 60_000);
+    let active: Vec<(u32, Phase)> = view.active.iter().map(|s| (s.id, s.ph)).collect();
+    assert_eq!(active, vec![(93, Phase::Job)], "{:?}", view.active);
+    // The aggregate counts each tool once.
+    assert_eq!(aggregate(&lines).counts.tools, 2);
+}

@@ -1317,4 +1317,35 @@ pub(super) mod tests {
         let view = live_view(&next, 10 * 60_000);
         assert!(!run(&ev(view)).contains(&Rule::ProcessDead), "next proc_start");
     }
+
+    /// A `job_start` / `job_wait` tool span amended with its job link after
+    /// it ended must not look like an open, label-less tool: 6 minutes on
+    /// there is no "tool running 5m00s, no baseline yet".
+    #[test]
+    fn post_end_job_amend_raises_no_tool_overrun() {
+        let p = id(1);
+        let link = Ids::new().with_job(id(0x2a), id(0x2b));
+        let mut lines = vec![
+            TimelineLine::new(Kind::Boot, p, 0, 0),
+            TimelineLine::new(Kind::Begin, p, 1, 1_000).span(90, Phase::Tool).tool(ToolKind::JobStart),
+            TimelineLine::new(Kind::Begin, p, 2, 1_100).span(91, Phase::Job).ids(link),
+            TimelineLine::new(Kind::End, p, 3, 1_200).span(90, Phase::Tool).tool(ToolKind::JobStart).outcome(Outcome::Ok).from_mono(1_000),
+            TimelineLine::new(Kind::Begin, p, 4, 1_200).span(90, Phase::Tool).ids(link),
+            TimelineLine::new(Kind::Begin, p, 5, 2_000).span(92, Phase::Tool).tool(ToolKind::JobWait),
+            TimelineLine::new(Kind::End, p, 6, 5_000).span(91, Phase::Job).ids(link).outcome(Outcome::Ok).from_mono(1_100),
+            TimelineLine::new(Kind::End, p, 7, 5_000).span(92, Phase::Tool).tool(ToolKind::JobWait).outcome(Outcome::Ok).from_mono(2_000),
+            TimelineLine::new(Kind::Begin, p, 8, 5_000).span(92, Phase::Tool).ids(link),
+            TimelineLine::new(Kind::Progress, p, 9, 5_000 + 6 * 60_000),
+        ];
+        let now = 5_000 + 6 * 60_000;
+        let view = live_view(&lines, now);
+        assert!(view.active.iter().all(|s| !matches!(s.ph, Phase::Tool | Phase::Job)), "{:?}", view.active);
+        assert!(crate::watchdog::baseline::active_tool(&view).is_none());
+        assert!(!run(&ev(view)).contains(&Rule::ToolOverrun));
+        // A job that really is still running stays visible to the watchdog.
+        lines.push(TimelineLine::new(Kind::Begin, p, 10, 6_000).span(93, Phase::Job).ids(Ids::new().with_job(id(0x3a), id(0x3b))));
+        let view = live_view(&lines, now);
+        let tool = crate::watchdog::baseline::active_tool(&view).expect("the open job");
+        assert_eq!((tool.id, tool.ph), (93, Phase::Job));
+    }
 }
