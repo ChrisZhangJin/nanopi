@@ -1,0 +1,573 @@
+use super::*;
+
+fn key(code: KeyCode) -> KeyEvent {
+    KeyEvent::new(code, KeyModifiers::NONE)
+}
+
+fn typ(p: &mut AccountPanel, s: &str) {
+    for c in s.chars() {
+        p.handle_key(key(KeyCode::Char(c)));
+    }
+}
+
+const TOML: &str = "# my accounts\n[accounts.office]\nbase_url = \"https://a.example:8443/v1\"\nkey_env = \"OFFICE_KEY\"\n\n[accounts.home]\nbase_url = \"https://b.example/v1\"\nkey_env = \"HOME_KEY\"\n";
+
+/// A temp home with two accounts; `office` has a cached listing with
+/// two chat models and one embedding model.
+pub(crate) fn fixture() -> (tempfile::TempDir, AccountPanel) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("accounts.toml"), TOML).unwrap();
+    let store = AccountStore::load_in(dir.path()).unwrap();
+    let office = store.accounts().get("office").unwrap();
+    crate::discovery::seed_cache(
+        dir.path(),
+        "office",
+        office,
+        &["gpt-4.1", "glm-5", "text-embedding-3-small"],
+    );
+    let mut p = AccountPanel::open(dir.path()).unwrap();
+    p.sel = p.accounts.iter().position(|a| a.id == "office").unwrap();
+    p.load_models();
+    (dir, p)
+}
+
+pub(crate) fn render(p: &AccountPanel, w: u16, h: u16) -> String {
+    let area = Rect::new(0, 0, w, h);
+    let mut buf = Buffer::empty(area);
+    p.draw(&mut buf, area);
+    (0..h)
+        .map(|y| {
+            (0..w)
+                .map(|x| buf[(x, y)].symbol().to_string())
+                .collect::<String>()
+                .trim_end()
+                .to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn file(dir: &tempfile::TempDir) -> String {
+    std::fs::read_to_string(dir.path().join("accounts.toml")).unwrap()
+}
+
+fn resp(
+    model: &str,
+    ok: bool,
+    total_ms: u64,
+    headers_ms: Option<u64>,
+    retries: u64,
+) -> crate::stats::model_response::Row {
+    crate::stats::model_response::Row {
+        at: 0,
+        model: model.into(),
+        ok,
+        total_ms,
+        headers_ms,
+        body_ms: None,
+        retries,
+        retry_wait_ms: 0,
+    }
+}
+
+fn usage(
+    m: &str,
+    input: u64,
+    output: u64,
+    requests: u64,
+) -> (String, crate::stats::outcome::UsageTotals) {
+    (
+        m.into(),
+        crate::stats::outcome::UsageTotals {
+            input,
+            output,
+            requests,
+        },
+    )
+}
+
+fn agg(
+    account: &str,
+    model: &str,
+    difficulty: &str,
+    w_succ: f64,
+    w_fail: f64,
+    n: u64,
+) -> crate::stats::outcome::OutcomeAgg {
+    crate::stats::outcome::OutcomeAgg {
+        account: account.into(),
+        model: model.into(),
+        difficulty: difficulty.into(),
+        w_succ,
+        w_fail,
+        n,
+        avg_turns: 0.0,
+        avg_tokens: 0.0,
+        avg_duration_ms: 0.0,
+    }
+}
+
+fn sample_rows() -> Vec<StatsRow> {
+    let mut rows: Vec<_> = (1..=10)
+        .map(|i| resp("office/a", true, i * 100, Some(i * 10), 0))
+        .collect();
+    rows.push(resp("office/a", false, 99_999, None, 2));
+    rows.push(resp("office/b", true, 500, Some(50), 1));
+    rows.push(resp("other/a", true, 7, Some(1), 5)); // another account
+    rows.push(resp("myoffice/a", true, 7, Some(1), 5)); // prefix look-alike
+    let period = [usage("a", 100, 50, 3), usage("b", 10, 0, 1)];
+    let total = [
+        usage("a", 1000, 500, 30),
+        usage("b", 10, 0, 1),
+        usage("c", 7, 3, 2),
+    ];
+    let aggs = [
+        agg("office", "a", "easy", 3.0, 1.0, 4),
+        agg("office", "a", "hard", 1.0, 0.0, 1),
+        agg("other", "a", "easy", 0.0, 9.0, 9),
+    ];
+    account_stats_rows("office", &rows, &period, &total, &aggs, &|_| 0.5)
+}
+
+#[test]
+fn stats_rows_aggregate_per_model_and_total() {
+    let r = sample_rows();
+    assert_eq!(
+        r.iter().map(|x| x.model.as_str()).collect::<Vec<_>>(),
+        ["a", "b", "c", "total"]
+    );
+    let a = &r[0];
+    assert_eq!((a.calls, a.ok, a.retries), (11, 10, 2));
+    assert_eq!(a.mean_ms, Some(550.0));
+    assert_eq!((a.p50_ms, a.p90_ms), (Some(500), Some(900)));
+    assert_eq!(a.mean_headers_ms, Some(55.0));
+    assert_eq!(
+        (
+            a.period_tokens,
+            a.period_requests,
+            a.total_tokens,
+            a.total_requests
+        ),
+        (150, 3, 1500, 30)
+    );
+    // (3 + 1 + 4·0.5) / (5 + 4) = 6/9.
+    assert_eq!(a.outcomes, 5);
+    assert!((a.success.unwrap() - 6.0 / 9.0).abs() < 1e-9);
+    let c = &r[2];
+    assert_eq!(
+        (c.calls, c.mean_ms, c.success, c.total_tokens),
+        (0, None, None, 10)
+    );
+    let t = &r[3];
+    assert_eq!((t.calls, t.ok, t.retries), (12, 11, 3));
+    assert_eq!((t.p50_ms, t.p90_ms), (Some(500), Some(900)));
+    assert_eq!(
+        (
+            t.period_tokens,
+            t.period_requests,
+            t.total_tokens,
+            t.total_requests
+        ),
+        (160, 4, 1520, 33)
+    );
+    assert_eq!(t.outcomes, 5);
+}
+
+#[test]
+fn stats_table_drops_columns_when_narrow_and_says_when_empty() {
+    let rows = sample_rows();
+    let text = |w: usize| {
+        stats_table(&rows, w)
+            .iter()
+            .map(|l| l.to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let wide = text(140);
+    for h in [
+        "calls", "p50", "p90", "ttfb", "retry", "period", "total", "task", "67% n5", "91%", "1.5k",
+    ] {
+        assert!(wide.contains(h), "missing {h}:\n{wide}");
+    }
+    let header = |w: usize| stats_table(&rows, w)[1].to_string();
+    let h = header(95);
+    assert!(
+        !h.contains("p90") && h.contains("ttfb") && h.contains("retry"),
+        "{h}"
+    );
+    let h = header(85);
+    assert!(
+        !h.contains("p90") && !h.contains("ttfb") && h.contains("retry"),
+        "{h}"
+    );
+    let h = header(76);
+    assert!(
+        !h.contains("p90") && !h.contains("ttfb") && !h.contains("retry") && h.contains("p50"),
+        "{h}"
+    );
+    assert!(stats_table(&rows, 76)
+        .iter()
+        .all(|l| l.width() <= 76 || l.to_string().starts_with("requests:")));
+    let empty = account_stats_rows("office", &[], &[], &[], &[], &|_| 0.5);
+    assert!(empty.is_empty());
+    assert_eq!(
+        stats_table(&empty, 100)[0].to_string(),
+        "no calls recorded yet for this account"
+    );
+}
+
+#[test]
+fn stats_tab_reads_the_store_once_and_scrolls() {
+    let (dir, mut p) = fixture();
+    let mut db =
+        crate::stats::tool_durations::Store::open(&crate::stats::db_path_in(dir.path())).unwrap();
+    let sample = |m: &str, ms| crate::stats::model_response::Sample {
+        model: m.into(),
+        ok: true,
+        total_ms: ms,
+        timing: Default::default(),
+    };
+    let now = chrono::Utc::now().timestamp_millis();
+    db.record_model_responses(
+        &[
+            sample("office/gpt-4.1", 1200),
+            sample("office/glm-5", 300),
+            sample("other/x", 1),
+        ],
+        now,
+    )
+    .unwrap();
+    db.add_usage(
+        &crate::stats::outcome::local_day(now),
+        "office",
+        "gpt-4.1",
+        2000,
+        500,
+        2,
+    )
+    .unwrap();
+    typ(&mut p, "3");
+    let text = render(&p, 160, 22);
+    assert!(
+        text.contains("gpt-4.1")
+            && text.contains("glm-5")
+            && text.contains("total")
+            && text.contains("2.5k"),
+        "{text}"
+    );
+    assert!(!text.contains("other/x"));
+    // Cached: new rows are not seen until the account changes.
+    db.record_model_responses(&[sample("office/new-model", 5)], now)
+        .unwrap();
+    assert!(!render(&p, 160, 22).contains("new-model"));
+    p.handle_key(key(KeyCode::Right));
+    p.handle_key(key(KeyCode::Down));
+    assert_eq!(p.stats_scroll, 1);
+    p.handle_key(key(KeyCode::Left));
+    p.handle_key(key(KeyCode::Up));
+    assert_eq!(p.selected_id(), Some("home"));
+    assert!(render(&p, 160, 22).contains("no calls recorded yet for this account"));
+    p.handle_key(key(KeyCode::Down));
+    assert!(render(&p, 160, 22).contains("new-model"));
+}
+
+#[test]
+fn parses_token_suffixes() {
+    assert_eq!(parse_tokens("20M"), Ok(20_000_000));
+    assert_eq!(parse_tokens("500k"), Ok(500_000));
+    assert_eq!(parse_tokens("1.5m"), Ok(1_500_000));
+    assert_eq!(parse_tokens("1_000"), Ok(1000));
+    assert_eq!(parse_tokens("0"), Ok(0));
+    for bad in ["", "k", "1.2.3", "abc", "-5"] {
+        assert!(parse_tokens(bad).is_err(), "{bad}");
+    }
+    assert_eq!(human_tokens(20_000_000), "20M");
+    assert_eq!(human_tokens(1_500_000), "1.5M");
+    assert_eq!(human_tokens(500_000), "500k");
+    assert_eq!(human_tokens(42), "42");
+}
+
+#[test]
+fn settings_tab_shows_list_origin_credentials_and_balance() {
+    let (_d, p) = fixture();
+    let text = render(&p, 120, 22);
+    for want in [
+        "Accounts",
+        "home on · 0 models",
+        "office on · 2 models",
+        "balance: not configured",
+        "1 Settings",
+        "2 Models",
+        "3 Stats",
+        "[x] Enabled",
+        "https://a.example:8443",
+        "environment variable",
+        "e: edit endpoint/credentials (/account edit office)",
+        "Esc close",
+    ] {
+        assert!(text.contains(want), "missing {want:?}:\n{text}");
+    }
+    assert!(
+        !text.contains("8443/v1"),
+        "only the origin is shown:\n{text}"
+    );
+}
+
+#[test]
+fn toggling_the_account_writes_the_file_and_refreshes() {
+    let (dir, mut p) = fixture();
+    assert_eq!(p.handle_key(key(KeyCode::Right)), PanelEvent::None);
+    assert_eq!(p.handle_key(key(KeyCode::Char(' '))), PanelEvent::Changed);
+    let body = file(&dir);
+    assert!(
+        body.contains("enabled = false") && body.starts_with("# my accounts"),
+        "{body}"
+    );
+    assert!(!AccountStore::load_in(dir.path()).unwrap().accounts()["office"].is_enabled());
+    let text = render(&p, 120, 22);
+    assert!(
+        text.contains("office off") && text.contains("[ ] Enabled"),
+        "{text}"
+    );
+    assert_eq!(p.handle_key(key(KeyCode::Char(' '))), PanelEvent::Changed);
+    assert_eq!(file(&dir), TOML, "re-enabling removes the key");
+}
+
+#[test]
+fn models_tab_lists_chat_models_and_edits_the_quota() {
+    let (dir, mut p) = fixture();
+    typ(&mut p, "2");
+    p.handle_key(key(KeyCode::Right));
+    let text = render(&p, 120, 22);
+    assert!(
+        text.contains("gpt-4.1") && text.contains("glm-5") && text.contains("unlimited"),
+        "{text}"
+    );
+    assert!(!text.contains("embedding"), "only chat models:\n{text}");
+    let model = p.models[0].id.clone();
+    p.handle_key(key(KeyCode::Enter));
+    assert!(p.edit.is_some());
+    typ(&mut p, "20M");
+    p.handle_key(key(KeyCode::Tab)); // month → total
+    p.handle_key(key(KeyCode::BackTab)); // back to month
+    p.handle_key(key(KeyCode::BackTab)); // week
+    assert!(render(&p, 120, 22).contains("token_limit: 20M"));
+    assert_eq!(p.handle_key(key(KeyCode::Enter)), PanelEvent::Changed);
+    assert!(p.edit.is_none());
+    let s = AccountStore::load_in(dir.path()).unwrap().accounts()["office"]
+        .model_settings(&model)
+        .cloned()
+        .unwrap();
+    assert_eq!(
+        (s.token_limit, s.period.as_deref()),
+        (Some(20_000_000), Some("week"))
+    );
+    assert!(
+        file(&dir).contains("token_limit = 20000000"),
+        "{}",
+        file(&dir)
+    );
+    let text = render(&p, 120, 22);
+    assert!(
+        text.contains("20M") && text.contains("week") && text.contains("0 / 20M"),
+        "{text}"
+    );
+    // Space toggles the model off.
+    assert_eq!(p.handle_key(key(KeyCode::Char(' '))), PanelEvent::Changed);
+    assert!(!AccountStore::load_in(dir.path()).unwrap().accounts()["office"].model_enabled(&model));
+    // Bad input shows an error and keeps the edit open; Esc cancels.
+    p.handle_key(key(KeyCode::Enter));
+    for _ in 0..4 {
+        p.handle_key(key(KeyCode::Backspace));
+    }
+    typ(&mut p, "1.2.3");
+    assert_eq!(p.handle_key(key(KeyCode::Enter)), PanelEvent::None);
+    assert!(p.edit.is_some() && render(&p, 120, 22).contains("invalid token limit"));
+    assert_eq!(p.handle_key(key(KeyCode::Esc)), PanelEvent::None);
+    assert!(p.edit.is_none() && p.error.is_none());
+}
+
+#[test]
+fn zero_limit_saves_as_unlimited() {
+    let (dir, mut p) = fixture();
+    typ(&mut p, "2");
+    p.handle_key(key(KeyCode::Right));
+    p.handle_key(key(KeyCode::Enter));
+    typ(&mut p, "0");
+    assert_eq!(p.handle_key(key(KeyCode::Enter)), PanelEvent::Changed);
+    assert_eq!(file(&dir), TOML, "all defaults leave the file unchanged");
+}
+
+#[test]
+fn disabled_account_greys_its_models() {
+    let (_d, mut p) = fixture();
+    p.handle_key(key(KeyCode::Right));
+    p.handle_key(key(KeyCode::Char(' ')));
+    typ(&mut p, "2");
+    let text = render(&p, 120, 22);
+    assert!(
+        text.contains("account disabled: all models off") && text.contains("gpt-4.1"),
+        "{text}"
+    );
+}
+
+#[test]
+fn save_failure_is_shown_in_red() {
+    let (dir, mut p) = fixture();
+    std::fs::write(dir.path().join("accounts.toml"), "not = [valid").unwrap();
+    p.handle_key(key(KeyCode::Right));
+    assert_eq!(p.handle_key(key(KeyCode::Char(' '))), PanelEvent::None);
+    let err = p.error.clone().unwrap();
+    assert!(err.starts_with("save failed"), "{err}");
+    let area = Rect::new(0, 0, 120, 22);
+    let mut buf = Buffer::empty(area);
+    p.draw(&mut buf, area);
+    assert_eq!(buf[(2, 20)].fg, Color::Red);
+}
+
+#[test]
+fn tabs_focus_selection_and_close() {
+    let (_d, mut p) = fixture();
+    typ(&mut p, "3");
+    assert!(render(&p, 120, 22).contains("no calls recorded yet for this account"));
+    typ(&mut p, "1");
+    assert_eq!(p.tab, Tab::Settings);
+    p.handle_key(key(KeyCode::Up));
+    assert_eq!(p.selected_id(), Some("home"));
+    assert!(p.models.is_empty() || p.models.iter().all(|m| m.id != "text-embedding-3-small"));
+    p.handle_key(key(KeyCode::Down));
+    assert_eq!(p.selected_id(), Some("office"));
+    assert_eq!(
+        p.handle_key(key(KeyCode::Char('e'))),
+        PanelEvent::EditAccount("office".into())
+    );
+    assert_eq!(p.handle_key(key(KeyCode::Esc)), PanelEvent::Close);
+    assert_eq!(
+        p.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+        PanelEvent::Close
+    );
+}
+/// The user's report: after the first enable/disable nothing else
+/// seemed to work and the change "did not save". Real cause: focus sat
+/// on Settings, where ↑↓ did nothing, and every Enter (pressed to
+/// "save") flipped the switch back. Here a toggle is followed by the
+/// keys they would try next.
+#[test]
+fn keys_keep_working_after_a_toggle_and_enter_does_not_undo_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let toml = "[accounts]\n\n[accounts.alpha]\nbase_url = \"https://a.example/v1\"\nkey_env = \"A_KEY\"\n\n[accounts.alpha.balance]\nprovider = \"deepseek\"\n\n[accounts.beta]\nbase_url = \"https://b.example/v1\"\nkey_env = \"B_KEY\"\nenabled = false\n";
+    std::fs::write(dir.path().join("accounts.toml"), toml).unwrap();
+    let mut p = AccountPanel::open(dir.path()).unwrap();
+    let body = || std::fs::read_to_string(dir.path().join("accounts.toml")).unwrap();
+    assert_eq!(p.selected_id(), Some("alpha"));
+    assert_eq!(p.handle_key(key(KeyCode::Enter)), PanelEvent::None);
+    assert_eq!(p.focus, Focus::Content);
+    assert_eq!(p.handle_key(key(KeyCode::Char(' '))), PanelEvent::Changed);
+    assert!(body().contains("[accounts.alpha]\nbase_url = \"https://a.example/v1\"\nkey_env = \"A_KEY\"\nenabled = false"), "{}", body());
+    assert!(render(&p, 120, 22).contains("✓ alpha disabled"));
+    // Enter confirms, it does not toggle back.
+    let saved = body();
+    assert_eq!(p.handle_key(key(KeyCode::Enter)), PanelEvent::None);
+    assert_eq!(body(), saved);
+    assert_eq!(p.focus, Focus::List);
+    assert!(render(&p, 120, 22).contains("alpha is off · already saved"));
+    // Tabs, focus and selection all still respond.
+    p.handle_key(key(KeyCode::Right));
+    for (c, t) in [('2', Tab::Models), ('3', Tab::Stats), ('1', Tab::Settings)] {
+        assert_eq!(p.handle_key(key(KeyCode::Char(c))), PanelEvent::None);
+        assert_eq!(p.tab, t);
+    }
+    assert_eq!(p.handle_key(key(KeyCode::Down)), PanelEvent::None);
+    assert_eq!(
+        p.selected_id(),
+        Some("beta"),
+        "↑↓ moves between accounts from Settings content"
+    );
+    assert_eq!(p.handle_key(key(KeyCode::Char(' '))), PanelEvent::Changed);
+    assert!(AccountStore::load_in(dir.path()).unwrap().accounts()["beta"].is_enabled());
+    p.handle_key(key(KeyCode::Tab));
+    assert_eq!((p.tab, p.focus), (Tab::Models, Focus::Content));
+    p.handle_key(key(KeyCode::Left));
+    assert_eq!(p.focus, Focus::List);
+    p.handle_key(key(KeyCode::Right));
+    assert_eq!(p.focus, Focus::Content);
+    p.handle_key(key(KeyCode::Left));
+    assert_eq!(p.focus, Focus::List);
+    p.handle_key(key(KeyCode::Up));
+    assert_eq!(p.selected_id(), Some("alpha"));
+    assert_eq!(p.handle_key(key(KeyCode::Esc)), PanelEvent::Close);
+}
+
+#[test]
+fn tab_key_cycles_settings_models_stats() {
+    let (_dir, mut p) = fixture();
+    assert_eq!((p.tab, p.focus), (Tab::Settings, Focus::List));
+    p.handle_key(key(KeyCode::Tab));
+    assert_eq!(
+        (p.tab, p.focus),
+        (Tab::Models, Focus::Content),
+        "Tab from the list switches tab and focuses content"
+    );
+    p.handle_key(key(KeyCode::Tab));
+    assert_eq!(p.tab, Tab::Stats);
+    assert!(p.stats.is_some(), "Stats is loaded when Tab reaches it");
+    p.handle_key(key(KeyCode::Tab));
+    assert_eq!(p.tab, Tab::Settings);
+    p.handle_key(key(KeyCode::BackTab));
+    assert_eq!((p.tab, p.focus), (Tab::Stats, Focus::Content));
+    // While editing a quota Tab cycles the period, not the tab.
+    typ(&mut p, "2");
+    p.handle_key(key(KeyCode::Right));
+    p.handle_key(key(KeyCode::Enter));
+    let before = p.edit.as_ref().expect("editing").period.clone();
+    p.handle_key(key(KeyCode::Tab));
+    assert_eq!(p.tab, Tab::Models);
+    assert_ne!(p.edit.as_ref().unwrap().period, before);
+}
+
+#[test]
+fn quota_saves_after_a_toggle_and_a_failed_save_can_be_retried_or_cancelled() {
+    let (dir, mut p) = fixture();
+    p.handle_key(key(KeyCode::Right));
+    assert_eq!(p.handle_key(key(KeyCode::Char(' '))), PanelEvent::Changed);
+    assert_eq!(p.handle_key(key(KeyCode::Char(' '))), PanelEvent::Changed);
+    typ(&mut p, "2");
+    p.handle_key(key(KeyCode::Enter));
+    assert!(p.edit.is_some());
+    typ(&mut p, "20M");
+    assert_eq!(p.handle_key(key(KeyCode::Enter)), PanelEvent::Changed);
+    assert!(
+        p.edit.is_none() && file(&dir).contains("token_limit = 20000000"),
+        "{}",
+        file(&dir)
+    );
+    assert!(render(&p, 120, 22).contains("✓ "));
+    // A write that fails keeps the edit, says why, and says how out.
+    p.handle_key(key(KeyCode::Enter));
+    let good = file(&dir);
+    std::fs::write(dir.path().join("accounts.toml"), "not = [valid").unwrap();
+    for _ in 0..4 {
+        p.handle_key(key(KeyCode::Backspace));
+    }
+    typ(&mut p, "5M");
+    assert_eq!(p.handle_key(key(KeyCode::Enter)), PanelEvent::None);
+    let text = render(&p, 120, 22);
+    assert!(
+        p.edit.is_some() && text.contains("save failed") && text.contains("Esc cancel the edit"),
+        "{text}"
+    );
+    // Retry after the file is fixed succeeds.
+    std::fs::write(dir.path().join("accounts.toml"), &good).unwrap();
+    assert_eq!(p.handle_key(key(KeyCode::Enter)), PanelEvent::Changed);
+    assert!(p.edit.is_none() && file(&dir).contains("token_limit = 5000000"));
+    // Fail again, then Esc leaves the edit and keys work normally.
+    p.handle_key(key(KeyCode::Enter));
+    std::fs::write(dir.path().join("accounts.toml"), "not = [valid").unwrap();
+    assert_eq!(p.handle_key(key(KeyCode::Enter)), PanelEvent::None);
+    assert!(p.error.is_some());
+    assert_eq!(p.handle_key(key(KeyCode::Esc)), PanelEvent::None);
+    assert!(p.edit.is_none() && p.error.is_none());
+    typ(&mut p, "1");
+    assert_eq!(p.tab, Tab::Settings);
+    assert_eq!(p.handle_key(key(KeyCode::Esc)), PanelEvent::Close);
+}
