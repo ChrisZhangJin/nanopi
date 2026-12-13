@@ -340,12 +340,33 @@ fn handle_event_return_value_is_ignored() {
     // If the host parsed the return value as JSON, this call would
     // have to fail or panic since `not-json` is not JSON. Neither
     // happens — `handle_event` returns `()`.
-    bridge.handle_event("input", "{}");
-
-    let out = bridge
-        .execute_tool("events_seen", "{}")
-        .expect("events_seen call");
+    //
+    // Delivery is best-effort by design, and under load it can lose
+    // an event through no fault of the return-value handling:
+    // `try_lock` losing (counted in `dropped_events`), or the guest
+    // being starved past the 2-tick `EVENT_EPOCH_BUDGET_TICKS` (1-2s
+    // wall clock), which traps and resets the instance to a fresh
+    // tally of 0. Re-deliver only while the guest reports it has seen
+    // nothing, so the assertion below still demands EXACTLY one
+    // delivery — and a host that broke on the return value every time
+    // would keep the tally at 0 and fail after the bounded retries.
+    const MAX_DELIVERIES: usize = 5;
+    let mut out = None;
+    for _ in 0..MAX_DELIVERIES {
+        bridge.handle_event("input", "{}");
+        let seen = bridge
+            .execute_tool("events_seen", "{}")
+            .expect("events_seen call");
+        let delivered = !seen.content.contains("\"total\":0");
+        out = Some(seen);
+        if delivered {
+            break;
+        }
+    }
+    let out = out.expect("at least one delivery attempted");
+    assert!(!out.is_error, "{}", out.content);
     assert!(out.content.contains("\"input\":1"), "{}", out.content);
+    assert!(out.content.contains("\"total\":1"), "{}", out.content);
 }
 
 /// The `try_lock`-drops-rather-than-waits guarantee, made deterministic
