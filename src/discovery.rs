@@ -37,9 +37,21 @@ pub struct ListedModel {
 }
 
 impl ListedModel {
-    /// Provider metadata first, then [`models::capability`] by name.
+    /// Provider metadata first, then [`models::capability`] by name. Some
+    /// gateways label tts/audio/search models `chat`, so a name that is
+    /// unmistakably non-chat overrides a provider `Chat`; a provider
+    /// non-chat label always wins.
     pub fn kind(&self) -> models::ModelKind {
-        self.kind.unwrap_or_else(|| models::capability(&self.id))
+        use models::ModelKind as K;
+        let by_name = || models::capability(&self.id);
+        match self.kind {
+            None => by_name(),
+            Some(K::Chat) => match by_name() {
+                k @ (K::Audio | K::Image | K::Video | K::ThreeD | K::Search) => k,
+                _ => K::Chat,
+            },
+            Some(k) => k,
+        }
     }
 
     pub fn is_chat(&self) -> bool {
@@ -608,13 +620,23 @@ mod kind_tests {
         let body = serde_json::json!({"data": [
             {"id": "my-voice", "mode": "audio_speech"},
             {"id": "tts-but-chat", "model_info": {"mode": "chat"}},
+            {"id": "my-house-llm", "model_info": {"mode": "chat"}},
+            {"id": "ft:gpt-4o-mini:org::x", "mode": "chat"},
+            {"id": "openai/gpt-5-search-api", "mode": "chat"},
+            {"id": "openai/gpt-audio", "architecture": {"output_modalities": ["text", "audio"]}},
+            {"id": "hy-vision-2.0-instruct", "mode": "image"},
             {"id": "or/pic", "architecture": {"output_modalities": ["image"]}},
             {"id": "claude-x", "type": "model"},
             {"id": "gpt-image-1"},
         ]});
         let rows = parse_models(ApiKind::Openai, &body).unwrap();
         let chat: Vec<_> = rows.iter().filter(|m| m.is_chat()).map(|m| m.id.as_str()).collect();
-        assert_eq!(chat, ["tts-but-chat", "claude-x"]);
+        // Name-level non-chat overrides a provider `chat`; Completion (`ft:`)
+        // does not; provider non-chat beats a chat-looking name.
+        assert_eq!(chat, ["my-house-llm", "ft:gpt-4o-mini:org::x", "claude-x"]);
+        assert_eq!(rows[1].kind(), models::ModelKind::Audio);
+        assert_eq!(rows[4].kind(), models::ModelKind::Search);
+        assert_eq!(rows[6].kind(), models::ModelKind::Image);
         assert_eq!(rows[0].kind, Some(models::ModelKind::Audio));
         // Old caches without the field still deserialize.
         let old: ListedModel = serde_json::from_str(r#"{"id":"gpt-5"}"#).unwrap();
