@@ -757,7 +757,7 @@ worker 在子进程里跑，它的 `JobManager` 不在本进程，`views()` 拿�
   - agent 面板 Live tab：运行中的 job 显示在当前 step 卡片下方，例如 `⚙ j-5521 running 2m10s`（§3.2 已预留）。
   - agent 面板 Time tab：job 作为单独一条 lane，与 step 的总条对齐。
   - `/jobs` 底部一行汇总：`workers: a3 1 running · a5 0`，只统计正在运行的 worker。
-- worker 的 job 不能从 TUI 取消：取消 worker 本身（`/agents cancel`）会连带结束它的 job。
+- worker 的 job 不能从 TUI 单独取消：结束 worker 进程本身（走现有的 agent 取消途径）会连带结束它的 job。
 
 ### 5.8 其他值得加的命令
 
@@ -906,7 +906,7 @@ systemone 响应里取 `answers.next_kind.choice` 和 `confidence`，与标签�
 | M2 | `/jobs`、指示器、`JobManager::views()` | 无 | 可与 M1、M3 并行 |
 | M3 | step 账本：`steps.jsonl`、按请求的 usage、thinking 记录、`agent_steps` v4、backfill | 无 | 可与 M1、M2 并行 |
 | M4 | 面板改为 4 个 tab，消除重复 | M1、M3 | 不并行（与 M1 同写面板文件） |
-| M5 | 候选规则、`nanopi stats steps`、`--jev` 导出、`/agents steps` | M3（M4 之后 Steps tab 才显示 `◆`） | 可与 M4 并行 |
+| M5 | 候选规则、`nanopi stats steps`、`--jev` 导出、`/agents steps` | M3、M4（第 6 步改 Steps tab） | 不与 M4 并行（同写 Steps tab）；可与 M2 并行 |
 | M6 | 影子模式 | M5 | 否 |
 
 写入范围：M1 写 `keymap.rs`、`keys.rs`、`agent_panel.rs`、`commands/agents.rs`、`submit.rs`；M2 写 `tool/job.rs`、新 `commands/jobs.rs`、状态条；M3 写 `agent/loop_/stream.rs`、step writer、`stats/tool_durations.rs`、`main.rs`。三者唯一的交叉是 `submit.rs`（M1 加别名，M2 加 `/jobs` 补全）和 `main.rs`/`commands` 注册表，冲突仅限相邻的几行，按合并顺序 rebase 即可；若要严格不重叠，M2 的补全改动放到 M1 合并之后。
@@ -914,6 +914,7 @@ systemone 响应里取 `answers.next_kind.choice` 和 `confidence`，与标签�
 ### 7.2 M1：焦点模型与 F2
 
 - **用户感受**：Panel 焦点下按 Esc 只关面板，不再误中断任务；F2 在面板和输入框之间切换，边框和提示说明焦点在哪；`/agent` 打错也能用。
+- **改动文件**：`src/keys.rs`（`KeySpec`、`ActionId`）、`src/mode/tui/keymap.rs`、`agent_panel.rs`、`draw_split` / `draw_panel` 所在的绘制模块、`src/mode/tui/commands/agents.rs`、`submit.rs`。
 - **步骤**（6 步）：
   1. `KeySpec` 解析 `f1`–`f12`；新增焦点切换的 `ActionId`，默认 `f2`。
   2. 面板状态加 `focus`；按 §4.8 设置打开 / 关闭时的焦点。
@@ -927,6 +928,7 @@ systemone 响应里取 `answers.next_kind.choice` 和 `confidence`，与标签�
 ### 7.3 M2：`/jobs` 与指示器
 
 - **用户感受**：状态条上能看到 `⚙ 2 jobs`，job 失败时变红；`/jobs` 列出所有后台命令，能看尾部输出、能取消。
+- **改动文件**：`src/tool/job.rs`、新建 `src/mode/tui/commands/jobs.rs`、状态条 / dock 绘制处、`submit.rs`（`/jobs` 补全）、命令注册表。
 - **步骤**（6 步）：
   1. `JobView` 和 `pub fn views()`；`list()` 改为基于 `views()` 格式化。
   2. `Job` 新增内存字段 `label`，`job_start` 时 redact + 截断；`job.rs` 文件头补充说明。
@@ -940,6 +942,7 @@ systemone 响应里取 `answers.next_kind.choice` 和 `confidence`，与标签�
 ### 7.4 M3：step 账本
 
 - **用户感受**：暂时没有新界面；每个 agent 归档里多了 `steps.jsonl` 和 `thinking.jsonl`，`nanopi backfill-steps` 能导入旧数据。这是 M4–M6 的数据基础。
+- **改动文件**：`src/agent/loop_/stream.rs`、`src/agent/loop_/iterate.rs`（usage 与 step 边界）、新建 step writer 和 `classify` 模块、`src/stats/tool_durations.rs`（v4 迁移、导入）、`main.rs`（`backfill-steps`）、归档打包 / 共享路径。
 - **步骤**（8 步）：
   1. `Kind` 枚举和纯函数 `classify(tool, args)`（§2.4）。
   2. 按请求记录 usage（input / output / thinking / cache_read）。
@@ -955,6 +958,7 @@ systemone 响应里取 `answers.next_kind.choice` 和 `confidence`，与标签�
 ### 7.5 M4：四个 tab
 
 - **用户感受**：面板变成 `1 Live 2 Time 3 Steps 4 Brief`，每样信息只出现一次；能看到每一步的思考和耗时。
+- **改动文件**：新建 `src/mode/agent_steps.rs`、`agent_panel.rs`（`Tab` 枚举、`switch_tab`）、`draw_panel` / `brief_lines` / `panel_lines` / `timeline_lines` / `model_calls` 所在模块（§3.8）、`keymap.rs`（数字键，仅 Panel 焦点分支）。
 - **步骤**（7 步）：
   1. 新模块 `src/mode/agent_steps.rs`：读 `steps.jsonl` 加 timeline 加 transcript，按 stamp 缓存（§3.6）。
   2. `Tab` 枚举改为四个变体，tab 栏和数字键。
@@ -969,6 +973,7 @@ systemone 响应里取 `answers.next_kind.choice` 和 `confidence`，与标签�
 ### 7.6 M5：分析与导出
 
 - **用户感受**：Steps tab 出现 `◆` 和理由；`nanopi stats steps` / `/stats steps` 看到哪些步可以交给 system-one、能省多少；`/agents steps <id>` 打印可复制的 step 表；可以导出 systemone 训练 / 评估数据。
+- **改动文件**：新建 `s1_candidate` 规则模块、`src/stats/tool_durations.rs`（`stats steps` 查询、`/stats` 解析）、`main.rs`（`stats steps`、`steps export`）、`submit.rs`（补全）、`commands/agents.rs`（`steps` 子命令）、`src/mode/agent_steps.rs`（Steps tab 的 `◆` 列）。
 - **步骤**（6 步）：
   1. `s1_candidate()` 实现 R1–R7。
   2. `nanopi stats steps`（四块输出，`--json`）。
@@ -982,6 +987,7 @@ systemone 响应里取 `answers.next_kind.choice` 和 `confidence`，与标签�
 ### 7.7 M6：影子模式
 
 - **用户感受**：开启后 Steps tab 出现 `≡` / `≠`，`nanopi stats steps --shadow` 显示一致率；不开启时无任何变化。
+- **改动文件**：配置模块（`[systemone]` 段）、新建 systemone 客户端模块、step writer（`shadow` 字段）、`src/stats/tool_durations.rs`（`--shadow`）、`src/mode/agent_steps.rs`（`≡` / `≠`）。
 - **步骤**（5 步）：
   1. `[systemone]` 配置和 `SYSTEMONE_TOKEN` 读取，缺任一项自动关闭。
   2. 异步请求（3 秒超时，失败丢弃），不阻塞主循环。
