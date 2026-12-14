@@ -88,4 +88,6 @@ tmux 与裸 PTY 双场景的抖动/收缩/宽度 e2e 全部稳定通过（无黑
 
 ## 7. 遗留事项
 
-未重新生成或分发 v0.17.5 安装包；当前修复仅在工作区代码中。既有 Markdown PTY 流程仍有基线失败（32 列宽度断言，旧产物同样失败，与本次无关）。grow 后顶部可能留 ≤1 条记录高度的空白带（记录对齐所致），内容在 tmux scrollback 可滚回看——外观问题，非内容丢失。90×50 终端首次启动时 dock 位于顶部（ratatui inline 初始锚点行为，`dist` 同样如此，非本次改动引入）；切出切回后 dock 重新贴底并保留内容。
+已重新打包 v0.17.5 musl 产物（提交 31a07a8 之上构建）：`dist/nanopi-v0.17.5-linux-x86_64-musl`（UPX --best --lzma，7,341,576 → 2,493,692 字节，sha256 `e13be69f057cf1bc9a96364128763c815b79df1bb43cf4c159ac879edfb23662`），tar.gz 与两个 .sha256 已同步更新（dist/ 为本地产物，不入 git）。新产物验证：`tests/tui_focus_resize_pty.py` tmux 与 TMUX-unset 双场景 PASS；wobble 固定底部测试（50↔48 ×3、50→40→50、90↔70）与 debug 构建逐场景一致。
+
+既有 Markdown PTY 流程仍有基线失败（32 列宽度断言，旧产物同样失败，与本次无关）。grow 后顶部可能留 ≤1 条记录高度的空白带（记录对齐所致），内容在 tmux scrollback 可滚回看——外观问题，非内容丢失。90×50 终端首次启动时 dock 位于顶部（ratatui inline 初始锚点行为，`dist` 同样如此，非本次改动引入）；切出切回后 dock 重新贴底并保留内容。
