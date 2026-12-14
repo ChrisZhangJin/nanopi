@@ -636,6 +636,12 @@ journal 达到大小上限时 ETA 显示未知；面板已知 worker 结束、�
 `/agents list` 简洁列出本次运行的全部 agent，分为进行中（含排队）和已结束两组；
 已知代号下方附有中文人物简传。详见 [docs/agents.md](docs/agents.md)。
 
+**后台 job。** 编排者用 `job_start` 启动的命令会显示在状态条右侧：`⚙ N jobs`，
+job 结束时高亮几秒，失败显示红色，红色 `!` 会一直保留到 `/jobs clean`。
+`/jobs` 列出所有 job，`/jobs <id>` 显示输出最后 40 行，`/jobs cancel <id|all>`
+取消（streaming 时先确认），`/jobs clean` 隐藏已结束的 job。命令标签只保存在内存里，
+经过脱敏并截断到 60 字符，不写盘，也不会给模型看。
+
 **worker 逐步交付。** 每次派发都带 `goals`（各自的验收标准）和 1–12 步的计划，每步归属一个
 目标。worker 完成一步就调用 `step_done({step, summary, files?, checks?})`，nanopi 把它写成归档里的
 `steps/NN.md`，并在时间线里记一条 `step` 事件。worker 结束时（完成、停止或失败）nanopi 用这些文件

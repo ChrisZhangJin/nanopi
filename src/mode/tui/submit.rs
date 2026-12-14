@@ -453,6 +453,11 @@ pub(super) fn argument_candidates_cached(
             ("edit", "Edit a profile"), ("copy_as_new", "Copy a saved profile"), ("rename", "Rename a profile"),
             ("delete", "Delete a profile (asks for confirmation)"),
         ]),
+        "/jobs" => (SlashCmd::Jobs, &[
+            ("list", "List background jobs"),
+            ("cancel", "Cancel a job: cancel <id|all> (asks first while a turn is streaming)"),
+            ("clean", "Hide finished jobs and clear the failure mark"),
+        ]),
         "/base" => (SlashCmd::Base, &[("migrate", "Move the global data directory (asks for confirmation)")]),
         "/schedule" => (SlashCmd::Schedule, &[
             ("list", "List pending scheduled tasks"),
@@ -482,6 +487,15 @@ pub(super) fn argument_candidates_cached(
             SlashCmd::Profile => profile_arg_sub(sub),
             _ => false,
         };
+        if cmd == SlashCmd::Jobs && sub == "cancel" && !partial.contains(char::is_whitespace) {
+            // Live job ids change under us: never cached.
+            *cache = None;
+            let mut items = job_id_items(partial);
+            if "all".starts_with(partial) {
+                items.push(MenuItem::new("all", "every running job", SlashCmd::Jobs));
+            }
+            return (!items.is_empty()).then_some((prefix, items));
+        }
         if !completes || partial.contains(char::is_whitespace) {
             *cache = None;
             return account.then_some((prefix, Vec::new()));
@@ -516,7 +530,25 @@ pub(super) fn argument_candidates_cached(
         })
         .map(|&(name, desc)| MenuItem::new(name, desc, cmd.clone()))
         .collect();
+    let mut items = items;
+    if cmd == SlashCmd::Jobs {
+        items.extend(job_id_items(rest));
+    }
     (account || !items.is_empty()).then_some((format!("{command} "), items))
+}
+
+/// Short ids of this session's jobs (not cleaned) starting with `partial`,
+/// with a state hint. Nothing when this process never ran a job.
+fn job_id_items(partial: &str) -> Vec<MenuItem<SlashCmd>> {
+    let Some(manager) = crate::tool::job::JobManager::shared_peeked() else {
+        return Vec::new();
+    };
+    manager
+        .views()
+        .into_iter()
+        .filter(|v| !v.dismissed && v.short_id.starts_with(&partial.to_ascii_lowercase()))
+        .map(|v| MenuItem::new(v.short_id.clone(), v.state.as_str(), SlashCmd::Jobs))
+        .collect()
 }
 
 /// Sync palette state with the input buffer: open if the first line
@@ -526,6 +558,7 @@ pub(super) fn argument_candidates_cached(
 /// (interactive-mode.ts:649-661).
 pub(super) fn sync_palette(app: &mut App) {
     if app.base_confirm.is_some()
+        || app.jobs_confirm.is_some()
         || app.profile_delete.is_some()
         || app.profile_wizard.is_some()
         || app.account_editor.is_some()

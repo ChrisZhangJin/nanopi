@@ -347,6 +347,11 @@ pub(super) async fn run_app(
                 // Deterministic watchdog over every live agent.
                 let watch_wrote_scrollback = poll_watchdog(term, app, &agent_slot, idle)?;
                 poll_agent_timelines(app, &registry_snapshot);
+                // `⚙ N jobs` badge: peek, never conjure a manager.
+                let job_views = crate::tool::job::JobManager::shared_peeked()
+                    .map(|m| m.views())
+                    .unwrap_or_default();
+                app.jobs_indicator.refresh(&job_views, std::time::Instant::now());
                 if app.panel_note_until.is_some_and(|t| std::time::Instant::now() >= t) {
                     app.panel_note_until = None;
                     app.status_note = None;
@@ -370,6 +375,7 @@ pub(super) async fn run_app(
                     || app.loop_state.is_some()
                     || !app.schedule.is_empty()
                     || !app.agents_view.is_empty()
+                    || app.jobs_indicator.visible()
                     || became_empty
                     || app.agent_panel.is_some()
                     || watch_wrote_scrollback
@@ -413,7 +419,7 @@ pub(super) async fn run_app(
                         if let Some(p) = app.account_panel.as_mut() { p.paste(&s); }
                     }
                     Some(Ok(Event::Paste(_))) if app.agent_panel.is_some() && app.agent_focus == crate::mode::agent_panel::Focus::Panel => {}
-                    Some(Ok(Event::Paste(s))) if app.base_confirm.is_none() && app.profile_delete.is_none() && app.backup_import.is_none() => {
+                    Some(Ok(Event::Paste(s))) if app.base_confirm.is_none() && app.jobs_confirm.is_none() && app.profile_delete.is_none() && app.backup_import.is_none() => {
                         paste_into_input(app, &s);
                         sync_palette(app);
                     }

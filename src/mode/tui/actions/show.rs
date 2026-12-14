@@ -33,6 +33,10 @@ pub(in crate::mode::tui) async fn show_actions(
                     "cycle thinking level (Off → Minimal → … → Max)",
                 ),
                 ("/", "open slash-command palette"),
+                (
+                    "/jobs",
+                    "background jobs: list | <id> | cancel <id|all> | clean",
+                ),
             ];
             // The agent panel's focus key is rebindable, so its row is built
             // from the live binding. Some terminals never report F-keys;

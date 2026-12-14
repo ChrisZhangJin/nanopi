@@ -1218,7 +1218,7 @@ fn interactive_orchestrator_names() -> Vec<String> {
     n
 }
 
-fn mkapp() -> App {
+pub(in crate::mode::tui) fn mkapp() -> App {
     // `agent::compact_progress::STATE` is process-global and a finished
     // pass LINGERs for 1.5 s, so a compaction test in the same binary
     // leaves it set. `draw_dock` then thinks a compaction bar is showing,

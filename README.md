@@ -843,6 +843,14 @@ same panel directly;
 into active (running or queued) and finished. Known codenames include a short
 Chinese biography. See [docs/agents.md](docs/agents.md).
 
+**Background jobs.** Commands the orchestrator starts with `job_start` show as
+`⚙ N jobs` at the right of the status strip (highlighted for a few seconds when
+one ends, red when it failed; a red `!` stays until `/jobs clean`). `/jobs`
+lists them, `/jobs <id>` shows the last 40 lines of output, `/jobs cancel
+<id|all>` stops them (asks first while a turn is streaming) and `/jobs clean`
+hides finished ones. The command label is kept in memory only, redacted and cut
+to 60 characters; it is never written to disk or shown to the model.
+
 **Workers deliver step by step.** Every dispatch carries `goals` (each with
 its acceptance) and a plan of 1–12 steps, each tied to a goal. A worker calls
 `step_done({step, summary, files?, checks?})` right after finishing a step;

@@ -99,6 +99,14 @@ pub(super) enum KeyAction {
     /// `/agents list` — print the agents with id, name and state, the
     /// finished ones of this run marked as such.
     ListAgents,
+    /// `/jobs ...` parsed successfully (design §5.6).
+    Jobs(JobsCmd),
+    /// `/jobs ...` with bad arguments: print the usage line.
+    JobsUsage(String),
+    /// The streaming-time `/jobs cancel` question was answered `y`.
+    JobsCancelConfirmed(JobsCancelTarget),
+    /// ... or declined.
+    JobsCancelDeclined,
     /// Bare `/agents` — open the picker over every agent of this run.
     OpenAgentsPicker,
     /// `/agents continue <agent> [message]`.
@@ -230,6 +238,16 @@ pub(super) enum KeyAction {
 /// handled, the palette's open/closed state is re-synced against the
 /// input buffer (open ⇔ first line starts with `/`).
 pub(super) fn interpret_key(app: &mut App, k: KeyEvent) -> KeyAction {
+    if app.jobs_confirm.is_some() {
+        return match sudo_key_decision(k) {
+            Some(true) => KeyAction::JobsCancelConfirmed(app.jobs_confirm.take().unwrap()),
+            Some(false) => {
+                app.jobs_confirm = None;
+                KeyAction::JobsCancelDeclined
+            }
+            None => KeyAction::Nothing,
+        };
+    }
     if app.base_confirm.is_some() {
         return match sudo_key_decision(k) {
             Some(true) => KeyAction::ConfirmBaseMove(app.base_confirm.take().unwrap()),

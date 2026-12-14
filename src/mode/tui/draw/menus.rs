@@ -10,6 +10,46 @@ use crate::mode::tui::*;
 ///
 /// The `Queued` area is drawn above this strip by `draw_dock`.
 pub(in crate::mode::tui) fn draw_status_strip(buf: &mut Buffer, area: Rect, app: &App) {
+    draw_status_strip_body(buf, area, app);
+    draw_jobs_badge(buf, area, app);
+}
+
+/// The `⚙ N jobs` badge (design §5.5), right-aligned on the strip row.
+/// It only takes columns the strip left blank: a long command line, a
+/// notice or a narrow terminal simply leaves it out.
+fn draw_jobs_badge(buf: &mut Buffer, area: Rect, app: &App) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let now = std::time::Instant::now();
+    let width = app.jobs_indicator.width(now);
+    if width == 0 || width + 2 > area.width as usize {
+        return;
+    }
+    // Columns to the right of the last drawn character are free.
+    let mut used_to = area.x;
+    for x in area.x..area.x + area.width {
+        if buf.cell((x, area.y)).is_some_and(|c| c.symbol() != " ") {
+            used_to = x + 1;
+        }
+    }
+    let start = area.x + area.width - width as u16;
+    if start < used_to + 2 {
+        return;
+    }
+    let mut x = start;
+    for (text, style) in app.jobs_indicator.spans(now) {
+        let bg = buf.cell((x, area.y)).map(|c| c.bg);
+        let style = match bg {
+            Some(bg) if bg != Color::Reset => style.bg(bg),
+            _ => style,
+        };
+        let (nx, _) = buf.set_stringn(x, area.y, &text, (area.x + area.width - x) as usize, style);
+        x = nx;
+    }
+}
+
+fn draw_status_strip_body(buf: &mut Buffer, area: Rect, app: &App) {
     const BRAILLE: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
     let frame = ((std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

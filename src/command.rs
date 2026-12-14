@@ -107,6 +107,7 @@ pub struct CommandLoadResult {
 pub const RESERVED_COMMAND_NAMES: &[&str] = &[
     "usage",
     "background",
+    "jobs",
     "base",
     "dream",
     "effort",

@@ -51,6 +51,14 @@
 //! line in the timeline view. No command text, path or output body ever
 //! reaches the timeline: those fields do not exist there.
 //!
+//! The one place a command's text is kept is `Job::label` (design §5.4): a
+//! redacted, ≤ 60 character, process-memory-only tag for the TUI's `/jobs`
+//! table. It is never written to the timeline, `steps.jsonl`, `stats.db` or
+//! a spill file name, and neither `job_list` nor any other tool output
+//! carries it, so the model never sees it. The rule above is about what
+//! reaches disk (archived, copied, analysed); memory that dies with the
+//! process is no wider than the tool-call arguments the TUI already shows.
+//!
 //! Completion injects one message into the owning agent's context through
 //! the same outbox background agents report through
 //! (`AgentRegistry::push_entry`), and the user sees it in scrollback.
@@ -200,6 +208,12 @@ struct Job {
     started_mono: u64,
     tail: Mutex<VecDeque<u8>>,
     spill_error: Mutex<Option<String>>,
+    /// In-memory display tag for the TUI (design §5.4). Never persisted,
+    /// never in a tool output.
+    label: Option<String>,
+    /// Set by `/jobs clean`: hidden from the TUI, still readable by the
+    /// model's own `job_*` tools.
+    dismissed: AtomicBool,
     /// The group kill, armed only while the leader is unreaped.
     #[cfg(unix)]
     group: Mutex<Option<GroupKill>>,
@@ -241,6 +255,35 @@ impl Job {
             timeline::mono_now()
         };
         end.saturating_sub(self.started_mono)
+    }
+
+    /// Ask the monitor to stop the job. The monitor owns the real
+    /// transition; saying `cancelling` now is what a caller can act on even
+    /// when the grace does not finish inside any wait.
+    fn request_cancel(&self) {
+        self.cancel.cancel();
+        let mut state = lock(&self.state);
+        if *state == JobState::Running {
+            *state = JobState::Cancelling;
+        }
+    }
+
+    fn view(&self) -> JobView {
+        let ended = self.ended.load(Ordering::Relaxed);
+        JobView {
+            short_id: self.short(),
+            job_id: self.id.to_hex(),
+            corr: Some(self.corr.to_hex()),
+            state: self.state(),
+            elapsed_ms: self.elapsed_ms(),
+            quiet_ms: self.quiet_ms(),
+            out_bytes: self.out_bytes(),
+            exit_code: *lock(&self.exit_code),
+            outcome: lock(&self.outcome).map(|o| outcome_label(o).to_string()),
+            label: self.label.clone(),
+            ended_ago_ms: (ended > 0).then(|| timeline::mono_now().saturating_sub(ended)),
+            dismissed: self.dismissed.load(Ordering::Relaxed),
+        }
     }
 
     /// Short display form (`j-7f3a`), used in notifications and listings.
@@ -380,6 +423,67 @@ fn format_bytes(n: u64) -> String {
     format!("{:.1} GB", mb / 1000.0)
 }
 
+/// Longest `Job::label`, in characters (the `…` included).
+pub const LABEL_MAX_CHARS: usize = 60;
+
+/// The display tag for a command: whitespace collapsed, control characters
+/// dropped, secrets redacted, cut to [`LABEL_MAX_CHARS`] on a character
+/// boundary with a trailing `…`.
+fn make_label(cmd: &str) -> String {
+    let one_line = cmd.split_whitespace().collect::<Vec<_>>().join(" ");
+    let clean = crate::mode::agents_strip::sanitize(&one_line);
+    let redacted = crate::mode::agents_strip::redact(&clean);
+    if redacted.chars().count() <= LABEL_MAX_CHARS {
+        return redacted;
+    }
+    let mut out: String = redacted.chars().take(LABEL_MAX_CHARS - 1).collect();
+    out.push('…');
+    out
+}
+
+/// A structured snapshot of one job for the TUI (design §5.3). Copied
+/// under the locks, no file is read, so it is cheap on the UI thread.
+#[derive(Debug, Clone)]
+pub struct JobView {
+    /// Same as `job_list`'s `job`, e.g. `j-1234`.
+    pub short_id: String,
+    pub job_id: String,
+    pub corr: Option<String>,
+    pub state: JobState,
+    pub elapsed_ms: u64,
+    pub quiet_ms: u64,
+    pub out_bytes: u64,
+    pub exit_code: Option<i32>,
+    pub outcome: Option<String>,
+    /// Redacted command tag, process memory only (design §5.4).
+    pub label: Option<String>,
+    /// Milliseconds since the job ended; `None` while it runs.
+    pub ended_ago_ms: Option<u64>,
+    /// `/jobs clean` was run after it ended.
+    pub dismissed: bool,
+}
+
+/// What `/jobs <id>` gets back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JobTail {
+    /// No (or more than one) job matches the handle.
+    Unknown,
+    /// The job ended and its spill file is already gone.
+    Cleaned,
+    /// The last lines of output, at most the requested number.
+    Lines(Vec<String>),
+}
+
+/// What a `/jobs cancel` request did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CancelRequest {
+    Unknown,
+    /// Already terminal; nothing was signalled.
+    AlreadyDone(JobState),
+    /// SIGTERM (then SIGKILL after the grace) is on its way.
+    Requested(String),
+}
+
 /// Owns every job of one session (design §6). The manager is shared by the
 /// five tools of one registry and, in practice, one agent process; another
 /// agent's manager is another process, which is what makes "other agents
@@ -470,6 +574,24 @@ impl JobManager {
             notify,
             Arc::new(AtomicUsize::new(0)),
         )
+    }
+
+    /// A manager that writes its timeline into `dir` and reports through
+    /// `notify`, for tests outside this module (never the real `~/.nanopi`).
+    #[cfg(test)]
+    pub(crate) fn for_test_in(dir: PathBuf) -> Self {
+        Self::for_test(
+            "test",
+            Limits::default(),
+            TimelineWriter::for_dir(dir),
+            Arc::new(|_| {}),
+        )
+    }
+
+    /// Test seam for `JobTool`s built over this manager.
+    #[cfg(test)]
+    pub(crate) fn spill_path_of(&self, handle: &str) -> Option<PathBuf> {
+        self.find(handle).map(|j| j.spill_path.clone())
     }
 
     fn find(&self, handle: &str) -> Option<Arc<Job>> {
@@ -613,6 +735,8 @@ impl JobManager {
             started_mono: now,
             tail: Mutex::new(VecDeque::new()),
             spill_error: Mutex::new(None),
+            label: Some(make_label(&cmd)),
+            dismissed: AtomicBool::new(false),
             #[cfg(unix)]
             group: Mutex::new(group),
             span: Mutex::new(Some(span)),
@@ -756,16 +880,7 @@ impl JobManager {
     /// happened. Waits long enough for the grace to play out, so a plain
     /// `job_cancel` normally reports `cancelled` rather than `cancelling`.
     async fn cancel(&self, job: &Arc<Job>) -> ToolOutput {
-        job.cancel.cancel();
-        {
-            // The monitor owns the real transition, but saying `cancelling`
-            // now is what the caller of `job_cancel` can act on even when
-            // the grace does not finish inside the wait below.
-            let mut state = lock(&job.state);
-            if *state == JobState::Running {
-                *state = JobState::Cancelling;
-            }
-        }
+        job.request_cancel();
         let budget = CANCEL_GRACE + REAP_GRACE + Duration::from_millis(500);
         let deadline = tokio::time::Instant::now() + budget;
         while !job.is_terminal() && tokio::time::Instant::now() < deadline {
@@ -777,33 +892,96 @@ impl JobManager {
         ok_json(json!({"state": job.state().as_str()}), false)
     }
 
+    /// Snapshot of every job, shortest-running first (design §5.3). Only
+    /// copies fields under the locks; reads no file.
+    pub fn views(&self) -> Vec<JobView> {
+        let jobs: Vec<Arc<Job>> = lock(&self.jobs).values().cloned().collect();
+        let mut views: Vec<JobView> = jobs.iter().map(|j| j.view()).collect();
+        views.sort_by_key(|v| v.elapsed_ms);
+        views
+    }
+
+    /// One job's snapshot by `j-xxxx` / hex handle (`None` when unknown or
+    /// ambiguous).
+    pub fn view_of(&self, handle: &str) -> Option<JobView> {
+        self.find(handle).map(|j| j.view())
+    }
+
+    /// `job_list`: formatted from [`views`](Self::views) so the model and
+    /// the TUI never disagree. `label` is deliberately not in here.
     fn list(&self) -> ToolOutput {
-        let jobs: Vec<Value> = {
-            let map = lock(&self.jobs);
-            let mut views: Vec<(u64, Value)> = map
-                .values()
-                .map(|job| {
-                    let elapsed = job.elapsed_ms();
-                    (
-                        elapsed,
-                        json!({
-                            "job": job.short(),
-                            "job_id": job.id.to_hex(),
-                            "corr": job.corr.to_hex(),
-                            "state": job.state().as_str(),
-                            "elapsed_ms": elapsed,
-                            "quiet_ms": job.quiet_ms(),
-                            "out_bytes": job.out_bytes(),
-                            "outcome": lock(&job.outcome).map(outcome_label),
-                            "exit_code": *lock(&job.exit_code),
-                        }),
-                    )
+        let jobs: Vec<Value> = self
+            .views()
+            .into_iter()
+            .map(|v| {
+                json!({
+                    "job": v.short_id,
+                    "job_id": v.job_id,
+                    "corr": v.corr,
+                    "state": v.state.as_str(),
+                    "elapsed_ms": v.elapsed_ms,
+                    "quiet_ms": v.quiet_ms,
+                    "out_bytes": v.out_bytes,
+                    "outcome": v.outcome,
+                    "exit_code": v.exit_code,
                 })
-                .collect();
-            views.sort_by_key(|(elapsed, _)| *elapsed);
-            views.into_iter().map(|(_, v)| v).collect()
-        };
+            })
+            .collect();
         ok_json(json!({"agent": self.owner, "jobs": jobs}), false)
+    }
+
+    /// The last `max_lines` lines of a job's output for `/jobs <id>`. Uses
+    /// the in-memory preview (≤ 30 KB), so no disk read; a job that ended
+    /// after its spill file was removed reports [`JobTail::Cleaned`].
+    pub fn tail_lines(&self, handle: &str, max_lines: usize) -> JobTail {
+        let Some(job) = self.find(handle) else {
+            return JobTail::Unknown;
+        };
+        if job.is_terminal() && !job.spill_path.exists() {
+            return JobTail::Cleaned;
+        }
+        let bytes: Vec<u8> = lock(&job.tail).iter().copied().collect();
+        let text = String::from_utf8_lossy(&bytes);
+        let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+        let skip = lines.len().saturating_sub(max_lines);
+        lines.drain(..skip);
+        JobTail::Lines(lines)
+    }
+
+    /// `/jobs cancel <id>`: same path as `job_cancel` (SIGTERM, 3 s grace,
+    /// SIGKILL) but returns at once; the monitor finishes the transition.
+    pub fn request_cancel(&self, handle: &str) -> CancelRequest {
+        let Some(job) = self.find(handle) else {
+            return CancelRequest::Unknown;
+        };
+        if job.is_terminal() {
+            return CancelRequest::AlreadyDone(job.state());
+        }
+        job.request_cancel();
+        CancelRequest::Requested(job.short())
+    }
+
+    /// `/jobs cancel all`: every job that is still running; returns their
+    /// short ids.
+    pub fn request_cancel_all(&self) -> Vec<String> {
+        let jobs: Vec<Arc<Job>> = lock(&self.jobs).values().cloned().collect();
+        jobs.iter()
+            .filter(|j| !j.is_terminal())
+            .map(|j| {
+                j.request_cancel();
+                j.short()
+            })
+            .collect()
+    }
+
+    /// `/jobs clean`: hide finished jobs from the TUI list and clear the
+    /// failure mark. Running jobs are untouched, and the model's `job_*`
+    /// tools still see everything. Returns how many were dismissed.
+    pub fn clean(&self) -> usize {
+        let jobs: Vec<Arc<Job>> = lock(&self.jobs).values().cloned().collect();
+        jobs.iter()
+            .filter(|j| j.is_terminal() && !j.dismissed.swap(true, Ordering::Relaxed))
+            .count()
     }
 
     /// Stop everything this manager still owns and end its spans as

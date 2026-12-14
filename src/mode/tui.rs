@@ -76,6 +76,7 @@ mod event_loop;
 mod follow_up;
 mod goal;
 mod image;
+mod jobs_indicator;
 mod keymap;
 mod model_picker;
 mod panels;
@@ -146,6 +147,9 @@ enum SlashCmd {
     /// prune the archive on demand. Payload is the raw argument
     /// string, parsed by `parse_agents_args` at dispatch time.
     Agents,
+    /// `/jobs [<id> | cancel <id|all> | clean]`: background jobs of this
+    /// session (design §5).
+    Jobs,
     /// Enter capture mode; next Enter writes a JSONL copy of the
     /// current session to the typed path.
     Export,
@@ -468,6 +472,11 @@ fn slash_items() -> Vec<MenuItem<SlashCmd>> {
             "/agents",
             "Agents: pick one to watch live (Enter) | <id> | list | close-panel | continue <id|name> [message] | stop <id|name|all> | clean [--older <days> | --keep <n>]",
             SlashCmd::Agents,
+        ),
+        MenuItem::new(
+            "/jobs",
+            "Background jobs: list | <id> (output tail) | cancel <id|all> | clean",
+            SlashCmd::Jobs,
         ),
         MenuItem::new("/compact", "Force context compaction", SlashCmd::Compact),
         MenuItem::new(
@@ -1450,6 +1459,8 @@ struct App {
     profile_picker: Option<Vec<String>>,
     profile_delete: Option<ProfileDeleteConfirm>,
     base_confirm: Option<crate::base::Move>,
+    /// A streaming-time `/jobs cancel` waiting for y/N (design §5.6).
+    jobs_confirm: Option<JobsCancelTarget>,
     base_move: Option<crate::base::Move>,
     /// `/goal`: the active goal, the last one that resolved, a counter
     /// that tells a stale verdict from a current one, and the running
@@ -1728,6 +1739,8 @@ struct App {
     /// UI-04) — never from agent events or key handling — so the dock
     /// never does filesystem IO off the tick.
     agents_view: AgentsView,
+    /// `⚙ N jobs` badge state (design §5.5); refreshed on the tick.
+    jobs_indicator: jobs_indicator::JobsIndicator,
     /// Ctrl+G toggle (UI-02). When true, `draw_dock` shows each agent's
     /// latest activity in the in-dock rows instead of its description,
     /// and the toggle also prints the full detail block into scrollback
@@ -1856,6 +1869,7 @@ impl App {
             profile_picker: None,
             profile_delete: None,
             base_confirm: None,
+            jobs_confirm: None,
             base_move: None,
             goal: None,
             goal_done: None,
@@ -1906,6 +1920,7 @@ impl App {
             collapsed_reports: Default::default(),
             dock_h: DOCK_HEIGHT,
             agents_view: AgentsView::new(),
+            jobs_indicator: Default::default(),
             agents_strip_expanded: false,
             term_rows: 24,
             orchestrator: false,
@@ -2140,5 +2155,7 @@ struct CollapsedSkill {
 // Tests (unit tests for the pure key mapping)
 // ─────────────────────────────────────────────────────────────────────
 
+#[cfg(test)]
+mod jobs_tests;
 #[cfg(test)]
 mod tests;

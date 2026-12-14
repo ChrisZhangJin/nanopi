@@ -457,6 +457,10 @@ pub(in crate::mode::tui) fn dispatch_slash(cmd: SlashCmd, arg: String) -> KeyAct
             Ok(SessionsCmd::Clean(mode)) => KeyAction::CleanSessions(mode),
             Err(msg) => KeyAction::SessionsUsage(msg),
         },
+        SlashCmd::Jobs => match parse_jobs_args(&arg) {
+            Ok(cmd) => KeyAction::Jobs(cmd),
+            Err(msg) => KeyAction::JobsUsage(msg),
+        },
         SlashCmd::Agents => match parse_agents_args(&arg) {
             Ok(AgentsCmd::Clean(mode)) => KeyAction::CleanAgents(mode),
             Ok(AgentsCmd::Stop(target)) => KeyAction::StopAgents(target),

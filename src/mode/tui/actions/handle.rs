@@ -564,6 +564,12 @@ pub(in crate::mode::tui) async fn handle_action(
                 )]),
             )?;
         }
+        KeyAction::Jobs(_)
+        | KeyAction::JobsUsage(_)
+        | KeyAction::JobsCancelConfirmed(_)
+        | KeyAction::JobsCancelDeclined => {
+            return jobs_commands(action, app, term).await;
+        }
         KeyAction::CleanAgents(_)
         | KeyAction::ListAgents
         | KeyAction::OpenAgentsPicker

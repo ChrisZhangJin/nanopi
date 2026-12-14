@@ -828,3 +828,153 @@ async fn the_timeline_never_contains_the_command_or_its_output() {
     assert!(!text.contains("printf"), "{text}");
     assert!(!text.contains(&h.cwd.display().to_string()), "{text}");
 }
+
+// ── M2: /jobs views, label and privacy (design §5, T-J1..T-J7) ───────
+
+/// T-J1: `views()` and `list()` describe the same jobs with the same
+/// field values (no second source of truth).
+#[tokio::test]
+async fn tj1_views_and_list_agree_field_for_field() {
+    let h = Harness::new(Limits::default());
+    let ok = job_id(&h.start("printf hello").await);
+    let long = job_id(&h.start("sleep 30").await);
+    assert_eq!(h.wait(&ok, 10_000).await.v["outcome"], "ok");
+    let list = h.list().await;
+    let views = h.manager().views();
+    let rows = list.v["jobs"].as_array().unwrap();
+    assert_eq!(rows.len(), views.len());
+    assert_eq!(views.len(), 2);
+    for row in rows {
+        let v = views
+            .iter()
+            .find(|v| v.job_id == row["job_id"].as_str().unwrap())
+            .expect("every listed job has a view");
+        assert_eq!(row["job"], v.short_id.as_str());
+        assert_eq!(row["corr"], json!(v.corr));
+        assert_eq!(row["state"], v.state.as_str());
+        assert_eq!(row["out_bytes"], v.out_bytes);
+        assert_eq!(row["exit_code"], json!(v.exit_code));
+        assert_eq!(row["outcome"], json!(v.outcome));
+    }
+    let finished = views.iter().find(|v| v.job_id == ok).unwrap();
+    assert_eq!(finished.state, JobState::Exited);
+    assert_eq!(finished.exit_code, Some(0));
+    assert!(finished.ended_ago_ms.is_some());
+    assert!(views
+        .iter()
+        .find(|v| v.job_id == long)
+        .unwrap()
+        .ended_ago_ms
+        .is_none());
+    h.cancel(&long).await;
+}
+
+/// T-J2: the label is redacted, one line, and never longer than 60
+/// characters (CJK counted per character, `…` included).
+#[test]
+fn tj2_label_is_redacted_and_bounded() {
+    let secret = "curl -H 'Authorization: Bearer sk-live-abcdef0123456789' https://example.com/x";
+    let label = make_label(secret);
+    assert!(!label.contains("abcdef0123456789"), "{label}");
+    assert!(label.chars().count() <= LABEL_MAX_CHARS, "{label}");
+    let env = make_label("API_TOKEN=hunter2hunter2 make deploy");
+    assert!(!env.contains("hunter2"), "{env}");
+    let long = make_label(&"cargo test --workspace ".repeat(10));
+    assert_eq!(long.chars().count(), LABEL_MAX_CHARS);
+    assert!(long.ends_with('…'), "{long}");
+    let cjk = make_label(&"编译".repeat(60));
+    assert_eq!(cjk.chars().count(), LABEL_MAX_CHARS);
+    assert!(cjk.ends_with('…'));
+    let multi = make_label("echo a\n\techo   b\u{1b}[31m");
+    assert!(
+        !multi.contains('\n') && !multi.contains('\u{1b}'),
+        "{multi:?}"
+    );
+    assert_eq!(make_label("ls -la"), "ls -la");
+}
+
+/// T-J2 (end to end): a started job's view carries the redacted label.
+#[tokio::test]
+async fn tj2_started_job_view_has_a_redacted_label() {
+    let h = Harness::new(Limits::default());
+    let id = job_id(&h.start("API_TOKEN=hunter2hunter2 printf done").await);
+    h.wait(&id, 10_000).await;
+    let view = h.manager().views().remove(0);
+    let label = view.label.expect("label");
+    assert!(label.contains("printf"), "{label}");
+    assert!(!label.contains("hunter2"), "{label}");
+}
+
+/// T-J3: neither `job_list` nor any other job tool output contains the
+/// label — the model never sees it.
+#[tokio::test]
+async fn tj3_tool_outputs_never_carry_the_label() {
+    let h = Harness::new(Limits::default());
+    let started = h.start("printf 'x' # LABEL_MARKER_J3").await;
+    let id = job_id(&started);
+    let waited = h.wait(&id, 10_000).await;
+    let list = h.list().await;
+    assert!(h.manager().views()[0]
+        .label
+        .as_deref()
+        .unwrap()
+        .contains("LABEL_MARKER_J3"));
+    for res in [&started, &waited, &list] {
+        assert!(!res.text.contains("LABEL_MARKER_J3"), "{}", res.text);
+        assert!(!res.text.contains("label"), "{}", res.text);
+    }
+    let out = h.output(&id, 0, 1000).await;
+    assert!(!out.text.contains("LABEL_MARKER_J3"), "{}", out.text);
+}
+
+/// T-J4: after the job ends, the timeline holds neither the label nor
+/// any part of the command.
+#[tokio::test]
+async fn tj4_timeline_never_contains_the_label() {
+    let h = Harness::new(Limits::default());
+    let id = job_id(&h.start("printf ok # LABEL_MARKER_J4").await);
+    assert_eq!(h.wait(&id, 10_000).await.v["outcome"], "ok");
+    assert!(!h.lines().is_empty());
+    let text = std::fs::read_to_string(h.dir.join(timeline::FILE)).unwrap();
+    assert!(!text.contains("LABEL_MARKER_J4"), "{text}");
+    assert!(!text.contains("printf"), "{text}");
+    assert!(h.manager().views()[0].label.is_some());
+}
+
+/// T-J5 (job side): once the spill file is gone a finished job's tail is
+/// `Cleaned`, a running job's is its in-memory preview, an unknown id is
+/// `Unknown` — none of them an error.
+#[tokio::test]
+async fn tj5_tail_reports_cleaned_output_instead_of_failing() {
+    let h = Harness::new(Limits::default());
+    let id = job_id(&h.start("printf 'one\\ntwo\\nthree\\n'").await);
+    h.wait(&id, 10_000).await;
+    let m = h.manager();
+    match m.tail_lines(&id, 2) {
+        JobTail::Lines(lines) => assert_eq!(lines, vec!["two", "three"]),
+        other => panic!("{other:?}"),
+    }
+    std::fs::remove_file(m.spill_path_of(&id).unwrap()).unwrap();
+    assert_eq!(m.tail_lines(&id, 40), JobTail::Cleaned);
+    assert_eq!(m.tail_lines("j-nope", 40), JobTail::Unknown);
+}
+
+/// T-J7: `clean` hides finished jobs and never touches a running one.
+#[tokio::test]
+async fn tj7_clean_keeps_running_jobs() {
+    let h = Harness::new(Limits::default());
+    let done = job_id(&h.start("printf x").await);
+    let running = job_id(&h.start("sleep 30").await);
+    h.wait(&done, 10_000).await;
+    let m = h.manager();
+    assert_eq!(m.clean(), 1);
+    assert_eq!(m.clean(), 0, "idempotent");
+    let views = m.views();
+    assert!(views.iter().find(|v| v.job_id == done).unwrap().dismissed);
+    let live = views.iter().find(|v| v.job_id == running).unwrap();
+    assert!(!live.dismissed);
+    assert_eq!(live.state, JobState::Running);
+    // The model's own tools still see both.
+    assert_eq!(h.list().await.v["jobs"].as_array().unwrap().len(), 2);
+    h.cancel(&running).await;
+}
