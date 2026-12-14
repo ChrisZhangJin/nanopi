@@ -23,7 +23,8 @@ pub fn build(header: &SessionHeader, entries: &[SessionEntry]) -> String {
     let mut body_html = String::with_capacity(entries.len() * 256);
     for e in entries {
         match e {
-            SessionEntry::Header { .. } => {}
+            // Quit bookkeeping for the user (agent-steps §8), not conversation.
+            SessionEntry::Header { .. } | SessionEntry::QuitState { .. } => {}
             SessionEntry::Message {
                 role,
                 content,

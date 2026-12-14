@@ -346,7 +346,9 @@ pub(in crate::mode::tui) fn draw_dock(buf: &mut Buffer, area: Rect, app: &App) {
 
     // ── Overlay menus (dropdown). Priority matches interpret_key:
     // summary > resume > fork > model > slash palette.
-    if let Some(confirm) = &app.profile_delete {
+    if let Some(confirm) = &app.quit_confirm {
+        draw_quit_confirm(buf, chunks[0], confirm);
+    } else if let Some(confirm) = &app.profile_delete {
         draw_profile_delete(buf, chunks[0], confirm);
     } else if let Some(m) = &app.summary_prompt {
         draw_menu(buf, chunks[0], m, "summarize branch?");

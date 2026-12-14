@@ -73,7 +73,8 @@ fn flatten_entries(entries: &[SessionEntry]) -> String {
             // about what was discussed, not about knob positions.
             SessionEntry::Header { .. }
             | SessionEntry::ModelChange { .. }
-            | SessionEntry::ThinkingChange { .. } => {}
+            | SessionEntry::ThinkingChange { .. }
+            | SessionEntry::QuitState { .. } => {}
         }
     }
     out

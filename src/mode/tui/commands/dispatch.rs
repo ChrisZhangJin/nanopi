@@ -418,7 +418,7 @@ pub(in crate::mode::tui) fn mcp_report_lines(
 pub(in crate::mode::tui) fn dispatch_slash(cmd: SlashCmd, arg: String) -> KeyAction {
     match cmd {
         SlashCmd::Compact => KeyAction::Compact,
-        SlashCmd::Quit => KeyAction::Exit,
+        SlashCmd::Quit => KeyAction::RequestQuit,
         SlashCmd::Base => parse_base_args(&arg),
         SlashCmd::Model if arg.trim().is_empty() => KeyAction::OpenModelPicker,
         SlashCmd::Model => {

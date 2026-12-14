@@ -38,7 +38,8 @@ impl Drop for AgentPanelScreen {
 }
 
 pub(super) fn dock_overlay_open(app: &App) -> bool {
-    app.profile_delete.is_some()
+    app.quit_confirm.is_some()
+        || app.profile_delete.is_some()
         || app.summary_prompt.is_some()
         || app.resume_picker.is_some()
         || app.agents_picker.is_some()
@@ -81,6 +82,9 @@ pub(super) fn wanted_dock_height_at(app: &App, width: u16, term_rows: u16) -> u1
     // this height always agree (a mismatch would squeeze the input
     // box, since the fixed rows would no longer fit). The Pending
     // preview sits above it and grows the dock by the same rule.
+    if app.quit_confirm.is_some() {
+        return DOCK_HEIGHT + QUIT_CONFIRM_EXTRA_ROWS;
+    }
     let queued = queued_area_rows(app) + pending_area_rows(app);
     if term_rows < agents_strip::DETAIL_TERM_ROWS || dock_overlay_open(app) {
         return DOCK_HEIGHT + queued;

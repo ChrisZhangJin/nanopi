@@ -559,6 +559,7 @@ fn job_id_items(partial: &str) -> Vec<MenuItem<SlashCmd>> {
 pub(super) fn sync_palette(app: &mut App) {
     if app.base_confirm.is_some()
         || app.jobs_confirm.is_some()
+        || app.quit_confirm.is_some()
         || app.profile_delete.is_some()
         || app.profile_wizard.is_some()
         || app.account_editor.is_some()

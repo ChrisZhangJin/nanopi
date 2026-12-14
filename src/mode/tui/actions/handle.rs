@@ -38,11 +38,17 @@ pub(in crate::mode::tui) async fn handle_action(
             )?;
         }
         KeyAction::Nothing => {}
-        KeyAction::Exit => {
-            app.model_probe = None;
-            close_agent_panel(term, app)?;
-            app.should_exit = true;
+        KeyAction::Exit => exit_now(term, app)?,
+        KeyAction::RequestQuit => {
+            let work = live_work(app);
+            match request_quit(app, work) {
+                Some(KeyAction::QuitStop(work)) => quit_stop(term, app, agent_slot, work)?,
+                Some(_) => exit_now(term, app)?,
+                // The confirmation overlay opened; the next redraw shows it.
+                None => {}
+            }
         }
+        KeyAction::QuitStop(work) => quit_stop(term, app, agent_slot, work)?,
         KeyAction::ShowBase => {
             let text = match crate::paths::nanopi_home() {
                 Some(root) => {

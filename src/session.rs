@@ -156,6 +156,48 @@ pub enum SessionEntry {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         user_message: Option<String>,
     },
+    /// Written when the user quits with work still in flight (design
+    /// agent-steps §8): what was stopped, so the next resume of this
+    /// session can say so. Bookkeeping for the user, never replayed to
+    /// the model. Every field defaults, so a reader tolerates an entry
+    /// written by a later version with fewer or more fields.
+    #[serde(rename = "quit_state")]
+    QuitState {
+        #[serde(default)]
+        timestamp: String,
+        /// `"stop"`; `"keep"` is reserved for the keep-running exit.
+        #[serde(default)]
+        mode: String,
+        #[serde(default)]
+        agents: Vec<QuitAgent>,
+        #[serde(default)]
+        tasks: Vec<QuitTask>,
+        /// Background jobs that ended with the process.
+        #[serde(default)]
+        jobs_stopped: usize,
+    },
+}
+
+/// One agent that was live when the user quit.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct QuitAgent {
+    pub id: String,
+    pub label: String,
+    /// The agent's archive directory (holds `brief.md`).
+    pub dir: String,
+    pub state: String,
+    pub pid: Option<u32>,
+}
+
+/// One scheduled task that had not fired when the user quit.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct QuitTask {
+    pub id: u32,
+    pub text: String,
+    /// Wall-clock due time, seconds since the Unix epoch.
+    pub due_unix: u64,
 }
 
 /// Metadata extracted from the session header.
@@ -716,6 +758,8 @@ pub fn tree_items(entries: &[SessionEntry]) -> Vec<TreeRow> {
             // switch.
             SessionEntry::ModelChange { .. } => {}
             SessionEntry::ThinkingChange { .. } => {}
+            // Bookkeeping about how the last run ended, not a turn.
+            SessionEntry::QuitState { .. } => {}
         }
     }
     out

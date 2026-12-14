@@ -250,7 +250,7 @@ pub(super) async fn run_app(
                 // ever run — would sit unheard until the user typed
                 // something, which is the silent-drop shape all over
                 // again.
-                if compacting(app) || app.base_confirm.is_some() || app.profile_delete.is_some() || app.profile_editor.is_some() || app.account_panel.is_some() || app.profile_picker.is_some() || app.profile_wizard.is_some() || app.account_editor.is_some() || app.backup_prompt.is_some() || app.backup_import.is_some() {
+                if compacting(app) || app.base_confirm.is_some() || app.quit_confirm.is_some() || app.profile_delete.is_some() || app.profile_editor.is_some() || app.account_panel.is_some() || app.profile_picker.is_some() || app.profile_wizard.is_some() || app.account_editor.is_some() || app.backup_prompt.is_some() || app.backup_import.is_some() {
                     // Nothing new starts while a modal setup or compaction is active.
                 } else if app.status != Status::Streaming && turn_task.is_none() {
                     // Agent reports / plugin messages never start a turn
@@ -281,14 +281,14 @@ pub(super) async fn run_app(
                 }
                 // A bash call asking to run sudo (`crate::sudo`, mode
                 // "ask"): show it and hold keys for the answer.
-                if app.profile_delete.is_none() {
+                if app.profile_delete.is_none() && app.quit_confirm.is_none() {
                     poll_sudo_request(term, app)?;
                 }
                 // The orchestrator's `ask_user`: open the overlay, or
                 // close it when the asking turn went away.
                 poll_ask_user(term, app)?;
                 // /goal verdicts and retries, /loop iterations.
-                let idle = app.status != Status::Streaming && turn_task.is_none() && !compacting(app) && app.base_confirm.is_none() && app.profile_delete.is_none() && app.profile_editor.is_none() && app.account_panel.is_none() && app.profile_picker.is_none() && app.profile_wizard.is_none() && app.account_editor.is_none() && app.backup_prompt.is_none() && app.backup_import.is_none();
+                let idle = app.status != Status::Streaming && turn_task.is_none() && !compacting(app) && app.base_confirm.is_none() && app.quit_confirm.is_none() && app.profile_delete.is_none() && app.profile_editor.is_none() && app.account_panel.is_none() && app.profile_picker.is_none() && app.profile_wizard.is_none() && app.account_editor.is_none() && app.backup_prompt.is_none() && app.backup_import.is_none();
                 // A hand-off that waited for agents: go once everything
                 // has settled (their reports normally arrive as a turn,
                 // and that turn's end hands off; this covers the rest).
@@ -419,7 +419,7 @@ pub(super) async fn run_app(
                         if let Some(p) = app.account_panel.as_mut() { p.paste(&s); }
                     }
                     Some(Ok(Event::Paste(_))) if app.agent_panel.is_some() && app.agent_focus == crate::mode::agent_panel::Focus::Panel => {}
-                    Some(Ok(Event::Paste(s))) if app.base_confirm.is_none() && app.jobs_confirm.is_none() && app.profile_delete.is_none() && app.backup_import.is_none() => {
+                    Some(Ok(Event::Paste(s))) if app.base_confirm.is_none() && app.jobs_confirm.is_none() && app.quit_confirm.is_none() && app.profile_delete.is_none() && app.backup_import.is_none() => {
                         paste_into_input(app, &s);
                         sync_palette(app);
                     }

@@ -82,6 +82,7 @@ mod model_picker;
 mod panels;
 mod profile_cmd;
 mod prompts;
+mod quit;
 mod reload;
 mod routing;
 mod scrollback;
@@ -91,8 +92,8 @@ mod terminal;
 use self::{
     actions::*, cards::*, commands::*, dock_layout::*, draw::*, effort_background::*,
     event_loop::*, follow_up::*, goal::*, image::*, keymap::*, model_picker::*, panels::*,
-    profile_cmd::*, prompts::*, reload::*, routing::*, scrollback::*, status_lines::*, submit::*,
-    terminal::*,
+    profile_cmd::*, prompts::*, quit::*, reload::*, routing::*, scrollback::*, status_lines::*,
+    submit::*, terminal::*,
 };
 
 /// Slash commands available in the palette.
@@ -229,6 +230,7 @@ enum SettingsRow {
     TipsLang,
     AutoCompact,
     DefaultTrust,
+    OnQuitWithWork,
     Keybindings,
 }
 
@@ -290,6 +292,14 @@ fn settings_row_label(sf: &crate::settings_toml::SettingsFile, row: SettingsRow)
                 crate::settings_toml::TrustLevelSer::Distrusted => "distrusted",
             }
         ),
+        SettingsRow::OnQuitWithWork => format!(
+            "On quit with work       {}",
+            match quit_policy(sf) {
+                QuitPolicy::Ask => "ask",
+                QuitPolicy::Keep => "keep",
+                QuitPolicy::Stop => "stop",
+            }
+        ),
         SettingsRow::Keybindings => "Keybindings             >".into(),
     }
 }
@@ -302,6 +312,7 @@ fn build_settings_menu(sf: &crate::settings_toml::SettingsFile) -> MenuState<Set
         SettingsRow::TipsLang,
         SettingsRow::AutoCompact,
         SettingsRow::DefaultTrust,
+        SettingsRow::OnQuitWithWork,
         SettingsRow::Keybindings,
     ];
     MenuState::new(
@@ -375,6 +386,16 @@ fn cycle_settings_row(app: &mut App, row: SettingsRow) {
                 T::Trusted => T::Distrusted,
                 T::Distrusted => T::Ask,
             });
+        }
+        SettingsRow::OnQuitWithWork => {
+            // ask → keep → stop → ask. "keep" behaves as ask until Q2
+            // implements it (see `quit::request_quit`).
+            let next = match quit_policy(&app.settings_file) {
+                QuitPolicy::Ask => "keep",
+                QuitPolicy::Keep => "stop",
+                QuitPolicy::Stop => "ask",
+            };
+            app.settings_file.on_quit_with_work = Some(next.into());
         }
         SettingsRow::Keybindings => {}
     }
@@ -1162,6 +1183,7 @@ pub async fn run_tui_mode(
             )?;
             insert_line(&mut terminal, Line::from(""))?;
             replay_history(&mut terminal, &mut app, &entries)?;
+            show_quit_resume_hint(&mut terminal, &entries)?;
         }
     }
 
@@ -1458,6 +1480,8 @@ struct App {
     account_panel: Option<crate::mode::account_panel::AccountPanel>,
     profile_picker: Option<Vec<String>>,
     profile_delete: Option<ProfileDeleteConfirm>,
+    /// "Quit with work still running?" overlay (`quit.rs`; owns every key).
+    quit_confirm: Option<QuitConfirm>,
     base_confirm: Option<crate::base::Move>,
     /// A streaming-time `/jobs cancel` waiting for y/N (design §5.6).
     jobs_confirm: Option<JobsCancelTarget>,
@@ -1868,6 +1892,7 @@ impl App {
             account_panel: None,
             profile_picker: None,
             profile_delete: None,
+            quit_confirm: None,
             base_confirm: None,
             jobs_confirm: None,
             base_move: None,

@@ -27,6 +27,11 @@ pub struct SettingsFile {
     pub tips_lang: Option<String>,
     pub auto_compact: Option<bool>,
     pub default_project_trust: Option<TrustLevelSer>,
+    /// Quitting while agents / scheduled tasks / jobs are in flight:
+    /// "ask" | "keep" | "stop"; None or anything else = ask. A String for
+    /// the same typo tolerance as `tips_lang`. "keep" is treated as ask
+    /// until Q2 implements it.
+    pub on_quit_with_work: Option<String>,
     #[serde(default)]
     pub keybindings: HashMap<ActionId, KeySpec>,
     // No `deny_unknown_fields`: retired keys (e.g. the old `[feedback]`
@@ -146,6 +151,7 @@ pub fn save(f: &SettingsFile) -> std::io::Result<()> {
     set_bool_opt(&mut doc, "show_tips", f.show_tips);
     set_string_opt(&mut doc, "tips_lang", f.tips_lang.clone());
     set_bool_opt(&mut doc, "auto_compact", f.auto_compact);
+    set_string_opt(&mut doc, "on_quit_with_work", f.on_quit_with_work.clone());
     set_string_opt(
         &mut doc,
         "default_project_trust",

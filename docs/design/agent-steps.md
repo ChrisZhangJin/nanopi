@@ -1040,3 +1040,84 @@ systemone 响应里取 `answers.next_kind.choice` 和 `confidence`，与标签�
 3. **`thinking.jsonl` 的保留期**：已定。跟随 agent 归档一起清理（`/agents clean --older`），不单独设保留期。
 4. **M4 删除旧 tab**：已定。一次性替换，不保留切回旧布局的开关。
 5. **影子模式的 systemone endpoint**：已定。用哪个部署到 M6 再定；在此之前默认关闭（与 D28 一致）。
+
+## 8. 退出时的在途工作
+
+### 8.1 现状
+
+退出有 5 条路径，目前都不确认，直接杀掉在途工作：
+
+| # | 入口 | 位置 | 现在的结果 |
+|---|------|------|-----------|
+| 1 | `/quit`、`/exit` | `commands/dispatch.rs`，`SlashCmd::Quit` | `KeyAction::Exit` |
+| 2 | Ctrl+C，不在 streaming | `keymap.rs`，`TbAction::Cancel` | `KeyAction::Exit` |
+| 3 | Ctrl+D，输入框为空 | `keymap.rs`，`TbAction::Exit` | `KeyAction::Exit` |
+| 4 | SIGTERM / SIGHUP | `event_loop.rs`，`exit_signals.recv()` | 直接 return 143 / 129 |
+| 5 | 以上 1–3 的汇合点 | `actions/handle.rs`，`KeyAction::Exit` | `should_exit = true` |
+
+收尾在 `run_tui_mode`：`close_agent_panel`，`agent_registry::kill_all()`（杀进程组，标 Stopped），关闭 MCP，`fire_session_shutdown("quit")`。定时任务（`schedule.rs`）只在内存里，进程一退就丢；job 随 `JobManager` drop 被停。用户事先不知道，也事后查不到丢了什么。
+
+### 8.2 确认框
+
+在途工作 = registry 里状态不是 terminal 的 agent + 待执行的定时任务 + 未结束的 job。三者都为空时不弹框，行为与现在完全一致。
+
+```
+  退出 nanopi？还有未完成的工作：
+
+  agent（2）
+    a3  Curie            已运行 4m12s
+    a4  Hopper           已运行 38s
+  定时任务（2）
+    #4  检查 CI 是否变绿 …   还有 12m
+    #5  提醒我合并 …         还有 1h05m
+  job（1）
+    j-1a2b  cargo test    已运行 2m03s
+
+  ▸ 保留运行并退出      agent 在后台继续跑（Q2）
+    全部停止并退出      agent、定时任务、job 都会结束
+    不退出              Esc
+```
+
+- 选项用枚举 `QuitChoice { Keep, Stop, Stay }` 表示，按 `MenuState<QuitChoice>` 绘制。Q1 只放 `Stop`、`Stay`，默认选中 `Stay`；Q2 在最前面插入 `Keep` 并设为默认。
+- Esc = 不退出。弹窗打开时再按 Ctrl+C = 选「全部停止并退出」。
+- 各类条目最多显示 3 条，其余折叠为「… 另有 N 个」。任务文字截断到约 30 字符。
+
+### 8.3 各类工作在两种选择下的行为
+
+| 工作 | 保留并退出（Q2） | 全部停止并退出 |
+|------|------------------|----------------|
+| agent | 从父进程剥离，继续跑；`quit_state{mode:"keep"}` 记录；恢复时重新接回 | 先 `mark_stop_source(all, "user")`，再 `kill_all()`；`quit_state{mode:"stop"}` |
+| 定时任务 | 不能触发（只存内存、要经过本进程的模型回合）；记入 `quit_state.tasks`，恢复时只提示 | 丢弃；记入 `quit_state.tasks` |
+| job | **仍然停止**：输出要经过 TUI，进程没了没人读；计入 `jobs_stopped` | 停止；计入 `jobs_stopped` |
+| goal / loop | 沿用 `/background`（`hand_off_to_background`） | 随进程结束 |
+
+### 8.4 信号
+
+- SIGHUP（终端没了）按「保留」处理，由 Q2 实现；Q1 仍按旧行为（停止，返回 129），但写 `quit_state{mode:"stop"}`。
+- SIGTERM 按「停止」处理，返回 143，同样写 `quit_state`。
+- 信号路径不弹窗：终端可能已经不存在。
+
+### 8.5 设置项
+
+`settings.toml` 的 `on_quit_with_work`：`"ask"`（默认）| `"keep"` | `"stop"`。其他取值一律按 `ask`。`/settings` 里加一行，回车循环切换。`stop` 时不弹窗，直接走停止路径。Q1 中 `keep` 尚未实现，暂按 `ask` 处理（代码注释标明由 Q2 接上）。
+
+### 8.6 `quit_state` 的 schema
+
+session 文件里追加一行 `SessionEntry::QuitState`（`type = "quit_state"`），所有字段 `#[serde(default)]`，旧文件照常读取：
+
+```json
+{"type":"quit_state","timestamp":"2026-12-14T15:49:38+08:00","mode":"stop",
+ "agents":[{"id":"a3","label":"Curie","dir":"/…/agents/a3","state":"running","pid":4242}],
+ "tasks":[{"id":4,"text":"检查 CI 是否变绿","due_unix":1797239000}],
+ "jobs_stopped":1}
+```
+
+写入时机：设置 `should_exit` 之前。它不进模型的 transcript，不参与 token 计数、compact、fork。
+
+恢复会话（`nanopi --resume`、`/resume`、启动时恢复）读最后一条 `quit_state`；`mode` 为 `"stop"` 时，在滚动区显示一段黄色提示，列出停掉的 agent（附 brief 路径与 `/agents continue <id>`）和未触发的定时任务。提示只给用户看，不自动发给模型：用户可能已不想继续，自动注入会让模型擅自重启工作。
+
+### 8.7 分期
+
+- **Q1（本期）**：`KeyAction::RequestQuit`，汇总在途工作，确认框（停止 / 不退出），`on_quit_with_work`，停止路径与 `quit_state` 写入，恢复提示，测试。
+- **Q2**：「保留运行并退出」，agent 从父进程剥离，恢复时重新接回，SIGHUP 按保留处理，`keep` 设置生效。
+- **Q3（可选）**：后台 worker 触发定时任务，使「保留」下的定时任务也能执行。需要把任务落盘，并决定谁来发提示，另行设计。

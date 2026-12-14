@@ -1255,7 +1255,7 @@ fn fresh_history_path() -> std::path::PathBuf {
     p
 }
 
-fn seed_input(app: &mut App, text: &str) {
+pub(in crate::mode::tui) fn seed_input(app: &mut App, text: &str) {
     app.input.insert_str(text);
     sync_palette(app);
 }
@@ -1542,7 +1542,7 @@ fn slash_quit_opens_palette_then_enter_exits() {
     // so it's the selected item.
     assert!(matches!(
         interpret_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
-        KeyAction::Exit
+        KeyAction::RequestQuit
     ));
 }
 
@@ -2764,7 +2764,7 @@ fn ctrl_d_exits() {
             &mut app,
             KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL)
         ),
-        KeyAction::Exit
+        KeyAction::RequestQuit
     ));
 }
 
@@ -2789,7 +2789,7 @@ fn ctrl_c_idle_exits() {
             &mut app,
             KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)
         ),
-        KeyAction::Exit
+        KeyAction::RequestQuit
     ));
 }
 

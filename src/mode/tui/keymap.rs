@@ -29,7 +29,15 @@ pub(super) enum KeyAction {
         outcome: Result<crate::command::CommandAction, String>,
     },
     CancelTurn,
+    /// Leave now, unconditionally (the old quit; also the end of
+    /// `RequestQuit` when nothing is in flight).
     Exit,
+    /// `/quit`, `/exit`, idle Ctrl+C, empty-line Ctrl+D: exit, unless work
+    /// is still running — then ask first (`quit.rs`).
+    RequestQuit,
+    /// Quit and stop the listed in-flight work (overlay "Stop", Ctrl+C in
+    /// the overlay, or `on_quit_with_work = "stop"`).
+    QuitStop(LiveWork),
     ShowBase,
     RequestBaseMove(String),
     ConfirmBaseMove(crate::base::Move),
@@ -238,6 +246,9 @@ pub(super) enum KeyAction {
 /// handled, the palette's open/closed state is re-synced against the
 /// input buffer (open ⇔ first line starts with `/`).
 pub(super) fn interpret_key(app: &mut App, k: KeyEvent) -> KeyAction {
+    if app.quit_confirm.is_some() {
+        return quit_confirm_key(app, k);
+    }
     if app.jobs_confirm.is_some() {
         return match sudo_key_decision(k) {
             Some(true) => KeyAction::JobsCancelConfirmed(app.jobs_confirm.take().unwrap()),
@@ -909,10 +920,10 @@ pub(super) fn interpret_key(app: &mut App, k: KeyEvent) -> KeyAction {
             } else if app.status == Status::Streaming {
                 KeyAction::CancelTurn
             } else {
-                KeyAction::Exit
+                KeyAction::RequestQuit
             }
         }
-        TbAction::Exit => KeyAction::Exit,
+        TbAction::Exit => KeyAction::RequestQuit,
         TbAction::Submit(text) => {
             let mode = std::mem::replace(&mut app.capture, CaptureMode::None);
             match mode {
