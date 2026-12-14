@@ -531,6 +531,32 @@ fn install_parent_death_signal() -> bool {
     true
 }
 
+/// Set once this worker has been detached from its parent (SIGUSR1).
+#[cfg(unix)]
+static DETACHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Q2a: a worker survives its parent when told to (SIGUSR1). Handled on a
+/// tokio signal stream rather than in a raw handler: besides `prctl`, the
+/// detach opens a log, `dup2`s it over stdio and writes `detached.ack` —
+/// file I/O that is not async-signal-safe. The ack is written only after
+/// PDEATHSIG is cleared, so the parent's wait for it closes the race.
+#[cfg(unix)]
+fn install_detach_handler(agent_dir: Option<&std::path::Path>) {
+    use tokio::signal::unix::{signal, SignalKind};
+    let Ok(mut usr1) = signal(SignalKind::user_defined1()) else {
+        return;
+    };
+    let dir = agent_dir.map(std::path::Path::to_path_buf);
+    tokio::spawn(async move {
+        while usr1.recv().await.is_some() {
+            if DETACHED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                continue;
+            }
+            nanopi::agent_registry::detach_self(dir.as_deref());
+        }
+    });
+}
+
 fn parse_startup_args<T: Into<std::ffi::OsString>>(
     argv: impl IntoIterator<Item = T>,
 ) -> Result<Args, clap::Error> {
@@ -784,11 +810,18 @@ async fn run(base_move: &mut Option<nanopi::base::Move>) -> ExitCode {
         eprintln!("nanopi: parent process is gone; exiting");
         return ExitCode::from(1);
     }
+    #[cfg(unix)]
+    if agent_mode {
+        install_detach_handler(args.brief.as_deref().and_then(|b| b.parent()));
+    }
     #[cfg(all(unix, not(target_os = "linux")))]
     if agent_mode && std::env::var_os("NANOPI_PARENT_PID").is_some() {
         tokio::spawn(async {
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                if DETACHED.load(std::sync::atomic::Ordering::SeqCst) {
+                    return;
+                }
                 if unsafe { libc::getppid() } == 1 {
                     std::process::exit(1);
                 }

@@ -402,6 +402,15 @@ pub(crate) async fn run_body(reg: &AgentRegistry, prepared: PreparedRun) -> Tool
     )
     .await;
 
+    // Q2a: detached mid-run. The child is still working and will write its
+    // own report; finalizing here (fallback report, worktree finish, state)
+    // would clobber it. Reattach (Q2c) picks it up.
+    if reg.is_detached(&id) {
+        sg.done = true;
+        sg.worktree = None;
+        return out;
+    }
+
     let mut out = finalize_run(
         reg,
         &mut sg,
@@ -645,6 +654,12 @@ pub(super) async fn attempt_loop(
         crate::tool::agent_ctl::clear_pause_control(reg, &id, &dir);
         sg.clock.stop();
         drop(grant);
+        // Q2a: a detached child reports through its own report.md; its
+        // (closed) pipes say nothing, so never retry or fall back on them.
+        if reg.is_detached(&id) {
+            sg.child_live = false;
+            return (out, auto_continues);
+        }
         // Timeline: the child is gone. A failed child is `error`; a
         // successful one is `ok` (the exit code is only known as a number
         // when the envelope reports one, so it stays unknown otherwise).

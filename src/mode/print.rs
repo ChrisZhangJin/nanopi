@@ -2,6 +2,7 @@
 //!
 //! See `docs/v0.5-research.md` §5 for the design.
 
+use std::io::Write as _;
 use std::path::PathBuf;
 
 use anyhow::Result;
@@ -477,7 +478,8 @@ pub async fn run_print_mode(
                         error: Some(reason),
                         ..Default::default()
                     };
-                    println!("{}", serde_json::to_string(&envelope)?);
+                    // A detached worker's parent may be gone (EPIPE): ignore.
+                    let _ = writeln!(std::io::stdout(), "{}", serde_json::to_string(&envelope)?);
                     if no_session {
                         let _ = std::fs::remove_file(&session_path);
                     }
@@ -1040,7 +1042,8 @@ pub async fn run_print_mode(
                 error: turn_error.clone(),
             };
             let s = serde_json::to_string(&envelope)?;
-            println!("{s}");
+            // A detached worker's parent may be gone (EPIPE): ignore.
+            let _ = writeln!(std::io::stdout(), "{s}");
             Ok(if turn_error.is_some() { 1 } else { 0 })
         }
     };

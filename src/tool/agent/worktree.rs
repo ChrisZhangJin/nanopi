@@ -93,6 +93,13 @@ impl WorkerClock {
 
 impl Drop for StateGuard<'_> {
     fn drop(&mut self) {
+        // Q2a: a detached child is still running and will write its own
+        // report; stopping it here (report, worktree finish) would clobber
+        // its work. Its worktree is left for the reattach (Q2c).
+        if !self.done && self.reg.is_detached(&self.id) {
+            self.done = true;
+            self.worktree = None;
+        }
         if !self.done {
             // Timeline: a dropped (stopped) dispatch must still close its
             // child and its run, so the journal has no phantom event that is

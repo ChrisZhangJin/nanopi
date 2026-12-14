@@ -6,6 +6,7 @@
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::Command;
+use std::time::Duration;
 
 use nanopi::agent::agents::{AgentConfig, AgentSource};
 use nanopi::agent_registry::{AgentRegistry, AgentState};
@@ -1181,4 +1182,217 @@ async fn worker_pause_blocks_stale_tools_and_resume_rereads_context() {
     .await
     .expect("worker never completed");
     assert_eq!(reg.snapshot()[0].state, AgentState::Completed);
+}
+
+/// Like [`spawn_sse_server`], but waits `delay` before answering each
+/// request, so a test can act while the child is mid-run.
+fn spawn_slow_sse_server(chunks: Vec<String>, delay: Duration) -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let port = listener.local_addr().expect("local_addr").port();
+    let mut body = String::new();
+    for c in &chunks {
+        body.push_str("data: ");
+        body.push_str(c);
+        body.push_str("\n\n");
+    }
+    body.push_str("data: [DONE]\n\n");
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let body = body.clone();
+            std::thread::spawn(move || {
+                let mut seen = Vec::new();
+                let mut byte = [0u8; 1];
+                while !seen.ends_with(b"\r\n\r\n") {
+                    match stream.read(&mut byte) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => seen.push(byte[0]),
+                    }
+                }
+                let head = String::from_utf8_lossy(&seen).to_ascii_lowercase();
+                let len: usize = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .and_then(|v| v.trim().parse().ok())
+                    .unwrap_or(0);
+                let mut req = vec![0u8; len];
+                let _ = stream.read_exact(&mut req);
+                std::thread::sleep(delay);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            });
+        }
+    });
+    port
+}
+
+/// Start a real child behind a slow server and return the registry, the
+/// task driving `run_single` (dropping it drops the parent's pipes), the
+/// child's pid and its agent dir, once the child can take SIGUSR1.
+async fn slow_child(
+    tag: &str,
+) -> (
+    std::sync::Arc<AgentRegistry>,
+    tokio::task::JoinHandle<()>,
+    u32,
+    PathBuf,
+    PathBuf,
+) {
+    let port = spawn_slow_sse_server(
+        vec![delta("- [x] task — DETACHED-ANSWER"), finish("stop")],
+        Duration::from_secs(3),
+    );
+    let cwd = std::env::temp_dir().join(format!("nanopi-agent-{tag}-{port}"));
+    let _ = std::fs::remove_dir_all(&cwd);
+    let home = cwd.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let program = ChildProgram {
+        program: PathBuf::from("env"),
+        leading_args: vec![
+            format!("HOME={}", home.display()),
+            format!("NANOPI_HOME={}", home.join(".nanopi").display()),
+            env!("CARGO_BIN_EXE_nanopi").to_string(),
+        ],
+    };
+    let reg = AgentRegistry::new(&AgentLimits::default());
+    let tool = AgentTool::with_parts(reg.clone(), local_launch(port), program);
+    let launcher = tool.launcher();
+    let cwd2 = cwd.clone();
+    let task = tokio::spawn(async move {
+        let agent = AgentConfig {
+            name: "scout".into(),
+            description: "test agent".into(),
+            tools: Some(vec!["read".into()]),
+            model: None,
+            system_prompt: "You are a scout.".into(),
+            source: AgentSource::User,
+            file_path: PathBuf::from("/nonexistent/scout.md"),
+        };
+        let _ = run_single(&launcher, &agent, "DETACH-TASK", &cwd2, None, None, None).await;
+    });
+    let dir = cwd.join(".nanopi/agents").join(reg.run_id()).join("a1");
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let pid = loop {
+        assert!(std::time::Instant::now() < deadline, "child never started");
+        if let Some(pid) = reg.snapshot().first().and_then(|e| e.pid) {
+            // Ready once its SIGUSR1 handler is installed.
+            let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+            let caught = status
+                .lines()
+                .find_map(|l| l.strip_prefix("SigCgt:"))
+                .and_then(|m| u64::from_str_radix(m.trim(), 16).ok())
+                .is_some_and(|m| m & (1 << (libc::SIGUSR1 - 1)) != 0);
+            if caught {
+                break pid;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    (reg, task, pid, dir, cwd)
+}
+
+/// Whether `pid` is still a live (not zombie) process.
+fn alive(pid: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|s| {
+            s.rsplit_once(") ")
+                .map(|(_, r)| r.chars().next() != Some('Z'))
+        })
+        .unwrap_or(false)
+}
+
+fn kill_leftover(pid: u32) {
+    // SAFETY: plain syscall; ESRCH is fine.
+    unsafe {
+        libc::killpg(pid as libc::pid_t, libc::SIGKILL);
+    }
+}
+
+/// Q2a: a detached child survives the parent dropping its side (pipes
+/// closed, guard dropped) and still writes its own report, without
+/// panicking on the dead stdout/stderr.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn detached_child_survives_dropped_parent_and_writes_report() {
+    let (reg, task, pid, dir, cwd) = slow_child("detach").await;
+    let detached = tokio::task::block_in_place(|| reg.detach_all("sess-1"));
+    assert_eq!(detached.len(), 1, "{detached:?}");
+    assert_eq!(detached[0].id, "a1");
+    assert_eq!(detached[0].pid, pid);
+    assert!(detached[0].acked, "child never acked SIGUSR1");
+    assert!(dir.join("detached.ack").is_file());
+    let rec: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("detached.json")).unwrap()).unwrap();
+    assert_eq!(rec["session_id"], "sess-1");
+    assert_eq!(rec["agent_id"], "a1");
+    assert_eq!(rec["run_id"], reg.run_id());
+    assert_eq!(rec["pid"], pid);
+    assert!(rec["proc_start"].is_u64(), "{rec}");
+
+    // Drop the parent's future: pipes close, guards drop.
+    task.abort();
+    let _ = task.await;
+    assert!(
+        alive(pid),
+        "detached child was killed with the parent's future"
+    );
+
+    let report = dir.join("report.md");
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    let text = loop {
+        let t = std::fs::read_to_string(&report).unwrap_or_default();
+        if t.contains("DETACHED-ANSWER") {
+            break t;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no report from the detached child: {t:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert!(!text.contains("stopped by parent"), "{text}");
+    // Let it exit, then check it did not die on EPIPE.
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while alive(pid) && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let log = std::fs::read_to_string(dir.join("detached.log")).unwrap_or_default();
+    assert!(!log.contains("panicked"), "{log}");
+    assert_eq!(
+        reg.snapshot()[0].state,
+        AgentState::Running,
+        "no outcome recorded"
+    );
+    reg.kill_all();
+    kill_leftover(pid);
+    let _ = std::fs::remove_dir_all(&cwd);
+}
+
+/// Control: without `detach_all`, dropping the parent's future kills the
+/// child before it can answer.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn undetached_child_dies_with_dropped_parent() {
+    let (reg, task, pid, dir, cwd) = slow_child("nodetach").await;
+    task.abort();
+    let _ = task.await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while alive(pid) && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!alive(pid), "undetached child outlived its parent's future");
+    // Give a survivor time to have answered (the server waits 3s).
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let text = std::fs::read_to_string(dir.join("report.md")).unwrap_or_default();
+    assert!(!text.contains("DETACHED-ANSWER"), "{text}");
+    assert!(!dir.join("detached.json").exists());
+    assert_eq!(reg.snapshot()[0].state, AgentState::Stopped);
+    kill_leftover(pid);
+    let _ = std::fs::remove_dir_all(&cwd);
 }

@@ -196,7 +196,50 @@ pub struct AgentRegistry {
     group_counter: AtomicU64,
     /// Background chains by chain id: their cancel token and step views.
     chains: Mutex<BTreeMap<String, ChainRun>>,
+    /// Ids handed off by [`AgentRegistry::detach_all`] (Q2a): their child
+    /// outlives this process, so nothing here may kill it or record an
+    /// outcome for it. The entry itself stays `Running`.
+    detached: Mutex<std::collections::HashSet<String>>,
 }
+
+/// One agent handed off by [`AgentRegistry::detach_all`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetachedAgent {
+    pub id: String,
+    pub label: Option<String>,
+    pub dir: PathBuf,
+    pub pid: u32,
+    /// The child confirmed (via `detached.ack`) that it no longer dies
+    /// with this process. `false` = detach failed; it will die on exit.
+    pub acked: bool,
+}
+
+/// Process groups whose [`ChildGuard`] must not kill on drop: detached
+/// children. Process-wide because a guard does not know its registry.
+static DETACHED_PGIDS: Mutex<Option<std::collections::HashSet<u32>>> = Mutex::new(None);
+
+/// Whether the child leading group `pgid` was handed off by `detach_all`.
+pub fn is_detached_pgid(pgid: u32) -> bool {
+    DETACHED_PGIDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|s| s.contains(&pgid))
+}
+
+/// Whether `pgid` was detached; forgets it (one guard per child), so a
+/// later, unrelated child that reuses the pid is guarded normally.
+fn take_detached_pgid(pgid: u32) -> bool {
+    DETACHED_PGIDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+        .is_some_and(|s| s.remove(&pgid))
+}
+
+/// How long `detach_all` waits for each child's `detached.ack`.
+#[cfg(unix)]
+const DETACH_ACK_WAIT: Duration = Duration::from_millis(1500);
 
 /// One step of a background chain as `list_agents` shows it before (and
 /// instead of) a tracked agent existing for it.
@@ -271,6 +314,7 @@ impl AgentRegistry {
             agent_tools: Mutex::new(HashMap::new()),
             group_counter: AtomicU64::new(0),
             chains: Mutex::new(BTreeMap::new()),
+            detached: Mutex::new(std::collections::HashSet::new()),
         })
     }
 
@@ -1067,6 +1111,12 @@ impl AgentRegistry {
     }
 
     pub fn set_state(&self, id: &str, state: AgentState) {
+        // A detached child finishes on its own and writes its own report;
+        // whatever this process sees (dropped future, dead pipes) is not
+        // its outcome.
+        if self.is_detached(id) {
+            return;
+        }
         let (dir, first_terminal) = {
             let mut entries = self.lock();
             let Some(e) = entries.iter_mut().find(|e| e.id == id) else {
@@ -1102,12 +1152,118 @@ impl AgentRegistry {
         self.lock().clone()
     }
 
+    /// Q2a: let every Running child with a pid outlive this process. Each
+    /// is marked detached (its `ChildGuard`, `kill_all` and `set_state`
+    /// then leave it alone), sent SIGUSR1, and given up to
+    /// `DETACH_ACK_WAIT` (all in parallel) to write `detached.ack`, which
+    /// it does only after clearing PDEATHSIG. Then `<dir>/detached.json`
+    /// is written. Blocking. Entries stay `Running`; no outcome recorded.
+    pub fn detach_all(&self, session_id: &str) -> Vec<DetachedAgent> {
+        #[cfg(not(unix))]
+        {
+            let _ = session_id;
+            Vec::new()
+        }
+        #[cfg(unix)]
+        {
+            let picked: Vec<(String, u32, PathBuf)> = self
+                .lock()
+                .iter()
+                .filter(|e| e.state == AgentState::Running)
+                .filter_map(|e| e.pid.map(|p| (e.id.clone(), p, e.dir.clone())))
+                .collect();
+            for (id, pid, dir) in &picked {
+                self.detached
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(id.clone());
+                DETACHED_PGIDS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get_or_insert_with(Default::default)
+                    .insert(*pid);
+                let _ = std::fs::remove_file(dir.join(DETACHED_ACK));
+            }
+            let deadline = Instant::now() + DETACH_ACK_WAIT;
+            let mut signalled = vec![false; picked.len()];
+            let mut acked = vec![false; picked.len()];
+            loop {
+                for (i, (_, pid, dir)) in picked.iter().enumerate() {
+                    // SIGUSR1's default action is to terminate: signal only
+                    // once the child has installed its handler.
+                    if !signalled[i] && usr1_caught(*pid) {
+                        // SAFETY: plain syscall.
+                        unsafe {
+                            libc::kill(*pid as libc::pid_t, libc::SIGUSR1);
+                        }
+                        signalled[i] = true;
+                    }
+                    acked[i] = acked[i] || dir.join(DETACHED_ACK).is_file();
+                }
+                if acked.iter().all(|a| *a) || Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let at = chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false);
+            picked
+                .into_iter()
+                .zip(acked)
+                .map(|((id, pid, dir), acked)| {
+                    let label = read_label(&dir);
+                    let record = serde_json::json!({
+                        "session_id": session_id,
+                        "agent_id": id,
+                        "run_id": self.run_id,
+                        "pid": pid,
+                        "proc_start": proc_start(pid),
+                        "detached_at": at,
+                        "label": label,
+                        "acked": acked,
+                    });
+                    let bytes = format!("{record:#}\n");
+                    let path = dir.join(DETACHED_JSON);
+                    if let Err(e) = crate::util::fsx::atomic_write_private(&path, bytes.as_bytes())
+                    {
+                        crate::note!("nanopi: debug: write {}: {e}", path.display());
+                    }
+                    DetachedAgent {
+                        id,
+                        label,
+                        dir,
+                        pid,
+                        acked,
+                    }
+                })
+                .collect()
+        }
+    }
+
+    /// Whether `id` was handed off by [`Self::detach_all`].
+    pub fn is_detached(&self, id: &str) -> bool {
+        self.detached
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(id)
+    }
+
+    fn detached_ids(&self) -> std::collections::HashSet<String> {
+        self.detached
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     /// SIGKILL the process group of every Running child (used on exit).
     pub fn kill_all(&self) {
         self.closed.store(true, Ordering::SeqCst);
+        let detached = self.detached_ids();
         let mut entries = self.lock();
         for e in entries.iter_mut() {
             if e.state == AgentState::Running {
+                if detached.contains(&e.id) {
+                    continue; // still running, now on its own
+                }
                 if let Some(pid) = e.pid {
                     kill_group(pid);
                 }
@@ -1271,6 +1427,56 @@ fn descendant_groups(root: libc::pid_t) -> Vec<libc::pid_t> {
     groups.into_iter().collect()
 }
 
+/// Whether `pid` has a SIGUSR1 handler installed (Linux: `SigCgt` in
+/// `/proc/<pid>/status`). Elsewhere assumed true.
+#[cfg(unix)]
+fn usr1_caught(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) else {
+            return false;
+        };
+        status
+            .lines()
+            .find_map(|l| l.strip_prefix("SigCgt:"))
+            .and_then(|m| u64::from_str_radix(m.trim(), 16).ok())
+            .is_some_and(|m| m & (1 << (libc::SIGUSR1 - 1)) != 0)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        true
+    }
+}
+
+/// The agent's `label:` (else `name:`) from its `brief.md` front matter.
+#[cfg(unix)]
+fn read_label(dir: &Path) -> Option<String> {
+    let b = std::fs::read_to_string(dir.join("brief.md")).ok()?;
+    crate::agent::brief::front_matter_get(&b, "label")
+        .or_else(|| crate::agent::brief::front_matter_get(&b, "name"))
+        .filter(|l| !l.is_empty())
+}
+
+/// Start time of `pid` in clock ticks since boot (`/proc/<pid>/stat`
+/// field 22): with the pid it identifies the process across pid reuse.
+/// `None` off Linux or when unreadable.
+#[cfg(unix)]
+fn proc_start(pid: u32) -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        // Fields after "pid (comm) " start at field 3, so 22 is index 19.
+        let rest = stat.rsplit_once(") ")?.1;
+        rest.split_whitespace().nth(19)?.parse().ok()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
 /// Kills the child's whole process group when dropped.
 #[derive(Debug)]
 pub struct ChildGuard {
@@ -1292,12 +1498,56 @@ impl ChildGuard {
 impl Drop for ChildGuard {
     fn drop(&mut self) {
         if let Some(pgid) = self.pgid.take() {
+            if take_detached_pgid(pgid) {
+                return; // handed off by `detach_all`: it outlives us
+            }
             kill_group(pgid);
         }
     }
 }
 
 static GLOBAL: OnceLock<Arc<AgentRegistry>> = OnceLock::new();
+
+/// File a detached worker writes once it no longer dies with its parent.
+pub const DETACHED_ACK: &str = "detached.ack";
+/// Where a detached worker's stdout/stderr go once the parent's pipes die.
+pub const DETACHED_LOG: &str = "detached.log";
+/// Parent-side record of a detach (Q2b/Q2c read it to reattach).
+pub const DETACHED_JSON: &str = "detached.json";
+
+/// Child side of a detach (Q2a), run once on SIGUSR1: clear PDEATHSIG,
+/// ignore SIGHUP, point fd 1/2 at `<dir>/detached.log` (so later prints
+/// cannot hit EPIPE), then write `<dir>/detached.ack`. Not for use inside
+/// a signal handler (it does file I/O).
+#[cfg(unix)]
+pub fn detach_self(dir: Option<&Path>) {
+    // SAFETY: plain syscalls; no memory is shared with Rust code.
+    unsafe {
+        #[cfg(target_os = "linux")]
+        libc::prctl(libc::PR_SET_PDEATHSIG, 0 as libc::c_ulong, 0, 0, 0);
+        libc::signal(libc::SIGHUP, libc::SIG_IGN);
+    }
+    let Some(dir) = dir else { return };
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+    if let Ok(log) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(dir.join(DETACHED_LOG))
+    {
+        use std::io::Write;
+        let _ = std::io::stdout().flush();
+        let _ = std::io::stderr().flush();
+        // SAFETY: both fds are valid; dup2 atomically replaces 1 and 2.
+        unsafe {
+            libc::dup2(log.as_raw_fd(), 1);
+            libc::dup2(log.as_raw_fd(), 2);
+        }
+    }
+    let ack = format!("{}\n", std::process::id());
+    let _ = crate::util::fsx::atomic_write_private(&dir.join(DETACHED_ACK), ack.as_bytes());
+}
 
 /// Install the process-wide registry (first call wins).
 pub fn set_global(reg: Arc<AgentRegistry>) {

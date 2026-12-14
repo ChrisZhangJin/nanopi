@@ -94,7 +94,7 @@ pub(super) fn spawn_tracked(
                 // (ChildGuard in spawn_and_collect_with kills the group
                 // on drop too). If cancellation won before the first poll,
                 // there is no guard to publish a report or state.
-                if !dir_task.join("report.md").exists() {
+                if !dir_task.join("report.md").exists() && !reg_task.is_detached(&id_task) {
                     ensure_report(&dir_task, &id_task, AgentState::Stopped, "stopped by parent");
                     reg_task.set_state(&id_task, AgentState::Stopped);
                 }

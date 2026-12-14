@@ -133,8 +133,13 @@ pub(super) async fn spawn_and_collect_with(
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+        .stderr(Stdio::piped());
+    // Unix: no `kill_on_drop` — the `ChildGuard` below kills the whole
+    // group on drop (cancel, timeout) anyway, and unlike `kill_on_drop` it
+    // can be told to spare a child handed off by `detach_all` (Q2a).
+    // Elsewhere the guard is a no-op, so keep tokio's kill.
+    #[cfg(not(unix))]
+    command.kill_on_drop(true);
     // RT-03: own process group, so a terminal SIGINT aimed at the parent's
     // foreground group does not reach the child, and the guard can kill
     // the child together with anything it backgrounded.
@@ -186,9 +191,13 @@ pub(super) async fn spawn_and_collect_with(
         .await;
         match waited {
             Err(_) => {
-                drop(guard); // SIGKILL the group
-                let _ = child.start_kill();
-                let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+                // A detached child (Q2a) is no longer ours to time out.
+                let detached = pid.is_some_and(crate::agent_registry::is_detached_pgid);
+                drop(guard); // SIGKILL the group (unless detached)
+                if !detached {
+                    let _ = child.start_kill();
+                    let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+                }
                 (
                     Err(format!("timed out after {}s", timeout.as_secs_f64())),
                     false,
