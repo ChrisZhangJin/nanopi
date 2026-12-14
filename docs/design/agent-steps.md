@@ -575,7 +575,12 @@ Console 焦点：
 | Alt+R | 不采用 | 已被 `keymap.rs:810` 占用 |
 | Ctrl+O（备用候选） | 不采用 | 已被某个 `ActionId` 占用。改绑会破坏用户已有的习惯和 keybinding 配置；为焦点切换去重排现有绑定不值得 |
 
-需要配套的改动：`src/keys.rs` 的 `KeySpec` 解析目前不认 `f2`（不认任何 F 键）。要扩展为能解析 `f1`–`f12`，这样焦点切换键也能和其他键一样在配置里被改绑，默认值为 `f2`。新增一个 `ActionId::FocusToggle`（名字待定），不要把 F2 硬编码在 keymap 里。
+需要配套的改动（**已定：F2 为默认值，可在热键设置里改绑**）：
+
+- `src/keys.rs` 的 `KeySpec` 目前不认任何 F 键。`FromStr` 和 `Display` **都要**扩展为支持 `f1`–`f12`（解析不区分大小写，显示为小写 `f2`），否则改绑后写回 `settings.toml` 或在菜单里显示时会出错。
+- 在 `ActionId` 枚举（`src/keys.rs:15`）新增 `ActionId::FocusSwitch`，序列化名 `focus_switch`，`label()` 为 "Switch focus: console / agent panel"；加入 `all()`；`KeyBindings::default()`（`src/keys.rs:162`）默认绑定 `f2`。不要把 F2 硬编码在 keymap 里。
+- 因为 `build_keybindings_menu`（`src/mode/tui.rs:310`）和 `/hotkeys` 都遍历 `ActionId::all()`，`FocusSwitch` 会**自动**出现在 /settings → Keybindings 和 `/hotkeys` 里；在菜单里按 Enter 经 `capture_key_for`（`keymap.rs:376`）捕获新键，写入 `settings.toml` 的 `[keybindings]`。无需为它单独写设置界面。
+- 首次打开面板时在状态行提示一次「F2 切换焦点，可以在 /settings → Keybindings 中修改」。提示里的键名取 `FocusSwitch` 当前实际绑定的 `KeySpec` 的 `Display`，不写死 F2；本文其余处写的「F2」也都指这个绑定。
 
 ### 4.5 鼠标：列为可选后续
 
@@ -596,6 +601,7 @@ Console 焦点：
 | `d` | Time 中切换 span 细节；在其他 tab 中无效果 |
 | **Esc** | **只关闭面板，绝不中断任务**。关闭后焦点回到 Console |
 | F2 | 焦点切到 Console，面板保持打开 |
+| `[` / `]` | 切到上一个 / 下一个 agent（循环），保持当前 tab，滚动重置到底部（§4.12） |
 | 其他可打印字符 | 不进入输入框；状态行提示「F2 回控制台输入」，2 秒后消失 |
 | Ctrl+C | 保持全局语义（与 Console 焦点下相同） |
 
@@ -620,12 +626,11 @@ Console 焦点：
 
 | 场景 | 焦点 | 理由 |
 |------|------|------|
-| `/agents <id>` 打开面板 | **Panel** | 用户刚刚主动要求看它，下一步最可能的是切 tab、滚动、展开；按 Esc 也正好就是关面板 |
-| 面板自动打开（如果有：例如派发 agent 后自动弹出、或 watchdog 提示时） | **Console** | 用户没有要求，可能正在输入或想按 Esc 中断。抢走焦点会让 Esc 突然变成关面板，打断输入。只在标题里提示「F2 进入面板」 |
-| 面板已打开时再次执行 `/agents <id>` | Panel，并切换到该 agent | 和首次打开一致 |
+| `/agents <id>` 或 picker 打开面板 | **Panel** | 用户刚刚主动要求看它，下一步最可能的是切 tab、滚动、展开；按 Esc 也正好就是关面板 |
+| 面板已打开时再次执行 `/agents <id>` | Panel，在原面板内切换到该 agent（§4.12） | 和首次打开一致 |
 | 关闭面板（Esc、`/agents close-panel`、agent 列表变空） | Console | 面板不在了，焦点没有其他去处 |
 
-是否存在「自动打开」需要实现者确认（本稿未核对代码）；如果目前没有，这一行只作为以后加自动打开时的约束。
+规则只有一条：**打开面板时焦点给 Panel，关闭后焦点回 Console**。已核实打开面板只有 `OpenAgentPanel` 一个入口（来自 `/agents <id>` 或 picker），不存在自动打开，本设计也不新增自动打开。
 
 ### 4.9 关闭命令：`/agents close-panel`
 
@@ -652,14 +657,25 @@ Console 焦点：
 | 位置 | 改动 |
 |------|------|
 | `src/mode/tui/keymap.rs` 约 513–560 行 | 条件改为「面板打开且 `focus == Panel`」；加入 §4.6 的全部键；Esc 分支只关面板 |
-| `src/keys.rs` `KeySpec` | 解析 `f1`–`f12` |
-| `ActionId` | 新增焦点切换，默认绑定 `f2` |
-| 面板状态（`agent_panel.rs`） | 新增 `focus` 字段；打开 / 关闭时按 §4.8 设置 |
+| `src/keys.rs` `KeySpec` | `FromStr` 与 `Display` 都支持 `f1`–`f12` |
+| `src/keys.rs` `ActionId` | 新增 `FocusSwitch`（`focus_switch`，label "Switch focus: console / agent panel"），加入 `all()`，`KeyBindings::default()` 绑定 `f2`；自动进入 /settings → Keybindings 与 `/hotkeys`（§4.4） |
+| 面板状态（`agent_panel.rs`） | 新增 `focus` 字段；打开 / 关闭时按 §4.8 设置；记录首次打开提示是否已显示；当前 agent 的切换（§4.12） |
+| `src/mode/tui/dock_layout.rs:304` `open_agent_panel` | 面板已打开时不再先 close 再 open，改为原地切换 agent（§4.12） |
 | `draw_split` / `draw_panel` / dock / 输入框 | 按焦点画边框、标题和变暗效果（§4.3） |
 | `commands/agents.rs` | `close-panel`；`close` 作为隐藏别名并给出提示；更新 `AGENTS_USAGE` |
 | `submit.rs` | 在 classify 阶段把 `/agent` 归一化为 `/agents` |
 
 测试要点（实现阶段写，本稿不跑）：Panel 焦点 + streaming 时按 Esc 只关面板，任务继续运行；Console 焦点下按 Esc 能中断；Panel 焦点下按可打印字符，输入框保持为空；`/agent close-panel` 与 `/agents close-panel` 效果相同；`/agents close` 能关面板并给出提示。
+
+### 4.12 多 agent 切换
+
+多个 agent 同时运行时，**只用一个面板，在面板里切换 agent**。不做多面板，也不做 Overview tab。不做多面板的理由：终端宽度不够；焦点会从 2 个变成 N 个，Esc 的含义又会变模糊。
+
+- **标题**：`◀ a3 Curie ● running · 2/4 ▶`。顺序：先列运行中的（按启动时间），再列已结束的（按结束时间倒序）；复用 `agent_detail::collect_rows`（`src/mode/agent_detail.rs:263`）和 `order_rows`（同文件 291 行），不另写排序。
+- **按键**：Panel 焦点下 `[` 切到上一个 agent，`]` 切到下一个，循环切换；切换时保持当前 tab，滚动位置重置到底部（live）。Console 焦点下这两个键不生效（照常输入字符）。已 grep 确认 `keymap.rs` 和 `agent_panel.rs` 里 `[`、`]` 未被占用。
+- **`/agents <id>`**：面板已打开时直接在原面板里切到该 agent，不重建 alternate screen。现在的 `open_agent_panel`（`src/mode/tui/dock_layout.rs:304`）会先 close 再 open，要改成原地切换。
+- **状态变化不抢显示**：任何 agent 启动或结束都不会自动切换当前显示的 agent，只更新标题里的 `2/4` 和状态。所看 agent 结束后面板保持不动，由用户自己按 `]` 切走。
+- **底部提示**加上 `[ ] agent`，例如 `Tab tab · [ ] agent · F2 console · Esc close`。
 
 ## 限制与决定（第 4 节）
 
@@ -669,10 +685,11 @@ Console 焦点：
 | D14 | 切换键 F2，可经 `KeySpec` 改绑 | 全仓库没有处理任何 F 键；Ctrl+] 解析不可靠；Alt+←/→ 会和按词移动冲突；Alt+R、Ctrl+O 已被占用 |
 | D15 | Panel 焦点下 Esc 只关面板 | 本节要解决的核心问题 |
 | D16 | Ctrl+C 在两种焦点下都保持全局语义 | 逃生键只能有一种含义 |
-| D17 | 主动打开时焦点给 Panel，自动打开时焦点留在 Console | 主动打开的用户想操作面板；自动打开不应改变 Esc 的含义 |
+| D17 | 打开面板时焦点给 Panel，关闭后回 Console；不自动打开 | 打开面板的唯一入口是用户主动的 `/agents <id>` 或 picker，用户想操作面板 |
 | D18 | 不做鼠标捕获 | 会破坏终端原生的选中复制 |
 | D19 | `close` 改名为 `close-panel`，旧名保留一个版本作隐藏别名 | 名字说清对象；给用户一个过渡期 |
 | D20 | `/agent` 在 classify 阶段归一化为 `/agents`，不进补全 | 只用来容错，不让补全菜单变长 |
+| D20a | 多 agent 只用一个面板，Panel 焦点下 `[` / `]` 循环切换；状态变化不自动切换（§4.12） | 终端宽度不够放多面板；焦点从 2 个变成 N 个会让 Esc 的含义再度模糊 |
 
 ## 5. 后台 job
 
@@ -757,7 +774,7 @@ worker 在子进程里跑，它的 `JobManager` 不在本进程，`views()` 拿�
   - agent 面板 Live tab：运行中的 job 显示在当前 step 卡片下方，例如 `⚙ j-5521 running 2m10s`（§3.2 已预留）。
   - agent 面板 Time tab：job 作为单独一条 lane，与 step 的总条对齐。
   - `/jobs` 底部一行汇总：`workers: a3 1 running · a5 0`，只统计正在运行的 worker。
-- worker 的 job 不能从 TUI 单独取消：结束 worker 进程本身（走现有的 agent 取消途径）会连带结束它的 job。
+- worker 的 job 不能从 TUI 单独取消：结束 worker 进程本身（`/agents stop <id|name-prefix|all>`）会连带结束它的 job。
 
 ### 5.8 其他值得加的命令
 
@@ -909,20 +926,22 @@ systemone 响应里取 `answers.next_kind.choice` 和 `confidence`，与标签�
 | M5 | 候选规则、`nanopi stats steps`、`--jev` 导出、`/agents steps` | M3、M4（第 6 步改 Steps tab） | 不与 M4 并行（同写 Steps tab）；可与 M2 并行 |
 | M6 | 影子模式 | M5 | 否 |
 
-写入范围：M1 写 `keymap.rs`、`keys.rs`、`agent_panel.rs`、`commands/agents.rs`、`submit.rs`；M2 写 `tool/job.rs`、新 `commands/jobs.rs`、状态条；M3 写 `agent/loop_/stream.rs`、step writer、`stats/tool_durations.rs`、`main.rs`。三者唯一的交叉是 `submit.rs`（M1 加别名，M2 加 `/jobs` 补全）和 `main.rs`/`commands` 注册表，冲突仅限相邻的几行，按合并顺序 rebase 即可；若要严格不重叠，M2 的补全改动放到 M1 合并之后。
+写入范围：M1 写 `keymap.rs`、`keys.rs`、`agent_panel.rs`、`dock_layout.rs`、`commands/agents.rs`、`submit.rs`；M2 写 `tool/job.rs`、新 `commands/jobs.rs`、状态条；M3 写 `agent/loop_/stream.rs`、step writer、`stats/tool_durations.rs`、`main.rs`。三者唯一的交叉是 `submit.rs`（M1 加别名，M2 加 `/jobs` 补全）和 `main.rs`/`commands` 注册表，冲突仅限相邻的几行，按合并顺序 rebase 即可；若要严格不重叠，M2 的补全改动放到 M1 合并之后。
 
 ### 7.2 M1：焦点模型与 F2
 
-- **用户感受**：Panel 焦点下按 Esc 只关面板，不再误中断任务；F2 在面板和输入框之间切换，边框和提示说明焦点在哪；`/agent` 打错也能用。
-- **改动文件**：`src/keys.rs`（`KeySpec`、`ActionId`）、`src/mode/tui/keymap.rs`、`agent_panel.rs`、`draw_split` / `draw_panel` 所在的绘制模块、`src/mode/tui/commands/agents.rs`、`submit.rs`。
-- **步骤**（6 步）：
-  1. `KeySpec` 解析 `f1`–`f12`；新增焦点切换的 `ActionId`，默认 `f2`。
-  2. 面板状态加 `focus`；按 §4.8 设置打开 / 关闭时的焦点。
+- **用户感受**：Panel 焦点下按 Esc 只关面板，不再误中断任务；F2 在面板和输入框之间切换，可在 /settings → Keybindings 改绑，边框和提示说明焦点在哪；多个 agent 在同一个面板里用 `[` / `]` 切换；`/agent` 打错也能用。
+- **改动文件**：`src/keys.rs`（`KeySpec`、`ActionId`）、`src/mode/tui/keymap.rs`、`agent_panel.rs`、`src/mode/tui/dock_layout.rs`、`draw_split` / `draw_panel` 所在的绘制模块、`src/mode/tui/commands/agents.rs`、`submit.rs`。
+- **步骤**（8 步）：
+  1. `KeySpec` 的 `FromStr` / `Display` 支持 `f1`–`f12`；新增 `ActionId::FocusSwitch`（`focus_switch`），默认 `f2`，经 `all()` 自动进入 /settings → Keybindings 与 `/hotkeys`（§4.4）。
+  2. 面板状态加 `focus`；按 §4.8 设置打开 / 关闭时的焦点；首次打开时提示一次切换键与改绑位置，键名取当前绑定。
   3. `keymap.rs` 513–560 行的截获条件改为「面板打开且 `focus == Panel`」，实现 §4.6、§4.7 两张表。
   4. 按焦点绘制边框、`● focus` 标题、变暗和输入框提示（§4.3）。
-  5. `close-panel`；`close` 作为隐藏别名并提示；更新 `AGENTS_USAGE`。
-  6. classify 阶段的 `ALIASES` 表，`/agent` → `/agents`。
-- **测试**：T1 Panel 焦点 + streaming 时 Esc 只关面板，任务继续；T2 Console 焦点 Esc 中断；T3 Panel 焦点下可打印字符不进入输入框；T4 F2 往返切换；T5 `KeySpec` 解析 `f2` / `F12`，拒绝 `f13`；T6 `/agent close-panel` 与 `/agents close-panel` 等价；T7 `/agents close` 关闭面板并提示新名字；T8 `/agent` 不出现在补全里。
+  5. 面板内切换 agent（§4.12）：标题 `◀ … 2/4 ▶`、`[` / `]`、底部提示 `[ ] agent`；状态变化不自动切换。
+  6. `open_agent_panel`（`dock_layout.rs:304`）在面板已打开时原地切换 agent，不再 close 再 open。
+  7. `close-panel`；`close` 作为隐藏别名并提示；更新 `AGENTS_USAGE`。
+  8. classify 阶段的 `ALIASES` 表，`/agent` → `/agents`。
+- **测试**：T1 Panel 焦点 + streaming 时 Esc 只关面板，任务继续；T2 Console 焦点 Esc 中断；T3 Panel 焦点下可打印字符不进入输入框；T4 F2 往返切换；T5 `KeySpec` 解析 `f2` / `F12`，拒绝 `f13`，且 `Display` 往返一致；T6 `/agent close-panel` 与 `/agents close-panel` 等价；T7 `/agents close` 关闭面板并提示新名字；T8 `/agent` 不出现在补全里；T9 在 Keybindings 菜单里重绑 `FocusSwitch` 后新键生效、旧键失效；T10 `[` / `]` 循环切换 agent 且保持当前 tab；T11 面板已打开时执行 `/agents <id>`，在原面板内切换、不重新打开；T12 另一个 agent 启动或结束时，当前显示的 agent 不变。
 - **风险**：部分终端（tmux 旧配置、某些 SSH 客户端）不上报 F2——可改绑缓解，在 `/help` 里写明；面板外的键行为被意外改变——T2 覆盖。
 
 ### 7.3 M2：`/jobs` 与指示器
@@ -999,7 +1018,7 @@ systemone 响应里取 `answers.next_kind.choice` 和 `confidence`，与标签�
 
 ## 限制与决定（全文）
 
-第 1–4 节的 D1–D20 保持不变，下面补充第 5–6 节的决定，并汇总全文最关键的几条。
+第 1–4 节的 D1–D20a 见各节（D17 已按用户决定改写，D20a 为新增），下面补充第 5–6 节的决定，并汇总全文最关键的几条。
 
 | # | 决定 | 理由 |
 |---|------|------|
@@ -1012,12 +1031,12 @@ systemone 响应里取 `answers.next_kind.choice` 和 `confidence`，与标签�
 | D27 | `--jev` 导出的 state 不含模型名、命令、路径、thinking；标签分文件 | 学「局面」而不是「模型」；避免答案泄漏和隐私外流 |
 | D28 | 影子模式默认关闭，只记录不决策；切换开关另行设计 | 先拿到一致率证据再谈切换 |
 
-全文关键决定汇总：切换键 F2（D14）；主动打开时默认焦点给 Panel（D17）；`close` → `close-panel`，旧名保留一个版本（D19）；命令标签仅存内存（D22）；thinking 原文存 `thinking.jsonl`，不进 transcript（D4）；并行 batch 记为一个 step（D1）。
+全文关键决定汇总：切换键 F2，可在 /settings → Keybindings 改绑（D14）；打开面板时焦点给 Panel，不自动打开（D17）；多 agent 在一个面板内用 `[` / `]` 切换（D20a）；`close` → `close-panel`，旧名保留一个版本（D19）；命令标签仅存内存（D22）；thinking 原文存 `thinking.jsonl`，不进 transcript（D4）；并行 batch 记为一个 step（D1）。
 
-待用户拍板（最多 5 条）：
+已定（原待用户拍板的 5 条）：
 
-1. **F2 是否可接受**：部分终端 / tmux 配置不上报 F 键。是否需要在首次打开面板时提示改绑方法？
-2. **自动打开面板**：§4.8 假设存在自动打开场景，未对照代码核实；若不存在，是否删掉这一分支？
-3. **`thinking.jsonl` 的保留期**：随归档永久保存，还是与 spill 一样定期清理（例如 30 天）？
-4. **M4 删除旧 tab**：是一次性删除，还是保留一个版本的隐藏开关回到旧布局？
-5. **影子模式的 systemone endpoint**：用哪个部署，是否允许在 office 账号下默认开启？
+1. **F2 是否可接受**：已定。默认 F2；`ActionId::FocusSwitch` 自动进入 /settings → Keybindings 与 `/hotkeys`，可改绑；首次打开面板时提示一次，键名按当前绑定显示（§4.4）。
+2. **自动打开面板**：已定。不自动打开；已核实只有 `OpenAgentPanel` 一个入口，§4.8 与 D17 的自动打开分支已删除。
+3. **`thinking.jsonl` 的保留期**：已定。跟随 agent 归档一起清理（`/agents clean --older`），不单独设保留期。
+4. **M4 删除旧 tab**：已定。一次性替换，不保留切回旧布局的开关。
+5. **影子模式的 systemone endpoint**：已定。用哪个部署到 M6 再定；在此之前默认关闭（与 D28 一致）。
