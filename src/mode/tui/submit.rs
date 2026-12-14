@@ -255,7 +255,10 @@ pub(super) fn submit_or_chat(app: &App, text: &str) -> KeyAction {
     }
     let known = known_command_names(app);
     let known: Vec<&str> = known.iter().map(String::as_str).collect();
-    let t = match classify_submission(t, &known) {
+    // Aliases are resolved before classification, so `/agent …` is judged
+    // (and refused or sent) exactly like `/agents …`.
+    let t = apply_aliases(t);
+    let t = match classify_submission(&t, &known) {
         // Never reaches the agent, so it cannot enter the transcript.
         SlashVerdict::Unknown { word, suggestion } => {
             return KeyAction::UnknownCommand { word, suggestion };
@@ -308,6 +311,29 @@ pub(super) fn split_inline_goal(text: &str) -> Option<(String, String)> {
 /// names and forwarded the other fourteen to the model as chat text.
 pub(super) fn slash_line(input: &str) -> &str {
     input.lines().next().unwrap_or("").trim_start()
+}
+
+/// Command aliases: `(alias, command)`, bare names. An alias is rewritten to
+/// its command before anything else looks at the line, so the argument
+/// parser, usage text and palette behave exactly as for the real name. They
+/// are deliberately not palette rows (design §4.10): the menu stays short
+/// and an alias is for forgiving a typo, not for recommending.
+pub(super) const ALIASES: &[(&str, &str)] = &[("agent", "agents")];
+
+/// `line` with a leading aliased command word replaced by the real one.
+/// Anything that is not `/<alias>` followed by end or whitespace is returned
+/// unchanged.
+pub(super) fn apply_aliases(line: &str) -> std::borrow::Cow<'_, str> {
+    let lead = line.len() - line.trim_start().len();
+    let rest = &line[lead..];
+    if let Some(after) = rest.strip_prefix('/') {
+        let word_end = after.find(char::is_whitespace).unwrap_or(after.len());
+        let (word, tail) = after.split_at(word_end);
+        if let Some((_, real)) = ALIASES.iter().find(|(a, _)| *a == word) {
+            return std::borrow::Cow::Owned(format!("{}/{real}{tail}", &line[..lead]));
+        }
+    }
+    std::borrow::Cow::Borrowed(line)
 }
 
 // Account subcommands that already name EXACTLY ONE required account id.
@@ -529,7 +555,8 @@ pub(super) fn sync_palette(app: &mut App) {
         return;
     }
     let full = app.input.as_string();
-    let first_line = slash_line(&full);
+    let first_line = apply_aliases(slash_line(&full));
+    let first_line = first_line.as_ref();
     // A filesystem path is not a command. `slash_line` trims, so the
     // pasted line `␣/tmp/nexusterm-paste-….png` used to read as a
     // `/tmp/…` command here: the palette opened with filter

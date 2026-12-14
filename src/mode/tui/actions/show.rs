@@ -10,6 +10,7 @@ pub(in crate::mode::tui) async fn show_actions(
 ) -> Result<()> {
     match action {
         KeyAction::ShowHotkeys => {
+            let focus_key = focus_key_label(app);
             let hotkey_lines: &[(&str, &str)] = &[
                 ("Enter", "submit prompt"),
                 ("Shift+Enter", "insert newline (multi-line input)"),
@@ -33,6 +34,24 @@ pub(in crate::mode::tui) async fn show_actions(
                 ),
                 ("/", "open slash-command palette"),
             ];
+            // The agent panel's focus key is rebindable, so its row is built
+            // from the live binding. Some terminals never report F-keys;
+            // rebind it in /settings → Keybindings then.
+            let panel_lines: [(String, &str); 2] = [
+                (
+                    focus_key,
+                    "agent panel open: switch focus console / panel (rebind in /settings)",
+                ),
+                (
+                    "Esc (panel)".to_string(),
+                    "with the panel focused: close it, never interrupts the turn; [ ] switch agent",
+                ),
+            ];
+            let hotkey_lines: Vec<(&str, &str)> = hotkey_lines
+                .iter()
+                .copied()
+                .chain(panel_lines.iter().map(|(k, d)| (k.as_str(), *d)))
+                .collect();
             insert_line(
                 term,
                 Line::from(vec![Span::styled(

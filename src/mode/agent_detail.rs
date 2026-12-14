@@ -286,6 +286,28 @@ pub fn collect_rows(snapshot: &[AgentEntry], now: Instant) -> Vec<AgentRow> {
     rows
 }
 
+/// Agent ids in the picker's order ([`order_rows`]) without reading any
+/// file: ordering needs only id, state and finish time, so this is cheap
+/// enough for the UI tick and every redraw. Used by the panel's `[` / `]`.
+pub fn order_ids(snapshot: &[AgentEntry], now: Instant) -> Vec<String> {
+    let mut rows: Vec<AgentRow> = snapshot
+        .iter()
+        .map(|e| {
+            let end = e.finished.unwrap_or(now);
+            build_row(
+                &e.id,
+                e.state,
+                end.saturating_duration_since(e.started).as_secs(),
+                e.finished
+                    .map(|f| now.saturating_duration_since(f).as_secs()),
+                "",
+            )
+        })
+        .collect();
+    order_rows(&mut rows);
+    rows.into_iter().map(|r| r.id).collect()
+}
+
 /// Running and queued agents first (oldest first, so ids ascend), then the
 /// finished ones, most recently finished first.
 pub fn order_rows(rows: &mut [AgentRow]) {

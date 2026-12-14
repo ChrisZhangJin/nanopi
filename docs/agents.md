@@ -290,11 +290,16 @@ a turn is streaming.
 
   `PgUp`/`PgDn` scroll whatever is shown (on a Mac keyboard those are
   <kbd>Fn</kbd>+<kbd>↑</kbd>/<kbd>↓</kbd>), `Shift+↑`/`Shift+↓` page and
-  `Home`/`End` jump to the top/bottom. The `Shift`/`Home`/`End` keys act only
-  while the panel is open **and the prompt is empty**, so input history
-  (plain `↑`/`↓`), the cursor in typed text and the account/wizard forms are
-  untouched. `Esc` on an empty prompt or `/agents close` closes the panel.
-  Input still goes to the orchestrator.
+  `Home`/`End` jump to the top/bottom. The panel has a focus: opening it
+  gives the keyboard to the panel (double border, `● focus` in the title,
+  the input box shows no cursor). While the panel is focused `Esc` only
+  closes it — it never interrupts a running turn — and `[` / `]` switch to the
+  previous / next agent in the same panel. <kbd>F2</kbd> (rebindable in
+  `/settings` → Keybindings as "Switch focus") returns the keyboard to the
+  prompt, where every key behaves as without a panel. `/agents close-panel`
+  (hidden old spelling: `/agents close`) also closes it, and `/agent` is
+  accepted as an alias of `/agents`. Some terminals never report F-keys;
+  rebind the key then.
 - **`/agents list`** lists all agents in this run under `── active ──`
   (running or queued) and `── finished ──`. Each appears once, with its ID,
   codename if present, state, elapsed time, and a short task label. Known

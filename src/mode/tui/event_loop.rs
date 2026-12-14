@@ -347,6 +347,10 @@ pub(super) async fn run_app(
                 // Deterministic watchdog over every live agent.
                 let watch_wrote_scrollback = poll_watchdog(term, app, &agent_slot, idle)?;
                 poll_agent_timelines(app, &registry_snapshot);
+                if app.panel_note_until.is_some_and(|t| std::time::Instant::now() >= t) {
+                    app.panel_note_until = None;
+                    app.status_note = None;
+                }
                 // The live agent panel follows its agent's transcript.
                 if let Some(p) = app.agent_panel.as_mut() {
                     let snap = crate::agent_registry::global().map(|r| r.snapshot()).unwrap_or_default();
@@ -408,6 +412,7 @@ pub(super) async fn run_app(
                     Some(Ok(Event::Paste(s))) if app.account_panel.is_some() => {
                         if let Some(p) = app.account_panel.as_mut() { p.paste(&s); }
                     }
+                    Some(Ok(Event::Paste(_))) if app.agent_panel.is_some() && app.agent_focus == crate::mode::agent_panel::Focus::Panel => {}
                     Some(Ok(Event::Paste(s))) if app.base_confirm.is_none() && app.profile_delete.is_none() && app.backup_import.is_none() => {
                         paste_into_input(app, &s);
                         sync_palette(app);

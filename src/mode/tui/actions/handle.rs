@@ -184,6 +184,14 @@ pub(in crate::mode::tui) async fn handle_action(
         }
         KeyAction::OpenAgentPanel(id) => open_agent_panel(term, app, &id)?,
         KeyAction::CloseAgentPanel => close_agent_panel(term, app)?,
+        KeyAction::CloseAgentPanelLegacy => {
+            close_agent_panel(term, app)?;
+            dim_line(
+                term,
+                "  `/agents close` was renamed to `/agents close-panel`; the old name goes away next release",
+            )?;
+        }
+        KeyAction::CycleAgentPanel(delta) => cycle_agent_panel(term, app, delta)?,
         KeyAction::ScrollAgentPanel(pages) => {
             if let Some(p) = app.agent_panel.as_mut() {
                 p.view.scroll(pages);

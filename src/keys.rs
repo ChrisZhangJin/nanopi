@@ -20,6 +20,7 @@ pub enum ActionId {
     NewlineInInput,
     OpenSlashPalette,
     OpenSettings,
+    FocusSwitch,
 }
 
 impl ActionId {
@@ -32,6 +33,7 @@ impl ActionId {
             ActionId::NewlineInInput,
             ActionId::OpenSlashPalette,
             ActionId::OpenSettings,
+            ActionId::FocusSwitch,
         ]
     }
 
@@ -44,6 +46,7 @@ impl ActionId {
             ActionId::NewlineInInput => "Insert newline in input",
             ActionId::OpenSlashPalette => "Open slash-command palette",
             ActionId::OpenSettings => "Open settings menu",
+            ActionId::FocusSwitch => "Switch focus: console / agent panel",
         }
     }
 }
@@ -60,6 +63,15 @@ pub enum KeySpecParseError {
     UnknownKey(String),
     #[error("empty key spec")]
     Empty,
+}
+
+/// `f1`..`f12` (already lowercased) -> function-key number.
+fn parse_fkey(s: &str) -> Option<u8> {
+    let n = s.strip_prefix('f')?;
+    if n.is_empty() || n.starts_with('0') || !n.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    n.parse::<u8>().ok().filter(|n| (1..=12).contains(n))
 }
 
 impl std::str::FromStr for KeySpec {
@@ -97,6 +109,7 @@ impl std::str::FromStr for KeySpec {
             "end" => KeyCode::End,
             "pageup" | "pgup" => KeyCode::PageUp,
             "pagedown" | "pgdn" => KeyCode::PageDown,
+            f if parse_fkey(f).is_some() => KeyCode::F(parse_fkey(f).unwrap()),
             single if single.chars().count() == 1 => KeyCode::Char(single.chars().next().unwrap()),
             other => return Err(KeySpecParseError::UnknownKey(other.to_string())),
         };
@@ -133,6 +146,7 @@ impl fmt::Display for KeySpec {
             KeyCode::PageUp => "pageup".into(),
             KeyCode::PageDown => "pagedown".into(),
             KeyCode::Char(c) => c.to_ascii_lowercase().to_string(),
+            KeyCode::F(n) => format!("f{n}"),
             other => format!("{:?}", other).to_lowercase(),
         };
         parts.push(key_str);
@@ -200,6 +214,13 @@ impl KeyBindings {
             ActionId::OpenSlashPalette,
             KeySpec {
                 code: KeyCode::Char('/'),
+                mods: KeyModifiers::NONE,
+            },
+        );
+        map.insert(
+            ActionId::FocusSwitch,
+            KeySpec {
+                code: KeyCode::F(2),
                 mods: KeyModifiers::NONE,
             },
         );

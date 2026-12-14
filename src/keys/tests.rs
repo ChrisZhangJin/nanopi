@@ -194,3 +194,44 @@ fn overrides_report_only_diffs() {
     assert_eq!(ov.len(), 1);
     assert!(ov.contains_key(&ActionId::OpenSettings));
 }
+
+/// T5: f1..f12 parse (case-insensitive), f0/f13 are rejected, and
+/// Display round-trips.
+#[test]
+fn keyspec_function_keys_parse_and_roundtrip() {
+    assert_eq!("f2".parse::<KeySpec>().unwrap().code, KeyCode::F(2));
+    assert_eq!("F12".parse::<KeySpec>().unwrap().code, KeyCode::F(12));
+    assert_eq!("F1".parse::<KeySpec>().unwrap().code, KeyCode::F(1));
+    for bad in ["f0", "f13", "f02", "f", "f-1", "f1x", "f99", "f256"] {
+        // "f" alone is the plain character key, everything else is junk.
+        if bad == "f" {
+            assert_eq!("f".parse::<KeySpec>().unwrap().code, KeyCode::Char('f'));
+        } else {
+            assert!(bad.parse::<KeySpec>().is_err(), "{bad} should be rejected");
+        }
+    }
+    for n in 1..=12u8 {
+        let k: KeySpec = format!("F{n}").parse().unwrap();
+        assert_eq!(k.to_string(), format!("f{n}"));
+        assert_eq!(k.to_string().parse::<KeySpec>().unwrap(), k);
+    }
+    let k: KeySpec = "ctrl+f5".parse().unwrap();
+    assert_eq!(k.to_string(), "ctrl+f5");
+}
+
+#[test]
+fn focus_switch_defaults_to_f2_and_is_listed() {
+    let kb = KeyBindings::default();
+    assert!(ActionId::all().contains(&ActionId::FocusSwitch));
+    assert_eq!(kb.get(ActionId::FocusSwitch).unwrap().to_string(), "f2");
+    assert!(kb.matches(
+        ActionId::FocusSwitch,
+        KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE)
+    ));
+    assert_eq!(
+        ActionId::FocusSwitch.label(),
+        "Switch focus: console / agent panel"
+    );
+    let j = serde_json::to_string(&ActionId::FocusSwitch).unwrap();
+    assert_eq!(j, "\"focus_switch\"");
+}

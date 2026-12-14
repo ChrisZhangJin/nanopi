@@ -3,7 +3,7 @@ use crate::mode::tui::*;
 /// `/agents` usage line, shown on any bad/missing argument (T-02-19:
 /// strict parse, anything unrecognized deletes and stops nothing).
 pub(in crate::mode::tui) const AGENTS_USAGE: &str = "Usage: /agents | /agents <id> | \
-/agents list | /agents close | /agents stop <id|name-prefix|all> | /agents continue <id|name> [message] | \
+/agents list | /agents close-panel | /agents stop <id|name-prefix|all> | /agents continue <id|name> [message] | \
 /agents merge <id|name> | /agents resolve <id|name> | /agents clean [--older <days> | --keep <n>]";
 
 /// `/sessions` usage line, shown on any bad argument (strict parse:
@@ -91,8 +91,11 @@ pub(in crate::mode::tui) enum AgentsCmd {
     Panel(String),
     Stop(AgentStopTarget),
     Clean(crate::archive::CleanMode),
-    /// `/agents close`: close the live panel.
-    Close,
+    /// `/agents close-panel`: close the live panel.
+    ClosePanel,
+    /// `/agents close`, the pre-rename spelling (hidden: not in the usage
+    /// line or the palette). Closes the panel and says what it was renamed to.
+    CloseLegacy,
     /// `/agents continue <agent> [message]`: continue an agent that ended
     /// (a limit, a failure, done) with its context, or add the message
     /// to the brief of one still running.
@@ -120,8 +123,12 @@ pub(in crate::mode::tui) fn parse_agents_args(arg: &str) -> Result<AgentsCmd, St
             None => Ok(AgentsCmd::Panel(id.to_lowercase())),
             Some(_) => Err(AGENTS_USAGE.to_string()),
         },
+        Some("close-panel") => match parts.next() {
+            None => Ok(AgentsCmd::ClosePanel),
+            Some(_) => Err(AGENTS_USAGE.to_string()),
+        },
         Some("close") => match parts.next() {
-            None => Ok(AgentsCmd::Close),
+            None => Ok(AgentsCmd::CloseLegacy),
             Some(_) => Err(AGENTS_USAGE.to_string()),
         },
         Some("continue") | Some("resume") => match parts.next() {

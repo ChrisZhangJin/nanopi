@@ -68,7 +68,7 @@ fn to_tab(v: &mut PanelView, target: Tab) {
 
 fn draw_text(v: &PanelView, area: Rect) -> String {
     let mut buf = Buffer::empty(area);
-    draw_panel(&mut buf, area, v, Instant::now());
+    draw_panel(&mut buf, area, v, Instant::now(), &ctx());
     text(&buf, area)
 }
 
@@ -328,13 +328,13 @@ fn panel_follows_the_transcript_and_says_it_is_read_only() {
     assert!(v.refresh(None));
     assert!(!v.refresh(None), "unchanged file is not re-read");
     let mut buf = Buffer::empty(area);
-    draw_panel(&mut buf, area, &v, Instant::now());
+    draw_panel(&mut buf, area, &v, Instant::now(), &ctx());
     let s = text(&buf, area);
     assert!(s.contains("step 29") && !s.contains("step 0 "), "{s}");
     // PgUp shows older lines; PgDn returns to the live tail.
     v.scroll(1);
     let mut buf = Buffer::empty(area);
-    draw_panel(&mut buf, area, &v, Instant::now());
+    draw_panel(&mut buf, area, &v, Instant::now(), &ctx());
     assert!(!text(&buf, area).contains("step 29"));
     v.scroll(-5);
     assert_eq!(v.pages_up(), 0);
@@ -385,11 +385,11 @@ fn scrolling_up_is_capped_at_the_top() {
     to_tab(&mut v, Tab::Activity);
     // 8 rows minus 2 borders = 6 visible: 30 rows give 4 pages above the tail.
     let area = Rect::new(0, 0, 50, 8);
-    draw_panel(&mut Buffer::empty(area), area, &v, Instant::now());
+    draw_panel(&mut Buffer::empty(area), area, &v, Instant::now(), &ctx());
     v.scroll(50);
     assert_eq!(v.pages_up(), 4);
     let mut buf = Buffer::empty(area);
-    draw_panel(&mut buf, area, &v, Instant::now());
+    draw_panel(&mut buf, area, &v, Instant::now(), &ctx());
     assert!(text(&buf, area).contains("step 0"), "the top is reachable");
     v.scroll(-1);
     assert_eq!(v.pages_up(), 3, "one PgDn moves one page");
@@ -404,20 +404,20 @@ fn scrolled_view_stays_put_while_the_agent_writes() {
     let mut v = PanelView::new(&entry(dir.path(), AgentState::Running), None);
     to_tab(&mut v, Tab::Activity);
     let area = Rect::new(0, 0, 50, 8);
-    draw_panel(&mut Buffer::empty(area), area, &v, Instant::now());
+    draw_panel(&mut Buffer::empty(area), area, &v, Instant::now(), &ctx());
     v.scroll(1);
     let mut before = Buffer::empty(area);
-    draw_panel(&mut before, area, &v, Instant::now());
+    draw_panel(&mut before, area, &v, Instant::now(), &ctx());
     write_steps(&t, 45);
     assert!(v.refresh(None));
     let mut after = Buffer::empty(area);
-    draw_panel(&mut after, area, &v, Instant::now());
+    draw_panel(&mut after, area, &v, Instant::now(), &ctx());
     let inner = Rect::new(1, 1, 48, 6);
     assert_eq!(text(&before, inner), text(&after, inner));
     // Back at the bottom it follows the tail again.
     v.scroll(-1);
     let mut live = Buffer::empty(area);
-    draw_panel(&mut live, area, &v, Instant::now());
+    draw_panel(&mut live, area, &v, Instant::now(), &ctx());
     assert!(text(&live, inner).contains("step 44"));
 }
 
@@ -802,4 +802,54 @@ fn tool_expect_line_is_pinned_above_the_content() {
     );
     v.tool_expect = None;
     assert!(!draw_text(&v, area).contains("expected"));
+}
+
+fn ctx() -> PanelCtx {
+    PanelCtx::new(Focus::Panel, "f2", None)
+}
+
+fn draw_with(v: &PanelView, area: Rect, ctx: &PanelCtx) -> (Buffer, String) {
+    let mut buf = Buffer::empty(area);
+    draw_panel(&mut buf, area, v, Instant::now(), ctx);
+    let t = text(&buf, area);
+    (buf, t)
+}
+
+/// Focus is visible without colour: double border + `● focus` when the
+/// panel has the keyboard, plain border and no mark otherwise; the hint
+/// names the live binding.
+#[test]
+fn the_focused_panel_has_a_double_border_a_focus_mark_and_the_bound_key() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("transcript.jsonl"), "").unwrap();
+    let v = PanelView::new(&entry(dir.path(), AgentState::Running), None);
+    let area = Rect::new(0, 0, 160, 10);
+    let (_, s) = draw_with(&v, area, &PanelCtx::new(Focus::Panel, "f6", None));
+    assert!(s.contains("● focus"), "{s}");
+    assert!(s.contains('╔') && s.contains('═'), "{s}");
+    assert!(
+        s.contains("f6 console") && s.contains("Esc close") && s.contains("[ ] agent"),
+        "{s}"
+    );
+    let (_, s) = draw_with(&v, area, &PanelCtx::new(Focus::Console, "f6", None));
+    assert!(!s.contains("● focus") && !s.contains('╔'), "{s}");
+    assert!(s.contains('┌') && s.contains("f6 focus panel"), "{s}");
+    assert!(!s.contains("f2"), "no hard-coded key name: {s}");
+}
+
+/// The title pages through agents as `◀ … · 2/4 ▶`, only with 2 or more.
+#[test]
+fn the_title_shows_the_position_among_agents() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("transcript.jsonl"), "").unwrap();
+    let v = PanelView::new(&entry(dir.path(), AgentState::Running), None);
+    let now = Instant::now();
+    let t = panel_title(&v, now, Some((2, 4)));
+    assert!(
+        t.contains('◀') && t.contains("2/4") && t.contains('▶'),
+        "{t}"
+    );
+    assert!(t.contains("a1"), "{t}");
+    assert_eq!(panel_title(&v, now, Some((1, 1))), title(&v, now));
+    assert_eq!(panel_title(&v, now, None), title(&v, now));
 }

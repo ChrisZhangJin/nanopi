@@ -3960,13 +3960,14 @@ fn picker_lists_live_first_then_finished_and_filters_by_typing() {
     assert!(app.agents_picker.is_none(), "Enter closes the picker");
 }
 
-/// Enter in the picker opens the read-only live panel. While it is
-/// open the keyboard still belongs to the orchestrator: text goes to
-/// the input, PgUp/PgDn only scroll the panel, and Esc on an empty
-/// idle prompt closes it (mid-turn Esc still cancels the turn).
+/// Enter in the picker opens the read-only live panel. Opening gives the
+/// keyboard to the panel (design §4.8); F2 hands it back. Under Console
+/// focus every key behaves as without a panel, under Panel focus the panel
+/// owns the paging keys and Esc only closes it.
 #[test]
-fn picker_enter_opens_the_live_panel_and_keys_stay_with_the_orchestrator() {
+fn picker_enter_opens_the_live_panel_and_focus_decides_who_gets_keys() {
     use crate::agent_registry::AgentState::*;
+    use crate::mode::agent_panel::Focus;
     let (_d, reg, _view) = agents_fixture(&[("one", Running), ("two", Running)]);
     let mut app = mkapp();
     app.agents_picker = open_agents_picker(Some(&reg), std::time::Instant::now()).ok();
@@ -3977,13 +3978,32 @@ fn picker_enter_opens_the_live_panel_and_keys_stay_with_the_orchestrator() {
     }
     assert!(app.agents_picker.is_none());
 
+    // Console focus: the input box and the conversation keep every key.
     app.agent_panel_id = Some("a2".into());
+    app.agent_focus = Focus::Console;
     for c in "hi".chars() {
         interpret_key(&mut app, key(KeyCode::Char(c)));
     }
     assert!(
         matches!(interpret_key(&mut app, key(KeyCode::Enter)), KeyAction::ChatTurn { ref text, .. } if text == "hi")
     );
+    for code in [KeyCode::PageUp, KeyCode::PageDown, KeyCode::Tab] {
+        let got = interpret_key(&mut app, key(code));
+        assert!(
+            !matches!(
+                got,
+                KeyAction::ScrollAgentPanel(_) | KeyAction::SwitchAgentPanelTab
+            ),
+            "Console focus does not claim {code:?}: {got:?}"
+        );
+    }
+
+    // F2 → Panel focus.
+    assert!(matches!(
+        interpret_key(&mut app, key(KeyCode::F(2))),
+        KeyAction::Nothing
+    ));
+    assert_eq!(app.agent_focus, Focus::Panel);
     assert!(matches!(
         interpret_key(&mut app, key(KeyCode::PageUp)),
         KeyAction::ScrollAgentPanel(1)
@@ -3993,8 +4013,7 @@ fn picker_enter_opens_the_live_panel_and_keys_stay_with_the_orchestrator() {
         KeyAction::ScrollAgentPanel(-1)
     ));
     app.status = Status::Streaming;
-    // Tab switches the panel tab mid-stream with an empty prompt; it
-    // never cancels the turn. Esc keeps interrupting the stream.
+    // Tab switches the panel tab mid-stream, even with text in the prompt.
     assert!(matches!(
         interpret_key(&mut app, key(KeyCode::Tab)),
         KeyAction::SwitchAgentPanelTab
@@ -4002,39 +4021,32 @@ fn picker_enter_opens_the_live_panel_and_keys_stay_with_the_orchestrator() {
     assert!(!app.turn_was_cancelled);
     assert!(matches!(
         interpret_key(&mut app, key(KeyCode::Esc)),
-        KeyAction::CancelTurn
-    ));
-    app.status = Status::Idle;
-    assert!(matches!(
-        interpret_key(&mut app, key(KeyCode::Tab)),
-        KeyAction::SwitchAgentPanelTab
-    ));
-    // With text in the prompt Tab is not the panel's.
-    interpret_key(&mut app, key(KeyCode::Char('x')));
-    assert!(!matches!(
-        interpret_key(&mut app, key(KeyCode::Tab)),
-        KeyAction::SwitchAgentPanelTab
-    ));
-    app.input.clear();
-    assert!(matches!(
-        interpret_key(&mut app, key(KeyCode::Esc)),
         KeyAction::CloseAgentPanel
     ));
-    assert!(matches!(parse_agents_args("close"), Ok(AgentsCmd::Close)));
+    assert!(matches!(
+        parse_agents_args("close-panel"),
+        Ok(AgentsCmd::ClosePanel)
+    ));
+    assert!(matches!(
+        parse_agents_args("close"),
+        Ok(AgentsCmd::CloseLegacy)
+    ));
 }
 
-/// The panel's paging keys with an empty prompt: Shift+↑/↓ page and
+/// The panel's paging keys under Panel focus: Shift+↑/↓ page and
 /// Home/End jump to the top/bottom (the Mac-friendly equivalents of
-/// PgUp/PgDn, which keep working). With text in the prompt none of
-/// them scroll — the keys belong to the input again — and plain ↑
-/// still walks the input history.
+/// PgUp/PgDn). They work whatever the prompt holds, because the input box
+/// is not receiving keys then. Under Console focus none of them scroll:
+/// the keys belong to the input again — plain ↑ walks the input history.
 #[test]
-fn panel_paging_keys_and_the_input_box_do_not_collide() {
+fn panel_paging_keys_follow_the_focus_not_the_prompt() {
+    use crate::mode::agent_panel::Focus;
     let mut app = mkapp();
     app.agent_panel_id = Some("a1".into());
+    app.agent_focus = Focus::Panel;
     let shift = |c| KeyEvent::new(c, KeyModifiers::SHIFT);
 
-    // Empty prompt: the new keys page/jump the panel.
+    app.input.insert_str("half a thought");
     assert!(matches!(
         interpret_key(&mut app, key(KeyCode::PageUp)),
         KeyAction::ScrollAgentPanel(1)
@@ -4059,10 +4071,14 @@ fn panel_paging_keys_and_the_input_box_do_not_collide() {
         interpret_key(&mut app, key(KeyCode::End)),
         KeyAction::ScrollAgentPanelBottom
     ));
+    assert_eq!(
+        app.input.as_string(),
+        "half a thought",
+        "Panel focus never edits the prompt"
+    );
 
-    // With text in the prompt the new keys never scroll the panel
-    // (the history is still empty here, so ↑/↓ cannot move it either).
-    app.input.insert_str("half a thought");
+    // Console focus: with text in the prompt the keys never scroll the panel.
+    app.agent_focus = Focus::Console;
     for k in [
         shift(KeyCode::Up),
         shift(KeyCode::Down),
@@ -4077,7 +4093,7 @@ fn panel_paging_keys_and_the_input_box_do_not_collide() {
                     | KeyAction::ScrollAgentPanelTop
                     | KeyAction::ScrollAgentPanelBottom
             ),
-            "a full prompt keeps its keys: {got:?}"
+            "a Console-focused prompt keeps its keys: {got:?}"
         );
     }
     assert_eq!(
@@ -4095,7 +4111,7 @@ fn panel_paging_keys_and_the_input_box_do_not_collide() {
     ));
     assert!(
         app.input.history_position().is_some(),
-        "input history is untouched by the new keys"
+        "input history is untouched under Console focus"
     );
     assert_eq!(app.input.as_string(), "earlier ask");
 }
@@ -4124,6 +4140,7 @@ fn panel_paging_keys_never_reach_the_account_form() {
         error: None,
     });
     app.agent_panel_id = Some("a1".into());
+    app.agent_focus = crate::mode::agent_panel::Focus::Panel;
     let shift = |c| KeyEvent::new(c, KeyModifiers::SHIFT);
 
     // ↓ is the form's own "next field" key: it moves the focus and
@@ -9943,4 +9960,372 @@ fn account_menu_keeps_list_and_mentions_the_panel() {
     for sub in ["list", "show", "add", "edit", "remove", "test", "import"] {
         assert!(ACCOUNT_SUBS.iter().any(|(s, _)| *s == sub), "{sub}");
     }
+}
+
+// ── M1: focus model for the agent panel (design §4, §7.2) ───────────
+
+/// A registry with the given agents (id order a1, a2, …), plus an `App`
+/// whose panel is open on `shown` with Panel focus. The panel's terminal
+/// is headless (`DockBackend` is a sink in tests) and its screen guard is
+/// inert, so nothing touches the real terminal.
+fn panel_fixture(
+    specs: &[(&str, crate::agent_registry::AgentState)],
+    shown: &str,
+) -> (
+    tempfile::TempDir,
+    std::sync::Arc<crate::agent_registry::AgentRegistry>,
+    App,
+    Term,
+) {
+    let (d, reg, _view) = agents_fixture(specs);
+    let mut app = mkapp();
+    let snap = reg.snapshot();
+    let entry = snap.iter().find(|e| e.id == shown).unwrap();
+    let view = crate::mode::agent_panel::PanelView::new(entry, None);
+    app.agent_panel = Some(AgentPanel {
+        term: Terminal::new(DockBackend::new()).unwrap(),
+        view,
+        screen: AgentPanelScreen(false),
+    });
+    app.agent_panel_id = Some(shown.to_string());
+    app.agent_focus = crate::mode::agent_panel::Focus::Panel;
+    (d, reg, app, test_term())
+}
+
+/// T1: with the panel focused, Esc only closes the panel — also while a
+/// turn streams and whatever the prompt holds — and never cancels the turn.
+#[test]
+fn t1_panel_focus_esc_only_closes_the_panel_even_while_streaming() {
+    use crate::mode::agent_panel::Focus;
+    let mut app = mkapp();
+    app.agent_panel_id = Some("a1".into());
+    app.agent_focus = Focus::Panel;
+    for streaming in [true, false] {
+        app.status = if streaming {
+            Status::Streaming
+        } else {
+            Status::Idle
+        };
+        for text in ["", "typed words"] {
+            app.input.clear();
+            app.input.insert_str(text);
+            let got = interpret_key(&mut app, key(KeyCode::Esc));
+            assert!(
+                matches!(got, KeyAction::CloseAgentPanel),
+                "streaming={streaming} input={text:?}: {got:?}"
+            );
+            assert!(!app.turn_was_cancelled);
+        }
+    }
+}
+
+/// T2: with the console focused Esc is exactly what it is without a panel.
+#[test]
+fn t2_console_focus_esc_interrupts_like_without_a_panel() {
+    use crate::mode::agent_panel::Focus;
+    let mut app = mkapp();
+    app.status = Status::Streaming;
+    let without = format!("{:?}", interpret_key(&mut app, key(KeyCode::Esc)));
+    assert_eq!(without, "CancelTurn");
+    let mut app = mkapp();
+    app.status = Status::Streaming;
+    app.agent_panel_id = Some("a1".into());
+    app.agent_focus = Focus::Console;
+    assert!(matches!(
+        interpret_key(&mut app, key(KeyCode::Esc)),
+        KeyAction::CancelTurn
+    ));
+    // Idle, empty prompt: the double-Esc bookkeeping of the console runs.
+    app.status = Status::Idle;
+    assert!(matches!(
+        interpret_key(&mut app, key(KeyCode::Esc)),
+        KeyAction::Nothing
+    ));
+    assert!(app.last_esc_at.is_some(), "console Esc handling ran");
+    // Ctrl+C is not claimed by the panel in either focus.
+    let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+    for focus in [Focus::Console, Focus::Panel] {
+        app.agent_focus = focus;
+        let got = interpret_key(&mut app, ctrl_c);
+        assert!(
+            !matches!(
+                got,
+                KeyAction::CloseAgentPanel | KeyAction::CycleAgentPanel(_)
+            ),
+            "{focus:?}: {got:?}"
+        );
+    }
+}
+
+/// T3: printable keys under Panel focus never reach the input box; the
+/// status note names the CURRENT binding of the focus key.
+#[test]
+fn t3_panel_focus_printable_keys_do_not_enter_the_input() {
+    use crate::mode::agent_panel::Focus;
+    let mut app = mkapp();
+    app.agent_panel_id = Some("a1".into());
+    app.agent_focus = Focus::Panel;
+    for c in ['x', 'd', '1', ' ', '/'] {
+        assert!(matches!(
+            interpret_key(&mut app, key(KeyCode::Char(c))),
+            KeyAction::Nothing
+        ));
+    }
+    assert!(app.input.is_empty(), "{:?}", app.input.as_string());
+    assert!(
+        app.palette.is_none(),
+        "'/' does not open the palette either"
+    );
+    let note = app.status_note.clone().unwrap();
+    assert!(note.contains("f2"), "{note}");
+    // Console focus: typing works again.
+    app.agent_focus = Focus::Console;
+    interpret_key(&mut app, key(KeyCode::Char('x')));
+    assert_eq!(app.input.as_string(), "x");
+}
+
+/// T4: the focus key toggles Console ↔ Panel; with no panel it does nothing.
+#[test]
+fn t4_focus_key_round_trips_and_is_inert_without_a_panel() {
+    use crate::mode::agent_panel::Focus;
+    let mut app = mkapp();
+    assert!(matches!(
+        interpret_key(&mut app, key(KeyCode::F(2))),
+        KeyAction::Nothing
+    ));
+    assert_eq!(app.agent_focus, Focus::Console);
+    assert!(app.input.is_empty());
+    app.agent_panel_id = Some("a1".into());
+    for want in [Focus::Panel, Focus::Console, Focus::Panel] {
+        interpret_key(&mut app, key(KeyCode::F(2)));
+        assert_eq!(app.agent_focus, want);
+    }
+}
+
+/// T6: `/agent close-panel` and `/agents close-panel` are the same command.
+#[test]
+fn t6_agent_alias_close_panel_equals_agents_close_panel() {
+    for line in [
+        "/agents close-panel",
+        "/agent close-panel",
+        "  /agent close-panel",
+    ] {
+        let mut app = mkapp();
+        seed_input(&mut app, line);
+        let got = interpret_key(&mut app, key(KeyCode::Enter));
+        assert!(
+            matches!(got, KeyAction::CloseAgentPanel),
+            "{line:?}: {got:?}"
+        );
+    }
+    // The alias carries its arguments through unchanged.
+    let mut app = mkapp();
+    seed_input(&mut app, "/agent a2");
+    assert!(matches!(
+        interpret_key(&mut app, key(KeyCode::Enter)),
+        KeyAction::OpenAgentPanel(id) if id == "a2"
+    ));
+    assert_eq!(apply_aliases("/agent a2"), "/agents a2");
+    assert_eq!(apply_aliases("/agents a2"), "/agents a2");
+    assert_eq!(apply_aliases("/agentx a2"), "/agentx a2");
+    assert_eq!(apply_aliases("hello /agent"), "hello /agent");
+}
+
+/// T7: `/agents close` still closes the panel, via the hidden alias that
+/// names the new spelling; the usage line only knows `close-panel`.
+#[test]
+fn t7_legacy_agents_close_is_a_hidden_alias_with_a_rename_notice() {
+    assert!(matches!(
+        dispatch_slash(SlashCmd::Agents, "close".into()),
+        KeyAction::CloseAgentPanelLegacy
+    ));
+    assert!(matches!(
+        dispatch_slash(SlashCmd::Agents, "close-panel".into()),
+        KeyAction::CloseAgentPanel
+    ));
+    assert!(AGENTS_USAGE.contains("close-panel"));
+    assert!(!AGENTS_USAGE.contains("close |"), "{AGENTS_USAGE}");
+    assert!(matches!(
+        dispatch_slash(SlashCmd::Agents, "close now".into()),
+        KeyAction::AgentsUsage(_)
+    ));
+}
+
+/// T8: `/agent` is not a palette row and not a known command name.
+#[test]
+fn t8_agent_alias_is_not_offered_in_completion() {
+    let mut app = mkapp();
+    assert!(!known_command_names(&app).iter().any(|n| n == "agent"));
+    assert!(known_command_names(&app).iter().any(|n| n == "agents"));
+    seed_input(&mut app, "/agent");
+    let labels: Vec<String> = app
+        .palette
+        .as_ref()
+        .unwrap()
+        .visible()
+        .iter()
+        .map(|i| i.label.clone())
+        .collect();
+    assert_eq!(labels, ["/agents"], "only the real command is offered");
+}
+
+/// T9: rebinding FocusSwitch in the Keybindings menu: the new key works,
+/// the old one does not, and hints name the new key.
+#[test]
+fn t9_rebinding_focus_switch_moves_the_key() {
+    use crate::mode::agent_panel::Focus;
+    let _home = crate::TempNanopiHome::new();
+    let mut app = mkapp();
+    app.agent_panel_id = Some("a1".into());
+    app.agent_focus = Focus::Panel;
+    app.keybindings_menu = Some(build_keybindings_menu(&app.bindings));
+    assert!(
+        app.keybindings_menu
+            .as_ref()
+            .unwrap()
+            .visible()
+            .iter()
+            .any(|i| i.payload == crate::keys::ActionId::FocusSwitch),
+        "listed in /settings → Keybindings"
+    );
+    app.keybindings_menu = None;
+    app.capture_key_for = Some(crate::keys::ActionId::FocusSwitch);
+    interpret_key(&mut app, key(KeyCode::F(6)));
+    assert!(app.capture_key_for.is_none());
+    assert_eq!(focus_key_label(&app), "f6");
+    // Capturing reopens the Keybindings menu; close it like the user would.
+    assert!(app.keybindings_menu.is_some());
+    app.keybindings_menu = None;
+    // Old key: no longer the focus key (Panel focus swallows it, no toggle).
+    interpret_key(&mut app, key(KeyCode::F(2)));
+    assert_eq!(app.agent_focus, Focus::Panel);
+    interpret_key(&mut app, key(KeyCode::F(6)));
+    assert_eq!(app.agent_focus, Focus::Console);
+    interpret_key(&mut app, key(KeyCode::F(6)));
+    assert_eq!(app.agent_focus, Focus::Panel);
+    // The prompt hint follows the binding.
+    interpret_key(&mut app, key(KeyCode::Char('x')));
+    assert!(app.status_note.unwrap().contains("f6"));
+}
+
+/// T10: `[` / `]` cycle through the agents in the picker's order, wrap
+/// around, keep the current tab; under Console focus they are text.
+#[test]
+fn t10_brackets_cycle_agents_and_keep_the_tab() {
+    use crate::agent_registry::AgentState::*;
+    use crate::mode::agent_panel::{Focus, Tab};
+    let (_d, reg, mut app, mut term) = panel_fixture(
+        &[("one", Running), ("two", Running), ("three", Completed)],
+        "a1",
+    );
+    assert!(matches!(
+        interpret_key(&mut app, key(KeyCode::Char(']'))),
+        KeyAction::CycleAgentPanel(1)
+    ));
+    assert!(matches!(
+        interpret_key(&mut app, key(KeyCode::Char('['))),
+        KeyAction::CycleAgentPanel(-1)
+    ));
+    app.agent_panel
+        .as_mut()
+        .unwrap()
+        .view
+        .show_tab(Tab::Activity);
+    let snap = reg.snapshot();
+    let mut seen = Vec::new();
+    for _ in 0..3 {
+        cycle_agent_panel_in(&mut term, &mut app, &snap, 1).unwrap();
+        seen.push(app.agent_panel_id.clone().unwrap());
+        let p = app.agent_panel.as_ref().unwrap();
+        assert_eq!(p.view.id, *seen.last().unwrap());
+        assert_eq!(p.view.tab(), Tab::Activity, "tab is kept");
+    }
+    assert_eq!(
+        seen,
+        ["a2", "a3", "a1"],
+        "order a1, a2 (live) then a3; wraps"
+    );
+    cycle_agent_panel_in(&mut term, &mut app, &snap, -1).unwrap();
+    assert_eq!(
+        app.agent_panel_id.as_deref(),
+        Some("a3"),
+        "backwards wraps too"
+    );
+    assert_eq!(app.agent_focus, Focus::Panel);
+    // Console focus: brackets are ordinary characters.
+    app.agent_focus = Focus::Console;
+    interpret_key(&mut app, key(KeyCode::Char('[')));
+    assert_eq!(app.input.as_string(), "[");
+}
+
+/// T11: `/agents <id>` with the panel open switches inside it: same
+/// terminal, no re-open; focus goes to the panel.
+#[test]
+fn t11_agents_id_with_an_open_panel_switches_in_place() {
+    use crate::agent_registry::AgentState::*;
+    use crate::mode::agent_panel::{Focus, Tab};
+    let (_d, reg, mut app, mut term) = panel_fixture(&[("one", Running), ("two", Running)], "a1");
+    app.agent_focus = Focus::Console;
+    app.agent_panel
+        .as_mut()
+        .unwrap()
+        .view
+        .show_tab(Tab::Activity);
+    // A marker on the open panel's terminal's backend: it survives only if
+    // the panel was not torn down and rebuilt.
+    let marker = ratatui::layout::Size {
+        width: 77,
+        height: 7,
+    };
+    app.agent_panel
+        .as_mut()
+        .unwrap()
+        .term
+        .backend_mut()
+        .inline_size = Some(marker);
+    let snap = reg.snapshot();
+    open_agent_panel_in(&mut term, &mut app, &snap, "a2").unwrap();
+    assert_eq!(app.agent_panel_id.as_deref(), Some("a2"));
+    let p = app.agent_panel.as_ref().unwrap();
+    assert_eq!(p.view.id, "a2");
+    assert_eq!(p.view.tab(), Tab::Activity);
+    assert!(p.screen.0 == false, "screen guard untouched");
+    assert_eq!(
+        p.term.backend().inline_size,
+        Some(marker),
+        "same panel terminal, not re-opened"
+    );
+    assert_eq!(app.agent_focus, Focus::Panel);
+}
+
+/// T12: an agent starting or finishing changes the count and the state
+/// only — the agent on show stays.
+#[test]
+fn t12_agent_start_or_finish_does_not_change_the_shown_agent() {
+    use crate::agent_registry::AgentState::*;
+    let (_d, reg, app, _term) = panel_fixture(&[("one", Running), ("two", Running)], "a1");
+    assert_eq!(position_in(&reg.snapshot(), "a1"), Some((1, 2)));
+    // a1 finishes, a new agent starts.
+    reg.set_state("a1", Completed);
+    let root = tempfile::tempdir().unwrap();
+    let (id, _dir) = reg.reserve(root.path()).unwrap();
+    reg.set_state(&id, Running);
+    // The tick's refresh follows the SAME id.
+    let snap = reg.snapshot();
+    let mut app = app;
+    if let Some(p) = app.agent_panel.as_mut() {
+        let entry = snap.iter().find(|e| e.id == p.view.id);
+        p.view.refresh(entry);
+        assert_eq!(p.view.id, "a1");
+        assert_eq!(p.view.state, Completed);
+    }
+    assert_eq!(app.agent_panel_id.as_deref(), Some("a1"));
+    assert_eq!(
+        position_in(&snap, "a1"),
+        Some((3, 3)),
+        "finished agents sort last"
+    );
+    // And nothing in the key path moves it either.
+    interpret_key(&mut app, key(KeyCode::Tab));
+    assert_eq!(app.agent_panel_id.as_deref(), Some("a1"));
 }

@@ -761,7 +761,9 @@ fn sc6_cross_process_stale_write() {
 // Phase 5 added a display-only `ToggleAgentsStrip` action (Ctrl+G) that
 // shows/hides a read-only agents strip; it has no stop/approve/deny/message
 // capability (CONTEXT.md revision 2026-10-03: "display-only, no approve/deny,
-// stop or message actions"). This test still guards against any *other*
+// stop or message actions"). M1 added the equally display-only
+// `FocusSwitch` (F2): it only moves keyboard focus between the console and the
+// read-only agent panel. This test still guards against any *other*
 // agent-control keybinding being added.
 #[test]
 fn sc_no_agent_ui_controls() {
@@ -770,7 +772,9 @@ fn sc_no_agent_ui_controls() {
     for line in lower.lines() {
         if line.contains("agent") {
             assert!(
-                line.contains("toggleagentsstrip") || line.contains("toggle_agents_strip"),
+                line.contains("toggleagentsstrip")
+                    || line.contains("toggle_agents_strip")
+                    || line.contains("switch focus: console / agent panel"),
                 "unexpected agent-related keybinding line: {line}"
             );
         }

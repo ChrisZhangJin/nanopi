@@ -147,7 +147,7 @@ pub(super) enum KeyAction {
     Effort(EffortCmd),
     /// Picker Enter: open the read-only live panel for this agent.
     OpenAgentPanel(String),
-    /// Esc on an empty idle prompt, or `/agents close`.
+    /// Esc with the panel focused, or `/agents close-panel`.
     CloseAgentPanel,
     /// Esc on an empty idle prompt (or `/goal clear`) while a `/goal`
     /// alignment interview is still asking: nothing was started.
@@ -161,6 +161,11 @@ pub(super) enum KeyAction {
     ScrollAgentPanelBottom,
     /// Tab (empty prompt): cycle the panel between activity and timeline.
     SwitchAgentPanelTab,
+    /// `/agents close`: close the panel and point at `/agents close-panel`.
+    CloseAgentPanelLegacy,
+    /// `[` (-1) / `]` (+1) with the panel focused: show the previous / next
+    /// agent in the same panel.
+    CycleAgentPanel(i32),
     /// `/memory …` (raw arguments).
     Memory(String),
     /// `/dream …` (raw arguments).
@@ -511,51 +516,68 @@ pub(super) fn interpret_key(app: &mut App, k: KeyEvent) -> KeyAction {
         }
     }
     // ── Live agent panel (read-only) ───────────────────────────────
-    // The panel never takes the keyboard: only PgUp/PgDn (view scrolling)
-    // and Esc-to-close are claimed; everything else is the orchestrator's.
+    // Two focuses (design §4.3). `Console`: the panel claims nothing except
+    // the focus-switch key, so every key behaves as without a panel (Esc
+    // still interrupts a streaming turn). `Panel`: the panel owns the
+    // keyboard below, and Esc only closes it — never the turn, whatever the
+    // streaming state or the input box holds. Ctrl+C and every other
+    // Ctrl/Alt chord are not claimed in either focus.
     if app.agent_panel_id.is_some()
         && app.palette.is_none()
         && app.model_picker.is_none()
         && app.fork_picker.is_none()
         && app.resume_picker.is_none()
     {
-        match k.code {
-            KeyCode::PageUp => return KeyAction::ScrollAgentPanel(1),
-            KeyCode::PageDown => return KeyAction::ScrollAgentPanel(-1),
-            // Mac keyboards have no PageUp/PageDown keys: Fn+↑/↓ send
-            // them, and Shift+↑/↓ pages here as the portable equivalent.
-            // Home/End jump to the top/bottom. All three are claimed only
-            // with an empty prompt, so input history (plain ↑/↓), cursor
-            // movement in typed text and the account/wizard forms — which
-            // are handled further up and return before this block — stay
-            // untouched.
-            KeyCode::Up | KeyCode::Down
-                if k.modifiers.contains(KeyModifiers::SHIFT) && app.input.is_empty() =>
-            {
-                return KeyAction::ScrollAgentPanel(if k.code == KeyCode::Up { 1 } else { -1 });
+        use crate::mode::agent_panel::Focus;
+        if app.bindings.matches(crate::keys::ActionId::FocusSwitch, k) {
+            app.agent_focus = match app.agent_focus {
+                Focus::Console => Focus::Panel,
+                Focus::Panel => Focus::Console,
+            };
+            app.status_note = None;
+            app.panel_note_until = None;
+            return KeyAction::Nothing;
+        }
+        if app.agent_focus == Focus::Panel {
+            let plain = !k
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+            match k.code {
+                KeyCode::Esc if k.modifiers.is_empty() => return KeyAction::CloseAgentPanel,
+                KeyCode::PageUp => return KeyAction::ScrollAgentPanel(1),
+                KeyCode::PageDown => return KeyAction::ScrollAgentPanel(-1),
+                // Mac keyboards have no PageUp/PageDown keys: Fn+↑/↓ send
+                // them, and Shift+↑/↓ pages here as the portable equivalent.
+                KeyCode::Up | KeyCode::Down if k.modifiers.contains(KeyModifiers::SHIFT) => {
+                    return KeyAction::ScrollAgentPanel(if k.code == KeyCode::Up { 1 } else { -1 });
+                }
+                KeyCode::Home => return KeyAction::ScrollAgentPanelTop,
+                KeyCode::End => return KeyAction::ScrollAgentPanelBottom,
+                KeyCode::Tab if k.modifiers.is_empty() => return KeyAction::SwitchAgentPanelTab,
+                KeyCode::Char('[') if plain => return KeyAction::CycleAgentPanel(-1),
+                KeyCode::Char(']') if plain => return KeyAction::CycleAgentPanel(1),
+                // The input box is not receiving keys: nothing a text field
+                // would do (history, cursor, submit, delete) happens here.
+                KeyCode::Up
+                | KeyCode::Down
+                | KeyCode::Left
+                | KeyCode::Right
+                | KeyCode::Enter
+                | KeyCode::Backspace
+                | KeyCode::Delete
+                    if plain =>
+                {
+                    return KeyAction::Nothing;
+                }
+                // Printable keys never land in the input box; say how to
+                // get there instead (name taken from the live binding).
+                KeyCode::Char(_) if plain => {
+                    let note = format!("{} returns to the console to type", focus_key_label(app));
+                    set_panel_note(app, note, std::time::Duration::from_secs(2));
+                    return KeyAction::Nothing;
+                }
+                _ => {}
             }
-            KeyCode::Home | KeyCode::End if app.input.is_empty() => {
-                return if k.code == KeyCode::Home {
-                    KeyAction::ScrollAgentPanelTop
-                } else {
-                    KeyAction::ScrollAgentPanelBottom
-                };
-            }
-            // Only with an empty prompt, so prompt completion is untouched.
-            // Allowed while the orchestrator streams: switching a read-only
-            // view cancels nothing (unlike Esc below, which stays the
-            // streaming turn's interrupt).
-            KeyCode::Tab if k.modifiers.is_empty() && app.input.is_empty() => {
-                return KeyAction::SwitchAgentPanelTab
-            }
-            KeyCode::Esc
-                if k.modifiers.is_empty()
-                    && app.status != Status::Streaming
-                    && app.input.is_empty() =>
-            {
-                return KeyAction::CloseAgentPanel
-            }
-            _ => {}
         }
     }
     // ── Fork picker (opens summary modal on Chosen) ─────────────────

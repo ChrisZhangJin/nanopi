@@ -466,7 +466,7 @@ fn slash_items() -> Vec<MenuItem<SlashCmd>> {
         MenuItem::new("/import", "Import a session from JSONL", SlashCmd::Import),
         MenuItem::new(
             "/agents",
-            "Agents: pick one to watch live (Enter) | <id> | list | close | continue <id|name> [message] | stop <id|name|all> | clean [--older <days> | --keep <n>]",
+            "Agents: pick one to watch live (Enter) | <id> | list | close-panel | continue <id|name> [message] | stop <id|name|all> | clean [--older <days> | --keep <n>]",
             SlashCmd::Agents,
         ),
         MenuItem::new("/compact", "Force context compaction", SlashCmd::Compact),
@@ -1401,6 +1401,13 @@ struct App {
     agents_picker: Option<MenuState<String>>,
     /// The agent shown in the read-only live panel (routing state).
     agent_panel_id: Option<String>,
+    /// Who owns the keyboard while the panel is open (design §4.3);
+    /// `Console` whenever it is closed.
+    agent_focus: crate::mode::agent_panel::Focus,
+    /// The focus-switch hint was already shown once this run (§4.4).
+    agent_focus_hint_shown: bool,
+    /// When the panel's transient `status_note` (hint) should disappear.
+    panel_note_until: Option<std::time::Instant>,
     /// The panel's full-screen terminal and caches while it is open.
     agent_panel: Option<AgentPanel>,
     /// The session's connection `(model, base_url, api_key)`, cached on
@@ -1826,6 +1833,9 @@ impl App {
             resume_picker: None,
             agents_picker: None,
             agent_panel_id: None,
+            agent_focus: crate::mode::agent_panel::Focus::Console,
+            agent_focus_hint_shown: false,
+            panel_note_until: None,
             agent_panel: None,
             session_conn: None,
             agent_watch_lines: Vec::new(),

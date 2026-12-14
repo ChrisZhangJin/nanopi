@@ -22,7 +22,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph, Widget};
+use ratatui::widgets::{Block, BorderType, Borders, Paragraph, Widget};
 
 use super::agent_detail::{panel_lines, CardLine, LineKind};
 use super::agents_strip::{format_elapsed, read_tail_lines, truncate_to_width};
@@ -250,6 +250,17 @@ struct TimelineLoad {
     loads: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
+/// Which side owns the keyboard while the panel is open (design §4.3).
+/// Only meaningful with the panel open; closing it resets to `Console`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Focus {
+    /// The input box and conversation (the keys behave as without a panel).
+    #[default]
+    Console,
+    /// The panel: tabs, scrolling, `[` / `]`, Esc closes it.
+    Panel,
+}
+
 pub struct PanelView {
     pub id: String,
     pub label: Option<String>,
@@ -424,7 +435,14 @@ impl PanelView {
     /// opens this agent's per-request response page. Returns the tab now
     /// shown.
     pub fn switch_tab(&mut self) -> Tab {
-        self.tab = self.tab.next();
+        self.show_tab(self.tab.next())
+    }
+
+    /// Show `tab` (scroll back to the tail, content reloaded on the next
+    /// `refresh`). Used by `switch_tab` and when the panel moves to another
+    /// agent while keeping the tab (design §4.12).
+    pub fn show_tab(&mut self, tab: Tab) -> Tab {
+        self.tab = tab;
         // Both views are rebuilt from disk on the next `refresh`; a build for
         // the old tab is dropped when it lands.
         self.timeline.checked = None;
@@ -717,13 +735,53 @@ pub fn title(v: &PanelView, now: Instant) -> String {
     )
 }
 
+/// What the panel needs to know besides its agent: who has the keyboard,
+/// what the focus-switch key is called right now (the live binding's
+/// `Display`, never a literal) and where this agent sits among all of them.
+#[derive(Debug, Clone)]
+pub struct PanelCtx {
+    pub focus: Focus,
+    pub focus_key: String,
+    /// `(1-based position, total)` in the agent order; `None` when unknown.
+    pub pos: Option<(usize, usize)>,
+}
+
+impl PanelCtx {
+    pub fn new(focus: Focus, focus_key: impl Into<String>, pos: Option<(usize, usize)>) -> Self {
+        Self {
+            focus,
+            focus_key: focus_key.into(),
+            pos,
+        }
+    }
+}
+
+/// The marker at the right end of the title row while the panel has the
+/// keyboard. Text, not just colour, so it shows on a monochrome terminal.
+pub const FOCUS_MARK: &str = " ● focus ";
+
+/// [`title`], wrapped as `◀ … 2/4 ▶` when several agents can be paged
+/// through with `[` / `]` (design §4.12).
+pub fn panel_title(v: &PanelView, now: Instant, pos: Option<(usize, usize)>) -> String {
+    let t = title(v, now);
+    match pos {
+        Some((i, n)) if n > 1 => format!(" ◀{}· {i}/{n} ▶ ", t.trim_end()),
+        _ => t,
+    }
+}
+
 /// Draw the panel into `area` (border included).
-pub fn draw_panel(buf: &mut Buffer, area: Rect, v: &PanelView, now: Instant) {
-    let border = match v.state {
-        AgentState::Running | AgentState::Queued => Color::Cyan,
-        AgentState::Failed => Color::Red,
-        AgentState::Completed => Color::Green,
-        _ => Color::DarkGray,
+pub fn draw_panel(buf: &mut Buffer, area: Rect, v: &PanelView, now: Instant, ctx: &PanelCtx) {
+    let focused = ctx.focus == Focus::Panel;
+    let border = if !focused {
+        Color::DarkGray
+    } else {
+        match v.state {
+            AgentState::Running | AgentState::Queued => Color::Cyan,
+            AgentState::Failed => Color::Red,
+            AgentState::Completed => Color::Green,
+            _ => Color::DarkGray,
+        }
     };
     // The inner rect comes from the borders alone (titles live in the
     // border rows and do not change it). The rows and the clamped page
@@ -790,26 +848,53 @@ pub fn draw_panel(buf: &mut Buffer, area: Rect, v: &PanelView, now: Instant) {
     // tab therefore comes first in the hint (it must survive truncation on a
     // narrow panel), then the paging keys — spelled out for Mac keyboards,
     // where PageUp/PageDown are Fn+↑/↓.
-    let hint = if v.pages_up() > 0 {
+    let key = &ctx.focus_key;
+    let hint = if !focused {
+        format!(" Tab: {} · {key} focus panel ", v.tab.label())
+    } else if v.pages_up() > 0 {
         format!(
-            " Tab: {} · ↑{} page(s) · Shift+↓/PgDn live · Home top · Esc ",
+            " Tab: {} · ↑{} page(s) · Shift+↓/PgDn live · Home top · [ ] agent · {key} console · Esc close ",
             v.tab.label(),
             v.pages_up()
         )
     } else {
         format!(
-            " Tab: {} · PgUp/PgDn (Fn+↑/↓) · Shift+↑/↓ · Home/End · Esc ",
+            " Tab: {} · PgUp/PgDn (Fn+↑/↓) · Shift+↑/↓ · Home/End · [ ] agent · {key} console · Esc close ",
             v.tab.label()
         )
     };
-    let block = Block::default()
+    // Double border + `● focus` while focused; plain, dim border otherwise.
+    let mark = if focused { FOCUS_MARK } else { "" };
+    let title_w = (area.width.saturating_sub(2) as usize).saturating_sub(mark.chars().count());
+    let title_style = if focused {
+        Style::default().fg(border).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(border)
+    };
+    let mut block = Block::default()
         .borders(Borders::ALL)
+        .border_type(if focused {
+            BorderType::Double
+        } else {
+            BorderType::Plain
+        })
         .border_style(Style::default().fg(border))
         .title(Span::styled(
-            truncate_to_width(&title(v, now), area.width.saturating_sub(2) as usize),
-            Style::default().fg(border).add_modifier(Modifier::BOLD),
+            truncate_to_width(&panel_title(v, now, ctx.pos), title_w),
+            title_style,
         ))
         .title_bottom(Span::styled(hint, Style::default().fg(Color::DarkGray)));
+    if focused && title_w > 0 {
+        block = block.title(
+            Line::from(Span::styled(
+                mark,
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ))
+            .right_aligned(),
+        );
+    }
     block.render(area, buf);
     for (row, text, colour) in pinned {
         Paragraph::new(Line::from(Span::styled(text, Style::default().fg(colour))))

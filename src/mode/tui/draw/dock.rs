@@ -475,7 +475,28 @@ pub(in crate::mode::tui) fn draw_dock(buf: &mut Buffer, area: Rect, app: &App) {
             "  "
         };
         let mut spans: Vec<Span> = vec![Span::styled(marker, marker_style)];
-        if idx == cursor_display_index {
+        // With the keyboard on the agent panel the input box shows no cursor
+        // and says how to get back (design §4.3).
+        let panel_focused = app.agent_panel_id.is_some()
+            && app.agent_focus == crate::mode::agent_panel::Focus::Panel;
+        if panel_focused {
+            spans.push(Span::styled(
+                text.to_string(),
+                Style::default().fg(Color::DarkGray),
+            ));
+            if idx == cursor_display_index {
+                spans.push(Span::styled(
+                    format!(
+                        "{}focus is on the panel · {} to return",
+                        if text.is_empty() { "" } else { "  " },
+                        focus_key_label(app)
+                    ),
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::ITALIC),
+                ));
+            }
+        } else if idx == cursor_display_index {
             // Cursor column is a byte offset into the logical line; make
             // it relative to this display segment.
             use unicode_segmentation::UnicodeSegmentation;

@@ -468,7 +468,8 @@ pub(in crate::mode::tui) fn dispatch_slash(cmd: SlashCmd, arg: String) -> KeyAct
             }
             Ok(AgentsCmd::Merge(q)) => KeyAction::MergeAgent(q),
             Ok(AgentsCmd::Resolve(q)) => KeyAction::ResolveAgent(q),
-            Ok(AgentsCmd::Close) => KeyAction::CloseAgentPanel,
+            Ok(AgentsCmd::ClosePanel) => KeyAction::CloseAgentPanel,
+            Ok(AgentsCmd::CloseLegacy) => KeyAction::CloseAgentPanelLegacy,
             Err(msg) => KeyAction::AgentsUsage(msg),
         },
         SlashCmd::Copy => KeyAction::CopyLastReply,

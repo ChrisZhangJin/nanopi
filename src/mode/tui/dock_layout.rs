@@ -296,7 +296,113 @@ pub(super) fn draw_split(
     };
     ap::draw_conversation(buf, convo);
     draw_dock(buf, dock, app);
-    ap::draw_panel(buf, right, view, std::time::Instant::now());
+    let focus = app.agent_focus;
+    let ctx = ap::PanelCtx::new(focus, focus_key_label(app), panel_position(app, &view.id));
+    ap::draw_panel(buf, right, view, std::time::Instant::now(), &ctx);
+    // The side without the keyboard is dimmed (design §4.3); the double
+    // border and `● focus` still tell the two apart without colour.
+    let dimmed = if focus == ap::Focus::Panel {
+        left
+    } else {
+        right
+    };
+    buf.set_style(dimmed, Style::default().add_modifier(Modifier::DIM));
+}
+
+/// `(1-based position, total)` of agent `id` in the panel's agent order.
+pub(super) fn panel_position(_app: &App, id: &str) -> Option<(usize, usize)> {
+    let reg = crate::agent_registry::global()?;
+    position_in(&reg.snapshot(), id)
+}
+
+pub(super) fn position_in(
+    snapshot: &[crate::agent_registry::AgentEntry],
+    id: &str,
+) -> Option<(usize, usize)> {
+    let order = agent_detail::order_ids(snapshot, std::time::Instant::now());
+    let at = order.iter().position(|x| x == id)?;
+    Some((at + 1, order.len()))
+}
+
+/// Panel focus `[` / `]`: show the previous (`-1`) / next (`+1`) agent in
+/// the picker's order, wrapping around. Same panel, same tab, scroll back at
+/// the tail; nothing else moves (design §4.12).
+pub(super) fn cycle_agent_panel(term: &mut Term, app: &mut App, delta: i32) -> Result<()> {
+    let Some(reg) = crate::agent_registry::global() else {
+        return Ok(());
+    };
+    cycle_agent_panel_in(term, app, &reg.snapshot(), delta)
+}
+
+/// [`cycle_agent_panel`] over an explicit registry snapshot.
+pub(super) fn cycle_agent_panel_in(
+    term: &mut Term,
+    app: &mut App,
+    snapshot: &[crate::agent_registry::AgentEntry],
+    delta: i32,
+) -> Result<()> {
+    let Some(cur) = app.agent_panel_id.clone() else {
+        return Ok(());
+    };
+    let order = agent_detail::order_ids(snapshot, std::time::Instant::now());
+    let n = order.len() as i32;
+    let Some(at) = order.iter().position(|x| *x == cur) else {
+        return Ok(());
+    };
+    if n < 2 {
+        return Ok(());
+    }
+    let next = (at as i32 + delta).rem_euclid(n) as usize;
+    show_agent_in_panel(term, app, snapshot, &order[next])
+}
+
+/// Swap the agent shown by the already-open panel, keeping its tab. No
+/// alternate-screen round trip: the terminal, the held scrollback and the
+/// focus all stay as they are.
+fn show_agent_in_panel(
+    term: &mut Term,
+    app: &mut App,
+    snapshot: &[crate::agent_registry::AgentEntry],
+    id: &str,
+) -> Result<()> {
+    let Some(entry) = snapshot.iter().find(|e| e.id == id) else {
+        return insert_line(
+            term,
+            Line::from(Span::styled(
+                format!("no agent {id} in this session"),
+                Style::default().fg(Color::Yellow),
+            )),
+        );
+    };
+    let label = panel_label(snapshot, id);
+    let mut view = crate::mode::agent_panel::PanelView::new(entry, label);
+    if let Some(p) = app.agent_panel.as_mut() {
+        view.show_tab(p.view.tab());
+        p.view = view;
+    }
+    app.agent_panel_id = Some(id.to_string());
+    redraw(term, app)
+}
+
+fn panel_label(snapshot: &[crate::agent_registry::AgentEntry], id: &str) -> Option<String> {
+    agent_detail::collect_rows(snapshot, std::time::Instant::now())
+        .into_iter()
+        .find(|r| r.id == id)
+        .and_then(|r| r.label.or(r.role))
+}
+
+/// The key currently bound to `FocusSwitch`, as `Display` shows it (never a
+/// hard-coded name: the user may have rebound it).
+pub(super) fn focus_key_label(app: &App) -> String {
+    app.bindings
+        .get(crate::keys::ActionId::FocusSwitch)
+        .map_or_else(|| "(unbound)".to_string(), |s| s.to_string())
+}
+
+/// Show a transient panel hint in the dock's status note for `ttl`.
+pub(super) fn set_panel_note(app: &mut App, note: String, ttl: std::time::Duration) {
+    app.status_note = Some(note);
+    app.panel_note_until = Some(std::time::Instant::now() + ttl);
 }
 
 /// Open the live panel for agent `id`: enter the alternate screen and
@@ -311,7 +417,17 @@ pub(super) fn open_agent_panel(term: &mut Term, app: &mut App, id: &str) -> Resu
             )),
         );
     };
-    let snapshot = reg.snapshot();
+    open_agent_panel_in(term, app, &reg.snapshot(), id)
+}
+
+/// [`open_agent_panel`] over an explicit registry snapshot.
+pub(super) fn open_agent_panel_in(
+    term: &mut Term,
+    app: &mut App,
+    snapshot: &[crate::agent_registry::AgentEntry],
+    id: &str,
+) -> Result<()> {
+    let snapshot = snapshot.to_vec();
     let Some(entry) = snapshot.iter().find(|e| e.id == id) else {
         return insert_line(
             term,
@@ -322,12 +438,12 @@ pub(super) fn open_agent_panel(term: &mut Term, app: &mut App, id: &str) -> Resu
         );
     };
     if app.agent_panel.is_some() {
-        close_agent_panel(term, app)?;
+        // Already open: switch in place (design §4.12) and hand the
+        // keyboard to the panel, as any open does.
+        app.agent_focus = crate::mode::agent_panel::Focus::Panel;
+        return show_agent_in_panel(term, app, &snapshot, id);
     }
-    let label = agent_detail::collect_rows(&snapshot, std::time::Instant::now())
-        .into_iter()
-        .find(|r| r.id == id)
-        .and_then(|r| r.label.or(r.role));
+    let label = panel_label(&snapshot, id);
     let view = crate::mode::agent_panel::PanelView::new(entry, label);
     let screen = AgentPanelScreen(true);
     crossterm::execute!(io::stdout(), crossterm::terminal::EnterAlternateScreen)?;
@@ -335,11 +451,21 @@ pub(super) fn open_agent_panel(term: &mut Term, app: &mut App, id: &str) -> Resu
     full.clear()?;
     crate::mode::agent_panel::hold();
     app.agent_panel_id = Some(id.to_string());
+    // Opening always hands the keyboard to the panel (design §4.8).
+    app.agent_focus = crate::mode::agent_panel::Focus::Panel;
     app.agent_panel = Some(AgentPanel {
         term: full,
         view,
         screen,
     });
+    if !app.agent_focus_hint_shown {
+        app.agent_focus_hint_shown = true;
+        let note = format!(
+            "{} switches focus; rebind it in /settings → Keybindings",
+            focus_key_label(app)
+        );
+        set_panel_note(app, note, std::time::Duration::from_secs(6));
+    }
     redraw(term, app)
 }
 
@@ -347,6 +473,7 @@ pub(super) fn open_agent_panel(term: &mut Term, app: &mut App, id: &str) -> Resu
 /// back meanwhile into the real scrollback.
 pub(super) fn close_agent_panel(term: &mut Term, app: &mut App) -> Result<()> {
     app.agent_panel_id = None;
+    app.agent_focus = crate::mode::agent_panel::Focus::Console;
     let Some(mut panel) = app.agent_panel.take() else {
         return Ok(());
     };
