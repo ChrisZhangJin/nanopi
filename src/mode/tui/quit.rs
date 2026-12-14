@@ -150,20 +150,29 @@ pub(in crate::mode::tui) fn quit_policy(sf: &crate::settings_toml::SettingsFile)
     }
 }
 
-/// The overlay's choices, in menu order. Q2 adds `Keep` first (and makes it
-/// the default); everything here is driven by [`QuitChoice::ALL`].
+/// The overlay's choices, in menu order; the first is the default.
+/// `Keep` exists only where agents can be detached (unix). Everything here
+/// is driven by [`QuitChoice::ALL`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::mode::tui) enum QuitChoice {
+    #[cfg(unix)]
+    Keep,
     Stop,
     Cancel,
 }
 
 impl QuitChoice {
+    #[cfg(unix)]
+    pub(in crate::mode::tui) const ALL: &'static [QuitChoice] =
+        &[QuitChoice::Keep, QuitChoice::Stop, QuitChoice::Cancel];
+    #[cfg(not(unix))]
     pub(in crate::mode::tui) const ALL: &'static [QuitChoice] =
         &[QuitChoice::Stop, QuitChoice::Cancel];
 
     fn label(self) -> &'static str {
         match self {
+            #[cfg(unix)]
+            QuitChoice::Keep => "Keep them running and quit (resume this session to collect them)",
             QuitChoice::Stop => "Stop everything and quit",
             QuitChoice::Cancel => "Don't quit (Esc)",
         }
@@ -171,6 +180,8 @@ impl QuitChoice {
 
     fn description(self) -> &'static str {
         match self {
+            #[cfg(unix)]
+            QuitChoice::Keep => "agents finish and write their reports; tasks and jobs stop",
             QuitChoice::Stop => "agents, tasks and jobs end with nanopi",
             QuitChoice::Cancel => "keep working",
         }
@@ -196,17 +207,25 @@ impl QuitConfirm {
 }
 
 /// Decide what a quit request does given the in-flight `work`. Returns the
-/// action to carry out now (`Exit` or `QuitStop`), or `None` after opening
-/// the confirmation overlay.
+/// action to carry out now (`Exit`, `QuitKeep` or `QuitStop`), or `None`
+/// after opening the confirmation overlay.
 pub(in crate::mode::tui) fn request_quit(app: &mut App, work: LiveWork) -> Option<KeyAction> {
     if work.is_empty() {
         return Some(KeyAction::Exit);
     }
     match quit_policy(&app.settings_file) {
         QuitPolicy::Stop => Some(KeyAction::QuitStop(work)),
-        // "keep" (leave the work running after quit) is implemented by Q2;
-        // until then it asks, like the default.
-        QuitPolicy::Keep | QuitPolicy::Ask => {
+        #[cfg(unix)]
+        QuitPolicy::Keep => Some(KeyAction::QuitKeep(work)),
+        // Off unix nothing can be detached: "keep" asks, like the default.
+        #[cfg(not(unix))]
+        QuitPolicy::Keep => {
+            app.input.clear();
+            app.palette = None;
+            app.quit_confirm = Some(QuitConfirm::new(work));
+            None
+        }
+        QuitPolicy::Ask => {
             app.input.clear();
             app.palette = None;
             app.quit_confirm = Some(QuitConfirm::new(work));
@@ -226,6 +245,10 @@ pub(in crate::mode::tui) fn quit_confirm_key(app: &mut App, k: KeyEvent) -> KeyA
         return KeyAction::QuitStop(work);
     }
     match confirm.menu.handle_key(k) {
+        #[cfg(unix)]
+        MenuAction::Chosen(QuitChoice::Keep) => {
+            KeyAction::QuitKeep(app.quit_confirm.take().unwrap().work)
+        }
         MenuAction::Chosen(QuitChoice::Stop) => {
             KeyAction::QuitStop(app.quit_confirm.take().unwrap().work)
         }
@@ -256,24 +279,174 @@ pub(in crate::mode::tui) fn quit_stop(
     agent_slot: &Arc<Mutex<Option<Agent>>>,
     work: LiveWork,
 ) -> Result<()> {
+    record_stop(app, agent_slot, &work);
+    exit_now(term, app)
+}
+
+/// Quit leaving the live agents running (overlay "Keep", the default, or
+/// `on_quit_with_work = "keep"`): detach them so they outlive nanopi and
+/// still write their reports, record a `mode: "keep"` `quit_state`, then
+/// exit as usual. The exit teardown's `kill_all` skips detached agents;
+/// scheduled tasks and jobs still end with the process.
+pub(in crate::mode::tui) fn quit_keep(
+    term: &mut Term,
+    app: &mut App,
+    agent_slot: &Arc<Mutex<Option<Agent>>>,
+    work: LiveWork,
+) -> Result<()> {
+    record_keep(app, agent_slot, &work);
+    exit_now(term, app)
+}
+
+/// The stop half of [`quit_stop`], shared with the SIGTERM exit: mark each
+/// live agent `stop_by: user` and record the `quit_state`.
+pub(in crate::mode::tui) fn record_stop(
+    app: &mut App,
+    agent_slot: &Arc<Mutex<Option<Agent>>>,
+    work: &LiveWork,
+) {
+    app.quit_recorded = true;
     if let Some(reg) = crate::agent_registry::global() {
         for a in &work.agents {
             reg.mark_stop_source(&a.id, "user");
         }
     }
-    // The slot is free unless a turn holds it; a busy slot skips the
-    // record rather than waiting at quit time.
+    append_quit_state(
+        agent_slot,
+        &quit_state_entry(work, &chrono::Utc::now().to_rfc3339()),
+    );
+}
+
+/// The keep half of [`quit_keep`], shared with the SIGHUP exit: detach the
+/// running agents and record the `quit_state`.
+pub(in crate::mode::tui) fn record_keep(
+    app: &mut App,
+    agent_slot: &Arc<Mutex<Option<Agent>>>,
+    work: &LiveWork,
+) {
+    app.quit_recorded = true;
+    let detached = crate::agent_registry::global()
+        .map(|reg| reg.detach_all(&app.session_id))
+        .unwrap_or_default();
+    append_quit_state(
+        agent_slot,
+        &quit_keep_entry(work, &detached, &chrono::Utc::now().to_rfc3339()),
+    );
+}
+
+/// Best-effort append of a `quit_state`. The slot is free unless a turn
+/// holds it; a busy slot skips the record rather than waiting at quit time.
+fn append_quit_state(agent_slot: &Arc<Mutex<Option<Agent>>>, entry: &session::SessionEntry) {
     let session_path = agent_slot
         .try_lock()
         .ok()
         .and_then(|g| g.as_ref().map(|a| a.session_path.clone()));
     if let Some(path) = session_path {
-        let entry = quit_state_entry(&work, &chrono::Utc::now().to_rfc3339());
-        if let Err(e) = session::append_entry(&path, &entry) {
+        if let Err(e) = session::append_entry(&path, entry) {
             crate::note!("nanopi: debug: quit_state({}): {e}", path.display());
         }
     }
-    exit_now(term, app)
+}
+
+/// What a signalled exit does with the work still in flight.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(in crate::mode::tui) enum SignalQuit {
+    Keep,
+    Stop,
+}
+
+/// SIGHUP (the terminal went away) keeps the work running; SIGTERM (an
+/// explicit `kill`) stops it; any other exit code is not a signal. Pure.
+pub(in crate::mode::tui) fn signal_quit_mode(code: i32) -> Option<SignalQuit> {
+    #[cfg(unix)]
+    {
+        use crate::mode::exit_signal::{EXIT_SIGHUP, EXIT_SIGTERM};
+        match code {
+            EXIT_SIGHUP => Some(SignalQuit::Keep),
+            EXIT_SIGTERM => Some(SignalQuit::Stop),
+            _ => None,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = code;
+        None
+    }
+}
+
+/// Exit teardown, before `kill_all`: a signal-driven exit (which never
+/// goes through [`request_quit`]) keeps or stops the live work per
+/// [`signal_quit_mode`] and records it. Nothing happens when `/quit`
+/// already recorded the quit, or when no work is in flight.
+pub(in crate::mode::tui) fn quit_on_signal(
+    app: &mut App,
+    agent_slot: &Arc<Mutex<Option<Agent>>>,
+    code: i32,
+) {
+    if app.quit_recorded {
+        return;
+    }
+    let Some(mode) = signal_quit_mode(code) else {
+        return;
+    };
+    let work = live_work(app);
+    if work.is_empty() {
+        return;
+    }
+    match mode {
+        SignalQuit::Keep => record_keep(app, agent_slot, &work),
+        SignalQuit::Stop => record_stop(app, agent_slot, &work),
+    }
+}
+
+fn quit_tasks(work: &LiveWork) -> Vec<session::QuitTask> {
+    work.tasks
+        .iter()
+        .map(|t| session::QuitTask {
+            id: t.id,
+            text: t.text.clone(),
+            due_unix: t.due_unix,
+        })
+        .collect()
+}
+
+/// The `quit_state` entry for keeping `work` running at `timestamp`, given
+/// what [`crate::agent_registry::AgentRegistry::detach_all`] returned.
+/// Detached agents carry its pid and dir and `state: "detached"` (or
+/// `"detach_failed"` without an ack); live agents it did not detach (not
+/// yet running) are `"stopped"` by the exit. Pure.
+pub(in crate::mode::tui) fn quit_keep_entry(
+    work: &LiveWork,
+    detached: &[crate::agent_registry::DetachedAgent],
+    timestamp: &str,
+) -> session::SessionEntry {
+    session::SessionEntry::QuitState {
+        timestamp: timestamp.to_string(),
+        mode: "keep".into(),
+        agents: work
+            .agents
+            .iter()
+            .map(|a| match detached.iter().find(|d| d.id == a.id) {
+                Some(d) => session::QuitAgent {
+                    id: a.id.clone(),
+                    label: a.label.clone(),
+                    dir: d.dir.display().to_string(),
+                    state: if d.acked { "detached" } else { "detach_failed" }.into(),
+                    pid: Some(d.pid),
+                },
+                None => session::QuitAgent {
+                    id: a.id.clone(),
+                    label: a.label.clone(),
+                    dir: a.dir.display().to_string(),
+                    state: "stopped".into(),
+                    pid: a.pid,
+                },
+            })
+            .collect(),
+        tasks: quit_tasks(work),
+        jobs_stopped: work.jobs.len(),
+    }
 }
 
 /// The `quit_state` entry for stopping `work` at `timestamp`. Pure.
@@ -295,20 +468,13 @@ pub(in crate::mode::tui) fn quit_state_entry(
                 pid: a.pid,
             })
             .collect(),
-        tasks: work
-            .tasks
-            .iter()
-            .map(|t| session::QuitTask {
-                id: t.id,
-                text: t.text.clone(),
-                due_unix: t.due_unix,
-            })
-            .collect(),
+        tasks: quit_tasks(work),
         jobs_stopped: work.jobs.len(),
     }
 }
 
-/// The resume hint for the last quit of a session: the stopped agents
+/// The resume hint for the last quit of a session: the kept (mode
+/// "keep") or stopped agents
 /// and the scheduled tasks that never ran, from the last `quit_state`
 /// entry — but only when no message follows it, so the hint shows for
 /// the quit just before this resume and never again once the session
@@ -329,11 +495,27 @@ pub(in crate::mode::tui) fn quit_resume_hint(entries: &[session::SessionEntry]) 
     {
         return Vec::new();
     }
-    let session::SessionEntry::QuitState { agents, tasks, .. } = &entries[pos] else {
+    let session::SessionEntry::QuitState {
+        agents,
+        tasks,
+        mode,
+        ..
+    } = &entries[pos]
+    else {
         return Vec::new();
     };
     let mut out = Vec::new();
-    if !agents.is_empty() {
+    if mode == "keep" && !agents.is_empty() {
+        // Re-attaching them is the resume's job; the hint only names them.
+        let items: Vec<String> = agents
+            .iter()
+            .map(|a| agents_strip::sanitize(&format!("{} {}", a.id, a.label)))
+            .collect();
+        out.push(format!(
+            "◐ Last quit kept running: {} — they are re-attached below",
+            list_line(items)
+        ));
+    } else if !agents.is_empty() {
         let items: Vec<String> = agents
             .iter()
             .map(|a| {
@@ -507,8 +689,8 @@ mod tests {
     }
 
     #[test]
-    fn quit_with_work_asks_and_keep_asks_until_q2() {
-        for setting in [None, Some("ask"), Some("keep"), Some("bogus")] {
+    fn quit_with_work_asks_by_default() {
+        for setting in [None, Some("ask"), Some("bogus")] {
             let mut app = mkapp();
             app.settings_file.on_quit_with_work = setting.map(Into::into);
             assert!(
@@ -518,6 +700,19 @@ mod tests {
             assert!(app.quit_confirm.is_some());
             assert!(dock_overlay_open(&app));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn quit_with_keep_setting_keeps_without_overlay() {
+        let mut app = mkapp();
+        app.settings_file.on_quit_with_work = Some("keep".into());
+        let w = work(1, 1, 0);
+        match request_quit(&mut app, w.clone()) {
+            Some(KeyAction::QuitKeep(got)) => assert_eq!(got, w),
+            other => panic!("{other:?}"),
+        }
+        assert!(app.quit_confirm.is_none());
     }
 
     #[test]
@@ -549,14 +744,27 @@ mod tests {
         ));
         assert!(app.quit_confirm.is_none());
 
-        // Enter on the first item (Stop) stops; Down+Enter cancels.
+        // Enter on the default (first) item keeps on unix, stops
+        // elsewhere; the item after it stops; the last cancels.
         request_quit(&mut app, work(1, 0, 0));
-        assert!(matches!(
-            interpret_key(&mut app, key(KeyCode::Enter, KeyModifiers::NONE)),
-            KeyAction::QuitStop(_)
-        ));
+        let enter = interpret_key(&mut app, key(KeyCode::Enter, KeyModifiers::NONE));
+        #[cfg(unix)]
+        assert!(matches!(enter, KeyAction::QuitKeep(_)), "{enter:?}");
+        #[cfg(not(unix))]
+        assert!(matches!(enter, KeyAction::QuitStop(_)), "{enter:?}");
+        #[cfg(unix)]
+        {
+            request_quit(&mut app, work(1, 0, 0));
+            interpret_key(&mut app, key(KeyCode::Down, KeyModifiers::NONE));
+            assert!(matches!(
+                interpret_key(&mut app, key(KeyCode::Enter, KeyModifiers::NONE)),
+                KeyAction::QuitStop(_)
+            ));
+        }
         request_quit(&mut app, work(1, 0, 0));
-        interpret_key(&mut app, key(KeyCode::Down, KeyModifiers::NONE));
+        for _ in 1..QuitChoice::ALL.len() {
+            interpret_key(&mut app, key(KeyCode::Down, KeyModifiers::NONE));
+        }
         assert!(matches!(
             interpret_key(&mut app, key(KeyCode::Enter, KeyModifiers::NONE)),
             KeyAction::Nothing
@@ -578,10 +786,125 @@ mod tests {
     }
 
     #[test]
-    fn quit_menu_lists_stop_then_cancel() {
+    fn quit_menu_lists_keep_stop_cancel() {
         let c = QuitConfirm::new(work(1, 0, 0));
         let labels: Vec<_> = c.menu.visible().iter().map(|i| i.label.clone()).collect();
+        #[cfg(unix)]
+        assert_eq!(
+            labels,
+            [
+                "Keep them running and quit (resume this session to collect them)",
+                "Stop everything and quit",
+                "Don't quit (Esc)"
+            ]
+        );
+        #[cfg(not(unix))]
         assert_eq!(labels, ["Stop everything and quit", "Don't quit (Esc)"]);
+    }
+
+    #[test]
+    fn signals_route_hup_to_keep_and_term_to_stop() {
+        #[cfg(unix)]
+        {
+            use crate::mode::exit_signal::{EXIT_SIGHUP, EXIT_SIGTERM};
+            assert_eq!(signal_quit_mode(EXIT_SIGHUP), Some(SignalQuit::Keep));
+            assert_eq!(signal_quit_mode(EXIT_SIGTERM), Some(SignalQuit::Stop));
+        }
+        assert_eq!(signal_quit_mode(0), None);
+        assert_eq!(signal_quit_mode(1), None);
+    }
+
+    /// A signal exit after `/quit` already recorded, or with no work in
+    /// flight, writes nothing.
+    #[test]
+    fn quit_on_signal_skips_recorded_or_idle_exits() {
+        let home = crate::TempNanopiHome::new();
+        let path = home.path().join("s.jsonl");
+        session::open_or_create_at(&path, home.path(), "m", "http://x").unwrap();
+        let slot: Arc<Mutex<Option<Agent>>> = Arc::new(Mutex::new(None));
+        let mut app = mkapp();
+        quit_on_signal(&mut app, &slot, 129);
+        quit_on_signal(&mut app, &slot, 143);
+        assert!(!app.quit_recorded, "no work: nothing kept or stopped");
+        app.quit_recorded = true;
+        app.schedule
+            .add(
+                std::time::Duration::from_secs(600),
+                "t",
+                None,
+                std::time::Instant::now(),
+            )
+            .unwrap();
+        quit_on_signal(&mut app, &slot, 143);
+        let (_, entries) = session::read_session(&path).unwrap();
+        assert!(entries.is_empty());
+    }
+
+    #[test]
+    fn quit_keep_entry_takes_detach_results() {
+        let mut w = work(3, 1, 2);
+        w.tasks[0].due_unix = 1_800_000_000;
+        let detached = vec![
+            crate::agent_registry::DetachedAgent {
+                id: "a0".into(),
+                label: Some("x".into()),
+                dir: PathBuf::from("/d/a0"),
+                pid: 4242,
+                acked: true,
+            },
+            crate::agent_registry::DetachedAgent {
+                id: "a1".into(),
+                label: None,
+                dir: PathBuf::from("/d/a1"),
+                pid: 4343,
+                acked: false,
+            },
+        ];
+        let entry = quit_keep_entry(&w, &detached, "t");
+        let json = serde_json::to_value(&entry).unwrap();
+        let back: session::SessionEntry = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&back).unwrap(), json);
+        let session::SessionEntry::QuitState {
+            mode,
+            agents,
+            tasks,
+            jobs_stopped,
+            ..
+        } = entry
+        else {
+            panic!()
+        };
+        assert_eq!(mode, "keep");
+        assert_eq!(
+            (
+                agents[0].state.as_str(),
+                agents[0].pid,
+                agents[0].dir.as_str()
+            ),
+            ("detached", Some(4242), "/d/a0")
+        );
+        assert_eq!(
+            (agents[1].state.as_str(), agents[1].pid),
+            ("detach_failed", Some(4343))
+        );
+        assert_eq!(agents[2].state, "stopped", "not detached → dies on exit");
+        assert_eq!(tasks[0].due_unix, 1_800_000_000);
+        assert_eq!(jobs_stopped, 2);
+    }
+
+    #[test]
+    fn resume_hint_for_keep_names_kept_agents() {
+        let mut w = work(2, 1, 0);
+        w.agents[0].id = "a3".into();
+        w.agents[0].label = "Curie".into();
+        let entries = vec![quit_keep_entry(&w, &[], "t")];
+        assert_eq!(
+            quit_resume_hint(&entries),
+            [
+                "◐ Last quit kept running: a3 Curie, a1 agent1 — they are re-attached below",
+                "◐ Scheduled tasks that never ran: #1 task0",
+            ]
+        );
     }
 
     #[test]

@@ -29,8 +29,8 @@ pub struct SettingsFile {
     pub default_project_trust: Option<TrustLevelSer>,
     /// Quitting while agents / scheduled tasks / jobs are in flight:
     /// "ask" | "keep" | "stop"; None or anything else = ask. A String for
-    /// the same typo tolerance as `tips_lang`. "keep" is treated as ask
-    /// until Q2 implements it.
+    /// the same typo tolerance as `tips_lang`. Off unix "keep" is treated
+    /// as ask (agents cannot be detached there).
     pub on_quit_with_work: Option<String>,
     #[serde(default)]
     pub keybindings: HashMap<ActionId, KeySpec>,

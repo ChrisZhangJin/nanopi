@@ -38,6 +38,10 @@ pub(super) enum KeyAction {
     /// Quit and stop the listed in-flight work (overlay "Stop", Ctrl+C in
     /// the overlay, or `on_quit_with_work = "stop"`).
     QuitStop(LiveWork),
+    /// Quit leaving the live agents running, detached (overlay "Keep", the
+    /// default, or `on_quit_with_work = "keep"`; unix only).
+    #[cfg_attr(not(unix), allow(dead_code))]
+    QuitKeep(LiveWork),
     ShowBase,
     RequestBaseMove(String),
     ConfirmBaseMove(crate::base::Move),

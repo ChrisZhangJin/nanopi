@@ -165,7 +165,7 @@ pub enum SessionEntry {
     QuitState {
         #[serde(default)]
         timestamp: String,
-        /// `"stop"`; `"keep"` is reserved for the keep-running exit.
+        /// `"stop"`, or `"keep"` for the keep-running exit (agents detached).
         #[serde(default)]
         mode: String,
         #[serde(default)]

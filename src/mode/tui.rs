@@ -388,8 +388,8 @@ fn cycle_settings_row(app: &mut App, row: SettingsRow) {
             });
         }
         SettingsRow::OnQuitWithWork => {
-            // ask → keep → stop → ask. "keep" behaves as ask until Q2
-            // implements it (see `quit::request_quit`).
+            // ask → keep → stop → ask. Off unix "keep" behaves as ask
+            // (nothing can be detached; see `quit::request_quit`).
             let next = match quit_policy(&app.settings_file) {
                 QuitPolicy::Ask => "keep",
                 QuitPolicy::Keep => "stop",
@@ -1233,6 +1233,11 @@ pub async fn run_tui_mode(
     // it open) and write what it held back to the real scrollback.
     app.model_probe = None;
     let _ = close_agent_panel(&mut terminal, &mut app);
+    // A signal exit never went through `/quit`: SIGHUP keeps the live
+    // agents (detached before `kill_all`), SIGTERM stops them.
+    if let Ok(code) = &result {
+        quit::quit_on_signal(&mut app, &agent_slot, *code);
+    }
     // TUI quit: stop every live agent child before anything else.
     if let Some(reg) = crate::agent_registry::global() {
         reg.kill_all();
@@ -1590,6 +1595,9 @@ struct App {
     session_id: String,
     model: String,
     should_exit: bool,
+    /// `/quit` already kept or stopped the live work and wrote its
+    /// `quit_state`; the exit teardown must not do it again.
+    quit_recorded: bool,
     cwd: PathBuf,
     /// Git branch of `cwd` as the dock shows it. `draw_dock` only reads
     /// this; `refresh_git_branch` (on the tick) re-reads `.git/HEAD`.
@@ -1835,6 +1843,7 @@ impl App {
             session_id,
             model,
             should_exit: false,
+            quit_recorded: false,
             git_branch: GitBranchCache::default(),
             cwd,
             api_kind,
