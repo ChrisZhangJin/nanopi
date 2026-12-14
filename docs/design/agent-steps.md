@@ -789,6 +789,8 @@ worker 在子进程里跑，它的 `JobManager` 不在本进程，`views()` 拿�
 
 ## 6. system-one 分析
 
+> **已被取代（2026-12-15）**：本节由 [system-one.md](system-one.md) 取代，依据见 [system-one-research.md](system-one-research.md) §4–§5。S1 不再预测下一步 kind；R1–R7 只保留为离线分析标签；`--jev` 导出（§6.3）和影子模式（§6.4）不再实施；`nanopi stats steps`（§6.2）中「按 kind 的耗时」和「常见序列」两块输出改由 system-one.md §7.2 S1-M0 实现。下面的原文作为历史记录保留。
+
 本节回答 G3：哪些 step 可以交给 system-one，能省多少时间。顺序是先用规则离线统计（§6.1–6.2），再导出数据让 systemone 学（§6.3），最后用影子模式在线比对（§6.4）。本期不让 system-one 做任何实际决策。
 
 ### 6.1 候选规则
@@ -991,6 +993,8 @@ systemone 响应里取 `answers.next_kind.choice` 和 `confidence`，与标签�
 
 ### 7.6 M5：分析与导出
 
+> **已被取代（2026-12-15）**：由 [system-one.md](system-one.md) §7 的 S1-M0 到 S1-M4 取代，本期不再实施；原文作为历史记录保留。
+
 - **用户感受**：Steps tab 出现 `◆` 和理由；`nanopi stats steps` / `/stats steps` 看到哪些步可以交给 system-one、能省多少；`/agents steps <id>` 打印可复制的 step 表；可以导出 systemone 训练 / 评估数据。
 - **改动文件**：新建 `s1_candidate` 规则模块、`src/stats/tool_durations.rs`（`stats steps` 查询、`/stats` 解析）、`main.rs`（`stats steps`、`steps export`）、`submit.rs`（补全）、`commands/agents.rs`（`steps` 子命令）、`src/mode/agent_steps.rs`（Steps tab 的 `◆` 列）。
 - **步骤**（6 步）：
@@ -1004,6 +1008,8 @@ systemone 响应里取 `answers.next_kind.choice` 和 `confidence`，与标签�
 - **风险**：规则过宽导致估计虚高——显示的是上限，且有 `think_ms` 加权；脱敏漏项——T32 用含路径和 token 的合成数据断言。
 
 ### 7.7 M6：影子模式
+
+> **已被取代（2026-12-15）**：影子模式改为对块级筛选做影子运行，见 [system-one.md](system-one.md) §4.6 与 §7.4 S1-M2；本期不再实施，原文作为历史记录保留。
 
 - **用户感受**：开启后 Steps tab 出现 `≡` / `≠`，`nanopi stats steps --shadow` 显示一致率；不开启时无任何变化。
 - **改动文件**：配置模块（`[systemone]` 段）、新建 systemone 客户端模块、step writer（`shadow` 字段）、`src/stats/tool_durations.rs`（`--shadow`）、`src/mode/agent_steps.rs`（`≡` / `≠`）。
