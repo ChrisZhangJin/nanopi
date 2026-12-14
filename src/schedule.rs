@@ -106,6 +106,42 @@ impl Schedule {
         Ok(t)
     }
 
+    /// Q2c: bring back a task an earlier process kept at a keep-quit. No
+    /// delay bounds (it may be overdue: `due` <= `now` fires on the next
+    /// idle tick), but [`MAX_PENDING`] still applies. Keeps `id` unless
+    /// it is already pending, and never hands it out again.
+    pub fn restore(
+        &self,
+        id: u32,
+        task: &str,
+        due: Instant,
+        now: Instant,
+    ) -> Result<ScheduledTask, String> {
+        let task: String = task.trim().chars().take(MAX_TASK_CHARS).collect();
+        if task.is_empty() {
+            return Err("empty task".into());
+        }
+        let mut g = self.lock();
+        if g.tasks.len() >= MAX_PENDING {
+            return Err(format!("{MAX_PENDING} tasks are already pending"));
+        }
+        let id = if id == 0 || g.tasks.iter().any(|t| t.id == id) {
+            g.last_id + 1
+        } else {
+            id
+        };
+        g.last_id = g.last_id.max(id);
+        let t = ScheduledTask {
+            id,
+            task,
+            reason: None,
+            created: now,
+            due,
+        };
+        g.tasks.push(t.clone());
+        Ok(t)
+    }
+
     /// Pending tasks, soonest first (ties by id).
     pub fn pending(&self) -> Vec<ScheduledTask> {
         let mut v = self.lock().tasks.clone();

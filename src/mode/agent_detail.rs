@@ -40,15 +40,18 @@ const ROW_BRIEF_CAP: u64 = 16 * 1024;
 // Small text helpers
 // ─────────────────────────────────────────────────────────────────────
 
-/// `a` followed by digits: the shape of a registry agent id.
+/// The shape of a registry agent id: `a<N>`, or `p<N>` for an agent re-attached from an earlier process.
 pub fn is_agent_id(q: &str) -> bool {
     q.strip_prefix('a')
+        .or_else(|| q.strip_prefix('p'))
         .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// Numeric suffix of an agent id, for ordering (`a10` after `a9`).
+/// Numeric suffix of an agent id, for ordering (`a10` after `a9`); a
+/// re-attached `p<N>` (Q2c) orders by its number too.
 fn id_number(id: &str) -> u64 {
     id.strip_prefix('a')
+        .or_else(|| id.strip_prefix('p'))
         .and_then(|d| d.parse().ok())
         .unwrap_or(u64::MAX)
 }

@@ -200,6 +200,10 @@ pub struct AgentRegistry {
     /// outlives this process, so nothing here may kill it or record an
     /// outcome for it. The entry itself stays `Running`.
     detached: Mutex<std::collections::HashSet<String>>,
+    /// Ids re-attached from an earlier process's keep-quit (Q2c): their
+    /// child is already detached, so a later `detach_all` must not wait
+    /// for (or delete) an ack it will never write again.
+    reattached: Mutex<std::collections::HashSet<String>>,
 }
 
 /// One agent handed off by [`AgentRegistry::detach_all`].
@@ -315,6 +319,7 @@ impl AgentRegistry {
             group_counter: AtomicU64::new(0),
             chains: Mutex::new(BTreeMap::new()),
             detached: Mutex::new(std::collections::HashSet::new()),
+            reattached: Mutex::new(std::collections::HashSet::new()),
         })
     }
 
@@ -1172,6 +1177,11 @@ impl AgentRegistry {
                 .filter(|e| e.state == AgentState::Running)
                 .filter_map(|e| e.pid.map(|p| (e.id.clone(), p, e.dir.clone())))
                 .collect();
+            let reattached = self
+                .reattached
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
             for (id, pid, dir) in &picked {
                 self.detached
                     .lock()
@@ -1182,7 +1192,9 @@ impl AgentRegistry {
                     .unwrap_or_else(|e| e.into_inner())
                     .get_or_insert_with(Default::default)
                     .insert(*pid);
-                let _ = std::fs::remove_file(dir.join(DETACHED_ACK));
+                if !reattached.contains(id) {
+                    let _ = std::fs::remove_file(dir.join(DETACHED_ACK));
+                }
             }
             let deadline = Instant::now() + DETACH_ACK_WAIT;
             let mut signalled = vec![false; picked.len()];
@@ -1236,6 +1248,64 @@ impl AgentRegistry {
                     }
                 })
                 .collect()
+        }
+    }
+
+    /// Q2c: track an agent an earlier nanopi process kept running at its
+    /// quit (`prev_id` was its id there, e.g. `a3`). It gets an id that
+    /// cannot clash with this run's `a<N>`: `p<N>` (next free `p<M>` if
+    /// taken). `dir` stays in the old run, `pid` is kept, state Running.
+    /// `/quit` stop and `kill_all` kill it like any child; a keep-quit
+    /// detaches it again without waiting for a second ack.
+    pub fn reattach(&self, prev_id: &str, dir: PathBuf, pid: u32) -> String {
+        let mut entries = self.lock();
+        if let Some(e) = entries.iter().find(|e| e.dir == dir) {
+            return e.id.clone();
+        }
+        let taken = |id: &str| entries.iter().any(|e| e.id == id);
+        let mut n = prev_id
+            .trim_start_matches(['a', 'p'])
+            .parse::<u64>()
+            .unwrap_or(1)
+            .max(1);
+        while taken(&format!("p{n}")) {
+            n += 1;
+        }
+        let id = format!("p{n}");
+        let brief = std::fs::read_to_string(dir.join("brief.md")).unwrap_or_default();
+        entries.push(AgentEntry {
+            route: crate::worker_routing::RouteRecord {
+                model: crate::agent::brief::front_matter_get(&brief, "model")
+                    .filter(|s| s != "(inherit)"),
+                account: crate::agent::brief::front_matter_get(&brief, "account"),
+                source: crate::agent::brief::front_matter_get(&brief, "route_source"),
+                reason: crate::agent::brief::front_matter_get(&brief, "route_reason"),
+            },
+            id: id.clone(),
+            pid: Some(pid),
+            transcript_start: None,
+            state: AgentState::Running,
+            started: Instant::now(),
+            finished: None,
+            dir,
+        });
+        drop(entries);
+        self.reattached
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id.clone());
+        id
+    }
+
+    /// Q2c: a re-attached agent ended (its own process wrote the report
+    /// and state): update the in-memory entry only.
+    pub fn finish_reattached(&self, id: &str, state: AgentState) {
+        if let Some(e) = self.lock().iter_mut().find(|e| e.id == id) {
+            if !e.state.is_terminal() {
+                e.state = state;
+                e.finished.get_or_insert_with(Instant::now);
+                e.pid = None;
+            }
         }
     }
 
@@ -1461,8 +1531,7 @@ fn read_label(dir: &Path) -> Option<String> {
 /// Start time of `pid` in clock ticks since boot (`/proc/<pid>/stat`
 /// field 22): with the pid it identifies the process across pid reuse.
 /// `None` off Linux or when unreadable.
-#[cfg(unix)]
-fn proc_start(pid: u32) -> Option<u64> {
+pub fn proc_start(pid: u32) -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
         let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;

@@ -1087,7 +1087,7 @@ systemone 响应里取 `answers.next_kind.choice` 和 `confidence`，与标签�
 | 工作 | 保留并退出（Q2） | 全部停止并退出 |
 |------|------------------|----------------|
 | agent | 从父进程剥离，继续跑；`quit_state{mode:"keep"}` 记录；恢复时重新接回 | 先 `mark_stop_source(all, "user")`，再 `kill_all()`；`quit_state{mode:"stop"}` |
-| 定时任务 | 不能触发（只存内存、要经过本进程的模型回合）；记入 `quit_state.tasks`，恢复时只提示 | 丢弃；记入 `quit_state.tasks` |
+| 定时任务 | 不能触发（只存内存、要经过本进程的模型回合）；记入 `quit_state.tasks`，恢复时重新排上（过期的标 `[late by Xm]`，见 8.8） | 丢弃；记入 `quit_state.tasks` |
 | job | **仍然停止**：输出要经过 TUI，进程没了没人读；计入 `jobs_stopped` | 停止；计入 `jobs_stopped` |
 | goal / loop | 沿用 `/background`（`hand_off_to_background`） | 随进程结束 |
 
@@ -1121,3 +1121,13 @@ session 文件里追加一行 `SessionEntry::QuitState`（`type = "quit_state"`�
 - **Q1（本期）**：`KeyAction::RequestQuit`，汇总在途工作，确认框（停止 / 不退出），`on_quit_with_work`，停止路径与 `quit_state` 写入，恢复提示，测试。
 - **Q2**：「保留运行并退出」，agent 从父进程剥离，恢复时重新接回，SIGHUP 按保留处理，`keep` 设置生效。
 - **Q3（可选）**：后台 worker 触发定时任务，使「保留」下的定时任务也能执行。需要把任务落盘，并决定谁来发提示，另行设计。
+
+### 8.8 实现说明：恢复时接回（Q2c）
+
+- 入口：启动时恢复（`tui.rs` 的 `SessionChoice::Resume`）和 `/resume`（`actions/session.rs`），都在 `show_quit_resume_hint` 之后调用 `reattach::reattach_on_resume`。只处理最后一条 `quit_state` 为 `keep` 且其后没有新 message 的会话。
+- 判定（`reattach::classify`，纯函数）：`report.md` 非空 → Finished；否则 pid（取自 `detached.json`，缺省用 `quit_state` 里的）存活 → Running，否则 Lost。Linux 上还要求 `/proc/<pid>/stat` 第 22 字段等于 `detached.json` 的 `proc_start`，防 pid 复用。**其他 Unix 只看 `pid_alive`**：pid 被复用时会被误判为仍在运行，直到那个进程退出后再按 Lost 处理。
+- 重新注册：`AgentRegistry::reattach` 用 `p<N>` 作 id（N 取原来的 `a<N>`，冲突时顺延），不与新 run 的 `a1…` 冲突；`dir` 指向旧 run，`pid` 保留，状态 Running。`is_agent_id` / 排序都接受 `p<N>`。
+- 等待：每个 Running 的 agent 起一个 tokio 任务，每 2 秒查一次 `report.md` 与进程；出现 report 后按 front matter 的 `state`、`cap_report` 截断，用 `push_report` 送达（与普通后台 agent 同格式，经 `take_reports` 进入 orchestrator），同时回写 brief 的 `state`。进程消失 5 秒仍无 report → Lost，滚动区提示。任务在会话切换（`end_goal_and_loop`）、再次 resume 和退出时取消。
+- 不重复送达：送达或判为 Lost 后在 agent 目录写 `collected.json`（`session_id`、`collected_at`、`outcome`），之后的 resume 跳过；加上「quit_state 之后有 message 就不处理」的规则。
+- 启动时的 `archive::mark_interrupted` 跳过 `detached.json` 里 pid 仍存活的 agent，否则新进程会先把保留的 agent 标成 interrupted。
+- 定时任务：`Schedule::restore` 按 `due_unix - now` 换算 due，绕开工具入口的 60 秒下限，但仍遵守 `MAX_PENDING`，超出的只提示不恢复。已过期的立即到期，内容前加 `[late by Xm]`，触发消息仍是 `[Scheduled task #N, set … ago]`。

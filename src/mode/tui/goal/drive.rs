@@ -88,6 +88,10 @@ pub(in crate::mode::tui) fn end_goal_and_loop(
         goal_line(term, &format!("⟳ loop stopped ({why})"), Color::Magenta)?;
     }
     app.loop_turn = false;
+    // So do the report polls of agents re-attached on resume (Q2c).
+    if let Some(t) = app.reattach_cancel.take() {
+        t.cancel();
+    }
     // Scheduled tasks belong to their conversation too.
     let n = app.schedule.cancel_all();
     if n > 0 {

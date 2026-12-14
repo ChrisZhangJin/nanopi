@@ -187,6 +187,19 @@ pub fn run_is_live(run_dir: &Path) -> bool {
     }
 }
 
+/// Whether `agent_dir` holds a `detached.json` (Q2a) whose pid is alive:
+/// a child kept running past its nanopi's quit, not an interrupted one.
+fn detached_alive(agent_dir: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(agent_dir.join("detached.json")) else {
+        return false;
+    };
+    serde_json::from_str::<serde_json::Value>(&text)
+        .ok()
+        .and_then(|v| v["pid"].as_u64())
+        .and_then(|p| u32::try_from(p).ok())
+        .is_some_and(crate::background::pid_alive)
+}
+
 /// Mark every non-terminal agent brief in every run other than
 /// `current_run` (and not currently live) as `interrupted` (D-06). Never
 /// spawns anything. Returns the count rewritten. Missing `agents_root` ->
@@ -228,6 +241,10 @@ pub fn mark_interrupted(agents_root: &Path, current_run: &str) -> io::Result<usi
                 continue;
             };
             if is_terminal_state(&state) {
+                continue;
+            }
+            if detached_alive(&agent_dir) {
+                // Q2c: kept running at a keep-quit; it outlived its run.
                 continue;
             }
             set_agent_state(&agent_dir, "interrupted")?;

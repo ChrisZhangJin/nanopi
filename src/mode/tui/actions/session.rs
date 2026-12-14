@@ -305,6 +305,7 @@ pub(in crate::mode::tui) async fn session_actions(
             insert_line(term, Line::from(""))?;
             replay_history(term, app, &entries)?;
             show_quit_resume_hint(term, &entries)?;
+            reattach::reattach_on_resume(term, app, &entries)?;
         }
         KeyAction::ShowCurrentName => {
             let current_name = {

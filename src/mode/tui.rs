@@ -83,6 +83,7 @@ mod panels;
 mod profile_cmd;
 mod prompts;
 mod quit;
+mod reattach;
 mod reload;
 mod routing;
 mod scrollback;
@@ -1184,6 +1185,7 @@ pub async fn run_tui_mode(
             insert_line(&mut terminal, Line::from(""))?;
             replay_history(&mut terminal, &mut app, &entries)?;
             show_quit_resume_hint(&mut terminal, &entries)?;
+            reattach::reattach_on_resume(&mut terminal, &mut app, &entries)?;
         }
     }
 
@@ -1233,6 +1235,9 @@ pub async fn run_tui_mode(
     // it open) and write what it held back to the real scrollback.
     app.model_probe = None;
     let _ = close_agent_panel(&mut terminal, &mut app);
+    if let Some(t) = app.reattach_cancel.take() {
+        t.cancel();
+    }
     // A signal exit never went through `/quit`: SIGHUP keeps the live
     // agents (detached before `kill_all`), SIGTERM stops them.
     if let Ok(code) = &result {
@@ -1598,6 +1603,9 @@ struct App {
     /// `/quit` already kept or stopped the live work and wrote its
     /// `quit_state`; the exit teardown must not do it again.
     quit_recorded: bool,
+    /// Cancels the report polls of agents re-attached on resume (Q2c);
+    /// fired on session switch and at exit.
+    reattach_cancel: Option<CancellationToken>,
     cwd: PathBuf,
     /// Git branch of `cwd` as the dock shows it. `draw_dock` only reads
     /// this; `refresh_git_branch` (on the tick) re-reads `.git/HEAD`.
@@ -1844,6 +1852,7 @@ impl App {
             model,
             should_exit: false,
             quit_recorded: false,
+            reattach_cancel: None,
             git_branch: GitBranchCache::default(),
             cwd,
             api_kind,

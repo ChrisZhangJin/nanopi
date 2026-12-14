@@ -215,7 +215,7 @@ pub(super) const PARENT_REPORT_CAP: usize = 8 * 1024;
 /// Cap `text` to `PARENT_REPORT_CAP` bytes at a UTF-8 char boundary,
 /// appending a truncation note naming `report_path` when cut (D-06).
 /// Pure.
-pub(super) fn cap_report(text: String, report_path: &Path) -> String {
+pub(crate) fn cap_report(text: String, report_path: &Path) -> String {
     if text.len() <= PARENT_REPORT_CAP {
         return text;
     }
