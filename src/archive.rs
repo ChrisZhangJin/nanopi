@@ -447,6 +447,10 @@ pub enum CleanMode {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CleanReport {
     pub removed_runs: usize,
+    /// Runs [`auto_prune`] slimmed down to their core files instead of
+    /// deleting (always 0 for an explicit [`clean_runs`]).
+    pub slimmed_runs: usize,
+    /// Bytes freed, by whole-run removal and by slimming alike.
     pub removed_bytes: u64,
     pub skipped_live: Vec<String>,
 }
@@ -478,6 +482,38 @@ pub fn clean_runs_in(
     mode: CleanMode,
     temp_root: &Path,
 ) -> io::Result<CleanReport> {
+    prune_runs_in(agents_root, current_run, mode, temp_root, false)
+}
+
+/// Marker written into a run dir once [`slim_run`] reduced it to its core
+/// files; such a run is skipped by later auto-prunes.
+pub const SLIM_MARKER: &str = ".slim";
+
+/// Files kept in each agent dir of a slimmed run: what `/agents` lists and
+/// what offline analysis of worker runs needs.
+pub const SLIM_KEEP_AGENT: &[&str] = &[
+    "transcript.jsonl",
+    "timeline.jsonl",
+    "brief.md",
+    "report.md",
+    "plan.json",
+    "steps",
+];
+
+/// Run-level files kept in a slimmed run (`index.md` for listing,
+/// `run.pid` for liveness checks, the marker itself).
+pub const SLIM_KEEP_RUN: &[&str] = &["index.md", "run.pid", SLIM_MARKER];
+
+/// Shared selection for [`clean_runs_in`] (`slim == false`: delete whole
+/// runs) and [`auto_prune`] (`slim == true`: keep core files, see
+/// [`slim_run`]; already slimmed runs are skipped and not counted).
+fn prune_runs_in(
+    agents_root: &Path,
+    current_run: &str,
+    mode: CleanMode,
+    temp_root: &Path,
+    slim: bool,
+) -> io::Result<CleanReport> {
     let entries = match std::fs::read_dir(agents_root) {
         Ok(e) => e,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(CleanReport::default()),
@@ -502,6 +538,9 @@ pub fn clean_runs_in(
             continue;
         }
         let run_dir = entry.path();
+        if slim && run_dir.join(SLIM_MARKER).exists() {
+            continue;
+        }
         if run_is_protected(&run_dir) {
             report.skipped_live.push(name);
             continue;
@@ -532,6 +571,11 @@ pub fn clean_runs_in(
     };
 
     for (_, run_dir) in &to_remove {
+        if slim {
+            report.removed_bytes += slim_run(run_dir)?;
+            report.slimmed_runs += 1;
+            continue;
+        }
         let bytes = dir_size(run_dir);
         std::fs::remove_dir_all(run_dir)?;
         report.removed_runs += 1;
@@ -548,6 +592,46 @@ pub fn clean_runs_in(
     }
 
     Ok(report)
+}
+
+/// Reduce one run dir to its core files and mark it slimmed; returns the
+/// bytes freed. Each agent dir (a directory holding `brief.md`) keeps
+/// [`SLIM_KEEP_AGENT`]; the run dir keeps [`SLIM_KEEP_RUN`] plus its agent
+/// dirs. Everything else, including any other subdirectory, is removed.
+/// Symlinks are removed as links and never followed (T-02-14).
+fn slim_run(run_dir: &Path) -> io::Result<u64> {
+    let mut freed = 0u64;
+    for entry in std::fs::read_dir(run_dir)?.filter_map(|e| e.ok()) {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_dir() && path.join("brief.md").is_file() {
+            for inner in std::fs::read_dir(&path)?.filter_map(|e| e.ok()) {
+                let inner_name = inner.file_name().to_string_lossy().into_owned();
+                if !SLIM_KEEP_AGENT.contains(&inner_name.as_str()) {
+                    freed += remove_entry(&inner.path())?;
+                }
+            }
+        } else if !SLIM_KEEP_RUN.contains(&name.as_str()) {
+            freed += remove_entry(&path)?;
+        }
+    }
+    atomic_or_create(&run_dir.join(SLIM_MARKER), b"")?;
+    Ok(freed)
+}
+
+/// Remove a file, symlink or directory tree; returns its size.
+fn remove_entry(path: &Path) -> io::Result<u64> {
+    let bytes = dir_size(path);
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.is_dir() {
+        std::fs::remove_dir_all(path)?;
+    } else {
+        std::fs::remove_file(path)?;
+    }
+    Ok(bytes)
 }
 
 /// Delete the `<tmp>/nanopi-target-<run>-*` build dirs of one removed run
@@ -578,20 +662,35 @@ fn remove_run_target_dirs(run: &str, temp_root: &Path) {
 
 /// Startup auto-prune per D-09: `keep_days == 0` disables pruning
 /// entirely (empty report, no filesystem access beyond the check);
-/// otherwise delegates to [`clean_runs`] with
-/// `CleanMode::OlderThanDays(keep_days)`.
+/// otherwise runs at least `keep_days` old are *slimmed*, not deleted:
+/// each keeps its transcripts, timelines, briefs, reports, plans and
+/// step records (see [`SLIM_KEEP_AGENT`]) and gets a [`SLIM_MARKER`] so
+/// later prunes skip it. Their cargo build dirs are still removed.
+/// Explicit `/agents clean` ([`clean_runs`]) still deletes whole runs.
 pub fn auto_prune(
     agents_root: &Path,
     current_run: &str,
     keep_days: u64,
 ) -> io::Result<CleanReport> {
+    auto_prune_in(agents_root, current_run, keep_days, &std::env::temp_dir())
+}
+
+/// [`auto_prune`] with an injectable temp root (see [`clean_runs_in`]).
+pub fn auto_prune_in(
+    agents_root: &Path,
+    current_run: &str,
+    keep_days: u64,
+    temp_root: &Path,
+) -> io::Result<CleanReport> {
     if keep_days == 0 {
         return Ok(CleanReport::default());
     }
-    clean_runs(
+    prune_runs_in(
         agents_root,
         current_run,
         CleanMode::OlderThanDays(keep_days),
+        temp_root,
+        true,
     )
 }
 

@@ -564,8 +564,130 @@ fn auto_prune_delegates_to_older_than_days() {
     make_run(root, &old);
 
     let report = auto_prune(root, &current, 2).unwrap();
-    assert_eq!(report.removed_runs, 1);
-    assert!(!root.join(&old).exists());
+    assert_eq!(report.removed_runs, 0);
+    assert_eq!(report.slimmed_runs, 1);
+    assert!(root.join(&old).join(SLIM_MARKER).exists());
+}
+
+/// An expired run with every kind of archive file in it.
+fn make_full_run(root: &Path, run_id: &str) -> PathBuf {
+    let run = make_run(root, run_id);
+    std::fs::write(run.join("index.md"), "# Run\n").unwrap();
+    std::fs::write(run.join(".watchdog-tool_overrun-x-first0"), "").unwrap();
+    let agent = run.join("a1");
+    write_brief(&agent, "done", "a1", "worker");
+    for f in [
+        "transcript.jsonl",
+        "timeline.jsonl",
+        "report.md",
+        "plan.json",
+        "events.jsonl",
+        "timeline.live",
+        "cache-live.json",
+        "tools.json",
+        ".timeline.lock",
+    ] {
+        std::fs::write(agent.join(f), vec![b'x'; 100]).unwrap();
+    }
+    std::fs::create_dir_all(agent.join("steps")).unwrap();
+    std::fs::write(agent.join("steps").join("1.md"), "s").unwrap();
+    std::fs::create_dir_all(agent.join("scratch")).unwrap();
+    std::fs::write(agent.join("scratch").join("big.bin"), vec![0u8; 1000]).unwrap();
+    run
+}
+
+fn names(dir: &Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    v.sort();
+    v
+}
+
+#[test]
+fn auto_prune_slims_expired_runs_keeping_core_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let temp_root = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let current = run_id_days_ago(0, "dddddddd");
+    make_run(root, &current);
+    let old = run_id_days_ago(10, "aaaaaaaa");
+    let run = make_full_run(root, &old);
+    let recent = run_id_days_ago(1, "cccccccc");
+    let recent_run = make_full_run(root, &recent);
+    let before = names(&recent_run.join("a1"));
+
+    let report = auto_prune_in(root, &current, 2, temp_root.path()).unwrap();
+    assert_eq!(report.slimmed_runs, 1);
+    assert_eq!(report.removed_runs, 0);
+    assert!(report.removed_bytes >= 1000 + 5 * 100);
+    assert_eq!(names(&run), vec![".slim", "a1", "index.md"]);
+    assert_eq!(
+        names(&run.join("a1")),
+        vec![
+            "brief.md",
+            "plan.json",
+            "report.md",
+            "steps",
+            "timeline.jsonl",
+            "transcript.jsonl"
+        ]
+    );
+    assert!(run.join("a1").join("steps").join("1.md").exists());
+    // Not expired: untouched.
+    assert_eq!(names(&recent_run.join("a1")), before);
+    assert!(!recent_run.join(SLIM_MARKER).exists());
+
+    // A slimmed run is not processed or counted again.
+    let again = auto_prune_in(root, &current, 2, temp_root.path()).unwrap();
+    assert_eq!(again, CleanReport::default());
+    assert!(run.join("a1").join("transcript.jsonl").exists());
+}
+
+#[test]
+fn explicit_clean_still_removes_slimmed_and_full_runs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let temp_root = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let current = run_id_days_ago(0, "dddddddd");
+    make_run(root, &current);
+    let old = run_id_days_ago(10, "aaaaaaaa");
+    let old_run = make_full_run(root, &old);
+    let other = run_id_days_ago(9, "bbbbbbbb");
+    let other_run = make_full_run(root, &other);
+    auto_prune_in(root, &current, 2, temp_root.path()).unwrap();
+    assert!(old_run.join(SLIM_MARKER).exists());
+
+    let report = clean_runs_in(
+        root,
+        &current,
+        CleanMode::OlderThanDays(2),
+        temp_root.path(),
+    )
+    .unwrap();
+    assert_eq!(report.removed_runs, 2);
+    assert_eq!(report.slimmed_runs, 0);
+    assert!(!old_run.exists());
+    assert!(!other_run.exists());
+    assert!(root.join(&current).exists());
+}
+
+#[test]
+fn auto_prune_never_slims_live_runs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let temp_root = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let current = run_id_days_ago(0, "dddddddd");
+    let old = run_id_days_ago(10, "aaaaaaaa");
+    let run = make_full_run(root, &old);
+    write_brief(&run.join("a1"), "running", "a1", "worker");
+
+    let report = auto_prune_in(root, &current, 2, temp_root.path()).unwrap();
+    assert_eq!(report.slimmed_runs, 0);
+    assert_eq!(report.skipped_live, vec![old.clone()]);
+    assert!(run.join("a1").join("events.jsonl").exists());
+    assert!(!run.join(SLIM_MARKER).exists());
 }
 
 #[test]

@@ -475,8 +475,8 @@ pub struct AgentConfig {
     pub token_budget: Option<u64>,
     /// Per-child wall-clock timeout in seconds. Default 10_800 (3 h).
     pub timeout_secs: u64,
-    /// Auto-prune runs older than this many days at startup. Default 2;
-    /// 0 disables.
+    /// Auto-prune runs older than this many days at startup (slimmed to
+    /// their core files, see `archive::auto_prune`). Default 2; 0 disables.
     pub archive_keep_days: u64,
 }
 

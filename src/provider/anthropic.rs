@@ -962,7 +962,7 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
         // retried try finally succeeded (design §2.2 rule 3) and close the
         // container span.
         env.finish_ok(&mut diagnostics_request);
-        tl_request_span.ok();
+        tl_request_span.end(tl::Outcome::Ok, tl::Fields::usage(&final_usage));
         Ok(final_usage)
     }
 }

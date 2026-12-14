@@ -389,6 +389,18 @@ pub struct TimelineLine {
     /// Optional shared-monotone sample for cross-process projection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anchor_mono: Option<u64>,
+    /// Input tokens of a completed request (`request` end only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_tok: Option<u64>,
+    /// Output tokens of a completed request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub out_tok: Option<u64>,
+    /// Cache-read input tokens of a completed request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read_tok: Option<u64>,
+    /// Cache-write input tokens of a completed request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_tok: Option<u64>,
 }
 
 impl TimelineLine {
@@ -431,6 +443,10 @@ impl TimelineLine {
             from_mono: None,
             dropped: None,
             anchor_mono: None,
+            in_tok: None,
+            out_tok: None,
+            cache_read_tok: None,
+            cache_write_tok: None,
         }
     }
 
@@ -513,9 +529,30 @@ pub struct Fields {
     pub status: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cause: Option<Cause>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_tok: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub out_tok: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read_tok: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_tok: Option<u64>,
 }
 
 impl Fields {
+    /// Token counts of a completed request; a zero count is treated as
+    /// unreported and left unset.
+    pub fn usage(usage: &crate::event::Usage) -> Self {
+        let n = |v: u32| (v > 0).then_some(u64::from(v));
+        Self {
+            in_tok: n(usage.input_tokens),
+            out_tok: n(usage.output_tokens),
+            cache_read_tok: n(usage.cache_read_tokens),
+            cache_write_tok: n(usage.cache_write_tokens),
+            ..Self::default()
+        }
+    }
+
     /// A `wait_ms` for a retry/cooldown span.
     pub fn wait(wait_ms: u64) -> Self {
         Self {
@@ -542,6 +579,10 @@ impl Fields {
         line.exit_code = self.exit_code;
         line.status = self.status;
         line.cause = self.cause;
+        line.in_tok = self.in_tok;
+        line.out_tok = self.out_tok;
+        line.cache_read_tok = self.cache_read_tok;
+        line.cache_write_tok = self.cache_write_tok;
     }
 }
 

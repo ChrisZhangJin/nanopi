@@ -1109,7 +1109,7 @@ impl OpenAiProvider {
         // The request completed: clear its retry marker immediately when a
         // retried try finally succeeded (design §2.2 rule 3).
         env.finish_ok(&mut diagnostics_request);
-        tl_request_span.ok();
+        tl_request_span.end(tl::Outcome::Ok, tl::Fields::usage(&final_usage));
         Ok(final_usage)
     }
 }

@@ -75,6 +75,10 @@ impl Inner {
             from_mono: None,
             dropped: None,
             anchor_mono: None,
+            in_tok: None,
+            out_tok: None,
+            cache_read_tok: None,
+            cache_write_tok: None,
         }
     }
 

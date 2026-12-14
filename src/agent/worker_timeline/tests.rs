@@ -1178,6 +1178,10 @@ const ALLOWED_KEYS: &[&str] = &[
     "from_mono",
     "dropped",
     "anchor_mono",
+    "in_tok",
+    "out_tok",
+    "cache_read_tok",
+    "cache_write_tok",
 ];
 
 #[test]
@@ -2180,4 +2184,70 @@ fn post_end_amend_merges_the_job_link_into_the_closed_span_on_rebuild() {
     assert_eq!(active, vec![(93, Phase::Job)], "{:?}", view.active);
     // The aggregate counts each tool once.
     assert_eq!(aggregate(&lines).counts.tools, 2);
+}
+
+// ---- system-one fields -----------------------------------------------
+
+#[test]
+fn request_end_carries_token_usage_and_tool_end_exit_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let writer = TimelineWriter::for_tests(dir.path(), Caps::default());
+    let usage = crate::event::Usage {
+        input_tokens: 1200,
+        output_tokens: 80,
+        cache_read_tokens: 1000,
+        cache_write_tokens: 0,
+        cache_sample: None,
+    };
+    writer
+        .span(Phase::Request, Ids::default().with_request(1, 0), None)
+        .end(Outcome::Ok, Fields::usage(&usage));
+    writer
+        .span(
+            Phase::Tool,
+            Ids::default().with_tool_call(1, 1),
+            Some(ToolKind::Bash),
+        )
+        .end(
+            Outcome::Error,
+            Fields {
+                exit_code: Some(2),
+                ..Fields::default()
+            },
+        );
+    assert!(drain_bounded(&writer));
+
+    let raw = fs::read_to_string(dir.path().join(FILE)).unwrap();
+    let ends: Vec<serde_json::Value> = raw
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .filter(|v| v["k"] == "end")
+        .collect();
+    let req = ends.iter().find(|v| v["ph"] == "request").unwrap();
+    assert_eq!(req["in_tok"], 1200);
+    assert_eq!(req["out_tok"], 80);
+    assert_eq!(req["cache_read_tok"], 1000);
+    assert!(req.get("cache_write_tok").is_none(), "zero is not written");
+    let tool = ends.iter().find(|v| v["ph"] == "tool").unwrap();
+    assert_eq!(tool["exit_code"], 2);
+    assert!(tool.get("in_tok").is_none());
+
+    let lines = read_lines(dir.path());
+    let req = lines
+        .iter()
+        .find(|l| l.k == Kind::End && l.ph == Some(Phase::Request))
+        .unwrap();
+    assert_eq!(req.in_tok, Some(1200));
+    assert_eq!(req.cache_write_tok, None);
+}
+
+#[test]
+fn old_lines_without_token_fields_still_parse() {
+    let old = r#"{"v":1,"seq":3,"proc":"00000000000000000000000000000001","at":5,"mono":5,"k":"end","id":0,"ph":"request","req":1,"outcome":"ok"}"#;
+    let line: TimelineLine = serde_json::from_str(old).unwrap();
+    assert_eq!(line.in_tok, None);
+    assert_eq!(line.out_tok, None);
+    assert_eq!(line.exit_code, None);
+    let back = serde_json::to_string(&line).unwrap();
+    assert!(!back.contains("_tok"));
 }

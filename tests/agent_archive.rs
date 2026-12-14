@@ -75,9 +75,9 @@ fn stale_running_agent_marked_interrupted_not_rerun() {
     assert_eq!(count2, 0);
 }
 
-/// D-09: auto_prune only removes runs whose start time is at or before the
-/// `keep_days` cutoff, never the current run, and `keep_days == 0` disables
-/// pruning entirely.
+/// D-09: auto_prune only slims runs whose start time is at or before the
+/// `keep_days` cutoff (core files kept, `.slim` marker written), never the
+/// current run, and `keep_days == 0` disables pruning entirely.
 #[test]
 fn prune_respects_keep_days_and_current() {
     let tmp = tempfile::tempdir().unwrap();
@@ -92,8 +92,15 @@ fn prune_respects_keep_days_and_current() {
     }
 
     let report = archive::auto_prune(&agents_root, &current_run, 2).unwrap();
-    assert_eq!(report.removed_runs, 1, "{report:?}");
-    assert!(!agents_root.join(&old_run).exists());
+    assert_eq!(report.removed_runs, 0, "{report:?}");
+    assert_eq!(report.slimmed_runs, 1, "{report:?}");
+    assert!(agents_root.join(&old_run).join(".slim").exists());
+    assert!(agents_root
+        .join(&old_run)
+        .join("a")
+        .join("brief.md")
+        .exists());
+    assert!(!agents_root.join(&recent_run).join(".slim").exists());
     assert!(agents_root.join(&recent_run).exists());
     assert!(agents_root.join(&current_run).exists());
 

@@ -622,7 +622,7 @@ pub(crate) async fn run_one_tool_in_batch(
     // other tool would get an empty scope that still cost a frame.
     let needs_command = matches!(tool, tl::ToolKind::Bash);
     // ONE wrapper around `run`, chosen at call time — see `run_scoped`.
-    let ((outcome, out_bytes), job_link) = run_scoped(
+    let ((outcome, ended), job_link) = run_scoped(
         Box::pin(run),
         tool,
         parent,
@@ -634,10 +634,10 @@ pub(crate) async fn run_one_tool_in_batch(
         span.finish(!outcome.is_error);
     }
     let fields = tl::Fields {
-        out_bytes: out_bytes.or(Some(
+        out_bytes: ended.out_bytes.or(Some(
             u64::try_from(outcome.content.len()).unwrap_or(u64::MAX),
         )),
-        ..Default::default()
+        ..ended
     };
     let span_id = tool_span.id();
     if outcome.is_error {
@@ -687,7 +687,7 @@ async fn run_scoped(
     diagnostics_parent: u64,
     command: Option<crate::agent::worker_timeline::ProgressHandle>,
 ) -> (
-    (ToolCallOutcome, Option<u64>),
+    (ToolCallOutcome, crate::agent::worker_timeline::Fields),
     Option<crate::agent::worker_timeline::JobLink>,
 ) {
     use crate::agent::worker_timeline::ToolKind;
@@ -724,8 +724,14 @@ async fn run_scoped(
 }
 
 /// The instrumented tool future, boxed so no enclosing frame carries it.
-type ToolRunFuture =
-    std::pin::Pin<Box<dyn std::future::Future<Output = (ToolCallOutcome, Option<u64>)> + Send>>;
+/// Its `Fields` carry what the `exec` span learned (`out_bytes`,
+/// `exit_code`) for the enclosing `tool` span end.
+type ToolRunFuture = std::pin::Pin<
+    Box<
+        dyn std::future::Future<Output = (ToolCallOutcome, crate::agent::worker_timeline::Fields)>
+            + Send,
+    >,
+>;
 
 async fn run_one_tool_inner(
     call: ToolCall,
@@ -734,7 +740,7 @@ async fn run_one_tool_inner(
     origin: ToolCallOrigin,
     ids: crate::agent::worker_timeline::Ids,
     tool: crate::agent::worker_timeline::ToolKind,
-) -> (ToolCallOutcome, Option<u64>) {
+) -> (ToolCallOutcome, crate::agent::worker_timeline::Fields) {
     let ToolCallEnv {
         registry,
         session_path,
@@ -771,7 +777,7 @@ async fn run_one_tool_inner(
                 is_error: true,
                 images: Vec::new(),
             },
-            None,
+            Default::default(),
         );
     }
     // ToolExecutionStart hooks. `hook::PER_DELTA_EVENTS` (message_update,
@@ -888,7 +894,7 @@ async fn run_one_tool_inner(
                     is_error: true,
                     images: Vec::new(),
                 },
-                None,
+                Default::default(),
             );
         }
     }
@@ -951,6 +957,9 @@ async fn run_one_tool_inner(
     // Real output byte counts for the timeline `tool` span when the tool
     // reports them (`bash` does: stdout+stderr before truncation).
     let mut out_bytes: Option<u64> = None;
+    // Numeric exit code when the tool reports one (`bash`, `job_wait` /
+    // `job_output` of a finished job); never any command text.
+    let mut exit_code: Option<i32> = None;
     let (mut content, mut is_error, images) = match registry.get(&call.name) {
         Some(tool) => {
             let ctx = ToolContext { cwd: cwd.clone() };
@@ -992,6 +1001,12 @@ async fn run_one_tool_inner(
                                 .zip(m.get("stderr_bytes").and_then(Value::as_u64))
                         })
                         .map(|(out, err)| out.saturating_add(err));
+                    exit_code = o
+                        .metadata
+                        .as_ref()
+                        .and_then(|m| m.get("exit_code"))
+                        .and_then(Value::as_i64)
+                        .and_then(|c| i32::try_from(c).ok());
                     (o.content, o.is_error, o.images)
                 }
                 Ok(None) => (
@@ -1010,13 +1025,21 @@ async fn run_one_tool_inner(
     let elapsed = started.elapsed();
     diagnostics_execute.finish(!is_error);
     drop(diagnostics_execute);
+    let ended = crate::agent::worker_timeline::Fields {
+        out_bytes,
+        exit_code,
+        ..Default::default()
+    };
     execute_span.end(
         if is_error {
             crate::agent::worker_timeline::Outcome::Error
         } else {
             crate::agent::worker_timeline::Outcome::Ok
         },
-        Default::default(),
+        crate::agent::worker_timeline::Fields {
+            exit_code,
+            ..Default::default()
+        },
     );
 
     // Tell the model a hook rewrote its arguments.
@@ -1154,6 +1177,6 @@ async fn run_one_tool_inner(
             is_error,
             images,
         },
-        out_bytes,
+        ended,
     )
 }

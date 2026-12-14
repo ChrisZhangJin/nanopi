@@ -96,7 +96,7 @@
 
 `TimelineReader` 记文件身份、长度、最后完整行后 offset；只读换行封闭记录，留半行待下轮，崩溃后续 append 先封闭坏尾，避免吞掉下一条完整行；跳过坏行，记录数据质量。替换或截断清缓存，从头重读；坏行、未知版本或字段值均不报 panic；可选字段向后兼容，破坏语义时升 `v`。首屏读取和后续增量均在 bounded blocking pool 完成，`offset` 按 agent 缓存且受可见范围和大小约束。摘要缓存上限 16 KiB、原子更换、必须验证源版本和游标，必要时从 journal 重算。
 
-**保留期：** 时间线文件只存在于 agent 归档目录，只随整个归档由现有 `archive::auto_prune`/`clean_runs` 删除（`[agents] archive_keep_days`，默认 2，`0` = 永久保留）；运行中或非终态的 worker 从不被清理。没有单独的时间线保留设置。
+**保留期：** 时间线文件只存在于 agent 归档目录。`[agents] archive_keep_days`（默认 2，`0` = 永久保留）到期后，启动时的 `archive::auto_prune` 只把 run 瘦身（每个 agent 目录保留 `transcript.jsonl`、`timeline.jsonl`、`brief.md`、`report.md`、`plan.json`、`steps/`，run 目录保留 `index.md`、`run.pid` 并写 `.slim` 标记），用户显式的 `/agents clean`（`clean_runs`）才整目录删除；运行中或非终态的 worker 从不被清理。没有单独的时间线保留设置。
 
 旧归档无 v1：读 `LifecycleTimings::load` 的排队/执行/合并/验证总量，各自保留原语义，不拼出总长；`events.jsonl` 只显示历史失败、尝试标记与**计划**冷却，不把 `wait_secs` 当实测；MVP 不猜 transcript 工具配对（没有可靠键与完整边界）。界面标「旧归档 · 无阶段对账」；时间线部分损坏时，不以这两类数据偷偷补洞。`archive::mark_interrupted` 保持终态来源；读归档不写入伪 `run_end`，也不恢复以前的 job。
 
