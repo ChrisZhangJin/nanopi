@@ -101,7 +101,37 @@ impl Agent {
                         // now, because sending it was never a display.
                         Ok(SteerMessage::ManualSteer { id, ledger }) => {
                             if let Some(text) = ledger.take(id) {
-                                self.context.push_user_text(text.clone());
+                                let expanded = crate::resources::expand_skill_command_in(
+                                    &text,
+                                    &self.skills,
+                                    self.system_base.as_deref(),
+                                );
+                                if let Some(expansion) = expanded {
+                                    let _ = tx
+                                        .send(AgentEvent::SkillInvocation {
+                                            name: expansion.name.clone(),
+                                            location: expansion.location.display().to_string(),
+                                            base_dir: expansion.base_dir.display().to_string(),
+                                            body: expansion.body.clone(),
+                                            user_message: expansion.user_args.clone(),
+                                        })
+                                        .await;
+                                    let _ = session::append_entry(
+                                        &self.session_path,
+                                        &SessionEntry::SkillInvocation {
+                                            id: uuid::v7().to_string(),
+                                            timestamp: time::now_iso8601(),
+                                            name: expansion.name,
+                                            location: expansion.location.display().to_string(),
+                                            base_dir: expansion.base_dir.display().to_string(),
+                                            body: expansion.body,
+                                            user_message: expansion.user_args,
+                                        },
+                                    );
+                                    self.context.push_user_text(expansion.expanded_text);
+                                } else {
+                                    self.context.push_user_text(text.clone());
+                                }
                                 let _ = session::append_entry(
                                     &self.session_path,
                                     &SessionEntry::Message {

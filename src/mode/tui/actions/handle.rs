@@ -14,6 +14,18 @@ pub(in crate::mode::tui) async fn handle_action(
     cancel: &mut Option<CancellationToken>,
     turn_task: &mut Option<tokio::task::JoinHandle<Result<String, String>>>,
 ) -> Result<()> {
+    if turn_policy::turn_busy(app, turn_task.is_some())
+        && matches!(
+            turn_policy::classify(&action),
+            turn_policy::TurnClass::Deferred | turn_policy::TurnClass::NeedsIdle
+        )
+    {
+        return goal_line(
+            term,
+            "A turn is in progress; wait for it to finish before running this command.",
+            Color::Yellow,
+        );
+    }
     // A pending turn retry belongs to the session it failed in.
     if matches!(
         action,
@@ -244,11 +256,10 @@ pub(in crate::mode::tui) async fn handle_action(
             )?;
         }
         KeyAction::Memory(arg) => {
-            let endpoint = agent_slot
-                .lock()
-                .await
+            let endpoint = app
+                .session_conn
                 .as_ref()
-                .map(|a| a.base_url.clone())
+                .map(|(_, url, _)| url.clone())
                 .unwrap_or_default();
             use crate::memory::MemoryCommandOutput;
             match crate::memory::command(&arg, &endpoint) {
@@ -594,31 +605,7 @@ pub(in crate::mode::tui) async fn handle_action(
         }
         KeyAction::CopyLastReply => {
             // Find the last Assistant text block in context.
-            let last_reply = {
-                let g = agent_slot.lock().await;
-                g.as_ref().and_then(|a| {
-                    a.context.messages.iter().rev().find_map(|m| match m {
-                        crate::agent::context::ContextMessage::Assistant { content } => {
-                            let text: String = content
-                                .iter()
-                                .filter_map(|b| match b {
-                                    crate::agent::context::AssistantBlock::Text { text } => {
-                                        Some(text.clone())
-                                    }
-                                    _ => None,
-                                })
-                                .collect::<Vec<_>>()
-                                .join("");
-                            if text.trim().is_empty() {
-                                None
-                            } else {
-                                Some(text)
-                            }
-                        }
-                        _ => None,
-                    })
-                })
-            };
+            let last_reply = app.last_reply.clone();
             match last_reply {
                 Some(text) => {
                     // OSC 52 clipboard write. Modern terminals (iTerm2,

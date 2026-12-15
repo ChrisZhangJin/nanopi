@@ -90,6 +90,7 @@ mod scrollback;
 mod status_lines;
 mod submit;
 mod terminal;
+mod turn_policy;
 use self::{
     actions::*, cards::*, commands::*, dock_layout::*, draw::*, effort_background::*,
     event_loop::*, follow_up::*, goal::*, image::*, keymap::*, model_picker::*, panels::*,
@@ -1732,6 +1733,10 @@ struct App {
     /// entries without reaching into the agent (which is behind an
     /// async lock). Refreshed by `refresh_status` after every rebuild.
     skills_cache: Vec<crate::resources::Skill>,
+    tools_cache: Vec<(crate::agent::context::ToolSpec, crate::tool::ToolSource)>,
+    last_reply: Option<String>,
+    session_path: Option<PathBuf>,
+    main_usage_cache: Vec<crate::event::EndpointUsage>,
     /// Snapshot of agent.plugin_commands, refreshed by `refresh_status`
     /// alongside `skills_cache` and for the same reason. Always empty
     /// in a build without `--features wasm`.
@@ -1952,6 +1957,10 @@ impl App {
             tools_allow,
             last_skill_block: None,
             skills_cache: Vec::new(),
+            tools_cache: Vec::new(),
+            last_reply: None,
+            session_path: None,
+            main_usage_cache: Vec::new(),
             commands_cache: Vec::new(),
             subscriptions_cache: Vec::new(),
             plugin_grants_cache: Vec::new(),

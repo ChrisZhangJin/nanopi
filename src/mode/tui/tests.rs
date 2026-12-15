@@ -307,7 +307,7 @@ fn human_follow_up_outranks_a_pending_agent_report() {
 
 /// One flattened string per rendered `Line`, for assertions that
 /// don't care about per-span styling.
-fn line_texts(lines: &[Line<'static>]) -> Vec<String> {
+pub(in crate::mode::tui) fn line_texts(lines: &[Line<'static>]) -> Vec<String> {
     lines
         .iter()
         .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
@@ -1043,7 +1043,11 @@ fn tmp_dir() -> crate::ScratchPath {
     crate::ScratchPath::dir("nanopi-tui-swap-")
 }
 
-fn agent_with_id(dir: &std::path::Path, session_id: &str, hooks: HooksConfig) -> Agent {
+pub(in crate::mode::tui) fn agent_with_id(
+    dir: &std::path::Path,
+    session_id: &str,
+    hooks: HooksConfig,
+) -> Agent {
     let session_path = dir.join(format!("{session_id}.jsonl"));
     std::fs::write(
         &session_path,
@@ -3250,7 +3254,7 @@ fn status_strip_background_agent_call_shows_no_clock() {
 /// viewport never queries the backend, so no real terminal is needed.
 /// Scrollback writes are captured by `agent_panel::hold()` before they
 /// could reach it.
-fn test_term() -> Term {
+pub(in crate::mode::tui) fn test_term() -> Term {
     Terminal::with_options(
         DockBackend::new(),
         TerminalOptions {

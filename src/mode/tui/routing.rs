@@ -276,3 +276,70 @@ pub(super) fn routing_show_lines(
     }
     block.lines
 }
+
+/// A profile reference naming an account the store does not have.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct RefProblem {
+    pub(super) field: &'static str,
+    pub(super) reference: String,
+    pub(super) reason: String,
+}
+
+/// Offline check of the account references in a profile. An explicit
+/// account must be in `account_ids` or be the implicit `@<profile>`.
+pub(super) fn profile_ref_problems(
+    profile: &str,
+    cfg: &crate::config::Config,
+    account_ids: &[&str],
+) -> Vec<RefProblem> {
+    let implicit = format!("@{profile}");
+    let mut out = Vec::new();
+    let mut check = |field: &'static str, r: &crate::account::ModelRef| {
+        if let Some(id) = r.account() {
+            if id != implicit && !account_ids.contains(&id) {
+                out.push(RefProblem {
+                    field,
+                    reference: r.to_string(),
+                    reason: format!("account `{id}` does not exist"),
+                });
+            }
+        }
+    };
+    if let Some(m) = cfg
+        .orchestrator
+        .as_ref()
+        .filter(|o| !o.legacy_compat)
+        .and_then(|o| o.model.as_ref())
+    {
+        check("[orchestrator] model", m);
+    }
+    if let Some(w) = &cfg.workers {
+        if let Some(m) = &w.default {
+            check("[workers] default", m);
+        }
+        for m in w.pool.iter().flatten() {
+            check("[workers] pool", m);
+        }
+    }
+    out
+}
+
+pub(super) fn ref_problem_lines(problems: &[RefProblem]) -> Vec<Line<'static>> {
+    let red = Style::new().fg(Color::Red);
+    let mut lines = Vec::new();
+    for p in problems {
+        lines.push(Line::from(Span::styled(
+            format!("✗ {} = {}", p.field, p.reference),
+            red.add_modifier(Modifier::BOLD),
+        )));
+        lines.push(Line::from(Span::styled(
+            format!("  {} — /profile use will fail", p.reason),
+            red,
+        )));
+        lines.push(Line::from(Span::styled(
+            "  Fix: /profile edit, or /account add <id>",
+            red,
+        )));
+    }
+    lines
+}

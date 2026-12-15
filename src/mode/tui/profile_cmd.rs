@@ -33,16 +33,32 @@ pub(super) fn profile_list_lines(
 ) -> Vec<Line<'static>> {
     use crate::{config, profile};
     let mut out = StatusBlock::new("Profiles", width, 18);
+    let store = crate::account::AccountStore::load_in(home).ok();
     for name in profile::list_in(home) {
         let mut block = StatusBlock::indented(width, 18, 4);
         let path = profile::config_path_in(home, &name);
+        let loaded = config::load_profile_config(&path);
+        let bad = match (&loaded, &store) {
+            (Ok(cfg), Some(store)) => {
+                let ids: Vec<&str> = store.accounts().keys().map(String::as_str).collect();
+                routing::profile_ref_problems(&name, cfg, &ids).len()
+            }
+            _ => 0,
+        };
         out.row(
             2,
             &format!("{name}{}", if name == active { " (active)" } else { "" }),
             Style::new().add_modifier(Modifier::BOLD),
         );
+        if bad > 0 {
+            out.row(
+                4,
+                &format!("✗ {bad} invalid reference(s)"),
+                Style::new().fg(Color::Red),
+            );
+        }
         block.field("Config", path.to_string_lossy());
-        match config::load_profile_config(&path) {
+        match loaded {
             Ok(cfg) => {
                 block.field("Orchestrator", profile_model_label(&cfg));
                 let workers = cfg.workers.as_ref();

@@ -6,7 +6,7 @@ pub(in crate::mode::tui) async fn show_actions(
     action: KeyAction,
     app: &mut App,
     term: &mut Term,
-    agent_slot: &Arc<Mutex<Option<Agent>>>,
+    _agent_slot: &Arc<Mutex<Option<Agent>>>,
 ) -> Result<()> {
     match action {
         KeyAction::ShowHotkeys => {
@@ -87,10 +87,7 @@ pub(in crate::mode::tui) async fn show_actions(
         KeyAction::ShowSkills => {
             // Snapshot skills from the current agent so /new, /resume,
             // /fork changes are reflected immediately.
-            let skills = {
-                let g = agent_slot.lock().await;
-                g.as_ref().map(|a| a.skills.clone()).unwrap_or_default()
-            };
+            let skills = &app.skills_cache;
             if skills.is_empty() {
                 insert_line(
                     term,
@@ -116,7 +113,7 @@ pub(in crate::mode::tui) async fn show_actions(
                             .add_modifier(Modifier::BOLD),
                     )]),
                 )?;
-                for s in &skills {
+                for s in skills {
                     let src = s.source.label();
                     let mut hidden = if s.disable_model_invocation {
                         " (hidden)".to_string()
@@ -174,10 +171,7 @@ pub(in crate::mode::tui) async fn show_actions(
             // plugins), so a snapshot taken at startup would go stale
             // in exactly the sessions where a user is most likely to
             // ask what changed.
-            let entries = {
-                let g = agent_slot.lock().await;
-                g.as_ref().map(|a| a.registry.entries()).unwrap_or_default()
-            };
+            let entries = &app.tools_cache;
             // Counted per source rather than as "everything that is not
             // built-in". The old summary read `N from plugins` off that
             // negation, which was accurate while `Plugin` was the only
@@ -214,7 +208,7 @@ pub(in crate::mode::tui) async fn show_actions(
                         .add_modifier(Modifier::BOLD),
                 )]),
             )?;
-            for (spec, src) in &entries {
+            for (spec, src) in entries {
                 let tag = match src {
                     crate::tool::ToolSource::Builtin => "[builtin]".to_string(),
                     crate::tool::ToolSource::Plugin { name, .. } => format!("[plugin:{name}]"),

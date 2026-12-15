@@ -10,8 +10,6 @@ pub(in crate::mode::tui) async fn session_actions(
 ) -> Result<()> {
     match action {
         KeyAction::NewSession => {
-            close_agent_panel(term, app)?;
-            end_goal_and_loop(term, app, "new session")?;
             // Fresh session in the same cwd. Preserves model, api,
             // hooks, permission from the current agent.
             let (cwd, model, base_url, api_key, permission, hooks) = {
@@ -28,6 +26,8 @@ pub(in crate::mode::tui) async fn session_actions(
                     None => return Ok(()),
                 }
             };
+            close_agent_panel(term, app)?;
+            end_goal_and_loop(term, app, "new session")?;
             let (new_path, new_header) = match session::new_session(&cwd, &model, &base_url) {
                 Ok(t) => t,
                 Err(e) => {
@@ -109,13 +109,10 @@ pub(in crate::mode::tui) async fn session_actions(
             refresh_status(app, &agent_slot).await;
         }
         KeyAction::OpenResumePicker => {
-            let (cwd, current_path) = {
-                let g = agent_slot.lock().await;
-                match g.as_ref() {
-                    Some(a) => (a.cwd.clone(), a.session_path.clone()),
-                    None => return Ok(()),
-                }
+            let Some(current_path) = app.session_path.clone() else {
+                return command_lines(term, ["resume: session path unavailable".into()]);
             };
+            let cwd = app.cwd.clone();
             // Diagnostic: show the cwd we're filtering against.
             insert_line(
                 term,
@@ -206,8 +203,6 @@ pub(in crate::mode::tui) async fn session_actions(
             app.resume_picker = Some(MenuState::new(items));
         }
         KeyAction::ResumeSession(path) => {
-            close_agent_panel(term, app)?;
-            end_goal_and_loop(term, app, "session switched")?;
             // Snapshot the caller's Agent trappings (api/hooks/etc.)
             // then swap the underlying session by loading `path`.
             let (cwd, model, base_url, api_key, permission, hooks) = {
@@ -224,6 +219,8 @@ pub(in crate::mode::tui) async fn session_actions(
                     None => return Ok(()),
                 }
             };
+            close_agent_panel(term, app)?;
+            end_goal_and_loop(term, app, "session switched")?;
             let mut new_agent = match Agent::load_session(&path, &cwd) {
                 Ok(a) => a,
                 Err(e) => {
@@ -308,14 +305,10 @@ pub(in crate::mode::tui) async fn session_actions(
             reattach::reattach_on_resume(term, app, &entries)?;
         }
         KeyAction::ShowCurrentName => {
-            let current_name = {
-                let g = agent_slot.lock().await;
-                g.as_ref().and_then(|a| {
-                    session::read_session(&a.session_path)
-                        .ok()
-                        .and_then(|(h, _)| h.name)
-                })
-            };
+            let current_name = app
+                .session_path
+                .as_ref()
+                .and_then(|path| session::read_session(path).ok().and_then(|(h, _)| h.name));
             match current_name {
                 None => {
                     // No name set — PI prints a usage warning

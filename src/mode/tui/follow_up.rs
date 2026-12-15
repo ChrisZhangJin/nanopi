@@ -313,6 +313,23 @@ pub(super) async fn recv_optional(
     }
 }
 
+/// The last assistant message that has visible text; the `/copy` snapshot.
+pub(super) fn last_assistant_text(ctx: &crate::agent::context::Context) -> Option<String> {
+    ctx.messages.iter().rev().find_map(|m| match m {
+        crate::agent::context::ContextMessage::Assistant { content } => {
+            let text = content
+                .iter()
+                .filter_map(|b| match b {
+                    crate::agent::context::AssistantBlock::Text { text } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<String>();
+            (!text.trim().is_empty()).then_some(text)
+        }
+        _ => None,
+    })
+}
+
 pub(super) async fn refresh_status(app: &mut App, agent: &Arc<Mutex<Option<Agent>>>) {
     let mut g = agent.lock().await;
     if let Some(a) = g.as_mut() {
@@ -326,6 +343,11 @@ pub(super) async fn refresh_status(app: &mut App, agent: &Arc<Mutex<Option<Agent
         app.cwd = a.cwd.clone();
         app.thinking = a.context.thinking;
         app.skills_cache = a.skills.clone();
+        app.tools_cache = a.registry.entries();
+        app.session_path = Some(a.session_path.clone());
+        app.main_usage_cache = a.main_usage.by_endpoint();
+        app.session_conn = Some((a.model.clone(), a.base_url.clone(), a.api_key.clone()));
+        app.last_reply = last_assistant_text(&a.context);
         app.commands_cache = a.plugin_commands.clone();
         app.subscriptions_cache = a.event_subscribers.subscriptions();
         app.plugin_grants_cache = a.plugin_grants.clone();

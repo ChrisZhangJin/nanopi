@@ -135,15 +135,10 @@ pub(in crate::mode::tui) async fn agent_commands(
             }
         }
         KeyAction::ShowWorkerUsage => {
-            let main = agent_slot
-                .lock()
-                .await
-                .as_ref()
-                .map(|a| a.main_usage.by_endpoint())
-                .unwrap_or_default();
+            let main = &app.main_usage_cache;
             let usage = crate::tool::agent::worker_usage();
             let width = status_width(term);
-            let mut lines = main_usage_status_lines(&main, width);
+            let mut lines = main_usage_status_lines(main, width);
             lines.extend(worker_usage_status_lines(usage.as_ref(), width));
             if let Some(home) = crate::paths::nanopi_home() {
                 if let Ok(store) = crate::account::AccountStore::load_in(&home) {

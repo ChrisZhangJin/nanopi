@@ -47,7 +47,9 @@ pub(super) fn show_active_profile(
             .map_err(|_| "Cannot load active profile/project config; fix the TOML and retry")?;
         let store = AccountStore::load_in(home)?;
         let lists = crate::discovery::snapshots(home, &store, None)?;
-        Ok(routing_show_lines(
+        let ids: Vec<&str> = store.accounts().keys().map(String::as_str).collect();
+        let mut problems = ref_problem_lines(&profile_ref_problems(&name, &cfg, &ids));
+        problems.extend(routing_show_lines(
             &name,
             (&app.account_id, &app.model),
             app.orchestrator,
@@ -55,7 +57,8 @@ pub(super) fn show_active_profile(
             &lists,
             crate::tool::agent::worker_routing().as_deref(),
             status_width(term),
-        ))
+        ));
+        Ok(problems)
     })();
     match result {
         Ok(lines) => print_status(term, lines),

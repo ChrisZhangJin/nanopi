@@ -796,7 +796,13 @@ pub(super) fn interpret_key(app: &mut App, k: KeyEvent) -> KeyAction {
                     app.palette_arg_prefix = None;
                     app.input.push_history(&full);
                     app.input.clear();
-                    return dispatch_slash(cmd, arg);
+                    let steer = matches!(cmd, SlashCmd::Skill(_))
+                        && app.status == Status::Streaming
+                        && !app.chat_withdrawn;
+                    return match dispatch_slash(cmd, arg) {
+                        KeyAction::StartTurn(text) if steer => KeyAction::SteerTurn(text),
+                        other => other,
+                    };
                 }
                 MenuAction::Filled(label) => {
                     // Replace only the incomplete token. A trailing space
