@@ -121,7 +121,7 @@
 
 空闲 tick 里的顺序：244 `finish_model_probe` → 253 模态守卫 → 264 取 follow-up 并开始新一轮 → 291 计算 `idle` → 305 `turn_retry` → 322 `poll_goal_and_loop`。
 
-结论：pending 改动要在 **568 之后、585 之前**应用；空闲 tick 里要放在 **244 之后、253 之前**。这样任何一条路径开始的下一轮，用的都是改动之后的状态。§3.4 有详细说明。
+结论：在轮末 **585 之前**、空闲 tick **253 之前**设置统一提交门，接管原 568、244 行的模型探测提交。下一轮从提交门放行后才开始，详见 §3.4。
 
 ## 2. 命令三分类
 
@@ -153,9 +153,9 @@
 | 5 | `/model` picker | A | 列表来自磁盘缓存；当前模型取 `app.model`、`app.account_id` | 否 | 打开 picker；选中后按 #6 处理 |
 | 6 | `/model <ref>` | B | 换 provider 或模型 | 应用时 | 立即校验参数格式并入队；在提交边界解析并探测，成功才替换 endpoint |
 | 7 | `/model refresh` | A | 只刷新磁盘缓存 | 否 | 照旧；之后打开 picker 不再被拒 |
-| 8 | `/account` 面板 | A | 读写 `accounts.toml` | 否 | 照旧；路由刷新沿用 `account_routing_stale` |
+| 8 | `/account` 面板 | A | 读写 `accounts.toml` | 否 | 立即打开；保存后将运行态路由刷新提交给 §3 队列 |
 | 9 | `/account list/show` | A | 只读 | 否 | 照旧 |
-| 10 | `/account add/edit/import` | A | 只写 `accounts.toml`；当前这轮的 provider 已经建好，不受影响 | 否 | 立即执行；路由刷新置 `account_routing_stale`，轮末补做 |
+| 10 | `/account add/edit/import` | A | 只写 `accounts.toml`；当前这轮的 provider 已经建好，不受影响 | 否 | 立即执行文件操作；运行态路由刷新提交给 §3 队列 |
 | 10' | `/account remove` | 待定 | 删除的若是当前这轮正在用的账户，轮末刷新路由时会失效 | 否 | 待定：需要用户决定是「拒绝删除正在使用的账户」，还是「允许删除，下一轮报错」。建议前者 |
 | 11 | `/stats` | A | 只读 stats.db | 否 | 照旧 |
 | 12 | `/backup export` | 待定 | 读全局数据目录；当前会话文件正在追加，导出可能截在半行 | 否 | 待定：需确认 `crate::backup` 对正在写入的 JSONL 是否容错（按行读、丢弃最后一个不完整行即可）。容错则归 A，否则归 C |
@@ -165,7 +165,7 @@
 | 15 | `/resume` 选中 | C | 替换 Agent | 是 | 同 #13 |
 | 16 | `/fork` | C | 替换 Agent | 是 | 同 #13；picker 本身只读，但 Esc-Esc 在对话中不会触发（`keymap.rs` 已限定），保持一致直接拒绝 |
 | 17 | `/hotkeys` | A | 只读 | 否 | 照旧 |
-| 18–19 | `/image-test`、`/image` | A | 只往 scrollback 画图 | 否 | 照旧（在面板里不显示图） |
+| 18–19 | `/image-test`、`/image` | A | 只读本地图片并渲染，不访问 Agent | 否 | 在独立预览中显示，不插入对话滚动区 |
 | 20 | `/usage` | A | 主 agent 用量改读 `app.endpoint_usage` 快照 | 否 | 修复：对话中不再显示为空 |
 | 21 | `/sessions` | A | 只读或清理其他会话；当前会话按 `app.session_id` 保护 | 否 | 照旧 |
 | 22 | `/name`（查看） | A | 读会话文件头；路径改由 `app.session_id` 推出 | 否 | 修复误报 |
@@ -189,7 +189,7 @@
 | 40–41 | `/profile list/show` | A | 只读 | 否 | 照旧；`show` 加无效引用提示（§4） |
 | 42 | `/profile use <name>` | B | 换 provider | 应用时 | 立即离线校验（`resolve_endpoint_in`，`profile_cmd.rs:606` 起），失败当场报错、不入队；成功则入队 |
 | 43 | `/profile use`（picker） | A→B | 选择是 A，选中之后按 #42 处理 | 否 | 可以打开 |
-| 44 | `/profile edit` | A / B | 编辑器只读写 profile 文件，属于 A；保存的若是当前 profile，需要重新加载（`panels.rs:198`），这一步属于 B | 保存时 | 可以打开和保存；当前 profile 的重新加载进队列 |
+| 44 | `/profile edit` | A / B | 编辑器只读写 profile 文件，属于 A；保存的若是当前 profile，需要重新加载（`panels.rs:198`），这一步属于 B | 仅应用时 | 可以打开和保存；当前 profile 的重新加载进队列 |
 | 45 | `/profile create`（向导） | A | 只写新 profile 目录；探测不需要 Agent | 否 | 允许 |
 | 46 | `/profile create --copy`、`copy_as_new` | A | 只写文件 | 否 | 照旧 |
 | 47 | `/profile rename` | A / C | 非当前仅改文件；当前涉及目录、启动规格与 Agent 标签，不能分两次提交 | 改当前时需要 | 非当前立即改；当前要求空闲且无继承旧名的 live/queued agent，直到提交前均不得先改文件 |
@@ -288,8 +288,8 @@ pub(in crate::mode::tui) struct Pending {
 
 | 位置 | 时机 |
 |------|------|
-| `event_loop.rs` 568 行 `finish_model_probe` 之后、585 行取 follow-up 之前 | 本轮结束 |
-| `event_loop.rs` 244 行 `finish_model_probe` 之后、253 行开始新一轮之前 | 空闲 tick（例如入队时 compaction 正在进行，或轮末应用时 slot 恰好被占） |
+| `event_loop.rs` 原 568 行 `finish_model_probe` 处、585 行取 follow-up 之前 | 本轮结束，统一门接管旧探测提交 |
+| `event_loop.rs` 原 244 行 `finish_model_probe` 处、253 行开始新一轮之前 | 空闲 tick，统一门接管旧探测提交 |
 | `CompactFinished` 处理之后（`event_loop.rs:166` 一段） | compaction 结束 |
 
 前提条件：turn 已 join、slot 可用、不在 compaction 中。暂时不可用则下个 tick 再试，缺失 Agent 且无法归还时报告错误、不发起新 turn。需要等待模型探测时挂起**发起新轮**，但不等待网络 future：事件循环继续处理按键、取消、退出与重绘。探测完成、超时或撤销后恢复 drain；队首阻塞期间不越过它提交后续项。
@@ -319,8 +319,8 @@ pub(in crate::mode::tui) struct Pending {
 
 本轮结束时，顺序固定为：
 
-1. `finish_model_probe`（已有）
-2. **`apply_pending`**：profile、模型、思考强度等全部生效
+1. 回收本轮任务及 Agent，不单独提交旧模型探测结果。
+2. **`apply_pending`**：按队列顺序结算 profile、模型、思考强度等改动；成功项生效，失败项报告后移除。
 3. `pending_follow_ups` → `compact_queue` → `pick_follow_up_held`（已有）
 4. `after_loop_iteration`、goal 评估、`background_pending` 交接（已有）
 
@@ -542,7 +542,7 @@ pub trait PanelPage {
 2. **两级 tab。** 顶层是 `TopTab { Profiles, Accounts, Agents, Jobs, Pending }`；Agents 页签内部是 `agent_panel::Tab`。M4 只改内部这一级，与顶层无关。
 3. **按键分层。** 外壳先处理 F2、F3、Esc、`{` / `}`，其余按键交给当前页签。M4 的 `1`–`4` 只在 Agents 页签内生效，与 §5.4 的规则一致。
 4. **代码落点。** 新模块 `src/mode/side_panel.rs` 放外壳和页签分派。`agent_panel.rs` 保留 agent 视图，包成 `AgentsPage`。`account_panel.rs` 保留，`AccountPanel` 实现 `PanelPage`，绘制位置从 dock 内改到右侧面板。
-5. **合并顺序。** 第 2 期先做外壳和 Profiles、Accounts 两个页签；Agents 页签先直接包住现有的 agent 视图，5 个旧 tab 原样保留。M4 放在第 2 期之前或之后做都可以，前提是 M4 不改外壳。agent-steps.md §7.5 的 M4 计划需要补一句：「`Tab` 枚举和 `draw_panel` 现在是 Agents 页签的内部实现」。第 3 期做 Jobs、Pending 两个页签，并清理旧代码。
+5. **合并顺序。** 第 2 期先做外壳和 Profiles、Accounts 两个页签；Agents 页签先直接包住现有的 agent 视图，5 个旧 tab 原样保留。M4 放在第 2 期之前或之后做都可以，前提是 M4 不改外壳。agent-steps.md §7.5 的 M4 计划需要补一句：「`Tab` 枚举和 `draw_panel` 现在是 Agents 页签的内部实现」。第 3 期做 Jobs、Pending 两个页签并清理旧代码；若 M4 尚未合入，3b 接手原 M4 的内部视图交付。
 6. **不做两套。** `/agents <id>` 和 `/panel agents` 打开的是同一个面板，`/account` 和 `/panel accounts` 也一样。
 
 ## 7. 风险与测试清单
@@ -625,7 +625,7 @@ pub trait PanelPage {
   - `profile_ref_problems_flags_missing_account`：用户的真实情况，`default/anthropic/claude-opus-5-5` 且没有 `default` 账户。
   - `profile_ref_problems_accepts_implicit_account`：`@<profile>` 不报错。
   - `profile_list_marks_invalid_profile`。
-- **验收**：用户截图里的场景（对话中执行 `/profile`）得到明确回复：本期是「需等本轮结束」，1b 改为入队。§1.3 中标为「静默无效」或「误报」的 9 个命令，全部给出正确结果或明确提示。用户的 config 执行 `/profile show` 时出现红色块。`cargo test`、clippy 通过。
+- **验收**：对话中裸 `/profile` 仍列出 profiles；`/profile use <name>` 在 1a 明确提示等待，1b 改为入队。§1.3 中标为「静默无效」或「误报」的 9 个命令，全部给出正确结果或明确提示。用户的 config 执行 `/profile show` 时出现红色块。`cargo test`、clippy 通过。
 - **依赖**：无。
 - **冲突**：`actions/handle.rs`、`tui.rs`、`follow_up.rs`。另一个 agent 正在改 `src/mode/tui/tests.rs`，本期不碰它。
 
@@ -642,7 +642,7 @@ pub trait PanelPage {
   6. 在页脚的 `operational` 段加 `⏭`（`draw/footer.rs:173` 附近），按 §3.8 退化显示。
   7. `/pending`、`/pending cancel <n>|all`；退出时丢弃并打印一行（§3.9）；`/profile delete` 同时取消队列中指向被删 profile 的项。
   8. 验证：先跑新测试，再全量 `cargo test`、`cargo clippy --all-targets`。
-- **新增测试**：
+- **新增测试**（另加 `pending_commit_gate_keeps_ui_responsive`：探测等待时可撤销、可重绘，且不提前启动 follow-up、goal/loop、retry 或手动下一轮）：
   - `pending_merge_last_profile_wins`
   - `pending_back_to_current_removes`
   - `pending_profile_failure_keeps_earlier_successes`
@@ -715,7 +715,7 @@ pub trait PanelPage {
 ### 第 3 期：Jobs、Pending 页签与收尾
 
 - **目标**：补齐 Jobs、Pending 两个页签；删除第 1a 期保留的防御性就地检查；与 M4 对齐文档。
-- **改动文件**：新建 `src/mode/side_panel/jobs.rs`、`src/mode/side_panel/pending.rs`；`src/mode/tui/actions/jobs.rs`；`src/mode/tui/commands/jobs.rs`；`src/mode/tui/profile_cmd.rs`（删除 193、203、581、621 行的检查）；`src/mode/tui/panels.rs`（11 行）；`src/mode/tui/model_picker.rs`（13 行）；`src/mode/tui/actions/handle.rs`（508、530、545、794 行）；`src/mode/tui/actions/agents.rs`（179 行）；`src/mode/tui/effort_background.rs`（65-68 行）；`src/mode/tui/follow_up.rs`（406 行的文案）；`docs/design/agent-steps.md`（§7.5 补一句说明）。
+- **改动文件**：新建 `src/mode/side_panel/jobs.rs`、`src/mode/side_panel/pending.rs`；`src/mode/tui/actions/jobs.rs`；`src/mode/tui/commands/jobs.rs`；`src/mode/tui/profile_cmd.rs`（复核并移除已由策略覆盖的入口检查，保留 Agent 实际归还的断言）；`src/mode/tui/panels.rs`（11 行）；`src/mode/tui/model_picker.rs`（13 行）；`src/mode/tui/actions/handle.rs`（508、530、545、794 行）；`src/mode/tui/actions/agents.rs`（179 行）；`src/mode/tui/effort_background.rs`（65-68 行）；`src/mode/tui/follow_up.rs`（406 行的文案）；`docs/design/agent-steps.md`（§7.5 补一句说明）。
 - **步骤**：
   1. `JobsPage`：列表、尾部输出、`x` 取消（对话中沿用 `jobs_gate` 先确认），数据来自 `JobManager::shared_peeked`。
   2. `PendingPage`：列出队列，`x` / Del 撤销一项，`X` 全部撤销；队列为空时显示说明文字。
