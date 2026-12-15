@@ -330,6 +330,17 @@ Tarjan 算法跑在 51 个顶层模块上（不含 `main` 和 `lib` 根），结
 | `nanopi-tui` | mode、wizard、account_ui | 33,406 / 54,111 | engine(451)、core(319)、base(104)、provider(61)、backup(7) | 无 |
 | `nanopi`（bin + lib 门面） | `main.rs`、`build.rs`、`build_id()`；`lib.rs` 只负责 `pub use` 重导出 | 1,389 + 162 | 全部 | 无 |
 
+**对外接口**（interface.py → `interface_out.txt`）：统计其他 crate 对本 crate 的引用，按路径计数，结果就是每个 crate 事实上要导出的 `pub` 接口。
+
+| crate | 被其他 crate 引用的处数 / 不同的路径数 | 最常用的接口 |
+|---|---|---|
+| nanopi-base | 306 / 88 | `event::{Usage, CacheSample}`、`util::{uuid, time, text, fsx}`、`models::{fmt_tokens, is_frontier}`、`worktree::{Worktree, WorktreeOutcome}`、`keys::ActionId`、`command::{CommandAction, PluginCommand}`、`plugin_grants::PluginGrants` |
+| nanopi-core | 673 / 138 | `note!`(72)、`paths::nanopi_home`(36)、`diagnostics::{Label, Metric}`、`stats::{outcome, tool_durations}`、`profile::current`、`render::notice`、`account::{AccountStore, ResolvedEndpoint}`、`session::SessionEntry`、`config::Config`、`vendor::Vendor`、`migration::publish` |
+| nanopi-provider | 117 / 23 | `ApiKind`(29，下沉到 core 后就不再出现在这里)、`health`、`latency`、`balance`、`build`/`build_pinned`、`Diagnostic`、`ErrorKind`、`Cause`、`effective_kind`、`account_gate::disabled_reason` |
+| nanopi-engine | 555 / 154 | `agent_registry::global`(38)、`agent::{worker_timeline, brief, loop_, build, hook}`、`tool::{agent, ask_user, ToolSource}`、`mcp::manager`、`loops::take_wakeup`；`agent::thinking`、`context` 下沉以后会转到 core |
+| nanopi-backup | 7 / 3 | `backup::cli`、`NO_SECRETS_NOTE` |
+| nanopi-tui | 19 / 4（全部是要断开的反向引用） | 拆分后对内只剩 `mode::{tui, print}` 的入口，供 bin 调用 |
+
 备选方案：engine 有 53k 行，还是偏大。第 4 期之后可以再考虑两种拆法：
 - 把 tool 里的「叶子工具」拆成 `nanopi-tools-fs`，包括 apply_patch、grep、read、find、edit、ls、write、file_state，合计约 2.4k 行，在二级图里已经不在环内；
 - 或者把 mcp（8.2k 行）单独拆出去。前提是先断开 `tool::agent → mcp::ipc` 和 `mcp → tool::{Tool, ToolRegistry}` 两处，其中 `Tool` trait 可以和 #1 一起下沉。
