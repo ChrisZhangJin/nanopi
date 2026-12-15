@@ -8,6 +8,8 @@ fn turn_policy_table_matches_design() {
         (KeyAction::NewSession, NeedsIdle),
         (KeyAction::ResumeSession(PathBuf::from("x")), NeedsIdle),
         (KeyAction::ApplyImport("x".into()), NeedsIdle),
+        (KeyAction::ApplyExport(String::new()), NeedsIdle),
+        (KeyAction::OpenModelPicker, Immediate),
         (KeyAction::ForkChosen(PathBuf::from("x"), 0), NeedsIdle),
         (KeyAction::ApplyName("n".into()), Deferred),
         (KeyAction::Reload, Deferred),
@@ -147,6 +149,7 @@ async fn skills_tools_copy_answer_mid_turn() {
 async fn new_session_mid_turn_keeps_goal_and_panel() {
     for action in [
         KeyAction::NewSession,
+        KeyAction::ApplyExport(String::new()),
         KeyAction::ResumeSession(PathBuf::from("/nonexistent.jsonl")),
         KeyAction::Profile(ProfileCmd::Use(Some("work".into()))),
     ] {

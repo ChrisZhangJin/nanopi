@@ -23,9 +23,8 @@ pub(super) fn classify(action: &KeyAction) -> TurnClass {
         | Reload
         | Effort(EffortCmd::Set(_)) => TurnClass::Deferred,
         Profile(ProfileCmd::Use(Some(_))) => TurnClass::Deferred,
-        NewSession | ResumeSession(_) | ApplyImport(_) | OpenForkPicker | ForkChosen(..) => {
-            TurnClass::NeedsIdle
-        }
+        NewSession | ResumeSession(_) | ApplyImport(_) | ApplyExport(_) | OpenForkPicker
+        | ForkChosen(..) => TurnClass::NeedsIdle,
         Nothing
         | RunPluginCommand { .. }
         | PluginCommandFinished { .. }
@@ -104,7 +103,6 @@ pub(super) fn classify(action: &KeyAction) -> TurnClass {
         | CompactFinished(_)
         | GoalInline { .. }
         | CopyLastReply
-        | ApplyExport(_)
         | SummaryChosen(_)
         | RunCustomSummary(_)
         | SummaryFinished(_)

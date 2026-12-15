@@ -7,12 +7,16 @@ pub(super) async fn open_model_picker(
     agent_slot: &Arc<Mutex<Option<Agent>>>,
 ) -> Result<()> {
     let mut items = Vec::new();
-    let (current, base_url) = {
-        let g = agent_slot.lock().await;
-        let Some(a) = g.as_ref() else {
-            return command_lines(term, ["model: wait for the current turn to finish".into()]);
-        };
-        (a.model.clone(), a.base_url.clone())
+    // Snapshot first: the Agent is out of its slot during a turn, and
+    // the picker only needs the current model and endpoint to mark it.
+    let (current, base_url) = match agent_slot.lock().await.as_ref() {
+        Some(a) => (a.model.clone(), a.base_url.clone()),
+        None => match &app.session_conn {
+            Some((model, url, _)) => (model.clone(), url.clone()),
+            None => {
+                return command_lines(term, ["model: wait for the current turn to finish".into()])
+            }
+        },
     };
     if let Some(home) = crate::paths::nanopi_home() {
         let health = crate::provider::health::snapshot(&home);
