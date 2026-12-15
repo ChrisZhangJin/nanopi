@@ -94,7 +94,9 @@ pub(super) fn prepare_routed_run(
                     additional.as_ref(),
                 )
                 .map_err(soft_error)?;
-            needs.check(model).map_err(soft_error)?;
+            // User-fixed model (override, agent file, fixed default): an
+            // unknown capability is used anyway and said so (design §4).
+            let unknown = needs.check_pinned(model).map_err(soft_error)?;
             let mut fallbacks = if agent.model.is_some() {
                 Vec::new()
             } else {
@@ -117,31 +119,33 @@ pub(super) fn prepare_routed_run(
                     .collect(),
                 attempt: 1,
             };
-            let selected =
-                if let Some(block) = worker_block(reg, &l.spec, &model.account, &model.model) {
-                    let note = blocked_route_note(&block);
-                    let selected = worker.fallback(reg, &note).ok_or_else(|| {
-                        soft_error(format!(
-                            "Cannot start {}: {block}; no eligible fallback",
-                            model.id
-                        ))
-                    })?;
-                    route_note = Some(note);
-                    selected
-                } else {
-                    let ep = routing
-                        .endpoint(parent, model, |k| std::env::var(k).ok())
-                        .map_err(soft_error)?;
-                    route.reason = Some(
-                        match route.source.as_deref() {
-                            Some("override") => "Configured override pins this model",
-                            Some("agent_file") => "Agent file pins this model",
-                            _ => "Configured or inherited worker default",
-                        }
-                        .into(),
-                    );
-                    (ep, route)
+            let selected = if let Some(block) =
+                worker_block(reg, &l.spec, &model.account, &model.model)
+            {
+                let note = blocked_route_note(&block);
+                let selected = worker.fallback(reg, &note).ok_or_else(|| {
+                    soft_error(format!(
+                        "Cannot start {}: {block}; no eligible fallback",
+                        model.id
+                    ))
+                })?;
+                route_note = Some(note);
+                selected
+            } else {
+                let ep = routing
+                    .endpoint(parent, model, |k| std::env::var(k).ok())
+                    .map_err(soft_error)?;
+                let base = match route.source.as_deref() {
+                    Some("override") => "Configured override pins this model",
+                    Some("agent_file") => "Agent file pins this model",
+                    _ => "Configured or inherited worker default",
                 };
+                route.reason = Some(match unknown {
+                    Some(cap) => format!("{base}; {cap} support unknown, used as pinned by user"),
+                    None => base.into(),
+                });
+                (ep, route)
+            };
             plan = Some(worker);
             (Some(selected.0), selected.1)
         }

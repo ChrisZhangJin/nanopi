@@ -242,6 +242,10 @@ pub(super) struct WorkerPlan {
     pub(super) attempt: u32,
 }
 
+/// Briefs larger than this are excluded from models whose context window
+/// is unknown (design §5; threshold still open, §13).
+pub(super) const UNKNOWN_CONTEXT_MAX_TOKENS: u64 = 32_000;
+
 #[derive(Clone, Copy)]
 pub(super) struct BriefNeeds {
     pub(super) vision: bool,
@@ -258,24 +262,57 @@ impl BriefNeeds {
         }
     }
 
+    /// Pool baseline and hard gates (design §4–§5) for an automatically
+    /// routed candidate: tools and (for image tasks) vision must be known
+    /// `true`, and the brief must fit the context window. The error is the
+    /// short exclusion reason shown in the route reason.
     pub(super) fn check(self, m: &WorkerModel) -> Result<(), String> {
-        // An empty explicit list means the default worker toolset, not no tools.
-        if (self.vision && m.tags.vision == Some(false)) || m.tags.tools == Some(false) {
-            let capability = if self.vision && m.tags.vision == Some(false) {
-                "vision"
-            } else {
-                "tools"
-            };
-            return Err(format!(
-                "Worker model {} does not support required {capability}",
-                m.id
-            ));
+        self.check_pinned(m).and_then(|unknown| match unknown {
+            Some(cap) => Err(format!("{} {cap} support unknown", m.id)),
+            None => self.context_gate(m),
+        })
+    }
+
+    /// The user-pinned variant: a capability known `false` is still an
+    /// error, an unknown one is used anyway and returned so the route
+    /// reason can say so. Context stays a warning here.
+    pub(super) fn check_pinned(self, m: &WorkerModel) -> Result<Option<&'static str>, String> {
+        let mut unknown = None;
+        for (needed, value, cap) in [
+            (true, m.tags.tools, "tools"),
+            (self.vision, m.tags.vision, "vision"),
+        ] {
+            match value {
+                _ if !needed => {}
+                Some(false) => {
+                    return Err(format!(
+                        "Worker model {} does not support required {cap}",
+                        m.id
+                    ))
+                }
+                None => unknown = unknown.or(Some(cap)),
+                Some(true) => {}
+            }
         }
-        Ok(())
+        Ok(unknown)
+    }
+
+    /// Input plus reserved output must fit 60% of the window; with the
+    /// window unknown, briefs over [`UNKNOWN_CONTEXT_MAX_TOKENS`] are out.
+    pub(super) fn context_gate(self, m: &WorkerModel) -> Result<(), String> {
+        self.context_warning(m)
+            .map_or(Ok(()), |_| Err(format!("{}: context too small", m.id)))
     }
 
     pub(super) fn context_warning(self, m: &WorkerModel) -> Option<String> {
-        let ctx = m.context?;
+        let Some(ctx) = m.context else {
+            return (self.estimated_tokens > UNKNOWN_CONTEXT_MAX_TOKENS).then(|| {
+                format!(
+                    "estimated brief context ({} tokens) exceeds {UNKNOWN_CONTEXT_MAX_TOKENS} and {}'s context window is unknown",
+                    self.estimated_tokens, m.id
+                )
+            });
+        };
         (self.estimated_tokens.saturating_mul(5) > u64::from(ctx) * 3).then(|| {
             format!(
                 "estimated brief context ({} tokens) exceeds 60% of {}'s context window ({ctx})",
@@ -775,7 +812,23 @@ pub(super) fn select_profile_worker(
     steps: usize,
     diagnostics: &mut crate::agent::brief::RouteDiagnostics,
 ) -> Result<(ResolvedEndpoint, RouteRecord, Vec<WorkerModel>), ToolOutput> {
-    let (mut candidates, latency) = routing.rank_with_latency(additional, difficulty);
+    let (ranked, latency) = routing.rank_with_latency(additional, difficulty);
+    // Pool baseline and hard gates (design §4–§5) before any ranking; each
+    // exclusion is kept for the route reason or the error.
+    let mut excluded = Vec::new();
+    let mut candidates = Vec::new();
+    for m in ranked.iter().copied() {
+        match needs.check(m) {
+            Ok(()) => candidates.push(m),
+            Err(e) => excluded.push(e),
+        }
+    }
+    if candidates.is_empty() && !ranked.is_empty() {
+        return Err(soft_error(format!(
+            "No eligible worker model: {}",
+            excluded.join("; ")
+        )));
+    }
     if candidates.is_empty() {
         // Nothing in the roster takes this task: say how fine to split.
         let best = routing.highest_difficulty(additional, |m| {
@@ -813,14 +866,14 @@ pub(super) fn select_profile_worker(
     let mut remaining = candidates.into_iter();
     let mut unavailable = None;
     while let Some(m) = remaining.next() {
-        let resolved = needs.check(m).and_then(|()| {
+        let resolved = (|| {
             if let Some(block) = worker_block(&l.registry, &l.spec, &m.account, &m.model) {
                 return Err(format!("{}: {block}", m.id));
             }
             routing
                 .endpoint(parent, m, |k| std::env::var(k).ok())
                 .map_err(|_| format!("{}: endpoint unavailable", m.id))
-        });
+        })();
         match resolved {
             Ok(ep) => {
                 if let Some(stats) = latency.get(&m.id) {
@@ -832,12 +885,17 @@ pub(super) fn select_profile_worker(
                 // The scored paths explain the actual pick against the rest;
                 // Auto's random strategy keeps its fixed text.
                 let reason = if scored.is_empty() {
-                    why.to_string()
+                    if excluded.is_empty() {
+                        why.to_string()
+                    } else {
+                        format!("{why} · excluded: {}", excluded.join(", "))
+                    }
                 } else {
                     let pref = routing
                         .preference
                         .unwrap_or(crate::config::WorkPreference::Auto);
-                    let reason = crate::worker_routing::route_reason(pref, &scored, &m.id);
+                    let reason =
+                        crate::worker_routing::route_reason(pref, &scored, &m.id, &excluded);
                     if let Some(c) = scored.iter().find(|s| s.id == m.id) {
                         diagnostics.success = Some(c.mean);
                         diagnostics.samples = Some(c.n);
@@ -868,9 +926,12 @@ pub(super) fn select_profile_worker(
             }
         }
     }
-    Err(soft_error(unavailable.unwrap_or_else(|| {
-        "No worker models in the active profile/project pool".into()
-    })))
+    let mut msg =
+        unavailable.unwrap_or_else(|| "No worker models in the active profile/project pool".into());
+    if !excluded.is_empty() {
+        msg.push_str(&format!("; excluded: {}", excluded.join("; ")));
+    }
+    Err(soft_error(msg))
 }
 
 /// The task difficulty and step count of a dispatch: from its plan, else

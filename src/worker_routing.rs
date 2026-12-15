@@ -480,14 +480,15 @@ impl WorkerRouting {
                         && o.model == m.model
                         && o.difficulty == difficulty.as_str()
                 });
+                let (w_succ, w_fail, n, layer) = outcome_layer(m, difficulty, outcomes);
                 let measured = |v: f64| (v.is_finite() && v > 0.0).then_some(v);
                 CandidateInput {
                     id: m.id.clone(),
                     model: m.model.clone(),
                     tier_prior: model_prior(m),
-                    w_succ: row.map_or(0.0, |o| o.w_succ),
-                    w_fail: row.map_or(0.0, |o| o.w_fail),
-                    n: row.map_or(0, |o| o.n.min(u32::MAX as u64) as u32),
+                    w_succ,
+                    w_fail,
+                    n: n.min(u32::MAX as u64) as u32,
                     cost_score: m.tags.cost.map_or(3.0, f64::from),
                     mean_tokens: row.and_then(|o| measured(o.avg_tokens)),
                     mean_ms: row
@@ -495,6 +496,8 @@ impl WorkerRouting {
                         .or_else(|| latency.get(&m.id).and_then(|s| s.mean_complete_ms())),
                     load: load(m).clamp(0.0, 1.0),
                     low_balance: balance.get(&m.account).copied().unwrap_or(0.0),
+                    layer,
+                    preferred: false,
                 }
             })
             .collect();
@@ -689,6 +692,43 @@ pub fn describe(m: &WorkerModel) -> String {
     )
 }
 
+/// The outcome layer a candidate's reliability comes from (design §7.4):
+/// the first of `(account, model, difficulty)`, `(model, difficulty)`
+/// across accounts, `(account, model)` with at least [`LAYER_MIN_SAMPLES`]
+/// samples, else the tier prior alone. Phase 3 adds a tag layer in front.
+pub(crate) fn outcome_layer(
+    m: &WorkerModel,
+    difficulty: Difficulty,
+    outcomes: &[crate::stats::outcome::OutcomeAgg],
+) -> (f64, f64, u64, &'static str) {
+    let layers: [(
+        &'static str,
+        &dyn Fn(&crate::stats::outcome::OutcomeAgg) -> bool,
+    ); 3] = [
+        ("account/model/difficulty", &|o| {
+            o.account == m.account && o.model == m.model && o.difficulty == difficulty.as_str()
+        }),
+        ("model/difficulty", &|o| {
+            o.model == m.model && o.difficulty == difficulty.as_str()
+        }),
+        ("account/model", &|o| {
+            o.account == m.account && o.model == m.model
+        }),
+    ];
+    for (name, hit) in layers {
+        let (s, f, n) = outcomes
+            .iter()
+            .filter(|o| hit(o))
+            .fold((0.0, 0.0, 0u64), |(s, f, n), o| {
+                (s + o.w_succ, f + o.w_fail, n + o.n)
+            });
+        if n >= LAYER_MIN_SAMPLES {
+            return (s, f, n, name);
+        }
+    }
+    (0.0, 0.0, 0, "prior")
+}
+
 /// One eligible worker's measured inputs to [`score_candidates`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct CandidateInput {
@@ -707,6 +747,11 @@ pub struct CandidateInput {
     pub load: f64,
     /// Low-balance pressure in [0,1] (see [`crate::provider::balance::low_pressure`]).
     pub low_balance: f64,
+    /// Which outcome layer (design §7.4) `w_succ`/`w_fail`/`n` come from.
+    pub layer: &'static str,
+    /// Preference-tag match (design §6.4, phase 3). Always false for now;
+    /// ranks ahead of the reliability groups once tags exist.
+    pub preferred: bool,
 }
 
 /// A candidate's utility breakdown: `utility = p − λc·cost − λt·time − penalty`.
@@ -725,7 +770,18 @@ pub struct Scored {
     /// Smoothed posterior mean (the tier prior alone when `n == 0`); what
     /// the route reason reports, unlike the Thompson draw in `p`.
     pub mean: f64,
+    /// Whether the candidate is in the leading reliability group.
+    pub close: bool,
+    /// The outcome layer the reliability came from (design §7.4).
+    pub layer: &'static str,
 }
+
+/// Candidates whose reliability is within this of the best form the
+/// leading group (design §7.2; threshold still open, §13).
+pub const RELIABILITY_GROUP_MARGIN: f64 = 0.05;
+
+/// Samples a fallback layer needs before it is used (design §7.4).
+pub const LAYER_MIN_SAMPLES: u64 = 5;
 
 /// Default Auto exploration rate (`[orchestrator] auto_explore`).
 pub const DEFAULT_AUTO_EXPLORE: f64 = 0.05;
@@ -733,13 +789,13 @@ pub const DEFAULT_AUTO_EXPLORE: f64 = 0.05;
 /// Prior strength of the Beta posterior (matches `smoothed_success`).
 const PRIOR_STRENGTH: f64 = 4.0;
 
-/// `(λc, λt)` per preference: High Quality barely looks at cost and time,
-/// Economy trades up to 0.4 success for the cheapest worker.
+/// `(λc, λt)` inside a reliability group: cost and time weigh the same,
+/// Economy weighs cost double. High Quality ranks by reliability first and
+/// uses these only to break ties.
 fn weights(pref: WorkPreference) -> (f64, f64) {
     match pref {
-        WorkPreference::HighQuality => (0.05, 0.05),
-        WorkPreference::Auto => (0.20, 0.10),
-        WorkPreference::Economy => (0.40, 0.10),
+        WorkPreference::HighQuality | WorkPreference::Auto => (1.0, 1.0),
+        WorkPreference::Economy => (2.0, 1.0),
     }
 }
 
@@ -760,7 +816,11 @@ fn normalise(values: &[Option<f64>], unknown: f64) -> Vec<f64> {
         .collect()
 }
 
-/// Score and order `inputs` (best first; ties by id). High Quality and
+/// Score and order `inputs` (best first; ties by id), design §7.2:
+/// candidates within [`RELIABILITY_GROUP_MARGIN`] of the most reliable
+/// form the leading group, the rest follow by reliability. Inside the
+/// group, time, cost, load and low balance decide (`utility`); High
+/// Quality uses them only to break reliability ties. High Quality and
 /// Economy use the posterior mean and never call `rng`; Auto draws a
 /// Thompson sample from `Beta(w_succ + 4·prior, w_fail + 4·(1 − prior))`
 /// and, with probability `explore`, replaces it with a uniform draw.
@@ -792,7 +852,7 @@ pub fn score_candidates(
             let (s, f) = (c.w_succ.max(0.0), c.w_fail.max(0.0));
             let mean = (s + PRIOR_STRENGTH * prior) / (s + f + PRIOR_STRENGTH);
             let (mut p, mut explored) = (mean, false);
-            if pref == WorkPreference::Auto {
+            if pref == WorkPreference::Auto && inputs.len() > 1 {
                 if explore > 0.0 && rng() < explore {
                     (p, explored) = (rng(), true);
                 } else {
@@ -803,9 +863,9 @@ pub fn score_candidates(
                     );
                 }
             }
-            let balance_penalty = 0.20 * c.low_balance.clamp(0.0, 1.0);
-            let penalty = 0.10 * c.load.clamp(0.0, 1.0) + balance_penalty;
-            let utility = p - lc * cost[i] - lt * time[i] - penalty;
+            let balance_penalty = c.low_balance.clamp(0.0, 1.0);
+            let penalty = 0.5 * c.load.clamp(0.0, 1.0) + balance_penalty;
+            let utility = -(lc * cost[i] + lt * time[i]) - penalty;
             Scored {
                 id: c.id.clone(),
                 p,
@@ -817,12 +877,34 @@ pub fn score_candidates(
                 explored,
                 n: c.n,
                 mean,
+                close: true,
+                layer: c.layer,
             }
         })
         .collect();
+    let best = scored.iter().map(|s| s.p).fold(f64::NEG_INFINITY, f64::max);
+    for s in &mut scored {
+        // A small epsilon keeps a gap of exactly the margin inside.
+        s.close = s.p >= best - RELIABILITY_GROUP_MARGIN - 1e-9;
+    }
+    let preferred: BTreeMap<&str, bool> = inputs
+        .iter()
+        .map(|c| (c.id.as_str(), c.preferred))
+        .collect();
+    let tag = |s: &Scored| preferred.get(s.id.as_str()).copied().unwrap_or(false);
     scored.sort_by(|a, b| {
-        b.utility
-            .total_cmp(&a.utility)
+        tag(b)
+            .cmp(&tag(a))
+            .then_with(|| b.close.cmp(&a.close))
+            .then_with(|| {
+                if !a.close || pref == WorkPreference::HighQuality {
+                    b.p.total_cmp(&a.p)
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            })
+            .then_with(|| b.utility.total_cmp(&a.utility))
+            .then_with(|| b.p.total_cmp(&a.p))
             .then_with(|| a.id.cmp(&b.id))
     });
     scored
@@ -859,23 +941,37 @@ fn short_id(id: &str) -> &str {
 fn success_text(s: &Scored, label: bool) -> String {
     match (s.n, label) {
         (0, _) => format!("prior {:.2}", s.mean),
-        (n, true) => format!("success {:.2} (n={n})", s.mean),
+        (n, true) => format!("success {:.2} (n={n}, {})", s.mean, s.layer),
         (n, false) => format!("{:.2} (n={n})", s.mean),
     }
 }
 
 /// One line explaining why `chosen` won under `pref`: its success (or
-/// prior), whether Auto explored, and how up to two other candidates
-/// compared. `chosen` need not be `scored[0]`: better-scored candidates
-/// skipped by guards are shown as unavailable. At most
-/// [`ROUTE_REASON_MAX`] characters.
-pub fn route_reason(pref: WorkPreference, scored: &[Scored], chosen: &str) -> String {
-    let Some(ci) = scored.iter().position(|s| s.id == chosen) else {
-        return format!("{}: {}", pref.label(), short_id(chosen))
-            .chars()
-            .take(ROUTE_REASON_MAX)
-            .collect();
+/// prior) and the data layer it came from, whether Auto explored, how up
+/// to two other candidates compared, and which candidates the hard gates
+/// excluded (`excluded`: one short reason each). `chosen` need not be
+/// `scored[0]`: better-ranked candidates skipped by guards are shown as
+/// unavailable. At most [`ROUTE_REASON_MAX`] characters.
+pub fn route_reason(
+    pref: WorkPreference,
+    scored: &[Scored],
+    chosen: &str,
+    excluded: &[String],
+) -> String {
+    let mut line = match scored.iter().position(|s| s.id == chosen) {
+        None => format!("{}: {}", pref.label(), short_id(chosen)),
+        Some(ci) => reason_line(pref, scored, ci),
     };
+    if !excluded.is_empty() {
+        line.push_str(&format!(" · excluded: {}", excluded.join(", ")));
+    }
+    if line.chars().count() > ROUTE_REASON_MAX {
+        line = line.chars().take(ROUTE_REASON_MAX - 1).collect::<String>() + "…";
+    }
+    line
+}
+
+fn reason_line(pref: WorkPreference, scored: &[Scored], ci: usize) -> String {
     let c = &scored[ci];
     let head = if c.explored {
         format!("{} (explore)", pref.label())
@@ -886,6 +982,10 @@ pub fn route_reason(pref: WorkPreference, scored: &[Scored], chosen: &str) -> St
     if c.balance_penalty > 1e-9 {
         line.push_str(" (low balance)");
     }
+    if scored.len() == 1 {
+        line.push_str(" · only candidate");
+        return line;
+    }
     let others: Vec<String> = scored
         .iter()
         .enumerate()
@@ -894,7 +994,9 @@ pub fn route_reason(pref: WorkPreference, scored: &[Scored], chosen: &str) -> St
         .map(|(i, o)| {
             let why = if i < ci {
                 Some("unavailable")
-            } else if o.mean > c.mean + 0.005 {
+            } else if !o.close && c.close {
+                Some("less reliable")
+            } else {
                 let busy = |s: &Scored| s.penalty - s.balance_penalty;
                 [
                     (o.cost - c.cost, "costlier"),
@@ -906,9 +1008,8 @@ pub fn route_reason(pref: WorkPreference, scored: &[Scored], chosen: &str) -> St
                 .filter(|(d, _)| *d > 1e-9)
                 .max_by(|a, b| a.0.total_cmp(&b.0))
                 .map(|(_, w)| w)
-                .or((pref == WorkPreference::Auto).then_some("sampled lower"))
-            } else {
-                None
+                .or((pref == WorkPreference::Auto && o.mean > c.mean + 0.005)
+                    .then_some("sampled lower"))
             };
             let base = format!("{} {}", short_id(&o.id), success_text(o, false));
             why.map_or(base.clone(), |w| format!("{base} ({w})"))
@@ -916,9 +1017,6 @@ pub fn route_reason(pref: WorkPreference, scored: &[Scored], chosen: &str) -> St
         .collect();
     if !others.is_empty() {
         line.push_str(&format!(" · beats {}", others.join(", ")));
-    }
-    if line.chars().count() > ROUTE_REASON_MAX {
-        line = line.chars().take(ROUTE_REASON_MAX - 1).collect::<String>() + "…";
     }
     line
 }
@@ -928,6 +1026,7 @@ pub fn route_candidates_json(scored: &[Scored], max: usize) -> serde_json::Value
     let r = |v: f64| (v * 1000.0).round() / 1000.0;
     serde_json::Value::Array(scored.iter().take(max).map(|s| serde_json::json!({
         "id": s.id, "p": r(s.p), "utility": r(s.utility), "n": s.n, "explored": s.explored,
+        "close": s.close, "layer": s.layer,
     })).collect())
 }
 

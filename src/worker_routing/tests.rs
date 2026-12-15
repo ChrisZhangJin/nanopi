@@ -461,6 +461,8 @@ fn cand(id: &str, prior: f64, s: f64, f: f64, cost: f64) -> CandidateInput {
         mean_ms: None,
         load: 0.0,
         low_balance: 0.0,
+        layer: "account/model/difficulty",
+        preferred: false,
     }
 }
 
@@ -556,7 +558,7 @@ fn scoring_load_pushes_a_slightly_better_candidate_back() {
     ];
     assert_eq!(
         order(&score_candidates(
-            WorkPreference::HighQuality,
+            WorkPreference::Economy,
             &inputs,
             0.0,
             &mut seeded(5)
@@ -564,9 +566,9 @@ fn scoring_load_pushes_a_slightly_better_candidate_back() {
         ["better", "other"]
     );
     inputs[0].load = 1.0;
-    let s = score_candidates(WorkPreference::HighQuality, &inputs, 0.0, &mut seeded(5));
+    let s = score_candidates(WorkPreference::Economy, &inputs, 0.0, &mut seeded(5));
     assert_eq!(order(&s), ["other", "better"]);
-    assert!((s[1].penalty - 0.10).abs() < 1e-12);
+    assert!((s[1].penalty - 0.5).abs() < 1e-12);
 }
 
 #[test]
@@ -595,6 +597,8 @@ fn sc(id: &str, mean: f64, n: u32, cost: f64, utility: f64) -> Scored {
         explored: false,
         n,
         mean,
+        close: true,
+        layer: "account/model/difficulty",
     }
 }
 
@@ -630,20 +634,19 @@ fn low_balance_lowers_the_score_and_shows_in_the_reason() {
         0.0
     });
     let a = low.iter().find(|s| s.id == "alpha/gpt-5.4").unwrap();
-    assert!((a.balance_penalty - 0.15).abs() < 1e-9, "{a:?}");
+    assert!((a.balance_penalty - 0.75).abs() < 1e-9, "{a:?}");
     assert!(util(&low, "alpha/gpt-5.4") < util(&base, "alpha/gpt-5.4") - 0.1);
     assert_eq!(
         util(&low, "beta/org/custom"),
         util(&base, "beta/org/custom")
     );
-    let reason = route_reason(WorkPreference::Economy, &low, "alpha/gpt-5.4");
+    let reason = route_reason(WorkPreference::Economy, &low, "alpha/gpt-5.4", &[]);
     assert!(reason.contains("(low balance)"), "{reason}");
     let mut s = [sc("a/x", 0.6, 3, 0.0, 0.6), sc("b/y", 0.9, 3, 0.0, 0.5)];
     s[1].balance_penalty = 0.2;
     s[1].penalty = 0.2;
-    assert!(
-        route_reason(WorkPreference::Economy, &s, "a/x").ends_with("y 0.90 (n=3) (low balance)")
-    );
+    assert!(route_reason(WorkPreference::Economy, &s, "a/x", &[])
+        .ends_with("y 0.90 (n=3) (low balance)"));
 }
 
 #[test]
@@ -653,11 +656,11 @@ fn route_reason_names_winner_and_compares_others() {
         sc("b/opus-5-5", 0.93, 4, 1.0, 0.7),
         sc("a/glm-5.3-flash", 0.58, 8, 0.0, 0.5),
     ];
-    assert_eq!(route_reason(WorkPreference::Auto, &s, "a/mimo-v2.6-flash"),
-        "Auto: mimo-v2.6-flash — success 0.86 (n=9) · beats opus-5-5 0.93 (n=4) (costlier), glm-5.3-flash 0.58 (n=8)");
+    assert_eq!(route_reason(WorkPreference::Auto, &s, "a/mimo-v2.6-flash", &[]),
+        "Auto: mimo-v2.6-flash — success 0.86 (n=9, account/model/difficulty) · beats opus-5-5 0.93 (n=4) (costlier), glm-5.3-flash 0.58 (n=8)");
     // The pick behind a skipped, better-scored candidate.
-    let r = route_reason(WorkPreference::Economy, &s, "b/opus-5-5");
-    assert!(r.starts_with("Economy: opus-5-5 — success 0.93 (n=4) · beats mimo-v2.6-flash 0.86 (n=9) (unavailable)"), "{r}");
+    let r = route_reason(WorkPreference::Economy, &s, "b/opus-5-5", &[]);
+    assert!(r.starts_with("Economy: opus-5-5 — success 0.93 (n=4, account/model/difficulty) · beats mimo-v2.6-flash 0.86 (n=9) (unavailable)"), "{r}");
 }
 
 #[test]
@@ -668,18 +671,18 @@ fn route_reason_explore_and_prior_and_length() {
     ];
     s[0].explored = true;
     assert_eq!(
-        route_reason(WorkPreference::Auto, &s, "x/fresh"),
+        route_reason(WorkPreference::Auto, &s, "x/fresh", &[]),
         "Auto (explore): fresh — prior 0.85 · beats old 0.60 (n=3)"
     );
     assert_eq!(
-        route_reason(WorkPreference::HighQuality, &s[1..], "x/old"),
-        "High Quality: old — success 0.60 (n=3)"
+        route_reason(WorkPreference::HighQuality, &s[1..], "x/old", &[]),
+        "High Quality: old — success 0.60 (n=3, account/model/difficulty) · only candidate"
     );
     let long = [
         sc(&"m".repeat(150), 0.9, 1, 0.0, 1.0),
         sc(&"n".repeat(150), 0.5, 1, 0.0, 0.0),
     ];
-    let r = route_reason(WorkPreference::Auto, &long, &long[0].id);
+    let r = route_reason(WorkPreference::Auto, &long, &long[0].id, &[]);
     assert_eq!(r.chars().count(), ROUTE_REASON_MAX);
     assert!(r.ends_with('…'));
 }
@@ -697,4 +700,48 @@ fn beta_sampling_mean_is_close() {
     assert!((0..1000)
         .map(|_| random_uniform())
         .all(|u| (0.0..1.0).contains(&u)));
+}
+
+#[test]
+fn scoring_unreliable_cheap_model_does_not_win() {
+    // 0.92 vs 0.70: far outside the reliability margin, so the cheap,
+    // fast model ranks after the reliable one under every preference.
+    let mut inputs = vec![
+        cand("reliable", 0.85, 9.0, 0.5, 5.0),
+        cand("cheap", 0.55, 6.0, 3.0, 1.0),
+    ];
+    inputs[0].mean_ms = Some(9000.0);
+    inputs[1].mean_ms = Some(1000.0);
+    for pref in [WorkPreference::HighQuality, WorkPreference::Economy] {
+        let s = score_candidates(pref, &inputs, 0.0, &mut seeded(9));
+        assert_eq!(order(&s), ["reliable", "cheap"], "{pref:?}");
+        assert!(s[0].close && !s[1].close);
+    }
+    let r = route_reason(
+        WorkPreference::Economy,
+        &score_candidates(WorkPreference::Economy, &inputs, 0.0, &mut seeded(9)),
+        "reliable",
+        &["x/y tools support unknown".into()],
+    );
+    assert!(
+        r.contains("(less reliable)") && r.ends_with("excluded: x/y tools support unknown"),
+        "{r}"
+    );
+}
+
+#[test]
+fn scoring_within_group_picks_faster_cheaper() {
+    // 0.90 vs 0.88: one group, so the faster and cheaper model wins.
+    let mut inputs = vec![
+        cand("dear", 0.9, 0.0, 0.0, 5.0),
+        cand("quick", 0.88, 0.0, 0.0, 1.0),
+    ];
+    inputs[0].mean_ms = Some(9000.0);
+    inputs[1].mean_ms = Some(2000.0);
+    let s = score_candidates(WorkPreference::Economy, &inputs, 0.0, &mut seeded(4));
+    assert_eq!(order(&s), ["quick", "dear"]);
+    assert!(s.iter().all(|s| s.close));
+    // High Quality only uses cost and time to break reliability ties.
+    let s = score_candidates(WorkPreference::HighQuality, &inputs, 0.0, &mut seeded(4));
+    assert_eq!(order(&s), ["dear", "quick"]);
 }

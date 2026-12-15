@@ -1029,7 +1029,7 @@ pool = ['alpha/fake-orchestrator', 'beta/org/fake-worker']
     assert_eq!(entry.route.account.as_deref(), Some("beta"));
     let brief = std::fs::read_to_string(entry.dir.join("brief.md")).unwrap();
     assert!(brief.contains("model: org/fake-worker\n"));
-    assert!(brief.contains("account: beta\nroute_source: default\nroute_reason: Configured or inherited worker default\n"), "{brief}");
+    assert!(brief.contains("account: beta\nroute_source: default\nroute_reason: Configured or inherited worker default; tools support unknown, used as pinned by user\n"), "{brief}");
     assert!(
         !brief.contains("loopback-beta-fixture") && !out.content.contains("loopback-beta-fixture")
     );

@@ -1870,7 +1870,18 @@ fallback = ['beta/org/fallback', 'beta/org/third']
     // `--token-budget` is present; the default is unlimited (no flag).
     l.spec.limits.token_budget = Some(10_000_000);
     l.spec.configure(home.path(), store, &cfg, parent);
+    tools_known(&mut l);
     (home, l)
+}
+
+/// Fixture models (`org/fallback`, …) have no catalogue metadata; mark
+/// them tool-capable so the pool baseline (design §4) admits them.
+fn tools_known(l: &mut Launcher) {
+    let mut r = (**l.spec.routing.as_ref().unwrap()).clone();
+    for m in &mut r.models {
+        m.tags.tools = Some(true);
+    }
+    l.spec.routing = Some(Arc::new(r));
 }
 
 #[cfg(unix)]
@@ -1897,7 +1908,8 @@ pool = ['alpha/gpt-5.4', 'beta/org/fallback', 'alpha/gpt-5.4-mini']
     .unwrap();
     let configure = |l: &mut Launcher, cfg: &crate::config::Config| {
         l.spec
-            .configure(home.path(), store.clone(), cfg, parent.clone())
+            .configure(home.path(), store.clone(), cfg, parent.clone());
+        tools_known(l);
     };
     configure(&mut l, &cfg);
     let routing = l.spec.routing.as_ref().unwrap();
@@ -1916,9 +1928,10 @@ pool = ['alpha/gpt-5.4', 'beta/org/fallback', 'alpha/gpt-5.4-mini']
             .collect::<Vec<_>>(),
         ["alpha/gpt-5.4", "beta/org/fallback", "alpha/gpt-5.4-mini"]
     );
-    // Economy now scores the roster: the cost-5 gpt-5.4 (mid prior 0.7)
-    // loses to the frontier-tier org/fallback (prior 0.85, unknown cost 3)
-    // and to the cheap mini (small prior 0.55, cost 1).
+    // Economy ranks by reliability group first (design §7.2): only the
+    // frontier-tier org/fallback (prior 0.85) is in the leading group; the
+    // rest follow by reliability, so the cheap mini (0.55) does not beat
+    // gpt-5.4 (0.7) on cost.
     let scored = routing.score(
         &routing.ranked(None),
         Difficulty::Easy,
@@ -1928,7 +1941,7 @@ pool = ['alpha/gpt-5.4', 'beta/org/fallback', 'alpha/gpt-5.4-mini']
     );
     assert_eq!(
         scored.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
-        ["beta/org/fallback", "alpha/gpt-5.4-mini", "alpha/gpt-5.4"]
+        ["beta/org/fallback", "alpha/gpt-5.4", "alpha/gpt-5.4-mini"]
     );
     let prepared = prepare_routed_run(
         &l,
@@ -1948,11 +1961,11 @@ pool = ['alpha/gpt-5.4', 'beta/org/fallback', 'alpha/gpt-5.4-mini']
     assert_eq!(fm("route_policy").as_deref(), Some("Economy"));
     assert_eq!(fm("route_eligible").as_deref(), Some("3"));
     assert_eq!(fm("route_reason").as_deref(),
-        Some("Economy: org/fallback — prior 0.85 · beats gpt-5.4-mini prior 0.55, gpt-5.4 prior 0.70"));
+        Some("Economy: org/fallback — prior 0.85 · beats gpt-5.4 prior 0.70 (less reliable), gpt-5.4-mini prior 0.55 (less reliable)"));
     assert_eq!(fm("route_success").as_deref(), Some("0.85"));
     assert_eq!(fm("route_samples").as_deref(), Some("0"));
     assert_eq!(fm("route_explore").as_deref(), Some("false"));
-    assert_eq!(fm("route_runner_up").as_deref(), Some("alpha/gpt-5.4-mini"));
+    assert_eq!(fm("route_runner_up").as_deref(), Some("alpha/gpt-5.4"));
     assert_eq!(fm("route_completion_ms").as_deref(), Some("50"));
     assert_eq!(fm("route_completion_samples").as_deref(), Some("1"));
     let out = run_body(&l.registry, prepared).await.metadata.unwrap();
@@ -2084,6 +2097,7 @@ pool = ['alpha/gpt-5.4', 'alpha/gpt-5.4-mini', 'beta/org/third', 'gamma/locked']
         .unwrap();
     let mut l = launcher(&format!("echo '{OK_ENV}'"), 8, 4);
     l.spec.configure(home.path(), store, &cfg, parent);
+    tools_known(&mut l);
     let mut r = (**l.spec.routing.as_ref().unwrap()).clone();
     r.pick = pick;
     l.spec.routing = Some(Arc::new(r));
@@ -3118,6 +3132,27 @@ fn m4_capability_checks_and_context_warning() {
         context: Some(100),
         max_difficulty: Difficulty::Medium,
     };
+    // Tools unknown: excluded from automatic routing, usable when pinned.
+    assert!(BriefNeeds::new("task", "")
+        .check(&model)
+        .unwrap_err()
+        .contains("tools support unknown"));
+    assert_eq!(
+        BriefNeeds::new("task", "").check_pinned(&model),
+        Ok(Some("tools"))
+    );
+    model.tags.tools = Some(true);
+    assert!(BriefNeeds::new("task", "").check(&model).is_ok());
+    // Image task: vision must be known true.
+    assert!(BriefNeeds::new("![photo](a.png)", "")
+        .check(&model)
+        .unwrap_err()
+        .contains("vision support unknown"));
+    // Context too small is an exclusion, not only a warning.
+    assert!(BriefNeeds::new(&"x".repeat(241), "")
+        .check(&model)
+        .unwrap_err()
+        .contains("context too small"));
     model.tags.vision = Some(false);
     assert!(BriefNeeds::new("![photo](a.png)", "")
         .check(&model)
@@ -3131,6 +3166,10 @@ fn m4_capability_checks_and_context_warning() {
         .check(&model)
         .unwrap_err()
         .contains("tools"));
+    assert!(BriefNeeds::new("task", "")
+        .check_pinned(&model)
+        .unwrap_err()
+        .contains("does not support required tools"));
     assert!(BriefNeeds::new(&"x".repeat(240), "")
         .context_warning(&model)
         .is_none());

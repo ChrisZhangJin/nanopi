@@ -85,6 +85,8 @@ MANUAL = {
     "xing4.1-preview": ("teleai", 1_000_000),
     "xing4.0-29b-a4b": ("teleai", 512_000),
     "xing4.0-29b-intent": ("teleai", 256_000),
+    # Tencent TokenHub: worker runs confirmed tool calling (metadata TOOLS).
+    "hy4-flash": ("tencent", 1_024_000),
 }
 
 BEGIN = "// BEGIN GENERATED MODELS"

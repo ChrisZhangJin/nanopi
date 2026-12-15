@@ -510,6 +510,12 @@ const XING_TOOLS: Tags = Tags {
     tools: Some(true),
     ..Tags::EMPTY
 };
+// Tool calling confirmed by real worker runs (tool calls in worker
+// transcripts / submitted steps), nothing else asserted.
+const TOOLS: Tags = Tags {
+    tools: Some(true),
+    ..Tags::EMPTY
+};
 
 const BUILTIN_MODELS: &[ModelInfo] = &[
     // BEGIN GENERATED MODELS
@@ -668,6 +674,12 @@ const BUILTIN_MODELS: &[ModelInfo] = &[
         vendor: "qwen",
         context_window: 131072,
         metadata: Tags::EMPTY,
+    },
+    ModelInfo {
+        id: "deepseek-v4.1-flash",
+        vendor: "deepseek",
+        context_window: 1024000,
+        metadata: TOOLS,
     },
     ModelInfo {
         id: "gpt-5.2-chat-latest",
@@ -883,7 +895,7 @@ const BUILTIN_MODELS: &[ModelInfo] = &[
         id: "mimo-v2.6-flash",
         vendor: "xiaomi",
         context_window: 1048576,
-        metadata: Tags::EMPTY,
+        metadata: TOOLS,
     },
     ModelInfo {
         id: "qwen-math-turbo",
@@ -1298,6 +1310,12 @@ const BUILTIN_MODELS: &[ModelInfo] = &[
         vendor: "openai",
         context_window: 1050000,
         metadata: FRONTIER,
+    },
+    ModelInfo {
+        id: "hy4-flash",
+        vendor: "tencent",
+        context_window: 1024000,
+        metadata: TOOLS,
     },
     ModelInfo {
         id: "mimo-v2.5",
