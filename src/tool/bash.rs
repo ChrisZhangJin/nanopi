@@ -615,10 +615,11 @@ impl CapturedOutput {
         }
         let out = std::mem::take(&mut self.stdout.head);
         let err = std::mem::take(&mut self.stderr.head);
+        // No separator: the log holds exactly the captured bytes (its size
+        // is `stdout_bytes + stderr_bytes`), like every later append. A
+        // separator here appeared only when stderr happened to be read
+        // before the cap fired — a timing-dependent extra byte.
         self.spill_bytes(&out);
-        if !out.is_empty() && !err.is_empty() {
-            self.spill_bytes(b"\n");
-        }
         self.spill_bytes(&err);
         self.stdout.head = out;
         self.stderr.head = err;

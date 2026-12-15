@@ -260,10 +260,15 @@ ensure-wasm-tools:
 		exit 1; \
 	}
 
-# --test-threads=1 is NOT optional. Several tests mutate process-global
-# env (NANOPI_HOME) under a lock that a panicking test poisons, so a
-# parallel run fails a varying subset — roughly 1 run in 3, on an
-# unmodified tree. Serial is deterministic.
+# Kept serial for now: the parallel evidence below covers the default
+# feature set only, and the wasm suite has not been measured in parallel.
+# The original reason (a panicking test poisoning the NANOPI_HOME lock)
+# no longer holds: TEST_LOCK is only taken via test_lock(), which
+# recovers from poison (src/lib.rs). The default suite runs in parallel:
+# 5 consecutive `cargo test --all-targets` runs under CPU load, 0 failures
+# (143-213 s under load; earlier serial runs: 562-877 s).
+# Use --test-threads=1 only to
+# re-check when you suspect tests are interfering with each other.
 test-wasm:
 	cargo test --features wasm -- --test-threads=1
 

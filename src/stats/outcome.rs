@@ -489,6 +489,11 @@ fn in_background(
     if cfg!(test) && crate::paths::base_override().is_none() {
         return;
     }
+    // Tests: only the thread owning the scratch home may write into it.
+    #[cfg(test)]
+    if !crate::owns_test_home() {
+        return;
+    }
     // Resolve the store path NOW, on the caller's thread, not inside the
     // spawned one: `$NANOPI_HOME` can change before the thread runs (each
     // test points it at its own scratch home), and a late lookup wrote this

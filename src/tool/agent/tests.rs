@@ -3818,9 +3818,14 @@ async fn o7_queue_execution_and_cancellation_are_distinct() {
     let dir = prepared.dir.clone();
     let run = run_body(&l.registry, prepared);
     tokio::pin!(run);
-    assert!(tokio::time::timeout(Duration::from_millis(40), &mut run)
+    // The queue clock starts inside the first poll, after run_body's setup
+    // I/O. Poll once (a zero timeout polls the inner future first) so the
+    // clock is running, then hold the permit for a measured 40 ms. Timing
+    // the outer timeout instead raced the setup time under load.
+    assert!(tokio::time::timeout(Duration::ZERO, &mut run)
         .await
         .is_err());
+    tokio::time::sleep(Duration::from_millis(40)).await;
     assert_eq!(l.registry.snapshot()[0].state, AgentState::Queued);
     drop(permit);
     let out = run.await;
@@ -3835,11 +3840,14 @@ async fn o7_queue_execution_and_cancellation_are_distinct() {
     let _permit = l.registry.acquire_run().await;
     let prepared = prepare_run(&l, &agent_fixture(), "task", cwd.path(), None, None, None).unwrap();
     let dir = prepared.dir.clone();
-    assert!(
-        tokio::time::timeout(Duration::from_millis(40), run_body(&l.registry, prepared))
-            .await
-            .is_err()
-    );
+    // Boxed, not `tokio::pin!`: dropping it must drop the future itself,
+    // which is what stops the queued run and publishes its timings.
+    let mut run = Box::pin(run_body(&l.registry, prepared));
+    assert!(tokio::time::timeout(Duration::ZERO, &mut run)
+        .await
+        .is_err());
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    drop(run);
     let timings = LifecycleTimings::load(&dir);
     assert!(timings.queue_ms.unwrap() >= 40);
     assert_eq!(timings.execution_ms, None);

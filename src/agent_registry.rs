@@ -1353,6 +1353,11 @@ fn record_outcome_in_background(dir: PathBuf) {
     if cfg!(test) && crate::paths::base_override().is_none() {
         return;
     }
+    // Tests: only the thread owning the scratch home may write into it.
+    #[cfg(test)]
+    if !crate::owns_test_home() {
+        return;
+    }
     // The store path is resolved here, before the thread starts: a lookup
     // inside the thread read whatever `$NANOPI_HOME` was by then (in tests,
     // the next test's scratch home) and wrote into that test's store.

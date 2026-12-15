@@ -5097,11 +5097,15 @@ fn strip_render_deterministic_across_ticks() {
     let (_d, e) = fabricate_agent("a1", crate::agent_registry::AgentState::Running, "alpha");
     app.agents_view.refresh(&[e], std::time::Instant::now());
 
+    // The spinner and the comet bar animate from the frame time, so pin
+    // it: two draws of the same state at the same instant must match
+    // (two `Instant::now()` reads could straddle a 30 ms comet step).
+    let now = std::time::Instant::now();
     let area = Rect::new(0, 0, 80, 24);
     let mut buf1 = Buffer::empty(area);
-    draw_dock(&mut buf1, area, &app);
+    draw_dock_at(&mut buf1, area, &app, now);
     let mut buf2 = Buffer::empty(area);
-    draw_dock(&mut buf2, area, &app);
+    draw_dock_at(&mut buf2, area, &app, now);
     assert_eq!(buf1, buf2);
 }
 

@@ -181,6 +181,24 @@ fn disk_budget_marks_partial_logs_and_dropped_capture_cleans_up() {
     assert!(!path.exists(), "a cancelled capture must not leak its log");
 }
 
+/// Both streams already hold bytes when the cap fires: the seeded log is
+/// exactly those bytes, with nothing inserted between them (a separator
+/// here made the log one byte longer than the streams, depending on
+/// whether stderr was read before the cap).
+#[test]
+fn spill_seeded_from_both_streams_adds_no_bytes() {
+    let mut output = CapturedOutput::new(1000, 3);
+    output.push(false, b"1\n");
+    output.push(true, b"E\n");
+    output.push(false, b"2\n3\n");
+    let (path, capped) = output.finish_spill(true);
+    assert!(!capped);
+    let path = path.unwrap();
+    let saved = std::fs::read(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(saved, b"1\nE\n2\n3\n");
+}
+
 /// A log that turns out not to be needed (spill started on the
 /// conservative line check, output fits) is deleted, not leaked.
 #[test]

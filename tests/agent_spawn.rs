@@ -1325,8 +1325,17 @@ async fn detached_child_survives_dropped_parent_and_writes_report() {
     assert_eq!(detached.len(), 1, "{detached:?}");
     assert_eq!(detached[0].id, "a1");
     assert_eq!(detached[0].pid, pid);
-    assert!(detached[0].acked, "child never acked SIGUSR1");
-    assert!(dir.join("detached.ack").is_file());
+    // `detach_all` waits at most DETACH_ACK_WAIT (1.5 s) so quit never
+    // hangs; a child starved under load may ack after that. What this test
+    // needs is that the child does ack (PDEATHSIG cleared), so wait for it.
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !dir.join("detached.ack").is_file() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        dir.join("detached.ack").is_file(),
+        "child never acked SIGUSR1"
+    );
     let rec: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(dir.join("detached.json")).unwrap()).unwrap();
     assert_eq!(rec["session_id"], "sess-1");

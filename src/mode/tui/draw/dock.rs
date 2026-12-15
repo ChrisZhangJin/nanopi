@@ -167,6 +167,16 @@ pub(in crate::mode::tui) fn input_block(position: Option<(usize, usize)>) -> Blo
 }
 
 pub(in crate::mode::tui) fn draw_dock(buf: &mut Buffer, area: Rect, app: &App) {
+    draw_dock_at(buf, area, app, std::time::Instant::now());
+}
+
+/// [`draw_dock`] with an explicit time for the worker strip and compaction.
+pub(in crate::mode::tui) fn draw_dock_at(
+    buf: &mut Buffer,
+    area: Rect,
+    app: &App,
+    now: std::time::Instant,
+) {
     // The backup import review takes over the whole dock (no input box:
     // it owns every key, and its own hint line replaces the footer).
     if let Some(form) = &app.account_editor {
@@ -208,7 +218,6 @@ pub(in crate::mode::tui) fn draw_dock(buf: &mut Buffer, area: Rect, app: &App) {
     // When an overlay is open the overlay wins the top slack: the strip
     // collapses to its header line only, or hides entirely if there would
     // be under 5 slack rows left (keeps menus from ever shrinking).
-    let now = std::time::Instant::now();
     let compact = if overlay_open {
         None
     } else {
@@ -409,7 +418,6 @@ pub(in crate::mode::tui) fn draw_dock(buf: &mut Buffer, area: Rect, app: &App) {
             .get(crate::keys::ActionId::ToggleAgentsStrip)
             .map(|s| s.to_string())
             .unwrap_or_else(|| "Ctrl+G".to_string());
-        let now = std::time::Instant::now();
         let opts = StripOpts {
             expanded: app.agents_strip_expanded,
             term_rows: app.term_rows,

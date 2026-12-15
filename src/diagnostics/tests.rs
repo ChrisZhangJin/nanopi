@@ -293,6 +293,13 @@ fn overflow_is_nonblocking_and_reported_on_shutdown() {
     }
     assert!(guard.shared.dropped.load(Relaxed) > 0);
     drop(guard);
+    // `Guard::drop` waits at most 1.5 s on purpose (shutdown never blocks);
+    // a starved writer thread may finish after that, so wait for its
+    // final step (`active` is removed after `completed` is written).
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while run.join("active").exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
     assert!(!run.join("active").exists());
     assert!(run.join("completed").exists());
     assert!(

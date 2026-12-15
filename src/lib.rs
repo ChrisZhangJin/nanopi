@@ -237,8 +237,10 @@ impl TempNanopiHome {
     /// and hold both until the returned guard drops.
     pub fn new() -> Self {
         let guard = test_lock();
+        let inner = ScopedEnvHome::new();
+        OWNS_TEST_HOME.with(|o| o.set(true));
         Self {
-            inner: ScopedEnvHome::new(),
+            inner,
             _guard: guard,
         }
     }
@@ -251,7 +253,41 @@ impl TempNanopiHome {
 }
 
 #[cfg(test)]
+impl Drop for TempNanopiHome {
+    fn drop(&mut self) {
+        OWNS_TEST_HOME.with(|o| o.set(false));
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static OWNS_TEST_HOME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the calling thread holds the live [`TempNanopiHome`].
+///
+/// `$NANOPI_HOME` is process-wide: a test that does not own the scratch
+/// home (or a home set for the whole test process) still reads whichever
+/// home the owning test installed. Background stats writers check this so
+/// a foreign test's write never lands in — and locks — another test's
+/// `stats.db`.
+#[cfg(test)]
+pub(crate) fn owns_test_home() -> bool {
+    OWNS_TEST_HOME.with(|o| o.get())
+}
+
+#[cfg(test)]
 mod test_lock_tests {
+    #[test]
+    fn scratch_home_ownership_is_thread_local() {
+        assert!(!super::owns_test_home());
+        let home = super::TempNanopiHome::new();
+        assert!(super::owns_test_home());
+        assert!(!std::thread::spawn(super::owns_test_home).join().unwrap());
+        drop(home);
+        assert!(!super::owns_test_home());
+    }
+
     /// The cascade, reproduced and then shown not to happen.
     ///
     /// A dedicated mutex rather than `TEST_LOCK` itself: poisoning the
