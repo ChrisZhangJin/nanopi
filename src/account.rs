@@ -195,6 +195,7 @@ pub const BALANCE_PROVIDERS: &[&str] = &[
     "siliconflow",
     "openrouter",
     "litellm",
+    "zhipu",
     "usage",
 ];
 pub const BALANCE_PERIODS: &[&str] = &["day", "week", "month", "total"];
@@ -203,7 +204,7 @@ pub const BALANCE_PERIODS: &[&str] = &["day", "week", "month", "total"];
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct BalanceConfig {
-    /// deepseek | moonshot | siliconflow | openrouter | litellm | usage;
+    /// deepseek | moonshot | siliconflow | openrouter | litellm | zhipu | usage;
     /// unset = inferred from the base_url host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
@@ -265,6 +266,11 @@ impl BalanceConfig {
 }
 
 /// Balance provider implied by a base_url host, if it is a known vendor.
+///
+/// `zhipu` is deliberately NOT inferred from open.bigmodel.cn: its report
+/// shows the pay-as-you-go balance only, which is 0 for a GLM Coding Plan
+/// account, and an inferred 0 would mark that account exhausted and drop it
+/// from routing. It is opt-in via `balance.provider = "zhipu"`.
 pub fn infer_balance_provider(base_url: &str) -> Option<&'static str> {
     let host = url::Url::parse(base_url)
         .ok()?

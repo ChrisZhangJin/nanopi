@@ -160,6 +160,23 @@ pub fn parse_litellm(v: &Value) -> Result<BalanceKind, String> {
     })
 }
 
+/// `GET /api/biz/account/query-customer-account-report` on open.bigmodel.cn
+/// (a console endpoint that accepts the API key; not in the public docs):
+/// `{success, data:{availableBalance, balance, ...}}`, CNY. This is the
+/// pay-as-you-go balance only; a GLM Coding Plan quota is separate.
+pub fn parse_zhipu(v: &Value) -> Result<BalanceKind, String> {
+    if v["success"].as_bool() == Some(false) {
+        return Err("invalid response: success=false".into());
+    }
+    let remaining =
+        field(v, &["data", "availableBalance"]).or_else(|_| field(v, &["data", "balance"]))?;
+    Ok(BalanceKind::Money {
+        currency: "CNY".into(),
+        remaining,
+        total: None,
+    })
+}
+
 // ---------------------------------------------------------------- status
 
 fn status_from_kind(
@@ -342,13 +359,17 @@ fn load_account(home: &Path, account: &str) -> Option<Account> {
 
 /// The account's balance status from the cache (endpoint providers) or
 /// computed now from `stats.db` (`usage`). Never touches the network.
-/// `None` when the account is unknown, has no balance source, or has
+/// An account with no balance source gets the local usage view without
+/// limits (this period's tokens/requests; never low or exhausted, so
+/// routing is unaffected). `None` when the account is unknown or has
 /// nothing cached yet.
 pub fn status_for(home: &Path, account: &str) -> Option<BalanceStatus> {
     let acct = load_account(home, account)?;
-    let provider = acct.balance_provider()?;
-    let cfg = acct.balance.as_ref();
     let now = now_secs();
+    let Some(provider) = acct.balance_provider() else {
+        return usage_for(home, account, &BalanceConfig::default(), now).ok();
+    };
+    let cfg = acct.balance.as_ref();
     let usage = cfg
         .filter(|c| c.limit_tokens.is_some() || c.limit_requests.is_some())
         .map(|c| usage_for(home, account, c, now));
@@ -451,6 +472,15 @@ fn record(home: &Path, account: &str, result: Result<BalanceStatus, String>) {
 /// kept.
 pub fn endpoint_url(provider: &str, base_url: &str) -> Option<String> {
     let mut root = base_url.trim_end_matches('/');
+    if provider == "zhipu" {
+        // The console API sits at the host root, not under `/api/paas/v4`.
+        let u = url::Url::parse(base_url).ok()?;
+        return Some(format!(
+            "{}://{}/api/biz/account/query-customer-account-report",
+            u.scheme(),
+            u.host_str()?
+        ));
+    }
     let suffixes: &[&str] = if provider == "openrouter" {
         &["/api/v1", "/v1"]
     } else {
@@ -479,6 +509,7 @@ fn parse(provider: &str, base_url: &str, v: &Value) -> Result<BalanceKind, Strin
         "moonshot" => parse_moonshot(v),
         "siliconflow" => parse_siliconflow(v),
         "openrouter" => parse_openrouter(v),
+        "zhipu" => parse_zhipu(v),
         "litellm" => parse_litellm(v),
         _ => Err("unsupported balance provider".into()),
     }?;
@@ -725,16 +756,23 @@ fn label_at(s: &BalanceStatus, stale: bool, now: u64) -> (String, ratatui::style
             if let Some(l) = limit_requests {
                 parts.push(format!("{} / {} requests", count(*requests), count(*l)));
             }
-            if parts.is_empty() {
-                parts.push(format!("{} tokens", count(*tokens)));
-            }
             let when = match period.as_str() {
                 "day" => "today",
                 "week" => "this week",
                 "month" => "this month",
                 _ => "in total",
             };
-            format!("{} {when}", parts.join(" \u{b7} "))
+            if parts.is_empty() {
+                // No limit configured: the default view of an account
+                // without a balance API.
+                format!(
+                    "used {} tok \u{b7} {} req {when} (no balance API)",
+                    count(*tokens),
+                    count(*requests)
+                )
+            } else {
+                format!("{} {when}", parts.join(" \u{b7} "))
+            }
         }
         BalanceKind::Unknown => "balance unknown".into(),
     };
@@ -765,9 +803,9 @@ pub fn balance_label(s: &BalanceStatus, stale: bool) -> (String, ratatui::style:
     label_at(s, stale, now_secs())
 }
 
-/// Profile-editor labels for every account in `home`: the balance label,
-/// `balance: not configured` without a source, or `balance: pending`
-/// before the first result.
+/// Profile-editor labels for every account in `home`: the balance label
+/// (local usage when the account has no balance source), or
+/// `balance: pending` before the first result.
 pub fn labels(home: &Path) -> BTreeMap<String, (String, ratatui::style::Color)> {
     use ratatui::style::Color;
     let Ok(store) = AccountStore::load_in(home) else {
@@ -777,14 +815,17 @@ pub fn labels(home: &Path) -> BTreeMap<String, (String, ratatui::style::Color)> 
         .accounts()
         .iter()
         .map(|(id, a)| {
-            let label = if a.balance_provider().is_none() {
-                ("balance: not configured".to_string(), Color::DarkGray)
-            } else {
-                status_for(home, id).map_or_else(
-                    || ("balance: pending".to_string(), Color::DarkGray),
-                    |s| balance_label(&s, s.stale),
-                )
-            };
+            let label = status_for(home, id).map_or_else(
+                || {
+                    let text = if a.balance_provider().is_none() {
+                        "balance: not configured"
+                    } else {
+                        "balance: pending"
+                    };
+                    (text.to_string(), Color::DarkGray)
+                },
+                |s| balance_label(&s, s.stale),
+            );
             (id.clone(), label)
         })
         .collect()

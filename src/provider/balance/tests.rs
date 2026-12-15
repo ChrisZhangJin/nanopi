@@ -230,6 +230,36 @@ fn parses_litellm() {
 }
 
 #[test]
+fn parses_zhipu() {
+    // Redacted sample of the console report (amounts replaced).
+    let v = json!({"code": 200, "msg": "操作成功", "success": true, "data": {
+        "balance": 12.5, "rechargeAmount": 20.0, "giveAmount": 0.0, "totalSpendAmount": 7.5,
+        "todaySpendAmount": null, "availableBalance": 12.5, "frozenBalance": 0.0,
+        "creditBalance": null, "availableCreditBalance": null, "creditStatus": "NOT_OPEN",
+        "modelSpendAmountList": null, "isKA": false}});
+    assert_eq!(
+        parse_zhipu(&v).unwrap(),
+        BalanceKind::Money {
+            currency: "CNY".into(),
+            remaining: 12.5,
+            total: None
+        }
+    );
+    let zero = json!({"success": true, "data": {"availableBalance": 0.0, "balance": 0.0}});
+    assert!(status_from_kind("glm", parse_zhipu(&zero).unwrap(), 1, None).exhausted);
+    assert!(parse_zhipu(&json!({"success": false, "code": 401})).is_err());
+    assert!(parse_zhipu(&json!({"success": true, "data": {}})).is_err());
+    assert_eq!(
+        endpoint_url("zhipu", "https://open.bigmodel.cn/api/paas/v4").as_deref(),
+        Some("https://open.bigmodel.cn/api/biz/account/query-customer-account-report")
+    );
+    assert_eq!(
+        parse("zhipu", "https://open.bigmodel.cn/api/paas/v4", &v).unwrap(),
+        parse_zhipu(&v).unwrap()
+    );
+}
+
+#[test]
 fn money_low_and_exhausted() {
     let cfg = BalanceConfig {
         low_amount: Some(10.0),
@@ -400,8 +430,10 @@ fn usage_accounts_are_computed_from_stats() {
     );
     store.add_usage(&today, "z", "m", 1, 1, 1).unwrap();
     assert!(status_for(h, "z").unwrap().exhausted);
-    // No balance section and an unknown host: nothing to report or refresh.
-    assert!(status_for(h, "plain").is_none());
+    // No balance section and an unknown host: nothing to refresh, but the
+    // local usage view (no limits) is shown; see
+    // `accounts_without_a_balance_api_show_local_usage`.
+    assert!(status_for(h, "plain").is_some());
     let accounts = AccountStore::load_in(h).unwrap();
     assert!(claim_due(h, &accounts, now_secs()).is_empty());
 }
@@ -509,4 +541,54 @@ fn cache_claims_records_and_marks_exhausted_without_network() {
     // The cache file is private and never holds a key or URL.
     let body = fs::read_to_string(h.join(FILE)).unwrap();
     assert!(!body.contains("deepseek.com") && !body.contains("gw.example"));
+}
+
+#[test]
+fn accounts_without_a_balance_api_show_local_usage() {
+    let home = crate::TempNanopiHome::new();
+    let h = home.path();
+    write_accounts(
+        h,
+        "[accounts.mimo]\nbase_url = 'https://token-plan-cn.xiaomimimo.com/v1'\nkey_env = 'K1'\n\
+         [accounts.tc]\nbase_url = 'https://tokenhub.tencentmaas.com'\nkey_env = 'K2'\n\
+         [accounts.mine]\nbase_url = 'https://tokenhub.example'\nkey_env = 'K3'\n\
+         [accounts.mine.balance]\nprovider = 'usage'\nlimit_requests = 2\n",
+    );
+    let accounts = AccountStore::load_in(h).unwrap();
+    assert!(accounts.accounts()["mimo"].balance_provider().is_none());
+    let today = crate::stats::outcome::local_day(now_secs() as i64 * 1000);
+    let mut store =
+        crate::stats::tool_durations::Store::open(&crate::stats::db_path_in(h)).unwrap();
+    store
+        .add_usage(&today, "mimo", "m", 1_000_000, 200_000, 340)
+        .unwrap();
+    // Far past any limit-less account: still not low, not exhausted.
+    let s = status_for(h, "mimo").unwrap();
+    assert_eq!(s.account, "mimo");
+    assert!(
+        !s.exhausted && !s.low && s.remaining_ratio.is_none(),
+        "{s:?}"
+    );
+    assert!(matches!(
+        s.kind,
+        BalanceKind::Usage { tokens: 1_200_000, requests: 340, limit_tokens: None, limit_requests: None, ref period } if period == "month"
+    ));
+    let (text, _) = balance_label(&s, false);
+    assert_eq!(
+        text,
+        "used 1.2M tok \u{b7} 340 req this month (no balance API)"
+    );
+    let l = labels(h);
+    assert_eq!(l["mimo"].0, text);
+    assert!(l["tc"].0.contains("used 0 tok"), "{:?}", l["tc"]);
+    // Routing is unaffected: no pressure, never excluded, nothing fetched.
+    assert!(!exhausted_for_routing(h, "mimo"));
+    assert!(pressures(h, &accounts).is_empty());
+    assert!(claim_due(h, &accounts, now_secs()).is_empty());
+    mark_exhausted(h, "mimo");
+    assert!(!exhausted_for_routing(h, "mimo"));
+    // An explicit provider still wins: limits are enforced as before.
+    store.add_usage(&today, "mine", "m", 1, 1, 2).unwrap();
+    assert!(status_for(h, "mine").unwrap().exhausted);
+    assert!(exhausted_for_routing(h, "mine"));
 }
