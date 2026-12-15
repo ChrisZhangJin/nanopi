@@ -65,6 +65,7 @@ mode、agent、tool 拆到二级，其他模块仍按顶层算。结果在 `sub_
 | `scc_out.txt` / `order.json` | Tarjan SCC 结果，ELS 线性序和反向边 |
 | `layering_out.txt` / `layering.json` | 分层方案、违反分层的边及其符号、各 crate 的外部依赖 |
 | `estimate_out.txt` | 提速估算 |
+| `interface_out.txt` | 各候选 crate 被其他 crate 引用的路径（事实上的对外接口） |
 
 ## 2. 模块级依赖图
 
