@@ -161,6 +161,10 @@ pub struct ModelSettings {
     /// day | week | month | total (default month).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub period: Option<String>,
+    /// Preference tags set in the `/account` panel (design §6.3): routing
+    /// ranks this model first for tasks with one of these tags.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
 }
 
 impl ModelSettings {
@@ -177,7 +181,10 @@ impl ModelSettings {
     /// Every field at its default: the table carries no information.
     #[cfg(test)]
     pub fn is_default(&self) -> bool {
-        self.is_enabled() && self.token_limit() == 0 && self.period() == "month"
+        self.is_enabled()
+            && self.token_limit() == 0
+            && self.period() == "month"
+            && self.tags.is_empty()
     }
     fn validate(&self) -> Result<(), String> {
         if !BALANCE_PERIODS.contains(&self.period()) {
@@ -936,6 +943,77 @@ impl AccountStore {
                 "period",
                 period.map(|p| (!p.is_empty() && p != "month").then(|| Value::from(p))),
             );
+            if entry.is_empty() {
+                models.remove(model);
+            }
+            if models.is_empty() {
+                account.remove("models");
+            }
+            Ok(Vec::new())
+        })
+    }
+
+    /// Replace the preference tags of `[accounts.<id>.models."<model>"]`
+    /// (design §6.3). Tags are normalised and deduplicated; an empty list
+    /// removes the key (and a table left empty). Other keys are kept.
+    pub fn set_model_tags(
+        home: &Path,
+        id: &str,
+        model: &str,
+        tags: &[String],
+    ) -> Result<(), String> {
+        use toml_edit::{Array, Item, Table, Value};
+        validate_id(id)?;
+        if model.trim().is_empty() || model.chars().any(char::is_control) {
+            return Err("expected a model id".into());
+        }
+        let mut clean: Vec<String> = Vec::new();
+        for t in tags
+            .iter()
+            .filter_map(|t| crate::agent::brief::normalize_tag(t))
+        {
+            if t.chars().count() > crate::agent::brief::TAG_CHARS {
+                return Err(format!(
+                    "tag `{t}` is longer than {} characters",
+                    crate::agent::brief::TAG_CHARS
+                ));
+            }
+            if !clean.contains(&t) {
+                clean.push(t);
+            }
+        }
+        Self::edit_in(home, |doc| {
+            let account = doc
+                .get_mut("accounts")
+                .and_then(Item::as_table_like_mut)
+                .and_then(|t| t.get_mut(id))
+                .and_then(Item::as_table_like_mut)
+                .ok_or("unknown account")?;
+            if !account.contains_key("models") {
+                if clean.is_empty() {
+                    return Ok(Vec::new());
+                }
+                let mut t = Table::new();
+                t.set_implicit(true);
+                account.insert("models", Item::Table(t));
+            }
+            let models = account
+                .get_mut("models")
+                .and_then(Item::as_table_like_mut)
+                .ok_or("invalid models table")?;
+            if !models.contains_key(model) {
+                if clean.is_empty() {
+                    return Ok(Vec::new());
+                }
+                models.insert(model, Item::Table(Table::new()));
+            }
+            let entry = models
+                .get_mut(model)
+                .and_then(Item::as_table_like_mut)
+                .ok_or("invalid model table")?;
+            let value = (!clean.is_empty())
+                .then(|| Value::Array(clean.iter().map(String::as_str).collect::<Array>()));
+            set_toml_key(entry, "tags", Some(value));
             if entry.is_empty() {
                 models.remove(model);
             }

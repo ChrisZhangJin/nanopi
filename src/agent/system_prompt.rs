@@ -428,6 +428,26 @@ pub(crate) fn worker_roster_table(
     out
 }
 
+/// How many known task tags the orchestrator prompt lists.
+pub const KNOWN_TAGS_IN_PROMPT: usize = 12;
+
+/// The orchestrator's known task tags (design §6.1–§6.2), most used first,
+/// with a hint to reuse them. Empty when none were recorded yet.
+pub fn known_tags_line(tags: &[crate::stats::outcome::TagCount]) -> String {
+    if tags.is_empty() {
+        return String::new();
+    }
+    let list: Vec<String> = tags
+        .iter()
+        .map(|t| format!("`{}` ({})", t.tag, t.count))
+        .collect();
+    format!(
+        "Known task tags (uses): {}. Give each goal a `tag`; reuse one of these when it fits and \
+         create a new short tag only when none does.\n",
+        list.join(", ")
+    )
+}
+
 /// One line for the orchestrator's context: the hardest task any worker
 /// model available now takes, and the step ceiling that implies.
 pub fn highest_difficulty_line(best: Option<crate::agent::difficulty::Difficulty>) -> String {

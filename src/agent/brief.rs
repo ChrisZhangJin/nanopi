@@ -54,6 +54,31 @@ impl EstimatedCalls {
 pub struct DispatchGoal {
     pub goal: String,
     pub acceptance: String,
+    /// Short task-kind tag (design §6.1), already normalised by
+    /// [`normalize_tag`]. The first goal's tag is the task's tag.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag: Option<String>,
+}
+
+/// Longest task tag, in characters.
+pub const TAG_CHARS: usize = 40;
+
+/// Design §6.1: lowercase, trim, whitespace runs become one hyphen.
+/// `None` when nothing is left.
+pub fn normalize_tag(raw: &str) -> Option<String> {
+    let t = raw
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join("-")
+        .to_lowercase();
+    (!t.is_empty()).then_some(t)
+}
+
+impl DispatchPlan {
+    /// The task's tag: the first goal's (design §6.1).
+    pub fn tag(&self) -> Option<&str> {
+        self.goals.first().and_then(|g| g.tag.as_deref())
+    }
 }
 
 /// One step of a dispatch plan and the (1-based) goal it serves.
@@ -176,9 +201,25 @@ pub fn plan_from_value(item: &serde_json::Value, prefix: &str) -> Result<Dispatc
                 "must be an object {goal, acceptance}".into(),
             );
         }
+        let tag = match g.get("tag") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(t)) => match normalize_tag(t) {
+                Some(t) if t.chars().count() > TAG_CHARS => {
+                    return err(
+                        &format!("goals[{i}].tag"),
+                        format!(
+                            "is longer than {TAG_CHARS} characters; use a short tag like `coding`"
+                        ),
+                    )
+                }
+                t => t,
+            },
+            Some(_) => return err(&format!("goals[{i}].tag"), "must be a string".into()),
+        };
         goals.push(DispatchGoal {
             goal: field("goal", GOAL_CHARS)?,
             acceptance: field("acceptance", ACCEPTANCE_CHARS)?,
+            tag,
         });
     }
 
@@ -347,6 +388,9 @@ pub fn render_plan_section(plan: &DispatchPlan) -> String {
             escape_body(&g.goal),
             escape_body(&g.acceptance)
         ));
+        if let Some(tag) = &g.tag {
+            out.push_str(&format!("   Tag: {}\n", escape_body(tag)));
+        }
     }
     out.push_str("\n## Steps\n\n");
     for (i, step) in plan.steps.iter().enumerate() {

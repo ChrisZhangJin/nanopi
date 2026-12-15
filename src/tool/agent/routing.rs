@@ -810,6 +810,7 @@ pub(super) fn select_profile_worker(
     additional: Option<&crate::config::WorkersSection>,
     difficulty: Difficulty,
     steps: usize,
+    task_tag: Option<&str>,
     diagnostics: &mut crate::agent::brief::RouteDiagnostics,
 ) -> Result<(ResolvedEndpoint, RouteRecord, Vec<WorkerModel>), ToolOutput> {
     let (ranked, latency) = routing.rank_with_latency(additional, difficulty);
@@ -844,8 +845,13 @@ pub(super) fn select_profile_worker(
     if routing.preference == Some(crate::config::WorkPreference::Auto) && routing.auto_random {
         routing.shuffle(&mut candidates);
     } else {
-        let outcomes = crate::worker_routing::load_outcomes(chrono::Utc::now().timestamp_millis());
-        scored = routing.score(&candidates, difficulty, &latency, &outcomes, |m| {
+        let now = chrono::Utc::now().timestamp_millis();
+        let outcomes = crate::worker_routing::load_outcomes(now);
+        let tag_rows = task_tag
+            .map(|t| crate::worker_routing::load_tag_outcomes(t, now))
+            .unwrap_or_default();
+        let task = task_tag.map(|t| (t, tag_rows.as_slice()));
+        scored = routing.score_tagged(&candidates, difficulty, &latency, &outcomes, task, |m| {
             let cap = l
                 .spec
                 .account_limits

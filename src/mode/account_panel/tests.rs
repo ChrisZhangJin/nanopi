@@ -571,3 +571,49 @@ fn quota_saves_after_a_toggle_and_a_failed_save_can_be_retried_or_cancelled() {
     assert_eq!(p.tab, Tab::Settings);
     assert_eq!(p.handle_key(key(KeyCode::Esc)), PanelEvent::Close);
 }
+
+/// Design §6.3: `t` on a model adds a typed or picked tag, saves it to
+/// accounts.toml and reads it back; Enter on a set tag and Backspace on an
+/// empty input remove tags.
+#[test]
+fn model_tags_are_added_saved_and_removed() {
+    let (dir, mut p) = fixture();
+    typ(&mut p, "2");
+    p.handle_key(key(KeyCode::Right));
+    let model = p.models[0].id.clone();
+    p.handle_key(key(KeyCode::Char('t')));
+    assert!(p.tag_edit.is_some());
+    typ(&mut p, "SMS test");
+    assert_eq!(p.handle_key(key(KeyCode::Enter)), PanelEvent::Changed);
+    typ(&mut p, "coding");
+    assert_eq!(p.handle_key(key(KeyCode::Enter)), PanelEvent::Changed);
+    let tags = |dir: &tempfile::TempDir| {
+        AccountStore::load_in(dir.path()).unwrap().accounts()["office"]
+            .model_settings(&model)
+            .map(|s| s.tags.clone())
+            .unwrap_or_default()
+    };
+    assert_eq!(tags(&dir), ["sms-test", "coding"]);
+    assert!(
+        file(&dir).contains("tags = [\"sms-test\", \"coding\"]"),
+        "{}",
+        file(&dir)
+    );
+    assert_eq!(p.models[0].tags, ["sms-test", "coding"]);
+    // Tab picks a known tag (tags set on any model count as known).
+    p.handle_key(key(KeyCode::Tab));
+    assert!(
+        p.tag_edit.as_ref().unwrap().input == "sms-test",
+        "{:?}",
+        p.tag_edit
+    );
+    // Enter on a tag the model has removes it.
+    assert_eq!(p.handle_key(key(KeyCode::Enter)), PanelEvent::Changed);
+    assert_eq!(tags(&dir), ["coding"]);
+    // Backspace on an empty input removes the last one; the table goes.
+    assert_eq!(p.handle_key(key(KeyCode::Backspace)), PanelEvent::Changed);
+    assert!(tags(&dir).is_empty());
+    assert!(!file(&dir).contains("tags"), "{}", file(&dir));
+    assert_eq!(p.handle_key(key(KeyCode::Esc)), PanelEvent::None);
+    assert!(p.tag_edit.is_none());
+}

@@ -72,6 +72,7 @@ pub(super) fn prepare_routed_run(
                 additional.as_ref(),
                 difficulty,
                 steps,
+                dispatch_plan.and_then(|p| p.tag()),
                 &mut diagnostics,
             )?;
             plan = Some(WorkerPlan {

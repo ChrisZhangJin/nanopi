@@ -2024,6 +2024,7 @@ pool = ['alpha/gpt-5.4', 'beta/org/fallback', 'alpha/gpt-5.4-mini']
         Some(&project),
         Difficulty::Easy,
         0,
+        None,
         &mut diagnostics,
     )
     .unwrap();
@@ -2150,6 +2151,7 @@ async fn auto_is_random_and_skips_unavailable_endpoints() {
             None,
             Difficulty::Easy,
             0,
+            None,
             &mut Default::default(),
         )
         .unwrap();
@@ -2189,6 +2191,7 @@ async fn auto_scored_samples_eligible_workers_and_skips_unavailable() {
             None,
             Difficulty::Easy,
             0,
+            None,
             &mut Default::default(),
         )
         .unwrap();
@@ -2219,6 +2222,7 @@ async fn auto_scored_samples_eligible_workers_and_skips_unavailable() {
         None,
         Difficulty::Easy,
         0,
+        None,
         &mut Default::default(),
     )
     .unwrap();

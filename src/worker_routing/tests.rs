@@ -599,6 +599,8 @@ fn sc(id: &str, mean: f64, n: u32, cost: f64, utility: f64) -> Scored {
         mean,
         close: true,
         layer: "account/model/difficulty",
+        preferred: false,
+        tag_note: None,
     }
 }
 
@@ -744,4 +746,100 @@ fn scoring_within_group_picks_faster_cheaper() {
     // High Quality only uses cost and time to break reliability ties.
     let s = score_candidates(WorkPreference::HighQuality, &inputs, 0.0, &mut seeded(4));
     assert_eq!(order(&s), ["dear", "quick"]);
+}
+
+fn tag_row(account: &str, model: &str, s: f64, f: f64) -> crate::stats::outcome::TagOutcome {
+    crate::stats::outcome::TagOutcome {
+        account: account.into(),
+        model: model.into(),
+        tag: "coding".into(),
+        w_succ: s,
+        w_fail: f,
+        n: (s + f) as u64,
+    }
+}
+
+/// Design §6.4: a model the user tagged for the task's tag ranks first,
+/// even ahead of a more reliable one, and the reason says so; it yields
+/// only when it is clearly worse on that tag, also stated.
+#[test]
+fn tag_preferred_model_ranks_first_unless_clearly_worse() {
+    let (home, _, cfg, ep) = fixture();
+    crate::account::AccountStore::set_model_tags(
+        home.path(),
+        "beta",
+        "org/custom",
+        &["Coding".into()],
+    )
+    .unwrap();
+    let store = AccountStore::load_in(home.path()).unwrap();
+    let mut r = WorkerRouting::new(home.path(), store, &cfg, &ep).unwrap();
+    r.preference = Some(WorkPreference::HighQuality);
+    let candidates = r.ranked(None);
+    let custom = candidates
+        .iter()
+        .find(|m| m.id == "beta/org/custom")
+        .unwrap();
+    assert_eq!(r.model_tags(custom), ["coding"]);
+    let ids = |s: &[Scored]| s.iter().map(|x| x.id.clone()).collect::<Vec<_>>();
+    // Without a task tag, org/custom does not lead.
+    let plain = r.score_tagged(
+        &candidates,
+        Difficulty::Easy,
+        &BTreeMap::new(),
+        &[],
+        None,
+        |_| 0.0,
+    );
+    assert_ne!(plain[0].id, "beta/org/custom", "{:?}", ids(&plain));
+    // With the matching tag, the tagged model ranks first.
+    let rows = [tag_row("beta", "org/custom", 3.0, 1.0)];
+    let tagged = r.score_tagged(
+        &candidates,
+        Difficulty::Easy,
+        &BTreeMap::new(),
+        &[],
+        Some(("coding", &rows)),
+        |_| 0.0,
+    );
+    assert_eq!(tagged[0].id, "beta/org/custom", "{:?}", ids(&tagged));
+    let reason = route_reason(WorkPreference::HighQuality, &tagged, "beta/org/custom", &[]);
+    assert!(reason.contains("preferred for tag coding"), "{reason}");
+    // Another tag: no preference.
+    let other = r.score_tagged(
+        &candidates,
+        Difficulty::Easy,
+        &BTreeMap::new(),
+        &[],
+        Some(("docs", &[])),
+        |_| 0.0,
+    );
+    assert_eq!(ids(&other), ids(&plain));
+    // Clearly worse on the tag (0 of 6): it yields, and the reason says why.
+    let bad = [tag_row("beta", "org/custom", 0.0, 6.0)];
+    let yielded = r.score_tagged(
+        &candidates,
+        Difficulty::Easy,
+        &BTreeMap::new(),
+        &[],
+        Some(("coding", &bad)),
+        |_| 0.0,
+    );
+    assert_eq!(ids(&yielded), ids(&plain));
+    let reason = route_reason(WorkPreference::HighQuality, &yielded, &yielded[0].id, &[]);
+    assert!(
+        reason.contains("tag coding: org/custom yields") && reason.contains("clearly worse"),
+        "{reason}"
+    );
+    // Too few samples on the tag: still preferred.
+    let few = [tag_row("beta", "org/custom", 0.0, 2.0)];
+    let kept = r.score_tagged(
+        &candidates,
+        Difficulty::Easy,
+        &BTreeMap::new(),
+        &[],
+        Some(("coding", &few)),
+        |_| 0.0,
+    );
+    assert_eq!(kept[0].id, "beta/org/custom");
 }

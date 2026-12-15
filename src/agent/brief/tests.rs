@@ -378,10 +378,12 @@ fn stepped_archive() -> tempfile::TempDir {
             DispatchGoal {
                 goal: "report from steps".into(),
                 acceptance: "all three states".into(),
+                tag: None,
             },
             DispatchGoal {
                 goal: "watch steps".into(),
                 acceptance: "rules pass".into(),
+                tag: None,
             },
         ],
         steps: vec![
@@ -699,6 +701,7 @@ fn plan(steps: &[&str], min: Option<u64>, max: Option<u64>) -> DispatchPlan {
         goals: vec![DispatchGoal {
             goal: "fix the bug".into(),
             acceptance: "tests pass".into(),
+            tag: None,
         }],
         steps: steps
             .iter()
@@ -746,6 +749,7 @@ fn goals_and_steps_render_after_the_task() {
     p.goals.push(DispatchGoal {
         goal: "document it".into(),
         acceptance: "README updated".into(),
+        tag: None,
     });
     p.steps.push(PlanStep {
         text: "update README".into(),
@@ -1057,4 +1061,30 @@ fn a_one_step_plan_still_counts_and_no_plan_has_no_basis() {
     assert!(pinned_context(&empty.join("brief.md")).is_none());
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&empty);
+}
+
+/// Design §6.1: tags are lowercased, trimmed and hyphenated; the first
+/// goal's tag is the task's tag and is shown in the brief.
+#[test]
+fn goal_tags_are_normalised_and_rendered() {
+    assert_eq!(normalize_tag("  SMS  Test "), Some("sms-test".into()));
+    assert_eq!(normalize_tag("Coding"), Some("coding".into()));
+    assert_eq!(normalize_tag("   "), None);
+    let v = serde_json::json!({"task": "t", "goals": [
+        {"goal": "g", "acceptance": "ok", "tag": " Data  Fix "},
+        {"goal": "h", "acceptance": "ok", "tag": "docs"}],
+        "plan": {"steps": [{"text": "s", "goal": 1}]}});
+    let p = plan_from_value(&v, "").unwrap();
+    assert_eq!(p.tag(), Some("data-fix"));
+    assert_eq!(p.goals[1].tag.as_deref(), Some("docs"));
+    assert!(render_plan_section(&p).contains("   Tag: data-fix\n"));
+    let long = serde_json::json!({"task": "t", "goals": [
+        {"goal": "g", "acceptance": "ok", "tag": "x".repeat(41)}],
+        "plan": {"steps": [{"text": "s", "goal": 1}]}});
+    assert!(plan_from_value(&long, "")
+        .unwrap_err()
+        .contains("goals[0].tag"));
+    let none = serde_json::json!({"task": "t", "goals": [{"goal": "g", "acceptance": "ok"}],
+        "plan": {"steps": [{"text": "s", "goal": 1}]}});
+    assert_eq!(plan_from_value(&none, "").unwrap().tag(), None);
 }

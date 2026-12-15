@@ -63,6 +63,43 @@ CREATE TABLE IF NOT EXISTS usage_daily (
 
 use super::{clamp_i64, sql_err};
 
+/// Schema v4: the dispatch's task tag (design §6.1); NULL on older rows.
+/// Idempotent: adds the column only when it is missing.
+pub(super) fn add_tag_column(conn: &rusqlite::Connection) -> Result<(), String> {
+    let has = conn
+        .prepare("SELECT 1 FROM pragma_table_info('dispatch_outcomes') WHERE name = 'tag'")
+        .and_then(|mut s| s.exists([]))
+        .map_err(sql_err)?;
+    if !has {
+        conn.execute_batch(
+            "ALTER TABLE dispatch_outcomes ADD COLUMN tag TEXT;
+             CREATE INDEX IF NOT EXISTS dispatch_outcomes_tag ON dispatch_outcomes(tag, at);",
+        )
+        .map_err(sql_err)?;
+    }
+    Ok(())
+}
+
+/// One task tag seen in `dispatch_outcomes` (design §6.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TagCount {
+    pub tag: String,
+    pub count: u64,
+    /// Most recent use, ms since the epoch.
+    pub last_at: i64,
+}
+
+/// Recent outcome of one model on one task tag (design §6.4).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TagOutcome {
+    pub account: String,
+    pub model: String,
+    pub tag: String,
+    pub w_succ: f64,
+    pub w_fail: f64,
+    pub n: u64,
+}
+
 /// One finished dispatch. `score` is stored as given (normally
 /// [`outcome_score`] of the other fields; already ×0.3 when the row arrives
 /// with `superseded_by` set).
@@ -90,6 +127,8 @@ pub struct OutcomeRow {
     pub duration_ms: u64,
     pub cache_hits: u64,
     pub cache_input: u64,
+    /// The task tag (first goal's, normalised); None for untagged or old rows.
+    pub tag: Option<String>,
 }
 
 /// Decay-weighted outcome totals of one `(account, model, difficulty)`.
@@ -175,8 +214,8 @@ impl Store {
         tx.execute(
             "INSERT INTO dispatch_outcomes (run, agent, at, account, model, difficulty, steps_total, steps_done,
                 state, worktree_outcome, checks_failed, stop_by, provider_fault, superseded_by, score,
-                turns, tokens, duration_ms, cache_hits, cache_input)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
+                turns, tokens, duration_ms, cache_hits, cache_input, tag)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?22)
              ON CONFLICT(run, agent) DO UPDATE SET
                 at = excluded.at, account = excluded.account, model = excluded.model,
                 difficulty = excluded.difficulty, steps_total = excluded.steps_total,
@@ -189,7 +228,8 @@ impl Store {
                     ELSE excluded.score END,
                 superseded_by = COALESCE(excluded.superseded_by, dispatch_outcomes.superseded_by),
                 turns = excluded.turns, tokens = excluded.tokens, duration_ms = excluded.duration_ms,
-                cache_hits = excluded.cache_hits, cache_input = excluded.cache_input",
+                cache_hits = excluded.cache_hits, cache_input = excluded.cache_input,
+                tag = excluded.tag",
             params![
                 row.run,
                 row.agent,
@@ -212,6 +252,7 @@ impl Store {
                 clamp_i64(row.cache_hits),
                 clamp_i64(row.cache_input),
                 SUPERSEDED_FACTOR,
+                row.tag,
             ],
         )
         .map_err(sql_err)?;
@@ -253,7 +294,7 @@ impl Store {
             .query_row(
                 "SELECT run, agent, at, account, model, difficulty, steps_total, steps_done, state,
                     worktree_outcome, checks_failed, stop_by, provider_fault, superseded_by, score,
-                    turns, tokens, duration_ms, cache_hits, cache_input
+                    turns, tokens, duration_ms, cache_hits, cache_input, tag
                  FROM dispatch_outcomes WHERE run = ?1 AND agent = ?2",
                 params![run, agent],
                 |r| {
@@ -278,6 +319,7 @@ impl Store {
                         duration_ms: u(r, 17)?,
                         cache_hits: u(r, 18)?,
                         cache_input: u(r, 19)?,
+                        tag: r.get(20)?,
                     })
                 },
             )
@@ -357,6 +399,78 @@ impl Store {
         }
         if let Some(last) = out.last_mut() {
             finish(last, sums);
+        }
+        Ok(out)
+    }
+
+    /// Task tags seen in `dispatch_outcomes`, most used first (ties: most
+    /// recent, then name); at most `limit` (design §6.2).
+    pub fn tag_counts(&self, limit: usize) -> Result<Vec<TagCount>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT tag, COUNT(*), MAX(at) FROM dispatch_outcomes
+                 WHERE tag IS NOT NULL AND tag != ''
+                 GROUP BY tag ORDER BY COUNT(*) DESC, MAX(at) DESC, tag LIMIT ?1",
+            )
+            .map_err(sql_err)?;
+        let rows = stmt
+            .query_map(params![limit.min(i64::MAX as usize) as i64], |r| {
+                Ok(TagCount {
+                    tag: r.get(0)?,
+                    count: r.get::<_, i64>(1)?.max(0) as u64,
+                    last_at: r.get(2)?,
+                })
+            })
+            .map_err(sql_err)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(sql_err)
+    }
+
+    /// Decay-weighted totals per `(account, model)` on task `tag` (rows with
+    /// a score), the same weighting as [`Self::outcome_stats`].
+    pub fn tag_outcomes(
+        &self,
+        tag: &str,
+        now_ms: i64,
+        half_life_days: f64,
+    ) -> Result<Vec<TagOutcome>, String> {
+        let half_life = if half_life_days > 0.0 {
+            half_life_days
+        } else {
+            OUTCOME_HALF_LIFE_DAYS
+        };
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT account, model, at, score FROM dispatch_outcomes
+                 WHERE tag = ?1 AND score IS NOT NULL ORDER BY account, model",
+            )
+            .map_err(sql_err)?;
+        let mut rows = stmt.query(params![tag]).map_err(sql_err)?;
+        let mut out: Vec<TagOutcome> = Vec::new();
+        while let Some(r) = rows.next().map_err(sql_err)? {
+            let (account, model): (String, String) =
+                (r.get(0).map_err(sql_err)?, r.get(1).map_err(sql_err)?);
+            let at: i64 = r.get(2).map_err(sql_err)?;
+            let score = r.get::<_, f64>(3).map_err(sql_err)?.clamp(0.0, 1.0);
+            if !out
+                .last()
+                .is_some_and(|o| o.account == account && o.model == model)
+            {
+                out.push(TagOutcome {
+                    account,
+                    model,
+                    tag: tag.to_string(),
+                    w_succ: 0.0,
+                    w_fail: 0.0,
+                    n: 0,
+                });
+            }
+            let w = 0.5f64.powf((now_ms.saturating_sub(at)).max(0) as f64 / DAY_MS / half_life);
+            let o = out.last_mut().expect("pushed above");
+            o.w_succ += w * score;
+            o.w_fail += w * (1.0 - score);
+            o.n += 1;
         }
         Ok(out)
     }
@@ -655,6 +769,18 @@ pub fn format_outcome_stats(aggs: &[OutcomeAgg], filter: Option<&str>) -> Vec<St
          (strength {PRIOR_STRENGTH:.0}); turns/tokens/time are per-dispatch averages"
     ));
     out
+}
+
+/// Known task tags for the orchestrator prompt and the `/account` panel,
+/// read from `home`'s store (never created); empty when unavailable.
+pub fn known_tags_in(home: &std::path::Path, limit: usize) -> Vec<TagCount> {
+    let path = super::db_path_in(home);
+    if !path.exists() {
+        return Vec::new();
+    }
+    super::tool_durations::Store::open_with_timeout(&path, std::time::Duration::from_millis(200))
+        .and_then(|s| s.tag_counts(limit))
+        .unwrap_or_default()
 }
 
 /// Run `/stats outcomes`. Reads the store only if it exists; never creates it.

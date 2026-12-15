@@ -63,6 +63,22 @@ pub(crate) struct ModelRow {
     pub period: String,
     /// Input + output tokens since the period start.
     pub used: u64,
+    /// Preference tags (design §6.3).
+    pub tags: Vec<String>,
+}
+
+/// Preference-tag edit of one model row (`t`): type a tag or pick a known
+/// one with Tab; Enter adds it (or removes it when already set) and saves;
+/// Backspace on an empty input removes the last tag and saves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TagEdit {
+    pub model: String,
+    pub input: String,
+    /// Known tags (task tags from `dispatch_outcomes`, then tags set on any
+    /// model), most used first.
+    pub candidates: Vec<String>,
+    /// Index into `candidates` of the last Tab pick.
+    pub pick: Option<usize>,
 }
 
 /// Inline token_limit / period edit of one model row.
@@ -83,6 +99,7 @@ pub(crate) struct AccountPanel {
     pub(crate) models: Vec<ModelRow>,
     pub(crate) model_cursor: usize,
     pub(crate) edit: Option<ModelEdit>,
+    pub(crate) tag_edit: Option<TagEdit>,
     pub(crate) error: Option<String>,
     note: Option<String>,
     /// Stats tab data of the selected account, read once when the tab
@@ -399,6 +416,7 @@ impl AccountPanel {
             models: Vec::new(),
             model_cursor: 0,
             edit: None,
+            tag_edit: None,
             error: None,
             note: None,
             stats: None,
@@ -507,6 +525,7 @@ impl AccountPanel {
                     token_limit: s.token_limit(),
                     period: s.period().to_owned(),
                     used,
+                    tags: s.tags.clone(),
                     id: m,
                 }
             })
@@ -660,7 +679,119 @@ impl AccountPanel {
         ev
     }
 
+    /// Known tags for the tag editor: recorded task tags (most used first),
+    /// then tags already set on any model.
+    fn tag_candidates(&self) -> Vec<String> {
+        let mut out: Vec<String> = crate::stats::outcome::known_tags_in(&self.home, 50)
+            .into_iter()
+            .map(|t| t.tag)
+            .collect();
+        for a in self.store.accounts().values() {
+            for t in a.models.values().flat_map(|m| m.tags.iter()) {
+                if !out.contains(t) {
+                    out.push(t.clone());
+                }
+            }
+        }
+        out
+    }
+
+    /// Save `tags` for the tag editor's model.
+    fn save_tags(&mut self, model: &str, tags: Vec<String>, note: String) -> PanelEvent {
+        let Some(id) = self.selected_id().map(str::to_owned) else {
+            return PanelEvent::None;
+        };
+        let r = AccountStore::set_model_tags(&self.home, &id, model, &tags);
+        let ev = self.saved(r, note);
+        if ev == PanelEvent::Changed {
+            let candidates = self.tag_candidates();
+            if let Some(e) = self.tag_edit.as_mut() {
+                e.candidates = candidates;
+                e.input.clear();
+                e.pick = None;
+            }
+        }
+        ev
+    }
+
+    fn tag_key(&mut self, k: KeyEvent, ctrl: bool) -> PanelEvent {
+        let Some(e) = self.tag_edit.as_mut() else {
+            return PanelEvent::None;
+        };
+        match k.code {
+            KeyCode::Esc => {
+                self.tag_edit = None;
+                self.error = None;
+            }
+            KeyCode::Tab | KeyCode::BackTab if !e.candidates.is_empty() => {
+                let n = e.candidates.len();
+                let i = match (e.pick, k.code == KeyCode::Tab) {
+                    (None, true) => 0,
+                    (None, false) => n - 1,
+                    (Some(i), true) => (i + 1) % n,
+                    (Some(i), false) => (i + n - 1) % n,
+                };
+                e.pick = Some(i);
+                e.input = e.candidates[i].clone();
+            }
+            KeyCode::Enter => {
+                let Some(tag) = crate::agent::brief::normalize_tag(&e.input) else {
+                    return PanelEvent::None;
+                };
+                let model = e.model.clone();
+                let mut tags = self
+                    .models
+                    .iter()
+                    .find(|m| m.id == model)
+                    .map(|m| m.tags.clone())
+                    .unwrap_or_default();
+                let note = if let Some(i) = tags.iter().position(|t| *t == tag) {
+                    tags.remove(i);
+                    format!("{model}: tag {tag} removed")
+                } else {
+                    tags.push(tag.clone());
+                    format!("{model}: tag {tag} added")
+                };
+                return self.save_tags(&model, tags, note);
+            }
+            KeyCode::Backspace if e.input.is_empty() => {
+                let model = e.model.clone();
+                let mut tags = self
+                    .models
+                    .iter()
+                    .find(|m| m.id == model)
+                    .map(|m| m.tags.clone())
+                    .unwrap_or_default();
+                if let Some(t) = tags.pop() {
+                    return self.save_tags(&model, tags, format!("{model}: tag {t} removed"));
+                }
+            }
+            KeyCode::Backspace => {
+                e.input.pop();
+                e.pick = None;
+            }
+            KeyCode::Char(c)
+                if !ctrl && (c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | ' ')) =>
+            {
+                if e.input.chars().count() < crate::agent::brief::TAG_CHARS {
+                    e.input.push(c);
+                }
+                e.pick = None;
+            }
+            _ => {}
+        }
+        PanelEvent::None
+    }
+
     pub(crate) fn paste(&mut self, s: &str) {
+        if let Some(e) = self.tag_edit.as_mut() {
+            e.input.extend(
+                s.chars()
+                    .filter(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | ' '))
+                    .take(crate::agent::brief::TAG_CHARS.saturating_sub(e.input.chars().count())),
+            );
+            return;
+        }
         if let Some(e) = self.edit.as_mut() {
             e.input.extend(
                 s.chars()
@@ -676,6 +807,9 @@ impl AccountPanel {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         if ctrl && k.code == KeyCode::Char('c') {
             return PanelEvent::Close;
+        }
+        if self.tag_edit.is_some() {
+            return self.tag_key(k, ctrl);
         }
         if let Some(e) = self.edit.as_mut() {
             match k.code {
@@ -714,6 +848,18 @@ impl AccountPanel {
             KeyCode::Char('1') => self.switch_tab(Tab::Settings),
             KeyCode::Char('2') => self.switch_tab(Tab::Models),
             KeyCode::Char('3') => self.switch_tab(Tab::Stats),
+            KeyCode::Char('t') if self.focus == Focus::Content && self.tab == Tab::Models => {
+                if let Some(m) = self.models.get(self.model_cursor) {
+                    let model = m.id.clone();
+                    self.tag_edit = Some(TagEdit {
+                        model,
+                        input: String::new(),
+                        candidates: self.tag_candidates(),
+                        pick: None,
+                    });
+                    self.error = None;
+                }
+            }
             KeyCode::Char('e') => {
                 if let Some(id) = self.selected_id() {
                     return PanelEvent::EditAccount(id.to_owned());
@@ -822,6 +968,9 @@ impl AccountPanel {
     // ── drawing ──────────────────────────────────────────────────────
 
     fn hints(&self) -> &'static str {
+        if self.tag_edit.is_some() {
+            return "type a tag · Tab known tags · Enter add/remove (saved) · Backspace on empty removes last · Esc done";
+        }
         if self.edit.is_some() {
             if self.error.is_some() {
                 return "fix the limit and press Enter to retry · Esc cancel the edit";
@@ -831,7 +980,7 @@ impl AccountPanel {
         match (self.focus, self.tab) {
             (Focus::List, _) => "↑↓ account · →/Enter content · Tab/1/2/3 tab · e edit · Esc close",
             (Focus::Content, Tab::Settings) => "Space toggle (saved at once) · ↑↓ account · ←/Enter list · Tab/1/2/3 tab · Esc close",
-            (Focus::Content, Tab::Models) => "↑↓ model · Space toggle · Enter edit quota · ← list · Tab/1/2/3 tab · Esc close",
+            (Focus::Content, Tab::Models) => "↑↓ model · Space toggle · Enter edit quota · t tags · ← list · Tab/1/2/3 tab · Esc close",
             (Focus::Content, Tab::Stats) => "↑↓ scroll · ← list · Tab/1/2/3 tab · Esc close",
         }
     }
@@ -1121,12 +1270,15 @@ impl AccountPanel {
             } else {
                 format!("{} / {}", human_tokens(m.used), human_tokens(m.token_limit))
             };
-            let text = format!(
+            let mut text = format!(
                 "{}{name:<id_w$}  {:<4}  {limit:>9}  {:<6}  {used}",
                 if cur { "▸ " } else { "  " },
                 if m.enabled { "on" } else { "off" },
                 m.period
             );
+            if !m.tags.is_empty() {
+                text.push_str(&format!("  #{}", sanitize(&m.tags.join(" #"))));
+            }
             let mut style = Style::default();
             if !a.enabled || !m.enabled {
                 style = dim();
@@ -1153,8 +1305,44 @@ impl AccountPanel {
                     ),
                 ]));
             }
+            if let Some(e) = self.tag_edit.as_ref().filter(|e| e.model == m.id) {
+                let current = if m.tags.is_empty() {
+                    "none".to_string()
+                } else {
+                    m.tags.join(", ")
+                };
+                out.push(Line::from(vec![
+                    Span::styled("    tags: ", dim()),
+                    Span::raw(sanitize(&current)),
+                    Span::styled("   add/remove: ", dim()),
+                    Span::styled(
+                        format!("{}▏", sanitize(&e.input)),
+                        Style::default()
+                            .fg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                ]));
+                let known: Vec<&str> = e
+                    .candidates
+                    .iter()
+                    .filter(|c| !m.tags.contains(c))
+                    .take(8)
+                    .map(String::as_str)
+                    .collect();
+                out.push(Line::styled(
+                    format!(
+                        "    known: {}",
+                        if known.is_empty() {
+                            "(none yet)".to_string()
+                        } else {
+                            sanitize(&known.join(", "))
+                        }
+                    ),
+                    dim(),
+                ));
+            }
         }
-        let extra = self.edit.as_ref().map_or(0, |_| 1);
+        let extra = self.edit.as_ref().map_or(0, |_| 1) + self.tag_edit.as_ref().map_or(0, |_| 2);
         (out, Some(head + self.model_cursor + extra))
     }
 }

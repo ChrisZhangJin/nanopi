@@ -371,7 +371,8 @@ fn set_model_settings_edits_and_prunes_default_tables() {
         ModelSettings {
             enabled: Some(false),
             token_limit: Some(20_000_000),
-            period: Some("week".into())
+            period: Some("week".into()),
+            tags: Vec::new(),
         }
     );
     // None leaves fields alone; defaults remove keys.
@@ -383,7 +384,8 @@ fn set_model_settings_edits_and_prunes_default_tables() {
         ModelSettings {
             enabled: None,
             token_limit: Some(20_000_000),
-            period: Some("week".into())
+            period: Some("week".into()),
+            tags: Vec::new(),
         }
     );
     // All defaults: the model table (and the empty models table) disappear.

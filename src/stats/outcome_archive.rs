@@ -176,6 +176,7 @@ pub fn outcome_from_archive(dir: &Path) -> Option<OutcomeRow> {
         duration_ms,
         cache_hits: cache.map(|c| c.hits).unwrap_or(0),
         cache_input: cache.map(|c| c.input).unwrap_or(0),
+        tag: crate::agent::brief::load_plan(dir).and_then(|p| p.tag().map(str::to_owned)),
     })
 }
 

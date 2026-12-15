@@ -823,6 +823,7 @@ fn plan(min: Option<u64>, max: Option<u64>) -> DispatchPlan {
         goals: vec![crate::agent::brief::DispatchGoal {
             goal: "g".into(),
             acceptance: "ok".into(),
+            tag: None,
         }],
         steps: ["a", "b"]
             .map(|t| crate::agent::brief::PlanStep {

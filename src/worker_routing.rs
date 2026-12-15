@@ -463,12 +463,38 @@ impl WorkerRouting {
     /// Score `candidates` for this preference (Auto when unset) from the
     /// outcome rows of this `difficulty`, latency samples and per-model
     /// `load` in [0,1]. Missing rows mean "no samples": the tier prior alone.
+    #[cfg(test)]
     pub(crate) fn score(
         &self,
         candidates: &[&WorkerModel],
         difficulty: Difficulty,
         latency: &BTreeMap<String, crate::provider::latency::Stats>,
         outcomes: &[crate::stats::outcome::OutcomeAgg],
+        load: impl Fn(&WorkerModel) -> f64,
+    ) -> Vec<Scored> {
+        self.score_tagged(candidates, difficulty, latency, outcomes, None, load)
+    }
+
+    /// The preference tags the user set on `m` in `/account` (design §6.3).
+    pub fn model_tags(&self, m: &WorkerModel) -> &[String] {
+        self.store
+            .accounts()
+            .get(&m.account)
+            .and_then(|a| a.model_settings(&m.model))
+            .map_or(&[], |s| s.tags.as_slice())
+    }
+
+    /// [`Self::score`] with the task tag (design §6.4): `task` is the task's
+    /// tag and the recent per-model outcomes on it. Candidates whose
+    /// preference tags contain it rank first, unless they are clearly worse
+    /// on that tag ([`tag_clearly_worse`]); the reason says which.
+    pub(crate) fn score_tagged(
+        &self,
+        candidates: &[&WorkerModel],
+        difficulty: Difficulty,
+        latency: &BTreeMap<String, crate::provider::latency::Stats>,
+        outcomes: &[crate::stats::outcome::OutcomeAgg],
+        task: Option<(&str, &[crate::stats::outcome::TagOutcome])>,
         load: impl Fn(&WorkerModel) -> f64,
     ) -> Vec<Scored> {
         let balance = self.balance_pressures();
@@ -497,13 +523,53 @@ impl WorkerRouting {
                     load: load(m).clamp(0.0, 1.0),
                     low_balance: balance.get(&m.account).copied().unwrap_or(0.0),
                     layer,
-                    preferred: false,
+                    preferred: task.is_some_and(|(t, _)| self.model_tags(m).iter().any(|x| x == t)),
                 }
             })
             .collect();
+        let mut inputs = inputs;
+        let mut notes: BTreeMap<String, String> = BTreeMap::new();
+        if let Some((tag, tag_rows)) = task {
+            let best_other = inputs
+                .iter()
+                .filter(|c| !c.preferred)
+                .map(|c| {
+                    let (s, f) = (c.w_succ.max(0.0), c.w_fail.max(0.0));
+                    (s + PRIOR_STRENGTH * c.tier_prior) / (s + f + PRIOR_STRENGTH)
+                })
+                .fold(None, |a: Option<f64>, v| Some(a.map_or(v, |a| a.max(v))));
+            for (c, m) in inputs.iter_mut().zip(candidates) {
+                if !c.preferred {
+                    continue;
+                }
+                let row = tag_rows
+                    .iter()
+                    .find(|o| o.account == m.account && o.model == m.model);
+                match row.and_then(|o| tag_clearly_worse(o, c.tier_prior, best_other)) {
+                    Some(rate) => {
+                        c.preferred = false;
+                        notes.insert(
+                            c.id.clone(),
+                            format!(
+                                "tag {tag}: {} yields, success {rate:.2} (n={}) clearly worse",
+                                short_id(&c.id),
+                                row.map_or(0, |o| o.n)
+                            ),
+                        );
+                    }
+                    None => {
+                        notes.insert(c.id.clone(), format!("preferred for tag {tag}"));
+                    }
+                }
+            }
+        }
         let pref = self.preference.unwrap_or(WorkPreference::Auto);
         let uniform = self.uniform;
-        score_candidates(pref, &inputs, self.auto_explore, &mut || uniform())
+        let mut scored = score_candidates(pref, &inputs, self.auto_explore, &mut || uniform());
+        for s in &mut scored {
+            s.tag_note = notes.remove(&s.id);
+        }
+        scored
     }
 
     /// Low-balance pressure per account from the balance cache under the
@@ -749,8 +815,8 @@ pub struct CandidateInput {
     pub low_balance: f64,
     /// Which outcome layer (design §7.4) `w_succ`/`w_fail`/`n` come from.
     pub layer: &'static str,
-    /// Preference-tag match (design §6.4, phase 3). Always false for now;
-    /// ranks ahead of the reliability groups once tags exist.
+    /// Preference-tag match (design §6.4): ranks ahead of the reliability
+    /// groups. False when the model yields for being clearly worse.
     pub preferred: bool,
 }
 
@@ -774,11 +840,40 @@ pub struct Scored {
     pub close: bool,
     /// The outcome layer the reliability came from (design §7.4).
     pub layer: &'static str,
+    /// Ranked first by a preference-tag match (design §6.4).
+    pub preferred: bool,
+    /// Tag note for the route reason: why it was preferred, or why a
+    /// tag-matched model yielded.
+    pub tag_note: Option<String>,
 }
 
 /// Candidates whose reliability is within this of the best form the
 /// leading group (design §7.2; threshold still open, §13).
 pub const RELIABILITY_GROUP_MARGIN: f64 = 0.05;
+
+/// A tag-preferred model yields (design §6.4) when its smoothed success on
+/// the task's tag, over at least [`TAG_WORSE_MIN_SAMPLES`] samples, is this
+/// much below the best non-matching candidate's reliability.
+pub const TAG_WORSE_MARGIN: f64 = 0.15;
+
+/// Samples on the task's tag before a preferred model may yield.
+pub const TAG_WORSE_MIN_SAMPLES: u64 = 3;
+
+/// `Some(tag success)` when the preferred model is clearly worse on the
+/// tag than `best_other` (the most reliable non-matching candidate).
+pub fn tag_clearly_worse(
+    row: &crate::stats::outcome::TagOutcome,
+    prior: f64,
+    best_other: Option<f64>,
+) -> Option<f64> {
+    if row.n < TAG_WORSE_MIN_SAMPLES {
+        return None;
+    }
+    let rate = crate::stats::outcome::smoothed_success(row.w_succ, row.w_fail, prior);
+    best_other
+        .is_some_and(|b| rate < b - TAG_WORSE_MARGIN)
+        .then_some(rate)
+}
 
 /// Samples a fallback layer needs before it is used (design §7.4).
 pub const LAYER_MIN_SAMPLES: u64 = 5;
@@ -879,6 +974,8 @@ pub fn score_candidates(
                 mean,
                 close: true,
                 layer: c.layer,
+                preferred: c.preferred,
+                tag_note: None,
             }
         })
         .collect();
@@ -887,14 +984,9 @@ pub fn score_candidates(
         // A small epsilon keeps a gap of exactly the margin inside.
         s.close = s.p >= best - RELIABILITY_GROUP_MARGIN - 1e-9;
     }
-    let preferred: BTreeMap<&str, bool> = inputs
-        .iter()
-        .map(|c| (c.id.as_str(), c.preferred))
-        .collect();
-    let tag = |s: &Scored| preferred.get(s.id.as_str()).copied().unwrap_or(false);
     scored.sort_by(|a, b| {
-        tag(b)
-            .cmp(&tag(a))
+        b.preferred
+            .cmp(&a.preferred)
             .then_with(|| b.close.cmp(&a.close))
             .then_with(|| {
                 if !a.close || pref == WorkPreference::HighQuality {
@@ -962,6 +1054,18 @@ pub fn route_reason(
         None => format!("{}: {}", pref.label(), short_id(chosen)),
         Some(ci) => reason_line(pref, scored, ci),
     };
+    let chosen_note = scored
+        .iter()
+        .find(|s| s.id == chosen)
+        .and_then(|s| s.tag_note.as_ref().filter(|_| s.preferred));
+    if let Some(n) = chosen_note {
+        line.push_str(&format!(" · {n}"));
+    }
+    for s in scored.iter().filter(|s| !s.preferred) {
+        if let Some(n) = &s.tag_note {
+            line.push_str(&format!(" · {n}"));
+        }
+    }
     if !excluded.is_empty() {
         line.push_str(&format!(" · excluded: {}", excluded.join(", ")));
     }
@@ -1132,6 +1236,23 @@ pub(crate) fn load_outcomes(now_ms: i64) -> Vec<crate::stats::outcome::OutcomeAg
             .unwrap_or_default();
     *cache = Some((path, Instant::now(), rows.clone()));
     rows
+}
+
+/// Recent per-model outcomes on task `tag` (design §6.4), read from the
+/// stats store; empty when unavailable.
+pub(crate) fn load_tag_outcomes(tag: &str, now_ms: i64) -> Vec<crate::stats::outcome::TagOutcome> {
+    if cfg!(test) && crate::paths::base_override().is_none() {
+        return Vec::new();
+    }
+    let Some(path) = crate::stats::db_path().filter(|p| p.exists()) else {
+        return Vec::new();
+    };
+    crate::stats::tool_durations::Store::open_with_timeout(
+        &path,
+        std::time::Duration::from_millis(200),
+    )
+    .and_then(|s| s.tag_outcomes(tag, now_ms, crate::stats::outcome::OUTCOME_HALF_LIFE_DAYS))
+    .unwrap_or_default()
 }
 
 #[cfg(test)]

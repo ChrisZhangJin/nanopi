@@ -24,6 +24,7 @@ fn row(run: &str, agent: &str, model: &str, diff: &str, at: i64, score: Option<f
         duration_ms: 60_000,
         cache_hits: 1,
         cache_input: 2,
+        tag: None,
     }
 }
 
@@ -275,7 +276,7 @@ fn v2_store_upgrades_to_v3() {
         .conn_for_test()
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(v, 3);
+    assert_eq!(v, crate::stats::tool_durations::SCHEMA_VERSION);
 }
 
 #[test]
@@ -331,4 +332,49 @@ fn outcome_stats_render_groups_by_model_and_n() {
     assert_eq!(only.len(), 2);
     let none = format_outcome_stats(&[], None);
     assert!(none[0].contains("backfill-outcomes"), "{none:?}");
+}
+
+/// Design §6.1–§6.2: the task tag is stored with the outcome, old rows
+/// stay untagged, and the candidates list counts tags most used first.
+#[test]
+fn outcome_records_tag_and_tags_are_counted() {
+    let _home = crate::TempNanopiHome::new();
+    let mut s = Store::open_default().unwrap();
+    let tagged = |agent: &str, tag: &str, at: i64, score: f64| OutcomeRow {
+        tag: Some(tag.into()),
+        ..row("r", agent, "m", "easy", at, Some(score))
+    };
+    s.record_outcome(&tagged("a1", "coding", NOW - 1000, 1.0))
+        .unwrap();
+    s.record_outcome(&tagged("a2", "coding", NOW, 0.0)).unwrap();
+    s.record_outcome(&tagged("a3", "docs", NOW, 1.0)).unwrap();
+    s.record_outcome(&row("r", "a4", "m", "easy", NOW, Some(1.0)))
+        .unwrap();
+    assert_eq!(
+        s.outcome("r", "a1").unwrap().unwrap().tag.as_deref(),
+        Some("coding")
+    );
+    assert_eq!(s.outcome("r", "a4").unwrap().unwrap().tag, None);
+    let tags = s.tag_counts(10).unwrap();
+    assert_eq!(
+        tags,
+        [
+            TagCount {
+                tag: "coding".into(),
+                count: 2,
+                last_at: NOW
+            },
+            TagCount {
+                tag: "docs".into(),
+                count: 1,
+                last_at: NOW
+            },
+        ]
+    );
+    let o = s
+        .tag_outcomes("coding", NOW, OUTCOME_HALF_LIFE_DAYS)
+        .unwrap();
+    assert_eq!(o.len(), 1);
+    assert_eq!((o[0].n, o[0].account.as_str()), (2, "office"));
+    assert!((o[0].w_succ - 1.0).abs() < 1e-6 && (o[0].w_fail - 1.0).abs() < 1e-6);
 }
