@@ -374,3 +374,150 @@ fn disable_model_invocation_bool_from_string() {
     assert!(r.skills[0].disable_model_invocation);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// -- when-files --
+
+fn cond_skill(dir: &Path, name: &str, when: &str, body: &str) -> Skill {
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(
+        dir.join("SKILL.md"),
+        format!("---\nname: {name}\ndescription: d {name}\nwhen-files: {when}\n---\n{body}\n"),
+    )
+    .unwrap();
+    let r = load_skills_from_dir(dir, SkillSource::User);
+    r.skills.into_iter().next().expect("skill")
+}
+
+#[test]
+fn when_files_parses_comma_and_bracket_forms() {
+    assert_eq!(
+        parse_when_files("Cargo.toml, rust-toolchain.toml"),
+        vec!["Cargo.toml", "rust-toolchain.toml"]
+    );
+    assert_eq!(
+        parse_when_files("[\"Cargo.toml\", 'go.mod']"),
+        vec!["Cargo.toml", "go.mod"]
+    );
+    assert!(parse_when_files("").is_empty());
+    assert!(parse_when_files("[]").is_empty());
+
+    let root = tmp();
+    let s = cond_skill(&root.join("a"), "a", "Cargo.toml, rust-toolchain.toml", "B");
+    assert_eq!(s.when_files, vec!["Cargo.toml", "rust-toolchain.toml"]);
+    std::fs::create_dir_all(root.join("b")).unwrap();
+    std::fs::write(
+        root.join("b/SKILL.md"),
+        "---\nname: b\ndescription: d\nwhen_files: [x.toml]\n---\nB\n",
+    )
+    .unwrap();
+    let r = load_skills_from_dir(&root.join("b"), SkillSource::User);
+    assert_eq!(r.skills[0].when_files, vec!["x.toml"]);
+    let plain = write_skill(&root.join("c"), "c", "d", "B");
+    let r = load_skills_from_dir(plain.parent().unwrap(), SkillSource::User);
+    assert!(r.skills[0].when_files.is_empty());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn when_files_walks_up_to_git_root_only() {
+    let root = tmp();
+    let s = cond_skill(&root.join("skills/r"), "r", "Cargo.toml", "B");
+    let repo = root.join("outer/repo");
+    let deep = repo.join("src/sub");
+    std::fs::create_dir_all(&deep).unwrap();
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    // Only above the git root: no match.
+    std::fs::write(root.join("outer/Cargo.toml"), "").unwrap();
+    assert_eq!(when_files_match(&deep, &s), None);
+    assert!(filter_by_project(std::slice::from_ref(&s), &deep).is_empty());
+    // At the git root: match from a subdirectory.
+    std::fs::write(repo.join("Cargo.toml"), "").unwrap();
+    assert_eq!(when_files_match(&deep, &s).as_deref(), Some("Cargo.toml"));
+    assert_eq!(filter_by_project(std::slice::from_ref(&s), &deep).len(), 1);
+    // No git root anywhere: only cwd itself is checked.
+    let nogit = root.join("nogit");
+    std::fs::create_dir_all(nogit.join("child")).unwrap();
+    std::fs::write(nogit.join("Cargo.toml"), "").unwrap();
+    assert_eq!(when_files_match(&nogit.join("child"), &s), None);
+    assert!(when_files_match(&nogit, &s).is_some());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn unconditional_skills_format_is_byte_identical() {
+    let root = tmp();
+    write_skill(&root.join("a"), "a", "alpha", "A");
+    write_skill(&root.join("b"), "b", "beta", "B");
+    let r = load_skills_from_dir(&root, SkillSource::User);
+    assert_eq!(r.skills.len(), 2);
+    for delegating in [false, true] {
+        assert_eq!(
+            format_skills_for_prompt_cwd(&r.skills, delegating, &root),
+            format_skills_for_prompt_mode(&r.skills, delegating)
+        );
+        assert!(filter_by_project(&r.skills, &root).len() == 2);
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn matched_skill_is_injected_once_and_unmatched_is_dropped() {
+    let root = tmp();
+    let plain = {
+        write_skill(&root.join("sk/p"), "p", "plain", "P");
+        load_skills_from_dir(&root.join("sk/p"), SkillSource::User).skills
+    };
+    let rust = cond_skill(&root.join("sk/r"), "r", "Cargo.toml", "RUST BODY");
+    let cwd = root.join("proj");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let all = vec![plain[0].clone(), rust.clone()];
+
+    // Not matched: same as listing only the plain skill.
+    assert_eq!(
+        format_skills_for_prompt_cwd(&all, false, &cwd),
+        format_skills_for_prompt_mode(&plain, false)
+    );
+
+    std::fs::write(cwd.join("Cargo.toml"), "").unwrap();
+    let out = format_skills_for_prompt_cwd(&all, false, &cwd);
+    assert!(out.starts_with(&format_skills_for_prompt_mode(&plain, false)));
+    assert!(!out.contains("<name>r</name>"), "{out}");
+    assert_eq!(out.matches("RUST BODY").count(), 1);
+    assert!(out.contains("<skill_instructions name=\"r\" reason=\"Cargo.toml found\">"));
+    assert!(out.contains("This skill is already loaded; do not read its file again."));
+
+    // Only the conditional skill: no empty <available_skills> block.
+    let only = format_skills_for_prompt_cwd(std::slice::from_ref(&rust), false, &cwd);
+    assert!(!only.contains("<available_skills>"), "{only}");
+    assert!(only.contains("RUST BODY"));
+
+    // Orchestrator: listed with marker, body never injected.
+    let orch = format_skills_for_prompt_cwd(&all, true, &cwd);
+    assert!(orch.contains("<name>r</name>"));
+    assert!(orch.contains("<description>[matched: Cargo.toml] d r</description>"));
+    assert!(!orch.contains("RUST BODY"));
+    assert!(!orch.contains("<skill_instructions"));
+
+    // /skill:r after injection → short notice, not the body again.
+    let e = expand_skill_command_in("/skill:r go", &all, Some(&out)).expect("expanded");
+    assert!(!e.expanded_text.contains("RUST BODY"));
+    assert!(e.expanded_text.contains("already loaded"));
+    assert!(e.expanded_text.ends_with("go"));
+    // ...but a filtered-out / not-injected skill still expands fully.
+    let e = expand_skill_command_in("/skill:r", &all, Some("no marker")).expect("expanded");
+    assert!(e.expanded_text.contains("RUST BODY"));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn injected_body_is_capped_at_8kb() {
+    let root = tmp();
+    let big = "é".repeat(6000); // 12000 bytes
+    let s = cond_skill(&root.join("sk/big"), "big", "marker.txt", &big);
+    std::fs::write(root.join("marker.txt"), "").unwrap();
+    let out = format_skills_for_prompt_cwd(std::slice::from_ref(&s), false, &root);
+    assert!(out.contains("[truncated at 8 KB; full file: "));
+    assert!(out.contains(&s.file_path.display().to_string()));
+    assert!(out.len() < MAX_INJECTED_SKILL_BYTES + 1024);
+    let _ = std::fs::remove_dir_all(&root);
+}

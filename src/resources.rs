@@ -62,6 +62,12 @@ pub struct Skill {
     /// When true, the skill is hidden from the system prompt. It can
     /// still be invoked explicitly via `/skill:name`.
     pub disable_model_invocation: bool,
+    /// `when-files:` front-matter field: plain file names. Empty means
+    /// unconditional. Non-empty: the skill only applies when one of
+    /// these files exists in the cwd or an ancestor up to the git root
+    /// (see [`when_files_match`]).
+    #[serde(default)]
+    pub when_files: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -229,6 +235,12 @@ fn parse_and_push(path: &Path, source: SkillSource, out: &mut LoadSkillsResult) 
         .map(|v| v == "true")
         .unwrap_or(false);
 
+    let when_files = fm
+        .get("when-files")
+        .or_else(|| fm.get("when_files"))
+        .map(|v| parse_when_files(v))
+        .unwrap_or_default();
+
     out.skills.push(Skill {
         name,
         description,
@@ -236,7 +248,54 @@ fn parse_and_push(path: &Path, source: SkillSource, out: &mut LoadSkillsResult) 
         base_dir,
         source,
         disable_model_invocation,
+        when_files,
     });
+}
+
+/// Parse a `when-files` value: comma-separated plain file names, with
+/// optional surrounding `[...]` and per-item quotes. Empty → empty vec.
+pub(crate) fn parse_when_files(raw: &str) -> Vec<String> {
+    let t = raw.trim();
+    let t = t
+        .strip_prefix('[')
+        .and_then(|x| x.strip_suffix(']'))
+        .unwrap_or(t);
+    t.split(',')
+        .map(|item| strip_wrap_quotes(item.trim()).trim().to_string())
+        .filter(|item| !item.is_empty())
+        .collect()
+}
+
+/// For a conditional skill, the first `when_files` entry found in `cwd`
+/// or an ancestor, stopping after the first directory that contains
+/// `.git` (the repo root). Without a git root only `cwd` itself is
+/// checked. `None` for an unconditional skill or no match.
+pub fn when_files_match(cwd: &Path, skill: &Skill) -> Option<String> {
+    if skill.when_files.is_empty() {
+        return None;
+    }
+    let has_git_root = cwd.ancestors().any(|d| d.join(".git").exists());
+    for dir in cwd.ancestors() {
+        for f in &skill.when_files {
+            if dir.join(f).exists() {
+                return Some(f.clone());
+            }
+        }
+        if !has_git_root || dir.join(".git").exists() {
+            break;
+        }
+    }
+    None
+}
+
+/// Drop conditional skills whose `when_files` do not match `cwd`.
+/// Unconditional skills are always kept.
+pub fn filter_by_project(skills: &[Skill], cwd: &Path) -> Vec<Skill> {
+    skills
+        .iter()
+        .filter(|s| s.when_files.is_empty() || when_files_match(cwd, s).is_some())
+        .cloned()
+        .collect()
 }
 
 /// Line-based frontmatter reader: extracts flat `key: value` pairs and
@@ -505,6 +564,81 @@ pub fn format_skills_for_prompt_mode(skills: &[Skill], delegating: bool) -> Stri
     out
 }
 
+/// Upper bound on an injected skill body, in bytes.
+pub const MAX_INJECTED_SKILL_BYTES: usize = 8 * 1024;
+
+/// Marker that an injected skill leaves in the system prompt; used to
+/// detect "already loaded" when the user types `/skill:<name>`.
+pub fn injected_skill_marker(name: &str) -> String {
+    format!("<skill_instructions name=\"{}\"", xml_escape(name))
+}
+
+/// The prompt's skills section, aware of `when-files`.
+///
+/// Unconditional skills are formatted exactly as by
+/// [`format_skills_for_prompt_mode`] (byte-identical when no skill is
+/// conditional). Conditional skills that do not match `cwd` are
+/// dropped. Matched ones: a delegating agent gets them listed with a
+/// `[matched: F] ` description prefix; any other agent gets the body
+/// injected as `<skill_instructions>` after the list, and the skill is
+/// left out of the list so it is not loaded a second time.
+pub fn format_skills_for_prompt_cwd(skills: &[Skill], delegating: bool, cwd: &Path) -> String {
+    let mut listed: Vec<Skill> = Vec::with_capacity(skills.len());
+    let mut injected: Vec<(&Skill, String)> = Vec::new();
+    for s in skills {
+        if s.when_files.is_empty() {
+            listed.push(s.clone());
+            continue;
+        }
+        let Some(hit) = when_files_match(cwd, s) else {
+            continue;
+        };
+        if s.disable_model_invocation {
+            continue;
+        }
+        if delegating {
+            let mut s = s.clone();
+            s.description = format!("[matched: {hit}] {}", s.description);
+            listed.push(s);
+        } else {
+            injected.push((s, hit));
+        }
+    }
+    let mut out = format_skills_for_prompt_mode(&listed, delegating);
+    for (s, hit) in injected {
+        out.push_str(&format_injected_skill(s, &hit));
+    }
+    out
+}
+
+fn format_injected_skill(s: &Skill, hit: &str) -> String {
+    let raw = std::fs::read_to_string(&s.file_path).unwrap_or_default();
+    let (_, body) = split_frontmatter(&raw);
+    let mut body = body.trim().to_string();
+    if body.len() > MAX_INJECTED_SKILL_BYTES {
+        let mut cut = MAX_INJECTED_SKILL_BYTES;
+        while !body.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        body.truncate(cut);
+        body.push_str(&format!(
+            "\n[truncated at 8 KB; full file: {}]",
+            s.file_path.display()
+        ));
+    }
+    format!(
+        "\n\n{} reason=\"{} found\">\n\
+         This skill is already loaded; do not read its file again.\n\
+         References are relative to {}.\n\n\
+         {}\n\
+         </skill_instructions>",
+        injected_skill_marker(&s.name),
+        xml_escape(hit),
+        s.base_dir.display(),
+        body,
+    )
+}
+
 pub(crate) fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -535,12 +669,43 @@ pub struct ExpandedSkill {
 /// the named skill is unknown (caller passes the original text
 /// through in the second case, matching PI's behavior).
 pub fn expand_skill_command(text: &str, skills: &[Skill]) -> Option<ExpandedSkill> {
+    expand_skill_command_in(text, skills, None)
+}
+
+/// As [`expand_skill_command`], but when `system` (the agent's system
+/// prompt) already carries the skill's injected body, the expansion is
+/// a short notice instead of the body, so it is not injected twice.
+pub fn expand_skill_command_in(
+    text: &str,
+    skills: &[Skill],
+    system: Option<&str>,
+) -> Option<ExpandedSkill> {
     let rest = text.strip_prefix("/skill:")?;
     let (name, args) = match rest.find(char::is_whitespace) {
         Some(i) => (&rest[..i], rest[i..].trim().to_string()),
         None => (rest, String::new()),
     };
     let skill = skills.iter().find(|s| s.name == name)?;
+
+    if system.is_some_and(|p| p.contains(&injected_skill_marker(&skill.name))) {
+        let body = format!(
+            "Skill \"{}\" is already loaded in the system prompt; follow those instructions.",
+            skill.name
+        );
+        let expanded = if args.is_empty() {
+            body.clone()
+        } else {
+            format!("{body}\n\n{args}")
+        };
+        return Some(ExpandedSkill {
+            name: skill.name.clone(),
+            location: skill.file_path.clone(),
+            base_dir: skill.base_dir.clone(),
+            body,
+            user_args: (!args.is_empty()).then_some(args),
+            expanded_text: expanded,
+        });
+    }
 
     let raw = std::fs::read_to_string(&skill.file_path).ok()?;
     let (_, body) = split_frontmatter(&raw);

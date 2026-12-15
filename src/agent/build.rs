@@ -862,8 +862,10 @@ pub fn compose_system_prompt_mode(
     let can_delegate = tool_names.iter().any(|n| n == "agent");
     let delegating = can_delegate && (orchestrator || !has_read);
     if (has_read || can_delegate) && !skills.is_empty() {
-        prompt.push_str(&crate::resources::format_skills_for_prompt_mode(
-            skills, delegating,
+        // `when-files` skills are filtered/injected against `cwd`;
+        // unconditional ones are byte-identical to the plain format.
+        prompt.push_str(&crate::resources::format_skills_for_prompt_cwd(
+            skills, delegating, cwd,
         ));
     }
     if delegating {

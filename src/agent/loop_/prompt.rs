@@ -213,9 +213,11 @@ impl Agent {
             return Ok(PromptPlan::Stop(String::new()));
         }
         let mut skill: Option<(AgentEvent, SessionEntry)> = None;
-        if let Some(expansion) =
-            crate::resources::expand_skill_command(&effective_msg, &self.skills)
-        {
+        if let Some(expansion) = crate::resources::expand_skill_command_in(
+            &effective_msg,
+            &self.skills,
+            self.system_base.as_deref(),
+        ) {
             let event = AgentEvent::SkillInvocation {
                 name: expansion.name.clone(),
                 location: expansion.location.display().to_string(),

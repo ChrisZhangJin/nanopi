@@ -2556,6 +2556,7 @@ fn a_loaded_skill_is_in_the_vocabulary() {
         base_dir: std::path::PathBuf::from("/tmp"),
         source: crate::resources::SkillSource::Project,
         disable_model_invocation: false,
+        when_files: vec![],
     }];
     assert!(known_command_names(&app)
         .iter()
@@ -2584,6 +2585,7 @@ fn the_vocabulary_is_exactly_the_palette() {
         base_dir: std::path::PathBuf::from("/tmp"),
         source: crate::resources::SkillSource::Project,
         disable_model_invocation: false,
+        when_files: vec![],
     }];
     app.commands_cache = vec![crate::command::PluginCommand {
         spec: crate::command::CommandSpec {

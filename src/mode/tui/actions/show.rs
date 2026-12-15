@@ -118,11 +118,19 @@ pub(in crate::mode::tui) async fn show_actions(
                 )?;
                 for s in &skills {
                     let src = s.source.label();
-                    let hidden = if s.disable_model_invocation {
-                        " (hidden)"
+                    let mut hidden = if s.disable_model_invocation {
+                        " (hidden)".to_string()
                     } else {
-                        ""
+                        String::new()
                     };
+                    if !s.when_files.is_empty() {
+                        let state = if crate::resources::when_files_match(&app.cwd, s).is_some() {
+                            "matched"
+                        } else {
+                            "not matched"
+                        };
+                        hidden.push_str(&format!(" (when: {} — {state})", s.when_files.join(", ")));
+                    }
                     insert_line(
                         term,
                         Line::from(vec![

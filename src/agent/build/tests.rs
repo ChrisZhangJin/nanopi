@@ -463,6 +463,7 @@ fn one_skill() -> Skill {
         base_dir: PathBuf::from("/tmp/demo"),
         source: crate::resources::SkillSource::User,
         disable_model_invocation: false,
+        when_files: vec![],
     }
 }
 
@@ -1140,4 +1141,53 @@ mod reload {
             "the system prompt must not keep text nothing can take back"
         );
     }
+}
+
+/// `when-files`: a worker (has `read`, not orchestrator) gets the body
+/// of a matched conditional skill once; the orchestrator only a tagged
+/// listing; an unmatched cwd gets neither.
+#[test]
+fn when_files_skill_is_injected_for_workers_and_listed_for_orchestrator() {
+    let skill_dir = tmpdir("when-skill");
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: rusty\ndescription: rust help\nwhen-files: Cargo.toml\n---\nRUSTY BODY\n",
+    )
+    .unwrap();
+    let skills =
+        crate::resources::load_skills_from_dir(&skill_dir, crate::resources::SkillSource::User)
+            .skills;
+    assert_eq!(skills[0].when_files, vec!["Cargo.toml"]);
+    let cwd = tmpdir("when-cwd");
+    let compose = |names: &[String], orch: bool| {
+        compose_system_prompt_mode(
+            &cwd,
+            names,
+            &skills,
+            true,
+            &PromptOverrides::default(),
+            orch,
+            &[],
+        )
+    };
+    let worker = tools();
+    let orch = vec!["read".to_string(), "agent".to_string()];
+
+    assert!(!compose(&worker, false).contains("rusty"));
+    assert!(!compose(&orch, true).contains("rusty"));
+    // Unmatched = byte-identical to having no skills at all.
+    assert_eq!(
+        compose(&worker, false),
+        compose_system_prompt(&cwd, &worker, &[], true, &PromptOverrides::default())
+    );
+
+    std::fs::write(cwd.join("Cargo.toml"), "").unwrap();
+    let w = compose(&worker, false);
+    assert_eq!(w.matches("RUSTY BODY").count(), 1, "{w}");
+    assert!(!w.contains("<name>rusty</name>"));
+    let o = compose(&orch, true);
+    assert!(o.contains("[matched: Cargo.toml] rust help"));
+    assert!(!o.contains("RUSTY BODY"));
+    std::fs::remove_dir_all(&cwd).ok();
+    std::fs::remove_dir_all(&skill_dir).ok();
 }
