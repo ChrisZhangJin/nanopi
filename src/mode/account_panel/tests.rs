@@ -295,7 +295,7 @@ fn settings_tab_shows_list_origin_credentials_and_balance() {
         "Accounts",
         "home on · 0 models",
         "office on · 2 models",
-        "balance: not configured",
+        "used 0 tok \u{b7} 0 req this month (no balance API)",
         "1 Settings",
         "2 Models",
         "3 Stats",

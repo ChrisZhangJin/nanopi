@@ -63,6 +63,14 @@ fn balance_config_validates_and_infers_provider() {
         ("https://api.moonshot.ai/v1", Some("moonshot")),
         ("https://api.siliconflow.cn/v1", Some("siliconflow")),
         ("https://openrouter.ai/api/v1", Some("openrouter")),
+        // The office LiteLLM gateway is a bare IP: nothing in the host
+        // identifies it, so it is never guessed (see the explicit-provider
+        // case below and `office_litellm_config_example_parses`).
+        ("http://10.0.3.112", None),
+        ("https://open.bigmodel.cn/api/paas/v4", None),
+        ("https://api-maas.teleai.com.cn/", None),
+        ("https://tokenhub.tencentmaas.com", None),
+        ("https://token-plan-cn.xiaomimimo.com/v1", None),
         ("https://gw.example/v1", None),
         ("https://api.openai.com/v1", None),
     ] {
@@ -408,4 +416,23 @@ fn keychain_is_mac_only() {
         .resolve_model(&"a/model".parse().unwrap(), "a", no_env)
         .unwrap_err()
         .contains("only available on macOS"));
+}
+
+/// Config example given to users whose gateway is a LiteLLM proxy on a
+/// bare IP (e.g. the office gateway): host sniffing cannot tell, so the
+/// provider is set explicitly and then resolves to `/key/info`.
+#[test]
+fn office_litellm_config_example_parses() {
+    let d = AccountStore::parse_file(
+        "[accounts.office]\nbase_url = 'http://10.0.3.112'\nkey_env = 'K'\n\
+         [accounts.office.balance]\nprovider = 'litellm'\n",
+    )
+    .unwrap();
+    let a = &d.accounts["office"];
+    assert_eq!(infer_balance_provider(&a.base_url), None);
+    assert_eq!(a.balance_provider(), Some("litellm"));
+    assert_eq!(
+        crate::provider::balance::endpoint_url("litellm", &a.base_url).as_deref(),
+        Some("http://10.0.3.112/key/info")
+    );
 }

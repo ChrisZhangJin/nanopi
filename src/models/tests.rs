@@ -425,3 +425,37 @@ fn fmt_tokens_scales() {
     assert_eq!(fmt_tokens(1_234), "1.2k");
     assert_eq!(fmt_tokens(1_234_567), "1.2M");
 }
+
+/// TeleAI Xing: `xing4.1-preview` is a 1M-context model (product page:
+/// "原生支持 1M 上下文"); the page gives no exact 1,048,576, so the
+/// catalogue stays at 1_000_000 rather than risk overshooting.
+#[test]
+fn xing_context_windows_case_insensitive() {
+    for id in ["xing4.1-preview", "Xing4.1-Preview", "XING4.1-PREVIEW"] {
+        assert_eq!(context_window(id), Some(1_000_000), "{id}");
+        assert_eq!(model_vendor(id), Some("teleai"), "{id}");
+    }
+    assert_eq!(context_window("Xing4.0-29B-A4B"), Some(512_000));
+    assert_eq!(context_window("xing4.0-29b-intent"), Some(256_000));
+    // The shorter 29b-a4b id must not shadow the intent variant.
+    assert_ne!(
+        context_window("xing4.0-29b-intent"),
+        context_window("xing4.0-29b-a4b")
+    );
+    // Gateway-prefixed ids resolve through the last path segment.
+    assert_eq!(context_window("teleai/xing4.1-preview"), Some(1_000_000));
+    // Non-chat Xing models are deliberately absent.
+    assert_eq!(context_window("xing-vl2.0"), None);
+    assert_eq!(context_window("Xing-Video2.1"), None);
+}
+
+/// Xing ids must not be claimed by another vendor's prefix sniff.
+#[test]
+fn xing_is_not_sniffed_as_another_vendor() {
+    let v = crate::vendor::pick_vendor(
+        None,
+        Some("https://api-maas.teleai.com.cn/"),
+        "xing4.1-preview",
+    );
+    assert_eq!(v.id(), "fallback");
+}

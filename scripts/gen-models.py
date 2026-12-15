@@ -75,6 +75,18 @@ def is_own_model(vendor, model_id):
     low = model_id.lower()
     return any(low.startswith(p) for p in OWN_PREFIXES[vendor])
 
+# Hand-curated entries models.dev does not list (TeleAI / China Telecom
+# Xing MaaS). Seeded into the merge so a refresh can never drop them even
+# if someone deletes the generated rows. Source: the product pages
+# www.teleai.com.cn/product/{Xing4-1-Preview,Xing4_29B,Xing4_29B_Intent}.
+# `teleai` has no Vendor impl and no OWN_PREFIXES: it only feeds
+# `model_vendor`, and no prefix sniff in `vendor::pick_vendor` claims `xing`.
+MANUAL = {
+    "xing4.1-preview": ("teleai", 1_000_000),
+    "xing4.0-29b-a4b": ("teleai", 512_000),
+    "xing4.0-29b-intent": ("teleai", 256_000),
+}
+
 BEGIN = "// BEGIN GENERATED MODELS"
 END = "// END GENERATED MODELS"
 
@@ -123,7 +135,7 @@ def main():
                 up.setdefault(mid.lower(), (mid, vendor, int(ctx)))
 
     merged = {}
-    for mid, (vendor, window) in existing.items():
+    for mid, (vendor, window) in {**MANUAL, **existing}.items():
         merged[mid] = (vendor, window)
 
     added, corrected = [], []

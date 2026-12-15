@@ -342,7 +342,7 @@ DeepSeek、Moonshot、硅基流动和 OpenRouter 的账号会用自己的密钥�
 
 ```toml
 [accounts.gateway.balance]
-provider = "litellm"        # deepseek | moonshot | siliconflow | openrouter | litellm | usage
+provider = "litellm"        # deepseek | moonshot | siliconflow | openrouter | litellm | zhipu | usage
 limit_tokens = 50000000     # 可选（usage 至少要一个限额）
 limit_requests = 5000       # 可选
 period = "month"            # day | week | month | total；默认 month

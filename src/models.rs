@@ -498,6 +498,19 @@ const BULK: Tags = Tags {
     ..Tags::EMPTY
 };
 
+// TeleAI (China Telecom Xing MaaS). Capability tags only where the
+// product pages (www.teleai.com.cn/product/Xing4-1-Preview, Xing4_29B)
+// state them: tool calling for both chat models, deep thinking for 4.1.
+const XING_AGENT: Tags = Tags {
+    tools: Some(true),
+    reasoning: Some(true),
+    ..Tags::EMPTY
+};
+const XING_TOOLS: Tags = Tags {
+    tools: Some(true),
+    ..Tags::EMPTY
+};
+
 const BUILTIN_MODELS: &[ModelInfo] = &[
     // BEGIN GENERATED MODELS
     ModelInfo {
@@ -717,6 +730,12 @@ const BUILTIN_MODELS: &[ModelInfo] = &[
         metadata: Tags::EMPTY,
     },
     ModelInfo {
+        id: "xing4.0-29b-intent",
+        vendor: "teleai",
+        context_window: 256000,
+        metadata: Tags::EMPTY,
+    },
+    ModelInfo {
         id: "claude-sonnet-4-5",
         vendor: "anthropic",
         context_window: 200000,
@@ -901,6 +920,18 @@ const BUILTIN_MODELS: &[ModelInfo] = &[
         vendor: "qwen",
         context_window: 262144,
         metadata: Tags::EMPTY,
+    },
+    ModelInfo {
+        id: "xing4.0-29b-a4b",
+        vendor: "teleai",
+        context_window: 512000,
+        metadata: XING_TOOLS,
+    },
+    ModelInfo {
+        id: "xing4.1-preview",
+        vendor: "teleai",
+        context_window: 1000000,
+        metadata: XING_AGENT,
     },
     ModelInfo {
         id: "claude-fable-5",

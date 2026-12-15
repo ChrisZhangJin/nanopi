@@ -471,7 +471,7 @@ amounts show in the provider's own currency.
 
 ```toml
 [accounts.gateway.balance]
-provider = "litellm"        # deepseek | moonshot | siliconflow | openrouter | litellm | usage
+provider = "litellm"        # deepseek | moonshot | siliconflow | openrouter | litellm | zhipu | usage
 limit_tokens = 50000000     # optional (usage needs at least one limit)
 limit_requests = 5000       # optional
 period = "month"            # day | week | month | total; default month
