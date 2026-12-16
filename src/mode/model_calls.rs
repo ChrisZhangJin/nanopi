@@ -106,6 +106,13 @@ pub struct Request {
     pub outcome: Option<Outcome>,
     pub tries: Vec<Try>,
     pub tools: Vec<LinkedTool>,
+    input: Option<InputSource>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InputSource {
+    InitialTask,
+    ToolResults(usize),
 }
 
 /// How tool calls could be attached to requests in this journal.
@@ -292,6 +299,7 @@ pub fn collect_with(lines: &[TimelineLine], worker_ended: bool) -> ModelCalls {
             )
         })
         .collect();
+    record_inputs(lines, &mut requests);
     let mut requests: Vec<Request> = requests.into_values().collect();
     requests.sort_by_key(|r| (r.start_at.unwrap_or(u64::MAX), r.req));
     ModelCalls {
@@ -316,6 +324,123 @@ fn empty_request(proc: Id, req: u32) -> Request {
         outcome: None,
         tries: Vec::new(),
         tools: Vec::new(),
+        input: None,
+    }
+}
+
+/// The loop runs requests serially within a turn and pushes each batch's
+/// results into context before its next round. The journal links tools to
+/// the producing request, not directly to the consumer. Only carry the
+/// batch forward across an intact, same-process and same-turn chain with
+/// no compaction, resume, or intervening request.
+fn record_inputs(lines: &[TimelineLine], requests: &mut BTreeMap<(Id, u32), Request>) {
+    let mut starts = lines
+        .iter()
+        .filter(|l| l.k == Kind::ProcStart && l.attempt == Some(1) && l.cont == Some(0));
+    let initial = starts.next().filter(|_| starts.next().is_none());
+    let mut journal: Vec<_> = lines.iter().collect();
+    journal.sort_unstable_by_key(|l| (l.proc, l.seq));
+
+    let mut proc = None;
+    let mut next_seq = 0;
+    let mut initial_turn = None;
+    let mut pristine = true;
+    // (request, turn, span), and whether the provider finished successfully.
+    let mut previous = None;
+    let mut completed = false;
+    let mut tools = BTreeMap::new();
+    for l in journal {
+        if proc != Some(l.proc) {
+            proc = Some(l.proc);
+            next_seq = 0;
+            initial_turn = None;
+            pristine = true;
+            previous = None;
+            completed = false;
+            tools.clear();
+        }
+        if l.seq != next_seq || matches!(l.ph, Some(Phase::Compact | Phase::Pause)) {
+            pristine = false;
+            previous = None;
+            completed = false;
+            tools.clear();
+        }
+        next_seq = l.seq.saturating_add(1);
+        match (l.k, l.ph) {
+            (Kind::Begin | Kind::End, Some(Phase::Turn)) => {
+                initial_turn = (pristine && l.k == Kind::Begin && l.turn == Some(1)).then_some(1);
+                previous = None;
+                completed = false;
+                tools.clear();
+            }
+            (Kind::Begin, Some(Phase::Request)) => {
+                let current = l
+                    .req
+                    .zip(l.turn)
+                    .zip(l.id)
+                    .map(|((req, turn), span)| (req, turn, span));
+                if let Some((req, turn, _)) = current {
+                    let source = if pristine
+                        && initial_turn == Some(turn)
+                        && req == 1
+                        && initial.is_some_and(|start| {
+                            start.target_proc == Some(l.proc)
+                                && start.dispatch.is_some()
+                                && start.dispatch == l.dispatch
+                        }) {
+                        Some(InputSource::InitialTask)
+                    } else if completed
+                        && !tools.is_empty()
+                        && tools.values().all(|done| *done)
+                        && previous.is_some_and(|(prior, prior_turn, _): (u32, u32, u32)| {
+                            prior.checked_add(1) == Some(req) && prior_turn == turn
+                        })
+                    {
+                        Some(InputSource::ToolResults(tools.len()))
+                    } else {
+                        None
+                    };
+                    if let Some(r) = requests.get_mut(&(l.proc, req)) {
+                        r.input = source;
+                    }
+                }
+                pristine = false;
+                previous = current;
+                completed = false;
+                tools.clear();
+            }
+            (Kind::End, Some(Phase::Request)) => {
+                completed = previous.is_some_and(|(req, turn, span)| {
+                    (l.req, l.turn, l.id) == (Some(req), Some(turn), Some(span))
+                        && l.outcome == Some(Outcome::Ok)
+                });
+            }
+            (Kind::Begin | Kind::End, Some(Phase::Tool)) => {
+                if let Some(id) = l.id.filter(|_| {
+                    completed
+                        && previous.is_some_and(|(req, turn, _)| {
+                            (l.req, l.turn) == (Some(req), Some(turn))
+                        })
+                }) {
+                    match l.k {
+                        Kind::Begin => {
+                            tools.insert(id, false);
+                        }
+                        Kind::End => {
+                            let done = matches!(l.outcome, Some(Outcome::Ok | Outcome::Error));
+                            tools.entry(id).and_modify(|v| *v = done).or_insert(false);
+                        }
+                        _ => {}
+                    }
+                } else {
+                    // Missing or conflicting request linkage, or an unfinished request.
+                    previous = None;
+                    completed = false;
+                    tools.clear();
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -481,11 +606,13 @@ fn linkage_unknown(calls: &ModelCalls, r: &Request) -> Option<&'static str> {
 }
 
 /// The tab as plain lines. `labels` maps `call` ordinals to transcript
-/// labels; `plan` is the dispatch plan, if any.
-pub fn render(
+/// labels; `plan` is the dispatch plan, if any. The initial task source is
+/// only shown when its brief is still available.
+fn render(
     calls: &ModelCalls,
     labels: &CommandLabels,
     plan: Option<&crate::agent::brief::DispatchPlan>,
+    has_task: bool,
 ) -> Vec<CardLine> {
     use LineKind::*;
     let mut out = Vec::new();
@@ -590,9 +717,74 @@ pub fn render(
         } else {
             Body
         };
+        out.push(l(kind, format!("#{}", i + 1)));
+        let input = match r.input {
+            Some(InputSource::InitialTask) if has_task => {
+                "initial dispatch task (brief.md; source only)".into()
+            }
+            Some(InputSource::ToolResults(count)) => {
+                format!("{count} tool result(s) from the prior request (context delta)")
+            }
+            _ => "not recorded".into(),
+        };
+        out.push(l(Body, format!("  Input: {input}")));
+        if !r.tools.is_empty() {
+            out.push(l(
+                Body,
+                format!("  Action: {} linked tool call(s)", r.tools.len()),
+            ));
+        }
+        if r.tools.is_empty() {
+            // Only a request without linked tools can be called
+            // `text-only`, and only when its own process's links are
+            // all recorded and the journal is not capped.
+            match linkage_unknown(calls, r) {
+                Some(why) => out.push(l(Dim, format!("  Result: tool linkage unknown ({why})"))),
+                None => {
+                    let what = if r.outcome == Some(Outcome::Ok) {
+                        "no tool calls (text-only reply)"
+                    } else {
+                        "no tool calls recorded"
+                    };
+                    out.push(l(Dim, format!("  Result: {what}")));
+                }
+            }
+        } else {
+            for t in r.tools.iter().take(MAX_TOOLS_PER_REQ) {
+                let res = match t.outcome {
+                    Some(Outcome::Ok) => "returned ok".to_string(),
+                    None if calls.ended => "no result recorded".into(),
+                    None if calls.worker_ended => "end not recorded".into(),
+                    None => "running".into(),
+                    o => outcome_label(o).to_string(),
+                };
+                let kind = if matches!(t.outcome, Some(Outcome::Error | Outcome::Timeout)) {
+                    Error
+                } else {
+                    Body
+                };
+                let label = tool_label(labels, t);
+                let kind_label = t.tool.map_or("tool", ToolKind::label);
+                let head = if label.starts_with(kind_label) {
+                    format!("tool {label}")
+                } else {
+                    format!("tool {kind_label}: {label}")
+                };
+                out.push(l(kind, format!("      → {head} · {} · {res}", dur(t.ms))));
+            }
+            if r.tools.len() > MAX_TOOLS_PER_REQ {
+                out.push(l(
+                    Dim,
+                    format!(
+                        "      → … {} more tool call(s)",
+                        r.tools.len() - MAX_TOOLS_PER_REQ
+                    ),
+                ));
+            }
+        }
         out.push(l(
             kind,
-            format!("#{} · {at} · total {} · {state}", i + 1, dur(r.ms)),
+            format!("  Timing: {at} · total {} · {state}", dur(r.ms)),
         ));
         for t in &r.tries {
             let (parts, red) = try_parts(t, r.outcome == Some(Outcome::Ok));
@@ -616,60 +808,6 @@ pub fn render(
             );
             out.push(l(if red { Error } else { Dim }, text));
         }
-        if r.tools.is_empty() {
-            // Only a request without linked tools can be called
-            // `text-only`, and only when its own process's links are
-            // all recorded and the journal is not capped.
-            match linkage_unknown(calls, r) {
-                Some(why) => out.push(l(Dim, format!("      → tool linkage unknown ({why})"))),
-                None => {
-                    let what = if r.outcome == Some(Outcome::Ok) {
-                        "no tool calls (text-only reply)"
-                    } else {
-                        "no tool calls recorded"
-                    };
-                    out.push(l(Dim, format!("      → {what}")));
-                }
-            }
-        } else {
-            for t in r.tools.iter().take(MAX_TOOLS_PER_REQ) {
-                let res = match t.outcome {
-                    Some(Outcome::Ok) => "returned ok".to_string(),
-                    None if calls.ended => "no result recorded".into(),
-                    // The worker is over but this journal never
-                    // recorded the run's end: the result was not
-                    // recorded, and nothing is still running.
-                    None if calls.worker_ended => "end not recorded".into(),
-                    None => "running".into(),
-                    o => outcome_label(o).to_string(),
-                };
-                let kind = if matches!(t.outcome, Some(Outcome::Error | Outcome::Timeout)) {
-                    Error
-                } else {
-                    Body
-                };
-                let label = tool_label(labels, t);
-                let kind_label = t.tool.map_or("tool", ToolKind::label);
-                // `tool` marks the row as a tool call at a glance; the
-                // kind is named only when the label does not already
-                // carry it (`read(src/a.rs)`, `bash #1`).
-                let head = if label.starts_with(kind_label) {
-                    format!("tool {label}")
-                } else {
-                    format!("tool {kind_label}: {label}")
-                };
-                out.push(l(kind, format!("      → {head} · {} · {res}", dur(t.ms))));
-            }
-            if r.tools.len() > MAX_TOOLS_PER_REQ {
-                out.push(l(
-                    Dim,
-                    format!(
-                        "      → … {} more tool call(s)",
-                        r.tools.len() - MAX_TOOLS_PER_REQ
-                    ),
-                ));
-            }
-        }
     }
     out.push(l(
         Dim,
@@ -688,7 +826,14 @@ pub fn lines(dir: &Path, worker_ended: bool) -> Vec<CardLine> {
     let calls = collect_with(&journal, worker_ended);
     let labels = CommandLabels::load(dir);
     let plan = crate::agent::brief::load_plan(dir);
-    render(&calls, &labels, plan.as_ref())
+    let has_task = calls
+        .requests
+        .iter()
+        .any(|r| r.input == Some(InputSource::InitialTask))
+        && super::agent_detail::read_head(&dir.join("brief.md"), super::agent_detail::BRIEF_CAP)
+            .and_then(|(brief, _)| super::agent_detail::task_text(&brief))
+            .is_some();
+    render(&calls, &labels, plan.as_ref(), has_task)
 }
 
 #[cfg(test)]

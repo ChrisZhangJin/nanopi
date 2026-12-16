@@ -2,6 +2,14 @@ use super::*;
 use crate::agent::brief::{DispatchPlan, EstimatedCalls};
 use crate::agent::worker_timeline::{Fields, Ids};
 
+fn render(
+    calls: &ModelCalls,
+    labels: &CommandLabels,
+    plan: Option<&DispatchPlan>,
+) -> Vec<CardLine> {
+    super::render(calls, labels, plan, false)
+}
+
 fn pid(n: u8) -> Id {
     Id::from_hex(&format!("{n:02x}").repeat(16)).unwrap()
 }
@@ -247,14 +255,17 @@ fn retries_tries_and_linked_tools_render() {
         t.contains("try 2: headers 1.0s · body 4.0s · 4096 B"),
         "{t}"
     );
-    assert!(t.contains("#1 · +0ms · total 9.0s · ok"), "{t}");
+    let input = t.find("#1\n  Input: not recorded").unwrap();
+    let action = t.find("Action: 2 linked tool call(s)").unwrap();
+    let timing = t.find("Timing: +0ms · total 9.0s · ok").unwrap();
+    assert!(input < action && action < timing, "{t}");
     // Tool rows are marked `tool` and indented deeper than the tries.
     assert!(
         t.contains("→ tool bash: $ cargo test --lib x · 300ms · returned ok"),
         "{t}"
     );
     assert!(t.contains("→ tool read(src/a.rs) · 100ms · error"), "{t}");
-    assert!(t.contains("→ no tool calls (text-only reply)"), "{t}");
+    assert!(t.contains("Result: no tool calls (text-only reply)"), "{t}");
     assert!(t.contains("ETA: unknown (run ended)"), "{t}");
     assert!(t.contains("plan: none supplied"), "{t}");
 }
@@ -275,11 +286,129 @@ fn old_journal_without_request_links_is_not_guessed() {
     assert!(calls.requests.iter().all(|r| r.tools.is_empty()));
     let t = text(&render(&calls, &CommandLabels::default(), None));
     assert!(t.contains("tools per request: unknown"), "{t}");
+    assert!(t.contains("Input: not recorded"), "{t}");
     assert!(
-        t.contains("→ tool linkage unknown (unlinked tool call(s) in this journal)"),
+        t.contains("Result: tool linkage unknown (unlinked tool call(s) in this journal)"),
         "{t}"
     );
     assert!(!t.contains("text-only reply"), "{t}");
+}
+
+/// Minimal closed request and tool exchange followed by a second request.
+fn journal_with_input_sources() -> Vec<TimelineLine> {
+    let mut j = J::new(pid(1));
+    j.span(
+        1,
+        Phase::Turn,
+        Ids::new().with_turn(1),
+        0,
+        None,
+        Outcome::Ok,
+        Fields::default(),
+        None,
+    );
+    j.span(
+        2,
+        Phase::Request,
+        rq(1, 0).with_turn(1),
+        1,
+        Some(3),
+        Outcome::Ok,
+        Fields::default(),
+        None,
+    );
+    j.span(
+        3,
+        Phase::Tool,
+        tool_ids(1, Some(1)).with_turn(1),
+        4,
+        Some(6),
+        Outcome::Error,
+        Fields::default(),
+        Some(ToolKind::Read),
+    );
+    j.span(
+        4,
+        Phase::Request,
+        rq(2, 0).with_turn(1),
+        7,
+        None,
+        Outcome::Ok,
+        Fields::default(),
+        None,
+    );
+    let dispatch = pid(3);
+    for l in &mut j.lines {
+        l.dispatch = Some(dispatch);
+    }
+    let mut start = TimelineLine::new(Kind::ProcStart, pid(2), 0, 0)
+        .dispatch(dispatch)
+        .target(pid(1));
+    start.attempt = Some(1);
+    start.cont = Some(0);
+    j.lines.insert(0, start);
+    j.lines
+}
+
+#[test]
+fn recorded_initial_task_and_tool_delta_are_summaries_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal: String = journal_with_input_sources()
+        .iter()
+        .map(|line| format!("{}\n", serde_json::to_string(line).unwrap()))
+        .collect();
+    std::fs::write(dir.path().join(tl::FILE), journal).unwrap();
+    let old = text(&lines(dir.path(), false));
+    assert!(old.contains("#1\n  Input: not recorded"), "{old}");
+    std::fs::write(
+        dir.path().join("brief.md"),
+        "## Task\n\nprivate task content",
+    )
+    .unwrap();
+    let t = text(&lines(dir.path(), false));
+    assert!(
+        t.contains("#1\n  Input: initial dispatch task (brief.md; source only)"),
+        "{t}"
+    );
+    assert!(
+        t.contains("#2\n  Input: 1 tool result(s) from the prior request (context delta)"),
+        "{t}"
+    );
+    assert!(!t.contains("private task content"), "{t}");
+}
+
+#[test]
+fn ambiguous_tool_delta_is_not_attributed() {
+    let journal = journal_with_input_sources();
+    for (field, edit) in [
+        (
+            "process",
+            (|l: &mut TimelineLine| l.proc = pid(9)) as fn(&mut TimelineLine),
+        ),
+        ("turn", |l: &mut TimelineLine| l.turn = Some(2)),
+        ("sequence gap", |l: &mut TimelineLine| l.seq += 1),
+        ("unknown outcome", |l: &mut TimelineLine| l.outcome = None),
+    ] {
+        let mut copy = journal.clone();
+        let ph = if matches!(field, "sequence gap" | "unknown outcome") {
+            Phase::Tool
+        } else {
+            Phase::Request
+        };
+        let kind = if ph == Phase::Tool {
+            Kind::End
+        } else {
+            Kind::Begin
+        };
+        edit(
+            copy.iter_mut()
+                .rev()
+                .find(|l| l.ph == Some(ph) && l.k == kind)
+                .unwrap(),
+        );
+        let t = text(&render(&collect(&copy), &CommandLabels::default(), None));
+        assert!(t.contains("#2\n  Input: not recorded"), "{field}: {t}");
+    }
 }
 
 /// A tool span naming a request missing from the journal is counted,
@@ -554,9 +683,9 @@ fn linkage_is_judged_per_process() {
         "one process recorded its links"
     );
     let t = text(&render(&calls, &CommandLabels::default(), None));
-    assert!(t.contains("→ no tool calls (text-only reply)"), "{t}");
+    assert!(t.contains("Result: no tool calls (text-only reply)"), "{t}");
     assert!(
-        t.contains("→ tool linkage unknown (unlinked tool call(s) in this journal)"),
+        t.contains("Result: tool linkage unknown (unlinked tool call(s) in this journal)"),
         "{t}"
     );
     assert_eq!(
@@ -606,7 +735,10 @@ fn capped_journal_has_unknown_eta() {
     );
     assert!(t.contains("journal reached its size cap"), "{t}");
     assert!(!t.contains("text-only reply"), "{t}");
-    assert!(t.contains("→ tool linkage unknown (journal capped)"), "{t}");
+    assert!(
+        t.contains("Result: tool linkage unknown (journal capped)"),
+        "{t}"
+    );
 }
 
 /// The panel knows the worker ended although this journal never

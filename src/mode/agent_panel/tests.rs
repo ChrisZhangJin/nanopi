@@ -430,11 +430,9 @@ fn split_does_not_overflow_on_very_wide_terminals() {
 
 // ── the dispatch brief tab ─────────────────────────────────────────
 
-/// The default view is the archived task text plus the plan steps, and
-/// never the front matter: routing fields, account, model, role and
-/// tools stay on disk.
+/// The default view shows the routing decision but not unrelated front matter.
 #[test]
-fn default_tab_shows_the_task_and_plan_but_no_routing_fields() {
+fn default_tab_shows_routing_before_the_task_and_plan() {
     let dir = tempfile::tempdir().unwrap();
     write_brief(dir.path(), "Fix the parser\nand add a regression test");
     std::fs::write(
@@ -443,9 +441,27 @@ fn default_tab_shows_the_task_and_plan_but_no_routing_fields() {
     )
     .unwrap();
 
-    let v = PanelView::new(&entry(dir.path(), AgentState::Running), None);
+    let mut v = PanelView::new(&entry(dir.path(), AgentState::Running), None);
     assert_eq!(v.tab(), Tab::Brief, "the panel opens on the dispatch brief");
+    let small = Rect::new(0, 0, 50, 8);
+    assert!(draw_text(&v, small).contains("Routing"));
+    v.scroll_to_bottom();
+    assert!(!draw_text(&v, small).contains("Routing"));
+    v.scroll_to_top();
     let s = draw_text(&v, Rect::new(0, 0, 90, 30));
+    assert!(
+        s.find("Routing").unwrap() < s.find("task as dispatched").unwrap(),
+        "{s}"
+    );
+    for field in [
+        "account: office",
+        "model: office/claude-opus-5-5",
+        "policy: Auto",
+        "eligible: 7",
+        "reason: Auto: random pick among eligible workers",
+    ] {
+        assert!(s.contains(field), "{field} missing: {s}");
+    }
     assert!(
         s.contains("dispatch brief") && s.contains("task as dispatched"),
         "{s}"
@@ -461,9 +477,9 @@ fn default_tab_shows_the_task_and_plan_but_no_routing_fields() {
     assert!(s.contains("estimated 5–10 request(s)"), "{s}");
     for internal in [
         "route_reason",
-        "random pick",
         "route_policy",
-        "office/claude",
+        "source: auto",
+        "20261209-162324-9749ffd6",
         "reviewer",
         "read, bash",
     ] {
@@ -472,6 +488,28 @@ fn default_tab_shows_the_task_and_plan_but_no_routing_fields() {
             "{internal} leaked into the panel: {s}"
         );
     }
+}
+
+#[test]
+fn legacy_brief_shows_only_the_routing_fields_it_has() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("brief.md");
+    std::fs::write(&path, "---\nrole: hidden\n---\n\n## Task\n\nold task\n").unwrap();
+    let old = card_text(&brief_lines(dir.path(), true));
+    assert!(old.contains("Routing\n  not recorded"), "{old}");
+    assert!(old.contains("old task") && !old.contains("hidden"), "{old}");
+
+    std::fs::write(
+        &path,
+        "---\nroute_source: fallback\n---\n\n## Task\n\nold task\n",
+    )
+    .unwrap();
+    let partial = card_text(&brief_lines(dir.path(), true));
+    assert!(partial.contains("Routing\n  source: fallback"), "{partial}");
+    assert!(
+        !partial.contains("policy:") && !partial.contains("not recorded"),
+        "{partial}"
+    );
 }
 
 #[test]

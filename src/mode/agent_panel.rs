@@ -217,7 +217,7 @@ impl TimelineKey {
             Tab::ModelCalls => Self {
                 journal: journal(),
                 transcript: stamp(transcript),
-                brief: None,
+                brief: stamp(&dir.join("brief.md")),
                 plan: stamp(&dir.join(crate::agent::brief::PLAN_FILE)),
                 steps: None,
                 worker_ended,
@@ -280,6 +280,8 @@ pub struct PanelView {
     lines: Vec<CardLine>,
     /// Pages scrolled up from the bottom; 0 follows the tail.
     pages_up: std::cell::Cell<usize>,
+    /// Brief opens at its heading, even if it loads after the first draw.
+    at_top: std::cell::Cell<bool>,
     /// The most pages there are above the tail, as of the last draw.
     max_pages: std::cell::Cell<usize>,
     /// While scrolled up: the row count the view is anchored to, so new
@@ -314,6 +316,7 @@ impl PanelView {
             timeline: TimelineLoad::default(),
             lines: Vec::new(),
             pages_up: std::cell::Cell::new(0),
+            at_top: std::cell::Cell::new(true),
             max_pages: std::cell::Cell::new(usize::MAX),
             anchor: std::cell::Cell::new(None),
             state: entry.state,
@@ -438,8 +441,8 @@ impl PanelView {
         self.show_tab(self.tab.next())
     }
 
-    /// Show `tab` (scroll back to the tail, content reloaded on the next
-    /// `refresh`). Used by `switch_tab` and when the panel moves to another
+    /// Show `tab` (Brief starts at its heading; others at the tail).
+    /// Content is reloaded on the next `refresh`. Used by `switch_tab` and when the panel moves to another
     /// agent while keeping the tab (design §4.12).
     pub fn show_tab(&mut self, tab: Tab) -> Tab {
         self.tab = tab;
@@ -448,8 +451,8 @@ impl PanelView {
         self.timeline.checked = None;
         self.timeline.built = None;
         self.seen = None;
-        self.pages_up.set(0);
-        self.anchor.set(None);
+        self.scroll_to_bottom();
+        self.at_top.set(tab == Tab::Brief);
         if self.tab != Tab::Activity {
             let what = match self.tab {
                 Tab::Brief => "brief",
@@ -472,6 +475,12 @@ impl PanelView {
 
     /// Scroll by whole pages (positive = up), never past the top.
     pub fn scroll(&mut self, pages: i32) {
+        if self.at_top.get() {
+            if pages >= 0 {
+                return;
+            }
+            self.at_top.set(false);
+        }
         let cur = self.pages_up.get();
         let next = if pages >= 0 {
             cur.saturating_add(pages as usize)
@@ -487,14 +496,12 @@ impl PanelView {
     /// Jump to the top of what is shown (`Home`). Before the first draw
     /// the page count is unknown; the draw clamps it.
     pub fn scroll_to_top(&mut self) {
-        self.pages_up.set(self.max_pages.get());
-        if self.pages_up.get() == 0 {
-            self.anchor.set(None);
-        }
+        self.at_top.set(true);
     }
 
     /// Back to the live tail (`End`).
     pub fn scroll_to_bottom(&mut self) {
+        self.at_top.set(false);
         self.pages_up.set(0);
         self.anchor.set(None);
     }
@@ -536,9 +543,56 @@ fn brief_line(raw: &str) -> String {
     text
 }
 
+fn routing_lines(content: Option<&str>) -> Vec<CardLine> {
+    use crate::agent::brief::front_matter_get;
+    use LineKind::*;
+    let field = |key| {
+        front_matter_get(content?, key)
+            .map(|value| brief_line(value.trim()))
+            .filter(|value| !value.trim().is_empty())
+    };
+    let mut summary = Vec::new();
+    for (label, value) in [
+        ("account", field("account")),
+        ("model", field("model")),
+        ("policy", field("route_policy")),
+        ("eligible", field("route_eligible")),
+    ] {
+        if let Some(value) = value {
+            summary.push(format!("{label}: {value}"));
+        } else if label == "policy" {
+            if let Some(source) = field("route_source") {
+                summary.push(format!("source: {source}"));
+            }
+        }
+    }
+    let reason = field("route_reason");
+    let mut out = vec![CardLine {
+        kind: Section,
+        text: "Routing".into(),
+    }];
+    if !summary.is_empty() {
+        out.push(CardLine {
+            kind: Body,
+            text: format!("  {}", summary.join(" · ")),
+        });
+    }
+    if let Some(reason) = reason {
+        out.push(CardLine {
+            kind: Body,
+            text: format!("  reason: {reason}"),
+        });
+    } else if summary.is_empty() {
+        out.push(CardLine {
+            kind: Dim,
+            text: "  not recorded".into(),
+        });
+    }
+    out
+}
+
 /// The default tab for one agent directory: the archived `brief.md`'s
-/// dispatch task (the `## Task` body, never the front matter — routing
-/// fields, accounts and model stay on disk) plus the `plan.json` steps.
+/// allowlisted routing summary and dispatch task plus the `plan.json` steps.
 /// Missing archive or missing plan each get their own line; the task is
 /// shown either way. File I/O — call off the UI tick.
 pub fn brief_lines(dir: &Path, worker_ended: bool) -> Vec<CardLine> {
@@ -547,7 +601,12 @@ pub fn brief_lines(dir: &Path, worker_ended: bool) -> Vec<CardLine> {
     let l = |kind, text: String| CardLine { kind, text };
     out.push(l(Section, "dispatch brief".into()));
 
-    match super::agent_detail::read_head(&dir.join("brief.md"), super::agent_detail::BRIEF_CAP) {
+    let brief =
+        super::agent_detail::read_head(&dir.join("brief.md"), super::agent_detail::BRIEF_CAP);
+    out.extend(routing_lines(
+        brief.as_ref().map(|(content, _)| content.as_str()),
+    ));
+    match brief {
         None => out.push(l(
             Dim,
             "  no archived brief.md for this agent: the dispatch task cannot be shown".into(),
@@ -829,7 +888,11 @@ pub fn draw_panel(buf: &mut Buffer, area: Rect, v: &PanelView, now: Instant, ctx
         let anchored_total = v.anchor.get().unwrap_or(total).min(total);
         let max_pages = anchored_total.saturating_sub(height).div_ceil(height);
         v.max_pages.set(max_pages);
-        let pages = v.pages_up.get().min(max_pages);
+        let pages = if v.at_top.get() {
+            max_pages
+        } else {
+            v.pages_up.get().min(max_pages)
+        };
         v.pages_up.set(pages);
         let base = if pages == 0 {
             v.anchor.set(None);
