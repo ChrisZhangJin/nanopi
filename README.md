@@ -733,7 +733,7 @@ doesn't know to `custom`:
 
 ```json
 {
-  "generated_by": "0.19.0",
+  "generated_by": "0.19.1",
   "custom": [
     { "id": "some-new-model", "vendor": "openai", "context_window": 2000000 }
   ],
