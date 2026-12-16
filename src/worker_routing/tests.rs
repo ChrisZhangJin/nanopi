@@ -457,6 +457,7 @@ fn cand(id: &str, prior: f64, s: f64, f: f64, cost: f64) -> CandidateInput {
         w_fail: f,
         n: (s + f) as u32,
         cost_score: cost,
+        price: None,
         mean_tokens: None,
         mean_ms: None,
         load: 0.0,
@@ -842,4 +843,70 @@ fn tag_preferred_model_ranks_first_unless_clearly_worse() {
         |_| 0.0,
     );
     assert_eq!(kept[0].id, "beta/org/custom");
+}
+
+fn priced(mut c: CandidateInput, price_in: f64, price_out: f64) -> CandidateInput {
+    c.price = Some((price_in, price_out));
+    c
+}
+
+/// Real prices drive the Economy cost term: the cheaper model wins even
+/// when its 1–5 cost score says otherwise.
+#[test]
+fn economy_prefers_the_cheaper_listed_price() {
+    let inputs = [
+        // cost scores deliberately point the other way.
+        priced(cand("dear", 0.7, 6.0, 2.0, 1.0), 15.0, 75.0),
+        priced(cand("cheap", 0.7, 6.0, 2.0, 5.0), 0.3, 1.2),
+    ];
+    let s = score_candidates(WorkPreference::Economy, &inputs, 0.0, &mut seeded(11));
+    assert_eq!(order(&s), ["cheap", "dear"]);
+    assert!(s[0].cost < s[1].cost);
+}
+
+/// Price × estimated tokens: a pricier model that uses far fewer tokens
+/// can still be cheaper per task.
+#[test]
+fn priced_cost_uses_measured_tokens_and_the_output_share() {
+    let mut a = priced(cand("terse", 0.7, 6.0, 2.0, 3.0), 2.0, 10.0);
+    a.mean_tokens = Some(10_000.0);
+    let mut b = priced(cand("chatty", 0.7, 6.0, 2.0, 3.0), 1.0, 5.0);
+    b.mean_tokens = Some(100_000.0);
+    let s = score_candidates(WorkPreference::Economy, &[a, b], 0.0, &mut seeded(12));
+    assert_eq!(order(&s), ["terse", "chatty"]);
+    // 10k tokens: 8.5k in × $2 + 1.5k out × $10 = $0.032
+    assert!((priced_cost((2.0, 10.0), 10_000.0) - 0.032).abs() < 1e-9);
+}
+
+/// Without any price the old cost-score ordering is unchanged; a mix of
+/// priced and unpriced candidates compares on one USD scale.
+#[test]
+fn unpriced_candidates_fall_back_to_the_cost_score() {
+    let even = [
+        cand("dear", 0.7, 6.0, 2.0, 5.0),
+        cand("cheap", 0.7, 6.0, 2.0, 1.0),
+    ];
+    let s = score_candidates(WorkPreference::Economy, &even, 0.0, &mut seeded(13));
+    assert_eq!(order(&s), ["cheap", "dear"]);
+    assert_eq!((s[0].cost, s[1].cost), (0.0, 1.0));
+    // Mixed: cost 5 ≈ $20/Mtok is dearer than a $1/$4 listed price, and
+    // cost 1 ≈ $0.3/Mtok is cheaper.
+    let mixed = [
+        cand("unpriced-dear", 0.7, 6.0, 2.0, 5.0),
+        priced(cand("listed", 0.7, 6.0, 2.0, 3.0), 1.0, 4.0),
+        cand("unpriced-cheap", 0.7, 6.0, 2.0, 1.0),
+    ];
+    let s = score_candidates(WorkPreference::Economy, &mixed, 0.0, &mut seeded(14));
+    assert_eq!(order(&s), ["unpriced-cheap", "listed", "unpriced-dear"]);
+}
+
+/// A much less reliable cheap model still does not win on price.
+#[test]
+fn a_cheap_unreliable_priced_model_does_not_win() {
+    let inputs = [
+        priced(cand("cheap", 0.55, 2.0, 8.0, 1.0), 0.1, 0.4),
+        priced(cand("frontier", 0.85, 0.0, 0.0, 5.0), 15.0, 75.0),
+    ];
+    let s = score_candidates(WorkPreference::Economy, &inputs, 0.0, &mut seeded(15));
+    assert_eq!(order(&s), ["frontier", "cheap"]);
 }

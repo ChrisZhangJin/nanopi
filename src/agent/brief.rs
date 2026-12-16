@@ -74,7 +74,115 @@ pub fn normalize_tag(raw: &str) -> Option<String> {
     (!t.is_empty()).then_some(t)
 }
 
+/// What the user asked for (design §8). Controls task scope only; never a
+/// routing gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Intent {
+    QuickTest,
+    FindExamples,
+    Investigate,
+    Implement,
+}
+
+impl Intent {
+    pub const ALL: [Intent; 4] = [
+        Intent::QuickTest,
+        Intent::FindExamples,
+        Intent::Investigate,
+        Intent::Implement,
+    ];
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Intent::QuickTest => "quick_test",
+            Intent::FindExamples => "find_examples",
+            Intent::Investigate => "investigate",
+            Intent::Implement => "implement",
+        }
+    }
+}
+
+/// External impact a task may have (design §8). Absent means `none`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SideEffect {
+    None,
+    RealSend,
+    Purchase,
+    Deploy,
+}
+
+impl SideEffect {
+    pub const ALL: [SideEffect; 4] = [
+        SideEffect::None,
+        SideEffect::RealSend,
+        SideEffect::Purchase,
+        SideEffect::Deploy,
+    ];
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SideEffect::None => "none",
+            SideEffect::RealSend => "real_send",
+            SideEffect::Purchase => "purchase",
+            SideEffect::Deploy => "deploy",
+        }
+    }
+}
+
+/// How detailed the final report should be (design §8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReportLevel {
+    Minimal,
+    Evidence,
+    Full,
+}
+
+impl ReportLevel {
+    pub const ALL: [ReportLevel; 3] = [
+        ReportLevel::Minimal,
+        ReportLevel::Evidence,
+        ReportLevel::Full,
+    ];
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ReportLevel::Minimal => "minimal",
+            ReportLevel::Evidence => "evidence",
+            ReportLevel::Full => "full",
+        }
+    }
+}
+
+fn parse_enum<T: Copy>(raw: &str, all: &[T], name: impl Fn(T) -> &'static str) -> Option<T> {
+    let raw = raw.trim().to_lowercase();
+    all.iter().copied().find(|v| name(*v) == raw)
+}
+
+fn choices<T: Copy>(all: &[T], name: impl Fn(T) -> &'static str) -> String {
+    all.iter()
+        .map(|v| format!("`{}`", name(*v)))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 impl DispatchPlan {
+    /// The side effects allowed; `none` when the brief named none.
+    pub fn side_effects_or_none(&self) -> Vec<SideEffect> {
+        if self.side_effects.is_empty() {
+            vec![SideEffect::None]
+        } else {
+            self.side_effects.clone()
+        }
+    }
+
+    /// Whether any scope field was given.
+    pub fn has_scope(&self) -> bool {
+        self.intent.is_some()
+            || !self.side_effects.is_empty()
+            || self.max_actions.is_some()
+            || self.report.is_some()
+    }
+
     /// The task's tag: the first goal's (design §6.1).
     pub fn tag(&self) -> Option<&str> {
         self.goals.first().and_then(|g| g.tag.as_deref())
@@ -104,6 +212,17 @@ pub struct DispatchPlan {
     pub steps: Vec<PlanStep>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub estimated_calls: Option<EstimatedCalls>,
+    /// Scope fields (design §8). They only bound the task; routing gates
+    /// never read them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent: Option<Intent>,
+    /// Empty means `none`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub side_effects: Vec<SideEffect>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_actions: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<ReportLevel>,
 }
 
 impl DispatchPlan {
@@ -319,12 +438,112 @@ pub fn plan_from_value(item: &serde_json::Value, prefix: &str) -> Result<Dispatc
             Some(EstimatedCalls { min, max })
         }
     };
+    let (intent, side_effects, max_actions, report) = scope_from_value(item, &key)?;
     Ok(DispatchPlan {
         v: PLAN_VERSION,
         goals,
         steps,
         estimated_calls,
+        intent,
+        side_effects,
+        max_actions,
+        report,
     })
+}
+
+type Scope = (
+    Option<Intent>,
+    Vec<SideEffect>,
+    Option<u64>,
+    Option<ReportLevel>,
+);
+
+/// The optional scope fields of one dispatch item (design §8).
+fn scope_from_value(
+    item: &serde_json::Value,
+    key: &dyn Fn(&str) -> String,
+) -> Result<Scope, String> {
+    use serde_json::Value;
+    let present = |k: &str| item.get(k).filter(|v| !v.is_null());
+    let intent = match present("intent") {
+        None => None,
+        Some(Value::String(s)) => {
+            Some(parse_enum(s, &Intent::ALL, Intent::as_str).ok_or_else(|| {
+                format!(
+                    "`{}` must be one of {}",
+                    key("intent"),
+                    choices(&Intent::ALL, Intent::as_str)
+                )
+            })?)
+        }
+        Some(_) => return Err(format!("`{}` must be a string", key("intent"))),
+    };
+    let report = match present("report") {
+        None => None,
+        Some(Value::String(s)) => Some(
+            parse_enum(s, &ReportLevel::ALL, ReportLevel::as_str).ok_or_else(|| {
+                format!(
+                    "`{}` must be one of {}",
+                    key("report"),
+                    choices(&ReportLevel::ALL, ReportLevel::as_str)
+                )
+            })?,
+        ),
+        Some(_) => return Err(format!("`{}` must be a string", key("report"))),
+    };
+    let max_actions = match present("max_actions") {
+        None => None,
+        Some(n) => match n.as_u64() {
+            Some(n) => Some(n),
+            None => {
+                return Err(format!(
+                    "`{}` must be a non-negative integer",
+                    key("max_actions")
+                ))
+            }
+        },
+    };
+    let side_effects = match present("side_effects") {
+        None => Vec::new(),
+        Some(v) => {
+            let raw: Vec<&Value> = match v {
+                Value::Array(a) => a.iter().collect(),
+                one @ Value::String(_) => vec![one],
+                _ => {
+                    return Err(format!(
+                        "`{}` must be an array of strings",
+                        key("side_effects")
+                    ))
+                }
+            };
+            let mut out: Vec<SideEffect> = Vec::new();
+            for r in raw {
+                let e = r
+                    .as_str()
+                    .and_then(|s| parse_enum(s, &SideEffect::ALL, SideEffect::as_str))
+                    .ok_or_else(|| {
+                        format!(
+                            "`{}` entries must be among {}",
+                            key("side_effects"),
+                            choices(&SideEffect::ALL, SideEffect::as_str)
+                        )
+                    })?;
+                if !out.contains(&e) {
+                    out.push(e);
+                }
+            }
+            // `none` alongside a real effect is contradictory; the effect wins.
+            if out.len() > 1 {
+                out.retain(|e| *e != SideEffect::None);
+            }
+            // A lone `none` is the default; keep the plan free of it.
+            if out == [SideEffect::None] {
+                out.clear();
+            }
+            out
+        }
+    };
+    Ok((intent, side_effects, max_actions, report))
 }
 
 fn capitalize(s: &str) -> String {
@@ -390,6 +609,33 @@ pub fn render_plan_section(plan: &DispatchPlan) -> String {
         ));
         if let Some(tag) = &g.tag {
             out.push_str(&format!("   Tag: {}\n", escape_body(tag)));
+        }
+    }
+    if plan.has_scope() {
+        out.push_str("\n## Scope\n\n");
+        if let Some(i) = plan.intent {
+            out.push_str(&format!("- Intent: {}\n", i.as_str()));
+        }
+        let fx: Vec<&str> = plan
+            .side_effects_or_none()
+            .into_iter()
+            .map(SideEffect::as_str)
+            .collect();
+        out.push_str(&format!("- Side effects allowed: {}\n", fx.join(", ")));
+        if let Some(n) = plan.max_actions {
+            out.push_str(&format!(
+                "- Max actions: {n} (external actions; stop and report when reached, never retry automatically)\n"
+            ));
+        }
+        if let Some(r) = plan.report {
+            out.push_str(&format!("- Report: {}\n", r.as_str()));
+        }
+        if plan.intent == Some(Intent::QuickTest) {
+            out.push_str(
+                "- Quick test: do only the test itself, within the safety limits above, and \
+report the necessary output. No extra database/log investigation, coverage statistics or full \
+diagnosis unless the task asks for it; suggest those as a follow-up instead.\n",
+            );
         }
     }
     out.push_str("\n## Steps\n\n");

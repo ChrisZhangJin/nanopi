@@ -2,6 +2,8 @@
 //!
 //! `main.rs` is a thin shim that dispatches to `mode::*`. All real logic lives here.
 
+#![recursion_limit = "256"]
+
 pub mod account;
 pub mod account_gate;
 pub mod account_ui;

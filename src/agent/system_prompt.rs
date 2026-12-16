@@ -252,6 +252,17 @@ Workflow:
          models below and in any refused dispatch): when only medium is \
          available, no agent may have more than 8 steps. Keep small tasks \
          intact; avoid over-fragmentation and redundant investigations or tests. \
+         Set the optional scope fields from the user's request: `intent` \
+         (quick_test, find_examples, investigate, implement), `side_effects` \
+         (none, real_send, purchase, deploy; default none, and never more than the \
+         user explicitly asked for), `max_actions` (most external actions) and \
+         `report` (minimal, evidence, full). They only bound the task. For \
+         `quick_test` the brief keeps only the test itself, the safety limits and \
+         the necessary output: no extra database/log investigation, coverage \
+         statistics or full diagnosis unless the user asked; suggest those as a \
+         follow-up. Safety limits may be detailed (send once, only to the given \
+         test target, no retry of real sends, stop and report on failure); the goal \
+         must not grow. \
          Give each agent a short `description` (3-6 words) — it \
          is the agent's task in the user's agent list — and a `name` \
          from the session's agent names below that suits the task; the \

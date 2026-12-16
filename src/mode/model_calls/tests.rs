@@ -832,6 +832,7 @@ fn plan(min: Option<u64>, max: Option<u64>) -> DispatchPlan {
             })
             .to_vec(),
         estimated_calls: Some(EstimatedCalls { min, max }),
+        ..Default::default()
     }
 }
 

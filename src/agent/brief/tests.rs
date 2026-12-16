@@ -401,6 +401,7 @@ fn stepped_archive() -> tempfile::TempDir {
             },
         ],
         estimated_calls: None,
+        ..Default::default()
     };
     write_plan(dir.path(), &plan).unwrap();
     std::fs::create_dir(dir.path().join(STEPS_DIR)).unwrap();
@@ -715,6 +716,7 @@ fn plan(steps: &[&str], min: Option<u64>, max: Option<u64>) -> DispatchPlan {
         } else {
             Some(EstimatedCalls { min, max })
         },
+        ..Default::default()
     }
 }
 
@@ -1087,4 +1089,97 @@ fn goal_tags_are_normalised_and_rendered() {
     let none = serde_json::json!({"task": "t", "goals": [{"goal": "g", "acceptance": "ok"}],
         "plan": {"steps": [{"text": "s", "goal": 1}]}});
     assert_eq!(plan_from_value(&none, "").unwrap().tag(), None);
+}
+
+fn scoped(extra: serde_json::Value) -> serde_json::Value {
+    let mut v = serde_json::json!({"task": "t", "goals": [
+        {"goal": "g", "acceptance": "ok"}],
+        "plan": {"steps": [{"text": "s", "goal": 1}]}});
+    v.as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    v
+}
+
+/// Design §8: scope fields are optional; side effects default to none.
+#[test]
+fn scope_fields_default_to_none_and_stay_out_of_the_brief() {
+    let p = plan_from_value(&scoped(serde_json::json!({})), "").unwrap();
+    assert!(!p.has_scope());
+    assert_eq!(p.side_effects_or_none(), vec![SideEffect::None]);
+    assert!(!render_plan_section(&p).contains("## Scope"));
+    let json = serde_json::to_string(&p).unwrap();
+    assert!(!json.contains("intent") && !json.contains("side_effects"));
+}
+
+#[test]
+fn scope_fields_parse_render_and_round_trip() {
+    let v = scoped(serde_json::json!({
+        "intent": "Quick_Test", "side_effects": ["real_send", "none", "real_send"],
+        "max_actions": 1, "report": "minimal"}));
+    let p = plan_from_value(&v, "").unwrap();
+    assert_eq!(p.intent, Some(Intent::QuickTest));
+    assert_eq!(p.side_effects, vec![SideEffect::RealSend]);
+    assert_eq!(p.max_actions, Some(1));
+    assert_eq!(p.report, Some(ReportLevel::Minimal));
+    let body = render_plan_section(&p);
+    assert!(body.contains("## Scope"), "{body}");
+    assert!(body.contains("- Intent: quick_test\n"));
+    assert!(body.contains("- Side effects allowed: real_send\n"));
+    assert!(body.contains("- Max actions: 1 "));
+    assert!(body.contains("- Report: minimal\n"));
+    assert!(body.contains("Quick test: do only the test itself"));
+    // plan.json round trip
+    let dir = tempfile::tempdir().unwrap();
+    write_plan(dir.path(), &p).unwrap();
+    assert_eq!(load_plan(dir.path()), Some(p));
+    // Other intents do not get the quick-test line; a lone `none` is the default.
+    let q = plan_from_value(
+        &scoped(serde_json::json!({"intent": "investigate", "side_effects": "none"})),
+        "",
+    )
+    .unwrap();
+    assert!(q.side_effects.is_empty());
+    let body = render_plan_section(&q);
+    assert!(body.contains("- Side effects allowed: none\n"));
+    assert!(!body.contains("Quick test"));
+}
+
+#[test]
+fn invalid_scope_values_name_the_field_and_choices() {
+    for (extra, needle) in [
+        (
+            serde_json::json!({"intent": "fast"}),
+            "`intent` must be one of `quick_test`",
+        ),
+        (
+            serde_json::json!({"intent": 3}),
+            "`intent` must be a string",
+        ),
+        (
+            serde_json::json!({"report": "huge"}),
+            "`report` must be one of `minimal`",
+        ),
+        (
+            serde_json::json!({"max_actions": -1}),
+            "`max_actions` must be a non-negative integer",
+        ),
+        (
+            serde_json::json!({"max_actions": "2"}),
+            "`max_actions` must be a non-negative integer",
+        ),
+        (
+            serde_json::json!({"side_effects": ["email"]}),
+            "`side_effects` entries must be among `none`",
+        ),
+        (
+            serde_json::json!({"side_effects": 7}),
+            "`side_effects` must be an array",
+        ),
+    ] {
+        let err = plan_from_value(&scoped(extra.clone()), "").unwrap_err();
+        assert!(err.contains(needle), "{extra}: {err}");
+    }
+    let err = plan_from_value(&scoped(serde_json::json!({"intent": "x"})), "tasks[1]").unwrap_err();
+    assert!(err.starts_with("`tasks[1].intent`"), "{err}");
 }

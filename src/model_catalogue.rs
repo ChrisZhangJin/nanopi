@@ -34,7 +34,7 @@ use crate::models::{ModelInfo, ModelTags, Tags};
 
 /// One entry as it appears on disk. Mirrors [`ModelInfo`], but owned —
 /// the file is read at runtime, so these cannot be `&'static str`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OwnedModel {
     pub id: String,
     pub vendor: String,
@@ -153,6 +153,14 @@ fn merge_parts(
                         tools: fields.tools.or(previous.tools),
                         reasoning: fields.reasoning.or(previous.reasoning),
                         max_output: fields.max_output.filter(|v| *v > 0).or(previous.max_output),
+                        price_in: fields
+                            .price_in
+                            .filter(|v| v.is_finite() && *v >= 0.0)
+                            .or(previous.price_in),
+                        price_out: fields
+                            .price_out
+                            .filter(|v| v.is_finite() && *v >= 0.0)
+                            .or(previous.price_out),
                         tags: tags.or(previous.tags),
                     },
                 },
@@ -179,6 +187,8 @@ fn to_owned(models: &[ModelInfo]) -> Vec<OwnedModel> {
                 tools: m.metadata.tools,
                 reasoning: m.metadata.reasoning,
                 max_output: m.metadata.max_output,
+                price_in: m.metadata.price_in,
+                price_out: m.metadata.price_out,
                 tags: m
                     .metadata
                     .tags

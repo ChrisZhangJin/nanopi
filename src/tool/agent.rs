@@ -443,6 +443,10 @@ impl Tool for AgentTool {
         // removed below whenever a profile routes workers, and an explicit
         // `model` is then refused, so the LLM never chooses worker models.
         let model = json!({"type":"string", "description":"optional: model id; must be served by the active provider; defaults to yours."});
+        let intent = json!({"type": "string", "enum": ["quick_test", "find_examples", "investigate", "implement"], "description": "optional: what the user asked for. `quick_test`: the brief keeps only the test itself, the safety limits and the necessary output. Controls task scope only, never routing."});
+        let side_effects = json!({"type": "array", "items": {"type": "string", "enum": ["none", "real_send", "purchase", "deploy"]}, "description": "optional: the largest external impact the task may have; default none. Only what the user explicitly asked for."});
+        let max_actions = json!({"type": "integer", "minimum": 0, "description": "optional: most external actions (real sends, paid calls) the agent may take; it stops and reports when reached."});
+        let report = json!({"type": "string", "enum": ["minimal", "evidence", "full"], "description": "optional: report detail. minimal: result, exit code and one key piece of evidence."});
         let goals_schema = json!({
             "type": "array",
             "description": "required: the agent's 1-2 goals, each with how its result is accepted. More than 2 goals: split into several tasks (chain or parallel).",
@@ -569,6 +573,10 @@ impl Tool for AgentTool {
                         "description": "optional: the agent's name, shown to the user in place of its id: pick the one that suits the task from this session's agent names in your instructions; never reuse one."
                     },
                     "goals": goals_schema,
+                    "intent": intent,
+                    "side_effects": side_effects,
+                    "max_actions": max_actions,
+                    "report": report,
                     "plan": plan_schema,
                     "isolation": {
                         "type": "string",
@@ -592,6 +600,10 @@ impl Tool for AgentTool {
                                 "tools": {"type": "array", "items": {"type": "string"}, "description": "optional: exactly these tools (by name); `agent` is never allowed. `step_done` is automatic; do not list it."},
                                 "model": model,
                                 "goals": goals_schema,
+                    "intent": intent,
+                    "side_effects": side_effects,
+                    "max_actions": max_actions,
+                    "report": report,
                                 "plan": plan_schema,
                                 "description": {"type": "string", "description": "optional: short label (aim for 3-6 words; may be truncated if longer), shown in listings."},
                                 "name": {"type": "string", "description": "optional: the agent's name, shown to the user in place of its id: pick the one that suits the task from this session's agent names in your instructions; never reuse one."},
@@ -615,6 +627,10 @@ impl Tool for AgentTool {
                                 "tools": {"type": "array", "items": {"type": "string"}, "description": "optional: exactly these tools (by name); `agent` is never allowed. `step_done` is automatic; do not list it."},
                                 "model": model,
                                 "goals": goals_schema,
+                    "intent": intent,
+                    "side_effects": side_effects,
+                    "max_actions": max_actions,
+                    "report": report,
                                 "plan": plan_schema,
                                 "description": {"type": "string", "description": "optional: short label (aim for 3-6 words; may be truncated if longer), shown in listings."},
                                 "name": {"type": "string", "description": "optional: the agent's name, shown to the user in place of its id: pick the one that suits the task from this session's agent names in your instructions; never reuse one."},

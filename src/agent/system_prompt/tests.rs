@@ -495,3 +495,28 @@ fn orchestrator_prompt_states_tool_restriction() {
         "must contain the cwd line: {p}"
     );
 }
+
+/// Design §8.1: the orchestrator sets the scope fields and keeps a
+/// `quick_test` brief to the test, the safety limits and the output.
+#[test]
+fn orchestrator_prompt_has_scope_rules() {
+    let p = build_orchestrator(&PathBuf::from("/tmp"), &orchestrator_tools());
+    for phrase in [
+        "`intent`",
+        "`side_effects`",
+        "`max_actions`",
+        "`report`",
+        "never more than the user explicitly asked for",
+        "the brief keeps only the test itself, the safety limits and the necessary output",
+        "no extra database/log investigation, coverage statistics or full diagnosis unless the user asked",
+        "the goal must not grow",
+    ] {
+        assert!(
+            p.split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .contains(phrase),
+            "missing {phrase:?}"
+        );
+    }
+}

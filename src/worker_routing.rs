@@ -516,6 +516,11 @@ impl WorkerRouting {
                     w_fail,
                     n: n.min(u32::MAX as u64) as u32,
                     cost_score: m.tags.cost.map_or(3.0, f64::from),
+                    price: m
+                        .tags
+                        .price_in
+                        .zip(m.tags.price_out)
+                        .map(|(i, o)| (f64::from(i), f64::from(o))),
                     mean_tokens: row.and_then(|o| measured(o.avg_tokens)),
                     mean_ms: row
                         .and_then(|o| measured(o.avg_duration_ms))
@@ -807,6 +812,9 @@ pub struct CandidateInput {
     pub n: u32,
     /// Catalogue cost score 1–5; 3 when unknown.
     pub cost_score: f64,
+    /// Catalogue list price `(input, output)`, USD per million tokens;
+    /// `None` when the model has none (then `cost_score` stands in).
+    pub price: Option<(f64, f64)>,
     pub mean_tokens: Option<f64>,
     pub mean_ms: Option<f64>,
     /// Running/queued workers on this model ÷ account concurrency, in [0,1].
@@ -894,6 +902,29 @@ fn weights(pref: WorkPreference) -> (f64, f64) {
     }
 }
 
+/// Share of a task's tokens estimated to be output; the rest is input.
+pub const OUTPUT_TOKEN_SHARE: f64 = 0.15;
+
+/// Blended USD per million tokens a catalogue `cost` score 1–5 stands for
+/// when it has to be compared with real prices (only used when some
+/// candidates are priced and others are not).
+const COST_SCORE_USD_PER_MTOK: [f64; 5] = [0.3, 1.0, 3.0, 8.0, 20.0];
+
+/// [`COST_SCORE_USD_PER_MTOK`] for a (possibly fractional) score.
+fn cost_score_usd(score: f64) -> f64 {
+    let x = (score.clamp(1.0, 5.0) - 1.0).min(3.999_999);
+    let (i, frac) = (x.floor() as usize, x.fract());
+    COST_SCORE_USD_PER_MTOK[i] * (1.0 - frac) + COST_SCORE_USD_PER_MTOK[i + 1] * frac
+}
+
+/// Estimated USD cost of the task on `c`: `price_in × input tokens +
+/// price_out × output tokens` over `tokens` total (split by
+/// [`OUTPUT_TOKEN_SHARE`]).
+fn priced_cost(price: (f64, f64), tokens: f64) -> f64 {
+    let (pin, pout) = price;
+    (pin * tokens * (1.0 - OUTPUT_TOKEN_SHARE) + pout * tokens * OUTPUT_TOKEN_SHARE) / 1e6
+}
+
 /// Min-max normalise the known values to [0,1]; unknowns get `unknown`.
 /// With a single known value (or all equal) the known ones are 0.
 fn normalise(values: &[Option<f64>], unknown: f64) -> Vec<f64> {
@@ -933,9 +964,23 @@ pub fn score_candidates(
     } else {
         known_tokens.iter().sum::<f64>() / known_tokens.len() as f64
     };
+    // Priced candidates cost `price × estimated tokens` in USD. Without any
+    // price this is the old `cost_score × tokens`; when only some are priced,
+    // the others' score is mapped to a USD-equivalent so both compare.
+    let any_priced = inputs.iter().any(|c| c.price.is_some());
     let raw_cost: Vec<Option<f64>> = inputs
         .iter()
-        .map(|c| Some(c.cost_score * c.mean_tokens.unwrap_or(avg_tokens)))
+        .map(|c| {
+            let tokens = c.mean_tokens.unwrap_or(avg_tokens);
+            Some(match c.price {
+                Some(price) => priced_cost(price, tokens),
+                None if any_priced => {
+                    priced_cost((cost_score_usd(c.cost_score), 0.0), tokens)
+                        / (1.0 - OUTPUT_TOKEN_SHARE)
+                }
+                None => c.cost_score * tokens,
+            })
+        })
         .collect();
     let cost = normalise(&raw_cost, 0.0);
     let time = normalise(&inputs.iter().map(|c| c.mean_ms).collect::<Vec<_>>(), 0.5);
