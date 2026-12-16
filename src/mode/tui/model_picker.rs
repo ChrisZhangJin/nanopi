@@ -44,8 +44,7 @@ pub(super) async fn open_model_picker(
                             ""
                         };
                         let unavailable =
-                            crate::config::disabled_model(&cfg.disabled_models, id, &m.id)
-                                .or_else(|| crate::account_gate::disabled_reason(account, &m.id))
+                            crate::profile::link::disabled_in(&home, id, &m.id)
                                 .map(|_| " · disabled".to_string())
                                 .or_else(|| {
                                     health
@@ -201,12 +200,10 @@ pub(super) fn picked_endpoint(
         }
     };
     let mut ep = store.resolve_model(&reference, &app.account_id, |k| std::env::var(k).ok())?;
-    // Globally disabled accounts/models (accounts.toml) cannot be switched to.
-    if let Some(why) = store
-        .accounts()
-        .get(&ep.account_id)
-        .and_then(|acc| crate::account_gate::disabled_reason(acc, &ep.model))
-    {
+    // Globally disabled accounts/models (accounts.toml) cannot be switched
+    // to, through the shared On/Off candidate filter.
+    let home = crate::paths::nanopi_home().ok_or("cannot resolve ~/.nanopi")?;
+    if let Some(why) = crate::profile::link::disabled_in(&home, &ep.account_id, &ep.model) {
         return Err(format!(
             "{}: {why} in accounts.toml",
             crate::worker_routing::model_label(&ep.account_id, &ep.model)

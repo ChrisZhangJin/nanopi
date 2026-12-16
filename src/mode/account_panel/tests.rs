@@ -49,6 +49,7 @@ pub(crate) fn render(p: &AccountPanel, w: u16, h: u16) -> String {
 
 fn open_quota(p: &mut AccountPanel) {
     p.handle_key(key(KeyCode::Enter)); // expand model
+    p.handle_key(key(KeyCode::Down)); // select On/Off
     p.handle_key(key(KeyCode::Down)); // select Quota
     p.handle_key(key(KeyCode::Enter)); // edit Quota
 }
@@ -358,19 +359,24 @@ fn model_tree_follows_visible_rows_and_backs_out_one_level() {
     let second = p.models[1].id.clone();
     press(&mut p, KeyCode::Right);
     selected(&p, &first);
-    let expanded = render(&p, 80, 10);
-    assert!(expanded.contains("Quota: unlimited / month") && expanded.contains("Tags: none"));
+    let expanded = render(&p, 80, 12);
+    assert!(
+        expanded.contains("On/Off: on")
+            && expanded.contains("Quota: unlimited / month")
+            && expanded.contains("Tags: none")
+    );
     assert!(p.edit.is_none() && p.tag_edit.is_none());
-    for text in ["Quota:", "Tags:", &second] {
+    for text in ["On/Off:", "Quota:", "Tags:", &second] {
         press(&mut p, KeyCode::Down);
         selected(&p, text);
     }
     press(&mut p, KeyCode::Enter); // another model can remain expanded
     assert_eq!(p.expanded_models.len(), 2);
-    for text in ["Tags:", "Quota:", &first] {
+    for text in ["Tags:", "Quota:", "On/Off:", &first] {
         press(&mut p, KeyCode::Up);
         selected(&p, text);
     }
+    press(&mut p, KeyCode::Down);
     press(&mut p, KeyCode::Down);
     press(&mut p, KeyCode::Right); // edit Quota
     assert!(p.edit.is_some());
@@ -432,11 +438,18 @@ fn models_tab_lists_chat_models_and_edits_the_quota() {
         text.contains("20M") && text.contains("week") && text.contains("0 / 20M"),
         "{text}"
     );
-    // Space toggles the model off.
+    // Space on the On/Off row toggles the model off.
+    p.handle_key(key(KeyCode::Up)); // Quota → On/Off
+    p.handle_key(key(KeyCode::Up)); // On/Off → model row
+    assert_eq!(p.model_setting, None);
     assert_eq!(p.handle_key(key(KeyCode::Char(' '))), PanelEvent::Changed);
     assert!(!AccountStore::load_in(dir.path()).unwrap().accounts()["office"].model_enabled(&model));
-    // Bad input shows an error and keeps the edit open; Esc cancels.
-    p.handle_key(key(KeyCode::Enter));
+    assert_eq!(p.model_setting, None);
+    // Reopen the Quota editor: Enter on Quota row.
+    p.handle_key(key(KeyCode::Enter)); // expand the model again
+    p.handle_key(key(KeyCode::Down)); // On/Off
+    p.handle_key(key(KeyCode::Down)); // Quota
+    p.handle_key(key(KeyCode::Enter)); // edit Quota
     for _ in 0..4 {
         p.handle_key(key(KeyCode::Backspace));
     }
@@ -646,6 +659,7 @@ fn model_tags_are_added_saved_and_removed() {
     p.handle_key(key(KeyCode::Enter));
     p.handle_key(key(KeyCode::Down));
     p.handle_key(key(KeyCode::Down));
+    p.handle_key(key(KeyCode::Down));
     p.handle_key(key(KeyCode::Right));
     assert!(p.tag_edit.is_some());
     typ(&mut p, "SMS test");
@@ -688,4 +702,171 @@ fn model_tags_are_added_saved_and_removed() {
     assert_eq!(p.focus, Focus::Content);
     assert!(tags(&dir).is_empty());
     assert!(render(&p, 120, 22).contains("Tags: none"));
+}
+
+/// A fixture home with an `office` account and a `work` profile that
+/// references `office/lead` as orchestrator, worker default and pool
+/// member, plus `office/other` only as a pool member.
+fn linked_fixture() -> (tempfile::TempDir, AccountPanel) {
+    let (dir, p) = fixture();
+    std::fs::write(
+        crate::profile::create_in(dir.path(), "work", None).unwrap(),
+        "[orchestrator]\nmodel = \"office/gpt-4.1\"\n\n[workers]\ndefault = \"office/gpt-4.1\"\npool = [\"office/gpt-4.1\", \"office/glm-5\"]\n",
+    )
+    .unwrap();
+    (dir, p)
+}
+
+/// T2-1a via the panel: Space on the expanded On/Off row clears the
+/// orchestrator and worker default fields in `work` and removes only the
+/// pool member; the note names what changed.
+#[test]
+fn t2_1a_panel_toggle_off_clears_main_fields_and_names_them_in_the_note() {
+    let (dir, mut p) = linked_fixture();
+    typ(&mut p, "2");
+    p.handle_key(key(KeyCode::Right));
+    p.handle_key(key(KeyCode::Enter)); // expand gpt-4.1
+    p.handle_key(key(KeyCode::Down)); // On/Off row
+    assert_eq!(p.model_setting, Some(ModelSetting::OnOff));
+    assert_eq!(p.handle_key(key(KeyCode::Char(' '))), PanelEvent::Changed);
+    let work = crate::config::load_profile_config(
+        &crate::profile::config_path_in(dir.path(), "work"),
+    )
+    .unwrap();
+    assert_eq!(work.orchestrator.as_ref().and_then(|o| o.model.as_ref()), None);
+    assert_eq!(
+        work.workers.as_ref().and_then(|w| w.default.as_ref()).map(|m| m.to_string()),
+        None
+    );
+    let pool: Vec<String> = work
+        .workers
+        .as_ref()
+        .and_then(|w| w.pool.as_ref())
+        .map(|pool| pool.iter().map(|m| m.to_string()).collect())
+        .unwrap();
+    assert_eq!(pool, ["office/glm-5"], "only the member was removed");
+    // The note names the cleared fields and the re-pick path.
+    let note = p.note.clone().unwrap();
+    assert!(note.contains("gpt-4.1 off"), "{note}");
+    assert!(note.contains("orchestrator model cleared"), "{note}");
+    assert!(note.contains("worker default cleared"), "{note}");
+    assert!(note.contains("1 worker pool member removed"), "{note}");
+    assert!(note.contains("pick a new one with /profile"), "{note}");
+    // Space again: back On, references stay cleared (T2-3 via the panel).
+    assert_eq!(p.handle_key(key(KeyCode::Char(' '))), PanelEvent::Changed);
+    let note = p.note.clone().unwrap();
+    assert!(note.contains("gpt-4.1 enabled"), "{note}");
+    let work = crate::config::load_profile_config(
+        &crate::profile::config_path_in(dir.path(), "work"),
+    )
+    .unwrap();
+    assert_eq!(work.orchestrator.as_ref().and_then(|o| o.model.as_ref()), None);
+}
+
+/// T2-1b via the panel: switching a pool-only member off removes just
+/// that member; the main fields of the other model survive.
+#[test]
+fn t2_1b_panel_toggle_removes_only_the_referenced_pool_member() {
+    let (dir, mut p) = linked_fixture();
+    typ(&mut p, "2");
+    p.handle_key(key(KeyCode::Right));
+    // Move to the second model (glm-5, pool member only).
+    p.handle_key(key(KeyCode::Down));
+    let model = p.models[p.model_cursor].id.clone();
+    assert_eq!(model, "glm-5");
+    p.handle_key(key(KeyCode::Enter)); // expand
+    p.handle_key(key(KeyCode::Down)); // On/Off
+    assert_eq!(p.handle_key(key(KeyCode::Char(' '))), PanelEvent::Changed);
+    let work = crate::config::load_profile_config(
+        &crate::profile::config_path_in(dir.path(), "work"),
+    )
+    .unwrap();
+    assert_eq!(
+        work.orchestrator.as_ref().and_then(|o| o.model.as_ref()).map(|m| m.to_string()),
+        Some("office/gpt-4.1".into()),
+        "main fields of the other model survive"
+    );
+    let pool: Vec<String> = work
+        .workers
+        .as_ref()
+        .and_then(|w| w.pool.as_ref())
+        .map(|pool| pool.iter().map(|m| m.to_string()).collect())
+        .unwrap();
+    assert_eq!(pool, ["office/gpt-4.1"]);
+    let note = p.note.clone().unwrap();
+    assert!(note.contains("1 worker pool member removed"), "{note}");
+    assert!(
+        !note.contains("orchestrator model cleared"),
+        "orchestrator untouched: {note}"
+    );
+}
+
+/// T2-2 via the panel: after the toggle the note says the model is off
+/// and the row renders "off" with the hidden-in-picker hint.
+#[test]
+fn t2_2_panel_renders_the_off_state_and_hint() {
+    let (_dir, mut p) = linked_fixture();
+    typ(&mut p, "2");
+    p.handle_key(key(KeyCode::Right));
+    p.handle_key(key(KeyCode::Enter));
+    p.handle_key(key(KeyCode::Down));
+    assert_eq!(p.handle_key(key(KeyCode::Char(' '))), PanelEvent::Changed);
+    let text = render(&p, 120, 24);
+    assert!(text.contains("On/Off: off"), "{text}");
+    assert!(text.contains("(off: hidden in /profile & /model)"), "{text}");
+    // On again: the hint is gone.
+    assert_eq!(p.handle_key(key(KeyCode::Char(' '))), PanelEvent::Changed);
+    let text = render(&p, 120, 24);
+    assert!(text.contains("On/Off: on"), "{text}");
+    assert!(!text.contains("hidden in /profile"), "{text}");
+}
+
+/// T2-3 via the panel is covered by
+/// `t2_1a_panel_toggle_off_clears_main_fields_and_names_them_in_the_note`
+/// (the second Space re-enables and the profile stays cleared); here the
+/// no-reference case: an Off model no profile referenced still saves.
+#[test]
+fn t2_3_panel_toggle_without_references_says_so_and_still_saves() {
+    let (dir, mut p) = fixture();
+    typ(&mut p, "2");
+    p.handle_key(key(KeyCode::Right));
+    p.handle_key(key(KeyCode::Enter));
+    p.handle_key(key(KeyCode::Down));
+    assert_eq!(p.handle_key(key(KeyCode::Char(' '))), PanelEvent::Changed);
+    let note = p.note.clone().unwrap();
+    assert!(
+        note.contains("no profile referenced it"),
+        "{note}"
+    );
+    assert!(
+        !crate::account::AccountStore::load_in(dir.path())
+            .unwrap()
+            .accounts()["office"]
+            .model_enabled(&p.models[p.model_cursor].id),
+        "the switch itself was saved"
+    );
+}
+
+/// The expanded tree (On/Off, Quota, Tags rows) renders without panic at
+/// narrow widths where the model name is truncated.
+#[test]
+fn narrow_lists_render_the_tree_without_panic() {
+    let (_dir, mut p) = linked_fixture();
+    typ(&mut p, "2");
+    p.handle_key(key(KeyCode::Right));
+    p.handle_key(key(KeyCode::Enter));
+    p.handle_key(key(KeyCode::Down));
+    p.handle_key(key(KeyCode::Down));
+    p.handle_key(key(KeyCode::Down));
+    for w in [8u16, 10, 16, 24, 34, 48, 80, 200] {
+        let text = render(&p, w, 24);
+        assert!(!text.is_empty(), "w={w}");
+    }
+    // The cursor sits on the last settings row; every line stays within
+    // the width it was rendered at.
+    let (lines, cursor) = p.model_lines(16);
+    assert!(cursor.is_some());
+    for line in &lines {
+        assert!(line.width() <= 16 || line.to_string().contains("known:"), "{}", line);
+    }
 }

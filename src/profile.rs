@@ -39,6 +39,167 @@ use std::sync::RwLock;
 
 use crate::config::Config;
 
+/// Model On/Off (`/account` → Models) ↔ Profile link.
+///
+/// `disabled_in` is the shared candidate filter: a model switched off in
+/// `accounts.toml` (or whose whole account is off) never appears as an
+/// orchestrator/worker candidate in `/profile` or `/model`, wherever
+/// candidates are listed. `sweep_all_in` runs when a model is switched
+/// off: profiles referencing it are cleaned in place, keeping every other
+/// key, comment and the formatting. Per the confirmed decision the
+/// orchestrator/worker default field is emptied (the user re-picks in
+/// `/profile`; no automatic replacement), only the matching entry is
+/// removed from the worker pool (the pool keeps the rest), and nothing
+/// records the old reference — setting the model back to On does not
+/// restore it. Running sessions are not hot-switched; they pick the
+/// change up like any other `/profile` refresh.
+pub mod link {
+    use std::path::Path;
+
+    /// Why `account/model` is not a routing candidate, or `None` when it
+    /// is enabled. `Err`-shaped store problems count as enabled so a
+    /// read hiccup never empties a picker.
+    pub fn disabled_in(home: &Path, account: &str, model: &str) -> Option<String> {
+        let store = crate::account::AccountStore::load_in(home).ok()?;
+        let a = store.accounts().get(account)?;
+        crate::account_gate::disabled_reason(a, model)
+    }
+
+    /// What a sweep changed in one profile, for the panel note.
+    #[derive(Debug, Default, PartialEq, Eq, Clone)]
+    pub struct Swept {
+        /// `[orchestrator] model` was cleared.
+        pub orchestrator_cleared: bool,
+        /// `[workers] default` was cleared.
+        pub worker_default_cleared: bool,
+        /// Removed entries from `[workers] pool`.
+        pub pool_removed: usize,
+    }
+
+    impl Swept {
+        /// The human-readable summary, `None` when nothing changed.
+        pub fn phrase(&self) -> Option<String> {
+            let mut what: Vec<String> = Vec::new();
+            if self.orchestrator_cleared {
+                what.push("orchestrator model cleared (pick a new one with /profile)".into());
+            }
+            if self.worker_default_cleared {
+                what.push("worker default cleared (pick a new one with /profile)".into());
+            }
+            if self.pool_removed > 0 {
+                what.push(format!(
+                    "{} worker pool member{} removed",
+                    self.pool_removed,
+                    if self.pool_removed == 1 { "" } else { "s" }
+                ));
+            }
+            (!what.is_empty()).then(|| what.join(", "))
+        }
+    }
+
+    /// Remove every reference to `account/model` from profile `name`'s
+    /// saved config, in place. Returns what changed; `Ok(None)` means the
+    /// profile does not exist. Only explicit `account/model` references
+    /// are swept; a legacy profile's bare top-level `model` (which has no
+    /// account to compare) is left alone. `toml_edit` keeps the rest of
+    /// the file byte-for-byte and the result is parsed back before it is
+    /// written, so a half-written config can never replace it.
+    fn sweep_off_models_in(
+        home: &Path,
+        name: &str,
+        matches: impl Fn(&str, &str) -> bool,
+    ) -> Result<Option<Swept>, String> {
+        if !crate::profile::exists_in(home, name) {
+            return Ok(None);
+        }
+        let path = crate::profile::config_path_in(home, name);
+        let original = match std::fs::read_to_string(&path) {
+            Ok(body) => body,
+            // `default` with no config.toml: built-in defaults, nothing to sweep.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+        };
+        let mut doc = original
+            .parse::<toml_edit::DocumentMut>()
+            .map_err(|_| format!("invalid TOML in {}", path.display()))?;
+        let mut swept = Swept::default();
+        let mut changed = false;
+        let hit = |s: &str| {
+            s.parse::<crate::account::ModelRef>()
+                .is_ok_and(|r| matches(r.account_or(""), r.model()))
+        };
+        let clear_str_key = |table: &mut dyn toml_edit::TableLike, key: &str, flag: &mut bool| {
+                let matched = table
+                    .get(key)
+                    .and_then(toml_edit::Item::as_value)
+                    .and_then(toml_edit::Value::as_str)
+                    .is_some_and(hit);
+                if matched {
+                    table.remove(key);
+                    *flag = true;
+                }
+                matched
+            };
+        if let Some(orch) = doc
+            .get_mut("orchestrator")
+            .and_then(toml_edit::Item::as_table_like_mut)
+        {
+            changed |= clear_str_key(orch, "model", &mut swept.orchestrator_cleared);
+        }
+        if let Some(workers) = doc
+            .get_mut("workers")
+            .and_then(toml_edit::Item::as_table_like_mut)
+        {
+            changed |= clear_str_key(workers, "default", &mut swept.worker_default_cleared);
+            if let Some(arr) = workers
+                .get_mut("pool")
+                .and_then(toml_edit::Item::as_value_mut)
+                .and_then(toml_edit::Value::as_array_mut)
+            {
+                let before = arr.len();
+                arr.retain(|v| v.as_str().is_none_or(|s| !hit(s)));
+                swept.pool_removed = before - arr.len();
+                changed |= swept.pool_removed > 0;
+            }
+        }
+        if !changed {
+            return Ok(Some(Swept::default()));
+        }
+        let updated = doc.to_string();
+        toml::from_str::<crate::config::Config>(&updated)
+            .map_err(|_| format!("invalid configuration for profile `{name}`"))?;
+        std::fs::write(&path, &updated)
+            .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        Ok(Some(swept))
+    }
+
+    /// Every off-switch cleanup for one `account`/`model` across all
+    /// profiles of `home`, under the accounts write lock. Returns one
+    /// note line per affected profile: `work: orchestrator model cleared
+    /// (pick a new one with /profile), 1 worker pool member removed`.
+    /// Only explicit `account/model` references are swept: a bare
+    /// reference belongs to the profile's implicit account, which is a
+    /// different model even when the id matches. A failing profile write
+    /// aborts the whole sweep so the panel can show the error; earlier
+    /// profiles stay cleaned.
+    pub fn sweep_all_in(home: &Path, account: &str, model: &str) -> Result<Vec<String>, String> {
+        let _lock = crate::migration::lock_accounts(home)
+            .map_err(|e| format!("cannot lock the nanopi home: {e}"))?;
+        let matches = |a: &str, m: &str| a == account && m == model;
+        let mut out = Vec::new();
+        for name in crate::profile::list_in(home) {
+            let swept = match sweep_off_models_in(home, &name, matches)? {
+                Some(s) => s,
+                None => continue,
+            };
+            if let Some(phrase) = swept.phrase() {
+                out.push(format!("{name}: {phrase}"));
+            }
+        }
+        Ok(out)
+    }
+}
+
 /// The profile backed by the legacy `config.toml`.
 pub const DEFAULT: &str = "default";
 
