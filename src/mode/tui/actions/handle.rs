@@ -217,6 +217,16 @@ pub(in crate::mode::tui) async fn handle_action(
                 p.view.scroll(pages);
             }
         }
+        KeyAction::ScrollAgentPanelLines(rows) => {
+            if let Some(p) = app.agent_panel.as_mut() {
+                p.view.scroll_rows(rows);
+            }
+        }
+        KeyAction::CyclePanelTab(delta) => {
+            if let Some(p) = app.agent_panel.as_mut() {
+                p.view.cycle_tab(delta);
+            }
+        }
         KeyAction::ScrollAgentPanelTop => {
             if let Some(p) = app.agent_panel.as_mut() {
                 p.view.scroll_to_top();

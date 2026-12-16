@@ -271,7 +271,8 @@ fn panel_switches_between_the_activity_and_timeline_tabs() {
     );
 
     assert_eq!(v.switch_tab(), Tab::Timeline);
-    let timeline = draw_text(&v, area);
+    let tall = Rect::new(0, 0, 100, 30);
+    let timeline = draw_text(&v, tall);
     assert!(timeline.contains("where the time went"), "{timeline}");
     assert!(timeline.contains("reconciled"), "{timeline}");
     assert!(timeline.contains("tools"), "{timeline}");
@@ -280,14 +281,13 @@ fn panel_switches_between_the_activity_and_timeline_tabs() {
         !timeline.contains("step 2"),
         "the transcript is not shown here: {timeline}"
     );
-
-    // The drill-down level lists the tool groups and the longest spans.
-    assert_eq!(v.switch_tab(), Tab::TimelineDetail);
-    let detail = draw_text(&v, area);
+    // The drill-down detail (tool groups, longest spans, counts) is part
+    // of this one page: there is no second timeline view any more (T3-2).
     assert!(
-        detail.contains("longest spans") && detail.contains("bash #1"),
-        "{detail}"
+        timeline.contains("longest spans") && timeline.contains("bash #1"),
+        "{timeline}"
     );
+    assert!(timeline.contains("counts"), "{timeline}");
 
     // ... and the cycle returns to the brief.
     assert_eq!(v.switch_tab(), Tab::Brief);
@@ -337,7 +337,7 @@ fn panel_follows_the_transcript_and_says_it_is_read_only() {
     draw_panel(&mut buf, area, &v, Instant::now(), &ctx());
     assert!(!text(&buf, area).contains("step 29"));
     v.scroll(-5);
-    assert_eq!(v.pages_up(), 0);
+    assert_eq!(v.rows_up(), 0);
 }
 
 #[test]
@@ -383,16 +383,17 @@ fn scrolling_up_is_capped_at_the_top() {
     write_steps(&t, 15);
     let mut v = PanelView::new(&entry(dir.path(), AgentState::Running), None);
     to_tab(&mut v, Tab::Activity);
-    // 8 rows minus 2 borders = 6 visible: 30 rows give 4 pages above the tail.
+    // 8 rows minus 2 borders and the tab bar = 5 visible: 15 replies,
+    // 30 rows give 25 rows above the tail.
     let area = Rect::new(0, 0, 50, 8);
     draw_panel(&mut Buffer::empty(area), area, &v, Instant::now(), &ctx());
     v.scroll(50);
-    assert_eq!(v.pages_up(), 4);
+    assert_eq!(v.rows_up(), 25, "capped at the top");
     let mut buf = Buffer::empty(area);
     draw_panel(&mut buf, area, &v, Instant::now(), &ctx());
     assert!(text(&buf, area).contains("step 0"), "the top is reachable");
     v.scroll(-1);
-    assert_eq!(v.pages_up(), 3, "one PgDn moves one page");
+    assert_eq!(v.rows_up(), 20, "one PgDn moves one page (5 rows)");
 }
 
 /// While scrolled up, new output from the agent does not move the view.
@@ -749,7 +750,7 @@ fn the_bottom_hint_names_the_paging_keys() {
 
     v.scroll(1);
     let s = draw_text(&v, area);
-    assert!(s.contains("page(s)"), "{s}");
+    assert!(s.contains("row(s)"), "{s}");
     assert!(s.contains("Shift+↓"), "{s}");
     assert!(s.contains("Home top"), "{s}");
     assert!(s.contains("Tab: dialog"), "{s}");
@@ -890,4 +891,135 @@ fn the_title_shows_the_position_among_agents() {
     assert!(t.contains("a1"), "{t}");
     assert_eq!(panel_title(&v, now, Some((1, 1))), title(&v, now));
     assert_eq!(panel_title(&v, now, None), title(&v, now));
+}
+
+// ── todo-0.19.1 item 2: tab bar, one timeline, arrow navigation ────
+
+/// T3-1a: the tab bar is resident on every view — all four views named on
+/// one row above the content, the current one bracketed and bold (text as
+/// well as colour), the others plain.
+#[test]
+fn t3_1a_the_tab_bar_names_every_view_and_highlights_the_current_one() {
+    let dir = tempfile::tempdir().unwrap();
+    write_brief(dir.path(), "do the thing");
+    std::fs::write(dir.path().join("transcript.jsonl"), "").unwrap();
+    let mut v = PanelView::new(&entry(dir.path(), AgentState::Running), None);
+    let area = Rect::new(0, 0, 140, 20);
+    let bar_y = area.y + 1; // the topmost row inside the border
+    for tab in Tab::ALL {
+        v.show_tab(tab);
+        let mut buf = Buffer::empty(area);
+        draw_panel(&mut buf, area, &v, Instant::now(), &ctx());
+        let row: String = (area.x..area.x + area.width)
+            .map(|x| buf[(x, bar_y)].symbol().to_string())
+            .collect();
+        for name in ["brief", "model calls", "dialog", "timeline"] {
+            assert!(row.contains(name), "{tab:?}: {row:?}");
+        }
+        let cur = format!("[{}]", tab.label());
+        let byte = row
+            .find(&cur)
+            .unwrap_or_else(|| panic!("{tab:?}: current tab not bracketed: {row:?}"));
+        // The row string is UTF-8: the border glyph is one column but
+        // three bytes, so byte offsets are not column offsets.
+        let at = row[..byte].chars().count();
+        for i in 0..cur.len() {
+            let x = area.x + (at + i) as u16;
+            let cell = &buf[(x, bar_y)];
+            assert!(
+                cell.modifier.contains(Modifier::BOLD),
+                "{tab:?} i={i} x={x} mod={:?} fg={:?}: {row:?}",
+                cell.modifier,
+                cell.fg
+            );
+        }
+        // A view that is not current is never bold.
+        let other = Tab::ALL.iter().find(|t| **t != tab).unwrap().label();
+        let byte = row
+            .find(other)
+            .unwrap_or_else(|| panic!("{tab:?}: {row:?}"));
+        let at = row[..byte].chars().count();
+        for i in 0..other.len() {
+            let x = area.x + (at + i) as u16;
+            assert!(
+                !buf[(x, bar_y)].modifier.contains(Modifier::BOLD),
+                "{tab:?}: {row:?}"
+            );
+        }
+    }
+}
+
+/// T3-2: the timeline is a single page. The forward cycle (Tab, →) and
+/// the backward cycle (←) each visit the four views once, with exactly
+/// one tab named "timeline" — no separate detail page exists.
+#[test]
+fn t3_2_the_timeline_appears_once_in_the_cycle_both_ways() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("transcript.jsonl"), "").unwrap();
+    let mut v = PanelView::new(&entry(dir.path(), AgentState::Running), None);
+    assert_eq!(v.tab(), Tab::Brief, "the panel opens on the brief");
+    let forward: Vec<Tab> = (0..4).map(|_| v.switch_tab()).collect();
+    assert_eq!(
+        forward,
+        [Tab::ModelCalls, Tab::Activity, Tab::Timeline, Tab::Brief],
+        "one cycle: four views, timeline once"
+    );
+    let backward: Vec<Tab> = (0..4).map(|_| v.cycle_tab(-1)).collect();
+    assert_eq!(
+        backward,
+        [Tab::Timeline, Tab::Activity, Tab::ModelCalls, Tab::Brief],
+        "← walks the same cycle backwards, wrapping"
+    );
+    assert_eq!(
+        v.cycle_tab(1),
+        Tab::ModelCalls,
+        "→ is forward from brief after the backward cycle"
+    );
+    let labels: Vec<&str> = Tab::ALL.iter().map(|t| t.label()).collect();
+    assert_eq!(
+        labels.iter().filter(|l| **l == "timeline").count(),
+        1,
+        "the tab bar names the timeline exactly once: {labels:?}"
+    );
+    assert!(
+        labels.iter().all(|l| *l != "timeline · detail"),
+        "{labels:?}"
+    );
+    assert_eq!(Tab::ALL.len(), 4, "TimelineDetail is gone as a page");
+}
+
+/// A 3-row panel (one content row) keeps the tab bar — the current tab's
+/// name stays visible — and never panics, whatever is pinned, at full and
+/// at abbreviated labels (narrow width, no wrapping).
+#[test]
+fn t3_narrow_panel_keeps_the_tab_bar_and_does_not_panic() {
+    let dir = tempfile::tempdir().unwrap();
+    write_brief(dir.path(), "do the thing");
+    std::fs::write(dir.path().join("transcript.jsonl"), "").unwrap();
+    let mut v = PanelView::new(&entry(dir.path(), AgentState::Running), None);
+    for width in [100u16, 40] {
+        let area = Rect::new(0, 0, width, 3);
+        for tab in Tab::ALL {
+            v.show_tab(tab);
+            for pinned in [false, true] {
+                v.tool_expect = pinned.then(|| "cargo test · 1m12s / expected ~45s".into());
+                v.watch_note = pinned.then(|| "⊙ a1: waiting 50s for response headers".into());
+                let s = draw_text(&v, area);
+                let full = format!("[{}]", tab.label());
+                let short = format!("[{}]", tab.short_label());
+                assert!(
+                    s.contains(&full) || s.contains(&short),
+                    "width={width} {tab:?} pinned={pinned}: {s:?}"
+                );
+                // Every view is named on the one bar row; nothing wraps.
+                let bar: String = s.lines().nth(1).unwrap_or_default().to_string();
+                for t in Tab::ALL {
+                    assert!(
+                        bar.contains(t.label()) || bar.contains(t.short_label()),
+                        "width={width} {tab:?}: {bar:?}"
+                    );
+                }
+            }
+        }
+    }
 }

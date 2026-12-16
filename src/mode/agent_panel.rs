@@ -123,23 +123,41 @@ pub enum Tab {
     ModelCalls,
     /// The transcript as a dialog: prompts, replies and tool cards (label "dialog").
     Activity,
-    /// The post-run timeline: reconciled wall clock, tools, jobs, top spans.
+    /// The post-run timeline: reconciled wall clock, tools, jobs, top spans
+    /// — one page, with the drill-down detail (batches, counts, failed
+    /// tries, span identities) on the same page (todo-0.19.1 item 2).
     Timeline,
-    /// The same, with the drill-down level expanded (groups → spans).
-    TimelineDetail,
 }
 
 impl Tab {
-    /// `brief → model calls → activity → timeline → timeline (detail) →
-    /// brief`: the first `Tab` press opens this agent's per-request
-    /// response page, then the original views in their old order.
+    /// Every view of the panel, in cycle order — also the resident tab bar.
+    pub const ALL: [Tab; 4] = [
+        Self::Brief,
+        Self::ModelCalls,
+        Self::Activity,
+        Self::Timeline,
+    ];
+
+    /// `brief → model calls → activity → timeline → brief`: the first `Tab`
+    /// press opens this agent's per-request response page, then the
+    /// original views in their old order. There is no separate timeline
+    /// detail page (todo-0.19.1 item 2): its content lives on `Timeline`.
     fn next(self) -> Self {
         match self {
             Self::Brief => Self::ModelCalls,
             Self::ModelCalls => Self::Activity,
             Self::Activity => Self::Timeline,
-            Self::Timeline => Self::TimelineDetail,
-            Self::TimelineDetail => Self::Brief,
+            Self::Timeline => Self::Brief,
+        }
+    }
+
+    /// The reverse of [`Self::next`]: ← (the panel's previous page).
+    fn prev(self) -> Self {
+        match self {
+            Self::Brief => Self::Timeline,
+            Self::Timeline => Self::Activity,
+            Self::Activity => Self::ModelCalls,
+            Self::ModelCalls => Self::Brief,
         }
     }
 
@@ -148,13 +166,19 @@ impl Tab {
             Self::Brief => "brief",
             Self::Activity => "dialog",
             Self::Timeline => "timeline",
-            Self::TimelineDetail => "timeline · detail",
             Self::ModelCalls => "model calls",
         }
     }
 
-    fn detail(self) -> bool {
-        self == Self::TimelineDetail
+    /// The label used by the tab bar when the panel is too narrow for the
+    /// full names (no wrapping; the current tab keeps its brackets).
+    fn short_label(self) -> &'static str {
+        match self {
+            Self::Brief => "br",
+            Self::Activity => "dlg",
+            Self::Timeline => "time",
+            Self::ModelCalls => "calls",
+        }
     }
 }
 
@@ -278,12 +302,15 @@ pub struct PanelView {
     /// Timeline tab loader: change check and background rebuild (finding 8).
     timeline: TimelineLoad,
     lines: Vec<CardLine>,
-    /// Pages scrolled up from the bottom; 0 follows the tail.
-    pages_up: std::cell::Cell<usize>,
+    /// Content rows scrolled up from the bottom; 0 follows the tail.
+    up: std::cell::Cell<usize>,
     /// Brief opens at its heading, even if it loads after the first draw.
     at_top: std::cell::Cell<bool>,
-    /// The most pages there are above the tail, as of the last draw.
-    max_pages: std::cell::Cell<usize>,
+    /// The content rows of the last draw: the size of one scroll page.
+    /// 0 before the first draw (then a page scrolls a single row).
+    rows: std::cell::Cell<usize>,
+    /// The most rows there are above the tail, as of the last draw.
+    max_up: std::cell::Cell<usize>,
     /// While scrolled up: the row count the view is anchored to, so new
     /// output from the agent does not move it.
     anchor: std::cell::Cell<Option<usize>>,
@@ -315,9 +342,10 @@ impl PanelView {
             tab: Tab::Brief,
             timeline: TimelineLoad::default(),
             lines: Vec::new(),
-            pages_up: std::cell::Cell::new(0),
+            up: std::cell::Cell::new(0),
             at_top: std::cell::Cell::new(true),
-            max_pages: std::cell::Cell::new(usize::MAX),
+            rows: std::cell::Cell::new(0),
+            max_up: std::cell::Cell::new(usize::MAX),
             anchor: std::cell::Cell::new(None),
             state: entry.state,
             started: entry.started,
@@ -419,7 +447,9 @@ impl PanelView {
             match tab {
                 Tab::Brief => brief_lines(&dir, worker_ended),
                 Tab::ModelCalls => super::model_calls::lines(&dir, worker_ended),
-                _ => super::agent_detail::timeline_lines(&dir, tab.detail(), TIMELINE_WIDTH),
+                // One timeline page (todo-0.19.1 item 2): the drill-down
+                // level is part of it, so the detail never appears twice.
+                _ => super::agent_detail::timeline_lines(&dir, true, TIMELINE_WIDTH),
             }
         };
         match tokio::runtime::Handle::try_current() {
@@ -433,17 +463,29 @@ impl PanelView {
         changed
     }
 
-    /// Cycle the panel: brief → model calls → activity → timeline →
-    /// timeline (detail) → brief (design §5, decision 11). The first press
-    /// opens this agent's per-request response page. Returns the tab now
-    /// shown.
+    /// Cycle the panel forward: brief → model calls → activity → timeline →
+    /// brief (design §5, decision 11; the separate timeline-detail page is
+    /// merged into timeline). The first press opens this agent's
+    /// per-request response page. Returns the tab now shown.
     pub fn switch_tab(&mut self) -> Tab {
         self.show_tab(self.tab.next())
     }
 
+    /// ← / →: step through the tabs backwards (`delta < 0`) or forwards,
+    /// wrapping at either end. Returns the tab now shown.
+    pub fn cycle_tab(&mut self, delta: i32) -> Tab {
+        let tab = if delta < 0 {
+            self.tab.prev()
+        } else {
+            self.tab.next()
+        };
+        self.show_tab(tab)
+    }
+
     /// Show `tab` (Brief starts at its heading; others at the tail).
-    /// Content is reloaded on the next `refresh`. Used by `switch_tab` and when the panel moves to another
-    /// agent while keeping the tab (design §4.12).
+    /// Content is reloaded on the next `refresh`. Used by `switch_tab`,
+    /// `cycle_tab` and when the panel moves to another agent while
+    /// keeping the tab (design §4.12).
     pub fn show_tab(&mut self, tab: Tab) -> Tab {
         self.tab = tab;
         // Both views are rebuilt from disk on the next `refresh`; a build for
@@ -473,22 +515,31 @@ impl PanelView {
         self.tab
     }
 
-    /// Scroll by whole pages (positive = up), never past the top.
+    /// Scroll by whole pages (positive = up). A page is the content
+    /// height of the last draw (one row before the first draw).
     pub fn scroll(&mut self, pages: i32) {
+        let step = self.rows.get().max(1) as i64;
+        let rows = (pages as i64).saturating_mul(step);
+        let rows = rows.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+        self.scroll_rows(rows);
+    }
+
+    /// Scroll by single content rows (positive = up), never past the top.
+    pub fn scroll_rows(&mut self, rows: i32) {
         if self.at_top.get() {
-            if pages >= 0 {
+            if rows >= 0 {
                 return;
             }
             self.at_top.set(false);
         }
-        let cur = self.pages_up.get();
-        let next = if pages >= 0 {
-            cur.saturating_add(pages as usize)
+        let cur = self.up.get();
+        let next = if rows >= 0 {
+            cur.saturating_add(rows as usize)
         } else {
-            cur.saturating_sub(pages.unsigned_abs() as usize)
+            cur.saturating_sub(rows.unsigned_abs() as usize)
         };
-        self.pages_up.set(next.min(self.max_pages.get()));
-        if self.pages_up.get() == 0 {
+        self.up.set(next.min(self.max_up.get()));
+        if self.up.get() == 0 {
             self.anchor.set(None);
         }
     }
@@ -502,12 +553,13 @@ impl PanelView {
     /// Back to the live tail (`End`).
     pub fn scroll_to_bottom(&mut self) {
         self.at_top.set(false);
-        self.pages_up.set(0);
+        self.up.set(0);
         self.anchor.set(None);
     }
 
-    pub fn pages_up(&self) -> usize {
-        self.pages_up.get()
+    /// Content rows the view is scrolled up, as of the last draw.
+    pub fn rows_up(&self) -> usize {
+        self.up.get()
     }
 
     /// Whether the clock in the title is still moving.
@@ -843,11 +895,25 @@ pub fn draw_panel(buf: &mut Buffer, area: Rect, v: &PanelView, now: Instant, ctx
         }
     };
     // The inner rect comes from the borders alone (titles live in the
-    // border rows and do not change it). The rows and the clamped page
-    // count are built first so the bottom hint can name the pages that
+    // border rows and do not change it). The rows and the clamped row
+    // count are built first so the bottom hint can name the rows that
     // are really shown: `Home` may just have asked for the top before
-    // any draw knew how many pages there are.
+    // any draw knew how many rows there are.
     let mut inner = Block::default().borders(Borders::ALL).inner(area);
+    // The resident tab bar takes the topmost content row: all four views
+    // are named there with the current one highlighted, on every panel.
+    // A 3-row panel (one content row) keeps the bar and shows no content.
+    let tab_row = if inner.height > 0 {
+        let row = Rect { height: 1, ..inner };
+        inner = Rect {
+            y: inner.y + 1,
+            height: inner.height - 1,
+            ..inner
+        };
+        Some(row)
+    } else {
+        None
+    };
     // The running tool's expected duration and a current watchdog info
     // finding each take a row at the top, outside the scrolled content, and
     // disappear with their condition. At least one content row is kept.
@@ -869,6 +935,8 @@ pub fn draw_panel(buf: &mut Buffer, area: Rect, v: &PanelView, now: Instant, ctx
     }
     let width = inner.width as usize;
     let height = inner.height as usize;
+    // The page size for `scroll`: the content rows of this draw.
+    v.rows.set(height);
     let mut rows: Vec<Line> = Vec::new();
     let mut top = 0usize;
     let mut bottom = 0usize;
@@ -886,15 +954,15 @@ pub fn draw_panel(buf: &mut Buffer, area: Rect, v: &PanelView, now: Instant, ctx
         }
         let total = rows.len();
         let anchored_total = v.anchor.get().unwrap_or(total).min(total);
-        let max_pages = anchored_total.saturating_sub(height).div_ceil(height);
-        v.max_pages.set(max_pages);
-        let pages = if v.at_top.get() {
-            max_pages
+        let max_up = anchored_total.saturating_sub(height);
+        v.max_up.set(max_up);
+        let up = if v.at_top.get() {
+            max_up
         } else {
-            v.pages_up.get().min(max_pages)
+            v.up.get().min(max_up)
         };
-        v.pages_up.set(pages);
-        let base = if pages == 0 {
+        v.up.set(up);
+        let base = if up == 0 {
             v.anchor.set(None);
             total
         } else {
@@ -903,26 +971,27 @@ pub fn draw_panel(buf: &mut Buffer, area: Rect, v: &PanelView, now: Instant, ctx
             v.anchor.set(Some(a));
             a
         };
-        bottom = base.saturating_sub(pages * height).max(height.min(total));
+        bottom = base.saturating_sub(up).max(height.min(total));
         top = bottom.saturating_sub(height);
     }
-    // The tab name lives here, not in the title: the title is already tight
-    // at the narrowest supported width and "read-only" must stay visible. The
-    // tab therefore comes first in the hint (it must survive truncation on a
-    // narrow panel), then the paging keys — spelled out for Mac keyboards,
-    // where PageUp/PageDown are Fn+↑/↓.
+    // The tab name lives here as well as in the tab bar: the title is
+    // already tight at the narrowest supported width and "read-only" must
+    // stay visible, so the tab stays first in the hint (it must survive
+    // truncation on a narrow panel). The arrow navigation of the bar is
+    // spelled out next, then the paging keys — for Mac keyboards, where
+    // PageUp/PageDown are Fn+↑/↓.
     let key = &ctx.focus_key;
     let hint = if !focused {
         format!(" Tab: {} · {key} focus panel ", v.tab.label())
-    } else if v.pages_up() > 0 {
+    } else if v.rows_up() > 0 {
         format!(
-            " Tab: {} · ↑{} page(s) · Shift+↓/PgDn live · Home top · [ ] agent · {key} console · Esc close ",
+            " Tab: {} · ←/→ tab · ↑{} row(s) · Shift+↓/PgDn live · Home top · [ ] agent · {key} console · Esc close ",
             v.tab.label(),
-            v.pages_up()
+            v.rows_up()
         )
     } else {
         format!(
-            " Tab: {} · PgUp/PgDn (Fn+↑/↓) · Shift+↑/↓ · Home/End · [ ] agent · {key} console · Esc close ",
+            " Tab: {} · ←/→ tab · PgUp/PgDn (Fn+↑/↓) · Shift+↑/↓ · Home/End · [ ] agent · {key} console · Esc close ",
             v.tab.label()
         )
     };
@@ -959,6 +1028,9 @@ pub fn draw_panel(buf: &mut Buffer, area: Rect, v: &PanelView, now: Instant, ctx
         );
     }
     block.render(area, buf);
+    if let Some(row) = tab_row {
+        Paragraph::new(Line::from(tab_spans(v, row.width as usize))).render(row, buf);
+    }
     for (row, text, colour) in pinned {
         Paragraph::new(Line::from(Span::styled(text, Style::default().fg(colour))))
             .render(row, buf);
@@ -966,6 +1038,59 @@ pub fn draw_panel(buf: &mut Buffer, area: Rect, v: &PanelView, now: Instant, ctx
     if width > 0 && height > 0 {
         Paragraph::new(rows[top..bottom].to_vec()).render(inner, buf);
     }
+}
+
+/// The resident tab bar: every view of the panel named on one row, the
+/// current one bracketed and bold — brackets as well as colour, so it
+/// reads on a monochrome terminal. Narrow panels abbreviate the names,
+/// then fall back to the current tab alone; the row never wraps (a
+/// `Paragraph` without a wrap config clips instead).
+fn tab_spans(v: &PanelView, width: usize) -> Vec<Span<'static>> {
+    let build = |short: bool| {
+        let mut spans: Vec<Span<'static>> = Vec::new();
+        let mut sep = "";
+        for t in Tab::ALL {
+            if !sep.is_empty() {
+                spans.push(Span::raw(sep));
+            }
+            let name = if short { t.short_label() } else { t.label() };
+            if t == v.tab {
+                spans.push(Span::styled(
+                    format!("[{name}]"),
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                ));
+            } else {
+                spans.push(Span::styled(
+                    name.to_string(),
+                    Style::default().fg(Color::DarkGray),
+                ));
+            }
+            sep = if short { " " } else { " · " };
+        }
+        spans
+    };
+    let measure = |spans: &[Span<'_>]| -> usize {
+        spans
+            .iter()
+            .map(|s| unicode_width::UnicodeWidthStr::width(s.content.as_ref()))
+            .sum()
+    };
+    let full = build(false);
+    if measure(&full) <= width {
+        return full;
+    }
+    let short = build(true);
+    if measure(&short) <= width {
+        return short;
+    }
+    vec![Span::styled(
+        format!("[{}]", v.tab.label()),
+        Style::default()
+            .fg(Color::Yellow)
+            .add_modifier(Modifier::BOLD),
+    )]
 }
 
 /// Draw the recent conversation into `area`, bottom-aligned.

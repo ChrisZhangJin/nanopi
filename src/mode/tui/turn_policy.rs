@@ -92,11 +92,13 @@ pub(super) fn classify(action: &KeyAction) -> TurnClass {
         | CloseAgentPanel
         | CancelGoalPrep
         | ScrollAgentPanel(_)
+        | ScrollAgentPanelLines(_)
         | ScrollAgentPanelTop
         | ScrollAgentPanelBottom
         | SwitchAgentPanelTab
         | CloseAgentPanelLegacy
         | CycleAgentPanel(_)
+        | CyclePanelTab(_)
         | Memory(_)
         | Dream(_)
         | DreamFinished(_)

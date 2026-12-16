@@ -175,12 +175,18 @@ pub(super) enum KeyAction {
     /// PgUp (+1) / PgDn (-1), or Shift+↑/↓ while the prompt is empty:
     /// scroll the panel by a page.
     ScrollAgentPanel(i32),
+    /// ↑ / ↓ with the panel focused: scroll the content one row at a
+    /// time (the input box is not receiving keys then).
+    ScrollAgentPanelLines(i32),
     /// Home with an empty prompt: jump the panel to the top.
     ScrollAgentPanelTop,
     /// End with an empty prompt: back to the panel's live bottom.
     ScrollAgentPanelBottom,
     /// Tab (empty prompt): cycle the panel between activity and timeline.
     SwitchAgentPanelTab,
+    /// ← (-1) / → (+1) with the panel focused: the previous / next tab
+    /// of the resident tab bar (`Tab` keeps cycling forward).
+    CyclePanelTab(i32),
     /// `/agents close`: close the panel and point at `/agents close-panel`.
     CloseAgentPanelLegacy,
     /// `[` (-1) / `]` (+1) with the panel focused: show the previous / next
@@ -587,8 +593,17 @@ pub(super) fn interpret_key(app: &mut App, k: KeyEvent) -> KeyAction {
                 KeyCode::Home => return KeyAction::ScrollAgentPanelTop,
                 KeyCode::End => return KeyAction::ScrollAgentPanelBottom,
                 KeyCode::Tab if k.modifiers.is_empty() => return KeyAction::SwitchAgentPanelTab,
+                // ← / → step through the resident tab bar (previous /
+                // next page). Empty modifiers only: Shift already means
+                // "page" for ↑/↓, so Shift+←/→ is left alone.
+                KeyCode::Left if k.modifiers.is_empty() => return KeyAction::CyclePanelTab(-1),
+                KeyCode::Right if k.modifiers.is_empty() => return KeyAction::CyclePanelTab(1),
                 KeyCode::Char('[') if plain => return KeyAction::CycleAgentPanel(-1),
                 KeyCode::Char(']') if plain => return KeyAction::CycleAgentPanel(1),
+                // ↑ / ↓ scroll the content one row at a time (Shift+↑/↓
+                // pages, above). The input box is not receiving keys.
+                KeyCode::Up if plain => return KeyAction::ScrollAgentPanelLines(1),
+                KeyCode::Down if plain => return KeyAction::ScrollAgentPanelLines(-1),
                 // The input box is not receiving keys: nothing a text field
                 // would do (history, cursor, submit, delete) happens here.
                 KeyCode::Up
