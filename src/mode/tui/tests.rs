@@ -4122,6 +4122,111 @@ fn panel_paging_keys_follow_the_focus_not_the_prompt() {
     assert_eq!(app.input.as_string(), "earlier ask");
 }
 
+/// T3-1b: with the panel focused ←/→ step to the previous / next tab and
+/// ↑/↓ scroll the content one row — while the prompt keeps its text and
+/// its history (the input box is not receiving keys).
+#[test]
+fn t3_1b_panel_focus_arrows_switch_tabs_and_scroll_by_row() {
+    use crate::mode::agent_panel::Focus;
+    let mut app = mkapp();
+    app.agent_panel_id = Some("a1".into());
+    app.agent_focus = Focus::Panel;
+    app.input.insert_str("half a thought");
+    app.input.push_history("earlier ask");
+
+    assert!(matches!(
+        interpret_key(&mut app, key(KeyCode::Right)),
+        KeyAction::CyclePanelTab(1)
+    ));
+    assert!(matches!(
+        interpret_key(&mut app, key(KeyCode::Left)),
+        KeyAction::CyclePanelTab(-1)
+    ));
+    assert!(matches!(
+        interpret_key(&mut app, key(KeyCode::Up)),
+        KeyAction::ScrollAgentPanelLines(1)
+    ));
+    assert!(matches!(
+        interpret_key(&mut app, key(KeyCode::Down)),
+        KeyAction::ScrollAgentPanelLines(-1)
+    ));
+    assert_eq!(
+        app.input.as_string(),
+        "half a thought",
+        "Panel focus never edits the prompt"
+    );
+    assert!(
+        app.input.history_position().is_none(),
+        "↑ never walks the input history while the panel owns the keys"
+    );
+    // The paging keys keep their meaning under Panel focus.
+    assert!(matches!(
+        interpret_key(&mut app, key(KeyCode::PageUp)),
+        KeyAction::ScrollAgentPanel(1)
+    ));
+    assert!(matches!(
+        interpret_key(&mut app, KeyEvent::new(KeyCode::Up, KeyModifiers::SHIFT)),
+        KeyAction::ScrollAgentPanel(1)
+    ));
+    assert!(matches!(
+        interpret_key(&mut app, key(KeyCode::Tab)),
+        KeyAction::SwitchAgentPanelTab
+    ));
+}
+
+/// T3-3: with the console focused the panel claims none of the arrow or
+/// paging keys — ↑/↓ belong to the input (history), ←/→ to the cursor —
+/// so no tab switch or panel scroll can happen (the existing keymap
+/// behaviour does not regress).
+#[test]
+fn t3_3_console_focus_keeps_the_arrow_keys_for_the_input() {
+    use crate::mode::agent_panel::Focus;
+    let shift = |c| KeyEvent::new(c, KeyModifiers::SHIFT);
+    let mut app = mkapp();
+    app.agent_panel_id = Some("a1".into());
+    app.agent_focus = Focus::Console;
+    app.input.insert_str("half a thought");
+
+    for k in [
+        key(KeyCode::Up),
+        key(KeyCode::Down),
+        key(KeyCode::Left),
+        key(KeyCode::Right),
+        shift(KeyCode::Up),
+        shift(KeyCode::Down),
+        key(KeyCode::PageUp),
+        key(KeyCode::PageDown),
+        key(KeyCode::Tab),
+    ] {
+        let got = interpret_key(&mut app, k);
+        assert!(
+            !matches!(
+                got,
+                KeyAction::ScrollAgentPanel(_)
+                    | KeyAction::ScrollAgentPanelLines(_)
+                    | KeyAction::ScrollAgentPanelTop
+                    | KeyAction::ScrollAgentPanelBottom
+                    | KeyAction::CyclePanelTab(_)
+                    | KeyAction::SwitchAgentPanelTab
+            ),
+            "{k:?} stays with the console: {got:?}"
+        );
+    }
+    assert_eq!(app.input.as_string(), "half a thought");
+    // Plain ↑ with an empty prompt still recalls the history.
+    app.input.clear();
+    app.input.push_history("earlier ask");
+    assert!(matches!(
+        interpret_key(&mut app, key(KeyCode::Up)),
+        KeyAction::Nothing
+    ));
+    assert!(
+        app.input.history_position().is_some(),
+        "input history is untouched under Console focus"
+    );
+    assert_eq!(app.input.as_string(), "earlier ask");
+}
+
 /// The account form owns every key while it is open: the panel's
 /// paging keys never reach it, even with an empty prompt, and the
 /// form keeps handling ↑/↓ itself.
