@@ -41,19 +41,23 @@ pub(super) fn profile_list_lines(
         let bad = match (&loaded, &store) {
             (Ok(cfg), Some(store)) => {
                 let ids: Vec<&str> = store.accounts().keys().map(String::as_str).collect();
-                routing::profile_ref_problems(&name, cfg, &ids).len()
+                routing::profile_ref_problems(&name, cfg, &ids)
             }
-            _ => 0,
+            _ => Vec::new(),
         };
         out.row(
             2,
             &format!("{name}{}", if name == active { " (active)" } else { "" }),
             Style::new().add_modifier(Modifier::BOLD),
         );
-        if bad > 0 {
+        if let Some(first) = bad.first() {
+            let more = match bad.len() {
+                1 => String::new(),
+                n => format!(" (+{} more, see /profile show)", n - 1),
+            };
             out.row(
                 4,
-                &format!("✗ {bad} invalid reference(s)"),
+                &format!("✗ {}{more}", first.summary()),
                 Style::new().fg(Color::Red),
             );
         }

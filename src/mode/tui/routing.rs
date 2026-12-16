@@ -280,9 +280,17 @@ pub(super) fn routing_show_lines(
 /// A profile reference naming an account the store does not have.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct RefProblem {
-    pub(super) field: &'static str,
+    /// Which entry: `orchestrator`, `worker default`, `worker pool #N` (1-based).
+    pub(super) field: String,
     pub(super) reference: String,
     pub(super) reason: String,
+}
+
+impl RefProblem {
+    /// One line: `orchestrator: a/m — no account "a" (accounts: x, y)`.
+    pub(super) fn summary(&self) -> String {
+        format!("{}: {} — {}", self.field, self.reference, self.reason)
+    }
 }
 
 /// Offline check of the account references in a profile. An explicit
@@ -293,14 +301,21 @@ pub(super) fn profile_ref_problems(
     account_ids: &[&str],
 ) -> Vec<RefProblem> {
     let implicit = format!("@{profile}");
+    let known = if account_ids.is_empty() {
+        "no accounts configured".to_string()
+    } else {
+        let mut ids = account_ids.to_vec();
+        ids.sort_unstable();
+        format!("accounts: {}", ids.join(", "))
+    };
     let mut out = Vec::new();
-    let mut check = |field: &'static str, r: &crate::account::ModelRef| {
+    let mut check = |field: String, r: &crate::account::ModelRef| {
         if let Some(id) = r.account() {
             if id != implicit && !account_ids.contains(&id) {
                 out.push(RefProblem {
                     field,
                     reference: r.to_string(),
-                    reason: format!("account `{id}` does not exist"),
+                    reason: format!("no account \"{id}\" ({known})"),
                 });
             }
         }
@@ -311,14 +326,14 @@ pub(super) fn profile_ref_problems(
         .filter(|o| !o.legacy_compat)
         .and_then(|o| o.model.as_ref())
     {
-        check("[orchestrator] model", m);
+        check("orchestrator".into(), m);
     }
     if let Some(w) = &cfg.workers {
         if let Some(m) = &w.default {
-            check("[workers] default", m);
+            check("worker default".into(), m);
         }
-        for m in w.pool.iter().flatten() {
-            check("[workers] pool", m);
+        for (i, m) in w.pool.iter().flatten().enumerate() {
+            check(format!("worker pool #{}", i + 1), m);
         }
     }
     out
@@ -326,18 +341,13 @@ pub(super) fn profile_ref_problems(
 
 pub(super) fn ref_problem_lines(problems: &[RefProblem]) -> Vec<Line<'static>> {
     let red = Style::new().fg(Color::Red);
-    let mut lines = Vec::new();
-    for p in problems {
+    let mut lines: Vec<Line<'static>> = problems
+        .iter()
+        .map(|p| Line::from(Span::styled(format!("✗ {}", p.summary()), red)))
+        .collect();
+    if !lines.is_empty() {
         lines.push(Line::from(Span::styled(
-            format!("✗ {} = {}", p.field, p.reference),
-            red.add_modifier(Modifier::BOLD),
-        )));
-        lines.push(Line::from(Span::styled(
-            format!("  {} — /profile use will fail", p.reason),
-            red,
-        )));
-        lines.push(Line::from(Span::styled(
-            "  Fix: /profile edit, or /account add <id>",
+            "  /profile use will fail. Fix: /profile edit, or /account add <id>",
             red,
         )));
     }

@@ -91,10 +91,28 @@ fn profile_ref_problems_flags_missing_account() {
     let c = cfg("[orchestrator]\nmodel = \"default/anthropic/claude-opus-5-5\"\n");
     let problems = profile_ref_problems("work", &c, &["office"]);
     assert_eq!(problems.len(), 1);
-    assert_eq!(problems[0].field, "[orchestrator] model");
-    assert!(problems[0].reason.contains("`default`"));
+    assert_eq!(problems[0].field, "orchestrator");
     let text = line_texts(&ref_problem_lines(&problems)).join("\n");
-    assert!(text.contains("✗ [orchestrator] model = default/"));
+    assert!(
+        text.contains(
+            "✗ orchestrator: default/anthropic/claude-opus-5-5 — no account \"default\" (accounts: office)"
+        ),
+        "{text}"
+    );
+    // Fixed config: the problem disappears.
+    let fixed = cfg("[orchestrator]\nmodel = \"office/anthropic/claude-opus-5-5\"\n");
+    assert!(profile_ref_problems("work", &fixed, &["office"]).is_empty());
+}
+
+#[test]
+fn profile_ref_problems_names_pool_index() {
+    let c = cfg("[workers]\npool = [\"office/a\", \"gone/b\"]\n");
+    let p = profile_ref_problems("work", &c, &["office"]);
+    assert_eq!(p.len(), 1);
+    assert_eq!(p[0].field, "worker pool #2");
+    assert!(p[0]
+        .summary()
+        .starts_with("worker pool #2: gone/b — no account \"gone\""));
 }
 
 #[test]
@@ -112,7 +130,14 @@ fn profile_list_marks_invalid_profile() {
     let p = crate::profile::create_in(home.path(), "work", None).unwrap();
     std::fs::write(&p, "[orchestrator]\nmodel = \"gone/m\"\n").unwrap();
     let text = line_texts(&profile_list_lines(home.path(), "work", 120)).join("\n");
-    assert!(text.contains("✗ 1 invalid reference(s)"), "{text}");
+    assert!(
+        text.contains("✗ orchestrator: gone/m — no account \"gone\""),
+        "{text}"
+    );
+    // Editing config.toml is picked up on the next render: no cache.
+    std::fs::write(&p, "[orchestrator]\nmodel = \"plain-model\"\n").unwrap();
+    let text = line_texts(&profile_list_lines(home.path(), "work", 120)).join("\n");
+    assert!(!text.contains('✗'), "{text}");
 }
 
 /// `/skills`, `/tools`, `/copy`, `/name` read these snapshots, so they
