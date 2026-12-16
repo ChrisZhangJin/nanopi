@@ -1,9 +1,10 @@
 //! `/account` settings overlay: the account list on the left and, for the
 //! selected account, three tabs — Settings (global switch, endpoint,
-//! credentials, balance), Models (per-model switch and token quota) and
+//! credentials, balance), Models (per-model switch, token quota and tags) and
 //! Stats. Every change is written to `accounts.toml` at once through
 //! `AccountStore::set_*`, then the store is re-read.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -67,7 +68,7 @@ pub(crate) struct ModelRow {
     pub tags: Vec<String>,
 }
 
-/// Preference-tag edit of one model row (`t`): type a tag or pick a known
+/// Preference-tag edit of one model row: type a tag or pick a known
 /// one with Tab; Enter adds it (or removes it when already set) and saves;
 /// Backspace on an empty input removes the last tag and saves.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,6 +90,12 @@ pub(crate) struct ModelEdit {
     pub period: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ModelSetting {
+    Quota,
+    Tags,
+}
+
 pub(crate) struct AccountPanel {
     home: PathBuf,
     store: AccountStore,
@@ -98,6 +105,8 @@ pub(crate) struct AccountPanel {
     pub(crate) tab: Tab,
     pub(crate) models: Vec<ModelRow>,
     pub(crate) model_cursor: usize,
+    expanded_models: HashSet<String>,
+    model_setting: Option<ModelSetting>,
     pub(crate) edit: Option<ModelEdit>,
     pub(crate) tag_edit: Option<TagEdit>,
     pub(crate) error: Option<String>,
@@ -415,6 +424,8 @@ impl AccountPanel {
             tab: Tab::Settings,
             models: Vec::new(),
             model_cursor: 0,
+            expanded_models: HashSet::new(),
+            model_setting: None,
             edit: None,
             tag_edit: None,
             error: None,
@@ -442,6 +453,8 @@ impl AccountPanel {
     }
 
     fn rebuild(&mut self) {
+        let selected_account = self.selected_id().map(str::to_owned);
+        let selected_model = self.models.get(self.model_cursor).map(|m| m.id.clone());
         let labels = crate::provider::balance::labels(&self.home);
         let statuses = crate::account_ui::account_statuses(&self.home, &self.store, None, None)
             .unwrap_or_default();
@@ -470,8 +483,28 @@ impl AccountPanel {
                 }
             })
             .collect();
-        self.sel = self.sel.min(self.accounts.len().saturating_sub(1));
+        if let Some(i) = selected_account
+            .as_ref()
+            .and_then(|id| self.accounts.iter().position(|a| &a.id == id))
+        {
+            self.sel = i;
+        } else {
+            self.sel = self.sel.min(self.accounts.len().saturating_sub(1));
+            self.expanded_models.clear();
+        }
         self.load_models();
+        self.expanded_models
+            .retain(|id| self.models.iter().any(|m| &m.id == id));
+        if let Some(i) = selected_model
+            .filter(|_| self.selected_id() == selected_account.as_deref())
+            .and_then(|id| self.models.iter().position(|m| m.id == id))
+        {
+            self.model_cursor = i;
+        } else {
+            self.model_setting = None;
+            self.edit = None;
+            self.tag_edit = None;
+        }
         self.stats = None;
         if self.tab == Tab::Stats {
             self.load_stats();
@@ -483,6 +516,7 @@ impl AccountPanel {
     fn load_models(&mut self) {
         self.models.clear();
         let Some(id) = self.selected_id().map(str::to_owned) else {
+            self.model_cursor = 0;
             return;
         };
         let Some(account) = self.store.accounts().get(&id) else {
@@ -719,7 +753,7 @@ impl AccountPanel {
             return PanelEvent::None;
         };
         match k.code {
-            KeyCode::Esc => {
+            KeyCode::Left | KeyCode::Esc => {
                 self.tag_edit = None;
                 self.error = None;
             }
@@ -800,6 +834,73 @@ impl AccountPanel {
         }
     }
 
+    fn move_model_cursor(&mut self, down: bool) {
+        use ModelSetting::{Quota, Tags};
+        let expanded = self
+            .models
+            .get(self.model_cursor)
+            .is_some_and(|m| self.expanded_models.contains(&m.id));
+        match (down, self.model_setting) {
+            (true, None) if expanded => self.model_setting = Some(Quota),
+            (true, Some(Quota)) => self.model_setting = Some(Tags),
+            (true, _) if self.model_cursor + 1 < self.models.len() => {
+                self.model_cursor += 1;
+                self.model_setting = None;
+            }
+            (false, Some(Tags)) => self.model_setting = Some(Quota),
+            (false, Some(Quota)) => self.model_setting = None,
+            (false, None) if self.model_cursor > 0 => {
+                self.model_cursor -= 1;
+                self.model_setting = self
+                    .expanded_models
+                    .contains(&self.models[self.model_cursor].id)
+                    .then_some(Tags);
+            }
+            _ => {}
+        }
+    }
+
+    fn open_model_row(&mut self) {
+        let Some(m) = self.models.get(self.model_cursor) else {
+            return;
+        };
+        match self.model_setting {
+            None => {
+                self.expanded_models.insert(m.id.clone());
+            }
+            Some(ModelSetting::Quota) => {
+                self.edit = Some(ModelEdit {
+                    model: m.id.clone(),
+                    input: if m.token_limit == 0 {
+                        String::new()
+                    } else {
+                        human_tokens(m.token_limit)
+                    },
+                    period: m.period.clone(),
+                });
+                self.error = None;
+            }
+            Some(ModelSetting::Tags) => {
+                self.tag_edit = Some(TagEdit {
+                    model: m.id.clone(),
+                    input: String::new(),
+                    candidates: self.tag_candidates(),
+                    pick: None,
+                });
+                self.error = None;
+            }
+        }
+    }
+
+    /// Back out of a settings row or fold the selected model, if expanded.
+    fn back_model_row(&mut self) -> bool {
+        self.model_setting.take().is_some()
+            || self
+                .models
+                .get(self.model_cursor)
+                .is_some_and(|m| self.expanded_models.remove(&m.id))
+    }
+
     pub(crate) fn handle_key(&mut self, k: KeyEvent) -> PanelEvent {
         if k.kind == KeyEventKind::Release {
             return PanelEvent::None;
@@ -813,7 +914,7 @@ impl AccountPanel {
         }
         if let Some(e) = self.edit.as_mut() {
             match k.code {
-                KeyCode::Esc => {
+                KeyCode::Left | KeyCode::Esc => {
                     self.edit = None;
                     self.error = None;
                 }
@@ -843,23 +944,21 @@ impl AccountPanel {
             }
             return PanelEvent::None;
         }
+        if (self.focus, self.tab) == (Focus::Content, Tab::Models) {
+            match k.code {
+                KeyCode::Enter | KeyCode::Right => {
+                    self.open_model_row();
+                    return PanelEvent::None;
+                }
+                KeyCode::Left | KeyCode::Esc if self.back_model_row() => return PanelEvent::None,
+                _ => {}
+            }
+        }
         match k.code {
             KeyCode::Esc => return PanelEvent::Close,
             KeyCode::Char('1') => self.switch_tab(Tab::Settings),
             KeyCode::Char('2') => self.switch_tab(Tab::Models),
             KeyCode::Char('3') => self.switch_tab(Tab::Stats),
-            KeyCode::Char('t') if self.focus == Focus::Content && self.tab == Tab::Models => {
-                if let Some(m) = self.models.get(self.model_cursor) {
-                    let model = m.id.clone();
-                    self.tag_edit = Some(TagEdit {
-                        model,
-                        input: String::new(),
-                        candidates: self.tag_candidates(),
-                        pick: None,
-                    });
-                    self.error = None;
-                }
-            }
             KeyCode::Char('e') => {
                 if let Some(id) = self.selected_id() {
                     return PanelEvent::EditAccount(id.to_owned());
@@ -891,6 +990,8 @@ impl AccountPanel {
                         };
                         if old != self.sel {
                             self.model_cursor = 0;
+                            self.expanded_models.clear();
+                            self.model_setting = None;
                             self.error = None;
                             self.note = None;
                             self.load_models();
@@ -900,14 +1001,7 @@ impl AccountPanel {
                             }
                         }
                     }
-                    (Focus::Content, Tab::Models) => {
-                        let n = self.models.len();
-                        self.model_cursor = if down {
-                            (self.model_cursor + 1).min(n.saturating_sub(1))
-                        } else {
-                            self.model_cursor.saturating_sub(1)
-                        };
-                    }
+                    (Focus::Content, Tab::Models) => self.move_model_cursor(down),
                     (Focus::Content, Tab::Stats) => {
                         let n = match &self.stats {
                             Some(Ok(rows)) => rows.len(),
@@ -941,22 +1035,7 @@ impl AccountPanel {
                         }
                         self.focus = Focus::List;
                     }
-                    (Focus::Content, Tab::Models) if space => return self.toggle_model(),
-                    (Focus::Content, Tab::Models) => {
-                        if let Some(m) = self.models.get(self.model_cursor) {
-                            let input = if m.token_limit == 0 {
-                                String::new()
-                            } else {
-                                human_tokens(m.token_limit)
-                            };
-                            self.edit = Some(ModelEdit {
-                                model: m.id.clone(),
-                                input,
-                                period: m.period.clone(),
-                            });
-                            self.error = None;
-                        }
-                    }
+                    (Focus::Content, Tab::Models) => return self.toggle_model(),
                     (Focus::Content, Tab::Stats) => {}
                 }
             }
@@ -980,7 +1059,15 @@ impl AccountPanel {
         match (self.focus, self.tab) {
             (Focus::List, _) => "↑↓ account · →/Enter content · Tab/1/2/3 tab · e edit · Esc close",
             (Focus::Content, Tab::Settings) => "Space toggle (saved at once) · ↑↓ account · ←/Enter list · Tab/1/2/3 tab · Esc close",
-            (Focus::Content, Tab::Models) => "↑↓ model · Space toggle · Enter edit quota · t tags · ← list · Tab/1/2/3 tab · Esc close",
+            (Focus::Content, Tab::Models) => {
+                if self.model_setting.is_some() {
+                    "↑↓ rows · →/Enter edit · ←/Esc model · Space toggle · Tab/1/2/3 tab"
+                } else if self.models.get(self.model_cursor).is_some_and(|m| self.expanded_models.contains(&m.id)) {
+                    "↑↓ rows · ←/Esc collapse · Space toggle · Tab/1/2/3 tab"
+                } else {
+                    "↑↓ rows · →/Enter expand · Space toggle · ← list · Esc close · Tab/1/2/3 tab"
+                }
+            }
             (Focus::Content, Tab::Stats) => "↑↓ scroll · ← list · Tab/1/2/3 tab · Esc close",
         }
     }
@@ -1256,9 +1343,18 @@ impl AccountPanel {
             ),
             dim(),
         ));
-        let head = out.len();
+        let mut cursor = None;
+        let selected_style = Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED);
+        let edit_style = Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD);
         for (i, m) in self.models.iter().enumerate() {
-            let cur = i == self.model_cursor && self.focus == Focus::Content;
+            let expanded = self.expanded_models.contains(&m.id);
+            let cur = i == self.model_cursor && self.model_setting.is_none();
+            let focused = cur && self.focus == Focus::Content;
+            if cur {
+                cursor = Some(out.len());
+            }
             let name = truncate_to_width(&sanitize(&m.id), id_w);
             let limit = if m.token_limit == 0 {
                 "unlimited".to_string()
@@ -1272,7 +1368,7 @@ impl AccountPanel {
             };
             let mut text = format!(
                 "{}{name:<id_w$}  {:<4}  {limit:>9}  {:<6}  {used}",
-                if cur { "▸ " } else { "  " },
+                if expanded { "▾ " } else { "▸ " },
                 if m.enabled { "on" } else { "off" },
                 m.period
             );
@@ -1285,43 +1381,50 @@ impl AccountPanel {
             } else if m.token_limit > 0 && m.used >= m.token_limit {
                 style = Style::default().fg(Color::Red);
             }
-            if cur {
-                style = style.add_modifier(Modifier::BOLD | Modifier::REVERSED);
+            if focused {
+                style = style.patch(selected_style);
             }
             out.push(Line::styled(text, style));
-            if let Some(e) = self.edit.as_ref().filter(|e| e.model == m.id) {
-                out.push(Line::from(vec![
-                    Span::styled("    token_limit: ", dim()),
-                    Span::styled(
-                        format!("{}▏", sanitize(&e.input)),
-                        Style::default()
-                            .fg(Color::Cyan)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled("   period: ", dim()),
-                    Span::styled(
-                        format!("< {} >", e.period),
-                        Style::default().fg(Color::Cyan),
-                    ),
-                ]));
+            if !expanded {
+                continue;
             }
-            if let Some(e) = self.tag_edit.as_ref().filter(|e| e.model == m.id) {
-                let current = if m.tags.is_empty() {
-                    "none".to_string()
+            let mut setting_line = |setting, spans| {
+                let cur = i == self.model_cursor && self.model_setting == Some(setting);
+                if cur {
+                    cursor = Some(out.len());
+                }
+                let line = Line::from(spans);
+                out.push(if cur && self.focus == Focus::Content {
+                    line.style(selected_style)
                 } else {
-                    m.tags.join(", ")
-                };
-                out.push(Line::from(vec![
-                    Span::styled("    tags: ", dim()),
-                    Span::raw(sanitize(&current)),
-                    Span::styled("   add/remove: ", dim()),
-                    Span::styled(
-                        format!("{}▏", sanitize(&e.input)),
-                        Style::default()
-                            .fg(Color::Cyan)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                ]));
+                    line
+                });
+            };
+            let mut quota = vec![Span::raw("  Quota: ")];
+            if let Some(e) = self.edit.as_ref().filter(|e| e.model == m.id) {
+                quota.push(Span::styled(
+                    format!("{}▏ <{}>", sanitize(&e.input), e.period),
+                    edit_style,
+                ));
+            } else {
+                quota.push(Span::raw(format!("{limit} / {}", m.period)));
+            }
+            setting_line(ModelSetting::Quota, quota);
+            let current = if m.tags.is_empty() {
+                "none".to_string()
+            } else {
+                sanitize(&m.tags.join(", "))
+            };
+            let tag_edit = self.tag_edit.as_ref().filter(|e| e.model == m.id);
+            let mut tags = vec![Span::raw("  Tags: ")];
+            if let Some(e) = tag_edit {
+                tags.push(Span::styled(format!("{}▏", sanitize(&e.input)), edit_style));
+                tags.push(Span::raw(format!("  ({current})")));
+            } else {
+                tags.push(Span::raw(current));
+            }
+            setting_line(ModelSetting::Tags, tags);
+            if let Some(e) = tag_edit {
                 let known: Vec<&str> = e
                     .candidates
                     .iter()
@@ -1342,8 +1445,7 @@ impl AccountPanel {
                 ));
             }
         }
-        let extra = self.edit.as_ref().map_or(0, |_| 1) + self.tag_edit.as_ref().map_or(0, |_| 2);
-        (out, Some(head + self.model_cursor + extra))
+        (out, cursor)
     }
 }
 
