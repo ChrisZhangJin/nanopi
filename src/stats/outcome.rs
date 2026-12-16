@@ -80,6 +80,21 @@ pub(super) fn add_tag_column(conn: &rusqlite::Connection) -> Result<(), String> 
     Ok(())
 }
 
+/// Every goal tag a dispatcher has ever generated (todo 0.19.1 #3): all
+/// goals of a dispatch, not just the first, recorded at dispatch time —
+/// independently of whether the worker succeeds. `CREATE TABLE IF NOT
+/// EXISTS` on every open, so existing v4 stores gain it without a
+/// migration or a `SCHEMA_VERSION` bump.
+const GOAL_TAGS: &str = "CREATE TABLE IF NOT EXISTS goal_tags (
+    tag TEXT PRIMARY KEY,
+    first_seen_ms INTEGER NOT NULL,
+    last_seen_ms INTEGER NOT NULL);";
+
+/// Create the `goal_tags` table if the store lacks it (see [`GOAL_TAGS`]).
+pub(super) fn ensure_goal_tags(conn: &rusqlite::Connection) -> Result<(), String> {
+    conn.execute_batch(GOAL_TAGS).map_err(sql_err)
+}
+
 /// One task tag seen in `dispatch_outcomes` (design §6.2).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TagCount {
@@ -475,6 +490,44 @@ impl Store {
         Ok(out)
     }
 
+    /// Record the goal tags of one dispatch (todo 0.19.1 #3). Empty or
+    /// blank entries are skipped, the rest deduplicated: the first insert
+    /// wins (`INSERT OR IGNORE`), a repeat only refreshes `last_seen_ms`.
+    /// All tags share one transaction.
+    pub fn record_goal_tags(&mut self, tags: &[String], now_ms: i64) -> Result<(), String> {
+        let mut seen: Vec<String> = Vec::new();
+        let tx = self.conn.transaction().map_err(sql_err)?;
+        for tag in tags {
+            let Some(tag) = crate::agent::brief::normalize_tag(tag) else {
+                continue;
+            };
+            if seen.contains(&tag) {
+                continue;
+            }
+            seen.push(tag.clone());
+            tx.execute(
+                "INSERT INTO goal_tags (tag, first_seen_ms, last_seen_ms) VALUES (?1, ?2, ?2)
+                 ON CONFLICT(tag) DO UPDATE SET last_seen_ms = excluded.last_seen_ms",
+                params![tag, now_ms],
+            )
+            .map_err(sql_err)?;
+        }
+        tx.commit().map_err(sql_err)
+    }
+
+    /// Known goal tags, most recently used first, at most `limit`
+    /// (todo 0.19.1 #3).
+    pub fn known_goal_tags(&self, limit: usize) -> Result<Vec<String>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT tag FROM goal_tags ORDER BY last_seen_ms DESC, tag LIMIT ?1")
+            .map_err(sql_err)?;
+        let rows = stmt
+            .query_map(params![limit.min(i64::MAX as usize) as i64], |r| r.get(0))
+            .map_err(sql_err)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(sql_err)
+    }
+
     /// Add to the `(day, account, model)` usage totals (UPSERT).
     /// `day` is the local date `YYYY-MM-DD` (see [`local_day`]).
     pub fn add_usage(
@@ -781,6 +834,57 @@ pub fn known_tags_in(home: &std::path::Path, limit: usize) -> Vec<TagCount> {
     super::tool_durations::Store::open_with_timeout(&path, std::time::Duration::from_millis(200))
         .and_then(|s| s.tag_counts(limit))
         .unwrap_or_default()
+}
+
+/// Every goal tag the dispatchers of `home` have generated, most recently
+/// used first, at most `limit` (todo 0.19.1 #3). Read from `home`'s store
+/// (never created); empty when unavailable.
+pub fn known_goal_tags_in(home: &std::path::Path, limit: usize) -> Vec<String> {
+    let path = super::db_path_in(home);
+    if !path.exists() {
+        return Vec::new();
+    }
+    super::tool_durations::Store::open_with_timeout(&path, std::time::Duration::from_millis(200))
+        .and_then(|s| s.known_goal_tags(limit))
+        .unwrap_or_default()
+}
+
+/// Record a dispatch's goal tags in the background, best-effort
+/// (todo 0.19.1 #3): never blocks or fails the dispatch; failures are debug
+/// notes only. Under `cfg(test)` nothing runs unless the caller owns the
+/// scratch `$NANOPI_HOME` (same guard as [`add_usage_in_background`]).
+pub fn record_goal_tags_in_background(home: &std::path::Path, tags: Vec<String>) {
+    if tags.is_empty() {
+        return;
+    }
+    if home.as_os_str().is_empty() {
+        return; // cannot resolve NANOPI_HOME; nothing to write
+    }
+    // Tests: only the thread owning the scratch home may write into it.
+    #[cfg(test)]
+    if !crate::owns_test_home() {
+        return;
+    }
+    let path = super::db_path_in(home);
+    let spawned = std::thread::Builder::new()
+        .name("stats-goal-tags".into())
+        .spawn(move || {
+            if cfg!(test) && !path.parent().is_some_and(|d| d.exists()) {
+                return; // the scratch home it belonged to is already gone
+            }
+            match super::tool_durations::Store::open(&path) {
+                Ok(mut s) => {
+                    if let Err(e) = s.record_goal_tags(&tags, chrono::Utc::now().timestamp_millis())
+                    {
+                        crate::note!("nanopi: debug: goal tags: {e}");
+                    }
+                }
+                Err(e) => crate::note!("nanopi: debug: goal tags store: {e}"),
+            }
+        });
+    if let Err(e) = spawned {
+        crate::note!("nanopi: debug: goal tags thread: {e}");
+    }
 }
 
 /// Run `/stats outcomes`. Reads the store only if it exists; never creates it.

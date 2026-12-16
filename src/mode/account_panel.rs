@@ -728,13 +728,12 @@ impl AccountPanel {
         ev
     }
 
-    /// Known tags for the tag editor: recorded task tags (most used first),
-    /// then tags already set on any model.
+    /// Candidate tags for the tag editor (todo 0.19.1 #3): every goal tag
+    /// the dispatchers of this home have generated (most recently used
+    /// first), then tags already set on any model. Deduplicated; typed
+    /// input can only filter these — it never creates one.
     fn tag_candidates(&self) -> Vec<String> {
-        let mut out: Vec<String> = crate::stats::outcome::known_tags_in(&self.home, 50)
-            .into_iter()
-            .map(|t| t.tag)
-            .collect();
+        let mut out: Vec<String> = crate::stats::outcome::known_goal_tags_in(&self.home, 100);
         for a in self.store.accounts().values() {
             for t in a.models.values().flat_map(|m| m.tags.iter()) {
                 if !out.contains(t) {
@@ -784,8 +783,30 @@ impl AccountPanel {
                 e.input = e.candidates[i].clone();
             }
             KeyCode::Enter => {
-                let Some(tag) = crate::agent::brief::normalize_tag(&e.input) else {
+                let Some(typed) = crate::agent::brief::normalize_tag(&e.input) else {
                     return PanelEvent::None;
+                };
+                // todo 0.19.1 #3: typed input may only filter the known
+                // candidates; it never creates a new tag. Enter accepts
+                // the exact candidate or the unique one the input
+                // filters to ("co" → "coding"); anything else is refused.
+                let tag = if e.candidates.iter().any(|c| *c == typed) {
+                    typed
+                } else {
+                    let n = e
+                        .candidates
+                        .iter()
+                        .filter(|c| c.starts_with(&typed))
+                        .count();
+                    if n != 1 {
+                        self.note = Some(format!("无匹配历史标签（不可新建）: {typed}"));
+                        return PanelEvent::None;
+                    }
+                    e.candidates
+                        .iter()
+                        .find(|c| c.starts_with(&typed))
+                        .cloned()
+                        .expect("exactly one prefix match")
                 };
                 let model = e.model.clone();
                 let mut tags = self
@@ -1069,7 +1090,7 @@ impl AccountPanel {
 
     fn hints(&self) -> &'static str {
         if self.tag_edit.is_some() {
-            return "type a tag · Tab known tags · Enter add/remove (saved) · Backspace on empty removes last · Esc done";
+            return "type to filter · Tab known tags · Enter add candidate/remove · Backspace on empty removes last · Esc done";
         }
         if self.edit.is_some() {
             if self.error.is_some() {
@@ -1456,10 +1477,13 @@ impl AccountPanel {
             }
             setting_line(ModelSetting::Tags, tags);
             if let Some(e) = tag_edit {
+                let typed = crate::agent::brief::normalize_tag(&e.input)
+                    .map(|t| e.candidates.iter().any(|c| *c == t))
+                    .unwrap_or(false);
                 let known: Vec<&str> = e
                     .candidates
                     .iter()
-                    .filter(|c| !m.tags.contains(c))
+                    .filter(|c| !m.tags.contains(c) && (!typed || c.starts_with(e.input.trim())))
                     .take(8)
                     .map(String::as_str)
                     .collect();
@@ -1467,7 +1491,11 @@ impl AccountPanel {
                     format!(
                         "    known: {}",
                         if known.is_empty() {
-                            "(none yet)".to_string()
+                            if typed {
+                                "无匹配历史标签（不可新建）".to_string()
+                            } else {
+                                "(none yet)".to_string()
+                            }
                         } else {
                             sanitize(&known.join(", "))
                         }

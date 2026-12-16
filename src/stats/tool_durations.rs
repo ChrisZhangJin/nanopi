@@ -187,6 +187,10 @@ impl Store {
         }
         let conn = rusqlite::Connection::open(path).map_err(sql_err)?;
         conn.busy_timeout(busy).map_err(sql_err)?;
+        // The goal-tag table is additive and `IF NOT EXISTS` (todo 0.19.1
+        // #3): created on every open so an existing v4 store gains it
+        // without a schema bump or migration.
+        super::outcome::ensure_goal_tags(&conn)?;
         let mut s = Self { conn };
         s.migrate(path.parent())?;
         Ok(s)

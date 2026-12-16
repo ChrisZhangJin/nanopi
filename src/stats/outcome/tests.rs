@@ -378,3 +378,47 @@ fn outcome_records_tag_and_tags_are_counted() {
     assert_eq!((o[0].n, o[0].account.as_str()), (2, "office"));
     assert!((o[0].w_succ - 1.0).abs() < 1e-6 && (o[0].w_fail - 1.0).abs() < 1e-6);
 }
+
+/// T4-1 (todo 0.19.1 #3): goal tags are recorded with dedup and re-arming
+/// `last_seen_ms`, and read back most recently used first.
+#[test]
+fn goal_tags_record_dedup_and_read_back() {
+    let _home = crate::TempNanopiHome::new();
+    let mut s = Store::open_default().unwrap();
+    s.record_goal_tags(&["coding".into(), "docs".into()], 1000)
+        .unwrap();
+    // Repeat plus a blank entry: no new row, `coding` becomes the newest.
+    s.record_goal_tags(&["coding".into(), "  ".into(), "docs".into()], 2000)
+        .unwrap();
+    let tags = s.known_goal_tags(10).unwrap();
+    assert_eq!(
+        tags,
+        ["coding", "docs"],
+        "repeat refreshes, never duplicates"
+    );
+    // Unknown/blank entries only are a no-op that still succeeds.
+    s.record_goal_tags(&["".into(), "  ".into()], 3000).unwrap();
+    assert_eq!(s.known_goal_tags(10).unwrap(), ["coding", "docs"]);
+    // Most recently used first; the limit applies.
+    s.record_goal_tags(&["review".into()], 4000).unwrap();
+    assert_eq!(s.known_goal_tags(10).unwrap(), ["review", "coding", "docs"]);
+    assert_eq!(s.known_goal_tags(2).unwrap(), ["review", "coding"]);
+}
+
+/// T4-4 (todo 0.19.1 #3): goal tags survive closing and reopening the
+/// store (`known_goal_tags_in` reads a fresh connection like the panel
+/// does). A home whose store was never opened offers nothing.
+#[test]
+fn goal_tags_persist_across_reopen() {
+    let home = crate::TempNanopiHome::new();
+    {
+        let mut s = Store::open_default().unwrap();
+        s.record_goal_tags(&["coding".into(), "docs".into()], 1000)
+            .unwrap();
+    }
+    assert_eq!(
+        known_goal_tags_in(home.path(), 100),
+        ["coding", "docs"],
+        "fresh open still sees the tags"
+    );
+}

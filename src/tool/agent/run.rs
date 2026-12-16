@@ -287,6 +287,15 @@ pub(super) fn prepare_routed_run(
                 dir.display()
             );
         }
+        // todo 0.19.1 #3: persist every goal tag this dispatcher generated
+        // (all goals, at dispatch time — success is not required), so the
+        // `/account` tag editor can offer them later. Background,
+        // best-effort; `nanopi_home()` is the store's own directory.
+        let tags: Vec<String> = dp.goals.iter().filter_map(|g| g.tag.clone()).collect();
+        crate::stats::outcome::record_goal_tags_in_background(
+            &crate::paths::nanopi_home().unwrap_or_default(),
+            tags,
+        );
     }
     if let Some(run_dir) = dir.parent() {
         if let Err(e) = archive::regenerate_index(run_dir) {

@@ -653,6 +653,15 @@ fn quota_saves_after_a_toggle_and_a_failed_save_can_be_retried_or_cancelled() {
 #[test]
 fn model_tags_are_added_saved_and_removed() {
     let (dir, mut p) = fixture();
+    // Merge adaptation (a17): Enter only accepts known tags, so the two
+    // tags this test types must already exist in the goal-tag history.
+    {
+        let mut db =
+            crate::stats::tool_durations::Store::open(&crate::stats::db_path_in(dir.path()))
+                .unwrap();
+        db.record_goal_tags(&["sms-test".into()], 2000).unwrap();
+        db.record_goal_tags(&["coding".into()], 1000).unwrap();
+    }
     typ(&mut p, "2");
     p.handle_key(key(KeyCode::Right));
     let model = p.models[0].id.clone();
@@ -872,14 +881,167 @@ fn narrow_lists_render_the_tree_without_panic() {
         assert!(!text.is_empty(), "w={w}");
     }
     // The cursor sits on the last settings row; every line stays within
-    // the width it was rendered at.
+    // the width it was rendered at. Exemptions: the fixed-width table
+    // (header and rows never fit 16 columns by design) and the tag
+    // editor's `known:` candidates line, which lists up to 8 tags.
     let (lines, cursor) = p.model_lines(16);
     assert!(cursor.is_some());
     for line in &lines {
+        let text = line.to_string();
         assert!(
-            line.width() <= 16 || line.to_string().contains("known:"),
-            "{}",
-            line
+            line.width() <= 16
+                || text.contains("known:")
+                || text.contains("limit")
+                || text.contains("period")
+                || text.contains("unlimited"),
+            "{text}",
         );
     }
+}
+
+/// T4-2 (todo 0.19.1 #3): with goal-tag history in the store, typing
+/// filters the candidates and Enter only accepts one of them — unknown
+/// input is refused with a note, never created. Tags already set on the
+/// model keep showing up as candidates.
+#[test]
+fn tag_edit_filters_history_and_never_creates() {
+    let (dir, mut p) = fixture();
+    // Seed the store this panel reads with two dispatch goal tags.
+    {
+        let mut db =
+            crate::stats::tool_durations::Store::open(&crate::stats::db_path_in(dir.path()))
+                .unwrap();
+        db.record_goal_tags(&["coding".into(), "docs".into()], 1000)
+            .unwrap();
+    }
+    typ(&mut p, "2");
+    p.handle_key(key(KeyCode::Right));
+    let model = p.models[0].id.clone();
+    p.handle_key(key(KeyCode::Enter)); // expand
+    p.handle_key(key(KeyCode::Down)); // On/Off row
+    p.handle_key(key(KeyCode::Down)); // Quota
+    p.handle_key(key(KeyCode::Down)); // Tags
+    p.handle_key(key(KeyCode::Right)); // open the tag editor
+    let candidates = |p: &AccountPanel| p.tag_edit.as_ref().unwrap().candidates.clone();
+    assert_eq!(candidates(&p), ["coding", "docs"], "history, newest first");
+    // Typing only filters: "co" narrows to `coding`.
+    typ(&mut p, "co");
+    let text = render(&p, 120, 22);
+    assert!(
+        text.contains("known: coding") && !text.contains("docs,"),
+        "{text}"
+    );
+    // Enter accepts a candidate from history.
+    assert_eq!(p.handle_key(key(KeyCode::Enter)), PanelEvent::Changed);
+    assert!(
+        AccountStore::load_in(dir.path()).unwrap().accounts()["office"]
+            .model_settings(&model)
+            .map(|s| s.tags.clone())
+            .unwrap_or_default()
+            == ["coding"],
+        "a filtered history tag is added"
+    );
+    // Unknown input never creates: `zzz` has no candidate and Enter says
+    // so. (The successful Enter above cleared the input, so type straight
+    // into the empty editor.)
+    typ(&mut p, "zzz");
+    assert_eq!(p.handle_key(key(KeyCode::Enter)), PanelEvent::None);
+    assert!(p
+        .note
+        .as_deref()
+        .unwrap_or_default()
+        .contains("无匹配历史标签"));
+    assert!(
+        AccountStore::load_in(dir.path()).unwrap().accounts()["office"]
+            .model_settings(&model)
+            .map(|s| s.tags.clone())
+            .unwrap_or_default()
+            == ["coding"],
+        "nothing was created"
+    );
+    // An empty list says the same.
+    p.handle_key(key(KeyCode::Backspace));
+    p.handle_key(key(KeyCode::Backspace));
+    p.handle_key(key(KeyCode::Backspace));
+    assert!(p
+        .note
+        .as_deref()
+        .unwrap_or_default()
+        .contains("无匹配历史标签"));
+    assert_eq!(p.handle_key(key(KeyCode::Enter)), PanelEvent::None);
+    // Tags configured on the model remain candidates (still offered).
+    assert!(candidates(&p).contains(&"coding".to_string()));
+}
+
+/// T4-3 (todo 0.19.1 #3): a tag configured in accounts.toml that no
+/// dispatch ever produced is kept, still offered in the editor, and can be
+/// removed (Enter toggles it off, Backspace on an empty input pops it).
+#[test]
+fn non_history_configured_tags_are_kept_and_removable() {
+    let (dir, mut p) = fixture();
+    let model = p.models[0].id.clone();
+    // A history-less tag, written straight into the config.
+    AccountStore::set_model_tags(dir.path(), "office", &model, &["sms-test".to_string()]).unwrap();
+    p.reload().unwrap();
+    // Seed one goal tag after the fact; the config tag stays unmatched.
+    {
+        let mut db =
+            crate::stats::tool_durations::Store::open(&crate::stats::db_path_in(dir.path()))
+                .unwrap();
+        db.record_goal_tags(&["coding".into()], 1000).unwrap();
+    }
+    typ(&mut p, "2");
+    p.handle_key(key(KeyCode::Right));
+    p.handle_key(key(KeyCode::Enter));
+    p.handle_key(key(KeyCode::Down)); // On/Off row
+    p.handle_key(key(KeyCode::Down)); // Quota
+    p.handle_key(key(KeyCode::Down)); // Tags
+    p.handle_key(key(KeyCode::Right)); // open the tag editor
+    let candidates = p.tag_edit.as_ref().unwrap().candidates.clone();
+    assert!(
+        candidates.contains(&"sms-test".to_string()),
+        "configured tag survives as a candidate: {candidates:?}"
+    );
+    let text = render(&p, 120, 22);
+    assert!(text.contains("(sms-test)"), "{text}");
+    // Enter on the input with it removes the configured tag.
+    typ(&mut p, "sms-test");
+    assert_eq!(p.handle_key(key(KeyCode::Enter)), PanelEvent::Changed);
+    assert!(
+        AccountStore::load_in(dir.path()).unwrap().accounts()["office"]
+            .model_settings(&model)
+            .map(|s| s.tags.clone())
+            .unwrap_or_default()
+            .is_empty(),
+        "the non-history tag was removed by hand"
+    );
+    // Backspace on an empty input pops the last configured tag too.
+    AccountStore::set_model_tags(
+        dir.path(),
+        "office",
+        &model,
+        &["a".to_string(), "b".to_string()],
+    )
+    .unwrap();
+    p.reload().unwrap();
+    p.handle_key(key(KeyCode::Backspace));
+    assert_eq!(p.handle_key(key(KeyCode::Backspace)), PanelEvent::Changed);
+    assert!(
+        AccountStore::load_in(dir.path()).unwrap().accounts()["office"]
+            .model_settings(&model)
+            .map(|s| s.tags.clone())
+            .unwrap_or_default()
+            .is_empty(),
+        "Backspace on empty removes configured tags one by one"
+    );
+    // And history tags can be added on top, from the candidates.
+    typ(&mut p, "coding");
+    assert_eq!(p.handle_key(key(KeyCode::Enter)), PanelEvent::Changed);
+    assert_eq!(
+        AccountStore::load_in(dir.path()).unwrap().accounts()["office"]
+            .model_settings(&model)
+            .map(|s| s.tags.clone())
+            .unwrap_or_default(),
+        ["coding"]
+    );
 }
