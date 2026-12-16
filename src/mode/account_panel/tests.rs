@@ -47,6 +47,12 @@ pub(crate) fn render(p: &AccountPanel, w: u16, h: u16) -> String {
         .join("\n")
 }
 
+fn open_quota(p: &mut AccountPanel) {
+    p.handle_key(key(KeyCode::Enter)); // expand model
+    p.handle_key(key(KeyCode::Down)); // select Quota
+    p.handle_key(key(KeyCode::Enter)); // edit Quota
+}
+
 fn file(dir: &tempfile::TempDir) -> String {
     std::fs::read_to_string(dir.path().join("accounts.toml")).unwrap()
 }
@@ -334,6 +340,57 @@ fn toggling_the_account_writes_the_file_and_refreshes() {
 }
 
 #[test]
+fn model_tree_follows_visible_rows_and_backs_out_one_level() {
+    let (_dir, mut p) = fixture();
+    p.handle_key(key(KeyCode::Tab));
+    let press = |panel: &mut AccountPanel, code| {
+        assert_eq!(panel.handle_key(key(code)), PanelEvent::None);
+    };
+    let selected = |p: &AccountPanel, text: &str| {
+        let (lines, cursor) = p.model_lines(16);
+        let line = &lines[cursor.unwrap()];
+        assert!(line.to_string().contains(text), "{line:?}");
+        assert!(line.style.add_modifier.contains(Modifier::REVERSED));
+        let screen = render(p, 34, 4); // room for just one model/settings row
+        assert!(screen.contains(text), "{screen}");
+    };
+    let first = p.models[0].id.clone();
+    let second = p.models[1].id.clone();
+    press(&mut p, KeyCode::Right);
+    selected(&p, &first);
+    let expanded = render(&p, 80, 10);
+    assert!(expanded.contains("Quota: unlimited / month") && expanded.contains("Tags: none"));
+    assert!(p.edit.is_none() && p.tag_edit.is_none());
+    for text in ["Quota:", "Tags:", &second] {
+        press(&mut p, KeyCode::Down);
+        selected(&p, text);
+    }
+    press(&mut p, KeyCode::Enter); // another model can remain expanded
+    assert_eq!(p.expanded_models.len(), 2);
+    for text in ["Tags:", "Quota:", &first] {
+        press(&mut p, KeyCode::Up);
+        selected(&p, text);
+    }
+    press(&mut p, KeyCode::Down);
+    press(&mut p, KeyCode::Right); // edit Quota
+    assert!(p.edit.is_some());
+    press(&mut p, KeyCode::Left);
+    assert!(p.edit.is_none());
+    selected(&p, "Quota:");
+    press(&mut p, KeyCode::Esc);
+    selected(&p, &first);
+    press(&mut p, KeyCode::Esc);
+    selected(&p, &first);
+    assert!(!p.expanded_models.contains(&first));
+    press(&mut p, KeyCode::Left);
+    assert_eq!(p.focus, Focus::List);
+    press(&mut p, KeyCode::Up);
+    assert_eq!(p.selected_id(), Some("home"));
+    assert!(p.expanded_models.is_empty());
+    assert_eq!(p.handle_key(key(KeyCode::Esc)), PanelEvent::Close);
+}
+
+#[test]
 fn models_tab_lists_chat_models_and_edits_the_quota() {
     let (dir, mut p) = fixture();
     typ(&mut p, "2");
@@ -345,15 +402,18 @@ fn models_tab_lists_chat_models_and_edits_the_quota() {
     );
     assert!(!text.contains("embedding"), "only chat models:\n{text}");
     let model = p.models[0].id.clone();
-    p.handle_key(key(KeyCode::Enter));
+    open_quota(&mut p);
     assert!(p.edit.is_some());
     typ(&mut p, "20M");
     p.handle_key(key(KeyCode::Tab)); // month → total
     p.handle_key(key(KeyCode::BackTab)); // back to month
     p.handle_key(key(KeyCode::BackTab)); // week
-    assert!(render(&p, 120, 22).contains("token_limit: 20M"));
+    assert!(render(&p, 120, 22).contains("Quota: 20M"));
     assert_eq!(p.handle_key(key(KeyCode::Enter)), PanelEvent::Changed);
     assert!(p.edit.is_none());
+    assert_eq!(p.model_setting, Some(ModelSetting::Quota));
+    assert_eq!(p.models[p.model_cursor].id, model);
+    assert_eq!(p.focus, Focus::Content);
     let s = AccountStore::load_in(dir.path()).unwrap().accounts()["office"]
         .model_settings(&model)
         .cloned()
@@ -385,6 +445,8 @@ fn models_tab_lists_chat_models_and_edits_the_quota() {
     assert!(p.edit.is_some() && render(&p, 120, 22).contains("invalid token limit"));
     assert_eq!(p.handle_key(key(KeyCode::Esc)), PanelEvent::None);
     assert!(p.edit.is_none() && p.error.is_none());
+    assert_eq!(p.model_setting, Some(ModelSetting::Quota));
+    assert!(file(&dir).contains("token_limit = 20000000"));
 }
 
 #[test]
@@ -392,7 +454,7 @@ fn zero_limit_saves_as_unlimited() {
     let (dir, mut p) = fixture();
     typ(&mut p, "2");
     p.handle_key(key(KeyCode::Right));
-    p.handle_key(key(KeyCode::Enter));
+    open_quota(&mut p);
     typ(&mut p, "0");
     assert_eq!(p.handle_key(key(KeyCode::Enter)), PanelEvent::Changed);
     assert_eq!(file(&dir), TOML, "all defaults leave the file unchanged");
@@ -518,7 +580,7 @@ fn tab_key_cycles_settings_models_stats() {
     // While editing a quota Tab cycles the period, not the tab.
     typ(&mut p, "2");
     p.handle_key(key(KeyCode::Right));
-    p.handle_key(key(KeyCode::Enter));
+    open_quota(&mut p);
     let before = p.edit.as_ref().expect("editing").period.clone();
     p.handle_key(key(KeyCode::Tab));
     assert_eq!(p.tab, Tab::Models);
@@ -532,7 +594,7 @@ fn quota_saves_after_a_toggle_and_a_failed_save_can_be_retried_or_cancelled() {
     assert_eq!(p.handle_key(key(KeyCode::Char(' '))), PanelEvent::Changed);
     assert_eq!(p.handle_key(key(KeyCode::Char(' '))), PanelEvent::Changed);
     typ(&mut p, "2");
-    p.handle_key(key(KeyCode::Enter));
+    open_quota(&mut p);
     assert!(p.edit.is_some());
     typ(&mut p, "20M");
     assert_eq!(p.handle_key(key(KeyCode::Enter)), PanelEvent::Changed);
@@ -572,7 +634,7 @@ fn quota_saves_after_a_toggle_and_a_failed_save_can_be_retried_or_cancelled() {
     assert_eq!(p.handle_key(key(KeyCode::Esc)), PanelEvent::Close);
 }
 
-/// Design §6.3: `t` on a model adds a typed or picked tag, saves it to
+/// Design §6.3: the Tags row adds a typed or picked tag, saves it to
 /// accounts.toml and reads it back; Enter on a set tag and Backspace on an
 /// empty input remove tags.
 #[test]
@@ -581,7 +643,10 @@ fn model_tags_are_added_saved_and_removed() {
     typ(&mut p, "2");
     p.handle_key(key(KeyCode::Right));
     let model = p.models[0].id.clone();
-    p.handle_key(key(KeyCode::Char('t')));
+    p.handle_key(key(KeyCode::Enter));
+    p.handle_key(key(KeyCode::Down));
+    p.handle_key(key(KeyCode::Down));
+    p.handle_key(key(KeyCode::Right));
     assert!(p.tag_edit.is_some());
     typ(&mut p, "SMS test");
     assert_eq!(p.handle_key(key(KeyCode::Enter)), PanelEvent::Changed);
@@ -599,7 +664,8 @@ fn model_tags_are_added_saved_and_removed() {
         "{}",
         file(&dir)
     );
-    assert_eq!(p.models[0].tags, ["sms-test", "coding"]);
+    assert_eq!(p.models[p.model_cursor].id, model);
+    assert_eq!(p.models[p.model_cursor].tags, ["sms-test", "coding"]);
     // Tab picks a known tag (tags set on any model count as known).
     p.handle_key(key(KeyCode::Tab));
     assert!(
@@ -614,6 +680,12 @@ fn model_tags_are_added_saved_and_removed() {
     assert_eq!(p.handle_key(key(KeyCode::Backspace)), PanelEvent::Changed);
     assert!(tags(&dir).is_empty());
     assert!(!file(&dir).contains("tags"), "{}", file(&dir));
+    typ(&mut p, "unsaved draft");
     assert_eq!(p.handle_key(key(KeyCode::Esc)), PanelEvent::None);
     assert!(p.tag_edit.is_none());
+    assert_eq!(p.model_setting, Some(ModelSetting::Tags));
+    assert_eq!(p.models[p.model_cursor].id, model);
+    assert_eq!(p.focus, Focus::Content);
+    assert!(tags(&dir).is_empty());
+    assert!(render(&p, 120, 22).contains("Tags: none"));
 }
