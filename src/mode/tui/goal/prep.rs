@@ -267,7 +267,15 @@ pub(in crate::mode::tui) fn goal_scout(
 /// Start the interview task for the prep just begun. From that moment
 /// the user is at the keyboard, so a stale "unattended" flag from a
 /// goal turn must not refuse every question.
-pub(in crate::mode::tui) fn spawn_goal_interview(app: &mut App) {
+///
+/// The interview's clarify call runs on the session's provider (the
+/// same endpoint and model the goal turns will run on, honouring
+/// `NANOPI_GOAL_MODEL`); without a live agent there is none, and the
+/// interview falls back to its static question set.
+pub(in crate::mode::tui) fn spawn_goal_interview(
+    app: &mut App,
+    agent_slot: &Arc<Mutex<Option<Agent>>>,
+) {
     let Some(p) = app.goal_prep.as_ref() else {
         return;
     };
@@ -277,9 +285,66 @@ pub(in crate::mode::tui) fn spawn_goal_interview(app: &mut App) {
     let cwd = app.cwd.clone();
     let scout = p.scout.clone();
     let tx = p.tx.clone();
+    let slot = agent_slot.clone();
+    // Everything the provider build needs from `app`, copied out: the
+    // spawned task must not borrow the TUI.
+    let cfg_provider = app.cfg_provider.clone();
+    let api_kind = app.api_kind;
+    let account_id = app.account_id.clone();
+    let inline_think_tags = app.inline_think_tags;
     tokio::spawn(async move {
-        crate::goal::run_interview(tool, condition, cwd, scout, tx).await;
+        // Built inside the task off the live agent, so a busy slot
+        // cannot block the command handler.
+        let provider: Option<Box<dyn crate::agent::loop_::Provider>> = {
+            let guard = slot.lock().await;
+            match guard.as_ref() {
+                Some(a) => {
+                    let model = std::env::var("NANOPI_GOAL_MODEL")
+                        .ok()
+                        .filter(|m| !m.trim().is_empty())
+                        .unwrap_or_else(|| a.model.clone());
+                    Some(build_interview_provider(
+                        api_kind,
+                        &a.base_url,
+                        &a.api_key,
+                        &model,
+                        cfg_provider.as_deref(),
+                        &account_id,
+                        inline_think_tags,
+                    ))
+                }
+                None => None,
+            }
+        };
+        crate::goal::run_interview(tool, condition, cwd, scout, provider.as_deref(), tx).await;
     });
+}
+
+/// The provider one interview clarify call runs on: the session's
+/// endpoint and model, built without borrowing the `App`, wrapped in
+/// the same latency recorder the goal evaluator uses.
+fn build_interview_provider(
+    api_kind: Option<crate::provider::ApiKind>,
+    base_url: &str,
+    api_key: &str,
+    model: &str,
+    cfg_provider: Option<&str>,
+    account_id: &str,
+    inline_think_tags: Option<bool>,
+) -> Box<dyn crate::agent::loop_::Provider> {
+    let vendor = crate::vendor::pick_vendor(cfg_provider, Some(base_url), model);
+    let prompt_cache =
+        crate::account::prompt_cache_override(crate::paths::nanopi_home().as_deref(), account_id);
+    let provider = crate::provider::build(
+        api_kind,
+        base_url,
+        api_key,
+        model,
+        Some(vendor),
+        inline_think_tags,
+        prompt_cache,
+    );
+    crate::provider::latency::wrap(provider, crate::paths::nanopi_home(), &account_id, model)
 }
 
 /// Called on every tick; prints what the interview reported and hands
@@ -337,7 +402,7 @@ pub(in crate::mode::tui) fn handle_goal_cmd(
             // `goal_prep_tick`).
             let lines = begin_goal_prep(app, condition, String::new(), goal_scout(agent_slot));
             print_prep_lines(term, lines)?;
-            spawn_goal_interview(app);
+            spawn_goal_interview(app, agent_slot);
             Ok(None)
         }
     }

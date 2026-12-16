@@ -522,7 +522,11 @@ pub fn parse_questions(args: &Value) -> Result<Vec<Question>, String> {
             multi_select,
             options,
             recommended,
-            allow_other: rq.allow_other.unwrap_or(false),
+            // Omitted `allow_other` now means "Other" is offered: the
+            // user is never forced into the preset options. Callers
+            // that must not offer free text (the goal agreement's
+            // confirm question) pass `false` explicitly.
+            allow_other: rq.allow_other.unwrap_or(true),
         });
     }
     Ok(out)

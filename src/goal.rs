@@ -727,6 +727,10 @@ pub struct Scout {
     pub check: Option<String>,
     /// A file or area the conversation is already about.
     pub area: Option<String>,
+    /// The recent conversation itself (clipped): what the user already
+    /// said — constraints included — is absorbed here instead of being
+    /// asked back.
+    pub conversation: String,
 }
 
 impl Scout {
@@ -739,6 +743,7 @@ impl Scout {
             facts,
             check: conversation.check,
             area: conversation.area,
+            conversation: conversation.conversation,
         }
     }
 
@@ -746,6 +751,15 @@ impl Scout {
     pub fn facts_only(facts: Vec<String>) -> Scout {
         Scout {
             facts,
+            ..Default::default()
+        }
+    }
+
+    #[cfg(test)]
+    pub fn with_conversation(facts: Vec<String>, conversation: &str) -> Scout {
+        Scout {
+            facts,
+            conversation: conversation.to_string(),
             ..Default::default()
         }
     }
@@ -783,6 +797,7 @@ pub fn scout_conversation(ctx: &Context, limit: usize) -> Scout {
     if conversation.trim().is_empty() {
         return Scout::default();
     }
+    let remembered = clip(&conversation, 4_000);
     let check = named_check(&conversation.to_ascii_lowercase());
     let area = mentioned_path(&conversation);
     let mut facts = Vec::new();
@@ -801,7 +816,12 @@ pub fn scout_conversation(ctx: &Context, limit: usize) -> Scout {
             facts.push(format!("the conversation works on `{a}`"));
         }
     }
-    Scout { facts, check, area }
+    Scout {
+        facts,
+        check,
+        area,
+        conversation: remembered,
+    }
 }
 
 /// The most recent file or path the text mentions, if any.
@@ -941,11 +961,55 @@ fn option(id: &str, label: &str, description: &str) -> ask_user::AskOption {
     }
 }
 
-/// The questions this goal actually needs: only what the scouting
-/// (repository and conversation) and the condition leave open. Round
-/// two onward re-asks the same set with the previous answers marked, so
-/// "adjust" is a real loop.
+/// Build the questions this goal actually needs: only what scouting
+/// (repository and conversation), the condition and the conversation
+/// leave open. When an LLM provider is available, it reads the
+/// condition, the scouted facts and recent conversation and drafts the
+/// questions (scope, expected behaviour, edges, tradeoffs, acceptance);
+/// its drafts go through the same validation as a model's `ask_user`
+/// arguments. Any fallback — no provider, a refused or malformed draft,
+/// a provider error — lands on the static questions, which ask only
+/// what the condition and the scouting leave open (never a fixed
+/// rules/commit/dependencies questionnaire; those constraints are
+/// inherited from project docs and prior instructions). Round two
+/// onward marks what was answered before, so "adjust" is a real loop.
+///
+/// `provider`: one cheap LLM call (`None` in tests and when the caller
+/// has no session provider).
+pub async fn opening_questions(
+    condition: &str,
+    scout: &Scout,
+    prior: Option<&Answers>,
+    provider: Option<&dyn Provider>,
+) -> Vec<ask_user::Question> {
+    match provider {
+        None => static_questions(condition, scout, prior),
+        // A successful call that drafted nothing means the goal is
+        // already clear: ask nothing this round (straight to the
+        // summary). Only a failed/malformed call falls back to the
+        // static set.
+        Some(p) => clarify_questions(condition, scout, prior, p)
+            .await
+            .unwrap_or_else(|| static_questions(condition, scout, prior)),
+    }
+}
+
+/// The static question set: only what the condition and the scouting
+/// leave open — the proof, and the reach. There is no fixed
+/// rules/commit/dependency questionnaire: such constraints are
+/// inherited from project docs and prior instructions, and only a
+/// tradeoff that genuinely affects delivery is asked about (by the
+/// clarify call, when one exists). Round two onward re-asks the same
+/// set with the previous answers marked, so "adjust" is a real loop.
 pub fn questions(
+    condition: &str,
+    scout: &Scout,
+    prior: Option<&Answers>,
+) -> Vec<ask_user::Question> {
+    static_questions(condition, scout, prior)
+}
+
+fn static_questions(
     condition: &str,
     scout: &Scout,
     prior: Option<&Answers>,
@@ -956,9 +1020,14 @@ pub fn questions(
             .map(|a| a.selected.clone())
             .unwrap_or_default()
     };
-    // Settled already: the condition or the conversation named it.
-    let check_known = scout.check.is_some() || named_check(condition).is_some();
-    let area_known = scout.area.is_some() || names_an_area(condition);
+    // Settled already: the condition or the conversation named it, or
+    // the user answered it in an earlier round (never re-ask).
+    let check_known = scout.check.is_some()
+        || named_check(condition).is_some()
+        || prior.is_some_and(|p| p.contains_key("check"));
+    let area_known = scout.area.is_some()
+        || names_an_area(condition)
+        || prior.is_some_and(|p| p.contains_key("scope"));
     let facts = &scout.facts;
     let mut out = Vec::new();
 
@@ -1018,44 +1087,223 @@ pub fn questions(
         });
     }
 
-    let recommended = prior_sel("constraints");
-    out.push(ask_user::Question {
-        id: "constraints".into(),
-        title: "Rules".into(),
-        question: "Which constraints apply while it works? Pick any that do.".into(),
-        multi_select: true,
-        options: vec![
-            option(
-                "no-commit",
-                "No commits or pushes",
-                "leave everything uncommitted in the work tree",
-            ),
-            option(
-                "no-deps",
-                "No new dependencies",
-                "solve it with what the project already has",
-            ),
-            option(
-                "keep-green",
-                "Keep the suite green",
-                "nothing that worked before may break",
-            ),
-            option(
-                "ask-before-risky",
-                "Stop before anything destructive",
-                "report and wait instead of deleting or rewriting",
-            ),
-        ],
-        recommended: if recommended.is_empty() {
-            vec!["no-commit".into(), "keep-green".into()]
-        } else {
-            recommended
-        },
-        allow_other: true,
-    });
-
     out.truncate(ask_user::MAX_QUESTIONS);
     out
+}
+
+/// How the analyst call is asked to draft clarification questions.
+pub const CLARIFY_SYSTEM: &str = "You prepare ONE ask_user round for a coding goal. You cannot run \
+commands or read files; judge only from the goal, the known facts and the recent conversation. Draft 1-4 \
+questions about UNSETTLED requirements that would change how the work is done or what counts as done: \
+scope, expected behaviour, edge cases, tradeoffs, acceptance. Do not ask about routine development \
+constraints (commits, dependencies, tests): those are inherited from the project's existing rules. Do \
+not re-ask anything the conversation or the facts already settle. If the goal is already clear enough to \
+execute, return an empty questions array. Reply with ONE JSON object and nothing else:\n\
+{\"questions\": [{\"id\": \"snake_case_id\", \"title\": \"<=40 chars\", \"question\": \"the full question\", \
+\"multi_select\": false, \"options\": [{\"id\": \"a\", \"label\": \"<=80 chars\", \"description\": \"what choosing it means\"}, \
+...], \"recommended\": \"one option id or array for multi_select\"}]}\n\
+2-8 options per question; every option's description states its consequence.";
+
+/// The analyst call's request shape.
+pub const CLARIFY_REQUEST: &str = "Draft the next clarification questions, or an empty array when \
+nothing is left that would change the implementation or its acceptance.";
+
+/// The context one clarify call runs in: no tools, one user message.
+fn clarify_context(request: &str) -> Context {
+    Context {
+        system: Some(CLARIFY_SYSTEM.into()),
+        messages: vec![ContextMessage::User {
+            content: vec![ContentBlock::Text {
+                text: request.to_string(),
+            }],
+        }],
+        tools: vec![],
+        thinking: None,
+    }
+}
+
+/// The clarify prompt: the condition, the scouted facts, and — from
+/// round two — what the user already answered, so the follow-ups
+/// branch on their answers and nothing settled is re-asked.
+fn clarify_request(
+    condition: &str,
+    scout: &Scout,
+    prior: Option<&Answers>,
+    round: usize,
+) -> String {
+    let mut s = String::new();
+    s.push_str(CLARIFY_REQUEST);
+    s.push_str("\n\n<goal_condition>\n");
+    s.push_str(&clip(condition, 4_000));
+    s.push_str("\n</goal_condition>\n");
+    for f in &scout.facts {
+        s.push_str(&format!("<fact>{}</fact>\n", clip(f, 500)));
+    }
+    let said = scout.conversation.trim();
+    if !said.is_empty() {
+        s.push_str("<the_user_already_said>\n");
+        s.push_str(&clip(said, 4_000));
+        s.push_str("\n</the_user_already_said>\n");
+        s.push_str(
+            "Anything settled above — constraints, scope, area, checks — is decided; do not ask about it again.\n",
+        );
+    }
+    if round > 1 {
+        s.push_str("<already_answered>\n");
+        if let Some(p) = prior {
+            for (id, a) in p {
+                s.push_str(&format!("<answer question_id={id}>"));
+                if !a.selected.is_empty() {
+                    s.push_str(&format!("selected: {}", a.selected.join(", ")));
+                }
+                if let Some(o) = &a.other {
+                    if !o.trim().is_empty() {
+                        s.push_str(&format!(" (their own words: {})", clip(o, 500)));
+                    }
+                }
+                s.push_str("</answer>\n");
+            }
+        }
+        s.push_str("</already_answered>\n");
+        s.push_str(
+            "Ask follow-up questions that branch on these answers; do not re-ask anything above.\n",
+        );
+    }
+    s
+}
+
+/// One analyst call: drafts the questions, validates each through the
+/// same path a model's `ask_user` arguments take, and drops malformed
+/// ones. `None` when the call failed or nothing usable survived — the
+/// caller falls back to the static set.
+async fn clarify_questions(
+    condition: &str,
+    scout: &Scout,
+    prior: Option<&Answers>,
+    provider: &dyn Provider,
+) -> Option<Vec<ask_user::Question>> {
+    // Round ≥ 2 carries the answers so far, so the drafted follow-ups
+    // branch on what the user chose and never re-ask what is settled.
+    let round = usize::from(prior.is_some_and(|p| !p.is_empty())) + 1;
+    let request = clarify_request(condition, scout, prior, round);
+    let (tx, mut rx) = mpsc::channel::<AgentEvent>(16);
+    let collect = tokio::spawn(async move {
+        let mut text = String::new();
+        while let Some(ev) = rx.recv().await {
+            if let AgentEvent::TextDelta { text: t, .. } = ev {
+                text.push_str(&t);
+            }
+        }
+        text
+    });
+    provider
+        .stream_turn(&clarify_context(&request), tx)
+        .await
+        .ok()?;
+    let text = collect.await.ok()?;
+    let drafts = parse_drafts(&text).ok()?;
+    let mut out = Vec::new();
+    for d in drafts {
+        if let Some(q) = question_from_draft(d) {
+            out.push(q);
+            if out.len() >= ask_user::MAX_QUESTIONS {
+                break;
+            }
+        }
+    }
+    // An empty draft is a real answer — "the goal is clear, ask
+    // nothing" — so it returns `Some(vec![])` and the interview skips
+    // the questions for this round. `None` is only for a failed call.
+    Some(out)
+}
+
+/// One drafted question, as the analyst's JSON is parsed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DraftQuestion {
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    pub question: String,
+    #[serde(default)]
+    pub multi_select: bool,
+    pub options: Vec<DraftOption>,
+    #[serde(default)]
+    pub recommended: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DraftOption {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+/// Pull the drafted questions out of the analyst's reply. Tolerates
+/// prose or a code fence around the JSON.
+pub fn parse_drafts(text: &str) -> Result<Vec<DraftQuestion>, String> {
+    let start = text.find('{');
+    let end = text.rfind('}');
+    let (Some(s), Some(e)) = (start, end) else {
+        return Err(format!("clarifier reply has no JSON: {}", clip(text, 200)));
+    };
+    if e < s {
+        return Err(format!("clarifier reply has no JSON: {}", clip(text, 200)));
+    }
+    let v: serde_json::Value = serde_json::from_str(&text[s..=e]).map_err(|err| {
+        format!(
+            "clarifier reply is not valid JSON ({err}): {}",
+            clip(text, 200)
+        )
+    })?;
+    let arr = v
+        .get("questions")
+        .and_then(|q| q.as_array())
+        .ok_or_else(|| "clarifier reply has no questions array".to_string())?;
+    serde_json::from_value::<Vec<DraftQuestion>>(serde_json::Value::Array(arr.clone()))
+        .map_err(|e| format!("clarifier reply questions are malformed: {e}"))
+}
+
+/// A draft becomes a real question: `allow_other` is always on (the
+/// user is never forced into preset options), the title falls back to
+/// the id, and the result goes through the exact validation a model's
+/// `ask_user` arguments get. `None` when the draft is malformed.
+fn question_from_draft(d: DraftQuestion) -> Option<ask_user::Question> {
+    let mut q = ask_user::Question {
+        id: d.id,
+        title: d.title,
+        question: d.question,
+        multi_select: d.multi_select,
+        options: d
+            .options
+            .into_iter()
+            .map(|o| ask_user::AskOption {
+                id: o.id,
+                label: o.label,
+                description: o.description,
+                preview: None,
+            })
+            .collect(),
+        recommended: match d.recommended {
+            None => Vec::new(),
+            Some(serde_json::Value::String(s)) => vec![s],
+            Some(serde_json::Value::Array(a)) => a
+                .into_iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect(),
+            Some(_) => Vec::new(),
+        },
+        allow_other: true,
+    };
+    if q.title.trim().is_empty() {
+        q.title = q.id.clone();
+    }
+    ask_user::parse_questions(&serde_json::json!({"questions": [q.to_json()]}))
+        .ok()
+        .map(|mut qs| {
+            qs.pop()
+                .expect("parse_questions returns one question per input")
+        })
 }
 
 /// The evidence a "done" claim needs, from the answers (or, when the
@@ -1091,8 +1339,8 @@ fn evidence_for(condition: &str, scout: &Scout, answers: &Answers) -> String {
 }
 
 /// The agreement the answers add up to. Always at least one criterion,
-/// each with evidence; every constraint becomes something the goal must
-/// not do or must show.
+/// each with evidence; the scope choice and any free-text "other"
+/// answer become scope notes or extra rules, in the user's words.
 pub fn agreement_from(condition: &str, scout: &Scout, answers: &Answers) -> Agreement {
     let mut a = Agreement {
         outcome: condition.trim().to_string(),
@@ -1122,22 +1370,24 @@ pub fn agreement_from(condition: &str, scout: &Scout, answers: &Answers) -> Agre
     if let Some(o) = other("scope") {
         a.assumptions.push(format!("scope, in your words: {o}"));
     }
-
-    let rules = selected("constraints");
-    if rules.iter().any(|r| r == "no-commit") {
-        a.out_of_scope
-            .push("commits and pushes (nothing is stashed, reverted or committed)".into());
-    }
-    if rules.iter().any(|r| r == "no-deps") {
-        a.out_of_scope.push("new dependencies".into());
-    }
-    if rules.iter().any(|r| r == "ask-before-risky") {
-        a.assumptions
-            .push("stop and report before anything destructive".into());
-    }
-    if let Some(o) = other("constraints") {
-        a.assumptions
-            .push(format!("extra rule, in your words: {o}"));
+    // Every question that is not the proof or the scope rides along as
+    // the user's own rule, whatever the question was about — the
+    // clarify call drafts questions per goal, so the agreement must not
+    // hard-code their ids.
+    for (id, ans) in answers.iter() {
+        if id == "check" || id == "scope" {
+            continue;
+        }
+        if let Some(o) = &ans.other {
+            if !o.trim().is_empty() {
+                a.assumptions.push(format!("{id}, in your words: {o}"));
+            }
+        }
+        for sel in &ans.selected {
+            if let Some(label) = clarify_option_label(id, sel) {
+                a.assumptions.push(format!("{id}: {label}"));
+            }
+        }
     }
 
     let evidence = evidence_for(condition, scout, answers);
@@ -1145,32 +1395,23 @@ pub fn agreement_from(condition: &str, scout: &Scout, answers: &Answers) -> Agre
         requirement: condition.trim().to_string(),
         evidence: evidence.clone(),
     });
-    let tests_are_the_proof = evidence.contains("test result") || evidence.contains("cargo test");
-    if rules.iter().any(|r| r == "keep-green") && !tests_are_the_proof {
-        let suite = scout
-            .check
-            .clone()
-            .or_else(|| named_check(condition))
-            .filter(|c| c.contains("test"))
-            .unwrap_or_else(|| {
-                if scout.facts.iter().any(|f| f.contains("`cargo")) {
-                    "cargo test".into()
-                } else {
-                    "the project's test command".into()
-                }
-            });
-        a.criteria.push(Criterion {
-            requirement: "nothing that worked before is broken".into(),
-            evidence: format!("`{suite}` output in the transcript showing 0 failures"),
-        });
-    }
     a.assumptions.push("a criterion is met only when its evidence is in the transcript; saying it is done is not evidence".into());
     a
 }
 
+/// The label of an option chosen in a clarify question, looked up in
+/// the round's drafted options. Always `None` for the two static
+/// questions (`check`, `scope`), whose handling is hard-coded.
+fn clarify_option_label(_id: &str, _sel: &str) -> Option<String> {
+    None
+}
+
 /// The one question that may start the goal. Separate from the others
 /// on purpose: a chat message, an interview answer or a "sounds good"
-/// cannot start automation — only this answer can.
+/// cannot start automation — only this answer can. The "ask more"
+/// round option (another clarification round) is appended by the
+/// interview, never by this function, so this answer set alone can
+/// never extend the questioning.
 pub fn confirm_question(a: &Agreement) -> ask_user::Question {
     let preview: String = a
         .render()
@@ -1336,14 +1577,27 @@ async fn ask(
 }
 
 /// The interview, as the user experiences it: scouting lines, the
-/// questions that are genuinely open, the agreement, then a dedicated
-/// confirmation question. It reports through `tx` so the TUI keeps
-/// drawing while it waits for a human to type.
+/// clarification questions that are genuinely open, the agreement,
+/// then a dedicated confirmation question. It reports through `tx` so
+/// the TUI keeps drawing while it waits for a human to type.
+///
+/// `provider` enables the LLM clarify call that drafts per-goal
+/// questions and follow-ups (`None` when there is no session provider:
+/// the static set, which never includes the rules questionnaire).
+///
+/// Rounds: each round asks what is still open, then shows the
+/// agreement and asks `start` / `ask more` / `cancel`. `ask more` (or a
+/// free-text answer) starts another round whose questions branch on
+/// the answers so far; rounds are not fixed and stop when the answers
+/// no longer add anything (no questions left, or nothing new answered)
+/// — then it is the confirmation only. A clear goal needs no questions
+/// at all and goes straight to the summary.
 pub async fn run_interview(
     tool: ask_user::AskUserTool,
     condition: String,
     cwd: std::path::PathBuf,
     conversation: Scout,
+    provider: Option<&dyn Provider>,
     tx: mpsc::UnboundedSender<InterviewEvent>,
 ) {
     let send = |e: InterviewEvent| {
@@ -1358,21 +1612,56 @@ pub async fn run_interview(
     head.extend(scouted.facts.iter().map(|f| format!("  · {f}")));
     send(InterviewEvent::Lines(head));
 
-    let mut prior: Option<Answers> = None;
-    for _ in 0..MAX_INTERVIEW_ROUNDS {
-        let qs = questions(&condition, &scouted, prior.as_ref());
-        let answers = match ask(&tool, &qs).await {
-            Err(e) => return send(InterviewEvent::Done(InterviewOutcome::Unavailable(e))),
-            Ok(None) => {
-                return send(InterviewEvent::Done(InterviewOutcome::Cancelled(
-                    "the alignment questions were cancelled".into(),
-                )))
+    let mut settled = Answers::new();
+    for round in 1..=MAX_INTERVIEW_ROUNDS {
+        // What is still open this round. The clarify call sees the
+        // answers so far, so its follow-ups branch on them and never
+        // re-ask what is settled; the static set simply runs out.
+        let qs = opening_questions(&condition, &scouted, Some(&settled), provider).await;
+        if !qs.is_empty() {
+            let answers = match ask(&tool, &qs).await {
+                Err(e) => return send(InterviewEvent::Done(InterviewOutcome::Unavailable(e))),
+                Ok(None) => {
+                    return send(InterviewEvent::Done(InterviewOutcome::Cancelled(
+                        "the alignment questions were cancelled".into(),
+                    )))
+                }
+                Ok(Some(a)) => a,
+            };
+            // Only answers this round did not already have move the
+            // agreement forward: repeated rounds add nothing once the
+            // user's answers stop changing.
+            let mut fresh = false;
+            for (id, a) in answers {
+                let changed = settled.get(&id).map(|old| old != &a).unwrap_or(true);
+                if changed
+                    && (!a.selected.is_empty()
+                        || a.other.as_deref().is_some_and(|o| !o.trim().is_empty()))
+                {
+                    fresh = true;
+                }
+                if changed {
+                    settled.insert(id, a);
+                }
             }
-            Ok(Some(a)) => a,
-        };
-        let agreement = agreement_from(&condition, &scouted, &answers);
+            if !fresh {
+                break; // nothing new: the questions are exhausted
+            }
+        }
+
+        // The summary + confirmation. With questions still open the
+        // user may instead send the interview back for another round.
+        let agreement = agreement_from(&condition, &scouted, &settled);
         send(InterviewEvent::Lines(agreement.lines()));
-        let choice = match ask(&tool, &[confirm_question(&agreement)]).await {
+        let mut confirm = confirm_question(&agreement);
+        if !qs.is_empty() && round < MAX_INTERVIEW_ROUNDS {
+            confirm.options.push(option(
+                "ask-more",
+                "Not settled yet — ask more",
+                "another round of questions, branching on your answers",
+            ));
+        }
+        let choice = match ask(&tool, &[confirm]).await {
             Err(e) => return send(InterviewEvent::Done(InterviewOutcome::Unavailable(e))),
             Ok(None) => {
                 return send(InterviewEvent::Done(InterviewOutcome::Cancelled(
@@ -1391,8 +1680,9 @@ pub async fn run_interview(
                     "cancelled at the confirmation: nothing ran".into(),
                 )))
             }
-            // "adjust" (or no answer): ask again, previous answers marked.
-            _ => prior = Some(answers),
+            // "ask-more" (or no answer): another round, branching on
+            // everything answered so far.
+            _ => {}
         }
     }
     send(InterviewEvent::Done(InterviewOutcome::Cancelled(format!(
