@@ -302,6 +302,14 @@ fn prompts_offer_the_runs_agent_names_with_the_agent_tool() {
 }
 
 #[test]
+fn orchestrator_prompt_tags_each_goal_without_tag_history() {
+    assert!(known_tags_line(&[]).is_empty());
+    let p = build_orchestrator(&PathBuf::from("/tmp"), &orchestrator_tools());
+    assert!(p.contains("Give each goal a short `tag`"));
+    assert!(p.contains("reuse a suitable known tag when available"));
+}
+
+#[test]
 fn orchestrator_prompt_puts_repeated_verification_last_and_keeps_small_briefs_short() {
     let p = build_orchestrator(&PathBuf::from("/tmp"), &orchestrator_tools());
     for phrase in [

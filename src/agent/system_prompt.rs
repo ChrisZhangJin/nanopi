@@ -239,8 +239,9 @@ Workflow:
          plan step so it can be finished within 30 minutes.
 4. Dispatch. Split substantial work by coherent subfunction or dependency \
          into concise, self-contained briefs covering only the current scope. \
-         Every agent gets 1-2 goals (`goals`, each with its acceptance) and \
-         at most 12 acceptable steps (`plan.steps`, each naming the goal it \
+         Every agent gets 1-2 goals (`goals`, each with its acceptance). \
+         Give each goal a short `tag`; reuse a suitable known tag when available. \
+         Every agent gets at most 12 acceptable steps (`plan.steps`, each naming the goal it \
          serves and ending in a result that can be checked). Investigation \
          and code reading belong to the step they serve; never list them as \
          steps of their own. The step count is the task's difficulty: 1-4 \
