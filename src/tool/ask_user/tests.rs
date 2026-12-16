@@ -309,3 +309,66 @@ async fn mixed_batch_refuses_every_call() {
     // Without ask_user registered, nothing special happens.
     assert!(exclusive_batch_registry(&ToolRegistry::orchestrator(), &batch).is_none());
 }
+
+// ── T5-4: allow_other defaults to true when omitted ─────────────────
+
+#[test]
+fn t5_4_allow_other_defaults_on_and_explicit_false_still_wins() {
+    // Omitted: Other is offered — the caller opts out, not in.
+    let qs = parse_questions(&json!({"questions": [q("x", false)]})).unwrap();
+    assert!(qs[0].allow_other);
+    // Explicit false keeps its meaning.
+    let mut no = q("x", false);
+    no["allow_other"] = json!(false);
+    let qs = parse_questions(&json!({"questions": [no]})).unwrap();
+    assert!(!qs[0].allow_other);
+    // Explicit true, as before.
+    let mut yes = q("x", false);
+    yes["allow_other"] = json!(true);
+    let qs = parse_questions(&json!({"questions": [yes]})).unwrap();
+    assert!(qs[0].allow_other);
+}
+
+#[tokio::test]
+async fn t5_4_free_text_returns_verbatim_and_preset_path_unchanged() {
+    let (tool, mut rx) = channel();
+    let ui = tokio::spawn(async move {
+        let req = rx.recv().await.unwrap();
+        assert!(req.questions[0].allow_other, "Other offered by default");
+        req.answer(AskUserReply::Answered(BTreeMap::from([(
+            "x".to_string(),
+            Answer {
+                selected: vec![],
+                other: Some("自定义 custom 123 !@#".into()),
+            },
+        )])));
+    });
+    let out = tool
+        .execute(json!({"questions": [q("x", false)]}), &ctx())
+        .await
+        .unwrap();
+    ui.await.unwrap();
+    let v: Value = serde_json::from_str(&out.content).unwrap();
+    // The user's text goes back to the orchestrator exactly as typed.
+    assert_eq!(v["answers"]["x"]["other"], json!("自定义 custom 123 !@#"));
+    // The preset path: an option choice arrives as before.
+    let (tool, mut rx) = channel();
+    let ui = tokio::spawn(async move {
+        let req = rx.recv().await.unwrap();
+        req.answer(AskUserReply::Answered(BTreeMap::from([(
+            "x".to_string(),
+            Answer {
+                selected: vec!["b".into()],
+                other: None,
+            },
+        )])));
+    });
+    let out = tool
+        .execute(json!({"questions": [q("x", false)]}), &ctx())
+        .await
+        .unwrap();
+    ui.await.unwrap();
+    let v: Value = serde_json::from_str(&out.content).unwrap();
+    assert_eq!(v["answers"]["x"]["selected"], json!(["b"]));
+    assert_eq!(v["answers"]["x"]["other"], json!(null));
+}

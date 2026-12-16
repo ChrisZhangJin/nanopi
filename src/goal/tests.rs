@@ -304,7 +304,7 @@ fn an_incomplete_agreement_is_never_used() {
 #[test]
 fn questions_ask_only_what_the_condition_leaves_open() {
     // A named check settles "what proves it"; a named file settles
-    // "how far".
+    // "how far". The old fixed Rules questionnaire is gone either way.
     let no_scout = Scout::default();
     let qs = questions(
         "fix the flaky retry test in src/provider/retry.rs",
@@ -314,7 +314,7 @@ fn questions_ask_only_what_the_condition_leaves_open() {
     let ids: Vec<&str> = qs.iter().map(|q| q.id.as_str()).collect();
     assert_eq!(
         ids,
-        vec!["check", "constraints"],
+        vec!["check"],
         "the area is named, the check is not: {ids:?}"
     );
     let ids: Vec<String> = questions(
@@ -325,11 +325,7 @@ fn questions_ask_only_what_the_condition_leaves_open() {
     .iter()
     .map(|q| q.id.clone())
     .collect();
-    assert_eq!(
-        ids,
-        vec!["constraints"],
-        "both settled: only the rules remain"
-    );
+    assert_eq!(ids, Vec::<String>::new(), "both settled: nothing is asked");
     // Nothing settled: the check is asked (with the scouting fact as
     // the recommendation) and the scope is asked.
     let scouted = Scout::facts_only(vec![
@@ -337,11 +333,34 @@ fn questions_ask_only_what_the_condition_leaves_open() {
     ]);
     let qs = questions("make the build fast", &scouted, None);
     let ids: Vec<&str> = qs.iter().map(|q| q.id.as_str()).collect();
-    assert_eq!(ids, vec!["check", "scope", "constraints"]);
+    assert_eq!(ids, vec!["check", "scope"]);
     assert_eq!(qs[0].recommended, vec!["tests"]);
     assert!(qs[0].allow_other);
-    assert!(qs[2].multi_select);
-    // Round two marks what was answered before.
+    // No question any more is multi-select: the rules questionnaire
+    // was the only one.
+    assert!(qs.iter().all(|q| !q.multi_select));
+    // No rules/commit/dependency question anywhere, whatever is open.
+    for cond in [
+        "make it nicer",
+        "all tests pass",
+        "rewrite the config parser",
+    ] {
+        for q in questions(cond, &Scout::default(), None) {
+            assert_ne!(q.id, "constraints");
+            assert!(
+                !q.question.to_ascii_lowercase().contains("commit"),
+                "no commit question: {}",
+                q.question
+            );
+            assert!(
+                !q.title.eq_ignore_ascii_case("Rules"),
+                "no fixed Rules questionnaire: {}",
+                q.title
+            );
+        }
+    }
+    // Round two marks what was answered before, and does not re-ask
+    // what the user already settled.
     let mut prior = Answers::new();
     prior.insert(
         "scope".into(),
@@ -351,7 +370,23 @@ fn questions_ask_only_what_the_condition_leaves_open() {
         },
     );
     let again = questions("make the build fast", &scouted, Some(&prior));
-    assert_eq!(again[1].recommended, vec!["thorough"]);
+    let ids: Vec<&str> = again.iter().map(|q| q.id.as_str()).collect();
+    assert_eq!(ids, vec!["check"], "settled scope is not re-asked: {ids:?}");
+    // Round two onward: what the user settled is not asked again.
+    let mut settled = Answers::new();
+    settled.insert(
+        "check".into(),
+        ask_user::Answer {
+            selected: vec!["tests".into()],
+            other: None,
+        },
+    );
+    let qs = questions("make it nicer", &Scout::default(), Some(&settled));
+    assert!(
+        qs.iter().all(|q| q.id != "check"),
+        "a settled check is not re-asked: {:?}",
+        qs.iter().map(|q| &q.id).collect::<Vec<_>>()
+    );
     assert!(named_check("all cargo test cases pass").is_some());
     assert!(named_check("fix `cargo test --lib`").is_some());
     assert!(named_check("make it nicer").is_none());
@@ -376,13 +411,6 @@ fn answers_become_criteria_with_evidence_and_limits() {
             other: None,
         },
     );
-    a.insert(
-        "constraints".into(),
-        ask_user::Answer {
-            selected: vec!["no-commit".into(), "keep-green".into()],
-            other: None,
-        },
-    );
     let ag = agreement_from("make the build fast", &Scout::default(), &a);
     assert!(ag.is_complete());
     assert!(ag.confirmed);
@@ -392,7 +420,6 @@ fn answers_become_criteria_with_evidence_and_limits() {
         "{:?}",
         ag.criteria
     );
-    assert!(ag.out_of_scope.iter().any(|s| s.contains("commits")));
     assert!(ag.out_of_scope.iter().any(|s| s.contains("refactors")));
     assert!(ag.assumptions.iter().any(|s| s.contains("transcript")));
     // Free text anywhere is kept, and never silently dropped.
@@ -405,7 +432,7 @@ fn answers_become_criteria_with_evidence_and_limits() {
         },
     );
     a.insert(
-        "constraints".into(),
+        "edge".into(),
         ask_user::Answer {
             selected: vec![],
             other: Some("keep the public API".into()),
@@ -559,7 +586,7 @@ fn conversation_scouting_settles_what_it_already_names() {
         .collect();
     assert_eq!(
         ids,
-        vec!["constraints"],
+        Vec::<String>::new(),
         "both settled by the conversation: {ids:?}"
     );
     // The agreement's evidence comes from the conversation's check,
@@ -581,7 +608,7 @@ fn conversation_scouting_settles_what_it_already_names() {
         "{:?}",
         scouted.facts
     );
-    assert_eq!(questions("make the build fast", &scouted, None).len(), 3);
+    assert_eq!(questions("make the build fast", &scouted, None).len(), 2);
     // Only the recent turns are read.
     let c = ctx_with(vec![
         user("`cargo clippy` matters here"),
@@ -605,12 +632,14 @@ async fn the_interview_shows_repository_and_conversation_scouting() {
         facts: vec!["the conversation already names the check `cargo test`".into()],
         check: Some("cargo test".into()),
         area: None,
+        conversation: String::new(),
     };
     let task = tokio::spawn(run_interview(
         tool,
         "make the build fast".into(),
         std::path::PathBuf::from("/tmp"),
         conversation,
+        None,
         tx,
     ));
     while let Some(req) = rx.recv().await {
@@ -668,13 +697,14 @@ async fn the_interview_confirms_only_after_an_explicit_start() {
         "make the build fast".into(),
         cwd,
         Scout::default(),
+        None,
         tx,
     ));
     let mut confirms = 0;
     while let Some(req) = rx.recv().await {
         if req.questions.iter().any(|q| q.id == "confirm") {
             confirms += 1;
-            let pick = if confirms == 1 { "adjust" } else { "start" };
+            let pick = if confirms == 1 { "ask-more" } else { "start" };
             req.answer(ask_user::AskUserReply::Answered(BTreeMap::from([(
                 "confirm".into(),
                 ask_user::Answer {
@@ -733,6 +763,7 @@ async fn cancelling_the_interview_starts_nothing() {
         "make the build fast".into(),
         std::path::PathBuf::from("/tmp"),
         Scout::default(),
+        None,
         tx,
     ));
     let req = rx.recv().await.unwrap();
@@ -760,6 +791,7 @@ async fn an_unattended_interview_reports_unavailable_instead_of_waiting() {
         "make the build fast".into(),
         std::path::PathBuf::from("/tmp"),
         Scout::default(),
+        None,
         tx,
     )
     .await;
@@ -829,4 +861,385 @@ async fn evaluate_end_to_end_with_a_canned_provider() {
     assert_eq!(e.verdict, Verdict::Met);
     assert_eq!(u.input_tokens + u.output_tokens, 10);
     assert!(evaluate(&Canned("no idea"), "c", "t").await.is_err());
+}
+
+// ── T5: the multi-round clarification interview ─────────────────────
+
+/// A provider whose replies come off a scripted queue: the n-th clarify
+/// call gets the n-th entry. The system prompt is never checked; only
+/// the reply matters.
+struct Scripted {
+    replies: std::sync::Mutex<std::collections::VecDeque<String>>,
+    /// What the clarify calls were actually asked, for assertions.
+    requests: std::sync::Mutex<Vec<String>>,
+}
+
+impl Scripted {
+    fn new(replies: Vec<String>) -> Self {
+        Self {
+            replies: std::sync::Mutex::new(replies.into()),
+            requests: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+    fn of_strs(replies: &[&str]) -> Self {
+        Self::new(replies.iter().map(|r| r.to_string()).collect())
+    }
+    fn requests(&self) -> Vec<String> {
+        self.requests.lock().unwrap().clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl Provider for Scripted {
+    fn id(&self) -> &'static str {
+        "scripted"
+    }
+    async fn stream_turn(
+        &self,
+        ctx: &Context,
+        tx: mpsc::Sender<AgentEvent>,
+    ) -> Result<Usage, String> {
+        if let Some(ContextMessage::User { content }) = ctx.messages.first() {
+            if let Some(ContentBlock::Text { text }) = content.first() {
+                self.requests.lock().unwrap().push(text.clone());
+            }
+        }
+        let reply = self
+            .replies
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| r#"{"questions": []}"#.into());
+        let _ = tx
+            .send(AgentEvent::TextDelta {
+                content_index: 0,
+                text: reply,
+            })
+            .await;
+        let _ = tx
+            .send(AgentEvent::Done {
+                finish_reason: crate::event::FinishReason::Stop,
+                usage: Usage::default(),
+            })
+            .await;
+        Ok(Usage::default())
+    }
+}
+
+fn draft(id: &str, question: &str, options: &[(&str, &str, &str)]) -> String {
+    let opts: Vec<String> = options
+        .iter()
+        .map(|(id, label, desc)| {
+            format!(r#"{{"id": "{id}", "label": "{label}", "description": "{desc}"}}"#)
+        })
+        .collect();
+    format!(
+        r#"{{"questions": [{{"id": "{id}", "title": "Clarify", "question": "{question}", "multi_select": false, "options": [{}], "recommended": "{}"}}]}}"#,
+        opts.join(", "),
+        options.first().map(|o| o.0).unwrap_or(""),
+    )
+}
+
+/// Answer every question with its recommended option, except `pick`
+/// overrides for given ids. Records each round's question ids.
+async fn answer_rounds(
+    rx: &mut ask_user::AskUserReceiver,
+    picks: &[(usize, &str, &str)], // (round, question id, option id)
+    asked: &mut Vec<Vec<String>>,
+    confirm_picks: &mut Vec<String>,
+) {
+    let mut round = 0;
+    while let Some(req) = rx.recv().await {
+        let is_confirm = req.questions.iter().any(|q| q.id == "confirm");
+        if is_confirm {
+            let pick = confirm_picks.remove(0);
+            req.answer(ask_user::AskUserReply::Answered(BTreeMap::from([(
+                "confirm".into(),
+                ask_user::Answer {
+                    selected: vec![pick],
+                    other: None,
+                },
+            )])));
+            if confirm_picks.is_empty() {
+                return;
+            }
+            continue;
+        }
+        round += 1;
+        asked.push(req.questions.iter().map(|q| q.id.clone()).collect());
+        let mut m = BTreeMap::new();
+        for q in &req.questions {
+            let forced = picks
+                .iter()
+                .filter(|(r, id, _)| *r == round && id == &q.id)
+                .map(|(_, _, o)| o.to_string())
+                .next();
+            let sel = forced.unwrap_or_else(|| {
+                if q.recommended.is_empty() {
+                    q.options[0].id.clone()
+                } else {
+                    q.recommended[0].clone()
+                }
+            });
+            m.insert(
+                q.id.clone(),
+                ask_user::Answer {
+                    selected: vec![sel],
+                    other: None,
+                },
+            );
+        }
+        req.answer(ask_user::AskUserReply::Answered(m));
+    }
+}
+
+/// T5-1: a goal with an open requirement goes through at least two ask
+/// rounds, and the second round's questions depend on the first
+/// round's answers (the clarify call receives them).
+#[tokio::test]
+async fn t5_1_open_goal_is_clarified_in_multiple_dependent_rounds() {
+    let (tool, mut rx) = ask_user::channel();
+    let (tx, mut events) = mpsc::unbounded_channel();
+    let provider = Scripted::new(vec![
+        // Round 1: an open tradeoff.
+        draft(
+            "fallback",
+            "When the primary API fails, what should the goal's command do?",
+            &[
+                ("fail", "Fail fast", "the turn ends with the error"),
+                (
+                    "retry",
+                    "Retry then fail",
+                    "up to 3 retries, then the error",
+                ),
+            ],
+        ),
+        // Round 2: a follow-up that only exists because round 1 chose
+        // "retry".
+        draft(
+            "backoff",
+            "How long between the retries?",
+            &[
+                ("fixed", "Fixed 1s", "simple, predictable"),
+                (
+                    "expo",
+                    "Exponential",
+                    "1s, 2s, 4s — kinder to a struggling API",
+                ),
+            ],
+        ),
+        // Round 3: nothing left.
+        r#"{"questions": []}"#.to_string(),
+    ]);
+    let mut picks_seen = Vec::new();
+    let mut confirm_picks = vec!["ask-more".into(), "ask-more".into(), "start".into()];
+    let answer = answer_rounds(
+        &mut rx,
+        &[(1, "fallback", "retry"), (2, "backoff", "expo")],
+        &mut picks_seen,
+        &mut confirm_picks,
+    );
+    tokio::join!(
+        run_interview(
+            tool,
+            "make the CLI resilient to API failures".into(),
+            std::path::PathBuf::from("/tmp"),
+            Scout::default(),
+            Some(&provider),
+            tx,
+        ),
+        answer,
+    );
+    let asked = provider.requests();
+    // Round 2's request carries round 1's answer, so the follow-up
+    // branches on it.
+    assert!(asked.len() >= 2, "at least two clarify rounds: {asked:?}");
+    assert!(
+        asked[1].contains("question_id=fallback") && asked[1].contains("retry"),
+        "round 2 sees round 1's answer: {:?}",
+        asked[1]
+    );
+    let mut outcome = None;
+    while let Ok(ev) = events.try_recv() {
+        if let InterviewEvent::Done(o) = ev {
+            outcome = Some(o);
+        }
+    }
+    assert!(
+        matches!(outcome, Some(InterviewOutcome::Confirmed(_))),
+        "{outcome:?}"
+    );
+}
+
+/// T5-2: an explicit task asks no questions at all — no rules
+/// questionnaire — and goes straight to the summary + confirmation.
+#[tokio::test]
+async fn t5_2_clear_task_skips_the_questionnaire_and_confirms_directly() {
+    let (tool, mut rx) = ask_user::channel();
+    let (tx, mut events) = mpsc::unbounded_channel();
+    let provider = Scripted::of_strs(&[r#"{"questions": []}"#]);
+    let interview = run_interview(
+        tool,
+        "fix the typo in line 3 of README.md".into(),
+        std::path::PathBuf::from("/tmp"),
+        Scout::default(),
+        Some(&provider),
+        tx,
+    );
+    let respond = async {
+        let mut asked_any = false;
+        while let Some(req) = rx.recv().await {
+            let is_confirm = req.questions.iter().any(|q| q.id == "confirm");
+            if !is_confirm {
+                asked_any = true;
+                for q in &req.questions {
+                    assert_ne!(q.title.to_ascii_lowercase(), "rules");
+                    assert!(!q.question.to_ascii_lowercase().contains("commit"));
+                }
+            }
+            req.answer(ask_user::AskUserReply::Answered(BTreeMap::from([(
+                "confirm".into(),
+                ask_user::Answer {
+                    selected: vec!["start".into()],
+                    other: None,
+                },
+            )])));
+        }
+        asked_any
+    };
+    let (_, asked_any) = tokio::join!(interview, respond);
+    assert!(
+        !asked_any,
+        "a clear task must not be interviewed before its confirmation"
+    );
+    let mut lines = Vec::new();
+    let mut outcome = None;
+    while let Ok(ev) = events.try_recv() {
+        match ev {
+            InterviewEvent::Lines(ls) => lines.extend(ls),
+            InterviewEvent::Done(o) => outcome = Some(o),
+        }
+    }
+    assert!(matches!(outcome, Some(InterviewOutcome::Confirmed(_))));
+    let shown = lines.join("\n");
+    assert!(shown.contains("goal agreement"), "{shown}");
+    // The old fixed Rules questionnaire (No commits or pushes, …) is
+    // gone: no "Rules" question tab, none of its option labels.
+    assert!(
+        !shown.contains("No commits or pushes") && !shown.contains("No new dependencies"),
+        "the fixed rules questionnaire must be gone: {shown}"
+    );
+}
+
+/// T5-3: a constraint the user already stated ("不要提交") is carried
+/// into the clarify call as an answer and never asked again — the
+/// second round's request shows it as already answered.
+#[tokio::test]
+async fn t5_3_a_stated_constraint_is_not_asked_again() {
+    let (tool, mut rx) = ask_user::channel();
+    let (tx, mut events) = mpsc::unbounded_channel();
+    let provider = Scripted::new(vec![
+        draft(
+            "commit_policy",
+            "Should the work be committed when done?",
+            &[
+                ("no", "No commits", "leave everything in the work tree"),
+                ("yes", "Commit", "one commit with the fix"),
+            ],
+        ),
+        r#"{"questions": []}"#.to_string(),
+    ]);
+    let scouted = Scout::with_conversation(Vec::new(), "请修复登录重定向 bug。不要提交。");
+    let respond = async {
+        let mut confirmed = false;
+        while let Some(req) = rx.recv().await {
+            let is_confirm = req.questions.iter().any(|q| q.id == "confirm");
+            if is_confirm {
+                req.answer(ask_user::AskUserReply::Answered(BTreeMap::from([(
+                    "confirm".into(),
+                    ask_user::Answer {
+                        selected: vec!["start".into()],
+                        other: None,
+                    },
+                )])));
+                confirmed = true;
+            } else {
+                // The user's stated constraint, answered as their own
+                // words (what "其他" produces): a question like this
+                // must not come back in a later round.
+                let m: BTreeMap<String, ask_user::Answer> = req
+                    .questions
+                    .iter()
+                    .map(|q| {
+                        (
+                            q.id.clone(),
+                            ask_user::Answer {
+                                selected: vec![],
+                                other: Some("不要提交".into()),
+                            },
+                        )
+                    })
+                    .collect();
+                req.answer(ask_user::AskUserReply::Answered(m));
+            }
+        }
+        confirmed
+    };
+    let (_, confirmed) = tokio::join!(
+        run_interview(
+            tool,
+            "fix the login redirect bug in src/web/login.rs".into(),
+            std::path::PathBuf::from("/tmp"),
+            scouted,
+            Some(&provider),
+            tx,
+        ),
+        respond,
+    );
+    assert!(confirmed);
+    let asked = provider.requests();
+    assert_eq!(asked.len(), 1, "no second clarify round: {asked:?}");
+    assert!(
+        asked[0].contains("不要提交"),
+        "the stated constraint reaches the analyst so it is never asked: {:?}",
+        asked[0]
+    );
+    let mut outcome = None;
+    while let Ok(ev) = events.try_recv() {
+        if let InterviewEvent::Done(o) = ev {
+            outcome = Some(o);
+        }
+    }
+    let Some(InterviewOutcome::Confirmed(a)) = outcome else {
+        panic!("{outcome:?}")
+    };
+    // The stated constraint rides along in the agreement, in the
+    // user's words.
+    let text = a.lines().join("\n");
+    assert!(text.contains("不要提交"), "{text}");
+}
+
+/// The clarify prompt format the assertions above rely on: answers
+/// appear as `<answer question_id=id>selected: a, b (their own words: …)`.
+#[test]
+fn the_clarify_prompt_carries_prior_answers_and_facts() {
+    let mut settled = Answers::new();
+    settled.insert(
+        "fallback".into(),
+        ask_user::Answer {
+            selected: vec!["retry".into()],
+            other: Some("不要提交".into()),
+        },
+    );
+    let scouted = Scout::facts_only(vec!["git branch: main".to_string()]);
+    let s = clarify_request("make it fast", &scouted, Some(&settled), 2);
+    assert!(s.contains("<goal_condition>\nmake it fast\n</goal_condition>"));
+    assert!(s.contains("<fact>git branch: main</fact>"));
+    assert!(s.contains(
+        r#"<answer question_id=fallback>selected: retry (their own words: 不要提交)</answer>"#
+    ));
+    assert!(s.contains("do not re-ask"));
+    // Round 1 omits the answers block entirely.
+    let first = clarify_request("make it fast", &scouted, None, 1);
+    assert!(!first.contains("already_answered"));
 }

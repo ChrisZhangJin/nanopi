@@ -259,3 +259,80 @@ fn wrap_plain_keeps_newlines_and_splits_long_words() {
     assert_eq!(wrap_plain("x\ny", 10), vec!["x", "y"]);
     assert_eq!(wrap_plain("abcdef", 4), vec!["abcd", "ef"]);
 }
+
+// ── T5-4: "Other" is offered by default, and free text round-trips ──
+
+fn view_no_allow_other() -> AskView {
+    // No `allow_other` key anywhere: the schema default must still
+    // offer "Other" so the user is never forced into preset options.
+    let qs = parse_questions(&json!({"questions": [
+        {"id": "db", "title": "Database", "question": "Which database?", "multi_select": false,
+         "options": [{"id": "pg", "label": "Postgres"}, {"id": "sq", "label": "SQLite"}]}
+    ]}))
+    .unwrap();
+    assert!(
+        qs[0].allow_other,
+        "omitted allow_other defaults to true: 'Other' is always offered"
+    );
+    AskView::new(qs)
+}
+
+#[test]
+fn t5_4_other_appears_without_allow_other_and_text_round_trips_verbatim() {
+    let mut v = view_no_allow_other();
+    let out = render(&v, 100, 20);
+    assert!(out.contains("Other"), "'Other' row is drawn: {out}");
+    assert!(out.contains("(type your own answer)"), "{out}");
+    // Pick "Other" (digit 3) and type; the text is kept verbatim —
+    // pasted content too, minus terminal-hostile control bytes.
+    press(&mut v, &[KeyCode::Char('3')]);
+    assert!(v.editing());
+    for c in "custom«chinese»答案 · plain".chars() {
+        v.handle_key(key(KeyCode::Char(c)));
+    }
+    v.paste(" PASTED");
+    press(&mut v, &[KeyCode::Enter]);
+    press(&mut v, &[KeyCode::Tab, KeyCode::Tab]);
+    match press(&mut v, &[KeyCode::Enter]) {
+        AskEvent::Submit(a) => assert_eq!(
+            a["db"],
+            Answer {
+                selected: vec![],
+                other: Some("custom«chinese»答案 · plain PASTED".into())
+            }
+        ),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn t5_4_preset_options_still_work_alongside_the_default_other() {
+    let mut v = view_no_allow_other();
+    // Digit 1 picks Postgres and moves to the review; the preset path
+    // is exactly as before the default changed.
+    press(&mut v, &[KeyCode::Char('1')]);
+    press(&mut v, &[KeyCode::Tab]);
+    let out = render(&v, 100, 20);
+    assert!(out.contains("→ Postgres"), "{out}");
+    match press(&mut v, &[KeyCode::Enter]) {
+        AskEvent::Submit(a) => assert_eq!(
+            a["db"],
+            Answer {
+                selected: vec!["pg".into()],
+                other: None
+            }
+        ),
+        other => panic!("{other:?}"),
+    }
+    // An explicit false still hides it.
+    let qs = parse_questions(&json!({"questions": [
+        {"id": "x", "title": "T", "question": "Q?", "multi_select": false,
+         "options": [{"id": "a", "label": "A"}, {"id": "b", "label": "B"}], "allow_other": false}
+    ]}))
+    .unwrap();
+    let v2 = AskView::new(qs);
+    assert!(
+        !render(&v2, 100, 20).contains("Other"),
+        "explicit false: no Other row"
+    );
+}

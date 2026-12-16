@@ -187,7 +187,7 @@ pub(in crate::mode::tui) async fn handle_action(
             // goal is confirmed — nothing runs before that.
             let lines = begin_goal_prep(app, condition, preamble, goal_scout(agent_slot));
             print_prep_lines(term, lines)?;
-            spawn_goal_interview(app);
+            spawn_goal_interview(app, agent_slot);
         }
         KeyAction::CancelGoalPrep => {
             if let Some(p) = app.goal_prep.take() {

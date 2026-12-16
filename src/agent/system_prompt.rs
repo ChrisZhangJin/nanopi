@@ -190,9 +190,15 @@ pub fn build_orchestrator(cwd: &Path, tool_names: &[String]) -> String {
         format!(
             "{tools_line}\n\nAsking the user: use `ask_user` only when the requirements are genuinely \
              ambiguous or a tradeoff needs the user's decision, as the only tool call in that response. \
+             Ask only what would change how the work is done or what counts as done — never routine \
+             constraints (commits, dependencies, tests): those follow the project's existing rules and \
+             the user's prior instructions, and anything the user already said is settled. Every question \
+             offers concrete options whose descriptions state the consequences of choosing them. \
+             `allow_other` is on unless you turn it off, so the user can always answer in their own words. \
              Do not ask about routine choices you can make yourself. Never use it to ask for permission: \
              an answer is a choice, not an authorization, and existing confirmation flows still decide \
-             whether a risky or destructive action may run."
+             whether a risky or destructive action may run. After the answers, follow up on the branches \
+             they open, and stop asking once nothing undecided remains."
         )
     } else {
         tools_line
