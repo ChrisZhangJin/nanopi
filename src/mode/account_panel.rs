@@ -92,6 +92,7 @@ pub(crate) struct ModelEdit {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ModelSetting {
+    OnOff,
     Quota,
     Tags,
 }
@@ -665,11 +666,25 @@ impl AccountPanel {
             return PanelEvent::None;
         };
         let (model, on) = (m.id.clone(), !m.enabled);
-        let r = AccountStore::set_model_settings(&self.home, &id, &model, Some(on), None, None);
-        self.saved(
-            r,
-            format!("{model} {}", if on { "enabled" } else { "disabled" }),
-        )
+        // Off also sweeps the model out of every profile that still
+        // references it (orchestrator/worker default cleared, pool member
+        // removed); the note says which profile fields changed.
+        let r = AccountStore::set_model_settings(&self.home, &id, &model, Some(on), None, None)
+            .and_then(|()| {
+                if on {
+                    Ok(Vec::new())
+                } else {
+                    crate::profile::link::sweep_all_in(&self.home, &id, &model)
+                }
+            });
+        let note = match &r {
+            Ok(swept) if swept.is_empty() && !on => {
+                format!("{model} off · no profile referenced it")
+            }
+            Ok(swept) if !on => format!("{model} off · {}", swept.join("; ")),
+            _ => format!("{model} {}", if on { "enabled" } else { "disabled" }),
+        };
+        self.saved(r.map(|_| ()), note)
     }
 
     fn save_edit(&mut self) -> PanelEvent {
@@ -835,20 +850,22 @@ impl AccountPanel {
     }
 
     fn move_model_cursor(&mut self, down: bool) {
-        use ModelSetting::{Quota, Tags};
+        use ModelSetting::{OnOff, Quota, Tags};
         let expanded = self
             .models
             .get(self.model_cursor)
             .is_some_and(|m| self.expanded_models.contains(&m.id));
         match (down, self.model_setting) {
-            (true, None) if expanded => self.model_setting = Some(Quota),
+            (true, None) if expanded => self.model_setting = Some(OnOff),
+            (true, Some(OnOff)) => self.model_setting = Some(Quota),
             (true, Some(Quota)) => self.model_setting = Some(Tags),
             (true, _) if self.model_cursor + 1 < self.models.len() => {
                 self.model_cursor += 1;
                 self.model_setting = None;
             }
             (false, Some(Tags)) => self.model_setting = Some(Quota),
-            (false, Some(Quota)) => self.model_setting = None,
+            (false, Some(Quota)) => self.model_setting = Some(OnOff),
+            (false, Some(OnOff)) => self.model_setting = None,
             (false, None) if self.model_cursor > 0 => {
                 self.model_cursor -= 1;
                 self.model_setting = self
@@ -868,6 +885,10 @@ impl AccountPanel {
             None => {
                 self.expanded_models.insert(m.id.clone());
             }
+            // The On/Off row: Space toggles and saves at once (Enter
+            // confirms, it does not flip back), so the row itself has no
+            // sub-editor.
+            Some(ModelSetting::OnOff) => {}
             Some(ModelSetting::Quota) => {
                 self.edit = Some(ModelEdit {
                     model: m.id.clone(),
@@ -1061,11 +1082,11 @@ impl AccountPanel {
             (Focus::Content, Tab::Settings) => "Space toggle (saved at once) · ↑↓ account · ←/Enter list · Tab/1/2/3 tab · Esc close",
             (Focus::Content, Tab::Models) => {
                 if self.model_setting.is_some() {
-                    "↑↓ rows · →/Enter edit · ←/Esc model · Space toggle · Tab/1/2/3 tab"
+                    "↑↓ rows · Space toggle (saved at once) · →/Enter edit · ←/Esc model · Tab/1/2/3 tab"
                 } else if self.models.get(self.model_cursor).is_some_and(|m| self.expanded_models.contains(&m.id)) {
-                    "↑↓ rows · ←/Esc collapse · Space toggle · Tab/1/2/3 tab"
+                    "↑↓ rows · Space toggle (saved at once) · ←/Esc collapse · Tab/1/2/3 tab"
                 } else {
-                    "↑↓ rows · →/Enter expand · Space toggle · ← list · Esc close · Tab/1/2/3 tab"
+                    "↑↓ rows · →/Enter expand · Space toggle (saved at once) · ← list · Esc close · Tab/1/2/3 tab"
                 }
             }
             (Focus::Content, Tab::Stats) => "↑↓ scroll · ← list · Tab/1/2/3 tab · Esc close",
@@ -1400,6 +1421,19 @@ impl AccountPanel {
                     line
                 });
             };
+            setting_line(ModelSetting::OnOff, {
+                let mut onoff = vec![
+                    Span::raw("  On/Off: "),
+                    Span::styled(if m.enabled { "on" } else { "off" }, edit_style),
+                ];
+                if !m.enabled {
+                    onoff.push(Span::styled(
+                        "  (off: hidden in /profile & /model)",
+                        dim(),
+                    ));
+                }
+                onoff
+            });
             let mut quota = vec![Span::raw("  Quota: ")];
             if let Some(e) = self.edit.as_ref().filter(|e| e.model == m.id) {
                 quota.push(Span::styled(

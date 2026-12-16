@@ -133,23 +133,32 @@ pub fn model_label(account: &str, model: &str) -> String {
 
 /// Chat-capable discovered models across all accounts. Speech, image,
 /// embedding and similar models a gateway lists are dropped here, so they
-/// never reach the setup wizard or a wildcard (`account/*`) pool.
+/// never reach the setup wizard or a wildcard (`account/*`) pool. A model
+/// switched off in `accounts.toml` (or whose whole account is off) is
+/// dropped too, through [`crate::profile::link::disabled_in`] — the same
+/// candidate filter every model picker uses.
 pub fn discovered(home: &Path, store: &AccountStore) -> Vec<WorkerModel> {
     discovery::snapshots(home, store, None)
         .unwrap_or_default()
         .iter()
         .flat_map(|list| {
-            list.models.iter().filter(|m| m.is_chat()).filter_map(|m| {
-                let id = discovery::model_ref(&list.account, &m.id)?.to_string();
-                Some(WorkerModel {
-                    id,
-                    account: list.account.clone(),
-                    model: m.id.clone(),
-                    tags: list.metadata(m),
-                    context: list.context_window(m),
-                    max_difficulty: default_max_difficulty(&m.id),
+            list.models
+                .iter()
+                .filter(|m| {
+                    m.is_chat()
+                        && crate::profile::link::disabled_in(home, &list.account, &m.id).is_none()
                 })
-            })
+                .filter_map(|m| {
+                    let id = discovery::model_ref(&list.account, &m.id)?.to_string();
+                    Some(WorkerModel {
+                        id,
+                        account: list.account.clone(),
+                        model: m.id.clone(),
+                        tags: list.metadata(m),
+                        context: list.context_window(m),
+                        max_difficulty: default_max_difficulty(&m.id),
+                    })
+                })
         })
         .collect()
 }
