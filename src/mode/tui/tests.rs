@@ -8848,6 +8848,291 @@ fn queued_area_is_hidden_when_empty_or_under_an_overlay() {
     );
 }
 
+// ── todo-0.19.1 §5: force-insert a Queued prompt (T6) ──────────────
+
+/// T6-1: a running request AND something queued — the chord cancels
+/// the old request (its token fires, `turn_was_cancelled` set) and
+/// queues exactly ONE merged prompt. The queued text leaves the
+/// ledger before the merge is queued, so the turn-done drain starts
+/// the merge once and finds nothing else: no duplicate of either
+/// half, no lost message.
+#[tokio::test]
+async fn t6_1_force_insert_cancels_the_request_and_sends_one_merged_prompt() {
+    let mut app = mkapp();
+    app.status = Status::Streaming;
+    app.turn_prompt = Some("answer the first question".into());
+    app.steer_ledger.enqueue("queued follow-up".into());
+    let _g = send_guard();
+
+    let token = CancellationToken::new();
+    let mut cancel = Some(token.clone());
+    let mut follow_up: VecDeque<QueuedTurn> = VecDeque::new();
+    let agent_slot: Arc<Mutex<Option<Agent>>> = Arc::new(Mutex::new(None));
+    let mut ag_rx = None;
+    let mut steer_tx = None;
+    let mut turn_task = None;
+    let mut term = test_term();
+
+    handle_action(
+        KeyAction::ForceInsertQueued,
+        &mut app,
+        &mut term,
+        &agent_slot,
+        &mut ag_rx,
+        &mut steer_tx,
+        &mut follow_up,
+        &mut cancel,
+        &mut turn_task,
+    )
+    .await
+    .expect("force-insert does not fail");
+
+    assert!(token.is_cancelled(), "the old request receives the cancel");
+    assert!(app.turn_was_cancelled, "and is marked aborted, Esc-style");
+    assert!(
+        app.steer_ledger.is_empty(),
+        "the queued prompt left the queue — it cannot start on its own too"
+    );
+    assert_eq!(follow_up.len(), 1, "exactly ONE merged prompt is queued");
+
+    // The turn-done drain, verbatim: the merge starts, once.
+    let mut reports = VecDeque::new();
+    let next =
+        pick_follow_up_with_registry(None, &mut follow_up, &mut reports, None, &app.steer_ledger)
+            .expect("the merged prompt starts the next turn");
+    let merged = next.text().to_string();
+    assert!(merged.contains("answer the first question"), "{merged}");
+    assert!(merged.contains("queued follow-up"), "{merged}");
+    assert_eq!(
+        pick_follow_up_with_registry(None, &mut follow_up, &mut reports, None, &app.steer_ledger),
+        None,
+        "nothing else waits — the merged prompt was sent exactly once"
+    );
+}
+
+/// T6-2: without a queued prompt the chord does nothing at all —
+/// streaming or idle: no error, no request, no cancel flag, and the
+/// queue (when there is one but no request running) stays untouched.
+#[test]
+fn t6_2_force_insert_without_a_queue_does_nothing() {
+    let k = |code, mods| KeyEvent::new(code, mods);
+    let chord = k(KeyCode::Char('q'), KeyModifiers::CONTROL);
+
+    // Streaming, but nothing queued.
+    let mut app = mkapp();
+    app.status = Status::Streaming;
+    app.turn_prompt = Some("current".into());
+    assert!(
+        matches!(interpret_key(&mut app, chord), KeyAction::Nothing),
+        "no queue: the chord is a no-op"
+    );
+    assert!(!app.turn_was_cancelled, "the running request is untouched");
+    assert!(app.steer_ledger.is_empty());
+
+    // Something queued, but no request running (cancellable).
+    let mut app = mkapp();
+    app.status = Status::Idle;
+    app.steer_ledger.enqueue("waiting".into());
+    assert!(
+        matches!(interpret_key(&mut app, chord), KeyAction::Nothing),
+        "no cancellable request: the chord is a no-op"
+    );
+    assert!(!app.turn_was_cancelled);
+    assert_eq!(
+        app.steer_ledger.len(),
+        1,
+        "the queue is untouched — it still starts as an ordinary turn"
+    );
+}
+
+/// T6-3: the hint names the LIVE binding and the LIVE binding is the
+/// only chord that triggers — rebind in settings, and both follow.
+#[test]
+fn t6_3_rebind_syncs_the_queued_hint_and_the_trigger() {
+    let k = |code, mods| KeyEvent::new(code, mods);
+    let mut app = mkapp();
+    app.status = Status::Streaming;
+    app.steer_ledger.enqueue("waiting".into());
+
+    // Default: Ctrl+Q triggers and the hint says so.
+    assert!(matches!(
+        interpret_key(&mut app, k(KeyCode::Char('q'), KeyModifiers::CONTROL)),
+        KeyAction::ForceInsertQueued
+    ));
+    let row = dock_rows(&app)
+        .into_iter()
+        .find(|r| r.contains("Queued"))
+        .expect("the Queued area is shown");
+    assert!(row.contains("ctrl+q"), "default chord named: {row}");
+
+    // Rebind to Ctrl+B.
+    app.bindings.set(
+        crate::keys::ActionId::ForceInsertQueued,
+        crate::keys::KeySpec {
+            code: KeyCode::Char('b'),
+            mods: KeyModifiers::CONTROL,
+        },
+    );
+    assert!(
+        matches!(
+            interpret_key(&mut app, k(KeyCode::Char('b'), KeyModifiers::CONTROL)),
+            KeyAction::ForceInsertQueued
+        ),
+        "the new chord triggers"
+    );
+    assert!(
+        !matches!(
+            interpret_key(&mut app, k(KeyCode::Char('q'), KeyModifiers::CONTROL)),
+            KeyAction::ForceInsertQueued
+        ),
+        "the old chord no longer triggers"
+    );
+    let row = dock_rows(&app)
+        .into_iter()
+        .find(|r| r.contains("Queued"))
+        .expect("the Queued area is still shown");
+    assert!(row.contains("ctrl+b"), "hint follows the rebind: {row}");
+    assert!(!row.contains("ctrl+q"), "the stale chord is gone: {row}");
+
+    // Not offered while idle: no hint either (nothing to cancel).
+    app.status = Status::Idle;
+    let row = dock_rows(&app)
+        .into_iter()
+        .find(|r| r.contains("Queued"))
+        .expect("the queue itself still shows");
+    assert!(!row.contains("ctrl+b"), "hint only while offered: {row}");
+}
+
+/// T6-4: executed tools are NOT rolled back or replayed. The cancel
+/// only ever reaches the request's token — `force_insert` has no path
+/// to the agent at all — so a tool result already in the context
+/// survives the merge untouched, and the merged prompt states that
+/// boundary instead of pretending the turn never happened.
+#[tokio::test]
+async fn t6_4_force_insert_keeps_executed_tool_results_in_the_context() {
+    let dir = tmp_dir();
+    let mut agent = agent_with_id(&dir, "t6-4", HooksConfig::default());
+    agent
+        .context
+        .push_tool_result("call-1", "the tool already ran", false);
+    let agent_slot: Arc<Mutex<Option<Agent>>> = Arc::new(Mutex::new(Some(agent)));
+
+    let mut app = mkapp();
+    app.status = Status::Streaming;
+    app.turn_prompt = Some("run the tests".into());
+    app.steer_ledger.enqueue("now fix the failing one".into());
+    let token = CancellationToken::new();
+    let mut cancel = Some(token.clone());
+    let mut follow_up: VecDeque<QueuedTurn> = VecDeque::new();
+    let mut ag_rx = None;
+    let mut steer_tx = None;
+    let mut turn_task = None;
+    let mut term = test_term();
+
+    handle_action(
+        KeyAction::ForceInsertQueued,
+        &mut app,
+        &mut term,
+        &agent_slot,
+        &mut ag_rx,
+        &mut steer_tx,
+        &mut follow_up,
+        &mut cancel,
+        &mut turn_task,
+    )
+    .await
+    .expect("force-insert does not fail");
+    assert!(token.is_cancelled());
+
+    {
+        let g = agent_slot.lock().await;
+        let kept = g.as_ref().expect("the agent is still there");
+        assert_eq!(
+            kept.context.messages.len(),
+            1,
+            "the executed tool result is neither rolled back nor replayed"
+        );
+        match &kept.context.messages[0] {
+            crate::agent::context::ContextMessage::Tool {
+                tool_call_id,
+                content,
+                ..
+            } => {
+                assert_eq!(tool_call_id, "call-1");
+                assert_eq!(content, "the tool already ran");
+            }
+            other => panic!("expected the tool result to survive, got {other:?}"),
+        }
+    }
+    let merged = follow_up.front().expect("one merged prompt").text();
+    assert!(
+        merged.contains("此前工具结果保留"),
+        "the merge states the tool boundary honestly: {merged}"
+    );
+    assert!(merged.contains("run the tests"), "{merged}");
+    assert!(merged.contains("now fix the failing one"), "{merged}");
+}
+
+/// T6-5 (the decided boundary): only the FIRST queued item merges.
+/// The rest keep their queue order and start as ordinary turns, so
+/// nothing is dropped and nothing beyond the first is force-inserted.
+#[test]
+fn t6_5_force_insert_merges_only_the_first_queued_item() {
+    let mut app = mkapp();
+    app.status = Status::Streaming;
+    app.turn_prompt = Some("the running prompt".into());
+    app.steer_ledger.enqueue("first queued".into());
+    app.steer_ledger.enqueue("second queued".into());
+    app.steer_ledger.enqueue("third queued".into());
+    let _g = send_guard();
+    let token = CancellationToken::new();
+    let mut follow_up: VecDeque<QueuedTurn> = VecDeque::new();
+
+    assert!(force_insert(&mut app, Some(&token), &mut follow_up, None));
+    assert!(token.is_cancelled());
+    assert_eq!(
+        app.steer_ledger.len(),
+        2,
+        "only the first item left the queue"
+    );
+    assert_eq!(follow_up.len(), 1, "exactly one merge");
+    let merged = follow_up.front().unwrap().text().to_string();
+    assert!(merged.contains("the running prompt") && merged.contains("first queued"));
+    assert!(!merged.contains("second queued") && !merged.contains("third queued"));
+
+    // The turn-done drain: merge first, then the rest FIFO — and once
+    // the first is taken, a second force-insert refuses (the request
+    // it would cancel is already the cancelled one).
+    let mut reports = VecDeque::new();
+    let mut pick = |slot: &mut VecDeque<QueuedTurn>,
+                    ledger: &std::sync::Arc<crate::steer_ledger::SteerLedger>| {
+        pick_follow_up_with_registry(None, slot, &mut reports, None, ledger)
+    };
+    let first = pick(&mut follow_up, &app.steer_ledger).unwrap();
+    assert!(first.text().contains("first queued"));
+    assert!(
+        !force_insert(&mut app, Some(&token), &mut follow_up, None),
+        "the cancelled request cannot be force-inserted into again"
+    );
+    let second = pick(&mut follow_up, &app.steer_ledger).unwrap();
+    assert_eq!(
+        second,
+        QueuedTurn::Chat {
+            text: "second queued".into(),
+            draft: "second queued".into()
+        }
+    );
+    let third = pick(&mut follow_up, &app.steer_ledger).unwrap();
+    assert_eq!(
+        third,
+        QueuedTurn::Chat {
+            text: "third queued".into(),
+            draft: "third queued".into()
+        }
+    );
+    assert_eq!(pick(&mut follow_up, &app.steer_ledger), None);
+}
+
 /// The idle pick starts the oldest waiting steer as a Chat turn —
 /// text and draft identical, so the delayed-echo / Esc-withdraw
 /// convention from the previous step applies — in FIFO order.

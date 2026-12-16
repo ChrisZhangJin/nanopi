@@ -172,6 +172,65 @@ pub(super) fn pick_follow_up_with_registry_held(
         })
 }
 
+/// One prompt out of the running request's prompt and the oldest
+/// Queued prompt (todo-0.19.1 §5).
+///
+/// The note is not decoration: a cancelled request does NOT roll back
+/// tools that already ran — their results stay in the context, and
+/// pretending otherwise here would send the model back into a turn
+/// whose state this text misdescribes. Stating it is the honest half
+/// of the "no rollback" boundary the acceptance decided on.
+pub(super) fn merge_force_insert(current: &str, queued: &str) -> String {
+    let note = "[force-insert] The previous model request was cancelled and merged with the message below; tools already executed are not rolled back — 此前工具结果保留 (their results stay in the context).";
+    match current.trim().is_empty() {
+        true => format!("{note}\n\n{queued}"),
+        false => format!("{current}\n\n{note}\n\n{queued}"),
+    }
+}
+
+/// Force-insert the oldest Queued prompt (todo-0.19.1 §5, T6).
+///
+/// Offered only while a cancellable model request is streaming —
+/// `Streaming` without a live token is not "cancellable", and an
+/// already cancelled / withdrawing turn has nothing left to merge
+/// into. Takes ONLY the oldest entry (the rest keep their queue order
+/// and start as ordinary turns later), merges it with the running
+/// request's prompt into one prompt, queues that as the next turn
+/// (ahead of the remaining ledger entries: `follow_up_slot` is picked
+/// before the ledger), and cancels the running request.
+///
+/// Nothing here can touch the agent: no rollback, no replay of
+/// executed tools — their results stay in the context, and the merged
+/// prompt says so. Returns whether anything happened, so the caller
+/// can stay silent instead of claiming a cancellation that did not.
+pub(super) fn force_insert(
+    app: &mut App,
+    cancel: Option<&CancellationToken>,
+    follow_up: &mut std::collections::VecDeque<QueuedTurn>,
+    reg: Option<&crate::agent_registry::AgentRegistry>,
+) -> bool {
+    if app.status != Status::Streaming || app.turn_was_cancelled || app.chat_withdrawn {
+        return false;
+    }
+    let Some(ct) = cancel else {
+        return false;
+    };
+    if ct.is_cancelled() {
+        return false;
+    }
+    let Some(queued) = app.steer_ledger.take_next() else {
+        return false;
+    };
+    let current = app.turn_prompt.clone().unwrap_or_default();
+    // The old prompt goes out merged, not back into the editor: the
+    // pending window's draft would otherwise be recovered at turn end
+    // and sit next to the merged resend as a duplicate.
+    app.pending_chat.take();
+    follow_up.push_back(QueuedTurn::Other(merge_force_insert(&current, &queued)));
+    cancel_turn(app, Some(ct), reg);
+    true
+}
+
 /// D-06's streaming half: hand a finished background agent's batched
 /// report to the running turn via `steer_tx`. `take_reports()` already
 /// batches everything waiting into one string (`AgentRegistry`,

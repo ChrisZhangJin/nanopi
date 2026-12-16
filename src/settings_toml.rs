@@ -190,6 +190,7 @@ fn action_toml_key(a: ActionId) -> &'static str {
         ActionId::OpenSlashPalette => "open_slash_palette",
         ActionId::OpenSettings => "open_settings",
         ActionId::FocusSwitch => "focus_switch",
+        ActionId::ForceInsertQueued => "force_insert_queued",
     }
 }
 

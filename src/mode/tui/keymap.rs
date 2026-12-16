@@ -243,6 +243,13 @@ pub(super) enum KeyAction {
         word: String,
         suggestion: Option<String>,
     },
+    /// todo-0.19.1 §5 (T6): force-insert the oldest Queued prompt —
+    /// cancel the running model request and resend its prompt merged
+    /// with the queued one as a single request. Only ever produced
+    /// while a cancellable request is streaming and the Queued area
+    /// holds something; anywhere else the chord is consumed as a
+    /// no-op.
+    ForceInsertQueued,
 }
 
 /// Dispatch one key event. Palette (if open) claims navigation keys
@@ -865,6 +872,27 @@ pub(super) fn interpret_key(app: &mut App, k: KeyEvent) -> KeyAction {
                 }
             }
         }
+    }
+
+    // ── Ctrl+Q (rebindable): force-insert the oldest Queued prompt.
+    // todo-0.19.1 §5. Offered ONLY while a cancellable model request
+    // is streaming and something waits in the Queued area — the two
+    // halves of "queued state, request cancellable" (an already
+    // cancelled or withdrawing turn has nothing left to merge into).
+    // Anywhere else the chord is consumed and does nothing at all:
+    // no error, no request, not even a stray character in the editor.
+    if app
+        .bindings
+        .matches(crate::keys::ActionId::ForceInsertQueued, k)
+    {
+        if app.status == Status::Streaming
+            && !app.steer_ledger.is_empty()
+            && !app.turn_was_cancelled
+            && !app.chat_withdrawn
+        {
+            return KeyAction::ForceInsertQueued;
+        }
+        return KeyAction::Nothing;
     }
 
     // Recover an unsent prompt without replacing the current editor text.

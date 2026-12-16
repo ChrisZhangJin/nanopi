@@ -370,17 +370,27 @@ pub(in crate::mode::tui) fn render_skill_expansion(
 /// the input, not as something that already reached the transcript.
 /// Nothing is echoed into scrollback for these; the console sees a
 /// message only when a turn actually takes it.
+///
+/// `insert_key` is the chord that force-inserts the oldest entry
+/// (todo-0.19.1 §5): shown ONLY while that operation is actually
+/// offered — a cancellable request streaming — and always as the
+/// LIVE binding, so a rebind in settings is what the hint names.
 pub(in crate::mode::tui) fn draw_queued_area(
     buf: &mut Buffer,
     area: Rect,
     preview: &crate::steer_ledger::QueuedPreview,
+    insert_key: Option<&str>,
 ) {
     if area.height == 0 || area.width == 0 {
         return;
     }
+    let header = match insert_key {
+        Some(key) => format!("Queued · {key} to force-insert"),
+        None => "Queued".to_string(),
+    };
     let mut lines: Vec<Line> = Vec::with_capacity(preview.shown.len() + 2);
     lines.push(Line::from(Span::styled(
-        "Queued",
+        header,
         Style::default()
             .fg(Color::Yellow)
             .add_modifier(Modifier::BOLD),

@@ -404,7 +404,18 @@ pub(in crate::mode::tui) fn draw_dock_at(
     // open; `queued_area_rows` decided that, and the chunk follows.
     if queued_rows > 0 {
         let preview = app.steer_ledger.preview(QUEUED_PREVIEW_ROWS);
-        draw_queued_area(buf, chunks[2], &preview);
+        // The force-insert hint (todo-0.19.1 §5): only while the
+        // operation is offered — a cancellable request streaming —
+        // and under its CURRENT binding, so a rebind shows here too.
+        let insert_key =
+            (app.status == Status::Streaming && !app.turn_was_cancelled && !app.chat_withdrawn)
+                .then(|| {
+                    app.bindings
+                        .get(crate::keys::ActionId::ForceInsertQueued)
+                        .map(|spec| spec.to_string())
+                })
+                .flatten();
+        draw_queued_area(buf, chunks[2], &preview, insert_key.as_deref());
     }
 
     // ── Status strip ─────────────────────────────────────────────

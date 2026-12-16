@@ -107,7 +107,8 @@ pub(super) fn classify(action: &KeyAction) -> TurnClass {
         | RunCustomSummary(_)
         | SummaryFinished(_)
         | CancelPendingFork
-        | UnknownCommand { .. } => TurnClass::Immediate,
+        | UnknownCommand { .. }
+        | ForceInsertQueued => TurnClass::Immediate,
     }
 }
 

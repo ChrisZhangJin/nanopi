@@ -21,6 +21,11 @@ pub enum ActionId {
     OpenSlashPalette,
     OpenSettings,
     FocusSwitch,
+    /// todo-0.19.1 §5: force-insert the oldest Queued prompt — cancel
+    /// the running model request and resend its prompt merged with the
+    /// queued one. Offered only while a cancellable request streams and
+    /// something waits in the Queued area.
+    ForceInsertQueued,
 }
 
 impl ActionId {
@@ -34,6 +39,7 @@ impl ActionId {
             ActionId::OpenSlashPalette,
             ActionId::OpenSettings,
             ActionId::FocusSwitch,
+            ActionId::ForceInsertQueued,
         ]
     }
 
@@ -47,6 +53,7 @@ impl ActionId {
             ActionId::OpenSlashPalette => "Open slash-command palette",
             ActionId::OpenSettings => "Open settings menu",
             ActionId::FocusSwitch => "Switch focus: console / agent panel",
+            ActionId::ForceInsertQueued => "Force-insert queued prompt (cancel + merge)",
         }
     }
 }
@@ -222,6 +229,17 @@ impl KeyBindings {
             KeySpec {
                 code: KeyCode::F(2),
                 mods: KeyModifiers::NONE,
+            },
+        );
+        // todo-0.19.1 §5: force-insert the oldest Queued prompt. Chord
+        // chosen to be rare (terminals use Ctrl+Q for flow control, so
+        // it is unbound in practice) and rebindable like every other
+        // entry here.
+        map.insert(
+            ActionId::ForceInsertQueued,
+            KeySpec {
+                code: KeyCode::Char('q'),
+                mods: KeyModifiers::CONTROL,
             },
         );
         // OpenSettings has NO default binding — only reachable via the

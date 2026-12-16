@@ -1542,6 +1542,11 @@ struct App {
     /// at a model-call boundary and the user's retrieve can each
     /// succeed at most once for the same message.
     steer_ledger: std::sync::Arc<crate::steer_ledger::SteerLedger>,
+    /// The prompt the CURRENT streaming request was started with — the
+    /// half of a force-insert (todo-0.19.1 §5) that merges with the
+    /// oldest Queued prompt. Set when a turn starts, cleared when it
+    /// ends; read only while `status == Streaming`.
+    turn_prompt: Option<String>,
     /// When the last key reached the main editor. With a non-empty
     /// editor it keeps agent reports / plugin messages from starting a
     /// turn under the user's hands ([`App::hold_unsolicited`]).
@@ -1935,6 +1940,7 @@ impl App {
             recovered_chats: Default::default(),
             chat_withdrawn: false,
             steer_ledger: Default::default(),
+            turn_prompt: None,
             last_edit_key_at: None,
             reports_waiting: 0,
             wakeup_tool_on: false,

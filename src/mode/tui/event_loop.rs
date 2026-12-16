@@ -474,6 +474,10 @@ pub(super) async fn run_app(
                         cancel = None;
                         app.status = Status::Idle;
                         app.turn_started_at = None;
+                        // The force-insert merge target is gone with
+                        // the request (todo-0.19.1 §5); the next turn
+                        // sets its own.
+                        app.turn_prompt = None;
                         app.tool_started_at = None;
                         app.status_note = None;
                         // Esc / Ctrl+C during streaming → mark the turn

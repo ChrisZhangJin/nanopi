@@ -138,6 +138,23 @@ pub(in crate::mode::tui) async fn handle_action(
                 crate::agent_registry::global().as_deref(),
             );
         }
+        // todo-0.19.1 §5 (T6): cancel the running model request and
+        // resend its prompt merged with the oldest Queued prompt as
+        // ONE request. Re-checked here rather than trusted from the
+        // keymap: the token lives in this function's scope.
+        KeyAction::ForceInsertQueued => {
+            if force_insert(
+                app,
+                cancel.as_ref(),
+                follow_up,
+                crate::agent_registry::global().as_deref(),
+            ) {
+                dim_line(
+                    term,
+                    "  (force-insert: current request cancelled — merged prompt queued for resend)",
+                )?;
+            }
+        }
         KeyAction::GoalLoopUsage(msg) => {
             for l in msg.lines() {
                 insert_line(
@@ -912,6 +929,9 @@ pub(in crate::mode::tui) async fn handle_action(
                 draft,
             });
             app.turn_tool_calls = 0;
+            // todo-0.19.1 §5: remember what this request was started
+            // with so a force-insert can merge it with a Queued prompt.
+            app.turn_prompt = Some(msg.clone());
             // Unattended /goal or /loop turn: nobody can answer
             // ask_user, so hide it and make stale calls fail fast.
             // Recomputed every turn, so it comes back by itself once
