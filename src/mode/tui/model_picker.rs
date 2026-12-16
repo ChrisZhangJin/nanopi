@@ -43,15 +43,14 @@ pub(super) async fn open_model_picker(
                         } else {
                             ""
                         };
-                        let unavailable =
-                            crate::profile::link::disabled_in(&home, id, &m.id)
-                                .map(|_| " · disabled".to_string())
-                                .or_else(|| {
-                                    health
-                                        .block(id, &m.id)
-                                        .map(|_| " · temporarily unavailable".into())
-                                })
-                                .unwrap_or_default();
+                        let unavailable = crate::profile::link::disabled_in(&home, id, &m.id)
+                            .map(|_| " · disabled".to_string())
+                            .or_else(|| {
+                                health
+                                    .block(id, &m.id)
+                                    .map(|_| " · temporarily unavailable".into())
+                            })
+                            .unwrap_or_default();
                         let mut tags = list.metadata(m);
                         let label = reference.to_string();
                         if let Some(tier) = cfg

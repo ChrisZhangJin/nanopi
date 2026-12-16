@@ -729,13 +729,18 @@ fn t2_1a_panel_toggle_off_clears_main_fields_and_names_them_in_the_note() {
     p.handle_key(key(KeyCode::Down)); // On/Off row
     assert_eq!(p.model_setting, Some(ModelSetting::OnOff));
     assert_eq!(p.handle_key(key(KeyCode::Char(' '))), PanelEvent::Changed);
-    let work = crate::config::load_profile_config(
-        &crate::profile::config_path_in(dir.path(), "work"),
-    )
-    .unwrap();
-    assert_eq!(work.orchestrator.as_ref().and_then(|o| o.model.as_ref()), None);
+    let work =
+        crate::config::load_profile_config(&crate::profile::config_path_in(dir.path(), "work"))
+            .unwrap();
     assert_eq!(
-        work.workers.as_ref().and_then(|w| w.default.as_ref()).map(|m| m.to_string()),
+        work.orchestrator.as_ref().and_then(|o| o.model.as_ref()),
+        None
+    );
+    assert_eq!(
+        work.workers
+            .as_ref()
+            .and_then(|w| w.default.as_ref())
+            .map(|m| m.to_string()),
         None
     );
     let pool: Vec<String> = work
@@ -756,11 +761,13 @@ fn t2_1a_panel_toggle_off_clears_main_fields_and_names_them_in_the_note() {
     assert_eq!(p.handle_key(key(KeyCode::Char(' '))), PanelEvent::Changed);
     let note = p.note.clone().unwrap();
     assert!(note.contains("gpt-4.1 enabled"), "{note}");
-    let work = crate::config::load_profile_config(
-        &crate::profile::config_path_in(dir.path(), "work"),
-    )
-    .unwrap();
-    assert_eq!(work.orchestrator.as_ref().and_then(|o| o.model.as_ref()), None);
+    let work =
+        crate::config::load_profile_config(&crate::profile::config_path_in(dir.path(), "work"))
+            .unwrap();
+    assert_eq!(
+        work.orchestrator.as_ref().and_then(|o| o.model.as_ref()),
+        None
+    );
 }
 
 /// T2-1b via the panel: switching a pool-only member off removes just
@@ -777,12 +784,14 @@ fn t2_1b_panel_toggle_removes_only_the_referenced_pool_member() {
     p.handle_key(key(KeyCode::Enter)); // expand
     p.handle_key(key(KeyCode::Down)); // On/Off
     assert_eq!(p.handle_key(key(KeyCode::Char(' '))), PanelEvent::Changed);
-    let work = crate::config::load_profile_config(
-        &crate::profile::config_path_in(dir.path(), "work"),
-    )
-    .unwrap();
+    let work =
+        crate::config::load_profile_config(&crate::profile::config_path_in(dir.path(), "work"))
+            .unwrap();
     assert_eq!(
-        work.orchestrator.as_ref().and_then(|o| o.model.as_ref()).map(|m| m.to_string()),
+        work.orchestrator
+            .as_ref()
+            .and_then(|o| o.model.as_ref())
+            .map(|m| m.to_string()),
         Some("office/gpt-4.1".into()),
         "main fields of the other model survive"
     );
@@ -813,7 +822,10 @@ fn t2_2_panel_renders_the_off_state_and_hint() {
     assert_eq!(p.handle_key(key(KeyCode::Char(' '))), PanelEvent::Changed);
     let text = render(&p, 120, 24);
     assert!(text.contains("On/Off: off"), "{text}");
-    assert!(text.contains("(off: hidden in /profile & /model)"), "{text}");
+    assert!(
+        text.contains("(off: hidden in /profile & /model)"),
+        "{text}"
+    );
     // On again: the hint is gone.
     assert_eq!(p.handle_key(key(KeyCode::Char(' '))), PanelEvent::Changed);
     let text = render(&p, 120, 24);
@@ -834,10 +846,7 @@ fn t2_3_panel_toggle_without_references_says_so_and_still_saves() {
     p.handle_key(key(KeyCode::Down));
     assert_eq!(p.handle_key(key(KeyCode::Char(' '))), PanelEvent::Changed);
     let note = p.note.clone().unwrap();
-    assert!(
-        note.contains("no profile referenced it"),
-        "{note}"
-    );
+    assert!(note.contains("no profile referenced it"), "{note}");
     assert!(
         !crate::account::AccountStore::load_in(dir.path())
             .unwrap()
@@ -867,6 +876,10 @@ fn narrow_lists_render_the_tree_without_panic() {
     let (lines, cursor) = p.model_lines(16);
     assert!(cursor.is_some());
     for line in &lines {
-        assert!(line.width() <= 16 || line.to_string().contains("known:"), "{}", line);
+        assert!(
+            line.width() <= 16 || line.to_string().contains("known:"),
+            "{}",
+            line
+        );
     }
 }

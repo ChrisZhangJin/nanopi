@@ -129,17 +129,17 @@ pub mod link {
                 .is_ok_and(|r| matches(r.account_or(""), r.model()))
         };
         let clear_str_key = |table: &mut dyn toml_edit::TableLike, key: &str, flag: &mut bool| {
-                let matched = table
-                    .get(key)
-                    .and_then(toml_edit::Item::as_value)
-                    .and_then(toml_edit::Value::as_str)
-                    .is_some_and(hit);
-                if matched {
-                    table.remove(key);
-                    *flag = true;
-                }
-                matched
-            };
+            let matched = table
+                .get(key)
+                .and_then(toml_edit::Item::as_value)
+                .and_then(toml_edit::Value::as_str)
+                .is_some_and(hit);
+            if matched {
+                table.remove(key);
+                *flag = true;
+            }
+            matched
+        };
         if let Some(orch) = doc
             .get_mut("orchestrator")
             .and_then(toml_edit::Item::as_table_like_mut)

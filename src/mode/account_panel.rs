@@ -1427,10 +1427,7 @@ impl AccountPanel {
                     Span::styled(if m.enabled { "on" } else { "off" }, edit_style),
                 ];
                 if !m.enabled {
-                    onoff.push(Span::styled(
-                        "  (off: hidden in /profile & /model)",
-                        dim(),
-                    ));
+                    onoff.push(Span::styled("  (off: hidden in /profile & /model)", dim()));
                 }
                 onoff
             });

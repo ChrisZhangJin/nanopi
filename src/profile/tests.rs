@@ -725,16 +725,28 @@ fn t2_1a_toggling_a_referenced_model_off_clears_main_fields_and_keeps_pool_rest(
     let h = dir.path();
     let notes = link::sweep_all_in(h, "office", "lead").unwrap();
     let text = notes.join("\n");
-    assert!(text.contains("work: orchestrator model cleared"), "{notes:?}");
+    assert!(
+        text.contains("work: orchestrator model cleared"),
+        "{notes:?}"
+    );
     assert!(
         text.contains("worker default cleared") && text.contains("1 worker pool member removed"),
         "{notes:?}"
     );
-    assert!(!text.contains("home:"), "untouched profile not named: {notes:?}");
+    assert!(
+        !text.contains("home:"),
+        "untouched profile not named: {notes:?}"
+    );
     let work = load_profile_config(&config_path_in(h, "work")).unwrap();
-    assert_eq!(work.orchestrator.as_ref().and_then(|o| o.model.as_ref()), None);
     assert_eq!(
-        work.workers.as_ref().and_then(|w| w.default.as_ref()).map(|m| m.to_string()),
+        work.orchestrator.as_ref().and_then(|o| o.model.as_ref()),
+        None
+    );
+    assert_eq!(
+        work.workers
+            .as_ref()
+            .and_then(|w| w.default.as_ref())
+            .map(|m| m.to_string()),
         None,
         "worker default field emptied, user re-picks"
     );
@@ -744,10 +756,17 @@ fn t2_1a_toggling_a_referenced_model_off_clears_main_fields_and_keeps_pool_rest(
         .and_then(|w| w.pool.as_ref())
         .map(|p| p.iter().map(|m| m.to_string()).collect())
         .unwrap();
-    assert_eq!(pool, ["office/other", "gone/elsewhere"], "only the member was removed");
+    assert_eq!(
+        pool,
+        ["office/other", "gone/elsewhere"],
+        "only the member was removed"
+    );
     // Comments and unrelated keys survive the sweep.
     let raw = std::fs::read_to_string(config_path_in(h, "work")).unwrap();
-    assert!(raw.contains("[workers]") && raw.contains("gone/elsewhere"), "{raw}");
+    assert!(
+        raw.contains("[workers]") && raw.contains("gone/elsewhere"),
+        "{raw}"
+    );
 }
 
 /// T2-1b: only the pool member referencing the switched-off model is
@@ -760,14 +779,22 @@ fn t2_1b_pool_member_only_is_removed_from_the_pool() {
     // `home` references office/other only in orchestrator + pool.
     let notes = link::sweep_all_in(h, "office", "other").unwrap();
     let text = notes.join("\n");
-    assert!(text.contains("home: orchestrator model cleared"), "{notes:?}");
+    assert!(
+        text.contains("home: orchestrator model cleared"),
+        "{notes:?}"
+    );
     assert!(text.contains("1 worker pool member removed"), "{notes:?}");
     assert!(
-        !notes.iter().any(|n| n.starts_with("home:") && n.contains("worker default cleared")),
+        !notes
+            .iter()
+            .any(|n| n.starts_with("home:") && n.contains("worker default cleared")),
         "no [workers] default there: {notes:?}"
     );
     // `work` still lists office/other in its pool, so it is named too.
-    assert!(text.contains("work: 1 worker pool member removed"), "{notes:?}");
+    assert!(
+        text.contains("work: 1 worker pool member removed"),
+        "{notes:?}"
+    );
     let home_cfg = load_profile_config(&config_path_in(h, "home")).unwrap();
     assert_eq!(
         home_cfg
@@ -798,7 +825,10 @@ fn t2_2_off_models_are_filtered_from_candidates_and_on_restores_them() {
     };
     let before = ids();
     assert!(before.contains(&"office/lead".to_string()), "{before:?}");
-    assert!(!before.iter().any(|id| id.ends_with("tts-1")), "chat filter still applies");
+    assert!(
+        !before.iter().any(|id| id.ends_with("tts-1")),
+        "chat filter still applies"
+    );
     AccountStore::set_model_settings(h, "office", "lead", Some(false), None, None).unwrap();
     let after = ids();
     assert!(!after.contains(&"office/lead".to_string()), "{after:?}");
@@ -807,7 +837,10 @@ fn t2_2_off_models_are_filtered_from_candidates_and_on_restores_them() {
     // T2-3 covers that separately).
     AccountStore::set_model_settings(h, "office", "lead", Some(true), None, None).unwrap();
     let restored = ids();
-    assert!(restored.contains(&"office/lead".to_string()), "{restored:?}");
+    assert!(
+        restored.contains(&"office/lead".to_string()),
+        "{restored:?}"
+    );
 }
 
 /// T2-3: setting the model back to On does not restore any of the
@@ -819,9 +852,15 @@ fn t2_3_switching_back_on_does_not_restore_references() {
     link::sweep_all_in(h, "office", "lead").unwrap();
     AccountStore::set_model_settings(h, "office", "lead", Some(true), None, None).unwrap();
     let work = load_profile_config(&config_path_in(h, "work")).unwrap();
-    assert_eq!(work.orchestrator.as_ref().and_then(|o| o.model.as_ref()), None);
     assert_eq!(
-        work.workers.as_ref().and_then(|w| w.default.as_ref()).map(|m| m.to_string()),
+        work.orchestrator.as_ref().and_then(|o| o.model.as_ref()),
+        None
+    );
+    assert_eq!(
+        work.workers
+            .as_ref()
+            .and_then(|w| w.default.as_ref())
+            .map(|m| m.to_string()),
         None
     );
     let pool: Vec<String> = work
@@ -847,7 +886,10 @@ fn sweep_matches_exact_references_only() {
     let notes = link::sweep_all_in(h, "office", "lead").unwrap();
     let cfg = load_profile_config(&config_path_in(h, "work")).unwrap();
     assert_eq!(
-        cfg.orchestrator.as_ref().and_then(|o| o.model.as_ref()).map(|m| m.to_string()),
+        cfg.orchestrator
+            .as_ref()
+            .and_then(|o| o.model.as_ref())
+            .map(|m| m.to_string()),
         Some("office/lead-pro".into()),
         "{notes:?}"
     );
@@ -871,12 +913,12 @@ fn default_profile_is_swept_but_legacy_bare_model_stays() {
         "[orchestrator]\nmodel = \"office/lead\"\nlegacy_compat = true\nmodel_ignore = \"x\"\n",
     )
     .unwrap();
-    std::fs::write(h.join("config.toml"), "[orchestrator]\nmodel = \"office/lead\"\n").unwrap();
     std::fs::write(
-        h.join("legacy.toml-placeholder"),
-        "unused",
+        h.join("config.toml"),
+        "[orchestrator]\nmodel = \"office/lead\"\n",
     )
     .unwrap();
+    std::fs::write(h.join("legacy.toml-placeholder"), "unused").unwrap();
     // A legacy top-level model (no account in the reference) must not be swept.
     std::fs::write(
         create_in(h, "old", None).unwrap(),
@@ -885,16 +927,19 @@ fn default_profile_is_swept_but_legacy_bare_model_stays() {
     .unwrap();
     let notes = link::sweep_all_in(h, "office", "lead").unwrap();
     let text = notes.join("\n");
-    assert!(text.contains("default: orchestrator model cleared"), "{notes:?}");
+    assert!(
+        text.contains("default: orchestrator model cleared"),
+        "{notes:?}"
+    );
     let cfg = load_profile_config(&h.join("config.toml")).unwrap();
-    assert_eq!(cfg.orchestrator.as_ref().and_then(|o| o.model.as_ref()), None);
+    assert_eq!(
+        cfg.orchestrator.as_ref().and_then(|o| o.model.as_ref()),
+        None
+    );
     let old_raw = std::fs::read_to_string(config_path_in(h, "old")).unwrap();
     assert!(
         old_raw.contains("model = \"lead\""),
         "bare legacy model kept: {old_raw}"
     );
-    assert!(
-        !notes.iter().any(|n| n.starts_with("old:")),
-        "{notes:?}"
-    );
+    assert!(!notes.iter().any(|n| n.starts_with("old:")), "{notes:?}");
 }
