@@ -55,7 +55,7 @@ pub(crate) struct AccountRow {
 }
 
 /// One chat model of the selected account (Models tab).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ModelRow {
     pub id: String,
     pub enabled: bool,
@@ -66,6 +66,11 @@ pub(crate) struct ModelRow {
     pub used: u64,
     /// Preference tags (design §6.3).
     pub tags: Vec<String>,
+    /// Effective price (USD per million tokens) and where it came from
+    /// (design §12.8); `None` when no source prices this model.
+    pub price: Option<(crate::worker_routing::PriceSource, (f32, f32))>,
+    /// The manual override itself, when both sides are set.
+    pub manual_price: Option<(f32, f32)>,
 }
 
 /// Preference-tag edit of one model row: type a tag or pick a known
@@ -75,8 +80,8 @@ pub(crate) struct ModelRow {
 pub(crate) struct TagEdit {
     pub model: String,
     pub input: String,
-    /// Known tags (task tags from `dispatch_outcomes`, then tags set on any
-    /// model), most used first.
+    /// Known tags: `goal_tags` history (most recently used first), then
+    /// tags set on this model only (removable, never addable elsewhere).
     pub candidates: Vec<String>,
     /// Index into `candidates` of the last Tab pick.
     pub pick: Option<usize>,
@@ -90,10 +95,20 @@ pub(crate) struct ModelEdit {
     pub period: String,
 }
 
+/// Inline price edit of one model row (design §12.8): `input` is
+/// "<price_in> <price_out>" in USD per million tokens; an empty input on
+/// Enter clears the override.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PriceEdit {
+    pub model: String,
+    pub input: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ModelSetting {
     OnOff,
     Quota,
+    Price,
     Tags,
 }
 
@@ -110,6 +125,7 @@ pub(crate) struct AccountPanel {
     model_setting: Option<ModelSetting>,
     pub(crate) edit: Option<ModelEdit>,
     pub(crate) tag_edit: Option<TagEdit>,
+    pub(crate) price_edit: Option<PriceEdit>,
     pub(crate) error: Option<String>,
     note: Option<String>,
     /// Stats tab data of the selected account, read once when the tab
@@ -429,6 +445,7 @@ impl AccountPanel {
             model_setting: None,
             edit: None,
             tag_edit: None,
+            price_edit: None,
             error: None,
             note: None,
             stats: None,
@@ -505,11 +522,27 @@ impl AccountPanel {
             self.model_setting = None;
             self.edit = None;
             self.tag_edit = None;
+            self.price_edit = None;
         }
         self.stats = None;
         if self.tab == Tab::Stats {
             self.load_stats();
         }
+    }
+
+    /// The effective price shown for `model` on `account` (design §12.8):
+    /// manual override first, then the installed (`models.json`-merged)
+    /// catalogue vs the built-in table via [`WorkerRouting::model_price`].
+    /// A temporary [`WorkerRouting`] read-only view is enough — prices
+    /// need no policy, and no file is written.
+    fn price_for(
+        &self,
+        account: &str,
+        model: &str,
+    ) -> Option<(crate::worker_routing::PriceSource, (f32, f32))> {
+        let m = crate::worker_routing::catalogue_model(account, model);
+        crate::worker_routing::model_price_of(&self.store, &m)
+            .map(|(src, (i, o))| (src, (i as f32, o as f32)))
     }
 
     /// Chat models of the selected account (discovery snapshot, plus any
@@ -561,6 +594,8 @@ impl AccountPanel {
                     period: s.period().to_owned(),
                     used,
                     tags: s.tags.clone(),
+                    price: self.price_for(&id, &m),
+                    manual_price: s.price_in.zip(s.price_out),
                     id: m,
                 }
             })
@@ -728,14 +763,66 @@ impl AccountPanel {
         ev
     }
 
-    /// Candidate tags for the tag editor (todo 0.19.1 #3): every goal tag
-    /// the dispatchers of this home have generated (most recently used
-    /// first), then tags already set on any model. Deduplicated; typed
-    /// input can only filter these — it never creates one.
-    fn tag_candidates(&self) -> Vec<String> {
+    /// Save the price edit (design §12.8): "<price_in> <price_out>" in
+    /// USD per million tokens, both required; an empty input clears the
+    /// override so the catalogue price applies again. Written to the
+    /// account's `ModelSettings`, so the next dispatch routes on it.
+    fn save_price(&mut self) -> PanelEvent {
+        let Some(e) = self.price_edit.clone() else {
+            return PanelEvent::None;
+        };
+        let Some(id) = self.selected_id().map(str::to_owned) else {
+            return PanelEvent::None;
+        };
+        let parsed = if e.input.trim().is_empty() {
+            Ok(None)
+        } else {
+            let parts: Vec<&str> = e.input.split_whitespace().collect();
+            match parts.as_slice() {
+                [a, b] => match (a.parse::<f32>(), b.parse::<f32>()) {
+                    (Ok(pin), Ok(pout))
+                        if pin.is_finite() && pout.is_finite() && pin >= 0.0 && pout >= 0.0 =>
+                    {
+                        Ok(Some((pin, pout)))
+                    }
+                    _ => Err("expected two prices in USD/Mtok, e.g. 0.3 1.2".to_string()),
+                },
+                _ => Err("expected two prices in USD/Mtok, e.g. 0.3 1.2".to_string()),
+            }
+        };
+        let price = match parsed {
+            Ok(p) => p,
+            Err(err) => {
+                self.error = Some(err);
+                return PanelEvent::None;
+            }
+        };
+        let r = AccountStore::set_model_price(&self.home, &id, &e.model, price);
+        let note = match price {
+            Some((i, o)) => {
+                format!("{}: price {i} in / {o} out USD/Mtok", e.model)
+            }
+            None => format!("{}: price cleared (catalogue price applies)", e.model),
+        };
+        let ev = self.saved(r, note);
+        if ev == PanelEvent::Changed {
+            self.price_edit = None;
+        }
+        ev
+    }
+
+    /// Candidate tags for the tag editor of `model` (todo 0.19.1 #3).
+    /// Only goal tags from the `goal_tags` history (most recently used
+    /// first) can be added. Tags already set on `model` itself are
+    /// appended so a configured tag that is not in the history stays
+    /// visible and can be removed (Enter on a set tag removes it). Tags
+    /// configured on *other* models are not candidates, so a tag that is
+    /// not in the history can never spread to another model. Deduplicated;
+    /// typed input only filters these and never creates a tag.
+    fn tag_candidates(&self, model: &str) -> Vec<String> {
         let mut out: Vec<String> = crate::stats::outcome::known_goal_tags_in(&self.home, 100);
-        for a in self.store.accounts().values() {
-            for t in a.models.values().flat_map(|m| m.tags.iter()) {
+        if let Some(m) = self.models.iter().find(|m| m.id == model) {
+            for t in &m.tags {
                 if !out.contains(t) {
                     out.push(t.clone());
                 }
@@ -752,7 +839,7 @@ impl AccountPanel {
         let r = AccountStore::set_model_tags(&self.home, &id, model, &tags);
         let ev = self.saved(r, note);
         if ev == PanelEvent::Changed {
-            let candidates = self.tag_candidates();
+            let candidates = self.tag_candidates(model);
             if let Some(e) = self.tag_edit.as_mut() {
                 e.candidates = candidates;
                 e.input.clear();
@@ -871,7 +958,7 @@ impl AccountPanel {
     }
 
     fn move_model_cursor(&mut self, down: bool) {
-        use ModelSetting::{OnOff, Quota, Tags};
+        use ModelSetting::{OnOff, Price, Quota, Tags};
         let expanded = self
             .models
             .get(self.model_cursor)
@@ -879,12 +966,14 @@ impl AccountPanel {
         match (down, self.model_setting) {
             (true, None) if expanded => self.model_setting = Some(OnOff),
             (true, Some(OnOff)) => self.model_setting = Some(Quota),
-            (true, Some(Quota)) => self.model_setting = Some(Tags),
+            (true, Some(Quota)) => self.model_setting = Some(Price),
+            (true, Some(Price)) => self.model_setting = Some(Tags),
             (true, _) if self.model_cursor + 1 < self.models.len() => {
                 self.model_cursor += 1;
                 self.model_setting = None;
             }
-            (false, Some(Tags)) => self.model_setting = Some(Quota),
+            (false, Some(Tags)) => self.model_setting = Some(Price),
+            (false, Some(Price)) => self.model_setting = Some(Quota),
             (false, Some(Quota)) => self.model_setting = Some(OnOff),
             (false, Some(OnOff)) => self.model_setting = None,
             (false, None) if self.model_cursor > 0 => {
@@ -922,11 +1011,20 @@ impl AccountPanel {
                 });
                 self.error = None;
             }
+            Some(ModelSetting::Price) => {
+                self.price_edit = Some(PriceEdit {
+                    model: m.id.clone(),
+                    input: m
+                        .manual_price
+                        .map_or_else(String::new, |(i, o)| format!("{i} {o}")),
+                });
+                self.error = None;
+            }
             Some(ModelSetting::Tags) => {
                 self.tag_edit = Some(TagEdit {
                     model: m.id.clone(),
                     input: String::new(),
-                    candidates: self.tag_candidates(),
+                    candidates: self.tag_candidates(&m.id),
                     pick: None,
                 });
                 self.error = None;
@@ -953,6 +1051,23 @@ impl AccountPanel {
         }
         if self.tag_edit.is_some() {
             return self.tag_key(k, ctrl);
+        }
+        if let Some(e) = self.price_edit.as_mut() {
+            match k.code {
+                KeyCode::Left | KeyCode::Esc => {
+                    self.price_edit = None;
+                    self.error = None;
+                }
+                KeyCode::Enter => return self.save_price(),
+                KeyCode::Backspace => {
+                    e.input.pop();
+                }
+                KeyCode::Char(c) if !ctrl && (c.is_ascii_digit() || matches!(c, '.' | ' ')) => {
+                    e.input.push(c)
+                }
+                _ => {}
+            }
+            return PanelEvent::None;
         }
         if let Some(e) = self.edit.as_mut() {
             match k.code {
@@ -1091,6 +1206,12 @@ impl AccountPanel {
     fn hints(&self) -> &'static str {
         if self.tag_edit.is_some() {
             return "type to filter · Tab known tags · Enter add candidate/remove · Backspace on empty removes last · Esc done";
+        }
+        if self.price_edit.is_some() {
+            if self.error.is_some() {
+                return "fix the prices and press Enter to retry · Esc cancel the edit";
+            }
+            return "type \"in out\" USD per Mtok · empty Enter clears · Enter save · Esc cancel";
         }
         if self.edit.is_some() {
             if self.error.is_some() {
@@ -1462,6 +1583,30 @@ impl AccountPanel {
                 quota.push(Span::raw(format!("{limit} / {}", m.period)));
             }
             setting_line(ModelSetting::Quota, quota);
+            let price_text = |p: (f32, f32)| {
+                let f = |v: f32| {
+                    let s = format!("{v:.4}");
+                    s.trim_end_matches('0').trim_end_matches('.').to_string()
+                };
+                format!("{} in / {} out USD/Mtok", f(p.0), f(p.1))
+            };
+            let mut price = vec![Span::raw("  Price: ")];
+            let price_edit = self.price_edit.as_ref().filter(|e| e.model == m.id);
+            if let Some(e) = price_edit {
+                price.push(Span::styled(format!("{}▏", sanitize(&e.input)), edit_style));
+                if let Some((_, p)) = m.price.as_ref() {
+                    price.push(Span::styled(format!("  ({})", price_text(*p)), dim()));
+                }
+            } else {
+                match m.price.as_ref() {
+                    Some((src, p)) => {
+                        price.push(Span::raw(price_text(*p)));
+                        price.push(Span::styled(format!("  ({src})"), dim()));
+                    }
+                    None => price.push(Span::styled(String::from("unknown"), dim())),
+                }
+            }
+            setting_line(ModelSetting::Price, price);
             let current = if m.tags.is_empty() {
                 "none".to_string()
             } else {

@@ -127,9 +127,10 @@ pub(super) fn open_profile_setup(
         .with_global_disabled(&AccountStore::load_in(home).unwrap_or_default())
         .with_latency(crate::provider::latency::snapshot(home))
         .with_balances(crate::provider::balance::labels(home))
-        .with_outcomes(&crate::worker_routing::load_outcomes(
-            chrono::Utc::now().timestamp_millis(),
-        ));
+        .with_outcomes(
+            &crate::worker_routing::load_outcomes(chrono::Utc::now().timestamp_millis())
+                .unwrap_or_default(),
+        );
     app.input.clear();
     app.palette = None;
     app.status_note = None;

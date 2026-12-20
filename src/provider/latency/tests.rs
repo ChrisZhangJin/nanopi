@@ -1,14 +1,89 @@
+use std::sync::{Arc, Mutex};
+
 use super::*;
+use crate::provider::health;
+
+/// What the fake's `stream_prefix_append` does.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Append {
+    /// The adapter declines: nothing was sent, `Ok(None)`.
+    #[default]
+    Decline,
+    /// Streams a reply and confirms the send.
+    Send,
+    /// Streams a reply, then fails after the request went out.
+    SendThenFail,
+}
 
 struct Fake {
     text: bool,
     fail: bool,
+    append: Append,
+    /// Instructions received by `stream_prefix_append`.
+    appends: Arc<Mutex<Vec<String>>>,
+    /// Runs inside `stream_prefix_append` after the request has been
+    /// handed to the wrapper, while the stream is still open: a hook
+    /// for tests that flip outside state mid-flight. Shared behind a
+    /// mutex because `Provider` requires `Sync`.
+    flip: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>,
+}
+
+impl Default for Fake {
+    fn default() -> Self {
+        Self {
+            text: true,
+            fail: false,
+            append: Append::default(),
+            appends: Arc::new(Mutex::new(Vec::new())),
+            flip: Arc::new(Mutex::new(None)),
+        }
+    }
 }
 
 #[async_trait::async_trait]
 impl Provider for Fake {
     fn id(&self) -> &'static str {
         "fake"
+    }
+    async fn stream_prefix_append(
+        &self,
+        _ctx: &Context,
+        instruction: &str,
+        tx: mpsc::Sender<AgentEvent>,
+    ) -> Result<Option<Usage>, String> {
+        self.appends.lock().unwrap().push(instruction.to_string());
+        match self.append {
+            Append::Decline => Ok(None),
+            Append::Send => {
+                tx.send(AgentEvent::TextDelta {
+                    content_index: 0,
+                    text: "private response".into(),
+                })
+                .await
+                .unwrap();
+                if let Some(flip) = self.flip.lock().unwrap().take() {
+                    // The request is out and streaming: a gate change
+                    // here must not cancel this stream.
+                    flip();
+                }
+                tx.send(AgentEvent::Done {
+                    finish_reason: crate::event::FinishReason::Stop,
+                    usage: Usage::default(),
+                })
+                .await
+                .unwrap();
+                Ok(Some(Usage::default()))
+            }
+            Append::SendThenFail => {
+                tx.send(AgentEvent::TextDelta {
+                    content_index: 0,
+                    text: "partial".into(),
+                })
+                .await
+                .unwrap();
+                Err("HTTP 503: append failed after the request went out".into())
+            }
+        }
     }
     async fn stream_turn(
         &self,
@@ -48,7 +123,11 @@ async fn counts_success_only_and_excludes_thinking_from_visible() {
         ("@cli", true, false),
     ] {
         let p = wrap(
-            Box::new(Fake { text, fail }),
+            Box::new(Fake {
+                text,
+                fail,
+                ..Fake::default()
+            }),
             Some(home.path().into()),
             account,
             "org/model",
@@ -146,6 +225,7 @@ async fn error_names_account_and_model() {
         Box::new(Fake {
             text: false,
             fail: true,
+            ..Fake::default()
         }),
         Some(home.path().into()),
         "alpha",
@@ -158,6 +238,309 @@ async fn error_names_account_and_model() {
         err.contains("account `alpha`") && err.contains("model `org/model`"),
         "{err}"
     );
+}
+
+/// The profile/health gate runs before the append: a held model refuses
+/// without contacting the provider, answers "nothing sent" and records
+/// no sample. The caller's fallback request meets the same gate.
+#[tokio::test]
+async fn prefix_append_blocked_by_gate_sends_nothing() {
+    let home = tempfile::tempdir().unwrap();
+    health::observe(
+        home.path(),
+        "alpha",
+        "org/model",
+        health::now() - 1,
+        Some(crate::provider::ErrorKind::RateLimit),
+    )
+    .unwrap();
+    let appends = Arc::new(Mutex::new(Vec::new()));
+    let p = wrap(
+        Box::new(Fake {
+            append: Append::Send,
+            appends: appends.clone(),
+            ..Fake::default()
+        }),
+        Some(home.path().into()),
+        "alpha",
+        "org/model",
+    );
+    let (tx, _rx) = mpsc::channel(8);
+    let out = p
+        .stream_prefix_append(&Context::default(), "summarize", tx)
+        .await
+        .unwrap();
+    assert!(out.is_none(), "a refused append confirms nothing was sent");
+    assert!(
+        appends.lock().unwrap().is_empty(),
+        "the gate must refuse before the inner provider is reached"
+    );
+    assert!(
+        snapshot(home.path()).get("alpha/org/model").is_none(),
+        "a refused append records no latency sample"
+    );
+    assert!(
+        health::snapshot(home.path())
+            .block("alpha", "org/model")
+            .is_some(),
+        "the hold stays in force"
+    );
+}
+
+/// An append that failed after the request went out surfaces the error
+/// once — no internal retry — and settles the health cooldown and the
+/// response sample exactly like `stream_turn`.
+#[tokio::test]
+async fn prefix_append_error_after_send_is_reported_once() {
+    let home = tempfile::tempdir().unwrap();
+    let appends = Arc::new(Mutex::new(Vec::new()));
+    let p = wrap(
+        Box::new(Fake {
+            append: Append::SendThenFail,
+            appends: appends.clone(),
+            ..Fake::default()
+        }),
+        Some(home.path().into()),
+        "alpha",
+        "org/model",
+    );
+    let (tx, mut rx) = mpsc::channel(8);
+    let err = p
+        .stream_prefix_append(&Context::default(), "summarize", tx)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        appends.lock().unwrap().len(),
+        1,
+        "the wrapper must not retry a request that was sent"
+    );
+    assert!(err.contains("HTTP 503"), "{err}");
+    assert!(
+        err.contains("account `alpha`") && err.contains("model `org/model`"),
+        "{err}"
+    );
+    while rx.recv().await.is_some() {}
+    assert!(
+        health::snapshot(home.path())
+            .block("alpha", "org/model")
+            .is_some(),
+        "the failure settles the health cooldown"
+    );
+    assert!(
+        snapshot(home.path()).get("alpha/org/model").is_none(),
+        "latency totals stay success-only"
+    );
+    let store =
+        crate::stats::tool_durations::Store::open(&crate::stats::db_path_in(home.path())).unwrap();
+    let rows = store.model_responses(None).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(!rows[0].ok);
+}
+
+/// A confirmed append is timed and sampled like a `stream_turn` request.
+#[tokio::test]
+async fn prefix_append_success_is_timed_and_sampled() {
+    let home = tempfile::tempdir().unwrap();
+    let p = wrap(
+        Box::new(Fake {
+            append: Append::Send,
+            ..Fake::default()
+        }),
+        Some(home.path().into()),
+        "alpha",
+        "org/model",
+    );
+    let (tx, mut rx) = mpsc::channel(8);
+    let out = p
+        .stream_prefix_append(&Context::default(), "summarize", tx)
+        .await
+        .unwrap();
+    assert!(out.is_some());
+    while rx.recv().await.is_some() {}
+    assert_eq!(snapshot(home.path())["alpha/org/model"].complete_count(), 1);
+    let store =
+        crate::stats::tool_durations::Store::open(&crate::stats::db_path_in(home.path())).unwrap();
+    let rows = store.model_responses(None).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].ok);
+}
+
+/// A globally switched-off account or model (`accounts.toml`) holds the
+/// send like a profile restriction or health cooldown: ordinary turns
+/// and prefix appends both refuse before contacting the provider, a
+/// refused append answers `Ok(None)` so the caller falls back, and a
+/// stream that already started is never cancelled — the check runs
+/// before the request, not mid-flight.
+#[tokio::test]
+async fn global_account_or_model_switch_blocks_the_next_send() {
+    let _home = crate::TempNanopiHome::new();
+    let home = crate::paths::nanopi_home().unwrap();
+    let write = |body: &str| {
+        std::fs::write(home.join(crate::account::FILE_NAME), body).unwrap();
+    };
+    let config = |account: &str, model: &str| {
+        format!(
+            "[accounts.alpha]\n\
+             base_url = \"https://alpha.example/v1\"\n\
+             key_env = \"ALPHA\"\n\
+             enabled = {account}\n\
+             [accounts.alpha.models.\"org/model\"]\n\
+             enabled = {model}\n"
+        )
+    };
+    let wrap_alpha = |appends: Arc<Mutex<Vec<String>>>| {
+        wrap(
+            Box::new(Fake {
+                append: Append::Send,
+                appends,
+                ..Fake::default()
+            }),
+            crate::paths::nanopi_home(),
+            "alpha",
+            "org/model",
+        )
+    };
+    // One streamed turn; reports whether the gate blocked it (no event
+    // reached the receiver).
+    macro_rules! turn {
+        ($p:expr) => {{
+            let (tx, mut rx) = mpsc::channel(8);
+            let ctx = Context::default();
+            let outcome = $p.stream_turn(&ctx, tx).await;
+            (outcome, rx.recv().await.is_none())
+        }};
+    }
+    // One prefix append; the first element is the `Ok(None)` refusal
+    // contract, the receiver drain, then the recorded instructions.
+    macro_rules! append_call {
+        ($p:expr, $appends:expr) => {{
+            let (tx, mut rx) = mpsc::channel(8);
+            let ctx = Context::default();
+            let outcome = $p.stream_prefix_append(&ctx, "summarize", tx).await;
+            let drained = rx.recv().await.is_none();
+            let declined = outcome.is_ok_and(|u| u.is_none());
+            (declined, drained, $appends)
+        }};
+    }
+
+    // Account off: both entry points refuse without reaching the fake.
+    write(&config("false", "true"));
+    let appends = Arc::new(Mutex::new(Vec::new()));
+    let p = wrap_alpha(appends.clone());
+    let (outcome, drained) = turn!(p);
+    assert!(outcome.is_err(), "a disabled account blocks the next turn");
+    assert!(
+        outcome.as_ref().unwrap_err().contains("account disabled"),
+        "{:?}",
+        outcome.as_ref().unwrap_err()
+    );
+    assert!(drained, "a blocked turn sends no event");
+    let (declined, drained, appends) = append_call!(p, appends);
+    assert!(
+        declined,
+        "a blocked append confirms nothing was sent (Ok(None))"
+    );
+    assert!(drained, "a blocked append sends no event");
+    assert!(
+        appends.lock().unwrap().is_empty(),
+        "the gate must refuse before the inner provider is reached"
+    );
+    assert!(
+        snapshot(&home).get("alpha/org/model").is_none(),
+        "a blocked send records no latency sample"
+    );
+
+    // Account on, model off: the same hold, same contracts.
+    write(&config("true", "false"));
+    let appends = Arc::new(Mutex::new(Vec::new()));
+    let p = wrap_alpha(appends.clone());
+    let (outcome, drained) = turn!(p);
+    assert!(outcome.is_err(), "a disabled model blocks the next turn");
+    assert!(
+        outcome.as_ref().unwrap_err().contains("model disabled"),
+        "{:?}",
+        outcome.as_ref().unwrap_err()
+    );
+    assert!(drained, "a blocked turn sends no event");
+    let (declined, drained, appends) = append_call!(p, appends);
+    assert!(declined, "a blocked append confirms nothing was sent");
+    assert!(drained, "a blocked append sends no event");
+    assert!(appends.lock().unwrap().is_empty());
+
+    // Switched back on: the send goes through again — the gate re-reads
+    // the file on every send rather than caching the hold.
+    write(&config("true", "true"));
+    let appends = Arc::new(Mutex::new(Vec::new()));
+    let p = wrap_alpha(appends.clone());
+    let (outcome, drained) = turn!(p);
+    assert!(outcome.is_ok(), "re-enabled, the turn goes through");
+    assert!(!drained, "a successful turn streams an event");
+    let (declined, drained, appends) = append_call!(p, appends);
+    assert!(!declined, "a confirmed append is not a refusal");
+    assert!(!drained, "a successful append streams an event");
+    assert_eq!(appends.lock().unwrap().len(), 1);
+}
+
+/// A stream whose request already went out is never cancelled by a
+/// later switch-off: the gate runs before the send, not mid-flight.
+/// The flip fires while the fake's request is streaming; the caller
+/// still sees the complete result.
+#[tokio::test]
+async fn in_flight_stream_survives_a_mid_flight_switch_off() {
+    let _home = crate::TempNanopiHome::new();
+    let home = crate::paths::nanopi_home().unwrap();
+    std::fs::write(
+        home.join(crate::account::FILE_NAME),
+        "[accounts.alpha]\n\
+         base_url = \"https://alpha.example/v1\"\n\
+         key_env = \"ALPHA\"\n\
+         enabled = true\n",
+    )
+    .unwrap();
+    let reached = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flip = {
+        let home = home.clone();
+        let reached = reached.clone();
+        move || {
+            std::fs::write(
+                home.join(crate::account::FILE_NAME),
+                "[accounts.alpha]\n\
+                 base_url = \"https://alpha.example/v1\"\n\
+                 key_env = \"ALPHA\"\n\
+                 enabled = false\n",
+            )
+            .unwrap();
+            reached.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    };
+    let p = wrap(
+        Box::new(Fake {
+            append: Append::Send,
+            flip: Arc::new(Mutex::new(Some(Box::new(flip)))),
+            ..Fake::default()
+        }),
+        crate::paths::nanopi_home(),
+        "alpha",
+        "org/model",
+    );
+    let (tx, mut rx) = mpsc::channel(8);
+    let out = p
+        .stream_prefix_append(&Context::default(), "summarize", tx)
+        .await
+        .expect("the in-flight stream must not be cancelled by the switch-off");
+    assert!(out.is_some(), "the append confirms its send");
+    assert!(
+        reached.load(std::sync::atomic::Ordering::SeqCst),
+        "the flip must actually have run"
+    );
+    while rx.recv().await.is_some() {}
+    // The already-sent request still settles normally.
+    assert_eq!(snapshot(&home)["alpha/org/model"].complete_count(), 1);
+    let store =
+        crate::stats::tool_durations::Store::open(&crate::stats::db_path_in(&home)).unwrap();
+    let rows = store.model_responses(None).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].ok);
 }
 
 /// Milliseconds round-trip through the file unchanged.
@@ -198,7 +581,11 @@ async fn wrapper_samples_success_and_failure_into_the_stats_store() {
     let home = tempfile::tempdir().unwrap();
     for fail in [false, true] {
         let p = wrap(
-            Box::new(Fake { text: true, fail }),
+            Box::new(Fake {
+                text: true,
+                fail,
+                ..Fake::default()
+            }),
             Some(home.path().into()),
             "alpha",
             "org/model",
@@ -232,6 +619,7 @@ async fn wrapper_samples_success_and_failure_into_the_stats_store() {
         Box::new(Fake {
             text: true,
             fail: false,
+            ..Fake::default()
         }),
         Some(other.path().into()),
         "@cli",

@@ -27,6 +27,7 @@ use ratatui::widgets::{Block, BorderType, Borders, Paragraph, Widget};
 use super::agent_detail::{panel_lines, CardLine, LineKind};
 use super::agents_strip::{format_elapsed, read_tail_lines, truncate_to_width};
 use crate::agent_registry::{AgentEntry, AgentState};
+use unicode_width::UnicodeWidthStr;
 
 /// Scrollback lines kept in memory for the left pane.
 const RING_CAP: usize = 2000;
@@ -194,6 +195,7 @@ struct TimelineKey {
     transcript: Option<(u64, Option<SystemTime>)>,
     /// The brief tab's own sources; `None` on every other tab.
     brief: Option<(u64, Option<SystemTime>)>,
+    routing: Option<(u64, Option<SystemTime>)>,
     /// `plan.json`, read by the brief and model-calls tabs.
     plan: Option<(u64, Option<SystemTime>)>,
     /// File stamps also catch edits to existing submissions.
@@ -202,6 +204,9 @@ struct TimelineKey {
     /// model calls also rebuild then, even without a `run_end` event.
     worker_ended: bool,
     tab: Tab,
+    /// Timeline tab only: the drill-down level (`d`, todo-0.19.1 #2);
+    /// always `false` on the other tabs, so toggling never rebuilds them.
+    detail: bool,
 }
 
 impl TimelineKey {
@@ -210,6 +215,7 @@ impl TimelineKey {
         transcript: &std::path::Path,
         tab: Tab,
         worker_ended: bool,
+        detail: bool,
     ) -> Self {
         let stamp = |p: &std::path::Path| {
             std::fs::metadata(p)
@@ -222,6 +228,7 @@ impl TimelineKey {
                 journal: None,
                 transcript: None,
                 brief: stamp(&dir.join("brief.md")),
+                routing: stamp(&dir.join(crate::agent::brief::ROUTE_META_FILE)),
                 plan: stamp(&dir.join(crate::agent::brief::PLAN_FILE)),
                 steps: {
                     use crate::agent::brief::{step_file, STEPS_DIR};
@@ -237,24 +244,29 @@ impl TimelineKey {
                 },
                 worker_ended,
                 tab,
+                detail: false,
             },
             Tab::ModelCalls => Self {
                 journal: journal(),
                 transcript: stamp(transcript),
                 brief: stamp(&dir.join("brief.md")),
+                routing: None,
                 plan: stamp(&dir.join(crate::agent::brief::PLAN_FILE)),
                 steps: None,
                 worker_ended,
                 tab,
+                detail: false,
             },
             _ => Self {
                 journal: journal(),
                 transcript: stamp(transcript),
                 brief: None,
+                routing: None,
                 plan: None,
                 steps: None,
                 worker_ended: false,
                 tab,
+                detail: detail && tab == Tab::Timeline,
             },
         }
     }
@@ -299,6 +311,9 @@ pub struct PanelView {
     seen: Option<(u64, Option<SystemTime>)>,
     dir: PathBuf,
     tab: Tab,
+    /// Timeline tab: show the drill-down detail (request numbers, batches,
+    /// critical spans, counts). Off by default; `d` toggles it.
+    timeline_detail: bool,
     /// Timeline tab loader: change check and background rebuild (finding 8).
     timeline: TimelineLoad,
     lines: Vec<CardLine>,
@@ -340,6 +355,7 @@ impl PanelView {
             seen: None,
             dir: entry.dir.clone(),
             tab: Tab::Brief,
+            timeline_detail: false,
             timeline: TimelineLoad::default(),
             lines: Vec::new(),
             up: std::cell::Cell::new(0),
@@ -435,7 +451,8 @@ impl PanelView {
         t.checked = Some(now);
         t.stats.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let worker_ended = self.state.is_terminal();
-        let key = TimelineKey::of(&self.dir, &self.transcript, self.tab, worker_ended);
+        let detail = self.timeline_detail;
+        let key = TimelineKey::of(&self.dir, &self.transcript, self.tab, worker_ended, detail);
         if t.built.as_ref() == Some(&key) {
             return changed;
         }
@@ -447,9 +464,9 @@ impl PanelView {
             match tab {
                 Tab::Brief => brief_lines(&dir, worker_ended),
                 Tab::ModelCalls => super::model_calls::lines(&dir, worker_ended),
-                // One timeline page (todo-0.19.1 item 2): the drill-down
-                // level is part of it, so the detail never appears twice.
-                _ => super::agent_detail::timeline_lines(&dir, true, TIMELINE_WIDTH),
+                // One timeline page (todo-0.19.1 item 2): request numbers,
+                // batches, critical spans and counts only on demand (`d`).
+                _ => super::agent_detail::timeline_lines(&dir, detail, TIMELINE_WIDTH),
             }
         };
         match tokio::runtime::Handle::try_current() {
@@ -508,6 +525,28 @@ impl PanelView {
         }
         self.refresh(None);
         self.tab
+    }
+
+    /// `d` with the panel focused: show / hide the Timeline drill-down
+    /// detail (todo-0.19.1 #2). Only the Timeline tab reacts; the other
+    /// tabs keep their content. Returns whether the detail is now shown.
+    pub fn toggle_timeline_detail(&mut self) -> bool {
+        if self.tab != Tab::Timeline {
+            return self.timeline_detail;
+        }
+        self.timeline_detail = !self.timeline_detail;
+        // Rebuilt now; a build in flight for the old level is detached
+        // (dropping its handle) so it can never replace the new lines.
+        self.timeline.pending = None;
+        self.timeline.checked = None;
+        self.timeline.built = None;
+        self.refresh(None);
+        self.timeline_detail
+    }
+
+    /// Whether the Timeline drill-down detail is shown.
+    pub fn timeline_detail(&self) -> bool {
+        self.timeline_detail
     }
 
     /// The tab currently shown.
@@ -595,7 +634,17 @@ fn brief_line(raw: &str) -> String {
     text
 }
 
-fn routing_lines(content: Option<&str>) -> Vec<CardLine> {
+const ROUTE_COLUMNS: [&str; 7] = [
+    "Candidate",
+    "Success",
+    "Est. cost",
+    "Latency 1h/7d",
+    "Penalty",
+    "Tag",
+    "Score",
+];
+
+fn routing_lines(dir: &Path, content: Option<&str>) -> Vec<CardLine> {
     use crate::agent::brief::front_matter_get;
     use LineKind::*;
     let field = |key| {
@@ -603,42 +652,238 @@ fn routing_lines(content: Option<&str>) -> Vec<CardLine> {
             .map(|value| brief_line(value.trim()))
             .filter(|value| !value.trim().is_empty())
     };
-    let mut summary = Vec::new();
-    for (label, value) in [
-        ("account", field("account")),
-        ("model", field("model")),
-        ("policy", field("route_policy")),
-        ("eligible", field("route_eligible")),
-    ] {
-        if let Some(value) = value {
-            summary.push(format!("{label}: {value}"));
-        } else if label == "policy" {
-            if let Some(source) = field("route_source") {
-                summary.push(format!("source: {source}"));
-            }
-        }
-    }
     let reason = field("route_reason");
+    // Evidence has its own read cap, independent of the task text.
+    let path = dir.join(crate::agent::brief::ROUTE_META_FILE);
+    let evidence = super::agent_detail::read_head(&path, 4 * 1024 * 1024);
+    let (model, account) = (field("model"), field("account"));
+    let (policy, source) = (field("route_policy"), field("route_source"));
+    let eligible = field("route_eligible");
+    let estimate =
+        field("route_success").zip(field("route_samples").and_then(|n| n.parse::<u64>().ok()));
+    let stats_unavailable = field("route_stats").as_deref() == Some("unavailable");
     let mut out = vec![CardLine {
         kind: Section,
         text: "Routing".into(),
     }];
-    if !summary.is_empty() {
-        out.push(CardLine {
-            kind: Body,
-            text: format!("  {}", summary.join(" · ")),
-        });
+    let body = |text: String| CardLine { kind: Body, text };
+    let dim = |text: &str| CardLine {
+        kind: Dim,
+        text: text.into(),
+    };
+    let any_route = [&policy, &source, &eligible, &reason]
+        .iter()
+        .any(|v| v.is_some())
+        || estimate.is_some()
+        || evidence.is_some();
+    if !any_route && model.is_none() && account.is_none() {
+        out.push(dim("  not recorded"));
+        return out;
     }
-    if let Some(reason) = reason {
-        out.push(CardLine {
-            kind: Body,
-            text: format!("  reason: {reason}"),
-        });
-    } else if summary.is_empty() {
-        out.push(CardLine {
-            kind: Dim,
-            text: "  not recorded".into(),
-        });
+    // Only fields the archive actually holds; the rest say "not recorded".
+    let mut selected = format!(
+        "  Selected model: {}",
+        model.as_deref().unwrap_or("not recorded")
+    );
+    if let Some(account) = &account {
+        selected.push_str(&format!(" · account: {account}"));
+    }
+    out.push(body(selected));
+    match (&policy, &source) {
+        (Some(policy), _) => out.push(body(format!("  Policy: {policy}"))),
+        (None, Some(source)) => out.push(body(format!("  Source: {source} (policy not recorded)"))),
+        (None, None) => out.push(body("  Policy: not recorded".into())),
+    }
+    if let Some(n) = &eligible {
+        out.push(body(format!(
+            "  Eligible candidates: {n} (qualified models incl. the selected one; not requests)"
+        )));
+    }
+    let retried = field("route_attempt")
+        .and_then(|n| n.parse::<u32>().ok())
+        .is_some_and(|n| n > 1)
+        || source.as_deref() == Some("fallback");
+    // A legacy brief can label its recorded estimate, not reconstruct a pair.
+    if !retried && evidence.is_none() {
+        if let Some((mean, n)) = &estimate {
+            if stats_unavailable {
+                out.push(body(format!(
+                    "  Selected model's success estimate: stats unavailable; prior {mean} used"
+                )));
+            } else {
+                let kind = if *n == 0 { "prior " } else { "" };
+                out.push(body(format!(
+                    "  Selected model's success estimate: {kind}{mean} (n={n})"
+                )));
+            }
+        }
+    }
+    match &reason {
+        Some(reason) => {
+            out.push(body(format!("  Router's note (as recorded): {reason}")));
+            let lower = reason.to_lowercase();
+            if [
+                "slower",
+                "faster",
+                "less reliable",
+                "more reliable",
+                "cheaper",
+                "costlier",
+            ]
+            .iter()
+            .any(|label| lower.contains(label))
+            {
+                out.push(dim(
+                    "  labels such as \"slower\" or \"less reliable\" compare one pair of candidates; none is the sole deciding factor",
+                ));
+            }
+        }
+        None => out.push(dim("  Reason: not recorded in this archive")),
+    }
+    if evidence.is_none() {
+        out.push(dim(
+            "  Candidate comparison: not recorded in this archive (nothing is inferred)",
+        ));
+    }
+    let meta = evidence.as_ref().and_then(|(body, cut)| {
+        if *cut {
+            return None;
+        }
+        serde_json::from_str::<serde_json::Value>(body).ok()
+    });
+    if let Some(meta) = meta
+        .as_ref()
+        .filter(|m| m["chosen"].is_string() && m["candidates"].is_array())
+    {
+        out.extend(routing_evidence_lines(meta, retried));
+    } else if evidence.is_some() {
+        out.push(dim("  archived routing evidence unreadable"));
+    }
+    if out.iter().any(|l| l.text.contains("(n=")) {
+        out.extend([
+            dim("  How to read the numbers: an estimate is a smoothed success guess from past dispatches, not a measured ratio;"),
+            dim("  n = past outcomes it rests on (not retries or tokens); \"prior\" = the default guess used while n is 0."),
+        ]);
+    }
+    out
+}
+
+fn routing_evidence_lines(meta: &serde_json::Value, retried: bool) -> Vec<CardLine> {
+    use serde_json::Value;
+    use LineKind::*;
+    let line = |kind, text| CardLine { kind, text };
+    let safe = |value: &Value| {
+        value
+            .as_str()
+            // These fields (chosen id, task tag, candidate id, layer) are
+            // generated by nanopi from its own model list, never free text
+            // or secrets. sanitize only, for terminal safety; redacting
+            // here would mask long model ids (e.g. tencent/deepseek-v4.1-
+            // flash-1214) as ***. Task/plan text keeps redact (brief_line).
+            .map(|s| super::agents_strip::sanitize(s))
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "—".into())
+    };
+    let unavailable = |kind: &str| {
+        meta["stats_unavailable"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|item| item == kind))
+    };
+    let outcomes_unavailable = unavailable("outcomes");
+    let chosen = &meta["chosen"];
+    let label = if retried {
+        "Initially selected"
+    } else {
+        "Selected"
+    };
+    let mut out = vec![line(Body, format!("  {label}: {}", safe(chosen)))];
+    let candidates = meta["candidates"].as_array().unwrap();
+    let tagged = meta["task_tag"].is_string();
+    if tagged {
+        out.push(line(
+            Body,
+            format!("  Task tag: {}", safe(&meta["task_tag"])),
+        ));
+    }
+    if !candidates.is_empty() {
+        let heading = match meta["scored_count"].as_u64() {
+            Some(n) if n > candidates.len() as u64 => {
+                format!("  Candidates ({}/{n} scored shown)", candidates.len())
+            }
+            _ => "  Candidates".into(),
+        };
+        out.push(line(Section, heading));
+    }
+    // One row per candidate: Candidate │ Success (layer + n) │ Est. cost │
+    // Latency 1h/7d │ Penalty │ Tag │ Score (design §12.8). A column the
+    // archive does not carry (old archives, stats unavailable) reads "—".
+    for s in candidates {
+        let id = safe(&s["id"]);
+        let candidate = if &s["id"] == chosen {
+            format!("{id} [{label}]")
+        } else {
+            id
+        };
+        let success = if outcomes_unavailable {
+            s["mean"].as_f64().map_or_else(
+                || "stats unavailable".to_string(),
+                |mean| format!("stats unavailable (prior {mean:.3})"),
+            )
+        } else {
+            match (s["mean"].as_f64(), s["n"].as_u64()) {
+                (Some(mean), Some(n)) if n > 0 => {
+                    format!("{mean:.3} (n={n}, {})", safe(&s["layer"]))
+                }
+                (Some(mean), _) => format!("prior {mean:.3}"),
+                _ => "—".to_string(),
+            }
+        };
+        let est_cost = s["est_cost"]
+            .as_f64()
+            .map(|v| format!("${v:.4}"))
+            .unwrap_or_else(|| "—".into());
+        let ms = |v: &Value| v.as_u64().map(|v| format!("{v}ms"));
+        let latency = match (ms(&s["latency_1h"]), ms(&s["latency_7d"])) {
+            (Some(h), Some(d)) => format!("{h}/{d}"),
+            (h, d) => h.or(d).unwrap_or_else(|| "—".into()),
+        };
+        let penalty = |key: &str| s[key].as_f64();
+        let penalty = [
+            ("cost", penalty("cost_penalty")),
+            ("time", penalty("time_penalty")),
+            ("net", penalty("net_penalty")),
+            ("load", penalty("pressure")),
+        ]
+        .into_iter()
+        .filter_map(|(name, v)| v.filter(|v| *v > 1e-9).map(|v| format!("{name} {v:.2}")))
+        .collect::<Vec<_>>();
+        let penalty = if penalty.is_empty() {
+            "—".to_string()
+        } else {
+            penalty.join("+")
+        };
+        let tag = match (tagged, s["preferred"].as_bool()) {
+            (true, Some(true)) => "yes",
+            (true, Some(false)) => "no",
+            _ => "—",
+        };
+        let score = s["utility"]
+            .as_f64()
+            .map(|v| format!("{v:.3}"))
+            .unwrap_or_else(|| "—".to_string());
+        out.push(line(
+            RouteRow,
+            [
+                candidate,
+                success,
+                est_cost,
+                latency,
+                penalty,
+                tag.to_string(),
+                score,
+            ]
+            .join("\t"),
+        ));
     }
     out
 }
@@ -656,6 +901,7 @@ pub fn brief_lines(dir: &Path, worker_ended: bool) -> Vec<CardLine> {
     let brief =
         super::agent_detail::read_head(&dir.join("brief.md"), super::agent_detail::BRIEF_CAP);
     out.extend(routing_lines(
+        dir,
         brief.as_ref().map(|(content, _)| content.as_str()),
     ));
     match brief {
@@ -804,17 +1050,82 @@ pub fn wrap(text: &str, width: usize) -> Vec<String> {
     out
 }
 
+/// If the columns cannot fit without clipping, draw labelled rows instead.
+fn routing_table(lines: &[CardLine], width: usize) -> Option<[usize; ROUTE_COLUMNS.len()]> {
+    use unicode_width::UnicodeWidthStr;
+    let mut widths = ROUTE_COLUMNS.map(UnicodeWidthStr::width);
+    for row in lines.iter().filter(|l| l.kind == LineKind::RouteRow) {
+        for (w, cell) in widths.iter_mut().zip(row.text.split('\t')) {
+            *w = (*w).max(cell.width());
+        }
+    }
+    (2 + 3 * (widths.len() - 1) + widths.iter().sum::<usize>() <= width).then_some(widths)
+}
+
+fn routing_table_row<'a>(cells: impl Iterator<Item = &'a str>, widths: &[usize]) -> String {
+    use unicode_width::UnicodeWidthStr;
+    let cells: Vec<_> = cells
+        .zip(widths)
+        .map(|(cell, w)| format!("{cell}{}", " ".repeat(w.saturating_sub(cell.width()))))
+        .collect();
+    format!("  {}", cells.join(" │ ").trim_end())
+}
+
 fn style_of(kind: LineKind, state: AgentState) -> Style {
     match kind {
         LineKind::Header => Style::default().fg(Color::Cyan),
         LineKind::Section => Style::default().fg(Color::Indexed(108)),
-        LineKind::Body => Style::default(),
+        LineKind::Body | LineKind::RouteRow => Style::default(),
         LineKind::Dim => Style::default().fg(Color::DarkGray),
         LineKind::Error => Style::default().fg(match state {
             AgentState::Failed => Color::Red,
             _ => Color::Yellow,
         }),
     }
+}
+
+/// The chip style for a task tag value (design §6.1): black on cyan,
+/// bold, with one padding space on each side — ` coding `.
+fn tag_chip_style() -> Style {
+    Style::default()
+        .fg(Color::Black)
+        .bg(Color::Cyan)
+        .add_modifier(Modifier::BOLD)
+}
+
+/// `Tag: <tag>` / `Task tag: <tag>` recognition for the chip. The brief's
+/// per-goal line is indented (`   Tag: coding`), routing's is not
+/// (`  Task tag: coding`).
+fn split_tag_line(text: &str) -> Option<(&str, &str)> {
+    let t = text.trim_start();
+    let rest = t.strip_prefix("Task tag: ").or(t.strip_prefix("Tag: "))?;
+    let tag = rest.trim();
+    (!tag.is_empty())
+        .then_some(())
+        .map(|()| (&text[..text.len() - rest.len()], rest))
+}
+
+/// One wrapped panel row as `Line`. A row carrying a task tag — the
+/// brief's `   Tag: <tag>` per goal or routing's `  Task tag: <tag>` —
+/// splits into prefix and value spans, the value drawn as a coloured
+/// chip. When the tag is split across wrapped pieces the chip appears
+/// on the piece where the value starts, continuing as plain text if the
+/// chip does not fit the rest of that row; a row narrower than the chip
+/// keeps the old single-span rendering.
+fn tag_chip_line(piece: String, kind: LineKind, state: AgentState, width: usize) -> Line<'static> {
+    let base = style_of(kind, state);
+    let Some((head, rest)) = split_tag_line(&piece) else {
+        return Line::from(Span::styled(piece, base));
+    };
+    let chip = format!(" {} ", rest.trim());
+    if UnicodeWidthStr::width(chip.as_str()) + 1 > width {
+        // Too narrow for ` value ` plus the separating space: no chip.
+        return Line::from(Span::styled(piece, base));
+    }
+    Line::from(vec![
+        Span::styled(head.to_string(), base),
+        Span::styled(chip, tag_chip_style()),
+    ])
 }
 
 /// The panel's title: id, label, state, elapsed, and that it is read-only.
@@ -941,9 +1252,36 @@ pub fn draw_panel(buf: &mut Buffer, area: Rect, v: &PanelView, now: Instant, ctx
     let mut top = 0usize;
     let mut bottom = 0usize;
     if width > 0 && height > 0 {
+        let mut push = |text: &str, kind| {
+            for piece in wrap(text, width) {
+                rows.push(tag_chip_line(piece, kind, v.state, width));
+            }
+        };
+        let table = routing_table(&v.lines, width);
+        let mut table_started = false;
         for l in &v.lines {
-            for piece in wrap(&l.text, width) {
-                rows.push(Line::from(Span::styled(piece, style_of(l.kind, v.state))));
+            if l.kind != LineKind::RouteRow {
+                push(&l.text, l.kind);
+            } else if let Some(widths) = &table {
+                if !table_started {
+                    push(
+                        &routing_table_row(ROUTE_COLUMNS.into_iter(), widths),
+                        LineKind::Dim,
+                    );
+                    table_started = true;
+                }
+                push(&routing_table_row(l.text.split('\t'), widths), l.kind);
+            } else {
+                // Columns that only repeat the row's identity stay hidden
+                // when empty; every measured column always shows.
+                const HIDE_EMPTY: [usize; 1] = [5];
+                for (i, (label, cell)) in ROUTE_COLUMNS.iter().zip(l.text.split('\t')).enumerate() {
+                    if i == 0 {
+                        push(&format!("  {cell}"), LineKind::Section);
+                    } else if !HIDE_EMPTY.contains(&i) || cell != "—" {
+                        push(&format!("    {label}: {cell}"), l.kind);
+                    }
+                }
             }
         }
         if rows.is_empty() {
@@ -981,17 +1319,27 @@ pub fn draw_panel(buf: &mut Buffer, area: Rect, v: &PanelView, now: Instant, ctx
     // spelled out next, then the paging keys — for Mac keyboards, where
     // PageUp/PageDown are Fn+↑/↓.
     let key = &ctx.focus_key;
+    // `d` only acts on the Timeline tab, so only that tab names it.
+    let detail = if v.tab == Tab::Timeline {
+        if v.timeline_detail {
+            "d hide details · "
+        } else {
+            "d details · "
+        }
+    } else {
+        ""
+    };
     let hint = if !focused {
         format!(" Tab: {} · {key} focus panel ", v.tab.label())
     } else if v.rows_up() > 0 {
         format!(
-            " Tab: {} · ←/→ tab · ↑{} row(s) · Shift+↓/PgDn live · Home top · [ ] agent · {key} console · Esc close ",
+            " Tab: {} · ←/→ tab · {detail}↑{} row(s) · Shift+↓/PgDn live · Home top · [ ] agent · {key} console · Esc close ",
             v.tab.label(),
             v.rows_up()
         )
     } else {
         format!(
-            " Tab: {} · ←/→ tab · PgUp/PgDn (Fn+↑/↓) · Shift+↑/↓ · Home/End · [ ] agent · {key} console · Esc close ",
+            " Tab: {} · ←/→ tab · {detail}PgUp/PgDn (Fn+↑/↓) · Shift+↑/↓ · Cmd+↑/↓ (needs a terminal that reports it) · Home/End · [ ] agent · {key} console · Esc close ",
             v.tab.label()
         )
     };

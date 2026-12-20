@@ -366,13 +366,13 @@ fn model_tree_follows_visible_rows_and_backs_out_one_level() {
             && expanded.contains("Tags: none")
     );
     assert!(p.edit.is_none() && p.tag_edit.is_none());
-    for text in ["On/Off:", "Quota:", "Tags:", &second] {
+    for text in ["On/Off:", "Quota:", "Price:", "Tags:", &second] {
         press(&mut p, KeyCode::Down);
         selected(&p, text);
     }
     press(&mut p, KeyCode::Enter); // another model can remain expanded
     assert_eq!(p.expanded_models.len(), 2);
-    for text in ["Tags:", "Quota:", "On/Off:", &first] {
+    for text in ["Tags:", "Price:", "Quota:", "On/Off:", &first] {
         press(&mut p, KeyCode::Up);
         selected(&p, text);
     }
@@ -669,6 +669,7 @@ fn model_tags_are_added_saved_and_removed() {
     p.handle_key(key(KeyCode::Down));
     p.handle_key(key(KeyCode::Down));
     p.handle_key(key(KeyCode::Down));
+    p.handle_key(key(KeyCode::Down)); // Price row added in #12
     p.handle_key(key(KeyCode::Right));
     assert!(p.tag_edit.is_some());
     typ(&mut p, "SMS test");
@@ -689,7 +690,7 @@ fn model_tags_are_added_saved_and_removed() {
     );
     assert_eq!(p.models[p.model_cursor].id, model);
     assert_eq!(p.models[p.model_cursor].tags, ["sms-test", "coding"]);
-    // Tab picks a known tag (tags set on any model count as known).
+    // Tab picks a known tag (history first, then this model's own tags).
     p.handle_key(key(KeyCode::Tab));
     assert!(
         p.tag_edit.as_ref().unwrap().input == "sms-test",
@@ -876,6 +877,7 @@ fn narrow_lists_render_the_tree_without_panic() {
     p.handle_key(key(KeyCode::Down));
     p.handle_key(key(KeyCode::Down));
     p.handle_key(key(KeyCode::Down));
+    p.handle_key(key(KeyCode::Down)); // Price row added in #12
     for w in [8u16, 10, 16, 24, 34, 48, 80, 200] {
         let text = render(&p, w, 24);
         assert!(!text.is_empty(), "w={w}");
@@ -893,7 +895,8 @@ fn narrow_lists_render_the_tree_without_panic() {
                 || text.contains("known:")
                 || text.contains("limit")
                 || text.contains("period")
-                || text.contains("unlimited"),
+                || text.contains("unlimited")
+                || text.contains("USD/Mtok"),
             "{text}",
         );
     }
@@ -920,6 +923,7 @@ fn tag_edit_filters_history_and_never_creates() {
     p.handle_key(key(KeyCode::Enter)); // expand
     p.handle_key(key(KeyCode::Down)); // On/Off row
     p.handle_key(key(KeyCode::Down)); // Quota
+    p.handle_key(key(KeyCode::Down)); // Price
     p.handle_key(key(KeyCode::Down)); // Tags
     p.handle_key(key(KeyCode::Right)); // open the tag editor
     let candidates = |p: &AccountPanel| p.tag_edit.as_ref().unwrap().candidates.clone();
@@ -973,6 +977,57 @@ fn tag_edit_filters_history_and_never_creates() {
     assert!(candidates(&p).contains(&"coding".to_string()));
 }
 
+/// Todo 0.19.1 #3: a configured tag outside the goal-tag history is a
+/// candidate only on the model that has it (so it stays removable there);
+/// another model's editor never offers it and Enter refuses to add it.
+#[test]
+fn non_history_tag_of_one_model_cannot_be_added_to_another() {
+    let (dir, mut p) = fixture();
+    let first = p.models[0].id.clone();
+    let second = p.models[1].id.clone();
+    AccountStore::set_model_tags(dir.path(), "office", &first, &["sms-test".to_string()]).unwrap();
+    p.reload().unwrap();
+    {
+        let mut db =
+            crate::stats::tool_durations::Store::open(&crate::stats::db_path_in(dir.path()))
+                .unwrap();
+        db.record_goal_tags(&["coding".into()], 1000).unwrap();
+    }
+    typ(&mut p, "2");
+    p.handle_key(key(KeyCode::Right));
+    p.handle_key(key(KeyCode::Down)); // second model (first is folded)
+    assert_eq!(p.models[p.model_cursor].id, second);
+    p.handle_key(key(KeyCode::Enter)); // expand
+    p.handle_key(key(KeyCode::Down)); // On/Off row
+    p.handle_key(key(KeyCode::Down)); // Quota
+    p.handle_key(key(KeyCode::Down)); // Price
+    p.handle_key(key(KeyCode::Down)); // Tags
+    p.handle_key(key(KeyCode::Right)); // open the tag editor
+    assert_eq!(
+        p.tag_edit.as_ref().unwrap().candidates,
+        ["coding"],
+        "only history tags for a model without its own tags"
+    );
+    typ(&mut p, "sms-test");
+    assert_eq!(p.handle_key(key(KeyCode::Enter)), PanelEvent::None);
+    assert!(p
+        .note
+        .as_deref()
+        .unwrap_or_default()
+        .contains("无匹配历史标签"));
+    let tags = |m: &str| {
+        AccountStore::load_in(dir.path()).unwrap().accounts()["office"]
+            .model_settings(m)
+            .map(|s| s.tags.clone())
+            .unwrap_or_default()
+    };
+    assert!(
+        tags(&second).is_empty(),
+        "nothing spread to the other model"
+    );
+    assert_eq!(tags(&first), ["sms-test"], "the owner keeps its tag");
+}
+
 /// T4-3 (todo 0.19.1 #3): a tag configured in accounts.toml that no
 /// dispatch ever produced is kept, still offered in the editor, and can be
 /// removed (Enter toggles it off, Backspace on an empty input pops it).
@@ -995,6 +1050,7 @@ fn non_history_configured_tags_are_kept_and_removable() {
     p.handle_key(key(KeyCode::Enter));
     p.handle_key(key(KeyCode::Down)); // On/Off row
     p.handle_key(key(KeyCode::Down)); // Quota
+    p.handle_key(key(KeyCode::Down)); // Price
     p.handle_key(key(KeyCode::Down)); // Tags
     p.handle_key(key(KeyCode::Right)); // open the tag editor
     let candidates = p.tag_edit.as_ref().unwrap().candidates.clone();

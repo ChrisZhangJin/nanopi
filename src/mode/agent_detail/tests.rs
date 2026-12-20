@@ -481,7 +481,7 @@ fn timeline_tab_without_a_transcript_falls_back_to_the_call_ordinal() {
     writer.end_run(dispatch, tl::Outcome::Ok);
     assert!(writer.flush());
 
-    let joined: String = timeline_lines(&*dir, false, 200)
+    let joined: String = timeline_lines(&*dir, true, 200)
         .iter()
         .map(|l| l.text.clone())
         .collect::<Vec<_>>()
@@ -491,6 +491,19 @@ fn timeline_tab_without_a_transcript_falls_back_to_the_call_ordinal() {
     assert!(
         joined.contains("reconciled"),
         "a closed run reports reconciliation: {joined}"
+    );
+
+    // Plain mode keeps the drill-down ids out of the span rows
+    // (todo-0.19.1 #2); the tool name stays.
+    let plain: String = timeline_lines(&*dir, false, 200)
+        .iter()
+        .map(|l| l.text.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(plain.contains("bash #14"), "{plain}");
+    assert!(
+        !plain.contains("call 14") && !plain.contains("batch 2"),
+        "detail ids stay behind detail=true: {plain}"
     );
 }
 
@@ -549,4 +562,255 @@ fn collect_rows_orders_live_before_finished() {
     assert_eq!(rows[0].elapsed_secs, 100);
     assert_eq!(rows[1].elapsed_secs, 20);
     assert_eq!(rows[1].finished_ago_secs, Some(80));
+}
+
+// ── timeline top summary (todo-0.19.1 #2) ────────────────────────
+
+use crate::agent::worker_timeline as tl;
+
+/// One journal line hand-written the way the hooks write it, so a fixture
+/// needs no writer and stays on one clock axis.
+fn tl_line(kind: tl::Kind, proc: tl::Id, seq: u64, mono: u64) -> tl::TimelineLine {
+    let mut line = tl::TimelineLine::new(kind, proc, seq, mono);
+    line.v = tl::VERSION;
+    line
+}
+
+/// A plan.json plus two submitted steps, the shape dispatch writes.
+fn write_plan_with_steps(dir: &std::path::Path, total: usize, submitted: &[usize]) {
+    let goals = r#"[{"goal":"g","acceptance":"a"}]"#;
+    let steps: Vec<String> = (1..=total)
+        .map(|n| format!(r#"{{"text":"step {n}","goal":1}}"#))
+        .collect();
+    std::fs::write(
+        dir.join("plan.json"),
+        format!(r#"{{"v":2,"goals":{goals},"steps":[{}]}}"#, steps.join(",")),
+    )
+    .unwrap();
+    for n in submitted {
+        std::fs::create_dir_all(dir.join("steps")).unwrap();
+        std::fs::write(dir.join("steps").join(format!("{n:02}.md")), "done").unwrap();
+    }
+}
+
+#[test]
+fn timeline_top_summary_shows_step_progress_and_live_activity() {
+    let dir = crate::ScratchPath::dir("nanopi-timeline-summary-");
+    write_plan_with_steps(&*dir, 3, &[1, 3]);
+
+    // A worker mid-request: headers open, no end recorded.
+    let sup = tl::Id::random();
+    let child = tl::Id::random();
+    let dispatch = tl::Id::random();
+    let mut lines = Vec::new();
+    let mut run = tl_line(tl::Kind::RunStart, sup, 1, 0);
+    run.dispatch = Some(dispatch);
+    lines.push(run);
+    let mut start = tl_line(tl::Kind::ProcStart, sup, 2, 10);
+    start.target_proc = Some(child);
+    start.dispatch = Some(dispatch);
+    lines.push(start);
+    lines.push(tl_line(tl::Kind::Boot, child, 3, 100));
+    let mut span = tl_line(tl::Kind::Begin, child, 4, 200);
+    span.id = Some(1);
+    span.ph = Some(tl::Phase::Headers);
+    span.req = Some(2);
+    lines.push(span);
+
+    std::fs::write(
+        dir.join(tl::FILE),
+        lines
+            .iter()
+            .map(|l| serde_json::to_string(l).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n",
+    )
+    .unwrap();
+
+    let text: String = timeline_lines(&*dir, false, 200)
+        .iter()
+        .map(|l| l.text.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(text.contains("steps: 2/3 done"), "{text}");
+    assert!(
+        text.contains("waiting for response headers"),
+        "the open headers span is the wait: {text}"
+    );
+    // A wait without a recorded failed try names no invented reason.
+    assert!(
+        !text.contains("network error") && !text.contains("HTTP "),
+        "{text}"
+    );
+    assert!(text.contains("end not recorded"), "{text}");
+    // Narrow panel: the summary wraps instead of clipping away.
+    let narrow: String = timeline_lines(&*dir, false, 40)
+        .iter()
+        .map(|l| l.text.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(narrow.contains("steps:"), "{narrow}");
+    assert!(narrow.contains("activity:"), "{narrow}");
+}
+
+#[test]
+fn timeline_top_summary_shows_a_terminal_run_and_full_steps() {
+    let dir = crate::ScratchPath::dir("nanopi-timeline-done-");
+    write_plan_with_steps(&*dir, 2, &[1, 2]);
+    let sup = tl::Id::random();
+    let child = tl::Id::random();
+    let dispatch = tl::Id::random();
+    let mut lines = Vec::new();
+    let mut run = tl_line(tl::Kind::RunStart, sup, 1, 0);
+    run.dispatch = Some(dispatch);
+    lines.push(run);
+    let mut start = tl_line(tl::Kind::ProcStart, sup, 2, 10);
+    start.target_proc = Some(child);
+    start.dispatch = Some(dispatch);
+    lines.push(start);
+    lines.push(tl_line(tl::Kind::Boot, child, 3, 100));
+    let mut begin = tl_line(tl::Kind::Begin, child, 4, 200);
+    begin.id = Some(1);
+    begin.ph = Some(tl::Phase::Tool);
+    begin.tool = Some(tl::ToolKind::Bash);
+    lines.push(begin);
+    let mut end = tl_line(tl::Kind::End, child, 5, 1_200);
+    end.id = Some(1);
+    end.ph = Some(tl::Phase::Tool);
+    end.outcome = Some(tl::Outcome::Ok);
+    lines.push(end);
+    let mut exit = tl_line(tl::Kind::ProcExit, sup, 6, 2_000);
+    exit.target_proc = Some(child);
+    exit.dispatch = Some(dispatch);
+    exit.outcome = Some(tl::Outcome::Ok);
+    lines.push(exit);
+    let mut run_end = tl_line(tl::Kind::RunEnd, sup, 7, 2_000);
+    run_end.dispatch = Some(dispatch);
+    run_end.outcome = Some(tl::Outcome::Ok);
+    lines.push(run_end);
+    std::fs::write(
+        dir.join(tl::FILE),
+        lines
+            .iter()
+            .map(|l| serde_json::to_string(l).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n",
+    )
+    .unwrap();
+
+    let text: String = timeline_lines(&*dir, false, 200)
+        .iter()
+        .map(|l| l.text.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(text.contains("steps: 2/2 done"), "{text}");
+    assert!(text.contains("activity: finished (ok)"), "{text}");
+    assert!(
+        !text.contains("end not recorded"),
+        "a terminal record needs no caveat: {text}"
+    );
+}
+
+#[test]
+fn timeline_top_summary_says_unknown_without_data_and_never_invents_steps() {
+    // Nothing recorded at all.
+    let dir = crate::ScratchPath::dir("nanopi-timeline-unknown-");
+    let text: String = timeline_lines(&*dir, false, 200)
+        .iter()
+        .map(|l| l.text.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(text.contains("steps: no plan recorded"), "{text}");
+    assert!(
+        text.contains("activity: unknown (nothing recorded)"),
+        "{text}"
+    );
+    assert!(!text.contains("steps: 0/"), "no invented total: {text}");
+
+    // A journal exists but holds no readable record: unknown, not guessed.
+    let dir2 = crate::ScratchPath::dir("nanopi-timeline-empty-");
+    std::fs::write(dir2.join(tl::FILE), "").unwrap();
+    let text2: String = timeline_lines(&*dir2, false, 200)
+        .iter()
+        .map(|l| l.text.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(text2.contains("unknown (nothing recorded)"), "{text2}");
+}
+
+#[test]
+fn timeline_summary_requests_and_batches_only_in_detail() {
+    let dir = crate::ScratchPath::dir("nanopi-timeline-detail-");
+    let sup = tl::Id::random();
+    let child = tl::Id::random();
+    let dispatch = tl::Id::random();
+    let mut lines = Vec::new();
+    let mut run = tl_line(tl::Kind::RunStart, sup, 1, 0);
+    run.dispatch = Some(dispatch);
+    lines.push(run);
+    let mut start = tl_line(tl::Kind::ProcStart, sup, 2, 10);
+    start.target_proc = Some(child);
+    start.dispatch = Some(dispatch);
+    lines.push(start);
+    lines.push(tl_line(tl::Kind::Boot, child, 3, 100));
+    let mut begin = tl_line(tl::Kind::Begin, child, 4, 200);
+    begin.id = Some(1);
+    begin.ph = Some(tl::Phase::Tool);
+    begin.tool = Some(tl::ToolKind::Bash);
+    begin.req = Some(7);
+    begin.batch = Some(2);
+    lines.push(begin);
+    let mut end = tl_line(tl::Kind::End, child, 5, 1_200);
+    end.id = Some(1);
+    end.ph = Some(tl::Phase::Tool);
+    end.batch = Some(2);
+    end.outcome = Some(tl::Outcome::Ok);
+    lines.push(end);
+    let mut exit = tl_line(tl::Kind::ProcExit, sup, 6, 2_000);
+    exit.target_proc = Some(child);
+    exit.dispatch = Some(dispatch);
+    lines.push(exit);
+    let mut run_end = tl_line(tl::Kind::RunEnd, sup, 7, 2_000);
+    run_end.dispatch = Some(dispatch);
+    run_end.outcome = Some(tl::Outcome::Ok);
+    lines.push(run_end);
+    std::fs::write(
+        dir.join(tl::FILE),
+        lines
+            .iter()
+            .map(|l| serde_json::to_string(l).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n",
+    )
+    .unwrap();
+
+    // The top summary is identical in both modes and carries neither the
+    // request number nor a batch: those stay in the detail drill-down.
+    let plain: String = timeline_lines(&*dir, false, 200)
+        .iter()
+        .take(2)
+        .map(|l| l.text.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let detailed: String = timeline_lines(&*dir, true, 200)
+        .iter()
+        .take(2)
+        .map(|l| l.text.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(plain, detailed, "{plain} vs {detailed}");
+    assert!(
+        !plain.contains("req 7") && !plain.contains("batch 2"),
+        "{plain}"
+    );
+    let full: String = timeline_lines(&*dir, true, 200)
+        .iter()
+        .map(|l| l.text.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(full.contains("req 7"), "{full}");
+    assert!(full.contains("batch 2"), "{full}");
 }

@@ -385,7 +385,8 @@ pub fn worker_roster(routing: &crate::worker_routing::WorkerRouting) -> String {
     let title = routing
         .preference
         .map_or_else(|| format!("default {default}"), |p| p.label().into());
-    let outcomes = crate::worker_routing::load_outcomes(chrono::Utc::now().timestamp_millis());
+    let outcomes = crate::worker_routing::load_outcomes(chrono::Utc::now().timestamp_millis())
+        .unwrap_or_default();
     worker_roster_table(routing, &title, &outcomes)
 }
 
@@ -427,9 +428,6 @@ pub(crate) fn worker_roster_table(
         }
         Some(crate::config::WorkPreference::HighQuality) => {
             "High Quality prefers the strongest workers (tier and measured success)."
-        }
-        Some(crate::config::WorkPreference::Auto) if routing.auto_random => {
-            "Auto picks at random among eligible workers."
         }
         Some(crate::config::WorkPreference::Auto) => {
             "Auto balances measured success, cost and speed, and tries others now and then."

@@ -106,7 +106,7 @@ pub enum KeySource {
 }
 
 // Intentionally no Debug implementation: `key` can contain a credential.
-#[derive(Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Default, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Account {
     pub base_url: String,
@@ -149,7 +149,7 @@ pub struct Account {
 }
 
 /// `[accounts.<id>.models."<model>"]`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelSettings {
     /// Unset = enabled.
@@ -165,6 +165,15 @@ pub struct ModelSettings {
     /// ranks this model first for tasks with one of these tags.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
+    /// Manual price overrides from the `/account` panel: USD per million
+    /// input / output tokens (design §12.8). Set = routing and the panel
+    /// show this price instead of the `models.json` / built-in one; unset
+    /// = fall back to the catalogue. Cleared by `/account` (not by writing
+    /// `0`), so an old `accounts.toml` without these keys parses as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price_in: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price_out: Option<f32>,
 }
 
 impl ModelSettings {
@@ -185,10 +194,19 @@ impl ModelSettings {
             && self.token_limit() == 0
             && self.period() == "month"
             && self.tags.is_empty()
+            && self.price_in.is_none()
+            && self.price_out.is_none()
     }
     fn validate(&self) -> Result<(), String> {
         if !BALANCE_PERIODS.contains(&self.period()) {
             return Err("invalid period: expected day, week, month or total".into());
+        }
+        for (name, v) in [("price_in", self.price_in), ("price_out", self.price_out)] {
+            if v.is_some_and(|p| !p.is_finite() || p < 0.0) {
+                return Err(format!(
+                    "invalid {name}: expected a price in USD per million tokens >= 0"
+                ));
+            }
         }
         Ok(())
     }
@@ -1014,6 +1032,71 @@ impl AccountStore {
             let value = (!clean.is_empty())
                 .then(|| Value::Array(clean.iter().map(String::as_str).collect::<Array>()));
             set_toml_key(entry, "tags", Some(value));
+            if entry.is_empty() {
+                models.remove(model);
+            }
+            if models.is_empty() {
+                account.remove("models");
+            }
+            Ok(Vec::new())
+        })
+    }
+
+    /// Set or clear the manual price of `[accounts.<id>.models."<model>"]`
+    /// (design §12.8): `Some((in, out))` writes both keys (USD per million
+    /// tokens), `None` removes them so the model falls back to the
+    /// catalogue price. Other keys and comments are kept. Fails on a
+    /// negative or non-finite price; a partial price (only one side) is
+    /// stored as written — routing uses a price only when both sides exist.
+    pub fn set_model_price(
+        home: &Path,
+        id: &str,
+        model: &str,
+        price: Option<(f32, f32)>,
+    ) -> Result<(), String> {
+        use toml_edit::{Item, Table, Value};
+        validate_id(id)?;
+        if model.trim().is_empty() || model.chars().any(char::is_control) {
+            return Err("expected a model id".into());
+        }
+        if let Some((pin, pout)) = price {
+            if !pin.is_finite() || !pout.is_finite() || pin < 0.0 || pout < 0.0 {
+                return Err("invalid price: expected USD per million tokens >= 0".into());
+            }
+        }
+        Self::edit_in(home, |doc| {
+            let account = doc
+                .get_mut("accounts")
+                .and_then(Item::as_table_like_mut)
+                .and_then(|t| t.get_mut(id))
+                .and_then(Item::as_table_like_mut)
+                .ok_or("unknown account")?;
+            if !account.contains_key("models") {
+                if price.is_none() {
+                    return Ok(Vec::new());
+                }
+                let mut t = Table::new();
+                t.set_implicit(true);
+                account.insert("models", Item::Table(t));
+            }
+            let models = account
+                .get_mut("models")
+                .and_then(Item::as_table_like_mut)
+                .ok_or("invalid models table")?;
+            if !models.contains_key(model) {
+                if price.is_none() {
+                    return Ok(Vec::new());
+                }
+                models.insert(model, Item::Table(Table::new()));
+            }
+            let entry = models
+                .get_mut(model)
+                .and_then(Item::as_table_like_mut)
+                .ok_or("invalid model table")?;
+            // A rounded f64 keeps the TOML readable (`2.5`, not `2.4999…`).
+            let value = |v: f32| Value::from((f64::from(v) * 1000.0).round() / 1000.0);
+            set_toml_key(entry, "price_in", Some(price.map(|(pin, _)| value(pin))));
+            set_toml_key(entry, "price_out", Some(price.map(|(_, pout)| value(pout))));
             if entry.is_empty() {
                 models.remove(model);
             }

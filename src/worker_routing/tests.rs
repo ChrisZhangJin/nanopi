@@ -158,16 +158,17 @@ fn fast_ranking_orders_by_millisecond_samples() {
 }
 
 #[test]
-fn shuffle_is_a_permutation_and_random_index_stays_in_range() {
+fn random_index_stays_in_range() {
     let (home, store, cfg, ep) = fixture();
     let r = WorkerRouting::new(home.path(), store, &cfg, &ep).unwrap();
-    let mut v: Vec<u32> = (0..50).collect();
-    r.shuffle(&mut v);
-    let mut sorted = v.clone();
-    sorted.sort_unstable();
-    assert_eq!(sorted, (0..50).collect::<Vec<_>>());
     assert!((0..1000).all(|_| random_index(3) < 3));
     assert_eq!(random_index(1), 0);
+    let pick: fn(usize) -> usize = r.pick;
+    let uniform: fn(usize) -> usize = random_index;
+    assert_eq!(
+        pick as usize, uniform as usize,
+        "Auto's fallback pick stays uniform"
+    );
 }
 
 #[test]
@@ -463,6 +464,7 @@ fn cand(id: &str, prior: f64, s: f64, f: f64, cost: f64) -> CandidateInput {
         load: 0.0,
         low_balance: 0.0,
         layer: "account/model/difficulty",
+        network: NetworkStats::default(),
         preferred: false,
     }
 }
@@ -491,8 +493,8 @@ fn scoring_cold_start_high_quality_puts_frontier_first() {
     let s = score_candidates(WorkPreference::HighQuality, &inputs, 0.05, &mut seeded(1));
     assert_eq!(order(&s), ["frontier", "small"]);
     assert!(s.iter().all(|s| !s.explored && s.n == 0));
-    assert_eq!((s[0].cost, s[1].cost), (1.0, 0.0));
-    assert_eq!(s[0].time, 0.5, "unknown time is the midpoint");
+    assert_eq!((s[0].cost, s[1].cost), (COST_PENALTY_CAP, 0.0));
+    assert_eq!(s[0].time, 0.0, "no latency samples, no speed penalty");
 }
 
 #[test]
@@ -592,9 +594,13 @@ fn sc(id: &str, mean: f64, n: u32, cost: f64, utility: f64) -> Scored {
         p: mean,
         cost,
         time: 0.5,
+        net_penalty: 0.0,
         penalty: 0.0,
         balance_penalty: 0.0,
         utility,
+        est_cost: None,
+        latency_1h: None,
+        latency_7d: None,
         explored: false,
         n,
         mean,
@@ -602,7 +608,44 @@ fn sc(id: &str, mean: f64, n: u32, cost: f64, utility: f64) -> Scored {
         layer: "account/model/difficulty",
         preferred: false,
         tag_note: None,
+        task_tag: None,
     }
+}
+
+#[test]
+fn route_candidates_json_preserves_selected_beyond_top_n() {
+    let mut matched = sc("matched", 0.7, 8, 0.0, 0.0);
+    matched.preferred = true;
+    matched.task_tag = Some("coding".into());
+    let mut challenger = sc("challenger", 0.65, 0, 0.0, 0.0);
+    challenger.layer = "prior";
+    challenger.p = 0.82;
+    challenger.task_tag = Some("coding".into());
+    let mut blocker = sc("leader", 0.8, 5, 0.0, 0.0);
+    blocker.preferred = true;
+    blocker.task_tag = Some("coding".into());
+    let scored = vec![
+        blocker,
+        matched,
+        challenger,
+        sc("omitted", 0.4, 0, 0.0, 0.0),
+        sc("available", 0.4, 0, 0.0, 0.0),
+    ];
+    let rows = route_candidates_json(&scored, "available", WorkPreference::Auto, 3);
+    let rows = rows.as_array().unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|s| s["id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["leader", "matched", "challenger", "available"]
+    );
+    assert_eq!(rows[3]["selected"], true);
+    assert_eq!(rows[2]["selected"], false);
+    assert_eq!(rows[2]["p"], 0.82);
+    assert_eq!(rows[2]["mean"], 0.65);
+    assert_eq!(rows[2]["layer"], "prior");
+    assert_eq!(rows[2]["sample_kind"], "Thompson");
+    assert_eq!(rows[2]["preferred"], false);
 }
 
 #[test]
@@ -707,11 +750,11 @@ fn beta_sampling_mean_is_close() {
 
 #[test]
 fn scoring_unreliable_cheap_model_does_not_win() {
-    // 0.92 vs 0.70: far outside the reliability margin, so the cheap,
+    // 0.92 vs 0.44: far outside the reliability margin, so the cheap,
     // fast model ranks after the reliable one under every preference.
     let mut inputs = vec![
         cand("reliable", 0.85, 9.0, 0.5, 5.0),
-        cand("cheap", 0.55, 6.0, 3.0, 1.0),
+        cand("cheap", 0.55, 4.0, 6.0, 1.0),
     ];
     inputs[0].mean_ms = Some(9000.0);
     inputs[1].mean_ms = Some(1000.0);
@@ -744,27 +787,17 @@ fn scoring_within_group_picks_faster_cheaper() {
     let s = score_candidates(WorkPreference::Economy, &inputs, 0.0, &mut seeded(4));
     assert_eq!(order(&s), ["quick", "dear"]);
     assert!(s.iter().all(|s| s.close));
-    // High Quality only uses cost and time to break reliability ties.
+    // High Quality keeps the reliability floor (one group) and ranks
+    // the leading group by total score: the faster, cheaper model wins.
     let s = score_candidates(WorkPreference::HighQuality, &inputs, 0.0, &mut seeded(4));
-    assert_eq!(order(&s), ["dear", "quick"]);
+    assert_eq!(order(&s), ["quick", "dear"]);
 }
 
-fn tag_row(account: &str, model: &str, s: f64, f: f64) -> crate::stats::outcome::TagOutcome {
-    crate::stats::outcome::TagOutcome {
-        account: account.into(),
-        model: model.into(),
-        tag: "coding".into(),
-        w_succ: s,
-        w_fail: f,
-        n: (s + f) as u64,
-    }
-}
-
-/// Design §6.4: a model the user tagged for the task's tag ranks first,
-/// even ahead of a more reliable one, and the reason says so; it yields
-/// only when it is clearly worse on that tag, also stated.
+/// Design §6.4/§12.3: a model the user tagged for the task's tag earns
+/// +1 on the total under Economy (and Auto — see the unit tests below),
+/// and the route reason says why it won.
 #[test]
-fn tag_preferred_model_ranks_first_unless_clearly_worse() {
+fn tag_match_lifts_the_score_and_the_reason_says_so() {
     let (home, _, cfg, ep) = fixture();
     crate::account::AccountStore::set_model_tags(
         home.path(),
@@ -775,7 +808,7 @@ fn tag_preferred_model_ranks_first_unless_clearly_worse() {
     .unwrap();
     let store = AccountStore::load_in(home.path()).unwrap();
     let mut r = WorkerRouting::new(home.path(), store, &cfg, &ep).unwrap();
-    r.preference = Some(WorkPreference::HighQuality);
+    r.preference = Some(WorkPreference::Economy);
     let candidates = r.ranked(None);
     let custom = candidates
         .iter()
@@ -783,66 +816,266 @@ fn tag_preferred_model_ranks_first_unless_clearly_worse() {
         .unwrap();
     assert_eq!(r.model_tags(custom), ["coding"]);
     let ids = |s: &[Scored]| s.iter().map(|x| x.id.clone()).collect::<Vec<_>>();
-    // Without a task tag, org/custom does not lead.
+    let util = |s: &[Scored], id: &str| s.iter().find(|x| x.id == id).unwrap().utility;
     let plain = r.score_tagged(
         &candidates,
         Difficulty::Easy,
         &BTreeMap::new(),
         &[],
         None,
+        &BTreeMap::new(),
         |_| 0.0,
     );
-    assert_ne!(plain[0].id, "beta/org/custom", "{:?}", ids(&plain));
-    // With the matching tag, the tagged model ranks first.
-    let rows = [tag_row("beta", "org/custom", 3.0, 1.0)];
+    assert!(!plain.iter().any(|s| s.preferred), "{:?}", ids(&plain));
     let tagged = r.score_tagged(
         &candidates,
         Difficulty::Easy,
         &BTreeMap::new(),
         &[],
-        Some(("coding", &rows)),
+        Some("coding"),
+        &BTreeMap::new(),
         |_| 0.0,
     );
-    assert_eq!(tagged[0].id, "beta/org/custom", "{:?}", ids(&tagged));
-    let reason = route_reason(WorkPreference::HighQuality, &tagged, "beta/org/custom", &[]);
+    let mine = tagged.iter().find(|s| s.id == "beta/org/custom").unwrap();
+    assert!(mine.preferred);
+    assert_eq!(mine.tag_note.as_deref(), Some("preferred for tag coding"));
+    // Exactly the +1 tag bonus: everything else about the run is equal.
+    assert!(
+        (util(&tagged, "beta/org/custom") - util(&plain, "beta/org/custom") - 1.0).abs() < 1e-12
+    );
+    for other in ["alpha/gpt-5.4", "beta/claude-sonnet-4-5"] {
+        assert_eq!(util(&tagged, other), util(&plain, other), "{other}");
+    }
+    let reason = route_reason(WorkPreference::Economy, &tagged, "beta/org/custom", &[]);
     assert!(reason.contains("preferred for tag coding"), "{reason}");
-    // Another tag: no preference.
+    // Another tag: no preference, same order as without a tag.
     let other = r.score_tagged(
         &candidates,
         Difficulty::Easy,
         &BTreeMap::new(),
         &[],
-        Some(("docs", &[])),
+        Some("docs"),
+        &BTreeMap::new(),
         |_| 0.0,
     );
     assert_eq!(ids(&other), ids(&plain));
-    // Clearly worse on the tag (0 of 6): it yields, and the reason says why.
-    let bad = [tag_row("beta", "org/custom", 0.0, 6.0)];
-    let yielded = r.score_tagged(
-        &candidates,
-        Difficulty::Easy,
-        &BTreeMap::new(),
-        &[],
-        Some(("coding", &bad)),
-        |_| 0.0,
+    assert!(!other.iter().any(|s| s.preferred), "{:?}", ids(&other));
+}
+
+/// The tag bonus is +1 under Economy and Auto and nothing under High
+/// Quality outside the leading group (design §12.3).
+#[test]
+fn tag_bonus_is_one_under_economy_and_auto_only() {
+    let mut inputs = [
+        cand("plain", 0.7, 6.0, 2.0, 1.0),
+        cand("tagged", 0.7, 6.0, 2.0, 1.0),
+    ];
+    inputs[1].preferred = true;
+    for pref in [WorkPreference::Economy, WorkPreference::Auto] {
+        let s = score_candidates(pref, &inputs, 0.0, &mut seeded(8));
+        let plain = s.iter().find(|x| x.id == "plain").unwrap();
+        let tagged = s.iter().find(|x| x.id == "tagged").unwrap();
+        assert_eq!(plain.utility, 0.0, "{pref:?}");
+        assert_eq!(tagged.utility, 1.0, "{pref:?}");
+        assert_eq!(tagged.cost, plain.cost, "{pref:?}");
+    }
+    let s = score_candidates(WorkPreference::HighQuality, &inputs, 0.0, &mut seeded(8));
+    assert_eq!(
+        s.iter().find(|x| x.id == "tagged").unwrap().utility,
+        0.0,
+        "High Quality does not add the bonus"
     );
-    assert_eq!(ids(&yielded), ids(&plain));
-    let reason = route_reason(WorkPreference::HighQuality, &yielded, &yielded[0].id, &[]);
-    assert!(
-        reason.contains("tag coding: org/custom yields") && reason.contains("clearly worse"),
-        "{reason}"
+}
+
+/// High Quality ranks by reliability first; a tagged candidate only
+/// wins inside the leading group (design §12.3, §7.2).
+#[test]
+fn high_quality_tag_priority_stays_inside_the_leading_group() {
+    let mut tied = [
+        cand("tagged", 0.7, 6.0, 2.0, 1.0),
+        cand("plain", 0.7, 6.0, 2.0, 1.0),
+    ];
+    tied[0].preferred = true;
+    let s = score_candidates(WorkPreference::HighQuality, &tied, 0.0, &mut seeded(2));
+    assert_eq!(order(&s), ["tagged", "plain"]);
+    let mut apart = [
+        cand("tagged", 0.55, 0.0, 0.0, 1.0),
+        cand("reliable", 0.85, 0.0, 0.0, 1.0),
+    ];
+    apart[0].preferred = true;
+    let s = score_candidates(WorkPreference::HighQuality, &apart, 0.0, &mut seeded(2));
+    assert_eq!(order(&s), ["reliable", "tagged"], "outside the group");
+}
+
+/// Auto's Thompson draw defines the leading group; inside it the total
+/// score (tag +1 included) decides, outside it the draw does (design
+/// §12.5).
+#[test]
+fn auto_leading_group_ranks_by_total_score_including_the_tag() {
+    let mut inputs = [
+        cand("leader", 0.7, 0.0, 0.0, 1.0),
+        cand("tagged", 0.7, 0.0, 0.0, 1.0),
+    ];
+    inputs[1].preferred = true;
+    // explore = 1.0: the second draw of each candidate sets its p.
+    let mut draws = [0.0, 0.92, 0.0, 0.90].into_iter();
+    let s = score_candidates(WorkPreference::Auto, &inputs, 1.0, &mut || {
+        draws.next().unwrap()
+    });
+    assert!(s.iter().all(|x| x.explored), "{s:?}");
+    assert_eq!(
+        order(&s),
+        ["tagged", "leader"],
+        "inside the group the tag bonus outweighs the higher draw"
     );
-    // Too few samples on the tag: still preferred.
-    let few = [tag_row("beta", "org/custom", 0.0, 2.0)];
-    let kept = r.score_tagged(
-        &candidates,
-        Difficulty::Easy,
-        &BTreeMap::new(),
-        &[],
-        Some(("coding", &few)),
-        |_| 0.0,
+    // Outside the margin the draw keeps the lead.
+    let mut draws = [0.0, 0.95, 0.0, 0.70].into_iter();
+    let s = score_candidates(WorkPreference::Auto, &inputs, 1.0, &mut || {
+        draws.next().unwrap()
+    });
+    assert_eq!(order(&s), ["leader", "tagged"]);
+}
+
+/// Economy's gate (design §12.4): qualified candidates (posterior ≥
+/// 0.6, layer fallback included) rank by total score; without any
+/// qualified candidate the highest success wins, however cheap the
+/// loser is.
+#[test]
+fn economy_ranks_qualified_by_score_else_highest_success() {
+    let inputs = [
+        cand("qualified-dear", 0.7, 6.0, 2.0, 5.0),
+        cand("qualified-cheap", 0.7, 6.0, 2.0, 1.0),
+        cand("below", 0.55, 6.0, 4.0, 5.0),
+    ];
+    let s = score_candidates(WorkPreference::Economy, &inputs, 0.0, &mut seeded(3));
+    assert_eq!(order(&s), ["qualified-cheap", "qualified-dear", "below"]);
+    assert_eq!(
+        s[1].cost, COST_PENALTY_CAP,
+        "the cap holds at 5× the cheapest"
     );
-    assert_eq!(kept[0].id, "beta/org/custom");
+    // The threshold itself counts as qualified: 0.6 with no samples.
+    let edge = [
+        cand("edge", 0.6, 0.0, 0.0, 5.0),
+        cand("below-edge", 0.59, 0.0, 0.0, 1.0),
+    ];
+    let s = score_candidates(WorkPreference::Economy, &edge, 0.0, &mut seeded(3));
+    assert_eq!(order(&s), ["edge", "below-edge"]);
+    // Nobody qualifies: the highest success wins over the cheaper one.
+    let none = [
+        cand("hi", 0.55, 6.0, 4.0, 5.0),
+        cand("lo", 0.55, 2.0, 8.0, 1.0),
+    ];
+    let s = score_candidates(WorkPreference::Economy, &none, 0.0, &mut seeded(3));
+    assert_eq!(order(&s), ["hi", "lo"]);
+    assert!(s.iter().all(|x| x.mean < QUALIFIED_MIN_SUCCESS), "{s:?}");
+}
+
+/// The cost term is one point per multiple over the cheapest candidate,
+/// capped at three (design §12.2).
+#[test]
+fn cost_penalty_is_one_point_per_multiple_capped_at_three() {
+    let inputs = [
+        cand("base", 0.7, 6.0, 2.0, 1.0),
+        cand("twice", 0.7, 6.0, 2.0, 2.0),
+        cand("dear", 0.7, 6.0, 2.0, 5.0),
+    ];
+    let s = score_candidates(WorkPreference::Economy, &inputs, 0.0, &mut seeded(4));
+    let g = |id: &str| s.iter().find(|x| x.id == id).unwrap().cost;
+    assert_eq!(g("base"), 0.0);
+    assert_eq!(g("twice"), 1.0);
+    assert_eq!(g("dear"), 3.0, "5× → 4 points, capped at 3");
+}
+
+/// The speed term is half a point per multiple over the fastest
+/// candidate, capped at 1.5 (design §12.2); without latency samples a
+/// candidate pays the neutral midpoint.
+#[test]
+fn speed_penalty_is_half_a_point_per_multiple_capped() {
+    let mut inputs = [
+        cand("fast", 0.7, 6.0, 2.0, 1.0),
+        cand("slow", 0.7, 6.0, 2.0, 1.0),
+    ];
+    inputs[0].mean_ms = Some(1_000.0);
+    inputs[1].mean_ms = Some(2_000.0);
+    let s = score_candidates(WorkPreference::Economy, &inputs, 0.0, &mut seeded(5));
+    assert_eq!(order(&s), ["fast", "slow"]);
+    assert_eq!((s[0].time, s[1].time), (0.0, 0.5));
+    inputs[1].mean_ms = Some(50_000.0); // 50×, multiple capped at 4
+    let s = score_candidates(WorkPreference::Economy, &inputs, 0.0, &mut seeded(5));
+    assert_eq!(s[1].time, 1.5, "0.5 × (4 − 1)");
+}
+
+/// Design §12.6: fewer than ten hourly samples is no judgement; then
+/// ≥1.5×/≥2.5× the own 7-day first-byte median costs 0.5/1, retries or
+/// failures over 20% of the hour add 0.5, the total caps at 1.5, and a
+/// recovered hour costs nothing again.
+#[test]
+fn network_penalty_gates_on_ten_samples_and_caps_at_one_and_a_half() {
+    let calm = vec![5_000u64; 10];
+    assert_eq!(network_penalty(&calm[..9], 9, 0, Some(5_000)), 0.0, "<10");
+    assert_eq!(network_penalty(&calm, 10, 0, Some(5_000)), 0.0, "recovered");
+    assert_eq!(
+        network_penalty(&vec![7_500u64; 10], 10, 0, Some(5_000)),
+        0.5,
+        "1.5×"
+    );
+    assert_eq!(
+        network_penalty(&vec![12_500u64; 10], 10, 0, Some(5_000)),
+        1.0,
+        "2.5×"
+    );
+    assert_eq!(
+        network_penalty(&calm, 10, 2, Some(5_000)),
+        0.0,
+        "20% is not over"
+    );
+    assert_eq!(network_penalty(&calm, 10, 3, Some(5_000)), 0.5, ">20% bad");
+    assert_eq!(
+        network_penalty(&vec![12_500u64; 10], 10, 3, Some(5_000)),
+        1.5,
+        "capped"
+    );
+}
+
+/// The hour is judged against the model's own 7-day baseline: a slow
+/// hour costs points, the same model at baseline costs none (design
+/// §12.6: "office 变慢时降分、恢复后回到原分").
+#[test]
+fn network_stats_penalise_a_slow_hour_and_release_when_it_recovers() {
+    let now = 1_800_000_000_000i64;
+    let row = |at: i64, headers_ms: u64| crate::stats::model_response::NetRow {
+        at,
+        model: "office/m1".into(),
+        ok: true,
+        retries: 0,
+        headers_ms: Some(headers_ms),
+    };
+    let rows: Vec<_> = (0..20)
+        .map(|i| row(now - 7_200_000 + i, 5_000)) // 7-day baseline, outside the hour
+        .chain((0..10).map(|i| row(now - 60_000 + i, 15_000))) // 3× slower this hour
+        .collect();
+    let slow = compute_network_stats(&rows, now);
+    let s = &slow["office/m1"];
+    assert_eq!(
+        (s.median_1h_ms, s.median_7d_ms),
+        (Some(15_000), Some(5_000))
+    );
+    assert_eq!(s.penalty, 1.0);
+    // The hour recovers to the baseline: the penalty is gone.
+    let calm_rows: Vec<_> = rows
+        .iter()
+        .map(|r| crate::stats::model_response::NetRow {
+            headers_ms: Some(5_000),
+            ..r.clone()
+        })
+        .collect();
+    let calm = compute_network_stats(&calm_rows, now);
+    let s = &calm["office/m1"];
+    assert_eq!(s.median_1h_ms, Some(5_000));
+    assert_eq!(s.penalty, 0.0);
+    // Fewer than ten hourly samples: no judgement at all.
+    let few: Vec<_> = (0..9).map(|i| row(now - 60_000 + i, 15_000)).collect();
+    assert_eq!(compute_network_stats(&few, now)["office/m1"].penalty, 0.0);
 }
 
 fn priced(mut c: CandidateInput, price_in: f64, price_out: f64) -> CandidateInput {
@@ -888,7 +1121,7 @@ fn unpriced_candidates_fall_back_to_the_cost_score() {
     ];
     let s = score_candidates(WorkPreference::Economy, &even, 0.0, &mut seeded(13));
     assert_eq!(order(&s), ["cheap", "dear"]);
-    assert_eq!((s[0].cost, s[1].cost), (0.0, 1.0));
+    assert_eq!((s[0].cost, s[1].cost), (0.0, COST_PENALTY_CAP));
     // Mixed: cost 5 ≈ $20/Mtok is dearer than a $1/$4 listed price, and
     // cost 1 ≈ $0.3/Mtok is cheaper.
     let mixed = [
@@ -909,4 +1142,340 @@ fn a_cheap_unreliable_priced_model_does_not_win() {
     ];
     let s = score_candidates(WorkPreference::Economy, &inputs, 0.0, &mut seeded(15));
     assert_eq!(order(&s), ["frontier", "cheap"]);
+}
+
+/// Todo 0.19.1 #6: test-fixture and unknown-identity outcome rows never
+/// reach routing; known rows pass through unchanged.
+#[test]
+fn routing_drops_test_and_unknown_outcome_identities() {
+    let agg = |account: &str, model: &str| crate::stats::outcome::OutcomeAgg {
+        account: account.into(),
+        model: model.into(),
+        difficulty: String::new(),
+        w_succ: 9.0,
+        w_fail: 1.0,
+        n: 10,
+        avg_turns: 0.0,
+        avg_tokens: 0.0,
+        avg_duration_ms: 0.0,
+    };
+    let kept = routable_outcomes(vec![
+        agg("fixture", "fake-model"),
+        agg("beta", "org/fake-worker"),
+        agg("", "(inherit)"),
+        agg("", ""),
+        agg("office", "m1"),
+    ]);
+    assert_eq!(kept, vec![agg("office", "m1")]);
+}
+
+fn stats_sample(run: &str, tag: Option<&str>) -> crate::stats::outcome::OutcomeRow {
+    crate::stats::outcome::OutcomeRow {
+        run: run.into(),
+        agent: "a".into(),
+        at: 1_800_000_000_000,
+        account: "office".into(),
+        model: "known-model".into(),
+        difficulty: "easy".into(),
+        steps_total: 1,
+        steps_done: 1,
+        state: "done".into(),
+        worktree_outcome: None,
+        checks_failed: 0,
+        stop_by: None,
+        provider_fault: false,
+        superseded_by: None,
+        score: Some(1.0),
+        turns: 1,
+        tokens: 1,
+        duration_ms: 1,
+        cache_hits: 0,
+        cache_input: 0,
+        tag: tag.map(str::to_string),
+    }
+}
+
+#[test]
+fn routing_stats_retries_only_contention_three_times() {
+    use rusqlite::ffi::{Error, ErrorCode};
+    let sqlite = |code, extended_code| {
+        rusqlite::Error::SqliteFailure(
+            Error {
+                code,
+                extended_code,
+            },
+            None,
+        )
+    };
+    let mut attempts = 0;
+    let mut sleeps = Vec::new();
+    let result: rusqlite::Result<()> = retry_stats(
+        || {
+            attempts += 1;
+            Err(sqlite(ErrorCode::DatabaseBusy, 5))
+        },
+        |d| sleeps.push(d.as_millis()),
+    );
+    assert!(result.is_err());
+    assert_eq!((attempts, sleeps), (4, vec![10, 20, 40]));
+
+    let mut attempts = 0;
+    let result: rusqlite::Result<()> = retry_stats(
+        || {
+            attempts += 1;
+            Err(sqlite(ErrorCode::CannotOpen, 14))
+        },
+        |_| panic!("non-retryable errors do not back off"),
+    );
+    assert!(result.is_err());
+    assert_eq!(attempts, 1);
+}
+
+#[test]
+fn routing_stats_distinguish_empty_failure_and_cache_successes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("stats.db");
+    assert_eq!(load_outcomes_in(&path, 1_800_000_000_000), Ok(Vec::new()));
+    drop(crate::stats::tool_durations::Store::open(&path).unwrap());
+    assert_eq!(load_outcomes_in(&path, 1_800_000_000_000), Ok(Vec::new()));
+    let mut writer = crate::stats::tool_durations::Store::open(&path).unwrap();
+    writer
+        .record_outcome(&stats_sample("cached", Some("coding")))
+        .unwrap();
+    assert!(
+        load_outcomes_in(&path, 1_800_000_000_000)
+            .unwrap()
+            .is_empty(),
+        "successful empty result remains cached"
+    );
+    // The row did land: a fresh read bypasses the outcome cache.
+    let fresh = read_routing_stats(&path, |s| {
+        s.query_outcome_stats(
+            1_800_000_000_000,
+            crate::stats::outcome::OUTCOME_HALF_LIFE_DAYS,
+        )
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(fresh[0].n, 1);
+
+    let failed = dir.path().join("failed.db");
+    std::fs::write(&failed, b"not sqlite").unwrap();
+    assert!(load_outcomes_in(&failed, 1_800_000_000_000).is_err());
+    std::fs::remove_file(&failed).unwrap();
+    let mut writer = crate::stats::tool_durations::Store::open(&failed).unwrap();
+    writer
+        .record_outcome(&stats_sample("after-failure", None))
+        .unwrap();
+    assert_eq!(
+        load_outcomes_in(&failed, 1_800_000_000_000).unwrap()[0].n,
+        1
+    );
+}
+
+#[test]
+fn routing_stats_read_committed_rows_during_an_uncommitted_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("stats.db");
+    let mut writer = crate::stats::tool_durations::Store::open(&path).unwrap();
+    writer
+        .record_outcome(&stats_sample("committed", Some("docs")))
+        .unwrap();
+    writer
+        .conn_for_test()
+        .execute_batch("BEGIN IMMEDIATE; DELETE FROM dispatch_outcomes;")
+        .unwrap();
+    let rows = load_outcomes_in(&path, 1_800_000_000_000).unwrap();
+    assert_eq!(rows[0].n, 1);
+    writer.conn_for_test().execute_batch("ROLLBACK").unwrap();
+}
+
+/// Design §12.8: the manual `/account` price overrides the catalogue;
+/// clearing it falls back to the catalogue price (`builtin` when
+/// `models.json` carries none); a model with no price anywhere reads
+/// `None`. Routing sees the override on the next `score_tagged` call —
+/// the store is re-read, there is no price cache.
+#[test]
+fn manual_price_overrides_catalogue_and_clearing_falls_back() {
+    use crate::models::{ModelInfo, ModelTags};
+    let (home, store, cfg, ep) = fixture();
+    // `gpt-5.4` is priced in the built-in table: 2.5 in / 15 out.
+    let m = catalogue_model("alpha", "gpt-5.4");
+    let r = WorkerRouting::new(home.path(), store.clone(), &cfg, &ep).unwrap();
+    assert_eq!(r.model_price(&m), Some((PriceSource::Builtin, (2.5, 15.0))));
+    // A manual override wins and the score takes it at once.
+    crate::account::AccountStore::set_model_price(
+        home.path(),
+        "alpha",
+        "gpt-5.4",
+        Some((9.0, 9.0)),
+    )
+    .unwrap();
+    let store = AccountStore::load_in(home.path()).unwrap();
+    let r = WorkerRouting::new(home.path(), store, &cfg, &ep).unwrap();
+    assert_eq!(r.model_price(&m), Some((PriceSource::Manual, (9.0, 9.0))));
+    let roster = r.models.iter().find(|m| m.id == "alpha/gpt-5.4").unwrap();
+    let s = r
+        .score_tagged(
+            &[roster],
+            Difficulty::Easy,
+            &BTreeMap::new(),
+            &[],
+            None,
+            &BTreeMap::new(),
+            |_| 0.0,
+        )
+        .remove(0);
+    let (pin, pout) = (f64::from(9.0), f64::from(9.0));
+    let tokens = 1.0; // no measured tokens: the average is 1
+    let share = crate::worker_routing::OUTPUT_TOKEN_SHARE;
+    let expected = (pin * tokens * (1.0 - share) + pout * tokens * share) / 1e6;
+    assert!((s.est_cost.unwrap() - expected).abs() < 1e-12, "{s:?}");
+    // Clearing falls back to the catalogue price.
+    crate::account::AccountStore::set_model_price(home.path(), "alpha", "gpt-5.4", None).unwrap();
+    let store = AccountStore::load_in(home.path()).unwrap();
+    let r = WorkerRouting::new(home.path(), store, &cfg, &ep).unwrap();
+    assert_eq!(r.model_price(&m), Some((PriceSource::Builtin, (2.5, 15.0))));
+    // A models.json-style entry that only changes the price reads as
+    // `models.json`, not `builtin`.
+    let replaced: &'static [ModelInfo] = Box::leak(
+        crate::models::builtin()
+            .iter()
+            .map(|c| {
+                if c.id == "gpt-5.4" {
+                    ModelInfo {
+                        metadata: ModelTags {
+                            price_in: Some(1.0),
+                            price_out: Some(2.0),
+                            ..c.metadata
+                        },
+                        ..*c
+                    }
+                } else {
+                    *c
+                }
+            })
+            .collect::<Vec<_>>()
+            .into_boxed_slice(),
+    );
+    let installed = crate::models::install(replaced);
+    let _ = installed; // may be a no-op if another test installed first
+                       // Compare against whichever table is now installed: the installed
+                       // one must win over the built-in when they differ.
+    let installed_price = crate::models::catalogue()
+        .iter()
+        .find(|c| c.id == "gpt-5.4")
+        .and_then(|c| c.metadata.price_in.zip(c.metadata.price_out));
+    let builtin_price = crate::models::builtin()
+        .iter()
+        .find(|c| c.id == "gpt-5.4")
+        .and_then(|c| c.metadata.price_in.zip(c.metadata.price_out));
+    let r_price = r.model_price(&m).map(|(_, p)| p);
+    if installed_price != builtin_price {
+        assert_eq!(r.model_price(&m).unwrap().0, PriceSource::ModelsJson);
+        assert_eq!(
+            r_price,
+            installed_price.map(|(i, o)| (f64::from(i), f64::from(o)))
+        );
+    }
+    // A model priced nowhere reads None (org/custom is not in any table).
+    let unknown = catalogue_model("beta", "org/custom");
+    if crate::models::lookup("org/custom").is_none() {
+        let store = AccountStore::load_in(home.path()).unwrap();
+        let r = WorkerRouting::new(home.path(), store, &cfg, &ep).unwrap();
+        assert_eq!(r.model_price(&unknown), None);
+    }
+}
+
+/// Gateway-surfaced ids carry a vendor route (`anthropic/…`, Bedrock
+/// `us.anthropic.…`) while the price tables store the bare id, so
+/// `model_price_of` resolves through [`crate::models::lookup`]'s prefix
+/// fallback instead of exact `eq_ignore_ascii_case`. Same price, same
+/// source; bare ids and the manual override are unchanged.
+#[test]
+fn model_price_resolves_vendor_prefixed_ids() {
+    let (home, store, cfg, ep) = fixture();
+    let r = WorkerRouting::new(home.path(), store.clone(), &cfg, &ep).unwrap();
+    // `claude-opus-5-5` prices at 4.0 in / 20.0 out in the built-in
+    // table; `anthropic/claude-opus-5-5` must read the same entry.
+    let bare = catalogue_model("beta", "claude-opus-5-5");
+    let prefixed = catalogue_model("beta", "anthropic/claude-opus-5-5");
+    let expected = crate::models::lookup("claude-opus-5-5")
+        .and_then(|e| e.metadata.price_in.zip(e.metadata.price_out))
+        .map(|(i, o)| (PriceSource::Builtin, (f64::from(i), f64::from(o))))
+        .expect("claude-opus-5-5 is priced in the built-in table");
+    assert_eq!(r.model_price(&bare), Some(expected));
+    assert_eq!(r.model_price(&prefixed), Some(expected));
+    // Bedrock-style region + vendor dot prefixes resolve through the
+    // same fallback, and case drift in the surfaced id does not matter.
+    let bedrock = catalogue_model("beta", "us.anthropic.claude-opus-5-5");
+    assert_eq!(r.model_price(&bedrock), Some(expected));
+    let mixed_case = catalogue_model("beta", "Anthropic/Claude-Opus-5-5");
+    assert_eq!(r.model_price(&mixed_case), Some(expected));
+    // The manual `/account` override still wins over the resolved
+    // catalogue price, keyed on the prefixed id as the panel stores it.
+    crate::account::AccountStore::set_model_price(
+        home.path(),
+        "beta",
+        "anthropic/claude-opus-5-5",
+        Some((7.0, 8.0)),
+    )
+    .unwrap();
+    let store = AccountStore::load_in(home.path()).unwrap();
+    let r = WorkerRouting::new(home.path(), store, &cfg, &ep).unwrap();
+    assert_eq!(
+        r.model_price(&prefixed),
+        Some((PriceSource::Manual, (7.0, 8.0)))
+    );
+    // An id with no fallback match still reads None.
+    let unknown = catalogue_model("beta", "office/org-totally-unknown");
+    if crate::models::lookup("org-totally-unknown").is_none() {
+        assert_eq!(r.model_price(&unknown), None);
+    }
+}
+
+/// A `models.json` entry carrying the same price as the built-in is
+/// not an override: the dedup arm labels the price `builtin`, not
+/// `models.json`, even when the installed table differs elsewhere.
+/// The meaningful assertion runs only when this test's table wins the
+/// process-wide install (`install` is first-wins).
+#[test]
+fn model_price_installed_same_price_as_builtin_labels_builtin() {
+    use crate::models::{ModelInfo, ModelTags};
+    let (home, store, cfg, ep) = fixture();
+    let marker: &'static [&'static str] = &["dedup-marker"];
+    let table: &'static [ModelInfo] = Box::leak(
+        crate::models::builtin()
+            .iter()
+            .map(|c| {
+                if c.id == "qwen3-coder-480b-a35b-instruct" {
+                    ModelInfo {
+                        metadata: ModelTags {
+                            tags: Some(marker),
+                            ..c.metadata
+                        },
+                        ..*c
+                    }
+                } else {
+                    *c
+                }
+            })
+            .collect::<Vec<_>>()
+            .into_boxed_slice(),
+    );
+    if crate::models::install(table) {
+        let r = WorkerRouting::new(home.path(), store, &cfg, &ep).unwrap();
+        // claude-opus-5-5 prices identically in both tables (no test
+        // table touches it), so the dedup arm must label it `builtin`.
+        let m = catalogue_model("beta", "claude-opus-5-5");
+        let (i, o) = crate::models::builtin()
+            .iter()
+            .find(|c| c.id == "claude-opus-5-5")
+            .and_then(|c| c.metadata.price_in.zip(c.metadata.price_out))
+            .expect("claude-opus-5-5 is priced in the built-in table");
+        assert_eq!(
+            r.model_price(&m),
+            Some((PriceSource::Builtin, (f64::from(i), f64::from(o))))
+        );
+    }
 }

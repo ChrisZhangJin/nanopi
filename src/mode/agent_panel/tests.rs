@@ -281,13 +281,17 @@ fn panel_switches_between_the_activity_and_timeline_tabs() {
         !timeline.contains("step 2"),
         "the transcript is not shown here: {timeline}"
     );
-    // The drill-down detail (tool groups, longest spans, counts) is part
-    // of this one page: there is no second timeline view any more (T3-2).
+    // One timeline page (T3-2): longest spans are always there, the
+    // drill-down (counts, call/batch numbers) only on demand (`d`).
     assert!(
         timeline.contains("longest spans") && timeline.contains("bash #1"),
         "{timeline}"
     );
+    assert!(!timeline.contains("counts"), "{timeline}");
+    assert!(v.toggle_timeline_detail());
+    let timeline = draw_text(&v, tall);
     assert!(timeline.contains("counts"), "{timeline}");
+    assert!(!v.toggle_timeline_detail());
 
     // ... and the cycle returns to the brief.
     assert_eq!(v.switch_tab(), Tab::Brief);
@@ -455,11 +459,11 @@ fn default_tab_shows_routing_before_the_task_and_plan() {
         "{s}"
     );
     for field in [
-        "account: office",
-        "model: office/claude-opus-5-5",
-        "policy: Auto",
-        "eligible: 7",
-        "reason: Auto: random pick among eligible workers",
+        "Selected model: office/claude-opus-5-5 · account: office",
+        "Policy: Auto",
+        "Eligible candidates: 7 (qualified models incl. the selected one; not requests)",
+        "Router's note (as recorded): Auto: random pick among eligible workers",
+        "Candidate comparison: not recorded in this archive",
     ] {
         assert!(s.contains(field), "{field} missing: {s}");
     }
@@ -492,6 +496,206 @@ fn default_tab_shows_routing_before_the_task_and_plan() {
 }
 
 #[test]
+fn brief_routing_evidence_fits_wide_and_narrow_without_claiming_overtake() {
+    let dir = tempfile::tempdir().unwrap();
+    write_brief(dir.path(), "dispatch fixture");
+    // New-shape evidence: the scored columns route_candidates_json writes.
+    let meta = serde_json::json!({
+        "chosen": "team/winner", "task_tag": "coding", "scored_count": 5,
+        "candidates": [
+            {"id":"team/winner", "selected":true, "preferred":true,
+             "mean":0.8, "n":8, "layer":"account/model/difficulty",
+             "utility":-0.42, "est_cost":0.0125, "latency_1h":2300, "latency_7d":1500,
+             "cost_penalty":1.5, "time_penalty":0.0, "net_penalty":0.5, "pressure":0.25},
+            {"id":"acct/match", "preferred":true, "mean":0.55, "n":5},
+            {"id":"acct/challenge", "preferred":false, "mean":0.65, "n":0,
+             "utility":-1.25, "time_penalty":1.0},
+            // No fields at all: every measured column reads "—".
+            {"id":"acct/unknown"}
+        ]
+    });
+    let path = dir.path().join(crate::agent::brief::ROUTE_META_FILE);
+    std::fs::write(&path, meta.to_string()).unwrap();
+    let view = PanelView::new(&entry(dir.path(), AgentState::Running), None);
+    let wide = draw_text(&view, Rect::new(0, 0, 150, 45));
+    for column in [
+        "Candidate",
+        "Success",
+        "Est. cost",
+        "Latency 1h/7d",
+        "Penalty",
+        "Tag",
+        "Score",
+    ] {
+        assert!(
+            wide.lines()
+                .any(|l| l.contains("Candidate") && l.contains("│") && l.contains(column)),
+            "{column} missing: {wide}"
+        );
+    }
+    assert!(wide.contains("team/winner [Selected]"), "{wide}");
+    // Measured cells: cost, latency, penalty breakdown, tag, score; the
+    // bare candidate shows "—" in every measured column, never a guess.
+    for cell in [
+        "0.800 (n=8, account/model/difficulty)",
+        "$0.0125",
+        "2300ms/1500ms",
+        "cost 1.50+net 0.50+load 0.25",
+        "-0.420",
+    ] {
+        assert!(wide.contains(cell), "missing {cell}: {wide}");
+    }
+    let narrow = draw_text(&view, Rect::new(0, 0, 46, 60));
+    // 46 columns wrap long values, so assert wrap-safe fragments.
+    for shown in [
+        "Selected: team/winner",
+        "Candidates (4/5 scored shown)",
+        "Success: 0.800 (n=8, account/model/diffi",
+        "culty)",
+        "Est. cost: $0.0125",
+        "Latency 1h/7d: 2300ms/1500ms",
+        "Penalty: cost 1.50+net",
+        "0.50+load 0.25",
+        "Score: -0.420",
+        "Success: prior 0.650",
+        "Penalty: time 1.00",
+        "Tag:  yes",
+        "Tag:  no",
+        "Success: 0.550",
+        "(n=5, —)",
+        "Success: —",
+        "Est. cost: —",
+        "Latency 1h/7d: —",
+        "Penalty: —",
+        "Score: —",
+        "Selected model: office/claude-opus-5-5",
+        "Eligible candidates: 7",
+    ] {
+        assert!(narrow.contains(shown), "missing {shown}: {narrow}");
+    }
+    assert!(
+        !narrow.contains("Candidate comparison: not recorded"),
+        "{narrow}"
+    );
+    for note in [
+        "not a measured ratio",
+        "(not retries or tokens)",
+        "\"prior\" = the default guess used while n is 0",
+    ] {
+        assert!(wide.contains(note), "missing {note}: {wide}");
+    }
+    assert!(!narrow.contains("acct/challenge [Selected]"));
+    // The Tag column only repeats the row's identity, so the narrow
+    // fallback hides it while it is empty (HIDE_EMPTY) — unlike the
+    // measured columns, which always show, even as "—".
+    assert!(narrow.contains("acct/unknown"), "{narrow}");
+    assert!(!narrow.contains("Tag: —"), "{narrow}");
+
+    let brief_path = dir.path().join("brief.md");
+    let brief = std::fs::read_to_string(&brief_path).unwrap();
+    let brief =
+        crate::agent::brief::upsert_front_matter_field(&brief, "route_attempt", "2").unwrap();
+    std::fs::write(&brief_path, brief).unwrap();
+    assert!(card_text(&brief_lines(dir.path(), true)).contains("Initially selected: team/winner"));
+    std::fs::write(&path, "{").unwrap();
+    let unreadable = card_text(&brief_lines(dir.path(), true));
+    assert!(unreadable.contains("archived routing evidence unreadable"));
+    assert!(unreadable.contains("dispatch fixture"));
+    assert!(!unreadable.contains("Qualified comparisons"));
+}
+
+/// An old archive that predates the scored table: it carries only the
+/// success estimate (and possibly stale tag/comparison keys). It must
+/// render "—" for the new columns instead of panicking or inventing data.
+#[test]
+fn legacy_routing_evidence_shows_dashes_for_new_columns() {
+    let dir = tempfile::tempdir().unwrap();
+    write_brief(dir.path(), "dispatch fixture");
+    let meta = serde_json::json!({
+        "chosen": "team/winner", "task_tag": "coding", "scored_count": 3,
+        "candidates": [
+            {"id":"team/winner", "selected":true, "preferred":true, "mean":0.8, "n":8,
+             "layer":"account/model/difficulty", "tag_evidence":{"mean":0.9,"n":4},
+             "comparisons":[{"tag":"coding", "challenger":"team/winner", "matched":"acct/match",
+                "difference":0.2, "margin":0.15, "min_samples":3}]},
+            {"id":"acct/match", "preferred":false, "mean":0.55, "n":5}
+        ]
+    });
+    let path = dir.path().join(crate::agent::brief::ROUTE_META_FILE);
+    std::fs::write(&path, meta.to_string()).unwrap();
+    // card_text shows the raw 7-column rows (Candidate | Success | Est.
+    // cost | Latency | Penalty | Tag | Score); the "Label: value" form
+    // only appears in the narrow draw. Assert the raw cells here.
+    let text = card_text(&brief_lines(dir.path(), true));
+    for shown in [
+        "team/winner [Selected]\t0.800 (n=8, account/model/difficulty)\t—\t—\t—\tyes\t—",
+        "acct/match\t0.550 (n=5, —)\t—\t—\t—\tno\t—",
+    ] {
+        assert!(text.contains(shown), "missing {shown}: {text}");
+    }
+    // Residue of the removed views: never rendered again.
+    assert!(
+        !text.contains("Qualified comparisons")
+            && !text.contains("Tag mean")
+            && !text.contains("Threshold")
+            && !text.contains("Challenger")
+            && !text.contains("Draw"),
+        "{text}"
+    );
+    // The stale keys stay buried: no value from tag_evidence or
+    // comparisons can leak into any column (redaction would show 0.9).
+    assert!(!text.contains("0.900"), "{text}");
+}
+
+/// Nanopi-generated routing fields (chosen id, task tag, candidate id,
+/// layer) are sanitized for terminal safety but never secret-redacted:
+/// a 32+ character model id is not a free-text secret and must render
+/// in full. Task text still goes through redact (brief_line).
+#[test]
+fn routing_ids_render_in_full_and_task_secrets_stay_redacted() {
+    let long_id = "tencent/deepseek-v4.1-flash-1214";
+    let dir = tempfile::tempdir().unwrap();
+    write_brief(
+        dir.path(),
+        "task carrying token sk-live-abcdefghijklmnopqrstuvwxyz0123 inside",
+    );
+    let meta = serde_json::json!({
+        "chosen": long_id, "task_tag": "coding", "scored_count": 2,
+        "candidates": [
+            {"id": long_id, "selected": true, "preferred": true,
+             "mean": 0.7, "n": 7, "layer": "account/model/difficulty"},
+            {"id": "acct/other", "preferred": false, "mean": 0.65, "n": 0}
+        ]
+    });
+    let path = dir.path().join(crate::agent::brief::ROUTE_META_FILE);
+    std::fs::write(&path, meta.to_string()).unwrap();
+    let text = card_text(&brief_lines(dir.path(), true));
+    // The nanopi-generated id renders whole, in the header and the row.
+    assert!(text.contains(&format!("Selected: {long_id}")), "{text}");
+    assert!(text.contains(long_id), "{text}");
+    // No routing line hides a generated field behind ***.
+    for l in brief_lines(dir.path(), true) {
+        if l.text.contains("Selected:")
+            || l.text.contains("Task tag")
+            || l.text.contains(long_id)
+            || l.text.contains("account/model/difficulty")
+        {
+            assert!(
+                !l.text.contains("***"),
+                "redacted a generated field: {}",
+                l.text
+            );
+        }
+    }
+    // Free task text keeps its redaction.
+    assert!(
+        !text.contains("sk-live-abcdefghijklmnopqrstuvwxyz0123"),
+        "{text}"
+    );
+    assert!(text.contains("***"), "task secret not redacted: {text}");
+}
+
+#[test]
 fn legacy_brief_shows_only_the_routing_fields_it_has() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("brief.md");
@@ -506,10 +710,82 @@ fn legacy_brief_shows_only_the_routing_fields_it_has() {
     )
     .unwrap();
     let partial = card_text(&brief_lines(dir.path(), true));
-    assert!(partial.contains("Routing\n  source: fallback"), "{partial}");
+    for shown in [
+        "Selected model: not recorded",
+        "Source: fallback (policy not recorded)",
+        "Reason: not recorded in this archive",
+        "Candidate comparison: not recorded in this archive (nothing is inferred)",
+    ] {
+        assert!(partial.contains(shown), "missing {shown}: {partial}");
+    }
+    for guessed in ["Eligible", "estimate", "How to read", "Policy: "] {
+        assert!(!partial.contains(guessed), "{guessed} guessed: {partial}");
+    }
+
+    std::fs::write(&path, "---\nmodel: xing\nroute_success: 0.65\nroute_samples: 0\nroute_reason: tag favored candidate yielded\n---\n\n## Task\n\nold task\n").unwrap();
+    let prior = card_text(&brief_lines(dir.path(), true));
     assert!(
-        !partial.contains("policy:") && !partial.contains("not recorded"),
-        "{partial}"
+        prior.contains("Selected model's success estimate: prior 0.65 (n=0)"),
+        "{prior}"
+    );
+    assert!(
+        prior.contains("Router's note (as recorded): tag favored candidate yielded"),
+        "{prior}"
+    );
+    assert!(
+        prior.contains("not a measured ratio") && prior.contains("Policy: not recorded"),
+        "{prior}"
+    );
+    assert!(
+        !prior.contains("Eligible") && !prior.contains("sole deciding"),
+        "{prior}"
+    );
+    std::fs::write(&path, "---\nmodel: xing\nroute_success: 0.65\nroute_samples: 0\nroute_stats: unavailable\nroute_reason: stats unavailable (outcomes); priors used\n---\n\n## Task\n\nold task\n").unwrap();
+    let unavailable = card_text(&brief_lines(dir.path(), true));
+    assert!(
+        unavailable
+            .contains("Selected model's success estimate: stats unavailable; prior 0.65 used"),
+        "{unavailable}"
+    );
+    assert!(!unavailable.contains("(n=0)"), "{unavailable}");
+    std::fs::write(
+        dir.path().join(crate::agent::brief::ROUTE_META_FILE),
+        serde_json::json!({
+            "chosen": "a/x", "task_tag": "coding", "stats_unavailable": ["outcomes", "tag"],
+            "candidates": [{"id":"a/x", "mean":0.65, "n":0, "preferred":true}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let evidence = card_text(&brief_lines(dir.path(), true));
+    assert!(
+        evidence.contains("stats unavailable (prior 0.650)")
+            && evidence.contains("\t—\t—\t—\tyes\t—"),
+        "{evidence}"
+    );
+    assert!(!evidence.contains("prior 0.650 (n=0)"), "{evidence}");
+    std::fs::remove_file(dir.path().join(crate::agent::brief::ROUTE_META_FILE)).unwrap();
+
+    // A recorded comparison label is shown verbatim but never as the sole cause.
+    std::fs::write(&path, "---\nmodel: a/x\nroute_policy: Economy\nroute_eligible: 3\nroute_reason: Economy: a/x — success 0.94 (n=77) · beats b/y 0.80 (n=12) (slower)\n---\n\n## Task\n\nold task\n").unwrap();
+    let labelled = card_text(&brief_lines(dir.path(), true));
+    assert!(
+        labelled.contains("(slower)") && labelled.contains("none is the sole deciding factor"),
+        "{labelled}"
+    );
+    assert!(
+        labelled.contains("n = past outcomes it rests on"),
+        "{labelled}"
+    );
+    assert!(
+        labelled.contains(
+            "Eligible candidates: 3 (qualified models incl. the selected one; not requests)"
+        ),
+        "{labelled}"
+    );
+    assert!(
+        !prior.contains("Qualified comparisons") && !prior.contains("Threshold"),
+        "{prior}"
     );
 }
 
@@ -684,7 +960,8 @@ fn the_brief_tab_is_bounded_cleaned_and_redacted() {
 
     let lines = brief_lines(dir.path(), false);
     assert!(
-        lines.len() <= BRIEF_MAX_LINES + 8,
+        // Fixed overhead: headers plus a fixed-size routing summary.
+        lines.len() <= BRIEF_MAX_LINES + 12,
         "{} rendered lines",
         lines.len()
     );
@@ -747,6 +1024,14 @@ fn the_bottom_hint_names_the_paging_keys() {
     assert!(s.contains("PgUp/PgDn (Fn+↑/↓)"), "{s}");
     assert!(s.contains("Shift+↑/↓"), "{s}");
     assert!(s.contains("Home/End"), "{s}");
+    assert!(
+        s.contains("Cmd+↑/↓"),
+        "the kitty-protocol Command paging is named: {s}"
+    );
+    assert!(
+        s.contains("needs a terminal that reports it"),
+        "the hint says the key only arrives when the terminal sends it: {s}"
+    );
 
     v.scroll(1);
     let s = draw_text(&v, area);
@@ -1022,4 +1307,175 @@ fn t3_narrow_panel_keeps_the_tab_bar_and_does_not_panic() {
             }
         }
     }
+}
+
+/// todo-0.19.1 #2: request numbers, batches and other drill-down detail
+/// are hidden on the Panel Timeline by default; `d` shows them and hides
+/// them again. Other tabs ignore the toggle, and the hint names the key.
+#[test]
+fn timeline_detail_is_hidden_by_default_and_toggles_on_demand() {
+    use crate::agent::worker_timeline as tl;
+    let dir = tempfile::tempdir().unwrap();
+    write_brief(dir.path(), "detail toggle fixture");
+    let writer = tl::TimelineWriter::for_dir(dir.path());
+    let dispatch = writer.begin_run();
+    let req = writer.span(
+        tl::Phase::Headers,
+        tl::Ids::new().with_dispatch(dispatch).with_request(7, 0),
+        None,
+    );
+    std::thread::sleep(std::time::Duration::from_millis(3));
+    req.end(tl::Outcome::Ok, tl::Fields::default());
+    let ids = tl::Ids::new().with_dispatch(dispatch).with_tool_call(1, 3);
+    let tool = writer.span(tl::Phase::Tool, ids, Some(tl::ToolKind::Bash));
+    std::thread::sleep(std::time::Duration::from_millis(3));
+    tool.end(
+        tl::Outcome::Ok,
+        tl::Fields {
+            out_bytes: Some(2048),
+            ..tl::Fields::default()
+        },
+    );
+    writer.end_run(dispatch, tl::Outcome::Ok);
+    assert!(writer.flush());
+
+    let mut v = PanelView::new(&entry(dir.path(), AgentState::Completed), None);
+    let ctx = ctx();
+    let area = Rect::new(0, 0, 250, 40);
+
+    // Off-timeline the toggle is a no-op and the Brief is untouched.
+    let brief = draw_with(&v, area, &ctx).1;
+    assert!(!v.toggle_timeline_detail());
+    assert_eq!(draw_with(&v, area, &ctx).1, brief);
+    assert!(!brief.contains("d details"), "{brief}");
+
+    to_tab(&mut v, Tab::Timeline);
+    assert!(!v.timeline_detail());
+    let plain = draw_with(&v, area, &ctx).1;
+    assert!(plain.contains("longest spans"), "{plain}");
+    assert!(!plain.contains("req "), "{plain}");
+    assert!(!plain.contains("batch "), "{plain}");
+    assert!(!plain.contains("out 2048 B"), "{plain}");
+    assert!(plain.contains("d details"), "{plain}");
+
+    assert!(v.toggle_timeline_detail());
+    let detail = draw_with(&v, area, &ctx).1;
+    assert!(detail.contains("req 7"), "{detail}");
+    assert!(detail.contains("batch 3"), "{detail}");
+    assert!(detail.contains("out 2048 B"), "{detail}");
+    assert!(detail.contains("d hide details"), "{detail}");
+
+    assert!(!v.toggle_timeline_detail());
+    let again = draw_with(&v, area, &ctx).1;
+    assert!(
+        !again.contains("req ") && !again.contains("batch "),
+        "{again}"
+    );
+}
+
+/// Design §6.1 chip: a task tag renders as ` coding ` — black on cyan,
+/// bold, one padding space each side — in both places a tag line is
+/// built: the brief's per-goal `Tag:` and routing's `Task tag:`.
+#[test]
+fn task_tag_lines_render_the_value_as_a_chip_span() {
+    use ratatui::style::{Color, Modifier, Style};
+
+    let chip = Style::default()
+        .fg(Color::Black)
+        .bg(Color::Cyan)
+        .add_modifier(Modifier::BOLD);
+    for row in [
+        "  Task tag: coding",
+        "   Tag: coding",
+        // The bare (already wrapped, indent lost) form is still recognised.
+        "Tag: routing",
+    ] {
+        let line = super::tag_chip_line(row.to_string(), LineKind::Dim, AgentState::Running, 80);
+        assert_eq!(line.spans.len(), 2, "{row}: {line:?}");
+        assert!(
+            line.spans[0].content.ends_with(": "),
+            "prefix keeps its original styling: {line:?}"
+        );
+        assert_eq!(
+            line.spans[1].content.as_ref(),
+            if row.contains("routing") {
+                " routing "
+            } else {
+                " coding "
+            },
+            "{row}"
+        );
+        assert_eq!(line.spans[1].style, chip, "{row}");
+        // Other lines are untouched: one span, plain style.
+        let plain = super::tag_chip_line(
+            "  no tag here".to_string(),
+            LineKind::Dim,
+            AgentState::Running,
+            80,
+        );
+        assert_eq!(plain.spans.len(), 1);
+        assert_eq!(plain.spans[0].style, Style::default().fg(Color::DarkGray));
+    }
+}
+
+/// The chip line keeps the row's leading indent in its prefix span, so
+/// the brief's `   Tag: coding` stays aligned under `Acceptance:`.
+#[test]
+fn tag_chip_line_keeps_the_leading_indent() {
+    let line = super::tag_chip_line(
+        "   Tag: coding".into(),
+        LineKind::Body,
+        AgentState::Running,
+        80,
+    );
+    assert_eq!(line.spans.len(), 2, "{line:?}");
+    assert_eq!(line.spans[0].content.as_ref(), "   Tag: ");
+    assert_eq!(line.spans[1].content.as_ref(), " coding ");
+
+    let line = super::tag_chip_line(
+        "  Task tag: docs".into(),
+        LineKind::Body,
+        AgentState::Running,
+        80,
+    );
+    assert_eq!(line.spans.len(), 2, "{line:?}");
+    assert_eq!(line.spans[0].content.as_ref(), "  Task tag: ");
+    assert_eq!(line.spans[1].content.as_ref(), " docs ");
+}
+
+/// The chip survives the 120-column wrap: the value starts on the piece
+/// where the tag text begins, and rows too narrow for the chip fall
+/// back to the original single-span rendering.
+#[test]
+fn tag_chip_survives_wrap_and_falls_back_when_the_row_is_too_narrow() {
+    use ratatui::style::{Color, Modifier, Style};
+
+    let chip = Style::default()
+        .fg(Color::Black)
+        .bg(Color::Cyan)
+        .add_modifier(Modifier::BOLD);
+    // Wrap a routing line; the piece carrying the value gets the chip.
+    let pieces = super::wrap("  Task tag: a-very-long-tag-value-that-wraps", 20);
+    assert!(pieces.len() > 1, "{pieces:?}");
+    let first = super::tag_chip_line(pieces[0].clone(), LineKind::Body, AgentState::Running, 20);
+    assert_eq!(first.spans.len(), 2, "{first:?}");
+    assert_eq!(first.spans[1].content.as_ref(), " a-very-l ", "{first:?}");
+    assert_eq!(first.spans[1].style, chip);
+    // The continuation is a plain body row.
+    let cont = super::tag_chip_line(pieces[1].clone(), LineKind::Body, AgentState::Running, 20);
+    assert_eq!(cont.spans.len(), 1, "{cont:?}");
+
+    // A 6-column panel cannot fit ` coding ` plus a separator: plain row.
+    let narrow = super::tag_chip_line(
+        "Tag: coding".to_string(),
+        LineKind::Dim,
+        AgentState::Running,
+        6,
+    );
+    assert_eq!(narrow.spans.len(), 1, "{narrow:?}");
+    assert_eq!(
+        narrow.spans[0].style,
+        Style::default().fg(Color::DarkGray),
+        "{narrow:?}"
+    );
 }

@@ -373,6 +373,8 @@ fn set_model_settings_edits_and_prunes_default_tables() {
             token_limit: Some(20_000_000),
             period: Some("week".into()),
             tags: Vec::new(),
+            price_in: None,
+            price_out: None,
         }
     );
     // None leaves fields alone; defaults remove keys.
@@ -386,6 +388,8 @@ fn set_model_settings_edits_and_prunes_default_tables() {
             token_limit: Some(20_000_000),
             period: Some("week".into()),
             tags: Vec::new(),
+            price_in: None,
+            price_out: None,
         }
     );
     // All defaults: the model table (and the empty models table) disappear.
@@ -437,4 +441,54 @@ fn office_litellm_config_example_parses() {
         crate::provider::balance::endpoint_url("litellm", &a.base_url).as_deref(),
         Some("http://10.0.3.112/key/info")
     );
+}
+
+/// Design §12.8: `set_model_price` writes/clears `price_in`/`price_out`
+/// on `[accounts.<id>.models."<model>"]`, keeping other keys; an old
+/// `accounts.toml` without the keys parses unchanged.
+#[test]
+fn set_model_price_writes_clears_and_stays_back_compatible() {
+    let h = tempfile::tempdir().unwrap();
+    let body = "[accounts.glm]\nbase_url = \"https://g.example/v1\"\nkey_env = \"G\" # keep me\n";
+    std::fs::write(h.path().join(FILE_NAME), body).unwrap();
+    let m = "glm-5.3-flash";
+    // A legacy file without price keys parses with them unset.
+    let s = AccountStore::load_in(h.path()).unwrap();
+    assert!(s.accounts()["glm"].model_settings(m).is_none());
+    // Setting writes both keys and keeps comments.
+    AccountStore::set_model_price(h.path(), "glm", m, Some((0.3, 1.2))).unwrap();
+    let text = std::fs::read_to_string(h.path().join(FILE_NAME)).unwrap();
+    assert!(
+        text.contains("price_in = 0.3") && text.contains("price_out = 1.2"),
+        "{text}"
+    );
+    assert!(text.contains("# keep me"), "{text}");
+    let s = AccountStore::load_in(h.path()).unwrap();
+    let ms = s.accounts()["glm"].model_settings(m).unwrap();
+    assert_eq!(ms.price_in, Some(0.3));
+    assert_eq!(ms.price_out, Some(1.2));
+    // Clearing removes both keys; the price-only model table is pruned.
+    AccountStore::set_model_price(h.path(), "glm", m, None).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(h.path().join(FILE_NAME)).unwrap(),
+        body
+    );
+    let s = AccountStore::load_in(h.path()).unwrap();
+    assert!(s.accounts()["glm"].model_settings(m).is_none());
+    // A rounded f64 keeps the TOML readable.
+    AccountStore::set_model_price(h.path(), "glm", m, Some((2.5, 15.0))).unwrap();
+    let text = std::fs::read_to_string(h.path().join(FILE_NAME)).unwrap();
+    assert!(
+        text.contains("price_in = 2.5") && text.contains("price_out = 15.0"),
+        "{text}"
+    );
+    // Negative or non-finite prices are refused.
+    assert!(AccountStore::set_model_price(h.path(), "glm", m, Some((-1.0, 1.0))).is_err());
+    assert!(AccountStore::set_model_price(h.path(), "glm", m, Some((0.0, f32::NAN))).is_err());
+    assert_eq!(
+        std::fs::read_to_string(h.path().join(FILE_NAME)).unwrap(),
+        text
+    );
+    // Unknown account is refused.
+    assert!(AccountStore::set_model_price(h.path(), "nope", m, Some((1.0, 1.0))).is_err());
 }

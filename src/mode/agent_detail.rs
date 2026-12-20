@@ -545,6 +545,8 @@ pub enum LineKind {
     /// A section heading.
     Section,
     Body,
+    /// Tab-separated cells for the Brief routing table.
+    RouteRow,
     Dim,
     Error,
 }
@@ -981,6 +983,107 @@ fn quality_label(q: crate::agent::worker_timeline::DataQuality) -> &'static str 
     }
 }
 
+/// Plan progress as plain facts: `steps 2/4 done` from `plan.json` plus the
+/// `steps/NN.md` submissions. No plan → no number is invented; a plan whose
+/// steps cannot be counted says so. Unsubmitted steps are unreported, not
+/// failed (todo-0.19.1 #2).
+pub(crate) fn steps_summary_line(dir: &Path) -> String {
+    use crate::agent::brief::{load_plan, submitted_steps};
+    let Some(plan) = load_plan(dir) else {
+        return "steps: no plan recorded".to_string();
+    };
+    let total = plan.steps.len();
+    let done = submitted_steps(dir, total).count_ones() as usize;
+    format!("steps: {done}/{total} done")
+}
+
+/// What the worker is doing or waiting for, in plain words (todo-0.19.1 #2).
+///
+/// Sources, in precedence order: the terminal `run_end` outcome (an archived
+/// agent's final state), else the journal's open spans and retry marker via
+/// the live view. The live view's ages are clock-projected and can be
+/// wrong for another process, so none are shown; what is shown is the state
+/// and, for a wait, the recorded reason. A journal with nothing readable says
+/// `unknown` rather than guessing.
+fn activity_summary_line(dir: &Path, legacy: bool) -> String {
+    use crate::agent::worker_timeline::{live_view, LiveState, Phase};
+    if legacy {
+        return "activity: legacy archive has no live record".to_string();
+    }
+    let lines = crate::agent::worker_timeline::read_lines(dir);
+    if lines.is_empty() {
+        return "activity: unknown (nothing recorded)".to_string();
+    }
+    // Ages are not trustworthy across processes; only `now_mono`'s own
+    // worker sees them fresh. Pass the journal's own extent so the ages the
+    // reducer derives stay finite but are never displayed.
+    let view = live_view(&lines, 0);
+    let wait_reason = || {
+        view.retry
+            .map(|r| match (r.status, r.cause) {
+                (Some(status), _) => format!("HTTP {status}"),
+                (None, Some(cause)) => cause.label().to_string(),
+                (None, None) => "network error".to_string(),
+            })
+            .unwrap_or_else(|| "the last try failed".to_string())
+    };
+    let text = match view.state {
+        LiveState::Finished => "activity: finished (ok)".to_string(),
+        LiveState::Failed => "activity: finished (failed)".to_string(),
+        LiveState::Stopped => "activity: finished (stopped)".to_string(),
+        LiveState::Interrupted => "activity: finished (interrupted)".to_string(),
+        LiveState::Queued => "activity: queued, not started yet".to_string(),
+        LiveState::Starting => "activity: starting up".to_string(),
+        LiveState::Paused => "activity: paused".to_string(),
+        LiveState::Continuing => "activity: cooling down before the next continuation".to_string(),
+        LiveState::Compacting => "activity: compacting context".to_string(),
+        LiveState::RetryWait => format!("activity: waiting to retry ({})", wait_reason()),
+        LiveState::Tool => {
+            let mut tools: Vec<&crate::agent::worker_timeline::LiveSpan> = view
+                .active
+                .iter()
+                .filter(|s| matches!(s.ph, Phase::Tool | Phase::Job))
+                .collect();
+            tools.sort_by_key(|s| std::cmp::Reverse(s.ms));
+            let Some(top) = tools.first() else {
+                return "activity: running a tool (which one not recorded)".to_string();
+            };
+            let name = top
+                .tool
+                .map_or("tool", crate::agent::worker_timeline::ToolKind::label);
+            let extra = tools.len() - 1;
+            let more = if extra > 0 {
+                format!(" (+{extra} more)")
+            } else {
+                String::new()
+            };
+            format!("activity: running {name}{more}")
+        }
+        LiveState::Receiving => "activity: receiving the model response".to_string(),
+        LiveState::Headers => match view.retry {
+            Some(_) => format!("activity: waiting for response headers ({})", wait_reason()),
+            None => "activity: waiting for response headers".to_string(),
+        },
+        LiveState::Local => "activity: working between model calls".to_string(),
+        LiveState::NoData => "activity: unknown (no live record)".to_string(),
+    };
+    // A journal that never reached a terminal record: the state above was
+    // derived from whatever was recorded and the run may have died before
+    // it could be written. Say so instead of reading the state as current
+    // (todo-0.19.1 #2: an unclosed or unrecorded end is not a failure).
+    let terminal_recorded = lines.iter().any(|l| {
+        matches!(
+            l.k,
+            crate::agent::worker_timeline::Kind::RunEnd
+                | crate::agent::worker_timeline::Kind::ProcExit
+        )
+    });
+    if terminal_recorded || view.state.is_terminal() {
+        return text;
+    }
+    format!("{text} · end not recorded")
+}
+
 /// The Timeline tab as plain data (design §5).
 ///
 /// `detail` adds the drill-down level: every tool group and every one of the
@@ -993,13 +1096,26 @@ pub fn timeline_lines(dir: &Path, detail: bool, width: usize) -> Vec<CardLine> {
     let inner = width - 2;
     let mut out: Vec<CardLine> = Vec::new();
 
+    // ── top summary (todo-0.19.1 #2) ────────────────────────────────
+    // Two lines ahead of the wall-clock breakdown: plan progress and what
+    // the worker is doing or waiting for. Request numbers, batches and
+    // critical spans stay behind `detail`.
+    out.push(line(
+        Body,
+        clip(&format!("  {}", steps_summary_line(dir)), width),
+    ));
     let Some(s) = tl::summary(dir) else {
         out.push(line(Dim, "  no timeline recorded for this agent"));
         return out;
     };
+    let legacy = s.data_quality == tl::DataQuality::Legacy;
+    out.push(line(
+        Body,
+        clip(&format!("  {}", activity_summary_line(dir, legacy)), width),
+    ));
 
     // ── legacy archive (design §1.4) ────────────────────────────────
-    if s.data_quality == tl::DataQuality::Legacy {
+    if legacy {
         out.push(line(Section, "legacy archive · no phase reconciliation"));
         out.push(line(
             Dim,
@@ -1182,17 +1298,21 @@ pub fn timeline_lines(dir: &Path, detail: bool, width: usize) -> Vec<CardLine> {
             if let Some(turn) = t.turn {
                 where_.push(format!("turn {turn}"));
             }
-            if let Some(req) = t.req {
-                where_.push(format!("req {req}"));
-            }
-            if let Some(try_) = t.try_ {
-                where_.push(format!("try {try_}"));
-            }
-            if let Some(call) = t.call {
-                where_.push(format!("call {call}"));
-            }
-            if let Some(batch) = t.batch {
-                where_.push(format!("batch {batch}"));
+            // Request number, try and batch are drill-down detail
+            // (todo-0.19.1 #2): a scan should not read like a log line.
+            if detail {
+                if let Some(req) = t.req {
+                    where_.push(format!("req {req}"));
+                }
+                if let Some(try_) = t.try_ {
+                    where_.push(format!("try {try_}"));
+                }
+                if let Some(call) = t.call {
+                    where_.push(format!("call {call}"));
+                }
+                if let Some(batch) = t.batch {
+                    where_.push(format!("batch {batch}"));
+                }
             }
             if !t.closed {
                 where_.push("unclosed".into());

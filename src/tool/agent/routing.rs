@@ -656,6 +656,7 @@ pub(super) fn read_attempt(
             model,
             base_url,
             name,
+            personality: None,
         },
         entries,
     ))
@@ -840,18 +841,51 @@ pub(super) fn select_profile_worker(
             difficulty, steps, best,
         )));
     }
+    // Availability is a hard gate: unavailable matches must not constrain
+    // the scored ordering of candidates that can actually be dispatched.
+    let mut unavailable = None;
+    candidates.retain(|m| {
+        let error = worker_block(&l.registry, &l.spec, &m.account, &m.model)
+            .map(|block| format!("{}: {block}", m.id))
+            .or_else(|| {
+                routing
+                    .endpoint(parent, m, |k| std::env::var(k).ok())
+                    .err()
+                    .map(|_| format!("{}: endpoint unavailable", m.id))
+            });
+        if let Some(error) = error {
+            unavailable.get_or_insert(error);
+            false
+        } else {
+            true
+        }
+    });
+    if candidates.is_empty() {
+        return Err(soft_error(
+            unavailable.unwrap_or_else(|| "No available worker models".into()),
+        ));
+    }
     // Scored order (best first); the next phase turns it into the route reason.
-    let mut scored: Vec<crate::worker_routing::Scored> = Vec::new();
-    if routing.preference == Some(crate::config::WorkPreference::Auto) && routing.auto_random {
-        routing.shuffle(&mut candidates);
-    } else {
-        let now = chrono::Utc::now().timestamp_millis();
-        let outcomes = crate::worker_routing::load_outcomes(now);
-        let tag_rows = task_tag
-            .map(|t| crate::worker_routing::load_tag_outcomes(t, now))
-            .unwrap_or_default();
-        let task = task_tag.map(|t| (t, tag_rows.as_slice()));
-        scored = routing.score_tagged(&candidates, difficulty, &latency, &outcomes, task, |m| {
+    let mut stats_unavailable: Vec<&'static str> = Vec::new();
+    let now = chrono::Utc::now().timestamp_millis();
+    let outcomes = crate::worker_routing::load_outcomes(now).unwrap_or_else(|e| {
+        crate::note!("nanopi: debug: routing outcomes unavailable: {e}");
+        stats_unavailable.push("outcomes");
+        Vec::new()
+    });
+    let network = crate::worker_routing::network_stats(now).unwrap_or_else(|e| {
+        crate::note!("nanopi: debug: routing network stats unavailable: {e}");
+        stats_unavailable.push("network");
+        BTreeMap::new()
+    });
+    let scored = routing.score_tagged(
+        &candidates,
+        difficulty,
+        &latency,
+        &outcomes,
+        task_tag,
+        &network,
+        |m| {
             let cap = l
                 .spec
                 .account_limits
@@ -860,17 +894,16 @@ pub(super) fn select_profile_worker(
                 .filter(|&n| n > 0)
                 .unwrap_or(4);
             (l.registry.running_on(&m.account, &m.model) as f64 / cap as f64).min(1.0)
-        });
-        let rank: BTreeMap<&str, usize> = scored
-            .iter()
-            .enumerate()
-            .map(|(i, s)| (s.id.as_str(), i))
-            .collect();
-        candidates.sort_by_key(|m| rank.get(m.id.as_str()).copied().unwrap_or(usize::MAX));
-    }
-    let (source, why) = routing.preference_route();
+        },
+    );
+    let rank: BTreeMap<&str, usize> = scored
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.id.as_str(), i))
+        .collect();
+    candidates.sort_by_key(|m| rank.get(m.id.as_str()).copied().unwrap_or(usize::MAX));
+    let source = routing.preference_route().0;
     let mut remaining = candidates.into_iter();
-    let mut unavailable = None;
     while let Some(m) = remaining.next() {
         let resolved = (|| {
             if let Some(block) = worker_block(&l.registry, &l.spec, &m.account, &m.model) {
@@ -888,33 +921,32 @@ pub(super) fn select_profile_worker(
                     diagnostics.completion_samples =
                         diagnostics.completion_ms.map(|_| stats.complete_count());
                 }
-                // The scored paths explain the actual pick against the rest;
-                // Auto's random strategy keeps its fixed text.
-                let reason = if scored.is_empty() {
-                    if excluded.is_empty() {
-                        why.to_string()
-                    } else {
-                        format!("{why} · excluded: {}", excluded.join(", "))
-                    }
-                } else {
-                    let pref = routing
-                        .preference
-                        .unwrap_or(crate::config::WorkPreference::Auto);
-                    let reason =
-                        crate::worker_routing::route_reason(pref, &scored, &m.id, &excluded);
-                    if let Some(c) = scored.iter().find(|s| s.id == m.id) {
-                        diagnostics.success = Some(c.mean);
-                        diagnostics.samples = Some(c.n);
-                        diagnostics.explore = Some(c.explored);
-                    }
-                    diagnostics.runner_up =
-                        scored.iter().find(|s| s.id != m.id).map(|s| s.id.clone());
-                    diagnostics.route_meta = Some(json!({
-                        "chosen": m.id, "reason": reason,
-                        "candidates": crate::worker_routing::route_candidates_json(&scored, 4),
-                    }));
+                // The scored path explains the actual pick against the rest.
+                let pref = routing
+                    .preference
+                    .unwrap_or(crate::config::WorkPreference::Auto);
+                let reason = crate::worker_routing::route_reason(pref, &scored, &m.id, &excluded);
+                let reason = if stats_unavailable.is_empty() {
                     reason
+                } else {
+                    diagnostics.stats_unavailable = true;
+                    crate::worker_routing::truncate_route_reason(format!(
+                        "stats unavailable ({}); priors used · {reason}",
+                        stats_unavailable.join(", ")
+                    ))
                 };
+                if let Some(c) = scored.iter().find(|s| s.id == m.id) {
+                    diagnostics.success = Some(c.mean);
+                    diagnostics.samples = Some(c.n);
+                    diagnostics.explore = Some(c.explored);
+                }
+                diagnostics.runner_up = scored.iter().find(|s| s.id != m.id).map(|s| s.id.clone());
+                diagnostics.route_meta = Some(json!({
+                    "chosen": m.id, "reason": reason, "task_tag": task_tag,
+                    "scored_count": scored.len(),
+                    "stats_unavailable": (!stats_unavailable.is_empty()).then_some(&stats_unavailable),
+                    "candidates": crate::worker_routing::route_candidates_json(&scored, &m.id, pref, 4),
+                }));
                 let route = RouteRecord {
                     account: Some(m.account.clone()),
                     model: Some(m.model.clone()),

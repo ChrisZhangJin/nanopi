@@ -148,35 +148,72 @@ impl Provider for Timed {
         self.inner.id()
     }
 
+    async fn stream_prefix_append(
+        &self,
+        ctx: &Context,
+        instruction: &str,
+        tx: mpsc::Sender<AgentEvent>,
+    ) -> Result<Option<Usage>, String> {
+        let context =
+            |err: String| format!("{err} (account `{}`, model `{}`)", self.account, self.model);
+        // Refused by the same gate as `stream_turn`, before any request:
+        // `Ok(None)` is the contract-honest "nothing was sent", and the
+        // caller's fallback request meets the same gate again.
+        if self.gate().await.is_err() {
+            return Ok(None);
+        }
+        let started = super::health::now();
+        let start = Instant::now();
+        let (relay, mut events) = mpsc::channel(1);
+        let stream = async {
+            let (result, timing) = crate::stats::model_response::collect(
+                self.inner.stream_prefix_append(ctx, instruction, relay),
+            )
+            .await;
+            (result, start.elapsed(), timing)
+        };
+        let forward = async {
+            let mut visible = None;
+            while let Some(event) = events.recv().await {
+                if visible.is_none()
+                    && matches!(&event, AgentEvent::TextDelta { text, .. } if !text.trim().is_empty())
+                {
+                    visible = Some(start.elapsed());
+                }
+                if tx.send(event).await.is_err() {
+                    break;
+                }
+            }
+            (visible, !tx.is_closed())
+        };
+        let ((result, complete, timing), (visible, delivered)) = tokio::join!(stream, forward);
+        // A declined append (`Ok(None)`) sent nothing: no timing or health
+        // settlement may describe a request that never happened.
+        let sent = match &result {
+            Ok(Some(_)) | Err(_) => true,
+            Ok(None) => false,
+        };
+        self.settle(
+            started,
+            result.as_ref().err().map(String::as_str),
+            sent,
+            visible,
+            complete,
+            timing,
+            delivered,
+        )
+        .await;
+        result.map_err(context)
+    }
+
     async fn stream_turn(
         &self,
         ctx: &Context,
         tx: mpsc::Sender<AgentEvent>,
     ) -> Result<Usage, String> {
-        let home = self.home.clone();
-        let (account, model) = (self.account.clone(), self.model.clone());
         let context =
             |err: String| format!("{err} (account `{}`, model `{}`)", self.account, self.model);
-        let blocked = tokio::task::spawn_blocking(move || {
-            if let Some(path) = crate::profile::current_config_path()
-                .filter(|_| crate::paths::nanopi_home().as_deref() == Some(home.as_path()))
-            {
-                let cfg = crate::config::load_profile_config(&path)
-                    .map_err(|_| "cannot read active profile's model restrictions".to_string())?;
-                if let Some(reason) =
-                    crate::config::disabled_model(&cfg.disabled_models, &account, &model)
-                {
-                    return Err(reason);
-                }
-            }
-            if let Some(reason) = super::health::snapshot(&home).block(&account, &model) {
-                return Err(reason);
-            }
-            Ok(())
-        })
-        .await
-        .map_err(|_| "could not check provider availability".to_string())?;
-        blocked.map_err(context)?;
+        self.gate().await.map_err(context)?;
         let started = super::health::now();
         let start = Instant::now();
         let (relay, mut events) = mpsc::channel(1);
@@ -202,38 +239,96 @@ impl Provider for Timed {
             (visible, !tx.is_closed())
         };
         let ((result, complete, timing), (visible, delivered)) = tokio::join!(stream, forward);
-        if delivered {
-            let (home, id) = (self.home.clone(), self.id.clone());
-            let (account, model) = (self.account.clone(), self.model.clone());
-            let result_ok = result.is_ok();
-            let kind = result
-                .as_ref()
-                .err()
-                .map(|err| super::ErrorKind::classify(err));
-            let diag = result
-                .as_ref()
-                .err()
-                .map(|err| super::Diagnostic::from_error(err))
-                .unwrap_or_default();
-            // Await best effort writes so workers don't exit before publishing.
-            let _ = tokio::task::spawn_blocking(move || {
-                let _ = super::health::observe_detail(&home, &account, &model, started, kind, diag);
-                if kind.is_none() {
-                    let _ = record(&home, &id, visible, complete);
-                }
-                let _ = crate::stats::model_response::record(
-                    &home,
-                    crate::stats::model_response::Sample {
-                        model: id,
-                        ok: result_ok,
-                        total_ms: u64::try_from(complete.as_millis()).unwrap_or(u64::MAX),
-                        timing,
-                    },
-                );
-            })
-            .await;
-        }
+        self.settle(
+            started,
+            result.as_ref().err().map(String::as_str),
+            true,
+            visible,
+            complete,
+            timing,
+            delivered,
+        )
+        .await;
         result.map_err(context)
+    }
+}
+
+impl Timed {
+    /// The global account/model switches (`accounts.toml`), the active
+    /// profile's disabled-model restrictions and the health cooldown,
+    /// checked as late as possible before any request goes out.
+    async fn gate(&self) -> Result<(), String> {
+        let home = self.home.clone();
+        let (account, model) = (self.account.clone(), self.model.clone());
+        tokio::task::spawn_blocking(move || {
+            if let Some(path) = crate::profile::current_config_path()
+                .filter(|_| crate::paths::nanopi_home().as_deref() == Some(home.as_path()))
+            {
+                let cfg = crate::config::load_profile_config(&path)
+                    .map_err(|_| "cannot read active profile's model restrictions".to_string())?;
+                if let Some(reason) =
+                    crate::config::disabled_model(&cfg.disabled_models, &account, &model)
+                {
+                    return Err(reason);
+                }
+            }
+            // The global account/model switches (`accounts.toml`) hold
+            // the same send: a switch-off is a hold that waiting never
+            // resolves, so it is checked before the health cooldown.
+            if let Some(reason) = crate::account_gate::disabled_in(&home, &account, &model) {
+                return Err(reason);
+            }
+            if let Some(reason) = super::health::snapshot(&home).block(&account, &model) {
+                return Err(reason);
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| "could not check provider availability".to_string())?
+    }
+
+    /// Settle one finished wire request: the health cooldown or its clear,
+    /// success-only latency totals and the cross-session response sample.
+    /// `error` is the adapter's error text when the request went out and
+    /// failed. `sent` is false only for a declined `stream_prefix_append`
+    /// (`Ok(None)`), which no sample may describe. Nothing settles when
+    /// the caller dropped the receiver — the outcome never reached it.
+    async fn settle(
+        &self,
+        started: u64,
+        error: Option<&str>,
+        sent: bool,
+        visible: Option<Duration>,
+        complete: Duration,
+        timing: crate::stats::model_response::Timing,
+        delivered: bool,
+    ) {
+        if !delivered || !sent {
+            return;
+        }
+        let (home, id) = (self.home.clone(), self.id.clone());
+        let (account, model) = (self.account.clone(), self.model.clone());
+        // Detach from the borrowed error text before crossing into the
+        // blocking task; the classification is all the store ever sees.
+        let (kind, ok) = (error.map(super::ErrorKind::classify), error.is_none());
+        let diag = error.map(super::Diagnostic::from_error).unwrap_or_default();
+        // Await best effort writes so workers don't exit before publishing.
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = super::health::observe_detail(&home, &account, &model, started, kind, diag);
+            if kind.is_none() {
+                let _ = record(&home, &id, visible, complete);
+            }
+            let _ = crate::stats::model_response::record(
+                &home,
+                crate::stats::model_response::Sample {
+                    model: id,
+                    ok,
+                    total_ms: u64::try_from(complete.as_millis()).unwrap_or(u64::MAX),
+                    timing,
+                },
+            );
+        })
+        .await;
     }
 }
 

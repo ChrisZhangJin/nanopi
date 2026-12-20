@@ -39,12 +39,20 @@ pub(crate) fn tier_label(model: &str) -> &'static str {
 /// (`provider::latency`'s `mean_complete_ms`); the display is always
 /// `avg complete N ms`.
 pub(crate) fn picker_metrics(model: &str, tags: Tags, complete_ms: Option<f64>) -> String {
-    let latency = match (complete_ms, tags.speed) {
+    format!(
+        "{} · {}",
+        tier_label(model),
+        latency_label(tags, complete_ms)
+    )
+}
+
+/// The latency part of [`picker_metrics`], without the frontier label.
+pub(crate) fn latency_label(tags: Tags, complete_ms: Option<f64>) -> String {
+    match (complete_ms, tags.speed) {
         (Some(ms), _) => format!("avg complete {ms:.0} ms"),
         (None, Some(speed)) => format!("catalogue speed {speed}/5"),
         _ => "Unknown latency".into(),
-    };
-    format!("{} · {latency}", tier_label(model))
+    }
 }
 
 /// Routing metadata. Relative scores are not prices.
