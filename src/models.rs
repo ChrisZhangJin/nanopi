@@ -645,6 +645,16 @@ const BUILTIN_MODELS: &[ModelInfo] = &[
         },
     },
     ModelInfo {
+        id: "deepseek-v4.1-flash-1214",
+        vendor: "deepseek",
+        context_window: 1024000,
+        metadata: Tags {
+            price_in: Some(0.034),
+            price_out: Some(0.6),
+            ..TOOLS
+        },
+    },
+    ModelInfo {
         id: "gpt-daybreak-blue-latest",
         vendor: "openai",
         context_window: 1050000,
@@ -1708,7 +1718,11 @@ const BUILTIN_MODELS: &[ModelInfo] = &[
         id: "hy4-flash",
         vendor: "tencent",
         context_window: 1024000,
-        metadata: TOOLS,
+        metadata: Tags {
+            price_in: Some(0.07),
+            price_out: Some(0.28),
+            ..TOOLS
+        },
     },
     ModelInfo {
         id: "mimo-v2.5",
