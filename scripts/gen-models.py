@@ -94,6 +94,7 @@ MANUAL = {
 # converted at the fixed rate 7.2 CNY/USD and rounded to 4 decimals. Models
 # without a published price are absent (the router falls back to `cost`).
 # Written into `price_in`/`price_out` of each entry on regeneration.
+# hy4-flash, deepseek-v4.1-flash-1214: modelbank.ai (vendor official API price), fetched 2026-12-20
 PRICES = {
     "MiniMax-M2.5": (0.3, 1.2),
     "MiniMax-M2.7": (0.6, 1.8),
@@ -120,6 +121,7 @@ PRICES = {
     "deepseek-v4-flash": (0.3, 1.2),
     "deepseek-v4-flash-vision-exp": (0.3, 1.2),
     "deepseek-v4-pro": (1.32, 3.96),
+    "deepseek-v4.1-flash-1214": (0.034, 0.60),
     "glm-4.5": (0.6, 2.2),
     "glm-4.5-air": (0.2, 1.1),
     "glm-4.5-flash": (0.0, 0.0),
@@ -169,6 +171,7 @@ PRICES = {
     "gpt-6-sol": (2.0, 10.0),
     "gpt-6.1-sol": (2.0, 10.0),
     "gpt-6.1-terra": (1.0, 5.0),
+    "hy4-flash": (0.07, 0.28),
     "mimo-v2.6-flash": (0.14, 0.28),
     "mimo-v2.6-pro": (0.435, 0.87),
     "mimo-v2.6-pro-ultraspeed": (4.35, 8.7),

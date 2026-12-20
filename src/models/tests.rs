@@ -358,6 +358,33 @@ fn model_vendor_and_context_window_agree() {
     }
 }
 
+/// Real list prices for two cheap ids, so the router stops treating
+/// them as unpriced. Source: modelbank.ai (the vendor's official API
+/// price), fetched 2026-12-20; mirrored in `PRICES` in
+/// `scripts/gen-models.py`. The generic `deepseek-v4.1-flash` entry
+/// stays unpriced on purpose — only the `-1214` variant's price was
+/// verified, not `-1017`'s.
+#[test]
+fn modelbank_prices_for_hy4_and_deepseek_flash_1214() {
+    let price = |id: &str| {
+        lookup(id)
+            .and_then(|m| m.metadata.price_in.zip(m.metadata.price_out))
+            .map(|(i, o)| (i, o))
+    };
+    assert_eq!(price("hy4-flash"), Some((0.07, 0.28)));
+    // Gateway-shaped id: the vendor prefix is stripped by the retry.
+    assert_eq!(price("tencent/hy4-flash"), Some((0.07, 0.28)));
+    assert_eq!(price("deepseek-v4.1-flash-1214"), Some((0.034, 0.6)));
+    assert_eq!(
+        price("deepseek/deepseek-v4.1-flash-1214"),
+        Some((0.034, 0.6))
+    );
+    // Unverified sibling variants keep falling back to the generic,
+    // unpriced entry.
+    assert_eq!(price("deepseek-v4.1-flash-1017"), None);
+    assert_eq!(price("deepseek-v4.1-flash"), None);
+}
+
 /// Windows corrected against models.dev during the 2026-10 refresh.
 ///
 /// `claude-sonnet-4-5` is the one that mattered: it was recorded as
