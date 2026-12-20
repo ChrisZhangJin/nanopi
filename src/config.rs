@@ -197,6 +197,11 @@ pub struct Config {
     #[serde(default)]
     pub session: SessionSection,
 
+    /// `[compaction]`: automatic compaction policy. Read the resolved
+    /// switch through [`Config::auto_compact`].
+    #[serde(default)]
+    pub compaction: CompactionSection,
+
     /// `[watchdog]`: thresholds of the deterministic agent watchdog
     /// (design §3.2). Every key optional; field-level merge.
     #[serde(default)]
@@ -255,7 +260,9 @@ pub struct OrchestratorSection {
     pub thinking: Option<String>,
     /// Auto's uniform exploration rate in [0,1]; unset means 0.05, 0 disables.
     pub auto_explore: Option<f64>,
-    /// Auto worker choice: `"scored"` (default) or `"random"` (uniform shuffle).
+    /// Deprecated and ignored (was `"scored"` or `"random"`): Auto only
+    /// ever uses Thompson sampling (design §12.5). Kept so old configs
+    /// still load; [`warn_deprecated_once`] says so at startup.
     pub auto_strategy: Option<String>,
     /// Migration marker: keep the original top-level inputs live.
     pub legacy_compat: bool,
@@ -391,9 +398,19 @@ pub struct ExperimentalConfig {
     /// [`Self::orchestrator_enabled`] rather than unwrapping here, so
     /// the default lives in exactly one place.
     pub orchestrator: Option<bool>,
+    /// ISSUE #5 experiment: compact a quiet TUI session after this many
+    /// seconds without activity. Absent (default) or 0 = off.
+    pub idle_compact_after_secs: Option<u64>,
 }
 
 impl ExperimentalConfig {
+    /// Idle compaction delay; `None` when the experiment is off.
+    pub fn idle_compact_after(&self) -> Option<std::time::Duration> {
+        self.idle_compact_after_secs
+            .filter(|&s| s > 0)
+            .map(std::time::Duration::from_secs)
+    }
+
     /// Whether orchestrator mode is on, resolving an absent key to
     /// [`DEFAULT_ORCHESTRATOR`].
     pub fn orchestrator_enabled(&self) -> bool {
@@ -520,6 +537,40 @@ impl SessionSection {
         SessionConfig {
             keep_days: self.keep_days.unwrap_or(d.keep_days),
             max_total_mb: self.max_total_mb.unwrap_or(d.max_total_mb),
+        }
+    }
+}
+
+/// `[compaction]` as written in a config file; every key optional and
+/// merged field by field.
+///
+/// ```toml
+/// [compaction]
+/// auto_compact = false   # only threshold safety compaction and /compact
+/// resume_min_tokens = 128000  # resume / model-switch pass only above this
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct CompactionSection {
+    /// Default on: resume / model-switch eligibility checks (and idle
+    /// compaction when `[experimental] idle_compact_after_secs` is set).
+    /// Off: the original behavior — near-window safety compaction and
+    /// manual `/compact` only.
+    pub auto_compact: Option<bool>,
+    /// Estimated context tokens below which a resume / model-switch pass
+    /// is skipped (`below-size`). Near-window safety compaction ignores
+    /// it. Default [`DEFAULT_RESUME_MIN_TOKENS`].
+    pub resume_min_tokens: Option<u64>,
+}
+
+/// Default `[compaction] resume_min_tokens`.
+pub const DEFAULT_RESUME_MIN_TOKENS: u64 = 128_000;
+
+impl CompactionSection {
+    fn merge(a: Self, b: Self) -> Self {
+        Self {
+            auto_compact: b.auto_compact.or(a.auto_compact),
+            resume_min_tokens: b.resume_min_tokens.or(a.resume_min_tokens),
         }
     }
 }
@@ -965,14 +1016,6 @@ impl Config {
             .unwrap_or(crate::worker_routing::DEFAULT_AUTO_EXPLORE)
     }
 
-    /// `[orchestrator] auto_strategy`, default `"scored"` (validated at load).
-    pub fn auto_strategy(&self) -> &str {
-        self.orchestrator
-            .as_ref()
-            .and_then(|o| o.auto_strategy.as_deref())
-            .unwrap_or("scored")
-    }
-
     /// Effective global tool execution mode: the merged value, or
     /// `ToolExecMode::default()` (parallel) when no layer set it.
     pub fn tool_exec_mode(&self) -> ToolExecMode {
@@ -988,6 +1031,18 @@ impl Config {
     /// filled in.
     pub fn session_config(&self) -> SessionConfig {
         self.session.resolve()
+    }
+
+    /// Effective `[compaction] auto_compact` (default true).
+    pub fn auto_compact(&self) -> bool {
+        self.compaction.auto_compact.unwrap_or(true)
+    }
+
+    /// Effective `[compaction] resume_min_tokens` (default 128 000).
+    pub fn resume_min_tokens(&self) -> u64 {
+        self.compaction
+            .resume_min_tokens
+            .unwrap_or(DEFAULT_RESUME_MIN_TOKENS)
     }
 
     /// Effective `[watchdog]` policy after merging, defaults filled in.
@@ -1024,6 +1079,36 @@ pub fn load_config_from(global_path: Option<&Path>, cwd: &Path) -> Result<Config
 /// Read the saved profile without applying project overrides.
 pub(crate) fn load_profile_config(path: &Path) -> Result<Config, ConfigError> {
     load_config_layers(Some(path), None)
+}
+
+/// Warnings for keys that still parse but are ignored (design §12.5).
+/// Only `[orchestrator] auto_strategy` today: Auto always uses Thompson
+/// sampling, so any old value loads fine and is dropped with a note.
+pub fn deprecation_warnings(cfg: &Config) -> Vec<String> {
+    cfg.orchestrator
+        .as_ref()
+        .and_then(|o| o.auto_strategy.as_deref())
+        .map(|v| {
+            format!(
+                "[orchestrator] auto_strategy = \"{v}\" is deprecated and ignored; \
+                 Auto always uses Thompson sampling"
+            )
+        })
+        .into_iter()
+        .collect()
+}
+
+/// Print [`deprecation_warnings`] at most once per process — a startup
+/// notice, never an error: the old value loads and changes nothing.
+pub fn warn_deprecated_once(cfg: &Config) {
+    static SHOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let warnings = deprecation_warnings(cfg);
+    if warnings.is_empty() || SHOWN.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    for warning in warnings {
+        crate::note!("nanopi: {warning}");
+    }
 }
 
 fn load_config_layers(
@@ -1069,6 +1154,8 @@ fn load_config_layers(
             (e, _) => e,
         })?;
 
+    warn_deprecated_once(&merged);
+
     Ok(merged)
 }
 
@@ -1098,11 +1185,6 @@ fn check_account_placement(cfg: &Config, path: &Path, project: bool) -> Result<(
         .is_some_and(|v| !(0.0..=1.0).contains(&v))
     {
         Some("[orchestrator] auto_explore must be between 0 and 1")
-    } else if orchestrator
-        .and_then(|o| o.auto_strategy.as_deref())
-        .is_some_and(|v| v != "scored" && v != "random")
-    {
-        Some("[orchestrator] auto_strategy must be \"scored\" or \"random\"")
     } else if cfg.misplaced_accounts {
         Some("account definitions belong in the global accounts.toml, not config.toml")
     } else if project && !cfg.disabled_models.is_empty() {
@@ -1330,6 +1412,7 @@ fn merge(a: Config, b: Config) -> Config {
         // Same field-level merge as `[agent]`.
         session: SessionSection::merge(a.session, b.session),
         watchdog: WatchdogSection::merge(a.watchdog, b.watchdog),
+        compaction: CompactionSection::merge(a.compaction, b.compaction),
         // Field-level, not section-level: an `Option` per key means a
         // project value wins whenever the key is PRESENT, including
         // when it happens to equal the built-in default. A
@@ -1338,6 +1421,10 @@ fn merge(a: Config, b: Config) -> Config {
         // default.
         experimental: ExperimentalConfig {
             orchestrator: b.experimental.orchestrator.or(a.experimental.orchestrator),
+            idle_compact_after_secs: b
+                .experimental
+                .idle_compact_after_secs
+                .or(a.experimental.idle_compact_after_secs),
         },
         // NOT project-wins like the rest: a project may only tighten.
         sudo: crate::sudo::SudoConfig::merge(a.sudo, b.sudo),

@@ -1,6 +1,19 @@
 //! The provider/tool round loop of a turn (`run_iterations`).
 
 use super::*;
+use crate::agent::compact_metrics::{self as metrics, RoundMetrics};
+
+// Some adapters report counts in Done; OpenAI may send a later usage chunk.
+fn merge_round_usage(mut usage: Usage, early: Option<&Usage>) -> Usage {
+    if let Some(early) = early {
+        usage.input_tokens = usage.input_tokens.max(early.input_tokens);
+        usage.output_tokens = usage.output_tokens.max(early.output_tokens);
+        usage.cache_read_tokens = usage.cache_read_tokens.max(early.cache_read_tokens);
+        usage.cache_write_tokens = usage.cache_write_tokens.max(early.cache_write_tokens);
+        usage.cache_sample = usage.cache_sample.or(early.cache_sample);
+    }
+    usage
+}
 
 impl Agent {
     /// One turn's provider/tool rounds: stream a reply, run its tool calls,
@@ -25,6 +38,7 @@ impl Agent {
         submission: &mut Option<ChatSubmission>,
         turn_tokens: &mut u64,
         follow_up_queue: &mut Vec<String>,
+        mut continuation: Option<&mut Vec<RoundMetrics>>,
     ) -> Result<bool, AgentError> {
         let withdrawn = || chat.is_some_and(ChatCommit::withdrawn);
         // Tripwire for "stuck retrying the same failing tool_call" —
@@ -220,15 +234,33 @@ impl Agent {
                 context.push_user_text(effective_msg.clone());
                 context
             });
-            let (mut cancelled, stream_result, mut calls, done, assistant_text) =
-                Box::pin(stream_one_round(
-                    self.provider.as_ref(),
-                    request_context.as_ref().unwrap_or(&self.context),
-                    tx,
-                    cancel.as_ref(),
-                    submission.take(),
-                ))
-                .await?;
+            let request_context = request_context.as_ref().unwrap_or(&self.context);
+            let round_measure = continuation
+                .as_ref()
+                .map(|_| (request_context.estimate_chars(), std::time::Instant::now()));
+            let response = Box::pin(stream_one_round(
+                self.provider.as_ref(),
+                request_context,
+                tx,
+                cancel.as_ref(),
+                submission.take(),
+            ))
+            .await;
+            if let (Some(rounds), Some((prompt_chars, started))) =
+                (continuation.as_deref_mut(), round_measure)
+            {
+                let usage = response.as_ref().ok().and_then(|(_, result, _, done, _)| {
+                    let early = done.as_ref().map(|(_, usage)| usage);
+                    let usage = result.as_ref().ok().or(early)?;
+                    metrics::observed_usage(&merge_round_usage(usage.clone(), early))
+                });
+                rounds.push(RoundMetrics {
+                    prompt_chars,
+                    elapsed_ms: metrics::elapsed_ms(started),
+                    usage,
+                });
+            }
+            let (mut cancelled, stream_result, mut calls, done, assistant_text) = response?;
             let round_req = crate::agent::worker_timeline::take_completed_request();
 
             if let Err(error) = &stream_result {
@@ -319,14 +351,7 @@ impl Agent {
             let final_usage = stream_result.map_err(AgentError::Provider)?;
             // OpenAI may send usage in a separate chunk after finish_reason.
             // Preserve usage from Done for adapters that only report it there.
-            let mut usage = final_usage;
-            if let Some((_, early)) = &done {
-                usage.input_tokens = usage.input_tokens.max(early.input_tokens);
-                usage.output_tokens = usage.output_tokens.max(early.output_tokens);
-                usage.cache_read_tokens = usage.cache_read_tokens.max(early.cache_read_tokens);
-                usage.cache_write_tokens = usage.cache_write_tokens.max(early.cache_write_tokens);
-                usage.cache_sample = usage.cache_sample.or(early.cache_sample);
-            }
+            let usage = merge_round_usage(final_usage, done.as_ref().map(|(_, early)| early));
             self.usage_total.add(&usage);
             if usage.cache_sample.is_some() {
                 // Worker processes only: the running per-worker cache total.

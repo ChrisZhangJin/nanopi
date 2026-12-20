@@ -313,6 +313,8 @@ async fn execute_tool_calls_blocked_by_hook_returns_error_result() {
         event_subscribers: Default::default(),
         prompt_overrides: crate::agent::prompt_override::PromptOverrides::default(),
         system_base: None,
+        compact_gate: crate::agent::loop_::compact_gate::CompactGate::new(),
+        personality: None,
     };
 
     let (tx, mut rx) = mpsc::channel::<AgentEvent>(16);
@@ -383,6 +385,8 @@ fn ask_user_agent(dir: &Path) -> (Agent, crate::tool::ask_user::AskUserReceiver)
         event_subscribers: Default::default(),
         prompt_overrides: crate::agent::prompt_override::PromptOverrides::default(),
         system_base: None,
+        compact_gate: crate::agent::loop_::compact_gate::CompactGate::new(),
+        personality: None,
     };
     (agent, rx)
 }
@@ -598,6 +602,8 @@ async fn tool_execution_end_hook_receives_input_and_response() {
         event_subscribers: Default::default(),
         prompt_overrides: crate::agent::prompt_override::PromptOverrides::default(),
         system_base: None,
+        compact_gate: crate::agent::loop_::compact_gate::CompactGate::new(),
+        personality: None,
     };
 
     let (tx, mut rx) = mpsc::channel::<AgentEvent>(16);
@@ -694,6 +700,8 @@ async fn tool_execution_end_hook_can_transform_result() {
         event_subscribers: Default::default(),
         prompt_overrides: crate::agent::prompt_override::PromptOverrides::default(),
         system_base: None,
+        compact_gate: crate::agent::loop_::compact_gate::CompactGate::new(),
+        personality: None,
     };
 
     let (tx, mut rx) = mpsc::channel::<AgentEvent>(16);
@@ -840,6 +848,8 @@ async fn a_turn_delivers_every_event_it_can_reach() {
         event_subscribers: subs,
         prompt_overrides: crate::agent::prompt_override::PromptOverrides::default(),
         system_base: None,
+        compact_gate: crate::agent::loop_::compact_gate::CompactGate::new(),
+        personality: None,
     };
 
     let (tx, _rx) = mpsc::channel::<AgentEvent>(64);
@@ -901,51 +911,12 @@ async fn compaction_delivers_both_of_its_events() {
         handler: recorder.clone(),
     }]);
 
-    let dir = tmp();
-    let session_path = dir.join("compaction-events.jsonl");
-    std::fs::write(&session_path, "").unwrap();
-
-    let mut agent = Agent {
-        context: Context::default(),
-        provider: Box::new(FakeProvider {
-            response: "summary".into(),
-        }),
-        registry: ToolRegistry::standard(),
-        session_path,
-        session_id: uuid::v7().to_string(),
-        cwd: dir.clone(),
-        permission: PermissionGate::from_cli(false, None),
-        hooks: HooksConfig::default(),
-        model: String::new(),
-        base_url: String::new(),
-        api_key: String::new(),
-        usage_total: Usage::default(),
-        main_usage: Default::default(),
-        limits: Default::default(),
-        turn_count: 0,
-        skills: Vec::new(),
-        no_context_files: false,
-        pending_follow_ups: Default::default(),
-        tool_exec_mode: crate::config::ToolExecMode::default(),
-        tool_exec_overrides: Default::default(),
-        plugin_commands: Vec::new(),
-        plugin_grants: Vec::new(),
-        event_subscribers: subs,
-        prompt_overrides: crate::agent::prompt_override::PromptOverrides::default(),
-        system_base: None,
-    };
-    // Enough tail that find_compact_boundary actually cuts —
-    // otherwise `compact` returns None, the function returns before
-    // the SessionCompact site, and the test would be asserting the
-    // wrong thing. Same sizing as compact_now_emits_start_and_end.
-    let big = "x".repeat(10_000 * crate::agent::compact::CHARS_PER_TOKEN_ESTIMATE);
-    for i in 1..=10 {
-        agent.context.push_user_text(format!("u{i}-{big}"));
-        agent.context.push_assistant_text(format!("a{i}-{big}"));
-    }
+    let (mut agent, dir) = agent_for_compact_test("summary");
+    agent.event_subscribers = subs;
+    seed_compaction_history(&mut agent);
 
     let (tx, _rx) = mpsc::channel::<AgentEvent>(64);
-    agent.compact_now(Some(&tx), "manual").await;
+    assert!(agent.compact_now(Some(&tx), "manual").await);
 
     let seen = recorder.seen.lock().unwrap().clone();
     assert!(
@@ -1091,6 +1062,8 @@ async fn message_end_delivers_the_assistant_text_to_subscribers() {
         event_subscribers: subs,
         prompt_overrides: crate::agent::prompt_override::PromptOverrides::default(),
         system_base: None,
+        compact_gate: crate::agent::loop_::compact_gate::CompactGate::new(),
+        personality: None,
     };
 
     let (tx, _rx) = mpsc::channel::<AgentEvent>(64);
@@ -1326,6 +1299,8 @@ async fn a_blocking_hook_still_delivers_the_event_to_subscribers() {
             event_subscribers: subs,
             prompt_overrides: crate::agent::prompt_override::PromptOverrides::default(),
             system_base: None,
+            compact_gate: crate::agent::loop_::compact_gate::CompactGate::new(),
+            personality: None,
         };
 
         let (tx, _rx) = mpsc::channel::<AgentEvent>(64);
@@ -1406,6 +1381,8 @@ async fn a_refused_prompt_is_not_double_bracketed() {
         event_subscribers: Default::default(),
         prompt_overrides: crate::agent::prompt_override::PromptOverrides::default(),
         system_base: None,
+        compact_gate: crate::agent::loop_::compact_gate::CompactGate::new(),
+        personality: None,
     };
 
     let (tx, mut rx) = mpsc::channel::<AgentEvent>(64);
@@ -1486,6 +1463,8 @@ async fn before_agent_start_hook_can_transform_prompt() {
         event_subscribers: Default::default(),
         prompt_overrides: crate::agent::prompt_override::PromptOverrides::default(),
         system_base: None,
+        compact_gate: crate::agent::loop_::compact_gate::CompactGate::new(),
+        personality: None,
     };
 
     let (tx, _rx) = mpsc::channel::<AgentEvent>(64);
@@ -1588,6 +1567,8 @@ async fn before_agent_start_output_feeds_input() {
         event_subscribers: Default::default(),
         prompt_overrides: crate::agent::prompt_override::PromptOverrides::default(),
         system_base: None,
+        compact_gate: crate::agent::loop_::compact_gate::CompactGate::new(),
+        personality: None,
     };
 
     let (tx, _rx) = mpsc::channel::<AgentEvent>(64);
@@ -1659,6 +1640,8 @@ async fn sequential_cancel_interrupts_and_keeps_completed_results() {
         event_subscribers: Default::default(),
         prompt_overrides: crate::agent::prompt_override::PromptOverrides::default(),
         system_base: None,
+        compact_gate: crate::agent::loop_::compact_gate::CompactGate::new(),
+        personality: None,
     };
 
     let ct = tokio_util::sync::CancellationToken::new();
@@ -1795,6 +1778,8 @@ async fn cancelled_parallel_batch_writes_one_result_per_call() {
             event_subscribers: Default::default(),
             prompt_overrides: crate::agent::prompt_override::PromptOverrides::default(),
             system_base: None,
+            compact_gate: crate::agent::loop_::compact_gate::CompactGate::new(),
+            personality: None,
         };
 
         let ct = tokio_util::sync::CancellationToken::new();
@@ -1900,6 +1885,8 @@ async fn cancelled_turn_keeps_pending_steers_as_follow_ups() {
         event_subscribers: Default::default(),
         prompt_overrides: crate::agent::prompt_override::PromptOverrides::default(),
         system_base: None,
+        compact_gate: crate::agent::loop_::compact_gate::CompactGate::new(),
+        personality: None,
     };
 
     // Two messages buffered and a token already cancelled, so
@@ -1972,6 +1959,8 @@ async fn execute_tool_calls_unknown_tool_yields_error_result() {
         event_subscribers: Default::default(),
         prompt_overrides: crate::agent::prompt_override::PromptOverrides::default(),
         system_base: None,
+        compact_gate: crate::agent::loop_::compact_gate::CompactGate::new(),
+        personality: None,
     };
     let (tx, _rx) = mpsc::channel::<AgentEvent>(16);
     agent
@@ -2057,6 +2046,8 @@ async fn run_turn_cancel_drops_stream_and_marks_context_aborted() {
         event_subscribers: Default::default(),
         prompt_overrides: crate::agent::prompt_override::PromptOverrides::default(),
         system_base: None,
+        compact_gate: crate::agent::loop_::compact_gate::CompactGate::new(),
+        personality: None,
     };
 
     let (tx, _rx) = mpsc::channel::<AgentEvent>(16);
@@ -2165,7 +2156,7 @@ fn context_has_tools_field() {
 fn agent_for_compact_test(response: &str) -> (Agent, crate::ScratchPath) {
     let dir = tmp();
     let session_path = dir.join("session.jsonl");
-    std::fs::write(&session_path, "").unwrap();
+    let (header, _) = session::open_or_create_at(&session_path, &dir, "", "").unwrap();
     let agent = Agent {
         context: Context::default(),
         provider: Box::new(FakeProvider {
@@ -2173,7 +2164,7 @@ fn agent_for_compact_test(response: &str) -> (Agent, crate::ScratchPath) {
         }),
         registry: ToolRegistry::standard(),
         session_path,
-        session_id: uuid::v7().to_string(),
+        session_id: header.id,
         cwd: dir.clone(),
         permission: PermissionGate::from_cli(false, None),
         hooks: HooksConfig::default(),
@@ -2194,21 +2185,41 @@ fn agent_for_compact_test(response: &str) -> (Agent, crate::ScratchPath) {
         event_subscribers: Default::default(),
         prompt_overrides: crate::agent::prompt_override::PromptOverrides::default(),
         system_base: None,
+        compact_gate: crate::agent::loop_::compact_gate::CompactGate::new(),
+        personality: None,
     };
     (agent, dir)
+}
+
+fn append_compaction_message(agent: &Agent, role: &str, content: String) {
+    session::append_entry(
+        &agent.session_path,
+        &SessionEntry::Message {
+            id: uuid::v7().to_string(),
+            timestamp: time::now_iso8601(),
+            role: role.into(),
+            content,
+        },
+    )
+    .unwrap();
+}
+
+fn reload_compaction_context(agent: &mut Agent) {
+    agent.context = Agent::load_session(&agent.session_path, &agent.cwd)
+        .unwrap()
+        .context;
+}
+
+fn seed_compaction_history(agent: &mut Agent) {
+    append_compaction_message(agent, "user", "older request ".repeat(100));
+    append_compaction_message(agent, "assistant", "x".repeat(80_000));
+    reload_compaction_context(agent);
 }
 
 #[tokio::test]
 async fn compact_now_emits_start_and_end_when_tx_provided() {
     let (mut agent, dir) = agent_for_compact_test("SUMMARY");
-    // Populate enough messages that find_compact_boundary succeeds
-    // — need > KEEP_RECENT_TOKENS worth of tail so the algorithm
-    // actually cuts. Each message is ~10k tokens.
-    let big = "x".repeat(10_000 * crate::agent::compact::CHARS_PER_TOKEN_ESTIMATE);
-    for i in 1..=10 {
-        agent.context.push_user_text(format!("u{i}-{big}"));
-        agent.context.push_assistant_text(format!("a{i}-{big}"));
-    }
+    seed_compaction_history(&mut agent);
 
     let (tx, mut rx) = mpsc::channel::<AgentEvent>(16);
     agent.compact_now(Some(&tx), "threshold").await;
@@ -2359,6 +2370,8 @@ async fn empty_stream_without_done_surfaces_error() {
         event_subscribers: Default::default(),
         prompt_overrides: crate::agent::prompt_override::PromptOverrides::default(),
         system_base: None,
+        compact_gate: crate::agent::loop_::compact_gate::CompactGate::new(),
+        personality: None,
     };
 
     let (tx, mut rx) = mpsc::channel::<AgentEvent>(16);
@@ -2453,6 +2466,8 @@ async fn no_hooks_disables_session_start_and_end() {
         event_subscribers: Default::default(),
         prompt_overrides: crate::agent::prompt_override::PromptOverrides::default(),
         system_base: None,
+        compact_gate: crate::agent::loop_::compact_gate::CompactGate::new(),
+        personality: None,
     };
     agent.fire_session_start("startup").await;
     agent.fire_session_shutdown("quit").await;
@@ -2525,6 +2540,8 @@ async fn session_start_payload_carries_reason_and_real_session_id() {
         event_subscribers: Default::default(),
         prompt_overrides: crate::agent::prompt_override::PromptOverrides::default(),
         system_base: None,
+        compact_gate: crate::agent::loop_::compact_gate::CompactGate::new(),
+        personality: None,
     };
     agent.fire_session_start("startup").await;
 
@@ -2560,13 +2577,9 @@ async fn compact_now_session_hooks_carry_real_session_id_not_reason() {
     agent.hooks.session_before_compact = vec![hook_cfg];
     let session_id = agent.session_id.clone();
 
-    let big = "x".repeat(10_000 * crate::agent::compact::CHARS_PER_TOKEN_ESTIMATE);
-    for i in 1..=10 {
-        agent.context.push_user_text(format!("u{i}-{big}"));
-        agent.context.push_assistant_text(format!("a{i}-{big}"));
-    }
+    seed_compaction_history(&mut agent);
 
-    agent.compact_now(None, "threshold").await;
+    assert!(agent.compact_now(None, "threshold").await);
 
     let text = std::fs::read_to_string(&out).unwrap();
     let payload: serde_json::Value = serde_json::from_str(&text).unwrap();
@@ -2601,15 +2614,23 @@ async fn compact_now_reports_false_when_there_is_nothing_to_compact() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[tokio::test]
+async fn compact_now_reports_false_and_does_not_append_on_blank_summary() {
+    let (mut agent, _dir) = agent_for_compact_test("\n  ");
+    seed_compaction_history(&mut agent);
+    let before = serde_json::to_vec(&agent.context).unwrap();
+    let session_before = std::fs::read(&agent.session_path).unwrap();
+
+    assert!(!agent.compact_now(None, "manual").await);
+    assert_eq!(serde_json::to_vec(&agent.context).unwrap(), before);
+    assert_eq!(std::fs::read(&agent.session_path).unwrap(), session_before);
+}
+
 /// And the inverse, so the flag isn't just wired to `false`.
 #[tokio::test]
 async fn compact_now_reports_true_when_a_pass_actually_runs() {
     let (mut agent, dir) = agent_for_compact_test("SUMMARY");
-    let big = "x".repeat(10_000 * crate::agent::compact::CHARS_PER_TOKEN_ESTIMATE);
-    for i in 1..=10 {
-        agent.context.push_user_text(format!("u{i}-{big}"));
-        agent.context.push_assistant_text(format!("a{i}-{big}"));
-    }
+    seed_compaction_history(&mut agent);
     let before = agent.context.estimate_chars();
 
     let ran = agent.compact_now(None, "manual").await;
@@ -2620,6 +2641,166 @@ async fn compact_now_reports_true_when_a_pass_actually_runs() {
         "a real pass must shrink the context"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn checkpoint_commit_reloads_and_preserves_raw_tool_tail_and_forks() {
+    let _home = crate::TempNanopiHome::new();
+    let (mut agent, dir) = agent_for_compact_test("## Goal\nResume work\n## Constraints\n- Keep evidence\n## Progress\n### Done\n- [x] Tried once\n## Next Steps\n1. Review the failure");
+    append_compaction_message(&agent, "user", "older request".repeat(100));
+    use std::io::Write;
+    writeln!(std::fs::OpenOptions::new()
+        .append(true)
+        .open(&agent.session_path)
+        .unwrap())
+    .unwrap();
+    append_compaction_message(&agent, "assistant", "x".repeat(80_000));
+    for entry in [
+        SessionEntry::ToolCall {
+            id: "retained-call".into(),
+            timestamp: time::now_iso8601(),
+            tool_name: "read".into(),
+            arguments: json!({"path": "evidence"}),
+        },
+        SessionEntry::ToolResult {
+            tool_call_id: "retained-call".into(),
+            timestamp: time::now_iso8601(),
+            content: "raw failure".into(),
+            is_error: true,
+            images: vec![],
+        },
+    ] {
+        session::append_entry(&agent.session_path, &entry).unwrap();
+    }
+    reload_compaction_context(&mut agent);
+    let raw_before = std::fs::read(&agent.session_path).unwrap();
+    let tool_tail = serde_json::to_value(&agent.context.messages[1..]).unwrap();
+    assert!(agent.compact_now(None, "manual").await);
+    assert!(std::fs::read(&agent.session_path)
+        .unwrap()
+        .starts_with(&raw_before));
+    assert_eq!(
+        serde_json::to_value(&agent.context.messages[1..]).unwrap(),
+        tool_tail
+    );
+    let (_, entries) = session::read_session(&agent.session_path).unwrap();
+    let SessionEntry::Checkpoint {
+        cut_index,
+        payload: Some(payload),
+        ..
+    } = entries.last().unwrap()
+    else {
+        panic!("missing committed checkpoint")
+    };
+    assert_eq!(*cut_index, 4);
+    assert!(payload.state.is_complete());
+    assert_eq!(payload.state.original_message_refs, [2].into());
+    assert_eq!(payload.state.next_steps, ["Review the failure"]);
+    assert!(
+        matches!(&entries[3], SessionEntry::ToolResult { tool_call_id, content, is_error: true, .. } if tool_call_id == "retained-call" && content == "raw failure")
+    );
+    let live = serde_json::to_value(&agent.context.messages).unwrap();
+    assert_eq!(
+        serde_json::to_value(
+            Agent::load_session(&agent.session_path, &dir)
+                .unwrap()
+                .context
+                .messages
+        )
+        .unwrap(),
+        live
+    );
+
+    let (early, _, _) = session::fork_session_at(&dir, &agent.session_path, 4).unwrap();
+    let early = Agent::load_session(&early, &dir).unwrap();
+    assert!(!early
+        .context
+        .flatten_range(0, 1)
+        .contains("Model-generated"));
+    let (late, _) = session::fork_session_with_id(&dir, &agent.session_path, None).unwrap();
+    let (_, entries) = session::read_session(&late).unwrap();
+    assert!(matches!(
+        entries.last(),
+        Some(SessionEntry::Checkpoint { cut_index: 3, .. })
+    ));
+    assert_eq!(
+        serde_json::to_value(Agent::load_session(&late, &dir).unwrap().context.messages).unwrap(),
+        live
+    );
+
+    // A syntactically valid but damaged payload, an old marker and an
+    // invalid anchor must all be inert, including across assistant blocks.
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&agent.session_path)
+        .unwrap();
+    writeln!(
+        file,
+        "{}",
+        json!({"type":"checkpoint", "cut_index":{}, "replaced_count":1, "payload":42})
+    )
+    .unwrap();
+    writeln!(
+        file,
+        "{}",
+        json!({"type":"checkpoint", "cut_index":4, "replaced_count":1})
+    )
+    .unwrap();
+    writeln!(
+        file,
+        "{}",
+        json!({"type":"checkpoint", "cut_index":6, "replaced_count":1, "payload":payload})
+    )
+    .unwrap();
+    drop(file);
+    append_compaction_message(&agent, "user", "after damaged checkpoint".into());
+    reload_compaction_context(&mut agent);
+    assert_eq!(
+        serde_json::to_value(&agent.context.messages[..3]).unwrap(),
+        live
+    );
+    assert!(agent
+        .context
+        .flatten_range(3, 4)
+        .contains("after damaged checkpoint"));
+}
+
+#[tokio::test]
+async fn checkpoint_commit_failure_keeps_previous_checkpoint_and_live_messages() {
+    let (mut agent, dir) = agent_for_compact_test("## Goal\nFirst checkpoint");
+    seed_compaction_history(&mut agent);
+    assert!(agent.compact_now(None, "manual").await);
+    append_compaction_message(&agent, "user", "new request".into());
+    append_compaction_message(&agent, "assistant", "y".repeat(80_000));
+    reload_compaction_context(&mut agent);
+    agent.provider = Box::new(FakeProvider {
+        response: "## Goal\nCandidate only".into(),
+    });
+    let live = serde_json::to_value(&agent.context.messages).unwrap();
+    let bytes = std::fs::read(&agent.session_path).unwrap();
+    let (tx, mut rx) = mpsc::channel(16);
+    let mut attempted = false;
+    assert!(
+        !agent
+            .compact_now_with_commit(Some(&tx), "manual", |path, snapshot, entry| {
+                session::commit_checkpoint_with(path, snapshot, entry, |_, pending| {
+                    attempted = true;
+                    assert!(pending.starts_with(&bytes));
+                    assert!(String::from_utf8_lossy(pending).contains("Candidate only"));
+                    Err(std::io::Error::other("injected atomic replace failure"))
+                })
+            })
+            .await
+    );
+    assert!(attempted);
+    assert!(rx.try_recv().is_err());
+    assert_eq!(std::fs::read(&agent.session_path).unwrap(), bytes);
+    assert_eq!(serde_json::to_value(&agent.context.messages).unwrap(), live);
+    let resumed = Agent::load_session(&agent.session_path, &dir).unwrap();
+    assert_eq!(
+        serde_json::to_value(&resumed.context.messages).unwrap(),
+        live
+    );
 }
 
 /// The hook pair must be balanced. A `session_before_compact` with
@@ -3362,6 +3543,8 @@ async fn a_round_that_produces_nothing_errors_even_after_earlier_text() {
         event_subscribers: Default::default(),
         prompt_overrides: crate::agent::prompt_override::PromptOverrides::default(),
         system_base: None,
+        compact_gate: crate::agent::loop_::compact_gate::CompactGate::new(),
+        personality: None,
     };
     let (tx, mut rx) = mpsc::channel::<AgentEvent>(64);
     let drain = tokio::spawn(async move {
@@ -3514,6 +3697,8 @@ async fn session_assistant_messages_are_per_iteration_not_cumulative() {
         event_subscribers: Default::default(),
         prompt_overrides: crate::agent::prompt_override::PromptOverrides::default(),
         system_base: None,
+        compact_gate: crate::agent::loop_::compact_gate::CompactGate::new(),
+        personality: None,
     };
 
     let (tx, mut rx) = mpsc::channel::<AgentEvent>(64);
@@ -3659,6 +3844,8 @@ async fn execute_tool_calls_runs_in_parallel_not_sequence() {
         event_subscribers: Default::default(),
         prompt_overrides: crate::agent::prompt_override::PromptOverrides::default(),
         system_base: None,
+        compact_gate: crate::agent::loop_::compact_gate::CompactGate::new(),
+        personality: None,
     };
 
     let (tx, mut rx) = mpsc::channel::<AgentEvent>(64);
@@ -3785,6 +3972,8 @@ async fn identical_failing_tool_calls_break_the_loop() {
         event_subscribers: Default::default(),
         prompt_overrides: crate::agent::prompt_override::PromptOverrides::default(),
         system_base: None,
+        compact_gate: crate::agent::loop_::compact_gate::CompactGate::new(),
+        personality: None,
     };
 
     let (tx, mut rx) = mpsc::channel::<AgentEvent>(64);
@@ -3912,6 +4101,8 @@ fn limit_agent(
         event_subscribers: Default::default(),
         prompt_overrides: crate::agent::prompt_override::PromptOverrides::default(),
         system_base: None,
+        compact_gate: crate::agent::loop_::compact_gate::CompactGate::new(),
+        personality: None,
     };
     (agent, calls, dir)
 }
@@ -4110,6 +4301,8 @@ async fn steer_message_injected_as_user_turn() {
         no_context_files: false,
         prompt_overrides: crate::agent::prompt_override::PromptOverrides::default(),
         system_base: None,
+        compact_gate: crate::agent::loop_::compact_gate::CompactGate::new(),
+        personality: None,
         pending_follow_ups: Default::default(),
         tool_exec_mode: crate::config::ToolExecMode::default(),
         tool_exec_overrides: Default::default(),
@@ -4278,6 +4471,8 @@ async fn a_steer_that_misses_its_turn_becomes_a_follow_up() {
         no_context_files: false,
         prompt_overrides: crate::agent::prompt_override::PromptOverrides::default(),
         system_base: None,
+        compact_gate: crate::agent::loop_::compact_gate::CompactGate::new(),
+        personality: None,
         pending_follow_ups: Default::default(),
         tool_exec_mode: crate::config::ToolExecMode::default(),
         tool_exec_overrides: Default::default(),
@@ -4343,6 +4538,8 @@ async fn follow_up_message_populates_pending() {
         no_context_files: false,
         prompt_overrides: crate::agent::prompt_override::PromptOverrides::default(),
         system_base: None,
+        compact_gate: crate::agent::loop_::compact_gate::CompactGate::new(),
+        personality: None,
         pending_follow_ups: Default::default(),
         tool_exec_mode: crate::config::ToolExecMode::default(),
         tool_exec_overrides: Default::default(),
@@ -4412,6 +4609,8 @@ fn concurrency_agent(dir: &std::path::Path, mode: crate::config::ToolExecMode) -
         event_subscribers: Default::default(),
         prompt_overrides: crate::agent::prompt_override::PromptOverrides::default(),
         system_base: None,
+        compact_gate: crate::agent::loop_::compact_gate::CompactGate::new(),
+        personality: None,
     }
 }
 
@@ -5170,6 +5369,8 @@ fn quiet_agent(dir: &crate::ScratchPath, session_path: &std::path::Path) -> Agen
         event_subscribers: Default::default(),
         prompt_overrides: crate::agent::prompt_override::PromptOverrides::default(),
         system_base: None,
+        compact_gate: crate::agent::loop_::compact_gate::CompactGate::new(),
+        personality: None,
     }
 }
 

@@ -378,6 +378,11 @@ impl Agent {
             // why injecting inside `compose_system_prompt` would
             // capture nothing.
             system_base: Some(prompt.clone()),
+            compact_gate: crate::agent::loop_::compact_gate::CompactGate::new(),
+            // Fresh sessions start unset (todo-0.19.1 #7); the TUI's
+            // startup path applies a resumed session's choice right
+            // after construction.
+            personality: None,
             context: Context {
                 system: Some(prompt),
                 messages: Vec::new(),
@@ -478,6 +483,13 @@ impl Agent {
         // invoking them. TUI resume paths were setting this manually;
         // interactive/print `--continue` was not.
         self.context.tools = self.registry.all_specs();
+
+        // `[compaction] resume_min_tokens` for every resume path (TUI,
+        // print, /resume); a broken config keeps the current value.
+        if let Ok(cfg) = crate::config::load_config(&self.cwd) {
+            crate::agent::compact::set_resume_min_tokens(cfg.resume_min_tokens());
+        }
+        self.compact_gate.arm_resume();
 
         // The second of the two Agent construction paths — see
         // `build_fresh`. A dispatch installed in only one of them works

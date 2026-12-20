@@ -330,6 +330,12 @@ pub const TIPS: &[Tip] = &[
         "nanopi -p \"…\" 不进 TUI 只跑一次，适合脚本",
         None,
     ),
+    feat(
+        "F13",
+        "Extra compactions? Set auto_compact = false under [compaction]",
+        "嫌自动压缩多余？在 [compaction] 下设 auto_compact = false",
+        None,
+    ),
 ];
 
 /// First non-empty of (lc_all, lc_messages, lang); "zh*" → Zh else En.

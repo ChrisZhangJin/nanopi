@@ -681,6 +681,8 @@ fn prompt_agent(cwd: &Path, base: &str) -> Agent {
         event_subscribers: Default::default(),
         prompt_overrides: PromptOverrides::default(),
         system_base: None,
+        compact_gate: crate::agent::loop_::compact_gate::CompactGate::new(),
+        personality: None,
     };
     a.set_system_base(base.to_string());
     a
@@ -1190,4 +1192,20 @@ fn when_files_skill_is_injected_for_workers_and_listed_for_orchestrator() {
     assert!(!o.contains("RUSTY BODY"));
     std::fs::remove_dir_all(&cwd).ok();
     std::fs::remove_dir_all(&skill_dir).ok();
+}
+
+/// todo-0.19.1 #7: the composed prompt carries no personality text, so
+/// an unset session keeps the baseline byte-for-byte; a set mode is a
+/// pure suffix on that base (nothing before it changes), and the two
+/// modes produce different prompts.
+#[test]
+fn personality_is_a_pure_suffix_and_absent_when_unset() {
+    use crate::personality::{system_prompt_section, Personality as P};
+    let cwd = tmpdir("personality");
+    let base = compose_system_prompt(&cwd, &tools(), &[], true, &PromptOverrides::default());
+    assert!(!base.contains("Work personality"));
+    let eff = format!("{base}{}", system_prompt_section(P::Efficient));
+    let cau = format!("{base}{}", system_prompt_section(P::Cautious));
+    assert!(eff.starts_with(&base) && cau.starts_with(&base));
+    assert_ne!(eff, cau);
 }

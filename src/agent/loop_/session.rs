@@ -2,127 +2,209 @@
 
 use super::*;
 
+use crate::agent::checkpoint::CheckpointSource;
+use crate::agent::context::{AssistantBlock, ContextMessage, ToolCallBlock};
+use std::collections::BTreeSet;
+
+/// Session line numbers of original records before the retained tail.
+/// Include the evidence already represented by earlier summaries.
+pub(super) fn checkpoint_evidence(entries: &[(u64, SessionEntry)], cut: u64) -> BTreeSet<u64> {
+    entries
+        .iter()
+        .take_while(|(line, _)| *line < cut)
+        .filter_map(|(line, entry)| {
+            matches!(
+                entry,
+                SessionEntry::Message { .. }
+                    | SessionEntry::ToolCall { .. }
+                    | SessionEntry::ToolResult { .. }
+            )
+            .then_some(*line)
+        })
+        .collect()
+}
+
+/// Replay the presentation along with each message's originating line.
+/// Synthetic summaries have no raw line, so cannot be kept-tail anchors.
+pub(super) fn replay_session(entries: &[(u64, SessionEntry)]) -> (Context, Vec<Option<u64>>) {
+    let mut context = Context::default();
+    let mut lines = Vec::new();
+
+    // Assistant turns are written to the JSONL in split form:
+    //   Message(assistant, text)? then ToolCall* then ToolResult*
+    // Anthropic requires a single Assistant message per turn that
+    // holds the text AND the tool_use blocks together, so on replay
+    // we hold the assistant "open" and merge ToolCall entries into
+    // it before flushing. Anything else (User / Tool result /
+    // Compaction / BranchSummary) closes the pending block.
+    let mut pending: Option<(u64, Vec<AssistantBlock>)> = None;
+    let flush = |pending: &mut Option<(u64, Vec<AssistantBlock>)>,
+                 context: &mut Context,
+                 lines: &mut Vec<Option<u64>>| {
+        if let Some((line, blocks)) = pending.take() {
+            context
+                .messages
+                .push(ContextMessage::Assistant { content: blocks });
+            lines.push(Some(line));
+        }
+    };
+
+    for (index, (line, entry)) in entries.iter().enumerate() {
+        match entry {
+            SessionEntry::Message { role, content, .. } => match role.as_str() {
+                "user" => {
+                    flush(&mut pending, &mut context, &mut lines);
+                    context.push_user_text(content);
+                    lines.push(Some(*line));
+                }
+                "assistant" => {
+                    flush(&mut pending, &mut context, &mut lines);
+                    pending = Some((
+                        *line,
+                        vec![AssistantBlock::Text {
+                            text: content.clone(),
+                        }],
+                    ));
+                }
+                _ => {}
+            },
+            SessionEntry::ToolCall {
+                id,
+                tool_name,
+                arguments,
+                ..
+            } => {
+                let (_, blocks) = pending.get_or_insert_with(|| (*line, Vec::new()));
+                blocks.push(AssistantBlock::ToolCall {
+                    call: ToolCallBlock {
+                        id: id.clone(),
+                        name: tool_name.clone(),
+                        arguments: arguments.clone(),
+                    },
+                });
+            }
+            SessionEntry::ToolResult {
+                tool_call_id,
+                content,
+                is_error,
+                images,
+                ..
+            } => {
+                flush(&mut pending, &mut context, &mut lines);
+                context.push_tool_result_with_images(
+                    tool_call_id,
+                    content,
+                    *is_error,
+                    images.clone(),
+                );
+                lines.push(Some(*line));
+            }
+            SessionEntry::Compaction {
+                summary,
+                replaced_count,
+                ..
+            } => {
+                flush(&mut pending, &mut context, &mut lines);
+                let n = (*replaced_count).min(context.messages.len());
+                replace_head(
+                    &mut context,
+                    &mut lines,
+                    n,
+                    format!("{}{summary}", crate::agent::compact::PRIOR_SUMMARY_PREFIX),
+                );
+            }
+            SessionEntry::Checkpoint {
+                cut_index,
+                replaced_count,
+                payload: Some(payload),
+                ..
+            } => {
+                // Validate before flushing: an inert marker must not split
+                // an assistant message from its tool calls.
+                if *replaced_count == 0
+                    || payload.summary.trim().is_empty()
+                    || payload.state.source != Some(CheckpointSource::ModelSummary)
+                    || payload.state.original_message_refs.is_empty()
+                    || payload.state.original_message_refs
+                        != checkpoint_evidence(&entries[..index], *cut_index)
+                {
+                    continue;
+                }
+                let cut = lines
+                    .iter()
+                    .position(|origin| *origin == Some(*cut_index))
+                    .filter(|&i| !matches!(context.messages[i], ContextMessage::Tool { .. }))
+                    .or_else(|| {
+                        pending
+                            .as_ref()
+                            .filter(|(line, _)| line == cut_index)
+                            .map(|_| lines.len())
+                    });
+                if let Some(cut) = cut.filter(|&i| i > 0) {
+                    flush(&mut pending, &mut context, &mut lines);
+                    replace_head(&mut context, &mut lines, cut, payload.presentation());
+                }
+            }
+            SessionEntry::BranchSummary { summary, .. } => {
+                flush(&mut pending, &mut context, &mut lines);
+                // Written by the fork picker's "Summarize branch"
+                // action to carry over what happened on the branch
+                // we abandoned. Replayed at its position (in order),
+                // NOT dropped/inserted like Compaction — it belongs
+                // where the user placed it in the new branch.
+                context.push_user_text(format!(
+                    "[Branch summary from the abandoned line of \
+                        history]\n\n{summary}"
+                ));
+                lines.push(Some(*line));
+            }
+            SessionEntry::ThinkingChange { to, .. } => match to {
+                None => context.thinking = None,
+                Some(level) => {
+                    if let Ok(level) = level.parse() {
+                        context.thinking = Some(level);
+                    }
+                }
+            },
+            _ => {}
+        }
+    }
+    flush(&mut pending, &mut context, &mut lines);
+    (context, lines)
+}
+
+fn replace_head(context: &mut Context, lines: &mut Vec<Option<u64>>, cut: usize, summary: String) {
+    use crate::agent::context::ContentBlock;
+    context.messages.splice(
+        ..cut,
+        [ContextMessage::User {
+            content: vec![ContentBlock::Text { text: summary }],
+        }],
+    );
+    lines.splice(..cut, [None]);
+}
+
 impl Agent {
-    /// Reconstruct an Agent from an existing session JSONL file.
-    /// Replays message entries into the Context so a new turn can build
-    /// on prior history. Used by `--continue` and the v0.6 multi-turn
-    /// TUI.
+    /// Reconstruct the provider-facing context from the session JSONL.
     pub fn load_session(session_path: &Path, cwd: &Path) -> Result<Self, AgentError> {
-        use crate::agent::context::{AssistantBlock, ContentBlock, ContextMessage, ToolCallBlock};
-        let (header, entries) = crate::session::read_session(session_path)?;
-        // Timeline: a child resuming an existing transcript continues the
-        // `call` ordinal above the `tool_call` entries already in it, so a
-        // span's `call` still indexes the right call (design §1.2, §5.3).
-        // A no-op outside a worker.
+        let (header, entries) = session::read_numbered_session(session_path)?;
+        // Keep worker timeline call ordinals based on all raw calls.
         if let Ok(base) = u32::try_from(
             entries
                 .iter()
-                .filter(|entry| matches!(entry, SessionEntry::ToolCall { .. }))
+                .filter(|(_, entry)| matches!(entry, SessionEntry::ToolCall { .. }))
                 .count(),
         ) {
             crate::agent::worker_timeline::set_call_base(base);
         }
-        let mut context = Context::default();
-
-        // Assistant turns are written to the JSONL in split form:
-        //   Message(assistant, text)? then ToolCall* then ToolResult*
-        // Anthropic requires a single Assistant message per turn that
-        // holds the text AND the tool_use blocks together, so on replay
-        // we hold the assistant "open" and merge ToolCall entries into
-        // it before flushing. Anything else (User / Tool result /
-        // Compaction / BranchSummary) closes the pending block.
-        let mut pending: Option<Vec<AssistantBlock>> = None;
-        let flush = |pending: &mut Option<Vec<AssistantBlock>>, context: &mut Context| {
-            if let Some(blocks) = pending.take() {
-                if !blocks.is_empty() {
-                    context
-                        .messages
-                        .push(ContextMessage::Assistant { content: blocks });
-                }
-            }
-        };
-
-        for entry in entries {
-            match entry {
-                SessionEntry::Message { role, content, .. } => match role.as_str() {
-                    "user" => {
-                        flush(&mut pending, &mut context);
-                        context.push_user_text(content);
-                    }
-                    "assistant" => {
-                        flush(&mut pending, &mut context);
-                        pending = Some(vec![AssistantBlock::Text { text: content }]);
-                    }
-                    _ => {}
-                },
-                SessionEntry::ToolCall {
-                    id,
-                    tool_name,
-                    arguments,
-                    ..
-                } => {
-                    let blocks = pending.get_or_insert_with(Vec::new);
-                    blocks.push(AssistantBlock::ToolCall {
-                        call: ToolCallBlock {
-                            id,
-                            name: tool_name,
-                            arguments,
-                        },
-                    });
-                }
-                SessionEntry::ToolResult {
-                    tool_call_id,
-                    content,
-                    is_error,
-                    images,
-                    ..
-                } => {
-                    flush(&mut pending, &mut context);
-                    context.push_tool_result_with_images(tool_call_id, content, is_error, images);
-                }
-                SessionEntry::Compaction {
-                    summary,
-                    replaced_count,
-                    ..
-                } => {
-                    flush(&mut pending, &mut context);
-                    // On replay: the first N messages we've pushed so far
-                    // are the ones that were summarized. Drop them and
-                    // insert the summary at index 0 so the surviving tail
-                    // stays in order.
-                    let n = replaced_count.min(context.messages.len());
-                    context.messages.drain(0..n);
-                    let summary_msg = ContextMessage::User {
-                        content: vec![ContentBlock::Text {
-                            text: format!("[Prior conversation summary]\n\n{summary}"),
-                        }],
-                    };
-                    context.messages.insert(0, summary_msg);
-                }
-                SessionEntry::BranchSummary { summary, .. } => {
-                    flush(&mut pending, &mut context);
-                    // Written by the fork picker's "Summarize branch"
-                    // action to carry over what happened on the branch
-                    // we abandoned. Replayed at its position (in order),
-                    // NOT dropped/inserted like Compaction — it belongs
-                    // where the user placed it in the new branch.
-                    context.push_user_text(format!(
-                        "[Branch summary from the abandoned line of \
-                        history]\n\n{summary}"
-                    ));
-                }
-                SessionEntry::ThinkingChange { to, .. } => match to {
-                    None => context.thinking = None,
-                    Some(level) => {
-                        if let Ok(level) = level.parse() {
-                            context.thinking = Some(level);
-                        }
-                    }
-                },
-                _ => {}
-            }
-        }
-        flush(&mut pending, &mut context);
+        let (mut context, _) = replay_session(&entries);
+        let mut compact_gate = crate::agent::loop_::compact_gate::CompactGate::new();
+        // ISSUE #5: an idle pass already considered (committed, failed or
+        // cancelled) this version before the restart; do not re-request.
+        compact_gate.restore_idle(
+            session::last_idle_compact_version(entries.iter().map(|(_, e)| e)),
+            session::last_local_activity(entries.iter().map(|(_, e)| e)),
+        );
         repair_orphaned_tool_calls(&mut context);
         note_if_session_ended_mid_turn(&context);
         Ok(Self {
@@ -161,6 +243,12 @@ impl Agent {
             // reach the transcript and bake itself into every later
             // `--continue`.
             system_base: None,
+            compact_gate,
+            // `read_numbered_session` replays `PersonalityChange`
+            // entries into the header, so a resumed session loads with
+            // the value in force when it was last used. Old sessions
+            // (and fresh ones) have no switch yet: unset.
+            personality: header.personality,
         })
     }
 

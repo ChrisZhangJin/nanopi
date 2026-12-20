@@ -24,7 +24,10 @@ pub fn build(header: &SessionHeader, entries: &[SessionEntry]) -> String {
     for e in entries {
         match e {
             // Quit bookkeeping for the user (agent-steps §8), not conversation.
-            SessionEntry::Header { .. } | SessionEntry::QuitState { .. } => {}
+            SessionEntry::Header { .. }
+            | SessionEntry::QuitState { .. }
+            | SessionEntry::IdleCompactAttempt { .. }
+            | SessionEntry::Checkpoint { .. } => {}
             SessionEntry::Message {
                 role,
                 content,
@@ -120,6 +123,21 @@ pub fn build(header: &SessionHeader, entries: &[SessionEntry]) -> String {
                     "meta",
                     &format!("compaction ({replaced_count} msgs)"),
                     &html_escape(summary),
+                    Some(timestamp),
+                ));
+            }
+            SessionEntry::PersonalityChange {
+                from,
+                to,
+                timestamp,
+            } => {
+                // Same treatment as the other knob rows: `None` is a
+                // real value ("unset"), never missing data.
+                let show = |v: &Option<String>| v.clone().unwrap_or_else(|| "unset".into());
+                body_html.push_str(&format_turn(
+                    "meta",
+                    "personality",
+                    &html_escape(&format!("{} → {}", show(from), show(to))),
                     Some(timestamp),
                 ));
             }

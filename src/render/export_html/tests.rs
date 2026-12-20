@@ -9,6 +9,7 @@ fn hdr() -> SessionHeader {
         model: "claude-opus-4-7".into(),
         base_url: "https://x".into(),
         name: Some("test-session".into()),
+        personality: None,
     }
 }
 

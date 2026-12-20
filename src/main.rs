@@ -267,7 +267,7 @@ enum Command {
         args: Vec<String>,
     },
     /// Statistics: `tools [--all] [filter]` | `model-response [filter]` |
-    /// `outcomes [filter]` | `backfill-outcomes [dir]` (import finished agent
+    /// `compaction [filter]` | `outcomes [filter]` | `backfill-outcomes [dir]` (import finished agent
     /// archives, default `.nanopi/agents`, into the dispatch outcome store).
     Stats {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
@@ -909,6 +909,7 @@ async fn run(base_move: &mut Option<nanopi::base::Move>) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    apply_auto_compact(&cfg);
 
     let non_interactive = args.print || !std::io::stdin().is_terminal();
     let setup_home = (!non_interactive && !is_agent_mode(&args) && cfg.named_model().is_none())
@@ -957,6 +958,7 @@ async fn run(base_move: &mut Option<nanopi::base::Move>) -> ExitCode {
                 return ExitCode::from(2);
             }
         };
+        apply_auto_compact(&cfg);
     }
 
     let env = |k: &str| std::env::var(k).ok();
@@ -1483,4 +1485,12 @@ mod args_tests {
             );
         }
     }
+}
+
+/// `[compaction] auto_compact` (config.toml) AND the `/settings`
+/// toggle (settings.toml); either one off disables auto-compaction
+/// beyond the near-window safety pass.
+fn apply_auto_compact(cfg: &config::Config) {
+    let settings = nanopi::settings_toml::load().auto_compact.unwrap_or(true);
+    nanopi::agent::compact::set_auto_compact(cfg.auto_compact() && settings);
 }

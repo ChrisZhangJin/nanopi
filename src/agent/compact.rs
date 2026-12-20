@@ -6,15 +6,14 @@
 //! before that via a one-shot LLM call, replace the summarized range
 //! with a single "[Prior conversation summary]" user message.
 //!
-//! Fallback: if the LLM call fails or returns empty, replace the range
-//! with a plain "[N earlier messages truncated]" placeholder. The
-//! conversation continues; nothing errors up.
+//! If summarization fails or returns empty, leave the context unchanged.
 
 use tokio::sync::mpsc;
 
+use crate::agent::checkpoint::WorkCheckpoint;
 use crate::agent::context::{AssistantBlock, ContentBlock, Context, ContextMessage};
 use crate::agent::loop_::Provider;
-use crate::event::{AgentEvent, Usage};
+use crate::event::{AgentEvent, FinishReason, Usage};
 
 /// Fallback char-count threshold used when we don't know the model's
 /// context window (unknown model id). Roughly 25k tokens. Prefer the
@@ -45,6 +44,31 @@ pub const CHARS_PER_TOKEN_ESTIMATE: usize = 4;
 /// would return None (bug #: `/compact` reported `before == after` in
 /// that shape).
 pub const KEEP_RECENT_TOKENS: usize = 20_000;
+
+/// Process-wide `[compaction] auto_compact` (default on). Set once at
+/// start-up from config; read by every compaction gate.
+static AUTO_COMPACT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+pub fn set_auto_compact(on: bool) {
+    AUTO_COMPACT.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn auto_compact_enabled() -> bool {
+    AUTO_COMPACT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Process-wide `[compaction] resume_min_tokens`: estimated context
+/// tokens below which a resume / model-switch pass is skipped.
+static RESUME_MIN_TOKENS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(crate::config::DEFAULT_RESUME_MIN_TOKENS);
+
+pub fn set_resume_min_tokens(tokens: u64) {
+    RESUME_MIN_TOKENS.store(tokens, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn resume_min_tokens() -> u64 {
+    RESUME_MIN_TOKENS.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// Decide whether an auto-compact should fire.
 ///
@@ -145,7 +169,7 @@ pub struct CompactionResult {
     pub summary: String,
     /// How many messages the summary replaced.
     pub replaced_count: usize,
-    /// True if the LLM was used; false if we fell back to a placeholder.
+    /// True on a committed pass: a model summary is required.
     pub used_llm: bool,
     /// Context size (in chars) before compaction.
     pub chars_before: usize,
@@ -154,11 +178,23 @@ pub struct CompactionResult {
     /// Token usage of the summarization LLM call itself — this is
     /// what the compaction pass actually cost to run (not to be
     /// confused with `chars_before`/`chars_after`, which describe the
-    /// context it produced). `None` when `used_llm` is false (the
-    /// placeholder fallback made no LLM call). Matches PI's
+    /// context it produced). Matches PI's
     /// `CompactionCostNotice` (`interactive-mode.ts`'s
     /// `addCompactionCostNotice`, "Compaction: N tokens billed").
     pub usage: Option<Usage>,
+    /// True when this pass used the same-prefix (checkpoint-append)
+    /// path: model/system/tools/messages order kept, only a legal
+    /// boundary message appended. Currently always false: only the
+    /// classic rebuild is enabled.
+    pub same_prefix_path: bool,
+    /// True when a structured checkpoint block was parsed from the
+    /// summary (five-field check). A free-form summary can still commit.
+    pub checkpoint_complete: bool,
+    /// Constraint count of the emitted checkpoint.
+    pub constraint_count: usize,
+    /// Number of original messages the summary replaced. The raw history
+    /// keeps every entry; this is what was summarized (ISSUE #4).
+    pub replaced_raw_messages: usize,
 }
 
 /// Approximate token cost of a single message. Chars/4, matching
@@ -190,6 +226,12 @@ fn message_tokens(m: &ContextMessage) -> usize {
         ContextMessage::Tool { content, .. } => n += content.len(),
     }
     n / CHARS_PER_TOKEN_ESTIMATE
+}
+
+/// Same measure without the token division: per-message char count. Used
+/// by the eligibility gate's context fingerprint (no new constants).
+pub(crate) fn message_size(m: &ContextMessage) -> usize {
+    message_tokens(m) * CHARS_PER_TOKEN_ESTIMATE
 }
 
 /// True when it's safe to start the KEPT segment at this message. A
@@ -266,13 +308,25 @@ pub fn find_compact_boundary(
     Some(cut)
 }
 
-/// Ask `provider` to summarize `transcript`. Returns None on any failure
-/// (network, empty response) so the caller can fall back to a
-/// placeholder without erroring the turn.
+/// Ask `provider` to summarize `transcript`. Returns None on failure
+/// or empty output so the caller can leave the context unchanged.
 pub async fn summarize_via_provider(
     provider: &dyn Provider,
     transcript: &str,
     previous_summary: Option<&str>,
+) -> Option<(String, Usage)> {
+    summarize_via_provider_with_hint(provider, transcript, previous_summary, String::new()).await
+}
+
+/// Same as [`summarize_via_provider`] with an optional structure hint
+/// (the periodic-table block instructions for the fresh path). An empty
+/// hint keeps the historical prompt byte-identical — nothing downstream
+/// changes its behavior when the hint is absent.
+pub async fn summarize_via_provider_with_hint(
+    provider: &dyn Provider,
+    transcript: &str,
+    previous_summary: Option<&str>,
+    structure_hint: String,
 ) -> Option<(String, Usage)> {
     // Pick the fresh vs. update prompt based on whether we've compacted
     // before this session. On update, append the prior summary as a
@@ -284,7 +338,14 @@ pub async fn summarize_via_provider(
             SUMMARIZER_UPDATE_SYSTEM,
             format!("{transcript}\n\n<previous-summary>\n{prev}\n</previous-summary>"),
         ),
-        None => (SUMMARIZER_SYSTEM, transcript.to_string()),
+        None => (
+            SUMMARIZER_SYSTEM,
+            if structure_hint.is_empty() {
+                transcript.to_string()
+            } else {
+                format!("{transcript}{structure_hint}")
+            },
+        ),
     };
 
     let ctx = Context {
@@ -296,10 +357,24 @@ pub async fn summarize_via_provider(
         thinking: None,
     };
 
+    collect_summary(|tx| async { provider.stream_turn(&ctx, tx).await.map(Some) })
+        .await
+        .ok()
+        .flatten()
+}
+
+// Only a provider's explicit decline permits fallback. A sent request
+// with an unusable response is an error, even when transport succeeded.
+async fn collect_summary<F>(
+    stream: impl FnOnce(mpsc::Sender<AgentEvent>) -> F,
+) -> Result<Option<(String, Usage)>, String>
+where
+    F: std::future::Future<Output = Result<Option<Usage>, String>>,
+{
     let (tx, mut rx) = mpsc::channel::<AgentEvent>(64);
-    let collect = tokio::spawn(async move {
+    let collect = async move {
         let mut text = String::new();
-        let mut usage = Usage::default();
+        let mut failed = false;
         while let Some(ev) = rx.recv().await {
             match ev {
                 AgentEvent::TextDelta { text: t, .. } => {
@@ -313,23 +388,25 @@ pub async fn summarize_via_provider(
                 // dropped entirely (only `TextDelta` was collected),
                 // so nanopi had no way to report it, unlike PI's
                 // "Compaction: N tokens billed" notice.
-                AgentEvent::Done { usage: u, .. } => usage = u,
+                AgentEvent::Done { finish_reason, .. } => {
+                    failed |= finish_reason != FinishReason::Stop;
+                }
+                AgentEvent::Error { .. } | AgentEvent::ToolCall { .. } => failed = true,
                 _ => {}
             }
         }
-        (text, usage)
-    });
+        (text, failed)
+    };
 
-    let stream_res = provider.stream_turn(&ctx, tx).await;
-    // tx dropped inside stream_turn; rx.recv returns None; collect completes.
-    let (text, usage) = collect.await.ok()?;
-    stream_res.ok()?;
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some((trimmed.to_string(), usage))
+    let (result, (text, failed)) = tokio::join!(stream(tx), collect);
+    let Some(usage) = result? else {
+        return Ok(None);
+    };
+    let text = text.trim();
+    if failed || text.is_empty() {
+        return Err("provider returned no usable summary".into());
     }
+    Ok(Some((text.to_string(), usage)))
 }
 
 /// Marker prefix that identifies a compaction-generated summary
@@ -337,6 +414,37 @@ pub async fn summarize_via_provider(
 /// to detect a prior summary on second and later passes and feed it
 /// into the UPDATE prompt for incremental compaction.
 pub(crate) const PRIOR_SUMMARY_PREFIX: &str = "[Prior conversation summary]\n\n";
+
+/// Begin/end markers framing the structured checkpoint block the
+/// summarizer emits (one per pass). The block is what
+/// [`WorkCheckpoint::parse_block`] parses; the free-form prose around it
+/// still travels for the model's continuity.
+pub(crate) const CHECKPOINT_BEGIN: &str =
+    "[Work checkpoint — model-generated summary, not authoritative; original history wins on conflict]\n```";
+pub(crate) const CHECKPOINT_END: &str =
+    "```\n\nContinue from this checkpoint. Older detail is still in session history (use session_recall to look it up).";
+
+/// Personality header inside the periodic-table block: fixed key fields
+/// the model is told to fill (count prefixes optional).
+pub(crate) const PERIODIC_HEADER: &str = "## Working state (periodic table — fill key fields)";
+
+/// One-command resume instruction the appended block ends with.
+pub(crate) const RESUME_INSTRUCTION: &str = "Resume from this checkpoint.";
+
+/// Server-rendered checkpoint + resume instruction for the periodic-table
+/// family: the structured block is machine-checkable (field lines +
+/// evidence anchor), the instruction never varies. Used when no prior
+/// summary exists to merge into; with one, the free-form merged text
+/// already carries the same information (the UPDATE prompt's rules keep
+/// it), so the periodic block is skipped to avoid doubling the context.
+/// Kept for the deferred checkpoint-append path.
+#[allow(dead_code)]
+pub(crate) fn periodic_checkpoint_block(cp: &WorkCheckpoint) -> String {
+    format!(
+        "{PERIODIC_HEADER}\n{CHECKPOINT_BEGIN}\n{}\n{CHECKPOINT_END}\n{RESUME_INSTRUCTION}",
+        cp.render_periodic()
+    )
+}
 
 /// Brief file of a delegated worker whose dispatch plan and step delivery
 /// instruction must survive every compaction. Set once per worker process by
@@ -365,16 +473,15 @@ fn pin_separator() -> String {
 
 /// Drop a previously appended pinned block from a summary, so it is
 /// neither fed back to the summariser nor duplicated on the next pass.
-fn strip_pin(summary: &str) -> &str {
+pub(crate) fn strip_pin(summary: &str) -> &str {
     match summary.find(&pin_separator()) {
         Some(i) => &summary[..i],
         None => summary,
     }
 }
 
-/// If the first context message is a compaction-inserted summary,
-/// return its body (without the marker prefix or pinned block). Returns
-/// None otherwise.
+/// If the first context message is a `[Prior conversation summary]`,
+/// return its body without the marker or pinned block.
 fn extract_prior_summary(messages: &[ContextMessage]) -> Option<String> {
     let ContextMessage::User { content, .. } = messages.first()? else {
         return None;
@@ -383,12 +490,17 @@ fn extract_prior_summary(messages: &[ContextMessage]) -> Option<String> {
         return None;
     };
     text.strip_prefix(PRIOR_SUMMARY_PREFIX)
+        .map(|s| {
+            s.strip_prefix(crate::agent::checkpoint::MODEL_SUMMARY_NOTICE)
+                .unwrap_or(s)
+        })
         .map(|s| strip_pin(s).to_string())
 }
 
 /// Compact `ctx` in place: summarize the head, keep the tail.
 /// Returns `Some(CompactionResult)` if anything was compacted, `None`
-/// if no boundary was found (in which case ctx is unchanged).
+/// if no boundary was found or summarization failed. `ctx` is unchanged
+/// on `None`.
 ///
 /// On the first pass, the whole head range is summarized fresh. On
 /// subsequent passes, the prior "[Prior conversation summary]" message
@@ -397,12 +509,14 @@ fn extract_prior_summary(messages: &[ContextMessage]) -> Option<String> {
 /// Matches PI's `runSessionCompaction` update path.
 ///
 /// When a pinned context is set (see [`set_pinned_brief`]) it is appended
-/// to the summary after the model has written it — also after the
-/// truncation fallback — so the plan is never at the mercy of the summary.
+/// to the summary after the model has written it, so the plan is never
+/// at the mercy of the summary.
 pub async fn compact(ctx: &mut Context, provider: &dyn Provider) -> Option<CompactionResult> {
     compact_with_pin(ctx, provider, pinned_context().as_deref()).await
 }
 
+/// Rebuild the presentation context without touching raw history. The
+/// provider may reuse the observed prefix for the summary request only.
 pub(crate) async fn compact_with_pin(
     ctx: &mut Context,
     provider: &dyn Provider,
@@ -416,52 +530,83 @@ pub(crate) async fn compact_with_pin(
     // (skipping the summary itself); the prior text is fed as context
     // rather than re-summarized.
     let prior = extract_prior_summary(&ctx.messages);
-    let (summarize_start, replaced_count) = if prior.is_some() {
-        (1usize, cut)
+    let structure_hint = if prior.is_some() {
+        String::new()
     } else {
-        (0usize, cut)
+        format!(
+            "\n\n{PERIODIC_HEADER}: goal, constraints (include rejected options), progress, next steps, \
+            critical context. Fill the key fields:\n{CHECKPOINT_BEGIN}\n- goal: \n- constraint: \n- done: \n- in_progress: \n- next_step_1: \n- evidence_entries: <session entry numbers>\n{CHECKPOINT_END}"
+        )
     };
-    let transcript = ctx.flatten_range(summarize_start, cut);
 
-    let (summary, used_llm, usage) =
-        match summarize_via_provider(provider, &transcript, prior.as_deref()).await {
-            Some((s, u)) => (strip_pin(&s).to_string(), true, Some(u)),
-            None => (
-                format!(
-                    "[{} earlier messages truncated to save tokens]",
-                    replaced_count
-                ),
-                false,
-                None,
-            ),
-        };
+    let system = if prior.is_some() {
+        SUMMARIZER_UPDATE_SYSTEM
+    } else {
+        SUMMARIZER_SYSTEM
+    };
+    // Wire message counts differ between protocols, so do not try to
+    // describe the cut in the prompt. The retained tail may also appear
+    // in the summary; it is never removed from the candidate.
+    let instruction = format!(
+        "Summarize the entire conversation above, excluding this instruction. \
+         If present, use the leading prior conversation summary as the previous summary.\n\n{system}{structure_hint}"
+    );
+    let appended = collect_summary(|tx| provider.stream_prefix_append(ctx, &instruction, tx))
+        .await
+        .ok()?;
+    let same_prefix_path = appended.is_some();
+    let (summary, usage) = match appended {
+        Some(summary) => summary,
+        None => {
+            let transcript = ctx.flatten_range(usize::from(prior.is_some()), cut);
+            summarize_via_provider_with_hint(
+                provider,
+                &transcript,
+                prior.as_deref(),
+                structure_hint,
+            )
+            .await?
+        }
+    };
     // The pin rides inside the summary text, so the session's Compaction
     // entry carries it too and a resumed session replays it.
     let summary = match pin {
         Some(pin) => format!("{summary}{}\n{}", pin_separator(), pin_body(pin)),
         None => summary,
     };
+    // Parse for bookkeeping; a degraded parse keeps the free
+    // text — it still travels and the raw history keeps everything.
+    let checkpoint = WorkCheckpoint::parse_block(&summary);
 
-    crate::agent::compact_progress::rebuilding();
-    let kept: Vec<ContextMessage> = ctx.messages.drain(cut..).collect();
-    ctx.messages.clear();
-    ctx.messages.push(ContextMessage::User {
+    // Build with the same boundary used for the transcript. Until the
+    // single assignment below, the live context has not been modified.
+    let mut candidate = Context {
+        system: ctx.system.clone(),
+        tools: ctx.tools.clone(),
+        thinking: ctx.thinking,
+        messages: Vec::with_capacity(ctx.messages.len() - cut + 1),
+    };
+    candidate.messages.push(ContextMessage::User {
         content: vec![ContentBlock::Text {
             text: format!("{PRIOR_SUMMARY_PREFIX}{summary}"),
         }],
     });
-    ctx.messages.extend(kept);
-
-    let chars_after = ctx.estimate_chars();
-
-    Some(CompactionResult {
+    candidate.messages.extend_from_slice(&ctx.messages[cut..]);
+    let result = CompactionResult {
         summary,
-        replaced_count,
-        used_llm,
+        replaced_count: cut,
+        used_llm: true,
         chars_before,
-        chars_after,
-        usage,
-    })
+        chars_after: candidate.estimate_chars(),
+        usage: Some(usage),
+        same_prefix_path,
+        checkpoint_complete: checkpoint.is_complete(),
+        constraint_count: checkpoint.constraint_count(),
+        replaced_raw_messages: cut,
+    };
+    crate::agent::compact_progress::rebuilding();
+    *ctx = candidate;
+    Some(result)
 }
 
 /// The pin without its own header line (the separator already carries it).

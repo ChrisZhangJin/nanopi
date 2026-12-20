@@ -74,7 +74,10 @@ fn flatten_entries(entries: &[SessionEntry]) -> String {
             SessionEntry::Header { .. }
             | SessionEntry::ModelChange { .. }
             | SessionEntry::ThinkingChange { .. }
-            | SessionEntry::QuitState { .. } => {}
+            | SessionEntry::PersonalityChange { .. }
+            | SessionEntry::QuitState { .. }
+            | SessionEntry::IdleCompactAttempt { .. }
+            | SessionEntry::Checkpoint { .. } => {}
         }
     }
     out

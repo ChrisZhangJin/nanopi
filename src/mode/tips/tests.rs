@@ -105,7 +105,7 @@ fn texts(t: &Tip) -> [&'static str; 2] {
 
 #[test]
 fn catalogue_has_forty_tips() {
-    assert_eq!(TIPS.len(), 40);
+    assert_eq!(TIPS.len(), 41);
 }
 
 #[test]

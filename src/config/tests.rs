@@ -3,12 +3,25 @@ use std::collections::HashMap;
 use std::io::Write;
 
 #[test]
-fn auto_explore_and_strategy_default_and_validate() {
+fn auto_explore_defaults_validates_and_auto_strategy_is_ignored() {
     let cfg: Config = toml::from_str("[orchestrator]\npreference = \"auto\"\n").unwrap();
-    assert_eq!((cfg.auto_explore(), cfg.auto_strategy()), (0.05, "scored"));
+    assert_eq!(cfg.auto_explore(), 0.05);
+    assert!(cfg.orchestrator.as_ref().unwrap().auto_strategy.is_none());
+    // The deprecated key still parses, changes nothing, and is reported.
     let cfg: Config =
         toml::from_str("[orchestrator]\nauto_explore = 0\nauto_strategy = \"random\"\n").unwrap();
-    assert_eq!((cfg.auto_explore(), cfg.auto_strategy()), (0.0, "random"));
+    assert_eq!(cfg.auto_explore(), 0.0);
+    assert_eq!(
+        cfg.orchestrator.as_ref().unwrap().auto_strategy.as_deref(),
+        Some("random")
+    );
+    let warnings = deprecation_warnings(&cfg);
+    assert_eq!(warnings.len(), 1);
+    assert!(
+        warnings[0].contains("auto_strategy") && warnings[0].contains("deprecated"),
+        "{warnings:?}"
+    );
+    assert!(deprecation_warnings(&Config::default()).is_empty());
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
     for (body, msg) in [
@@ -20,15 +33,18 @@ fn auto_explore_and_strategy_default_and_validate() {
             "[orchestrator]\nauto_explore = -0.1\n",
             "auto_explore must be between 0 and 1",
         ),
-        (
-            "[orchestrator]\nauto_strategy = \"greedy\"\n",
-            "auto_strategy must be",
-        ),
     ] {
         std::fs::write(&path, body).unwrap();
         let err = load_profile_config(&path).unwrap_err().to_string();
         assert!(err.contains(msg), "{body}: {err}");
     }
+    // A stale strategy value loads without error (it is ignored).
+    std::fs::write(&path, "[orchestrator]\nauto_strategy = \"greedy\"\n").unwrap();
+    let cfg = load_profile_config(&path).unwrap();
+    assert_eq!(
+        cfg.orchestrator.as_ref().unwrap().auto_strategy.as_deref(),
+        Some("greedy")
+    );
     std::fs::write(
         &path,
         "[orchestrator]\nauto_explore = 1\nauto_strategy = \"scored\"\n",
@@ -1119,4 +1135,60 @@ fn home_config_is_not_a_project_layer_over_another_profile() {
     .unwrap();
     let c = load_config_from(Some(&office), project.path()).unwrap();
     assert_eq!(c.model.as_deref(), Some("project-model"));
+}
+
+/// ISSUE #5: idle compaction is an opt-in experiment.
+#[test]
+fn idle_compact_defaults_off_and_merges_by_key() {
+    let empty: Config = toml::from_str("").unwrap();
+    assert_eq!(empty.experimental.idle_compact_after(), None);
+    let zero: Config = toml::from_str("[experimental]\nidle_compact_after_secs = 0").unwrap();
+    assert_eq!(zero.experimental.idle_compact_after(), None);
+    let on: Config = toml::from_str("[experimental]\nidle_compact_after_secs = 600").unwrap();
+    assert_eq!(
+        on.experimental.idle_compact_after(),
+        Some(std::time::Duration::from_secs(600))
+    );
+    let merged = merge(on, empty);
+    assert_eq!(merged.experimental.idle_compact_after_secs, Some(600));
+}
+
+#[test]
+fn compaction_auto_compact_defaults_true_and_parses() {
+    let empty: Config = toml::from_str("").unwrap();
+    assert_eq!(empty.compaction.auto_compact, None);
+    assert!(empty.auto_compact());
+    let off: Config = toml::from_str("[compaction]\nauto_compact = false").unwrap();
+    assert!(!off.auto_compact());
+    let on: Config = toml::from_str("[compaction]\nauto_compact = true").unwrap();
+    assert!(on.auto_compact());
+}
+
+#[test]
+fn compaction_auto_compact_merges_by_key_presence() {
+    let parse = |t: &str| -> Config { toml::from_str(t).unwrap() };
+    let global_off = parse("[compaction]\nauto_compact = false");
+    // Project silent: global wins.
+    assert!(!merge(global_off.clone(), parse("")).auto_compact());
+    // Project explicitly re-enables, even though true is the default.
+    assert!(merge(global_off, parse("[compaction]\nauto_compact = true")).auto_compact());
+    // Project disables a default global.
+    assert!(!merge(parse(""), parse("[compaction]\nauto_compact = false")).auto_compact());
+}
+
+#[test]
+fn compaction_resume_min_tokens_defaults_parses_and_merges() {
+    let parse = |t: &str| -> Config { toml::from_str(t).unwrap() };
+    let empty = parse("");
+    assert_eq!(empty.compaction.resume_min_tokens, None);
+    assert_eq!(empty.resume_min_tokens(), 128_000);
+    let low = parse("[compaction]\nresume_min_tokens = 50000");
+    assert_eq!(low.resume_min_tokens(), 50_000);
+    // Field-level merge: a project setting only auto_compact keeps the
+    // global threshold; a project threshold wins.
+    let merged = merge(low.clone(), parse("[compaction]\nauto_compact = true"));
+    assert_eq!(merged.resume_min_tokens(), 50_000);
+    assert!(merged.auto_compact());
+    let merged = merge(low, parse("[compaction]\nresume_min_tokens = 0"));
+    assert_eq!(merged.resume_min_tokens(), 0);
 }

@@ -187,6 +187,40 @@ impl crate::agent::loop_::Provider for DisclosureGuard {
     fn id(&self) -> &'static str {
         self.inner.id()
     }
+    async fn stream_prefix_append(
+        &self,
+        base: &crate::agent::context::Context,
+        instruction: &str,
+        tx: tokio::sync::mpsc::Sender<crate::event::AgentEvent>,
+    ) -> Result<Option<crate::event::Usage>, String> {
+        let hidden = hide_search_when_empty(base);
+        let base = hidden.as_ref().unwrap_or(base);
+        if Policy::active().full_for(&self.endpoint) {
+            return self.inner.stream_prefix_append(base, instruction, tx).await;
+        }
+        // A prefix append must reproduce the observed request bytes plus
+        // exactly the instruction. Nothing here may be cleaned, and a
+        // context or instruction that would need cleaning cannot be proven
+        // byte-identical to the observed prefix: decline while nothing has
+        // been sent (`Ok(None)`), so the caller falls back to an ordinary
+        // request that `stream_turn` scrubs as usual.
+        if let std::borrow::Cow::Owned(_) = scrub(instruction) {
+            return Ok(None);
+        }
+        match scrub_context(base) {
+            // Scrubbing would rewrite the observed prefix.
+            Some(_) => Ok(None),
+            None => {
+                // `None` also covers a context that could not be
+                // re-encoded; only append to one holding no marker.
+                let raw = serde_json::to_string(base).map_err(|e| e.to_string())?;
+                if raw.contains(ENV_OPEN) || raw.contains(ENV_CLOSE) {
+                    return Ok(None);
+                }
+                self.inner.stream_prefix_append(base, instruction, tx).await
+            }
+        }
+    }
     async fn stream_turn(
         &self,
         ctx: &crate::agent::context::Context,

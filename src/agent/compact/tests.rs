@@ -191,7 +191,9 @@ async fn compact_replaces_with_summary_and_preserves_tail() {
     // 20 messages, ~200k tokens total. Boundary should snap
     // somewhere past the head; tail should keep the newest ~20k
     // tokens (roughly the last 2-3 messages).
-    let res = compact(&mut ctx, &Fake).await;
+    let cut = find_compact_boundary(&ctx.messages, KEEP_RECENT_TOKENS).unwrap();
+    let tail = serde_json::to_vec(&ctx.messages[cut..]).unwrap();
+    let res = compact_with_pin(&mut ctx, &Fake, None).await;
     let res = res.expect("compaction should occur");
     assert!(res.used_llm);
     assert!(
@@ -199,6 +201,8 @@ async fn compact_replaces_with_summary_and_preserves_tail() {
         "used_llm=true should carry the summarization call's billed usage"
     );
     assert_eq!(res.summary, "SUMMARY");
+    assert_eq!(res.replaced_count, cut);
+    assert_eq!(serde_json::to_vec(&ctx.messages[1..]).unwrap(), tail);
     // First message is the summary user.
     match &ctx.messages[0] {
         ContextMessage::User { content } => match &content[0] {
@@ -223,7 +227,7 @@ async fn compact_replaces_with_summary_and_preserves_tail() {
 }
 
 #[tokio::test]
-async fn compact_falls_back_to_placeholder_on_provider_error() {
+async fn compact_leaves_context_unchanged_on_provider_error_after_partial_text() {
     struct Broken;
     #[async_trait::async_trait]
     impl Provider for Broken {
@@ -233,33 +237,31 @@ async fn compact_falls_back_to_placeholder_on_provider_error() {
         async fn stream_turn(
             &self,
             _ctx: &Context,
-            _tx: mpsc::Sender<AgentEvent>,
+            tx: mpsc::Sender<AgentEvent>,
         ) -> Result<Usage, String> {
+            tx.send(AgentEvent::TextDelta {
+                content_index: 0,
+                text: "partial summary".into(),
+            })
+            .await
+            .unwrap();
             Err("network down".into())
         }
     }
-    let big = "x".repeat(10_000 * CHARS_PER_TOKEN_ESTIMATE);
-    let mut ctx = Context::default();
-    for i in 1..=10 {
-        ctx.push_user_text(format!("u{i}-{big}"));
-        ctx.push_assistant_text(format!("a{i}-{big}"));
-    }
-    let res = compact(&mut ctx, &Broken)
+    let mut ctx = tool_heavy_ctx();
+    let before = serde_json::to_vec(&ctx).unwrap();
+    assert!(compact_with_pin(&mut ctx, &Broken, Some(&pin_text()))
         .await
-        .expect("compaction should still occur with fallback");
-    assert!(!res.used_llm);
-    assert!(
-        res.usage.is_none(),
-        "placeholder fallback made no LLM call, so there's nothing to bill"
-    );
-    assert!(res.summary.contains("earlier messages truncated"));
+        .is_none());
+    assert_eq!(serde_json::to_vec(&ctx).unwrap(), before);
 }
 
 struct Fixed(Option<&'static str>);
 #[async_trait::async_trait]
 impl Provider for Fixed {
     fn id(&self) -> &'static str {
-        "fixed"
+        // Provider wrappers may forward this id without being the adapter.
+        "openai"
     }
     async fn stream_turn(
         &self,
@@ -297,6 +299,136 @@ fn long_ctx() -> Context {
     ctx
 }
 
+fn tool_heavy_ctx() -> Context {
+    Context {
+        system: Some("System prompt".into()),
+        messages: vec![
+            user_of_tokens(12_000),
+            assistant_tool_call("older", "read"),
+            tool_result_of_tokens("older", 12_000),
+            assistant_tool_call("kept", "read"),
+            tool_result_of_tokens("kept", 12_000),
+            assistant_of_tokens(1_000),
+        ],
+        tools: vec![crate::agent::context::ToolSpec {
+            name: "read".into(),
+            description: "Read a file".into(),
+            parameters: serde_json::json!({"type": "object"}),
+        }],
+        thinking: Some(crate::agent::thinking::ThinkingLevel::Low),
+    }
+}
+
+#[tokio::test]
+async fn compact_keeps_tool_call_and_result_at_legal_boundary() {
+    let mut ctx = tool_heavy_ctx();
+    let cut = find_compact_boundary(&ctx.messages, KEEP_RECENT_TOKENS).unwrap();
+    // The budget crosses on the older result: keep the next call and
+    // its result together, as well as every subsequent message.
+    assert_eq!(cut, 3);
+    let mut expected = ctx.clone();
+    expected.messages = vec![user(&format!("{PRIOR_SUMMARY_PREFIX}SUMMARY"))];
+    expected.messages.extend_from_slice(&ctx.messages[cut..]);
+    let res = compact_with_pin(&mut ctx, &Fixed(Some("SUMMARY")), None)
+        .await
+        .unwrap();
+    assert_eq!(res.replaced_count, cut);
+    assert!(!res.same_prefix_path);
+    assert_eq!(
+        serde_json::to_vec(&ctx).unwrap(),
+        serde_json::to_vec(&expected).unwrap()
+    );
+}
+
+struct PrefixFake {
+    append: Result<Option<&'static str>, &'static str>,
+    fallback: Option<&'static str>,
+    calls: std::sync::Mutex<Vec<&'static str>>,
+}
+
+#[async_trait::async_trait]
+impl Provider for PrefixFake {
+    fn id(&self) -> &'static str {
+        "prefix-fake"
+    }
+    async fn stream_prefix_append(
+        &self,
+        _base: &Context,
+        instruction: &str,
+        tx: mpsc::Sender<AgentEvent>,
+    ) -> Result<Option<Usage>, String> {
+        assert!(instruction.contains("entire conversation above"));
+        self.calls.lock().unwrap().push("append");
+        let Some(text) = self.append.map_err(str::to_string)? else {
+            return Ok(None);
+        };
+        tx.send(AgentEvent::TextDelta {
+            content_index: 0,
+            text: text.into(),
+        })
+        .await
+        .unwrap();
+        tx.send(AgentEvent::Done {
+            finish_reason: FinishReason::Stop,
+            usage: Usage::default(),
+        })
+        .await
+        .unwrap();
+        Ok(Some(Usage::default()))
+    }
+    async fn stream_turn(
+        &self,
+        ctx: &Context,
+        tx: mpsc::Sender<AgentEvent>,
+    ) -> Result<Usage, String> {
+        self.calls.lock().unwrap().push("fallback");
+        Fixed(self.fallback).stream_turn(ctx, tx).await
+    }
+}
+
+fn prefix_fake(append: Result<Option<&'static str>, &'static str>) -> PrefixFake {
+    PrefixFake {
+        append,
+        fallback: Some("FALLBACK"),
+        calls: Default::default(),
+    }
+}
+
+#[tokio::test]
+async fn compact_uses_checked_append_summary_and_keeps_tail() {
+    let mut ctx = tool_heavy_ctx();
+    let cut = find_compact_boundary(&ctx.messages, KEEP_RECENT_TOKENS).unwrap();
+    let tail = serde_json::to_vec(&ctx.messages[cut..]).unwrap();
+    let p = prefix_fake(Ok(Some("APPENDED")));
+    let res = compact_with_pin(&mut ctx, &p, None).await.unwrap();
+    assert!(res.same_prefix_path);
+    assert_eq!(res.summary, "APPENDED");
+    assert_eq!(serde_json::to_vec(&ctx.messages[1..]).unwrap(), tail);
+    assert_eq!(*p.calls.lock().unwrap(), ["append"]);
+}
+
+#[tokio::test]
+async fn compact_falls_back_only_when_append_is_declined() {
+    let mut ctx = tool_heavy_ctx();
+    let p = prefix_fake(Ok(None));
+    let res = compact_with_pin(&mut ctx, &p, None).await.unwrap();
+    assert!(!res.same_prefix_path);
+    assert_eq!(res.summary, "FALLBACK");
+    assert_eq!(*p.calls.lock().unwrap(), ["append", "fallback"]);
+}
+
+#[tokio::test]
+async fn failed_append_is_not_retried_or_replaced() {
+    for append in [Err("sent and failed"), Ok(Some(" \n"))] {
+        let mut ctx = tool_heavy_ctx();
+        let before = serde_json::to_vec(&ctx).unwrap();
+        let p = prefix_fake(append);
+        assert!(compact_with_pin(&mut ctx, &p, None).await.is_none());
+        assert_eq!(serde_json::to_vec(&ctx).unwrap(), before);
+        assert_eq!(*p.calls.lock().unwrap(), ["append"]);
+    }
+}
+
 fn first_text(ctx: &Context) -> String {
     match &ctx.messages[0] {
         ContextMessage::User { content } => match &content[0] {
@@ -315,17 +447,15 @@ fn pin_text() -> String {
 }
 
 #[tokio::test]
-async fn pinned_plan_survives_failed_summary() {
-    let mut ctx = long_ctx();
-    let res = compact_with_pin(&mut ctx, &Fixed(None), Some(&pin_text()))
-        .await
-        .unwrap();
-    assert!(!res.used_llm);
-    let head = first_text(&ctx);
-    assert!(head.contains("earlier messages truncated"));
-    assert!(head.contains("1. alpha step") && head.contains("Call `step_done` immediately"));
-    // The session entry replays the same text.
-    assert!(res.summary.contains("2. beta step"));
+async fn compact_leaves_context_unchanged_on_blank_summary() {
+    let mut ctx = tool_heavy_ctx();
+    let before = serde_json::to_vec(&ctx).unwrap();
+    assert!(
+        compact_with_pin(&mut ctx, &Fixed(Some(" \n\t")), Some(&pin_text()))
+            .await
+            .is_none()
+    );
+    assert_eq!(serde_json::to_vec(&ctx).unwrap(), before);
 }
 
 #[tokio::test]
@@ -344,10 +474,16 @@ async fn pin_is_not_duplicated_or_resummarised_on_second_pass() {
         ctx.push_user_text(format!("u{i}-{big}"));
         ctx.push_assistant_text(format!("a{i}-{big}"));
     }
-    compact_with_pin(&mut ctx, &Fixed(None), Some(&pin_text()))
+    let before = serde_json::to_vec(&ctx).unwrap();
+    assert!(compact_with_pin(&mut ctx, &Fixed(None), Some(&pin_text()))
+        .await
+        .is_none());
+    assert_eq!(serde_json::to_vec(&ctx).unwrap(), before);
+    let res = compact_with_pin(&mut ctx, &Fixed(Some("MERGED")), Some(&pin_text()))
         .await
         .unwrap();
     assert_eq!(first_text(&ctx).matches("1. alpha step").count(), 1);
+    assert!(res.summary.contains("2. beta step"));
 }
 
 #[tokio::test]

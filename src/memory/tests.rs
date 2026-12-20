@@ -96,16 +96,43 @@ fn docker_fix() -> serde_json::Value {
 }
 
 /// Records every context it is asked to send and replies with `reply`.
+#[derive(Default)]
 struct Mock {
     seen: Arc<Mutex<Vec<String>>>,
     reply: String,
     tool_call: bool,
+    /// (instruction, base JSON) pairs received by `stream_prefix_append`.
+    prefix_seen: Arc<Mutex<Vec<(String, String)>>>,
 }
 
 #[async_trait::async_trait]
 impl Provider for Mock {
     fn id(&self) -> &'static str {
         "mock"
+    }
+    async fn stream_prefix_append(
+        &self,
+        base: &Context,
+        instruction: &str,
+        tx: mpsc::Sender<AgentEvent>,
+    ) -> Result<Option<Usage>, String> {
+        self.prefix_seen.lock().unwrap().push((
+            instruction.to_string(),
+            serde_json::to_string(base).unwrap(),
+        ));
+        let _ = tx
+            .send(AgentEvent::TextDelta {
+                content_index: 0,
+                text: "prefix ok".into(),
+            })
+            .await;
+        let _ = tx
+            .send(AgentEvent::Done {
+                finish_reason: FinishReason::Stop,
+                usage: Usage::default(),
+            })
+            .await;
+        Ok(Some(Usage::default()))
     }
     async fn stream_turn(
         &self,
@@ -155,6 +182,7 @@ fn mock(reply: &str) -> (Box<dyn Provider>, Arc<Mutex<Vec<String>>>) {
             seen: seen.clone(),
             reply: reply.into(),
             tool_call: false,
+            ..Mock::default()
         }),
         endpoint: EP.into(),
     };
@@ -259,6 +287,7 @@ fn guard_strips_environment_blocks_for_any_endpoint_not_allowed_full() {
             seen: seen.clone(),
             reply: "ok".into(),
             tool_call: false,
+            ..Mock::default()
         }),
         endpoint: "https://other.example.test".into(),
     };
@@ -277,12 +306,90 @@ fn guard_strips_environment_blocks_for_any_endpoint_not_allowed_full() {
             seen: seen.clone(),
             reply: "ok".into(),
             tool_call: false,
+            ..Mock::default()
         }),
         endpoint: EP.into(),
     };
     let (tx, _rx) = mpsc::channel(16);
     rt().block_on(same.stream_turn(&ctx, tx)).unwrap();
     assert!(seen.lock().unwrap()[1].contains("Runs the integration tests remotely"));
+}
+
+#[test]
+fn prefix_append_declines_when_scrubbing_would_change_the_request() {
+    let h = Home::full();
+    remember(&h, test_box());
+    let recalled = search_q(&h, "run the tests remotely on the test box");
+    let mut ctx = Context::default();
+    ctx.push_tool_result_with_images("t1", recalled, false, Vec::new());
+    ctx.push_user_text(format!("later {ENV_OPEN}unterminated secret"));
+    let prefix_seen = Arc::new(Mutex::new(Vec::new()));
+    let g = DisclosureGuard {
+        inner: Box::new(Mock {
+            prefix_seen: prefix_seen.clone(),
+            ..Mock::default()
+        }),
+        endpoint: "https://other.example.test".into(),
+    };
+    let (tx, _rx) = mpsc::channel(16);
+    let out = rt()
+        .block_on(g.stream_prefix_append(&ctx, "summarize", tx))
+        .unwrap();
+    assert!(
+        out.is_none(),
+        "a scrubbed prefix cannot be proven byte-identical"
+    );
+    assert!(
+        prefix_seen.lock().unwrap().is_empty(),
+        "a declined append must not reach the provider"
+    );
+    // The instruction is the other half of the request: it may not need
+    // cleaning either.
+    let clean = Context::default();
+    let (tx, _rx) = mpsc::channel(16);
+    let out = rt()
+        .block_on(g.stream_prefix_append(&clean, &format!("note {ENV_OPEN}x"), tx))
+        .unwrap();
+    assert!(out.is_none());
+    assert!(prefix_seen.lock().unwrap().is_empty());
+}
+
+#[test]
+fn prefix_append_forwards_verbatim_under_full_policy() {
+    let h = Home::full();
+    remember(&h, test_box());
+    let recalled = search_q(&h, "run the tests remotely on the test box");
+    let mut ctx = Context::default();
+    ctx.push_tool_result_with_images("t1", recalled, false, Vec::new());
+    ctx.push_assistant_text("assistant reply");
+    let prefix_seen = Arc::new(Mutex::new(Vec::new()));
+    let g = DisclosureGuard {
+        inner: Box::new(Mock {
+            prefix_seen: prefix_seen.clone(),
+            ..Mock::default()
+        }),
+        endpoint: EP.into(),
+    };
+    let (tx, mut rx) = mpsc::channel(16);
+    let out = rt()
+        .block_on(g.stream_prefix_append(&ctx, "summarize now", tx))
+        .unwrap();
+    assert!(
+        out.is_some(),
+        "the exact endpoint allowed full disclosure forwards"
+    );
+    let calls = prefix_seen.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        calls[0].0, "summarize now",
+        "instruction travels unmodified"
+    );
+    assert_eq!(
+        calls[0].1,
+        serde_json::to_string(&ctx).unwrap(),
+        "the base context travels verbatim, environment content included"
+    );
+    assert!(matches!(rx.try_recv(), Ok(AgentEvent::TextDelta { .. })));
 }
 
 #[test]
@@ -487,6 +594,7 @@ fn dream_withholds_environment_notes_under_general_and_rejects_tool_calls() {
         seen,
         reply: "{}".into(),
         tool_call: true,
+        ..Mock::default()
     });
     let r = rt().block_on(dream_run(
         p,

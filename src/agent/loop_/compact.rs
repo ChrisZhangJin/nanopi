@@ -1,21 +1,22 @@
 //! Compaction entry points of [`Agent`] and the steer-drain helper.
 
 use super::*;
+use crate::agent::compact_metrics::{
+    self as metrics, CompactionMetrics, Outcome, PendingContinuation,
+};
+use std::time::Instant;
 
 impl Agent {
     /// Force a compaction pass regardless of threshold. Bound to `/compact`
-    /// in interactive mode. Best-effort — a provider error triggers a
-    /// placeholder fallback, no error propagates up. Records a
-    /// `Compaction` SessionEntry on success.
+    /// in interactive mode. Records a `Checkpoint` SessionEntry on
+    /// success; summarization and commit failures leave live context unchanged.
     ///
     /// When `tx` is Some, emits `CompactionStart` + `CompactionEnd`
     /// events so the UI can draw a scrollback marker. The manual
     /// `/compact` path passes None and drives its own feedback via
     /// the palette; the auto-trigger passes Some(&turn_tx).
-    /// Returns true if a pass actually ran. False means
-    /// `find_compact_boundary` found nothing to do — the whole context
-    /// already fits inside the verbatim tail budget — and the context is
-    /// byte-for-byte unchanged.
+    /// Returns true if a pass committed. If there is no legal boundary
+    /// or no usable summary, returns false without changing the context.
     ///
     /// The caller needs this to describe what happened: measuring
     /// `estimate_chars()` either side can't tell "compacted, and the
@@ -27,20 +28,69 @@ impl Agent {
         tx: Option<&mpsc::Sender<AgentEvent>>,
         reason: &str,
     ) -> bool {
+        self.compact_now_with_commit(tx, reason, session::commit_checkpoint)
+            .await
+    }
+
+    pub(super) async fn compact_for_gate(
+        &mut self,
+        tx: Option<&mpsc::Sender<AgentEvent>>,
+        reason: &str,
+        summary: &super::compact_gate::WindowedSummary,
+        metric: &mut CompactionMetrics,
+    ) -> bool {
+        self.compact_with_policy(
+            tx,
+            reason,
+            session::commit_checkpoint,
+            Some(summary),
+            metric,
+        )
+        .await
+    }
+
+    pub(super) async fn compact_now_with_commit(
+        &mut self,
+        tx: Option<&mpsc::Sender<AgentEvent>>,
+        reason: &str,
+        commit: impl FnOnce(&Path, Vec<u8>, &SessionEntry) -> Result<(), session::SessionError> + Send,
+    ) -> bool {
+        let started = Instant::now();
+        let mut metric = CompactionMetrics::new(reason, &self.model);
+        let committed = self
+            .compact_with_policy(tx, reason, commit, None, &mut metric)
+            .await;
+        metric.compact_elapsed_ms = metrics::elapsed_ms(started);
+        if committed
+            || (metric.outcome == Outcome::Failed && self.compact_gate.continuation.is_none())
+        {
+            self.compact_gate.continuation = Some(PendingContinuation {
+                id: metric.id.clone(),
+                committed,
+            });
+        }
+        metrics::record_pass(self.compact_gate.metrics_path().as_deref(), metric);
+        committed
+    }
+
+    async fn compact_with_policy(
+        &mut self,
+        tx: Option<&mpsc::Sender<AgentEvent>>,
+        reason: &str,
+        commit: impl FnOnce(&Path, Vec<u8>, &SessionEntry) -> Result<(), session::SessionError> + Send,
+        summary: Option<&super::compact_gate::WindowedSummary>,
+        metric: &mut CompactionMetrics,
+    ) -> bool {
+        use super::session_impl::{checkpoint_evidence, replay_session};
+        use crate::agent::checkpoint::{CommittedCheckpoint, WorkCheckpoint};
         use crate::agent::compact::compact;
 
-        // Decide whether there is anything to do BEFORE announcing
-        // anything. `compact()` makes this same call internally and
-        // returns None when it comes back empty, but by then the
-        // `session_before_compact` hook has already fired — leaving a
-        // `before` with no matching `after` in every hook log, and no
-        // way for a hook author to tell that pair apart from a crash
-        // mid-compaction. The duplicated boundary scan is a walk over
-        // the message list; the honesty is worth it.
+        // Reject missing boundaries before starting a pass or firing hooks.
         let Some(cut) = crate::agent::compact::find_compact_boundary(
             &self.context.messages,
             crate::agent::compact::KEEP_RECENT_TOKENS,
         ) else {
+            metric.reason = "no-boundary".into();
             return false;
         };
         // Timeline: only a pass that really runs gets a `compact` span — the
@@ -54,6 +104,66 @@ impl Agent {
         // the pass finishes, the TUI shows the bar and holds new input.
         let _pass =
             crate::agent::compact_progress::begin(reason, cut, self.context.estimate_chars());
+
+        // Choose the absolute transcript anchor from the same snapshot we
+        // commit against. Do not compact if live and recorded history have
+        // diverged (for example after a failed message write).
+        metric.outcome = Outcome::Failed;
+        let preparation = (|| -> Result<_, AgentError> {
+            let snapshot =
+                std::fs::read(&self.session_path).map_err(|source| session::SessionError::Io {
+                    path: self.session_path.clone(),
+                    source,
+                })?;
+            let (header, entries) =
+                session::parse_session(&self.session_path, snapshot.as_slice())?;
+            let (mut replayed, origins) = replay_session(&entries);
+            if header.id != self.session_id {
+                return Ok(None);
+            }
+            // Resume may have inserted synthetic results. Find the same cut
+            // by counting non-tool messages, which repair never changes.
+            use crate::agent::context::ContextMessage;
+            let head_boundaries = self.context.messages[..cut]
+                .iter()
+                .filter(|m| !matches!(m, ContextMessage::Tool { .. }))
+                .count();
+            let cut_index = replayed
+                .messages
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| !matches!(m, ContextMessage::Tool { .. }))
+                .nth(head_boundaries)
+                .and_then(|(i, _)| origins[i]);
+            repair_orphaned_tool_calls(&mut replayed);
+            if serde_json::to_vec(&replayed.messages).ok()
+                != serde_json::to_vec(&self.context.messages).ok()
+            {
+                return Ok(None);
+            }
+            let Some(cut_index) = cut_index else {
+                return Ok(None);
+            };
+            let evidence = checkpoint_evidence(&entries, cut_index);
+            Ok((!evidence.is_empty()).then_some((snapshot, cut_index, evidence, entries)))
+        })();
+        let (snapshot, cut_index, evidence, entries) = match preparation {
+            Ok(Some(prepared)) => prepared,
+            Ok(None) => {
+                metric.reason = "no-transcript-boundary".into();
+                crate::note!(
+                    "nanopi: compaction skipped: live history has no matching transcript boundary"
+                );
+                crate::agent::compact_progress::abandon();
+                return false;
+            }
+            Err(err) => {
+                metric.reason = "read-failed".into();
+                crate::note!("nanopi: compaction could not read the session: {err}");
+                crate::agent::compact_progress::abandon();
+                return false;
+            }
+        };
 
         // ── SessionBeforeCompact hook (v0.11.0) ──────────────────
         // Advisory only — fires before compaction runs. `subject`
@@ -90,27 +200,68 @@ impl Agent {
                 .await;
         }
 
+        let mut candidate = self.context.clone();
+        let provider = super::compact_gate::SummaryProvider {
+            policy: summary,
+            target: self.provider.as_ref(),
+            target_model: &self.model,
+            observation: Default::default(),
+        };
+        let result = compact(&mut candidate, &provider).await;
+        metric.summary = provider
+            .observation
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(result) = result else {
+            metric.reason = "summary-failed".into();
+            crate::agent::compact_progress::abandon();
+            return false;
+        };
+        let summary_text = crate::agent::compact::strip_pin(&result.summary);
+        let retention = metrics::constraint_retention(&entries, cut_index, summary_text);
+        drop(entries);
+        let mut state = WorkCheckpoint::parse_block(summary_text);
+        let checkpoint_complete = state.is_complete();
+        let replaced_raw_messages = evidence.len();
+        state.original_message_refs = evidence;
+        let payload = CommittedCheckpoint {
+            state,
+            summary: result.summary,
+        };
+        let mut presentation = Context::default();
+        presentation.push_user_text(payload.presentation());
+        candidate.messages[0] = presentation.messages.pop().expect("summary message");
+        let entry = SessionEntry::Checkpoint {
+            timestamp: time::now_iso8601(),
+            cut_index,
+            replaced_count: result.replaced_count,
+            payload: Some(Box::new(payload)),
+        };
+        if let Err(err) = commit(&self.session_path, snapshot, &entry) {
+            metric.reason = "commit-failed".into();
+            crate::note!("nanopi: compaction could not commit the checkpoint: {err}");
+            crate::agent::compact_progress::abandon();
+            return false;
+        }
+        self.context = candidate;
+        metric.outcome = Outcome::Committed;
+        metric.reason = "checkpoint-committed".into();
+        metric.checkpoint_complete = Some(checkpoint_complete);
+        metric.replaced_raw_messages = Some(replaced_raw_messages);
+        metric.retention = retention;
+        let chars_after = self.context.estimate_chars();
         if let Some(tx) = tx {
             let _ = tx
                 .send(AgentEvent::CompactionStart {
                     reason: reason.to_string(),
                 })
                 .await;
-        }
-        // The boundary was there a moment ago and nothing has touched
-        // the context since, so this is not expected to be None.
-        let Some(result) = compact(&mut self.context, self.provider.as_ref()).await else {
-            crate::agent::compact_progress::abandon();
-            return false;
-        };
-
-        if let Some(tx) = tx {
             let _ = tx
                 .send(AgentEvent::CompactionEnd {
                     replaced_count: result.replaced_count,
                     used_llm: result.used_llm,
                     chars_before: result.chars_before,
-                    chars_after: result.chars_after,
+                    chars_after,
                     usage: result.usage.clone(),
                 })
                 .await;
@@ -149,15 +300,7 @@ impl Agent {
                 .await;
         }
 
-        let _ = session::append_entry(
-            &self.session_path,
-            &SessionEntry::Compaction {
-                timestamp: time::now_iso8601(),
-                summary: result.summary,
-                replaced_count: result.replaced_count,
-            },
-        );
-        crate::agent::compact_progress::finish(result.chars_after, result.used_llm);
+        crate::agent::compact_progress::finish(chars_after, result.used_llm);
         timeline_compact.ok();
         true
     }

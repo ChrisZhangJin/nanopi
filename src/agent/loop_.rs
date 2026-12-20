@@ -27,6 +27,19 @@ use crate::session::{self, SessionEntry};
 #[async_trait::async_trait]
 pub trait Provider: Send + Sync {
     fn id(&self) -> &'static str;
+
+    /// `Ok(None)` guarantees no request was sent. An error after opting
+    /// in must not be retried by the caller. Wrappers must enforce all
+    /// their normal request checks before delegating; default to no send.
+    async fn stream_prefix_append(
+        &self,
+        _base: &Context,
+        _instruction: &str,
+        _tx: mpsc::Sender<AgentEvent>,
+    ) -> Result<Option<Usage>, String> {
+        Ok(None)
+    }
+
     async fn stream_turn(
         &self,
         ctx: &Context,
@@ -39,6 +52,7 @@ use crate::util::{time, uuid};
 // `session.rs` is mounted as `session_impl`: a child module named `session`
 // would collide with the `crate::session` import above.
 mod compact;
+pub(crate) mod compact_gate;
 mod iterate;
 mod prompt;
 #[path = "loop_/session.rs"]
@@ -82,6 +96,14 @@ pub enum AgentError {
     Io(#[from] std::io::Error),
     #[error("session error: {0}")]
     Session(String),
+    /// The context does not fit the target model's window and compaction
+    /// cannot help. The caller refuses the turn — no request is sent.
+    #[error("context ({chars} estimated characters) exceeds {model}'s token window ({window:?})")]
+    OverWindow {
+        model: String,
+        chars: usize,
+        window: Option<u32>,
+    },
 }
 
 impl From<session::SessionError> for AgentError {
@@ -308,6 +330,17 @@ pub struct Agent {
     /// running on constrained hardware. The per-turn cost here is one
     /// string concatenation and one lock over a small map.
     pub system_base: Option<String>,
+    /// Unified compaction-eligibility state (ISSUE #3): one check per
+    /// session version, before the first ordinary model request. Seeded
+    /// by `hydrate_resumed` for `--continue`, armed by the TUI's real
+    /// orchestrator model switch.
+    pub compact_gate: crate::agent::loop_::compact_gate::CompactGate,
+    /// Session work personality (`/personality`, todo-0.19.1 #7).
+    /// `None` = unset: no strategy section in the prompt, no brief
+    /// paragraph, no footer field — the pre-#7 behavior byte for byte.
+    /// Set at build time from the session (resumed) or the user's
+    /// choice (`/personality`); persisted via `PersonalityChange`.
+    pub personality: Option<crate::personality::Personality>,
 }
 
 /// Give every replayed tool call a result, synthesizing one where the

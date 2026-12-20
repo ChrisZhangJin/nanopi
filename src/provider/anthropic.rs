@@ -47,9 +47,19 @@ pub struct AnthropicProvider {
     /// Account override for Claude prompt-cache breakpoints; `None` =
     /// by model (`provider::prompt_cache_enabled`).
     pub prompt_cache: Option<bool>,
+    observed_prefix: crate::agent::provider_prefix::ObservedPrefix,
 }
 
 impl AnthropicProvider {
+    /// The full serialized request body for `ctx` — exactly what
+    /// [`request_body`] builds and [`stream_turn`] POSTs. Exposed for
+    /// offline prefix comparison (agent::provider_prefix): the compact path
+    /// snapshots this before appending a same-prefix checkpoint block and
+    /// asserts the base is unchanged. NOT sent anywhere by this method.
+    pub fn wire_body(&self, ctx: &Context) -> serde_json::Value {
+        self.request_body(ctx)
+    }
+
     pub fn new(
         base_url: impl Into<String>,
         api_key: impl Into<String>,
@@ -67,6 +77,7 @@ impl AnthropicProvider {
             idle_timeout: crate::provider::sse::stream_idle_timeout(),
             vendor: None,
             prompt_cache: None,
+            observed_prefix: Default::default(),
         }
     }
 
@@ -88,7 +99,7 @@ impl AnthropicProvider {
     }
 
     /// Final JSON sent to the Messages endpoint.
-    fn request_body(&self, ctx: &Context) -> Value {
+    pub(crate) fn request_body(&self, ctx: &Context) -> Value {
         let cache = crate::provider::prompt_cache_enabled(&self.model, self.prompt_cache);
         let mut body = build_request(ctx, &self.model, cache);
         let Some(vendor) = self.vendor.as_deref() else {
@@ -439,15 +450,42 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
         ANTHROPIC_ID
     }
 
+    async fn stream_prefix_append(
+        &self,
+        base: &Context,
+        instruction: &str,
+        tx: mpsc::Sender<AgentEvent>,
+    ) -> Result<Option<Usage>, String> {
+        let Some(body) = self.observed_prefix.checked_append(
+            (&self.base_url, &self.api_key),
+            base,
+            instruction,
+            |ctx| self.wire_body(ctx),
+        ) else {
+            return Ok(None);
+        };
+        self.stream_body(body, tx, true).await.map(Some)
+    }
+
     async fn stream_turn(
         &self,
         ctx: &Context,
         tx: mpsc::Sender<AgentEvent>,
     ) -> Result<Usage, String> {
+        self.stream_body(self.wire_body(ctx), tx, false).await
+    }
+}
+
+impl AnthropicProvider {
+    async fn stream_body(
+        &self,
+        body: Value,
+        tx: mpsc::Sender<AgentEvent>,
+        append: bool,
+    ) -> Result<Usage, String> {
         use futures_util::StreamExt;
 
         let url = format!("{}/v1/messages", self.base_url.trim_end_matches('/'));
-        let body = self.request_body(ctx);
 
         // ── Retry envelope: shared with openai.rs via `provider::stream_retry`.
         // Covers the HTTP open (429 / 5xx / transient network / send-timeout
@@ -469,7 +507,12 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
         // Timeline: one `request` container per logical request, one `headers`
         // span per physical try (design §1.2). A no-op outside a worker.
         use crate::agent::worker_timeline::{self as tl, Ids, Phase};
-        let mut env = Envelope::new(crate::diagnostics::Label::Anthropic, self.retry.clone());
+        let mut retry = self.retry.clone();
+        if append {
+            retry.max_attempts = 0;
+            retry.transient_max_attempts = 0;
+        }
+        let mut env = Envelope::new(crate::diagnostics::Label::Anthropic, retry);
         let tl_turn = crate::agent::loop_::timeline_turn();
         let tl_request_span = tl::span(
             Phase::Request,
@@ -963,6 +1006,10 @@ impl crate::agent::loop_::Provider for AnthropicProvider {
         // container span.
         env.finish_ok(&mut diagnostics_request);
         tl_request_span.end(tl::Outcome::Ok, tl::Fields::usage(&final_usage));
+        if !append {
+            self.observed_prefix
+                .record((&self.base_url, &self.api_key), &body);
+        }
         Ok(final_usage)
     }
 }

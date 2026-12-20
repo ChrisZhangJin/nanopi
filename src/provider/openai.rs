@@ -269,6 +269,7 @@ pub struct OpenAiProvider {
     /// Account override for Claude prompt-cache breakpoints; `None` =
     /// by model (`provider::prompt_cache_enabled`).
     pub prompt_cache: Option<bool>,
+    observed_prefix: crate::agent::provider_prefix::ObservedPrefix,
 }
 
 impl OpenAiProvider {
@@ -290,6 +291,7 @@ impl OpenAiProvider {
             vendor: None,
             split_inline_think: true,
             prompt_cache: None,
+            observed_prefix: Default::default(),
         }
     }
 
@@ -584,6 +586,23 @@ fn mark_last_message(m: &mut WireMessage) {
 }
 
 impl OpenAiProvider {
+    /// The full serialized request body for `ctx` — exactly what
+    /// [`stream_turn`] POSTs after vendor/thinking rewriting. Exposed for
+    /// offline prefix comparison (agent::provider_prefix): the compact path
+    /// snapshots this before appending a same-prefix checkpoint block and
+    /// asserts the base is unchanged. NOT sent anywhere by this method.
+    pub fn wire_body(&self, ctx: &Context) -> serde_json::Value {
+        let cache = crate::provider::prompt_cache_enabled(&self.model, self.prompt_cache);
+        let body_wire = build_request(ctx, &self.model, cache);
+        let mut body = serde_json::to_value(&body_wire).unwrap_or(serde_json::Value::Null);
+        if let (Some(vendor), Some(level)) = (self.vendor.as_deref(), ctx.thinking) {
+            if vendor.supports_thinking(&self.model) {
+                vendor.write_thinking(&mut body, level, &self.model);
+            }
+        }
+        body
+    }
+
     /// Stream a single assistant turn. Pushes AgentEvents to `tx`. Returns
     /// final usage.
     pub async fn stream_turn(
@@ -591,17 +610,16 @@ impl OpenAiProvider {
         ctx: &Context,
         tx: mpsc::Sender<AgentEvent>,
     ) -> Result<Usage, OpenAiError> {
+        self.stream_body(self.wire_body(ctx), tx, false).await
+    }
+
+    async fn stream_body(
+        &self,
+        body: Value,
+        tx: mpsc::Sender<AgentEvent>,
+        append: bool,
+    ) -> Result<Usage, OpenAiError> {
         let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
-        let cache = crate::provider::prompt_cache_enabled(&self.model, self.prompt_cache);
-        let body_wire = build_request(ctx, &self.model, cache);
-        // v0.9.3: serialize to Value so a vendor can add
-        // reasoning_effort / thinking / enable_thinking fields.
-        let mut body = serde_json::to_value(&body_wire).unwrap_or(serde_json::Value::Null);
-        if let (Some(vendor), Some(level)) = (self.vendor.as_deref(), ctx.thinking) {
-            if vendor.supports_thinking(&self.model) {
-                vendor.write_thinking(&mut body, level, &self.model);
-            }
-        }
 
         // ── Retry envelope: shared with anthropic.rs via `provider::stream_retry`.
         // Covers BOTH the HTTP open (429 / 5xx / transient network) AND
@@ -622,7 +640,12 @@ impl OpenAiProvider {
         // Timeline: one `request` container per logical request, one `headers`
         // span per physical try (design §1.2). A no-op outside a worker.
         use crate::agent::worker_timeline::{self as tl, Ids, Phase};
-        let mut env = Envelope::new(crate::diagnostics::Label::Openai, self.retry.clone());
+        let mut retry = self.retry.clone();
+        if append {
+            retry.max_attempts = 0;
+            retry.transient_max_attempts = 0;
+        }
+        let mut env = Envelope::new(crate::diagnostics::Label::Openai, retry);
         let tl_turn = crate::agent::loop_::timeline_turn();
         let tl_request_span = tl::span(
             Phase::Request,
@@ -1110,6 +1133,10 @@ impl OpenAiProvider {
         // retried try finally succeeded (design §2.2 rule 3).
         env.finish_ok(&mut diagnostics_request);
         tl_request_span.end(tl::Outcome::Ok, tl::Fields::usage(&final_usage));
+        if !append {
+            self.observed_prefix
+                .record((&self.base_url, &self.api_key), &body);
+        }
         Ok(final_usage)
     }
 }
@@ -1118,6 +1145,26 @@ impl OpenAiProvider {
 impl crate::agent::loop_::Provider for OpenAiProvider {
     fn id(&self) -> &'static str {
         "openai"
+    }
+
+    async fn stream_prefix_append(
+        &self,
+        base: &Context,
+        instruction: &str,
+        tx: mpsc::Sender<AgentEvent>,
+    ) -> Result<Option<Usage>, String> {
+        let Some(body) = self.observed_prefix.checked_append(
+            (&self.base_url, &self.api_key),
+            base,
+            instruction,
+            |ctx| self.wire_body(ctx),
+        ) else {
+            return Ok(None);
+        };
+        self.stream_body(body, tx, true)
+            .await
+            .map(Some)
+            .map_err(|e| e.to_string())
     }
 
     async fn stream_turn(

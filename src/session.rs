@@ -132,6 +132,24 @@ pub enum SessionEntry {
         summary: String,
         replaced_count: usize,
     },
+    /// A presentation checkpoint. Its inline payload and absolute tail
+    /// anchor are committed together. Old marker-only entries are inert.
+    #[serde(rename = "checkpoint")]
+    Checkpoint {
+        #[serde(default, deserialize_with = "checkpoint_field")]
+        timestamp: String,
+        /// 1-based JSONL line where the kept tail starts.
+        #[serde(default, deserialize_with = "checkpoint_field")]
+        cut_index: u64,
+        #[serde(default, deserialize_with = "checkpoint_field")]
+        replaced_count: usize,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "checkpoint_field"
+        )]
+        payload: Option<Box<crate::agent::checkpoint::CommittedCheckpoint>>,
+    },
     /// Written when the user forked to a new branch AND asked the agent
     /// to summarize the tail that got cut off. The summary carries
     /// what happened on the abandoned branch (files touched, decisions,
@@ -176,6 +194,30 @@ pub enum SessionEntry {
         #[serde(default)]
         jobs_stopped: usize,
     },
+    /// Written when the user switches the session work personality
+    /// (`/personality efficient|cautious`, todo-0.19.1 #7). Symmetric
+    /// with `ThinkingChange`: a knob position, replayed by session
+    /// loading into the resumed `SessionHeader.personality`. `None` on
+    /// the `to` side means "cleared back to unset" — serialized as
+    /// `null` so "off" stays distinguishable from an old entry that
+    /// predates this field.
+    #[serde(rename = "personality_change")]
+    PersonalityChange {
+        timestamp: String,
+        from: Option<String>,
+        to: Option<String>,
+    },
+    /// ISSUE #5: an idle-compaction pass considered history `version`
+    /// (skipped, committed, failed or cancelled). Local metadata only:
+    /// replayed into the compaction gate so a reload never re-tries the
+    /// same version, and its timestamp marks local activity. Never part
+    /// of the provider-facing context, never a tree/export row.
+    #[serde(rename = "idle_compact_attempt")]
+    IdleCompactAttempt {
+        #[serde(default)]
+        timestamp: String,
+        version: u64,
+    },
 }
 
 /// One agent that was live when the user quit.
@@ -214,6 +256,12 @@ pub struct SessionHeader {
     pub base_url: String,
     /// User-assigned name via `/name`. `None` until first set.
     pub name: Option<String>,
+    /// Session work personality (`/personality`, todo-0.19.1 #7),
+    /// carried by `PersonalityChange` entries replayed in order.
+    /// `None` = unset: the session keeps the previous behavior. A
+    /// header written before this field existed (or a fork of an old
+    /// session) reads as `None`, which is the compatible answer.
+    pub personality: Option<crate::personality::Personality>,
 }
 
 /// Compute the directory where session JSONL files live.
@@ -300,6 +348,7 @@ pub fn new_session_with_id(
         model: model.to_string(),
         base_url: base_url.to_string(),
         name: None,
+        personality: None,
     };
     let entry = SessionEntry::Header {
         version: 2,
@@ -346,6 +395,7 @@ pub fn new_ephemeral_session(
         model: model.to_string(),
         base_url: base_url.to_string(),
         name: None,
+        personality: None,
     };
     let entry = SessionEntry::Header {
         version: 2,
@@ -389,6 +439,7 @@ pub fn open_or_create_at(
         model: model.to_string(),
         base_url: base_url.to_string(),
         name: None,
+        personality: None,
     };
     let entry = SessionEntry::Header {
         version: 2,
@@ -404,6 +455,45 @@ pub fn open_or_create_at(
     Ok((header, false))
 }
 
+// A damaged optional checkpoint must not hide the remaining transcript.
+fn checkpoint_field<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned + Default,
+{
+    serde_json::Value::deserialize(deserializer)
+        .map(|value| serde_json::from_value(value).unwrap_or_default())
+}
+
+fn session_io(path: &Path, source: std::io::Error) -> SessionError {
+    SessionError::Io {
+        path: path.to_path_buf(),
+        source,
+    }
+}
+
+/// Resolve existing symlinks and lock a stable inode across transcript renames.
+fn lock_session(path: &Path) -> Result<(PathBuf, File), SessionError> {
+    let path = match path.canonicalize() {
+        Ok(path) => path,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => path.to_path_buf(),
+        Err(err) => return Err(session_io(path, err)),
+    };
+    let mut name = std::ffi::OsString::from(".");
+    name.push(path.file_name().unwrap_or_default());
+    name.push(".lock");
+    let lock_path = path.with_file_name(name);
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|e| session_io(&lock_path, e))?;
+    lock.lock().map_err(|e| session_io(&lock_path, e))?;
+    Ok((path, lock))
+}
+
 /// Append one entry to a session file. Each entry is one line.
 pub fn append_entry(path: &Path, entry: &SessionEntry) -> Result<(), SessionError> {
     if let Some(parent) = path.parent() {
@@ -412,10 +502,11 @@ pub fn append_entry(path: &Path, entry: &SessionEntry) -> Result<(), SessionErro
             source: e,
         })?;
     }
+    let (path, _lock) = lock_session(path)?;
     let mut f = OpenOptions::new()
         .create(true)
         .append(true)
-        .open(path)
+        .open(&path)
         .map_err(|e| SessionError::Io {
             path: path.to_path_buf(),
             source: e,
@@ -429,6 +520,44 @@ pub fn append_entry(path: &Path, entry: &SessionEntry) -> Result<(), SessionErro
         path: path.to_path_buf(),
         source: e,
     })?;
+    Ok(())
+}
+
+/// The sole commit point is the same-directory rename. Preserve all old
+/// bytes (including blank lines) and reject a stale replay under the same
+/// lock used by appenders and header edits.
+pub(crate) fn commit_checkpoint(
+    path: &Path,
+    snapshot: Vec<u8>,
+    entry: &SessionEntry,
+) -> Result<(), SessionError> {
+    commit_checkpoint_with(path, snapshot, entry, crate::util::fsx::atomic_write)
+}
+
+pub(crate) fn commit_checkpoint_with(
+    path: &Path,
+    mut snapshot: Vec<u8>,
+    entry: &SessionEntry,
+    replace: impl FnOnce(&Path, &[u8]) -> std::io::Result<()>,
+) -> Result<(), SessionError> {
+    let (path, _lock) = lock_session(path)?;
+    if std::fs::read(&path).map_err(|e| session_io(&path, e))? != snapshot {
+        return Err(session_io(
+            &path,
+            std::io::Error::other("session changed during compaction"),
+        ));
+    }
+    if !snapshot.ends_with(b"\n") {
+        snapshot.push(b'\n');
+    }
+    serde_json::to_writer(&mut snapshot, entry).expect("serialize checkpoint");
+    snapshot.push(b'\n');
+    replace(&path, &snapshot).map_err(|e| session_io(&path, e))?;
+    // Best effort after the commit: never report a rollback after rename.
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        let _ = File::open(parent).and_then(|dir| dir.sync_all());
+    }
     Ok(())
 }
 
@@ -541,7 +670,7 @@ pub fn fork_session_with_id(
     source: &Path,
     new_id: Option<&str>,
 ) -> Result<(PathBuf, SessionHeader), SessionError> {
-    let (src_hdr, entries) = read_session(source)?;
+    let (src_hdr, entries) = read_numbered_session(source)?;
 
     let dir = sessions_dir().ok_or_else(|| SessionError::Io {
         path: PathBuf::from("~/.nanopi/sessions"),
@@ -567,6 +696,7 @@ pub fn fork_session_with_id(
         model: src_hdr.model.clone(),
         base_url: src_hdr.base_url.clone(),
         name: src_hdr.name.clone(),
+        personality: src_hdr.personality,
     };
     let header_entry = SessionEntry::Header {
         version: 2,
@@ -579,9 +709,7 @@ pub fn fork_session_with_id(
         name: src_hdr.name.clone(),
     };
     append_entry(&path, &header_entry)?;
-    for e in entries {
-        append_entry(&path, &e)?;
-    }
+    copy_fork_entries(&path, entries.into_iter())?;
     Ok((path, header))
 }
 
@@ -602,10 +730,10 @@ pub fn fork_session_at(
     source: &Path,
     target_entry_index: usize,
 ) -> Result<(PathBuf, SessionHeader, Option<String>), SessionError> {
-    let (src_hdr, entries) = read_session(source)?;
+    let (src_hdr, entries) = read_numbered_session(source)?;
 
     let copy_until = target_entry_index.min(entries.len());
-    let prefill = entries.get(target_entry_index).and_then(|e| match e {
+    let prefill = entries.get(target_entry_index).and_then(|(_, e)| match e {
         SessionEntry::Message { role, content, .. } if role == "user" => Some(content.clone()),
         _ => None,
     });
@@ -628,6 +756,7 @@ pub fn fork_session_at(
         model: src_hdr.model.clone(),
         base_url: src_hdr.base_url.clone(),
         name: src_hdr.name.clone(),
+        personality: src_hdr.personality,
     };
     let header_entry = SessionEntry::Header {
         version: 2,
@@ -640,10 +769,36 @@ pub fn fork_session_at(
         name: src_hdr.name.clone(),
     };
     append_entry(&path, &header_entry)?;
-    for e in entries.iter().take(copy_until) {
-        append_entry(&path, e)?;
-    }
+    copy_fork_entries(&path, entries.into_iter().take(copy_until))?;
     Ok((path, header, prefill))
+}
+
+fn copy_fork_entries(
+    path: &Path,
+    entries: impl Iterator<Item = (u64, SessionEntry)>,
+) -> Result<(), SessionError> {
+    let mut lines = std::collections::HashMap::new();
+    for (i, (line, mut entry)) in entries.enumerate() {
+        // Forks reserialize entries without blank lines. Rebase both
+        // the tail anchor and evidence, leaving invalid markers inert.
+        if let SessionEntry::Checkpoint {
+            cut_index, payload, ..
+        } = &mut entry
+        {
+            *cut_index = lines.get(cut_index).copied().unwrap_or(0);
+            if let Some(payload) = payload {
+                payload.state.original_message_refs = payload
+                    .state
+                    .original_message_refs
+                    .iter()
+                    .map(|line| lines.get(line).copied().unwrap_or(0))
+                    .collect();
+            }
+        }
+        lines.insert(line, i as u64 + 2);
+        append_entry(path, &entry)?;
+    }
+    Ok(())
 }
 
 /// One displayable row in the fork tree picker. Matches PI's
@@ -748,6 +903,24 @@ pub fn tree_items(entries: &[SessionEntry]) -> Vec<TreeRow> {
                     prefill_text: None,
                 });
             }
+            SessionEntry::Checkpoint {
+                cut_index,
+                replaced_count,
+                ..
+            } => {
+                // ISSUE #4: the switch marker itself — the raw history
+                // is still in every row above it, so the marker names
+                // WHERE the checkpoint begins rather than hiding anything.
+                out.push(TreeRow {
+                    entry_index: i,
+                    role: "[checkpoint]".into(),
+                    preview: format!(
+                        "{} msgs summarized → kept from entry {}",
+                        replaced_count, cut_index
+                    ),
+                    prefill_text: None,
+                });
+            }
             // ToolResult is folded into its ToolCall row above; a
             // separate "[result]" row would double every tool.
             SessionEntry::ToolResult { .. } => {}
@@ -758,8 +931,11 @@ pub fn tree_items(entries: &[SessionEntry]) -> Vec<TreeRow> {
             // switch.
             SessionEntry::ModelChange { .. } => {}
             SessionEntry::ThinkingChange { .. } => {}
+            SessionEntry::PersonalityChange { .. } => {}
             // Bookkeeping about how the last run ended, not a turn.
             SessionEntry::QuitState { .. } => {}
+            // Local idle-compaction metadata (ISSUE #5), not a turn.
+            SessionEntry::IdleCompactAttempt { .. } => {}
         }
     }
     out
@@ -777,8 +953,9 @@ fn collapse_ws_truncate(s: &str, max_chars: usize) -> String {
 /// first read.
 pub fn set_session_name(path: &Path, name: Option<String>) -> Result<(), SessionError> {
     use std::io::Read;
+    let (locked_path, _lock) = lock_session(path)?;
     let mut buf = String::new();
-    std::fs::File::open(path)
+    std::fs::File::open(&locked_path)
         .map_err(|e| SessionError::Io {
             path: path.to_path_buf(),
             source: e,
@@ -811,13 +988,79 @@ pub fn set_session_name(path: &Path, name: Option<String>) -> Result<(), Session
     }
     // Atomic replace (temp file + rename, keeping the file's mode): a
     // crash mid-write must never leave a truncated session behind.
-    crate::tool::file_state::atomic_write(path, lines.join("\n").as_bytes()).map_err(|e| {
-        SessionError::Io {
+    crate::tool::file_state::atomic_write(&locked_path, lines.join("\n").as_bytes()).map_err(
+        |e| SessionError::Io {
             path: path.to_path_buf(),
             source: e,
-        }
-    })?;
+        },
+    )?;
     Ok(())
+}
+
+/// Record a personality switch as a `PersonalityChange` entry appended
+/// to the session. Append, not a header rewrite like `/name`: the
+/// value is replayed in order by session loading, so a switch made
+/// before a compaction survives it the same way a thinking change
+/// does. Best-effort callers ignore the error — a full disk must not
+/// turn a cosmetic setting into a failed command.
+pub fn append_personality_change(
+    path: &Path,
+    from: Option<crate::personality::Personality>,
+    to: Option<crate::personality::Personality>,
+) -> Result<(), SessionError> {
+    append_entry(
+        path,
+        &SessionEntry::PersonalityChange {
+            timestamp: time::now_iso8601(),
+            from: from.map(|p| p.as_str().to_string()),
+            to: to.map(|p| p.as_str().to_string()),
+        },
+    )
+}
+
+/// Record an idle-compaction attempt for history `version` (ISSUE #5).
+pub fn append_idle_compact_attempt(path: &Path, version: u64) -> Result<(), SessionError> {
+    append_entry(
+        path,
+        &SessionEntry::IdleCompactAttempt {
+            timestamp: time::now_iso8601(),
+            version,
+        },
+    )
+}
+
+/// The history version of the last idle-compaction attempt, if any.
+pub(crate) fn last_idle_compact_version<'a>(
+    entries: impl DoubleEndedIterator<Item = &'a SessionEntry>,
+) -> Option<u64> {
+    entries.rev().find_map(|e| match e {
+        SessionEntry::IdleCompactAttempt { version, .. } => Some(*version),
+        _ => None,
+    })
+}
+
+/// Local last-activity time (ISSUE #5): the later of the last user
+/// message and the last idle-compaction attempt, as recorded in the
+/// session. Local metadata for idle decisions only — never sent to a
+/// provider. ISO-8601 UTC strings compare chronologically.
+pub(crate) fn last_local_activity<'a>(
+    entries: impl DoubleEndedIterator<Item = &'a SessionEntry> + Clone,
+) -> Option<String> {
+    let user = entries.clone().rev().find_map(|e| match e {
+        SessionEntry::Message {
+            role, timestamp, ..
+        } if role == "user" => Some(timestamp),
+        _ => None,
+    });
+    let idle = entries.rev().find_map(|e| match e {
+        SessionEntry::IdleCompactAttempt { timestamp, .. } => Some(timestamp),
+        _ => None,
+    });
+    user.into_iter()
+        .chain(idle)
+        .filter(|t| !t.is_empty())
+        .max()
+        .cloned()
 }
 
 /// Summary row for the `/resume` picker: a session file with enough
@@ -952,6 +1195,7 @@ fn header_from_entry(entry: SessionEntry) -> Result<SessionHeader, SessionError>
                 model,
                 base_url,
                 name,
+                personality: None,
             })
         }
         _ => Err(SessionError::NotASession),
@@ -964,11 +1208,26 @@ fn header_from_entry(entry: SessionEntry) -> Result<SessionHeader, SessionError>
 /// (`append_entry`, `new_session`, `fork_*`, `set_active_session`)
 /// create what they need themselves.
 pub fn read_session(path: &Path) -> Result<(SessionHeader, Vec<SessionEntry>), SessionError> {
-    let file = File::open(path).map_err(|e| SessionError::Io {
-        path: path.to_path_buf(),
-        source: e,
-    })?;
-    let reader = BufReader::new(file);
+    let (header, entries) = read_numbered_session(path)?;
+    Ok((
+        header,
+        entries.into_iter().map(|(_, entry)| entry).collect(),
+    ))
+}
+
+pub(crate) type NumberedEntries = Vec<(u64, SessionEntry)>;
+
+pub(crate) fn read_numbered_session(
+    path: &Path,
+) -> Result<(SessionHeader, NumberedEntries), SessionError> {
+    let file = File::open(path).map_err(|e| session_io(path, e))?;
+    parse_session(path, BufReader::new(file))
+}
+
+pub(crate) fn parse_session(
+    path: &Path,
+    reader: impl BufRead,
+) -> Result<(SessionHeader, NumberedEntries), SessionError> {
     let mut entries = Vec::new();
     let mut header: Option<SessionHeader> = None;
     for (line_no, line) in reader.lines().enumerate() {
@@ -990,9 +1249,23 @@ pub fn read_session(path: &Path) -> Result<(SessionHeader, Vec<SessionEntry>), S
             header = Some(header_from_entry(entry)?);
             continue;
         }
-        entries.push(entry);
+        // Personality is a knob replayed in order (todo-0.19.1 #7):
+        // apply every switch seen while reading, so the returned
+        // header carries the value in force at the end of the
+        // transcript — the same answer a resumed session must load
+        // with. A switch is a knob position like `ThinkingChange`,
+        // not conversation content, so it stays out of `entries`
+        // readers' way exactly as they are used to.
+        if let SessionEntry::PersonalityChange { to, .. } = &entry {
+            if let Some(header) = header.as_mut() {
+                header.personality = to
+                    .as_deref()
+                    .and_then(crate::personality::Personality::parse);
+            }
+        }
+        entries.push(((line_no + 1) as u64, entry));
     }
-    Ok((header.expect("header parsed"), entries))
+    Ok((header.ok_or(SessionError::NotASession)?, entries))
 }
 
 /// Record the active session for a given cwd.

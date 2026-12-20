@@ -871,3 +871,116 @@ fn preview_reader_matches_full_parse() {
     assert!(read_session_preview(&bad).is_err());
     let _ = std::fs::remove_dir_all(&cwd);
 }
+
+// ── todo-0.19.1 #7: the personality knob (append + replay) ──────────
+
+/// A switch serializes with explicit nulls on the absent side (same
+/// contract as ThinkingChange: "off" must stay distinguishable from an
+/// old entry that predates the field) and survives the JSON round-trip.
+#[test]
+fn a_personality_change_to_unset_keeps_its_nulls() {
+    let e = SessionEntry::PersonalityChange {
+        timestamp: "2026-12-01T00:00:00Z".into(),
+        from: Some("efficient".into()),
+        to: None,
+    };
+    let json = serde_json::to_string(&e).unwrap();
+    assert!(
+        json.contains(r#""to":null"#),
+        "`to: None` must be an explicit null, got {json}"
+    );
+    match serde_json::from_str::<SessionEntry>(&json).unwrap() {
+        SessionEntry::PersonalityChange { from, to, .. } => {
+            assert_eq!(from.as_deref(), Some("efficient"));
+            assert_eq!(to, None);
+        }
+        other => panic!("wrong variant: {other:?}"),
+    }
+}
+
+/// The acceptance the knob stands on: a switch appended to a live
+/// session is replayed IN ORDER by `read_session`, so the header the
+/// resume path loads carries the value in force at the end of the
+/// transcript — including a later switch back to unset.
+#[test]
+fn personality_switches_replay_in_order_into_the_header() {
+    let _h = crate::TempNanopiHome::new();
+    let cwd = tmp();
+    let (path, _) = new_session(&cwd, "m", "https://api.example/v1").unwrap();
+
+    let parse = crate::personality::Personality::parse;
+    append_personality_change(&path, None, parse("efficient")).unwrap();
+    let (h, entries) = read_session(&path).unwrap();
+    assert_eq!(h.personality, parse("efficient"), "first switch in force");
+    // The switch IS in the entry list, like ThinkingChange: transcript
+    // renderers (HTML export, /resume replay) show it as a meta row,
+    // while the replay treats it as a knob, not content.
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|e| matches!(e, SessionEntry::PersonalityChange { .. }))
+            .count(),
+        1,
+        "the switch round-trips as an entry too"
+    );
+
+    append_personality_change(&path, parse("efficient"), parse("cautious")).unwrap();
+    append_personality_change(&path, parse("cautious"), None).unwrap();
+    let (h, _) = read_session(&path).unwrap();
+    assert_eq!(h.personality, None, "the LAST switch wins");
+
+    // And it is not `parse` that swallowed it: the entry is on disk.
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(text.matches("personality_change").count(), 3);
+    let _ = std::fs::remove_dir_all(&cwd);
+}
+
+/// A session with no switches (or written by an older version) resumes
+/// unset — the compatible default.
+#[test]
+fn a_session_without_switches_resumes_unset() {
+    let _h = crate::TempNanopiHome::new();
+    let cwd = tmp();
+    let (path, _) = new_session(&cwd, "m", "https://api.example/v1").unwrap();
+    let (h, _) = read_session(&path).unwrap();
+    assert_eq!(h.personality, None);
+    let _ = std::fs::remove_dir_all(&cwd);
+}
+
+// ── ISSUE #5: idle-compaction attempt markers (local metadata) ───────
+
+#[test]
+fn idle_compact_attempts_replay_the_last_version_and_activity() {
+    let _h = crate::TempNanopiHome::new();
+    let cwd = tmp();
+    let (path, _) = new_session(&cwd, "m", "https://api.example/v1").unwrap();
+    // An old session without markers loads as before.
+    let (_, entries) = read_session(&path).unwrap();
+    assert_eq!(last_idle_compact_version(entries.iter()), None);
+
+    append_entry(
+        &path,
+        &SessionEntry::Message {
+            id: "u".into(),
+            timestamp: "2026-12-01T00:00:00Z".into(),
+            role: "user".into(),
+            content: "hi".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        last_local_activity(read_session(&path).unwrap().1.iter()).as_deref(),
+        Some("2026-12-01T00:00:00Z")
+    );
+    append_idle_compact_attempt(&path, 7).unwrap();
+    append_idle_compact_attempt(&path, u64::MAX).unwrap();
+    let (_, entries) = read_session(&path).unwrap();
+    assert_eq!(last_idle_compact_version(entries.iter()), Some(u64::MAX));
+    let activity = last_local_activity(entries.iter()).unwrap();
+    assert!(activity.as_str() > "2026-12-01T00:00:00Z", "{activity}");
+    // Not a tree row, not a transcript turn.
+    assert!(tree_items(&entries)
+        .iter()
+        .all(|r| !r.role.contains("idle")));
+    let _ = std::fs::remove_dir_all(&cwd);
+}

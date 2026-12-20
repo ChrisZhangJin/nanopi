@@ -228,7 +228,8 @@ impl Agent {
         } else {
             false
         };
-        if !pending_pause {
+        let gate_pending = self.compact_gate.is_pending();
+        if !pending_pause && !gate_pending {
             self.maybe_compact(tx).await;
         }
         if withdrawn() {
@@ -250,6 +251,16 @@ impl Agent {
             } => (effective_msg, skill),
             PromptPlan::Stop(text) => return Ok(text),
         };
+
+        // Check before persisting the prompt, but include it in the size
+        // estimate for the first ordinary request.
+        let checked_gate = gate_pending && !pending_pause;
+        if checked_gate {
+            let mut gate = std::mem::take(&mut self.compact_gate);
+            let result = gate.check(self, &effective_msg, Some(tx)).await;
+            self.compact_gate = gate;
+            result?;
+        }
 
         let user_entry = SessionEntry::Message {
             id: uuid::v7().to_string(),
@@ -317,7 +328,13 @@ impl Agent {
         // ── Provider / tool rounds ──────────────────────────────────────
         // `true` = the turn ended inside the loop; `final_text` already
         // holds the text this function returns.
-        if self
+        let continuation = self
+            .compact_gate
+            .continuation
+            .as_ref()
+            .map(|_| (std::time::Instant::now(), self.model.clone()));
+        let mut rounds = continuation.as_ref().map(|_| Vec::new());
+        let iteration_result = self
             .run_iterations(
                 effective_msg,
                 chat,
@@ -332,9 +349,26 @@ impl Agent {
                 &mut submission,
                 &mut turn_tokens,
                 &mut follow_up_queue,
+                rounds.as_mut(),
             )
-            .await?
-        {
+            .await;
+        if let (Some((started, model)), Some(rounds)) = (continuation, rounds) {
+            if !rounds.is_empty() {
+                use crate::agent::compact_metrics::{self as metrics, ContinuationMetrics};
+                if let Some(pending) = self.compact_gate.continuation.take() {
+                    metrics::record_continuation(
+                        self.compact_gate.metrics_path().as_deref(),
+                        pending.id,
+                        ContinuationMetrics {
+                            model,
+                            elapsed_ms: metrics::elapsed_ms(started),
+                            rounds,
+                        },
+                    );
+                }
+            }
+        }
+        if iteration_result? {
             return Ok(final_text);
         }
         // ── MessageEnd hook (v0.11.0) ───────────────────────────────────
@@ -389,7 +423,7 @@ impl Agent {
             // No further iteration in this turn. Do not pass the refreshed
             // brief through a summary request, or deliver stale steers later.
             *steer_rx = None;
-        } else {
+        } else if !checked_gate {
             self.maybe_compact(tx).await;
         }
 
