@@ -1205,6 +1205,11 @@ async fn session_recall_reads_the_running_session_only() {
         "{}",
         out.content
     );
+    // The empty session path must not leave a `..lock` behind in the cwd.
+    assert!(
+        !std::path::Path::new("..lock").exists(),
+        "stray ..lock in cwd"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

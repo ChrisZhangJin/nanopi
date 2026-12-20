@@ -984,3 +984,26 @@ fn idle_compact_attempts_replay_the_last_version_and_activity() {
         .all(|r| !r.role.contains("idle")));
     let _ = std::fs::remove_dir_all(&cwd);
 }
+
+#[test]
+fn empty_session_path_is_refused_without_creating_a_lock() {
+    let dir = tmp();
+    for bad in [PathBuf::new(), dir.join("missing").join("..")] {
+        let err = lock_session(&bad).expect_err("file-name-less path must be refused");
+        assert!(err.to_string().contains("no file name"), "{bad:?}: {err}");
+    }
+    let entry = SessionEntry::ToolCall {
+        id: "call_1".into(),
+        timestamp: time::now_iso8601(),
+        tool_name: "bash".into(),
+        arguments: serde_json::json!({}),
+    };
+    let err = append_entry(Path::new(""), &entry).expect_err("empty path must be refused");
+    assert!(err.to_string().contains("no file name"), "{err}");
+    assert_eq!(
+        std::fs::read_dir(&dir).unwrap().count(),
+        0,
+        "lock created in {dir:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

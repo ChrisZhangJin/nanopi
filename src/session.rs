@@ -479,8 +479,19 @@ fn lock_session(path: &Path) -> Result<(PathBuf, File), SessionError> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => path.to_path_buf(),
         Err(err) => return Err(session_io(path, err)),
     };
+    // An empty or file-name-less path (``, `/`, `dir/..`) would make the
+    // lock `..lock` in the cwd; refuse before touching the filesystem.
+    let Some(file_name) = path.file_name().filter(|n| !n.is_empty()) else {
+        return Err(session_io(
+            &path,
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "session path has no file name",
+            ),
+        ));
+    };
     let mut name = std::ffi::OsString::from(".");
-    name.push(path.file_name().unwrap_or_default());
+    name.push(file_name);
     name.push(".lock");
     let lock_path = path.with_file_name(name);
     let lock = OpenOptions::new()
