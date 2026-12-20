@@ -586,8 +586,12 @@ example `Auto: org/coder — success 0.91 (n=14) · beats org/big 0.93 (n=9) (co
 ```toml
 [orchestrator]
 auto_explore = 0.05         # 0 disables exploration; 0..=1
-auto_strategy = "random"    # previous behaviour: uniform shuffle (default "scored")
 ```
+
+Economy ranks candidates that are estimated to succeed at least 0.6 of
+the time (the outcome layer's fallback estimate) by total score —
+cost, speed, network penalty and load/balance, plus 1 for a matching
+preference tag — and with none qualified it takes the most reliable.
 
 A preference never selects the Orchestrator. The orchestrator model never picks
 worker models either: the agent tool has no `model` field while worker routing
@@ -733,7 +737,7 @@ doesn't know to `custom`:
 
 ```json
 {
-  "generated_by": "0.19.1",
+  "generated_by": "0.19.2",
   "custom": [
     { "id": "some-new-model", "vendor": "openai", "context_window": 2000000 }
   ],

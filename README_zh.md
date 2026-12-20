@@ -465,8 +465,10 @@ worker 打分。打分在本地完成，不调用模型或外部服务，公式�
 ```toml
 [orchestrator]
 auto_explore = 0.05         # 0 关闭探索；取值 0..=1
-auto_strategy = "random"    # 回到旧行为：均匀随机（默认 "scored"）
 ```
+
+Economy 在估计成功率 ≥ 0.6 的合格候选（逐层回退的估计值）中按总分排序：
+成本、速度、网络惩罚与负载/余额，命中偏好 tag 再 +1；没有合格者时取成功率最高的。
 
 ```toml
 [orchestrator]
@@ -549,7 +551,7 @@ auto-compact 也只能退回到更粗糙的字符数阈值。底栏原来的 `(a
 
 ```json
 {
-  "generated_by": "0.19.1",
+  "generated_by": "0.19.2",
   "custom": [
     { "id": "some-new-model", "vendor": "openai", "context_window": 2000000 }
   ],

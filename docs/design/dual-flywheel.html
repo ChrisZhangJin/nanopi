@@ -1,0 +1,197 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>双飞轮图解 · dual-flywheel</title>
+<style>
+body{font:15px/1.6 system-ui,sans-serif;max-width:960px;margin:0 auto;padding:12px;color:#222;background:#fafafa}
+h1{font-size:22px}h2{font-size:18px;border-left:4px solid #36c;padding-left:8px;margin-top:28px}
+.fig{overflow-x:auto;background:#fff;border:1px solid #ddd;border-radius:6px;padding:10px}
+.row{display:flex;align-items:center;gap:6px;min-width:620px;margin:6px 0}
+.row.wrap{flex-wrap:wrap;min-width:0}
+.box{border:2px solid #36c;border-radius:6px;padding:6px 10px;background:#eef3ff;text-align:center;flex:1}
+.box.e{border-color:#c63;background:#fff1e8}.box.v{border-color:#287;background:#e8f8f0}
+.box.pub{border-color:#888;background:#f0f0f0;border-style:dashed}
+.box.bad{border-color:#c33;background:#fdeaea}.box.ok{border-color:#2a2;background:#eaf8ea}
+.arr{font-weight:bold;color:#555;white-space:nowrap}
+.note{font-size:13px;color:#555;margin:4px 0}
+.warn{background:#fff6d6;border:1px solid #e0c050;padding:8px 10px;border-radius:6px}
+code{background:#eee;padding:0 3px;border-radius:3px}
+.svgfig{overflow-x:auto;-webkit-overflow-scrolling:touch;background:#fff;border:1px solid #ddd;border-radius:6px;padding:6px}
+.svgfig svg{display:block;width:100%;min-width:880px;height:auto}
+.tbl{overflow-x:auto}
+table{border-collapse:collapse;min-width:620px;width:100%;background:#fff;font-size:14px}
+th,td{border:1px solid #ccc;padding:4px 8px;vertical-align:top;text-align:left}
+th{background:#f0f0f0}
+</style>
+</head>
+<body>
+<h1>双飞轮：演化 E 与验证 V（离线图解）</h1>
+<p class="note">依据同目录 <code>dual-flywheel.md</code>。本页自包含，无外链资源、无脚本；窄屏时图可横向滚动。图下文字与图等效。</p>
+
+<h2>图 1　主图：两个交叠闭环</h2>
+<div class="svgfig">
+<svg viewBox="0 0 1100 620" role="img" aria-labelledby="t1 d1" xmlns="http://www.w3.org/2000/svg" font-family="system-ui,sans-serif">
+<title id="t1">双飞轮：E 环与 V 环交叠</title>
+<desc id="d1">左侧 E 演化环五步、右侧 V 验证环五步各自闭环；中央交叠区是两者真实交流：E 向 V 交提案、候选、实验意图，V 向 E 回冻结验收公开部分、结果与证据摘要；中央另有拟议的跨轮实验摘要共享层。底部红色虚线为失败回流到 E 的诊断，绿色为通过进入人审。</desc>
+<defs>
+<marker id="aE" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#c63"/></marker>
+<marker id="aV" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#287"/></marker>
+<marker id="aX" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#333"/></marker>
+<marker id="aF" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#c33"/></marker>
+<marker id="aP" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#2a2"/></marker>
+<marker id="aI" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#b80"/></marker>
+</defs>
+<!-- 椭圆底色：E 中心 (380,290)，V 中心 (720,290)，半轴 300×200 -->
+<ellipse cx="380" cy="290" rx="300" ry="200" fill="#fff1e8" fill-opacity=".55"/>
+<ellipse cx="720" cy="290" rx="300" ry="200" fill="#e8f8f0" fill-opacity=".55"/>
+<!-- E 环弧线（逆时针，经上缘向右） -->
+<g fill="none" stroke="#c63" stroke-width="2.5" marker-end="url(#aE)">
+<path d="M84 257A300 200 0 0 1 139 171"/>
+<path d="M265 105A300 200 0 0 1 380 90"/>
+<path d="M535 119A300 200 0 0 1 535 461"/>
+<path d="M380 490A300 200 0 0 1 265 475"/>
+<path d="M139 409A300 200 0 0 1 84 323"/>
+</g>
+<!-- V 环弧线（顺时针） -->
+<g fill="none" stroke="#287" stroke-width="2.5" marker-end="url(#aV)">
+<path d="M720 90A300 200 0 0 1 835 105"/>
+<path d="M961 171A300 200 0 0 1 1016 257"/>
+<path d="M1016 323A300 200 0 0 1 961 409"/>
+<path d="M835 475A300 200 0 0 1 720 490"/>
+<path d="M565 461A300 200 0 0 1 565 119"/>
+</g>
+<!-- 环标题 -->
+<g text-anchor="middle">
+<text x="255" y="276" font-size="17" font-weight="bold" fill="#a4410f">nanopi-E 演化环</text>
+<text x="255" y="297" font-size="12" fill="#555">独立 orchestrator</text>
+<text x="255" y="314" font-size="12" fill="#555">私有会话 / 记忆 / attempts</text>
+<text x="845" y="276" font-size="17" font-weight="bold" fill="#1b6a4a">nanopi-V 验证环</text>
+<text x="845" y="297" font-size="12" fill="#555">独立 orchestrator</text>
+<text x="845" y="314" font-size="12" fill="#555">私有留出用例 / 会话 / 记忆</text>
+</g>
+<!-- E 步骤框 136×50 -->
+<g font-size="13" text-anchor="middle">
+<g fill="#fff" stroke="#c63" stroke-width="2">
+<rect x="12" y="265" width="136" height="50" rx="8"/><rect x="119" y="112" width="136" height="50" rx="8"/><rect x="390" y="72" width="136" height="50" rx="8"/><rect x="390" y="458" width="136" height="50" rx="8"/><rect x="119" y="418" width="136" height="50" rx="8"/>
+</g>
+<text x="80" y="286">E① 取问题</text><text x="80" y="304">与经验</text>
+<text x="187" y="133">E② 提出</text><text x="187" y="151">可测假设</text>
+<text x="458" y="93">E③ 按冻结验收</text><text x="458" y="111">实现候选</text>
+<text x="458" y="479">E④ 读结果</text><text x="458" y="497">与证据</text>
+<text x="187" y="439">E⑤ 诊断/调整假设</text><text x="187" y="457">或准备人审</text>
+</g>
+<text x="8" y="398" font-size="12" fill="#a4410f">↺ 再开始</text>
+<!-- V 步骤框 -->
+<g font-size="13" text-anchor="middle">
+<g fill="#fff" stroke="#287" stroke-width="2">
+<rect x="574" y="72" width="136" height="50" rx="8"/><rect x="845" y="112" width="136" height="50" rx="8"/><rect x="952" y="265" width="136" height="50" rx="8"/><rect x="845" y="418" width="136" height="50" rx="8"/><rect x="574" y="458" width="136" height="50" rx="8"/>
+</g>
+<text x="642" y="93">V① 收提案</text><text x="642" y="111">澄清需求</text>
+<text x="913" y="133">V② 定义并</text><text x="913" y="151">冻结验收</text>
+<text x="1020" y="286">V③ runner 运行</text><text x="1020" y="304">基线与候选</text>
+<text x="913" y="439">V④ 判定 verdict</text><text x="913" y="457">并归档</text>
+<text x="642" y="479">V⑤ 提炼下轮</text><text x="642" y="497">验证改进</text>
+</g>
+<!-- 中央交叠：真实交流 -->
+<g text-anchor="middle">
+<text x="550" y="163" font-size="13" font-weight="bold" fill="#333">交叠 = 真实交流</text>
+<text x="550" y="190" font-size="12" fill="#a4410f">提案 · 候选 · 实验意图</text>
+<line x1="470" y1="203" x2="630" y2="203" stroke="#c63" stroke-width="2.5" marker-end="url(#aE)"/>
+<text x="550" y="237" font-size="11" fill="#1b6a4a">冻结验收公开部分 · 结果 · 证据摘要</text>
+<line x1="630" y1="252" x2="470" y2="252" stroke="#287" stroke-width="2.5" marker-end="url(#aV)"/>
+<rect x="446" y="280" width="208" height="88" rx="6" fill="#fff" stroke="#666" stroke-dasharray="5 3"/>
+<text x="550" y="297" font-size="12" font-weight="bold">拟议共享层（未实现）</text>
+<text x="550" y="313" font-size="11">跨轮实验摘要：通过与失败都留</text>
+<text x="550" y="328" font-size="11" fill="#a4410f">E 读写：假设·候选·被否证点</text>
+<text x="550" y="343" font-size="11" fill="#1b6a4a">V 读写：条件·对照·verdict</text>
+<text x="550" y="358" font-size="11" fill="#555">按 轮次/候选/验收 标识关联</text>
+<text x="550" y="385" font-size="11" fill="#555">不共用 orchestrator</text>
+<text x="550" y="399" font-size="11" fill="#555">不共享原始会话/留出用例</text>
+</g>
+<!-- 证据不足：V 内部补证 -->
+<path d="M985 430Q1075 410 1068 322" fill="none" stroke="#b80" stroke-width="2" stroke-dasharray="6 3" marker-end="url(#aI)"/>
+<text x="1096" y="500" font-size="11" fill="#8a5a00" text-anchor="end">证据不足 → V 先补证重跑</text>
+<!-- 失败回流到 E⑤ -->
+<path d="M940 468V592H187V476" fill="none" stroke="#c33" stroke-width="2.5" stroke-dasharray="8 4" marker-end="url(#aF)"/>
+<text x="560" y="610" font-size="12" fill="#a22" text-anchor="middle">fail → 回 E 诊断 → 记录被否证尝试 → 有预算：新候选按同一冻结验收重测；否则结束/交人工</text>
+<!-- 通过进入人审 -->
+<path d="M850 468V538H676" fill="none" stroke="#2a2" stroke-width="2.5" marker-end="url(#aP)"/>
+<rect x="424" y="520" width="250" height="38" rx="6" fill="#eaf8ea" stroke="#2a2" stroke-width="2"/>
+<text x="549" y="536" font-size="12" text-anchor="middle">pass → 人审复核 → 人工采纳</text>
+<text x="549" y="551" font-size="11" text-anchor="middle" fill="#555">独立入口；不自动采纳、不合并</text>
+<text x="760" y="530" font-size="11" fill="#1a7a1a" text-anchor="middle">pass</text>
+</svg>
+</div>
+<p class="note">图例：橙色实线 = E 环步骤；绿色实线 = V 环步骤；中央两条横箭头 = 两环之间的真实交接；虚线框 = 拟议共享层；红色虚线 = 失败回流；黄色虚线 = 证据不足时 V 内部补证；绿色粗线 = 通过进入人审。</p>
+
+<h3>图 1 的等效文字说明</h3>
+<ol>
+<li><b>E 环（演化）</b>：① 取问题与经验 → ② 提出可测假设 → ③ 按已冻结验收实现候选 → ④ 读结果与证据 → ⑤ 诊断/调整假设，或（verdict 为 pass 时）准备人审 → 再开始。</li>
+<li><b>V 环（验证）</b>：① 收提案并澄清 → ② 定义并冻结验收（夹具、基线、判定规则、留出用例）→ ③ 由独立 runner 运行基线与候选 → ④ 判定 verdict 并归档 → ⑤ 从经验提炼下轮验证改进 → 回到 ①。</li>
+<li><b>中央交叠是真实交流，不是共用 orchestrator</b>：两环各有自己的 orchestrator、<code>NANOPI_HOME</code> 与私有状态。E→V：提案、候选（带哈希）、实验意图；V→E：冻结验收的公开部分、结果（verdict）、证据摘要。交接都走公开交接目录与 <code>transitions/</code> 提交点。冻结验收之前 V 不接候选。</li>
+<li><b>失败（fail）</b>：回到 E⑤ 诊断 → 把被否证的尝试记下 → 若还有候选预算（<code>max_candidates</code>、token、墙钟），出新候选并在<b>同一份冻结验收</b>下重测；预算用尽则本轮结束，附全部 verdict 交人工决定。</li>
+<li><b>证据不足（inconclusive）</b>：缺证据不等于通过。先由 V 补证（显式 <code>kind: rerun</code>，runner 崩溃不算候选 fail），补齐后再判定。</li>
+<li><b>通过（pass）</b>：才进入人审；P0 的 pass 必须人工复核，采纳只认独立入口写的人工记录，不自动采纳、不自动合并或发布。</li>
+<li><b>新发现的验收缺口只进下一轮</b>：本轮冻结的验收不改；缺口由 V⑤ 带入下一轮提案与验收。</li>
+</ol>
+
+<h2>共享实验摘要（拟议，尚未实现）</h2>
+<p class="warn"><b>现状：</b><code>dual-flywheel.md</code> 中的 <code>memory/attempts.jsonl</code> 是 E、V <b>各写本侧 home、只供本侧下一轮读</b>的私有记录，<b>目前并不共享</b>。下面的“跨轮实验摘要”是本图提出的拟议共享层，需另行设计与评审后才可能落地；它不替代两份私有 attempts。</p>
+<div class="tbl">
+<table>
+<tr><th></th><th>E 写入</th><th>V 写入</th></tr>
+<tr><th>内容</th><td>假设；候选哈希；预期效果与实际改动；被否证点</td><td>运行条件（含 <code>isolation</code>）；基线对照；真实退出码与 verdict；证据摘要哈希</td></tr>
+<tr><th>按角色检索</th><td>E 读：避免重复已被否证的试错</td><td>V 读：改进下一轮用例与验收</td></tr>
+<tr><th>关联键</th><td colspan="2"><code>round_id</code> + <code>candidate_sha256</code> + <code>acceptance_sha256</code>；通过与失败都保留</td></tr>
+<tr><th>可信度</th><td colspan="2">每条标注 <b>实测</b>（runner 证据支撑）或 <b>推断</b>（agent 的解释），检索时区别对待</td></tr>
+<tr><th>不共享</th><td colspan="2">原始会话、留出用例原文、秘密/凭据、两侧私有记忆；摘要不触发任何自动采纳</td></tr>
+</table>
+</div>
+<p><b>示例</b>（沿用设计稿 §7 的管道退出码轮次，字段为示意）：</p>
+<ul>
+<li>E 条目：<code>r-0007 / cand c1… / acc a9…</code>｜假设“在报告文本里加提示即可让 agent 不误报”｜改动：只改提示文本｜预期：报告 1/3｜被否证点：真实退出码仍为 0（<b>实测</b>）；原因“提示不改变管道退出码”（<b>推断</b>）。</li>
+<li>V 条目：同一关联键｜条件：<code>isolation: weak</code>、公开夹具 2 条 + 留出 1 条（仅计数与哈希）｜对照：基线 0/0，候选 0/0｜verdict：fail｜<code>evidence_sha256</code>：e5…（<b>实测</b>）｜下轮改进：补“成功管道仍报 0”的公开用例（<b>推断</b>，仅下轮生效）。</li>
+</ul>
+
+<h2>图 2　架构：两个本机 nanopi 与公开契约</h2>
+<div class="fig">
+<div class="row">
+<div class="box e"><b>nanopi-E 演化</b><br>orchestrator 按状态派 agent<br>私有状态：会话、记忆、attempts</div>
+<span class="arr">⇄</span>
+<div class="box pub"><b>公开交接目录</b><br>提案 / 验收（公开部分）<br>候选 / 结果 verdict</div>
+<span class="arr">⇄</span>
+<div class="box v"><b>nanopi-V 验证</b><br>orchestrator 按状态派 agent<br>私有状态：留出用例、会话、记忆</div>
+</div>
+<div class="row">
+<div class="box pub">E 看不到留出用例（共享目录只有数量与哈希摘要）</div>
+<span class="arr">→</span>
+<div class="box">独立 runner 执行候选并写证据</div>
+<span class="arr">→</span>
+<div class="box ok">人工采纳（独立入口，agent 写的决定不认）</div>
+</div>
+</div>
+<p class="note">E 与 V 各有独立 orchestrator 与私有状态，只通过公开契约交换：提案、验收、候选、结果。</p>
+<p class="warn"><b>注意：</b>两个 <code>NANOPI_HOME</code> 不等于权限隔离。同 UID 下目录分开只是路径约定；真正隔离要靠 OS 边界（不同 UID、容器或 bwrap）。P0 只证明流程，标 <code>isolation: weak</code>，不计成效统计。</p>
+
+<h2>图 3　恢复：权威与重复处理</h2>
+<div class="fig">
+<div class="row">
+<div class="box"><b>P0</b> 人工串行<br>弱隔离，只验证流程</div><span class="arr">→</span>
+<div class="box ok"><b>P1</b> <code>transitions/</code> 是唯一权威<br>视图可由它重放重建</div>
+</div>
+<div class="row">
+<div class="box pub">重复通知<br>哈希已被引用 → 只确认，不重派</div>
+<span class="arr">→</span>
+<div class="box e">候选已落盘、转换未提交<br>优先接续，校验哈希后提交</div>
+<span class="arr">→</span>
+<div class="box bad">校验不符 → quarantine</div>
+</div>
+</div>
+<p class="note">保证至少尝试一次、提交至多一次；<b>不承诺 exactly-once</b>，外部副作用（shell、构建）可能重复。</p>
+
+<h2>附：本地验证的一个陷阱</h2>
+<p class="warn">管道末端成功会掩盖上游失败：<code>cmd | tail</code> 的退出码是 <code>tail</code> 的 0，即使 <code>cmd</code> 已失败。判定必须看上游真实退出码（<code>set -o pipefail</code> 或 <code>PIPESTATUS</code>），不能只看管道末端。</p>
+</body>
+</html>
