@@ -688,7 +688,7 @@ base_url = "https://api.openai.com/v1"
 #
 # [orchestrator]
 # model = "anthropic/claude-opus-4-7"
-# preference = "auto"                    # high_quality | fast | auto
+# preference = "auto"                    # high_quality | economy | auto  ("fast" is still read as economy)
 # thinking = "high"                      # reserved for a later release
 # economy_explore = 0.15                 # Economy exploration; 0 disables
 #

@@ -92,7 +92,7 @@ timeout  = "10s"                        # 默认 10s，上限 60s
 notify   = "Workbench has {count} new work item(s); run `wb next`."
 # 可选（默认值）：
 # cooldown = "60s"       # 同一 watch 两次通知的最短间隔
-# max_notices = 20       # 每会话上限，超出自动暂停（/watch resume 可清零）
+# max_notices_per_hour = 20   # 滚动 1 小时窗口上限；超出则暂缓，窗口放开后再通知（Q7）
 # enabled = true
 ```
 
@@ -188,7 +188,7 @@ P1 只在 **turn 边界**投递：空闲 tick（`event_loop.rs:268`）和 turn �
 - turn 以 `QueuedTurn::Other(text)` 起，`render_prompt_echo` 画成普通灰色用户卡片（`handle.rs:970`）。文本是 `[watch workbench] Workbench has 2 new work item(s); run \`wb next\`.`，**不是** agent report，不会走折叠预览（`cards.rs:181-185` 只认 `[agent aN finished: …]`、`[chain …]`、`[batch …]`）。
 - 会话 JSONL 里就是这一行 user 消息（`turn.rs:265-270`），`/resume`、`/fork`、`/export` 都看得到。
 - 起 turn 前 `dim_line` 一行 `◉ watch workbench: 2 new`（仿 `drive.rs:631-633` 的 `⏲ running a scheduled task`），让用户知道这不是自己输入的。
-- 是否标为无人值守（隐藏 `ask_user`）：P1 **不标**（见 §11 Q5）。
+- 无人值守标记：**已决定标为无人值守，隐藏 `ask_user`**（§11 Q5，0.19.3 已实现；原 P1 草案是不标）。
 
 ### 6.4 通知合并与限额
 
@@ -196,9 +196,9 @@ P1 只在 **turn 边界**投递：空闲 tick（`event_loop.rs:268`）和 turn �
 |------|------|------|
 | 每 watch 同时最多 1 条待投递通知 | 固定 | 等待打字门期间又来新 key，更新这一条的 `{count}`/`{new}`，不排多条 |
 | `cooldown` | 60s | 两次通知的最短间隔，防 flapping |
-| `max_notices` | 20/会话/watch | 与 `MAX_PLUGIN_TURNS_PER_SESSION=20`（`plugin_send.rs:79`）同量级；超限自动暂停并打印一行，`/watch resume` 清零。**按会话而非按小时**，理由同 `plugin_send.rs:71-76` |
+| `max_notices_per_hour` | 20/小时/watch（滚动窗口） | **已决定（Q7，0.19.3 已实现）**：按小时滚动窗口，不再按会话；超限不再自动暂停：通知被暂缓（`Throttled`），key 保持未通知，窗口放开后再发。草案原为 20/会话、超限自动暂停（沿用 `plugin_send.rs:71-76` 的取舍） |
 | 轮询退避 | 见 §8 | 失败时降低命令频率 |
-| 全局上限 | 所有 watch 合计 60/会话 | 多个 watch 之和的兜底（具体数值待定，§11 Q7） |
+| 全局上限 | 所有 watch 合计 60/小时（滚动窗口） | 多个 watch 之和的兜底（Q7 已决定，0.19.3 已实现） |
 
 ### 6.5 与 turn 状态的细节
 
@@ -291,7 +291,7 @@ on_new = "chat-ack-bot"      # 仅允许 ~/.nanopi/watch/ 下的可执行文件�
 **单元测试**（`src/watch/tests.rs`，沿用 `plugin_send.rs:306-307` 的 `mod tests` 惯例）：
 - 解析：合法 `{count, keys}`；缺 `keys`；负数/小数 `count`；`keys` 含非法字符/超长/超 1000 个；stdout 超 64 KiB；非 JSON；额外字段被忽略。
 - 去重：同 key 不重复通知；key 消失后重新出现会再通知；无 keys 时 count 增/减；`reset()` 后 pending 重新通知。
-- 限额：cooldown 内不通知；达到 `max_notices` 自动暂停，`resume` 清零；同一 watch 排队中新 key 合并为一条。
+- 限额：cooldown 内不通知；达到每小时上限则暂缓、窗口放开后再发（Q7）；同一 watch 排队中新 key 合并为一条。
 - 退避：失败次数 → 间隔序列与 10 分钟上限；5 次失败暂停；成功复位。
 - 通知渲染：前缀固定；未知占位符加载期拒绝；`{count}/{new}/{name}` 替换；**远端 JSON 里的任意字符串字段不会出现在输出里**。
 - 配置：项目层 `[[watch]]` 在不受信时不生效、受信时生效；`--no-watch`/`--no-hooks` 关闭；name 重复被拒绝。
@@ -317,21 +317,21 @@ Tier 2 脚本动作（§7.2）；后台 worker 支持；turn 中途 steer 投递
 2. **契约形状 — 已解决（2026-12-20）**：`wb inbox --watch` 原生输出本契约的 `{"count":N,"keys":["id",...]}`（`wb:9-10`、`workbench.py:268-279`），不需要 `jq`、`count_path`/`keys_path` 或 `--summary`。证据：README「nanopi watch sidecar」（`README.md:68-84`）直接给出 `command = "WB_TOKEN=$WB_WATCH_TOKEN wb inbox --watch"`，与 §3.1 示例一致。
 3. **「永不 ack」如何强制 — 已解决（2026-12-20）**：workbench 已有 watch token。`POST /runs` 返回 `watch_tokens`（`workbench.py:226`），`WATCH_SCOPES = {"read_inbox_summary"}`（`workbench.py:22`），`_auth` 对 kind=watch 的 token 在非 `watch_ok` 端点一律 403（`workbench.py:100-110`），`inbox_summary` 本身只读。由服务端 token scope 强制，不再依赖命令作者的约定（§4 第 9 点）。
 4. **goal 期间是否允许 watch 开 turn**：与 plugin/agent report 一致即可，还是在 goal live 时只通知不开 turn？
-5. **无人值守标记**：watch 触发的 turn 是否隐藏 `ask_user`（像 scheduled task，`dispatch.rs:614-618`）？默认「否」，因为用户可能在场，且 `ask_user` 只是挂起；但用户不在场时 turn 会一直挂着。
+5. **无人值守标记 — 已决定（0.19.3 已实现）：隐藏 `ask_user`**。watch 触发的 turn 计入 `unattended_automation_turn`（`app.watch_turn`，`commands/dispatch.rs:618-623`），与 scheduled task 一致。原问题：watch 触发的 turn 是否隐藏 `ask_user`（像 scheduled task，`dispatch.rs:614-618`）？默认「否」，因为用户可能在场，且 `ask_user` 只是挂起；但用户不在场时 turn 会一直挂着。
 6. **投递前复核**：通知排队期间 key 可能已被 ack。是否在投递前同步再跑一次命令（多一次进程，少一个空 turn）？
-7. **上限数值**：`cooldown=60s`、`max_notices=20`、全局 60 是否合适？20 沿用了 plugin 的数，但 watch 的「正常使用」可能一天几十次，是否改为按小时滚动窗口（与 `plugin_send.rs:71-76` 的取舍相反）？
+7. **上限数值 — 已决定（0.19.3 已实现）：按小时滚动窗口，每 watch 默认 20/h，全局 60/h**（`max_notices_per_hour`，`GLOBAL_MAX_PER_HOUR = 60`，`src/watch.rs`）；`cooldown=60s` 不变。原问题：`cooldown=60s`、`max_notices=20`、全局 60 是否合适？20 沿用了 plugin 的数，但 watch 的「正常使用」可能一天几十次，是否改为按小时滚动窗口（与 `plugin_send.rs:71-76` 的取舍相反）？
 8. **项目层 hooks 未受信任门限制**（§2.3 的顺带发现）是否要单独开 issue？watch 不跟随这个行为。
 9. **多会话重复通知**可接受吗？或者需要一个本机的 lock/leader 文件？
 10. **通知语言与措辞**：前缀固定为英文 `[watch <name>]`，模板由用户写。是否需要一个内置默认模板（例如无 `notify` 时用 `"{count} new item(s) from watch {name}."`）？
 
-> Q5（无人值守标记）与 Q7（上限数值）保持未决，留给用户在 0.19.3 决定；在此之前 §3–§6 的默认值不因 §12 的评审建议而改变。
+> Q5（无人值守标记）与 Q7（上限数值）已在 0.19.3 决定并实现：watch turn 隐藏 `ask_user`；上限改为按小时滚动窗口，每 watch 默认 20/h，全局 60/h。
 
 ## 12. 评审意见（2026-12-20）
 
-以下是评审发现的缺口，作为**建议**记录，不是已采纳的决定；Q5、Q7 仍待用户在 0.19.3 决定。
+以下是评审发现的缺口，作为**建议**记录；其中 Q5（建议 2）与 Q7（建议 4）已在 0.19.3 采纳并实现，其余仍是建议。
 
 1. **退出清理（建议：P1 必做）**。watch task 由 `tokio::spawn` 起，TUI 退出时不会被 drop；`process::exit` 路径什么都不 drop，`kill_on_drop` 永远不会执行。且命令以 `process_group(0)` 起在自己的进程组里（`job.rs:691`），可能比 nanopi 活得久。建议：所有退出路径显式 abort 每个 watch task 并杀其进程组（复用 `GroupKill`）。注意 `b9c01cc` 之后 quit 默认保留 worker agent；watch **不得**继承该行为。
-2. **Q5：建议在 watch 触发的 turn 里隐藏 `ask_user`**，与 scheduled task 同样处理（`unattended_automation_turn`，`commands/dispatch.rs:614-618`）。否则无人值守的 turn 会一直挂在提问上。这是建议，Q5 仍开放。
+2. **Q5：建议在 watch 触发的 turn 里隐藏 `ask_user`**，与 scheduled task 同样处理（`unattended_automation_turn`，`commands/dispatch.rs:614-618`）。否则无人值守的 turn 会一直挂在提问上。Q5 已决定并实现（0.19.3）。
 3. **从未处理的通知不会被重复提醒**（§5.2 第 6 条）。建议把 `renotify` 提前进 P1，或至少在状态行显示「已通知但仍 pending」的数量。
 4. **`max_notices = 20` 每会话对一轮 workbench run 太小**：每个 E→V→runner 步骤都是新 item。建议改为按小时滚动窗口（Q7）。
 5. **`keys` 被 summary 截断到 1000**（`workbench.py` `inbox_summary` 返回 `ids[:1000]`），超出的 id 看起来像先消失又出现。当前规模无害；已在 §3.2 契约表记录该行为。

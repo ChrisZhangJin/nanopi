@@ -2,11 +2,11 @@
 
 已完成的 0.19.1/0.19.2 记录（#1–#15）已从本文件移除，历史见 git 历史（commit `fbd5923`）与 [docs/releases/v0.19.2.md](docs/releases/v0.19.2.md)。
 
-**状态索引：** #1 待处理，#2 待处理，#3 待处理，#4 部分修复（95d02dc 修复编译错误；CI -D warnings 仍有 2 个 dead_code，待处理）。
+**状态索引：** #1 已完成（缓存输入按缓存价计费仍待处理），#2 已完成，#3 已完成，#4 已完成，#5 已完成，#6 待处理，#7 已完成，#8 待处理，#9 待处理。
 
 ## 1. 无价格模型的 Economy 成本估算严重失真
 
-状态：待处理
+状态：已完成（c44fa82 无价不计成本惩罚、`Est. cost` 显示 `unknown`；1f89ecb 补 hy4-flash 与 deepseek-v4.1-flash-1214 内置价；15e5616 统计忽略损坏的 outcome 行）。「缓存命中的输入按缓存价计费」尚未实现，待处理。
 
 ### 现象
 
@@ -38,7 +38,7 @@ agent 面板的路由候选表中，`tencent/hy4-flash` 与 `tencent/deepseek-v4
 
 ## 2. 每个 worker agent 只允许一个目标（当前为 1–2 个）
 
-状态：待处理
+状态：已完成（e354f33）
 
 ### 现象
 
@@ -67,7 +67,7 @@ agent 面板的路由候选表中，`tencent/hy4-flash` 与 `tencent/deepseek-v4
 
 ## 3. 实现 watch-sidecar（后台轮询、零 token 唤醒会话）
 
-状态：待处理
+状态：已完成（80d8e93 核心模块/配置/轮询/去重/限额；0c5a324 TUI 投递；0a4ce16 `/watch` 命令、状态徽标、文档）。与本地 workbench 的端到端验证：未核实。
 
 ### 现象
 
@@ -92,7 +92,7 @@ agent 面板的路由候选表中，`tencent/hy4-flash` 与 `tencent/deepseek-v4
 
 ## 4. v0.19.2 发布缺少 Windows 二进制
 
-状态：部分修复（95d02dc 修复编译错误；CI -D warnings 仍有 2 个 dead_code，待处理）
+状态：已完成（95d02dc 门控 unix-only 的 `precreate_private`；5163e93 修复 `-D warnings` 下的 dead_code）。下一次 CI `check (windows)` 与 release windows job 的实际结果：未核实。
 
 ### 现象
 
@@ -112,3 +112,107 @@ release run #24 的 windows-x86_64 失败，exit 101；其余 10 个构建成功
 
 - 下一版本 CI 的 `check (windows)` 与 release windows job 均通过。
 - 本地 pre-release 检查包含上述 windows-gnu `-D warnings` cargo check。
+
+## 5. Economy 探索（economy_explore）
+
+状态：已完成（8c77f07）
+
+### 现象
+
+Economy 总是挑得分最高的那一个模型，用户希望带一点随机性，避免永远只用同一个模型、新模型拿不到数据。
+
+### 已核实代码事实
+
+- `[orchestrator] economy_explore`，默认 `0.15`（`DEFAULT_ECONOMY_EXPLORE`，`src/worker_routing.rs`），`0` 关闭；配置校验在加载时（`src/config.rs` `economy_explore()`）。
+- 探索只在得分与最优合格候选相差不超过 `ECONOMY_EXPLORE_MARGIN = 1.5` 的合格候选中抽取，不会跳到贵得多的模型。
+- 样本数少于 `LAYER_MIN_SAMPLES` 的候选（冷启动）抽取权重 `ECONOMY_EXPLORE_COLD_WEIGHT = 2.0`，其余为 1.0。
+
+### 预期验收
+
+- `economy_explore = 0` 时行为与之前一致；默认下偶尔选到次优但相近的模型；冷启动模型被更常抽到。
+
+## 6. 仓库根目录与 worktree 出现空的 `..lock` 文件
+
+状态：待处理
+
+### 现象
+
+今天 agent 运行期间，仓库根目录与 agent worktree 里出现 0 字节的未跟踪文件 `..lock`（根目录那个修改时间是 12-18 03:35）。
+
+### 已核实代码事实
+
+- `lock_session`（`src/session.rs:476`）把锁文件建在 `"." + file_name + ".lock"`；空路径 `file_name()` 为空，锁文件就是 `..lock`，建在当前工作目录。`append_entry` 在创建锁文件之后才打开 `""` 失败，所以锁文件会留下。
+- 已复现来源：测试 `session_recall_reads_the_running_session_only`（`src/agent/loop_/tests.rs:1201`）以 `PathBuf::new()` 调 `run_one_tool(..., ToolCallOrigin::Model)`，Model 来源会记录会话（`records_session`），`append_entry("")` → `lock_session("")`。在空目录里单独跑该测试二进制，该目录里就多出一个 0 字节 `..lock`。所以凡是在仓库根或 worktree 里跑 `cargo test`，就会留下它。
+- 生产路径未发现空路径调用者：`--session-file` 由 `child_env.rs:25` 固定传 `<dir>/transcript.jsonl`；TUI/print 的会话路径来自 `session` 模块。
+
+### 方案
+
+- `lock_session` 对空路径（或 `file_name()` 为 `None`）直接返回错误，不创建锁文件。
+- 该测试改用临时目录里的路径，或显式不记录会话。
+
+### 预期验收
+
+- 跑完 `cargo test --lib` 后工作目录里没有 `..lock`。
+- 有单测：`append_entry(Path::new(""), ..)` 返回 Err 且不建文件。
+
+## 7. worker 的归档环境变量泄漏给子命令（误报 retry_storm）
+
+状态：已完成（9038921）
+
+### 现象
+
+worker 里跑测试时，被测代码继承了 `NANOPI_WORKER_DIR` 等变量，往真实归档里写了假的重试事件，导致误报 `retry_storm`。
+
+### 已核实代码事实
+
+- 源码中只有 `NANOPI_WORKER_DIR`、`NANOPI_TIMELINE_PROC`、`NANOPI_TIMELINE_DISPATCH` 三个变量指向归档文件；`NANOPI_TIMELINE_*` 只有 PROC 与 DISPATCH 两个。
+- 9038921 加 `util::shell::WORKER_ARCHIVE_ENV`，bash 工具、后台 job、watch 轮询、MCP stdio 子进程都会移除这三个变量；hooks 本来就 `env_clear()`。`NANOPI_AGENT_ID` 等保留。嵌套 worker 由 `src/tool/agent/run.rs` 显式设置，不受影响。
+- 回归测试：bash 与 `job_start` 各一个，断言三个变量不存在且 `NANOPI_AGENT_ID` 仍在。
+
+### 预期验收
+
+- 在 worker 内跑 `cargo test` 不再往真实归档写事件；真实 worker 的端到端确认：未核实。
+
+## 8. 项目 `.nanopi/config.toml` 的 `[hooks.*]` 绕过项目信任门
+
+状态：待处理（已核实成立）
+
+### 现象
+
+设计文档 watch-sidecar §2.3 / Q8 怀疑：项目层 hooks 不受 `project_trusted` 限制。
+
+### 已核实代码事实
+
+- `settings::load_settings(&cwd)`（`src/settings.rs:106`）没有信任参数：它读 `config::load_config(cwd)`，其中 `./.nanopi/config.toml` 经 `merge()` 拼接 hooks（`src/config.rs` ~1566-1596，不看信任），再读 `./.nanopi/settings.toml`（`settings.rs` ~139 起）。调用点 `mode/print.rs:262`、`mode/tui.rs:1044` 也拿不到 `project_trusted`。
+- `project_trusted` 在 `main.rs:1067` 算出，只传给 skills、prompt override 与 watch；project pool 与 `[[watch]]` 在 `load_config_layers` 里被单独摘出来不参与 merge，hooks 没有这样处理。
+- `PermissionGate::from_cli` 忽略 `_approve`（`src/agent/permission.rs:43`）；唯一的开关是 `--no-hooks`。
+- hook 的 `command` 是 shell 命令，所以打开一个不受信任的仓库会在 `session_start`/`input` 等事件执行仓库提供的命令。
+
+### 方案
+
+- 与 pool、watch 同一模式：项目层 hooks（config.toml 与 settings.toml）单独摘出，只在 `project_trusted` 时追加；`load_settings` 增加信任参数。
+- 未受信任时打印一行提示项目 hooks 被忽略。
+
+### 预期验收
+
+- 未信任目录下项目 hooks 不触发，`-a` 或已信任后触发；有回归测试。
+
+## 9. 偶发失败的测试 `auto_dispatch_records_a_scored_route_and_skips_unavailable_endpoints`
+
+状态：待处理
+
+### 现象
+
+`tool::agent::tests::auto_dispatch_records_a_scored_route_and_skips_unavailable_endpoints` 基线上约 25% 失败（30 次中 7 次）。
+
+### 已核实代码事实
+
+- Auto 的 Thompson 排序抽样用 `WorkerRouting.uniform` = `random_uniform`（`src/worker_routing.rs:285/1502`，按时间与计数器播种）；Auto 在排序结果里再用 `pick` = `random_index`（同样时间播种，`:284/337`）。两者在测试里都没有固定随机数，排序结果因时间而异。
+
+### 方案
+
+- 测试里把 `uniform` 与 `pick` 换成固定序列（字段已可替换），或为 `random_uniform`/`random_index` 增加可注入的种子。
+
+### 预期验收
+
+- 该测试连续运行 100 次全部通过。
