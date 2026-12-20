@@ -82,9 +82,8 @@ pub(super) fn add_tag_column(conn: &rusqlite::Connection) -> Result<(), String> 
 
 /// Every goal tag a dispatcher has ever generated (todo 0.19.1 #3): all
 /// goals of a dispatch, not just the first, recorded at dispatch time —
-/// independently of whether the worker succeeds. `CREATE TABLE IF NOT
-/// EXISTS` on every open, so existing v4 stores gain it without a
-/// migration or a `SCHEMA_VERSION` bump.
+/// independently of whether the worker succeeds. Existing v4 stores gain
+/// it on a write-capable open without a `SCHEMA_VERSION` bump.
 const GOAL_TAGS: &str = "CREATE TABLE IF NOT EXISTS goal_tags (
     tag TEXT PRIMARY KEY,
     first_seen_ms INTEGER NOT NULL,
@@ -161,6 +160,43 @@ pub struct OutcomeAgg {
     pub avg_turns: f64,
     pub avg_tokens: f64,
     pub avg_duration_ms: f64,
+}
+
+/// Where an outcome row's `(account, model)` came from, as far as the row
+/// itself can tell (todo 0.19.1 #6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutcomeIdentity {
+    /// A concrete account and model.
+    Known,
+    /// A fixture identity the integration tests dispatch to
+    /// (`tests/agent_spawn.rs`); proven to have leaked into a real store.
+    Test,
+    /// The account or model is missing (`""` / `(inherit)`). Source not
+    /// established: NOT assumed to be test data, only not attributable.
+    Unknown,
+}
+
+/// The exact `(account, model)` pairs the integration tests use. Matched
+/// whole, never by substring, so a real model name is never caught.
+const TEST_IDENTITIES: [(&str, &str); 2] = [("fixture", "fake-model"), ("beta", "org/fake-worker")];
+
+/// Classify `(account, model)`; see [`OutcomeIdentity`].
+pub fn outcome_identity(account: &str, model: &str) -> OutcomeIdentity {
+    let (account, model) = (account.trim(), model.trim());
+    if account.is_empty() || model.is_empty() || model == "(inherit)" {
+        OutcomeIdentity::Unknown
+    } else if TEST_IDENTITIES.contains(&(account, model)) {
+        OutcomeIdentity::Test
+    } else {
+        OutcomeIdentity::Known
+    }
+}
+
+/// Whether routing may learn from rows of `(account, model)`: only known
+/// identities. Test and unknown rows stay in the store and in
+/// `/stats outcomes` (labelled), but never score a candidate.
+pub fn routable_identity(account: &str, model: &str) -> bool {
+    outcome_identity(account, model) == OutcomeIdentity::Known
 }
 
 /// Token and request totals.
@@ -350,15 +386,21 @@ impl Store {
         now_ms: i64,
         half_life_days: f64,
     ) -> Result<Vec<OutcomeAgg>, String> {
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT account, model, difficulty, at, score, turns, tokens, duration_ms
+        self.query_outcome_stats(now_ms, half_life_days)
+            .map_err(sql_err)
+    }
+
+    pub(crate) fn query_outcome_stats(
+        &self,
+        now_ms: i64,
+        half_life_days: f64,
+    ) -> rusqlite::Result<Vec<OutcomeAgg>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT account, model, difficulty, at, score, turns, tokens, duration_ms
                  FROM dispatch_outcomes WHERE score IS NOT NULL
                  ORDER BY account, model, difficulty",
-            )
-            .map_err(sql_err)?;
-        let mut rows = stmt.query([]).map_err(sql_err)?;
+        )?;
+        let mut rows = stmt.query([])?;
         let half_life = if half_life_days > 0.0 {
             half_life_days
         } else {
@@ -372,15 +414,12 @@ impl Store {
             agg.avg_tokens = s.1 / n;
             agg.avg_duration_ms = s.2 / n;
         };
-        while let Some(r) = rows.next().map_err(sql_err)? {
-            let (account, model, difficulty): (String, String, String) = (
-                r.get(0).map_err(sql_err)?,
-                r.get(1).map_err(sql_err)?,
-                r.get(2).map_err(sql_err)?,
-            );
-            let at: i64 = r.get(3).map_err(sql_err)?;
-            let score = r.get::<_, f64>(4).map_err(sql_err)?.clamp(0.0, 1.0);
-            let num = |i: usize| r.get::<_, i64>(i).map(|v| v.max(0) as f64).map_err(sql_err);
+        while let Some(r) = rows.next()? {
+            let (account, model, difficulty): (String, String, String) =
+                (r.get(0)?, r.get(1)?, r.get(2)?);
+            let at: i64 = r.get(3)?;
+            let score = r.get::<_, f64>(4)?.clamp(0.0, 1.0);
+            let num = |i: usize| r.get::<_, i64>(i).map(|v| v.max(0) as f64);
             let (turns, tokens, dur) = (num(5)?, num(6)?, num(7)?);
             let same = out.last().is_some_and(|a| {
                 a.account == account && a.model == model && a.difficulty == difficulty
@@ -448,26 +487,22 @@ impl Store {
         tag: &str,
         now_ms: i64,
         half_life_days: f64,
-    ) -> Result<Vec<TagOutcome>, String> {
+    ) -> rusqlite::Result<Vec<TagOutcome>> {
         let half_life = if half_life_days > 0.0 {
             half_life_days
         } else {
             OUTCOME_HALF_LIFE_DAYS
         };
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT account, model, at, score FROM dispatch_outcomes
+        let mut stmt = self.conn.prepare(
+            "SELECT account, model, at, score FROM dispatch_outcomes
                  WHERE tag = ?1 AND score IS NOT NULL ORDER BY account, model",
-            )
-            .map_err(sql_err)?;
-        let mut rows = stmt.query(params![tag]).map_err(sql_err)?;
+        )?;
+        let mut rows = stmt.query(params![tag])?;
         let mut out: Vec<TagOutcome> = Vec::new();
-        while let Some(r) = rows.next().map_err(sql_err)? {
-            let (account, model): (String, String) =
-                (r.get(0).map_err(sql_err)?, r.get(1).map_err(sql_err)?);
-            let at: i64 = r.get(2).map_err(sql_err)?;
-            let score = r.get::<_, f64>(3).map_err(sql_err)?.clamp(0.0, 1.0);
+        while let Some(r) = rows.next()? {
+            let (account, model): (String, String) = (r.get(0)?, r.get(1)?);
+            let at: i64 = r.get(2)?;
+            let score = r.get::<_, f64>(3)?.clamp(0.0, 1.0);
             if !out
                 .last()
                 .is_some_and(|o| o.account == account && o.model == model)
@@ -513,6 +548,74 @@ impl Store {
             .map_err(sql_err)?;
         }
         tx.commit().map_err(sql_err)
+    }
+
+    /// One-time-safe history backfill of `goal_tags` (todo 0.19.1 #3).
+    /// Sources, both explicit tags only (never inferred from text):
+    /// * `dispatch_outcomes.tag` of rows whose `(account, model)` is a
+    ///   known identity ([`routable_identity`]); test and unknown-identity
+    ///   rows are skipped. That column only ever held the first goal's tag.
+    /// * `archived`: `(tag, seen_ms)` pairs the caller read from archived
+    ///   `plan.json` `goals[].tag` (see
+    ///   [`super::outcome_archive::archived_goal_tags`]).
+    ///
+    /// Tags are normalised and deduplicated (earliest/latest time kept per
+    /// tag). Existing rows are never touched (`ON CONFLICT DO NOTHING`), so
+    /// a tag a new dispatch already recorded keeps its timestamps and a
+    /// rerun changes nothing. Returns the number of rows inserted.
+    pub fn backfill_goal_tags(&mut self, archived: &[(String, i64)]) -> Result<usize, String> {
+        let mut seen: std::collections::BTreeMap<String, (i64, i64)> =
+            std::collections::BTreeMap::new();
+        let mut add = |tag: &str, first: i64, last: i64| {
+            if let Some(tag) = crate::agent::brief::normalize_tag(tag) {
+                let e = seen.entry(tag).or_insert((first, last));
+                e.0 = e.0.min(first);
+                e.1 = e.1.max(last);
+            }
+        };
+        {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT tag, account, model, MIN(at), MAX(at) FROM dispatch_outcomes
+                     WHERE tag IS NOT NULL AND TRIM(tag) <> ''
+                     GROUP BY tag, account, model",
+                )
+                .map_err(sql_err)?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, i64>(4)?,
+                    ))
+                })
+                .map_err(sql_err)?;
+            for row in rows {
+                let (tag, account, model, first, last) = row.map_err(sql_err)?;
+                if routable_identity(&account, &model) {
+                    add(&tag, first, last);
+                }
+            }
+        }
+        for (tag, at) in archived {
+            add(tag, *at, *at);
+        }
+        let tx = self.conn.transaction().map_err(sql_err)?;
+        let mut inserted = 0usize;
+        for (tag, (first, last)) in &seen {
+            inserted += tx
+                .execute(
+                    "INSERT INTO goal_tags (tag, first_seen_ms, last_seen_ms) VALUES (?1, ?2, ?3)
+                     ON CONFLICT(tag) DO NOTHING",
+                    params![tag, first, last],
+                )
+                .map_err(sql_err)?;
+        }
+        tx.commit().map_err(sql_err)?;
+        Ok(inserted)
     }
 
     /// Known goal tags, most recently used first, at most `limit`
@@ -756,14 +859,25 @@ fn fmt_duration(ms: f64) -> String {
     }
 }
 
-/// Lines of `/stats outcomes`: one per `(account/model, difficulty)`,
-/// grouped by account/model (groups by total n, descending), rows by n
-/// descending. `filter` keeps `account/model` containing it.
+/// Widest `account/model` cell of `/stats outcomes`; longer names are cut.
+const OUTCOME_NAME_MAX_COLS: usize = 40;
+
+/// `s` padded with spaces to `w` terminal columns (CJK counts double).
+fn pad_cols(s: &str, w: usize) -> String {
+    let n = unicode_width::UnicodeWidthStr::width(s);
+    format!("{s}{}", " ".repeat(w.saturating_sub(n)))
+}
+
+/// Lines of `/stats outcomes`: one row per known `(account/model, difficulty)`,
+/// grouped by account/model (groups by total n, then rows by n, descending).
+/// `filter` matches the full raw `account/model`.
 pub fn format_outcome_stats(aggs: &[OutcomeAgg], filter: Option<&str>) -> Vec<String> {
     use crate::mode::agents_strip::display_safe;
     let key = |a: &OutcomeAgg| format!("{}/{}", a.account, a.model);
     let mut rows: Vec<&OutcomeAgg> = aggs
         .iter()
+        // Test fixtures and rows missing account/model are not shown.
+        .filter(|a| outcome_identity(&a.account, &a.model) == OutcomeIdentity::Known)
         .filter(|a| filter.is_none_or(|f| key(a).contains(f)))
         .collect();
     if rows.is_empty() {
@@ -790,37 +904,98 @@ pub fn format_outcome_stats(aggs: &[OutcomeAgg], filter: Option<&str>) -> Vec<St
             .then_with(|| b.n.cmp(&a.n))
             .then_with(|| a.difficulty.cmp(&b.difficulty))
     });
-    let name_w = rows
+    use crate::mode::agents_strip::{display_width, truncate_to_width};
+    let full_names: Vec<String> = rows
         .iter()
-        .map(|a| display_safe(&key(a)).chars().count())
-        .max()
-        .unwrap_or(5)
-        .clamp(5, 50);
-    let diff_w = rows
+        .map(|a| format!("{}/{}", display_safe(&a.account), display_safe(&a.model)))
+        .collect();
+    // Long names are cut with `…` so the numeric columns stay aligned;
+    // the full name is listed under the table.
+    let names: Vec<String> = full_names
         .iter()
-        .map(|a| a.difficulty.chars().count().max(1))
-        .max()
-        .unwrap_or(1)
-        .max(4);
-    let mut out: Vec<String> = rows
-        .iter()
-        .map(|a| {
-            let name = display_safe(&key(a));
-            let diff = if a.difficulty.is_empty() { "-".to_string() } else { display_safe(&a.difficulty) };
-            format!(
-                "{name:<name_w$}  {diff:<diff_w$}  success {:.2}  n {}  turns {:.1}  tokens {}  time {}",
-                smoothed_success(a.w_succ, a.w_fail, tier_prior(&a.model)),
-                a.n,
-                a.avg_turns,
-                fmt_tokens(a.avg_tokens),
-                fmt_duration(a.avg_duration_ms),
-            )
+        .map(|n| {
+            if display_width(n) > OUTCOME_NAME_MAX_COLS {
+                format!("{}…", truncate_to_width(n, OUTCOME_NAME_MAX_COLS - 1))
+            } else {
+                n.clone()
+            }
         })
         .collect();
+    // Missing difficulty is shown as such, never as `easy`.
+    let diffs: Vec<String> = rows
+        .iter()
+        .map(|a| {
+            if a.difficulty.trim().is_empty() {
+                "unrated".to_string()
+            } else {
+                display_safe(&a.difficulty)
+            }
+        })
+        .collect();
+    let name_w = names
+        .iter()
+        .map(|n| display_width(n))
+        .max()
+        .unwrap_or(0)
+        .max(display_width("Account/Model"));
+    let diff_w = diffs
+        .iter()
+        .map(|d| display_width(d))
+        .max()
+        .unwrap_or(0)
+        .max(display_width("Difficulty"));
+    let row = |name: &str, diff: &str, cells: [&str; 5]| {
+        format!(
+            "{}  {}  {:>7}  {:>7}  {:>9}  {:>10}  {:>8}",
+            pad_cols(name, name_w),
+            pad_cols(diff, diff_w),
+            cells[0],
+            cells[1],
+            cells[2],
+            cells[3],
+            cells[4],
+        )
+    };
+    let mut out = vec![
+        "Dispatch outcomes by account/model and difficulty".to_string(),
+        row(
+            "Account/Model",
+            "Difficulty",
+            ["Success", "Samples", "Avg turns", "Avg tokens", "Avg time"],
+        ),
+    ];
+    for ((a, name), diff) in rows.iter().zip(&names).zip(&diffs) {
+        let success = format!(
+            "{:.2}",
+            smoothed_success(a.w_succ, a.w_fail, tier_prior(&a.model))
+        );
+        let n = a.n.to_string();
+        let turns = format!("{:.1}", a.avg_turns);
+        let tokens = fmt_tokens(a.avg_tokens);
+        let time = fmt_duration(a.avg_duration_ms);
+        out.push(row(name, diff, [&success, &n, &turns, &tokens, &time]));
+    }
     out.push(format!(
-        "success = decay-weighted ({OUTCOME_HALF_LIFE_DAYS:.0}-day half-life), smoothed towards the model tier prior \
-         (strength {PRIOR_STRENGTH:.0}); turns/tokens/time are per-dispatch averages"
+        "Success is an estimate, not a measured rate: outcomes are weighted with a \
+         {OUTCOME_HALF_LIFE_DAYS:.0}-day half-life and shrunk towards a model-tier prior \
+         worth {PRIOR_STRENGTH:.0} samples."
     ));
+    out.push(
+        "Samples = scored dispatches recorded; averages are per dispatch. \
+         Difficulty by planned steps: easy 0–4, medium 5–8, hard 9+; unrated = not recorded."
+            .into(),
+    );
+    let mut cut: Vec<&str> = names
+        .iter()
+        .zip(&full_names)
+        .filter(|(s, f)| s != f)
+        .map(|(_, f)| f.as_str())
+        .collect();
+    cut.dedup();
+    if !cut.is_empty() {
+        out.push("Full names:".into());
+        out.extend(cut.iter().map(|f| format!("  {f}")));
+    }
     out
 }
 
@@ -887,24 +1062,111 @@ pub fn record_goal_tags_in_background(home: &std::path::Path, tags: Vec<String>)
     }
 }
 
+/// Why an unknown-identity row is unknown, from the stored values alone
+/// (nothing is inferred about which account or model really ran). `None`
+/// for a known or test identity.
+pub fn unknown_identity_kind(account: &str, model: &str) -> Option<&'static str> {
+    if outcome_identity(account, model) != OutcomeIdentity::Unknown {
+        return None;
+    }
+    let (account, model) = (account.trim(), model.trim());
+    Some(
+        match (account.is_empty(), model.is_empty(), model == "(inherit)") {
+            (true, true, _) => "account and model missing",
+            (true, false, true) => "account missing, model (inherit)",
+            (false, _, true) => "model (inherit)",
+            (true, false, false) => "account missing",
+            (false, true, _) => "model missing",
+            (false, false, false) => unreachable!("known identity"),
+        },
+    )
+}
+
+/// Lines of `/stats outcomes --unknown`: the rows [`format_outcome_stats`]
+/// hides because their identity is missing, one per `(kind, difficulty)`,
+/// largest first. Read-only; says they stay out of routing. `filter`
+/// matches the raw `account/model`, as in the default view.
+pub fn format_unknown_outcome_stats(aggs: &[OutcomeAgg], filter: Option<&str>) -> Vec<String> {
+    use crate::mode::agents_strip::display_safe;
+    let mut groups: std::collections::BTreeMap<(&'static str, String), u64> =
+        std::collections::BTreeMap::new();
+    for a in aggs {
+        let Some(kind) = unknown_identity_kind(&a.account, &a.model) else {
+            continue;
+        };
+        if filter.is_some_and(|f| !format!("{}/{}", a.account, a.model).contains(f)) {
+            continue;
+        }
+        let diff = if a.difficulty.trim().is_empty() {
+            "unrated".to_string()
+        } else {
+            display_safe(&a.difficulty)
+        };
+        *groups.entry((kind, diff)).or_default() += a.n;
+    }
+    if groups.is_empty() {
+        return vec!["no unknown-identity dispatch outcomes recorded".into()];
+    }
+    let mut rows: Vec<_> = groups.into_iter().collect();
+    rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let kind_w = rows
+        .iter()
+        .map(|((k, _), _)| k.len())
+        .max()
+        .unwrap_or(0)
+        .max("Identity".len());
+    let diff_w = rows
+        .iter()
+        .map(|((_, d), _)| d.chars().count())
+        .max()
+        .unwrap_or(0)
+        .max("Difficulty".len());
+    let mut out = vec![
+        "Dispatch outcomes with an unknown identity".to_string(),
+        format!(
+            "{:<kind_w$}  {:<diff_w$}  {:>7}",
+            "Identity", "Difficulty", "Samples"
+        ),
+    ];
+    for ((kind, diff), n) in &rows {
+        out.push(format!("{kind:<kind_w$}  {diff:<diff_w$}  {n:>7}"));
+    }
+    out.push(
+        "Recorded before the resolved account/model was stored, or with only the (inherit) \
+         placeholder; the real model is not known. Kept in the store, excluded from routing and \
+         from the default table."
+            .into(),
+    );
+    out
+}
+
+fn load_outcome_aggs() -> Result<Vec<OutcomeAgg>, String> {
+    match super::db_path() {
+        Some(p) if p.exists() => Store::open(&p).and_then(|s| {
+            s.outcome_stats(
+                chrono::Utc::now().timestamp_millis(),
+                OUTCOME_HALF_LIFE_DAYS,
+            )
+        }),
+        Some(_) => Ok(Vec::new()),
+        None => Err("cannot resolve NANOPI_HOME".into()),
+    }
+}
+
 /// Run `/stats outcomes`. Reads the store only if it exists; never creates it.
 pub fn stats_lines(filter: Option<&str>) -> Vec<String> {
-    let aggs = match super::db_path() {
-        Some(p) if p.exists() => {
-            match Store::open(&p).and_then(|s| {
-                s.outcome_stats(
-                    chrono::Utc::now().timestamp_millis(),
-                    OUTCOME_HALF_LIFE_DAYS,
-                )
-            }) {
-                Ok(a) => a,
-                Err(e) => return vec![format!("stats: {e}")],
-            }
-        }
-        Some(_) => Vec::new(),
-        None => return vec!["stats: cannot resolve NANOPI_HOME".into()],
-    };
-    format_outcome_stats(&aggs, filter)
+    match load_outcome_aggs() {
+        Ok(aggs) => format_outcome_stats(&aggs, filter),
+        Err(e) => vec![format!("stats: {e}")],
+    }
+}
+
+/// Run `/stats outcomes --unknown`; same read-only rules as [`stats_lines`].
+pub fn unknown_stats_lines(filter: Option<&str>) -> Vec<String> {
+    match load_outcome_aggs() {
+        Ok(aggs) => format_unknown_outcome_stats(&aggs, filter),
+        Err(e) => vec![format!("stats: {e}")],
+    }
 }
 
 #[cfg(test)]

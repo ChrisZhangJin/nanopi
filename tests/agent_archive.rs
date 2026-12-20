@@ -31,6 +31,7 @@ fn write_brief(agent_dir: &std::path::Path, id: &str, state: &str, run_id: &str)
         label: None,
         worktree: None,
         branch: None,
+        personality: None,
         name: None,
     };
     std::fs::write(

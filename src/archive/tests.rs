@@ -20,6 +20,7 @@ fn write_brief(dir: &Path, state: &str, id: &str, role: &str) {
         label: None,
         worktree: None,
         branch: None,
+        personality: None,
         name: None,
     };
     std::fs::write(dir.join("brief.md"), render_brief_with_meta(&spec, &meta)).unwrap();

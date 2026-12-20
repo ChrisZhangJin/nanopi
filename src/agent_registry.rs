@@ -1122,7 +1122,7 @@ impl AgentRegistry {
         if self.is_detached(id) {
             return;
         }
-        let (dir, first_terminal) = {
+        let (dir, route, first_terminal) = {
             let mut entries = self.lock();
             let Some(e) = entries.iter_mut().find(|e| e.id == id) else {
                 return;
@@ -1143,13 +1143,13 @@ impl AgentRegistry {
             } else {
                 e.finished = None;
             }
-            (e.dir.clone(), first_terminal)
+            (e.dir.clone(), e.route.clone(), first_terminal)
         };
         if let Err(e) = archive::set_agent_state(&dir, state.as_str()) {
             crate::note!("nanopi: debug: set_agent_state({}): {e}", dir.display());
         }
         if first_terminal {
-            record_outcome_in_background(dir);
+            record_outcome_in_background(dir, route);
         }
     }
 
@@ -1344,12 +1344,47 @@ impl AgentRegistry {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn store_outcome_for_test(dir: &Path, path: &Path, route: &RouteRecord) {
+    store_outcome(dir, path, route);
+}
+
+/// Parse the finished archive at `dir` (identity from the live `route` when
+/// it is complete, else from the brief) and upsert its outcome row into the
+/// store at `path`. Failures are debug notes only.
+fn store_outcome(dir: &Path, path: &Path, route: &RouteRecord) {
+    let Some(row) =
+        crate::stats::outcome_archive::outcome_from_archive_with_route(dir, Some(route))
+    else {
+        crate::note!(
+            "nanopi: debug: outcome: no terminal report in {}",
+            dir.display()
+        );
+        return;
+    };
+    if cfg!(test) && !path.parent().is_some_and(|d| d.exists()) {
+        return; // the scratch home it belonged to is already gone
+    }
+    match crate::stats::tool_durations::Store::open_with_timeout(path, Duration::from_secs(5)) {
+        Ok(mut store) => {
+            if let Err(e) = store.record_outcome(&row) {
+                crate::note!(
+                    "nanopi: debug: outcome record {}/{}: {e}",
+                    row.run,
+                    row.agent
+                );
+            }
+        }
+        Err(e) => crate::note!("nanopi: debug: outcome store: {e}"),
+    }
+}
+
 /// v0.19: parse the finished archive and store its outcome row in
 /// `stats.db` on a background thread. Never blocks the caller, never
 /// panics; failures are debug notes only. Under `cfg(test)` nothing is
 /// written unless `NANOPI_HOME`/`NANOPI_BASE` points somewhere explicit,
 /// so tests never touch the real `~/.nanopi`.
-fn record_outcome_in_background(dir: PathBuf) {
+fn record_outcome_in_background(dir: PathBuf, route: RouteRecord) {
     if cfg!(test) && crate::paths::base_override().is_none() {
         return;
     }
@@ -1367,33 +1402,7 @@ fn record_outcome_in_background(dir: PathBuf) {
     };
     let spawned = std::thread::Builder::new()
         .name("outcome-record".into())
-        .spawn(move || {
-            let Some(row) = crate::stats::outcome_archive::outcome_from_archive(&dir) else {
-                crate::note!(
-                    "nanopi: debug: outcome: no terminal report in {}",
-                    dir.display()
-                );
-                return;
-            };
-            if cfg!(test) && !path.parent().is_some_and(|d| d.exists()) {
-                return; // the scratch home it belonged to is already gone
-            }
-            match crate::stats::tool_durations::Store::open_with_timeout(
-                &path,
-                Duration::from_secs(5),
-            ) {
-                Ok(mut store) => {
-                    if let Err(e) = store.record_outcome(&row) {
-                        crate::note!(
-                            "nanopi: debug: outcome record {}/{}: {e}",
-                            row.run,
-                            row.agent
-                        );
-                    }
-                }
-                Err(e) => crate::note!("nanopi: debug: outcome store: {e}"),
-            }
-        });
+        .spawn(move || store_outcome(&dir, &path, &route));
     if let Err(e) = spawned {
         crate::note!("nanopi: debug: outcome thread: {e}");
     }

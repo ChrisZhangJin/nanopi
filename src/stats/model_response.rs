@@ -206,6 +206,39 @@ impl Store {
             .map_err(err)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(err)
     }
+
+    /// Rows routing's network penalty reads: at or after `since_ms`,
+    /// only the columns the design uses (network first-byte timing, the
+    /// retry/ok counters), oldest first. `headers_ms` stays `NULL` when
+    /// no headers ever arrived.
+    pub fn network_rows(&self, since_ms: i64) -> rusqlite::Result<Vec<NetRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT at, model, ok, retries, headers_ms
+             FROM model_responses
+             WHERE at >= ?1
+             ORDER BY at",
+        )?;
+        let rows = stmt.query_map(params![since_ms], |r| {
+            Ok(NetRow {
+                at: r.get(0)?,
+                model: r.get(1)?,
+                ok: r.get::<_, i64>(2)? != 0,
+                retries: r.get::<_, i64>(3)?.max(0) as u64,
+                headers_ms: r.get::<_, Option<i64>>(4)?.map(|v| v.max(0) as u64),
+            })
+        })?;
+        rows.collect()
+    }
+}
+
+/// One `model_responses` row as routing's network penalty sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetRow {
+    pub at: i64,
+    pub model: String,
+    pub ok: bool,
+    pub retries: u64,
+    pub headers_ms: Option<u64>,
 }
 
 /// Record one finished request in the store under `home`. Best effort for

@@ -25,6 +25,7 @@ fn write_agent_dir(root: &Path, id: &str, label: Option<&str>, done: bool) -> st
             label: label.map(str::to_string),
             worktree: None,
             branch: None,
+            personality: None,
             name: None,
         },
     );

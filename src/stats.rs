@@ -22,7 +22,16 @@ pub fn command_lines(arg: &str, cwd: &Path) -> (Vec<String>, bool) {
             tool_durations::stats_lines(&crate::watchdog::repo_name(cwd), all, filter.as_deref())
         }
         StatsCmd::ModelResponse { filter } => model_response::stats_lines(filter.as_deref()),
-        StatsCmd::Outcomes { filter } => outcome::stats_lines(filter.as_deref()),
+        StatsCmd::Outcomes { filter, unknown } => {
+            if unknown {
+                outcome::unknown_stats_lines(filter.as_deref())
+            } else {
+                outcome::stats_lines(filter.as_deref())
+            }
+        }
+        StatsCmd::Compaction { filter } => {
+            compaction_lines(crate::paths::nanopi_home().as_deref(), filter.as_deref())
+        }
         StatsCmd::BackfillOutcomes { dir } => outcome_archive::backfill_lines(dir.as_deref(), cwd),
         StatsCmd::Usage(msg) => {
             return (
@@ -33,6 +42,134 @@ pub fn command_lines(arg: &str, cwd: &Path) -> (Vec<String>, bool) {
     };
     let ok = !lines.first().is_some_and(|l| l.starts_with("stats:"));
     (lines, ok)
+}
+
+/// Render `/stats compaction [filter]`: recent compaction passes (newest
+/// first) with their summary call, retained-label ratio, and continuation
+/// rounds. Read-only over `<nanopi_home>/compaction_metrics.jsonl`; a
+/// missing home or file shows "No compaction measurements." — the same
+/// "nothing recorded yet" shape as `/stats model-response`.
+pub fn compaction_lines(home: Option<&Path>, filter: Option<&str>) -> Vec<String> {
+    use crate::agent::compact_metrics::{read_rows, Outcome};
+    use crate::event::Usage;
+
+    fn usage_line(usage: Option<&Usage>) -> String {
+        let Some(usage) = usage else {
+            return "tokens=unknown cache=unknown".into();
+        };
+        let cache = usage
+            .cache_sample
+            .filter(|s| s.input > 0 && s.hits <= s.input)
+            .map_or_else(
+                || "unknown".into(),
+                |s| {
+                    format!(
+                        "{:.1}% ({}/{} hit, {} miss)",
+                        100.0 * s.hits as f64 / s.input as f64,
+                        s.hits,
+                        s.input,
+                        s.input - s.hits
+                    )
+                },
+            );
+        format!(
+            "in={} out={} cache={cache}",
+            usage.input_tokens, usage.output_tokens
+        )
+    }
+
+    let rows = home.map(|home| read_rows(home, filter)).unwrap_or_default();
+    if rows.is_empty() {
+        return vec!["No compaction measurements.".into()];
+    }
+    let mut lines =
+        vec!["Recent compaction checks (provider token counts; monetary cost unknown)".into()];
+    for (row, continuation) in rows.into_iter().rev() {
+        let outcome = match row.outcome {
+            Outcome::Committed => "committed",
+            Outcome::Skipped => "skipped",
+            Outcome::Failed => "failed",
+        };
+        lines.push(format!(
+            "{} {}: {} ({}, {}) {} ms{}",
+            row.timestamp,
+            row.model,
+            outcome,
+            row.trigger,
+            row.reason,
+            row.compact_elapsed_ms,
+            if row.over_window {
+                " [over window]"
+            } else {
+                ""
+            }
+        ));
+        if let Some(summary) = &row.summary {
+            lines.push(format!(
+                "  Summary: {} / {} / {} / {} ms / {}",
+                summary.model,
+                summary.provider_family,
+                if summary.same_prefix_path {
+                    "prefix append"
+                } else {
+                    "independent"
+                },
+                summary.summarize_elapsed_ms,
+                usage_line(summary.usage.as_ref())
+            ));
+        } else {
+            lines.push("  Summary: no measured call".into());
+        }
+        lines.push(format!(
+            "  Retained explicit labels (exact lines): {}",
+            row.retention.map_or_else(
+                || "unknown".into(),
+                |r| format!("{}/{}", r.exact, r.explicit)
+            )
+        ));
+        if let Some(next) = continuation {
+            lines.push(format!(
+                "  Continuation: {} / {} rounds / {} ms",
+                next.model,
+                next.rounds.len(),
+                next.elapsed_ms
+            ));
+            let mut total_in = 0u64;
+            let mut total_out = 0u64;
+            let mut complete = true;
+            for (i, round) in next.rounds.iter().enumerate() {
+                lines.push(format!(
+                    "    Round {}: ~{} prompt chars / {} ms / {}",
+                    i + 1,
+                    round.prompt_chars,
+                    round.elapsed_ms,
+                    usage_line(round.usage.as_ref())
+                ));
+                if let Some(u) = &round.usage {
+                    total_in += u64::from(u.input_tokens);
+                    total_out += u64::from(u.output_tokens);
+                } else {
+                    complete = false;
+                }
+            }
+            if let Some(summary) = &row.summary {
+                if let Some(u) = &summary.usage {
+                    total_in += u64::from(u.input_tokens);
+                    total_out += u64::from(u.output_tokens);
+                } else {
+                    complete = false;
+                }
+            }
+            if complete {
+                lines.push(format!("  Total: in={total_in} out={total_out} tokens"));
+            } else {
+                lines.push("  Total tokens: unknown (incomplete usage)".into());
+            }
+        } else {
+            lines.push("  Continuation: unknown".into());
+        }
+    }
+    lines
 }
 
 /// Where the statistics store lives: `<nanopi_home>/stats.db`.

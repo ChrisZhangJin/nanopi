@@ -309,29 +309,111 @@ fn outcome_stats_render_groups_by_model_and_n() {
         s.record_outcome(&r).unwrap();
     }
     let out = format_outcome_stats(&s.outcome_stats(NOW, OUTCOME_HALF_LIFE_DAYS).unwrap(), None);
-    assert_eq!(out.len(), 4, "{out:?}");
-    assert!(
-        out[0].starts_with("office/m1") && out[0].contains("hard"),
+    // Title + header + 3 rows + 2 notes; no long names, so no full-name list.
+    assert_eq!(out.len(), 7, "{out:?}");
+    assert!(out[0].starts_with("Dispatch outcomes"), "{out:?}");
+    let words = |l: &str| l.split_whitespace().map(str::to_string).collect::<Vec<_>>();
+    assert_eq!(
+        words(&out[1]),
+        [
+            "Account/Model",
+            "Difficulty",
+            "Success",
+            "Samples",
+            "Avg",
+            "turns",
+            "Avg",
+            "tokens",
+            "Avg",
+            "time"
+        ],
+        "{out:?}"
+    );
+    assert_eq!(
+        words(&out[2]),
+        ["office/m1", "hard", "0.60", "2", "4.0", "1.2M", "6m"],
         "{out:?}"
     );
     assert!(
-        out[0].contains("success 0.60  n 2  turns 4.0  tokens 1.2M  time 6m"),
+        out[3].starts_with("office/m1") && words(&out[3])[1..3] == ["easy", "0.72"],
+        "{out:?}"
+    );
+    assert!(out[4].starts_with("office/m2"), "{out:?}");
+    assert!(
+        out[5].starts_with("Success is an estimate") && out[5].contains("half-life"),
         "{out:?}"
     );
     assert!(
-        out[1].starts_with("office/m1")
-            && out[1].contains("easy  ")
-            && out[1].contains("success 0.72"),
+        out[6].contains("Samples = scored dispatches")
+            && out[6].contains("easy 0–4, medium 5–8, hard 9+"),
         "{out:?}"
     );
-    assert!(out[2].starts_with("office/m2"), "{out:?}");
+    // Model filter keeps the sort and the notes.
     let only = format_outcome_stats(
         &s.outcome_stats(NOW, OUTCOME_HALF_LIFE_DAYS).unwrap(),
         Some("m2"),
     );
-    assert_eq!(only.len(), 2);
+    assert_eq!(only.len(), 5, "{only:?}");
+    assert!(only[2].starts_with("office/m2"), "{only:?}");
     let none = format_outcome_stats(&[], None);
+    assert_eq!(none.len(), 1, "{none:?}");
     assert!(none[0].contains("backfill-outcomes"), "{none:?}");
+    let none = format_outcome_stats(&[], Some("m9"));
+    assert!(none[0].contains("matching `m9`"), "{none:?}");
+}
+
+/// `/stats outcomes` columns line up: numbers are right-aligned and a long
+/// or wide (CJK) name is cut, with the full name listed under the table.
+#[test]
+fn outcome_stats_columns_stay_aligned() {
+    use crate::mode::agents_strip::display_width;
+    let agg = |account: &str, model: &str, difficulty: &str, n: u64| OutcomeAgg {
+        account: account.into(),
+        model: model.into(),
+        difficulty: difficulty.into(),
+        w_succ: n as f64,
+        w_fail: 0.0,
+        n,
+        avg_turns: 12.5,
+        avg_tokens: 1_234_567.0,
+        avg_duration_ms: 7_200_000.0,
+    };
+    let long = format!("vendor/{}", "very-long-model-name-".repeat(4));
+    let out = format_outcome_stats(
+        &[
+            agg("office", &long, "hard", 120),
+            agg("办公室", "模型", "easy", 3),
+            agg("office", "m1", "medium", 7),
+        ],
+        None,
+    );
+    let table = &out[1..5];
+    let w = display_width(&table[0]);
+    assert!(
+        table.iter().all(|l| display_width(l) == w),
+        "every row as wide as the header: {out:?}"
+    );
+    // Right-aligned: the sample counts end at the header's `Samples`.
+    let end = |l: &str, s: &str| display_width(&l[..l.find(s).unwrap() + s.len()]);
+    let samples_end = end(&table[0], "Samples");
+    assert_eq!(end(&table[1], " 120 "), samples_end + 1, "{out:?}");
+    assert_eq!(end(&table[2], " 7 "), samples_end + 1, "{out:?}");
+    assert!(
+        table[0].ends_with("Avg time") && table[1].ends_with("2.0h"),
+        "{out:?}"
+    );
+    assert!(table[1].starts_with("office/vendor/very-long") && table[1].contains('…'));
+    let full = format!("office/{long}");
+    assert!(!table.iter().any(|l| l.contains(&full)), "{out:?}");
+    let at = out
+        .iter()
+        .position(|l| l == "Full names:")
+        .expect("full names");
+    assert_eq!(out[at + 1], format!("  {full}"), "{out:?}");
+    assert!(
+        table.iter().any(|l| l.starts_with("办公室/模型 ")),
+        "{out:?}"
+    );
 }
 
 /// Design §6.1–§6.2: the task tag is stored with the outcome, old rows
@@ -420,5 +502,253 @@ fn goal_tags_persist_across_reopen() {
         known_goal_tags_in(home.path(), 100),
         ["coding", "docs"],
         "fresh open still sees the tags"
+    );
+}
+
+/// Todo 0.19.1 #3: the history backfill takes trusted outcome tags and
+/// archived plan tags, skips test/unknown identities, normalises and
+/// dedups, never overwrites a newer row, and a rerun inserts nothing.
+#[test]
+fn goal_tag_backfill_is_trusted_deduped_and_idempotent() {
+    let _home = crate::TempNanopiHome::new();
+    let mut s = Store::open_default().unwrap();
+    let tagged = |run: &str, account: &str, model: &str, at: i64, tag: &str| {
+        let mut r = row(run, "a1", model, "easy", at, Some(1.0));
+        r.account = account.into();
+        r.tag = Some(tag.into());
+        r
+    };
+    for r in [
+        tagged("r1", "office", "m", 100, "coding"),
+        tagged("r2", "office", "m", 300, "Coding"),
+        tagged("r3", "fixture", "fake-model", 400, "fixture-only"),
+        tagged("r4", "", "m", 500, "unknown-only"),
+        tagged("r5", "office", "(inherit)", 600, "inherit-only"),
+    ] {
+        s.record_outcome(&r).unwrap();
+    }
+    // A tag a new dispatch already recorded keeps its own timestamps.
+    s.record_goal_tags(&["docs".into()], 9000).unwrap();
+    let archived = vec![
+        ("review".to_string(), 200),
+        ("docs".to_string(), 50),
+        ("  ".to_string(), 70),
+    ];
+    assert_eq!(
+        s.backfill_goal_tags(&archived).unwrap(),
+        2,
+        "coding + review"
+    );
+    assert_eq!(s.known_goal_tags(10).unwrap(), ["docs", "coding", "review"]);
+    let times = |s: &Store, tag: &str| -> (i64, i64) {
+        s.conn
+            .query_row(
+                "SELECT first_seen_ms, last_seen_ms FROM goal_tags WHERE tag = ?1",
+                params![tag],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+    };
+    assert_eq!(times(&s, "coding"), (100, 300), "normalised, merged span");
+    assert_eq!(times(&s, "docs"), (9000, 9000), "existing row untouched");
+    // Rerun: nothing new, nothing changed.
+    assert_eq!(s.backfill_goal_tags(&archived).unwrap(), 0);
+    assert_eq!(s.known_goal_tags(10).unwrap(), ["docs", "coding", "review"]);
+}
+
+/// Todo 0.19.1 #6: only exact fixture pairs are test data; a missing
+/// account or model (empty, `(inherit)`) is unknown, never test data.
+#[test]
+fn outcome_identity_separates_known_test_and_unknown() {
+    use OutcomeIdentity::*;
+    assert_eq!(outcome_identity("office", "claude-opus-5-5"), Known);
+    assert_eq!(outcome_identity("fixture", "fake-model"), Test);
+    assert_eq!(outcome_identity("beta", "org/fake-worker"), Test);
+    assert_eq!(
+        outcome_identity("office", "fake-model"),
+        Known,
+        "exact pair only"
+    );
+    assert_eq!(outcome_identity("", "(inherit)"), Unknown);
+    assert_eq!(outcome_identity("", ""), Unknown);
+    assert_eq!(outcome_identity("office", "(inherit)"), Unknown);
+    assert_eq!(outcome_identity("", "m1"), Unknown);
+    assert!(routable_identity("office", "m1"));
+    assert!(!routable_identity("fixture", "fake-model"));
+    assert!(!routable_identity("", "(inherit)"));
+}
+
+/// `/stats outcomes` shows only known identities; test and unknown rows
+/// are hidden from the table but stay in the store.
+#[test]
+fn outcome_stats_hide_test_and_unknown_identities() {
+    let _home = crate::TempNanopiHome::new();
+    let mut s = Store::open_default().unwrap();
+    let mut rows = Vec::new();
+    for (i, (acct, m)) in [
+        ("fixture", "fake-model"),
+        ("fixture", "fake-model"),
+        ("", "(inherit)"),
+        ("", ""),
+        ("office", "m1"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let mut r = row("r", &format!("a{i}"), m, "", NOW, Some(1.0));
+        r.account = acct.to_string();
+        rows.push(r);
+    }
+    for r in &rows {
+        s.record_outcome(r).unwrap();
+    }
+    let aggs = s.outcome_stats(NOW, OUTCOME_HALF_LIFE_DAYS).unwrap();
+    let out = format_outcome_stats(&aggs, None);
+    // Title + header + the one known row + 2 notes.
+    assert_eq!(out.len(), 5, "{out:?}");
+    assert!(out[2].starts_with("office/m1 "), "{out:?}");
+    // Missing difficulty is shown as unrated, not easy.
+    assert_eq!(out[2].split_whitespace().nth(1), Some("unrated"), "{out:?}");
+    assert!(
+        !out.iter().any(|l| l.contains("fixture")
+            || l.contains("fake-model")
+            || l.contains("(inherit)")
+            || l.starts_with('/')),
+        "{out:?}"
+    );
+    // Only abnormal rows: same as no data.
+    let odd: Vec<_> = aggs
+        .iter()
+        .filter(|a| a.account != "office")
+        .cloned()
+        .collect();
+    assert_eq!(odd.len(), aggs.len() - 1, "{aggs:?}");
+    let empty = format_outcome_stats(&odd, None);
+    assert_eq!(empty.len(), 1, "{empty:?}");
+    assert!(empty[0].starts_with("no dispatch outcomes"), "{empty:?}");
+    // Hidden, not deleted.
+    let kept = s.outcome("r", "a0").unwrap().expect("fixture row kept");
+    assert_eq!(
+        (kept.account.as_str(), kept.model.as_str()),
+        ("fixture", "fake-model")
+    );
+}
+
+fn store_with_mixed_identities() -> Store {
+    let mut s = Store::open_default().unwrap();
+    for (i, (acct, m, diff)) in [
+        ("", "(inherit)", ""),
+        ("", "(inherit)", ""),
+        ("", "(inherit)", "easy"),
+        ("", "", ""),
+        ("office", "(inherit)", "easy"),
+        ("fixture", "fake-model", ""),
+        ("office", "m1", "easy"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let mut r = row("r", &format!("a{i}"), m, diff, NOW, Some(1.0));
+        r.account = acct.to_string();
+        s.record_outcome(&r).unwrap();
+    }
+    s
+}
+
+/// `/stats outcomes --unknown` tells the hidden rows apart by what is
+/// missing and by difficulty, counts samples, and changes nothing.
+#[test]
+fn unknown_view_distinguishes_missing_and_inherit_rows() {
+    let _home = crate::TempNanopiHome::new();
+    let s = store_with_mixed_identities();
+    let aggs = s.outcome_stats(NOW, OUTCOME_HALF_LIFE_DAYS).unwrap();
+    let out = format_unknown_outcome_stats(&aggs, None);
+    // Title + header + 4 groups + note.
+    assert_eq!(out.len(), 7, "{out:?}");
+    fn cells(l: &str) -> Vec<&str> {
+        l.split("  ")
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+            .collect()
+    }
+    assert_eq!(
+        cells(&out[2]),
+        ["account missing, model (inherit)", "unrated", "2"],
+        "{out:?}"
+    );
+    let rest: Vec<_> = out[3..6].iter().map(|l| cells(l)).collect();
+    for want in [
+        ["account and model missing", "unrated", "1"],
+        ["account missing, model (inherit)", "easy", "1"],
+        ["model (inherit)", "easy", "1"],
+    ] {
+        assert!(rest.iter().any(|c| c == &want), "{want:?} in {out:?}");
+    }
+    assert!(out[6].contains("excluded from routing"), "{out:?}");
+    // Known and test rows are not listed.
+    assert!(
+        !out.iter()
+            .any(|l| l.contains("m1") || l.contains("fixture")),
+        "{out:?}"
+    );
+    assert_eq!(unknown_identity_kind("office", "m1"), None);
+    assert_eq!(unknown_identity_kind("fixture", "fake-model"), None);
+    // Filter matches the raw account/model; no match is a single line.
+    let none = format_unknown_outcome_stats(&aggs, Some("zzz"));
+    assert_eq!(none, ["no unknown-identity dispatch outcomes recorded"]);
+    let only = format_unknown_outcome_stats(&aggs, Some("office/(inherit)"));
+    assert_eq!(only.len(), 4, "{only:?}");
+    // Read-only: every row is still there.
+    let n: i64 = s
+        .conn_for_test()
+        .query_row("SELECT COUNT(*) FROM dispatch_outcomes", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(n, 7);
+}
+
+/// One `/stats outcomes` command prints its table exactly once: the
+/// title, header and both notes each appear once, no line repeats, a second
+/// run is identical, and the unknown rows add nothing to it. Offline: a
+/// scratch store only. (The "two repeated statistic blocks" in the trial
+/// paste were not reproduced; this pins the single-command behaviour.)
+#[test]
+fn outcomes_command_prints_its_output_once() {
+    let _home = crate::TempNanopiHome::new();
+    let _s = store_with_mixed_identities();
+    let cwd = std::env::temp_dir();
+    let (out, ok) = crate::stats::command_lines("outcomes", &cwd);
+    assert!(ok, "{out:?}");
+    let count = |p: &str| out.iter().filter(|l| l.starts_with(p)).count();
+    assert_eq!(count("Dispatch outcomes by account/model"), 1, "{out:?}");
+    assert_eq!(count("Account/Model"), 1, "{out:?}");
+    assert_eq!(count("Success is an estimate"), 1, "{out:?}");
+    assert_eq!(count("Samples = scored"), 1, "{out:?}");
+    // 4 table lines (title, header, one known row) + 2 notes = 5, no repeats.
+    assert_eq!(out.len(), 5, "{out:?}");
+    let mut seen = std::collections::HashSet::new();
+    assert!(
+        out.iter().all(|l| seen.insert(l.clone())),
+        "repeated line: {out:?}"
+    );
+    assert_eq!(crate::stats::command_lines("outcomes", &cwd).0, out);
+    // The diagnostic is its own output: `--unknown` prints one block and
+    // never the table; the default view never mentions the hidden rows.
+    let (unk, ok) = crate::stats::command_lines("outcomes --unknown", &cwd);
+    assert!(ok, "{unk:?}");
+    assert_eq!(
+        unk.iter()
+            .filter(|l| l.starts_with("Dispatch outcomes"))
+            .count(),
+        1,
+        "{unk:?}"
+    );
+    assert!(
+        !unk.iter().any(|l| l.starts_with("Account/Model")),
+        "{unk:?}"
+    );
+    assert!(
+        !out.iter()
+            .any(|l| l.contains("unknown") || l.contains("(inherit)")),
+        "{out:?}"
     );
 }

@@ -108,8 +108,49 @@ fn had_provider_failure(dir: &Path) -> bool {
 }
 
 /// Parse one agent archive. `None` without a `report.md` or when its state is
-/// not terminal; missing optional pieces default to zero / empty.
+/// not terminal; missing optional pieces default to zero / empty. The
+/// identity is exactly what the brief recorded: an old archive is never
+/// completed by guessing (see [`outcome_from_archive_with_route`]).
 pub fn outcome_from_archive(dir: &Path) -> Option<OutcomeRow> {
+    outcome_from_archive_with_route(dir, None)
+}
+
+/// The `(account, model)` to store for a dispatch: the live registry
+/// entry's resolved route when it names both (the identity the worker
+/// actually ran on), else the brief's own values untouched — empty or
+/// `(inherit)` stay as written, so history can tell them apart later.
+fn stored_identity(
+    brief_account: Option<String>,
+    brief_model: Option<String>,
+    live: Option<&crate::worker_routing::RouteRecord>,
+) -> (String, String) {
+    let usable = |v: Option<&str>| {
+        v.map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "(inherit)")
+            .map(str::to_owned)
+    };
+    if let Some(r) = live {
+        if let (Some(account), Some(model)) =
+            (usable(r.account.as_deref()), usable(r.model.as_deref()))
+        {
+            return (account, model);
+        }
+    }
+    (
+        brief_account.unwrap_or_default(),
+        brief_model.unwrap_or_default(),
+    )
+}
+
+/// [`outcome_from_archive`] for a dispatch this process tracked: `live` is
+/// the registry entry's resolved [`RouteRecord`](crate::worker_routing::RouteRecord)
+/// (todo 0.19.1 #6). A complete live route outranks a brief that lacks the
+/// identity (`model: (inherit)`, no `account:`); an incomplete one changes
+/// nothing. Backfill has no live entry and always passes `None`.
+pub fn outcome_from_archive_with_route(
+    dir: &Path,
+    live: Option<&crate::worker_routing::RouteRecord>,
+) -> Option<OutcomeRow> {
     let report = std::fs::read_to_string(dir.join("report.md")).ok()?;
     let state = front_matter_get(&report, "state")?;
     if !TERMINAL.contains(&state.as_str()) {
@@ -154,13 +195,14 @@ pub fn outcome_from_archive(dir: &Path) -> Option<OutcomeRow> {
             .unwrap_or(0)
     };
     let cache = crate::agent::brief::read_cache_sample(dir);
+    let (account, model) = stored_identity(fm("account"), fm("model"), live);
 
     Some(OutcomeRow {
         run,
         agent,
         at,
-        account: fm("account").unwrap_or_default(),
-        model: fm("model").unwrap_or_default(),
+        account,
+        model,
         difficulty: fm("difficulty").unwrap_or_default(),
         steps_total,
         steps_done,
@@ -244,6 +286,75 @@ pub fn backfill(
         }
     }
     Ok(c)
+}
+
+/// Explicit goal tags of every archived dispatch under `root` (todo 0.19.1
+/// #3): all `goals[].tag` of each readable `plan.json`, paired with the
+/// dispatch time (`started` in `brief.md`, else 0). Archives whose brief
+/// names a test or unknown `(account, model)` are skipped (same rule as
+/// routing, [`super::outcome::routable_identity`]); an unreadable plan or
+/// a goal without a tag contributes nothing. Nothing is inferred from
+/// goal text. Not normalised or deduplicated here — the store does that.
+pub fn archived_goal_tags(root: &Path) -> Vec<(String, i64)> {
+    let mut out = Vec::new();
+    for dir in archive_dirs(root) {
+        let Some(plan) = crate::agent::brief::load_plan(&dir) else {
+            continue;
+        };
+        let brief = std::fs::read_to_string(dir.join("brief.md")).unwrap_or_default();
+        let fm = |k: &str| front_matter_get(&brief, k).unwrap_or_default();
+        if !super::outcome::routable_identity(&fm("account"), &fm("model")) {
+            continue;
+        }
+        let at = rfc3339_ms(&fm("started")).unwrap_or(0);
+        out.extend(
+            plan.goals
+                .iter()
+                .filter_map(|g| g.tag.clone())
+                .map(|t| (t, at)),
+        );
+    }
+    out
+}
+
+/// Backfill `goal_tags` from history once per start, in the background
+/// (todo 0.19.1 #3): trusted `dispatch_outcomes.tag` rows plus the
+/// explicit goal tags of the project archive at `cwd`'s `.nanopi/agents`.
+/// Idempotent and never overwrites (see
+/// [`super::outcome::Store::backfill_goal_tags`]), so running it on every
+/// start is safe; it never blocks or fails the caller. Only an existing
+/// store is touched (a fresh install has no history). Under `cfg(test)`
+/// nothing runs unless the caller owns the scratch home.
+pub fn backfill_goal_tags_in_background(home: &Path, cwd: &Path) {
+    if home.as_os_str().is_empty() {
+        return;
+    }
+    #[cfg(test)]
+    if !crate::owns_test_home() {
+        return;
+    }
+    let path = super::db_path_in(home);
+    if !path.exists() {
+        return;
+    }
+    let root = crate::paths::project_agents_dir(cwd);
+    let spawned = std::thread::Builder::new()
+        .name("stats-goal-tag-backfill".into())
+        .spawn(move || {
+            let archived = if root.is_dir() {
+                archived_goal_tags(&root)
+            } else {
+                Vec::new()
+            };
+            let r = super::tool_durations::Store::open(&path)
+                .and_then(|mut s| s.backfill_goal_tags(&archived));
+            if let Err(e) = r {
+                crate::note!("nanopi: debug: goal tag backfill: {e}");
+            }
+        });
+    if let Err(e) = spawned {
+        crate::note!("nanopi: debug: goal tag backfill thread: {e}");
+    }
 }
 
 /// `nanopi stats backfill-outcomes [dir]`: `dir` defaults to the project

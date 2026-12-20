@@ -19,6 +19,27 @@ use nanopi::tool::{Tool, ToolContext};
 
 mod common;
 
+/// Point THIS test process's `NANOPI_HOME` at a scratch dir (once per
+/// process) and drop `NANOPI_BASE`. The library is linked without
+/// `cfg(test)` here, so its `cfg!(test)` write guards are off: an
+/// in-process `AgentRegistry` records each finished child's outcome into
+/// `stats::db_path()` of the *parent* — the developer's real
+/// `~/.nanopi/stats.db` before this existed (rows `fixture/fake-model`
+/// whose run ids match these tests' scratch archives). Children get their
+/// own home via `env NANOPI_HOME=…`; this covers the parent.
+fn isolate_parent_home() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let home = std::env::temp_dir().join(format!(
+            "nanopi-agent-spawn-parent-home-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&home).unwrap();
+        std::env::remove_var("NANOPI_BASE");
+        std::env::set_var("NANOPI_HOME", &home);
+    });
+}
+
 /// `with_contract` from tests/common/mod.rs: the minimal goals+plan every
 /// dispatch must carry since the goal/step contract (see `parse_item`).
 /// Kept here so a fixture that drops the contract fails with a clear
@@ -171,6 +192,7 @@ fn local_launch(port: u16) -> ChildLaunchSpec {
 
 #[tokio::test]
 async fn spawn_real_child() {
+    isolate_parent_home();
     let port = spawn_sse_server(vec![delta("- [x] task — CHILD-ANSWER"), finish("stop")]);
     let cwd = std::env::temp_dir().join(format!("nanopi-agent-spawn-{port}"));
     let _ = std::fs::remove_dir_all(&cwd);
@@ -257,6 +279,7 @@ async fn spawn_real_child() {
 /// report.md and a batched outbox entry once `wait_background` drains.
 #[tokio::test]
 async fn background_dispatch_does_not_block_caller() {
+    isolate_parent_home();
     let port = spawn_sse_server(vec![delta("- [x] task — BG-ANSWER"), finish("stop")]);
     let cwd = std::env::temp_dir().join(format!("nanopi-agent-bg-{port}"));
     let _ = std::fs::remove_dir_all(&cwd);
@@ -343,6 +366,7 @@ fn archived_attempt_report(dir: &std::path::Path, reason: &str) -> String {
 /// report.
 #[tokio::test]
 async fn continue_finished_agent_same_id() {
+    isolate_parent_home();
     let port = spawn_sse_server(vec![delta("- [x] task — FIRST-ANSWER"), finish("stop")]);
     let cwd = std::env::temp_dir().join(format!("nanopi-agent-continue-{port}"));
     let _ = std::fs::remove_dir_all(&cwd);
@@ -436,6 +460,7 @@ async fn continue_finished_agent_same_id() {
 /// `nanopi -p` e2e in `print_mode_e2e.rs`.
 #[tokio::test]
 async fn continue_finished_agent_from_earlier_process() {
+    isolate_parent_home();
     let port = spawn_sse_server(vec![delta("- [x] task — FIRST-ANSWER"), finish("stop")]);
     let cwd = std::env::temp_dir().join(format!("nanopi-agent-earlier-proc-{port}"));
     let _ = std::fs::remove_dir_all(&cwd);
@@ -532,6 +557,7 @@ async fn continue_finished_agent_from_earlier_process() {
 /// refused, not silently treated as a fresh agent.
 #[tokio::test]
 async fn send_message_from_earlier_process_unknown_id_is_in_band_error() {
+    isolate_parent_home();
     let cwd = std::env::temp_dir().join(format!(
         "nanopi-agent-earlier-proc-unknown-{}",
         std::process::id()
@@ -575,6 +601,7 @@ fn write_fixture_brief(dir: &std::path::Path, id: &str, state: &str) {
             label: None,
             worktree: None,
             branch: None,
+            personality: None,
             name: None,
         },
     );
@@ -586,6 +613,7 @@ fn write_fixture_brief(dir: &std::path::Path, id: &str, state: &str) {
 /// untouched (no amendment appended before the refusal).
 #[tokio::test]
 async fn send_message_from_earlier_process_refuses_non_continuable_states() {
+    isolate_parent_home();
     for (id, state) in [("a1", "running"), ("a2", "queued"), ("a3", "interrupted")] {
         let cwd = std::env::temp_dir().join(format!(
             "nanopi-agent-earlier-proc-noncontinuable-{id}-{}",
@@ -623,6 +651,7 @@ async fn send_message_from_earlier_process_refuses_non_continuable_states() {
 /// agent on disk under a DIFFERENT run id is never found.
 #[tokio::test]
 async fn send_message_never_adopts_across_different_run_ids() {
+    isolate_parent_home();
     let cwd = std::env::temp_dir().join(format!(
         "nanopi-agent-earlier-proc-otherrun-{}",
         std::process::id()
@@ -711,6 +740,7 @@ fn tmp_repo(tag: &str) -> PathBuf {
 /// with "removed" recorded in both report.md and brief.md.
 #[tokio::test]
 async fn worktree_isolation_creates_branch_and_path_and_removes_when_unchanged() {
+    isolate_parent_home();
     let repo = tmp_repo("create");
     let script = format!("pwd > \"$(dirname \"$4\")/where\"; echo '{OK_ENV}'");
     let l = iso_launcher(&script);
@@ -773,6 +803,7 @@ async fn worktree_isolation_creates_branch_and_path_and_removes_when_unchanged()
 /// Explicit isolation must fail closed when there is no Git repository.
 #[tokio::test]
 async fn worktree_isolation_refuses_outside_git_repo() {
+    isolate_parent_home();
     let non_repo =
         std::env::temp_dir().join(format!("nanopi-iso-norepo-{}", nanopi::util::uuid::v7()));
     std::fs::create_dir_all(&non_repo).unwrap();
@@ -803,6 +834,7 @@ async fn worktree_isolation_refuses_outside_git_repo() {
 /// Invalid isolation value is an in-band error before anything spawns.
 #[tokio::test]
 async fn worktree_isolation_invalid_value_is_in_band_error() {
+    isolate_parent_home();
     let cwd = std::env::temp_dir().join(format!("nanopi-iso-bad-{}", nanopi::util::uuid::v7()));
     std::fs::create_dir_all(&cwd).unwrap();
     let ctx = ToolContext { cwd: cwd.clone() };
@@ -835,6 +867,7 @@ async fn worktree_isolation_invalid_value_is_in_band_error() {
 /// the main agent.
 #[tokio::test]
 async fn worktree_merge_no_conflict_auto_merges_and_cleans_up_background() {
+    isolate_parent_home();
     let repo = tmp_repo("merge");
     let script = "echo feature > \"$PWD/feature.txt\"; echo '{OK_ENV}'".replace("{OK_ENV}", OK_ENV);
     let l = iso_launcher(&script);
@@ -921,6 +954,7 @@ fn run_p_capture(port: u16, orchestrator_config: bool, args: &[&str]) -> (String
 /// lands on disk, rather than inspecting the request body.
 #[test]
 fn print_mode_ignores_orchestrator_config() {
+    isolate_parent_home();
     let port = spawn_sse_server_seq(vec![
         vec![
             tool_call_delta(
@@ -956,6 +990,7 @@ fn print_mode_ignores_orchestrator_config() {
 
 #[tokio::test]
 async fn routed_real_child_uses_worker_account_instead_of_profile_endpoint() {
+    isolate_parent_home();
     let port = spawn_sse_server(vec![delta("WORKER-ACCOUNT-ANSWER"), finish("stop")]);
     let tmp = tempfile::tempdir().unwrap();
     let cwd = tmp.path();
@@ -1037,6 +1072,7 @@ pool = ['alpha/fake-orchestrator', 'beta/org/fake-worker']
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn worker_pause_blocks_stale_tools_and_resume_rereads_context() {
+    isolate_parent_home();
     use nanopi::tool::agent_ctl::{PauseAgentTool, ResumeAgentTool};
     use serde_json::{json, Value};
     use std::time::Duration;
@@ -1320,6 +1356,7 @@ fn kill_leftover(pid: u32) {
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn detached_child_survives_dropped_parent_and_writes_report() {
+    isolate_parent_home();
     let (reg, task, pid, dir, cwd) = slow_child("detach").await;
     let detached = tokio::task::block_in_place(|| reg.detach_all("sess-1"));
     assert_eq!(detached.len(), 1, "{detached:?}");
@@ -1388,6 +1425,7 @@ async fn detached_child_survives_dropped_parent_and_writes_report() {
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn undetached_child_dies_with_dropped_parent() {
+    isolate_parent_home();
     let (reg, task, pid, dir, cwd) = slow_child("nodetach").await;
     task.abort();
     let _ = task.await;

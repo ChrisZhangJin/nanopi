@@ -125,6 +125,7 @@ fn set_state_persists_to_brief_and_index() {
             worktree: None,
             branch: None,
             name: None,
+            personality: None,
         },
     );
     std::fs::write(dir.join("brief.md"), brief).unwrap();
@@ -314,6 +315,7 @@ fn write_brief_state(dir: &Path, id: &str, state: &str) {
             worktree: None,
             branch: None,
             name: None,
+            personality: None,
         },
     );
     std::fs::write(dir.join("brief.md"), brief).unwrap();
