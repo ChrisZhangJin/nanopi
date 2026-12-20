@@ -11,6 +11,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::de::Error as _;
 use serde::Deserialize;
@@ -217,6 +218,225 @@ pub struct Config {
     /// [`crate::sudo::SudoConfig::merge`].
     #[serde(default)]
     pub sudo: crate::sudo::SudoConfig,
+
+    /// `[[watch]]`: background pollers that wake the session without
+    /// spending tokens (design: docs/design/watch-sidecar.md). This is
+    /// the GLOBAL layer only — every entry runs a shell command as the
+    /// user, so it is never merged with the project layer; see
+    /// [`Config::project_watch`].
+    #[serde(default)]
+    pub watch: Vec<WatchConfig>,
+
+    /// `[[watch]]` entries found in the project's `.nanopi/config.toml`,
+    /// taken out before the merge (same precedent as
+    /// `workers.project_pool`). Whether they run is a trust decision
+    /// the TUI makes (`project_trusted`); nothing here may start them.
+    #[serde(skip)]
+    pub project_watch: Vec<WatchConfig>,
+}
+
+/// One `[[watch]]` table, as written. Validated by [`validate_watch`] at
+/// load time, so the accessors below can fall back to defaults without
+/// ever hiding a bad value.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WatchConfig {
+    /// `[a-z0-9_-]{1,32}`, unique, and not `all` (reserved for
+    /// `/watch pause all`).
+    pub name: String,
+    /// Shell command (`-c`), polled every `interval`. See
+    /// `crate::watch` for the stdout contract.
+    pub command: String,
+    /// Default 30s, min 5s, max 1h.
+    #[serde(default)]
+    pub interval: Option<String>,
+    /// Default 10s, max 60s.
+    #[serde(default)]
+    pub timeout: Option<String>,
+    /// Notice template; only `{count}`, `{new}`, `{name}`.
+    pub notify: String,
+    /// Minimum gap between two notices (default 60s, `0s` = none).
+    #[serde(default)]
+    pub cooldown: Option<String>,
+    /// Rolling one-hour cap on notices from this watch (default 20).
+    #[serde(default)]
+    pub max_notices_per_hour: Option<u32>,
+    /// Default true.
+    #[serde(default)]
+    pub enabled: Option<bool>,
+}
+
+impl WatchConfig {
+    pub const DEFAULT_INTERVAL: Duration = Duration::from_secs(30);
+    pub const MIN_INTERVAL: Duration = Duration::from_secs(5);
+    pub const MAX_INTERVAL: Duration = Duration::from_secs(3600);
+    pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
+    pub const MAX_TIMEOUT: Duration = Duration::from_secs(60);
+    pub const DEFAULT_COOLDOWN: Duration = Duration::from_secs(60);
+    pub const MAX_COOLDOWN: Duration = Duration::from_secs(24 * 3600);
+    pub const DEFAULT_MAX_NOTICES_PER_HOUR: u32 = 20;
+    pub const MAX_NOTICES_PER_HOUR: u32 = 1000;
+    pub const NAME_MAX: usize = 32;
+    pub const NOTIFY_MAX_CHARS: usize = 500;
+
+    pub fn interval(&self) -> Duration {
+        parse_watch_duration(self.interval.as_deref()).unwrap_or(Self::DEFAULT_INTERVAL)
+    }
+
+    pub fn timeout(&self) -> Duration {
+        parse_watch_duration(self.timeout.as_deref()).unwrap_or(Self::DEFAULT_TIMEOUT)
+    }
+
+    pub fn cooldown(&self) -> Duration {
+        parse_watch_duration(self.cooldown.as_deref()).unwrap_or(Self::DEFAULT_COOLDOWN)
+    }
+
+    pub fn max_notices_per_hour(&self) -> u32 {
+        self.max_notices_per_hour
+            .unwrap_or(Self::DEFAULT_MAX_NOTICES_PER_HOUR)
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.enabled.unwrap_or(true)
+    }
+}
+
+/// `30s`/`5m`/`1h` through `loops::parse_duration`; `0`/`0s` is a valid
+/// zero (only `cooldown` accepts it — callers range-check the rest).
+fn parse_watch_duration(raw: Option<&str>) -> Result<Duration, String> {
+    let Some(raw) = raw else {
+        return Err("unset".into());
+    };
+    let word = raw.trim();
+    if matches!(word, "0" | "0s") {
+        return Ok(Duration::ZERO);
+    }
+    match crate::loops::parse_duration(word) {
+        Ok(Some(d)) => Ok(d),
+        Ok(None) => Err(format!("`{raw}` is not a duration (use e.g. 30s, 5m, 1h)")),
+        Err(e) => Err(e),
+    }
+}
+
+/// Load-time check of one layer's `[[watch]]` tables. `path` names the
+/// file so the error points at what to edit. Cross-layer name clashes
+/// are [`validate_watch_layers`].
+pub fn validate_watch(watch: &[WatchConfig], path: &Path) -> Result<(), ConfigError> {
+    let fail = |msg: String| ConfigError::Toml {
+        path: path.to_owned(),
+        source: toml::de::Error::custom(msg),
+    };
+    let mut seen = std::collections::HashSet::new();
+    for (i, w) in watch.iter().enumerate() {
+        let who = if w.name.is_empty() {
+            format!("[[watch]] #{}", i + 1)
+        } else {
+            format!("[[watch]] `{}`", w.name)
+        };
+        if w.name.is_empty()
+            || w.name.len() > WatchConfig::NAME_MAX
+            || !w
+                .name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+        {
+            return Err(fail(format!(
+                "{who}: name must match [a-z0-9_-]{{1,{}}}",
+                WatchConfig::NAME_MAX
+            )));
+        }
+        if w.name == "all" {
+            return Err(fail(format!(
+                "{who}: `all` is reserved (`/watch pause all`); pick another name"
+            )));
+        }
+        if !seen.insert(w.name.as_str()) {
+            return Err(fail(format!("{who}: duplicate watch name")));
+        }
+        if w.command.trim().is_empty() {
+            return Err(fail(format!("{who}: command must not be empty")));
+        }
+        let range = |key: &str,
+                     raw: &Option<String>,
+                     min: Duration,
+                     max: Duration|
+         -> Result<(), ConfigError> {
+            if raw.is_none() {
+                return Ok(());
+            }
+            let d = parse_watch_duration(raw.as_deref())
+                .map_err(|e| fail(format!("{who}: {key}: {e}")))?;
+            if d < min || d > max {
+                return Err(fail(format!(
+                    "{who}: {key} must be between {} and {}",
+                    crate::loops::human(min),
+                    crate::loops::human(max)
+                )));
+            }
+            Ok(())
+        };
+        range(
+            "interval",
+            &w.interval,
+            WatchConfig::MIN_INTERVAL,
+            WatchConfig::MAX_INTERVAL,
+        )?;
+        range(
+            "timeout",
+            &w.timeout,
+            Duration::from_secs(1),
+            WatchConfig::MAX_TIMEOUT,
+        )?;
+        range(
+            "cooldown",
+            &w.cooldown,
+            Duration::ZERO,
+            WatchConfig::MAX_COOLDOWN,
+        )?;
+        if w.max_notices_per_hour
+            .is_some_and(|n| n == 0 || n > WatchConfig::MAX_NOTICES_PER_HOUR)
+        {
+            return Err(fail(format!(
+                "{who}: max_notices_per_hour must be between 1 and {} (use enabled = false to silence a watch)",
+                WatchConfig::MAX_NOTICES_PER_HOUR
+            )));
+        }
+        if w.notify.trim().is_empty() {
+            return Err(fail(format!("{who}: notify must not be empty")));
+        }
+        if w.notify.chars().count() > WatchConfig::NOTIFY_MAX_CHARS {
+            return Err(fail(format!(
+                "{who}: notify is longer than {} characters",
+                WatchConfig::NOTIFY_MAX_CHARS
+            )));
+        }
+        crate::watch::validate_template(&w.notify)
+            .map_err(|e| fail(format!("{who}: notify: {e}")))?;
+    }
+    Ok(())
+}
+
+/// A project watch may not reuse a global watch's name: the TUI merges
+/// the two lists when the project is trusted and names key the status
+/// table and `/watch pause <name>`.
+fn validate_watch_layers(
+    global: &[WatchConfig],
+    project: &[WatchConfig],
+    project_path: &Path,
+) -> Result<(), ConfigError> {
+    match project
+        .iter()
+        .find(|p| global.iter().any(|g| g.name == p.name))
+    {
+        None => Ok(()),
+        Some(p) => Err(ConfigError::Toml {
+            path: project_path.to_owned(),
+            source: toml::de::Error::custom(format!(
+                "[[watch]] `{}`: a global watch already uses this name",
+                p.name
+            )),
+        }),
+    }
 }
 
 fn present<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
@@ -1132,6 +1352,7 @@ fn load_config_layers(
         if path.exists() {
             merged = load_one(path)?;
             check_account_placement(&merged, path, false)?;
+            validate_watch(&merged.watch, path)?;
         }
     }
 
@@ -1144,6 +1365,11 @@ fn load_config_layers(
         let mut local = load_one(&local_path)?;
         check_account_placement(&local, &local_path, true)?;
         let project_pool = local.workers.take().and_then(|w| w.pool);
+        // Same seam as the pool: never merged, only carried to the TUI,
+        // which runs it only when the project is trusted.
+        let project_watch = std::mem::take(&mut local.watch);
+        validate_watch(&project_watch, &local_path)?;
+        validate_watch_layers(&merged.watch, &project_watch, &local_path)?;
         if merged.work_preference().is_some() && merged.workers.is_none() {
             merged.workers = Some(WorkersSection::default());
         }
@@ -1151,6 +1377,7 @@ fn load_config_layers(
             workers.project_pool = project_pool;
         }
         merged = merge(merged, local);
+        merged.project_watch = project_watch;
     }
 
     // The validators name the active profile's file; when loading some
@@ -1444,6 +1671,10 @@ fn merge(a: Config, b: Config) -> Config {
         },
         // NOT project-wins like the rest: a project may only tighten.
         sudo: crate::sudo::SudoConfig::merge(a.sudo, b.sudo),
+        // Global-only; the project layer's list was taken out before
+        // the merge (see `load_config_layers`).
+        watch: a.watch,
+        project_watch: Vec::new(),
     }
 }
 

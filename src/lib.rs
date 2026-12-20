@@ -63,6 +63,7 @@ pub mod steer_ledger;
 pub mod subscriber;
 pub mod sudo;
 pub mod trust;
+pub mod watch;
 pub mod watchdog;
 pub mod wizard;
 pub mod worker_routing;
