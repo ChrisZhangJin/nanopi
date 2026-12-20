@@ -685,6 +685,7 @@ impl JobManager {
             .stderr(Stdio::piped())
             .stdin(Stdio::null())
             .kill_on_drop(true);
+        crate::util::shell::scrub_worker_archive_env(&mut command);
         // Own process group, exactly as `bash` does: the caller's group is
         // never a kill target.
         #[cfg(unix)]

@@ -651,3 +651,34 @@ async fn missing_command_arg_is_error() {
     assert!(matches!(r, Err(ToolError::InvalidArgs(_))));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A worker's archive variables must not reach the commands it runs: a
+/// `cargo test` under a worker would write mocked retries into the real
+/// archive. Identity variables stay.
+#[tokio::test]
+async fn child_does_not_inherit_worker_archive_env() {
+    let _env = crate::ScopedVars::set(&[
+        ("NANOPI_WORKER_DIR", "/nonexistent/archive"),
+        ("NANOPI_TIMELINE_PROC", "p0"),
+        ("NANOPI_TIMELINE_DISPATCH", "d0"),
+        ("NANOPI_AGENT_ID", "a-keep"),
+    ]);
+    let dir = tmp();
+    let ctx = ToolContext { cwd: dir.clone() };
+    let out = BashTool::new()
+        .execute(json!({"command": "env"}), &ctx)
+        .await
+        .unwrap();
+    assert!(!out.is_error, "{}", out.content);
+    for name in crate::util::shell::WORKER_ARCHIVE_ENV {
+        assert!(
+            !out.content
+                .lines()
+                .any(|l| l.starts_with(&format!("{name}="))),
+            "{name} leaked into bash: {}",
+            out.content
+        );
+    }
+    assert!(out.content.lines().any(|l| l == "NANOPI_AGENT_ID=a-keep"));
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -157,6 +157,46 @@ impl AsRef<std::path::Path> for ScratchPath {
     }
 }
 
+/// Sets env vars for one test and restores the previous values on drop
+/// (also on unwind). Holds [`test_lock`], so it excludes every other
+/// env-touching test; do not nest it with [`TempNanopiHome`].
+#[cfg(test)]
+pub struct ScopedVars {
+    prev: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    _guard: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl ScopedVars {
+    pub fn set(vars: &[(&'static str, &str)]) -> Self {
+        let guard = test_lock();
+        let prev = vars
+            .iter()
+            .map(|(k, v)| {
+                let old = std::env::var_os(k);
+                std::env::set_var(k, v);
+                (*k, old)
+            })
+            .collect();
+        Self {
+            prev,
+            _guard: guard,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for ScopedVars {
+    fn drop(&mut self) {
+        for (k, old) in self.prev.drain(..) {
+            match old {
+                Some(v) => std::env::set_var(k, v),
+                None => std::env::remove_var(k),
+            }
+        }
+    }
+}
+
 /// A scratch `$NANOPI_HOME` that is put back when the test ends —
 /// **including when the test ends by panicking**.
 ///

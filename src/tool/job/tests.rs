@@ -978,3 +978,27 @@ async fn tj7_clean_keeps_running_jobs() {
     assert_eq!(h.list().await.v["jobs"].as_array().unwrap().len(), 2);
     h.cancel(&running).await;
 }
+
+/// Same as the bash tool: a job's command never sees the worker archive
+/// variables, but keeps the agent identity.
+#[tokio::test]
+async fn job_child_does_not_inherit_worker_archive_env() {
+    let _env = crate::ScopedVars::set(&[
+        ("NANOPI_WORKER_DIR", "/nonexistent/archive"),
+        ("NANOPI_TIMELINE_PROC", "p0"),
+        ("NANOPI_TIMELINE_DISPATCH", "d0"),
+        ("NANOPI_AGENT_ID", "a-keep"),
+    ]);
+    let h = Harness::new(Limits::default());
+    let started = h.start("env").await;
+    assert!(!started.err, "{}", started.text);
+    let id = job_id(&started);
+    let done = h.wait(&id, 10_000).await;
+    assert!(!done.err, "{}", done.text);
+    let out = h.output(&id, 0, 30_000).await;
+    let text = out.v["output"].as_str().expect("output text").to_string();
+    for name in crate::util::shell::WORKER_ARCHIVE_ENV {
+        assert!(!text.contains(&format!("{name}=")), "{name} leaked: {text}");
+    }
+    assert!(text.contains("NANOPI_AGENT_ID=a-keep"), "{text}");
+}

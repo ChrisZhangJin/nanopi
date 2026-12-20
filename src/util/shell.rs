@@ -96,5 +96,27 @@ pub fn is_posix_fallback() -> bool {
     !shell_display().starts_with("bash")
 }
 
+/// Worker-archive variables a worker sets for ITSELF. A command the model
+/// runs (bash, background jobs, MCP servers) must not inherit them: a
+/// `cargo test` of nanopi under a worker would otherwise write its mocked
+/// retries and timeouts into the real agent archive (`events.jsonl`,
+/// `timeline.live`). `NANOPI_AGENT_ID`, `NANOPI_ROLE`, `NANOPI_PARENT_PID`,
+/// `NANOPI_MCP_SOCKET` and `NANOPI_PROFILE` are deliberately kept: they
+/// identify the agent and its channels but select no archive to write into.
+/// A nested worker spawned via the agent tool gets these set explicitly
+/// (`tool::agent::run`, `routing`), so scrubbing them here loses nothing.
+pub const WORKER_ARCHIVE_ENV: &[&str] = &[
+    crate::agent::worker_events::DIR_ENV,
+    crate::agent::worker_timeline::PROC_ENV,
+    crate::agent::worker_timeline::DISPATCH_ENV,
+];
+
+/// Remove [`WORKER_ARCHIVE_ENV`] from a child about to be spawned.
+pub fn scrub_worker_archive_env(command: &mut tokio::process::Command) {
+    for name in WORKER_ARCHIVE_ENV {
+        command.env_remove(name);
+    }
+}
+
 #[cfg(test)]
 mod tests;

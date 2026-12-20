@@ -648,6 +648,9 @@ fn build_command(program: &str, args: &[String], env: &BTreeMap<String, String>)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    // A server can run arbitrary commands for the model: it must not write
+    // into the worker's archive either.
+    crate::util::shell::scrub_worker_archive_env(&mut command);
 
     // Own process group, so the server can be killed together with
     // anything it backgrounds, and so a terminal SIGINT aimed at

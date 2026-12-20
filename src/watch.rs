@@ -1116,6 +1116,7 @@ async fn run_command(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
+    crate::util::shell::scrub_worker_archive_env(&mut command);
     #[cfg(unix)]
     command.process_group(0);
     let mut child = {

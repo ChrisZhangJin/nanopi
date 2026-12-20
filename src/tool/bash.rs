@@ -172,6 +172,7 @@ impl Tool for BashTool {
             .stderr(Stdio::piped())
             .stdin(Stdio::null())
             .kill_on_drop(true);
+        crate::util::shell::scrub_worker_archive_env(&mut command);
         // Own process group (pgid == child pid), set between fork and
         // exec by std — no `unsafe` here. The caller's group is never a
         // kill target.
