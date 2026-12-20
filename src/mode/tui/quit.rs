@@ -263,6 +263,8 @@ pub(in crate::mode::tui) fn quit_confirm_key(app: &mut App, k: KeyEvent) -> KeyA
 /// The exit every quit path ends in (formerly the body of `KeyAction::Exit`).
 pub(in crate::mode::tui) fn exit_now(term: &mut Term, app: &mut App) -> Result<()> {
     app.model_probe = None;
+    // Watch never outlives the quit, whichever choice was made.
+    app.shutdown_watch();
     close_agent_panel(term, app)?;
     app.should_exit = true;
     Ok(())

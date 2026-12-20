@@ -92,9 +92,13 @@ struct Args {
     #[arg(long, default_value = "text", value_parser = ["text", "json"])]
     output: String,
 
-    /// Disable all hooks (emergency switch).
+    /// Disable all hooks (emergency switch). Also disables `[[watch]]`.
     #[arg(long)]
     no_hooks: bool,
+
+    /// Do not start the `[[watch]]` background pollers this run.
+    #[arg(long)]
+    no_watch: bool,
 
     /// Trust project-local resources for this run.
     #[arg(short = 'a', long = "approve")]
@@ -1328,6 +1332,21 @@ async fn run(base_move: &mut Option<nanopi::base::Move>) -> ExitCode {
             .then(nanopi::paths::nanopi_home)
             .flatten()
             .map(|home| nanopi::discovery::spawn_refresh(home, store));
+        // `[[watch]]`: TUI only (never `-p`, never an agent/worker child),
+        // global entries always, project entries only when trusted;
+        // `--no-watch` and `--no-hooks` turn the sidecar off.
+        let watch_plan = nanopi::watch::plan_configs(
+            &cfg.watch,
+            &cfg.project_watch,
+            project_trusted,
+            args.no_watch || args.no_hooks || agent_mode,
+        );
+        if watch_plan.ignored_project > 0 {
+            eprintln!(
+                "nanopi: {}",
+                nanopi::watch::ignored_project_message(watch_plan.ignored_project)
+            );
+        }
         tui::run_tui_mode(
             base_move,
             discovery_refresh,
@@ -1350,6 +1369,7 @@ async fn run(base_move: &mut Option<nanopi::base::Move>) -> ExitCode {
             prompt_overrides.clone(),
             ep.inline_think_tags,
             args.tools.clone(),
+            watch_plan.configs,
         )
         .await
     };

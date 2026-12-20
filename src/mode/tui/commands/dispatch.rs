@@ -602,7 +602,7 @@ pub(in crate::mode::tui) fn interactive_orchestrator_registry(app: &App) -> Tool
 
 /// Whether the turn about to start is driven by unattended automation:
 /// a live (not paused) `/goal`, a `/loop` iteration, or a due
-/// `schedule_task` firing. A paused goal
+/// `schedule_task` firing, or a watch notice. A paused goal
 /// waits for the user, and a plain chat turn between loop iterations
 /// has the user at the keyboard, so both keep `ask_user`.
 ///
@@ -615,6 +615,7 @@ pub(in crate::mode::tui) fn unattended_automation_turn(app: &App) -> bool {
     app.goal.as_ref().is_some_and(|g| g.paused.is_none())
         || (app.loop_turn && app.loop_state.is_some())
         || app.schedule_turn
+        || app.watch_turn
 }
 
 /// Show or hide `ask_user` in the model's tool schemas for one turn.

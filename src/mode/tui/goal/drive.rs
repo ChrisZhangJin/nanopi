@@ -102,6 +102,10 @@ pub(in crate::mode::tui) fn end_goal_and_loop(
         )?;
     }
     app.schedule_turn = false;
+    // A watch notice's dedup and undelivered notices belong to the old
+    // conversation too (`/new`, `/resume`, fork).
+    app.watch_turn = false;
+    app.reset_watch();
     Ok(())
 }
 

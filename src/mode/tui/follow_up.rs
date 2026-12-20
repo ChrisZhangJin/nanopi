@@ -14,13 +14,23 @@ use super::*;
 ///    there is older, and the old `steer_or_queue` rule — once an
 ///    older message is queued, later ones stay behind it — is what
 ///    this ordering preserves.
-/// 4. `plugin_send`'s overflow — a plugin message with no live channel.
+/// 4. finished background-agent reports (`agent_reports`, then the
+///    registry's own).
+/// 5. a watch notice (`App::watch_notices`, one per watch, coalesced) —
+///    held by the typing gate.
+/// 6. `plugin_send`'s overflow — a plugin message with no live channel —
+///    also held.
 ///
-/// **The plugin goes LAST, and that is a decision rather than an
-/// accident of writing order.** A human's queued line is something the
-/// user typed and watched land; a plugin's is something software
-/// decided to spend their money on. Putting the plugin first would let
-/// a plugin cut in front of the person at the keyboard.
+/// **The software sources go LAST, plugin after watch, and that is a
+/// decision rather than an accident of writing order.** A human's
+/// queued line is something the user typed and watched land; a plugin's
+/// or a watch's is something software decided to spend their money on
+/// (a notice is a whole turn). Putting either first would let it cut in
+/// front of the person at the keyboard. A watch goes before the plugin
+/// because the user declared it in their config, while the plugin
+/// overflow is the generic fallback. Unlike agent reports (a job the
+/// user dispatched) a watch notice is passive, so it waits for the
+/// typing gate like the plugin does (docs/design/watch-sidecar.md §6.1).
 ///
 /// Extracted purely so the ORDER is reachable from a test — the loop
 /// body it came from needs a live `Term` and agent slot.
@@ -36,6 +46,9 @@ use super::*;
 /// precondition — the ticker checks `status != Streaming && turn_task
 /// .is_none()` before calling, and the turn-completion site sets
 /// `status = Idle` well above. Do not add a third call site without it.
+/// A watch notice follows the same rule: it is popped here (and staged
+/// in `PendingNotices` for `StartTurn`), never steered into a running
+/// turn.
 ///
 /// v0.13 adds a source between the human's queued line and the
 /// plugin overflow: finished background-agent reports (D-06). It reads
@@ -64,7 +77,7 @@ pub(super) fn pick_follow_up(
 pub(super) const TYPING_QUIET: std::time::Duration = std::time::Duration::from_secs(3);
 
 impl App {
-    /// True while plugin messages, scheduled tasks and `/loop`
+    /// True while plugin messages, watch notices, scheduled tasks and `/loop`
     /// iterations must not start a turn: the editor holds a draft
     /// (chips included) or a key reached it within [`TYPING_QUIET`].
     ///
@@ -84,21 +97,21 @@ impl App {
     }
 }
 
-/// Plugin messages waiting on the user's input to finish. Agent
-/// reports are never held (see [`App::hold_unsolicited`]), so they are
-/// not counted here.
-pub(super) fn unsolicited_waiting() -> usize {
-    crate::plugin_send::pending_count()
+/// Plugin messages and watch notices waiting on the user's input to
+/// finish. Agent reports are never held (see [`App::hold_unsolicited`]),
+/// so they are not counted here.
+pub(super) fn unsolicited_waiting(watch: &crate::watch::PendingNotices) -> usize {
+    crate::plugin_send::pending_count() + watch.len()
 }
 
 /// The dock hint for [`unsolicited_waiting`] messages; `None` for zero.
 pub(super) fn reports_waiting_hint(n: usize) -> Option<String> {
-    (n > 0).then(|| format!("{n} plugin message(s) waiting · send or clear input to deliver"))
+    (n > 0).then(|| format!("{n} message(s) waiting · send or clear input to deliver"))
 }
 
 /// [`pick_follow_up`] for the idle ticker and the turn end: with `hold`
-/// set (the user is writing, [`App::hold_unsolicited`]) the plugin
-/// overflow stays queued untouched. Agent reports are taken either
+/// set (the user is writing, [`App::hold_unsolicited`]) the watch
+/// notices and the plugin overflow stay queued untouched. Agent reports are taken either
 /// way, in their arrival order and after the user's own sources —
 /// ISSUE #2: a draft no longer blocks their delivery.
 pub(super) fn pick_follow_up_held(
@@ -106,6 +119,7 @@ pub(super) fn pick_follow_up_held(
     slot: &mut std::collections::VecDeque<QueuedTurn>,
     agent_reports: &mut std::collections::VecDeque<String>,
     ledger: &crate::steer_ledger::SteerLedger,
+    watch: &mut crate::watch::PendingNotices,
     hold: bool,
 ) -> Option<QueuedTurn> {
     pick_follow_up_with_registry_held(
@@ -114,6 +128,7 @@ pub(super) fn pick_follow_up_held(
         agent_reports,
         crate::agent_registry::global().as_deref(),
         ledger,
+        watch,
         hold,
     )
 }
@@ -130,17 +145,27 @@ pub(super) fn pick_follow_up_with_registry(
     reg: Option<&crate::agent_registry::AgentRegistry>,
     ledger: &crate::steer_ledger::SteerLedger,
 ) -> Option<QueuedTurn> {
-    pick_follow_up_with_registry_held(from_agent, slot, agent_reports, reg, ledger, false)
+    pick_follow_up_with_registry_held(
+        from_agent,
+        slot,
+        agent_reports,
+        reg,
+        ledger,
+        &mut Default::default(),
+        false,
+    )
 }
 
 /// [`pick_follow_up_with_registry`] with the typing guard: `hold`
-/// skips only the plugin overflow (see [`pick_follow_up_held`]).
+/// skips the watch notices and the plugin overflow (see
+/// [`pick_follow_up_held`]).
 pub(super) fn pick_follow_up_with_registry_held(
     from_agent: Option<String>,
     slot: &mut std::collections::VecDeque<QueuedTurn>,
     agent_reports: &mut std::collections::VecDeque<String>,
     reg: Option<&crate::agent_registry::AgentRegistry>,
     ledger: &crate::steer_ledger::SteerLedger,
+    watch: &mut crate::watch::PendingNotices,
     hold: bool,
 ) -> Option<QueuedTurn> {
     from_agent
@@ -161,6 +186,16 @@ pub(super) fn pick_follow_up_with_registry_held(
         // order is kept; each is popped/taken, so delivered once.
         .or_else(|| agent_reports.pop_front().map(QueuedTurn::Other))
         .or_else(|| reg.and_then(|r| r.take_reports()).map(QueuedTurn::Other))
+        // A watch notice: software spending the user's money, so it
+        // waits for the typing gate. `pop` stages the notice so the turn
+        // start can print its dim line and mark the turn unattended.
+        .or_else(|| {
+            if hold {
+                None
+            } else {
+                watch.pop().map(|n| QueuedTurn::Other(n.text()))
+            }
+        })
         // `take_pending` also stages the turn origin, which is what
         // makes §2.4's rule 2 true for a turn a plugin STARTED (as
         // opposed to one it steered). `KeyAction::StartTurn`'s
@@ -172,6 +207,66 @@ pub(super) fn pick_follow_up_with_registry_held(
                 crate::plugin_send::take_pending().map(|p| QueuedTurn::Other(p.text))
             }
         })
+}
+
+/// Drain the watch sidecar's events (ticker only): a notice is queued
+/// (coalesced, one per watch) for the next turn boundary, everything
+/// else is a dim line that never reaches the model.
+pub(super) fn drain_watch_events(term: &mut Term, app: &mut App) -> Result<()> {
+    let Some(rx) = app.watch_rx.as_mut() else {
+        return Ok(());
+    };
+    let mut events = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        events.push(ev);
+    }
+    for ev in events {
+        match ev {
+            crate::watch::WatchEvent::Notice { .. } => {
+                app.watch_notices.push(&ev);
+            }
+            other => dim_line(term, &other.describe())?,
+        }
+    }
+    Ok(())
+}
+
+impl App {
+    /// Start the watch sidecar for this session (TUI only; never `-p`
+    /// or a worker). A no-op for an empty list.
+    pub(super) fn start_watch(
+        &mut self,
+        configs: &[crate::config::WatchConfig],
+        cwd: &std::path::Path,
+    ) {
+        if configs.is_empty() {
+            return;
+        }
+        let (set, rx) = crate::watch::WatchSet::start(configs, cwd);
+        self.watch = Some(set);
+        self.watch_rx = Some(rx);
+    }
+
+    /// `/new`, `/resume`, fork: forget what was notified and drop the
+    /// undelivered notices of the old conversation. Pending work is
+    /// noticed again on the next poll.
+    pub(super) fn reset_watch(&mut self) {
+        if let Some(w) = self.watch.as_ref() {
+            w.reset_dedup();
+        }
+        self.watch_notices.clear();
+    }
+
+    /// Every quit path ends here (design §12.1): kill the poll process
+    /// groups and abort the tasks. Watch is not `live_work`; the "keep
+    /// work on quit" choice never applies to it. Idempotent.
+    pub(super) fn shutdown_watch(&mut self) {
+        if let Some(w) = self.watch.take() {
+            w.shutdown();
+        }
+        self.watch_rx = None;
+        self.watch_notices.clear();
+    }
 }
 
 /// One prompt out of the running request's prompt and the oldest

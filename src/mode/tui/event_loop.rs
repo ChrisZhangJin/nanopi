@@ -243,6 +243,10 @@ pub(super) async fn run_app(
                 for p in crate::plugin_send::take_echoes() {
                     render_user_echo(term, &format!("[steer from {}] {}", p.plugin, p.text))?;
                 }
+                // Watch sidecar events: notices are queued (one per
+                // watch) and only ever start a turn at a boundary pick
+                // below; the rest are dim lines.
+                drain_watch_events(term, app)?;
                 if turn_task.is_none() {
                     finish_model_probe(term, app, &agent_slot).await?;
                 }
@@ -260,12 +264,12 @@ pub(super) async fn run_app(
                     // is writing; agent reports do, without touching the
                     // editor (ISSUE #2). See `hold_unsolicited`.
                     let hold = app.hold_unsolicited(std::time::Instant::now());
-                    let waiting = if hold { unsolicited_waiting() } else { 0 };
+                    let waiting = if hold { unsolicited_waiting(&app.watch_notices) } else { 0 };
                     if waiting != app.reports_waiting {
                         app.reports_waiting = waiting;
                         redraw(term, app)?;
                     }
-                    if let Some(next) = pick_follow_up_held(None, &mut follow_up_slot, &mut agent_report_slot, &app.steer_ledger, hold) {
+                    if let Some(next) = pick_follow_up_held(None, &mut follow_up_slot, &mut agent_report_slot, &app.steer_ledger, &mut app.watch_notices, hold) {
                         handle_action(
                             next.into_action(),
                             app, term, &agent_slot,
@@ -297,7 +301,7 @@ pub(super) async fn run_app(
                 // the last turn/modal/compaction ends; then maybe compact.
                 if app.idle_compact_after.is_some() {
                     let now = std::time::Instant::now();
-                    let queues_empty = follow_up_slot.is_empty() && agent_report_slot.is_empty() && app.steer_ledger.is_empty();
+                    let queues_empty = follow_up_slot.is_empty() && agent_report_slot.is_empty() && app.steer_ledger.is_empty() && app.watch_notices.is_empty();
                     if !idle || !queues_empty {
                         app.last_activity = now;
                     } else if idle_compact_due(app, idle, queues_empty, now) {
@@ -610,11 +614,12 @@ pub(super) async fn run_app(
                         // Same typing guard as the idle ticker: plugin messages
                         // wait for the user, agent reports do not (ISSUE #2).
                         let hold = app.hold_unsolicited(std::time::Instant::now());
-                        let follow_up = pick_follow_up_held(from_agent, &mut follow_up_slot, &mut agent_report_slot, &app.steer_ledger, hold);
+                        let follow_up = pick_follow_up_held(from_agent, &mut follow_up_slot, &mut agent_report_slot, &app.steer_ledger, &mut app.watch_notices, hold);
                         // /loop: a finished iteration schedules the next.
                         after_loop_iteration(term, app, was_cancelled || withdrawn, turn_error.as_deref())?;
                         // A scheduled task's turn is over: the next turn is attended again.
                         app.schedule_turn = false;
+                        app.watch_turn = false;
                         if app.background_pending && (was_cancelled || uncommitted) {
                             app.background_pending = false;
                             app.background_note = None;

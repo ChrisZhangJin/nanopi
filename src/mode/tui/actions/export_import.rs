@@ -177,6 +177,9 @@ pub(in crate::mode::tui) async fn export_import_actions(
                     return Ok(());
                 }
             };
+            // The live session is replaced: what the watch sidecar has
+            // notified (and any undelivered notice) belonged to the old one.
+            app.reset_watch();
             let provider = session_provider(app, &base_url, &api_key, &model);
             let registry = rebuild_registry(app);
             new_agent.context.tools = registry.all_specs();

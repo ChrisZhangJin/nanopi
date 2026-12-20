@@ -1025,3 +1025,64 @@ mod process {
         wait_for("child dead after drop", || !alive(pid)).await;
     }
 }
+
+// ---- start-up selection ----------------------------------------------------
+
+fn wcfg(name: &str) -> WatchConfig {
+    WatchConfig {
+        name: name.into(),
+        command: "echo".into(),
+        interval: None,
+        timeout: None,
+        notify: "n".into(),
+        cooldown: None,
+        max_notices_per_hour: None,
+        enabled: None,
+    }
+}
+
+#[test]
+fn plan_uses_project_watches_only_when_trusted_and_not_disabled() {
+    let (g, p) = ([wcfg("g")], [wcfg("p1"), wcfg("p2")]);
+    let names = |plan: &WatchPlan| {
+        plan.configs
+            .iter()
+            .map(|c| c.name.clone())
+            .collect::<Vec<_>>()
+    };
+
+    let trusted = plan_configs(&g, &p, true, false);
+    assert_eq!(names(&trusted), ["g", "p1", "p2"]);
+    assert_eq!(trusted.ignored_project, 0);
+
+    let untrusted = plan_configs(&g, &p, false, false);
+    assert_eq!(names(&untrusted), ["g"]);
+    assert_eq!(untrusted.ignored_project, 2);
+    assert_eq!(
+        ignored_project_message(2),
+        "ignored 2 project [[watch]] (project not trusted; run with -a)"
+    );
+
+    // --no-watch / --no-hooks / -p / worker: nothing, and nothing printed.
+    assert_eq!(plan_configs(&g, &p, true, true), WatchPlan::default());
+}
+
+#[test]
+fn staged_notice_is_claimed_by_its_exact_text_once() {
+    let ev = |name: &str, new| WatchEvent::Notice {
+        name: name.into(),
+        text: String::new(),
+        new,
+        count: 3,
+        template: "{new}".into(),
+    };
+    let mut q = PendingNotices::default();
+    q.push(&ev("a", 1));
+    q.push(&ev("b", 2));
+    let a = q.pop().unwrap();
+    let b = q.pop().unwrap();
+    assert!(q.take_staged_for("nope").is_none());
+    assert_eq!(q.take_staged_for(&b.text()).unwrap().name, "b");
+    assert_eq!(q.take_staged_for(&a.text()).unwrap().name, "a");
+    assert!(q.take_staged_for(&a.text()).is_none());
+}

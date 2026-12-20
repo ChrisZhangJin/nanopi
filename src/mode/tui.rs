@@ -918,6 +918,9 @@ pub async fn run_tui_mode(
     inline_think_tags: Option<bool>,
     // `--tools` allowlist. Empty = all built-in tools load.
     tools_allow: Vec<String>,
+    // Watches this session runs (already filtered for trust and the
+    // `--no-watch` / `--no-hooks` switches).
+    watch_configs: Vec<crate::config::WatchConfig>,
 ) -> Result<i32> {
     let permission = PermissionGate::from_cli(no_hooks, approve);
 
@@ -1186,6 +1189,9 @@ pub async fn run_tui_mode(
         chrono::Utc::now(),
     );
     app.mcp = mcp;
+    // After the app exists and before the loop: the sidecar polls from
+    // here on and every exit below goes through `shutdown_watch`.
+    app.start_watch(&watch_configs, &cwd);
     // ORC-02: seed from config.toml's `[experimental] orchestrator`
     // (single source of truth, Pitfall 4) and apply the swap to the
     // initial agent before the first turn if it's on by default.
@@ -1283,6 +1289,12 @@ pub async fn run_tui_mode(
             result = Ok(code);
         }
     }
+    // Every way out of `run_app` — /quit (stop or keep), a signal, a
+    // base move, a hand-off to the background, an error — lands here.
+    // The watch sidecar dies first and unconditionally: its commands run
+    // in their own process groups and `process::exit` below drops
+    // nothing (design §12.1). Not `live_work`, never kept.
+    app.shutdown_watch();
     // Leave the panel's alternate screen (a signal can end the loop with
     // it open) and write what it held back to the real scrollback.
     app.model_probe = None;
@@ -1571,6 +1583,15 @@ struct App {
     /// one firing.
     schedule: crate::schedule::Schedule,
     schedule_turn: bool,
+    /// Watch sidecar (design: docs/design/watch-sidecar.md): the handle,
+    /// its event channel, the undelivered notices (one per watch) and
+    /// whether the current turn was started by one (unattended, like a
+    /// scheduled task). NOT part of `live_work`: it never survives quit,
+    /// see `App::shutdown_watch`.
+    watch: Option<crate::watch::WatchSet>,
+    watch_rx: Option<tokio::sync::mpsc::UnboundedReceiver<crate::watch::WatchEvent>>,
+    watch_notices: crate::watch::PendingNotices,
+    watch_turn: bool,
     /// The next `StartTurn` was typed by the user (keyboard), so it is
     /// attended even while a goal is live: `ask_user` stays available.
     user_typed_turn: bool,
@@ -2000,6 +2021,10 @@ impl App {
             loop_turn: false,
             schedule: crate::schedule::Schedule::new(),
             schedule_turn: false,
+            watch: None,
+            watch_rx: None,
+            watch_notices: Default::default(),
+            watch_turn: false,
             user_typed_turn: false,
             pending_chat: None,
             pending_chat_shown: None,

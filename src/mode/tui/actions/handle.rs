@@ -959,6 +959,15 @@ pub(in crate::mode::tui) async fn handle_action(
                 }
                 app.user_typed_turn = true;
             }
+            // A notice the watch sidecar queued: say so before the turn
+            // (dim, like `⏲ running a scheduled task`) and run it
+            // unattended. The staged notice is claimed by its exact text.
+            if draft.is_none() {
+                if let Some(n) = app.watch_notices.take_staged_for(&msg) {
+                    dim_line(term, &format!("◉ watch {}: {} new", n.name, n.new))?;
+                    app.watch_turn = true;
+                }
+            }
             if std::mem::take(&mut app.retry_turn_starting) {
                 // An automatic retry: the user's message is already in
                 // context and on screen.

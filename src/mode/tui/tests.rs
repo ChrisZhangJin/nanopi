@@ -9647,6 +9647,7 @@ fn held_pick(
         &mut reports,
         Some(reg),
         &app.steer_ledger,
+        &mut Default::default(),
         app.hold_unsolicited(now),
     )
 }
@@ -9784,6 +9785,7 @@ fn reports_during_draft_deliver_each_once_in_order() {
         &mut reports,
         Some(&reg),
         &app.steer_ledger,
+        &mut Default::default(),
         hold,
     ) {
         got.push(t.text().to_string());
@@ -9825,6 +9827,7 @@ fn busy_turn_with_draft_consumes_report_once_at_boundary() {
             &mut agent_reports,
             Some(&reg),
             &app.steer_ledger,
+            &mut Default::default(),
             true,
         ),
         None,
@@ -9847,12 +9850,24 @@ fn plugin_message_still_waits_for_the_draft() {
     let mut reports = VecDeque::new();
     let ledger = app.steer_ledger.clone();
     let mut pick = |hold| {
-        pick_follow_up_with_registry_held(None, &mut slot, &mut reports, None, &ledger, hold)
+        pick_follow_up_with_registry_held(
+            None,
+            &mut slot,
+            &mut reports,
+            None,
+            &ledger,
+            &mut Default::default(),
+            hold,
+        )
     };
     assert!(app.hold_unsolicited(t0));
     assert_eq!(pick(app.hold_unsolicited(t0)), None);
     assert_eq!(crate::plugin_send::pending_count(), 1, "kept, untouched");
-    assert_eq!(unsolicited_waiting(), 1, "the dock counts it");
+    assert_eq!(
+        unsolicited_waiting(&Default::default()),
+        1,
+        "the dock counts it"
+    );
     app.input.clear();
     let quiet = t0 + std::time::Duration::from_secs(3);
     assert!(!app.hold_unsolicited(quiet));
@@ -9891,6 +9906,7 @@ fn user_sources_are_never_held() {
         &mut reports,
         Some(&reg),
         &app.steer_ledger,
+        &mut Default::default(),
         true,
     )
     .expect("the user's queued line still goes");
@@ -9906,6 +9922,7 @@ fn user_sources_are_never_held() {
         &mut reports,
         Some(&reg),
         &app.steer_ledger,
+        &mut Default::default(),
         true,
     )
     .expect("the report follows");
@@ -9933,14 +9950,14 @@ fn held_reports_show_dock_hint_only() {
     assert_eq!(reports_waiting_hint(0), None);
     assert_eq!(
         reports_waiting_hint(2).as_deref(),
-        Some("2 plugin message(s) waiting · send or clear input to deliver")
+        Some("2 message(s) waiting · send or clear input to deliver")
     );
     let mut app = mkapp();
     assert_eq!(strip_text(&app), "");
     app.reports_waiting = 3;
     assert_eq!(
         strip_text(&app),
-        "3 plugin message(s) waiting · send or clear input to deliver"
+        "3 message(s) waiting · send or clear input to deliver"
     );
 }
 
@@ -11351,4 +11368,283 @@ async fn resume_gate_runs_in_background_on_load_and_a_skip_stays_silent() {
         !a.compact_gate_pending(),
         "the first turn has nothing left to check"
     );
+}
+
+// ── Watch sidecar notices (docs/design/watch-sidecar.md §6, §9, §12) ──
+
+fn watch_notice(name: &str, new: usize, count: u64) -> crate::watch::WatchEvent {
+    crate::watch::WatchEvent::Notice {
+        name: name.into(),
+        text: String::new(),
+        new,
+        count,
+        template: "{new} new of {count}".into(),
+    }
+}
+
+/// With every source loaded, the pick order is
+/// agent → human → steer ledger → agent report → registry report →
+/// watch → plugin overflow.
+#[test]
+fn follow_up_sources_are_picked_in_the_documented_order_with_watch() {
+    let _g = send_guard();
+    crate::plugin_send::send("p", "from the plugin").expect("queued, no live channel");
+    let reg = crate::agent_registry::AgentRegistry::new(&reg_cfg());
+    reg.push_report("a9", crate::agent_registry::AgentState::Completed, "done");
+    let ledger = crate::steer_ledger::SteerLedger::default();
+    ledger.enqueue("from the ledger".into());
+    let mut slot: VecDeque<QueuedTurn> = VecDeque::new();
+    slot.push_back(QueuedTurn::Other("from the human".into()));
+    let mut reports: VecDeque<String> = VecDeque::new();
+    reports.push_back("outbox report".into());
+    let mut watch = crate::watch::PendingNotices::default();
+    watch.push(&watch_notice("wb", 2, 2));
+
+    let mut got = Vec::new();
+    let mut first = Some("from the agent".to_string());
+    while let Some(t) = pick_follow_up_with_registry_held(
+        first.take(),
+        &mut slot,
+        &mut reports,
+        Some(&reg),
+        &ledger,
+        &mut watch,
+        false,
+    ) {
+        got.push(t.text().to_string());
+    }
+    assert_eq!(got.len(), 7, "{got:?}");
+    assert_eq!(got[0], "from the agent");
+    assert_eq!(got[1], "from the human");
+    assert_eq!(got[2], "from the ledger");
+    assert_eq!(got[3], "outbox report");
+    assert!(got[4].contains("[agent a9 finished"), "{got:?}");
+    assert_eq!(got[5], "[watch wb] 2 new of 2", "watch before the plugin");
+    assert_eq!(got[6], "from the plugin");
+}
+
+/// The typing gate keeps the watch notice untouched and counts it for
+/// the dock; once quiet it is delivered. Agent reports stay ungated.
+#[test]
+fn typing_gate_holds_the_watch_notice_but_not_agent_reports() {
+    let _g = send_guard();
+    let reg = crate::agent_registry::AgentRegistry::new(&reg_cfg());
+    reg.push_report("a1", crate::agent_registry::AgentState::Completed, "done");
+    let mut app = mkapp();
+    seed_input(&mut app, "typing");
+    let t0 = std::time::Instant::now();
+    app.last_edit_key_at = Some(t0);
+    app.watch_notices.push(&watch_notice("wb", 1, 1));
+    app.watch_notices.push(&watch_notice("wb", 2, 3));
+    assert_eq!(app.watch_notices.len(), 1, "coalesced: one per watch");
+    let mut slot: VecDeque<QueuedTurn> = VecDeque::new();
+    let mut reports: VecDeque<String> = VecDeque::new();
+    let ledger = app.steer_ledger.clone();
+    let hold = app.hold_unsolicited(t0);
+    assert!(hold);
+
+    // The agent report is delivered through the gate...
+    let got = pick_follow_up_with_registry_held(
+        None,
+        &mut slot,
+        &mut reports,
+        Some(&reg),
+        &ledger,
+        &mut app.watch_notices,
+        hold,
+    )
+    .expect("report not held");
+    assert!(got.text().contains("[agent a1 finished"));
+    // ...the watch notice is not.
+    assert_eq!(
+        pick_follow_up_with_registry_held(
+            None,
+            &mut slot,
+            &mut reports,
+            Some(&reg),
+            &ledger,
+            &mut app.watch_notices,
+            hold,
+        ),
+        None
+    );
+    assert_eq!(app.watch_notices.len(), 1, "kept, untouched");
+    assert!(
+        unsolicited_waiting(&app.watch_notices) >= 1,
+        "the dock counts it"
+    );
+    assert_eq!(app.input.as_string(), "typing");
+
+    app.input.clear();
+    let quiet = t0 + std::time::Duration::from_secs(3);
+    assert!(!app.hold_unsolicited(quiet));
+    let got = pick_follow_up_with_registry_held(
+        None,
+        &mut slot,
+        &mut reports,
+        Some(&reg),
+        &ledger,
+        &mut app.watch_notices,
+        false,
+    )
+    .expect("delivered once quiet");
+    assert_eq!(got.text(), "[watch wb] 3 new of 3");
+    assert!(app.watch_notices.is_empty());
+}
+
+/// Structural: `event_loop.rs` hands the watch queue to the pick in
+/// exactly two places (idle tick, turn end), the ticker drains events
+/// only through `drain_watch_events`, nothing steers a notice into a
+/// running turn, and `follow_up.rs` is the only place that pops one.
+#[test]
+fn watch_notices_reach_the_pick_from_one_place_only() {
+    let ev = include_str!("event_loop.rs");
+    assert_eq!(
+        ev.matches("&mut app.watch_notices").count(),
+        2,
+        "the idle tick and the turn end are the only hand-offs; do not add a third"
+    );
+    assert_eq!(ev.matches("pick_follow_up_held(").count(), 2);
+    assert_eq!(ev.matches("drain_watch_events(").count(), 1);
+    assert!(
+        !ev.contains("watch_notices.pop") && !ev.contains("SteerMessage::FollowUp { text: n"),
+        "a notice never steers into a running turn"
+    );
+    let all = [
+        include_str!("actions/handle.rs"),
+        include_str!("goal/drive.rs"),
+        include_str!("quit.rs"),
+    ]
+    .concat();
+    assert!(
+        !all.contains("watch_notices.pop("),
+        "only follow_up.rs pops"
+    );
+    let fu = include_str!("follow_up.rs");
+    assert_eq!(fu.matches("watch.pop()").count(), 1);
+    // And watch stays out of `live_work` (no keep-on-quit for it).
+    let q = include_str!("quit.rs");
+    let live = q
+        .split_once("fn live_work")
+        .unwrap()
+        .1
+        .split_once("\n}\n")
+        .unwrap()
+        .0;
+    assert!(!live.contains("watch"), "watch is not live work");
+}
+
+/// A turn started by a watch notice is unattended: `ask_user` is hidden
+/// from the schemas, and comes back once the turn is over.
+#[test]
+fn a_watch_turn_hides_ask_user() {
+    let dir = tmp_dir();
+    let mut agent = agent_with_id(&dir, "sess-ask-watch", HooksConfig::default());
+    let mut app = mkapp();
+    apply_orchestrator_mode(&mut app, &mut agent, true);
+    let has = |a: &Agent| a.context.tools.iter().any(|t| t.name == "ask_user");
+    assert!(!unattended_automation_turn(&app));
+
+    app.watch_notices.push(&watch_notice("wb", 2, 2));
+    let n = app.watch_notices.pop().unwrap();
+    let claimed = app
+        .watch_notices
+        .take_staged_for(&n.text())
+        .expect("staged");
+    assert_eq!((claimed.name.as_str(), claimed.new), ("wb", 2));
+    assert!(
+        app.watch_notices.take_staged_for(&n.text()).is_none(),
+        "claimed once"
+    );
+    // What the StartTurn arm does for it.
+    app.watch_turn = true;
+    assert!(unattended_automation_turn(&app));
+    set_ask_user_schema_visible(&mut agent, !unattended_automation_turn(&app));
+    assert!(!has(&agent));
+    // Turn over (event_loop clears it next to schedule_turn).
+    app.watch_turn = false;
+    set_ask_user_schema_visible(&mut agent, !unattended_automation_turn(&app));
+    assert!(has(&agent));
+    // A human line with other text never claims a staged notice.
+    app.watch_notices.push(&watch_notice("wb", 1, 1));
+    app.watch_notices.pop();
+    assert!(app
+        .watch_notices
+        .take_staged_for("typed by a human")
+        .is_none());
+}
+
+/// Quit: shutdown kills the poll's process group and drops the handle,
+/// the channel and queued notices; `exit_now` (every /quit choice) goes
+/// through it, and so does the one place after `run_app`.
+#[cfg(unix)]
+#[tokio::test]
+async fn quit_shuts_the_watch_sidecar_down() {
+    let dir = tempfile::tempdir().unwrap();
+    let pidfile = dir.path().join("child.pid");
+    let cfg = crate::config::WatchConfig {
+        name: "w".into(),
+        command: format!("sleep 120 & echo $! > {}; wait", pidfile.display()),
+        interval: Some("5s".into()),
+        timeout: Some("30s".into()),
+        notify: "n".into(),
+        cooldown: None,
+        max_notices_per_hour: None,
+        enabled: None,
+    };
+    let mut app = mkapp();
+    app.start_watch(&[cfg], dir.path());
+    assert!(app.watch.is_some() && app.watch_rx.is_some());
+    let pid = loop {
+        if let Some(p) = std::fs::read_to_string(&pidfile)
+            .ok()
+            .and_then(|s| s.trim().parse::<i32>().ok())
+        {
+            break p;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
+    let alive = |pid: i32| {
+        std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|s| s.rsplit(')').next().and_then(|r| r.trim().chars().next()))
+            .is_some_and(|c| c != 'Z')
+    };
+    assert!(alive(pid));
+    app.watch_notices.push(&watch_notice("w", 1, 1));
+    let mut term = test_term();
+    exit_now(&mut term, &mut app).unwrap();
+    assert!(app.should_exit);
+    assert!(app.watch.is_none() && app.watch_rx.is_none());
+    assert!(app.watch_notices.is_empty());
+    for _ in 0..100 {
+        if !alive(pid) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    }
+    assert!(!alive(pid), "the poll's process group died with the quit");
+    // Idempotent, so the post-run_app call is harmless.
+    app.shutdown_watch();
+    // And the exit path in run_tui_mode calls it after run_app.
+    let src = include_str!("../tui.rs");
+    let after = src.split_once("let mut result = run_app(").unwrap().1;
+    let shutdown = after
+        .find("app.shutdown_watch();")
+        .expect("called after run_app");
+    assert!(shutdown < after.find("reg.kill_all();").unwrap());
+    assert!(shutdown < after.find("std::process::exit(code)").unwrap());
+}
+
+/// `/new` and session switches forget the dedup state and drop the old
+/// conversation's undelivered notices.
+#[test]
+fn session_reset_drops_undelivered_notices() {
+    let mut app = mkapp();
+    app.watch_notices.push(&watch_notice("wb", 1, 1));
+    app.watch_turn = true;
+    let mut term = test_term();
+    end_goal_and_loop(&mut term, &mut app, "new session").unwrap();
+    assert!(app.watch_notices.is_empty());
+    assert!(!app.watch_turn);
 }

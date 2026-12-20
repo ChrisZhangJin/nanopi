@@ -624,6 +624,11 @@ pub struct WatchStatus {
 #[derive(Debug, Default)]
 pub struct PendingNotices {
     items: VecDeque<PendingNotice>,
+    /// Notices [`pop`](Self::pop) handed out, until the turn each
+    /// started claims it ([`take_staged_for`](Self::take_staged_for)). The
+    /// pick only returns text; the turn starter needs the name and the
+    /// count for the dim line and the unattended mark.
+    staged: Vec<PendingNotice>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -669,9 +674,25 @@ impl PendingNotices {
         false
     }
 
-    /// Next notice, in arrival order.
+    /// Next notice, in arrival order. Also stages it for
+    /// [`take_staged_for`](Self::take_staged_for).
     pub fn pop(&mut self) -> Option<PendingNotice> {
-        self.items.pop_front()
+        let n = self.items.pop_front()?;
+        // Bounded: a notice whose turn never starts must not pile up.
+        if self.staged.len() >= 32 {
+            self.staged.remove(0);
+        }
+        self.staged.push(n.clone());
+        Some(n)
+    }
+
+    /// Claim the staged notice when `turn_text` is exactly its text, i.e.
+    /// the turn that is starting is the one this notice caused. Any other
+    /// text leaves the stage alone (the notice may still be waiting out a
+    /// compaction in the turn queue).
+    pub fn take_staged_for(&mut self, turn_text: &str) -> Option<PendingNotice> {
+        let i = self.staged.iter().position(|n| n.text() == turn_text)?;
+        Some(self.staged.remove(i))
     }
 
     pub fn len(&self) -> usize {
@@ -684,7 +705,50 @@ impl PendingNotices {
 
     pub fn clear(&mut self) {
         self.items.clear();
+        self.staged.clear();
     }
+}
+
+// ---------------------------------------------------------------------------
+// Start-up selection (trust and switches)
+// ---------------------------------------------------------------------------
+
+/// Which `[[watch]]` entries a session runs.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WatchPlan {
+    pub configs: Vec<WatchConfig>,
+    /// Project-layer entries left out because the project is not trusted.
+    pub ignored_project: usize,
+}
+
+/// Global entries always; project entries only when `project_trusted`
+/// (design §4). `disabled` (`--no-watch`, `--no-hooks`, `-p`, worker
+/// modes) selects nothing and reports nothing.
+pub fn plan_configs(
+    global: &[WatchConfig],
+    project: &[WatchConfig],
+    project_trusted: bool,
+    disabled: bool,
+) -> WatchPlan {
+    if disabled {
+        return WatchPlan::default();
+    }
+    let mut configs = global.to_vec();
+    let mut ignored_project = 0;
+    if project_trusted {
+        configs.extend(project.iter().cloned());
+    } else {
+        ignored_project = project.len();
+    }
+    WatchPlan {
+        configs,
+        ignored_project,
+    }
+}
+
+/// The one line printed when project watches are skipped.
+pub fn ignored_project_message(n: usize) -> String {
+    format!("ignored {n} project [[watch]] (project not trusted; run with -a)")
 }
 
 // ---------------------------------------------------------------------------

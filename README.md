@@ -203,7 +203,8 @@ to start a fresh interactive session without other flags.
 | `--continue` | On only with no arguments | Resume the most recent session for this directory |
 | `--session <id>` | — | Resume by session id |
 | `--fork <id>` | — | Fork an existing session |
-| `--no-hooks` | false | Disable all hooks |
+| `--no-hooks` | false | Disable all hooks (and `[[watch]]` pollers) |
+| `--no-watch` | false | Do not start `[[watch]]` pollers |
 | `-a`, `--approve` | false | Trust project resources for this run |
 | `-N`, `--distrust` | false | Distrust project resources |
 | `--skill <path>` | — | Load a skill file/dir (repeatable) |
