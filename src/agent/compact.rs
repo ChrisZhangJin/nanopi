@@ -228,12 +228,6 @@ fn message_tokens(m: &ContextMessage) -> usize {
     n / CHARS_PER_TOKEN_ESTIMATE
 }
 
-/// Same measure without the token division: per-message char count. Used
-/// by the eligibility gate's context fingerprint (no new constants).
-pub(crate) fn message_size(m: &ContextMessage) -> usize {
-    message_tokens(m) * CHARS_PER_TOKEN_ESTIMATE
-}
-
 /// True when it's safe to start the KEPT segment at this message. A
 /// User or Assistant message is a valid cut point; a Tool result is not
 /// (it must follow its Assistant tool_call, so cutting there would

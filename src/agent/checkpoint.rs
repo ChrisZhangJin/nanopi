@@ -320,18 +320,6 @@ impl WorkCheckpoint {
     }
 }
 
-/// Materialize a checkpoint block into ONE appended user message carrying
-/// the marker + body: the only message-shape primitive the same-prefix path
-/// commits. The raw history was never touched — it lives in the session
-/// JSONL; this only rewrites what the next request sends.
-pub(crate) fn checkpoint_marker_message(body: String) -> crate::agent::context::ContextMessage {
-    crate::agent::context::ContextMessage::User {
-        content: vec![crate::agent::context::ContentBlock::Text {
-            text: format!("{WORK_CHECKPOINT_MARKER}\n{body}"),
-        }],
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
