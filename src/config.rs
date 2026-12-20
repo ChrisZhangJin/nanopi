@@ -233,6 +233,13 @@ pub struct Config {
     /// the TUI makes (`project_trusted`); nothing here may start them.
     #[serde(skip)]
     pub project_watch: Vec<WatchConfig>,
+
+    /// `[hooks.*]` found in the project's `.nanopi/config.toml`, taken
+    /// out before the merge (same seam as `project_watch`). Hooks are
+    /// shell commands, so `settings::load_settings` adds them only when
+    /// the project is trusted; `hooks` above is the global layer only.
+    #[serde(skip)]
+    pub project_hooks: HooksSection,
 }
 
 /// One `[[watch]]` table, as written. Validated by [`validate_watch`] at
@@ -1368,6 +1375,9 @@ fn load_config_layers(
         // Same seam as the pool: never merged, only carried to the TUI,
         // which runs it only when the project is trusted.
         let project_watch = std::mem::take(&mut local.watch);
+        // Hooks too: a project's hook commands must not run unless the
+        // project is trusted, so they never enter the merged `hooks`.
+        let project_hooks = std::mem::take(&mut local.hooks);
         validate_watch(&project_watch, &local_path)?;
         validate_watch_layers(&merged.watch, &project_watch, &local_path)?;
         if merged.work_preference().is_some() && merged.workers.is_none() {
@@ -1378,6 +1388,7 @@ fn load_config_layers(
         }
         merged = merge(merged, local);
         merged.project_watch = project_watch;
+        merged.project_hooks = project_hooks;
     }
 
     // The validators name the active profile's file; when loading some
@@ -1675,6 +1686,7 @@ fn merge(a: Config, b: Config) -> Config {
         // the merge (see `load_config_layers`).
         watch: a.watch,
         project_watch: Vec::new(),
+        project_hooks: HooksSection::default(),
     }
 }
 

@@ -91,6 +91,8 @@ pub async fn run_print_mode(
     output: OutputFormat,
     cwd: PathBuf,
     no_hooks: bool,
+    // Startup trust decision: project-level hooks load only when true.
+    project_trusted: bool,
     approve: Option<bool>,
     continue_session: bool,
     session_id: Option<String>,
@@ -259,7 +261,14 @@ pub async fn run_print_mode(
     // zero protection with a one-line notice, the same failure shape
     // T2.4 was written to eliminate. Same severity as an unknown hook
     // event key, which has always been fatal.
-    let hooks = settings::load_settings(&cwd).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let (hooks, ignored_hooks) = settings::load_settings_report(&cwd, project_trusted)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    if ignored_hooks > 0 {
+        eprintln!(
+            "nanopi: {}",
+            settings::ignored_project_message(ignored_hooks)
+        );
+    }
 
     // `--tools`: built-in names restrict the standard set; any other
     // name may be a WASM plugin tool, resolved once extensions load

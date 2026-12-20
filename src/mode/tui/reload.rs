@@ -24,8 +24,11 @@ pub(super) async fn handle_reload(
 
     // ── 2. settings.toml → hooks ──
     let (hooks_new, settings_note): (Option<HooksConfig>, Option<String>) =
-        match settings::load_settings(&app.cwd) {
-            Ok(h) => (Some(h), None),
+        match settings::load_settings_report(&app.cwd, app.project_trusted) {
+            Ok((h, ignored)) => (
+                Some(h),
+                (ignored > 0).then(|| settings::ignored_project_message(ignored)),
+            ),
             Err(e) => (None, Some(format!("settings.toml: {e}"))),
         };
 

@@ -18,7 +18,7 @@ fn missing_files_returns_empty() {
     let tmp_home = _h.path().to_path_buf();
     let tmp_cwd = tmp();
 
-    let h = load_settings(&tmp_cwd).unwrap();
+    let h = load_settings(&tmp_cwd, true).unwrap();
     let _ = std::fs::remove_dir_all(&tmp_home);
     let _ = std::fs::remove_dir_all(&tmp_cwd);
 
@@ -48,7 +48,7 @@ timeout = 2000
     )
     .unwrap();
 
-    let h = load_settings(&PathBuf::from("/tmp")).unwrap();
+    let h = load_settings(&PathBuf::from("/tmp"), true).unwrap();
     assert_eq!(h.tool_execution_start.len(), 1);
     assert_eq!(h.tool_execution_start[0].matcher, "bash");
     assert_eq!(h.tool_execution_end.len(), 1);
@@ -73,7 +73,7 @@ command = "echo hi"
     )
     .unwrap();
 
-    let r = load_settings(&PathBuf::from("/tmp"));
+    let r = load_settings(&PathBuf::from("/tmp"), true);
     let err = match r {
         Err(SettingsError::Toml { source, .. }) => source.to_string(),
         other => panic!("expected a Toml error, got {other:?}"),
@@ -112,7 +112,7 @@ command = "cat >> /tmp/input.log"
     )
     .unwrap();
 
-    let r = load_settings(&PathBuf::from("/tmp"));
+    let r = load_settings(&PathBuf::from("/tmp"), true);
     let err = match r {
         Err(SettingsError::Matcher(m)) => m,
         other => panic!("expected a Matcher error, got {other:?}"),
@@ -143,7 +143,7 @@ command = "cat >> /tmp/input.log"
 "#,
     )
     .unwrap();
-    let h = load_settings(&PathBuf::from("/tmp")).expect("`*` must still load");
+    let h = load_settings(&PathBuf::from("/tmp"), true).expect("`*` must still load");
     assert_eq!(h.input.len(), 1);
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -165,7 +165,7 @@ command = "echo hi"
     )
     .unwrap();
 
-    let r = load_settings(&PathBuf::from("/tmp"));
+    let r = load_settings(&PathBuf::from("/tmp"), true);
     assert!(matches!(r, Err(SettingsError::Toml { .. })));
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -206,7 +206,7 @@ command = "/bin/true"
     )
     .unwrap();
 
-    let h = load_settings(&PathBuf::from("/tmp")).unwrap();
+    let h = load_settings(&PathBuf::from("/tmp"), true).unwrap();
 
     let _ = std::fs::remove_dir_all(&dir);
 
@@ -247,7 +247,7 @@ timeout = 1000
     )
     .unwrap();
 
-    let h = load_settings(&cwd).unwrap();
+    let h = load_settings(&cwd, true).unwrap();
 
     let _ = std::fs::remove_dir_all(&home);
     let _ = std::fs::remove_dir_all(&cwd);
@@ -273,7 +273,65 @@ command = "/bin/true"
     )
     .unwrap();
 
-    let r = load_settings(&dir);
+    let r = load_settings(&dir, true);
     let _ = std::fs::remove_dir_all(&dir);
     assert!(matches!(r, Err(SettingsError::Matcher(_))), "got {r:?}");
+}
+
+/// ISSUE #8: hooks are shell commands, so the project's config.toml and
+/// settings.toml hooks must not load unless the project is trusted.
+/// Global hooks (both files) load either way.
+#[test]
+fn project_hooks_require_trust() {
+    let _h = crate::TempNanopiHome::new();
+    let home = _h.path().to_path_buf();
+    let cwd = tmp();
+    let hook = |event: &str, cmd: &str| {
+        format!("[[hooks.{event}]]\nmatcher = \"*\"\ntype = \"command\"\ncommand = \"{cmd}\"\ntimeout = 1000\n")
+    };
+    std::fs::write(home.join("config.toml"), hook("session_start", "g-config")).unwrap();
+    std::fs::write(
+        home.join("settings.toml"),
+        hook("session_start", "g-settings"),
+    )
+    .unwrap();
+    std::fs::create_dir_all(cwd.join(".nanopi")).unwrap();
+    std::fs::write(
+        cwd.join(".nanopi").join("config.toml"),
+        hook("session_start", "p-config") + &hook("turn_end", "p-config-turn"),
+    )
+    .unwrap();
+    std::fs::write(
+        cwd.join(".nanopi").join("settings.toml"),
+        hook("session_start", "p-settings"),
+    )
+    .unwrap();
+
+    let cmds = |h: &HooksConfig| -> Vec<String> {
+        h.session_start.iter().map(|x| x.command.clone()).collect()
+    };
+
+    let (h, ignored) = load_settings_report(&cwd, false).unwrap();
+    assert_eq!(cmds(&h), ["g-config", "g-settings"]);
+    assert!(h.turn_end.is_empty());
+    assert_eq!(ignored, 3);
+    assert_eq!(
+        ignored_project_message(ignored),
+        "ignored 3 project hook(s) (project not trusted; run with -a)"
+    );
+    assert_eq!(
+        cmds(&load_settings(&cwd, false).unwrap()),
+        ["g-config", "g-settings"]
+    );
+
+    let (h, ignored) = load_settings_report(&cwd, true).unwrap();
+    assert_eq!(
+        cmds(&h),
+        ["g-config", "p-config", "g-settings", "p-settings"]
+    );
+    assert_eq!(h.turn_end.len(), 1);
+    assert_eq!(ignored, 0);
+
+    let _ = std::fs::remove_dir_all(&home);
+    let _ = std::fs::remove_dir_all(&cwd);
 }

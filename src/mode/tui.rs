@@ -912,6 +912,9 @@ pub async fn run_tui_mode(
     api_key: &str,
     cwd: PathBuf,
     no_hooks: bool,
+    // Startup trust decision: project-level hooks load only when true,
+    // and `/reload` keeps using it.
+    project_trusted: bool,
     approve: Option<bool>,
     continue_session: bool,
     session_id: Option<String>,
@@ -1041,7 +1044,14 @@ pub async fn run_tui_mode(
     // See the matching comment in `mode/print.rs`: a settings error is
     // always a user-config mistake, and the old `HooksConfig::default()`
     // fallback silently disarmed every hook in the file.
-    let hooks = settings::load_settings(&cwd).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let (hooks, ignored_hooks) = settings::load_settings_report(&cwd, project_trusted)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    if ignored_hooks > 0 {
+        eprintln!(
+            "nanopi: {}",
+            settings::ignored_project_message(ignored_hooks)
+        );
+    }
 
     use crate::agent::build::{print_skill_diagnostics, AgentBuildInputs};
     let skill_load_for_rebuilds = skill_load.clone();
@@ -1185,6 +1195,7 @@ pub async fn run_tui_mode(
     // later pick_vendor() (model swap, /new, /fork) reads it from there,
     // and it used to sit at None forever, silently ignoring the field.
     app.cfg_provider = cfg_provider.clone();
+    app.project_trusted = project_trusted;
     app.account_id = account_id;
     app.max_replay_entries = cfg_for_build
         .max_replay_entries
@@ -1799,6 +1810,9 @@ struct App {
     /// `/resume`, and `/model` can rebuild the Agent with the same
     /// discovery rules the user asked for on the command line.
     skill_load: crate::agent::build::SkillLoadPolicy,
+    /// Trust decision made at startup (`-a` / `-N` / `~/.nanopi/trust/`),
+    /// reused by `/reload` so project hooks stay gated the same way.
+    project_trusted: bool,
     /// `--no-context-files` policy, remembered from startup so `/new`,
     /// `/fork`, `/resume`, and `/model` rebuild the Agent with the same
     /// AGENTS.md/CLAUDE.md discovery rule.
@@ -2060,6 +2074,7 @@ impl App {
             tips_lang: crate::mode::tips::env_lang(),
             capture: CaptureMode::None,
             skill_load,
+            project_trusted: false,
             no_context_files,
             prompt_overrides,
             extensions,

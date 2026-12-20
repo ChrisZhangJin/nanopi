@@ -100,34 +100,83 @@ impl From<Settings> for HooksConfig {
     }
 }
 
+impl HooksSection {
+    /// Total number of hook entries across every event.
+    pub fn len(&self) -> usize {
+        self.tool_execution_start.len()
+            + self.tool_execution_end.len()
+            + self.input.len()
+            + self.session_start.len()
+            + self.session_shutdown.len()
+            + self.before_agent_start.len()
+            + self.turn_start.len()
+            + self.turn_end.len()
+            + self.message_end.len()
+            + self.session_before_compact.len()
+            + self.session_compact.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// Append every event list of `s` to `hooks`. One place reads every
+/// field, so a source can't silently miss one (the project settings.toml
+/// branch once dropped the compaction hooks that way).
+fn append_hooks(hooks: &mut HooksConfig, s: HooksSection) {
+    hooks.tool_execution_start.extend(s.tool_execution_start);
+    hooks.tool_execution_end.extend(s.tool_execution_end);
+    hooks.input.extend(s.input);
+    hooks.session_start.extend(s.session_start);
+    hooks.session_shutdown.extend(s.session_shutdown);
+    hooks.before_agent_start.extend(s.before_agent_start);
+    hooks.turn_start.extend(s.turn_start);
+    hooks.turn_end.extend(s.turn_end);
+    hooks.message_end.extend(s.message_end);
+    hooks
+        .session_before_compact
+        .extend(s.session_before_compact);
+    hooks.session_compact.extend(s.session_compact);
+}
+
+/// The one line printed when project hooks are skipped.
+pub fn ignored_project_message(n: usize) -> String {
+    format!("ignored {n} project hook(s) (project not trusted; run with -a)")
+}
+
 /// Load hooks from config.toml (primary, v0.6+) and settings.toml
 /// (legacy, backward-compat). Hooks are cumulative — all matching hooks
 /// from all four sources fire in the order they were declared.
-pub fn load_settings(cwd: &Path) -> Result<HooksConfig, SettingsError> {
-    let mut hooks = HooksConfig::default();
+///
+/// Hooks are shell commands, so the two PROJECT sources
+/// (`./.nanopi/config.toml`, `./.nanopi/settings.toml`) only count when
+/// `trusted` is true; otherwise they are dropped. Global hooks always
+/// load. Use [`load_settings_report`] to learn how many were dropped.
+pub fn load_settings(cwd: &Path, trusted: bool) -> Result<HooksConfig, SettingsError> {
+    load_settings_report(cwd, trusted).map(|(h, _)| h)
+}
 
-    // v0.6+: hooks in config.toml (global + local) come first.
+/// [`load_settings`] plus the number of project hooks that were ignored
+/// because the project is not trusted (always 0 when `trusted`).
+pub fn load_settings_report(
+    cwd: &Path,
+    trusted: bool,
+) -> Result<(HooksConfig, usize), SettingsError> {
+    let mut hooks = HooksConfig::default();
+    let mut ignored = 0;
+
+    // v0.6+: hooks in config.toml come first. `cfg.hooks` is the global
+    // layer only; the project layer is carried separately in
+    // `cfg.project_hooks` (see `load_config_layers`).
     match crate::config::load_config(cwd) {
         Ok(cfg) => {
-            hooks
-                .tool_execution_start
-                .extend(cfg.hooks.tool_execution_start);
-            hooks
-                .tool_execution_end
-                .extend(cfg.hooks.tool_execution_end);
-            hooks.input.extend(cfg.hooks.input);
-            hooks.session_start.extend(cfg.hooks.session_start);
-            hooks.session_shutdown.extend(cfg.hooks.session_shutdown);
-            hooks
-                .before_agent_start
-                .extend(cfg.hooks.before_agent_start);
-            hooks.turn_start.extend(cfg.hooks.turn_start);
-            hooks.turn_end.extend(cfg.hooks.turn_end);
-            hooks.message_end.extend(cfg.hooks.message_end);
-            hooks
-                .session_before_compact
-                .extend(cfg.hooks.session_before_compact);
-            hooks.session_compact.extend(cfg.hooks.session_compact);
+            append_hooks(&mut hooks, cfg.hooks);
+            if trusted {
+                append_hooks(&mut hooks, cfg.project_hooks);
+            } else {
+                ignored += cfg.project_hooks.len();
+            }
         }
         Err(e) => {
             // config.toml parse errors surface as SettingsError so mode
@@ -140,47 +189,18 @@ pub fn load_settings(cwd: &Path) -> Result<HooksConfig, SettingsError> {
     let global_path = crate::paths::global_settings_path();
     if let Some(p) = global_path {
         if p.exists() {
-            let s = load_one(&p)?;
-            hooks
-                .tool_execution_start
-                .extend(s.hooks.tool_execution_start);
-            hooks.tool_execution_end.extend(s.hooks.tool_execution_end);
-            hooks.input.extend(s.hooks.input);
-            hooks.session_start.extend(s.hooks.session_start);
-            hooks.session_shutdown.extend(s.hooks.session_shutdown);
-            hooks.before_agent_start.extend(s.hooks.before_agent_start);
-            hooks.turn_start.extend(s.hooks.turn_start);
-            hooks.turn_end.extend(s.hooks.turn_end);
-            hooks.message_end.extend(s.hooks.message_end);
-            hooks
-                .session_before_compact
-                .extend(s.hooks.session_before_compact);
-            hooks.session_compact.extend(s.hooks.session_compact);
+            append_hooks(&mut hooks, load_one(&p)?.hooks);
         }
     }
 
     let local_path = cwd.join(".nanopi").join("settings.toml");
     if local_path.exists() {
         let s = load_one(&local_path)?;
-        hooks
-            .tool_execution_start
-            .extend(s.hooks.tool_execution_start);
-        hooks.tool_execution_end.extend(s.hooks.tool_execution_end);
-        hooks.input.extend(s.hooks.input);
-        hooks.session_start.extend(s.hooks.session_start);
-        hooks.session_shutdown.extend(s.hooks.session_shutdown);
-        hooks.before_agent_start.extend(s.hooks.before_agent_start);
-        hooks.turn_start.extend(s.hooks.turn_start);
-        hooks.turn_end.extend(s.hooks.turn_end);
-        hooks.message_end.extend(s.hooks.message_end);
-        // The compaction hooks were added to the other three sources but
-        // missed here, so a project-level settings.toml declaring them
-        // parsed clean and then silently never fired. Every source must
-        // read every field or the omission looks like a user error.
-        hooks
-            .session_before_compact
-            .extend(s.hooks.session_before_compact);
-        hooks.session_compact.extend(s.hooks.session_compact);
+        if trusted {
+            append_hooks(&mut hooks, s.hooks);
+        } else {
+            ignored += s.hooks.len();
+        }
     }
 
     // Which files could the offending entry be in?
@@ -250,7 +270,7 @@ pub fn load_settings(cwd: &Path) -> Result<HooksConfig, SettingsError> {
     crate::agent::hook::validate_hooks(HookEvent::SessionCompact, &hooks.session_compact)
         .map_err(with_sources)?;
 
-    Ok(hooks)
+    Ok((hooks, ignored))
 }
 
 fn load_one(path: &Path) -> Result<Settings, SettingsError> {

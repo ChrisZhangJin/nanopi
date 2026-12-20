@@ -477,9 +477,12 @@ command = "/bin/true"
     let c = load_config(tmp.path()).unwrap();
     assert_eq!(c.model.as_deref(), Some("cfg-model"));
     assert_eq!(c.api_key.as_deref(), Some("sk-inline-secret"));
-    assert_eq!(c.hooks.tool_execution_start.len(), 1);
-    assert_eq!(c.hooks.tool_execution_start[0].matcher, "bash");
-    assert_eq!(c.hooks.session_start.len(), 1);
+    // Project hooks are shell commands: they are carried apart from the
+    // merged (global) `hooks` so only a trusted project can run them.
+    assert!(c.hooks.is_empty());
+    assert_eq!(c.project_hooks.tool_execution_start.len(), 1);
+    assert_eq!(c.project_hooks.tool_execution_start[0].matcher, "bash");
+    assert_eq!(c.project_hooks.session_start.len(), 1);
 }
 
 #[test]
