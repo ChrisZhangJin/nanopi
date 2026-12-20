@@ -2093,6 +2093,8 @@ pool = ['alpha/gpt-5.4', 'beta/org/fallback', 'alpha/gpt-5.4-mini']
     let _ = std::fs::remove_file(&stats);
     std::fs::create_dir_all(&stats).unwrap();
     cfg.orchestrator.as_mut().unwrap().preference = Some(WorkPreference::Economy);
+    // Real rng: keep Economy deterministic.
+    cfg.orchestrator.as_mut().unwrap().economy_explore = Some(0.0);
     configure(&mut l, &cfg);
     let r = l.spec.routing.as_ref().unwrap();
     let mut diagnostics = crate::agent::brief::RouteDiagnostics::default();

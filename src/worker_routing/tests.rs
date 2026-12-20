@@ -811,6 +811,8 @@ fn tag_match_lifts_the_score_and_the_reason_says_so() {
     let store = AccountStore::load_in(home.path()).unwrap();
     let mut r = WorkerRouting::new(home.path(), store, &cfg, &ep).unwrap();
     r.preference = Some(WorkPreference::Economy);
+    // Real rng below: keep Economy deterministic.
+    r.economy_explore = 0.0;
     let candidates = r.ranked(None);
     let custom = candidates
         .iter()
@@ -1550,4 +1552,115 @@ fn model_price_installed_same_price_as_builtin_labels_builtin() {
             Some((PriceSource::Builtin, (f64::from(i), f64::from(o))))
         );
     }
+}
+
+/// Replays `draws` in order, then panics: a scripted rng.
+fn scripted(draws: &[f64]) -> impl FnMut() -> f64 + '_ {
+    let mut i = 0;
+    move || {
+        let v = *draws.get(i).expect("rng called more often than scripted");
+        i += 1;
+        v
+    }
+}
+
+/// `top` (utility 0), `b` (-1, n=10), `c` (-1, n=0), `far` (-3, beyond the
+/// margin) and `bad` (unqualified, utility 0).
+fn explore_pool() -> Vec<CandidateInput> {
+    vec![
+        cand("top", 0.8, 10.0, 0.0, 1.0),
+        cand("b", 0.8, 10.0, 0.0, 2.0),
+        cand("c", 0.8, 0.0, 0.0, 2.0),
+        cand("far", 0.8, 10.0, 0.0, 5.0),
+        cand("bad", 0.4, 0.0, 0.0, 1.0),
+    ]
+}
+
+#[test]
+fn economy_explore_zero_matches_plain_scoring() {
+    let inputs = explore_pool();
+    let plain = score_candidates(WorkPreference::Economy, &inputs, 0.0, &mut || 0.0);
+    let s = score_candidates_with(WorkPreference::Economy, &inputs, 0.0, 0.0, &mut || {
+        panic!("rate 0 must not draw")
+    });
+    assert_eq!(plain, s);
+    assert_eq!(s[0].id, "top");
+    assert!(s.iter().all(|x| !x.explored));
+    // A draw at or above the rate also keeps the top pick.
+    let s = score_candidates_with(WorkPreference::Economy, &inputs, 0.0, 0.15, &mut || 0.15);
+    assert_eq!(order(&s), order(&plain));
+    assert!(s.iter().all(|x| !x.explored));
+}
+
+#[test]
+fn economy_explore_draw_picks_a_non_top_eligible_candidate() {
+    let inputs = explore_pool();
+    let plain = score_candidates(WorkPreference::Economy, &inputs, 0.0, &mut || 0.0);
+    assert_eq!(order(&plain)[..3], ["top", "b", "c"]);
+    let draws = [0.01, 0.0];
+    let s = score_candidates_with(
+        WorkPreference::Economy,
+        &inputs,
+        0.0,
+        0.15,
+        &mut scripted(&draws),
+    );
+    assert_eq!(s[0].id, "b");
+    assert!(s[0].explored);
+    assert!(s[1..].iter().all(|x| !x.explored));
+    assert_eq!(s.len(), plain.len());
+    let line = reason_line(WorkPreference::Economy, &s, 0);
+    assert!(line.starts_with("Economy (explore): "), "{line}");
+}
+
+#[test]
+fn economy_explore_never_picks_unqualified_or_beyond_the_margin() {
+    let inputs = explore_pool();
+    for u in [0.0, 0.2, 0.4, 0.6, 0.8, 0.999] {
+        let draws = [0.0, u];
+        let s = score_candidates_with(
+            WorkPreference::Economy,
+            &inputs,
+            0.0,
+            0.15,
+            &mut scripted(&draws),
+        );
+        assert!(s[0].explored);
+        assert!(["b", "c"].contains(&s[0].id.as_str()), "u={u}: {}", s[0].id);
+    }
+}
+
+#[test]
+fn economy_explore_weights_cold_start_models() {
+    let inputs = explore_pool();
+    // Eligible order is b (n=10, weight 1) then c (n=0, weight 2): the
+    // weighted draw lands on b below 1/3 and on c above it.
+    for (u, want) in [(0.2, "b"), (0.34, "c"), (0.5, "c"), (0.99, "c")] {
+        let draws = [0.0, u];
+        let s = score_candidates_with(
+            WorkPreference::Economy,
+            &inputs,
+            0.0,
+            0.15,
+            &mut scripted(&draws),
+        );
+        assert_eq!(s[0].id, want, "u={u}");
+    }
+}
+
+#[test]
+fn economy_explore_needs_two_eligible_candidates() {
+    let lone = [cand("only", 0.8, 10.0, 0.0, 1.0)];
+    let s = score_candidates_with(WorkPreference::Economy, &lone, 0.0, 1.0, &mut || 0.0);
+    assert!(!s[0].explored);
+    // Top plus one eligible (`b`); `far` and `bad` are not eligible.
+    let one = [
+        cand("top", 0.8, 10.0, 0.0, 1.0),
+        cand("b", 0.8, 10.0, 0.0, 2.0),
+        cand("far", 0.8, 10.0, 0.0, 5.0),
+        cand("bad", 0.4, 0.0, 0.0, 1.0),
+    ];
+    let s = score_candidates_with(WorkPreference::Economy, &one, 0.0, 1.0, &mut || 0.0);
+    assert_eq!(s[0].id, "top");
+    assert!(s.iter().all(|x| !x.explored));
 }

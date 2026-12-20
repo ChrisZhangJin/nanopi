@@ -260,6 +260,8 @@ pub struct OrchestratorSection {
     pub thinking: Option<String>,
     /// Auto's uniform exploration rate in [0,1]; unset means 0.05, 0 disables.
     pub auto_explore: Option<f64>,
+    /// Economy's exploration rate in [0,1]; unset means 0.15, 0 disables.
+    pub economy_explore: Option<f64>,
     /// Deprecated and ignored (was `"scored"` or `"random"`): Auto only
     /// ever uses Thompson sampling (design §12.5). Kept so old configs
     /// still load; [`warn_deprecated_once`] says so at startup.
@@ -1016,6 +1018,15 @@ impl Config {
             .unwrap_or(crate::worker_routing::DEFAULT_AUTO_EXPLORE)
     }
 
+    /// `[orchestrator] economy_explore`, default 0.15 (validated at load).
+    pub fn economy_explore(&self) -> f64 {
+        self.orchestrator
+            .as_ref()
+            .and_then(|o| o.economy_explore)
+            .filter(|v| (0.0..=1.0).contains(v))
+            .unwrap_or(crate::worker_routing::DEFAULT_ECONOMY_EXPLORE)
+    }
+
     /// Effective global tool execution mode: the merged value, or
     /// `ToolExecMode::default()` (parallel) when no layer set it.
     pub fn tool_exec_mode(&self) -> ToolExecMode {
@@ -1185,6 +1196,11 @@ fn check_account_placement(cfg: &Config, path: &Path, project: bool) -> Result<(
         .is_some_and(|v| !(0.0..=1.0).contains(&v))
     {
         Some("[orchestrator] auto_explore must be between 0 and 1")
+    } else if orchestrator
+        .and_then(|o| o.economy_explore)
+        .is_some_and(|v| !(0.0..=1.0).contains(&v))
+    {
+        Some("[orchestrator] economy_explore must be between 0 and 1")
     } else if cfg.misplaced_accounts {
         Some("account definitions belong in the global accounts.toml, not config.toml")
     } else if project && !cfg.disabled_models.is_empty() {

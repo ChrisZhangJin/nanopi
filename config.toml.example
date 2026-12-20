@@ -670,6 +670,7 @@ base_url = "https://api.openai.com/v1"
 # model = "anthropic/claude-opus-4-7"
 # preference = "auto"                    # high_quality | fast | auto
 # thinking = "high"                      # reserved for a later release
+# economy_explore = 0.15                 # Economy exploration; 0 disables
 #
 # High Quality puts the curated Frontier models first. Fast puts measured models
 # first by mean complete response latency, then qualified ID (also cold-start

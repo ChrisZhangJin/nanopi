@@ -550,7 +550,7 @@ use `/profile show` for the full roster and availability details.
 |---|---|
 | **Auto** | Balanced (default). Scores success, cost and speed; draws each candidate's success from its Beta posterior (Thompson sampling) and explores uniformly 5% of the time (`auto_explore`). |
 | **High Quality** | Capability first: tier and measured success dominate, cost and time barely count. |
-| **Economy** | Cost first: trades up to 0.4 expected success for the cheapest worker. Replaces Fast; `preference = "fast"` in an old profile is read as `economy`. |
+| **Economy** | Cost first: trades up to 0.4 expected success for the cheapest worker. Explores 15% of the time (`economy_explore`): a random qualified worker within 1.5 utility points of the best, weighted toward models with fewer than 5 samples. Replaces Fast; `preference = "fast"` in an old profile is read as `economy`. |
 
 Every preference scores only workers that pass every guard (pool, project
 restriction, capabilities, disabled rules, health, account circuit, budget,
@@ -586,6 +586,7 @@ example `Auto: org/coder — success 0.91 (n=14) · beats org/big 0.93 (n=9) (co
 ```toml
 [orchestrator]
 auto_explore = 0.05         # 0 disables exploration; 0..=1
+economy_explore = 0.15      # Economy exploration; 0 disables
 ```
 
 Economy ranks candidates that are estimated to succeed at least 0.6 of

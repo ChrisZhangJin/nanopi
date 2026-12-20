@@ -112,6 +112,8 @@ pub struct WorkerRouting {
     pub(crate) uniform: fn() -> f64,
     /// `[orchestrator] auto_explore`: Auto's uniform exploration rate.
     pub auto_explore: f64,
+    /// `[orchestrator] economy_explore`: Economy's exploration rate.
+    pub economy_explore: f64,
 }
 
 /// A uniformly random index in `0..n` (`n > 0`). Not cryptographic: it only
@@ -282,6 +284,7 @@ impl WorkerRouting {
             pick: random_index,
             uniform: random_uniform,
             auto_explore: cfg.auto_explore(),
+            economy_explore: cfg.economy_explore(),
         })
     }
 
@@ -581,7 +584,13 @@ impl WorkerRouting {
             .collect();
         let pref = self.preference.unwrap_or(WorkPreference::Auto);
         let uniform = self.uniform;
-        let mut scored = score_candidates(pref, &inputs, self.auto_explore, &mut || uniform());
+        let mut scored = score_candidates_with(
+            pref,
+            &inputs,
+            self.auto_explore,
+            self.economy_explore,
+            &mut || uniform(),
+        );
         if let Some(tag) = task {
             for s in &mut scored {
                 s.task_tag = Some(tag.to_string());
@@ -955,6 +964,18 @@ pub const LAYER_MIN_SAMPLES: u64 = 5;
 /// Default Auto exploration rate (`[orchestrator] auto_explore`).
 pub const DEFAULT_AUTO_EXPLORE: f64 = 0.05;
 
+/// Default Economy exploration rate (`[orchestrator] economy_explore`).
+pub const DEFAULT_ECONOMY_EXPLORE: f64 = 0.15;
+
+/// Economy exploration only considers candidates whose utility is within
+/// this many points of the best qualified one, so it never jumps to a far
+/// costlier model.
+pub const ECONOMY_EXPLORE_MARGIN: f64 = 1.5;
+
+/// Draw weight of a candidate with fewer than [`LAYER_MIN_SAMPLES`] samples
+/// in Economy exploration (others weigh 1.0), so cold-start models get data.
+const ECONOMY_EXPLORE_COLD_WEIGHT: f64 = 2.0;
+
 /// Prior strength of the Beta posterior (matches `smoothed_success`).
 const PRIOR_STRENGTH: f64 = 4.0;
 
@@ -1017,10 +1038,30 @@ fn priced_cost(price: (f64, f64), tokens: f64) -> f64 {
 /// inside its leading group the total score (tag bonus included)
 /// decides, outside it the draw does. Economy and High Quality use the
 /// posterior mean and never call `rng`. `rng` yields uniforms in [0,1).
+///
+/// This entry point never explores under Economy (rate 0); production
+/// routing calls [`score_candidates_with`] with `economy_explore`.
 pub fn score_candidates(
     pref: WorkPreference,
     inputs: &[CandidateInput],
     explore: f64,
+    rng: &mut dyn FnMut() -> f64,
+) -> Vec<Scored> {
+    score_candidates_with(pref, inputs, explore, 0.0, rng)
+}
+
+/// [`score_candidates`] with Economy exploration: under Economy and
+/// `economy_explore > 0`, one draw `u` is taken after ranking; when
+/// `u < economy_explore` and at least two candidates are eligible (qualified,
+/// not the top, and with utility within [`ECONOMY_EXPLORE_MARGIN`] of the
+/// top), a second draw picks one of them — weight 2.0 when `n` is under
+/// [`LAYER_MIN_SAMPLES`], else 1.0 — and moves it to the front, `explored`.
+/// With `economy_explore = 0` the rng is not called.
+pub fn score_candidates_with(
+    pref: WorkPreference,
+    inputs: &[CandidateInput],
+    explore: f64,
+    economy_explore: f64,
     rng: &mut dyn FnMut() -> f64,
 ) -> Vec<Scored> {
     let known_tokens: Vec<f64> = inputs.iter().filter_map(|c| c.mean_tokens).collect();
@@ -1163,6 +1204,44 @@ pub fn score_candidates(
                     })
                     .then_with(|| a.id.cmp(&b.id))
             });
+            if economy_explore > 0.0 && any_qualified && scored.len() > 1 && rng() < economy_explore
+            {
+                let best_utility = scored[0].utility;
+                // Index 0 is the current top; the rest are already ordered.
+                let eligible: Vec<(usize, f64)> = scored
+                    .iter()
+                    .enumerate()
+                    .skip(1)
+                    .filter(|(_, s)| {
+                        s.p >= QUALIFIED_MIN_SUCCESS
+                            && s.utility >= best_utility - ECONOMY_EXPLORE_MARGIN - 1e-9
+                    })
+                    .map(|(i, s)| {
+                        let w = if u64::from(s.n) < LAYER_MIN_SAMPLES {
+                            ECONOMY_EXPLORE_COLD_WEIGHT
+                        } else {
+                            1.0
+                        };
+                        (i, w)
+                    })
+                    .collect();
+                // A single eligible candidate means no exploration.
+                if eligible.len() >= 2 {
+                    let total: f64 = eligible.iter().map(|(_, w)| w).sum();
+                    let mut x = rng().clamp(0.0, 1.0) * total;
+                    let mut pick = eligible[eligible.len() - 1].0;
+                    for (i, w) in &eligible {
+                        if x < *w {
+                            pick = *i;
+                            break;
+                        }
+                        x -= w;
+                    }
+                    let mut chosen = scored.remove(pick);
+                    chosen.explored = true;
+                    scored.insert(0, chosen);
+                }
+            }
         }
         // Auto draws Thompson samples; inside the leading group (the
         // draws within [`RELIABILITY_GROUP_MARGIN`] of the best) the

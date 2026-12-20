@@ -1192,3 +1192,24 @@ fn compaction_resume_min_tokens_defaults_parses_and_merges() {
     let merged = merge(low, parse("[compaction]\nresume_min_tokens = 0"));
     assert_eq!(merged.resume_min_tokens(), 0);
 }
+
+#[test]
+fn economy_explore_defaults_and_rejects_out_of_range() {
+    let cfg: Config = toml::from_str("[orchestrator]\npreference = \"economy\"\n").unwrap();
+    assert_eq!(cfg.economy_explore(), 0.15);
+    let cfg: Config = toml::from_str("[orchestrator]\neconomy_explore = 0\n").unwrap();
+    assert_eq!(cfg.economy_explore(), 0.0);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    for body in [
+        "[orchestrator]\neconomy_explore = 1.5\n",
+        "[orchestrator]\neconomy_explore = -0.1\n",
+    ] {
+        std::fs::write(&path, body).unwrap();
+        let err = load_profile_config(&path).unwrap_err().to_string();
+        assert!(
+            err.contains("economy_explore must be between 0 and 1"),
+            "{body}: {err}"
+        );
+    }
+}
