@@ -17,7 +17,7 @@ pub const TOOL_STATS_LIMIT: usize = 50;
 
 /// `/stats` usage text.
 pub const STATS_USAGE: &str =
-    "usage: /stats tools [--all] [filter] | /stats model-response [filter] | /stats outcomes [filter] | /stats backfill-outcomes [dir]";
+    "usage: /stats tools [--all] [filter] | /stats model-response [filter] | /stats compaction [filter] | /stats outcomes [--unknown] [filter] | /stats backfill-outcomes [dir]";
 
 /// One successful tool call to fold into `tool_durations`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,10 +67,16 @@ pub enum StatsCmd {
     /// `/stats model-response [filter]`: model response times across
     /// sessions, per model (`filter` keeps model ids containing it).
     ModelResponse { filter: Option<String> },
+    /// `/stats compaction [filter]`: recent passes, filtered by target model.
+    Compaction { filter: Option<String> },
     /// `/stats outcomes [filter]`: smoothed dispatch success per
     /// account/model × difficulty (`filter` keeps `account/model`
-    /// containing it).
-    Outcomes { filter: Option<String> },
+    /// containing it). `unknown` (`--unknown`) lists instead the rows with
+    /// a missing identity that the table hides, by kind.
+    Outcomes {
+        filter: Option<String>,
+        unknown: bool,
+    },
     /// `/stats backfill-outcomes [dir]`: import finished agent archives
     /// (default: the project's `.nanopi/agents`) into `dispatch_outcomes`.
     BackfillOutcomes { dir: Option<String> },
@@ -98,10 +104,13 @@ pub fn parse_stats_args(arg: &str) -> StatsCmd {
             }
             StatsCmd::Tools { all, filter }
         }
-        Some(sub @ ("model-response" | "outcomes" | "backfill-outcomes")) => {
+        Some(sub @ ("model-response" | "compaction" | "outcomes" | "backfill-outcomes")) => {
             let mut filter: Option<String> = None;
+            let mut unknown = false;
             for w in words {
-                if w.starts_with("--") {
+                if sub == "outcomes" && w == "--unknown" {
+                    unknown = true;
+                } else if w.starts_with("--") {
                     return StatsCmd::Usage(format!("stats: unknown option `{w}`\n{STATS_USAGE}"));
                 } else if filter.is_some() {
                     let what = if sub == "backfill-outcomes" {
@@ -116,7 +125,8 @@ pub fn parse_stats_args(arg: &str) -> StatsCmd {
             }
             match sub {
                 "model-response" => StatsCmd::ModelResponse { filter },
-                "outcomes" => StatsCmd::Outcomes { filter },
+                "compaction" => StatsCmd::Compaction { filter },
+                "outcomes" => StatsCmd::Outcomes { filter, unknown },
                 _ => StatsCmd::BackfillOutcomes { dir: filter },
             }
         }
@@ -148,6 +158,31 @@ const TOOL_DURATIONS_V1: &str = "CREATE TABLE IF NOT EXISTS tool_durations (
 CREATE INDEX IF NOT EXISTS tool_durations_class ON tool_durations(tool, class);";
 
 impl Store {
+    /// Create `stats.db` with mode 0600 *only if it does not exist yet*.
+    ///
+    /// On POSIX, closing any fd of a file releases ALL of this process's
+    /// advisory locks on it — including those held by live SQLite
+    /// connections. Opening an existing db here therefore silently drops the
+    /// locks of long-lived stores, another process then believes it is the
+    /// last connection, checkpoints and deletes the live `-wal`/`-shm`, and
+    /// the orphaned WAL reads back as "database disk image is malformed".
+    /// (SQLite docs: "How To Corrupt An SQLite Database", POSIX advisory
+    /// lock cancellation.) So: `create_new` while the file is still absent
+    /// (no connection can exist then, dropping that fd is safe), and chmod
+    /// by path — `set_permissions` opens no fd at all.
+    fn precreate_private(path: &Path) {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        // If this fails (race lost, read-only dir, ...), SQLite creates the
+        // file itself; only the 0600 mode below might then be missing.
+        let _ = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path);
+        // Path-based, so this opens no fd and cannot drop SQLite locks.
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+
     /// Raw connection for tests that inspect tables directly.
     #[cfg(test)]
     pub(crate) fn conn_for_test(&self) -> &rusqlite::Connection {
@@ -175,25 +210,46 @@ impl Store {
         }
         #[cfg(unix)]
         {
-            use std::os::unix::fs::OpenOptionsExt;
-            // Create with 0600 before SQLite ever sees it.
-            let _ = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .mode(0o600)
-                .open(path);
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+            Self::precreate_private(path);
         }
         let conn = rusqlite::Connection::open(path).map_err(sql_err)?;
         conn.busy_timeout(busy).map_err(sql_err)?;
-        // The goal-tag table is additive and `IF NOT EXISTS` (todo 0.19.1
-        // #3): created on every open so an existing v4 store gains it
-        // without a schema bump or migration.
-        super::outcome::ensure_goal_tags(&conn)?;
+        let mode: String = conn
+            .pragma_query_value(None, "journal_mode", |row| row.get(0))
+            .map_err(sql_err)?;
+        if !mode.eq_ignore_ascii_case("wal") {
+            let mode: String = conn
+                .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
+                .map_err(sql_err)?;
+            if !mode.eq_ignore_ascii_case("wal") {
+                return Err(format!(
+                    "stats store: failed to enable WAL (journal_mode={mode})"
+                ));
+            }
+        }
         let mut s = Self { conn };
         s.migrate(path.parent())?;
+        // An older v4 store may lack this additive table. Don't issue DDL
+        // on normal opens of an already initialized store.
+        if !s.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'goal_tags')",
+            [],
+            |row| row.get::<_, bool>(0),
+        ).map_err(sql_err)? {
+            super::outcome::ensure_goal_tags(&s.conn)?;
+        }
         Ok(s)
+    }
+
+    /// Independent reader: never creates a database, migrates, or changes its
+    /// journal mode. The write path handles initialization and WAL upgrades.
+    pub(crate) fn open_read_only(path: &Path, busy: std::time::Duration) -> rusqlite::Result<Self> {
+        let conn = rusqlite::Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        conn.busy_timeout(busy)?;
+        Ok(Self { conn })
     }
 
     /// Bring the schema to [`SCHEMA_VERSION`]. `home` is the directory

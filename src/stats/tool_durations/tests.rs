@@ -164,12 +164,36 @@ fn stats_args_parse_tools_all_and_filter() {
     );
     assert_eq!(
         parse_stats_args("outcomes"),
-        StatsCmd::Outcomes { filter: None }
+        StatsCmd::Outcomes {
+            filter: None,
+            unknown: false
+        }
+    );
+    assert_eq!(
+        parse_stats_args("outcomes --unknown"),
+        StatsCmd::Outcomes {
+            filter: None,
+            unknown: true
+        }
+    );
+    assert_eq!(
+        parse_stats_args("outcomes glm --unknown"),
+        StatsCmd::Outcomes {
+            filter: Some("glm".into()),
+            unknown: true
+        }
+    );
+    assert!(
+        matches!(parse_stats_args("tools --unknown"), StatsCmd::Usage(m) if m.contains("unknown option"))
+    );
+    assert!(
+        matches!(parse_stats_args("model-response --unknown"), StatsCmd::Usage(m) if m.contains("unknown option"))
     );
     assert_eq!(
         parse_stats_args("outcomes office/glm"),
         StatsCmd::Outcomes {
-            filter: Some("office/glm".into())
+            filter: Some("office/glm".into()),
+            unknown: false
         }
     );
     assert!(
@@ -364,6 +388,33 @@ fn first_open_without_an_old_db_is_fine() {
     assert!(!cache.join("tool-durations.json").exists());
 }
 
+#[test]
+fn wal_upgrade_preserves_committed_samples_during_a_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("stats.db");
+    let mut store = Store::open(&path).unwrap();
+    store
+        .record_tool_durations(&[sample("r", "t", "c", 1)], 1)
+        .unwrap();
+    drop(store);
+    let mode = |conn: &rusqlite::Connection, pragma: &str| {
+        conn.query_row(pragma, [], |row| row.get::<_, String>(0))
+            .unwrap()
+    };
+    let legacy = rusqlite::Connection::open(&path).unwrap();
+    assert_eq!(mode(&legacy, "PRAGMA journal_mode = DELETE"), "delete");
+    drop(legacy);
+    let mut writer = Store::open(&path).unwrap();
+    assert_eq!(mode(&writer.conn, "PRAGMA journal_mode"), "wal");
+    let tx = writer.conn.transaction().unwrap();
+    tx.execute("UPDATE tool_durations SET calls = 99", [])
+        .unwrap();
+    let reader = Store::open_read_only(&path, std::time::Duration::ZERO).unwrap();
+    assert_eq!(reader.tool_durations(None, None, 10).unwrap()[0].calls, 1);
+    tx.commit().unwrap();
+    assert_eq!(reader.tool_durations(None, None, 10).unwrap()[0].calls, 99);
+}
+
 /// A locked stats DB fails fast (busy timeout), never hanging the caller.
 #[test]
 fn locked_database_fails_within_the_busy_timeout() {
@@ -382,4 +433,120 @@ fn locked_database_fails_within_the_busy_timeout() {
         started.elapsed()
     );
     blocker.execute_batch("COMMIT;").unwrap();
+}
+
+/// Regression: `Store::open` must never open a std fd on an *existing*
+/// `stats.db`. Closing any fd drops all of this process's POSIX locks on the
+/// file, including SQLite's — another process then believes it is the last
+/// connection, checkpoints and deletes the live `-wal`/`-shm`, and the
+/// orphaned WAL reads back as "database disk image is malformed".
+#[test]
+fn open_never_touches_an_existing_db_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("stats.db");
+
+    // Missing file: created with 0600, via create_new.
+    let s = Store::open(&path).unwrap();
+    drop(s);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "a fresh db is created 0600"
+        );
+    }
+
+    // Existing file: content untouched, not truncated, still 0600 (the
+    // pre-create must not even succeed as create_new).
+    let before = std::fs::read(&path).unwrap();
+    assert!(!before.is_empty(), "a fresh db has header pages");
+    drop(Store::open(&path).unwrap());
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        before,
+        "an existing db is not truncated or rewritten"
+    );
+
+    // The actual hazard: closing ANY fd of a file cancels all of this
+    // process's POSIX locks on it (POSIX close() semantics; SQLite docs
+    // "How To Corrupt An SQLite Database"). Simulate the long-lived lock
+    // holder with a manual fcntl lock; after Store::open an independent
+    // process must still be unable to take a write lock. (The old code
+    // opened and dropped a raw fd here, cancelling the locks — the orphaned
+    // -wal/-shm corruption.)
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let holder = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        let lck = libc::flock {
+            l_type: libc::F_WRLCK as libc::c_short,
+            l_whence: libc::SEEK_SET as libc::c_short,
+            l_start: 0,
+            l_len: 0, // whole file
+            l_pid: 0,
+            ..unsafe { std::mem::zeroed() }
+        };
+        assert_eq!(
+            unsafe { libc::fcntl(holder.as_raw_fd(), libc::F_SETLK, &lck) },
+            0,
+            "test setup: take the lock"
+        );
+        let store = Store::open(&path).unwrap();
+        let probe = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--probe-db-lock")
+            .arg(path.to_str().unwrap())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("spawn lock probe");
+        assert!(
+            !probe.success(),
+            "an independent process must still see this process's POSIX \
+             locks after Store::open (lock cancellation bug is back)"
+        );
+        drop(store);
+        drop(holder);
+    }
+}
+
+/// Child-process probe for [`open_never_touches_an_existing_db_file`]:
+/// try a non-blocking write lock on the db file. A successful lock (exit 0)
+/// means the parent has lost its POSIX locks — the bug. Exits non-zero
+/// (panic) when the lock is still held by the parent, as it must be.
+#[test]
+fn probe_db_lock_child() {
+    let mut args = std::env::args().skip(1);
+    if args.next().as_deref() != Some("--probe-db-lock") {
+        return;
+    }
+    let path = args.next().expect("probe needs a db path");
+    let f = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .expect("probe can open the db");
+    let lck = libc::flock {
+        l_type: libc::F_WRLCK as libc::c_short,
+        l_whence: libc::SEEK_SET as libc::c_short,
+        l_start: 0,
+        l_len: 0,
+        l_pid: 0,
+        ..unsafe { std::mem::zeroed() }
+    };
+    let rc = unsafe {
+        libc::fcntl(
+            std::os::unix::io::AsRawFd::as_raw_fd(&f),
+            libc::F_SETLK,
+            &lck,
+        )
+    };
+    if rc == 0 {
+        panic!("write lock was free: the parent lost its POSIX locks");
+    }
+    let err = std::io::Error::last_os_error();
+    assert!(
+        err.raw_os_error() == Some(libc::EAGAIN) || err.raw_os_error() == Some(libc::EACCES),
+        "unexpected errno from F_SETLK: {err}"
+    );
 }
