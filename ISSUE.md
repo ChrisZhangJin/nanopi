@@ -2,7 +2,7 @@
 
 已完成的 0.19.1/0.19.2 记录（#1–#15）已从本文件移除，历史见 git 历史（commit `fbd5923`）与 [docs/releases/v0.19.2.md](docs/releases/v0.19.2.md)。
 
-**状态索引：** #1 待处理，#2 待处理。
+**状态索引：** #1 待处理，#2 待处理，#3 待处理，#4 部分修复（95d02dc 修复编译错误；CI -D warnings 仍有 2 个 dead_code，待处理）。
 
 ## 1. 无价格模型的 Economy 成本估算严重失真
 
@@ -64,3 +64,51 @@ agent 面板的路由候选表中，`tencent/hy4-flash` 与 `tencent/deepseek-v4
 - schema、工具描述与系统提示一致地写 1 个目标。
 - 路由 tag 取唯一目标的 tag。
 - 旧的 2 目标归档仍能渲染。
+
+## 3. 实现 watch-sidecar（后台轮询、零 token 唤醒会话）
+
+状态：待处理
+
+### 现象
+
+长时间开着的会话需要发现新的 workbench 工作，但空闲时不能为此花模型 token；workbench 是 pull-only，服务器从不推送、不唤醒 agent。设计见 [docs/design/watch-sidecar.md](docs/design/watch-sidecar.md)（2026-12-20 已按 workbench 现状修订，含 §12 评审意见）。
+
+### 已核实代码事实
+
+- 注入点 `pick_follow_up_with_registry_held`（src/mode/tui/follow_up.rs:138），两个调用点：event_loop.rs:268（空闲 tick）、event_loop.rs:613（turn 结束）；返回值必须走到 `StartTurn`，不得加第三个调用点。
+- 打字门 `hold_unsolicited`（follow_up.rs:79）：watch 通知须受门限制（与 agent report 不同）。
+- `queues_empty`（event_loop.rs:300）必须把待投递的 watch 通知计入，否则空闲压缩会与通知抢时机。
+- workbench 侧：`wb inbox --watch` 一行 `{"count":N,"keys":[...]}`（只读，wb:9-10）；watch token 唯一 scope `read_inbox_summary`（workbench.py:22、226）。
+
+### 方案
+
+- 按设计 §10 P1 拆成约 3 个顺序 agent：① watch 模块 + 配置 + 单测；② TUI 接线（event_loop/follow_up/`queues_empty`/reset）；③ `/watch` 命令 + 状态徽标 + 文档 + 本地 workbench 端到端。
+- 同时落实设计 §12 评审建议（退出清理、ask_user 隐藏、renotify/状态行计数、滚动窗口、keys 截断文档）。
+
+### 预期验收
+
+- 设计 §10 的单测与 TUI 层测试全部通过。
+- 退出清理已验证：quit 后无残留轮询进程（进程组已杀）。
+
+## 4. v0.19.2 发布缺少 Windows 二进制
+
+状态：部分修复（95d02dc 修复编译错误；CI -D warnings 仍有 2 个 dead_code，待处理）
+
+### 现象
+
+release run #24 的 windows-x86_64 失败，exit 101；其余 10 个构建成功、9 个 asset 挂载。另外 ci.yml 的 `check (windows)` 作业（windows-latest 上 `cargo check` + `RUSTFLAGS=-D warnings`，ci.yml:74-77）在 f107728 推送时就已失败——破坏在 release tag 之前就可见，不只是 release run 的问题。
+
+### 已核实代码事实
+
+- `precreate_private` 使用 `std::os::unix` 且无 cfg 门，Windows 目标编译失败；`95d02dc` 加 `#[cfg(unix)]` 修复了编译错误。
+- 但 main 上 `RUSTFLAGS='-D warnings' cargo check --target x86_64-pc-windows-gnu` 仍 exit 101：2 个 dead_code 警告——`checkpoint_marker_message`（src/agent/checkpoint.rs:327）与 `message_size`（src/agent/compact.rs:233），仅从 cfg(unix) 代码调用。
+
+### 方案
+
+- 给上述两个函数加 `#[cfg(unix)]` 或 `#[cfg_attr(not(unix), allow(dead_code))]`，直到 CI windows-check 变绿。
+- 本地发布前检查改为与 CI 同一条命令：`RUSTFLAGS='-D warnings' cargo check --target x86_64-pc-windows-gnu`。
+
+### 预期验收
+
+- 下一版本 CI 的 `check (windows)` 与 release windows job 均通过。
+- 本地 pre-release 检查包含上述 windows-gnu `-D warnings` cargo check。

@@ -1,10 +1,10 @@
 # watch-sidecar：后台轮询、零 token 唤醒会话
 
-**状态：设计稿（只读调研产出，未实现，未试点）。** 日期：2026-12-19。相关：[dual-flywheel.md](dual-flywheel.md)（pull-only 的 workbench 是第一个使用者）、`nanopi-workbench/docs/design/pull-inbox-poc.md`（inbox/ack 语义）、[agent-observability.md](agent-observability.md)。
+**状态：设计稿（只读调研产出，未实现，未试点；已按 workbench 现状修订）。** 日期：2026-12-20（初稿 2026-12-19）。相关：[dual-flywheel.md](dual-flywheel.md)（pull-only 的 workbench 是第一个使用者）、`nanopi-workbench/docs/design/pull-inbox-poc.md`（inbox/ack 语义）、[agent-observability.md](agent-observability.md)。
 
-目录：1. 背景与目标　2. 现状证据（注入路径、门、上限）　3. 配置格式与契约　4. 信任与安全　5. 轮询、去重与进程处理　6. 注入时机、措辞与限额　7. 三个层级　8. 失败处理与可观测性　9. 与 /loop、-p、后台 worker 等的交互　10. 分阶段实现与测试　11. 未决问题
+目录：1. 背景与目标　2. 现状证据（注入路径、门、上限）　3. 配置格式与契约　4. 信任与安全　5. 轮询、去重与进程处理　6. 注入时机、措辞与限额　7. 三个层级　8. 失败处理与可观测性　9. 与 /loop、-p、后台 worker 等的交互　10. 分阶段实现与测试　11. 未决问题　12. 评审意见（2026-12-20）
 
-证据约定：`文件:行号` 均为 2026-12-19 读到的工作区版本（工作区有大量未提交改动，行号可能漂移）。**未能核实的内容一律标「未核实」**，不当作事实使用。
+证据约定：`文件:行号` 均为读到的工作区版本（工作区有大量未提交改动，行号可能漂移；2026-12-19 初稿，2026-12-20 修订时重新核实了 workbench 侧事实，见 §3.3、§4、§11）。**未能核实的内容一律标「未核实」**，不当作事实使用。
 
 ## 1. 背景与目标
 
@@ -86,7 +86,7 @@
 ```toml
 [[watch]]
 name     = "workbench"                  # [a-z0-9_-]{1,32}，唯一
-command  = "wb inbox --work | jq -c '{count: .work, keys: [.items[].id]}'"
+command  = "WB_TOKEN=$WB_WATCH_TOKEN wb inbox --watch"
 interval = "30s"                        # 默认 30s，下限 5s，上限 1h
 timeout  = "10s"                        # 默认 10s，上限 60s
 notify   = "Workbench has {count} new work item(s); run `wb next`."
@@ -96,6 +96,7 @@ notify   = "Workbench has {count} new work item(s); run `wb next`."
 # enabled = true
 ```
 
+- 上面的命令与 README「nanopi watch sidecar」一节（`README.md:68-84`）一致：`wb inbox --watch` 是为 sidecar 加的只读子命令，**不再需要 `jq` 适配**。
 - 间隔解析复用 `loops::parse_duration`（`loops.rs:122`，支持 `30s/5m/2h`）；`/loop` 的 60s 下限是 `loops.rs:34` 的 clamp，不在解析函数里，watch 自己定下限 5s。
 - 命令由 `util::shell::shell()` 以 `-c` 运行（同 hook/job，`job.rs:675-681`），cwd = 会话 cwd，stdin = null，**继承 nanopi 的环境变量**（workbench 需要 `WB_URL`/`WB_TOKEN`；hook 的 `env_clear` 在这里不适用——命令由用户自己写）。
 - 加载期校验：name 字符集与唯一性、interval/timeout 范围、`notify` 非空且只含已知占位符。错误按 `ConfigError::Toml` 抛出（同 `check_account_placement` 做法，`config.rs:1211-1216`）。
@@ -106,7 +107,7 @@ notify   = "Workbench has {count} new work item(s); run `wb next`."
 |----|------|
 | 退出码 | `0` = 本次轮询成功，解析 stdout。**任何非 0 = 失败**（含超时、被信号杀死），不改变去重状态，进入退避（§8）。不做 "exit 1 = 没有新东西" 这种约定，避免把失败误读成「没事」 |
 | stdout | 一个 JSON 对象，只读取两个字段：`count`（非负整数，必需）和 `keys`（数组，元素为字符串或整数，可选） |
-| `keys` | 去重用的稳定标识（workbench 用 inbox item id）。元素按字符串处理，要求匹配 `[A-Za-z0-9_.:-]{1,64}`，超限或不匹配的整次轮询视为解析失败。最多 1000 个 |
+| `keys` | 去重用的稳定标识（workbench 用 inbox item id）。元素按字符串处理，要求匹配 `[A-Za-z0-9_.:-]{1,64}`，超限或不匹配的整次轮询视为解析失败。最多 1000 个（workbench 的 `inbox_summary` 返回 `ids[:1000]`，超出的 id 会像先消失又出现——当前规模无害，见 §12 第 5 点） |
 | 无 `keys` | 退化为 count 去重：仅当 `count > last_notified_count` 才通知；`count == 0` 时清零 |
 | stdout 上限 | 64 KiB，超出即失败并杀进程组。stderr 只保留末尾 2 KiB，仅用于 `/watch` 展示与 `note!`，**从不**进入会话 |
 | 超时 | `timeout` 到期：SIGTERM 进程组，3s 后 SIGKILL（沿用 `job.rs:1-40` 的节奏）；用 `GroupKill` + `kill_on_drop` 兜底 |
@@ -114,9 +115,10 @@ notify   = "Workbench has {count} new work item(s); run `wb next`."
 
 ### 3.3 与 workbench 的对接（以及一处偏差）
 
-- `wb inbox --work` 输出的是缩进 JSON：`{"items":[{"id","kind","event_seq","info"}], "work": N}`（`workbench.py:171-179`、`wb:44-45`、`wb:72-73`）。**`wb` 没有 `--json` 选项**（`wb:53`、`72-73`；输出恒为 JSON）。任务简报里的 `wb inbox --work --json` 因此不能直接用，示例改为经 `jq -c` 把它映射成本契约的 `{count, keys}`。本机有 `jq`（`/usr/bin/jq`）。
-- 轮询命令只读：`wb inbox` 不 ack、不改状态（pull-inbox-poc.md「Inbox 与 ack 语义」）。`wb next` 会 ack 随带的 chat item（同文档 `GET /next`），**所以 sidecar 绝不能调用 `wb next`**——这是命令作者的责任，sidecar 无法强制（见 §11 Q3）。
-- 通知里的 `wb next` 是**会话**去执行的：SKILL 的步骤是 `wb next` → 处理 → `wb submit … && wb ack N`（`skill/workbench/SKILL.md:12-15`）。
+- `wb inbox --watch` 是专为 sidecar 加的子命令（`wb:9-10`）：stdout 一行紧凑 JSON `{"count":N,"keys":["id",...]}`，只含 work item（chat 排除）、key 为字符串、只读、不 ack，出错走 stderr 且 exit 1。服务端是 `inbox_summary`（`workbench.py:268-279`）：count 精确，keys 截断到 1000。
+- README「nanopi watch sidecar」（`README.md:68-84`）给出的配置就是 `command = "WB_TOKEN=$WB_WATCH_TOKEN wb inbox --watch"`，与 §3.1 示例一致。**旧的 `jq -c` 映射与 `--json` 偏差已不存在**（§11 Q2 据此关闭）。
+- 轮询命令只读：`wb inbox --watch` 不 ack、不改状态，且 watch token 在其他端点一律 403（§4 第 9 点，§11 Q3 据此关闭）。`wb next` 会 ack 随带的 chat item（pull-inbox-poc.md `GET /next`），**所以 sidecar 绝不能调用 `wb next`**。
+- 通知里的 `wb next` 是**会话**去执行的：SKILL 已写明 `[watch workbench]` 通知 = 跑 `wb next`（`skill/workbench/SKILL.md:10`），步骤是 `wb next` → 处理 → `wb submit … && wb ack N`（`SKILL.md:12-15`）。
 
 ## 4. 信任与安全
 
@@ -131,6 +133,7 @@ notify   = "Workbench has {count} new work item(s); run `wb next`."
 6. **通知文本不含远端内容**：模板只允许 `{count}`、`{new}`、`{name}`；`{count}` 与 `{new}` 都是我们自己从 JSON 解析出的整数；`name` 来自配置。`keys` 不进入通知（P1 不提供 `{keys}` 占位符）。模板本身来自受信配置层，所以通知里的指令（`run wb next`）与用户自己打的一行等价。
 7. 通知带固定前缀 `[watch <name>] `，由 sidecar 加，不依赖模板。这是会话记录里**唯一**的来源标记（`SessionEntry::Message` 无来源字段，`turn.rs:265-270`），也让模型和 `/resume` 后的人能认出它。
 8. 不把 token 写进命令行；要求用户用环境变量。`/watch` 不展示环境变量。
+9. **推荐用 watch token，不用 role token**：`POST /runs` 同时返回 `watch_tokens`（`workbench.py:226`），其唯一 scope 是 `read_inbox_summary`（`WATCH_SCOPES`，`workbench.py:22`；`_auth` 对 kind=watch 的 token 在其他任何端点一律 403，`workbench.py:100-110`）。命令写 `WB_TOKEN=$WB_WATCH_TOKEN wb inbox --watch`（README.md:68-84）；即使命令配错也无法 ack/consume/say/submit。role token（E/V/runner）只进模型环境，watch token 只进 `[[watch]]` 命令的环境。
 
 ## 5. 轮询、去重与进程处理
 
@@ -311,8 +314,8 @@ Tier 2 脚本动作（§7.2）；后台 worker 支持；turn 中途 steer 投递
 ## 11. 未决问题
 
 1. **名字与形状**：`[[watch]]` 是否够用，还是放进 `[sidecar]` 下以备将来容纳别的后台任务？
-2. **契约形状**：本文要求命令输出 `{count, keys}`，workbench 靠 `jq` 适配。要不要给 `[[watch]]` 加 `count_path`/`keys_path`（简单的 JSON 指针）以免依赖 `jq`？或者在 `wb` 加 `inbox --work --summary`（它现在没有 `--json`，见 §3.3）？
-3. **「永不 ack」如何强制**：sidecar 只能约定命令是只读的。workbench token 按 role 授权、没有「只读 inbox」scope（我读到的 scope 表里没有）。是否给 sidecar 单独发一个只读 token？这需要 workbench 侧改动（超出本文范围，**未核实** workbench 是否已有此能力）。
+2. **契约形状 — 已解决（2026-12-20）**：`wb inbox --watch` 原生输出本契约的 `{"count":N,"keys":["id",...]}`（`wb:9-10`、`workbench.py:268-279`），不需要 `jq`、`count_path`/`keys_path` 或 `--summary`。证据：README「nanopi watch sidecar」（`README.md:68-84`）直接给出 `command = "WB_TOKEN=$WB_WATCH_TOKEN wb inbox --watch"`，与 §3.1 示例一致。
+3. **「永不 ack」如何强制 — 已解决（2026-12-20）**：workbench 已有 watch token。`POST /runs` 返回 `watch_tokens`（`workbench.py:226`），`WATCH_SCOPES = {"read_inbox_summary"}`（`workbench.py:22`），`_auth` 对 kind=watch 的 token 在非 `watch_ok` 端点一律 403（`workbench.py:100-110`），`inbox_summary` 本身只读。由服务端 token scope 强制，不再依赖命令作者的约定（§4 第 9 点）。
 4. **goal 期间是否允许 watch 开 turn**：与 plugin/agent report 一致即可，还是在 goal live 时只通知不开 turn？
 5. **无人值守标记**：watch 触发的 turn 是否隐藏 `ask_user`（像 scheduled task，`dispatch.rs:614-618`）？默认「否」，因为用户可能在场，且 `ask_user` 只是挂起；但用户不在场时 turn 会一直挂着。
 6. **投递前复核**：通知排队期间 key 可能已被 ack。是否在投递前同步再跑一次命令（多一次进程，少一个空 turn）？
@@ -320,3 +323,16 @@ Tier 2 脚本动作（§7.2）；后台 worker 支持；turn 中途 steer 投递
 8. **项目层 hooks 未受信任门限制**（§2.3 的顺带发现）是否要单独开 issue？watch 不跟随这个行为。
 9. **多会话重复通知**可接受吗？或者需要一个本机的 lock/leader 文件？
 10. **通知语言与措辞**：前缀固定为英文 `[watch <name>]`，模板由用户写。是否需要一个内置默认模板（例如无 `notify` 时用 `"{count} new item(s) from watch {name}."`）？
+
+> Q5（无人值守标记）与 Q7（上限数值）保持未决，留给用户在 0.19.3 决定；在此之前 §3–§6 的默认值不因 §12 的评审建议而改变。
+
+## 12. 评审意见（2026-12-20）
+
+以下是评审发现的缺口，作为**建议**记录，不是已采纳的决定；Q5、Q7 仍待用户在 0.19.3 决定。
+
+1. **退出清理（建议：P1 必做）**。watch task 由 `tokio::spawn` 起，TUI 退出时不会被 drop；`process::exit` 路径什么都不 drop，`kill_on_drop` 永远不会执行。且命令以 `process_group(0)` 起在自己的进程组里（`job.rs:691`），可能比 nanopi 活得久。建议：所有退出路径显式 abort 每个 watch task 并杀其进程组（复用 `GroupKill`）。注意 `b9c01cc` 之后 quit 默认保留 worker agent；watch **不得**继承该行为。
+2. **Q5：建议在 watch 触发的 turn 里隐藏 `ask_user`**，与 scheduled task 同样处理（`unattended_automation_turn`，`commands/dispatch.rs:614-618`）。否则无人值守的 turn 会一直挂在提问上。这是建议，Q5 仍开放。
+3. **从未处理的通知不会被重复提醒**（§5.2 第 6 条）。建议把 `renotify` 提前进 P1，或至少在状态行显示「已通知但仍 pending」的数量。
+4. **`max_notices = 20` 每会话对一轮 workbench run 太小**：每个 E→V→runner 步骤都是新 item。建议改为按小时滚动窗口（Q7）。
+5. **`keys` 被 summary 截断到 1000**（`workbench.py` `inbox_summary` 返回 `ids[:1000]`），超出的 id 看起来像先消失又出现。当前规模无害；已在 §3.2 契约表记录该行为。
+6. **项目层 hooks 不受信任门限制**（§2.3、Q8）需要单独开 issue。评审者标为**未核实**。
