@@ -69,6 +69,8 @@ pub(super) fn classify(action: &KeyAction) -> TurnClass {
         | ListAgents
         | Jobs(_)
         | JobsUsage(_)
+        | Watch(_)
+        | WatchUsage(_)
         | JobsCancelConfirmed(_)
         | JobsCancelDeclined
         | OpenAgentsPicker

@@ -1289,6 +1289,27 @@ For all four, the `matcher` runs against the turn number string (so `^1$` fires 
 
 Two more fire around context compaction: `session_before_compact` and `session_compact`. Both are advisory, and their `matcher` runs against the reason string (`threshold` or `manual`).
 
+## Watch sidecar (`[[watch]]`, `/watch`)
+
+A `[[watch]]` entry polls a cheap shell command in the background and wakes the session only when there is new work. Polling costs no model tokens; a notice starts one ordinary turn at the next turn boundary (never mid-turn, and never while you are typing). Configure it in `config.toml`:
+
+```toml
+[[watch]]
+name     = "workbench"                                    # [a-z0-9_-]{1,32}, unique, not "all"
+command  = "WB_TOKEN=$WB_WATCH_TOKEN wb inbox --watch"
+interval = "30s"                                          # 5s..1h, default 30s
+notify   = "Workbench has {count} new work item(s); run `wb next`."
+# timeout = "10s"  cooldown = "60s"  max_notices_per_hour = 20  enabled = true
+```
+
+- **Contract.** The command runs through the same shell as hooks and jobs (`-c`) in the session cwd and inherits nanopi's environment. Exit 0 and one JSON object on stdout, `{"count":N,"keys":["id",...]}`, is a successful poll; `keys` (optional) dedups, so an item is noticed once. Any other exit, a timeout, more than 64 KiB of output or bad JSON is a failure: backoff doubles the interval up to 10 minutes, and 5 failures in a row pause the watch. Nothing from stdout or stderr reaches the model: the notice is your `notify` template with `{count}`, `{new}`, `{name}` filled in, prefixed `[watch <name>]`.
+- **Workbench.** Use the per-run **watch token** (`watch_tokens.E` from `POST /runs`) in `WB_WATCH_TOKEN`, not the role token: it can only read the inbox summary, so the poller can never ack or submit. The session itself runs `wb next` with its role token.
+- **Trust.** A watch runs a shell command on a timer with your rights. Watches in your global `config.toml` always run; watches in a project's `.nanopi/config.toml` run only when the project is trusted (`-a` or a saved trust decision), otherwise nanopi prints `ignored N project [[watch]] (project not trusted; run with -a)`.
+- **Switches.** `--no-watch` starts no pollers; `--no-hooks` implies it. `-p` and worker/background modes never poll. Quitting kills every running poll.
+- **`/watch`** lists each watch (state running/paused/backoff, last poll and its duration, last count, notices this hour / limit, notified-but-pending keys, failures, the redacted command). `/watch pause <name|all>`, `/watch resume <name|all>` (clears failures and polls at once) and `/watch run <name>` (poll now; the cooldown still applies). The status strip shows `◉ watch 1 held` / `paused` / `failing` only when something needs attention. None of this output enters the model context.
+
+Design: [`docs/design/watch-sidecar.md`](docs/design/watch-sidecar.md).
+
 ## WASM extensions (v0.11.0)
 
 Shell hooks can observe and veto, but they can't add a tool the model is allowed to call. Extensions can. A nanopi extension is a WebAssembly component — written in Rust, Go, C, or anything else that compiles to WASM — whose exported tools show up in the model's tool list next to `bash` and `read`.

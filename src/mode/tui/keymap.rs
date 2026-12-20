@@ -115,6 +115,10 @@ pub(super) enum KeyAction {
     Jobs(JobsCmd),
     /// `/jobs ...` with bad arguments: print the usage line.
     JobsUsage(String),
+    /// `/watch ...` parsed successfully (watch-sidecar §8.2).
+    Watch(WatchCmd),
+    /// `/watch ...` with bad arguments: print the usage line.
+    WatchUsage(String),
     /// The streaming-time `/jobs cancel` question was answered `y`.
     JobsCancelConfirmed(JobsCancelTarget),
     /// ... or declined.

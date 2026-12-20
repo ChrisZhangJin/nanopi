@@ -14,15 +14,20 @@ pub(in crate::mode::tui) fn draw_status_strip(buf: &mut Buffer, area: Rect, app:
     draw_jobs_badge(buf, area, app);
 }
 
-/// The `⚙ N jobs` badge (design §5.5), right-aligned on the strip row.
-/// It only takes columns the strip left blank: a long command line, a
-/// notice or a narrow terminal simply leaves it out.
+/// The right-aligned badges on the strip row: `◉ watch …` (watch
+/// sidecar, design §8.2) then `⚙ N jobs` (design §5.5). They only take
+/// columns the strip left blank: a long command line, a notice or a
+/// narrow terminal simply leaves them out.
 fn draw_jobs_badge(buf: &mut Buffer, area: Rect, app: &App) {
     if area.width == 0 || area.height == 0 {
         return;
     }
     let now = std::time::Instant::now();
-    let width = app.jobs_indicator.width(now);
+    let spans = badge_spans(app, now);
+    let width: usize = spans
+        .iter()
+        .map(|(t, _)| unicode_width::UnicodeWidthStr::width(t.as_str()))
+        .sum();
     if width == 0 || width + 2 > area.width as usize {
         return;
     }
@@ -38,7 +43,7 @@ fn draw_jobs_badge(buf: &mut Buffer, area: Rect, app: &App) {
         return;
     }
     let mut x = start;
-    for (text, style) in app.jobs_indicator.spans(now) {
+    for (text, style) in spans {
         let bg = buf.cell((x, area.y)).map(|c| c.bg);
         let style = match bg {
             Some(bg) if bg != Color::Reset => style.bg(bg),
@@ -47,6 +52,28 @@ fn draw_jobs_badge(buf: &mut Buffer, area: Rect, app: &App) {
         let (nx, _) = buf.set_stringn(x, area.y, &text, (area.x + area.width - x) as usize, style);
         x = nx;
     }
+}
+
+/// Watch badge (when any) followed by the jobs badge (when any).
+pub(in crate::mode::tui) fn badge_spans(
+    app: &App,
+    now: std::time::Instant,
+) -> Vec<(String, Style)> {
+    let mut out = Vec::new();
+    if let Some((text, warn)) = &app.watch_badge {
+        let style = if *warn {
+            Style::default().fg(Color::Yellow)
+        } else {
+            Style::default().fg(Color::Indexed(180))
+        };
+        out.push((text.clone(), style));
+    }
+    let jobs = app.jobs_indicator.spans(now);
+    if !out.is_empty() && !jobs.is_empty() {
+        out.push(("  ".to_string(), Style::default()));
+    }
+    out.extend(jobs);
+    out
 }
 
 /// The strip's saved-draft notice: the newest draft's one-line prefix

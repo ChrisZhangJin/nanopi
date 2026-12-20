@@ -463,6 +463,12 @@ pub(super) fn argument_candidates_cached(
             ("cancel", "Cancel a job: cancel <id|all> (asks first while a turn is streaming)"),
             ("clean", "Hide finished jobs and clear the failure mark"),
         ]),
+        "/watch" => (SlashCmd::Watch, &[
+            ("list", "One line per watch: state, last poll, count, notices/limit, pending, failures"),
+            ("pause", "Pause a watch: pause <name|all>"),
+            ("resume", "Resume a watch (clears failures, polls now): resume <name|all>"),
+            ("run", "Poll a watch now (cooldown still applies): run <name>"),
+        ]),
         "/base" => (SlashCmd::Base, &[("migrate", "Move the global data directory (asks for confirmation)")]),
         "/schedule" => (SlashCmd::Schedule, &[
             ("list", "List pending scheduled tasks"),

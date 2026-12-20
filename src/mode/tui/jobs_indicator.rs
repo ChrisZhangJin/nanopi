@@ -102,7 +102,9 @@ impl JobsIndicator {
         out
     }
 
-    /// Display columns the badge needs (0 when hidden).
+    /// Display columns the badge needs (0 when hidden). The strip now
+    /// measures the merged watch + jobs spans (`draw::badge_spans`).
+    #[cfg(test)]
     pub(super) fn width(&self, now: Instant) -> usize {
         use unicode_width::UnicodeWidthStr;
         self.spans(now)

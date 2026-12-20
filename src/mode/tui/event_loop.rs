@@ -371,6 +371,7 @@ pub(super) async fn run_app(
                     .map(|m| m.views())
                     .unwrap_or_default();
                 app.jobs_indicator.refresh(&job_views, std::time::Instant::now());
+                let watch_badge_changed = refresh_watch_badge(app);
                 if app.panel_note_until.is_some_and(|t| std::time::Instant::now() >= t) {
                     app.panel_note_until = None;
                     app.status_note = None;
@@ -395,6 +396,7 @@ pub(super) async fn run_app(
                     || !app.schedule.is_empty()
                     || !app.agents_view.is_empty()
                     || app.jobs_indicator.visible()
+                    || watch_badge_changed
                     || became_empty
                     || app.agent_panel.is_some()
                     || watch_wrote_scrollback

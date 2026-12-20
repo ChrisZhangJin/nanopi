@@ -153,6 +153,9 @@ enum SlashCmd {
     /// `/jobs [<id> | cancel <id|all> | clean]`: background jobs of this
     /// session (design §5).
     Jobs,
+    /// `/watch [list] | pause|resume <name|all> | run <name>`: the
+    /// `[[watch]]` sidecar (docs/design/watch-sidecar.md §8.2).
+    Watch,
     /// Enter capture mode; next Enter writes a JSONL copy of the
     /// current session to the typed path.
     Export,
@@ -507,6 +510,11 @@ fn slash_items() -> Vec<MenuItem<SlashCmd>> {
             "/jobs",
             "Background jobs: list | <id> (output tail) | cancel <id|all> | clean",
             SlashCmd::Jobs,
+        ),
+        MenuItem::new(
+            "/watch",
+            "[[watch]] pollers: list (state, last poll, notices, pending) | pause <name|all> | resume <name|all> | run <name>",
+            SlashCmd::Watch,
         ),
         MenuItem::new("/compact", "Force context compaction", SlashCmd::Compact),
         MenuItem::new(
@@ -1592,6 +1600,9 @@ struct App {
     watch_rx: Option<tokio::sync::mpsc::UnboundedReceiver<crate::watch::WatchEvent>>,
     watch_notices: crate::watch::PendingNotices,
     watch_turn: bool,
+    /// `◉ watch …` badge text and its warning flag, recomputed on the
+    /// tick; `None` while every watch runs quietly (design §8.2).
+    watch_badge: Option<(String, bool)>,
     /// The next `StartTurn` was typed by the user (keyboard), so it is
     /// attended even while a goal is live: `ask_user` stays available.
     user_typed_turn: bool,
@@ -2025,6 +2036,7 @@ impl App {
             watch_rx: None,
             watch_notices: Default::default(),
             watch_turn: false,
+            watch_badge: None,
             user_typed_turn: false,
             pending_chat: None,
             pending_chat_shown: None,

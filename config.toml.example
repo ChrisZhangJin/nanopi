@@ -642,6 +642,26 @@ base_url = "https://api.openai.com/v1"
 # command = "notify-send \"nanopi turn done\""
 # timeout = 2000
 
+# ─── Watch sidecar ([[watch]], /watch) ────────────────────────────────
+# Polls a command in the background (no model tokens) and starts one turn
+# with the notice when it reports new work. Stdout contract: one JSON
+# object {"count":N,"keys":["id",...]} and exit 0; anything else is a
+# failed poll (backoff, paused after 5). Project-layer watches run only
+# when the project is trusted (-a). --no-watch / --no-hooks disable all.
+# /watch lists them; /watch pause|resume <name|all>; /watch run <name>.
+# Use the workbench WATCH token (watch_tokens.E from POST /runs), which
+# can only read the inbox summary, never the role token.
+#
+# [[watch]]
+# name     = "workbench"                       # [a-z0-9_-]{1,32}, unique
+# command  = "WB_TOKEN=$WB_WATCH_TOKEN wb inbox --watch"
+# interval = "30s"                             # 5s..1h (default 30s)
+# timeout  = "10s"                             # max 60s (default 10s)
+# notify   = "Workbench has {count} new work item(s); run `wb next`."
+# cooldown = "60s"                             # min gap between notices
+# max_notices_per_hour = 20                    # rolling cap per watch
+# enabled  = true
+
 # ─── Accounts and multi-model configuration ───────────────────────────
 # Accounts are user-only, in ~/.nanopi/accounts.toml; see accounts.toml.example.
 # To opt into a named endpoint, set [orchestrator] model below. The part

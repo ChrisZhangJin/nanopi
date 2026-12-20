@@ -699,6 +699,11 @@ impl PendingNotices {
         self.items.len()
     }
 
+    /// Names of the watches with an undelivered notice (`/watch` list).
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.items.iter().map(|p| p.name.as_str())
+    }
+
     pub fn is_empty(&self) -> bool {
         self.items.is_empty()
     }

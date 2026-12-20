@@ -658,6 +658,9 @@ pub(in crate::mode::tui) async fn handle_action(
         | KeyAction::JobsCancelDeclined => {
             return jobs_commands(action, app, term).await;
         }
+        KeyAction::Watch(_) | KeyAction::WatchUsage(_) => {
+            return watch_commands(action, app, term);
+        }
         KeyAction::CleanAgents(_)
         | KeyAction::ListAgents
         | KeyAction::OpenAgentsPicker

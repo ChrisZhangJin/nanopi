@@ -108,6 +108,7 @@ pub const RESERVED_COMMAND_NAMES: &[&str] = &[
     "usage",
     "background",
     "jobs",
+    "watch",
     "base",
     "dream",
     "effort",
