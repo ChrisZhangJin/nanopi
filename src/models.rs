@@ -88,6 +88,11 @@ pub struct ModelTags<T> {
     /// Reference list price, USD per million output tokens.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub price_out: Option<f32>,
+    /// Reference list price of cached input tokens (cache hits), USD per
+    /// million. Absent when unknown: cached input is then charged at
+    /// `price_in`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price_cache_in: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tags: Option<T>,
 }
@@ -105,6 +110,7 @@ impl Tags {
         max_output: None,
         price_in: None,
         price_out: None,
+        price_cache_in: None,
         tags: None,
     };
 }
@@ -651,6 +657,7 @@ const BUILTIN_MODELS: &[ModelInfo] = &[
         metadata: Tags {
             price_in: Some(0.034),
             price_out: Some(0.6),
+            price_cache_in: Some(0.0165),
             ..TOOLS
         },
     },
@@ -1721,6 +1728,7 @@ const BUILTIN_MODELS: &[ModelInfo] = &[
         metadata: Tags {
             price_in: Some(0.07),
             price_out: Some(0.28),
+            price_cache_in: Some(0.003),
             ..TOOLS
         },
     },

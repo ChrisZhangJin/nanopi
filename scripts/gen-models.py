@@ -216,6 +216,15 @@ PRICES = {
     "qwen3.8-omni-flash": (0.1111, 0.375),
 }
 
+# Cached-input (cache hit) list price, USD per million tokens. Written into
+# `price_cache_in`; models absent here carry none (cached input is then
+# charged at the full input price).
+# cache price: modelbank.ai, fetched 2026-12-20
+CACHE_PRICES = {
+    "hy4-flash": 0.003,
+    "deepseek-v4.1-flash-1214": 0.0165,
+}
+
 BEGIN = "// BEGIN GENERATED MODELS"
 END = "// END GENERATED MODELS"
 
@@ -298,7 +307,8 @@ def main():
         base = metadata.get(mid, "Tags::EMPTY")
         if mid in PRICES:
             pin, pout = PRICES[mid]
-            base = f"Tags {{ price_in: Some({pin!r}), price_out: Some({pout!r}), ..{base} }}"
+            cache = f" price_cache_in: Some({CACHE_PRICES[mid]!r})," if mid in CACHE_PRICES else ""
+            base = f"Tags {{ price_in: Some({pin!r}), price_out: Some({pout!r}),{cache} ..{base} }}"
         body.append("    ModelInfo {")
         body.append(f'        id: "{mid}",')
         body.append(f'        vendor: "{vendor}",')

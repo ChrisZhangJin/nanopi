@@ -27,6 +27,7 @@ fn worker_roster_shows_success_column() {
         avg_turns: 0.0,
         avg_tokens: 0.0,
         avg_duration_ms: 0.0,
+        avg_cache_input: 0.0,
     };
     let t = worker_roster_table(&r, "default", &[row]);
     assert!(

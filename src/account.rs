@@ -174,6 +174,10 @@ pub struct ModelSettings {
     pub price_in: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub price_out: Option<f32>,
+    /// Manual price of cached input tokens, USD per million; unset = the
+    /// catalogue cache price (if any), else cached input costs `price_in`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price_cache_in: Option<f32>,
 }
 
 impl ModelSettings {
@@ -196,12 +200,17 @@ impl ModelSettings {
             && self.tags.is_empty()
             && self.price_in.is_none()
             && self.price_out.is_none()
+            && self.price_cache_in.is_none()
     }
     fn validate(&self) -> Result<(), String> {
         if !BALANCE_PERIODS.contains(&self.period()) {
             return Err("invalid period: expected day, week, month or total".into());
         }
-        for (name, v) in [("price_in", self.price_in), ("price_out", self.price_out)] {
+        for (name, v) in [
+            ("price_in", self.price_in),
+            ("price_out", self.price_out),
+            ("price_cache_in", self.price_cache_in),
+        ] {
             if v.is_some_and(|p| !p.is_finite() || p < 0.0) {
                 return Err(format!(
                     "invalid {name}: expected a price in USD per million tokens >= 0"
@@ -1048,22 +1057,58 @@ impl AccountStore {
     /// catalogue price. Other keys and comments are kept. Fails on a
     /// negative or non-finite price; a partial price (only one side) is
     /// stored as written — routing uses a price only when both sides exist.
+    ///
+    /// `None` also removes `price_cache_in`; `Some` leaves the manual
+    /// cache price alone (see [`Self::set_model_prices`]).
     pub fn set_model_price(
         home: &Path,
         id: &str,
         model: &str,
         price: Option<(f32, f32)>,
     ) -> Result<(), String> {
+        let cache = price.is_none().then_some(None);
+        Self::write_model_prices(home, id, model, price, cache)
+    }
+
+    /// [`Self::set_model_price`] with the cached-input price: `Some((in,
+    /// out, cache))` writes all three (`cache = None` removes
+    /// `price_cache_in`), `None` clears all three.
+    pub fn set_model_prices(
+        home: &Path,
+        id: &str,
+        model: &str,
+        price: Option<(f32, f32, Option<f32>)>,
+    ) -> Result<(), String> {
+        Self::write_model_prices(
+            home,
+            id,
+            model,
+            price.map(|(i, o, _)| (i, o)),
+            Some(price.and_then(|(_, _, c)| c)),
+        )
+    }
+
+    /// `cache`: `None` = leave `price_cache_in` untouched, `Some(v)` = set
+    /// (or remove, for `Some(None)`) it.
+    fn write_model_prices(
+        home: &Path,
+        id: &str,
+        model: &str,
+        price: Option<(f32, f32)>,
+        cache: Option<Option<f32>>,
+    ) -> Result<(), String> {
         use toml_edit::{Item, Table, Value};
         validate_id(id)?;
         if model.trim().is_empty() || model.chars().any(char::is_control) {
             return Err("expected a model id".into());
         }
-        if let Some((pin, pout)) = price {
-            if !pin.is_finite() || !pout.is_finite() || pin < 0.0 || pout < 0.0 {
-                return Err("invalid price: expected USD per million tokens >= 0".into());
-            }
+        let bad = |v: f32| !v.is_finite() || v < 0.0;
+        if price.is_some_and(|(pin, pout)| bad(pin) || bad(pout))
+            || cache.flatten().is_some_and(bad)
+        {
+            return Err("invalid price: expected USD per million tokens >= 0".into());
         }
+        let writes = price.is_some() || cache.flatten().is_some();
         Self::edit_in(home, |doc| {
             let account = doc
                 .get_mut("accounts")
@@ -1072,7 +1117,7 @@ impl AccountStore {
                 .and_then(Item::as_table_like_mut)
                 .ok_or("unknown account")?;
             if !account.contains_key("models") {
-                if price.is_none() {
+                if !writes {
                     return Ok(Vec::new());
                 }
                 let mut t = Table::new();
@@ -1084,7 +1129,7 @@ impl AccountStore {
                 .and_then(Item::as_table_like_mut)
                 .ok_or("invalid models table")?;
             if !models.contains_key(model) {
-                if price.is_none() {
+                if !writes {
                     return Ok(Vec::new());
                 }
                 models.insert(model, Item::Table(Table::new()));
@@ -1097,6 +1142,9 @@ impl AccountStore {
             let value = |v: f32| Value::from((f64::from(v) * 1000.0).round() / 1000.0);
             set_toml_key(entry, "price_in", Some(price.map(|(pin, _)| value(pin))));
             set_toml_key(entry, "price_out", Some(price.map(|(_, pout)| value(pout))));
+            if let Some(c) = cache {
+                set_toml_key(entry, "price_cache_in", Some(c.map(value)));
+            }
             if entry.is_empty() {
                 models.remove(model);
             }

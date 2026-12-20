@@ -111,6 +111,7 @@ fn agg(
         avg_turns: 0.0,
         avg_tokens: 0.0,
         avg_duration_ms: 0.0,
+        avg_cache_input: 0.0,
     }
 }
 

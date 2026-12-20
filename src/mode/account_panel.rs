@@ -69,8 +69,12 @@ pub(crate) struct ModelRow {
     /// Effective price (USD per million tokens) and where it came from
     /// (design §12.8); `None` when no source prices this model.
     pub price: Option<(crate::worker_routing::PriceSource, (f32, f32))>,
+    /// Effective cached-input price (USD/Mtok); `None` = unknown.
+    pub price_cache: Option<f32>,
     /// The manual override itself, when both sides are set.
     pub manual_price: Option<(f32, f32)>,
+    /// The manual cached-input price, when set.
+    pub manual_cache: Option<f32>,
 }
 
 /// Preference-tag edit of one model row: type a tag or pick a known
@@ -96,8 +100,8 @@ pub(crate) struct ModelEdit {
 }
 
 /// Inline price edit of one model row (design §12.8): `input` is
-/// "<price_in> <price_out>" in USD per million tokens; an empty input on
-/// Enter clears the override.
+/// "<price_in> <price_out> [<price_cache_in>]" in USD per million tokens;
+/// an empty input on Enter clears the override.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PriceEdit {
     pub model: String,
@@ -539,10 +543,10 @@ impl AccountPanel {
         &self,
         account: &str,
         model: &str,
-    ) -> Option<(crate::worker_routing::PriceSource, (f32, f32))> {
+    ) -> Option<(crate::worker_routing::PriceSource, (f32, f32), Option<f32>)> {
         let m = crate::worker_routing::catalogue_model(account, model);
         crate::worker_routing::model_price_of(&self.store, &m)
-            .map(|(src, (i, o))| (src, (i as f32, o as f32)))
+            .map(|(src, (i, o), c)| (src, (i as f32, o as f32), c.map(|c| c as f32)))
     }
 
     /// Chat models of the selected account (discovery snapshot, plus any
@@ -588,14 +592,17 @@ impl AccountPanel {
                     .as_ref()
                     .and_then(|db| db.usage_since_model(&id, &m, &since).ok())
                     .map_or(0, |t| t.input.saturating_add(t.output));
+                let price = self.price_for(&id, &m);
                 ModelRow {
                     enabled: s.is_enabled(),
                     token_limit: s.token_limit(),
                     period: s.period().to_owned(),
                     used,
                     tags: s.tags.clone(),
-                    price: self.price_for(&id, &m),
+                    price_cache: price.and_then(|(_, _, c)| c),
+                    price: price.map(|(src, p, _)| (src, p)),
                     manual_price: s.price_in.zip(s.price_out),
+                    manual_cache: s.price_cache_in,
                     id: m,
                 }
             })
@@ -763,8 +770,8 @@ impl AccountPanel {
         ev
     }
 
-    /// Save the price edit (design §12.8): "<price_in> <price_out>" in
-    /// USD per million tokens, both required; an empty input clears the
+    /// Save the price edit (design §12.8): "<price_in> <price_out>
+    /// [<price_cache_in>]" in USD per million tokens, the first two required; an empty input clears the
     /// override so the catalogue price applies again. Written to the
     /// account's `ModelSettings`, so the next dispatch routes on it.
     fn save_price(&mut self) -> PanelEvent {
@@ -778,16 +785,15 @@ impl AccountPanel {
             Ok(None)
         } else {
             let parts: Vec<&str> = e.input.split_whitespace().collect();
-            match parts.as_slice() {
-                [a, b] => match (a.parse::<f32>(), b.parse::<f32>()) {
-                    (Ok(pin), Ok(pout))
-                        if pin.is_finite() && pout.is_finite() && pin >= 0.0 && pout >= 0.0 =>
-                    {
-                        Ok(Some((pin, pout)))
-                    }
-                    _ => Err("expected two prices in USD/Mtok, e.g. 0.3 1.2".to_string()),
-                },
-                _ => Err("expected two prices in USD/Mtok, e.g. 0.3 1.2".to_string()),
+            let msg = "expected \"in out [cache]\" prices in USD/Mtok, e.g. 0.3 1.2 0.03";
+            let nums: Vec<Option<f32>> = parts
+                .iter()
+                .map(|p| p.parse::<f32>().ok().filter(|v| v.is_finite() && *v >= 0.0))
+                .collect();
+            match nums.as_slice() {
+                [Some(pin), Some(pout)] => Ok(Some((*pin, *pout, None))),
+                [Some(pin), Some(pout), Some(pc)] => Ok(Some((*pin, *pout, Some(*pc)))),
+                _ => Err(msg.to_string()),
             }
         };
         let price = match parsed {
@@ -797,10 +803,11 @@ impl AccountPanel {
                 return PanelEvent::None;
             }
         };
-        let r = AccountStore::set_model_price(&self.home, &id, &e.model, price);
+        let r = AccountStore::set_model_prices(&self.home, &id, &e.model, price);
         let note = match price {
-            Some((i, o)) => {
-                format!("{}: price {i} in / {o} out USD/Mtok", e.model)
+            Some((i, o, c)) => {
+                let cache = c.map_or(String::new(), |c| format!(" / {c} cache"));
+                format!("{}: price {i} in / {o} out{cache} USD/Mtok", e.model)
             }
             None => format!("{}: price cleared (catalogue price applies)", e.model),
         };
@@ -1016,7 +1023,10 @@ impl AccountPanel {
                     model: m.id.clone(),
                     input: m
                         .manual_price
-                        .map_or_else(String::new, |(i, o)| format!("{i} {o}")),
+                        .map_or_else(String::new, |(i, o)| match m.manual_cache {
+                            Some(c) => format!("{i} {o} {c}"),
+                            None => format!("{i} {o}"),
+                        }),
                 });
                 self.error = None;
             }
@@ -1211,7 +1221,7 @@ impl AccountPanel {
             if self.error.is_some() {
                 return "fix the prices and press Enter to retry · Esc cancel the edit";
             }
-            return "type \"in out\" USD per Mtok · empty Enter clears · Enter save · Esc cancel";
+            return "type \"in out [cache]\" USD per Mtok · empty Enter clears · Enter save · Esc cancel";
         }
         if self.edit.is_some() {
             if self.error.is_some() {
@@ -1588,7 +1598,10 @@ impl AccountPanel {
                     let s = format!("{v:.4}");
                     s.trim_end_matches('0').trim_end_matches('.').to_string()
                 };
-                format!("{} in / {} out USD/Mtok", f(p.0), f(p.1))
+                match m.price_cache {
+                    Some(c) => format!("{} in / {} out / {} cache USD/Mtok", f(p.0), f(p.1), f(c)),
+                    None => format!("{} in / {} out USD/Mtok", f(p.0), f(p.1)),
+                }
             };
             let mut price = vec![Span::raw("  Price: ")];
             let price_edit = self.price_edit.as_ref().filter(|e| e.model == m.id);

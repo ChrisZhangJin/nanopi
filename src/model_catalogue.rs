@@ -161,6 +161,10 @@ fn merge_parts(
                             .price_out
                             .filter(|v| v.is_finite() && *v >= 0.0)
                             .or(previous.price_out),
+                        price_cache_in: fields
+                            .price_cache_in
+                            .filter(|v| v.is_finite() && *v >= 0.0)
+                            .or(previous.price_cache_in),
                         tags: tags.or(previous.tags),
                     },
                 },
@@ -189,6 +193,7 @@ fn to_owned(models: &[ModelInfo]) -> Vec<OwnedModel> {
                 max_output: m.metadata.max_output,
                 price_in: m.metadata.price_in,
                 price_out: m.metadata.price_out,
+                price_cache_in: m.metadata.price_cache_in,
                 tags: m
                     .metadata
                     .tags

@@ -459,6 +459,8 @@ fn cand(id: &str, prior: f64, s: f64, f: f64, cost: f64) -> CandidateInput {
         n: (s + f) as u32,
         cost_score: Some(cost),
         price: None,
+        price_cache_in: None,
+        cache_share: None,
         mean_tokens: None,
         mean_ms: None,
         load: 0.0,
@@ -1112,7 +1114,204 @@ fn priced_cost_uses_measured_tokens_and_the_output_share() {
     let s = score_candidates(WorkPreference::Economy, &[a, b], 0.0, &mut seeded(12));
     assert_eq!(order(&s), ["terse", "chatty"]);
     // 10k tokens: 8.5k in × $2 + 1.5k out × $10 = $0.032
-    assert!((priced_cost((2.0, 10.0), 10_000.0) - 0.032).abs() < 1e-9);
+    assert!((priced_cost((2.0, 10.0), None, None, 10_000.0) - 0.032).abs() < 1e-9);
+}
+
+/// Cached input at the cache price: 10k tokens, 8.5k input of which 50 %
+/// are cache hits. Without a cache price, or without a share, the
+/// estimate is exactly the old one.
+#[test]
+fn priced_cost_charges_the_cached_share_at_the_cache_price() {
+    let old = priced_cost((2.0, 10.0), None, None, 10_000.0);
+    assert!((old - 0.032).abs() < 1e-9);
+    // 4.25k in × $2 + 4.25k cached × $0.2 + 1.5k out × $10 = $0.02435
+    let with = priced_cost((2.0, 10.0), Some(0.2), Some(0.5), 10_000.0);
+    assert!((with - 0.02435).abs() < 1e-9, "{with}");
+    // A share but no cache price, or a cache price but no share: unchanged.
+    assert_eq!(priced_cost((2.0, 10.0), None, Some(0.5), 10_000.0), old);
+    assert_eq!(priced_cost((2.0, 10.0), Some(0.2), None, 10_000.0), old);
+    assert_eq!(
+        priced_cost((2.0, 10.0), Some(0.2), Some(0.0), 10_000.0),
+        old
+    );
+    // The share is clamped at 0.95.
+    let capped = priced_cost((2.0, 10.0), Some(0.0), Some(5.0), 10_000.0);
+    assert!((capped - (8_500.0 * 0.05 * 2.0 + 15_000.0) / 1e6).abs() < 1e-9);
+    // And it decides the Economy order: the cache-priced model wins.
+    let mut a = priced(cand("cheap-cache", 0.7, 6.0, 2.0, 3.0), 1.0, 5.0);
+    a.mean_tokens = Some(100_000.0);
+    a.price_cache_in = Some(0.01);
+    a.cache_share = Some(0.9);
+    let mut b = priced(cand("plain", 0.7, 6.0, 2.0, 3.0), 0.5, 5.0);
+    b.mean_tokens = Some(100_000.0);
+    let s = score_candidates(WorkPreference::Economy, &[b, a], 0.0, &mut seeded(31));
+    assert_eq!(order(&s), ["cheap-cache", "plain"]);
+}
+
+/// The cache share and the cache price reach the estimate through
+/// `score_tagged`: share = avg cache_input / avg tokens of the outcome row;
+/// no row = no share = the old estimate.
+#[test]
+fn cache_share_comes_from_the_outcome_row() {
+    let (home, store, cfg, ep) = fixture();
+    // `gpt-5.4`: 2.5 in / 15 out built-in; give it a manual cache price.
+    crate::account::AccountStore::set_model_prices(
+        home.path(),
+        "alpha",
+        "gpt-5.4",
+        Some((2.5, 15.0, Some(0.25))),
+    )
+    .unwrap();
+    let store2 = AccountStore::load_in(home.path()).unwrap();
+    drop(store);
+    let r = WorkerRouting::new(home.path(), store2, &cfg, &ep).unwrap();
+    let roster = r.models.iter().find(|m| m.id == "alpha/gpt-5.4").unwrap();
+    let est = |rows: &[crate::stats::outcome::OutcomeAgg]| {
+        r.score_tagged(
+            &[roster],
+            Difficulty::Easy,
+            &BTreeMap::new(),
+            rows,
+            None,
+            &BTreeMap::new(),
+            |_| 0.0,
+        )
+        .remove(0)
+        .est_cost
+        .unwrap()
+    };
+    let row = |tokens: f64, cache: f64| crate::stats::outcome::OutcomeAgg {
+        account: "alpha".into(),
+        model: "gpt-5.4".into(),
+        difficulty: "easy".into(),
+        w_succ: 5.0,
+        w_fail: 1.0,
+        n: 6,
+        avg_turns: 3.0,
+        avg_tokens: tokens,
+        avg_duration_ms: 60_000.0,
+        avg_cache_input: cache,
+    };
+    let none = est(&[]);
+    // No cache hits in the row: exactly the old formula on 2M tokens.
+    let t = 2_000_000.0;
+    let plain = priced_cost((2.5, 15.0), None, None, t);
+    assert!((est(&[row(t, 0.0)]) - plain).abs() < 1e-12);
+    // 90 % cached.
+    let cached = est(&[row(t, 1_800_000.0)]);
+    let expected = priced_cost((2.5, 15.0), Some(0.25), Some(0.9), t);
+    assert!((cached - expected).abs() < 1e-12, "{cached} vs {expected}");
+    assert!(cached < plain);
+    // The share is clamped: cache_input above tokens reads as 0.95.
+    let over = est(&[row(t, 5.0 * t)]);
+    assert!((over - priced_cost((2.5, 15.0), Some(0.25), Some(0.95), t)).abs() < 1e-12);
+    // Cache hits of another difficulty do not leak in.
+    let mut other = row(t, 1_800_000.0);
+    other.difficulty = "hard".into();
+    assert!((est(&[other]) - none).abs() < 1e-12);
+}
+
+/// `cache_share_of` clamps and never invents a share.
+#[test]
+fn cache_share_is_clamped_and_zero_without_data() {
+    assert_eq!(cache_share_of(900.0, 1000.0), 0.9);
+    assert_eq!(cache_share_of(2000.0, 1000.0), CACHE_SHARE_MAX);
+    assert_eq!(cache_share_of(-5.0, 1000.0), 0.0);
+    assert_eq!(cache_share_of(5.0, 0.0), 0.0);
+    assert_eq!(cache_share_of(f64::NAN, 1000.0), 0.0);
+}
+
+/// A manual price wins over the catalogue for the cache price too; a
+/// manual in/out without a cache price still takes the built-in cache
+/// price of the same model; `set_model_price(None)` clears everything.
+#[test]
+fn manual_cache_price_wins_and_falls_back_to_the_catalogue() {
+    let (home, store, cfg, ep) = fixture();
+    let m = catalogue_model("alpha", "hy4-flash");
+    let r = WorkerRouting::new(home.path(), store, &cfg, &ep).unwrap();
+    let (src, price, cache) = r.model_price(&m).unwrap();
+    assert!(src == PriceSource::Builtin || src == PriceSource::ModelsJson);
+    assert_eq!(price, (f64::from(0.07f32), f64::from(0.28f32)));
+    assert_eq!(cache, Some(f64::from(0.003f32)));
+    let reload = |home: &std::path::Path| {
+        WorkerRouting::new(home, AccountStore::load_in(home).unwrap(), &cfg, &ep).unwrap()
+    };
+    // Manual in/out + manual cache: all manual.
+    crate::account::AccountStore::set_model_prices(
+        home.path(),
+        "alpha",
+        "hy4-flash",
+        Some((1.0, 2.0, Some(0.5))),
+    )
+    .unwrap();
+    assert_eq!(
+        reload(home.path()).model_price(&m),
+        Some((PriceSource::Manual, (1.0, 2.0), Some(0.5)))
+    );
+    // Manual in/out only: the catalogue cache price is kept.
+    crate::account::AccountStore::set_model_prices(
+        home.path(),
+        "alpha",
+        "hy4-flash",
+        Some((1.0, 2.0, None)),
+    )
+    .unwrap();
+    assert_eq!(
+        reload(home.path()).model_price(&m),
+        Some((PriceSource::Manual, (1.0, 2.0), Some(f64::from(0.003f32))))
+    );
+    // Clearing removes the manual price and falls back to the catalogue.
+    crate::account::AccountStore::set_model_price(home.path(), "alpha", "hy4-flash", None).unwrap();
+    let after = reload(home.path()).model_price(&m).unwrap();
+    assert_eq!(after.1, (f64::from(0.07f32), f64::from(0.28f32)));
+    assert_eq!(after.2, Some(f64::from(0.003f32)));
+}
+
+/// The two catalogue cache prices (modelbank.ai, 2026-12-20) resolve
+/// through `model_price_of`; models without one resolve to `None`.
+#[test]
+fn catalogue_cache_prices_for_hy4_flash_and_deepseek_flash() {
+    let (home, store, cfg, ep) = fixture();
+    let r = WorkerRouting::new(home.path(), store, &cfg, &ep).unwrap();
+    let cache = |model: &str| r.model_price(&catalogue_model("alpha", model)).unwrap().2;
+    assert_eq!(cache("hy4-flash"), Some(f64::from(0.003f32)));
+    assert_eq!(
+        cache("deepseek-v4.1-flash-1214"),
+        Some(f64::from(0.0165f32))
+    );
+    assert_eq!(cache("tencent/hy4-flash"), Some(f64::from(0.003f32)));
+    assert_eq!(cache("gpt-5.4"), None);
+    let b = |id: &str| {
+        crate::models::builtin()
+            .iter()
+            .find(|c| c.id == id)
+            .unwrap()
+            .metadata
+            .price_cache_in
+    };
+    assert_eq!(b("hy4-flash"), Some(0.003));
+    assert_eq!(b("deepseek-v4.1-flash-1214"), Some(0.0165));
+    assert_eq!(b("gpt-5.4"), None);
+}
+
+/// A cache share or cache price never makes an unpriced, unscored
+/// candidate's cost known: penalty stays 0 (c44fa82).
+#[test]
+fn unknown_cost_stays_penalty_free_with_cache_data() {
+    let mut a = priced(cand("known", 0.7, 6.0, 2.0, 3.0), 0.14, 0.28);
+    a.mean_tokens = Some(1_000_000.0);
+    a.price_cache_in = Some(0.01);
+    a.cache_share = Some(0.9);
+    let mut b = cand("unknown", 0.7, 6.0, 2.0, 3.0);
+    b.cost_score = None;
+    b.mean_tokens = Some(1_000_000.0);
+    b.price_cache_in = Some(0.001);
+    b.cache_share = Some(0.9);
+    let s = score_candidates(WorkPreference::Economy, &[a, b], 0.0, &mut seeded(41));
+    let u = s.iter().find(|x| x.id == "unknown").unwrap();
+    assert_eq!(u.cost, 0.0);
+    assert_eq!(u.est_cost, None);
+    assert!(!u.cost_known);
 }
 
 /// Without any price the old cost-score ordering is unchanged; a mix of
@@ -1175,7 +1374,7 @@ fn unknown_cost_is_never_guessed_at_three_dollars() {
     let m = g("mimo/mimo-v2.6-flash");
     assert_eq!(m.cost, 0.0, "{m:?}");
     assert!(m.cost_known);
-    let expected = priced_cost((0.14, 0.28), 1_000_000.0);
+    let expected = priced_cost((0.14, 0.28), None, None, 1_000_000.0);
     assert!((m.est_cost.unwrap() - expected).abs() < 1e-12, "{m:?}");
     // No pairwise "costlier" when either side's cost is unknown.
     for chosen in ["mimo/mimo-v2.6-flash", "tencent/hy4-flash"] {
@@ -1232,6 +1431,7 @@ fn routing_drops_test_and_unknown_outcome_identities() {
         avg_turns: 0.0,
         avg_tokens: 0.0,
         avg_duration_ms: 0.0,
+        avg_cache_input: 0.0,
     };
     let kept = routable_outcomes(vec![
         agg("fixture", "fake-model"),
@@ -1376,7 +1576,10 @@ fn manual_price_overrides_catalogue_and_clearing_falls_back() {
     // `gpt-5.4` is priced in the built-in table: 2.5 in / 15 out.
     let m = catalogue_model("alpha", "gpt-5.4");
     let r = WorkerRouting::new(home.path(), store.clone(), &cfg, &ep).unwrap();
-    assert_eq!(r.model_price(&m), Some((PriceSource::Builtin, (2.5, 15.0))));
+    assert_eq!(
+        r.model_price(&m),
+        Some((PriceSource::Builtin, (2.5, 15.0), None))
+    );
     // A manual override wins and the score takes it at once.
     crate::account::AccountStore::set_model_price(
         home.path(),
@@ -1387,7 +1590,10 @@ fn manual_price_overrides_catalogue_and_clearing_falls_back() {
     .unwrap();
     let store = AccountStore::load_in(home.path()).unwrap();
     let r = WorkerRouting::new(home.path(), store, &cfg, &ep).unwrap();
-    assert_eq!(r.model_price(&m), Some((PriceSource::Manual, (9.0, 9.0))));
+    assert_eq!(
+        r.model_price(&m),
+        Some((PriceSource::Manual, (9.0, 9.0), None))
+    );
     let roster = r.models.iter().find(|m| m.id == "alpha/gpt-5.4").unwrap();
     let s = r
         .score_tagged(
@@ -1409,7 +1615,10 @@ fn manual_price_overrides_catalogue_and_clearing_falls_back() {
     crate::account::AccountStore::set_model_price(home.path(), "alpha", "gpt-5.4", None).unwrap();
     let store = AccountStore::load_in(home.path()).unwrap();
     let r = WorkerRouting::new(home.path(), store, &cfg, &ep).unwrap();
-    assert_eq!(r.model_price(&m), Some((PriceSource::Builtin, (2.5, 15.0))));
+    assert_eq!(
+        r.model_price(&m),
+        Some((PriceSource::Builtin, (2.5, 15.0), None))
+    );
     // A models.json-style entry that only changes the price reads as
     // `models.json`, not `builtin`.
     let replaced: &'static [ModelInfo] = Box::leak(
@@ -1444,7 +1653,7 @@ fn manual_price_overrides_catalogue_and_clearing_falls_back() {
         .iter()
         .find(|c| c.id == "gpt-5.4")
         .and_then(|c| c.metadata.price_in.zip(c.metadata.price_out));
-    let r_price = r.model_price(&m).map(|(_, p)| p);
+    let r_price = r.model_price(&m).map(|(_, p, _)| p);
     if installed_price != builtin_price {
         assert_eq!(r.model_price(&m).unwrap().0, PriceSource::ModelsJson);
         assert_eq!(
@@ -1476,7 +1685,7 @@ fn model_price_resolves_vendor_prefixed_ids() {
     let prefixed = catalogue_model("beta", "anthropic/claude-opus-5-5");
     let expected = crate::models::lookup("claude-opus-5-5")
         .and_then(|e| e.metadata.price_in.zip(e.metadata.price_out))
-        .map(|(i, o)| (PriceSource::Builtin, (f64::from(i), f64::from(o))))
+        .map(|(i, o)| (PriceSource::Builtin, (f64::from(i), f64::from(o)), None))
         .expect("claude-opus-5-5 is priced in the built-in table");
     assert_eq!(r.model_price(&bare), Some(expected));
     assert_eq!(r.model_price(&prefixed), Some(expected));
@@ -1499,7 +1708,7 @@ fn model_price_resolves_vendor_prefixed_ids() {
     let r = WorkerRouting::new(home.path(), store, &cfg, &ep).unwrap();
     assert_eq!(
         r.model_price(&prefixed),
-        Some((PriceSource::Manual, (7.0, 8.0)))
+        Some((PriceSource::Manual, (7.0, 8.0), None))
     );
     // An id with no fallback match still reads None.
     let unknown = catalogue_model("beta", "office/org-totally-unknown");
@@ -1549,7 +1758,7 @@ fn model_price_installed_same_price_as_builtin_labels_builtin() {
             .expect("claude-opus-5-5 is priced in the built-in table");
         assert_eq!(
             r.model_price(&m),
-            Some((PriceSource::Builtin, (f64::from(i), f64::from(o))))
+            Some((PriceSource::Builtin, (f64::from(i), f64::from(o)), None))
         );
     }
 }

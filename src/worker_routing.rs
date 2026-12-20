@@ -34,6 +34,10 @@ pub enum PriceSource {
     Builtin,
 }
 
+/// [`model_price_of`]'s answer: where the price came from, `(input, output)`
+/// USD per million tokens, and the cached-input price when known.
+pub type ModelPrice = (PriceSource, (f64, f64), Option<f64>);
+
 impl PriceSource {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -521,7 +525,7 @@ impl WorkerRouting {
 
     /// The effective price of `m` and where it came from (design §12.8).
     /// See [`model_price_of`], which this delegates to.
-    pub fn model_price(&self, m: &WorkerModel) -> Option<(PriceSource, (f64, f64))> {
+    pub fn model_price(&self, m: &WorkerModel) -> Option<ModelPrice> {
         model_price_of(&self.store, m)
     }
 
@@ -555,12 +559,17 @@ impl WorkerRouting {
                 // the catalogue price the tags carry. Resolved per call —
                 // routing keeps no price cache — so a panel save is live
                 // for the next dispatch.
-                let price = self.model_price(m).map(|(_, price)| price).or_else(|| {
+                let resolved = self.model_price(m);
+                let price = resolved.map(|(_, price, _)| price).or_else(|| {
                     m.tags
                         .price_in
                         .zip(m.tags.price_out)
                         .map(|(i, o)| (f64::from(i), f64::from(o)))
                 });
+                let price_cache_in = resolved
+                    .and_then(|(_, _, cache)| cache)
+                    .or_else(|| m.tags.price_cache_in.map(f64::from))
+                    .filter(|v| v.is_finite() && *v >= 0.0);
                 CandidateInput {
                     id: m.id.clone(),
                     model: m.model.clone(),
@@ -570,6 +579,8 @@ impl WorkerRouting {
                     n: n.min(u32::MAX as u64) as u32,
                     cost_score: m.tags.cost.map(f64::from),
                     price,
+                    price_cache_in,
+                    cache_share: row.map(|o| cache_share_of(o.avg_cache_input, o.avg_tokens)),
                     mean_tokens: row.and_then(|o| measured(o.avg_tokens)),
                     mean_ms: row
                         .and_then(|o| measured(o.avg_duration_ms))
@@ -752,17 +763,34 @@ pub(crate) fn catalogue_model(account: &str, model: &str) -> WorkerModel {
 /// (`builtin`). `None` when no source knows a price for the model.
 /// Free of `WorkerRouting` so the `/account` panel can call it with just
 /// the account store; prices need no policy and read no files beyond it.
-pub fn model_price_of(store: &AccountStore, m: &WorkerModel) -> Option<(PriceSource, (f64, f64))> {
-    let manual = store
+///
+/// The third element is the cached-input price (USD/Mtok), resolved with
+/// the same precedence as in/out: the manual `price_cache_in`, or the
+/// `price_cache_in` of the catalogue entry that supplied in/out; when that
+/// source carries none, the built-in catalogue's cache price for the same
+/// model; `None` when nobody knows one (cached input then costs `price_in`).
+pub fn model_price_of(store: &AccountStore, m: &WorkerModel) -> Option<ModelPrice> {
+    let entry = crate::models::lookup(&m.model);
+    let builtin_cache = entry
+        .and_then(|e| crate::models::builtin().iter().find(|c| c.id == e.id))
+        .and_then(|c| c.metadata.price_cache_in);
+    let valid = |v: f32| v.is_finite() && v >= 0.0;
+    let settings = store
         .accounts()
         .get(&m.account)
-        .and_then(|a| a.model_settings(&m.model))
+        .and_then(|a| a.model_settings(&m.model));
+    let manual = settings
         .and_then(|s| s.price_in.zip(s.price_out))
-        .filter(|(i, o)| f64::from(*i) >= 0.0 && f64::from(*o) >= 0.0);
+        .filter(|(i, o)| valid(*i) && valid(*o));
     if let Some(price) = manual {
+        let cache = settings
+            .and_then(|s| s.price_cache_in)
+            .filter(|v| valid(*v))
+            .or(builtin_cache);
         return Some((
             PriceSource::Manual,
             (f64::from(price.0), f64::from(price.1)),
+            cache.map(f64::from),
         ));
     }
     // `lookup` (not exact `eq_ignore_ascii_case`) resolves the entry, so
@@ -771,20 +799,33 @@ pub fn model_price_of(store: &AccountStore, m: &WorkerModel) -> Option<(PriceSou
     // The full id is still tried first, so a catalogue entry that itself
     // contains `/` keeps winning.
     let resolved = |models: &'static [crate::models::ModelInfo]| {
-        crate::models::lookup(&m.model)
+        entry
             .and_then(|entry| models.iter().find(|c| c.id == entry.id))
-            .and_then(|c| c.metadata.price_in.zip(c.metadata.price_out))
-            .map(|(i, o)| (f64::from(i), f64::from(o)))
-            .filter(|(i, o)| i.is_finite() && o.is_finite() && *i >= 0.0 && *o >= 0.0)
+            .and_then(|c| {
+                c.metadata
+                    .price_in
+                    .zip(c.metadata.price_out)
+                    .map(|p| (p, c.metadata.price_cache_in))
+            })
+            .map(|((i, o), c)| {
+                (
+                    (f64::from(i), f64::from(o)),
+                    c.filter(|v| valid(*v)).map(f64::from),
+                )
+            })
+            .filter(|((i, o), _)| i.is_finite() && o.is_finite() && *i >= 0.0 && *o >= 0.0)
     };
     let (installed, builtin) = (
         resolved(crate::models::catalogue()),
         resolved(crate::models::builtin()),
     );
+    let builtin_cache = builtin_cache.filter(|v| valid(*v)).map(f64::from);
     match (installed, builtin) {
-        (Some(p), Some(b)) if p == b => Some((PriceSource::Builtin, p)),
-        (Some(p), _) => Some((PriceSource::ModelsJson, p)),
-        (None, Some(p)) => Some((PriceSource::Builtin, p)),
+        (Some((p, c)), Some((b, _))) if p == b => {
+            Some((PriceSource::Builtin, p, c.or(builtin_cache)))
+        }
+        (Some((p, c)), _) => Some((PriceSource::ModelsJson, p, c.or(builtin_cache))),
+        (None, Some((p, c))) => Some((PriceSource::Builtin, p, c)),
         (None, None) => None,
     }
 }
@@ -887,6 +928,13 @@ pub struct CandidateInput {
     /// `None` when the model has none (then `cost_score` stands in,
     /// when it exists).
     pub price: Option<(f64, f64)>,
+    /// Cached-input price, USD per million tokens; `None` = unknown, the
+    /// cached part of the input is then charged at `price`'s input side.
+    pub price_cache_in: Option<f64>,
+    /// Share of the task's tokens that were cache hits (`avg cache_input /
+    /// avg tokens` of the account/model/difficulty row, in 0..=0.95);
+    /// `None` when there is no such row.
+    pub cache_share: Option<f64>,
     pub mean_tokens: Option<f64>,
     pub mean_ms: Option<f64>,
     /// Running/queued workers on this model ÷ account concurrency, in [0,1].
@@ -1010,12 +1058,39 @@ fn cost_score_usd(score: f64) -> f64 {
     COST_SCORE_USD_PER_MTOK[i] * (1.0 - frac) + COST_SCORE_USD_PER_MTOK[i + 1] * frac
 }
 
-/// Estimated USD cost of the task on `c`: `price_in × input tokens +
-/// price_out × output tokens` over `tokens` total (split by
-/// [`OUTPUT_TOKEN_SHARE`]).
-fn priced_cost(price: (f64, f64), tokens: f64) -> f64 {
+/// Upper bound of the cached share of input tokens routing believes.
+pub const CACHE_SHARE_MAX: f64 = 0.95;
+
+/// Cached share of a task's input: `avg_cache_input / avg_tokens`, clamped
+/// to `0..=`[`CACHE_SHARE_MAX`]; 0 when either average is missing or
+/// not finite.
+pub(crate) fn cache_share_of(avg_cache_input: f64, avg_tokens: f64) -> f64 {
+    if avg_tokens.is_finite() && avg_tokens > 0.0 && avg_cache_input.is_finite() {
+        (avg_cache_input / avg_tokens).clamp(0.0, CACHE_SHARE_MAX)
+    } else {
+        0.0
+    }
+}
+
+/// Estimated USD cost of the task on `c`: over `tokens` total (split by
+/// [`OUTPUT_TOKEN_SHARE`]), input tokens cost `price_in`, except the
+/// `cache_share` of them, which cost `price_cache` when it is known
+/// (otherwise `price_in`, as does a missing share); output tokens cost
+/// `price_out`.
+fn priced_cost(
+    price: (f64, f64),
+    price_cache: Option<f64>,
+    cache_share: Option<f64>,
+    tokens: f64,
+) -> f64 {
     let (pin, pout) = price;
-    (pin * tokens * (1.0 - OUTPUT_TOKEN_SHARE) + pout * tokens * OUTPUT_TOKEN_SHARE) / 1e6
+    let input = tokens * (1.0 - OUTPUT_TOKEN_SHARE);
+    let share = cache_share.map_or(0.0, |s| s.clamp(0.0, CACHE_SHARE_MAX));
+    let input_cost = match price_cache {
+        Some(pc) if share > 0.0 => input * share * pc + input * (1.0 - share) * pin,
+        _ => pin * input,
+    };
+    (input_cost + pout * tokens * OUTPUT_TOKEN_SHARE) / 1e6
 }
 
 /// Score and order `inputs` (best first; ties by id), design §12:
@@ -1081,9 +1156,12 @@ pub fn score_candidates_with(
         .map(|c| {
             let tokens = c.mean_tokens.unwrap_or(avg_tokens);
             match (c.price, c.cost_score) {
-                (Some(price), _) => Some(priced_cost(price, tokens)),
+                (Some(price), _) => {
+                    Some(priced_cost(price, c.price_cache_in, c.cache_share, tokens))
+                }
                 (None, Some(score)) if any_priced => Some(
-                    priced_cost((cost_score_usd(score), 0.0), tokens) / (1.0 - OUTPUT_TOKEN_SHARE),
+                    priced_cost((cost_score_usd(score), 0.0), None, None, tokens)
+                        / (1.0 - OUTPUT_TOKEN_SHARE),
                 ),
                 (None, Some(score)) => Some(score * tokens),
                 (None, None) => None,

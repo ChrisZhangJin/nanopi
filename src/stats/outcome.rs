@@ -168,6 +168,9 @@ pub struct OutcomeAgg {
     pub avg_turns: f64,
     pub avg_tokens: f64,
     pub avg_duration_ms: f64,
+    /// Mean `cache_input` tokens over the same plausible rows as
+    /// `avg_tokens` (a share of it); 0 when none.
+    pub avg_cache_input: f64,
 }
 
 /// Where an outcome row's `(account, model)` came from, as far as the row
@@ -404,7 +407,7 @@ impl Store {
         half_life_days: f64,
     ) -> rusqlite::Result<Vec<OutcomeAgg>> {
         let mut stmt = self.conn.prepare(
-            "SELECT account, model, difficulty, at, score, turns, tokens, duration_ms
+            "SELECT account, model, difficulty, at, score, turns, tokens, duration_ms, cache_input
                  FROM dispatch_outcomes WHERE score IS NOT NULL
                  ORDER BY account, model, difficulty",
         )?;
@@ -420,15 +423,16 @@ impl Store {
         // `tokens > 0` and `0 < duration_ms <= MAX_PLAUSIBLE_DURATION_MS`.
         // Broken rows keep their success weight but never skew the averages
         // routing reads (`measured` treats a 0 average as "no data").
-        let mut sums = (0.0f64, 0.0f64, 0.0f64);
+        let mut sums = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
         let mut plausible = 0.0f64;
-        let finish = |agg: &mut OutcomeAgg, s: (f64, f64, f64), k: f64| {
+        let finish = |agg: &mut OutcomeAgg, s: (f64, f64, f64, f64), k: f64| {
             // With no plausible row k is 0: leave the averages at 0 so
             // routing falls back instead of using a poisoned mean.
             let d = if k > 0.0 { k } else { 1.0 };
             agg.avg_turns = s.0 / d;
             agg.avg_tokens = s.1 / d;
             agg.avg_duration_ms = s.2 / d;
+            agg.avg_cache_input = s.3 / d;
         };
         while let Some(r) = rows.next()? {
             let (account, model, difficulty): (String, String, String) =
@@ -436,7 +440,7 @@ impl Store {
             let at: i64 = r.get(3)?;
             let score = r.get::<_, f64>(4)?.clamp(0.0, 1.0);
             let num = |i: usize| r.get::<_, i64>(i).map(|v| v.max(0) as f64);
-            let (turns, tokens, dur) = (num(5)?, num(6)?, num(7)?);
+            let (turns, tokens, dur, cache) = (num(5)?, num(6)?, num(7)?, num(8)?);
             let same = out.last().is_some_and(|a| {
                 a.account == account && a.model == model && a.difficulty == difficulty
             });
@@ -444,7 +448,7 @@ impl Store {
                 if let Some(prev) = out.last_mut() {
                     finish(prev, sums, plausible);
                 }
-                sums = (0.0, 0.0, 0.0);
+                sums = (0.0, 0.0, 0.0, 0.0);
                 plausible = 0.0;
                 out.push(OutcomeAgg {
                     account,
@@ -456,6 +460,7 @@ impl Store {
                     avg_turns: 0.0,
                     avg_tokens: 0.0,
                     avg_duration_ms: 0.0,
+                    avg_cache_input: 0.0,
                 });
             }
             let age_days = (now_ms.saturating_sub(at)).max(0) as f64 / DAY_MS;
@@ -472,6 +477,7 @@ impl Store {
                 sums.0 += turns;
                 sums.1 += tokens;
                 sums.2 += dur;
+                sums.3 += cache;
             }
         }
         if let Some(last) = out.last_mut() {

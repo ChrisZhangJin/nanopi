@@ -475,6 +475,7 @@ fn outcome_stats_columns_stay_aligned() {
         avg_turns: 12.5,
         avg_tokens: 1_234_567.0,
         avg_duration_ms: 7_200_000.0,
+        avg_cache_input: 0.0,
     };
     let long = format!("vendor/{}", "very-long-model-name-".repeat(4));
     let out = format_outcome_stats(
@@ -849,4 +850,33 @@ fn outcomes_command_prints_its_output_once() {
             .any(|l| l.contains("unknown") || l.contains("(inherit)")),
         "{out:?}"
     );
+}
+
+/// `avg_cache_input` averages `cache_input` over the same plausible rows
+/// as `avg_tokens`; implausible rows (no tokens, over 6 h) stay out.
+#[test]
+fn outcome_stats_average_cache_input_over_plausible_rows() {
+    let _home = crate::TempNanopiHome::new();
+    let mut s = Store::open_default().unwrap();
+    let mut a = row("r", "a1", "m1", "easy", NOW, Some(1.0));
+    a.tokens = 2000;
+    a.cache_input = 1500;
+    s.record_outcome(&a).unwrap();
+    let mut b = row("r", "a2", "m1", "easy", NOW, Some(1.0));
+    b.tokens = 1000;
+    b.cache_input = 500;
+    s.record_outcome(&b).unwrap();
+    let mut stuck = row("r", "a3", "m1", "easy", NOW, Some(0.0));
+    stuck.tokens = 0;
+    stuck.cache_input = 9_000_000;
+    s.record_outcome(&stuck).unwrap();
+    let mut long = row("r", "a4", "m1", "easy", NOW, Some(1.0));
+    long.duration_ms = MAX_PLAUSIBLE_DURATION_MS as u64 + 1;
+    long.cache_input = 9_000_000;
+    s.record_outcome(&long).unwrap();
+    let aggs = s.outcome_stats(NOW, OUTCOME_HALF_LIFE_DAYS).unwrap();
+    let agg = aggs.iter().find(|a| a.model == "m1").expect("group");
+    assert_eq!(agg.n, 4);
+    assert!((agg.avg_tokens - 1500.0).abs() < 1e-9);
+    assert!((agg.avg_cache_input - 1000.0).abs() < 1e-9, "{agg:?}");
 }

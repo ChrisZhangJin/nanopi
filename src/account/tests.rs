@@ -375,6 +375,7 @@ fn set_model_settings_edits_and_prunes_default_tables() {
             tags: Vec::new(),
             price_in: None,
             price_out: None,
+            price_cache_in: None,
         }
     );
     // None leaves fields alone; defaults remove keys.
@@ -390,6 +391,7 @@ fn set_model_settings_edits_and_prunes_default_tables() {
             tags: Vec::new(),
             price_in: None,
             price_out: None,
+            price_cache_in: None,
         }
     );
     // All defaults: the model table (and the empty models table) disappear.
@@ -491,4 +493,35 @@ fn set_model_price_writes_clears_and_stays_back_compatible() {
     );
     // Unknown account is refused.
     assert!(AccountStore::set_model_price(h.path(), "nope", m, Some((1.0, 1.0))).is_err());
+}
+
+/// `set_model_prices` writes/clears `price_cache_in`; `set_model_price`
+/// leaves it alone when setting and removes it when clearing.
+#[test]
+fn set_model_prices_writes_and_clears_the_cache_price() {
+    let h = tempfile::tempdir().unwrap();
+    let body = "[accounts.glm]\nbase_url = \"https://g.example/v1\"\nkey_env = \"G\"\n";
+    std::fs::write(h.path().join(FILE_NAME), body).unwrap();
+    let m = "glm-5";
+    let get = || {
+        AccountStore::load_in(h.path()).unwrap().accounts()["glm"]
+            .model_settings(m)
+            .cloned()
+    };
+    AccountStore::set_model_prices(h.path(), "glm", m, Some((1.0, 2.0, Some(0.25)))).unwrap();
+    let ms = get().unwrap();
+    assert_eq!(
+        (ms.price_in, ms.price_out, ms.price_cache_in),
+        (Some(1.0), Some(2.0), Some(0.25))
+    );
+    AccountStore::set_model_price(h.path(), "glm", m, Some((3.0, 4.0))).unwrap();
+    assert_eq!(get().unwrap().price_cache_in, Some(0.25));
+    AccountStore::set_model_prices(h.path(), "glm", m, Some((3.0, 4.0, None))).unwrap();
+    assert_eq!(get().unwrap().price_cache_in, None);
+    AccountStore::set_model_prices(h.path(), "glm", m, Some((3.0, 4.0, Some(0.5)))).unwrap();
+    AccountStore::set_model_price(h.path(), "glm", m, None).unwrap();
+    assert!(get().is_none(), "all price keys gone, empty table removed");
+    assert!(
+        AccountStore::set_model_prices(h.path(), "glm", m, Some((1.0, 1.0, Some(-1.0)))).is_err()
+    );
 }

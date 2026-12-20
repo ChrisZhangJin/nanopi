@@ -23,6 +23,7 @@ fn preferences_describe_scoring_and_metrics_show_success() {
         avg_turns: 0.0,
         avg_tokens: 0.0,
         avg_duration_ms: 0.0,
+        avg_cache_input: 0.0,
     };
     let e = e.with_outcomes(&[row("easy", 6.0, 0.0, 6), row("medium", 2.0, 2.0, 4)]);
     let p =
