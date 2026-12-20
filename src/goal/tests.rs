@@ -755,6 +755,73 @@ async fn the_interview_confirms_only_after_an_explicit_start() {
 }
 
 #[tokio::test]
+async fn the_interview_exits_when_clarification_makes_no_progress() {
+    let (tool, mut rx) = ask_user::channel();
+    let (tx, mut events) = mpsc::unbounded_channel();
+    let question = draft(
+        "scope",
+        "Which scope should the change have?",
+        &[("cli", "CLI", "CLI only"), ("all", "All", "all clients")],
+    );
+    let provider = Scripted::new(vec![question.clone(), question]);
+    let mut asked = Vec::new();
+    let mut confirm_picks = vec!["ask-more".into()];
+    let respond = answer_rounds(&mut rx, &[], &mut asked, &mut confirm_picks);
+    tokio::join!(
+        run_interview(
+            tool,
+            "make the build fast".into(),
+            std::path::PathBuf::from("/tmp"),
+            Scout::default(),
+            Some(&provider),
+            tx,
+        ),
+        respond,
+    );
+    assert_eq!(asked.len(), 2);
+    assert!(matches!(
+        std::iter::from_fn(|| events.try_recv().ok()).last(),
+        Some(InterviewEvent::Done(InterviewOutcome::Cancelled(why)))
+            if why.contains("no new answers")
+    ));
+}
+
+#[tokio::test]
+async fn the_interview_does_not_treat_free_text_as_start() {
+    let (tool, mut rx) = ask_user::channel();
+    let (tx, mut events) = mpsc::unbounded_channel();
+    let provider = Scripted::of_strs(&[r#"{"questions": []}"#]);
+    let respond = async {
+        let req = rx.recv().await.unwrap();
+        assert_eq!(req.questions[0].id, "confirm");
+        req.answer(ask_user::AskUserReply::Answered(BTreeMap::from([(
+            "confirm".into(),
+            ask_user::Answer {
+                selected: vec![],
+                other: Some("start".into()),
+            },
+        )])));
+        assert!(rx.recv().await.is_none(), "no more questions expected");
+    };
+    tokio::join!(
+        run_interview(
+            tool,
+            "fix the typo in line 3 of README.md".into(),
+            std::path::PathBuf::from("/tmp"),
+            Scout::default(),
+            Some(&provider),
+            tx,
+        ),
+        respond,
+    );
+    assert!(matches!(
+        std::iter::from_fn(|| events.try_recv().ok()).last(),
+        Some(InterviewEvent::Done(InterviewOutcome::Cancelled(why)))
+            if why.contains("no valid confirmation option")
+    ));
+}
+
+#[tokio::test]
 async fn cancelling_the_interview_starts_nothing() {
     let (tool, mut rx) = ask_user::channel();
     let (tx, mut events) = mpsc::unbounded_channel();
@@ -950,9 +1017,9 @@ async fn answer_rounds(
 ) {
     let mut round = 0;
     while let Some(req) = rx.recv().await {
-        let is_confirm = req.questions.iter().any(|q| q.id == "confirm");
-        if is_confirm {
+        if let Some(q) = req.questions.iter().find(|q| q.id == "confirm") {
             let pick = confirm_picks.remove(0);
+            assert!(q.options.iter().any(|o| o.id == pick), "missing {pick}");
             req.answer(ask_user::AskUserReply::Answered(BTreeMap::from([(
                 "confirm".into(),
                 ask_user::Answer {
@@ -960,9 +1027,6 @@ async fn answer_rounds(
                     other: None,
                 },
             )])));
-            if confirm_picks.is_empty() {
-                return;
-            }
             continue;
         }
         round += 1;
@@ -993,11 +1057,9 @@ async fn answer_rounds(
     }
 }
 
-/// T5-1: a goal with an open requirement goes through at least two ask
-/// rounds, and the second round's questions depend on the first
-/// round's answers (the clarify call receives them).
+/// T5-1: dependent follow-ups can go past the old four-round limit.
 #[tokio::test]
-async fn t5_1_open_goal_is_clarified_in_multiple_dependent_rounds() {
+async fn t5_1_open_goal_is_clarified_in_more_than_four_rounds() {
     let (tool, mut rx) = ask_user::channel();
     let (tx, mut events) = mpsc::unbounded_channel();
     let provider = Scripted::new(vec![
@@ -1028,11 +1090,27 @@ async fn t5_1_open_goal_is_clarified_in_multiple_dependent_rounds() {
                 ),
             ],
         ),
-        // Round 3: nothing left.
+        draft(
+            "timeout",
+            "Should each attempt have a timeout?",
+            &[("yes", "Yes", "bound each attempt"), ("no", "No", "wait")],
+        ),
+        draft(
+            "logging",
+            "Should each retry be logged?",
+            &[("yes", "Yes", "log retries"), ("no", "No", "stay quiet")],
+        ),
+        draft(
+            "report",
+            "Should the final error include the attempt count?",
+            &[("yes", "Yes", "include the count"), ("no", "No", "omit it")],
+        ),
+        // Round 6: nothing left.
         r#"{"questions": []}"#.to_string(),
     ]);
     let mut picks_seen = Vec::new();
-    let mut confirm_picks = vec!["ask-more".into(), "ask-more".into(), "start".into()];
+    let mut confirm_picks = vec!["ask-more".into(); 5];
+    confirm_picks.push("start".into());
     let answer = answer_rounds(
         &mut rx,
         &[(1, "fallback", "retry"), (2, "backoff", "expo")],
@@ -1053,7 +1131,8 @@ async fn t5_1_open_goal_is_clarified_in_multiple_dependent_rounds() {
     let asked = provider.requests();
     // Round 2's request carries round 1's answer, so the follow-up
     // branches on it.
-    assert!(asked.len() >= 2, "at least two clarify rounds: {asked:?}");
+    assert_eq!(picks_seen.len(), 5, "five rounds asked actual questions");
+    assert_eq!(asked.len(), 6, "five question rounds plus the final draft");
     assert!(
         asked[1].contains("question_id=fallback") && asked[1].contains("retry"),
         "round 2 sees round 1's answer: {:?}",

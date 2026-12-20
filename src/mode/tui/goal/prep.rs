@@ -1,10 +1,12 @@
 use crate::mode::tui::*;
 
+mod interview;
+
 // ── /goal's preflight alignment interview ───────────────────────────
 //
 // `/goal <condition>` no longer starts on the condition alone. The
 // condition goes through a short, read-only alignment interview
-// (`crate::goal::run_interview`) whose answers become a goal agreement:
+// (`interview::run_interview`) whose answers become a goal agreement:
 // outcome, out of scope, assumptions, and every mandatory criterion
 // with the evidence that proves it. Only an explicit "confirm" answer
 // starts the goal — with the agreement carried by the kickoff, every
@@ -53,7 +55,7 @@ pub(in crate::mode::tui) fn prep_color(line: &str) -> Color {
 
 /// The state half of starting the interview: moves the current goal out
 /// of the way (remembered for cancel) and opens the event channel. The
-/// caller then spawns `crate::goal::run_interview` on it.
+/// caller then spawns `interview::run_interview` on it.
 pub(in crate::mode::tui) fn begin_goal_prep(
     app: &mut App,
     condition: String,
@@ -316,7 +318,9 @@ pub(in crate::mode::tui) fn spawn_goal_interview(
                 None => None,
             }
         };
-        crate::goal::run_interview(tool, condition, cwd, scout, provider.as_deref(), tx).await;
+        // The TUI's own loop: driven by open branches, not a fixed
+        // round count (see `interview`).
+        interview::run_interview(tool, condition, cwd, scout, provider.as_deref(), tx).await;
     });
 }
 

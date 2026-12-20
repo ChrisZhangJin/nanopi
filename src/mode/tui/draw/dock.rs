@@ -148,6 +148,152 @@ pub(in crate::mode::tui) fn compacting(app: &App) -> bool {
     app.compact_task.is_some() || crate::agent::compact_progress::running()
 }
 
+/// ISSUE #5: whether an idle compaction pass may be considered now. Off
+/// unless configured; otherwise only when nothing runs or waits (`idle`,
+/// empty queues) and the session has been quiet for the configured time.
+/// Size, budget and version checks follow in `Agent::idle_compact_precheck`.
+pub(in crate::mode::tui) fn idle_compact_due(
+    app: &App,
+    idle: bool,
+    queues_empty: bool,
+    now: std::time::Instant,
+) -> bool {
+    let Some(after) = app.idle_compact_after else {
+        return false;
+    };
+    idle && queues_empty
+        && app.compact_queue.is_empty()
+        && app.idle_compact.is_none()
+        && app.turn_retry.is_none()
+        && app.goal_eval.is_none()
+        && app.summarize_task.is_none()
+        && app.command_task.is_none()
+        && app.dream_task.is_none()
+        && app.ask_user.is_none()
+        && app.sudo_pending.is_none()
+        && now.saturating_duration_since(app.last_activity) >= after
+}
+
+/// ISSUE #5: the idle timer's start after a load, from the session's
+/// local last-activity time (RFC3339, `CompactGate::last_activity`).
+/// `now - max(0, now_utc - saved)`; a missing, unparsable or future time
+/// falls back to `now`. Local only: never part of a provider request.
+pub(in crate::mode::tui) fn restored_last_activity(
+    saved: Option<&str>,
+    now: std::time::Instant,
+    now_utc: chrono::DateTime<chrono::Utc>,
+) -> std::time::Instant {
+    saved
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .and_then(|saved| (now_utc - saved.with_timezone(&chrono::Utc)).to_std().ok())
+        .and_then(|quiet| now.checked_sub(quiet))
+        .unwrap_or(now)
+}
+
+/// Start an idle pass if the agent is in its slot and passes the
+/// request-free precheck. Never blocks on the slot.
+pub(in crate::mode::tui) fn start_idle_compact(
+    app: &mut App,
+    agent_slot: &Arc<Mutex<Option<Agent>>>,
+) {
+    // One check per quiet period; a new period starts with new activity.
+    app.last_activity = std::time::Instant::now();
+    let Ok(mut g) = agent_slot.try_lock() else {
+        return;
+    };
+    let Some(agent) = g.as_mut() else {
+        return;
+    };
+    // Existing balance view (local cache/stats only, never the network).
+    // An account without a balance source is never exhausted.
+    let budget_ok = crate::paths::nanopi_home()
+        .as_deref()
+        .is_none_or(|home| !crate::provider::balance::exhausted_for_routing(home, &app.account_id));
+    if agent.idle_compact_precheck(budget_ok).is_err() {
+        return;
+    }
+    drop(g);
+    let token = CancellationToken::new();
+    app.idle_compact = Some(token.clone());
+    let slot = agent_slot.clone();
+    app.compact_task = Some(tokio::spawn(async move {
+        let Some(mut a) = slot.lock().await.take() else {
+            return CompactOutcome {
+                ran: false,
+                before: 0,
+                after: 0,
+                usage: Default::default(),
+                endpoint_usage: Default::default(),
+                turn_count: 0,
+            };
+        };
+        let before = a.context.estimate_chars();
+        let ran = a.idle_compact_now(token).await;
+        let out = CompactOutcome {
+            ran,
+            before,
+            after: a.context.estimate_chars(),
+            usage: a.usage_total.clone(),
+            endpoint_usage: a.main_usage.current().clone(),
+            turn_count: a.turn_count,
+        };
+        *slot.lock().await = Some(a);
+        out
+    }));
+}
+
+/// Run the resume gate right after a session is loaded (`--continue`,
+/// `/resume`, fork, import) instead of on the first message. Background,
+/// like [`start_idle_compact`]: the agent leaves its slot for the check,
+/// so input typed meanwhile queues in `compact_queue`. The pass reports
+/// through `idle_compact`, so a skip (`ran == false`) stays silent and a
+/// commit shows the usual `CompactFinished` line. The check ignores the
+/// token: a resume pass is not cancelled by input, the input just waits.
+/// No-op when the gate is not armed or the slot is busy (the start of the
+/// next turn still runs the check).
+pub(in crate::mode::tui) fn start_resume_compact(
+    app: &mut App,
+    agent_slot: &Arc<Mutex<Option<Agent>>>,
+) -> bool {
+    if app.compact_task.is_some() {
+        return false;
+    }
+    let Ok(g) = agent_slot.try_lock() else {
+        return false;
+    };
+    if !g.as_ref().is_some_and(Agent::compact_gate_pending) {
+        return false;
+    }
+    drop(g);
+    app.idle_compact = Some(CancellationToken::new());
+    let slot = agent_slot.clone();
+    app.compact_task = Some(tokio::spawn(async move {
+        let Some(mut a) = slot.lock().await.take() else {
+            return CompactOutcome {
+                ran: false,
+                before: 0,
+                after: 0,
+                usage: Default::default(),
+                endpoint_usage: Default::default(),
+                turn_count: 0,
+            };
+        };
+        let before = a.context.estimate_chars();
+        let ran = a.check_compact_gate_now().await.unwrap_or(false);
+        let out = CompactOutcome {
+            ran,
+            before,
+            after: a.context.estimate_chars(),
+            usage: a.usage_total.clone(),
+            endpoint_usage: a.main_usage.current().clone(),
+            turn_count: a.turn_count,
+        };
+        *slot.lock().await = Some(a);
+        out
+    }));
+    true
+}
+
 /// The input box's frame. While browsing history, the top border names
 /// the position: `── History 98/100 ──`.
 pub(in crate::mode::tui) fn input_block(position: Option<(usize, usize)>) -> Block<'static> {

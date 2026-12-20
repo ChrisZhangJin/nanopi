@@ -20,13 +20,17 @@ pub(super) async fn open_model_picker(
     };
     if let Some(home) = crate::paths::nanopi_home() {
         let health = crate::provider::health::snapshot(&home);
-        let cfg = crate::config::load_config(&app.cwd).unwrap_or_default();
         let latency = crate::provider::latency::snapshot(&home);
         match crate::account::AccountStore::load_in(&home) {
             Ok(store) => {
                 for (id, account) in store.accounts() {
                     let list = crate::discovery::snapshot(&home, id, account);
                     for m in &list.models {
+                        // Globally switched-off accounts/models are hidden (even the
+                        // current one); typing the id still hits the disabled check.
+                        if !picker_lists(account, &m.id) {
+                            continue;
+                        }
                         // Speech/image/embedding ids can't drive a chat; still reachable by typing the id.
                         if !m.is_chat() && !(id == &app.account_id && m.id == current) {
                             continue;
@@ -43,27 +47,13 @@ pub(super) async fn open_model_picker(
                         } else {
                             ""
                         };
-                        let unavailable = crate::profile::link::disabled_in(&home, id, &m.id)
-                            .map(|_| " · disabled".to_string())
-                            .or_else(|| {
-                                health
-                                    .block(id, &m.id)
-                                    .map(|_| " · temporarily unavailable".into())
-                            })
+                        let unavailable = health
+                            .block(id, &m.id)
+                            .map(|_| " · temporarily unavailable")
                             .unwrap_or_default();
-                        let mut tags = list.metadata(m);
                         let label = reference.to_string();
-                        if let Some(tier) = cfg
-                            .workers
-                            .as_ref()
-                            .and_then(|w| w.tiers.as_ref())
-                            .and_then(|tiers| tiers.get(&label))
-                        {
-                            tags.tier = Some(*tier);
-                        }
-                        let metrics = crate::models::picker_metrics(
-                            &m.id,
-                            tags,
+                        let metrics = crate::models::latency_label(
+                            list.metadata(m),
                             latency.get(&label).and_then(|x| x.mean_complete_ms()),
                         );
                         items.push(MenuItem::new(
@@ -86,8 +76,7 @@ pub(super) async fn open_model_picker(
             crate::vendor::pick_vendor(app.cfg_provider.as_deref(), Some(&base_url), &current);
         let mut active = crate::models::models_for_vendor(vendor.id());
         if !active.iter().any(|m| m.id == current) {
-            let metrics = crate::models::picker_metrics(
-                &current,
+            let metrics = crate::models::latency_label(
                 crate::models::lookup(&current).map_or(crate::models::Tags::EMPTY, |m| m.metadata),
                 None,
             );
@@ -102,7 +91,7 @@ pub(super) async fn open_model_picker(
                 m.id,
                 format!(
                     "{}{} · {} ctx",
-                    crate::models::picker_metrics(m.id, m.metadata, None),
+                    crate::models::latency_label(m.metadata, None),
                     if m.id == current { " · current" } else { "" },
                     crate::models::fmt_tokens(m.context_window)
                 ),
@@ -112,6 +101,11 @@ pub(super) async fn open_model_picker(
     }
     app.model_picker = Some(MenuState::new(items).with_free_text());
     Ok(())
+}
+
+/// Whether bare `/model` lists `model` of `account`: not switched off globally.
+fn picker_lists(account: &crate::account::Account, model: &str) -> bool {
+    crate::account_gate::disabled_reason(account, model).is_none()
 }
 
 /// `/model refresh [account]`: force a discovery refresh so the picker that
@@ -342,8 +336,15 @@ pub(super) fn swap_endpoint(app: &mut App, a: &mut Agent, ep: &crate::account::R
     app.api_kind = crate::provider::ApiKind::from_config_opt(ep.api_kind.as_deref());
     app.cfg_provider = ep.provider.clone();
     app.inline_think_tags = ep.inline_think_tags;
-    app.account_id = ep.account_id.clone();
-    a.provider = session_provider(app, &ep.base_url, &ep.api_key, &ep.model);
+    let old_account = std::mem::replace(&mut app.account_id, ep.account_id.clone());
+    let provider = session_provider(app, &ep.base_url, &ep.api_key, &ep.model);
+    let old_provider = std::mem::replace(&mut a.provider, provider);
+    a.compact_gate.arm_model_switch(
+        (&old_account, &a.model),
+        (&ep.account_id, &ep.model),
+        old_provider,
+        &a.context,
+    );
     a.model = ep.model.clone();
     a.base_url = ep.base_url.clone();
     a.api_key = ep.api_key.clone();
@@ -369,4 +370,56 @@ pub(super) fn refresh_worker_routing(
         s.limits.token_budget = limits.token_budget;
         s.limits.timeout = std::time::Duration::from_secs(limits.timeout_secs);
     });
+}
+
+#[cfg(test)]
+mod picker_tests {
+    use super::picker_lists;
+    use crate::account::{Account, ModelSettings};
+    use crate::models::{latency_label, Tags};
+
+    #[test]
+    fn off_accounts_and_models_are_hidden() {
+        let mut a = Account {
+            base_url: "https://a.example/v1".into(),
+            ..Default::default()
+        };
+        a.models.insert(
+            "off".into(),
+            ModelSettings {
+                enabled: Some(false),
+                ..Default::default()
+            },
+        );
+        a.models.insert(
+            "on".into(),
+            ModelSettings {
+                enabled: Some(true),
+                ..Default::default()
+            },
+        );
+        assert!(picker_lists(&a, "on"));
+        assert!(picker_lists(&a, "unlisted"));
+        assert!(!picker_lists(&a, "off"));
+        a.enabled = Some(false);
+        assert!(!picker_lists(&a, "on"));
+        assert!(!picker_lists(&a, "unlisted"));
+    }
+
+    #[test]
+    fn picker_labels_carry_latency_but_no_frontier_tier() {
+        let fast = Tags {
+            speed: Some(4),
+            ..Tags::EMPTY
+        };
+        for (tags, ms, want) in [
+            (Tags::EMPTY, Some(42.0), "avg complete 42 ms"),
+            (fast, None, "catalogue speed 4/5"),
+            (Tags::EMPTY, None, "Unknown latency"),
+        ] {
+            let s = latency_label(tags, ms);
+            assert_eq!(s, want);
+            assert!(!s.contains("rontier"), "{s}");
+        }
+    }
 }

@@ -158,6 +158,9 @@ fn reg_cfg() -> crate::config::AgentConfig {
 /// must not call it twice for the same drain.
 #[test]
 fn pending_follow_ups_batches_concurrent_reports() {
+    // `plugin_send` is process-wide: keep a parallel plugin test
+    // from leaking into (or being drained by) this pick.
+    let _g = send_guard();
     let reg = crate::agent_registry::AgentRegistry::new(&reg_cfg());
     reg.push_report("a1", crate::agent_registry::AgentState::Completed, "r1");
     reg.push_report("a2", crate::agent_registry::AgentState::Completed, "r2");
@@ -191,6 +194,9 @@ fn pending_follow_ups_batches_concurrent_reports() {
 /// same path a queued human line takes.
 #[test]
 fn idle_pick_surfaces_a_pending_agent_report() {
+    // `plugin_send` is process-wide: keep a parallel plugin test
+    // from leaking into (or being drained by) this pick.
+    let _g = send_guard();
     let reg = crate::agent_registry::AgentRegistry::new(&reg_cfg());
     reg.push_report("a1", crate::agent_registry::AgentState::Completed, "done");
     let mut slot: VecDeque<QueuedTurn> = VecDeque::new();
@@ -227,6 +233,9 @@ fn streaming_send_delivers_report_as_follow_up_steer_message() {
 /// never duplicated.
 #[test]
 fn streaming_send_failure_keeps_the_report_for_the_next_idle_pick() {
+    // `plugin_send` is process-wide: keep a parallel plugin test
+    // from leaking into (or being drained by) this pick.
+    let _g = send_guard();
     let reg = crate::agent_registry::AgentRegistry::new(&reg_cfg());
     reg.push_report("a1", crate::agent_registry::AgentState::Completed, "done");
     let (tx, rx) = mpsc::channel(8);
@@ -262,6 +271,9 @@ fn streaming_send_failure_keeps_the_report_for_the_next_idle_pick() {
 /// existing priority over agent reports.
 #[test]
 fn human_follow_up_outranks_a_pending_agent_report() {
+    // `plugin_send` is process-wide: keep a parallel plugin test
+    // from leaking into (or being drained by) this pick.
+    let _g = send_guard();
     let reg = crate::agent_registry::AgentRegistry::new(&reg_cfg());
     reg.push_report("a1", crate::agent_registry::AgentState::Completed, "done");
     let mut slot: VecDeque<QueuedTurn> = VecDeque::new();
@@ -1082,6 +1094,8 @@ pub(in crate::mode::tui) fn agent_with_id(
         event_subscribers: Default::default(),
         prompt_overrides: crate::agent::prompt_override::PromptOverrides::default(),
         system_base: None,
+        compact_gate: crate::agent::loop_::compact_gate::CompactGate::new(),
+        personality: None,
     }
 }
 
@@ -1639,6 +1653,28 @@ fn profile_argument_candidates_match_names_and_show_model_and_active_status() {
 /// `/stats` is in the slash menu; Tab completes its `tools` and
 /// `model-response` subcommands; Enter dispatches the raw argument.
 #[test]
+fn personality_arguments_complete_with_tab() {
+    let (prefix, rows) = argument_candidates("/personality ", None, "work").unwrap();
+    assert_eq!(prefix, "/personality ");
+    assert_eq!(
+        rows.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(),
+        ["efficient", "cautious", "off"]
+    );
+    let (_, rows) = argument_candidates("/personality e", None, "work").unwrap();
+    assert_eq!(
+        rows.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(),
+        ["efficient"]
+    );
+    let mut app = mkapp();
+    seed_input(&mut app, "/personality e");
+    assert!(matches!(
+        interpret_key(&mut app, KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)),
+        KeyAction::Nothing
+    ));
+    assert_eq!(app.input.as_string(), "/personality efficient ");
+}
+
+#[test]
 fn stats_is_registered_with_tools_and_model_response() {
     let item = slash_items()
         .into_iter()
@@ -1650,7 +1686,13 @@ fn stats_is_registered_with_tools_and_model_response() {
     assert_eq!(prefix, "/stats ");
     assert_eq!(
         rows.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(),
-        ["tools", "model-response", "outcomes", "backfill-outcomes"]
+        [
+            "tools",
+            "model-response",
+            "compaction",
+            "outcomes",
+            "backfill-outcomes"
+        ]
     );
     let (_, rows) = argument_candidates("/stats to", None, "work").unwrap();
     assert_eq!(
@@ -1668,6 +1710,7 @@ fn stats_is_registered_with_tools_and_model_response() {
         ("/stats tools", "tools"),
         ("/stats tools --all cargo", "tools --all cargo"),
         ("/stats model-response opus", "model-response opus"),
+        ("/stats compaction opus", "compaction opus"),
     ] {
         let mut app = mkapp();
         seed_input(&mut app, text);
@@ -1714,6 +1757,10 @@ fn stats_command_lines_use_the_session_repo() {
     assert!(
         out[0].starts_with("no model responses recorded yet"),
         "{out:?}"
+    );
+    assert_eq!(
+        stats_command_lines("compaction", &root),
+        ["No compaction measurements."]
     );
     let out = stats_command_lines("outcomes", &root);
     assert!(out[0].contains("backfill-outcomes"), "{out:?}");
@@ -8268,6 +8315,7 @@ fn explicit_tools_allowlist_suppresses_the_orchestrator_default() {
     // An explicit `orchestrator = true` still wins, but says so.
     let explicit_on = ExperimentalConfig {
         orchestrator: Some(true),
+        ..Default::default()
     };
     let d = startup_orchestrator_decision(&explicit_on, &allow);
     assert!(d.on);
@@ -8276,6 +8324,7 @@ fn explicit_tools_allowlist_suppresses_the_orchestrator_default() {
     // An explicit `false` is off either way, with no note.
     let explicit_off = ExperimentalConfig {
         orchestrator: Some(false),
+        ..Default::default()
     };
     assert_eq!(
         startup_orchestrator_decision(&explicit_off, &allow),
@@ -8966,6 +9015,9 @@ async fn t6_1_force_insert_cancels_the_request_and_sends_one_merged_prompt() {
     let mut app = mkapp();
     app.status = Status::Streaming;
     app.turn_prompt = Some("answer the first question".into());
+    // Still awaiting its first reply: not in the context yet, so the
+    // merge is the only way it reaches the model.
+    app.pending_chat = Some(pending_chat("answer the first question"));
     app.steer_ledger.enqueue("queued follow-up".into());
     let _g = send_guard();
 
@@ -9006,8 +9058,13 @@ async fn t6_1_force_insert_cancels_the_request_and_sends_one_merged_prompt() {
         pick_follow_up_with_registry(None, &mut follow_up, &mut reports, None, &app.steer_ledger)
             .expect("the merged prompt starts the next turn");
     let merged = next.text().to_string();
-    assert!(merged.contains("answer the first question"), "{merged}");
+    assert_eq!(
+        merged.matches("answer the first question").count(),
+        1,
+        "{merged}"
+    );
     assert!(merged.contains("queued follow-up"), "{merged}");
+    assert!(app.pending_chat.is_none(), "no draft left to recover twice");
     assert_eq!(
         pick_follow_up_with_registry(None, &mut follow_up, &mut reports, None, &app.steer_ledger),
         None,
@@ -9174,7 +9231,9 @@ async fn t6_4_force_insert_keeps_executed_tool_results_in_the_context() {
         merged.contains("此前工具结果保留"),
         "the merge states the tool boundary honestly: {merged}"
     );
-    assert!(merged.contains("run the tests"), "{merged}");
+    // Tools ran, so the prompt was committed and is in the context:
+    // the merge must not repeat it (todo-0.19.1 §5 duplicate).
+    assert!(!merged.contains("run the tests"), "{merged}");
     assert!(merged.contains("now fix the failing one"), "{merged}");
 }
 
@@ -9186,6 +9245,7 @@ fn t6_5_force_insert_merges_only_the_first_queued_item() {
     let mut app = mkapp();
     app.status = Status::Streaming;
     app.turn_prompt = Some("the running prompt".into());
+    app.pending_chat = Some(pending_chat("the running prompt"));
     app.steer_ledger.enqueue("first queued".into());
     app.steer_ledger.enqueue("second queued".into());
     app.steer_ledger.enqueue("third queued".into());
@@ -9236,6 +9296,52 @@ fn t6_5_force_insert_merges_only_the_first_queued_item() {
         }
     );
     assert_eq!(pick(&mut follow_up, &app.steer_ledger), None);
+}
+
+/// T6-6 (todo-0.19.1 §5 duplicate): once the running prompt is in the
+/// context — committed chat, or a non-chat turn pushed at start — the
+/// merged resend carries only the queued prompt (plus the boundary
+/// note). Nothing queued is lost and the rest of the queue keeps order.
+#[test]
+fn t6_6_force_insert_does_not_repeat_a_prompt_already_in_context() {
+    for committed_chat in [true, false] {
+        let mut app = mkapp();
+        app.status = Status::Streaming;
+        app.turn_prompt = Some("the old prompt".into());
+        if committed_chat {
+            // The first reply arrived: `ChatCommitted` moved the
+            // prompt into history (and the context).
+            app.pending_chat = Some(pending_chat("the old prompt"));
+            assert!(commit_pending_chat(&mut app).is_some());
+        }
+        app.steer_ledger
+            .enqueue("new line one\nnew line two".into());
+        app.steer_ledger.enqueue("second queued".into());
+        let _g = send_guard();
+        let token = CancellationToken::new();
+        let mut follow_up: VecDeque<QueuedTurn> = VecDeque::new();
+        assert!(force_insert(&mut app, Some(&token), &mut follow_up, None));
+        let merged = follow_up.front().unwrap().text().to_string();
+        assert!(!merged.contains("the old prompt"), "{merged}");
+        assert!(merged.contains("new line one\nnew line two"), "{merged}");
+        assert!(merged.contains("此前工具结果保留"), "{merged}");
+        assert!(!merged.contains("second queued"), "{merged}");
+        assert_eq!(app.steer_ledger.len(), 1, "the rest stays queued");
+        assert!(app.pending_chat.is_none());
+        assert!(token.is_cancelled() && app.turn_was_cancelled);
+    }
+}
+
+/// `merge_force_insert` itself: the old prompt appears at most once,
+/// and only when the caller says the model has not seen it.
+#[test]
+fn t6_7_merge_force_insert_includes_the_old_prompt_only_when_unseen() {
+    let unseen = merge_force_insert("old", "new");
+    assert_eq!(unseen.matches("old").count(), 1, "{unseen}");
+    assert!(unseen.starts_with("old") && unseen.ends_with("new"));
+    let seen = merge_force_insert("", "new");
+    assert!(seen.ends_with("\n\nnew"), "{seen}");
+    assert!(seen.contains("not repeated"), "{seen}");
 }
 
 /// The idle pick starts the oldest waiting steer as a Chat turn —
@@ -9497,6 +9603,9 @@ fn failed_turn_recovers_the_pending_prompt() {
 /// the status strip, each with its own header.
 #[test]
 fn pending_and_queued_areas_coexist() {
+    // `plugin_send` is process-wide: keep a parallel plugin test
+    // from leaking into (or being drained by) this pick.
+    let _g = send_guard();
     let mut app = mkapp();
     app.status = Status::Streaming;
     app.turn_started_at = Some(std::time::Instant::now());
@@ -9522,8 +9631,8 @@ fn pending_and_queued_areas_coexist() {
         .any(|r| r.contains("a steer")));
 }
 
-// ── Typing guard: agent reports / watchdog warns never start a turn
-// under the user's hands. ───────────────────────────────────────────
+// ── Typing guard (ISSUE #2): agent reports are delivered whatever the
+// editor holds; plugin messages / scheduled tasks / loops still wait.
 
 fn held_pick(
     reg: &crate::agent_registry::AgentRegistry,
@@ -9542,81 +9651,214 @@ fn held_pick(
     )
 }
 
+/// The editor's observable state: text, cursor, chips, focus.
+fn editor_state(app: &App) -> (String, (usize, usize), bool, Vec<String>, String) {
+    (
+        app.input.as_string(),
+        app.input.cursor(),
+        app.input.has_chips(),
+        app.input.display().0,
+        format!("{:?}", app.agent_focus),
+    )
+}
+
+/// Replaces the old `draft_in_editor_holds_agent_report`: a draft no
+/// longer blocks a finished agent's report. It is picked (delivered)
+/// once, and the draft's text and cursor are untouched.
 #[test]
 fn draft_in_editor_holds_agent_report() {
+    // `plugin_send` is process-wide: keep a parallel plugin test
+    // from leaking into (or being drained by) this pick.
+    let _g = send_guard();
     let reg = crate::agent_registry::AgentRegistry::new(&reg_cfg());
     reg.push_entry("[watchdog] warn".into());
     let mut app = mkapp();
     seed_input(&mut app, "half a thought");
+    // Move the cursor off the end so "unchanged" means something.
+    app.input
+        .handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+    let before = editor_state(&app);
     let later = std::time::Instant::now() + std::time::Duration::from_secs(60);
     let mut slot = VecDeque::new();
     assert!(
         app.hold_unsolicited(later),
-        "a draft holds no matter how old the last key"
+        "the draft still counts as typing"
     );
-    assert_eq!(held_pick(&reg, &mut slot, &app, later), None);
-    assert!(
-        reg.has_pending_reports(),
-        "the report stays queued, untouched"
-    );
+    let got = held_pick(&reg, &mut slot, &app, later).expect("delivered despite the draft");
+    assert!(got.text().contains("[watchdog] warn"), "{got:?}");
+    assert!(!reg.has_pending_reports(), "taken, so delivered once");
+    assert_eq!(held_pick(&reg, &mut slot, &app, later), None, "no repeat");
     assert_eq!(
-        reg.pending_report_count(),
-        1,
-        "the dock count source sees it"
+        editor_state(&app),
+        before,
+        "draft text and cursor untouched"
     );
+    assert_eq!(app.input.as_string(), "half a thought");
 }
 
 #[test]
-fn recent_key_holds_report_even_with_empty_editor() {
+fn recent_key_does_not_hold_report() {
+    // `plugin_send` is process-wide: keep a parallel plugin test
+    // from leaking into (or being drained by) this pick.
+    let _g = send_guard();
     let reg = crate::agent_registry::AgentRegistry::new(&reg_cfg());
     reg.push_entry("[watchdog] warn".into());
     let mut app = mkapp();
     let t0 = std::time::Instant::now();
     app.last_edit_key_at = Some(t0);
     let mut slot = VecDeque::new();
-    assert_eq!(
-        held_pick(
-            &reg,
-            &mut slot,
-            &app,
-            t0 + std::time::Duration::from_millis(2900)
-        ),
-        None
-    );
-    assert!(reg.has_pending_reports());
+    let got = held_pick(
+        &reg,
+        &mut slot,
+        &app,
+        t0 + std::time::Duration::from_millis(100),
+    )
+    .expect("a fresh keypress does not hold a report either");
+    assert!(got.text().contains("[watchdog] warn"));
+    assert!(!reg.has_pending_reports());
 }
 
-#[test]
-fn cleared_and_quiet_editor_delivers_held_report() {
+/// The report turn really starts (idle path, `handle_action`) with a
+/// chip draft in the editor: text, cursor, chip and focus are exactly
+/// as before.
+#[tokio::test]
+async fn report_turn_with_chip_draft_keeps_the_editor() {
     let reg = crate::agent_registry::AgentRegistry::new(&reg_cfg());
-    reg.push_entry("[watchdog] warn".into());
+    reg.push_report("a1", crate::agent_registry::AgentState::Completed, "done");
+    let mut app = mkapp();
+    seed_input(&mut app, "look at ");
+    app.input.paste_image("/tmp/a.png");
+    seed_input(&mut app, " please");
+    assert!(app.input.has_chips());
+    let before = editor_state(&app);
+    let now = std::time::Instant::now();
+    let mut follow_up: VecDeque<QueuedTurn> = VecDeque::new();
+    let next = held_pick(&reg, &mut follow_up, &app, now).expect("report picked");
+    assert!(next.text().contains("[agent a1 finished"), "{next:?}");
+
+    let _g = send_guard();
+    let agent_slot: Arc<Mutex<Option<Agent>>> = Arc::new(Mutex::new(None));
+    let (mut ag_rx, mut steer_tx, mut cancel, mut turn_task) = (None, None, None, None);
+    let mut term = test_term();
+    handle_action(
+        next.into_action(),
+        &mut app,
+        &mut term,
+        &agent_slot,
+        &mut ag_rx,
+        &mut steer_tx,
+        &mut follow_up,
+        &mut cancel,
+        &mut turn_task,
+    )
+    .await
+    .expect("the report turn starts");
+    assert_eq!(app.status, Status::Streaming, "delivered as a turn");
+    assert!(app.pending_chat.is_none(), "not posing as the user's chat");
+    assert_eq!(editor_state(&app), before, "chip draft, cursor, focus kept");
+    if let Some(t) = turn_task.take() {
+        t.abort();
+    }
+}
+
+/// Several reports arrive during a draft: each is delivered once, in
+/// order (the outbox slot first, then the registry's batch), none lost.
+#[test]
+fn reports_during_draft_deliver_each_once_in_order() {
+    // `plugin_send` is process-wide: keep a parallel plugin test
+    // from leaking into (or being drained by) this pick.
+    let _g = send_guard();
+    let reg = crate::agent_registry::AgentRegistry::new(&reg_cfg());
+    reg.push_report("a3", crate::agent_registry::AgentState::Completed, "third");
+    let mut app = mkapp();
+    seed_input(&mut app, "draft");
+    let now = std::time::Instant::now();
+    let hold = app.hold_unsolicited(now);
+    assert!(hold);
+    let mut slot: VecDeque<QueuedTurn> = VecDeque::new();
+    let mut reports: VecDeque<String> = ["report one".to_string(), "report two".to_string()].into();
+    let mut got = Vec::new();
+    while let Some(t) = pick_follow_up_with_registry_held(
+        None,
+        &mut slot,
+        &mut reports,
+        Some(&reg),
+        &app.steer_ledger,
+        hold,
+    ) {
+        got.push(t.text().to_string());
+    }
+    assert_eq!(got.len(), 3, "{got:?}");
+    assert_eq!(got[0], "report one");
+    assert_eq!(got[1], "report two");
+    assert!(got[2].contains("[agent a3 finished"), "{got:?}");
+    assert!(reports.is_empty() && !reg.has_pending_reports());
+    assert_eq!(app.input.as_string(), "draft");
+}
+
+/// Busy main model with a draft: the report goes to the running turn
+/// as one `FollowUp` (consumed at its next iteration boundary), and the
+/// later idle pick finds nothing to send again.
+#[test]
+fn busy_turn_with_draft_consumes_report_once_at_boundary() {
+    // `plugin_send` is process-wide: keep a parallel plugin test
+    // from leaking into (or being drained by) this pick.
+    let _g = send_guard();
+    let reg = crate::agent_registry::AgentRegistry::new(&reg_cfg());
+    reg.push_report("a1", crate::agent_registry::AgentState::Completed, "done");
+    let mut app = mkapp();
+    seed_input(&mut app, "typing while it works");
+    app.status = Status::Streaming;
+    let (tx, mut rx) = mpsc::channel(8);
+    let mut agent_reports: VecDeque<String> = VecDeque::new();
+    send_agent_reports_to_turn_with_registry(Some(&tx), &mut agent_reports, Some(&reg));
+    match rx.try_recv().expect("sent to the turn") {
+        SteerMessage::FollowUp { text } => assert!(text.contains("[agent a1 finished")),
+        other => panic!("expected FollowUp, got {other:?}"),
+    }
+    assert!(rx.try_recv().is_err(), "exactly once");
+    let mut slot = VecDeque::new();
+    assert_eq!(
+        pick_follow_up_with_registry_held(
+            None,
+            &mut slot,
+            &mut agent_reports,
+            Some(&reg),
+            &app.steer_ledger,
+            true,
+        ),
+        None,
+        "nothing left for the turn end to deliver twice"
+    );
+    assert_eq!(app.input.as_string(), "typing while it works");
+}
+
+/// Plugin overflow keeps the old policy: held while the user writes,
+/// delivered once the editor is clear and quiet.
+#[test]
+fn plugin_message_still_waits_for_the_draft() {
+    let _g = send_guard();
+    crate::plugin_send::send("p", "from the plugin").expect("queued, no live channel");
     let mut app = mkapp();
     seed_input(&mut app, "x");
     let t0 = std::time::Instant::now();
     app.last_edit_key_at = Some(t0);
     let mut slot = VecDeque::new();
-    assert_eq!(held_pick(&reg, &mut slot, &app, t0), None);
+    let mut reports = VecDeque::new();
+    let ledger = app.steer_ledger.clone();
+    let mut pick = |hold| {
+        pick_follow_up_with_registry_held(None, &mut slot, &mut reports, None, &ledger, hold)
+    };
+    assert!(app.hold_unsolicited(t0));
+    assert_eq!(pick(app.hold_unsolicited(t0)), None);
+    assert_eq!(crate::plugin_send::pending_count(), 1, "kept, untouched");
+    assert_eq!(unsolicited_waiting(), 1, "the dock counts it");
     app.input.clear();
-    // Cleared but a key was just pressed: still held.
-    assert_eq!(
-        held_pick(
-            &reg,
-            &mut slot,
-            &app,
-            t0 + std::time::Duration::from_secs(1)
-        ),
-        None
-    );
-    // Cleared and 3 s quiet: the original logic runs.
-    let got = held_pick(
-        &reg,
-        &mut slot,
-        &app,
-        t0 + std::time::Duration::from_secs(3),
-    )
-    .expect("delivered once idle");
-    assert!(got.text().contains("[watchdog] warn"), "{got:?}");
-    assert!(!reg.has_pending_reports());
+    let quiet = t0 + std::time::Duration::from_secs(3);
+    assert!(!app.hold_unsolicited(quiet));
+    let got = pick(false).expect("delivered once quiet");
+    assert_eq!(got.text(), "from the plugin");
+    assert_eq!(crate::plugin_send::pending_count(), 0);
 }
 
 #[test]
@@ -9632,6 +9874,9 @@ fn chip_only_editor_counts_as_draft() {
 
 #[test]
 fn user_sources_are_never_held() {
+    // `plugin_send` is process-wide: keep a parallel plugin test
+    // from leaking into (or being drained by) this pick.
+    let _g = send_guard();
     let reg = crate::agent_registry::AgentRegistry::new(&reg_cfg());
     reg.push_entry("[watchdog] warn".into());
     let mut app = mkapp();
@@ -9654,6 +9899,17 @@ fn user_sources_are_never_held() {
         reg.has_pending_reports(),
         "the report did not leapfrog or vanish"
     );
+    // The next pick delivers the report, still behind the user's line.
+    let got = pick_follow_up_with_registry_held(
+        None,
+        &mut slot,
+        &mut reports,
+        Some(&reg),
+        &app.steer_ledger,
+        true,
+    )
+    .expect("the report follows");
+    assert!(got.text().contains("[watchdog] warn"));
 }
 
 #[test]
@@ -9677,14 +9933,14 @@ fn held_reports_show_dock_hint_only() {
     assert_eq!(reports_waiting_hint(0), None);
     assert_eq!(
         reports_waiting_hint(2).as_deref(),
-        Some("2 agent report(s) waiting · send or clear input to deliver")
+        Some("2 plugin message(s) waiting · send or clear input to deliver")
     );
     let mut app = mkapp();
     assert_eq!(strip_text(&app), "");
     app.reports_waiting = 3;
     assert_eq!(
         strip_text(&app),
-        "3 agent report(s) waiting · send or clear input to deliver"
+        "3 plugin message(s) waiting · send or clear input to deliver"
     );
 }
 
@@ -10465,7 +10721,8 @@ fn t3_panel_focus_printable_keys_do_not_enter_the_input() {
     let mut app = mkapp();
     app.agent_panel_id = Some("a1".into());
     app.agent_focus = Focus::Panel;
-    for c in ['x', 'd', '1', ' ', '/'] {
+    // `d` is the Timeline detail toggle under Panel focus (todo-0.19.1 #2).
+    for c in ['x', '1', ' ', '/'] {
         assert!(matches!(
             interpret_key(&mut app, key(KeyCode::Char(c))),
             KeyAction::Nothing
@@ -10728,4 +10985,370 @@ fn t12_agent_start_or_finish_does_not_change_the_shown_agent() {
     // And nothing in the key path moves it either.
     interpret_key(&mut app, key(KeyCode::Tab));
     assert_eq!(app.agent_panel_id.as_deref(), Some("a1"));
+}
+
+// ── todo-0.19.1 #7: /personality — parse, route, footer, isolation ──
+
+use crate::personality::Personality as P;
+
+#[test]
+fn personality_command_parses_routes_and_is_reserved() {
+    // Bare shows; canonical AND short footer forms set; every clearing
+    // alias goes to `Set(None)`.
+    assert_eq!(parse_personality_args(""), Ok(PersonalityCmd::Show));
+    assert_eq!(
+        parse_personality_args("Efficient"),
+        Ok(PersonalityCmd::Set(Some(P::Efficient)))
+    );
+    assert_eq!(
+        parse_personality_args("cau"),
+        Ok(PersonalityCmd::Set(Some(P::Cautious)))
+    );
+    for a in ["off", "clear", "default", "none"] {
+        assert_eq!(
+            parse_personality_args(a),
+            Ok(PersonalityCmd::Set(None)),
+            "{a} must clear"
+        );
+    }
+    // An unknown word is a usage error, and `parse` itself must reject
+    // it so a session file can never replay it as a mode.
+    assert!(
+        parse_personality_args("rapid")
+            .unwrap_err()
+            .contains("usage: /personality"),
+        "unknown personality names a usage line"
+    );
+    assert_eq!(P::parse("rapid"), None);
+
+    // Typed at the prompt, Enter routes it as the parsed action.
+    let mut app = mkapp();
+    seed_input(&mut app, "/personality cautious");
+    let got = interpret_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(
+        matches!(
+            got,
+            KeyAction::Personality(PersonalityCmd::Set(Some(P::Cautious)))
+        ),
+        "{got:?}"
+    );
+    assert!(crate::command::RESERVED_COMMAND_NAMES.contains(&"personality"));
+}
+
+/// Wide terminals carry the full name, narrow ones `eff`/`caut` (no
+/// `p:` prefix) — and unset leaves the footer byte-identical to before.
+#[test]
+fn footer_shows_personality_wide_short_and_not_when_unset() {
+    use crate::personality::Personality as P;
+    let footer = |app: &App, width: usize| stats_footer(app, width).to_string();
+    let mut app = mkapp();
+    app.active_profile = "work".into();
+    let bare = footer(&app, 200);
+    let bare_narrow = footer(&app, 56);
+
+    app.personality = Some(P::Efficient);
+    let wide = footer(&app, 200);
+    assert!(wide.contains("efficient"), "{wide}");
+    assert!(!wide.contains("p:"), "no p: prefix: {wide}");
+    assert!(!bare.contains("efficient"), "unset shows nothing: {bare}");
+
+    let narrow = footer(&app, 56);
+    assert!(narrow.contains("eff"), "{narrow}");
+    assert!(!narrow.contains("efficient"), "{narrow}");
+    assert!(!narrow.contains("p:"), "{narrow}");
+
+    app.personality = Some(P::Cautious);
+    let (wide, narrow) = (footer(&app, 200), footer(&app, 56));
+    assert!(wide.contains("cautious") && !wide.contains("p:"), "{wide}");
+    assert!(
+        narrow.contains("caut") && !narrow.contains("cautious"),
+        "{narrow}"
+    );
+    assert!(!narrow.contains("p:"), "{narrow}");
+    app.personality = None;
+    assert_eq!(footer(&app, 200), bare, "unset is byte-identical");
+    assert_eq!(footer(&app, 56), bare_narrow, "unset is byte-identical");
+}
+
+/// A turn in flight refuses the switch and changes nothing — same
+/// contract as `/effort`: no session entry, no knob move, no re-pin.
+#[tokio::test]
+async fn personality_switch_is_refused_while_the_agent_is_in_a_turn() {
+    let dir = tmp_dir();
+    let mut agent = agent_with_id(&dir, "sess-per-busy", HooksConfig::default());
+    agent.permission = crate::agent::permission::PermissionGate::new(false);
+    let session_path = agent.session_path.clone();
+    let slot = Arc::new(Mutex::new(None)); // the slot a live turn leaves behind
+    drop(agent);
+    let mut app = mkapp();
+    app.personality = Some(P::Efficient);
+    let mut term = test_term();
+    apply_personality(&mut term, &mut app, &slot, Some(P::Cautious))
+        .await
+        .unwrap();
+    assert_eq!(
+        app.personality,
+        Some(P::Efficient),
+        "refusal keeps the old mode"
+    );
+    let text = std::fs::read_to_string(&session_path).unwrap();
+    assert!(
+        !text.contains("personality_change"),
+        "a refused switch writes nothing: {text}"
+    );
+}
+
+/// Session isolation, end to end: a live session with the knob set
+/// (and the dispatch pin holding it) starts a `/new`; the fresh agent
+/// runs unset and dispatches from it are unpinned. Then the old
+/// session is resumed and its recorded switch comes back — agent,
+/// footer cache and pin all restored together.
+#[tokio::test]
+async fn new_clears_and_resume_restores_agent_footer_and_dispatch_pin() {
+    let _h = crate::TempNanopiHome::new();
+    let cwd = tmp_dir();
+    std::fs::create_dir_all(cwd.join("proj")).unwrap();
+    let (first_path, _) =
+        crate::session::new_session(&cwd.join("proj"), "m", "https://api.example/v1").unwrap();
+    crate::session::append_personality_change(&first_path, None, Some(P::Cautious)).unwrap();
+
+    let mut live = agent_with_id(&cwd.join("proj"), "sess-per-live", HooksConfig::default());
+    live.personality = Some(P::Cautious);
+    let slot = Arc::new(Mutex::new(Some(live)));
+    crate::tool::agent::update_launch_spec(|spec| spec.personality = Some(P::Cautious));
+
+    let mut app = mkapp();
+    app.personality = Some(P::Cautious);
+    let mut term = test_term();
+    session_actions(KeyAction::NewSession, &mut app, &mut term, &slot)
+        .await
+        .unwrap();
+
+    {
+        let g = slot.lock().await;
+        let a = g.as_ref().unwrap();
+        assert_eq!(a.personality, None, "/new starts unset");
+        assert_ne!(
+            a.session_id, "sess-per-live",
+            "a fresh session was swapped in"
+        );
+        let base = a.system_base.clone().expect("/new composes the base");
+        assert!(
+            !base.contains("Work personality:"),
+            "no strategy section without a mode: {base}"
+        );
+    }
+    assert_eq!(app.personality, None, "the footer cache follows");
+    crate::tool::agent::update_launch_spec(|spec| spec.personality = None);
+
+    // Resume the first session: its replayed knob must come back.
+    let mut resumed =
+        crate::agent::loop_::Agent::load_session(&first_path, &cwd.join("proj")).unwrap();
+    assert_eq!(
+        resumed.personality,
+        Some(P::Cautious),
+        "replay restored the mode"
+    );
+    // What `/resume` does next: hydrate (which composes the base
+    // WITHOUT the personality), then re-append the restored mode.
+    let diags = resumed.hydrate_resumed(
+        Box::new(DeadProvider),
+        crate::tool::ToolRegistry::standard(),
+        crate::agent::permission::PermissionGate::new(false),
+        HooksConfig::default(),
+        "m".into(),
+        "https://api.example/v1".into(),
+        String::new(),
+        crate::agent::build::SkillLoadPolicy::default(),
+        false,
+        crate::agent::prompt_override::PromptOverrides::from_cli(None, Vec::new(), false),
+        &[],
+    );
+    assert!(diags.is_empty());
+    let base = resumed
+        .system_base
+        .clone()
+        .expect("hydrate composes the base");
+    let base = append_personality_to_base(&base, resumed.personality);
+    resumed.set_system_base(base.clone());
+    assert!(
+        base.contains("Work personality: Cautious"),
+        "the strategy section is back for the first resumed turn"
+    );
+    let restored = resumed.personality;
+    // The same re-pin the `/resume` action performs before the swap.
+    crate::tool::agent::update_launch_spec(|spec| spec.personality = restored);
+    app.personality = resumed.personality;
+    assert_eq!(app.personality, Some(P::Cautious));
+
+    // And the pin accepts the `None` direction a later `/personality
+    // off` (or the /new above) must be able to write.
+    crate::tool::agent::update_launch_spec(|spec| spec.personality = None);
+    let _ = std::fs::remove_dir_all(&cwd);
+}
+
+/// `/reload` recomposes the base; a session with a mode set must keep
+/// it — the reload re-appends the strategy section to the recomposed
+/// base instead of silently clearing the knob until the next switch.
+#[test]
+fn reload_expression_keeps_the_personality_in_the_base() {
+    let dir = tmp_dir();
+    let mut agent = agent_with_id(&dir, "sess-per-reload", HooksConfig::default());
+    let mut app = mkapp();
+    agent.permission = crate::agent::permission::PermissionGate::new(false);
+    agent.personality = Some(P::Cautious);
+    let base = orchestrator_aware_base_prompt(&agent, app.orchestrator);
+    agent.set_system_base(append_personality_to_base(&base, Some(P::Cautious)));
+    assert!(agent
+        .system_base
+        .as_deref()
+        .unwrap()
+        .contains("Work personality: Cautious"));
+
+    // The exact recompose `handle_reload` performs on the live agent.
+    let base = orchestrator_aware_base_prompt(&agent, app.orchestrator);
+    let base = append_personality_to_base(&base, agent.personality);
+    agent.set_system_base(base.clone());
+    assert!(
+        base.contains("Work personality: Cautious"),
+        "/reload must not drop the session's mode: {base}"
+    );
+
+    // Unset stays untouched (byte-identical base, no section).
+    agent.personality = None;
+    let base = orchestrator_aware_base_prompt(&agent, app.orchestrator);
+    let base = append_personality_to_base(&base, agent.personality);
+    agent.set_system_base(base.clone());
+    assert!(!base.contains("Work personality:"));
+}
+
+// ── ISSUE #5: idle compaction (off by default) ───────────────────────
+
+#[test]
+fn idle_compact_is_off_by_default_and_waits_for_quiet_time() {
+    let mut app = mkapp();
+    let later = std::time::Instant::now() + std::time::Duration::from_secs(86_400);
+    assert_eq!(app.idle_compact_after, None);
+    assert!(!idle_compact_due(&app, true, true, later), "default off");
+
+    app.idle_compact_after = Some(std::time::Duration::from_secs(60));
+    let start = app.last_activity;
+    assert!(!idle_compact_due(
+        &app,
+        true,
+        true,
+        start + std::time::Duration::from_secs(59)
+    ));
+    assert!(idle_compact_due(
+        &app,
+        true,
+        true,
+        start + std::time::Duration::from_secs(60)
+    ));
+    // Never with a turn/compaction running, or queued input.
+    assert!(!idle_compact_due(&app, false, true, later));
+    assert!(!idle_compact_due(&app, true, false, later));
+    app.compact_queue.push_back(QueuedTurn::Other("x".into()));
+    assert!(!idle_compact_due(&app, true, true, later));
+}
+
+#[test]
+fn idle_timer_resumes_from_saved_local_activity() {
+    let mut app = mkapp();
+    app.idle_compact_after = Some(std::time::Duration::from_secs(60));
+    let now = std::time::Instant::now();
+    let utc = chrono::Utc::now();
+    let stamp = |secs: i64| {
+        (utc - chrono::Duration::seconds(secs)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    };
+    // Saved activity older than the threshold: due immediately.
+    app.last_activity = restored_last_activity(Some(&stamp(120)), now, utc);
+    assert!(idle_compact_due(&app, true, true, now));
+    // Recent activity: the remaining quiet time still applies.
+    app.last_activity = restored_last_activity(Some(&stamp(30)), now, utc);
+    assert!(!idle_compact_due(&app, true, true, now));
+    // No record, a future time, or garbage: unchanged behavior (now).
+    for saved in [None, Some(stamp(-600)), Some("not a time".to_string())] {
+        app.last_activity = restored_last_activity(saved.as_deref(), now, utc);
+        assert_eq!(app.last_activity, now, "{saved:?}");
+        assert!(!idle_compact_due(&app, true, true, now));
+    }
+}
+
+#[tokio::test]
+async fn user_message_during_idle_compact_cancels_it_and_queues_verbatim() {
+    let mut app = mkapp();
+    app.idle_compact_after = Some(std::time::Duration::from_secs(1));
+    let token = CancellationToken::new();
+    app.idle_compact = Some(token.clone());
+    let pending = token.clone();
+    app.compact_task = Some(tokio::spawn(async move {
+        pending.cancelled().await;
+        CompactOutcome {
+            ran: false,
+            before: 0,
+            after: 0,
+            usage: Default::default(),
+            endpoint_usage: Default::default(),
+            turn_count: 0,
+        }
+    }));
+    let agent_slot: Arc<Mutex<Option<Agent>>> = Arc::new(Mutex::new(None));
+    let (mut ag_rx, mut steer_tx, mut cancel, mut turn_task) = (None, None, None, None);
+    let mut follow_up: VecDeque<QueuedTurn> = VecDeque::new();
+    let mut term = test_term();
+    let text = "  keep me exactly\nas typed  ";
+    handle_action(
+        KeyAction::StartTurn(text.into()),
+        &mut app,
+        &mut term,
+        &agent_slot,
+        &mut ag_rx,
+        &mut steer_tx,
+        &mut follow_up,
+        &mut cancel,
+        &mut turn_task,
+    )
+    .await
+    .unwrap();
+    assert!(token.is_cancelled(), "user input wins over the idle pass");
+    assert!(turn_task.is_none(), "nothing starts on the taken-out agent");
+    assert_eq!(app.compact_queue.len(), 1);
+    assert_eq!(
+        app.compact_queue[0].text(),
+        text,
+        "not dropped or rewritten"
+    );
+    let out = app.compact_task.take().unwrap().await.unwrap();
+    assert!(!out.ran);
+}
+
+#[tokio::test]
+async fn resume_gate_runs_in_background_on_load_and_a_skip_stays_silent() {
+    let dir = tmp_dir();
+    let mut agent = agent_with_id(&dir, "resume-gate", HooksConfig::default());
+    let agent_slot: Arc<Mutex<Option<Agent>>> = Arc::new(Mutex::new(None));
+    let mut app = mkapp();
+    // Not armed: nothing starts.
+    *agent_slot.lock().await = Some(agent_with_id(&dir, "idle", HooksConfig::default()));
+    assert!(!start_resume_compact(&mut app, &agent_slot));
+    assert!(app.compact_task.is_none());
+    // Armed by a resume: the check starts at once, in the background,
+    // and input meanwhile waits in the compaction queue.
+    agent.compact_gate.arm_resume();
+    *agent_slot.lock().await = Some(agent);
+    assert!(start_resume_compact(&mut app, &agent_slot));
+    assert!(compacting(&app));
+    assert!(
+        app.idle_compact.is_some(),
+        "reported like an idle pass: a skip shows nothing"
+    );
+    let out = app.compact_task.take().unwrap().await.unwrap();
+    assert!(!out.ran, "an empty session is skipped");
+    let g = agent_slot.lock().await;
+    let a = g.as_ref().expect("agent back in its slot");
+    assert!(
+        !a.compact_gate_pending(),
+        "the first turn has nothing left to check"
+    );
 }

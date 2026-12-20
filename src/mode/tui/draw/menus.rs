@@ -49,6 +49,60 @@ fn draw_jobs_badge(buf: &mut Buffer, area: Rect, app: &App) {
     }
 }
 
+/// The strip's saved-draft notice: the newest draft's one-line prefix
+/// between quotes, then the two keys — `Unsent prompt saved: "binary
+/// updated. 指导我…" · Alt+R restore · Alt+D discard`. Newlines collapse
+/// to spaces; the prefix is cut by display width so the row never
+/// exceeds `width`, with the key hints kept whole when the draft is
+/// long. Several drafts pending are counted after `saved`.
+pub(in crate::mode::tui) fn unsent_prompt_hint(
+    drafts: &std::collections::VecDeque<String>,
+    width: usize,
+) -> String {
+    use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+    const KEYS: &str = " · Alt+R restore · Alt+D discard";
+    if drafts.is_empty() || width == 0 {
+        return String::new();
+    }
+    let saved = match drafts.len() {
+        1 => "Unsent prompt saved".to_string(),
+        n => format!("Unsent prompt saved ({n})"),
+    };
+    let head = format!("{saved}: \"");
+    let keys_w = UnicodeWidthStr::width(KEYS);
+    // Reserve the keys, the closing quote and one cell of margin so a
+    // full-width tail never pushes the row past `width`.
+    let budget = width
+        .saturating_sub(keys_w + 3)
+        .saturating_sub(UnicodeWidthStr::width(head.as_str()));
+    let collapsed: String = drafts
+        .back()
+        .map(|d| {
+            d.chars()
+                .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+                .collect()
+        })
+        .unwrap_or_default();
+    // Cut by display columns (CJK-safe), stopping on the last char that
+    // fits whole.
+    let mut used = 0usize;
+    let mut cut = 0usize;
+    for (i, ch) in collapsed.char_indices() {
+        let w = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used + w > budget {
+            break;
+        }
+        used += w;
+        cut = i + ch.len_utf8();
+    }
+    let mut prefix = collapsed[..cut].trim_end().to_string();
+    let ellipsised = cut < collapsed.len();
+    if ellipsised || UnicodeWidthStr::width(prefix.as_str()) >= budget {
+        prefix.push('…');
+    }
+    format!("{head}{prefix}\"{KEYS}")
+}
+
 fn draw_status_strip_body(buf: &mut Buffer, area: Rect, app: &App) {
     const BRAILLE: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
     let frame = ((std::time::SystemTime::now()
@@ -125,9 +179,9 @@ fn draw_status_strip_body(buf: &mut Buffer, area: Rect, app: &App) {
     // Assistant thinking / waiting.
     if app.chat_withdrawn || (!app.recovered_chats.is_empty() && app.pending_chat.is_none()) {
         let text = if !app.recovered_chats.is_empty() {
-            "Unsent prompt saved · Alt+R in empty editor"
+            unsent_prompt_hint(&app.recovered_chats, area.width as usize)
         } else {
-            "Withdrawing prompt…"
+            "Withdrawing prompt…".to_string()
         };
         buf.set_line(
             area.x,
@@ -137,6 +191,7 @@ fn draw_status_strip_body(buf: &mut Buffer, area: Rect, app: &App) {
         );
         return;
     }
+
     // Reports held back while the user types: dock only, not scrollback.
     if let Some(hint) = reports_waiting_hint(app.reports_waiting) {
         buf.set_line(
@@ -438,4 +493,59 @@ pub(in crate::mode::tui) fn draw_palette(buf: &mut Buffer, area: Rect, m: &MenuS
         }
     }
     Paragraph::new(lines).render(area, buf);
+}
+
+#[cfg(test)]
+mod unsent_prompt_hint_tests {
+    use super::*;
+
+    fn drafts(items: &[&str]) -> std::collections::VecDeque<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// Full form: newest draft's collapsed prefix in quotes, both keys.
+    #[test]
+    fn hint_shows_the_newest_prefix_and_both_keys() {
+        let d = drafts(&["binary updated. 指导我继续\n第二行"]);
+        let h = unsent_prompt_hint(&d, 200);
+        assert_eq!(
+            h,
+            "Unsent prompt saved: \"binary updated. 指导我继续 第二行\" · Alt+R restore · Alt+D discard",
+            "{h}"
+        );
+    }
+
+    /// Several pending drafts are counted after `saved`.
+    #[test]
+    fn hint_counts_several_saved_drafts() {
+        let d = drafts(&["one", "two", "three"]);
+        let h = unsent_prompt_hint(&d, 200);
+        assert!(h.starts_with("Unsent prompt saved (3): \"three\""), "{h}");
+    }
+
+    /// A long draft is cut by display width; the whole row fits and the
+    /// key hints survive whole. CJK counts double.
+    #[test]
+    fn hint_truncates_by_display_width_keeping_the_keys() {
+        let long = format!("{}{}", "汉".repeat(80), "tail");
+        let d = drafts(&[&long]);
+        let width = 60;
+        let h = unsent_prompt_hint(&d, width);
+        use unicode_width::UnicodeWidthStr;
+        assert!(UnicodeWidthStr::width(h.as_str()) <= width, "{h}");
+        assert!(h.ends_with(" · Alt+R restore · Alt+D discard"), "{h}");
+        assert!(h.contains('…'), "a cut prefix is marked: {h}");
+    }
+
+    /// Newlines collapse to spaces; empty stack or zero width → nothing.
+    #[test]
+    fn hint_collapses_newlines_and_is_empty_without_drafts() {
+        let d = drafts(&["a\nb"]);
+        assert!(
+            unsent_prompt_hint(&d, 200).contains("\"a b\""),
+            "newline becomes a space"
+        );
+        assert!(unsent_prompt_hint(&drafts(&[]), 40).is_empty());
+        assert!(unsent_prompt_hint(&drafts(&["x"]), 0).is_empty());
+    }
 }

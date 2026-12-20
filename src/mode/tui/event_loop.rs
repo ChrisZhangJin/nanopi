@@ -160,7 +160,10 @@ pub(super) async fn run_app(
                 }
                 if app.compact_task.as_ref().is_some_and(|t| t.is_finished()) {
                     let task = app.compact_task.take().expect("checked");
+                    // ISSUE #5: an idle pass that did nothing stays silent.
+                    let idle_pass = app.idle_compact.take().is_some();
                     match task.await {
+                        Ok(out) if idle_pass && !out.ran => {}
                         Ok(out) => {
                             handle_action(
                                 KeyAction::CompactFinished(out),
@@ -253,10 +256,11 @@ pub(super) async fn run_app(
                 if compacting(app) || app.base_confirm.is_some() || app.quit_confirm.is_some() || app.profile_delete.is_some() || app.profile_editor.is_some() || app.account_panel.is_some() || app.profile_picker.is_some() || app.profile_wizard.is_some() || app.account_editor.is_some() || app.backup_prompt.is_some() || app.backup_import.is_some() {
                     // Nothing new starts while a modal setup or compaction is active.
                 } else if app.status != Status::Streaming && turn_task.is_none() {
-                    // Agent reports / plugin messages never start a turn
-                    // while the user is writing; see `hold_unsolicited`.
+                    // Plugin messages never start a turn while the user
+                    // is writing; agent reports do, without touching the
+                    // editor (ISSUE #2). See `hold_unsolicited`.
                     let hold = app.hold_unsolicited(std::time::Instant::now());
-                    let waiting = if hold { unsolicited_waiting(&agent_report_slot) } else { 0 };
+                    let waiting = if hold { unsolicited_waiting() } else { 0 };
                     if waiting != app.reports_waiting {
                         app.reports_waiting = waiting;
                         redraw(term, app)?;
@@ -289,6 +293,17 @@ pub(super) async fn run_app(
                 poll_ask_user(term, app)?;
                 // /goal verdicts and retries, /loop iterations.
                 let idle = app.status != Status::Streaming && turn_task.is_none() && !compacting(app) && app.base_confirm.is_none() && app.quit_confirm.is_none() && app.profile_delete.is_none() && app.profile_editor.is_none() && app.account_panel.is_none() && app.profile_picker.is_none() && app.profile_wizard.is_none() && app.account_editor.is_none() && app.backup_prompt.is_none() && app.backup_import.is_none();
+                // ISSUE #5 (off by default): the quiet period starts when
+                // the last turn/modal/compaction ends; then maybe compact.
+                if app.idle_compact_after.is_some() {
+                    let now = std::time::Instant::now();
+                    let queues_empty = follow_up_slot.is_empty() && agent_report_slot.is_empty() && app.steer_ledger.is_empty();
+                    if !idle || !queues_empty {
+                        app.last_activity = now;
+                    } else if idle_compact_due(app, idle, queues_empty, now) {
+                        start_idle_compact(app, &agent_slot);
+                    }
+                }
                 // A hand-off that waited for agents: go once everything
                 // has settled (their reports normally arrive as a turn,
                 // and that turn's end hands off; this covers the rest).
@@ -389,6 +404,7 @@ pub(super) async fn run_app(
                 crate::diagnostics::ui_phase(crate::diagnostics::UiPhase::Keyboard);
                 match key {
                     Some(Ok(Event::Key(k))) if k.kind == KeyEventKind::Press => {
+                        app.last_activity = std::time::Instant::now();
                         let consumed = (app.ask_user.is_some() && handle_ask_user_key(term, app, k)?)
                             || (app.sudo_pending.is_some() && handle_sudo_key(term, app, k)?);
                         if !consumed {
@@ -591,7 +607,8 @@ pub(super) async fn run_app(
                             g.as_mut().and_then(|a| a.pending_follow_ups.pop_front())
                         };
                         follow_up_slot.append(&mut app.compact_queue);
-                        // Same typing guard as the idle ticker: reports wait for the user.
+                        // Same typing guard as the idle ticker: plugin messages
+                        // wait for the user, agent reports do not (ISSUE #2).
                         let hold = app.hold_unsolicited(std::time::Instant::now());
                         let follow_up = pick_follow_up_held(from_agent, &mut follow_up_slot, &mut agent_report_slot, &app.steer_ledger, hold);
                         // /loop: a finished iteration schedules the next.

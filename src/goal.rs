@@ -688,10 +688,6 @@ fn clip_middle(s: &str, max: usize) -> String {
 // needs an explicit answer to its own confirmation question before the
 // goal may start.
 
-/// Refine → confirm rounds before the interview gives up and nothing
-/// starts.
-pub const MAX_INTERVIEW_ROUNDS: usize = 4;
-
 /// The answers one `ask_user` round came back with.
 pub type Answers = BTreeMap<String, ask_user::Answer>;
 
@@ -1586,12 +1582,10 @@ async fn ask(
 /// the static set, which never includes the rules questionnaire).
 ///
 /// Rounds: each round asks what is still open, then shows the
-/// agreement and asks `start` / `ask more` / `cancel`. `ask more` (or a
-/// free-text answer) starts another round whose questions branch on
-/// the answers so far; rounds are not fixed and stop when the answers
-/// no longer add anything (no questions left, or nothing new answered)
-/// — then it is the confirmation only. A clear goal needs no questions
-/// at all and goes straight to the summary.
+/// agreement and asks for confirmation. `ask more` or `adjust` starts
+/// another round when there were questions to answer. If the answers
+/// add nothing, the interview exits without starting. With no questions
+/// left, the user goes straight to the summary and can start or cancel.
 pub async fn run_interview(
     tool: ask_user::AskUserTool,
     condition: String,
@@ -1613,7 +1607,7 @@ pub async fn run_interview(
     send(InterviewEvent::Lines(head));
 
     let mut settled = Answers::new();
-    for round in 1..=MAX_INTERVIEW_ROUNDS {
+    loop {
         // What is still open this round. The clarify call sees the
         // answers so far, so its follow-ups branch on them and never
         // re-ask what is settled; the static set simply runs out.
@@ -1645,7 +1639,9 @@ pub async fn run_interview(
                 }
             }
             if !fresh {
-                break; // nothing new: the questions are exhausted
+                return send(InterviewEvent::Done(InterviewOutcome::Cancelled(
+                    "the clarification added no new answers: nothing ran".into(),
+                )));
             }
         }
 
@@ -1654,7 +1650,9 @@ pub async fn run_interview(
         let agreement = agreement_from(&condition, &scouted, &settled);
         send(InterviewEvent::Lines(agreement.lines()));
         let mut confirm = confirm_question(&agreement);
-        if !qs.is_empty() && round < MAX_INTERVIEW_ROUNDS {
+        if qs.is_empty() {
+            confirm.options.retain(|o| o.id != "adjust");
+        } else {
             confirm.options.push(option(
                 "ask-more",
                 "Not settled yet — ask more",
@@ -1668,26 +1666,25 @@ pub async fn run_interview(
                     "cancelled before confirming: nothing ran".into(),
                 )))
             }
-            Ok(Some(a)) => a
-                .get("confirm")
-                .and_then(|x| x.selected.first().cloned())
-                .unwrap_or_default(),
+            Ok(Some(mut a)) => a.remove("confirm").map(|answer| answer.selected),
         };
-        match choice.as_str() {
-            "start" => return send(InterviewEvent::Done(InterviewOutcome::Confirmed(agreement))),
-            "cancel" => {
+        match choice.as_deref() {
+            Some([id]) if id == "start" => {
+                return send(InterviewEvent::Done(InterviewOutcome::Confirmed(agreement)))
+            }
+            Some([id]) if id == "cancel" => {
                 return send(InterviewEvent::Done(InterviewOutcome::Cancelled(
                     "cancelled at the confirmation: nothing ran".into(),
                 )))
             }
-            // "ask-more" (or no answer): another round, branching on
-            // everything answered so far.
-            _ => {}
+            Some([id]) if !qs.is_empty() && (id == "ask-more" || id == "adjust") => {}
+            _ => {
+                return send(InterviewEvent::Done(InterviewOutcome::Cancelled(
+                    "no valid confirmation option was selected: nothing ran".into(),
+                )))
+            }
         }
     }
-    send(InterviewEvent::Done(InterviewOutcome::Cancelled(format!(
-        "the agreement was not confirmed in {MAX_INTERVIEW_ROUNDS} rounds: nothing ran"
-    ))));
 }
 
 #[cfg(test)]
