@@ -76,6 +76,14 @@ pub(in crate::mode::tui) async fn session_actions(
                 apply_orchestrator_mode(app, &mut new_agent, true);
             }
             seed_default_effort(&mut new_agent, app.settings_file.thinking_level);
+            // A NEW session is a fresh transcript: the personality
+            // starts unset even if the previous session had one
+            // (sessions are isolated, todo-0.19.1 #7 acceptance).
+            app.personality = None;
+            // …and dispatches from the new session must not inherit the
+            // old one's pinned mode: `/personality` re-pins the launch
+            // spec on every switch, so a session switch syncs it too.
+            crate::tool::agent::update_launch_spec(|spec| spec.personality = None);
             swap_agent_with_reason(agent_slot, new_agent, "new").await;
             app.model_probe = None;
             app.session_id = new_header.id.clone();
@@ -255,6 +263,27 @@ pub(in crate::mode::tui) async fn session_actions(
                 app.saved_registry = None;
                 apply_orchestrator_mode(app, &mut new_agent, true);
             }
+            // todo-0.19.1 #7: the resumed session's recorded switches
+            // replayed into `header.personality`, which `load_session`
+            // seeded on the agent. Recompose the base with the strategy
+            // section so the restored mode is in force from the first
+            // resumed turn. Unset keeps the composed base untouched.
+            if new_agent.system_base.is_some() {
+                let base = new_agent.system_base.clone().expect("checked above");
+                new_agent.set_system_base(append_personality_to_base(&base, new_agent.personality));
+            }
+            app.personality = new_agent.personality;
+            // Re-pin dispatches to the resumed session's mode: startup
+            // pins the value it restored, and `/personality` re-pins on
+            // every switch — a mid-run session switch syncs the same
+            // launch spec, including back to `None`.
+            let restored_personality = new_agent.personality;
+            crate::tool::agent::update_launch_spec(|spec| spec.personality = restored_personality);
+            app.last_activity = restored_last_activity(
+                new_agent.compact_gate.last_activity(),
+                std::time::Instant::now(),
+                chrono::Utc::now(),
+            );
             let new_session_id = new_agent.session_id.clone();
             let _ = session::set_active_session(&cwd, &path);
             swap_agent_with_reason(agent_slot, new_agent, "resume").await;
@@ -267,6 +296,8 @@ pub(in crate::mode::tui) async fn session_actions(
             app.input.clear();
             app.thinking = None;
             refresh_status(app, agent_slot).await;
+            // Check the armed resume gate now, in the background.
+            start_resume_compact(app, agent_slot);
 
             // Redraw the resumed session's transcript into scrollback
             // so users see the full history they're picking up on

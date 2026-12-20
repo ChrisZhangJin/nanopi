@@ -28,6 +28,7 @@ pub mod model_catalogue;
 pub mod models;
 pub mod net;
 pub mod paths;
+pub mod personality;
 /// Unconditionally compiled, like `subscriber` below and for the same
 /// reason: turn assembly in `agent::loop_` reads it, and that path must
 /// stay free of `#[cfg(feature = "wasm")]`. Without the feature the

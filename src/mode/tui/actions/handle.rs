@@ -26,6 +26,24 @@ pub(in crate::mode::tui) async fn handle_action(
             Color::Yellow,
         );
     }
+    // ISSUE #5: user input wins over an idle compaction. The pass yields
+    // before committing; the input below queues in `compact_queue` as
+    // usual and is released, unchanged, as soon as the task returns.
+    if matches!(
+        action,
+        KeyAction::StartTurn(_)
+            | KeyAction::ChatTurn { .. }
+            | KeyAction::SteerTurn(_)
+            | KeyAction::NewSession
+            | KeyAction::ResumeSession(_)
+            | KeyAction::ApplyImport(_)
+            | KeyAction::ForkChosen(..)
+    ) {
+        app.last_activity = std::time::Instant::now();
+        if let Some(token) = app.idle_compact.as_ref() {
+            token.cancel();
+        }
+    }
     // A pending turn retry belongs to the session it failed in.
     if matches!(
         action,
@@ -254,6 +272,11 @@ pub(in crate::mode::tui) async fn handle_action(
                 p.view.scroll_to_bottom();
             }
         }
+        KeyAction::ToggleAgentPanelDetail => {
+            if let Some(p) = app.agent_panel.as_mut() {
+                p.view.toggle_timeline_detail();
+            }
+        }
         KeyAction::SwitchAgentPanelTab => {
             if let Some(p) = app.agent_panel.as_mut() {
                 p.view.switch_tab();
@@ -261,6 +284,25 @@ pub(in crate::mode::tui) async fn handle_action(
         }
         KeyAction::Effort(EffortCmd::Set(level)) => {
             apply_effort(term, app, agent_slot, level).await?
+        }
+        KeyAction::Personality(PersonalityCmd::Set(p)) => {
+            apply_personality(term, app, agent_slot, p).await?
+        }
+        KeyAction::Personality(PersonalityCmd::Show) => {
+            let line = match app.personality {
+                None => "personality: (unset — default behavior)".to_string(),
+                Some(p) => format!(
+                    "personality: {} · {}",
+                    p.label(),
+                    personality_description(p)
+                ),
+            };
+            goal_line(term, &line, Color::Indexed(108))?;
+            dim_line(term, &format!("  {PERSONALITY_USAGE}"))?;
+            dim_line(
+                term,
+                "  per session, restored on resume · agents dispatched later get the current mode in their brief",
+            )?;
         }
         KeyAction::Effort(EffortCmd::Show) => {
             let level = app.thinking;

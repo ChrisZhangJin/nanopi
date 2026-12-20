@@ -776,6 +776,10 @@ pub struct BriefMeta {
     pub worktree: Option<String>,
     /// ISO-01: the branch created alongside `worktree`.
     pub branch: Option<String>,
+    /// The dispatch's pinned work personality (todo-0.19.1 #7),
+    /// rendered as a `personality:` front-matter line only when set.
+    /// Briefs without one stay byte-identical to before.
+    pub personality: Option<String>,
 }
 
 /// Collapse a front-matter value to a single line, trimmed, capped at 120
@@ -827,6 +831,11 @@ pub fn render_brief_with_meta(spec: &BriefSpec, meta: &BriefMeta) -> String {
     if let Some(b) = meta.branch.as_deref() {
         fm.push_str(&format!("branch: {}\n", fm_value(b)));
     }
+    if let Some(p) = meta.personality.as_deref() {
+        if !p.trim().is_empty() {
+            fm.push_str(&format!("personality: {}\n", fm_value(p)));
+        }
+    }
     for (key, value) in [
         ("account", &meta.route.account),
         ("route_source", &meta.route.source),
@@ -866,10 +875,15 @@ pub(crate) struct RouteDiagnostics {
     pub explore: Option<bool>,
     /// The best-scored other candidate.
     pub runner_up: Option<String>,
-    /// `{chosen, reason, candidates}` for the dispatch result's metadata;
-    /// not written to the front matter.
+    /// Structured decision shared by tool metadata and the dispatch archive.
     pub route_meta: Option<serde_json::Value>,
+    /// Routing stats could not be read after retries; priors were used.
+    pub stats_unavailable: bool,
 }
+
+/// Initial scored dispatch decision. Fallbacks update the brief's active
+/// route but leave this evidence attached to the decision that produced it.
+pub(crate) const ROUTE_META_FILE: &str = "route.json";
 
 impl RouteDiagnostics {
     pub(crate) fn insert(&self, text: &str) -> Option<String> {
@@ -889,6 +903,10 @@ impl RouteDiagnostics {
             ("route_samples", self.samples.map(|n| n.to_string())),
             ("route_explore", self.explore.map(|b| b.to_string())),
             ("route_runner_up", self.runner_up.clone()),
+            (
+                "route_stats",
+                self.stats_unavailable.then(|| "unavailable".to_owned()),
+            ),
         ] {
             if let Some(value) = value {
                 text = upsert_front_matter_field(&text, key, &value)?;

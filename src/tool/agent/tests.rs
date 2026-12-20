@@ -54,6 +54,7 @@ fn brief_fixture(dir: &Path) {
         label: None,
         worktree: None,
         branch: None,
+        personality: None,
         name: None,
     };
     std::fs::write(dir.join("brief.md"), render_brief_with_meta(&spec, &meta)).unwrap();
@@ -1928,10 +1929,12 @@ pool = ['alpha/gpt-5.4', 'beta/org/fallback', 'alpha/gpt-5.4-mini']
             .collect::<Vec<_>>(),
         ["alpha/gpt-5.4", "beta/org/fallback", "alpha/gpt-5.4-mini"]
     );
-    // Economy ranks by reliability group first (design §7.2): only the
-    // frontier-tier org/fallback (prior 0.85) is in the leading group; the
-    // rest follow by reliability, so the cheap mini (0.55) does not beat
-    // gpt-5.4 (0.7) on cost.
+    // Economy (design §12.4): qualified = success ≥ 0.6. The mini
+    // (small-tier prior 0.55) is not qualified; the qualified ones rank
+    // by total score — gpt-5.4 first (no latency samples cost it nothing),
+    // then org/fallback (5× slower ⇒ speed penalty 2.0, capped at 1.5...
+    // actually (50/10−1)×0.5 = 2.0 capped to SPEED_MULTIPLE_CAP−1 = 3 → 2.0
+    // is within cap), so reliability alone no longer decides.
     let scored = routing.score(
         &routing.ranked(None),
         Difficulty::Easy,
@@ -1941,8 +1944,9 @@ pool = ['alpha/gpt-5.4', 'beta/org/fallback', 'alpha/gpt-5.4-mini']
     );
     assert_eq!(
         scored.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
-        ["beta/org/fallback", "alpha/gpt-5.4", "alpha/gpt-5.4-mini"]
+        ["alpha/gpt-5.4", "beta/org/fallback", "alpha/gpt-5.4-mini"]
     );
+    assert!(scored[2].p < 0.6, "mini unqualified: {}", scored[2].p);
     let prepared = prepare_routed_run(
         &l,
         &agent_fixture(),
@@ -1961,14 +1965,21 @@ pool = ['alpha/gpt-5.4', 'beta/org/fallback', 'alpha/gpt-5.4-mini']
     assert_eq!(fm("route_policy").as_deref(), Some("Economy"));
     assert_eq!(fm("route_eligible").as_deref(), Some("3"));
     assert_eq!(fm("route_reason").as_deref(),
-        Some("Economy: org/fallback — prior 0.85 · beats gpt-5.4 prior 0.70 (less reliable), gpt-5.4-mini prior 0.55 (less reliable)"));
-    assert_eq!(fm("route_success").as_deref(), Some("0.85"));
+        Some("Economy: gpt-5.4 — prior 0.70 · beats org/fallback prior 0.85 (slower), gpt-5.4-mini prior 0.55"));
+    assert_eq!(fm("route_success").as_deref(), Some("0.70"));
     assert_eq!(fm("route_samples").as_deref(), Some("0"));
     assert_eq!(fm("route_explore").as_deref(), Some("false"));
-    assert_eq!(fm("route_runner_up").as_deref(), Some("alpha/gpt-5.4"));
-    assert_eq!(fm("route_completion_ms").as_deref(), Some("50"));
-    assert_eq!(fm("route_completion_samples").as_deref(), Some("1"));
+    assert_eq!(fm("route_runner_up").as_deref(), Some("beta/org/fallback"));
+    assert_eq!(fm("route_completion_ms").as_deref(), Some("10"));
+    assert_eq!(fm("route_completion_samples").as_deref(), Some("2"));
+    let archived: Value = serde_json::from_slice(
+        &std::fs::read(prepared.dir.join(crate::agent::brief::ROUTE_META_FILE)).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(archived["chosen"], "alpha/gpt-5.4");
+    assert_eq!(archived["candidates"][0]["selected"], true);
     let out = run_body(&l.registry, prepared).await.metadata.unwrap();
+    assert_eq!(out["route"], archived);
     let entry = l
         .registry
         .snapshot()
@@ -1977,19 +1988,20 @@ pool = ['alpha/gpt-5.4', 'beta/org/fallback', 'alpha/gpt-5.4-mini']
         .unwrap();
     let brief = std::fs::read_to_string(entry.dir.join("brief.md")).unwrap();
     let fm = |key| crate::agent::brief::front_matter_get(&brief, key);
-    assert!(
-        fm("route_previous").is_none(),
-        "the scored pick ran first time"
+    // The fixture fails gpt-5.4 on purpose, so the run fails over to
+    // org/fallback and the brief records the scored pick it came from.
+    assert_eq!(
+        fm("route_previous").as_deref(),
+        Some("alpha/gpt-5.4"),
+        "the scored pick was tried first, then failed over"
     );
     assert_eq!(out["model"], "org/fallback");
     assert_eq!(out["status"], "completed");
-    assert_eq!(out["route"]["chosen"], "beta/org/fallback");
-    assert!(out["route"]["reason"]
-        .as_str()
-        .unwrap()
-        .starts_with("Economy: org/fallback"));
+    // The route metadata stays the original scored pick; the failover is
+    // recorded as route_previous in the brief.
+    assert_eq!(out["route"]["chosen"], "alpha/gpt-5.4");
     assert_eq!(out["route"]["candidates"].as_array().unwrap().len(), 3);
-    assert_eq!(out["route"]["candidates"][0]["id"], "beta/org/fallback");
+    assert_eq!(out["route"]["candidates"][0]["id"], "alpha/gpt-5.4");
 
     cfg.orchestrator.as_mut().unwrap().preference = Some(WorkPreference::HighQuality);
     cfg.workers
@@ -2034,6 +2046,43 @@ pool = ['alpha/gpt-5.4', 'beta/org/fallback', 'alpha/gpt-5.4-mini']
     );
     // The rest of the roster is still there for failover.
     assert!(r.models.iter().any(|m| m.id == "alpha/gpt-5.4-mini"));
+
+    // A directory in place of the store: a background writer still holding
+    // the old inode can't turn it back into a readable database.
+    let stats = crate::stats::db_path().unwrap();
+    let _ = std::fs::remove_file(&stats);
+    std::fs::create_dir_all(&stats).unwrap();
+    cfg.orchestrator.as_mut().unwrap().preference = Some(WorkPreference::Economy);
+    configure(&mut l, &cfg);
+    let r = l.spec.routing.as_ref().unwrap();
+    let mut diagnostics = crate::agent::brief::RouteDiagnostics::default();
+    let (_, route, _) = select_profile_worker(
+        &l,
+        r,
+        &parent,
+        BriefNeeds::new("", ""),
+        None,
+        Difficulty::Easy,
+        0,
+        Some("coding"),
+        &mut diagnostics,
+    )
+    .unwrap();
+    // The store is a directory now, but outcomes may already be cached from
+    // an earlier successful read in this test; the tag read (and the new
+    // network read) are not cached and must not masquerade as n=0.
+    let reason = route.reason.unwrap();
+    assert!(
+        reason.starts_with("stats unavailable (") && reason.contains("priors used"),
+        "{reason}"
+    );
+    assert!(diagnostics.stats_unavailable);
+    let meta = diagnostics.route_meta.unwrap();
+    let sources = meta["stats_unavailable"].as_array().unwrap();
+    assert!(
+        sources.contains(&json!("tag")) || sources.contains(&json!("network")),
+        "{meta}"
+    );
 }
 
 #[cfg(unix)]
@@ -2086,7 +2135,6 @@ key_env = 'NANOPI_TEST_NEVER_SET_GAMMA_KEY'
 [orchestrator]
 model = 'alpha/gpt-5.4'
 preference = 'auto'
-auto_strategy = 'random'
 [workers]
 pool = ['alpha/gpt-5.4', 'alpha/gpt-5.4-mini', 'beta/org/third', 'gamma/locked']
 "#,
@@ -2122,11 +2170,12 @@ fn auto_item() -> AgentItem {
     }
 }
 
-/// Auto asks no service: the pick is uniformly random among the
-/// eligible workers, and an unresolvable endpoint moves on to the rest.
+/// Auto dispatch end-to-end: the brief records the scored route reason
+/// (never a random pick), and an unresolvable endpoint does not fail
+/// the dispatch.
 #[cfg(unix)]
 #[tokio::test]
-async fn auto_is_random_and_skips_unavailable_endpoints() {
+async fn auto_dispatch_records_a_scored_route_and_skips_unavailable_endpoints() {
     let (cwd, l) = auto_launcher(crate::worker_routing::random_index);
     let item = auto_item();
     let out = run_item(&l, &item, &item.task, AgentScope::User, cwd.path()).await;
@@ -2135,47 +2184,18 @@ async fn auto_is_random_and_skips_unavailable_endpoints() {
     assert_eq!(e.route.source.as_deref(), Some("auto"));
     let brief = std::fs::read_to_string(e.dir.join("brief.md")).unwrap();
     assert!(
-        brief.contains("route_reason: Auto: random pick among eligible workers"),
+        brief.contains("Auto: gpt-5.4") && !brief.contains("random pick"),
         "{brief}"
     );
-
-    let r = l.spec.routing.as_ref().unwrap();
-    let parent = l.spec.parent.clone().unwrap();
-    let mut seen = std::collections::BTreeMap::<String, usize>::new();
-    for _ in 0..400 {
-        let (ep, route, _) = select_profile_worker(
-            &l,
-            r,
-            &parent,
-            BriefNeeds::new("", ""),
-            None,
-            Difficulty::Easy,
-            0,
-            None,
-            &mut Default::default(),
-        )
-        .unwrap();
-        assert_eq!(route.source.as_deref(), Some("auto"));
-        *seen
-            .entry(format!("{}/{}", ep.account_id, ep.model))
-            .or_default() += 1;
-    }
-    // gamma/locked never resolves (its key is unset), so it is skipped.
-    assert_eq!(
-        seen.keys().map(String::as_str).collect::<Vec<_>>(),
-        ["alpha/gpt-5.4", "alpha/gpt-5.4-mini", "beta/org/third"]
-    );
-    assert!(seen.values().all(|n| *n > 70), "not uniform: {seen:?}");
 }
 
-/// Scored Auto (the default strategy) still spreads picks by Thompson
-/// sampling, skips the unresolvable endpoint, and explores at rate 1.
+/// Auto (Thompson only) spreads picks by sampling, skips the
+/// unresolvable endpoint, and explores at rate 1.
 #[cfg(unix)]
 #[tokio::test]
-async fn auto_scored_samples_eligible_workers_and_skips_unavailable() {
+async fn auto_thompson_samples_eligible_workers_and_skips_unavailable() {
     let (_cwd, l) = auto_launcher(crate::worker_routing::random_index);
     let mut r = (**l.spec.routing.as_ref().unwrap()).clone();
-    r.auto_random = false;
     assert_eq!(
         r.preference_route().1,
         "Auto: scored by measured success, cost and speed"
@@ -2196,10 +2216,14 @@ async fn auto_scored_samples_eligible_workers_and_skips_unavailable() {
         )
         .unwrap();
         let reason = route.reason.as_deref().unwrap();
+        // #11/#12 prefix the scored reason with the stats-unavailable note
+        // when the store has no usable tables, so assert the scored part.
+        let scored = reason
+            .split(" · ")
+            .find(|t| t.starts_with("Auto"))
+            .unwrap_or(reason);
         assert!(
-            reason.starts_with("Auto")
-                && reason.contains(&ep.model)
-                && reason.chars().count() <= 200,
+            scored.starts_with("Auto") && scored.contains(&format!("{}", &ep.model)),
             "{reason}"
         );
         assert!(fallbacks.iter().all(|m| m.model != ep.model));
@@ -5831,4 +5855,99 @@ fn supersedes_is_an_optional_string_in_every_mode() {
     ] {
         assert_eq!(props["supersedes"]["type"], "string");
     }
+}
+
+/// todo-0.19.1 #7: a dispatch pins the session personality into its
+/// brief (front matter + evidence paragraph); a later switch in the
+/// launcher affects only later dispatches, never a brief already
+/// written (nor its continuation). Unset leaves the brief untouched,
+/// and the mode never changes WorkPreference or the tool permissions.
+#[test]
+fn dispatch_pins_personality_and_evidence_into_the_brief() {
+    use crate::personality::Personality as P;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut l = Launcher {
+        registry: AgentRegistry::new(&crate::config::AgentConfig::default()),
+        spec: ChildLaunchSpec {
+            parent: Some(endpoint_fixture("original")),
+            ..Default::default()
+        },
+        program: ChildProgram {
+            program: PathBuf::from("true"),
+            leading_args: Vec::new(),
+        },
+    };
+    let dispatch = |l: &Launcher| {
+        let p = prepare_routed_run(
+            l,
+            &agent_fixture(),
+            "fix the bug",
+            tmp.path(),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let brief = std::fs::read_to_string(p.dir.join("brief.md")).unwrap();
+        (p, brief)
+    };
+    let fm = |b: &str| crate::agent::brief::front_matter_get(b, "personality");
+
+    // Unset: no front-matter line, no strategy paragraph.
+    let (_, unset) = dispatch(&l);
+    assert_eq!(fm(&unset), None);
+    assert!(!unset.contains("Personality ("), "{unset}");
+    let tools_line = |b: &str| {
+        b.lines()
+            .find(|l| l.starts_with("tools:"))
+            .map(str::to_owned)
+    };
+
+    // Efficient: results/blockers recorded, checks merged at the end.
+    l.spec.personality = Some(P::Efficient);
+    let (eff, eff_brief) = dispatch(&l);
+    assert_eq!(fm(&eff_brief).as_deref(), Some("efficient"));
+    assert!(eff_brief.contains(crate::personality::brief_strategy(P::Efficient)));
+    for needle in [
+        "intermediate results and blockers",
+        "at the end",
+        "fixed for this dispatch",
+    ] {
+        assert!(eff_brief.contains(needle), "{needle}: {eff_brief}");
+    }
+    assert!(!eff_brief.contains("Cautious"));
+
+    // Switch AFTER the first dispatch: the next dispatch is Cautious,
+    // the already-written Efficient brief is untouched.
+    l.spec.personality = Some(P::Cautious);
+    let (_, cau_brief) = dispatch(&l);
+    assert_eq!(fm(&cau_brief).as_deref(), Some("cautious"));
+    for needle in [
+        "verifiable evidence",
+        "before writing or deleting, verify",
+        "scope",
+        "backup",
+        "A backup is not authorization",
+        "permission and confirmation rules still apply",
+    ] {
+        assert!(cau_brief.contains(needle), "{needle}: {cau_brief}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(eff.dir.join("brief.md")).unwrap(),
+        eff_brief,
+        "a later switch must not rewrite an already-dispatched brief"
+    );
+    // A continuation of the Efficient agent keeps its pinned mode.
+    prepare_continue(&l, &eff.id, &eff.dir, tmp.path()).unwrap();
+    let continued = std::fs::read_to_string(eff.dir.join("brief.md")).unwrap();
+    assert_eq!(fm(&continued).as_deref(), Some("efficient"));
+    assert!(!continued.contains("Personality (Cautious"));
+
+    // Tools (permissions) are identical across modes; the launcher's
+    // routing preference is untouched by setting a personality.
+    assert_eq!(tools_line(&unset), tools_line(&eff_brief));
+    assert_eq!(tools_line(&unset), tools_line(&cau_brief));
+    assert!(l.spec.routing.is_none());
 }

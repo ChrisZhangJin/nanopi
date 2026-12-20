@@ -78,7 +78,12 @@ pub(super) async fn handle_reload(
             // template would describe `write`/`edit`/`bash` as available
             // and drop the orchestrator workflow instructions, breaking
             // the registry/prompt sync invariant (T-06-04/T-06-06).
+            // todo-0.19.1 #7: a personality switch lives in the BASE
+            // (appended after `orchestrator_aware_base_prompt`), so a
+            // reload must re-append it or `/reload` would silently
+            // clear the session's mode until the next `/personality`.
             let base = orchestrator_aware_base_prompt(a, app.orchestrator);
+            let base = append_personality_to_base(&base, a.personality);
             a.set_system_base(base);
             let h = &a.hooks;
             h.tool_execution_start.len()

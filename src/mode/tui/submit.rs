@@ -447,6 +447,11 @@ pub(super) fn argument_candidates_cached(
         "/orchestrator" => (SlashCmd::Orchestrator, &[
             ("on", "Enable orchestrator mode"), ("off", "Disable orchestrator mode"),
         ]),
+        "/personality" => (SlashCmd::Personality, &[
+            ("efficient", "Batch checks at the end, record results as you go"),
+            ("cautious", "Verify each step before moving on"),
+            ("off", "Clear the session personality"),
+        ]),
         "/profile" => (SlashCmd::Profile, &[
             ("use", "Switch profiles (no name opens the picker)"), ("show", "Show the active profile and routing"),
             ("list", "Show all profiles"), ("create", "Create a profile"),
@@ -466,7 +471,8 @@ pub(super) fn argument_candidates_cached(
         STATS_SLASH => (SlashCmd::Stats, &[
             ("tools", "Tool call durations per class: [--all] [filter]"),
             ("model-response", "Model response times across sessions: [filter]"),
-            ("outcomes", "Dispatch success per account/model × difficulty: [filter]"),
+            ("compaction", "Recent compaction and continuation measurements: [filter]"),
+            ("outcomes", "Dispatch success per account/model × difficulty: [--unknown] [filter]"),
             ("backfill-outcomes", "Import finished agent archives into outcomes: [dir]"),
         ]),
         "/backup" => (SlashCmd::Backup, &[

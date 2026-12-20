@@ -231,9 +231,12 @@ pub(super) fn prepare_routed_run(
     let started = chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false);
     let brief = render_brief_with_meta(
         &BriefSpec {
-            task: crate::agent::system_prompt::with_worker_verification(
-                task,
-                l.spec.routing.as_ref().and_then(|r| r.preference),
+            task: crate::personality::with_brief_strategy(
+                &crate::agent::system_prompt::with_worker_verification(
+                    task,
+                    l.spec.routing.as_ref().and_then(|r| r.preference),
+                ),
+                l.spec.personality,
             ),
             role,
             tools: tools.clone(),
@@ -252,6 +255,9 @@ pub(super) fn prepare_routed_run(
                 .map(|w| w.path.to_string_lossy().into_owned()),
             branch: worktree.as_ref().map(|w| w.branch.clone()),
             route: route.clone(),
+            // The dispatch's pinned mode, recorded in the brief's
+            // front matter (todo-0.19.1 #7). Absent when unset.
+            personality: l.spec.personality.map(|p| p.as_str().to_string()),
         },
     );
     let brief = diagnostics.insert(&brief).unwrap_or(brief);
@@ -275,6 +281,14 @@ pub(super) fn prepare_routed_run(
         );
         reg.set_state(&id, AgentState::Failed);
         return Err(failed_output(&format!("cannot write brief: {e}"), ""));
+    }
+    if let Some(meta) = &diagnostics.route_meta {
+        if let Err(e) = write_private(
+            &dir.join(crate::agent::brief::ROUTE_META_FILE),
+            &meta.to_string(),
+        ) {
+            crate::note!("nanopi: debug: cannot archive dispatch routing: {e}");
+        }
     }
     // Machine-readable copy of the orchestrator's plan (steps + estimate),
     // read by the worker (progress steps) and the panel (estimate vs

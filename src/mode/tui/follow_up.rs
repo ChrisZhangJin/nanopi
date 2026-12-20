@@ -64,9 +64,18 @@ pub(super) fn pick_follow_up(
 pub(super) const TYPING_QUIET: std::time::Duration = std::time::Duration::from_secs(3);
 
 impl App {
-    /// True while non-user follow-ups (agent reports, watchdog warns,
-    /// plugin messages) must not start a turn: the editor holds a draft
+    /// True while plugin messages, scheduled tasks and `/loop`
+    /// iterations must not start a turn: the editor holds a draft
     /// (chips included) or a key reached it within [`TYPING_QUIET`].
+    ///
+    /// **Agent reports are NOT behind this gate** (ISSUE #2): a
+    /// finished background agent's report is delivered into the
+    /// conversation as soon as a safe boundary comes — the idle pick,
+    /// a turn's end, or a running turn's next iteration (`SteerMessage::
+    /// FollowUp`) — whatever the editor holds. Starting that turn never
+    /// touches the editor: the draft's text, cursor, chips and focus
+    /// stay exactly as the user left them. Only the software-initiated
+    /// sources above keep waiting for the user.
     pub(super) fn hold_unsolicited(&self, now: std::time::Instant) -> bool {
         !self.input.is_empty()
             || self
@@ -75,21 +84,23 @@ impl App {
     }
 }
 
-/// Reports / plugin messages waiting on the user's input to finish.
-pub(super) fn unsolicited_waiting(agent_report_slot: &std::collections::VecDeque<String>) -> usize {
-    agent_report_slot.len()
-        + crate::agent_registry::global().map_or(0, |r| r.pending_report_count())
-        + crate::plugin_send::pending_count()
+/// Plugin messages waiting on the user's input to finish. Agent
+/// reports are never held (see [`App::hold_unsolicited`]), so they are
+/// not counted here.
+pub(super) fn unsolicited_waiting() -> usize {
+    crate::plugin_send::pending_count()
 }
 
-/// The dock hint for [`unsolicited_waiting`] reports; `None` for zero.
+/// The dock hint for [`unsolicited_waiting`] messages; `None` for zero.
 pub(super) fn reports_waiting_hint(n: usize) -> Option<String> {
-    (n > 0).then(|| format!("{n} agent report(s) waiting · send or clear input to deliver"))
+    (n > 0).then(|| format!("{n} plugin message(s) waiting · send or clear input to deliver"))
 }
 
-/// [`pick_follow_up`] for the idle ticker: with `hold` set only the
-/// user's own sources (`follow_up_slot`, the steer ledger) are taken;
-/// agent reports and plugin messages stay queued untouched.
+/// [`pick_follow_up`] for the idle ticker and the turn end: with `hold`
+/// set (the user is writing, [`App::hold_unsolicited`]) the plugin
+/// overflow stays queued untouched. Agent reports are taken either
+/// way, in their arrival order and after the user's own sources —
+/// ISSUE #2: a draft no longer blocks their delivery.
 pub(super) fn pick_follow_up_held(
     from_agent: Option<String>,
     slot: &mut std::collections::VecDeque<QueuedTurn>,
@@ -123,7 +134,7 @@ pub(super) fn pick_follow_up_with_registry(
 }
 
 /// [`pick_follow_up_with_registry`] with the typing guard: `hold`
-/// skips the three non-user sources (see [`pick_follow_up_held`]).
+/// skips only the plugin overflow (see [`pick_follow_up_held`]).
 pub(super) fn pick_follow_up_with_registry_held(
     from_agent: Option<String>,
     slot: &mut std::collections::VecDeque<QueuedTurn>,
@@ -145,20 +156,11 @@ pub(super) fn pick_follow_up_with_registry_held(
                 text,
             })
         })
-        .or_else(|| {
-            if hold {
-                None
-            } else {
-                agent_reports.pop_front().map(QueuedTurn::Other)
-            }
-        })
-        .or_else(|| {
-            if hold {
-                None
-            } else {
-                reg.and_then(|r| r.take_reports()).map(QueuedTurn::Other)
-            }
-        })
+        // Agent reports: never held by a draft (ISSUE #2). The outbox
+        // slot (an earlier failed steer) goes before a fresh batch so
+        // order is kept; each is popped/taken, so delivered once.
+        .or_else(|| agent_reports.pop_front().map(QueuedTurn::Other))
+        .or_else(|| reg.and_then(|r| r.take_reports()).map(QueuedTurn::Other))
         // `take_pending` also stages the turn origin, which is what
         // makes §2.4's rule 2 true for a turn a plugin STARTED (as
         // opposed to one it steered). `KeyAction::StartTurn`'s
@@ -175,16 +177,26 @@ pub(super) fn pick_follow_up_with_registry_held(
 /// One prompt out of the running request's prompt and the oldest
 /// Queued prompt (todo-0.19.1 §5).
 ///
+/// `current` is the running request's prompt ONLY when it is not in
+/// the context yet (see [`force_insert`]); pass `""` when the model has
+/// already seen it, and the merge carries just the queued prompt — the
+/// old one is not repeated (the known duplicate of 30d1927).
+///
 /// The note is not decoration: a cancelled request does NOT roll back
 /// tools that already ran — their results stay in the context, and
 /// pretending otherwise here would send the model back into a turn
 /// whose state this text misdescribes. Stating it is the honest half
 /// of the "no rollback" boundary the acceptance decided on.
 pub(super) fn merge_force_insert(current: &str, queued: &str) -> String {
-    let note = "[force-insert] The previous model request was cancelled and merged with the message below; tools already executed are not rolled back — 此前工具结果保留 (their results stay in the context).";
     match current.trim().is_empty() {
-        true => format!("{note}\n\n{queued}"),
-        false => format!("{current}\n\n{note}\n\n{queued}"),
+        true => {
+            let note = "[force-insert] The previous model request was cancelled; its prompt is already in the context above and is not repeated. Tools already executed are not rolled back — 此前工具结果保留 (their results stay in the context). The new message:";
+            format!("{note}\n\n{queued}")
+        }
+        false => {
+            let note = "[force-insert] The previous model request was cancelled before the model saw it and is merged with the message below; tools already executed are not rolled back — 此前工具结果保留 (their results stay in the context).";
+            format!("{current}\n\n{note}\n\n{queued}")
+        }
     }
 }
 
@@ -194,10 +206,17 @@ pub(super) fn merge_force_insert(current: &str, queued: &str) -> String {
 /// `Streaming` without a live token is not "cancellable", and an
 /// already cancelled / withdrawing turn has nothing left to merge
 /// into. Takes ONLY the oldest entry (the rest keep their queue order
-/// and start as ordinary turns later), merges it with the running
-/// request's prompt into one prompt, queues that as the next turn
-/// (ahead of the remaining ledger entries: `follow_up_slot` is picked
-/// before the ledger), and cancels the running request.
+/// and start as ordinary turns later), merges it into one prompt,
+/// queues that as the next turn (ahead of the remaining ledger
+/// entries: `follow_up_slot` is picked before the ledger), and cancels
+/// the running request.
+///
+/// Whether the running prompt joins the merge depends on whether the
+/// model already has it: a chat prompt still pending its first reply
+/// is withdrawn here (the gate's single claim, so it can no longer
+/// commit) and IS merged; a committed chat prompt, or any non-chat
+/// turn (pushed into the context at turn start), is already in the
+/// context and is NOT repeated. Either way it reaches the model once.
 ///
 /// Nothing here can touch the agent: no rollback, no replay of
 /// executed tools — their results stay in the context, and the merged
@@ -221,11 +240,17 @@ pub(super) fn force_insert(
     let Some(queued) = app.steer_ledger.take_next() else {
         return false;
     };
-    let current = app.turn_prompt.clone().unwrap_or_default();
     // The old prompt goes out merged, not back into the editor: the
     // pending window's draft would otherwise be recovered at turn end
     // and sit next to the merged resend as a duplicate.
-    app.pending_chat.take();
+    let not_in_context = app
+        .pending_chat
+        .take()
+        .is_some_and(|chat| chat.gate.withdraw());
+    let current = match not_in_context {
+        true => app.turn_prompt.clone().unwrap_or_default(),
+        false => String::new(),
+    };
     follow_up.push_back(QueuedTurn::Other(merge_force_insert(&current, &queued)));
     cancel_turn(app, Some(ct), reg);
     true
@@ -401,6 +426,7 @@ pub(super) async fn refresh_status(app: &mut App, agent: &Arc<Mutex<Option<Agent
         app.turn_count = a.turn_count;
         app.cwd = a.cwd.clone();
         app.thinking = a.context.thinking;
+        app.personality = a.personality;
         app.skills_cache = a.skills.clone();
         app.tools_cache = a.registry.entries();
         app.session_path = Some(a.session_path.clone());

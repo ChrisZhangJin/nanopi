@@ -198,6 +198,13 @@ pub(in crate::mode::tui) async fn export_import_actions(
                 app.saved_registry = None;
                 apply_orchestrator_mode(app, &mut new_agent, true);
             }
+            // An imported session starts a fresh transcript: its
+            // personality is unset even if the source recorded one
+            // (todo-0.19.1 #7 session isolation).
+            new_agent.personality = None;
+            app.personality = None;
+            // Fresh transcript, fresh dispatches: no inherited mode.
+            crate::tool::agent::update_launch_spec(|spec| spec.personality = None);
             let new_session_id = new_agent.session_id.clone();
             let _ = session::set_active_session(&cwd, &dest);
             swap_agent_with_reason(agent_slot, new_agent, "import").await;
@@ -210,6 +217,7 @@ pub(in crate::mode::tui) async fn export_import_actions(
             app.input.clear();
             app.thinking = None;
             refresh_status(app, agent_slot).await;
+            start_resume_compact(app, agent_slot);
             insert_line(
                 term,
                 Line::from(vec![Span::styled(

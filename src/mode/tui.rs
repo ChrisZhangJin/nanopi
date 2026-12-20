@@ -219,6 +219,11 @@ enum SlashCmd {
     /// `/effort [low|medium|high|xhigh|max|auto]`: the thinking level
     /// (the same one Shift+Tab cycles), shown or set.
     Effort,
+    /// `/personality [efficient|cautious|off]`: the session work
+    /// personality (todo-0.19.1 #7), shown or set. Prompt-level
+    /// strategy only: never changes routing `WorkPreference`, tool
+    /// permissions or confirmations. Persisted per session.
+    Personality,
     // Not here: /thinking. PI exposes thinking-budget control as a
     // keybinding (Shift+Tab cycle), not a slash command — see
     // packages/coding-agent/src/core/keybindings.ts:73-76.
@@ -380,6 +385,8 @@ fn cycle_settings_row(app: &mut App, row: SettingsRow) {
         SettingsRow::AutoCompact => {
             let c = app.settings_file.auto_compact.unwrap_or(true);
             app.settings_file.auto_compact = Some(!c);
+            let cfg_on = crate::config::load_config(&app.cwd).map_or(true, |c| c.auto_compact());
+            crate::agent::compact::set_auto_compact(cfg_on && !c);
         }
         SettingsRow::DefaultTrust => {
             let c = app.settings_file.default_project_trust.unwrap_or(T::Ask);
@@ -564,6 +571,11 @@ fn slash_items() -> Vec<MenuItem<SlashCmd>> {
             "/effort",
             "Thinking effort: /effort low | medium | high | xhigh | max | auto (bare: show what the model receives)",
             SlashCmd::Effort,
+        ),
+        MenuItem::new(
+            "/personality",
+            "Work personality: /personality efficient | cautious | off (bare: show current)",
+            SlashCmd::Personality,
         ),
         MenuItem::new(
             "/memory",
@@ -952,6 +964,13 @@ pub async fn run_tui_mode(
         })
         .await;
     }
+    // todo 0.19.1 #3: backfill historical goal tags (trusted outcome tags
+    // and archived plan goal tags) so `/account` offers them after an
+    // upgrade without any user action. Detached thread, idempotent, never
+    // overwrites newer rows, never blocks or fails startup.
+    if let Some(home) = crate::paths::nanopi_home() {
+        crate::stats::outcome_archive::backfill_goal_tags_in_background(&home, &cwd);
+    }
 
     let provider = crate::provider::build(
         api_kind,
@@ -1007,6 +1026,7 @@ pub async fn run_tui_mode(
     // Re-read it here; a parse failure already surfaced through
     // load_settings, so fall back to defaults rather than re-report.
     let cfg_for_build = crate::config::load_config(&cwd).unwrap_or_default();
+    crate::agent::compact::set_resume_min_tokens(cfg_for_build.resume_min_tokens());
     // See the matching comment in `mode/print.rs`: a settings error is
     // always a user-config mistake, and the old `HooksConfig::default()`
     // fallback silently disarmed every hook in the file.
@@ -1056,10 +1076,32 @@ pub async fn run_tui_mode(
         });
         print_skill_diagnostics(&diags);
         seed_default_effort(&mut a, settings_file.thinking_level);
+        // todo-0.19.1 #7: a resumed session restores the personality its
+        // entries recorded. `hydrate_resumed` composed the base WITHOUT
+        // it (the Agent starts unset), so append the strategy section to
+        // whatever base the resume path ended with — through
+        // `set_system_base`, never a direct `context.system` write.
+        if a.system_base.is_some() {
+            let base = a.system_base.clone().expect("checked above");
+            a.set_system_base(append_personality_to_base(&base, a.personality));
+        }
         a
     };
 
+    // ISSUE #5: the idle timer resumes from the session's local metadata.
+    let saved_activity = agent.compact_gate.last_activity().map(str::to_owned);
     let agent_slot: Arc<Mutex<Option<Agent>>> = Arc::new(Mutex::new(Some(agent)));
+
+    // todo-0.19.1 #7: pin the session personality into the dispatch
+    // launch spec, AFTER the agent (and its restored value) exists.
+    // Agents dispatched from here carry this mode in their brief;
+    // `/personality` updates it through `update_launch_spec`.
+    {
+        let g = agent_slot.lock().await;
+        if let Some(p) = g.as_ref().and_then(|a| a.personality) {
+            crate::tool::agent::update_launch_spec(|spec| spec.personality = Some(p));
+        }
+    }
 
     // Session-start hook fires once.
     {
@@ -1137,6 +1179,12 @@ pub async fn run_tui_mode(
         .max_replay_entries
         .unwrap_or(DEFAULT_MAX_REPLAY_ENTRIES);
     app.inline_think_tags = inline_think_tags;
+    app.idle_compact_after = cfg_for_build.experimental.idle_compact_after();
+    app.last_activity = restored_last_activity(
+        saved_activity.as_deref(),
+        std::time::Instant::now(),
+        chrono::Utc::now(),
+    );
     app.mcp = mcp;
     // ORC-02: seed from config.toml's `[experimental] orchestrator`
     // (single source of truth, Pitfall 4) and apply the swap to the
@@ -1216,6 +1264,9 @@ pub async fn run_tui_mode(
             )?;
         }
     }
+    // A resumed session's compaction check runs now, in the background,
+    // not when the first message is sent.
+    start_resume_compact(&mut app, &agent_slot);
     let mut result = run_app(
         &mut terminal,
         &mut app,
@@ -1651,6 +1702,11 @@ struct App {
     /// Cached thinking level from the current Agent, for the footer.
     /// Synced by `refresh_status` (or immediately after `/effort`).
     thinking: Option<crate::agent::thinking::ThinkingLevel>,
+    /// Cached session work personality (`/personality`, todo-0.19.1
+    /// #7), for the footer and the command's show output. Synced by
+    /// `refresh_status` (or immediately after `/personality`). `None`
+    /// = unset: the footer shows nothing and behavior is unchanged.
+    personality: Option<crate::personality::Personality>,
     /// Partial assistant text still being streamed on the "current
     /// line". Flushed to scrollback via insert_before on newline / turn
     /// end.
@@ -1777,6 +1833,15 @@ struct App {
     /// Messages entered while compaction runs. They are handled only
     /// once it finishes, in order.
     compact_queue: std::collections::VecDeque<QueuedTurn>,
+    /// ISSUE #5 experiment: `[experimental] idle_compact_after_secs`.
+    /// `None` (the default) disables idle compaction entirely.
+    idle_compact_after: Option<std::time::Duration>,
+    /// Last user/turn activity. Local, in-process metadata only: it is
+    /// never written into any message sent to a provider.
+    last_activity: std::time::Instant,
+    /// Yield token of the idle pass running in `compact_task`, if that
+    /// task is one. A user submit cancels it (user input wins).
+    idle_compact: Option<CancellationToken>,
     /// The compaction panel was on screen at the last tick (one more
     /// redraw clears it when it goes).
     compact_shown: bool,
@@ -1894,6 +1959,7 @@ impl App {
             pending_fork: None,
             summarize_task: None,
             thinking: None,
+            personality: None,
             turn_was_cancelled: false,
             resume_picker: None,
             agents_picker: None,
@@ -1974,6 +2040,9 @@ impl App {
             dream_task: None,
             compact_task: None,
             compact_queue: Default::default(),
+            idle_compact_after: None,
+            last_activity: std::time::Instant::now(),
+            idle_compact: None,
             compact_shown: false,
             collapsed_reports: Default::default(),
             dock_h: DOCK_HEIGHT,

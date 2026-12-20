@@ -21,7 +21,8 @@ pub(super) fn classify(action: &KeyAction) -> TurnClass {
         | SetOrchestrator(_)
         | ApplyName(_)
         | Reload
-        | Effort(EffortCmd::Set(_)) => TurnClass::Deferred,
+        | Effort(EffortCmd::Set(_))
+        | Personality(PersonalityCmd::Set(_)) => TurnClass::Deferred,
         Profile(ProfileCmd::Use(Some(_))) => TurnClass::Deferred,
         NewSession | ResumeSession(_) | ApplyImport(_) | ApplyExport(_) | OpenForkPicker
         | ForkChosen(..) => TurnClass::NeedsIdle,
@@ -88,6 +89,7 @@ pub(super) fn classify(action: &KeyAction) -> TurnClass {
         | GoalLoopUsage(_)
         | Background(_)
         | Effort(EffortCmd::Show)
+        | Personality(PersonalityCmd::Show)
         | OpenAgentPanel(_)
         | CloseAgentPanel
         | CancelGoalPrep
@@ -99,6 +101,7 @@ pub(super) fn classify(action: &KeyAction) -> TurnClass {
         | CloseAgentPanelLegacy
         | CycleAgentPanel(_)
         | CyclePanelTab(_)
+        | ToggleAgentPanelDetail
         | Memory(_)
         | Dream(_)
         | DreamFinished(_)

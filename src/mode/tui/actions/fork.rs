@@ -310,13 +310,25 @@ pub(in crate::mode::tui) async fn execute_fork(
         app.saved_registry = None;
         apply_orchestrator_mode(app, &mut new_agent, true);
     }
+    // todo-0.19.1 #7: the fork copied any PersonalityChange entries,
+    // so `load_session` replayed them into the fork agent's value.
+    if new_agent.system_base.is_some() {
+        let base = new_agent.system_base.clone().expect("checked above");
+        new_agent.set_system_base(append_personality_to_base(&base, new_agent.personality));
+    }
+    app.personality = new_agent.personality;
     let new_session_id = new_header.id;
 
+    // The fork carries the source's replayed mode; dispatches from the
+    // fork must pin THAT value, not the live session's.
+    let forked_personality = new_agent.personality;
+    crate::tool::agent::update_launch_spec(|spec| spec.personality = forked_personality);
     swap_agent_with_reason(agent_slot, new_agent, "fork").await;
 
     app.model_probe = None;
     app.session_id = new_session_id.to_string();
     refresh_status(app, agent_slot).await;
+    start_resume_compact(app, agent_slot);
     app.input.clear();
     if let Some(text) = fork.prefill.as_ref().filter(|s| !s.is_empty()) {
         app.input.insert_str(text);

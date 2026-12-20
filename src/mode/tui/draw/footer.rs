@@ -173,6 +173,18 @@ pub(in crate::mode::tui) fn stats_footer(app: &App, width: usize) -> Line<'stati
     if app.status == Status::Streaming {
         operational.push(Span::styled("streaming", Style::new().fg(Color::Yellow)));
     }
+    // Session work personality (todo-0.19.1 #7). Shown only when set:
+    // unset keeps the footer byte-identical to before. Wide terminals
+    // get the full name, narrow ones the short form — `push_
+    // footer_field` drops fields that no longer fit either way.
+    if let Some(p) = app.personality {
+        let field = if width >= 60 {
+            p.label().to_ascii_lowercase()
+        } else {
+            p.short_footer().to_string()
+        };
+        operational.push(Span::styled(field, Style::new().fg(Color::Indexed(108))));
+    }
     for seg in goal_loop_segments(app, std::time::Instant::now()) {
         operational.push(Span::styled(seg, Style::new().fg(Color::Magenta)));
     }

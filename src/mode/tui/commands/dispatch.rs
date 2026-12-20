@@ -526,6 +526,10 @@ pub(in crate::mode::tui) fn dispatch_slash(cmd: SlashCmd, arg: String) -> KeyAct
             Ok(cmd) => KeyAction::Effort(cmd),
             Err(msg) => KeyAction::GoalLoopUsage(msg),
         },
+        SlashCmd::Personality => match parse_personality_args(&arg) {
+            Ok(cmd) => KeyAction::Personality(cmd),
+            Err(msg) => KeyAction::GoalLoopUsage(msg),
+        },
         SlashCmd::Loop => match crate::loops::parse_args(&arg) {
             Ok(cmd) => KeyAction::Loop(cmd),
             Err(msg) => KeyAction::GoalLoopUsage(format!("{msg}\n{}", crate::loops::USAGE)),

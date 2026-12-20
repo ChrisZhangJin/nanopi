@@ -118,6 +118,7 @@ fn front_matter_brief(dir: &Path) {
         label: None,
         worktree: None,
         branch: None,
+        personality: None,
         name: None,
     };
     std::fs::write(
@@ -494,6 +495,7 @@ fn meta() -> BriefMeta {
         label: None,
         worktree: None,
         branch: None,
+        personality: None,
         name: None,
     }
 }

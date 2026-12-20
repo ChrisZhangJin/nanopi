@@ -111,6 +111,7 @@ pub const RESERVED_COMMAND_NAMES: &[&str] = &[
     "base",
     "dream",
     "effort",
+    "personality",
     "memory",
     "goal",
     "loop",

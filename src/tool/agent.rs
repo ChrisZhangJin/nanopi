@@ -94,6 +94,13 @@ pub struct ChildLaunchSpec {
     pub disabled_models: Vec<crate::account::ModelRef>,
     /// M5: worktree merge settings (`[verify]`, `[workers]`).
     pub merge: MergePolicy,
+    /// Session work personality at dispatch time (todo-0.19.1 #7).
+    /// Read ONCE in `prepare_routed_run` and written into that agent's
+    /// brief (strategy paragraph + front matter), so the dispatch is
+    /// pinned: a later `/personality` switch affects only agents
+    /// dispatched afterwards. `None` = unset — briefs stay byte-
+    /// identical to before.
+    pub personality: Option<crate::personality::Personality>,
 }
 
 /// M5: how isolated worktrees are verified and merged.

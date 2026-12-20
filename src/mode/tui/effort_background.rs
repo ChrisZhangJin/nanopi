@@ -101,6 +101,130 @@ pub(super) async fn apply_effort(
     )
 }
 
+// ── /personality ──────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum PersonalityCmd {
+    /// Bare `/personality`: show the current mode.
+    Show,
+    /// `/personality efficient|cautious`; `None` = off (clear).
+    Set(Option<crate::personality::Personality>),
+}
+
+pub(super) const PERSONALITY_USAGE: &str = "usage: /personality [efficient | cautious | off]   (no argument: show the current personality)";
+
+pub(super) fn parse_personality_args(arg: &str) -> Result<PersonalityCmd, String> {
+    let a = arg.trim().to_ascii_lowercase();
+    match a.as_str() {
+        "" => Ok(PersonalityCmd::Show),
+        "off" | "clear" | "default" | "none" => Ok(PersonalityCmd::Set(None)),
+        other => {
+            let p = crate::personality::Personality::parse(other)
+                .ok_or_else(|| format!("unknown personality `{arg}`\n{PERSONALITY_USAGE}"))?;
+            Ok(PersonalityCmd::Set(Some(p)))
+        }
+    }
+}
+
+/// Describe what a mode changes, for the command's show/set output.
+/// Permissions and routing are named so the user sees what is NOT
+/// touched (todo-0.19.1 #7 boundary).
+pub(super) fn personality_description(p: crate::personality::Personality) -> &'static str {
+    match p {
+        crate::personality::Personality::Efficient => {
+            "record results and blockers along the way; merge checks and run them once at the end"
+        }
+        crate::personality::Personality::Cautious => {
+            "verifiable evidence at risk boundaries; verify scope and backups before writes/deletes (a backup is not authorization)"
+        }
+    }
+}
+
+/// Apply a `/personality` choice to the live agent: persist the switch
+/// as a session entry (so resume restores it), update the agent, and
+/// recompose the system prompt through the same `set_system_base` path
+/// `/reload` and `/orchestrator` use. The agent must be idle — like
+/// `/effort`, a turn in flight refuses, which also keeps the pinned
+/// modes of already-dispatched agents untouched by construction.
+pub(super) async fn apply_personality(
+    term: &mut Term,
+    app: &mut App,
+    agent_slot: &Arc<Mutex<Option<Agent>>>,
+    next: Option<crate::personality::Personality>,
+) -> Result<()> {
+    let from = {
+        let mut g = agent_slot.lock().await;
+        let Some(a) = g.as_mut() else {
+            return goal_line(
+                term,
+                "the agent is busy; try again when the turn ends",
+                Color::Yellow,
+            );
+        };
+        let from = a.personality;
+        // Persisted so the choice survives /resume and restarts; a
+        // failed append only means the choice is not restored later.
+        let _ = crate::session::append_personality_change(&a.session_path, from, next);
+        a.personality = next;
+        from
+    };
+    // Recompose the prompt base in place, exactly like /reload: the
+    // orchestrator-aware composer reads the agent's own fields. Also
+    // re-pin the dispatch launch spec so agents dispatched from now on
+    // get the new mode; already-running agents are untouched (their
+    // briefs carry the mode they were dispatched with).
+    {
+        let mut g = agent_slot.lock().await;
+        if let Some(a) = g.as_mut() {
+            let base = orchestrator_aware_base_prompt(a, app.orchestrator);
+            a.set_system_base(append_personality_to_base(&base, a.personality));
+        }
+        crate::tool::agent::update_launch_spec(|spec| spec.personality = next);
+    }
+    app.personality = next;
+    let line = match next {
+        None => match from {
+            None => "personality: (unset — default behavior)".to_string(),
+            Some(f) => format!("personality → unset (was {})", f.label()),
+        },
+        Some(p) => match from {
+            Some(f) if f == p => format!("personality: {} (already set)", p.label()),
+            _ => format!(
+                "[personality → {} · {}]",
+                p.label(),
+                personality_description(p)
+            ),
+        },
+    };
+    insert_line(
+        term,
+        Line::from(vec![Span::styled(
+            line,
+            Style::default()
+                .fg(Color::Indexed(108))
+                .add_modifier(Modifier::ITALIC),
+        )]),
+    )?;
+    dim_line(
+        term,
+        "  applies to this session's prompt and to agents dispatched from now on; \
+         running agents keep the mode their brief pinned. Routing, permissions and \
+         confirmations are unchanged.",
+    )
+}
+
+/// The system-prompt base with the personality strategy section
+/// appended. Absent (byte-identical base) when unset.
+pub(super) fn append_personality_to_base(
+    base: &str,
+    personality: Option<crate::personality::Personality>,
+) -> String {
+    match personality {
+        Some(p) => format!("{base}{}", crate::personality::system_prompt_section(p)),
+        None => base.to_owned(),
+    }
+}
+
 // ── /background ───────────────────────────────────────────────────────
 
 /// What a session back from the background still owes its goal.
