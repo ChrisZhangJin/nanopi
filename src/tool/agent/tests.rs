@@ -2218,7 +2218,16 @@ fn auto_item() -> AgentItem {
 #[cfg(unix)]
 #[tokio::test]
 async fn auto_dispatch_records_a_scored_route_and_skips_unavailable_endpoints() {
-    let (cwd, l) = auto_launcher(crate::worker_routing::random_index);
+    let (cwd, mut l) = auto_launcher(crate::worker_routing::random_index);
+    // Both test hooks are deterministic here: `pick` always takes the
+    // first ranked worker and `uniform` is a constant 0.9 — above the
+    // 0.05 explore rate, so no exploration, and a constant source the
+    // Marsaglia–Tsang sampler evaluates the same way for every prior,
+    // giving gpt-5.4 (prior 0.85) a sample well clear of the others.
+    let mut r = (**l.spec.routing.as_ref().unwrap()).clone();
+    r.pick = |_| 0;
+    r.uniform = || 0.9;
+    l.spec.routing = Some(Arc::new(r));
     let item = auto_item();
     let out = run_item(&l, &item, &item.task, AgentScope::User, cwd.path()).await;
     assert!(!out.is_error, "{}", out.content);
