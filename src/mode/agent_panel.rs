@@ -838,10 +838,18 @@ fn routing_evidence_lines(meta: &serde_json::Value, retried: bool) -> Vec<CardLi
                 _ => "—".to_string(),
             }
         };
-        let est_cost = s["est_cost"]
-            .as_f64()
-            .map(|v| format!("${v:.4}"))
-            .unwrap_or_else(|| "—".into());
+        // "unknown" only behind the explicit `cost_known: false` marker;
+        // an old archive without the field keeps reading "—".
+        let est_cost = s["est_cost"].as_f64().map_or_else(
+            || {
+                if s["cost_known"].as_bool() == Some(false) {
+                    "unknown".to_string()
+                } else {
+                    "—".to_string()
+                }
+            },
+            |v| format!("${v:.4}"),
+        );
         let ms = |v: &Value| v.as_u64().map(|v| format!("{v}ms"));
         let latency = match (ms(&s["latency_1h"]), ms(&s["latency_7d"])) {
             (Some(h), Some(d)) => format!("{h}/{d}"),

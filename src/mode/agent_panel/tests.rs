@@ -647,6 +647,39 @@ fn legacy_routing_evidence_shows_dashes_for_new_columns() {
     assert!(!text.contains("0.900"), "{text}");
 }
 
+/// `cost_known: false` (a candidate with no price and no cost score)
+/// renders "unknown" in the Est. cost cell; a null est_cost without the
+/// marker — an old archive — keeps reading "—", never a guess.
+#[test]
+fn unknown_cost_renders_unknown_only_behind_the_marker() {
+    let dir = tempfile::tempdir().unwrap();
+    write_brief(dir.path(), "dispatch fixture");
+    let meta = serde_json::json!({
+        "chosen": "team/winner", "scored_count": 2,
+        "candidates": [
+            {"id":"team/winner", "selected":true, "mean":0.8, "n":8,
+             "est_cost":null, "cost_known":false},
+            {"id":"acct/legacy", "mean":0.6, "n":3}
+        ]
+    });
+    let path = dir.path().join(crate::agent::brief::ROUTE_META_FILE);
+    std::fs::write(&path, meta.to_string()).unwrap();
+    let text = card_text(&brief_lines(dir.path(), true));
+    assert!(
+        text.contains("team/winner [Selected]\t0.800 (n=8, —)\tunknown\t"),
+        "{text}"
+    );
+    assert!(
+        text.contains("acct/legacy\t0.600 (n=3, —)\t—\t"),
+        "a null without the marker stays a dash: {text}"
+    );
+    // The narrow draw shows the same values per column.
+    let view = PanelView::new(&entry(dir.path(), AgentState::Running), None);
+    let narrow = draw_text(&view, Rect::new(0, 0, 46, 60));
+    assert!(narrow.contains("Est. cost: unknown"), "{narrow}");
+    assert!(narrow.contains("Est. cost: —"), "{narrow}");
+}
+
 /// Nanopi-generated routing fields (chosen id, task tag, candidate id,
 /// layer) are sanitized for terminal safety but never secret-redacted:
 /// a 32+ character model id is not a free-text secret and must render

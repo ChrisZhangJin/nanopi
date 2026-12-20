@@ -1941,6 +1941,18 @@ pool = ['alpha/gpt-5.4', 'beta/org/fallback', 'alpha/gpt-5.4-mini']
         tools_known(l);
     };
     configure(&mut l, &cfg);
+    // Fixture models carry no catalogue metadata, so under the
+    // unknown-cost rule org/fallback would pay no cost at all and win
+    // Economy on price alone. Give it a catalogue cost score so this
+    // test keeps exercising a priced pick and the failover below.
+    let mut r = (**l.spec.routing.as_ref().unwrap()).clone();
+    r.models
+        .iter_mut()
+        .find(|m| m.id == "beta/org/fallback")
+        .unwrap()
+        .tags
+        .cost = Some(5);
+    l.spec.routing = Some(Arc::new(r));
     let routing = l.spec.routing.as_ref().unwrap();
     assert_eq!(routing.ranked(None)[0].id, "alpha/gpt-5.4");
     let record = |id, ms| {

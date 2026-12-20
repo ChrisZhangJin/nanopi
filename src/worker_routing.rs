@@ -565,7 +565,7 @@ impl WorkerRouting {
                     w_succ,
                     w_fail,
                     n: n.min(u32::MAX as u64) as u32,
-                    cost_score: m.tags.cost.map_or(3.0, f64::from),
+                    cost_score: m.tags.cost.map(f64::from),
                     price,
                     mean_tokens: row.and_then(|o| measured(o.avg_tokens)),
                     mean_ms: row
@@ -871,10 +871,12 @@ pub struct CandidateInput {
     pub w_succ: f64,
     pub w_fail: f64,
     pub n: u32,
-    /// Catalogue cost score 1–5; 3 when unknown.
-    pub cost_score: f64,
+    /// Catalogue cost score 1–5; `None` when the model has none — with
+    /// no price either, the candidate's cost is unknown.
+    pub cost_score: Option<f64>,
     /// Catalogue list price `(input, output)`, USD per million tokens;
-    /// `None` when the model has none (then `cost_score` stands in).
+    /// `None` when the model has none (then `cost_score` stands in,
+    /// when it exists).
     pub price: Option<(f64, f64)>,
     pub mean_tokens: Option<f64>,
     pub mean_ms: Option<f64>,
@@ -915,8 +917,14 @@ pub struct Scored {
     /// Total score: `−cost − time − net_penalty − penalty + tag bonus`.
     pub utility: f64,
     /// Estimated USD cost of the task on this candidate; `None` when no
-    /// candidate has a price (then nothing is shown, design §12.8).
+    /// candidate has a price (then nothing is shown, design §12.8) or
+    /// when this candidate's cost is unknown.
     pub est_cost: Option<f64>,
+    /// Whether the model's cost is known: a price or a catalogue cost
+    /// score. An unknown cost gets no penalty and no `est_cost`;
+    /// route.json records `cost_known: false` and the panel shows
+    /// "unknown" (design §12.8).
+    pub cost_known: bool,
     /// Median network first-byte over the last hour / 7 days (design
     /// §12.8); `None` when the store has no samples.
     pub latency_1h: Option<u64>,
@@ -996,6 +1004,9 @@ fn priced_cost(price: (f64, f64), tokens: f64) -> f64 {
 /// candidate without latency samples is charged no speed score; the
 /// network penalty (0–1.5, design §12.6) and load/low-balance pressure
 /// subtract; a preference-tag match adds 1 under Economy and Auto.
+/// A candidate with neither a price nor a cost score has an unknown
+/// cost: no raw cost, no cost penalty, no `est_cost`, and it never
+/// sets the cheapest-cost base.
 /// Economy ranks candidates with posterior ≥ [`QUALIFIED_MIN_SUCCESS`]
 /// by total score; without any qualified candidate the highest success
 /// wins (ties by id). High Quality orders by reliability — the leading
@@ -1021,23 +1032,26 @@ pub fn score_candidates(
     // Priced candidates cost `price × estimated tokens` in USD. Without any
     // price this is the old `cost_score × tokens`; when only some are priced,
     // the others' score is mapped to a USD-equivalent so both compare.
+    // A candidate with neither a price nor a cost score has an unknown
+    // cost: `None`, so it neither earns a penalty nor sets the base.
     let any_priced = inputs.iter().any(|c| c.price.is_some());
     let raw_cost: Vec<Option<f64>> = inputs
         .iter()
         .map(|c| {
             let tokens = c.mean_tokens.unwrap_or(avg_tokens);
-            Some(match c.price {
-                Some(price) => priced_cost(price, tokens),
-                None if any_priced => {
-                    priced_cost((cost_score_usd(c.cost_score), 0.0), tokens)
-                        / (1.0 - OUTPUT_TOKEN_SHARE)
-                }
-                None => c.cost_score * tokens,
-            })
+            match (c.price, c.cost_score) {
+                (Some(price), _) => Some(priced_cost(price, tokens)),
+                (None, Some(score)) if any_priced => Some(
+                    priced_cost((cost_score_usd(score), 0.0), tokens) / (1.0 - OUTPUT_TOKEN_SHARE),
+                ),
+                (None, Some(score)) => Some(score * tokens),
+                (None, None) => None,
+            }
         })
         .collect();
     // Cost penalty: one point per multiple over the cheapest candidate,
     // capped (design §12.2). A free cheapest candidate caps any cost.
+    // An unknown cost (`None`) earns no penalty and never sets `base_cost`.
     let base_cost = raw_cost
         .iter()
         .flatten()
@@ -1108,6 +1122,7 @@ pub fn score_candidates(
                 balance_penalty,
                 utility,
                 est_cost: any_priced.then(|| raw_cost[i]).flatten(),
+                cost_known: raw_cost[i].is_some(),
                 latency_1h: c.network.median_1h_ms,
                 latency_7d: c.network.median_7d_ms,
                 explored,
@@ -1293,7 +1308,16 @@ fn reason_line(pref: WorkPreference, scored: &[Scored], ci: usize) -> String {
             } else {
                 let busy = |s: &Scored| s.penalty - s.balance_penalty;
                 [
-                    (o.cost - c.cost, "costlier"),
+                    // Never "costlier" when either side's cost is
+                    // unknown: there is nothing to compare.
+                    (
+                        if o.cost_known && c.cost_known {
+                            o.cost - c.cost
+                        } else {
+                            f64::NEG_INFINITY
+                        },
+                        "costlier",
+                    ),
                     (o.time - c.time, "slower"),
                     (o.net_penalty - c.net_penalty, "network"),
                     (busy(o) - busy(c), "busier"),
@@ -1341,6 +1365,7 @@ pub fn route_candidates_json(
                     else { None },
                 "close": s.close, "layer": s.layer, "preferred": s.preferred,
                 "est_cost": s.est_cost.map(r),
+                "cost_known": s.cost_known,
                 "latency_1h": s.latency_1h, "latency_7d": s.latency_7d,
                 "net_penalty": r(s.net_penalty),
                 "cost_penalty": r(s.cost), "time_penalty": r(s.time),

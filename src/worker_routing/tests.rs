@@ -457,7 +457,7 @@ fn cand(id: &str, prior: f64, s: f64, f: f64, cost: f64) -> CandidateInput {
         w_succ: s,
         w_fail: f,
         n: (s + f) as u32,
-        cost_score: cost,
+        cost_score: Some(cost),
         price: None,
         mean_tokens: None,
         mean_ms: None,
@@ -599,6 +599,7 @@ fn sc(id: &str, mean: f64, n: u32, cost: f64, utility: f64) -> Scored {
         balance_penalty: 0.0,
         utility,
         est_cost: None,
+        cost_known: true,
         latency_1h: None,
         latency_7d: None,
         explored: false,
@@ -646,6 +647,7 @@ fn route_candidates_json_preserves_selected_beyond_top_n() {
     assert_eq!(rows[2]["layer"], "prior");
     assert_eq!(rows[2]["sample_kind"], "Thompson");
     assert_eq!(rows[2]["preferred"], false);
+    assert_eq!(rows[3]["cost_known"], true);
 }
 
 #[test]
@@ -1142,6 +1144,76 @@ fn a_cheap_unreliable_priced_model_does_not_win() {
     ];
     let s = score_candidates(WorkPreference::Economy, &inputs, 0.0, &mut seeded(15));
     assert_eq!(order(&s), ["frontier", "cheap"]);
+}
+
+/// A model with neither a price nor a cost score (tencent/hy4-flash on
+/// a real dispatch, shown as $24.365 against mimo's $1.308) has an
+/// unknown cost: no raw cost, no penalty, no est_cost, and it never
+/// sets the cheapest-cost base the priced models compare against.
+#[test]
+fn unknown_cost_is_never_guessed_at_three_dollars() {
+    let mut a = priced(cand("mimo/mimo-v2.6-flash", 0.7, 6.0, 2.0, 3.0), 0.14, 0.28);
+    a.mean_tokens = Some(1_000_000.0);
+    let mut b = cand("tencent/hy4-flash", 0.7, 6.0, 2.0, 3.0);
+    b.cost_score = None;
+    b.mean_tokens = Some(1_000_000.0);
+    let mut c = cand("tencent/deepseek-v4.1-flash-1214", 0.7, 6.0, 2.0, 3.0);
+    c.cost_score = None;
+    c.mean_tokens = Some(1_000_000.0);
+    let s = score_candidates(WorkPreference::Economy, &[a, b, c], 0.0, &mut seeded(21));
+    let g = |id: &str| s.iter().find(|x| x.id == id).unwrap();
+    for id in ["tencent/hy4-flash", "tencent/deepseek-v4.1-flash-1214"] {
+        let x = g(id);
+        assert_eq!(x.cost, 0.0, "no cost penalty: {id} {x:?}");
+        assert_eq!(x.est_cost, None, "no guessed price: {id} {x:?}");
+        assert!(!x.cost_known, "{id}");
+    }
+    // The priced model keeps its real price: 1M tokens × $0.14 in /
+    // $0.28 out, and the unpriced ones do not make it look costly.
+    let m = g("mimo/mimo-v2.6-flash");
+    assert_eq!(m.cost, 0.0, "{m:?}");
+    assert!(m.cost_known);
+    let expected = priced_cost((0.14, 0.28), 1_000_000.0);
+    assert!((m.est_cost.unwrap() - expected).abs() < 1e-12, "{m:?}");
+    // No pairwise "costlier" when either side's cost is unknown.
+    for chosen in ["mimo/mimo-v2.6-flash", "tencent/hy4-flash"] {
+        let r = route_reason(WorkPreference::Economy, &s, chosen, &[]);
+        assert!(!r.contains("costlier"), "{r}");
+    }
+}
+
+/// A cost score without a price still compares on the mapped USD scale
+/// when the other candidates are priced (no regression to unknown).
+#[test]
+fn cost_score_without_price_still_gets_the_mapped_penalty() {
+    let mixed = [
+        priced(cand("listed", 0.7, 6.0, 2.0, 3.0), 1.0, 4.0),
+        cand("scored", 0.7, 6.0, 2.0, 1.0),
+    ];
+    let s = score_candidates(WorkPreference::Economy, &mixed, 0.0, &mut seeded(22));
+    let g = |id: &str| s.iter().find(|x| x.id == id).unwrap();
+    assert!(g("listed").cost_known && g("scored").cost_known);
+    // cost 1 ≈ $0.3/Mtok undercuts the $1/$4 listed price, so the
+    // scored candidate is the base and the listed one pays the cap.
+    assert_eq!(g("scored").cost, 0.0, "{s:?}");
+    assert_eq!(g("listed").cost, COST_PENALTY_CAP, "{s:?}");
+    assert!(g("listed").est_cost.is_some());
+    assert!(g("scored").est_cost.is_some());
+}
+
+/// The pairwise reason never calls a candidate "costlier" when either
+/// side's cost is unknown, even when the known side carries a penalty.
+#[test]
+fn reason_never_says_costlier_with_an_unknown_cost() {
+    let mut unknown = sc("b/unknown", 0.9, 5, 0.0, 0.5);
+    unknown.cost_known = false;
+    let both = [unknown, sc("a/known", 0.9, 5, 2.0, 0.5)];
+    let r = route_reason(WorkPreference::Economy, &both, "b/unknown", &[]);
+    assert!(!r.contains("costlier"), "{r}");
+    // Both sides known: the label still works.
+    let known = [sc("a/x", 0.9, 5, 0.0, 0.5), sc("b/y", 0.9, 5, 2.0, 0.5)];
+    let r = route_reason(WorkPreference::Economy, &known, "a/x", &[]);
+    assert!(r.contains("(costlier)"), "{r}");
 }
 
 /// Todo 0.19.1 #6: test-fixture and unknown-identity outcome rows never
