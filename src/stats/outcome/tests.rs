@@ -154,11 +154,109 @@ fn stats_decay_group_and_skip_unscored() {
     assert_eq!(easy.n, 2, "the NULL score is not a sample");
     assert!((easy.w_succ - 1.0).abs() < 1e-9);
     assert!((easy.w_fail - 0.5).abs() < 1e-9, "30 days = one half-life");
-    assert!((easy.avg_turns - 20.0).abs() < 1e-9);
-    assert!((easy.avg_tokens - 2000.0).abs() < 1e-9);
-    assert!((easy.avg_duration_ms - 30_000.0).abs() < 1e-9);
+    // The old row has duration_ms = 0, which is not plausible, so the
+    // averages cover the good row only while `n` still counts both.
+    assert!((easy.avg_turns - 10.0).abs() < 1e-9);
+    assert!((easy.avg_tokens - 1000.0).abs() < 1e-9);
+    assert!((easy.avg_duration_ms - 60_000.0).abs() < 1e-9);
     let hard = &stats[2];
     assert!((hard.w_succ - 0.125).abs() < 1e-9 && (hard.w_fail - 0.125).abs() < 1e-9);
+}
+
+/// Broken rows (`tokens = 0`, a 3 h stuck duration) stay in `n` and the
+/// success weights but never enter the averages routing reads (0.19.3 #1).
+#[test]
+fn outcome_stats_averages_skip_broken_rows_but_count_them() {
+    let _home = crate::TempNanopiHome::new();
+    let mut s = Store::open_default().unwrap();
+    let mut good1 = row("r", "a1", "m1", "medium", NOW, Some(1.0));
+    good1.turns = 10;
+    good1.tokens = 1000;
+    good1.duration_ms = 60_000;
+    s.record_outcome(&good1).unwrap();
+    let mut good2 = row("r", "a2", "m1", "medium", NOW, Some(0.0));
+    good2.turns = 30;
+    good2.tokens = 3000;
+    good2.duration_ms = 180_000;
+    s.record_outcome(&good2).unwrap();
+    // The real broken record: no tokens, three hours of wall time.
+    let mut stuck = row("r", "a3", "m1", "medium", NOW, Some(1.0));
+    stuck.turns = 0;
+    stuck.tokens = 0;
+    stuck.duration_ms = 10_800_000;
+    s.record_outcome(&stuck).unwrap();
+
+    let agg = s
+        .outcome_stats(NOW, OUTCOME_HALF_LIFE_DAYS)
+        .unwrap()
+        .into_iter()
+        .find(|a| a.difficulty == "medium")
+        .expect("medium group");
+    // Averages cover the two good rows only.
+    assert!((agg.avg_turns - 20.0).abs() < 1e-9);
+    assert!((agg.avg_tokens - 2000.0).abs() < 1e-9);
+    assert!((agg.avg_duration_ms - 120_000.0).abs() < 1e-9);
+    // `n` and the success weights still see every row: a stuck run is
+    // still an outcome.
+    assert_eq!(agg.n, 3);
+    assert!((agg.w_succ - 2.0).abs() < 1e-9);
+    assert!((agg.w_fail - 1.0).abs() < 1e-9);
+}
+
+/// A group whose only row is broken averages to 0, which routing's
+/// `measured` closure (`is_finite && > 0`) reads as "no data" (`None`).
+#[test]
+fn outcome_stats_broken_only_group_averages_to_zero() {
+    let _home = crate::TempNanopiHome::new();
+    let mut s = Store::open_default().unwrap();
+    let mut stuck = row("r", "a1", "m1", "medium", NOW, Some(1.0));
+    stuck.tokens = 0;
+    stuck.duration_ms = 10_800_000;
+    s.record_outcome(&stuck).unwrap();
+
+    let aggs = s.outcome_stats(NOW, OUTCOME_HALF_LIFE_DAYS).unwrap();
+    let agg = aggs.iter().find(|a| a.model == "m1").expect("group");
+    assert_eq!(agg.n, 1, "the broken row still counts as an outcome");
+    assert_eq!(agg.avg_tokens, 0.0);
+    assert_eq!(agg.avg_duration_ms, 0.0);
+    // The exact predicate src/worker_routing.rs applies to these averages.
+    let measured = |v: f64| (v.is_finite() && v > 0.0).then_some(v);
+    assert_eq!(measured(agg.avg_tokens), None);
+    assert_eq!(measured(agg.avg_duration_ms), None);
+}
+
+/// Exactly [`MAX_PLAUSIBLE_DURATION_MS`] (6 h) is plausible; a millisecond
+/// over is not.
+#[test]
+fn outcome_stats_duration_boundary_is_six_hours() {
+    let _home = crate::TempNanopiHome::new();
+    let mut s = Store::open_default().unwrap();
+    let six_hours = MAX_PLAUSIBLE_DURATION_MS as u64;
+    let mut edge = row("r", "a1", "m1", "medium", NOW, Some(1.0));
+    edge.duration_ms = six_hours;
+    edge.tokens = 2000;
+    s.record_outcome(&edge).unwrap();
+    let mut fine = row("r", "a2", "m2", "medium", NOW, Some(1.0));
+    fine.duration_ms = 60_000;
+    fine.tokens = 1000;
+    s.record_outcome(&fine).unwrap();
+    let mut over = row("r", "a3", "m2", "medium", NOW, Some(1.0));
+    over.duration_ms = six_hours + 1;
+    over.tokens = 999_999;
+    s.record_outcome(&over).unwrap();
+
+    let aggs = s.outcome_stats(NOW, OUTCOME_HALF_LIFE_DAYS).unwrap();
+    let get = |m: &str| aggs.iter().find(|a| a.model == m).expect("group");
+    let edge = get("m1");
+    assert!((edge.avg_duration_ms - MAX_PLAUSIBLE_DURATION_MS).abs() < 1e-9);
+    assert!((edge.avg_tokens - 2000.0).abs() < 1e-9);
+    let over = get("m2");
+    assert_eq!(over.n, 2, "the over-6h row still counts as an outcome");
+    assert!(
+        (over.avg_duration_ms - 60_000.0).abs() < 1e-9,
+        "only the in-bound row averages"
+    );
+    assert!((over.avg_tokens - 1000.0).abs() < 1e-9);
 }
 
 #[test]

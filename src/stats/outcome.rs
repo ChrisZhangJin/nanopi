@@ -23,6 +23,14 @@ pub const OUTCOME_MAX_ROWS: i64 = 20_000;
 pub const OUTCOME_HALF_LIFE_DAYS: f64 = 30.0;
 /// Multiplier applied once to a superseded dispatch's score (§5.1, §5.3).
 pub const SUPERSEDED_FACTOR: f64 = 0.3;
+/// Upper bound of a plausible dispatch duration for the usage averages in
+/// [`Store::outcome_stats`]. Six hours is far above any real run yet far
+/// below the stuck rows seen in the wild (a record with `tokens = 0` and
+/// `duration_ms = 10_800_000` made one model look 3 h slow and poisoned
+/// its token average); a row outside `0 < duration_ms <= 6 h` is ignored
+/// for averages only — it still counts for `n` and the success weights,
+/// because a stuck run is still an outcome.
+pub const MAX_PLAUSIBLE_DURATION_MS: f64 = 6.0 * 3_600_000.0;
 
 const DAY_MS: f64 = 86_400_000.0;
 
@@ -407,12 +415,20 @@ impl Store {
             OUTCOME_HALF_LIFE_DAYS
         };
         let mut out: Vec<OutcomeAgg> = Vec::new();
+        // (turns, tokens, duration_ms) sums and how many rows are plausible
+        // for them: `n` counts every scored row, these only the ones with
+        // `tokens > 0` and `0 < duration_ms <= MAX_PLAUSIBLE_DURATION_MS`.
+        // Broken rows keep their success weight but never skew the averages
+        // routing reads (`measured` treats a 0 average as "no data").
         let mut sums = (0.0f64, 0.0f64, 0.0f64);
-        let finish = |agg: &mut OutcomeAgg, s: (f64, f64, f64)| {
-            let n = agg.n.max(1) as f64;
-            agg.avg_turns = s.0 / n;
-            agg.avg_tokens = s.1 / n;
-            agg.avg_duration_ms = s.2 / n;
+        let mut plausible = 0.0f64;
+        let finish = |agg: &mut OutcomeAgg, s: (f64, f64, f64), k: f64| {
+            // With no plausible row k is 0: leave the averages at 0 so
+            // routing falls back instead of using a poisoned mean.
+            let d = if k > 0.0 { k } else { 1.0 };
+            agg.avg_turns = s.0 / d;
+            agg.avg_tokens = s.1 / d;
+            agg.avg_duration_ms = s.2 / d;
         };
         while let Some(r) = rows.next()? {
             let (account, model, difficulty): (String, String, String) =
@@ -426,9 +442,10 @@ impl Store {
             });
             if !same {
                 if let Some(prev) = out.last_mut() {
-                    finish(prev, sums);
+                    finish(prev, sums, plausible);
                 }
                 sums = (0.0, 0.0, 0.0);
+                plausible = 0.0;
                 out.push(OutcomeAgg {
                     account,
                     model,
@@ -447,12 +464,18 @@ impl Store {
             agg.w_succ += w * score;
             agg.w_fail += w * (1.0 - score);
             agg.n += 1;
-            sums.0 += turns;
-            sums.1 += tokens;
-            sums.2 += dur;
+            // Averages ignore rows that cannot be true: no tokens (a
+            // stuck or broken record) or a non-positive or absurdly long
+            // duration. Success weights above count them all.
+            if tokens > 0.0 && dur > 0.0 && dur <= MAX_PLAUSIBLE_DURATION_MS {
+                plausible += 1.0;
+                sums.0 += turns;
+                sums.1 += tokens;
+                sums.2 += dur;
+            }
         }
         if let Some(last) = out.last_mut() {
-            finish(last, sums);
+            finish(last, sums, plausible);
         }
         Ok(out)
     }
