@@ -811,13 +811,11 @@ fn plan_steps_cannot_inject_amendments_or_headings() {
 #[test]
 fn plan_from_value_parses_goals_steps_and_estimate() {
     use serde_json::json;
-    let mut v = item(
-        goal(2),
-        json!([{"text": "a", "goal": 1}, {"text": "b", "goal": 2}]),
-    );
+    // A step may omit `goal`; it then serves the agent's only goal.
+    let mut v = item(goal(1), json!([{"text": "a"}, {"text": "b", "goal": 1}]));
     v["plan"]["estimated_calls"] = json!({"min": 2, "max": 5});
     let ok = plan_from_value(&v, "").unwrap();
-    assert_eq!(ok.goals.len(), 2);
+    assert_eq!(ok.goals.len(), 1);
     assert_eq!(
         ok.steps,
         [
@@ -827,7 +825,7 @@ fn plan_from_value_parses_goals_steps_and_estimate() {
             },
             PlanStep {
                 text: "b".into(),
-                goal: 2
+                goal: 1
             }
         ]
     );
@@ -844,12 +842,12 @@ fn plan_from_value_parses_goals_steps_and_estimate() {
     );
 }
 
-/// Goals: 1–2 non-empty {goal, acceptance}; 0 or 3 is refused with
-/// the split hint.
+/// Goals: exactly one non-empty {goal, acceptance}; 0 or 2+ is refused
+/// with the split hint.
 #[test]
-fn goals_zero_or_three_are_refused() {
+fn goals_zero_or_two_are_refused() {
     use serde_json::json;
-    for n in [0, 3] {
+    for n in [0, 2, 3] {
         let err = plan_from_value(&item(goal(n), steps(1, 1)), "tasks[0]").unwrap_err();
         assert!(
             err.contains("tasks[0].goals") && err.contains("chain") && err.contains("parallel"),
@@ -896,8 +894,17 @@ fn steps_thirteen_or_bad_goal_are_refused() {
         err.contains("plan.steps[0].goal") && err.contains("1..=1"),
         "{err}"
     );
-    assert!(plan_from_value(&item(goal(2), steps(2, 3)), "").is_err());
-    assert!(plan_from_value(&item(goal(2), steps(2, 0)), "").is_err());
+    assert!(plan_from_value(&item(goal(1), steps(2, 0)), "").is_err());
+    // A step without a `goal` field is accepted: it serves goal 1.
+    assert_eq!(
+        plan_from_value(&item(goal(1), json!([{"text": "a"}])), "")
+            .unwrap()
+            .steps,
+        [PlanStep {
+            text: "a".into(),
+            goal: 1
+        }]
+    );
     for (bad, why) in [
         (json!({"task": "t", "goals": goal(1)}), "no plan"),
         (item(goal(1), json!([])), "empty"),
@@ -907,7 +914,6 @@ fn steps_thirteen_or_bad_goal_are_refused() {
             item(goal(1), json!([{"text": " ", "goal": 1}])),
             "empty step",
         ),
-        (item(goal(1), json!([{"text": "a"}])), "no goal"),
     ] {
         assert!(plan_from_value(&bad, "").is_err(), "{why}: {bad}");
     }
@@ -984,6 +990,34 @@ fn plan_write_and_load_roundtrip() {
     std::fs::write(dir.join(PLAN_FILE), r#"{"v":2,"steps":[]}"#).unwrap();
     assert_eq!(load_plan(&dir), None);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `plan.json` written by an earlier version with two goals must still
+/// load and render (the panel, the brief and the report read the same
+/// plan), even though a new dispatch takes exactly one goal.
+#[test]
+fn two_goal_archive_from_an_earlier_version_still_loads_and_renders() {
+    let dir = tempfile::tempdir().unwrap();
+    let plan = serde_json::json!({
+        "v": 2,
+        "goals": [
+            {"goal": "first", "acceptance": "done a"},
+            {"goal": "second", "acceptance": "done b"}
+        ],
+        "steps": [{"text": "s1", "goal": 1}, {"text": "s2", "goal": 2}]
+    });
+    std::fs::write(dir.path().join(PLAN_FILE), plan.to_string()).unwrap();
+    let loaded = load_plan(dir.path())
+        .expect("a two-goal plan.json from an earlier version must still load");
+    assert_eq!(loaded.goals.len(), 2);
+    let rendered = render_plan_section(&loaded);
+    assert!(
+        rendered.contains("2. second\n   Acceptance: done b")
+            && rendered.contains("2. s2 (goal 2)"),
+        "{rendered}"
+    );
+    // A new dispatch still refuses two goals.
+    assert!(plan_from_value(&item(goal(2), steps(1, 1)), "").is_err());
 }
 
 #[test]
@@ -1075,12 +1109,10 @@ fn goal_tags_are_normalised_and_rendered() {
     assert_eq!(normalize_tag("Coding"), Some("coding".into()));
     assert_eq!(normalize_tag("   "), None);
     let v = serde_json::json!({"task": "t", "goals": [
-        {"goal": "g", "acceptance": "ok", "tag": " Data  Fix "},
-        {"goal": "h", "acceptance": "ok", "tag": "docs"}],
+        {"goal": "g", "acceptance": "ok", "tag": " Data  Fix "}],
         "plan": {"steps": [{"text": "s", "goal": 1}]}});
     let p = plan_from_value(&v, "").unwrap();
     assert_eq!(p.tag(), Some("data-fix"));
-    assert_eq!(p.goals[1].tag.as_deref(), Some("docs"));
     assert!(render_plan_section(&p).contains("   Tag: data-fix\n"));
     let long = serde_json::json!({"task": "t", "goals": [
         {"goal": "g", "acceptance": "ok", "tag": "x".repeat(41)}],

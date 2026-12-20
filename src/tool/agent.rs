@@ -378,8 +378,9 @@ struct AgentItem {
     scope: Vec<String>,
     /// v0.19: id of an earlier agent in this run that this dispatch redoes.
     supersedes: Option<String>,
-    /// The dispatch contract: 1–2 goals and 1–12 steps (each naming its
-    /// goal), carried into the brief's `## Goals`/`## Steps` and
+    /// The dispatch contract: exactly one goal and 1–12 steps (the
+    /// optional step `goal` defaults to 1), carried into the brief's
+    /// `## Goals`/`## Steps` and
     /// `plan.json`. Its step count decides the task's difficulty.
     plan: crate::agent::brief::DispatchPlan,
 }
@@ -456,7 +457,7 @@ impl Tool for AgentTool {
         let report = json!({"type": "string", "enum": ["minimal", "evidence", "full"], "description": "optional: report detail. minimal: result, exit code and one key piece of evidence."});
         let goals_schema = json!({
             "type": "array",
-            "description": "required: the agent's 1-2 goals, each with how its result is accepted. More than 2 goals: split into several tasks (chain or parallel).",
+            "description": "required: the agent's exactly one goal, with how its result is accepted. More than one goal: split into several tasks (chain or parallel).",
             "items": {
                 "type": "object",
                 "properties": {
@@ -467,11 +468,11 @@ impl Tool for AgentTool {
                 "required": ["goal", "acceptance"]
             },
             "minItems": 1,
-            "maxItems": 2
+            "maxItems": 1
         });
         let plan_schema = json!({
             "type": "object",
-            "description": "required: the agent's steps (1-12), each ending in a checkable result and naming the goal it serves. Fold investigation and code reading into the step they serve; do not list them as steps. The step count sets the task's difficulty (1-4 easy, 5-8 medium, 9-12 hard), and only worker models that take that difficulty run it. More than 12 steps: split into several tasks (chain or parallel). `estimated_calls`: {min?, max?}, optional: your estimate of the model requests the worker will need, shown as an estimate, never a quota.",
+            "description": "required: the agent's steps (1-12), each ending in a checkable result. Fold investigation and code reading into the step they serve; do not list them as steps. The step count sets the task's difficulty (1-4 easy, 5-8 medium, 9-12 hard), and only worker models that take that difficulty run it. More than 12 steps: split into several tasks (chain or parallel). `estimated_calls`: {min?, max?}, optional: your estimate of the model requests the worker will need, shown as an estimate, never a quota.",
             "properties": {
                 "steps": {
                     "type": "array",
@@ -479,9 +480,9 @@ impl Tool for AgentTool {
                         "type": "object",
                         "properties": {
                             "text": {"type": "string", "maxLength": 200, "description": "the step, one short line."},
-                            "goal": {"type": "integer", "minimum": 1, "maximum": 2, "description": "number of the goal (1-based, in `goals`) this step serves."}
+                            "goal": {"type": "integer", "minimum": 1, "maximum": 1, "description": "optional: the goal this step serves; defaults to 1 (the agent's only goal)."}
                         },
-                        "required": ["text", "goal"]
+                        "required": ["text"]
                     },
                     "minItems": 1,
                     "maxItems": 12,
@@ -513,8 +514,8 @@ impl Tool for AgentTool {
                 "\"project\"/\"both\" require a trusted project. Prefer one agent ",
                 "working through a sequence of dependent steps (chain mode) over ",
                 "several short, separate dispatches.\n\n",
-                "Every agent gets a contract: `goals` (1-2, each {goal, acceptance}) and ",
-                "`plan.steps` (1-12, each {text, goal}). The step count is the task's ",
+                "Every agent gets a contract: `goals` (exactly one, {goal, acceptance}) and ",
+                "`plan.steps` (1-12, each {text}). The step count is the task's ",
                 "difficulty: 1-4 easy, 5-8 medium, 9-12 hard. A task harder than every ",
                 "available worker model takes is refused with the highest difficulty ",
                 "available; split it into smaller tasks (chain or parallel) to fit. ",
@@ -528,8 +529,8 @@ impl Tool for AgentTool {
                 "brief; open issues), never repeating details a step summary already ",
                 "records, at most 40 lines, no checklist. Small exemption: a 1-2 step task ",
                 "that ran without deviations may end its last `step_done` summary with a ",
-                "lone line `final`; that counts as the final report. More than one goal, ",
-                "any deviation, or an interruption still requires the full report. Size ",
+                "lone line `final`; that counts as the final report. Any deviation or ",
+                "an interruption still requires the full report. Size ",
                 "each step to finish within 30 minutes; on a `step_overdue` warning stop ",
                 "the agent, review its work, split the rest into smaller steps and ",
                 "redispatch.\n\n",

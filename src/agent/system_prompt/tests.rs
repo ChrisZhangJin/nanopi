@@ -329,7 +329,7 @@ fn orchestrator_prompt_puts_repeated_verification_last_and_keeps_small_briefs_sh
 /// report (steps are the ledger, the report is the conclusion), the
 /// 40-line cap, no checklist, and the `final` marker exemption
 /// (a 1-2 step, deviation-free task's last step summary counts as
-/// the report; multi-goal, deviating or interrupted tasks do not).
+/// the report; deviating or interrupted tasks do not).
 #[test]
 fn orchestrator_prompt_states_the_four_section_report_and_final_marker() {
     let p = build_orchestrator(&PathBuf::from("/tmp"), &orchestrator_tools());
@@ -346,7 +346,7 @@ fn orchestrator_prompt_states_the_four_section_report_and_final_marker() {
         "lone line `final`",
         "counts as the report delivered",
         "receiving a step summary carrying that marker means the report is in",
-        "More than one goal, any deviation, or an interruption still requires the full report",
+        "Any deviation or an interruption still requires the full report",
     ] {
         assert!(p.contains(phrase), "missing {phrase:?}: {p}");
     }
@@ -427,7 +427,7 @@ fn orchestrator_prompt_guides_decomposition_and_handoffs() {
         "coordinator and task decomposer",
         "coherent subfunction or dependency",
         "only the current scope",
-        "1-2 goals",
+        "exactly one goal",
         "at most 12 acceptable steps",
         "belong to the step they serve",
         "Split a hard task with few steps into",

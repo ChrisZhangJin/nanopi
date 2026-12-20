@@ -628,9 +628,7 @@ fn description_states_the_four_section_report_and_final_marker() {
     );
     assert!(d.contains("counts as the final report"), "{d}");
     assert!(
-        d.contains(
-            "More than one goal, any deviation, or an interruption still requires the full report"
-        ),
+        d.contains("Any deviation or an interruption still requires the full report"),
         "{d}"
     );
 }
@@ -887,6 +885,32 @@ fn parse_item_requires_goals_and_plan_in_every_mode() {
     );
 }
 
+/// One goal per dispatch: `goals` caps at 1, a step's `goal` is
+/// optional (defaults to 1), and a 1-goal contract whose steps name no
+/// goal parses.
+#[test]
+fn contract_takes_exactly_one_goal_and_an_optional_step_goal() {
+    let params = AgentTool::default().spec().parameters;
+    let props = &params["properties"];
+    assert_eq!(props["goals"]["maxItems"], json!(1));
+    let step = &props["plan"]["properties"]["steps"]["items"];
+    assert_eq!(step["required"], json!(["text"]));
+    assert_eq!(step["properties"]["goal"]["maximum"], json!(1));
+
+    let it = parse_item(
+        &with_contract(json!({
+            "task": "t",
+            "plan": {"steps": [{"text": "a"}, {"text": "b", "goal": 1}]}
+        })),
+        "",
+    )
+    .unwrap();
+    assert_eq!(
+        it.plan.steps.iter().map(|s| s.goal).collect::<Vec<_>>(),
+        vec![1, 1]
+    );
+}
+
 /// Over-limit contracts are refused by the tool before anything spawns,
 /// with the split hint.
 #[tokio::test]
@@ -914,6 +938,10 @@ async fn the_tool_refuses_over_limit_contracts() {
             "goals",
         ),
         (
+            json!({"task": "t", "goals": goals(2), "plan": steps(1, 1)}),
+            "goals",
+        ),
+        (
             json!({"task": "t", "goals": goals(3), "plan": steps(1, 1)}),
             "goals",
         ),
@@ -926,7 +954,7 @@ async fn the_tool_refuses_over_limit_contracts() {
             "tasks[0].plan.steps[0].goal",
         ),
         (
-            json!({"chain": [{"task": "t", "goals": goals(2), "plan": steps(13, 1)}]}),
+            json!({"chain": [{"task": "t", "goals": goals(1), "plan": steps(13, 1)}]}),
             "chain[0].plan.steps",
         ),
     ] {

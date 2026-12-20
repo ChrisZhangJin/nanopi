@@ -189,15 +189,24 @@ impl DispatchPlan {
     }
 }
 
-/// One step of a dispatch plan and the (1-based) goal it serves.
+/// One step of a dispatch plan and the (1-based) goal it serves;
+/// `goal` is optional and defaults to 1 (the agent's only goal).
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PlanStep {
     pub text: String,
+    #[serde(default = "default_step_goal")]
     pub goal: usize,
 }
 
-/// The dispatch contract of one agent: 1–2 goals with acceptance criteria
-/// and at most [`PLAN_MAX_STEPS`] acceptable steps, each tied to a goal.
+/// A step with no `goal` field serves the agent's only goal.
+fn default_step_goal() -> usize {
+    1
+}
+
+/// The dispatch contract of one agent: exactly one goal with acceptance
+/// criteria (archives written before that limit may hold
+/// [`ARCHIVE_GOALS_MAX`] goals) and at most [`PLAN_MAX_STEPS`] acceptable
+/// steps, each tied to a goal.
 /// Stored as `plan.json` beside the brief and rendered into the brief body
 /// (`## Goals`, `## Steps`), never into `timeline.jsonl` (the journal has no
 /// free-text fields by design). The step count decides the task's
@@ -241,7 +250,10 @@ impl DispatchPlan {
 pub const PLAN_FILE: &str = "plan.json";
 
 /// Bounds of a dispatch contract (the schema enforces the same).
-pub const GOALS_MAX: usize = 2;
+/// New dispatches take exactly one goal; `plan.json` files written by
+/// earlier versions may still hold up to [`ARCHIVE_GOALS_MAX`].
+pub const GOALS_MAX: usize = 1;
+pub const ARCHIVE_GOALS_MAX: usize = 2;
 pub const PLAN_MAX_STEPS: usize = 12;
 pub const PLAN_STEP_CHARS: usize = 200;
 pub const GOAL_CHARS: usize = 300;
@@ -277,7 +289,7 @@ pub fn plan_from_value(item: &serde_json::Value, prefix: &str) -> Result<Dispatc
     let Some(goals_v) = item.get("goals").filter(|v| !v.is_null()) else {
         return err(
             "goals",
-            format!("is required: 1-{GOALS_MAX} goals, each {{goal, acceptance}}"),
+            format!("is required: exactly {GOALS_MAX} goal, each {{goal, acceptance}}"),
         );
     };
     let Value::Array(goals_arr) = goals_v else {
@@ -290,7 +302,7 @@ pub fn plan_from_value(item: &serde_json::Value, prefix: &str) -> Result<Dispatc
         return err(
             "goals",
             format!(
-                "lists {} goals; an agent takes 1-{GOALS_MAX}. With more, {SPLIT_HINT}",
+                "lists {} goals; an agent takes exactly {GOALS_MAX} goal. To use more, {SPLIT_HINT}",
                 goals_arr.len()
             ),
         );
@@ -346,7 +358,7 @@ pub fn plan_from_value(item: &serde_json::Value, prefix: &str) -> Result<Dispatc
     let Some(plan_v) = item.get("plan").filter(|v| !v.is_null()) else {
         return err(
             "plan",
-            format!("is required: {{steps: [{{text, goal}}, ...]}} with 1-{PLAN_MAX_STEPS} steps"),
+            format!("is required: {{steps: [{{text}}, ...]}} with 1-{PLAN_MAX_STEPS} steps"),
         );
     };
     let Some(obj) = plan_v.as_object() else {
@@ -355,7 +367,7 @@ pub fn plan_from_value(item: &serde_json::Value, prefix: &str) -> Result<Dispatc
     let Some(Value::Array(arr)) = obj.get("steps") else {
         return err(
             "plan.steps",
-            "is required: an array of {text, goal} objects".into(),
+            "is required: an array of {text} objects".into(),
         );
     };
     if arr.is_empty() {
@@ -375,26 +387,28 @@ pub fn plan_from_value(item: &serde_json::Value, prefix: &str) -> Result<Dispatc
     for (i, s) in arr.iter().enumerate() {
         let k = format!("plan.steps[{i}]");
         let Some(text) = s.get("text").and_then(Value::as_str) else {
-            return err(
-                &k,
-                "must be an object {text, goal} with a string `text`".into(),
-            );
+            return err(&k, "must be an object with a string `text`".into());
         };
         let text = one_line(text);
         if text.is_empty() {
             return err(&format!("{k}.text"), "must not be empty".into());
         }
-        let goal = match s.get("goal").and_then(Value::as_u64) {
-            Some(n) if n >= 1 && (n as usize) <= goals.len() => n as usize,
-            _ => {
-                return err(
-                    &format!("{k}.goal"),
-                    format!(
-                        "must be the number of the goal this step serves (1..={})",
-                        goals.len()
-                    ),
-                )
-            }
+        // `goal` is optional: a step without one serves the agent's
+        // only goal.
+        let goal = match s.get("goal") {
+            None | Some(Value::Null) => 1,
+            Some(v) => match v.as_u64() {
+                Some(n) if n >= 1 && (n as usize) <= goals.len() => n as usize,
+                _ => {
+                    return err(
+                        &format!("{k}.goal"),
+                        format!(
+                            "must be the number of the goal this step serves (1..={})",
+                            goals.len()
+                        ),
+                    )
+                }
+            },
         };
         let long = text.chars().count() > PLAN_STEP_CHARS;
         let mut text = text.chars().take(PLAN_STEP_CHARS).collect::<String>();
@@ -564,7 +578,7 @@ pub fn load_plan(dir: &Path) -> Option<DispatchPlan> {
     }
     let plan: DispatchPlan = serde_json::from_slice(&bytes).ok()?;
     (plan.v == PLAN_VERSION
-        && (1..=GOALS_MAX).contains(&plan.goals.len())
+        && (1..=ARCHIVE_GOALS_MAX).contains(&plan.goals.len())
         && (1..=PLAN_MAX_STEPS).contains(&plan.steps.len())
         && plan
             .steps

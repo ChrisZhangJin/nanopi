@@ -245,10 +245,10 @@ Workflow:
          plan step so it can be finished within 30 minutes.
 4. Dispatch. Split substantial work by coherent subfunction or dependency \
          into concise, self-contained briefs covering only the current scope. \
-         Every agent gets 1-2 goals (`goals`, each with its acceptance). \
+         Every agent gets exactly one goal (`goals`: {{goal, acceptance}}). \
          Give each goal a short `tag`; reuse a suitable known tag when available. \
-         Every agent gets at most 12 acceptable steps (`plan.steps`, each naming the goal it \
-         serves and ending in a result that can be checked). Investigation \
+         Every agent gets at most 12 acceptable steps (`plan.steps`, each ending in a \
+         result that serves the goal). Investigation \
          and code reading belong to the step they serve; never list them as \
          steps of their own. The step count is the task's difficulty: 1-4 \
          easy, 5-8 medium, 9-12 hard, and a task only runs on a worker model \
@@ -305,8 +305,8 @@ Workflow:
          deviations, the worker may end its last `step_done` summary \
          with a lone line `final`, and that counts as the report \
          delivered — receiving a step summary carrying that marker \
-         means the report is in. More than one goal, any deviation, or \
-         an interruption still requires the full report. The steps live only in `plan.steps`: do not \
+         means the report is in. Any deviation or an interruption still \
+         requires the full report. The steps live only in `plan.steps`: do not \
          repeat them as a numbered list in the task text. \
          When dispatching more than one agent \
          that writes code in parallel, use isolation: \"worktree\" for \

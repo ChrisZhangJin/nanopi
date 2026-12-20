@@ -72,8 +72,8 @@ the brief; (4) open issues. Never repeat details a step summary already \
 records. Keep the report to at most 40 lines; do not write a checklist. \
 Small tasks are exempt: when a task has only 1-2 steps and ran without \
 deviations, you may end your last step summary with a lone line `final`, \
-and that counts as the report delivered. More than one goal, any \
-deviation, or an interruption still requires the full report.";
+and that counts as the report delivered. Any deviation or an \
+interruption still requires the full report.";
 
 impl AgentConfig {
     /// The built-in general-purpose agent: no tool restriction, no model
