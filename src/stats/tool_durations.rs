@@ -170,6 +170,7 @@ impl Store {
     /// lock cancellation.) So: `create_new` while the file is still absent
     /// (no connection can exist then, dropping that fd is safe), and chmod
     /// by path — `set_permissions` opens no fd at all.
+    #[cfg(unix)]
     fn precreate_private(path: &Path) {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         // If this fails (race lost, read-only dir, ...), SQLite creates the

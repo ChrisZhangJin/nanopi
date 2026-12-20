@@ -515,6 +515,7 @@ fn open_never_touches_an_existing_db_file() {
 /// try a non-blocking write lock on the db file. A successful lock (exit 0)
 /// means the parent has lost its POSIX locks — the bug. Exits non-zero
 /// (panic) when the lock is still held by the parent, as it must be.
+#[cfg(unix)]
 #[test]
 fn probe_db_lock_child() {
     let mut args = std::env::args().skip(1);
