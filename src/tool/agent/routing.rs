@@ -186,7 +186,15 @@ pub(super) fn resolve_worker_model(
         .as_deref()
         .or(spec.parent.as_ref().map(|p| p.model.as_str()))
     {
-        let max = crate::worker_routing::default_max_difficulty(model);
+        // Same ceiling rule as the roster: the `/account` setting (no
+        // profile roster here, so no `[workers.max_difficulty]` cap).
+        let account = spec.parent.as_ref().map_or("", |p| p.account_id.as_str());
+        let max = spec
+            .health_home
+            .as_deref()
+            .map_or(crate::worker_routing::DEFAULT_MAX_DIFFICULTY, |home| {
+                crate::worker_routing::account_ceiling_in(home, account, model)
+            });
         if max < difficulty {
             return Err(soft_error(if agent.model.is_some() {
                 crate::worker_routing::pinned_difficulty_error(model, max, difficulty, steps)
@@ -878,13 +886,20 @@ pub(super) fn select_profile_worker(
         stats_unavailable.push("network");
         BTreeMap::new()
     });
-    let scored = routing.score_tagged(
+    let last_used = crate::worker_routing::load_worker_last_used().unwrap_or_else(|e| {
+        crate::note!("nanopi: debug: worker usage history unavailable: {e}");
+        stats_unavailable.push("worker usage");
+        None
+    });
+    let scored = routing.score_tagged_with_idle(
         &candidates,
         difficulty,
         &latency,
         &outcomes,
         task_tag,
         &network,
+        last_used.as_ref(),
+        now,
         |m| {
             let cap = l
                 .spec
@@ -944,6 +959,11 @@ pub(super) fn select_profile_worker(
                 diagnostics.route_meta = Some(json!({
                     "chosen": m.id, "reason": reason, "task_tag": task_tag,
                     "scored_count": scored.len(),
+                    "difficulty": difficulty.as_str(),
+                    "difficulty_excluded": routing.difficulty_excluded(additional, difficulty)
+                        .iter()
+                        .map(|m| json!({"id": m.id, "max_difficulty": m.max_difficulty.as_str()}))
+                        .collect::<Vec<_>>(),
                     "stats_unavailable": (!stats_unavailable.is_empty()).then_some(&stats_unavailable),
                     "candidates": crate::worker_routing::route_candidates_json(&scored, &m.id, pref),
                 }));

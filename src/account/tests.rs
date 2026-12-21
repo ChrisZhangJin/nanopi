@@ -376,6 +376,7 @@ fn set_model_settings_edits_and_prunes_default_tables() {
             price_in: None,
             price_out: None,
             price_cache_in: None,
+            max_difficulty: None,
         }
     );
     // None leaves fields alone; defaults remove keys.
@@ -392,6 +393,7 @@ fn set_model_settings_edits_and_prunes_default_tables() {
             price_in: None,
             price_out: None,
             price_cache_in: None,
+            max_difficulty: None,
         }
     );
     // All defaults: the model table (and the empty models table) disappear.

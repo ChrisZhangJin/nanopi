@@ -401,6 +401,31 @@ impl Store {
             .map_err(sql_err)
     }
 
+    /// Latest worker completion with recorded token usage, across difficulties.
+    /// Zero-token rows include pre-dispatch synthetic failures, so are omitted.
+    pub(crate) fn query_worker_last_used(
+        &self,
+    ) -> rusqlite::Result<std::collections::BTreeMap<(String, String), i64>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT account, model, MAX(at) FROM dispatch_outcomes WHERE tokens > 0 GROUP BY account, model",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })?;
+        let mut out = std::collections::BTreeMap::new();
+        for row in rows {
+            let (account, model, at) = row?;
+            if routable_identity(&account, &model) {
+                out.insert((account, model), at);
+            }
+        }
+        Ok(out)
+    }
+
     pub(crate) fn query_outcome_stats(
         &self,
         now_ms: i64,

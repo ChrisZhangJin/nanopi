@@ -178,9 +178,18 @@ pub struct ModelSettings {
     /// catalogue cache price (if any), else cached input costs `price_in`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub price_cache_in: Option<f32>,
+    /// Hardest task difficulty worker routing may give this model (a
+    /// ceiling: `hard` also takes easy/medium). Unset = `hard`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_difficulty: Option<crate::agent::difficulty::Difficulty>,
 }
 
 impl ModelSettings {
+    /// The account-level difficulty ceiling; unset = Hard.
+    pub fn max_difficulty(&self) -> crate::agent::difficulty::Difficulty {
+        self.max_difficulty
+            .unwrap_or(crate::agent::difficulty::Difficulty::Hard)
+    }
     pub fn is_enabled(&self) -> bool {
         self.enabled != Some(false)
     }
@@ -201,6 +210,7 @@ impl ModelSettings {
             && self.price_in.is_none()
             && self.price_out.is_none()
             && self.price_cache_in.is_none()
+            && self.max_difficulty() == crate::agent::difficulty::Difficulty::Hard
     }
     fn validate(&self) -> Result<(), String> {
         if !BALANCE_PERIODS.contains(&self.period()) {
@@ -1041,6 +1051,63 @@ impl AccountStore {
             let value = (!clean.is_empty())
                 .then(|| Value::Array(clean.iter().map(String::as_str).collect::<Array>()));
             set_toml_key(entry, "tags", Some(value));
+            if entry.is_empty() {
+                models.remove(model);
+            }
+            if models.is_empty() {
+                account.remove("models");
+            }
+            Ok(Vec::new())
+        })
+    }
+
+    /// Set the difficulty ceiling of `[accounts.<id>.models."<model>"]`.
+    /// `Hard` is the default and removes the key (and a table left empty);
+    /// `Medium`/`Easy` write `max_difficulty`. Other keys are kept.
+    pub fn set_model_max_difficulty(
+        home: &Path,
+        id: &str,
+        model: &str,
+        max: crate::agent::difficulty::Difficulty,
+    ) -> Result<(), String> {
+        use crate::agent::difficulty::Difficulty;
+        use toml_edit::{Item, Table, Value};
+        validate_id(id)?;
+        if model.trim().is_empty() || model.chars().any(char::is_control) {
+            return Err("expected a model id".into());
+        }
+        let clear = max == Difficulty::Hard;
+        Self::edit_in(home, |doc| {
+            let account = doc
+                .get_mut("accounts")
+                .and_then(Item::as_table_like_mut)
+                .and_then(|t| t.get_mut(id))
+                .and_then(Item::as_table_like_mut)
+                .ok_or("unknown account")?;
+            if !account.contains_key("models") {
+                if clear {
+                    return Ok(Vec::new());
+                }
+                let mut t = Table::new();
+                t.set_implicit(true);
+                account.insert("models", Item::Table(t));
+            }
+            let models = account
+                .get_mut("models")
+                .and_then(Item::as_table_like_mut)
+                .ok_or("invalid models table")?;
+            if !models.contains_key(model) {
+                if clear {
+                    return Ok(Vec::new());
+                }
+                models.insert(model, Item::Table(Table::new()));
+            }
+            let entry = models
+                .get_mut(model)
+                .and_then(Item::as_table_like_mut)
+                .ok_or("invalid model table")?;
+            let value = (!clear).then(|| Value::from(max.as_str()));
+            set_toml_key(entry, "max_difficulty", Some(value));
             if entry.is_empty() {
                 models.remove(model);
             }

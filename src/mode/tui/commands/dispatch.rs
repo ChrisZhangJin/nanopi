@@ -672,8 +672,17 @@ pub(in crate::mode::tui) fn orchestrator_aware_base_prompt(
         } else if let Some(parent) =
             crate::tool::agent::installed_launch_spec().and_then(|s| s.parent)
         {
-            // Workers inherit this model: its frontier status sets the ceiling.
-            let best = crate::worker_routing::default_max_difficulty(&parent.model);
+            // Workers inherit this model: its `/account` ceiling applies.
+            let best = crate::paths::nanopi_home().map_or(
+                crate::worker_routing::DEFAULT_MAX_DIFFICULTY,
+                |home| {
+                    crate::worker_routing::account_ceiling_in(
+                        &home,
+                        &parent.account_id,
+                        &parent.model,
+                    )
+                },
+            );
             prompt.push_str("\n\n");
             prompt.push_str(&crate::agent::system_prompt::highest_difficulty_line(Some(
                 best,

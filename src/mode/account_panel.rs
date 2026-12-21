@@ -1,6 +1,6 @@
 //! `/account` settings overlay: the account list on the left and, for the
 //! selected account, three tabs — Settings (global switch, endpoint,
-//! credentials, balance), Models (per-model switch, token quota and tags) and
+//! credentials, balance), Models (per-model switch, token quota, price, difficulty ceiling and tags) and
 //! Stats. Every change is written to `accounts.toml` at once through
 //! `AccountStore::set_*`, then the store is re-read.
 
@@ -16,6 +16,7 @@ use ratatui::widgets::{Paragraph, Widget};
 
 use super::overlay::{dim, follow, frame};
 use crate::account::{AccountStore, BALANCE_PERIODS};
+use crate::agent::difficulty::Difficulty;
 use crate::mode::agents_strip::{sanitize, truncate_to_width};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,6 +76,9 @@ pub(crate) struct ModelRow {
     pub manual_price: Option<(f32, f32)>,
     /// The manual cached-input price, when set.
     pub manual_cache: Option<f32>,
+    /// The account-level difficulty ceiling (unset = Hard). A profile's
+    /// `[workers.max_difficulty]` can only narrow it and is not shown here.
+    pub max_difficulty: Difficulty,
 }
 
 /// Preference-tag edit of one model row: type a tag or pick a known
@@ -114,6 +118,33 @@ enum ModelSetting {
     Quota,
     Price,
     Tags,
+    Difficulty,
+}
+
+/// Green dots for a difficulty ceiling: Hard 3, Medium 2, Easy 1.
+pub(crate) fn difficulty_dots(d: Difficulty) -> &'static str {
+    match d {
+        Difficulty::Easy => "●",
+        Difficulty::Medium => "●●",
+        Difficulty::Hard => "●●●",
+    }
+}
+
+pub(crate) fn difficulty_label(d: Difficulty) -> &'static str {
+    match d {
+        Difficulty::Easy => "Easy",
+        Difficulty::Medium => "Medium",
+        Difficulty::Hard => "Hard",
+    }
+}
+
+/// The next ceiling when cycling: Hard → Medium → Easy → Hard.
+fn next_difficulty(d: Difficulty) -> Difficulty {
+    match d {
+        Difficulty::Hard => Difficulty::Medium,
+        Difficulty::Medium => Difficulty::Easy,
+        Difficulty::Easy => Difficulty::Hard,
+    }
 }
 
 pub(crate) struct AccountPanel {
@@ -603,6 +634,7 @@ impl AccountPanel {
                     price: price.map(|(src, p, _)| (src, p)),
                     manual_price: s.price_in.zip(s.price_out),
                     manual_cache: s.price_cache_in,
+                    max_difficulty: s.max_difficulty(),
                     id: m,
                 }
             })
@@ -700,7 +732,24 @@ impl AccountPanel {
         )
     }
 
+    /// Cycle the selected model's difficulty ceiling and save it at once.
+    fn cycle_difficulty(&mut self) -> PanelEvent {
+        let (Some(id), Some(m)) = (
+            self.selected_id().map(str::to_owned),
+            self.models.get(self.model_cursor),
+        ) else {
+            return PanelEvent::None;
+        };
+        let (model, next) = (m.id.clone(), next_difficulty(m.max_difficulty));
+        let r = AccountStore::set_model_max_difficulty(&self.home, &id, &model, next);
+        let note = format!("{model}: max difficulty {}", difficulty_label(next));
+        self.saved(r, note)
+    }
+
     fn toggle_model(&mut self) -> PanelEvent {
+        if self.model_setting == Some(ModelSetting::Difficulty) {
+            return self.cycle_difficulty();
+        }
         let (Some(id), Some(m)) = (
             self.selected_id().map(str::to_owned),
             self.models.get(self.model_cursor),
@@ -965,7 +1014,7 @@ impl AccountPanel {
     }
 
     fn move_model_cursor(&mut self, down: bool) {
-        use ModelSetting::{OnOff, Price, Quota, Tags};
+        use ModelSetting::{Difficulty, OnOff, Price, Quota, Tags};
         let expanded = self
             .models
             .get(self.model_cursor)
@@ -974,12 +1023,14 @@ impl AccountPanel {
             (true, None) if expanded => self.model_setting = Some(OnOff),
             (true, Some(OnOff)) => self.model_setting = Some(Quota),
             (true, Some(Quota)) => self.model_setting = Some(Price),
-            (true, Some(Price)) => self.model_setting = Some(Tags),
+            (true, Some(Price)) => self.model_setting = Some(Difficulty),
+            (true, Some(Difficulty)) => self.model_setting = Some(Tags),
             (true, _) if self.model_cursor + 1 < self.models.len() => {
                 self.model_cursor += 1;
                 self.model_setting = None;
             }
-            (false, Some(Tags)) => self.model_setting = Some(Price),
+            (false, Some(Tags)) => self.model_setting = Some(Difficulty),
+            (false, Some(Difficulty)) => self.model_setting = Some(Price),
             (false, Some(Price)) => self.model_setting = Some(Quota),
             (false, Some(Quota)) => self.model_setting = Some(OnOff),
             (false, Some(OnOff)) => self.model_setting = None,
@@ -1006,6 +1057,9 @@ impl AccountPanel {
             // confirms, it does not flip back), so the row itself has no
             // sub-editor.
             Some(ModelSetting::OnOff) => {}
+            // The Difficulty row has no sub-editor either: Enter/→ cycle
+            // and save at once, like Space (see `handle_key`).
+            Some(ModelSetting::Difficulty) => {}
             Some(ModelSetting::Quota) => {
                 self.edit = Some(ModelEdit {
                     model: m.id.clone(),
@@ -1114,6 +1168,9 @@ impl AccountPanel {
         if (self.focus, self.tab) == (Focus::Content, Tab::Models) {
             match k.code {
                 KeyCode::Enter | KeyCode::Right => {
+                    if self.model_setting == Some(ModelSetting::Difficulty) {
+                        return self.cycle_difficulty();
+                    }
                     self.open_model_row();
                     return PanelEvent::None;
                 }
@@ -1233,7 +1290,9 @@ impl AccountPanel {
             (Focus::List, _) => "↑↓ account · →/Enter content · Tab/1/2/3 tab · e edit · Esc close",
             (Focus::Content, Tab::Settings) => "Space toggle (saved at once) · ↑↓ account · ←/Enter list · Tab/1/2/3 tab · Esc close",
             (Focus::Content, Tab::Models) => {
-                if self.model_setting.is_some() {
+                if self.model_setting == Some(ModelSetting::Difficulty) {
+                    "↑↓ rows · Space/Enter/→ cycle max difficulty (saved at once) · ←/Esc model · Tab/1/2/3 tab"
+                } else if self.model_setting.is_some() {
                     "↑↓ rows · Space toggle (saved at once) · →/Enter edit · ←/Esc model · Tab/1/2/3 tab"
                 } else if self.models.get(self.model_cursor).is_some_and(|m| self.expanded_models.contains(&m.id)) {
                     "↑↓ rows · Space toggle (saved at once) · ←/Esc collapse · Tab/1/2/3 tab"
@@ -1620,6 +1679,18 @@ impl AccountPanel {
                 }
             }
             setting_line(ModelSetting::Price, price);
+            setting_line(
+                ModelSetting::Difficulty,
+                vec![
+                    Span::raw("  Difficulty: "),
+                    Span::styled(
+                        difficulty_dots(m.max_difficulty),
+                        Style::default().fg(Color::Green),
+                    ),
+                    Span::raw(format!(" {}", difficulty_label(m.max_difficulty))),
+                    Span::styled("  (hardest task it takes)", dim()),
+                ],
+            );
             let current = if m.tags.is_empty() {
                 "none".to_string()
             } else {

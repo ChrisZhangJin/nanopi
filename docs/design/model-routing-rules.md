@@ -36,7 +36,7 @@ System One 第一版是 nanopi 内部的**本地规则路由器**，不训练小
 | 内容 | 位置 | 说明 |
 |---|---|---|
 | 模型静态元数据 | `src/models.rs:61` `ModelTags { tier, cost, speed, vision, tools, reasoning, max_output, tags }` | 都是 `Option`；`cost`/`speed` 是相对分，不是价格 |
-| 难度上限 | `src/worker_routing.rs:24` `WorkerModel.max_difficulty`；`:28` `default_max_difficulty`；`:438` 过滤 `m.max_difficulty >= difficulty` | `[workers.max_difficulty]` 可覆盖 |
+| 难度上限 | `/account` Models 展开 Difficulty，空格或回车循环 Hard/Medium/Easy；默认 Hard。只接收不高于上限的任务，评分前过滤 | 旧 `[workers.max_difficulty]` 是额外上限，取两者较低值，不会放宽账号设置 |
 | profile/project pool | `src/worker_routing.rs:605` `allows()` | `policy.allows_model` 与附加 `WorkersSection` 同时满足 |
 | 工具与视觉检查 | `src/tool/agent/routing.rs:246` `BriefNeeds`，`:261` `check()` | 现在 `tools == Some(false)` 就拒绝，`None` 放行；视觉只在 brief 里有内联图片时检查 |
 | 上下文 | `src/tool/agent/routing.rs:277` `context_warning()` | 估算 token 超过窗口 60% 时**只告警** |
@@ -77,7 +77,9 @@ System One 第一版是 nanopi 内部的**本地规则路由器**，不训练小
 | 视觉 | 任务带图片输入（内联图片、data URI、附件） | `vision == Some(true)` 才合格；`false` 或未知都排除 |
 | 上下文与输出余量 | 总是检查 | 估算输入 token + 预留输出 ≤ 上下文窗口的 60%（与现有 `context_warning` 的比例一致）。现在只告警，改为硬门槛；窗口未知时，估算输入超过 32k 就排除（阈值待定，§13） |
 | 最大输出 | brief 写明需要一次产出长文本（大文件、整篇文档）时 | `max_output ≥ 需要的输出`；需要长输出而 `max_output` 未知时排除 |
-| 难度上限 | 总是检查 | `max_difficulty ≥ difficulty`（已有） |
+| 难度上限 | 总是检查 | `max_difficulty ≥ difficulty`；固定模型和回退也受限 |
+
+空闲偏好：根据同一账号和模型最近一次有 token 用量的 worker 完成记录计算，跨难度，24 小时线性增加至最多 +0.25；正在运行或排队视为刚使用。缺失或不可读的统计库不加分，库可读但没有该模型历史则给最高分。时间是完成时间代理，零 token 的真实尝试无法与合成失败区分，故不计入。新 Routing 归档显示空闲时间及独立加分；旧归档仍可读。此分数不改变可靠性门槛或探索概率。
 | 余额耗尽 | 总是检查 | `exhausted_for_routing` 为真时排除（已有）。低余额**不是**硬门槛，只进 §7 的数值 |
 | 用户限定的供应商或账户 | 用户说“只用某账户/某供应商” | 不在限定范围里的候选排除 |
 | 预算 | 已配置 `budget` | 剩余为 0 时排除（已有） |

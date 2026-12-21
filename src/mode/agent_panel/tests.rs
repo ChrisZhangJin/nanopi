@@ -517,7 +517,7 @@ fn brief_routing_evidence_fits_wide_and_narrow_without_claiming_overtake() {
     let path = dir.path().join(crate::agent::brief::ROUTE_META_FILE);
     std::fs::write(&path, meta.to_string()).unwrap();
     let view = PanelView::new(&entry(dir.path(), AgentState::Running), None);
-    let wide = draw_text(&view, Rect::new(0, 0, 150, 45));
+    let wide = draw_text(&view, Rect::new(0, 0, 220, 45));
     for column in [
         "Candidate",
         "Success",
@@ -665,8 +665,8 @@ fn legacy_routing_evidence_shows_dashes_for_new_columns() {
     // only appears in the narrow draw. Assert the raw cells here.
     let text = card_text(&brief_lines(dir.path(), true));
     for shown in [
-        "team/winner [Selected]\t0.800 (n=8, account/model/difficulty)\t—\t—\t—\tyes\t—",
-        "acct/match\t0.550 (n=5, —)\t—\t—\t—\tno\t—",
+        "team/winner [Selected]\t0.800 (n=8, account/model/difficulty)\t—\t—\t—\t—\tyes\t—",
+        "acct/match\t0.550 (n=5, —)\t—\t—\t—\t—\tno\t—",
     ] {
         assert!(text.contains(shown), "missing {shown}: {text}");
     }

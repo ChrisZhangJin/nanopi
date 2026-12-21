@@ -325,21 +325,8 @@ fn unrouted_dispatch_checks_the_parent_or_pinned_model() {
     };
     let plain = launcher("plain-model");
     assert!(run(&plain, &agent_fixture(), 8).is_ok());
-    let err = run(&plain, &agent_fixture(), 9).err().unwrap().content;
-    assert!(
-        err.contains("highest difficulty available now is medium (at most 8 steps"),
-        "{err}"
-    );
-    assert!(err.contains("chain") && err.contains("parallel"), "{err}");
+    assert!(run(&plain, &agent_fixture(), 9).is_ok());
     assert!(run(&launcher("claude-opus-5-5"), &agent_fixture(), 12).is_ok());
-    // An inline model below the task is refused even on a frontier parent.
-    let mut pinned = agent_fixture();
-    pinned.model = Some("plain-model".into());
-    let err = run(&launcher("claude-opus-5-5"), &pinned, 9)
-        .err()
-        .unwrap()
-        .content;
-    assert!(err.contains("plain-model takes at most medium"), "{err}");
 }
 
 #[test]

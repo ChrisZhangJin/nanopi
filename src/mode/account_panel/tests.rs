@@ -367,13 +367,27 @@ fn model_tree_follows_visible_rows_and_backs_out_one_level() {
             && expanded.contains("Tags: none")
     );
     assert!(p.edit.is_none() && p.tag_edit.is_none());
-    for text in ["On/Off:", "Quota:", "Price:", "Tags:", &second] {
+    for text in [
+        "On/Off:",
+        "Quota:",
+        "Price:",
+        "Difficulty:",
+        "Tags:",
+        &second,
+    ] {
         press(&mut p, KeyCode::Down);
         selected(&p, text);
     }
     press(&mut p, KeyCode::Enter); // another model can remain expanded
     assert_eq!(p.expanded_models.len(), 2);
-    for text in ["Tags:", "Price:", "Quota:", "On/Off:", &first] {
+    for text in [
+        "Tags:",
+        "Difficulty:",
+        "Price:",
+        "Quota:",
+        "On/Off:",
+        &first,
+    ] {
         press(&mut p, KeyCode::Up);
         selected(&p, text);
     }
@@ -670,7 +684,8 @@ fn model_tags_are_added_saved_and_removed() {
     p.handle_key(key(KeyCode::Down));
     p.handle_key(key(KeyCode::Down));
     p.handle_key(key(KeyCode::Down));
-    p.handle_key(key(KeyCode::Down)); // Price row added in #12
+    p.handle_key(key(KeyCode::Down)); // Difficulty
+    p.handle_key(key(KeyCode::Down)); // Tags
     p.handle_key(key(KeyCode::Right));
     assert!(p.tag_edit.is_some());
     typ(&mut p, "SMS test");
@@ -713,6 +728,35 @@ fn model_tags_are_added_saved_and_removed() {
     assert_eq!(p.focus, Focus::Content);
     assert!(tags(&dir).is_empty());
     assert!(render(&p, 120, 22).contains("Tags: none"));
+}
+
+#[test]
+fn difficulty_row_cycles_and_saves_account_ceiling() {
+    let (dir, mut p) = fixture();
+    typ(&mut p, "2");
+    p.handle_key(key(KeyCode::Right));
+    let model = p.models[0].id.clone();
+    p.handle_key(key(KeyCode::Enter));
+    for _ in 0..4 {
+        p.handle_key(key(KeyCode::Down));
+    }
+    assert_eq!(p.model_setting, Some(ModelSetting::Difficulty));
+    assert!(render(&p, 100, 14).contains("Difficulty: ●●● Hard"));
+    assert_eq!(p.handle_key(key(KeyCode::Char(' '))), PanelEvent::Changed);
+    assert_eq!(p.models[0].max_difficulty, Difficulty::Medium);
+    assert_eq!(
+        AccountStore::load_in(dir.path()).unwrap().accounts()["office"]
+            .model_settings(&model)
+            .unwrap()
+            .max_difficulty(),
+        Difficulty::Medium
+    );
+    assert!(render(&p, 100, 14).contains("Difficulty: ●● Medium"));
+    assert_eq!(p.handle_key(key(KeyCode::Enter)), PanelEvent::Changed);
+    assert_eq!(p.models[0].max_difficulty, Difficulty::Easy);
+    assert_eq!(p.handle_key(key(KeyCode::Right)), PanelEvent::Changed);
+    assert_eq!(p.models[0].max_difficulty, Difficulty::Hard);
+    assert!(!file(&dir).contains("max_difficulty"));
 }
 
 /// A fixture home with an `office` account and a `work` profile that
@@ -878,7 +922,8 @@ fn narrow_lists_render_the_tree_without_panic() {
     p.handle_key(key(KeyCode::Down));
     p.handle_key(key(KeyCode::Down));
     p.handle_key(key(KeyCode::Down));
-    p.handle_key(key(KeyCode::Down)); // Price row added in #12
+    p.handle_key(key(KeyCode::Down)); // Difficulty
+    p.handle_key(key(KeyCode::Down)); // Tags
     for w in [8u16, 10, 16, 24, 34, 48, 80, 200] {
         let text = render(&p, w, 24);
         assert!(!text.is_empty(), "w={w}");
@@ -897,7 +942,8 @@ fn narrow_lists_render_the_tree_without_panic() {
                 || text.contains("limit")
                 || text.contains("period")
                 || text.contains("unlimited")
-                || text.contains("USD/Mtok"),
+                || text.contains("USD/Mtok")
+                || text.contains("Difficulty:"),
             "{text}",
         );
     }
@@ -925,6 +971,7 @@ fn tag_edit_filters_history_and_never_creates() {
     p.handle_key(key(KeyCode::Down)); // On/Off row
     p.handle_key(key(KeyCode::Down)); // Quota
     p.handle_key(key(KeyCode::Down)); // Price
+    p.handle_key(key(KeyCode::Down)); // Difficulty
     p.handle_key(key(KeyCode::Down)); // Tags
     p.handle_key(key(KeyCode::Right)); // open the tag editor
     let candidates = |p: &AccountPanel| p.tag_edit.as_ref().unwrap().candidates.clone();
@@ -1002,6 +1049,7 @@ fn non_history_tag_of_one_model_cannot_be_added_to_another() {
     p.handle_key(key(KeyCode::Down)); // On/Off row
     p.handle_key(key(KeyCode::Down)); // Quota
     p.handle_key(key(KeyCode::Down)); // Price
+    p.handle_key(key(KeyCode::Down)); // Difficulty
     p.handle_key(key(KeyCode::Down)); // Tags
     p.handle_key(key(KeyCode::Right)); // open the tag editor
     assert_eq!(
@@ -1052,6 +1100,7 @@ fn non_history_configured_tags_are_kept_and_removable() {
     p.handle_key(key(KeyCode::Down)); // On/Off row
     p.handle_key(key(KeyCode::Down)); // Quota
     p.handle_key(key(KeyCode::Down)); // Price
+    p.handle_key(key(KeyCode::Down)); // Difficulty
     p.handle_key(key(KeyCode::Down)); // Tags
     p.handle_key(key(KeyCode::Right)); // open the tag editor
     let candidates = p.tag_edit.as_ref().unwrap().candidates.clone();

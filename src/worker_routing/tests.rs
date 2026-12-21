@@ -322,6 +322,46 @@ fn project_restriction_intersects_and_wildcard_needs_tags_or_exact_pin() {
     assert!(err.ends_with("(none)"));
 }
 
+#[test]
+fn ceiling_caps_cannot_loosen_account_setting() {
+    let (home, _store, mut cfg, ep) = fixture();
+    AccountStore::set_model_max_difficulty(home.path(), "alpha", "gpt-5.4", Difficulty::Easy)
+        .unwrap();
+    let store = AccountStore::load_in(home.path()).unwrap();
+    cfg.workers.as_mut().unwrap().max_difficulty =
+        Some([("alpha/gpt-5.4".into(), Difficulty::Hard)].into());
+    let routing = WorkerRouting::new(home.path(), store, &cfg, &ep).unwrap();
+    let model = routing
+        .models
+        .iter()
+        .find(|m| m.id == "alpha/gpt-5.4")
+        .unwrap();
+    assert_eq!(model.max_difficulty, Difficulty::Easy);
+    assert!(!routing
+        .rank_with_latency(None, Difficulty::Medium)
+        .0
+        .iter()
+        .any(|m| m.id == model.id));
+    assert!(routing
+        .select(Difficulty::Hard, "agent", None, None, None)
+        .is_err());
+}
+
+#[test]
+fn idle_bonus_is_bounded_and_deterministic() {
+    assert_eq!(idle_bonus(None), 0.0);
+    assert_eq!(idle_bonus(Some(0)), 0.0);
+    assert_eq!(idle_bonus(Some(IDLE_WINDOW_MS / 2)), 0.125);
+    assert_eq!(idle_bonus(Some(IDLE_WINDOW_MS * 2)), 0.25);
+    let mut a = cand("a", 0.8, 0.0, 0.0, 1.0);
+    let mut b = cand("b", 0.8, 0.0, 0.0, 1.0);
+    a.idle_bonus = 0.0;
+    b.idle_bonus = 0.25;
+    let scored = score_candidates(WorkPreference::HighQuality, &[a, b], 0.0, &mut || 0.5);
+    assert_eq!(scored[0].id, "b");
+    assert_eq!(scored[0].idle_bonus, 0.25);
+}
+
 /// The model ceiling: frontier `hard`, others `medium`, profile
 /// `[workers.max_difficulty]` overrides by exact id.
 #[test]
@@ -336,7 +376,7 @@ fn max_difficulty_defaults_to_frontier_rule_and_profile_overrides() {
     let r = WorkerRouting::new(home.path(), store, &cfg, &ep).unwrap();
     let max = |id: &str| r.models.iter().find(|m| m.id == id).unwrap().max_difficulty;
     assert_eq!(max("beta/claude-opus-5-5"), Difficulty::Hard);
-    assert_eq!(max("alpha/gpt-5.4"), Difficulty::Medium);
+    assert_eq!(max("alpha/gpt-5.4"), Difficulty::Hard);
     assert_eq!(max("beta/org/custom"), Difficulty::Easy);
 }
 
@@ -347,9 +387,16 @@ fn max_difficulty_defaults_to_frontier_rule_and_profile_overrides() {
 fn routing_filters_by_difficulty_hard_medium_and_none() {
     let (home, store, mut cfg, ep) = fixture();
     cfg.orchestrator.as_mut().unwrap().preference = Some(WorkPreference::Auto);
-    cfg.workers
-        .as_mut()
-        .unwrap()
+    let workers = cfg.workers.as_mut().unwrap();
+    workers.max_difficulty = Some(
+        [
+            ("alpha/gpt-5.4".to_string(), Difficulty::Medium),
+            ("beta/claude-sonnet-4-5".to_string(), Difficulty::Medium),
+            ("beta/org/custom".to_string(), Difficulty::Medium),
+        ]
+        .into(),
+    );
+    workers
         .pool
         .as_mut()
         .unwrap()
@@ -464,6 +511,8 @@ fn cand(id: &str, prior: f64, s: f64, f: f64, cost: f64) -> CandidateInput {
         mean_tokens: None,
         mean_ms: None,
         load: 0.0,
+        idle_ms: None,
+        idle_bonus: 0.0,
         low_balance: 0.0,
         layer: "account/model/difficulty",
         network: NetworkStats::default(),
@@ -599,6 +648,8 @@ fn sc(id: &str, mean: f64, n: u32, cost: f64, utility: f64) -> Scored {
         net_penalty: 0.0,
         penalty: 0.0,
         balance_penalty: 0.0,
+        idle_ms: None,
+        idle_bonus: 0.0,
         utility,
         est_cost: None,
         cost_known: true,

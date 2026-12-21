@@ -10,7 +10,7 @@ fn wm(id: &str, tier: Option<crate::models::Tier>) -> crate::worker_routing::Wor
         model: model.into(),
         tags,
         context: None,
-        max_difficulty: crate::worker_routing::default_max_difficulty(model),
+        max_difficulty: crate::worker_routing::DEFAULT_MAX_DIFFICULTY,
     }
 }
 

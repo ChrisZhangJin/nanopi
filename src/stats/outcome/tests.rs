@@ -29,6 +29,31 @@ fn row(run: &str, agent: &str, model: &str, diff: &str, at: i64, score: Option<f
 }
 
 #[test]
+fn worker_last_used_ignores_synthetic_and_groups_all_difficulties() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(&dir.path().join("stats.db")).unwrap();
+    let older = row("r", "a1", "model", "easy", NOW - 1000, Some(1.0));
+    let mut later = row("r", "a2", "model", "hard", NOW, None);
+    later.tokens = 0;
+    store.record_outcome(&older).unwrap();
+    store.record_outcome(&later).unwrap();
+    let times = store.query_worker_last_used().unwrap();
+    assert_eq!(
+        times.get(&("office".into(), "model".into())),
+        Some(&(NOW - 1000))
+    );
+    later.tokens = 1;
+    store.record_outcome(&later).unwrap();
+    assert_eq!(
+        store
+            .query_worker_last_used()
+            .unwrap()
+            .get(&("office".into(), "model".into())),
+        Some(&NOW)
+    );
+}
+
+#[test]
 fn score_follows_the_design_table() {
     let s = |state, k, n, wt, cf, by, pf| outcome_score(state, k, n, wt, cf, by, pf);
     assert_eq!(s("done", 4, 4, None, 0, None, false), Some(1.0));

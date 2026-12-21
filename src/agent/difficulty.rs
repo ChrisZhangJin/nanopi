@@ -1,8 +1,9 @@
 //! Dispatch task difficulty: how many plan steps a worker may be given.
 //! Ordered `Easy < Medium < Hard`; a dispatch's difficulty is decided by its
 //! plan's step count ([`Difficulty::from_steps`]). Worker models declare the
-//! hardest difficulty they take (`[workers.max_difficulty]`,
-//! `crate::worker_routing::default_max_difficulty`), and routing refuses a
+//! hardest difficulty they take (a ceiling set per model in `/account`,
+//! default Hard, narrowed by `[workers.max_difficulty]`; see
+//! `crate::worker_routing::effective_ceiling`), and routing refuses a
 //! task harder than every eligible model takes.
 
 use serde::{Deserialize, Serialize};

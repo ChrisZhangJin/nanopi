@@ -634,12 +634,13 @@ fn brief_line(raw: &str) -> String {
     text
 }
 
-const ROUTE_COLUMNS: [&str; 7] = [
+const ROUTE_COLUMNS: [&str; 8] = [
     "Candidate",
     "Success",
     "Est. cost",
     "Latency 1h/7d",
     "Penalty",
+    "Idle (+bonus)",
     "Tag match",
     "Score",
 ];
@@ -870,6 +871,11 @@ fn routing_evidence_lines(meta: &serde_json::Value, retried: bool) -> Vec<CardLi
         } else {
             penalty.join("+")
         };
+        let idle = match (s["idle_ms"].as_u64(), s["idle_bonus"].as_f64()) {
+            (Some(ms), Some(bonus)) => format!("{}m (+{bonus:.2})", ms / 60_000),
+            (None, Some(bonus)) if bonus > 0.0 => format!("no history (+{bonus:.2})"),
+            _ => "—".to_string(),
+        };
         let tag = match (tagged, s["preferred"].as_bool()) {
             (true, Some(true)) => "yes",
             (true, Some(false)) => "no",
@@ -887,6 +893,7 @@ fn routing_evidence_lines(meta: &serde_json::Value, retried: bool) -> Vec<CardLi
                 est_cost,
                 latency,
                 penalty,
+                idle,
                 tag.to_string(),
                 score,
             ]
@@ -1282,7 +1289,7 @@ pub fn draw_panel(buf: &mut Buffer, area: Rect, v: &PanelView, now: Instant, ctx
             } else {
                 // Columns that only repeat the row's identity stay hidden
                 // when empty; every measured column always shows.
-                const HIDE_EMPTY: [usize; 1] = [5];
+                const HIDE_EMPTY: [usize; 1] = [6];
                 for (i, (label, cell)) in ROUTE_COLUMNS.iter().zip(l.text.split('\t')).enumerate() {
                     if i == 0 {
                         push(&format!("  {cell}"), LineKind::Section);

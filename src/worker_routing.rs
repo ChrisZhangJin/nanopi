@@ -18,9 +18,10 @@ pub struct WorkerModel {
     pub model: String,
     pub tags: Tags,
     pub context: Option<u32>,
-    /// The hardest task this model takes: curated frontier models `hard`,
-    /// every other model `medium`, unless `[workers.max_difficulty]` names
-    /// its exact qualified id.
+    /// The hardest task this model takes (a ceiling: `hard` also takes
+    /// easy and medium). The effective value: the `/account` per-model
+    /// setting (default `hard`), narrowed by `[workers.max_difficulty]`
+    /// for its exact qualified id. See [`effective_ceiling`].
     pub max_difficulty: Difficulty,
 }
 
@@ -54,13 +55,30 @@ impl std::fmt::Display for PriceSource {
     }
 }
 
-/// Default ceiling of a model before any profile override.
-pub fn default_max_difficulty(model: &str) -> Difficulty {
-    if crate::models::is_frontier(model) {
-        Difficulty::Hard
-    } else {
-        Difficulty::Medium
-    }
+/// Default ceiling of a model: the `/account` setting is unset.
+pub const DEFAULT_MAX_DIFFICULTY: Difficulty = Difficulty::Hard;
+
+/// The one rule for a model's ceiling: the `/account` setting, narrowed
+/// (never loosened) by a profile's `[workers.max_difficulty]` cap.
+pub fn effective_ceiling(account: Difficulty, profile_cap: Option<Difficulty>) -> Difficulty {
+    profile_cap.map_or(account, |cap| account.min(cap))
+}
+
+/// The `/account` ceiling of `account`/`model` (default `hard`).
+pub fn account_ceiling(store: &AccountStore, account: &str, model: &str) -> Difficulty {
+    store
+        .accounts()
+        .get(account)
+        .and_then(|a| a.model_settings(model))
+        .map_or(DEFAULT_MAX_DIFFICULTY, |s| s.max_difficulty())
+}
+
+/// [`account_ceiling`] read from `accounts.toml` under `home`; an
+/// unreadable store means the default.
+pub fn account_ceiling_in(home: &Path, account: &str, model: &str) -> Difficulty {
+    AccountStore::load_in(home).map_or(DEFAULT_MAX_DIFFICULTY, |s| {
+        account_ceiling(&s, account, model)
+    })
 }
 
 /// The refusal for a task harder than every eligible model takes. `best`
@@ -89,7 +107,8 @@ pub fn pinned_difficulty_error(
     format!(
         "Worker model {id} takes at most {} tasks (up to {} plan steps), but this task is {} \
          ({steps} steps). Split the work into tasks of at most {} steps and dispatch them as a \
-         chain (one after another) or in parallel, or pin a model that takes {} tasks.",
+         chain (one after another) or in parallel, or pin a model that takes {} tasks (a model's \
+         ceiling is set in /account Models → Difficulty, and `[workers.max_difficulty]` can only lower it).",
         max.as_str(),
         max.max_steps(),
         task.as_str(),
@@ -186,7 +205,7 @@ pub fn discovered(home: &Path, store: &AccountStore) -> Vec<WorkerModel> {
                         model: m.id.clone(),
                         tags: list.metadata(m),
                         context: list.context_window(m),
-                        max_difficulty: default_max_difficulty(&m.id),
+                        max_difficulty: account_ceiling(store, &list.account, &m.id),
                     })
                 })
         })
@@ -231,6 +250,7 @@ impl WorkerRouting {
                 .is_some_and(|(a, model)| *a == m.account && *model == m.model)
                 || policy.allows_model(&m.account, &m.model, &default_account)
             {
+                m.max_difficulty = account_ceiling(&store, &m.account, &m.model);
                 apply_profile_metadata(&mut m, Some(&policy));
                 models.entry(m.id.clone()).or_insert(m);
             }
@@ -534,6 +554,7 @@ impl WorkerRouting {
     /// the +1 tag bonus under Economy and Auto (High Quality only lets
     /// them win inside the leading group). `network` carries each
     /// model's network penalty and hour/7-day medians (design §12.6).
+    #[cfg(test)]
     pub(crate) fn score_tagged(
         &self,
         candidates: &[&WorkerModel],
@@ -542,6 +563,23 @@ impl WorkerRouting {
         outcomes: &[crate::stats::outcome::OutcomeAgg],
         task: Option<&str>,
         network: &BTreeMap<String, NetworkStats>,
+        load: impl Fn(&WorkerModel) -> f64,
+    ) -> Vec<Scored> {
+        self.score_tagged_with_idle(
+            candidates, difficulty, latency, outcomes, task, network, None, 0, load,
+        )
+    }
+
+    pub(crate) fn score_tagged_with_idle(
+        &self,
+        candidates: &[&WorkerModel],
+        difficulty: Difficulty,
+        latency: &BTreeMap<String, crate::provider::latency::Stats>,
+        outcomes: &[crate::stats::outcome::OutcomeAgg],
+        task: Option<&str>,
+        network: &BTreeMap<String, NetworkStats>,
+        last_used: Option<&BTreeMap<(String, String), i64>>,
+        now_ms: i64,
         load: impl Fn(&WorkerModel) -> f64,
     ) -> Vec<Scored> {
         let balance = self.balance_pressures();
@@ -570,6 +608,19 @@ impl WorkerRouting {
                     .and_then(|(_, _, cache)| cache)
                     .or_else(|| m.tags.price_cache_in.map(f64::from))
                     .filter(|v| v.is_finite() && *v >= 0.0);
+                let live_load = load(m).clamp(0.0, 1.0);
+                let last = last_used
+                    .and_then(|history| history.get(&(m.account.clone(), m.model.clone())));
+                let idle_ms = if live_load > 0.0 {
+                    Some(0)
+                } else {
+                    last.map(|at| now_ms.saturating_sub(*at).max(0) as u64)
+                };
+                let idle_bonus = if live_load == 0.0 && last.is_none() && last_used.is_some() {
+                    IDLE_BONUS_MAX
+                } else {
+                    idle_bonus(idle_ms)
+                };
                 CandidateInput {
                     id: m.id.clone(),
                     model: m.model.clone(),
@@ -585,7 +636,9 @@ impl WorkerRouting {
                     mean_ms: row
                         .and_then(|o| measured(o.avg_duration_ms))
                         .or_else(|| latency.get(&m.id).and_then(|s| s.mean_complete_ms())),
-                    load: load(m).clamp(0.0, 1.0),
+                    load: live_load,
+                    idle_ms,
+                    idle_bonus,
                     low_balance: balance.get(&m.account).copied().unwrap_or(0.0),
                     layer,
                     network: network.get(&m.id).cloned().unwrap_or_default(),
@@ -637,6 +690,20 @@ impl WorkerRouting {
             })
             .map(|m| m.max_difficulty)
             .max()
+    }
+
+    /// Allowed models a `difficulty` task is refused on because their
+    /// ceiling is lower (recorded in the route archive; they never reach
+    /// scoring).
+    pub(crate) fn difficulty_excluded(
+        &self,
+        additional: Option<&WorkersSection>,
+        difficulty: Difficulty,
+    ) -> Vec<&WorkerModel> {
+        self.models
+            .iter()
+            .filter(|m| self.allows(m, additional) && m.max_difficulty < difficulty)
+            .collect()
     }
 
     pub(crate) fn metadata(&self, account: &str, model: &str) -> Option<&WorkerModel> {
@@ -728,7 +795,7 @@ impl WorkerRouting {
 }
 
 /// Profile classifications keyed by exact qualified id: `[workers.tiers]`
-/// and `[workers.max_difficulty]`.
+/// and `[workers.max_difficulty]` (a cap that only narrows `m`'s ceiling).
 pub(crate) fn apply_profile_metadata(m: &mut WorkerModel, workers: Option<&WorkersSection>) {
     if let Some(tier) = workers
         .and_then(|w| w.tiers.as_ref())
@@ -740,7 +807,7 @@ pub(crate) fn apply_profile_metadata(m: &mut WorkerModel, workers: Option<&Worke
         .and_then(|w| w.max_difficulty.as_ref())
         .and_then(|t| t.get(&m.id))
     {
-        m.max_difficulty = *max;
+        m.max_difficulty = effective_ceiling(m.max_difficulty, Some(*max));
     }
 }
 
@@ -751,7 +818,7 @@ pub(crate) fn catalogue_model(account: &str, model: &str) -> WorkerModel {
         model: model.into(),
         tags: crate::models::lookup(model).map_or(Tags::EMPTY, |m| m.metadata),
         context: crate::models::context_window(model),
-        max_difficulty: default_max_difficulty(model),
+        max_difficulty: DEFAULT_MAX_DIFFICULTY,
     }
 }
 
@@ -939,6 +1006,9 @@ pub struct CandidateInput {
     pub mean_ms: Option<f64>,
     /// Running/queued workers on this model ÷ account concurrency, in [0,1].
     pub load: f64,
+    /// Milliseconds since last completion, or None when history is unavailable.
+    pub idle_ms: Option<u64>,
+    pub idle_bonus: f64,
     /// Low-balance pressure in [0,1] (see [`crate::provider::balance::low_pressure`]).
     pub low_balance: f64,
     /// Which outcome layer (design §7.4) `w_succ`/`w_fail`/`n` come from.
@@ -971,6 +1041,8 @@ pub struct Scored {
     pub penalty: f64,
     /// The low-balance part of `penalty`.
     pub balance_penalty: f64,
+    pub idle_ms: Option<u64>,
+    pub idle_bonus: f64,
     /// Total score: `−cost − time − net_penalty − penalty + tag bonus`.
     pub utility: f64,
     /// Estimated USD cost of the task on this candidate; `None` when no
@@ -1031,6 +1103,15 @@ const PRIOR_STRENGTH: f64 = 4.0;
 /// qualified candidates rank by total score, and when none qualifies the
 /// highest success wins.
 pub const QUALIFIED_MIN_SUCCESS: f64 = 0.6;
+
+const IDLE_WINDOW_MS: u64 = 24 * 60 * 60 * 1000;
+const IDLE_BONUS_MAX: f64 = 0.25;
+
+fn idle_bonus(idle_ms: Option<u64>) -> f64 {
+    idle_ms.map_or(0.0, |age| {
+        IDLE_BONUS_MAX * age.min(IDLE_WINDOW_MS) as f64 / IDLE_WINDOW_MS as f64
+    })
+}
 
 /// Cost penalty cap in points (design §12.2): one point per multiple over
 /// the cheapest candidate, so the cap lands at four times the cheapest.
@@ -1230,7 +1311,8 @@ pub fn score_candidates_with(
             } else {
                 0.0
             };
-            let utility = -(cost[i] + time[i] + net_penalty + penalty) + tag_bonus;
+            let idle_bonus = c.idle_bonus.clamp(0.0, IDLE_BONUS_MAX);
+            let utility = -(cost[i] + time[i] + net_penalty + penalty) + tag_bonus + idle_bonus;
             Scored {
                 id: c.id.clone(),
                 p,
@@ -1239,6 +1321,8 @@ pub fn score_candidates_with(
                 net_penalty,
                 penalty,
                 balance_penalty,
+                idle_ms: c.idle_ms,
+                idle_bonus,
                 utility,
                 est_cost: any_priced.then(|| raw_cost[i]).flatten(),
                 cost_known: raw_cost[i].is_some(),
@@ -1524,6 +1608,7 @@ pub fn route_candidates_json(
                 "net_penalty": r(s.net_penalty),
                 "cost_penalty": r(s.cost), "time_penalty": r(s.time),
                 "pressure": r(s.penalty),
+                "idle_ms": s.idle_ms, "idle_bonus": r(s.idle_bonus),
             })
         })
         .collect();
@@ -1648,6 +1733,15 @@ pub(crate) fn routing_stats_path() -> Result<Option<std::path::PathBuf>, String>
     crate::stats::db_path()
         .map(Some)
         .ok_or_else(|| "cannot resolve NANOPI_HOME".into())
+}
+
+/// Fresh completion timestamps, keyed by the exact worker account/model.
+/// None means the history store is missing or unavailable.
+pub(crate) fn load_worker_last_used() -> Result<Option<BTreeMap<(String, String), i64>>, String> {
+    let Some(path) = routing_stats_path()? else {
+        return Ok(None);
+    };
+    read_routing_stats(&path, |s| s.query_worker_last_used())
 }
 
 /// Decay-weighted outcomes; successful queries are cached for 60 s per path.
