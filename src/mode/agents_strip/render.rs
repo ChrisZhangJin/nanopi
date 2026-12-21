@@ -287,11 +287,8 @@ pub(super) fn status_text_core(info: &AgentInfo, now: Instant, cols: usize) -> S
 /// Width of the name column across exactly the agents passed in, so
 /// statuses line up under each other.
 ///
-/// Takes the agents rather than the whole view because the collapsed
-/// strip draws only `collapsed_rows` — at most two agents plus a
-/// `+N more` row. Measuring every agent in the view would pad the
-/// column to the width of a name that is not on screen, and the gap
-/// would jump whenever a hidden agent started or finished.
+/// Takes the agents rather than the whole view so callers can select
+/// which identities determine alignment.
 pub(super) fn name_column_width<'a>(agents: impl Iterator<Item = &'a AgentInfo>) -> usize {
     agents
         .map(|a| display_width(&display_name(a)))
@@ -921,7 +918,7 @@ pub fn draw_agents_strip(buf: &mut Buffer, area: Rect, view: &AgentsView, opts: 
         Style::default().fg(Color::DarkGray),
     );
 
-    if opts.term_rows < 15 || area.height < 2 {
+    if area.height < 2 {
         return;
     }
 
@@ -929,10 +926,12 @@ pub fn draw_agents_strip(buf: &mut Buffer, area: Rect, view: &AgentsView, opts: 
     // `name_column_width`.
     let rows = collapsed_rows(view);
     let drawn = || {
-        rows.iter().filter_map(|r| match r {
-            StripRow::Agent(info) => Some(*info),
-            StripRow::More { .. } => None,
-        })
+        rows.iter()
+            .take(area.height.saturating_sub(1) as usize)
+            .filter_map(|r| match r {
+                StripRow::Agent(info) => Some(*info),
+                StripRow::More { .. } => None,
+            })
     };
     let name_w = name_column_width(drawn());
     let mut y = top + 1;

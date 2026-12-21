@@ -86,12 +86,25 @@ pub(super) fn wanted_dock_height_at(app: &App, width: u16, term_rows: u16) -> u1
         return DOCK_HEIGHT + QUIT_CONFIRM_EXTRA_ROWS;
     }
     let queued = queued_area_rows(app) + pending_area_rows(app);
-    if term_rows < agents_strip::DETAIL_TERM_ROWS || dock_overlay_open(app) {
+    if dock_overlay_open(app) {
         return DOCK_HEIGHT + queued;
     }
-    let detailed = agents_strip::detailed_strip_height_at(&app.agents_view, width);
     let compact = agents_strip::strip_height(&app.agents_view, term_rows, false);
-    DOCK_HEIGHT + detailed.saturating_sub(compact) + queued
+    let desired = if term_rows >= agents_strip::DETAIL_TERM_ROWS {
+        agents_strip::detailed_strip_height_at(&app.agents_view, width)
+    } else {
+        compact
+    };
+    // Leave some conversation visible and keep the input usable.
+    let growth = desired.saturating_sub(compact.min(4));
+    DOCK_HEIGHT
+        .saturating_add(queued)
+        .saturating_add(growth)
+        .min(
+            term_rows
+                .saturating_sub(3)
+                .max(DOCK_HEIGHT.saturating_add(queued)),
+        )
 }
 
 /// Rows the dock's `Queued` area needs: one header, up to

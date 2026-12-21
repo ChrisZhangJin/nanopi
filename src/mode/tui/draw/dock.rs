@@ -391,15 +391,19 @@ pub(in crate::mode::tui) fn draw_dock_at(
         // Rows the dock grew by for the strip (see `wanted_dock_height`).
         let height =
             agents_strip::strip_height(&app.agents_view, app.term_rows, app.agents_strip_expanded)
-                + strip_extra;
-        if compact.is_some() {
-            height.min(
-                area.height
-                    .saturating_sub(1 + 3 + FOOTER_ROWS + crate::mode::compact_bar::HEIGHT),
-            )
-        } else {
-            height
-        }
+                .min(4)
+                .saturating_add(strip_extra);
+        let reserved = 1
+            + 3
+            + FOOTER_ROWS
+            + queued_rows
+            + pending_rows
+            + if compact.is_some() {
+                crate::mode::compact_bar::HEIGHT
+            } else {
+                0
+            };
+        height.min(area.height.saturating_sub(reserved))
     };
     // The live compaction panel takes the top slack unless a menu does.
     // Dream's live panel, when no compaction (which wins) or menu shows.

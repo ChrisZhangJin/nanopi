@@ -1913,8 +1913,7 @@ struct App {
     /// instead — see 05-03-PLAN.md rendering_decision).
     agents_strip_expanded: bool,
     /// Real terminal row count (NOT the fixed `DOCK_HEIGHT` inline
-    /// viewport), used only for the short-terminal check (D-08:
-    /// `strip_height` collapses to its header row below 15 rows).
+    /// viewport), used for responsive detail and dock sizing.
     /// Defaults to 24; kept current by the main loop each iteration via
     /// `term.size()`.
     term_rows: u16,

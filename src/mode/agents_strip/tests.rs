@@ -1323,7 +1323,7 @@ fn finished_agent_is_removed_from_view_and_strip_becomes_empty() {
 }
 
 #[test]
-fn height_scales_with_count_and_caps_at_three_rows() {
+fn height_scales_with_all_agents() {
     let now = Instant::now();
     let mut view = AgentsView::new();
     let d1 = tmp_dir();
@@ -1355,10 +1355,7 @@ fn height_scales_with_count_and_caps_at_three_rows() {
     view3.refresh(&snap, now);
     assert_eq!(strip_height(&view3, 40, false), 4);
 
-    // 5 live agents (Failed is terminal and is excluded entirely) ->
-    // capped to 3 rows + header = 4; the 2 shown are the first two
-    // running agents, leaving 2 running (plus queued) collapsed into
-    // "+3 more (2 running)".
+    // Failed agents are excluded after refresh; all remaining agents get rows.
     let dirs5: Vec<_> = (0..5).map(|_| tmp_dir()).collect();
     let states = [
         AgentState::Failed,
@@ -1377,15 +1374,49 @@ fn height_scales_with_count_and_caps_at_three_rows() {
     view5.refresh(&snap5, now);
     // Only the 3 Running + 1 Queued are live (Failed is dropped).
     assert_eq!(view5.len(), 4);
-    assert_eq!(strip_height(&view5, 40, false), 4);
+    assert_eq!(strip_height(&view5, 40, false), 5);
     let rows = collapsed_rows(&view5);
-    assert_eq!(rows.len(), 3);
-    match rows.last().unwrap() {
-        StripRow::More { count, running } => {
-            assert_eq!(*count, 2);
-            assert_eq!(*running, 1);
+    assert_eq!(rows.len(), 4);
+    assert!(rows.iter().all(|row| matches!(row, StripRow::Agent(_))));
+}
+
+#[test]
+fn eight_agents_render_individually_and_overflow_details_list_all() {
+    let now = Instant::now();
+    let dirs: Vec<_> = (0..8).map(|_| tmp_dir()).collect();
+    let snap: Vec<_> = dirs
+        .iter()
+        .enumerate()
+        .map(|(i, d)| {
+            entry(
+                &format!("worker{i}"),
+                AgentState::Running,
+                now,
+                d.path().to_path_buf(),
+            )
+        })
+        .collect();
+    let mut view = AgentsView::new();
+    view.refresh(&snap, now);
+    let opts = StripOpts {
+        expanded: false,
+        term_rows: 40,
+        toggle_key_label: "Ctrl+G".into(),
+        now,
+    };
+    for width in [32, 100] {
+        let area = Rect::new(0, 0, width, 9);
+        let mut buf = Buffer::empty(area);
+        draw_agents_strip(&mut buf, area, &view, &opts);
+        let rows = strip_text(&buf);
+        for i in 0..8 {
+            assert!(rows[i + 1].contains(&format!("worker{i}")), "{:?}", rows);
         }
-        StripRow::Agent(_) => panic!("expected More row"),
+        assert!(!rows.join(" ").contains("more"));
+    }
+    let details = expanded_detail_lines(&view, 80, now).join("\n");
+    for i in 0..8 {
+        assert!(details.contains(&format!("worker{i}")));
     }
 }
 
@@ -1431,11 +1462,7 @@ fn main_row_heads_the_strip_with_agent_count() {
     );
 }
 
-/// The collapsed strip draws at most 2 agents plus a `+N more`
-/// row, so the name column must be measured over those rows only.
-/// Measuring the whole view padded the column to the width of a
-/// name nobody can see, and the gap jumped whenever a HIDDEN agent
-/// started or finished.
+/// Detail rows align with the identity column at each width.
 #[test]
 fn detailed_strip_aligns_to_the_rendered_identity_column_at_each_width() {
     let now = Instant::now();
@@ -1523,7 +1550,7 @@ fn name_column_ignores_agents_that_are_not_drawn() {
     let mut view = AgentsView::new();
     view.refresh(&entries, now);
 
-    let area = Rect::new(0, 0, 70, 4);
+    let area = Rect::new(0, 0, 70, 3);
     let mut buf = Buffer::empty(area);
     draw_agents_strip(
         &mut buf,
@@ -1553,7 +1580,7 @@ fn name_column_ignores_agents_that_are_not_drawn() {
         "status column padded by an unseen name: {:?}",
         row(1)
     );
-    assert!(row(3).contains("+3 more"), "{:?}", row(3));
+    assert!(row(2).contains("a1"), "{:?}", row(2));
 }
 
 #[test]
@@ -1889,7 +1916,7 @@ fn cjk_description_never_exceeds_width() {
 }
 
 #[test]
-fn short_terminal_forces_header_only_height() {
+fn short_terminal_requests_identity_rows() {
     let now = Instant::now();
     let mut view = AgentsView::new();
     let d1 = tmp_dir();
@@ -1902,8 +1929,8 @@ fn short_terminal_forces_header_only_height() {
         )],
         now,
     );
-    assert_eq!(strip_height(&view, 14, false), 1);
-    assert_eq!(strip_height(&view, 14, true), 1);
+    assert_eq!(strip_height(&view, 14, false), 2);
+    assert_eq!(strip_height(&view, 14, true), 2);
 }
 
 fn write_transcript_lines(dir: &std::path::Path, calls: &[(&str, &str)]) {

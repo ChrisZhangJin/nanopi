@@ -604,26 +604,12 @@ pub enum StripRow<'a> {
     More { count: usize, running: usize },
 }
 
-/// Order agents failed -> running -> queued -> most-recently-finished
-/// (D-02), then cap to at most 3 rows, collapsing the remainder into a
-/// "+K more (R running)" row.
+/// Order agents failed, running, queued, then most-recently-finished.
 pub fn collapsed_rows(view: &AgentsView) -> Vec<StripRow<'_>> {
-    let ordered = ordered_agents(view);
-    if ordered.len() <= 3 {
-        return ordered.into_iter().map(StripRow::Agent).collect();
-    }
-    let shown = &ordered[..2];
-    let rest = &ordered[2..];
-    let running = rest
-        .iter()
-        .filter(|a| a.state == AgentState::Running)
-        .count();
-    let mut rows: Vec<StripRow> = shown.iter().map(|a| StripRow::Agent(a)).collect();
-    rows.push(StripRow::More {
-        count: rest.len(),
-        running,
-    });
-    rows
+    ordered_agents(view)
+        .into_iter()
+        .map(StripRow::Agent)
+        .collect()
 }
 
 fn rank(state: AgentState) -> u8 {
@@ -658,14 +644,11 @@ fn ordered_agents(view: &AgentsView) -> Vec<&AgentInfo> {
 
 /// Strip height depends only on agent count, expanded flag (currently
 /// unused, see 05-03) and terminal rows — never on text length (D-08).
-pub fn strip_height(view: &AgentsView, term_rows: u16, _expanded: bool) -> u16 {
+pub fn strip_height(view: &AgentsView, _term_rows: u16, _expanded: bool) -> u16 {
     if view.is_empty() {
         return 0;
     }
-    if term_rows < 15 {
-        return 1;
-    }
-    1 + (view.len().min(3) as u16)
+    1u16.saturating_add(view.len().min(u16::MAX as usize) as u16)
 }
 
 /// Only a small roster gets a second row per running worker. This fits

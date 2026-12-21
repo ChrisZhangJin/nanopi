@@ -5266,7 +5266,7 @@ fn strip_render_deterministic_across_ticks() {
 }
 
 #[test]
-fn strip_short_terminal_header_only() {
+fn strip_short_terminal_shows_available_identities() {
     let mut app = mkapp();
     app.term_rows = 12;
     let mut dirs = Vec::new();
@@ -5290,13 +5290,9 @@ fn strip_short_terminal_header_only() {
         .collect();
     let header_rows: Vec<&String> = rows.iter().filter(|r| r.contains("● agents")).collect();
     assert_eq!(header_rows.len(), 1, "exactly one strip row: {rows:#?}");
-    // On a short terminal the `● agents` row is the whole strip: it is
-    // the last dock row and no agent row is drawn.
-    assert!(rows.last().unwrap().starts_with("● agents"), "{rows:#?}");
-    assert!(
-        !rows.iter().any(|r| r.starts_with("○ ")),
-        "no agent rows: {rows:#?}"
-    );
+    assert!(rows.iter().any(|r| r.contains("a1")), "{rows:#?}");
+    assert!(rows.iter().any(|r| r.contains("a2")), "{rows:#?}");
+    assert!(rows.iter().any(|r| r.starts_with("> ")), "{rows:#?}");
 }
 
 // ── Task 2: Ctrl+G toggle / Esc collapse / display-only ─────────
@@ -8174,7 +8170,7 @@ fn detailed_worker_dock_grows_only_for_small_rosters_on_tall_terminals() {
         app.dock_h = wanted_dock_height(&app);
         assert_eq!(
             app.dock_h,
-            DOCK_HEIGHT + if count <= 3 { count as u16 } else { 0 }
+            DOCK_HEIGHT + if count <= 3 { count as u16 } else { 1 }
         );
         let area = Rect::new(0, 0, 80, app.dock_h);
         let mut buf = Buffer::empty(area);
