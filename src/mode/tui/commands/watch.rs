@@ -412,7 +412,7 @@ mod tests {
             command: r#"echo '{"count":0}'"#.into(),
             interval: Duration::from_secs(3600),
             timeout: Duration::from_secs(10),
-            notify: "{count} new".into(),
+            guidance: Some("{count} new".into()),
             cooldown: Duration::ZERO,
             max_notices_per_hour: 20,
             enabled: true,

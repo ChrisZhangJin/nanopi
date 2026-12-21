@@ -260,8 +260,15 @@ pub struct WatchConfig {
     /// Default 10s, max 60s.
     #[serde(default)]
     pub timeout: Option<String>,
-    /// Notice template; only `{count}`, `{new}`, `{name}`.
-    pub notify: String,
+    /// Deprecated alias of `instructions` (same rules). Setting both is a
+    /// config error.
+    #[serde(default)]
+    pub notify: Option<String>,
+    /// Optional guidance line for the model, appended under the structured
+    /// notice header; only `{count}`, `{new}`, `{name}` are substituted.
+    /// Unset: a generic default line is used.
+    #[serde(default)]
+    pub instructions: Option<String>,
     /// Minimum gap between two notices (default 60s, `0s` = none).
     #[serde(default)]
     pub cooldown: Option<String>,
@@ -285,6 +292,11 @@ impl WatchConfig {
     pub const MAX_NOTICES_PER_HOUR: u32 = 1000;
     pub const NAME_MAX: usize = 32;
     pub const NOTIFY_MAX_CHARS: usize = 500;
+
+    /// The guidance template: `instructions`, else the legacy `notify`.
+    pub fn guidance(&self) -> Option<&str> {
+        self.instructions.as_deref().or(self.notify.as_deref())
+    }
 
     pub fn interval(&self) -> Duration {
         parse_watch_duration(self.interval.as_deref()).unwrap_or(Self::DEFAULT_INTERVAL)
@@ -408,17 +420,31 @@ pub fn validate_watch(watch: &[WatchConfig], path: &Path) -> Result<(), ConfigEr
                 WatchConfig::MAX_NOTICES_PER_HOUR
             )));
         }
-        if w.notify.trim().is_empty() {
-            return Err(fail(format!("{who}: notify must not be empty")));
-        }
-        if w.notify.chars().count() > WatchConfig::NOTIFY_MAX_CHARS {
+        if w.notify.is_some() && w.instructions.is_some() {
             return Err(fail(format!(
-                "{who}: notify is longer than {} characters",
-                WatchConfig::NOTIFY_MAX_CHARS
+                "{who}: use `instructions` (notify is its older name), not both"
             )));
         }
-        crate::watch::validate_template(&w.notify)
-            .map_err(|e| fail(format!("{who}: notify: {e}")))?;
+        let field = if w.instructions.is_some() {
+            "instructions"
+        } else {
+            "notify"
+        };
+        if let Some(text) = w.guidance() {
+            if text.trim().is_empty() {
+                return Err(fail(format!(
+                    "{who}: {field} must not be empty (omit it for the default)"
+                )));
+            }
+            if text.chars().count() > WatchConfig::NOTIFY_MAX_CHARS {
+                return Err(fail(format!(
+                    "{who}: {field} is longer than {} characters",
+                    WatchConfig::NOTIFY_MAX_CHARS
+                )));
+            }
+            crate::watch::validate_template(text)
+                .map_err(|e| fail(format!("{who}: {field}: {e}")))?;
+        }
     }
     Ok(())
 }

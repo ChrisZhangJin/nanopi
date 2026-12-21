@@ -32,7 +32,7 @@
 //! * Events arrive on an unbounded channel. Unbounded is safe: notices are
 //!   capped per hour, failures stop at the auto-pause, throttling is
 //!   reported once per transition.
-//!   - [`WatchEvent::Notice`] `{name, text, new, count, template}`: queue
+//!   - [`WatchEvent::Notice`] `{name, text, new, count, template, command, keys, more}`: queue
 //!     it; `text` is the ready-to-send turn text. Dedup state is already
 //!     committed when this is emitted (design §6.5).
 //!   - [`WatchEvent::Failed`]: one failed poll (dim line only, never the
@@ -204,12 +204,26 @@ pub fn validate_template(template: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The turn text for a notice: fixed `[watch <name>] ` prefix + the
-/// template with the three placeholders replaced in a single pass. The
-/// inputs are the configured name and two integers; nothing the command
-/// printed can reach this string.
-pub fn render_notice(name: &str, template: &str, count: u64, new: usize) -> String {
-    let mut out = format!("[watch {name}] ");
+/// Notice guidance when the config has no `instructions` / `notify`.
+pub const DEFAULT_GUIDANCE: &str = "The poll only counts items; it never claims or acknowledges them. Use the tool or CLI that manages this source to inspect and take the items, then handle them. If it is unclear how, stop and report what you found.";
+
+/// Most keys a notice lists; the rest is a `(+N more)` total.
+pub const NOTICE_MAX_KEYS: usize = 20;
+
+/// Longest command text shown in a notice.
+const COMMAND_SHOWN_MAX_CHARS: usize = 200;
+
+/// The configured command as a notice shows it: whitespace collapsed,
+/// control characters dropped, literal secrets redacted, backticks
+/// replaced (the notice wraps it in backticks), cut to 200 chars.
+pub fn command_shown(command: &str) -> String {
+    clean(command, COMMAND_SHOWN_MAX_CHARS).replace('`', "'")
+}
+
+/// `template` with the three placeholders replaced in a single pass. The
+/// inputs are the configured name and two integers.
+pub fn render_guidance(name: &str, template: &str, count: u64, new: usize) -> String {
+    let mut out = String::new();
     let mut rest = template;
     while let Some(i) = rest.find('{') {
         out.push_str(&rest[..i]);
@@ -228,6 +242,51 @@ pub fn render_notice(name: &str, template: &str, count: u64, new: usize) -> Stri
         }
     }
     out.push_str(rest);
+    out
+}
+
+/// Everything a notice is made of. Every field is either configuration
+/// (trusted, `command` already through [`command_shown`]) or an integer /
+/// validated key that [`parse_output`] produced; nothing else the polled
+/// command printed can get in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoticeFacts<'a> {
+    pub name: &'a str,
+    pub command: &'a str,
+    /// `instructions` / `notify` template; `None` = [`DEFAULT_GUIDANCE`].
+    pub guidance: Option<&'a str>,
+    pub count: u64,
+    pub new: usize,
+    /// First-seen order, at most [`NOTICE_MAX_KEYS`].
+    pub keys: &'a [String],
+    /// Keys beyond `keys`.
+    pub more: usize,
+}
+
+/// The turn text for a notice:
+///
+/// ```text
+/// [watch <name>] <new> new item(s), <count> pending, from `<command>`.
+/// New keys: k1, k2 (+N more)          <- omitted in count-only mode
+/// <guidance>
+/// ```
+pub fn build_notice(f: &NoticeFacts<'_>) -> String {
+    let mut out = format!(
+        "[watch {}] {} new item(s), {} pending, from `{}`.\n",
+        f.name, f.new, f.count, f.command
+    );
+    if !f.keys.is_empty() {
+        out.push_str("New keys: ");
+        out.push_str(&f.keys.join(", "));
+        if f.more > 0 {
+            out.push_str(&format!(" (+{} more)", f.more));
+        }
+        out.push('\n');
+    }
+    match f.guidance {
+        Some(t) => out.push_str(&render_guidance(f.name, t, f.count, f.new)),
+        None => out.push_str(DEFAULT_GUIDANCE),
+    }
     out
 }
 
@@ -466,7 +525,8 @@ pub struct WatchSpec {
     pub command: String,
     pub interval: Duration,
     pub timeout: Duration,
-    pub notify: String,
+    /// Guidance template (`instructions`, else `notify`); `None` = default.
+    pub guidance: Option<String>,
     pub cooldown: Duration,
     pub max_notices_per_hour: u32,
     pub enabled: bool,
@@ -479,7 +539,7 @@ impl From<&WatchConfig> for WatchSpec {
             command: c.command.clone(),
             interval: c.interval(),
             timeout: c.timeout(),
-            notify: c.notify.clone(),
+            guidance: c.guidance().map(str::to_owned),
             cooldown: c.cooldown(),
             max_notices_per_hour: c.max_notices_per_hour(),
             enabled: c.enabled(),
@@ -516,14 +576,21 @@ pub enum PauseReason {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WatchEvent {
-    /// New work was noticed. `text` is ready to become a turn;
-    /// `template` lets [`PendingNotices`] re-render a coalesced notice.
+    /// New work was noticed. `text` is ready to become a turn; the other
+    /// fields let [`PendingNotices`] re-render a coalesced notice.
     Notice {
         name: String,
         text: String,
         new: usize,
         count: u64,
-        template: String,
+        /// Guidance template; `None` = the default line.
+        template: Option<String>,
+        /// Redacted command text ([`command_shown`]).
+        command: String,
+        /// New keys, first-seen order, at most [`NOTICE_MAX_KEYS`].
+        keys: Vec<String>,
+        /// New keys beyond `keys`.
+        more: usize,
     },
     /// One poll failed. `error` is sanitized and shown to the user only.
     Failed {
@@ -619,7 +686,8 @@ pub struct WatchStatus {
 
 /// At most one undelivered notice per watch (design §6.4). Notices that
 /// arrive while the typing gate holds the previous one are merged: `new`
-/// adds up, `count` and the template are the latest, the text is
+/// adds up, `count` and the template are the latest, new keys are merged
+/// without duplicates (cap 20, the rest counted in `more`), the text is
 /// re-rendered.
 #[derive(Debug, Default)]
 pub struct PendingNotices {
@@ -634,14 +702,25 @@ pub struct PendingNotices {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingNotice {
     pub name: String,
-    pub template: String,
+    pub template: Option<String>,
+    pub command: String,
     pub new: usize,
     pub count: u64,
+    pub keys: Vec<String>,
+    pub more: usize,
 }
 
 impl PendingNotice {
     pub fn text(&self) -> String {
-        render_notice(&self.name, &self.template, self.count, self.new)
+        build_notice(&NoticeFacts {
+            name: &self.name,
+            command: &self.command,
+            guidance: self.template.as_deref(),
+            count: self.count,
+            new: self.new,
+            keys: &self.keys,
+            more: self.more,
+        })
     }
 }
 
@@ -654,6 +733,9 @@ impl PendingNotices {
             new,
             count,
             template,
+            command,
+            keys,
+            more,
             ..
         } = event
         else {
@@ -663,13 +745,28 @@ impl PendingNotices {
             p.new = p.new.saturating_add(*new);
             p.count = *count;
             p.template.clone_from(template);
+            p.command.clone_from(command);
+            p.more = p.more.saturating_add(*more);
+            for k in keys {
+                if p.keys.contains(k) {
+                    continue;
+                }
+                if p.keys.len() < NOTICE_MAX_KEYS {
+                    p.keys.push(k.clone());
+                } else {
+                    p.more = p.more.saturating_add(1);
+                }
+            }
             return true;
         }
         self.items.push_back(PendingNotice {
             name: name.clone(),
             template: template.clone(),
+            command: command.clone(),
             new: *new,
             count: *count,
+            keys: keys.clone(),
+            more: *more,
         });
         false
     }
@@ -830,14 +927,34 @@ impl Core {
                 self.limiter.record(now);
                 global.record(now);
                 let new = plan.new;
+                let keys: Vec<String> = plan
+                    .new_keys
+                    .iter()
+                    .take(NOTICE_MAX_KEYS)
+                    .cloned()
+                    .collect();
+                let more = plan.new_keys.len().saturating_sub(keys.len());
                 self.dedup.commit(plan, &poll);
                 self.throttled = None;
+                let command = command_shown(&self.spec.command);
+                let text = build_notice(&NoticeFacts {
+                    name: &self.spec.name,
+                    command: &command,
+                    guidance: self.spec.guidance.as_deref(),
+                    count: poll.count,
+                    new,
+                    keys: &keys,
+                    more,
+                });
                 events.push(WatchEvent::Notice {
                     name: self.spec.name.clone(),
-                    text: render_notice(&self.spec.name, &self.spec.notify, poll.count, new),
+                    text,
                     new,
                     count: poll.count,
-                    template: self.spec.notify.clone(),
+                    template: self.spec.guidance.clone(),
+                    command,
+                    keys,
+                    more,
                 });
             }
             Err(t) => {

@@ -657,7 +657,13 @@ base_url = "https://api.openai.com/v1"
 # command  = "WB_TOKEN=$WB_WATCH_TOKEN wb inbox --watch"
 # interval = "30s"                             # 5s..1h (default 30s)
 # timeout  = "10s"                             # max 60s (default 10s)
-# notify   = "Workbench has {count} new work item(s); run `wb next`."
+# # Optional guidance line under the notice header (<=500 chars; only
+# # {count}, {new}, {name}). Unset: a generic line tells the model to use
+# # the tool that manages the source and to stop and report if unclear.
+# # `notify` is the deprecated older name; setting both is an error.
+# # Notice: "[watch <name>] N new item(s), M pending, from `<command>`."
+# # + "New keys: k1, k2 (+N more)" (max 20; omitted without keys) + guidance.
+# instructions = "Run `wb next` and handle the work item."
 # cooldown = "60s"                             # min gap between notices
 # max_notices_per_hour = 20                    # rolling cap per watch
 # enabled  = true

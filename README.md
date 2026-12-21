@@ -1298,11 +1298,21 @@ A `[[watch]]` entry polls a cheap shell command in the background and wakes the 
 name     = "workbench"                                    # [a-z0-9_-]{1,32}, unique, not "all"
 command  = "WB_TOKEN=$WB_WATCH_TOKEN wb inbox --watch"
 interval = "30s"                                          # 5s..1h, default 30s
-notify   = "Workbench has {count} new work item(s); run `wb next`."
+# instructions = "Run `wb next` and handle the work item."   # optional guidance line
 # timeout = "10s"  cooldown = "60s"  max_notices_per_hour = 20  enabled = true
 ```
 
-- **Contract.** The command runs through the same shell as hooks and jobs (`-c`) in the session cwd and inherits nanopi's environment. Exit 0 and one JSON object on stdout, `{"count":N,"keys":["id",...]}`, is a successful poll; `keys` (optional) dedups, so an item is noticed once. Any other exit, a timeout, more than 64 KiB of output or bad JSON is a failure: backoff doubles the interval up to 10 minutes, and 5 failures in a row pause the watch. Nothing from stdout or stderr reaches the model: the notice is your `notify` template with `{count}`, `{new}`, `{name}` filled in, prefixed `[watch <name>]`.
+`name` and `command` are enough. nanopi hands the model structured facts and the model works out how to handle them; a notice is a fixed header, the validated keys and a guidance line:
+
+```
+[watch workbench] 2 new item(s), 3 pending, from `WB_TOKEN=*** wb inbox --watch`.
+New keys: w-101, w-102
+The poll only counts items; it never claims or acknowledges them. Use the tool or CLI that manages this source to inspect and take the items, then handle them. If it is unclear how, stop and report what you found.
+```
+
+The `New keys:` line lists at most 20 keys in first-seen order, then `(+N more)`, and is left out when the command prints only a `count`. The command is shown with secrets redacted, whitespace collapsed and capped at 200 characters. `instructions` (plain text, up to 500 characters, only `{count}`, `{new}`, `{name}` are substituted) replaces the default guidance line. `notify` is the deprecated older name of `instructions` with the same rules, so existing configs keep working; its sentence now becomes the guidance line under the structured header. Setting both is a config error.
+
+- **Contract.** The command runs through the same shell as hooks and jobs (`-c`) in the session cwd and inherits nanopi's environment. Exit 0 and one JSON object on stdout, `{"count":N,"keys":["id",...]}`, is a successful poll; `keys` (optional) dedups, so an item is noticed once. Any other exit, a timeout, more than 64 KiB of output or bad JSON is a failure: backoff doubles the interval up to 10 minutes, and 5 failures in a row pause the watch. Nothing from stdout or stderr reaches the model: a notice holds only the watch name, two integers, the redacted configured command, the `keys` that passed `[A-Za-z0-9_.:-]{1,64}` validation, and a guidance line you wrote (or the default).
 - **Workbench.** Use the per-run **watch token** (`watch_tokens.E` from `POST /runs`) in `WB_WATCH_TOKEN`, not the role token: it can only read the inbox summary, so the poller can never ack or submit. The session itself runs `wb next` with its role token.
 - **Trust.** A watch runs a shell command on a timer with your rights. Watches in your global `config.toml` always run; watches in a project's `.nanopi/config.toml` run only when the project is trusted (`-a` or a saved trust decision), otherwise nanopi prints `ignored N project [[watch]] (project not trusted; run with -a)`.
 - **Switches.** `--no-watch` starts no pollers; `--no-hooks` implies it. `-p` and worker/background modes never poll. Quitting kills every running poll.

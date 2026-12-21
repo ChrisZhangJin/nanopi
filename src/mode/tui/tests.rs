@@ -11378,7 +11378,10 @@ fn watch_notice(name: &str, new: usize, count: u64) -> crate::watch::WatchEvent 
         text: String::new(),
         new,
         count,
-        template: "{new} new of {count}".into(),
+        template: Some("{new} new of {count}".into()),
+        command: "wb inbox".into(),
+        keys: Vec::new(),
+        more: 0,
     }
 }
 
@@ -11419,7 +11422,10 @@ fn follow_up_sources_are_picked_in_the_documented_order_with_watch() {
     assert_eq!(got[2], "from the ledger");
     assert_eq!(got[3], "outbox report");
     assert!(got[4].contains("[agent a9 finished"), "{got:?}");
-    assert_eq!(got[5], "[watch wb] 2 new of 2", "watch before the plugin");
+    assert_eq!(
+        got[5], "[watch wb] 2 new item(s), 2 pending, from `wb inbox`.\n2 new of 2",
+        "watch before the plugin"
+    );
     assert_eq!(got[6], "from the plugin");
 }
 
@@ -11488,7 +11494,10 @@ fn typing_gate_holds_the_watch_notice_but_not_agent_reports() {
         false,
     )
     .expect("delivered once quiet");
-    assert_eq!(got.text(), "[watch wb] 3 new of 3");
+    assert_eq!(
+        got.text(),
+        "[watch wb] 3 new item(s), 3 pending, from `wb inbox`.\n3 new of 3"
+    );
     assert!(app.watch_notices.is_empty());
 }
 
@@ -11587,7 +11596,8 @@ async fn quit_shuts_the_watch_sidecar_down() {
         command: format!("sleep 120 & echo $! > {}; wait", pidfile.display()),
         interval: Some("5s".into()),
         timeout: Some("30s".into()),
-        notify: "n".into(),
+        notify: None,
+        instructions: Some("n".into()),
         cooldown: None,
         max_notices_per_hour: None,
         enabled: None,

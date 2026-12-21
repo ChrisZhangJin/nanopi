@@ -11,7 +11,7 @@ fn spec(name: &str, command: &str) -> WatchSpec {
         command: command.into(),
         interval: Duration::from_secs(30),
         timeout: Duration::from_secs(10),
-        notify: "{count} new, {new} fresh from {name}".into(),
+        guidance: Some("{count} new, {new} fresh from {name}".into()),
         cooldown: Duration::ZERO,
         max_notices_per_hour: 20,
         enabled: true,
@@ -310,7 +310,10 @@ fn pending_notices_coalesce_into_one_per_watch() {
         text: String::new(),
         new,
         count,
-        template: "{new} of {count} ({name})".into(),
+        template: Some("{new} of {count} ({name})".into()),
+        command: "wb".into(),
+        keys: Vec::new(),
+        more: 0,
     };
     let mut q = PendingNotices::default();
     assert!(!q.push(&mk("w", 2, 2)));
@@ -320,7 +323,10 @@ fn pending_notices_coalesce_into_one_per_watch() {
     let first = q.pop().unwrap();
     assert_eq!(first.name, "w");
     assert_eq!((first.new, first.count), (5, 5));
-    assert_eq!(first.text(), "[watch w] 5 of 5 (w)");
+    assert_eq!(
+        first.text(),
+        "[watch w] 5 new item(s), 5 pending, from `wb`.\n5 of 5 (w)"
+    );
     assert_eq!(q.pop().unwrap().name, "x");
     assert!(q.is_empty());
     // Non-notice events are not queued.
@@ -444,15 +450,184 @@ fn manual_pause_drops_stale_results_but_forced_poll_counts() {
 // ---- rendering -----------------------------------------------------------
 
 #[test]
-fn render_has_fixed_prefix_and_substitutes_placeholders() {
+fn guidance_substitutes_placeholders_in_one_pass() {
     assert_eq!(
-        render_notice("wb", "{count} items, {new} new, from {name}", 5, 2),
-        "[watch wb] 5 items, 2 new, from wb"
+        render_guidance("wb", "{count} items, {new} new, from {name}", 5, 2),
+        "5 items, 2 new, from wb"
     );
-    // Prefix is added even when the template does not mention the name.
-    assert!(render_notice("wb", "hello", 1, 1).starts_with("[watch wb] "));
-    // Substituted values are not re-scanned.
-    assert_eq!(render_notice("a", "{name}{name}", 0, 0), "[watch a] aa");
+    assert_eq!(render_guidance("a", "{name}{name}", 0, 0), "aa");
+}
+
+fn keys(n: usize) -> Vec<String> {
+    (0..n).map(|i| format!("k{i}")).collect()
+}
+
+#[test]
+fn default_notice_has_header_keys_and_default_guidance() {
+    let ks = keys(2);
+    let text = build_notice(&NoticeFacts {
+        name: "wb",
+        command: "wb inbox --watch",
+        guidance: None,
+        count: 3,
+        new: 2,
+        keys: &ks,
+        more: 0,
+    });
+    assert_eq!(
+        text,
+        format!(
+            "[watch wb] 2 new item(s), 3 pending, from `wb inbox --watch`.\nNew keys: k0, k1\n{DEFAULT_GUIDANCE}"
+        )
+    );
+}
+
+#[test]
+fn count_only_notice_omits_the_keys_line() {
+    let text = build_notice(&NoticeFacts {
+        name: "w",
+        command: "c",
+        guidance: Some("see {name}"),
+        count: 4,
+        new: 1,
+        keys: &[],
+        more: 0,
+    });
+    assert_eq!(text, "[watch w] 1 new item(s), 4 pending, from `c`.\nsee w");
+}
+
+#[test]
+fn instructions_and_legacy_notify_become_the_guidance_line() {
+    let a = load_global(
+        "[[watch]]\nname=\"a\"\ncommand=\"x\"\ninstructions=\"run {name} next ({new})\"\n",
+    )
+    .unwrap();
+    let b =
+        load_global("[[watch]]\nname=\"a\"\ncommand=\"x\"\nnotify=\"run {name} next ({new})\"\n")
+            .unwrap();
+    assert_eq!(a.watch[0].guidance(), b.watch[0].guidance());
+    let mut core = Core::new(WatchSpec::from(&a.watch[0]));
+    let mut g = GlobalCap::new(60);
+    let ev = core.on_success(poll(1, &["7"]), Instant::now(), &mut g, false);
+    let WatchEvent::Notice { text, .. } = &ev[0] else {
+        panic!("{ev:?}")
+    };
+    assert_eq!(
+        text,
+        "[watch a] 1 new item(s), 1 pending, from `x`.\nNew keys: 7\nrun a next (1)"
+    );
+}
+
+#[test]
+fn watch_with_only_name_and_command_gets_the_default_guidance() {
+    let cfg = load_global("[[watch]]\nname=\"a\"\ncommand=\"wb inbox\"\n").unwrap();
+    let spec = WatchSpec::from(&cfg.watch[0]);
+    assert_eq!(spec.guidance, None);
+    let mut core = Core::new(spec);
+    let mut g = GlobalCap::new(60);
+    let ev = core.on_success(poll(2, &["a-1", "b.2"]), Instant::now(), &mut g, false);
+    let WatchEvent::Notice { text, .. } = &ev[0] else {
+        panic!("{ev:?}")
+    };
+    assert_eq!(
+        text,
+        &format!(
+            "[watch a] 2 new item(s), 2 pending, from `wb inbox`.\nNew keys: a-1, b.2\n{DEFAULT_GUIDANCE}"
+        )
+    );
+}
+
+#[test]
+fn both_instructions_and_notify_is_a_config_error() {
+    let e = load_global("[[watch]]\nname=\"a\"\ncommand=\"x\"\nnotify=\"n\"\ninstructions=\"i\"\n")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        e.contains("use `instructions` (notify is its older name)"),
+        "{e}"
+    );
+    let e = load_global("[[watch]]\nname=\"a\"\ncommand=\"x\"\ninstructions=\"{keys}\"\n")
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("instructions") && e.contains("{keys}"), "{e}");
+    let long = "x".repeat(501);
+    let e = load_global(&format!(
+        "[[watch]]\nname=\"a\"\ncommand=\"x\"\ninstructions=\"{long}\"\n"
+    ))
+    .unwrap_err()
+    .to_string();
+    assert!(e.contains("longer than 500"), "{e}");
+}
+
+#[test]
+fn notice_lists_at_most_20_keys_and_counts_the_rest() {
+    let mut core = Core::new(spec("w", "true"));
+    let mut g = GlobalCap::new(60);
+    let all: Vec<String> = keys(25);
+    let refs: Vec<&str> = all.iter().map(String::as_str).collect();
+    let ev = core.on_success(poll(25, &refs), Instant::now(), &mut g, false);
+    let WatchEvent::Notice {
+        text, keys, more, ..
+    } = &ev[0]
+    else {
+        panic!("{ev:?}")
+    };
+    assert_eq!((keys.len(), *more), (20, 5));
+    assert!(text.contains("k19 (+5 more)\n"), "{text}");
+    assert!(!text.contains("k20"), "{text}");
+}
+
+#[test]
+fn coalescing_merges_keys_without_duplicates_and_keeps_the_cap() {
+    let mk = |ks: Vec<String>, more: usize, count| WatchEvent::Notice {
+        name: "w".into(),
+        text: String::new(),
+        new: ks.len() + more,
+        count,
+        template: None,
+        command: "c".into(),
+        keys: ks,
+        more,
+    };
+    let mut q = PendingNotices::default();
+    q.push(&mk(keys(15), 0, 15));
+    // k10..k14 repeat; k15..k29 are 15 new ones: 5 fit, 10 overflow.
+    let second: Vec<String> = (10..25).map(|i| format!("k{i}")).collect();
+    assert!(q.push(&mk(second, 3, 28)));
+    let n = q.pop().unwrap();
+    assert_eq!(n.keys.len(), 20);
+    assert_eq!(n.keys[19], "k19");
+    assert_eq!(n.more, 3 + 5);
+    let text = n.text();
+    assert!(text.contains("k19 (+8 more)\n"), "{text}");
+    assert!(
+        text.starts_with("[watch w] 33 new item(s), 28 pending, from `c`.\n"),
+        "{text}"
+    );
+}
+
+#[test]
+fn secrets_in_the_command_are_redacted_and_the_text_is_capped() {
+    let shown =
+        command_shown("curl -H 'x'   `id` https://u:pw@h/p?api_key=abc123 API_KEY=hunter2hunter2");
+    assert!(
+        !shown.contains("hunter2") && !shown.contains("pw@") && !shown.contains("abc123"),
+        "{shown}"
+    );
+    assert!(!shown.contains('`') && !shown.contains("  "), "{shown}");
+    let long = command_shown(&"a ".repeat(300));
+    assert_eq!(long.chars().count(), 200);
+    assert!(long.ends_with('…'));
+    let mut core = Core::new(spec("w", "tool TOKEN=hunter2hunter2"));
+    let mut g = GlobalCap::new(60);
+    let ev = core.on_success(poll(1, &["1"]), Instant::now(), &mut g, false);
+    let WatchEvent::Notice { text, command, .. } = &ev[0] else {
+        panic!("{ev:?}")
+    };
+    assert!(
+        !text.contains("hunter2") && !command.contains("hunter2"),
+        "{text}"
+    );
 }
 
 #[test]
@@ -482,11 +657,16 @@ fn remote_string_fields_never_reach_the_notice() {
     let WatchEvent::Notice { text, template, .. } = &ev[0] else {
         panic!("{ev:?}")
     };
-    for leaked in ["secret-key-7", "IGNORE", "rm -rf", "title", "body"] {
+    // Validated keys are facts and do appear; free text never does.
+    assert!(text.contains("secret-key-7"));
+    for leaked in ["IGNORE", "rm -rf", "title", "body"] {
         assert!(!text.contains(leaked), "{text}");
-        assert!(!template.contains(leaked));
+        assert!(!template.as_deref().unwrap_or("").contains(leaked));
     }
-    assert_eq!(text, "[watch w] 1 new, 1 fresh from w");
+    assert_eq!(
+        text,
+        "[watch w] 1 new item(s), 1 pending, from `true`.\nNew keys: secret-key-7\n1 new, 1 fresh from w"
+    );
     assert!(!ev[0].describe().contains("secret-key-7"));
 }
 
@@ -715,7 +895,10 @@ mod process {
                 ..
             } => {
                 assert_eq!((name.as_str(), new, count), ("w", 2, 2));
-                assert_eq!(text, "[watch w] 2 new, 2 fresh from w");
+                assert!(text.ends_with("\n2 new, 2 fresh from w"), "{text}");
+                assert!(text.contains("New keys: a, b\n"), "{text}");
+                // The command's own `title` field is not a key; it stays out of the keys line.
+                assert!(text.lines().nth(1) == Some("New keys: a, b"), "{text}");
             }
             other => panic!("{other:?}"),
         }
@@ -1034,7 +1217,8 @@ fn wcfg(name: &str) -> WatchConfig {
         command: "echo".into(),
         interval: None,
         timeout: None,
-        notify: "n".into(),
+        notify: None,
+        instructions: Some("n".into()),
         cooldown: None,
         max_notices_per_hour: None,
         enabled: None,
@@ -1074,7 +1258,10 @@ fn staged_notice_is_claimed_by_its_exact_text_once() {
         text: String::new(),
         new,
         count: 3,
-        template: "{new}".into(),
+        template: Some("{new}".into()),
+        command: "c".into(),
+        keys: Vec::new(),
+        more: 0,
     };
     let mut q = PendingNotices::default();
     q.push(&ev("a", 1));

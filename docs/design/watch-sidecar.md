@@ -89,7 +89,7 @@ name     = "workbench"                  # [a-z0-9_-]{1,32}，唯一
 command  = "WB_TOKEN=$WB_WATCH_TOKEN wb inbox --watch"
 interval = "30s"                        # 默认 30s，下限 5s，上限 1h
 timeout  = "10s"                        # 默认 10s，上限 60s
-notify   = "Workbench has {count} new work item(s); run `wb next`."
+# instructions = "Run `wb next` and handle the work item."   # 可选；旧名 notify；缺省用通用指引（Q10）
 # 可选（默认值）：
 # cooldown = "60s"       # 同一 watch 两次通知的最短间隔
 # max_notices_per_hour = 20   # 滚动 1 小时窗口上限；超出则暂缓，窗口放开后再通知（Q7）
@@ -99,7 +99,7 @@ notify   = "Workbench has {count} new work item(s); run `wb next`."
 - 上面的命令与 README「nanopi watch sidecar」一节（`README.md:68-84`）一致：`wb inbox --watch` 是为 sidecar 加的只读子命令，**不再需要 `jq` 适配**。
 - 间隔解析复用 `loops::parse_duration`（`loops.rs:122`，支持 `30s/5m/2h`）；`/loop` 的 60s 下限是 `loops.rs:34` 的 clamp，不在解析函数里，watch 自己定下限 5s。
 - 命令由 `util::shell::shell()` 以 `-c` 运行（同 hook/job，`job.rs:675-681`），cwd = 会话 cwd，stdin = null，**继承 nanopi 的环境变量**（workbench 需要 `WB_URL`/`WB_TOKEN`；hook 的 `env_clear` 在这里不适用——命令由用户自己写）。
-- 加载期校验：name 字符集与唯一性、interval/timeout 范围、`notify` 非空且只含已知占位符。错误按 `ConfigError::Toml` 抛出（同 `check_account_placement` 做法，`config.rs:1211-1216`）。
+- 加载期校验：name 字符集与唯一性、interval/timeout 范围、`instructions`/`notify`（若设置）非空、≤500 字符且只含已知占位符，二者不可同时设置。错误按 `ConfigError::Toml` 抛出（同 `check_account_placement` 做法，`config.rs:1211-1216`）。
 
 ### 3.2 命令契约
 
@@ -322,7 +322,7 @@ Tier 2 脚本动作（§7.2）；后台 worker 支持；turn 中途 steer 投递
 7. **上限数值 — 已决定（0.19.3 已实现）：按小时滚动窗口，每 watch 默认 20/h，全局 60/h**（`max_notices_per_hour`，`GLOBAL_MAX_PER_HOUR = 60`，`src/watch.rs`）；`cooldown=60s` 不变。原问题：`cooldown=60s`、`max_notices=20`、全局 60 是否合适？20 沿用了 plugin 的数，但 watch 的「正常使用」可能一天几十次，是否改为按小时滚动窗口（与 `plugin_send.rs:71-76` 的取舍相反）？
 8. **项目层 hooks 未受信任门限制**（§2.3 的顺带发现）是否要单独开 issue？watch 不跟随这个行为。
 9. **多会话重复通知**可接受吗？或者需要一个本机的 lock/leader 文件？
-10. **通知语言与措辞**：前缀固定为英文 `[watch <name>]`，模板由用户写。是否需要一个内置默认模板（例如无 `notify` 时用 `"{count} new item(s) from watch {name}."`）？
+10. **通知语言与措辞**：前缀固定为英文 `[watch <name>]`，模板由用户写。**已决定（v0.19.3）**：`notify` 改为可选，另增可选 `instructions`（`notify` 是其旧名，二者同时设置为配置错误）。默认通知是结构化事实——`[watch <name>] <new> new item(s), <count> pending, from <反引号包裹的命令（已脱敏、≤200 字符）>.`、最多 20 个已校验的 `New keys`（无 keys 时省略）以及一行通用指引；如何处理由模型自行判断。只有 `count` 与通过字符集校验的 `keys` 能进入模型，stdout 其它文本仍然不能。
 
 > Q5（无人值守标记）与 Q7（上限数值）已在 0.19.3 决定并实现：watch turn 隐藏 `ask_user`；上限改为按小时滚动窗口，每 watch 默认 20/h，全局 60/h。
 
