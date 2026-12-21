@@ -945,7 +945,7 @@ pub(super) fn select_profile_worker(
                     "chosen": m.id, "reason": reason, "task_tag": task_tag,
                     "scored_count": scored.len(),
                     "stats_unavailable": (!stats_unavailable.is_empty()).then_some(&stats_unavailable),
-                    "candidates": crate::worker_routing::route_candidates_json(&scored, &m.id, pref, 4),
+                    "candidates": crate::worker_routing::route_candidates_json(&scored, &m.id, pref),
                 }));
                 let route = RouteRecord {
                     account: Some(m.account.clone()),

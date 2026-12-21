@@ -524,7 +524,7 @@ fn brief_routing_evidence_fits_wide_and_narrow_without_claiming_overtake() {
         "Est. cost",
         "Latency 1h/7d",
         "Penalty",
-        "Tag",
+        "Tag match",
         "Score",
     ] {
         assert!(
@@ -559,8 +559,8 @@ fn brief_routing_evidence_fits_wide_and_narrow_without_claiming_overtake() {
         "Score: -0.420",
         "Success: prior 0.650",
         "Penalty: time 1.00",
-        "Tag:  yes",
-        "Tag:  no",
+        "Tag match: yes",
+        "Tag match: no",
         "Success: 0.550",
         "(n=5, —)",
         "Success: —",
@@ -589,7 +589,7 @@ fn brief_routing_evidence_fits_wide_and_narrow_without_claiming_overtake() {
     // fallback hides it while it is empty (HIDE_EMPTY) — unlike the
     // measured columns, which always show, even as "—".
     assert!(narrow.contains("acct/unknown"), "{narrow}");
-    assert!(!narrow.contains("Tag: —"), "{narrow}");
+    assert!(!narrow.contains("Tag match: —"), "{narrow}");
 
     let brief_path = dir.path().join("brief.md");
     let brief = std::fs::read_to_string(&brief_path).unwrap();
@@ -602,6 +602,43 @@ fn brief_routing_evidence_fits_wide_and_narrow_without_claiming_overtake() {
     assert!(unreadable.contains("archived routing evidence unreadable"));
     assert!(unreadable.contains("dispatch fixture"));
     assert!(!unreadable.contains("Qualified comparisons"));
+}
+
+#[test]
+fn routing_panel_shows_all_seven_scored_candidates() {
+    let dir = tempfile::tempdir().unwrap();
+    write_brief(dir.path(), "dispatch fixture");
+    let candidates: Vec<_> = (0..7)
+        .map(|i| serde_json::json!({"id": format!("worker-{i}"), "preferred": i % 2 == 0}))
+        .collect();
+    let meta = serde_json::json!({
+        "chosen": "worker-6", "task_tag": "coding", "scored_count": 7,
+        "candidates": candidates,
+    });
+    std::fs::write(
+        dir.path().join(crate::agent::brief::ROUTE_META_FILE),
+        meta.to_string(),
+    )
+    .unwrap();
+    for width in [46, 150] {
+        let view = PanelView::new(&entry(dir.path(), AgentState::Running), None);
+        let rendered = draw_text(&view, Rect::new(0, 0, width, 120));
+        let mut previous = 0;
+        for i in 0..7 {
+            let id = format!("worker-{i}");
+            let position = rendered
+                .find(&id)
+                .unwrap_or_else(|| panic!("missing {id}: {rendered}"));
+            if i < 6 {
+                assert!(position >= previous, "{rendered}");
+                previous = position;
+            }
+        }
+        assert!(rendered.contains("worker-6 [Selected]"), "{rendered}");
+        assert!(!rendered.contains("scored shown"), "{rendered}");
+        assert!(rendered.contains("Tag match"), "{rendered}");
+    }
+    assert!(split_tag_line("    Tag match: yes").is_none());
 }
 
 /// An old archive that predates the scored table: it carries only the

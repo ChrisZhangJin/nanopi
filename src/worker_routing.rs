@@ -1497,23 +1497,20 @@ fn reason_line(pref: WorkPreference, scored: &[Scored], ci: usize) -> String {
     line
 }
 
-/// Keep the top `max` scored candidates plus the dispatch pick, in
-/// scored order: id/selection, success estimate, total score, the cost
+/// Archive every candidate in scored order: id/selection, success estimate,
+/// total score, the cost
 /// and speed penalties, the network penalty with the hour/7-day
 /// first-byte medians behind it, and the tag match (design §12.8).
 pub fn route_candidates_json(
     scored: &[Scored],
     chosen: &str,
     pref: WorkPreference,
-    max: usize,
 ) -> serde_json::Value {
     use serde_json::json;
     let r = |v: f64| (v * 1000.0).round() / 1000.0;
     let rows = scored
         .iter()
-        .enumerate()
-        .filter(|(i, s)| *i < max || s.id == chosen)
-        .map(|(_, s)| {
+        .map(|s| {
             json!({
                 "id": s.id, "selected": s.id == chosen, "mean": s.mean,
                 "p": r(s.p), "utility": r(s.utility), "n": s.n, "explored": s.explored,
