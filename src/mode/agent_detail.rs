@@ -128,7 +128,7 @@ fn known(v: Option<String>) -> Option<String> {
 }
 
 /// First non-blank line of `s`, trimmed, at most `max` characters.
-fn first_line(s: &str, max: usize) -> String {
+pub(crate) fn first_line(s: &str, max: usize) -> String {
     s.lines()
         .map(str::trim)
         .find(|l| !l.is_empty())
@@ -490,7 +490,7 @@ pub fn list_lines(rows: &[AgentRow], width: usize) -> Vec<ratatui::text::Line<'s
 /// One transcript argument object as `name(summary)`'s summary: the first of
 /// the usual path/command/pattern/query fields, else the arguments as compact
 /// JSON.
-fn summarize_args(args: Option<&Value>) -> String {
+pub(crate) fn summarize_args(args: Option<&Value>) -> String {
     let Some(a) = args else { return String::new() };
     for key in ["path", "command", "pattern", "query", "file_path", "url"] {
         if let Some(s) = a.get(key).and_then(Value::as_str) {
@@ -514,14 +514,14 @@ fn one_line_raw(s: &str) -> String {
 }
 
 /// Is this message the agent's own `brief.md` (front matter and all)?
-fn is_brief(content: &str) -> bool {
+pub(crate) fn is_brief(content: &str) -> bool {
     let c = content.trim_start();
     c.starts_with("---") && c.lines().skip(1).take(12).any(|l| l.starts_with("id: "))
 }
 
 /// A brief's body: the text after its front matter (routing fields, account
 /// and model stay off screen), leading blank lines dropped.
-fn brief_body(content: &str) -> &str {
+pub(crate) fn brief_body(content: &str) -> &str {
     let c = content.trim_start();
     let mut offset = 0;
     for (i, l) in c.split_inclusive('\n').enumerate() {

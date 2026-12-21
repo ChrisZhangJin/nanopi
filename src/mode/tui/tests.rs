@@ -10981,7 +10981,7 @@ fn t10_brackets_cycle_agents_and_keep_the_tab() {
         .as_mut()
         .unwrap()
         .view
-        .show_tab(Tab::Activity);
+        .show_tab(Tab::Workflow);
     let snap = reg.snapshot();
     let mut seen = Vec::new();
     for _ in 0..3 {
@@ -10989,7 +10989,7 @@ fn t10_brackets_cycle_agents_and_keep_the_tab() {
         seen.push(app.agent_panel_id.clone().unwrap());
         let p = app.agent_panel.as_ref().unwrap();
         assert_eq!(p.view.id, *seen.last().unwrap());
-        assert_eq!(p.view.tab(), Tab::Activity, "tab is kept");
+        assert_eq!(p.view.tab(), Tab::Workflow, "tab is kept");
     }
     assert_eq!(
         seen,
@@ -11021,7 +11021,7 @@ fn t11_agents_id_with_an_open_panel_switches_in_place() {
         .as_mut()
         .unwrap()
         .view
-        .show_tab(Tab::Activity);
+        .show_tab(Tab::Workflow);
     // A marker on the open panel's terminal's backend: it survives only if
     // the panel was not torn down and rebuilt.
     let marker = ratatui::layout::Size {
@@ -11039,7 +11039,7 @@ fn t11_agents_id_with_an_open_panel_switches_in_place() {
     assert_eq!(app.agent_panel_id.as_deref(), Some("a2"));
     let p = app.agent_panel.as_ref().unwrap();
     assert_eq!(p.view.id, "a2");
-    assert_eq!(p.view.tab(), Tab::Activity);
+    assert_eq!(p.view.tab(), Tab::Workflow);
     assert!(p.screen.0 == false, "screen guard untouched");
     assert_eq!(
         p.term.backend().inline_size,

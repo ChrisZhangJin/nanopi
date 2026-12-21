@@ -825,14 +825,18 @@ own `stop_agent` when you ask it to, or by quitting nanopi. Bare `/agents`
 opens a picker over every agent of the run, finished ones included
 (<kbd>↑</kbd>/<kbd>↓</kbd> to choose). <kbd>Enter</kbd> opens a **read-only live
 panel** on the right: the screen splits, the conversation and your prompt stay
-on the left. It opens on that agent's **dispatch brief** — the task as it was
-written in the archived `brief.md` (never the front matter) and the plan steps,
-if the dispatch had a plan, grouped under their goals with `k/n` per goal,
-submitted steps ticked with their time and the first line of their summary, and
-the current step highlighted — and <kbd>Tab</kbd> moves on to that agent's
-per-request response page (its own request timings and retries, not any global
-average), then its replies, every tool call, the head of each tool result, and
-the post-run timeline. On the per-request page the HTTP status and the stream
+on the left. It opens on that agent's **workflow** — the submitted plan steps
+with their timestamps, the current phase (waiting on a model response, a
+running tool, or the run's end), and a chronological log that correlates each
+request, tool call and transcript reply with `request #n` numbers. <kbd>Tab</kbd>
+moves to **requests**: one row per logical request with start, end, elapsed,
+last-try headers, first model output, tries and status, plus the median of
+recent completed requests from this run only. <kbd>d</kbd> expands the selected
+row's attempts, input, reply and tools; <kbd>n</kbd>/<kbd>p</kbd> move the
+selection. <kbd>Tab</kbd> then moves to the dispatch **brief** (the task as it
+was written in the archived `brief.md`, never the front matter, with plan
+steps grouped under their goals), then the post-run **timeline**. On the
+requests page the HTTP status and the stream
 result are separate facts (`HTTP 200 · body 2.5s`, never `failed HTTP 200`),
 request rows are numbered and tool rows marked `tool …`. You cannot type to
 the agent; everything you type still

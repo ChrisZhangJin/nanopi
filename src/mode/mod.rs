@@ -17,3 +17,4 @@ pub(crate) mod profile_editor;
 pub mod tips;
 pub mod tui;
 pub(crate) mod worker_pause;
+pub(crate) mod workflow;

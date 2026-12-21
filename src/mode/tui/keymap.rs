@@ -199,8 +199,12 @@ pub(super) enum KeyAction {
     /// agent in the same panel.
     CycleAgentPanel(i32),
     /// `d` with the panel focused: show / hide the Timeline tab's
-    /// drill-down detail (request numbers, batches, critical spans).
+    /// drill-down detail (request numbers, batches, critical spans) or
+    /// the Model Requests tab's selected-row detail.
     ToggleAgentPanelDetail,
+    /// `n` (+1) / `p` (-1) on the Model Requests tab: move the selected
+    /// request — the row `d` expands. Claimed only on that tab.
+    SelectAgentPanelRequest(i32),
     /// `/memory …` (raw arguments).
     Memory(String),
     /// `/dream …` (raw arguments).
@@ -625,9 +629,25 @@ pub(super) fn interpret_key(app: &mut App, k: KeyEvent) -> KeyAction {
                 KeyCode::Right if k.modifiers.is_empty() => return KeyAction::CyclePanelTab(1),
                 KeyCode::Char('[') if plain => return KeyAction::CycleAgentPanel(-1),
                 KeyCode::Char(']') if plain => return KeyAction::CycleAgentPanel(1),
-                // `d`: show / hide the Timeline drill-down detail
-                // (todo-0.19.1 #2). Under Console focus `d` is typed.
+                // `d`: show / hide the drill-down detail — the Timeline
+                // tab's spans (todo-0.19.1 #2), the Model Requests tab's
+                // selected row. Under Console focus `d` is typed.
                 KeyCode::Char('d') if plain => return KeyAction::ToggleAgentPanelDetail,
+                // `n` / `p`: the Model Requests tab's newer / older
+                // request selection (the row `d` expands). Claimed only
+                // on that tab; under Console focus they are typed.
+                KeyCode::Char('n') | KeyCode::Char('p')
+                    if plain
+                        && app.agent_panel.as_ref().is_some_and(|p| {
+                            p.view.tab() == crate::mode::agent_panel::Tab::ModelCalls
+                        }) =>
+                {
+                    return KeyAction::SelectAgentPanelRequest(if k.code == KeyCode::Char('n') {
+                        1
+                    } else {
+                        -1
+                    });
+                }
                 // ↑ / ↓ scroll the content one row at a time (Shift+↑/↓
                 // pages, above). The input box is not receiving keys.
                 KeyCode::Up if plain => return KeyAction::ScrollAgentPanelLines(1),

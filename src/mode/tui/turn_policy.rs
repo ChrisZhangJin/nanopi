@@ -104,6 +104,7 @@ pub(super) fn classify(action: &KeyAction) -> TurnClass {
         | CycleAgentPanel(_)
         | CyclePanelTab(_)
         | ToggleAgentPanelDetail
+        | SelectAgentPanelRequest(_)
         | Memory(_)
         | Dream(_)
         | DreamFinished(_)

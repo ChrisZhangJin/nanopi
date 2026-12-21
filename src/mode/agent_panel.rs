@@ -24,8 +24,8 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Paragraph, Widget};
 
-use super::agent_detail::{panel_lines, CardLine, LineKind};
-use super::agents_strip::{format_elapsed, read_tail_lines, truncate_to_width};
+use super::agent_detail::{CardLine, LineKind};
+use super::agents_strip::{format_elapsed, truncate_to_width};
 use crate::agent_registry::{AgentEntry, AgentState};
 use unicode_width::UnicodeWidthStr;
 
@@ -110,20 +110,22 @@ pub fn recent(n: usize) -> Vec<Recorded> {
 
 // ── the panel's view state ───────────────────────────────────────────
 
-/// Which view the panel shows. The Timeline tab reads the agent directory, so
-/// it works while the agent runs and again after the archive is reopened
-/// (design §5, decision 11). The default is the dispatch brief, the one view
-/// that says what this agent was asked to do.
+/// Which view the panel shows. Every tab reads the agent directory, so
+/// each works while the agent runs and again after the archive is
+/// reopened (design §5, decision 11). The default is the workflow log —
+/// the one view that says what this agent is doing right now, with its
+/// submitted steps and current activity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
-    /// The archived `brief.md` dispatch task plus the `plan.json` steps —
-    /// the default view.
-    Brief,
-    /// One entry per provider request: tries, timing, linked tools, plan
-    /// estimate vs actual (`super::model_calls`).
+    /// Chronological work log: submitted steps, current phase, correlated
+    /// request/tool/reply lines — the default view.
+    Workflow,
+    /// One row per provider request: clock, elapsed, headers wait, first
+    /// usable output, tries and status, with `d` opening the selected
+    /// request's drill-down (`super::model_calls`).
     ModelCalls,
-    /// The transcript as a dialog: prompts, replies and tool cards (label "dialog").
-    Activity,
+    /// The archived `brief.md` dispatch task plus the `plan.json` steps.
+    Brief,
     /// The post-run timeline: reconciled wall clock, tools, jobs, top spans
     /// — one page, with the drill-down detail (batches, counts, failed
     /// tries, span identities) on the same page (todo-0.19.1 item 2).
@@ -133,41 +135,41 @@ pub enum Tab {
 impl Tab {
     /// Every view of the panel, in cycle order — also the resident tab bar.
     pub const ALL: [Tab; 4] = [
-        Self::Brief,
+        Self::Workflow,
         Self::ModelCalls,
-        Self::Activity,
+        Self::Brief,
         Self::Timeline,
     ];
 
-    /// `brief → model calls → activity → timeline → brief`: the first `Tab`
-    /// press opens this agent's per-request response page, then the
-    /// original views in their old order. There is no separate timeline
-    /// detail page (todo-0.19.1 item 2): its content lives on `Timeline`.
+    /// `workflow → requests → brief → timeline → workflow`: Tab opens
+    /// this agent's work log, then its per-request page, then the
+    /// original views. There is no separate timeline detail page
+    /// (todo-0.19.1 item 2): its content lives on `Timeline`.
     fn next(self) -> Self {
         match self {
-            Self::Brief => Self::ModelCalls,
-            Self::ModelCalls => Self::Activity,
-            Self::Activity => Self::Timeline,
-            Self::Timeline => Self::Brief,
+            Self::Workflow => Self::ModelCalls,
+            Self::ModelCalls => Self::Brief,
+            Self::Brief => Self::Timeline,
+            Self::Timeline => Self::Workflow,
         }
     }
 
     /// The reverse of [`Self::next`]: ← (the panel's previous page).
     fn prev(self) -> Self {
         match self {
-            Self::Brief => Self::Timeline,
-            Self::Timeline => Self::Activity,
-            Self::Activity => Self::ModelCalls,
-            Self::ModelCalls => Self::Brief,
+            Self::Workflow => Self::Timeline,
+            Self::Timeline => Self::Brief,
+            Self::Brief => Self::ModelCalls,
+            Self::ModelCalls => Self::Workflow,
         }
     }
 
     fn label(self) -> &'static str {
         match self {
+            Self::Workflow => "workflow",
+            Self::ModelCalls => "requests",
             Self::Brief => "brief",
-            Self::Activity => "dialog",
             Self::Timeline => "timeline",
-            Self::ModelCalls => "model calls",
         }
     }
 
@@ -175,10 +177,10 @@ impl Tab {
     /// full names (no wrapping; the current tab keeps its brackets).
     fn short_label(self) -> &'static str {
         match self {
+            Self::Workflow => "work",
+            Self::ModelCalls => "req",
             Self::Brief => "br",
-            Self::Activity => "dlg",
             Self::Timeline => "time",
-            Self::ModelCalls => "calls",
         }
     }
 }
@@ -246,6 +248,28 @@ impl TimelineKey {
                 tab,
                 detail: false,
             },
+            Tab::Workflow => Self {
+                journal: journal(),
+                transcript: stamp(transcript),
+                brief: None,
+                routing: None,
+                plan: stamp(&dir.join(crate::agent::brief::PLAN_FILE)),
+                steps: {
+                    use crate::agent::brief::{step_file, STEPS_DIR};
+                    let steps = dir.join(STEPS_DIR);
+                    std::fs::symlink_metadata(&steps)
+                        .ok()
+                        .filter(|m| m.is_dir())
+                        .map(|_| {
+                            std::array::from_fn(|i| {
+                                stamp(&step_file(&steps, i + 1)).unwrap_or((0, None))
+                            })
+                        })
+                },
+                worker_ended,
+                tab,
+                detail: false,
+            },
             Tab::ModelCalls => Self {
                 journal: journal(),
                 transcript: stamp(transcript),
@@ -284,6 +308,9 @@ struct TimelineLoad {
     stats: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// Full rebuilds started (each reads the directory; tests).
     loads: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// Requests in the last Model Requests build: the `n`/`p` selection
+    /// clamps against it without a read (set by the build; tests).
+    requests: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// Which side owns the keyboard while the panel is open (design §4.3).
@@ -307,13 +334,17 @@ pub struct PanelView {
     /// (length, mtime) of the final and live cache files when last read.
     cache_seen: Option<[Option<(u64, Option<SystemTime>)>; 2]>,
     transcript: PathBuf,
-    /// (length, mtime) of the transcript when last read.
-    seen: Option<(u64, Option<SystemTime>)>,
     dir: PathBuf,
     tab: Tab,
     /// Timeline tab: show the drill-down detail (request numbers, batches,
     /// critical spans, counts). Off by default; `d` toggles it.
     timeline_detail: bool,
+    /// Model Requests tab: `#` of the selected request; `0` follows the
+    /// newest (the default until `n`/`p` picks one).
+    selected_request: std::cell::Cell<u32>,
+    /// Model Requests tab: show the selected request's drill-down.
+    /// Off by default; `d` toggles it.
+    request_detail: bool,
     /// Timeline tab loader: change check and background rebuild (finding 8).
     timeline: TimelineLoad,
     lines: Vec<CardLine>,
@@ -352,10 +383,11 @@ impl PanelView {
             cache: None,
             cache_seen: None,
             transcript: entry.dir.join("transcript.jsonl"),
-            seen: None,
             dir: entry.dir.clone(),
-            tab: Tab::Brief,
+            tab: Tab::Workflow,
             timeline_detail: false,
+            selected_request: std::cell::Cell::new(0),
+            request_detail: false,
             timeline: TimelineLoad::default(),
             lines: Vec::new(),
             up: std::cell::Cell::new(0),
@@ -402,23 +434,12 @@ impl PanelView {
             changed |= cache.map(|c| (c.hits, c.input)) != self.cache.map(|c| (c.hits, c.input));
             self.cache = cache;
         }
-        if self.tab != Tab::Activity {
-            changed |= self.refresh_timeline(Instant::now());
-            return changed;
-        }
-        let meta = std::fs::metadata(&self.transcript).ok();
-        let key = meta.map(|m| (m.len(), m.modified().ok()));
-        if key != self.seen {
-            self.seen = key;
-            let (tail, cut) = read_tail_lines(&self.transcript);
-            self.lines = panel_lines(&tail, cut);
-            changed = true;
-        }
+        changed |= self.refresh_timeline(Instant::now());
         changed
     }
 
-    /// A non-activity tab on one UI tick (design §2.4 "UI tick: no file
-    /// I/O", finding 8). The tab is built from the agent directory (brief,
+    /// A tab on one UI tick (design §2.4 "UI tick: no file I/O",
+    /// finding 8). The tab is built from the agent directory (brief,
     /// plan, journal, summary, transcript labels), which can mean reading
     /// up to 20 MiB, so:
     /// - a finished background build is collected (memory only);
@@ -459,11 +480,26 @@ impl PanelView {
         let dir = self.dir.clone();
         let tab = self.tab;
         let loads = t.loads.clone();
+        let requests_total = t.requests.clone();
+        // The workflow header names this agent (panel state, not disk);
+        // field-disjoint from `t`'s borrow of `self.timeline`.
+        let who = (tab == Tab::Workflow).then(|| {
+            self.label
+                .as_deref()
+                .map(|l| format!("{} {}", super::agents_strip::sanitize(l), self.id))
+                .unwrap_or_else(|| self.id.clone())
+        });
+        let selected = self.request_detail.then(|| self.selected_request.get());
         let build = move || {
             loads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             match tab {
+                Tab::Workflow => super::workflow::lines(&dir, worker_ended, who.as_deref()),
                 Tab::Brief => brief_lines(&dir, worker_ended),
-                Tab::ModelCalls => super::model_calls::lines(&dir, worker_ended),
+                Tab::ModelCalls => {
+                    let (lines, total) = super::model_calls::load(&dir, worker_ended, selected);
+                    requests_total.store(total as u64, std::sync::atomic::Ordering::Relaxed);
+                    lines
+                }
                 // One timeline page (todo-0.19.1 item 2): request numbers,
                 // batches, critical spans and counts only on demand (`d`).
                 _ => super::agent_detail::timeline_lines(&dir, detail, TIMELINE_WIDTH),
@@ -480,10 +516,11 @@ impl PanelView {
         changed
     }
 
-    /// Cycle the panel forward: brief → model calls → activity → timeline →
-    /// brief (design §5, decision 11; the separate timeline-detail page is
-    /// merged into timeline). The first press opens this agent's
-    /// per-request response page. Returns the tab now shown.
+    /// Cycle the panel forward: workflow → requests → brief → timeline →
+    /// workflow (design §5, decision 11; the separate timeline-detail page
+    /// is merged into timeline, the dialog view into the workflow log).
+    /// From the default work log the first press opens this agent's
+    /// per-request page. Returns the tab now shown.
     pub fn switch_tab(&mut self) -> Tab {
         self.show_tab(self.tab.next())
     }
@@ -499,32 +536,76 @@ impl PanelView {
         self.show_tab(tab)
     }
 
-    /// Show `tab` (Brief starts at its heading; others at the tail).
-    /// Content is reloaded on the next `refresh`. Used by `switch_tab`,
-    /// `cycle_tab` and when the panel moves to another agent while
-    /// keeping the tab (design §4.12).
+    /// Show `tab` (Brief and Workflow start at their heading; others at
+    /// the tail). Content is reloaded on the next `refresh`. Used by
+    /// `switch_tab`, `cycle_tab` and when the panel moves to another
+    /// agent while keeping the tab (design §4.12).
     pub fn show_tab(&mut self, tab: Tab) -> Tab {
         self.tab = tab;
-        // Both views are rebuilt from disk on the next `refresh`; a build for
+        // The view is rebuilt from disk on the next `refresh`; a build for
         // the old tab is dropped when it lands.
         self.timeline.checked = None;
         self.timeline.built = None;
-        self.seen = None;
         self.scroll_to_bottom();
-        self.at_top.set(tab == Tab::Brief);
-        if self.tab != Tab::Activity {
-            let what = match self.tab {
-                Tab::Brief => "brief",
-                Tab::ModelCalls => "model calls",
-                _ => "timeline",
-            };
-            self.lines = vec![CardLine {
-                kind: LineKind::Dim,
-                text: format!("  loading {what}…"),
-            }];
-        }
+        self.at_top.set(tab == Tab::Brief || tab == Tab::Workflow);
+        let what = match self.tab {
+            Tab::Brief => "brief",
+            Tab::Workflow => "workflow",
+            Tab::ModelCalls => "requests",
+            Tab::Timeline => "timeline",
+        };
+        self.lines = vec![CardLine {
+            kind: LineKind::Dim,
+            text: format!("  loading {what}…"),
+        }];
         self.refresh(None);
         self.tab
+    }
+
+    /// `d` with the panel focused: on the Timeline tab the drill-down
+    /// detail (todo-0.19.1 #2), on the Model Requests tab the selected
+    /// request's drill-down; the other tabs keep their content. Returns
+    /// whether a detail is now shown.
+    pub fn toggle_detail(&mut self) -> bool {
+        match self.tab {
+            Tab::ModelCalls => {
+                self.request_detail = !self.request_detail;
+                self.request_detail
+            }
+            Tab::Timeline => self.toggle_timeline_detail(),
+            _ => false,
+        }
+    }
+
+    /// `n` / `p` on the Model Requests tab: move the selection to the
+    /// newer (`delta > 0`) / older request. Selection `0` means "the
+    /// newest"; a real number sticks as requests arrive. No-op on another
+    /// tab or before any request was built.
+    pub fn select_request(&mut self, delta: i32) {
+        if self.tab != Tab::ModelCalls {
+            return;
+        }
+        let total = self
+            .timeline
+            .requests
+            .load(std::sync::atomic::Ordering::Relaxed) as u32;
+        if total == 0 {
+            return;
+        }
+        let cur = self.selected_request.get();
+        let cur = if cur == 0 { total } else { cur.min(total) };
+        let next = if delta < 0 {
+            cur.max(2) - 1
+        } else {
+            (cur + 1).min(total)
+        };
+        self.selected_request.set(next);
+    }
+
+    /// `n`/`p`/`d` on the Model Requests tab act on; the TUI asks before
+    /// claiming those keys.
+    pub fn request_selected(&self) -> u32 {
+        self.selected_request.get()
     }
 
     /// `d` with the panel focused: show / hide the Timeline drill-down
@@ -619,7 +700,7 @@ const BRIEF_INDENT: usize = 8;
 /// One line of brief or plan text: control characters stripped, secrets
 /// redacted (same helpers as every other view), indentation kept up to
 /// [`BRIEF_INDENT`] columns, length capped at [`BRIEF_LINE_CHARS`].
-fn brief_line(raw: &str) -> String {
+pub(crate) fn brief_line(raw: &str) -> String {
     let indent = raw
         .chars()
         .take_while(|c| *c == ' ')
@@ -1274,9 +1355,22 @@ pub fn draw_panel(buf: &mut Buffer, area: Rect, v: &PanelView, now: Instant, ctx
         };
         let table = routing_table(&v.lines, width);
         let mut table_started = false;
-        for l in &v.lines {
+        // Live durations: the build writes "\u{2}live=<unix ms>" markers; they
+        // are substituted here, BEFORE wrapping, so the STX byte never reaches
+        // the renderer (see model_calls::render_live). Lines without a marker
+        // pass through untouched.
+        let live_now = chrono::Utc::now().timestamp_millis() as u64;
+        let live: Option<Vec<String>> =
+            v.lines.iter().any(|l| l.text.contains('\u{2}')).then(|| {
+                v.lines
+                    .iter()
+                    .map(|l| super::model_calls::render_live(&l.text, live_now))
+                    .collect()
+            });
+        for (i, l) in v.lines.iter().enumerate() {
+            let text: &str = live.as_ref().map_or(&l.text, |v| &v[i]);
             if l.kind != LineKind::RouteRow {
-                push(&l.text, l.kind);
+                push(text, l.kind);
             } else if let Some(widths) = &table {
                 if !table_started {
                     push(
@@ -1301,7 +1395,7 @@ pub fn draw_panel(buf: &mut Buffer, area: Rect, v: &PanelView, now: Instant, ctx
         }
         if rows.is_empty() {
             rows.push(Line::from(Span::styled(
-                "(no activity yet)",
+                "(no content yet)",
                 Style::default().fg(Color::DarkGray),
             )));
         }
@@ -1334,15 +1428,24 @@ pub fn draw_panel(buf: &mut Buffer, area: Rect, v: &PanelView, now: Instant, ctx
     // spelled out next, then the paging keys — for Mac keyboards, where
     // PageUp/PageDown are Fn+↑/↓.
     let key = &ctx.focus_key;
-    // `d` only acts on the Timeline tab, so only that tab names it.
-    let detail = if v.tab == Tab::Timeline {
-        if v.timeline_detail {
-            "d hide details · "
-        } else {
-            "d details · "
+    // `d` only acts on the tabs that have a drill-down, so only those
+    // name it (and only the requests tab names the `n`/`p` selection).
+    let detail = match v.tab {
+        Tab::Timeline => {
+            if v.timeline_detail {
+                "d hide details · "
+            } else {
+                "d details · "
+            }
         }
-    } else {
-        ""
+        Tab::ModelCalls => {
+            if v.request_detail {
+                "d hide detail · n/p request · "
+            } else {
+                "d detail · n/p request · "
+            }
+        }
+        _ => "",
     };
     let hint = if !focused {
         format!(" Tab: {} · {key} focus panel ", v.tab.label())

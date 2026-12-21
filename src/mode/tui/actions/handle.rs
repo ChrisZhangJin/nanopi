@@ -274,7 +274,12 @@ pub(in crate::mode::tui) async fn handle_action(
         }
         KeyAction::ToggleAgentPanelDetail => {
             if let Some(p) = app.agent_panel.as_mut() {
-                p.view.toggle_timeline_detail();
+                p.view.toggle_detail();
+            }
+        }
+        KeyAction::SelectAgentPanelRequest(delta) => {
+            if let Some(p) = app.agent_panel.as_mut() {
+                p.view.select_request(delta);
             }
         }
         KeyAction::SwitchAgentPanelTab => {

@@ -92,7 +92,7 @@ fn text(buf: &Buffer, area: Rect) -> String {
     s
 }
 
-/// Finding 8: the non-activity tabs do no file I/O on the 120 ms UI tick.
+/// Finding 8: the tabs do no file I/O on the 120 ms UI tick.
 /// Ticks inside the check interval touch nothing; a check with an
 /// unchanged stamp does not rebuild (no journal/transcript read); only a
 /// changed journal starts a rebuild.
@@ -109,26 +109,30 @@ fn timeline_tab_ticks_do_no_reads_until_the_stamp_changes() {
     let mut v = PanelView::new(&entry(dir.path(), AgentState::Running), None);
     let loads = v.timeline.loads.clone();
     let checks = v.timeline.stats.clone();
-    assert_eq!(v.tab(), Tab::Brief, "the panel opens on the brief");
+    assert_eq!(
+        v.tab(),
+        Tab::Workflow,
+        "the panel opens on the workflow log"
+    );
     assert_eq!(
         loads.load(Relaxed),
         1,
-        "the brief is built once when opened"
+        "the work log is built once when opened"
     );
-    v.switch_tab(); // → model calls
+    v.switch_tab(); // → requests
     assert_eq!(loads.load(Relaxed), 2, "the per-request page is built once");
-    v.switch_tab(); // → activity
-    assert_eq!(v.tab(), Tab::Activity);
+    v.switch_tab(); // → brief
+    assert_eq!(v.tab(), Tab::Brief);
     assert_eq!(
         loads.load(Relaxed),
-        2,
-        "the transcript is read directly, not built"
+        3,
+        "the brief is built once when opened"
     );
     v.switch_tab(); // → timeline
     assert_eq!(v.tab(), Tab::Timeline);
     assert_eq!(
         loads.load(Relaxed),
-        3,
+        4,
         "the timeline is built once when opened"
     );
     let checked = checks.load(Relaxed);
@@ -143,20 +147,20 @@ fn timeline_tab_ticks_do_no_reads_until_the_stamp_changes() {
         checked,
         "no stamp check inside the interval"
     );
-    assert_eq!(loads.load(Relaxed), 3, "no rebuild");
+    assert_eq!(loads.load(Relaxed), 4, "no rebuild");
 
     // A check after the interval with the journal unchanged: stamp only.
     v.refresh_timeline(t0 + TIMELINE_CHECK);
     assert_eq!(checks.load(Relaxed), checked + 1);
-    assert_eq!(loads.load(Relaxed), 3, "unchanged stamp: nothing is read");
+    assert_eq!(loads.load(Relaxed), 4, "unchanged stamp: nothing is read");
 
     // The journal grows: the next check rebuilds once.
     writer.end_run(dispatch, tl::Outcome::Ok);
     assert!(writer.flush());
     v.refresh_timeline(t0 + TIMELINE_CHECK * 2);
-    assert_eq!(loads.load(Relaxed), 4, "a changed journal rebuilds");
+    assert_eq!(loads.load(Relaxed), 5, "a changed journal rebuilds");
     v.refresh_timeline(t0 + TIMELINE_CHECK * 3);
-    assert_eq!(loads.load(Relaxed), 4);
+    assert_eq!(loads.load(Relaxed), 5);
 }
 
 /// Finding 8 inside a runtime: the rebuild runs on the blocking pool and
@@ -198,10 +202,10 @@ async fn timeline_tab_builds_off_the_ui_thread() {
 }
 
 /// Decision 11: every view is a tab of this panel, not a second view.
-/// It opens on the dispatch brief; the first `Tab` is this agent's
-/// per-request page, then the original activity and timeline views, and
-/// the cycle returns to the brief. Each tab reads the agent directory,
-/// so it works for a finished agent whose archive was reopened.
+/// It opens on the work log; one `Tab` reaches this agent's per-request
+/// page, then the brief, the timeline, and back round to the work log.
+/// Each tab reads the agent directory, so it works for a finished agent
+/// whose archive was reopened.
 #[test]
 fn panel_switches_between_the_activity_and_timeline_tabs() {
     use crate::agent::worker_timeline as tl;
@@ -240,35 +244,30 @@ fn panel_switches_between_the_activity_and_timeline_tabs() {
     let mut v = PanelView::new(&entry(dir.path(), AgentState::Completed), None);
     let area = Rect::new(0, 0, 100, 20);
 
-    // The default view: this agent's dispatch task and plan steps.
-    assert_eq!(v.tab(), Tab::Brief);
+    // The default view: this agent's work log.
+    assert_eq!(v.tab(), Tab::Workflow, "the panel opens on the work log");
+
+    // First Tab from the work log: this agent's own per-request page.
+    assert_eq!(v.switch_tab(), Tab::ModelCalls);
+    let calls = draw_text(&v, area);
+    assert!(
+        calls.contains("model requests") && calls.contains("no provider requests recorded"),
+        "{calls}"
+    );
+    assert!(calls.contains("Tab: requests"), "{calls}");
+    assert!(
+        !calls.contains("reconcile the timeline fixture"),
+        "the brief is not shown here: {calls}"
+    );
+
+    // ... then the dispatch brief.
+    assert_eq!(v.switch_tab(), Tab::Brief);
     let brief = draw_text(&v, area);
     assert!(
         brief.contains("reconcile the timeline fixture") && brief.contains("1. write the fixture"),
         "{brief}"
     );
     assert!(brief.contains("Tab: brief"), "{brief}");
-
-    // First Tab: this agent's own per-request response page.
-    assert_eq!(v.switch_tab(), Tab::ModelCalls);
-    let calls = draw_text(&v, area);
-    assert!(
-        calls.contains("model calls") && calls.contains("no provider requests recorded"),
-        "{calls}"
-    );
-    assert!(calls.contains("Tab: model calls"), "{calls}");
-    assert!(
-        !calls.contains("reconcile the timeline fixture"),
-        "the brief is not shown here: {calls}"
-    );
-
-    // ... then the original views, in their old order.
-    assert_eq!(v.switch_tab(), Tab::Activity);
-    let activity = draw_text(&v, area);
-    assert!(
-        activity.contains("step 2") && activity.contains("Tab: dialog"),
-        "{activity}"
-    );
 
     assert_eq!(v.switch_tab(), Tab::Timeline);
     let tall = Rect::new(0, 0, 100, 30);
@@ -293,13 +292,24 @@ fn panel_switches_between_the_activity_and_timeline_tabs() {
     assert!(timeline.contains("counts"), "{timeline}");
     assert!(!v.toggle_timeline_detail());
 
-    // ... and the cycle returns to the brief.
+    // ... the old dialog view is now this agent's workflow log: the
+    // transcript's replies, newest last.
+    assert_eq!(v.switch_tab(), Tab::Workflow);
+    let workflow = draw_text(&v, area);
+    assert!(
+        workflow.contains("step 2") && workflow.contains("Tab: workflow"),
+        "{workflow}"
+    );
+
+    // ... and the cycle wraps: the brief is one page past the work log.
+    assert_eq!(v.switch_tab(), Tab::ModelCalls);
     assert_eq!(v.switch_tab(), Tab::Brief);
     assert!(draw_text(&v, area).contains("reconcile the timeline fixture"));
 }
 
 #[test]
 fn panel_follows_the_transcript_and_says_it_is_read_only() {
+    use std::sync::atomic::Ordering::Relaxed;
     let dir = tempfile::tempdir().unwrap();
     let t = dir.path().join("transcript.jsonl");
     std::fs::write(&t, "").unwrap();
@@ -308,29 +318,44 @@ fn panel_follows_the_transcript_and_says_it_is_read_only() {
         Some("migrate".into()),
     );
     let area = Rect::new(0, 0, 50, 8);
-    // The default view is the brief; this archive holds none, so it says
-    // so instead of inventing a task.
+    // The default view is the workflow log; with no journal it says so
+    // instead of inventing activity. The title still names the agent.
     let s = draw_text(&v, area);
     assert!(
         s.contains("a1 migrate") && s.contains("running") && s.contains("read-only"),
         "{s}"
     );
+    assert!(s.contains("Tab: workflow"), "{s}");
+    assert!(s.contains("no activity recorded yet"), "{s}");
+
+    // The brief tab is where a missing archive says so.
+    to_tab(&mut v, Tab::Brief);
+    let s = draw_text(&v, area);
     assert!(s.contains("no archived brief.md"), "{s}");
     assert!(s.contains("Tab: brief"), "{s}");
+    to_tab(&mut v, Tab::Workflow);
 
-    to_tab(&mut v, Tab::Activity);
-    let s = draw_text(&v, area);
-    assert!(s.contains("no activity yet"), "{s}");
-
-    // The agent writes more; the next refresh shows the newest lines.
+    // The agent writes more; the next stamp check shows the newest lines.
     let mut body = String::new();
     for i in 0..30 {
         body.push_str(&serde_json::json!({"type":"message","id":"m","timestamp":"t","role":"assistant","content":format!("step {i}")}).to_string());
         body.push('\n');
     }
     std::fs::write(&t, body).unwrap();
-    assert!(v.refresh(None));
-    assert!(!v.refresh(None), "unchanged file is not re-read");
+    let loads = v.timeline.loads.load(Relaxed);
+    assert!(
+        v.refresh_timeline(Instant::now() + std::time::Duration::from_secs(2)),
+        "the grown transcript rebuilds"
+    );
+    assert_eq!(v.timeline.loads.load(Relaxed), loads + 1);
+    assert!(
+        !v.refresh_timeline(Instant::now() + std::time::Duration::from_secs(4)),
+        "unchanged file is not re-read"
+    );
+    assert_eq!(v.timeline.loads.load(Relaxed), loads + 1);
+
+    // The workflow log opens at its heading: go to the live tail first.
+    v.scroll_to_bottom();
     let mut buf = Buffer::empty(area);
     draw_panel(&mut buf, area, &v, Instant::now(), &ctx());
     let s = text(&buf, area);
@@ -377,27 +402,205 @@ fn write_steps(t: &std::path::Path, n: usize) {
     std::fs::write(t, body).unwrap();
 }
 
-/// PgUp stops at the top of the transcript, and the counter does not
+// ── regression fixtures for the redesigned default tab ─────────────
+
+/// Fixture (a): the default workflow view. A plan with one submitted
+/// step, a real RFC3339 clock and an open provider request: the header
+/// names the agent, counts submitted steps and the current phase; the
+/// step list ticks the finished step, highlights the current one and
+/// leaves the rest planned; the activity log correlates the transcript
+/// reply to `request #1` by wall clock (never by a guessed order).
+#[test]
+fn workflow_default_shows_plan_steps_and_a_correlated_request() {
+    use crate::agent::worker_timeline as tl;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    std::fs::write(
+        path.join("plan.json"),
+        r#"{"v":2,"goals":[{"goal":"write the fixture","acceptance":"fixture accepted"}],"steps":[{"text":"prepare files","goal":1},{"text":"render the panel","goal":1},{"text":"verify the result","goal":1}]}"#,
+    )
+    .unwrap();
+    std::fs::create_dir(path.join("steps")).unwrap();
+    std::fs::write(
+        path.join("steps/01.md"),
+        "# Step 1\n\nCompleted: 2026-12-21T12:00:00+08:00\n\n## Summary\n\nprepared the files\n",
+    )
+    .unwrap();
+
+    // Realistic wall clock (unix ms) so the reply inside the request's
+    // window correlates to #1. Both the journal and the transcript use
+    // the same clock — never the string "t". Write the journal by hand
+    // so its `at` matches the transcript stamp exactly.
+    let start = 1_800_000_000_000u64;
+    let proc = tl::Id::random();
+    let ids = tl::Ids::new().with_request(1, 0);
+    let begin = tl::TimelineLine::new(tl::Kind::Begin, proc, 0, 0)
+        .span(1, tl::Phase::Request)
+        .ids(ids)
+        .at(start);
+    let journal = format!("{}\n", serde_json::to_string(&begin).unwrap());
+    std::fs::write(path.join(tl::FILE), journal).unwrap();
+    let reply_at = chrono::DateTime::from_timestamp_millis((start + 1_000) as i64)
+        .unwrap()
+        .to_rfc3339();
+    std::fs::write(
+        path.join("transcript.jsonl"),
+        serde_json::json!({"type":"message","id":"m","timestamp":reply_at,"role":"assistant","content":"the reply for request one"}).to_string() + "\n",
+    )
+    .unwrap();
+
+    let v = PanelView::new(&entry(path, AgentState::Running), Some("Newton".into()));
+    assert_eq!(
+        v.tab(),
+        Tab::Workflow,
+        "the panel opens on the workflow log"
+    );
+    let s = card_text(&v.lines);
+    assert!(s.contains("a1 · steps 1/3 submitted"), "{s}");
+    assert!(s.contains("waiting on model response"), "{s}");
+    assert!(s.contains("✓ 1. prepare files"), "{s}");
+    assert!(s.contains("▶ 2. render the panel"), "{s}");
+    assert!(s.contains("○ 3. verify the result"), "{s}");
+    assert!(s.contains("request #1 · in progress"), "{s}");
+    assert!(
+        s.contains("reply · request #1 · the reply for request one · Reconstructed from session"),
+        "{s}"
+    );
+    // The clock of the submitted step comes from the RFC3339 header.
+    assert!(s.contains("12-21 12:00:00"), "{s}");
+}
+
+/// Fixture (b): the request overview must not manufacture a duration or
+/// a baseline. An open row on a still-running worker reads "In progress"
+/// with an unrecorded end ("—") and a live marker; the median line only
+/// appears once at least three completed requests exist.
+#[test]
+fn request_overview_protects_unknown_durations_and_baseline() {
+    use crate::agent::worker_timeline as tl;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    std::fs::write(path.join("transcript.jsonl"), "").unwrap();
+    let writer = tl::TimelineWriter::for_dir(path);
+    let dispatch = writer.begin_run();
+
+    // Two completed requests: no baseline yet.
+    for req in 1..=2u32 {
+        let span = writer.span(
+            tl::Phase::Request,
+            tl::Ids::new().with_dispatch(dispatch).with_request(req, 0),
+            None,
+        );
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        span.end(tl::Outcome::Ok, tl::Fields::default());
+    }
+    let mut v = PanelView::new(&entry(path, AgentState::Running), None);
+    assert_eq!(v.switch_tab(), Tab::ModelCalls);
+    let s = card_text(&v.lines);
+    assert!(
+        s.contains("recent completed: fewer than 3 completed requests (n=2) — no baseline"),
+        "{s}"
+    );
+
+    // A third completed request with a 1..5 s duration spread makes the
+    // baseline a real median of the last five (3.0s here).
+    for (i, ms) in [1_000u64, 2_000, 3_000, 4_000, 5_000]
+        .into_iter()
+        .enumerate()
+    {
+        let req = 3 + i as u32 + 1;
+        let mut j = Vec::new();
+        let ids = tl::Ids::new().with_dispatch(dispatch).with_request(req, 0);
+        let start_at = 1_800_000_100_000 + (req as u64) * 10_000;
+        let proc = tl::Id::random();
+        let begin = tl::TimelineLine::new(tl::Kind::Begin, proc, 0, 0)
+            .span(1, tl::Phase::Request)
+            .ids(ids)
+            .at(start_at);
+        j.push(begin);
+        let mut end = tl::TimelineLine::new(tl::Kind::End, proc, 1, ms)
+            .span(1, tl::Phase::Request)
+            .ids(ids)
+            .outcome(tl::Outcome::Ok)
+            .from_mono(0);
+        end.at = start_at + ms;
+        j.push(end);
+        let body = j
+            .iter()
+            .map(|l| serde_json::to_string(l).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        let mut existing = std::fs::read_to_string(path.join(tl::FILE)).unwrap_or_default();
+        existing.push_str(&body);
+        std::fs::write(path.join(tl::FILE), existing).unwrap();
+    }
+
+    // An open request: no end, no duration, live marker on a running
+    // worker. Never "in flight" as a fabricated fact.
+    let open = writer.span(
+        tl::Phase::Request,
+        tl::Ids::new().with_dispatch(dispatch).with_request(99, 0),
+        None,
+    );
+    std::mem::forget(open);
+    assert!(writer.flush());
+
+    let mut v = PanelView::new(&entry(path, AgentState::Running), None);
+    assert_eq!(v.switch_tab(), Tab::ModelCalls);
+    let s = card_text(&v.lines);
+    assert!(s.contains("recent completed: 3.0s (n=5)"), "{s}");
+    assert!(
+        s.contains("In progress"),
+        "the open row names its real status: {s}"
+    );
+    assert!(
+        s.contains('\u{2}'),
+        "a live marker is built for the open row: {s}"
+    );
+    // The open row's end column is "—" (never a clock or a zero).
+    let open_row = s.lines().find(|l| l.contains("In progress")).unwrap();
+    assert!(
+        open_row.contains(" · — ·") && open_row.contains("live="),
+        "open row: {open_row}"
+    );
+    for line in s.lines() {
+        if line.contains("In progress") {
+            assert!(!line.contains("total 0"), "no fabricated zero: {line}");
+        }
+    }
+}
+
+/// PgUp stops at the top of the workflow log, and the counter does not
 /// keep growing past it.
 #[test]
 fn scrolling_up_is_capped_at_the_top() {
     let dir = tempfile::tempdir().unwrap();
     let t = dir.path().join("transcript.jsonl");
-    // Each reply is two rows (`◂ response` + text): 15 replies, 30 rows.
+    // The log lists the newest replies (15 written, the newest 8 shown);
+    // each reply wraps to two rows at this width.
     write_steps(&t, 15);
     let mut v = PanelView::new(&entry(dir.path(), AgentState::Running), None);
-    to_tab(&mut v, Tab::Activity);
-    // 8 rows minus 2 borders and the tab bar = 5 visible: 15 replies,
-    // 30 rows give 25 rows above the tail.
+    to_tab(&mut v, Tab::Workflow);
+    // 8 rows minus 2 borders and the tab bar = 5 visible.
     let area = Rect::new(0, 0, 50, 8);
+    // The workflow tab opens at its heading, so the first draw already
+    // sits at the capped top.
     draw_panel(&mut Buffer::empty(area), area, &v, Instant::now(), &ctx());
-    v.scroll(50);
-    assert_eq!(v.rows_up(), 25, "capped at the top");
+    let capped = v.rows_up();
+    assert!(capped > 0, "the first draw is capped at the top");
     let mut buf = Buffer::empty(area);
     draw_panel(&mut buf, area, &v, Instant::now(), &ctx());
-    assert!(text(&buf, area).contains("step 0"), "the top is reachable");
+    let top = text(&buf, area);
+    assert!(
+        top.contains("step 7"),
+        "the top of the reply window is reachable: {top}"
+    );
+    assert!(
+        top.contains("workflow"),
+        "the tab bar names the view: {top}"
+    );
     v.scroll(-1);
-    assert_eq!(v.rows_up(), 20, "one PgDn moves one page (5 rows)");
+    assert_eq!(v.rows_up(), capped - 5, "one PgDn moves one page (5 rows)");
 }
 
 /// While scrolled up, new output from the agent does not move the view.
@@ -407,18 +610,36 @@ fn scrolled_view_stays_put_while_the_agent_writes() {
     let t = dir.path().join("transcript.jsonl");
     write_steps(&t, 30);
     let mut v = PanelView::new(&entry(dir.path(), AgentState::Running), None);
-    to_tab(&mut v, Tab::Activity);
+    to_tab(&mut v, Tab::Workflow);
     let area = Rect::new(0, 0, 50, 8);
+    // The log opens at its heading; go to the live tail first, then up
+    // one page so the growth lands below the anchored window.
+    v.scroll_to_bottom();
     draw_panel(&mut Buffer::empty(area), area, &v, Instant::now(), &ctx());
     v.scroll(1);
     let mut before = Buffer::empty(area);
     draw_panel(&mut before, area, &v, Instant::now(), &ctx());
+    let before = text(&before, area);
     write_steps(&t, 45);
-    assert!(v.refresh(None));
+    assert!(
+        v.refresh_timeline(Instant::now() + std::time::Duration::from_secs(2)),
+        "the grown transcript rebuilds"
+    );
     let mut after = Buffer::empty(area);
     draw_panel(&mut after, area, &v, Instant::now(), &ctx());
     let inner = Rect::new(1, 1, 48, 6);
-    assert_eq!(text(&before, inner), text(&after, inner));
+    let after = text(&after, inner);
+    // While scrolled up, growth below the anchored window must not move
+    // the view. The window's first row is stable; its last row can be a
+    // wrapped fragment whose continuation shifts when the workflow
+    // header grows, so the anchor is asserted on complete reply lines.
+    let reply_lines = |s: &str| -> Vec<String> {
+        s.lines()
+            .filter(|l| l.contains("Reconstructed from session"))
+            .map(str::to_string)
+            .collect()
+    };
+    assert_eq!(reply_lines(&before), reply_lines(&after));
     // Back at the bottom it follows the tail again.
     v.scroll(-1);
     let mut live = Buffer::empty(area);
@@ -447,7 +668,10 @@ fn default_tab_shows_routing_before_the_task_and_plan() {
     .unwrap();
 
     let mut v = PanelView::new(&entry(dir.path(), AgentState::Running), None);
-    assert_eq!(v.tab(), Tab::Brief, "the panel opens on the dispatch brief");
+    // Workflow is the default tab; this test is about the dispatch
+    // brief, so it shows the brief first.
+    v.show_tab(Tab::Brief);
+    assert_eq!(v.tab(), Tab::Brief, "the dispatch brief is one Tab away");
     let small = Rect::new(0, 0, 50, 8);
     assert!(draw_text(&v, small).contains("Routing"));
     v.scroll_to_bottom();
@@ -517,6 +741,10 @@ fn brief_routing_evidence_fits_wide_and_narrow_without_claiming_overtake() {
     let path = dir.path().join(crate::agent::brief::ROUTE_META_FILE);
     std::fs::write(&path, meta.to_string()).unwrap();
     let view = PanelView::new(&entry(dir.path(), AgentState::Running), None);
+    // The routing evidence lives on the brief tab; the default view is
+    // the workflow log.
+    let mut view = view;
+    view.show_tab(Tab::Brief);
     let wide = draw_text(&view, Rect::new(0, 0, 220, 45));
     for column in [
         "Candidate",
@@ -621,7 +849,8 @@ fn routing_panel_shows_all_seven_scored_candidates() {
     )
     .unwrap();
     for width in [46, 150] {
-        let view = PanelView::new(&entry(dir.path(), AgentState::Running), None);
+        let mut view = PanelView::new(&entry(dir.path(), AgentState::Running), None);
+        view.show_tab(Tab::Brief);
         let rendered = draw_text(&view, Rect::new(0, 0, width, 120));
         let mut previous = 0;
         for i in 0..7 {
@@ -710,8 +939,10 @@ fn unknown_cost_renders_unknown_only_behind_the_marker() {
         text.contains("acct/legacy\t0.600 (n=3, —)\t—\t"),
         "a null without the marker stays a dash: {text}"
     );
-    // The narrow draw shows the same values per column.
-    let view = PanelView::new(&entry(dir.path(), AgentState::Running), None);
+    // The narrow draw shows the same values per column (on the brief
+    // tab; the panel's default view is the workflow log).
+    let mut view = PanelView::new(&entry(dir.path(), AgentState::Running), None);
+    view.show_tab(Tab::Brief);
     let narrow = draw_text(&view, Rect::new(0, 0, 46, 60));
     assert!(narrow.contains("Est. cost: unknown"), "{narrow}");
     assert!(narrow.contains("Est. cost: —"), "{narrow}");
@@ -867,15 +1098,18 @@ fn brief_panel_updates_when_a_step_is_submitted() {
     std::fs::write(path.join("plan.json"), r#"{"v":2,"goals":[{"goal":"g","acceptance":"a"}],"steps":[{"text":"first","goal":1},{"text":"second","goal":1}]}"#).unwrap();
     let worker = entry(path, AgentState::Running);
     let mut panel = PanelView::new(&worker, None);
+    // The brief tab carries the plan progress; the default view is the
+    // workflow log.
+    panel.show_tab(Tab::Brief);
     let area = Rect::new(0, 0, 90, 30);
-    assert!(draw_text(&panel, area).contains("0/2 steps submitted"));
+    assert!(draw_text(&panel, area).contains("progress counts plan steps 1–2"));
     std::fs::create_dir(path.join("steps")).unwrap();
     std::fs::write(path.join("steps/02.md"), "submitted second first").unwrap();
     panel.timeline.checked = None;
     assert!(panel.refresh(Some(&worker)));
     let rendered = draw_text(&panel, area);
     assert!(
-        rendered.contains("1/2 steps submitted")
+        rendered.contains("plan: 1/2 steps submitted")
             && rendered.contains("✓ 2. second")
             && rendered.contains("▶ 1. first"),
         "{rendered}"
@@ -918,6 +1152,7 @@ fn brief_tab_groups_steps_by_goal_and_highlights_the_current_one() {
     assert_eq!(header.kind, LineKind::Section);
     assert!(!card_text(&brief_lines(path, true)).contains('▶'));
     let mut panel = PanelView::new(&entry(path, AgentState::Running), None);
+    panel.show_tab(Tab::Brief);
     std::fs::write(
         path.join("steps/01.md"),
         "Completed: 2026-12-10T06:08:00.000Z\n\n## Summary\n\nreplacement summary\n",
@@ -929,7 +1164,9 @@ fn brief_tab_groups_steps_by_goal_and_highlights_the_current_one() {
 }
 
 /// Two archives side by side: each panel reads only its own agent's
-/// files, so no task or plan step of one appears in the other.
+/// files, so no task or plan step of one appears in the other. The
+/// assertions run against the brief tab; the panel's default view is
+/// the workflow log.
 #[test]
 fn two_agent_archives_never_mix_in_the_brief_tab() {
     let a = tempfile::tempdir().unwrap();
@@ -940,7 +1177,9 @@ fn two_agent_archives_never_mix_in_the_brief_tab() {
     std::fs::write(b.path().join("plan.json"), r#"{"v":2,"goals":[{"goal":"fixture goal","acceptance":"fixture accepted"}],"steps":[{"text":"beta step one","goal":1}]}"#).unwrap();
 
     let mut va = PanelView::new(&entry(a.path(), AgentState::Running), None);
-    let vb = PanelView::new(&entry(b.path(), AgentState::Completed), None);
+    let mut vb = PanelView::new(&entry(b.path(), AgentState::Completed), None);
+    va.show_tab(Tab::Brief);
+    vb.show_tab(Tab::Brief);
     let area = Rect::new(0, 0, 90, 30);
     let sa = draw_text(&va, area);
     let sb = draw_text(&vb, area);
@@ -1088,7 +1327,11 @@ fn the_bottom_hint_names_the_paging_keys() {
     }
     std::fs::write(dir.path().join("transcript.jsonl"), body).unwrap();
     let mut v = PanelView::new(&entry(dir.path(), AgentState::Running), None);
-    to_tab(&mut v, Tab::Activity);
+    // The hint is asserted on the default workflow tab, at the live
+    // tail (the workflow opens at the top, so the scrolled-up hint
+    // variant would otherwise win the first draw).
+    assert_eq!(v.tab(), Tab::Workflow, "the default view is the work log");
+    v.scroll_to_bottom();
     let area = Rect::new(0, 0, 200, 12);
     let s = draw_text(&v, area);
     assert!(s.contains("PgUp/PgDn (Fn+↑/↓)"), "{s}");
@@ -1108,7 +1351,7 @@ fn the_bottom_hint_names_the_paging_keys() {
     assert!(s.contains("row(s)"), "{s}");
     assert!(s.contains("Shift+↓"), "{s}");
     assert!(s.contains("Home top"), "{s}");
-    assert!(s.contains("Tab: dialog"), "{s}");
+    assert!(s.contains("Tab: workflow"), "{s}");
 }
 
 /// The panel knows the worker reached a terminal state even when its
@@ -1157,6 +1400,8 @@ fn watchdog_info_line_is_pinned_and_disappears() {
     let dir = tempfile::tempdir().unwrap();
     write_brief(dir.path(), "do the thing");
     let mut v = PanelView::new(&entry(dir.path(), AgentState::Running), None);
+    // The pinned-row behaviour is tab-independent; the default view is
+    // the work log and its content names the tab.
     let area = Rect::new(0, 0, 70, 10);
     assert!(!draw_text(&v, area).contains("⊙"));
     v.watch_note = Some("⊙ a1: waiting 50s for response headers (try 0)".into());
@@ -1166,7 +1411,7 @@ fn watchdog_info_line_is_pinned_and_disappears() {
         "{shown}"
     );
     assert!(
-        shown.contains("dispatch brief"),
+        shown.contains("Tab: workflow"),
         "the tab content is still shown: {shown}"
     );
     v.watch_note = None;
@@ -1191,7 +1436,7 @@ fn tool_expect_line_is_pinned_above_the_content() {
     let note_at = shown.find("⊙ a1: waiting 50s").expect(&shown);
     assert!(expect_at < note_at, "the tool line is first: {shown}");
     assert!(
-        shown.contains("dispatch brief"),
+        shown.contains("Tab: workflow"),
         "the tab content is still shown: {shown}"
     );
     v.tool_expect = None;
@@ -1268,7 +1513,7 @@ fn t3_1a_the_tab_bar_names_every_view_and_highlights_the_current_one() {
         let row: String = (area.x..area.x + area.width)
             .map(|x| buf[(x, bar_y)].symbol().to_string())
             .collect();
-        for name in ["brief", "model calls", "dialog", "timeline"] {
+        for name in ["workflow", "requests", "brief", "timeline"] {
             assert!(row.contains(name), "{tab:?}: {row:?}");
         }
         let cur = format!("[{}]", tab.label());
@@ -1312,23 +1557,23 @@ fn t3_2_the_timeline_appears_once_in_the_cycle_both_ways() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("transcript.jsonl"), "").unwrap();
     let mut v = PanelView::new(&entry(dir.path(), AgentState::Running), None);
-    assert_eq!(v.tab(), Tab::Brief, "the panel opens on the brief");
+    assert_eq!(v.tab(), Tab::Workflow, "the panel opens on the work log");
     let forward: Vec<Tab> = (0..4).map(|_| v.switch_tab()).collect();
     assert_eq!(
         forward,
-        [Tab::ModelCalls, Tab::Activity, Tab::Timeline, Tab::Brief],
+        [Tab::ModelCalls, Tab::Brief, Tab::Timeline, Tab::Workflow],
         "one cycle: four views, timeline once"
     );
     let backward: Vec<Tab> = (0..4).map(|_| v.cycle_tab(-1)).collect();
     assert_eq!(
         backward,
-        [Tab::Timeline, Tab::Activity, Tab::ModelCalls, Tab::Brief],
+        [Tab::Timeline, Tab::Brief, Tab::ModelCalls, Tab::Workflow],
         "← walks the same cycle backwards, wrapping"
     );
     assert_eq!(
         v.cycle_tab(1),
         Tab::ModelCalls,
-        "→ is forward from brief after the backward cycle"
+        "→ is forward from the work log after the backward cycle"
     );
     let labels: Vec<&str> = Tab::ALL.iter().map(|t| t.label()).collect();
     assert_eq!(
