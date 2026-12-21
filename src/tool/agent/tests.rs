@@ -327,6 +327,49 @@ fn unrouted_dispatch_checks_the_parent_or_pinned_model() {
     assert!(run(&plain, &agent_fixture(), 8).is_ok());
     assert!(run(&plain, &agent_fixture(), 9).is_ok());
     assert!(run(&launcher("claude-opus-5-5"), &agent_fixture(), 12).is_ok());
+    // The `/account` ceiling of the parent's account/model applies.
+    std::fs::write(
+        tmp.path().join("accounts.toml"),
+        "[accounts.fixture]\nbase_url = \"http://127.0.0.1:1/v1\"\nkey_env = \"X\"\n",
+    )
+    .unwrap();
+    for (model, max) in [
+        ("plain-model", crate::agent::difficulty::Difficulty::Medium),
+        ("other-model", crate::agent::difficulty::Difficulty::Easy),
+    ] {
+        crate::account::AccountStore::set_model_max_difficulty(tmp.path(), "fixture", model, max)
+            .unwrap();
+    }
+    let capped = |model: &str| {
+        let mut l = launcher(model);
+        l.spec.health_home = Some(tmp.path().to_path_buf());
+        l
+    };
+    assert!(run(&capped("plain-model"), &agent_fixture(), 8).is_ok());
+    let err = run(&capped("plain-model"), &agent_fixture(), 9)
+        .err()
+        .unwrap()
+        .content;
+    assert!(
+        err.contains("highest difficulty available now is medium"),
+        "{err}"
+    );
+    let err = run(&capped("other-model"), &agent_fixture(), 5)
+        .err()
+        .unwrap()
+        .content;
+    assert!(
+        err.contains("highest difficulty available now is easy"),
+        "{err}"
+    );
+    // An inline model is checked against its own account setting.
+    let mut pinned = agent_fixture();
+    pinned.model = Some("other-model".into());
+    let err = run(&capped("claude-opus-5-5"), &pinned, 5)
+        .err()
+        .unwrap()
+        .content;
+    assert!(err.contains("other-model takes at most easy"), "{err}");
 }
 
 #[test]

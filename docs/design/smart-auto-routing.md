@@ -74,7 +74,7 @@ nanopi 和这些产品的区别：nanopi 有**任务级的结果数据**（repor
 | 数据 | 位置 | 结构 / 符号 | 能支撑的指标 | 缺口 |
 | --- | --- | --- | --- | --- |
 | 静态元数据 | `src/models.rs` `ModelTags { tier, cost, speed, vision, tools, reasoning, max_output }`、`is_frontier()`、`tier_label()`；`src/model_catalogue.rs` `merge()`/`load()` 合并到 `~/.nanopi/models.json` | cost/speed 都是 1–5 的相对分（注释：*Relative scores are not prices*） | tier、cost、speed、context、tags | **没有单价**，无法估算金额 |
-| 路由名单 | `src/worker_routing.rs` `WorkerModel { id, account, model, tags, context, max_difficulty }`；`default_max_difficulty()`；`[workers.tiers]`/`[workers.max_difficulty]` 由 `apply_profile_metadata` 应用 | — | 候选集、难度上限 | — |
+| 路由名单 | `src/worker_routing.rs` `WorkerModel { id, account, model, tags, context, max_difficulty }`；`/account` 每模型难度上限（默认 Hard，`effective_ceiling()`）；`[workers.tiers]`/`[workers.max_difficulty]`（只能收窄）由 `apply_profile_metadata` 应用 | — | 候选集、难度上限 | — |
 | 难度 | `src/agent/difficulty.rs` `Difficulty::from_steps`：1–4 步 easy，5–8 步 medium，9 步及以上 hard | `DispatchPlan::difficulty()`（`src/agent/brief.rs:86`） | 按难度分档 | 只看步数，不看内容 |
 | 完成延迟 | `src/provider/latency.rs` `Stats { complete_count, complete_total_ms, visible_count, visible_total_ms }`，`snapshot()` 合并大小写不同的同名 key，存在 `~/.nanopi/model-latency.json` | 键为 `账号/模型` | 平均完成耗时、平均可见首字耗时 | 只有累计值，**没有时间窗口和分位数**，旧数据永远不衰减 |
 | 单次请求明细 | `src/stats/model_response.rs` 表 `model_responses(at, model, ok, total_ms, headers_ms, body_ms, retries, retry_wait_ms)`，存在 `~/.nanopi/stats.db`；保留 `RETENTION_DAYS=30` 天、`MAX_ROWS=50_000` 行 | `summarize()` → `ModelSummary` | 请求错误率、p50/p95、重试率，可按时间窗口计算 | 没有 token 数 |
@@ -101,7 +101,7 @@ nanopi 和这些产品的区别：nanopi 有**任务级的结果数据**（repor
 | 静态 | cost_score（1–5） | `tags.cost` | 缺省为 3 | 目录 | 同上 |
 | 静态 | speed_score（1–5） | `tags.speed` | 只在没有实测时作为先验 | 目录 | 同上 |
 | 静态 | context、tools/vision/reasoning | `WorkerModel.context`、tags | 硬过滤（`BriefNeeds::check`） | 目录 | 同上 |
-| 静态 | max_difficulty | `default_max_difficulty` / `[workers.max_difficulty]` | 硬过滤 | 配置 | — |
+| 静态 | max_difficulty | `/account` 难度上限（默认 Hard）与 `[workers.max_difficulty]` 取较低值 | 硬过滤 | 配置 | — |
 | **新增**静态 | 单价 `price_in / price_out / price_cache_read`（每百万 token，带币种） | `models.json` 的新字段 `price`；或 LiteLLM 的 `model_prices_and_context_window.json`（`input_cost_per_token` 等）；或网关 `/model/info` | — | `~/.nanopi/models.json` | 手动或目录更新 |
 | 运行时 | 完成延迟 `lat_ms` | `model_responses.total_ms`（新建视图：最近 7 天的 p50）；没有数据时回退到 `latency::Stats::mean_complete_ms` | p50 | stats.db | 7 天窗口 |
 | 运行时 | 请求错误率 `err_rate` | `model_responses.ok` | 最近 24 h 的 `1 − ok/total`，至少 5 个样本才生效 | stats.db | 24 h 窗口 |

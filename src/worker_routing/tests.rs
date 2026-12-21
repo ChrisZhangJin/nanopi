@@ -347,6 +347,115 @@ fn ceiling_caps_cannot_loosen_account_setting() {
         .is_err());
 }
 
+/// Excluded models never reach scoring: the cheapest model is above the
+/// task's ceiling, so cost normalization uses the eligible set only.
+#[test]
+fn difficulty_filter_precedes_scoring_normalization() {
+    let (home, _s, mut cfg, ep) = fixture();
+    cfg.orchestrator.as_mut().unwrap().preference = Some(WorkPreference::Auto);
+    let acct = crate::account::AccountStore::set_model_price;
+    acct(home.path(), "alpha", "gpt-5.4", Some((0.01, 0.01))).unwrap();
+    acct(home.path(), "beta", "claude-sonnet-4-5", Some((1.0, 1.0))).unwrap();
+    acct(home.path(), "beta", "org/custom", Some((2.0, 2.0))).unwrap();
+    AccountStore::set_model_max_difficulty(home.path(), "alpha", "gpt-5.4", Difficulty::Easy)
+        .unwrap();
+    let store = AccountStore::load_in(home.path()).unwrap();
+    let r = WorkerRouting::new(home.path(), store, &cfg, &ep).unwrap();
+    let (ranked, latency) = r.rank_with_latency(None, Difficulty::Medium);
+    assert!(!ranked.iter().any(|m| m.id == "alpha/gpt-5.4"));
+    assert_eq!(r.difficulty_excluded(None, Difficulty::Medium).len(), 1);
+    let scored = r.score(&ranked, Difficulty::Medium, &latency, &[], |_| 0.0);
+    let cost = |id: &str| scored.iter().find(|s| s.id == id).unwrap().cost;
+    assert_eq!(
+        cost("beta/claude-sonnet-4-5"),
+        0.0,
+        "cheapest eligible is the base"
+    );
+    assert!((cost("beta/org/custom") - 1.0).abs() < 1e-9);
+}
+
+/// Default and pinned (override) paths use the same effective ceiling.
+#[test]
+fn account_ceiling_applies_to_default_and_override_paths() {
+    let (home, _s, cfg, ep) = fixture();
+    AccountStore::set_model_max_difficulty(home.path(), "alpha", "gpt-5.4", Difficulty::Easy)
+        .unwrap();
+    AccountStore::set_model_max_difficulty(
+        home.path(),
+        "beta",
+        "claude-sonnet-4-5",
+        Difficulty::Medium,
+    )
+    .unwrap();
+    let store = AccountStore::load_in(home.path()).unwrap();
+    let r = WorkerRouting::new(home.path(), store, &cfg, &ep).unwrap();
+    let default_err = r
+        .select(Difficulty::Medium, "agent", None, None, None)
+        .unwrap_err();
+    assert!(default_err.contains("easy"), "{default_err}");
+    assert!(r
+        .select(Difficulty::Easy, "agent", None, None, None)
+        .is_ok());
+    let pinned_err = r
+        .select(Difficulty::Hard, "verifier", None, None, None)
+        .unwrap_err();
+    assert!(pinned_err.contains("takes at most medium"), "{pinned_err}");
+    assert!(r
+        .select(Difficulty::Medium, "verifier", None, None, None)
+        .is_ok());
+}
+
+/// Idle input is built from an injected clock: running = 0, a readable
+/// history without the model = max, unreadable history = neutral, a
+/// future timestamp = age 0, a recorded age scales linearly.
+#[test]
+fn idle_inputs_from_injected_clock_history_and_live_load() {
+    let (home, store, cfg, ep) = fixture();
+    let r = WorkerRouting::new(home.path(), store, &cfg, &ep).unwrap();
+    let ranked = r.ranked(None);
+    let now = 1_800_000_000_000i64;
+    let hist: BTreeMap<(String, String), i64> = [
+        (("alpha".to_string(), "gpt-5.4".to_string()), now + 5_000),
+        (
+            ("beta".to_string(), "org/custom".to_string()),
+            now - 12 * 3_600_000,
+        ),
+    ]
+    .into();
+    let bonus = |last: Option<&BTreeMap<(String, String), i64>>, busy: &str| {
+        r.score_tagged_with_idle(
+            &ranked,
+            Difficulty::Easy,
+            &BTreeMap::new(),
+            &[],
+            None,
+            &BTreeMap::new(),
+            last,
+            now,
+            |m| if m.id == busy { 1.0 } else { 0.0 },
+        )
+        .into_iter()
+        .map(|s| (s.id, (s.idle_ms, s.idle_bonus)))
+        .collect::<BTreeMap<_, _>>()
+    };
+    let with = bonus(Some(&hist), "beta/claude-sonnet-4-5");
+    assert_eq!(with["alpha/gpt-5.4"], (Some(0), 0.0), "future = age 0");
+    assert_eq!(with["beta/org/custom"].0, Some(12 * 3_600_000));
+    assert!((with["beta/org/custom"].1 - 0.125).abs() < 1e-9);
+    assert_eq!(
+        with["beta/claude-sonnet-4-5"],
+        (Some(0), 0.0),
+        "running = just used"
+    );
+    let empty = BTreeMap::new();
+    let none = bonus(Some(&empty), "");
+    assert!(none.values().all(|(ms, b)| ms.is_none() && *b == 0.25));
+    let unavailable = bonus(None, "");
+    assert!(unavailable
+        .values()
+        .all(|(ms, b)| ms.is_none() && *b == 0.0));
+}
+
 #[test]
 fn idle_bonus_is_bounded_and_deterministic() {
     assert_eq!(idle_bonus(None), 0.0);
