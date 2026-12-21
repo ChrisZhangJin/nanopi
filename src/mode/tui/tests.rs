@@ -8151,6 +8151,43 @@ fn split_dock_never_exceeds_the_left_column() {
 }
 
 #[test]
+fn dock_lists_eight_agents_and_keeps_input_under_height_pressure() {
+    let mut app = mkapp();
+    let entries: Vec<_> = (0..8)
+        .map(|i| {
+            fabricate_agent(
+                &format!("worker{i}"),
+                crate::agent_registry::AgentState::Running,
+                "task",
+            )
+        })
+        .collect();
+    let snapshot: Vec<_> = entries.iter().map(|(_, e)| e.clone()).collect();
+    app.agents_view
+        .refresh(&snapshot, std::time::Instant::now());
+    for term_rows in [24, 12] {
+        app.term_rows = term_rows;
+        app.dock_h = wanted_dock_height_at(&app, 80, term_rows);
+        let area = Rect::new(0, 0, 80, app.dock_h.min(term_rows));
+        let mut buf = Buffer::empty(area);
+        draw_dock(&mut buf, area, &app);
+        let rows: Vec<String> = (0..area.height)
+            .map(|y| (0..area.width).map(|x| buf[(x, y)].symbol()).collect())
+            .collect();
+        assert!(rows.iter().any(|r| r.starts_with("> ")), "{rows:?}");
+        if term_rows == 24 {
+            for i in 0..8 {
+                assert!(
+                    rows.iter().any(|r| r.contains(&format!("worker{i}"))),
+                    "{rows:?}"
+                );
+            }
+            assert!(!rows.iter().any(|r| r.contains("+4 more")), "{rows:?}");
+        }
+    }
+}
+
+#[test]
 fn detailed_worker_dock_grows_only_for_small_rosters_on_tall_terminals() {
     let mut app = mkapp();
     app.term_rows = 40;
