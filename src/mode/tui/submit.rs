@@ -458,6 +458,15 @@ pub(super) fn argument_candidates_cached(
             ("edit", "Edit a profile"), ("copy_as_new", "Copy a saved profile"), ("rename", "Rename a profile"),
             ("delete", "Delete a profile (asks for confirmation)"),
         ]),
+        "/agents" => (SlashCmd::Agents, &[
+            ("list", "List agents"),
+            ("close-panel", "Close the agent panel"),
+            ("stop", "Stop an agent or all agents"),
+            ("continue", "Continue an agent"),
+            ("merge", "Retry an agent worktree merge"),
+            ("resolve", "Resolve an agent merge conflict"),
+            ("clean", "Clean agent archives"),
+        ]),
         "/jobs" => (SlashCmd::Jobs, &[
             ("list", "List background jobs"),
             ("cancel", "Cancel a job: cancel <id|all> (asks first while a turn is streaming)"),
@@ -494,6 +503,17 @@ pub(super) fn argument_candidates_cached(
     if let Some((sub, partial)) = rest.split_once(char::is_whitespace) {
         let partial = partial.trim_start();
         let prefix = format!("{command} {sub} ");
+        if cmd == SlashCmd::Agents && sub == "clean" && !partial.contains(char::is_whitespace) {
+            let items: Vec<_> = [
+                ("--older", "Clean archives older than a number of days"),
+                ("--keep", "Keep a number of recent archives"),
+            ]
+            .into_iter()
+            .filter(|(flag, _)| flag.starts_with(partial))
+            .map(|(flag, desc)| MenuItem::new(flag, desc, SlashCmd::Agents))
+            .collect();
+            return (!items.is_empty()).then_some((prefix, items));
+        }
         let completes = match cmd {
             SlashCmd::Account => ACCOUNT_ID_SUBS.contains(&sub),
             SlashCmd::Profile => profile_arg_sub(sub),

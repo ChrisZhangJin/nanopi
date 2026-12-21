@@ -3924,6 +3924,50 @@ fn dispatch_agents_pick_panel_and_list() {
     assert!(!item.description.contains("show"), "{}", item.description);
 }
 
+#[test]
+fn agents_argument_completion_and_tab_do_not_dispatch() {
+    let (prefix, rows) = argument_candidates("/agents ", None, "").unwrap();
+    assert_eq!(prefix, "/agents ");
+    assert_eq!(
+        rows.iter()
+            .map(|row| row.label.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "list",
+            "close-panel",
+            "stop",
+            "continue",
+            "merge",
+            "resolve",
+            "clean"
+        ]
+    );
+    let (_, rows) = argument_candidates("/agents st", None, "").unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|row| row.label.as_str())
+            .collect::<Vec<_>>(),
+        ["stop"]
+    );
+    let (_, rows) = argument_candidates("/agents clean --", None, "").unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|row| row.label.as_str())
+            .collect::<Vec<_>>(),
+        ["--older", "--keep"]
+    );
+    assert!(argument_candidates("/agents clean --keep 2 ", None, "").is_none());
+    assert!(argument_candidates("/agents", None, "").is_none());
+
+    let mut app = mkapp();
+    seed_input(&mut app, "/agents st");
+    assert!(matches!(
+        interpret_key(&mut app, key(KeyCode::Tab)),
+        KeyAction::Nothing
+    ));
+    assert_eq!(app.input.as_string(), "/agents stop ");
+}
+
 /// Typing `/agents` and pressing Enter reaches the picker action
 /// through the real palette path.
 #[test]
