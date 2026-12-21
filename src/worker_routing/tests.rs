@@ -616,7 +616,7 @@ fn sc(id: &str, mean: f64, n: u32, cost: f64, utility: f64) -> Scored {
 }
 
 #[test]
-fn route_candidates_json_preserves_selected_beyond_top_n() {
+fn route_candidates_json_preserves_all_scored_candidates_in_order() {
     let mut matched = sc("matched", 0.7, 8, 0.0, 0.0);
     matched.preferred = true;
     matched.task_tag = Some("coding".into());
@@ -631,18 +631,28 @@ fn route_candidates_json_preserves_selected_beyond_top_n() {
         blocker,
         matched,
         challenger,
-        sc("omitted", 0.4, 0, 0.0, 0.0),
+        sc("fourth", 0.4, 0, 0.0, 0.0),
+        sc("fifth", 0.4, 0, 0.0, 0.0),
+        sc("sixth", 0.4, 0, 0.0, 0.0),
         sc("available", 0.4, 0, 0.0, 0.0),
     ];
-    let rows = route_candidates_json(&scored, "available", WorkPreference::Auto, 3);
+    let rows = route_candidates_json(&scored, "available", WorkPreference::Auto);
     let rows = rows.as_array().unwrap();
     assert_eq!(
         rows.iter()
             .map(|s| s["id"].as_str().unwrap())
             .collect::<Vec<_>>(),
-        ["leader", "matched", "challenger", "available"]
+        [
+            "leader",
+            "matched",
+            "challenger",
+            "fourth",
+            "fifth",
+            "sixth",
+            "available"
+        ]
     );
-    assert_eq!(rows[3]["selected"], true);
+    assert_eq!(rows[6]["selected"], true);
     assert_eq!(rows[2]["selected"], false);
     assert_eq!(rows[2]["p"], 0.82);
     assert_eq!(rows[2]["mean"], 0.65);

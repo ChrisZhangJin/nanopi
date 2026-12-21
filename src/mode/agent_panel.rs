@@ -640,7 +640,7 @@ const ROUTE_COLUMNS: [&str; 7] = [
     "Est. cost",
     "Latency 1h/7d",
     "Penalty",
-    "Tag",
+    "Tag match",
     "Score",
 ];
 
@@ -815,7 +815,7 @@ fn routing_evidence_lines(meta: &serde_json::Value, retried: bool) -> Vec<CardLi
         out.push(line(Section, heading));
     }
     // One row per candidate: Candidate │ Success (layer + n) │ Est. cost │
-    // Latency 1h/7d │ Penalty │ Tag │ Score (design §12.8). A column the
+    // Latency 1h/7d │ Penalty │ Tag match │ Score (design §12.8). A column the
     // archive does not carry (old archives, stats unavailable) reads "—".
     for s in candidates {
         let id = safe(&s["id"]);
