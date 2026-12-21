@@ -2,7 +2,7 @@
 
 已完成的 0.19.1/0.19.2 记录（#1–#15）已从本文件移除，历史见 git 历史（commit `fbd5923`）与 [docs/releases/v0.19.2.md](docs/releases/v0.19.2.md)。
 
-**状态索引：** #1 已完成，#2 已完成，#3 已完成，#4 已完成，#5 已完成，#6 已完成，#7 已完成，#8 已完成，#9 已完成。
+**状态索引：** #1 已完成，#2 已完成，#3 已完成，#4 已完成，#5 已完成，#6 已完成，#7 已完成，#8 已完成，#9 已完成，#10 已完成。
 
 ## 1. 无价格模型的 Economy 成本估算严重失真
 
@@ -216,3 +216,28 @@ worker 里跑测试时，被测代码继承了 `NANOPI_WORKER_DIR` 等变量，�
 ### 预期验收
 
 - 该测试连续运行 100 次全部通过。
+
+## 10. 编号配置备份无限增长，已移除的 feedback/reviews 残留无人清理
+
+状态：已完成（4f338fa 每个配置保留最新 5 个编号备份；启动时打印一次 legacy feedback/reviews 提示，不自动删除）
+
+### 现象
+
+- 真实 `~/.nanopi` 里累积了 222 个 `accounts.toml.<uuidv7>.bak`，每次保存都新建一个、从不清理。
+- 已移除的 feedback 功能（commit 685c126）留下约 64M 的 `feedback/reviews`，无人提示也无人清理。
+
+### 已核实代码事实
+
+- `backup_preserving_existing`（`src/migration.rs`）在普通 `.bak` 已存在且内容不同时，改写 `<file>.toml.<uuidv7>.bak`，之后调用 `prune_numbered_backups(path, NUMBERED_BACKUPS_KEPT=5)`。
+- `prune_numbered_backups` 只匹配 `<file name>.<36 位 uuid>.bak`（经 `crate::util::uuid::parse` 校验）的常规文件，按名称（uuid v7 即按时间）排序保留最新 5 个；普通 `<file>.bak`、无关文件与目录一律不动；任何删除错误都被忽略，绝不影响保存。
+- `session_gc::legacy_feedback_hint(home)` 检查 `<home>/feedback/reviews` 是否为目录（有界遍历 20k 条目/深度 8 估大小），`report_legacy_feedback` 只向 stderr 打印一行提示，从不删除。
+
+### 方案
+
+- 保存成功后对编号备份做 best-effort 修剪，每个 `<stem>.toml` 只保留最新 5 个。
+- print/tui 启动时各打印一次 legacy `feedback/reviews` 提示，由用户自行 `rm -rf`。
+
+### 预期验收
+
+- 连续保存 8 次后编号备份恰好 5 个，普通 `.bak` 与无关文件完好。
+- 无 `feedback/reviews` 时不输出提示；存在时输出一行且文件不被删除。
