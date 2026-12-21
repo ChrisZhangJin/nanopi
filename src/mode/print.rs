@@ -208,6 +208,9 @@ pub async fn run_print_mode(
             .session_config();
         let _ = crate::session_gc::startup_prune(cfg, Some(&session_path));
     }
+    if let Some(home) = crate::paths::nanopi_home() {
+        crate::session_gc::report_legacy_feedback(&home);
+    }
 
     // Build the agent.
     // The account's `prompt_cache` override (`None` = by model).

@@ -978,6 +978,9 @@ pub async fn run_tui_mode(
         })
         .await;
     }
+    if let Some(home) = crate::paths::nanopi_home() {
+        crate::session_gc::report_legacy_feedback(&home);
+    }
     // todo 0.19.1 #3: backfill historical goal tags (trusted outcome tags
     // and archived plan goal tags) so `/account` offers them after an
     // upgrade without any user action. Detached thread, idempotent, never

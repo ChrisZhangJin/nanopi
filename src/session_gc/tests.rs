@@ -361,3 +361,31 @@ fn formatting_helpers() {
     );
     assert!(off[1].contains("keep off, cap off"), "{off:?}");
 }
+
+#[test]
+fn legacy_feedback_hint_none_without_reviews_dir() {
+    let d = tempfile::tempdir().unwrap();
+    assert!(legacy_feedback_hint(d.path()).is_none());
+    // feedback/ exists but reviews/ does not — still no hint.
+    std::fs::create_dir_all(d.path().join("feedback")).unwrap();
+    assert!(legacy_feedback_hint(d.path()).is_none());
+    // reviews/ is a regular file, not a directory — still no hint.
+    std::fs::write(d.path().join("feedback").join("reviews"), "x").unwrap();
+    assert!(legacy_feedback_hint(d.path()).is_none());
+}
+
+#[test]
+fn legacy_feedback_hint_some_with_reviews_dir_and_never_deletes() {
+    let d = tempfile::tempdir().unwrap();
+    let reviews = d.path().join("feedback").join("reviews");
+    std::fs::create_dir_all(&reviews).unwrap();
+    let file = reviews.join("review-1.jsonl");
+    std::fs::write(&file, vec![b'x'; 4096]).unwrap();
+
+    let hint = legacy_feedback_hint(d.path()).expect("hint for existing dir");
+    assert!(hint.contains(&reviews.display().to_string()), "{hint}");
+    // Reporting prints the same line and deletes nothing.
+    report_legacy_feedback(d.path());
+    assert!(file.exists(), "hint must never delete");
+    assert!(legacy_feedback_hint(d.path()).is_some(), "still hinted");
+}

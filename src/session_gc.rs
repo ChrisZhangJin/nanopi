@@ -25,6 +25,7 @@
 //! records when a session was *created*, but a session resumed every
 //! day for a month is in active use, and every append bumps the mtime.
 
+use std::fs;
 use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -383,6 +384,78 @@ pub fn startup_prune(cfg: SessionConfig, current: Option<&Path>) -> Option<Repor
             None
         }
     }
+}
+
+/// Entries and depth checked when sizing `feedback/reviews` for the
+/// legacy-feedback hint. Bounded so a huge tree never delays startup.
+const LEGACY_FEEDBACK_WALK_LIMIT: usize = 20_000;
+const LEGACY_FEEDBACK_WALK_DEPTH: usize = 8;
+
+/// One-line hint for the removed `feedback/` feature's leftover
+/// `<home>/feedback/reviews` directory, which nothing prunes. Returns
+/// `None` unless `<home>/feedback/reviews` is a directory; never deletes
+/// anything. The size is included only when a bounded walk succeeds.
+pub fn legacy_feedback_hint(home: &Path) -> Option<String> {
+    let dir = home.join("feedback").join("reviews");
+    let meta = fs::symlink_metadata(&dir).ok()?;
+    if !meta.is_dir() {
+        return None;
+    }
+    let size = walk_size_bounded(&dir, LEGACY_FEEDBACK_WALK_LIMIT, LEGACY_FEEDBACK_WALK_DEPTH)
+        .ok()
+        .map(crate::archive::format_bytes);
+    let path = dir.display();
+    Some(match size {
+        Some(size) => format!(
+            "nanopi: legacy feedback/reviews ({size}, from a removed feature) can be deleted: rm -rf {path}"
+        ),
+        None => format!(
+            "nanopi: legacy feedback/reviews (from a removed feature) can be deleted: rm -rf {path}"
+        ),
+    })
+}
+
+/// Print [`legacy_feedback_hint`] to stderr at startup, if any.
+pub fn report_legacy_feedback(home: &Path) {
+    if let Some(line) = legacy_feedback_hint(home) {
+        eprintln!("{line}");
+    }
+}
+
+/// Add up regular-file sizes under `dir` without following symlinks.
+/// Fails when the tree cannot be walked fully or exceeds the limits, so
+/// the caller omits the size rather than printing a misleading one.
+fn walk_size_bounded(dir: &Path, max_entries: usize, max_depth: usize) -> io::Result<u64> {
+    fn walk(
+        dir: &Path,
+        depth: usize,
+        max_depth: usize,
+        entries_left: &mut usize,
+    ) -> io::Result<u64> {
+        if depth > max_depth {
+            return Err(io::Error::new(io::ErrorKind::Other, "depth limit"));
+        }
+        let mut total = 0u64;
+        for entry in fs::read_dir(dir)? {
+            if *entries_left == 0 {
+                return Err(io::Error::new(io::ErrorKind::Other, "entry limit"));
+            }
+            *entries_left -= 1;
+            let entry = entry?;
+            let meta = fs::symlink_metadata(entry.path())?;
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_file() {
+                total += meta.len();
+            } else if meta.is_dir() {
+                total += walk(&entry.path(), depth + 1, max_depth, entries_left)?;
+            }
+        }
+        Ok(total)
+    }
+    let mut left = max_entries;
+    walk(dir, 0, max_depth, &mut left)
 }
 
 // ── Display helpers (used by `/sessions`) ───────────────────────────

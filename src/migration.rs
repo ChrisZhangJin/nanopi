@@ -346,15 +346,79 @@ fn backup(path: &Path, body: &str) -> io::Result<()> {
     publish(&path, body, false)
 }
 
+/// Numbered `<stem>.toml.<uuidv7>.bak` siblings kept per config file.
+pub const NUMBERED_BACKUPS_KEPT: usize = 5;
+
 /// Do not overwrite older backups when rewriting the same config again.
 pub(crate) fn backup_preserving_existing(path: &Path, body: &str) -> io::Result<()> {
     match backup(path, body) {
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
             let numbered = path.with_extension(format!("toml.{}", crate::util::uuid::v7()));
-            backup(&numbered, body)
+            let result = backup(&numbered, body);
+            if result.is_ok() {
+                prune_numbered_backups(path, NUMBERED_BACKUPS_KEPT);
+            }
+            result
         }
         other => other,
     }
+}
+
+/// Best-effort cleanup of old numbered backups of `path`: keeps the
+/// newest `keep` names of the form `<file name>.<uuidv7>.bak` (uuid v7
+/// sorts by time), never touches the plain `<file>.bak` or anything else.
+/// Errors are ignored so a prune never fails the save.
+pub(crate) fn prune_numbered_backups(path: &Path, keep: usize) {
+    let Some(dir) = path.parent() else {
+        return;
+    };
+    let Some(prefix) = numbered_prefix(path) else {
+        return;
+    };
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut names: Vec<String> = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if numbered_backup_matches(name, &prefix) {
+            names.push(name.to_string());
+        }
+    }
+    if names.len() <= keep {
+        return;
+    }
+    names.sort_unstable();
+    let remove = names.len() - keep;
+    for name in &names[..remove] {
+        let _ = fs::remove_file(dir.join(name));
+    }
+}
+
+/// `<file name>.<stem>.toml.` — the shared prefix of numbered backups.
+fn numbered_prefix(path: &Path) -> Option<String> {
+    let name = path.with_extension("toml");
+    let name = name.file_name()?.to_str()?;
+    Some(format!("{name}."))
+}
+
+fn numbered_backup_matches(name: &str, prefix: &str) -> bool {
+    let Some(rest) = name.strip_prefix(prefix) else {
+        return false;
+    };
+    let Some(id) = rest.strip_suffix(".bak") else {
+        return false;
+    };
+    id.len() == 36 && crate::util::uuid::parse(id).is_ok()
 }
 
 fn replace(path: &Path, body: &str) -> io::Result<()> {
@@ -377,3 +441,6 @@ pub(crate) fn publish(path: &Path, body: &str, replace: bool) -> io::Result<()> 
     let _ = fs::remove_file(&tmp);
     result
 }
+
+#[cfg(test)]
+mod tests;
