@@ -284,6 +284,28 @@ fn supports_vision_name_patterns() {
     }
 }
 
+/// GLM-5.3 Flash / FlashX are natively multimodal (Z.ai). The catalogue
+/// has no `vision` flag for them, so the name rule must catch them,
+/// including account/vendor-routed ids.
+#[test]
+fn supports_vision_glm_5_3_flash_family() {
+    assert_eq!(normalize_model_id("glm/glm-5.3-flash"), "glm-5.3-flash");
+    assert_eq!(normalize_model_id("tencent/glm-5.3-flashx"), "glm-5.3-flashx");
+    for m in [
+        "glm-5.3-flash",
+        "glm-5.3-flashx",
+        "glm-5.3-flashx-legal",
+        "glm/glm-5.3-flash",
+        "tencent/glm-5.3-flashx",
+        "office/tencent/glm-5.3-flashx",
+    ] {
+        assert!(supports_vision(m), "{m}");
+    }
+    for m in ["glm-5.3", "glm-5.4", "glm-4.7-flash", "glm-4.7"] {
+        assert!(!supports_vision(m), "{m}");
+    }
+}
+
 /// Text-only and unknown ids stay false — the placeholder text is a
 /// far better outcome than a 400 from a 5MB base64 payload.
 #[test]

@@ -3,7 +3,7 @@
 //! Parses args with clap, dispatches to `mode::print` or `mode::interactive`.
 
 use std::io::IsTerminal;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
@@ -667,30 +667,27 @@ async fn run(base_move: &mut Option<nanopi::base::Move>) -> ExitCode {
         return ExitCode::from(2);
     }
     if let Some(Command::Migrate { dry_run }) = args.command {
-        let Some(home) = nanopi::paths::nanopi_home() else {
-            eprintln!("error: cannot resolve ~/.nanopi");
-            return ExitCode::from(2);
+        let home = match require_home() {
+            Ok(home) => home,
+            Err(code) => return code,
         };
-        let report = nanopi::migration::migrate_in(&home, dry_run);
-        if report.notes.is_empty() && report.errors.is_empty() {
-            println!("No legacy profiles to migrate.");
-        }
-        for note in report.notes {
+        let (notes, errors) = nanopi::account_ui::migrate_lines(&home, dry_run);
+        for note in notes {
             println!("{note}");
         }
-        for error in &report.errors {
+        for error in &errors {
             eprintln!("nanopi: {error}");
         }
-        return if report.errors.is_empty() {
+        return if errors.is_empty() {
             ExitCode::SUCCESS
         } else {
             ExitCode::from(1)
         };
     }
     if let Some(Command::Backup { args: words }) = &args.command {
-        let Some(home) = nanopi::paths::nanopi_home() else {
-            eprintln!("error: cannot resolve ~/.nanopi");
-            return ExitCode::from(2);
+        let home = match require_home() {
+            Ok(home) => home,
+            Err(code) => return code,
         };
         return match nanopi::backup::cli::run_cli(&home, words) {
             Ok(true) => ExitCode::SUCCESS,
@@ -755,9 +752,9 @@ async fn run(base_move: &mut Option<nanopi::base::Move>) -> ExitCode {
     // `--foreground` adopts the worker's directory and profile.
     let mut worker_state: Option<nanopi::background::BgState> = None;
     if args.background || args.foreground.is_some() || args.worker.is_some() {
-        let Some(home) = nanopi::paths::nanopi_home() else {
-            eprintln!("error: cannot locate the nanopi home directory");
-            return ExitCode::from(2);
+        let home = match require_home() {
+            Ok(home) => home,
+            Err(code) => return code,
         };
         if args.background {
             let states = nanopi::background::list_in(&home);
@@ -774,9 +771,8 @@ async fn run(base_move: &mut Option<nanopi::base::Move>) -> ExitCode {
         if let Some(id) = args.worker.clone() {
             match nanopi::background::read_in(&home, &id) {
                 Ok(st) => {
-                    if let Err(e) = std::env::set_current_dir(&st.cwd) {
-                        eprintln!("error: cd {}: {e}", st.cwd.display());
-                        return ExitCode::from(1);
+                    if let Err(code) = enter_cwd(&st.cwd) {
+                        return code;
                     }
                     args.print = true;
                     args.session_id = Some(st.session_id.clone());
@@ -790,9 +786,8 @@ async fn run(base_move: &mut Option<nanopi::base::Move>) -> ExitCode {
         } else if let Some(id) = args.foreground.clone() {
             match foreground_prepare(&home, &id).await {
                 Ok(st) => {
-                    if let Err(e) = std::env::set_current_dir(&st.cwd) {
-                        eprintln!("error: cd {}: {e}", st.cwd.display());
-                        return ExitCode::from(1);
+                    if let Err(code) = enter_cwd(&st.cwd) {
+                        return code;
                     }
                     args.session_id = Some(st.session_id.clone());
                     args.continue_session = false;
@@ -906,14 +901,10 @@ async fn run(base_move: &mut Option<nanopi::base::Move>) -> ExitCode {
     // Load ~/.nanopi/config.toml + ./.nanopi/config.toml (both optional).
     // Failures here (malformed TOML) are fatal — better to surface early
     // than to silently ignore user intent.
-    let mut cfg = match config::load_config(&cwd) {
+    let mut cfg = match load_startup_config(&cwd) {
         Ok(c) => c,
-        Err(e) => {
-            eprintln!("error: {e}");
-            return ExitCode::from(2);
-        }
+        Err(code) => return code,
     };
-    apply_auto_compact(&cfg);
 
     let non_interactive = args.print || !std::io::stdin().is_terminal();
     let setup_home = (!non_interactive && !is_agent_mode(&args) && cfg.named_model().is_none())
@@ -955,14 +946,10 @@ async fn run(base_move: &mut Option<nanopi::base::Move>) -> ExitCode {
             return ExitCode::from(2);
         }
         // Reload config now that the wizard has (hopefully) written one.
-        cfg = match config::load_config(&cwd) {
+        cfg = match load_startup_config(&cwd) {
             Ok(c) => c,
-            Err(e) => {
-                eprintln!("error: {e}");
-                return ExitCode::from(2);
-            }
+            Err(code) => return code,
         };
-        apply_auto_compact(&cfg);
     }
 
     let env = |k: &str| std::env::var(k).ok();
@@ -1066,10 +1053,7 @@ async fn run(base_move: &mut Option<nanopi::base::Move>) -> ExitCode {
     // stubbed out for now.
     let project_trusted = match approve {
         Some(v) => v,
-        None => matches!(
-            nanopi::trust::check_trust_status(&cwd),
-            nanopi::trust::TrustStatus::AlreadyTrusted
-        ),
+        None => nanopi::trust::is_trusted(&cwd),
     };
     let skill_load = nanopi::agent::build::SkillLoadPolicy::from_cli(
         &cwd,
@@ -1313,9 +1297,7 @@ async fn run(base_move: &mut Option<nanopi::base::Move>) -> ExitCode {
             tokio::select! {
                 r = print_fut => r,
                 code = wait_for_term_signal() => {
-                    if let Some(reg) = nanopi::agent_registry::global() {
-                        reg.kill_all();
-                    }
+                    nanopi::agent_registry::kill_all_global();
                     Ok(code)
                 }
             }
@@ -1377,9 +1359,7 @@ async fn run(base_move: &mut Option<nanopi::base::Move>) -> ExitCode {
     };
 
     // Never leave a running child behind on exit.
-    if let Some(reg) = nanopi::agent_registry::global() {
-        reg.kill_all();
-    }
+    nanopi::agent_registry::kill_all_global();
     match result {
         Ok(code) => ExitCode::from(code as u8),
         Err(e) => {
@@ -1512,6 +1492,33 @@ mod args_tests {
 /// `[compaction] auto_compact` (config.toml) AND the `/settings`
 /// toggle (settings.toml); either one off disables auto-compaction
 /// beyond the near-window safety pass.
+/// The nanopi home directory, or an error line on stderr and exit 2.
+fn require_home() -> Result<PathBuf, ExitCode> {
+    nanopi::paths::nanopi_home().ok_or_else(|| {
+        eprintln!("error: cannot locate the nanopi home directory");
+        ExitCode::from(2)
+    })
+}
+
+/// Enter a background session's working directory, or report and exit 1.
+fn enter_cwd(dir: &Path) -> Result<(), ExitCode> {
+    std::env::set_current_dir(dir).map_err(|e| {
+        eprintln!("error: cd {}: {e}", dir.display());
+        ExitCode::from(1)
+    })
+}
+
+/// Load the startup config (global + project) and apply its auto-compact
+/// setting. A malformed config is fatal: error line on stderr and exit 2.
+fn load_startup_config(cwd: &Path) -> Result<config::Config, ExitCode> {
+    let cfg = config::load_config(cwd).map_err(|e| {
+        eprintln!("error: {e}");
+        ExitCode::from(2)
+    })?;
+    apply_auto_compact(&cfg);
+    Ok(cfg)
+}
+
 fn apply_auto_compact(cfg: &config::Config) {
     let settings = nanopi::settings_toml::load().auto_compact.unwrap_or(true);
     nanopi::agent::compact::set_auto_compact(cfg.auto_compact() && settings);

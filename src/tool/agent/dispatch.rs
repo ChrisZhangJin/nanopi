@@ -408,12 +408,7 @@ pub(super) fn resolve_agent(
     // Trust gate: project-sourced agents are repo-controlled prompts
     // that can instruct the model to run bash. Refuse them unless the
     // project is already trusted. User agents are always fine.
-    if agent.source == AgentSource::Project
-        && !matches!(
-            crate::trust::check_trust_status(run_cwd),
-            crate::trust::TrustStatus::AlreadyTrusted
-        )
-    {
+    if agent.source == AgentSource::Project && !crate::trust::is_trusted(run_cwd) {
         return Err(soft_error(format!(
             "Refusing to run project-local agent {agent_name:?}: this project is not trusted. \
              Approve it (nanopi -a) or use a user-level agent."

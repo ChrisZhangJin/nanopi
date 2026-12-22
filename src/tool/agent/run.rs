@@ -533,17 +533,12 @@ pub(super) async fn attempt_loop(
                         // Timeline: a real supervisor-side cool-down is a
                         // `retry_wait` span (design §1.2), so the strip and
                         // the reducer see the wait as planned time.
-                        let cooldown = timeline.span(
-                            crate::agent::worker_timeline::Phase::RetryWait,
+                        cooldown_wait(
+                            timeline,
                             crate::agent::worker_timeline::Ids::new().with_dispatch(dispatch),
-                            None,
-                        );
-                        tokio::time::sleep(WAIT_UNIT * u32::try_from(secs).unwrap_or(u32::MAX))
-                            .await;
-                        cooldown.end(
-                            crate::agent::worker_timeline::Outcome::Ok,
-                            crate::agent::worker_timeline::Fields::wait(secs.saturating_mul(1000)),
-                        );
+                            secs,
+                        )
+                        .await;
                         resuming = true;
                         continue;
                     }
@@ -691,24 +686,14 @@ pub(super) async fn attempt_loop(
         // Timeline: the child is gone. A failed child is `error`; a
         // successful one is `ok` (the exit code is only known as a number
         // when the envelope reports one, so it stays unknown otherwise).
-        let child_outcome = match out
-            .metadata
-            .as_ref()
-            .and_then(|m| m.get("status"))
-            .and_then(|v| v.as_str())
-        {
-            Some("completed") => crate::agent::worker_timeline::Outcome::Ok,
-            Some("limit_reached") => crate::agent::worker_timeline::Outcome::Ok,
-            _ => crate::agent::worker_timeline::Outcome::Error,
+        let child_outcome = if out_status(&out).is_some_and(status_is_success) {
+            crate::agent::worker_timeline::Outcome::Ok
+        } else {
+            crate::agent::worker_timeline::Outcome::Error
         };
         timeline.proc_exit(dispatch, child, child_outcome, None);
         sg.child_live = false;
-        let kind = out
-            .metadata
-            .as_ref()
-            .filter(|m| m["status"] == "failed")
-            .and_then(|m| serde_json::from_value::<ErrorKind>(m["error_kind"].clone()).ok())
-            .unwrap_or(ErrorKind::Other);
+        let kind = failed_error_kind(&out).unwrap_or(ErrorKind::Other);
         if let Some(ep) = endpoint.as_ref() {
             out.content = redact(&out.content, ep);
             if out.is_error {
@@ -765,10 +750,7 @@ pub(super) async fn attempt_loop(
                 // Work already happened, so a replay elsewhere is unsafe:
                 // continue the same transcript on the same model instead.
                 auto_continues += 1;
-                let kind_name = serde_json::to_value(kind)
-                    .ok()
-                    .and_then(|v| v.as_str().map(str::to_owned))
-                    .unwrap_or_else(|| "other".into());
+                let kind_name = error_kind_name(kind);
                 let label = crate::worker_routing::model_label(&ep.account_id, &ep.model);
                 let brief_path = dir.join("brief.md");
                 let text = format!("The previous model request failed ({kind_name}). Continue the task from where you left off; do not redo finished steps.");
@@ -809,20 +791,7 @@ pub(super) async fn attempt_loop(
                 );
                 // Best effort: telemetry never fails the worker.
                 let attempt_no = plan.attempt;
-                let category =
-                    crate::agent::worker_events::sanitize_category(&transient_category(kind));
-                let _ = crate::agent::worker_events::append(
-                    &dir,
-                    &crate::agent::worker_events::Event {
-                        diag: failure_diag(&out),
-                        at: crate::util::time::now_millis(),
-                        kind: crate::agent::worker_events::Kind::ProviderFailure,
-                        category: Some(category),
-                        count: Some(auto_continues),
-                        wait_secs: None,
-                        attempt: Some(attempt_no),
-                    },
-                );
+                record_provider_failure(&dir, &out, kind, auto_continues, Some(attempt_no));
                 let _ = crate::agent::worker_events::append(
                     &dir,
                     &crate::agent::worker_events::Event {
@@ -851,20 +820,16 @@ pub(super) async fn attempt_loop(
                 // Timeline: the continuation cooldown (design §1.2,
                 // `retry_wait` in the supervisor's scope). It carries the
                 // continuation it leads to, so the strip shows the real count.
-                let cooldown = timeline.span(
-                    crate::agent::worker_timeline::Phase::RetryWait,
+                cooldown_wait(
+                    timeline,
                     crate::agent::worker_timeline::Ids {
                         cont: Some(auto_continues),
                         ..Default::default()
                     }
                     .with_dispatch(dispatch),
-                    None,
-                );
-                tokio::time::sleep(WAIT_UNIT * u32::try_from(secs).unwrap_or(u32::MAX)).await;
-                cooldown.end(
-                    crate::agent::worker_timeline::Outcome::Ok,
-                    crate::agent::worker_timeline::Fields::wait(secs.saturating_mul(1000)),
-                );
+                    secs,
+                )
+                .await;
                 if reg.is_closed() {
                     return (
                         failed_output("worker registry is shutting down", ""),
@@ -881,10 +846,9 @@ pub(super) async fn attempt_loop(
         let (Some(plan), Some(ep)) = (plan.as_mut(), endpoint.as_ref()) else {
             return (out, auto_continues);
         };
-        let kind = serde_json::to_value(kind).unwrap();
         let note = format!(
             "fallback: provider {} on {}",
-            kind.as_str().unwrap_or("other"),
+            error_kind_name(kind),
             crate::worker_routing::model_label(&ep.account_id, &ep.model)
         );
         let Some((next, route)) = plan.fallback(reg, &note) else {
@@ -928,6 +892,72 @@ pub(super) async fn attempt_loop(
 /// terminal state, finish the worktree, fold the report and any route notes
 /// into the output, and close the dispatch.
 #[allow(clippy::too_many_arguments)]
+/// `metadata.status` of a child envelope, if it reports one.
+pub(super) fn out_status(out: &ToolOutput) -> Option<&str> {
+    out.metadata
+        .as_ref()
+        .and_then(|m| m.get("status"))
+        .and_then(|v| v.as_str())
+}
+
+/// Terminal statuses that count as a successful run (timeline `ok`,
+/// non-failed agent state).
+pub(super) fn status_is_success(status: &str) -> bool {
+    matches!(status, "completed" | "limit_reached")
+}
+
+/// The failure kind of a child envelope whose status is `failed`; `None`
+/// when the run did not fail or the kind is missing/unknown.
+pub(super) fn failed_error_kind(out: &ToolOutput) -> Option<ErrorKind> {
+    if out_status(out) != Some("failed") {
+        return None;
+    }
+    out.metadata
+        .as_ref()
+        .and_then(|m| serde_json::from_value::<ErrorKind>(m["error_kind"].clone()).ok())
+}
+
+/// Record a transient provider failure in `worker_events`. Best effort:
+/// telemetry never fails the worker. Only a fixed category is recorded,
+/// never the provider's text.
+pub(super) fn record_provider_failure(
+    dir: &Path,
+    out: &ToolOutput,
+    kind: ErrorKind,
+    count: u32,
+    attempt: Option<u32>,
+) {
+    let _ = crate::agent::worker_events::append(
+        dir,
+        &crate::agent::worker_events::Event {
+            diag: failure_diag(out),
+            at: crate::util::time::now_millis(),
+            kind: crate::agent::worker_events::Kind::ProviderFailure,
+            category: Some(crate::agent::worker_events::sanitize_category(
+                &transient_category(kind),
+            )),
+            count: Some(count),
+            wait_secs: None,
+            attempt,
+        },
+    );
+}
+
+/// A supervisor-side planned wait of `secs`, shown as a `retry_wait` span
+/// (design §1.2) so the strip and the reducer see it as planned time.
+pub(super) async fn cooldown_wait(
+    timeline: &crate::agent::worker_timeline::TimelineWriter,
+    ids: crate::agent::worker_timeline::Ids,
+    secs: u64,
+) {
+    let cooldown = timeline.span(crate::agent::worker_timeline::Phase::RetryWait, ids, None);
+    tokio::time::sleep(WAIT_UNIT * u32::try_from(secs).unwrap_or(u32::MAX)).await;
+    cooldown.end(
+        crate::agent::worker_timeline::Outcome::Ok,
+        crate::agent::worker_timeline::Fields::wait(secs.saturating_mul(1000)),
+    );
+}
+
 pub(super) async fn finalize_run(
     reg: &AgentRegistry,
     sg: &mut StateGuard<'_>,
@@ -947,44 +977,18 @@ pub(super) async fn finalize_run(
     timings.publish(&dir, WORKER_TIMINGS);
     // A terminal provider failure: the attempt ended without continuation.
     // Only a fixed category is recorded, never the provider's text.
-    if out
-        .metadata
-        .as_ref()
-        .and_then(|m| m.get("status"))
-        .and_then(|v| v.as_str())
-        == Some("failed")
-    {
-        if let Some(kind) = out
-            .metadata
-            .as_ref()
-            .and_then(|m| serde_json::from_value::<ErrorKind>(m["error_kind"].clone()).ok())
-        {
-            if transient(kind) {
-                let _ = crate::agent::worker_events::append(
-                    &dir,
-                    &crate::agent::worker_events::Event {
-                        diag: failure_diag(&out),
-                        at: crate::util::time::now_millis(),
-                        kind: crate::agent::worker_events::Kind::ProviderFailure,
-                        category: Some(crate::agent::worker_events::sanitize_category(
-                            &transient_category(kind),
-                        )),
-                        count: Some(auto_continues),
-                        wait_secs: None,
-                        attempt: plan.as_ref().map(|p| p.attempt),
-                    },
-                );
-            }
+    if let Some(kind) = failed_error_kind(&out) {
+        if transient(kind) {
+            record_provider_failure(
+                dir,
+                &out,
+                kind,
+                auto_continues,
+                plan.as_ref().map(|p| p.attempt),
+            );
         }
     }
-    if out
-        .metadata
-        .as_ref()
-        .and_then(|m| m.get("status"))
-        .and_then(|v| v.as_str())
-        == Some("completed")
-        && auto_continues > 0
-    {
+    if out_status(&out) == Some("completed") && auto_continues > 0 {
         let _ = crate::agent::worker_events::append(
             &dir,
             &crate::agent::worker_events::Event {
@@ -999,13 +1003,7 @@ pub(super) async fn finalize_run(
         );
     }
 
-    let status = out
-        .metadata
-        .as_ref()
-        .and_then(|m| m.get("status"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("failed")
-        .to_string();
+    let status = out_status(&out).unwrap_or("failed").to_string();
     let state = match status.as_str() {
         "completed" => AgentState::Completed,
         "limit_reached" => AgentState::LimitReached,

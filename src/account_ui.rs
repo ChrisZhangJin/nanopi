@@ -258,14 +258,23 @@ pub fn model_lines(
     lines
 }
 
-pub fn import_lines(home: &Path, dry_run: bool) -> (Vec<String>, bool) {
+/// Run the legacy-profile migration and return `(notes, errors)` as
+/// user-facing lines. When there is nothing to report, the notes hold the
+/// single "No legacy profiles to migrate." line. Callers choose where the
+/// errors go (stdout for `account import`, stderr for `nanopi migrate`).
+pub fn migrate_lines(home: &Path, dry_run: bool) -> (Vec<String>, Vec<String>) {
     let report = crate::migration::migrate_in(home, dry_run);
-    let ok = report.errors.is_empty();
-    let mut lines = report.notes;
-    lines.extend(report.errors);
-    if lines.is_empty() {
-        lines.push("No legacy profiles to migrate.".into());
+    let mut notes = report.notes;
+    if notes.is_empty() && report.errors.is_empty() {
+        notes.push("No legacy profiles to migrate.".into());
     }
+    (notes, report.errors)
+}
+
+pub fn import_lines(home: &Path, dry_run: bool) -> (Vec<String>, bool) {
+    let (mut lines, errors) = migrate_lines(home, dry_run);
+    let ok = errors.is_empty();
+    lines.extend(errors);
     (lines, ok)
 }
 

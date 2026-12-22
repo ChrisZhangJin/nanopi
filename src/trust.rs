@@ -18,6 +18,11 @@ pub enum TrustStatus {
     NoProjectResources,
 }
 
+/// Whether the project at `cwd` is trusted on disk (persisted decision).
+pub fn is_trusted(cwd: &Path) -> bool {
+    matches!(check_trust_status(cwd), TrustStatus::AlreadyTrusted)
+}
+
 /// Check trust status for a cwd. Does NOT prompt — returns what to do.
 pub fn check_trust_status(cwd: &Path) -> TrustStatus {
     let project_nanopi = cwd.join(".nanopi");

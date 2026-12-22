@@ -1636,5 +1636,12 @@ pub fn global() -> Option<Arc<AgentRegistry>> {
     GLOBAL.get().cloned()
 }
 
+/// Kill every agent child of the process-wide registry, if one exists.
+pub fn kill_all_global() {
+    if let Some(reg) = global() {
+        reg.kill_all();
+    }
+}
+
 #[cfg(test)]
 mod tests;

@@ -339,7 +339,16 @@ fn vision_by_name(m: &str) -> bool {
 /// SKU: `glm-4v`, `glm-4.6v-flash`, `glm-4-6v`, `glm-5v-turbo`. The
 /// version is consumed as digits/`.`/`-`, so text models such as
 /// `glm-4.7-flash` (→ `flash`) and `glm-4-flash` (→ `flash`) don't match.
+///
+/// `glm-5.3-flash` and its `flashx` / `flashx-legal` variants are the
+/// exception: they match by prefix. Z.ai documents GLM-5.3-Flash and
+/// FlashX as natively multimodal (image input via `image_url` content
+/// parts), so the `v` marker doesn't appear in their ids. Plain
+/// `glm-5.3`, `glm-5.4` and `glm-4.7-flash` are not treated as vision.
 fn glm_vision(m: &str) -> bool {
+    if m.starts_with("glm-5.3-flash") {
+        return true;
+    }
     let Some(rest) = m.strip_prefix("glm-") else {
         return false;
     };

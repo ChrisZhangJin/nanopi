@@ -436,6 +436,14 @@ pub(super) fn failure_diag(out: &ToolOutput) -> crate::provider::Diagnostic {
         .unwrap_or_default()
 }
 
+/// Wire name of an `ErrorKind` (its serde form), `"other"` if it has none.
+pub(super) fn error_kind_name(kind: ErrorKind) -> String {
+    serde_json::to_value(kind)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_else(|| "other".into())
+}
+
 /// Fixed category text for a transient failure kind (no provider text).
 pub(super) fn transient_category(kind: ErrorKind) -> String {
     match kind {
