@@ -545,3 +545,42 @@ fn a_tool_result_does_not_merge_into_a_plain_user_message() {
     assert_eq!(msgs[0]["content"], "hello");
     assert_eq!(msgs[1]["content"][0]["type"], "tool_result");
 }
+
+/// The account's `vision` override wins over the model-name answer.
+#[test]
+fn account_vision_overrides_model_rule() {
+    use crate::agent::context::{Context, ContextMessage};
+    let ctx = Context {
+        messages: vec![ContextMessage::Tool {
+            tool_call_id: "t1".into(),
+            content: "read x.png".into(),
+            is_error: false,
+            images: vec![crate::tool::ImageAttachment {
+                media_type: "image/png".into(),
+                data_base64: "aGVsbG8=".into(),
+            }],
+        }],
+        ..Default::default()
+    };
+    for (model, vision, sent) in [
+        ("acme-mystery-model-1", None, false),
+        ("acme-mystery-model-1", Some(true), true),
+        ("claude-opus-4-5", None, true),
+        ("claude-opus-4-5", Some(false), false),
+    ] {
+        let body = AnthropicProvider::new("http://x", "k", model)
+            .with_vision(vision)
+            .wire_body(&ctx)
+            .to_string();
+        assert_eq!(
+            body.contains("aGVsbG8="),
+            sent,
+            "{model} {vision:?}: {body}"
+        );
+        assert_eq!(
+            body.contains("does not support vision"),
+            !sent,
+            "{model} {vision:?}: {body}"
+        );
+    }
+}

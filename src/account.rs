@@ -182,6 +182,10 @@ pub struct ModelSettings {
     /// ceiling: `hard` also takes easy/medium). Unset = `hard`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_difficulty: Option<crate::agent::difficulty::Difficulty>,
+    /// Manual image-input override from the `/account` panel; unset =
+    /// automatic (`agent::thinking::supports_vision`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vision: Option<bool>,
 }
 
 impl ModelSettings {
@@ -211,6 +215,7 @@ impl ModelSettings {
             && self.price_out.is_none()
             && self.price_cache_in.is_none()
             && self.max_difficulty() == crate::agent::difficulty::Difficulty::Hard
+            && self.vision.is_none()
     }
     fn validate(&self) -> Result<(), String> {
         if !BALANCE_PERIODS.contains(&self.period()) {
@@ -396,6 +401,21 @@ pub fn prompt_cache_override(home: Option<&Path>, account_id: &str) -> Option<bo
         .accounts()
         .get(account_id)?
         .prompt_cache
+}
+
+/// The manual `vision` override of `model` under the named account in
+/// `home`, if any; same "auto" cases as [`prompt_cache_override`].
+pub fn vision_override(home: Option<&Path>, account_id: &str, model: &str) -> Option<bool> {
+    let home = home?;
+    if account_id.is_empty() || account_id.starts_with('@') {
+        return None;
+    }
+    AccountStore::load_in(home)
+        .ok()?
+        .accounts()
+        .get(account_id)?
+        .model_settings(model)?
+        .vision
 }
 
 pub(crate) fn localhost(url: &url::Url) -> bool {
@@ -1071,12 +1091,37 @@ impl AccountStore {
         max: crate::agent::difficulty::Difficulty,
     ) -> Result<(), String> {
         use crate::agent::difficulty::Difficulty;
-        use toml_edit::{Item, Table, Value};
+        let value = (max != Difficulty::Hard).then(|| toml_edit::Value::from(max.as_str()));
+        Self::set_model_key(home, id, model, "max_difficulty", value)
+    }
+
+    /// Set the manual `vision` override of
+    /// `[accounts.<id>.models."<model>"]`; `None` removes it (automatic).
+    pub fn set_model_vision(
+        home: &Path,
+        id: &str,
+        model: &str,
+        vision: Option<bool>,
+    ) -> Result<(), String> {
+        let value = vision.map(toml_edit::Value::from);
+        Self::set_model_key(home, id, model, "vision", value)
+    }
+
+    /// Write (`Some`) or remove (`None`, dropping tables left empty) one
+    /// key of a model table. Other keys are kept.
+    fn set_model_key(
+        home: &Path,
+        id: &str,
+        model: &str,
+        key: &str,
+        value: Option<toml_edit::Value>,
+    ) -> Result<(), String> {
+        use toml_edit::{Item, Table};
         validate_id(id)?;
         if model.trim().is_empty() || model.chars().any(char::is_control) {
             return Err("expected a model id".into());
         }
-        let clear = max == Difficulty::Hard;
+        let clear = value.is_none();
         Self::edit_in(home, |doc| {
             let account = doc
                 .get_mut("accounts")
@@ -1106,8 +1151,7 @@ impl AccountStore {
                 .get_mut(model)
                 .and_then(Item::as_table_like_mut)
                 .ok_or("invalid model table")?;
-            let value = (!clear).then(|| Value::from(max.as_str()));
-            set_toml_key(entry, "max_difficulty", Some(value));
+            set_toml_key(entry, key, Some(value.clone()));
             if entry.is_empty() {
                 models.remove(model);
             }

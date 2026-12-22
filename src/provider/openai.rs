@@ -268,6 +268,9 @@ pub struct OpenAiProvider {
     /// Account override for Claude prompt-cache breakpoints; `None` =
     /// by model (`provider::prompt_cache_enabled`).
     pub prompt_cache: Option<bool>,
+    /// Account override for image input; `None` = by model
+    /// (`agent::thinking::supports_vision`).
+    pub vision: Option<bool>,
     observed_prefix: crate::agent::provider_prefix::ObservedPrefix,
 }
 
@@ -290,6 +293,7 @@ impl OpenAiProvider {
             vendor: None,
             split_inline_think: true,
             prompt_cache: None,
+            vision: None,
             observed_prefix: Default::default(),
         }
     }
@@ -304,6 +308,12 @@ impl OpenAiProvider {
     /// — it's already on by default from `new()`.
     pub fn with_vendor(mut self, vendor: Box<dyn crate::vendor::Vendor>) -> Self {
         self.vendor = Some(vendor);
+        self
+    }
+
+    /// Account override for image input (`None` = by model).
+    pub fn with_vision(mut self, vision: Option<bool>) -> Self {
+        self.vision = vision;
         self
     }
 
@@ -388,13 +398,25 @@ struct WireToolFunction {
     parameters: Value,
 }
 
+#[cfg(test)]
+fn build_request<'a>(ctx: &'a Context, model: &'a str, cache: bool) -> WireRequest<'a> {
+    build_request_with(ctx, model, cache, None)
+}
+
 /// Translate a `Context` into the wire-format OpenAI request body.
 ///
 /// `cache` adds the three Claude prompt-cache breakpoints
 /// (docs/design/claude-prompt-cache.md §4.1): the last tool, the end of
 /// the system prompt (sent as a text part), and the last message. With
 /// `cache` off the body is exactly what it was before breakpoints.
-fn build_request<'a>(ctx: &'a Context, model: &'a str, cache: bool) -> WireRequest<'a> {
+///
+/// `vision` is the account's image-input override (`None` = by model).
+fn build_request_with<'a>(
+    ctx: &'a Context,
+    model: &'a str,
+    cache: bool,
+    vision: Option<bool>,
+) -> WireRequest<'a> {
     let mut messages: Vec<WireMessage> = Vec::new();
 
     // OpenAI puts system in the messages array as role:system.
@@ -479,7 +501,8 @@ fn build_request<'a>(ctx: &'a Context, model: &'a str, cache: bool) -> WireReque
                 // is the same trick most OpenAI-compatible gateways
                 // use to route vision to the underlying model.
                 let has_images = !images.is_empty();
-                let vision_ok = crate::agent::thinking::supports_vision(model);
+                let vision_ok =
+                    vision.unwrap_or_else(|| crate::agent::thinking::supports_vision(model));
                 let payload = if !has_images {
                     content.clone()
                 } else if vision_ok {
@@ -592,7 +615,7 @@ impl OpenAiProvider {
     /// asserts the base is unchanged. NOT sent anywhere by this method.
     pub fn wire_body(&self, ctx: &Context) -> serde_json::Value {
         let cache = crate::provider::prompt_cache_enabled(&self.model, self.prompt_cache);
-        let body_wire = build_request(ctx, &self.model, cache);
+        let body_wire = build_request_with(ctx, &self.model, cache, self.vision);
         let mut body = serde_json::to_value(&body_wire).unwrap_or(serde_json::Value::Null);
         if let (Some(vendor), Some(level)) = (self.vendor.as_deref(), ctx.thinking) {
             if vendor.supports_thinking(&self.model) {

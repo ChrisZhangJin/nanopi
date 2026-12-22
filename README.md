@@ -514,10 +514,21 @@ written to `accounts.toml` at once.
 | Tab | Shows | Keys |
 |---|---|---|
 | **Settings** | Account switch and balance | Space toggles the account; Enter confirms it is already saved and returns to the list; ↑↓ changes the account |
-| **Models** | Chat models only, with switch, limit, period and usage | ↑↓ model; Space toggles; Enter edits the quota (`20M`, `500k`, `0` = unlimited), Tab cycles the period, Enter saves, Esc cancels |
+| **Models** | Chat models only, with switch, limit, period and usage | ↑↓ model; Space toggles; Enter edits the quota (`20M`, `500k`, `0` = unlimited), Tab cycles the period, Enter saves, Esc cancels. An expanded model has a **Vision** row: Space/Enter/→ cycles automatic → on → off |
 | **Stats** | Per model: calls, success rate, avg/p50/p90 response time, time to first byte, retries, tokens this period and in total, task success and samples | ↑↓ scroll; narrow terminals drop columns |
 
 If a save fails, the edit stays open; fix it and press Enter again.
+
+**Vision** decides whether images (e.g. from the `read` tool) are sent to a
+model or replaced with a "model does not support vision" note. The row shows
+`Vision: yes|no` and its source: `models.json` (the bundled catalogue or your
+`~/.nanopi/models.json`), `name rule` (guessed from the model name) or `manual`.
+A manual choice is saved per account and model, and wins over both:
+
+```toml
+[accounts.office.models."glm-5.3-flash"]
+vision = true   # remove the key for automatic
+```
 
 ### Worker routing
 

@@ -47,6 +47,9 @@ pub struct AnthropicProvider {
     /// Account override for Claude prompt-cache breakpoints; `None` =
     /// by model (`provider::prompt_cache_enabled`).
     pub prompt_cache: Option<bool>,
+    /// Account override for image input; `None` = by model
+    /// (`agent::thinking::supports_vision`).
+    pub vision: Option<bool>,
     observed_prefix: crate::agent::provider_prefix::ObservedPrefix,
 }
 
@@ -77,12 +80,19 @@ impl AnthropicProvider {
             idle_timeout: crate::provider::sse::stream_idle_timeout(),
             vendor: None,
             prompt_cache: None,
+            vision: None,
             observed_prefix: Default::default(),
         }
     }
 
     pub(crate) fn with_client(mut self, client: reqwest::Client) -> Self {
         self.client = client;
+        self
+    }
+
+    /// Account override for image input (`None` = by model).
+    pub fn with_vision(mut self, vision: Option<bool>) -> Self {
+        self.vision = vision;
         self
     }
 
@@ -101,7 +111,7 @@ impl AnthropicProvider {
     /// Final JSON sent to the Messages endpoint.
     pub(crate) fn request_body(&self, ctx: &Context) -> Value {
         let cache = crate::provider::prompt_cache_enabled(&self.model, self.prompt_cache);
-        let mut body = build_request(ctx, &self.model, cache);
+        let mut body = build_request_with(ctx, &self.model, cache, self.vision);
         let Some(vendor) = self.vendor.as_deref() else {
             return body;
         };
@@ -136,6 +146,17 @@ impl AnthropicProvider {
 /// prompt (sent as one text block), and the last block of the last
 /// message. With `cache` off the body is unchanged.
 pub fn build_request<'a>(ctx: &'a Context, model: &'a str, cache: bool) -> serde_json::Value {
+    build_request_with(ctx, model, cache, None)
+}
+
+/// [`build_request`] with the account's image-input override (`None` = by
+/// model).
+fn build_request_with<'a>(
+    ctx: &'a Context,
+    model: &'a str,
+    cache: bool,
+    vision: Option<bool>,
+) -> serde_json::Value {
     use serde_json::json;
 
     let mut messages: Vec<serde_json::Value> = Vec::new();
@@ -192,7 +213,8 @@ pub fn build_request<'a>(ctx: &'a Context, model: &'a str, cache: bool) -> serde
                 // blocks so vision models see the picture. See
                 // packages/ai/src/api/anthropic-messages.ts:137-151 for
                 // the source shape.
-                let vision_ok = crate::agent::thinking::supports_vision(model);
+                let vision_ok =
+                    vision.unwrap_or_else(|| crate::agent::thinking::supports_vision(model));
                 let has_images = !images.is_empty();
                 let tool_result_content: serde_json::Value = if !has_images {
                     // Text-only path — cheapest wire.

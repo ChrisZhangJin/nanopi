@@ -494,7 +494,8 @@ pub(crate) fn cache_marker() -> serde_json::Value {
 /// for the inline `<think>…</think>` splitter (`provider::think_tags`),
 /// which is on by default for every OpenAI-wire vendor. `None` leaves
 /// the default on; `Some(_)` is final. `prompt_cache` is the account's
-/// override for `prompt_cache_enabled` (`None` = by model). Only meaningful for the
+/// override for `prompt_cache_enabled` (`None` = by model), `vision` its
+/// per-model image-input override. Only meaningful for the
 /// OpenAI-compat transport; ignored for Anthropic (which already gets
 /// reasoning via its own `thinking` block).
 pub fn build(
@@ -505,6 +506,7 @@ pub fn build(
     vendor: Option<Box<dyn crate::vendor::Vendor>>,
     inline_think_tags: Option<bool>,
     prompt_cache: Option<bool>,
+    vision: Option<bool>,
 ) -> Box<dyn Provider> {
     // Every provider is wrapped, so each request path (turns, compaction,
     // goal checks, summaries, Dream) applies the memory disclosure check.
@@ -517,6 +519,7 @@ pub fn build(
             vendor,
             inline_think_tags,
             prompt_cache,
+            vision,
             None,
         ),
         endpoint: base_url.to_string(),
@@ -551,6 +554,7 @@ pub(crate) fn build_pinned(
     ep: &crate::profile::Endpoint,
     vendor: Box<dyn crate::vendor::Vendor>,
     prompt_cache: Option<bool>,
+    vision: Option<bool>,
 ) -> Result<Box<dyn Provider>, reqwest::Error> {
     let client = crate::net::client_builder()
         .redirect(reqwest::redirect::Policy::none())
@@ -564,6 +568,7 @@ pub(crate) fn build_pinned(
             Some(vendor),
             ep.inline_think_tags,
             prompt_cache,
+            vision,
             Some(client),
         ),
         endpoint: ep.base_url.clone(),
@@ -578,13 +583,15 @@ fn build_unguarded(
     vendor: Option<Box<dyn crate::vendor::Vendor>>,
     inline_think_tags: Option<bool>,
     prompt_cache: Option<bool>,
+    vision: Option<bool>,
     client: Option<reqwest::Client>,
 ) -> Box<dyn Provider> {
     let effective = effective_kind(kind, vendor.as_deref(), base_url);
     match effective {
         ApiKind::Openai => {
             let p = openai::OpenAiProvider::new(base_url, api_key, model)
-                .with_prompt_cache(prompt_cache);
+                .with_prompt_cache(prompt_cache)
+                .with_vision(vision);
             let p = if let Some(c) = client {
                 p.with_client(c)
             } else {
@@ -602,7 +609,8 @@ fn build_unguarded(
         }
         ApiKind::Anthropic => {
             let p = anthropic::AnthropicProvider::new(base_url, api_key, model)
-                .with_prompt_cache(prompt_cache);
+                .with_prompt_cache(prompt_cache)
+                .with_vision(vision);
             let p = if let Some(c) = client {
                 p.with_client(c)
             } else {

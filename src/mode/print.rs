@@ -217,6 +217,14 @@ pub async fn run_print_mode(
         crate::paths::nanopi_home().as_deref(),
         child.account.as_deref().unwrap_or(""),
     );
+    // The account's per-model `vision` override (`None` = by model).
+    let vision_for = |model: &str| {
+        crate::account::vision_override(
+            crate::paths::nanopi_home().as_deref(),
+            child.account.as_deref().unwrap_or(""),
+            model,
+        )
+    };
     let vendor = crate::vendor::pick_vendor(cfg_provider.as_deref(), Some(base_url), model);
     let provider = if child.routed_child {
         let ep = crate::account::ResolvedEndpoint {
@@ -234,6 +242,7 @@ pub async fn run_print_mode(
             &ep,
             vendor,
             prompt_cache,
+            vision_for(model),
         )?
     } else {
         crate::provider::build(
@@ -244,6 +253,7 @@ pub async fn run_print_mode(
             Some(vendor),
             inline_think_tags,
             prompt_cache,
+            vision_for(model),
         )
     };
     let provider = crate::provider::latency::wrap(
@@ -535,6 +545,7 @@ pub async fn run_print_mode(
                         )),
                         inline_think_tags,
                         prompt_cache,
+                        vision_for(&eval_model),
                     );
                     let evaluator = crate::provider::latency::wrap(
                         evaluator,
@@ -601,6 +612,7 @@ pub async fn run_print_mode(
             )),
             inline_think_tags,
             prompt_cache,
+            vision_for(&eval_model),
         );
         crate::provider::latency::wrap(
             provider,

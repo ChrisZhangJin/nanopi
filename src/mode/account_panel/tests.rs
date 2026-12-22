@@ -372,6 +372,7 @@ fn model_tree_follows_visible_rows_and_backs_out_one_level() {
         "Quota:",
         "Price:",
         "Difficulty:",
+        "Vision:",
         "Tags:",
         &second,
     ] {
@@ -382,6 +383,7 @@ fn model_tree_follows_visible_rows_and_backs_out_one_level() {
     assert_eq!(p.expanded_models.len(), 2);
     for text in [
         "Tags:",
+        "Vision:",
         "Difficulty:",
         "Price:",
         "Quota:",
@@ -685,6 +687,7 @@ fn model_tags_are_added_saved_and_removed() {
     p.handle_key(key(KeyCode::Down));
     p.handle_key(key(KeyCode::Down));
     p.handle_key(key(KeyCode::Down)); // Difficulty
+    p.handle_key(key(KeyCode::Down)); // Vision
     p.handle_key(key(KeyCode::Down)); // Tags
     p.handle_key(key(KeyCode::Right));
     assert!(p.tag_edit.is_some());
@@ -757,6 +760,48 @@ fn difficulty_row_cycles_and_saves_account_ceiling() {
     assert_eq!(p.handle_key(key(KeyCode::Right)), PanelEvent::Changed);
     assert_eq!(p.models[0].max_difficulty, Difficulty::Hard);
     assert!(!file(&dir).contains("max_difficulty"));
+}
+
+#[test]
+fn vision_row_cycles_auto_on_off_and_saves_at_once() {
+    let (dir, mut p) = fixture();
+    typ(&mut p, "2");
+    p.handle_key(key(KeyCode::Right));
+    let model = p.models[0].id.clone();
+    p.handle_key(key(KeyCode::Enter));
+    for _ in 0..5 {
+        p.handle_key(key(KeyCode::Down));
+    }
+    assert_eq!(p.model_setting, Some(ModelSetting::Vision));
+    let auto = (p.models[0].vision, p.models[0].vision_source);
+    assert_ne!(auto.1, VisionSource::Manual);
+    let auto_line = format!("Vision: {}  ({})", yes_no(auto.0), auto.1);
+    assert!(render(&p, 100, 16).contains(&auto_line), "{auto_line}");
+    let stored = || crate::account::vision_override(Some(dir.path()), "office", &model);
+
+    assert_eq!(p.handle_key(key(KeyCode::Char(' '))), PanelEvent::Changed);
+    assert_eq!(stored(), Some(true));
+    assert!(p.vision_changed);
+    assert!(render(&p, 100, 16).contains("Vision: yes  (manual)"));
+    assert_eq!(p.handle_key(key(KeyCode::Enter)), PanelEvent::Changed);
+    assert_eq!(stored(), Some(false));
+    assert!(render(&p, 100, 16).contains("Vision: no  (manual)"));
+    assert_eq!(p.handle_key(key(KeyCode::Right)), PanelEvent::Changed);
+    assert_eq!(stored(), None);
+    assert_eq!((p.models[0].vision, p.models[0].vision_source), auto);
+    assert!(!file(&dir).contains("vision"));
+}
+
+#[test]
+fn vision_source_is_the_catalogue_when_it_has_a_flag_else_the_name_rule() {
+    assert_eq!(
+        auto_vision("claude-opus-4-5"),
+        (true, VisionSource::Catalogue)
+    );
+    assert_eq!(
+        auto_vision("acme-mystery-model-1"),
+        (false, VisionSource::Name)
+    );
 }
 
 /// A fixture home with an `office` account and a `work` profile that
@@ -923,6 +968,7 @@ fn narrow_lists_render_the_tree_without_panic() {
     p.handle_key(key(KeyCode::Down));
     p.handle_key(key(KeyCode::Down));
     p.handle_key(key(KeyCode::Down)); // Difficulty
+    p.handle_key(key(KeyCode::Down)); // Vision
     p.handle_key(key(KeyCode::Down)); // Tags
     for w in [8u16, 10, 16, 24, 34, 48, 80, 200] {
         let text = render(&p, w, 24);
@@ -943,7 +989,8 @@ fn narrow_lists_render_the_tree_without_panic() {
                 || text.contains("period")
                 || text.contains("unlimited")
                 || text.contains("USD/Mtok")
-                || text.contains("Difficulty:"),
+                || text.contains("Difficulty:")
+                || text.contains("Vision:"),
             "{text}",
         );
     }
@@ -972,6 +1019,7 @@ fn tag_edit_filters_history_and_never_creates() {
     p.handle_key(key(KeyCode::Down)); // Quota
     p.handle_key(key(KeyCode::Down)); // Price
     p.handle_key(key(KeyCode::Down)); // Difficulty
+    p.handle_key(key(KeyCode::Down)); // Vision
     p.handle_key(key(KeyCode::Down)); // Tags
     p.handle_key(key(KeyCode::Right)); // open the tag editor
     let candidates = |p: &AccountPanel| p.tag_edit.as_ref().unwrap().candidates.clone();
@@ -1050,6 +1098,7 @@ fn non_history_tag_of_one_model_cannot_be_added_to_another() {
     p.handle_key(key(KeyCode::Down)); // Quota
     p.handle_key(key(KeyCode::Down)); // Price
     p.handle_key(key(KeyCode::Down)); // Difficulty
+    p.handle_key(key(KeyCode::Down)); // Vision
     p.handle_key(key(KeyCode::Down)); // Tags
     p.handle_key(key(KeyCode::Right)); // open the tag editor
     assert_eq!(
@@ -1101,6 +1150,7 @@ fn non_history_configured_tags_are_kept_and_removable() {
     p.handle_key(key(KeyCode::Down)); // Quota
     p.handle_key(key(KeyCode::Down)); // Price
     p.handle_key(key(KeyCode::Down)); // Difficulty
+    p.handle_key(key(KeyCode::Down)); // Vision
     p.handle_key(key(KeyCode::Down)); // Tags
     p.handle_key(key(KeyCode::Right)); // open the tag editor
     let candidates = p.tag_edit.as_ref().unwrap().candidates.clone();

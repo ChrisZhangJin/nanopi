@@ -163,7 +163,16 @@ fn from_config_opt_preserves_unset_and_rejects_typos() {
 #[test]
 fn vendor_transport_wins_when_config_is_silent() {
     let v: Box<dyn crate::vendor::Vendor> = Box::new(crate::vendor::MinimaxVendor);
-    let p = build(None, "https://x", "k", "minimax-M3", Some(v), None, None);
+    let p = build(
+        None,
+        "https://x",
+        "k",
+        "minimax-M3",
+        Some(v),
+        None,
+        None,
+        None,
+    );
     assert_eq!(p.id(), "anthropic");
 
     // Vendor agrees with config → no surprise, still Anthropic.
@@ -176,11 +185,12 @@ fn vendor_transport_wins_when_config_is_silent() {
         Some(v),
         None,
         None,
+        None,
     );
     assert_eq!(p.id(), "anthropic");
 
     // No vendor, no config → OpenAI-compat default.
-    let p = build(None, "https://x", "k", "gpt-4o", None, None, None);
+    let p = build(None, "https://x", "k", "gpt-4o", None, None, None, None);
     assert_eq!(p.id(), "openai");
 }
 
@@ -201,6 +211,7 @@ fn explicit_api_kind_survives_the_vendor_sniff() {
         Some(v),
         None,
         None,
+        None,
     );
     assert_eq!(p.id(), "anthropic");
 }
@@ -215,14 +226,14 @@ fn anthropic_surface_url_switches_transport_without_config() {
         "https://token-plan-sgp.xiaomimimo.com/anthropic/",
     ] {
         let v = crate::vendor::pick_vendor(None, Some(base), "mimo-v2.5-pro");
-        let p = build(None, base, "k", "mimo-v2.5-pro", Some(v), None, None);
+        let p = build(None, base, "k", "mimo-v2.5-pro", Some(v), None, None, None);
         assert_eq!(p.id(), "anthropic", "{base} should route Anthropic-native");
     }
 
     // The OpenAI-compat surface on the same host stays OpenAI.
     let base = "https://token-plan-cn.xiaomimimo.com/v1";
     let v = crate::vendor::pick_vendor(None, Some(base), "mimo-v2.5-pro");
-    let p = build(None, base, "k", "mimo-v2.5-pro", Some(v), None, None);
+    let p = build(None, base, "k", "mimo-v2.5-pro", Some(v), None, None, None);
     assert_eq!(p.id(), "openai");
 }
 
@@ -238,6 +249,7 @@ fn explicit_openai_overrides_anthropic_surface_url() {
         "k",
         "mimo-v2.5",
         Some(v),
+        None,
         None,
         None,
     );

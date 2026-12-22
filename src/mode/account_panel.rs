@@ -80,6 +80,48 @@ pub(crate) struct ModelRow {
     /// The account-level difficulty ceiling (unset = Hard). A profile's
     /// `[workers.max_difficulty]` can only narrow it and is not shown here.
     pub max_difficulty: Difficulty,
+    /// Effective image-input support and where the answer came from.
+    pub vision: bool,
+    pub vision_source: VisionSource,
+}
+
+/// Source of a model row's vision answer, strongest first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VisionSource {
+    /// `vision = …` in `accounts.toml`.
+    Manual,
+    /// The `models.json` catalogue (bundled or the user's).
+    Catalogue,
+    /// The model-name rule.
+    Name,
+}
+
+impl std::fmt::Display for VisionSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Manual => "manual",
+            Self::Catalogue => "models.json",
+            Self::Name => "name rule",
+        })
+    }
+}
+
+/// The vision answer without a manual override.
+fn auto_vision(model: &str) -> (bool, VisionSource) {
+    let listed = crate::models::lookup(model).and_then(|m| m.metadata.vision);
+    let source = match listed {
+        Some(_) => VisionSource::Catalogue,
+        None => VisionSource::Name,
+    };
+    (crate::agent::thinking::supports_vision(model), source)
+}
+
+fn yes_no(on: bool) -> &'static str {
+    if on {
+        "yes"
+    } else {
+        "no"
+    }
 }
 
 /// Preference-tag edit of one model row: type a tag or pick a known
@@ -120,6 +162,7 @@ enum ModelSetting {
     Price,
     Tags,
     Difficulty,
+    Vision,
 }
 
 /// Green dots for a difficulty ceiling: Hard 3, Medium 2, Easy 1.
@@ -168,6 +211,9 @@ pub(crate) struct AccountPanel {
     /// opens or the account changes; `Err` = store unavailable.
     pub(crate) stats: Option<Result<Vec<StatsRow>, String>>,
     pub(crate) stats_scroll: usize,
+    /// A vision override was saved; the TUI takes this to rebuild the
+    /// session provider.
+    pub(crate) vision_changed: bool,
 }
 
 /// One model's figures on the Stats tab (the last row is the account
@@ -488,6 +534,7 @@ impl AccountPanel {
             price_edit: None,
             error: None,
             note: None,
+            vision_changed: false,
             stats: None,
             stats_scroll: 0,
         };
@@ -629,7 +676,13 @@ impl AccountPanel {
                     .and_then(|db| db.usage_since_model(&id, &m, &since).ok())
                     .map_or(0, |t| t.input.saturating_add(t.output));
                 let price = self.price_for(&id, &m);
+                let (vision, vision_source) = match s.vision {
+                    Some(v) => (v, VisionSource::Manual),
+                    None => auto_vision(&m),
+                };
                 ModelRow {
+                    vision,
+                    vision_source,
                     enabled: s.is_enabled(),
                     token_limit: s.token_limit(),
                     period: s.period().to_owned(),
@@ -751,9 +804,38 @@ impl AccountPanel {
         self.saved(r, note)
     }
 
+    /// Cycle the selected model's vision override (auto → on → off →
+    /// auto) and save it at once.
+    fn cycle_vision(&mut self) -> PanelEvent {
+        let (Some(id), Some(m)) = (
+            self.selected_id().map(str::to_owned),
+            self.models.get(self.model_cursor),
+        ) else {
+            return PanelEvent::None;
+        };
+        let next = match (m.vision_source, m.vision) {
+            (VisionSource::Manual, true) => Some(false),
+            (VisionSource::Manual, false) => None,
+            _ => Some(true),
+        };
+        let model = m.id.clone();
+        let r = AccountStore::set_model_vision(&self.home, &id, &model, next);
+        self.vision_changed |= r.is_ok();
+        let note = match next {
+            Some(on) => format!("{model}: vision {} (manual)", if on { "on" } else { "off" }),
+            None => {
+                let (on, source) = auto_vision(&model);
+                format!("{model}: vision automatic ({source}: {})", yes_no(on))
+            }
+        };
+        self.saved(r, note)
+    }
+
     fn toggle_model(&mut self) -> PanelEvent {
-        if self.model_setting == Some(ModelSetting::Difficulty) {
-            return self.cycle_difficulty();
+        match self.model_setting {
+            Some(ModelSetting::Difficulty) => return self.cycle_difficulty(),
+            Some(ModelSetting::Vision) => return self.cycle_vision(),
+            _ => {}
         }
         let (Some(id), Some(m)) = (
             self.selected_id().map(str::to_owned),
@@ -1019,7 +1101,7 @@ impl AccountPanel {
     }
 
     fn move_model_cursor(&mut self, down: bool) {
-        use ModelSetting::{Difficulty, OnOff, Price, Quota, Tags};
+        use ModelSetting::{Difficulty, OnOff, Price, Quota, Tags, Vision};
         let expanded = self
             .models
             .get(self.model_cursor)
@@ -1029,12 +1111,14 @@ impl AccountPanel {
             (true, Some(OnOff)) => self.model_setting = Some(Quota),
             (true, Some(Quota)) => self.model_setting = Some(Price),
             (true, Some(Price)) => self.model_setting = Some(Difficulty),
-            (true, Some(Difficulty)) => self.model_setting = Some(Tags),
+            (true, Some(Difficulty)) => self.model_setting = Some(Vision),
+            (true, Some(Vision)) => self.model_setting = Some(Tags),
             (true, _) if self.model_cursor + 1 < self.models.len() => {
                 self.model_cursor += 1;
                 self.model_setting = None;
             }
-            (false, Some(Tags)) => self.model_setting = Some(Difficulty),
+            (false, Some(Tags)) => self.model_setting = Some(Vision),
+            (false, Some(Vision)) => self.model_setting = Some(Difficulty),
             (false, Some(Difficulty)) => self.model_setting = Some(Price),
             (false, Some(Price)) => self.model_setting = Some(Quota),
             (false, Some(Quota)) => self.model_setting = Some(OnOff),
@@ -1062,9 +1146,9 @@ impl AccountPanel {
             // confirms, it does not flip back), so the row itself has no
             // sub-editor.
             Some(ModelSetting::OnOff) => {}
-            // The Difficulty row has no sub-editor either: Enter/→ cycle
-            // and save at once, like Space (see `handle_key`).
-            Some(ModelSetting::Difficulty) => {}
+            // The Difficulty and Vision rows have no sub-editor either:
+            // Enter/→ cycle and save at once, like Space (see `handle_key`).
+            Some(ModelSetting::Difficulty | ModelSetting::Vision) => {}
             Some(ModelSetting::Quota) => {
                 self.edit = Some(ModelEdit {
                     model: m.id.clone(),
@@ -1173,8 +1257,10 @@ impl AccountPanel {
         if (self.focus, self.tab) == (Focus::Content, Tab::Models) {
             match k.code {
                 KeyCode::Enter | KeyCode::Right => {
-                    if self.model_setting == Some(ModelSetting::Difficulty) {
-                        return self.cycle_difficulty();
+                    match self.model_setting {
+                        Some(ModelSetting::Difficulty) => return self.cycle_difficulty(),
+                        Some(ModelSetting::Vision) => return self.cycle_vision(),
+                        _ => {}
                     }
                     self.open_model_row();
                     return PanelEvent::None;
@@ -1294,6 +1380,8 @@ impl AccountPanel {
             (Focus::Content, Tab::Models) => {
                 if self.model_setting == Some(ModelSetting::Difficulty) {
                     "↑↓ rows · Space/Enter/→ cycle max difficulty (saved at once) · ←/Esc model · Tab/1/2/3 tab"
+                } else if self.model_setting == Some(ModelSetting::Vision) {
+                    "↑↓ rows · Space/Enter/→ cycle vision auto/on/off (saved at once) · ←/Esc model · Tab/1/2/3 tab"
                 } else if self.model_setting.is_some() {
                     "↑↓ rows · Space toggle (saved at once) · →/Enter edit · ←/Esc model · Tab/1/2/3 tab"
                 } else if self.models.get(self.model_cursor).is_some_and(|m| self.expanded_models.contains(&m.id)) {
@@ -1691,6 +1779,14 @@ impl AccountPanel {
                     ),
                     Span::raw(format!(" {}", difficulty_label(m.max_difficulty))),
                     Span::styled("  (hardest task it takes)", dim()),
+                ],
+            );
+            setting_line(
+                ModelSetting::Vision,
+                vec![
+                    Span::raw("  Vision: "),
+                    Span::styled(yes_no(m.vision), edit_style),
+                    Span::styled(format!("  ({})", m.vision_source), dim()),
                 ],
             );
             let current = if m.tags.is_empty() {

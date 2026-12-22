@@ -971,6 +971,7 @@ pub async fn run_tui_mode(
         )),
         inline_think_tags,
         crate::account::prompt_cache_override(crate::paths::nanopi_home().as_deref(), &account_id),
+        crate::account::vision_override(crate::paths::nanopi_home().as_deref(), &account_id, model),
     );
     let provider =
         crate::provider::latency::wrap(provider, crate::paths::nanopi_home(), &account_id, model);
@@ -1478,6 +1479,9 @@ struct App {
     /// `/account` panel saved a change while the agent slot was busy:
     /// refresh worker routing on the next tick that can take the slot.
     account_routing_stale: bool,
+    /// `/account` changed a vision override: rebuild the session provider
+    /// together with that refresh.
+    account_vision_stale: bool,
     /// When Some, the fork picker (Esc double-tap) is open. Payload is
     /// `(source_session_path, entry_index_in_that_session)` — used to
     /// call `session::fork_session_at` on Enter. The source path may
@@ -1936,6 +1940,7 @@ impl App {
             model_picker: None,
             model_probe: None,
             account_routing_stale: false,
+            account_vision_stale: false,
             status: Status::Idle,
             session_id,
             model,

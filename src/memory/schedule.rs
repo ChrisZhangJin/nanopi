@@ -502,7 +502,8 @@ async fn run(store: &Store) -> Result<String> {
     }
     crate::profile::set_current(&s.profile);
     let prompt_cache = crate::account::prompt_cache_override(Some(&home(store)?), &ep.account_id);
-    let provider = crate::provider::build_pinned(kind, &ep, vendor, prompt_cache)?;
+    let vision = crate::account::vision_override(Some(&home(store)?), &ep.account_id, &ep.model);
+    let provider = crate::provider::build_pinned(kind, &ep, vendor, prompt_cache, vision)?;
     let provider =
         crate::provider::latency::wrap(provider, Some(home(store)?), &ep.account_id, &ep.model);
     match dream::run(

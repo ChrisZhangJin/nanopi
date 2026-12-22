@@ -305,6 +305,11 @@ pub(super) fn session_provider(
         Some(vendor),
         app.inline_think_tags,
         prompt_cache,
+        crate::account::vision_override(
+            crate::paths::nanopi_home().as_deref(),
+            &app.account_id,
+            model,
+        ),
     );
     crate::provider::latency::wrap(
         provider,

@@ -222,16 +222,19 @@ pub(super) async fn account_panel_event(
         }
         PanelEvent::Changed => {
             app.model_probe = None;
+            if let Some(p) = app.account_panel.as_mut() {
+                app.account_vision_stale |= std::mem::take(&mut p.vision_changed);
+            }
             // Never wait on the agent from a key press: a running turn or
             // compaction can hold the slot for minutes and the panel would
             // stop answering keys. The file is already saved; routing is
             // refreshed now if the slot is free, otherwise on a later tick.
             match agent.try_lock() {
-                Ok(mut g) => {
+                Ok(mut g) if g.is_some() || !app.account_vision_stale => {
                     app.account_routing_stale = false;
                     refresh_account_routing(app, g.as_mut());
                 }
-                Err(_) => app.account_routing_stale = true,
+                _ => app.account_routing_stale = true,
             }
         }
         PanelEvent::EditAccount(id) => {
@@ -259,7 +262,13 @@ pub(super) async fn account_panel_event(
     redraw(term, app)
 }
 
-pub(super) fn refresh_account_routing(app: &mut App, agent: Option<&mut Agent>) {
+pub(super) fn refresh_account_routing(app: &mut App, mut agent: Option<&mut Agent>) {
+    // The provider holds the vision override it was built with.
+    if let Some(a) = agent.as_deref_mut() {
+        if std::mem::take(&mut app.account_vision_stale) {
+            a.provider = session_provider(app, &a.base_url, &a.api_key, &a.model);
+        }
+    }
     retarget_worker_routing(app, agent, None);
 }
 

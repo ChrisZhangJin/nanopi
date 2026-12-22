@@ -347,6 +347,7 @@ fn build_interview_provider(
         Some(vendor),
         inline_think_tags,
         prompt_cache,
+        crate::account::vision_override(crate::paths::nanopi_home().as_deref(), account_id, model),
     );
     crate::provider::latency::wrap(provider, crate::paths::nanopi_home(), &account_id, model)
 }

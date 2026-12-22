@@ -377,6 +377,7 @@ fn set_model_settings_edits_and_prunes_default_tables() {
             price_out: None,
             price_cache_in: None,
             max_difficulty: None,
+            vision: None,
         }
     );
     // None leaves fields alone; defaults remove keys.
@@ -394,6 +395,7 @@ fn set_model_settings_edits_and_prunes_default_tables() {
             price_out: None,
             price_cache_in: None,
             max_difficulty: None,
+            vision: None,
         }
     );
     // All defaults: the model table (and the empty models table) disappear.
@@ -526,4 +528,35 @@ fn set_model_prices_writes_and_clears_the_cache_price() {
     assert!(
         AccountStore::set_model_prices(h.path(), "glm", m, Some((1.0, 1.0, Some(-1.0)))).is_err()
     );
+}
+
+/// `vision` is per account + model; absent (old files) means automatic, and
+/// setting/clearing it keeps the model's other keys.
+#[test]
+fn vision_override_parses_saves_and_clears() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = Some(dir.path());
+    std::fs::write(
+        dir.path().join("accounts.toml"),
+        "[accounts.a]\nbase_url = \"https://a.example/v1\"\nkey_env = \"A_KEY\"\n\n\
+         [accounts.a.models.\"glm-5.3-flash\"]\nenabled = false\n",
+    )
+    .unwrap();
+    assert_eq!(vision_override(h, "a", "glm-5.3-flash"), None);
+    for v in [true, false] {
+        AccountStore::set_model_vision(dir.path(), "a", "glm-5.3-flash", Some(v)).unwrap();
+        assert_eq!(vision_override(h, "a", "glm-5.3-flash"), Some(v));
+    }
+    assert_eq!(vision_override(h, "a", "other"), None);
+    assert_eq!(vision_override(h, "@default", "glm-5.3-flash"), None);
+    assert_eq!(vision_override(None, "a", "glm-5.3-flash"), None);
+    AccountStore::set_model_vision(dir.path(), "a", "glm-5.3-flash", None).unwrap();
+    let text = std::fs::read_to_string(dir.path().join("accounts.toml")).unwrap();
+    assert!(!text.contains("vision"), "{text}");
+    assert!(text.contains("enabled = false"), "{text}");
+    // A table that only held the override disappears with it.
+    AccountStore::set_model_vision(dir.path(), "a", "other", Some(true)).unwrap();
+    AccountStore::set_model_vision(dir.path(), "a", "other", None).unwrap();
+    let text = std::fs::read_to_string(dir.path().join("accounts.toml")).unwrap();
+    assert!(!text.contains("other"), "{text}");
 }
