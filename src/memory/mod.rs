@@ -270,7 +270,7 @@ pub(crate) fn secret_problem(text: &str) -> Option<&'static str> {
         return Some("contains control characters");
     }
     if re(&CRED, r#"(?i)(\b|_)(pgpassword|pass(word|wd|phrase)?|pwd|secret|token|api[_ -]?key|access[_ -]?key|private[_ -]?key|credential|auth|authorization)s?\b["']?\s*(is|was|[:=])"#).is_match(text)
-        || re(&ARG, r#"(?i)--(password|passwd|token|secret|client-secret|api-key)[ =]+["']?(?u-i:[^ \t\r\n<$"'-])|\bcurl\b(?u-i:[^\n])*[ \t](-u|--user)[ =]*["']?[A-Za-z0-9._@-]+:(?u-i:[^ \t\r\n$])|\b(sshpass|docker[ \t]+login)\b(?u-i:[^\n])*[ \t]-p[ \t]*["']?(?u-i:[^ \t\r\n$<-])|\bmysql(dump|admin)?\b(?u-i:[^\n])*[ \t](?-i:-p)(?u-i:[^ \t\r\n$<,.;:)`])|[?&](sig|signature|key)="#).is_match(text)
+        || re(&ARG, r#"(?i)--(password|passwd|token|secret|client-secret|api-key)[ =]+["']?(?u-i:[^ \t\r\n<$"'-])|\bcurl\b(?u-i:[^\n])*[ \t](-u|--user)[ =]*["']?[A-Za-z0-9._@-]+:(?u-i:[^ \t\r\n$])|\b(sshpass|docker[ \t]+login)\b(?u-i:[^\n])*[ \t]-p[ \t]*["']?(?u-i:[^ \t\r\n$<-])|\bmysql(dump|admin)?\b(?u-i:[^\n])*[ \t](?-i:-p)(?u-i:[^ \t\r\n$<,.;:)`])|\bredis-cli\b(?u-i:[^\n])*[ \t](-a|--pass)[ \t]+["']?(?u-i:[^ \t\r\n$<-])|[?&](sig|signature|key)="#).is_match(text)
         || url_password(text)
         || text.contains("-----BEGIN")
     {

@@ -481,6 +481,7 @@ const SECRETS: &[&str] = &[
     "sshpass -p s3cretpw ssh alice@192.0.2.10",
     "docker login -u alice -p s3cretpw registry.example.test",
     "mysql -h 192.0.2.10 -u app -ps3cretpw",
+    "redis-cli -h 192.0.2.10 -a s3cretpw ping",
     "key material wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
     "id 00000000-1111-2222-3333-abcdefabcdef",
     "-----BEGIN PRIVATE KEY-----",
