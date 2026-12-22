@@ -16,6 +16,27 @@ fn merge_round_usage(mut usage: Usage, early: Option<&Usage>) -> Usage {
 }
 
 impl Agent {
+    /// One worker-pause checkpoint inside `run_iterations`: wait while the
+    /// worker is paused and, when it resumes with a brief, re-arm the steer
+    /// channel on it. Returns `true` when the worker paused and resumed.
+    async fn pause_point(
+        &mut self,
+        worker_pause: Option<&WorkerPause>,
+        cancel: Option<&tokio_util::sync::CancellationToken>,
+        steer_rx: &mut Option<mpsc::Receiver<SteerMessage>>,
+    ) -> Result<bool, AgentError> {
+        let Some(pause) = worker_pause else {
+            return Ok(false);
+        };
+        match self.worker_pause_checkpoint(Some(pause), cancel).await? {
+            Some(brief) => {
+                *steer_rx = Some(pause.watch(&brief));
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
     /// One turn's provider/tool rounds: stream a reply, run its tool calls,
     /// and repeat until the model stops, a limit bites, or the turn is
     /// withdrawn.
@@ -55,14 +76,8 @@ impl Agent {
         let mut stuck_streak: u32 = 0;
         let mut last_error_sig: Option<Vec<(String, String)>> = None;
         for iteration_idx in 0..max_turns {
-            if let Some(pause) = worker_pause {
-                if let Some(brief) = self
-                    .worker_pause_checkpoint(Some(pause), cancel.as_ref())
-                    .await?
-                {
-                    *steer_rx = Some(pause.watch(&brief));
-                }
-            }
+            self.pause_point(worker_pause, cancel.as_ref(), steer_rx)
+                .await?;
             if run_scoped {
                 self.limits.run_turns = self.limits.run_turns.saturating_add(1);
             }
@@ -210,14 +225,8 @@ impl Agent {
 
             // A turn-start hook may have taken time: check again before
             // giving a snapshot of the context to the provider.
-            if let Some(pause) = worker_pause {
-                if let Some(brief) = self
-                    .worker_pause_checkpoint(Some(pause), cancel.as_ref())
-                    .await?
-                {
-                    *steer_rx = Some(pause.watch(&brief));
-                }
-            }
+            self.pause_point(worker_pause, cancel.as_ref(), steer_rx)
+                .await?;
 
             // One provider round: stream, observe and collect. Kept in
             // its own function and boxed — the `select!` over the stream
@@ -387,23 +396,20 @@ impl Agent {
             // entered model context or the session. Discard the stale
             // response as a unit; persisting only half of a tool exchange
             // would leave orphaned calls on the next provider request.
-            if let Some(pause) = worker_pause {
-                if let Some(brief) = self
-                    .worker_pause_checkpoint(Some(pause), cancel.as_ref())
-                    .await?
-                {
-                    *steer_rx = Some(pause.watch(&brief));
-                    last_error_sig = None;
-                    stuck_streak = 0;
-                    if token_budget.is_some_and(|budget| *turn_tokens >= budget) {
-                        self.limits.last_limit_hit = Some("token_budget");
-                        break;
-                    }
-                    if iteration_idx + 1 >= max_turns {
-                        self.limits.last_limit_hit = Some("max_turns");
-                    }
-                    continue;
+            if self
+                .pause_point(worker_pause, cancel.as_ref(), steer_rx)
+                .await?
+            {
+                last_error_sig = None;
+                stuck_streak = 0;
+                if token_budget.is_some_and(|budget| *turn_tokens >= budget) {
+                    self.limits.last_limit_hit = Some("token_budget");
+                    break;
                 }
+                if iteration_idx + 1 >= max_turns {
+                    self.limits.last_limit_hit = Some("max_turns");
+                }
+                continue;
             }
 
             // Normalize gateway-mangled tool names (e.g. `Bash_tool` → `bash`)

@@ -11324,7 +11324,7 @@ async fn new_clears_and_resume_restores_agent_footer_and_dispatch_pin() {
 fn reload_expression_keeps_the_personality_in_the_base() {
     let dir = tmp_dir();
     let mut agent = agent_with_id(&dir, "sess-per-reload", HooksConfig::default());
-    let mut app = mkapp();
+    let app = mkapp();
     agent.permission = crate::agent::permission::PermissionGate::new(false);
     agent.personality = Some(P::Cautious);
     let base = orchestrator_aware_base_prompt(&agent, app.orchestrator);

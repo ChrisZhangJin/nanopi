@@ -271,6 +271,26 @@ pub(super) enum KeyAction {
     ForceInsertQueued,
 }
 
+/// Route one key to an open overlay menu: `on_chosen` handles Enter on an
+/// item, `on_cancel` handles Esc, and every other outcome (cursor move, Tab
+/// fill, free text) is consumed as `KeyAction::Nothing`. The menu stays
+/// open unless a handler closes it. Panics if the menu is not open.
+fn menu_key<T: Clone>(
+    app: &mut App,
+    k: KeyEvent,
+    menu: impl FnOnce(&mut App) -> &mut Option<MenuState<T>>,
+    on_chosen: impl FnOnce(&mut App, T) -> KeyAction,
+    on_cancel: impl FnOnce(&mut App) -> KeyAction,
+) -> KeyAction {
+    match menu(app).as_mut().unwrap().handle_key(k) {
+        MenuAction::Chosen(payload) => on_chosen(app, payload),
+        MenuAction::Cancel => on_cancel(app),
+        MenuAction::Nothing | MenuAction::Filled(_) | MenuAction::ChosenRaw(_) => {
+            KeyAction::Nothing
+        }
+    }
+}
+
 /// Dispatch one key event. Palette (if open) claims navigation keys
 /// first; everything else flows through TextBuffer. After the key is
 /// handled, the palette's open/closed state is re-synced against the
@@ -455,27 +475,28 @@ pub(super) fn interpret_key(app: &mut App, k: KeyEvent) -> KeyAction {
         return KeyAction::Nothing;
     }
     if app.keybindings_menu.is_some() {
-        let m = app.keybindings_menu.as_mut().unwrap();
-        match m.handle_key(k) {
-            MenuAction::Chosen(action) => {
+        return menu_key(
+            app,
+            k,
+            |app| &mut app.keybindings_menu,
+            |app, action| {
                 app.keybindings_menu = None;
                 app.capture_key_for = Some(action);
-                return KeyAction::Nothing;
-            }
-            MenuAction::Cancel => {
+                KeyAction::Nothing
+            },
+            |app| {
                 app.keybindings_menu = None;
                 app.settings_menu = Some(build_settings_menu(&app.settings_file));
-                return KeyAction::Nothing;
-            }
-            MenuAction::Nothing | MenuAction::Filled(_) | MenuAction::ChosenRaw(_) => {
-                return KeyAction::Nothing
-            }
-        }
+                KeyAction::Nothing
+            },
+        );
     }
     if app.settings_menu.is_some() {
-        let m = app.settings_menu.as_mut().unwrap();
-        match m.handle_key(k) {
-            MenuAction::Chosen(row) => {
+        return menu_key(
+            app,
+            k,
+            |app| &mut app.settings_menu,
+            |app, row| {
                 if row == SettingsRow::Keybindings {
                     app.settings_menu = None;
                     app.keybindings_menu = Some(build_keybindings_menu(&app.bindings));
@@ -483,16 +504,13 @@ pub(super) fn interpret_key(app: &mut App, k: KeyEvent) -> KeyAction {
                     cycle_settings_row(app, row);
                     app.settings_menu = Some(build_settings_menu(&app.settings_file));
                 }
-                return KeyAction::Nothing;
-            }
-            MenuAction::Cancel => {
+                KeyAction::Nothing
+            },
+            |app| {
                 app.settings_menu = None;
-                return KeyAction::Nothing;
-            }
-            MenuAction::Nothing | MenuAction::Filled(_) | MenuAction::ChosenRaw(_) => {
-                return KeyAction::Nothing
-            }
-        }
+                KeyAction::Nothing
+            },
+        );
     }
     // Ctrl+O — expand the last tool output (PI's `app.tools.expand`).
     if app
@@ -511,68 +529,64 @@ pub(super) fn interpret_key(app: &mut App, k: KeyEvent) -> KeyAction {
     }
 
     // ── Summary modal (highest priority once open) ──────────────────
+    // Tab in a modal picker is a no-op — nothing to autocomplete when the
+    // user is choosing one of a fixed short list.
     if app.summary_prompt.is_some() {
-        let m = app.summary_prompt.as_mut().unwrap();
-        match m.handle_key(k) {
-            MenuAction::Chosen(choice) => {
+        return menu_key(
+            app,
+            k,
+            |app| &mut app.summary_prompt,
+            |app, choice| {
                 app.summary_prompt = None;
-                return KeyAction::SummaryChosen(choice);
-            }
-            MenuAction::Cancel => {
+                KeyAction::SummaryChosen(choice)
+            },
+            |app| {
                 app.summary_prompt = None;
-                return KeyAction::CancelPendingFork;
-            }
-            // Tab in a modal picker is a no-op — nothing to autocomplete
-            // when the user is choosing one of a fixed short list.
-            MenuAction::Nothing | MenuAction::Filled(_) | MenuAction::ChosenRaw(_) => {
-                return KeyAction::Nothing
-            }
-        }
+                KeyAction::CancelPendingFork
+            },
+        );
     }
     // ── Resume picker ───────────────────────────────────────────────
     if app.resume_picker.is_some() {
-        let m = app.resume_picker.as_mut().unwrap();
-        match m.handle_key(k) {
-            MenuAction::Chosen(path) => {
+        return menu_key(
+            app,
+            k,
+            |app| &mut app.resume_picker,
+            |app, path| {
                 app.resume_picker = None;
                 app.input.clear();
-                return KeyAction::ResumeSession(path);
-            }
-            MenuAction::Cancel => {
+                KeyAction::ResumeSession(path)
+            },
+            |app| {
                 app.resume_picker = None;
                 app.input.clear();
-                return KeyAction::Nothing;
-            }
-            MenuAction::Nothing | MenuAction::Filled(_) | MenuAction::ChosenRaw(_) => {
-                return KeyAction::Nothing
-            }
-        }
+                KeyAction::Nothing
+            },
+        );
     }
     // ── Agents picker ───────────────────────────────────────────────
     // Handled here, ahead of the "Esc during a streaming turn" rule below,
     // so that Esc closes the picker and nothing else: it must not reach
     // `CancelTurn`, and no key in here touches the registry. Enter hands
-    // the chosen id to `OpenAgentPanel`, which only reads.
+    // the chosen id to `OpenAgentPanel`, which only reads. `ChosenRaw`
+    // (Enter on a filter that matches no agent) opens nothing, so the picker
+    // stays and the filter can be edited.
     if app.agents_picker.is_some() {
-        let m = app.agents_picker.as_mut().unwrap();
-        match m.handle_key(k) {
-            MenuAction::Chosen(id) => {
+        return menu_key(
+            app,
+            k,
+            |app| &mut app.agents_picker,
+            |app, id| {
                 app.agents_picker = None;
                 app.input.clear();
-                return KeyAction::OpenAgentPanel(id);
-            }
-            MenuAction::Cancel => {
+                KeyAction::OpenAgentPanel(id)
+            },
+            |app| {
                 app.agents_picker = None;
                 app.input.clear();
-                return KeyAction::Nothing;
-            }
-            // `ChosenRaw`: Enter on a filter that matches no agent. There is
-            // nothing to open, so the picker stays and the filter can be
-            // edited.
-            MenuAction::Nothing | MenuAction::Filled(_) | MenuAction::ChosenRaw(_) => {
-                return KeyAction::Nothing
-            }
-        }
+                KeyAction::Nothing
+            },
+        );
     }
     // ── Live agent panel (read-only) ───────────────────────────────
     // Two focuses (design §4.3). `Console`: the panel claims nothing except
@@ -678,21 +692,19 @@ pub(super) fn interpret_key(app: &mut App, k: KeyEvent) -> KeyAction {
     }
     // ── Fork picker (opens summary modal on Chosen) ─────────────────
     if app.fork_picker.is_some() {
-        let m = app.fork_picker.as_mut().unwrap();
-        match m.handle_key(k) {
-            MenuAction::Chosen(payload) => {
+        return menu_key(
+            app,
+            k,
+            |app| &mut app.fork_picker,
+            |app, (path, idx)| {
                 app.fork_picker = None;
-                let (path, idx) = payload;
-                return KeyAction::ForkChosen(path, idx);
-            }
-            MenuAction::Cancel => {
+                KeyAction::ForkChosen(path, idx)
+            },
+            |app| {
                 app.fork_picker = None;
-                return KeyAction::Nothing;
-            }
-            MenuAction::Nothing | MenuAction::Filled(_) | MenuAction::ChosenRaw(_) => {
-                return KeyAction::Nothing
-            }
-        }
+                KeyAction::Nothing
+            },
+        );
     }
 
     // ── Expanded agents strip + idle: Esc collapses instead of its
