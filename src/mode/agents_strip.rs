@@ -25,8 +25,18 @@ mod render;
 mod text;
 mod transcript;
 
-#[allow(unused_imports)]
-use self::{provider_state::*, redact::*, render::*, text::*, transcript::*};
+use self::redact::command_summary;
+use self::render::{elapsed_secs_for, name_column_width, running_detail_rows, worker_row};
+use self::transcript::{
+    body_first_line, count_tool_calls, session_cwd, tail_activity, PendingTool, Phase,
+};
+// Names only the child test modules reach through `use super::*`.
+#[cfg(test)]
+use self::render::{
+    agent_line, agent_row, running_detail, status_text, status_text_at, MAX_NAME_WIDTH,
+};
+#[cfg(test)]
+use self::transcript::{tool_summary, SUMMARY_MAX_WIDTH};
 
 pub use self::provider_state::{ProviderState, STALE_STREAK_MS};
 pub(crate) use self::redact::redact;

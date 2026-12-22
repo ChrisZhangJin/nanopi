@@ -14,36 +14,6 @@ pub(super) fn account_pool_hint(id: &str) -> String {
     format!("Profile unchanged. Use /profile edit to select models from {id}.")
 }
 
-#[cfg(test)]
-pub(super) fn validate_named_chat_model(
-    home: &std::path::Path,
-    store: &crate::account::AccountStore,
-    reference: &crate::account::ModelRef,
-    default_account: &str,
-) -> std::result::Result<(), String> {
-    let id = reference.account_or(default_account);
-    let account = store
-        .accounts()
-        .get(id)
-        .ok_or_else(|| format!("Unknown account `{id}`; use /account add {id} first"))?;
-    if reference.is_wildcard() {
-        return Err("Choose an exact chat model, not account/*".into());
-    }
-    let list = crate::discovery::snapshot(home, id, account);
-    let chat = list
-        .models
-        .iter()
-        .find(|m| m.id == reference.model())
-        .map_or_else(
-            || crate::models::is_chat_model(reference.model()),
-            |m| m.is_chat(),
-        );
-    if !chat {
-        return Err("Choose a chat model; this model is not chat-capable".into());
-    }
-    Ok(())
-}
-
 pub(super) fn pool_overlaps_project(
     reference: &crate::account::ModelRef,
     project: &[crate::account::ModelRef],

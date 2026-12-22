@@ -602,12 +602,6 @@ impl PanelView {
         self.selected_request.set(next);
     }
 
-    /// `n`/`p`/`d` on the Model Requests tab act on; the TUI asks before
-    /// claiming those keys.
-    pub fn request_selected(&self) -> u32 {
-        self.selected_request.get()
-    }
-
     /// `d` with the panel focused: show / hide the Timeline drill-down
     /// detail (todo-0.19.1 #2). Only the Timeline tab reacts; the other
     /// tabs keep their content. Returns whether the detail is now shown.

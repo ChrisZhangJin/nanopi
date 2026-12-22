@@ -302,20 +302,11 @@ pub fn find_compact_boundary(
     Some(cut)
 }
 
-/// Ask `provider` to summarize `transcript`. Returns None on failure
-/// or empty output so the caller can leave the context unchanged.
-pub async fn summarize_via_provider(
-    provider: &dyn Provider,
-    transcript: &str,
-    previous_summary: Option<&str>,
-) -> Option<(String, Usage)> {
-    summarize_via_provider_with_hint(provider, transcript, previous_summary, String::new()).await
-}
-
-/// Same as [`summarize_via_provider`] with an optional structure hint
+/// Ask `provider` to summarize `transcript`, with an optional structure hint
 /// (the periodic-table block instructions for the fresh path). An empty
 /// hint keeps the historical prompt byte-identical — nothing downstream
-/// changes its behavior when the hint is absent.
+/// changes its behavior when the hint is absent. Returns None on failure
+/// or empty output so the caller can leave the context unchanged.
 pub async fn summarize_via_provider_with_hint(
     provider: &dyn Provider,
     transcript: &str,
@@ -421,24 +412,6 @@ pub(crate) const CHECKPOINT_END: &str =
 /// Personality header inside the periodic-table block: fixed key fields
 /// the model is told to fill (count prefixes optional).
 pub(crate) const PERIODIC_HEADER: &str = "## Working state (periodic table — fill key fields)";
-
-/// One-command resume instruction the appended block ends with.
-pub(crate) const RESUME_INSTRUCTION: &str = "Resume from this checkpoint.";
-
-/// Server-rendered checkpoint + resume instruction for the periodic-table
-/// family: the structured block is machine-checkable (field lines +
-/// evidence anchor), the instruction never varies. Used when no prior
-/// summary exists to merge into; with one, the free-form merged text
-/// already carries the same information (the UPDATE prompt's rules keep
-/// it), so the periodic block is skipped to avoid doubling the context.
-/// Kept for the deferred checkpoint-append path.
-#[allow(dead_code)]
-pub(crate) fn periodic_checkpoint_block(cp: &WorkCheckpoint) -> String {
-    format!(
-        "{PERIODIC_HEADER}\n{CHECKPOINT_BEGIN}\n{}\n{CHECKPOINT_END}\n{RESUME_INSTRUCTION}",
-        cp.render_periodic()
-    )
-}
 
 /// Brief file of a delegated worker whose dispatch plan and step delivery
 /// instruction must survive every compaction. Set once per worker process by

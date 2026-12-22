@@ -6758,22 +6758,6 @@ pool = ['alpha/*', 'beta/org/custom', 'missing/m']
         &["gpt-5.4".parse().unwrap()],
         "alpha"
     ));
-    assert!(validate_named_chat_model(
-        home.path(),
-        &store,
-        &"unknown/gpt".parse().unwrap(),
-        "alpha"
-    )
-    .unwrap_err()
-    .contains("Unknown account"));
-    assert!(validate_named_chat_model(
-        home.path(),
-        &store,
-        &"alpha/tts-1".parse().unwrap(),
-        "alpha"
-    )
-    .unwrap_err()
-    .contains("not chat-capable"));
 }
 
 // ── /goal and /loop ─────────────────────────────────────────────

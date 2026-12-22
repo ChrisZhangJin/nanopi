@@ -61,11 +61,12 @@ mod stream;
 mod tools;
 mod turn;
 
+use self::stream::stream_one_round;
+#[cfg(test)]
+use self::tools::group_batch;
 pub(crate) use self::tools::{
     run_one_tool, ToolCallOrigin, ToolCallOutcome, PLUGIN_BLOCKED_PREFIX,
 };
-#[allow(unused_imports)]
-use self::{stream::*, tools::*};
 
 /// Turn number of the `run_turn` currently running in this process, for the
 /// provider adapters' timeline hooks (`0` when none). Only a worker writes

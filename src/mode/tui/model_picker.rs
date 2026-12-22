@@ -196,7 +196,7 @@ pub(super) fn picked_endpoint(
     // Globally disabled accounts/models (accounts.toml) cannot be switched
     // to, through the shared On/Off candidate filter.
     let home = crate::paths::nanopi_home().ok_or("cannot resolve ~/.nanopi")?;
-    if let Some(why) = crate::profile::link::disabled_in(&home, &ep.account_id, &ep.model) {
+    if let Some(why) = crate::account_gate::disabled_in(&home, &ep.account_id, &ep.model) {
         return Err(format!(
             "{}: {why} in accounts.toml",
             crate::worker_routing::model_label(&ep.account_id, &ep.model)

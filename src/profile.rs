@@ -41,10 +41,10 @@ use crate::config::Config;
 
 /// Model On/Off (`/account` → Models) ↔ Profile link.
 ///
-/// `disabled_in` is the shared candidate filter: a model switched off in
-/// `accounts.toml` (or whose whole account is off) never appears as an
-/// orchestrator/worker candidate in `/profile` or `/model`, wherever
-/// candidates are listed. `sweep_all_in` runs when a model is switched
+/// [`crate::account_gate::disabled_in`] is the shared candidate filter: a
+/// model switched off in `accounts.toml` (or whose whole account is off)
+/// never appears as an orchestrator/worker candidate in `/profile` or
+/// `/model`, wherever candidates are listed. `sweep_all_in` runs when a model is switched
 /// off: profiles referencing it are cleaned in place, keeping every other
 /// key, comment and the formatting. Per the confirmed decision the
 /// orchestrator/worker default field is emptied (the user re-picks in
@@ -55,15 +55,6 @@ use crate::config::Config;
 /// change up like any other `/profile` refresh.
 pub mod link {
     use std::path::Path;
-
-    /// Why `account/model` is not a routing candidate, or `None` when it
-    /// is enabled. `Err`-shaped store problems count as enabled so a
-    /// read hiccup never empties a picker.
-    pub fn disabled_in(home: &Path, account: &str, model: &str) -> Option<String> {
-        let store = crate::account::AccountStore::load_in(home).ok()?;
-        let a = store.accounts().get(account)?;
-        crate::account_gate::disabled_reason(a, model)
-    }
 
     /// What a sweep changed in one profile, for the panel note.
     #[derive(Debug, Default, PartialEq, Eq, Clone)]

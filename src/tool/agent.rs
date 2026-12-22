@@ -66,11 +66,8 @@ use self::{
 
 pub use self::child_env::{build_child_args, build_child_env, child_env_removals};
 pub(crate) use self::child_env::{cap_report, configure_child_env, worker_target_dir_prefix};
-pub(crate) use self::parse::CONTROL_TOOLS;
-// Only used inside this module today; re-exported to keep the pre-split path.
-#[allow(unused_imports)]
-pub(crate) use self::child_env::worker_cargo_target_dir;
 pub(crate) use self::continue_::{prepare_continue, spawn_continue_background};
+pub(crate) use self::parse::CONTROL_TOOLS;
 pub use self::process::ChildProgram;
 #[cfg(test)]
 pub(crate) use self::routing::retry_in_secs_for_test;

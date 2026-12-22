@@ -184,7 +184,7 @@ pub fn model_label(account: &str, model: &str) -> String {
 /// embedding and similar models a gateway lists are dropped here, so they
 /// never reach the setup wizard or a wildcard (`account/*`) pool. A model
 /// switched off in `accounts.toml` (or whose whole account is off) is
-/// dropped too, through [`crate::profile::link::disabled_in`] — the same
+/// dropped too, through [`crate::account_gate::disabled_in`] — the same
 /// candidate filter every model picker uses.
 pub fn discovered(home: &Path, store: &AccountStore) -> Vec<WorkerModel> {
     discovery::snapshots(home, store, None)
@@ -195,7 +195,7 @@ pub fn discovered(home: &Path, store: &AccountStore) -> Vec<WorkerModel> {
                 .iter()
                 .filter(|m| {
                     m.is_chat()
-                        && crate::profile::link::disabled_in(home, &list.account, &m.id).is_none()
+                        && crate::account_gate::disabled_in(home, &list.account, &m.id).is_none()
                 })
                 .filter_map(|m| {
                     let id = discovery::model_ref(&list.account, &m.id)?.to_string();

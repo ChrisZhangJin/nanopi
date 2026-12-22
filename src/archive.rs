@@ -583,7 +583,7 @@ fn prune_runs_in(
     }
 
     // The deleted runs' workers each got their own cargo build dir under
-    // the temp dir (`tool::agent::worker_cargo_target_dir`); nothing else
+    // the temp dir (`tool::agent::child_env::worker_cargo_target_dir`); nothing else
     // ever cleans those and each can reach gigabytes. Remove them with the
     // run. Best-effort per run: a leftover there must never fail an
     // otherwise successful archive prune (T-02-18).
