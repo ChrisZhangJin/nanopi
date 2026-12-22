@@ -932,7 +932,18 @@ fn routing_lines(dir: &Path, content: Option<&str>) -> Vec<CardLine> {
         ));
     }
     if let Some(meta) = &meta {
-        out.extend(routing_evidence_lines(meta, retried, policy.as_deref()));
+        let mut lines = routing_evidence_lines(meta, retried, policy.as_deref());
+        // "Selected model" above already names this pick.
+        if let (false, Some(chosen), Some(model)) = (retried, meta["chosen"].as_str(), &model) {
+            let same = chosen == model
+                || account
+                    .as_ref()
+                    .is_some_and(|a| chosen == format!("{a}/{model}"));
+            if same {
+                lines.retain(|l| !l.text.starts_with("  Selected: "));
+            }
+        }
+        out.extend(lines);
     } else if evidence.is_some() {
         out.push(dim("  archived routing evidence unreadable"));
     }
