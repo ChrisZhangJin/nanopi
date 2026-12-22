@@ -119,7 +119,6 @@ pub(super) fn on_agent_event(term: &mut Term, app: &mut App, ev: AgentEvent) -> 
             let bg_default =
                 crate::agent_registry::global().is_some_and(|r| r.background_default());
             let wait = bar_wait(&call.name, &call.arguments, bg_default);
-            app.panes.call(&call.id, &leading, &body);
             app.trace.call(&call.id, &leading, &body);
             app.pending_tool_calls.push((
                 call.id.clone(),
@@ -151,7 +150,6 @@ pub(super) fn on_agent_event(term: &mut Term, app: &mut App, ev: AgentEvent) -> 
             {
                 slot.1.leading = format!(" ↻ {} ", tool_name.to_ascii_lowercase());
                 slot.1.body = body;
-                app.panes.rewrite(&call_id, &slot.1.leading, &slot.1.body);
                 app.trace.rewrite(&call_id, &slot.1.leading, &slot.1.body);
             }
         }
@@ -164,24 +162,16 @@ pub(super) fn on_agent_event(term: &mut Term, app: &mut App, ev: AgentEvent) -> 
         } => {
             flush_stream_buf(term, app)?;
             end_thinking(app);
-            app.panes.result(&call_id, &content, is_error, elapsed_ms);
             app.trace.result(&call_id, &content, is_error, elapsed_ms);
-            let preview = if matches!(tool_name.as_str(), "agent" | "send_message")
-                && content.contains("# Report\n")
-            {
-                Some(collapsed_report_preview(term, app, &content))
-            } else {
-                None
-            };
-            render_tool_card(
-                term,
-                app,
-                &call_id,
-                &tool_name,
-                preview.as_deref().unwrap_or(&content),
-                is_error,
-                elapsed_ms,
-            )?;
+            // Calls live in the Tools tab of the trace panel, not in the
+            // conversation: the pending bar only feeds the status strip.
+            let _ = take_pending_bar(app, &call_id);
+            if tool_name == "agent" || tool_name == "send_message" {
+                if content.contains("# Report\n") {
+                    // Keep the full report one Ctrl+G away.
+                    cache_report(app, &content);
+                }
+            }
             // Only once every in-flight call has reported: with
             // parallel execution the batch is still running.
             if app.pending_tool_calls.is_empty() {

@@ -360,9 +360,9 @@ pub(in crate::mode::tui) fn draw_dock_at(
     // owns the dock — see `queued_area_rows` / `pending_area_rows`.
     let pending_rows = pending_area_rows(app);
     let queued_rows = queued_area_rows(app);
-    // The live think and tools panes sit above both (`panes.rs`).
-    let (think_rows, tools_rows) = dock_pane_rows(app, area);
-    let pane_rows = think_rows + tools_rows;
+    // The live preview (`panes.rs`) sits above both.
+    let preview_h = dock_preview_rows(app, area);
+    let pane_rows = preview_h;
     // Agents strip height (D-01/D-07/D-08, 05-03-PLAN.md rendering_decision).
     // When an overlay is open the overlay wins the top slack: the strip
     // collapses to its header line only, or hides entirely if there would
@@ -498,8 +498,7 @@ pub(in crate::mode::tui) fn draw_dock_at(
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Min(0),                      // palette / overlay / slack
-            Constraint::Length(think_rows),          // think pane
-            Constraint::Length(tools_rows),          // tools pane
+            Constraint::Length(preview_h),           // live preview (think + running tool)
             Constraint::Length(pending_rows),        // Pending (this turn's prompt)
             Constraint::Length(queued_rows),         // Queued (hidden when empty)
             Constraint::Length(1),                   // status strip
@@ -545,8 +544,7 @@ pub(in crate::mode::tui) fn draw_dock_at(
         crate::mode::compact_bar::draw_dream(buf, chunks[0], p, now);
     }
 
-    draw_think_pane(buf, chunks[1], app);
-    draw_tools_pane(buf, chunks[2], app);
+    draw_preview(buf, chunks[1], app, now);
 
     // ── Pending area (this turn's prompt, awaiting its first reply) ─
     // Zero-height (and skipped) without a pending chat or under an
@@ -555,7 +553,7 @@ pub(in crate::mode::tui) fn draw_dock_at(
     // is answering stays the topmost thing in the dock.
     if pending_rows > 0 {
         if let Some(chat) = app.pending_chat.as_ref() {
-            draw_pending_area(buf, chunks[3], &chat.preview_text());
+            draw_pending_area(buf, chunks[2], &chat.preview_text());
         }
     }
 
@@ -575,12 +573,12 @@ pub(in crate::mode::tui) fn draw_dock_at(
                         .map(|spec| spec.to_string())
                 })
                 .flatten();
-        draw_queued_area(buf, chunks[4], &preview, insert_key.as_deref());
+        draw_queued_area(buf, chunks[3], &preview, insert_key.as_deref());
     }
 
     // ── Status strip ─────────────────────────────────────────────
     // Priority: tool running (blue bar) > turn thinking > blank.
-    draw_status_strip(buf, chunks[5], app);
+    draw_status_strip(buf, chunks[4], app);
 
     // ── Agents strip (UI-01, under the footer) ─────────────────────
     if strip_h > 0 {
@@ -595,7 +593,7 @@ pub(in crate::mode::tui) fn draw_dock_at(
             toggle_key_label,
             now,
         };
-        agents_strip::draw_agents_strip(buf, chunks[9], &app.agents_view, &opts);
+        agents_strip::draw_agents_strip(buf, chunks[8], &app.agents_view, &opts);
     }
 
     // ── Input box ────────────────────────────────────────────────
@@ -738,12 +736,12 @@ pub(in crate::mode::tui) fn draw_dock_at(
         input_lines.push(Line::from(spans));
     }
     let input_para = Paragraph::new(input_lines).block(input_block(app.input.history_position()));
-    input_para.render(chunks[6], buf);
+    input_para.render(chunks[5], buf);
 
-    let width = |row: usize| chunks[row + 2].width as usize;
+    let width = |row: usize| chunks[row + 1].width as usize;
     let cwd = crate::render::status_line::cwd_display(&app.cwd);
     // Cached: a redraw never touches the filesystem (see `refresh_git_branch`).
     let branch = app.git_branch.branch.as_str();
-    Paragraph::new(location_footer(app, &cwd, branch, width(5))).render(chunks[7], buf);
-    Paragraph::new(stats_footer(app, width(6))).render(chunks[8], buf);
+    Paragraph::new(location_footer(app, &cwd, branch, width(4))).render(chunks[6], buf);
+    Paragraph::new(stats_footer(app, width(5))).render(chunks[7], buf);
 }

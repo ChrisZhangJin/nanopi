@@ -23,8 +23,8 @@ pub(super) enum ToolOutcome<'a> {
 ///   ✗ bash  false  5ms  command exited with status 1
 ///
 /// Cut to `width`; the argument summary gives way first, so the duration
-/// and reason stay visible. No background. The full output is one
-/// Ctrl+O away (`last_tool_output`).
+/// and reason stay visible. No background. Used by the trace panel's Tools
+/// tab only; the conversation shows no tool lines.
 pub(super) fn tool_summary_line(
     leading: &str,
     body: &str,
@@ -78,60 +78,6 @@ pub(super) fn tool_summary_line(
     Line::styled(
         fit_width(&format!("{head}{body}{suffix}"), width),
         Style::default().fg(color),
-    )
-}
-
-/// The last non-empty line of a failed call's output: what says why. A
-/// collapsed agent report ([`report_preview`]) ends with a key hint and
-/// says how it ended on its first line instead.
-pub(super) fn failure_reason(content: &str) -> String {
-    let mut lines = content
-        .lines()
-        .map(clean_line)
-        .filter(|l| !l.trim().is_empty());
-    let first = lines.next().unwrap_or_default();
-    let last = lines.last().unwrap_or_else(|| first.clone());
-    let report = last.starts_with("… ") && last.ends_with(" shows the full report");
-    if report { first } else { last }.trim().to_string()
-}
-
-/// Draw a finished call's [`tool_summary_line`] into scrollback.
-///
-/// The pending bar text was stashed by the earlier ToolCall event,
-/// matched on call id so a parallel batch can't mislabel a line. If
-/// missing (replayed history, renumbered ids), we fall back to the
-/// tool's name, the one thing the result event always carries.
-pub(super) fn render_tool_card(
-    term: &mut Term,
-    app: &mut App,
-    call_id: &str,
-    tool_name: &str,
-    content: &str,
-    is_error: bool,
-    elapsed_ms: u64,
-) -> Result<()> {
-    let pending = take_pending_bar(app, call_id).unwrap_or_else(|| PendingBar {
-        leading: match tool_name {
-            "" => " tool ".to_string(),
-            n => format!(" {} ", n.to_ascii_lowercase()),
-        },
-        body: String::new(),
-        wait: BarWait::Run,
-    });
-    let width = usize::from(term.size()?.width.max(1));
-    let reason = if is_error {
-        failure_reason(content)
-    } else {
-        String::new()
-    };
-    let outcome = ToolOutcome::Done {
-        is_error,
-        elapsed_ms,
-        reason: &reason,
-    };
-    insert_line(
-        term,
-        tool_summary_line(&pending.leading, &pending.body, outcome, width),
     )
 }
 

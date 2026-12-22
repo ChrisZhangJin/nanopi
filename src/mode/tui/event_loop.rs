@@ -479,18 +479,9 @@ pub(super) async fn run_app(
                         flush_stream_buf(term, app)?;
                         end_thinking(app);
                         drain_worker_routes(term, &mut route_notices)?;
-                        // Every call still in flight is orphaned, not
-                        // just the newest one — a cancelled parallel
-                        // batch leaves several.
-                        for (_, pending) in std::mem::take(&mut app.pending_tool_calls) {
-                            let width = usize::from(term.size()?.width.max(1));
-                            insert_line(term, tool_summary_line(
-                                &pending.leading,
-                                &pending.body,
-                                ToolOutcome::Interrupted,
-                                width,
-                            ))?;
-                        }
+                        // Every call still in flight is orphaned; the
+                        // Tools tab keeps them as interrupted.
+                        app.pending_tool_calls.clear();
                         app.panes.clear();
                         app.trace.end_turn();
                         ag_rx = None;

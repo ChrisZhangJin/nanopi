@@ -218,21 +218,18 @@ to start a fresh interactive session without other flags.
 
 Environment variables (`NANOPI_*`, `OPENAI_*`, per-account `key_env`) are listed in [docs/environment.md](docs/environment.md).
 
-## Live panes: thinking and tools
+## Live preview and the Trace panel
 
-While a turn runs, two panes sit above the input (and above `Pending` /
-`Queued`): **thinking** shows the model's reasoning stream, **tools** shows the
-turn's calls with their output, newest at the bottom. Each has up to 5 content
-rows, appears only when it has something to show, and is removed when the turn
-ends or is cancelled. They shrink on short terminals and hide while a menu or
-form is open.
+While a turn runs, a preview of at most two rows sits above the status row: a
+`┊` line with the latest thinking (grey italic), and, while a tool runs,
+`┊ ▸ <tool> <argument> <seconds>`. It is empty while idle and hidden under a menu
+or form. The status row shows `Ctrl+T for details` once the turn has thinking
+or calls to inspect.
 
-The conversation itself keeps one line per tool call, such as
-`✓ bash  cargo test --offline  12.3s` (a failure adds a short reason);
-<kbd>Ctrl+O</kbd> still prints the last call's full output. Thinking is never
-written to the conversation or the session file, and `/export` is unaffected.
-
-## Trace panel
+The conversation has no tool-call lines. Each call, its status and its output
+live in the Trace panel; <kbd>Ctrl+O</kbd> still prints the last call's full
+output. Thinking is never written to the conversation or the session file, and
+`/export` is unaffected.
 
 <kbd>Ctrl+T</kbd> opens and closes a right-hand column with two tabs.
 **Tools** lists every tool call of the session, one line each; <kbd>↑</kbd>/<kbd>↓</kbd>

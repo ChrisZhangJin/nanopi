@@ -1,39 +1,24 @@
 //! Thinking and tool calls outside the transcript.
 //!
-//! [`Panes`] are the two live panes above the input: dock-only views of
-//! the running turn that go away when it ends. [`Trace`] is the
-//! session-long record behind the right-side Trace panel
-//! (`trace_view.rs`). Neither reaches scrollback or the session file.
+//! [`Panes`] keep the running turn's thinking for the dock's two-row
+//! preview (`draw_preview`); the running tool comes from the pending
+//! calls. Both go away when the turn ends. [`Trace`] is the session-long
+//! record behind the right-side Trace panel (`trace_view.rs`). Neither
+//! reaches scrollback or the session file.
 
 use super::*;
 use std::collections::VecDeque;
 
-/// Content rows of an expanded pane. Fixed while the pane is up, so a
-/// stream of deltas never resizes the dock.
-pub(super) const PANE_ROWS: u16 = 5;
 /// Bytes of thinking text kept (the newest ones).
 pub(super) const THINK_CAP: usize = 4096;
-/// Tool calls kept in the per-turn log.
-pub(super) const TOOL_LOG_CAP: usize = 16;
-/// Output lines kept per tool call.
-pub(super) const TOOL_TAIL_LINES: usize = 20;
-/// Characters kept per output line.
-const TOOL_LINE_CHARS: usize = 400;
-
-pub(super) struct ToolEntry {
-    pub(super) id: String,
-    pub(super) leading: String,
-    pub(super) body: String,
-    /// `None` while running; `(is_error, elapsed_ms)` once reported.
-    pub(super) done: Option<(bool, u64)>,
-    pub(super) tail: Vec<String>,
-}
+/// Rows the dock preview may take: the latest thinking line and the
+/// running tool.
+pub(super) const PREVIEW_ROWS: u16 = 2;
 
 #[derive(Default)]
 pub(super) struct Panes {
     pub(super) think: String,
-    pub(super) tools: VecDeque<ToolEntry>,
-    /// Pane rows included in the inline viewport's current height.
+    /// Preview rows included in the inline viewport's current height.
     pub(super) dock_rows: u16,
 }
 
@@ -41,7 +26,6 @@ impl Panes {
     /// Drop the turn's content.
     pub(super) fn clear(&mut self) {
         self.think = String::new();
-        self.tools.clear();
     }
 
     /// Append a thinking delta. `new_run` separates it from an earlier
@@ -64,56 +48,9 @@ impl Panes {
             self.think.drain(..cut);
         }
     }
-
-    pub(super) fn call(&mut self, id: &str, leading: &str, body: &str) {
-        if self.tools.len() == TOOL_LOG_CAP {
-            self.tools.pop_front();
-        }
-        self.tools.push_back(ToolEntry {
-            id: id.to_string(),
-            leading: leading.to_string(),
-            body: body.to_string(),
-            done: None,
-            tail: Vec::new(),
-        });
-    }
-
-    pub(super) fn rewrite(&mut self, id: &str, leading: &str, body: &str) {
-        if let Some(e) = self.tools.iter_mut().find(|e| e.id == id) {
-            e.leading = leading.to_string();
-            e.body = body.to_string();
-        }
-    }
-
-    /// Record a result and move its call to the bottom, where the
-    /// newest output is (parallel calls finish in any order).
-    pub(super) fn result(&mut self, id: &str, content: &str, is_error: bool, elapsed_ms: u64) {
-        let Some(at) = self.tools.iter().position(|e| e.id == id) else {
-            return;
-        };
-        let Some(mut e) = self.tools.remove(at) else {
-            return;
-        };
-        e.done = Some((is_error, elapsed_ms));
-        e.tail = content
-            .trim_end()
-            .lines()
-            .rev()
-            .take(TOOL_TAIL_LINES)
-            .map(clean_line)
-            .collect();
-        e.tail.reverse();
-        self.tools.push_back(e);
-    }
 }
 
-/// One line of tool output made safe to draw: the last `\r` frame of a
-/// progress line, without ANSI sequences, controls or bidi overrides.
-pub(super) fn clean_line(s: &str) -> String {
-    clean_capped(s, TOOL_LINE_CHARS)
-}
-
-/// [`clean_line`] keeping at most `max` characters.
+/// [`clean_capped`] keeping at most `max` characters.
 fn clean_capped(s: &str, max: usize) -> String {
     let s = s.rsplit('\r').find(|p| !p.is_empty()).unwrap_or("");
     let mut out = String::new();
@@ -216,6 +153,10 @@ fn clean_block(s: &str) -> String {
 }
 
 impl Trace {
+    /// Nothing recorded yet: no calls and no thinking this session.
+    pub(super) fn is_empty(&self) -> bool {
+        self.calls.is_empty() && self.thinks.is_empty()
+    }
     /// The trace of a stored session (resume, fork, import). Thinking is
     /// never stored, so only the calls come back.
     pub(super) fn from_entries(entries: &[session::SessionEntry]) -> Self {
@@ -379,127 +320,81 @@ impl Trace {
     }
 }
 
-/// Total rows (header included) of the think and tools panes, given the
-/// `budget` of rows the dock may grow by. Headers come first (tools
-/// before think), then content rows are shared by the expanded panes.
-pub(super) fn pane_heights(app: &App, budget: u16) -> (u16, u16) {
+/// Rows the preview takes above the status row, for a `budget` of rows
+/// the dock may grow by: one per source that has something to show.
+/// Nothing while idle, under an overlay, or with no room.
+pub(super) fn preview_rows(app: &App, budget: u16) -> u16 {
     if app.turn_started_at.is_none()
         || app.turn_was_cancelled
         || app.chat_withdrawn
+        || app.trace_view.is_some()
         || dock_taken_over(app)
     {
-        return (0, 0);
+        return 0;
     }
-    let tools = u16::from(!app.panes.tools.is_empty() && budget >= 1);
-    let think = u16::from(!app.panes.think.trim().is_empty() && budget > tools);
-    let rest = budget.saturating_sub(tools + think);
-    let tools_open = tools == 1;
-    let think_open = think == 1;
-    let tools_rows = if !tools_open {
-        0
-    } else if think_open {
-        (rest - rest / 2).min(PANE_ROWS)
-    } else {
-        rest.min(PANE_ROWS)
-    };
-    let think_rows = if think_open {
-        (rest - tools_rows).min(PANE_ROWS)
-    } else {
-        0
-    };
-    (think + think_rows, tools + tools_rows)
+    let want =
+        u16::from(!app.panes.think.trim().is_empty()) + u16::from(running_tool(app).is_some());
+    want.min(PREVIEW_ROWS).min(budget)
 }
 
-/// The last `rows` screen rows of `lines` (given newest first), wrapped
-/// to `width`, in reading order.
-fn tail_rows(
-    lines: impl Iterator<Item = Line<'static>>,
-    width: usize,
-    rows: usize,
-) -> Vec<Line<'static>> {
-    let mut out: Vec<Line<'static>> = Vec::new();
-    for line in lines {
-        if out.len() >= rows {
-            break;
-        }
-        let wrapped = wrap_scrollback(&line, width, Style::default());
-        out.extend(
-            wrapped
-                .into_iter()
-                .rev()
-                .map(|row| Line::from(row.into_iter().map(|(span, _)| span).collect::<Vec<_>>())),
-        );
-    }
-    out.truncate(rows);
-    out.reverse();
-    out
+/// The running call, if any: the newest pending bar.
+pub(super) fn running_tool(app: &App) -> Option<&PendingBar> {
+    app.pending_tool_calls.last().map(|(_, bar)| bar)
 }
 
-fn draw_header(buf: &mut Buffer, area: Rect, title: &str) {
-    let mut text = format!("── {title} ");
-    let used = agents_strip::display_width(&text);
-    text.push_str(&"─".repeat((area.width as usize).saturating_sub(used)));
-    buf.set_line(
-        area.x,
-        area.y,
-        &Line::styled(
-            fit_width(&text, area.width as usize),
-            Style::default().fg(SECTION),
-        ),
-        area.width,
-    );
+/// The newest non-empty think line, cut to `width` columns.
+fn latest_think_line(app: &App, width: usize) -> Option<String> {
+    let line = app
+        .panes
+        .think
+        .trim_end()
+        .rsplit('\n')
+        .find(|l| !l.trim().is_empty())?;
+    Some(fit_width(line.trim(), width))
 }
 
-fn draw_body(buf: &mut Buffer, area: Rect, lines: impl Iterator<Item = Line<'static>>) {
-    let rows = area.height.saturating_sub(1);
-    let shown = tail_rows(lines, area.width as usize, rows as usize);
-    for (y, line) in (area.y + 1..).zip(shown) {
-        buf.set_line(area.x, y, &line, area.width);
-    }
-}
-
-pub(super) fn draw_think_pane(buf: &mut Buffer, area: Rect, app: &App) {
-    if area.height == 0 {
+/// The preview's rows: the latest thinking (grey italic) and, while a
+/// tool runs, its name, argument and elapsed time. `rows` comes from
+/// [`preview_rows`]; the think line goes first.
+pub(super) fn draw_preview(buf: &mut Buffer, area: Rect, app: &App, now: std::time::Instant) {
+    let rows = area.height.min(PREVIEW_ROWS);
+    if rows == 0 {
         return;
     }
-    draw_header(buf, area, "thinking");
-    let style = Style::default()
-        .fg(Color::DarkGray)
-        .add_modifier(Modifier::ITALIC);
-    draw_body(
-        buf,
-        area,
-        app.panes
-            .think
-            .trim_end()
-            .rsplit('\n')
-            .map(|l| Line::styled(l.to_string(), style)),
-    );
-}
-
-pub(super) fn draw_tools_pane(buf: &mut Buffer, area: Rect, app: &App) {
-    if area.height == 0 {
-        return;
-    }
-    draw_header(buf, area, "tools");
     let width = area.width as usize;
-    let dim = Style::default().fg(Color::Gray);
-    let lines = app.panes.tools.iter().rev().flat_map(|e| {
-        let outcome = match e.done {
-            None => ToolOutcome::Running,
-            Some((is_error, elapsed_ms)) => ToolOutcome::Done {
-                is_error,
-                elapsed_ms,
-                reason: "",
-            },
-        };
-        e.tail
-            .iter()
-            .rev()
-            .map(move |l| Line::styled(format!("  {l}"), dim))
-            .chain(std::iter::once(tool_summary_line(
-                &e.leading, &e.body, outcome, width,
-            )))
-    });
-    draw_body(buf, area, lines);
+    let dim = Style::default().fg(Color::DarkGray);
+    let think = latest_think_line(app, width.saturating_sub(2));
+    let tool = running_tool(app);
+    let mut y = area.y;
+    let end = area.y + rows;
+    if let Some(text) = think {
+        if y < end {
+            let line = Line::styled(format!("┊ {text}"), dim.add_modifier(Modifier::ITALIC));
+            buf.set_line(area.x, y, &line, area.width);
+            y += 1;
+        }
+    }
+    if let Some(bar) = tool {
+        if y < end {
+            let secs = app
+                .tool_started_at
+                .map(|t| now.saturating_duration_since(t).as_secs())
+                .unwrap_or(0);
+            let body = bar.body.split_whitespace().collect::<Vec<_>>().join(" ");
+            let head = format!(
+                "┊ ▸ {}{} {secs}s",
+                bar.leading.trim(),
+                if body.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {body}")
+                }
+            );
+            let line = Line::styled(
+                fit_width(&head, width),
+                Style::default().fg(Color::Indexed(245)),
+            );
+            buf.set_line(area.x, y, &line, area.width);
+        }
+    }
 }

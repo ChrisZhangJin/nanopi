@@ -91,8 +91,7 @@ pub(super) fn wanted_dock_height_at(app: &App, width: u16, term_rows: u16) -> u1
         return DOCK_HEIGHT + queued;
     }
     let base = base_dock_height(app, width, term_rows);
-    let (think, tools) = panes_for(app, base, term_rows);
-    base + think + tools
+    base + preview_rows(app, preview_budget(base, term_rows))
 }
 
 /// The dock's height without the think and tools panes, with no overlay.
@@ -116,25 +115,21 @@ fn base_dock_height(app: &App, width: u16, term_rows: u16) -> u16 {
         )
 }
 
-/// Pane rows for a `base`-high dock: what fits while leaving a quarter of
-/// the screen (at least 3 rows) to the conversation.
-fn panes_for(app: &App, base: u16, term_rows: u16) -> (u16, u16) {
+/// Rows the preview may take in `base`-high dock on a `term_rows` screen:
+/// what fits while leaving a quarter of the screen (at least 3 rows) to
+/// the conversation.
+fn preview_budget(base: u16, term_rows: u16) -> u16 {
     let conversation = (term_rows / 4).max(3);
-    pane_heights(
-        app,
-        term_rows.saturating_sub(conversation).saturating_sub(base),
-    )
+    term_rows.saturating_sub(conversation).saturating_sub(base)
 }
 
-/// Think and tools pane rows of a dock drawn in `area`.
-pub(super) fn dock_pane_rows(app: &App, area: Rect) -> (u16, u16) {
+/// Preview rows of a dock drawn in `area`.
+pub(super) fn dock_preview_rows(app: &App, area: Rect) -> u16 {
     let base = base_dock_height(app, area.width, app.term_rows);
-    let (think, tools) = panes_for(app, base, app.term_rows);
     let room = area
         .height
         .saturating_sub(DOCK_HEIGHT + queued_area_rows(app) + pending_area_rows(app));
-    let tools = tools.min(room);
-    (think.min(room - tools), tools)
+    preview_rows(app, preview_budget(base, app.term_rows)).min(room)
 }
 
 /// Rows the dock's `Queued` area needs: one header, up to
@@ -304,7 +299,7 @@ pub(super) fn redraw_inner(term: &mut Term, app: &mut App) -> Result<()> {
     // measured at (the panel split records the narrower left column instead).
     app.agents_view.note_draw_area(screen.width, app.term_rows);
     let want = wanted_dock_height(app);
-    let (think, tools) = dock_pane_rows(
+    let preview = dock_preview_rows(
         app,
         Rect {
             x: 0,
@@ -314,10 +309,10 @@ pub(super) fn redraw_inner(term: &mut Term, app: &mut App) -> Result<()> {
         },
     );
     if want != app.dock_h {
-        let keep_top = think + tools < app.panes.dock_rows;
+        let keep_top = preview < app.panes.dock_rows;
         set_dock_height(term, app, want, keep_top)?;
     }
-    app.panes.dock_rows = think + tools;
+    app.panes.dock_rows = preview;
     term.draw(|f| {
         let area = f.area();
         draw_dock(f.buffer_mut(), area, app);

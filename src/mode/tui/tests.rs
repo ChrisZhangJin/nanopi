@@ -3548,18 +3548,11 @@ fn pane_app() -> App {
     let mut app = mkapp();
     app.turn_started_at = Some(std::time::Instant::now());
     note_thinking_delta(&mut app, "plan the change\n想一想");
-    app.panes.call("c1", " $ ", "cargo test");
-    app.panes.result(
-        "c1",
-        "one\ntwo\n\u{1b}[31mred\u{1b}[0m\nprog 1%\rprog 100%",
-        false,
-        1200,
-    );
     app
 }
 
 #[test]
-fn panes_show_think_above_tools_above_pending() {
+fn preview_shows_latest_think_above_pending() {
     let mut app = pane_app();
     app.pending_chat = Some(PendingChat {
         gate: ChatCommit::default(),
@@ -3568,47 +3561,29 @@ fn panes_show_think_above_tools_above_pending() {
         shown: None,
     });
     let text = dock_screen(&mut app, 80, 40);
-    let at = |needle: &str| {
-        text.find(needle)
-            .unwrap_or_else(|| panic!("{needle} missing:\n{text}"))
-    };
-    assert!(at("── thinking") < at("plan the change"));
-    assert!(at("plan the change") < at("想一想"));
-    assert!(at("想一想") < at("── tools"));
-    assert!(at("── tools") < at("✓ bash  cargo test  1.2s"));
-    assert!(at("✓ bash") < at("prog 100%"));
-    assert!(at("prog 100%") < at("Pending"));
-    assert!(!text.contains('\u{1b}') && !text.contains("[31m") && !text.contains("prog 1%"));
+    assert!(text.contains("┊ 想一想"), "{text}");
+    assert!(
+        !text.contains("plan the change"),
+        "only the latest line: {text}"
+    );
+    assert!(!text.contains("── "), "no pane rules: {text}");
+    assert!(text.find("┊ 想一想").unwrap() < text.find("Pending").unwrap());
 }
 
+/// The think line is cut to the dock width and the stored text stays capped.
 #[test]
-fn panes_keep_the_newest_rows_and_wrap_wide_text() {
+fn preview_think_line_wraps_by_cut_and_text_is_capped() {
     let mut app = mkapp();
     app.turn_started_at = Some(std::time::Instant::now());
-    for i in 0..30 {
-        note_thinking_delta(&mut app, &format!("line{i:02}\n"));
-    }
-    let text = dock_screen(&mut app, 80, 40);
-    assert!(text.contains("line29") && text.contains("line25"), "{text}");
-    assert!(!text.contains("line24"), "five content rows: {text}");
-
-    app.panes.clear();
-    app.panes.push_think(&"宽".repeat(30), true);
-    let text = dock_screen(&mut app, 20, 40);
-    assert_eq!(text.matches('宽').count(), 30, "wrapped, not cut: {text}");
-
+    note_thinking_delta(&mut app, &format!("{}\n", "x".repeat(200)));
+    let text = dock_screen(&mut app, 40, 40);
+    assert!(text.lines().any(|l| l.starts_with("┊ x")), "{text}");
     app.panes.push_think(&"é".repeat(10_000), false);
     assert!(app.panes.think.len() <= THINK_CAP);
-    for i in 0..40 {
-        app.panes.call(&format!("c{i}"), " read ", "f");
-    }
-    app.panes.result("c39", &"x\n".repeat(100), false, 1);
-    assert_eq!(app.panes.tools.len(), TOOL_LOG_CAP);
-    assert_eq!(app.panes.tools.back().unwrap().tail.len(), TOOL_TAIL_LINES);
 }
 
 #[test]
-fn panes_hide_without_content_or_turn() {
+fn preview_hides_without_content_or_turn() {
     let mut app = pane_app();
     app.panes.clear();
     assert_eq!(wanted_dock_height_at(&app, 80, 40), DOCK_HEIGHT);
@@ -3616,14 +3591,32 @@ fn panes_hide_without_content_or_turn() {
     let mut app = pane_app();
     app.turn_started_at = None;
     assert_eq!(wanted_dock_height_at(&app, 80, 40), DOCK_HEIGHT);
-    assert!(!dock_screen(&mut app, 80, 40).contains("── "));
+    assert!(!dock_screen(&mut app, 80, 40).contains("┊"));
 }
 
+/// The preview is at most two rows: the think line and the running tool.
+/// Its height is fixed by content, so a delta never resizes it beyond that.
 #[test]
-fn panes_shrink_on_short_terminals_and_hide_under_an_overlay() {
+fn preview_is_at_most_two_rows_and_shrinks_on_short_terminals() {
     let mut app = pane_app();
-    let full = DOCK_HEIGHT + 2 * (PANE_ROWS + 1);
-    assert_eq!(wanted_dock_height_at(&app, 80, 40), full);
+    assert_eq!(wanted_dock_height_at(&app, 80, 40), DOCK_HEIGHT + 1);
+    app.pending_tool_calls.push((
+        "c1".into(),
+        PendingBar {
+            leading: " $ ".into(),
+            body: "cargo test".into(),
+            wait: BarWait::Run,
+        },
+    ));
+    app.tool_started_at = Some(std::time::Instant::now());
+    assert_eq!(wanted_dock_height_at(&app, 80, 40), DOCK_HEIGHT + 2);
+    let text = dock_screen(&mut app, 80, 40);
+    assert!(text.contains("┊ 想一想"), "{text}");
+    assert!(text.contains("┊ ▸ $ cargo test 0s"), "{text}");
+    assert!(!text.contains("plan the change"), "{text}");
+    // A further think delta never adds rows.
+    note_thinking_delta(&mut app, "more\nand more\n");
+    assert_eq!(wanted_dock_height_at(&app, 80, 40), DOCK_HEIGHT + 2);
     for rows in 8..40 {
         let want = wanted_dock_height_at(&app, 80, rows);
         let conversation = (rows / 4).max(3);
@@ -3635,23 +3628,13 @@ fn panes_shrink_on_short_terminals_and_hide_under_an_overlay() {
         app.input.insert_str("typed");
         assert!(dock_screen(&mut app, 80, rows.max(DOCK_HEIGHT)).contains("> typed"));
     }
-    // Room for one row only: the tools header.
-    app.term_rows = 14;
-    assert_eq!(pane_heights(&app, 1), (0, 1));
-    assert_eq!(pane_heights(&app, 0), (0, 0));
-
-    // A delta or a further call never changes the height.
-    note_thinking_delta(&mut app, "more\nand more\n");
-    app.panes.call("c2", " read ", "x");
-    assert_eq!(wanted_dock_height_at(&app, 80, 40), full);
-
     app.palette = Some(MenuState::new(vec![MenuItem::new(
         "/quit",
         "",
         SlashCmd::Quit,
     )]));
     assert_eq!(wanted_dock_height_at(&app, 80, 40), DOCK_HEIGHT);
-    assert!(!dock_screen(&mut app, 80, 40).contains("── "));
+    assert!(!dock_screen(&mut app, 80, 40).contains("┊"));
 }
 
 #[test]
@@ -3780,15 +3763,97 @@ fn a_tool_result_event_draws_one_summary_line() {
         },
     )
     .unwrap();
+    // No card in the conversation, failure or not.
     let held = crate::mode::agent_panel::release();
-    let texts: Vec<String> = held
-        .iter()
-        .map(|r| r.spans.iter().map(|(t, _)| t.as_str()).collect())
-        .collect();
-    assert_eq!(texts, vec!["✗ bash  echo hi  32ms  boom"]);
-    assert!(held[0].bg.is_none());
-    assert_eq!(app.panes.tools[0].tail, vec!["hi", "there", "boom"]);
+    assert!(held.is_empty(), "{} rows held", held.len());
+    assert_eq!(
+        app.trace.calls.back().unwrap().output,
+        vec!["hi", "there", "boom"]
+    );
     assert_eq!(app.last_tool_output.as_ref().unwrap().content, content);
+}
+
+/// Ctrl+O expands the last tool output even though no card was drawn:
+/// the output is stashed by the result event, not printed beside a line.
+#[tokio::test]
+async fn ctrl_o_expands_the_last_output_without_a_card() {
+    let _g = crate::test_lock();
+    let mut app = mkapp();
+    let mut term = test_term();
+    crate::mode::agent_panel::hold();
+    on_agent_event(
+        &mut term,
+        &mut app,
+        AgentEvent::ToolCall {
+            content_index: 0,
+            call: crate::event::ToolCall {
+                id: "c1".into(),
+                name: "bash".into(),
+                arguments: serde_json::json!({"command": "ls"}),
+            },
+        },
+    )
+    .unwrap();
+    on_agent_event(
+        &mut term,
+        &mut app,
+        AgentEvent::ToolResult {
+            call_id: "c1".into(),
+            tool_name: "bash".into(),
+            content: "alpha\nbeta".into(),
+            is_error: false,
+            elapsed_ms: 5,
+        },
+    )
+    .unwrap();
+    let _ = crate::mode::agent_panel::release();
+    assert_eq!(
+        app.last_tool_output.as_ref().unwrap().content,
+        "alpha\nbeta"
+    );
+    let token = CancellationToken::new();
+    let mut cancel = Some(token);
+    let mut follow_up: VecDeque<QueuedTurn> = VecDeque::new();
+    let agent_slot: Arc<Mutex<Option<Agent>>> = Arc::new(Mutex::new(None));
+    let mut ag_rx = None;
+    let mut steer_tx = None;
+    let mut turn_task = None;
+    handle_action(
+        KeyAction::ExpandLastTool,
+        &mut app,
+        &mut term,
+        &agent_slot,
+        &mut ag_rx,
+        &mut steer_tx,
+        &mut follow_up,
+        &mut cancel,
+        &mut turn_task,
+    )
+    .await
+    .expect("expand does not fail");
+    assert!(
+        app.last_tool_output.is_none(),
+        "expand-once: the stash is spent"
+    );
+}
+
+/// While the Trace panel is open the dock shows no preview: the panel
+/// already carries the call and the thinking.
+#[test]
+fn preview_is_suppressed_while_the_trace_panel_is_open() {
+    let mut app = pane_app();
+    app.pending_tool_calls.push((
+        "c1".into(),
+        PendingBar {
+            leading: " $ ".into(),
+            body: "ls".into(),
+            wait: BarWait::Run,
+        },
+    ));
+    app.tool_started_at = Some(std::time::Instant::now());
+    assert_eq!(wanted_dock_height_at(&app, 80, 40), DOCK_HEIGHT + 2);
+    app.trace_view = Some(TraceView::default());
+    assert_eq!(wanted_dock_height_at(&app, 80, 40), DOCK_HEIGHT);
 }
 
 #[test]
@@ -10379,8 +10444,8 @@ fn strip_tip_at_turn_start() {
     assert!(row.contains("Tip:"), "{row}");
 }
 
-/// While thinking the tip fills the row after `✻ thinking · Ns`; the text
-/// itself is in the think pane.
+/// While thinking, the row says `Ctrl+T for details` (the trace has the
+/// text) in place of a tip; the text itself stays in the preview above.
 #[test]
 fn strip_tip_while_thinking() {
     let Some(mut app) = waiting_app(5) else {
@@ -10389,7 +10454,7 @@ fn strip_tip_while_thinking() {
     note_thinking_delta(&mut app, "pondering the question");
     let row = strip_row(&app, 120);
     assert!(row.starts_with("✻ thinking · "), "{row}");
-    assert!(row.contains("Tip:"), "{row}");
+    assert!(row.contains("Ctrl+T for details"), "{row}");
     assert!(!row.contains("pondering"), "{row}");
 }
 
@@ -11725,20 +11790,8 @@ fn replayed_tool_calls_draw_one_line_and_no_panes() {
     crate::mode::agent_panel::hold();
     replay_history(&mut term, &mut app, &entries).unwrap();
     let held = crate::mode::agent_panel::release();
-    let texts: Vec<String> = held
-        .iter()
-        .map(|r| r.spans.iter().map(|(t, _)| t.as_str()).collect())
-        .collect();
-    assert_eq!(texts, vec!["✗ bash  false  exit status 1"]);
-    assert!(app.panes.tools.is_empty() && app.panes.think.is_empty());
-}
-
-#[test]
-fn failure_reason_takes_a_report_headline_over_its_key_hint() {
-    assert_eq!(failure_reason("out\nexit 1\n\n"), "exit 1");
-    assert_eq!(failure_reason("boom"), "boom");
-    let report = report_preview("[agent a1 finished: failed] x\n# Report\nwhy", 80, "ctrl+g");
-    assert_eq!(failure_reason(&report), report.lines().next().unwrap());
+    assert!(held.is_empty(), "{} rows held", held.len());
+    assert!(app.panes.think.is_empty());
 }
 
 // ── Trace panel ─────────────────────────────────────────────────────

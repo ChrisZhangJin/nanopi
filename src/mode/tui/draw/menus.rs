@@ -249,7 +249,9 @@ fn draw_status_strip_body(buf: &mut Buffer, area: Rect, app: &App) {
                 left.clone(),
                 Style::default().fg(SECTION).add_modifier(Modifier::ITALIC),
             )];
-            if let Some(seg) = tip_segment(app, turn_elapsed, area.width as usize, &left) {
+            if let Some(seg) = trace_hint(app, &left, area.width as usize) {
+                spans.push(Span::styled(seg, tip_style));
+            } else if let Some(seg) = tip_segment(app, turn_elapsed, area.width as usize, &left) {
                 spans.push(Span::styled(seg, tip_style));
             }
             buf.set_line(area.x, area.y, &Line::from(spans), area.width);
@@ -265,12 +267,30 @@ fn draw_status_strip_body(buf: &mut Buffer, area: Rect, app: &App) {
             left.clone(),
             Style::default().fg(SECTION).add_modifier(Modifier::ITALIC),
         )];
-        if let Some(seg) = tip_segment(app, turn_elapsed, area.width as usize, &left) {
+        if let Some(seg) = trace_hint(app, &left, area.width as usize) {
+            spans.push(Span::styled(seg, tip_style));
+        } else if let Some(seg) = tip_segment(app, turn_elapsed, area.width as usize, &left) {
             spans.push(Span::styled(seg, tip_style));
         }
         buf.set_line(area.x, area.y, &Line::from(spans), area.width);
     }
     // else: leave blank
+}
+
+/// ` · Ctrl+T for details` while the turn has thinking or tool calls
+/// to inspect and the Trace panel is closed; the bound key is shown.
+/// Replaces the rotating tip for that moment.
+fn trace_hint(app: &App, left: &str, width: usize) -> Option<String> {
+    if app.trace_view.is_some() || app.trace.is_empty() {
+        return None;
+    }
+    let key = app
+        .bindings
+        .get(crate::keys::ActionId::ToggleTracePanel)
+        .map_or_else(|| "(unbound)".to_string(), crate::mode::tips::key_label);
+    let seg = format!(" · {key} for details");
+    let avail = width.saturating_sub(crate::mode::agents_strip::display_width(left));
+    (crate::mode::agents_strip::display_width(&seg) <= avail).then_some(seg)
 }
 
 /// Split a string at the given byte position, returning (pre, post).
