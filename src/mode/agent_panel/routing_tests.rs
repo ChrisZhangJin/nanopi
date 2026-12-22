@@ -71,12 +71,23 @@ fn screenshot_case_leads_with_the_cutoff() {
     };
     let mut view = PanelView::new(&entry, None);
     view.show_tab(Tab::Brief);
-    for width in [115, 40, 12] {
+    // 51 is the side pane of a 115-column terminal.
+    let pane = split(Rect::new(0, 0, 115, 60)).1.width;
+    assert_eq!(pane, 51);
+    for width in [115, pane, 40, 12] {
         let area = Rect::new(0, 0, width, 60);
         let mut buf = Buffer::empty(area);
         let ctx = PanelCtx::new(Focus::Panel, "f2", None);
         draw_panel(&mut buf, area, &view, Instant::now(), &ctx);
         let drawn: String = buf.content.iter().map(|c| c.symbol()).collect();
+        if width == pane {
+            // The reason is on screen without scrolling.
+            for y in 0..30 {
+                let line: String = (0..width).map(|x| buf[(x, y)].symbol()).collect();
+                println!("{}", line.trim_end());
+            }
+            assert!(drawn.contains("0.852"), "{drawn}");
+        }
         if width == 115 {
             for y in 0..30 {
                 let line: String = (0..width).map(|x| buf[(x, y)].symbol()).collect();
