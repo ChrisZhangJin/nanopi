@@ -882,7 +882,11 @@ fn routing_lines(dir: &Path, content: Option<&str>) -> Vec<CardLine> {
         (None, Some(source)) => out.push(body(format!("  Source: {source} (policy not recorded)"))),
         (None, None) => out.push(body("  Policy: not recorded".into())),
     }
-    if let Some(n) = &eligible {
+    // Not repeated when the explanation already gave the count.
+    let counted = out
+        .iter()
+        .any(|l| l.text.contains(" were eligible but only "));
+    if let Some(n) = eligible.as_ref().filter(|_| !counted) {
         out.push(body(format!(
             "  Eligible candidates: {n} (qualified models incl. the selected one; not requests)"
         )));

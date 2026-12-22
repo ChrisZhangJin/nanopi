@@ -52,6 +52,10 @@ fn screenshot_case_leads_with_the_cutoff() {
     }
     assert!(!text.contains("raw router wording"), "{text}");
     assert!(!text.contains("  Selected: "), "named twice: {text}");
+    assert!(
+        !text.contains("Eligible candidates:"),
+        "counted twice: {text}"
+    );
     assert!(text.find("Why:") < text.find("Selected model:"), "{text}");
 
     // The pane of a 115-column terminal, and a very narrow one.
