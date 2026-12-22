@@ -7,8 +7,8 @@
 //! so a fixture that drops the contract fails with a clear panic in the
 //! test instead of the tool's "`goals` is required" in-band error.
 //!
-//! `nanopi_bin` / `nanopi_cmd` spawn the binary under test. Each test
-//! binary compiles this module on its own and uses only part of it.
+//! `nanopi_bin` / `nanopi_cmd` spawn the binary under test. The one
+//! integration binary compiles this module and uses only part of it.
 #![allow(dead_code)]
 
 /// Fill in a valid `goals` + `plan` wherever a dispatch item lacks one.
@@ -68,4 +68,28 @@ pub fn nanopi_cmd(home: impl AsRef<std::path::Path>) -> std::process::Command {
         cmd.env_remove(var);
     }
     cmd
+}
+
+/// Process-wide env/profile lock. All suites now share one process, so a
+/// test that mutates `NANOPI_HOME` / `NANOPI_BASE` / `profile::switch`
+/// state must not overlap one that depends on them. Writers take
+/// [`env_exclusive`]; in-process readers that rely on the isolated home
+/// (agent_spawn's `isolate_parent_home`) take [`env_shared`] and run in
+/// parallel with each other. Never poisoned (tokio's lock).
+static ENV_LOCK: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
+/// Exclusive hold for sync tests that set/remove process env. Must not be
+/// called from inside an async runtime.
+pub fn env_exclusive() -> tokio::sync::RwLockWriteGuard<'static, ()> {
+    ENV_LOCK.blocking_write()
+}
+
+/// Shared hold for async tests that read the process env.
+pub async fn env_shared() -> tokio::sync::RwLockReadGuard<'static, ()> {
+    ENV_LOCK.read().await
+}
+
+/// [`env_shared`] for sync tests (not inside an async runtime).
+pub fn env_shared_blocking() -> tokio::sync::RwLockReadGuard<'static, ()> {
+    ENV_LOCK.blocking_read()
 }

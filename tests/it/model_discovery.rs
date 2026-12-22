@@ -1,5 +1,5 @@
 //! Discovery and account commands use only loopback mocks and dummy credentials.
-mod common;
+use crate::common;
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;

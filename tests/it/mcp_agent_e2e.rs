@@ -13,8 +13,6 @@
 //! `print_mode_ctrl_c_stops_all_background_agents` was flaky for exactly
 //! that reason.
 
-#![cfg(unix)]
-
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -23,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-mod common;
+use crate::common;
 
 // ------------------------------------------------------- fake MCP server
 

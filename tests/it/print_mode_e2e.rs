@@ -17,9 +17,9 @@
 
 use std::io::{Read, Write};
 
-mod common;
+use crate::common;
 
-/// `with_contract` from tests/common/mod.rs: the minimal goals+plan every
+/// `with_contract` from tests/it/common/mod.rs: the minimal goals+plan every
 /// `agent` dispatch must carry since the goal/step contract (see
 /// `parse_item`), rendered into the scripted tool call below.
 fn dispatch_args(args: serde_json::Value) -> String {

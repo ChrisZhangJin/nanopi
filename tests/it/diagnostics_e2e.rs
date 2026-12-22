@@ -1,5 +1,5 @@
 //! Offline CLI contract: diagnostics are opt-in and summaries need no model.
-mod common;
+use crate::common;
 
 use std::process::Command;
 

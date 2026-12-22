@@ -1,5 +1,5 @@
 //! All startup tests exit before chat or use an isolated home and dummy data.
-mod common;
+use crate::common;
 
 use std::fs;
 use std::path::Path;

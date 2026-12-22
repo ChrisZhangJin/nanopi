@@ -62,8 +62,6 @@
 //! are equally optional. Retargeting it to `extension-events` would
 //! remove that proof.
 
-#![cfg(feature = "wasm")]
-
 use std::path::PathBuf;
 
 use nanopi::command::CommandAction;

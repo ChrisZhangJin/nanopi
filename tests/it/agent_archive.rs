@@ -1,7 +1,7 @@
 //! Phase 02 end-to-end proof of the archive lifecycle (ARC-04/05, D-06,
 //! D-07, D-09, D-10) using only the public `nanopi` lib API and tempfile
 //! dirs — no real `nanopi -p` process is spawned here (see
-//! `tests/agent_runtime.rs` for that style).
+//! `tests/it/agent_runtime.rs` for that style).
 
 use nanopi::agent::brief::{render_brief_with_meta, BriefMeta, BriefSpec};
 use nanopi::archive;

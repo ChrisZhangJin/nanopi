@@ -5,9 +5,8 @@
 //! request's tools array advertises `agent` (children never get it).
 //!
 //! Run in debug and with `--release` (panic = "abort").
-#![cfg(unix)]
 
-mod common;
+use crate::common;
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -101,7 +100,7 @@ fn is_parent(req: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// `with_contract` from tests/common/mod.rs: the minimal goals+plan every
+/// `with_contract` from tests/it/common/mod.rs: the minimal goals+plan every
 /// dispatch must carry since the goal/step contract (see `parse_item`).
 /// Kept here so a fixture that drops the contract fails with a clear
 /// panic instead of the tool's "`goals` is required" in-band error.
@@ -764,7 +763,7 @@ fn sc6_cross_process_stale_write() {
 // agent-control keybinding being added.
 #[test]
 fn sc_no_agent_ui_controls() {
-    let keys = include_str!("../src/keys.rs");
+    let keys = include_str!("../../src/keys.rs");
     let lower = keys.to_lowercase();
     for line in lower.lines() {
         if line.contains("agent") {

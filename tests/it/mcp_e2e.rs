@@ -13,9 +13,7 @@
 //! flight, `ps` no longer finding the process — with a deadline that only
 //! ever fires when something is genuinely broken.
 
-#![cfg(unix)]
-
-mod common;
+use crate::common;
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};

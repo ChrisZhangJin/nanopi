@@ -18,9 +18,7 @@
 //! installing its handlers; sent earlier, the process would die by the
 //! signal (no exit code) and the test would be measuring startup.
 
-#![cfg(unix)]
-
-mod common;
+use crate::common;
 
 use std::io::{Read, Write};
 use std::os::fd::{FromRawFd, OwnedFd, RawFd};

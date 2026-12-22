@@ -3,6 +3,8 @@
 //! switch back and forth, check isolation, persistence across a reload,
 //! and that the legacy `config.toml` still works as the default profile.
 
+use crate::common;
+
 use std::path::Path;
 
 use nanopi::config::{load_config, load_config_from, Config};
@@ -106,6 +108,19 @@ fn profiles_switch_stay_isolated_and_persist() {
 fn switch_redirects_load_config() {
     let home = home_with_profiles();
     let cwd = tempfile::tempdir().unwrap();
+    // Exclusive: no other test may read the process env or profile state
+    // while NANOPI_HOME points here. Restored on drop, even on panic.
+    let _env = common::env_exclusive();
+    struct Restore(Option<std::ffi::OsString>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(v) => std::env::set_var("NANOPI_HOME", v),
+                None => std::env::remove_var("NANOPI_HOME"),
+            }
+        }
+    }
+    let _restore = Restore(std::env::var_os("NANOPI_HOME"));
     std::env::set_var("NANOPI_HOME", home.path());
 
     let model = || load_config(cwd.path()).unwrap().model;
@@ -134,5 +149,4 @@ fn switch_redirects_load_config() {
 
     profile::switch(profile::DEFAULT).unwrap();
     assert_eq!(model().as_deref(), Some("legacy-model"));
-    std::env::remove_var("NANOPI_HOME");
 }

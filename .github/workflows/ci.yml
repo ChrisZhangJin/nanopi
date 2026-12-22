@@ -11,17 +11,24 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  check:
-    name: check + test
+  # Three independent jobs so the slow wasm compile and clippy run in
+  # parallel with the test job instead of queueing behind it. Each has its
+  # own rust-cache `shared-key`: they build different target sets/features
+  # (and clippy uses a different profile of artifacts), so sharing one
+  # cache would have the jobs overwrite each other's entries.
+  test:
+    name: test
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt, clippy
+          components: rustfmt
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-test
 
       - name: cargo fmt --check
         run: cargo fmt --all -- --check
@@ -30,24 +37,53 @@ jobs:
       - name: cargo check
         run: cargo check --all-targets
 
-      # The release matrix ships `-wasm` variants for every Linux target, so
-      # a compile error that only appears under the feature would otherwise
-      # stay invisible until a tag is pushed. Checked, not tested: pulling in
-      # wasmtime + cranelift already costs a few minutes, and the feature's
-      # behavioural tests run via `make test` (Makefile:258).
+      - name: cargo test
+        # Default parallel run. Measured locally: whole suite 283 s serial
+        # (--test-threads=1) vs 91 s parallel, identical results. The
+        # integration suites are one binary (tests/it); tests that mutate
+        # process-global state (NANOPI_HOME, profile::switch) are
+        # serialised by `common::env_exclusive()` there, and the lib tests
+        # by TEST_LOCK, so no global serial flag is needed.
+        run: cargo test --all-targets
+
+  # The release matrix ships `-wasm` variants for every Linux target, so
+  # a compile error that only appears under the feature would otherwise
+  # stay invisible until a tag is pushed. Checked, not tested: pulling in
+  # wasmtime + cranelift already costs a few minutes, and the feature's
+  # behavioural tests run via `make test-wasm`. Its own job so those
+  # minutes overlap with `test` and `clippy`.
+  wasm-check:
+    name: check (wasm)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-wasm
+
       - name: cargo check --features wasm
         run: cargo check --all-targets --features wasm
+
+  clippy:
+    name: clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-clippy
 
       - name: cargo clippy
         run: cargo clippy --all-targets -- -D warnings
         continue-on-error: true
-
-      - name: cargo test
-        # Default parallel run. Measured locally: whole suite 283 s serial
-        # (--test-threads=1) vs 91 s parallel, identical results. Tests that
-        # mutate the environment are serialised by TEST_LOCK inside each
-        # test binary, so no global serial flag is needed.
-        run: cargo test --all-targets
 
   # The release matrix ships a `windows-x86_64` binary, but every job
   # above runs on Linux — so a `cfg`-gated break on Windows stayed
@@ -66,7 +102,7 @@ jobs:
   # rustc diagnostics this class of bug produces (the unresolved-`libc`
   # error and `signal_name`'s dead-code warning) without inheriting
   # clippy's pre-existing, platform-independent opinions — those are
-  # why the Linux clippy step above is `continue-on-error`, and a new
+  # why the Linux clippy job above is `continue-on-error`, and a new
   # job that is red on day one teaches everyone to ignore it.
   windows-check:
     name: check (windows)

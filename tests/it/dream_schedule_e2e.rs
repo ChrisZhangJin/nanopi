@@ -1,5 +1,5 @@
 //! Public CLI checks: no scheduler or provider is contacted by an unscheduled run.
-mod common;
+use crate::common;
 
 #[test]
 fn unscheduled_status_is_local_and_worker_refuses() {
