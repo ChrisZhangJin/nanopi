@@ -466,8 +466,16 @@ fn workflow_default_shows_plan_steps_and_a_correlated_request() {
         s.contains("reply · request #1 · the reply for request one · Reconstructed from session"),
         "{s}"
     );
-    // The clock of the submitted step comes from the RFC3339 header.
-    assert!(s.contains("12-21 12:00:00"), "{s}");
+    // The clock of the submitted step comes from the RFC3339 header,
+    // shown in the viewer's zone (CI runs in UTC, not the header's +08:00).
+    let done_at = chrono::DateTime::parse_from_rfc3339("2026-12-21T12:00:00+08:00")
+        .unwrap()
+        .with_timezone(&chrono::Local)
+        .format("%m-%d %H:%M:%S");
+    assert!(
+        s.contains(&format!("✓ 1. prepare files · {done_at}")),
+        "{s}"
+    );
 }
 
 /// Fixture (b): the request overview must not manufacture a duration or
