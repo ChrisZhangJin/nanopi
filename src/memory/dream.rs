@@ -276,7 +276,8 @@ Given new daily notes and the existing entry index, decide what to keep. Rules:\
 - One entry per reusable lesson. Merge repeats into the existing entry (op merge). Keep conflicting results apart with their conditions; \
 never generalize two successes into a rule. If a note contradicts an existing entry, mark that entry needs_review and create a separate entry.\n\
 - Troubleshooting: symptom, conditions, fix (the step that worked), verification, skip (attempts to skip). Unverified => verified=false.\n\
-- Environment: only alias, purpose and scope. Never host addresses, user names, paths, credentials, or past approvals.\n\
+- Environment: purpose (required), scope, summary; aliases optional. Keep non-secret details (IP addresses, hosts, ports, service URLs, user names, paths, \
+Kubernetes cluster/namespace/pod) in environment entries, not in troubleshooting or method entries. Never credentials or past approvals.\n\
 - Chat, routine status and one-off details are not worth keeping: ignore them.\n\
 - You may archive or forget an entry that is superseded or of no further value, pin/unpin your own pins; give a reason each time.\n\
 Reply with ONLY one JSON object:\n\
@@ -430,7 +431,7 @@ pub(crate) async fn run(
             continue;
         }
         let env = n.kind == Kind::Environment;
-        if let Err(p) = check_text(&n.text, env) {
+        if let Err(p) = check_text(&n.text) {
             rejected.push((n.id.clone(), format!("not sent: {p}")));
             continue;
         }
@@ -472,7 +473,7 @@ pub(crate) async fn run(
                 n.text.clone()
             };
             let fallback = "general";
-            let project = if check_text(&n.project, true).is_ok() {
+            let project = if check_text(&n.project).is_ok() {
                 &n.project
             } else {
                 fallback
@@ -497,8 +498,8 @@ pub(crate) async fn run(
         for e in entries {
             let env = e.kind == Kind::Environment;
             if (env && !full)
-                || check_text(e.title(), env).is_err()
-                || check_text(e.get("aliases"), env).is_err()
+                || check_text(e.title()).is_err()
+                || check_text(e.get("aliases")).is_err()
             {
                 continue;
             }
@@ -590,7 +591,7 @@ pub(crate) async fn run(
             store.write_index(&st)?;
         }
         super::dream_progress::applied(processed, applied);
-        if check_text(&parsed.summary, true).is_ok() && !parsed.summary.trim().is_empty() {
+        if check_text(&parsed.summary).is_ok() && !parsed.summary.trim().is_empty() {
             let s: String = parsed
                 .summary
                 .chars()
@@ -681,7 +682,7 @@ fn reason(r: &str) -> Result<String> {
     if r.is_empty() {
         bail!("missing reason");
     }
-    check_text(r, true).map_err(|e| anyhow::anyhow!("reason {e}"))?;
+    check_text(r).map_err(|e| anyhow::anyhow!("reason {e}"))?;
     Ok(r.chars().filter(|c| !c.is_control()).take(300).collect())
 }
 
@@ -739,7 +740,7 @@ fn apply(
                     .iter()
                     .any(|s| notes.get(s).is_none_or(|n| n.kind != Kind::Environment))
                 {
-                    bail!("create `{id}`: environment entries must come from notes the user approved as environments");
+                    bail!("create `{id}`: environment entries must come from environment notes");
                 }
             }
             if sources.iter().any(|s| {
@@ -763,7 +764,6 @@ fn apply(
             let r = reason(&r)?;
             let e = existing(&id)?;
             let srcs = sources_ok(&sources)?;
-            let env = e.kind == Kind::Environment;
             let mut text = e.raw.clone();
             for (key, add) in [
                 ("aliases", aliases),
@@ -781,7 +781,7 @@ fn apply(
                     {
                         bail!("merge `{id}`: invalid {key} item");
                     }
-                    check_text(&a, env).map_err(|p| anyhow::anyhow!("merge `{id}`: {p}"))?;
+                    check_text(&a).map_err(|p| anyhow::anyhow!("merge `{id}`: {p}"))?;
                     if !list.contains(&a) {
                         list.push(a);
                     }

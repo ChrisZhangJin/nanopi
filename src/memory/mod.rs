@@ -7,7 +7,7 @@
 //!
 //! Trust rules enforced here rather than by prompt:
 //! - all text entering the store is validated: no credentials, no
-//!   recorded approvals, no host addresses or user paths;
+//!   recorded approvals (hosts, user names and paths are allowed);
 //! - environment entries never leave the machine unless the active
 //!   profile says `memory_disclosure = "full"` for the exact endpoint
 //!   (see [`DisclosureGuard`]); everything else fails closed;
@@ -258,6 +258,7 @@ pub(crate) fn secret_problem(text: &str) -> Option<&'static str> {
     static CRED: OnceLock<Regex> = OnceLock::new();
     static TOKEN: OnceLock<Regex> = OnceLock::new();
     static APPROVAL: OnceLock<Regex> = OnceLock::new();
+    static ARG: OnceLock<Regex> = OnceLock::new();
     static RANDOM: OnceLock<Regex> = OnceLock::new();
     if RESERVED.iter().any(|r| text.contains(r)) {
         return Some("contains a reserved memory marker");
@@ -268,7 +269,9 @@ pub(crate) fn secret_problem(text: &str) -> Option<&'static str> {
     }) {
         return Some("contains control characters");
     }
-    if re(&CRED, r"(?i)\b(pass(word|wd|phrase)?|pwd|secret|token|api[_ -]?key|access[_ -]?key|private[_ -]?key|credential|auth)s?\b\s*(is|was|[:=])").is_match(text)
+    if re(&CRED, r#"(?i)(\b|_)(pgpassword|pass(word|wd|phrase)?|pwd|secret|token|api[_ -]?key|access[_ -]?key|private[_ -]?key|credential|auth|authorization)s?\b["']?\s*(is|was|[:=])"#).is_match(text)
+        || re(&ARG, r#"(?i)--(password|passwd|token|secret|client-secret|api-key)[ =]+["']?(?u-i:[^ \t\r\n<$"'-])|\bcurl\b(?u-i:[^\n])*[ \t](-u|--user)[ =]*["']?[A-Za-z0-9._@-]+:(?u-i:[^ \t\r\n$])|\b(sshpass|docker[ \t]+login)\b(?u-i:[^\n])*[ \t]-p[ \t]*["']?(?u-i:[^ \t\r\n$<-])|\bmysql(dump|admin)?\b(?u-i:[^\n])*[ \t](?-i:-p)(?u-i:[^ \t\r\n$<,.;:)`])|[?&](sig|signature|key)="#).is_match(text)
+        || url_password(text)
         || text.contains("-----BEGIN")
     {
         return Some("looks like a credential");
@@ -280,7 +283,10 @@ pub(crate) fn secret_problem(text: &str) -> Option<&'static str> {
         .find_iter(text)
         .any(|m| {
             let s = m.as_str();
-            s.chars().any(|c| c.is_ascii_digit()) && s.chars().any(|c| c.is_ascii_alphabetic())
+            s.chars().any(|c| c.is_ascii_digit())
+                && s.chars().any(|c| c.is_ascii_alphabetic())
+                && !text[..m.start()].ends_with("sha256:")
+                && !is_compound_name(s)
         })
     {
         return Some("contains a long random-looking string (possible secret)");
@@ -291,53 +297,41 @@ pub(crate) fn secret_problem(text: &str) -> Option<&'static str> {
     None
 }
 
-/// Host addresses, account names and user paths: never stored.
-pub(crate) fn address_problem(text: &str) -> Option<&'static str> {
-    static IP4: OnceLock<Regex> = OnceLock::new();
-    static IP6: OnceLock<Regex> = OnceLock::new();
-    static USERHOST: OnceLock<Regex> = OnceLock::new();
+/// A password in `user:password@host`, with or without a URL scheme.
+/// Addresses, user names and URLs without one are ordinary memory text.
+fn url_password(text: &str) -> bool {
     static URL: OnceLock<Regex> = OnceLock::new();
-    static HOMEPATH: OnceLock<Regex> = OnceLock::new();
-    if re(&IP4, r"\b\d{1,3}(\.\d{1,3}){3}\b").is_match(text)
-        || re(&IP6, r"(?i)\b[0-9a-f]{1,4}(:[0-9a-f]{0,4}){3,7}\b").is_match(text)
-    {
-        return Some("contains an IP address");
-    }
-    if re(
-        &USERHOST,
-        r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*",
-    )
-    .is_match(text)
-    {
-        return Some("contains a user@host or e-mail address");
-    }
-    if re(&URL, r"(?i)\b[a-z][a-z0-9+.-]*://").is_match(text) {
-        return Some("contains a URL");
-    }
-    if re(&HOMEPATH, r"(/home/|/Users/|/root/|[A-Za-z]:\\Users\\)").is_match(text) {
-        return Some("contains a user-specific path");
-    }
-    None
+    static PORT: OnceLock<Regex> = OnceLock::new();
+    static BARE: OnceLock<Regex> = OnceLock::new();
+    // `://host:8080/a@b` is a port and a path, not a password.
+    re(&URL, r"://(?u-i:[^ \t\r\n/?#@:\[]*):((?u-i:[^ \t\r\n@]*))@")
+        .captures_iter(text)
+        .any(|c| !re(&PORT, r"^\d{1,5}[/?#]").is_match(&c[1]))
+        // `image:tag@sha256:…` is a pinned container image.
+        || re(&BARE, r#"(^|[ \t\n"'=(`])[A-Za-z0-9._-]+:(?u-i:[^ \t\r\n/@:]+)@([A-Za-z0-9\[][A-Za-z0-9.:\]-]*)"#)
+            .captures_iter(text)
+            .any(|c| !c[2].starts_with("sha256:"))
 }
 
-/// Additional rule for environment entries: no host names either.
-fn hostname_problem(text: &str) -> Option<&'static str> {
-    static FQDN: OnceLock<Regex> = OnceLock::new();
-    re(&FQDN, r"(?i)\b[a-z0-9-]+(\.[a-z0-9-]+)+\.(com|net|org|io|dev|cloud|internal|local|lan|corp|intranet|cn|de|uk|jp|us|eu|app|ai|sh)\b")
-        .is_match(text)
-        .then_some("contains a host name; store an approved alias instead")
+/// Long paths and generated resource names (pods, replica sets) are words
+/// joined by separators, unlike a key. UUIDs keep counting as random.
+fn is_compound_name(s: &str) -> bool {
+    static WORD: OnceLock<Regex> = OnceLock::new();
+    static UUID: OnceLock<Regex> = OnceLock::new();
+    let word = re(&WORD, r"^([A-Z]?[a-z0-9]*|[A-Z0-9]*)$");
+    let parts: Vec<&str> = s.split(['/', '-', '_']).collect();
+    parts.len() >= 3
+        && parts.iter().all(|p| p.len() <= 20 && word.is_match(p))
+        && !re(&UUID, r"(?i)[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}").is_match(s)
 }
 
-pub(crate) fn check_text(text: &str, environment: bool) -> Result<(), String> {
-    if let Some(p) = secret_problem(text).or_else(|| address_problem(text)) {
-        return Err(p.to_string());
+/// Environment details (addresses, hosts, ports, URLs, user names, paths)
+/// are allowed; credentials and recorded approvals are not.
+pub(crate) fn check_text(text: &str) -> Result<(), String> {
+    match secret_problem(text) {
+        Some(p) => Err(p.to_string()),
+        None => Ok(()),
     }
-    if environment {
-        if let Some(p) = hostname_problem(text) {
-            return Err(p.to_string());
-        }
-    }
-    Ok(())
 }
 
 fn one_line(s: &str, max: usize) -> Result<String, String> {
@@ -479,7 +473,6 @@ impl Draft {
     pub(crate) fn validate(&mut self) -> Result<Kind, String> {
         let kind =
             Kind::parse(&self.kind).ok_or("kind must be troubleshooting, method or environment")?;
-        let env = kind == Kind::Environment;
         self.title = one_line(&self.title, 120).map_err(|e| format!("title {e}"))?;
         if self.title.is_empty() {
             return Err("title is required".into());
@@ -521,15 +514,15 @@ impl Draft {
             {
                 return Err("troubleshooting entries need symptom and fix".into());
             }
-            Kind::Environment if self.purpose.trim().is_empty() || self.aliases.is_empty() => {
-                return Err("environment entries need an approved alias and a purpose".into());
+            Kind::Environment if self.purpose.trim().is_empty() => {
+                return Err("environment entries need a purpose".into());
             }
             Kind::Method if self.summary.trim().is_empty() => {
                 return Err("method entries need a summary".into());
             }
             _ => {}
         }
-        check_text(&self.all_text(), env).map_err(|p| format!("not stored: {p}"))?;
+        check_text(&self.all_text()).map_err(|p| format!("not stored: {p}"))?;
         Ok(kind)
     }
 
@@ -1272,7 +1265,7 @@ pub(crate) fn project_of(cwd: &Path) -> String {
         .and_then(|s| s.to_str())
         .unwrap_or("general");
     let s = slug(name);
-    if check_text(&s, true).is_ok() {
+    if check_text(&s).is_ok() {
         s
     } else {
         "general".into()

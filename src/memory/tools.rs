@@ -127,7 +127,7 @@ Do not search memory again for this task unless new, specific clues appear."
                 e.title()
             );
             if e.kind == Kind::Environment {
-                block.push_str("\nThis records an alias and purpose only. It is a candidate resource: confirm with the user and the current setup before using it.");
+                block.push_str("\nThis records environment details. It is a candidate resource: confirm with the user and the current setup before using it.");
                 if status.starts_with("needs_review") {
                     block.push_str(" It needs review and must not be presented as available.");
                 }
@@ -173,9 +173,10 @@ impl Tool for RememberTool {
             description: "Save a durable, reusable lesson to memory. mode=\"entry\" when the user asked you to remember it, corrected you, or confirmed the right answer/procedure (searchable at once); \
 mode=\"note\" for a lesson you noticed yourself, e.g. a verified workaround or root cause for a failed tool call (a daily note that /dream distills later). \
 One call per finished piece of work, not per turn. No raw logs or unverified guesses. \
-Never include passwords, keys, tokens, host addresses, user names, private paths, or that something was allowed before. \
+Never include passwords, keys, tokens, private keys, URL or command-line credentials, or that something was allowed before. \
+Non-secret environment details (IP addresses, hosts, ports, service URLs, user names, paths, aliases, Kubernetes cluster/namespace/pod) are fine without asking; put them in an environment entry. \
 Troubleshooting: symptom, conditions, fix (the step that worked), verification, skip (attempts that did not help); verified=false marks it a lead. \
-Environment: only an alias the user approved, its purpose and scope (requires user_approved_alias=true)."
+Environment: purpose (required), scope, summary; aliases are optional."
                 .into(),
             parameters: json!({
                 "type": "object",
@@ -196,8 +197,7 @@ Environment: only an alias the user approved, its purpose and scope (requires us
                     "scope": {"type": "string"},
                     "summary": {"type": "string"},
                     "verified": {"type": "boolean"},
-                    "last_verified": {"type": "string", "description": "YYYY-MM-DD"},
-                    "user_approved_alias": {"type": "boolean"}
+                    "last_verified": {"type": "string", "description": "YYYY-MM-DD"}
                 }
             }),
         }
@@ -211,10 +211,8 @@ Environment: only an alias the user approved, its purpose and scope (requires us
             .remove("mode")
             .and_then(|v| v.as_str().map(str::to_string))
             .unwrap_or_else(|| "note".into());
-        let approved = obj
-            .remove("user_approved_alias")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
+        // Older callers still send this; no approval is needed any more.
+        obj.remove("user_approved_alias");
         let mut draft: Draft =
             serde_json::from_value(args).map_err(|e| ToolError::InvalidArgs(e.to_string()))?;
         let project = project_of(&ctx.cwd);
@@ -225,9 +223,6 @@ Environment: only an alias the user approved, its purpose and scope (requires us
             Ok(k) => k,
             Err(e) => return Ok(out(format!("not remembered: {e}"), true)),
         };
-        if kind == Kind::Environment && !approved {
-            return Ok(out("not remembered: environment entries need an alias the user approved (user_approved_alias=true)".into(), true));
-        }
         if !matches!(mode.as_str(), "entry" | "note") {
             return Err(ToolError::InvalidArgs("mode must be entry or note".into()));
         }

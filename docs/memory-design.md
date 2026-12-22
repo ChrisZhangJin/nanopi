@@ -69,10 +69,16 @@ forget markers, and run logs). It never rewrites daily notes or transcripts.
   "all quiet" loop iterations are not recorded. Sub-agent results enter
   through the main session once it has their report.
 - **May be saved automatically:** low-sensitivity, evidenced lessons.
-- **Environments:** by default only an alias the user approved and its
-  purpose — no host addresses, user names or sensitive paths lifted from
-  logs.
-- **Never:** passwords, keys, tokens, or "was allowed last time".
+- **Environments:** a purpose plus non-secret details — IP addresses
+  (v4 and v6), hosts and domains, ports, service URLs, user names and
+  paths, aliases, Kubernetes cluster/namespace/pod — saved without asking,
+  by `remember` and Dream alike. An alias is optional. Environment facts
+  belong in environment entries: the disclosure setting applies by entry
+  kind, so details written into a troubleshooting or method entry are sent
+  wherever that entry is.
+- **Never:** passwords, API keys, tokens, private keys, credentials in a
+  URL or command line, or "was allowed last time". The checks are pattern
+  based and cannot recognise every secret.
 - **Troubleshooting entries** state: symptom, conditions where it applies,
   the step that worked, how that was verified, attempts to skip, source
   session. Anything unverified is marked as a lead, not a fix.
