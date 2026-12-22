@@ -56,6 +56,7 @@ pub mod resources;
 pub mod schedule;
 pub mod session;
 pub mod session_gc;
+pub mod session_startup;
 pub mod settings;
 pub mod settings_toml;
 pub mod stats;

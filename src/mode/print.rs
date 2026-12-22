@@ -15,6 +15,7 @@ use crate::agent::permission::PermissionGate;
 use crate::event::AgentEvent;
 use crate::render::stdout::StdoutRenderer;
 use crate::session::{self, SessionEntry};
+use crate::session_startup;
 use crate::settings;
 use crate::tool::ToolRegistry;
 
@@ -78,6 +79,46 @@ pub struct ChildOptions {
     pub worker: Option<crate::background::BgState>,
 }
 
+/// One background-agent drain inside `run_print_mode` — the main-turn
+/// drain and the extra-report drain both run it, so the two never drift
+/// apart.
+///
+/// Re-issues `stop_all()` when Ctrl-C already landed: `ctrl_c_task`'s
+/// own call (fired the instant Ctrl-C arrives) can race a dispatch that
+/// registers in the registry moments later — if Ctrl-C lands between
+/// the tool call starting and the entry being registered, that first
+/// `stop_all()` finds nothing and is a no-op. Re-issuing it here, then
+/// waiting, closes that window: if the flag is already set, this agent
+/// was always meant to be stopped. The wait itself is a plain
+/// (unconditional) await: once `stop_all()` has cancelled the tracked
+/// tasks, they unwind promptly and the await simply observes that
+/// (WR-02: this uniformly covers the second drain too, which previously
+/// had no Ctrl-C race at all). Whether any agent is tracked at all
+/// (`has_background()`) is the caller's gate, so a `-p` run with zero
+/// background agents pays nothing extra.
+///
+/// Returns `(interrupted, reports)`. `reports_when_interrupted`: the
+/// main-turn drain collects the outbox only when the run was not
+/// interrupted (leaving its reports for the job-notice drain below),
+/// the extra-report drain collects it either way.
+async fn drain_background(
+    reg: &crate::agent_registry::AgentRegistry,
+    ctrl_c_interrupted: &std::sync::atomic::AtomicBool,
+    reports_when_interrupted: bool,
+) -> (bool, Option<String>) {
+    if ctrl_c_interrupted.load(std::sync::atomic::Ordering::SeqCst) {
+        reg.stop_all();
+    }
+    reg.wait_background().await;
+    let interrupted = ctrl_c_interrupted.load(std::sync::atomic::Ordering::SeqCst);
+    let reports = if interrupted && !reports_when_interrupted {
+        None
+    } else {
+        reg.take_reports()
+    };
+    (interrupted, reports)
+}
+
 pub async fn run_print_mode(
     // `None` = no explicit `api_kind`; the vendor picks the transport.
     api_kind: Option<crate::provider::ApiKind>,
@@ -134,83 +175,41 @@ pub async fn run_print_mode(
         None => None,
     };
 
-    let choice = if no_session {
-        None
-    } else if let Some((p, (_, resumed))) = &session_file {
-        Some(if *resumed {
-            session::SessionChoice::Resume(p.clone())
-        } else {
-            // Fresh file already created above; handled specially below.
-            session::SessionChoice::New
-        })
+    // `--no-session` → ephemeral; `--session-file` → the transcript the
+    // caller already opened above; otherwise resolve from the resume
+    // flags (--fork > --session > --continue > new). The open match,
+    // the `active` registration, the startup retention GC and the
+    // legacy-feedback report all live in session_startup.
+    let target = if no_session {
+        session_startup::StartupTarget::Ephemeral {
+            exact_id: exact_session_id.clone(),
+        }
+    } else if let Some((p, (h, resumed))) = &session_file {
+        session_startup::StartupTarget::PreCreated {
+            path: p.clone(),
+            header: h.clone(),
+            resumed: *resumed,
+        }
     } else {
-        // --fork > --session > --continue > new.
-        Some(
-            session::resolve_session(
-                &cwd,
-                continue_session,
-                session_id.as_deref(),
-                fork_id.as_deref(),
-                exact_session_id.as_deref(),
-            )
-            .map_err(|e| anyhow::anyhow!("resolve session: {e}"))?,
-        )
-    };
-
-    let (session_path, header) = match &choice {
-        // Ephemeral: temp file, deleted at end of run. An explicit
-        // --session-id is still honored as the id.
-        None => session::new_ephemeral_session(&cwd, model, base_url, exact_session_id.as_deref())
-            .map_err(|e| anyhow::anyhow!("create ephemeral session: {e}"))?,
-        Some(session::SessionChoice::Resume(p)) => {
-            // Reuse the existing session. We trust its recorded model /
-            // base_url; if those are wrong the user can pass them again
-            // via flags and the next turn will pick them up.
-            let (h, _entries) = session::read_session(p)
-                .map_err(|e| anyhow::anyhow!("read resumed session: {e}"))?;
-            (p.clone(), h)
-        }
-        Some(session::SessionChoice::New) => match &session_file {
-            Some((p, (h, _))) => (p.clone(), h.clone()),
-            None => session::new_session(&cwd, model, base_url)
-                .map_err(|e| anyhow::anyhow!("create session: {e}"))?,
-        },
-        Some(session::SessionChoice::NewWithId(id)) => {
-            // PI warns here too — a typo'd --session-id silently starting
-            // a fresh conversation instead of resuming is worth a line on
-            // stderr (main.ts:390-399).
-            eprintln!(
-                "nanopi: no session found with id '{id}' for this directory; \
-                 creating a new one with that id"
-            );
-            session::new_session_with_id(&cwd, model, base_url, Some(id))
-                .map_err(|e| anyhow::anyhow!("create session: {e}"))?
+        session_startup::StartupTarget::Flags {
+            continue_session,
+            session_id: session_id.clone(),
+            fork_id: fork_id.clone(),
+            exact_session_id: exact_session_id.clone(),
         }
     };
-
-    // Register this cwd's active session pointer (used by next --continue).
-    // Skipped for ephemeral runs — they must leave no trace.
-    // Also skipped for `--session-file`: a child's transcript must never
-    // become the cwd's active session (research anti-pattern).
-    if !no_session && session_file.is_none() {
-        let _ = session::set_active_session(&cwd, &session_path);
-    }
-
-    // Session retention, best-effort, now that this run's session file
-    // is known (and registered in `active`, so it is protected twice).
-    // Skipped for ephemeral runs (their file is in the temp dir) and for
-    // agent children (`--session-file`): the parent TUI or `-p` run
-    // already pruned at its own startup, and a fan-out of children
-    // should not each rescan the directory.
-    if !no_session && session_file.is_none() {
-        let cfg = crate::config::load_config(&cwd)
-            .unwrap_or_default()
-            .session_config();
-        let _ = crate::session_gc::startup_prune(cfg, Some(&session_path));
-    }
-    if let Some(home) = crate::paths::nanopi_home() {
-        crate::session_gc::report_legacy_feedback(&home);
-    }
+    let session_startup::OpenedStartup {
+        path: session_path,
+        header,
+        resumed,
+    } = session_startup::open_startup_session(
+        &cwd,
+        model,
+        base_url,
+        target,
+        session_startup::PruneMode::Inline,
+    )
+    .await?;
 
     // Build the agent.
     // The account's `prompt_cache` override (`None` = by model).
@@ -377,7 +376,7 @@ pub async fn run_print_mode(
     // If we resumed an existing session, hydrate the Agent with its
     // history (so the model sees prior turns). Otherwise start fresh.
     use crate::agent::build::{print_skill_diagnostics, AgentBuildInputs};
-    let agent = if let Some(session::SessionChoice::Resume(_)) = &choice {
+    let agent = if resumed {
         let mut a = Agent::load_session(&session_path, &cwd)
             .map_err(|e| anyhow::anyhow!("load session: {e}"))?;
         let diags = a.hydrate_resumed(
@@ -781,49 +780,28 @@ pub async fn run_print_mode(
             let mut extra_reports_appendix: Option<String> = None;
             if let Some(reg) = crate::agent_registry::global() {
                 if reg.has_background() {
-                    // `ctrl_c_task`'s own `stop_all()` call (fired the
-                    // instant Ctrl-C arrives) can race a dispatch that
-                    // registers in the registry moments later — if Ctrl-C
-                    // lands between the tool call starting and the entry
-                    // being registered, that first `stop_all()` finds
-                    // nothing and is a no-op. Re-issue it here, now that
-                    // `has_background()` is true, to close that window:
-                    // if the flag is already set, this agent was always
-                    // meant to be stopped.
-                    if ctrl_c_interrupted.load(std::sync::atomic::Ordering::SeqCst) {
-                        reg.stop_all();
-                    }
-                    reg.wait_background().await;
-                    if ctrl_c_interrupted.load(std::sync::atomic::Ordering::SeqCst) {
+                    let (i, text) = drain_background(&reg, &ctrl_c_interrupted, false).await;
+                    if i {
                         interrupted = true;
                     }
-                    if !interrupted {
-                        if let Some(text) = reg.take_reports() {
-                            // Bounded to exactly one extra main turn
-                            // (T-04-09): whatever this turn itself
-                            // launches is awaited below but never given
-                            // a turn of its own — any further reports
-                            // are appended to report.md verbatim.
-                            let extra = agent.run_turn(text.as_str(), &tx, None, None).await;
-                            if r.is_ok() {
-                                if let Err(e) = extra {
-                                    r = Err(e);
-                                }
+                    if let Some(text) = text {
+                        // Bounded to exactly one extra main turn
+                        // (T-04-09): whatever this turn itself
+                        // launches is awaited below but never given
+                        // a turn of its own — any further reports
+                        // are appended to report.md verbatim.
+                        let extra = agent.run_turn(text.as_str(), &tx, None, None).await;
+                        if r.is_ok() {
+                            if let Err(e) = extra {
+                                r = Err(e);
                             }
-                            limit = limit.or_else(|| agent.last_limit_hit());
-                            // Same re-issue as above: the extra turn may
-                            // have just registered a fresh background
-                            // dispatch that a Ctrl-C from *before* this
-                            // turn started never got to stop.
-                            if ctrl_c_interrupted.load(std::sync::atomic::Ordering::SeqCst) {
-                                reg.stop_all();
-                            }
-                            reg.wait_background().await;
-                            if ctrl_c_interrupted.load(std::sync::atomic::Ordering::SeqCst) {
-                                interrupted = true;
-                            }
-                            extra_reports_appendix = reg.take_reports();
                         }
+                        limit = limit.or_else(|| agent.last_limit_hit());
+                        let (i, appendix) = drain_background(&reg, &ctrl_c_interrupted, true).await;
+                        if i {
+                            interrupted = true;
+                        }
+                        extra_reports_appendix = appendix;
                     }
                 }
                 // Job notices (a7's open issue) queue through the same
@@ -1316,7 +1294,7 @@ async fn run_goal(
     tx: &mpsc::Sender<AgentEvent>,
     interrupted: &std::sync::atomic::AtomicBool,
 ) -> Result<String, crate::agent::loop_::AgentError> {
-    use crate::goal::{classify_error, ErrorKind, Verdict, MAX_RETRIES, NO_PROGRESS_LIMIT};
+    use crate::goal::{Verdict, MAX_RETRIES, NO_PROGRESS_LIMIT};
     let fail = |m: String| Err(crate::agent::loop_::AgentError::Provider(m));
     let mut r = first;
     let mut turn_start = 0usize;
@@ -1331,21 +1309,16 @@ async fn run_goal(
         let next = match &r {
             Err(e) => {
                 let e = e.to_string();
-                match classify_error(&e) {
-                    ErrorKind::Transient if retries < MAX_RETRIES => {
-                        retries += 1;
-                        let d = crate::goal::retry_delay(retries);
-                        eprintln!(
-                            "◎ goal still active — retrying in {} ({retries}/{MAX_RETRIES}): {e}",
-                            crate::goal::format_duration(d)
-                        );
-                        tokio::time::sleep(d).await;
-                        crate::goal::retry_prompt(condition, &e)
-                    }
-                    _ => {
-                        eprintln!("◎ goal stopped by an error: {e}");
-                        return r;
-                    }
+                if let Some(d) = crate::goal::retry_decision(&e, &mut retries) {
+                    eprintln!(
+                        "◎ goal still active — retrying in {} ({retries}/{MAX_RETRIES}): {e}",
+                        crate::goal::format_duration(d)
+                    );
+                    tokio::time::sleep(d).await;
+                    crate::goal::retry_prompt(condition, &e)
+                } else {
+                    eprintln!("◎ goal stopped by an error: {e}");
+                    return r;
                 }
             }
             Ok(_) => {

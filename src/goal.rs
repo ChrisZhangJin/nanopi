@@ -612,6 +612,22 @@ pub fn retry_delay(n: u32) -> Duration {
     Duration::from_secs(30 * (1u64 << n.saturating_sub(1).min(4)))
 }
 
+/// The shared core of the two goal retry loops — `mode::print`'s
+/// `run_goal` and the TUI's `goal::drive::after_goal_turn`: classify
+/// the failed turn's error, and on a transient one spend one unit of
+/// the retry budget and pick the delay for it.
+///
+/// Returns `None` when the error is not transient or the budget is
+/// exhausted. Output, and the stop (print) vs pause (TUI) reaction to
+/// that `None`, stay with each caller.
+pub fn retry_decision(error: &str, retries: &mut u32) -> Option<Duration> {
+    if classify_error(error) == ErrorKind::Transient && *retries < MAX_RETRIES {
+        *retries += 1;
+        return Some(retry_delay(*retries));
+    }
+    None
+}
+
 /// Run one evaluation. The error string is for the user.
 pub async fn evaluate(
     provider: &dyn Provider,

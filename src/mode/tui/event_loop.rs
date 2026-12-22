@@ -4,6 +4,24 @@ use super::*;
 // Main event loop
 // ─────────────────────────────────────────────────────────────────────
 
+/// Take `slot`'s task only once it has finished — the tick arm polls
+/// summarize, plugin-command, compaction and dream tasks with exactly
+/// this shape, so they can never drift apart. Awaiting a *running*
+/// task here would freeze the ticker, the stream and key handling, so
+/// an unfinished task goes straight back to the slot untouched.
+/// `None` while the task is still running.
+pub(in crate::mode::tui) async fn poll_finished_task<T>(
+    slot: &mut Option<tokio::task::JoinHandle<T>>,
+) -> Option<Result<T, tokio::task::JoinError>> {
+    let task = slot.take()?;
+    if task.is_finished() {
+        Some(task.await)
+    } else {
+        *slot = Some(task);
+        None
+    }
+}
+
 pub(super) async fn run_app(
     term: &mut Term,
     app: &mut App,
@@ -105,64 +123,55 @@ pub(super) async fn run_app(
                 // Pick up a completed summarize task. The tick is
                 // 120ms, which matches PI's UX for "quick actions"
                 // completing without needing a fancy select! arm.
-                if let Some(task) = app.summarize_task.take() {
-                    if task.is_finished() {
-                        match task.await {
-                            Ok(outcome) => {
-                                handle_action(
-                                    KeyAction::SummaryFinished(outcome),
-                                    app, term, &agent_slot,
-                                    &mut ag_rx, &mut steer_tx_slot, &mut follow_up_slot, &mut cancel, &mut turn_task,
-                                ).await?;
-                            }
-                            Err(_join_err) => {
-                                app.status_note = None;
-                                app.pending_fork = None;
-                                insert_line(term, Line::from(vec![
-                                    Span::styled(
-                                        "[summarize task panicked — fork aborted]",
-                                        Style::default().fg(Color::Red),
-                                    ),
-                                ]))?;
-                            }
+                if let Some(outcome) = poll_finished_task(&mut app.summarize_task).await {
+                    match outcome {
+                        Ok(outcome) => {
+                            handle_action(
+                                KeyAction::SummaryFinished(outcome),
+                                app, term, &agent_slot,
+                                &mut ag_rx, &mut steer_tx_slot, &mut follow_up_slot, &mut cancel, &mut turn_task,
+                            ).await?;
                         }
-                    } else {
-                        app.summarize_task = Some(task);
+                        Err(_join_err) => {
+                            app.status_note = None;
+                            app.pending_fork = None;
+                            insert_line(term, Line::from(vec![
+                                Span::styled(
+                                    "[summarize task panicked — fork aborted]",
+                                    Style::default().fg(Color::Red),
+                                ),
+                            ]))?;
+                        }
                     }
                 }
                 // Same shape for a finished plugin command. It runs on
                 // the blocking pool precisely so this arm keeps running
                 // — awaiting the guest call inline would freeze the
                 // ticker, the stream, and key handling at once.
-                if let Some(task) = app.command_task.take() {
-                    if task.is_finished() {
-                        match task.await {
-                            Ok((name, outcome)) => {
-                                handle_action(
-                                    KeyAction::PluginCommandFinished { name, outcome },
-                                    app, term, &agent_slot,
-                                    &mut ag_rx, &mut steer_tx_slot, &mut follow_up_slot, &mut cancel, &mut turn_task,
-                                ).await?;
-                            }
-                            Err(_join_err) => {
-                                app.status_note = None;
-                                insert_line(term, Line::from(vec![
-                                    Span::styled(
-                                        "[plugin command panicked]",
-                                        Style::default().fg(Color::Red),
-                                    ),
-                                ]))?;
-                            }
+                if let Some(outcome) = poll_finished_task(&mut app.command_task).await {
+                    match outcome {
+                        Ok((name, outcome)) => {
+                            handle_action(
+                                KeyAction::PluginCommandFinished { name, outcome },
+                                app, term, &agent_slot,
+                                &mut ag_rx, &mut steer_tx_slot, &mut follow_up_slot, &mut cancel, &mut turn_task,
+                            ).await?;
                         }
-                    } else {
-                        app.command_task = Some(task);
+                        Err(_join_err) => {
+                            app.status_note = None;
+                            insert_line(term, Line::from(vec![
+                                Span::styled(
+                                    "[plugin command panicked]",
+                                    Style::default().fg(Color::Red),
+                                ),
+                            ]))?;
+                        }
                     }
                 }
-                if app.compact_task.as_ref().is_some_and(|t| t.is_finished()) {
-                    let task = app.compact_task.take().expect("checked");
+                if let Some(result) = poll_finished_task(&mut app.compact_task).await {
                     // ISSUE #5: an idle pass that did nothing stays silent.
                     let idle_pass = app.idle_compact.take().is_some();
-                    match task.await {
+                    match result {
                         Ok(out) if idle_pass && !out.ran => {}
                         Ok(out) => {
                             handle_action(
@@ -185,9 +194,8 @@ pub(super) async fn run_app(
                 if !compacting(app) {
                     follow_up_slot.append(&mut app.compact_queue);
                 }
-                if app.dream_task.as_ref().is_some_and(|t| t.is_finished()) {
-                    let task = app.dream_task.take().expect("checked");
-                    let outcome = task.await.unwrap_or_else(|e| Err(format!("Dream panicked: {e}")));
+                if let Some(result) = poll_finished_task(&mut app.dream_task).await {
+                    let outcome = result.unwrap_or_else(|e| Err(format!("Dream panicked: {e}")));
                     handle_action(
                         KeyAction::DreamFinished(outcome),
                         app, term, &agent_slot,

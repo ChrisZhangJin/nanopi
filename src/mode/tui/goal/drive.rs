@@ -319,7 +319,7 @@ pub(in crate::mode::tui) async fn after_goal_turn(
     cancelled: bool,
     error: Option<String>,
 ) -> Result<()> {
-    use crate::goal::{classify_error, retry_delay, ErrorKind, MAX_RETRIES};
+    use crate::goal::{classify_error, ErrorKind, MAX_RETRIES};
     let Some(g) = app.goal.as_mut() else {
         return Ok(());
     };
@@ -355,23 +355,21 @@ pub(in crate::mode::tui) async fn after_goal_turn(
                 return goal_line(term, "◎ goal paused after an error that a retry would repeat — send a message to resume", Color::Yellow);
             }
             ErrorKind::Transient => {
-                g.retries += 1;
-                if g.retries > MAX_RETRIES {
-                    g.paused = Some(format!("{MAX_RETRIES} retries failed: {e}"));
-                    return goal_line(term, &format!("◎ goal paused after {MAX_RETRIES} failed retries — send a message to resume"), Color::Yellow);
+                if let Some(d) = crate::goal::retry_decision(&e, &mut g.retries) {
+                    g.retry_at = Some(std::time::Instant::now() + d);
+                    g.last_reason = Some(format!("the last turn failed: {e}"));
+                    return goal_line(
+                        term,
+                        &format!(
+                            "◎ Goal still active — retrying in {} ({}/{MAX_RETRIES})",
+                            crate::goal::format_duration(d),
+                            g.retries
+                        ),
+                        Color::Yellow,
+                    );
                 }
-                let d = retry_delay(g.retries);
-                g.retry_at = Some(std::time::Instant::now() + d);
-                g.last_reason = Some(format!("the last turn failed: {e}"));
-                return goal_line(
-                    term,
-                    &format!(
-                        "◎ Goal still active — retrying in {} ({}/{MAX_RETRIES})",
-                        crate::goal::format_duration(d),
-                        g.retries
-                    ),
-                    Color::Yellow,
-                );
+                g.paused = Some(format!("{MAX_RETRIES} retries failed: {e}"));
+                return goal_line(term, &format!("◎ goal paused after {MAX_RETRIES} failed retries — send a message to resume"), Color::Yellow);
             }
         }
     }
@@ -468,125 +466,121 @@ pub(in crate::mode::tui) async fn poll_goal_and_loop(
         return Ok(None);
     }
     // 1. A finished goal evaluation.
-    if let Some(task) = app.goal_eval.take() {
-        if !task.is_finished() {
-            app.goal_eval = Some(task);
-        } else {
-            if app.status_note.as_deref() == Some("◎ checking the goal…") {
-                app.status_note = None;
+    if let Some(task) = crate::mode::tui::event_loop::poll_finished_task(&mut app.goal_eval).await {
+        if app.status_note.as_deref() == Some("◎ checking the goal…") {
+            app.status_note = None;
+        }
+        let Ok((generation, tool_calls, blocked, result)) = task else {
+            return Ok(None);
+        };
+        let Some(g) = app.goal.as_mut() else {
+            return Ok(None);
+        };
+        // Replaced or cleared meanwhile, or the user already started
+        // another turn (judged when it ends).
+        if g.generation != generation || !idle {
+            return Ok(None);
+        }
+        match result {
+            Err(e) => {
+                g.paused = Some(e.clone());
+                goal_line(term, &format!("◎ goal paused — {e}"), Color::Yellow)?;
+                dim_line(term, "  send a message to resume, or /goal clear")?;
             }
-            let Ok((generation, tool_calls, blocked, result)) = task.await else {
-                return Ok(None);
-            };
-            let Some(g) = app.goal.as_mut() else {
-                return Ok(None);
-            };
-            // Replaced or cleared meanwhile, or the user already started
-            // another turn (judged when it ends).
-            if g.generation != generation || !idle {
-                return Ok(None);
-            }
-            match result {
-                Err(e) => {
-                    g.paused = Some(e.clone());
-                    goal_line(term, &format!("◎ goal paused — {e}"), Color::Yellow)?;
-                    dim_line(term, "  send a message to resume, or /goal clear")?;
-                }
-                Ok((eval, usage)) => {
-                    g.eval_tokens += usage_tokens(&usage);
-                    g.turns_evaluated += 1;
-                    g.retries = 0;
-                    g.last_reason = Some(eval.reason.clone());
-                    let reason = if eval.reason.is_empty() {
-                        "(no reason given)".to_string()
-                    } else {
-                        eval.reason.clone()
-                    };
-                    match eval.verdict {
-                        Verdict::Met | Verdict::Impossible => {
-                            let achieved = eval.verdict == Verdict::Met;
-                            let g = app.goal.take().expect("checked above");
-                            app.goal_gen += 1;
-                            let done = crate::goal::Finished {
-                                condition: g.condition.clone(),
-                                achieved,
-                                reason: reason.clone(),
-                                elapsed: now.duration_since(g.started),
-                                turns: g.turns_evaluated,
-                                tokens: g.spent(usage_tokens(&app.usage)),
-                            };
-                            if achieved {
-                                goal_line(
-                                    term,
-                                    &format!("◎ Goal achieved: {}", g.condition),
-                                    Color::Green,
-                                )?;
-                            } else {
-                                goal_line(
-                                    term,
-                                    &format!("◎ Goal failed — judged impossible: {}", g.condition),
-                                    Color::Red,
-                                )?;
-                            }
-                            dim_line(
-                                term,
-                                &format!(
-                                    "  {reason} ({} · {} turn(s) · {} tokens)",
-                                    crate::goal::format_duration(done.elapsed),
-                                    done.turns,
-                                    done.tokens
-                                ),
-                            )?;
-                            app.goal_done = Some(done);
-                        }
-                        Verdict::NotMet if blocked.is_some() => {
-                            // A new blocker the model cannot clear alone.
-                            // Pause with what it asked for; the goal,
-                            // its progress and its agreement stay.
-                            let what = blocked.clone().unwrap_or_default();
-                            g.paused = Some(format!("needs your decision: {what}"));
-                            g.last_reason = Some(format!("blocked: {what}"));
+            Ok((eval, usage)) => {
+                g.eval_tokens += usage_tokens(&usage);
+                g.turns_evaluated += 1;
+                g.retries = 0;
+                g.last_reason = Some(eval.reason.clone());
+                let reason = if eval.reason.is_empty() {
+                    "(no reason given)".to_string()
+                } else {
+                    eval.reason.clone()
+                };
+                match eval.verdict {
+                    Verdict::Met | Verdict::Impossible => {
+                        let achieved = eval.verdict == Verdict::Met;
+                        let g = app.goal.take().expect("checked above");
+                        app.goal_gen += 1;
+                        let done = crate::goal::Finished {
+                            condition: g.condition.clone(),
+                            achieved,
+                            reason: reason.clone(),
+                            elapsed: now.duration_since(g.started),
+                            turns: g.turns_evaluated,
+                            tokens: g.spent(usage_tokens(&app.usage)),
+                        };
+                        if achieved {
                             goal_line(
+                                term,
+                                &format!("◎ Goal achieved: {}", g.condition),
+                                Color::Green,
+                            )?;
+                        } else {
+                            goal_line(
+                                term,
+                                &format!("◎ Goal failed — judged impossible: {}", g.condition),
+                                Color::Red,
+                            )?;
+                        }
+                        dim_line(
+                            term,
+                            &format!(
+                                "  {reason} ({} · {} turn(s) · {} tokens)",
+                                crate::goal::format_duration(done.elapsed),
+                                done.turns,
+                                done.tokens
+                            ),
+                        )?;
+                        app.goal_done = Some(done);
+                    }
+                    Verdict::NotMet if blocked.is_some() => {
+                        // A new blocker the model cannot clear alone.
+                        // Pause with what it asked for; the goal,
+                        // its progress and its agreement stay.
+                        let what = blocked.clone().unwrap_or_default();
+                        g.paused = Some(format!("needs your decision: {what}"));
+                        g.last_reason = Some(format!("blocked: {what}"));
+                        goal_line(
                                 term,
                                 "◎ goal paused — a turn asked you for a decision automation may not ask",
                                 Color::Yellow,
                             )?;
-                            dim_line(term, &format!("  it needs: {what}"))?;
-                            dim_line(
+                        dim_line(term, &format!("  it needs: {what}"))?;
+                        dim_line(
                                 term,
                                 "  progress and the agreement are kept — send a message to resume, or /goal clear",
                             )?;
-                        }
-                        Verdict::NotMet => {
-                            g.no_progress = if tool_calls == 0 {
-                                g.no_progress + 1
-                            } else {
-                                0
-                            };
-                            if g.no_progress >= NO_PROGRESS_LIMIT {
-                                g.paused = Some(format!(
-                                    "{NO_PROGRESS_LIMIT} turns in a row without tool use"
-                                ));
-                                goal_line(
+                    }
+                    Verdict::NotMet => {
+                        g.no_progress = if tool_calls == 0 {
+                            g.no_progress + 1
+                        } else {
+                            0
+                        };
+                        if g.no_progress >= NO_PROGRESS_LIMIT {
+                            g.paused = Some(format!(
+                                "{NO_PROGRESS_LIMIT} turns in a row without tool use"
+                            ));
+                            goal_line(
                                     term,
                                     &format!("◎ goal paused: {NO_PROGRESS_LIMIT} turns in a row made no progress (no tool use)"),
                                     Color::Yellow,
                                 )?;
-                                dim_line(term, &format!("  last check: {reason} — send a message to resume, or /goal clear"))?;
-                            } else {
-                                dim_line(term, &format!("◎ not yet: {reason}"))?;
-                                return Ok(Some(crate::goal::continue_prompt_with(
-                                    &g.condition,
-                                    &reason,
-                                    g.agreement.as_ref(),
-                                )));
-                            }
+                            dim_line(term, &format!("  last check: {reason} — send a message to resume, or /goal clear"))?;
+                        } else {
+                            dim_line(term, &format!("◎ not yet: {reason}"))?;
+                            return Ok(Some(crate::goal::continue_prompt_with(
+                                &g.condition,
+                                &reason,
+                                g.agreement.as_ref(),
+                            )));
                         }
                     }
                 }
             }
-            return Ok(None);
         }
+        return Ok(None);
     }
     if !idle || app.goal_eval.is_some() {
         return Ok(None);

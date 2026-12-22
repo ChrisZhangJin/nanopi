@@ -63,7 +63,7 @@ use crate::mode::exit_signal::ExitSignals;
 use crate::mode::inline_image::{self, Support};
 use crate::render::menu::{MenuAction, MenuItem, MenuState};
 use crate::render::text_buffer::{Action as TbAction, TextBuffer};
-use crate::session::{self, SessionChoice};
+use crate::session;
 use crate::settings;
 use crate::tool::ToolRegistry;
 
@@ -932,52 +932,25 @@ pub async fn run_tui_mode(
 ) -> Result<i32> {
     let permission = PermissionGate::from_cli(no_hooks, approve);
 
-    let choice = session::resolve_session(
+    let crate::session_startup::OpenedStartup {
+        path: session_path,
+        header,
+        resumed,
+    } = crate::session_startup::open_startup_session(
         &cwd,
-        continue_session,
-        session_id.as_deref(),
-        fork_id.as_deref(),
-        exact_session_id.as_deref(),
+        model,
+        base_url,
+        crate::session_startup::StartupTarget::Flags {
+            continue_session,
+            session_id: session_id.clone(),
+            fork_id: fork_id.clone(),
+            exact_session_id: exact_session_id.clone(),
+        },
+        // Runs before the terminal enters raw mode, so a debug line
+        // from it lands on a normal stderr. Never fails startup.
+        crate::session_startup::PruneMode::SpawnBlocking,
     )
-    .map_err(|e| anyhow::anyhow!("resolve session: {e}"))?;
-    let (session_path, header) = match &choice {
-        SessionChoice::Resume(p) => {
-            let (h, _e) = session::read_session(p)
-                .map_err(|e| anyhow::anyhow!("read resumed session: {e}"))?;
-            (p.clone(), h)
-        }
-        SessionChoice::New => session::new_session(&cwd, model, base_url)
-            .map_err(|e| anyhow::anyhow!("create session: {e}"))?,
-        SessionChoice::NewWithId(id) => {
-            // PI warns here too — a typo'd --session-id silently starting
-            // a fresh conversation instead of resuming is worth a line on
-            // stderr (main.ts:390-399).
-            eprintln!(
-                "nanopi: no session found with id '{id}' for this directory; \
-                 creating a new one with that id"
-            );
-            session::new_session_with_id(&cwd, model, base_url, Some(id))
-                .map_err(|e| anyhow::anyhow!("create session: {e}"))?
-        }
-    };
-    let _ = session::set_active_session(&cwd, &session_path);
-
-    // Session retention, best-effort, now that this run's session file
-    // is known. Runs before the terminal enters raw mode, so a debug
-    // line from it lands on a normal stderr. Never fails startup.
-    {
-        let cfg = crate::config::load_config(&cwd)
-            .unwrap_or_default()
-            .session_config();
-        let current = session_path.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            crate::session_gc::startup_prune(cfg, Some(&current))
-        })
-        .await;
-    }
-    if let Some(home) = crate::paths::nanopi_home() {
-        crate::session_gc::report_legacy_feedback(&home);
-    }
+    .await?;
     // todo 0.19.1 #3: backfill historical goal tags (trusted outcome tags
     // and archived plan goal tags) so `/account` offers them after an
     // upgrade without any user action. Detached thread, idempotent, never
@@ -1057,7 +1030,7 @@ pub async fn run_tui_mode(
     let skill_load_for_rebuilds = skill_load.clone();
     let prompt_overrides_for_rebuilds = prompt_overrides.clone();
     let settings_file = crate::settings_toml::load();
-    let agent: Agent = if let SessionChoice::Resume(_) = &choice {
+    let agent: Agent = if resumed {
         let mut a = Agent::load_session(&session_path, &cwd)
             .map_err(|e| anyhow::anyhow!("load session: {e}"))?;
         let diags = a.hydrate_resumed(
@@ -1237,7 +1210,7 @@ pub async fn run_tui_mode(
     // are picking up on — mirrors the in-session `/resume` behavior (and
     // PI). Without this, --continue loaded the history into context but
     // left the screen blank below the banner.
-    if let SessionChoice::Resume(_) = &choice {
+    if resumed {
         let entries = session::read_session(&session_path)
             .map(|(_, e)| e)
             .unwrap_or_default();
@@ -1325,9 +1298,7 @@ pub async fn run_tui_mode(
         quit::quit_on_signal(&mut app, &agent_slot, *code);
     }
     // TUI quit: stop every live agent child before anything else.
-    if let Some(reg) = crate::agent_registry::global() {
-        reg.kill_all();
-    }
+    crate::agent_registry::kill_all_global();
     let _ = teardown_terminal(&mut terminal);
 
     // The rest is what can block: an MCP server that ignores stdin EOF,
