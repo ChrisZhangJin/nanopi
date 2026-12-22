@@ -22,6 +22,8 @@ fn row(id: &str, p: f64, utility: f64, close: bool, kind: &str) -> serde_json::V
 
 fn screenshot() -> serde_json::Value {
     serde_json::json!({"chosen": "office/anthropic/claude-opus-5-5", "scored_count": 3,
+    "difficulty": "medium",
+    "difficulty_excluded": [{"id": "office/anthropic/claude-haiku-5-5", "max_difficulty": "easy"}],
     "candidates": [
         row("office/anthropic/claude-opus-5-5", 0.902, -2.493, true, "Thompson"),
         row("office/anthropic/claude-sonnet-5-5", 0.831, -3.144, false, "Thompson"),
@@ -46,11 +48,15 @@ fn screenshot_case_leads_with_the_cutoff() {
         "not historical averages",
         "Missed it: sonnet-5-5 0.831, glm-5.3-flash 0.525 (random exploration draw).",
         "Utility only compares candidates within the cutoff.",
-        "4 were eligible but only 3 have recorded scores",
+        "4 considered, 3 scored; haiku-5-5 excluded (Easy ceiling, Medium task).",
     ] {
         assert!(text.contains(shown), "missing {shown}: {text}");
     }
     assert!(!text.contains("raw router wording"), "{text}");
+    // Excluded before scoring: not unknown, and not among those that missed.
+    assert!(!text.contains("unknown here"), "{text}");
+    assert_eq!(text.matches("haiku").count(), 1, "{text}");
+    assert_eq!(text.matches(" considered").count(), 1, "{text}");
     assert!(!text.contains("  Selected: "), "named twice: {text}");
     assert!(
         !text.contains("Eligible candidates:"),
@@ -87,6 +93,7 @@ fn screenshot_case_leads_with_the_cutoff() {
                 println!("{}", line.trim_end());
             }
             assert!(drawn.contains("0.852"), "{drawn}");
+            assert!(drawn.contains("haiku-5-5"), "{drawn}");
         }
         if width == 115 {
             for y in 0..30 {
@@ -96,6 +103,46 @@ fn screenshot_case_leads_with_the_cutoff() {
             assert!(drawn.contains("0.852"), "{drawn}");
         }
     }
+}
+
+#[test]
+fn unscored_counts_claim_only_what_was_recorded() {
+    let explain = |edit: &dyn Fn(&mut serde_json::Value)| {
+        let mut meta = screenshot();
+        edit(&mut meta);
+        text(&archive("Auto", meta))
+    };
+    let legacy = "4 were eligible but only 3 have recorded scores; the rest are unknown here.";
+    // Missing or unreadable exclusion metadata stays unknown.
+    for bad in [
+        serde_json::Value::Null,
+        serde_json::json!([]),
+        serde_json::json!([{"id": "a/x"}, {"max_difficulty": "easy"}]),
+        // A scored row and a ceiling that covers the task are not exclusions.
+        serde_json::json!([{"id": "office/glm-5.3-flash", "max_difficulty": "easy"},
+            {"id": "a/x", "max_difficulty": "hard"}]),
+    ] {
+        let out = explain(&|m| m["difficulty_excluded"] = bad.clone());
+        assert!(out.contains(legacy), "{out}");
+        assert!(!out.contains("excluded"), "{out}");
+    }
+    let out = explain(&|m| m["difficulty"] = serde_json::Value::Null);
+    assert!(out.contains("haiku-5-5 excluded (Easy ceiling)."), "{out}");
+
+    let easy = |id: &str| serde_json::json!({"id": id, "max_difficulty": "easy"});
+    // Fewer exclusions than the gap: the remainder has no recorded reason.
+    let dir = archive("Auto", screenshot());
+    let brief = dir.path().join("brief.md");
+    let body = std::fs::read_to_string(&brief).unwrap();
+    std::fs::write(&brief, body.replace("eligible: 4", "eligible: 5")).unwrap();
+    let out = text(&dir);
+    assert!(out.contains("5 considered, 3 scored;"), "{out}");
+    assert!(out.contains("1 unscored, reason not recorded"), "{out}");
+    // More than the gap: named, but no sum that would double-count.
+    let out = explain(&|m| m["difficulty_excluded"] = vec![easy("a/x"), easy("a/y")].into());
+    assert!(out.contains("Not scored: x excluded"), "{out}");
+    assert!(!out.contains(" considered"), "{out}");
+    assert!(out.contains("Eligible candidates: 4"), "{out}");
 }
 
 #[test]

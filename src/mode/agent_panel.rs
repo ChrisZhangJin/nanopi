@@ -850,11 +850,13 @@ fn routing_lines(dir: &Path, content: Option<&str>) -> Vec<CardLine> {
         || source.as_deref() == Some("fallback");
     // The plain answer leads; the recorded numbers follow.
     let mut explained = false;
+    let mut counted = false;
     if let Some(decision) = meta.as_ref().and_then(|meta| {
         let eligible = eligible.as_ref().and_then(|n| n.parse().ok());
         routing_decision(meta, policy.as_deref(), eligible)
     }) {
         explained = decision.complete;
+        counted = decision.counted;
         let lead = if retried {
             "Why the first pick (a retry or fallback followed)"
         } else {
@@ -883,9 +885,6 @@ fn routing_lines(dir: &Path, content: Option<&str>) -> Vec<CardLine> {
         (None, None) => out.push(body("  Policy: not recorded".into())),
     }
     // Not repeated when the explanation already gave the count.
-    let counted = out
-        .iter()
-        .any(|l| l.text.contains(" were eligible but only "));
     if let Some(n) = eligible.as_ref().filter(|_| !counted) {
         out.push(body(format!(
             "  Eligible candidates: {n} (qualified models incl. the selected one; not requests)"
@@ -968,6 +967,8 @@ fn routing_lines(dir: &Path, content: Option<&str>) -> Vec<CardLine> {
 struct Decision {
     lines: Vec<String>,
     complete: bool,
+    /// The lines already give the eligible count.
+    counted: bool,
 }
 
 /// Explain the pick from the archived policy, flags and rounded numbers.
@@ -1001,6 +1002,7 @@ fn routing_decision(
         Some(Decision {
             lines: vec!["not fully recorded; the archive lacks what decided this pick.".into()],
             complete: false,
+            counted: false,
         })
     };
     let Some(ci) = rows.iter().position(|s| s["id"] == chosen) else {
@@ -1166,15 +1168,59 @@ fn routing_decision(
     {
         lines.push("Outcome history was unavailable; default priors were used.".into());
     }
-    if let Some(n) = eligible.filter(|n| *n > rows.len()) {
-        lines.push(format!(
-            "{n} were eligible but only {} have recorded scores; the rest are unknown here.",
-            rows.len()
-        ));
+    // A ceiling below the task is why a model was never scored. An id that
+    // also has a score row, or repeats, is not counted a second time.
+    let level = |v: &Value| match v.as_str() {
+        Some("easy") => Some((0, "Easy")),
+        Some("medium") => Some((1, "Medium")),
+        Some("hard") => Some((2, "Hard")),
+        _ => None,
+    };
+    let task = level(&meta["difficulty"]);
+    let mut seen: std::collections::HashSet<&str> =
+        rows.iter().filter_map(|s| s["id"].as_str()).collect();
+    let mut excluded = Vec::new();
+    for s in meta["difficulty_excluded"].as_array().into_iter().flatten() {
+        let (Some(id), Some((rank, ceiling))) = (s["id"].as_str(), level(&s["max_difficulty"]))
+        else {
+            continue;
+        };
+        if task.is_some_and(|(needed, _)| rank >= needed) || !seen.insert(id) {
+            continue;
+        }
+        let needed = task.map_or_else(String::new, |(_, t)| format!(", {t} task"));
+        excluded.push(format!("{} excluded ({ceiling} ceiling{needed})", name(s)));
+    }
+    let known = excluded.len();
+    let more = match known.saturating_sub(3) {
+        0 => String::new(),
+        n => format!(", +{n} more excluded by difficulty"),
+    };
+    excluded.truncate(3);
+    let excluded = format!("{}{more}", excluded.join(", "));
+    let unscored = eligible.map_or(0, |n| n.saturating_sub(total.max(rows.len())));
+    let mut counted = false;
+    if let Some(n) = eligible.filter(|_| unscored > 0 && known <= unscored) {
+        counted = true;
+        let scored = n - unscored;
+        lines.push(match unscored - known {
+            _ if known == 0 => format!(
+                "{n} were eligible but only {scored} have recorded scores; the rest are unknown here."
+            ),
+            0 => format!("{n} considered, {scored} scored; {excluded}."),
+            rest => format!(
+                "{n} considered, {scored} scored; {excluded}; {rest} unscored, reason not recorded."
+            ),
+        });
+    } else if known > 0 {
+        // More exclusions than the count leaves room for: the archive does
+        // not say which of them it covers, so no sum is claimed.
+        lines.push(format!("Not scored: {excluded}."));
     }
     Some(Decision {
         lines,
         complete: true,
+        counted,
     })
 }
 
