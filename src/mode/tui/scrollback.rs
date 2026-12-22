@@ -93,8 +93,7 @@ pub(super) fn on_agent_event(term: &mut Term, app: &mut App, ev: AgentEvent) -> 
             render_prompt_echo(term, app, &text)?;
         }
         AgentEvent::TextDelta { text, .. } => {
-            // Real assistant text → thinking is over (its ticker dies
-            // here), then accumulate + emit full lines through the
+            // Real assistant text → thinking is over, then accumulate + emit full lines through the
             // markdown parser.
             end_thinking(app);
             app.stream_buf.push_str(&text);
@@ -106,8 +105,8 @@ pub(super) fn on_agent_event(term: &mut Term, app: &mut App, ev: AgentEvent) -> 
             }
         }
         AgentEvent::ThinkingDelta { text, .. } => {
-            // Thinking is status, not transcript: the delta only feeds
-            // the status strip's scrolling ticker — never scrollback.
+            // Thinking is not transcript: the delta only feeds the
+            // think pane — never scrollback or the session.
             note_thinking_delta(app, &text);
         }
         AgentEvent::ToolCall { call, .. } => {
@@ -120,6 +119,7 @@ pub(super) fn on_agent_event(term: &mut Term, app: &mut App, ev: AgentEvent) -> 
             let bg_default =
                 crate::agent_registry::global().is_some_and(|r| r.background_default());
             let wait = bar_wait(&call.name, &call.arguments, bg_default);
+            app.panes.call(&call.id, &leading, &body);
             app.pending_tool_calls.push((
                 call.id.clone(),
                 PendingBar {
@@ -150,6 +150,7 @@ pub(super) fn on_agent_event(term: &mut Term, app: &mut App, ev: AgentEvent) -> 
             {
                 slot.1.leading = format!(" ↻ {} ", tool_name.to_ascii_lowercase());
                 slot.1.body = body;
+                app.panes.rewrite(&call_id, &slot.1.leading, &slot.1.body);
             }
         }
         AgentEvent::ToolResult {
@@ -161,6 +162,7 @@ pub(super) fn on_agent_event(term: &mut Term, app: &mut App, ev: AgentEvent) -> 
         } => {
             flush_stream_buf(term, app)?;
             end_thinking(app);
+            app.panes.result(&call_id, &content, is_error, elapsed_ms);
             let preview = if matches!(tool_name.as_str(), "agent" | "send_message")
                 && content.contains("# Report\n")
             {
@@ -282,9 +284,8 @@ pub(super) fn on_agent_event(term: &mut Term, app: &mut App, ev: AgentEvent) -> 
                 expanded: false,
             });
         }
-        // A turn's thinking run ends with the turn. `Start` begins a
-        // fresh one with no ticker yet, so clearing there is a no-op
-        // that keeps stale state impossible across messages.
+        // A thinking run ends with the message. `Start` begins a fresh
+        // one, so clearing there keeps stale state impossible.
         AgentEvent::Done { .. } | AgentEvent::Start { .. } => end_thinking(app),
     }
     Ok(())
@@ -307,67 +308,22 @@ pub(super) fn flush_stream_buf(term: &mut Term, app: &mut App) -> Result<()> {
     Ok(())
 }
 
-/// How much of the thinking stream the status-strip ticker keeps: the
-/// most recent ~400 columns.
-pub(super) const THINKING_TICKER_WINDOW: usize = 400;
-/// Columns the ticker advances per strip frame (120ms — the braille
-/// spinner's cadence), so it scrolls rather than sits still.
-pub(super) const THINKING_TICKER_STEP: usize = 3;
-/// Strip widths below this show only `✻ thinking · NNs` — no ticker.
-pub(super) const THINKING_TICKER_MIN_WIDTH: u16 = 40;
-
-/// A thinking delta arrived: start (or continue) the ticker run and
-/// append the text. Thinking NEVER reaches scrollback — newlines
-/// become spaces so the whole stream stays one scrollable row, and
-/// the window keeps only the most recent [`THINKING_TICKER_WINDOW`]
-/// columns so a long run can't grow without bound.
+/// A thinking delta arrived: start (or continue) the run and append the
+/// text to the think pane. Thinking NEVER reaches scrollback.
 pub(super) fn note_thinking_delta(app: &mut App, text: &str) {
-    if !app.thinking_active {
+    let new_run = !app.thinking_active;
+    if new_run {
         app.thinking_active = true;
         app.thinking_started_at = Some(std::time::Instant::now());
     }
-    for c in text.chars() {
-        app.thinking_buf
-            .push(if matches!(c, '\n' | '\r') { ' ' } else { c });
-    }
-    let len = app.thinking_buf.chars().count();
-    if len > THINKING_TICKER_WINDOW {
-        app.thinking_buf = app
-            .thinking_buf
-            .chars()
-            .skip(len - THINKING_TICKER_WINDOW)
-            .collect();
-    }
+    app.panes.push_think(text, new_run);
 }
 
-/// Thinking is over — first real content event, Esc, or turn end.
-/// Drop the ticker state; nothing was ever written to scrollback, so
-/// there is nothing to erase there (zero residue by construction).
+/// Thinking is over — first real content event, Esc, or turn end. The
+/// think pane keeps the text until the turn ends.
 pub(super) fn end_thinking(app: &mut App) {
     app.thinking_active = false;
-    app.thinking_buf.clear();
     app.thinking_started_at = None;
-}
-
-/// How far the ticker has scrolled: [`THINKING_TICKER_STEP`] columns
-/// per 120ms since the run started.
-pub(super) fn thinking_ticker_offset(started: std::time::Instant) -> usize {
-    (started.elapsed().as_millis() / 120) as usize * THINKING_TICKER_STEP
-}
-
-/// The visible ticker slice: `window` scrolled by `offset` columns,
-/// doubled so the wrap point reads seamlessly mid-scroll.
-pub(super) fn thinking_ticker_text(window: &str, offset: usize) -> String {
-    if window.is_empty() {
-        return String::new();
-    }
-    let len = window.chars().count();
-    window
-        .repeat(2)
-        .chars()
-        .skip(offset % len)
-        .take(len)
-        .collect()
 }
 
 /// Build the two parts of the tool-call bar:

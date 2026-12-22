@@ -26,6 +26,8 @@ pub enum ActionId {
     /// queued one. Offered only while a cancellable request streams and
     /// something waits in the Queued area.
     ForceInsertQueued,
+    ToggleThinkPane,
+    ToggleToolsPane,
 }
 
 impl ActionId {
@@ -40,6 +42,8 @@ impl ActionId {
             ActionId::OpenSettings,
             ActionId::FocusSwitch,
             ActionId::ForceInsertQueued,
+            ActionId::ToggleThinkPane,
+            ActionId::ToggleToolsPane,
         ]
     }
 
@@ -54,6 +58,8 @@ impl ActionId {
             ActionId::OpenSettings => "Open settings menu",
             ActionId::FocusSwitch => "Switch focus: console / agent panel",
             ActionId::ForceInsertQueued => "Force-insert queued prompt (cancel + merge)",
+            ActionId::ToggleThinkPane => "Collapse / expand think pane",
+            ActionId::ToggleToolsPane => "Collapse / expand tools pane",
         }
     }
 }
@@ -242,6 +248,20 @@ impl KeyBindings {
                 mods: KeyModifiers::CONTROL,
             },
         );
+        // The two live panes: Ctrl+T (thinking), Ctrl+L (tool log).
+        // Neither is taken by the editor or another action.
+        for (action, c) in [
+            (ActionId::ToggleThinkPane, 't'),
+            (ActionId::ToggleToolsPane, 'l'),
+        ] {
+            map.insert(
+                action,
+                KeySpec {
+                    code: KeyCode::Char(c),
+                    mods: KeyModifiers::CONTROL,
+                },
+            );
+        }
         // OpenSettings has NO default binding — only reachable via the
         // `/settings` slash command.
         Self { map }

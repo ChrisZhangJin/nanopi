@@ -545,6 +545,12 @@ pub(in crate::mode::tui) async fn handle_action(
                 }
             }
         }
+        KeyAction::ToggleThinkPane => {
+            app.panes.think_collapsed = !app.panes.think_collapsed;
+        }
+        KeyAction::ToggleToolsPane => {
+            app.panes.tools_collapsed = !app.panes.tools_collapsed;
+        }
         KeyAction::CollapseAgentsStrip => {
             app.agents_strip_expanded = false;
         }
@@ -1027,6 +1033,7 @@ pub(in crate::mode::tui) async fn handle_action(
             *turn_task = Some(task);
             app.status = Status::Streaming;
             app.turn_started_at = Some(std::time::Instant::now());
+            app.panes.clear();
             reset_tips_for_turn(app);
             // Re-arm each plugin's per-turn notify allowance. Done from
             // the TUI's own turn-start path on purpose: the agent loop

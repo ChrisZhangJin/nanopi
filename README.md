@@ -218,6 +218,27 @@ to start a fresh interactive session without other flags.
 
 Environment variables (`NANOPI_*`, `OPENAI_*`, per-account `key_env`) are listed in [docs/environment.md](docs/environment.md).
 
+## Live panes: thinking and tools
+
+While a turn runs, two panes sit above the input (and above `Pending` /
+`Queued`): **thinking** shows the model's reasoning stream, **tools** shows the
+turn's calls with their output, newest at the bottom. Each has up to 5 content
+rows, appears only when it has something to show, and is removed when the turn
+ends or is cancelled. They shrink on short terminals and hide while a menu or
+form is open.
+
+- <kbd>Ctrl+T</kbd> collapses / expands the thinking pane.
+- <kbd>Ctrl+L</kbd> collapses / expands the tools pane.
+
+A collapsed pane is one header line naming its key; the choice lasts until you
+change it or quit. Both keys can be rebound in `/settings` → Keybindings
+(`toggle_think_pane`, `toggle_tools_pane`).
+
+The conversation itself keeps one line per tool call, such as
+`✓ bash  cargo test --offline  12.3s` (a failure adds a short reason);
+<kbd>Ctrl+O</kbd> still prints the last call's full output. Thinking is never
+written to the conversation or the session file, and `/export` is unaffected.
+
 ## Long pastes and images in the input box
 
 A pasted block of 5 or more lines, or 1000 or more characters, shows in the

@@ -483,23 +483,15 @@ pub(super) async fn run_app(
                         // just the newest one — a cancelled parallel
                         // batch leaves several.
                         for (_, pending) in std::mem::take(&mut app.pending_tool_calls) {
-                            // Muted amber (Indexed 137 #af875f) for
-                            // interrupted state — Morandi warm tone.
-                            let bg = Color::Indexed(137);
-                            let bold = Style::default()
-                                .bg(bg)
-                                .fg(Color::Indexed(232))
-                                .add_modifier(Modifier::BOLD);
-                            let dim = Style::default()
-                                .bg(bg)
-                                .fg(Color::Indexed(235))
-                                .add_modifier(Modifier::ITALIC);
-                            insert_line_bg(term, Line::from(vec![
-                                Span::styled(pending.leading, bold),
-                                Span::styled(pending.body, bold),
-                                Span::styled("  (interrupted)", dim),
-                            ]), Some(bold))?;
+                            let width = usize::from(term.size()?.width.max(1));
+                            insert_line(term, tool_summary_line(
+                                &pending.leading,
+                                &pending.body,
+                                ToolOutcome::Interrupted,
+                                width,
+                            ))?;
                         }
+                        app.panes.clear();
                         ag_rx = None;
                         cancel = None;
                         app.status = Status::Idle;

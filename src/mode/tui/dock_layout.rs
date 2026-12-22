@@ -89,6 +89,14 @@ pub(super) fn wanted_dock_height_at(app: &App, width: u16, term_rows: u16) -> u1
     if dock_overlay_open(app) {
         return DOCK_HEIGHT + queued;
     }
+    let base = base_dock_height(app, width, term_rows);
+    let (think, tools) = panes_for(app, base, term_rows);
+    base + think + tools
+}
+
+/// The dock's height without the think and tools panes, with no overlay.
+fn base_dock_height(app: &App, width: u16, term_rows: u16) -> u16 {
+    let queued = queued_area_rows(app) + pending_area_rows(app);
     let compact = agents_strip::strip_height(&app.agents_view, term_rows, false);
     let desired = if term_rows >= agents_strip::DETAIL_TERM_ROWS {
         agents_strip::detailed_strip_height_at(&app.agents_view, width)
@@ -105,6 +113,27 @@ pub(super) fn wanted_dock_height_at(app: &App, width: u16, term_rows: u16) -> u1
                 .saturating_sub(3)
                 .max(DOCK_HEIGHT.saturating_add(queued)),
         )
+}
+
+/// Pane rows for a `base`-high dock: what fits while leaving a quarter of
+/// the screen (at least 3 rows) to the conversation.
+fn panes_for(app: &App, base: u16, term_rows: u16) -> (u16, u16) {
+    let conversation = (term_rows / 4).max(3);
+    pane_heights(
+        app,
+        term_rows.saturating_sub(conversation).saturating_sub(base),
+    )
+}
+
+/// Think and tools pane rows of a dock drawn in `area`.
+pub(super) fn dock_pane_rows(app: &App, area: Rect) -> (u16, u16) {
+    let base = base_dock_height(app, area.width, app.term_rows);
+    let (think, tools) = panes_for(app, base, app.term_rows);
+    let room = area
+        .height
+        .saturating_sub(DOCK_HEIGHT + queued_area_rows(app) + pending_area_rows(app));
+    let tools = tools.min(room);
+    (think.min(room - tools), tools)
 }
 
 /// Rows the dock's `Queued` area needs: one header, up to
@@ -198,24 +227,33 @@ pub(super) fn sync_inline_size(term: &mut Term) -> Result<Size> {
     Ok(screen)
 }
 
+/// The new viewport's top. A bottom-pinned dock stays at the bottom
+/// when it shrinks, except with `keep_top` (a pane went away): there the
+/// top stays put, so the rows freed are below the dock, where the next
+/// scrollback lines fill them, rather than a blank block in the middle
+/// of the conversation.
+pub(super) fn dock_top(old: Rect, screen_height: u16, height: u16, keep_top: bool) -> u16 {
+    let bottom = old.y.saturating_add(old.height).min(screen_height);
+    if height < old.height && !keep_top {
+        bottom.saturating_sub(height)
+    } else {
+        old.y
+    }
+}
+
 /// Rebuild the inline viewport at a new height. ratatui 0.29 cannot
 /// resize an inline viewport in place, so the dock is cleared and a new
 /// one is anchored to the old one's position. Growing pushes the
 /// scrollback up; shrinking keeps a bottom-pinned dock at the bottom.
-pub(super) fn set_dock_height(term: &mut Term, app: &mut App, height: u16) -> Result<()> {
+pub(super) fn set_dock_height(
+    term: &mut Term,
+    app: &mut App,
+    height: u16,
+    keep_top: bool,
+) -> Result<()> {
     let old = term.get_frame().area();
     let screen = term.size()?;
-    let old_bottom = old.y.saturating_add(old.height);
-    let bottom = if old_bottom == screen.height {
-        screen.height
-    } else {
-        old_bottom.min(screen.height)
-    };
-    let top = if height < old.height {
-        bottom.saturating_sub(height)
-    } else {
-        old.y
-    };
+    let top = dock_top(old, screen.height, height, keep_top);
     term.clear()?;
     term.set_cursor_position((0, top))?;
     *term = Terminal::with_options(
@@ -265,9 +303,20 @@ pub(super) fn redraw_inner(term: &mut Term, app: &mut App) -> Result<()> {
     // measured at (the panel split records the narrower left column instead).
     app.agents_view.note_draw_area(screen.width, app.term_rows);
     let want = wanted_dock_height(app);
+    let (think, tools) = dock_pane_rows(
+        app,
+        Rect {
+            x: 0,
+            y: 0,
+            width: screen.width,
+            height: want,
+        },
+    );
     if want != app.dock_h {
-        set_dock_height(term, app, want)?;
+        let keep_top = think + tools < app.panes.dock_rows;
+        set_dock_height(term, app, want, keep_top)?;
     }
+    app.panes.dock_rows = think + tools;
     term.draw(|f| {
         let area = f.area();
         draw_dock(f.buffer_mut(), area, app);

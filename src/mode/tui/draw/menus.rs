@@ -231,15 +231,10 @@ fn draw_status_strip_body(buf: &mut Buffer, area: Rect, app: &App) {
         return;
     }
     if let Some(started) = app.turn_started_at {
-        // Thinking is live: `✻ thinking · NNs` plus the scrolling
-        // ticker of the recent stream, recomputed every frame — the
-        // strip's 120ms redraw IS the animation (same layer, in
-        // place). The ticker lives only on this row; scrollback keeps
-        // no trace of thinking.
-        //
-        // Thinking text wins; when there is none (waiting for the first
-        // token, or a thinking block with no text yet) a rotating usage
-        // tip fills the row instead. Tips run on the turn clock.
+        // Thinking is live: `✻ thinking · NNs`; its text is in the
+        // think pane above. A rotating usage tip fills the rest of the
+        // row, as while waiting for the first token. Tips run on the
+        // turn clock.
         let turn_elapsed = started.elapsed();
         let tip_style = Style::default()
             .fg(Color::DarkGray)
@@ -254,27 +249,8 @@ fn draw_status_strip_body(buf: &mut Buffer, area: Rect, app: &App) {
                 left.clone(),
                 Style::default().fg(SECTION).add_modifier(Modifier::ITALIC),
             )];
-            // No thinking text yet: a tip fills the row. Otherwise (or
-            // with tips off / too narrow) the ticker exactly as before.
-            let tip = if app.thinking_buf.trim().is_empty() {
-                tip_segment(app, turn_elapsed, area.width as usize, &left)
-            } else {
-                None
-            };
-            if let Some(seg) = tip {
+            if let Some(seg) = tip_segment(app, turn_elapsed, area.width as usize, &left) {
                 spans.push(Span::styled(seg, tip_style));
-            } else if area.width >= THINKING_TICKER_MIN_WIDTH {
-                // Narrow strip (< THINKING_TICKER_MIN_WIDTH): label + clock only.
-                if let Some(t0) = app.thinking_started_at {
-                    let window =
-                        thinking_ticker_text(&app.thinking_buf, thinking_ticker_offset(t0));
-                    spans.push(Span::styled(
-                        format!(" · {window}"),
-                        Style::default()
-                            .fg(Color::DarkGray)
-                            .add_modifier(Modifier::ITALIC),
-                    ));
-                }
             }
             buf.set_line(area.x, area.y, &Line::from(spans), area.width);
             return;

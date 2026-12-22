@@ -3341,7 +3341,7 @@ fn status_strip_background_agent_call_shows_no_clock() {
     );
 }
 
-// ── Thinking: a status-strip ticker, never scrollback ───────────────
+// ── Thinking: the think pane, never scrollback ──────────────────────
 
 /// A headless `Term` for driving `on_agent_event` in tests: a `Fixed`
 /// viewport never queries the backend, so no real terminal is needed.
@@ -3358,8 +3358,8 @@ pub(in crate::mode::tui) fn test_term() -> Term {
 }
 
 /// Thinking is status, not transcript: a full run — newlines and all —
-/// must not put a single line into scrollback. The strip carries it
-/// instead, as `✻ thinking · NNs` plus the ticker.
+/// must not put a single line into scrollback. The think pane carries it;
+/// the strip only says `✻ thinking · NNs`.
 #[test]
 fn thinking_deltas_never_reach_scrollback() {
     // agent_panel's held buffer is process-global; serialise its users.
@@ -3391,19 +3391,14 @@ fn thinking_deltas_never_reach_scrollback() {
         held.is_empty(),
         "thinking must leave zero scrollback lines: {held:?}"
     );
-    assert!(app.thinking_active, "the ticker is live while thinking");
-    // Newlines became spaces: the whole run is one scrollable row.
-    assert_eq!(app.thinking_buf, "first line second line third");
-    // The strip shows `✻ thinking · NNs` plus that row as the ticker.
+    assert!(app.thinking_active);
+    assert_eq!(app.panes.think, "first line\nsecond line\nthird");
     let text = strip_text(&app);
     assert!(text.starts_with("✻ thinking ·"), "{text}");
-    assert!(
-        text.contains("first line second line third"),
-        "ticker on the strip: {text}"
-    );
+    assert!(!text.contains("line"), "no think text on the strip: {text}");
 }
 
-/// thinking → text → tool → thinking → text: the ticker dies at each
+/// thinking → text → tool → thinking → text: the thinking state ends at each
 /// first content event, thinking can resume after a tool, and only the
 /// assistant's own text (never the thinking stream) reaches scrollback.
 #[test]
@@ -3423,7 +3418,7 @@ fn thinking_text_tool_sequence_leaves_no_thinking_residue() {
         },
     )
     .unwrap();
-    assert!(app.thinking_active, "ticker live during thinking");
+    assert!(app.thinking_active);
     // First real content ends thinking.
     on_agent_event(
         &mut term,
@@ -3434,10 +3429,7 @@ fn thinking_text_tool_sequence_leaves_no_thinking_residue() {
         },
     )
     .unwrap();
-    assert!(
-        !app.thinking_active && app.thinking_buf.is_empty(),
-        "ticker gone at the first text"
-    );
+    assert!(!app.thinking_active, "over at the first text");
     // The tool call flushes the assistant's partial line — and must
     // not resurrect or echo any thinking.
     on_agent_event(
@@ -3465,7 +3457,7 @@ fn thinking_text_tool_sequence_leaves_no_thinking_residue() {
         },
     )
     .unwrap();
-    assert!(!app.thinking_active, "a tool never re-arms the ticker");
+    assert!(!app.thinking_active, "a tool never re-arms thinking");
     // Thinking resumes after the tool — then real text ends it again.
     on_agent_event(
         &mut term,
@@ -3486,7 +3478,7 @@ fn thinking_text_tool_sequence_leaves_no_thinking_residue() {
         },
     )
     .unwrap();
-    assert!(!app.thinking_active, "ticker dies again at real text");
+    assert!(!app.thinking_active, "over again at real text");
     let held = crate::mode::agent_panel::release();
     let all: String = held
         .iter()
@@ -3501,80 +3493,208 @@ fn thinking_text_tool_sequence_leaves_no_thinking_residue() {
         all.contains("hello") && all.contains("done"),
         "assistant text still does: {all:?}"
     );
-    // Tool bar is gone with its result; the strip no longer shows the
-    // ticker either — no residue above or below the fold.
+    // Both runs stay in the pane, one per line; none on the strip.
+    assert_eq!(app.panes.think, "pondering hard\nsecond guess");
     let text = strip_text(&app);
     assert!(
         !text.contains("pondering") && !text.contains("second guess") && !text.contains('✻'),
-        "ticker gone from the strip: {text}"
+        "no thinking on the strip: {text}"
     );
 }
 
-/// Under 40 columns the strip degrades to label + clock only; at full
-/// width the ticker returns.
-#[test]
-fn narrow_strip_shows_label_and_clock_only() {
-    let mut app = mkapp();
-    app.turn_started_at = Some(std::time::Instant::now());
-    app.thinking_active = true;
-    app.thinking_started_at = Some(std::time::Instant::now());
-    app.thinking_buf = "a pondering stream that would never fit a narrow terminal".into();
-    let area = Rect::new(0, 0, 30, 1);
-    let mut buf = Buffer::empty(area);
-    draw_status_strip(&mut buf, area, &app);
-    let text: String = (0..30).map(|x| buf[(x, 0)].symbol()).collect();
-    assert!(text.contains("✻ thinking ·"), "{text:?}");
-    assert!(
-        !text.contains("pondering"),
-        "no ticker below 40 cols: {text:?}"
-    );
-    let wide = strip_text(&app);
-    assert!(wide.contains("pondering"), "wide strip keeps it: {wide}");
-}
-
-/// Esc interrupts the turn: the ticker state dies at once, not when
+/// Esc interrupts the turn: thinking state and panes go at once, not when
 /// the event channel finally closes.
 #[test]
-fn esc_interrupt_clears_the_thinking_ticker() {
+fn esc_interrupt_hides_the_panes() {
     let mut app = mkapp();
     app.turn_started_at = Some(std::time::Instant::now());
-    app.thinking_active = true;
-    app.thinking_started_at = Some(std::time::Instant::now());
-    app.thinking_buf = "half a thought".into();
+    note_thinking_delta(&mut app, "half a thought");
+    assert!(dock_screen(&mut app, 80, 40).contains("half a thought"));
     let ct = CancellationToken::new();
     cancel_turn(&mut app, Some(&ct), None);
     assert!(ct.is_cancelled());
-    assert!(
-        !app.thinking_active && app.thinking_buf.is_empty() && app.thinking_started_at.is_none(),
-        "ticker state dropped on cancel"
-    );
-    let text = strip_text(&app);
+    assert!(!app.thinking_active && app.thinking_started_at.is_none());
+    let text = dock_screen(&mut app, 80, 40);
     assert!(
         !text.contains("half a thought") && !text.contains('✻'),
         "{text}"
     );
 }
 
-/// The ticker window: most recent ~400 columns, scrolling 3 columns
-/// per 120ms frame, wrapping seamlessly at the window edge.
-#[test]
-fn ticker_window_scrolls_and_wraps() {
-    assert_eq!(thinking_ticker_text("", 7), "");
-    assert_eq!(thinking_ticker_text("0123456789", 0), "0123456789");
-    assert_eq!(thinking_ticker_text("0123456789", 3), "3456789012");
-    assert_eq!(
-        thinking_ticker_text("0123456789", 10),
-        "0123456789",
-        "wraps at the window edge"
-    );
+// ── Think and tools panes ───────────────────────────────────────────
+
+/// The dock drawn at its wanted height, one line per row (wide-char
+/// padding cells skipped).
+fn dock_screen(app: &mut App, width: u16, rows: u16) -> String {
+    app.term_rows = rows;
+    app.dock_h = wanted_dock_height_at(app, width, rows);
+    let area = Rect::new(0, 0, width, app.dock_h.min(rows));
+    let mut buf = Buffer::empty(area);
+    draw_dock(&mut buf, area, app);
+    let mut out = String::new();
+    for y in 0..area.height {
+        let mut x = 0;
+        while x < width {
+            let sym = buf[(x, y)].symbol();
+            out.push_str(sym);
+            x += agents_strip::display_width(sym).max(1) as u16;
+        }
+        out.push('\n');
+    }
+    out
+}
+
+fn pane_app() -> App {
     let mut app = mkapp();
-    let long = "x".repeat(THINKING_TICKER_WINDOW + 100);
-    note_thinking_delta(&mut app, &long);
-    assert_eq!(
-        app.thinking_buf.chars().count(),
-        THINKING_TICKER_WINDOW,
-        "only the most recent ~400 columns are kept"
+    app.turn_started_at = Some(std::time::Instant::now());
+    note_thinking_delta(&mut app, "plan the change\n想一想");
+    app.panes.call("c1", " $ ", "cargo test");
+    app.panes.result(
+        "c1",
+        "one\ntwo\n\u{1b}[31mred\u{1b}[0m\nprog 1%\rprog 100%",
+        false,
+        1200,
     );
+    app
+}
+
+#[test]
+fn panes_show_think_above_tools_above_pending() {
+    let mut app = pane_app();
+    app.pending_chat = Some(PendingChat {
+        gate: ChatCommit::default(),
+        text: "my prompt".into(),
+        draft: "my prompt".into(),
+        shown: None,
+    });
+    let text = dock_screen(&mut app, 80, 40);
+    let at = |needle: &str| {
+        text.find(needle)
+            .unwrap_or_else(|| panic!("{needle} missing:\n{text}"))
+    };
+    assert!(at("▾ thinking · ctrl+t to collapse") < at("plan the change"));
+    assert!(at("plan the change") < at("想一想"));
+    assert!(at("想一想") < at("▾ tools · ctrl+l to collapse"));
+    assert!(at("▾ tools") < at("✓ bash  cargo test  1.2s"));
+    assert!(at("✓ bash") < at("prog 100%"));
+    assert!(at("prog 100%") < at("Pending"));
+    assert!(!text.contains('\u{1b}') && !text.contains("[31m") && !text.contains("prog 1%"));
+}
+
+#[test]
+fn panes_keep_the_newest_rows_and_wrap_wide_text() {
+    let mut app = mkapp();
+    app.turn_started_at = Some(std::time::Instant::now());
+    for i in 0..30 {
+        note_thinking_delta(&mut app, &format!("line{i:02}\n"));
+    }
+    let text = dock_screen(&mut app, 80, 40);
+    assert!(text.contains("line29") && text.contains("line25"), "{text}");
+    assert!(!text.contains("line24"), "five content rows: {text}");
+
+    app.panes.clear();
+    app.panes.push_think(&"宽".repeat(30), true);
+    let text = dock_screen(&mut app, 20, 40);
+    assert_eq!(text.matches('宽').count(), 30, "wrapped, not cut: {text}");
+
+    app.panes.push_think(&"é".repeat(10_000), false);
+    assert!(app.panes.think.len() <= THINK_CAP);
+    for i in 0..40 {
+        app.panes.call(&format!("c{i}"), " read ", "f");
+    }
+    app.panes.result("c39", &"x\n".repeat(100), false, 1);
+    assert_eq!(app.panes.tools.len(), TOOL_LOG_CAP);
+    assert_eq!(app.panes.tools.back().unwrap().tail.len(), TOOL_TAIL_LINES);
+}
+
+#[test]
+fn panes_collapse_to_a_header_and_hide_without_content_or_turn() {
+    let mut app = pane_app();
+    app.panes.think_collapsed = true;
+    let text = dock_screen(&mut app, 80, 40);
+    assert!(text.contains("▸ thinking · ctrl+t to expand"), "{text}");
+    assert!(!text.contains("plan the change"), "{text}");
+    assert!(text.contains("prog 100%"), "{text}");
+    app.panes.tools_collapsed = true;
+    let text = dock_screen(&mut app, 80, 40);
+    assert!(text.contains("▸ tools · ctrl+l to expand"), "{text}");
+    assert!(!text.contains("prog 100%"), "{text}");
+    assert_eq!(wanted_dock_height_at(&app, 80, 40), DOCK_HEIGHT + 2);
+
+    // The preference outlives the turn's content.
+    app.panes.clear();
+    assert!(app.panes.think_collapsed && app.panes.tools_collapsed);
+    assert_eq!(wanted_dock_height_at(&app, 80, 40), DOCK_HEIGHT);
+
+    let mut app = pane_app();
+    app.turn_started_at = None;
+    assert_eq!(wanted_dock_height_at(&app, 80, 40), DOCK_HEIGHT);
+    assert!(!dock_screen(&mut app, 80, 40).contains("▾"));
+}
+
+#[test]
+fn panes_shrink_on_short_terminals_and_hide_under_an_overlay() {
+    let mut app = pane_app();
+    let full = DOCK_HEIGHT + 2 * (PANE_ROWS + 1);
+    assert_eq!(wanted_dock_height_at(&app, 80, 40), full);
+    for rows in 8..40 {
+        let want = wanted_dock_height_at(&app, 80, rows);
+        let conversation = (rows / 4).max(3);
+        assert!(
+            want == DOCK_HEIGHT || want + conversation <= rows,
+            "{rows}: {want}"
+        );
+        app.input.clear();
+        app.input.insert_str("typed");
+        assert!(dock_screen(&mut app, 80, rows.max(DOCK_HEIGHT)).contains("> typed"));
+    }
+    // Room for one row only: the tools header.
+    app.term_rows = 14;
+    assert_eq!(pane_heights(&app, 1), (0, 1));
+    assert_eq!(pane_heights(&app, 0), (0, 0));
+
+    // A delta or a further call never changes the height.
+    note_thinking_delta(&mut app, "more\nand more\n");
+    app.panes.call("c2", " read ", "x");
+    assert_eq!(wanted_dock_height_at(&app, 80, 40), full);
+
+    app.palette = Some(MenuState::new(vec![MenuItem::new(
+        "/quit",
+        "",
+        SlashCmd::Quit,
+    )]));
+    assert_eq!(wanted_dock_height_at(&app, 80, 40), DOCK_HEIGHT);
+    assert!(!dock_screen(&mut app, 80, 40).contains("▾"));
+}
+
+#[test]
+fn a_shrinking_pane_keeps_the_dock_top() {
+    let old = Rect::new(0, 18, 80, 22);
+    assert_eq!(dock_top(old, 40, 10, true), 18, "no blank block above");
+    assert_eq!(dock_top(old, 40, 10, false), 30, "stays pinned");
+    assert_eq!(dock_top(old, 40, 30, false), 18);
+}
+
+#[test]
+fn pane_keys_toggle_and_follow_rebinding() {
+    let mut app = mkapp();
+    let key = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+    assert!(matches!(
+        interpret_key(&mut app, key('t')),
+        KeyAction::ToggleThinkPane
+    ));
+    assert!(matches!(
+        interpret_key(&mut app, key('l')),
+        KeyAction::ToggleToolsPane
+    ));
+    app.bindings.set(
+        crate::keys::ActionId::ToggleToolsPane,
+        "f5".parse().unwrap(),
+    );
+    app.turn_started_at = Some(std::time::Instant::now());
+    app.panes.call("c1", " read ", "x");
+    let text = dock_screen(&mut app, 80, 40);
+    assert!(text.contains("tools · f5 to collapse"), "{text}");
 }
 
 /// Regression: with `tool_exec_mode = "parallel"` (the default)
@@ -3626,165 +3746,44 @@ fn an_unmatched_result_falls_back_to_the_oldest_bar() {
 // ── The minimal two-line tool card ───────────────────────────────
 
 /// The card's rows as plain text, blank separators included.
-fn card_texts(rows: &[Line<'static>]) -> Vec<String> {
-    rows.iter()
-        .map(|l| l.spans.iter().map(|s| s.content.to_string()).collect())
-        .collect()
-}
-
 /// The non-blank rows: exactly what the user reads.
-fn card_body(rows: &[Line<'static>]) -> Vec<String> {
-    card_texts(rows)
-        .into_iter()
-        .filter(|t| !t.is_empty())
-        .collect()
-}
-
-fn card_bar(leading: &str, body: &str) -> PendingBar {
-    PendingBar {
-        leading: leading.into(),
-        body: body.into(),
-        wait: BarWait::Run,
+fn done(is_error: bool, elapsed_ms: u64, reason: &str) -> ToolOutcome<'_> {
+    ToolOutcome::Done {
+        is_error,
+        elapsed_ms,
+        reason,
     }
 }
 
-/// Success is exactly two rows — `⚙ <call>` and the duration — in
-/// green with no background anywhere: the six-line output preview,
-/// the `ctrl+o to expand` hint and the tinted divider are gone.
+/// One line per call, no background: green `✓`, rose `✗` with a short
+/// reason, and the argument summary giving way before the duration.
 #[test]
-fn tool_card_success_is_two_plain_green_rows() {
-    let rows = tool_card_rows(&card_bar(" $ ", "echo hi"), "hi", false, 32, 80);
-    let body = card_body(&rows);
-    assert_eq!(
-        body,
-        vec!["⚙ $ echo hi".to_string(), "Took 32ms".to_string()],
-        "exactly two content rows: {body:?}"
-    );
-    // Blank separator above and below, nothing else.
-    assert_eq!(rows.len(), 4, "blank + 2 + blank: {:#?}", card_texts(&rows));
+fn tool_summary_is_one_line() {
+    let ok = tool_summary_line(" $ ", "cargo test --offline", done(false, 12_300, ""), 80);
+    assert_eq!(line_text(&ok), "✓ bash  cargo test --offline  12.3s");
+    assert_eq!(ok.style.fg, Some(Color::Indexed(108)));
+    assert!(ok.style.bg.is_none());
 
-    let head = &rows[1].spans[0];
-    assert_eq!(head.style.fg, Some(Color::Indexed(108)), "success green");
-    assert!(head.style.bg.is_none(), "head must have no background");
-    assert!(
-        head.style.add_modifier.contains(Modifier::BOLD),
-        "head is bold"
-    );
+    let failed = tool_summary_line(" read ", "a\nb", done(true, 5, "no such file"), 80);
+    assert_eq!(line_text(&failed), "✗ read  a b  5ms  no such file");
+    assert_eq!(failed.style.fg, Some(Color::Indexed(131)));
 
-    let took = &rows[2].spans[0];
-    assert_eq!(took.style.fg, Some(Color::Indexed(108)), "same green");
-    assert!(took.style.bg.is_none(), "duration must have no background");
-    assert!(
-        !took.style.add_modifier.contains(Modifier::BOLD),
-        "duration is plain, not bold"
-    );
+    let long = tool_summary_line(" $ ", &"宽".repeat(100), done(false, 100, ""), 30);
+    let text = line_text(&long);
+    assert!(text.ends_with("…  0.1s"), "{text}");
+    assert!(agents_strip::display_width(&text) <= 30, "{text}");
+
+    // Replay has no duration.
+    let replayed = tool_summary_line(" tool ", "", done(false, 0, ""), 80);
+    assert_eq!(line_text(&replayed), "✓ tool");
+    let cut = tool_summary_line(" $ ", "sleep 9", ToolOutcome::Interrupted, 80);
+    assert_eq!(line_text(&cut), "■ bash  sleep 9  (interrupted)");
 }
 
-/// Failure keeps the same two rows, then echoes at most the last
-/// three lines of the error — dusty rose, no background, only the
-/// head stays bold.
+/// The event path: one scrollback line per call, while the output goes to
+/// the tools pane and Ctrl+O keeps all of it.
 #[test]
-fn tool_card_error_appends_up_to_three_tail_rows() {
-    let content = "one\ntwo\nthree\nfour\nfive";
-    let rows = tool_card_rows(&card_bar(" $ ", "false"), content, true, 5, 80);
-    let body = card_body(&rows);
-    assert_eq!(
-        body,
-        vec!["⚙ $ false", "Took 5ms", "three", "four", "five"],
-        "two rows + the last three error lines: {body:?}"
-    );
-    assert_eq!(rows.len(), 7, "blank + 5 + blank");
-
-    for row in &rows[1..rows.len() - 1] {
-        let span = &row.spans[0];
-        assert_eq!(span.style.fg, Some(Color::Indexed(131)), "dusty rose");
-        assert!(span.style.bg.is_none(), "no background: {:?}", span.content);
-    }
-    assert!(
-        rows[1].spans[0].style.add_modifier.contains(Modifier::BOLD),
-        "head stays bold on failure"
-    );
-    for row in &rows[3..rows.len() - 1] {
-        assert!(
-            !row.spans[0].style.add_modifier.contains(Modifier::BOLD),
-            "tail rows are plain"
-        );
-    }
-
-    // Fewer than three lines: only what exists is echoed.
-    let short = tool_card_rows(&card_bar(" $ ", "cmd"), "boom", true, 9, 80);
-    assert_eq!(card_body(&short), vec!["⚙ $ cmd", "Took 9ms", "boom"]);
-}
-
-/// Error tails are tab-expanded and cut to the terminal width, so a
-/// long failing line can't wrap the card open.
-#[test]
-fn tool_card_error_tail_expands_tabs_and_cuts_to_width() {
-    let content = "keep\n\tindented\ttail";
-    let rows = tool_card_rows(&card_bar(" $ ", "cmd"), content, true, 9, 80);
-    let body = card_body(&rows);
-    let tab_line = body
-        .iter()
-        .find(|t| t.contains("indented"))
-        .expect("tab row");
-    assert_eq!(tab_line, "    indented    tail", "tabs become four spaces");
-
-    let long = format!("keep\n{}", "x".repeat(200));
-    let rows = tool_card_rows(&card_bar(" $ ", "cmd"), &long, true, 9, 20);
-    let long_body = card_body(&rows);
-    let tail = long_body
-        .iter()
-        .find(|t| t.starts_with('x'))
-        .expect("long tail row");
-    assert!(tail.ends_with('…'), "cut with an ellipsis: {tail:?}");
-    assert!(
-        agents_strip::display_width(tail) <= 20,
-        "tail must fit the width: {tail:?}"
-    );
-}
-
-/// Output never comes back as preview rows: no Indexed(236)
-/// background, no `ctrl+o` hint, no truncation marker — whatever the
-/// size of the output, the success card stays two rows.
-#[test]
-fn tool_card_never_previews_output_or_paints_a_background() {
-    let content: String = (0..500)
-        .map(|i| format!("output line {i}"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let rows = tool_card_rows(&card_bar(" $ ", "yes"), &content, false, 100, 80);
-    let body = card_body(&rows);
-    assert_eq!(
-        body.len(),
-        2,
-        "huge output must not grow the card: {body:?}"
-    );
-
-    let all = card_texts(&rows).join("\n");
-    assert!(!all.contains("ctrl+o"), "no expand hint: {all:?}");
-    assert!(
-        !all.contains("earlier lines"),
-        "no truncation marker: {all:?}"
-    );
-    assert!(!all.contains("output line"), "no preview rows: {all:?}");
-
-    for row in &rows {
-        for span in &row.spans {
-            assert!(span.style.bg.is_none(), "no background anywhere: {span:?}");
-            assert_ne!(
-                span.style.bg,
-                Some(Color::Indexed(236)),
-                "the old card's Indexed(236) background must be gone: {span:?}"
-            );
-        }
-    }
-}
-
-/// The event path draws the same card: the stash left by ToolCall
-/// becomes the `⚙` head, the duration the second row, and nothing
-/// else — preview, hint, divider — lands in scrollback.
-#[test]
-fn a_tool_result_event_draws_only_the_two_card_rows() {
+fn a_tool_result_event_draws_one_summary_line() {
     // agent_panel's held buffer is process-global; serialise its users.
     let _g = crate::test_lock();
     let mut app = mkapp();
@@ -3803,14 +3802,15 @@ fn a_tool_result_event_draws_only_the_two_card_rows() {
         },
     )
     .unwrap();
+    let content = "hi\nthere\nboom\n\n";
     on_agent_event(
         &mut term,
         &mut app,
         AgentEvent::ToolResult {
             call_id: "c1".into(),
             tool_name: "bash".into(),
-            content: "hi\nthere\nmore\nlines\nbeyond\nany\npreview\nsize".into(),
-            is_error: false,
+            content: content.into(),
+            is_error: true,
             elapsed_ms: 32,
         },
     )
@@ -3820,29 +3820,10 @@ fn a_tool_result_event_draws_only_the_two_card_rows() {
         .iter()
         .map(|r| r.spans.iter().map(|(t, _)| t.as_str()).collect())
         .collect();
-
-    let head = texts
-        .iter()
-        .find(|t| t.starts_with('⚙'))
-        .expect("⚙ head row");
-    assert_eq!(head, "⚙ $ echo hi", "stash body drives the head: {texts:?}");
-    assert!(texts.iter().any(|t| t == "Took 32ms"), "{texts:?}");
-    assert!(
-        !texts
-            .iter()
-            .any(|t| t.contains("ctrl+o") || t.contains("earlier lines") || t.contains("output")),
-        "no preview or hint rows: {texts:?}"
-    );
-    assert!(
-        held.iter().all(|r| r.bg.is_none()),
-        "no row carries a background"
-    );
-
-    let head_rec = held
-        .iter()
-        .find(|r| r.spans.first().is_some_and(|(t, _)| t.starts_with('⚙')))
-        .expect("head record");
-    assert_eq!(head_rec.spans[0].1.fg, Some(Color::Indexed(108)));
+    assert_eq!(texts, vec!["✗ bash  echo hi  32ms  boom"]);
+    assert!(held[0].bg.is_none());
+    assert_eq!(app.panes.tools[0].tail, vec!["hi", "there", "boom"]);
+    assert_eq!(app.last_tool_output.as_ref().unwrap().content, content);
 }
 
 #[test]
@@ -10433,35 +10414,18 @@ fn strip_tip_at_turn_start() {
     assert!(row.contains("Tip:"), "{row}");
 }
 
-/// A thinking block with no text yet: the tip fills the row after
-/// `✻ thinking · Ns` instead of an empty ticker.
+/// While thinking the tip fills the row after `✻ thinking · Ns`; the text
+/// itself is in the think pane.
 #[test]
-fn strip_tip_when_thinking_buf_empty() {
+fn strip_tip_while_thinking() {
     let Some(mut app) = waiting_app(5) else {
         return;
     };
-    app.thinking_active = true;
-    app.thinking_started_at = Some(std::time::Instant::now());
-    for buf in ["", "   "] {
-        app.thinking_buf = buf.into();
-        let row = strip_row(&app, 120);
-        assert!(row.starts_with("✻ thinking · "), "{row}");
-        assert!(row.contains("Tip:"), "{row}");
-    }
-}
-
-/// Thinking text wins: once there is text to scroll, no tip.
-#[test]
-fn strip_thinking_text_beats_tip() {
-    let Some(mut app) = waiting_app(5) else {
-        return;
-    };
-    app.thinking_active = true;
-    app.thinking_started_at = Some(std::time::Instant::now());
-    app.thinking_buf = "pondering the question".into();
+    note_thinking_delta(&mut app, "pondering the question");
     let row = strip_row(&app, 120);
-    assert!(row.contains("pondering"), "{row}");
-    assert!(!row.contains("Tip:"), "{row}");
+    assert!(row.starts_with("✻ thinking · "), "{row}");
+    assert!(row.contains("Tip:"), "{row}");
+    assert!(!row.contains("pondering"), "{row}");
 }
 
 #[test]
@@ -10473,7 +10437,7 @@ fn strip_no_tip_when_disabled() {
     let row = strip_row(&app, 120);
     assert!(row.contains("thinking ("), "{row}");
     assert!(!row.contains("Tip:"), "{row}");
-    // Thinking with an empty buffer: exactly the pre-tips strip.
+    // Thinking: the label and clock only.
     app.thinking_active = true;
     app.thinking_started_at = Some(std::time::Instant::now());
     let row = strip_row(&app, 120);
@@ -11770,4 +11734,40 @@ fn session_reset_drops_undelivered_notices() {
     end_goal_and_loop(&mut term, &mut app, "new session").unwrap();
     assert!(app.watch_notices.is_empty());
     assert!(!app.watch_turn);
+}
+
+/// Resume replay draws the same one line per call (no duration) and leaves
+/// nothing for the panes.
+#[test]
+fn replayed_tool_calls_draw_one_line_and_no_panes() {
+    // agent_panel's held buffer is process-global; serialise its users.
+    let _g = crate::test_lock();
+    let mut app = mkapp();
+    let mut term = test_term();
+    let entries: Vec<crate::session::SessionEntry> = [
+        serde_json::json!({"type": "tool_call", "id": "c1", "tool_name": "bash",
+            "arguments": {"command": "false"}, "timestamp": "t"}),
+        serde_json::json!({"type": "tool_result", "tool_call_id": "c1",
+            "content": "out\nexit status 1", "is_error": true, "timestamp": "t"}),
+    ]
+    .into_iter()
+    .map(|v| serde_json::from_value(v).expect("session entry"))
+    .collect();
+    crate::mode::agent_panel::hold();
+    replay_history(&mut term, &mut app, &entries).unwrap();
+    let held = crate::mode::agent_panel::release();
+    let texts: Vec<String> = held
+        .iter()
+        .map(|r| r.spans.iter().map(|(t, _)| t.as_str()).collect())
+        .collect();
+    assert_eq!(texts, vec!["✗ bash  false  exit status 1"]);
+    assert!(app.panes.tools.is_empty() && app.panes.think.is_empty());
+}
+
+#[test]
+fn failure_reason_takes_a_report_headline_over_its_key_hint() {
+    assert_eq!(failure_reason("out\nexit 1\n\n"), "exit 1");
+    assert_eq!(failure_reason("boom"), "boom");
+    let report = report_preview("[agent a1 finished: failed] x\n# Report\nwhy", 80, "ctrl+g");
+    assert_eq!(failure_reason(&report), report.lines().next().unwrap());
 }

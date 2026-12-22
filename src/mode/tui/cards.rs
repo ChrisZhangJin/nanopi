@@ -1,87 +1,106 @@
 use super::*;
 use crate::mode::theme::SECTION;
 
-/// Lines of a failed tool's output echoed under the `Took` row. The
-/// tail of the error is what says why it failed; the full output is
-/// still one Ctrl+O away (`last_tool_output`).
-pub(super) const TOOL_ERROR_TAIL_LINES: usize = 3;
+/// Columns of the failure reason on a failed call's summary line.
+const TOOL_REASON_COLUMNS: usize = 60;
 
-/// The rows of the minimal tool card: a blank separator, the `⚙ …`
-/// head, the `Took …` row, up to [`TOOL_ERROR_TAIL_LINES`] error tail
-/// lines on failure, and a closing blank:
+/// How a tool call stands, for [`tool_summary_line`].
+pub(super) enum ToolOutcome<'a> {
+    Running,
+    Done {
+        is_error: bool,
+        /// 0 when unknown (replayed history): no duration is shown.
+        elapsed_ms: u64,
+        /// Appended on failure; empty for none.
+        reason: &'a str,
+    },
+    Interrupted,
+}
+
+/// The one line a tool call gets, in scrollback and in the tools pane:
 ///
-///   (blank)
-///   ⚙ $ ls /tmp       ← ⚙ + stashed leading/body, bold
-///   Took 32ms         ← duration, plain
-///   (blank)
+///   ✓ bash  cargo test --offline  12.3s
+///   ✗ bash  false  5ms  command exited with status 1
 ///
-/// No background anywhere: the two outcome colours are Indexed(108)
-/// green (success) and Indexed(131) dusty rose (failure), the head
-/// bold, the rest plain. The output preview, the `ctrl+o to expand`
-/// truncation hint and the tinted divider rows are gone — the output
-/// itself stays reachable with Ctrl+O. Every text row is
-/// tab-expanded and cut to `width` so a long error line can't wrap
-/// the card open.
-pub(super) fn tool_card_rows(
-    pending: &PendingBar,
-    content: &str,
-    is_error: bool,
-    elapsed_ms: u64,
+/// Cut to `width`; the argument summary gives way first, so the duration
+/// and reason stay visible. No background. The full output is one
+/// Ctrl+O away (`last_tool_output`).
+pub(super) fn tool_summary_line(
+    leading: &str,
+    body: &str,
+    outcome: ToolOutcome<'_>,
     width: usize,
-) -> Vec<Line<'static>> {
+) -> Line<'static> {
     // 256-colour Indexed(...) so it renders identically on truecolor
     // and 256-only terminals:
     //   108 = #87af87  soft green   (success, same as the strip)
     //   131 = #af5f5f  dusty rose   (failure)
-    let fg = if is_error {
-        Color::Indexed(131)
-    } else {
-        SECTION
-    };
-    let head_style = Style::default().fg(fg).add_modifier(Modifier::BOLD);
-    let plain_style = Style::default().fg(fg);
-
-    let took_str = if elapsed_ms < 50 {
-        format!("Took {}ms", elapsed_ms)
-    } else {
-        format!("Took {:.1}s", elapsed_ms as f64 / 1000.0)
-    };
-
-    let head = fit_width(&format!("⚙{}{}", pending.leading, pending.body), width);
-    let mut rows = vec![
-        Line::from(""),
-        Line::from(vec![Span::styled(head, head_style)]),
-        Line::from(vec![Span::styled(took_str, plain_style)]),
-    ];
-    if is_error {
-        // The last few lines of the failure, oldest of them first.
-        let tail: Vec<&str> = content
-            .lines()
-            .rev()
-            .take(TOOL_ERROR_TAIL_LINES)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect();
-        for line in tail {
-            rows.push(Line::from(vec![Span::styled(
-                fit_width(&expand_tabs(line), width),
-                plain_style,
-            )]));
+    //   137 = #af875f  muted amber  (interrupted)
+    let (mark, color, suffix) = match outcome {
+        ToolOutcome::Running => ("…", Color::Indexed(245), String::new()),
+        ToolOutcome::Interrupted => ("■", Color::Indexed(137), "  (interrupted)".to_string()),
+        ToolOutcome::Done {
+            is_error,
+            elapsed_ms,
+            reason,
+        } => {
+            let mut suffix = match elapsed_ms {
+                0 => String::new(),
+                ms if ms < 50 => format!("  {ms}ms"),
+                ms => format!("  {:.1}s", ms as f64 / 1000.0),
+            };
+            if is_error && !reason.is_empty() {
+                let cap = TOOL_REASON_COLUMNS.min(width / 2);
+                suffix.push_str("  ");
+                suffix.push_str(&fit_width(reason, cap));
+            }
+            if is_error {
+                ("✗", Color::Indexed(131), suffix)
+            } else {
+                ("✓", SECTION, suffix)
+            }
         }
-    }
-    rows.push(Line::from(""));
-    rows
+    };
+    let name = match leading.trim() {
+        "$" => "bash",
+        other => other,
+    };
+    let head = format!("{mark} {name}");
+    let body = body.split_whitespace().collect::<Vec<_>>().join(" ");
+    let body = agents_strip::sanitize(&body);
+    let budget = width.saturating_sub(
+        agents_strip::display_width(&head) + agents_strip::display_width(&suffix) + 2,
+    );
+    let body = match fit_width(&body, budget) {
+        b if b.is_empty() => b,
+        b => format!("  {b}"),
+    };
+    Line::styled(
+        fit_width(&format!("{head}{body}{suffix}"), width),
+        Style::default().fg(color),
+    )
 }
 
-/// Draw [`tool_card_rows`] into scrollback.
+/// The last non-empty line of a failed call's output: what says why. A
+/// collapsed agent report ([`report_preview`]) ends with a key hint and
+/// says how it ended on its first line instead.
+pub(super) fn failure_reason(content: &str) -> String {
+    let mut lines = content
+        .lines()
+        .map(clean_line)
+        .filter(|l| !l.trim().is_empty());
+    let first = lines.next().unwrap_or_default();
+    let last = lines.last().unwrap_or_else(|| first.clone());
+    let report = last.starts_with("… ") && last.ends_with(" shows the full report");
+    if report { first } else { last }.trim().to_string()
+}
+
+/// Draw a finished call's [`tool_summary_line`] into scrollback.
 ///
 /// The pending bar text was stashed by the earlier ToolCall event,
-/// matched on call id so a parallel batch can't mislabel a card. If
+/// matched on call id so a parallel batch can't mislabel a line. If
 /// missing (replayed history, renumbered ids), we fall back to the
-/// tool's name rather than dropping the head row: a card with no
-/// header is unreadable, and the name is the one thing the result
-/// event always carries.
+/// tool's name, the one thing the result event always carries.
 pub(super) fn render_tool_card(
     term: &mut Term,
     app: &mut App,
@@ -100,10 +119,20 @@ pub(super) fn render_tool_card(
         wait: BarWait::Run,
     });
     let width = usize::from(term.size()?.width.max(1));
-    for row in tool_card_rows(&pending, content, is_error, elapsed_ms, width) {
-        insert_line(term, row)?;
-    }
-    Ok(())
+    let reason = if is_error {
+        failure_reason(content)
+    } else {
+        String::new()
+    };
+    let outcome = ToolOutcome::Done {
+        is_error,
+        elapsed_ms,
+        reason: &reason,
+    };
+    insert_line(
+        term,
+        tool_summary_line(&pending.leading, &pending.body, outcome, width),
+    )
 }
 
 /// Insert a collapsed skill invocation card into scrollback. Mirrors
@@ -533,5 +562,7 @@ pub(super) fn replay_history(
     }
     // Flush any tail assistant text that didn't end on a newline.
     flush_stream_buf(term, app)?;
+    // Replayed calls are history, not the running turn's.
+    app.panes.clear();
     Ok(())
 }

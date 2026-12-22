@@ -81,6 +81,7 @@ mod jobs_indicator;
 mod keymap;
 mod model_picker;
 mod panels;
+mod panes;
 mod profile_cmd;
 mod prompts;
 mod quit;
@@ -95,8 +96,8 @@ mod turn_policy;
 use self::{
     actions::*, cards::*, commands::*, dock_layout::*, draw::*, effort_background::*,
     event_loop::*, follow_up::*, goal::*, image::*, keymap::*, model_picker::*, panels::*,
-    profile_cmd::*, prompts::*, quit::*, reload::*, routing::*, scrollback::*, status_lines::*,
-    submit::*, terminal::*,
+    panes::*, profile_cmd::*, prompts::*, quit::*, reload::*, routing::*, scrollback::*,
+    status_lines::*, submit::*, terminal::*,
 };
 
 /// Slash commands available in the palette.
@@ -1727,19 +1728,14 @@ struct App {
     /// line". Flushed to scrollback via insert_before on newline / turn
     /// end.
     stream_buf: String,
-    /// The model's thinking stream (`ThinkingDelta` text: Anthropic
-    /// reasoning traces / `<think>` blocks). Kept only so the status
-    /// strip can scroll it as a single-line ticker — thinking never
-    /// enters scrollback.
-    thinking_buf: String,
-    /// While true the status strip shows `✻ thinking · NNs` plus the
-    /// scrolling ticker for `thinking_buf`. Set by the first
-    /// `ThinkingDelta` of a run; cleared by the first real content
-    /// event (text/tool/error/skill), by Esc, and at turn end — the
-    /// ticker vanishes the moment thinking is over.
+    /// The think and tools panes of the running turn (`panes.rs`).
+    panes: Panes,
+    /// While true the status strip shows `✻ thinking · NNs`. Set by the
+    /// first `ThinkingDelta` of a run; cleared by the first real content
+    /// event (text/tool/error/skill), by Esc, and at turn end.
     thinking_active: bool,
     /// When the current thinking run started: the `· NNs` clock on
-    /// the ticker line. `None` unless `thinking_active`.
+    /// the status strip. `None` unless `thinking_active`.
     thinking_started_at: Option<std::time::Instant>,
     /// Markdown parser state (mostly: are we inside a ``` fenced block?).
     /// Kept across TextDelta lines within a single turn.
@@ -1768,9 +1764,8 @@ struct App {
     /// ToolResult arrives.
     tool_started_at: Option<std::time::Instant>,
     /// When the assistant is streaming (or awaiting first token),
-    /// show the thinking strip in the dock — `✻ thinking · NNs` with
-    /// a scrolling ticker while thinking, `⣷ thinking (X.Xs)` while
-    /// waiting on the model. `None` = idle.
+    /// show the thinking strip in the dock — `✻ thinking · NNs` while
+    /// thinking, `⣷ thinking (X.Xs)` while waiting on the model. `None` = idle.
     turn_started_at: Option<std::time::Instant>,
     /// Optional short status shown to the right of the input box
     /// (e.g. "cancelling…", "compacting…").
@@ -1963,7 +1958,7 @@ impl App {
             context_chars: 0,
             turn_count: 0,
             stream_buf: String::new(),
-            thinking_buf: String::new(),
+            panes: Panes::default(),
             thinking_active: false,
             thinking_started_at: None,
             pending_tool_calls: Vec::new(),

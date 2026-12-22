@@ -50,6 +50,8 @@ pub(super) fn classify(action: &KeyAction) -> TurnClass {
         | RefreshModels(_)
         | ExpandLastTool
         | ToggleAgentsStrip
+        | ToggleThinkPane
+        | ToggleToolsPane
         | CollapseAgentsStrip
         | OpenResumePicker
         | ShowHotkeys

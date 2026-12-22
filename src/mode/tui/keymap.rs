@@ -70,6 +70,9 @@ pub(super) enum KeyAction {
     /// Ctrl+G (UI-02): flip `agents_strip_expanded`. A no-op when the
     /// agents strip is empty — nothing to expand (D-05, display-only).
     ToggleAgentsStrip,
+    /// Collapse or expand the think / tools pane.
+    ToggleThinkPane,
+    ToggleToolsPane,
     /// Esc, when the strip is expanded and no turn/tool is running
     /// (05-03-PLAN.md interfaces: must consume the Esc so it doesn't
     /// also arm the double-Esc fork-picker timer).
@@ -526,6 +529,18 @@ pub(super) fn interpret_key(app: &mut App, k: KeyEvent) -> KeyAction {
         .matches(crate::keys::ActionId::ToggleAgentsStrip, k)
     {
         return KeyAction::ToggleAgentsStrip;
+    }
+    if app
+        .bindings
+        .matches(crate::keys::ActionId::ToggleThinkPane, k)
+    {
+        return KeyAction::ToggleThinkPane;
+    }
+    if app
+        .bindings
+        .matches(crate::keys::ActionId::ToggleToolsPane, k)
+    {
+        return KeyAction::ToggleToolsPane;
     }
 
     // ── Summary modal (highest priority once open) ──────────────────

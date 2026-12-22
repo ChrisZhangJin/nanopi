@@ -360,6 +360,9 @@ pub(in crate::mode::tui) fn draw_dock_at(
     // owns the dock — see `queued_area_rows` / `pending_area_rows`.
     let pending_rows = pending_area_rows(app);
     let queued_rows = queued_area_rows(app);
+    // The live think and tools panes sit above both (`panes.rs`).
+    let (think_rows, tools_rows) = dock_pane_rows(app, area);
+    let pane_rows = think_rows + tools_rows;
     // Agents strip height (D-01/D-07/D-08, 05-03-PLAN.md rendering_decision).
     // When an overlay is open the overlay wins the top slack: the strip
     // collapses to its header line only, or hides entirely if there would
@@ -371,8 +374,9 @@ pub(in crate::mode::tui) fn draw_dock_at(
     };
     // How much of the dock's growth belongs to the strip: everything
     // `dock_extra` reports except the Queued/Pending areas' own rows
-    // (they grow the dock for their blocks, not for the strip).
-    let strip_extra = dock_extra(app, area).saturating_sub(queued_rows + pending_rows);
+    // and the panes' (they grow the dock for their blocks, not for the
+    // strip).
+    let strip_extra = dock_extra(app, area).saturating_sub(queued_rows + pending_rows + pane_rows);
     let strip_h: u16 = if app.agents_view.is_empty() {
         0
     } else if overlay_open {
@@ -398,6 +402,7 @@ pub(in crate::mode::tui) fn draw_dock_at(
             + FOOTER_ROWS
             + queued_rows
             + pending_rows
+            + pane_rows
             + if compact.is_some() {
                 crate::mode::compact_bar::HEIGHT
             } else {
@@ -478,7 +483,7 @@ pub(in crate::mode::tui) fn draw_dock_at(
             (cursor_display_index, false)
         };
 
-    // Layout: [overlay/top-slack] + pending(pending_rows) +
+    // Layout: [overlay/top-slack] + think + tools + pending(pending_rows) +
     // queued(queued_rows) + status(1) + input(2 border+content) +
     // footer(2) + strip(strip_h). `Min(0)` absorbs the slack at the
     // top so the input box grows upward; when an overlay is open it
@@ -493,6 +498,8 @@ pub(in crate::mode::tui) fn draw_dock_at(
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Min(0),                      // palette / overlay / slack
+            Constraint::Length(think_rows),          // think pane
+            Constraint::Length(tools_rows),          // tools pane
             Constraint::Length(pending_rows),        // Pending (this turn's prompt)
             Constraint::Length(queued_rows),         // Queued (hidden when empty)
             Constraint::Length(1),                   // status strip
@@ -538,6 +545,9 @@ pub(in crate::mode::tui) fn draw_dock_at(
         crate::mode::compact_bar::draw_dream(buf, chunks[0], p, now);
     }
 
+    draw_think_pane(buf, chunks[1], app);
+    draw_tools_pane(buf, chunks[2], app);
+
     // ── Pending area (this turn's prompt, awaiting its first reply) ─
     // Zero-height (and skipped) without a pending chat or under an
     // overlay; `pending_area_rows` decided that. Sits above the Queued
@@ -545,7 +555,7 @@ pub(in crate::mode::tui) fn draw_dock_at(
     // is answering stays the topmost thing in the dock.
     if pending_rows > 0 {
         if let Some(chat) = app.pending_chat.as_ref() {
-            draw_pending_area(buf, chunks[1], &chat.preview_text());
+            draw_pending_area(buf, chunks[3], &chat.preview_text());
         }
     }
 
@@ -565,12 +575,12 @@ pub(in crate::mode::tui) fn draw_dock_at(
                         .map(|spec| spec.to_string())
                 })
                 .flatten();
-        draw_queued_area(buf, chunks[2], &preview, insert_key.as_deref());
+        draw_queued_area(buf, chunks[4], &preview, insert_key.as_deref());
     }
 
     // ── Status strip ─────────────────────────────────────────────
     // Priority: tool running (blue bar) > turn thinking > blank.
-    draw_status_strip(buf, chunks[3], app);
+    draw_status_strip(buf, chunks[5], app);
 
     // ── Agents strip (UI-01, under the footer) ─────────────────────
     if strip_h > 0 {
@@ -585,7 +595,7 @@ pub(in crate::mode::tui) fn draw_dock_at(
             toggle_key_label,
             now,
         };
-        agents_strip::draw_agents_strip(buf, chunks[7], &app.agents_view, &opts);
+        agents_strip::draw_agents_strip(buf, chunks[9], &app.agents_view, &opts);
     }
 
     // ── Input box ────────────────────────────────────────────────
@@ -728,12 +738,12 @@ pub(in crate::mode::tui) fn draw_dock_at(
         input_lines.push(Line::from(spans));
     }
     let input_para = Paragraph::new(input_lines).block(input_block(app.input.history_position()));
-    input_para.render(chunks[4], buf);
+    input_para.render(chunks[6], buf);
 
-    let width = |row: usize| chunks[row].width as usize;
+    let width = |row: usize| chunks[row + 2].width as usize;
     let cwd = crate::render::status_line::cwd_display(&app.cwd);
     // Cached: a redraw never touches the filesystem (see `refresh_git_branch`).
     let branch = app.git_branch.branch.as_str();
-    Paragraph::new(location_footer(app, &cwd, branch, width(5))).render(chunks[5], buf);
-    Paragraph::new(stats_footer(app, width(6))).render(chunks[6], buf);
+    Paragraph::new(location_footer(app, &cwd, branch, width(5))).render(chunks[7], buf);
+    Paragraph::new(stats_footer(app, width(6))).render(chunks[8], buf);
 }
