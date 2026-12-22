@@ -32,9 +32,7 @@ use self::transcript::{
 };
 // Names only the child test modules reach through `use super::*`.
 #[cfg(test)]
-use self::render::{
-    agent_line, agent_row, running_detail, status_text, status_text_at, MAX_NAME_WIDTH,
-};
+use self::render::{agent_line, agent_row, status_text, status_text_at, MAX_NAME_WIDTH};
 #[cfg(test)]
 use self::transcript::{tool_summary, SUMMARY_MAX_WIDTH};
 
@@ -368,7 +366,7 @@ impl AgentInfo {
 #[derive(Debug, Default, Clone)]
 pub struct AgentsView {
     agents: Vec<AgentInfo>,
-    /// Width of the last detailed draw, so `detailed_strip_height` can
+    /// Width of the last detailed draw, so the strip height can
     /// count the activity's continuation rows without a width argument.
     /// 0 until the first draw (no continuation rows yet).
     wrap_width: std::cell::Cell<u16>,
@@ -515,7 +513,7 @@ impl AgentsView {
     }
 
     /// Record the area the strip is drawn (or about to be measured) in, so
-    /// `detailed_strip_height` counts continuation rows at the real width.
+    /// the strip height counts continuation rows at the real width.
     pub fn note_draw_area(&self, width: u16, term_rows: u16) {
         self.wrap_width.set(width);
         self.wrap_term_rows.set(term_rows);
@@ -657,14 +655,8 @@ pub fn strip_height(view: &AgentsView, _term_rows: u16, _expanded: bool) -> u16 
 /// into the old spacing budget without adding rows for queued/finished workers.
 ///
 /// A running worker whose activity label does not fit on its detail row
-/// adds up to [`MAX_WRAP_ROWS`] continuation rows, measured at the width
-/// of the last draw.
-#[cfg(test)]
-pub fn detailed_strip_height(view: &AgentsView) -> u16 {
-    detailed_strip_height_at(view, view.wrap_width.get())
-}
-
-/// `detailed_strip_height` measured at an explicit column width. The
+/// adds up to [`MAX_WRAP_ROWS`] continuation rows, measured at `width`
+/// (an explicit column width). The
 /// agent panel draws the strip in the narrower left column of its split,
 /// so the dock height must be derived from that width rather than from
 /// the previous full-width draw.

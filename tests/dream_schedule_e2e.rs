@@ -1,12 +1,11 @@
 //! Public CLI checks: no scheduler or provider is contacted by an unscheduled run.
-use std::process::Command;
+mod common;
 
 #[test]
 fn unscheduled_status_is_local_and_worker_refuses() {
     let home = tempfile::tempdir().unwrap();
     let run = |action: &str| {
-        Command::new(env!("CARGO_BIN_EXE_nanopi"))
-            .env("NANOPI_HOME", home.path())
+        common::nanopi_cmd(home.path())
             .args(["--dream-schedule", action])
             .output()
             .unwrap()
@@ -51,11 +50,9 @@ fn schedule_lifecycle_and_endpoint_change() {
     };
     write_config(9);
     let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_nanopi"))
-            .env("NANOPI_HOME", p)
+        common::nanopi_cmd(p)
             .env("XDG_CONFIG_HOME", p.join("xdg"))
             .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
-            .env_remove("NANOPI_PROFILE")
             .env("NO_PROXY", "127.0.0.1")
             .arg("--profile")
             .arg("default")
@@ -181,8 +178,7 @@ fn falls_back_to_user_cron_without_changing_other_jobs() {
     )
     .unwrap();
     let run = |args: &[&str]| {
-        let out = Command::new(env!("CARGO_BIN_EXE_nanopi"))
-            .env("NANOPI_HOME", home)
+        let out = common::nanopi_cmd(home)
             .env("XDG_CONFIG_HOME", home.join("xdg"))
             .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
             .args(["--profile", "default", "--dream-schedule"])

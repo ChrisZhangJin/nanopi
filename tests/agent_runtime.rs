@@ -153,7 +153,7 @@ impl Sandbox {
     }
 
     fn nanopi(&self, port: u16, msg: &str) -> Command {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_nanopi"));
+        let mut c = common::nanopi_cmd(&self.home);
         c.current_dir(&self.cwd)
             .args(["-p", "--output", "json", "--base-url"])
             .arg(format!("http://127.0.0.1:{port}"))
@@ -161,10 +161,7 @@ impl Sandbox {
             .args(["--no-hooks", "--no-skills", "--no-context-files"])
             .arg(msg)
             .env("OPENAI_API_KEY", "not-a-real-key")
-            .env("NANOPI_HOME", &self.home)
             .env("HOME", &self.root)
-            .env_remove("NANOPI_AGENT_ID")
-            .env_remove("NANOPI_PARENT_PID")
             .stdin(Stdio::null());
         c
     }

@@ -416,3 +416,6 @@ fn render(
     }
     out
 }
+
+#[cfg(test)]
+mod tests;

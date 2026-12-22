@@ -1,5 +1,41 @@
 use super::*;
 
+/// How long after the last editor key the user still counts as typing.
+pub(super) const TYPING_QUIET: std::time::Duration = std::time::Duration::from_secs(3);
+
+impl App {
+    /// True while plugin messages, watch notices, scheduled tasks and `/loop`
+    /// iterations must not start a turn: the editor holds a draft
+    /// (chips included) or a key reached it within [`TYPING_QUIET`].
+    ///
+    /// **Agent reports are NOT behind this gate** (ISSUE #2): a
+    /// finished background agent's report is delivered into the
+    /// conversation as soon as a safe boundary comes — the idle pick,
+    /// a turn's end, or a running turn's next iteration (`SteerMessage::
+    /// FollowUp`) — whatever the editor holds. Starting that turn never
+    /// touches the editor: the draft's text, cursor, chips and focus
+    /// stay exactly as the user left them. Only the software-initiated
+    /// sources above keep waiting for the user.
+    pub(super) fn hold_unsolicited(&self, now: std::time::Instant) -> bool {
+        !self.input.is_empty()
+            || self
+                .last_edit_key_at
+                .is_some_and(|t| now.saturating_duration_since(t) < TYPING_QUIET)
+    }
+}
+
+/// Plugin messages and watch notices waiting on the user's input to
+/// finish. Agent reports are never held (see [`App::hold_unsolicited`]),
+/// so they are not counted here.
+pub(super) fn unsolicited_waiting(watch: &crate::watch::PendingNotices) -> usize {
+    crate::plugin_send::pending_count() + watch.len()
+}
+
+/// The dock hint for [`unsolicited_waiting`] messages; `None` for zero.
+pub(super) fn reports_waiting_hint(n: usize) -> Option<String> {
+    (n > 0).then(|| format!("{n} message(s) waiting · send or clear input to deliver"))
+}
+
 /// Choose the next turn's text from the follow-up sources, in order.
 ///
 /// 1. `Agent::pending_follow_ups` — a `SteerMessage::FollowUp` handled
@@ -57,59 +93,8 @@ use super::*;
 /// earlier failed send is delivered before a later report leapfrogs it.
 /// Placed after the human sources (typed and watched land) but before
 /// the plugin's, matching the plugin's existing "goes LAST" rationale.
-#[cfg(test)]
-pub(super) fn pick_follow_up(
-    from_agent: Option<String>,
-    slot: &mut std::collections::VecDeque<QueuedTurn>,
-    agent_reports: &mut std::collections::VecDeque<String>,
-    ledger: &crate::steer_ledger::SteerLedger,
-) -> Option<QueuedTurn> {
-    pick_follow_up_with_registry(
-        from_agent,
-        slot,
-        agent_reports,
-        crate::agent_registry::global().as_deref(),
-        ledger,
-    )
-}
-
-/// How long after the last editor key the user still counts as typing.
-pub(super) const TYPING_QUIET: std::time::Duration = std::time::Duration::from_secs(3);
-
-impl App {
-    /// True while plugin messages, watch notices, scheduled tasks and `/loop`
-    /// iterations must not start a turn: the editor holds a draft
-    /// (chips included) or a key reached it within [`TYPING_QUIET`].
-    ///
-    /// **Agent reports are NOT behind this gate** (ISSUE #2): a
-    /// finished background agent's report is delivered into the
-    /// conversation as soon as a safe boundary comes — the idle pick,
-    /// a turn's end, or a running turn's next iteration (`SteerMessage::
-    /// FollowUp`) — whatever the editor holds. Starting that turn never
-    /// touches the editor: the draft's text, cursor, chips and focus
-    /// stay exactly as the user left them. Only the software-initiated
-    /// sources above keep waiting for the user.
-    pub(super) fn hold_unsolicited(&self, now: std::time::Instant) -> bool {
-        !self.input.is_empty()
-            || self
-                .last_edit_key_at
-                .is_some_and(|t| now.saturating_duration_since(t) < TYPING_QUIET)
-    }
-}
-
-/// Plugin messages and watch notices waiting on the user's input to
-/// finish. Agent reports are never held (see [`App::hold_unsolicited`]),
-/// so they are not counted here.
-pub(super) fn unsolicited_waiting(watch: &crate::watch::PendingNotices) -> usize {
-    crate::plugin_send::pending_count() + watch.len()
-}
-
-/// The dock hint for [`unsolicited_waiting`] messages; `None` for zero.
-pub(super) fn reports_waiting_hint(n: usize) -> Option<String> {
-    (n > 0).then(|| format!("{n} message(s) waiting · send or clear input to deliver"))
-}
-
-/// [`pick_follow_up`] for the idle ticker and the turn end: with `hold`
+///
+/// Used by the idle ticker and the turn end: with `hold`
 /// set (the user is writing, [`App::hold_unsolicited`]) the watch
 /// notices and the plugin overflow stay queued untouched. Agent reports are taken either
 /// way, in their arrival order and after the user's own sources —
@@ -133,32 +118,11 @@ pub(super) fn pick_follow_up_held(
     )
 }
 
-/// Same as [`pick_follow_up`], but takes the registry explicitly so
+/// [`pick_follow_up_held`] with the registry passed explicitly, so
 /// tests are not at the mercy of the process-wide `OnceLock` (which
 /// only ever accepts its FIRST caller and is shared with every other
-/// test in this binary).
-#[cfg(test)]
-pub(super) fn pick_follow_up_with_registry(
-    from_agent: Option<String>,
-    slot: &mut std::collections::VecDeque<QueuedTurn>,
-    agent_reports: &mut std::collections::VecDeque<String>,
-    reg: Option<&crate::agent_registry::AgentRegistry>,
-    ledger: &crate::steer_ledger::SteerLedger,
-) -> Option<QueuedTurn> {
-    pick_follow_up_with_registry_held(
-        from_agent,
-        slot,
-        agent_reports,
-        reg,
-        ledger,
-        &mut Default::default(),
-        false,
-    )
-}
-
-/// [`pick_follow_up_with_registry`] with the typing guard: `hold`
-/// skips the watch notices and the plugin overflow (see
-/// [`pick_follow_up_held`]).
+/// test in this binary). `hold` skips the watch notices and the plugin
+/// overflow.
 pub(super) fn pick_follow_up_with_registry_held(
     from_agent: Option<String>,
     slot: &mut std::collections::VecDeque<QueuedTurn>,
@@ -357,7 +321,7 @@ pub(super) fn force_insert(
 /// 04-01), so this never needs to merge multiple calls itself. On a
 /// failed send — no turn ever ran, or the turn just ended — the text
 /// is pushed back onto `agent_report_slot` rather than dropped; the
-/// next idle `pick_follow_up` call finds it there first.
+/// next idle `pick_follow_up_held` call finds it there first.
 pub(super) fn send_agent_reports_to_turn(
     steer_tx: Option<&mpsc::Sender<SteerMessage>>,
     agent_report_slot: &mut std::collections::VecDeque<String>,
@@ -367,7 +331,7 @@ pub(super) fn send_agent_reports_to_turn(
 }
 
 /// Same as [`send_agent_reports_to_turn`], but with an explicit
-/// registry for tests (see [`pick_follow_up_with_registry`]).
+/// registry for tests (see [`pick_follow_up_with_registry_held`]).
 pub(super) fn send_agent_reports_to_turn_with_registry(
     steer_tx: Option<&mpsc::Sender<SteerMessage>>,
     agent_report_slot: &mut std::collections::VecDeque<String>,

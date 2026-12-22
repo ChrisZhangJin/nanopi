@@ -1,8 +1,9 @@
 //! Discovery and account commands use only loopback mocks and dummy credentials.
+mod common;
+
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::path::Path;
-use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -201,11 +202,8 @@ async fn catalogue_fallback_and_bad_json_preserve_previous_ids() {
 }
 
 fn cli(home: &Path, args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_nanopi"))
+    common::nanopi_cmd(home)
         .current_dir(home)
-        .env("NANOPI_HOME", home)
-        .env_remove("NANOPI_AGENT_ID")
-        .env_remove("NANOPI_PARENT_PID")
         .args(args)
         .output()
         .unwrap()
@@ -266,9 +264,8 @@ fn account_only_wizard_probes_discovers_and_does_not_create_profile() {
         (200, r#"{"data":[{"id":"org/a"}]}"#),
     ]);
     let home = tempfile::tempdir().unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_nanopi"))
+    let mut child = common::nanopi_cmd(home.path())
         .current_dir(home.path())
-        .env("NANOPI_HOME", home.path())
         .args(["account", "add", "local"])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())

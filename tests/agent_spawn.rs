@@ -5,7 +5,6 @@
 
 use std::io::{Read, Write};
 use std::path::PathBuf;
-use std::process::Command;
 use std::time::Duration;
 
 use nanopi::agent::agents::{AgentConfig, AgentSource};
@@ -215,7 +214,7 @@ async fn spawn_real_child() {
         leading_args: vec![
             format!("HOME={}", home.display()),
             format!("NANOPI_HOME={}", home.join(".nanopi").display()),
-            env!("CARGO_BIN_EXE_nanopi").to_string(),
+            common::nanopi_bin().to_string(),
         ],
     };
     let reg = AgentRegistry::new(&AgentLimits::default());
@@ -292,7 +291,7 @@ async fn background_dispatch_does_not_block_caller() {
         leading_args: vec![
             format!("HOME={}", home.display()),
             format!("NANOPI_HOME={}", home.join(".nanopi").display()),
-            env!("CARGO_BIN_EXE_nanopi").to_string(),
+            common::nanopi_bin().to_string(),
         ],
     };
     let reg = AgentRegistry::new(&AgentLimits::default());
@@ -379,7 +378,7 @@ async fn continue_finished_agent_same_id() {
         leading_args: vec![
             format!("HOME={}", home.display()),
             format!("NANOPI_HOME={}", home.join(".nanopi").display()),
-            env!("CARGO_BIN_EXE_nanopi").to_string(),
+            common::nanopi_bin().to_string(),
         ],
     };
     let reg = AgentRegistry::new(&AgentLimits::default());
@@ -473,7 +472,7 @@ async fn continue_finished_agent_from_earlier_process() {
         leading_args: vec![
             format!("HOME={}", home.display()),
             format!("NANOPI_HOME={}", home.join(".nanopi").display()),
-            env!("CARGO_BIN_EXE_nanopi").to_string(),
+            common::nanopi_bin().to_string(),
         ],
     };
 
@@ -929,14 +928,13 @@ fn run_p_capture(port: u16, orchestrator_config: bool, args: &[&str]) -> (String
         .expect("write config");
     }
 
-    let out = Command::new(env!("CARGO_BIN_EXE_nanopi"))
+    let out = common::nanopi_cmd(dir.join("home"))
         .current_dir(&dir)
         .args(["-p", "--base-url"])
         .arg(format!("http://127.0.0.1:{port}"))
         .args(["--model", "fake-model", "--api-key", "not-a-real-key"])
         .args(["--no-hooks", "--no-skills", "--no-context-files"])
         .args(args)
-        .env("NANOPI_HOME", dir.join("home"))
         .output()
         .expect("run nanopi -p");
 
@@ -1043,7 +1041,7 @@ pool = ['alpha/fake-orchestrator', 'beta/org/fake-worker']
         leading_args: vec![
             format!("HOME={}", home.display()),
             format!("NANOPI_HOME={}", home.display()),
-            env!("CARGO_BIN_EXE_nanopi").into(),
+            common::nanopi_bin().into(),
         ],
     };
     let reg = AgentRegistry::with_run_id(&AgentLimits::default(), "m3-test-run".into());
@@ -1135,7 +1133,7 @@ async fn worker_pause_blocks_stale_tools_and_resume_rereads_context() {
             leading_args: vec![
                 format!("HOME={}", root.path().display()),
                 format!("NANOPI_HOME={}", root.path().join("home").display()),
-                env!("CARGO_BIN_EXE_nanopi").into(),
+                common::nanopi_bin().into(),
             ],
         },
     );
@@ -1292,7 +1290,7 @@ async fn slow_child(
         leading_args: vec![
             format!("HOME={}", home.display()),
             format!("NANOPI_HOME={}", home.join(".nanopi").display()),
-            env!("CARGO_BIN_EXE_nanopi").to_string(),
+            common::nanopi_bin().to_string(),
         ],
     };
     let reg = AgentRegistry::new(&AgentLimits::default());

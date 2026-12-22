@@ -734,16 +734,6 @@ pub(super) fn worker_row(
     (ratatui::text::Line::from(spans), content_col)
 }
 
-#[cfg(test)]
-pub(super) fn running_detail(
-    info: &AgentInfo,
-    width: usize,
-    content_col: usize,
-    now: Instant,
-) -> ratatui::text::Line<'static> {
-    running_detail_rows(info, width, content_col, now, 0).swap_remove(0)
-}
-
 /// The detail row (`bar k/N  activity · Ns`), plus up to `max_extra`
 /// continuation rows, indented to the activity column, for an activity
 /// label too long for it. The last continuation row ends in `…` if the

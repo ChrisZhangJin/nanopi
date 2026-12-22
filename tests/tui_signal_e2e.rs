@@ -20,6 +20,8 @@
 
 #![cfg(unix)]
 
+mod common;
+
 use std::io::{Read, Write};
 use std::os::fd::{FromRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
@@ -197,18 +199,15 @@ impl Tui {
         let slave = unsafe { OwnedFd::from_raw_fd(slave) };
         let dup = |fd: &OwnedFd| Stdio::from(fd.try_clone().expect("dup slave"));
 
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_nanopi"));
+        let mut cmd = common::nanopi_cmd(fx.dir.join("home/.nanopi"));
         cmd.current_dir(&fx.dir)
             .args(["--base-url", "http://127.0.0.1:9"])
             .args(["--model", "fake-model", "--api-key", "not-a-real-key"])
             .args(["--no-skills", "--no-context-files"])
             .args(&fx.extra_args)
             .env("HOME", fx.dir.join("home"))
-            .env("NANOPI_HOME", fx.dir.join("home/.nanopi"))
             .env("TMPDIR", fx.dir.join("tmp"))
             .env("TERM", "xterm-256color")
-            .env_remove("NANOPI_AGENT_ID")
-            .env_remove("NANOPI_PARENT_PID")
             .env_remove("NANOPI_RUN_ID")
             .stdin(dup(&slave))
             .stdout(dup(&slave))

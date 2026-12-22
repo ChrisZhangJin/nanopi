@@ -2,6 +2,52 @@ use super::*;
 use crate::agent::hook::HookConfig;
 use std::collections::VecDeque;
 
+/// [`pick_follow_up_held`] against the process-wide registry, no watch
+/// notices and no typing hold.
+fn pick_follow_up(
+    from_agent: Option<String>,
+    slot: &mut VecDeque<QueuedTurn>,
+    agent_reports: &mut VecDeque<String>,
+    ledger: &crate::steer_ledger::SteerLedger,
+) -> Option<QueuedTurn> {
+    pick_follow_up_with_registry(
+        from_agent,
+        slot,
+        agent_reports,
+        crate::agent_registry::global().as_deref(),
+        ledger,
+    )
+}
+
+/// [`pick_follow_up_with_registry_held`] with no watch notices and no
+/// typing hold, so tests choose the registry.
+fn pick_follow_up_with_registry(
+    from_agent: Option<String>,
+    slot: &mut VecDeque<QueuedTurn>,
+    agent_reports: &mut VecDeque<String>,
+    reg: Option<&crate::agent_registry::AgentRegistry>,
+    ledger: &crate::steer_ledger::SteerLedger,
+) -> Option<QueuedTurn> {
+    pick_follow_up_with_registry_held(
+        from_agent,
+        slot,
+        agent_reports,
+        reg,
+        ledger,
+        &mut Default::default(),
+        false,
+    )
+}
+
+/// Uncached [`argument_candidates_cached`].
+fn argument_candidates(
+    line: &str,
+    home: Option<&std::path::Path>,
+    active: &str,
+) -> Option<(String, Vec<MenuItem<SlashCmd>>)> {
+    argument_candidates_cached(line, home, active, &mut None)
+}
+
 /// `plugin_send`'s state is process-wide, so the drain-order tests
 /// must not interleave with each other.
 fn send_guard() -> std::sync::MutexGuard<'static, ()> {

@@ -607,7 +607,7 @@ pub(super) async fn run_app(
                         // of the slot and cannot be written to.
                         //
                         // v0.12 adds a THIRD source, last of the three:
-                        // see `pick_follow_up`.
+                        // see `pick_follow_up_held`.
                         let from_agent = {
                             let mut g = agent_slot.lock().await;
                             g.as_mut().and_then(|a| a.pending_follow_ups.pop_front())

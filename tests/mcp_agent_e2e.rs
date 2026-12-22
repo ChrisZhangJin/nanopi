@@ -87,7 +87,7 @@ impl Fixture {
     }
 
     fn spawn(&self, port: u16) -> std::process::Child {
-        Command::new(env!("CARGO_BIN_EXE_nanopi"))
+        common::nanopi_cmd(self.dir.join("home/.nanopi"))
             .current_dir(&self.dir)
             .args(["-p", "--output", "json", "--base-url"])
             .arg(format!("http://127.0.0.1:{port}"))
@@ -95,12 +95,9 @@ impl Fixture {
             .args(["--no-hooks", "--no-skills", "--no-context-files"])
             .arg("go")
             .env("HOME", self.dir.join("home"))
-            .env("NANOPI_HOME", self.dir.join("home/.nanopi"))
             // Its own `$TMPDIR`, so this run's channel directory is
             // findable and nothing else's is in the way.
             .env("TMPDIR", self.dir.join("tmp"))
-            .env_remove("NANOPI_AGENT_ID")
-            .env_remove("NANOPI_PARENT_PID")
             .env_remove("NANOPI_RUN_ID")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -716,7 +713,7 @@ impl HttpFixture {
     }
 
     fn spawn(&self, model_port: u16) -> std::process::Child {
-        Command::new(env!("CARGO_BIN_EXE_nanopi"))
+        common::nanopi_cmd(self.dir.join("home/.nanopi"))
             .current_dir(&self.dir)
             .args(["-p", "--output", "json", "--base-url"])
             .arg(format!("http://127.0.0.1:{model_port}"))
@@ -724,10 +721,7 @@ impl HttpFixture {
             .args(["--no-hooks", "--no-skills", "--no-context-files"])
             .arg("go")
             .env("HOME", self.dir.join("home"))
-            .env("NANOPI_HOME", self.dir.join("home/.nanopi"))
             .env("TMPDIR", self.dir.join("tmp"))
-            .env_remove("NANOPI_AGENT_ID")
-            .env_remove("NANOPI_PARENT_PID")
             .env_remove("NANOPI_RUN_ID")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

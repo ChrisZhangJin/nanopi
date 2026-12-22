@@ -421,17 +421,7 @@ pub(super) fn slot_candidates(
 }
 
 /// Complete the final token only, never flags or free-form/multiline arguments.
-/// Uncached form, for tests.
-#[cfg(test)]
-pub(super) fn argument_candidates(
-    line: &str,
-    home: Option<&std::path::Path>,
-    active: &str,
-) -> Option<(String, Vec<MenuItem<SlashCmd>>)> {
-    argument_candidates_cached(line, home, active, &mut None)
-}
-
-/// [`argument_candidates`] backed by `cache`: the disk is read once per
+/// Backed by `cache`: the disk is read once per
 /// `(command, subcommand)` slot; each further keystroke filters in memory.
 /// `/account` completes subcommands or existing local account IDs, never
 /// credentials.

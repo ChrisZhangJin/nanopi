@@ -16,7 +16,6 @@
 //! API key, no model.
 
 use std::io::{Read, Write};
-use std::process::Command;
 
 mod common;
 
@@ -216,7 +215,7 @@ fn run_p(port: u16, args: &[&str]) -> String {
     let dir = std::env::temp_dir().join(format!("nanopi-p-e2e-{port}"));
     std::fs::create_dir_all(&dir).expect("tmp cwd");
 
-    let out = Command::new(env!("CARGO_BIN_EXE_nanopi"))
+    let out = common::nanopi_cmd(dir.join("home"))
         .current_dir(&dir)
         .args(["-p", "--base-url"])
         .arg(format!("http://127.0.0.1:{port}"))
@@ -226,7 +225,6 @@ fn run_p(port: u16, args: &[&str]) -> String {
         // developer's own ~/.nanopi would make it non-hermetic.
         .args(["--no-hooks", "--no-skills", "--no-context-files"])
         .args(args)
-        .env("NANOPI_HOME", dir.join("home"))
         .output()
         .expect("run nanopi -p");
 
@@ -251,11 +249,9 @@ fn named_account_starts_print_mode_without_flat_endpoint_fields() {
         "[orchestrator]\nmodel='local/org/test-model'\n",
     )
     .unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_nanopi"))
+    let out = common::nanopi_cmd(home.path())
         .current_dir(cwd.path())
-        .env("NANOPI_HOME", home.path())
         .env("TEST_ACCOUNT_KEY", "account-fixture")
-        .env_remove("NANOPI_PROFILE")
         .env_remove("OPENAI_MODEL")
         .env_remove("OPENAI_BASE_URL")
         .env_remove("OPENAI_API_KEY")
@@ -288,14 +284,13 @@ fn run_p_with_provider(port: u16, provider: &str, extra_config: &str, args: &[&s
     )
     .expect("write config");
 
-    let out = Command::new(env!("CARGO_BIN_EXE_nanopi"))
+    let out = common::nanopi_cmd(dir.join("home"))
         .current_dir(&dir)
         .args(["-p", "--base-url"])
         .arg(format!("http://127.0.0.1:{port}"))
         .args(["--model", "fake-model", "--api-key", "not-a-real-key"])
         .args(["--no-hooks", "--no-skills", "--no-context-files"])
         .args(args)
-        .env("NANOPI_HOME", dir.join("home"))
         .output()
         .expect("run nanopi -p");
 
@@ -532,14 +527,13 @@ fn a_hook_rewrite_is_visible_to_the_user_and_the_model() {
     ]);
 
     // `-a` trusts the temp project: project hooks are ignored otherwise.
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_nanopi"))
+    let out = common::nanopi_cmd(dir.join("home"))
         .current_dir(&dir)
         .args(["-p", "-a", "--base-url"])
         .arg(format!("http://127.0.0.1:{port}"))
         .args(["--model", "fake-model", "--api-key", "k"])
         .args(["--no-skills", "--no-context-files"])
         .arg("run it")
-        .env("NANOPI_HOME", dir.join("home"))
         .output()
         .expect("run");
     let stdout = strip_sgr(&String::from_utf8_lossy(&out.stdout));
@@ -738,13 +732,12 @@ fn invalid_hook_matcher_refuses_to_start_rather_than_disarming_every_hook() {
     // No SSE server: a settings error is resolved before any request,
     // so reaching the network at all would itself be the failure.
     // `-a` trusts the temp project: project hooks are ignored otherwise.
-    let out = Command::new(env!("CARGO_BIN_EXE_nanopi"))
+    let out = common::nanopi_cmd(dir.join("home"))
         .current_dir(&dir)
         .args(["-p", "-a", "--base-url", "http://127.0.0.1:1"])
         .args(["--model", "fake-model", "--api-key", "not-a-real-key"])
         .args(["--no-skills", "--no-context-files"])
         .arg("hello world")
-        .env("NANOPI_HOME", dir.join("home"))
         .output()
         .expect("run nanopi -p");
 
@@ -784,14 +777,13 @@ fn valid_hook_config_still_starts_and_completes_a_turn() {
     )
     .expect("write config");
 
-    let out = Command::new(env!("CARGO_BIN_EXE_nanopi"))
+    let out = common::nanopi_cmd(dir.join("home"))
         .current_dir(&dir)
         .args(["-p", "--base-url"])
         .arg(format!("http://127.0.0.1:{port}"))
         .args(["--model", "fake-model", "--api-key", "not-a-real-key"])
         .args(["--no-skills", "--no-context-files"])
         .arg("hello world")
-        .env("NANOPI_HOME", dir.join("home"))
         .output()
         .expect("run nanopi -p");
 
@@ -822,7 +814,7 @@ fn no_session_leaves_no_session_file_behind() {
     std::fs::create_dir_all(&dir).expect("tmp cwd");
     let home = dir.join("home");
 
-    let out = Command::new(env!("CARGO_BIN_EXE_nanopi"))
+    let out = common::nanopi_cmd(&home)
         .current_dir(&dir)
         .args(["-p", "--output", "json", "--base-url"])
         .arg(format!("http://127.0.0.1:{port}"))
@@ -830,7 +822,6 @@ fn no_session_leaves_no_session_file_behind() {
         .args(["--no-hooks", "--no-skills", "--no-context-files"])
         .arg("--no-session")
         .arg("hello world")
-        .env("NANOPI_HOME", &home)
         .output()
         .expect("run nanopi -p --no-session");
 
@@ -872,7 +863,7 @@ fn no_session_rejects_incompatible_resume_flags() {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("tmp cwd");
 
-        let out = Command::new(env!("CARGO_BIN_EXE_nanopi"))
+        let out = common::nanopi_cmd(dir.join("home"))
             .current_dir(&dir)
             .args(["-p", "--base-url", "http://127.0.0.1:1"])
             .args(["--model", "fake-model", "--api-key", "not-a-real-key"])
@@ -880,7 +871,6 @@ fn no_session_rejects_incompatible_resume_flags() {
             .arg("--no-session")
             .arg(flag)
             .arg("hello")
-            .env("NANOPI_HOME", dir.join("home"))
             .output()
             .expect("run nanopi -p");
 
@@ -988,7 +978,7 @@ fn run_child(
     args: &[&str],
     envs: &[(&str, &str)],
 ) -> (std::process::ExitStatus, serde_json::Value, String) {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_nanopi"));
+    let mut cmd = common::nanopi_cmd(dir.join("home/.nanopi"));
     cmd.current_dir(dir)
         .args(["-p", "--output", "json", "--base-url"])
         .arg(format!("http://127.0.0.1:{port}"))
@@ -996,9 +986,6 @@ fn run_child(
         .args(["--no-hooks", "--no-skills", "--no-context-files"])
         .args(args)
         .env("HOME", dir.join("home"))
-        .env("NANOPI_HOME", dir.join("home/.nanopi"))
-        .env_remove("NANOPI_AGENT_ID")
-        .env_remove("NANOPI_PARENT_PID")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
@@ -1596,7 +1583,7 @@ fn background_dispatch_script() -> Vec<Vec<String>> {
 }
 
 fn spawn_p(dir: &std::path::Path, port: u16, args: &[&str]) -> std::process::Child {
-    Command::new(env!("CARGO_BIN_EXE_nanopi"))
+    common::nanopi_cmd(dir.join("home/.nanopi"))
         .current_dir(dir)
         .args(["-p", "--output", "json", "--base-url"])
         .arg(format!("http://127.0.0.1:{port}"))
@@ -1604,9 +1591,6 @@ fn spawn_p(dir: &std::path::Path, port: u16, args: &[&str]) -> std::process::Chi
         .args(["--no-hooks", "--no-skills", "--no-context-files"])
         .args(args)
         .env("HOME", dir.join("home"))
-        .env("NANOPI_HOME", dir.join("home/.nanopi"))
-        .env_remove("NANOPI_AGENT_ID")
-        .env_remove("NANOPI_PARENT_PID")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -2017,14 +2001,13 @@ fn a_job_notice_is_printed_without_background_agents() {
     let dir = std::env::temp_dir().join(format!("nanopi-p-e2e-job-{port}"));
     std::fs::create_dir_all(&dir).expect("tmp cwd");
 
-    let out = Command::new(env!("CARGO_BIN_EXE_nanopi"))
+    let out = common::nanopi_cmd(dir.join("home"))
         .current_dir(&dir)
         .args(["-p", "--base-url"])
         .arg(format!("http://127.0.0.1:{port}"))
         .args(["--model", "fake-model", "--api-key", "not-a-real-key"])
         .args(["--no-hooks", "--no-skills", "--no-context-files"])
         .args(["start a job"])
-        .env("NANOPI_HOME", dir.join("home"))
         .stderr(std::process::Stdio::piped())
         .output()
         .expect("run nanopi -p");

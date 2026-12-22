@@ -1,4 +1,6 @@
 //! All startup tests exit before chat or use an isolated home and dummy data.
+mod common;
+
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
@@ -7,7 +9,7 @@ use nanopi::account::{AccountStore, StartupOverrides};
 use nanopi::{config, migration, profile};
 
 fn nanopi(home: &Path, cwd: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_nanopi"))
+    Command::new(common::nanopi_bin())
         .args(args)
         .current_dir(cwd)
         .env_clear()

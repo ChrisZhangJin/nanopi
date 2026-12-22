@@ -1,12 +1,13 @@
 //! Offline CLI contract: diagnostics are opt-in and summaries need no model.
+mod common;
+
 use std::process::Command;
 
 #[test]
 fn diagnostics_summary_works_without_model_configuration() {
     let dir = tempfile::tempdir().unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_nanopi"))
+    let output = common::nanopi_cmd(dir.path())
         .args(["--diagnostics-summary", dir.path().to_str().unwrap()])
-        .env("NANOPI_HOME", dir.path())
         .env_remove("OPENAI_API_KEY")
         .env_remove("NANOPI_DIAGNOSTICS_DIR")
         .output()
@@ -26,9 +27,8 @@ fn diagnostics_summary_works_without_model_configuration() {
 #[test]
 fn help_without_diagnostics_does_not_create_a_log() {
     let home = tempfile::tempdir().unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_nanopi"))
+    let output = common::nanopi_cmd(home.path())
         .arg("--help")
-        .env("NANOPI_HOME", home.path())
         .env_remove("NANOPI_DIAGNOSTICS_DIR")
         .output()
         .unwrap();
@@ -40,9 +40,8 @@ fn help_without_diagnostics_does_not_create_a_log() {
 fn environment_variable_enables_diagnostics_without_the_flag() {
     let home = tempfile::tempdir().unwrap();
     let diagnostics = home.path().join("environment-diagnostics");
-    let output = Command::new(env!("CARGO_BIN_EXE_nanopi"))
+    let output = common::nanopi_cmd(home.path())
         .args(["--dream-schedule", "status"])
-        .env("NANOPI_HOME", home.path())
         .env("NANOPI_DIAGNOSTICS_DIR", &diagnostics)
         .output()
         .unwrap();
@@ -58,7 +57,7 @@ fn environment_variable_enables_diagnostics_without_the_flag() {
         .unwrap()
         .path();
     assert!(run.join("completed").is_file());
-    let summary = Command::new(env!("CARGO_BIN_EXE_nanopi"))
+    let summary = Command::new(common::nanopi_bin())
         .args(["--diagnostics-summary", diagnostics.to_str().unwrap()])
         .output()
         .unwrap();
@@ -74,14 +73,13 @@ fn opt_in_run_writes_private_records_and_summarizes_for_comparison() {
     use std::os::unix::fs::PermissionsExt;
     let home = tempfile::tempdir().unwrap();
     let diagnostics = home.path().join("diagnostics");
-    let output = Command::new(env!("CARGO_BIN_EXE_nanopi"))
+    let output = common::nanopi_cmd(home.path())
         .args([
             "--diagnostics",
             diagnostics.to_str().unwrap(),
             "--dream-schedule",
             "status",
         ])
-        .env("NANOPI_HOME", home.path())
         .env_remove("NANOPI_DIAGNOSTICS_DIR")
         .output()
         .unwrap();
@@ -114,7 +112,7 @@ fn opt_in_run_writes_private_records_and_summarizes_for_comparison() {
     );
     assert!(!run.join("active").exists());
     assert!(run.join("completed").is_file());
-    let summary = Command::new(env!("CARGO_BIN_EXE_nanopi"))
+    let summary = Command::new(common::nanopi_bin())
         .args(["--diagnostics-summary", diagnostics.to_str().unwrap()])
         .output()
         .unwrap();
@@ -141,14 +139,13 @@ fn insecure_diagnostics_directory_does_not_fail_the_primary_command() {
     let diagnostics = home.path().join("diagnostics");
     std::fs::create_dir(&diagnostics).unwrap();
     std::fs::set_permissions(&diagnostics, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_nanopi"))
+    let output = common::nanopi_cmd(home.path())
         .args([
             "--diagnostics",
             diagnostics.to_str().unwrap(),
             "--dream-schedule",
             "status",
         ])
-        .env("NANOPI_HOME", home.path())
         .env_remove("NANOPI_DIAGNOSTICS_DIR")
         .output()
         .unwrap();
@@ -165,7 +162,7 @@ fn insecure_diagnostics_directory_does_not_fail_the_primary_command() {
 fn concurrent_runs_get_separate_logs_and_are_both_summarized() {
     let home = tempfile::tempdir().unwrap();
     let diagnostics = home.path().join("diagnostics");
-    let binary = env!("CARGO_BIN_EXE_nanopi").to_owned();
+    let binary = common::nanopi_bin().to_owned();
     let runs: Vec<_> = (0..2)
         .map(|i| {
             let binary = binary.clone();
@@ -307,7 +304,7 @@ fn print_turn_with_diagnostics(
         finish_chunk("stop"),
     ]);
     let port = spawn_sse_server(rounds);
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_nanopi"));
+    let mut cmd = common::nanopi_cmd(home.path().join("home"));
     cmd.current_dir(cwd.path())
         .args(["-p", "--base-url"])
         .arg(format!("http://127.0.0.1:{port}/v1"))
@@ -317,7 +314,6 @@ fn print_turn_with_diagnostics(
         .arg(&diagnostics)
         .args(extra_args)
         .arg(prompt)
-        .env("NANOPI_HOME", home.path().join("home"))
         .env_remove("NANOPI_DIAGNOSTICS_DIR")
         .env_remove("NANOPI_DIAGNOSTICS_LEVEL");
     for (k, v) in env {
@@ -355,7 +351,7 @@ fn print_turn_with_diagnostics(
     ] {
         log.push_str(&std::fs::read_to_string(run.join(name)).unwrap_or_default());
     }
-    let summary = Command::new(env!("CARGO_BIN_EXE_nanopi"))
+    let summary = Command::new(common::nanopi_bin())
         .args(["--diagnostics-summary", diagnostics.to_str().unwrap()])
         .output()
         .unwrap();
@@ -499,14 +495,13 @@ fn detailed_level_records_context_but_no_secrets() {
 #[test]
 fn an_unknown_level_is_refused_by_the_flag() {
     let home = tempfile::tempdir().unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_nanopi"))
+    let output = common::nanopi_cmd(home.path())
         .args([
             "--diagnostics-level",
             "verbose",
             "--dream-schedule",
             "status",
         ])
-        .env("NANOPI_HOME", home.path())
         .output()
         .unwrap();
     assert!(!output.status.success());

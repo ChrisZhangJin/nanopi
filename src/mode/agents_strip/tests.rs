@@ -2,6 +2,21 @@ use super::*;
 use std::io::Write as _;
 use std::time::Duration;
 
+/// [`detailed_strip_height_at`] at the width of the last draw.
+fn detailed_strip_height(view: &AgentsView) -> u16 {
+    detailed_strip_height_at(view, view.wrap_width.get())
+}
+
+/// The first row of [`running_detail_rows`], with no continuation rows.
+fn running_detail(
+    info: &AgentInfo,
+    width: usize,
+    content_col: usize,
+    now: Instant,
+) -> ratatui::text::Line<'static> {
+    running_detail_rows(info, width, content_col, now, 0).swap_remove(0)
+}
+
 #[test]
 fn sanitize_drops_bidi_and_zero_width_but_keeps_plain_text() {
     let hostile = "evil\u{202e}txt.exe\u{2066}x\u{2069}\u{200b}\u{200d}\u{feff}\u{1b}[31m\u{9b}\u{7}\u{2028}y\tz";
