@@ -124,18 +124,33 @@ fn yes_no(on: bool) -> &'static str {
     }
 }
 
-/// Preference-tag edit of one model row: type a tag or pick a known
-/// one with Tab; Enter adds it (or removes it when already set) and saves;
-/// Backspace on an empty input removes the last tag and saves.
+/// Preference-tag checklist of one model row: ↑↓ move, Space toggles the
+/// highlighted tag and saves; typing filters; Tab picks, Enter adds (or
+/// removes) and saves; Backspace on an empty input removes the last tag.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TagEdit {
     pub model: String,
     pub input: String,
-    /// Known tags: `goal_tags` history (most recently used first), then
-    /// tags set on this model only (removable, never addable elsewhere).
+    /// Known tags: tags set on this model when the editor opened, then
+    /// the rest of the `goal_tags` history (most recently used first).
+    /// The order stays put while toggling.
     pub candidates: Vec<String>,
     /// Index into `candidates` of the last Tab pick.
     pub pick: Option<usize>,
+    /// Highlighted row of [`TagEdit::visible`].
+    pub cursor: usize,
+}
+
+impl TagEdit {
+    /// The listed tags: all of them, or those the typed text prefixes. A
+    /// Tab pick fills the input without narrowing the list.
+    fn visible(&self) -> Vec<&String> {
+        let typed = crate::agent::brief::normalize_tag(&self.input).filter(|_| self.pick.is_none());
+        self.candidates
+            .iter()
+            .filter(|c| typed.as_ref().is_none_or(|t| c.starts_with(t)))
+            .collect()
+    }
 }
 
 /// Inline token_limit / period edit of one model row.
@@ -974,19 +989,60 @@ impl AccountPanel {
         out
     }
 
-    /// Save `tags` for the tag editor's model.
-    fn save_tags(&mut self, model: &str, tags: Vec<String>, note: String) -> PanelEvent {
+    /// Add `tag` to `model`, or remove it when already set, and save.
+    fn toggle_tag(&mut self, model: &str, tag: &str, keep_filter: bool) -> PanelEvent {
+        let mut tags = self.tags_of(model);
+        let note = if let Some(i) = tags.iter().position(|t| t == tag) {
+            tags.remove(i);
+            format!("{model}: tag {tag} removed")
+        } else {
+            tags.push(tag.to_string());
+            format!("{model}: tag {tag} added")
+        };
+        self.save_tags(model, tags, note, tag, keep_filter)
+    }
+
+    fn tags_of(&self, model: &str) -> Vec<String> {
+        self.models
+            .iter()
+            .find(|m| m.id == model)
+            .map(|m| m.tags.clone())
+            .unwrap_or_default()
+    }
+
+    /// Save `tags` for the tag editor's model; the highlight stays on
+    /// `changed`, or on the same row when that tag left the list.
+    fn save_tags(
+        &mut self,
+        model: &str,
+        tags: Vec<String>,
+        note: String,
+        changed: &str,
+        keep_filter: bool,
+    ) -> PanelEvent {
         let Some(id) = self.selected_id().map(str::to_owned) else {
             return PanelEvent::None;
         };
         let r = AccountStore::set_model_tags(&self.home, &id, model, &tags);
         let ev = self.saved(r, note);
         if ev == PanelEvent::Changed {
-            let candidates = self.tag_candidates(model);
+            let fresh = self.tag_candidates(model);
             if let Some(e) = self.tag_edit.as_mut() {
-                e.candidates = candidates;
-                e.input.clear();
+                e.candidates.retain(|c| fresh.contains(c));
+                for c in fresh {
+                    if !e.candidates.contains(&c) {
+                        e.candidates.push(c);
+                    }
+                }
+                if !keep_filter || e.pick.is_some() {
+                    e.input.clear();
+                }
                 e.pick = None;
+                let visible = e.visible();
+                e.cursor = visible
+                    .iter()
+                    .position(|c| *c == changed)
+                    .unwrap_or_else(|| e.cursor.min(visible.len().saturating_sub(1)));
             }
         }
         ev
@@ -1010,7 +1066,25 @@ impl AccountPanel {
                     (Some(i), false) => (i + n - 1) % n,
                 };
                 e.pick = Some(i);
+                e.cursor = i;
                 e.input = e.candidates[i].clone();
+            }
+            KeyCode::Up | KeyCode::Down => {
+                if e.pick.take().is_some() {
+                    e.input.clear();
+                }
+                let last = e.visible().len().saturating_sub(1);
+                e.cursor = if k.code == KeyCode::Up {
+                    e.cursor.saturating_sub(1)
+                } else {
+                    (e.cursor + 1).min(last)
+                };
+            }
+            KeyCode::Char(' ') if !ctrl => {
+                if let Some(tag) = e.visible().get(e.cursor).map(|t| t.to_string()) {
+                    let model = e.model.clone();
+                    return self.toggle_tag(&model, &tag, true);
+                }
             }
             KeyCode::Enter => {
                 let Some(typed) = crate::agent::brief::normalize_tag(&e.input) else {
@@ -1039,44 +1113,27 @@ impl AccountPanel {
                         .expect("exactly one prefix match")
                 };
                 let model = e.model.clone();
-                let mut tags = self
-                    .models
-                    .iter()
-                    .find(|m| m.id == model)
-                    .map(|m| m.tags.clone())
-                    .unwrap_or_default();
-                let note = if let Some(i) = tags.iter().position(|t| *t == tag) {
-                    tags.remove(i);
-                    format!("{model}: tag {tag} removed")
-                } else {
-                    tags.push(tag.clone());
-                    format!("{model}: tag {tag} added")
-                };
-                return self.save_tags(&model, tags, note);
+                return self.toggle_tag(&model, &tag, false);
             }
             KeyCode::Backspace if e.input.is_empty() => {
                 let model = e.model.clone();
-                let mut tags = self
-                    .models
-                    .iter()
-                    .find(|m| m.id == model)
-                    .map(|m| m.tags.clone())
-                    .unwrap_or_default();
+                let mut tags = self.tags_of(&model);
                 if let Some(t) = tags.pop() {
-                    return self.save_tags(&model, tags, format!("{model}: tag {t} removed"));
+                    let note = format!("{model}: tag {t} removed");
+                    return self.save_tags(&model, tags, note, &t, false);
                 }
             }
             KeyCode::Backspace => {
                 e.input.pop();
                 e.pick = None;
+                e.cursor = 0;
             }
-            KeyCode::Char(c)
-                if !ctrl && (c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | ' ')) =>
-            {
+            KeyCode::Char(c) if !ctrl && (c.is_alphanumeric() || matches!(c, '-' | '_' | '.')) => {
                 if e.input.chars().count() < crate::agent::brief::TAG_CHARS {
                     e.input.push(c);
                 }
                 e.pick = None;
+                e.cursor = 0;
             }
             _ => {}
         }
@@ -1090,6 +1147,8 @@ impl AccountPanel {
                     .filter(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | ' '))
                     .take(crate::agent::brief::TAG_CHARS.saturating_sub(e.input.chars().count())),
             );
+            e.pick = None;
+            e.cursor = 0;
             return;
         }
         if let Some(e) = self.edit.as_mut() {
@@ -1174,11 +1233,14 @@ impl AccountPanel {
                 self.error = None;
             }
             Some(ModelSetting::Tags) => {
+                let mut candidates = self.tag_candidates(&m.id);
+                candidates.sort_by_key(|c| !m.tags.contains(c));
                 self.tag_edit = Some(TagEdit {
                     model: m.id.clone(),
                     input: String::new(),
-                    candidates: self.tag_candidates(&m.id),
+                    candidates,
                     pick: None,
+                    cursor: 0,
                 });
                 self.error = None;
             }
@@ -1360,7 +1422,7 @@ impl AccountPanel {
 
     fn hints(&self) -> &'static str {
         if self.tag_edit.is_some() {
-            return "type to filter · Tab known tags · Enter add candidate/remove · Backspace on empty removes last · Esc done";
+            return "↑↓ tag · Space toggle (saved at once) · Esc done · type to filter · Tab/Enter pick · Backspace removes last";
         }
         if self.price_edit.is_some() {
             if self.error.is_some() {
@@ -1666,6 +1728,7 @@ impl AccountPanel {
             dim(),
         ));
         let mut cursor = None;
+        let mut tag_cursor = None;
         let selected_style = Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED);
         let edit_style = Style::default()
             .fg(Color::Cyan)
@@ -1716,7 +1779,9 @@ impl AccountPanel {
                     cursor = Some(out.len());
                 }
                 let line = Line::from(spans);
-                out.push(if cur && self.focus == Focus::Content {
+                // While the checklist is open its row carries the highlight.
+                let listing = setting == ModelSetting::Tags && self.tag_edit.is_some();
+                out.push(if cur && self.focus == Focus::Content && !listing {
                     line.style(selected_style)
                 } else {
                     line
@@ -1804,34 +1869,29 @@ impl AccountPanel {
             }
             setting_line(ModelSetting::Tags, tags);
             if let Some(e) = tag_edit {
-                let typed = crate::agent::brief::normalize_tag(&e.input)
-                    .map(|t| e.candidates.iter().any(|c| *c == t))
-                    .unwrap_or(false);
-                let known: Vec<&str> = e
-                    .candidates
-                    .iter()
-                    .filter(|c| !m.tags.contains(c) && (!typed || c.starts_with(e.input.trim())))
-                    .take(8)
-                    .map(String::as_str)
-                    .collect();
-                out.push(Line::styled(
-                    format!(
-                        "    known: {}",
-                        if known.is_empty() {
-                            if typed {
-                                "无匹配历史标签（不可新建）".to_string()
-                            } else {
-                                "(none yet)".to_string()
-                            }
-                        } else {
-                            sanitize(&known.join(", "))
-                        }
-                    ),
-                    dim(),
-                ));
+                let visible = e.visible();
+                if visible.is_empty() {
+                    let empty = if e.candidates.is_empty() {
+                        "    no known tags yet"
+                    } else {
+                        "    no matching tag"
+                    };
+                    tag_cursor = Some(out.len());
+                    out.push(Line::styled(truncate_to_width(empty, width), dim()));
+                }
+                for (row, tag) in visible.into_iter().enumerate() {
+                    let mark = if m.tags.contains(tag) { "✓" } else { " " };
+                    let text = format!("    [{mark}] {}", sanitize(tag));
+                    let mut style = Style::default();
+                    if row == e.cursor {
+                        tag_cursor = Some(out.len());
+                        style = selected_style;
+                    }
+                    out.push(Line::styled(truncate_to_width(&text, width), style));
+                }
             }
         }
-        (out, cursor)
+        (out, tag_cursor.or(cursor))
     }
 }
 

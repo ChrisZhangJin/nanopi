@@ -835,6 +835,39 @@ fn routing_lines(dir: &Path, content: Option<&str>) -> Vec<CardLine> {
         out.push(dim("  not recorded"));
         return out;
     }
+    let meta = evidence
+        .as_ref()
+        .and_then(|(body, cut)| {
+            if *cut {
+                return None;
+            }
+            serde_json::from_str::<serde_json::Value>(body).ok()
+        })
+        .filter(|m| m["chosen"].is_string() && m["candidates"].is_array());
+    let retried = field("route_attempt")
+        .and_then(|n| n.parse::<u32>().ok())
+        .is_some_and(|n| n > 1)
+        || source.as_deref() == Some("fallback");
+    // The plain answer leads; the recorded numbers follow.
+    let mut explained = false;
+    if let Some(decision) = meta.as_ref().and_then(|meta| {
+        let eligible = eligible.as_ref().and_then(|n| n.parse().ok());
+        routing_decision(meta, policy.as_deref(), eligible)
+    }) {
+        explained = decision.complete;
+        let lead = if retried {
+            "Why the first pick (a retry or fallback followed)"
+        } else {
+            "Why"
+        };
+        for (i, text) in decision.lines.into_iter().enumerate() {
+            out.push(body(if i == 0 {
+                format!("  {lead}: {text}")
+            } else {
+                format!("  {text}")
+            }));
+        }
+    }
     // Only fields the archive actually holds; the rest say "not recorded".
     let mut selected = format!(
         "  Selected model: {}",
@@ -854,10 +887,6 @@ fn routing_lines(dir: &Path, content: Option<&str>) -> Vec<CardLine> {
             "  Eligible candidates: {n} (qualified models incl. the selected one; not requests)"
         )));
     }
-    let retried = field("route_attempt")
-        .and_then(|n| n.parse::<u32>().ok())
-        .is_some_and(|n| n > 1)
-        || source.as_deref() == Some("fallback");
     // A legacy brief can label its recorded estimate, not reconstruct a pair.
     if !retried && evidence.is_none() {
         if let Some((mean, n)) = &estimate {
@@ -874,6 +903,8 @@ fn routing_lines(dir: &Path, content: Option<&str>) -> Vec<CardLine> {
         }
     }
     match &reason {
+        // The explanation above replaces the router's terser wording.
+        Some(_) if explained => {}
         Some(reason) => {
             out.push(body(format!("  Router's note (as recorded): {reason}")));
             let lower = reason.to_lowercase();
@@ -900,16 +931,7 @@ fn routing_lines(dir: &Path, content: Option<&str>) -> Vec<CardLine> {
             "  Candidate comparison: not recorded in this archive (nothing is inferred)",
         ));
     }
-    let meta = evidence.as_ref().and_then(|(body, cut)| {
-        if *cut {
-            return None;
-        }
-        serde_json::from_str::<serde_json::Value>(body).ok()
-    });
-    if let Some(meta) = meta
-        .as_ref()
-        .filter(|m| m["chosen"].is_string() && m["candidates"].is_array())
-    {
+    if let Some(meta) = &meta {
         out.extend(routing_evidence_lines(meta, retried, policy.as_deref()));
     } else if evidence.is_some() {
         out.push(dim("  archived routing evidence unreadable"));
@@ -924,6 +946,221 @@ fn routing_lines(dir: &Path, content: Option<&str>) -> Vec<CardLine> {
         ]);
     }
     out
+}
+
+/// Plain-English account of one archived pick; `complete` when the
+/// recorded numbers show what decided it.
+struct Decision {
+    lines: Vec<String>,
+    complete: bool,
+}
+
+/// Explain the pick from the archived policy, flags and rounded numbers.
+/// Nothing is re-routed: gate membership is the recorded `close` flag, and
+/// anything the record does not show is said to be missing. `None` without
+/// a policy this view knows.
+fn routing_decision(
+    meta: &serde_json::Value,
+    policy: Option<&str>,
+    eligible: Option<usize>,
+) -> Option<Decision> {
+    use crate::config::WorkPreference as P;
+    use crate::worker_routing::{QUALIFIED_MIN_SUCCESS, RELIABILITY_GROUP_MARGIN as MARGIN};
+    use serde_json::Value;
+    let policy = policy?;
+    let auto = policy == P::Auto.label();
+    let high = policy == P::HighQuality.label();
+    let economy = policy == P::Economy.label();
+    if !(auto || high || economy) {
+        return None;
+    }
+    let rows = meta["candidates"].as_array()?;
+    let chosen = meta["chosen"].as_str()?;
+    let name = |s: &Value| {
+        let id = super::agents_strip::sanitize(s["id"].as_str().unwrap_or("—"));
+        // Prose uses the short name; the tables below keep the full id.
+        let short = id.rsplit('/').next().unwrap_or_default();
+        short.strip_prefix("claude-").unwrap_or(short).to_string()
+    };
+    let partial = || {
+        Some(Decision {
+            lines: vec!["not fully recorded; the archive lacks what decided this pick.".into()],
+            complete: false,
+        })
+    };
+    let Some(ci) = rows.iter().position(|s| s["id"] == chosen) else {
+        return partial();
+    };
+    let c = &rows[ci];
+    let winner = name(c);
+    let p = |s: &Value| s["p"].as_f64();
+    let utility = |s: &Value| s["utility"].as_f64();
+    let explored = |s: &Value| s["sample_kind"] == "exploration";
+    let total = meta["scored_count"]
+        .as_u64()
+        .map_or(rows.len(), |n| n as usize);
+    let mut lines = Vec::new();
+    if total == 1 && rows.len() == 1 && ci == 0 {
+        lines.push(format!("{winner} was the only scored candidate."));
+    } else if economy {
+        if rows.iter().any(|s| p(s).is_none()) {
+            return partial();
+        }
+        let qualified = |s: &Value| p(s).is_some_and(|v| v >= QUALIFIED_MIN_SUCCESS);
+        let value = p(c)?;
+        if explored(c) {
+            lines.push(format!(
+                "{winner} won an exploration turn: Economy sometimes tries another qualified model instead of the best utility."
+            ));
+        } else if qualified(c) {
+            let u = utility(c)?;
+            let rivals = rows.iter().skip(ci + 1).filter(|s| qualified(s));
+            let mut tied = false;
+            for s in rivals {
+                let other = utility(s)?;
+                if other > u {
+                    return partial();
+                }
+                tied |= other == u;
+            }
+            let how = if tied {
+                "tied for the best"
+            } else {
+                "had the best"
+            };
+            lines.push(format!(
+                "{winner} qualified (success {value:.3}, at least {QUALIFIED_MIN_SUCCESS:.2}) and {how} utility ({u:.3}) among qualified candidates."
+            ));
+            if tied {
+                lines.push("Ties go to higher success, then model name.".into());
+            }
+        } else if rows.iter().any(qualified) || rows.iter().skip(ci + 1).any(|s| p(s) > p(c)) {
+            return partial();
+        } else {
+            lines.push(format!(
+                "none reached success {QUALIFIED_MIN_SUCCESS:.2}, so the highest, {winner} ({value:.3}), won."
+            ));
+        }
+    } else {
+        let complete = rows
+            .iter()
+            .all(|s| p(s).is_some() && s["close"].is_boolean());
+        // Auto's `p` is a per-dispatch draw only when a sample kind says so.
+        if !complete || (auto && !c["sample_kind"].is_string()) {
+            return partial();
+        }
+        // A chosen row outside the group means higher ones were skipped.
+        let inside = |s: &Value| s["close"] == true;
+        let cutoff = rows.iter().filter_map(p).fold(f64::NEG_INFINITY, f64::max) - MARGIN;
+        let (noun, value) = if auto {
+            ("draw this time", p(c)?)
+        } else {
+            ("success estimate", p(c)?)
+        };
+        if inside(c) {
+            let random = if explored(c) {
+                " (a random exploration draw)"
+            } else {
+                ""
+            };
+            lines.push(format!(
+                "{winner} won: its {noun}, {value:.3}{random}, cleared the cutoff {cutoff:.3} (best − {MARGIN:.2})."
+            ));
+        } else {
+            lines.push(format!(
+                "{winner} was used although its {noun}, {value:.3}, missed the cutoff {cutoff:.3}."
+            ));
+        }
+        if auto {
+            lines.push(
+                "The cutoff comes from this dispatch's draws, not historical averages.".into(),
+            );
+        }
+        let missed: Vec<String> = rows
+            .iter()
+            .enumerate()
+            .filter(|(i, s)| *i != ci && !inside(s))
+            .map(|(_, s)| {
+                let random = if auto && explored(s) {
+                    " (random exploration draw)"
+                } else {
+                    ""
+                };
+                format!("{} {:.3}{random}", name(s), p(s).unwrap_or_default())
+            })
+            .collect();
+        if !missed.is_empty() {
+            let more = match missed.len().saturating_sub(3) {
+                0 => String::new(),
+                n => format!(", +{n} more"),
+            };
+            let shown = missed[..missed.len().min(3)].join(", ");
+            lines.push(format!("Missed it: {shown}{more}."));
+        }
+        let rivals: Vec<&Value> = rows.iter().skip(ci + 1).filter(|s| inside(s)).collect();
+        if inside(c) && !rivals.is_empty() {
+            let u = utility(c)?;
+            // High Quality puts a tag match ahead of utility.
+            let tag = |s: &Value| high && s["preferred"] == true;
+            if rivals.iter().any(|s| tag(s) && !tag(c)) {
+                return partial();
+            }
+            if rivals.iter().any(|s| !tag(s) && tag(c)) {
+                lines.push("Its tag match ranks it ahead of others that also cleared.".into());
+            }
+            let peers: Vec<&&Value> = rivals.iter().filter(|s| tag(s) == tag(c)).collect();
+            let mut best: Option<(&Value, f64)> = None;
+            for s in peers {
+                let other = utility(s)?;
+                if best.is_none_or(|(_, b)| other > b) {
+                    best = Some((s, other));
+                }
+            }
+            if let Some((s, other)) = best {
+                let rival = name(s);
+                if u > other {
+                    lines.push(format!(
+                        "Among those that cleared, its utility {u:.3} beat {rival}'s {other:.3}."
+                    ));
+                } else if u == other && p(c) >= p(s) {
+                    let next = if p(c) > p(s) {
+                        "the higher number above decided"
+                    } else {
+                        "the recorded numbers cannot separate them"
+                    };
+                    lines.push(format!("Utility tied with {rival} at {u:.3}; {next}."));
+                } else {
+                    return partial();
+                }
+            }
+        }
+        if !missed.is_empty() {
+            lines.push("Utility only compares candidates within the cutoff.".into());
+        }
+    }
+    if ci > 0 && !explored(c) {
+        let above: Vec<String> = rows[..ci].iter().map(name).collect();
+        lines.push(format!(
+            "Ranked higher but not dispatched (unavailable then): {}.",
+            above.join(", ")
+        ));
+    }
+    if meta["stats_unavailable"]
+        .as_array()
+        .is_some_and(|items| items.iter().any(|item| item == "outcomes"))
+    {
+        lines.push("Outcome history was unavailable; default priors were used.".into());
+    }
+    if let Some(n) = eligible.filter(|n| *n > rows.len()) {
+        lines.push(format!(
+            "{n} were eligible but only {} have recorded scores; the rest are unknown here.",
+            rows.len()
+        ));
+    }
+    Some(Decision {
+        lines,
+        complete: true,
+    })
 }
 
 /// The rule that turned the recorded numbers into the recorded order.
@@ -1759,5 +1996,7 @@ pub fn draw_conversation(buf: &mut Buffer, area: Rect) {
     Paragraph::new(shown).render(area, buf);
 }
 
+#[cfg(test)]
+mod routing_tests;
 #[cfg(test)]
 mod tests;

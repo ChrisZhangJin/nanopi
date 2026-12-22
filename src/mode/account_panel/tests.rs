@@ -691,7 +691,7 @@ fn model_tags_are_added_saved_and_removed() {
     p.handle_key(key(KeyCode::Down)); // Tags
     p.handle_key(key(KeyCode::Right));
     assert!(p.tag_edit.is_some());
-    typ(&mut p, "SMS test");
+    typ(&mut p, "SMS-test");
     assert_eq!(p.handle_key(key(KeyCode::Enter)), PanelEvent::Changed);
     typ(&mut p, "coding");
     assert_eq!(p.handle_key(key(KeyCode::Enter)), PanelEvent::Changed);
@@ -975,16 +975,14 @@ fn narrow_lists_render_the_tree_without_panic() {
         assert!(!text.is_empty(), "w={w}");
     }
     // The cursor sits on the last settings row; every line stays within
-    // the width it was rendered at. Exemptions: the fixed-width table
-    // (header and rows never fit 16 columns by design) and the tag
-    // editor's `known:` candidates line, which lists up to 8 tags.
+    // the width it was rendered at. Exemption: the fixed-width table
+    // (header and rows never fit 16 columns by design).
     let (lines, cursor) = p.model_lines(16);
     assert!(cursor.is_some());
     for line in &lines {
         let text = line.to_string();
         assert!(
             line.width() <= 16
-                || text.contains("known:")
                 || text.contains("limit")
                 || text.contains("period")
                 || text.contains("unlimited")
@@ -1028,7 +1026,7 @@ fn tag_edit_filters_history_and_never_creates() {
     typ(&mut p, "co");
     let text = render(&p, 120, 22);
     assert!(
-        text.contains("known: coding") && !text.contains("docs,"),
+        text.contains("[ ] coding") && !text.contains("] docs"),
         "{text}"
     );
     // Enter accepts a candidate from history.
@@ -1200,4 +1198,76 @@ fn non_history_configured_tags_are_kept_and_removable() {
             .unwrap_or_default(),
         ["coding"]
     );
+}
+
+/// The checklist: ↑↓ move, Space toggles the highlighted tag and saves it
+/// per model, order and highlight stay put, Esc closes.
+#[test]
+fn tag_checklist_toggles_persists_and_scrolls() {
+    let (dir, mut p) = fixture();
+    let first = p.models[0].id.clone();
+    let second = p.models[1].id.clone();
+    AccountStore::set_model_tags(dir.path(), "office", &first, &["zz-own".to_string()]).unwrap();
+    AccountStore::set_model_tags(dir.path(), "office", &second, &["zz-own".to_string()]).unwrap();
+    p.reload().unwrap();
+    {
+        let mut db =
+            crate::stats::tool_durations::Store::open(&crate::stats::db_path_in(dir.path()))
+                .unwrap();
+        let tags: Vec<String> = (0..20).map(|i| format!("tag-{i:02}")).collect();
+        db.record_goal_tags(&tags, 1000).unwrap();
+    }
+    typ(&mut p, "2");
+    p.handle_key(key(KeyCode::Right));
+    p.handle_key(key(KeyCode::Enter));
+    for _ in 0..6 {
+        p.handle_key(key(KeyCode::Down));
+    }
+    p.handle_key(key(KeyCode::Right));
+    let saved = |model: &str| {
+        AccountStore::load_in(dir.path()).unwrap().accounts()["office"]
+            .model_settings(model)
+            .map(|s| s.tags.clone())
+            .unwrap_or_default()
+    };
+    let order = p.tag_edit.as_ref().unwrap().candidates.clone();
+    assert_eq!(order[0], "zz-own", "assigned tags lead");
+    assert!(render(&p, 120, 22).contains("[✓] zz-own"));
+
+    p.handle_key(key(KeyCode::Down));
+    assert_eq!(p.handle_key(key(KeyCode::Char(' '))), PanelEvent::Changed);
+    assert_eq!(saved(&first), ["zz-own", order[1].as_str()]);
+    assert_eq!(p.tag_edit.as_ref().unwrap().cursor, 1);
+    assert_eq!(p.tag_edit.as_ref().unwrap().candidates, order);
+    assert_eq!(p.handle_key(key(KeyCode::Char(' '))), PanelEvent::Changed);
+    assert_eq!(saved(&first), ["zz-own"]);
+    assert_eq!(saved(&second), ["zz-own"], "per model");
+
+    // A tag outside the history leaves the list; the highlight stays.
+    p.handle_key(key(KeyCode::Up));
+    assert_eq!(p.handle_key(key(KeyCode::Char(' '))), PanelEvent::Changed);
+    assert!(saved(&first).is_empty());
+    assert_eq!(p.tag_edit.as_ref().unwrap().candidates, order[1..]);
+    assert_eq!(p.tag_edit.as_ref().unwrap().cursor, 0);
+
+    // The highlighted row scrolls into view on short screens.
+    for _ in 0..40 {
+        p.handle_key(key(KeyCode::Down));
+    }
+    let last = order.last().unwrap();
+    let text = render(&p, 100, 8);
+    assert!(text.contains(&format!("[ ] {last}")), "{text}");
+    println!("{text}");
+    for (w, h) in [(8, 3), (16, 4), (40, 5), (80, 1)] {
+        render(&p, w, h);
+    }
+
+    // No match: Space does nothing.
+    typ(&mut p, "qq");
+    assert_eq!(p.handle_key(key(KeyCode::Char(' '))), PanelEvent::None);
+    assert!(render(&p, 100, 12).contains("no matching tag"));
+    assert_eq!(p.handle_key(key(KeyCode::Esc)), PanelEvent::None);
+    assert!(p.tag_edit.is_none());
+    p.reload().unwrap();
+    assert!(p.models[0].tags.is_empty());
 }
