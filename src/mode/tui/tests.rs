@@ -11755,7 +11755,7 @@ async fn quit_shuts_the_watch_sidecar_down() {
     let shutdown = after
         .find("app.shutdown_watch();")
         .expect("called after run_app");
-    assert!(shutdown < after.find("agent_registry::kill_all_global();").unwrap());
+    assert!(shutdown < after.find("reg.kill_all();").unwrap());
     assert!(shutdown < after.find("std::process::exit(code)").unwrap());
 }
 

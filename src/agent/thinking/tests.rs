@@ -290,7 +290,10 @@ fn supports_vision_name_patterns() {
 #[test]
 fn supports_vision_glm_5_3_flash_family() {
     assert_eq!(normalize_model_id("glm/glm-5.3-flash"), "glm-5.3-flash");
-    assert_eq!(normalize_model_id("tencent/glm-5.3-flashx"), "glm-5.3-flashx");
+    assert_eq!(
+        normalize_model_id("tencent/glm-5.3-flashx"),
+        "glm-5.3-flashx"
+    );
     for m in [
         "glm-5.3-flash",
         "glm-5.3-flashx",

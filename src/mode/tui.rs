@@ -1325,7 +1325,9 @@ pub async fn run_tui_mode(
         quit::quit_on_signal(&mut app, &agent_slot, *code);
     }
     // TUI quit: stop every live agent child before anything else.
-    crate::agent_registry::kill_all_global();
+    if let Some(reg) = crate::agent_registry::global() {
+        reg.kill_all();
+    }
     let _ = teardown_terminal(&mut terminal);
 
     // The rest is what can block: an MCP server that ignores stdin EOF,
