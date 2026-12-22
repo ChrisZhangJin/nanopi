@@ -3316,6 +3316,8 @@ pub(in crate::mode::tui) fn test_term() -> Term {
 /// instead, as `✻ thinking · NNs` plus the ticker.
 #[test]
 fn thinking_deltas_never_reach_scrollback() {
+    // agent_panel's held buffer is process-global; serialise its users.
+    let _g = crate::test_lock();
     let mut app = mkapp();
     app.turn_started_at = Some(std::time::Instant::now());
     let mut term = test_term();
@@ -3360,6 +3362,8 @@ fn thinking_deltas_never_reach_scrollback() {
 /// assistant's own text (never the thinking stream) reaches scrollback.
 #[test]
 fn thinking_text_tool_sequence_leaves_no_thinking_residue() {
+    // agent_panel's held buffer is process-global; serialise its users.
+    let _g = crate::test_lock();
     let mut app = mkapp();
     app.turn_started_at = Some(std::time::Instant::now());
     let mut term = test_term();
@@ -3735,6 +3739,8 @@ fn tool_card_never_previews_output_or_paints_a_background() {
 /// else — preview, hint, divider — lands in scrollback.
 #[test]
 fn a_tool_result_event_draws_only_the_two_card_rows() {
+    // agent_panel's held buffer is process-global; serialise its users.
+    let _g = crate::test_lock();
     let mut app = mkapp();
     let mut term = test_term();
     crate::mode::agent_panel::hold();

@@ -65,7 +65,10 @@ fn main() {
     for path in SOURCE {
         println!("cargo:rerun-if-changed={path}");
     }
-    for path in [".git/HEAD", ".git/index", ".git/refs/heads"] {
+    // `.git/index` is deliberately not watched: every `git status`/add/commit
+    // rewrites it and forced a full crate rebuild. The `-dirty` suffix may
+    // therefore be stale until the next source edit or commit.
+    for path in [".git/HEAD", ".git/refs/heads"] {
         println!("cargo:rerun-if-changed={path}");
     }
     println!("cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH");

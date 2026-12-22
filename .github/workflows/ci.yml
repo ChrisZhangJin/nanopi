@@ -43,13 +43,11 @@ jobs:
         continue-on-error: true
 
       - name: cargo test
-        # Serial on CI out of caution; local runs and agents use the
-        # default parallel run. Measured locally: serial 562-877 s vs
-        # parallel 170-190 s, and 5 consecutive parallel runs under CPU
-        # load had 0 failures after the timing-dependent tests were fixed.
-        # Not yet measured on the 4 vCPU runners, so the spawn/wait
-        # concern stays open here.
-        run: cargo test --all-targets -- --test-threads=1
+        # Default parallel run. Measured locally: whole suite 283 s serial
+        # (--test-threads=1) vs 91 s parallel, identical results. Tests that
+        # mutate the environment are serialised by TEST_LOCK inside each
+        # test binary, so no global serial flag is needed.
+        run: cargo test --all-targets
 
   # The release matrix ships a `windows-x86_64` binary, but every job
   # above runs on Linux — so a `cfg`-gated break on Windows stayed

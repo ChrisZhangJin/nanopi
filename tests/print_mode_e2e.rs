@@ -531,9 +531,10 @@ fn a_hook_rewrite_is_visible_to_the_user_and_the_model() {
         vec![delta("content", "ok")],
     ]);
 
+    // `-a` trusts the temp project: project hooks are ignored otherwise.
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_nanopi"))
         .current_dir(&dir)
-        .args(["-p", "--base-url"])
+        .args(["-p", "-a", "--base-url"])
         .arg(format!("http://127.0.0.1:{port}"))
         .args(["--model", "fake-model", "--api-key", "k"])
         .args(["--no-skills", "--no-context-files"])
@@ -736,9 +737,10 @@ fn invalid_hook_matcher_refuses_to_start_rather_than_disarming_every_hook() {
 
     // No SSE server: a settings error is resolved before any request,
     // so reaching the network at all would itself be the failure.
+    // `-a` trusts the temp project: project hooks are ignored otherwise.
     let out = Command::new(env!("CARGO_BIN_EXE_nanopi"))
         .current_dir(&dir)
-        .args(["-p", "--base-url", "http://127.0.0.1:1"])
+        .args(["-p", "-a", "--base-url", "http://127.0.0.1:1"])
         .args(["--model", "fake-model", "--api-key", "not-a-real-key"])
         .args(["--no-skills", "--no-context-files"])
         .arg("hello world")

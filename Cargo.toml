@@ -168,6 +168,11 @@ features = ["component-model", "cranelift", "runtime", "gc"]
 # v0.9.3: for settings_toml tests that need a scratch NANOPI_HOME.
 tempfile = "3"
 
+# backup:: tests run 600k-iteration PBKDF2; an optimized ring cuts them
+# from 17.9 s to 2.2 s in dev/test builds.
+[profile.dev.package.ring]
+opt-level = 3
+
 [profile.release]
 opt-level = "z"          # optimize for size
 lto = true               # link-time optimization
