@@ -1,3 +1,4 @@
+use crate::mode::theme::SECTION;
 use crate::mode::tui::*;
 
 /// `/export` and `/import`: typing the path and applying it.
@@ -83,7 +84,7 @@ pub(in crate::mode::tui) async fn export_import_actions(
                                 effective_target.display(),
                                 bytes
                             ),
-                            Style::default().fg(Color::Indexed(108)),
+                            Style::default().fg(SECTION),
                         )]),
                     )?;
                 }
@@ -229,9 +230,7 @@ pub(in crate::mode::tui) async fn export_import_actions(
                         crate::render::status_line::short_session_id(&new_session_id),
                         source.display(),
                     ),
-                    Style::default()
-                        .fg(Color::Indexed(108))
-                        .add_modifier(Modifier::ITALIC),
+                    Style::default().fg(SECTION).add_modifier(Modifier::ITALIC),
                 )]),
             )?;
         }

@@ -15,6 +15,7 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 
 use crate::agent::context::ToolSpec;
+use crate::tool::args::opt_str;
 use crate::tool::{Tool, ToolContext, ToolError, ToolOutput};
 
 const MAX_SESSION_BYTES: u64 = 64 * 1024 * 1024;
@@ -71,8 +72,7 @@ impl Tool for SessionRecallTool {
 }
 
 fn search(path: &Path, args: &Value) -> Result<ToolOutput, ToolError> {
-    let query = args["query"]
-        .as_str()
+    let query = opt_str(args, "query")
         .unwrap_or_default()
         .trim()
         .to_lowercase();

@@ -1,4 +1,5 @@
 use super::*;
+use crate::mode::theme::SECTION;
 
 pub(super) const FOOTER_SEP: &str = " · ";
 pub(super) const FOOTER_SEP_COLS: usize = 3;
@@ -193,7 +194,7 @@ pub(super) async fn handle_profile(
         ProfileCmd::Delete { name, confirmed } => {
             match request_profile_delete(app, &home, &crate::profile::current(), &name, confirmed) {
                 Ok(false) => Ok(()),
-                Ok(true) => say(term, format!("Deleted profile `{name}`."), Color::Indexed(108)),
+                Ok(true) => say(term, format!("Deleted profile `{name}`."), SECTION),
                 Err(e) => say(term, format!("profile: {e}"), Color::Red),
             }
         }
@@ -205,7 +206,7 @@ pub(super) async fn handle_profile(
                     path.display(),
                     crate::profile::current()
                 ),
-                Color::Indexed(108),
+                SECTION,
             ),
             Err(e) => say(term, format!("profile: {e}"), Color::Red),
         },
@@ -250,14 +251,14 @@ pub(super) async fn handle_profile(
                     "new profile `{name}` → {}  (Enter accepts the [default], Esc cancels)",
                     dir.display()
                 ),
-                Color::Indexed(108),
+                SECTION,
             )?;
             app.profile_wizard = Some(ProfileWizard { name, flow, target, account_home: None, prompt: String::new() });
             profile_wizard_drive(term, app, reply).await
         }
         ProfileCmd::Rename { old, new } => handle_profile_rename(term, app, agent, &home, &old, &new).await,
         ProfileCmd::CopyAsNew { source, name } => match crate::profile::copy_as_new_in(&home, &source, &name) {
-            Ok(_) => say(term, format!("Copied `{source}` to `{name}`. Activate it with /profile use {name}."), Color::Indexed(108)),
+            Ok(_) => say(term, format!("Copied `{source}` to `{name}`. Activate it with /profile use {name}."), SECTION),
             Err(e) => say(term, format!("profile: {e}"), Color::Red),
         },
     }
@@ -452,7 +453,7 @@ pub(super) async fn profile_wizard_drive(
     }
     loop {
         for l in reply.lines.iter().filter(|l| !l.is_empty()) {
-            say(term, l.clone(), Color::Indexed(108))?;
+            say(term, l.clone(), SECTION)?;
         }
         let Some(w) = app.profile_wizard.as_mut() else {
             return Ok(());
@@ -475,7 +476,7 @@ pub(super) async fn profile_wizard_drive(
                         Ok(url) => format!("Probing GET {url} …"),
                         Err(_) => "Probing endpoint…".to_string(),
                     };
-                    say(term, msg.clone(), Color::Indexed(108))?;
+                    say(term, msg.clone(), SECTION)?;
                     app.status_note = Some(msg);
                     redraw(term, app)?;
                     let report =
@@ -503,7 +504,7 @@ pub(super) async fn profile_wizard_drive(
                         };
                         continue;
                     }
-                    say(term, report.ok_line(), Color::Indexed(108))?;
+                    say(term, report.ok_line(), SECTION)?;
                 }
                 let mut w = app.profile_wizard.take().expect("checked above");
                 app.status_note = None;
@@ -534,7 +535,7 @@ pub(super) async fn profile_wizard_drive(
             Next::Probe => {
                 crate::wizard::save_target_draft(&w.target, &w.flow);
                 let a = w.flow.answers();
-                say(term, "Probing endpoint…".into(), Color::Indexed(108))?;
+                say(term, "Probing endpoint…".into(), SECTION)?;
                 app.status_note = Some("Probing endpoint…".into());
                 redraw(term, app)?;
                 let probed =
@@ -548,11 +549,11 @@ pub(super) async fn profile_wizard_drive(
                     Ok(()) => {
                         let w = app.profile_wizard.take().expect("checked above");
                         app.status_note = None;
-                        say(term, "probe OK.".into(), Color::Indexed(108))?;
+                        say(term, "probe OK.".into(), SECTION)?;
                         return match crate::wizard::finish(&w.target, &a) {
                             Ok(lines) => {
                                 for l in lines {
-                                    say(term, l, Color::Indexed(108))?;
+                                    say(term, l, SECTION)?;
                                 }
                                 say(
                                     term,
@@ -652,9 +653,7 @@ pub(super) async fn handle_profile_use(
         term,
         Line::from(vec![Span::styled(
             format!("[profile → {name}: {} @ {}]", ep.model, ep.base_url),
-            Style::default()
-                .fg(Color::Indexed(108))
-                .add_modifier(Modifier::ITALIC),
+            Style::default().fg(SECTION).add_modifier(Modifier::ITALIC),
         )]),
     )?;
     // Hooks, skills, extensions and the system prompt, from the new

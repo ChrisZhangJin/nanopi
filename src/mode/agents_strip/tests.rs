@@ -760,10 +760,10 @@ fn long_and_cjk_summaries_truncate_by_display_width() {
         display_width(&s) <= SUMMARY_MAX_WIDTH && s.ends_with('…'),
         "{s}"
     );
-    let clipped = clip_label("$ echo 读取配置文件", 10);
+    let clipped = clip_ellipsis("$ echo 读取配置文件", 10);
     assert_eq!(clipped, "$ echo 读…");
     assert!(display_width(&clipped) <= 10);
-    assert_eq!(clip_label("$ echo 读取配置文件", 11), "$ echo 读…");
+    assert_eq!(clip_ellipsis("$ echo 读取配置文件", 11), "$ echo 读…");
 }
 
 #[test]

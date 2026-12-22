@@ -1,4 +1,5 @@
 use super::*;
+use crate::mode::theme::SECTION;
 
 // ── /effort ───────────────────────────────────────────────────────────
 
@@ -94,9 +95,7 @@ pub(super) async fn apply_effort(
                 effort_label(next),
                 crate::agent::thinking::describe(&model, next)
             ),
-            Style::default()
-                .fg(Color::Indexed(108))
-                .add_modifier(Modifier::ITALIC),
+            Style::default().fg(SECTION).add_modifier(Modifier::ITALIC),
         )]),
     )
 }
@@ -200,9 +199,7 @@ pub(super) async fn apply_personality(
         term,
         Line::from(vec![Span::styled(
             line,
-            Style::default()
-                .fg(Color::Indexed(108))
-                .add_modifier(Modifier::ITALIC),
+            Style::default().fg(SECTION).add_modifier(Modifier::ITALIC),
         )]),
     )?;
     dim_line(

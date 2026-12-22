@@ -1,4 +1,5 @@
 use super::*;
+use crate::mode::agents_strip::display_width;
 use std::collections::{HashMap, HashSet};
 
 fn s(secs: f64) -> Duration {

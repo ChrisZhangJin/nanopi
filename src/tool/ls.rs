@@ -8,6 +8,7 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 
 use crate::agent::context::ToolSpec;
+use crate::tool::args::opt_str;
 use crate::tool::{resolve_dir, Tool, ToolContext, ToolError, ToolOutput};
 
 const MAX_ENTRIES: usize = 1000;
@@ -37,7 +38,7 @@ impl Tool for LsTool {
     }
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
-        let path_str = args["path"].as_str().unwrap_or(".");
+        let path_str = opt_str(&args, "path").unwrap_or(".");
         let show_hidden = args["all"].as_bool().unwrap_or(false);
         let abs = resolve_dir(&ctx.cwd, path_str)?;
 

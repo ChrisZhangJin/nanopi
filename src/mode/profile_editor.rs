@@ -34,6 +34,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Widget, Wrap};
 
+use super::list_cursor::ListCursor;
 use super::overlay::{button, dim, follow, frame};
 use crate::config::WorkPreference;
 use crate::mode::agents_strip::{display_width, sanitize, truncate_to_width};
@@ -497,10 +498,10 @@ impl ProfileEditor {
         let rows = SECTIONS.len() + 1;
         match k.code {
             KeyCode::Up | KeyCode::Char('k') | KeyCode::BackTab => {
-                self.cursor = (self.cursor + rows - 1) % rows
+                self.cursor = ListCursor::new(self.cursor, rows).prev_wrap()
             }
             KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => {
-                self.cursor = (self.cursor + 1) % rows
+                self.cursor = ListCursor::new(self.cursor, rows).next_wrap()
             }
             KeyCode::Enter if self.cursor < SECTIONS.len() => self.open(SECTIONS[self.cursor]),
             KeyCode::Enter | KeyCode::Char('r') => self.open_review(),
@@ -571,7 +572,7 @@ impl ProfileEditor {
         let sel = self.selectable(&rows);
         let n = sel.len();
         let at = sel
-            .get(self.picker.cursor.min(n.saturating_sub(1)))
+            .get(ListCursor::new(self.picker.cursor, n).clamp())
             .map(|&r| rows[r].clone());
         if ctrl(&k, 'u') {
             self.set_query(String::new());
@@ -594,20 +595,16 @@ impl ProfileEditor {
             return;
         }
         match k.code {
-            KeyCode::Up => {
-                self.picker.cursor = self
-                    .picker
-                    .cursor
-                    .min(n.saturating_sub(1))
-                    .saturating_sub(1)
+            KeyCode::Up => self.picker.cursor = ListCursor::new(self.picker.cursor, n).up(),
+            KeyCode::Down => self.picker.cursor = ListCursor::new(self.picker.cursor, n).down(),
+            KeyCode::PageUp => {
+                self.picker.cursor = ListCursor::new(self.picker.cursor, n).page_up(10)
             }
-            KeyCode::Down => self.picker.cursor = (self.picker.cursor + 1).min(n.saturating_sub(1)),
-            KeyCode::PageUp => self.picker.cursor = self.picker.cursor.saturating_sub(10),
             KeyCode::PageDown => {
-                self.picker.cursor = (self.picker.cursor + 10).min(n.saturating_sub(1))
+                self.picker.cursor = ListCursor::new(self.picker.cursor, n).page_down(10)
             }
             KeyCode::Home => self.picker.cursor = 0,
-            KeyCode::End => self.picker.cursor = n.saturating_sub(1),
+            KeyCode::End => self.picker.cursor = ListCursor::new(0, n).end(),
             KeyCode::Tab => {
                 self.picker.show_hidden = !self.picker.show_hidden;
                 self.picker.cursor = 0;
@@ -770,10 +767,10 @@ impl ProfileEditor {
         let n = PREFERENCES.len();
         match k.code {
             KeyCode::Up | KeyCode::Char('k') | KeyCode::BackTab => {
-                self.pref_cursor = (self.pref_cursor + n - 1) % n
+                self.pref_cursor = ListCursor::new(self.pref_cursor, n).prev_wrap()
             }
             KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => {
-                self.pref_cursor = (self.pref_cursor + 1) % n
+                self.pref_cursor = ListCursor::new(self.pref_cursor, n).next_wrap()
             }
             KeyCode::Enter | KeyCode::Char(' ') => {
                 self.preference = PREFERENCES[self.pref_cursor].0;
@@ -1143,7 +1140,7 @@ impl ProfileEditor {
         let multi = Self::picker_multi(s);
         let rows = self.rows(s);
         let sel = self.selectable(&rows);
-        let cursor = self.picker.cursor.min(sel.len().saturating_sub(1));
+        let cursor = ListCursor::new(self.picker.cursor, sel.len()).clamp();
         let cursor_row = sel.get(cursor).copied();
         // Pinned top: filter and selection.
         let shown = rows.iter().filter(|r| matches!(r, Row::Model(_))).count();

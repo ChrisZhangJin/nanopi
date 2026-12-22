@@ -611,13 +611,9 @@ pub fn eta(calls: &ModelCalls, estimate: Option<(u64, u64)>) -> Eta {
     }
 }
 
+/// [`phase_duration`] of a maybe-missing time; `?` when missing.
 pub(crate) fn dur(ms: Option<u64>) -> String {
-    match ms {
-        None => "?".into(),
-        Some(ms) if ms < 1000 => format!("{ms}ms"),
-        Some(ms) if ms < 60_000 => format!("{}.{}s", ms / 1000, (ms % 1000) / 100),
-        Some(ms) => format!("{}:{:02}", ms / 60_000, (ms / 1000) % 60),
-    }
+    ms.map_or_else(|| "?".into(), crate::util::duration::phase_duration)
 }
 
 fn outcome_label(o: Option<Outcome>) -> &'static str {

@@ -1,3 +1,4 @@
+use crate::mode::theme::SECTION;
 use crate::mode::tui::*;
 
 /// Agent registry commands: cleanup, the agents picker, continue / merge /
@@ -36,7 +37,7 @@ pub(in crate::mode::tui) async fn agent_commands(
                                 report.removed_runs,
                                 crate::archive::format_bytes(report.removed_bytes)
                             ),
-                            Style::default().fg(Color::Indexed(108)),
+                            Style::default().fg(SECTION),
                         )]),
                     )?;
                     if !report.skipped_live.is_empty() {
@@ -123,11 +124,7 @@ pub(in crate::mode::tui) async fn agent_commands(
                 }],
             };
             for l in lines {
-                let colour = if l.is_error {
-                    Color::Yellow
-                } else {
-                    Color::Indexed(108)
-                };
+                let colour = if l.is_error { Color::Yellow } else { SECTION };
                 insert_line(
                     term,
                     Line::from(vec![Span::styled(l.text, Style::default().fg(colour))]),

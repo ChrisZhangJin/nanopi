@@ -1,3 +1,4 @@
+use crate::mode::theme::SECTION;
 use crate::mode::tui::*;
 
 /// The `/show…` family: hotkeys, settings, keybindings, skills, images,
@@ -60,9 +61,7 @@ pub(in crate::mode::tui) async fn show_actions(
                 term,
                 Line::from(vec![Span::styled(
                     "Keyboard shortcuts",
-                    Style::default()
-                        .fg(Color::Indexed(108))
-                        .add_modifier(Modifier::BOLD),
+                    Style::default().fg(SECTION).add_modifier(Modifier::BOLD),
                 )]),
             )?;
             for (k, desc) in hotkey_lines {
@@ -108,9 +107,7 @@ pub(in crate::mode::tui) async fn show_actions(
                     term,
                     Line::from(vec![Span::styled(
                         format!("Loaded skills ({})", skills.len()),
-                        Style::default()
-                            .fg(Color::Indexed(108))
-                            .add_modifier(Modifier::BOLD),
+                        Style::default().fg(SECTION).add_modifier(Modifier::BOLD),
                     )]),
                 )?;
                 for s in skills {
@@ -203,9 +200,7 @@ pub(in crate::mode::tui) async fn show_actions(
                             String::new()
                         }
                     ),
-                    Style::default()
-                        .fg(Color::Indexed(108))
-                        .add_modifier(Modifier::BOLD),
+                    Style::default().fg(SECTION).add_modifier(Modifier::BOLD),
                 )]),
             )?;
             for (spec, src) in entries {

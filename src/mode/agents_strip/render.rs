@@ -37,7 +37,8 @@ pub const QUIET_SHOW_MS: u64 = 60_000;
 /// Below this many columns the short variants of §2.3 are used.
 pub const NARROW_COLS: usize = 60;
 
-/// Duration for the narrow variants: the largest unit only (`42s`, `3m`, `1h`).
+/// Duration for the narrow variants: the largest unit only (unlike
+/// `util::duration::hms`, which keeps two units) (`42s`, `3m`, `1h`).
 pub(super) fn narrow_elapsed(ms: u64) -> String {
     let secs = ms / 1000;
     if secs < 60 {
@@ -403,7 +404,10 @@ pub fn expanded_detail_lines(view: &AgentsView, width: usize, now: Instant) -> V
             agent_line(info, name_w, width, now)
         });
         if display_width(&info.description) > MAX_NAME_WIDTH {
-            out.push(clip_label(&format!("  task: {}", info.description), width));
+            out.push(clip_ellipsis(
+                &format!("  task: {}", info.description),
+                width,
+            ));
         }
         if let Some(tool) = &info.pending_tool {
             let elapsed = tool
@@ -415,7 +419,7 @@ pub fn expanded_detail_lines(view: &AgentsView, width: usize, now: Instant) -> V
                     )
                 })
                 .unwrap_or_default();
-            out.push(clip_label(
+            out.push(clip_ellipsis(
                 &format!("  current: {}{elapsed}", tool.label),
                 width,
             ));
@@ -423,7 +427,7 @@ pub fn expanded_detail_lines(view: &AgentsView, width: usize, now: Instant) -> V
         // Recent completed calls, oldest first, under the current one.
         for (label, ok) in &info.recent {
             let mark = if *ok { "✓" } else { "✗" };
-            out.push(clip_label(&format!("  {mark} {label}"), width));
+            out.push(clip_ellipsis(&format!("  {mark} {label}"), width));
         }
         for (index, step) in info.steps.iter().enumerate() {
             let mark = if info.submitted & (1 << index) != 0 {
@@ -572,7 +576,7 @@ pub(super) fn worker_row(
     let id_w = display_width(&info.id);
     let glyph_w = display_width(glyph);
     if width < id_w + glyph_w + 1 {
-        push(Span::styled(clip_label(&info.id, width), who_style));
+        push(Span::styled(clip_ellipsis(&info.id, width), who_style));
         return (ratatui::text::Line::from(spans), 0);
     }
     // Keep a recognizable codename prefix as well as the actual worker id.
@@ -606,7 +610,7 @@ pub(super) fn worker_row(
         who_room
     };
     if who_room > 0 {
-        push(Span::styled(clip_label(who, who_room), who_style));
+        push(Span::styled(clip_ellipsis(who, who_room), who_style));
         push(Span::raw(" "));
         spare -= who_room + 1;
     }
@@ -626,7 +630,7 @@ pub(super) fn worker_row(
     let mut room = spare;
     if model_w > 0 && room > 2 {
         room = push(Span::styled(
-            format!("  {}", clip_label(model, room - 2)),
+            format!("  {}", clip_ellipsis(model, room - 2)),
             Style::default().fg(Color::LightBlue),
         ));
     }
@@ -826,7 +830,7 @@ pub(super) fn running_detail_rows(
                     break;
                 }
                 let text = if k + 1 == max_extra {
-                    clip_label(&std::mem::take(&mut rest), remaining)
+                    clip_ellipsis(&std::mem::take(&mut rest), remaining)
                 } else {
                     let (h, r) = split_at_width(&rest, remaining);
                     rest = r;
@@ -838,7 +842,7 @@ pub(super) fn running_detail_rows(
                 ]));
             }
         } else {
-            push(Span::styled(clip_label(&activity, first_w), gray));
+            push(Span::styled(clip_ellipsis(&activity, first_w), gray));
             if show_clock {
                 push(Span::styled(clock, dim));
             }

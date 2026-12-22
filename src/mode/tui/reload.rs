@@ -1,4 +1,5 @@
 use super::*;
+use crate::mode::theme::SECTION;
 
 pub(super) async fn handle_reload(
     term: &mut Term,
@@ -127,9 +128,7 @@ pub(super) async fn handle_reload(
                     String::new()
                 },
             ),
-            Style::default()
-                .fg(Color::Indexed(108))
-                .add_modifier(Modifier::BOLD),
+            Style::default().fg(SECTION).add_modifier(Modifier::BOLD),
         )]),
     )?;
     if let Some(e) = &settings_note {

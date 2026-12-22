@@ -228,7 +228,7 @@ pub(super) fn tool_summary(
             None => name,
         },
     };
-    clip_label(&text, SUMMARY_MAX_WIDTH)
+    clip_ellipsis(&text, SUMMARY_MAX_WIDTH)
 }
 
 /// Read at most the last [`TRANSCRIPT_TAIL_BYTES`] of `path` and return the

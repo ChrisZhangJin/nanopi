@@ -1,3 +1,4 @@
+use crate::mode::theme::SECTION;
 use crate::mode::tui::*;
 
 /// Draw the 1-row activity strip between palette and input box.
@@ -251,9 +252,7 @@ fn draw_status_strip_body(buf: &mut Buffer, area: Rect, app: &App) {
             let left = format!("✻ thinking · {thinking_elapsed}s");
             let mut spans = vec![Span::styled(
                 left.clone(),
-                Style::default()
-                    .fg(Color::Indexed(108))
-                    .add_modifier(Modifier::ITALIC),
+                Style::default().fg(SECTION).add_modifier(Modifier::ITALIC),
             )];
             // No thinking text yet: a tip fills the row. Otherwise (or
             // with tips off / too narrow) the ticker exactly as before.
@@ -288,9 +287,7 @@ fn draw_status_strip_body(buf: &mut Buffer, area: Rect, app: &App) {
         let left = format!("{} thinking ({elapsed:.1}s)", BRAILLE[frame]);
         let mut spans = vec![Span::styled(
             left.clone(),
-            Style::default()
-                .fg(Color::Indexed(108))
-                .add_modifier(Modifier::ITALIC),
+            Style::default().fg(SECTION).add_modifier(Modifier::ITALIC),
         )];
         if let Some(seg) = tip_segment(app, turn_elapsed, area.width as usize, &left) {
             spans.push(Span::styled(seg, tip_style));
@@ -363,10 +360,7 @@ pub(in crate::mode::tui) fn draw_menu<T: Clone>(
         lines.push(if m.is_free_text() && !typed.is_empty() {
             Line::from(vec![
                 Span::styled("  (no match)  ", dim),
-                Span::styled(
-                    format!("⏎ use \"{typed}\""),
-                    Style::default().fg(Color::Indexed(108)),
-                ),
+                Span::styled(format!("⏎ use \"{typed}\""), Style::default().fg(SECTION)),
             ])
         } else {
             Line::from(vec![Span::styled(format!("  (no {label} matches)"), dim)])
@@ -391,9 +385,7 @@ pub(in crate::mode::tui) fn draw_menu<T: Clone>(
         let is_sel = absolute == sel;
         let arrow = if is_sel { "→ " } else { "  " };
         let label_style = if is_sel {
-            Style::default()
-                .fg(Color::Indexed(108))
-                .add_modifier(Modifier::BOLD)
+            Style::default().fg(SECTION).add_modifier(Modifier::BOLD)
         } else {
             Style::default().fg(Color::Gray)
         };

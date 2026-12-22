@@ -15,6 +15,7 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 
 use crate::agent::context::ToolSpec;
+use crate::tool::args::{opt_str, req_str};
 use crate::tool::{resolve_dir, Tool, ToolContext, ToolError, ToolOutput};
 
 const MAX_RESULTS: usize = 1000;
@@ -59,14 +60,12 @@ impl Tool for FindTool {
     }
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
-        let pattern = args["pattern"]
-            .as_str()
-            .ok_or_else(|| ToolError::InvalidArgs("pattern must be a string".into()))?;
+        let pattern = req_str(&args, "pattern")?;
         // Same compiled language as `grep` (ASCII `\w`/`\b`/`(?i)`),
         // which the feature-less Unicode mode would reject.
         let re = crate::tool::build_regex(pattern, false)
             .map_err(|e| ToolError::InvalidArgs(format!("invalid regex: {e}")))?;
-        let base_str = args["path"].as_str().unwrap_or(".");
+        let base_str = opt_str(&args, "path").unwrap_or(".");
         let all = args["all"].as_bool().unwrap_or(false);
         let base = resolve_dir(&ctx.cwd, base_str)?;
         let agents_root = crate::paths::project_agents_dir(&ctx.cwd);

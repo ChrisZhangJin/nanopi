@@ -1,3 +1,4 @@
+use crate::mode::theme::SECTION;
 use crate::mode::tui::*;
 
 /// `/agents continue`: resolve the agent among this run's, then deliver
@@ -381,9 +382,7 @@ pub(in crate::mode::tui) fn mcp_report_lines(
         .map(|line| match line {
             R::Heading(t) => Line::from(vec![Span::styled(
                 t,
-                Style::default()
-                    .fg(Color::Indexed(108))
-                    .add_modifier(Modifier::BOLD),
+                Style::default().fg(SECTION).add_modifier(Modifier::BOLD),
             )]),
             R::Note(t) => Line::from(vec![Span::styled(t, dim)]),
             R::Warn(t) => Line::from(vec![Span::styled(t, Style::default().fg(Color::Yellow))]),

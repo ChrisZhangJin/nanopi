@@ -10,7 +10,7 @@ use std::time::Duration;
 use crossterm::event::{KeyCode, KeyModifiers};
 
 use crate::keys::{ActionId, KeyBindings, KeySpec};
-use crate::mode::agents_strip::{display_width, truncate_to_width};
+use crate::mode::agents_strip::clip_ellipsis;
 
 /// No delay: a tip shows from the first frame of the turn.
 pub const TIP_DELAY: Duration = Duration::ZERO;
@@ -457,12 +457,7 @@ pub fn fit_segment(text: &str, lang: TipLang, avail: usize) -> Option<String> {
         return None;
     }
     let segment = format!("  ·  {}{}", tip_prefix(lang), text);
-    if display_width(&segment) <= avail {
-        return Some(segment);
-    }
-    let mut out = truncate_to_width(&segment, avail - 1);
-    out.push('…');
-    Some(out)
+    Some(clip_ellipsis(&segment, avail))
 }
 
 #[cfg(test)]

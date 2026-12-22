@@ -1,3 +1,4 @@
+use crate::mode::theme::SECTION;
 use crate::mode::tui::*;
 
 /// Session lifecycle: `/new`, the resume picker, `/resume`, the current
@@ -109,9 +110,7 @@ pub(in crate::mode::tui) async fn session_actions(
                         "✓ New session started ({})",
                         &new_header.id.to_string()[..8]
                     ),
-                    Style::default()
-                        .fg(Color::Indexed(108))
-                        .add_modifier(Modifier::BOLD),
+                    Style::default().fg(SECTION).add_modifier(Modifier::BOLD),
                 )]),
             )?;
             refresh_status(app, &agent_slot).await;
@@ -325,9 +324,7 @@ pub(in crate::mode::tui) async fn session_actions(
                 term,
                 Line::from(vec![Span::styled(
                     title,
-                    Style::default()
-                        .fg(Color::Indexed(108))
-                        .add_modifier(Modifier::BOLD),
+                    Style::default().fg(SECTION).add_modifier(Modifier::BOLD),
                 )]),
             )?;
             insert_line(term, Line::from(""))?;
@@ -359,7 +356,7 @@ pub(in crate::mode::tui) async fn session_actions(
                         term,
                         Line::from(vec![Span::styled(
                             format!("Session name: {n}"),
-                            Style::default().fg(Color::Indexed(108)),
+                            Style::default().fg(SECTION),
                         )]),
                     )?;
                 }
@@ -390,10 +387,7 @@ pub(in crate::mode::tui) async fn session_actions(
                     };
                     insert_line(
                         term,
-                        Line::from(vec![Span::styled(
-                            text,
-                            Style::default().fg(Color::Indexed(108)),
-                        )]),
+                        Line::from(vec![Span::styled(text, Style::default().fg(SECTION))]),
                     )?;
                 }
                 Err(e) => {
@@ -467,11 +461,7 @@ pub(in crate::mode::tui) async fn session_actions(
                                 .into_iter()
                                 .enumerate()
                                 .map(|(i, line)| {
-                                    let color = if i + 1 == n {
-                                        Color::Indexed(108)
-                                    } else {
-                                        Color::DarkGray
-                                    };
+                                    let color = if i + 1 == n { SECTION } else { Color::DarkGray };
                                     Line::from(Span::styled(line, Style::default().fg(color)))
                                 })
                                 .collect())

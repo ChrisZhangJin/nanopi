@@ -1,3 +1,4 @@
+use crate::mode::theme::SECTION;
 use crate::mode::tui::*;
 
 pub(in crate::mode::tui) async fn handle_action(
@@ -302,7 +303,7 @@ pub(in crate::mode::tui) async fn handle_action(
                     personality_description(p)
                 ),
             };
-            goal_line(term, &line, Color::Indexed(108))?;
+            goal_line(term, &line, SECTION)?;
             dim_line(term, &format!("  {PERSONALITY_USAGE}"))?;
             dim_line(
                 term,
@@ -312,11 +313,7 @@ pub(in crate::mode::tui) async fn handle_action(
         KeyAction::Effort(EffortCmd::Show) => {
             let level = app.thinking;
             let model = app.model.clone();
-            goal_line(
-                term,
-                &format!("effort: {}", effort_label(level)),
-                Color::Indexed(108),
-            )?;
+            goal_line(term, &format!("effort: {}", effort_label(level)), SECTION)?;
             dim_line(
                 term,
                 &format!(
@@ -708,9 +705,7 @@ pub(in crate::mode::tui) async fn handle_action(
                         term,
                         Line::from(vec![Span::styled(
                             format!("[copied last reply ({} bytes) — {}]", text.len(), preview),
-                            Style::default()
-                                .fg(Color::Indexed(108))
-                                .add_modifier(Modifier::ITALIC),
+                            Style::default().fg(SECTION).add_modifier(Modifier::ITALIC),
                         )]),
                     )?;
                 }

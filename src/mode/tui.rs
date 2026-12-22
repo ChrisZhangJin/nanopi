@@ -32,6 +32,7 @@
 //!
 //! MVP: single-line input; multi-line + Emacs keys come in v0.7 S2.
 
+use crate::mode::theme::SECTION;
 use std::io::{self, Write as _};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -693,9 +694,7 @@ fn subscriptions_section(subs: &[(String, Vec<String>)]) -> Vec<Line<'static>> {
     }
     let mut lines = vec![Line::from(vec![Span::styled(
         format!("Watching events ({} plugins)", subs.len()),
-        Style::default()
-            .fg(Color::Indexed(108))
-            .add_modifier(Modifier::BOLD),
+        Style::default().fg(SECTION).add_modifier(Modifier::BOLD),
     )])];
     for (plugin, events) in subs {
         lines.push(Line::from(vec![
@@ -725,9 +724,7 @@ fn grants_section(grants: &[crate::plugin_grants::PluginGrants]) -> Vec<Line<'st
     }
     let mut lines = vec![Line::from(vec![Span::styled(
         format!("Plugin grants ({} plugins)", grants.len()),
-        Style::default()
-            .fg(Color::Indexed(108))
-            .add_modifier(Modifier::BOLD),
+        Style::default().fg(SECTION).add_modifier(Modifier::BOLD),
     )])];
     for g in grants {
         lines.push(Line::from(vec![
@@ -1254,9 +1251,7 @@ pub async fn run_tui_mode(
                 &mut terminal,
                 Line::from(vec![Span::styled(
                     title,
-                    Style::default()
-                        .fg(Color::Indexed(108))
-                        .add_modifier(Modifier::BOLD),
+                    Style::default().fg(SECTION).add_modifier(Modifier::BOLD),
                 )]),
             )?;
             insert_line(&mut terminal, Line::from(""))?;

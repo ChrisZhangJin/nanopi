@@ -1,4 +1,5 @@
 use super::*;
+use crate::mode::theme::SECTION;
 
 /// Lines of a failed tool's output echoed under the `Took` row. The
 /// tail of the error is what says why it failed; the full output is
@@ -35,7 +36,7 @@ pub(super) fn tool_card_rows(
     let fg = if is_error {
         Color::Indexed(131)
     } else {
-        Color::Indexed(108)
+        SECTION
     };
     let head_style = Style::default().fg(fg).add_modifier(Modifier::BOLD);
     let plain_style = Style::default().fg(fg);

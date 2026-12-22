@@ -9,6 +9,7 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 
 use crate::agent::context::ToolSpec;
+use crate::tool::args::req_str;
 use crate::tool::{file_state, Tool, ToolContext, ToolError, ToolOutput};
 
 pub struct WriteTool;
@@ -37,12 +38,8 @@ impl Tool for WriteTool {
     }
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
-        let path_str = args["path"]
-            .as_str()
-            .ok_or_else(|| ToolError::InvalidArgs("path must be a string".into()))?;
-        let content = args["content"]
-            .as_str()
-            .ok_or_else(|| ToolError::InvalidArgs("content must be a string".into()))?;
+        let path_str = req_str(&args, "path")?;
+        let content = req_str(&args, "content")?;
 
         // Reject anything that resolves outside cwd. Checked before the
         // `create_dir_all` below — a rejected path must not leave

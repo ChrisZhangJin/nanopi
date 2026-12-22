@@ -21,6 +21,7 @@
 //! code blocks are a per-flush *state* — the caller passes a mutable
 //! `MdState` so `in_code` persists across lines.
 
+use crate::mode::theme::SECTION;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
 
@@ -110,7 +111,7 @@ pub fn render_line<'a>(line: &'a str, state: &mut MdState) -> Vec<Span<'a>> {
     if !marker.is_empty() {
         out.push(Span::styled(
             marker.to_string(),
-            Style::default().fg(Color::Indexed(108)),
+            Style::default().fg(SECTION),
         ));
         out.extend(render_inline(body));
     } else {

@@ -83,6 +83,7 @@ use crate::agent::context::ToolSpec;
 use crate::agent::worker_timeline::{
     self as timeline, Fields, Id, Ids, Outcome, Phase, SpanGuard, TimelineWriter, ToolKind,
 };
+use crate::tool::args::int_in;
 #[cfg(unix)]
 use crate::tool::bash::pgroup::GroupKill;
 use crate::tool::bash::{self, OutputSpill};
@@ -1318,33 +1319,6 @@ fn owner_id() -> String {
     }
 }
 
-/// One integer argument, validated rather than clamped: a float, a
-/// string, `null`, zero or an out-of-range value is an error, never a
-/// silent substitution.
-fn int_arg(args: &Value, key: &str, default: u64, min: u64, max: u64) -> Result<u64, ToolError> {
-    let Some(v) = args.get(key) else {
-        return Ok(default);
-    };
-    match v.as_u64() {
-        Some(n) if (min..=max).contains(&n) => Ok(n),
-        _ => Err(ToolError::InvalidArgs(format!(
-            "{key} must be an integer between {min} and {max}, got {}",
-            describe(v)
-        ))),
-    }
-}
-
-fn describe(v: &Value) -> String {
-    match v {
-        Value::Number(n) => n.to_string(),
-        Value::Bool(b) => b.to_string(),
-        Value::Null => "null".into(),
-        Value::String(_) => "a string".into(),
-        Value::Array(_) => "an array".into(),
-        Value::Object(_) => "an object".into(),
-    }
-}
-
 fn job_arg(args: &Value) -> Result<String, ToolError> {
     match args.get("job").and_then(Value::as_str) {
         Some(id) if !id.trim().is_empty() => Ok(id.trim().to_string()),
@@ -1464,16 +1438,12 @@ impl Tool for JobStartTool {
     }
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
-        let cmd = args["command"]
-            .as_str()
-            .ok_or_else(|| ToolError::InvalidArgs("command must be a string".into()))?
-            .to_string();
-        let timeout = Duration::from_secs(int_arg(
+        let cmd = crate::tool::args::req_str(&args, "command")?.to_string();
+        let timeout = Duration::from_secs(int_in(
             &args,
             "timeout_secs",
             DEFAULT_TIMEOUT_SECS,
-            1,
-            MAX_TIMEOUT_SECS,
+            1..=MAX_TIMEOUT_SECS,
         )?);
         let (out, ids) = self.jobs.start(cmd, timeout, &ctx.cwd).await?;
         let span = tool_span(&self.jobs, ToolKind::JobStart, ids);
@@ -1528,8 +1498,8 @@ impl Tool for JobOutputTool {
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
         let handle = job_arg(&args)?;
-        let cursor = int_arg(&args, "cursor", 0, 0, u64::MAX)?;
-        let max_bytes = int_arg(&args, "max_bytes", DEFAULT_READ_BYTES, 1, MAX_READ_BYTES)?;
+        let cursor = int_in(&args, "cursor", 0, 0..=u64::MAX)?;
+        let max_bytes = int_in(&args, "max_bytes", DEFAULT_READ_BYTES, 1..=MAX_READ_BYTES)?;
         let _ = ctx;
         let Some(job) = self.jobs.find(&handle) else {
             return Ok(unknown_job(&handle));
@@ -1584,12 +1554,11 @@ impl Tool for JobWaitTool {
 
     async fn execute(&self, args: Value, _ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
         let handle = job_arg(&args)?;
-        let max_wait = Duration::from_millis(int_arg(
+        let max_wait = Duration::from_millis(int_in(
             &args,
             "max_wait_ms",
             DEFAULT_WAIT_MS,
-            0,
-            MAX_WAIT_MS,
+            0..=MAX_WAIT_MS,
         )?);
         let Some(job) = self.jobs.find(&handle) else {
             return Ok(unknown_job(&handle));

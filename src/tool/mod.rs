@@ -11,6 +11,7 @@
 pub mod agent;
 pub mod agent_ctl;
 pub mod apply_patch;
+pub(crate) mod args;
 pub mod ask_user;
 pub mod bash;
 pub mod edit;

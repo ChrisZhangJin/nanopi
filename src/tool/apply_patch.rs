@@ -17,6 +17,7 @@
 //! it with the staging/commit/rollback half below.
 
 use crate::agent::context::ToolSpec;
+use crate::tool::args::opt_str;
 use crate::tool::file_state;
 use crate::tool::{ExecutionMode, Tool, ToolContext, ToolError, ToolOutput};
 use std::collections::BTreeMap;
@@ -86,9 +87,7 @@ pub(crate) fn parse_files(entries: &[Value]) -> Result<Vec<(String, PatchOp)>, S
         let obj = entry
             .as_object()
             .ok_or_else(|| format!("files[{i}] must be an object"))?;
-        let path = obj
-            .get("path")
-            .and_then(Value::as_str)
+        let path = opt_str(entry, "path")
             .filter(|s| !s.is_empty())
             .ok_or_else(|| format!("files[{i}].path must be a non-empty string"))?;
         let mut ops = Vec::new();
@@ -118,13 +117,9 @@ pub(crate) fn parse_files(entries: &[Value]) -> Result<Vec<(String, PatchOp)>, S
             }
             let mut hunks = Vec::new();
             for (h, hunk) in updates.iter().enumerate() {
-                let old = hunk
-                    .get("oldText")
-                    .and_then(Value::as_str)
+                let old = opt_str(hunk, "oldText")
                     .ok_or_else(|| format!("files[{i}].update[{h}].oldText must be a string"))?;
-                let new = hunk
-                    .get("newText")
-                    .and_then(Value::as_str)
+                let new = opt_str(hunk, "newText")
                     .ok_or_else(|| format!("files[{i}].update[{h}].newText must be a string"))?;
                 hunks.push((old.to_string(), new.to_string()));
             }

@@ -77,6 +77,8 @@ pub(in crate::mode::tui) fn state_word(v: &JobView) -> &'static str {
     }
 }
 
+/// Whole-second `hms` label of a millisecond count (a thin wrapper, not a
+/// separate format).
 fn dur(ms: u64) -> String {
     crate::util::duration::hms(ms / 1000)
 }

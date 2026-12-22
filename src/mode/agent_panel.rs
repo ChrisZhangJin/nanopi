@@ -14,6 +14,7 @@
 //! registry's state. Nothing from another agent's archive is ever read,
 //! and no global average is used anywhere in this view.
 
+use crate::mode::theme::SECTION;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Instant, SystemTime};
@@ -1164,7 +1165,7 @@ fn routing_table_row<'a>(cells: impl Iterator<Item = &'a str>, widths: &[usize])
 fn style_of(kind: LineKind, state: AgentState) -> Style {
     match kind {
         LineKind::Header => Style::default().fg(Color::Cyan),
-        LineKind::Section => Style::default().fg(Color::Indexed(108)),
+        LineKind::Section => Style::default().fg(SECTION),
         LineKind::Body | LineKind::RouteRow => Style::default(),
         LineKind::Dim => Style::default().fg(Color::DarkGray),
         LineKind::Error => Style::default().fg(match state {

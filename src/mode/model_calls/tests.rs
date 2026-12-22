@@ -1377,3 +1377,11 @@ fn empty_dir_says_nothing_recorded() {
     assert!(t.contains("no provider requests recorded"), "{t}");
     assert!(t.contains("ETA: unknown"), "{t}");
 }
+
+#[test]
+fn dur_shows_hours_instead_of_minutes_past_sixty() {
+    assert_eq!(dur(None), "?");
+    assert_eq!(dur(Some(250)), "250ms");
+    assert_eq!(dur(Some(3_599_000)), "59:59");
+    assert_eq!(dur(Some(4_500_000)), "1:15:00");
+}

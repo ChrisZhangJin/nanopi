@@ -1,3 +1,4 @@
+use crate::mode::theme::SECTION;
 use crate::mode::tui::*;
 
 /// Forking a session and picking / finishing a summary.
@@ -347,9 +348,7 @@ pub(in crate::mode::tui) async fn execute_fork(
                 "[forked at entry {} → new session {}{}]",
                 fork.target_entry_idx, short, summary_note
             ),
-            Style::default()
-                .fg(Color::Indexed(108))
-                .add_modifier(Modifier::ITALIC),
+            Style::default().fg(SECTION).add_modifier(Modifier::ITALIC),
         )]),
     )?;
     Ok(())

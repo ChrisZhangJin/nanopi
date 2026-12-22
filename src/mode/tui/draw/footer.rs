@@ -1,3 +1,4 @@
+use crate::mode::theme::SECTION;
 use crate::mode::tui::*;
 
 /// How often the tick re-reads the branch when `cwd` has not changed.
@@ -136,7 +137,7 @@ pub(in crate::mode::tui) fn stats_footer(app: &App, width: usize) -> Line<'stati
     let ctx_color = match pct.map(status_line::context_color) {
         Some("red") => Color::Red,
         Some("yellow") => Color::Yellow,
-        _ => Color::Indexed(108),
+        _ => SECTION,
     };
     let mut context = format!("ctx {ratio}");
     let mut cache =
@@ -183,7 +184,7 @@ pub(in crate::mode::tui) fn stats_footer(app: &App, width: usize) -> Line<'stati
         } else {
             p.short_footer().to_string()
         };
-        operational.push(Span::styled(field, Style::new().fg(Color::Indexed(108))));
+        operational.push(Span::styled(field, Style::new().fg(SECTION)));
     }
     for seg in goal_loop_segments(app, std::time::Instant::now()) {
         operational.push(Span::styled(seg, Style::new().fg(Color::Magenta)));

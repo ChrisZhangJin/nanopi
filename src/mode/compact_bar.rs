@@ -54,6 +54,9 @@ fn spinner(ms: u128) -> &'static str {
     SPINNER[(ms / 80) as usize % SPINNER.len()]
 }
 
+/// Elapsed time for the compact bar: `12.3s` below a minute, then `3m05s`.
+/// Differs from `util::duration::hms` (no tenths, no hour unit) and from
+/// `phase_duration` (`m:ss` form), so it stays local.
 pub fn fmt_elapsed(d: Duration) -> String {
     let s = d.as_secs_f64();
     if s < 60.0 {

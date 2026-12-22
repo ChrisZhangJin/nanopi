@@ -141,10 +141,7 @@ impl Tool for BashTool {
     }
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
-        let cmd = args["command"]
-            .as_str()
-            .ok_or_else(|| ToolError::InvalidArgs("command must be a string".into()))?
-            .to_string();
+        let cmd = crate::tool::args::req_str(&args, "command")?.to_string();
 
         let timeout = match parse_timeout(&args)? {
             Some(secs) => Duration::from_secs(secs),
@@ -375,7 +372,7 @@ fn parse_timeout(args: &Value) -> Result<Option<u64>, ToolError> {
     let bad = || {
         ToolError::InvalidArgs(format!(
             "timeout_secs must be an integer between {MIN_TIMEOUT_SECS} and {MAX_TIMEOUT_SECS} (seconds), got {}",
-            describe(v)
+            super::args::describe(v)
         ))
     };
     // `as_u64` is `Some` only for a non-negative JSON integer: floats
@@ -383,18 +380,6 @@ fn parse_timeout(args: &Value) -> Result<Option<u64>, ToolError> {
     match v.as_u64() {
         Some(n) if (MIN_TIMEOUT_SECS..=MAX_TIMEOUT_SECS).contains(&n) => Ok(Some(n)),
         _ => Err(bad()),
-    }
-}
-
-fn describe(v: &Value) -> String {
-    // Numbers and bools are safe to echo; do not echo arbitrary strings.
-    match v {
-        Value::Number(n) => n.to_string(),
-        Value::Bool(b) => b.to_string(),
-        Value::Null => "null".into(),
-        Value::String(_) => "a string".into(),
-        Value::Array(_) => "an array".into(),
-        Value::Object(_) => "an object".into(),
     }
 }
 

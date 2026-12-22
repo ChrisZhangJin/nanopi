@@ -53,6 +53,9 @@ pub(in crate::mode::tui) fn state_word(state: RunState) -> &'static str {
     }
 }
 
+/// Poll durations: `Nms` under a second, `N.Ns` under ten, then
+/// `util::duration::format_duration`. The sub-ten-second tenths make it
+/// differ from every shared formatter, so it stays local.
 fn short_dur(d: std::time::Duration) -> String {
     if d.as_secs() == 0 {
         format!("{}ms", d.as_millis())

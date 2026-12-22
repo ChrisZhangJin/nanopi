@@ -53,6 +53,7 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 use crate::agent::context::ToolSpec;
+use crate::tool::args::{opt_str, req_str};
 use crate::tool::{Tool, ToolContext, ToolError, ToolOutput};
 
 const MAX_MATCHES: usize = 500;
@@ -102,16 +103,14 @@ impl Tool for GrepTool {
     }
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
-        let pattern = args["pattern"]
-            .as_str()
-            .ok_or_else(|| ToolError::InvalidArgs("pattern must be a string".into()))?;
+        let pattern = req_str(&args, "pattern")?;
         let ci = args["case_insensitive"].as_bool().unwrap_or(false);
         let all = args["all"].as_bool().unwrap_or(false);
         // Bytes regex, `unicode(false)`: ASCII case-folding and the same
         // language as rg's `--no-unicode` — see `tool::build_regex`.
         let re = crate::tool::build_regex(pattern, ci)
             .map_err(|e| ToolError::InvalidArgs(format!("invalid regex: {e}")))?;
-        let base_str = args["path"].as_str().unwrap_or(".");
+        let base_str = opt_str(&args, "path").unwrap_or(".");
         let base = resolve_path_within(&ctx.cwd, base_str)?;
         let root = if base.is_dir() {
             base.clone()

@@ -14,6 +14,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Widget};
 
+use super::list_cursor::ListCursor;
 use super::overlay::{dim, follow, frame};
 use crate::account::{AccountStore, BALANCE_PERIODS};
 use crate::agent::difficulty::Difficulty;
@@ -447,6 +448,10 @@ pub(crate) fn parse_tokens(s: &str) -> Result<u64, String> {
 }
 
 /// Compact token count: `20M`, `1.5M`, `500k`, `999`.
+///
+/// Not `util::text::fmt_tokens`: that one always keeps one decimal
+/// (`20.0M`), takes `f64` and has no `G` unit. This one strips a trailing
+/// `.0` and scales to `G`, matching how limits are typed in the panel.
 pub(crate) fn human_tokens(n: u64) -> String {
     let f = |v: f64, unit: &str| {
         let s = format!("{v:.1}");
@@ -542,7 +547,7 @@ impl AccountPanel {
         {
             self.sel = i;
         } else {
-            self.sel = self.sel.min(self.accounts.len().saturating_sub(1));
+            self.sel = ListCursor::new(self.sel, self.accounts.len()).clamp();
             self.expanded_models.clear();
         }
         self.load_models();
@@ -639,7 +644,7 @@ impl AccountPanel {
                 }
             })
             .collect();
-        self.model_cursor = self.model_cursor.min(self.models.len().saturating_sub(1));
+        self.model_cursor = ListCursor::new(self.model_cursor, self.models.len()).clamp();
     }
 
     /// Read the selected account's Stats data from the store once.
@@ -1207,11 +1212,8 @@ impl AccountPanel {
                     (Focus::List, _) | (Focus::Content, Tab::Settings) => {
                         let n = self.accounts.len();
                         let old = self.sel;
-                        self.sel = if down {
-                            (self.sel + 1).min(n.saturating_sub(1))
-                        } else {
-                            self.sel.saturating_sub(1)
-                        };
+                        let cur = ListCursor::new(self.sel, n);
+                        self.sel = if down { cur.down() } else { cur.up() };
                         if old != self.sel {
                             self.model_cursor = 0;
                             self.expanded_models.clear();

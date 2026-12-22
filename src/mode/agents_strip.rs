@@ -44,7 +44,9 @@ pub use self::render::{
     draw_agents_strip, expanded_detail_lines, live_status_text, NARROW_COLS, QUIET_SHOW_MS,
 };
 pub use self::text::glyph_for;
-pub(crate) use self::text::{display_safe, display_width, sanitize, truncate_to_width};
+pub(crate) use self::text::{
+    clip_ellipsis, display_safe, display_width, sanitize, truncate_to_width,
+};
 pub(crate) use self::transcript::{read_tail_lines, worker_cwd};
 
 /// Re-read the transcript tail for a `Running` agent at most this often.
@@ -181,16 +183,6 @@ fn display_model(entry: &AgentEntry) -> Option<String> {
         .short_model()
         .map(sanitize)
         .filter(|model| !model.trim().is_empty() && model != "(inherit)")
-}
-
-fn clip_label(text: &str, width: usize) -> String {
-    if display_width(text) <= width {
-        text.to_owned()
-    } else if width > 0 {
-        format!("{}…", truncate_to_width(text, width - 1))
-    } else {
-        String::new()
-    }
 }
 
 impl AgentInfo {

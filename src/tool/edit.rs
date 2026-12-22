@@ -9,6 +9,7 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 
 use crate::agent::context::ToolSpec;
+use crate::tool::args::req_str;
 use crate::tool::{file_state, Tool, ToolContext, ToolError, ToolOutput};
 
 pub struct EditTool;
@@ -48,15 +49,9 @@ impl Tool for EditTool {
     }
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
-        let path_str = args["path"]
-            .as_str()
-            .ok_or_else(|| ToolError::InvalidArgs("path must be a string".into()))?;
-        let old = args["oldText"]
-            .as_str()
-            .ok_or_else(|| ToolError::InvalidArgs("oldText must be a string".into()))?;
-        let new = args["newText"]
-            .as_str()
-            .ok_or_else(|| ToolError::InvalidArgs("newText must be a string".into()))?;
+        let path_str = req_str(&args, "path")?;
+        let old = req_str(&args, "oldText")?;
+        let new = req_str(&args, "newText")?;
         let expected = parse_expected_version(&args)?;
 
         // Resolve path with cwd boundary check.

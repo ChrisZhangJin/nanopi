@@ -68,6 +68,20 @@ pub(crate) fn display_width(s: &str) -> usize {
         .sum()
 }
 
+/// `s` clipped to `width` display columns, ending in `…` when it was cut
+/// (the ellipsis counts toward `width`; `""` when `width` is 0).
+pub(crate) fn clip_ellipsis(s: &str, width: usize) -> String {
+    if display_width(s) <= width {
+        return s.to_string();
+    }
+    if width == 0 {
+        return String::new();
+    }
+    let mut out = truncate_to_width(s, width - 1);
+    out.push('…');
+    out
+}
+
 /// Display-safe one-line text: drops escape sequences (CSI/OSC/other ESC
 /// forms), every control char (C0, C1, DEL), bidi overrides and zero-width
 /// format chars, collapses whitespace, and keeps only the first non-blank

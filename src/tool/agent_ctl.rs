@@ -16,6 +16,7 @@ use crate::agent::brief::{self, front_matter_get};
 use crate::agent::context::ToolSpec;
 use crate::agent_registry::{self, AgentRegistry};
 use crate::tool::agent::{self, AgentTool};
+use crate::tool::args::{opt_str, required_str};
 use crate::tool::{Tool, ToolContext, ToolError, ToolOutput};
 
 fn registry_for(
@@ -236,11 +237,7 @@ impl Tool for StopAgentTool {
     }
 
     async fn execute(&self, args: Value, _ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
-        let id = args
-            .get("id")
-            .and_then(Value::as_str)
-            .ok_or_else(|| ToolError::InvalidArgs("`id` is required".into()))?
-            .to_string();
+        let id = required_str(&args, "id")?.to_string();
         let reg = registry_for(&self.registry, &self.fallback);
 
         if id.eq_ignore_ascii_case("all") {
@@ -308,16 +305,8 @@ impl Tool for SendMessageTool {
     }
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
-        let id = args
-            .get("id")
-            .and_then(Value::as_str)
-            .ok_or_else(|| ToolError::InvalidArgs("`id` is required".into()))?
-            .to_string();
-        let message = args
-            .get("message")
-            .and_then(Value::as_str)
-            .ok_or_else(|| ToolError::InvalidArgs("`message` is required".into()))?
-            .to_string();
+        let id = required_str(&args, "id")?.to_string();
+        let message = required_str(&args, "message")?.to_string();
 
         let reg = registry_for(&self.registry, &self.fallback);
         Ok(deliver_message(&reg, &id, &message, &ctx.cwd))
@@ -494,10 +483,9 @@ macro_rules! pause_tool {
                     parameters: json!({"type":"object", "properties":properties, "required":["id"]}) }
             }
             async fn execute(&self, args: Value, _ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
-                let id = args.get("id").and_then(Value::as_str)
-                    .ok_or_else(|| ToolError::InvalidArgs("`id` is required".into()))?;
+                let id = required_str(&args, "id")?;
                 let reg = registry_for(&self.registry, &self.fallback);
-                Ok(change_pause(&reg, id, $resume, args.get("message").and_then(Value::as_str)))
+                Ok(change_pause(&reg, id, $resume, opt_str(&args, "message")))
             }
         }
     };

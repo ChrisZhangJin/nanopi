@@ -20,6 +20,7 @@ use serde_json::{json, Value};
 use tokio::io::AsyncReadExt;
 
 use crate::agent::context::ToolSpec;
+use crate::tool::args::req_str;
 use crate::tool::{ImageAttachment, Tool, ToolContext, ToolError, ToolOutput};
 
 /// Ceiling on the RAW image size we'll accept before base64. Anthropic's
@@ -203,9 +204,7 @@ impl Tool for ReadTool {
     }
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
-        let path_str = args["path"]
-            .as_str()
-            .ok_or_else(|| ToolError::InvalidArgs("path must be a string".into()))?;
+        let path_str = req_str(&args, "path")?;
         let abs = resolve_path(&ctx.cwd, path_str)?;
         let offset = args["offset"].as_u64().unwrap_or(0) as usize;
         let limit = args["limit"].as_u64().map(|n| n as usize);

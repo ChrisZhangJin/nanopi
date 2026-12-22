@@ -22,7 +22,7 @@ use std::time::Instant;
 
 use serde_json::Value;
 
-use super::agents_strip::{display_width, format_elapsed, glyph_for, sanitize, truncate_to_width};
+use super::agents_strip::{display_width, format_elapsed, glyph_for, sanitize};
 use crate::agent::brief::{front_matter_get, AMENDMENTS_MARKER};
 use crate::agent_registry::{AgentEntry, AgentState};
 
@@ -61,18 +61,7 @@ fn one_line(s: &str) -> String {
     sanitize(&s.split_whitespace().collect::<Vec<_>>().join(" "))
 }
 
-/// `s` clipped to `width` display columns, ending in `…` when it was cut.
-fn clip(s: &str, width: usize) -> String {
-    if display_width(s) <= width {
-        return s.to_string();
-    }
-    if width == 0 {
-        return String::new();
-    }
-    let mut out = truncate_to_width(s, width - 1);
-    out.push('…');
-    out
-}
+use super::agents_strip::clip_ellipsis as clip;
 
 use crate::util::text::clip as cap_chars;
 
@@ -821,20 +810,7 @@ impl CommandLabels {
     }
 }
 
-/// Milliseconds as `m:ss` / `h:mm:ss`, the form §5.2 uses for buckets; below
-/// a second the milliseconds are shown as they are.
-fn phase_duration(ms: u64) -> String {
-    let secs = ms / 1000;
-    if ms < 1000 {
-        format!("{ms}ms")
-    } else if secs < 60 {
-        format!("{}.{:01}s", secs, (ms % 1000) / 100)
-    } else if secs < 3600 {
-        format!("{}:{:02}", secs / 60, secs % 60)
-    } else {
-        format!("{}:{:02}:{:02}", secs / 3600, (secs % 3600) / 60, secs % 60)
-    }
-}
+use crate::util::duration::phase_duration;
 
 /// One line of the non-overlapping wall-clock table (design §5.1, §5.2).
 struct Bucket {
