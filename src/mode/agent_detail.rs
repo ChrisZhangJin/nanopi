@@ -536,6 +536,8 @@ pub enum LineKind {
     Body,
     /// Tab-separated cells for the Brief routing table.
     RouteRow,
+    /// Tab-separated cost and latency cells of one routing candidate.
+    RouteCostRow,
     Dim,
     Error,
 }

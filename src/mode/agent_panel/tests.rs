@@ -746,26 +746,23 @@ fn brief_routing_evidence_fits_wide_and_narrow_without_claiming_overtake() {
     let mut view = view;
     view.show_tab(Tab::Brief);
     let wide = draw_text(&view, Rect::new(0, 0, 220, 45));
-    for column in [
-        "Candidate",
-        "Success",
-        "Est. cost",
-        "Latency 1h/7d",
-        "Penalty",
-        "Tag match",
-        "Score",
+    for (first, columns) in [
+        ("Candidate", ROUTE_COLUMNS.as_slice()),
+        ("Model", COST_COLUMNS.as_slice()),
     ] {
-        assert!(
-            wide.lines()
-                .any(|l| l.contains("Candidate") && l.contains("│") && l.contains(column)),
-            "{column} missing: {wide}"
-        );
+        for column in columns {
+            assert!(
+                wide.lines()
+                    .any(|l| l.contains(first) && l.contains("│") && l.contains(column)),
+                "{column} missing: {wide}"
+            );
+        }
     }
     assert!(wide.contains("team/winner [Selected]"), "{wide}");
     // Measured cells: cost, latency, penalty breakdown, tag, score; the
     // bare candidate shows "—" in every measured column, never a guess.
     for cell in [
-        "0.800 (n=8, account/model/difficulty)",
+        "0.800 n=8 a/m/d",
         "$0.0125",
         "2300ms/1500ms",
         "cost 1.50+net 0.50+load 0.25",
@@ -778,24 +775,22 @@ fn brief_routing_evidence_fits_wide_and_narrow_without_claiming_overtake() {
     for shown in [
         "Selected: team/winner",
         "Candidates (4/5 scored shown)",
-        "Success: 0.800 (n=8, account/model/diffi",
-        "culty)",
+        "Success: 0.800 n=8 a/m/d",
         "Est. cost: $0.0125",
         "Latency 1h/7d: 2300ms/1500ms",
         "Penalty: cost 1.50+net",
         "0.50+load 0.25",
-        "Score: -0.420",
+        "Utility: -0.420",
         "Success: prior 0.650",
         "Penalty: time 1.00",
         "Tag match: yes",
         "Tag match: no",
-        "Success: 0.550",
-        "(n=5, —)",
+        "Success: 0.550 n=5 —",
         "Success: —",
         "Est. cost: —",
         "Latency 1h/7d: —",
         "Penalty: —",
-        "Score: —",
+        "Utility: —",
         "Selected model: office/claude-opus-5-5",
         "Eligible candidates: 7",
     ] {
@@ -894,8 +889,9 @@ fn legacy_routing_evidence_shows_dashes_for_new_columns() {
     // only appears in the narrow draw. Assert the raw cells here.
     let text = card_text(&brief_lines(dir.path(), true));
     for shown in [
-        "team/winner [Selected]\t0.800 (n=8, account/model/difficulty)\t—\t—\t—\t—\tyes\t—",
-        "acct/match\t0.550 (n=5, —)\t—\t—\t—\t—\tno\t—",
+        "1\tteam/winner [Selected]\t0.800 n=8 a/m/d\t—\t—\t—\tyes",
+        "2\tacct/match\t0.550 n=5 —\t—\t—\t—\tno",
+        "1\twinner\t—\t—\t—\t—",
     ] {
         assert!(text.contains(shown), "missing {shown}: {text}");
     }
@@ -931,12 +927,9 @@ fn unknown_cost_renders_unknown_only_behind_the_marker() {
     let path = dir.path().join(crate::agent::brief::ROUTE_META_FILE);
     std::fs::write(&path, meta.to_string()).unwrap();
     let text = card_text(&brief_lines(dir.path(), true));
+    assert!(text.contains("1\twinner\tunknown\t"), "{text}");
     assert!(
-        text.contains("team/winner [Selected]\t0.800 (n=8, —)\tunknown\t"),
-        "{text}"
-    );
-    assert!(
-        text.contains("acct/legacy\t0.600 (n=3, —)\t—\t"),
+        text.contains("2\tlegacy\t—\t"),
         "a null without the marker stays a dash: {text}"
     );
     // The narrow draw shows the same values per column (on the brief
@@ -1060,8 +1053,7 @@ fn legacy_brief_shows_only_the_routing_fields_it_has() {
     .unwrap();
     let evidence = card_text(&brief_lines(dir.path(), true));
     assert!(
-        evidence.contains("stats unavailable (prior 0.650)")
-            && evidence.contains("\t—\t—\t—\tyes\t—"),
+        evidence.contains("stats unavailable (prior 0.650)") && evidence.contains("\t—\t—\t—\tyes"),
         "{evidence}"
     );
     assert!(!evidence.contains("prior 0.650 (n=0)"), "{evidence}");
@@ -1793,4 +1785,67 @@ fn tag_chip_survives_wrap_and_falls_back_when_the_row_is_too_narrow() {
         Style::default().fg(Color::DarkGray),
         "{narrow:?}"
     );
+}
+
+/// The real shape that read as a contradiction: the worker with the much
+/// lower utility wins because the other sample is below Auto's gate.
+#[test]
+fn auto_gate_explains_a_lower_utility_winner_at_pane_width() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("brief.md"),
+        "---\nmodel: anthropic/claude-opus-5-5\nroute_policy: Auto\n---\n\n## Task\n\nt\n",
+    )
+    .unwrap();
+    let row = |id: &str, p: f64, utility: f64, close: bool| {
+        serde_json::json!({"id": id, "p": p, "mean": 0.86, "n": 20,
+            "layer": "account/model/difficulty", "utility": utility, "close": close,
+            "sample_kind": "Thompson", "preferred": true, "est_cost": 0.9,
+            "latency_1h": 2300, "latency_7d": 1500, "cost_penalty": 3.0,
+            "time_penalty": 1.5, "net_penalty": 0.5, "idle_bonus": 0.1, "idle_ms": 60000})
+    };
+    let meta = serde_json::json!({
+        "chosen": "office/anthropic/claude-opus-5-5", "task_tag": "coding",
+        "candidates": [
+            row("office/anthropic/claude-opus-5-5", 0.974, -2.259, true),
+            row("office/anthropic/claude-haiku-5-5", 0.848, -0.185, false),
+        ],
+    });
+    std::fs::write(
+        dir.path().join(crate::agent::brief::ROUTE_META_FILE),
+        meta.to_string(),
+    )
+    .unwrap();
+    let mut view = PanelView::new(&entry(dir.path(), AgentState::Running), None);
+    view.show_tab(Tab::Brief);
+    let area = Rect::new(0, 0, 115, 45);
+    let s = draw_text(&view, area);
+    for shown in [
+        "best sample 0.974, threshold 0.924 (best − 0.05)",
+        "0.974  │ in",
+        "0.848  │ out",
+        "-2.259",
+        "-0.185",
+        "claude-opus-5-5 [Selected]",
+        "cost 3.00+time 1.50+net 0.50",
+        "1 │ claude-opus-5-5",
+    ] {
+        assert!(s.contains(shown), "missing {shown}: {s}");
+    }
+    // Both tables fit, so no labelled fallback.
+    assert!(!s.contains("Utility:"), "{s}");
+    assert!(
+        s.find("opus-5-5 [Selected]") < s.find("claude-haiku"),
+        "{s}"
+    );
+
+    // Other policies never claim a sample or Auto's gate.
+    let brief = dir.path().join("brief.md");
+    std::fs::write(&brief, "---\nroute_policy: Economy\n---\n\n## Task\n\nt\n").unwrap();
+    let text = card_text(&brief_lines(dir.path(), true));
+    assert!(
+        text.contains("Economy: success ≥ 0.60") && !text.contains("threshold"),
+        "{text}"
+    );
+    assert!(!text.contains("0.974"), "{text}");
 }

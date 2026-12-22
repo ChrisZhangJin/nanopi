@@ -56,6 +56,15 @@ impl Agent {
         let completed: std::sync::Arc<std::sync::Mutex<Vec<ToolCallOutcome>>> =
             std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
 
+        // `step_done` accepts a delivery, so it must not run before the
+        // work beside it is known to have succeeded, whatever order the
+        // model emitted. Hold it back until every sibling has finished.
+        let (submissions, calls): (Vec<ToolCall>, Vec<ToolCall>) =
+            calls.into_iter().partition(|c| {
+                env.registry.canonical_name(&c.name).as_deref()
+                    == Some(crate::tool::step_done::NAME)
+            });
+
         // Per-path serialization. The batch is split into groups; the
         // groups run concurrently, the calls inside one group run one
         // after another in the order the model emitted them. A group is
@@ -84,46 +93,46 @@ impl Agent {
         // `run_one_tool_in_batch` futures) is heap-allocated rather than
         // inlined into this frame `join_all`-style. Each element of `futs`
         // is then one pointer.
+        let group_future = |group: Vec<ToolCall>, env: std::sync::Arc<ToolCallEnv>| {
+            let tx = tx.clone();
+            let done = completed.clone();
+            Box::pin(async move {
+                // Serial within the group. Awaiting each call before
+                // starting the next is the whole guarantee: the
+                // second `edit` of a file cannot snapshot it until
+                // the first has written.
+                for call in group {
+                    let outcome = run_one_tool_in_batch(
+                        call,
+                        env.clone(),
+                        tx.clone(),
+                        ToolCallOrigin::Model,
+                        batch,
+                    )
+                    .await;
+                    // Recorded through a shared handle rather than
+                    // only returned, because `join_all`'s output is
+                    // all-or-nothing: when cancel wins the race
+                    // below, its `Vec` is empty even for tools that
+                    // already finished — and already wrote their
+                    // real ToolResult to the session file. Losing
+                    // them there is what made the cancel path append
+                    // a SECOND, contradictory entry for the same
+                    // tool_call_id.
+                    //
+                    // Pushing per call (not per group) keeps that
+                    // true at group granularity too: a cancel that
+                    // drops a group mid-way still leaves the calls
+                    // it already finished recorded here, so the
+                    // synthesis pass below only invents results for
+                    // calls that genuinely never ran.
+                    done.lock().unwrap_or_else(|e| e.into_inner()).push(outcome);
+                }
+            }) as GroupFuture
+        };
         let futs: Vec<GroupFuture> = groups
             .into_iter()
-            .map(|group| {
-                let env = env.clone();
-                let tx = tx.clone();
-                let done = completed.clone();
-                Box::pin(async move {
-                    // Serial within the group. Awaiting each call before
-                    // starting the next is the whole guarantee: the
-                    // second `edit` of a file cannot snapshot it until
-                    // the first has written.
-                    for call in group {
-                        let outcome = run_one_tool_in_batch(
-                            call,
-                            env.clone(),
-                            tx.clone(),
-                            ToolCallOrigin::Model,
-                            batch,
-                        )
-                        .await;
-                        // Recorded through a shared handle rather than
-                        // only returned, because `join_all`'s output is
-                        // all-or-nothing: when cancel wins the race
-                        // below, its `Vec` is empty even for tools that
-                        // already finished — and already wrote their
-                        // real ToolResult to the session file. Losing
-                        // them there is what made the cancel path append
-                        // a SECOND, contradictory entry for the same
-                        // tool_call_id.
-                        //
-                        // Pushing per call (not per group) keeps that
-                        // true at group granularity too: a cancel that
-                        // drops a group mid-way still leaves the calls
-                        // it already finished recorded here, so the
-                        // synthesis pass below only invents results for
-                        // calls that genuinely never ran.
-                        done.lock().unwrap_or_else(|e| e.into_inner()).push(outcome);
-                    }
-                }) as GroupFuture
-            })
+            .map(|group| group_future(group, env.clone()))
             .collect();
 
         // Race the whole batch against the cancel token. `biased` gives
@@ -142,7 +151,7 @@ impl Agent {
         // by value, and inlined into this frame it was the single
         // largest term of a ~400 KB prologue. Behind the box this
         // function's frame is a few dozen pointers.
-        let cancelled = match self.tool_exec_mode {
+        let mut cancelled = match self.tool_exec_mode {
             crate::config::ToolExecMode::Parallel => {
                 Box::pin(run_batch_parallel(futs, cancel.as_ref())).await
             }
@@ -150,6 +159,26 @@ impl Agent {
                 Box::pin(run_batch_sequential(futs, cancel.as_ref())).await
             }
         };
+
+        // The held-back submissions, one after another in model order. If
+        // any sibling failed they still take the normal per-call path (so
+        // each keeps its tool_call/tool_result pair) but write nothing.
+        if !cancelled && !submissions.is_empty() {
+            let failed = completed
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|o| o.is_error);
+            let env = if failed {
+                let mut refusing = (*env).clone();
+                refusing.registry = crate::tool::step_done::refusing_registry(&env.registry);
+                std::sync::Arc::new(refusing)
+            } else {
+                env.clone()
+            };
+            let futs = vec![group_future(submissions, env)];
+            cancelled = Box::pin(run_batch_sequential(futs, cancel.as_ref())).await;
+        }
 
         // Both arms record into `completed`; neither returns outcomes
         // directly any more, so the two modes now behave identically

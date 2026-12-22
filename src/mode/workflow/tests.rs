@@ -172,3 +172,79 @@ fn an_open_request_reads_as_waiting_on_the_model() {
     );
     find(&out, "request #1 · in progress · \u{2}live=");
 }
+
+/// Submissions 1,1,2,1 (plus a refused one) are two steps and two
+/// revisions; a duplicated result line is not counted twice.
+#[test]
+fn revisions_and_refused_attempts_do_not_advance_progress() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("plan.json"),
+        r#"{"v":2,"goals":[{"goal":"g","acceptance":"a"}],"steps":[{"text":"one","goal":1},{"text":"two","goal":1}]}"#,
+    )
+    .unwrap();
+    let writer = tl::TimelineWriter::for_dir(dir.path());
+    let dispatch = writer.begin_run();
+    let mut transcript = String::new();
+    for (i, (step, failed)) in [(2, true), (1, false), (1, false), (2, false), (1, false)]
+        .into_iter()
+        .enumerate()
+    {
+        let n = i as u32 + 1;
+        let call = serde_json::json!({"type": "tool_call", "id": format!("c{n}"),
+            "tool_name": "step_done", "arguments": {"step": step, "summary": "s"}});
+        let result = serde_json::json!({"type": "tool_result",
+            "tool_call_id": format!("c{n}"), "content": "r", "is_error": failed});
+        transcript.push_str(&format!("{call}\n{result}\n{result}\n"));
+        writer
+            .span(
+                tl::Phase::Tool,
+                tl::Ids::new().with_dispatch(dispatch).with_tool_call(n, n),
+                Some(tl::ToolKind::StepDone),
+            )
+            .end(
+                if failed {
+                    tl::Outcome::Error
+                } else {
+                    tl::Outcome::Ok
+                },
+                tl::Fields::default(),
+            );
+    }
+    assert!(writer.flush());
+    std::fs::write(dir.path().join("transcript.jsonl"), &transcript).unwrap();
+    submit_step(dir.path(), 1);
+    submit_step(dir.path(), 2);
+
+    let out = lines(dir.path(), true, None);
+    assert!(
+        out[0].text.contains("steps 2/2 submitted · 2 revisions · "),
+        "{}",
+        out[0].text
+    );
+    assert!(find(&out, "✓ 1. one").text.ends_with(" · 2 revisions"));
+    assert!(!find(&out, "✓ 2. two").text.contains("revision"));
+    let count = |needle: &str| texts(&out).iter().filter(|l| l.contains(needle)).count();
+    assert_eq!(count("submitted step #1"), 1, "{:#?}", texts(&out));
+    assert_eq!(count("revised step #1"), 2);
+    assert_eq!(count("submitted step #2"), 1);
+    assert_eq!(count("step #2 not accepted"), 1);
+    assert_eq!(count("history incomplete"), 0);
+
+    // A legacy partial log keeps the file-based progress and says so.
+    let partial: String = transcript
+        .lines()
+        .take(9)
+        .map(|l| format!("{l}\n"))
+        .collect();
+    std::fs::write(dir.path().join("transcript.jsonl"), partial).unwrap();
+    let out = lines(dir.path(), true, None);
+    assert!(
+        out[0]
+            .text
+            .contains("steps 2/2 submitted · at least 1 revision · "),
+        "{}",
+        out[0].text
+    );
+    find(&out, "revision history incomplete");
+}

@@ -5519,3 +5519,92 @@ fn draining_a_turn_leaves_waiting_manual_steers_in_the_ledger() {
         "a marker is never demoted — demoting would hide it from ↑"
     );
 }
+
+/// A submission is accepted only when the work beside it succeeded,
+/// whichever side of that work the model put it on.
+#[tokio::test]
+async fn step_done_waits_for_siblings_and_is_refused_when_one_fails() {
+    let dir = tmp();
+    let brief = crate::tool::step_done::tests::fixture(&dir);
+    let session_path = dir.join("session.jsonl");
+    std::fs::write(&session_path, "").unwrap();
+    let mut agent = Agent::load_session(&chat_fixture().0.session_path, &dir).unwrap();
+    agent.session_path = session_path.clone();
+    agent.registry = ToolRegistry::standard();
+    assert!(agent.registry.register_step_done(Some(&brief)));
+    let step = dir.join("steps/01.md");
+    let call = |id: &str, name: &str, arguments| ToolCall {
+        id: id.into(),
+        name: name.into(),
+        arguments,
+    };
+    let submit =
+        |id: &str, summary: &str| call(id, "step_done", json!({"step": 1, "summary": summary}));
+    // Slow enough that a parallel step_done would finish first.
+    let work = |id: &str, exit: u8| {
+        let command = format!("sleep 0.2; test ! -e steps/01.md || exit 9; exit {exit}");
+        call(id, "bash", json!({ "command": command }))
+    };
+    let (tx, mut rx) = mpsc::channel::<AgentEvent>(256);
+    tokio::spawn(async move { while rx.recv().await.is_some() {} });
+
+    for (n, calls) in [
+        vec![submit("s1", "early"), work("w1", 1)],
+        vec![work("w2", 1), submit("s2", "late")],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let ids: Vec<_> = calls.iter().map(|c| c.id.clone()).collect();
+        let errors = agent.execute_tool_calls(calls, &tx, None).await.unwrap();
+        assert_eq!(errors, vec![true, true]);
+        assert!(!step.exists(), "batch {n} must not submit");
+        let session = std::fs::read_to_string(&session_path).unwrap();
+        for id in ids {
+            let result = format!(r#""tool_call_id":"{id}""#);
+            assert_eq!(session.matches(&result).count(), 1, "{session}");
+        }
+        assert!(session.contains("step not submitted"), "{session}");
+    }
+
+    // Retry beside successful work, submission first: it still runs last.
+    let errors = agent
+        .execute_tool_calls(vec![submit("s3", "retried"), work("w3", 0)], &tx, None)
+        .await
+        .unwrap();
+    assert_eq!(errors, vec![false, false]);
+    assert!(std::fs::read_to_string(&step).unwrap().contains("retried"));
+
+    // A standalone resubmission replaces the delivery.
+    let errors = agent
+        .execute_tool_calls(vec![submit("s4", "revised")], &tx, None)
+        .await
+        .unwrap();
+    assert_eq!(errors, vec![false]);
+    assert!(std::fs::read_to_string(&step).unwrap().contains("revised"));
+    let results: Vec<_> = agent
+        .context
+        .messages
+        .iter()
+        .filter_map(|m| match m {
+            ContextMessage::Tool {
+                tool_call_id,
+                is_error,
+                ..
+            } => Some((tool_call_id.as_str(), *is_error)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        results,
+        [
+            ("w1", true),
+            ("s1", true),
+            ("w2", true),
+            ("s2", true),
+            ("w3", false),
+            ("s3", false),
+            ("s4", false)
+        ]
+    );
+}

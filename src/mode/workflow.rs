@@ -11,7 +11,7 @@
 //! written. Live durations are markers that [`super::model_calls::render_live`]
 //! fills at draw time — the only place "now" is known.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use crate::agent::worker_timeline::{self as tl, Id, Kind, Outcome, Phase, TimelineLine, ToolKind};
@@ -23,6 +23,107 @@ use super::model_calls::{self, ModelCalls, SessionLog};
 const MAX_ACTIVITY: usize = 100;
 /// Characters kept per reply excerpt in the log.
 const REPLY_CHARS: usize = 160;
+/// Bytes of `transcript.jsonl` read for the step submission records.
+const SUBMISSION_CAP: u64 = 8 * 1024 * 1024;
+
+/// The `step_done` records of this agent's transcript. A call counts as
+/// accepted only with its own successful result, and only once. Progress
+/// still comes from the step files: this log may be missing or partial.
+#[derive(Debug, Default)]
+struct Submissions {
+    /// 1-based tool call ordinal → (step, what became of it).
+    calls: HashMap<u32, (usize, Disposition)>,
+    /// Step → accepted submissions on record.
+    accepted: BTreeMap<usize, usize>,
+    /// The transcript was longer than the read cap.
+    cut: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Disposition {
+    Submitted,
+    Revised,
+    Refused,
+}
+
+impl Submissions {
+    fn load(dir: &Path) -> Self {
+        let mut log = Self::default();
+        let Some((body, cut)) =
+            super::agent_detail::read_head(&dir.join("transcript.jsonl"), SUBMISSION_CAP)
+        else {
+            return log;
+        };
+        log.cut = cut;
+        let mut ordinal = 0u32;
+        // Call id → (ordinal, step) still waiting for its result.
+        let mut open: HashMap<String, (u32, usize)> = HashMap::new();
+        for raw in body.lines() {
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) else {
+                continue;
+            };
+            match v["type"].as_str() {
+                Some("tool_call") => {
+                    ordinal += 1;
+                    let step = v["arguments"]["step"]
+                        .as_u64()
+                        .filter(|n| (1..=crate::agent::brief::PLAN_MAX_STEPS as u64).contains(n));
+                    let is_step = v["tool_name"].as_str().is_some_and(|n| {
+                        n.to_ascii_lowercase()
+                            .starts_with(crate::tool::step_done::NAME)
+                    });
+                    if let (true, Some(id), Some(step)) = (is_step, v["id"].as_str(), step) {
+                        open.insert(id.to_string(), (ordinal, step as usize));
+                    }
+                }
+                Some("tool_result") => {
+                    let Some((call, step)) =
+                        v["tool_call_id"].as_str().and_then(|id| open.remove(id))
+                    else {
+                        continue;
+                    };
+                    let what = match v["is_error"].as_bool() {
+                        Some(false) => {
+                            let count = log.accepted.entry(step).or_default();
+                            *count += 1;
+                            if *count == 1 {
+                                Disposition::Submitted
+                            } else {
+                                Disposition::Revised
+                            }
+                        }
+                        Some(true) => Disposition::Refused,
+                        None => continue,
+                    };
+                    log.calls.insert(call, (step, what));
+                }
+                _ => {}
+            }
+        }
+        log
+    }
+
+    fn revisions(&self, step: usize) -> usize {
+        self.accepted.get(&step).map_or(0, |n| n.saturating_sub(1))
+    }
+
+    /// The activity wording of a finished `step_done` call, when recorded.
+    fn head(&self, tool: Option<ToolKind>, call: Option<u32>) -> Option<String> {
+        if tool != Some(ToolKind::StepDone) {
+            return None;
+        }
+        let (step, what) = self.calls.get(&call?)?;
+        Some(match what {
+            Disposition::Submitted => format!("submitted step #{step}"),
+            Disposition::Revised => format!("revised step #{step}"),
+            Disposition::Refused => format!("step #{step} not accepted"),
+        })
+    }
+}
+
+fn revision_count(n: usize) -> String {
+    format!("{n} revision{}", if n == 1 { "" } else { "s" })
+}
 
 /// The Workflow tab for one agent directory: journal, transcript reply
 /// excerpts, `plan.json` and the submitted step headers. `who` is the
@@ -132,8 +233,11 @@ fn tool_event(
     ended: bool,
     num: Option<u32>,
     start_at: Option<u64>,
+    submissions: &Submissions,
 ) -> (String, LineKind) {
-    let head = tool_head(labels, tool, call);
+    let head = submissions
+        .head(tool, call)
+        .unwrap_or_else(|| tool_head(labels, tool, call));
     let ms = match (outcome, ms) {
         (None, None) if !ended => model_calls::live_marker(start_at).unwrap_or_else(|| "…".into()),
         _ => ms.map_or_else(|| "—".into(), |ms| model_calls::dur(Some(ms))),
@@ -161,6 +265,7 @@ fn activity_events(
     labels: &CommandLabels,
     session: &SessionLog,
     journal: &[TimelineLine],
+    submissions: &Submissions,
 ) -> Vec<Ev> {
     let mut evs: Vec<Ev> = Vec::new();
     let mut seq = 0usize;
@@ -221,6 +326,7 @@ fn activity_events(
                 calls.ended_any(),
                 Some(n),
                 t.start_at,
+                submissions,
             );
             push(t.start_at, kind, text, &mut evs, &mut seq);
         }
@@ -235,6 +341,7 @@ fn activity_events(
             calls.ended_any(),
             None,
             t.at,
+            submissions,
         );
         push(t.at, kind, text, &mut evs, &mut seq);
     }
@@ -351,6 +458,22 @@ fn render(
             p.steps.len()
         ));
     }
+    let submissions = Submissions::load(dir);
+    // A submitted step with no record behind it (old or partial log)
+    // makes every count a lower bound.
+    let partial = submitted.is_some_and(|mask| {
+        mask != 0
+            && (submissions.cut
+                || (0..16)
+                    .any(|i| mask & (1 << i) != 0 && !submissions.accepted.contains_key(&(i + 1))))
+    });
+    let revised: usize = plan.map_or(0, |p| {
+        (1..=p.steps.len()).map(|n| submissions.revisions(n)).sum()
+    });
+    if revised > 0 {
+        let bound = if partial { "at least " } else { "" };
+        header.push_str(&format!(" · {bound}{}", revision_count(revised)));
+    }
     header.push_str(" · ");
     header.push_str(&current_activity(calls, labels));
     out.push(l(Header, format!("  {header}")));
@@ -372,7 +495,14 @@ fn render(
                                 .to_string()
                         })
                         .unwrap_or_else(|_| "?".into());
-                    out.push(l(Body, format!("    ✓ {}. {text} · {at}", i + 1)));
+                    let revisions = match submissions.revisions(i + 1) {
+                        0 => String::new(),
+                        n => format!(" · {}", revision_count(n)),
+                    };
+                    out.push(l(
+                        Body,
+                        format!("    ✓ {}. {text} · {at}{revisions}", i + 1),
+                    ));
                 } else if !worker_ended && !current_shown {
                     current_shown = true;
                     out.push(l(Header, format!("    ▶ {}. {text}", i + 1)));
@@ -380,12 +510,18 @@ fn render(
                     out.push(l(Dim, format!("    ○ {}. {text}", i + 1)));
                 }
             }
+            if partial {
+                out.push(l(
+                    Dim,
+                    "  revision history incomplete: only recorded submissions are counted".into(),
+                ));
+            }
         }
         None => out.push(l(Dim, "  plan: none supplied with this dispatch".into())),
     }
 
     // ── the chronological activity log ──────────────────────────────
-    let events = activity_events(calls, labels, session, journal);
+    let events = activity_events(calls, labels, session, journal, &submissions);
     out.push(l(Section, "  activity".into()));
     if events.is_empty() {
         out.push(l(

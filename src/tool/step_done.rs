@@ -13,6 +13,42 @@ const SUMMARY_CHARS: usize = 2000;
 const LIST_ITEMS: usize = 12;
 const ITEM_CHARS: usize = 500;
 
+const SIBLING_FAILED: &str = "step not submitted: another tool call in the same response \
+failed, so nothing was recorded. Fix and check that work, then call step_done again, \
+preferably on its own.";
+
+/// Stands in for [`StepDoneTool`] when a sibling call of the batch failed.
+struct Refused;
+
+#[async_trait]
+impl Tool for Refused {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: NAME.into(),
+            description: String::new(),
+            parameters: json!({"type": "object"}),
+        }
+    }
+
+    async fn execute(&self, _args: Value, _ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+        Ok(ToolOutput {
+            content: SIBLING_FAILED.into(),
+            is_error: true,
+            images: Vec::new(),
+            metadata: None,
+        })
+    }
+}
+
+/// `registry` with `step_done` refusing in-band.
+pub(crate) fn refusing_registry(registry: &crate::tool::ToolRegistry) -> crate::tool::ToolRegistry {
+    let mut refusing = registry.clone();
+    refusing
+        .tools
+        .insert(NAME.into(), std::sync::Arc::new(Refused));
+    refusing
+}
+
 pub(crate) struct StepDoneTool {
     dir: PathBuf,
     timeline: TimelineWriter,
@@ -72,7 +108,7 @@ impl Tool for StepDoneTool {
             "items": {"type": "string", "minLength": 1, "maxLength": ITEM_CHARS}});
         ToolSpec {
             name: NAME.into(),
-            description: "Submit a completed dispatch step immediately. Submit the same step again to replace its delivery. Files and checks are optional notes, not paths to write or commands to run.".into(),
+            description: "Submit a completed dispatch step immediately. Submit the same step again to replace its delivery. Files and checks are optional notes, not paths to write or commands to run. It runs after the other calls of the same response and is refused if any of them fails.".into(),
             parameters: json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -152,4 +188,4 @@ impl Tool for StepDoneTool {
 }
 
 #[cfg(test)]
-pub(super) mod tests;
+pub(crate) mod tests;

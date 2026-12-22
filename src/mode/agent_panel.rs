@@ -779,15 +779,24 @@ pub(crate) fn brief_line(raw: &str) -> String {
     text
 }
 
-const ROUTE_COLUMNS: [&str; 8] = [
+/// Why a candidate ranks where it does.
+const ROUTE_COLUMNS: [&str; 7] = [
+    "#",
     "Candidate",
     "Success",
+    "Sample",
+    "Gate",
+    "Utility",
+    "Tag match",
+];
+/// What went into each utility; rows are matched by `#`.
+const COST_COLUMNS: [&str; 6] = [
+    "#",
+    "Model",
     "Est. cost",
     "Latency 1h/7d",
     "Penalty",
     "Idle (+bonus)",
-    "Tag match",
-    "Score",
 ];
 
 fn routing_lines(dir: &Path, content: Option<&str>) -> Vec<CardLine> {
@@ -901,11 +910,14 @@ fn routing_lines(dir: &Path, content: Option<&str>) -> Vec<CardLine> {
         .as_ref()
         .filter(|m| m["chosen"].is_string() && m["candidates"].is_array())
     {
-        out.extend(routing_evidence_lines(meta, retried));
+        out.extend(routing_evidence_lines(meta, retried, policy.as_deref()));
     } else if evidence.is_some() {
         out.push(dim("  archived routing evidence unreadable"));
     }
-    if out.iter().any(|l| l.text.contains("(n=")) {
+    if out
+        .iter()
+        .any(|l| l.text.contains("(n=") || (l.kind == RouteRow && l.text.contains(" n=")))
+    {
         out.extend([
             dim("  How to read the numbers: an estimate is a smoothed success guess from past dispatches, not a measured ratio;"),
             dim("  n = past outcomes it rests on (not retries or tokens); \"prior\" = the default guess used while n is 0."),
@@ -914,7 +926,49 @@ fn routing_lines(dir: &Path, content: Option<&str>) -> Vec<CardLine> {
     out
 }
 
-fn routing_evidence_lines(meta: &serde_json::Value, retried: bool) -> Vec<CardLine> {
+/// The rule that turned the recorded numbers into the recorded order.
+/// Only policies nanopi knows are described; the gate itself is the
+/// archived `close` flag, never recomputed from rounded numbers.
+fn routing_rule(policy: Option<&str>, candidates: &[serde_json::Value]) -> Option<String> {
+    use crate::config::WorkPreference as P;
+    use crate::worker_routing::{QUALIFIED_MIN_SUCCESS, RELIABILITY_GROUP_MARGIN as MARGIN};
+    let policy = policy?;
+    if policy == P::Auto.label() {
+        if !candidates.iter().any(|c| c["sample_kind"].is_string()) {
+            return Some("  Auto gate: no sample recorded; threshold unknown".into());
+        }
+        let samples: Option<Vec<f64>> = candidates.iter().map(|c| c["p"].as_f64()).collect();
+        let threshold = samples.map_or_else(
+            || "threshold not recorded".to_string(),
+            |p| {
+                let best = p.into_iter().fold(f64::NEG_INFINITY, f64::max);
+                format!(
+                    "best sample {best:.3}, threshold {:.3} (best − {MARGIN:.2})",
+                    best - MARGIN
+                )
+            },
+        );
+        Some(format!(
+            "  Auto gate: {threshold}; utility ranks candidates inside it, the sample outside"
+        ))
+    } else if policy == P::HighQuality.label() {
+        Some(format!(
+            "  High Quality gate: success within {MARGIN:.2} of the best; inside it tag, then utility"
+        ))
+    } else if policy == P::Economy.label() {
+        Some(format!(
+            "  Economy: success ≥ {QUALIFIED_MIN_SUCCESS:.2} qualifies; utility ranks the qualified"
+        ))
+    } else {
+        None
+    }
+}
+
+fn routing_evidence_lines(
+    meta: &serde_json::Value,
+    retried: bool,
+    policy: Option<&str>,
+) -> Vec<CardLine> {
     use serde_json::Value;
     use LineKind::*;
     let line = |kind, text| CardLine { kind, text };
@@ -959,16 +1013,24 @@ fn routing_evidence_lines(meta: &serde_json::Value, retried: bool) -> Vec<CardLi
             _ => "  Candidates".into(),
         };
         out.push(line(Section, heading));
+        if let Some(rule) = routing_rule(policy, candidates) {
+            out.push(line(Body, rule));
+        }
     }
-    // One row per candidate: Candidate │ Success (layer + n) │ Est. cost │
-    // Latency 1h/7d │ Penalty │ Tag match │ Score (design §12.8). A column the
-    // archive does not carry (old archives, stats unavailable) reads "—".
-    for s in candidates {
+    use crate::config::WorkPreference as P;
+    let auto = policy == Some(P::Auto.label());
+    let gated = auto || policy == Some(P::HighQuality.label());
+    // Two compact rows per candidate, in the archived (policy) order. A
+    // field the archive does not carry reads "—".
+    let mut costs = Vec::new();
+    for (rank, s) in candidates.iter().enumerate() {
+        let rank = (rank + 1).to_string();
         let id = safe(&s["id"]);
+        let model = id.rsplit('/').next().unwrap_or_default().to_string();
         let candidate = if &s["id"] == chosen {
             format!("{id} [{label}]")
         } else {
-            id
+            id.clone()
         };
         let success = if outcomes_unavailable {
             s["mean"].as_f64().map_or_else(
@@ -978,12 +1040,40 @@ fn routing_evidence_lines(meta: &serde_json::Value, retried: bool) -> Vec<CardLi
         } else {
             match (s["mean"].as_f64(), s["n"].as_u64()) {
                 (Some(mean), Some(n)) if n > 0 => {
-                    format!("{mean:.3} (n={n}, {})", safe(&s["layer"]))
+                    let layer = match s["layer"].as_str() {
+                        Some("account/model/difficulty") => "a/m/d".to_string(),
+                        Some("model/difficulty") => "m/d".to_string(),
+                        Some("account/model") => "a/m".to_string(),
+                        _ => safe(&s["layer"]),
+                    };
+                    format!("{mean:.3} n={n} {layer}")
                 }
                 (Some(mean), _) => format!("prior {mean:.3}"),
                 _ => "—".to_string(),
             }
         };
+        let sample = match (s["p"].as_f64(), s["sample_kind"].as_str()) {
+            (Some(p), Some("exploration")) if auto => format!("{p:.3} explore"),
+            (Some(p), Some(_)) if auto => format!("{p:.3}"),
+            _ => "—".to_string(),
+        };
+        let gate = match s["close"].as_bool() {
+            Some(true) if gated => "in",
+            Some(false) if gated => "out",
+            _ => "—",
+        };
+        let utility = s["utility"]
+            .as_f64()
+            .map_or_else(|| "—".to_string(), |v| format!("{v:.3}"));
+        let tag = match (tagged, s["preferred"].as_bool()) {
+            (true, Some(true)) => "yes",
+            (true, Some(false)) => "no",
+            _ => "—",
+        };
+        out.push(line(
+            RouteRow,
+            [&rank, &candidate, &success, &sample, gate, &utility, tag].join("\t"),
+        ));
         // "unknown" only behind the explicit `cost_known: false` marker;
         // an old archive without the field keeps reading "—".
         let est_cost = s["est_cost"].as_f64().map_or_else(
@@ -1021,29 +1111,18 @@ fn routing_evidence_lines(meta: &serde_json::Value, retried: bool) -> Vec<CardLi
             (None, Some(bonus)) if bonus > 0.0 => format!("no history (+{bonus:.2})"),
             _ => "—".to_string(),
         };
-        let tag = match (tagged, s["preferred"].as_bool()) {
-            (true, Some(true)) => "yes",
-            (true, Some(false)) => "no",
-            _ => "—",
-        };
-        let score = s["utility"]
-            .as_f64()
-            .map(|v| format!("{v:.3}"))
-            .unwrap_or_else(|| "—".to_string());
-        out.push(line(
-            RouteRow,
-            [
-                candidate,
-                success,
-                est_cost,
-                latency,
-                penalty,
-                idle,
-                tag.to_string(),
-                score,
-            ]
-            .join("\t"),
+        costs.push(line(
+            RouteCostRow,
+            [rank, model, est_cost, latency, penalty, idle].join("\t"),
         ));
+    }
+    if !costs.is_empty() {
+        out.push(line(
+            Dim,
+            "  # = policy order · data: a/m/d account/model/difficulty, m/d, a/m".into(),
+        ));
+        out.push(line(Section, "  Cost and latency".into()));
+        out.extend(costs);
     }
     out
 }
@@ -1211,10 +1290,15 @@ pub fn wrap(text: &str, width: usize) -> Vec<String> {
 }
 
 /// If the columns cannot fit without clipping, draw labelled rows instead.
-fn routing_table(lines: &[CardLine], width: usize) -> Option<[usize; ROUTE_COLUMNS.len()]> {
+fn routing_table(
+    lines: &[CardLine],
+    kind: LineKind,
+    columns: &[&str],
+    width: usize,
+) -> Option<Vec<usize>> {
     use unicode_width::UnicodeWidthStr;
-    let mut widths = ROUTE_COLUMNS.map(UnicodeWidthStr::width);
-    for row in lines.iter().filter(|l| l.kind == LineKind::RouteRow) {
+    let mut widths: Vec<usize> = columns.iter().map(|c| c.width()).collect();
+    for row in lines.iter().filter(|l| l.kind == kind) {
         for (w, cell) in widths.iter_mut().zip(row.text.split('\t')) {
             *w = (*w).max(cell.width());
         }
@@ -1235,7 +1319,7 @@ fn style_of(kind: LineKind, state: AgentState) -> Style {
     match kind {
         LineKind::Header => Style::default().fg(Color::Cyan),
         LineKind::Section => Style::default().fg(SECTION),
-        LineKind::Body | LineKind::RouteRow => Style::default(),
+        LineKind::Body | LineKind::RouteRow | LineKind::RouteCostRow => Style::default(),
         LineKind::Dim => Style::default().fg(Color::DarkGray),
         LineKind::Error => Style::default().fg(match state {
             AgentState::Failed => Color::Red,
@@ -1418,8 +1502,15 @@ pub fn draw_panel(buf: &mut Buffer, area: Rect, v: &PanelView, now: Instant, ctx
                 rows.push(tag_chip_line(piece, kind, v.state, width));
             }
         };
-        let table = routing_table(&v.lines, width);
-        let mut table_started = false;
+        let tables = [
+            (LineKind::RouteRow, ROUTE_COLUMNS.as_slice()),
+            (LineKind::RouteCostRow, COST_COLUMNS.as_slice()),
+        ]
+        .map(|(kind, columns)| {
+            let widths = routing_table(&v.lines, kind, columns, width);
+            (kind, columns, widths)
+        });
+        let mut started = [false; 2];
         // Live durations: the build writes "\u{2}live=<unix ms>" markers; they
         // are substituted here, BEFORE wrapping, so the STX byte never reaches
         // the renderer (see model_calls::render_live). Lines without a marker
@@ -1434,25 +1525,29 @@ pub fn draw_panel(buf: &mut Buffer, area: Rect, v: &PanelView, now: Instant, ctx
             });
         for (i, l) in v.lines.iter().enumerate() {
             let text: &str = live.as_ref().map_or(&l.text, |v| &v[i]);
-            if l.kind != LineKind::RouteRow {
+            let Some(t) = tables.iter().position(|(kind, ..)| *kind == l.kind) else {
                 push(text, l.kind);
-            } else if let Some(widths) = &table {
-                if !table_started {
+                continue;
+            };
+            let (_, columns, widths) = &tables[t];
+            if let Some(widths) = widths {
+                if !started[t] {
                     push(
-                        &routing_table_row(ROUTE_COLUMNS.into_iter(), widths),
+                        &routing_table_row(columns.iter().copied(), widths),
                         LineKind::Dim,
                     );
-                    table_started = true;
+                    started[t] = true;
                 }
                 push(&routing_table_row(l.text.split('\t'), widths), l.kind);
             } else {
-                // Columns that only repeat the row's identity stay hidden
-                // when empty; every measured column always shows.
-                const HIDE_EMPTY: [usize; 1] = [6];
-                for (i, (label, cell)) in ROUTE_COLUMNS.iter().zip(l.text.split('\t')).enumerate() {
-                    if i == 0 {
-                        push(&format!("  {cell}"), LineKind::Section);
-                    } else if !HIDE_EMPTY.contains(&i) || cell != "—" {
+                let mut cells = l.text.split('\t');
+                let rank = cells.next().unwrap_or_default();
+                let name = cells.next().unwrap_or_default();
+                push(&format!("  {rank}. {name}"), LineKind::Section);
+                for (label, cell) in columns.iter().skip(2).zip(cells) {
+                    // Columns that only some policies or tasks fill stay
+                    // hidden when empty; measured columns always show.
+                    if !matches!(*label, "Sample" | "Gate" | "Tag match") || cell != "—" {
                         push(&format!("    {label}: {cell}"), l.kind);
                     }
                 }
