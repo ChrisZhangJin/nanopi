@@ -1,7 +1,7 @@
 use super::*;
 
 /// A plugin name no other load in this process will use — see the
-/// same helper in `tests/wasm_plugin_integration.rs`. The
+/// same helper in `tests/it/wasm_plugin_integration.rs`. The
 /// live-instance table in `crate::wasm::generation` is keyed by
 /// plugin name, and these tests load real components in parallel.
 fn unique_plugin_name() -> Arc<str> {

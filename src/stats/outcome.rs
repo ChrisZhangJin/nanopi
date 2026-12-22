@@ -180,7 +180,7 @@ pub enum OutcomeIdentity {
     /// A concrete account and model.
     Known,
     /// A fixture identity the integration tests dispatch to
-    /// (`tests/agent_spawn.rs`); proven to have leaked into a real store.
+    /// (`tests/it/agent_spawn.rs`); proven to have leaked into a real store.
     Test,
     /// The account or model is missing (`""` / `(inherit)`). Source not
     /// established: NOT assumed to be test data, only not attributable.

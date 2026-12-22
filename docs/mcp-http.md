@@ -258,7 +258,7 @@ OAuth is out of scope. Static headers only.
 ## Verification
 
 - Unit/integration tests against a hand-rolled local HTTP server (as
-  `tests/print_mode_e2e.rs` does — no new dependency), covering JSON responses,
+  `tests/it/print_mode_e2e.rs` does — no new dependency), covering JSON responses,
   SSE responses, a notification `202`, `400`/`404`/`401`, a redirect, a stream
   that closes before the matching id, and a server request on the stream.
 - Windows: the transport is plain `reqwest`, so it must compile and run on
@@ -273,12 +273,12 @@ OAuth is out of scope. Static headers only.
   exited with one `DELETE`, after which a `POST` on that session id was `404`; the
   same through a dispatched agent (one session, held by the parent); and the TUI
   (orchestrator off) showed the 23 tools with the masked URL and `DELETE`d on quit.
-- **Exit paths** (`tests/mcp_agent_e2e.rs`, a fake HTTP server): the `DELETE` is
+- **Exit paths** (`tests/it/mcp_agent_e2e.rs`, a fake HTTP server): the `DELETE` is
   asserted for the end of a `-p` run, for SIGTERM (via `McpManager::kill_now`) and
   for Ctrl-C/SIGINT. The TUI's quit path is the same `McpManager::shutdown` and was
   checked live, not by a test. SIGTERM and SIGHUP to the *TUI* are turned into the
   same quit as `/quit` (`mode/exit_signal.rs`, exit 143 / 129), so they `DELETE`
-  through `McpManager::shutdown` too; `tests/tui_signal_e2e.rs` runs the real
+  through `McpManager::shutdown` too; `tests/it/tui_signal_e2e.rs` runs the real
   binary on a pty and asserts the `DELETE`, no stdio server left, the terminal
   restored and the exit codes. Only SIGKILL still leaves the session to expire.
 

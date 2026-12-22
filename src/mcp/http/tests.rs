@@ -1,5 +1,5 @@
 //! Tests against a hand-rolled HTTP server on a loopback socket, in the
-//! manner of `tests/print_mode_e2e.rs`: no HTTP crate, so what the
+//! manner of `tests/it/print_mode_e2e.rs`: no HTTP crate, so what the
 //! transport does is judged against bytes written by hand, not against
 //! another library's idea of a response.
 //!
