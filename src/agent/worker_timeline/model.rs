@@ -705,10 +705,3 @@ pub fn anchor_now() -> Option<u64> {
         None
     }
 }
-
-/// Unix milliseconds, for display and ordering across reopens.
-pub fn at_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-}

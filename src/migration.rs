@@ -442,5 +442,91 @@ pub(crate) fn publish(path: &Path, body: &str, replace: bool) -> io::Result<()> 
     result
 }
 
+/// Which step of [`edit_toml_held`] failed; callers map each to their own
+/// user-visible message.
+#[derive(Debug)]
+pub(crate) enum EditFail {
+    Lock,
+    Inspect,
+    NotRegular,
+    Read(io::Error),
+    Parse,
+    Backup,
+    Save,
+}
+
+/// Which text a validation callback is looking at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Checked {
+    /// The file as read, before the edit.
+    Original,
+    /// The edited document, before it replaces the file.
+    Edited,
+}
+
+/// Knobs for [`edit_toml_locked`] / [`edit_toml_held`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct EditPolicy {
+    /// Keep a backup of the previous body before replacing an existing file.
+    pub backup: bool,
+    /// Leave the file alone when the edit changed nothing.
+    pub skip_unchanged: bool,
+}
+
+/// Edit a TOML file under the accounts write lock: take the lock, then
+/// [`edit_toml_held`]. `home` must already exist.
+pub(crate) fn edit_toml_locked<T>(
+    home: &Path,
+    path: &Path,
+    policy: EditPolicy,
+    fail: impl Fn(EditFail) -> String,
+    check: impl Fn(&str, Checked) -> Result<(), String>,
+    edit: impl FnOnce(&mut DocumentMut) -> Result<T, String>,
+) -> Result<T, String> {
+    let lock = lock_accounts(home).map_err(|_| fail(EditFail::Lock))?;
+    edit_toml_held(&lock, path, policy, fail, check, edit)
+}
+
+/// The shared write-safety envelope for config-like TOML files: refuse a
+/// symlink or non-regular target, read, validate, edit with `toml_edit`
+/// (comments survive), re-validate the result, optionally back up the old
+/// body, then publish atomically (temp file + rename). A missing file is
+/// edited as an empty document. `_lock` proves the caller holds the
+/// accounts lock, so callers that already hold it (a sweep over many
+/// profiles) do not take it twice.
+pub(crate) fn edit_toml_held<T>(
+    _lock: &File,
+    path: &Path,
+    policy: EditPolicy,
+    fail: impl Fn(EditFail) -> String,
+    check: impl Fn(&str, Checked) -> Result<(), String>,
+    edit: impl FnOnce(&mut DocumentMut) -> Result<T, String>,
+) -> Result<T, String> {
+    let original = match path.symlink_metadata() {
+        Ok(meta) if meta.is_file() => {
+            Some(fs::read_to_string(path).map_err(|e| fail(EditFail::Read(e)))?)
+        }
+        Ok(_) => return Err(fail(EditFail::NotRegular)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(_) => return Err(fail(EditFail::Inspect)),
+    };
+    let text = original.as_deref().unwrap_or("");
+    check(text, Checked::Original)?;
+    let mut doc = text
+        .parse::<DocumentMut>()
+        .map_err(|_| fail(EditFail::Parse))?;
+    let result = edit(&mut doc)?;
+    let updated = doc.to_string();
+    if policy.skip_unchanged && updated == text {
+        return Ok(result);
+    }
+    check(&updated, Checked::Edited)?;
+    if let (true, Some(body)) = (policy.backup, &original) {
+        backup_preserving_existing(path, body).map_err(|_| fail(EditFail::Backup))?;
+    }
+    publish(path, &updated, true).map_err(|_| fail(EditFail::Save))?;
+    Ok(result)
+}
+
 #[cfg(test)]
 mod tests;

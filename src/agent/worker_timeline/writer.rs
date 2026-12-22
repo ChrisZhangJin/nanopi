@@ -44,7 +44,7 @@ impl Inner {
             v: VERSION,
             seq: self.seq.fetch_add(1, Ordering::Relaxed),
             proc: self.proc,
-            at: at_now(),
+            at: crate::util::time::now_millis(),
             mono: mono_now(),
             k,
             step: None,

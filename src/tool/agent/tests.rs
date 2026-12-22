@@ -389,6 +389,20 @@ fn cap_report_truncates_at_8kb_with_path_note() {
     assert!(capped.contains("/tmp/agents/run/a1/report.md"));
 }
 
+/// A multibyte character straddling the cap is dropped whole instead of
+/// panicking, and a cap inside the very first character yields just the note.
+#[test]
+fn cap_report_cuts_multibyte_text_on_a_char_boundary() {
+    let path = Path::new("/tmp/agents/run/a1/report.md");
+    // 3-byte chars: 8192 is not a multiple of 3, so the cap lands mid-char.
+    let text = "你".repeat(PARENT_REPORT_CAP);
+    let capped = cap_report(text, path);
+    let body = capped.split("\n…(report truncated").next().unwrap();
+    assert!(body.len() <= PARENT_REPORT_CAP && body.chars().all(|c| c == '你'));
+    assert_eq!(body.len() % 3, 0);
+    assert!(capped.contains("report truncated"));
+}
+
 /// A stopped or failed worker with no report of its own still gets the
 /// submitted steps, its state and k/N; the parent's cap still applies.
 #[test]

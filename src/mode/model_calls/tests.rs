@@ -1,6 +1,7 @@
 use super::*;
 use crate::agent::brief::{DispatchPlan, EstimatedCalls};
-use crate::agent::worker_timeline::{at_now, Fields, Ids};
+use crate::agent::worker_timeline::{Fields, Ids};
+use crate::util::time::now_millis;
 
 fn render(
     calls: &ModelCalls,
@@ -109,7 +110,7 @@ fn text(lines: &[CardLine]) -> String {
             l.text[at..at + digits].parse::<u64>().ok()
         })
         .max()
-        .map_or_else(at_now, |start| start + 60_000);
+        .map_or_else(now_millis, |start| start + 60_000);
     lines
         .iter()
         .map(|l| super::render_live(&l.text, now))

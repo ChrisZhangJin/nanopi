@@ -219,10 +219,7 @@ pub(crate) fn cap_report(text: String, report_path: &Path) -> String {
     if text.len() <= PARENT_REPORT_CAP {
         return text;
     }
-    let mut cut = PARENT_REPORT_CAP;
-    while !text.is_char_boundary(cut) {
-        cut -= 1;
-    }
+    let cut = crate::util::text::floor_char_boundary(&text, PARENT_REPORT_CAP);
     let mut capped = text;
     capped.truncate(cut);
     capped.push_str(&format!(

@@ -449,12 +449,6 @@ pub(super) fn transient_category(kind: ErrorKind) -> String {
     .into()
 }
 
-pub(super) fn now_millis() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-}
-
 pub(super) fn transient(kind: ErrorKind) -> bool {
     matches!(
         kind,

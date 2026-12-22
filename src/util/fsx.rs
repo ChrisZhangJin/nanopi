@@ -31,6 +31,12 @@ pub fn create_private_dir(dir: &Path) -> std::io::Result<()> {
 }
 
 fn temp_beside(path: &Path) -> PathBuf {
+    temp_beside_tagged(path, "nanopi")
+}
+
+/// Unique hidden temp name next to `path`: `.<name>.<tag>-<pid>-<nanos>.tmp`.
+/// Same directory, so a rename onto `path` stays on one filesystem.
+pub(crate) fn temp_beside_tagged(path: &Path, tag: &str) -> PathBuf {
     let dir = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -43,7 +49,7 @@ fn temp_beside(path: &Path) -> PathBuf {
         .duration_since(SystemTime::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    dir.join(format!(".{name}.nanopi-{}-{nanos}.tmp", std::process::id()))
+    dir.join(format!(".{name}.{tag}-{}-{nanos}.tmp", std::process::id()))
 }
 
 fn replace(path: &Path, bytes: &[u8], private: Option<u32>) -> std::io::Result<()> {

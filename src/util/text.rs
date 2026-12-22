@@ -10,6 +10,20 @@ pub fn clip(s: &str, max: usize) -> String {
     out
 }
 
+/// The largest index `<= max` that is a UTF-8 char boundary of `s`
+/// (`s.len()` when `max` is past the end). Safe to slice or truncate at;
+/// 0 when `max` falls inside the first character.
+pub fn floor_char_boundary(s: &str, max: usize) -> usize {
+    if max >= s.len() {
+        return s.len();
+    }
+    let mut cut = max;
+    while cut > 0 && !s.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    cut
+}
+
 /// Runs of whitespace (newlines included) collapsed to single spaces.
 pub fn collapse_ws(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")

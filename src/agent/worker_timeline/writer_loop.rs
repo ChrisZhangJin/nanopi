@@ -343,7 +343,7 @@ pub(super) fn publish_live(inner: &Arc<Inner>, track: &LiveTrack, _changed: bool
         v: VERSION,
         proc: inner.proc,
         seq: inner.seq.load(Ordering::Relaxed),
-        at: at_now(),
+        at: crate::util::time::now_millis(),
         mono: mono_now(),
         dispatch: track.dispatch,
         attempt: track.attempt,

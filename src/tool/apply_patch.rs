@@ -378,22 +378,7 @@ struct Staged {
 fn stage_one(planned: &PlannedFile) -> Result<Staged, String> {
     use std::io::Write;
     let target = planned.resolved.clone();
-    let dir = target
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| std::path::Path::new("."));
-    let name = target
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "file".into());
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::SystemTime::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let temp = dir.join(format!(
-        ".{name}.nanopi-patch-{}-{nanos}.tmp",
-        std::process::id()
-    ));
+    let temp = crate::util::fsx::temp_beside_tagged(&target, "nanopi-patch");
 
     let original = match std::fs::read(&target) {
         Ok(bytes) => Some(bytes),
@@ -403,25 +388,7 @@ fn stage_one(planned: &PlannedFile) -> Result<Staged, String> {
     // §5: same write path as edit/write — refuse a symlink target and
     // a multiply-linked target (the same inode may be reachable from
     // outside cwd under another name).
-    if let Ok(meta) = std::fs::symlink_metadata(&target) {
-        if meta.file_type().is_symlink() {
-            return Err(format!(
-                "refusing to patch {}: target is a symlink",
-                target.display()
-            ));
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            if meta.nlink() > 1 {
-                return Err(format!(
-                    "cannot patch {}: refusing a file with multiple hard links: \
-                     the same inode is reachable from outside the working directory",
-                    target.display()
-                ));
-            }
-        }
-    }
+    crate::tool::file_state::refuse_unsafe_target(&target, "patch")?;
     // An add must not clobber a file that appeared between validation
     // and staging; an update/delete must have something to replace.
     match (&planned.op, &original) {

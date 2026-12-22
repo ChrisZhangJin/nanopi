@@ -943,3 +943,37 @@ fn default_profile_is_swept_but_legacy_bare_model_stays() {
     );
     assert!(!notes.iter().any(|n| n.starts_with("old:")), "{notes:?}");
 }
+
+/// The sweep goes through the shared edit envelope: a profile config that
+/// is a symlink is refused and the link target is left untouched.
+#[cfg(unix)]
+#[test]
+fn sweep_refuses_a_symlinked_profile_config() {
+    let dir = link_home();
+    let h = dir.path();
+    let path = config_path_in(h, "work");
+    let real = h.join("real-work.toml");
+    std::fs::rename(&path, &real).unwrap();
+    std::os::unix::fs::symlink(&real, &path).unwrap();
+    let before = std::fs::read_to_string(&real).unwrap();
+    let err = link::sweep_all_in(h, "office", "lead").unwrap_err();
+    assert!(err.contains("regular file, not a symlink"), "{err}");
+    assert_eq!(std::fs::read_to_string(&real).unwrap(), before);
+    assert!(path.symlink_metadata().unwrap().file_type().is_symlink());
+}
+
+/// A sweep publishes atomically: no temp or backup files are left behind.
+#[test]
+fn sweep_leaves_no_temp_or_backup_files() {
+    let dir = link_home();
+    let h = dir.path();
+    link::sweep_all_in(h, "office", "lead").unwrap();
+    let dir_of = config_path_in(h, "work").parent().unwrap().to_path_buf();
+    let stray: Vec<_> = std::fs::read_dir(dir_of)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with(".tmp") || n.ends_with(".bak"))
+        .collect();
+    assert!(stray.is_empty(), "{stray:?}");
+}

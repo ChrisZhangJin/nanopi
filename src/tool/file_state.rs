@@ -189,31 +189,47 @@ pub(crate) fn check_version(path: &Path, expected: &str) -> Result<(), String> {
 
 pub use crate::util::fsx::atomic_write;
 
+/// Refuse to replace `path` when it is a symlink (a symlink here means
+/// something swapped it in) or a multiply-linked file (the same inode is
+/// reachable from outside the working directory). A missing target is
+/// fine. `verb` ("write", "patch") names the operation in the error.
+pub(crate) fn refuse_unsafe_target(path: &Path, verb: &str) -> Result<(), String> {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return Ok(());
+    };
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "refusing to {verb} {}: target is a symlink",
+            path.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() > 1 {
+            // Keep each caller's historical wording.
+            let refusing = if verb == "patch" {
+                "refusing a file".to_string()
+            } else {
+                format!("refusing to {verb} a file")
+            };
+            return Err(format!(
+                "cannot {verb} {}: {refusing} with multiple hard links: \
+                 the same inode is reachable from outside the working directory",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Shared safe-write path for `edit` and `write`: stale check, refuse a
 /// symlink (rename would replace it rather than follow it, but a symlink
 /// here means something swapped it in) and a multiply-linked target, then
 /// write atomically and refresh the stamp.
 pub fn guarded_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     global().check(path)?;
-    if let Ok(meta) = std::fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
-            return Err(format!(
-                "refusing to write {}: target is a symlink",
-                path.display()
-            ));
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            if meta.nlink() > 1 {
-                return Err(format!(
-                    "cannot write {}: refusing to write a file with multiple hard links: \
-                     the same inode is reachable from outside the working directory",
-                    path.display()
-                ));
-            }
-        }
-    }
+    refuse_unsafe_target(path, "write")?;
     atomic_write(path, bytes).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
     global().update(path);
     Ok(())

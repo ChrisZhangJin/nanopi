@@ -68,37 +68,39 @@ pub(crate) fn ordered_catalogue(
 pub(super) fn edit_routing_profile<T>(
     home: &Path,
     path: &Path,
-    edit: impl FnOnce(&crate::config::Config, &mut toml_edit::DocumentMut) -> Result<T, String>,
+    edit: impl FnOnce(&mut toml_edit::DocumentMut) -> Result<T, String>,
 ) -> Result<T, String> {
+    use crate::migration::{Checked, EditFail};
     std::fs::create_dir_all(home).map_err(|_| "Cannot create the nanopi directory")?;
-    let _lock =
-        crate::migration::lock_accounts(home).map_err(|_| "Cannot lock the active profile")?;
-    let original = match path.symlink_metadata() {
-        Ok(m) if m.is_file() => {
-            Some(std::fs::read_to_string(path).map_err(|_| "Cannot read active profile")?)
-        }
-        Ok(_) => return Err("Active profile must be a regular file, not a symlink".into()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(_) => return Err("Cannot inspect active profile".into()),
-    };
-    let text = original.as_deref().unwrap_or("");
-    let cfg = toml::from_str(text).map_err(|_| "Invalid active profile TOML")?;
-    let mut doc = text
-        .parse::<toml_edit::DocumentMut>()
-        .map_err(|_| "Invalid active profile TOML")?;
-    let result = edit(&cfg, &mut doc)?;
-    let updated = doc.to_string();
-    if updated == text {
-        return Ok(result);
-    }
-    toml::from_str::<crate::config::Config>(&updated)
-        .map_err(|_| "Invalid routing configuration")?;
-    if let Some(original) = original {
-        crate::migration::backup_preserving_existing(path, &original)
-            .map_err(|_| "Cannot back up active profile")?;
-    }
-    crate::migration::publish(path, &updated, true).map_err(|_| "Cannot save active profile")?;
-    Ok(result)
+    crate::migration::edit_toml_locked(
+        home,
+        path,
+        crate::migration::EditPolicy {
+            backup: true,
+            skip_unchanged: true,
+        },
+        |step| {
+            match step {
+                EditFail::Lock => "Cannot lock the active profile",
+                EditFail::Inspect => "Cannot inspect active profile",
+                EditFail::NotRegular => "Active profile must be a regular file, not a symlink",
+                EditFail::Read(_) => "Cannot read active profile",
+                EditFail::Parse => "Invalid active profile TOML",
+                EditFail::Backup => "Cannot back up active profile",
+                EditFail::Save => "Cannot save active profile",
+            }
+            .into()
+        },
+        |text, which| match which {
+            Checked::Original => toml::from_str::<crate::config::Config>(text)
+                .map(drop)
+                .map_err(|_| "Invalid active profile TOML".into()),
+            Checked::Edited => toml::from_str::<crate::config::Config>(text)
+                .map(drop)
+                .map_err(|_| "Invalid routing configuration".into()),
+        },
+        edit,
+    )
 }
 
 pub(super) fn routing_table<'a>(
@@ -118,13 +120,15 @@ pub(super) fn set_routing_key(
     key: &str,
     mut value: toml_edit::Item,
 ) {
-    if let (Some(old), Some(new)) = (
-        table.get(key).and_then(toml_edit::Item::as_value),
-        value.as_value_mut(),
-    ) {
+    preserve_decor(table.get(key), &mut value);
+    table.insert(key, value);
+}
+
+/// Carry the old value's comments/whitespace over to its replacement.
+fn preserve_decor(old: Option<&toml_edit::Item>, new: &mut toml_edit::Item) {
+    if let (Some(old), Some(new)) = (old.and_then(toml_edit::Item::as_value), new.as_value_mut()) {
         *new.decor_mut() = old.decor().clone();
     }
-    table.insert(key, value);
 }
 
 pub(crate) fn save_profile_setup(
@@ -133,7 +137,7 @@ pub(crate) fn save_profile_setup(
     a: &ProfileAnswers,
 ) -> Result<(), String> {
     use toml_edit::{value, Array};
-    edit_routing_profile(home, path, |_, doc| {
+    edit_routing_profile(home, path, |doc| {
         let orch = routing_table(doc, "orchestrator")?;
         if let Some(model) = &a.model {
             set_routing_key(orch, "model", value(model));
@@ -147,14 +151,7 @@ pub(crate) fn save_profile_setup(
                 let rules = disabled.iter().map(String::as_str).collect::<Array>();
                 // Top-level keys must precede tables in TOML.
                 let mut item = value(rules);
-                if let Some(old) = doc
-                    .get("disabled_models")
-                    .and_then(toml_edit::Item::as_value)
-                {
-                    if let Some(new) = item.as_value_mut() {
-                        *new.decor_mut() = old.decor().clone();
-                    }
-                }
+                preserve_decor(doc.get("disabled_models"), &mut item);
                 doc.insert("disabled_models", item);
             }
         }

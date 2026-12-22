@@ -1227,35 +1227,36 @@ impl AccountStore {
         edit: impl FnOnce(&mut toml_edit::DocumentMut) -> Result<Vec<PathBuf>, String>,
     ) -> Result<(), String> {
         crate::profile::create_private_dir(home).map_err(|_| "cannot create nanopi home")?;
-        let _lock =
-            crate::migration::lock_accounts(home).map_err(|_| "cannot lock accounts.toml")?;
-        let path = home.join(FILE_NAME);
-        let original = match path.symlink_metadata() {
-            Ok(meta) if meta.is_file() => {
-                Some(std::fs::read_to_string(&path).map_err(|_| "cannot read accounts.toml")?)
-            }
-            Ok(_) => return Err("accounts.toml must be a regular file, not a symlink".into()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(_) => return Err("cannot inspect accounts.toml".into()),
-        };
-        let body = original.as_deref().unwrap_or("");
-        Self::parse_file(body)?;
-        let mut doc = body
-            .parse::<toml_edit::DocumentMut>()
-            .map_err(|_| "invalid accounts.toml")?;
-        let key_paths = edit(&mut doc)?;
-        let result = (|| {
-            let text = doc.to_string();
-            Self::parse_file(&text)?;
-            if let Some(body) = original {
-                crate::migration::backup_preserving_existing(&path, &body)
-                    .map_err(|_| "cannot back up accounts.toml")?;
-            }
-            crate::migration::publish(&path, &text, true)
-                .map_err(|_| "cannot save accounts.toml".into())
-        })();
+        use crate::migration::EditFail;
+        // Key files the edit wrote; removed again if the publish fails.
+        let key_files = std::cell::RefCell::new(Vec::<PathBuf>::new());
+        let result = crate::migration::edit_toml_locked(
+            home,
+            &home.join(FILE_NAME),
+            crate::migration::EditPolicy {
+                backup: true,
+                skip_unchanged: false,
+            },
+            |step| {
+                match step {
+                    EditFail::Lock => "cannot lock accounts.toml",
+                    EditFail::Inspect => "cannot inspect accounts.toml",
+                    EditFail::NotRegular => "accounts.toml must be a regular file, not a symlink",
+                    EditFail::Read(_) => "cannot read accounts.toml",
+                    EditFail::Parse => "invalid accounts.toml",
+                    EditFail::Backup => "cannot back up accounts.toml",
+                    EditFail::Save => "cannot save accounts.toml",
+                }
+                .into()
+            },
+            |text, _| Self::parse_file(text).map(drop),
+            |doc| {
+                *key_files.borrow_mut() = edit(doc)?;
+                Ok(())
+            },
+        );
         if result.is_err() {
-            for path in key_paths {
+            for path in key_files.into_inner() {
                 let _ = std::fs::remove_file(path);
             }
         }

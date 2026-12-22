@@ -706,11 +706,7 @@ fn cap_preview(text: &str, max_bytes: usize, max_lines: usize) -> String {
         text.to_owned()
     };
     if out.len() > max_bytes {
-        let mut end = max_bytes;
-        while end > 0 && !out.is_char_boundary(end) {
-            end -= 1;
-        }
-        out.truncate(end);
+        out.truncate(crate::util::text::floor_char_boundary(&out, max_bytes));
     }
     out
 }

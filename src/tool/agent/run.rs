@@ -647,7 +647,7 @@ pub(super) async fn attempt_loop(
             &dir,
             &crate::agent::worker_events::Event {
                 diag: Default::default(),
-                at: now_millis(),
+                at: crate::util::time::now_millis(),
                 kind,
                 category: None,
                 count: None,
@@ -815,7 +815,7 @@ pub(super) async fn attempt_loop(
                     &dir,
                     &crate::agent::worker_events::Event {
                         diag: failure_diag(&out),
-                        at: now_millis(),
+                        at: crate::util::time::now_millis(),
                         kind: crate::agent::worker_events::Kind::ProviderFailure,
                         category: Some(category),
                         count: Some(auto_continues),
@@ -827,7 +827,7 @@ pub(super) async fn attempt_loop(
                     &dir,
                     &crate::agent::worker_events::Event {
                         diag: Default::default(),
-                        at: now_millis(),
+                        at: crate::util::time::now_millis(),
                         kind: crate::agent::worker_events::Kind::AutoContinue,
                         category: None,
                         count: Some(auto_continues),
@@ -964,7 +964,7 @@ pub(super) async fn finalize_run(
                     &dir,
                     &crate::agent::worker_events::Event {
                         diag: failure_diag(&out),
-                        at: now_millis(),
+                        at: crate::util::time::now_millis(),
                         kind: crate::agent::worker_events::Kind::ProviderFailure,
                         category: Some(crate::agent::worker_events::sanitize_category(
                             &transient_category(kind),
@@ -989,7 +989,7 @@ pub(super) async fn finalize_run(
             &dir,
             &crate::agent::worker_events::Event {
                 diag: Default::default(),
-                at: now_millis(),
+                at: crate::util::time::now_millis(),
                 kind: crate::agent::worker_events::Kind::Recovered,
                 category: None,
                 count: Some(auto_continues),

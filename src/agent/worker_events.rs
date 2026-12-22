@@ -176,9 +176,7 @@ pub fn record_retry_wait(
     let Some(dir) = std::env::var_os(DIR_ENV).map(std::path::PathBuf::from) else {
         return;
     };
-    let at = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    let at = crate::util::time::now_millis();
     // Attach to the latest attempt marker; a bounded tail keeps this O(1)-ish.
     let attempt = tail(&dir, 32)
         .iter()

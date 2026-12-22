@@ -368,10 +368,7 @@ fn truncate_response(text: &str) -> (String, bool) {
     if text.len() <= MESSAGE_END_RESPONSE_MAX_BYTES {
         return (text.to_string(), false);
     }
-    let mut cut = MESSAGE_END_RESPONSE_MAX_BYTES;
-    while cut > 0 && !text.is_char_boundary(cut) {
-        cut -= 1;
-    }
+    let cut = crate::util::text::floor_char_boundary(text, MESSAGE_END_RESPONSE_MAX_BYTES);
     let mut out = String::with_capacity(cut + 64);
     out.push_str(&text[..cut]);
     out.push_str(&format!(

@@ -96,6 +96,7 @@ pub mod link {
     /// the file byte-for-byte and the result is parsed back before it is
     /// written, so a half-written config can never replace it.
     fn sweep_off_models_in(
+        lock: &std::fs::File,
         home: &Path,
         name: &str,
         matches: impl Fn(&str, &str) -> bool,
@@ -104,63 +105,80 @@ pub mod link {
             return Ok(None);
         }
         let path = crate::profile::config_path_in(home, name);
-        let original = match std::fs::read_to_string(&path) {
-            Ok(body) => body,
-            // `default` with no config.toml: built-in defaults, nothing to sweep.
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+        use crate::migration::{Checked, EditFail};
+        let shown = path.display().to_string();
+        // No backup here: the sweep runs once per profile on every
+        // switch-off, so backups would pile up. The envelope still refuses
+        // symlinks, re-validates the edit and publishes atomically.
+        let policy = crate::migration::EditPolicy {
+            backup: false,
+            skip_unchanged: true,
         };
-        let mut doc = original
-            .parse::<toml_edit::DocumentMut>()
-            .map_err(|_| format!("invalid TOML in {}", path.display()))?;
-        let mut swept = Swept::default();
-        let mut changed = false;
-        let hit = |s: &str| {
-            s.parse::<crate::account::ModelRef>()
-                .is_ok_and(|r| matches(r.account_or(""), r.model()))
-        };
-        let clear_str_key = |table: &mut dyn toml_edit::TableLike, key: &str, flag: &mut bool| {
-            let matched = table
-                .get(key)
-                .and_then(toml_edit::Item::as_value)
-                .and_then(toml_edit::Value::as_str)
-                .is_some_and(hit);
-            if matched {
-                table.remove(key);
-                *flag = true;
-            }
-            matched
-        };
-        if let Some(orch) = doc
-            .get_mut("orchestrator")
-            .and_then(toml_edit::Item::as_table_like_mut)
-        {
-            changed |= clear_str_key(orch, "model", &mut swept.orchestrator_cleared);
-        }
-        if let Some(workers) = doc
-            .get_mut("workers")
-            .and_then(toml_edit::Item::as_table_like_mut)
-        {
-            changed |= clear_str_key(workers, "default", &mut swept.worker_default_cleared);
-            if let Some(arr) = workers
-                .get_mut("pool")
-                .and_then(toml_edit::Item::as_value_mut)
-                .and_then(toml_edit::Value::as_array_mut)
-            {
-                let before = arr.len();
-                arr.retain(|v| v.as_str().is_none_or(|s| !hit(s)));
-                swept.pool_removed = before - arr.len();
-                changed |= swept.pool_removed > 0;
-            }
-        }
-        if !changed {
-            return Ok(Some(Swept::default()));
-        }
-        let updated = doc.to_string();
-        toml::from_str::<crate::config::Config>(&updated)
-            .map_err(|_| format!("invalid configuration for profile `{name}`"))?;
-        std::fs::write(&path, &updated)
-            .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        let swept = crate::migration::edit_toml_held(
+            lock,
+            &path,
+            policy,
+            |step| match step {
+                EditFail::Read(e) => format!("cannot read {shown}: {e}"),
+                EditFail::Parse => format!("invalid TOML in {shown}"),
+                EditFail::NotRegular => format!("{shown} must be a regular file, not a symlink"),
+                EditFail::Save => format!("cannot write {shown}"),
+                EditFail::Lock | EditFail::Inspect | EditFail::Backup => {
+                    format!("cannot update {shown}")
+                }
+            },
+            |text, which| match which {
+                Checked::Original => Ok(()),
+                Checked::Edited => toml::from_str::<crate::config::Config>(text)
+                    .map(drop)
+                    .map_err(|_| format!("invalid configuration for profile `{name}`")),
+            },
+            |doc| {
+                let mut swept = Swept::default();
+                let mut changed = false;
+                let hit = |s: &str| {
+                    s.parse::<crate::account::ModelRef>()
+                        .is_ok_and(|r| matches(r.account_or(""), r.model()))
+                };
+                let clear_str_key =
+                    |table: &mut dyn toml_edit::TableLike, key: &str, flag: &mut bool| {
+                        let matched = table
+                            .get(key)
+                            .and_then(toml_edit::Item::as_value)
+                            .and_then(toml_edit::Value::as_str)
+                            .is_some_and(hit);
+                        if matched {
+                            table.remove(key);
+                            *flag = true;
+                        }
+                        matched
+                    };
+                if let Some(orch) = doc
+                    .get_mut("orchestrator")
+                    .and_then(toml_edit::Item::as_table_like_mut)
+                {
+                    changed |= clear_str_key(orch, "model", &mut swept.orchestrator_cleared);
+                }
+                if let Some(workers) = doc
+                    .get_mut("workers")
+                    .and_then(toml_edit::Item::as_table_like_mut)
+                {
+                    changed |= clear_str_key(workers, "default", &mut swept.worker_default_cleared);
+                    if let Some(arr) = workers
+                        .get_mut("pool")
+                        .and_then(toml_edit::Item::as_value_mut)
+                        .and_then(toml_edit::Value::as_array_mut)
+                    {
+                        let before = arr.len();
+                        arr.retain(|v| v.as_str().is_none_or(|s| !hit(s)));
+                        swept.pool_removed = before - arr.len();
+                        changed |= swept.pool_removed > 0;
+                    }
+                }
+                // Untouched document: the envelope skips the write.
+                Ok(if changed { swept } else { Swept::default() })
+            },
+        )?;
         Ok(Some(swept))
     }
 
@@ -174,12 +192,12 @@ pub mod link {
     /// aborts the whole sweep so the panel can show the error; earlier
     /// profiles stay cleaned.
     pub fn sweep_all_in(home: &Path, account: &str, model: &str) -> Result<Vec<String>, String> {
-        let _lock = crate::migration::lock_accounts(home)
+        let lock = crate::migration::lock_accounts(home)
             .map_err(|e| format!("cannot lock the nanopi home: {e}"))?;
         let matches = |a: &str, m: &str| a == account && m == model;
         let mut out = Vec::new();
         for name in crate::profile::list_in(home) {
-            let swept = match sweep_off_models_in(home, &name, matches)? {
+            let swept = match sweep_off_models_in(&lock, home, &name, matches)? {
                 Some(s) => s,
                 None => continue,
             };
